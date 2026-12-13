@@ -226,13 +226,33 @@ enum Source {
     /// A value captured by an inlined closure: the closure is the
     /// environment binding `path[0]`, then each further name in its captures.
     Captured(Vec<String>, String),
+    /// A packed column `name.field` of a struct of arrays (ADR 0109). A
+    /// writable one is moved out of the Soa and put back, like a Local.
+    Column(String, bool, String),
 }
 
 fn same(a: &Source, b: &Source) -> bool {
     match (a, b) {
         (Source::Local(x, _), Source::Local(y, _)) => x == y,
         (Source::Captured(p, x), Source::Captured(q, y)) => p == q && x == y,
+        (Source::Column(x, _, f), Source::Column(y, _, g)) => x == y && f == g,
         _ => false,
+    }
+}
+
+/// The binding of `name` in `env`: its scope and value.
+fn binding<'v>(env: &'v Env, name: &str) -> Option<(usize, &'v Value)> {
+    env.iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, s)| s.get(name).map(|v| (i, v)))
+}
+
+/// The column `field` of the struct of arrays `value`.
+fn column<'v>(value: &'v Value, field: &str) -> Option<&'v Value> {
+    match value {
+        Value::Soa(soa, _) => soa.column_ref(field),
+        _ => None,
     }
 }
 
@@ -336,8 +356,24 @@ fn execute_template(tmpl: &Template, env: &mut Env, depth: usize) -> Option<Fall
     let mut words = tmpl.init_words.clone();
     let mut arrays: Vec<Option<Arc<Packed>>> = vec![None; tmpl.num_arrays];
     let mut moved: Vec<(usize, &str, Reg)> = Vec::with_capacity(tmpl.captures.len());
+    let mut columns: Vec<(usize, &str, &str, Reg)> = vec![];
     for (source, reg) in &tmpl.captures {
         let (value, writable) = match source {
+            Source::Column(name, shared, field) => {
+                let (scope, soa) = binding(env, name)?;
+                if matches!(env[scope], super::ScopeFrame::Shared(_)) != *shared {
+                    return None;
+                }
+                let value = column(soa, field)?;
+                // Only packed columns: an element store keeps the length.
+                if !matches!(value, Value::Array(Buffer::Packed(_), 1)) {
+                    return None;
+                }
+                if !*shared {
+                    columns.push((scope, name.as_str(), field.as_str(), *reg));
+                }
+                (value, !*shared)
+            }
             Source::Local(name, shared) => {
                 let (scope, value) = env
                     .iter()
@@ -390,7 +426,26 @@ fn execute_template(tmpl: &Template, env: &mut Env, depth: usize) -> Option<Fall
             arrays[reg.id] = Some(packed);
         }
     }
+    // A writable column leaves its Soa for the loop. The Soa is unshared
+    // first, so a snapshot of it keeps the old column.
+    for &(scope, name, field, reg) in &columns {
+        let Some(Value::Soa(soa, _)) = env[scope].get_mut(name) else {
+            unreachable!()
+        };
+        let slot = Arc::make_mut(soa).column_slot(field).unwrap();
+        let Value::Array(Buffer::Packed(xs), 1) = std::mem::replace(slot, UNIT) else {
+            unreachable!()
+        };
+        arrays[reg.id] = Some(xs);
+    }
     let result = execute_ops(&tmpl.code, &mut words, &mut arrays);
+    for (scope, name, field, reg) in columns {
+        let Some(Value::Soa(soa, _)) = env[scope].get_mut(name) else {
+            unreachable!()
+        };
+        let packed = arrays[reg.id].take().unwrap();
+        *Arc::make_mut(soa).column_slot(field).unwrap() = Value::Array(Buffer::Packed(packed), 1);
+    }
     for (scope, name, reg) in moved {
         if let Some(slot) = env[scope].get_mut(name) {
             match reg.ty {
@@ -573,6 +628,36 @@ impl<'e> Compiler<'e> {
         };
         // An immutable array is aliased and must never be written.
         if shared && !matches!(ty, Scalar(_)) {
+            self.borrowed.push(reg.id);
+        }
+        self.captures.push((source, reg));
+        Some(reg)
+    }
+    /// The register of the packed column `base.field` of a struct of
+    /// arrays bound in the environment (ADR 0109).
+    fn column(&mut self, base: &'e Name, field: &'e Name) -> Option<Reg> {
+        let name = base.text.as_str();
+        let barrier = self.inlines.last().map_or(0, |i| i.barrier);
+        // Fields of numeric locals, captures and structs never compile, so
+        // those loops are rejected for good; only a Soa column's storage
+        // varies between runs.
+        if !self.inlines.is_empty() || self.locals[barrier..].iter().any(|(n, _)| *n == name) {
+            return None;
+        }
+        let (scope, soa @ Value::Soa(..)) = binding(self.env, name)? else {
+            return None;
+        };
+        let shared = matches!(self.env[scope], super::ScopeFrame::Shared(_));
+        let source = Source::Column(name.to_owned(), shared, field.text.clone());
+        if let Some((_, r)) = self.captures.iter().find(|(s, _)| same(s, &source)) {
+            return Some(*r);
+        }
+        let Some(value @ Value::Array(Buffer::Packed(_), 1)) = column(soa, &field.text) else {
+            return self.type_reject();
+        };
+        let ty = kind_of(value)?;
+        let reg = self.reg(ty);
+        if shared {
             self.borrowed.push(reg.id);
         }
         self.captures.push((source, reg));
@@ -786,14 +871,15 @@ impl<'e> Compiler<'e> {
                 self.emit(Op::Push(d.id, item.id));
             }
             Statement::Assign(n, path, op, rhs) => {
-                let d = self.lookup(n)?;
-                self.writable(d)?;
-                // Struct fields and nested elements use the ordinary evaluator.
-                let index = match path.as_slice() {
-                    [] => None,
-                    [Place::Index(e)] => Some(e),
+                // Struct fields and nested elements use the ordinary
+                // evaluator, except an element of a Soa column (ADR 0109).
+                let (d, index) = match path.as_slice() {
+                    [] => (self.lookup(n)?, None),
+                    [Place::Index(e)] => (self.lookup(n)?, Some(e)),
+                    [Place::Field(f), Place::Index(e)] => (self.column(n, f)?, Some(e)),
                     _ => return None,
                 };
+                self.writable(d)?;
                 let (old, index) = if let Some(e) = index {
                     let i = self.expr(e)?;
                     (self.load(d, i, e.span)?, Some(i))
@@ -993,6 +1079,7 @@ impl<'e> Compiler<'e> {
                 Some(self.constant(k, w))
             }
             Var(n) => self.lookup(n),
+            Field(base, field) if let Var(n) = &base.kind => self.column(n, field),
             Call(n, args) => self.inline(n, args),
             Block(stmts, Some(tail)) => self.block(stmts, tail, true),
             Index(xs, index) => {
@@ -1213,6 +1300,39 @@ mod tests {
             trapped,
             COMPILES.with(Cell::get),
         )
+    }
+
+    #[test]
+    fn struct_fields_reject_once_and_soa_columns_compile_once() {
+        // A loop over a struct field is rejected for good; one over a Soa
+        // column compiles once and reuses its template (ADR 0109).
+        let (out, trapped, n) = compiles(
+            r#"
+struct P { x: F64, id: Int }
+fn total(p: P, n: Int) -> F64 {
+  let mut s = 0.0
+  for i in 0..<n { s += p.x }
+  s
+}
+fn bump(ps: Soa[P]) -> Soa[P] {
+  let mut q = ps
+  for i in 0..<2 { q.x[i] += q.x[1 - i] }
+  q
+}
+fn main() effects { Console } {
+  let mut t = 0.0
+  let mut ps = Soa.from_array([P { x: 1.0, id: 1 }, P { x: 2.0, id: 2 }])
+  let before = ps
+  for _ in 0..<40 {
+    t += total(P { x: 1.0, id: 1 }, 2)
+    ps = bump(ps)
+  }
+  println((t, ps.x[0] > 1e10, before.x))
+}
+"#,
+        );
+        assert_eq!((out.as_str(), trapped), ("(80, true, [1, 2])\n", false));
+        assert!(n <= 4 + super::INLINE_RETRIES as usize, "{n}");
     }
 
     #[test]

@@ -912,6 +912,12 @@ impl Lower<'_> {
                 quote(op),
                 site(span)
             )),
+            // Struct of arrays (ADR 0109): only `to_array` is new.
+            "to_array" if matches!(ty, Some(Ty::Soa(_))) => Ok(format!(
+                "method($ctx, {v}, {}, [{args}], {bits}, {})",
+                quote(op),
+                site(span)
+            )),
             // Sorting helpers (ADR 0091) share the runtime's method dispatch.
             "binary_search"
             | "binary_search_by_key"
@@ -1038,6 +1044,9 @@ impl Lower<'_> {
                             format!("emptyQueue({}, [{a}][0], {pos})", quote(name))
                         }
                         "Char.from_int" => format!("charFromInt({a}, {pos})"),
+                        "Soa.new" | "Soa.with_capacity" | "Soa.from_array" | "Soa.from_columns" => {
+                            format!("soaConstruct({}, [{a}][0], {pos})", quote(name))
+                        }
                         // Pure SplitMix64 draws; `Random.bytes` stays a host effect.
                         _ if name.starts_with("Random.")
                             && !matches!(name, "Random.bytes" | "Random.handle") =>
@@ -1160,6 +1169,10 @@ impl Lower<'_> {
                 }
                 let base = self.expr(base)?;
                 format!("updateRecord({base}, {{{}}}, {pos})", parts.join(", "))
+            }
+            // A field of a struct of arrays is its column (ADR 0109).
+            Field(v, n) if matches!(self.checked.type_at(v.span), Some(Ty::Soa(_))) => {
+                format!("soaColumn({}, {})", self.expr(v)?, quote(&n.text))
             }
             Field(v, n) => format!("{}.fields[{}]", self.expr(v)?, quote(&n.text)),
             Unary(op, v) if op == "yield" => {

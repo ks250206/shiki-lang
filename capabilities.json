@@ -17,7 +17,7 @@
     ["Verification", "supported", "Z3 verifies contracts, mutual recursion, bounds, algebraic data, structural induction and lemmas over recursive enums, code that builds, updates and permutes arrays, strings, maps, sets, fixed-width and bitwise integers and records with invariants, with conservative interval reasoning for IEEE 754 quotients"],
     ["Tooling", "supported", "CLI, typed arguments and completions, streaming stdin, exit codes, JSON diagnostics, fmt, REPL, LSP and VS Code"],
     ["Generics", "supported", "Inferred and explicit arguments on direct calls, pure function types and immutable closures"],
-    ["Array", "supported", "Packed Int/F64 arrays and copy-on-write updates, search, deduplication, windows, chunks, stable key or comparator sorting, elementwise operators with scalar broadcast and fixed-size Vector[T, N] and Matrix[T, M, N]"],
+    ["Array", "supported", "Packed Int/F64 arrays, struct-of-arrays Soa[T] columns and copy-on-write updates, search, deduplication, windows, chunks, stable key or comparator sorting, elementwise operators with scalar broadcast and fixed-size Vector[T, N] and Matrix[T, M, N]"],
     ["Iterator", "supported", "Lazy zip, chain, flat_map, rev and step_by, short-circuit search, numeric reductions, extrema by key, fold and try_fold"],
     ["Modules", "supported", "Local dotted imports and aliases, pub declarations, fields and methods"],
     ["Traits", "supported", "Struct and enum methods, generic impls and multiple trait bounds per parameter"],

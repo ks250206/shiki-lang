@@ -214,6 +214,8 @@ fn compare_execution_and_trap_spans() {
         "uniqueness",
         "uniqueness-direct",
         "bitfields",
+        "soa",
+        "soa-direct",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

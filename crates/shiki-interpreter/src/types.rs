@@ -40,6 +40,8 @@ pub enum Ty {
     EnumMap(Box<Ty>, Box<Ty>),
     Deque(Box<Ty>),
     BinaryHeap(Box<Ty>),
+    /// A struct-of-arrays sequence of a struct type (ADR 0109).
+    Soa(Box<Ty>),
     Iterator(Box<Ty>),
     Function(Vec<Ty>, Box<Ty>, EffectRow),
     Option(Box<Ty>),
@@ -100,6 +102,7 @@ impl fmt::Display for Ty {
             Self::EnumMap(e, v) => write!(f, "EnumMap[{e}, {v}]"),
             Self::Deque(t) => write!(f, "Deque[{t}]"),
             Self::BinaryHeap(t) => write!(f, "BinaryHeap[{t}]"),
+            Self::Soa(t) => write!(f, "Soa[{t}]"),
             Self::Set(t) => write!(f, "Set[{t}]"),
             Self::Array(t) => write!(f, "Array[{t}]"),
             Self::Sized(t, dims) => {
@@ -236,6 +239,7 @@ impl Ty {
             Self::EnumMap(e, v) => Self::EnumMap(Box::new(sub(e)), Box::new(sub(v))),
             Self::Deque(t) => Self::Deque(Box::new(sub(t))),
             Self::BinaryHeap(t) => Self::BinaryHeap(Box::new(sub(t))),
+            Self::Soa(t) => Self::Soa(Box::new(sub(t))),
             Self::Set(t) => Self::Set(Box::new(sub(t))),
             Self::Array(t) => Self::Array(Box::new(sub(t))),
             Self::Sized(t, dims) => {
@@ -261,6 +265,7 @@ impl Ty {
             Self::Var(i) => pred(*i),
             Self::Deque(t)
             | Self::BinaryHeap(t)
+            | Self::Soa(t)
             | Self::Set(t)
             | Self::EnumSet(t)
             | Self::Option(t)
@@ -286,6 +291,7 @@ impl Ty {
             Self::Sized(t, _) => t.mentions_dyn(),
             Self::Deque(t)
             | Self::BinaryHeap(t)
+            | Self::Soa(t)
             | Self::Set(t)
             | Self::EnumSet(t)
             | Self::Option(t)
@@ -341,6 +347,7 @@ impl Inference {
             Ty::Option(a)
             | Ty::Deque(a)
             | Ty::BinaryHeap(a)
+            | Ty::Soa(a)
             | Ty::Set(a)
             | Ty::EnumSet(a)
             | Ty::Array(a)
@@ -368,6 +375,7 @@ impl Inference {
             (Ty::Option(x), Ty::Option(y))
             | (Ty::Deque(x), Ty::Deque(y))
             | (Ty::BinaryHeap(x), Ty::BinaryHeap(y))
+            | (Ty::Soa(x), Ty::Soa(y))
             | (Ty::Set(x), Ty::Set(y))
             | (Ty::EnumSet(x), Ty::EnumSet(y))
             | (Ty::Array(x), Ty::Array(y))
@@ -408,6 +416,7 @@ impl Inference {
             Ty::Sized(a, _) => self.mentions_dyn_ref(a),
             Ty::Deque(a)
             | Ty::BinaryHeap(a)
+            | Ty::Soa(a)
             | Ty::Set(a)
             | Ty::EnumSet(a)
             | Ty::Option(a)
@@ -474,6 +483,7 @@ impl Inference {
             (Ty::Option(a), Ty::Option(b))
             | (Ty::Deque(a), Ty::Deque(b))
             | (Ty::BinaryHeap(a), Ty::BinaryHeap(b))
+            | (Ty::Soa(a), Ty::Soa(b))
             | (Ty::Set(a), Ty::Set(b))
             | (Ty::EnumSet(a), Ty::EnumSet(b))
             | (Ty::Array(a), Ty::Array(b))
@@ -705,6 +715,9 @@ pub struct Globals<'a> {
     field_spans: HashMap<String, HashMap<String, Span>>,
     /// Records guarded by a `@try_from` invariant (excluding scalar newtypes).
     guarded_records: HashSet<String>,
+    /// Every struct, known before any field type is lowered, so `Soa[T]`
+    /// can reject non-struct rows anywhere (ADR 0109).
+    struct_names: HashSet<String>,
 }
 
 // Linked symbols carry a module prefix. Diagnostics use the source spelling.
@@ -784,6 +797,8 @@ impl<'a> Globals<'a> {
             unique(&mut g.names, name)?;
             g.owners.insert(name.text.clone(), layout.module(name.span));
         }
+        g.struct_names
+            .extend(program.structs.iter().map(|s| s.name.text.clone()));
         for alias in &program.aliases {
             unique(&mut g.names, &alias.name)?;
         }
@@ -1169,8 +1184,57 @@ impl<'a> Globals<'a> {
         if let Some(span) = syntax.span() {
             ty.check_shapes(span)?;
             self.storage(&ty, span)?;
+            self.soa_rows(&ty, span)?;
         }
         Ok(ty)
+    }
+
+    /// Every `Soa[T]` in `ty` stores a struct, one column per field (ADR
+    /// 0109). Enums, tuples, scalars, collections and type parameters have
+    /// no fields to split. An unresolved row is checked once it is inferred.
+    pub fn soa_rows(&self, ty: &Ty, span: Span) -> Fallible<()> {
+        let mut pending = vec![ty];
+        while let Some(t) = pending.pop() {
+            match t {
+                Ty::Soa(row) => {
+                    match row.as_ref() {
+                        Ty::Named(n, _) if self.struct_names.contains(n) => {}
+                        Ty::Var(_) | Ty::Never => {}
+                        other => {
+                            return Err(Diagnostic::new(
+                                "SHK-T001",
+                                span,
+                                format!(
+                                    "Soa[T] stores one column per struct field, so T must be a struct, found {other}"
+                                ),
+                            ));
+                        }
+                    }
+                    pending.push(row);
+                }
+                Ty::Named(_, args) | Ty::Shape(_, args) => pending.extend(args),
+                Ty::Option(t)
+                | Ty::Array(t)
+                | Ty::Iterator(t)
+                | Ty::Deque(t)
+                | Ty::BinaryHeap(t)
+                | Ty::Set(t)
+                | Ty::Shared(_, t) => pending.push(t),
+                Ty::Map(a, b) | Ty::Result(a, b) => pending.extend([a.as_ref(), b.as_ref()]),
+                Ty::Function(params, r, _) => {
+                    pending.extend(params);
+                    pending.push(r);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the program declares a type `name`, which then takes
+    /// precedence over a built-in, non-prelude type of the same name.
+    pub fn declares(&self, name: &str) -> bool {
+        self.names.contains(name)
     }
 
     fn lower_type(&self, syntax: &Type, scope: TypeScope<'_>) -> Fallible<Ty> {
@@ -1252,10 +1316,11 @@ impl<'a> Globals<'a> {
             }
             if matches!(
                 name.as_str(),
-                "Deque" | "BinaryHeap" | "SortedMap" | "SortedSet" | "EnumSet" | "EnumMap"
+                "Deque" | "BinaryHeap" | "SortedMap" | "SortedSet" | "EnumSet" | "EnumMap" | "Soa"
             ) {
                 return Ok(match (name.as_str(), args.as_slice()) {
                     ("Deque", [t]) => Ty::Deque(Box::new(resolve(t)?)),
+                    ("Soa", [t]) => Ty::Soa(Box::new(resolve(t)?)),
                     ("BinaryHeap", [t]) => Ty::BinaryHeap(Box::new(resolve(t)?)),
                     ("SortedSet", [k]) => {
                         let key = resolve(k)?;
@@ -1664,6 +1729,7 @@ impl Globals<'_> {
             | Ty::Dyn(..)
             | Ty::Function(..) => false,
             Ty::Deque(t)
+            | Ty::Soa(t)
             | Ty::Map(_, t)
             | Ty::EnumMap(_, t)
             | Ty::Array(t)

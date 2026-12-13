@@ -215,6 +215,18 @@ impl Buffer {
         }
     }
 
+    /// Keep the first `len` items, copying only shared storage.
+    pub fn truncate(&mut self, len: usize) {
+        match self {
+            Self::Packed(xs) => {
+                let packed = Arc::make_mut(xs);
+                packed.view.take();
+                packed.data.truncate(len);
+            }
+            Self::Values(xs) => Arc::make_mut(xs).truncate(len),
+        }
+    }
+
     /// Append every item of `other`, in place when uniquely owned.
     pub fn extend(&mut self, other: &Buffer) {
         if other.is_empty() {

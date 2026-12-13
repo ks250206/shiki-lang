@@ -1412,6 +1412,9 @@ pub(crate) trait Operations: Sized {
                 out
             }
             (Value::Queue(queue, _), op) if op != "iter" => queue.method(self, op, args, span)?,
+            (Value::Soa(soa, _), op) if op != "iter" => {
+                crate::soa::Soa::method(soa, op, args, span)?
+            }
             (Value::Map(m, _), "min" | "max" | "min_key" | "max_key") => {
                 let pair = if op.starts_with("min") {
                     m.first_key_value()
@@ -1563,7 +1566,14 @@ pub(crate) trait Operations: Sized {
             (Value::Map(m, d), "values") => {
                 Value::Iterator(Source::Values(m.clone()).pipeline(), *d)
             }
-            (Value::Array(..) | Value::Set(_) | Value::EnumSet(_) | Value::Queue(..), "iter")
+            (
+                Value::Array(..)
+                | Value::Set(_)
+                | Value::EnumSet(_)
+                | Value::Queue(..)
+                | Value::Soa(..),
+                "iter",
+            )
             | (Value::Map(..) | Value::EnumMap(..), "keys") => {
                 let (p, d) = base.pipeline();
                 Value::Iterator(p, d)

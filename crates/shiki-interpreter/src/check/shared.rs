@@ -139,6 +139,7 @@ impl Globals<'_> {
             | Ty::Iterator(t)
             | Ty::Deque(t)
             | Ty::BinaryHeap(t)
+            | Ty::Soa(t)
             | Ty::Set(t)
             | Ty::EnumSet(t) => check(t)?,
             Ty::Result(a, b) | Ty::Map(a, b) | Ty::EnumMap(a, b) => {

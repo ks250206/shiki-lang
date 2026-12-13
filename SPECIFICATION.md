@@ -275,6 +275,8 @@ v0.2 開発版では `Map.new()` と `Set.new()` で空のコレクションを�
 
 Array は長さ可変の値セマンティクスを持つ統一シーケンス。従来の Wave と Array を別々の汎用コンテナとして残さず、連続数値データには Array の特殊化・Tensor・View を用いる。Wave が特定計測器形式・時系列メタデータを指す場合は `TimeSeries[T]` / `Signal[T]` で包む（Wave の原仕様は TBD）。固定長は `Vector[T,N]`。Array の添字は原則境界検査、`get` は Option。Map/Set のキーは Eq + Hash、順序付けは Ord を要求する。HashMap の走査順は契約しない。再現性が必要な場合は OrderedMap/OrderedSet を使用する。Iterator は map/filter/fold/zip/flat_map/take 等の遅延合成、`collect` で実体化。ジェネレータは yield と状態機械で遅延走査を行う（0048）。無限ストリームの collect は利用者が有限性を管理する。
 
+`Soa[T]` は構造体 `T` の行の並びを、フィールドごとの配列（列）で持つ組み込みの総称型である（Edition 2026 の prelude の外）。`Soa.new()`、`Soa.with_capacity(n)`、`Soa.from_array(rows)`、`Soa.from_columns(T { f: column, … })` で作り、行の `xs[i]`、`get`、`push`、`pop`、`iter`、`to_array`、`==` と、列の `xs.f`（記憶域を共有する `Array[F]`）、`xs.f = column`、`xs.f[i] = v` を持つ。書き込みは変更した列だけを複製し、別名とスナップショットは変わらない。`T` は affine でない具体的な構造体に限り、不変条件を持つ構造体の列は書き換えられない。`std.data` の `DataFrame` とは列のまま受け渡す（[ADR 0109](specification/0109-soa-layout.md)）。
+
 ## 4. 関数・データ・モジュール
 
 関数は第一級で、高階関数、クロージャ、再帰、名前付きのトップレベル定義をサポートする。引数は左から右へ評価し、結果は式。パラメータ・let は immutable が既定。クロージャは immutable 値を値として捕捉し、可変状態の共有は明示 Cell 等に制限する。関数オーバーロードは初期版では禁止、演算子は所定トレイトで実装。引数既定値・キーワード引数は初期版に含めない（将来 RFC）。

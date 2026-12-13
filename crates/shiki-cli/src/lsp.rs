@@ -481,6 +481,7 @@ impl Server {
                 "EnumMap",
                 "Deque",
                 "BinaryHeap",
+                "Soa",
                 "Csv",
                 "Json",
                 "Toml",

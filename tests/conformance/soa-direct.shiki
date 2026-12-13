@@ -1,0 +1,51 @@
+// Struct of arrays inside the native direct path (ADR 0109): a Soa of a flat
+// scalar struct lowers to one Rust Vec per field. `shiki build --explain`
+// must keep reporting the direct path for this program.
+struct P { x: F64, vx: F64, id: Int }
+
+fn total(xs: Array[F64]) -> F64 {
+  let mut s = 0.0
+  for v in xs {
+    s = s + v
+  }
+  s
+}
+
+fn main() effects { Console } {
+  let mut ps: Soa[P] = Soa.with_capacity(4)
+  for i in 0..<5 {
+    ps = ps.push(P { x: i.to_f64(), vx: 0.5, id: i })
+  }
+  let snap = ps
+  ps.x = ps.x.add_scaled(2.0, ps.vx)
+  ps.x[1] += 100.0
+  ps[2].vx = -1.0
+  ps[3] = P { x: 7.0, vx: 7.0, id: 70 }
+  println(total(ps.x))
+  println(total(snap.x))
+  println(ps.len())
+  println(ps.x[1] + ps.vx[2])
+  let r = ps[3]
+  println(r.id)
+  println(r.x + r.vx)
+  let mut aos = ps.to_array()
+  aos[0].x = 42.0
+  aos[1].x += 0.25
+  println(aos[0].x + aos[1].x)
+  let back = Soa.from_array(aos)
+  println(back == ps)
+  println(Soa.from_array(ps.to_array()) == ps)
+  let cols = Soa.from_columns(P { x: [1.0, 2.0], vx: [3.0, 4.0], id: [1, 2] })
+  let mut ids = 0
+  for row in cols {
+    ids = ids + row.id
+  }
+  println(ids)
+  println(total(cols.vx.scale(2.0)))
+  let mut p = P { x: 1.0, vx: 2.0, id: 3 }
+  p.x = p.x + p.vx
+  println(p.x)
+  println(ps.is_empty())
+  let empty: Soa[P] = Soa.new()
+  println(empty.len())
+}

@@ -15,6 +15,8 @@ pub enum Value {
     Tracked(f64, usize),
     Array(crate::array::Buffer, usize),
     Queue(Arc<crate::queue::Queue>, usize),
+    /// A struct of arrays (ADR 0109): one column per field of a struct.
+    Soa(Arc<crate::soa::Soa>, usize),
     Map(Arc<BTreeMap<Key, Value>>, usize),
     Set(Arc<BTreeSet<Key>>),
     EnumSet(Arc<EnumSet>),
@@ -367,6 +369,7 @@ impl PartialEq for Value {
             (Self::Queue(a, _), Self::Queue(b, _)) => {
                 !a.is_heap() && !b.is_heap() && a.len() == b.len() && a.items() == b.items()
             }
+            (Self::Soa(a, _), Self::Soa(b, _)) => a.same(b),
             (Self::Record(n, a, _), Self::Record(m, b, _)) => n == m && a == b,
             (Self::Variant(n, a, _), Self::Variant(m, b, _)) => n == m && a == b,
             _ => false,
@@ -452,6 +455,19 @@ impl fmt::Display for Value {
                     "Deque"
                 })?;
                 Self::Array(queue.items().into(), *depth).fmt(f)
+            }
+            Self::Soa(soa, _) => {
+                f.write_str("Soa[")?;
+                for i in 0..soa.len() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    // A row is shallower than its Soa, so it fits the limit.
+                    soa.row(i, Span::default())
+                        .map_err(|_| fmt::Error)?
+                        .fmt(f)?;
+                }
+                f.write_str("]")
             }
             Self::Map(m, _) => {
                 f.write_str("Map{")?;
@@ -566,6 +582,7 @@ impl Value {
         match self {
             Self::Lit(_) | Self::Tracked(..) | Self::NamedFn(_) | Self::Data(_) => 0,
             Self::Queue(_, d)
+            | Self::Soa(_, d)
             | Self::Array(_, d)
             | Self::Closure(_, _, d)
             | Self::Iterator(_, d) => *d,
@@ -619,10 +636,24 @@ impl Value {
 
     #[inline]
     pub fn array_bounds(&self, i: i64, span: Span) -> Fallible<usize> {
-        let Self::Array(xs, _) = self else {
-            unreachable!("checked array")
+        let len = match self {
+            Self::Array(xs, _) => xs.len(),
+            Self::Soa(soa, _) => soa.len(),
+            _ => unreachable!("checked array"),
         };
-        crate::array::offset(i, xs.len(), span)
+        crate::array::offset(i, len, span)
+    }
+
+    /// `xs = xs.push(row)` on a struct of arrays the variable owns: each
+    /// column grows in place unless another value shares it (ADR 0109).
+    pub fn soa_push_in_place(&mut self, row: Value, span: Span) -> Fallible<()> {
+        let Self::Soa(soa, depth) = self else {
+            unreachable!("checked Soa")
+        };
+        let soa = Arc::make_mut(soa);
+        soa.push(row, span)?;
+        *depth = soa.depth(span)?;
+        Ok(())
     }
 
     /// `xs = xs.push(v)`, `xs.concat(ys)` or `xs.extend(ys)` on the variable's
@@ -743,10 +774,10 @@ impl Value {
         Ok(())
     }
 
-    /// Unified indexing for `Array[T]` (by `Int`) and `EnumMap[E, T]` (by unit enum `E`).
+    /// Unified indexing for `Array[T]` (by `Int`), `Soa[T]` (by `Int`), and `EnumMap[E, T]` (by unit enum `E`).
     pub fn index(&self, key: &Value, span: Span) -> Fallible<Value> {
         match self {
-            Self::Array(..) => self.at(key.integer(), span),
+            Self::Array(..) | Self::Soa(..) => self.at(key.integer(), span),
             Self::EnumMap(m, _) => Ok(m.get_value(key)),
             _ => unreachable!("checked indexable"),
         }
@@ -757,6 +788,7 @@ impl Value {
     pub fn into_index(self, key: &Value, span: Span) -> Fallible<Value> {
         match self {
             Self::Array(..) => self.into_item(key.integer(), span),
+            Self::Soa(..) => self.at(key.integer(), span),
             Self::EnumMap(m, _) => Ok(m.get_value(key)),
             _ => unreachable!("checked indexable"),
         }
@@ -765,7 +797,7 @@ impl Value {
     /// Bounds check before RHS evaluation for `a[i] = v` or `m[e] = v`.
     pub fn check_index(&self, key: &Value, span: Span) -> Fallible<()> {
         match self {
-            Self::Array(..) => {
+            Self::Array(..) | Self::Soa(..) => {
                 self.array_bounds(key.integer(), span)?;
                 Ok(())
             }
@@ -777,7 +809,7 @@ impl Value {
     /// Unified element write for `a[i] = v` and `m[e] = v`.
     pub fn replace_index(&mut self, key: Value, item: Value, span: Span) -> Fallible<()> {
         match self {
-            Self::Array(..) => self.replace_item(key.integer(), item, span),
+            Self::Array(..) | Self::Soa(..) => self.replace_item(key.integer(), item, span),
             Self::EnumMap(..) => self.enum_map_set_in_place(key, item, span),
             _ => unreachable!("checked indexable"),
         }
@@ -808,6 +840,12 @@ impl Value {
 
     /// The index can become invalid if the RHS replaces the array.
     pub fn replace_item(&mut self, i: i64, item: Value, span: Span) -> Fallible<()> {
+        if let Self::Soa(soa, depth) = self {
+            let soa = Arc::make_mut(soa);
+            soa.set_row(i, item, span)?;
+            *depth = soa.depth(span)?;
+            return Ok(());
+        }
         let Self::Array(xs, depth) = self else {
             unreachable!("checked array")
         };
@@ -828,15 +866,24 @@ impl Value {
     }
 
     /// The part of this value reached through `path`, checking every index.
-    fn reach(&self, path: &[Step<'_>]) -> Fallible<&Value> {
-        let mut current = self;
+    /// A row of a struct of arrays is assembled, so it is owned.
+    fn reach(&self, path: &[Step<'_>]) -> Fallible<std::borrow::Cow<'_, Value>> {
+        use std::borrow::Cow;
+        let mut current = Cow::Borrowed(self);
         for step in path {
             current = match (step, current) {
-                (Step::Field(name), Self::Record(_, fields, _)) => &fields[*name],
-                (Step::Index(i, span), Self::Array(crate::array::Buffer::Values(xs), _)) => {
-                    &xs[crate::array::offset(*i, xs.len(), *span)?]
+                (Step::Field(name), Cow::Borrowed(Self::Record(_, fields, _))) => {
+                    Cow::Borrowed(&fields[*name])
                 }
-                (Step::EnumKey(tag), Self::EnumMap(m, _)) => &m.values[m.layout.ordinal(tag)],
+                (Step::EnumKey(tag), Cow::Borrowed(Self::EnumMap(m, _))) => {
+                    Cow::Borrowed(&m.values[m.layout.ordinal(tag)])
+                }
+                (
+                    Step::Index(i, span),
+                    Cow::Borrowed(Self::Array(crate::array::Buffer::Values(xs), _)),
+                ) => Cow::Borrowed(&xs[crate::array::offset(*i, xs.len(), *span)?]),
+                (step, Cow::Borrowed(Self::Soa(soa, _))) => soa.read_step(step)?,
+                (step, Cow::Owned(value)) => Cow::Owned(value.reach(&[*step])?.into_owned()),
                 // Packed elements are scalars, which have no projections.
                 _ => unreachable!("checked place"),
             };
@@ -889,12 +936,22 @@ impl Value {
         self.write_place(path, item, span)
     }
 
-    fn write_place(&mut self, path: &[Step<'_>], item: Value, span: Span) -> Fallible<()> {
+    pub(crate) fn write_place(
+        &mut self,
+        path: &[Step<'_>],
+        item: Value,
+        span: Span,
+    ) -> Fallible<()> {
         let Some((first, rest)) = path.split_first() else {
             *self = item;
             return Ok(());
         };
         match (first, self) {
+            (_, Self::Soa(soa, depth)) => {
+                let soa = Arc::make_mut(soa);
+                soa.write_place(path, item, span)?;
+                *depth = soa.depth(span)?;
+            }
             (Step::Field(name), Self::Record(_, fields, depth)) => {
                 let fields = Arc::make_mut(fields);
                 let slot = fields.get_mut(*name).expect("checked field");
@@ -1048,6 +1105,11 @@ impl Value {
             }
             Self::Queue(queue, d) => (Source::Array(queue.items().into()).pipeline(), *d),
             Self::Array(xs, d) => (Source::Array(xs.clone()).pipeline(), *d),
+            // Rows of a struct of arrays are reassembled for iteration.
+            Self::Soa(soa, d) => {
+                let rows = soa.rows(Span::default()).expect("rows fit the depth limit");
+                (Source::Array(rows.into()).pipeline(), *d)
+            }
             Self::Map(map, d) => (Source::Keys(map.clone()).pipeline(), *d),
             Self::Set(keys) => (Source::Set(keys.clone()).pipeline(), 1),
             Self::EnumSet(set) => (Source::EnumSet(set.clone()).pipeline(), 1),
@@ -1060,6 +1122,7 @@ impl Value {
     pub fn field(&self, key: &str) -> Self {
         match self {
             Self::Record(_, map, _) => map[key].clone(),
+            Self::Soa(soa, _) => soa.column(key),
             Self::Variant(tag, fields, _) if tag == shiki_syntax::TUPLE => {
                 fields[key.parse::<usize>().unwrap()].clone()
             }
@@ -1117,10 +1180,11 @@ impl Value {
     }
 
     pub fn at(&self, i: i64, span: Span) -> Fallible<Value> {
-        let Self::Array(xs, _) = self else {
-            unreachable!("checked array")
-        };
-        Ok(xs.item(crate::array::offset(i, xs.len(), span)?))
+        match self {
+            Self::Array(xs, _) => Ok(xs.item(crate::array::offset(i, xs.len(), span)?)),
+            Self::Soa(soa, _) => soa.at(i, span),
+            _ => unreachable!("checked array"),
+        }
     }
 
     pub fn variant(tag: &str, args: Vec<Value>, span: Span) -> Fallible<Self> {

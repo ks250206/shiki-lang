@@ -106,6 +106,7 @@ function enumMapFromFn(ctx, name, variants, fn, span) {
 }
 function at(values, index, span) {
   if (values.enumMap !== undefined) return values.values[values.variants.indexOf(index.tag)];
+  if (values.soa) return soaRow(values, soaBounds(values, index, span), span);
   if (index < 0n || index >= BigInt(values.length))
     fail(span, "SHK-R007", "index " + index + " out of bounds for length " + values.length);
   return values[index];
@@ -117,6 +118,7 @@ function replace(values, index, value, span) {
     copy[idx] = value;
     return enumMap(values.enumMap, values.variants, copy, span);
   }
+  if (values.soa) return soaSetRow(values, index, value, span);
   at(values, index, span);
   const copy = values.slice();
   copy[index] = value;
@@ -127,12 +129,14 @@ function replace(values, index, value, span) {
 class Descending { constructor(key) { this.key = key; } }
 // A path is a list of field names and [index, site] pairs.
 function readPlace(value, path) {
-  for (const step of path) value = typeof step === "string" ? value.fields[step] : at(value, step[0], step[1]);
+  for (const step of path)
+    value = typeof step === "string" ? (value.soa ? soaColumn(value, step) : value.fields[step]) : at(value, step[0], step[1]);
   return value;
 }
 // Copy every container on the path: aliases and snapshots never change.
 function assignPlace(value, path, item, span) {
   if (path.length === 0) return item;
+  if (value.soa) return soaAssign(value, path, item, span);
   const [step, rest] = [path[0], path.slice(1)];
   if (typeof step === "string") {
     return record(value.name, { ...value.fields, [step]: assignPlace(value.fields[step], rest, item, span) }, span);
@@ -174,6 +178,7 @@ function equal(a, b) {
   if (a.enumSet !== undefined) return b.enumSet === a.enumSet && a.bits === b.bits;
   if (a.enumMap !== undefined) return b.enumMap === a.enumMap && equal(a.values, b.values);
   if (a.queue === "Deque") return b.queue === "Deque" && equal(queueItems(a), queueItems(b));
+  if (a.soa) return soaEqual(a, b);
   if (a.dtype) return a.dtype === b.dtype && equal(a.shape, b.shape) && equal(a.data, b.data);
   if (a instanceof Map || a instanceof Set) {
     if (a.size !== b.size) return false;
@@ -240,6 +245,7 @@ function display(value) {
   if (value.enumSet !== undefined) return "EnumSet{" + enumSetItems(value, "").map(display).join(", ") + "}";
   if (value.enumMap !== undefined) return "EnumMap{" + value.variants.map((t, i) => t.split("::").at(-1) + ": " + display(value.values[i])).join(", ") + "}";
   if (value.queue) return value.queue + display(queueItems(value));
+  if (value.soa) return "Soa" + display(soaRows(value));
   if (value instanceof Map || value instanceof Set) {
     const map = value instanceof Map;
     return (map ? "Map{" : "Set{") + iterable(value).map(k =>
@@ -496,6 +502,7 @@ function iterable(value, ctx) {
   if (value.enumMap !== undefined) return value.variants.map(tag => variant(tag, [], ""));
   if (value.queue === "BinaryHeap") return priorityOrder(value);
   if (value.queue === "Deque") return queueItems(value);
+  if (value.soa) return soaRows(value);
   if (value.iterate) return value.iterate(ctx);
   if (value instanceof Set || value instanceof Map) return [...value.keys()].sort(compare);
   return value;
@@ -725,6 +732,10 @@ function method(ctx, v, op, args, bits, span) {
     }
   }
   if (v?.queue === "Deque") v = array(queueItems(v), span);
+  if (v?.soa) {
+    if (op !== "iter") return soaMethod(v, op, a, span, some, none);
+    v = array(soaRows(v, span), span);
+  }
   if (op === "iter" && v instanceof Map) op = "entries";
   if ((v instanceof Set || v instanceof Map) && ["min", "max", "min_key", "max_key"].includes(op)) {
     if (!v.size) return none();

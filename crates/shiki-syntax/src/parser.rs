@@ -3141,6 +3141,10 @@ impl<'a> Parser<'a> {
                             | ("EnumMap", "from_fn" | "filled")
                             | ("Char", "from_int")
                             | (
+                                "Soa",
+                                "new" | "with_capacity" | "from_array" | "from_columns"
+                            )
+                            | (
                                 "BinaryHeap",
                                 "new" | "min" | "max" | "min_by_key" | "max_by_key"
                             )

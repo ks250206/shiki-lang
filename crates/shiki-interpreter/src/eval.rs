@@ -1203,6 +1203,11 @@ impl Vm<'_> {
                     lookup(env, name).enum_map_set_in_place(k, v, value.span)?;
                     Ok(true)
                 }
+                (Value::Soa(..), "push", 1) => {
+                    let row = self.expr(&args[0], env)?;
+                    lookup(env, name).soa_push_in_place(row, value.span)?;
+                    Ok(true)
+                }
                 (Value::Queue(..), "push" | "push_front" | "push_back", 1) => {
                     let item = self.expr(&args[0], env)?;
                     let mut q = std::mem::replace(lookup(env, name), UNIT);
@@ -1357,6 +1362,9 @@ impl Vm<'_> {
             | "BinaryHeap.max"
             | "BinaryHeap.min_by_key"
             | "BinaryHeap.max_by_key" => crate::queue::Queue::empty(&n.text, &args, span)?.value(),
+            "Soa.new" | "Soa.with_capacity" | "Soa.from_array" | "Soa.from_columns" => {
+                crate::soa::Soa::construct(&n.text, &args, span)?
+            }
             "Console.capture" | "Console.handle" => {
                 self.console.push(Console::new(&args));
                 let result = self.apply(&args[0], vec![], span);

@@ -295,6 +295,11 @@ impl<'a> Vm<'a> {
                     lookup(env, name).enum_map_set_in_place(k, v, value.span)?;
                     Ok(true)
                 }
+                (Value::Soa(..), "push", 1) => {
+                    let row = self.suspend(&args[0], env).await?;
+                    lookup(env, name).soa_push_in_place(row, value.span)?;
+                    Ok(true)
+                }
                 (Value::Queue(..), "push" | "push_front" | "push_back", 1) => {
                     let item = self.suspend(&args[0], env).await?;
                     let mut q = std::mem::replace(lookup(env, name), UNIT);

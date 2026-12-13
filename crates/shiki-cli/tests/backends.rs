@@ -415,6 +415,17 @@ fn native_lowering_requires_a_closed_checked_program() {
         None
     );
     assert_eq!(explain(ELEMENTWISE_DIRECT), None);
+    // A Soa of a flat scalar struct lowers to one Vec per field, and both
+    // halves of the particle benchmark stay direct (ADR 0109).
+    for program in [
+        include_str!("../../../tests/conformance/soa-direct.shiki"),
+        include_str!("../../../benchmarks/soa/particles_aos.shiki"),
+        include_str!("../../../benchmarks/soa/particles_soa.shiki"),
+        include_str!("../../../benchmarks/soa/particles_soa_loop.shiki"),
+        SOA_TRAPS,
+    ] {
+        assert_eq!(explain(program), None, "{program}");
+    }
     assert_eq!(
         explain(
             "fn adder(k: F64) -> fn(F64) -> F64 { fn(x: F64) { x + k } }\nfn main() effects { Console } { let f = adder(1.0); println(f(2.0)) }"
@@ -662,6 +673,74 @@ fn main() effects { Console } {
             true,
         ),
     ] {
+        fs::write(file, &source).unwrap();
+        let run = |target| cli(&["run", file, "--target", target, "--format", "json"]);
+        let reference = run("interpreter");
+        assert_eq!(reference.status.success(), ok, "{source}");
+        for target in ["native", "wasm", "js"] {
+            let out = run(target);
+            assert_eq!(
+                out.status.code(),
+                reference.status.code(),
+                "{target} {source}"
+            );
+            assert_eq!(out.stdout, reference.stdout, "{target} {source}");
+            assert_eq!(out.stderr, reference.stderr, "{target} {source}");
+        }
+    }
+}
+
+const SOA_TRAPS: &str = r#"struct P { x: F64, id: Int }
+fn main() effects { Console } {
+  let mut xs = Soa.from_array([P { x: 1.0, id: 1 }, P { x: 2.0, id: 2 }])
+  println(xs.len())
+  xs.id[0] += 1
+  println(xs.x[1] + xs[0].id.to_f64())
+}"#;
+
+/// Struct-of-arrays bounds, column lengths, capacities and overflow trap
+/// with the same message on the interpreter, native (direct path and full
+/// runtime), WASM and JavaScript (ADR 0109).
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn soa_traps_agree_on_every_target() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("soa.shiki");
+    let file = file.to_str().unwrap();
+    let full = SOA_TRAPS
+        .replace("x: F64, id: Int", "x: F64, id: Int, name: String")
+        .replace("id: 1 }", "id: 1, name: \"a\" }")
+        .replace("id: 2 }", "id: 2, name: \"b\" }");
+    let mut cases = vec![(SOA_TRAPS.to_owned(), true), (full.clone(), true)];
+    for (from, to) in [
+        ("xs.id[0] += 1", "println(xs[2].id)"),
+        ("xs.id[0] += 1", "xs[-1] = xs[0]"),
+        ("xs.id[0] += 1", "xs.x = [1.0, 2.0, 3.0]"),
+        ("xs.id[0] += 1", "xs.id[5] = 1"),
+        ("xs.id[0] += 1", "xs[3].x = 1.0"),
+        ("xs.id[0] += 1", "let e: Soa[P] = Soa.with_capacity(-2)"),
+        ("xs.id[0] += 1", "xs.id[0] += Int.MAX"),
+        // The same writes inside numeric loops (the interpreter's fast path).
+        ("xs.id[0] += 1", "for i in 0..<3 { xs.id[i] = i }"),
+        (
+            "xs.id[0] += 1",
+            "for i in 0..<2 { xs.id[1 - i] += Int.MAX }",
+        ),
+        (
+            "xs.id[0] += 1",
+            "for i in 0..<3 { xs.x[0] = xs.x[0] + xs.x[i] }",
+        ),
+        (
+            "xs.id[0] += 1",
+            "let c = Soa.from_columns(P { x: [1.0], id: [1, 2] })",
+        ),
+    ] {
+        cases.push((SOA_TRAPS.replace(from, to), false));
+        if !to.contains("from_columns") {
+            cases.push((full.replace(from, to), false));
+        }
+    }
+    for (source, ok) in cases {
         fs::write(file, &source).unwrap();
         let run = |target| cli(&["run", file, "--target", target, "--format", "json"]);
         let reference = run("interpreter");

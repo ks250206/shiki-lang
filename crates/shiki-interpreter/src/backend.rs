@@ -190,6 +190,7 @@ impl Checked<'_> {
             ("linear", include_str!("linear.rs")),
             ("operations", include_str!("operations.rs")),
             ("queue", include_str!("queue.rs")),
+            ("soa", include_str!("soa.rs")),
         ] {
             writeln!(out, "mod {name} {{\n{body}\n}}").unwrap();
         }
@@ -667,8 +668,8 @@ impl Lower<'_> {
                         let arg = self.expr(&args[0]);
                         match method {
                             "push" => format!(
-                                "{{let arg={arg};match &{id}{{V::Array(..)=>{{{id}.grow_in_place(\"push\",arg,{:?})?;}},V::Queue(..)=>{{{id}.queue_push_in_place(&mut Engine(d),\"push\",arg,{:?})?;}},_=>{{{id}=method({id}.clone(),\"push\",vec![arg],d,{:?})?;}}}}}}",
-                                rhs.span, rhs.span, rhs.span
+                                "{{let arg={arg};match &{id}{{V::Array(..)=>{{{id}.grow_in_place(\"push\",arg,{:?})?;}},V::Queue(..)=>{{{id}.queue_push_in_place(&mut Engine(d),\"push\",arg,{:?})?;}},V::Soa(..)=>{{{id}.soa_push_in_place(arg,{:?})?;}},_=>{{{id}=method({id}.clone(),\"push\",vec![arg],d,{:?})?;}}}}}}",
+                                rhs.span, rhs.span, rhs.span, rhs.span
                             ),
                             "concat" | "extend" => format!(
                                 "{{let arg={arg};if matches!({id},V::Array(..)){{{id}.grow_in_place({method:?},arg,{:?})?;}}else{{{id}=method({id}.clone(),{method:?},vec![arg],d,{:?})?;}}}}",
@@ -920,6 +921,9 @@ impl Lower<'_> {
                     }
                     _ if self.reference(id) => {
                         format!("call({id:?},{args},d+1)?")
+                    }
+                    "Soa.new" | "Soa.with_capacity" | "Soa.from_array" | "Soa.from_columns" => {
+                        format!("soa::Soa::construct({id:?},&{args},{s:?})?")
                     }
                     "format" => format!("basics::format(&{args},{s:?})?"),
                     "eprintln" => format!("echo({args},true,true,d,{s:?})?"),

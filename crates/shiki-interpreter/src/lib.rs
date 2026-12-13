@@ -31,6 +31,7 @@ mod operations;
 #[cfg(target_family = "wasm")]
 mod portable;
 mod queue;
+mod soa;
 #[cfg(target_family = "wasm")]
 pub use portable::poll_playground;
 pub mod prelude;
