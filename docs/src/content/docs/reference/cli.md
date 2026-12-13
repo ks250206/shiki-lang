@@ -47,8 +47,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki test --timeout-ms N` | [各テストと前後処理の実行時間に上限を設ける](../../guide/contracts/#非同期テストとタイムアウト) |
 | `shiki test --watch` | ファイルの変更を監視してテストを再実行 |
 | `shiki test --coverage-lcov FILE` / `--junit FILE` | [行カバレッジを LCOV、結果を JUnit XML に書き出す](../../guide/contracts/#カバレッジと-ci-向けの出力) |
-| `shiki new demo` / `shiki new numbers --lib` | [アプリ・ライブラリを作成](../../next/packages/) |
-| `shiki init` | 現在のディレクトリを初期化 |
+| `shiki new demo` / `shiki new numbers --lib` | [アプリ・ライブラリを作成](../../next/packages/)。足りない親ディレクトリも作成。パッケージ名は英字で始め、英数字・`-`・`_` を使う |
+| `shiki init [--name NAME]` | 現在のディレクトリを初期化。ディレクトリ名がパッケージ名に使えないときは `--name` で指定 |
 | `shiki add numbers --path ../numbers` | ローカル依存を登録（`shiki.lock` があれば更新） |
 | `shiki add numbers --version '^0.1' --registry DIR` | レジストリで版を確かめて条件を登録 |
 | `shiki add math --git github.com/owner/repo --tag v1.2.0` | Git リポジトリ依存を登録（`--rev`, `--branch`, `--version`, `--subdir` に対応） |
@@ -137,6 +137,8 @@ shiki doctor --format json
 
 `--all --format json` は診断ごとに1行の JSON を標準エラーへ書きます。検査に成功すると診断は出ません。機械処理には [診断スキーマ](https://github.com/ks250206/shiki-lang/blob/main/specification/diagnostic.schema.json) を使えます。`span.startByte` は0始まりのバイト位置で、`span.endByte` の直前までが対象です。日本語を含むソースでは文字数とバイト数が一致しないことに注意してください。
 
-終了コードは成功時に `0`、診断があるときに `1`、コマンドの使い方に誤りがあるときに `2` です。
+終了コードは成功時に `0`、診断があるときに `1`、コマンドの使い方に誤りがあるときに `2` です。使い方の誤りでは、具体的な理由（と該当コマンドの書式）だけを表示し、`run \`shiki --help\` for usage` で全体の使い方を案内します。引数なしの `shiki` と `shiki --help` は全体を表示します。出力先のパイプが閉じられたとき（`shiki doc file.shiki | head -1` など）は、メッセージを出さずに終了コード `0` で終わります。
 
-`main` の戻り値の型は `Unit`、`Result[T, E]`、`Option[T]` のいずれかです。`Err(e)` または `None` を返すと、どのターゲット（interpreter・wasm・native・js）でも `SHK-R011` を報告して終了コード `1` になります。`Ok(_)` と `Some(_)` は成功です。それ以外の型（例えば `fn main() -> Int`）は終了コードとしては使わず、検査時に `SHK-T002` で拒否します（[ADR 0113](https://github.com/ks250206/shiki-lang/blob/main/specification/0113-main-result-exit-status.md)）。
+`--policy` のファイルが読めない・不正な場合は、プログラムではなくポリシーのパスを示して `SHK-I005` を報告します。ポリシーで許可されていない操作の `permission denied: …` には、`--stdin` や `--policy FILE` の `files` など、許可に必要な指定を続けて表示します。`--stdin` は interpreter ターゲットの `run` だけ、`--` に続くプログラム引数は interpreter と js ターゲットだけが受け付けます。
+
+`main` の戻り値の型は `Unit`、`Result[T, E]`、`Option[T]` のいずれかです。`Err(e)` または `None` を返すと、どのターゲット（interpreter・wasm・native・js）でも `SHK-R011` を報告して終了コード `1` になります。`Ok(_)` と `Some(_)` は成功です。それ以外の型（例えば `fn main() -> Int`）は終了コードとしては使わず、検査時に `SHK-T002` で拒否します（[ADR 0114](https://github.com/ks250206/shiki-lang/blob/main/specification/0114-main-result-exit-status.md)）。

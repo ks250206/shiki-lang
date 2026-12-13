@@ -170,8 +170,8 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
        shiki fuzz [file.shiki|directory] [--seed N] [--iterations N] [--format json]
        shiki explain CODE [--format json]
        shiki update [directory] [--registry DIR]
-       shiki new <directory> [--lib]
-       shiki init [directory] [--lib]
+       shiki new <directory> [--lib] [--name NAME]
+       shiki init [directory] [--lib] [--name NAME]
        shiki add <alias> --path <directory>
        shiki add <alias> --version <requirement> [--registry DIR]
        shiki add <alias> --git <url> [--tag TAG | --rev SHA | --branch NAME | --version REQ] [--subdir PATH]
@@ -316,10 +316,13 @@ fn main() -> ExitCode {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             #[cfg(not(target_family = "wasm"))]
-            "--" if positional.first().is_some_and(|cmd| cmd == "run")
-                && matches!(target.as_deref(), None | Some("interpreter" | "js")) =>
-            {
+            "--" if positional.first().is_some_and(|cmd| cmd == "run") => {
                 input.args = args.collect();
+                if !matches!(target.as_deref(), None | Some("interpreter" | "js")) {
+                    return usage_error(
+                        "program arguments after -- are only supported by the interpreter and js targets",
+                    );
+                }
                 break;
             }
             #[cfg(not(target_family = "wasm"))]
@@ -471,6 +474,14 @@ fn main() -> ExitCode {
             "--stdio" if positional == ["lsp"] => continue,
             #[cfg(not(target_family = "wasm"))]
             "--lib" | "--path" => positional.push(arg),
+            #[cfg(not(target_family = "wasm"))]
+            "--name"
+                if positional
+                    .first()
+                    .is_some_and(|cmd| cmd == "new" || cmd == "init") =>
+            {
+                positional.push(arg)
+            }
             _ if arg.starts_with('-') => {
                 let hint = if OPTIONS.contains(&arg.as_str()) {
                     String::new()
@@ -487,17 +498,17 @@ fn main() -> ExitCode {
         && (positional.first().is_none_or(|cmd| cmd != "run")
             || !matches!(target.as_deref(), None | Some("interpreter")))
     {
-        return usage();
+        return usage_error("--stdin is only supported by shiki run on the interpreter target");
     }
     if bindings.is_some() && positional.first().is_none_or(|cmd| cmd != "build") {
-        return usage();
+        return usage_error("--bindings is only supported by shiki build");
     }
     // --explain reports how native code is generated, so it needs that build.
     if explain
         && (positional.first().is_none_or(|cmd| cmd != "build")
             || target.as_deref() != Some("native"))
     {
-        return usage();
+        return usage_error("--explain is only supported by shiki build --target native");
     }
     if policy_file.is_some()
         && (positional
@@ -505,7 +516,9 @@ fn main() -> ExitCode {
             .is_none_or(|c| c != "run" && c != "profile")
             || !matches!(target.as_deref(), None | Some("interpreter" | "js")))
     {
-        return usage();
+        return usage_error(
+            "--policy is only supported by shiki run and shiki profile on the interpreter and js targets",
+        );
     }
     #[cfg(not(target_family = "wasm"))]
     if positional.first().is_some_and(|cmd| cmd == "update") {
@@ -652,14 +665,28 @@ fn main() -> ExitCode {
             };
         }
         let action = match args.as_slice() {
-            ["new", dir] | ["new", dir, "--lib"] if !dir.starts_with('-') => {
-                Some(package::scaffold(Path::new(dir), false, args.len() == 3))
-            }
-            ["init"] | ["init", "--lib"] => {
-                Some(package::scaffold(Path::new("."), true, args.len() == 2))
-            }
-            ["init", dir] | ["init", dir, "--lib"] if !dir.starts_with('-') => {
-                Some(package::scaffold(Path::new(dir), true, args.len() == 3))
+            [cmd @ ("new" | "init"), rest @ ..] => {
+                // Flags may come before or after the directory.
+                let (mut dir, mut library, mut name) = (None, false, None);
+                let mut rest = rest.iter();
+                while let Some(arg) = rest.next() {
+                    match *arg {
+                        "--lib" if !library => library = true,
+                        "--name" if name.is_none() => match rest.next() {
+                            Some(value) if !value.starts_with('-') => name = Some(*value),
+                            _ => return usage_error("--name expects a package name"),
+                        },
+                        _ if arg.starts_with('-') || dir.is_some() => {
+                            return usage_error(&format!("unexpected argument '{arg}' for {cmd}"));
+                        }
+                        _ => dir = Some(*arg),
+                    }
+                }
+                let init = *cmd == "init";
+                let Some(dir) = dir.or(init.then_some(".")) else {
+                    return usage_error("shiki new expects a directory");
+                };
+                Some(package::scaffold(Path::new(dir), init, library, name))
             }
             ["add", alias, "--path", dir] if !dir.starts_with('-') => {
                 Some(package::edit(alias, Some(Path::new(dir)), None, &opts))
@@ -867,10 +894,31 @@ fn diagnostic_json(path: &str, d: &Diagnostic) -> serde_json::Value {
     })
 }
 
-fn report(path: &str, source: &str, d: Diagnostic, json: bool) -> ExitCode {
+/// How to grant an operation that the host policy denied.
+fn permission_hint(message: &str) -> Option<&'static str> {
+    let operation = message.split("permission denied: ").nth(1)?;
+    let family = operation.split(['.', ' ']).next().unwrap_or("");
+    Some(match family {
+        "Cli" if operation.starts_with("Cli.stdin") => "pass --stdin to shiki run",
+        "Fs" | "FileLines" | "CsvRecords" | "Hdf5" | "Image" => {
+            "pass --policy FILE with files.root and files.allow"
+        }
+        "Env" => "pass --policy FILE with environment",
+        "Process" => "pass --policy FILE with processes",
+        "Http" | "Tcp" | "Udp" | "Dns" | "HTTP" | "TLS" | "WebSocket" | "Http3" => {
+            "pass --policy FILE with network"
+        }
+        _ => "grant it with --policy FILE",
+    })
+}
+
+fn report(path: &str, source: &str, mut d: Diagnostic, json: bool) -> ExitCode {
     // The program's output went to a reader that stopped reading.
     if d.code == "SHK-R006" && broken_pipe(&d.message) {
         return ExitCode::SUCCESS;
+    }
+    if let Some(hint) = permission_hint(&d.message) {
+        d.message = format!("{}; {hint}", d.message);
     }
     if json {
         eprintln!("{}", diagnostic_json(path, &d));
@@ -954,9 +1002,50 @@ fn explain_copies(
     }
 }
 
+/// Invalid arguments. Without any argument print the whole usage; otherwise
+/// only the usage lines of the command, so the error stays readable.
 fn usage() -> ExitCode {
-    eprintln!("{HELP}");
+    let Some(cmd) = env::args().skip(1).find(|a| !a.starts_with('-')) else {
+        eprintln!("{HELP}");
+        return ExitCode::from(2);
+    };
+    if !COMMANDS.contains(&cmd.as_str()) {
+        return usage_error(&format!("unknown command '{cmd}'"));
+    }
+    eprintln!("error: invalid arguments for shiki {cmd}");
+    let lines = command_usage(&cmd);
+    if !lines.is_empty() {
+        eprintln!("usage:\n{lines}");
+    }
+    eprintln!("run `shiki --help` for usage");
     ExitCode::from(2)
+}
+
+/// The lines of HELP that show `cmd`, with their continuation lines.
+fn command_usage(cmd: &str) -> String {
+    let mut out = vec![];
+    let mut keep = false;
+    for line in HELP.lines() {
+        let body = line.trim_start().trim_start_matches("Usage: ");
+        if let Some(rest) = body.strip_prefix("shiki ") {
+            let head = rest.split_whitespace().next().unwrap_or("");
+            keep = head == cmd
+                || head.starts_with('<')
+                    && head
+                        .trim_matches(|c| c == '<' || c == '>')
+                        .split('|')
+                        .any(|c| c == cmd);
+        } else if !line.starts_with("                 ") {
+            keep = false;
+        }
+        if keep {
+            out.push(format!(
+                "  {}",
+                line.trim_start().trim_start_matches("Usage: ")
+            ));
+        }
+    }
+    out.join("\n")
 }
 
 /// Commands and options named in HELP, for close-name suggestions.
@@ -1028,6 +1117,7 @@ const OPTIONS: &[&str] = &[
     "--help",
     "--version",
     "--lib",
+    "--name",
     "--path",
     "--git",
     "--tag",
@@ -1036,10 +1126,11 @@ const OPTIONS: &[&str] = &[
     "--subdir",
 ];
 
-/// One specific line ahead of the usage text.
+/// One specific line and a pointer to the full usage text.
 fn usage_error(message: &str) -> ExitCode {
     eprintln!("error: {message}");
-    usage()
+    eprintln!("run `shiki --help` for usage");
+    ExitCode::from(2)
 }
 
 fn invalid_value(option: &str, value: Option<&str>, values: &[&str]) -> ExitCode {
@@ -1236,8 +1327,20 @@ fn execute(
         "run" | "profile" => {
             #[cfg(not(target_family = "wasm"))]
             let policy = match policy_file {
-                Some(p) => shiki_interpreter::Policy::load(p)
-                    .map_err(|e| Diagnostic::new("SHK-I005", Span::default(), e))?,
+                Some(p) => match shiki_interpreter::Policy::load(p) {
+                    Ok(policy) => policy,
+                    // Report the policy file, not the program.
+                    Err(e) => {
+                        let what = if Path::new(p).is_file() {
+                            "invalid policy"
+                        } else {
+                            "cannot read policy"
+                        };
+                        let d =
+                            Diagnostic::new("SHK-I005", Span::default(), format!("{what}: {e}"));
+                        return Ok(report(p, "", d, json));
+                    }
+                },
                 None => Default::default(),
             };
             #[cfg(target_family = "wasm")]

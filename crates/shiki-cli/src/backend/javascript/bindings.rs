@@ -188,7 +188,7 @@ pub(super) fn export(
     let shapes = args.iter().map(|b| &b.shape).collect::<Vec<_>>();
     if name == "main" {
         // Execution runs main itself, so any `Err` or `None` it returns fails
-        // the process with the value as `println` renders it (ADR 0113).
+        // the process with the value as `println` renders it (ADR 0114).
         let host = has_host(f);
         let call = if host {
             format!("withHost(await cliHost(), async ctx => {id}(ctx))")

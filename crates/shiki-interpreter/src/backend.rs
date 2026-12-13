@@ -392,7 +392,7 @@ fn fail(d: Diagnostic) -> ! {
         } else {
             writeln!(out, "fn main(){{let value=dispatch({main:?},vec![],0);").unwrap();
         }
-        // Both entry kinds report any `Err` or `None` from main as SHK-R011 (ADR 0113).
+        // Both entry kinds report any `Err` or `None` from main as SHK-R011 (ADR 0114).
         if matches!(&sig.result, crate::Ty::Result(..)) {
             writeln!(out, r#"if variant(&value,"Err"){{fail(Diagnostic::new("SHK-R011",{:?},part(&value,0).to_string()))}}"#, sig.function.name.span).unwrap();
         } else if matches!(&sig.result, crate::Ty::Option(_)) {

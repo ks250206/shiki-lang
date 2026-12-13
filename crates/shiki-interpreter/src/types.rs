@@ -1114,7 +1114,7 @@ impl<'a> Globals<'a> {
                 }
             }
             let signature = g.signature(f, f.name.public, HashMap::new())?;
-            // Only these results tell success from failure (ADR 0113).
+            // Only these results tell success from failure (ADR 0114).
             if matches!(f.name.text.as_str(), "main" | "@::main")
                 && !f.generator
                 && !matches!(

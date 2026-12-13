@@ -1524,7 +1524,7 @@ fn synchronous_main_result_sets_the_exit_status_on_every_target() {
             "fine\n",
             Some(0),
         ),
-        // Any error type and `None` fail as well (ADR 0113).
+        // Any error type and `None` fail as well (ADR 0114).
         (
             "enum E { Boom }\nfn main() -> Result[Int, E] effects { Console } {\n  println(\"closed\")\n  Err(Boom)\n}\n",
             "closed\n",

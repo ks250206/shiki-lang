@@ -284,13 +284,108 @@ fn policy_errors_list_valid_values() {
     };
     assert!(
         run(r#"{"files":{"root":".","allow":["write"]}}"#).ends_with(
-            "error[SHK-I005]: unknown file permission 'write'; expected one of 'read', 'create' or 'modify'\n"
+            "error[SHK-I005]: invalid policy: unknown file permission 'write'; expected one of 'read', 'create' or 'modify'\n"
         )
     );
     assert!(
         run(r#"{"redd_root":"."}"#).ends_with("; did you mean 'read_root'?\n"),
         "unknown policy fields name the closest field"
     );
+    // The policy file, not the program, is the subject of the diagnostic.
+    let path = policy.to_str().unwrap();
+    assert_eq!(
+        run(r#"{"files":{"root":"missing","allow":["read"]}}"#),
+        format!(
+            "{path}: error[SHK-I005]: invalid policy: cannot open file root: No such file or directory (os error 2)\n"
+        )
+    );
+    fs::remove_file(&policy).unwrap();
+    let out = shiki(&["run", "examples/factorial.shiki", "--policy", path]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!(
+            "{path}: error[SHK-I005]: cannot read policy: No such file or directory (os error 2)\n"
+        )
+    );
+}
+
+#[test]
+fn denied_permissions_and_unsupported_run_options_say_what_to_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("read.shiki");
+    fs::write(
+        &file,
+        "async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {\n  println((await Fs.read_text(\"x.txt\"))?)\n  Ok(())\n}\n",
+    )
+    .unwrap();
+    let out = shiki(&["run", file.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).ends_with(
+            "permission denied: Fs.read_text; pass --policy FILE with files.root and files.allow\n"
+        ),
+        "{out:?}"
+    );
+    fs::write(
+        &file,
+        "async fn main() -> Result[Unit, String] effects { Async, Console } {\n  println((await Cli.stdin())?)\n  Ok(())\n}\n",
+    )
+    .unwrap();
+    let file = file.to_str().unwrap();
+    let out = shiki(&["run", file]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .ends_with("permission denied: Cli.stdin; pass --stdin to shiki run\n"),
+        "{out:?}"
+    );
+    for (args, message) in [
+        (
+            vec!["run", file, "--target", "native", "--", "a", "b"],
+            "error: program arguments after -- are only supported by the interpreter and js targets\n",
+        ),
+        (
+            vec!["run", file, "--stdin", "--target", "native"],
+            "error: --stdin is only supported by shiki run on the interpreter target\n",
+        ),
+        (
+            vec!["run", file, "--stdin", "--target", "js"],
+            "error: --stdin is only supported by shiki run on the interpreter target\n",
+        ),
+    ] {
+        let out = shiki(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap(),
+            format!("{message}run `shiki --help` for usage\n"),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn usage_errors_are_short_and_bare_shiki_prints_the_usage() {
+    let out = shiki(&["test", "--bogus"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.starts_with("error: unexpected option '--bogus'"),
+        "{stderr}"
+    );
+    assert!(stderr.lines().count() <= 3, "{stderr}");
+    let out = shiki(&["run", "--seed", "1"]);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.starts_with("error: invalid arguments for shiki run\nusage:\n  shiki run"),
+        "{stderr}"
+    );
+    assert!(stderr.lines().count() < 10, "{stderr}");
+    let out = shiki(&[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8(out.stderr).unwrap().lines().count() > 40);
+    let out = shiki(&["--help"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8(out.stdout).unwrap().lines().count() > 40);
 }
 
 #[test]

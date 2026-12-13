@@ -247,3 +247,44 @@ fn adding_a_version_requirement_needs_a_registry() {
         manifest
     );
 }
+
+#[test]
+fn new_templates_are_formatted_lint_clean_and_announced() {
+    let temp = Temp::new("templates");
+    let root = &temp.0;
+    // Flags may come before the directory; missing parents are created.
+    let out = invoke(root, &["new", "--lib", "fl"], true);
+    assert_eq!(out.stdout, b"created library package 'fl' at fl/\n");
+    let out = invoke(root, &["new", "nested/dirs/app"], true);
+    assert_eq!(
+        out.stdout,
+        b"created application package 'app' at nested/dirs/app/\n"
+    );
+    for dir in ["fl", "nested/dirs/app"] {
+        invoke(root, &["fmt", "--check", dir], true);
+        let lint = invoke(root, &["lint", dir], true);
+        assert!(lint.stderr.is_empty() && lint.stdout.is_empty(), "{lint:?}");
+    }
+    let out = invoke(root, &["new", "123"], false);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("invalid package name '123'"),
+        "{out:?}"
+    );
+    let spaced = root.join("My Dir");
+    fs::create_dir(&spaced).unwrap();
+    let out = invoke(root, &["init", "My Dir"], false);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("pass --name NAME"),
+        "{out:?}"
+    );
+    let out = invoke(root, &["init", "My Dir", "--name", "my_dir"], true);
+    assert_eq!(
+        out.stdout,
+        b"initialized application package 'my_dir' in My Dir/\n"
+    );
+    assert!(
+        fs::read_to_string(spaced.join("shiki.toml"))
+            .unwrap()
+            .contains("name = \"my_dir\"")
+    );
+}

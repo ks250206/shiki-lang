@@ -741,7 +741,7 @@ pub struct TestOptions {
 }
 
 /// Any `Err(e)` or `None` that main returns fails the run with SHK-R011 and
-/// the error rendered as `println` would (ADR 0113).
+/// the error rendered as `println` would (ADR 0114).
 fn check_main_result(f: &Function, result: &crate::Ty, value: Value) -> Fallible<()> {
     match (result, value) {
         (crate::Ty::Result(..), Value::Variant(tag, fields, _)) if tag == "Err" => Err(
