@@ -266,7 +266,7 @@ export function catalog() {
     const [guideRaw, description] = descriptions[slug]
     const guide = guideRaw.includes('/') ? guideRaw : 'guide/' + guideRaw
     const category = MODULE_CATEGORY[slug] || 'core'
-    const usedAnchors = new Set()
+    const usedAnchors = new Set(['_top', 'examples', 'index', 'types', 'functions', 'macros', 'impls'])
 
     const types = []
     const typeMap = new Map()
@@ -364,7 +364,7 @@ export function catalog() {
       description: `${name} 型の組み込みメソッド一覧です。`,
       examples: [],
     }
-    const usedAnchors = new Set()
+    const usedAnchors = new Set(['_top', 'examples', 'index', 'methods'])
     const entries = rawEntries.map(item => {
       const dotIdx = item.name.lastIndexOf('.')
       const shortName = dotIdx >= 0 ? item.name.slice(dotIdx + 1) : item.name

@@ -35,6 +35,14 @@ test('Pages links, assets and README point inside the built project', () => {
     }
   }
   for (const name of ['shiki.wasm', 'shiki-lang.vsix', 'pagefind/pagefind.js']) check(name, '')
+  for (const file of pages.filter(p => p.startsWith('reference/std/'))) {
+    const html = readFileSync('dist/' + file, 'utf8')
+    const seen = new Set()
+    for (const [, id] of html.matchAll(/\bid="([^"]+)"/g)) {
+      assert.ok(!seen.has(id), `${file} has duplicate id="${id}"`)
+      seen.add(id)
+    }
+  }
 })
 
 test('published compatibility evidence matches the tested revision', () => {
