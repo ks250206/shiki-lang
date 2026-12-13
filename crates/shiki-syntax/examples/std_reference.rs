@@ -3,14 +3,106 @@ use serde_json::{Value, json};
 use shiki_syntax::{Function, Kind, Name, lex, parse, standard_module};
 use std::{collections::BTreeMap, fs};
 
+fn is_banner(text: &str) -> bool {
+    !text.is_empty()
+        && (text.starts_with("---")
+            || text.starts_with("===")
+            || text.chars().all(|c| c == '-' || c == '='))
+}
+
+/// Collect contiguous `//` doc comment lines directly preceding a 1-indexed declaration line.
+fn doc_above(lines: &[&str], decl_line: usize) -> String {
+    if decl_line <= 1 {
+        return String::new();
+    }
+    let mut collected = vec![];
+    let mut i = decl_line - 1;
+    while i > 0 {
+        i -= 1;
+        let trimmed = lines[i].trim();
+        let Some(rest) = trimmed.strip_prefix("//") else {
+            break;
+        };
+        let text = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
+        if is_banner(text) {
+            break;
+        }
+        collected.push(text);
+    }
+    collected.reverse();
+    collected.join("\n").trim().to_owned()
+}
+
+/// Collect the optional top-of-file overview comment directly after `module std.<name>`.
+fn module_doc(lines: &[&str]) -> String {
+    let Some(mod_idx) = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("module "))
+    else {
+        return String::new();
+    };
+    let mut i = mod_idx + 1;
+    while i < lines.len() && lines[i].trim().is_empty() {
+        i += 1;
+    }
+    let mut out = vec![];
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        let Some(rest) = trimmed.strip_prefix("//") else {
+            break;
+        };
+        let text = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
+        if is_banner(text) {
+            break;
+        }
+        out.push(text);
+        i += 1;
+    }
+    // Only treat the comment as module-level if followed by a blank line or `import`,
+    // otherwise it belongs to the first declaration.
+    if i < lines.len() {
+        let next = lines[i].trim();
+        if !next.is_empty() && !next.starts_with("import ") && !next.starts_with("// ---") {
+            return String::new();
+        }
+    }
+    out.join("\n").trim().to_owned()
+}
+
 fn describe(module: &str, src: &str) -> Value {
     let p = parse(src).unwrap();
     assert_eq!(p.module.as_deref(), Some(module));
     let tokens = lex(src).unwrap();
+    let lines: Vec<&str> = src.lines().collect();
     let mut entries = vec![];
-    let entry = |name: &Name, key: String, signature: String| {
-        let line = src[..name.span.start].lines().count();
-        json!({"name": key, "signature":signature, "line":line})
+    let decl_line =
+        |span_start: usize| src[..span_start].bytes().filter(|&b| b == b'\n').count() + 1;
+    let entry = |name: &Name,
+                 key: String,
+                 kind: &str,
+                 owner: Option<&str>,
+                 signature: String,
+                 members: Vec<String>,
+                 effects: Vec<String>| {
+        let line = decl_line(name.span.start);
+        let doc = doc_above(&lines, line);
+        let mut obj = json!({
+            "name": key,
+            "kind": kind,
+            "signature": signature,
+            "line": line,
+            "doc": doc,
+        });
+        if let Some(o) = owner {
+            obj["owner"] = json!(o);
+        }
+        if !members.is_empty() {
+            obj["members"] = json!(members);
+        }
+        if !effects.is_empty() {
+            obj["effects"] = json!(effects);
+        }
+        obj
     };
     // A variant or field can itself contain tuples, functions and type parameters.
     let member = |n: &Name| {
@@ -40,8 +132,17 @@ fn describe(module: &str, src: &str) -> Value {
     let declaration = |kind: &str, name: &Name, fields: Vec<String>| {
         let header = src[name.span.start..].split_once('{').unwrap().0.trim_end();
         let signature = format!("{kind} {header} {{ {} }}", fields.join(", "));
-        entry(name, name.text.clone(), signature)
+        entry(
+            name,
+            name.text.clone(),
+            kind,
+            None,
+            signature,
+            fields,
+            vec![],
+        )
     };
+    let mut public_struct_sigs: BTreeMap<String, (String, Vec<String>, bool)> = BTreeMap::new();
     for s in p.structs.iter().filter(|s| s.name.public) {
         let mut fields = s
             .fields
@@ -49,9 +150,17 @@ fn describe(module: &str, src: &str) -> Value {
             .filter(|(n, _)| n.public)
             .map(|(n, _)| member(n))
             .collect::<Vec<_>>();
-        if s.fields.len() != fields.len() {
+        let all_public = s.fields.len() == fields.len();
+        if !all_public {
             fields.push("…".into());
         }
+        let header = src[s.name.span.start..]
+            .split_once('{')
+            .unwrap()
+            .0
+            .trim_end()
+            .to_owned();
+        public_struct_sigs.insert(s.name.text.clone(), (header, fields.clone(), all_public));
         entries.push(declaration("struct", &s.name, fields));
     }
     for e in p.enums.iter().filter(|e| e.name.public) {
@@ -67,7 +176,11 @@ fn describe(module: &str, src: &str) -> Value {
         entries.push(entry(
             name,
             format!("{}!", name.text),
+            "macro",
+            None,
             format!("macro {header}"),
+            vec![],
+            vec![],
         ));
     }
     let mut function = |owner: Option<&Name>, f: &Function| {
@@ -75,13 +188,50 @@ fn describe(module: &str, src: &str) -> Value {
             return;
         }
         let name = &f.name;
+        if let Some(type_name) = name.text.strip_suffix("@try_from") {
+            // Synthesized checked-record constructor from a struct `invariant`.
+            if let Some((header, fields, all_public)) = public_struct_sigs.get(type_name)
+                && *all_public
+            {
+                let signature = format!(
+                    "fn try_from({}) -> Result[{header}, String]",
+                    fields.join(", ")
+                );
+                let line = decl_line(name.span.start);
+                let obj = json!({
+                    "name": format!("{type_name}.try_from"),
+                    "kind": "method",
+                    "owner": type_name,
+                    "signature": signature,
+                    "line": line,
+                    "doc": "不変条件（invariant）を検査して値を構築します。",
+                });
+                entries.push(obj);
+            }
+            return;
+        }
         let signature = src[name.span.start..f.body.span.start].trim_end();
         let prefix = if f.asynchronous { "async fn" } else { "fn" };
+        let kind = match (owner.is_some(), f.asynchronous) {
+            (true, true) => "async_method",
+            (true, false) => "method",
+            (false, true) => "async_fn",
+            (false, false) => "fn",
+        };
         let key = match owner {
             Some(t) => format!("{}.{}", t.text, name.text),
             None => name.text.clone(),
         };
-        entries.push(entry(name, key, format!("{prefix} {signature}")));
+        let effects: Vec<String> = f.effects.labels.iter().cloned().collect();
+        entries.push(entry(
+            name,
+            key,
+            kind,
+            owner.map(|t| t.text.as_str()),
+            format!("{prefix} {signature}"),
+            vec![],
+            effects,
+        ));
     };
     for f in &p.functions {
         function(None, f);
@@ -100,7 +250,7 @@ fn describe(module: &str, src: &str) -> Value {
         .iter()
         .map(|i| (&i.alias.text, &i.path))
         .collect::<BTreeMap<_, _>>();
-    json!({"entries":entries,"imports":imports})
+    json!({"entries": entries, "imports": imports, "doc": module_doc(&lines)})
 }
 
 fn main() {
@@ -143,5 +293,26 @@ fn keeps_overloads_effects_and_public_fields() {
                 .iter()
                 .any(|e| e["name"] == method)
         );
+    }
+    for file in fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/std")).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "shiki") {
+            continue;
+        }
+        let name = format!("std.{}", path.file_stem().unwrap().to_str().unwrap());
+        let src = standard_module(&name).unwrap();
+        let desc = describe(&name, src);
+        for item in desc["entries"].as_array().unwrap() {
+            let item_name = item["name"].as_str().unwrap();
+            let sig = item["signature"].as_str().unwrap().trim();
+            assert!(
+                !item_name.contains('@'),
+                "{name}: leaked internal {item_name}"
+            );
+            assert!(
+                sig != "fn" && sig != "async fn" && !sig.is_empty(),
+                "{name}.{item_name}: empty signature"
+            );
+        }
     }
 }
