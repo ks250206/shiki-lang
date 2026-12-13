@@ -437,3 +437,69 @@ fn main() effects { Console } {
         "Bag { index: Map{a: 4, b: 5}, items: [0, 1, 2, 3, 4] }\n"
     );
 }
+
+#[test]
+fn while_decreases_and_condition_break_preserve_live_locals() {
+    // P0-1: `decreases` runs after `cond` succeeds, so `cond` must not move `xs`
+    // even when `body` breaks or overwrites `xs`.
+    assert_eq!(
+        run(r#"
+fn main() effects { Console } {
+  let xs = [1, 2, 3]
+  while xs.len() > 0
+    decreases xs.len()
+  {
+    break
+  }
+  let mut ys = [4, 5]
+  while ys.len() > 0
+    decreases ys.len()
+  {
+    ys = []
+  }
+  println("ok")
+}
+"#),
+        "ok\n"
+    );
+
+    // P0-2: `break` inside an inner `while` condition exits the outer loop,
+    // so `xs` (read after the outer loop) must stay live through the inner `cond`.
+    assert_eq!(
+        run(r#"
+fn main() effects { Console } {
+  let mut xs = [1, 2, 3]
+  let mut done = false
+  while !done {
+    done = true
+    while ({ let _ = xs.push(4); break }) {
+      xs = [0]
+    }
+    xs = [9, 9]
+  }
+  println(xs.len())
+}
+"#),
+        "3\n"
+    );
+
+    // P2-1: impl method parameters also report caller-side shared argument copies.
+    let method_src = r#"
+struct Boxed { items: Array[Int] }
+impl Boxed {
+  fn append(self: Self, xs: Array[Int]) -> Array[Int] {
+    xs.push(self.items.len())
+  }
+}
+fn main() effects { Console } {
+  let b = Boxed { items: [1] }
+  let shared = [10, 20]
+  let out = b.append(shared)
+  println((shared.len(), out.len()))
+}
+"#;
+    let notes = copies(method_src);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].1, "xs.push(..)");
+    assert_eq!(notes[0].2, "argument");
+}

@@ -503,10 +503,13 @@ impl<'a> Liveness<'a> {
                     after: after.clone(),
                     back: back.clone(),
                 });
-                let body_in = self.expr(body, back);
-                let mut head = self.expr(c, union(body_in, after));
+                let mut body_in = self.expr(body, back);
+                if let Some(m) = &spec.decreases {
+                    body_in = self.contract(m, body_in);
+                }
                 self.loops.pop();
-                for clause in spec.invariants.iter().chain(&spec.decreases) {
+                let mut head = self.expr(c, union(body_in, after));
+                for clause in &spec.invariants {
                     head = self.contract(clause, head);
                 }
                 head
@@ -914,9 +917,7 @@ pub(crate) fn report(
             facts: HashMap::new(),
         };
         for (i, (n, _)) in f.params.iter().enumerate() {
-            if index < program.functions.len() {
-                r.state.insert(n.span, vec![Source::Param(index, i)]);
-            }
+            r.state.insert(n.span, vec![Source::Param(index, i)]);
         }
         r.expr(&f.body);
         for (key, mut list) in r.facts {
