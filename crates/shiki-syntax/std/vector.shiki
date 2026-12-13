@@ -654,17 +654,11 @@ fn dist_nodes_raw(l2: Bool, dim: Int, vectors: Array[F64], a: Int, b: Int) -> F6
   let ao = a * dim
   let bo = b * dim
   if l2 {
-    let mut sum = 0.0
-    for i in 0..<dim {
-      let d = vectors[ao + i] - vectors[bo + i]
-      sum += d * d
-    }
-    sum
-  } else {
-    let mut dot = 0.0
-    for i in 0..<dim { dot += vectors[ao + i] * vectors[bo + i] }
-    1.0 - dot
+    return l2_between(vectors, ao, vectors, bo, dim)
   }
+  let mut s = 0.0
+  for i in 0..<dim { s -= vectors[ao + i] * vectors[bo + i] }
+  if s != s { 1.0 / 0.0 } else { s }
 }
 
 fn hnsw_add_all(h: HnswIndex, ids: Array[String], vectors: Array[Array[F64]]) -> Result[HnswIndex, String] {

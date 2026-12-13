@@ -138,3 +138,28 @@ fn rebinds_and_tracked_autodiff_values_fall_back_safely() {
         None,
     );
 }
+
+#[test]
+fn numeric_cache_handles_empty_first_call_and_in_place_if_push() {
+    let source = r#"
+        fn sum_f64(xs: Array[F64]) -> F64 {
+          let mut s = 0.0
+          for i in 0..<xs.len() { s += xs[i] }
+          s
+        }
+        fn main() effects { Console } {
+          let empty: Array[F64] = []
+          println(sum_f64(empty))
+          let mut big: Array[F64] = []
+          for i in 0..<100 {
+            big = big.push(if i % 2 == 0 { 1.0 } else { 2.0 })
+          }
+          println(sum_f64(big))
+        }
+    "#;
+    let program = parse(source).unwrap();
+    let checked = check(&program).unwrap();
+    let mut out = Vec::new();
+    checked.run(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "0\n150\n");
+}

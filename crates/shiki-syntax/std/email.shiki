@@ -885,6 +885,24 @@ fn b64_decode(lines: Array[String], s: Int, e: Int) -> Result[Array[Int], String
     }
     buf_parts = buf_parts.push(line)
     buf_len += line_len
+    if line.contains("=") && buf_len >= 4 {
+      let text = buf_parts.join("")
+      let whole = text.len() - text.len() % 4
+      let mut j = 0
+      while j < whole {
+        let end = (j + chunk_limit()).min(whole)
+        let slice = if j == 0 && end == text.len() { text } else { text.substring(j, end).unwrap_or("") }
+        let piece = match Bytes.from_base64(slice) {
+          Ok(p) => p,
+          Err(_) => { return Err("invalid base64 in MIME body") },
+        }
+        out = out.concat(piece)
+        j = end
+      }
+      let rem = text.substring(whole, text.len()).unwrap_or("")
+      buf_parts = if rem.is_empty() { [] } else { [rem] }
+      buf_len = rem.len()
+    }
   }
   if buf_len > 0 {
     let text = buf_parts.join("")

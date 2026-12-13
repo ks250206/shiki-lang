@@ -232,7 +232,7 @@ pub(super) struct Template {
 
 pub(super) enum CacheEntry {
     Reject,
-    Compiled(Template),
+    Compiled(Vec<Template>),
 }
 
 pub(super) type Cache = HashMap<(usize, Span), CacheEntry>;
@@ -347,9 +347,11 @@ pub(super) fn run(
     if let Some(entry) = cache.get(&key) {
         match entry {
             CacheEntry::Reject => return None,
-            CacheEntry::Compiled(tmpl) => {
-                if let Some(res) = execute_template(tmpl, env) {
-                    return Some(res);
+            CacheEntry::Compiled(tmpls) => {
+                for tmpl in tmpls {
+                    if let Some(res) = execute_template(tmpl, env) {
+                        return Some(res);
+                    }
                 }
             }
         }
@@ -364,7 +366,7 @@ pub(super) fn run(
         dynamic_reject: false,
     };
     if compiler.statement_expr(expr).is_none() {
-        if !compiler.dynamic_reject {
+        if !compiler.dynamic_reject && !cache.contains_key(&key) {
             cache.insert(key, CacheEntry::Reject);
         }
         return None;
@@ -383,7 +385,17 @@ pub(super) fn run(
             .map(|c| (c.name.to_owned(), c.reg))
             .collect(),
     };
-    cache.insert(key, CacheEntry::Compiled(tmpl));
+    match cache.get_mut(&key) {
+        Some(CacheEntry::Compiled(tmpls)) => {
+            if tmpls.len() >= 4 {
+                tmpls.remove(0);
+            }
+            tmpls.push(tmpl);
+        }
+        _ => {
+            cache.insert(key, CacheEntry::Compiled(vec![tmpl]));
+        }
+    }
     // Move (don't clone) captures into registers: a uniquely held array must
     // stay unique. Restore every binding on errors too, for outer defers.
     for c in &captures {
@@ -496,9 +508,13 @@ impl<'a> Compiler<'a, '_> {
         self.captures.push(Capture { scope, name, reg });
         Some(reg)
     }
+    fn type_reject<T>(&mut self) -> Option<T> {
+        self.dynamic_reject = true;
+        None
+    }
     fn assign(&mut self, d: Reg, s: Reg) -> Option<()> {
         if d.ty != s.ty || d.ty == EmptyArray {
-            return None;
+            return self.type_reject();
         }
         self.emit(match d.ty {
             Scalar(_) => Op::Copy(d.id, s.id),
@@ -514,9 +530,11 @@ impl<'a> Compiler<'a, '_> {
         Some(d)
     }
     fn load(&mut self, a: Reg, i: Reg, span: Span) -> Option<Reg> {
-        let Array(k) = a.ty else { return None };
+        let Array(k) = a.ty else {
+            return self.type_reject();
+        };
         if i.ty != Scalar(Int) {
-            return None;
+            return self.type_reject();
         }
         let d = self.reg(Scalar(k));
         self.emit(Op::Load(d.id, a.id, i.id, span));
@@ -550,7 +568,7 @@ impl<'a> Compiler<'a, '_> {
                 let d = self.lookup(n)?;
                 let item = self.expr(&args[0])?;
                 let Scalar(item_k) = item.ty else {
-                    return None;
+                    return self.type_reject();
                 };
                 match d.ty {
                     Array(k) if k == item_k => {}
@@ -569,7 +587,7 @@ impl<'a> Compiler<'a, '_> {
                             }
                         }
                     }
-                    _ => return None,
+                    _ => return self.type_reject(),
                 }
                 self.emit(Op::Push(d.id, item.id));
             }
@@ -589,7 +607,7 @@ impl<'a> Compiler<'a, '_> {
                 };
                 if let Some(i) = index {
                     if value.ty != old.ty {
-                        return None;
+                        return self.type_reject();
                     }
                     self.emit(Op::Store(d.id, i.id, value.id));
                 } else {
@@ -658,7 +676,7 @@ impl<'a> Compiler<'a, '_> {
                 let counter = self.snapshot(lo)?;
                 let limit = self.snapshot(hi)?;
                 if counter.ty != Scalar(Int) || limit.ty != Scalar(Int) {
-                    return None;
+                    return self.type_reject();
                 }
                 match &p.kind {
                     PatKind::Bind(n) => self.locals.push((&n.text, counter)),
@@ -747,7 +765,7 @@ impl<'a> Compiler<'a, '_> {
     fn condition(&mut self, c: &'a Expr) -> Option<usize> {
         let r = self.expr(c)?;
         if r.ty != Scalar(Bool) {
-            return None;
+            return self.type_reject();
         }
         let pc = self.pc();
         self.emit(Op::Branch(r.id, false, 0));
@@ -789,7 +807,7 @@ impl<'a> Compiler<'a, '_> {
             Binary(op, x, y) if matches!(op.as_str(), "&&" | "||") => {
                 let d = self.snapshot(x)?;
                 if d.ty != Scalar(Bool) {
-                    return None;
+                    return self.type_reject();
                 }
                 let pc = self.pc();
                 self.emit(Op::Branch(d.id, op == "||", 0));
@@ -837,7 +855,12 @@ impl<'a> Compiler<'a, '_> {
                         self.emit(Op::IsFiniteF64(d.id, x.id));
                         Some(d)
                     }
-                    _ => None,
+                    _ => {
+                        if !self.captures.is_empty() {
+                            self.dynamic_reject = true;
+                        }
+                        None
+                    }
                 }
             }
             Method(x, n, args) if args.len() == 1 => {
@@ -854,7 +877,12 @@ impl<'a> Compiler<'a, '_> {
                         self.emit(Op::MaxF64(d.id, x.id, y.id));
                         Some(d)
                     }
-                    _ => None,
+                    _ => {
+                        if !self.captures.is_empty() {
+                            self.dynamic_reject = true;
+                        }
+                        None
+                    }
                 }
             }
             Unary(op, x) => {
@@ -874,7 +902,7 @@ impl<'a> Compiler<'a, '_> {
                         let ones = self.constant(Int, u64::MAX);
                         self.binary("^", x, ones, e.span)
                     }
-                    _ => None,
+                    _ => self.type_reject(),
                 }
             }
             _ => None,
@@ -887,9 +915,11 @@ impl<'a> Compiler<'a, '_> {
     }
     fn binary(&mut self, op: &str, x: Reg, y: Reg, span: Span) -> Option<Reg> {
         if x.ty != y.ty {
-            return None;
+            return self.type_reject();
         }
-        let Scalar(k) = x.ty else { return None };
+        let Scalar(k) = x.ty else {
+            return self.type_reject();
+        };
         let (out_k, inst) = match (k, op) {
             (Int, "+") => (Int, Op::AddI64(0, x.id, y.id, span)),
             (Int, "-") => (Int, Op::SubI64(0, x.id, y.id, span)),
@@ -916,7 +946,7 @@ impl<'a> Compiler<'a, '_> {
             (Float, "!=") => (Bool, Op::NeF64(0, x.id, y.id)),
             (_, "==") => (Bool, Op::EqU64(0, x.id, y.id)),
             (_, "!=") => (Bool, Op::NeU64(0, x.id, y.id)),
-            _ => return None,
+            _ => return self.type_reject(),
         };
         let d = self.reg(Scalar(out_k));
         let inst = match inst {

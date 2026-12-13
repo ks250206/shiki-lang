@@ -363,8 +363,6 @@ impl Checked<'_> {
             policy,
             depth: 0,
             expr_depth: 0,
-            #[cfg(not(target_family = "wasm"))]
-            visit_ticks: 0,
             console: vec![],
             handlers: vec![],
             measures: vec![],
@@ -411,8 +409,6 @@ impl Checked<'_> {
                 policy: &crate::Policy::default(),
                 depth: 0,
                 expr_depth: 0,
-                #[cfg(not(target_family = "wasm"))]
-                visit_ticks: 0,
                 console: vec![],
                 handlers: vec![],
                 measures: vec![],
@@ -449,8 +445,6 @@ struct Vm<'a> {
     out: &'a mut dyn Write,
     depth: usize,
     expr_depth: usize,
-    #[cfg(not(target_family = "wasm"))]
-    visit_ticks: u8,
     measures: Vec<(Span, i64)>,
     console: Vec<Console>,
     handlers: Vec<(String, Value)>,
@@ -869,10 +863,7 @@ impl Vm<'_> {
     #[cfg(not(target_family = "wasm"))]
     fn visit(&mut self, expr: &Expr, env: &Env) -> Result<(), Exit> {
         if !self.control.deadlines.is_empty() || !self.control.groups.is_empty() {
-            self.visit_ticks = self.visit_ticks.wrapping_add(1);
-            if self.visit_ticks == 0 {
-                self.check_cancelled(expr.span)?;
-            }
+            self.check_cancelled(expr.span)?;
         }
         if let Some(debugger) = &self.control.debugger {
             let mut locals = BTreeMap::new();
@@ -1441,8 +1432,6 @@ impl Session {
             out,
             depth: 0,
             expr_depth: 0,
-            #[cfg(not(target_family = "wasm"))]
-            visit_ticks: 0,
             console: vec![],
             handlers: vec![],
             measures: vec![],
@@ -1513,7 +1502,8 @@ pub(crate) fn self_mutate<'a>(name: &Name, value: &'a Expr) -> Option<SelfMut<'a
 }
 
 /// Expressions that cannot change a local variable while they are evaluated:
-/// no blocks, branches or loops (closures cannot capture mutable locals).
+/// no statements, loops or assignments (closures cannot capture mutable locals;
+/// pure single-tail blocks, `if` and `match` are allowed).
 fn cannot_assign(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Lit(_) | ExprKind::Var(_) | ExprKind::Closure(_) | ExprKind::Continue => true,
@@ -1529,6 +1519,9 @@ fn cannot_assign(e: &Expr) -> bool {
         | ExprKind::Unary(_, a)
         | ExprKind::Construct(_, a, _)
         | ExprKind::Try(a) => cannot_assign(a),
+        ExprKind::Block(stmts, tail) => {
+            stmts.is_empty() && tail.as_deref().is_none_or(cannot_assign)
+        }
         ExprKind::If(c, yes, no) => {
             cannot_assign(c) && cannot_assign(yes) && no.as_deref().is_none_or(cannot_assign)
         }

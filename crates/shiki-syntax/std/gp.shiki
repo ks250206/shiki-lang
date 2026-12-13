@@ -158,7 +158,7 @@ pub fn optimize_hyperparameters(x: Array[Array[F64]], y: Array[F64], kernel: Ker
   let mut centered: Array[F64] = []
   for v in y {
     let c = v - mean
-    if !c.is_finite() { return Err("targets are too widely spread to fit") }
+    if !c.is_finite() { return Err("log marginal likelihood is not finite") }
     centered = centered.push(c)
   }
   let centered_snap = centered
