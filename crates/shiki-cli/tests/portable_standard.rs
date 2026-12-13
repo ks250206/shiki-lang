@@ -500,6 +500,7 @@ fn main() effects { Console } { println(run()) }
 
 #[test]
 <<<<<<< HEAD
+<<<<<<< HEAD
 #[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn portable_random_streams_agree_bit_for_bit() {
     // Issue #119: one SplitMix64 kernel and one fdlibm log/exp/cos on every
@@ -721,4 +722,78 @@ fn main() effects { Console } { println(run()) }
             None => first = Some(output.stdout),
         }
     }
+}
+
+#[test]
+#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
+fn portable_vector_search_chunking_and_bm25_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.vector
+
+fn ids(hits: Array[vector.SearchHit]) -> String {
+  hits.iter().map(fn(h: vector.SearchHit) { h.id + "=" + h.score.to_fixed(6).unwrap_or("?") }).collect().join(",")
+}
+
+fn run() -> Result[String, String] {
+  let mut ids_in: Array[String] = []
+  let mut rows: Array[Array[F64]] = []
+  for i in 0..<60 {
+    let t = i.to_f64()
+    ids_in = ids_in.push("p" + i.to_string())
+    rows = rows.push([(t * 0.37).sin(), (t * 0.11).cos(), (t * 0.05) - 1.0, 0.25])
+  }
+  let exact = vector.index(4, vector.Cosine)?.add_batch(ids_in, rows)?
+  let config = vector.HnswConfig { m: 4, ef_construction: 16, ef_search: 16, seed: 2026 }
+  let approx = vector.hnsw(4, vector.Cosine, config)?.add_batch(ids_in, rows)?.remove("p3")?
+  let restored = vector.hnsw_from_json(approx.to_json()?)?
+  assert restored.to_json()? == approx.to_json()?
+  assert vector.from_json(exact.to_json()?)?.to_json()? == exact.to_json()?
+  let q = [0.3, 0.9, -0.5, 0.25]
+  let chunks = vector.texts(vector.chunk_sentences("吾輩は猫である。名前はまだ無い。どこで生れたか見当がつかぬ！Is it? Yes.", 18, 1)?)
+  let bm = vector.bm25(vector.bm25_options())?.add_batch(["a", "b", "c"], ["東京の天気は晴れ", "大阪の天気は雨", "quick brown fox"])?
+  let fused = vector.hybrid_search(exact.search(q, 5)?, approx.search(q, 5)?, 4)?
+  Ok([
+    vector.cosine([1.0, 2.0], [2.0, 1.0])?.to_fixed(12).unwrap_or("?"),
+    vector.l2([0.0, 0.0], [3.0, 4.0])?.to_string(),
+    ids(exact.search(q, 3)?),
+    ids(restored.search_ef(q, 3, 60)?),
+    chunks.join("|"),
+    bm.search("天気", 2)?.len().to_string(),
+    bm.search("東京", 2)?[0].id,
+    ids(fused),
+  ].join("\n"))
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    let mut outputs = vec![];
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        outputs.push(String::from_utf8(output.stdout).unwrap());
+    }
+    assert_eq!(
+        outputs[0],
+        "Ok(0.800000000000\n5\n\
+p1=0.969202,p8=0.969000,p2=0.958246\n\
+p1=0.969202,p8=0.969000,p2=0.958246\n\
+吾輩は猫である。名前はまだ無い。|どこで生れたか見当がつかぬ！|Is it? Yes.\n\
+2\na\n\
+p1=0.032787,p8=0.032258,p2=0.031746,p7=0.031250)\n"
+    );
+    assert_eq!(outputs[1], outputs[0], "native");
+    assert_eq!(outputs[2], outputs[0], "wasm");
 }

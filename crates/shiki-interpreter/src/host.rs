@@ -551,7 +551,10 @@ impl Policy {
             tokio::time::sleep(Duration::from_millis(ms)).await;
             return Ok(Value::Lit(Literal::Unit));
         }
-        if matches!(name, "Ai.embed" | "Ai.rerank" | "Ai.tool") {
+        if matches!(
+            name,
+            "Ai.embed" | "Ai.embed_batch" | "Ai.rerank" | "Ai.tool"
+        ) {
             return self.ai_request(name, a, schema).await;
         }
         if matches!(name, "Ai.generate_int" | "Ai.generate" | "Ai.chat") {

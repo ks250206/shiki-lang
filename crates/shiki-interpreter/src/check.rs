@@ -1115,12 +1115,16 @@ impl Checker<'_> {
                     _ => ("Database", vec![Str, ints()], data),
                 }
             }
-            op @ ("Ai.generate_int" | "Ai.embed" | "Ai.rerank" | "Ai.stream" | "Ai.next"
-            | "Ai.cancel") => {
+            op @ ("Ai.generate_int" | "Ai.embed" | "Ai.embed_batch" | "Ai.rerank" | "Ai.stream"
+            | "Ai.next" | "Ai.cancel") => {
                 self.require("LLM", n.span)?;
                 let stream = Ty::Resource("AiStream");
                 let (args, result) = match op {
                     "Ai.embed" => (vec![Str], Ty::Array(Box::new(Ty::F64))),
+                    "Ai.embed_batch" => (
+                        vec![Ty::Array(Box::new(Str))],
+                        Ty::Array(Box::new(Ty::Array(Box::new(Ty::F64)))),
+                    ),
                     "Ai.rerank" => (
                         vec![Str, Ty::Array(Box::new(Str))],
                         Ty::Array(Box::new(Ty::Named(TUPLE.into(), vec![Int, Ty::F64]))),

@@ -88,6 +88,7 @@ pub fn standard_module(path: &str) -> Option<&'static str> {
         "std.expr" => Some(include_str!("../std/expr.shiki")),
         "std.fsm" => Some(include_str!("../std/fsm.shiki")),
         "std.diag" => Some(include_str!("../std/diag.shiki")),
+        "std.vector" => Some(include_str!("../std/vector.shiki")),
         _ => None,
     }
 }

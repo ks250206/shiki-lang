@@ -387,6 +387,7 @@ impl Server {
                     "logits_i8",
                     "quantize_i8",
                     "embed",
+                    "embed_batch",
                     "rerank",
                     "stream",
                     "next",

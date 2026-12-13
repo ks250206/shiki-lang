@@ -29,7 +29,7 @@ description: 12 種類の組み込みエフェクトを型検査と実行権限�
 | `Database` | `Sql.query_params`、`Sql.transaction_params` | インメモリの `sqlite` または [永続データベースの database](../../guide/database/) |
 | `Process` | `Process.run`、`Process.spawn` | [実行ファイルと引数](../../guide/async/)を前者は `processes`、後者は `spawns` に指定 |
 | `Serial` | `Serial.open`、`Serial.read`、`Serial.write` | [使用するポート名](../../guide/serial/)を `serial_ports` に列挙 |
-| `LLM` | `Ai.generate`、`Ai.embed`、`Ai.stream` | `Network` の宣言と `network` の許可に加えて [操作ごとの接続設定](../../guide/ai-services/) |
+| `LLM` | `Ai.generate`、`Ai.embed`、`Ai.embed_batch`、`Ai.stream` | `Network` の宣言と `network` の許可に加えて [操作ごとの接続設定](../../guide/ai-services/) |
 | `Unsafe` | `C.abs`、`extern "C"`、`Wit.apply`、`Wit.call` | [C 関数](../../guide/async/)は `c_abs`・`c_functions`、[WIT](../../guide/wit/) は `wit`・`wit_modules` |
 
 現在の検査では、時計の読み取りと明示的な待機の `Task.sleep` に `Clock` が必要です。`Task.timeout` で期限を与えること自体は `Async` に含まれます。時間や実行順序への依存がすべて `Clock` に現れるわけではありません。
