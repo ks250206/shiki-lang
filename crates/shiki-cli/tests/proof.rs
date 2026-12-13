@@ -302,7 +302,7 @@ const ARRAY_BAD: &[(&str, &str)] = &[
         "assertion",
     ),
     (
-        "fn f()->Array[Int]\n{let mut a=[1]\na[{a=[]\n0}]=2\na}",
+        "fn f()->Array[Int] ensures result.len() >= 0\n{let mut a=[1]\na[{a=[]\n0}]=2\na}",
         "array bounds",
     ),
 ];
