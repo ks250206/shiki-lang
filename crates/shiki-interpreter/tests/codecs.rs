@@ -377,7 +377,7 @@ fn main() {
     .unwrap();
 }
 
-// ADR 0076: option-driven CSV keeps the Array[Row] schema rule and needs
+// ADR 0079: option-driven CSV keeps the Array[Row] schema rule and needs
 // std.csv.Options, which a program obtains by importing std.csv.
 #[test]
 fn csv_options_codecs_check_schema_options_and_arity() {

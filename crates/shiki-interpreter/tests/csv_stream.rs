@@ -1,5 +1,5 @@
 #![cfg(not(target_family = "wasm"))]
-//! The `Fs.csv` record stream and `std.csv` reader (ADR 0076).
+//! The `Fs.csv` record stream and `std.csv` reader (ADR 0079).
 use serde_json::{Value, json};
 use shiki_interpreter::{Policy, check};
 use shiki_syntax::load;
@@ -269,4 +269,34 @@ fn the_stream_needs_the_read_grant_and_checked_effects() {
     }
     let ok = "async fn good(stream: CsvRecords) -> Result[Option[Array[Option[String]]], String] effects { Async, FileSystem } { await Fs.next_record(stream) }";
     assert!(check(&shiki_syntax::parse(ok).unwrap()).is_ok());
+}
+
+#[test]
+fn stray_unquoted_quotes_and_invalid_decimal_options_fail_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    // Stray quote inside an unquoted cell followed by many valid rows must
+    // fail on record 1 with the parser error, not swallow into a byte-limit error.
+    let mut stray = String::from("a\"b,c\n");
+    for _ in 0..200 {
+        stray.push_str("1,2\n");
+    }
+    fs::write(base.join("stray.csv"), stray).unwrap();
+    fs::write(base.join("bom_quoted.csv"), "\u{feff}\"a\nb\",c\n1,2\n").unwrap();
+    fs::write(base.join("ok.csv"), "a,b\n1,2\n").unwrap();
+    run(
+        base,
+        json!({"read_root":".","file_limit":64}),
+        r#"
+  let s = (await Fs.csv("stray.csv", ',', '"'))?
+  assert (await Fs.next_record(s)) == Err("CSV record 1: unexpected quote or data after closing quote")
+  let b = (await Fs.csv("bom_quoted.csv", ',', '"'))?
+  assert (await Fs.next_record(b))? == Some([Some("a\nb"), Some("c")])
+  assert (await Fs.next_record(b))? == Some([Some("1"), Some("2")])
+  assert (await Fs.next_record(b))? == None
+  assert (await csv.open("ok.csv", csv.options().with_decimal('x'))).err() == Some("invalid CSV delimiter or decimal separator")
+  assert (await csv.open("ok.csv", csv.options().with_delimiter(';').with_decimal(';'))).err() == Some("invalid CSV delimiter or decimal separator")
+  assert (await csv.open("ok.csv", csv.options().with_quote('.'))).err() == Some("CSV quote must differ from the decimal separator")
+"#,
+    );
 }

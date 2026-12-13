@@ -1,4 +1,4 @@
-//! Option-driven CSV codecs (ADR 0076). `std.csv.Options` is an ordinary
+//! Option-driven CSV codecs (ADR 0079). `std.csv.Options` is an ordinary
 //! record of the standard module, so a program imports std.csv to name it.
 use super::*;
 

@@ -1,6 +1,6 @@
 module std.csv
 
-// CSV dialect and column mapping (ADR 0076). Pass these options to the
+// CSV dialect and column mapping (ADR 0079). Pass these options to the
 // typed codecs `Csv.decode_options`, `Csv.encode_options`,
 // `Csv.decode_record` and `Csv.records`, or to `open` for a file stream.
 //
@@ -84,6 +84,12 @@ pub struct Reader {
 // stream accepts a leading UTF-8 BOM. Each record, without its line end, is
 // limited like a line of `fs.open_lines`.
 pub async fn open(path: String, opts: Options) -> Result[Reader, String] effects { Async, FileSystem } {
+  if (opts.decimal != '.' && opts.decimal != ',') || opts.delimiter == opts.decimal {
+    return Err("invalid CSV delimiter or decimal separator")
+  }
+  if opts.quote == opts.decimal {
+    return Err("CSV quote must differ from the decimal separator")
+  }
   let records = (await Fs.csv(path, opts.delimiter, opts.quote))?
   if !opts.header {
     return Ok(Reader { records: records, header: [], options: opts })

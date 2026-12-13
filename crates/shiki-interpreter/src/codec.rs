@@ -1002,6 +1002,10 @@ impl Dialect {
         })
     }
 
+    pub(crate) fn delimiter(self) -> char {
+        self.delimiter
+    }
+
     pub(crate) fn quote(self) -> u8 {
         self.quote
     }

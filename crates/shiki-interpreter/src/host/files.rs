@@ -165,11 +165,85 @@ impl Records {
                 index,
             } => (reader, *dialect, index),
         };
-        // Quotes toggle at the byte level. UTF-8 never reuses an ASCII byte
-        // inside a multibyte scalar, and a doubled quote toggles twice.
+        // Track RFC 4180 field-start quoting so a stray quote inside an
+        // unquoted cell does not swallow following records.
+        #[derive(Clone, Copy)]
+        enum Scan {
+            FieldStart,
+            Unquoted,
+            Quoted,
+            QuotedEnd,
+        }
         let quote = dialect.quote();
+        let mut delim_buf = [0u8; 4];
+        let delim = dialect.delimiter().encode_utf8(&mut delim_buf).as_bytes();
+        let mut state = Scan::FieldStart;
+        let mut delim_match = 0usize;
+        let mut step = |b: u8| -> bool {
+            match state {
+                Scan::FieldStart => {
+                    delim_match = 0;
+                    if b == quote {
+                        state = Scan::Quoted;
+                    } else if b == b'\n' {
+                        return true;
+                    } else if b == delim[0] {
+                        if delim.len() == 1 {
+                            state = Scan::FieldStart;
+                        } else {
+                            delim_match = 1;
+                            state = Scan::Unquoted;
+                        }
+                    } else {
+                        state = Scan::Unquoted;
+                    }
+                }
+                Scan::Unquoted => {
+                    if b == b'\n' {
+                        return true;
+                    }
+                    if delim.len() == 1 {
+                        if b == delim[0] {
+                            state = Scan::FieldStart;
+                        }
+                    } else if b == delim[delim_match] {
+                        delim_match += 1;
+                        if delim_match == delim.len() {
+                            delim_match = 0;
+                            state = Scan::FieldStart;
+                        }
+                    } else {
+                        delim_match = usize::from(b == delim[0]);
+                    }
+                }
+                Scan::Quoted => {
+                    if b == quote {
+                        state = Scan::QuotedEnd;
+                    }
+                }
+                Scan::QuotedEnd => {
+                    if b == quote {
+                        state = Scan::Quoted;
+                    } else if b == b'\n' {
+                        return true;
+                    } else if b == delim[0] {
+                        if delim.len() == 1 {
+                            state = Scan::FieldStart;
+                        } else {
+                            delim_match = 1;
+                            state = Scan::Unquoted;
+                        }
+                    } else {
+                        delim_match = 0;
+                        state = Scan::Unquoted;
+                    }
+                }
+            }
+            false
+        };
+        const BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
+        let mut bom = if *index == 0 { 0 } else { 3 };
         let mut data = Vec::new();
-        let mut quoted = false;
         loop {
             let buffer = reader.fill_buf()?;
             if buffer.is_empty() {
@@ -178,9 +252,18 @@ impl Records {
             let mut used = buffer.len();
             let mut ended = false;
             for (i, &b) in buffer.iter().enumerate() {
-                if b == quote {
-                    quoted = !quoted;
-                } else if b == b'\n' && !quoted {
+                if bom < 3 {
+                    if b == BOM[bom] {
+                        bom += 1;
+                        continue;
+                    }
+                    let matched = bom;
+                    bom = 3;
+                    for &prev in &BOM[..matched] {
+                        let _ = step(prev);
+                    }
+                }
+                if step(b) {
                     used = i + 1;
                     ended = true;
                     break;
