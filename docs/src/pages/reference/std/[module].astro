@@ -1,0 +1,366 @@
+---
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro'
+import { catalog } from '../../../standard-library.mjs'
+import {
+  encodePlaygroundCode,
+  formatDoc,
+  formatTypeDefinition,
+  highlightCode,
+  highlightSignature,
+} from '../../../shiki-highlight.mjs'
+
+export function getStaticPaths() {
+  const data = catalog()
+  return data.groups.map(mod => ({
+    params: { module: mod.slug },
+    props: { mod, data },
+  }))
+}
+
+const { mod, data } = Astro.props
+const base = import.meta.env.BASE_URL
+const sourceBase = `https://github.com/ks250206/shiki-lang/blob/main/crates/shiki-syntax/std/${mod.file}`
+const categoryInfo = data.categories.find(c => c.id === mod.category)
+const siblings = data.groups.filter(g => g.category === mod.category)
+
+const localTypes = new Set(mod.types.map(t => t.name))
+const sigCtx = {
+  baseUrl: base,
+  localTypes,
+  imports: mod.imports,
+  allModuleTypes: data.allModuleTypes,
+  builtinTypes: data.builtinNames,
+}
+
+const methodCount =
+  mod.types.reduce((n, t) => n + t.methods.length, 0) + mod.orphanImpls.length
+
+const headings = [
+  ...(mod.examples.length ? [{ depth: 2, slug: 'examples', text: 'コード例' }] : []),
+  { depth: 2, slug: 'index', text: 'API インデックス' },
+  ...(mod.types.length
+    ? [
+        { depth: 2, slug: 'types', text: `型とメソッド (${mod.types.length})` },
+        ...mod.types.map(t => ({ depth: 3, slug: t.anchor, text: `${t.kind} ${t.name}` })),
+      ]
+    : []),
+  ...(mod.functions.length
+    ? [{ depth: 2, slug: 'functions', text: `関数 (${mod.functions.length})` }]
+    : []),
+  ...(mod.macros.length
+    ? [{ depth: 2, slug: 'macros', text: `マクロ (${mod.macros.length})` }]
+    : []),
+  ...(mod.orphanImpls.length
+    ? [{ depth: 2, slug: 'impls', text: `追加メソッド (${mod.orphanImpls.length})` }]
+    : []),
+]
+
+const sidebar = [
+  {
+    label: '標準ライブラリ',
+    items: [
+      { label: '← モジュール一覧に戻る', link: '/reference/std/' },
+      { label: '使い方ガイドを読む', link: `/${mod.guide}/` },
+    ],
+  },
+  {
+    label: categoryInfo ? categoryInfo.title : '関連モジュール',
+    items: siblings.map(s => ({
+      label: s.name,
+      link: `/reference/std/${s.slug}/`,
+    })),
+  },
+]
+---
+<StarlightPage
+  frontmatter={{
+    title: mod.name,
+    description: mod.description,
+  }}
+  headings={headings}
+  sidebar={sidebar}
+>
+  <div class="api-page not-content">
+    <nav class="api-breadcrumb" aria-label="パンくずリスト">
+      <a href={`${base}reference/std/`}>標準ライブラリ</a>
+      <span aria-hidden="true">/</span>
+      {categoryInfo && (
+        <>
+          <a href={`${base}reference/std/#cat-${categoryInfo.id}`}>{categoryInfo.title}</a>
+          <span aria-hidden="true">/</span>
+        </>
+      )}
+      <strong>{mod.name}</strong>
+    </nav>
+
+    <header class="api-hero">
+      <p class="api-lead">{mod.description}</p>
+      {mod.moduleDoc && <div class="api-doc" set:html={formatDoc(mod.moduleDoc)} />}
+
+      <div class="api-badges">
+        {mod.effects.length === 0 ? (
+          <span class="api-badge api-badge-pure">純粋・4ターゲット共通</span>
+        ) : (
+          <span class="api-badge api-badge-effect">effects &#123; {mod.effects.join(', ')} &#125;</span>
+        )}
+        {mod.types.length > 0 && <span class="api-badge">型 {mod.types.length}</span>}
+        {mod.functions.length > 0 && <span class="api-badge">関数 {mod.functions.length}</span>}
+        {methodCount > 0 && <span class="api-badge">メソッド {methodCount}</span>}
+        {mod.macros.length > 0 && <span class="api-badge">マクロ {mod.macros.length}</span>}
+      </div>
+
+      <div class="api-import-bar">
+        <code><span class="tk-kw">import</span> <span class="tk-mod">{mod.name}</span></code>
+        <button type="button" class="api-copy-btn" data-copy={`import ${mod.name}`}>コピー</button>
+        <div class="api-hero-links">
+          <a href={`${base}${mod.guide}/`}>ガイドを読む →</a>
+          <a href={sourceBase} target="_blank" rel="noopener">GitHub ソース ↗</a>
+        </div>
+      </div>
+
+      {Object.keys(mod.imports).length > 0 && (
+        <div class="api-deps">
+          <span>参照モジュール:</span>
+          {Object.entries(mod.imports).map(([alias, target]) => {
+            const targetStr = String(target)
+            const targetSlug = targetStr.startsWith('std.') ? targetStr.slice(4) : null
+            return targetSlug ? (
+              <a class="api-dep-pill" href={`${base}reference/std/${targetSlug}/`}>
+                {targetStr}{alias !== targetSlug ? ` as ${alias}` : ''}
+              </a>
+            ) : (
+              <span class="api-dep-pill">{targetStr}</span>
+            )
+          })}
+        </div>
+      )}
+    </header>
+
+    {mod.examples.length > 0 && (
+      <section class="api-section">
+        <h2 id="examples">コード例</h2>
+        <div class="api-examples">
+          {mod.examples.map(ex => (
+            <article class="api-example-card">
+              <div class="api-example-head">
+                <div class="api-example-title">
+                  <strong>{ex.title}</strong>
+                  {ex.sourceGuide && (
+                    <a class="api-example-src" href={`${base}${ex.sourceGuide}/`}>
+                      ガイド「{ex.sourceTitle}」より →
+                    </a>
+                  )}
+                </div>
+                <div class="api-example-actions">
+                  <button type="button" class="api-copy-btn" data-copy={ex.code}>コピー</button>
+                  {ex.runnable && (
+                    <a
+                      class="api-play-btn"
+                      href={`${base}playground/?code=${encodePlaygroundCode(ex.code)}`}
+                    >
+                      Playground で試す ↗
+                    </a>
+                  )}
+                </div>
+              </div>
+              <pre class="api-code"><code set:html={highlightCode(ex.code)} /></pre>
+              {ex.output != null && (
+                <div class="api-output">
+                  <span class="api-output-label">実行結果</span>
+                  <pre><code>{ex.output}</code></pre>
+                </div>
+              )}
+            </article>
+          ))}
+        </div>
+      </section>
+    )}
+
+    <section class="api-section">
+      <h2 id="index">API インデックス</h2>
+      <div class="api-index-box">
+        {mod.types.length > 0 && (
+          <div class="api-index-group">
+            <div class="api-index-label">型とメソッド</div>
+            <ul class="api-index-list">
+              {mod.types.map(t => (
+                <li>
+                  <a href={`#${t.anchor}`} class="api-idx-type">
+                    <span class={`api-kind api-kind-${t.kind}`}>{t.kind}</span>
+                    <span>{t.name}</span>
+                  </a>
+                  {t.methods.length > 0 && (
+                    <ul class="api-index-sub">
+                      {t.methods.map(m => (
+                        <li>
+                          <a href={`#${m.anchor}`}>
+                            <span class="api-idx-fn">{m.shortName}</span>
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {mod.functions.length > 0 && (
+          <div class="api-index-group">
+            <div class="api-index-label">関数</div>
+            <ul class="api-index-list api-index-cols">
+              {mod.functions.map(f => (
+                <li>
+                  <a href={`#${f.anchor}`}>
+                    <span class="api-kind api-kind-fn">{f.kind === 'async_fn' ? 'async' : 'fn'}</span>
+                    <span>{f.name}</span>
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {mod.macros.length > 0 && (
+          <div class="api-index-group">
+            <div class="api-index-label">マクロ</div>
+            <ul class="api-index-list api-index-cols">
+              {mod.macros.map(m => (
+                <li>
+                  <a href={`#${m.anchor}`}>
+                    <span class="api-kind api-kind-macro">macro</span>
+                    <span>{m.name}</span>
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    </section>
+
+    {mod.types.length > 0 && (
+      <section class="api-section">
+        <h2 id="types">型とメソッド</h2>
+        {mod.types.map(t => (
+          <article class="api-type-card" id={t.anchor}>
+            <div class="api-item-head">
+              <div class="api-item-title">
+                <span class={`api-kind api-kind-${t.kind}`}>{t.kind}</span>
+                <h3>{t.name}</h3>
+              </div>
+              <div class="api-item-links">
+                <a href={`#${t.anchor}`} aria-label={`${t.name} へのパーマリンク`}>#</a>
+                <a href={`${sourceBase}#L${t.line}`} target="_blank" rel="noopener">実装 L{t.line} ↗</a>
+              </div>
+            </div>
+            <pre class="api-sig"><code set:html={highlightSignature(formatTypeDefinition(t), { ...sigCtx, declName: t.name })} /></pre>
+            {t.doc && <div class="api-doc" set:html={formatDoc(t.doc)} />}
+
+            {t.methods.length > 0 && (
+              <div class="api-impl-block">
+                <div class="api-impl-heading">
+                  <code><span class="tk-kw">impl</span> <span class="tk-type">{t.name}</span></code>
+                  <span>{t.methods.length} メソッド</span>
+                </div>
+                <div class="api-method-list">
+                  {t.methods.map(m => (
+                    <div class="api-item" id={m.anchor}>
+                      <div class="api-item-row">
+                        <pre class="api-sig api-sig-inline"><code set:html={highlightSignature(m.signature, { ...sigCtx, declName: m.shortName })} /></pre>
+                        <div class="api-item-links">
+                          {m.effects.length > 0 && (
+                            <span class="api-badge api-badge-effect api-badge-sm">{m.effects.join(', ')}</span>
+                          )}
+                          <a href={`#${m.anchor}`} aria-label={`${m.name} へのパーマリンク`}>#</a>
+                          <a href={`${sourceBase}#L${m.line}`} target="_blank" rel="noopener">L{m.line}</a>
+                        </div>
+                      </div>
+                      {m.doc && <div class="api-doc" set:html={formatDoc(m.doc)} />}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </article>
+        ))}
+      </section>
+    )}
+
+    {mod.functions.length > 0 && (
+      <section class="api-section">
+        <h2 id="functions">関数</h2>
+        <div class="api-fn-list">
+          {mod.functions.map(f => (
+            <article class="api-item api-item-card" id={f.anchor}>
+              <div class="api-item-row">
+                <pre class="api-sig api-sig-inline"><code set:html={highlightSignature(f.signature, { ...sigCtx, declName: f.name })} /></pre>
+                <div class="api-item-links">
+                  {f.effects.length > 0 && (
+                    <span class="api-badge api-badge-effect api-badge-sm">{f.effects.join(', ')}</span>
+                  )}
+                  <a href={`#${f.anchor}`} aria-label={`${f.name} へのパーマリンク`}>#</a>
+                  <a href={`${sourceBase}#L${f.line}`} target="_blank" rel="noopener">L{f.line}</a>
+                </div>
+              </div>
+              {f.doc && <div class="api-doc" set:html={formatDoc(f.doc)} />}
+            </article>
+          ))}
+        </div>
+      </section>
+    )}
+
+    {mod.macros.length > 0 && (
+      <section class="api-section">
+        <h2 id="macros">マクロ</h2>
+        <div class="api-fn-list">
+          {mod.macros.map(m => (
+            <article class="api-item api-item-card" id={m.anchor}>
+              <div class="api-item-row">
+                <pre class="api-sig api-sig-inline"><code set:html={highlightSignature(m.signature, { ...sigCtx, declName: m.name.replace(/!$/, '') })} /></pre>
+                <div class="api-item-links">
+                  <a href={`#${m.anchor}`} aria-label={`${m.name} へのパーマリンク`}>#</a>
+                  <a href={`${sourceBase}#L${m.line}`} target="_blank" rel="noopener">L{m.line}</a>
+                </div>
+              </div>
+              {m.doc && <div class="api-doc" set:html={formatDoc(m.doc)} />}
+            </article>
+          ))}
+        </div>
+      </section>
+    )}
+
+    {mod.orphanImpls.length > 0 && (
+      <section class="api-section">
+        <h2 id="impls">追加メソッド</h2>
+        <div class="api-fn-list">
+          {mod.orphanImpls.map(m => (
+            <article class="api-item api-item-card" id={m.anchor}>
+              <div class="api-item-row">
+                <pre class="api-sig api-sig-inline"><code set:html={highlightSignature(`impl ${m.owner} ` + m.signature, { ...sigCtx, declName: m.shortName })} /></pre>
+                <div class="api-item-links">
+                  <a href={`#${m.anchor}`} aria-label={`${m.name} へのパーマリンク`}>#</a>
+                  <a href={`${sourceBase}#L${m.line}`} target="_blank" rel="noopener">L{m.line}</a>
+                </div>
+              </div>
+              {m.doc && <div class="api-doc" set:html={formatDoc(m.doc)} />}
+            </article>
+          ))}
+        </div>
+      </section>
+    )}
+  </div>
+</StarlightPage>
+
+<script>
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('.api-copy-btn')) {
+    btn.addEventListener('click', async () => {
+      const text = btn.dataset.copy || ''
+      try {
+        await navigator.clipboard.writeText(text)
+        const orig = btn.textContent
+        btn.textContent = 'コピー済み'
+        setTimeout(() => { btn.textContent = orig }, 1400)
+      } catch {}
+    })
+  }
+</script>

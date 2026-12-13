@@ -1,0 +1,160 @@
+---
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro'
+import { catalog } from '../../../../standard-library.mjs'
+import {
+  encodePlaygroundCode,
+  highlightCode,
+  highlightSignature,
+} from '../../../../shiki-highlight.mjs'
+
+export function getStaticPaths() {
+  const data = catalog()
+  return data.builtins.map(builtin => ({
+    params: { type: builtin.name },
+    props: { builtin, data },
+  }))
+}
+
+const { builtin, data } = Astro.props
+const base = import.meta.env.BASE_URL
+const catInfo = data.builtinCategories.find(c => c.id === builtin.category)
+const siblings = data.builtins.filter(b => b.category === builtin.category)
+
+// Link other built-in types, but don't self-link the current type on every signature.
+const otherBuiltins = new Set([...data.builtinNames].filter(n => n !== builtin.name))
+const sigCtx = {
+  baseUrl: base,
+  builtinTypes: otherBuiltins,
+}
+
+const headings = [
+  ...(builtin.examples.length ? [{ depth: 2, slug: 'examples', text: 'コード例' }] : []),
+  { depth: 2, slug: 'index', text: `メソッド一覧 (${builtin.entries.length})` },
+  { depth: 2, slug: 'methods', text: 'シグネチャ詳細' },
+]
+
+const sidebar = [
+  {
+    label: '標準ライブラリ',
+    items: [
+      { label: '← 標準ライブラリ一覧へ', link: '/reference/std/' },
+      { label: 'ガイドを読む', link: `/${builtin.guide}/` },
+    ],
+  },
+  {
+    label: catInfo ? catInfo.title : '組み込み型',
+    items: siblings.map(s => ({
+      label: s.name,
+      link: `/reference/std/builtin/${s.name}/`,
+    })),
+  },
+]
+---
+<StarlightPage
+  frontmatter={{
+    title: `組み込み型 ${builtin.name}`,
+    description: builtin.description,
+  }}
+  headings={headings}
+  sidebar={sidebar}
+>
+  <div class="api-page not-content">
+    <nav class="api-breadcrumb" aria-label="パンくずリスト">
+      <a href={`${base}reference/std/`}>標準ライブラリ</a>
+      <span aria-hidden="true">/</span>
+      <a href={`${base}reference/std/#methods`}>組み込み型</a>
+      <span aria-hidden="true">/</span>
+      <strong>{builtin.name}</strong>
+    </nav>
+
+    <header class="api-hero">
+      <p class="api-lead">{builtin.description}</p>
+      <div class="api-badges">
+        <span class="api-badge api-badge-pure">import 不要・組み込み型</span>
+        <span class="api-badge">メソッド {builtin.entries.length} 件</span>
+        <a class="api-badge api-badge-link" href={`${base}${builtin.guide}/`}>ガイドを読む →</a>
+      </div>
+    </header>
+
+    {builtin.examples.length > 0 && (
+      <section class="api-section">
+        <h2 id="examples">コード例</h2>
+        <div class="api-examples">
+          {builtin.examples.map(ex => (
+            <article class="api-example-card">
+              <div class="api-example-head">
+                <div class="api-example-title">
+                  <strong>{ex.title}</strong>
+                </div>
+                <div class="api-example-actions">
+                  <button type="button" class="api-copy-btn" data-copy={ex.code}>コピー</button>
+                  {ex.runnable && (
+                    <a
+                      class="api-play-btn"
+                      href={`${base}playground/?code=${encodePlaygroundCode(ex.code)}`}
+                    >
+                      Playground で試す ↗
+                    </a>
+                  )}
+                </div>
+              </div>
+              <pre class="api-code"><code set:html={highlightCode(ex.code)} /></pre>
+              {ex.output != null && (
+                <div class="api-output">
+                  <span class="api-output-label">実行結果</span>
+                  <pre><code>{ex.output}</code></pre>
+                </div>
+              )}
+            </article>
+          ))}
+        </div>
+      </section>
+    )}
+
+    <section class="api-section">
+      <h2 id="index">メソッド一覧</h2>
+      <div class="api-index-box">
+        <ul class="api-index-list api-index-cols">
+          {builtin.entries.map(item => (
+            <li>
+              <a href={`#${item.anchor}`}>
+                <span class="api-kind api-kind-fn">fn</span>
+                <span>{item.shortName}</span>
+              </a>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </section>
+
+    <section class="api-section">
+      <h2 id="methods">シグネチャ詳細</h2>
+      <div class="api-fn-list">
+        {builtin.entries.map(item => (
+          <article class="api-item api-item-card" id={item.anchor}>
+            <div class="api-item-row">
+              <pre class="api-sig api-sig-inline"><code set:html={highlightSignature(item.signature, { ...sigCtx, declName: item.shortName })} /></pre>
+              <div class="api-item-links">
+                <a href={`#${item.anchor}`} aria-label={`${item.name} へのパーマリンク`}>#</a>
+              </div>
+            </div>
+          </article>
+        ))}
+      </div>
+    </section>
+  </div>
+</StarlightPage>
+
+<script>
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('.api-copy-btn')) {
+    btn.addEventListener('click', async () => {
+      const text = btn.dataset.copy || ''
+      try {
+        await navigator.clipboard.writeText(text)
+        const orig = btn.textContent
+        btn.textContent = 'コピー済み'
+        setTimeout(() => { btn.textContent = orig }, 1400)
+      } catch {}
+    })
+  }
+</script>

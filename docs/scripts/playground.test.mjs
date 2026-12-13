@@ -188,3 +188,47 @@ test('standard library search, public declarations and deep links', async t => {
     await page.close()
   }
 })
+
+test('per-module and built-in API pages render examples, type links and launch Playground', async t => {
+  const executablePath = process.env.CHROME_BIN ||
+    execFileSync('sh', ['-c', 'command -v google-chrome || command -v chromium'], {encoding:'utf8'}).trim()
+  const browser = await chromium.launch({executablePath})
+  t.after(() => browser.close())
+  for (const width of [390, 1280]) {
+    const page = await browser.newPage({viewport:{width, height:920}})
+    const errors = []
+    page.on('pageerror', e => errors.push(e.message))
+    page.setDefaultTimeout(10000)
+    await serveGuide(page)
+
+    // Portal category filter pill & link into dedicated std module page.
+    await page.goto(base + 'reference/std/')
+    await page.locator('.cat-pill[data-cat="math"]').click()
+    assert.ok(await page.locator('#std-linalg').isVisible())
+    assert.equal(await page.locator('#std-image').isVisible(), false)
+    await page.locator('.cat-pill[data-cat="all"]').click()
+    assert.ok(await page.locator('#std-exact').isVisible())
+
+    // Dedicated std module page (rustdoc / pkg.go.dev layout).
+    await page.locator('#std-exact .mod-name').click()
+    await page.waitForURL(base + 'reference/std/exact/')
+    assert.ok(await page.locator('.api-example-card .api-code .tk-kw').first().isVisible())
+    assert.ok(await page.locator('#BigInt .api-impl-block').isVisible())
+    assert.ok(await page.locator('#BigInt\\.add').isVisible())
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+
+    // Dedicated built-in type page + clickable cross-link + Playground ?code= execution.
+    await page.goto(base + 'reference/std/builtin/String/')
+    assert.ok(await page.locator('.api-example-card .api-play-btn').first().isVisible())
+    assert.ok(await page.locator('.api-sig a.tk-link').first().isVisible())
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+
+    await page.locator('.api-example-card .api-play-btn').first().click()
+    await page.waitForURL(/\/playground\/\?code=/)
+    await page.locator('.cm-content').waitFor()
+    await page.locator('#run').click()
+    await page.locator('#output').getByText('hello-world').waitFor()
+    assert.deepEqual(errors, [])
+    await page.close()
+  }
+})

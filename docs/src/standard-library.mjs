@@ -1,6 +1,60 @@
-// The parser supplies the public API. Keep navigation and usage notes here.
+// The parser supplies the public API. Keep navigation, categories, and usage notes here.
 import { execFileSync } from 'node:child_process'
-import edition from '../../specification/edition-2026.json' with {type:'json'}
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
+import edition from '../../specification/edition-2026.json' with { type: 'json' }
+import { BUILTIN_CATEGORIES, BUILTIN_META, MODULE_EXAMPLES } from './std-examples.mjs'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const DOCS_CONTENT_ROOT = [
+  join(__dirname, 'content', 'docs'),
+  join(process.cwd(), 'src', 'content', 'docs'),
+  join(process.cwd(), 'docs', 'src', 'content', 'docs'),
+].find(p => existsSync(p))
+
+export const CATEGORIES = [
+  { id: 'core', title: 'コア・文字列・コレクション', description: 'バイト列、テキスト処理、正規表現、高精度数値、データ構造・グラフ・状態機械' },
+  { id: 'formats', title: 'データ形式・シリアライズ', description: 'JSON/serde、CSV、XML、INI、Markdown、アーカイブ、CBOR、スキーマ検証' },
+  { id: 'web', title: 'Web・HTTP・ネットワーク', description: 'HTTP ルーティング、URL・HTML・テンプレート、Cookie、IP/CIDR、MIME、キャッシュ、メール' },
+  { id: 'system', title: 'システム・並行・開発支援', description: 'CLI、ファイル・パス、日時・cron、ログ、リトライ、SQLite、並行プリミティブ、テスト・診断' },
+  { id: 'crypto', title: '暗号・ハッシュ・認証・ID', description: '暗号プリミティブ、ハッシュ関数、JWT、OTP、再現可能な乱数、UUID・ULID・NanoID' },
+  { id: 'math', title: '数値計算・線形代数・統計', description: '特殊関数、数値積分・ODE、最適化・補間、行列分解、疎行列、統計検定、不確かさ伝播' },
+  { id: 'data_ml', title: 'データ科学・機械学習・AI', description: 'DataFrame、多次元配列、古典 ML、ガウス過程、ニューラルネット、ベクトル検索・RAG、プロンプト' },
+  { id: 'science', title: '科学計算・信号・画像・可視化', description: '物理定数、PDE、信号処理・DSP、音声 WAV、画像、グラフ描画・色空間、分光・XPS・結晶・地理' },
+]
+
+const MODULE_CATEGORY = {
+  // core
+  bytes: 'core', collections: 'core', compress: 'core', exact: 'core',
+  fsm: 'core', graph: 'core', regex: 'core', semver: 'core', text: 'core',
+  // formats
+  archive: 'formats', binary: 'formats', csv: 'formats', ini: 'formats',
+  markdown: 'formats', schema: 'formats', serde: 'formats', xml: 'formats',
+  // web
+  cache: 'web', email: 'web', html: 'web', http: 'web', ip: 'web',
+  mime: 'web', net: 'web', session: 'web', template: 'web', url: 'web', web: 'web',
+  // system
+  cli: 'system', cron: 'system', diag: 'system', env: 'system', eventstore: 'system',
+  fs: 'system', i18n: 'system', log: 'system', path: 'system', process: 'system',
+  retry: 'system', sql: 'system', sync: 'system', test: 'system', time: 'system',
+  // crypto
+  crypto: 'crypto', hash: 'crypto', jwt: 'crypto', nanoid: 'crypto',
+  otp: 'crypto', random: 'crypto', ulid: 'crypto', uuid: 'crypto',
+  // math
+  control: 'math', expr: 'math', geometry: 'math', interp: 'math', linalg: 'math',
+  math: 'math', numeric: 'math', optimize: 'math', polynomial: 'math',
+  sparse: 'math', stats: 'math', uncertain: 'math',
+  // data_ml
+  ai: 'data_ml', columnar: 'data_ml', data: 'data_ml', gp: 'data_ml',
+  learn: 'data_ml', ml: 'data_ml', nn: 'data_ml', numpy: 'data_ml',
+  prompt: 'data_ml', safetensors: 'data_ml', vector: 'data_ml',
+  // science
+  audio: 'science', color: 'science', constants: 'science', crystal: 'science',
+  dsp: 'science', eis: 'science', geo: 'science', hdf5: 'science',
+  image: 'science', pde: 'science', plot: 'science', signal: 'science',
+  spectroscopy: 'science', xps: 'science',
+}
 
 const descriptions = {
   url: ['web-apps', 'UTF-8 のパーセント符号化と、キーの重複や順序を保つクエリ文字列の解析・組み立て。'],
@@ -93,20 +147,257 @@ const descriptions = {
   vector: ['rag', 'ベクトル演算、厳密索引と再現可能な HNSW 近似検索、日本語対応のチャンク分割、CJK bigram の BM25、RRF による順位統合と検証付き JSON 保存。'],
 }
 
-export function catalog() {
-  const modules = JSON.parse(execFileSync('cargo', ['run', '--quiet', '--locked', '-p', 'shiki-syntax', '--example', 'std_reference']))
-  const groups = Object.entries(modules).map(([name, {entries, imports}]) => {
-    const key = name.slice(4)
-    if (!descriptions[key]) throw new Error('Missing guide for ' + name)
-    const [guide, description] = descriptions[key]
-    return {name, guide: guide.includes('/') ? guide : 'guide/' + guide, description, imports, entries, file:key + '.shiki'}
-  })
-  const receivers = new Map()
-  for (const [name, type] of Object.entries(edition.methods)) {
-    const receiver = name.match(/^\w+/)[0]
-    if (!receivers.has(receiver)) receivers.set(receiver, [])
-    receivers.get(receiver).push({name, signature:name + type.replace(/^fn/, '')})
+// Modules that rely on CLI-only host ops unavailable in browser WASM Playground.
+const CLI_ONLY_MODULES = new Set([
+  'web', 'columnar', 'hdf5', 'eventstore', 'process', 'fs', 'net', 'sql',
+  'sync', 'crypto', 'session', 'jwt', 'env', 'cli', 'email',
+])
+
+const HOST_EFFECT_RE = /\b(Async|FileSystem|Network|Process|Database|Environment|Serial|Smtp|Ai|Llm|Random|Clock)\b/
+
+function isPlaygroundRunnable(code) {
+  if (!/\bfn\s+main\s*\(/.test(code)) return false
+  if (/\basync\s+fn\s+main\b/.test(code)) return false
+  if (HOST_EFFECT_RE.test(code)) return false
+  if (/\b(Fs|Http|Https|Http2|Http3|Tcp|Dns|WebSocket|WebRtc|Sql|Process|Env|Cli|Crypto|Smtp|Ai|Serial)\./.test(code)) {
+    return false
   }
-  const methods = Array.from(receivers, ([name, entries]) => ({name, entries}))
-  return {groups, methods}
+  const imports = [...code.matchAll(/^import\s+std\.([a-z0-9_]+)/gm)].map(m => m[1])
+  if (imports.some(m => CLI_ONLY_MODULES.has(m))) return false
+  return code.length <= 3500
+}
+
+/**
+ * Scan the official guide Markdown files once and extract tested `shiki` code blocks
+ * paired with their `実行結果` output, keyed by imported `std.<slug>`.
+ */
+function extractGuideExamples() {
+  const byModule = new Map()
+  const subdirs = ['guide', 'next', 'reference']
+  const fenceRe = /```shiki[^\n]*\n([\s\S]*?)```(?:\s*```text[^\n]*\n([\s\S]*?)```)?/g
+
+  for (const sub of subdirs) {
+    const dir = join(DOCS_CONTENT_ROOT, sub)
+    for (const file of readdirSync(dir).sort()) {
+      if (!file.endsWith('.md') && !file.endsWith('.mdx')) continue
+      const text = readFileSync(join(dir, file), 'utf8')
+      const stem = file.replace(/\.(md|mdx)$/, '')
+      const guideSlug = `${sub}/${stem}`
+      const titleMatch = text.match(/^title:\s*(.+)$/m)
+      const pageTitle = titleMatch ? titleMatch[1].trim().replace(/^['"]|['"]$/g, '') : stem
+
+      for (const m of text.matchAll(fenceRe)) {
+        const code = m[1].trimEnd()
+        const output = m[2] ? m[2].trimEnd() : null
+        const lineCount = code.split('\n').length
+        if (lineCount > 45 || lineCount < 3) continue
+        if (!/\bfn\s+main\s*\(/.test(code)) continue
+
+        // Find the nearest preceding markdown heading for a descriptive title.
+        const before = text.slice(0, m.index)
+        const headings = [...before.matchAll(/^#{2,3}\s+(.+)$/gm)]
+        const title = headings.length ? headings[headings.length - 1][1].trim() : pageTitle
+
+        const imports = [...new Set([...code.matchAll(/^import\s+std\.([a-z0-9_]+)/gm)].map(x => x[1]))]
+        for (const mod of imports) {
+          if (!byModule.has(mod)) byModule.set(mod, [])
+          const list = byModule.get(mod)
+          if (list.some(ex => ex.code === code)) continue
+          // Score examples: prefer focused single-module examples with verified output and compact length.
+          const score =
+            (output ? 40 : 0) +
+            (imports.length === 1 ? 25 : 0) +
+            (isPlaygroundRunnable(code) ? 15 : 0) -
+            Math.abs(lineCount - 14)
+          list.push({
+            title,
+            code,
+            output,
+            sourceGuide: guideSlug,
+            sourceTitle: pageTitle,
+            runnable: isPlaygroundRunnable(code),
+            _score: score,
+          })
+        }
+      }
+    }
+  }
+
+  for (const [mod, list] of byModule) {
+    list.sort((a, b) => b._score - a._score)
+    byModule.set(mod, list.slice(0, 2).map(({ _score, ...rest }) => rest))
+  }
+  return byModule
+}
+
+export function legacyKey(name) {
+  return name.replace(/[^a-zA-Z0-9_]+/g, '-')
+}
+
+function makeUniqueAnchor(used, base) {
+  const clean = base.replace(/[^a-zA-Z0-9_.-]+/g, '-')
+  if (!used.has(clean)) {
+    used.add(clean)
+    return clean
+  }
+  let i = 2
+  while (used.has(`${clean}-${i}`)) i++
+  const next = `${clean}-${i}`
+  used.add(next)
+  return next
+}
+
+let cached = null
+
+export function catalog() {
+  if (cached) return cached
+
+  const raw = JSON.parse(
+    execFileSync('cargo', ['run', '--quiet', '--locked', '-p', 'shiki-syntax', '--example', 'std_reference'], {
+      maxBuffer: 32 * 1024 * 1024,
+    }),
+  )
+  const guideExamples = extractGuideExamples()
+  const allModuleTypes = new Map()
+
+  const groups = Object.entries(raw).map(([name, mod]) => {
+    const slug = name.slice(4)
+    if (!descriptions[slug]) throw new Error('Missing guide for ' + name)
+    const [guideRaw, description] = descriptions[slug]
+    const guide = guideRaw.includes('/') ? guideRaw : 'guide/' + guideRaw
+    const category = MODULE_CATEGORY[slug] || 'core'
+    const usedAnchors = new Set()
+
+    const types = []
+    const typeMap = new Map()
+    const functions = []
+    const macros = []
+    const orphanImpls = []
+    const effectSet = new Set()
+
+    const entries = mod.entries.map(item => {
+      const fullName = `${name}.${item.name}`
+      const legacyId = legacyKey(fullName)
+      const effects = item.effects || []
+      for (const ef of effects) effectSet.add(ef)
+
+      const isMethod = item.kind === 'method' || item.kind === 'async_method'
+      const owner = item.owner || (isMethod && item.name.includes('.') ? item.name.split('.')[0] : null)
+      const shortName = owner && item.name.startsWith(owner + '.') ? item.name.slice(owner.length + 1) : item.name
+      const anchor = makeUniqueAnchor(usedAnchors, item.name)
+
+      const enriched = {
+        ...item,
+        fullName,
+        shortName,
+        owner,
+        effects,
+        anchor,
+        legacyId,
+      }
+
+      if (item.kind === 'struct' || item.kind === 'enum') {
+        const typeObj = { ...enriched, methods: [] }
+        types.push(typeObj)
+        typeMap.set(item.name, typeObj)
+      } else if (item.kind === 'macro') {
+        macros.push(enriched)
+      } else if (isMethod && owner) {
+        const parent = typeMap.get(owner)
+        if (parent) {
+          parent.methods.push(enriched)
+        } else {
+          orphanImpls.push(enriched)
+        }
+      } else {
+        functions.push(enriched)
+      }
+
+      return enriched
+    })
+
+    allModuleTypes.set(slug, new Set(typeMap.keys()))
+
+    // Combine extracted guide examples with curated fallbacks.
+    let examples = guideExamples.get(slug) || []
+    if (!examples.length && MODULE_EXAMPLES[slug]) {
+      examples = MODULE_EXAMPLES[slug].map(ex => ({
+        ...ex,
+        runnable: ex.runnable && isPlaygroundRunnable(ex.code),
+      }))
+    }
+
+    return {
+      slug,
+      name,
+      category,
+      guide,
+      description,
+      moduleDoc: mod.doc || '',
+      imports: mod.imports || {},
+      file: slug + '.shiki',
+      entries,
+      types,
+      orphanImpls,
+      functions,
+      macros,
+      effects: [...effectSet].sort(),
+      examples,
+    }
+  })
+
+  // Built-in receiver methods from Edition 2026 baseline.
+  const receivers = new Map()
+  for (const [fullName, type] of Object.entries(edition.methods)) {
+    const receiver = fullName.match(/^\w+/)[0]
+    if (!receivers.has(receiver)) receivers.set(receiver, [])
+    receivers.get(receiver).push({
+      name: fullName,
+      signature: fullName + type.replace(/^fn/, ''),
+    })
+  }
+
+  const builtins = Array.from(receivers, ([name, rawEntries]) => {
+    const meta = BUILTIN_META[name] || {
+      category: 'core',
+      guide: 'guide/values',
+      description: `${name} 型の組み込みメソッド一覧です。`,
+      examples: [],
+    }
+    const usedAnchors = new Set()
+    const entries = rawEntries.map(item => {
+      const dotIdx = item.name.lastIndexOf('.')
+      const shortName = dotIdx >= 0 ? item.name.slice(dotIdx + 1) : item.name
+      const receiverHeader = dotIdx >= 0 ? item.name.slice(0, dotIdx) : name
+      const anchor = makeUniqueAnchor(usedAnchors, shortName)
+      return {
+        ...item,
+        shortName,
+        receiverHeader,
+        anchor,
+        legacyId: legacyKey(item.name),
+      }
+    })
+    return {
+      name,
+      category: meta.category,
+      guide: meta.guide,
+      description: meta.description,
+      examples: meta.examples || [],
+      entries,
+    }
+  })
+
+  const builtinNames = new Set(builtins.map(b => b.name))
+
+  cached = {
+    groups,
+    methods: builtins,
+    builtins,
+    categories: CATEGORIES,
+    builtinCategories: BUILTIN_CATEGORIES,
+    allModuleTypes,
+    builtinNames,
+  }
+  return cached
 }

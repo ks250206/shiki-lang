@@ -1,58 +1,213 @@
 ---
-import {catalog} from './standard-library.mjs'
-const {groups, methods} = catalog()
-const sections = [
-  {id:'modules', title:'標準モジュール', data:groups},
-  {id:'methods', title:'組み込みメソッド', data:methods},
-]
-const key = (name: string) => name.replace(/[^a-zA-Z0-9_]+/g,'-')
+import { catalog, legacyKey } from './standard-library.mjs'
+import { highlightSignature } from './shiki-highlight.mjs'
+
+const data = catalog()
+const { groups, builtins, categories, builtinCategories } = data
+const base = import.meta.env.BASE_URL
 const source = 'https://github.com/ks250206/shiki-lang/blob/main/crates/shiki-syntax/std/'
+
+const totalStdItems = groups.reduce((n, g) => n + g.entries.length, 0)
+const totalBuiltinItems = builtins.reduce((n, b) => n + b.entries.length, 0)
+
+const modulesByCategory = categories
+  .map(cat => ({
+    ...cat,
+    modules: groups.filter(g => g.category === cat.id),
+  }))
+  .filter(cat => cat.modules.length > 0)
+
+const builtinsByCategory = builtinCategories
+  .map(cat => ({
+    ...cat,
+    types: builtins.filter(b => b.category === cat.id),
+  }))
+  .filter(cat => cat.types.length > 0)
+
+const kindLabel = (kind: string) => {
+  if (kind === 'async_fn' || kind === 'async_method') return 'async'
+  if (kind === 'method') return 'method'
+  return kind || 'fn'
+}
 ---
 <div class="catalog not-content">
+  <div class="catalog-stats">
+    <div class="stat-pill"><strong>{groups.length}</strong> 標準モジュール</div>
+    <div class="stat-pill"><strong>{totalStdItems.toLocaleString('ja-JP')}</strong> 公開宣言</div>
+    <div class="stat-pill"><strong>{builtins.length}</strong> 組み込み型</div>
+    <div class="stat-pill"><strong>{totalBuiltinItems}</strong> 組み込みメソッド</div>
+  </div>
+
   <div class="filters" hidden>
-    <label for="find-api">名前・型・用途で絞り込む</label>
-    <input type="search" id="find-api" placeholder="例　time.parse、Array、画像" autocomplete="off" />
-    <nav aria-label="関連するリファレンス">
-      <a hidden href="../http/" data-terms="http.get https.get http.serve_once http.connect http.listen http.accept http.respond http.send http.request http.protocol http.close http.disconnect https.connect https.listen https.request http2.connect http3.request httpclient httpserver httpexchange dns.resolve tcp.connect tcp.read tcp.write tcp.close tcp.exchange tcp.chunks tcp.next tcp.send tcp.recv websocket.next websocket.messages rpc.call_json rpc.call tls http/2 http/3 websocket.exchange websocket.connect_tls websocket.accept_tls websocket.send_text websocket.send_binary websocket.recv_text websocket.recv_binary websocket.close webrtc.loopback_bytes 通信 ネットワーク サーバー ミドルウェア">HTTP・ネットワーク →</a>
-      <a hidden href="../effects/" data-terms="effect async unsafe clock.handle random.handle random.bytes http.handle_request fs.handle_read_bytes serial.open serial.open_with serial.write serial.close serial.read fs.metadata fs.remove fs.append_text fs.rename fs.exists env.list process.spawn wit.call sql.query_params sql.transaction_params console.handle console.capture environment process network console database filesystem llm エフェクト 権限 crypto 暗号 乱数 uuid.v4">エフェクト・権限・乱数 →</a>
+    <div class="search-row">
+      <label for="find-api">API を横断検索（<code>/</code> でフォーカス）</label>
+      <div class="search-box">
+        <input
+          type="search"
+          id="find-api"
+          placeholder="例　time.parse、Array、画像 resize、std.exact.BigInt、JSON"
+          autocomplete="off"
+        />
+        <kbd class="search-kbd" aria-hidden="true">/</kbd>
+      </div>
+    </div>
+
+    <div class="cat-pills" role="tablist" aria-label="カテゴリで絞り込む">
+      <button type="button" class="cat-pill active" data-cat="all" aria-pressed="true">
+        すべて ({groups.length})
+      </button>
+      {modulesByCategory.map(cat => (
+        <button type="button" class="cat-pill" data-cat={cat.id} aria-pressed="false">
+          {cat.title} ({cat.modules.length})
+        </button>
+      ))}
+    </div>
+
+    <nav class="related-links" aria-label="関連するリファレンス">
+      <a hidden href="../http/" data-terms="http.get https.get http.serve_once http.connect http.listen http.accept http.respond http.send http.request http.protocol http.close http.disconnect https.connect https.listen https.request http2.connect http3.request httpclient httpserver httpexchange dns.resolve tcp.connect tcp.read tcp.write tcp.close tcp.exchange tcp.chunks tcp.next tcp.send tcp.recv websocket.next websocket.messages rpc.call_json rpc.call tls http/2 http/3 websocket.exchange websocket.connect_tls websocket.accept_tls websocket.send_text websocket.send_binary websocket.recv_text websocket.recv_binary websocket.close webrtc.loopback_bytes 通信 ネットワーク サーバー ミドルウェア">HTTP・ネットワーク リファレンス →</a>
+      <a hidden href="../effects/" data-terms="effect async unsafe clock.handle random.handle random.bytes http.handle_request fs.handle_read_bytes serial.open serial.open_with serial.write serial.close serial.read fs.metadata fs.remove fs.append_text fs.rename fs.exists env.list process.spawn wit.call sql.query_params sql.transaction_params console.handle console.capture environment process network console database filesystem llm エフェクト 権限 crypto 暗号 乱数 uuid.v4">エフェクト・権限・乱数 リファレンス →</a>
     </nav>
     <div role="status" aria-live="polite"></div>
   </div>
-  {sections.map(({id,title,data}) => (
-    <section id={id}>
-      <h2>{title}<span>{data.reduce((n,g) => n+g.entries.length,0)} 件</span></h2>
-      {data.map(group => (
-        <details id={key(group.name)}>
-          <summary>
-            <strong>{group.name}</strong>
-            <span>{group.entries.length} 件</span>
-            {group.description && <small>{group.description}</small>}
-          </summary>
-          {group.file && <div class="usage">
-            <code>import {group.name}</code>
-            <a href={import.meta.env.BASE_URL+group.guide+'/'}>使い方と例 →</a>
-            {Object.entries(group.imports).map(([alias, target]) => (
-              <a href={'#'+key(String(target))}>{alias} = {target}</a>
-            ))}
-          </div>}
-          <ul>
-            {group.entries.map(item => {
-              const name = group.file ? group.name+'.'+item.name : item.name
-              const id = key(name)
-              return <li id={id} data-api={name}>
-                <a href={'#'+id} aria-label={name+' へのリンク'}>#</a>
-                <code>
-                  {group.file && item.name.includes('.') && <b>impl {item.name.split('.')[0]} </b>}
-                  {item.signature}
-                </code>
-                {group.file && <a href={source+group.file+'#L'+item.line} aria-label={name+' の実装'}>実装</a>}
-              </li>
-            })}
-          </ul>
-        </details>
-      ))}
-    </section>
-  ))}
+
+  <section id="modules" class="catalog-section">
+    <h2 class="section-heading">標準モジュール<span>{totalStdItems} 件</span></h2>
+
+    {modulesByCategory.map(cat => (
+      <div class="cat-group" id={`cat-${cat.id}`} data-cat-group={cat.id}>
+        <div class="cat-header">
+          <h3>{cat.title}</h3>
+          <p>{cat.description}</p>
+        </div>
+
+        <div class="card-grid">
+          {cat.modules.map(group => {
+            const sigCtx = {
+              baseUrl: base,
+              localTypes: new Set(),
+              imports: {},
+              builtinTypes: new Set(),
+            }
+            return (
+              <details class="mod-card" id={legacyKey(group.name)} data-category={group.category}>
+                <summary>
+                  <div class="card-top">
+                    <a class="mod-name" href={`${base}reference/std/${group.slug}/`}>
+                      <strong>{group.name}</strong>
+                    </a>
+                    <div class="card-meta">
+                      {group.effects.length === 0 ? (
+                        <em class="pill-pure">純粋</em>
+                      ) : (
+                        <em class="pill-effect">effects</em>
+                      )}
+                      <span>{group.entries.length} 件</span>
+                    </div>
+                  </div>
+                  <small>{group.description}</small>
+                  <div class="card-foot">
+                    <a class="open-doc" href={`${base}reference/std/${group.slug}/`}>詳細・コード例を見る →</a>
+                    <em class="toggle-hint">クイック一覧 ▾</em>
+                  </div>
+                </summary>
+
+                <div class="usage">
+                  <code>import {group.name}</code>
+                  <a class="usage-primary" href={`${base}reference/std/${group.slug}/`}>完全なリファレンス・コード例 →</a>
+                  <a href={`${base}${group.guide}/`}>ガイド →</a>
+                  {Object.entries(group.imports).map(([alias, target]) => {
+                    const t = String(target)
+                    const slug = t.startsWith('std.') ? t.slice(4) : null
+                    return slug ? (
+                      <a href={`${base}reference/std/${slug}/`}>{alias} = {t}</a>
+                    ) : (
+                      <a href={'#' + legacyKey(t)}>{alias} = {t}</a>
+                    )
+                  })}
+                </div>
+
+                <ul class="entry-list">
+                  {group.entries.map(item => (
+                    <li id={item.legacyId} data-api={item.fullName}>
+                      <a class="anchor-link" href={`${base}reference/std/${group.slug}/#${item.anchor}`} aria-label={`${item.fullName} の詳細へ`}>
+                        <span class={`api-kind api-kind-${item.kind}`}>{kindLabel(item.kind)}</span>
+                      </a>
+                      <code class="entry-sig">
+                        {item.owner && <b>impl {item.owner} </b>}
+                        <span set:html={highlightSignature(item.signature, sigCtx)} />
+                      </code>
+                      <div class="entry-actions">
+                        <a href={`${base}reference/std/${group.slug}/#${item.anchor}`}>詳細</a>
+                        <a href={`${source}${group.file}#L${item.line}`} target="_blank" rel="noopener" aria-label={`${item.fullName} の実装`}>実装</a>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )
+          })}
+        </div>
+      </div>
+    ))}
+  </section>
+
+  <section id="methods" class="catalog-section">
+    <h2 class="section-heading">組み込みメソッド<span>{totalBuiltinItems} 件</span></h2>
+
+    {builtinsByCategory.map(cat => (
+      <div class="cat-group" data-builtin-group={cat.id}>
+        <div class="cat-header">
+          <h3>{cat.title}</h3>
+          <p>{cat.description}</p>
+        </div>
+
+        <div class="card-grid">
+          {cat.types.map(group => {
+            const sigCtx = { baseUrl: base, localTypes: new Set(), imports: {}, builtinTypes: new Set() }
+            return (
+              <details class="mod-card" id={legacyKey(group.name)}>
+                <summary>
+                  <div class="card-top">
+                    <a class="mod-name" href={`${base}reference/std/builtin/${group.name}/`}>
+                      <strong>{group.name}</strong>
+                    </a>
+                    <div class="card-meta">
+                      <em class="pill-pure">組み込み</em>
+                      <span>{group.entries.length} 件</span>
+                    </div>
+                  </div>
+                  <small>{group.description}</small>
+                  <div class="card-foot">
+                    <a class="open-doc" href={`${base}reference/std/builtin/${group.name}/`}>詳細・コード例を見る →</a>
+                    <em class="toggle-hint">クイック一覧 ▾</em>
+                  </div>
+                </summary>
+
+                <div class="usage">
+                  <a class="usage-primary" href={`${base}reference/std/builtin/${group.name}/`}>{group.name} の詳細・コード例 →</a>
+                  <a href={`${base}${group.guide}/`}>ガイド →</a>
+                </div>
+
+                <ul class="entry-list">
+                  {group.entries.map(item => (
+                    <li id={item.legacyId} data-api={item.name}>
+                      <a class="anchor-link" href={`${base}reference/std/builtin/${group.name}/#${item.anchor}`} aria-label={`${item.name} へのリンク`}>
+                        <span class="api-kind api-kind-fn">fn</span>
+                      </a>
+                      <code class="entry-sig" set:html={highlightSignature(item.signature, sigCtx)} />
+                      <div class="entry-actions">
+                        <a href={`${base}reference/std/builtin/${group.name}/#${item.anchor}`}>詳細</a>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )
+          })}
+        </div>
+      </div>
+    ))}
+  </section>
 </div>
 
 <script>
@@ -60,69 +215,461 @@ const source = 'https://github.com/ks250206/shiki-lang/blob/main/crates/shiki-sy
   const filters = input.closest<HTMLElement>('.filters')!
   const status = filters.querySelector('[role=status]')!
   const related = filters.querySelectorAll<HTMLElement>('[data-terms]')
-  const sections = Array.from(document.querySelectorAll<HTMLElement>('.catalog section'), section => ({
-    section, groups: Array.from(section.querySelectorAll('details'), group => ({
-      group, entries:Array.from(group.querySelectorAll<HTMLElement>('[data-api]'), row => ({
-        row, text:[group.querySelector('small')?.textContent, row.dataset.api, row.querySelector('code')!.textContent].join(' ').toLowerCase()
-      }))
-    }))
+  const catButtons = Array.from(filters.querySelectorAll<HTMLButtonElement>('.cat-pill'))
+  let activeCategory = 'all'
+
+  // Prevent clicking links inside <summary> from toggling <details>.
+  for (const link of document.querySelectorAll<HTMLAnchorElement>('.mod-card > summary a')) {
+    link.addEventListener('click', e => e.stopPropagation())
+  }
+
+  const sections = Array.from(document.querySelectorAll<HTMLElement>('.catalog .catalog-section'), section => ({
+    section,
+    catGroups: Array.from(section.querySelectorAll<HTMLElement>('.cat-group'), catEl => ({
+      el: catEl,
+      category: catEl.dataset.catGroup || null,
+      groups: Array.from(catEl.querySelectorAll<HTMLDetailsElement>('details.mod-card'), group => ({
+        group,
+        summaryCount: group.querySelector('summary .card-meta span')!,
+        entries: Array.from(group.querySelectorAll<HTMLElement>('[data-api]'), row => ({
+          row,
+          text: [
+            group.querySelector('summary small')?.textContent,
+            row.dataset.api,
+            row.querySelector('code')!.textContent,
+          ].join(' ').toLowerCase(),
+        })),
+      })),
+    })),
   }))
+
   function filter() {
     const terms = input.value.trim().toLowerCase().split(/\s+/).filter(Boolean)
-    for (const link of related) link.hidden = !terms.length || !terms.every(t => link.dataset.terms!.includes(t))
-    let count = 0
-    for (const {section, groups} of sections) {
-      const initial = count
-      for (const {group, entries} of groups) {
-        const before = count
-        for (const {row,text} of entries) {
-          row.hidden = !terms.every(t => text.includes(t))
-          if (!row.hidden) count++
-        }
-        group.querySelector('summary span')!.textContent = (count - before)+' 件'
-        group.hidden = before === count
-        group.open = !group.hidden && terms.length > 0
-      }
-      section.querySelector('h2 span')!.textContent = (count - initial)+' 件'
-      section.hidden = initial === count
+    const searching = terms.length > 0
+    for (const link of related) {
+      link.hidden = !searching || !terms.every(t => link.dataset.terms!.includes(t))
     }
-    status.textContent = !terms.length ? '' : count ? count+' 件が一致しました' : '該当する標準モジュール・メソッドはありません。'
+
+    let total = 0
+    for (const { section, catGroups } of sections) {
+      const sectionStart = total
+      for (const cat of catGroups) {
+        const catHiddenByPill =
+          !searching && activeCategory !== 'all' && cat.category !== null && cat.category !== activeCategory
+        let catVisibleCount = 0
+
+        for (const { group, summaryCount, entries } of cat.groups) {
+          if (catHiddenByPill) {
+            group.hidden = true
+            continue
+          }
+          const before = total
+          for (const { row, text } of entries) {
+            const match = terms.every(t => text.includes(t))
+            row.hidden = !match
+            if (match) total++
+          }
+          const matched = total - before
+          summaryCount.textContent = matched + ' 件'
+          group.hidden = matched === 0
+          group.open = !group.hidden && searching
+          if (!group.hidden) catVisibleCount++
+        }
+
+        cat.el.hidden = catHiddenByPill || catVisibleCount === 0
+      }
+
+      const sectionCount = total - sectionStart
+      section.querySelector('.section-heading span')!.textContent = sectionCount + ' 件'
+      section.hidden = sectionCount === 0
+    }
+
+    document.querySelector('.catalog')!.classList.toggle('is-searching', searching)
+    status.textContent = !searching
+      ? ''
+      : total
+        ? `${total} 件が一致しました`
+        : '該当する標準モジュール・メソッドはありません。'
   }
+
+  function setCategory(cat: string) {
+    activeCategory = cat
+    for (const btn of catButtons) {
+      const active = btn.dataset.cat === cat
+      btn.classList.toggle('active', active)
+      btn.setAttribute('aria-pressed', String(active))
+    }
+    filter()
+  }
+
+  for (const btn of catButtons) {
+    btn.addEventListener('click', () => {
+      if (input.value) input.value = ''
+      setCategory(btn.dataset.cat || 'all')
+    })
+  }
+
   function reveal() {
-    const target = document.getElementById(location.hash.slice(1))
+    const id = location.hash.slice(1)
+    if (!id) return
+    const target = document.getElementById(id)
     if (!target?.closest('.catalog')) return
-    if (input.value) {input.value = ''; filter()}
-    const group = target.closest('details')
+    if (input.value) input.value = ''
+    if (activeCategory !== 'all') setCategory('all')
+    else filter()
+    const group = target.closest<HTMLDetailsElement>('details.mod-card')
     if (group) group.open = true
     target.scrollIntoView()
   }
+
+  document.addEventListener('keydown', e => {
+    if (e.key === '/' && document.activeElement !== input && !/INPUT|TEXTAREA|SELECT/.test((document.activeElement?.tagName || ''))) {
+      e.preventDefault()
+      input.focus()
+      input.select()
+    } else if (e.key === 'Escape' && document.activeElement === input) {
+      input.value = ''
+      filter()
+      input.blur()
+    }
+  })
+
   filters.hidden = false
-  input.addEventListener('input',filter)
-  window.addEventListener('hashchange',reveal)
+  input.addEventListener('input', filter)
+  window.addEventListener('hashchange', reveal)
   filter()
   reveal()
 </script>
 
 <style>
-  .catalog { margin-block: 1.5rem; overflow-wrap:anywhere }
-  .catalog [hidden] { display:none }
-  .catalog :is(section,details,li) { scroll-margin-top: calc(var(--sl-nav-height) + 1rem) }
-  .filters label { font-weight:650; color:var(--ink) }
-  input { width:100%; margin:.4rem 0; padding:.68rem 1rem; font:inherit; color:var(--ink); background:var(--paper); border:1px solid var(--line); border-radius:.5rem }
-  [role=status], span, small { font-size:.9rem; color:var(--muted); font-weight:400 }
-  h2 { margin:1.4rem 0 .8rem; font-size:1.2rem; color:var(--ink) }
-  span { margin-inline-start:.8rem }
-  details { border-top:1px solid var(--line) }
-  summary { cursor:pointer; padding:.85rem .3rem; color:var(--ink) }
-  summary:hover, summary::marker, li a { color:var(--red) }
-  strong, code { font-family:var(--sl-font-mono, monospace); font-size:.94rem }
-  small { display:block; margin:.25rem 0 0 1.1rem }
-  nav { display:flex; gap:1rem; flex-wrap:wrap }
-  .usage { display:flex; gap:.5rem 1rem; flex-wrap:wrap; align-items:baseline; padding:.6rem .8rem; background:var(--paper) }
-  ul { margin:.4rem 0 1rem; padding:0; list-style:none }
-  li { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:baseline; gap:.7rem; padding:.65rem .2rem; line-height:1.6 }
-  li+li { border-top:1px dashed var(--line) }
-  :is(details:target summary,li:target) { background:var(--sl-color-accent-low) }
-  a { font-size:.86rem; text-underline-offset:.2em }
-  li a:first-child { text-decoration:none }
+  .catalog { margin-block: 1.5rem; overflow-wrap: anywhere; }
+  .catalog [hidden] { display: none !important; }
+  .catalog :is(section, details, li, .cat-group) { scroll-margin-top: calc(var(--sl-nav-height) + 1rem); }
+
+  .catalog-stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .55rem;
+    margin-bottom: 1.1rem;
+  }
+  .stat-pill {
+    font-size: .85rem;
+    color: var(--muted);
+    background: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: .28rem .85rem;
+  }
+  .stat-pill strong {
+    color: var(--ink);
+    font-family: var(--sl-font-mono, monospace);
+    margin-right: .25rem;
+  }
+
+  .filters {
+    position: sticky;
+    top: calc(var(--sl-nav-height) + .4rem);
+    z-index: 4;
+    background: var(--sl-color-bg);
+    border: 1px solid var(--line);
+    border-radius: .75rem;
+    padding: .9rem 1rem .8rem;
+    margin-bottom: 1.4rem;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, .12);
+  }
+  .search-row label {
+    display: block;
+    font-size: .88rem;
+    font-weight: 650;
+    color: var(--ink);
+    margin-bottom: .35rem;
+  }
+  .search-row label code {
+    font-size: .8rem;
+    padding: .05rem .35rem;
+    border: 1px solid var(--line);
+    border-radius: .25rem;
+    background: var(--paper);
+  }
+  .search-box { position: relative; }
+  .search-box input {
+    width: 100%;
+    padding: .68rem 2.4rem .68rem .95rem;
+    font: inherit;
+    font-size: .95rem;
+    color: var(--ink);
+    background: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: .5rem;
+    box-sizing: border-box;
+  }
+  .search-box input:focus {
+    outline: 2px solid var(--red);
+    outline-offset: 1px;
+    border-color: var(--red);
+  }
+  .search-kbd {
+    position: absolute;
+    right: .65rem;
+    top: 50%;
+    transform: translateY(-50%);
+    font-family: var(--sl-font-mono, monospace);
+    font-size: .78rem;
+    color: var(--muted);
+    border: 1px solid var(--line);
+    border-radius: .28rem;
+    padding: .08rem .38rem;
+    pointer-events: none;
+  }
+
+  .cat-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .4rem;
+    margin-top: .7rem;
+  }
+  .cat-pill {
+    cursor: pointer;
+    font: inherit;
+    font-size: .8rem;
+    padding: .3rem .68rem;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--paper);
+    color: var(--muted);
+    transition: border-color .15s, color .15s, background .15s;
+  }
+  .cat-pill:hover { border-color: var(--red); color: var(--ink); }
+  .cat-pill.active {
+    background: var(--sl-color-accent-low);
+    border-color: var(--red);
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .related-links {
+    display: flex;
+    gap: .8rem;
+    flex-wrap: wrap;
+    margin-top: .55rem;
+  }
+  .related-links a {
+    font-size: .86rem;
+    color: var(--red);
+    font-weight: 600;
+    text-underline-offset: .2em;
+  }
+  [role=status] {
+    font-size: .86rem;
+    color: var(--muted);
+    margin-top: .45rem;
+  }
+
+  .section-heading {
+    display: flex;
+    align-items: baseline;
+    gap: .75rem;
+    margin: 2rem 0 1rem;
+    padding-bottom: .45rem;
+    border-bottom: 2px solid var(--line);
+    font-size: 1.35rem;
+    color: var(--ink);
+  }
+  .section-heading span {
+    font-size: .88rem;
+    font-weight: 500;
+    color: var(--muted);
+    font-family: var(--sl-font-mono, monospace);
+  }
+
+  .cat-group { margin-bottom: 1.9rem; }
+  .cat-header { margin-bottom: .75rem; }
+  .cat-header h3 {
+    margin: 0 0 .2rem;
+    font-size: 1.05rem;
+    color: var(--ink);
+  }
+  .cat-header p {
+    margin: 0;
+    font-size: .86rem;
+    color: var(--muted);
+  }
+
+  .card-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: .75rem;
+    align-items: start;
+  }
+  .catalog.is-searching .card-grid {
+    grid-template-columns: 1fr;
+  }
+  @media (max-width: 52rem) {
+    .card-grid { grid-template-columns: 1fr; }
+  }
+
+  details.mod-card {
+    border: 1px solid var(--line);
+    border-radius: .65rem;
+    background: var(--paper);
+    transition: border-color .15s;
+    min-width: 0;
+  }
+  details.mod-card:hover { border-color: var(--red); }
+  details.mod-card[open] {
+    grid-column: 1 / -1;
+    border-color: var(--red);
+  }
+  details.mod-card > summary {
+    list-style: none;
+    cursor: pointer;
+    padding: .9rem 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: .4rem;
+  }
+  details.mod-card > summary::-webkit-details-marker { display: none; }
+
+  .card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .5rem;
+    flex-wrap: wrap;
+  }
+  .mod-name {
+    text-decoration: none;
+    color: var(--ink);
+  }
+  .mod-name strong {
+    font-family: var(--sl-font-mono, monospace);
+    font-size: .98rem;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .mod-name:hover strong { color: var(--red); text-decoration: underline; text-underline-offset: .18em; }
+
+  .card-meta {
+    display: flex;
+    align-items: center;
+    gap: .45rem;
+    font-size: .78rem;
+    color: var(--muted);
+  }
+  .card-meta span { font-family: var(--sl-font-mono, monospace); }
+  .pill-pure, .pill-effect {
+    font-style: normal;
+    font-size: .72rem;
+    font-weight: 600;
+    padding: .1rem .45rem;
+    border-radius: 999px;
+  }
+  .pill-pure {
+    background: rgba(56, 189, 138, .14);
+    color: #34d399;
+    border: 1px solid rgba(56, 189, 138, .3);
+  }
+  :global([data-theme="light"]) .pill-pure {
+    color: #0f766e;
+    background: #ecfdf5;
+    border-color: #99f6e4;
+  }
+  .pill-effect {
+    background: rgba(251, 191, 36, .14);
+    color: #fbbf24;
+    border: 1px solid rgba(251, 191, 36, .3);
+  }
+  :global([data-theme="light"]) .pill-effect {
+    color: #92400e;
+    background: #fffbeb;
+    border-color: #fde68a;
+  }
+
+  details.mod-card > summary small {
+    font-size: .85rem;
+    line-height: 1.55;
+    color: var(--muted);
+    display: block;
+    margin: 0;
+  }
+
+  .card-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .6rem;
+    margin-top: .25rem;
+    font-size: .8rem;
+  }
+  .open-doc {
+    color: var(--red);
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .open-doc:hover { text-decoration: underline; text-underline-offset: .2em; }
+  .toggle-hint {
+    font-style: normal;
+    color: var(--muted);
+    font-size: .78rem;
+  }
+  details.mod-card[open] .toggle-hint { color: var(--red); }
+
+  .usage {
+    display: flex;
+    gap: .5rem 1rem;
+    flex-wrap: wrap;
+    align-items: center;
+    padding: .65rem 1rem;
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    background: var(--sl-color-bg-sidebar);
+    font-size: .84rem;
+  }
+  .usage code {
+    font-family: var(--sl-font-mono, monospace);
+    font-size: .85rem;
+    padding: .15rem .45rem;
+    border-radius: .3rem;
+    background: var(--paper);
+    border: 1px solid var(--line);
+  }
+  .usage a { color: var(--muted); text-underline-offset: .2em; }
+  .usage a:hover { color: var(--red); }
+  .usage .usage-primary { color: var(--red); font-weight: 600; }
+
+  .entry-list {
+    margin: 0;
+    padding: .25rem 1rem .6rem;
+    list-style: none;
+  }
+  .entry-list li {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: baseline;
+    gap: .65rem;
+    padding: .55rem 0;
+    line-height: 1.55;
+  }
+  .entry-list li + li { border-top: 1px dashed var(--line); }
+  .anchor-link { text-decoration: none; }
+  .entry-sig {
+    font-family: var(--sl-font-mono, monospace);
+    font-size: .85rem;
+    overflow-wrap: anywhere;
+  }
+  .entry-sig b { color: var(--muted); font-weight: 600; }
+  .entry-actions {
+    display: flex;
+    gap: .55rem;
+    font-size: .8rem;
+    white-space: nowrap;
+  }
+  .entry-actions a { color: var(--red); text-underline-offset: .2em; }
+  :is(details:target > summary, li:target) { background: var(--sl-color-accent-low); }
+
+  @media (max-width: 40rem) {
+    .filters { position: static; padding: .75rem; }
+    .entry-list li { grid-template-columns: auto minmax(0, 1fr); }
+    .entry-actions { grid-column: 2; }
+  }
 </style>

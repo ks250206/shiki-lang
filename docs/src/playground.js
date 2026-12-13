@@ -272,7 +272,27 @@ byId('stop').onclick = () => {
   finish()
   message('idle', '停止', '実行を停止しました。')
 }
-choose(new URLSearchParams(location.search).get('example'))
+function decodeSharedCode(encoded) {
+  if (!encoded || encoded.length > 24000) return null
+  try {
+    const b64 = encoded.replace(/-/g, '+').replace(/_/g, '/')
+    const pad = b64 + '='.repeat((4 - (b64.length % 4)) % 4)
+    const bytes = Uint8Array.from(atob(pad), c => c.charCodeAt(0))
+    return new TextDecoder('utf-8', {fatal: true}).decode(bytes)
+  } catch {
+    return null
+  }
+}
+
+const initialParams = new URLSearchParams(location.search)
+const sharedCode = decodeSharedCode(initialParams.get('code'))
+choose(initialParams.get('example'))
+if (sharedCode != null && path) {
+  const state = makeState(path, sharedCode)
+  project.set(path, state)
+  view.setState(state)
+  message('idle', '待機中', 'リファレンスのコード例を読み込みました。「実行」を押すと結果が表示されます。')
+}
 
 function showCells(cells) {
   const host = byId('book-output')
