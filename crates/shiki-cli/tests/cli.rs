@@ -146,6 +146,53 @@ fn synchronous_main_result_sets_the_exit_status() {
 }
 
 #[test]
+fn every_err_or_none_from_main_fails_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.shiki");
+    for (source, code, message) in [
+        (
+            "fn main() -> Result[Unit, Int] { Err(3) }",
+            1,
+            "error[SHK-R011]: 3",
+        ),
+        (
+            "fn main() -> Result[Int, String] { Err(\"bad\") }",
+            1,
+            "error[SHK-R011]: bad",
+        ),
+        (
+            "enum E { Bad(Int), Worse }\nfn main() -> Result[Unit, E] { Err(Bad(4)) }",
+            1,
+            "error[SHK-R011]: Bad(4)",
+        ),
+        (
+            "fn main() -> Option[Int] { None }",
+            1,
+            "error[SHK-R011]: main returned None",
+        ),
+        ("fn main() -> Option[Int] { Some(1) }", 0, ""),
+        ("fn main() -> Result[Int, Int] { Ok(1) }", 0, ""),
+        (
+            "fn main() -> Int { 3 }",
+            1,
+            "error[SHK-T002]: main must return Unit, Result[T, E] or Option[T], not Int",
+        ),
+    ] {
+        fs::write(&path, source).unwrap();
+        let out = shiki(&["run", path.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(code), "{source}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(message), "{source}: {stderr}");
+        if code == 0 {
+            assert!(stderr.is_empty(), "{source}: {stderr}");
+        }
+    }
+    fs::write(&path, "fn main() -> Int { 3 }").unwrap();
+    let out = shiki(&["check", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}
+
+#[test]
 fn test_reports_every_failure_and_a_summary() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("t.shiki");

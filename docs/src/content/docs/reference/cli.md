@@ -114,7 +114,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `SHK-I005` | 実行ポリシーの形式・パス |
 | `SHK-R007` | 配列の添字や take の個数 |
 | `SHK-R009` / `SHK-R010` | タスクの中止・ワーカーの起動失敗 |
-| `SHK-R011` | main（同期・非同期とも）が Result[Unit, String] の Err を返した。入力や権限を確認 |
+| `SHK-R011` | main（同期・非同期とも）が `Err(e)` または `None` を返した。メッセージは `e` を `println` と同じ形で表示したもの。入力や権限を確認 |
 | `SHK-R001` / `SHK-R002` | 整数の範囲、シフト数、ゼロ除算 |
 | `SHK-R003` / `SHK-R004` | `assert`、事前条件、事後条件 |
 | `SHK-R005` | 呼び出しや値の深さの上限 |
@@ -138,3 +138,5 @@ shiki doctor --format json
 `--all --format json` は診断ごとに1行の JSON を標準エラーへ書きます。検査に成功すると診断は出ません。機械処理には [診断スキーマ](https://github.com/ks250206/shiki-lang/blob/main/specification/diagnostic.schema.json) を使えます。`span.startByte` は0始まりのバイト位置で、`span.endByte` の直前までが対象です。日本語を含むソースでは文字数とバイト数が一致しないことに注意してください。
 
 終了コードは成功時に `0`、診断があるときに `1`、コマンドの使い方に誤りがあるときに `2` です。
+
+`main` の戻り値の型は `Unit`、`Result[T, E]`、`Option[T]` のいずれかです。`Err(e)` または `None` を返すと、どのターゲット（interpreter・wasm・native・js）でも `SHK-R011` を報告して終了コード `1` になります。`Ok(_)` と `Some(_)` は成功です。それ以外の型（例えば `fn main() -> Int`）は終了コードとしては使わず、検査時に `SHK-T002` で拒否します（[ADR 0113](https://github.com/ks250206/shiki-lang/blob/main/specification/0113-main-result-exit-status.md)）。

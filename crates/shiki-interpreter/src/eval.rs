@@ -740,18 +740,20 @@ pub struct TestOptions {
     pub coverage: Option<crate::testing::Probes>,
 }
 
+/// Any `Err(e)` or `None` that main returns fails the run with SHK-R011 and
+/// the error rendered as `println` would (ADR 0113).
 fn check_main_result(f: &Function, result: &crate::Ty, value: Value) -> Fallible<()> {
-    if matches!(result, crate::Ty::Result(t,e) if **t == crate::Ty::Unit && **e == crate::Ty::String)
-        && let Value::Variant(tag, fields, _) = value
-        && tag == "Err"
-    {
-        return Err(Diagnostic::new(
+    match (result, value) {
+        (crate::Ty::Result(..), Value::Variant(tag, fields, _)) if tag == "Err" => Err(
+            Diagnostic::new("SHK-R011", f.name.span, fields[0].to_string()),
+        ),
+        (crate::Ty::Option(_), Value::Variant(tag, _, _)) if tag == "None" => Err(Diagnostic::new(
             "SHK-R011",
             f.name.span,
-            fields[0].to_string(),
-        ));
+            "main returned None",
+        )),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 const INVARIANT_STEP_BUDGET: u32 = 10_000;
