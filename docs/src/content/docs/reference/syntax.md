@@ -18,6 +18,9 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `affine enum Slot[T] { Full(T), Vacant }` | [ハンドルを格納する列挙型](../../guide/typestate/#ハンドルを入れ物ごと渡す) |
 | `enum Color { Red, Green, Blue }` | 列挙型 |
 | `@test` | [テスト関数の指定](../../guide/contracts/) |
+| `@test(cases = [(1, 2), (3, 4)], timeout_ms = 500, snapshot)` | [パラメーター化・タイムアウト・スナップショット](../../guide/contracts/#パラメーター化テスト) |
+| `@describe("name") { ... }` | [テストのグループ](../../guide/contracts/#グループと前後処理) |
+| `@before_each` / `@after_each` | [各テストの前後処理とフィクスチャ](../../guide/contracts/#グループと前後処理) |
 
 文字列の `len()` は Unicode スカラー値の数、`byte_len()` は UTF-8 のバイト数です。[文字列処理と安全な整数演算](../../guide/text/)と [Edition 2026 の互換性](../compatibility/)も参照してください。
 

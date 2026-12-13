@@ -703,6 +703,8 @@ v0.2 開発版の [開発ツール](specification/0005-developer-tools.md) は `
 
 `--target wasm`、`--profile typed|checked|verified|strict`（optimization profile は別フラグ）、`--format json`、`--locked`、`--offline` を共通設計。標準出力と標準エラーを分離し、終了コード（0 成功、1 診断、2 CLI misuse、3 internal error 等）を固定。solver timeout/unknown は検証失敗として区別できる machine status を返す。formatter は単一の公式既定、idempotent、parse/format/parse で意味保持。lint は stable code、severity、suppression の理由を提供。LSP は diagnostics、hover、completion、goto、rename、semantic tokens、code action、inlay hints、signature help、proof goals、counterexamples を段階提供。
 
+`shiki test` は `@test` 付き関数を宣言順に実行し、失敗後も残りを実行して件数と失敗名を要約する。`@describe("name") { ... }` はテストをグループにし、名前を `group/fn` とする。`@before_each` と `@after_each` はスコープごとにひとつまでで、入れ子のブロックと `defer` と同じ順序で実行する。`@before_each` が返す値（フィクスチャ）を、そのスコープのテストと後処理は最初の引数として受け取る。前後処理は共有状態を変更せず値を受け渡し、作用は通常どおり `effects` で宣言する。`@test(cases = [...])` は閉じたリテラル（数値・文字列・文字・真偽値とそのタプル・配列）だけをケースとし、引数の型を静的に検査する。`@test(snapshot)` は返した `String` をソースの隣の `__snapshots__/<stem>.snap.json` と比較する。`@test(timeout_ms = N)` と `--timeout-ms` は呼び出しごとの期限を協調的に中止する。`--filter`、`--failed`（失敗の記録はユーザーのキャッシュに保存）、`-u`、`--watch`、`--coverage-lcov`、`--junit` を提供し、`--format json` の要約にはテストごとの結果を含める（[ADR 0087](specification/0087-test-runner.md)）。
+
 ### 11.2 AI 向けコンパイラ API
 
 公開 JSON schema のバージョンを持つ診断、Typed AST、semantic diff/patch、source span と symbol id、型付き Hole、証明 Hole、VC と反例、依存 graph、test results、profiling trace。編集用 patch は対象ファイル revision/hash を照合し、競合や型不一致なら拒否。変更後に parse/check/prove/test を実行可能な API を用意する。AI 生成コードは人間が書いたコードと同じ検査を受ける。未実装 Hole・未証明 Hole・assume の release 混入を防ぐ。

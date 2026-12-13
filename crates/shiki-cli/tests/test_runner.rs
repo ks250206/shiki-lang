@@ -1,0 +1,655 @@
+//! `shiki test` selection, snapshots, reports, the failed-test record,
+//! coverage and watch mode (ADR 0087).
+use serde_json::Value;
+use serde_json::json;
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    path::Path,
+    process::{Child, Command, Output, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+/// Run in `dir` with the failed-test record kept in `dir/cache`.
+fn shiki(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .args(args)
+        .current_dir(dir)
+        .env("SHIKI_TEST_CACHE", dir.join("cache"))
+        .output()
+        .unwrap()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8(out.stderr.clone()).unwrap()
+}
+
+fn json_lines(out: &Output) -> Vec<Value> {
+    out.stderr
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_slice(l).unwrap())
+        .collect()
+}
+
+const SUITE: &str = r#"@before_each
+fn fixture() -> Int { 40 }
+
+@test
+fn answer(n: Int) { assert n + 2 == 42 }
+
+@describe("math") {
+  @test(cases = [(1, 2, 3), (2, 2, 5)])
+  fn adds(n: Int, a: Int, b: Int, sum: Int) { assert a + b == sum }
+
+  @describe("strings") {
+    @test(snapshot)
+    fn shows(n: Int) -> String { "n = " + n.to_string() + "\nend" }
+  }
+}
+"#;
+
+#[test]
+fn text_output_names_groups_cases_and_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("t.shiki"), SUITE).unwrap();
+    let out = shiki(dir.path(), &["test", "t.shiki"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        stderr(&out),
+        "test 'math/adds[1]' failed for case (2, 2, 5)\n\
+         t.shiki:9:54: error[SHK-R003]: assertion failed: left == right; left: 4, right: 5\n\
+         3 test(s) passed, 1 failed: math/adds[1]; 1 snapshot(s) written\n"
+    );
+    let snapshot = dir.path().join("__snapshots__/t.snap.json");
+    assert_eq!(
+        fs::read_to_string(&snapshot).unwrap(),
+        "{\n  \"schemaVersion\": 1,\n  \"snapshots\": {\n    \"math/strings/shows\": [\n      \"n = 40\",\n      \"end\"\n    ]\n  }\n}\n"
+    );
+    // The second run compares and writes nothing.
+    let out = shiki(dir.path(), &["test", "t.shiki", "--filter", "strings"]);
+    assert_eq!(stderr(&out), "1 test(s) passed; 3 skipped\n");
+}
+
+#[test]
+fn snapshot_mismatches_show_a_diff_until_updated() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("s.shiki");
+    let source = |middle: &str| {
+        format!(
+            "@test(snapshot)\nfn report() -> String {{ \"head\\n{middle}\\ntail\" }}\n@test(snapshot)\nfn gone() -> String {{ \"x\" }}\n"
+        )
+    };
+    fs::write(&file, source("one")).unwrap();
+    assert!(shiki(dir.path(), &["test", "s.shiki"]).status.success());
+    fs::write(&file, source("two")).unwrap();
+    let out = shiki(dir.path(), &["test", "s.shiki"]);
+    assert_eq!(out.status.code(), Some(1));
+    let snapshot_path = Path::new("__snapshots__").join("s.snap.json");
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "test 'report' failed\n\
+             s.shiki:2:4: error[SHK-R003]: snapshot 'report' does not match {}; run with --update-snapshots to accept the new text\n    \
+             head\n  - one\n  + two\n    tail\n\
+             1 test(s) passed, 1 failed: report\n",
+            snapshot_path.display()
+        )
+    );
+    let json = json_lines(&shiki(dir.path(), &["test", "s.shiki", "--format", "json"]));
+    assert_eq!(
+        json[0]["diff"],
+        serde_json::json!(["  head", "- one", "+ two", "  tail"])
+    );
+    // The snapshot file is unchanged until -u accepts the new text.
+    let stored = fs::read_to_string(dir.path().join(&snapshot_path)).unwrap();
+    assert!(stored.contains("\"one\""));
+    // Removing a test and updating a complete run drops its entry.
+    fs::write(
+        &file,
+        &source("two")[..source("two").find("@test(snapshot)\nfn gone").unwrap()],
+    )
+    .unwrap();
+    let out = shiki(dir.path(), &["test", "s.shiki", "-u"]);
+    assert_eq!(stderr(&out), "1 test(s) passed; 1 snapshot(s) updated\n");
+    let stored: Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join(&snapshot_path)).unwrap())
+            .unwrap();
+    assert_eq!(
+        stored["snapshots"],
+        serde_json::json!({"report": ["head", "two", "tail"]})
+    );
+    // A damaged snapshot file fails its tests and is never overwritten.
+    fs::write(dir.path().join(&snapshot_path), "{oops").unwrap();
+    let out = shiki(dir.path(), &["test", "s.shiki", "-u"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("cannot use snapshot file"), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join(&snapshot_path)).unwrap(),
+        "{oops"
+    );
+}
+
+#[test]
+fn json_summary_lists_every_test() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("t.shiki"), SUITE).unwrap();
+    let out = shiki(
+        dir.path(),
+        &["test", "t.shiki", "--format", "json", "--filter", "math/"],
+    );
+    let lines = json_lines(&out);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["test"], "math/adds[1]");
+    assert_eq!(lines[0]["case"], 1);
+    assert_eq!(lines[0]["arguments"], "(2, 2, 5)");
+    let summary = &lines[1];
+    assert_eq!(summary["passed"], 2);
+    assert_eq!(summary["failed"], 1);
+    assert_eq!(summary["skipped"], 1);
+    let tests: Vec<_> = summary["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            (
+                t["name"].as_str().unwrap().to_owned(),
+                t["status"].as_str().unwrap().to_owned(),
+                t["line"].as_u64().unwrap(),
+                t.get("snapshot").and_then(Value::as_str).map(str::to_owned),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tests,
+        [
+            ("answer".into(), "skipped".into(), 5, None),
+            ("math/adds[0]".into(), "passed".into(), 9, None),
+            ("math/adds[1]".into(), "failed".into(), 9, None),
+            (
+                "math/strings/shows".into(),
+                "passed".into(),
+                13,
+                Some("written".into())
+            ),
+        ]
+    );
+    assert!(summary["tests"][1]["durationMs"].is_number());
+    assert!(summary["tests"][0].get("durationMs").is_none());
+}
+
+#[test]
+fn junit_and_lcov_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("lib.shiki"),
+        "module lib\n\npub fn sign(x: Int) -> Int {\n  if x < 0 {\n    -1\n  } else {\n    1\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("r.shiki"),
+        "import lib\n\n@test\nfn positive() effects { Console } {\n  println(\"a < b & \\u{1}\")\n  assert lib.sign(3) == 1\n}\n\n@test\nfn broken() {\n  assert lib.sign(-3) == 1\n}\n",
+    )
+    .unwrap();
+    let out = shiki(
+        dir.path(),
+        &[
+            "test",
+            "r.shiki",
+            "--junit",
+            "report.xml",
+            "--coverage-lcov",
+            "coverage.info",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(out.stdout, "a < b & \u{1}\n".as_bytes());
+    let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
+    assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites name=\"shiki test\" tests=\"2\" failures=\"1\" errors=\"0\" skipped=\"0\" time=\""), "{xml}");
+    assert!(
+        xml.contains("<testcase name=\"positive\" classname=\"r\" file=\"r.shiki\" line=\"4\"")
+    );
+    assert!(
+        xml.contains("<system-out>a &lt; b &amp; \u{FFFD}\n</system-out>"),
+        "{xml}"
+    );
+    assert!(xml.contains("<failure message=\"assertion failed: left == right; left: -1, right: 1\" type=\"SHK-R003\">r.shiki:11:10: error[SHK-R003]"), "{xml}");
+    assert!(xml.ends_with("  </testsuite>\n</testsuites>\n"));
+    let lcov = fs::read_to_string(dir.path().join("coverage.info")).unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    assert_eq!(
+        lcov,
+        format!(
+            "TN:\nSF:{}\nDA:4,1\nDA:5,1\nDA:6,1\nDA:10,1\nDA:11,1\nLF:5\nLH:5\nend_of_record\n\
+             TN:\nSF:{}\nDA:3,2\nDA:4,2\nDA:5,1\nDA:7,1\nLF:4\nLH:4\nend_of_record\n",
+            root.join("r.shiki").display(),
+            root.join("lib.shiki").display()
+        )
+    );
+}
+
+#[test]
+fn failed_reruns_only_recorded_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("f.shiki");
+    let source = |b: &str| {
+        format!(
+            "@test\nfn a() {{ assert true }}\n@test\nfn b() {{ assert {b} }}\n@test\nfn c() {{ assert 1 == 2 }}\n"
+        )
+    };
+    fs::write(&file, source("false")).unwrap();
+    let out = shiki(dir.path(), &["test", "f.shiki", "--failed"]);
+    assert_eq!(
+        stderr(&out),
+        "note: no failed tests are recorded; nothing to re-run\n0 test(s) passed; 3 skipped\n"
+    );
+    assert_eq!(
+        shiki(dir.path(), &["test", "f.shiki"]).status.code(),
+        Some(1)
+    );
+    // The record lives in the cache, never beside the sources.
+    let entries: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    let out = shiki(dir.path(), &["test", "f.shiki", "--failed"]);
+    assert!(
+        stderr(&out).ends_with("0 test(s) passed, 2 failed: b, c; 1 skipped\n"),
+        "{out:?}"
+    );
+    // Fix b: a filtered run updates only the tests it ran.
+    fs::write(&file, source("true")).unwrap();
+    let out = shiki(
+        dir.path(),
+        &["test", "f.shiki", "--failed", "--filter", "b"],
+    );
+    assert_eq!(stderr(&out), "1 test(s) passed; 2 skipped\n");
+    let out = shiki(dir.path(), &["test", "f.shiki", "--failed"]);
+    assert!(
+        stderr(&out).ends_with("0 test(s) passed, 1 failed: c; 2 skipped\n"),
+        "{out:?}"
+    );
+    // A damaged record fails closed.
+    let record = fs::read_dir(dir.path().join("cache/test-v1"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(&record, "[]").unwrap();
+    let out = shiki(dir.path(), &["test", "f.shiki", "--failed"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("damaged failed-test record"),
+        "{out:?}"
+    );
+    // A relative cache setting turns the record off.
+    let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .args(["test", "f.shiki", "--failed"])
+        .current_dir(dir.path())
+        .env("SHIKI_TEST_CACHE", "off")
+        .output()
+        .unwrap();
+    assert!(
+        stderr(&out).contains("--failed needs a cache directory"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn filter_timeout_and_usage_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("t.shiki"),
+        "@test\nfn spins() {\n  let mut i = 0\n  while true { i += 1 }\n}\n@test(timeout_ms = 60000)\nfn quick() {}\n",
+    )
+    .unwrap();
+    let out = shiki(dir.path(), &["test", "t.shiki", "--timeout-ms", "50"]);
+    assert_eq!(
+        stderr(&out),
+        "test 'spins' failed\nt.shiki:2:4: error[SHK-R009]: test timed out after 50 ms\n1 test(s) passed, 1 failed: spins\n"
+    );
+    // A filter that selects nothing fails rather than passing silently.
+    let out = shiki(dir.path(), &["test", "t.shiki", "--filter", "nothing"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).ends_with("error[SHK-I001]: no test name contains 'nothing'\n"));
+    for args in [
+        &["run", "t.shiki", "--filter", "x"][..],
+        &["check", "t.shiki", "--watch"],
+        &["run", "t.shiki", "-u"],
+        &["build", "t.shiki", "--junit", "r.xml"],
+        &["test", "t.shiki", "--junit"],
+        &["test", "t.shiki", "--coverage-lcov"],
+        &["test", "t.shiki", "--filter", "a", "--filter", "b"],
+        &["run", "t.shiki", "--timeout-ms", "5"],
+        // Like `@test(timeout_ms = 0)`, a zero test timeout is rejected.
+        &["test", "t.shiki", "--timeout-ms", "0"],
+    ] {
+        assert_eq!(shiki(dir.path(), args).status.code(), Some(2), "{args:?}");
+    }
+}
+
+/// A `shiki test --watch` process and the lines of its stderr.
+struct Watch {
+    child: Child,
+    lines: mpsc::Receiver<String>,
+    seen: Vec<String>,
+}
+
+impl Watch {
+    fn start(dir: &Path, args: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .args(args)
+            .current_dir(dir)
+            .env("SHIKI_TEST_CACHE", dir.join("cache"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (send, lines) = mpsc::channel();
+        let stderr = child.stderr.take().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                if send.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            lines,
+            seen: vec![],
+        }
+    }
+
+    fn wait_for(&mut self, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            if let Ok(line) = self.lines.recv_timeout(Duration::from_millis(100)) {
+                let found = line.contains(text);
+                self.seen.push(line);
+                if found {
+                    return;
+                }
+            }
+        }
+        panic!("missing {text:?} in {:?}", self.seen);
+    }
+
+    /// The lines printed during `time`.
+    fn quiet(&mut self, time: Duration) -> Vec<String> {
+        let deadline = Instant::now() + time;
+        let mut lines = vec![];
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            if let Ok(line) = self.lines.recv_timeout(left) {
+                lines.push(line);
+            }
+        }
+        lines
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn watch_reruns_after_a_source_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("w.shiki");
+    fs::write(&file, "@test\nfn a() { assert true }\n").unwrap();
+    let mut watch = Watch::start(dir.path(), &["test", "w.shiki", "--watch"]);
+    watch.wait_for("watching 1 file(s) for changes");
+    fs::write(&file, "@test\nfn a() { assert 1 == 2 }\n").unwrap();
+    watch.wait_for("changed:");
+    watch.wait_for("0 test(s) passed, 1 failed: a");
+    fs::write(&file, "@test\nfn a( {\n").unwrap();
+    watch.wait_for("error[SHK-P001]");
+    watch.wait_for("watching 1 file(s) for changes");
+    // A file that cannot be read as text is compared with the disk, so a
+    // failed load does not run again by itself.
+    fs::write(&file, b"@test\nfn a() { \xff }\n").unwrap();
+    watch.wait_for("changed:");
+    watch.wait_for("watching 1 file(s) for changes");
+    assert_eq!(
+        watch.quiet(Duration::from_millis(1000)),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn watch_resolves_locked_local_dependencies_for_every_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(shiki(root, &["new", "app"]).status.success());
+    assert!(shiki(root, &["new", "dep", "--lib"]).status.success());
+    let app = root.join("app");
+    assert!(
+        shiki(&app, &["add", "dep", "--path", "../dep"])
+            .status
+            .success()
+    );
+    fs::remove_file(app.join("src/main.shiki")).unwrap();
+    fs::write(
+        app.join("src/lib.shiki"),
+        "import dep\n\n@test\nfn uses_dep() { assert dep.double(2) == 4 }\n",
+    )
+    .unwrap();
+    assert!(shiki(&app, &["lock"]).status.success());
+    let mut watch = Watch::start(&app, &["test", "--watch"]);
+    // Both sources, both manifests and the lock file.
+    watch.wait_for("watching 5 file(s) for changes");
+    fs::write(
+        root.join("dep/src/lib.shiki"),
+        "pub fn double(n: Int) -> Int { n * 3 }\n",
+    )
+    .unwrap();
+    watch.wait_for("changed:");
+    // The project is resolved again instead of reusing the locked snapshot.
+    watch.wait_for("manifest or dependency SHA-256 changed; run shiki lock");
+    watch.wait_for("watching 5 file(s) for changes");
+    assert_eq!(
+        watch.quiet(Duration::from_millis(1000)),
+        Vec::<String>::new()
+    );
+    assert!(shiki(&app, &["lock"]).status.success());
+    watch.wait_for("changed:");
+    watch.wait_for("0 test(s) passed, 1 failed: uses_dep");
+}
+
+#[test]
+fn snapshot_updates_keep_declared_snapshots_and_prune_only_complete_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("p.shiki");
+    let snapshot = dir.path().join("__snapshots__/p.snap.json");
+    let stored = || -> Value {
+        serde_json::from_str::<Value>(&fs::read_to_string(&snapshot).unwrap()).unwrap()["snapshots"]
+            .clone()
+    };
+    let run = |args: &[&str]| shiki(dir.path(), &[&["test", "p.shiki"][..], args].concat());
+    let snap_a = "@test(snapshot)\nfn snap_a() -> String { \"a\" }\n";
+    fs::write(
+        &file,
+        format!("{snap_a}@test(snapshot)\nfn snap_b() -> String {{ \"b\" }}\n"),
+    )
+    .unwrap();
+    assert!(run(&[]).status.success());
+    let both = json!({"snap_a": ["a"], "snap_b": ["b"]});
+    assert_eq!(stored(), both);
+    // A snapshot test that fails or times out before returning its text
+    // still declares its snapshot, so an update keeps it.
+    for body in ["assert 1 == 2", "while true {}"] {
+        fs::write(
+            &file,
+            format!(
+                "{snap_a}@test(snapshot, timeout_ms = 50)\nfn snap_b() -> String {{\n  {body}\n  \"b\"\n}}\n"
+            ),
+        )
+        .unwrap();
+        let out = run(&["-u"]);
+        assert_eq!(out.status.code(), Some(1), "{body}: {out:?}");
+        assert_eq!(stored(), both, "{body}");
+    }
+    // Selecting every test with --filter or --failed is still a selection,
+    // so the entry of the removed `snap_b` stays.
+    fs::write(
+        &file,
+        format!("{snap_a}@test\nfn snap_fails() {{ assert false }}\n"),
+    )
+    .unwrap();
+    for args in [&["-u", "--filter", "snap"][..], &["-u", "--failed"]] {
+        run(args);
+        assert_eq!(stored(), both, "{args:?}");
+    }
+    // A complete update drops it, even though another test fails.
+    assert_eq!(run(&["-u"]).status.code(), Some(1));
+    assert_eq!(stored(), json!({"snap_a": ["a"]}));
+    // Removing the last snapshot test of a file removes its snapshot file
+    // and the then empty directory.
+    fs::write(&file, "@test\nfn plain() {}\n").unwrap();
+    assert!(run(&["-u"]).status.success());
+    assert!(!dir.path().join("__snapshots__").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshot_files_are_replaced_atomically_and_never_through_links() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("l.shiki");
+    let snapshots = dir.path().join("__snapshots__");
+    let snapshot = snapshots.join("l.snap.json");
+    let test = |text: &str| format!("@test(snapshot)\nfn a() -> String {{ \"{text}\" }}\n");
+    fs::write(&file, test("one")).unwrap();
+    assert!(shiki(dir.path(), &["test", "l.shiki"]).status.success());
+    // An update replaces the file instead of rewriting it in place: a hard
+    // link to the old file keeps the old text, and no temporary file stays.
+    let old = dir.path().join("old.json");
+    fs::hard_link(&snapshot, &old).unwrap();
+    let before = fs::read_to_string(&old).unwrap();
+    fs::write(&file, test("two")).unwrap();
+    assert!(
+        shiki(dir.path(), &["test", "l.shiki", "-u"])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(&old).unwrap(), before);
+    assert!(fs::read_to_string(&snapshot).unwrap().contains("\"two\""));
+    let names: Vec<_> = fs::read_dir(&snapshots)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["l.snap.json"]);
+    // A link to a file elsewhere is neither followed nor replaced.
+    let outside = dir.path().join("outside.json");
+    fs::write(
+        &outside,
+        "{\"schemaVersion\":1,\"snapshots\":{\"a\":[\"two\"]}}",
+    )
+    .unwrap();
+    fs::remove_file(&snapshot).unwrap();
+    symlink(&outside, &snapshot).unwrap();
+    for args in [&["test", "l.shiki"][..], &["test", "l.shiki", "-u"]] {
+        let out = shiki(dir.path(), args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr(&out).contains("is a symbolic link, which snapshots do not follow"),
+            "{out:?}"
+        );
+    }
+    assert!(fs::symlink_metadata(&snapshot).unwrap().is_symlink());
+    assert!(fs::read_to_string(&outside).unwrap().contains("\"two\""));
+    // Nor is a linked snapshot directory, or a directory in place of the file.
+    let elsewhere = dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::remove_dir_all(&snapshots).unwrap();
+    symlink(&elsewhere, &snapshots).unwrap();
+    let out = shiki(dir.path(), &["test", "l.shiki", "-u"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("is a symbolic link"), "{out:?}");
+    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    fs::remove_file(&snapshots).unwrap();
+    fs::create_dir_all(&snapshot).unwrap();
+    let out = shiki(dir.path(), &["test", "l.shiki", "-u"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("is not a regular file"), "{out:?}");
+}
+
+#[test]
+fn snapshot_keys_do_not_depend_on_the_entry_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = |text: &str| {
+        format!("module lib\n\n@test(snapshot)\nfn report() -> String {{ \"{text}\" }}\n")
+    };
+    fs::write(dir.path().join("lib.shiki"), lib("r")).unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        "import lib\n\n@test\nfn local() {}\n",
+    )
+    .unwrap();
+    let out = shiki(dir.path(), &["test", "lib.shiki"]);
+    assert_eq!(stderr(&out), "1 test(s) passed; 1 snapshot(s) written\n");
+    let snapshot = dir.path().join("__snapshots__/lib.snap.json");
+    let stored = fs::read_to_string(&snapshot).unwrap();
+    // Through an import the test is reported as `lib.report` but compares
+    // with the same stored entry.
+    let out = shiki(dir.path(), &["test", "main.shiki"]);
+    assert_eq!(stderr(&out), "2 test(s) passed\n", "{out:?}");
+    assert_eq!(fs::read_to_string(&snapshot).unwrap(), stored);
+    fs::write(dir.path().join("lib.shiki"), lib("changed")).unwrap();
+    let out = shiki(dir.path(), &["test", "main.shiki"]);
+    assert!(
+        stderr(&out).contains("test 'lib.report' failed\nlib.shiki:4:4: error[SHK-R003]: snapshot 'report' does not match"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn lcov_counts_in_place_updates_and_defer() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("c.shiki"),
+        "fn grow(\n  n: Int,\n) -> String {\n  let mut s = \"\"\n  for i in 0..<n {\n    s = s + \"z\"\n  }\n  s\n}\n\n@test\nfn grows() {\n  defer { let _ = 1 }\n  assert grow(3) == \"zzz\"\n}\n",
+    )
+    .unwrap();
+    let out = shiki(
+        dir.path(),
+        &["test", "c.shiki", "--coverage-lcov", "c.info"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let root = fs::canonicalize(dir.path()).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("c.info")).unwrap(),
+        format!(
+            "TN:\nSF:{}\nDA:1,1\nDA:4,1\nDA:5,1\nDA:6,3\nDA:8,1\nDA:12,1\nDA:13,1\nDA:14,1\nLF:8\nLH:8\nend_of_record\n",
+            root.join("c.shiki").display()
+        )
+    );
+}
+
+#[test]
+fn reports_are_written_before_the_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("t.shiki"), "@test\nfn a() {}\n").unwrap();
+    let out = shiki(
+        dir.path(),
+        &[
+            "test",
+            "t.shiki",
+            "--format",
+            "json",
+            "--junit",
+            "missing/report.xml",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let lines = json_lines(&out);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["code"], "SHK-I001");
+    assert!(lines[0].get("passed").is_none());
+}

@@ -173,10 +173,16 @@ fn test_reports_every_failure_and_a_summary() {
     assert_eq!(lines[0]["test"], "adds");
     assert_eq!(lines[0]["code"], "SHK-R003");
     assert_eq!(lines[1]["test"], "divides");
-    assert_eq!(
-        lines[2],
+    // ADR 0087 adds keys to the summary; the Edition 2026 keys are unchanged.
+    for (key, value) in
         serde_json::json!({"schemaVersion":1,"passed":1,"failed":2,"failures":["adds","divides"]})
-    );
+            .as_object()
+            .unwrap()
+    {
+        assert_eq!(&lines[2][key], value, "{key}");
+    }
+    assert_eq!(lines[2]["skipped"], 0);
+    assert_eq!(lines[2]["tests"].as_array().unwrap().len(), 3);
 }
 
 #[test]

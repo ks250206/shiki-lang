@@ -24,6 +24,7 @@ mod plot_export;
 mod prove;
 #[cfg(not(target_family = "wasm"))]
 mod repl;
+mod testing;
 #[cfg(not(target_family = "wasm"))]
 mod wit_bindings;
 use serde_json::json;
@@ -64,6 +65,40 @@ impl Project {
             }],
         }
     }
+    /// The files that `shiki test --watch` polls after a run, each with the
+    /// text the run read from it. A source of a locked dependency comes from
+    /// the snapshot taken when the project was resolved, so it and the
+    /// manifests are compared with the disk instead.
+    #[cfg(not(target_family = "wasm"))]
+    fn watched(
+        &self,
+        sources: &[(String, String)],
+        package: bool,
+    ) -> Vec<(PathBuf, Option<String>)> {
+        let mut files: Vec<(PathBuf, Option<String>)> = sources
+            .iter()
+            .map(|(path, text)| {
+                let path = PathBuf::from(path);
+                let snapshot = self
+                    .packages
+                    .iter()
+                    .any(|p| p.snapshot.is_some() && path.starts_with(&p.src));
+                (path, (!snapshot).then(|| text.clone()))
+            })
+            .collect();
+        if package {
+            for p in self.packages.iter().filter(|p| !p.registry) {
+                if let Some(root) = p.src.parent() {
+                    files.push((root.join("shiki.toml"), None));
+                }
+            }
+            if let Some(root) = self.packages[0].src.parent() {
+                files.push((root.join("shiki.lock"), None));
+            }
+        }
+        files
+    }
+
     fn module_file(&self, package: usize, module: &str) -> PathBuf {
         self.packages[package]
             .src
@@ -101,6 +136,8 @@ impl Project {
 const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- ARG...]
        shiki check [file.shiki|directory] [--all] [--format json]
        shiki <run|test> [file.shiki|directory] [--format json]
+       shiki test [file.shiki|directory] [--filter TEXT] [--failed] [-u|--update-snapshots]
+                 [--timeout-ms N] [--watch] [--coverage-lcov FILE] [--junit FILE]
        shiki prove [file.shiki|directory] [--timeout-ms N] [--format json]
        shiki <check|run|test|build> [file.shiki|directory] --profile typed|checked
        shiki <check|prove> [file.shiki|directory] --profile verified|strict
@@ -220,6 +257,7 @@ fn main() -> ExitCode {
     let mut proof = ProofOptions::default();
     let mut all = false;
     let mut explain = false;
+    let mut tests = testing::Options::default();
     let (mut target, mut bindings, mut output) = (None, None, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -276,6 +314,32 @@ fn main() -> ExitCode {
                 timeout = Some(ms);
             }
             "--all" if !all => all = true,
+            "--filter" if tests.filter.is_none() => {
+                let Some(text) = args.next().filter(|t| !t.is_empty()) else {
+                    return usage();
+                };
+                tests.filter = Some(text);
+            }
+            "-u" | "--update-snapshots" if !tests.update => tests.update = true,
+            "--junit" if tests.junit.is_none() => {
+                let Some(path) = args.next().filter(|p| !p.is_empty() && !p.starts_with('-'))
+                else {
+                    return usage();
+                };
+                tests.junit = Some(PathBuf::from(path));
+            }
+            #[cfg(not(target_family = "wasm"))]
+            "--failed" if !tests.failed => tests.failed = true,
+            #[cfg(not(target_family = "wasm"))]
+            "--watch" if !tests.watch => tests.watch = true,
+            #[cfg(not(target_family = "wasm"))]
+            "--coverage-lcov" if tests.lcov.is_none() => {
+                let Some(path) = args.next().filter(|p| !p.is_empty() && !p.starts_with('-'))
+                else {
+                    return usage();
+                };
+                tests.lcov = Some(PathBuf::from(path));
+            }
             "--explain" if !explain => explain = true,
             "--profile" if profile.is_none() => {
                 const PROFILES: &[&str] = &["typed", "checked", "verified", "strict"];
@@ -403,6 +467,9 @@ fn main() -> ExitCode {
     if all && (verified || positional.first().is_none_or(|cmd| cmd != "check")) {
         return usage();
     }
+    if tests.any() && positional.first().is_none_or(|cmd| cmd != "test") {
+        return usage();
+    }
     if verified {
         if positional
             .first()
@@ -415,11 +482,21 @@ fn main() -> ExitCode {
     if proof.lean && (!proof.terms || proof.emit || json) || proof.terms && timeout.is_some() {
         return usage();
     }
-    if (timeout.is_some() || proof.emit || proof.terms || proof.replay.is_some())
+    if (proof.emit || proof.terms || proof.replay.is_some())
         && positional.first().is_none_or(|c| c != "prove")
+        || timeout.is_some()
+            && positional
+                .first()
+                .is_none_or(|c| c != "prove" && c != "test")
     {
         return usage();
     }
+    // Like `@test(timeout_ms = 0)`, a zero test timeout is rejected. `prove`
+    // keeps its own meaning of the option.
+    if timeout == Some(0) && positional.first().is_some_and(|c| c == "test") {
+        return usage_error("--timeout-ms for shiki test must be from 1 to 4294967295");
+    }
+    tests.timeout_ms = timeout;
     #[cfg(not(target_family = "wasm"))]
     if positional == ["science"] && output.is_none() {
         return match science(target.as_deref().unwrap_or("cpu"), seed.unwrap_or(42), json) {
@@ -555,6 +632,49 @@ fn main() -> ExitCode {
         }
         _ => return usage(),
     };
+    #[cfg(not(target_family = "wasm"))]
+    if tests.watch {
+        let single = matches!(rest, [file] if !file.starts_with('-') && !Path::new(file).is_dir());
+        drop(project);
+        return testing::watch(json, || {
+            // Resolve the project for every run: locked local dependencies
+            // are read into memory when the project is resolved.
+            let project = if single {
+                Project::file(rest[0])
+            } else {
+                match package::resolve(rest.first().map(Path::new), &opts, cmd) {
+                    Ok(project) => project,
+                    Err(e) => {
+                        let _ = package_error(e, json);
+                        return vec![];
+                    }
+                }
+            };
+            let mut sources = vec![(project.entry.display().to_string(), String::new())];
+            let options = (
+                5000,
+                None,
+                RunInput::default(),
+                false,
+                Default::default(),
+                false,
+            );
+            // Each run reports its own result; watching continues either way.
+            if let Err(d) = execute(
+                cmd,
+                &project,
+                &mut sources,
+                json,
+                (None, None, None),
+                options,
+                &tests,
+            ) {
+                let (path, source) = &sources[d.span.file];
+                let _ = report(path, source, d, json);
+            }
+            project.watched(&sources, !single)
+        });
+    }
     let mut sources = vec![(project.entry.display().to_string(), String::new())];
     match execute(
         cmd,
@@ -570,6 +690,7 @@ fn main() -> ExitCode {
             proof,
             explain,
         ),
+        &tests,
     ) {
         Ok(code) => code,
         Err(d) => {
@@ -718,6 +839,12 @@ const OPTIONS: &[&str] = &[
     "--seed",
     "--timeout-ms",
     "--all",
+    "--filter",
+    "--failed",
+    "--update-snapshots",
+    "--watch",
+    "--coverage-lcov",
+    "--junit",
     "--explain",
     "--profile",
     "--proof-terms",
@@ -809,6 +936,7 @@ fn execute(
         ProofOptions,
         bool,
     ),
+    tests: &testing::Options,
 ) -> Fallible<ExitCode> {
     #[cfg(not(target_family = "wasm"))]
     let _recording = (cmd == "profile").then(allocations::start);
@@ -987,51 +1115,7 @@ fn execute(
             #[cfg(target_family = "wasm")]
             checked.run_with(&mut io::stdout().lock(), &policy)?;
         }
-        "test" => {
-            let results = checked.run_tests(&mut io::stdout().lock());
-            let count = results.len();
-            let failures: Vec<_> = results
-                .into_iter()
-                .filter_map(|(name, result)| result.err().map(|d| (name, d)))
-                .collect();
-            let passed = count - failures.len();
-            if failures.is_empty() {
-                if json {
-                    eprintln!("{}", json!({"schemaVersion":1,"passed":passed}));
-                } else {
-                    eprintln!("{passed} test(s) passed");
-                }
-                return Ok(ExitCode::SUCCESS);
-            }
-            // Report every failure, then one summary line (JSON lines with
-            // --format json, as `check --all` reports several diagnostics).
-            for (name, d) in &failures {
-                let (path, source) = &sources[d.span.file];
-                if json {
-                    let mut value = diagnostic_json(path, d);
-                    value["test"] = json!(name);
-                    eprintln!("{value}");
-                } else {
-                    eprintln!("test '{name}' failed");
-                    let (line, column) = line_column(source, d.span.start);
-                    eprintln!("{path}:{line}:{column}: error[{}]: {}", d.code, d.message);
-                }
-            }
-            let names: Vec<&str> = failures.iter().map(|(name, _)| name.as_str()).collect();
-            if json {
-                eprintln!(
-                    "{}",
-                    json!({"schemaVersion":1,"passed":passed,"failed":failures.len(),"failures":names})
-                );
-            } else {
-                eprintln!(
-                    "{passed} test(s) passed, {} failed: {}",
-                    failures.len(),
-                    names.join(", ")
-                );
-            }
-            return Ok(ExitCode::FAILURE);
-        }
+        "test" => return testing::run(&checked, sources, &project.entry, json, tests),
         _ => {}
     }
     Ok(ExitCode::SUCCESS)

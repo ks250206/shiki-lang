@@ -330,10 +330,78 @@ pub struct Enum {
     pub variants: Vec<(Name, Vec<Type>)>,
 }
 
+/// The test-runner role of a test item (ADR 0087).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TestRole {
+    #[default]
+    Test,
+    BeforeEach,
+    AfterEach,
+}
+
+/// A closed literal argument of a parameterized test case. Cases are never
+/// evaluated expressions, so their values follow from the syntax alone.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CaseValue {
+    Lit(Literal),
+    Tuple(Vec<CaseValue>),
+    Array(Vec<CaseValue>),
+}
+
+impl std::fmt::Display for CaseValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list = |f: &mut std::fmt::Formatter<'_>, items: &[CaseValue]| {
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                write!(f, "{item}")?;
+            }
+            Ok(())
+        };
+        match self {
+            Self::Lit(Literal::String(s)) => write!(f, "{s:?}"),
+            Self::Lit(Literal::Char(c)) => write!(f, "{c:?}"),
+            Self::Lit(Literal::Int(n)) => write!(f, "{n}"),
+            Self::Lit(Literal::Float(x)) => write!(f, "{x:?}"),
+            Self::Lit(Literal::Bool(b)) => write!(f, "{b}"),
+            Self::Lit(other) => write!(f, "{other:?}"),
+            Self::Tuple(items) => {
+                f.write_str("(")?;
+                list(f, items)?;
+                f.write_str(")")
+            }
+            Self::Array(items) => {
+                f.write_str("[")?;
+                list(f, items)?;
+                f.write_str("]")
+            }
+        }
+    }
+}
+
+/// `@test(...)`, `@before_each` and `@after_each` options and the enclosing
+/// `@describe` groups. A plain top-level `@test` has no attributes.
+#[derive(Clone, Debug, Default)]
+pub struct TestAttrs {
+    pub role: TestRole,
+    /// Enclosing `@describe` names, outermost first.
+    pub groups: Vec<String>,
+    /// `@test(cases = [...])`: one value per case with its source span.
+    pub cases: Option<Vec<(Span, CaseValue)>>,
+    /// `@test(timeout_ms = N)`: overrides `shiki test --timeout-ms`.
+    pub timeout_ms: Option<u32>,
+    /// `@test(snapshot)`: the String result is compared with a stored snapshot.
+    pub snapshot: bool,
+}
+
 #[derive(Debug)]
 pub struct Function {
     pub name: Name,
+    /// Every test-runner item: `@test`, `@before_each` and `@after_each`.
+    /// `testing` tells them apart; `None` is a plain top-level `@test`.
     pub test: bool,
+    pub testing: Option<Box<TestAttrs>>,
     /// A specification-only function: verified and erased (ADR 0074).
     pub ghost: bool,
     pub asynchronous: bool,
@@ -349,6 +417,14 @@ pub struct Function {
     pub ensures: Vec<Expr>,
     pub decreases: Option<Expr>,
     pub body: Expr,
+}
+
+impl Function {
+    /// The test-runner role, or `None` for an ordinary function.
+    pub fn test_role(&self) -> Option<TestRole> {
+        self.test
+            .then(|| self.testing.as_ref().map_or(TestRole::Test, |t| t.role))
+    }
 }
 
 /// All three forms use the same checked loop body and cleanup path.

@@ -561,3 +561,182 @@ fn trait_objects_parse_and_dyn_stays_contextual() {
         assert!(parse(bad).is_err(), "{bad}");
     }
 }
+
+// ADR 0087: test groups, hooks and @test options are additive syntax.
+#[test]
+fn test_runner_attributes_parse_into_test_items() {
+    let src = r#"@before_each
+fn open() -> Int { 1 }
+@test
+fn plain() {}
+@describe("math") {
+  @after_each
+  fn close(n: Int) {}
+  @test(cases = [(1, -2), (3, 4)], timeout_ms = 250)
+  async fn adds(n: Int, a: Int, b: Int) effects { Async } {}
+  @describe("text") {
+    @test(snapshot, cases = ["a", 'b', [true, false], [], -1.5])
+    fn shows(n: Int, x: String) -> String { x }
+  }
+}
+"#;
+    let program = parse(src).unwrap();
+    assert_eq!(program.cst.text(src), src);
+    let roles: Vec<_> = program
+        .functions
+        .iter()
+        .map(|f| (f.name.text.as_str(), f.test_role()))
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            ("open", Some(TestRole::BeforeEach)),
+            ("plain", Some(TestRole::Test)),
+            ("close", Some(TestRole::AfterEach)),
+            ("adds", Some(TestRole::Test)),
+            ("shows", Some(TestRole::Test)),
+        ]
+    );
+    // A plain top-level @test keeps the Edition 2026 representation.
+    assert!(program.functions[1].testing.is_none());
+    let adds = program.functions[3].testing.as_deref().unwrap();
+    assert!(program.functions[3].asynchronous);
+    assert_eq!(adds.groups, ["math"]);
+    assert_eq!(adds.timeout_ms, Some(250));
+    let cases: Vec<_> = adds
+        .cases
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|(_, v)| v.to_string())
+        .collect();
+    assert_eq!(cases, ["(1, -2)", "(3, 4)"]);
+    let shows = program.functions[4].testing.as_deref().unwrap();
+    assert_eq!(shows.groups, ["math", "text"]);
+    assert!(shows.snapshot);
+    let cases: Vec<_> = shows
+        .cases
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|(_, v)| v.to_string())
+        .collect();
+    assert_eq!(cases, ["\"a\"", "'b'", "[true, false]", "[]", "-1.5"]);
+    let describes = program
+        .cst
+        .children
+        .iter()
+        .filter(|e| matches!(e, Element::Node(n) if n.kind == "Describe"))
+        .count();
+    assert_eq!(describes, 1);
+}
+
+#[test]
+fn test_runner_attributes_reject_open_or_ambiguous_forms() {
+    for (src, message) in [
+        (
+            "@test() fn a() {}",
+            "expected cases, timeout_ms or snapshot in @test(...)",
+        ),
+        (
+            "@test(case = [1]) fn a(x: Int) {}",
+            "unknown @test attribute 'case'; did you mean 'cases'?",
+        ),
+        ("@test(snapshot, snapshot) fn a() {}", "duplicate attribute"),
+        (
+            "@test(cases = []) fn a(x: Int) {}",
+            "expected at least one test case",
+        ),
+        (
+            "@test(cases = [x]) fn a(x: Int) {}",
+            "a test case is a literal, a tuple or an array of literals",
+        ),
+        (
+            "@test(cases = [f(1)]) fn a(x: Int) {}",
+            "a test case is a literal, a tuple or an array of literals",
+        ),
+        (
+            "@test(cases = [(1)]) fn a(x: Int) {}",
+            "expected at least two tuple elements",
+        ),
+        (
+            "@test(timeout_ms = 0) fn a() {}",
+            "timeout_ms must be an integer from 1 to 4294967295",
+        ),
+        (
+            "@test(timeout_ms = 4294967296) fn a() {}",
+            "timeout_ms must be an integer from 1 to 4294967295",
+        ),
+        (
+            "@before_each(x) fn a() {}",
+            "@before_each takes no arguments",
+        ),
+        (
+            "@describe(\"\") { @test fn a() {} }",
+            "a @describe name is non-empty text without '/' or control characters",
+        ),
+        (
+            "@describe(\"a/b\") { @test fn a() {} }",
+            "a @describe name is non-empty text without '/' or control characters",
+        ),
+        (
+            "@describe(\"a\") { fn helper() {} }",
+            "@describe holds only @test, @before_each, @after_each and @describe items",
+        ),
+        (
+            "@describe(\"a\") { struct S {} }",
+            "@describe holds only @test, @before_each, @after_each and @describe items",
+        ),
+        (
+            "@describe(\"a\") { @test fn x() {} }\n@describe(\"a\") { @test fn y() {} }",
+            "duplicate @describe name 'a' in this scope",
+        ),
+        (
+            "@describe(\"a\") {\n@describe(\"b\") {}\n@describe(\"b\") {}\n}",
+            "duplicate @describe name 'b' in this scope",
+        ),
+        (
+            "@describe(\"a\") { @test async fn x() {} }",
+            "async fn requires the Async effect",
+        ),
+        ("@tst fn a() {}", "expected 'test'"),
+    ] {
+        let error = parse(src).unwrap_err();
+        assert!(
+            error.message.starts_with(message),
+            "{src}: {}",
+            error.message
+        );
+    }
+    // The same group name may repeat in different scopes.
+    assert!(parse("@describe(\"a\") { @describe(\"a\") { @test fn x() {} } }").is_ok());
+}
+
+#[test]
+fn formatter_lays_out_test_groups_and_options() {
+    let src = "@describe(\"g\"){\n@test(cases=[(1,-2),( 3 ,4)],timeout_ms=5)\nfn a(x:Int,y:Int){assert x!=y}\n@before_each\nfn b(){}\n}\n@test( snapshot )\nfn s()->String{\"x\"}\n";
+    let formatted = format_source(src).unwrap();
+    assert_eq!(
+        formatted,
+        "@describe(\"g\") {\n  @test(cases = [(1, -2), (3, 4)], timeout_ms = 5)\n  fn a(x: Int, y: Int) {\n    assert x != y\n  }\n  @before_each\n  fn b() {}\n}\n@test(snapshot)\nfn s() -> String { \"x\" }\n"
+    );
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+}
+
+#[test]
+fn recovery_keeps_test_groups_as_one_declaration() {
+    let src = "@describe(\"g\") {\n  @test fn a( {\n}\nfn ok() {}\n";
+    let (tree, errors) = parse_recovering(src, 0);
+    assert_eq!(tree.text(src), src);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    // Recovery resynchronizes at the next declaration after the group.
+    let kinds: Vec<_> = tree
+        .children
+        .iter()
+        .filter_map(|e| match e {
+            Element::Node(n) => Some(n.kind),
+            Element::Token(_) => None,
+        })
+        .collect();
+    assert_eq!(kinds.last(), Some(&"Function"), "{kinds:?}");
+}

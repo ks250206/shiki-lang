@@ -318,6 +318,29 @@ fn rename_checks_identity_in_both_directions_and_preserves_shadowing() {
 }
 
 #[test]
+fn signature_help_works_while_typing_in_test_groups_and_cases() {
+    for incomplete in [
+        "fn add(a:Int,b:Int)->Int{a+b}\n@test(cases = [(1, 2), (3, 4)], timeout_ms = 5)\nfn adds(x: Int, y: Int) { assert add(x, ",
+        "fn add(a:Int,b:Int)->Int{a+b}\n@describe(\"math\") {\n  @before_each\n  fn setup() -> Int { 1 }\n  @after_each\n  fn done(n: Int) {}\n  @describe(\"inner\") {\n    @test\n    fn first(n: Int) { assert add(n, 2) == 3 }\n    @test(snapshot)\n    fn adds(n: Int) -> String { add(n, ",
+    ] {
+        let line = incomplete.matches('\n').count();
+        let result = editor_session(
+            incomplete,
+            false,
+            vec![(
+                "textDocument/signatureHelp",
+                json!({"position":{"line":line,"character":1000}}),
+            )],
+        );
+        assert_eq!(result[1]["activeParameter"], 1, "{incomplete}");
+        assert_eq!(
+            result[1]["signatures"][0]["label"], "add(a: Int, b: Int) -> Int",
+            "{incomplete}"
+        );
+    }
+}
+
+#[test]
 fn signature_help_tracks_nested_arguments_and_works_while_typing() {
     let src = r#"fn pair[A,B](a:A,b:B)->(A,B){(a,b)}
 fn times(a:Int,b:Int)->Int{a*b}

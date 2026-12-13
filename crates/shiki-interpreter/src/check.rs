@@ -31,6 +31,12 @@ impl Checked<'_> {
         self.trait_objects.contains(&function)
     }
 
+    /// The first executable expression of each source line, for line
+    /// coverage (ADR 0087). `line` maps a span to its line, or skips its file.
+    pub fn coverage_probes(&self, line: impl FnMut(Span) -> Option<usize>) -> Vec<(Span, usize)> {
+        crate::testing::probes(self.program, &|e| self.globals.ghost_clause(e), line)
+    }
+
     /// A `requires`, `ensures`, loop `invariant` or `assert` clause that
     /// calls a ghost fn. Execution and code generation skip it (ADR 0074).
     pub fn ghost_clause(&self, clause: &Expr) -> bool {

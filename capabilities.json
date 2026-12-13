@@ -60,6 +60,7 @@
     ["AI inference", "supported", "Safetensors, projected multi-head attention, learned positions and seeded temperature/top-k sampling"],
     ["Strict verification", "supported", "v1.31 Strict verification of the pure subset, replayable Z3 queries, matrix proofs and IEEE binary64"],
     ["Developer tools", "supported", "v1.32 Lint, API docs, bench, debug, parser fuzzing, explain, update and LSP queries"],
+    ["Test runner", "supported", "Name filters, failed-test reruns, @describe groups with before/after hooks, literal parameter cases, snapshots, async tests and timeouts, watch mode, LCOV coverage, JSON and JUnit reports"],
     ["Control extensions", "supported", "Resumable generators on interpreter, native, WASI and JS, plus block-scoped defer on interpreter, native and WASI"],
     ["Metaprogramming", "supported", "Bounded integers, booleans, strings and arrays in comptime, typed hygienic macros exported from modules and packages"],
     ["Tracing GC", "supported", "v1.37 Explicit native managed heaps for cyclic UTF-8 data with automatic and manual collection, weak references and pinned Rust FFI buffers"],

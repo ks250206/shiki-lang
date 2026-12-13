@@ -248,23 +248,64 @@ impl Server {
         let words = tokens(prefix)?;
         let mut depth = 0;
         let mut start = None;
+        // Open `@describe("...") { ... }` groups (ADR 0087): the index of
+        // their `@` and the depth of their items.
+        let mut groups: Vec<(usize, i32)> = vec![];
+        let mut pending = None;
         for (i, t) in words.iter().enumerate() {
+            let items = groups.last().map_or(0, |g| g.1);
             match t.text(prefix) {
-                "{" => depth += 1,
-                "}" => depth -= 1,
-                "fn" if depth == 0 => start = Some(i),
+                "{" => {
+                    depth += 1;
+                    if let Some(at) = pending.take() {
+                        groups.push((at, depth));
+                    }
+                }
+                "}" => {
+                    if groups.last().is_some_and(|g| g.1 == depth) {
+                        groups.pop();
+                        start = None;
+                    }
+                    depth -= 1;
+                }
+                "fn" if depth == items => start = Some(i),
+                "describe" if depth == items && i > 0 && words[i - 1].text(prefix) == "@" => {
+                    pending = Some(i - 1);
+                }
                 _ => {}
             }
         }
+        // Include the attributes: `pub`, `async`, `@test`, `@test(...)`,
+        // `@before_each` and `@after_each`.
         let mut start = start?;
-        while start > 0
-            && matches!(
-                words[start - 1].text(prefix),
-                "pub" | "async" | "@" | "test"
-            )
-        {
-            start -= 1;
+        while start > 0 {
+            match words[start - 1].text(prefix) {
+                "pub" | "async" | "@" | "test" | "before_each" | "after_each" => start -= 1,
+                ")" => {
+                    let mut level = 0;
+                    let mut open = start - 1;
+                    loop {
+                        match words[open].text(prefix) {
+                            ")" => level += 1,
+                            "(" => level -= 1,
+                            _ => {}
+                        }
+                        if level == 0 || open == 0 {
+                            break;
+                        }
+                        open -= 1;
+                    }
+                    if level != 0 || open == 0 || words[open - 1].text(prefix) != "test" {
+                        break;
+                    }
+                    start = open;
+                }
+                _ => break,
+            }
         }
+        // Inside a group the earlier declarations end where the outermost
+        // group begins, since a group holds only test-runner items.
+        let cut = groups.first().map_or(start, |g| g.0);
         let spelling = name.identifier(prefix)?;
         let at = words.iter().position(|w| w.span == name.span)?;
         if (at > 0 && words[at - 1].text(prefix) == ".")
@@ -277,7 +318,7 @@ impl Server {
         }
         let mut files = vec![];
         let program = self
-            .program_source(path, &prefix[..words[start].span.start], &mut files)
+            .program_source(path, &prefix[..words[cut].span.start], &mut files)
             .ok()?;
         let checked = shiki_interpreter::check(&program).ok()?;
         let f = program

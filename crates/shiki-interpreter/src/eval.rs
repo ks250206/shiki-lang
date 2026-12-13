@@ -372,52 +372,169 @@ impl Checked<'_> {
         check_main_result(sig.function, &sig.result, value)
     }
 
-    /// Run the @test functions in order and stop at the first failure.
+    /// Run the tests in order and stop at the first failure.
     pub fn tests(&self, out: &mut dyn Write) -> Fallible<usize> {
-        let mut count = 0;
-        for f in self.program.functions.iter().filter(|f| f.test) {
-            self.run_test(f, out)?;
-            count += 1;
+        let plan = self.test_plan()?;
+        for case in &plan {
+            self.run_test_case(case, out, &TestOptions::default())?;
         }
-        Ok(count)
+        Ok(plan.len())
     }
 
-    /// Run every @test function in order, continuing after a failure. Each
-    /// result carries the test's source name.
+    /// Run every test in order, continuing after a failure. Each result
+    /// carries the test's reported name.
     pub fn run_tests(&self, out: &mut dyn Write) -> Vec<(String, Fallible<()>)> {
-        self.program
-            .functions
-            .iter()
-            .filter(|f| f.test)
-            .map(|f| {
-                let name = crate::types::display_name(&f.name.text);
-                (name, self.run_test(f, out))
-            })
-            .collect()
+        match self.test_plan() {
+            Ok(plan) => plan
+                .iter()
+                .map(|case| {
+                    let result = self.run_test_case(case, out, &TestOptions::default());
+                    (case.name.clone(), result.map(|_| ()))
+                })
+                .collect(),
+            Err(d) => vec![(String::new(), Err(d))],
+        }
     }
 
-    fn run_test(&self, f: &Function, out: &mut dyn Write) -> Fallible<()> {
-        {
-            Vm {
-                globals: &self.globals,
-                #[cfg(not(target_family = "wasm"))]
-                control: Default::default(),
-                cells: None,
-                captures: &self.captures,
-                out,
-                #[cfg(not(target_family = "wasm"))]
-                policy: &crate::Policy::default(),
-                depth: 0,
-                expr_depth: 0,
-                console: vec![],
-                handlers: vec![],
-                measures: vec![],
-                numeric_cache: HashMap::new(),
-            }
-            .invoke(f, vec![])?;
-        }
-        Ok(())
+    /// Every test and parameterized case in declaration order (ADR 0087).
+    pub fn test_plan(&self) -> Fallible<Vec<crate::TestCase>> {
+        crate::testing::plan(&self.globals, self.program)
     }
+
+    /// Run one test with the hooks of its scopes, like nested blocks with
+    /// `defer`: a failing `@before_each` skips the inner hooks and the test,
+    /// and the `@after_each` of every entered scope still runs, innermost
+    /// first. The first failure wins. A snapshot test returns its text.
+    pub fn run_test_case(
+        &self,
+        case: &crate::TestCase,
+        out: &mut dyn Write,
+        options: &TestOptions,
+    ) -> Fallible<Option<String>> {
+        let functions = &self.program.functions;
+        let timeout = case.timeout_ms.or(options.timeout_ms);
+        let mut fixture: Option<Value> = None;
+        let mut fixtures = vec![];
+        let mut result = Ok(None);
+        for &(before, _) in &case.levels {
+            if let Some(b) = before {
+                let f = &functions[b];
+                match self.invoke_test(f, fixture.iter().cloned().collect(), out, timeout, options)
+                {
+                    Ok(value) if self.globals.functions[&f.name.text].result != crate::Ty::Unit => {
+                        fixture = Some(value)
+                    }
+                    Ok(_) => {}
+                    Err(d) => {
+                        result = Err(d);
+                        break;
+                    }
+                }
+            }
+            fixtures.push(fixture.clone());
+        }
+        if result.is_ok() {
+            let mut args: Vec<Value> = fixture.into_iter().collect();
+            args.extend(case.args.iter().cloned());
+            result = self
+                .invoke_test(&functions[case.index], args, out, timeout, options)
+                .map(|value| match value {
+                    Value::Lit(Literal::String(text)) if case.snapshot => Some(text),
+                    _ => None,
+                });
+        }
+        for (i, fixture) in fixtures.into_iter().enumerate().rev() {
+            if let Some(a) = case.levels[i].1 {
+                let cleanup = self.invoke_test(
+                    &functions[a],
+                    fixture.into_iter().collect(),
+                    out,
+                    timeout,
+                    options,
+                );
+                result = match (result, cleanup) {
+                    (Err(d), _) => Err(d),
+                    (ok, Ok(_)) => ok,
+                    (_, Err(d)) => Err(d),
+                };
+            }
+        }
+        result
+    }
+
+    fn invoke_test(
+        &self,
+        f: &Function,
+        args: Vec<Value>,
+        out: &mut dyn Write,
+        timeout: Option<u32>,
+        options: &TestOptions,
+    ) -> Fallible<Value> {
+        #[cfg(target_family = "wasm")]
+        if timeout.is_some() {
+            return Err(Diagnostic::new(
+                "SHK-B001",
+                f.name.span,
+                "test timeouts require the native CLI",
+            ));
+        }
+        #[cfg(not(target_family = "wasm"))]
+        let end = timeout
+            .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(u64::from(ms)));
+        let result = Vm {
+            globals: &self.globals,
+            #[cfg(not(target_family = "wasm"))]
+            control: crate::host::Control {
+                deadlines: end.map(crate::host::Deadline::new).into_iter().collect(),
+                coverage: options.coverage.clone(),
+                ..Default::default()
+            },
+            cells: None,
+            captures: &self.captures,
+            out,
+            #[cfg(not(target_family = "wasm"))]
+            policy: &crate::Policy::default(),
+            depth: 0,
+            expr_depth: 0,
+            console: vec![],
+            handlers: vec![],
+            measures: vec![],
+            numeric_cache: HashMap::new(),
+        }
+        .invoke(f, args);
+        #[cfg(target_family = "wasm")]
+        let _ = options;
+        // Where cooperative cancellation was noticed depends on timing, so
+        // report the timed-out function to keep the output deterministic. A
+        // call that returns only after its deadline, for example because a
+        // `defer` kept running during the cleanup grace period, also timed
+        // out; an earlier unrelated failure keeps its own diagnostic.
+        #[cfg(not(target_family = "wasm"))]
+        if let (Some(end), Some(ms)) = (end, timeout)
+            && result
+                .as_ref()
+                .map_or_else(|d| d.code == "SHK-R009", |_| true)
+            && std::time::Instant::now() >= end
+        {
+            return Err(Diagnostic::new(
+                "SHK-R009",
+                f.name.span,
+                format!("test timed out after {ms} ms"),
+            ));
+        }
+        result
+    }
+}
+
+/// Options for running tests (ADR 0087).
+#[derive(Clone, Default)]
+pub struct TestOptions {
+    /// The default timeout of each test and hook invocation. A test's own
+    /// `@test(timeout_ms = N)` takes precedence.
+    pub timeout_ms: Option<u32>,
+    /// Count evaluations of these line probes.
+    #[cfg(not(target_family = "wasm"))]
+    pub coverage: Option<crate::testing::Probes>,
 }
 
 fn check_main_result(f: &Function, result: &crate::Ty, value: Value) -> Fallible<()> {
@@ -740,6 +857,11 @@ impl Vm<'_> {
         let mut result = (|| {
             for stmt in stmts {
                 if let Some(body) = deferred(stmt) {
+                    // Registering the cleanup runs the `defer` statement.
+                    #[cfg(not(target_family = "wasm"))]
+                    if let (Some(probes), Statement::Discard(e)) = (&self.control.coverage, stmt) {
+                        probes.hit(e.span);
+                    }
                     stack.push(body);
                     // A later declaration may shadow a name used by cleanup.
                     // Assignments to the original binding remain visible.
@@ -791,8 +913,13 @@ impl Vm<'_> {
                     env.last_mut().unwrap().insert(name.text.clone(), v);
                 }
             }
+            // In-place updates skip evaluating the right-hand side as one
+            // expression, so line coverage takes the general path.
             Statement::Assign(name, path, op, value)
-                if op == "=" && path.is_empty() && self.mutate_in_place(name, value, env)? => {}
+                if op == "="
+                    && path.is_empty()
+                    && !self.records_coverage()
+                    && self.mutate_in_place(name, value, env)? => {}
             Statement::Assign(name, path, op, value) if let Some(index) = Place::element(path) => {
                 let index = if let Some(i) = index {
                     Some((self.expr(i, env)?.integer(), i.span))
@@ -884,9 +1011,12 @@ impl Vm<'_> {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn visit(&mut self, expr: &Expr, env: &Env) -> Result<(), Exit> {
+    fn visit(&self, expr: &Expr, env: &Env) -> Result<(), Exit> {
         if !self.control.deadlines.is_empty() || !self.control.groups.is_empty() {
             self.check_cancelled(expr.span)?;
+        }
+        if let Some(probes) = &self.control.coverage {
+            probes.hit(expr.span);
         }
         if let Some(debugger) = &self.control.debugger {
             let mut locals = BTreeMap::new();
@@ -909,6 +1039,14 @@ impl Vm<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Whether `shiki test --coverage-lcov` counts the evaluated expressions.
+    fn records_coverage(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        return self.control.coverage.is_some();
+        #[cfg(target_family = "wasm")]
+        false
     }
 
     /// Mutate `name` in place for `name = name.push/insert/remove(...)` and
@@ -1049,6 +1187,7 @@ impl Vm<'_> {
         let span = expr.span;
         #[cfg(not(target_family = "wasm"))]
         let fast_numeric = self.control.debugger.is_none()
+            && self.control.coverage.is_none()
             && self.control.deadlines.is_empty()
             && self.control.groups.is_empty();
         #[cfg(target_family = "wasm")]

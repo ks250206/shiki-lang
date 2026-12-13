@@ -127,6 +127,8 @@ pub(super) struct Control {
     pub host_timeout: Option<Duration>,
     pub profile: Option<crate::eval::Profile>,
     pub debugger: Option<crate::eval::Debugger>,
+    /// Line-coverage probes of `shiki test --coverage-lcov` (ADR 0087).
+    pub coverage: Option<crate::testing::Probes>,
     pub ready: Arc<tokio::sync::Notify>,
     pub storage: Arc<std::sync::Mutex<sync::Graph>>,
     pub groups: Vec<(Arc<OnceLock<Instant>>, usize)>,

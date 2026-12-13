@@ -44,7 +44,7 @@
     },
     {
       "name": "constant.language",
-      "match": "\\b(true|false|result)\\b|@test"
+      "match": "\\b(true|false|result)\\b|@(?:test|describe|before_each|after_each)\\b"
     },
     {
       "name": "constant.numeric",

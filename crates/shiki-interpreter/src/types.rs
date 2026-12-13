@@ -791,6 +791,7 @@ impl<'a> Globals<'a> {
                 g.signature(f, f.name.public, HashMap::new())?,
             );
         }
+        crate::testing::validate(&g, program)?;
         Ok(g)
     }
 
@@ -817,13 +818,6 @@ impl<'a> Globals<'a> {
             .map(|t| self.ty(t, scope))
             .transpose()?
             .unwrap_or(Ty::Unit);
-        if f.test && (!params.is_empty() || result != Ty::Unit) {
-            return Err(Diagnostic::new(
-                "SHK-T002",
-                f.name.span,
-                "@test requires a parameterless Unit function",
-            ));
-        }
         Ok(Signature {
             items,
             function: f,
