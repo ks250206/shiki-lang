@@ -1311,6 +1311,7 @@ impl Lower<'_> {
                     )
                 }
             }
+            DefaultStruct(..) => unreachable!("elaborated by checker"),
             // Fields first, in source order, then the base. Hoist each field so
             // a pure trapping expression (e.g. `1 / 0`) runs before `base`.
             Update(_, fields, base) => {

@@ -1465,7 +1465,7 @@ fn describe(checked: &Checked<'_>, e: &Expr) -> String {
         Try(_) => "the ? operator".into(),
         Return(_) | Break(..) | Continue(_) => "early exit (return, break, continue)".into(),
         Field(..) => "field access".into(),
-        Struct(..) | Validated(..) | Update(..) => "a struct value".into(),
+        Struct(..) | Validated(..) | DefaultStruct(..) | Update(..) => "a struct value".into(),
         Unary(op, _) if op == "defer" => "defer".into(),
         Unary(op, _) => format!("the operator '{op}'"),
         Binary(op, _, _) => format!("the operator '{op}'"),

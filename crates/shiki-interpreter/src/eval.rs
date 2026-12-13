@@ -600,6 +600,135 @@ impl Checked<'_> {
         }
         result
     }
+
+    /// Compile-time verification of default field values on guarded structs
+    /// with `invariant` clauses (ADR 0111).
+    pub(crate) fn verify_default_invariants(&self) -> Fallible<()> {
+        for s in &self.program.structs {
+            if !self.globals.guarded(&s.name.text) || !s.generics.is_empty() {
+                continue;
+            }
+            let all_defaulted = !s.fields.is_empty()
+                && s.defaults.len() == s.fields.len()
+                && s.fields
+                    .iter()
+                    .all(|(f, _)| s.defaults.contains_key(&f.text));
+            let derived_default = self.program.impls.iter().any(|i| {
+                i.derived
+                    && i.target.text == s.name.text
+                    && i.interface.as_ref().is_some_and(|n| n.text == "Default")
+            });
+            if !all_defaulted && !derived_default {
+                continue;
+            }
+            let try_from = self
+                .globals
+                .functions
+                .get(&format!("{}@try_from", s.name.text))
+                .expect("guarded record has @try_from")
+                .function;
+            let eval_fn = |f: &Function, args: Vec<Value>| -> Fallible<Value> {
+                let mut sink = std::io::sink();
+                #[cfg(not(target_family = "wasm"))]
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                Vm {
+                    globals: &self.globals,
+                    #[cfg(not(target_family = "wasm"))]
+                    control: crate::host::Control {
+                        deadlines: vec![crate::host::Deadline::new(end)],
+                        ..Default::default()
+                    },
+                    cells: None,
+                    widgets: None,
+                    captures: &self.captures,
+                    out: &mut sink,
+                    #[cfg(not(target_family = "wasm"))]
+                    policy: &crate::Policy::default(),
+                    depth: 0,
+                    expr_depth: 0,
+                    console: vec![],
+                    handlers: vec![],
+                    measures: vec![],
+                    numeric_cache: HashMap::new(),
+                    envs: Vec::new(),
+                }
+                .invoke(f, args)
+            };
+            let field_values: Vec<Value> = if derived_default {
+                let default_fn = self
+                    .globals
+                    .functions
+                    .get(&format!("{}.@default", s.name.text))
+                    .expect("derived Default has .@default")
+                    .function;
+                let value = eval_fn(default_fn, vec![]).map_err(|d| {
+                    Diagnostic::new(
+                        "SHK-T012",
+                        s.name.span,
+                        format!(
+                            "could not evaluate default field values for {}: {}",
+                            crate::types::display_name(&s.name.text),
+                            d.message
+                        ),
+                    )
+                })?;
+                let Value::Record(_, map, _) = value else {
+                    unreachable!("Default for record produces a record");
+                };
+                s.fields.iter().map(|(f, _)| map[&f.text].clone()).collect()
+            } else {
+                let mut vals = Vec::with_capacity(s.fields.len());
+                for (f, _) in &s.fields {
+                    let helper = self
+                        .globals
+                        .functions
+                        .get(&format!("{}@default${}", s.name.text, f.text))
+                        .expect("defaulted field has helper")
+                        .function;
+                    let v = eval_fn(helper, vec![]).map_err(|d| {
+                        Diagnostic::new(
+                            "SHK-T012",
+                            s.name.span,
+                            format!(
+                                "could not evaluate default for '{}.{}': {}",
+                                crate::types::display_name(&s.name.text),
+                                f.text,
+                                d.message
+                            ),
+                        )
+                    })?;
+                    vals.push(v);
+                }
+                vals
+            };
+            let checked = eval_fn(try_from, field_values).map_err(|d| {
+                Diagnostic::new(
+                    "SHK-T012",
+                    s.name.span,
+                    format!(
+                        "could not verify invariant for default field values of {}: {}",
+                        crate::types::display_name(&s.name.text),
+                        d.message
+                    ),
+                )
+            })?;
+            match checked {
+                Value::Variant(tag, _, _) if tag == "Ok" => {}
+                Value::Variant(tag, _, _) if tag == "Err" => {
+                    return Err(Diagnostic::new(
+                        "SHK-T012",
+                        s.name.span,
+                        format!(
+                            "default field values for {} violate its invariant",
+                            crate::types::display_name(&s.name.text)
+                        ),
+                    ));
+                }
+                _ => unreachable!("@try_from returns Result"),
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Options for running tests (ADR 0087).
@@ -1603,6 +1732,7 @@ impl Vm<'_> {
                     Value::record(&name.text, values, span)?
                 }
             }
+            DefaultStruct(..) => unreachable!("elaborated by checker"),
             Update(_, fields, base) => {
                 let mut values = Vec::with_capacity(fields.len());
                 for (n, e) in fields {
@@ -2027,9 +2157,9 @@ pub(crate) fn cannot_assign(e: &Expr) -> bool {
         ExprKind::Apply(f, args) | ExprKind::Method(f, _, args) => {
             cannot_assign(f) && args.iter().all(cannot_assign)
         }
-        ExprKind::Struct(_, fields) | ExprKind::Validated(_, fields) => {
-            fields.iter().all(|(_, v)| cannot_assign(v))
-        }
+        ExprKind::Struct(_, fields)
+        | ExprKind::Validated(_, fields)
+        | ExprKind::DefaultStruct(_, fields) => fields.iter().all(|(_, v)| cannot_assign(v)),
         ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => cannot_assign(a) && cannot_assign(b),
         ExprKind::Field(a, _)
         | ExprKind::Unary(_, a)

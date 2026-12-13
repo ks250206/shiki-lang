@@ -491,14 +491,15 @@ fn field_paths_and_struct_updates_parse_format_and_recover() {
         "fn f() { let q = S { ..p, x: 1 } }",
         "fn f() { let q = S { ..p ..r } }",
         "fn f() { let q = S { x: 1 ..p } }",
-        "fn f() { let q = S { .. } }",
+        "fn f() { let q = S { .., x: 1 } }",
         "fn f() { let r = 0..5 }",
     ] {
         assert!(parse(bad).is_err(), "{bad}");
     }
     // Each broken update is reported where it goes wrong, and recovery
     // reaches the following declaration.
-    let src = "fn f() {\n  let q = S { ..p, x: 1 }\n  p.x = 2\n}\nfn g() { let r = S { .. } }";
+    let src =
+        "fn f() {\n  let q = S { ..p, x: 1 }\n  p.x = 2\n}\nfn g() { let r = S { .., y: 1 } }";
     let (tree, errors) = parse_recovering(src, 0);
     assert_eq!(tree.text(src), src);
     let found: Vec<_> = errors
@@ -513,7 +514,7 @@ fn field_paths_and_struct_updates_parse_format_and_recover() {
         "{found:?}"
     );
     assert!(
-        found.contains(&(src.rfind("} }").unwrap(), "expected identifier")),
+        found.contains(&(src.find("y: 1").unwrap(), "expected '}' after '..'")),
         "{found:?}"
     );
 }
@@ -859,5 +860,71 @@ fn no_alloc_attributes_parse_format_and_stay_unreserved() {
     assert!(
         cst.text("@no_alloc\nstruct S {}\n@no_alloc\nfn ok() {}\n")
             .contains("fn ok")
+    );
+}
+
+#[test]
+fn struct_default_field_values_parse_format_and_recover() {
+    let src = r#"struct Opts {
+  pub tol: F64 = 1e-8,
+  pub max_iter: Int = 100,
+  pub verbose: Bool,
+}
+fn main() {
+  let a = Opts { verbose: true, .. }
+  let b = Opts { tol: 1e-6, verbose: false, .., }
+  let c = Opts {
+    tol: 1e-4,
+    ..b
+  }
+  let d = Opts {
+    verbose: true,
+    ..
+  }
+  let e = Opts { .. }
+}
+"#;
+    let program = parse(src).unwrap();
+    assert_eq!(program.cst.text(src), src);
+    assert_eq!(program.structs[0].defaults.len(), 2);
+    assert!(program.structs[0].defaults.contains_key("tol"));
+    assert!(program.structs[0].defaults.contains_key("max_iter"));
+    assert!(!program.structs[0].defaults.contains_key("verbose"));
+    // Synthesized @default$ helpers are excluded from module_info().values.
+    let info = module_info(src).unwrap();
+    assert!(
+        !info.values.iter().any(|n| n.text.contains("@default$")),
+        "{:?}",
+        info.values
+    );
+
+    let formatted = format_source(
+        "struct Opts{\npub tol:F64=1e-8,\npub max_iter:Int=-1,\npub verbose:Bool,\n}\nfn f(){\nlet a=Opts{verbose:true,..}\nlet b=Opts{..}\nlet c=Opts{tol:1e-6,..  a}\n}\n",
+    )
+    .unwrap();
+    assert_eq!(
+        formatted,
+        "struct Opts {\n  pub tol: F64 = 1e-8,\n  pub max_iter: Int = -1,\n  pub verbose: Bool,\n}\nfn f() {\n  let a = Opts { verbose: true, .. }\n  let b = Opts { .. }\n  let c = Opts { tol: 1e-6, ..a }\n}\n"
+    );
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+
+    // Invalid placement of `..` and recovery.
+    for bad in [
+        "fn f() { let q = Opts { .., tol: 1e-6 } }",
+        "fn f() { let q = Opts {\n  ..\n  tol: 1e-6\n} }",
+        "fn f() { let q = Opts { .., ..b } }",
+        "fn f() { let q = Opts { ..b, .. } }",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+    let broken = "fn f() {\n  let q = Opts { .., tol: 1e-6 }\n}\nfn g() { let r = Opts { .. } }";
+    let (tree, errors) = parse_recovering(broken, 0);
+    assert_eq!(tree.text(broken), broken);
+    assert!(
+        errors.iter().any(|d| {
+            d.span.start == broken.find("tol: 1e-6").unwrap()
+                && d.message == "expected '}' after '..'"
+        }),
+        "{errors:?}"
     );
 }

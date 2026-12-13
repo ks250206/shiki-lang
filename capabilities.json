@@ -8,7 +8,7 @@
     ["Edition 2026", "supported", "Core grammar, prelude signatures, CLI and ABI 3 compatibility, lock and artifact migration from v0.9 and v1.0 dev"],
     ["Text and checked arithmetic", "supported", "Unicode search and padding, string and numeric formatting, checked Int math, finite F64 conversion, trigonometric functions and powers"],
     ["Expressions", "supported", "Blocks, if let, while let, for, loop with break values, assignment, return, pipes, recursion and Option/Result combinators"],
-    ["Data", "supported", "Structs with field assignment and update syntax, positional enums, guarded and nested match, Option, Result, ?"],
+    ["Data", "supported", "Structs with default field values, field assignment, update and omitted-field (..) syntax, positional enums, guarded and nested match, Option, Result, ?"],
     ["Runtime", "supported", "Immutable sharing, checked arithmetic, declared effects and scoped cyclic graphs"],
     ["Value updates", "supported", "Inferred last-use moves update uniquely owned arrays, maps, sets, queues and structs in place on every target; build --explain reports each copy and its reason"],
     ["Typestate", "supported", "Nominal types and branch-aware moves through affine generic structs, enums and built-in sum types"],

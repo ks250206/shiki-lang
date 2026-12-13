@@ -3090,3 +3090,71 @@ fn ordered(a: Meter, b: Meter) -> Bool
         "{report}"
     );
 }
+
+#[test]
+fn prove_verifies_struct_defaults_and_rejects_unsupported_default_cleanly() {
+    let source = r#"
+struct Opts {
+  tol: Int = 10,
+  max_iter: Int = 100,
+  extra: Int,
+}
+fn build(x: Int) -> Int
+  requires x >= 0
+  ensures result == x + 110
+{
+  let o = Opts { extra: x, .. }
+  o.tol + o.max_iter + o.extra
+}
+"#;
+    let out = run(source, &["prove"], true);
+    let report = result(&out);
+    let row = report["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["function"] == "build")
+        .unwrap_or_else(|| panic!("{report}"));
+    // When Z3 is installed it proves the postcondition; otherwise it reports solver unavailable without panicking.
+    assert!(
+        matches!(row["status"].as_str(), Some("proven" | "unknown")),
+        "{report}"
+    );
+    if out.status.success() {
+        assert_eq!(row["status"], "proven", "{report}");
+    }
+    // Synthesized @default$ helpers are never emitted as user proof rows.
+    assert!(
+        !report["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["function"]
+                .as_str()
+                .is_some_and(|n| n.contains("@default$"))),
+        "{report}"
+    );
+
+    // A default expression using a standard trait reports `unknown` cleanly without panicking.
+    let trait_default = r#"
+@derive(Default)
+struct Inner { v: Int }
+struct Outer { inner: Inner = Inner.default(), x: Int }
+fn make(x: Int) -> Int
+  ensures result == x
+{
+  let o = Outer { x: x, .. }
+  o.x
+}
+"#;
+    let out2 = run(trait_default, &["prove"], true);
+    assert!(!out2.status.success());
+    let report2 = result(&out2);
+    let row2 = report2["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["function"] == "make")
+        .unwrap_or_else(|| panic!("{report2}"));
+    assert_eq!(row2["status"], "unknown", "{report2}");
+}

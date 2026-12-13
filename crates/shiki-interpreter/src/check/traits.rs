@@ -89,6 +89,7 @@ pub(super) fn rebuild(e: &Expr, replace: &dyn Fn(&Expr) -> Option<Expr>) -> Expr
         Method(v, n, args) => Method(boxed(v), n.clone(), all(args)),
         Struct(c, fs) => Struct(c.clone(), fields(fs)),
         Validated(c, fs) => Validated(c.clone(), fields(fs)),
+        DefaultStruct(c, fs) => DefaultStruct(c.clone(), fields(fs)),
         Update(c, fs, base) => Update(c.clone(), fields(fs), boxed(base)),
         Field(v, n) => Field(boxed(v), n.clone()),
         Unary(op, v) => Unary(op.clone(), boxed(v)),

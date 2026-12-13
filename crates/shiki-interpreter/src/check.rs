@@ -805,7 +805,8 @@ fn infer_program<'a>(
         .filter_map(|(span, width)| Some((span, width?)))
         .collect();
     globals.rewrites = rewrites;
-    Ok(Checked {
+    check_default_cycles(program, &globals)?;
+    let checked = Checked {
         #[cfg(not(target_family = "wasm"))]
         runtime,
         proofs,
@@ -815,7 +816,222 @@ fn infer_program<'a>(
         types,
         definitions,
         trait_objects,
-    })
+    };
+    checked.verify_default_invariants()?;
+    Ok(checked)
+}
+
+/// Reject cyclic struct default field values at compile time (ADR 0111).
+fn check_default_cycles(program: &Program, globals: &Globals<'_>) -> Fallible<()> {
+    let mut nodes: Vec<(&str, Span)> = Vec::new();
+    for s in &program.structs {
+        for (f, _) in &s.fields {
+            if let Some(default_expr) = s.defaults.get(&f.text) {
+                let helper = format!("{}@default${}", s.name.text, f.text);
+                if let Some((key, _)) = globals.functions.get_key_value(&helper) {
+                    nodes.push((key.as_str(), default_expr.span));
+                }
+            }
+        }
+    }
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    let node_set: HashSet<&str> = nodes.iter().map(|(k, _)| *k).collect();
+    let display_node = |key: &str| -> String {
+        if let Some((s, f)) = key.split_once("@default$") {
+            format!("{}.{f}", display_name(s))
+        } else {
+            display_name(key)
+        }
+    };
+    fn collect_deps<'a>(
+        e: &'a Expr,
+        globals: &'a Globals<'a>,
+        node_set: &HashSet<&'a str>,
+        visited_fns: &mut HashSet<&'a str>,
+        deps: &mut Vec<&'a str>,
+    ) {
+        let e = globals
+            .rewrites
+            .get(&(std::ptr::from_ref(e) as usize))
+            .unwrap_or(e);
+        use ExprKind::*;
+        let mut go = |child: &'a Expr| collect_deps(child, globals, node_set, visited_fns, deps);
+        match &e.kind {
+            Call(callee, args) => {
+                for a in args {
+                    go(a);
+                }
+                let name = callee.text.as_str();
+                if let Some(&node) = node_set.get(name) {
+                    deps.push(node);
+                } else if name == "@static"
+                    && let [
+                        Expr {
+                            kind: Lit(Literal::String(ty_desc)),
+                            ..
+                        },
+                        Expr {
+                            kind: Lit(Literal::String(hook)),
+                            ..
+                        },
+                        ..,
+                    ] = args.as_slice()
+                    && hook == "@default"
+                {
+                    let target = ty_desc.split('[').next().unwrap_or(ty_desc);
+                    let default_name = format!("{target}.@default");
+                    if let Some((key, sig)) = globals.functions.get_key_value(&default_name)
+                        && visited_fns.insert(key.as_str())
+                    {
+                        collect_deps(&sig.function.body, globals, node_set, visited_fns, deps);
+                    }
+                } else if let Some((key, sig)) = globals.functions.get_key_value(name)
+                    && visited_fns.insert(key.as_str())
+                {
+                    collect_deps(&sig.function.body, globals, node_set, visited_fns, deps);
+                }
+            }
+            Apply(f, args) | Method(f, _, args) => {
+                go(f);
+                for a in args {
+                    go(a);
+                }
+            }
+            Array(xs) => {
+                for x in xs {
+                    go(x);
+                }
+            }
+            Struct(_, fields) | Validated(_, fields) | DefaultStruct(_, fields) => {
+                for (_, v) in fields {
+                    go(v);
+                }
+            }
+            Update(_, fields, base) => {
+                for (_, v) in fields {
+                    go(v);
+                }
+                go(base);
+            }
+            Index(a, b) | Binary(_, a, b) => {
+                go(a);
+                go(b);
+            }
+            If(c, y, n) => {
+                go(c);
+                go(y);
+                if let Some(n) = n {
+                    go(n);
+                }
+            }
+            While(c, _, body) | For(_, c, _, body) => {
+                go(c);
+                go(body);
+            }
+            Match(v, arms) => {
+                go(v);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        go(g);
+                    }
+                    go(&arm.body);
+                }
+            }
+            Block(stmts, tail) => {
+                for stmt in stmts {
+                    match stmt {
+                        Statement::Assert(v)
+                        | Statement::Bind(_, _, v)
+                        | Statement::Let { value: v, .. }
+                        | Statement::Discard(v) => go(v),
+                        Statement::Assign(_, path, _, v) => {
+                            for step in path {
+                                if let Place::Index(i) = step {
+                                    go(i);
+                                }
+                            }
+                            go(v);
+                        }
+                    }
+                }
+                if let Some(t) = tail {
+                    go(t);
+                }
+            }
+            Construct(_, x, _)
+            | Unary(_, x)
+            | Field(x, _)
+            | Try(x)
+            | Return(Some(x))
+            | Break(_, Some(x)) => go(x),
+            Closure(_)
+            | Quantifier(..)
+            | Break(_, None)
+            | Continue(_)
+            | Lit(_)
+            | Var(_)
+            | Return(None) => {}
+        }
+    }
+    let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+    for &(node, _) in &nodes {
+        let sig = &globals.functions[node];
+        let mut visited_fns = HashSet::new();
+        let mut deps = Vec::new();
+        collect_deps(
+            &sig.function.body,
+            globals,
+            &node_set,
+            &mut visited_fns,
+            &mut deps,
+        );
+        edges.insert(node, deps);
+    }
+    let mut state: HashMap<&str, u8> = HashMap::new();
+    let mut stack: Vec<&str> = Vec::new();
+    fn dfs<'a>(
+        u: &'a str,
+        span: Span,
+        edges: &HashMap<&'a str, Vec<&'a str>>,
+        state: &mut HashMap<&'a str, u8>,
+        stack: &mut Vec<&'a str>,
+        display_node: &dyn Fn(&str) -> String,
+    ) -> Fallible<()> {
+        state.insert(u, 1);
+        stack.push(u);
+        if let Some(nexts) = edges.get(u) {
+            for &v in nexts {
+                match state.get(v).copied().unwrap_or(0) {
+                    1 => {
+                        let start = stack.iter().position(|&n| n == v).unwrap();
+                        let cycle: Vec<String> = stack[start..]
+                            .iter()
+                            .chain([&v])
+                            .map(|n| display_node(n))
+                            .collect();
+                        return Err(Diagnostic::new(
+                            "SHK-C004",
+                            span,
+                            format!("cyclic default field value: {}", cycle.join(" -> ")),
+                        ));
+                    }
+                    0 => dfs(v, span, edges, state, stack, display_node)?,
+                    _ => {}
+                }
+            }
+        }
+        stack.pop();
+        state.insert(u, 2);
+        Ok(())
+    }
+    for &(node, span) in &nodes {
+        if state.get(node).copied().unwrap_or(0) == 0 {
+            dfs(node, span, &edges, &mut state, &mut stack, &display_node)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) const MAX_TASKS: usize = 32;
@@ -4164,6 +4380,110 @@ impl Checker<'_> {
                     && !self.globals.has_type_name(&n.text) =>
             {
                 self.enum_map_literal(n, fields, span, hint.as_ref())?
+            }
+            DefaultStruct(n, fields) => {
+                self.record_literal(&n.text, n.span)?;
+                let record = self
+                    .globals
+                    .records
+                    .get(&n.text)
+                    .ok_or_else(|| unknown(n))?;
+                let mut seen = HashSet::new();
+                let mut diverges = false;
+                let owner = if n.type_args.is_empty() {
+                    self.globals.instantiate(&n.text, &mut self.inf)
+                } else {
+                    self.globals.ty(
+                        &Type::Named(n.name.clone(), n.type_args.clone()),
+                        self.scope,
+                    )?
+                };
+                if let Some(expected @ Ty::Named(record, _)) = &hint
+                    && *record == n.text
+                {
+                    self.inf.try_unify(expected, &owner);
+                }
+                let mut elaborated_fields = Vec::with_capacity(record.len());
+                for (field, value) in fields {
+                    unique(&mut seen, field)?;
+                    let expected = self.field_type(&owner, field)?;
+                    self.field_reference(&owner, field, &expected);
+                    diverges |= self.expect(value, &expected)? == Ty::Never;
+                    elaborated_fields.push((field.clone(), self.elaborated(value)));
+                }
+                let order = self
+                    .globals
+                    .record_order
+                    .get(&n.text)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let defaults = self.globals.record_defaults.get(&n.text);
+                if let Some(hidden) = order
+                    .iter()
+                    .filter(|k| !seen.contains(*k))
+                    .find(|k| self.globals.private_field(&n.text, k, span))
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-N004",
+                        span,
+                        format!(
+                            "cannot construct {} with '..' because field '{hidden}' is private",
+                            display_name(&n.text)
+                        ),
+                    ));
+                }
+                if let Some(missing) = order
+                    .iter()
+                    .filter(|k| !seen.contains(*k))
+                    .find(|k| !defaults.is_some_and(|d| d.contains(*k)))
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        span,
+                        format!(
+                            "missing required field '{missing}' of {} (no default value declared)",
+                            display_name(&n.text)
+                        ),
+                    ));
+                }
+                let synth = traits::at_end(span);
+                for field_name in order.iter().filter(|k| !seen.contains(*k)) {
+                    let helper = format!("{}@default${field_name}", n.text);
+                    let call_expr = Expr {
+                        span: synth,
+                        kind: ExprKind::Call(
+                            Callee {
+                                name: Name {
+                                    public: false,
+                                    text: helper,
+                                    span: synth,
+                                },
+                                type_args: vec![],
+                            },
+                            vec![],
+                        ),
+                    };
+                    elaborated_fields.push((
+                        Name {
+                            public: false,
+                            text: field_name.clone(),
+                            span: synth,
+                        },
+                        call_expr,
+                    ));
+                }
+                self.rewrites.insert(
+                    traits::site(expr),
+                    Expr {
+                        span,
+                        kind: ExprKind::Struct(n.clone(), elaborated_fields),
+                    },
+                );
+                if diverges {
+                    Ty::Never
+                } else {
+                    self.inf.resolve(&owner)
+                }
             }
             Struct(n, fields) | Validated(n, fields) => {
                 // Only a checked constructor emits Validated literals.

@@ -217,6 +217,7 @@ fn compare_execution_and_trap_spans() {
         "soa",
         "soa-direct",
         "standard-traits",
+        "struct-defaults",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

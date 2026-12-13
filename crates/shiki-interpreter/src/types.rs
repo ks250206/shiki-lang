@@ -714,6 +714,10 @@ pub struct Globals<'a> {
     /// the binding (ADR 0105).
     pub(crate) moves: HashSet<Span>,
     pub records: HashMap<String, HashMap<String, Ty>>,
+    /// Declared field order for each record, used to fill omitted defaults (ADR 0111).
+    pub record_order: HashMap<String, Vec<String>>,
+    /// Fields that declare a default value, keyed by record name (ADR 0111).
+    pub record_defaults: HashMap<String, HashSet<String>>,
     pub csv_fields: HashMap<String, Vec<(&'a str, &'a str)>>,
     /// JSON wire form of each source record (ADR 0078).
     pub json_wire: HashMap<String, crate::codec::Wire>,
@@ -941,6 +945,10 @@ impl<'a> Globals<'a> {
             let mut columns: Vec<_> = fields.iter().map(|&(key, _)| (key, key)).collect();
             columns.sort_unstable();
             g.csv_fields.insert(name.into(), columns);
+            g.record_order.insert(
+                name.into(),
+                fields.iter().map(|&(key, _)| key.into()).collect(),
+            );
             g.records.insert(
                 name.into(),
                 fields
@@ -1022,6 +1030,14 @@ impl<'a> Globals<'a> {
             let wire = json_wire(s, &fields)?;
             g.json_wire.insert(s.name.text.clone(), wire);
             g.csv_fields.insert(s.name.text.clone(), columns);
+            g.record_order.insert(
+                s.name.text.clone(),
+                s.fields.iter().map(|(f, _)| f.text.clone()).collect(),
+            );
+            if !s.defaults.is_empty() {
+                g.record_defaults
+                    .insert(s.name.text.clone(), s.defaults.keys().cloned().collect());
+            }
             g.records.insert(s.name.text.clone(), fields);
         }
         for e in &program.enums {

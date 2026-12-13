@@ -8,7 +8,11 @@
 use super::*;
 
 pub(super) enum Shape<'a> {
-    Record(&'a [(Name, Type)]),
+    Record {
+        fields: &'a [(Name, Type)],
+        defaults: &'a std::collections::BTreeMap<String, Expr>,
+        has_invariant: bool,
+    },
     Variants(&'a [(Name, Vec<Type>)]),
 }
 
@@ -43,9 +47,16 @@ pub(super) fn impls(
             public: false,
             ..derive.clone()
         };
-        // Structural printing needs nothing from the type arguments. Every
-        // other derive requires the same trait of each type parameter.
-        let bounds: Vec<(Name, Name)> = if derive.text == "Display" {
+        // Structural printing needs nothing from the type arguments. A derived
+        // Default whose fields all declare defaults (ADR 0111) likewise needs
+        // no Default bound on the type parameters. Every other derive requires
+        // the same trait of each type parameter.
+        let all_defaulted = matches!(
+            (&derive.text as &str, &shape),
+            ("Default", Shape::Record { fields, defaults, .. })
+                if !fields.is_empty() && fields.iter().all(|(f, _)| defaults.contains_key(&f.text))
+        );
+        let bounds: Vec<(Name, Name)> = if derive.text == "Display" || all_defaulted {
             vec![]
         } else {
             generics
@@ -55,9 +66,28 @@ pub(super) fn impls(
                 .collect()
         };
         let mut methods = match (derive.text.as_str(), &shape) {
-            ("Ord", Shape::Record(fields)) => vec![b.cmp_record(fields)],
+            ("Ord", Shape::Record { fields, .. }) => vec![b.cmp_record(fields)],
             ("Ord", Shape::Variants(variants)) => vec![b.cmp_variants(variants)],
-            ("Default", Shape::Record(fields)) => vec![b.default_record(fields)],
+            (
+                "Default",
+                Shape::Record {
+                    fields,
+                    defaults,
+                    has_invariant,
+                },
+            ) => {
+                if *has_invariant && !generics.is_empty() {
+                    return Err(Diagnostic::new(
+                        "SHK-T007",
+                        derive.span,
+                        format!(
+                            "cannot derive Default for generic struct '{}' with an invariant",
+                            target.text
+                        ),
+                    ));
+                }
+                vec![b.default_record(fields, defaults, *has_invariant)]
+            }
             ("Default", Shape::Variants(variants)) => vec![b.default_variant(variants)?],
             _ => vec![],
         };
@@ -322,29 +352,51 @@ impl Builder<'_> {
         ))
     }
 
-    fn default_record(&self, fields: &[(Name, Type)]) -> Function {
+    fn default_field_call(&self, field: &Name) -> Expr {
+        self.expr(ExprKind::Call(
+            Callee {
+                name: self.name(&format!("{}@default${}", self.target.text, field.text)),
+                type_args: param_types(self.generics),
+            },
+            vec![],
+        ))
+    }
+
+    fn default_record(
+        &self,
+        fields: &[(Name, Type)],
+        defaults: &std::collections::BTreeMap<String, Expr>,
+        has_invariant: bool,
+    ) -> Function {
         let values = fields
             .iter()
             .map(|(f, ty)| {
+                let value = if defaults.contains_key(&f.text) {
+                    self.default_field_call(f)
+                } else {
+                    self.default_of(ty)
+                };
                 (
                     Name {
                         public: false,
                         ..f.clone()
                     },
-                    self.default_of(ty),
+                    value,
                 )
             })
             .collect();
-        let literal = self.expr(ExprKind::Struct(
-            Callee {
-                name: Name {
-                    public: false,
-                    ..self.target.clone()
-                },
-                type_args: param_types(self.generics),
+        let callee = Callee {
+            name: Name {
+                public: false,
+                ..self.target.clone()
             },
-            values,
-        ));
+            type_args: param_types(self.generics),
+        };
+        let literal = self.expr(if has_invariant {
+            ExprKind::Validated(callee, values)
+        } else {
+            ExprKind::Struct(callee, values)
+        });
         self.method("default", vec![], self.receiver(), literal)
     }
 
@@ -372,6 +424,75 @@ impl Builder<'_> {
             ..first.clone()
         }));
         Ok(self.method("default", vec![], self.receiver(), value))
+    }
+}
+
+/// Synthesize automatic `impl Default` for structs where every field has a
+/// declared default value (ADR 0111), unless `Default` is shadowed by a source
+/// trait, already derived, or explicitly implemented.
+pub(super) fn auto_defaults(
+    structs: &[Struct],
+    traits: &[Trait],
+    functions: &[Function],
+    impls: &mut Vec<Impl>,
+) {
+    if traits.iter().any(|t| t.name.text == "Default") {
+        return;
+    }
+    for s in structs {
+        if s.affine
+            || s.fields.is_empty()
+            || s.defaults.len() != s.fields.len()
+            || !s
+                .fields
+                .iter()
+                .all(|(f, _)| s.defaults.contains_key(&f.text))
+        {
+            continue;
+        }
+        let has_invariant = functions
+            .iter()
+            .any(|f| f.name.text == format!("{}@try_from", s.name.text));
+        if has_invariant && !s.generics.is_empty() {
+            continue;
+        }
+        if impls.iter().any(|i| {
+            i.target.text == s.name.text
+                && i.interface.as_ref().is_some_and(|n| n.text == "Default")
+        }) {
+            continue;
+        }
+        // Zero-width span at the end of the struct name preserves file ownership
+        // without overwriting the struct name's hover/definition span in LSP.
+        let span = Span {
+            start: s.name.span.end,
+            end: s.name.span.end,
+            file: s.name.span.file,
+        };
+        let b = Builder {
+            span,
+            target: &s.name,
+            generics: &s.generics,
+        };
+        let mut method = b.default_record(&s.fields, &s.defaults, has_invariant);
+        method.generics = s.generics.to_vec();
+        impls.push(Impl {
+            generics: s.generics.to_vec(),
+            bounds: vec![],
+            target: Name {
+                public: false,
+                ..s.name.clone()
+            },
+            interface: Some(Name {
+                public: false,
+                text: "Default".into(),
+                span,
+            }),
+            interface_args: vec![],
+            associated: vec![],
+            methods: vec![method],
+            derived: true,
+        });
     }
 }
 

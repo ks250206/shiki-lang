@@ -351,6 +351,8 @@ pub struct Struct {
     pub csv_names: std::collections::BTreeMap<String, String>,
     /// JSON wire attributes keyed by the local field name (ADR 0078).
     pub json: std::collections::BTreeMap<String, JsonAttrs>,
+    /// Default field value expressions keyed by the local field name (ADR 0111).
+    pub defaults: std::collections::BTreeMap<String, Expr>,
     /// The bit layout of an `@bitfield` record (ADR 0108). The parser
     /// generates its constructor and conversions; the verifier reads it.
     pub bitfield: Option<Bitfield>,
@@ -611,7 +613,9 @@ impl Expr {
                         .iter()
                         .any(|a| visit(&a.body) || a.guard.as_ref().is_some_and(&mut visit))
             }
-            Struct(_, fields) | Validated(_, fields) => fields.iter().any(|(_, v)| visit(v)),
+            Struct(_, fields) | Validated(_, fields) | DefaultStruct(_, fields) => {
+                fields.iter().any(|(_, v)| visit(v))
+            }
             Update(_, fields, base) => fields.iter().any(|(_, v)| visit(v)) || visit(base),
             Call(_, a) | Array(a) => a.iter().any(visit),
             Method(v, _, a) | Apply(v, a) => visit(v) || a.iter().any(visit),
@@ -669,6 +673,9 @@ pub enum ExprKind {
     Struct(Callee, Vec<(Name, Expr)>),
     /// Emitted only in the success branch of a checked constructor.
     Validated(Callee, Vec<(Name, Expr)>),
+    /// `S { f: v, .. }` or `S { .. }`: omitted fields take their declared
+    /// default values (ADR 0111).
+    DefaultStruct(Callee, Vec<(Name, Expr)>),
     /// `S { f: v, ..base }`: a copy of `base` with the listed fields replaced.
     /// The fields are evaluated in source order, then the base.
     Update(Callee, Vec<(Name, Expr)>, Box<Expr>),

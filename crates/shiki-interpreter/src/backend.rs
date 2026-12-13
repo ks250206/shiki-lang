@@ -1062,6 +1062,7 @@ impl Lower<'_> {
                     format!("V::record({:?},[{fs}].into(),{s:?})?", n.text)
                 }
             }
+            DefaultStruct(..) => unreachable!("elaborated by checker"),
             Update(_, fields, base) => {
                 let fs = fields
                     .iter()

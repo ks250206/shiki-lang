@@ -299,6 +299,49 @@ impl<'a> Vc<'a> {
         Ok(self.define(term, sort))
     }
 
+    /// `S { f: v, .. }` (ADR 0111): listed fields in source order, then omitted
+    /// fields from their synthesized `S@default$f` helper bodies.
+    pub(super) fn default_record(
+        &mut self,
+        span: Span,
+        callee: &Callee,
+        fields: &[(Name, Expr)],
+    ) -> Result<String> {
+        let sort = self.sort(span)?;
+        let Sort::Data(i) = sort else {
+            return Err("expected a record");
+        };
+        let mut values = BTreeMap::new();
+        for (name, value) in fields {
+            values.insert(name.text.clone(), self.expr(value)?);
+        }
+        let order = self.data[i].fields.clone().ok_or("expected a record")?;
+        if order.is_empty() {
+            return Ok(format!("c{i}_0"));
+        }
+        let mut term = format!("(c{i}_0");
+        for name in &order {
+            let arg = if let Some(val) = values.remove(name) {
+                val
+            } else {
+                let helper = format!("{}@default${name}", callee.text);
+                let f = self
+                    .program
+                    .functions
+                    .iter()
+                    .find(|f| f.name.text == helper)
+                    .ok_or("missing default field helper")?;
+                let saved = std::mem::take(&mut self.env);
+                let val = self.expr(&f.body);
+                self.env = saved;
+                val?
+            };
+            write!(term, " {arg}").unwrap();
+        }
+        term.push(')');
+        Ok(self.define(term, sort))
+    }
+
     /// `S { f: v, ..base }`: the listed fields in source order, then the
     /// base, whose selectors supply the remaining fields.
     pub(super) fn update(

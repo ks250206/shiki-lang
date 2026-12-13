@@ -439,15 +439,15 @@ pub fn set_cookie(response: Response, name: String, value: String, max_age: Int)
 }
 
 pub struct CookieOptions {
-  pub path: String,
-  pub max_age: Option[Int],
-  pub same_site: String,
-  pub http_only: Bool,
-  pub secure: Bool,
+  pub path: String = "/",
+  pub max_age: Option[Int] = None,
+  pub same_site: String = "Lax",
+  pub http_only: Bool = true,
+  pub secure: Bool = true,
 }
 
 pub fn default_cookie_options() -> CookieOptions {
-  CookieOptions { path: "/", max_age: None, same_site: "Lax", http_only: true, secure: true }
+  CookieOptions { .. }
 }
 
 pub fn set_cookie_with(response: Response, name: String, value: String, opts: CookieOptions) -> Result[Response, String] {
@@ -604,17 +604,13 @@ pub fn status_text(status: Int) -> String {
 
 pub struct CorsOptions {
   pub allow_origin: String,
-  pub allow_methods: String,
-  pub allow_headers: String,
+  pub allow_methods: String = "GET, POST, PUT, DELETE, OPTIONS",
+  pub allow_headers: String = "content-type",
 }
 
 // Build CORS options for an explicit allowed origin (no wildcard "*" default).
 pub fn cors_options(allow_origin: String) -> CorsOptions {
-  CorsOptions {
-    allow_origin: allow_origin,
-    allow_methods: "GET, POST, PUT, DELETE, OPTIONS",
-    allow_headers: "content-type",
-  }
+  CorsOptions { allow_origin: allow_origin, .. }
 }
 
 fn check_header_value(value: String, label: String) -> Result[Unit, String] {

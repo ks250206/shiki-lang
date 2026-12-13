@@ -312,6 +312,33 @@ Err(300 is out of range for U8)
 
 `Iterator` の `next` は値と次の状態の組を返します。値は変更できないので、状態の更新を戻り値で表します。`Into` は `From` を実装すると使えるので、`Into` を直接実装することはできません。詳しい規則は [ADR 0104](https://github.com/ks250206/shiki-lang/blob/main/specification/0104-standard-traits-and-derive.md) を参照してください。
 
+## 構造体フィールドの既定値と `Opts { .. }`
+
+構造体のフィールド宣言に純粋な既定値式を書けます。構築時に末尾へ `..` を置くと、省略したフィールドが宣言済みの既定値で補われます。すべてのフィールドに既定値を持つ構造体は、明示的な `impl Default` や `@derive(Default)` を書かなくても自動で `Default` を実装します。
+
+```shiki
+struct Opts {
+  pub tol: F64 = 1e-8,
+  pub max_iter: Int = 100,
+  pub verbose: Bool = false,
+}
+
+fn make_default[T: Default]() -> T { T.default() }
+
+fn main() effects { Console } {
+  let a = Opts { tol: 1e-6, .. }
+  let b = Opts { .. }
+  let c: Opts = make_default()
+  println((a.tol, a.max_iter, b == c))
+}
+```
+
+```text title="実行結果"
+(0.000001, 100, true)
+```
+
+既定値を持たないフィールドを `..` で省略するとコンパイルエラーになり、`invariant` を持つ構造体では既定値の組が不変条件を満たすこともコンパイル時に検証されます。既存の更新構文 `Opts { tol: 1e-4, ..a }` もそのまま併用できます。詳しい規則は [ADR 0111](https://github.com/ks250206/shiki-lang/blob/main/specification/0111-struct-default-field-values.md) を参照してください。
+
 ## 異なる型を 1 つの配列にまとめる
 
 `measure[T: Area]` の `T` は 1 回の呼び出しで 1 つの型に決まるので、円と長方形を混ぜた配列は渡せません。`dyn Shape` は「`Shape` を実装した何らかの型の値」を表す型（トレイトオブジェクト）です。具体的な型を消し、トレイトのメソッドだけを残します。

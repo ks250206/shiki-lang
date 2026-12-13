@@ -570,6 +570,10 @@ impl Scope<'_> {
             for (_, t) in &mut s.fields {
                 self.ty(t)?;
             }
+            for e in s.defaults.values_mut() {
+                self.expr(e)?;
+                self.clear_locals();
+            }
         }
         for e in &mut p.enums {
             self.declare(&mut e.name);
@@ -784,7 +788,7 @@ impl Scope<'_> {
                 }
                 self.expr(&mut c.body)?;
             }
-            Struct(n, fields) | Validated(n, fields) => {
+            Struct(n, fields) | Validated(n, fields) | DefaultStruct(n, fields) => {
                 self.resolve(&mut n.name, "type")?;
                 for ty in &mut n.type_args {
                     self.ty(ty)?;

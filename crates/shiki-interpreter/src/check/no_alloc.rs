@@ -445,7 +445,10 @@ impl Walk<'_, '_> {
                 }
             }
             Method(base, name, args) => self.method(e, base, name, args),
-            Struct(callee, _) | Validated(callee, _) | Update(callee, ..) => self.fail(
+            Struct(callee, _)
+            | Validated(callee, _)
+            | DefaultStruct(callee, _)
+            | Update(callee, ..) => self.fail(
                 e.span,
                 format!(
                     "constructing the record '{}' allocates",

@@ -1610,3 +1610,27 @@ fn main() effects { Console } {
         assert_eq!(out.stdout, reference.stdout, "{target}");
     }
 }
+
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn struct_defaults_and_spread_match_across_all_four_targets() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/struct-defaults.shiki");
+    let reference = cli(&["run", fixture.to_str().unwrap(), "--target", "interpreter"]);
+    assert!(reference.status.success(), "{reference:?}");
+    let expected = String::from_utf8_lossy(&reference.stdout);
+    assert!(
+        expected.contains("(true, true, true, true)"),
+        "unexpected conformance output: {expected}"
+    );
+    for target in ["native", "wasm", "js"] {
+        let out = cli(&["run", fixture.to_str().unwrap(), "--target", target]);
+        assert!(out.status.success(), "{target}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            expected,
+            "{target} stdout mismatch"
+        );
+        assert_eq!(out.stderr, reference.stderr, "{target} stderr mismatch");
+    }
+}

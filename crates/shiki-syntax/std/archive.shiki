@@ -11,14 +11,14 @@ pub struct Entry {
 }
 
 pub struct ExtractOptions {
-  pub max_entries: Int,
-  pub max_total_bytes: Int,
+  pub max_entries: Int = 32,
+  pub max_total_bytes: Int = 32768,
   invariant max_entries >= 1 && max_entries <= 4096 && max_total_bytes >= 1 && max_total_bytes <= 524288
 }
 
 pub fn default_extract_options() -> ExtractOptions {
   // Fits within the 64 KiB portable Wasm byte limit including tar headers.
-  ExtractOptions.try_from(32, 32768).unwrap()
+  ExtractOptions.default()
 }
 
 pub fn entry(name: String, data: Array[Int]) -> Result[Entry, String] {

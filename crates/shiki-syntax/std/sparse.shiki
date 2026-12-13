@@ -63,13 +63,13 @@ pub fn banded(lower: Int, upper: Int, bands: Array[F64], b: Array[F64]) -> Resul
 
 // Named iterative solver options (ADR 0067): `tol` in (0, 1), `max_iter` in 1..=1_000_000.
 pub struct SolveOptions {
-  pub tol: F64,
-  pub max_iter: Int,
-  pub preconditioner: Preconditioner,
+  pub tol: F64 = 1.0e-10,
+  pub max_iter: Int = 1000,
+  pub preconditioner: Preconditioner = Jacobi,
 }
 
 pub fn default_solve_options() -> SolveOptions {
-  SolveOptions { tol: 1.0e-10, max_iter: 1000, preconditioner: Jacobi }
+  SolveOptions { .. }
 }
 
 pub fn cg_with(a: CSR, b: Array[F64], opts: SolveOptions) -> Result[Solution, String] {

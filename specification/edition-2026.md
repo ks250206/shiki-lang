@@ -34,7 +34,7 @@ decl       = [ "@" "test" ] [ "pub" ] function
 derive     = "@" "derive" "(" nonempty(id) ")" [sep]
 typeParams = "[" nonempty(id | constParam) "]"
 constParam = "const" id ":" "Nat"
-field      = [ "pub" ] parameter
+field      = [ "pub" ] parameter [ "=" expr ]
 variant    = id [ "(" list(type) ")" ]
 function   = "fn" id [ "[" nonempty(generic) "]" ] signature { contract sep } block
 generic    = constParam | id [ ":" ref { "+" ref } ]
@@ -62,7 +62,7 @@ prefix     = { "-" | "!" | "~" } primary
 postfix    = "." decimalIndex | arguments | "[" expr "]" | "." id | "?"
 arguments  = "(" list(expr) ")"
 primary    = tuple(expr) | "break" [label] [expr] | "continue" [label] | literal | ref | ref typeArgs arguments | ref "." id | "(" [expr] ")" | "[" list(expr) "]"
-           | ref "{" members(initializer) "}" | block
+           | ref "{" members(initializer) [ ".." [ expr ] { sep } ] "}" | block
            | "fn" "(" list(id [ ":" type ]) ")" [ "->" type ] block
            | conditional
            | [ label ":" ] "while" condition { loopSpec sep } block
@@ -113,7 +113,7 @@ break は最も内側のループを直ちに抜け、continue は次の反復�
 
 `impl[T] R[T]` と `impl[T] Trait for R[T]` は、実装の型パラメータを対象型の引数に過不足なく宣言順に用いる。メソッドの `Self` は型引数を含む受け手の型を表す。`impl` の型パラメータに付けた制約は、直接呼び出しとトレイトを介した呼び出しの両方で検査する。構造体の不変条件を検査する `R.try_from[T]` も構造体と同じ型パラメータを持つ。詳細は [ADR 0031](0031-generics.md) に従う。
 
-`impl` のトレイト名に続く `typeArgs` は型引数を持つトレイト（`impl From[Int] for Meters`、`impl Mul[F64] for Vec2`）を実装する。トレイトのメソッドに本体を書くと既定実装になり、実装が同名のメソッドを書かなければそれを使う。`@derive(...)` は構造体と列挙型に標準トレイト `Eq`・`Hash`・`Ord`・`Default`・`Display` の実装を生成する。標準トレイトの一覧と解決規則は [ADR 0104](0104-standard-traits-and-derive.md) に従う。
+`impl` のトレイト名に続く `typeArgs` は型引数を持つトレイト（`impl From[Int] for Meters`、`impl Mul[F64] for Vec2`）を実装する。トレイトのメソッドに本体を書くと既定実装になり、実装が同名のメソッドを書かなければそれを使う。`@derive(...)` は構造体と列挙型に標準トレイト `Eq`・`Hash`・`Ord`・`Default`・`Display` の実装を生成する。標準トレイトの一覧と解決規則は [ADR 0104](0104-standard-traits-and-derive.md) に従う。構造体フィールドの既定値（`field: Type = expr`）、省略構築構文 `S { f: v, .. }` / `S { .. }`、全フィールドに既定値を持つ構造体の自動 `Default`、および `invariant` 構造体の既定値検証は [ADR 0111](0111-struct-default-field-values.md) に従う。
 
 `type Alias = T` は透過的な型別名を宣言する。トレイトで `type Item` を宣言したら実装で対応する型を一度だけ指定する。`Self.Item` は実装の関連型、`S.Item` は `S` の制約が一意に指定する関連型を参照する。`const N: Nat` は型の中で使う非負整数で、テンソルの次元にも使用できる。推論と展開の上限は [ADR 0041](0041-type-system.md) に従う。
 

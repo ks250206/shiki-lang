@@ -495,13 +495,13 @@ pub fn to_svg(figure_json: String) -> Result[String, String] {
 }
 
 pub struct StrokeOptions {
-  pub width_pt: F64,
-  pub marker: String,
-  pub dash: String,
+  pub width_pt: F64 = 0.8,
+  pub marker: String = "none",
+  pub dash: String = "solid",
 }
 
 pub fn default_stroke_options() -> StrokeOptions {
-  StrokeOptions { width_pt: 0.8, marker: "none", dash: "solid" }
+  StrokeOptions { .. }
 }
 
 impl Style {

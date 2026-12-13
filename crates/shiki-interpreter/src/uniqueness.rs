@@ -446,7 +446,7 @@ impl<'a> Liveness<'a> {
                     self.expr(base, live)
                 }
             }
-            Struct(_, fields) | Validated(_, fields) => {
+            Struct(_, fields) | Validated(_, fields) | DefaultStruct(_, fields) => {
                 for (_, v) in fields.iter().rev() {
                     live = self.expr(v, live);
                 }
@@ -1261,7 +1261,7 @@ impl Report<'_, '_> {
                     Flow::default()
                 }
             }
-            Struct(_, fields) | Validated(_, fields) => {
+            Struct(_, fields) | Validated(_, fields) | DefaultStruct(_, fields) => {
                 let mut flow = Flow::default();
                 for (_, v) in fields {
                     flow.join(self.expr(v));

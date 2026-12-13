@@ -273,7 +273,11 @@ pub fn module_info(source: &str) -> Fallible<ModuleInfo> {
     let program = file_body(&mut p)?;
     Ok(ModuleInfo {
         types: program.type_names().cloned().collect(),
-        values: program.value_names().cloned().collect(),
+        values: program
+            .value_names()
+            .filter(|n| !n.text.contains("@default$"))
+            .cloned()
+            .collect(),
         macros: p.macro_names,
         effects: program
             .functions
@@ -608,6 +612,8 @@ fn declarations(
                 let mut field_bits = vec![];
                 let mut csv_names = std::collections::BTreeMap::new();
                 let mut json_fields = std::collections::BTreeMap::new();
+                let mut field_defaults = std::collections::BTreeMap::new();
+                let mut default_fns = vec![];
                 while !p.at("}") && !p.at("invariant") {
                     let mut arg = ArgAttrs {
                         help: p.documentation(),
@@ -695,6 +701,19 @@ fn declarations(
                         public = public || p.eat("pub");
                     }
                     let (mut field, ty) = p.parameter()?;
+                    if p.eat("=") {
+                        let default_expr = p.expr(0, true)?;
+                        if !field_defaults.contains_key(&field.text) {
+                            default_fns.push(default_field_fn(
+                                &name,
+                                &generics,
+                                &field,
+                                &ty,
+                                default_expr.clone(),
+                            ));
+                            field_defaults.insert(field.text.clone(), default_expr);
+                        }
+                    }
                     if annotated || !arg.help.is_empty() {
                         cli.args.insert(field.text.clone(), arg);
                     }
@@ -714,6 +733,7 @@ fn declarations(
                 if layout.is_some() && p.at("invariant") {
                     return p.error("a @bitfield or @packet record cannot declare an invariant; its layout decides which values exist");
                 }
+                let mut has_invariant = false;
                 if p.eat("invariant") {
                     if affine {
                         return p.error("affine records cannot declare an invariant");
@@ -727,7 +747,9 @@ fn declarations(
                     p.locals.truncate(base);
                     p.separators();
                     functions.push(checked_record(&name, &generics, &fields, predicate));
+                    has_invariant = true;
                 }
+                functions.extend(default_fns);
                 p.expect("}")?;
                 cli.about = p.documentation_at(doc_pos);
                 if let Some(attr) = layout {
@@ -752,7 +774,11 @@ fn declarations(
                         &derives,
                         &name,
                         &generics,
-                        derive::Shape::Record(&fields),
+                        derive::Shape::Record {
+                            fields: &fields,
+                            defaults: &field_defaults,
+                            has_invariant,
+                        },
                     )?);
                 }
                 structs.push(Struct {
@@ -762,6 +788,7 @@ fn declarations(
                     fields,
                     csv_names,
                     json: json_fields,
+                    defaults: field_defaults,
                     cli,
                     bitfield: None,
                 });
@@ -1027,8 +1054,17 @@ fn declarations(
         &declared,
         &mut synthetic,
     )?;
+    derive::auto_defaults(&structs, &traits, &functions, &mut impls);
     derive::witnesses(&traits, &mut functions, &mut impls);
-    let consts = resolve_constants(p, consts, &mut functions, &mut impls, &mut traits, &enums)?;
+    let consts = resolve_constants(
+        p,
+        consts,
+        &mut functions,
+        &mut impls,
+        &mut traits,
+        &mut structs,
+        &enums,
+    )?;
     Ok(Program {
         cst: Cst::new("Program", std::mem::take(&mut p.elements)),
         module,
@@ -1054,6 +1090,7 @@ fn resolve_constants(
     functions: &mut [Function],
     impls: &mut [Impl],
     traits: &mut [Trait],
+    structs: &mut [Struct],
     enums: &[Enum],
 ) -> Fallible<Vec<Const>> {
     if pending.is_empty() && p.const_uses.is_empty() {
@@ -1145,6 +1182,11 @@ fn resolve_constants(
                 .chain(&mut f.decreases)
                 .chain([&mut f.body])
             {
+                constant::substitute(e, uses, &lookup)?;
+            }
+        }
+        for s in structs.iter_mut() {
+            for e in s.defaults.values_mut() {
                 constant::substitute(e, uses, &lookup)?;
             }
         }
@@ -1495,21 +1537,55 @@ impl<'a> Parser<'a> {
         }
         Ok(items)
     }
+    /// Whether `..` followed by a newline ends the spread (either closing `}` /
+    /// separator or a misplaced `field:` on the next line) rather than naming a
+    /// struct update base expression.
+    fn spread_ends(&self) -> bool {
+        let mut rest = self.tokens[self.pos..]
+            .iter()
+            .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline));
+        let Some(first) = rest.next() else {
+            return true;
+        };
+        let text = first.text(self.source);
+        if matches!(text, "}" | "," | ";") {
+            return true;
+        }
+        first.kind == Kind::Ident
+            && RESERVED.binary_search(&text).is_err()
+            && rest.next().is_some_and(|t| t.text(self.source) == ":")
+    }
     /// The fields of a struct literal after its `{`, optionally ending in
-    /// `..base`. Kept out of the recursive expression parser so that each
-    /// level of nesting does not reserve stack space for these locals.
+    /// `..base` (ADR 0088) or `..` (ADR 0111). Kept out of the recursive
+    /// expression parser so that each level of nesting does not reserve stack
+    /// space for these locals.
     #[inline(never)]
     fn struct_body(&mut self, constructor: Callee) -> Fallible<ExprKind> {
+        enum Spread {
+            None,
+            Base(Box<Expr>),
+            Defaults,
+        }
         let mut fields = vec![];
-        let mut base = None;
+        let mut spread_kind = Spread::None;
         while !self.eat("}") {
-            if base.is_some() {
-                return self.error("expected '}' after the struct update base");
+            match spread_kind {
+                Spread::Base(_) => return self.error("expected '}' after the struct update base"),
+                Spread::Defaults => return self.error("expected '}' after '..'"),
+                Spread::None => {}
             }
             if self.at("..") {
                 let spread = self.mark();
                 self.bump();
-                base = Some(Box::new(self.expr(0, true)?));
+                let omitted = self.at("}")
+                    || self.at(",")
+                    || self.at(";")
+                    || (self.token().kind == Kind::Newline && self.spread_ends());
+                if omitted {
+                    spread_kind = Spread::Defaults;
+                } else {
+                    spread_kind = Spread::Base(Box::new(self.expr(0, true)?));
+                }
                 self.finish(spread, "Spread")?;
             } else {
                 let field = if constructor.text == "EnumMap" {
@@ -1524,9 +1600,10 @@ impl<'a> Parser<'a> {
                 return self.error("expected separator or '}'");
             }
         }
-        Ok(match base {
-            Some(base) => ExprKind::Update(constructor, fields, base),
-            None => ExprKind::Struct(constructor, fields),
+        Ok(match spread_kind {
+            Spread::Base(base) => ExprKind::Update(constructor, fields, base),
+            Spread::Defaults => ExprKind::DefaultStruct(constructor, fields),
+            Spread::None => ExprKind::Struct(constructor, fields),
         })
     }
     fn name(&mut self) -> Fallible<Name> {
@@ -3619,6 +3696,47 @@ fn checked_record(
     }
 }
 
+fn default_field_fn(
+    record: &Name,
+    generics: &[TypeParam],
+    field: &Name,
+    ty: &Type,
+    body: Expr,
+) -> Function {
+    let mut name = record.clone();
+    name.public = false;
+    name.text = format!("{}@default${}", record.text, field.text);
+    // Zero-width span at the end of the field name preserves file ownership
+    // without overwriting the field's hover/definition span in LSP.
+    name.span = Span {
+        start: field.span.end,
+        end: field.span.end,
+        file: field.span.file,
+    };
+    Function {
+        name,
+        test: false,
+        testing: None,
+        ghost: false,
+        lemma: false,
+        asynchronous: false,
+        extern_c: false,
+        generator: false,
+        // A default helper is never `@no_alloc` itself; a `@no_alloc`
+        // caller rejects the struct literal that would call it (ADR 0106).
+        no_alloc: false,
+        generics: generics.to_vec(),
+        bounds: vec![],
+        params: vec![],
+        result: Some(ty.clone()),
+        effects: EffectRow::default(),
+        requires: vec![],
+        ensures: vec![],
+        decreases: None,
+        body,
+    }
+}
+
 fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function, Impl) {
     let span = name.span;
     let named = |s: &str| Name {
@@ -3637,6 +3755,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         fields: vec![(field.clone(), ty(&base))],
         csv_names: Default::default(),
         json: Default::default(),
+        defaults: Default::default(),
         cli: Default::default(),
         bitfield: None,
     };
