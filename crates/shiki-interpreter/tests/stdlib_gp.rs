@@ -428,3 +428,146 @@ fn main() {
 "#,
     );
 }
+
+#[test]
+fn review_fix_kernels_never_return_nan() {
+    verify(
+        r#"
+import std.gp
+import std.test
+
+fn main() {
+  // Identical points give the variance even when length_scale^2 underflows.
+  assert gp.rbf(1e-200, 1.0).unwrap().covariance([0.0], [0.0]) == Ok(1.0)
+  assert gp.matern32(1e-200, 2.0).unwrap().covariance([3.0, 4.0], [3.0, 4.0]) == Ok(2.0)
+  // Distances whose squares underflow are rescaled.
+  assert test.approx_eq(gp.rbf(1e-200, 1.0).unwrap().covariance([0.0], [1e-200]).unwrap(), 0.6065306597126334, 1e-15)
+  // Huge scaled distances and overflowing differences decay to 0, not NaN.
+  assert gp.matern52(1e-160, 1.0).unwrap().covariance([0.0], [1.0]) == Ok(0.0)
+  assert gp.matern32(1.0, 1.0).unwrap().covariance([-1e200], [1e200]) == Ok(0.0)
+  assert gp.matern32(1.0, 1.0).unwrap().covariance([-1e308], [1e308]) == Ok(0.0)
+  assert gp.rbf(1.0, 1.0).unwrap().covariance([-1e308], [1e308]) == Ok(0.0)
+  // Squares that overflow are rescaled when the kernel is long enough.
+  assert test.approx_eq(gp.matern52(1e200, 1.0).unwrap().covariance([-1e200, 0.0], [1e200, 0.0]).unwrap(), 0.13866021913850426, 1e-14)
+}
+"#,
+    );
+}
+
+#[test]
+fn review_fix_acquisitions_handle_extreme_tails() {
+    verify(
+        r#"
+import std.gp
+
+fn main() {
+  // z = +inf: EI is the improvement itself; z = -inf: EI is 0.
+  assert gp.expected_improvement(0.0, 1e-250, 1e200, 0.0) == Ok(1e200)
+  assert gp.expected_improvement(1e200, 1e-250, 0.0, 0.0) == Ok(0.0)
+  assert gp.expected_improvement(0.0, 1.0, 50.0, 0.0) == Ok(50.0)
+  assert gp.expected_improvement(50.0, 1.0, 0.0, 0.0) == Ok(0.0)
+  // Overflowing improvement or bound is an error, never Ok(inf).
+  assert gp.expected_improvement(-1e308, 1.0, 1e308, 0.0) == Err("best - mean - xi overflows")
+  assert gp.upper_confidence_bound(-1e308, 1e308, 1e154) == Err("kappa * sd - mean overflows")
+  // PI stays a probability.
+  assert gp.probability_of_improvement(-1e308, 1.0, 1e308, 0.0) == Ok(1.0)
+  assert gp.probability_of_improvement(1e308, 1.0, -1e308, 0.0) == Ok(0.0)
+  assert gp.probability_of_improvement(1e200, 1e-250, 0.0, 0.0) == Ok(0.0)
+}
+"#,
+    );
+}
+
+#[test]
+fn review_fix_random_counts_and_wide_bounds() {
+    verify(
+        r#"
+import std.gp
+
+fn main() {
+  // n * d above std.random's 65,536 limit (5,000 x 15 = 75,000 draws).
+  let mut bounds: Array[(F64, F64)] = []
+  for _ in 0..<15 { bounds = bounds.push((0.0, 1.0)) }
+  let pts = gp.latin_hypercube(5000, bounds, 1).unwrap()
+  assert pts.len() == 5000 && pts[4999].len() == 15
+  // Bounds whose width overflows still give finite points inside them.
+  for p in gp.latin_hypercube(16, [(-1e308, 1e308), (-1.7e308, 1.7e308)], 3).unwrap() {
+    assert p[0].is_finite() && p[0] >= -1e308 && p[0] <= 1e308
+    assert p[1].is_finite() && p[1] >= -1.7e308 && p[1] <= 1.7e308
+  }
+  let wide = gp.minimize(fn(x: Array[F64]) { x[0] / 1e308 }, [(-1e308, 1e308)], gp.bayes_options(3, 5, gp.ExpectedImprovement, 2).unwrap()).unwrap()
+  for x in wide.history_x { assert x[0].is_finite() }
+  // Candidate draws above 65,536 (22,500 uniform draws x 3 dimensions).
+  let opts = gp.BayesOptions.try_from(2, 3, gp.ExpectedImprovement, gp.matern52(0.2, 1.0).unwrap(), 1e-6, 0.0, 2.0, 30000, false, 7).unwrap()
+  let r = gp.minimize(fn(x: Array[F64]) { x[0] + x[1] + x[2] }, [(0.0, 1.0), (0.0, 1.0), (0.0, 1.0)], opts).unwrap()
+  assert r.evaluations == 3
+  assert gp.BayesOptions.try_from(2, 3, gp.ExpectedImprovement, gp.matern52(0.2, 1.0).unwrap(), 1e-6, 0.0, 2.0, 65537, false, 7).is_err()
+}
+"#,
+    );
+}
+
+#[test]
+fn review_fix_standardize_and_fit_overflow() {
+    verify(
+        r#"
+import std.gp
+
+fn main() {
+  let k = gp.rbf(1.0, 1.0).unwrap()
+  // The mean of huge targets does not overflow.
+  let m = gp.fit([[0.0], [1.0]], [1e308, 1e308], k, 0.0).unwrap()
+  assert m.prior_mean() == 1e308 && m.log_marginal_likelihood().is_finite()
+  for w in m.alpha() { assert w.is_finite() }
+  let (mean, _) = gp.predict(m, [0.5]).unwrap()
+  assert mean == 1e308
+  let spread = gp.fit([[0.0], [100.0]], [5e153, -5e153], k, 0.0).unwrap()
+  assert spread.prior_mean() == 0.0 && spread.log_marginal_likelihood().is_finite()
+  // Weights or likelihood that overflow are an error, never Ok with NaN.
+  assert gp.fit([[0.0], [1.0]], [1.7e308, -1.7e308], k, 0.0) == Err("covariance matrix is not positive definite, or the fit overflows, even with jitter")
+  assert gp.log_marginal_likelihood([[0.0], [100.0]], [1e200, -1e200], k, 0.0).is_err()
+  // Deviations beyond the F64 range are rejected instead of yielding NaN.
+  assert gp.fit([[0.0], [1.0], [2.0]], [1.7e308, -1.7e308, -1.7e308], k, 0.0) == Err("targets are too widely spread to fit")
+  // A subnormal variance still receives a positive jitter.
+  let tiny = gp.fit([[0.0], [1.0]], [0.0, 1e-300], gp.rbf(1.0, 1e-320).unwrap(), 0.0).unwrap()
+  assert tiny.noise() > 0.0 && tiny.log_marginal_likelihood().is_finite()
+
+  // Bayesian optimization standardizes huge and subnormal-spread objectives.
+  for scale in [1e300, 1e-310] {
+    let r = gp.minimize(fn(x: Array[F64]) { scale * (x[0] - 0.3) * (x[0] - 0.3) }, [(0.0, 1.0)], gp.bayes_options(4, 8, gp.ExpectedImprovement, 3).unwrap()).unwrap()
+    assert r.best_y.is_finite() && r.evaluations == 8
+  }
+  let offset = gp.minimize(fn(x: Array[F64]) { 1e308 - 1e307 * x[0] }, [(0.0, 1.0)], gp.bayes_options(4, 8, gp.ExpectedImprovement, 3).unwrap()).unwrap()
+  assert offset.best_x[0] > 0.9
+}
+"#,
+    );
+}
+
+#[test]
+fn review_fix_triangular_solves_reject_non_finite() {
+    verify(
+        r#"
+import std.linalg
+
+fn main() {
+  let eye = linalg.identity(2).unwrap()
+  assert linalg.solve_lower(eye, [0.0 / 0.0, 1.0]) == Err("RHS must be finite")
+  assert linalg.solve_upper(eye, [1.0, 1.0 / 0.0]) == Err("RHS must be finite")
+  assert linalg.cholesky_solve(eye, [1.0, -1.0 / 0.0]) == Err("RHS must be finite")
+  let nan_diag = linalg.from_rows([[1.0, 0.0], [0.0, 0.0 / 0.0]]).unwrap()
+  assert linalg.solve_lower(nan_diag, [1.0, 1.0]) == Err("matrix entries must be finite")
+  assert linalg.solve_upper(nan_diag, [1.0, 1.0]) == Err("matrix entries must be finite")
+  assert linalg.cholesky_solve(nan_diag, [1.0, 1.0]) == Err("matrix entries must be finite")
+  // Subnormal pivots that overflow the solution are errors, not Ok(inf).
+  let tiny = linalg.from_rows([[1e-320]]).unwrap()
+  assert linalg.solve_lower(tiny, [1.0]) == Err("triangular solve produced a non-finite value")
+  assert linalg.solve_upper(tiny, [1.0]) == Err("triangular solve produced a non-finite value")
+  assert linalg.cholesky_solve(tiny, [1.0]) == Err("triangular solve produced a non-finite value")
+  // Non-finite off-diagonal entries surface the same way.
+  let nan_off = linalg.from_rows([[1.0, 0.0], [0.0 / 0.0, 1.0]]).unwrap()
+  assert linalg.solve_lower(nan_off, [1.0, 1.0]) == Err("triangular solve produced a non-finite value")
+}
+"#,
+    );
+}

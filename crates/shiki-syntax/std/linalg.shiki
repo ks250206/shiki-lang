@@ -394,10 +394,12 @@ pub fn cholesky(a: Matrix) -> Result[Matrix, String] {
 // Forward substitution for L * x = b. Only the lower triangle of `l`
 // (diagonal included) is read; entries above the diagonal are ignored, so the
 // factor returned by `cholesky` or `lu(a).l` can be passed directly. O(n^2).
+// The triangular solvers below require a finite `b` and return Err on a zero
+// or non-finite diagonal entry, or when the solution overflows.
 pub fn solve_lower(l: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
   if l.rows != l.cols { return Err("solve_lower requires a square matrix") }
   let n = l.rows
-  if b.len() != n { return Err("RHS length mismatch") }
+  check_rhs(b, n)?
   forward_substitute(l.data, n, b)
 }
 
@@ -406,7 +408,7 @@ pub fn solve_lower(l: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
 pub fn solve_upper(u: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
   if u.rows != u.cols { return Err("solve_upper requires a square matrix") }
   let n = u.rows
-  if b.len() != n { return Err("RHS length mismatch") }
+  check_rhs(b, n)?
   let ud = u.data
   let mut x: Array[F64] = []
   for _ in 0..<n { x = x.push(0.0) }
@@ -415,9 +417,7 @@ pub fn solve_upper(u: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
     let row = i * n
     let mut sum = b[i]
     for j in (i + 1)..<n { sum -= ud[row + j] * x[j] }
-    let diag = ud[row + i]
-    if diag == 0.0 { return Err("matrix is singular") }
-    x[i] = sum / diag
+    x[i] = triangular_entry(sum, ud[row + i])?
     i -= 1
   }
   Ok(x)
@@ -429,7 +429,7 @@ pub fn solve_upper(u: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
 pub fn cholesky_solve(l: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
   if l.rows != l.cols { return Err("cholesky_solve requires a square factor") }
   let n = l.rows
-  if b.len() != n { return Err("RHS length mismatch") }
+  check_rhs(b, n)?
   let ld = l.data
   let y = forward_substitute(ld, n, b)?
   // Back substitution with L^T, reading column i of L as row i of L^T.
@@ -439,10 +439,28 @@ pub fn cholesky_solve(l: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
   while i >= 0 {
     let mut sum = y[i]
     for j in (i + 1)..<n { sum -= ld[j * n + i] * x[j] }
-    x[i] = sum / ld[i * n + i]
+    x[i] = triangular_entry(sum, ld[i * n + i])?
     i -= 1
   }
   Ok(x)
+}
+
+fn check_rhs(b: Array[F64], n: Int) -> Result[Unit, String] {
+  if b.len() != n { return Err("RHS length mismatch") }
+  for v in b {
+    if !v.is_finite() { return Err("RHS must be finite") }
+  }
+  Ok(())
+}
+
+// One solved entry sum / diag, rejecting zero or non-finite pivots and
+// non-finite results (overflow, or non-finite off-diagonal entries).
+fn triangular_entry(sum: F64, diag: F64) -> Result[F64, String] {
+  if !diag.is_finite() { return Err("matrix entries must be finite") }
+  if diag == 0.0 { return Err("matrix is singular") }
+  let v = sum / diag
+  if !v.is_finite() { return Err("triangular solve produced a non-finite value") }
+  Ok(v)
 }
 
 fn forward_substitute(ld: Array[F64], n: Int, b: Array[F64]) -> Result[Array[F64], String] {
@@ -451,9 +469,7 @@ fn forward_substitute(ld: Array[F64], n: Int, b: Array[F64]) -> Result[Array[F64
     let row = i * n
     let mut sum = b[i]
     for j in 0..<i { sum -= ld[row + j] * y[j] }
-    let diag = ld[row + i]
-    if diag == 0.0 { return Err("matrix is singular") }
-    y = y.push(sum / diag)
+    y = y.push(triangular_entry(sum, ld[row + i])?)
   }
   Ok(y)
 }
