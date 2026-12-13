@@ -488,4 +488,22 @@ fn newtypes_dyn_coercions_effect_values_and_source_order_are_checked() {
     );
     assert_eq!(at, "alloc_helper");
     assert!(message.contains("calls 'alloc_helper'"), "{message}");
+
+    // Cross-issue (#156 + #157 + #159): scalar-broadcast compound assign on
+    // Array/Vector allocates a new array, while iterating a Vector does not.
+    for src in [
+        "@no_alloc\nfn scale_mut(xs: Array[F64]) -> F64 {\n  let mut a = xs\n  a *= 2.0\n  a[0]\n}",
+        "@no_alloc\nfn scale_vec(v: Vector[F64, 2]) -> F64 {\n  let mut a = v\n  a += 1.0\n  a[0]\n}",
+        "@no_alloc\nfn neg_arr(xs: Array[F64]) -> F64 {\n  let a = -xs\n  a[0]\n}",
+        "enum Color { Red, Blue }\n@no_alloc\nfn make_em() -> Int {\n  let m = EnumMap { Red: 1, Blue: 2 }\n  m.len()\n}",
+    ] {
+        let (message, _) = rejected(src);
+        assert!(message.contains("may allocate"), "{message}\n{src}");
+    }
+    let vec_loop_ok = load(
+        "@no_alloc\nfn sum_vec(v: Vector[F64, 3]) -> F64 {\n  let mut s = 0.0\n  for x in v { s += x }\n  s\n}",
+        |_, _| Err(ErrorKind::NotFound.into()),
+    )
+    .unwrap();
+    check(&vec_loop_ok).unwrap();
 }

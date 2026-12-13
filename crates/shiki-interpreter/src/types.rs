@@ -1602,9 +1602,7 @@ impl Globals<'_> {
             | Ty::EnumMap(_, t)
             | Ty::Array(t)
             | Ty::Sized(t, _)
-            | Ty::Option(t) => {
-                self.equatable(t, seen)
-            }
+            | Ty::Option(t) => self.equatable(t, seen),
             Ty::Result(t, e) => self.equatable(t, seen) && self.equatable(e, seen),
             Ty::Named(n, args) => {
                 if !args.iter().all(|t| self.equatable(t, seen)) {

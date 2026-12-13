@@ -850,7 +850,7 @@ struct Snapshot {
     loops: Vec<LoopFrame>,
     flags: [bool; 9],
     repeat_base: usize,
-    lengths: [usize; 13],
+    lengths: [usize; 14],
 }
 
 // A single value binds one parameter, Unit binds none. Each statement

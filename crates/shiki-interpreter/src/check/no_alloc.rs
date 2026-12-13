@@ -340,8 +340,15 @@ impl Walk<'_, '_> {
                         );
                         return;
                     }
-                    if op != "=" && !self.is_scalar(value.span) {
-                        let ty = self.shown(value.span);
+                    if op != "="
+                        && (!self.is_scalar(value.span)
+                            || self.ty(name.span).is_some_and(|t| !scalar(t)))
+                    {
+                        let ty = if self.ty(name.span).is_some_and(|t| !scalar(t)) {
+                            self.shown(name.span)
+                        } else {
+                            self.shown(value.span)
+                        };
                         self.fail(value.span, format!("'{op}' on {ty} builds a new {ty}"));
                         return;
                     }
@@ -482,7 +489,7 @@ impl Walk<'_, '_> {
                         self.expr(lo);
                         self.expr(hi);
                     }
-                    _ if matches!(self.ty(iterable.span), Some(Ty::Array(_))) => {
+                    _ if matches!(self.ty(iterable.span), Some(Ty::Array(_) | Ty::Sized(..))) => {
                         self.expr(iterable);
                     }
                     _ => {
