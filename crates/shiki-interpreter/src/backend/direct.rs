@@ -160,6 +160,8 @@ fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool)
             if matches!(ty, Ty::Function(..)) {
                 direct.callables.borrow_mut().push(n.text.clone());
             }
+            // A parameter's last use can move it (ADR 0105).
+            let id = if id == "_" { id } else { format!("mut {id}") };
             write!(code, ",{id}:{rust}").unwrap();
         }
         let Some(result) = repr(&sig.result) else {
@@ -241,7 +243,7 @@ impl Direct<'_> {
             let id = if n.text == "_" {
                 "_".into()
             } else {
-                local(&n.text)
+                format!("mut {}", local(&n.text))
             };
             write!(code, ",{id}:{}", repr(ty)?).unwrap();
         }
@@ -310,6 +312,8 @@ impl Direct<'_> {
                 "F64.E" => "std::f64::consts::E".into(),
                 "Int.MIN" | "I64.MIN" => "i64::MIN".into(),
                 "Int.MAX" | "I64.MAX" => "i64::MAX".into(),
+                // The last use of an array or string moves it (ADR 0105).
+                _ if self.moved(e) => format!("std::mem::take(&mut {})", local(&n.text)),
                 _ => format!("{}.clone()", local(&n.text)),
             },
             // A lemma call is a proof step, never run (ADR 0089).
@@ -401,8 +405,8 @@ impl Direct<'_> {
             For(p, items, spec, body) if plain(spec) => {
                 self.loops.set(true);
                 let name = match &p.kind {
-                    PatKind::Bind(n) => local(&n.text),
-                    PatKind::Wild => "_".into(),
+                    PatKind::Bind(n) if n.text != "_" => format!("mut {}", local(&n.text)),
+                    PatKind::Bind(_) | PatKind::Wild => "_".into(),
                     _ => return None,
                 };
                 if let Binary(op, a, b) = &items.kind
@@ -466,8 +470,10 @@ impl Direct<'_> {
             Index(a, i) => {
                 // Borrow only across a pure index. A block can replace the
                 // base while computing the index, requiring the old snapshot.
+                // A moved base is read after its index (ADR 0105), which
+                // then cannot assign, so it is borrowed as well.
                 let base = if let Var(n) = &a.kind
-                    && pure_except(i, None)
+                    && (pure_except(i, None) || crate::uniqueness::late_base(a, i) && self.moved(a))
                 {
                     local(&n.text)
                 } else {
@@ -527,7 +533,7 @@ impl Direct<'_> {
             }
             Method(a, name, args) if is_bulk(self.checked.type_at(a.span)?, &name.text) => {
                 // Receiver first, then each argument, as every other target.
-                let mut code = format!("{{let a={};", self.expr(a)?);
+                let mut code = format!("{{let a={};", self.receiver(a)?);
                 for (i, arg) in args.iter().enumerate() {
                     write!(code, "let x{i}={};", self.expr(arg)?).unwrap();
                 }
@@ -586,25 +592,19 @@ impl Direct<'_> {
                         name.text,
                         self.expr(&args[0])?
                     ),
-                    ("push", Ty::Array(_)) => format!(
-                        "{{let mut out=(*({})).clone();out.push({});Rc::new(out)}}",
-                        self.expr(a)?,
-                        self.expr(&args[0])?
-                    ),
+                    ("push", Ty::Array(_)) => self.grow(a, &args[0], "push(x)")?,
                     // operations.rs: receiver first, then the count; a
                     // negative count traps, a large one saturates at len.
                     ("take" | "skip", Ty::Array(_)) => format!(
                         "{{let xs={};let n={};if n<0{{trap({at},\"SHK-R007\",\"invalid {} count\")}}let n=usize::try_from(n).unwrap_or(usize::MAX).min(xs.len());Rc::new(xs[{}].to_vec())}}",
-                        self.expr(a)?,
+                        self.receiver(a)?,
                         self.expr(&args[0])?,
                         name.text,
                         if name.text == "take" { "..n" } else { "n.." }
                     ),
-                    ("concat" | "extend", Ty::Array(_)) => format!(
-                        "{{let mut out=(*({})).clone();out.extend_from_slice(&({}));Rc::new(out)}}",
-                        self.expr(a)?,
-                        self.expr(&args[0])?
-                    ),
+                    ("concat" | "extend", Ty::Array(_)) => {
+                        self.grow(a, &args[0], "extend_from_slice(&x)")?
+                    }
                     _ => return None,
                 }
             }
@@ -612,6 +612,7 @@ impl Direct<'_> {
         })
     }
 
+<<<<<<< HEAD
     /// Methods of `Vector[T, N]` (ADR 0107), with the interpreter's order:
     /// sums start from the first element and run left to right.
     fn vector_method(&self, a: &Expr, name: &str, args: &[Expr], at: &str) -> Option<String> {
@@ -633,6 +634,41 @@ impl Direct<'_> {
             ),
             _ => return None,
         })
+    }
+
+    /// Whether `e` reads an array or string local at its last use, which
+    /// moves the value (ADR 0105).
+    fn moved(&self, e: &Expr) -> bool {
+        matches!(&e.kind, ExprKind::Var(n) if self.checked.globals.moves.contains(&n.span))
+            && matches!(
+                self.checked.type_at(e.span),
+                Some(Ty::Array(_) | Ty::String)
+            )
+    }
+
+    /// A receiver evaluated before its arguments. Its last use follows
+    /// arguments that cannot assign (ADR 0105), so it is shared, not moved.
+    fn receiver(&self, e: &Expr) -> Option<String> {
+        match &e.kind {
+            ExprKind::Var(n) if self.moved(e) => Some(format!("{}.clone()", local(&n.text))),
+            _ => self.expr(e),
+        }
+    }
+
+    /// `xs.push(x)` or `xs.concat(ys)`: the receiver's storage is reused
+    /// when it is uniquely owned, as after a move (ADR 0105). A moved
+    /// variable receiver is read after the argument, as in the interpreter.
+    fn grow(&self, receiver: &Expr, arg: &Expr, update: &str) -> Option<String> {
+        let (base, x) = (self.expr(receiver)?, self.expr(arg)?);
+        Some(
+            if crate::uniqueness::late_receiver(receiver, std::slice::from_ref(arg))
+                && self.moved(receiver)
+            {
+                format!("{{let x={x};let mut out={base};Rc::make_mut(&mut out).{update};out}}")
+            } else {
+                format!("{{let mut out={base};let x={x};Rc::make_mut(&mut out).{update};out}}")
+            },
+        )
     }
 
     // A range immediately mapped and collected has a single traversal.

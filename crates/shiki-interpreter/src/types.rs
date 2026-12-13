@@ -676,6 +676,9 @@ pub struct Globals<'a> {
     pub(crate) ghost_clauses: HashSet<Span>,
     /// Lemma calls in runtime bodies (ADR 0089).
     pub(crate) lemma_calls: HashSet<Span>,
+    /// Reads of a local that are its last use and move the value out of
+    /// the binding (ADR 0105).
+    pub(crate) moves: HashSet<Span>,
     pub records: HashMap<String, HashMap<String, Ty>>,
     pub csv_fields: HashMap<String, Vec<(&'a str, &'a str)>>,
     /// JSON wire form of each source record (ADR 0078).
@@ -1587,6 +1590,65 @@ impl Globals<'_> {
 }
 
 impl Globals<'_> {
+    /// Whether releasing a value of this type before the end of its scope
+    /// is unobservable (ADR 0105): plain data, without closures, iterators,
+    /// tasks or host resources, whose drop can run a cleanup, close a
+    /// handle or release a collector root. A binary heap may own a key
+    /// function, and a type parameter may stand for any of these.
+    pub(crate) fn plain_data(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
+        match ty {
+            // Inside a definition, a parameter is an argument checked below.
+            Ty::Param(_) => !seen.is_empty(),
+            Ty::Nat(_)
+            | Ty::Shape(..)
+            | Ty::Numeric(_)
+            | Ty::Unit
+            | Ty::Never
+            | Ty::Int
+            | Ty::Fixed(_)
+            | Ty::Narrow(_)
+            | Ty::F64
+            | Ty::Bool
+            | Ty::Char
+            | Ty::String => true,
+            Ty::Array(t) | Ty::Set(t) | Ty::Deque(t) | Ty::Option(t) => self.plain_data(t, seen),
+            Ty::Map(k, v) | Ty::Result(k, v) => {
+                self.plain_data(k, seen) && self.plain_data(v, seen)
+            }
+            Ty::Named(n, args) => {
+                if !args.iter().all(|t| self.plain_data(t, seen)) {
+                    return false;
+                }
+                if n == TUPLE || !seen.insert(n.clone()) {
+                    return true;
+                }
+                let ok = if let Some(fields) = self.records.get(n) {
+                    fields.values().all(|t| self.plain_data(t, seen))
+                } else if let Some(tags) = self.enums.get(n) {
+                    tags.iter().all(|tag| {
+                        self.variants[tag]
+                            .1
+                            .iter()
+                            .all(|t| self.plain_data(t, seen))
+                    })
+                } else {
+                    false
+                };
+                seen.remove(n);
+                ok
+            }
+            Ty::ConstParam(_)
+            | Ty::Projection(..)
+            | Ty::Resource(_)
+            | Ty::Shared(..)
+            | Ty::BinaryHeap(_)
+            | Ty::Iterator(_)
+            | Ty::Function(..)
+            | Ty::Var(_)
+            | Ty::Dyn(..) => false,
+        }
+    }
+
     pub fn equatable(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
         match ty {
             Ty::Projection(..) | Ty::Param(_) => !seen.is_empty(),

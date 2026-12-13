@@ -211,6 +211,8 @@ fn compare_execution_and_trap_spans() {
         "lemmas",
         "bulk-arrays",
         "closure-kernels",
+        "uniqueness",
+        "uniqueness-direct",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

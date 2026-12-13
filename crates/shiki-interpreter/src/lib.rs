@@ -36,6 +36,8 @@ pub use portable::poll_playground;
 pub mod prelude;
 pub use types::{PRELUDE_TYPES, PRELUDE_VALUES};
 mod types;
+mod uniqueness;
+pub use uniqueness::{CopyNote, CopyReason};
 
 pub use check::{Checked, Hole, check, diagnostics, inspect};
 pub use types::{Markers, Ty};

@@ -110,6 +110,13 @@ impl Checked<'_> {
         self.types.get(&span)
     }
 
+    /// Updates of collections and structs that copy their operand, with
+    /// the reason, in the functions of files accepted by `include`
+    /// (`shiki build --explain`, ADR 0105).
+    pub fn copy_report(&self, include: &dyn Fn(usize) -> bool) -> Vec<crate::CopyNote> {
+        crate::uniqueness::report(self, &self.definitions, include)
+    }
+
     /// Free variables captured at this closure, including values forwarded
     /// to nested closures. The iteration order is unspecified.
     pub fn closure_captures(&self, span: Span) -> impl Iterator<Item = &str> {
@@ -711,6 +718,15 @@ fn infer_program<'a>(
         }
         return Err(first);
     }
+    // Only plain data moves: releasing a resource, closure or iterator at
+    // its last use instead of at scope exit would be observable.
+    let mut moves = crate::uniqueness::moves(program, &definitions);
+    moves.retain(|span| {
+        types
+            .get(span)
+            .is_some_and(|ty| globals.plain_data(ty, &mut HashSet::new()))
+    });
+    globals.moves = moves;
     globals.cli_commands = cli_commands;
     globals.codecs = codecs;
     globals.enum_layouts = enum_layouts;

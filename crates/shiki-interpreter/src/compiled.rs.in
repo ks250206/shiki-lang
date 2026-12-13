@@ -84,7 +84,7 @@ fn enter(d: usize, s: Span) -> Fallible<()> {
     portable::check(s)
 }
 fn field(v: V, k: &str) -> V {
-    v.field(k)
+    v.into_field(k)
 }
 fn variant(v: &V, n: &str) -> bool {
     matches!(v,V::Variant(t,_,_) if t==n)

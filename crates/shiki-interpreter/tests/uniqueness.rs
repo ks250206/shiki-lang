@@ -1,0 +1,439 @@
+//! Uniqueness inference (ADR 0105): a local's last use moves its value, so
+//! updates of uniquely owned arrays, maps, sets, queues and structs reuse
+//! their storage. Values are never changed through another binding.
+use shiki_interpreter::{Policy, check};
+use shiki_syntax::parse;
+use std::time::Instant;
+
+fn run(src: &str) -> String {
+    let program = parse(src).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+/// `(line, update, reason)` of each update that copies its operand.
+fn copies(src: &str) -> Vec<(usize, String, &'static str)> {
+    let program = parse(src).unwrap();
+    let checked = check(&program).unwrap();
+    checked
+        .copy_report(&|_| true)
+        .into_iter()
+        .map(|note| {
+            let line = src[..note.span.start].matches('\n').count() + 1;
+            (line, note.update, note.reason.kind())
+        })
+        .collect()
+}
+
+#[test]
+fn shared_values_are_never_updated_in_place() {
+    // Aliases, tuples, records, postconditions, defer, shadowing, branches,
+    // labeled loops, closures, match guards, field and element updates,
+    // strings, maps, sets, deques, iterators and generators.
+    let src = r###"struct Box { items: Array[Int], meta: Map[String, Int] }
+
+fn keep_and_grow(xs: Array[Int]) -> (Array[Int], Array[Int]) {
+  let grown = xs.push(9)
+  (xs, grown)
+}
+
+fn checked_push(xs: Array[Int], x: Int) -> Array[Int]
+  ensures result.len() == xs.len() + 1
+{
+  xs.push(x)
+}
+
+fn deferred(xs: Array[Int]) -> Array[Int] effects { Console } {
+  defer { println(("defer sees", xs)) }
+  xs.push(1)
+}
+
+generator fn counter(limit: Int) -> Iterator[Int] {
+  let mut i = 0
+  while i < limit {
+    yield i
+    i += 1
+  }
+}
+
+fn main() effects { Console } {
+  // aliases through let, tuples, structs and arrays
+  let a = [1]
+  let pair = (a, 0)
+  let boxed = Box { items: a, meta: Map.new() }
+  let nested = [a, a]
+  let b = a.push(2)
+  println((a, pair, boxed.items, nested, b))
+
+  // a moved parameter result and the caller's copy
+  let (kept, grown) = keep_and_grow([5])
+  println((kept, grown))
+
+  // postconditions and defer read the old value
+  println(checked_push([1, 2], 3))
+  println(deferred([4]))
+
+  // shadowing: the inner binding moves, the outer stays
+  let s = [1]
+  let t = {
+    let s = s.push(2)
+    s.push(3)
+  }
+  println((s, t))
+
+  // branches: only one side moves
+  let c = [7]
+  let d = if t.len() > 2 { c.push(8) } else { c }
+  println(d)
+  let e = [1]
+  let f = if t.len() > 9 { e.push(2) } else { [0] }
+  println((e, f))
+
+  // loops with break and continue and labels
+  let base = [0]
+  let mut found = []
+  'outer: for i in 0..<4 {
+    for j in 0..<4 {
+      if j > i { continue 'outer }
+      if i == 3 { break 'outer }
+      found = found.push(base.push(i * 10 + j).len())
+    }
+  }
+  println((base, found))
+
+  // while loops mutate an outer variable and read an alias
+  let mut w = [1]
+  let w0 = w
+  let mut k = 0
+  while k < 3 {
+    w = w.push(k)
+    k += 1
+  }
+  println((w0, w))
+
+  // closures keep snapshots, also when called after updates
+  let mut grow = [1]
+  let g1 = grow
+  let snap = fn() { g1.len() }
+  grow = grow.push(2)
+  let g2 = grow
+  let snap2 = fn(x: Int) { g2.push(x) }
+  grow = grow.push(3)
+  println((snap(), snap2(9), snap2(8), grow, g1, g2))
+
+  // match payloads and guards
+  let opt = Some([1, 2])
+  let r = match opt {
+    Some(v) if v.len() > 5 => v.push(0),
+    Some(v) => v.push(3),
+    None => [],
+  }
+  println((opt, r))
+
+  // place updates with aliases
+  let mut bx = Box { items: [1], meta: Map.new() }
+  let bx0 = bx
+  bx.items = bx.items.push(2)
+  bx.meta = bx.meta.insert("k", 1)
+  let bx1 = bx
+  bx.items[0] = 100
+  bx.items = bx.items.concat([3])
+  println((bx0, bx1, bx))
+
+  // strings
+  let mut str = "a"
+  let str0 = str
+  str = str + str
+  str = str + "!"
+  println((str0, str))
+
+  // maps, sets and deques
+  let m = Map.new().insert("x", 1)
+  let m2 = m.insert("y", 2)
+  let m3 = m.remove("x")
+  println((m, m2, m3))
+  let st = Set.new().insert(1)
+  let st2 = st.insert(2)
+  println((st, st2))
+  let dq: Deque[Int] = Deque.new()
+  let dq2 = dq.push_back(1)
+  let dq3 = dq2.push_front(0)
+  println((dq, dq2, dq3))
+
+  // iterators and generators keep their own snapshot
+  let src = [1, 2, 3]
+  let it = src.iter().map(fn(x: Int) { x * 2 })
+  let src2 = src.push(4)
+  println((it.collect(), src2))
+  let mut total = 0
+  for x in counter(3) {
+    total += x
+  }
+  println(total)
+
+  // indexing and field reads at the last use
+  let rows = [[1, 2], [3]]
+  let first = rows[0]
+  println((first.push(9), rows))
+  let tuple = ([1], [2])
+  let left = tuple.0
+  println((left.push(5), tuple))
+}
+"###;
+    assert_eq!(
+        run(src),
+        r###"([1], ([1], 0), [1], [[1], [1]], [1, 2])
+([5], [5, 9])
+[1, 2, 3]
+(defer sees, [4])
+[4, 1]
+([1], [1, 2, 3])
+[7, 8]
+([1], [0])
+([0], [2, 2, 2, 2, 2, 2])
+([1], [1, 0, 1, 2])
+(1, [1, 2, 9], [1, 2, 8], [1, 2, 3], [1], [1, 2])
+(Some([1, 2]), [1, 2, 3])
+(Box { items: [1], meta: Map{} }, Box { items: [1, 2], meta: Map{k: 1} }, Box { items: [100, 2, 3], meta: Map{k: 1} })
+(a, aa!)
+(Map{x: 1}, Map{x: 1, y: 2}, Map{})
+(Set{1}, Set{1, 2})
+(Deque[], Deque[1], Deque[0, 1])
+([2, 4, 6], [1, 2, 3, 4])
+3
+([1, 2, 9], [[1, 2], [3]])
+([1, 5], ([1], [2]))
+"###
+    );
+}
+
+#[test]
+fn tasks_and_awaits_receive_snapshots() {
+    let src = r###"async fn extended(xs: Array[Int], x: Int, delay: Int) -> Array[Int] effects { Async, Clock } {
+  let _ = await Task.sleep(delay)
+  xs.push(x)
+}
+
+async fn main() effects { Async, Clock, Console } {
+  let base = [1]
+  let both = await Task.join(extended(base, 2, 20), extended(base, 3, 1))
+  println((base, both))
+  let mut acc = [0]
+  for i in 0..<3 {
+    acc = await extended(acc, i, 0)
+  }
+  let before = acc
+  let after = await extended(acc, 9, 0)
+  println((before, after))
+  let last = await extended(after, 10, 0)
+  println(last)
+}
+"###;
+    let program = parse(src).unwrap();
+    let mut out = vec![];
+    check(&program)
+        .unwrap()
+        .run_with(&mut out, &Policy::default())
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        r###"([1], [[1, 2], [1, 3]])
+([0, 0, 1, 2], [0, 0, 1, 2, 9])
+[0, 0, 1, 2, 9, 10]
+"###
+    );
+}
+
+#[test]
+fn uniquely_owned_updates_through_calls_and_fields_are_linear() {
+    // Each update copied a 100k-element map or array before ADR 0105:
+    // minutes instead of well under a second in a release build.
+    let start = Instant::now();
+    let out = run(r#"
+struct Acc { items: Array[Int], seen: Map[Int, Int], tags: Set[Int] }
+
+fn add(acc: Acc, v: Int) -> Acc {
+  let mut a = acc
+  a.items = a.items.push(v)
+  a.seen = a.seen.insert(v, v)
+  a.tags = a.tags.insert(v)
+  a
+}
+
+fn appended(xs: Array[Int], v: Int) -> Array[Int] {
+  xs.push(v)
+}
+
+fn main() effects { Console } {
+  let mut acc = Acc { items: [], seen: Map.new(), tags: Set.new() }
+  let mut xs = []
+  let mut grid = [[0], [0]]
+  let mut queue: Deque[Int] = Deque.new()
+  for i in 0..<100000 {
+    acc = add(acc, i)
+    xs = appended(xs, i)
+    grid[1] = grid[1].push(i)
+    let next = queue.push_back(i)
+    queue = next
+  }
+  println((acc.items.len(), acc.seen.len(), acc.tags.len(), xs.len(), grid[1].len(), queue.len()))
+}
+"#);
+    assert_eq!(out, "(100000, 100000, 100000, 100000, 100001, 100000)\n");
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+#[test]
+fn copy_report_names_each_reason() {
+    let src = r###"struct Bag { items: Array[Int] }
+
+fn used_later(xs: Array[Int]) -> Int {
+  let ys = xs.push(1)
+  xs.len() + ys.len()
+}
+
+fn next_iteration(xs: Array[Int]) -> Int {
+  let mut n = 0
+  for i in 0..<3 {
+    n += xs.push(i).len()
+  }
+  n
+}
+
+fn deferred(xs: Array[Int]) -> Array[Int] effects { Console } {
+  defer { println(xs.len()) }
+  xs.push(1)
+}
+
+fn postcondition(xs: Array[Int]) -> Array[Int]
+  ensures result.len() > xs.len()
+{
+  xs.push(1)
+}
+
+fn captured(xs: Array[Int]) -> Int {
+  let f = fn() { xs.len() }
+  xs.push(1).len() + f()
+}
+
+fn iterated(xs: Array[Int]) -> Array[Int] {
+  let mut ys = xs
+  for y in ys {
+    ys = ys.push(y)
+  }
+  ys
+}
+
+fn shared(xs: Array[Int]) -> Int {
+  let alias = xs
+  let ys = xs.push(1)
+  alias.len() + ys.len()
+}
+
+fn callee(xs: Array[Int]) -> Array[Int] {
+  xs.push(1)
+}
+
+fn forwarder(xs: Array[Int]) -> Array[Int] {
+  callee(xs)
+}
+
+fn field(b: Bag) -> Bag {
+  let mut c = b
+  c.items = c.items.push(1)
+  c
+}
+
+fn closures(fs: Array[fn() -> Int]) -> Int {
+  let gs = fs.push(fn() { 1 })
+  gs.len()
+}
+
+fn unique(xs: Array[Int]) -> Array[Int] {
+  let mut ys = xs.push(1)
+  ys = ys.push(2)
+  let mut b = Bag { items: ys }
+  b.items = b.items.push(3)
+  b.items
+}
+
+fn main() effects { Console } {
+  let xs = [1]
+  println(used_later(xs) + next_iteration(xs) + captured(xs) + shared(xs))
+  println((deferred(xs), postcondition(xs), iterated(xs)))
+  println(forwarder(xs))
+  let b = Bag { items: xs }
+  println((field(b), b))
+  println(closures([]))
+  println(unique([0]))
+}
+"###;
+    assert_eq!(
+        copies(src),
+        [
+            (4, "xs.push(..)".into(), "used-later"),
+            (11, "xs.push(..)".into(), "next-iteration"),
+            (18, "xs.push(..)".into(), "defer"),
+            (24, "xs.push(..)".into(), "postcondition"),
+            (29, "xs.push(..)".into(), "shared"),
+            (35, "ys.push(..)".into(), "iterated"),
+            (42, "xs.push(..)".into(), "shared"),
+            (47, "xs.push(..)".into(), "argument"),
+            (56, "c.items = ..".into(), "argument"),
+            (61, "fs.push(..)".into(), "resource"),
+        ]
+    );
+    assert_eq!(
+        run(src),
+        "15\n1\n([1, 1], [1, 1], [1, 1])\n[1, 1]\n(Bag { items: [1, 1] }, Bag { items: [1] })\n1\n[0, 1, 2, 3]\n"
+    );
+}
+
+#[test]
+fn copy_report_describes_the_holder() {
+    let src = "fn f(xs: Array[Int]) -> Int {\n  let alias = xs\n  let ys = xs.push(1)\n  alias.len() + ys.len()\n}\nfn main() { let _ = f([1]) }\n";
+    let program = parse(src).unwrap();
+    let checked = check(&program).unwrap();
+    let notes = checked.copy_report(&|_| true);
+    assert_eq!(notes.len(), 1);
+    let line = |s: shiki_syntax::Span| src[..s.start].matches('\n').count() + 1;
+    assert_eq!(
+        notes[0].reason.describe(&notes[0].variable, &line),
+        "'xs' shares its value with 'alias' (line 2), which is used again at line 4"
+    );
+    assert_eq!(line(notes[0].reason.related()), 4);
+}
+
+#[test]
+fn last_uses_of_unique_values_are_not_reported() {
+    let src = r#"
+struct Bag { items: Array[Int], index: Map[String, Int] }
+
+fn grown(xs: Array[Int], n: Int) -> Array[Int] {
+  let mut out = xs
+  for i in 0..<n {
+    out = out.push(i)
+  }
+  out
+}
+
+fn tagged(bag: Bag, key: String) -> Bag {
+  let mut next = bag
+  next.items = next.items.push(next.items.len())
+  next.index = next.index.insert(key, next.items.len())
+  next
+}
+
+fn main() effects { Console } {
+  let bag = tagged(Bag { items: grown([], 3), index: Map.new() }, "a")
+  let more = tagged(bag, "b")
+  println(more)
+}
+"#;
+    assert_eq!(copies(src), []);
+    assert_eq!(
+        run(src),
+        "Bag { index: Map{a: 4, b: 5}, items: [0, 1, 2, 3, 4] }\n"
+    );
+}

@@ -384,6 +384,11 @@ impl Lower<'_> {
             format!("({l}).binary({op:?},{r},{s:?})?")
         }
     }
+    /// Whether `e` is a local variable read whose value moves (ADR 0105).
+    fn moved(&self, e: &Expr) -> bool {
+        matches!(&e.kind, ExprKind::Var(n)
+            if self.locals.contains(&n.text) && self.checked.globals.moves.contains(&n.span))
+    }
     fn bind(&mut self, n: &Name) -> String {
         if n.text != "_" {
             self.locals.insert(n.text.clone());
@@ -395,7 +400,7 @@ impl Lower<'_> {
         if params.len() != 0 {
             writeln!(s, "let mut _args=args.into_iter();").unwrap();
             for n in params {
-                writeln!(s, "let {}=_args.next().unwrap();", self.bind(n)).unwrap();
+                writeln!(s, "let mut {}=_args.next().unwrap();", self.bind(n)).unwrap();
             }
         }
         s
@@ -414,7 +419,7 @@ impl Lower<'_> {
         self.locals.clear();
         writeln!(out, "async fn gen{i}(args:Arc<Captures>,d:usize,sink:Emitter,s:Span)->Fallible<V>{{enter(d,s)?;").unwrap();
         for (n, _) in &f.params {
-            writeln!(out, "let {}=args[{:?}].clone();", self.bind(n), n.text).unwrap();
+            writeln!(out, "let mut {}=args[{:?}].clone();", self.bind(n), n.text).unwrap();
         }
         let body = self.expr(&f.body);
         writeln!(out, "finish({})}}", self.region(&body)).unwrap();
@@ -566,7 +571,7 @@ impl Lower<'_> {
         match &p.kind {
             PatKind::Wild => "true".into(),
             PatKind::Bind(n) => {
-                writeln!(bindings, "let {}=(*{v}).clone();", self.bind(n)).unwrap();
+                writeln!(bindings, "let mut {}=(*{v}).clone();", self.bind(n)).unwrap();
                 "true".into()
             }
             PatKind::Lit(l) => format!("*{v}=={}", lit(l)),
@@ -583,6 +588,8 @@ impl Lower<'_> {
             PatKind::Or(alternatives) => {
                 let names: Vec<String> = p.bindings().iter().map(|n| self.bind(n)).collect();
                 let tuple = format!("({},)", names.join(","));
+                let targets: Vec<String> = names.iter().map(|n| format!("mut {n}")).collect();
+                let targets = format!("({},)", targets.join(","));
                 let mut checks = vec![];
                 let mut select = String::new();
                 for alt in alternatives {
@@ -592,7 +599,7 @@ impl Lower<'_> {
                     checks.push(format!("({cond})"));
                 }
                 if !names.is_empty() {
-                    writeln!(bindings, "let {tuple}={select}{{unreachable!()}};").unwrap();
+                    writeln!(bindings, "let {targets}={select}{{unreachable!()}};").unwrap();
                 }
                 checks.join("||")
             }
@@ -604,7 +611,7 @@ impl Lower<'_> {
                 let rhs = self.expr(value);
                 let mut bindings = String::new();
                 self.pattern(p, "&unpacked", &mut bindings);
-                format!("let unpacked={rhs};{bindings}")
+                format!("let unpacked={rhs};{bindings}drop(unpacked);")
             }
             Statement::Let { name, value, .. } => {
                 let rhs = self.expr(value);
@@ -683,6 +690,31 @@ impl Lower<'_> {
                     }
                 }
             }
+            // `x.f[i] = x.f[i].push(v)`: the same order and fallback as
+            // `Vm::mutate_place` (ADR 0105).
+            Statement::Assign(n, path, op, rhs)
+                if op == "="
+                    && !path.is_empty()
+                    && let Some((method, args)) = crate::eval::place_mutate(n, path, rhs) =>
+            {
+                let id = local(&n.text);
+                let mut body = self.steps(&id, path);
+                let values = args
+                    .iter()
+                    .map(|a| self.expr(a))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let general = self.expr(rhs);
+                let span = rhs.span;
+                write!(
+                    body,
+                    "if {id}.part(&steps).is_some_and(|p|p.updates_in_place({method:?},{})){{let args=vec![{values}];{id}.modify_place(&steps,{span:?},|part:&mut V|part.update_in_place(&mut Engine(d),{method:?},args,{span:?}))?;}}else{{let rhs={general};{id}.assign_place(&steps,rhs,{:?})?;}}}}",
+                    args.len(),
+                    n.span
+                )
+                .unwrap();
+                body
+            }
             Statement::Assign(n, path, op, rhs) if let Some(index) = Place::element(path) => {
                 let id = local(&n.text);
                 let mut body = String::from("{");
@@ -726,22 +758,7 @@ impl Lower<'_> {
             // is evaluated, then the old value, the RHS and the write.
             Statement::Assign(n, path, op, rhs) => {
                 let id = local(&n.text);
-                let mut body = String::from("{let mut steps=Vec::new();");
-                for place in path {
-                    match place {
-                        Place::Field(field) => {
-                            write!(body, "steps.push(value::Step::Field({:?}));", field.text)
-                                .unwrap();
-                        }
-                        Place::Index(i) => write!(
-                            body,
-                            "steps.push(value::Step::from_index({},{:?}));{id}.check_place(&steps)?;",
-                            self.expr(i),
-                            i.span
-                        )
-                        .unwrap(),
-                    }
-                }
+                let mut body = self.steps(&id, path);
                 if op != "=" {
                     write!(body, "let old={id}.read_place(&steps)?;").unwrap();
                 }
@@ -754,6 +771,26 @@ impl Lower<'_> {
                 body
             }
         }
+    }
+    /// Open a block that evaluates the projections of an assignment target
+    /// into `steps`, checking each index as soon as it is evaluated.
+    fn steps(&mut self, id: &str, path: &[Place]) -> String {
+        let mut body = String::from("{let mut steps=Vec::new();");
+        for place in path {
+            match place {
+                Place::Field(field) => {
+                    write!(body, "steps.push(value::Step::Field({:?}));", field.text).unwrap();
+                }
+                Place::Index(i) => write!(
+                    body,
+                    "steps.push(value::Step::from_index({},{:?}));{id}.check_place(&steps)?;",
+                    self.expr(i),
+                    i.span
+                )
+                .unwrap(),
+            }
+        }
+        body
     }
     fn checkpoint(&self, span: Span) -> String {
         if self.mode == Mode::Task {
@@ -783,6 +820,13 @@ impl Lower<'_> {
             Lit(l) => lit(&self.checked.globals.literal(l, s)),
             // Ghost: only the verifier reads a quantifier (ADR 0073).
             Quantifier(..) => lit(&Literal::Bool(true)),
+            // The last use of a local moves its value (ADR 0105).
+            Var(n)
+                if self.locals.contains(&n.text)
+                    && self.checked.globals.moves.contains(&n.span) =>
+            {
+                format!("std::mem::replace(&mut {},UNIT)", local(&n.text))
+            }
             Var(n) if self.locals.contains(&n.text) => format!("{}.clone()", local(&n.text)),
             Var(n) => match n.text.as_str() {
                 "F64.PI" => lit(&Literal::Float(std::f64::consts::PI)),
@@ -902,7 +946,7 @@ impl Lower<'_> {
                     self.locals.insert(n.clone());
                     let id = local(n);
                     write!(captures, "({n:?}.into(),{id}.clone()),").unwrap();
-                    write!(reads, "let {id}=cap[{n:?}].clone();").unwrap();
+                    write!(reads, "let mut {id}=cap[{n:?}].clone();").unwrap();
                 }
                 let params = self.params(c.params.iter().map(|(n, _)| n));
                 let mode = std::mem::replace(&mut self.mode, Mode::Sync);
@@ -914,12 +958,36 @@ impl Lower<'_> {
                 )
             }
             Array(items) => format!("V::array({},{s:?})?", self.args(items)),
+            // A moved variable base is read after its index, as in the
+            // interpreter's fast path (ADR 0105).
+            Index(a, i) if crate::uniqueness::late_base(a, i) && self.moved(a) => {
+                let index = self.expr(i);
+                format!(
+                    "{{let idx={index};({}).into_index(&idx,{:?})?}}",
+                    self.expr(a),
+                    i.span
+                )
+            }
             Index(a, i) => format!(
-                "({}).index(&({}),{:?})?",
+                "({}).into_index(&({}),{:?})?",
                 self.expr(a),
                 self.expr(i),
                 i.span
             ),
+            // A moved variable receiver is read after the arguments, as in
+            // the interpreter (ADR 0105).
+            Method(v, n, a)
+                if crate::uniqueness::late_receiver(v, a)
+                    && self.moved(v)
+                    && !self.checked.globals.identities.contains_key(&n.span) =>
+            {
+                let args = self.args(a);
+                format!(
+                    "{{let args={args};method({},{:?},args,d,{s:?})?}}",
+                    self.expr(v),
+                    n.text
+                )
+            }
             Method(v, n, a) => format!(
                 "method({},{:?},{},d,{s:?})?",
                 self.expr(v),
@@ -1056,6 +1124,7 @@ impl Lower<'_> {
                 let saved = self.locals.clone();
                 let mut bind = String::new();
                 self.pattern(p, "&item", &mut bind);
+                bind.push_str("drop(item);");
                 for e in &spec.invariants {
                     self.contract(&mut bind, e, "invariant");
                 }
@@ -1089,9 +1158,11 @@ impl Lower<'_> {
                         .guard
                         .as_ref()
                         .map_or_else(|| "true".into(), |g| format!("({}).truth()", self.expr(g)));
+                    // The bindings own their payloads: release the scrutinee
+                    // so the arm can update them in place (ADR 0105).
                     write!(
                         body,
-                        "if {check}{{{bind}if {guard}{{break 'choice {};}}}}",
+                        "if {check}{{{bind}if {guard}{{drop(item);break 'choice {};}}}}",
                         self.expr(&arm.body)
                     )
                     .unwrap();

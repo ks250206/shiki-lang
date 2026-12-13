@@ -880,7 +880,43 @@ fn explain_native(
             }
         }
     }
+    explain_copies(checked, sources, json);
     Ok(())
+}
+
+/// One SHK-B005 note per update that copies its operand instead of writing
+/// it in place, with the reason (ADR 0105). Bundled standard modules are
+/// not reported.
+fn explain_copies(
+    checked: &shiki_interpreter::Checked<'_>,
+    sources: &[(String, String)],
+    json: bool,
+) {
+    let code = "SHK-B005";
+    let own = |file: usize| file == 0 || Path::new(&sources[file].0).is_file();
+    for note in checked.copy_report(&own) {
+        let (path, source) = &sources[note.span.file];
+        let line = |s: Span| line_column(&sources[s.file].1, s.start).0;
+        let message = format!(
+            "{} copies '{}' instead of updating it in place: {}",
+            note.update,
+            note.variable,
+            note.reason.describe(&note.variable, &line)
+        );
+        if json {
+            let related = note.reason.related();
+            eprintln!(
+                "{}",
+                json!({"schemaVersion":DIAGNOSTIC_SCHEMA,"code":code,"severity":"note","message":message,
+                    "span":{"file":path,"startByte":note.span.start,"endByte":note.span.end},"suggestedFixes":[],
+                    "copy":{"variable":note.variable,"update":note.update,"reason":note.reason.kind(),
+                        "related":{"file":&sources[related.file].0,"startByte":related.start,"endByte":related.end,"line":line(related)}}})
+            );
+        } else {
+            let (line, column) = line_column(source, note.span.start);
+            eprintln!("{path}:{line}:{column}: note[{code}]: {message}");
+        }
+    }
 }
 
 fn usage() -> ExitCode {

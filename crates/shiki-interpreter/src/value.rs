@@ -752,6 +752,16 @@ impl Value {
         }
     }
 
+    /// Consuming index read for `a[i]` and `m[e]`, moving the element out
+    /// when an array is uniquely owned (ADR 0105).
+    pub fn into_index(self, key: &Value, span: Span) -> Fallible<Value> {
+        match self {
+            Self::Array(..) => self.into_item(key.integer(), span),
+            Self::EnumMap(m, _) => Ok(m.get_value(key)),
+            _ => unreachable!("checked indexable"),
+        }
+    }
+
     /// Bounds check before RHS evaluation for `a[i] = v` or `m[e] = v`.
     pub fn check_index(&self, key: &Value, span: Span) -> Fallible<()> {
         match self {
@@ -926,6 +936,97 @@ impl Value {
         Ok(())
     }
 
+    /// `x.f[i] = x.f[i].push(v)` (ADR 0105): run `update` on the part of
+    /// this value at `path` where it is stored. Like [`Self::assign_place`],
+    /// each container on the way is copied only if it is shared, so the part
+    /// itself is uniquely owned exactly when the variable is. The update
+    /// must leave the part unchanged when it fails.
+    pub fn modify_place<E: From<Diagnostic>, F: FnOnce(&mut Value) -> Result<(), E>>(
+        &mut self,
+        path: &[Step<'_>],
+        span: Span,
+        update: F,
+    ) -> Result<(), E> {
+        let Some((first, rest)) = path.split_first() else {
+            return update(self);
+        };
+        match (first, self) {
+            (Step::Field(name), Self::Record(_, fields, depth)) => {
+                let fields = Arc::make_mut(fields);
+                let slot = fields.get_mut(*name).expect("checked field");
+                slot.modify_place(rest, span, update)?;
+                *depth = Self::depth(fields.values(), span)?;
+            }
+            (Step::Index(i, at), Self::Array(crate::array::Buffer::Values(xs), depth)) => {
+                let j = crate::array::offset(*i, xs.len(), *at)?;
+                let xs = Arc::make_mut(xs);
+                let before = xs[j].shallow_depth();
+                xs[j].modify_place(rest, span, update)?;
+                let after = xs[j].shallow_depth();
+                if after >= *depth {
+                    *depth = Self::depth(std::iter::once(&xs[j]), span)?;
+                } else if before + 1 == *depth {
+                    *depth = Self::depth(xs.iter(), span)?;
+                }
+            }
+            _ => unreachable!("checked place"),
+        }
+        Ok(())
+    }
+
+    /// The part of this value at `path`, if every step reaches a record
+    /// field or a boxed array element.
+    pub fn part(&self, path: &[Step<'_>]) -> Option<&Value> {
+        let mut current = self;
+        for step in path {
+            current = match (step, current) {
+                (Step::Field(name), Self::Record(_, fields, _)) => fields.get(*name)?,
+                (Step::Index(i, span), Self::Array(crate::array::Buffer::Values(xs), _)) => {
+                    &xs[crate::array::offset(*i, xs.len(), *span).ok()?]
+                }
+                _ => return None,
+            };
+        }
+        Some(current)
+    }
+
+    /// Whether [`Self::update_in_place`] implements `op` with `args`
+    /// arguments on this value.
+    pub fn updates_in_place(&self, op: &str, args: usize) -> bool {
+        matches!(
+            (self, op, args),
+            (Self::Array(..), "push" | "concat" | "extend", 1)
+                | (Self::Map(..), "insert", 2)
+                | (Self::Map(..), "remove", 1)
+                | (Self::Set(_), "insert" | "remove", 1)
+                | (Self::Queue(..), "push" | "push_front" | "push_back", 1)
+        )
+    }
+
+    /// The consuming builtin `op` on this value's own storage, copied only
+    /// if shared (ADR 0105). The value is unchanged when the update fails.
+    pub fn update_in_place<M: crate::operations::Operations>(
+        &mut self,
+        vm: &mut M,
+        op: &str,
+        mut args: Vec<Value>,
+        span: Span,
+    ) -> Result<(), M::Error> {
+        let arg = args.pop().unwrap();
+        match (&*self, op) {
+            (Self::Array(..), _) => self.grow_in_place(op, arg, span)?,
+            (Self::Map(..), "insert") => {
+                let key = args.pop().unwrap();
+                self.map_insert_in_place(key, arg, span)?;
+            }
+            (Self::Map(..), _) => self.map_remove_in_place(arg, span)?,
+            (Self::Set(_), _) => self.set_mutate_in_place(op, arg),
+            (Self::Queue(..), _) => self.queue_push_in_place(vm, op, arg, span)?,
+            _ => unreachable!("checked update"),
+        }
+        Ok(())
+    }
+
     /// `S { f: v, ..base }` on the evaluated base. A uniquely owned base is
     /// updated in place; a shared one is copied once.
     pub fn update_record(self, fields: Vec<(String, Value)>, span: Span) -> Fallible<Value> {
@@ -964,6 +1065,41 @@ impl Value {
             }
             _ => unreachable!("checked field"),
         }
+    }
+
+    /// `p.f` at the last use of `p` (ADR 0105): a uniquely owned record or
+    /// tuple gives up the field instead of sharing it with a value that is
+    /// about to be dropped.
+    pub fn into_field(self, key: &str) -> Self {
+        match self {
+            Self::Record(_, mut map, _) => match Arc::get_mut(&mut map) {
+                Some(fields) => fields.remove(key).expect("checked field"),
+                None => map[key].clone(),
+            },
+            Self::Variant(tag, mut fields, _) if tag == shiki_syntax::TUPLE => {
+                let i = key.parse::<usize>().unwrap();
+                match Arc::get_mut(&mut fields) {
+                    Some(items) => std::mem::replace(&mut items[i], Self::Lit(Literal::Unit)),
+                    None => fields[i].clone(),
+                }
+            }
+            other => other.field(key),
+        }
+    }
+
+    /// `xs[i]` at the last use of `xs`; see [`Self::into_field`].
+    pub fn into_item(self, i: i64, span: Span) -> Fallible<Value> {
+        let Self::Array(xs, _) = self else {
+            unreachable!("checked array")
+        };
+        let j = crate::array::offset(i, xs.len(), span)?;
+        Ok(match xs {
+            crate::array::Buffer::Values(mut values) => match Arc::get_mut(&mut values) {
+                Some(items) => std::mem::replace(&mut items[j], Self::Lit(Literal::Unit)),
+                None => values[j].clone(),
+            },
+            packed => packed.item(j),
+        })
     }
 
     pub fn float(&self) -> Option<f64> {

@@ -758,6 +758,112 @@ fn native_map_and_set_self_updates_lower_in_place() {
     }
 }
 
+/// ADR 0105: native code moves a local at its last use, so a uniquely
+/// owned value is updated in place; shared and resource-holding values are
+/// still cloned. (`xs` is `v7873`, `ys` is `v7973` and `fs` is `v6673`.)
+#[test]
+fn native_lowering_moves_last_uses_of_plain_data() {
+    let lower = |input: &str| {
+        let program = shiki_syntax::parse(input).unwrap();
+        shiki_interpreter::check(&program)
+            .unwrap()
+            .lower_native()
+            .unwrap()
+    };
+    let (full, _) = lower(
+        r#"struct Bag { items: Array[Int] }
+        fn grown(xs: Array[Int]) -> Array[Int] { xs.push(1) }
+        fn main() effects { Console } {
+          let xs = [1]
+          let ys = xs.push(2)
+          println(xs)
+          let mut b = Bag { items: grown(ys) }
+          b.items = b.items.push(3)
+          println(b)
+        }"#,
+    );
+    assert!(full.contains("std::mem::replace(&mut v7873,UNIT)"));
+    assert!(full.contains("method(v7873.clone(),\"push\""));
+    assert!(full.contains("std::mem::replace(&mut v7973,UNIT)"));
+    assert!(full.contains(".modify_place(&steps,"));
+    let (direct, _) = lower(
+        r#"fn grown(xs: Array[Int]) -> Array[Int] { xs.push(xs.len()) }
+        fn main() effects { Console } {
+          let xs = [1]
+          let ys = grown(xs)
+          println(ys.len())
+        }"#,
+    );
+    assert!(!direct.contains("mod science"));
+    assert!(direct.contains("mut v7873:"));
+    assert!(
+        direct.contains("let mut out=std::mem::take(&mut v7873);Rc::make_mut(&mut out).push(x)")
+    );
+    let (closures, _) = lower(
+        r#"fn main() effects { Console } {
+          let f = fn() { 1 }
+          let fs = [f]
+          let gs = fs.push(f)
+          println(gs.len())
+        }"#,
+    );
+    assert!(!closures.contains("&mut v6673"));
+}
+
+/// `shiki build --explain` reports each update that copies, with the reason,
+/// as text and as JSON Lines, after the unchanged SHK-B004 note.
+#[test]
+#[ignore = "requires rustc (run in CI)"]
+fn explain_reports_copies_with_reasons() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("copies.shiki");
+    let exe = dir.path().join("copies.exe");
+    fs::write(
+        &file,
+        "fn main() effects { Console } {\n  let xs = [1]\n  let ys = xs.push(2)\n  println((xs, ys))\n}\n",
+    )
+    .unwrap();
+    let (file, exe) = (file.to_str().unwrap(), exe.to_str().unwrap());
+    let out = cli(&["build", file, "--target", "native", "--explain", "-o", exe]);
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert!(lines[0].contains("note[SHK-B004]"), "{stderr}");
+    assert_eq!(
+        lines[1],
+        format!(
+            "{file}:3:12: note[SHK-B005]: xs.push(..) copies 'xs' instead of updating it in place: 'xs' is used again at line 4"
+        )
+    );
+    let out = cli(&[
+        "build",
+        file,
+        "--target",
+        "native",
+        "--explain",
+        "--format",
+        "json",
+        "-o",
+        exe,
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let notes: Vec<serde_json::Value> = String::from_utf8(out.stderr)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(notes[0]["code"], "SHK-B004");
+    let copy = &notes[1];
+    assert_eq!(copy["code"], "SHK-B005");
+    assert_eq!(copy["severity"], "note");
+    assert_eq!(copy["span"]["startByte"], 58);
+    assert_eq!(copy["copy"]["variable"], "xs");
+    assert_eq!(copy["copy"]["update"], "xs.push(..)");
+    assert_eq!(copy["copy"]["reason"], "used-later");
+    assert_eq!(copy["copy"]["related"]["line"], 4);
+    assert_eq!(notes.len(), 2);
+}
+
 #[test]
 #[ignore = "requires rustc (run in CI)"]
 fn native_map_and_set_self_updates_match_the_interpreter() {

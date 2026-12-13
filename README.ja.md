@@ -88,6 +88,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [式](crates/shiki-interpreter/tests/semantics.rs) | `supported` | ブロック、if let、while let、for、値を返す loop、代入、return、パイプ、再帰、Option・Result の合成 | 評価順・早期終了・トラップを検査 |
 | [データ型](crates/shiki-interpreter/tests/semantics.rs) | `supported` | 構造体とそのフィールド代入・更新構文・列挙型・ガードと入れ子のmatch・Option・Result・? | 入れ子の照合と非網羅パターンの拒否、フィールド代入が別名に波及しないことを検査 |
 | [実行時処理](crates/shiki-interpreter/src/graph.rs) | `supported` | 不変値の共有・算術検査・明示的な副作用・一時グラフ内の循環参照 | 弱参照で節点と値の解放を確認し65,536節点の環を検査 |
+| [値の更新](crates/shiki-interpreter/tests/uniqueness.rs) | `supported` | 最後の使用の推論による移動で、一意な配列・Map・Set・キュー・構造体を全ターゲットで上書き更新し、build --explain がコピーと理由を報告 | 別名・クロージャー・ループ・タスクの引数の値を保ち、呼び出しとフィールドを通した10万回の更新を線形時間で行い、各コピーの理由を検査 |
 | [型状態](crates/shiki-interpreter/tests/affine.rs) | `supported` | 公称型・アフィンな総称構造体と列挙型・分岐をまたぐ移動検査 | 入れ子のコンテナで二重の移動を拒否 |
 | [契約](crates/shiki-interpreter/tests/generics.rs) | `supported` | 表明・事前事後条件・ループ不変条件・停止尺度・篩型・総称構造体の不変条件 | 型引数を反映した構築と不変条件の迂回拒否を検査 |
 | [ヒープ割り当てのない関数](crates/shiki-interpreter/tests/no_alloc.rs) | `supported` | 関数・メソッド・トレイトのメソッドの @no_alloc。推論した呼び出し先・型の制約・トレイトオブジェクトを通して推移的に検査し、全コマンドで位置と理由を示す | 割り当てのない計算核を実行し、文字列・配列・クロージャ・列挙型の値・動的ディスパッチ・割り当てる呼び出し先を位置付きで拒否 |

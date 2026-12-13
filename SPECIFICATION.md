@@ -326,7 +326,7 @@ GC を標準採用する。所有権・ライフタイム注釈を通常のプ�
 | Tensor/Buffer | GC 管理ハンドル＋連続メモリ。CPU/GPU の大領域は専用 allocator |
 | Resource[T] | file/socket/device 等の明示的クローズ、GC finalizer に依存しない |
 
-実装は COW、構造共有、escape analysis、stack allocation、unboxing、unique reference の in-place update を自由に採用できる。ただし値の同一性・更新規則を変えない。ネイティブ GC の候補は世代別・並行 tracing GC、初期版は単純な実装または Rust の管理されたヒープを許容する。循環参照の解放、root 管理、write barrier、safepoint、FFI handle/pinning、外部メモリの会計を実装する。WasmGC ではホスト GC の利用を検討し、linear memory の buffer と managed object を区別する。linear-memory-only ターゲットには独自管理が必要。GC pause のリアルタイム上限は初期版の保証外。
+実装は COW、構造共有、escape analysis、stack allocation、unboxing、unique reference の in-place update を自由に採用できる。ただし値の同一性・更新規則を変えない。処理系は局所変数を最後に読む箇所で値を移動し、ほかに持ち主のない配列・Map・Set・キュー・構造体を上書き更新する（`push`、`insert`、フィールドや要素への代入、更新構文）。最後の使用は関数ごとの生存解析で推論し、分岐、ループの次の反復、クロージャーの捕捉、`defer`、事後条件、関数やタスクへの引数を考慮する。コピーの要否は実行時の参照の数で決まるので、推論は性能だけに影響する。解放が観測できる値（クロージャー、イテレーター、リソース、型引数）は移動せず、有効範囲の終わりまで保持する。一意性の注釈はユーザーのコードにも標準ライブラリにも設けない。`shiki build --target native --explain` は更新がコピーになる箇所と理由を `SHK-B005` で示す（[ADR 0105](specification/0105-uniqueness-inference.md)）。ネイティブ GC の候補は世代別・並行 tracing GC、初期版は単純な実装または Rust の管理されたヒープを許容する。循環参照の解放、root 管理、write barrier、safepoint、FFI handle/pinning、外部メモリの会計を実装する。WasmGC ではホスト GC の利用を検討し、linear memory の buffer と managed object を区別する。linear-memory-only ターゲットには独自管理が必要。GC pause のリアルタイム上限は初期版の保証外。
 
 決定論的リソース管理には `using`/ `defer`（0048）またはスコープ付き API を用いる。解放は正常終了・エラー伝播・キャンセルで実行する。二重 close/use-after-close を防ぐため、リソースに限定してアフィン型（消費は高々一度）を使う。GC と型によるリソース管理は共存する。
 

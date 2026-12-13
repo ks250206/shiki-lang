@@ -174,6 +174,9 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-B004" => {
             "The noted construct keeps native code on the full runtime. Scalars, flat arrays, tuples, ranges and simple formats stay on the direct path."
         }
+        "SHK-B005" => {
+            "The noted update copies a collection or struct because another binding, closure, loop iteration or caller still uses the old value. Values are never changed through an alias; drop the other use to update in place."
+        }
         "SHK-B003" => "Check the compatibility baseline and reported differences.",
         "SHK-W001" => "Remove unused parameters or prefix intentionally unused names with _.",
         "SHK-W002" => "Run shiki fmt or shiki lint --fix and review the formatting.",
