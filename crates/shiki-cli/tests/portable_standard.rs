@@ -499,6 +499,7 @@ fn main() effects { Console } { println(run()) }
 }
 
 #[test]
+<<<<<<< HEAD
 #[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn portable_random_streams_agree_bit_for_bit() {
     // Issue #119: one SplitMix64 kernel and one fdlibm log/exp/cos on every
@@ -660,4 +661,64 @@ fn main() effects { Console } { println(run()) }
         first.unwrap(),
         b"Ok(56,68,80,92,106, 0000a626,662666a6,266666a6,666666a6,333333bf, 500)\n".to_vec()
     );
+}
+
+#[test]
+#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
+fn portable_ode_trajectories_events_and_symplectic_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.numeric as num
+import std.plot as plot
+
+fn run() -> Result[String, String] {
+  let drag = fn(t: F64, s: Array[F64]) {
+    let speed = (s[2] * s[2] + s[3] * s[3]).sqrt()
+    [s[2], s[3], -0.02 * speed * s[2], -9.81 - 0.02 * speed * s[3]]
+  }
+  let ground = num.OdeEventSpec { eval: fn(t: F64, s: Array[F64]) { s[1] }, direction: num.Falling, terminal: true }
+  let apex = num.OdeEventSpec { eval: fn(t: F64, s: Array[F64]) { s[3] }, direction: num.Any, terminal: false }
+  let opts = num.OdeOptions { atol: 1.0e-12, rtol: 1.0e-12 }
+  let v = 30.0 / 2.0.sqrt()
+  let sol = num.rk45_solve(drag, 0.0, 100.0, [0.0, 0.0, v, v], [ground, apex], opts)?
+  let times = (0..<9).map(fn(i: Int) { 0.5 * i.to_f64() }).collect()
+  let path = num.rk45_path(drag, times, [0.0, 0.0, v, v], [ground], opts)?
+  let (t, x) = path.series(0)?
+  let svg = plot.svg("flight", [plot.auto_panel("t", "x", [plot.line("x", ("s", t), ("m", x))], false, false)?])?
+  let orbit = num.leapfrog(fn(t: F64, q: Array[F64]) { [-q[0].sin()] }, 0.0, 100.0, [2.0], [0.0], 1000, 500)?
+  let kick = num.verlet(fn(t: F64, q: Array[F64]) { [-q[0].sin()] }, 0.0, 100.0, [2.0], [0.0], 1000, 1000)?
+  Ok(format("{} {:.9f} {:.9f} {:.6f} {} {} {} {:.9f} {:.9f}",
+    sol.terminated, sol.events[0].t, sol.events[1].t, sol.events[1].y[0],
+    path.t.len(), path.terminated, svg.starts_with("<svg"),
+    orbit.q[2][0], kick.v[1][0]))
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    let mut first: Option<Vec<u8>> = None;
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.starts_with("Ok(true 1.538497533 3.365159786 41.553487 8 true true "),
+            "{target}: {text}"
+        );
+        match &first {
+            Some(expected) => assert_eq!(&output.stdout, expected, "{target}"),
+            None => first = Some(output.stdout),
+        }
+    }
 }

@@ -902,3 +902,569 @@ pub fn stiff_with(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial:
 pub fn stiff_path_with(f: fn(F64, Array[F64]) -> Array[F64], times: Array[F64], initial: Array[F64], opts: OdeOptions) -> Result[Array[Array[F64]], String] {
   stiff_path(f, times, initial, opts.atol, opts.rtol)
 }
+
+// Trajectories, dense output and event detection for the Dormand–Prince
+// pair. Unlike `rk45`, these solvers choose the first step from the scale of
+// the problem and adapt it continuously (0.2 to 10 times per step), so an
+// event inside a long interval is not skipped by a single large step.
+
+// Which sign changes of an event function count as events. `Rising` is a
+// change from negative to zero or positive, `Falling` the reverse.
+pub enum EventDirection { Any, Rising, Falling }
+
+// An event g(t, y) = 0. A `terminal` event stops the integration at the root.
+pub struct OdeEventSpec {
+  pub eval: fn(F64, Array[F64]) -> F64,
+  pub direction: EventDirection,
+  pub terminal: Bool,
+}
+
+// A located root of the event function `events[index]`.
+pub struct OdeEvent {
+  pub index: Int,
+  pub t: F64,
+  pub y: Array[F64],
+}
+
+// `t[i]` is the time of the state `y[i]`; `t[0]` is the initial time. A
+// terminal event appends its root as the last point and sets `terminated`.
+// `steps` counts accepted integration steps.
+pub struct OdeSolution {
+  pub t: Array[F64],
+  pub y: Array[Array[F64]],
+  pub events: Array[OdeEvent],
+  pub steps: Int,
+  pub terminated: Bool,
+}
+
+impl OdeSolution {
+  // The values of one state component at every output time.
+  pub fn component(self: Self, index: Int) -> Result[Array[F64], String] {
+    if self.y.is_empty() || index < 0 || index >= self.y[0].len() {
+      return Err("state component out of range")
+    }
+    let mut out: Array[F64] = []
+    for row in self.y { out = out.push(row[index]) }
+    Ok(out)
+  }
+
+  // (times, values) of one component, ready for `plot.line`.
+  pub fn series(self: Self, index: Int) -> Result[(Array[F64], Array[F64]), String] {
+    let values = self.component(index)?
+    Ok((self.t, values))
+  }
+
+  // The times of all recorded roots of `events[index]`.
+  pub fn event_times(self: Self, index: Int) -> Array[F64] {
+    let mut out: Array[F64] = []
+    for e in self.events { if e.index == index { out = out.push(e.t) } }
+    out
+  }
+}
+
+// Stored trajectories are limited to this many F64 state values.
+fn ode_budget() -> Int { 4194304 }
+
+fn check_ode_input(n: Int, a: F64, b: F64, initial: Array[F64], opts: OdeOptions, events: Array[OdeEventSpec]) -> Result[Unit, String] {
+  if n == 0 || n > 65536 || !a.is_finite() || !b.is_finite() || !opts.atol.is_finite() || opts.atol <= 0.0 || !opts.rtol.is_finite() || opts.rtol < 0.0 {
+    return Err("invalid RK45 input")
+  }
+  if events.len() > 64 {
+    return Err("expected at most 64 event functions")
+  }
+  for value in initial { if !value.is_finite() {
+      return Err("invalid initial value")
+    }
+  }
+  Ok(())
+}
+
+fn ode_slope(f: fn(F64, Array[F64]) -> Array[F64], t: F64, y: Array[F64]) -> Result[Array[F64], String] {
+  let slope = f(t, y)
+  if slope.len() != y.len() {
+    return Err("derivative dimension mismatch")
+  }
+  for v in slope { if !v.is_finite() {
+      return Err("non-finite derivative")
+    }
+  }
+  Ok(slope)
+}
+
+fn ode_norm(v: Array[F64], y: Array[F64], atol: F64, rtol: F64) -> F64 {
+  let mut m = 0.0
+  for i in 0..<v.len() { m = m.max((v[i] / (atol + rtol * y[i].abs())).abs()) }
+  m
+}
+
+// Hairer, Nørsett & Wanner, Solving ODEs I, section II.4: a step for which
+// an explicit Euler step changes the state by about 1% of its scale, limited
+// by the curvature estimated from a second derivative evaluation.
+fn first_step(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, y: Array[F64], slope: Array[F64], atol: F64, rtol: F64) -> F64 {
+  let span = (b - a).abs()
+  let direction = if b > a { 1.0 } else { -1.0 }
+  let d0 = ode_norm(y, y, atol, rtol)
+  let d1 = ode_norm(slope, y, atol, rtol)
+  let mut h0 = if d0 < 1.0e-5 || d1 < 1.0e-5 { 1.0e-6 } else { 0.01 * d0 / d1 }
+  h0 = h0.min(span)
+  let mut probe = y
+  for i in 0..<y.len() { probe[i] = y[i] + direction * h0 * slope[i] }
+  let second = f(a + direction * h0, probe)
+  let mut d2 = 0.0
+  let mut usable = second.len() == y.len()
+  if usable {
+    let mut diff = second
+    for i in 0..<y.len() { diff[i] = second[i] - slope[i] }
+    d2 = ode_norm(diff, y, atol, rtol) / h0
+    usable = d2.is_finite()
+  }
+  let mut h = if !usable { h0 } else {
+    let h1 = if d1.max(d2) <= 1.0e-15 { (h0 * 1.0e-3).max(1.0e-6) } else { (0.01 / d1.max(d2)).pow(0.2) }
+    (100.0 * h0).min(h1)
+  }
+  if !(h > 0.0) || !h.is_finite() { h = span }
+  h = h.min(span)
+  let mut signed = direction * h
+  while a + signed == a { signed *= 2.0 }
+  signed
+}
+
+// Coefficients of the fourth-order continuous extension of Dormand–Prince
+// (Hairer, Nørsett & Wanner; as in SciPy's RK45). Row s multiplies stage s.
+fn dense_table() -> Array[Array[F64]] {
+  [
+    [1.0, -8048581381.0 / 2820520608.0, 8663915743.0 / 2820520608.0, -12715105075.0 / 11282082432.0],
+    [0.0, 0.0, 0.0, 0.0],
+    [0.0, 131558114200.0 / 32700410799.0, -68118460800.0 / 10900136933.0, 87487479700.0 / 32700410799.0],
+    [0.0, -1754552775.0 / 470086768.0, 14199869525.0 / 1410260304.0, -10690763975.0 / 1880347072.0],
+    [0.0, 127303824393.0 / 49829197408.0, -318862633887.0 / 49829197408.0, 701980252875.0 / 199316789632.0],
+    [0.0, -282668133.0 / 205662961.0, 2019193451.0 / 616988883.0, -1453857185.0 / 822651844.0],
+    [0.0, 40617522.0 / 29380423.0, -110615467.0 / 29380423.0, 69997945.0 / 29380423.0],
+  ]
+}
+
+// Per-component polynomial coefficients q[j] so that over the step
+// y(t + x h) = y + h x (q0 + x (q1 + x (q2 + x q3))) for 0 <= x <= 1.
+fn dense_coefficients(k: Array[Array[F64]]) -> Array[Array[F64]] {
+  let p = dense_table()
+  let n = k[0].len()
+  let mut q: Array[Array[F64]] = []
+  for j in 0..<4 {
+    let mut row: Array[F64] = []
+    for i in 0..<n {
+      let mut s = 0.0
+      for stage in 0..<7 { s += k[stage][i] * p[stage][j] }
+      row = row.push(s)
+    }
+    q = q.push(row)
+  }
+  q
+}
+
+fn dense_state(t0: F64, h: F64, y0: Array[F64], y1: Array[F64], q: Array[Array[F64]], at: F64) -> Array[F64] {
+  let x = (at - t0) / h
+  if x <= 0.0 { return y0 }
+  if x >= 1.0 { return y1 }
+  let mut out = y0
+  for i in 0..<y0.len() {
+    out[i] = y0[i] + h * x * (q[0][i] + x * (q[1][i] + x * (q[2][i] + x * q[3][i])))
+  }
+  out
+}
+
+// Brent's method on g(t, dense(t)) over a bracketing step [t0, t1] whose end
+// values g0 and g1 have opposite signs (or g1 = 0).
+fn event_root(g: fn(F64, Array[F64]) -> F64, t0: F64, t1: F64, h: F64, y0: Array[F64], y1: Array[F64], q: Array[Array[F64]], g0: F64, g1: F64) -> Result[F64, String] {
+  if g1 == 0.0 { return Ok(t1) }
+  let eps = 2.220446049250313e-16
+  let mut a = t0
+  let mut b = t1
+  let mut fa = g0
+  let mut fb = g1
+  let mut c = b
+  let mut fc = fb
+  let mut d = b - a
+  let mut e = d
+  for iteration in 0..<200 {
+    if (fb > 0.0 && fc > 0.0) || (fb < 0.0 && fc < 0.0) {
+      c = a
+      fc = fa
+      d = b - a
+      e = d
+    }
+    if fc.abs() < fb.abs() {
+      a = b
+      b = c
+      c = a
+      fa = fb
+      fb = fc
+      fc = fa
+    }
+    let tol = 2.0 * eps * b.abs() + 1.0e-300
+    let xm = 0.5 * (c - b)
+    if xm.abs() <= tol || fb == 0.0 {
+      return Ok(b)
+    }
+    if e.abs() >= tol && fa.abs() > fb.abs() {
+      let s = fb / fa
+      let mut p = 0.0
+      let mut r = 0.0
+      if a == c {
+        p = 2.0 * xm * s
+        r = 1.0 - s
+      } else {
+        let u = fa / fc
+        let w = fb / fc
+        p = s * (2.0 * xm * u * (u - w) - (b - a) * (w - 1.0))
+        r = (u - 1.0) * (w - 1.0) * (s - 1.0)
+      }
+      if p > 0.0 { r = -r }
+      p = p.abs()
+      let limit = (3.0 * xm * r - (tol * r).abs()).min((e * r).abs())
+      if 2.0 * p < limit {
+        e = d
+        d = p / r
+      } else {
+        d = xm
+        e = d
+      }
+    } else {
+      d = xm
+      e = d
+    }
+    a = b
+    fa = fb
+    b += if d.abs() > tol { d } else if xm > 0.0 { tol } else { -tol }
+    fb = g(b, dense_state(t0, h, y0, y1, q, b))
+    if !fb.is_finite() {
+      return Err("non-finite event value")
+    }
+  }
+  Ok(b)
+}
+
+fn wanted(direction: EventDirection, rising: Bool) -> Bool {
+  match direction {
+    Any => true,
+    Rising => rising,
+    Falling => !rising,
+  }
+}
+
+// One adaptive integration. With output times it records the dense-output
+// state at each of them (times[0] = a); otherwise it records every step.
+fn rk45_core(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Array[F64], times: Array[F64], events: Array[OdeEventSpec], opts: OdeOptions) -> Result[OdeSolution, String] {
+  let n = initial.len()
+  check_ode_input(n, a, b, initial, opts, events)?
+  let atol = opts.atol
+  let rtol = opts.rtol
+  let dense = !times.is_empty()
+  if dense && times.len() * n > ode_budget() {
+    return Err("trajectory exceeds " + ode_budget().to_string() + " stored values")
+  }
+  let mut g_prev: Array[F64] = []
+  for spec in events {
+    let g = (spec.eval)(a, initial)
+    if !g.is_finite() {
+      return Err("non-finite event value")
+    }
+    g_prev = g_prev.push(g)
+  }
+  let mut out_t = [a]
+  let mut out_y = [initial]
+  let mut found: Array[OdeEvent] = []
+  if a == b {
+    return Ok(OdeSolution { t: out_t, y: out_y, events: found, steps: 0, terminated: false })
+  }
+  let nodes = [0.0, 0.2, 0.3, 0.8, 8.0 / 9.0, 1.0, 1.0]
+  let weights = [
+    [], [0.2], [3.0 / 40.0, 9.0 / 40.0],
+    [44.0 / 45.0, -56.0 / 15.0, 32.0 / 9.0],
+    [19372.0 / 6561.0, -25360.0 / 2187.0, 64448.0 / 6561.0, -212.0 / 729.0],
+    [9017.0 / 3168.0, -355.0 / 33.0, 46732.0 / 5247.0, 49.0 / 176.0, -5103.0 / 18656.0],
+    [35.0 / 384.0, 0.0, 500.0 / 1113.0, 125.0 / 192.0, -2187.0 / 6784.0, 11.0 / 84.0],
+  ]
+  let low = [5179.0 / 57600.0, 0.0, 7571.0 / 16695.0, 393.0 / 640.0, -92097.0 / 339200.0, 187.0 / 2100.0, 1.0 / 40.0]
+  let direction = if b > a { 1.0 } else { -1.0 }
+  let mut t = a
+  let mut y = initial
+  let mut k1 = ode_slope(f, a, y)?
+  let mut h = first_step(f, a, b, y, k1, atol, rtol)
+  let mut next_out = 1
+  let mut stored = n
+  let mut steps = 0
+  let mut rejected = false
+  for trial in 0..<65536 {
+    let last = h.abs() >= (b - t).abs()
+    if last { h = b - t }
+    if t + h == t {
+      return Err("RK45 step underflow; the problem may be stiff, try numeric.stiff")
+    }
+    let mut k = [k1]
+    let mut next = y
+    let mut finite = true
+    for j in 1..<7 {
+      if finite {
+        match stage(y, h, k, weights[j]) {
+          Ok(point) => {
+            next = point
+            let slope = f(number(t + nodes[j] * h)?, next)
+            if slope.len() != n {
+              return Err("derivative dimension mismatch")
+            }
+            for v in slope { if !v.is_finite() { finite = false } }
+            k = k.push(slope)
+          },
+          Err(e) => { finite = false },
+        }
+      }
+    }
+    let mut error = 1.0e300
+    if finite {
+      match stage(y, h, k, low) {
+        Ok(coarse) => {
+          error = 0.0
+          for i in 0..<n {
+            let scale = if y[i].abs() > next[i].abs() { y[i].abs() } else { next[i].abs() }
+            let ratio = (next[i] - coarse[i]).abs() / number(atol + rtol * scale)?
+            if !ratio.is_finite() { error = 1.0e300 } else if ratio > error { error = ratio }
+          }
+        },
+        Err(e) => (),
+      }
+    }
+    if error <= 1.0 {
+      let t_new = if last { b } else { t + h }
+      let mut q: Array[Array[F64]] = []
+      let mut has_q = false
+      // Roots of the event functions inside this step, in time order.
+      let mut hits: Array[OdeEvent] = []
+      let mut g_next: Array[F64] = []
+      for index in 0..<events.len() {
+        let spec = events[index]
+        let g1 = (spec.eval)(t_new, next)
+        if !g1.is_finite() {
+          return Err("non-finite event value")
+        }
+        let g0 = g_prev[index]
+        if g0 != 0.0 && (g1 == 0.0 || (g0 < 0.0) != (g1 < 0.0)) && wanted(spec.direction, g0 < 0.0) {
+          if !has_q {
+            q = dense_coefficients(k)
+            has_q = true
+          }
+          let root = event_root(spec.eval, t, t_new, h, y, next, q, g0, g1)?
+          let hit = OdeEvent { index: index, t: root, y: dense_state(t, h, y, next, q, root) }
+          let mut at = hits.len()
+          while at > 0 && (hits[at - 1].t - root) * direction > 0.0 { at -= 1 }
+          let mut merged: Array[OdeEvent] = []
+          for i in 0..<at { merged = merged.push(hits[i]) }
+          merged = merged.push(hit)
+          for i in at..<hits.len() { merged = merged.push(hits[i]) }
+          hits = merged
+        }
+        g_next = g_next.push(g1)
+      }
+      g_prev = g_next
+      let mut stop = t_new
+      let mut stop_y = next
+      let mut terminated = false
+      for hit in hits {
+        if !terminated {
+          if found.len() >= 65536 {
+            return Err("more than 65536 events")
+          }
+          found = found.push(hit)
+          if events[hit.index].terminal {
+            terminated = true
+            stop = hit.t
+            stop_y = hit.y
+          }
+        }
+      }
+      if dense {
+        while next_out < times.len() && (times[next_out] - stop) * direction <= 0.0 {
+          let at = times[next_out]
+          if at == t_new {
+            out_y = out_y.push(next)
+          } else {
+            if !has_q {
+              q = dense_coefficients(k)
+              has_q = true
+            }
+            out_y = out_y.push(dense_state(t, h, y, next, q, at))
+          }
+          out_t = out_t.push(at)
+          next_out += 1
+        }
+      } else if !terminated {
+        stored += n
+        if stored > ode_budget() {
+          return Err("trajectory exceeds " + ode_budget().to_string() + " stored values")
+        }
+        out_t = out_t.push(t_new)
+        out_y = out_y.push(next)
+      }
+      steps += 1
+      if terminated {
+        if out_t[out_t.len() - 1] != stop {
+          out_t = out_t.push(stop)
+          out_y = out_y.push(stop_y)
+        }
+        return Ok(OdeSolution { t: out_t, y: out_y, events: found, steps: steps, terminated: true })
+      }
+      if last {
+        return Ok(OdeSolution { t: out_t, y: out_y, events: found, steps: steps, terminated: false })
+      }
+      t = t_new
+      y = next
+      k1 = k[6]
+      let grow = if error == 0.0 { 10.0 } else { (0.9 * error.pow(-0.2)).min(10.0) }
+      h *= if rejected { grow.min(1.0) } else { grow }
+      rejected = false
+    } else {
+      let shrink = if error.is_finite() && error < 1.0e300 { (0.9 * error.pow(-0.2)).max(0.2) } else { 0.2 }
+      h *= shrink
+      rejected = true
+    }
+  }
+  Err("RK45 step limit exceeded; the problem may be stiff, try numeric.stiff")
+}
+
+// Every accepted step of an adaptive Dormand–Prince integration from a to b
+// (either direction), with optional event detection.
+pub fn rk45_solve(f: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, initial: Array[F64], events: Array[OdeEventSpec], opts: OdeOptions) -> Result[OdeSolution, String] {
+  rk45_core(f, a, b, initial, [], events, opts)
+}
+
+// The state at each of the strictly monotonic output times (times[0] is the
+// initial time), from the dense output of the accepted steps; the output
+// times do not limit the step size.
+pub fn rk45_path(f: fn(F64, Array[F64]) -> Array[F64], times: Array[F64], initial: Array[F64], events: Array[OdeEventSpec], opts: OdeOptions) -> Result[OdeSolution, String] {
+  if times.len() < 2 || times.len() > 65536 {
+    return Err("expected 2 to 65536 output times")
+  }
+  let ascending = times[1] > times[0]
+  for i in 1..<times.len() {
+    if !times[i - 1].is_finite() || !times[i].is_finite() || times[i] == times[i - 1] || (times[i] > times[i - 1]) != ascending {
+      return Err("output times must be strictly monotonic")
+    }
+  }
+  rk45_core(f, times[0], times[times.len() - 1], initial, times, events, opts)
+}
+
+// Symplectic integration of q'' = accel(t, q) with positions q and
+// velocities v. Both methods are second order, time reversible, and keep the
+// energy of a Hamiltonian system bounded over long times instead of drifting.
+pub struct SymplecticSolution {
+  pub t: Array[F64],
+  pub q: Array[Array[F64]],
+  pub v: Array[Array[F64]],
+  pub steps: Int,
+}
+
+fn column_of(rows: Array[Array[F64]], index: Int) -> Result[Array[F64], String] {
+  if rows.is_empty() || index < 0 || index >= rows[0].len() {
+    return Err("state component out of range")
+  }
+  let mut out: Array[F64] = []
+  for row in rows { out = out.push(row[index]) }
+  Ok(out)
+}
+
+impl SymplecticSolution {
+  // (times, positions) of one coordinate, ready for `plot.line`.
+  pub fn position(self: Self, index: Int) -> Result[(Array[F64], Array[F64]), String] {
+    let values = column_of(self.q, index)?
+    Ok((self.t, values))
+  }
+
+  // (times, velocities) of one coordinate.
+  pub fn velocity(self: Self, index: Int) -> Result[(Array[F64], Array[F64]), String] {
+    let values = column_of(self.v, index)?
+    Ok((self.t, values))
+  }
+
+  // (positions, velocities) of one coordinate for a phase portrait.
+  pub fn phase(self: Self, index: Int) -> Result[(Array[F64], Array[F64]), String] {
+    let q = column_of(self.q, index)?
+    let v = column_of(self.v, index)?
+    Ok((q, v))
+  }
+}
+
+fn acceleration(accel: fn(F64, Array[F64]) -> Array[F64], t: F64, q: Array[F64]) -> Result[Array[F64], String] {
+  let out = accel(t, q)
+  if out.len() != q.len() {
+    return Err("acceleration dimension mismatch")
+  }
+  for v in out { if !v.is_finite() {
+      return Err("non-finite acceleration")
+    }
+  }
+  Ok(out)
+}
+
+// `steps` equal steps from a to b; `every` > 0 keeps every n-th state (and
+// always the last) to bound the output of long runs.
+fn symplectic(accel: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, q0: Array[F64], v0: Array[F64], steps: Int, every: Int, kick_first: Bool) -> Result[SymplecticSolution, String] {
+  let d = q0.len()
+  if d == 0 || d > 65536 || v0.len() != d {
+    return Err("expected positions and velocities of equal length 1 to 65536")
+  }
+  if !a.is_finite() || !b.is_finite() || a == b {
+    return Err("expected a finite, non-empty time interval")
+  }
+  if steps < 1 || steps > 16777216 || every < 1 || every > steps {
+    return Err("expected 1 to 16777216 steps and 1 <= every <= steps")
+  }
+  let records = steps / every + 2
+  if records * (2 * d + 1) > ode_budget() {
+    return Err("trajectory exceeds " + ode_budget().to_string() + " stored values")
+  }
+  for i in 0..<d {
+    if !q0[i].is_finite() || !v0[i].is_finite() {
+      return Err("invalid initial value")
+    }
+  }
+  let h = number((b - a) / steps.to_f64())?
+  let half = 0.5 * h
+  let mut q = q0
+  let mut v = v0
+  let mut out_t = [a]
+  let mut out_q = [q0]
+  let mut out_v = [v0]
+  // Velocity Verlet reuses the force at the end of the previous step.
+  let mut force = if kick_first { acceleration(accel, a, q)? } else { [] }
+  for step in 0..<steps {
+    let t = a + step.to_f64() * h
+    let t_next = if step + 1 == steps { b } else { a + (step + 1).to_f64() * h }
+    if kick_first {
+      for i in 0..<d { v[i] = v[i] + half * force[i] }
+      for i in 0..<d { q[i] = number(q[i] + h * v[i])? }
+      force = acceleration(accel, t_next, q)?
+      for i in 0..<d { v[i] = number(v[i] + half * force[i])? }
+    } else {
+      for i in 0..<d { q[i] = q[i] + half * v[i] }
+      let mid = acceleration(accel, t + half, q)?
+      for i in 0..<d { v[i] = number(v[i] + h * mid[i])? }
+      for i in 0..<d { q[i] = number(q[i] + half * v[i])? }
+    }
+    if (step + 1) % every == 0 || step + 1 == steps {
+      out_t = out_t.push(t_next)
+      out_q = out_q.push(q)
+      out_v = out_v.push(v)
+    }
+  }
+  Ok(SymplecticSolution { t: out_t, q: out_q, v: out_v, steps: steps })
+}
+
+// Velocity Verlet (kick–drift–kick): one acceleration evaluation per step.
+pub fn verlet(accel: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, q0: Array[F64], v0: Array[F64], steps: Int, every: Int) -> Result[SymplecticSolution, String] {
+  symplectic(accel, a, b, q0, v0, steps, every, true)
+}
+
+// Leapfrog in drift–kick–drift form (position Verlet): the acceleration is
+// evaluated at the midpoint of each step.
+pub fn leapfrog(accel: fn(F64, Array[F64]) -> Array[F64], a: F64, b: F64, q0: Array[F64], v0: Array[F64], steps: Int, every: Int) -> Result[SymplecticSolution, String] {
+  symplectic(accel, a, b, q0, v0, steps, every, false)
+}
