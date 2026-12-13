@@ -10,7 +10,8 @@ use tempfile::{NamedTempFile, tempdir};
 
 const USAGE: &str =
     "usage: shiki plot FILE.shiki|- -o FILE.{svg,pdf,eps,png,tiff} [--dpi 72..2400] [--force]";
-const HELP: &str = "Usage: shiki plot FILE.shiki|- -o FILE.{svg,pdf,eps,png,tiff} [--dpi 72..2400] [--force]
+const HELP: &str =
+    "Usage: shiki plot FILE.shiki|- -o FILE.{svg,pdf,eps,png,tiff} [--dpi 72..2400] [--force]
 
 Run FILE.shiki with the default policy, or read standard input with -, and
 write its single plot.publication figure to a new file. The output of
@@ -127,15 +128,32 @@ fn export(args: &[String]) -> Result<(), String> {
     }
     if path.is_symlink() || path.exists() && !(force && path.is_file()) {
         return Err(if force || path.is_symlink() {
-            format!("{}: refusing to replace a directory, link or special file", path.display())
+            format!(
+                "{}: refusing to replace a directory, link or special file",
+                path.display()
+            )
         } else {
-            format!("{}: output already exists; pass --force to replace it", path.display())
+            format!(
+                "{}: output already exists; pass --force to replace it",
+                path.display()
+            )
         });
     }
     let raw = read(input)?;
     let (svg, w, h) = shiki_interpreter::render_plot_json(raw.trim())?;
-    let mut tmp = NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
-        .map_err(|e| e.to_string())?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.is_dir() {
+        return Err(format!(
+            "cannot write {}: directory {} does not exist",
+            path.display(),
+            parent.display()
+        ));
+    }
+    let mut tmp = NamedTempFile::new_in(parent)
+        .map_err(|e| format!("cannot write {}: {}", path.display(), e.kind()))?;
     if ext == "svg" {
         tmp.write_all(svg.as_bytes()).map_err(|e| e.to_string())?;
     } else {

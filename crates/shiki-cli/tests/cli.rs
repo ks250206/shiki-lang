@@ -720,3 +720,32 @@ fn missing_solvers_and_tools_are_named_with_how_to_get_them() {
         "{text}"
     );
 }
+
+#[test]
+fn build_errors_name_the_requested_output_not_a_staging_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("nodir");
+    for (target, name) in [("js", "x.js"), ("wasm", "x.wasm"), ("mir", "x.mir")] {
+        let output = missing.join(name);
+        let result = shiki(&[
+            "build",
+            "examples/hello.shiki",
+            "--target",
+            target,
+            "-o",
+            output.to_str().unwrap(),
+        ]);
+        assert!(!result.status.success(), "{target}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "cannot write {}: directory {} does not exist",
+                output.display(),
+                missing.display()
+            )),
+            "{target}: {stderr}"
+        );
+        assert!(!stderr.contains("nodir/.tmp"), "{stderr}");
+    }
+    assert!(!missing.exists());
+}

@@ -176,13 +176,11 @@ fn persist(path: &Path, bytes: &[u8]) -> Fallible<()> {
     if path.is_symlink() || path.extension().is_some_and(|s| s == "shiki") {
         return Err(error("refusing to overwrite source or symlink"));
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
-    tmp.write_all(bytes).map_err(error)?;
-    tmp.persist(path).map_err(|e| error(e.error))?;
+    let parent = crate::backend::output_parent(path)?;
+    let fail = |e| crate::backend::output_error(path, e);
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(fail)?;
+    tmp.write_all(bytes).map_err(fail)?;
+    tmp.persist(path).map_err(|e| fail(e.error))?;
     Ok(())
 }
 
