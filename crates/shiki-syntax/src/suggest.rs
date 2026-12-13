@@ -38,24 +38,33 @@ fn word_prefix(a: &str, b: &str) -> bool {
 /// The closest candidate to `target`, if any is close enough. Candidates
 /// equal to the target are ignored.
 pub fn closest<'a>(target: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-    let limit = (target.chars().count() / 3).max(1);
+    let target_len = target.chars().count();
+    if target_len == 0 || target_len > 128 {
+        return None;
+    }
+    let limit = (target_len / 3).max(1);
     let lower = target.to_lowercase();
     candidates
         .into_iter()
         .filter(|c| *c != target && !c.is_empty())
         .filter_map(|c| {
-            let distance = if c.to_lowercase() == lower {
-                0
-            } else {
-                edit_distance(target, c)
-            };
-            if distance <= limit && distance < c.chars().count() {
-                Some(((0, distance), c))
-            } else if word_prefix(target, c) {
-                Some(((1, distance), c))
-            } else {
-                None
+            let cand_len = c.chars().count();
+            if cand_len > 128 {
+                return None;
             }
+            if c.to_lowercase() == lower {
+                return Some(((0, 0), c));
+            }
+            if target_len.abs_diff(cand_len) <= limit {
+                let distance = edit_distance(target, c);
+                if distance <= limit && distance < cand_len {
+                    return Some(((0, distance), c));
+                }
+            }
+            if word_prefix(target, c) {
+                return Some(((1, target_len.abs_diff(cand_len)), c));
+            }
+            None
         })
         .min()
         .map(|(_, c)| c)

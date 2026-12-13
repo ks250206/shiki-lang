@@ -517,7 +517,7 @@ impl Direct<'_> {
             ) if crate::value::is_comparison(op) => {
                 let shown = |ty: &Ty| match ty {
                     Ty::Array(item) => scalar(item).is_some(),
-                    _ => scalar(ty).is_some() && ty != &Ty::Unit,
+                    _ => scalar(ty).is_some(),
                 };
                 if !shown(self.checked.type_at(l.span)?) {
                     return self.miss(e.span, "an assertion comparing compound values");

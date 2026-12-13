@@ -569,6 +569,11 @@ fn native_scalars_preserve_checks_spans_order_and_array_copies() {
             "SHK-R003",
         ),
         ("fn main() { assert [1, 2] == [1, 3] }", "SHK-R003"),
+        (
+            "fn main() { let a: Array[Unit] = [()]; assert a == [] }",
+            "SHK-R003",
+        ),
+        ("fn main() { assert () != () }", "SHK-R003"),
         ("fn main() { assert \"abc\" < \"abb\" }", "SHK-R003"),
         (
             "fn main() { assert Some(\"日本\".repeat(50)) == None }",
