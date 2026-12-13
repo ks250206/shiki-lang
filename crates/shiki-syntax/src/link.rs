@@ -59,6 +59,7 @@ pub fn standard_module(path: &str) -> Option<&'static str> {
         "std.geometry" => Some(include_str!("../std/geometry.shiki")),
         "std.dsp" => Some(include_str!("../std/dsp.shiki")),
         "std.linalg" => Some(include_str!("../std/linalg.shiki")),
+        "std.gp" => Some(include_str!("../std/gp.shiki")),
         "std.spectroscopy" => Some(include_str!("../std/spectroscopy.shiki")),
         "std.xps" => Some(include_str!("../std/xps.shiki")),
         "std.crystal" => Some(include_str!("../std/crystal.shiki")),

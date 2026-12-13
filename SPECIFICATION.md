@@ -541,7 +541,7 @@ core/prelude は小さく、OS 非依存。std は公式汎用機能、science/A
 | std.sql | typed parameters、transaction、SQLite/外部 DB driver |
 | std.math, std.units, std.stats | 数値、単位、統計 |
 | std.tensor, std.simd, std.linalg | Tensor、SIMD、線形代数 |
-| std.optimize, std.signal, std.autodiff | 最適化、FFT、信号処理、微分 |
+| std.optimize, std.gp, std.signal, std.autodiff | 最適化、ガウス過程回帰・ベイズ最適化、FFT、信号処理、微分 |
 | std.data, std.plot | DataFrame、Arrow、Parquet、HDF5、plot |
 | std.proof | 論理、定理、証明 tactic、契約 |
 | std.test, std.log, std.trace | testing、property test、structured log、trace |

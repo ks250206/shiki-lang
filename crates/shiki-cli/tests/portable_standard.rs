@@ -336,6 +336,58 @@ fn main() effects { Console } { println(run()) }
 
 #[test]
 #[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
+fn portable_gp_and_linalg_factor_reuse_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.gp
+import std.linalg
+
+fn forrester(x: Array[F64]) -> F64 {
+  let t = 6.0 * x[0] - 2.0
+  t * t * (12.0 * x[0] - 4.0).sin()
+}
+
+fn run() -> Result[String, String] {
+  let a = linalg.from_rows([[4.0, 2.0, 0.6], [2.0, 5.0, 1.0], [0.6, 1.0, 3.0]])?
+  let l = linalg.cholesky(a)?
+  let x = linalg.cholesky_solve(l, [1.0, 2.0, 3.0])?
+  let y = linalg.solve_upper(l.transpose()?, linalg.solve_lower(l, [1.0, 2.0, 3.0])?)?
+  assert (x[2] - y[2]).abs() < 1e-12
+  assert l.row(1).unwrap_or([]).len() == 3 && l.col(0) == Some([l.get(0, 0).unwrap_or(0.0), l.get(1, 0).unwrap_or(0.0), l.get(2, 0).unwrap_or(0.0)])
+  let xs = [[0.0], [0.2], [0.4], [0.6], [0.8], [1.0]]
+  let mut ys: Array[F64] = []
+  for p in xs { ys = ys.push(forrester(p)) }
+  let m = gp.fit_tuned(xs, ys, gp.matern52(0.2, 10.0)?, 0.0)?
+  let (mean, variance) = gp.predict(m, [0.4])?
+  assert (mean - ys[2]).abs() < 1e-6 && variance < 1e-6
+  let ei = gp.expected_improvement(0.0, 1.0, 0.0, 0.0)?
+  let r = gp.minimize(forrester, [(0.0, 1.0)], gp.bayes_options(5, 12, gp.ExpectedImprovement, 4)?)?
+  Ok(ei.to_fixed(6).unwrap_or("?") + " " + r.best_y.to_fixed(3).unwrap_or("?") + " " + r.best_x[0].to_fixed(3).unwrap_or("?") + " " + m.log_marginal_likelihood().to_fixed(6).unwrap_or("?"))
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"Ok(0.398942 -6.021 0.757 -19.767971)\n");
+    }
+}
+
+#[test]
+#[ignore = "requires runtime artifacts via `shiki runtime fetch`"]
 fn portable_adr0067_conformance_agrees() {
     let dir = tempdir().unwrap();
     fs::write(
