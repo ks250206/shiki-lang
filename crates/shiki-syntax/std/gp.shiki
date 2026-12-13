@@ -416,12 +416,12 @@ fn kernel_value(k: Kernel, r: F64) -> F64 {
     Matern32 => {
       let s = 1.7320508075688772 * u
       if !(s <= 1000.0) { return 0.0 }
-      k.variance * (1.0 + s) * (-s).exp()
+      k.variance * ((1.0 + s) * (-s).exp())
     },
     Matern52 => {
       let s = 2.23606797749979 * u
       if !(s <= 1000.0) { return 0.0 }
-      k.variance * (1.0 + s + s * s / 3.0) * (-s).exp()
+      k.variance * ((1.0 + s + s * s / 3.0) * (-s).exp())
     },
   }
 }

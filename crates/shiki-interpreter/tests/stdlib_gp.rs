@@ -571,3 +571,19 @@ fn main() {
 "#,
     );
 }
+
+#[test]
+fn review_fix_matern_attenuation_before_variance() {
+    verify(
+        r#"
+import std.gp
+
+fn main() {
+  let c32 = gp.matern32(1.0, 1e308).unwrap().covariance([0.0], [1.0]).unwrap()
+  assert c32.is_finite() && (c32 / 4.833577245965077e307 - 1.0).abs() < 1e-12
+  let c52 = gp.matern52(1.0, 1e308).unwrap().covariance([0.0], [1.0]).unwrap()
+  assert c52.is_finite() && (c52 / 5.239941088318203e307 - 1.0).abs() < 1e-12
+}
+"#,
+    );
+}

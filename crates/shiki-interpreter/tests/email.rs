@@ -983,3 +983,45 @@ fn smtp_times_out_on_a_silent_server() {
     worker.join().unwrap();
     let _ = TcpStream::connect(addr);
 }
+
+#[test]
+fn smtp_preserves_success_when_quit_hangs_past_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let worker = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let mut line = String::new();
+        socket.write_all(b"220 mail.test ESMTP\r\n").unwrap();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            if line.starts_with("EHLO ") {
+                socket.write_all(b"250 mail.test\r\n").unwrap();
+            } else if line.starts_with("MAIL ") || line.starts_with("RCPT ") {
+                socket.write_all(b"250 ok\r\n").unwrap();
+            } else if line.starts_with("DATA") {
+                socket.write_all(b"354 go\r\n").unwrap();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == ".\r\n" {
+                        break;
+                    }
+                }
+                socket.write_all(b"250 accepted\r\n").unwrap();
+            } else if line.starts_with("QUIT") {
+                // Keep the connection open past the client's timeout without replying.
+                thread::sleep(Duration::from_millis(800));
+                break;
+            }
+        }
+    });
+    let out = send(
+        addr,
+        json!({"network":[addr],"timeout_ms":300,"smtp":[{"address":addr,"name":"mail.test","security":"none"}]}),
+    );
+    assert_eq!(out, "Ok(250 accepted)\n");
+    worker.join().unwrap();
+}

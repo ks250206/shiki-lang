@@ -523,6 +523,9 @@ impl Policy {
         if matches!(name, "Process.run" | "Process.spawn") {
             return self.process(ctrl, name, a).await;
         }
+        if name == "Smtp.send" {
+            return self.smtp_send(ctrl, a).await;
+        }
         tokio::select! {
             biased;
             _=ctrl.interrupt()=>Err("timeout or cancellation".into()),
@@ -539,9 +542,6 @@ impl Policy {
         let denied = || -> Error { format!("permission denied: {name}").into() };
         if matches!(name, "Https.get" | "Dns.resolve") {
             return self.network_op(name, a).await;
-        }
-        if name == "Smtp.send" {
-            return self.smtp_send(a).await;
         }
         if name == "Http3.request" {
             return self.http3_request(a).await;

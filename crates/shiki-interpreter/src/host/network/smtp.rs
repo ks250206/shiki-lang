@@ -3,10 +3,10 @@
 //! credentials. The program supplies only the envelope and the message, so
 //! it can neither choose another server nor read or log the password.
 use super::{Endpoint, dns_name};
-use crate::host::{Error, LIMIT, Policy, Result, Value, array, string, text};
+use crate::host::{Control, Error, LIMIT, Policy, Result, Value, array, string, text};
 use base64::prelude::*;
 use serde::Deserialize;
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
@@ -250,6 +250,18 @@ struct Session<'a, S> {
     secrets: &'a [Zeroizing<String>],
 }
 
+/// Runs `fut` while honoring task timeout and cancellation.
+async fn with_interrupt<T>(
+    ctrl: &Control,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = ctrl.interrupt() => Err("timeout or cancellation".into()),
+        result = fut => result,
+    }
+}
+
 impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
     fn new(stream: S, secrets: &'a [Zeroizing<String>]) -> Self {
         Self {
@@ -397,9 +409,9 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
         Ok(())
     }
 
-    /// AUTH (when configured), MAIL, RCPT, DATA and QUIT on an established
-    /// session. Returns the server's reply to the end of DATA.
-    async fn transact(
+    /// AUTH (when configured), MAIL, RCPT and DATA on an established session.
+    /// Returns the server's sanitized reply to the end of DATA.
+    async fn deliver(
         &mut self,
         caps: &Capabilities,
         grant: &Grant,
@@ -431,14 +443,33 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
         self.write(mail.data).await?;
         let done = self.reply().await?;
         done.expect(&[250], "message")?;
-        // The message is accepted. A failed QUIT does not undo that.
-        let _ = self.command("QUIT").await;
         Ok(sanitize(&done.lines.last().cloned().unwrap_or_default()))
+    }
+
+    /// Runs delivery under `ctrl` and then sends a best-effort QUIT whose
+    /// timeout or cancellation cannot undo an accepted DATA reply.
+    async fn transact(
+        &mut self,
+        ctrl: &Control,
+        caps: &Capabilities,
+        grant: &Grant,
+        credentials: Option<&Credentials>,
+        mail: &Envelope<'_>,
+    ) -> Result<String> {
+        let reply = with_interrupt(ctrl, self.deliver(caps, grant, credentials, mail)).await?;
+        // The message is accepted. A slow, failing or timed-out QUIT must not
+        // replace the 250 outcome and trigger duplicate retries.
+        tokio::select! {
+            biased;
+            _ = ctrl.interrupt() => (),
+            _ = tokio::time::timeout(Duration::from_millis(250), self.command("QUIT")) => (),
+        }
+        Ok(reply)
     }
 }
 
 impl Policy {
-    pub(in crate::host) async fn smtp_send(&self, a: &[Value]) -> Result<Value> {
+    pub(in crate::host) async fn smtp_send(&self, ctrl: &Control, a: &[Value]) -> Result<Value> {
         let denied = || -> Error { "permission denied: Smtp.send".into() };
         let name = text(&a[0]);
         let addr = text(&a[1])
@@ -474,21 +505,20 @@ impl Policy {
             .as_ref()
             .map(Credentials::secrets)
             .unwrap_or_default();
-        let result = self
-            .smtp_session(
-                grant,
-                addr,
-                ehlo,
-                credentials.as_ref(),
-                &secrets,
-                &Envelope {
-                    from,
-                    recipients: &recipients,
-                    data: &data,
-                    eight_bit,
-                },
-            )
-            .await;
+        let result = smtp_session(
+            ctrl,
+            grant,
+            ehlo,
+            credentials.as_ref(),
+            &secrets,
+            &Envelope {
+                from,
+                recipients: &recipients,
+                data: &data,
+                eight_bit,
+            },
+        )
+        .await;
         // Replies were redacted on receipt. Redact both outcomes again before
         // they reach the program (defense in depth), then bound the length
         // on a character boundary.
@@ -505,35 +535,46 @@ impl Policy {
             Err(e) => Err(bound(e.to_string()).into()),
         }
     }
+}
 
-    async fn smtp_session(
-        &self,
-        grant: &Grant,
-        addr: SocketAddr,
-        ehlo: &str,
-        credentials: Option<&Credentials>,
-        secrets: &[Zeroizing<String>],
-        mail: &Envelope<'_>,
-    ) -> Result<String> {
-        let tls = || -> Result<TlsConnector> {
-            let endpoint = Endpoint {
-                address: addr,
-                name: grant.name.clone(),
-                ca_der: grant.ca_der.clone(),
-            };
-            Ok(TlsConnector::from(Arc::new(endpoint.config()?)))
+async fn smtp_session(
+    ctrl: &Control,
+    grant: &Grant,
+    ehlo: &str,
+    credentials: Option<&Credentials>,
+    secrets: &[Zeroizing<String>],
+    mail: &Envelope<'_>,
+) -> Result<String> {
+    let addr = grant.address;
+    let tls = || -> Result<TlsConnector> {
+        let endpoint = Endpoint {
+            address: addr,
+            name: grant.name.clone(),
+            ca_der: grant.ca_der.clone(),
         };
-        let socket = TcpStream::connect(addr).await?;
-        match grant.security {
-            Security::Tls => {
+        Ok(TlsConnector::from(Arc::new(endpoint.config()?)))
+    };
+    let socket = with_interrupt(ctrl, async {
+        TcpStream::connect(addr).await.map_err(Into::into)
+    })
+    .await?;
+    match grant.security {
+        Security::Tls => {
+            let (mut session, caps) = with_interrupt(ctrl, async {
                 let id = dns_name(&grant.name)?;
                 let stream = tls()?.connect(id, socket).await?;
                 let mut session = Session::new(stream, secrets);
                 session.reply().await?.expect(&[220], "greeting")?;
                 let caps = session.ehlo(ehlo).await?;
-                session.transact(&caps, grant, credentials, mail).await
-            }
-            Security::Starttls => {
+                Ok((session, caps))
+            })
+            .await?;
+            session
+                .transact(ctrl, &caps, grant, credentials, mail)
+                .await
+        }
+        Security::Starttls => {
+            let (mut session, caps) = with_interrupt(ctrl, async {
                 let id = dns_name(&grant.name)?;
                 let mut plain = Session::new(socket, secrets);
                 plain.reply().await?.expect(&[220], "greeting")?;
@@ -553,14 +594,24 @@ impl Policy {
                 let stream = tls()?.connect(id, plain.io.into_inner()).await?;
                 let mut session = Session::new(stream, secrets);
                 let caps = session.ehlo(ehlo).await?;
-                session.transact(&caps, grant, credentials, mail).await
-            }
-            Security::None => {
+                Ok((session, caps))
+            })
+            .await?;
+            session
+                .transact(ctrl, &caps, grant, credentials, mail)
+                .await
+        }
+        Security::None => {
+            let (mut session, caps) = with_interrupt(ctrl, async {
                 let mut session = Session::new(socket, secrets);
                 session.reply().await?.expect(&[220], "greeting")?;
                 let caps = session.ehlo(ehlo).await?;
-                session.transact(&caps, grant, credentials, mail).await
-            }
+                Ok((session, caps))
+            })
+            .await?;
+            session
+                .transact(ctrl, &caps, grant, credentials, mail)
+                .await
         }
     }
 }
