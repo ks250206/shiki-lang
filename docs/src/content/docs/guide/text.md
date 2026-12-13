@@ -140,7 +140,7 @@ None
 | --- | --- |
 | `is_alphabetic()` / `is_numeric()` / `is_alphanumeric()` | Unicode の `Alphabetic`、一般カテゴリ `N`（`Nd`・`Nl`・`No`）、そのどちらか |
 | `is_whitespace()` / `is_uppercase()` / `is_lowercase()` | Unicode の `White_Space`・`Uppercase`・`Lowercase` |
-| `is_ascii()` と `is_ascii_alphabetic()`、`is_ascii_alphanumeric()`、`is_ascii_digit()`、`is_ascii_hexdigit()`、`is_ascii_uppercase()`、`is_ascii_lowercase()`、`is_ascii_whitespace()` | ASCII の範囲だけで判定する。`is_ascii_whitespace` は空白・`\t`・`\n`・`\u{0C}`・`\r` |
+| `is_ascii()` と `is_ascii_alphabetic()`、`is_ascii_alphanumeric()`、`is_ascii_digit()`、`is_ascii_hexdigit()`、`is_ascii_uppercase()`、`is_ascii_lowercase()`、`is_ascii_whitespace()`、`is_ascii_control()`、`is_ascii_graphic()`、`is_ascii_punctuation()` | ASCII の範囲だけで判定する。`is_ascii_whitespace` は空白・`\t`・`\n`・`\u{0C}`・`\r`、`is_ascii_control` は `\u{0}`〜`\u{1F}` と `\u{7F}`、`is_ascii_graphic` は `!`〜`~`、`is_ascii_punctuation` はそのうち英数字以外 |
 | `is_digit(radix)` / `to_digit(radix)` | `0`〜`9` と `a`〜`z`（大文字も可）を `radix` 進の数字として読む。`radix` が 2〜36 の外なら実行時エラー |
 | `to_upper()` / `to_lower()` | `String` を返す。`'ß'.to_upper()` は `"SS"` |
 | `to_int()` | Unicode スカラー値 |

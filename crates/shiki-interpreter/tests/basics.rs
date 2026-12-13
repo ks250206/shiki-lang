@@ -176,6 +176,10 @@ fn char_classification_and_codepoints() {
         ("'a'.is_digit(1)", "invalid radix"),
         ("\"a\".splitn(-1, \",\")", "invalid splitn count"),
         ("\"a\".replacen(\"a\", \"b\", -1)", "invalid replacen count"),
+        (
+            "\"a\".repeat(900000).replacen(\"\", \"b\", 200000)",
+            "exceeds 1 MiB",
+        ),
     ] {
         let err = run(&format!("println({expr})")).unwrap_err();
         assert_eq!(err.code, "SHK-R007", "{expr}");
@@ -212,6 +216,9 @@ fn string_trimming_splitting_and_searching() {
       assert "abc".is_ascii() && !"abç".is_ascii() && "".is_ascii()
       assert "Hello".eq_ignore_case("hELLO") && "K".eq_ignore_case("\u{212A}")
       assert !"ß".eq_ignore_case("SS")
+      assert "a".repeat(1048575).replacen("a", "bb", 1).byte_len() == 1048576
+      assert '\u{7F}'.is_ascii_control() && !' '.is_ascii_graphic() && '~'.is_ascii_graphic()
+      assert '`'.is_ascii_punctuation() && !'a'.is_ascii_punctuation() && !'、'.is_ascii_punctuation()
     "#)
     .unwrap();
 }

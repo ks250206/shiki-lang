@@ -67,9 +67,12 @@ pub const METHODS: &[&str] = &[
     "is_ascii",
     "is_ascii_alphabetic",
     "is_ascii_alphanumeric",
+    "is_ascii_control",
     "is_ascii_digit",
+    "is_ascii_graphic",
     "is_ascii_hexdigit",
     "is_ascii_lowercase",
+    "is_ascii_punctuation",
     "is_ascii_uppercase",
     "is_ascii_whitespace",
     "is_digit",
@@ -561,7 +564,10 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             | "is_ascii_whitespace"
             | "is_ascii_uppercase"
             | "is_ascii_lowercase"
-            | "is_ascii_hexdigit",
+            | "is_ascii_hexdigit"
+            | "is_ascii_control"
+            | "is_ascii_graphic"
+            | "is_ascii_punctuation",
         ) => (vec![], Bool),
         (Ty::Char, "is_digit") => (vec![Int], Bool),
         (Ty::Char, "to_digit") => (vec![Int], Ty::Option(Box::new(Int))),

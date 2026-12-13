@@ -11,9 +11,7 @@ function sizedString(s, op, a, b, span) {
   if (op === "replace") {
     // Split on scalar boundaries for the empty needle. Do not interpret
     // dollar signs in the replacement as JavaScript substitution syntax.
-    const parts = a === "" ? ["", ...s, ""] : s.split(a);
-    if ((parts.length - 1) * textSize(b) > textLimit) invalid();
-    return checkedText(parts.join(b), span);
+    return replaceText(s, a, b, Infinity, span);
   }
   if (a < 0n || a > BigInt(textLimit)) invalid();
   const n = Number(a);
@@ -129,11 +127,36 @@ function splitText(s, pat, n) {
   parts.push(s.slice(start));
   return parts;
 }
+// UTF-8 length of s[start..end) without allocating.
+function utf8Length(s, start, end) {
+  let n = 0;
+  for (let i = start; i < end; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff) { n += 4; i++; }
+    else n += 3;
+  }
+  return n;
+}
+// Like the Rust runtime, fail as soon as the output would exceed 1 MiB,
+// before allocating the oversized result.
 function replaceText(s, from, to, n, span) {
-  const parts = splitText(s, from, n === Infinity ? Infinity : n + 1);
-  if ((parts.length - 1) * textSize(to) > textLimit)
-    fail(span, "SHK-R007", "invalid string count or output exceeds 1 MiB");
-  return checkedText(parts.join(to), span);
+  const invalid = () => fail(span, "SHK-R007", "invalid string count or output exceeds 1 MiB");
+  const toSize = utf8Length(to, 0, to.length);
+  let size = 0, start = 0, count = 0;
+  const pieces = [];
+  for (const i of matchOffsets(s, from)) {
+    if (count++ >= n) break;
+    size += utf8Length(s, start, i) + toSize;
+    if (size > textLimit) invalid();
+    pieces.push(s.slice(start, i), to);
+    start = i + from.length;
+  }
+  size += utf8Length(s, start, s.length);
+  if (size > textLimit) invalid();
+  pieces.push(s.slice(start));
+  return pieces.join("");
 }
 function trimMatches(s, set) {
   const chars = Array.from(s), drop = new Set(set);
@@ -176,6 +199,9 @@ function charMethod(c, op, [a], span) {
     case "is_ascii_uppercase": return /^[A-Z]$/u.test(c);
     case "is_ascii_lowercase": return /^[a-z]$/u.test(c);
     case "is_ascii_hexdigit": return /^[0-9A-Fa-f]$/u.test(c);
+    case "is_ascii_control": return code < 0x20 || code === 0x7f;
+    case "is_ascii_graphic": return code >= 0x21 && code <= 0x7e;
+    case "is_ascii_punctuation": return /^[!-\/:-@\[-`{-~]$/u.test(c);
     case "is_digit": return charDigit(c, charRadix(a, span)) >= 0;
     case "to_digit": {
       const d = charDigit(c, charRadix(a, span));

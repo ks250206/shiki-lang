@@ -361,6 +361,8 @@ assert.deepEqual(main(), {tag:"Err",error:"sync failure"});
         "'a'.is_digit(1)",
         "\"a,b\".splitn(-1, \",\")",
         "\"aa\".replacen(\"a\", \"b\", -1)",
+        "\"a\".repeat(900000).replacen(\"\", \"b\", 200000)",
+        "\"a\".repeat(1048575).replacen(\"a\", \"式\", 1)",
         "{ assert false; 1 }",
         "bad_pre(0)",
         "bad_post(1)",

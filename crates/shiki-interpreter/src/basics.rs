@@ -454,6 +454,9 @@ pub(super) fn char_method(c: char, op: &str, args: &[V], span: Span) -> Fallible
         "is_ascii_uppercase" => flag(c.is_ascii_uppercase()),
         "is_ascii_lowercase" => flag(c.is_ascii_lowercase()),
         "is_ascii_hexdigit" => flag(c.is_ascii_hexdigit()),
+        "is_ascii_control" => flag(c.is_ascii_control()),
+        "is_ascii_graphic" => flag(c.is_ascii_graphic()),
+        "is_ascii_punctuation" => flag(c.is_ascii_punctuation()),
         "is_digit" => flag(c.is_digit(radix(args, span)?)),
         "to_digit" => optional(
             c.to_digit(radix(args, span)?)

@@ -16,6 +16,19 @@ fn main() effects { Console } {
   for c in ['\u{0B}', '\u{0C}', '\u{85}'] {
     println(format("{} {} {}", c.to_int(), c.is_whitespace(), c.is_ascii_whitespace()))
   }
+  let mut ascii = ""
+  for n in 0..<130 {
+    let c = Char.from_int(n).unwrap()
+    let mut flags = 0
+    if c.is_ascii_control() { flags = flags + 1 }
+    if c.is_ascii_graphic() { flags = flags + 2 }
+    if c.is_ascii_punctuation() { flags = flags + 4 }
+    ascii = ascii + flags.to_string()
+  }
+  println(ascii)
+  println(format("{} {} {}", 'é'.is_ascii_graphic(), '、'.is_ascii_punctuation(), '\u{85}'.is_ascii_control()))
+  println("a".repeat(1048575).replacen("a", "bb", 1).byte_len())
+  println("a".repeat(1048575).replace("a", "").len())
   println(Char.from_int(65))
   println(Char.from_int(127822))
   println(Char.from_int(-1))
