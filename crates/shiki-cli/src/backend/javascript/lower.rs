@@ -993,6 +993,7 @@ impl Lower<'_> {
             | "log10"
             | "log2"
             | "hypot"
+            | "total_cmp"
             | "signum"
             | "replace"
             | "to_lower"

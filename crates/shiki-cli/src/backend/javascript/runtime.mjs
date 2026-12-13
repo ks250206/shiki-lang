@@ -466,6 +466,18 @@ function display(value) {
 
 // The sign of bits denotes signedness. Checked shifts discard shifted-out
 // bits but reject counts outside the declared width, just as checked_shl.
+// IEEE 754 totalOrder over the bit patterns: -NaN < -Inf < -0 < +0 < +Inf < +NaN.
+const totalBits = new DataView(new ArrayBuffer(8));
+function totalKey(x) {
+  totalBits.setFloat64(0, x);
+  const k = totalBits.getBigInt64(0);
+  return k < 0n ? k ^ 0x7fffffffffffffffn : k;
+}
+function totalCmp(x, y) {
+  const a = totalKey(x), b = totalKey(y);
+  return a < b ? -1n : a > b ? 1n : 0n;
+}
+
 function wrap(value, bits) {
   return bits < 0 ? BigInt.asIntN(-bits, value) : BigInt.asUintN(bits, value);
 }
@@ -999,6 +1011,7 @@ function method(ctx, v, op, args, bits, span) {
     case "sinh": case "cosh": case "log10": case "log2": return Math[op](v);
     case "atan2": return Math.atan2(v, a);
     case "hypot": return Math.hypot(v, a);
+    case "total_cmp": return totalCmp(v, a);
     case "round": {
       const integral = Math.trunc(v);
       return Math.abs(v - integral) >= 0.5 ? integral + Math.sign(v) : integral;

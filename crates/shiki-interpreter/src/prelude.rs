@@ -225,6 +225,7 @@ pub const METHODS: &[&str] = &[
     "to_upper",
     "top_k",
     "top_k_by_key",
+    "total_cmp",
     "trailing_zeros",
     "trim",
     "trim_end",
@@ -482,6 +483,7 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::String, "to_f64") => (vec![], Ty::Option(Box::new(Ty::F64))),
         (Ty::F64, "to_fixed") => (vec![Int], Ty::Option(Box::new(Ty::String))),
         (Ty::Narrow(_) | Ty::F64, "is_finite") => (vec![], Bool),
+        (Ty::Narrow(_) | Ty::F64, "total_cmp") => (vec![ty.clone()], Int),
         (Ty::Narrow(_) | Ty::Fixed(_), "to_f64") => (vec![], Ty::F64),
         (Ty::F64, op) if let Some(dt) = Dtype::conversion(op) => (vec![], Ty::Narrow(dt)),
         (Int | Ty::String, op) if let Some(w) = Width::conversion(op) => {

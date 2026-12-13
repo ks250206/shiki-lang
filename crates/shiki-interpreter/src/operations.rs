@@ -1029,6 +1029,17 @@ pub(crate) trait Operations: Sized {
             (Value::Lit(Literal::Float(x)) | Value::Tracked(x, _), "is_finite") => {
                 Value::Lit(Literal::Bool(x.is_finite()))
             }
+            // IEEE 754 totalOrder: -NaN < -Inf < ... < -0 < +0 < ... < +Inf < +NaN.
+            (
+                Value::Lit(Literal::Float(x) | Literal::Narrow(_, x)) | Value::Tracked(x, _),
+                "total_cmp",
+            ) => {
+                let y = match &args[0] {
+                    Value::Lit(Literal::Narrow(_, y)) => *y,
+                    other => other.float().expect("checked float argument"),
+                };
+                Value::Lit(Literal::Int(x.total_cmp(&y) as i64))
+            }
             (Value::Array(xs, _), "coordinates") => {
                 use shiki_syntax::Numeric;
                 // The static array element type already guarantees one dimension.

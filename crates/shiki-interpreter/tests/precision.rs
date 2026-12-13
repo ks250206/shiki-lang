@@ -265,3 +265,18 @@ fn narrow_floats_display_the_shortest_decimal_of_their_width() {
         assert_eq!(Dtype::F16.round(shown), x, "{bits:#x}");
     }
 }
+
+#[test]
+fn total_cmp_orders_every_float_including_signed_zero_and_infinity() {
+    let out = run(r#"
+        println((-0.0).total_cmp(0.0))
+        println(0.0.total_cmp(-0.0))
+        println(2.5.total_cmp(2.5))
+        println((-1.0 / 0.0).total_cmp(-1.0e308))
+        println(1.0f32.total_cmp(0.5f32))
+        println((-0.0f16).total_cmp(0.0f16))
+        println([3.0, -0.0, 1.0 / 0.0, 0.0, -2.0].sort_by(fn(a: F64, b: F64) { a.total_cmp(b) }))
+    "#)
+    .unwrap();
+    assert_eq!(out, "-1\n1\n0\n-1\n1\n-1\n[-2, -0, 0, 3, inf]\n");
+}
