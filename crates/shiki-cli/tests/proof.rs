@@ -236,6 +236,7 @@ const ARRAY_OK: &[&str] = &[
     "fn grow(a:Array[Int])->Array[Int]\nensures result.len()==a.len()+1 && result.is_permutation_of(a.push(0))\n{a.push(0)}\nfn f(a:Array[Int])->Array[Int]\nensures result.len()==a.len()+2\n{grow(grow(a))}",
     "fn f(n:Int)->Array[Int]\nrequires n>=0 && n<100\nensures result.len()==n\nensures forall k: Int :: 0<=k && k<n ==> result[k]==k\n{let mut out=[]\nfor i in 0..<n\ninvariant out.len()==i\ninvariant forall k: Int :: 0<=k && k<i ==> out[k]==k\n{out=out.push(i)}\nout}",
     "fn f(xs:Array[Int])->Array[Int]\nensures result.len()<=xs.len()\nensures forall k: Int :: 0<=k && k<result.len() ==> result[k]>0\n{let mut out=[]\nfor i in 0..<xs.len()\ninvariant out.len()<=i\ninvariant forall k: Int :: 0<=k && k<out.len() ==> out[k]>0\n{if xs[i]>0 {out=out.push(xs[i])}}\nout}",
+    "fn f()->Int\nensures result==3\n{let mut a=[1]\na[{a[0]=2\n0}]+=1\na[0]}",
 ];
 
 /// Wrong array programs: never `proven`, each with the violated obligation.
@@ -295,6 +296,14 @@ const ARRAY_BAD: &[(&str, &str)] = &[
     (
         "fn grow(a:Array[Int])->Array[Int]\nensures result.len()==a.len()+1\n{a.push(0)}\nfn f(a:Array[Int])->Array[Int]\nensures result.is_permutation_of(a)\n{grow(a)}",
         "postcondition",
+    ),
+    (
+        "fn f()\n{let mut a=[1]\na[{a[0]=2\n0}]+=1\nassert a[0]==2}",
+        "assertion",
+    ),
+    (
+        "fn f()->Array[Int]\n{let mut a=[1]\na[{a=[]\n0}]=2\na}",
+        "array bounds",
     ),
 ];
 

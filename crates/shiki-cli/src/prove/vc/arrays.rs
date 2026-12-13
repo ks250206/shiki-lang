@@ -568,10 +568,10 @@ impl<'a> Vc<'a> {
         if self.terms {
             return Err("array assignment is unsupported in proof terms");
         }
-        let (current, mutable) = self
+        let mutable = self
             .arrays
             .get(&name.text)
-            .cloned()
+            .map(|(_, mutable)| *mutable)
             .ok_or("unbound assignment")?;
         if !mutable {
             return Err("assignment to an immutable array");
@@ -585,6 +585,10 @@ impl<'a> Vc<'a> {
             return Ok(());
         };
         let i = self.expr(index)?;
+        // Reload after evaluating the index: the index expression itself may
+        // have mutated or replaced `name` before bounds checking and reading
+        // the old element (matches eval.rs and backend.rs).
+        let (current, _) = self.arrays[&name.text].clone();
         let inside = |a: &ArrayTerm| format!("(and (<= 0 {i}) (< {i} {}))", a.len);
         self.require(inside(&current), index.span, "array bounds");
         let old = if op == "=" {
@@ -724,6 +728,18 @@ mod tests {
         );
         assert_eq!(count(&q, "array bounds"), 1);
         assert_eq!(count(&q, "overflow"), 1);
+        // An index expression that mutates the array must be reflected before
+        // bounds checking and reading the old element in a compound update.
+        let q = query("fn f()->Int\nensures result==3\n{let mut a=[1]\na[{a[0]=2\n0}]+=1\na[0]}");
+        assert!(
+            !q.smt.contains("(select a0 0)") && q.smt.contains("(select a2 0)"),
+            "{}",
+            q.smt
+        );
+        // An index expression that replaces the array with an empty one checks
+        // bounds against the reloaded array length (0), not the pre-index length.
+        let q = query("fn f()->Array[Int]\n{let mut a=[1]\na[{a=[]\n0}]=2\na}");
+        assert!(q.smt.contains("(< 0 0)"), "{}", q.smt);
     }
 
     #[test]
