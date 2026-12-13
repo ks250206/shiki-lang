@@ -93,6 +93,7 @@ shiki run client.shiki --policy client.json
 | 呼び出し | `Ok` に入る値 | 必要な許可 |
 | --- | --- | --- |
 | `Https.get(name, address, path)` | 証明書を検証した相手からの本文 | `tls` の名前と接続先の組、`network` |
+| `Smtp.send(name, address, from, recipients, message)` | DATA の終わりに対するサーバーの応答行。[std.email](../../guide/email/) から使う | `smtp` の名前と接続先の組、`network` |
 | `Dns.resolve(name, port)` | 許可された接続先だけの `Array[String]` | `dns`、`network` |
 | `WebSocket.exchange(address, path, message)` | 最初のテキスト返信 | `network` |
 | `WebSocket.connect(address, path)` | `WebSocket` | `network` |

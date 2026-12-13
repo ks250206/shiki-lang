@@ -2,11 +2,13 @@
 //! Resolving a name never authorizes an address. TLS connects to an exact
 //! granted numeric address, with a separately granted certificate identity.
 mod http3;
+mod smtp;
 mod tcp;
 
 use super::{Control, Error, LIMIT, Policy, Result, Value, files, http, string, text};
 use serde::Deserialize;
 use shiki_syntax::Literal;
+pub(super) use smtp::Grant as SmtpGrant;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,

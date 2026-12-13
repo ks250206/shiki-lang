@@ -69,6 +69,8 @@ pub struct Policy {
     listen: Vec<SocketAddr>,
     http_clients: network::HttpClients,
     tls: Vec<network::Endpoint>,
+    /// SMTP submission servers, their security and credential sources (ADR 0076).
+    smtp: Vec<network::SmtpGrant>,
     tls_listen: Vec<network::Identity>,
     ai: Option<Ai>,
     ai_embed: Option<Ai>,
@@ -332,6 +334,7 @@ impl Policy {
                     | "WebSocket"
                     | "Rpc"
                     | "Dns"
+                    | "Smtp"
                     | "Ai"
                     | "WebRtc"
             )
@@ -536,6 +539,9 @@ impl Policy {
         let denied = || -> Error { format!("permission denied: {name}").into() };
         if matches!(name, "Https.get" | "Dns.resolve") {
             return self.network_op(name, a).await;
+        }
+        if name == "Smtp.send" {
+            return self.smtp_send(a).await;
         }
         if name == "Http3.request" {
             return self.http3_request(a).await;

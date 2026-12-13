@@ -551,8 +551,6 @@ fn main() effects { Console } { println(run()) }
 }
 
 #[test]
-<<<<<<< HEAD
-<<<<<<< HEAD
 #[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn portable_random_streams_agree_bit_for_bit() {
     // Issue #119: one SplitMix64 kernel and one fdlibm log/exp/cos on every
@@ -848,4 +846,98 @@ p1=0.032787,p8=0.032258,p2=0.031746,p7=0.031250)\n"
     );
     assert_eq!(outputs[1], outputs[0], "native");
     assert_eq!(outputs[2], outputs[0], "wasm");
+}
+
+#[test]
+fn smtp_sending_reports_a_clear_error_outside_the_interpreter() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.email
+async fn main() effects { Console, Async, Network } {
+  let from = email.address("", "a@example.com").unwrap()
+  let m = email.message(from, [from], "hi").with_text("x")
+  println(await email.send(email.smtp_server("mail.test", "127.0.0.1:2525"), m))
+}"#,
+    )
+    .unwrap();
+    for args in [
+        &["run", "main.shiki", "--target", "native", "--format=json"][..],
+        &["run", "main.shiki", "--target", "wasm", "--format=json"],
+        &["build", "main.shiki", "--target", "js", "--format=json"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let diagnostic: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(diagnostic["code"], "SHK-B001", "{args:?}: {diagnostic}");
+        assert!(
+            diagnostic["message"]
+                .as_str()
+                .unwrap()
+                .contains("Smtp.send"),
+            "{diagnostic}"
+        );
+    }
+    assert!(!dir.path().join("main.js").exists());
+}
+
+#[test]
+#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
+fn portable_email_formatting_and_parsing_agree() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"
+import std.email
+import std.hash
+
+fn run() -> Result[String, String] {
+  assert email.is_valid_address("\"Doe, J.\" <j@example.com>")
+  assert !email.is_valid_address("a@b.com\r\nBcc: c@d.com")
+  let from = email.address("山田 太郎", "taro@example.jp")?
+  let to = email.validate_address("Bob <bob@example.com>")?
+  let file = email.attachment("報告書.csv", "text/csv; charset=utf-8", Bytes.utf8("a,b\n1,2\n")?)?
+  let m = email.message(from, [to], "【重要】日本語の件名 🎉").with_text("こんにちは\n.dot\n").with_html("<p>Hi</p>").with_attachment(file).with_date(email.format_date(1797132105, 540)?).with_message_id("<p1@example.jp>")
+  let raw = email.format_message(m)?
+  let p = email.parse_message(raw)?
+  assert p.subject == Some("【重要】日本語の件名 🎉")
+  assert p.text == Some("こんにちは\n.dot\n")
+  assert p.html == Some("<p>Hi</p>")
+  assert p.attachments[0].filename == Some("報告書.csv")
+  assert email.decode_header("=?iso-2022-jp?B?GyRCRnxLXDhsGyhC?= =?ISO-8859-1?Q?Andr=E9?=") == "日本語André"
+  assert email.decode_quoted_printable("caf=C3=A9=\r\n!")? == Bytes.utf8("café!")?
+  assert email.parse_message("Subject: x\r\nContent-Type: multipart/mixed\r\n\r\n").is_err()
+  Ok(p.from.unwrap().to_string() + " " + hash.sha256(Bytes.utf8(raw)?)?)
+}
+
+fn main() effects { Console } { println(run()) }
+"#,
+    )
+    .unwrap();
+    let mut outputs = vec![];
+    for target in ["interpreter", "native", "wasm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", "main.shiki", "--target", target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            text.starts_with("Ok(山田 太郎 <taro@example.jp> "),
+            "{target}: {text}"
+        );
+        outputs.push(text);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    assert_eq!(outputs[0], outputs[2]);
 }

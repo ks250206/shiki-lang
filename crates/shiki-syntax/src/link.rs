@@ -84,6 +84,7 @@ pub fn standard_module(path: &str) -> Option<&'static str> {
         "std.ip" => Some(include_str!("../std/ip.shiki")),
         "std.otp" => Some(include_str!("../std/otp.shiki")),
         "std.mime" => Some(include_str!("../std/mime.shiki")),
+        "std.email" => Some(include_str!("../std/email.shiki")),
         "std.cache" => Some(include_str!("../std/cache.shiki")),
         "std.ini" => Some(include_str!("../std/ini.shiki")),
         "std.expr" => Some(include_str!("../std/expr.shiki")),

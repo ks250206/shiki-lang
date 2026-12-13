@@ -1211,6 +1211,11 @@ impl Checker<'_> {
             "Http.close" => ("Network", vec![Ty::Resource("HttpServer")], Ty::Unit),
             "Dns.resolve" => ("Network", vec![Str, Int], Ty::Array(Box::new(Str))),
             "Https.get" => ("Network", vec![Str, Str, Str], Str),
+            "Smtp.send" => (
+                "Network",
+                vec![Str, Str, Str, Ty::Array(Box::new(Str)), Str],
+                Str,
+            ),
             "Http.serve_once" => (
                 "Network",
                 vec![Str, Ty::pure_fn(vec![Str, Str, Str], Box::new(Str))],

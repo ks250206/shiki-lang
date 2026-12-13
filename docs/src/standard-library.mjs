@@ -79,6 +79,7 @@ const descriptions = {
   schema: ['formats', 'std.serde.Value に対する純粋な JSON Schema バリデーターと構造化エラー経路報告。'],
   ip: ['http-server', 'IPv4/IPv6 アドレスと CIDR サブネットのパース、RFC 5952 圧縮表記、アドレス種別判定と包含検査。'],
   otp: ['crypto', 'RFC 4648 Base32、RFC 4226 HOTP・RFC 6238 TOTP（SHA-1/SHA-256）の定数時間検証と otpauth URI 変換。'],
+  email: ['email', 'RFC 5322 のアドレス検証、日本語ヘッダー（RFC 2047）と添付を含むメッセージの組み立て・解析、ポリシーで許可した SMTP サーバーへの送信。'],
   mime: ['http-server', 'MIME メディア型のパース、拡張子からの推定、RFC 9110 Accept ヘッダーの品質値付きネゴシエーション。'],
   cache: ['web-apps', '明示時刻ベースの純粋 TTL+LRU キャッシュ、Cache-Control ヘッダー解析と ETag 生成・照合。'],
   ini: ['formats', 'セクション・コメント・引用値に対応する純粋な INI / .cfg 設定ファイルのパースとシリアライズ。'],

@@ -1,0 +1,1603 @@
+module std.email
+
+import std.mime
+
+// Pure RFC 5322 / 2045–2047 / 2231 message building, parsing and address
+// validation (ADR 0076). Only `send` and `send_raw` touch the host: they need
+// the Network effect and an `smtp` grant in the policy. Credentials belong to
+// the policy and never pass through the program.
+
+// ---------------------------------------------------------------- limits
+
+fn message_limit() -> Int { 10485760 }
+fn header_line_limit() -> Int { 998 }
+
+// ---------------------------------------------------------------- bytes
+
+fn is_alpha(b: Int) -> Bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+fn is_digit(b: Int) -> Bool { b >= 48 && b <= 57 }
+
+// RFC 5322 atext.
+fn is_atext(b: Int) -> Bool {
+  is_alpha(b) || is_digit(b) || b == 33 || (b >= 35 && b <= 39) || b == 42 || b == 43 || b == 45 || b == 47 || b == 61 || b == 63 || (b >= 94 && b <= 96) || (b >= 123 && b <= 126)
+}
+
+fn is_ws(b: Int) -> Bool { b == 32 || b == 9 }
+
+// C0 controls (including CR, LF and NUL) and DEL. Tab is allowed only where
+// the caller says so.
+fn is_control(b: Int) -> Bool { (b < 32 && b != 9) || b == 127 }
+
+fn hex_digit(n: Int) -> Int { if n < 10 { 48 + n } else { 55 + n } }
+
+fn hex_value(b: Int) -> Int {
+  if b >= 48 && b <= 57 { return b - 48 }
+  if b >= 65 && b <= 70 { return b - 55 }
+  if b >= 97 && b <= 102 { return b - 87 }
+  -1
+}
+
+fn utf8(text: String) -> Result[Array[Int], String] { Bytes.utf8(text) }
+
+fn ascii(data: Array[Int]) -> Result[String, String] { Bytes.from_utf8(data) }
+
+fn sub(b: Array[Int], s: Int, e: Int) -> Array[Int] {
+  if s >= e { return [] }
+  b.slice(s, e).unwrap_or([])
+}
+
+fn text_of(b: Array[Int], s: Int, e: Int) -> Result[String, String] { Bytes.from_utf8(sub(b, s, e)) }
+
+fn trim_start(b: Array[Int], s: Int, e: Int) -> Int {
+  let mut i = s
+  while i < e && is_ws(b[i]) { i += 1 }
+  i
+}
+
+fn trim_end(b: Array[Int], s: Int, e: Int) -> Int {
+  let mut j = e
+  while j > s && is_ws(b[j - 1]) { j -= 1 }
+  j
+}
+
+// Rejects CR, LF, NUL and the other controls: the only way a value could
+// start a new header line or smuggle an SMTP command.
+fn reject_controls(text: String, what: String) -> Result[Unit, String] {
+  for b in utf8(text)? {
+    if is_control(b) { return Err(what + " contains a control character (CR, LF or NUL are not allowed)") }
+  }
+  Ok(())
+}
+
+fn is_printable_ascii(text: String) -> Result[Bool, String] {
+  for b in utf8(text)? {
+    if b < 32 || b > 126 { return Ok(false) }
+  }
+  Ok(true)
+}
+
+// ---------------------------------------------------------------- addresses
+
+fn valid_dot_atom(text: String) -> Bool {
+  let b = utf8(text).unwrap_or([])
+  if b.is_empty() || b[0] == 46 || b[b.len() - 1] == 46 { return false }
+  let mut prev_dot = false
+  for c in b {
+    if c == 46 {
+      if prev_dot { return false }
+      prev_dot = true
+    } else {
+      if !is_atext(c) { return false }
+      prev_dot = false
+    }
+  }
+  true
+}
+
+// A quoted local part as written on the wire, including the quotes.
+fn valid_quoted_local(text: String) -> Bool {
+  let b = utf8(text).unwrap_or([])
+  if b.len() < 2 || b[0] != 34 || b[b.len() - 1] != 34 { return false }
+  let mut i = 1
+  while i < b.len() - 1 {
+    let c = b[i]
+    if c == 92 {
+      if i + 1 >= b.len() - 1 { return false }
+      let next = b[i + 1]
+      if next < 32 || next > 126 { return false }
+      i += 2
+      continue
+    }
+    if c < 32 || c > 126 || c == 34 { return false }
+    i += 1
+  }
+  true
+}
+
+fn valid_local(local: String) -> Bool {
+  if local.byte_len() == 0 || local.byte_len() > 64 { return false }
+  if local.starts_with("\"") { valid_quoted_local(local) } else { valid_dot_atom(local) }
+}
+
+fn valid_label(b: Array[Int]) -> Bool {
+  if b.is_empty() || b.len() > 63 || b[0] == 45 || b[b.len() - 1] == 45 { return false }
+  for c in b {
+    if !(is_alpha(c) || is_digit(c) || c == 45) { return false }
+  }
+  true
+}
+
+fn valid_ipv4(text: String) -> Bool {
+  let parts = text.split(".")
+  if parts.len() != 4 { return false }
+  for p in parts {
+    if p.is_empty() || p.len() > 3 { return false }
+    for c in utf8(p).unwrap_or([]) {
+      if !is_digit(c) { return false }
+    }
+    let n = p.to_int().unwrap_or(256)
+    if n > 255 { return false }
+  }
+  true
+}
+
+fn valid_domain_literal(text: String) -> Bool {
+  if !text.starts_with("[") || !text.ends_with("]") || text.len() < 3 { return false }
+  let inner = text.substring(1, text.len() - 1).unwrap_or("")
+  if valid_ipv4(inner) { return true }
+  if !inner.starts_with("IPv6:") || inner.len() < 7 { return false }
+  let rest = inner.substring(5, inner.len()).unwrap_or("")
+  let mut colons = 0
+  for c in utf8(rest).unwrap_or([]) {
+    if c == 58 { colons += 1 } else if !(hex_value(c) >= 0 || c == 46) { return false }
+  }
+  colons >= 2 && colons <= 7
+}
+
+fn valid_domain(domain: String) -> Bool {
+  if domain.byte_len() == 0 || domain.byte_len() > 253 { return false }
+  if domain.starts_with("[") { return valid_domain_literal(domain) }
+  for label in domain.split(".") {
+    if !valid_label(utf8(label).unwrap_or([])) { return false }
+  }
+  true
+}
+
+fn valid_name(name: Option[String]) -> Bool {
+  match name {
+    None => true,
+    Some(n) => {
+      if n.is_empty() || n.byte_len() > 512 { return false }
+      for c in utf8(n).unwrap_or([0]) {
+        if is_control(c) || c == 9 { return false }
+      }
+      true
+    }
+  }
+}
+
+// A mailbox: an optional display name and an RFC 5322 addr-spec. The local
+// part is kept as written (a dot-atom, or a quoted string with its quotes).
+// Internationalized (SMTPUTF8) addresses are not supported: use an ASCII
+// local part and an A-label (punycode) domain. Display names may be any
+// Unicode text without control characters.
+pub struct Address {
+  pub name: Option[String],
+  pub local: String,
+  pub domain: String,
+  invariant valid_name(name) && valid_local(local) && valid_domain(domain) && local.byte_len() + domain.byte_len() < 254
+}
+
+fn check_spec(local: String, domain: String) -> Result[Unit, String] {
+  if local.byte_len() == 0 { return Err("address has an empty local part") }
+  if local.byte_len() > 64 { return Err("address local part exceeds 64 octets") }
+  if !valid_local(local) { return Err("invalid address local part") }
+  for c in utf8(domain)? {
+    if c > 127 { return Err("address domain must be ASCII (use the punycode A-label form)") }
+  }
+  if !valid_domain(domain) { return Err("invalid address domain") }
+  if local.byte_len() + domain.byte_len() >= 254 { return Err("address exceeds 254 octets") }
+  Ok(())
+}
+
+// Index of the separating '@' of an addr-spec, outside any quoted local part.
+fn spec_at(b: Array[Int], s: Int, e: Int) -> Option[Int] {
+  let mut in_quote = false
+  let mut i = s
+  let mut at: Option[Int] = None
+  while i < e {
+    let c = b[i]
+    if in_quote {
+      if c == 92 { i += 2; continue }
+      if c == 34 { in_quote = false }
+    } else if c == 34 {
+      in_quote = true
+    } else if c == 64 {
+      at = Some(i)
+    }
+    i += 1
+  }
+  at
+}
+
+fn parse_spec(b: Array[Int], s: Int, e: Int) -> Result[(String, String), String] {
+  let s1 = trim_start(b, s, e)
+  let e1 = trim_end(b, s1, e)
+  if s1 >= e1 { return Err("empty address") }
+  let at = spec_at(b, s1, e1).ok_or("address has no '@'")?
+  let local = text_of(b, s1, at)?
+  let domain = text_of(b, at + 1, e1)?
+  for c in sub(b, s1, at) {
+    if c > 127 { return Err("address local part must be ASCII (SMTPUTF8 is not supported)") }
+  }
+  check_spec(local, domain)?
+  Ok((local, domain))
+}
+
+// Unquotes a display name. Encoded words are decoded only when parsing
+// received headers; validation of user input keeps the text as given.
+fn parse_display(b: Array[Int], s: Int, e: Int, decode: Bool) -> Result[Option[String], String] {
+  let s1 = trim_start(b, s, e)
+  let e1 = trim_end(b, s1, e)
+  if s1 >= e1 { return Ok(None) }
+  let mut out: Array[Int] = []
+  let mut i = s1
+  let mut in_quote = false
+  while i < e1 {
+    let c = b[i]
+    if in_quote {
+      if c == 92 && i + 1 < e1 {
+        out = out.push(b[i + 1])
+        i += 2
+        continue
+      }
+      if c == 34 { in_quote = false } else { out = out.push(c) }
+    } else if c == 34 {
+      in_quote = true
+    } else {
+      if c == 60 || c == 62 || c == 64 || c == 44 || c == 59 || c == 58 || c == 92 {
+        if !decode { return Err("display name contains a special character; quote it") }
+      }
+      out = out.push(c)
+    }
+    i += 1
+  }
+  if in_quote { return Err("unterminated quoted display name") }
+  let raw = ascii(out).map_err(fn(e: String) { "display name is not UTF-8" })?
+  let mut name = if decode { sanitize(decode_header(raw)) } else { raw }
+  name = name.trim()
+  if name.is_empty() { return Ok(None) }
+  if name.byte_len() > 512 { return Err("display name exceeds 512 bytes") }
+  Ok(Some(name))
+}
+
+// Replaces controls in decoded header text by spaces, so that a received
+// encoded word cannot reintroduce CR or LF.
+fn sanitize(text: String) -> String {
+  let b = utf8(text).unwrap_or([])
+  let mut changed = false
+  let mut out = b
+  for i in 0..<out.len() {
+    if is_control(out[i]) || out[i] == 9 {
+      out[i] = 32
+      changed = true
+    }
+  }
+  if !changed { return text }
+  ascii(out).unwrap_or("")
+}
+
+fn parse_mailbox(b: Array[Int], s: Int, e: Int, decode: Bool) -> Result[Address, String] {
+  let s1 = trim_start(b, s, e)
+  let e1 = trim_end(b, s1, e)
+  if s1 >= e1 { return Err("empty address") }
+  if b[e1 - 1] != 62 {
+    let spec = parse_spec(b, s1, e1)?
+    return Address.try_from(None, spec.0, spec.1)
+  }
+  let mut in_quote = false
+  let mut lt = -1
+  let mut i = s1
+  while i < e1 {
+    let c = b[i]
+    if in_quote {
+      if c == 92 { i += 2; continue }
+      if c == 34 { in_quote = false }
+    } else if c == 34 {
+      in_quote = true
+    } else if c == 60 {
+      lt = i
+      break
+    }
+    i += 1
+  }
+  if lt < 0 { return Err("unbalanced angle brackets in address") }
+  for j in (lt + 1)..<(e1 - 1) {
+    if b[j] == 60 || b[j] == 62 { return Err("unbalanced angle brackets in address") }
+  }
+  let name = parse_display(b, s1, lt, decode)?
+  let spec = parse_spec(b, lt + 1, e1 - 1)?
+  Address.try_from(name, spec.0, spec.1)
+}
+
+// Validates `local@domain` or `Display Name <local@domain>` (RFC 5322
+// mailbox). CR, LF, NUL and other controls are always rejected.
+pub fn validate_address(text: String) -> Result[Address, String] {
+  if text.byte_len() > header_line_limit() { return Err("address exceeds 998 bytes") }
+  reject_controls(text, "address")?
+  let b = utf8(text)?
+  parse_mailbox(b, 0, b.len(), false)
+}
+
+pub fn is_valid_address(text: String) -> Bool { validate_address(text).is_ok() }
+
+// Builds a mailbox from a display name (any Unicode text; empty for none)
+// and a bare addr-spec.
+pub fn address(name: String, email: String) -> Result[Address, String] {
+  reject_controls(name, "display name")?
+  reject_controls(email, "address")?
+  if name.contains("\t") { return Err("display name contains a control character (CR, LF or NUL are not allowed)") }
+  let b = utf8(email)?
+  let spec = parse_spec(b, 0, b.len())?
+  let trimmed = name.trim()
+  if trimmed.byte_len() > 512 { return Err("display name exceeds 512 bytes") }
+  Address.try_from(if trimmed.is_empty() { None } else { Some(trimmed) }, spec.0, spec.1)
+}
+
+// Splits a received address-list header (To, Cc, From, …) into mailboxes.
+// Comments are dropped, groups are flattened and encoded words in display
+// names are decoded. An entry that is not a valid mailbox is an error.
+pub fn parse_address_list(text: String) -> Result[Array[Address], String] {
+  if text.byte_len() > 65536 { return Err("address list exceeds 64 KiB") }
+  let b = utf8(text)?
+  let mut clean: Array[Int] = []
+  let mut i = 0
+  let mut in_quote = false
+  let mut depth = 0
+  while i < b.len() {
+    let c = b[i]
+    if is_control(c) { clean = clean.push(32); i += 1; continue }
+    if in_quote {
+      clean = clean.push(c)
+      if c == 92 && i + 1 < b.len() { clean = clean.push(b[i + 1]); i += 2; continue }
+      if c == 34 { in_quote = false }
+    } else if depth > 0 {
+      if c == 92 { i += 2; continue }
+      if c == 40 { depth += 1; if depth > 16 { return Err("comments nested too deeply") } }
+      if c == 41 { depth -= 1; if depth == 0 { clean = clean.push(32) } }
+    } else if c == 40 {
+      depth = 1
+    } else {
+      if c == 34 { in_quote = true }
+      clean = clean.push(c)
+    }
+    i += 1
+  }
+  if in_quote || depth > 0 { return Err("unterminated quoted string or comment in address list") }
+  let mut out: Array[Address] = []
+  let mut start = 0
+  let mut angle = false
+  i = 0
+  in_quote = false
+  while i <= clean.len() {
+    let c = if i < clean.len() { clean[i] } else { 44 }
+    if in_quote {
+      if c == 92 { i += 2; continue }
+      if c == 34 { in_quote = false }
+    } else if c == 34 {
+      in_quote = true
+    } else if c == 60 {
+      angle = true
+    } else if c == 62 {
+      angle = false
+    } else if c == 58 && !angle {
+      // Group name: `name: a, b;`. Drop the name.
+      start = i + 1
+    } else if (c == 44 || c == 59) && !angle {
+      let s = trim_start(clean, start, i)
+      let e = trim_end(clean, s, i)
+      if s < e {
+        out = out.push(parse_mailbox(clean, s, e, true)?)
+        if out.len() > 1000 { return Err("address list has more than 1000 entries") }
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+  Ok(out)
+}
+
+fn needs_quotes(name: String) -> Bool {
+  if name.starts_with(" ") || name.ends_with(" ") { return true }
+  for c in utf8(name).unwrap_or([]) {
+    if c == 34 || c == 40 || c == 41 || c == 44 || c == 46 || c == 58 || c == 59 || c == 60 || c == 62 || c == 64 || c == 91 || c == 92 || c == 93 { return true }
+  }
+  false
+}
+
+fn display_wire(name: String) -> Result[String, String] {
+  if !is_printable_ascii(name)? || name.contains("=?") {
+    return Ok(encode_words(name, "\r\n "))
+  }
+  let mut atoms = true
+  for c in utf8(name)? {
+    if !(is_atext(c) || c == 32) { atoms = false }
+  }
+  if atoms && !name.starts_with(" ") && !name.ends_with(" ") { return Ok(name) }
+  Ok("\"" + name.replace("\\", "\\\\").replace("\"", "\\\"") + "\"")
+}
+
+impl Address {
+  // The addr-spec `local@domain`, as used in the SMTP envelope.
+  pub fn email(self: Self) -> String { self.local + "@" + self.domain }
+
+  // A readable `Name <local@domain>` form. Use `format_message` for wire
+  // headers: it applies RFC 2047 encoding where needed.
+  pub fn to_string(self: Self) -> String {
+    match self.name {
+      None => self.email(),
+      Some(n) => {
+        let shown = if needs_quotes(n) { "\"" + n.replace("\\", "\\\\").replace("\"", "\\\"") + "\"" } else { n }
+        shown + " <" + self.email() + ">"
+      }
+    }
+  }
+
+  fn wire(self: Self) -> Result[String, String] {
+    match self.name {
+      None => Ok(self.email()),
+      Some(n) => Ok(display_wire(n)? + " <" + self.email() + ">"),
+    }
+  }
+}
+
+// ---------------------------------------------------------------- RFC 2047
+
+// Encodes text as UTF-8 "B" encoded words of at most 75 characters each,
+// without splitting a character. ASCII text without "=?" is returned as is.
+pub fn encode_header(text: String) -> String {
+  if is_printable_ascii(text).unwrap_or(false) && !text.contains("=?") { return text }
+  encode_words(text, " ")
+}
+
+fn encode_words(text: String, separator: String) -> String {
+  let mut words: Array[String] = []
+  let mut chunk: Array[Int] = []
+  for c in text.chars() {
+    let cb = utf8(c.to_string()).unwrap_or([])
+    if chunk.len() + cb.len() > 45 && !chunk.is_empty() {
+      words = words.push("=?UTF-8?B?" + Bytes.base64(chunk).unwrap_or("") + "?=")
+      chunk = []
+    }
+    chunk = chunk.concat(cb)
+  }
+  if !chunk.is_empty() || words.is_empty() {
+    words = words.push("=?UTF-8?B?" + Bytes.base64(chunk).unwrap_or("") + "?=")
+  }
+  words.join(separator)
+}
+
+fn chars_text(cs: Array[Char], s: Int, e: Int) -> String {
+  let mut parts: Array[String] = []
+  for i in s..<e { parts = parts.push(cs[i].to_string()) }
+  parts.join("")
+}
+
+fn pad_base64(text: String) -> String {
+  let r = text.len() % 4
+  if r == 2 { return text + "==" }
+  if r == 3 { return text + "=" }
+  text
+}
+
+fn q_decode(text: String) -> Option[Array[Int]] {
+  let b = utf8(text).unwrap_or([])
+  let mut out: Array[Int] = []
+  let mut i = 0
+  while i < b.len() {
+    let c = b[i]
+    if c == 95 {
+      out = out.push(32)
+    } else if c == 61 {
+      if i + 2 >= b.len() { return None }
+      let hi = hex_value(b[i + 1])
+      let lo = hex_value(b[i + 2])
+      if hi < 0 || lo < 0 { return None }
+      out = out.push(hi * 16 + lo)
+      i += 2
+    } else {
+      out = out.push(c)
+    }
+    i += 1
+  }
+  Some(out)
+}
+
+// Parses an encoded word starting at `cs[i] == '='`. Returns the decoded
+// text and the index after `?=`, or None to keep the text literally.
+fn encoded_word(cs: Array[Char], i: Int) -> Option[(String, Int)] {
+  let n = cs.len()
+  let mut j = i + 2
+  let cs_start = j
+  while j < n && cs[j] != '?' {
+    if cs[j] == ' ' || cs[j] == '\t' || j - cs_start > 40 { return None }
+    j += 1
+  }
+  if j + 2 >= n || j == cs_start { return None }
+  let charset = chars_text(cs, cs_start, j)
+  let enc = cs[j + 1]
+  if cs[j + 2] != '?' { return None }
+  let t_start = j + 3
+  let mut k = t_start
+  while k + 1 < n && !(cs[k] == '?' && cs[k + 1] == '=') {
+    if cs[k] == ' ' || cs[k] == '\t' || k - t_start > 1024 { return None }
+    k += 1
+  }
+  if k + 1 >= n { return None }
+  let payload = chars_text(cs, t_start, k)
+  let data = if enc == 'B' || enc == 'b' {
+    match Bytes.from_base64(pad_base64(payload)) {
+      Ok(d) => d,
+      Err(_) => return None,
+    }
+  } else if enc == 'Q' || enc == 'q' {
+    q_decode(payload)?
+  } else {
+    return None
+  }
+  let decoded = decode_charset(data, charset)?
+  Some((decoded, k + 2))
+}
+
+// Decodes RFC 2047 encoded words (B and Q) in an unstructured header value.
+// Whitespace between adjacent encoded words is removed. Words in an unknown
+// charset are kept as written.
+pub fn decode_header(value: String) -> String {
+  if !value.contains("=?") { return value }
+  let cs = value.chars().collect()
+  let n = cs.len()
+  let mut out: Array[String] = []
+  let mut pending: Array[String] = []
+  let mut last_encoded = false
+  let mut i = 0
+  while i < n {
+    if cs[i] == '=' && i + 1 < n && cs[i + 1] == '?' {
+      match encoded_word(cs, i) {
+        Some((text, next)) => {
+          if !last_encoded { out = out.concat(pending) }
+          pending = []
+          out = out.push(text)
+          last_encoded = true
+          i = next
+          continue
+        }
+        None => (),
+      }
+    }
+    let c = cs[i]
+    if c == ' ' || c == '\t' {
+      if last_encoded { pending = pending.push(c.to_string()) } else { out = out.push(c.to_string()) }
+    } else {
+      out = out.concat(pending)
+      pending = []
+      last_encoded = false
+      out = out.push(c.to_string())
+    }
+    i += 1
+  }
+  out = out.concat(pending)
+  out.join("")
+}
+
+// ---------------------------------------------------------------- charsets
+
+// JIS X 0208 row/cell to Shift_JIS (arithmetic mapping).
+fn jis_to_sjis(j1: Int, j2: Int) -> (Int, Int) {
+  let s1 = ((j1 + 1) >> 1) + (if j1 <= 94 { 112 } else { 176 })
+  let s2 = if j1 % 2 == 1 { j2 + (if j2 >= 96 { 32 } else { 31 }) } else { j2 + 126 }
+  (s1, s2)
+}
+
+// ISO-2022-JP (RFC 1468) to Shift_JIS bytes, so that Bytes.from_shift_jis
+// can decode the common Japanese mail charset without a new table.
+fn iso2022jp_to_sjis(data: Array[Int]) -> Option[Array[Int]] {
+  let mut out: Array[Int] = []
+  let mut mode = 0
+  let mut i = 0
+  while i < data.len() {
+    let b = data[i]
+    if b == 27 {
+      if i + 2 >= data.len() { return None }
+      let a = data[i + 1]
+      let c = data[i + 2]
+      if a == 40 && (c == 66 || c == 74) {
+        mode = 0
+      } else if a == 36 && (c == 64 || c == 66) {
+        mode = 1
+      } else if a == 40 && c == 73 {
+        mode = 2
+      } else {
+        return None
+      }
+      i += 3
+      continue
+    }
+    if b > 127 { return None }
+    if mode == 1 && b >= 33 && b <= 126 {
+      if i + 1 >= data.len() { return None }
+      let b2 = data[i + 1]
+      if b2 < 33 || b2 > 126 { return None }
+      let pair = jis_to_sjis(b, b2)
+      out = out.push(pair.0)
+      out = out.push(pair.1)
+      i += 2
+      continue
+    }
+    if mode == 2 && b >= 33 && b <= 95 {
+      out = out.push(b + 128)
+    } else {
+      out = out.push(b)
+    }
+    i += 1
+  }
+  Some(out)
+}
+
+fn decode_utf8_chunked(data: Array[Int]) -> Option[String] {
+  let limit = 60000
+  if data.len() <= limit { return Bytes.from_utf8(data).ok() }
+  let mut parts: Array[String] = []
+  let mut s = 0
+  while s < data.len() {
+    let mut e = (s + limit).min(data.len())
+    // Never split a UTF-8 sequence: back up over continuation bytes.
+    while e < data.len() && e > s && data[e] >= 128 && data[e] < 192 { e -= 1 }
+    if e == s { return None }
+    parts = parts.push(Bytes.from_utf8(sub(data, s, e)).ok()?)
+    s = e
+  }
+  Some(parts.join(""))
+}
+
+fn normalize_charset(charset: String) -> String {
+  let c = charset.trim().to_lower()
+  // RFC 2231 language suffix: UTF-8*ja.
+  match c.find("*") {
+    Some(star) => c.substring(0, star).unwrap_or(c),
+    None => c,
+  }
+}
+
+// Decodes bytes in a MIME charset: UTF-8, US-ASCII, ISO-8859-1,
+// Windows-1252, Shift_JIS (and CP932) and ISO-2022-JP. Returns None for an
+// unknown charset or invalid data.
+pub fn decode_charset(data: Array[Int], charset: String) -> Option[String] {
+  let c = normalize_charset(charset)
+  if c == "utf-8" || c == "utf8" || c == "us-ascii" || c == "ascii" || c == "" {
+    return decode_utf8_chunked(data)
+  }
+  if c == "iso-8859-1" || c == "latin1" || c == "l1" || c == "iso_8859-1" {
+    return Bytes.from_latin1(data).ok()
+  }
+  if c == "windows-1252" || c == "cp1252" {
+    return Bytes.from_windows1252(data).ok()
+  }
+  if c == "shift_jis" || c == "shift-jis" || c == "sjis" || c == "x-sjis" || c == "cp932" || c == "windows-31j" || c == "ms_kanji" {
+    return Bytes.from_shift_jis(data).ok()
+  }
+  if c == "iso-2022-jp" || c == "csiso2022jp" {
+    return Bytes.from_shift_jis(iso2022jp_to_sjis(data)?).ok()
+  }
+  None
+}
+
+// ---------------------------------------------------------------- transfer encodings
+
+// Quoted-printable (RFC 2045 §6.7) encoding of text. Lines are split on LF
+// (a preceding CR is dropped) and joined with CRLF; encoded lines are at
+// most 76 characters.
+pub fn quoted_printable(text: String) -> Result[String, String] {
+  let mut lines: Array[String] = []
+  for raw in text.split("\n") {
+    let line = if raw.ends_with("\r") { raw.substring(0, raw.len() - 1).unwrap_or("") } else { raw }
+    lines = lines.push(qp_line(line)?)
+  }
+  Ok(lines.join("\r\n"))
+}
+
+fn qp_line(line: String) -> Result[String, String] {
+  let b = utf8(line)?
+  let n = b.len()
+  let mut out: Array[Int] = []
+  let mut col = 0
+  for i in 0..<n {
+    let c = b[i]
+    let literal = (c >= 33 && c <= 126 && c != 61) || ((c == 32 || c == 9) && i != n - 1)
+    let width = if literal { 1 } else { 3 }
+    if col + width > 75 {
+      out = out.concat([61, 13, 10])
+      col = 0
+    }
+    if literal {
+      out = out.push(c)
+    } else {
+      out = out.concat([61, hex_digit(c >> 4), hex_digit(c & 15)])
+    }
+    col += width
+  }
+  ascii(out)
+}
+
+fn qp_decode_line(line: String, out: Array[Int]) -> Result[(Array[Int], Bool), String] {
+  let b = utf8(line)?
+  let mut e = b.len()
+  while e > 0 && is_ws(b[e - 1]) { e -= 1 }
+  let soft = e > 0 && b[e - 1] == 61
+  if soft { e -= 1 }
+  let mut acc = out
+  let mut i = 0
+  while i < e {
+    let c = b[i]
+    if c == 61 && i + 2 < e {
+      let hi = hex_value(b[i + 1])
+      let lo = hex_value(b[i + 2])
+      if hi >= 0 && lo >= 0 {
+        acc = acc.push(hi * 16 + lo)
+        i += 3
+        continue
+      }
+    }
+    acc = acc.push(c)
+    i += 1
+  }
+  Ok((acc, soft))
+}
+
+// Decodes quoted-printable text to bytes. Hard line breaks become CRLF.
+pub fn decode_quoted_printable(text: String) -> Result[Array[Int], String] {
+  let lines = split_lines(text)
+  qp_decode(lines, 0, lines.len())
+}
+
+fn qp_decode(lines: Array[String], s: Int, e: Int) -> Result[Array[Int], String] {
+  let mut out: Array[Int] = []
+  for i in s..<e {
+    let step = qp_decode_line(lines[i], out)?
+    out = step.0
+    if !step.1 && i + 1 < e { out = out.concat([13, 10]) }
+  }
+  Ok(out)
+}
+
+// Base64 with CRLF line breaks every 76 characters (RFC 2045 §6.8).
+pub fn base64_lines(data: Array[Int]) -> Result[String, String] {
+  let mut lines: Array[String] = []
+  let mut i = 0
+  while i < data.len() {
+    let end = (i + 57).min(data.len())
+    lines = lines.push(Bytes.base64(sub(data, i, end))?)
+    i = end
+  }
+  Ok(lines.join("\r\n"))
+}
+
+fn b64_decode(lines: Array[String], s: Int, e: Int) -> Result[Array[Int], String] {
+  let mut out: Array[Int] = []
+  let mut pending: Array[String] = []
+  let mut size = 0
+  for i in s..<e {
+    let line = lines[i].trim().replace(" ", "").replace("\t", "")
+    if line.is_empty() { continue }
+    pending = pending.push(line)
+    size += line.len()
+    if size % 4 == 0 {
+      out = out.concat(Bytes.from_base64(pending.join("")).map_err(fn(e: String) { "invalid base64 in MIME body" })?)
+      pending = []
+      size = 0
+    } else if size > 65536 {
+      return Err("invalid base64 in MIME body")
+    }
+  }
+  if size > 0 {
+    if size % 4 == 1 { return Err("invalid base64 in MIME body") }
+    out = out.concat(Bytes.from_base64(pad_base64(pending.join(""))).map_err(fn(e: String) { "invalid base64 in MIME body" })?)
+  }
+  Ok(out)
+}
+
+// Decodes base64 text, ignoring line breaks and whitespace.
+pub fn decode_base64(text: String) -> Result[Array[Int], String] {
+  let lines = split_lines(text)
+  b64_decode(lines, 0, lines.len())
+}
+
+// ---------------------------------------------------------------- dates and ids
+
+fn month_name(m: Int) -> String {
+  ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][m - 1]
+}
+
+fn two(n: Int) -> String { n.to_string().pad_start(2, "0") }
+
+// Formats an RFC 5322 date such as "Sun, 13 Dec 2026 10:21:45 +0900" from
+// Unix seconds and a UTC offset in minutes. The caller supplies the clock,
+// so the function stays pure.
+pub fn format_date(unix_seconds: Int, offset_minutes: Int) -> Result[String, String] {
+  if offset_minutes < -1439 || offset_minutes > 1439 { return Err("UTC offset out of range") }
+  if unix_seconds < -2208988800 || unix_seconds > 253402300799 { return Err("date out of range (1900..9999)") }
+  let local = unix_seconds + offset_minutes * 60
+  let mut days = local / 86400
+  if local % 86400 < 0 { days -= 1 }
+  let secs = local - days * 86400
+  let z = days + 719468
+  let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+  let doe = z - era * 146097
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp = (5 * doy + 2) / 153
+  let d = doy - (153 * mp + 2) / 5 + 1
+  let m = if mp < 10 { mp + 3 } else { mp - 9 }
+  let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+  let mut wd = (days + 4) % 7
+  if wd < 0 { wd += 7 }
+  let weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][wd]
+  let sign = if offset_minutes < 0 { "-" } else { "+" }
+  let off = offset_minutes.abs()
+  Ok(weekday + ", " + two(d) + " " + month_name(m) + " " + y.to_string() + " " + two(secs / 3600) + ":" + two((secs / 60) % 60) + ":" + two(secs % 60) + " " + sign + two(off / 60) + two(off % 60))
+}
+
+fn valid_message_id(id: String) -> Bool {
+  let b = utf8(id).unwrap_or([])
+  if b.len() < 5 || b.len() > 250 || b[0] != 60 || b[b.len() - 1] != 62 { return false }
+  let mut at = 0
+  for i in 1..<(b.len() - 1) {
+    let c = b[i]
+    if c < 33 || c > 126 || c == 60 || c == 62 { return false }
+    if c == 64 { at += 1 }
+  }
+  at == 1 && b[1] != 64 && b[b.len() - 2] != 64
+}
+
+// Builds `<left@domain>` for the Message-ID header. `left` is a dot-atom,
+// typically a UUID or a counter chosen by the caller.
+pub fn message_id(left: String, domain: String) -> Result[String, String] {
+  if !valid_dot_atom(left) { return Err("invalid Message-ID left part") }
+  if !valid_domain(domain) { return Err("invalid Message-ID domain") }
+  let id = "<" + left + "@" + domain + ">"
+  if !valid_message_id(id) { return Err("invalid Message-ID") }
+  Ok(id)
+}
+
+// ---------------------------------------------------------------- building
+
+pub struct Attachment {
+  pub filename: String,
+  pub content_type: String,
+  pub data: Array[Int],
+}
+
+pub struct Message {
+  pub from: Address,
+  pub to: Array[Address],
+  pub cc: Array[Address],
+  // Envelope recipients only: never written to a header.
+  pub bcc: Array[Address],
+  pub reply_to: Array[Address],
+  pub subject: String,
+  pub date: Option[String],
+  pub message_id: Option[String],
+  pub headers: Array[(String, String)],
+  pub text: Option[String],
+  pub html: Option[String],
+  pub attachments: Array[Attachment],
+}
+
+pub fn message(from: Address, to: Array[Address], subject: String) -> Message {
+  Message { from: from, to: to, cc: [], bcc: [], reply_to: [], subject: subject, date: None, message_id: None, headers: [], text: None, html: None, attachments: [] }
+}
+
+// Checks the file name and media type and returns an attachment. `data` is
+// the raw content; it is sent as base64.
+pub fn attachment(filename: String, content_type: String, data: Array[Int]) -> Result[Attachment, String] {
+  let a = Attachment { filename: filename, content_type: content_type, data: data }
+  check_attachment(a)?
+  // Native range check in chunks (Bytes.* calls have a per-call byte limit).
+  let mut i = 0
+  while i < data.len() {
+    let end = (i + 65536).min(data.len())
+    Bytes.hex(sub(data, i, end)).map_err(fn(e: String) { "attachment byte outside 0..255" })?
+    i = end
+  }
+  Ok(a)
+}
+
+fn check_attachment(a: Attachment) -> Result[Unit, String] {
+  if a.filename.trim().is_empty() || a.filename.len() > 255 { return Err("attachment file name must have 1..255 characters") }
+  reject_controls(a.filename, "attachment file name")?
+  if a.filename.contains("/") || a.filename.contains("\\") || a.filename.contains("\t") { return Err("attachment file name must not contain a path separator or tab") }
+  let mt = mime.parse(a.content_type)?
+  if mt.kind == "multipart" || mt.kind == "message" || mt.kind == "*" { return Err("attachment media type cannot be multipart/*, message/* or a wildcard") }
+  Ok(())
+}
+
+impl Message {
+  fn rebuild(self: Self, to: Array[Address], cc: Array[Address], bcc: Array[Address], reply_to: Array[Address], date: Option[String], message_id: Option[String], headers: Array[(String, String)], text: Option[String], html: Option[String], attachments: Array[Attachment]) -> Message {
+    Message { from: self.from, to: to, cc: cc, bcc: bcc, reply_to: reply_to, subject: self.subject, date: date, message_id: message_id, headers: headers, text: text, html: html, attachments: attachments }
+  }
+
+  pub fn with_text(self: Self, text: String) -> Message {
+    self.rebuild(self.to, self.cc, self.bcc, self.reply_to, self.date, self.message_id, self.headers, Some(text), self.html, self.attachments)
+  }
+
+  pub fn with_html(self: Self, html: String) -> Message {
+    self.rebuild(self.to, self.cc, self.bcc, self.reply_to, self.date, self.message_id, self.headers, self.text, Some(html), self.attachments)
+  }
+
+  pub fn with_cc(self: Self, cc: Array[Address]) -> Message {
+    self.rebuild(self.to, self.cc.concat(cc), self.bcc, self.reply_to, self.date, self.message_id, self.headers, self.text, self.html, self.attachments)
+  }
+
+  pub fn with_bcc(self: Self, bcc: Array[Address]) -> Message {
+    self.rebuild(self.to, self.cc, self.bcc.concat(bcc), self.reply_to, self.date, self.message_id, self.headers, self.text, self.html, self.attachments)
+  }
+
+  pub fn with_reply_to(self: Self, reply_to: Array[Address]) -> Message {
+    self.rebuild(self.to, self.cc, self.bcc, self.reply_to.concat(reply_to), self.date, self.message_id, self.headers, self.text, self.html, self.attachments)
+  }
+
+  pub fn with_date(self: Self, date: String) -> Message {
+    self.rebuild(self.to, self.cc, self.bcc, self.reply_to, Some(date), self.message_id, self.headers, self.text, self.html, self.attachments)
+  }
+
+  pub fn with_message_id(self: Self, id: String) -> Message {
+    self.rebuild(self.to, self.cc, self.bcc, self.reply_to, self.date, Some(id), self.headers, self.text, self.html, self.attachments)
+  }
+
+  // Adds a custom header. Name and value are checked by format_message.
+  pub fn with_header(self: Self, name: String, value: String) -> Message {
+    self.rebuild(self.to, self.cc, self.bcc, self.reply_to, self.date, self.message_id, self.headers.push((name, value)), self.text, self.html, self.attachments)
+  }
+
+  pub fn with_attachment(self: Self, a: Attachment) -> Message {
+    self.rebuild(self.to, self.cc, self.bcc, self.reply_to, self.date, self.message_id, self.headers, self.text, self.html, self.attachments.push(a))
+  }
+
+  // Envelope recipients: To, Cc and Bcc, without duplicates.
+  pub fn recipients(self: Self) -> Array[String] {
+    let mut out: Array[String] = []
+    for a in self.to.concat(self.cc).concat(self.bcc) {
+      let e = a.email()
+      if !out.contains(e) { out = out.push(e) }
+    }
+    out
+  }
+}
+
+fn managed_header(name: String) -> Bool {
+  let n = name.to_lower()
+  n == "from" || n == "to" || n == "cc" || n == "bcc" || n == "reply-to" || n == "subject" || n == "date" || n == "message-id" || n == "mime-version" || n.starts_with("content-")
+}
+
+fn check_header_name(name: String) -> Result[Unit, String] {
+  let b = utf8(name)?
+  if b.is_empty() || b.len() > 76 { return Err("header name must have 1..76 characters") }
+  for c in b {
+    if c < 33 || c > 126 || c == 58 { return Err("invalid header name: " + name.replace("\r", " ").replace("\n", " ")) }
+  }
+  if managed_header(name) { return Err("header " + name + " is set by the Message fields") }
+  Ok(())
+}
+
+// Folds an unstructured ASCII field at spaces to keep lines near 78
+// characters. A single word longer than 998 characters is an error.
+fn fold(name: String, value: String) -> Result[String, String] {
+  let first = name + ": " + value
+  if first.byte_len() <= 78 { return Ok(first) }
+  let mut lines: Array[String] = []
+  let mut cur = name + ":"
+  let mut fresh = true
+  for w in value.split(" ") {
+    if !fresh && cur.byte_len() + 1 + w.byte_len() > 78 {
+      lines = lines.push(cur)
+      cur = ""
+    }
+    cur = cur + " " + w
+    fresh = false
+  }
+  lines = lines.push(cur)
+  let out = lines.join("\r\n")
+  check_lines(out)?
+  Ok(out)
+}
+
+fn check_lines(text: String) -> Result[Unit, String] {
+  for line in text.split("\r\n") {
+    if line.byte_len() > header_line_limit() { return Err("header line exceeds 998 characters") }
+  }
+  Ok(())
+}
+
+fn unstructured(name: String, value: String) -> Result[String, String] {
+  reject_controls(value, "header " + name)?
+  if !is_printable_ascii(value.replace("\t", " "))? || value.contains("=?") {
+    let out = name + ": " + encode_words(value, "\r\n ")
+    check_lines(out)?
+    return Ok(out)
+  }
+  fold(name, value)
+}
+
+fn address_field(name: String, list: Array[Address]) -> Result[String, String] {
+  let mut parts: Array[String] = []
+  for a in list { parts = parts.push(a.wire()?) }
+  let one = name + ": " + parts.join(", ")
+  let out = if one.byte_len() <= 78 && !one.contains("\r\n") { one } else { name + ": " + parts.join(",\r\n ") }
+  check_lines(out)?
+  Ok(out)
+}
+
+fn quote_param(v: String) -> String { "\"" + v.replace("\\", "\\\\").replace("\"", "\\\"") + "\"" }
+
+fn is_attr_char(b: Int) -> Bool {
+  is_alpha(b) || is_digit(b) || b == 33 || b == 35 || b == 36 || b == 38 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96 || b == 124 || b == 126
+}
+
+// RFC 2231 extended parameter, split into continuations of at most 60
+// characters without splitting a %XX escape.
+fn extended_param(key: String, value: String) -> Result[String, String] {
+  let mut segs: Array[String] = []
+  let mut cur: Array[Int] = []
+  for b in utf8(value)? {
+    let piece = if is_attr_char(b) { [b] } else { [37, hex_digit(b >> 4), hex_digit(b & 15)] }
+    if cur.len() + piece.len() > 60 {
+      segs = segs.push(ascii(cur)?)
+      cur = []
+    }
+    cur = cur.concat(piece)
+  }
+  segs = segs.push(ascii(cur)?)
+  if segs.len() == 1 { return Ok(key + "*=UTF-8''" + segs[0]) }
+  let mut out: Array[String] = []
+  for i in 0..<segs.len() {
+    let prefix = if i == 0 { "UTF-8''" } else { "" }
+    out = out.push(key + "*" + i.to_string() + "*=" + prefix + segs[i])
+  }
+  Ok(out.join(";\r\n "))
+}
+
+fn text_part(kind: String, body: String) -> Result[String, String] {
+  Ok("Content-Type: text/" + kind + "; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n" + quoted_printable(body)?)
+}
+
+fn attachment_part(a: Attachment) -> Result[String, String] {
+  check_attachment(a)?
+  let mt = mime.parse(a.content_type)?
+  let mut ct = mt.to_string()
+  let mut disp = "Content-Disposition: attachment;\r\n "
+  if is_printable_ascii(a.filename)? {
+    ct = ct + ";\r\n name=" + quote_param(a.filename)
+    disp = disp + "filename=" + quote_param(a.filename)
+  } else {
+    let encoded = encode_words(a.filename, " ")
+    if encoded.byte_len() < 900 { ct = ct + ";\r\n name=\"" + encoded + "\"" }
+    disp = disp + extended_param("filename", a.filename)?
+  }
+  let head = "Content-Type: " + ct + "\r\n" + disp + "\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+  check_lines(head)?
+  Ok(head + base64_lines(a.data)?)
+}
+
+// "=_" cannot occur in quoted-printable or base64 output, so these fixed
+// boundaries never collide with encoded content (RFC 2045 §6.7, 2046 §5.1.1).
+fn multipart(kind: String, boundary: String, parts: Array[String]) -> String {
+  // The CRLF before each delimiter belongs to the delimiter (RFC 2046 §5.1.1).
+  let mut out: Array[String] = ["Content-Type: multipart/" + kind + ";\r\n boundary=\"" + boundary + "\"\r\n\r\n"]
+  for p in parts {
+    out = out.push("--" + boundary + "\r\n" + p + "\r\n")
+  }
+  out = out.push("--" + boundary + "--")
+  out.join("")
+}
+
+fn body(m: Message) -> Result[String, String] {
+  let mut alternatives: Array[String] = []
+  match m.text {
+    Some(t) => { alternatives = alternatives.push(text_part("plain", t)?) },
+    None => (),
+  }
+  match m.html {
+    Some(h) => { alternatives = alternatives.push(text_part("html", h)?) },
+    None => (),
+  }
+  let main = if alternatives.len() == 2 { Some(multipart("alternative", "=_shiki_alt", alternatives)) } else if alternatives.len() == 1 { Some(alternatives[0]) } else { None }
+  if m.attachments.is_empty() {
+    return Ok(main.unwrap_or(text_part("plain", "")?))
+  }
+  let mut parts: Array[String] = []
+  match main {
+    Some(p) => { parts = parts.push(p) },
+    None => (),
+  }
+  for a in m.attachments { parts = parts.push(attachment_part(a)?) }
+  Ok(multipart("mixed", "=_shiki_mixed", parts))
+}
+
+// Formats a complete RFC 5322 message with CRLF line endings. Every header
+// name and value is checked: CR, LF and NUL are rejected, non-ASCII text is
+// RFC 2047 encoded, text parts are quoted-printable and attachments base64.
+// The output is 7-bit ASCII and at most 10 MiB. Bcc is never written.
+pub fn format_message(m: Message) -> Result[String, String] {
+  if m.to.is_empty() && m.cc.is_empty() && m.bcc.is_empty() { return Err("message has no recipients") }
+  if m.to.len() + m.cc.len() + m.bcc.len() > 1000 { return Err("message has more than 1000 recipients") }
+  let mut head: Array[String] = []
+  match m.date {
+    Some(d) => {
+      reject_controls(d, "Date")?
+      if d.trim().is_empty() || d.byte_len() > 100 || !is_printable_ascii(d)? { return Err("invalid Date header") }
+      head = head.push("Date: " + d)
+    }
+    None => (),
+  }
+  head = head.push(address_field("From", [m.from])?)
+  if !m.to.is_empty() { head = head.push(address_field("To", m.to)?) }
+  if !m.cc.is_empty() { head = head.push(address_field("Cc", m.cc)?) }
+  if !m.reply_to.is_empty() { head = head.push(address_field("Reply-To", m.reply_to)?) }
+  head = head.push(unstructured("Subject", m.subject)?)
+  match m.message_id {
+    Some(id) => {
+      if !valid_message_id(id) { return Err("invalid Message-ID (expected <left@right>)") }
+      head = head.push("Message-ID: " + id)
+    }
+    None => (),
+  }
+  if m.headers.len() > 100 { return Err("more than 100 custom headers") }
+  for h in m.headers {
+    check_header_name(h.0)?
+    head = head.push(unstructured(h.0, h.1)?)
+  }
+  head = head.push("MIME-Version: 1.0")
+  let out = head.join("\r\n") + "\r\n" + body(m)?
+  if out.byte_len() > message_limit() { return Err("message exceeds 10 MiB") }
+  Ok(out)
+}
+
+// ---------------------------------------------------------------- parsing
+
+pub struct ParseOptions {
+  pub max_bytes: Int,
+  pub max_depth: Int,
+  pub max_parts: Int,
+  pub max_headers: Int,
+}
+
+// Defaults: 4 MiB, 8 nested multiparts, 64 leaf parts and 512 header
+// fields per entity.
+pub fn parse_options() -> ParseOptions {
+  ParseOptions { max_bytes: 4194304, max_depth: 8, max_parts: 64, max_headers: 512 }
+}
+
+pub struct Part {
+  // Lower-case media type without parameters, such as "text/plain".
+  pub content_type: String,
+  pub charset: Option[String],
+  pub disposition: Option[String],
+  // Untrusted: sanitize before using it as a path.
+  pub filename: Option[String],
+  pub content_id: Option[String],
+  // Content after the transfer encoding is removed.
+  pub data: Array[Int],
+  // Decoded text of a text/* part with LF line endings, or None if the
+  // charset is unknown or the data is invalid in it.
+  pub text: Option[String],
+}
+
+pub struct ParsedMessage {
+  // Unfolded header fields in order, as received (not decoded).
+  pub headers: Array[(String, String)],
+  pub from: Option[Address],
+  pub to: Array[Address],
+  pub cc: Array[Address],
+  pub subject: Option[String],
+  pub date: Option[String],
+  pub message_id: Option[String],
+  // The first inline text/plain and text/html parts.
+  pub text: Option[String],
+  pub html: Option[String],
+  pub attachments: Array[Part],
+  // Every leaf part, in order.
+  pub parts: Array[Part],
+}
+
+fn find_header(headers: Array[(String, String)], name: String) -> Option[String] {
+  let key = name.to_lower()
+  for h in headers {
+    if h.0.to_lower() == key { return Some(h.1) }
+  }
+  None
+}
+
+impl ParsedMessage {
+  // The first field with this name, unfolded and RFC 2047 decoded.
+  pub fn header(self: Self, name: String) -> Option[String] {
+    match find_header(self.headers, name) {
+      Some(v) => Some(sanitize(decode_header(v))),
+      None => None,
+    }
+  }
+
+  // Every field with this name, decoded, in order.
+  pub fn header_all(self: Self, name: String) -> Array[String] {
+    let key = name.to_lower()
+    let mut out: Array[String] = []
+    for h in self.headers {
+      if h.0.to_lower() == key { out = out.push(sanitize(decode_header(h.1))) }
+    }
+    out
+  }
+}
+
+fn split_lines(raw: String) -> Array[String] {
+  let mut out: Array[String] = []
+  for line in raw.split("\n") {
+    // Bind first: an `if` argument would make push copy the array.
+    let clean = if line.ends_with("\r") { line.substring(0, line.len() - 1).unwrap_or("") } else { line }
+    out = out.push(clean)
+  }
+  out
+}
+
+fn valid_field_name(name: String) -> Bool {
+  let b = utf8(name).unwrap_or([])
+  if b.is_empty() || b.len() > 256 { return false }
+  for c in b {
+    if c < 33 || c > 126 || c == 58 { return false }
+  }
+  true
+}
+
+// Reads header fields from lines[s..e). Returns the fields and the index of
+// the first body line (after the empty separator line).
+fn parse_headers(lines: Array[String], s: Int, e: Int, max_headers: Int) -> Result[(Array[(String, String)], Int), String] {
+  let mut fields: Array[(String, String)] = []
+  let mut name = ""
+  let mut pieces: Array[String] = []
+  let mut size = 0
+  let mut i = s
+  while i < e {
+    let line = lines[i]
+    if line.is_empty() {
+      if !name.is_empty() { fields = fields.push((name, pieces.join("").trim())) }
+      return Ok((fields, i + 1))
+    }
+    size += line.byte_len() + 2
+    if size > 262144 { return Err("header block exceeds 256 KiB") }
+    if line.starts_with(" ") || line.starts_with("\t") {
+      if name.is_empty() { return Err("malformed header: continuation line without a field") }
+      pieces = pieces.push(line)
+    } else {
+      let colon = line.find(":").ok_or("malformed header line (no ':')")?
+      let field = line.substring(0, colon).unwrap_or("").trim()
+      if !valid_field_name(field) { return Err("malformed header field name") }
+      if !name.is_empty() { fields = fields.push((name, pieces.join("").trim())) }
+      if fields.len() >= max_headers { return Err("too many header fields (limit " + max_headers.to_string() + ")") }
+      name = field
+      pieces = [line.substring(colon + 1, line.len()).unwrap_or("")]
+    }
+    i += 1
+  }
+  if !name.is_empty() { fields = fields.push((name, pieces.join("").trim())) }
+  Ok((fields, e))
+}
+
+// Splits `value; k=v; k2="v 2"` into a lower-case value and parameters with
+// lower-case names. RFC 2231 continuations and charsets are merged:
+// `filename*0*=UTF-8''a; filename*1*=b` becomes ("filename", "ab").
+fn parse_params(header: String) -> (String, Array[(String, String)]) {
+  let cs = header.chars().collect()
+  let mut segs: Array[String] = []
+  let mut cur: Array[String] = []
+  let mut in_quote = false
+  let mut i = 0
+  while i < cs.len() {
+    let c = cs[i]
+    if in_quote {
+      if c == '\\' && i + 1 < cs.len() {
+        cur = cur.push(cs[i + 1].to_string())
+        i += 2
+        continue
+      }
+      if c == '"' { in_quote = false } else { cur = cur.push(c.to_string()) }
+    } else if c == '"' {
+      in_quote = true
+    } else if c == ';' {
+      segs = segs.push(cur.join(""))
+      cur = []
+    } else {
+      cur = cur.push(c.to_string())
+    }
+    i += 1
+  }
+  segs = segs.push(cur.join(""))
+  let value = segs[0].trim().to_lower()
+  let mut plain: Array[(String, String)] = []
+  let mut ext: Array[(String, Int, Bool, String)] = []
+  for k in 1..<segs.len() {
+    let seg = segs[k].trim()
+    match seg.find("=") {
+      None => (),
+      Some(eq) => {
+        let key = seg.substring(0, eq).unwrap_or("").trim().to_lower()
+        let v = seg.substring(eq + 1, seg.len()).unwrap_or("").trim()
+        if key.contains("*") {
+          let star = key.find("*").unwrap_or(0)
+          let base = key.substring(0, star).unwrap_or("")
+          let rest = key.substring(star + 1, key.len()).unwrap_or("")
+          let encoded = rest.ends_with("*") || rest.is_empty()
+          let index_text = if rest.ends_with("*") { rest.substring(0, rest.len() - 1).unwrap_or("") } else { rest }
+          let index = if index_text.is_empty() { 0 } else { index_text.to_int().unwrap_or(-1) }
+          if index >= 0 && index < 64 { ext = ext.push((base, index, encoded, v)) }
+        } else {
+          plain = plain.push((key, v))
+        }
+      }
+    }
+  }
+  if ext.is_empty() { return (value, plain) }
+  let mut bases: Array[String] = []
+  for x in ext {
+    if !bases.contains(x.0) { bases = bases.push(x.0) }
+  }
+  let mut out = plain
+  for base in bases {
+    let mut bytes_acc: Array[Int] = []
+    let mut charset = "us-ascii"
+    let mut ok = true
+    let mut index = 0
+    let mut found = true
+    while found && index < 64 {
+      found = false
+      for x in ext {
+        if x.0 == base && x.1 == index {
+          found = true
+          let mut v = x.3
+          if x.2 {
+            if index == 0 {
+              // charset'language'value
+              let parts = v.split("'")
+              if parts.len() >= 3 {
+                charset = parts[0]
+                v = parts.slice(2, parts.len()).unwrap_or([]).join("'")
+              }
+            }
+            match pct_decode(v) {
+              Some(d) => { bytes_acc = bytes_acc.concat(d) },
+              None => { ok = false },
+            }
+          } else {
+            bytes_acc = bytes_acc.concat(utf8(v).unwrap_or([]))
+          }
+        }
+      }
+      index += 1
+    }
+    if ok {
+      match decode_charset(bytes_acc, charset) {
+        Some(text) => {
+          let mut kept: Array[(String, String)] = []
+          for p in out {
+            if p.0 != base { kept = kept.push(p) }
+          }
+          out = kept.push((base, text))
+        }
+        None => (),
+      }
+    }
+  }
+  (value, out)
+}
+
+fn pct_decode(text: String) -> Option[Array[Int]] {
+  let b = utf8(text).unwrap_or([])
+  let mut out: Array[Int] = []
+  let mut i = 0
+  while i < b.len() {
+    if b[i] == 37 {
+      if i + 2 >= b.len() { return None }
+      let hi = hex_value(b[i + 1])
+      let lo = hex_value(b[i + 2])
+      if hi < 0 || lo < 0 { return None }
+      out = out.push(hi * 16 + lo)
+      i += 3
+    } else {
+      out = out.push(b[i])
+      i += 1
+    }
+  }
+  Some(out)
+}
+
+fn param(params: Array[(String, String)], name: String) -> Option[String] {
+  for p in params {
+    if p.0 == name { return Some(p.1) }
+  }
+  None
+}
+
+fn identity_bytes(lines: Array[String], s: Int, e: Int) -> Result[Array[Int], String] {
+  let mut out: Array[Int] = []
+  for i in s..<e {
+    out = out.concat(utf8(lines[i])?)
+    if i + 1 < e { out = out.concat([13, 10]) }
+  }
+  Ok(out)
+}
+
+fn leaf(lines: Array[String], s: Int, e: Int, headers: Array[(String, String)], content_type: String, params: Array[(String, String)]) -> Result[Part, String] {
+  let cte = find_header(headers, "content-transfer-encoding").unwrap_or("7bit").trim().to_lower()
+  let data = if cte == "base64" {
+    b64_decode(lines, s, e)?
+  } else if cte == "quoted-printable" {
+    qp_decode(lines, s, e)?
+  } else {
+    identity_bytes(lines, s, e)?
+  }
+  let disp_header = find_header(headers, "content-disposition")
+  let mut disposition: Option[String] = None
+  let mut filename: Option[String] = None
+  match disp_header {
+    Some(d) => {
+      let parsed = parse_params(d)
+      if !parsed.0.is_empty() { disposition = Some(parsed.0) }
+      match param(parsed.1, "filename") {
+        Some(f) => { filename = Some(sanitize(decode_header(f))) },
+        None => (),
+      }
+    }
+    None => (),
+  }
+  if filename.is_none() {
+    match param(params, "name") {
+      Some(f) => { filename = Some(sanitize(decode_header(f))) },
+      None => (),
+    }
+  }
+  let charset = param(params, "charset")
+  let text = if content_type.starts_with("text/") {
+    match decode_charset(data, charset.unwrap_or("us-ascii")) {
+      Some(t) => Some(t.replace("\r\n", "\n")),
+      None => None,
+    }
+  } else { None }
+  let content_id = match find_header(headers, "content-id") {
+    Some(v) => Some(sanitize(v)),
+    None => None,
+  }
+  Ok(Part { content_type: content_type, charset: charset, disposition: disposition, filename: filename, content_id: content_id, data: data, text: text })
+}
+
+fn entity(lines: Array[String], s: Int, e: Int, headers: Array[(String, String)], depth: Int, opts: ParseOptions) -> Result[Array[Part], String] {
+  let ct_header = find_header(headers, "content-type").unwrap_or("text/plain; charset=us-ascii")
+  let parsed = parse_params(ct_header)
+  let mut content_type = parsed.0
+  if !content_type.contains("/") { content_type = "text/plain" }
+  if !content_type.starts_with("multipart/") {
+    return Ok([leaf(lines, s, e, headers, content_type, parsed.1)?])
+  }
+  if depth >= opts.max_depth { return Err("MIME nesting exceeds " + opts.max_depth.to_string() + " levels") }
+  let boundary = param(parsed.1, "boundary").ok_or("multipart entity without a boundary")?
+  if boundary.is_empty() || boundary.byte_len() > 70 { return Err("invalid multipart boundary") }
+  let delim = "--" + boundary
+  let close = delim + "--"
+  let mut starts: Array[Int] = []
+  let mut ends: Array[Int] = []
+  let mut open = -1
+  let mut closed = false
+  let mut i = s
+  while i < e {
+    let line = lines[i]
+    if line.starts_with("--") {
+      let t = line.trim()
+      if t == close {
+        if open >= 0 { starts = starts.push(open); ends = ends.push(i) }
+        open = -1
+        closed = true
+        break
+      }
+      if t == delim {
+        if open >= 0 { starts = starts.push(open); ends = ends.push(i) }
+        open = i + 1
+        if starts.len() >= opts.max_parts { return Err("too many MIME parts (limit " + opts.max_parts.to_string() + ")") }
+      }
+    }
+    i += 1
+  }
+  if !closed && open >= 0 { starts = starts.push(open); ends = ends.push(e) }
+  if starts.is_empty() { return Err("multipart body has no parts") }
+  let mut out: Array[Part] = []
+  for k in 0..<starts.len() {
+    let h = parse_headers(lines, starts[k], ends[k], opts.max_headers)?
+    out = out.concat(entity(lines, h.1, ends[k], h.0, depth + 1, opts)?)
+    if out.len() > opts.max_parts { return Err("too many MIME parts (limit " + opts.max_parts.to_string() + ")") }
+  }
+  Ok(out)
+}
+
+fn addresses(headers: Array[(String, String)], name: String) -> Array[Address] {
+  match find_header(headers, name) {
+    Some(v) => parse_address_list(v).unwrap_or([]),
+    None => [],
+  }
+}
+
+pub fn parse_message(raw: String) -> Result[ParsedMessage, String] {
+  parse_message_with(raw, parse_options())
+}
+
+// Parses an RFC 5322 message: unfolds headers, decodes RFC 2047 words,
+// quoted-printable and base64, and walks multipart bodies. Size, depth,
+// part and header budgets bound the work on hostile input. Unparsable
+// address headers give empty lists; the raw fields remain in `headers`.
+pub fn parse_message_with(raw: String, opts: ParseOptions) -> Result[ParsedMessage, String] {
+  if opts.max_bytes < 1 || opts.max_bytes > message_limit() { return Err("max_bytes must be in 1..10485760") }
+  if opts.max_depth < 1 || opts.max_depth > 32 { return Err("max_depth must be in 1..32") }
+  if opts.max_parts < 1 || opts.max_parts > 1024 { return Err("max_parts must be in 1..1024") }
+  if opts.max_headers < 1 || opts.max_headers > 4096 { return Err("max_headers must be in 1..4096") }
+  if raw.byte_len() > opts.max_bytes { return Err("message exceeds " + opts.max_bytes.to_string() + " bytes") }
+  let lines = split_lines(raw)
+  let h = parse_headers(lines, 0, lines.len(), opts.max_headers)?
+  let headers = h.0
+  if headers.is_empty() { return Err("message has no header fields") }
+  let parts = entity(lines, h.1, lines.len(), headers, 0, opts)?
+  let mut text: Option[String] = None
+  let mut html: Option[String] = None
+  let mut attachments: Array[Part] = []
+  for p in parts {
+    let is_attachment = p.disposition == Some("attachment") || p.filename.is_some() || !(p.content_type == "text/plain" || p.content_type == "text/html")
+    if is_attachment {
+      attachments = attachments.push(p)
+    } else if p.content_type == "text/plain" && text.is_none() {
+      text = p.text
+    } else if p.content_type == "text/html" && html.is_none() {
+      html = p.text
+    }
+  }
+  let from_list = addresses(headers, "from")
+  Ok(ParsedMessage {
+    headers: headers,
+    from: from_list.first(),
+    to: addresses(headers, "to"),
+    cc: addresses(headers, "cc"),
+    subject: match find_header(headers, "subject") { Some(v) => Some(sanitize(decode_header(v))), None => None },
+    date: match find_header(headers, "date") { Some(v) => Some(sanitize(v)), None => None },
+    message_id: match find_header(headers, "message-id") { Some(v) => Some(sanitize(v.trim())), None => None },
+    text: text,
+    html: html,
+    attachments: attachments,
+    parts: parts,
+  })
+}
+
+// ---------------------------------------------------------------- SMTP
+
+// A policy-granted SMTP submission server: the DNS name checked against the
+// certificate and the exact numeric address, as in the `smtp` grant.
+pub struct SmtpServer {
+  pub name: String,
+  pub address: String,
+}
+
+pub fn smtp_server(name: String, address: String) -> SmtpServer {
+  SmtpServer { name: name, address: address }
+}
+
+// Formats the message and submits it: envelope sender is From, envelope
+// recipients are To, Cc and Bcc. Returns the server's final reply line.
+pub async fn send(server: SmtpServer, m: Message) -> Result[String, String] effects { Async, Network } {
+  let data = format_message(m)?
+  await Smtp.send(server.name, server.address, m.from.email(), m.recipients(), data)
+}
+
+// Submits an already formatted message with an explicit envelope.
+pub async fn send_raw(server: SmtpServer, from: String, recipients: Array[String], data: String) -> Result[String, String] effects { Async, Network } {
+  await Smtp.send(server.name, server.address, from, recipients, data)
+}
