@@ -63,7 +63,7 @@ impl Area for Square {
 
 - メソッド名、引数と戻り値の型、`effects` を宣言に合わせます。実装の不足や重複、同じ型のフィールドとメソッドの名前の重複はエラーです。
 - 開発版では `struct` または `enum` を定義したモジュールに `impl` を書きます。固有メソッドの公開には `pub fn` を使います。トレイトのメソッドは `trait` の公開範囲に従います。
-- [関連型](../../guide/type-system/)で実装ごとに戻り値の型を指定できます。既定の実装、メソッド固有の追加の型パラメータは今後の拡張です。
+- [関連型](../../guide/type-system/)で実装ごとに戻り値の型を指定できます。トレイトのメソッドに本体を書くと既定の実装になります（[既定の実装](#既定の実装)）。メソッド固有の追加の型パラメータは今後の拡張です。
 
 ## 複数の制約を使う
 
@@ -123,6 +123,194 @@ fn main() effects { Console } {
 ```text title="実行結果"
 3
 ```
+
+## 既定の実装
+
+トレイトのメソッドに本体を書くと、実装がそのメソッドを書かなかったときに使われます。本体からは同じトレイトのほかのメソッドを呼べます。
+
+```shiki
+trait Describe {
+  fn name(self: Self) -> String
+  fn describe(self: Self) -> String { "<" + self.name() + ">" }
+}
+
+struct Cat {}
+struct Dog {}
+
+impl Describe for Cat {
+  fn name(self: Self) -> String { "cat" }
+}
+
+impl Describe for Dog {
+  fn name(self: Self) -> String { "dog" }
+  fn describe(self: Self) -> String { "a loyal dog" }
+}
+
+fn main() effects { Console } {
+  println(Cat {}.describe())
+  println(Dog {}.describe())
+}
+```
+
+```text title="実行結果"
+<cat>
+a loyal dog
+```
+
+## 標準トレイトと `@derive`
+
+比較、`Map` のキー、表示、既定値のような操作は標準トレイトで利用者の型に開かれています。構造体と列挙型の宣言の前に `@derive(...)` を書くと、フィールドから実装を生成します。
+
+```shiki
+@derive(Eq, Hash, Ord, Default, Display)
+struct Version { major: Int, minor: Int }
+
+fn main() effects { Console } {
+  let a = Version { major: 1, minor: 10 }
+  let b = Version { major: 1, minor: 2 }
+  println(a < b)
+  println([a, b].sorted())
+  let notes = Map.new().insert(a, "latest")
+  println(notes.get(a))
+  println(Version.default())
+}
+```
+
+```text title="実行結果"
+false
+[Version { major: 1, minor: 2 }, Version { major: 1, minor: 10 }]
+Some(latest)
+Version { major: 0, minor: 0 }
+```
+
+| トレイト | できること |
+| --- | --- |
+| `Eq` | `==` と `!=`。`@derive` でだけ実装します |
+| `Hash` | `Map` のキーと `Set` の要素。`@derive(Eq, Hash)` で実装します |
+| `Ord` | `<` などの比較、`sorted`、`min`／`max`、`top_k`、`BinaryHeap`。`cmp` は負・0・正の `Int` を返します |
+| `Display` | `println`、`format`、`to_string` での表示。実装しない型は従来どおり構造のまま表示します |
+| `Default` | `T.default()`。`[T: Default]` の制約で総称関数から使えます |
+| `Parse` | `text.parse[T]()` と `T.parse(text)` |
+| `From[T]`／`TryFrom[T]` | `U.from(x)` と `x.into()`、`U.try_from(x)` と `x.try_into()` |
+| `Iterator`／`IntoIterator` | `for x in value` と `map`・`filter` などのメソッド |
+| `Add`・`Sub`・`Mul`・`Div`・`Rem`・`Neg`・`Index` | `+ - * / %`、単項 `-`、`v[i]` |
+| `Error` | エラーの説明 `message` と、既定で `None` を返す `source` |
+
+`F64` には NaN があるので、`F64` のフィールドを持つ型に `Ord` や `Hash` を導出すると `SHK-T007` になります。順序が必要なら `F64.total_cmp` を使って `Ord` を手で実装します。`Ord` を手で実装するときも `@derive(Eq)` が必要です。
+
+```shiki
+@derive(Eq)
+struct Job { cost: Int, name: String }
+
+impl Ord for Job {
+  fn cmp(self: Self, other: Self) -> Int { other.cost.cmp(self.cost) }
+}
+
+fn main() effects { Console } {
+  let heap = BinaryHeap.max().push(Job { cost: 5, name: "a" }).push(Job { cost: 1, name: "b" })
+  println(heap.peek())
+}
+```
+
+```text title="実行結果"
+Some(Job { cost: 1, name: b })
+```
+
+同じ名前のトレイト（`Display` など）を自分で宣言したプログラムでは、その宣言が優先します。
+
+## 演算子を定義する
+
+演算子のトレイトは、右辺の型を型引数で、結果の型を `type Output` で指定します。`impl Mul[Vec2] for F64` のように、組み込みの型を左辺にした実装も書けます。
+
+```shiki
+@derive(Eq, Display)
+struct Vec2 { x: F64, y: F64 }
+
+impl Add for Vec2 {
+  type Output = Vec2
+  fn add(self: Self, other: Vec2) -> Vec2 { Vec2 { x: self.x + other.x, y: self.y + other.y } }
+}
+
+impl Mul[Vec2] for F64 {
+  type Output = Vec2
+  fn mul(self: Self, v: Vec2) -> Vec2 { Vec2 { x: self * v.x, y: self * v.y } }
+}
+
+fn twice[T: Add](x: T) -> T.Output { x + x }
+
+fn main() effects { Console } {
+  let v = Vec2 { x: 1.0, y: 2.5 }
+  println(v + v)
+  println(2.0 * v)
+  println(twice(v))
+  println(twice(21))
+}
+```
+
+```text title="実行結果"
+Vec2 { x: 2, y: 5 }
+Vec2 { x: 2, y: 5 }
+Vec2 { x: 2, y: 5 }
+42
+```
+
+新しい演算子や優先順位は追加できません。`?` はエラーの型を `From` で変換しないので、`.map_err(fn(e: String) { AppError.from(e) })?` のように明示します。
+
+## 変換、解析、反復
+
+```shiki
+struct Meters { value: Int }
+
+impl From[Int] for Meters {
+  fn from(value: Int) -> Meters { Meters { value: value } }
+}
+
+@derive(Eq, Display)
+struct Rgb { r: Int, g: Int, b: Int }
+
+impl Parse for Rgb {
+  type Error = String
+  fn parse(text: String) -> Result[Rgb, String] {
+    let parts = text.split(",")
+    if parts.len() != 3 {
+      return Err("expected r,g,b")
+    }
+    Ok(Rgb { r: parts[0].parse[Int]()?, g: parts[1].parse[Int]()?, b: parts[2].parse[Int]()? })
+  }
+}
+
+struct Countdown { n: Int }
+
+impl Iterator for Countdown {
+  type Item = Int
+  fn next(self: Self) -> Option[(Int, Countdown)] {
+    if self.n == 0 { None } else { Some((self.n, Countdown { n: self.n - 1 })) }
+  }
+}
+
+fn main() effects { Console } {
+  let m: Meters = 5.into()
+  println(m.value)
+  println("255,128,0".parse[Rgb]())
+  println("42".parse[Int]())
+  println(U8.try_from(300))
+  let c = Countdown { n: 3 }
+  for x in c { print(x) }
+  println("")
+  println(Countdown { n: 4 }.map(fn(x: Int) { x * 10 }).collect())
+}
+```
+
+```text title="実行結果"
+5
+Ok(Rgb { b: 0, g: 128, r: 255 })
+Ok(42)
+Err(300 is out of range for U8)
+321
+[40, 30, 20, 10]
+```
+
+`Iterator` の `next` は値と次の状態の組を返します。値は変更できないので、状態の更新を戻り値で表します。`Into` は `From` を実装すると使えるので、`Into` を直接実装することはできません。詳しい規則は [ADR 0104](https://github.com/ks250206/shiki-lang/blob/main/specification/0104-standard-traits-and-derive.md) を参照してください。
 
 ## 異なる型を 1 つの配列にまとめる
 

@@ -1,11 +1,17 @@
 module std.uuid
 
+@derive(Eq, Hash, Ord)
 pub struct UUID {
   canonical: String,
 }
 
 pub fn parse(text: String) -> Result[UUID, String] {
   Ok(UUID { canonical: Uuid.parse(text)? })
+}
+
+impl Parse for UUID {
+  type Error = String
+  fn parse(text: String) -> Result[UUID, String] { parse(text) }
 }
 
 pub fn format(id: UUID) -> String {

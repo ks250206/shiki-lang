@@ -11,8 +11,8 @@ pub use link::{STANDARD_MODULES, load, load_package, standard_module, with_stand
 
 pub use lexer::{Kind, Token, lex};
 pub use parser::{
-    EDITION, EFFECTS, OPERATORS, RESERVED, parse, parse_expression, parse_file, parse_imports,
-    parse_recovering, parse_submission,
+    DERIVABLE, EDITION, EFFECTS, OPERATORS, RESERVED, STATIC_BOUNDS, parse, parse_expression,
+    parse_file, parse_imports, parse_recovering, parse_submission,
 };
 pub use parser::{ModuleInfo, module_info, parse_expression_with_imports};
 
@@ -206,7 +206,11 @@ pub struct TypeAlias {
 pub struct Trait {
     pub name: Name,
     pub associated: Vec<Name>,
+    /// Every method signature, including those with a default body.
     pub methods: Vec<Prototype>,
+    /// Default bodies (ADR 0104): an implementation that omits one of
+    /// these methods uses the body here, checked once with `Self: Trait`.
+    pub defaults: Vec<Function>,
 }
 
 #[derive(Debug)]
@@ -215,8 +219,14 @@ pub struct Impl {
     pub bounds: Vec<(Name, Name)>,
     pub target: Name,
     pub interface: Option<Name>,
+    /// The type arguments of a generic standard trait, as in
+    /// `impl From[Celsius] for Fahrenheit` (ADR 0104).
+    pub interface_args: Vec<Type>,
     pub associated: Vec<(Name, Type)>,
     pub methods: Vec<Function>,
+    /// Synthesized by `@derive(...)`; the interface name spans the
+    /// argument of the attribute (ADR 0104).
+    pub derived: bool,
 }
 
 pub type Effects = std::collections::BTreeSet<String>;
@@ -300,7 +310,7 @@ impl Type {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Closure {
     pub effects: EffectRow,
     /// `None` is an omitted annotation, inferred from the expected
@@ -539,7 +549,7 @@ impl Function {
 
 /// All three forms use the same checked loop body and cleanup path.
 /// Only an unconditional `loop` can produce a value via `break expr`.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum LoopForm {
     #[default]
     Ordinary,
@@ -547,7 +557,7 @@ pub enum LoopForm {
     Loop,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct LoopSpec {
     pub form: LoopForm,
     /// `'name: while ...`: the target of `break 'name` and `continue 'name`.
@@ -556,7 +566,7 @@ pub struct LoopSpec {
     pub decreases: Option<Expr>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Expr {
     pub span: Span,
     pub kind: ExprKind,
@@ -620,7 +630,7 @@ impl Expr {
 }
 
 /// Named calls and constructors erase their type arguments after checking.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Callee {
     pub name: Name,
     pub type_args: Vec<Type>,
@@ -642,7 +652,7 @@ impl std::ops::Deref for Callee {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ExprKind {
     /// `break`, `break value`, `break 'label` or `break 'label value`.
     Break(Option<Name>, Option<Box<Expr>>),
@@ -679,7 +689,7 @@ pub enum ExprKind {
     Quantifier(bool, Name, Type, Box<Expr>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Statement {
     Bind(Pattern, Option<Type>, Expr),
     Let {
@@ -697,7 +707,7 @@ pub enum Statement {
 
 /// One projection of an assignment target. Writing through it replaces the
 /// projected part of a copy-on-write value, never storage shared by an alias.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Place {
     Field(Name),
     Index(Expr),
@@ -715,7 +725,7 @@ impl Place {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Arm {
     /// The implicit failure path of if let / while let can be unreachable.
     pub implicit: bool,

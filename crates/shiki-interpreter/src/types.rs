@@ -1,11 +1,16 @@
 use shiki_syntax::*;
 mod extensions;
+mod traits;
 mod transfer;
 use extensions::Projection;
 pub(crate) use extensions::TypeScope;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+};
+pub(crate) use traits::{
+    ARGUMENT, Arity, OPERATOR_TRAITS, STANDARD, builtin_conversion, builtin_target, descriptor,
+    hook, trait_arity,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -569,12 +574,32 @@ pub struct Signature<'a> {
     pub exported: bool,
     pub params: Vec<Ty>,
     pub result: Ty,
+    /// The type parameters and bounds instantiated at a call: the
+    /// function's own, or the impl's for an inherited default method.
+    pub generics: &'a [TypeParam],
+    pub bounds: &'a [(Name, Name)],
+}
+
+/// Where an impl method of a standard trait runs (ADR 0104): the runtime
+/// owner and hook name. Every such method is also a function named
+/// `{owner}.{name}`; a method with a receiver is dispatched as a method too.
+#[derive(Clone, Debug)]
+pub struct Hook {
+    pub owner: String,
+    pub name: String,
+    pub receiver: bool,
+}
+
+impl Hook {
+    pub fn function(&self) -> String {
+        format!("{}.{}", self.owner, self.name)
+    }
 }
 
 impl Signature<'_> {
     pub fn instantiate(&self, inf: &mut Inference, span: Span, explicit: &[Ty]) -> Ty {
-        debug_assert!(explicit.is_empty() || explicit.len() == self.function.generics.len());
-        if self.function.generics.is_empty() && self.function.bounds.is_empty() {
+        debug_assert!(explicit.is_empty() || explicit.len() == self.generics.len());
+        if self.generics.is_empty() && self.bounds.is_empty() {
             return Ty::Function(
                 self.params.clone(),
                 Box::new(self.result.clone()),
@@ -582,7 +607,6 @@ impl Signature<'_> {
             );
         }
         let vars: HashMap<_, _> = self
-            .function
             .generics
             .iter()
             .enumerate()
@@ -593,7 +617,7 @@ impl Signature<'_> {
                 )
             })
             .collect();
-        for param in &self.function.generics {
+        for param in self.generics {
             if param.constant {
                 inf.constants.push((vars[&param.text].clone(), span));
                 continue;
@@ -604,7 +628,7 @@ impl Signature<'_> {
                 "generic function arguments must be copyable",
             ));
         }
-        for (param, bound) in &self.function.bounds {
+        for (param, bound) in self.bounds {
             inf.obligations
                 .push((vars[&param.text].clone(), bound.text.clone(), span));
         }
@@ -718,6 +742,17 @@ pub struct Globals<'a> {
     /// Every struct, known before any field type is lowered, so `Soa[T]`
     /// can reject non-struct rows anywhere (ADR 0109).
     struct_names: HashSet<String>,
+    /// Standard-trait impl methods by the address of their declaration.
+    pub hooks: HashMap<usize, Hook>,
+    /// Default methods of source traits that an impl does not override:
+    /// (target, method, default body), in declaration order.
+    pub inherited: Vec<(String, String, &'a Function)>,
+    /// Checked default bodies of source traits, by (trait, method).
+    pub defaults: Vec<Signature<'a>>,
+    /// Expressions elaborated by the checker (ADR 0104), keyed by the
+    /// address of the source expression they replace. Every backend lowers
+    /// the replacement, which uses only existing expression forms.
+    pub rewrites: HashMap<usize, Expr>,
 }
 
 // Linked symbols carry a module prefix. Diagnostics use the source spelling.
@@ -1089,6 +1124,8 @@ impl<'a> Globals<'a> {
             exported,
             params,
             result,
+            generics: &f.generics,
+            bounds: &f.bounds,
         })
     }
 
@@ -1437,12 +1474,12 @@ impl<'a> Globals<'a> {
             ("Result", [t, e]) => Ty::Result(Box::new(resolve(t)?), Box::new(resolve(e)?)),
             ("Map", [k, v]) => {
                 let key = resolve(k)?;
-                key.check_key(span)?;
+                self.declared_key(&key, span)?;
                 Ty::Map(Box::new(key), Box::new(resolve(v)?))
             }
             ("Set", [t]) => {
                 let key = resolve(t)?;
-                key.check_key(span)?;
+                self.declared_key(&key, span)?;
                 Ty::Set(Box::new(key))
             }
             ("Array", [t]) => Ty::Array(Box::new(resolve(t)?)),
@@ -1766,6 +1803,8 @@ impl Globals<'_> {
 
 pub struct Interface {
     intrinsic: bool,
+    /// A standard trait (ADR 0104), not shadowed by a source trait.
+    pub standard: bool,
     items: HashSet<String>,
     public: bool,
     /// The module that declares the trait; a private trait's methods are
@@ -1776,11 +1815,43 @@ pub struct Interface {
 
 pub struct Requirement {
     signature: Ty,
+    /// Whether the method takes `self` (else a static method, ADR 0104).
+    pub receiver: bool,
+    /// Whether the trait provides a default implementation.
+    pub provided: bool,
 }
 
 impl Requirement {
     pub fn for_receiver(&self, receiver: &Ty, items: Option<&HashMap<String, Ty>>) -> Ty {
+        self.with_argument(receiver, items, receiver)
+    }
+
+    /// The requirement at a use with a concrete receiver: `item` supplies
+    /// each associated type of the receiver (ADR 0104).
+    pub fn instantiate(
+        &self,
+        receiver: &Ty,
+        argument: &Ty,
+        item: &mut impl FnMut(&str, &str) -> Ty,
+    ) -> Ty {
         self.signature.substitute(&mut |t| match t {
+            Ty::Param(p) if p == ARGUMENT => Some(argument.clone()),
+            Ty::Param(_) => Some(receiver.clone()),
+            Ty::Projection(_, interface, name) => Some(item(interface, name)),
+            _ => None,
+        })
+    }
+
+    /// The requirement for one implementation: `Self` is the receiver and
+    /// the trait argument (`Add[Rhs]`) is `argument`.
+    pub fn with_argument(
+        &self,
+        receiver: &Ty,
+        items: Option<&HashMap<String, Ty>>,
+        argument: &Ty,
+    ) -> Ty {
+        self.signature.substitute(&mut |t| match t {
+            Ty::Param(p) if p == ARGUMENT => Some(argument.clone()),
             Ty::Param(_) => Some(receiver.clone()),
             Ty::Projection(_, interface, item) => match receiver {
                 Ty::Param(n) => Some(Ty::Projection(n.clone(), interface.clone(), item.clone())),
@@ -1838,6 +1909,12 @@ impl<'a> Globals<'a> {
                 }
                 continue;
             }
+            if let Some(decided) = self.standard_implements(ty, required, available) {
+                if !decided {
+                    return false;
+                }
+                continue;
+            }
             match ty {
                 Ty::Param(param) => {
                     if !available
@@ -1885,12 +1962,17 @@ impl<'a> Globals<'a> {
                 name.into(),
                 Interface {
                     intrinsic: true,
+                    standard: false,
                     public: true,
                     module: 0,
                     items: HashSet::new(),
                     methods: HashMap::new(),
                 },
             );
+        }
+        for name in STANDARD {
+            self.traits
+                .insert((*name).into(), Interface::standard(name).unwrap());
         }
         for t in &program.traits {
             unique(&mut names, &t.name)?;
@@ -1942,13 +2024,20 @@ impl<'a> Globals<'a> {
                             Box::new(result),
                             m.effects.clone(),
                         ),
+                        receiver: true,
+                        provided: t.defaults.iter().any(|d| d.name.text == m.name.text),
                     },
                 );
+            }
+            for d in &t.defaults {
+                let sig = self.signature(d, t.name.public, placeholders.clone())?;
+                self.defaults.push(sig);
             }
             self.traits.insert(
                 t.name.text.clone(),
                 Interface {
                     intrinsic: false,
+                    standard: false,
                     items,
                     public: t.name.public,
                     module: self.layout.module(t.name.span),
@@ -1967,6 +2056,16 @@ impl<'a> Globals<'a> {
                 if !self.traits.contains_key(&bound.text) {
                     return Err(unknown(bound));
                 }
+                if self.standard(&bound.text) && trait_arity(&bound.text) == traits::Arity::Required
+                {
+                    return Err(trait_error(
+                        bound,
+                        format!(
+                            "a bound on {} needs a type argument, which bounds do not take yet (ADR 0104)",
+                            bound.text
+                        ),
+                    ));
+                }
                 if !bounds.insert((&parameter.text, &bound.text)) {
                     return Err(trait_error(bound, "duplicate trait bound"));
                 }
@@ -1974,6 +2073,31 @@ impl<'a> Globals<'a> {
         }
 
         for i in &program.impls {
+            if let Some(n) = &i.interface
+                && self.standard(&n.text)
+            {
+                // A refined type already answers `T.try_from` with its
+                // checked constructor (ADR 0031); a second meaning would
+                // depend on the spelling of the call.
+                let target = &i.target.text;
+                if n.text == "TryFrom"
+                    && program
+                        .functions
+                        .iter()
+                        .any(|f| f.name.text.strip_suffix("@try_from") == Some(target.as_str()))
+                {
+                    return Err(trait_error(
+                        n,
+                        format!(
+                            "{} has an invariant, so {}.try_from is its checked constructor; convert with a named function instead of implementing TryFrom (ADR 0104)",
+                            display_name(target),
+                            display_name(target)
+                        ),
+                    ));
+                }
+                self.standard_impl(i, n, &names)?;
+                continue;
+            }
             let target = &i.target.text;
             if !self.owns(target, i.target.span) {
                 return Err(trait_error(
@@ -1994,7 +2118,20 @@ impl<'a> Globals<'a> {
                         "Send and Sync are derived from fields and cannot be implemented explicitly",
                     ));
                 }
-                let t = self.traits.get(&n.text).ok_or_else(|| unknown(n))?;
+                let t = self.traits.get(&n.text).ok_or_else(|| match n.text.as_str() {
+                    // Conversions are implemented once, in the target (ADR 0104).
+                    "Into" | "TryInto" => {
+                        let base = if n.text == "Into" { "From" } else { "TryFrom" };
+                        trait_error(
+                            n,
+                            format!(
+                                "{} is provided for every {base} implementation; implement {base} for the target type instead",
+                                n.text
+                            ),
+                        )
+                    }
+                    _ => unknown(n),
+                })?;
                 if self
                     .implemented
                     .entry(target.clone())
@@ -2104,11 +2241,51 @@ impl<'a> Globals<'a> {
                     return Err(trait_error(&m.name, format!("duplicate member '{name}'")));
                 }
             }
+            if let (Some(t), Some(n)) = (interface, &i.interface) {
+                let declaration = program
+                    .traits
+                    .iter()
+                    .find(|d| d.name.text == n.text)
+                    .expect("declared trait");
+                for d in &declaration.defaults {
+                    if !required.remove(&d.name.text) {
+                        continue;
+                    }
+                    let req = &t.methods[&d.name.text];
+                    let Ty::Function(params, result, _) = req.for_receiver(&receiver, Some(&items))
+                    else {
+                        unreachable!("method signature")
+                    };
+                    let sig = Signature {
+                        items: items.clone(),
+                        function: d,
+                        exported: t.public,
+                        params: std::iter::once(receiver.clone()).chain(params).collect(),
+                        result: *result,
+                        generics: &i.generics,
+                        bounds: &i.bounds,
+                    };
+                    if self
+                        .methods
+                        .entry(target.clone())
+                        .or_default()
+                        .insert(d.name.text.clone(), sig)
+                        .is_some()
+                    {
+                        return Err(trait_error(
+                            &d.name,
+                            format!("duplicate member '{}'", d.name.text),
+                        ));
+                    }
+                    self.inherited
+                        .push((target.clone(), d.name.text.clone(), d));
+                }
+            }
             if let Some(name) = required.first() {
                 return Err(trait_error(&i.target, format!("missing method '{name}'")));
             }
         }
-        Ok(())
+        self.check_derived(program)
     }
 }
 

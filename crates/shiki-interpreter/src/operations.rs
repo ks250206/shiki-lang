@@ -424,14 +424,22 @@ fn sort_by<E>(
     xs: &[Value],
     mut compare: impl FnMut(&Value, &Value) -> Result<i64, E>,
 ) -> Result<Vec<Value>, E> {
-    let mut order: Vec<usize> = (0..xs.len()).collect();
-    let mut scratch = Vec::with_capacity(xs.len());
+    let order = sort_indices(xs.len(), |a, b| compare(&xs[a], &xs[b]))?;
+    Ok(order.into_iter().map(|i| xs[i].clone()).collect())
+}
+
+fn sort_indices<E>(
+    len: usize,
+    mut compare: impl FnMut(usize, usize) -> Result<i64, E>,
+) -> Result<Vec<usize>, E> {
+    let mut order: Vec<usize> = (0..len).collect();
+    let mut scratch = Vec::with_capacity(len);
     let mut width = 1;
-    while width < xs.len() {
+    while width < len {
         for run in order.chunks(width * 2) {
             let (mut left, mut right) = run.split_at(width.min(run.len()));
             while let (Some(&a), Some(&b)) = (left.first(), right.first()) {
-                if compare(&xs[a], &xs[b])? <= 0 {
+                if compare(a, b)? <= 0 {
                     scratch.push(a);
                     left = &left[1..];
                 } else {
@@ -446,7 +454,49 @@ fn sort_by<E>(
         scratch.clear();
         width *= 2;
     }
-    Ok(order.into_iter().map(|i| xs[i].clone()).collect())
+    Ok(order)
+}
+
+/// `(key, item)` pairs in key order, stable, through `Ord` hooks when a key
+/// is of a nominal type (ADR 0104).
+fn sort_pairs<M: Operations>(
+    vm: &mut M,
+    mut pairs: Vec<(Value, Value)>,
+    span: Span,
+) -> Result<Vec<(Value, Value)>, M::Error> {
+    if !pairs.iter().any(|(k, _)| crate::hooks::hooked(k)) {
+        pairs.sort_by(|(a, _), (b, _)| order(a, b));
+        return Ok(pairs);
+    }
+    let order = sort_indices(pairs.len(), |a, b| {
+        crate::hooks::compare(vm, &pairs[a].0, &pairs[b].0, span).map(|o| o as i64)
+    })?;
+    Ok(order.into_iter().map(|i| pairs[i].clone()).collect())
+}
+
+/// `top_k` and friends over keys of a nominal type: rank every element by
+/// its key through `Ord` hooks, then keep the first k (ADR 0104).
+fn best_by_hooks<M: Operations>(
+    vm: &mut M,
+    op: &str,
+    k: usize,
+    pairs: Vec<(Value, Value)>,
+    span: Span,
+) -> Result<Value, M::Error> {
+    let top = op.starts_with("top");
+    let order = sort_indices(pairs.len(), |a, b| -> Result<i64, M::Error> {
+        let o = crate::hooks::compare(vm, &pairs[a].0, &pairs[b].0, span)?;
+        let o = if top { o.reverse() } else { o };
+        Ok(o.then(a.cmp(&b)) as i64)
+    })?;
+    Ok(Value::array(
+        order
+            .into_iter()
+            .take(k)
+            .map(|i| pairs[i].1.clone())
+            .collect(),
+        span,
+    )?)
 }
 
 /// One candidate of `top_k`/`bottom_k` (ADR 0091). Ranks order the better
@@ -511,6 +561,12 @@ impl Best {
         {
             *worst = entry;
         }
+    }
+    /// The kept candidates in insertion order, as `(key, item)` pairs.
+    fn drain(self) -> Vec<(Value, Value)> {
+        let mut kept: Vec<Ranked> = self.heap.into_vec();
+        kept.sort_by_key(|r| r.serial);
+        kept.into_iter().map(|r| (r.key, r.item)).collect()
     }
     fn finish(self, span: Span) -> Result<Value, Diagnostic> {
         let items = self.heap.into_sorted_vec();
@@ -675,6 +731,9 @@ fn count_arg(arg: &Value, op: &str, span: Span, positive: bool) -> Result<u64, D
 }
 
 fn unique(xs: &[Value]) -> Vec<Value> {
+    // `Key::Data` orders by immutable structure; the only interior
+    // mutability inside a value is the lazy `OnceLock` view of packed arrays.
+    #[allow(clippy::mutable_key_type)]
     let mut keys = BTreeSet::new();
     let mut floats = BTreeSet::new();
     let mut result = vec![];
@@ -766,6 +825,24 @@ pub(crate) trait Operations: Sized {
     type Error: From<Diagnostic>;
     fn check_cancelled(&self, span: Span) -> Result<(), Self::Error>;
     fn apply(&mut self, fun: &Value, args: Vec<Value>, span: Span) -> Result<Value, Self::Error>;
+    /// A method call with dynamic dispatch, as `base.name(args)` (ADR 0104).
+    fn call_method(
+        &mut self,
+        base: Value,
+        name: &str,
+        args: Vec<Value>,
+        span: Span,
+    ) -> Result<Value, Self::Error>;
+    /// A built-in arithmetic operator, reached through an operator trait.
+    fn arithmetic(
+        &mut self,
+        left: Value,
+        op: &str,
+        right: Value,
+        span: Span,
+    ) -> Result<Value, Self::Error> {
+        Ok(left.binary(op, right, span)?)
+    }
 
     // The reference interpreter may grow a small worker stack between nested pulls.
     fn on_stack<T>(f: impl FnOnce() -> T) -> T {
@@ -873,6 +950,9 @@ pub(crate) trait Operations: Sized {
         mut args: Vec<Value>,
         span: Span,
     ) -> Result<Value, Self::Error> {
+        if crate::hooks::is_hook(op) {
+            return crate::hooks::builtin(self, base, op, args, span);
+        }
         Ok(match (&base, op) {
             (Value::Record(_, fields, _), _) => self.apply(&fields[op], args, span)?,
             (_, "grad" | "value_and_grad" | "hvp" | "second_derivative") => {
@@ -1153,7 +1233,13 @@ pub(crate) trait Operations: Sized {
                 }
                 _ => {
                     let mut items = xs.to_vec();
-                    items.sort_by(order);
+                    if items.iter().any(crate::hooks::hooked) {
+                        items = sort_by(&items, |a, b| {
+                            crate::hooks::compare(self, a, b, span).map(|o| o as i64)
+                        })?;
+                    } else {
+                        items.sort_by(order);
+                    }
                     Value::array(items, span)?
                 }
             },
@@ -1164,7 +1250,7 @@ pub(crate) trait Operations: Sized {
                     let key = self.apply(&args[0], vec![item.clone()], span)?;
                     pairs.push((key, item));
                 }
-                pairs.sort_by(|(a, _), (b, _)| order(a, b));
+                let pairs = sort_pairs(self, pairs, span)?;
                 Value::array(pairs.into_iter().map(|(_, x)| x).collect(), span)?
             }
             (Value::Array(xs, _), "binary_search" | "binary_search_by_key") => {
@@ -1179,7 +1265,12 @@ pub(crate) trait Operations: Sized {
                         Some(f) => self.apply(f, vec![item], span)?,
                         None => item,
                     };
-                    match order(&key, &args[0]) {
+                    let o = if crate::hooks::hooked(&key) {
+                        crate::hooks::compare(self, &key, &args[0], span)?
+                    } else {
+                        order(&key, &args[0])
+                    };
+                    match o {
                         Ordering::Less => lo = mid + 1,
                         found => {
                             hi = mid;
@@ -1216,15 +1307,26 @@ pub(crate) trait Operations: Sized {
                 let k =
                     usize::try_from(count_arg(&args[0], op, span, false)?).unwrap_or(usize::MAX);
                 let mut best = Best::new(op, k, xs.len());
+                let mut hooked = vec![];
                 for i in 0..if k > 0 { xs.len() } else { 0 } {
                     let item = xs.item(i);
                     let key = match args.get(1) {
                         Some(f) => self.apply(f, vec![item.clone()], span)?,
                         None => item.clone(),
                     };
-                    best.offer(key, item);
+                    if !hooked.is_empty() || crate::hooks::hooked(&key) {
+                        hooked.push((key, item));
+                    } else {
+                        best.offer(key, item);
+                    }
                 }
-                best.finish(span)?
+                if hooked.is_empty() {
+                    best.finish(span)?
+                } else {
+                    let mut pairs = best.drain();
+                    pairs.extend(hooked);
+                    best_by_hooks(self, op, k, pairs, span)?
+                }
             }
             (Value::Array(xs, _), "sort_by") => {
                 let items = sort_by(xs, |a, b| {
@@ -1582,6 +1684,7 @@ pub(crate) trait Operations: Sized {
                 Value::Iterator(p, d)
             }
             (Value::Iterator(p, _), "to_sorted_set") => {
+                #[allow(clippy::mutable_key_type)] // see `unique`
                 let mut set = BTreeSet::new();
                 self.traverse(p, span, |_, v| {
                     set.insert(Key::into_key(v));
@@ -1590,6 +1693,7 @@ pub(crate) trait Operations: Sized {
                 Value::Set(Arc::new(set))
             }
             (Value::Iterator(p, _), "to_sorted_map") => {
+                #[allow(clippy::mutable_key_type)] // see `unique`
                 let mut map = std::collections::BTreeMap::new();
                 let mut depth = 1usize;
                 let mut overwritten = false;
@@ -1665,10 +1769,14 @@ pub(crate) trait Operations: Sized {
                         Some(f) => vm.apply(f, vec![v.clone()], span)?,
                         None => v.clone(),
                     };
-                    if best
-                        .as_ref()
-                        .is_none_or(|(prior, _)| order(&key, prior) == wanted)
-                    {
+                    let better = match &best {
+                        None => true,
+                        Some((prior, _)) if crate::hooks::hooked(&key) => {
+                            crate::hooks::compare(vm, &key, prior, span)? == wanted
+                        }
+                        Some((prior, _)) => order(&key, prior) == wanted,
+                    };
+                    if better {
                         best = Some((key, v));
                     }
                     Ok(false)
@@ -1701,17 +1809,28 @@ pub(crate) trait Operations: Sized {
                 let k =
                     usize::try_from(count_arg(&args[0], op, span, false)?).unwrap_or(usize::MAX);
                 let mut best = Best::new(op, k, 1024);
+                let mut hooked = vec![];
                 if k > 0 {
                     self.traverse(p, span, |vm, v| {
                         let key = match args.get(1) {
                             Some(f) => vm.apply(f, vec![v.clone()], span)?,
                             None => v.clone(),
                         };
-                        best.offer(key, v);
+                        if !hooked.is_empty() || crate::hooks::hooked(&key) {
+                            hooked.push((key, v));
+                        } else {
+                            best.offer(key, v);
+                        }
                         Ok(false)
                     })?;
                 }
-                best.finish(span)?
+                if hooked.is_empty() {
+                    best.finish(span)?
+                } else {
+                    let mut pairs = best.drain();
+                    pairs.extend(hooked);
+                    best_by_hooks(self, op, k, pairs, span)?
+                }
             }
             (Value::Iterator(p, _), "nth") => {
                 let mut index = count_arg(&args[0], op, span, false)?;

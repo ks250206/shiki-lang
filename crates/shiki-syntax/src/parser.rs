@@ -1,6 +1,8 @@
 use super::*;
 mod layout;
+mod derive;
 mod units;
+pub use derive::{DERIVABLE, STATIC_BOUNDS};
 
 pub const EDITION: &str = "2026";
 pub const RESERVED: &[&str] = &[
@@ -422,6 +424,36 @@ fn declarations(
                     return p.error("@command expects a struct");
                 }
             }
+            // `@derive(Eq, Hash, Ord, Default, Display)` (ADR 0104). Only a
+            // struct or enum may follow; impls are synthesized below.
+            let mut derives: Vec<Name> = vec![];
+            while p.at("@") && p.next_text() == "derive" {
+                p.expect("@")?;
+                p.expect("derive")?;
+                p.expect("(")?;
+                let names = p.list(")", Parser::name)?;
+                if names.is_empty() {
+                    return p.error("expected a trait to derive");
+                }
+                for name in names {
+                    if derives.iter().any(|d| d.text == name.text) {
+                        return Err(Diagnostic::new(
+                            "SHK-T007",
+                            name.span,
+                            format!("duplicate derive '{}'", name.text),
+                        ));
+                    }
+                    derives.push(name);
+                }
+                p.nl();
+            }
+            if !derives.is_empty()
+                && !(p.at("struct")
+                    || p.at("enum")
+                    || p.at("pub") && matches!(p.next_text(), "struct" | "enum"))
+            {
+                return p.error("@derive expects a struct or enum");
+            }
             // `@describe("name") { ... }` groups test items (ADR 0087).
             if p.at("@") && p.next_text() == "describe" {
                 p.describe(&mut vec![], &mut describes, &mut functions)?;
@@ -707,6 +739,21 @@ fn declarations(
                     }
                     layouts.push(p.pending_layout(attr, structs.len(), field_bits));
                 }
+                if !derives.is_empty() {
+                    if affine {
+                        return Err(Diagnostic::new(
+                            "SHK-T007",
+                            derives[0].span,
+                            "@derive requires a copyable struct or enum, not an affine one",
+                        ));
+                    }
+                    impls.extend(derive::impls(
+                        &derives,
+                        &name,
+                        &generics,
+                        derive::Shape::Record(&fields),
+                    )?);
+                }
                 structs.push(Struct {
                     affine,
                     name,
@@ -735,6 +782,21 @@ fn declarations(
                     };
                     Ok((name, fields))
                 })?;
+                if !derives.is_empty() {
+                    if affine {
+                        return Err(Diagnostic::new(
+                            "SHK-T007",
+                            derives[0].span,
+                            "@derive requires a copyable struct or enum, not an affine one",
+                        ));
+                    }
+                    impls.extend(derive::impls(
+                        &derives,
+                        &name,
+                        &generics,
+                        derive::Shape::Variants(&variants),
+                    )?);
+                }
                 enums.push(Enum {
                     affine,
                     name,
@@ -764,19 +826,70 @@ fn declarations(
             } else if !test && p.eat("trait") {
                 let mut name = p.name()?;
                 name.public = public;
+                let interface = name.clone();
                 p.open_block()?;
                 let mut methods = vec![];
                 let mut associated = vec![];
+                let mut defaults = vec![];
                 p.members(|p| {
                     if p.eat("type") {
                         associated.push(p.name()?);
                     } else {
+                        let mark = p.mark();
                         let no_alloc = p.no_alloc_attribute()?;
                         p.expect("fn")?;
                         let name = p.name()?;
-                        let mut method = p.prototype(name)?;
-                        method.no_alloc = no_alloc;
-                        methods.push(method);
+                        let mut prototype = p.prototype(name)?;
+                        prototype.no_alloc = no_alloc;
+                        // A body on the same line is a default (ADR 0104).
+                        if p.at("{") {
+                            let base = p.locals.len();
+                            p.locals
+                                .extend(prototype.params.iter().map(|(n, _)| n.text.clone()));
+                            let body = p.block()?;
+                            p.locals.truncate(base);
+                            defaults.push(Function {
+                                name: prototype.name.clone(),
+                                test: false,
+                                testing: None,
+                                ghost: false,
+                                lemma: false,
+                                no_alloc,
+                                asynchronous: false,
+                                extern_c: false,
+                                generator: false,
+                                // Checked once, generically over the
+                                // implementing type (ADR 0104).
+                                generics: vec![TypeParam {
+                                    name: Name {
+                                        public: false,
+                                        text: "Self".into(),
+                                        span: prototype.name.span,
+                                    },
+                                    constant: false,
+                                }],
+                                bounds: vec![(
+                                    Name {
+                                        public: false,
+                                        text: "Self".into(),
+                                        span: prototype.name.span,
+                                    },
+                                    Name {
+                                        public: false,
+                                        ..interface.clone()
+                                    },
+                                )],
+                                params: prototype.params.clone(),
+                                result: prototype.result.clone(),
+                                effects: prototype.effects.clone(),
+                                requires: vec![],
+                                ensures: vec![],
+                                decreases: None,
+                                body,
+                            });
+                            p.finish(mark, "Method")?;
+                        }
+                        methods.push(prototype);
                     }
                     Ok(())
                 })?;
@@ -784,24 +897,50 @@ fn declarations(
                     name,
                     methods,
                     associated,
+                    defaults,
                 });
                 p.finish(mark, "Trait")?;
             } else if !test && !public && p.eat("impl") {
                 let mut bounds = vec![];
                 let generics = p.generic_parameters(&mut bounds)?;
                 let first = p.path()?;
-                let (interface, target) = if p.eat("for") {
-                    (Some(first), p.path()?)
-                } else {
-                    (None, first)
-                };
-                let arguments = if p.eat("[") {
+                // `impl From[Celsius] for Fahrenheit` passes type arguments to
+                // a generic standard trait (ADR 0104); `impl[T] Box[T]` names
+                // the receiver parameters of an inherent implementation.
+                let leading = if p.eat("[") {
                     if p.at("]") {
                         return p.error("expected receiver argument");
                     }
-                    p.list("]", Parser::name)?
+                    p.list("]", Parser::ty)?
                 } else {
                     vec![]
+                };
+                let (interface, interface_args, target, arguments) = if p.eat("for") {
+                    let target = p.path()?;
+                    let arguments = if p.eat("[") {
+                        if p.at("]") {
+                            return p.error("expected receiver argument");
+                        }
+                        p.list("]", Parser::name)?
+                    } else {
+                        vec![]
+                    };
+                    (Some(first), leading, target, arguments)
+                } else {
+                    let mut arguments = vec![];
+                    for ty in leading {
+                        match ty {
+                            Type::Named(n, args) if args.is_empty() => arguments.push(n),
+                            other => {
+                                return Err(Diagnostic::new(
+                                    "SHK-P001",
+                                    other.span().unwrap_or(first.span),
+                                    "expected identifier",
+                                ));
+                            }
+                        }
+                    }
+                    (None, vec![], first, arguments)
                 };
                 if !generics
                     .iter()
@@ -854,8 +993,10 @@ fn declarations(
                     bounds,
                     target,
                     interface,
+                    interface_args,
                     associated,
                     methods,
+                    derived: false,
                 });
                 p.finish(mark, "Impl")?;
             } else {
@@ -885,7 +1026,8 @@ fn declarations(
         &declared,
         &mut synthetic,
     )?;
-    let consts = resolve_constants(p, consts, &mut functions, &mut impls, &enums)?;
+    derive::witnesses(&mut functions, &mut impls);
+    let consts = resolve_constants(p, consts, &mut functions, &mut impls, &mut traits, &enums)?;
     Ok(Program {
         cst: Cst::new("Program", std::mem::take(&mut p.elements)),
         module,
@@ -910,6 +1052,7 @@ fn resolve_constants(
     pending: Vec<constant::Pending>,
     functions: &mut [Function],
     impls: &mut [Impl],
+    traits: &mut [Trait],
     enums: &[Enum],
 ) -> Fallible<Vec<Const>> {
     if pending.is_empty() && p.const_uses.is_empty() {
@@ -992,6 +1135,7 @@ fn resolve_constants(
         for f in functions
             .iter_mut()
             .chain(impls.iter_mut().flat_map(|i| &mut i.methods))
+            .chain(traits.iter_mut().flat_map(|t| &mut t.defaults))
         {
             for e in f
                 .requires
@@ -2138,7 +2282,16 @@ impl<'a> Parser<'a> {
             let param = p.type_param()?;
             if !param.constant && p.eat(":") {
                 loop {
-                    bounds.push((param.name.clone(), p.path()?));
+                    let bound = p.path()?;
+                    // A bound names a whole trait: `From[Int]` or
+                    // `Add[Rhs]` would need the argument (ADR 0104).
+                    if p.at("[") {
+                        return p.error(format!(
+                            "a bound names a trait without type arguments; '{}[...]' is not supported as a bound (ADR 0104)",
+                            bound.text
+                        ));
+                    }
+                    bounds.push((param.name.clone(), bound));
                     if !p.eat("+") {
                         break;
                     }
@@ -2806,7 +2959,25 @@ impl<'a> Parser<'a> {
                     } else {
                         self.name()?
                     };
-                    if self.eat("(") {
+                    // `s.parse[T]()`, `x.into[T]()` and `x.try_into[T]()` name
+                    // their target type (ADR 0104). They become intrinsic calls
+                    // whose first argument is the receiver.
+                    let type_args = if matches!(method.text.as_str(), "parse" | "into" | "try_into")
+                    {
+                        self.method_types()
+                    } else {
+                        vec![]
+                    };
+                    if !type_args.is_empty() {
+                        self.expect("(")?;
+                        let mut args = vec![lhs];
+                        args.extend(self.list(")", |p| p.expr(0, true))?);
+                        let name = Name {
+                            text: format!("@{}", method.text),
+                            ..method
+                        };
+                        Call(Callee { name, type_args }, args)
+                    } else if self.eat("(") {
                         let args = self.method_args(&mut method)?;
                         Method(Box::new(lhs), method, args)
                     } else {
@@ -2984,6 +3155,35 @@ impl<'a> Parser<'a> {
                         .unwrap()
                         .starts_with(char::is_uppercase))
         {
+            return types;
+        }
+        self.pos = pos;
+        if self.build_cst {
+            self.elements.truncate(mark);
+        } else {
+            self.heights.truncate(mark);
+        }
+        self.delimiters.truncate(level);
+        vec![]
+    }
+
+    /// `[T](` after `.parse`, `.into` or `.try_into`. A bracket holding a
+    /// local or constant name stays an index of the field (`x.parse[i](y)`).
+    fn method_types(&mut self) -> Vec<Type> {
+        let (pos, mark, level) = (self.pos, self.mark(), self.delimiters.len());
+        let types = self.call_types(
+            &Name {
+                text: String::new(),
+                public: false,
+                span: Span::default(),
+            },
+            false,
+        );
+        let indexes = types.iter().any(|t| {
+            matches!(t, Type::Named(n, args) if args.is_empty()
+                && (self.locals.contains(&n.text) || self.const_names.contains(&n.text)))
+        });
+        if !indexes {
             return types;
         }
         self.pos = pos;
@@ -3195,6 +3395,27 @@ impl<'a> Parser<'a> {
             let method = self.name()?;
             name.span.end = method.span.end;
             name.text.push('.');
+            name.text.push_str(&method.text);
+            return Ok(name);
+        }
+        // `T.default()`, `P.parse(text)` and `P.from(value)` call a static
+        // method of a standard trait (ADR 0104) on a type or type parameter.
+        // Like `P.try_from`, the callee is spelled `P@default`.
+        if in_expression
+            && name
+                .text
+                .rsplit("::")
+                .next()
+                .unwrap()
+                .starts_with(char::is_uppercase)
+            && !self.locals.contains(&name.text)
+            && matches!(self.next_text(), "default" | "parse" | "from")
+            && self.nth_text(2) == "("
+        {
+            self.bump();
+            let method = self.name()?;
+            name.span.end = method.span.end;
+            name.text.push('@');
             name.text.push_str(&method.text);
             return Ok(name);
         }
@@ -3481,9 +3702,11 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
             generics: vec![],
             bounds: vec![],
             interface: None,
+            interface_args: vec![],
             associated: vec![],
             target: name,
             methods: vec![get],
+            derived: false,
         },
     )
 }

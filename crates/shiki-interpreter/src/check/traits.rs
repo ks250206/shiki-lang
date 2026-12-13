@@ -1,0 +1,1048 @@
+//! Standard traits in expressions (ADR 0104). The checker resolves each use
+//! of a standard trait and records a replacement expression made only of
+//! existing forms: a method call under a hook name (`p.@cmp(q)`), a call of
+//! a static impl method (`P.@default()`) or of a runtime intrinsic
+//! (`@static`, `@iterate`). Every backend lowers the replacement instead of
+//! the source expression, so dispatch is identical on all targets.
+use super::*;
+use std::sync::Arc;
+
+pub(super) fn site(e: &Expr) -> usize {
+    std::ptr::from_ref(e) as usize
+}
+
+/// Placeholder prefix of a witness decided at the end of a function.
+const WITNESS: char = '\u{0}';
+
+fn name(text: &str, span: Span) -> Name {
+    Name {
+        public: false,
+        text: text.into(),
+        span,
+    }
+}
+
+/// A span with no recorded type, for a synthesized wrapper whose type
+/// differs from the expression it wraps.
+pub(super) fn at_end(span: Span) -> Span {
+    Span {
+        start: span.end,
+        ..span
+    }
+}
+
+pub(super) fn call(text: &str, span: Span, args: Vec<Expr>) -> Expr {
+    Expr {
+        span,
+        kind: ExprKind::Call(name(text, span).into(), args),
+    }
+}
+
+pub(super) fn method(receiver: Expr, text: &str, span: Span, args: Vec<Expr>) -> Expr {
+    Expr {
+        span,
+        kind: ExprKind::Method(Box::new(receiver), name(text, span), args),
+    }
+}
+
+fn string(text: &str, span: Span) -> Expr {
+    Expr {
+        span,
+        kind: ExprKind::Lit(Literal::String(text.into())),
+    }
+}
+
+/// A deep copy in which `replace` may substitute any subexpression.
+pub(super) fn rebuild(e: &Expr, replace: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
+    use ExprKind::*;
+    if let Some(r) = replace(e) {
+        return r;
+    }
+    let sub = |x: &Expr| rebuild(x, replace);
+    let boxed = |x: &Expr| Box::new(rebuild(x, replace));
+    let all = |xs: &[Expr]| xs.iter().map(|x| rebuild(x, replace)).collect::<Vec<_>>();
+    let fields = |fs: &[(Name, Expr)]| {
+        fs.iter()
+            .map(|(n, v)| (n.clone(), rebuild(v, replace)))
+            .collect::<Vec<_>>()
+    };
+    let spec = |s: &LoopSpec| LoopSpec {
+        form: s.form.clone(),
+        label: s.label.clone(),
+        invariants: s.invariants.iter().map(|x| rebuild(x, replace)).collect(),
+        decreases: s.decreases.as_ref().map(|x| rebuild(x, replace)),
+    };
+    let kind = match &e.kind {
+        Break(l, v) => Break(l.clone(), v.as_deref().map(boxed)),
+        Continue(_) | Lit(_) | Var(_) | Return(None) => e.kind.clone(),
+        Construct(n, v, csv) => Construct(n.clone(), boxed(v), *csv),
+        Call(c, args) => Call(c.clone(), all(args)),
+        Apply(f, args) => Apply(boxed(f), all(args)),
+        Closure(c) => Closure(Arc::new(shiki_syntax::Closure {
+            effects: c.effects.clone(),
+            params: c.params.clone(),
+            result: c.result.clone(),
+            body: sub(&c.body),
+        })),
+        Array(xs) => Array(all(xs)),
+        Index(a, b) => Index(boxed(a), boxed(b)),
+        Method(v, n, args) => Method(boxed(v), n.clone(), all(args)),
+        Struct(c, fs) => Struct(c.clone(), fields(fs)),
+        Validated(c, fs) => Validated(c.clone(), fields(fs)),
+        Update(c, fs, base) => Update(c.clone(), fields(fs), boxed(base)),
+        Field(v, n) => Field(boxed(v), n.clone()),
+        Unary(op, v) => Unary(op.clone(), boxed(v)),
+        Binary(op, a, b) => Binary(op.clone(), boxed(a), boxed(b)),
+        Block(stmts, tail) => Block(
+            stmts
+                .iter()
+                .map(|s| match s {
+                    Statement::Bind(p, t, v) => Statement::Bind(p.clone(), t.clone(), sub(v)),
+                    Statement::Let {
+                        mutable,
+                        name,
+                        annotation,
+                        value,
+                    } => Statement::Let {
+                        mutable: *mutable,
+                        name: name.clone(),
+                        annotation: annotation.clone(),
+                        value: sub(value),
+                    },
+                    Statement::Assign(n, places, op, v) => Statement::Assign(
+                        n.clone(),
+                        places
+                            .iter()
+                            .map(|p| match p {
+                                Place::Field(f) => Place::Field(f.clone()),
+                                Place::Index(i) => Place::Index(sub(i)),
+                            })
+                            .collect(),
+                        op.clone(),
+                        sub(v),
+                    ),
+                    Statement::Assert(v) => Statement::Assert(sub(v)),
+                    Statement::Discard(v) => Statement::Discard(sub(v)),
+                })
+                .collect(),
+            tail.as_deref().map(boxed),
+        ),
+        If(c, y, n) => If(boxed(c), boxed(y), n.as_deref().map(boxed)),
+        While(c, s, body) => While(boxed(c), Box::new(spec(s)), boxed(body)),
+        For(p, items, s, body) => For(p.clone(), boxed(items), Box::new(spec(s)), boxed(body)),
+        Match(v, arms) => Match(
+            boxed(v),
+            arms.iter()
+                .map(|a| Arm {
+                    implicit: a.implicit,
+                    let_else: a.let_else,
+                    pattern: a.pattern.clone(),
+                    guard: a.guard.as_ref().map(sub),
+                    body: sub(&a.body),
+                })
+                .collect(),
+        ),
+        Try(v) => Try(boxed(v)),
+        Return(Some(v)) => Return(Some(boxed(v))),
+        Quantifier(b, n, t, body) => Quantifier(*b, n.clone(), t.clone(), boxed(body)),
+    };
+    Expr { span: e.span, kind }
+}
+
+/// What a standard trait made of a method call.
+pub(super) enum Resolved {
+    /// Not a standard-trait method: continue with the ordinary lookup.
+    No,
+    /// Checked and elaborated, with this result type.
+    Done(Ty),
+    /// A custom iterator used as `Iterator[T]`: continue with this receiver.
+    Receiver(Ty),
+}
+
+fn user(ty: &Ty) -> bool {
+    match ty {
+        Ty::Param(_) => true,
+        Ty::Named(n, _) => n != TUPLE && crate::value::exact_kind(n).is_none(),
+        _ => false,
+    }
+}
+
+impl Checker<'_> {
+    /// A copy of `e` with every rewrite recorded inside it applied.
+    pub(super) fn elaborated(&self, e: &Expr) -> Expr {
+        if self.rewrites.is_empty() {
+            return e.clone();
+        }
+        rebuild(e, &|x| self.rewrites.get(&site(x)).cloned())
+    }
+
+    fn elaborated_all(&self, args: &[Expr]) -> Vec<Expr> {
+        args.iter().map(|a| self.elaborated(a)).collect()
+    }
+
+    fn record(&mut self, here: Option<(usize, Span)>, e: Expr) {
+        if let Some((site, _)) = here {
+            self.rewrites.insert(site, e);
+        }
+    }
+
+    fn standard_bound(&self, param: &str, interface: &str) -> bool {
+        self.globals.standard(interface)
+            && self.bounds.iter().any(|(p, b)| {
+                p.text == param && self.globals.standard(&b.text) && b.text == interface
+            })
+    }
+
+    /// The witness descriptor of `ty` for a static trait call.
+    fn witness(&mut self, ty: &Ty, span: Span) -> Fallible<Expr> {
+        let ty = self.inf.resolve(ty);
+        if !ty.ambiguous() {
+            return self.described(&ty, span);
+        }
+        // Decided at the end of the function. A closure that may need it
+        // captures every witness in scope now, while its frame is open.
+        if !self.closures.is_empty() {
+            let locals: Vec<String> = self
+                .locals
+                .iter()
+                .filter(|(n, ..)| n.starts_with('@'))
+                .map(|(n, ..)| n.clone())
+                .collect();
+            for local in locals {
+                self.lookup(&name(&local, span))?;
+            }
+        }
+        let key = format!("{WITNESS}{}", self.witnesses.len());
+        self.witnesses.push((key.clone(), ty, span));
+        Ok(string(&key, at_end(span)))
+    }
+
+    /// A descriptor expression: a literal, or a concatenation that reads the
+    /// witnesses of the enclosing function's type parameters.
+    fn described(&mut self, ty: &Ty, span: Span) -> Fallible<Expr> {
+        let span = at_end(span);
+        if let Some(d) = descriptor(ty) {
+            return Ok(string(&d, span));
+        }
+        let concat = |a: Expr, b: Expr| Expr {
+            span,
+            kind: ExprKind::Binary("+".into(), Box::new(a), Box::new(b)),
+        };
+        let (head, args): (&str, Vec<&Ty>) = match ty {
+            Ty::Param(p) => {
+                let local = format!("@{p}");
+                if self.lookup(&name(&local, span))?.is_none() {
+                    return Err(Diagnostic::new(
+                        "SHK-T007",
+                        span,
+                        format!(
+                            "a static trait call through {} needs a Default or Parse bound on the function",
+                            display_name(p)
+                        ),
+                    ));
+                }
+                return Ok(Expr {
+                    span,
+                    kind: ExprKind::Var(name(&local, span)),
+                });
+            }
+            Ty::Named(n, args) if n == TUPLE => ("@tuple", args.iter().collect()),
+            Ty::Named(n, args) => (n.as_str(), args.iter().collect()),
+            Ty::Array(t) => ("Array", vec![t]),
+            Ty::Option(t) => ("Option", vec![t]),
+            Ty::Set(t) => ("Set", vec![t]),
+            Ty::Deque(t) => ("Deque", vec![t]),
+            Ty::Result(a, b) => ("Result", vec![a, b]),
+            Ty::Map(a, b) => ("Map", vec![a, b]),
+            _ => {
+                return Err(Diagnostic::new(
+                    "SHK-T003",
+                    span,
+                    format!("cannot infer {ty} for a static trait call; add a type annotation"),
+                ));
+            }
+        };
+        let mut out = string(&format!("{head}["), span);
+        for (i, arg) in args.into_iter().enumerate() {
+            if i > 0 {
+                out = concat(out, string(",", span));
+            }
+            let part = self.described(arg, span)?;
+            out = concat(out, part);
+        }
+        Ok(concat(out, string("]", span)))
+    }
+
+    /// Replace each deferred witness and hand over this function's rewrites.
+    pub(super) fn finish_rewrites(&mut self) -> Fallible<HashMap<usize, Expr>> {
+        let mut rewrites = std::mem::take(&mut self.rewrites);
+        if self.witnesses.is_empty() {
+            return Ok(rewrites);
+        }
+        let mut descriptors = HashMap::new();
+        for (key, ty, span) in std::mem::take(&mut self.witnesses) {
+            let ty = self.inf.resolve(&ty);
+            descriptors.insert(key, self.described(&ty, span));
+        }
+        let error: std::cell::RefCell<Option<Diagnostic>> = std::cell::RefCell::new(None);
+        for v in rewrites.values_mut() {
+            *v = rebuild(v, &|x| match &x.kind {
+                ExprKind::Lit(Literal::String(s)) if s.starts_with(WITNESS) => {
+                    match &descriptors[s] {
+                        Ok(e) => Some(e.clone()),
+                        Err(d) => {
+                            let mut slot = error.borrow_mut();
+                            if slot.is_none() {
+                                *slot = Some(Diagnostic::new(d.code, d.span, d.message.clone()));
+                            }
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            });
+        }
+        match error.into_inner() {
+            Some(d) => Err(d),
+            None => Ok(rewrites),
+        }
+    }
+
+    /// Whether `ty` already answers `name` without a standard trait.
+    fn has_method(&self, ty: &Ty, method: &str) -> bool {
+        match ty {
+            Ty::Named(n, _) if n != TUPLE => {
+                self.globals
+                    .methods
+                    .get(n)
+                    .is_some_and(|m| m.contains_key(method))
+                    || self
+                        .globals
+                        .records
+                        .get(n)
+                        .is_some_and(|f| f.contains_key(method))
+            }
+            Ty::Param(p) => self.bounds.iter().any(|(q, b)| {
+                q.text == *p
+                    && !self.globals.standard(&b.text)
+                    && self
+                        .globals
+                        .traits
+                        .get(&b.text)
+                        .is_some_and(|t| t.methods.contains_key(method))
+            }),
+            Ty::Dyn(..) | Ty::Var(_) | Ty::Never | Ty::Numeric(_) | Ty::Shape(..) => true,
+            Ty::Resource(_) | Ty::Shared(..) => true,
+            _ => {
+                crate::prelude::signature(ty, method, |_| Ty::Unit).is_some()
+                    || matches!(method, "flat_map" | "pad_start" | "pad_end" | "matmul")
+            }
+        }
+    }
+
+    /// An associated type of a standard trait implemented by `ty`.
+    fn item(&mut self, ty: &Ty, interface: &str, item: &str, span: Span) -> Ty {
+        match ty {
+            Ty::Param(p) => Ty::Projection(p.clone(), interface.into(), item.into()),
+            _ => self.inf.project(ty.clone(), interface, item, span),
+        }
+    }
+
+    /// A method call that a standard trait answers (ADR 0104).
+    pub(super) fn trait_method(
+        &mut self,
+        base: &Expr,
+        ty: &Ty,
+        method_name: &Name,
+        args: &[Expr],
+        hint: Option<&Ty>,
+        here: Option<(usize, Span)>,
+    ) -> Fallible<Resolved> {
+        let ty = self.inf.resolve(ty);
+        let text = method_name.text.as_str();
+        if matches!(text, "into" | "try_into") && args.is_empty() && !self.has_method(&ty, text) {
+            let value = self.elaborated(base);
+            let span = here.map_or(method_name.span, |(_, s)| s);
+            let result = self.conversion(value, &ty, text == "try_into", None, hint, span, here)?;
+            return Ok(Resolved::Done(result));
+        }
+        if self.has_method(&ty, text) {
+            return Ok(Resolved::No);
+        }
+        // Ordering helpers on elements that implement Ord.
+        match (&ty, text) {
+            (Ty::Array(t), "sorted") | (Ty::Iterator(t), "min" | "max")
+                if user(&self.inf.resolve(t)) =>
+            {
+                arity(method_name, 0, args.len())?;
+                let t = self.inf.resolve(t);
+                if !self.globals.head_implements(&t, "Ord", self.bounds) {
+                    return Err(invalid(method_name.span, text, &ty));
+                }
+                self.inf
+                    .obligations
+                    .push((t.clone(), "Ord".into(), method_name.span));
+                return Ok(Resolved::Done(if text == "sorted" {
+                    ty.clone()
+                } else {
+                    Ty::Option(Box::new(t))
+                }));
+            }
+            _ => {}
+        }
+        let candidates: Vec<&str> = STANDARD
+            .iter()
+            .copied()
+            .filter(|t| {
+                self.globals.standard(t)
+                    && self.globals.traits[*t].methods.contains_key(text)
+                    && self.globals.head_implements(&ty, t, self.bounds)
+            })
+            .collect();
+        let interface = match candidates.as_slice() {
+            [] => {
+                // A custom iterator offers every lazy Iterator method.
+                if user(&ty)
+                    && self.globals.head_implements(&ty, "Iterator", self.bounds)
+                    && crate::prelude::signature(&Ty::Iterator(Box::new(Ty::Unit)), text, |_| {
+                        Ty::Unit
+                    })
+                    .is_some()
+                {
+                    self.inf
+                        .obligations
+                        .push((ty.clone(), "Iterator".into(), base.span));
+                    let element = self.item(&ty, "Iterator", "Item", base.span);
+                    let iterate = call("@iterate", at_end(base.span), vec![self.elaborated(base)]);
+                    self.rewrites.insert(site(base), iterate);
+                    return Ok(Resolved::Receiver(Ty::Iterator(Box::new(element))));
+                }
+                return Ok(Resolved::No);
+            }
+            [t] => *t,
+            _ => {
+                return Err(Diagnostic::new(
+                    "SHK-T007",
+                    method_name.span,
+                    format!(
+                        "ambiguous method '{text}' from {}",
+                        candidates.join(" and ")
+                    ),
+                ));
+            }
+        };
+        let globals = self.globals;
+        let req = &globals.traits[interface].methods[text];
+        if !req.receiver {
+            return Err(Diagnostic::new(
+                "SHK-T007",
+                method_name.span,
+                format!("'{text}' is a static method of {interface}; call it as {ty}.{text}(...)"),
+            ));
+        }
+        if trait_arity(interface) == Arity::Required {
+            return Err(Diagnostic::new(
+                "SHK-T007",
+                method_name.span,
+                format!("call {interface} through its operator or conversion"),
+            ));
+        }
+        let span = here.map_or(method_name.span, |(_, s)| s);
+        let signature = req.instantiate(&ty, &ty, &mut |i, item| self.item(&ty, i, item, span));
+        self.inf
+            .obligations
+            .push((ty.clone(), interface.into(), method_name.span));
+        let result = self.adopted(signature, hint, |c, s| {
+            c.apply_declared(method_name, s, args)
+        })?;
+        let replacement = method(
+            self.elaborated(base),
+            &hook(text, None),
+            span,
+            self.elaborated_all(args),
+        );
+        self.record(here, replacement);
+        Ok(Resolved::Done(result))
+    }
+
+    /// `value.into()`, `value.try_into()` and the explicit `into[T]` forms:
+    /// a `From`/`TryFrom` implementation of the target type.
+    #[allow(clippy::too_many_arguments)]
+    fn conversion(
+        &mut self,
+        value: Expr,
+        source: &Ty,
+        fallible: bool,
+        target: Option<Ty>,
+        hint: Option<&Ty>,
+        span: Span,
+        here: Option<(usize, Span)>,
+    ) -> Fallible<Ty> {
+        let method = if fallible { "try_into" } else { "into" };
+        let target = match target {
+            Some(t) => t,
+            None => match hint.map(|h| self.inf.resolve(h)) {
+                Some(Ty::Result(t, _)) if fallible && !t.ambiguous() => *t,
+                Some(t) if !fallible && !t.ambiguous() => t,
+                _ => {
+                    return Err(Diagnostic::new(
+                        "SHK-T003",
+                        span,
+                        format!(
+                            "cannot infer the target of {method}(); annotate the binding or write value.{method}[T]()"
+                        ),
+                    ));
+                }
+            },
+        };
+        let source = self.inf.resolve(source);
+        self.static_conversion(value, &source, &target, fallible, span, here)
+    }
+
+    fn static_conversion(
+        &mut self,
+        value: Expr,
+        source: &Ty,
+        target: &Ty,
+        fallible: bool,
+        span: Span,
+        here: Option<(usize, Span)>,
+    ) -> Fallible<Ty> {
+        let interface = if fallible { "TryFrom" } else { "From" };
+        let member = if fallible { "try_from" } else { "from" };
+        if source.ambiguous() {
+            return Err(Diagnostic::new(
+                "SHK-T003",
+                span,
+                format!("cannot infer the type converted by {interface}; add a type annotation"),
+            ));
+        }
+        let wrap = |t: Ty, e: Ty| {
+            if fallible {
+                Ty::Result(Box::new(t), Box::new(e))
+            } else {
+                t
+            }
+        };
+        if builtin_conversion(source, target, fallible) && self.globals.standard(interface) {
+            let d = descriptor(target).expect("built-in conversion target");
+            let replacement = call(
+                "@static",
+                span,
+                vec![
+                    string(&d, at_end(span)),
+                    string(&format!("@{member}"), at_end(span)),
+                    value,
+                ],
+            );
+            self.record(here, replacement);
+            return Ok(wrap(target.clone(), Ty::String));
+        }
+        let missing = || {
+            Diagnostic::new(
+                "SHK-T007",
+                span,
+                format!("{target} does not implement {interface}[{source}]"),
+            )
+        };
+        let Some(owner) = self.globals.owner_of(target).filter(|_| user(target)) else {
+            return Err(missing());
+        };
+        let key = if source == target {
+            None
+        } else {
+            Some(descriptor(source).ok_or_else(missing)?)
+        };
+        if !self.globals.slots(&owner, interface).contains(&key) {
+            return Err(missing());
+        }
+        let slot = key
+            .as_ref()
+            .map_or_else(|| interface.to_owned(), |k| format!("{interface}#{k}"));
+        let error = if fallible {
+            self.globals
+                .slot_item(target, &owner, &slot, "Error")
+                .ok_or_else(missing)?
+        } else {
+            Ty::Unit
+        };
+        let mut args = vec![value];
+        args.extend(self.type_witnesses(target, span)?);
+        let function = format!("{owner}.{}", hook(member, key.as_deref()));
+        self.record(here, call(&function, span, args));
+        Ok(wrap(target.clone(), error))
+    }
+
+    /// The witnesses that a static impl method of `ty` takes: one per
+    /// type argument of the receiver, except const arguments.
+    fn type_witnesses(&mut self, ty: &Ty, span: Span) -> Fallible<Vec<Expr>> {
+        let Ty::Named(_, args) = ty else {
+            return Ok(vec![]);
+        };
+        let mut out = vec![];
+        for arg in args {
+            if matches!(self.inf.resolve(arg), Ty::Nat(_) | Ty::ConstParam(_)) {
+                continue;
+            }
+            out.push(self.witness(arg, span)?);
+        }
+        Ok(out)
+    }
+
+    /// The type named by `T.default()` and friends: a type parameter, a
+    /// built-in type or a nominal type with fresh type arguments.
+    fn static_owner(&mut self, owner: &str, span: Span) -> Fallible<Ty> {
+        if self
+            .scope
+            .params
+            .iter()
+            .any(|p| p.text == owner && !p.constant)
+        {
+            return Ok(Ty::Param(owner.into()));
+        }
+        if let Some(params) = self.globals.type_parameters(owner) {
+            let args = params.iter().map(|_| self.inf.fresh()).collect();
+            return Ok(Ty::Named(owner.into(), args));
+        }
+        builtin_target(owner).ok_or_else(|| {
+            Diagnostic::new(
+                "SHK-N001",
+                span,
+                format!("unknown type '{}'", display_name(owner)),
+            )
+        })
+    }
+
+    /// `T.default()`, `P.parse(s)`, `P.from(v)`, `P.try_from(v)` and the
+    /// synthesized `@default[T]()`, `@parse[T](s)`, `@into[T](v)` forms.
+    pub(super) fn static_call(
+        &mut self,
+        callee: &Callee,
+        args: &[Expr],
+        here: Option<(usize, Span)>,
+    ) -> Fallible<Option<Ty>> {
+        let (owner, member) = match callee.text.rsplit_once('@') {
+            Some(("", member)) if !callee.type_args.is_empty() => (None, member),
+            Some((owner, member)) if !owner.is_empty() => (Some(owner), member),
+            _ => return Ok(None),
+        };
+        if !matches!(
+            member,
+            "default" | "parse" | "from" | "try_from" | "into" | "try_into"
+        ) || (owner.is_some() && matches!(member, "into" | "try_into"))
+            || self.globals.functions.contains_key(&callee.text)
+        {
+            return Ok(None);
+        }
+        let interface = match member {
+            "default" => "Default",
+            "parse" => "Parse",
+            "from" | "into" => "From",
+            _ => "TryFrom",
+        };
+        if !self.globals.standard(interface) {
+            return Ok(None);
+        }
+        let span = here.map_or(callee.span, |(_, s)| s);
+        let ty = match owner {
+            Some(owner) => self.static_owner(owner, callee.span)?,
+            None => {
+                if callee.type_args.len() != 1 {
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        callee.span,
+                        "expected one type argument",
+                    ));
+                }
+                self.globals
+                    .argument(&callee.type_args[0], false, self.scope)?
+            }
+        };
+        if matches!(member, "into" | "try_into") {
+            arity(&callee.name, 1, args.len())?;
+            let source = self.expr(&args[0])?;
+            let value = self.elaborated(&args[0]);
+            let source = self.inf.resolve(&source);
+            return self
+                .static_conversion(value, &source, &ty, member == "try_into", span, here)
+                .map(Some);
+        }
+        if matches!(member, "from" | "try_from") {
+            arity(&callee.name, 1, args.len())?;
+            if matches!(ty, Ty::Param(_)) {
+                return Err(Diagnostic::new(
+                    "SHK-T007",
+                    callee.span,
+                    format!("{interface} needs a concrete target type"),
+                ));
+            }
+            let source = self.expr(&args[0])?;
+            let value = self.elaborated(&args[0]);
+            let source = self.inf.resolve(&source);
+            return self
+                .static_conversion(value, &source, &ty, member == "try_from", span, here)
+                .map(Some);
+        }
+        let implemented = match &ty {
+            Ty::Param(p) => self.standard_bound(p, interface),
+            _ => self.globals.head_implements(&ty, interface, self.bounds),
+        };
+        if !implemented {
+            return Err(Diagnostic::new(
+                "SHK-T007",
+                callee.span,
+                format!("{ty} does not implement {interface}"),
+            ));
+        }
+        self.inf
+            .obligations
+            .push((ty.clone(), interface.into(), callee.span));
+        let mut values = vec![];
+        let result = if member == "default" {
+            arity(&callee.name, 0, args.len())?;
+            ty.clone()
+        } else {
+            arity(&callee.name, 1, args.len())?;
+            self.expect(&args[0], &Ty::String)?;
+            values.push(self.elaborated(&args[0]));
+            let error = self.item(&ty, "Parse", "Error", span);
+            Ty::Result(Box::new(ty.clone()), Box::new(error))
+        };
+        let hook_name = hook(member, None);
+        let replacement = match &ty {
+            Ty::Named(n, _) if user(&ty) => {
+                values.extend(self.type_witnesses(&ty, span)?);
+                call(&format!("{n}.{hook_name}"), span, values)
+            }
+            _ => {
+                let mut all = vec![self.witness(&ty, span)?, string(&hook_name, at_end(span))];
+                all.extend(values);
+                call("@static", span, all)
+            }
+        };
+        self.record(here, replacement);
+        Ok(Some(result))
+    }
+
+    /// A call of a function with static trait bounds: append the witness
+    /// of each bounded type parameter (ADR 0104).
+    pub(super) fn witnessed_call(
+        &mut self,
+        callee: &Callee,
+        sig: &Signature<'_>,
+        args: &[Expr],
+        hint: Option<&Ty>,
+        here: Option<(usize, Span)>,
+    ) -> Fallible<Ty> {
+        let hidden: Vec<String> = sig
+            .function
+            .params
+            .iter()
+            .filter_map(|(n, _)| n.text.strip_prefix('@').map(str::to_owned))
+            .collect();
+        if sig.function.asynchronous {
+            return Err(Diagnostic::new(
+                "SHK-T007",
+                callee.span,
+                "an async function cannot have Default or Parse bounds yet",
+            ));
+        }
+        let count = sig.generics.len();
+        if !callee.type_args.is_empty() && callee.type_args.len() != count {
+            return Err(Diagnostic::new(
+                "SHK-T002",
+                callee.span,
+                format!(
+                    "expected {count} type arguments, found {}",
+                    callee.type_args.len()
+                ),
+            ));
+        }
+        let explicit: Vec<Ty> = if callee.type_args.is_empty() {
+            sig.generics.iter().map(|_| self.inf.fresh()).collect()
+        } else {
+            callee
+                .type_args
+                .iter()
+                .zip(sig.generics)
+                .map(|(t, param)| self.globals.argument(t, param.constant, self.scope))
+                .collect::<Fallible<Vec<_>>>()?
+        };
+        let start = self.inf.obligations.len();
+        let ty = sig.instantiate(&mut self.inf, callee.span, &explicit);
+        self.stream_obligations(start);
+        let Ty::Function(mut params, result, row) = ty else {
+            unreachable!("function signature")
+        };
+        params.truncate(params.len() - hidden.len());
+        let ty = Ty::Function(params, result, row);
+        let result = self.adopted(ty, hint, |c, ty| c.apply_declared(&callee.name, ty, args))?;
+        let span = here.map_or(callee.span, |(_, s)| s);
+        let mut values = self.elaborated_all(args);
+        for g in &hidden {
+            let i = sig
+                .generics
+                .iter()
+                .position(|p| p.text == *g)
+                .expect("witness of a declared parameter");
+            values.push(self.witness(&explicit[i], span)?);
+        }
+        let replacement = Expr {
+            span,
+            kind: ExprKind::Call(
+                Callee {
+                    name: callee.name.clone(),
+                    type_args: vec![],
+                },
+                values,
+            ),
+        };
+        self.record(here, replacement);
+        Ok(result)
+    }
+
+    /// `a op b` through a standard trait: `<` and friends through `Ord`,
+    /// arithmetic through `Add` and the other operator traits.
+    pub(super) fn trait_binary(
+        &mut self,
+        op: &str,
+        left: &Expr,
+        right: &Expr,
+        a: &Ty,
+        b: &Ty,
+        here: Option<(usize, Span)>,
+    ) -> Fallible<Option<Ty>> {
+        let (a, b) = (self.inf.resolve(a), self.inf.resolve(b));
+        if !user(&a) && !user(&b) {
+            return Ok(None);
+        }
+        let span = here.map_or(left.span, |(_, s)| s);
+        if matches!(op, "<" | "<=" | ">" | ">=") {
+            if !user(&a) || !self.globals.standard("Ord") {
+                return Ok(None);
+            }
+            self.inf.unify(&a, &b, right.span)?;
+            if !self.globals.head_implements(&a, "Ord", self.bounds) {
+                return Err(Diagnostic::new(
+                    "SHK-T001",
+                    left.span,
+                    format!(
+                        "operator '{op}' is not defined for {a}; implement Ord or add @derive(Eq, Ord)"
+                    ),
+                ));
+            }
+            self.inf
+                .obligations
+                .push((a.clone(), "Ord".into(), left.span));
+            let hook_name = match op {
+                "<" => "@lt",
+                "<=" => "@le",
+                ">" => "@gt",
+                _ => "@ge",
+            };
+            let replacement = method(
+                self.elaborated(left),
+                hook_name,
+                span,
+                vec![self.elaborated(right)],
+            );
+            self.record(here, replacement);
+            return Ok(Some(Ty::Bool));
+        }
+        let Some(&(_, interface, member)) = OPERATOR_TRAITS.iter().find(|(o, ..)| *o == op) else {
+            return Ok(None);
+        };
+        if !self.globals.standard(interface) {
+            return Ok(None);
+        }
+        if let Ty::Param(p) = &a {
+            if !self.standard_bound(p, interface) {
+                return Ok(None);
+            }
+            self.inf.unify(&a, &b, right.span)?;
+            let replacement = method(
+                self.elaborated(left),
+                &hook(member, None),
+                span,
+                vec![self.elaborated(right)],
+            );
+            self.record(here, replacement);
+            return Ok(Some(Ty::Projection(
+                p.clone(),
+                interface.into(),
+                "Output".into(),
+            )));
+        }
+        let Some(owner) = self.globals.owner_of(&a) else {
+            return Ok(None);
+        };
+        let slots = self.globals.slots(&owner, interface);
+        let same = matches!(&b, Ty::Var(_))
+            || match (&a, &b) {
+                (Ty::Named(x, _), Ty::Named(y, _)) => x == y,
+                _ => a == b,
+            };
+        let key = if slots.contains(&None) && same {
+            self.inf.unify(&a, &b, right.span)?;
+            None
+        } else if let Some(k) = descriptor(&b).filter(|k| slots.contains(&Some(k.clone()))) {
+            Some(k)
+        } else {
+            return Ok(None);
+        };
+        let slot = key
+            .as_ref()
+            .map_or_else(|| interface.to_owned(), |k| format!("{interface}#{k}"));
+        if matches!(a, Ty::Named(..)) {
+            self.inf
+                .obligations
+                .push((a.clone(), slot.clone(), left.span));
+        }
+        let output = self
+            .globals
+            .slot_item(&a, &owner, &slot, "Output")
+            .expect("checked associated type");
+        let replacement = method(
+            self.elaborated(left),
+            &hook(member, key.as_deref()),
+            span,
+            vec![self.elaborated(right)],
+        );
+        self.record(here, replacement);
+        Ok(Some(output))
+    }
+
+    /// `-v` through `Neg`.
+    pub(super) fn trait_neg(
+        &mut self,
+        operand: &Expr,
+        ty: &Ty,
+        here: Option<(usize, Span)>,
+    ) -> Fallible<Option<Ty>> {
+        let ty = self.inf.resolve(ty);
+        if !user(&ty) || !self.globals.standard("Neg") {
+            return Ok(None);
+        }
+        let output = match &ty {
+            Ty::Param(p) if self.standard_bound(p, "Neg") => {
+                Ty::Projection(p.clone(), "Neg".into(), "Output".into())
+            }
+            Ty::Named(n, _) if self.globals.slots(n, "Neg").contains(&None) => {
+                self.inf
+                    .obligations
+                    .push((ty.clone(), "Neg".into(), operand.span));
+                self.globals
+                    .slot_item(&ty, n, "Neg", "Output")
+                    .expect("checked associated type")
+            }
+            _ => return Ok(None),
+        };
+        let span = here.map_or(operand.span, |(_, s)| s);
+        let replacement = method(self.elaborated(operand), "@neg", span, vec![]);
+        self.record(here, replacement);
+        Ok(Some(output))
+    }
+
+    /// `v[i]` through `Index[Idx]`.
+    pub(super) fn trait_index(
+        &mut self,
+        base: &Expr,
+        index: &Expr,
+        ty: &Ty,
+        here: Option<(usize, Span)>,
+    ) -> Fallible<Option<Ty>> {
+        let ty = self.inf.resolve(ty);
+        let Ty::Named(n, _) = &ty else {
+            return Ok(None);
+        };
+        if !user(&ty) || !self.globals.standard("Index") {
+            return Ok(None);
+        }
+        let slots = self.globals.slots(n, "Index");
+        if slots.is_empty() {
+            return Ok(None);
+        }
+        let idx = self.expr(index)?;
+        let idx = self.inf.resolve(&idx);
+        let key = descriptor(&idx).filter(|k| slots.contains(&Some(k.clone())));
+        let key = match key {
+            Some(k) => Some(k),
+            None if slots.contains(&None) && idx == ty => None,
+            None => {
+                return Err(Diagnostic::new(
+                    "SHK-T007",
+                    index.span,
+                    format!("{ty} does not implement Index[{idx}]"),
+                ));
+            }
+        };
+        let slot = key
+            .as_ref()
+            .map_or_else(|| "Index".to_owned(), |k| format!("Index#{k}"));
+        self.inf
+            .obligations
+            .push((ty.clone(), slot.clone(), base.span));
+        let output = self
+            .globals
+            .slot_item(&ty, n, &slot, "Output")
+            .expect("checked associated type");
+        let span = here.map_or(base.span, |(_, s)| s);
+        let replacement = method(
+            self.elaborated(base),
+            &hook("index", key.as_deref()),
+            span,
+            vec![self.elaborated(index)],
+        );
+        self.record(here, replacement);
+        Ok(Some(output))
+    }
+
+    /// The element type of `for x in value` over a custom iterator or a
+    /// type implementing `IntoIterator`.
+    pub(super) fn trait_iterable(&mut self, items: &Expr, source: &Ty) -> Fallible<Option<Ty>> {
+        let source = self.inf.resolve(source);
+        if !user(&source) {
+            return Ok(None);
+        }
+        for interface in ["IntoIterator", "Iterator"] {
+            if !self
+                .globals
+                .head_implements(&source, interface, self.bounds)
+            {
+                continue;
+            }
+            self.inf
+                .obligations
+                .push((source.clone(), interface.into(), items.span));
+            let element = self.item(&source, interface, "Item", items.span);
+            let value = self.elaborated(items);
+            let replacement = if interface == "Iterator" {
+                call("@iterate", at_end(items.span), vec![value])
+            } else {
+                method(value, "@into_iter", at_end(items.span), vec![])
+            };
+            self.rewrites.insert(site(items), replacement);
+            return Ok(Some(element));
+        }
+        Ok(None)
+    }
+
+    /// Print a value through its `Display` implementation when it has its
+    /// own `to_string` (a derived or empty impl prints structurally).
+    pub(super) fn display_argument(&mut self, arg: &Expr, ty: &Ty, always: bool) {
+        let ty = self.inf.resolve(ty);
+        let custom = match &ty {
+            Ty::Named(n, _) if user(&ty) => self
+                .globals
+                .methods
+                .get(n)
+                .is_some_and(|m| m.contains_key("@to_string")),
+            Ty::Param(p) => self.standard_bound(p, "Display"),
+            _ => false,
+        };
+        if custom || always {
+            let replacement = method(self.elaborated(arg), "@to_string", at_end(arg.span), vec![]);
+            self.rewrites.insert(site(arg), replacement);
+        }
+    }
+}

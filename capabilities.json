@@ -22,6 +22,7 @@
     ["Modules", "supported", "Local dotted imports and aliases, pub declarations, fields and methods"],
     ["Traits", "supported", "Struct and enum methods, generic impls and multiple trait bounds per parameter"],
     ["Trait objects", "supported", "dyn Trait with optional Send and Sync in arrays, fields, arguments and returns, object-safety checks and dispatch on every target"],
+    ["Standard traits", "supported", "Eq, Hash, Ord, Display, Default, From/TryFrom, Parse, Iterator, operator and Error traits with @derive, trait default methods, user Map/Set keys and sorting on every target"],
     ["Playground", "supported", "Browser formatting, checking, running and cooperative async tasks on the browser event loop"],
     ["Map and Set", "supported", "Ordered key ranges and extrema, sorted maps and sets, persistent binary heaps and double-ended queues with iterator conversions"],
     ["Packages", "supported", "Local and directory packages, explicit Ed25519-verified imports from HTTPS, SemVer, offline locks and SBOM"],

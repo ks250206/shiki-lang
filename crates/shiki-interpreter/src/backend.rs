@@ -189,6 +189,7 @@ impl Checked<'_> {
             ("graph", include_str!("graph.rs")),
             ("linear", include_str!("linear.rs")),
             ("operations", include_str!("operations.rs")),
+            ("hooks", include_str!("hooks.rs")),
             ("queue", include_str!("queue.rs")),
             ("soa", include_str!("soa.rs")),
         ] {
@@ -288,14 +289,40 @@ impl Checked<'_> {
         for (i, imp) in self.program.impls.iter().enumerate() {
             for (j, f) in imp.methods.iter().enumerate() {
                 let id = format!("m{i}_{j}");
-                writeln!(
-                    methods,
-                    "({:?},{:?})=>{{a.insert(0,v);Ok({id}(a,d+1)?)}},",
-                    imp.target.text, f.name.text
-                )
-                .unwrap();
+                // A standard-trait method runs under its hook name, and every
+                // one is callable by name for static dispatch (ADR 0104).
+                let hook = self.globals.hooks.get(&(std::ptr::from_ref(f) as usize));
+                if let Some(hook) = hook {
+                    writeln!(funcs, "{:?}=>{id}(a,d),", hook.function()).unwrap();
+                }
+                if hook.is_none_or(|h| h.receiver) {
+                    let (owner, name) =
+                        hook.map_or((&imp.target.text, &f.name.text), |h| (&h.owner, &h.name));
+                    writeln!(
+                        methods,
+                        "({owner:?},{name:?})=>{{a.insert(0,v);Ok({id}(a,d+1)?)}},"
+                    )
+                    .unwrap();
+                }
                 lower.function(&mut out, &id, f);
             }
+        }
+        // Default method bodies of traits, shared by every impl that does
+        // not define them.
+        let mut defaults: HashMap<usize, String> = HashMap::new();
+        for (owner, name, f) in &self.globals.inherited {
+            let key = std::ptr::from_ref(*f) as usize;
+            let next = defaults.len();
+            let id = defaults.entry(key).or_insert_with(|| {
+                let id = format!("t{next}");
+                lower.function(&mut out, &id, f);
+                id
+            });
+            writeln!(
+                methods,
+                "({owner:?},{name:?})=>{{a.insert(0,v);Ok({id}(a,d+1)?)}},"
+            )
+            .unwrap();
         }
         while let Some(i) = lower.pending.pop() {
             let f = &self.program.functions[i];
@@ -333,7 +360,7 @@ fn producer(n:&str,args:Arc<Captures>,d:usize,sink:Emitter,s:Span)->portable::Jo
  match n{{ {producers} _=>unreachable!() }}
 }}
 fn method(v:V,n:&str,mut a:Vec<V>,d:usize,s:Span)->Eval{{
- let owner=match &v{{ V::Record(t,..)=>t.as_str(), V::Variant(t,..)=>match t.as_str(){{ {owners} _=>"" }},_=>"" }};
+ let owner=match &v{{ V::Record(t,..)=>t.as_str(), V::Variant(t,..)=>match t.as_str(){{ {owners} _=>"" }},V::Lit(l) if hooks::is_hook(n)=>hooks::literal_owner(l).unwrap_or(""),_=>"" }};
  match (owner,n){{ {methods} _=>Engine(d).builtin(v,n,a,s) }}
 }}
 "#).unwrap();
@@ -807,6 +834,16 @@ impl Lower<'_> {
     }
     fn expression(&mut self, e: &Expr) -> String {
         use ExprKind::*;
+        // The checker's elaboration of a standard-trait use (ADR 0104).
+        let checked = self.checked;
+        if !checked.globals.rewrites.is_empty()
+            && let Some(replacement) = checked
+                .globals
+                .rewrites
+                .get(&(std::ptr::from_ref(e) as usize))
+        {
+            return self.expr(replacement);
+        }
         let s = e.span;
         match &e.kind {
             Construct(spec, v, csv) => {
@@ -868,6 +905,8 @@ impl Lower<'_> {
                     "Console.capture" | "Console.handle" => {
                         format!("with_console({args},d,{s:?})?")
                     }
+                    "@static" => format!("hooks::static_call(&mut Engine(d),{args},{s:?})?"),
+                    "@iterate" => format!("hooks::iterate({args},{s:?})?"),
                     "print" | "println" => {
                         format!("echo({args},{},false,d,{s:?})?", id == "println")
                     }

@@ -1,0 +1,7 @@
+// SHK-T008
+struct Point { x: Int, y: Int }
+
+fn main() effects { Console } {
+  let seen = Map.new().insert(Point { x: 1, y: 2 }, true)
+  println(seen.len())
+}

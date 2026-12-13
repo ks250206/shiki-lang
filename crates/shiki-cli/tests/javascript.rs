@@ -216,6 +216,7 @@ fn compare_execution_and_trap_spans() {
         "bitfields",
         "soa",
         "soa-direct",
+        "standard-traits",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

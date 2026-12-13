@@ -372,6 +372,10 @@ impl Direct<'_> {
 
     fn expression(&self, e: &Expr) -> Option<String> {
         use ExprKind::*;
+        // Standard-trait elaboration (ADR 0104) needs the full runtime.
+        if self.checked.rewrite(e).is_some() {
+            return self.miss(e.span, "standard traits");
+        }
         let ty = self.checked.type_at(e.span)?;
         let at = location(e.span);
         // A function value is only named or written as a literal; branches

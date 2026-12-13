@@ -1,0 +1,8 @@
+// SHK-T007
+@derive(Eq, Ord)
+struct Reading {
+  sensor: String,
+  value: F64,
+}
+
+fn main() {}

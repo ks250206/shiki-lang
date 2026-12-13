@@ -573,9 +573,15 @@ impl Scope<'_> {
                     self.ty(r)?;
                 }
             }
+            for d in &mut t.defaults {
+                self.function(d)?;
+            }
         }
         for i in &mut p.impls {
             self.resolve(&mut i.target, "type")?;
+            for ty in &mut i.interface_args {
+                self.ty(ty)?;
+            }
             for (_, bound) in &mut i.bounds {
                 self.resolve_trait(bound)?;
             }
@@ -666,7 +672,29 @@ impl Scope<'_> {
             Break(_, Some(v)) => self.expr(v)?,
             Var(n) => self.resolve(n, "value")?,
             Call(n, args) => {
-                if !n
+                // `P@default`, `P@parse`, `P@from` and `P@try_from` call a
+                // static standard-trait method (ADR 0104) unless a checked
+                // record declares its own `P@try_from` constructor.
+                let statics = n.text.split_once('@').filter(|(owner, member)| {
+                    !owner.is_empty()
+                        && matches!(*member, "default" | "parse" | "from" | "try_from")
+                });
+                if let Some((owner, member)) = statics {
+                    let mut value = n.name.clone();
+                    let declared =
+                        self.resolve(&mut value, "value").is_ok() && value.text != n.text;
+                    if declared {
+                        n.name = value;
+                    } else {
+                        let member = member.to_owned();
+                        let mut ty = Name {
+                            text: owner.to_owned(),
+                            ..n.name.clone()
+                        };
+                        self.resolve(&mut ty, "type")?;
+                        n.name.text = format!("{}@{member}", ty.text);
+                    }
+                } else if !n
                     .text
                     .split_once('.')
                     .is_some_and(|(_, member)| member.starts_with(char::is_lowercase))

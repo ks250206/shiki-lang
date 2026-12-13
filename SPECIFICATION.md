@@ -178,7 +178,7 @@ v0.2 開発版で利用できる関数の型パラメータ、クロージャ、
 
 `@no_alloc` を付けた関数・メソッド・トレイトのメソッドは、正常に戻るどの実行経路でも新しいヒープの値（文字列・配列・Map・Set・構造体・タプル・列挙型の値・クロージャー・関数値・反復子・タスク）を作らないことを型検査器が示す。既存の値の読み出しと受け渡し、スカラーの演算、範囲と配列の `for`、割り当てない関数の呼び出しだけを許し、属性のない呼び出し先は本体から推論する（再帰は最大不動点）。型の制約やトレイトオブジェクトを通した呼び出しはトレイトのメソッドが `@no_alloc` のときだけ許し、その実装にも属性を求める。クロージャーや関数値の呼び出し、ホスト呼び出し、トレイトオブジェクトへの変換は拒否する。トラップの診断を作る割り当ては対象外で、エラーの値を作る経路は検査する。違反は最初の操作または呼び出しの位置に理由を付けて `SHK-T014` とし、`check`・`run`・`build` で同じに扱う。`no_alloc` は予約語ではない（[ADR 0106](specification/0106-no-alloc.md)）。
 
-`x |> f` は `f(x)`、`x |> f(a, b)` は `f(x, a, b)` に脱糖し、x を一度だけ先に評価する。組込み演算子は型検査され、必要に応じて所定のトレイトへ展開。独自演算子や優先順位の追加は原則禁止。比較の連鎖は括弧と && で明示する。
+`x |> f` は `f(x)`、`x |> f(a, b)` は `f(x, a, b)` に脱糖し、x を一度だけ先に評価する。組込み演算子は型検査され、必要に応じて所定のトレイトへ展開。利用者の型の `+ - * / %`・単項 `-`・読み出しの添字 `v[i]`・大小比較は、標準トレイト `Add`・`Sub`・`Mul`・`Div`・`Rem`・`Neg`・`Index`・`Ord` の実装で定義する（`impl Mul[Vec2] for F64` のように右辺の型と結果の型 `Output` を選べる。[ADR 0104](specification/0104-standard-traits-and-derive.md)）。独自演算子や優先順位の追加は原則禁止。比較の連鎖は括弧と && で明示する。
 
 `**` は同じ型の `Int` 同士または `F64` 同士に使える。単項の後で、乗除の前に右結合する。`-2 ** 2` は `(-2) ** 2`、`2 ** 3 ** 2` は `2 ** (3 ** 2)`。整数の指数は非負で、負なら `SHK-R007`、結果が範囲外なら `SHK-R001`。ゼロのゼロ乗は 1。`F64` は負の指数や小数の指数も受け取る。`^` は引き続きビット XOR。
 
@@ -271,7 +271,7 @@ struct Point[T] {
 
 ### 3.3 コレクション
 
-v0.2 開発版では `Map.new()` と `Set.new()` で空のコレクションを生成する。`insert` と `remove` は更新後の値を返す。キーは `Int`、`Bool`、`Char`、`String` に限定する。`for` は一度だけ評価した配列、集合、辞書のキー、イテレータを順に走査する。整数範囲 `a..<b` と `a..=b` は、それぞれ上端を除外、包含する `Iterator[Int]` である。詳細は [ADR 0004](specification/0004-collections-packages.md) に従う。
+v0.2 開発版では `Map.new()` と `Set.new()` で空のコレクションを生成する。`insert` と `remove` は更新後の値を返す。キーは `Int`、`Bool`、`Char`、`String` と、`@derive(Eq, Hash)` で `Hash` を実装した構造体・列挙型に限定する（[ADR 0104](specification/0104-standard-traits-and-derive.md)）。`for` は一度だけ評価した配列、集合、辞書のキー、イテレータを順に走査する。整数範囲 `a..<b` と `a..=b` は、それぞれ上端を除外、包含する `Iterator[Int]` である。詳細は [ADR 0004](specification/0004-collections-packages.md) に従う。
 
 Array は長さ可変の値セマンティクスを持つ統一シーケンス。従来の Wave と Array を別々の汎用コンテナとして残さず、連続数値データには Array の特殊化・Tensor・View を用いる。Wave が特定計測器形式・時系列メタデータを指す場合は `TimeSeries[T]` / `Signal[T]` で包む（Wave の原仕様は TBD）。固定長は `Vector[T,N]`。Array の添字は原則境界検査、`get` は Option。Map/Set のキーは Eq + Hash、順序付けは Ord を要求する。HashMap の走査順は契約しない。再現性が必要な場合は OrderedMap/OrderedSet を使用する。Iterator は map/filter/fold/zip/flat_map/take 等の遅延合成、`collect` で実体化。ジェネレータは yield と状態機械で遅延走査を行う（0048）。無限ストリームの collect は利用者が有限性を管理する。
 
@@ -304,7 +304,7 @@ fn main() effects { Console } {
 ~~~
 
 - struct は原則値型。フィールド公開は個別に指定し、invariant がある型の構築・変更は検査済み経路のみ。`let mut` の変数ではフィールドや要素を経由した場所に代入でき（`p.a.xs[i].b += 1`）、`S { f: v, ..base }` は指定以外のフィールドを `base` から写した新しい値を作る。`p.f = v` は `p = S { f: v, ..p }` と同じ規則に従い、invariant がある型、他モジュールの非公開フィールドを持つ型、定義モジュール外のアフィン型には使えない。添字を左から評価・範囲検査し、次に右辺を評価して書き込む（[ADR 0088](specification/0088-struct-field-updates.md)）。enum はタグ付き和型で positional payload を持ち、record payload は後期機能。
-- メソッドは impl で定義する。receiver に対する参照・所有権注釈は通常不要。ADT のメソッドも同様。trait は関連型、既定実装を段階導入する。孤児規則: trait または対象型が当該パッケージに属する実装のみ原則許可。
+- メソッドは impl で定義する。receiver に対する参照・所有権注釈は通常不要。ADT のメソッドも同様。trait は関連型（`type Item`、`Self.Item`、`T.Item`）と既定実装（本体を持つトレイトのメソッド）を持ち、`impl From[Int] for Meters` のように型引数を持つトレイトを実装できる。標準トレイト `Eq`・`Hash`・`Ord`・`Display`・`Default`・`From`/`TryFrom`・`Parse`・`Iterator`/`IntoIterator`・演算子・`Error` と、構造体・列挙型の宣言に付ける `@derive(Eq, Hash, Ord, Default, Display)` は [ADR 0104](specification/0104-standard-traits-and-derive.md) に従う。`F64` は `Ord`・`Hash` を持たず、`?` は `From` でエラーを変換しない。標準トレイトは prelude の名前を増やさず、同名の利用者のトレイトが優先する。孤児規則: trait または対象型が当該パッケージに属する実装のみ原則許可。
 - パッケージはバージョン管理単位、モジュールは名前解決単位、名前空間はドット区切り。ファイルとモジュールの対応は src/foo/bar.shiki → foo.bar を既定にする。循環 import は初期版で禁止。値初期化は依存グラフで決まり、トップレベル副作用は原則禁止。const のみコンパイル時評価。
 - import は明示的。prelude を最小化（基本型、Option/Result、基本トレイト等）。名前衝突は明示修飾または as で解消。グロブ import は限定的または lint。
 - コンパイル時評価 `comptime`（0049）は純粋・停止性制限付き。型付き・衛生的マクロは AST と型情報の公式 API を使用し、名前捕捉や arbitrary IO を既定禁止。マクロ展開元の source span を追跡する。文字列置換マクロは採用しない。

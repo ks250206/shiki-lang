@@ -5,6 +5,7 @@ mod ghost;
 mod no_alloc;
 mod shared;
 pub(crate) mod streams;
+mod traits;
 use crate::{coverage, types::*};
 use shiki_syntax::*;
 use std::collections::{HashMap, HashSet};
@@ -115,6 +116,39 @@ impl Checked<'_> {
     /// (`shiki build --explain`, ADR 0105).
     pub fn copy_report(&self, include: &dyn Fn(usize) -> bool) -> Vec<crate::CopyNote> {
         crate::uniqueness::report(self, &self.definitions, include)
+    }
+
+    /// The checker's elaboration of a standard-trait use (ADR 0104): every
+    /// backend lowers this replacement instead of `e`.
+    pub fn rewrite(&self, e: &Expr) -> Option<&Expr> {
+        if self.globals.rewrites.is_empty() {
+            return None;
+        }
+        self.globals.rewrites.get(&(std::ptr::from_ref(e) as usize))
+    }
+
+    /// The runtime owner and hook name of a standard-trait impl method, and
+    /// whether it takes `self` (ADR 0104).
+    pub fn hook(&self, f: &Function) -> Option<(&str, &str, bool)> {
+        self.globals
+            .hooks
+            .get(&(std::ptr::from_ref(f) as usize))
+            .map(|h| (h.owner.as_str(), h.name.as_str(), h.receiver))
+    }
+
+    /// Trait default methods inherited by an impl: owner, method name and
+    /// the shared default body.
+    pub fn inherited(&self) -> impl Iterator<Item = (&str, &str, &Function)> {
+        self.globals
+            .inherited
+            .iter()
+            .map(|(owner, name, f)| (owner.as_str(), name.as_str(), *f))
+    }
+
+    /// The runtime owner of a type for standard-trait hooks: a nominal
+    /// type's name or a built-in target such as `F64`.
+    pub fn hook_owner(&self, ty: &Ty) -> Option<String> {
+        self.globals.owner_of(ty)
     }
 
     /// Free variables captured at this closure, including values forwarded
@@ -283,11 +317,19 @@ fn infer_program<'a>(
         .iter()
         .map(|f| (&globals.functions[&f.name.text], f.name.span.file != 0));
     let methods = program.impls.iter().flat_map(|i| {
-        i.methods
-            .iter()
-            .map(|m| (&globals.methods[&i.target.text][&m.name.text], false))
+        i.methods.iter().map(|m| {
+            let sig = match globals.hooks.get(&(std::ptr::from_ref(m) as usize)) {
+                Some(hook) if hook.receiver => &globals.methods[&hook.owner][&hook.name],
+                Some(hook) => &globals.functions[&hook.function()],
+                None => &globals.methods[&i.target.text][&m.name.text],
+            };
+            (sig, false)
+        })
     });
-    for (sig, imported) in functions.chain(methods) {
+    // A default method of a source trait is checked once, generically.
+    let defaults = globals.defaults.iter().map(|sig| (sig, false));
+    let mut rewrites = HashMap::new();
+    for (sig, imported) in functions.chain(methods).chain(defaults) {
         let f = sig.function;
         let mut required = std::collections::BTreeSet::new();
         for ty in sig.params.iter().chain([&sig.result]) {
@@ -309,7 +351,7 @@ fn infer_program<'a>(
                 globals: &globals,
                 result: sig.result.clone(),
                 scope: TypeScope::signature(sig),
-                bounds: &f.bounds,
+                bounds: sig.bounds,
                 closures: vec![],
                 captures: &mut captures,
                 comparisons: vec![],
@@ -353,6 +395,9 @@ fn infer_program<'a>(
                 dyn_markers: vec![],
                 dyn_coercions: vec![],
                 erased: false,
+                rewrites: HashMap::new(),
+                site: None,
+                witnesses: vec![],
             };
             let kind = if f.lemma { "lemma" } else { "ghost function" };
             if f.ghost && !f.effects.is_empty() {
@@ -454,6 +499,7 @@ fn infer_program<'a>(
                     ));
                 }
             }
+            rewrites.extend(checker.finish_rewrites()?);
             // A generic stream function's I/O is attributed to the caller
             // that chose the concrete handle (ADR 0082).
             for (ty, bound, span, row) in &checker.stream_calls {
@@ -509,20 +555,26 @@ fn infer_program<'a>(
             }
             for (span, key) in checker.heap_keys {
                 let key = checker.inf.resolve(&key);
-                if !key.ambiguous() && !key.ordered() {
+                if !key.ambiguous() && !globals.ordered(&key, sig.bounds) {
                     return Err(invalid(span, "heap ordering", &key));
                 }
             }
             for (span, op, key) in checker.ordered_keys {
                 let key = checker.inf.resolve(&key);
-                if !key.ambiguous() && !key.ordered() {
+                if !key.ambiguous() && !globals.ordered(&key, sig.bounds) {
                     return Err(invalid(span, &op, &key));
                 }
             }
-            for (span, key) in checker.keys {
+            for (span, key, sorted) in checker.keys {
                 let key = checker.inf.resolve(&key);
-                if !key.ambiguous() {
+                if key.ambiguous() {
+                    continue;
+                }
+                // A sorted collection orders built-in keys only (ADR 0104).
+                if sorted {
                     key.check_key(span)?;
+                } else {
+                    globals.check_key(&key, sig.bounds, span)?;
                 }
             }
             for (span, key, container) in checker.enum_sites {
@@ -551,7 +603,9 @@ fn infer_program<'a>(
                         ),
                     ));
                 }
-                if !globals.equatable(&ty, &mut HashSet::new()) {
+                if !globals.equatable(&ty, &mut HashSet::new())
+                    && !(globals.standard("Eq") && globals.implements(&ty, "Eq", sig.bounds))
+                {
                     return Err(invalid(span, "equality", &ty));
                 }
             }
@@ -750,6 +804,7 @@ fn infer_program<'a>(
         .into_iter()
         .filter_map(|(span, width)| Some((span, width?)))
         .collect();
+    globals.rewrites = rewrites;
     Ok(Checked {
         #[cfg(not(target_family = "wasm"))]
         runtime,
@@ -806,7 +861,7 @@ struct Checker<'a> {
     // Parameter types of `Db.*` calls and the spans whose rows are decoded (ADR 0102).
     db_inputs: Vec<(Span, Ty)>,
     db_tables: HashSet<Span>,
-    keys: Vec<(Span, Ty)>,
+    keys: Vec<(Span, Ty, bool)>,
     heap_keys: Vec<(Span, Ty)>,
     ordered_keys: Vec<(Span, String, Ty)>,
     enum_sites: Vec<(Span, Ty, &'static str)>,
@@ -848,6 +903,11 @@ struct Checker<'a> {
     // Some expected type or coercion in this function mentioned a trait
     // object, even where no binding keeps it (`let _: dyn S = ...`).
     erased: bool,
+    // Standard-trait elaborations of this body (ADR 0104), by expression
+    // address; the expression being inferred; deferred witnesses.
+    rewrites: HashMap<usize, Expr>,
+    site: Option<(usize, Span)>,
+    witnesses: Vec<(String, Ty, Span)>,
 }
 
 // Builder methods that return their receiver's collection type.
@@ -952,10 +1012,23 @@ fn sized_item(item: Ty, mut dims: Vec<Ty>) -> Ty {
 }
 
 fn invalid(span: Span, op: &str, t: &Ty) -> Diagnostic {
+    // A user type gains an arithmetic operator through its trait (ADR 0104).
+    let hint = match t {
+        Ty::Named(n, _) if n != TUPLE && crate::value::exact_kind(n).is_none() => {
+            crate::types::OPERATOR_TRAITS
+                .iter()
+                .find(|(o, ..)| *o == op)
+                .map(|(_, interface, _)| format!("; implement {interface} for {t}"))
+        }
+        _ => None,
+    };
     Diagnostic::new(
         "SHK-T001",
         span,
-        format!("operator '{op}' is not defined for {t}"),
+        format!(
+            "operator '{op}' is not defined for {t}{}",
+            hint.unwrap_or_default()
+        ),
     )
 }
 
@@ -1288,6 +1361,7 @@ impl Checker<'_> {
 
     fn expect_flow(&mut self, expr: &Expr, expected: &Ty, item: Option<&Ty>) -> Fallible<Ty> {
         self.set_hint(expected);
+        self.conversion_hint(expr, expected);
         let actual = self.flow_expr(expr, item)?;
         if actual != Ty::Never {
             self.inf.unify(expected, &actual, expr.span)?;
@@ -1299,7 +1373,20 @@ impl Checker<'_> {
     /// steer literals and coercions. Unification stays with the caller.
     pub(super) fn hinted(&mut self, expr: &Expr, expected: &Ty) -> Fallible<Ty> {
         self.set_hint(expected);
+        self.conversion_hint(expr, expected);
         self.expr(expr)
+    }
+
+    /// `value.into()` and `value.try_into()` take their target from the
+    /// expected type (ADR 0104).
+    fn conversion_hint(&mut self, expr: &Expr, expected: &Ty) {
+        if self.hint.is_none()
+            && let ExprKind::Method(_, name, args) = &expr.kind
+            && args.is_empty()
+            && matches!(name.text.as_str(), "into" | "try_into")
+        {
+            self.hint = Some(self.inf.resolve(expected));
+        }
     }
 
     fn set_hint(&mut self, expected: &Ty) {
@@ -2526,6 +2613,7 @@ impl Checker<'_> {
     }
 
     fn call(&mut self, name: &Callee, args: &[Expr], hint: Option<&Ty>) -> Fallible<Ty> {
+        let here = self.site.take();
         let local = self.lookup(name)?;
         let enum_builtin = matches!(
             name.text.as_str(),
@@ -2536,6 +2624,11 @@ impl Checker<'_> {
                 | "EnumMap.from_fn"
                 | "EnumMap.filled"
         );
+        if local.is_none()
+            && let Some(result) = self.static_call(name, args, here)?
+        {
+            return Ok(result);
+        }
         if !name.type_args.is_empty()
             && (local.is_some()
                 || (!self.globals.functions.contains_key(&name.text) && !enum_builtin))
@@ -2649,7 +2742,8 @@ impl Checker<'_> {
         ) {
             arity(name, 0, args.len())?;
             let key = self.inf.fresh();
-            self.keys.push((name.span, key.clone()));
+            self.keys
+                .push((name.span, key.clone(), name.text.starts_with("Sorted")));
             return Ok(if name.text.ends_with("Map.new") {
                 Ty::Map(Box::new(key), Box::new(self.inf.fresh()))
             } else {
@@ -2771,8 +2865,23 @@ impl Checker<'_> {
             let mut diverges = self.expect(&args[0], &Ty::String)? == Ty::Never;
             for arg in &args[1..] {
                 let ty = self.expr(arg)?;
+                let ty = self.inf.resolve(&ty);
                 if !ty.numeric() && !matches!(ty, Ty::String | Ty::Char | Ty::Bool | Ty::Never) {
-                    return Err(invalid(arg.span, "format", &ty));
+                    // A user type or parameter that implements Display formats
+                    // as its string (ADR 0104); built-in arguments keep the
+                    // Edition 2026 scalar rule.
+                    let user = match &ty {
+                        Ty::Param(_) => true,
+                        Ty::Named(n, _) => n != TUPLE && crate::value::exact_kind(n).is_none(),
+                        _ => false,
+                    };
+                    if !user
+                        || !self.globals.standard("Display")
+                        || !self.globals.head_implements(&ty, "Display", self.bounds)
+                    {
+                        return Err(invalid(arg.span, "format", &ty));
+                    }
+                    self.display_argument(arg, &ty, true);
                 }
                 diverges |= ty == Ty::Never;
             }
@@ -2792,11 +2901,22 @@ impl Checker<'_> {
         }
         if print {
             arity(name, 1, args.len())?;
-            return Ok(if self.expr(&args[0])? == Ty::Never {
-                Ty::Never
-            } else {
-                Ty::Unit
-            });
+            let ty = self.expr(&args[0])?;
+            if self.globals.standard("Display") {
+                self.display_argument(&args[0], &ty, false);
+            }
+            return Ok(if ty == Ty::Never { Ty::Never } else { Ty::Unit });
+        }
+        if let Some(sig) = sig
+            && sig
+                .function
+                .params
+                .iter()
+                .any(|(p, _)| p.text.starts_with('@'))
+        {
+            self.ghost_reference(name, sig.function, false)?;
+            self.definitions.insert(name.span, sig.function.name.span);
+            return self.witnessed_call(name, sig, args, hint, here);
         }
         let ty = if let Some(sig) = sig {
             self.ghost_reference(name, sig.function, false)?;
@@ -3053,10 +3173,16 @@ impl Checker<'_> {
         {
             self.hint = Some(expected.clone());
         }
+        let here = self.site.take();
         let ty = self.expr(base)?;
         if let Some(op) = self.handler_operation(base, name) {
             return self.operation_handler(op, ty, args);
         }
+        let ty = match self.trait_method(base, &ty, name, args, hint, here)? {
+            traits::Resolved::Done(result) => return Ok(result),
+            traits::Resolved::Receiver(receiver) => receiver,
+            traits::Resolved::No => ty,
+        };
         let method = match &ty {
             Ty::Named(record, _) => {
                 if let Some(sig) = self
@@ -3346,7 +3472,7 @@ impl Checker<'_> {
                 let result = self.adopted(signature, hint, |c, ty| c.apply(name, ty, args))?;
                 if let Some(key) = order_key {
                     let key = self.inf.resolve(&key);
-                    if !key.ordered() {
+                    if !self.globals.ordered(&key, self.bounds) {
                         return Err(invalid(name.span, &name.text, &key));
                     }
                 }
@@ -3372,11 +3498,11 @@ impl Checker<'_> {
                         self.heap_keys.push((name.span, *t.clone()));
                     }
                     (Ty::Iterator(t), "to_sorted_set") => {
-                        self.keys.push((name.span, *t.clone()));
+                        self.keys.push((name.span, *t.clone(), true));
                     }
                     (Ty::Iterator(_), "to_sorted_map") => {
                         if let Ty::Map(k, _) = &result {
-                            self.keys.push((name.span, *k.clone()));
+                            self.keys.push((name.span, *k.clone(), true));
                         }
                     }
                     (Ty::Iterator(t), "sum" | "product") => {
@@ -3648,6 +3774,7 @@ impl Checker<'_> {
             self.expect(right, &Ty::Bool)?;
             return Ok(lhs);
         }
+        let here = self.site.take();
         // An array literal operand takes the shape of a vector or matrix on
         // the other side (`v + [1.0, 0.0]`, ADR 0107).
         let literal = |e: &Expr| matches!(e.kind, ExprKind::Array(_));
@@ -3659,6 +3786,11 @@ impl Checker<'_> {
             let b = self.shaped_operand(right, &a)?;
             (a, b)
         };
+        // A user type's operator trait (ADR 0104) applies before the
+        // built-in element-by-element lifting, which never sees user types.
+        if let Some(result) = self.trait_binary(op, left, right, &a, &b, here)? {
+            return Ok(result);
+        }
         // Arrays, vectors and matrices combine element by element (ADR 0107).
         if elementwise::lifted(op) {
             let (ra, rb) = (self.inf.resolve(&a), self.inf.resolve(&b));
@@ -3813,6 +3945,18 @@ impl Checker<'_> {
                 }
                 None if self.globals.functions.contains_key(&n.text) => {
                     let sig = &self.globals.functions[&n.text];
+                    if sig
+                        .function
+                        .params
+                        .iter()
+                        .any(|(p, _)| p.text.starts_with('@'))
+                    {
+                        return Err(Diagnostic::new(
+                            "SHK-T007",
+                            n.span,
+                            "a function with Default or Parse bounds must be called directly (ADR 0104)",
+                        ));
+                    }
                     if sig.function.asynchronous || sig.function.effects.tail.is_some() {
                         return Err(Diagnostic::new(
                             "SHK-E001",
@@ -3844,7 +3988,10 @@ impl Checker<'_> {
                     owner
                 }
             },
-            Call(name, args) => self.call(name, args, hint.as_ref())?,
+            Call(name, args) => {
+                self.site = Some((traits::site(expr), span));
+                self.call(name, args, hint.as_ref())?
+            }
             Closure(c) => self.closure(span, c, hint.as_ref())?,
             Apply(f, args) => {
                 let ty = self.expr(f)?;
@@ -3858,9 +4005,11 @@ impl Checker<'_> {
                     args,
                 )?
             }
-            Method(base, name, args) => self
-                .method(base, name, args, hint.as_ref())
-                .map_err(|d| self.module_hint(d, expr))?,
+            Method(base, name, args) => {
+                self.site = Some((traits::site(expr), span));
+                self.method(base, name, args, hint.as_ref())
+                    .map_err(|d| self.module_hint(d, expr))?
+            }
             Array(items) if let Some(Ty::Sized(item, dims)) = &hint => {
                 self.sized_literal(items, item, dims, span)?
             }
@@ -3883,7 +4032,10 @@ impl Checker<'_> {
             }
             Index(base, index) => {
                 let ty = self.expr(base)?;
+                let custom =
+                    self.trait_index(base, index, &ty, Some((traits::site(expr), span)))?;
                 match self.inf.resolve(&ty) {
+                    _ if let Some(output) = custom => output,
                     Ty::EnumMap(key, val) => {
                         let idx = self.expect(index, &key)?;
                         if idx == Ty::Never { Ty::Never } else { *val }
@@ -4085,8 +4237,15 @@ impl Checker<'_> {
             }
             Unary(op, v) => {
                 let t = self.expr(v)?;
+                let neg = if op == "-" {
+                    self.trait_neg(v, &t, Some((traits::site(expr), span)))?
+                } else {
+                    None
+                };
                 let resolved = self.inf.resolve(&t);
-                if op == "-" && elementwise::container(&resolved) {
+                if let Some(output) = neg {
+                    output
+                } else if op == "-" && elementwise::container(&resolved) {
                     // Negation maps over the elements (ADR 0107).
                     let item = elementwise::leaf(&resolved);
                     if !elementwise::scalar(item) || !item.negatable() {
@@ -4102,7 +4261,10 @@ impl Checker<'_> {
                     t
                 }
             }
-            Binary(op, l, r) => self.binary(op, l, r)?,
+            Binary(op, l, r) => {
+                self.site = Some((traits::site(expr), span));
+                self.binary(op, l, r)?
+            }
             Block(stmts, tail) => {
                 // A macro expansion's tail lies in the template, outside the
                 // call; it keeps the type that the macro declares.
@@ -4184,8 +4346,10 @@ impl Checker<'_> {
                     ));
                 }
                 let source = self.expr(items)?;
+                let custom = self.trait_iterable(items, &source)?;
                 let row;
                 let element = match &source {
+                    _ if let Some(element) = &custom => element,
                     Ty::Sized(t, dims) => {
                         row = sized_item(*t.clone(), dims.clone());
                         &row

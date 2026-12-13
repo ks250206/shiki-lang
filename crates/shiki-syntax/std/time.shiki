@@ -1,13 +1,16 @@
 module std.time
 
+@derive(Eq, Hash, Ord)
 pub struct Date {
   pub iso: String,
 }
 
+@derive(Eq, Hash, Ord)
 pub struct Timestamp {
   pub millis: Int,
 }
 
+@derive(Eq, Hash, Ord)
 pub struct Duration {
   pub millis: Int,
 }
@@ -37,6 +40,16 @@ pub enum Local {
 pub fn date(value: String) -> Result[Date, String] {
   let d = Calendar.date(value)?
   Ok(Date { iso: d })
+}
+
+impl Parse for Date {
+  type Error = String
+  fn parse(text: String) -> Result[Date, String] { date(text) }
+}
+
+impl Parse for Timestamp {
+  type Error = String
+  fn parse(text: String) -> Result[Timestamp, String] { parse(text) }
 }
 
 pub fn is_leap_year(year: Int) -> Bool {

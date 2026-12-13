@@ -839,6 +839,19 @@ impl<'a> Operations for Vm<'a> {
         generator::traverse(self, pipeline, span, consume)
     }
 
+    fn call_method(&mut self, base: Value, name: &str, args: Vec<Value>, span: Span) -> Eval {
+        let name = Name {
+            public: false,
+            text: name.into(),
+            span,
+        };
+        self.method(base, &name, args, span)
+    }
+
+    fn arithmetic(&mut self, left: Value, op: &str, right: Value, span: Span) -> Eval {
+        Ok(crate::standard::exact::binary(left, op, right, span)?)
+    }
+
     fn apply(&mut self, fun: &Value, args: Vec<Value>, span: Span) -> Eval {
         match fun {
             Value::NamedFn(name) if self.globals.operations.contains_key(name) => {
@@ -911,6 +924,8 @@ impl Vm<'_> {
         let owner = match &base {
             Value::Record(name, ..) => Some(name.as_str()),
             Value::Variant(tag, ..) => self.globals.variant_owner(tag),
+            // Standard-trait impls for built-in targets (ADR 0104).
+            Value::Lit(l) if crate::hooks::is_hook(op) => crate::hooks::literal_owner(l),
             _ => None,
         };
         if let Some(sig) = owner
@@ -1307,6 +1322,8 @@ impl Vm<'_> {
             return Ok(result?);
         }
         Ok(match n.text.as_str() {
+            "@static" => crate::hooks::static_call(self, args, span)?,
+            "@iterate" => crate::hooks::iterate(args, span)?,
             id if self.globals.complex_constructor(id) => crate::science::complex(&args),
             "Char.from_int" => crate::basics::char_from_int(args[0].integer(), span)?,
             "Map.new" | "SortedMap.new" => Value::Map(Default::default(), 1),
@@ -1401,6 +1418,13 @@ impl Vm<'_> {
 
     fn eval(&mut self, expr: &Expr, env: &mut Env) -> Eval {
         use ExprKind::*;
+        // The checker's elaboration of a standard-trait use (ADR 0104).
+        let globals = self.globals;
+        if !globals.rewrites.is_empty()
+            && let Some(replacement) = globals.rewrites.get(&(std::ptr::from_ref(expr) as usize))
+        {
+            return self.eval(replacement, env);
+        }
         let span = expr.span;
         #[cfg(not(target_family = "wasm"))]
         let fast_numeric = self.control.debugger.is_none()
@@ -1490,6 +1514,7 @@ impl Vm<'_> {
                 #[cfg(target_family = "wasm")]
                 let no_dbg = true;
                 if no_dbg
+                    && !name.text.starts_with('@')
                     && let Var(v) = &base.kind
                     && args.iter().all(cannot_assign)
                     && matches!(
