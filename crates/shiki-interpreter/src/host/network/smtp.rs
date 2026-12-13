@@ -124,6 +124,7 @@ impl Grant {
 fn envelope(addr: &str) -> Result<()> {
     let at = addr.rfind('@').unwrap_or(0);
     if addr.is_empty()
+        || addr.find('@') != Some(at)
         || addr.len() > 254
         || at == 0
         || at + 1 == addr.len()
@@ -178,13 +179,43 @@ struct Envelope<'a> {
     eight_bit: bool,
 }
 
+/// Printable ASCII only, at most 200 characters: the server is untrusted, and
+/// its text must not carry terminal escapes or line breaks to the program.
+fn sanitize(text: &str) -> String {
+    let mut out: String = text
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .take(200)
+        .collect();
+    if text.chars().nth(200).is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// Replaces every complete occurrence of a secret. Callers redact before
+/// truncating, so a secret cannot be cut into a still-visible prefix.
+fn redact(mut text: String, secrets: &[Zeroizing<String>]) -> String {
+    for secret in secrets {
+        if !secret.is_empty() {
+            text = text.replace(secret.as_str(), "[redacted]");
+        }
+    }
+    text
+}
+
 struct Reply {
     code: u16,
     lines: Vec<String>,
 }
 
 impl Reply {
-    /// Printable ASCII only, at most 200 characters: the server is untrusted.
     fn text(&self) -> String {
         let joined = self
             .lines
@@ -192,21 +223,7 @@ impl Reply {
             .map(|l| l.get(4..).unwrap_or(""))
             .collect::<Vec<_>>()
             .join(" ");
-        let mut out: String = joined
-            .chars()
-            .map(|c| {
-                if c.is_ascii_graphic() || c == ' ' {
-                    c
-                } else {
-                    '?'
-                }
-            })
-            .take(200)
-            .collect();
-        if joined.len() > 200 {
-            out.push('…');
-        }
-        out
+        sanitize(&joined)
     }
 
     fn expect(&self, codes: &[u16], step: &str) -> Result<()> {
@@ -227,14 +244,17 @@ struct Capabilities {
     size: Option<usize>,
 }
 
-struct Session<S> {
+struct Session<'a, S> {
     io: BufReader<S>,
+    /// Credentials in every encoded form, redacted from replies on receipt.
+    secrets: &'a [Zeroizing<String>],
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
-    fn new(stream: S) -> Self {
+impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
+    fn new(stream: S, secrets: &'a [Zeroizing<String>]) -> Self {
         Self {
             io: BufReader::new(stream),
+            secrets,
         }
     }
 
@@ -269,7 +289,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 Some(b'-') => true,
                 _ => return Err("malformed SMTP reply".into()),
             };
-            lines.push(line.to_owned());
+            lines.push(redact(line.to_owned(), self.secrets));
             if lines.len() > REPLY_LINES {
                 return Err("SMTP reply too long".into());
             }
@@ -413,14 +433,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         done.expect(&[250], "message")?;
         // The message is accepted. A failed QUIT does not undo that.
         let _ = self.command("QUIT").await;
-        Ok(done
-            .lines
-            .last()
-            .cloned()
-            .unwrap_or_default()
-            .chars()
-            .take(200)
-            .collect())
+        Ok(sanitize(&done.lines.last().cloned().unwrap_or_default()))
     }
 }
 
@@ -457,12 +470,17 @@ impl Policy {
         }
         let ehlo = grant.ehlo()?;
         let credentials = grant.credentials()?;
+        let secrets = credentials
+            .as_ref()
+            .map(Credentials::secrets)
+            .unwrap_or_default();
         let result = self
             .smtp_session(
                 grant,
                 addr,
                 ehlo,
                 credentials.as_ref(),
+                &secrets,
                 &Envelope {
                     from,
                     recipients: &recipients,
@@ -471,22 +489,21 @@ impl Policy {
                 },
             )
             .await;
-        // Defense in depth: no message path includes a credential, but any
-        // text that does is redacted before it can reach the program.
-        result.map(string).map_err(|e| {
-            let mut message = e.to_string();
-            if let Some(c) = &credentials {
-                for secret in c.secrets() {
-                    if !secret.is_empty() {
-                        message = message.replace(secret.as_str(), "[redacted]");
-                    }
-                }
+        // Replies were redacted on receipt. Redact both outcomes again before
+        // they reach the program (defense in depth), then bound the length
+        // on a character boundary.
+        let bound = |text: String| -> String {
+            let text = redact(text, &secrets);
+            if text.len() > LIMIT {
+                text.chars().take(256).collect()
+            } else {
+                text
             }
-            if message.len() > LIMIT {
-                message.truncate(256);
-            }
-            message.into()
-        })
+        };
+        match result {
+            Ok(reply) => Ok(string(bound(reply))),
+            Err(e) => Err(bound(e.to_string()).into()),
+        }
     }
 
     async fn smtp_session(
@@ -495,6 +512,7 @@ impl Policy {
         addr: SocketAddr,
         ehlo: &str,
         credentials: Option<&Credentials>,
+        secrets: &[Zeroizing<String>],
         mail: &Envelope<'_>,
     ) -> Result<String> {
         let tls = || -> Result<TlsConnector> {
@@ -510,14 +528,14 @@ impl Policy {
             Security::Tls => {
                 let id = dns_name(&grant.name)?;
                 let stream = tls()?.connect(id, socket).await?;
-                let mut session = Session::new(stream);
+                let mut session = Session::new(stream, secrets);
                 session.reply().await?.expect(&[220], "greeting")?;
                 let caps = session.ehlo(ehlo).await?;
                 session.transact(&caps, grant, credentials, mail).await
             }
             Security::Starttls => {
                 let id = dns_name(&grant.name)?;
-                let mut plain = Session::new(socket);
+                let mut plain = Session::new(socket, secrets);
                 plain.reply().await?.expect(&[220], "greeting")?;
                 if !plain.ehlo(ehlo).await?.starttls {
                     // Never fall back to plaintext.
@@ -533,12 +551,12 @@ impl Policy {
                     return Err("unexpected SMTP data after STARTTLS".into());
                 }
                 let stream = tls()?.connect(id, plain.io.into_inner()).await?;
-                let mut session = Session::new(stream);
+                let mut session = Session::new(stream, secrets);
                 let caps = session.ehlo(ehlo).await?;
                 session.transact(&caps, grant, credentials, mail).await
             }
             Security::None => {
-                let mut session = Session::new(socket);
+                let mut session = Session::new(socket, secrets);
                 session.reply().await?.expect(&[220], "greeting")?;
                 let caps = session.ehlo(ehlo).await?;
                 session.transact(&caps, grant, credentials, mail).await
@@ -562,7 +580,16 @@ mod tests {
 
     #[test]
     fn envelope_rejects_injection() {
-        for bad in ["a@b\r\nRCPT TO:<x@y>", "a b@c", "<a@b>", "@b", "a@", "a"] {
+        for bad in [
+            "a@b\r\nRCPT TO:<x@y>",
+            "a b@c",
+            "<a@b>",
+            "@b",
+            "a@",
+            "a",
+            "a@b@c.com",
+            "a\x1b@b.com",
+        ] {
             assert!(envelope(bad).is_err(), "{bad:?}");
         }
         envelope("first.last+tag@example.com").unwrap();

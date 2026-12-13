@@ -37,16 +37,95 @@ fn hex_value(b: Int) -> Int {
   -1
 }
 
-fn utf8(text: String) -> Result[Array[Int], String] { Bytes.utf8(text) }
+// Each Bytes.* call accepts at most 64 KiB on Wasm (512 KiB natively), so
+// every conversion that can see message-sized data goes through the chunked
+// helpers below.
+fn chunk_limit() -> Int { 60000 }
 
-fn ascii(data: Array[Int]) -> Result[String, String] { Bytes.from_utf8(data) }
+// UTF-8 bytes of text, encoded in slices of at most 15000 characters
+// (at most 60000 bytes each).
+fn utf8(text: String) -> Result[Array[Int], String] {
+  if text.byte_len() <= chunk_limit() { return Bytes.utf8(text) }
+  let n = text.len()
+  let mut out: Array[Int] = []
+  let mut i = 0
+  while i < n {
+    let end = (i + 15000).min(n)
+    let piece = text.substring(i, end).unwrap_or("")
+    out = out.concat(Bytes.utf8(piece)?)
+    i = end
+  }
+  Ok(out)
+}
+
+fn ascii(data: Array[Int]) -> Result[String, String] {
+  match decode_chunked(data, 2) {
+    Some(text) => Ok(text),
+    None => Err("invalid UTF-8"),
+  }
+}
+
+fn is_sjis_lead(c: Int) -> Bool { (c >= 129 && c <= 159) || (c >= 224 && c <= 252) }
+
+// A split point in (s, limit] that does not cut a character. which: 2 UTF-8,
+// 3 Shift_JIS, otherwise a single-byte charset.
+fn safe_split(data: Array[Int], s: Int, limit: Int, which: Int) -> Int {
+  if limit >= data.len() { return data.len() }
+  if which == 2 {
+    // Back up over continuation bytes.
+    let mut e = limit
+    while e > s && data[e] >= 128 && data[e] < 192 { e -= 1 }
+    return e
+  }
+  if which == 3 {
+    // A byte below 0x40 is never a lead or trail byte: split after it.
+    let mut e = limit
+    let floor = (limit - 4096).max(s)
+    while e > floor {
+      if data[e - 1] < 64 { return e }
+      e -= 1
+    }
+    // No such byte nearby: walk the characters from s.
+    let mut i = s
+    while i < limit {
+      let step = if is_sjis_lead(data[i]) { 2 } else { 1 }
+      if i + step > limit { return i }
+      i += step
+    }
+    return i
+  }
+  limit
+}
+
+fn decode_piece(data: Array[Int], which: Int) -> Option[String] {
+  if which == 0 { return Bytes.from_latin1(data).ok() }
+  if which == 1 { return Bytes.from_windows1252(data).ok() }
+  if which == 2 { return Bytes.from_utf8(data).ok() }
+  Bytes.from_shift_jis(data).ok()
+}
+
+// Decodes data in slices of at most 60000 bytes without splitting a
+// character. which: 0 ISO-8859-1, 1 Windows-1252, 2 UTF-8, 3 Shift_JIS.
+fn decode_chunked(data: Array[Int], which: Int) -> Option[String] {
+  if data.len() <= chunk_limit() { return decode_piece(data, which) }
+  let mut parts: Array[String] = []
+  let mut s = 0
+  while s < data.len() {
+    let e = safe_split(data, s, s + chunk_limit(), which)
+    if e <= s { return None }
+    let piece = decode_piece(sub(data, s, e), which)?
+    parts = parts.push(piece)
+    s = e
+  }
+  Some(parts.join(""))
+}
 
 fn sub(b: Array[Int], s: Int, e: Int) -> Array[Int] {
   if s >= e { return [] }
   b.slice(s, e).unwrap_or([])
 }
 
-fn text_of(b: Array[Int], s: Int, e: Int) -> Result[String, String] { Bytes.from_utf8(sub(b, s, e)) }
+fn text_of(b: Array[Int], s: Int, e: Int) -> Result[String, String] { ascii(sub(b, s, e)) }
 
 fn trim_start(b: Array[Int], s: Int, e: Int) -> Int {
   let mut i = s
@@ -643,22 +722,6 @@ fn iso2022jp_to_sjis(data: Array[Int]) -> Option[Array[Int]] {
   Some(out)
 }
 
-fn decode_utf8_chunked(data: Array[Int]) -> Option[String] {
-  let limit = 60000
-  if data.len() <= limit { return Bytes.from_utf8(data).ok() }
-  let mut parts: Array[String] = []
-  let mut s = 0
-  while s < data.len() {
-    let mut e = (s + limit).min(data.len())
-    // Never split a UTF-8 sequence: back up over continuation bytes.
-    while e < data.len() && e > s && data[e] >= 128 && data[e] < 192 { e -= 1 }
-    if e == s { return None }
-    parts = parts.push(Bytes.from_utf8(sub(data, s, e)).ok()?)
-    s = e
-  }
-  Some(parts.join(""))
-}
-
 fn normalize_charset(charset: String) -> String {
   let c = charset.trim().to_lower()
   // RFC 2231 language suffix: UTF-8*ja.
@@ -674,19 +737,19 @@ fn normalize_charset(charset: String) -> String {
 pub fn decode_charset(data: Array[Int], charset: String) -> Option[String] {
   let c = normalize_charset(charset)
   if c == "utf-8" || c == "utf8" || c == "us-ascii" || c == "ascii" || c == "" {
-    return decode_utf8_chunked(data)
+    return decode_chunked(data, 2)
   }
   if c == "iso-8859-1" || c == "latin1" || c == "l1" || c == "iso_8859-1" {
-    return Bytes.from_latin1(data).ok()
+    return decode_chunked(data, 0)
   }
   if c == "windows-1252" || c == "cp1252" {
-    return Bytes.from_windows1252(data).ok()
+    return decode_chunked(data, 1)
   }
   if c == "shift_jis" || c == "shift-jis" || c == "sjis" || c == "x-sjis" || c == "cp932" || c == "windows-31j" || c == "ms_kanji" {
-    return Bytes.from_shift_jis(data).ok()
+    return decode_chunked(data, 3)
   }
   if c == "iso-2022-jp" || c == "csiso2022jp" {
-    return Bytes.from_shift_jis(iso2022jp_to_sjis(data)?).ok()
+    return decode_chunked(iso2022jp_to_sjis(data)?, 3)
   }
   None
 }
@@ -783,24 +846,28 @@ pub fn base64_lines(data: Array[Int]) -> Result[String, String] {
 
 fn b64_decode(lines: Array[String], s: Int, e: Int) -> Result[Array[Int], String] {
   let mut out: Array[Int] = []
-  let mut pending: Array[String] = []
-  let mut size = 0
+  // Characters left over from earlier lines (fewer than 4).
+  let mut carry = ""
   for i in s..<e {
     let line = lines[i].trim().replace(" ", "").replace("\t", "")
     if line.is_empty() { continue }
-    pending = pending.push(line)
-    size += line.len()
-    if size % 4 == 0 {
-      out = out.concat(Bytes.from_base64(pending.join("")).map_err(fn(e: String) { "invalid base64 in MIME body" })?)
-      pending = []
-      size = 0
-    } else if size > 65536 {
-      return Err("invalid base64 in MIME body")
+    let text = carry + line
+    let n = text.len()
+    let whole = n - n % 4
+    // Decode whole quanta in slices of at most 60000 characters.
+    let mut j = 0
+    while j < whole {
+      let end = (j + chunk_limit()).min(whole)
+      let slice = if j == 0 && end == n { text } else { text.substring(j, end).unwrap_or("") }
+      let piece = Bytes.from_base64(slice).map_err(fn(e: String) { "invalid base64 in MIME body" })?
+      out = out.concat(piece)
+      j = end
     }
+    carry = text.substring(whole, n).unwrap_or("")
   }
-  if size > 0 {
-    if size % 4 == 1 { return Err("invalid base64 in MIME body") }
-    out = out.concat(Bytes.from_base64(pad_base64(pending.join(""))).map_err(fn(e: String) { "invalid base64 in MIME body" })?)
+  if !carry.is_empty() {
+    if carry.len() == 1 { return Err("invalid base64 in MIME body") }
+    out = out.concat(Bytes.from_base64(pad_base64(carry)).map_err(fn(e: String) { "invalid base64 in MIME body" })?)
   }
   Ok(out)
 }
@@ -904,7 +971,7 @@ pub fn attachment(filename: String, content_type: String, data: Array[Int]) -> R
   // Native range check in chunks (Bytes.* calls have a per-call byte limit).
   let mut i = 0
   while i < data.len() {
-    let end = (i + 65536).min(data.len())
+    let end = (i + chunk_limit()).min(data.len())
     Bytes.hex(sub(data, i, end)).map_err(fn(e: String) { "attachment byte outside 0..255" })?
     i = end
   }
@@ -997,7 +1064,7 @@ fn fold(name: String, value: String) -> Result[String, String] {
   let mut cur = name + ":"
   let mut fresh = true
   for w in value.split(" ") {
-    if !fresh && cur.byte_len() + 1 + w.byte_len() > 78 {
+    if !fresh && !w.is_empty() && cur.byte_len() + 1 + w.byte_len() > 78 {
       lines = lines.push(cur)
       cur = ""
     }

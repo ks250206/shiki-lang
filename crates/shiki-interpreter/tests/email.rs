@@ -293,6 +293,91 @@ fn main() {
     );
 }
 
+/// Bytes.* conversions accept at most 512 KiB per call natively (64 KiB on
+/// Wasm), so message-sized bodies are converted in chunks that never split a
+/// character.
+#[test]
+fn large_bodies_and_single_long_lines_are_converted_in_chunks() {
+    verify(
+        r#"
+import std.email
+
+fn repeat(block: Array[Int], times: Int) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for i in 0..<times { out = out.concat(block) }
+  out
+}
+
+fn wrap(charset: String, data: Array[Int]) -> String {
+  "Subject: x\r\nContent-Type: text/plain; charset=" + charset + "\r\nContent-Transfer-Encoding: base64\r\n\r\n" + email.base64_lines(data).unwrap()
+}
+
+fn main() {
+  // "日本語" in Shift_JIS, with no byte below 0x40 to split after. A leading
+  // half-width katakana puts every pair at an odd offset.
+  let nihongo = [147, 250, 150, 123, 140, 234]
+  let sjis = [177].concat(repeat(nihongo, 12000))
+  assert sjis.len() > 65536
+  assert email.parse_message(wrap("Shift_JIS", sjis)).unwrap().text == Some("ｱ" + "日本語".repeat(12000))
+  assert email.decode_charset(sjis, "cp932") == Some("ｱ" + "日本語".repeat(12000))
+
+  // Past the native per-call limit, with line breaks to split after.
+  let lines = [177].concat(repeat(nihongo.concat(nihongo).concat([10]), 45000))
+  assert lines.len() > 524288
+  assert email.parse_message(wrap("shift_jis", lines)).unwrap().text == Some("ｱ" + "日本語日本語\n".repeat(45000))
+
+  let latin = repeat([67, 97, 102, 233], 135000)
+  assert latin.len() > 524288
+  assert email.parse_message(wrap("iso-8859-1", latin)).unwrap().text == Some("Café".repeat(135000))
+  assert email.decode_charset(repeat([128, 32], 40000), "windows-1252") == Some("€ ".repeat(40000))
+  assert email.decode_charset(repeat([227, 129, 130], 200000), "utf-8") == Some("あ".repeat(200000))
+  assert email.decode_charset(sjis.concat([129]), "shift_jis").is_none()
+
+  // A single line longer than the limit, through quoted-printable both ways.
+  let from = email.address("", "from@example.com").unwrap()
+  let to = email.address("", "to@example.com").unwrap()
+  // Its quoted-printable form (three bytes per input byte) passes the limit.
+  let html = "<p>" + "あ".repeat(60000) + "</p>"
+  assert email.quoted_printable(html).unwrap().byte_len() > 524288
+  let raw = email.format_message(email.message(from, [to], "big").with_html(html)).unwrap()
+  assert email.parse_message(raw).unwrap().html == Some(html)
+  let plain = "x".repeat(530000)
+  assert email.decode_quoted_printable(email.quoted_printable(plain).unwrap()) == Ok(repeat([120], 530000))
+
+  // One base64 line longer than the limit.
+  let blob = repeat([0, 255, 128], 200000)
+  assert email.decode_base64(email.base64_lines(blob).unwrap().replace("\r\n", "")) == Ok(blob)
+
+  // An identity-encoded single line past the limit.
+  let long = "Subject: x\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" + "é".repeat(300000)
+  assert email.parse_message(long).unwrap().text == Some("é".repeat(300000))
+}
+"#,
+    );
+}
+
+/// Folding never emits a whitespace-only continuation line.
+#[test]
+fn folding_never_emits_a_blank_continuation_line() {
+    verify(
+        r#"
+import std.email
+
+fn main() {
+  let from = email.address("", "from@example.com").unwrap()
+  let to = email.address("", "to@example.com").unwrap()
+  for subject in ["a".repeat(75) + " ", "a".repeat(75) + "  ", "a".repeat(70) + " " + "b".repeat(10) + "   ",
+                  "word ".repeat(40), "a".repeat(80) + "  b"] {
+    let raw = email.format_message(email.message(from, [to], subject)).unwrap()
+    let head = raw.split("\r\n\r\n")[0]
+    for line in head.split("\r\n") { assert !line.trim().is_empty() }
+    assert email.parse_message(raw).unwrap().subject.is_some()
+  }
+}
+"#,
+    );
+}
+
 #[test]
 fn received_messages_unfold_headers_and_walk_nested_multiparts() {
     verify(
@@ -394,6 +479,9 @@ struct Mock {
     reject_rcpt: bool,
     /// Push plaintext bytes right after the STARTTLS reply.
     inject_after_starttls: bool,
+    /// Accept DATA with a reply echoing credentials, an escape sequence and
+    /// non-ASCII text.
+    hostile_data_reply: bool,
 }
 
 type Log = Arc<Mutex<Vec<String>>>;
@@ -506,7 +594,19 @@ fn talk<S: Read + Write>(io: &mut BufReader<S>, mock: Mock, secure: bool, log: &
                 data.push(line.clone());
             }
             log.lock().unwrap().push(format!("DATA:{}", data.concat()));
-            send(io, "250 2.0.0 Ok: queued as MOCK1\r\n");
+            if mock.hostile_data_reply {
+                use base64::prelude::*;
+                let token = BASE64_STANDARD.encode(SECRET);
+                let tail = "é".repeat(300);
+                send(
+                    io,
+                    &format!(
+                        "250 2.0.0 queued \u{1b}[31m {SECRET} {token} user@example.com 日本 {tail}\r\n"
+                    ),
+                );
+            } else {
+                send(io, "250 2.0.0 Ok: queued as MOCK1\r\n");
+            }
         } else if upper == "QUIT" {
             send(io, "221 bye\r\n");
             return Next::Done;
@@ -765,6 +865,25 @@ fn smtp_tls_auth_and_secret_redaction() {
             .unwrap()
             .contains(&format!("LOGIN:user@example.com|{SECRET}"))
     );
+
+    // The success reply is redacted, stripped of controls and bounded on a
+    // character boundary, like a failure.
+    let (addr, _log, worker, ca) = start(Mock {
+        implicit_tls: true,
+        auth_ok: true,
+        hostile_data_reply: true,
+        ..Mock::default()
+    });
+    let out = send(addr, grant(addr, &ca, "tls", json!({})));
+    let head = "250 2.0.0 queued ?[31m [redacted] [redacted] [redacted] ?? ";
+    let expected: String = head
+        .chars()
+        .chain(std::iter::repeat_n('?', 300))
+        .take(200)
+        .collect();
+    assert_eq!(out, format!("Ok({expected}…)\n"));
+    assert!(!out.contains(SECRET) && !out.contains('\u{1b}') && !out.contains('é'));
+    worker.join().unwrap();
 
     // A failed AUTH never echoes the server text or a credential.
     for (mock, auth) in [

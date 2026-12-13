@@ -912,7 +912,18 @@ fn run() -> Result[String, String] {
   assert email.decode_header("=?iso-2022-jp?B?GyRCRnxLXDhsGyhC?= =?ISO-8859-1?Q?Andr=E9?=") == "日本語André"
   assert email.decode_quoted_printable("caf=C3=A9=\r\n!")? == Bytes.utf8("café!")?
   assert email.parse_message("Subject: x\r\nContent-Type: multipart/mixed\r\n\r\n").is_err()
-  Ok(p.from.unwrap().to_string() + " " + hash.sha256(Bytes.utf8(raw)?)?)
+  // Bodies past the 64 KiB per-call Bytes limit of Wasm.
+  let mut sjis: Array[Int] = [177]
+  for i in 0..<12000 { sjis = sjis.concat([147, 250, 150, 123, 140, 234]) }
+  let big_sjis = "Subject: x\r\nContent-Type: text/plain; charset=Shift_JIS\r\nContent-Transfer-Encoding: base64\r\n\r\n" + email.base64_lines(sjis)?
+  assert email.parse_message(big_sjis)?.text == Some("ｱ" + "日本語".repeat(12000))
+  let mut latin: Array[Int] = []
+  for i in 0..<20000 { latin = latin.concat([67, 97, 102, 233]) }
+  assert email.decode_charset(latin, "iso-8859-1") == Some("Café".repeat(20000))
+  let html = "<p>" + "あ".repeat(25000) + "</p>"
+  let big = email.format_message(email.message(from, [to], "big").with_html(html))?
+  assert email.parse_message(big)?.html == Some(html)
+  Ok(p.from.unwrap().to_string() + " " + hash.sha256(Bytes.utf8(raw)?)? + " " + hash.sha256(Bytes.utf8(big.substring(0, 2000).unwrap_or(""))?)?)
 }
 
 fn main() effects { Console } { println(run()) }
