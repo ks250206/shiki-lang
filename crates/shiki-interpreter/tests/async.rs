@@ -25,12 +25,12 @@ println(await Sql.query_int("SELECT 1", []))
 println(await C.abs(-1))
 println(await Wit.apply(1))"#;
     let denied = run(body, json!({}));
-    assert_eq!(denied.matches("Err(permission denied").count(), 6);
+    assert_eq!(denied.matches("Err(\"permission denied").count(), 6);
     assert!(serde_json::from_str::<Policy>(r#"{"net":true}"#).is_err());
     #[cfg(unix)]
     assert!(
         run(body, json!({"processes":[["/bin/echo","ok"]]}))
-            .starts_with("Ok(ok\n)\nErr(permission denied")
+            .starts_with("Ok(\"ok\\n\")\nErr(\"permission denied")
     );
 }
 #[test]
@@ -41,7 +41,7 @@ fn timeouts_do_not_leave_children_running() {
 println(await Task.timeout(1000, Task.sleep(1)))"#,
         json!({}),
     );
-    assert_eq!(output, "Err(timeout)\nOk(Ok(()))\n");
+    assert_eq!(output, "Err(\"timeout\")\nOk(Ok(()))\n");
     #[cfg(target_os = "linux")]
     {
         let temp = tempfile::tempdir().unwrap();
@@ -52,7 +52,7 @@ println(await Task.timeout(1000, Task.sleep(1)))"#,
             &format!(r#"println(await Task.timeout(400, Process.run("/bin/sh", {args})))"#),
             json!({"processes":[["/bin/sh","-c",script,"sleep",path]]}),
         );
-        assert_eq!(output, "Err(timeout)\n");
+        assert_eq!(output, "Err(\"timeout\")\n");
         let pid = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         assert!(!std::path::Path::new(&format!("/proc/{}", pid.trim())).exists());
@@ -73,7 +73,7 @@ async fn main() effects { Async, Console } {
     let mut out = vec![];
     let e = check(&p).unwrap().run(&mut out).unwrap_err();
     assert_eq!(e.code, "SHK-R003");
-    assert_eq!(out, b"Err(timeout)\n");
+    assert_eq!(out, b"Err(\"timeout\")\n");
 }
 #[test]
 fn bound_sql_and_checked_ffi() {
@@ -170,7 +170,7 @@ println(await Rpc.call_int("{addr}", "add", [40,2]))"#
     );
     assert_eq!(
         out,
-        "Ok(pong)\nOk(echo)\nOk(hello)\nOk(42)\nErr(expected RPC Int result)\n"
+        "Ok(\"pong\")\nOk(\"echo\")\nOk(\"hello\")\nOk(42)\nErr(\"expected RPC Int result\")\n"
     );
     worker.join().unwrap();
 }
@@ -201,7 +201,7 @@ async fn main() effects { Async, Console, Clock } {
         let program = parse(&code).unwrap();
         let mut output = vec![];
         check(&program).unwrap().run(&mut output).unwrap();
-        assert_eq!(String::from_utf8(output).unwrap(), "Err(timeout)\n");
+        assert_eq!(String::from_utf8(output).unwrap(), "Err(\"timeout\")\n");
     }
 }
 
@@ -233,7 +233,7 @@ async fn main() effects {{ Async, Network, Console }} {{
     );
     assert_eq!(
         program(&src, json!({})),
-        "Err(permission denied: Rpc.call)\n"
+        "Err(\"permission denied: Rpc.call\")\n"
     );
     let valid = r#"{"jsonrpc":"2.0","id":1,"result":{"samples":[4,7],"label":"V"}}"#;
     let replies = vec![
@@ -258,7 +258,7 @@ async fn main() effects {{ Async, Network, Console }} {{
     let grants = json!({"network":[addr]});
     assert_eq!(
         program(&src, grants.clone()),
-        "Ok(Packet { label: V, samples: [4, 7] })\n"
+        "Ok(Packet { label: \"V\", samples: [4, 7] })\n"
     );
     for _ in 1..count {
         let s = program(&src, grants.clone());
@@ -282,11 +282,11 @@ async fn main() effects {{ Async, Database, Console }} {{
         program(&src, json!({"sqlite":granted}))
     };
     let base = "SELECT 1 AS live, '電' AS label, ?1 AS id, NULL AS memo, 0.25 AS voltage";
-    assert_eq!(sql(base, false), "Err(permission denied: Sql.query)\n");
+    assert_eq!(sql(base, false), "Err(\"permission denied: Sql.query\")\n");
     assert_eq!(sql(&format!("{base} WHERE 0"), true), "Ok([])\n");
     assert_eq!(
         sql(&format!("{base} UNION ALL SELECT 0,'V',7,'ok',5.0"), true),
-        "Ok([Row { id: 42, label: 電, live: true, memo: None, voltage: 0.25 }, Row { id: 7, label: V, live: false, memo: Some(ok), voltage: 5 }])\n"
+        "Ok([Row { id: 42, label: '電', live: true, memo: None, voltage: 0.25 }, Row { id: 7, label: 'V', live: false, memo: Some(\"ok\"), voltage: 5 }])\n"
     );
     for query in [
         format!("{base}, 2 AS id WHERE 0"),
@@ -352,7 +352,7 @@ async fn main() effects { Async, Clock, Console } {
     );
     assert_eq!(
         s,
-        "40\n20\n0\n10\n41\n21\n1\n11\n[40, 20, 0, 10]\nErr(timeout)\n[Err(negative duration), Ok(()), Ok(())]\n"
+        "40\n20\n0\n10\n41\n21\n1\n11\n[40, 20, 0, 10]\nErr(\"timeout\")\n[Err(\"negative duration\"), Ok(()), Ok(())]\n"
     );
 }
 
@@ -434,7 +434,7 @@ async fn main() effects {{ Async, Database, Console }} {{
     );
     assert_eq!(
         program(&src, json!({"sqlite":true})),
-        "Err(SQL result exceeds 64 KiB)\n"
+        "Err(\"SQL result exceeds 64 KiB\")\n"
     );
 }
 
@@ -464,7 +464,7 @@ fn file_queries_and_mutations_require_their_own_roots() {
 println(await Fs.rename("sample", "copy"))
 println(await Fs.remove("copy"))"#;
     let denied = run(actions, json!({"read_root":"data","create_root":"data"}));
-    assert_eq!(denied.matches("Err(permission denied:").count(), 3);
+    assert_eq!(denied.matches("Err(\"permission denied:").count(), 3);
     assert_eq!(std::fs::read_to_string(root.join("sample")).unwrap(), "ab");
     let queries = r#"println(await Fs.exists("sample"))
 println(await Fs.exists("missing"))
@@ -472,7 +472,7 @@ let stat: Result[FileMetadata, String] = await Fs.metadata("sample")
 match stat { Ok(m) => println((m.kind,m.size,m.modified_ms > 0)), Err(e) => println(e) }"#;
     assert_eq!(
         run(queries, json!({"read_root":"data"})),
-        "Ok(true)\nOk(false)\n(file, 2, true)\n"
+        "Ok(true)\nOk(false)\n(\"file\", 2, true)\n"
     );
     assert_eq!(
         run(queries, json!({"modify_root":"data"}))
@@ -520,7 +520,7 @@ println(await Fs.remove("copy"))
 println(await Fs.exists("copy"))"#,
             grant
         ),
-        "Ok(())\nOk(())\nOk(ab人)\nOk(())\nOk(false)\n"
+        "Ok(())\nOk(())\nOk(\"ab人\")\nOk(())\nOk(false)\n"
     );
 }
 
@@ -544,7 +544,7 @@ match result {{
     let policy = json!({"spawns":[grant]});
     assert_eq!(
         run(&body, policy.clone()),
-        format!("(7, input/ok, {})\n", cwd.display())
+        format!("(7, \"input/ok\", \"{}\")\n", cwd.display())
     );
     assert_eq!(
         run(&body, json!({"processes":[argv]})),
@@ -565,10 +565,13 @@ match result {{
         r#"println(await Process.run("/bin/sh", ["-c",{}]))"#,
         json!(script)
     );
-    assert_eq!(run(&old, policy), "Err(permission denied: Process.run)\n");
+    assert_eq!(
+        run(&old, policy),
+        "Err(\"permission denied: Process.run\")\n"
+    );
     assert_eq!(
         run(&old, json!({"processes":[argv]})),
-        "Err(nonzero exit status)\n"
+        "Err(\"nonzero exit status\")\n"
     );
 }
 
@@ -598,7 +601,7 @@ match result {{ Ok(x) => println((x.stdout.byte_len(),x.stderr.byte_len())), Err
             r#"println(await Process.spawn("/bin/sleep",["3"],"",[],""))"#,
             policy
         ),
-        "Err(timeout or cancellation)\n"
+        "Err(\"timeout or cancellation\")\n"
     );
     assert!(now.elapsed() < Duration::from_secs(2));
 }
@@ -623,7 +626,7 @@ fn network_limits_bound_the_incoming_body_and_wait() {
     let body = format!(r#"println(await Tcp.exchange("{addr}",""))"#);
     assert_eq!(
         run(&body, json!({"network":[addr],"receive_limit":4})),
-        "Err(output exceeds 4 bytes)\n"
+        "Err(\"output exceeds 4 bytes\")\n"
     );
     worker.join().unwrap();
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -632,7 +635,7 @@ fn network_limits_bound_the_incoming_body_and_wait() {
     let now = Instant::now();
     assert_eq!(
         run(&body, json!({"network":[addr],"timeout_ms":25})),
-        "Err(timeout or cancellation)\n"
+        "Err(\"timeout or cancellation\")\n"
     );
     assert!(now.elapsed() < Duration::from_secs(2));
 }
@@ -657,7 +660,7 @@ async fn main() effects { Async, Process, Console } {
         checked.run_with(&mut out, &policy).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "Ok(ok\n)\nErr(nonzero exit status)\n"
+            "Ok(\"ok\\n\")\nErr(\"nonzero exit status\")\n"
         );
     }
 }
@@ -678,7 +681,7 @@ async fn main() effects {{ Async, Network, Console }} {{
     );
     assert_eq!(
         program(&src, json!({})),
-        "Err(permission denied: Rpc.call_json)\n"
+        "Err(\"permission denied: Rpc.call_json\")\n"
     );
     let grants = json!({"network":[addr]});
     assert!(program(&src.replace("1.25", "(-1.0).sqrt()"), grants.clone()).starts_with("Err("));
@@ -696,14 +699,14 @@ async fn main() effects {{ Async, Network, Console }} {{
             assert_eq!(req["params"], expected);
         },
     );
-    assert_eq!(program(&src, grants.clone()), "Ok(ok)\n");
+    assert_eq!(program(&src, grants.clone()), "Ok(\"ok\")\n");
     assert!(program(&src, grants.clone()).starts_with("Err("));
     assert_eq!(
         program(
             &src.replace("\"submit\", row", "\"scalar\", row.station"),
             grants
         ),
-        "Ok(ok)\n"
+        "Ok(\"ok\")\n"
     );
     worker.join().unwrap();
 }
@@ -717,7 +720,7 @@ async fn main() effects { Async, Unsafe, Console } {
     let formatted = shiki_syntax::format_source(src).unwrap();
     assert_eq!(
         program(&formatted, json!({"c_abs":true})),
-        "Err(permission denied: C.twice)\n"
+        "Err(\"permission denied: C.twice\")\n"
     );
     assert!(parse(&src.replace("effects { Unsafe }", "effects { Console }")).is_err());
     for bad in [
@@ -803,7 +806,7 @@ async fn main() effects { Async, Unsafe, Console } {
         check(&p).unwrap().run_with(&mut out, &policy).unwrap();
         String::from_utf8(out).unwrap()
     };
-    assert_eq!(run(source), "Err(permission denied: C.unknown)\n");
+    assert_eq!(run(source), "Err(\"permission denied: C.unknown\")\n");
     for decl in ["twice(n: F64) -> Int", "twice(n: Int) -> F64"] {
         let input = if decl.contains("n: F64") { "1.0" } else { "1" };
         let src = format!(
@@ -812,7 +815,7 @@ async fn main() effects {{ Async, Unsafe, Console }} {{ println(await twice({inp
         );
         assert_eq!(
             run(&src),
-            "Err(C signature does not match the host grant)\n"
+            "Err(\"C signature does not match the host grant\")\n"
         );
     }
 }

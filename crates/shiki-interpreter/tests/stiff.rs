@@ -52,7 +52,7 @@ fn main() effects { Console } {
 }
 "#,
     );
-    assert_eq!(out, "Err(derivative dimension mismatch)\n".repeat(2));
+    assert_eq!(out, "Err(\"derivative dimension mismatch\")\n".repeat(2));
 }
 
 #[test]
@@ -108,11 +108,11 @@ fn main() effects { Console } {
     );
     assert_eq!(
         out,
-        "Err(invalid stiff solver input)\n\
-         Err(invalid stiff solver input)\n\
-         Err(invalid initial value)\n\
+        "Err(\"invalid stiff solver input\")\n\
+         Err(\"invalid stiff solver input\")\n\
+         Err(\"invalid initial value\")\n\
          Ok([3])\n\
-         Err(output times must be strictly monotonic)\n\
-         Err(derivative dimension mismatch)\n"
+         Err(\"output times must be strictly monotonic\")\n\
+         Err(\"derivative dimension mismatch\")\n"
     );
 }

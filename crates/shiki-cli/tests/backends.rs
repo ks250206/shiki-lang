@@ -1342,7 +1342,7 @@ async fn main() effects { Async, Clock, Console } {
   }
 }
 "#,
-            "(1, Ok(()))\ncancelled\nErr(timeout)\nErr(timeout)\n6\n1\n2\n120\n6\n",
+            "(1, Ok(()))\ncancelled\nErr(\"timeout\")\nErr(\"timeout\")\n6\n1\n2\n120\n6\n",
             "",
         ),
         (

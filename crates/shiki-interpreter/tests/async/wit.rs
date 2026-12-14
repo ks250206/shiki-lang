@@ -53,7 +53,7 @@ fn wit_policy_and_schema_are_checked_independently_of_core_types() {
     "#;
     assert_eq!(
         invoke(WIT, WAT, &["make-label"], body),
-        "Err(WIT type mismatch)\nErr(permission denied: Wit.call)\n"
+        "Err(\"WIT type mismatch\")\nErr(\"permission denied: Wit.call\")\n"
     );
     let body = r#"
         let result:Result[String,String] = await Wit.call("samples:labels/service","echo","test")
@@ -66,7 +66,7 @@ fn wit_policy_and_schema_are_checked_independently_of_core_types() {
             &["echo"],
             body
         ),
-        "Err(WIT guest signature mismatch)\n"
+        "Err(\"WIT guest signature mismatch\")\n"
     );
     assert!(
         invoke(
@@ -159,7 +159,7 @@ fn wit_scalar_options_lists_and_unit_use_canonical_signatures() {
         .unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
-        "Ok([北, 南])\nOk(Some(41))\nOk(None)\nOk(())\nOk(5)\nOk(false)\nOk(夢)\n"
+        "Ok([\"北\", \"南\"])\nOk(Some(41))\nOk(None)\nOk(())\nOk(5)\nOk(false)\nOk('夢')\n"
     );
 }
 

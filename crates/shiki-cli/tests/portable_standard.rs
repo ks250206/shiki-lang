@@ -33,7 +33,7 @@ async fn main() effects { Async, Environment, Console } {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         output.stdout,
-        "Ok(Some(日本語))\nOk(None)\nErr(permission denied: Env.get)\n".as_bytes()
+        "Ok(Some(\"日本語\"))\nOk(None)\nErr(\"permission denied: Env.get\")\n".as_bytes()
     );
     assert!(output.stderr.is_empty());
 }
@@ -165,7 +165,7 @@ fn main() effects { Console } { println(run()) }
     );
     assert_eq!(first[1], "[false, true, true, true]");
     assert_eq!(first[2], "265252859812191058636308480000000");
-    assert_eq!(first[4], "Err(exact number exceeds 4096 bytes)");
+    assert_eq!(first[4], "Err(\"exact number exceeds 4096 bytes\")");
     assert_eq!(first[5], "31622776601 6");
     assert_eq!(first[7], "[5/6, 1/6, 1/6, 3/2, -1/2]");
     assert_eq!(first[9], "[0.30, 0.450, -0.30]");
@@ -174,7 +174,7 @@ fn main() effects { Console } { println(run()) }
     assert_eq!(first[14], "Ok([7, 7, 73, 127, 337, 92737, 649657])");
     assert_eq!(first[15], "Ok([1000000007, 1000000009])");
     assert_eq!(first[20], "Ok((1, 0))");
-    assert_eq!(first[21], "Err(quad integrand is not finite at x = 0)");
+    assert_eq!(first[21], "Err(\"quad integrand is not finite at x = 0\")");
     assert_eq!(
         outputs[1], outputs[0],
         "native differs from the interpreter"
@@ -1207,7 +1207,7 @@ fn main() effects { Console } { println(run()) }
         );
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
-            "kmeans 90.23860762717368 2 -0.8052103147991757\ndbscan 4 16\npca 8.337404157725542 0.7731654864690691 0.5322388228587019\ntree 11 0.15979672501411632\nforest 2.0072633273482485\nforest_cls 0.75\ngb_reg 9.968958053560346 -0.40869912223971405\ngb_cls 0.09959982393473024 0.08778068206262057\ngb_bin 0.5898291538174658\nknn 4.777445600118261 1\nmetrics 1 0.9166666666666666 1\nErr(ROC is undefined without both positive and negative labels)\nOk(done)\n",
+            "kmeans 90.23860762717368 2 -0.8052103147991757\ndbscan 4 16\npca 8.337404157725542 0.7731654864690691 0.5322388228587019\ntree 11 0.15979672501411632\nforest 2.0072633273482485\nforest_cls 0.75\ngb_reg 9.968958053560346 -0.40869912223971405\ngb_cls 0.09959982393473024 0.08778068206262057\ngb_bin 0.5898291538174658\nknn 4.777445600118261 1\nmetrics 1 0.9166666666666666 1\nErr(\"ROC is undefined without both positive and negative labels\")\nOk(done)\n",
             "{target}"
         );
     }
@@ -1356,7 +1356,7 @@ fn main() effects { Console } {
              Err(unbalanced '}' in glob pattern)\n\
              Err(glob brace expansion exceeds 1024 patterns)\n\
              Err(glob braces nest deeper than 16 levels)\n\
-             Err(glob pattern has more than 64 brace groups)\n",
+             Err(\"glob pattern has more than 64 brace groups\")\n",
             "{target}"
         );
     }

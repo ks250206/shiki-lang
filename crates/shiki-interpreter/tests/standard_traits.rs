@@ -86,7 +86,7 @@ fn main() effects { Console } {
 "#;
     assert_eq!(
         output(program),
-        "[z, x, y]\nSome(z)\nSome(y)\n[y, x]\nSome(y)\nSome(8)\n"
+        "[\"z\", \"x\", \"y\"]\nSome(\"z\")\nSome(\"y\")\n[\"y\", \"x\"]\nSome(\"y\")\nSome(8)\n"
     );
 }
 
@@ -113,7 +113,7 @@ fn main() effects { Console } {
 "#;
     assert_eq!(
         output(program),
-        "Some(red)\nfalse\n2\n1\n2\ntrue\nSet{Box(1, 2), Dot}\n"
+        "Some(\"red\")\nfalse\n2\n1\n2\ntrue\nSet{Box(1, 2), Dot}\n"
     );
 }
 
@@ -173,9 +173,9 @@ fn main() effects { Console } {
     assert_eq!(
         output(program),
         "5m\n[5m]\n[42]\n5m and Rgb { b: 3, g: 2, r: 1 }\n5m!\nOk(Rgb { b: 3, g: 2, r: 1 })\n\
-         Err(expected r,g,b)\nOk(Rgb { b: 9, g: 8, r: 7 })\nOk(12)\n\
-         Settings { name: , retries: 0, tags: [], verbose: false }\n0\n\
-         Err(cannot parse 'x' as Int)\nOk(2.5)\nOk(true)\nErr(cannot parse '300' as U8)\nOk(200)\n"
+         Err(\"expected r,g,b\")\nOk(Rgb { b: 9, g: 8, r: 7 })\nOk(12)\n\
+         Settings { name: \"\", retries: 0, tags: [], verbose: false }\n0\n\
+         Err(\"cannot parse 'x' as Int\")\nOk(2.5)\nOk(true)\nErr(\"cannot parse '300' as U8\")\nOk(200)\n"
     );
 }
 
@@ -217,8 +217,8 @@ fn main() effects { Console } {
 "#;
     assert_eq!(
         output(program),
-        "5\n7\nOk(50)\ntrue\nSome(out of range)\nOk(255)\ntrue\n\
-         Err(-129 is out of range for I8)\n9\nx\n"
+        "5\n7\nOk(50)\ntrue\nSome(\"out of range\")\nOk(255)\ntrue\n\
+         Err(\"-129 is out of range for I8\")\n9\nx\n"
     );
 }
 
@@ -385,7 +385,7 @@ fn main() effects { Console } {
 "#;
     assert_eq!(
         output(program),
-        "missing k\nNone\nSome(missing k)\n<cat>\na dog\n"
+        "missing k\nNone\nSome(\"missing k\")\n<cat>\na dog\n"
     );
 }
 
@@ -527,7 +527,10 @@ fn main() effects { Console } {
   println(f("x").err().map(fn(e: E) { e.m }))
 }
 "#;
-    assert_eq!(output(explicit), "true\nSome(cannot parse 'x' as Int)\n");
+    assert_eq!(
+        output(explicit),
+        "true\nSome(\"cannot parse 'x' as Int\")\n"
+    );
 }
 
 #[test]
@@ -609,7 +612,7 @@ fn main() effects { Console } {
 "#;
     assert_eq!(
         output(program),
-        "[2023-12-31, 2024-01-15, 2024-03-01]\ntrue\n2\nSome(1)\ntrue\n1000\ntrue\n\
+        "[\"2023-12-31\", \"2024-01-15\", \"2024-03-01\"]\ntrue\n2\nSome(1)\ntrue\n1000\ntrue\n\
          [Duration { millis: 5 }, Duration { millis: 30 }]\n\
          123e4567-e89b-12d3-a456-426614174000\ntrue\ntrue\n\
          <123456789012345678901234567890>\ntrue\ntrue\n"
@@ -804,7 +807,7 @@ fn main() effects { Console } {
 "#;
     assert_eq!(
         output(dyn_std),
-        "io\nNone\nwrap\nSome(root)\n[Tag { name: ok }]\nTag { name: ok }\n[C#9]\nC#9\n[42]\n42\n"
+        "io\nNone\nwrap\nSome(\"root\")\n[Tag { name: \"ok\" }]\nTag { name: \"ok\" }\n[C#9]\nC#9\n[42]\n42\n"
     );
     reject(
         "fn f(x: dyn Ord) {}\nfn main() {}\n",

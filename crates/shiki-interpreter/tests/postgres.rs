@@ -779,10 +779,10 @@ async fn main() effects {{ Async, Console, Database }} {{
     assert_eq!(
         out,
         "Ok(())\n\
-         Ok([Account { active: true, avatar: [0, 255], balance: 12.5, id: 1, name: Ada 東, note: None, opened: Timestamp { millis: 1704164645678 } }])\n\
+         Ok([Account { active: true, avatar: [0, 255], balance: 12.5, id: 1, name: \"Ada 東\", note: None, opened: Timestamp { millis: 1704164645678 } }])\n\
          Ok([])\n\
          Ok(1)\n\
-         Err(decode: unknown column name)\n"
+         Err(\"decode: unknown column name\")\n"
     );
     assert_eq!(server.balances(), [(1, 12.5), (2, 7.25)]);
     // Every statement above shared one authenticated connection.
@@ -810,7 +810,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Database } {
 }"#;
     assert_eq!(
         exec(echo, &setup.policy),
-        "[Echo { b: true, f: 0.1, i: -9007199254740993, n: None, s: it's \"q\" 東, t: Timestamp { millis: -1 }, y: [1, 2, 3] }]\n"
+        "[Echo { b: true, f: 0.1, i: -9007199254740993, n: None, s: \"it's \\\"q\\\" 東\", t: Timestamp { millis: -1 }, y: [1, 2, 3] }]\n"
     );
     assert_eq!(server.connections(), 1);
     // Only approved statements ever reach the server.
@@ -862,8 +862,8 @@ async fn main() effects {{ Async, Console, Database }} {{
     );
     assert_eq!(
         exec(&src, &setup.policy),
-        "Ok(())\nOk(2)\nOk(2)\nOk(1)\nOk(1)\nErr(constraint: SQLSTATE 23505)\n\
-         Err(transaction: aborted by an earlier error)\nErr(transaction: aborted by an earlier error)\nOk(())\n"
+        "Ok(())\nOk(2)\nOk(2)\nOk(1)\nOk(1)\nErr(\"constraint: SQLSTATE 23505\")\n\
+         Err(\"transaction: aborted by an earlier error\")\nErr(\"transaction: aborted by an earlier error\")\nOk(())\n"
     );
     // Only the committed transfer remains; the abandoned and failed ones
     // rolled back. Dropping the open handle discarded its connection.
@@ -915,13 +915,13 @@ async fn main() effects { Async, Console, Database } {
         (
             Auth::Md5,
             json!({}),
-            "Err(auth: the server requested a method the policy does not allow)\n",
+            "Err(\"auth: the server requested a method the policy does not allow\")\n",
         ),
         (Auth::Cleartext, json!({"auth": ["password"]}), ok),
         (
             Auth::Cleartext,
             json!({"auth": ["scram-sha-256", "md5"]}),
-            "Err(auth: the server requested a method the policy does not allow)\n",
+            "Err(\"auth: the server requested a method the policy does not allow\")\n",
         ),
         (
             Auth::Trust,
@@ -933,47 +933,47 @@ async fn main() effects { Async, Console, Database } {
         (
             Auth::Trust,
             json!({}),
-            "Err(auth: the server skipped the authentication the policy requires)\n",
+            "Err(\"auth: the server skipped the authentication the policy requires\")\n",
         ),
         (
             Auth::Trust,
             json!({"password_file": null}),
-            "Err(auth: the server skipped the authentication the policy requires)\n",
+            "Err(\"auth: the server skipped the authentication the policy requires\")\n",
         ),
         (
             Auth::Trust,
             json!({"auth": ["md5", "password"]}),
-            "Err(auth: the server skipped the authentication the policy requires)\n",
+            "Err(\"auth: the server skipped the authentication the policy requires\")\n",
         ),
         (
             Auth::ScramSkipFinal,
             json!({}),
-            "Err(auth: incomplete SCRAM exchange)\n",
+            "Err(\"auth: incomplete SCRAM exchange\")\n",
         ),
         (
             Auth::ScramWeak,
             json!({}),
-            "Err(auth: unacceptable SCRAM parameters)\n",
+            "Err(\"auth: unacceptable SCRAM parameters\")\n",
         ),
         (
             Auth::ScramRepeat,
             json!({}),
-            "Err(auth: authentication messages out of order)\n",
+            "Err(\"auth: authentication messages out of order\")\n",
         ),
         (
             Auth::Scram,
             json!({"password_file": null}),
-            "Err(auth: the server requires a password the policy does not provide)\n",
+            "Err(\"auth: the server requires a password the policy does not provide\")\n",
         ),
         (
             Auth::ScramForged,
             json!({}),
-            "Err(auth: SCRAM server signature mismatch)\n",
+            "Err(\"auth: SCRAM server signature mismatch\")\n",
         ),
         (
             Auth::Md5,
             json!({"auth": ["md5"], "user": "intruder"}),
-            "Err(auth: SQLSTATE 28P01)\n",
+            "Err(\"auth: SQLSTATE 28P01\")\n",
         ),
     ] {
         let server = start(auth, false);
@@ -984,7 +984,10 @@ async fn main() effects { Async, Console, Database } {
     let server = start(Auth::Scram, false);
     let setup = policy(&server, json!({}), json!({}));
     std::fs::write(setup._dir.path().join("pg-password"), "wrong").unwrap();
-    assert_eq!(exec(query, &setup.policy), "Err(auth: SQLSTATE 28P01)\n");
+    assert_eq!(
+        exec(query, &setup.policy),
+        "Err(\"auth: SQLSTATE 28P01\")\n"
+    );
     assert_eq!(server.connections(), 0);
 }
 
@@ -999,7 +1002,7 @@ async fn main() effects { Async, Console, Database } {
   let raw: Result[Array[Account], String] = await Db.query("ledger", "SELECT id FROM accounts", ())
   println(raw)
 }"#;
-    let denied = "Err(permission denied: Db.query)\n";
+    let denied = "Err(\"permission denied: Db.query\")\n";
     // The server declines SSLRequest: never fall back to plaintext.
     let plain = start(Auth::Scram, false);
     let ca = start(Auth::Scram, true).ca;
@@ -1010,7 +1013,7 @@ async fn main() effects { Async, Console, Database } {
     );
     assert_eq!(
         exec(query, &setup.policy),
-        format!("Err(tls: the server refused TLS)\n{denied}{denied}")
+        format!("Err(\"tls: the server refused TLS\")\n{denied}{denied}")
     );
     // The certificate must match the granted name and CA.
     let secure = start(Auth::Scram, true);
@@ -1022,7 +1025,7 @@ async fn main() effects { Async, Console, Database } {
         let setup = policy(&secure, json!({ "tls": tls }), json!({}));
         assert!(
             exec(query, &setup.policy)
-                .starts_with("Err(tls: handshake or certificate verification failed)\n"),
+                .starts_with("Err(\"tls: handshake or certificate verification failed\")\n"),
             "{tls}"
         );
     }
@@ -1098,13 +1101,13 @@ async fn main() effects {{ Async, Console, Database }} {{
     let out = exec(&src, &setup.policy);
     assert_eq!(
         out,
-        "Ok(())\nErr(constraint: SQLSTATE 23505)\n\
-         Err(query: statement returns no rows; use Db.execute)\n\
-         Err(query: statement returns rows; use Db.query)\n\
-         Err(query: expected positional parameters matching the statement)\n\
-         Err(query: SQLSTATE 42P01)\n\
-         Err(decode: column balance: invalid SQL column type or value)\n\
-         Ok([Account { active: false, avatar: [], balance: -0.25, id: 2, name: Bob, note: Some(vip), opened: Timestamp { millis: 1704164645678 } }])\n"
+        "Ok(())\nErr(\"constraint: SQLSTATE 23505\")\n\
+         Err(\"query: statement returns no rows; use Db.execute\")\n\
+         Err(\"query: statement returns rows; use Db.query\")\n\
+         Err(\"query: expected positional parameters matching the statement\")\n\
+         Err(\"query: SQLSTATE 42P01\")\n\
+         Err(\"decode: column balance: invalid SQL column type or value\")\n\
+         Ok([Account { active: false, avatar: [], balance: -0.25, id: 2, name: \"Bob\", note: Some(\"vip\"), opened: Timestamp { millis: 1704164645678 } }])\n"
     );
     assert!(!out.contains("Key") && !out.contains("accounts_pkey"));
     // seed twice (2 + 1 statements reached Execute), the decode and the
@@ -1134,8 +1137,8 @@ async fn main() effects {{ Async, Console, Database }} {{
     );
     assert_eq!(
         exec(&src, &setup.policy),
-        "Ok(())\nErr(limit: more than 1 rows)\n\
-         Err(timeout: database operation timed out or was cancelled)\ntrue\nOk(1)\n"
+        "Ok(())\nErr(\"limit: more than 1 rows\")\n\
+         Err(\"timeout: database operation timed out or was cancelled\")\ntrue\nOk(1)\n"
     );
     // The timed-out connection was discarded and replaced.
     assert_eq!(server.connections(), 2);
@@ -1166,7 +1169,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Database } {
 }"#;
     assert_eq!(
         exec(src, &setup.policy),
-        "[]\nErr(transaction: already finished)\n"
+        "[]\nErr(\"transaction: already finished\")\n"
     );
     let startup = &server.state.startup.lock().unwrap()[0];
     assert_eq!(startup["default_transaction_read_only"], "on");
@@ -1193,7 +1196,7 @@ async fn main() effects { Async, Console, Database } {
 }"#;
     assert_eq!(
         exec(query, &setup.policy),
-        "Err(protocol: unsupported server setting default_transaction_read_only)\n"
+        "Err(\"protocol: unsupported server setting default_transaction_read_only\")\n"
     );
     // A writable grant accepts the same server.
     let setup = policy(&server, json!({}), json!({}));
@@ -1229,8 +1232,8 @@ async fn main() effects {{ Async, Console, Database }} {{
     );
     assert_eq!(
         exec(&src, &setup.policy),
-        "Ok(())\nOk(1)\nErr(protocol: unexpected command)\n\
-         Err(transaction: aborted by an earlier error)\nOk(())\nOk(1)\n"
+        "Ok(())\nOk(1)\nErr(\"protocol: unexpected command\")\n\
+         Err(\"transaction: aborted by an earlier error\")\nOk(())\nOk(1)\n"
     );
     // The client sent nothing after the unexpected reply: no ROLLBACK read
     // a stale ReadyForQuery, and the connection was closed, not pooled.

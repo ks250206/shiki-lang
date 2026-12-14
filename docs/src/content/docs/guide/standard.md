@@ -190,7 +190,7 @@ Err("permission denied: Uuid.v4")
 SHIKI_MODE=demo shiki run examples/environment.shiki --policy policy.json
 ```
 
-最初の行は `Ok(Some(demo))`、次の行は生成した UUID を含む `Ok` になります。許可した変数が未設定なら `Ok(None)` です。環境変数の値はプログラムから表示できるため、機密情報を含む変数を例に使わないでください。
+最初の行は `Ok(Some("demo"))`、次の行は生成した UUID を含む `Ok` になります。許可した変数が未設定なら `Ok(None)` です。環境変数の値はプログラムから表示できるため、機密情報を含む変数を例に使わないでください。
 
 ## グループに付けた名前で取り出す
 

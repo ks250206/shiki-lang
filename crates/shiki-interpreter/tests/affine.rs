@@ -116,7 +116,10 @@ fn module_owns_transitions_and_rejects_stale_handles() {
         check(&p)?.run(&mut output)?;
         Ok(String::from_utf8(output).unwrap())
     };
-    assert_eq!(execute(entry).unwrap(), "Ok(70)\nErr(invalid device id)\n");
+    assert_eq!(
+        execute(entry).unwrap(),
+        "Ok(70)\nErr(\"invalid device id\")\n"
+    );
     for (line, code) in [
         ("device.close(ready)", "SHK-T013"),
         ("device.close(active)", "SHK-T001"),

@@ -55,8 +55,7 @@ fn network_is_required_and_message_types_are_checked() {
 
 #[test]
 fn no_implicit_udp_rights_or_external_candidates() {
-    let denied =
-        "Err(permission denied: WebRtc.loopback)\nErr(permission denied: WebRtc.loopback_bytes)\n";
+    let denied = "Err(\"permission denied: WebRtc.loopback\")\nErr(\"permission denied: WebRtc.loopback_bytes\")\n";
     for grants in [
         json!({}),
         json!({"network":[LOCAL,PEER],"listen":[LOCAL,PEER]}),
@@ -80,7 +79,7 @@ fn no_implicit_udp_rights_or_external_candidates() {
     }"#;
     assert_eq!(
         run(src, json!({"webrtc":[[LOCAL,PEER]]})),
-        "Err(permission denied: Tcp.exchange)\n"
+        "Err(\"permission denied: Tcp.exchange\")\n"
     );
 }
 
@@ -91,7 +90,7 @@ fn an_authorized_call_on_the_default_build_reports_the_missing_feature() {
         serde_json::from_str(include_str!("../../../examples/webrtc-policy.json")).unwrap();
     assert_eq!(
         run(EXAMPLE, policy),
-        "Err(WebRTC requires a CLI built with --features webrtc)\n".repeat(2)
+        "Err(\"WebRTC requires a CLI built with --features webrtc\")\n".repeat(2)
     );
 }
 
@@ -154,7 +153,7 @@ mod enabled {
         );
         assert_eq!(
             run(&src, grants),
-            "true\ntrue\nErr(WebRTC messages must not be empty)\nErr(WebRTC messages must not be empty)\n"
+            "true\ntrue\nErr(\"WebRTC messages must not be empty\")\nErr(\"WebRTC messages must not be empty\")\n"
         );
         assert_released(a, b);
     }
@@ -183,18 +182,20 @@ mod enabled {
         let grants = json!({"webrtc":[[a,b]]});
         let out = run(&src, grants.clone());
         assert_eq!(
-            out.matches("Err(WebRTC expects 1..32 messages)").count(),
-            2,
-            "{out}"
-        );
-        assert_eq!(
-            out.matches("Err(WebRTC exceeds 16 KiB per message or 64 KiB total)")
+            out.matches("Err(\"WebRTC expects 1..32 messages\")")
                 .count(),
             2,
             "{out}"
         );
         assert_eq!(
-            out.matches("Err(WebRTC expects bytes in 0..255)").count(),
+            out.matches("Err(\"WebRTC exceeds 16 KiB per message or 64 KiB total\")")
+                .count(),
+            2,
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("Err(\"WebRTC expects bytes in 0..255\")")
+                .count(),
             2,
             "{out}"
         );
@@ -222,7 +223,7 @@ mod enabled {
         );
         assert_eq!(
             run(&src, json!({"webrtc":[[a,b]]})),
-            "Err(timeout)\nOk([reuse])\n"
+            "Err(\"timeout\")\nOk([reuse])\n"
         );
         assert_released(a, b);
     }

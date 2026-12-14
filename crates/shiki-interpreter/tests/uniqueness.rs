@@ -186,7 +186,7 @@ fn main() effects { Console } {
         r###"([1], ([1], 0), [1], [[1], [1]], [1, 2])
 ([5], [5, 9])
 [1, 2, 3]
-(defer sees, [4])
+("defer sees", [4])
 [4, 1]
 ([1], [1, 2, 3])
 [7, 8]
@@ -195,9 +195,9 @@ fn main() effects { Console } {
 ([1], [1, 0, 1, 2])
 (1, [1, 2, 9], [1, 2, 8], [1, 2, 3], [1], [1, 2])
 (Some([1, 2]), [1, 2, 3])
-(Box { items: [1], meta: Map{} }, Box { items: [1, 2], meta: Map{k: 1} }, Box { items: [100, 2, 3], meta: Map{k: 1} })
-(a, aa!)
-(Map{x: 1}, Map{x: 1, y: 2}, Map{})
+(Box { items: [1], meta: Map{} }, Box { items: [1, 2], meta: Map{"k": 1} }, Box { items: [100, 2, 3], meta: Map{"k": 1} })
+("a", "aa!")
+(Map{"x": 1}, Map{"x": 1, "y": 2}, Map{})
 (Set{1}, Set{1, 2})
 (Deque[], Deque[1], Deque[0, 1])
 ([2, 4, 6], [1, 2, 3, 4])
@@ -463,7 +463,7 @@ fn main() effects { Console } {
     assert_eq!(copies(src), []);
     assert_eq!(
         run(src),
-        "Bag { index: Map{a: 4, b: 5}, items: [0, 1, 2, 3, 4] }\n"
+        "Bag { index: Map{\"a\": 4, \"b\": 5}, items: [0, 1, 2, 3, 4] }\n"
     );
 }
 
@@ -551,7 +551,7 @@ fn main() effects { Console } {
 "#;
     assert_eq!(
         run(src),
-        "(true, -1, true, K { a: s, b: p }, K { a: , b: z }, [1, 2, 3])\n"
+        "(true, -1, true, K { a: \"s\", b: \"p\" }, K { a: \"\", b: \"z\" }, [1, 2, 3])\n"
     );
     assert!(
         copies(src).iter().all(|(line, ..)| *line > 3),

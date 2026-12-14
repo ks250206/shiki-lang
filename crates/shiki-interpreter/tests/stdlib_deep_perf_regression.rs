@@ -804,7 +804,7 @@ fn main() effects { Console } {
         .unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
-        "[1, 2, 3]\n[1.5, 2.5]\n[true, false]\n[a, b]\n"
+        "[1, 2, 3]\n[1.5, 2.5]\n[true, false]\n['a', 'b']\n"
     );
 }
 

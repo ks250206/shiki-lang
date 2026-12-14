@@ -106,7 +106,7 @@ fn directories_and_console_streams() {
     }"#;
     let out = run(base, source, &["--policy", "policy.json"], b"");
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(out.stdout, b"[a, z]\n");
+    assert_eq!(out.stdout, b"[\"a\", \"z\"]\n");
     assert_eq!(out.stderr, b"created\n");
     let error = r#"async fn main() -> Result[Unit, String] effects { Async, Console } { await Cli.stderr("error") }"#;
     let output = run(base, error, &["--format=json"], b"");
@@ -143,8 +143,8 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
   println(await Io.read(input, 1))
   Ok(())
 }"#;
-    let expected = "Ok(Some([104, 101, 108]))\nOk(Some(lo))\nraw line\n\
-                    Ok(Some([97, 44]))\nOk([b, last])\nErr(stream closed)\n";
+    let expected = "Ok(Some([104, 101, 108]))\nOk(Some(\"lo\"))\nraw line\n\
+                    Ok(Some([97, 44]))\nOk([\"b\", \"last\"])\nErr(\"stream closed\")\n";
     for args in [&[][..], &["--stdin"]] {
         let out = run(dir.path(), source, args, b"hello\na,b\nlast");
         assert!(out.status.success(), "{args:?} {out:?}");

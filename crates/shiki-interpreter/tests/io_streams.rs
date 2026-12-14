@@ -594,8 +594,8 @@ fn glob_prunes_directories_and_agrees_with_the_matcher() {
     );
     assert_eq!(
         out,
-        "[src/a/deep/y.rs, src/a/x.rs, src/lib.rs, src/main.rs, tests/unit/t.rs]\n\
-         [src/lib.rs, src/main.rs]\n[]\nOk(())\n"
+        "[\"src/a/deep/y.rs\", \"src/a/x.rs\", \"src/lib.rs\", \"src/main.rs\", \"tests/unit/t.rs\"]\n\
+         [\"src/lib.rs\", \"src/main.rs\"]\n[]\nOk(())\n"
     );
     // An unreadable directory outside the pattern is never listed, while
     // a full walk fails on it.
@@ -756,8 +756,8 @@ fn glob_steps_stay_linear_in_the_matcher_positions() {
     );
     assert_eq!(
         out,
-        "[aaaaaaaaaa.txt, d1/d2/bbbbbbbbbb.txt]\n\
-         [d1/d2/f1.txt, d1/d2/f2.txt, d1/f1.txt, d1/f2.txt, f1.txt, f2.txt]\nOk(())\n"
+        "[\"aaaaaaaaaa.txt\", \"d1/d2/bbbbbbbbbb.txt\"]\n\
+         [\"d1/d2/f1.txt\", \"d1/d2/f2.txt\", \"d1/f1.txt\", \"d1/f2.txt\", \"f1.txt\", \"f2.txt\"]\nOk(())\n"
     );
     // Copying the position list per position made this take seconds.
     assert!(started.elapsed() < std::time::Duration::from_secs(60));

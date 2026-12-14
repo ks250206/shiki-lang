@@ -467,11 +467,11 @@ async fn main() effects { Async, Clock, Random, Console } {
 "#;
     assert_eq!(
         run(src, json!({"random": true})).unwrap(),
-        "Ok(01ARYZ6S410000000000000000 01ARYZ6S410000000000000000 01ARYZ6S410000000000000001 uuuuuuuuuuuuuuuuuuuuu)\nOk(64)\ntrue\n"
+        "Ok(\"01ARYZ6S410000000000000000 01ARYZ6S410000000000000000 01ARYZ6S410000000000000001 uuuuuuuuuuuuuuuuuuuuu\")\nOk(64)\ntrue\n"
     );
     assert_eq!(
         run(src, json!({})).unwrap(),
-        "Ok(01ARYZ6S410000000000000000 01ARYZ6S410000000000000000 01ARYZ6S410000000000000001 uuuuuuuuuuuuuuuuuuuuu)\nErr(permission denied: Random.bytes)\nfalse\n"
+        "Ok(\"01ARYZ6S410000000000000000 01ARYZ6S410000000000000000 01ARYZ6S410000000000000001 uuuuuuuuuuuuuuuuuuuuu\")\nErr(\"permission denied: Random.bytes\")\nfalse\n"
     );
 }
 

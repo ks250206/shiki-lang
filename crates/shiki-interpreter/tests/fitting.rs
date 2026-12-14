@@ -138,13 +138,13 @@ fn main() effects {{ Console }} {{
     ));
     assert_eq!(
         out,
-        "Err(expected 1 to 65536 paired samples)\n\
-         Err(expected more samples than free parameters)\n\
-         Err(no free parameters)\n\
-         Err(sigma must be empty or match the sample count)\n\
-         Err(invalid initial value or bounds)\n\
-         Err(fit did not converge within 1 iterations)\n\
-         Err(parameters are not identifiable: singular normal matrix)\n"
+        "Err(\"expected 1 to 65536 paired samples\")\n\
+         Err(\"expected more samples than free parameters\")\n\
+         Err(\"no free parameters\")\n\
+         Err(\"sigma must be empty or match the sample count\")\n\
+         Err(\"invalid initial value or bounds\")\n\
+         Err(\"fit did not converge within 1 iterations\")\n\
+         Err(\"parameters are not identifiable: singular normal matrix\")\n"
     );
 }
 

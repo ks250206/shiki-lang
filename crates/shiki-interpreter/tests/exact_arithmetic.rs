@@ -46,7 +46,7 @@ fn main() effects { Console } {
 "#;
     assert_eq!(
         run(source).unwrap(),
-        "-123456789012345678901234567890\n-3/4\n12.340\n0.10009765625\n[1, -2]\nSome(1/3)\nErr(invalid integer)\n"
+        "-123456789012345678901234567890\n-3/4\n12.340\n0.10009765625\n[1, -2]\nSome(1/3)\nErr(\"invalid integer\")\n"
     );
 }
 
@@ -240,7 +240,7 @@ fn main() effects { Console } {
   println(BigInt { canonical: "7" })
 }
 "#;
-    assert_eq!(run(source).unwrap(), "BigInt { canonical: 7 }\n");
+    assert_eq!(run(source).unwrap(), "BigInt { canonical: \"7\" }\n");
     let error = failure(
         r#"
 struct BigInt { canonical: String }

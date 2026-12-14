@@ -90,7 +90,7 @@ fn typed_flags_positionals_and_errors() {
                 "-raw"
             ]
         )),
-        "-raw\nSome(out)\nMilliV\n2\ntrue\n[a, b]\n-3\n"
+        "-raw\nSome(\"out\")\nMilliV\n2\ntrue\n[\"a\", \"b\"]\n-3\n"
     );
     assert_eq!(
         success(run(FLAGS, &["input"])),
@@ -345,7 +345,7 @@ fn dynamic_workers_preserve_order_limits_and_cancellation() {
         async fn main() effects { Async, Console, Clock } {
           println(await Task.timeout(30, Task.all([1, 2, 3], 2, slow)))
         }"#;
-    assert_eq!(success(run(timeout, &[])), "Err(timeout)\n");
+    assert_eq!(success(run(timeout, &[])), "Err(\"timeout\")\n");
     let denied = run(
         &timeout.replace("Async, Console, Clock", "Async, Console"),
         &[],

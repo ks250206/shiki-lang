@@ -16,7 +16,7 @@ fn examples_include_stale_heap_entries_and_an_unreachable_vertex() {
     );
     assert_eq!(
         run(include_str!("../../../examples/queues.shiki")).unwrap(),
-        "(1, [2, 3])\nDeque[1, 2]\n[1, 2, 4, 4]\nSome(0)\nwater\n[(1, a), (2, b)]\nSome((1, a))\nSome(3)\n[1, 2, 3]\n"
+        "(1, [2, 3])\nDeque[1, 2]\n[1, 2, 4, 4]\nSome(0)\nwater\n[(1, \"a\"), (2, \"b\")]\nSome((1, \"a\"))\nSome(3)\n[1, 2, 3]\n"
     );
 }
 

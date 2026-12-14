@@ -20,7 +20,7 @@ fn accept_only_complete_schema_checked_local_replies() {
     };
     assert_eq!(
         run(&Policy::default()),
-        "Err(permission denied: Ai.generate_int)\n"
+        "Err(\"permission denied: Ai.generate_int\")\n"
     );
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = server.local_addr().unwrap();
@@ -45,7 +45,7 @@ fn accept_only_complete_schema_checked_local_replies() {
     );
     assert_eq!(run(&policy), "Ok(42)\n");
     for _ in 0..4 {
-        assert!(run(&policy).starts_with("Err(invalid AI output"))
+        assert!(run(&policy).starts_with("Err(\"invalid AI output"))
     }
     worker.join().unwrap();
 }
@@ -76,7 +76,7 @@ async fn main() effects { Async, Console, LLM, Network } {
     ] {
         assert_eq!(
             run(&serde_json::from_value(p).unwrap()),
-            "Err(permission denied: Ai.generate)\n"
+            "Err(\"permission denied: Ai.generate\")\n"
         );
     }
     let policy: Policy =
@@ -119,7 +119,7 @@ async fn main() effects { Async, Console, LLM, Network } {
     });
     assert_eq!(
         run(&policy),
-        "Ok(Reading { label: 気温, note: None, readings: [1.25, -2], stable: true })\n"
+        "Ok(Reading { label: \"気温\", note: None, readings: [1.25, -2], stable: true })\n"
     );
     for _ in 1..count {
         let s = run(&policy);
@@ -195,9 +195,9 @@ async fn main() effects { Async, Console, LLM, Network } {
         },
     );
     for result in [
-        "Ok(Ready((true, 式)))\n",
-        "Err(invalid AI output",
-        "Err(invalid AI output",
+        "Ok(Ready((true, '式')))\n",
+        "Err(\"invalid AI output",
+        "Err(\"invalid AI output",
     ] {
         let mut out = vec![];
         checked.run_with(&mut out, &policy).unwrap();
@@ -330,9 +330,9 @@ async fn main() effects { Async, Network, LLM, Console } { println(await ask()) 
     assert_eq!(run(rules.clone()), "Ok(42)\n");
     assert_eq!(
         run(rules.clone()),
-        "Err(invalid AI output for requested type)\n"
+        "Err(\"invalid AI output for requested type\")\n"
     );
     worker.join().unwrap();
     rules["ai"]["tls_name"] = serde_json::Value::Null;
-    assert_eq!(run(rules), "Err(permission denied: Ai.chat)\n");
+    assert_eq!(run(rules), "Err(\"permission denied: Ai.chat\")\n");
 }

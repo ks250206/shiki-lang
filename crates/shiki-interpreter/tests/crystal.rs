@@ -383,7 +383,7 @@ fn layered_oxide_reads_listed_operations_and_hexagonal_distances() {
             "36",
             "R -3 m",
             "Co3Li3O6",
-            "[(Li1, Li), (Co1, Co), (O1, O)]",
+            "[(\"Li1\", \"Li\"), (\"Co1\", \"Co\"), (\"O1\", \"O\")]",
             "6"
         ]
     );

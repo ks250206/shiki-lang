@@ -73,10 +73,10 @@ fn examples() {
         ("modules/main", "25\n"),
         (
             "constants/main",
-            "3\n[empty, batch full, batch full, partial]\n",
+            "3\n[\"empty\", \"batch full\", \"batch full\", \"partial\"]\n",
         ),
         ("traits", "42\n"),
-        ("dyn_shapes", "(円, 3)\n(長方形, 6)\n9\n"),
+        ("dyn_shapes", "(\"円\", 3)\n(\"長方形\", 6)\n9\n"),
         ("collections", "Some(2)\n2\n15\n"),
         ("map", "[2, 4, 6]\n[false, true, true]\n45\n"),
         ("tree", "8\n"),
@@ -523,12 +523,12 @@ fn host_directories_must_be_absolute_paths() {
     };
     assert_eq!(
         run("relative/home", "tmp"),
-        "Err(home directory is not an absolute path)\n\
-         Err(temporary directory is not an absolute path)\ntrue\n"
+        "Err(\"home directory is not an absolute path\")\n\
+         Err(\"temporary directory is not an absolute path\")\ntrue\n"
     );
     assert_eq!(
         run("/srv/home", ""),
-        "Ok(Some(/srv/home))\nErr(temporary directory is not an absolute path)\ntrue\n"
+        "Ok(Some(\"/srv/home\"))\nErr(\"temporary directory is not an absolute path\")\ntrue\n"
     );
 }
 

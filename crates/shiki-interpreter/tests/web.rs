@@ -29,7 +29,7 @@ fn route_and_middleware_without_network() {
             include_str!("../../../examples/http.shiki"),
             &Policy::default()
         ),
-        "404\nOk({\"error\":\"missing\"})\n"
+        "404\nOk(\"{\\\"error\\\":\\\"missing\\\"}\")\n"
     );
 }
 
@@ -250,7 +250,7 @@ fn tcp_round_trips_share_one_utf8_and_byte_cursor() {
     );
     assert_eq!(
         output,
-        "Ok(Some(🍵))\nOk(Some([255]))\nOk(Some([0]))\nOk(Some([195]))\nOk(Some([169]))\nOk(None)\nOk(None)\n"
+        "Ok(Some(\"🍵\"))\nOk(Some([255]))\nOk(Some([0]))\nOk(Some([195]))\nOk(Some([169]))\nOk(None)\nOk(None)\n"
     );
 }
 
@@ -289,7 +289,7 @@ fn websocket_iterator_observes_frames_and_stable_eof() {
     );
     assert_eq!(
         output,
-        "Ok(Some((text, [195, 169])))\nOk(Some((binary, [0, 255])))\nOk(Some(last))\nOk(None)\nOk(None)\n"
+        "Ok(Some((\"text\", [195, 169])))\nOk(Some((\"binary\", [0, 255])))\nOk(Some(\"last\"))\nOk(None)\nOk(None)\n"
     );
 }
 
@@ -320,7 +320,7 @@ fn iterator_timeout_closes_every_alias_and_the_remote_socket() {
     );
     assert_eq!(
         output,
-        "Err(timeout)\nErr(stream closed)\nErr(stream closed)\n"
+        "Err(\"timeout\")\nErr(\"stream closed\")\nErr(\"stream closed\")\n"
     );
     let output = stream_case(
         r#"
@@ -337,7 +337,7 @@ fn iterator_timeout_closes_every_alias_and_the_remote_socket() {
     );
     assert_eq!(
         output,
-        "Err(timeout)\nErr(WebSocket closed)\nErr(WebSocket closed)\n"
+        "Err(\"timeout\")\nErr(\"WebSocket closed\")\nErr(\"WebSocket closed\")\n"
     );
 }
 
@@ -353,7 +353,7 @@ fn selecting_busy_receiver_cancels_and_closes_the_blocked_iterator() {
         expect_disconnect,
     );
     assert!(
-        output.ends_with(", Err(TCP reader busy))\nErr(stream closed)\n"),
+        output.ends_with(", Err(\"TCP reader busy\"))\nErr(\"stream closed\")\n"),
         "{output}"
     );
     let output = stream_case(
@@ -369,7 +369,7 @@ fn selecting_busy_receiver_cancels_and_closes_the_blocked_iterator() {
         },
     );
     assert!(
-        output.ends_with(", Err(WebSocket busy))\nErr(WebSocket closed)\n"),
+        output.ends_with(", Err(\"WebSocket busy\"))\nErr(\"WebSocket closed\")\n"),
         "{output}"
     );
 }
@@ -412,7 +412,7 @@ fn http_clients_must_match_both_the_listener_and_the_incoming_address() {
     ] {
         assert_eq!(
             run(&src, &serde_json::from_value(policy).unwrap()),
-            "Err(permission denied: Http.listen)\nErr(permission denied: WebSocket.accept)\n"
+            "Err(\"permission denied: Http.listen\")\nErr(\"permission denied: WebSocket.accept\")\n"
         );
     }
     // The actual TCP peer is 127.0.0.1. Even a forged forwarding header
@@ -435,7 +435,7 @@ fn http_clients_must_match_both_the_listener_and_the_incoming_address() {
     .replace("ADDR", &addr);
     assert_eq!(
         run(&src, &serde_json::from_value(policy).unwrap()),
-        "Err(permission denied: WebSocket.accept)\ntrue\nErr(timeout)\n"
+        "Err(\"permission denied: WebSocket.accept\")\ntrue\nErr(\"timeout\")\n"
     );
 }
 
@@ -464,7 +464,7 @@ fn one_shot_server_rejects_unlisted_clients_before_the_handler() {
         include_str!("../../../examples/http-server.shiki").replace("127.0.0.1:8080", &addr);
     assert_eq!(
         run(&source, &serde_json::from_value(policy).unwrap()),
-        "Err(permission denied: HTTP client)\n"
+        "Err(\"permission denied: HTTP client\")\n"
     );
     worker.join().unwrap();
 }
@@ -533,7 +533,7 @@ fn incomplete_utf8_is_bounded_by_both_eof_and_the_host_deadline() {
                 expect_disconnect(socket);
             },
         );
-        assert_eq!(output, "true\nErr(stream closed)\n");
+        assert_eq!(output, "true\nErr(\"stream closed\")\n");
     }
 }
 
@@ -575,9 +575,9 @@ async fn main() -> Result[Unit,String] effects { Async, Console, Network, FileSy
 "#
         .replace("ADDR", &addr);
         let expected = if allow_file {
-            "(200, shiki)\n[Ok(()), Ok(())]\n"
+            "(200, \"shiki\")\n[Ok(()), Ok(())]\n"
         } else {
-            "(500, )\n[Err(permission denied: Fs.read_text), Ok(())]\n"
+            "(500, \"\")\n[Err(\"permission denied: Fs.read_text\"), Ok(())]\n"
         };
         assert_eq!(run(&src, &policy), expected);
     }
@@ -650,7 +650,7 @@ async fn main() effects { Async, Clock, Console } {
   println(await Task.timeout(5,forward(delayed,1000)))
 }
 "#;
-    assert_eq!(run(source, &Policy::default()), "1\nErr(timeout)\n");
+    assert_eq!(run(source, &Policy::default()), "1\nErr(\"timeout\")\n");
 }
 
 #[test]
@@ -826,8 +826,8 @@ async fn main() -> Result[Unit,String] effects { Async, Console, Network } {
     .replace("ADDR", &addr);
     assert_eq!(
         run(&src, &policy),
-        "[500, 200, 500, 200]\n[Err(rejected /fail), Ok(())]\n\
-         [500, 204]\n[Err(expected a final HTTP status in 200..599), Ok(())]\n\
+        "[500, 200, 500, 200]\n[Err(\"rejected /fail\"), Ok(())]\n\
+         [500, 204]\n[Err(\"expected a final HTTP status in 200..599\"), Ok(())]\n\
          [200]\n[Ok(()), Ok(())]\n"
     );
 }
@@ -885,7 +885,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Network, Clock
     .replace("ADDR", &addr);
     assert_eq!(
         run(&src, &policy),
-        "/slow 200 2\n/fast 200 0\n/fail 500 1\n[Err(rejected), Ok(()), Ok(()), Ok(())]\n\
+        "/slow 200 2\n/fast 200 0\n/fail 500 1\n[Err(\"rejected\"), Ok(()), Ok(()), Ok(())]\n\
          /wait 200\n/wait 200\n/wait 200\n/wait 200\n/wait 200\n/wait 200\ntrue\n[Ok(()), Ok(())]\n8\ntrue\n"
     );
 }
@@ -962,7 +962,10 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
         });
         let out = run(&program, &policy);
         assert_eq!(client.join().unwrap(), [200, 413, 500]);
-        assert_eq!(out, format!("true\nErr(HTTP body exceeds {limit} bytes)\n"));
+        assert_eq!(
+            out,
+            format!("true\nErr(\"HTTP body exceeds {limit} bytes\")\n")
+        );
     }
     for bad in [json!({"body_limit":0}), json!({"body_limit":1048577})] {
         fs::write(&file, bad.to_string()).unwrap();
@@ -1025,7 +1028,7 @@ async fn main() -> Result[Unit, String] effects { Async, Network, Clock, Console
     let policy = serde_json::from_value(grants(&addr)).unwrap();
     assert_eq!(
         run(&src, &policy),
-        "started\nstopped\n[Err(HTTP server closed), Ok(()), Ok(())]\nErr(HTTP server closed)\n"
+        "started\nstopped\n[Err(\"HTTP server closed\"), Ok(()), Ok(())]\nErr(\"HTTP server closed\")\n"
     );
 }
 
@@ -1054,6 +1057,6 @@ async fn main() -> Result[Unit, String] effects { Async, Network, Clock, Console
     let policy = serde_json::from_value(grants(&addr)).unwrap();
     assert_eq!(
         run(&src, &policy),
-        "[Err(join worker limit exceeded), Ok(())]\n"
+        "[Err(\"join worker limit exceeded\"), Ok(())]\n"
     );
 }
