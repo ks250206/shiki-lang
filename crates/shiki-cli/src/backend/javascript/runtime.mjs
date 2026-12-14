@@ -943,7 +943,8 @@ function binary(a, op, b, bits, span, unit, dtype) {
     case "+": return a + b;
     case "-": return a - b;
     case "*": return a * b;
-    case "**": return a === 1 || (a === -1 && Math.abs(b) === Infinity) ? 1 : a ** b;
+    // The shared pow, as in .pow() and on every other target (ADR 0135).
+    case "**": return fmPow(a, b);
     case "/": return a / b;
     case "%": return a % b;
     default: throw new Error("invalid operation");

@@ -28,7 +28,7 @@ fn main() effects { Console } {
 
 ## 実装
 
-- `fmath.rs` は依存クレートなしで書き、ネイティブの完全なランタイムと direct 経路（`backend/direct.rs`）へソースのまま埋め込む。direct 経路は `x.sin()` を `fmath::sin(x)`、`x.pow(y)` を `fmath::pow(x, y)` に下ろす。
+- `fmath.rs` は依存クレートなしで書き、ネイティブの完全なランタイムと direct 経路（`backend/direct.rs`）へソースのまま埋め込む。direct 経路は `x.sin()` を `fmath::sin(x)`、`x.pow(y)` を `fmath::pow(x, y)` に下ろす。`F64` の `**` 演算子も `pow` と同じ実装を使う（JavaScript でもエンジンの `**` を使わない）。
 - JavaScript は `fmath.mjs` をランタイムに連結し、`F64` のメソッド、`scalarPower`、`Tensor.tanh`、`std.inference` の softmax から呼ぶ。上位 32 ビットと下位 32 ビットの読み書きには `DataView` を使い、エンディアンに依存しない。
 - 移植の検証では、`x` と `y` に 40 万組の入力（非正規化数、負数、`|x| > 2^20·π/2` の大きな引数を含む）を与え、Rust の移植と `libm` クレート、JavaScript の移植と Rust の移植がすべてのビットで一致することを確かめた。
 

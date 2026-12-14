@@ -173,20 +173,24 @@ pub fn lgamma(x: F64) -> Result[F64, String] {
   Ok(half_ln_2pi + (z + 0.5) * t.ln() - t + lanczos_sum(z).ln())
 }
 
-// sin(pi * x) with the argument reduced first, so integers and half
-// integers give exact zeros and ones.
+// sin(pi * x) with the argument reduced exactly to r in [-1, 1] first, so
+// integers and half integers give exact zeros and ones, and tiny or
+// near-integer arguments keep their digits (sin(pi r) = sin(pi (1 - r))).
 fn sin_pi(x: F64) -> F64 {
-  let r = x - 2.0 * (x / 2.0).floor()
-  if r == 0.0 || r == 1.0 { return 0.0 }
-  if r == 0.5 { return 1.0 }
-  if r == 1.5 { return -1.0 }
-  (pi() * r).sin()
+  let r = x - 2.0 * (x / 2.0).round()
+  let a = r.abs()
+  if a == 0.0 || a == 1.0 { return 0.0 }
+  if a == 0.5 { return r * 2.0 }
+  let s = if a > 0.5 { (pi() * (1.0 - a)).sin() } else { (pi() * a).sin() }
+  if r < 0.0 { -s } else { s }
 }
 
 // Γ(x) for every x except the poles 0, -1, -2, ... Positive integers up
 // to 171 are exact factorials (rounded once per step), other arguments use
-// the Lanczos approximation (relative error about 1e-15) and, below 0.5,
-// the reflection formula.
+// the Lanczos approximation and, below 0.5, the reflection formula. The
+// relative error is about 5e-15 below 10 and grows with |ln Γ(x)| to about
+// 2e-13 near the overflow limit. Results too large for F64 (x > 171.6 or
+// |x| below about 5.6e-309) are Err("gamma overflow").
 pub fn gamma(x: F64) -> Result[F64, String] {
   if x.is_nan() { return Err("gamma of NaN") }
   if is_pole(x) { return Err("gamma pole at a non-positive integer") }
@@ -203,7 +207,9 @@ pub fn gamma(x: F64) -> Result[F64, String] {
   if x < 0.5 {
     let s = sin_pi(x)
     if 1.0 - x > 171.61447887182298 { return Ok(0.0 * s) }
-    return Ok(pi() / (s * gamma(1.0 - x)?))
+    let y = pi() / (s * gamma(1.0 - x)?)
+    if y.is_infinite() { return Err("gamma overflow") }
+    return Ok(y)
   }
   let z = x - 1.0
   let t = z + 7.5

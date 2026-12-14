@@ -114,7 +114,7 @@ pub(super) fn number(base: &V, x: f64, op: &str, args: &[V], span: Span) -> Fall
         "atanh" => crate::fmath::atanh(x),
         "log" => crate::fmath::log(x) / crate::fmath::log(y()),
         "copysign" => x.copysign(y()),
-        "mul_add" => x.mul_add(y(), args[1].float().unwrap()),
+        "mul_add" => crate::fmath::fma(x, y(), args[1].float().unwrap()),
         "is_sign_negative" => return Ok(V::Lit(L::Bool(x.is_sign_negative()))),
         "is_sign_positive" => return Ok(V::Lit(L::Bool(x.is_sign_positive()))),
         _ => unreachable!("checked F64 method"),

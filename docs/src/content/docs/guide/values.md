@@ -195,7 +195,7 @@ fn main() effects { Console } {
 - 定数は `MAX`、`MIN`（最も小さい有限値、`-MAX`）、`MIN_POSITIVE`（最小の正の正規化数）、`EPSILON`（1 と次の値の差）、`INFINITY`、`NEG_INFINITY`、`NAN` です。`F32.MAX` などは `F32` の値です。
 - `is_nan()` と `is_infinite()` は `F64` と `F16`・`BF16`・`F32` に使えます。NaN はどの値とも等しくないため、`x == F64.NAN` ではなく `x.is_nan()` で調べます。
 - `cbrt()` は立方根です。`to_bits()` は IEEE 754 のビット列を `U64` で返し、`F64.from_bits(bits)` で戻します。`hypot`、`atan2`、`signum`、`clamp` も使えます。`sin`・`exp`・`ln`・`pow`・`hypot` などの超越関数は、インタープリター・ネイティブ・WASM・JavaScript のどれでも同じ実装で計算するので、表示される桁はターゲットによらず同じです。
-- `F64` には `fract()`（小数部、符号は元の値と同じ）、`recip()`（逆数）、`to_degrees()`・`to_radians()`、`exp2()`、`ln_1p()`（`ln(1 + x)`）、`exp_m1()`（`exp(x) - 1`）、`asinh()`・`acosh()`・`atanh()`、`log(base)`、`copysign(sign)`、`is_sign_negative()`・`is_sign_positive()`（`-0.0` は負）もあります。`ln_1p` と `exp_m1` は 0 に近い `x` でも桁を失いません。`a.mul_add(b, c)` は `a * b + c` を 1 回だけ丸めて計算し、どのターゲットでも同じビット列になります。
+- `F64` には `fract()`（小数部 `x - x.trunc()`。`-2.75` では `-0.75`、整数値では負の数でも `0`）、`recip()`（逆数）、`to_degrees()`・`to_radians()`、`exp2()`、`ln_1p()`（`ln(1 + x)`）、`exp_m1()`（`exp(x) - 1`）、`asinh()`・`acosh()`・`atanh()`、`log(base)`、`copysign(sign)`、`is_sign_negative()`・`is_sign_positive()`（`-0.0` は負）もあります。`ln_1p` と `exp_m1` は 0 に近い `x` でも桁を失いません。`a.mul_add(b, c)` は `a * b + c` を 1 回だけ丸めて計算し、どのターゲットでも同じビット列になります。
 
 ## 文字とコメント
 

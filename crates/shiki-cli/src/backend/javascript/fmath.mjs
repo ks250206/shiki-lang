@@ -881,6 +881,7 @@ function fmAsinh(x) {
 }
 
 function fmAcosh(x) {
+  if (x < 1.0) return NaN;
   const e = (fmHi(x) >>> 20) & 0x7ff;
   if (e < 0x3ff + 1) return fmLog1p(x - 1.0 + Math.sqrt((x - 1.0) * (x - 1.0) + 2.0 * (x - 1.0)));
   if (e < 0x3ff + 26) return fmLog(2.0 * x - 1.0 / (x + Math.sqrt(x * x - 1.0)));
@@ -898,32 +899,48 @@ function fmAtanh(x) {
   return sign ? -y : y;
 }
 
-// Correctly rounded x * y + z (F64.mul_add, ADR 0137): the exact sum as a
-// scaled BigInt, cut to 64 bits with a sticky bit so Number() rounds once.
+// Correctly rounded x * y + z (F64.mul_add, ADR 0137), mirroring fma in
+// fmath.rs: the exact sum as a BigInt, rounded once at the precision of
+// the result (fewer bits when it is subnormal).
 function fmaF64(x, y, z) {
-  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z) || x === 0 || y === 0)
-    return x * y + z;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return x * y + z;
+  // A finite product never cancels an infinity, even if it overflows.
+  if (!Number.isFinite(z)) return z;
+  if (x === 0 || y === 0) return x * y + z;
+  // One rounding of the exact product keeps the sign of a tiny result.
+  if (z === 0) return x * y;
+  const p = x * y, ap = Math.abs(p);
+  if (ap >= 2 ** -900 && ap < 2 ** 1000 && Math.abs(x) < 2 ** 995 && Math.abs(y) < 2 ** 995) {
+    // Dekker's exact product error: when it is zero, p + z rounds once.
+    const split = (a) => { const t = 134217729 * a; const hi = t - (t - a); return [hi, a - hi]; };
+    const [xh, xl] = split(x), [yh, yl] = split(y);
+    if (((xh * yh - p) + xh * yl + xl * yh) + xl * yl === 0) return p + z;
+  }
   const parts = (d) => {
-    const hi = fmHi(d), lo = fmLo(d), exp = (hi >>> 20) & 0x7ff;
-    let mant = (BigInt(hi & 0xfffff) << 32n) | BigInt(lo);
+    const hi = fmHi(d), exp = (hi >>> 20) & 0x7ff;
+    let mant = (BigInt(hi & 0xfffff) << 32n) | BigInt(fmLo(d));
     if (exp !== 0) mant |= 1n << 52n;
-    return [hi >>> 31 ? -mant : mant, (exp === 0 ? 1 : exp) - 1075];
+    return [hi >>> 31 ? -mant : mant, Math.max(exp, 1) - 1075];
   };
   const [mx, ex] = parts(x), [my, ey] = parts(y), [mz, ez] = parts(z);
-  const ep = ex + ey;
-  let e = Math.min(ep, ez);
+  const ep = ex + ey, e = Math.min(ep, ez);
   const sum = ((mx * my) << BigInt(ep - e)) + (mz << BigInt(ez - e));
-  if (sum === 0n) return x * y + z;
-  let mag = sum < 0n ? -sum : sum;
-  const shift = mag.toString(2).length - 64;
-  if (shift > 0) {
-    const sticky = (mag & ((1n << BigInt(shift)) - 1n)) !== 0n;
-    mag = (mag >> BigInt(shift)) | (sticky ? 1n : 0n);
-    e += shift;
+  if (sum === 0n) return 0;
+  const mag = sum < 0n ? -sum : sum;
+  const top = mag.toString(2).length - 1;
+  // Keep 53 bits, or fewer where the result is subnormal.
+  const cut = Math.max(top - 52, -1074 - e);
+  let kept = mag, scale = e;
+  if (cut > 0) {
+    const c = BigInt(cut), half = 1n << (c - 1n), dropped = mag & ((1n << c) - 1n);
+    kept = mag >> c;
+    if (dropped > half || (dropped === half && (kept & 1n) === 1n)) kept += 1n;
+    scale += cut;
   }
-  let r = Number(mag);
-  while (e > 1000) { r *= 2 ** 1000; e -= 1000; }
-  while (e < -1000) { r *= 2 ** -1000; e += 1000; }
-  r *= 2 ** e;
+  // kept < 2^54 is exact; each scaling step is exact or overflows.
+  let r = Number(kept);
+  while (scale > 1000) { r *= 2 ** 1000; scale -= 1000; }
+  while (scale < -1000) { r *= 2 ** -1000; scale += 1000; }
+  r *= 2 ** scale;
   return sum < 0n ? -r : r;
 }

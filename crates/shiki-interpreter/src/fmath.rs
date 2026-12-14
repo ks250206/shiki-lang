@@ -2200,7 +2200,11 @@ mod m_acosh {
         let u = x.to_bits();
         let e = ((u >> 52) as usize) & 0x7ff;
 
-        /* x < 1 domain error is handled in the called functions */
+        // x < 1 is outside the domain. musl leaves it to log, which gives
+        // finite values for some negative x, so answer NaN here.
+        if x < 1.0 {
+            return f64::NAN;
+        }
 
         if e < 0x3ff + 1 {
             /* |x| < 2, up to 2ulp error in [1,1.125] */
@@ -2245,3 +2249,88 @@ mod m_atanh {
     }
 }
 pub use m_atanh::*;
+
+/// Correctly rounded `x * y + z` (F64.mul_add, ADR 0137) with integer
+/// arithmetic only, so every target rounds the same way. Platform fused
+/// multiply-adds differ: the wasm fallback loses the sign of a result that
+/// rounds to zero. `backend/javascript/fmath.mjs` mirrors this function.
+pub fn fma(x: f64, y: f64, z: f64) -> f64 {
+    if !x.is_finite() || !y.is_finite() {
+        return x * y + z;
+    }
+    if !z.is_finite() {
+        // A finite product never cancels an infinity, even if it overflows.
+        return z;
+    }
+    if x == 0.0 || y == 0.0 {
+        // The product is an exact signed zero.
+        return x * y + z;
+    }
+    if z == 0.0 {
+        // One rounding of the exact product keeps the sign of a result that
+        // rounds to zero.
+        return x * y;
+    }
+    // value = m * 2^e with an integer m < 2^53
+    fn parts(v: f64) -> (bool, u128, i32) {
+        let bits = v.to_bits();
+        let exp = ((bits >> 52) & 0x7ff) as i32;
+        let frac = (bits & ((1u64 << 52) - 1)) as u128;
+        let m = if exp == 0 { frac } else { frac | 1 << 52 };
+        (bits >> 63 != 0, m, exp.max(1) - 1075)
+    }
+    // Shift so the top bit is bit 124; there is room for one carry.
+    fn normalize(m: u128, e: i32) -> (u128, i32) {
+        let shift = m.leading_zeros() as i32 - 3;
+        (m << shift, e - shift)
+    }
+    let (sx, mx, ex) = parts(x);
+    let (sy, my, ey) = parts(y);
+    let (sz, mz, ez) = parts(z);
+    let (p, ep) = normalize(mx * my, ex + ey);
+    let (q, eq) = normalize(mz, ez);
+    let product = (p, ep, sx != sy);
+    let addend = (q, eq, sz);
+    // a has the larger exponent.
+    let ((a, ea, sa), (b, eb, sb)) = if ep >= eq {
+        (product, addend)
+    } else {
+        (addend, product)
+    };
+    // exact value = (s + frac) * 2^ea, 0 <= frac < 1, sticky = frac > 0
+    let d = (ea - eb) as u32;
+    let (shifted, rest) = if d >= 128 {
+        (0, b != 0)
+    } else {
+        (b >> d, b & ((1u128 << d) - 1) != 0)
+    };
+    let (s, negative, sticky) = if sa == sb {
+        (a + shifted, sa, rest)
+    } else if d > 0 {
+        // b < 2^124 <= a, so the difference stays positive.
+        (a - shifted - rest as u128, sa, rest)
+    } else if a == shifted {
+        return 0.0;
+    } else if a > shifted {
+        (a - shifted, sa, false)
+    } else {
+        (shifted - a, sb, false)
+    };
+    let top = 127 - s.leading_zeros() as i32;
+    // Keep 53 bits, or fewer where the result is subnormal.
+    let cut = (top - 52).max(-1074 - ea);
+    let magnitude = if cut <= 0 {
+        // Exact: s has at most 53 significant bits and no fraction remains.
+        scalbn(s as f64, ea)
+    } else {
+        let cut = cut as u32;
+        let mut kept = s >> cut;
+        let dropped = s & ((1u128 << cut) - 1);
+        let half = 1u128 << (cut - 1);
+        if dropped > half || dropped == half && (sticky || kept & 1 == 1) {
+            kept += 1;
+        }
+        scalbn(kept as f64, ea + cut as i32)
+    };
+    if negative { -magnitude } else { magnitude }
+}

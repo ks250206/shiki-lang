@@ -90,6 +90,7 @@ function floatBytes(op, value, span) {
     if (bytes.length !== size) return err(wide ? "expected 8 bytes for F64" : "expected 4 bytes for F32");
     const view = new DataView(bytes.buffer, bytes.byteOffset, size);
     const x = wide ? view.getFloat64(0, little) : view.getFloat32(0, little);
-    return ok(x);
+    // Every NaN reads as the canonical quiet NaN, as on the other targets.
+    return ok(Number.isNaN(x) ? NaN : x);
   } catch (e) { return err(e.message); }
 }
