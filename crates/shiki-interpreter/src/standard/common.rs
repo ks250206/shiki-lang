@@ -10,7 +10,7 @@ pub(super) fn text(v: &V) -> &str {
     s
 }
 pub(super) fn string(s: String) -> V {
-    V::Lit(L::String(s))
+    V::Lit(L::String(s.into()))
 }
 pub(super) fn int(n: i64) -> V {
     V::Lit(L::Int(n))

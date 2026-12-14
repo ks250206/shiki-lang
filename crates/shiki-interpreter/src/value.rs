@@ -270,7 +270,7 @@ impl Key {
             Value::Lit(Literal::Fixed(n)) => Self::Fixed(n.clone()),
             Value::Lit(Literal::Bool(b)) => Self::Bool(*b),
             Value::Lit(Literal::Char(c)) => Self::Char(*c),
-            Value::Lit(Literal::String(s)) => Self::String(s.clone()),
+            Value::Lit(Literal::String(s)) => Self::String(String::clone(s)),
             _ => Self::Data(Box::new(crate::hooks::Data(value.clone()))),
         }
     }
@@ -280,7 +280,7 @@ impl Key {
             Value::Lit(Literal::Fixed(n)) => Self::Fixed(n),
             Value::Lit(Literal::Bool(b)) => Self::Bool(b),
             Value::Lit(Literal::Char(c)) => Self::Char(c),
-            Value::Lit(Literal::String(s)) => Self::String(s),
+            Value::Lit(Literal::String(s)) => Self::String(s.into_string()),
             value => Self::Data(Box::new(crate::hooks::Data(value))),
         }
     }
@@ -290,7 +290,7 @@ impl Key {
             Self::Fixed(n) => Literal::Fixed(n.clone()),
             Self::Bool(b) => Literal::Bool(*b),
             Self::Char(c) => Literal::Char(*c),
-            Self::String(s) => Literal::String(s.clone()),
+            Self::String(s) => Literal::String(s.clone().into()),
             Self::Data(d) => return d.0.clone(),
         })
     }
@@ -303,6 +303,10 @@ pub enum Source {
     Zip(Arc<Pipeline>, Arc<Pipeline>),
     Chain(Arc<Pipeline>, Arc<Pipeline>),
     FlatMap(Arc<Pipeline>, Value),
+    /// Each item of an iterator of arrays or iterators (ADR 0115).
+    Flatten(Arc<Pipeline>),
+    /// The items of a finite recipe, repeated without end (ADR 0115).
+    Cycle(Arc<Pipeline>),
     Reverse(Arc<Pipeline>),
     Array(crate::array::Buffer),
     Chars(Arc<str>),
@@ -327,12 +331,56 @@ pub enum Source {
     EnumMapEntries(Arc<EnumMap>),
     Range(std::ops::Range<i64>),
     Inclusive(std::ops::RangeInclusive<i64>),
+    /// `count` integers from `start`, `step` apart: a range after `skip`
+    /// and `step_by`, which jump instead of visiting skipped integers.
+    Stepped {
+        start: i64,
+        step: u64,
+        count: u64,
+    },
     // A value implementing the standard Iterator trait (ADR 0104). Each
     // traversal starts from this state and calls its `next` hook.
     Unfold(Value),
 }
 
 impl Source {
+    /// An integer range as `(first, step, count)`. The count is wide because
+    /// `Int.MIN..=Int.MAX` holds 2^64 integers, one more than `u64` counts.
+    fn progression(&self) -> Option<(i64, u64, u128)> {
+        let count = |a: i64, b: i128| (b - i128::from(a)).max(0) as u128;
+        match self {
+            Self::Range(r) => Some((r.start, 1, count(r.start, r.end.into()))),
+            Self::Inclusive(r) => {
+                Some((*r.start(), 1, count(*r.start(), i128::from(*r.end()) + 1)))
+            }
+            Self::Stepped { start, step, count } => Some((*start, *step, u128::from(*count))),
+            _ => None,
+        }
+    }
+
+    /// `skip(n)` or `step_by(n)` of an integer range with no other stage,
+    /// computed in O(1) (`(0..=Int.MAX).step_by(Int.MAX)` has two items).
+    /// A result that still holds 2^64 integers (`skip(0)` or `step_by(1)` of
+    /// `Int.MIN..=Int.MAX`) is that whole range, which `Stepped` cannot count.
+    pub(crate) fn jump(&self, op: &str, n: u64) -> Option<Self> {
+        let (start, step, count) = self.progression()?;
+        let (start, step, count) = match op {
+            "skip" => {
+                let skipped = u128::from(n).min(count);
+                let start = i128::from(start) + skipped as i128 * i128::from(step);
+                // An empty remainder keeps the last start, which is in range.
+                let start = i64::try_from(start).unwrap_or(start.signum() as i64 * i64::MAX);
+                (start, step, count - skipped)
+            }
+            "step_by" => (start, step.saturating_mul(n), count.div_ceil(u128::from(n))),
+            _ => return None,
+        };
+        Some(match u64::try_from(count) {
+            Ok(count) => Self::Stepped { start, step, count },
+            Err(_) => Self::Inclusive(i64::MIN..=i64::MAX),
+        })
+    }
+
     pub fn pipeline(self) -> Arc<Pipeline> {
         Arc::new(Pipeline {
             source: self,
@@ -350,12 +398,17 @@ pub struct Pipeline {
 #[derive(Clone)]
 pub enum Stage {
     Enumerate(i64),
+    /// The running accumulator and the step function (ADR 0115).
+    Scan(Value, Value),
     Map(Value),
     Filter(Value),
     FilterMap(Value),
     SkipWhile(Option<Value>),
     TakeWhile(Value),
-    StepBy { step: u64, remaining: u64 },
+    StepBy {
+        step: u64,
+        remaining: u64,
+    },
     Skip(u64),
     Take(u64),
 }
@@ -418,6 +471,45 @@ fn negate_exact(s: &str) -> String {
     if zero { s.to_owned() } else { format!("-{s}") }
 }
 
+/// Write `text` as a Shiki literal between `quote`s (ADR 0121): a backslash,
+/// the quote itself, `\n`, `\r`, `\t`, NUL and the other control
+/// characters (Unicode Cc) are escaped; every other character is kept.
+pub fn write_quoted(f: &mut impl fmt::Write, text: &str, quote: char) -> fmt::Result {
+    f.write_char(quote)?;
+    for c in text.chars() {
+        match c {
+            '\\' => f.write_str("\\\\")?,
+            '\n' => f.write_str("\\n")?,
+            '\r' => f.write_str("\\r")?,
+            '\t' => f.write_str("\\t")?,
+            '\0' => f.write_str("\\0")?,
+            c if c == quote => {
+                f.write_char('\\')?;
+                f.write_char(c)?;
+            }
+            c if c.is_control() => write!(f, "\\u{{{:x}}}", c as u32)?,
+            c => f.write_char(c)?,
+        }
+    }
+    f.write_char(quote)
+}
+
+/// A value inside an array, collection, tuple, struct or enum payload:
+/// strings and chars print as quoted literals, so `["a,b", "c"]` and
+/// `Some("")` stay unambiguous (ADR 0121). Every other value prints as at
+/// the top level.
+pub struct Nested<'a>(pub &'a Value);
+
+impl fmt::Display for Nested<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Value::Lit(Literal::String(s)) => write_quoted(f, s, '"'),
+            Value::Lit(Literal::Char(c)) => write_quoted(f, c.encode_utf8(&mut [0; 4]), '\''),
+            v => v.fmt(f),
+        }
+    }
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use Literal::*;
@@ -433,10 +525,20 @@ impl fmt::Display for Value {
                 shiki_syntax::Numeric::Quantity(unit) => {
                     let x = d.values[0];
                     if x != 0.0 && x.is_finite() && !(1e-6..1e9).contains(&x.abs()) {
-                        write!(f, "{x:e} {unit}")
+                        write!(f, "{x:e}")?;
                     } else {
-                        write!(f, "{x} {unit}")
+                        write!(f, "{x}")?;
                     }
+                    // A ratio of like quantities is a plain number.
+                    if unit.exponents == [0; 7] {
+                        Ok(())
+                    } else {
+                        write!(f, " {unit}")
+                    }
+                }
+                shiki_syntax::Numeric::Tensor(dt, _) if *dt != shiki_syntax::Dtype::F64 => {
+                    let values: Vec<f64> = d.values.iter().map(|x| dt.shortest(*x)).collect();
+                    write!(f, "{} {values:?}", d.spec)
                 }
                 ty => write!(f, "{ty} {:?}", d.values),
             },
@@ -445,7 +547,8 @@ impl fmt::Display for Value {
                 Unit => f.write_str("()"),
                 Int(i) => i.fmt(f),
                 Fixed(n) => n.fmt(f),
-                Narrow(_, n) | Float(n) => n.fmt(f),
+                Narrow(dt, n) => dt.shortest(*n).fmt(f),
+                Float(n) => n.fmt(f),
                 Bool(b) => b.fmt(f),
                 String(s) => s.fmt(f),
                 Char(c) => c.fmt(f),
@@ -481,7 +584,7 @@ impl fmt::Display for Value {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "{}: {v}", k.value())?;
+                    write!(f, "{}: {}", Nested(&k.value()), Nested(v))?;
                 }
                 f.write_str("}")
             }
@@ -491,7 +594,7 @@ impl fmt::Display for Value {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
-                    k.value().fmt(f)?;
+                    Nested(&k.value()).fmt(f)?;
                 }
                 f.write_str("}")
             }
@@ -511,7 +614,7 @@ impl fmt::Display for Value {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "{}: {v}", tag.rsplit("::").next().unwrap())?;
+                    write!(f, "{}: {}", tag.rsplit("::").next().unwrap(), Nested(v))?;
                 }
                 f.write_str("}")
             }
@@ -528,7 +631,8 @@ impl fmt::Display for Value {
                                 crate::array::Kind::Float => f64::from_bits(w).fmt(f)?,
                                 crate::array::Kind::Bool => (w != 0).fmt(f)?,
                                 crate::array::Kind::Char => {
-                                    char::from_u32(w as u32).unwrap().fmt(f)?;
+                                    let c = char::from_u32(w as u32).unwrap();
+                                    Nested(&Self::Lit(Char(c))).fmt(f)?;
                                 }
                             }
                         }
@@ -538,11 +642,16 @@ impl fmt::Display for Value {
                             if i > 0 {
                                 f.write_str(", ")?;
                             }
-                            v.fmt(f)?;
+                            Nested(v).fmt(f)?;
                         }
                     }
                 }
                 f.write_str("]")
+            }
+            // A struct-like variant shows its hidden payload struct
+            // `E@V` as `V { .. }` (ADR 0120).
+            Self::Variant(_, args, _) if matches!(&args[..], [Self::Record(name, _, _)] if name.rsplit("::").next().unwrap().contains('@')) => {
+                args[0].fmt(f)
             }
             Self::Variant(tag, args, _) => {
                 if tag != shiki_syntax::TUPLE {
@@ -554,7 +663,7 @@ impl fmt::Display for Value {
                         if i != 0 {
                             f.write_str(", ")?;
                         }
-                        v.fmt(f)?;
+                        Nested(v).fmt(f)?;
                     }
                     f.write_str(")")?;
                 }
@@ -565,12 +674,13 @@ impl fmt::Display for Value {
                 f.write_str(exact_text(fields))
             }
             Self::Record(name, fields, _) => {
-                write!(f, "{} {{ ", name.rsplit("::").next().unwrap())?;
+                let name = name.rsplit("::").next().unwrap();
+                write!(f, "{} {{ ", name.rsplit('@').next().unwrap())?;
                 for (i, (key, value)) in fields.iter().enumerate() {
                     if i != 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "{key}: {value}")?;
+                    write!(f, "{key}: {}", Nested(value))?;
                 }
                 f.write_str(" }")
             }
@@ -582,6 +692,13 @@ fn overflow(span: Span) -> Diagnostic {
     Diagnostic::new("SHK-R001", span, "integer overflow")
 }
 
+/// Nesting depth of a compound value before `SHK-R005` (ADR 0117). Native
+/// programs run on a thread whose stack holds this depth; the browser
+/// build keeps the smaller limit its fixed WebAssembly stack allows.
+#[cfg(not(target_family = "wasm"))]
+pub const VALUE_DEPTH_LIMIT: usize = 100_000;
+#[cfg(target_family = "wasm")]
+pub const VALUE_DEPTH_LIMIT: usize = 512;
 impl Value {
     #[inline]
     pub fn shallow_depth(&self) -> usize {
@@ -606,7 +723,7 @@ impl Value {
     // equality, formatting and drop independently of the function call stack.
     pub fn depth<'a>(children: impl Iterator<Item = &'a Value>, span: Span) -> Fallible<usize> {
         let depth = 1 + children.map(Self::shallow_depth).max().unwrap_or(0);
-        if depth > 512 {
+        if depth > VALUE_DEPTH_LIMIT {
             return Err(Diagnostic::new(
                 "SHK-R005",
                 span,
@@ -934,7 +1051,7 @@ impl Value {
     pub fn assign_place(&mut self, path: &[Step<'_>], item: Value, span: Span) -> Fallible<()> {
         // The item gains one level per projection. Below this bound no
         // container on the path can exceed the limit.
-        if item.shallow_depth() + path.len() > 512 {
+        if item.shallow_depth() + path.len() > VALUE_DEPTH_LIMIT {
             return Err(Diagnostic::new(
                 "SHK-R005",
                 span,
@@ -975,9 +1092,11 @@ impl Value {
                 let before = xs[j].shallow_depth();
                 xs[j].write_place(rest, item, span)?;
                 let after = xs[j].shallow_depth();
+                // Rescan the siblings only when the deepest element got
+                // shallower; an update at the same depth is O(1).
                 if after >= *depth {
                     *depth = after + 1;
-                } else if before + 1 == *depth {
+                } else if after < before && before + 1 == *depth {
                     *depth = Self::depth(xs.iter(), span)?;
                 }
             }
@@ -992,7 +1111,7 @@ impl Value {
                 let after = m.values[idx].shallow_depth();
                 if after >= *depth {
                     *depth = after + 1;
-                } else if before + 1 == *depth {
+                } else if after < before && before + 1 == *depth {
                     *depth = Self::depth(m.values.iter(), span)?;
                 }
             }
@@ -1030,7 +1149,7 @@ impl Value {
                 let after = xs[j].shallow_depth();
                 if after >= *depth {
                     *depth = Self::depth(std::iter::once(&xs[j]), span)?;
-                } else if before + 1 == *depth {
+                } else if after < before && before + 1 == *depth {
                     *depth = Self::depth(xs.iter(), span)?;
                 }
             }
@@ -1233,7 +1352,7 @@ impl Value {
                         "exact number exceeds 4096 bytes",
                     ));
                 }
-                fields.insert("canonical".into(), Self::Lit(String(text)));
+                fields.insert("canonical".into(), Self::Lit(String(text.into())));
                 return Ok(Self::Record(name, fields.into(), depth));
             }
             ("-", Self::Lit(Float(n))) => Float(-n),
@@ -1291,27 +1410,17 @@ impl Value {
         if let (Self::Data(d), Lit(Float(x))) | (Lit(Float(x)), Self::Data(d)) = (&self, &other) {
             return Ok(d.scale(op, *x));
         }
-        if let (Self::Data(a), Self::Data(b)) = (&self, &other) {
-            return a.binary(op, b, span);
-        }
         if matches!(op, "<" | "<=" | ">" | ">=") {
-            let order = match (self, other) {
-                (Lit(Int(a)), Lit(Int(b))) => a.partial_cmp(&b),
-                (Lit(Fixed(a)), Lit(Fixed(b))) => a.partial_cmp(&b),
-                (Lit(Narrow(_, a)), Lit(Narrow(_, b))) => a.partial_cmp(&b),
-                (a, b) if a.float().is_some() => {
-                    a.float().unwrap().partial_cmp(&b.float().unwrap())
-                }
-                (Lit(Char(a)), Lit(Char(b))) => a.partial_cmp(&b),
-                (Lit(String(a)), Lit(String(b))) => a.partial_cmp(&b),
-                _ => unreachable!("checked comparison"),
-            };
+            let order = partial_order(&self, &other);
             return Ok(Lit(Bool(order.is_some_and(|o| match op {
                 "<" => o.is_lt(),
                 "<=" => o.is_le(),
                 ">" => o.is_gt(),
                 _ => o.is_ge(),
             }))));
+        }
+        if let (Self::Data(a), Self::Data(b)) = (&self, &other) {
+            return a.binary(op, b, span);
         }
         Ok(Lit(match (self, other) {
             (Lit(Fixed(a)), Lit(Fixed(b))) => {
@@ -1367,6 +1476,33 @@ impl Value {
             (a, b) if a.float().is_some() => return Ok(crate::autodiff::binary(op, &a, &b)),
             _ => unreachable!("checked binary operator"),
         }))
+    }
+}
+
+/// The order of `<`, `<=`, `>` and `>=`. Tuples compare field by field from
+/// the left and quantities of one unit by value (ADR 0115); a NaN anywhere
+/// on the deciding path leaves the pair unordered, as in Rust.
+fn partial_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    use Literal::*;
+    use Value::Lit;
+    match (a, b) {
+        (Lit(Int(a)), Lit(Int(b))) => a.partial_cmp(b),
+        (Lit(Fixed(a)), Lit(Fixed(b))) => a.partial_cmp(b),
+        (Lit(Narrow(_, a)), Lit(Narrow(_, b))) => a.partial_cmp(b),
+        (a, b) if a.float().is_some() => a.float().unwrap().partial_cmp(&b.float().unwrap()),
+        (Lit(Char(a)), Lit(Char(b))) => a.partial_cmp(b),
+        (Lit(String(a)), Lit(String(b))) => a.partial_cmp(b),
+        (Value::Data(a), Value::Data(b)) => a.values[0].partial_cmp(&b.values[0]),
+        (Value::Variant(tag, xs, _), Value::Variant(_, ys, _)) if tag == shiki_syntax::TUPLE => {
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                match partial_order(x, y)? {
+                    std::cmp::Ordering::Equal => {}
+                    order => return Some(order),
+                }
+            }
+            Some(xs.len().cmp(&ys.len()))
+        }
+        _ => unreachable!("checked comparison"),
     }
 }
 
@@ -1426,6 +1562,27 @@ pub fn assertion_failed(op: &str, left: &dyn fmt::Display, right: &dyn fmt::Disp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_string_counts_do_not_grow_values() {
+        // A `Text` adds two words to a `String`, within the largest variant.
+        assert!(std::mem::size_of::<Literal>() <= 40);
+        assert!(std::mem::size_of::<Value>() <= 48);
+    }
+
+    #[test]
+    fn appending_in_place_clears_the_cached_counts() {
+        let mut s = Value::Lit(Literal::String("ab".into()));
+        let Value::Lit(Literal::String(t)) = &s else {
+            unreachable!()
+        };
+        assert_eq!((t.char_len(), t.char_at(1)), (2, Some('b')));
+        s.string_append_in_place(Value::Lit(Literal::String("式".into())));
+        let Value::Lit(Literal::String(t)) = &s else {
+            unreachable!()
+        };
+        assert_eq!((t.char_len(), t.char_at(2)), (3, Some('式')));
+    }
 
     fn int(n: i64) -> Value {
         Value::Lit(Literal::Int(n))

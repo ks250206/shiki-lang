@@ -40,7 +40,7 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-Ok(A 1.25 V)
+Ok("A 1.25 V")
 ```
 
 ## 変換を関数で指定する

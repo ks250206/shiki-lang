@@ -27,7 +27,7 @@ async fn main() effects { Async, Clock, Console } {
 4
 5
 [16, 25]
-Err(timeout)
+Err("timeout")
 ```
 
 リポジトリのルートから、[実行先](../build/) を切り替えて確かめられます。
@@ -58,7 +58,7 @@ async fn main() effects { Async, Console, Database } {
 
 ```text title="実行結果"
 [16, 25]
-Err(permission denied: Sql.query_int)
+Err("permission denied: Sql.query_int")
 ```
 
 `Task.join` は戻り値が同じ型のタスクを2〜32個受け取ります。引数は左から順に一度だけ評価し、子タスクの出力と結果を引数順にまとめます。アサーション違反などで1つが異常終了すると、ほかのタスクにも中止を伝え、すべてのタスクの終了を待ちます。`Err` は通常の戻り値なので、ほかのタスクは処理を続けます。
@@ -90,7 +90,7 @@ async fn main() effects { Async, Clock, Console } {
 ```
 
 ```text title="実行結果"
-Err(timeout)
+Err("timeout")
 ```
 
 時間はミリ秒で指定します。期限に達するとタスクに中止を伝え、後始末を待ちます。終了までの時間は指定値を超えることがあります。成功時の戻り値は `Ok(タスクの戻り値)` です。
@@ -107,7 +107,7 @@ async fn main() effects { Async, Clock, Console } {
 ```
 
 ```text title="実行結果"
-Err(timeout)
+Err("timeout")
 ```
 
 成功時は `Ok` の中に結果の配列が入ります。子タスクの関数内からさらに `Task.join` を呼ぶときは、経路に沿ったタスク数の積が32以下になるようにします。
@@ -144,8 +144,8 @@ async fn main() effects { Async, Database, Network, Console } {
 ```
 
 ```text title="実行結果"
-Err(permission denied: Sql.query)
-Err(permission denied: Rpc.call)
+Err("permission denied: Sql.query")
+Err("permission denied: Rpc.call")
 ```
 
 - `Sql.query` は列名とフィールド名を照合し、0行以上の配列を返します。前の `local.json` を使うと1行目に `Ok([Reading { label: A, voltage: 2.5 }])` と表示されます。列の順序は自由です。重複・過不足・型違いが1つでもあると、結果全体が `Err` になります。型名・列名・値を合わせた結果の上限は64 KiBです。

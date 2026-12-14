@@ -108,6 +108,29 @@ macro_rules! fixed_widths {
             pub fn checked_neg(self) -> Option<Self> {
                 match self { $(Self::$tag(x) => x.checked_neg().map(Self::$tag)),+ }
             }
+            /// `wrapping_neg`, `abs`, `signum` and `checked_abs` at this
+            /// width (ADR 0115). `None` reports an overflow.
+            pub fn unary(self, op: &str) -> Option<Self> {
+                match self {
+                    $(Self::$tag(x) => match op {
+                        "wrapping_neg" => Some(x.wrapping_neg()),
+                        "abs" | "checked_abs" => Magnitude::checked_magnitude(x),
+                        "signum" => Some(Magnitude::sign(x)),
+                        _ => None,
+                    }.map(Self::$tag),)+
+                }
+            }
+            pub fn checked_pow(self, n: u32) -> Option<Self> {
+                match self { $(Self::$tag(x) => x.checked_pow(n).map(Self::$tag)),+ }
+            }
+            /// Digits in `radix` (2..=36), lowercase, with a leading `-`
+            /// for a negative value.
+            pub fn to_string_radix(self, radix: u32) -> String {
+                match self { $(Self::$tag(x) => {
+                    let (negative, magnitude) = Magnitude::split(x);
+                    radix_digits(negative, magnitude, radix)
+                }),+ }
+            }
             /// See [`bit_method`]. `None` reports a bit index outside the width.
             pub fn bit_method(self, op: &str, n: i64, flag: bool) -> Option<BitOutcome<Self>> {
                 match self {
@@ -127,7 +150,13 @@ macro_rules! fixed_widths {
                         "/" | "checked_div" => x.checked_div(y),
                         "%" | "checked_rem" => x.checked_rem(y),
                         "wrapping_add" => Some(x.wrapping_add(y)),
+                        "wrapping_sub" => Some(x.wrapping_sub(y)),
+                        "wrapping_mul" => Some(x.wrapping_mul(y)),
                         "saturating_add" => Some(x.saturating_add(y)),
+                        "saturating_sub" => Some(x.saturating_sub(y)),
+                        "saturating_mul" => Some(x.saturating_mul(y)),
+                        "rem_euclid" => x.checked_rem_euclid(y),
+                        "div_euclid" => x.checked_div_euclid(y),
                         "&" => Some(x & y),
                         "|" => Some(x | y),
                         "^" => Some(x ^ y),
@@ -152,6 +181,46 @@ macro_rules! fixed_widths {
             }
         }
     };
+}
+
+/// Sign-aware helpers for every integer width (ADR 0115).
+pub trait Magnitude: Sized {
+    fn checked_magnitude(self) -> Option<Self>;
+    fn sign(self) -> Self;
+    fn split(self) -> (bool, u128);
+}
+
+macro_rules! magnitude {
+    (signed: $($s:ty),+; unsigned: $($u:ty),+) => {
+        $(impl Magnitude for $s {
+            fn checked_magnitude(self) -> Option<Self> { self.checked_abs() }
+            fn sign(self) -> Self { self.signum() }
+            fn split(self) -> (bool, u128) { (self < 0, i128::from(self).unsigned_abs()) }
+        })+
+        $(impl Magnitude for $u {
+            fn checked_magnitude(self) -> Option<Self> { Some(self) }
+            fn sign(self) -> Self { self.min(1) }
+            fn split(self) -> (bool, u128) { (false, u128::from(self)) }
+        })+
+    };
+}
+magnitude!(signed: i8, i16, i32, i64, i128; unsigned: u8, u16, u32, u64, u128);
+
+/// The digits of a magnitude in `radix` (2..=36), lowercase.
+pub fn radix_digits(negative: bool, mut magnitude: u128, radix: u32) -> String {
+    let mut digits = vec![];
+    loop {
+        let d = (magnitude % u128::from(radix)) as u32;
+        digits.push(char::from_digit(d, radix).unwrap());
+        magnitude /= u128::from(radix);
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if negative {
+        digits.push('-');
+    }
+    digits.iter().rev().collect()
 }
 
 fixed_widths!(I8: i8, I16: i16, I32: i32, I128: i128,
@@ -284,8 +353,285 @@ pub enum Literal {
     Narrow(Dtype, f64),
     Float(f64),
     Bool(bool),
-    String(String),
+    String(Text),
     Char(char),
+}
+
+/// The text of a `String` value. It caches its length in Unicode scalar
+/// values, so `len()` is O(1) after the first call and `get(i)` is O(1) for
+/// ASCII text, and the last char position it located, so a scan with
+/// `get(i)` over a non-ASCII string costs amortized O(1) per step. The
+/// caches never change the value: equality, ordering and hashing compare
+/// the text only. Any mutable access clears them.
+pub struct Text {
+    text: String,
+    /// Scalar count + 1, or 0 when not yet counted.
+    chars: std::sync::atomic::AtomicUsize,
+    /// The last located position as `char index << 32 | byte offset`;
+    /// both fit in 32 bits, else the text is too long to use it.
+    cursor: std::sync::atomic::AtomicU64,
+}
+
+impl Text {
+    pub const fn new() -> Self {
+        Self {
+            text: String::new(),
+            chars: std::sync::atomic::AtomicUsize::new(1),
+            cursor: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    pub fn into_string(self) -> String {
+        self.text
+    }
+
+    /// The number of Unicode scalar values, counted once.
+    pub fn char_len(&self) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        match self.chars.load(Relaxed) {
+            0 => {
+                let bytes = self.text.as_bytes();
+                let n = if bytes.is_ascii() {
+                    bytes.len()
+                } else {
+                    bytes.iter().filter(|&&b| (b & 0xC0) != 0x80).count()
+                };
+                self.chars.store(n + 1, Relaxed);
+                n
+            }
+            n => n - 1,
+        }
+    }
+
+    /// Whether every character is ASCII, so char and byte offsets agree.
+    pub fn is_ascii_text(&self) -> bool {
+        self.char_len() == self.text.len()
+    }
+
+    /// The char at scalar index `i`.
+    pub fn char_at(&self, i: usize) -> Option<char> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = self.char_len();
+        if i >= n {
+            return None;
+        }
+        let bytes = self.text.as_bytes();
+        if n == bytes.len() {
+            return Some(bytes[i] as char);
+        }
+        // Walk from the nearest of the start, the cached position and the
+        // end, then remember where the char was found.
+        let packed = self.cursor.load(Relaxed);
+        let (mut at, mut byte) = ((packed >> 32) as usize, (packed & 0xFFFF_FFFF) as usize);
+        if at >= n || !self.text.is_char_boundary(byte) {
+            (at, byte) = (0, 0);
+        }
+        if i < at && at - i > i {
+            (at, byte) = (0, 0);
+        }
+        if i > at && i - at > n - i {
+            (at, byte) = (n, bytes.len());
+        }
+        while at < i {
+            byte += utf8_width(bytes[byte]);
+            at += 1;
+        }
+        while at > i {
+            byte -= 1;
+            while (bytes[byte] & 0xC0) == 0x80 {
+                byte -= 1;
+            }
+            at -= 1;
+        }
+        if let (Ok(a), Ok(b)) = (u32::try_from(at), u32::try_from(byte)) {
+            self.cursor
+                .store((u64::from(a) << 32) | u64::from(b), Relaxed);
+        }
+        self.text[byte..].chars().next()
+    }
+}
+
+fn utf8_width(lead: u8) -> usize {
+    match lead {
+        0..0x80 => 1,
+        0xC0..0xE0 => 2,
+        0xE0..0xF0 => 3,
+        _ => 4,
+    }
+}
+
+impl Default for Text {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for Text {
+    fn clone(&self) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        Self {
+            text: self.text.clone(),
+            chars: std::sync::atomic::AtomicUsize::new(self.chars.load(Relaxed)),
+            cursor: std::sync::atomic::AtomicU64::new(self.cursor.load(Relaxed)),
+        }
+    }
+}
+
+impl From<String> for Text {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            chars: std::sync::atomic::AtomicUsize::new(0),
+            cursor: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+impl From<&str> for Text {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_owned())
+    }
+}
+
+impl From<&String> for Text {
+    fn from(text: &String) -> Self {
+        Self::from(text.clone())
+    }
+}
+
+impl From<char> for Text {
+    fn from(c: char) -> Self {
+        Self::from(c.to_string())
+    }
+}
+
+impl From<Text> for String {
+    fn from(text: Text) -> Self {
+        text.text
+    }
+}
+
+impl std::ops::Deref for Text {
+    type Target = String;
+    fn deref(&self) -> &String {
+        &self.text
+    }
+}
+
+impl std::ops::DerefMut for Text {
+    fn deref_mut(&mut self) -> &mut String {
+        *self.chars.get_mut() = 0;
+        *self.cursor.get_mut() = 0;
+        &mut self.text
+    }
+}
+
+impl AsRef<str> for Text {
+    fn as_ref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl std::borrow::Borrow<str> for Text {
+    fn borrow(&self) -> &str {
+        &self.text
+    }
+}
+
+impl PartialEq for Text {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for Text {}
+
+impl PartialEq<str> for Text {
+    fn eq(&self, other: &str) -> bool {
+        self.text == other
+    }
+}
+
+impl PartialEq<&str> for Text {
+    fn eq(&self, other: &&str) -> bool {
+        self.text == *other
+    }
+}
+
+impl PartialEq<String> for Text {
+    fn eq(&self, other: &String) -> bool {
+        &self.text == other
+    }
+}
+
+impl PartialEq<Text> for str {
+    fn eq(&self, other: &Text) -> bool {
+        self == other.text
+    }
+}
+
+impl PartialEq<Text> for &str {
+    fn eq(&self, other: &Text) -> bool {
+        *self == other.text
+    }
+}
+
+impl PartialEq<Text> for String {
+    fn eq(&self, other: &Text) -> bool {
+        *self == other.text
+    }
+}
+
+impl FromIterator<char> for Text {
+    fn from_iter<I: IntoIterator<Item = char>>(iter: I) -> Self {
+        Self::from(String::from_iter(iter))
+    }
+}
+
+impl<'a> FromIterator<&'a str> for Text {
+    fn from_iter<I: IntoIterator<Item = &'a str>>(iter: I) -> Self {
+        Self::from(String::from_iter(iter))
+    }
+}
+
+impl FromIterator<String> for Text {
+    fn from_iter<I: IntoIterator<Item = String>>(iter: I) -> Self {
+        Self::from(String::from_iter(iter))
+    }
+}
+
+impl PartialOrd for Text {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Text {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.text.cmp(&other.text)
+    }
+}
+
+impl std::hash::Hash for Text {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text.hash(state)
+    }
+}
+
+impl std::fmt::Debug for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.text, f)
+    }
+}
+
+impl std::fmt::Display for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.text, f)
+    }
 }
 
 /// Canonical SI dimensions. A temperature reading is an affine point, while
@@ -877,6 +1223,26 @@ impl Dtype {
         }
     }
 
+    /// The shortest decimal that rounds back to `x` at this width, as a
+    /// binary64 whose own shortest form (F64 display) is that decimal:
+    /// `0.1f32` shows as `0.1`, not `0.10000000149011612`.
+    pub fn shortest(self, x: f64) -> f64 {
+        if self == Self::F64 || !x.is_finite() || x == 0.0 {
+            return x;
+        }
+        if self == Self::F32 {
+            return format!("{}", x as f32).parse().unwrap_or(x);
+        }
+        // `{:.ne}` has n + 1 significant digits.
+        for n in 0..17 {
+            let y: f64 = format!("{x:.n$e}").parse().unwrap_or(x);
+            if self.round(y) == x {
+                return y;
+            }
+        }
+        x
+    }
+
     // Round binary64 directly to the target grid, without a binary32
     // intermediate that could turn a near-tie into an exact midpoint.
     pub fn round(self, x: f64) -> f64 {
@@ -1093,5 +1459,26 @@ impl Rounding {
             Self::Rtz => r.abs() > n.abs(),
         };
         if adjust { other } else { nearest }
+    }
+}
+
+/// `F64.MAX`, `F32.EPSILON` and the other named limits of a float type
+/// (ADR 0115). An `F32` limit is the nearest F32 value.
+pub fn float_limit(name: &str) -> Option<Literal> {
+    let (ty, limit) = name.split_once('.')?;
+    let (f64_value, f32_value) = match limit {
+        "MAX" => (f64::MAX, f32::MAX),
+        "MIN" => (f64::MIN, f32::MIN),
+        "MIN_POSITIVE" => (f64::MIN_POSITIVE, f32::MIN_POSITIVE),
+        "EPSILON" => (f64::EPSILON, f32::EPSILON),
+        "INFINITY" => (f64::INFINITY, f32::INFINITY),
+        "NEG_INFINITY" => (f64::NEG_INFINITY, f32::NEG_INFINITY),
+        "NAN" => (f64::NAN, f32::NAN),
+        _ => return None,
+    };
+    match ty {
+        "F64" => Some(Literal::Float(f64_value)),
+        "F32" => Some(Literal::Narrow(Dtype::F32, f64::from(f32_value))),
+        _ => None,
     }
 }

@@ -73,10 +73,10 @@ fn examples() {
         ("modules/main", "25\n"),
         (
             "constants/main",
-            "3\n[empty, batch full, batch full, partial]\n",
+            "3\n[\"empty\", \"batch full\", \"batch full\", \"partial\"]\n",
         ),
         ("traits", "42\n"),
-        ("dyn_shapes", "(円, 3)\n(長方形, 6)\n9\n"),
+        ("dyn_shapes", "(\"円\", 3)\n(\"長方形\", 6)\n9\n"),
         ("collections", "Some(2)\n2\n15\n"),
         ("map", "[2, 4, 6]\n[false, true, true]\n45\n"),
         ("tree", "8\n"),
@@ -143,6 +143,53 @@ fn synchronous_main_result_sets_the_exit_status() {
     let out = shiki(&["run", ok.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(out.stderr.is_empty(), "{out:?}");
+}
+
+#[test]
+fn every_err_or_none_from_main_fails_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.shiki");
+    for (source, code, message) in [
+        (
+            "fn main() -> Result[Unit, Int] { Err(3) }",
+            1,
+            "error[SHK-R011]: 3",
+        ),
+        (
+            "fn main() -> Result[Int, String] { Err(\"bad\") }",
+            1,
+            "error[SHK-R011]: bad",
+        ),
+        (
+            "enum E { Bad(Int), Worse }\nfn main() -> Result[Unit, E] { Err(Bad(4)) }",
+            1,
+            "error[SHK-R011]: Bad(4)",
+        ),
+        (
+            "fn main() -> Option[Int] { None }",
+            1,
+            "error[SHK-R011]: main returned None",
+        ),
+        ("fn main() -> Option[Int] { Some(1) }", 0, ""),
+        ("fn main() -> Result[Int, Int] { Ok(1) }", 0, ""),
+        (
+            "fn main() -> Int { 3 }",
+            1,
+            "error[SHK-T002]: main must return Unit, Result[T, E] or Option[T], not Int",
+        ),
+    ] {
+        fs::write(&path, source).unwrap();
+        let out = shiki(&["run", path.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(code), "{source}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(message), "{source}: {stderr}");
+        if code == 0 {
+            assert!(stderr.is_empty(), "{source}: {stderr}");
+        }
+    }
+    fs::write(&path, "fn main() -> Int { 3 }").unwrap();
+    let out = shiki(&["check", path.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
 }
 
 #[test]
@@ -237,13 +284,108 @@ fn policy_errors_list_valid_values() {
     };
     assert!(
         run(r#"{"files":{"root":".","allow":["write"]}}"#).ends_with(
-            "error[SHK-I005]: unknown file permission 'write'; expected one of 'read', 'create' or 'modify'\n"
+            "error[SHK-I005]: invalid policy: unknown file permission 'write'; expected one of 'read', 'create' or 'modify'\n"
         )
     );
     assert!(
         run(r#"{"redd_root":"."}"#).ends_with("; did you mean 'read_root'?\n"),
         "unknown policy fields name the closest field"
     );
+    // The policy file, not the program, is the subject of the diagnostic.
+    let path = policy.to_str().unwrap();
+    assert_eq!(
+        run(r#"{"files":{"root":"missing","allow":["read"]}}"#),
+        format!(
+            "{path}: error[SHK-I005]: invalid policy: cannot open file root: No such file or directory (os error 2)\n"
+        )
+    );
+    fs::remove_file(&policy).unwrap();
+    let out = shiki(&["run", "examples/factorial.shiki", "--policy", path]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!(
+            "{path}: error[SHK-I005]: cannot read policy: No such file or directory (os error 2)\n"
+        )
+    );
+}
+
+#[test]
+fn denied_permissions_and_unsupported_run_options_say_what_to_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("read.shiki");
+    fs::write(
+        &file,
+        "async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {\n  println((await Fs.read_text(\"x.txt\"))?)\n  Ok(())\n}\n",
+    )
+    .unwrap();
+    let out = shiki(&["run", file.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).ends_with(
+            "permission denied: Fs.read_text; pass --policy FILE with files.root and files.allow\n"
+        ),
+        "{out:?}"
+    );
+    fs::write(
+        &file,
+        "async fn main() -> Result[Unit, String] effects { Async, Console } {\n  println((await Cli.stdin())?)\n  Ok(())\n}\n",
+    )
+    .unwrap();
+    let file = file.to_str().unwrap();
+    let out = shiki(&["run", file]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .ends_with("permission denied: Cli.stdin; pass --stdin to shiki run\n"),
+        "{out:?}"
+    );
+    for (args, message) in [
+        (
+            vec!["run", file, "--target", "native", "--", "a", "b"],
+            "error: program arguments after -- are only supported by the interpreter and js targets\n",
+        ),
+        (
+            vec!["run", file, "--stdin", "--target", "native"],
+            "error: --stdin is only supported by shiki run on the interpreter target\n",
+        ),
+        (
+            vec!["run", file, "--stdin", "--target", "js"],
+            "error: --stdin is only supported by shiki run on the interpreter target\n",
+        ),
+    ] {
+        let out = shiki(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap(),
+            format!("{message}run `shiki --help` for usage\n"),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn usage_errors_are_short_and_bare_shiki_prints_the_usage() {
+    let out = shiki(&["test", "--bogus"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.starts_with("error: unexpected option '--bogus'"),
+        "{stderr}"
+    );
+    assert!(stderr.lines().count() <= 3, "{stderr}");
+    let out = shiki(&["run", "--seed", "1"]);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.starts_with("error: invalid arguments for shiki run\nusage:\n  shiki run"),
+        "{stderr}"
+    );
+    assert!(stderr.lines().count() < 10, "{stderr}");
+    let out = shiki(&[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8(out.stderr).unwrap().lines().count() > 40);
+    let out = shiki(&["--help"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8(out.stdout).unwrap().lines().count() > 40);
 }
 
 #[test]
@@ -381,12 +523,12 @@ fn host_directories_must_be_absolute_paths() {
     };
     assert_eq!(
         run("relative/home", "tmp"),
-        "Err(home directory is not an absolute path)\n\
-         Err(temporary directory is not an absolute path)\ntrue\n"
+        "Err(\"home directory is not an absolute path\")\n\
+         Err(\"temporary directory is not an absolute path\")\ntrue\n"
     );
     assert_eq!(
         run("/srv/home", ""),
-        "Ok(Some(/srv/home))\nErr(temporary directory is not an absolute path)\ntrue\n"
+        "Ok(Some(\"/srv/home\"))\nErr(\"temporary directory is not an absolute path\")\ntrue\n"
     );
 }
 
@@ -452,4 +594,158 @@ fn main() {}
         prove.status,
         String::from_utf8_lossy(&prove.stderr)
     );
+}
+
+#[test]
+fn a_closed_stdout_pipe_ends_every_command_quietly() {
+    use std::io::Read;
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let many = dir.path().join("many.shiki");
+    fs::write(
+        &many,
+        "fn main() effects { Console } { for i in 0..<100000 { println(i) } }\n",
+    )
+    .unwrap();
+    let many = many.to_str().unwrap();
+    for args in [
+        vec!["run", many],
+        vec!["debug", many],
+        vec!["debug", many, "--format", "json"],
+        vec!["doc", "examples/ndarray.shiki"],
+        vec!["doctor"],
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .args(&args)
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut byte = [0];
+        stdout.read_exact(&mut byte).unwrap();
+        drop(stdout);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
+        assert!(out.stderr.is_empty(), "{args:?}: {out:?}");
+    }
+}
+
+#[test]
+fn plain_directories_check_and_test_every_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let tests = dir.path().join("tests");
+    fs::create_dir_all(tests.join("account")).unwrap();
+    fs::write(
+        tests.join("basic.shiki"),
+        "@test fn one() { assert 1 == 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        tests.join("account/deposit.shiki"),
+        "fn main() effects { Console } { println(1) }\n@test fn adds() { assert 1 + 1 == 2 }\n@test fn fails() { assert 1 == 2 }\n",
+    )
+    .unwrap();
+    let path = tests.to_str().unwrap();
+    let out = shiki(&["test", path]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.ends_with("2 test(s) passed, 1 failed: account.deposit.fails\n"),
+        "{stderr}"
+    );
+    let out = shiki(&["test", "--filter", "account.deposit.adds", path]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).ends_with("1 test(s) passed; 2 skipped\n"));
+    let out = shiki(&["check", path]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    fs::write(tests.join("broken.shiki"), "fn f() -> Int { true }\n").unwrap();
+    let out = shiki(&["check", path]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("broken.shiki:1:"));
+    let out = shiki(&["run", path]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("{path}: error[SHK-I004]: directory has no shiki.toml; pass a file\n")
+    );
+}
+
+#[test]
+fn missing_solvers_and_tools_are_named_with_how_to_get_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("p.shiki");
+    fs::write(
+        &file,
+        "fn f(x: Int, y: Int) -> Int\n  requires x > 0 && y > x\n  ensures result > x\n{\n  y * 2 - x\n}\nfn main() {}\n",
+    )
+    .unwrap();
+    // An empty PATH hides every external tool.
+    let empty = dir.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .args(args)
+            .env("PATH", &empty)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["prove", file.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("z3 not found on PATH; install Z3 (e.g. apt install z3)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("os error"), "{stdout}");
+    let doctor = run(&["doctor", "--format", "json"]);
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let names: Vec<_> = report["environment"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            assert_eq!(t["status"], "missing", "{t}");
+            t["name"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(names, ["z3", "cvc5", "node", "rustc", "wasm32-wasip1"]);
+    assert!(!report["features"].as_array().unwrap().is_empty());
+    let text = String::from_utf8(run(&["doctor"]).stdout).unwrap();
+    assert!(
+        text.contains(
+            "environment:\n  z3: missing (shiki prove needs it; install Z3 (e.g. apt install z3))\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn build_errors_name_the_requested_output_not_a_staging_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("nodir");
+    for (target, name) in [("js", "x.js"), ("wasm", "x.wasm"), ("mir", "x.mir")] {
+        let output = missing.join(name);
+        let result = shiki(&[
+            "build",
+            "examples/hello.shiki",
+            "--target",
+            target,
+            "-o",
+            output.to_str().unwrap(),
+        ]);
+        assert!(!result.status.success(), "{target}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "cannot write {}: directory {} does not exist",
+                output.display(),
+                missing.display()
+            )),
+            "{target}: {stderr}"
+        );
+        assert!(!stderr.contains("nodir/.tmp"), "{stderr}");
+    }
+    assert!(!missing.exists());
 }

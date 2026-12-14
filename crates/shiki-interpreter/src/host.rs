@@ -237,7 +237,7 @@ fn tcp_stream_io(name: &str, args: &[Value]) -> bool {
     name.starts_with("Io.") && matches!(args.first(), Some(Value::Handle("TcpStream", _)))
 }
 fn string(s: String) -> Value {
-    Value::Lit(Literal::String(s))
+    Value::Lit(Literal::String(s.into()))
 }
 fn int(n: i64) -> Value {
     Value::Lit(Literal::Int(n))
@@ -336,7 +336,10 @@ impl Policy {
                 policy.modify_root.as_deref(),
             ),
         }
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| match e.to_string() {
+            e if e.contains("os error") => format!("cannot open file root: {e}"),
+            e => e,
+        })?;
         Ok(policy)
     }
 

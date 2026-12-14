@@ -1,0 +1,47 @@
+// Associated functions of inherent impls (ADR 0119).
+struct Counter { n: Int }
+
+impl Counter {
+  fn new() -> Counter { Counter { n: 0 } }
+  fn starting(n: Int) -> Self { Self.new().add(n) }
+  fn add(self: Self, k: Int) -> Counter { Counter { n: self.n + k } }
+}
+
+struct Pair[T] { a: T, b: T }
+
+impl[T] Pair[T] {
+  fn both(x: T) -> Pair[T] { Pair { a: x, b: x } }
+  fn swap(self: Self) -> Pair[T] { Pair { a: self.b, b: self.a } }
+}
+
+enum Shape { Circle(F64), Square(F64) }
+
+impl Shape {
+  fn unit() -> Shape { Shape.Square(1.5) }
+  fn area(self: Self) -> F64 {
+    match self {
+      Shape.Circle(r) => 3.0 * r * r,
+      Shape.Square(s) => s * s,
+    }
+  }
+}
+
+fn total(xs: Array[Int]) -> Int {
+  let mut c = Counter.new()
+  for x in xs {
+    c = c.add(x)
+  }
+  c.n
+}
+
+fn main() effects { Console } {
+  println(Counter.new().n)
+  println(Counter.starting(5).n)
+  println(total([1, 2, 3]))
+  let p = Pair.both("x")
+  println(p.swap().a)
+  println(Pair.both(3).b)
+  println(Shape.unit().area())
+  let make = Counter.starting
+  println(make(7).n)
+}

@@ -112,9 +112,8 @@ async fn main() effects {{ Async, Console, Database }} {{
     assert_eq!(
         run(&src, &policy),
         "Ok(())\n\
-         Ok([Note { at: Some(Timestamp { millis: 1704164645678 }), blob: [0, 255], body: first 東, done: true, id: 1, score: 1.5 }, \
-         Note { at: None, blob: [9], body: second, done: false, id: 2, score: 0.25 }])\n\
-         Ok(3)\nOk(3)\nOk(1)\nOk(0)\nErr(constraint: SQLite constraint failed)\n"
+         Ok([Note { at: Some(Timestamp { millis: 1704164645678 }), blob: [0, 255], body: \"first 東\", done: true, id: 1, score: 1.5 }, Note { at: None, blob: [9], body: \"second\", done: false, id: 2, score: 0.25 }])\n\
+         Ok(3)\nOk(3)\nOk(1)\nOk(0)\nErr(\"constraint: SQLite constraint failed\")\n"
     );
     assert_eq!(scores(dir.path()), [(1, 1.0), (2, 0.75)]);
     // Timestamps are stored as sortable ISO 8601 text in UTC.
@@ -161,15 +160,15 @@ async fn main() effects {{ Async, Console, Database }} {{
     );
     assert_eq!(
         run(&src, &policy),
-        "Ok(())\nErr(limit: more than 1 rows)\n\
-         Err(query: statement returns no rows; use Db.execute)\n\
-         Err(query: statement returns rows; use Db.query)\n\
-         Err(query: expected positional parameters matching the statement)\n\
-         Err(decode: column body: invalid SQL column type or value)\n\
-         Ok(1)\nErr(constraint: SQLite constraint failed)\n\
-         Err(transaction: aborted by an earlier error)\nErr(transaction: aborted by an earlier error)\n\
-         Err(transaction: aborted by an earlier error)\nOk(())\n\
-         denied: permission denied: Db.query\ntrue\nErr(permission denied: Db.execute)\n"
+        "Ok(())\nErr(\"limit: more than 1 rows\")\n\
+         Err(\"query: statement returns no rows; use Db.execute\")\n\
+         Err(\"query: statement returns rows; use Db.query\")\n\
+         Err(\"query: expected positional parameters matching the statement\")\n\
+         Err(\"decode: column body: invalid SQL column type or value\")\n\
+         Ok(1)\nErr(\"constraint: SQLite constraint failed\")\n\
+         Err(\"transaction: aborted by an earlier error\")\nErr(\"transaction: aborted by an earlier error\")\n\
+         Err(\"transaction: aborted by an earlier error\")\nOk(())\n\
+         denied: permission denied: Db.query\ntrue\nErr(\"permission denied: Db.execute\")\n"
     );
     assert_eq!(scores(dir.path()), [(1, 1.5), (2, 0.25)]);
     // A read-only grant opens the file read-only: writes fail, reads work.
@@ -182,7 +181,7 @@ async fn main() effects { Async, Console, Database } {
 }"#;
     assert_eq!(
         run(src, &reader),
-        "Err(query: invalid or disallowed statement)\ntrue\n"
+        "Err(\"query: invalid or disallowed statement\")\ntrue\n"
     );
     // Transaction control and pragmas are not data statements.
     let path = dir.path().join("policy.json");
@@ -212,17 +211,20 @@ async fn main() effects { Async, Console, Database } {
 }"#;
     assert_eq!(
         run(src, &policy),
-        "Err(permission denied: Sql.query_int)\nErr(permission denied: Sql.transaction)\n"
+        "Err(\"permission denied: Sql.query_int\")\nErr(\"permission denied: Sql.transaction\")\n"
     );
     let denied = r#"
 async fn main() effects { Async, Console, Database } {
   println(await Db.execute("app", "bump", (1.0, 1)))
 }"#;
     let legacy = serde_json::from_value(json!({"sqlite": true})).unwrap();
-    assert_eq!(run(denied, &legacy), "Err(permission denied: Db.execute)\n");
+    assert_eq!(
+        run(denied, &legacy),
+        "Err(\"permission denied: Db.execute\")\n"
+    );
     assert_eq!(
         run(denied, &Policy::default()),
-        "Err(permission denied: Db.execute)\n"
+        "Err(\"permission denied: Db.execute\")\n"
     );
 }
 
@@ -307,13 +309,13 @@ async fn main() effects {{ Async, Console, Database }} {{
     );
     assert_eq!(
         run(&src, &Policy::default()),
-        "[Note { at: Some(Timestamp { millis: 1704164645678 }), blob: [0, 255], body: from mock, done: true, id: 7, score: 2.5 }]\n\
-         Err(decode: column body: unexpected NULL)\n\
-         Ok(106)\nOk(1)\n1\nErr(transaction: already finished)\n\
-         Err(conflict: SQLSTATE 40001)\ntrue\ntrue\n\
-         Err(transaction: aborted by an earlier error)\n\
-         Err(permission denied: Db.execute)\nOk(())\n\
-         Err(transaction: mock transaction outside Db.handle)\n"
+        "[Note { at: Some(Timestamp { millis: 1704164645678 }), blob: [0, 255], body: \"from mock\", done: true, id: 7, score: 2.5 }]\n\
+         Err(\"decode: column body: unexpected NULL\")\n\
+         Ok(106)\nOk(1)\n1\nErr(\"transaction: already finished\")\n\
+         Err(\"conflict: SQLSTATE 40001\")\ntrue\ntrue\n\
+         Err(\"transaction: aborted by an earlier error\")\n\
+         Err(\"permission denied: Db.execute\")\nOk(())\n\
+         Err(\"transaction: mock transaction outside Db.handle\")\n"
     );
 }
 
@@ -345,7 +347,7 @@ async fn main() effects {{ Async, Console, Database }} {{
   }}
 }}"#
     );
-    let refused = "Err(transaction: a live transaction cannot be used inside Db.handle)";
+    let refused = "Err(\"transaction: a live transaction cannot be used inside Db.handle\")";
     assert_eq!(run(&src, &policy), format!("Ok(())\n{refused}\nOk(())\n"));
     assert_eq!(scores(dir.path()), [(1, 1.5), (2, 0.25)]);
 }

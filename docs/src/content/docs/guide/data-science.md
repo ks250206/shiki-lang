@@ -201,9 +201,9 @@ fn main() -> Result[Unit, String] effects { Console } {
 
 ```text title="実行結果"
 [120.5, 80, 99.5]
-Err(null in column: qty)
+Err("null in column: qty")
 [Some(241), None, Some(398)]
-Err(division by zero: ratio)
+Err("division by zero: ratio")
 ```
 
 - `int_values`、`float_values`、`string_values`、`bool_values` は `Option` を外した `Result[Array[T], String]` を返します。モジュール関数 `data.int_values(df, name)` も同じです。列がない、型が違う、欠損が 1 つでもある場合は `Err` です。`Series` からは `s.to_values()` で同じ変換ができます。

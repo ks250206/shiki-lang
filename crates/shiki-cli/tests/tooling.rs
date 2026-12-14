@@ -170,6 +170,66 @@ impl Point { fn twice(self: Self) -> Int { self.x * 2 } }
 }
 
 #[test]
+fn plain_check_and_run_report_one_error_per_independent_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main.shiki");
+    let src = "fn f() -> Int { \"a\" }\nfn g() -> Bool { 1 }\nfn h() -> Int {\n  let x: Int = false\n  let y = x + 1\n  y\n}\nfn main() effects { Console } { println(undefined_name) }\n";
+    fs::write(&main, src).unwrap();
+    let path = main.to_str().unwrap();
+    let expected = [
+        "main.shiki:1:15: error[SHK-T001]: expected Int, found String",
+        "main.shiki:2:16: error[SHK-T001]: expected Bool, found Int",
+        "main.shiki:4:16: error[SHK-T001]: expected Int, found Bool",
+        "main.shiki:8:41: error[SHK-N001]: unknown name 'undefined_name'",
+    ];
+    for cmd in ["check", "run"] {
+        let out = pipe(&[cmd, path], "");
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        // No cascading error from the skipped binding of `x`.
+        let lines: Vec<_> = stderr
+            .lines()
+            .map(|l| l.strip_prefix(dir.path().to_str().unwrap()).unwrap())
+            .map(|l| l.trim_start_matches('/'))
+            .collect();
+        assert_eq!(lines, expected, "{stderr}");
+    }
+    // JSON keeps its single diagnostic unless --all asks for every one.
+    let out = pipe(&["check", path, "--format=json"], "");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8(out.stderr).unwrap().lines().count(), 1);
+    // The first error is the one reported before, even when it is not the
+    // earliest in the file.
+    fs::write(
+        &main,
+        "struct S { v: Int }\nimpl S { fn m(self: Self) -> Int { \"x\" } }\nfn main() { let x: Int = true }\n",
+    )
+    .unwrap();
+    let out = pipe(&["check", path], "");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(stderr.lines().count(), 2, "{stderr}");
+    let lines: Vec<_> = stderr.lines().collect();
+    assert!(
+        lines[0].ends_with("3:26: error[SHK-T001]: expected Int, found Bool"),
+        "{stderr}"
+    );
+    assert!(lines[1].contains(":2:"), "{stderr}");
+}
+
+#[test]
+fn repl_names_unknown_commands_and_lists_the_known_ones() {
+    let result = pipe(&["repl"], ":foo bar\n:help\n1 + 1\n");
+    let errors = String::from_utf8(result.stderr).unwrap();
+    assert_eq!(errors, "error: unknown command ':foo'; try :help\n");
+    let output = String::from_utf8(result.stdout).unwrap();
+    for command in [":type", ":reset", ":help", ":quit"] {
+        assert!(output.contains(command), "{output}");
+    }
+    assert!(output.ends_with("2\n"), "{output}");
+}
+
+#[test]
 fn check_all_reports_independent_diagnostics_without_changing_legacy_json() {
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("main.shiki");

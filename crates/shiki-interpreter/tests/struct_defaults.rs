@@ -88,7 +88,7 @@ fn main() effects { Console } {
 "#;
     assert_eq!(
         run(src),
-        "(0.00000001, 100, true)\n(0.000001, 100, false)\n(0.000001, 25, false)\n(0.0001, 10, true)\n(10, hi, [1, 2], 5)\n(99, hi, [1, 2], 5)\n"
+        "(0.00000001, 100, true)\n(0.000001, 100, false)\n(0.000001, 25, false)\n(0.0001, 10, true)\n(10, \"hi\", [1, 2], 5)\n(99, \"hi\", [1, 2], 5)\n"
     );
 }
 
@@ -292,7 +292,7 @@ fn main() effects { Console } {
 "#;
     assert_eq!(
         run(src),
-        "(42, 0, mixed)\n(7, true)\n(100, 200, 1, 2)\n(0, empty)\n(99, box)\n"
+        "(42, 0, \"mixed\")\n(7, true)\n(100, 200, 1, 2)\n(0, \"empty\")\n(99, \"box\")\n"
     );
 
     // Local `trait Default` shadows standard `Default` cleanly without auto-Default collision.
@@ -449,7 +449,7 @@ fn main() effects { Console } {
 "#;
     assert_eq!(
         run_linked(&[("lib", lib)], ok_main),
-        "(0.000001, 8, run, true, 1)\n"
+        "(0.000001, 8, \"run\", true, 1)\n"
     );
 
     // Private field cannot be bypassed via `..` from another module.
@@ -503,7 +503,10 @@ fn main() effects { Console } {
   println((parsed.max_retries, parsed.tags, parsed.host))
 }
 "#;
-    assert_eq!(run(src), "(5, [prod], localhost)\n(3, [], example.com)\n");
+    assert_eq!(
+        run(src),
+        "(5, [\"prod\"], \"localhost\")\n(3, [], \"example.com\")\n"
+    );
 }
 
 #[test]

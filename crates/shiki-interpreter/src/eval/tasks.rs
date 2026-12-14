@@ -148,7 +148,7 @@ impl Vm<'_> {
         };
         let reply = match (tag.as_str(), &fields[0]) {
             ("Ok", value) => Ok(value),
-            (_, Value::Lit(Literal::String(message))) => Err(message.clone()),
+            (_, Value::Lit(Literal::String(message))) => Err(String::clone(message)),
             _ => unreachable!("checked handler error"),
         };
         crate::host::outcome(mock_reply(&callee.text, &args, reply, schema), span)
@@ -260,7 +260,7 @@ impl Vm<'_> {
                     let mut trap = None;
                     let response = policy.serve(&control, &args[0], |request| {
                         match self.apply(&args[1], request, t.span) {
-                            Ok(Value::Lit(Literal::String(body))) => Ok(body),
+                            Ok(Value::Lit(Literal::String(body))) => Ok(body.into_string()),
                             Err(Exit::Trap(err)) => {
                                 trap = Some(err);
                                 Err(())

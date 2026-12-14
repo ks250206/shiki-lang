@@ -40,7 +40,7 @@ fn explicit_arguments_nested_types_pipelines_and_shadowing() {
     for code in [src, &formatted] {
         assert_eq!(
             run(code, "").unwrap(),
-            "None\n(alpha, 4)\n14\n8\n9\n12\n6\n10\n"
+            "None\n(\"alpha\", 4)\n14\n8\n9\n12\n6\n10\n"
         );
     }
 }
@@ -122,7 +122,7 @@ fn generic_impl_specializes_methods_traits_and_contracts_in_imports() {
     "#;
     assert_eq!(
         run(src, api).unwrap(),
-        "(Q, 2)\n(8, 3)\napple\nErr(Batch invariant failed)\n"
+        "(\"Q\", 2)\n(8, 3)\napple\nErr(\"Batch invariant failed\")\n"
     );
 }
 
@@ -147,7 +147,7 @@ fn generic_enum_and_multi_parameter_impl_keep_receiver_identity() {
             println(Pair { a:5, b:false }.with_first(3).a)
         }
     "#;
-    assert_eq!(run(src, "").unwrap(), "Left(z)\n3\n");
+    assert_eq!(run(src, "").unwrap(), "Left(\"z\")\n3\n");
 }
 
 #[test]

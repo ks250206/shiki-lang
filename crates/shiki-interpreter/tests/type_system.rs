@@ -39,7 +39,7 @@ fn aliases_are_transparent_and_follow_module_visibility() {
             let mass: api.Mass = Quantity[F64, Kilogram](3.0)
             println((api.apply(fn(n:Int){n+1}, xs[0].0), xs[0].1, mass))
         }"#;
-    assert_eq!(run(src, library).unwrap(), "(8, seven, 3 Kilogram)\n");
+    assert_eq!(run(src, library).unwrap(), "(8, \"seven\", 3 Kilogram)\n");
     let err = run("import api\nfn bad(x:api.Entry[Int]) {}", library).unwrap_err();
     assert_eq!(err.code, "SHK-N004");
 }
@@ -103,7 +103,10 @@ fn associated_types_are_resolved_after_owner_inference() {
             println((read(x),api.read(x)+2,forward(y)))
             println(api.select("a", y))
         }"#;
-    assert_eq!(run(src, library).unwrap(), "(4, 6, Some(z))\n(a, z)\n");
+    assert_eq!(
+        run(src, library).unwrap(),
+        "(4, 6, Some(\"z\"))\n(\"a\", \"z\")\n"
+    );
     let bad = src.replace("api.select(\"a\", y)", "api.select(4, y)");
     assert_eq!(run(&bad, library).unwrap_err().code, "SHK-T001");
 }

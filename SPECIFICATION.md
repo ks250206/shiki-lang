@@ -84,7 +84,7 @@ fn_decl       = [ "async" | "ghost" | "lemma" ], "fn", ident, [ generics ],
 generics      = "[", generic, { ",", generic }, "]" ;
 generic       = ident, [ ":", type ] ;
 params        = param, { ",", param }, [ "," ] ;
-param         = ident, ":", type ;
+param         = ( ident | single_pattern ), ":", type ;
 effect_clause = "effects", "{", [ path, { ",", path }, [ "|", ident ] ], "}" ;
 contract      = ( "requires" | "ensures" | "decreases" ), expr, sep
               | "modifies", path, { ",", path }, sep ;
@@ -93,12 +93,14 @@ struct_decl   = "struct", ident, [ generics ], "{",
 field         = [ "pub" ], ident, ":", type, sep ;
 invariant     = "invariant", expr, sep ;
 enum_decl     = "enum", ident, [ generics ], "{", { variant, sep }, "}" ;
-variant       = ident, [ "(", type, { ",", type }, ")" ] ;
+variant       = ident, [ "(", type, { ",", type }, ")"
+                       | "{", [ ident, ":", type, { sep, ident, ":", type } ], "}" ] ;
 type_decl     = "type", ident, [ generics ], "=", type,
                 [ "where", expr ], sep
               | "newtype", ident, [ generics ], "=", type,
                 [ "where", expr ], sep ;
-trait_decl    = "trait", ident, [ generics ], "{", { declaration }, "}" ;
+trait_decl    = "trait", ident, [ generics ], [ ":", path, { "+", path } ],
+                "{", { declaration }, "}" ;
 impl_decl     = "impl", [ generics ], type, [ "for", type ],
                 "{", { declaration }, "}" ;
 const_decl    = "const", ident, ":", type, "=", expr, sep ;
@@ -114,7 +116,7 @@ block         = "{", { statement, sep }, [ expr ], "}" ;
 statement     = "let", [ "mut" ], pattern, [ ":", type ], "=", expr
               | "let", pattern, "=", expr, "else", block
               | "ghost", "let", ident, "=", expr
-              | "assert", expr | assignment | expr ;
+              | "assert", expr | fn_decl | assignment | expr ;
 assignment    = ident, { ".", ident | "[", expr, "]" },
                 ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" ), expr ;
 expr          = prefix_expr, { infix_op, prefix_expr } ;
@@ -136,9 +138,22 @@ loop_expr     = [ label, ":" ],
                 | "for", pattern, "in", expr, { invariant | contract }, block
                 | "loop", { invariant | contract }, block ) ;
 pattern       = single_pattern, { "|", single_pattern } ;
+single_pattern = "_" | [ "mut" ], ident | ident, "@", single_pattern
+              | literal_pattern | range_bound, ( "..=" | "..<" ), range_bound
+              | "(", ")" | "(", pattern, ")"
+              | "(", pattern, ",", pattern, { ",", pattern }, ")"
+              | path, [ "(", [ pattern, { ",", pattern } ], ")" ]
+              | path, "{", [ field_pattern, { sep, field_pattern } ],
+                [ sep, ".." ], "}"
+              | "[", [ slice_item, { ",", slice_item } ], "]" ;
+literal_pattern = [ "-" ], integer_literal | char_literal | string_literal
+              | "true" | "false" ;
+range_bound   = literal_pattern | path ;
+field_pattern = [ "mut" ], ident | ident, ":", pattern ;
+slice_item    = pattern | "..", [ ident ] ;
 closure       = "fn", "(", [ closure_param, { ",", closure_param } ], ")",
                 [ "->", type ], [ effect_clause ], block ;
-closure_param = ident, [ ":", type ] ;
+closure_param = ( ident | single_pattern ), [ ":", type ] ;
 struct_literal = path, "{", { ident, ":", expr, sep },
                  [ "..", expr, [ sep ] ], "}" ;
 args          = expr, { ",", expr }, [ "," ] ;
@@ -194,7 +209,7 @@ if、match、ブロックは式。両分岐の型が一致するか Never から
 
 `if let PAT = EXPR` は値を一度評価して `PAT` と照合する。束縛は成功したブロックでのみ有効。失敗時には `else` を選び、省略時には `Unit` を返す。`while let` は反復ごとに再評価し、不一致で終了する。通常の `match` と同じ移動検査を行い、反復による外側のアフィン値の重複消費は認めない。
 
-`'名前: for ...` のようにループにラベルを付けると、`break '名前` と `continue '名前` は外側のそのループを対象にする（同じ名前なら内側が優先。関数・クロージャー・`defer` の境界は越えない）。`p | q` の or パターンはどの選択肢でも同じ名前を同じ型で束縛する。`let パターン = 値 else { ... }` は一致しなければ発散するブロックを実行し、一致すればパターンの名前をブロックの残りで使える。期待される関数型がある位置のクロージャーは `fn(x) { x + 1 }` のように引数の型を省略できる。最上位の `[pub] const 名前: 型 = 式` は `Int`・`F64`・`Bool`・`Char`・`String` の定数で、コンパイル時に評価し、式とパターンでリテラルに置き換える（[ADR 0099](specification/0099-syntax-completion.md)）。
+`'名前: for ...` のようにループにラベルを付けると、`break '名前` と `continue '名前` は外側のそのループを対象にする（同じ名前なら内側が優先。関数・クロージャー・`defer` の境界は越えない）。`p | q` の or パターンはどの選択肢でも同じ名前を同じ型で束縛する。構造体のパターン `P { x, y: 0, .. }`、整数・文字の範囲のパターン `1..=9`・`'a'..<'z'`、配列のパターン `[first, ..rest]`・`[.., last]`、`名前 @ パターン`、書き換えられる束縛 `mut x` を、`match`・`if let`・`while let`・let-else・`let`・`for` のどこでも使える。網羅性は構造体を唯一の構築子、配列を長さで分けた構築子として調べ、範囲とリテラルだけでは網羅しない（[ADR 0118](specification/0118-patterns.md)）。関数とクロージャーの引数には必ず一致するパターン（`fn f((a, b): (Int, Int))`、`fn(P { x, .. }) { x }`、`mut n: Int`）を書ける（[ADR 0118](specification/0118-patterns.md)）。`let パターン = 値 else { ... }` は一致しなければ発散するブロックを実行し、一致すればパターンの名前をブロックの残りで使える。期待される関数型がある位置のクロージャーは `fn(x) { x + 1 }` のように引数の型を省略できる。最上位の `[pub] const 名前: 型 = 式` は `Int`・`F64`・`Bool`・`Char`・`String` の定数で、コンパイル時に評価し、式とパターンでリテラルに置き換える（[ADR 0099](specification/0099-syntax-completion.md)）。
 
 `break` は最内のループを抜ける。`break expr` は `loop` だけに使え、`expr` はクリーンアップより前に一度評価する。値のない `break` は `Unit`、脱出しない `loop` は `Never`。選択された関数を静的に検証するとき、`if let` は `match` と同様に扱う。`while let`、`loop`、`**` と下記の追加メソッドは検証対象外で、`unknown` と式の位置を返す。
 
@@ -279,7 +294,7 @@ Array は長さ可変の値セマンティクスを持つ統一シーケンス�
 
 ## 4. 関数・データ・モジュール
 
-関数は第一級で、高階関数、クロージャ、再帰、名前付きのトップレベル定義をサポートする。引数は左から右へ評価し、結果は式。パラメータ・let は immutable が既定。クロージャは immutable 値を値として捕捉し、可変状態の共有は明示 Cell 等に制限する。関数オーバーロードは初期版では禁止、演算子は所定トレイトで実装。引数既定値・キーワード引数は初期版に含めない（将来 RFC）。
+関数は第一級で、高階関数、クロージャ、再帰、名前付きのトップレベル定義をサポートする。引数は左から右へ評価し、結果は式。パラメータ・let は immutable が既定。クロージャは immutable 値を値として捕捉し、可変状態の共有は明示 Cell 等に制限する。ブロックの中で `fn name(...) { ... }` と宣言した関数はそのブロック全体（宣言の前を含む）から呼べ、局所変数を捕捉しない（[ADR 0120](specification/0120-record-variants-and-nested-functions.md)）。関数オーバーロードは初期版では禁止、演算子は所定トレイトで実装。引数既定値・キーワード引数は初期版に含めない（将来 RFC）。
 
 ~~~shiki
 fn map_twice[T](x: T, f: fn(T) -> T) -> T {
@@ -303,8 +318,9 @@ fn main() effects { Console } {
 }
 ~~~
 
-- struct は原則値型。フィールド公開は個別に指定し、invariant がある型の構築・変更は検査済み経路のみ。`let mut` の変数ではフィールドや要素を経由した場所に代入でき（`p.a.xs[i].b += 1`）、`S { f: v, ..base }` は指定以外のフィールドを `base` から写した新しい値を作る。`p.f = v` は `p = S { f: v, ..p }` と同じ規則に従い、invariant がある型、他モジュールの非公開フィールドを持つ型、定義モジュール外のアフィン型には使えない。添字を左から評価・範囲検査し、次に右辺を評価して書き込む（[ADR 0088](specification/0088-struct-field-updates.md)）。フィールド宣言に純粋な既定値（`tol: F64 = 1e-8`）を書け、`S { tol: 1e-6, .. }` と `S { .. }` で省略したフィールドを既定値で埋められる。全フィールドに既定値を持つ非アフィン構造体は標準トレイト `Default` を自動で実装し、`invariant` を持つ構造体の既定値の組はコンパイル時に不変条件を検証する（[ADR 0111](specification/0111-struct-default-field-values.md)）。enum はタグ付き和型で positional payload を持ち、record payload は後期機能。
-- メソッドは impl で定義する。receiver に対する参照・所有権注釈は通常不要。ADT のメソッドも同様。trait は関連型（`type Item`、`Self.Item`、`T.Item`）と既定実装（本体を持つトレイトのメソッド）を持ち、`impl From[Int] for Meters` のように型引数を持つトレイトを実装できる。標準トレイト `Eq`・`Hash`・`Ord`・`Display`・`Default`・`From`/`TryFrom`・`Parse`・`Iterator`/`IntoIterator`・演算子・`Error` と、構造体・列挙型の宣言に付ける `@derive(Eq, Hash, Ord, Default, Display)` は [ADR 0104](specification/0104-standard-traits-and-derive.md) に従う。`F64` は `Ord`・`Hash` を持たず、`?` は `From` でエラーを変換しない。標準トレイトは prelude の名前を増やさず、同名の利用者のトレイトが優先する。孤児規則: trait または対象型が当該パッケージに属する実装のみ原則許可。
+- struct は原則値型。フィールド公開は個別に指定し、invariant がある型の構築・変更は検査済み経路のみ。`let mut` の変数ではフィールドや要素を経由した場所に代入でき（`p.a.xs[i].b += 1`）、`S { f: v, ..base }` は指定以外のフィールドを `base` から写した新しい値を作る。`p.f = v` は `p = S { f: v, ..p }` と同じ規則に従い、invariant がある型、他モジュールの非公開フィールドを持つ型、定義モジュール外のアフィン型には使えない。添字を左から評価・範囲検査し、次に右辺を評価して書き込む（[ADR 0088](specification/0088-struct-field-updates.md)）。フィールド宣言に純粋な既定値（`tol: F64 = 1e-8`）を書け、`S { tol: 1e-6, .. }` と `S { .. }` で省略したフィールドを既定値で埋められる。全フィールドに既定値を持つ非アフィン構造体は標準トレイト `Default` を自動で実装し、`invariant` を持つ構造体の既定値の組はコンパイル時に不変条件を検証する（[ADR 0111](specification/0111-struct-default-field-values.md)）。enum はタグ付き和型で、positional payload（`Circle(F64)`）か名前付きフィールドの payload（`Rect { w: F64, h: F64 }`）を持つ。後者は `Shape.Rect { w: 1.0, h: 2.0 }` で構築し、構造体のパターン `Shape.Rect { w, .. }` で分解する（[ADR 0120](specification/0120-record-variants-and-nested-functions.md)）。
+- メソッドは impl で定義する。receiver に対する参照・所有権注釈は通常不要。ADT のメソッドも同様。trait は関連型（`type Item`、`Self.Item`、`T.Item`）と既定実装（本体を持つトレイトのメソッド）を持ち、`impl From[Int] for Meters` のように型引数を持つトレイトを実装できる。標準トレイト `Eq`・`Hash`・`Ord`・`Display`・`Default`・`From`/`TryFrom`・`Parse`・`Iterator`/`IntoIterator`・演算子・`Error` と、構造体・列挙型の宣言に付ける `@derive(Eq, Hash, Ord, Default, Display)` は [ADR 0104](specification/0104-standard-traits-and-derive.md) に従う。`F64` は `Ord`・`Hash` を持たず、`?` は `From` でエラーを変換しない。標準トレイトは prelude の名前を増やさず、同名の利用者のトレイトが優先する。固有の `impl P` に書いた `self` のない関数は関連関数で、`P.new(...)`・`Self.new(...)`・取り込んだモジュールからは `geo.P.new(...)` と呼ぶ。固有の `impl` のメソッドは自身の型引数（`fn map[U](self: Self, f: fn(T) -> U)`）を持てる。`trait B: A` は親トレイトを宣言し、`B` の実装には `A` の実装が要り、`T: B` は `A` のメソッドも与える。`struct S[T: Ord]` の制約は構築時に検査され、`S` の `impl` が仮定する（[ADR 0119](specification/0119-associated-functions-and-traits.md)）。孤児規則: trait または対象型が当該パッケージに属する実装のみ原則許可。
+- 値の構造的な表示（`println`・`print`・`eprintln`・`to_string()`・`@derive(Display)`・失敗した `assert` の値）では、最上位の `String` と `Char` は中身をそのまま出し、配列・Map・Set・キュー・タプル・構造体・列挙型の中の `String` は `"…"`、`Char` は `'…'` で囲み、`\`・引用符・改行などの制御文字をエスケープする（`println(["a,b", "c"])` は `["a,b", "c"]`、`println(Some('x'))` は `Some('x')`。[ADR 0121](specification/0121-nested-string-display.md)）。
 - パッケージはバージョン管理単位、モジュールは名前解決単位、名前空間はドット区切り。ファイルとモジュールの対応は src/foo/bar.shiki → foo.bar を既定にする。循環 import は初期版で禁止。値初期化は依存グラフで決まり、トップレベル副作用は原則禁止。const のみコンパイル時評価。
 - import は明示的。prelude を最小化（基本型、Option/Result、基本トレイト等）。名前衝突は明示修飾または as で解消。グロブ import は限定的または lint。
 - コンパイル時評価 `comptime`（0049）は純粋・停止性制限付き。型付き・衛生的マクロは AST と型情報の公式 API を使用し、名前捕捉や arbitrary IO を既定禁止。マクロ展開元の source span を追跡する。文字列置換マクロは採用しない。

@@ -92,7 +92,7 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-(室温, 2)
+("室温", 2)
 ```
 
 `Counted` を実装しない型を渡すと `SHK-T007` になります。制約の重複や、複数の制約が提供する同名のメソッドを呼ぶ場合もエラーです。
@@ -179,7 +179,7 @@ fn main() effects { Console } {
 ```text title="実行結果"
 false
 [Version { major: 1, minor: 2 }, Version { major: 1, minor: 10 }]
-Some(latest)
+Some("latest")
 Version { major: 0, minor: 0 }
 ```
 
@@ -213,7 +213,29 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-Some(Job { cost: 1, name: b })
+Some(Job { cost: 1, name: "b" })
+```
+
+`a.total_cmp(b)` は `F64`・`F32`・`F16`・`BF16` の値を IEEE 754 の全順序で比べ、負・0・正の `Int` を返します。`-0.0` は `0.0` より前、NaN は符号に応じて両端に並びます。
+
+```shiki
+@derive(Eq)
+struct Reading { value: F64 }
+
+impl Ord for Reading {
+  fn cmp(self: Self, other: Self) -> Int { self.value.total_cmp(other.value) }
+}
+
+fn main() effects { Console } {
+  let readings = [Reading { value: 2.5 }, Reading { value: -0.0 }, Reading { value: -1.0 }]
+  println(readings.sorted())
+  println((-0.0).total_cmp(0.0))
+}
+```
+
+```text title="実行結果"
+[Reading { value: -1 }, Reading { value: -0 }, Reading { value: 2.5 }]
+-1
 ```
 
 同じ名前のトレイト（`Display` など）を自分で宣言したプログラムでは、その宣言が優先します。
@@ -305,7 +327,7 @@ fn main() effects { Console } {
 5
 Ok(Rgb { b: 0, g: 128, r: 255 })
 Ok(42)
-Err(300 is out of range for U8)
+Err("300 is out of range for U8")
 321
 [40, 30, 20, 10]
 ```
@@ -338,6 +360,114 @@ fn main() effects { Console } {
 ```
 
 既定値を持たないフィールドを `..` で省略するとコンパイルエラーになり、`invariant` を持つ構造体では既定値の組が不変条件を満たすこともコンパイル時に検証されます。既存の更新構文 `Opts { tol: 1e-4, ..a }` もそのまま併用できます。詳しい規則は [ADR 0111](https://github.com/ks250206/shiki-lang/blob/main/specification/0111-struct-default-field-values.md) を参照してください。
+
+## 親トレイトを要求する
+
+`trait Greeter: Named` と書くと、`Greeter` を実装する型は `Named` も実装しなければなりません。代わりに、制約 `T: Greeter` だけで `Named` のメソッドも呼べ、`Greeter` の既定実装からも `self.name()` を使えます。`+` で複数の親トレイトを並べられます。
+
+```shiki
+trait Named {
+  fn name(self: Self) -> String
+}
+
+trait Greeter: Named {
+  fn greeting(self: Self) -> String { format("hello, {}", self.name()) }
+}
+
+struct Cat {}
+
+impl Named for Cat {
+  fn name(self: Self) -> String { "cat" }
+}
+
+impl Greeter for Cat {}
+
+fn introduce[T: Greeter](x: T) -> String {
+  format("{} / {}", x.name(), x.greeting())
+}
+
+fn main() effects { Console } {
+  println(introduce(Cat {}))
+}
+```
+
+```text title="実行結果"
+cat / hello, cat
+```
+
+`impl Named for Cat` がなければ `impl Greeter for Cat` が `SHK-T007` になります。`dyn Greeter` から呼べるのは `Greeter` 自身のメソッドだけです。
+
+## メソッドに型引数を付ける
+
+固有の `impl` のメソッドと関連関数は、`impl` の型引数に加えて自身の型引数を持てます。
+
+```shiki
+struct Box[T] { v: T }
+
+impl[T] Box[T] {
+  fn map[U](self: Self, f: fn(T) -> U) -> Box[U] { Box { v: f(self.v) } }
+}
+
+fn main() effects { Console } {
+  let b = Box { v: 2 }
+  println(b.map(fn(x: Int) { x > 1 }).v)
+}
+```
+
+```text title="実行結果"
+true
+```
+
+トレイトのメソッドにはまだ型引数を付けられません。
+
+## 構造体の型引数に制約を付ける
+
+`struct Sorted[T: Ord]` のように構造体の型引数に制約を書くと、値を作るたびに制約を検査し、`impl[T] Sorted[T]` のメソッドは制約を書き直さずに `T` を比べられます。
+
+```shiki
+struct Sorted[T: Ord] { items: Array[T] }
+
+impl[T] Sorted[T] {
+  fn new(items: Array[T]) -> Sorted[T] { Sorted { items: items.sorted() } }
+  fn largest(self: Self) -> Option[T] { self.items.iter().max() }
+}
+
+fn main() effects { Console } {
+  println(Sorted.new([3, 1, 2]).largest())
+}
+```
+
+```text title="実行結果"
+Some(3)
+```
+
+`Sorted { items: [1.5] }` は `F64` が `Ord` を実装しないので `SHK-T007` です。
+
+## 関連関数で値を作る
+
+固有の `impl` に `self` を受け取らない関数を書くと、型の名前から `Counter.new()` のように呼び出せる関連関数になります。`impl` の中では `Self.new()` とも書けます。`pub` を付けた関連関数は、取り込んだモジュールから `geo.Point.new(3, 4)` のように呼べます。
+
+```shiki
+struct Counter { n: Int }
+
+impl Counter {
+  fn new() -> Counter { Counter { n: 0 } }
+  fn starting(n: Int) -> Self { Self.new().add(n) }
+  fn add(self: Self, k: Int) -> Counter { Counter { n: self.n + k } }
+}
+
+fn main() effects { Console } {
+  let c = Counter.starting(5).add(2)
+  let make = Counter.starting
+  println((Counter.new().n, c.n, make(1).n))
+}
+```
+
+```text title="実行結果"
+(0, 7, 1)
+```
+
+関連関数はメソッドではないので `c.new()` とは呼べません。トレイトの実装（`impl T for P`）に書けるのはトレイトが要求するメンバーだけで、型パラメータ `T` から `T.new()` を呼ぶ仕組みは標準トレイトの `T.default()` などに限られます。詳しい規則は [ADR 0119](https://github.com/ks250206/shiki-lang/blob/main/specification/0119-associated-functions-and-traits.md) を参照してください。
 
 ## 異なる型を 1 つの配列にまとめる
 
@@ -382,8 +512,8 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-(円, 3)
-(長方形, 6)
+("円", 3)
+("長方形", 6)
 9
 ```
 
@@ -423,7 +553,7 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-(屋上, [25, 20, 21.5])
+("屋上", [25, 20, 21.5])
 ```
 
 トレイトオブジェクトでできないこと：

@@ -63,7 +63,7 @@ fn short_circuiting_skips_traps_in_later_elements() {
     .unwrap();
     assert_eq!(
         out,
-        "Some(6)\ntrue\nfalse\nSome(6)\nSome(0)\nSome(6)\n[6]\nErr(negative)\nNone\nSome(7)\n2\n"
+        "Some(6)\ntrue\nfalse\nSome(6)\nSome(0)\nSome(\"6\")\n[6]\nErr(\"negative\")\nNone\nSome(7)\n2\n"
     );
     assert_eq!(
         run("println([0].iter().map(reciprocal).skip(1).count())")
@@ -92,7 +92,7 @@ fn empty_input_and_distinct_accumulator_and_error_types() {
     "#).unwrap();
     assert_eq!(
         out,
-        "false\ntrue\nNone\nNone\nNone\nNone\nNone\nOk(7)\n0\nOk(123)\nNone\n"
+        "false\ntrue\nNone\nNone\nNone\nNone\nNone\nOk(7)\n0\nOk(\"123\")\nNone\n"
     );
 }
 
@@ -159,7 +159,10 @@ fn stable_sorts_and_first_extreme_keep_the_original_rows() {
     "#,
     )
     .unwrap();
-    assert_eq!(output, "[B, D, A, C]\n[B, D, A, C]\n[A, B, C, D]\n");
+    assert_eq!(
+        output,
+        "[\"B\", \"D\", \"A\", \"C\"]\n[\"B\", \"D\", \"A\", \"C\"]\n[\"A\", \"B\", \"C\", \"D\"]\n"
+    );
 }
 
 #[test]
@@ -203,7 +206,7 @@ fn typed_numeric_identities_and_checked_reductions() {
     .unwrap();
     assert_eq!(
         out,
-        "(0, 1, None, None, None)\n(15, 120, 2.5)\n(Some(a), Some(true))\n"
+        "(0, 1, None, None, None)\n(15, 120, 2.5)\n(Some(\"a\"), Some(true))\n"
     );
     for body in ["[Int.MAX,1].iter().sum()", "[128u8,2u8].iter().product()"] {
         assert_eq!(
@@ -287,18 +290,24 @@ fn array_operations_are_structural_and_map_entries_follow_keys() {
     .unwrap();
     assert_eq!(
         out,
-        "[[1, 2, 3], [2, 3, 4], [3, 4, 5]]\n[[1, 2], [3, 4], [5]]\n[5, 4, 3, 2, 1, 6, 7]\n(a, 1)\n(b, 2)\n(c, 3)\nabc"
+        "[[1, 2, 3], [2, 3, 4], [3, 4, 5]]\n[[1, 2], [3, 4], [5]]\n[5, 4, 3, 2, 1, 6, 7]\n(\"a\", 1)\n(\"b\", 2)\n(\"c\", 3)\nabc"
     );
 }
 
 #[test]
 fn invalid_key_types_counts_and_comparator_traps_are_diagnostics() {
+    // Arrays and options of ordered keys are ordered keys (ADR 0115).
     for call in [
         "[1].sort_by_key(fn(x: Int) { [x] })",
-        "[1].sort_by(positive)",
         "[1].iter().max_by_key(fn(x: Int) { Some(x) })",
-        "[true].iter().sum()",
         "[[1]].iter().min()",
+    ] {
+        assert!(run(&format!("let _ = {call}")).is_ok(), "{call}");
+    }
+    for call in [
+        "[1].sort_by(positive)",
+        "[1].sort_by_key(fn(x: Int) { [positive] })",
+        "[true].iter().sum()",
         "[add].unique()",
         "[positive].contains(positive)",
         "[1].iter().chain([true].iter())",
@@ -391,7 +400,7 @@ fn array_take_and_skip_are_bounded_eager_copies() {
         println(xs)
     "#)
         .unwrap(),
-        "([4, 5], [6], [], [], [4, 5, 6], [])\n([b], [[1]], [0.5])\n([], [])\n[4, 5, 6]\n"
+        "([4, 5], [6], [], [], [4, 5, 6], [])\n([\"b\"], [[1]], [0.5])\n([], [])\n[4, 5, 6]\n"
     );
     // Same fail-closed count rule as Iterator.take/skip, after the receiver.
     for (call, message) in [
@@ -465,10 +474,44 @@ fn wrong_side_methods_name_the_explicit_conversion() {
     // Methods neither side defines keep the generic diagnostic.
     assert_eq!(
         diagnose("xs.frobnicate()"),
-        "operator 'frobnicate' is not defined for Array[Int]"
+        "no method 'frobnicate' on Array[Int]"
     );
     assert_eq!(
         diagnose("[\"a\"].sum()"),
-        "operator 'sum' is not defined for Array[String]"
+        "no method 'sum' on Array[String]"
+    );
+}
+
+#[test]
+fn skip_step_by_and_nth_jump_over_integer_ranges() {
+    // Each line would visit 2^63 or 10^9 integers without the jump.
+    let out = run(r#"
+        println((0..=Int.MAX).step_by(Int.MAX).collect())
+        println((Int.MIN..=Int.MAX).step_by(Int.MAX).collect())
+        println((0..<1000000000).skip(999999997).collect())
+        println((0..=Int.MAX).nth(Int.MAX))
+        println((0..=Int.MAX).skip(Int.MAX).step_by(2).count())
+        println((0..<10).skip(3).step_by(3).collect())
+        println((0..<10).skip(3).step_by(3).rev().collect())
+        println((0..<10).step_by(4).skip(1).collect())
+        println((0..<10).skip(20).collect())
+        println((0..<10).skip(2).sum())
+        println((5..<10).nth(2))
+        println((5..<10).nth(9))
+        println((-5..=5).step_by(5).map(fn(x: Int) { x * 2 }).collect())
+        let evens = (0..<10).step_by(2)
+        println(evens.count())
+        println(evens.collect())
+        // All 2^64 integers, one more than the jump's u64 count holds.
+        println((Int.MIN..=Int.MAX).step_by(1).rev().take(1).collect())
+        println((Int.MIN..=Int.MAX).skip(0).rev().take(1).collect())
+    "#)
+    .unwrap();
+    assert_eq!(
+        out,
+        "[0, 9223372036854775807]\n[-9223372036854775808, -1, 9223372036854775806]\n\
+         [999999997, 999999998, 999999999]\nSome(9223372036854775807)\n1\n[3, 6, 9]\n\
+         [9, 6, 3]\n[4, 8]\n[]\n44\nSome(7)\nNone\n[-10, 0, 10]\n5\n[0, 2, 4, 6, 8]\n\
+         [9223372036854775807]\n[9223372036854775807]\n"
     );
 }

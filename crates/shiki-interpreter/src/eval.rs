@@ -514,7 +514,7 @@ impl Checked<'_> {
             result = self
                 .invoke_test(&functions[case.index], args, out, timeout, options)
                 .map(|value| match value {
-                    Value::Lit(Literal::String(text)) if case.snapshot => Some(text),
+                    Value::Lit(Literal::String(text)) if case.snapshot => Some(text.into_string()),
                     _ => None,
                 });
         }
@@ -740,18 +740,20 @@ pub struct TestOptions {
     pub coverage: Option<crate::testing::Probes>,
 }
 
+/// Any `Err(e)` or `None` that main returns fails the run with SHK-R011 and
+/// the error rendered as `println` would (ADR 0114).
 fn check_main_result(f: &Function, result: &crate::Ty, value: Value) -> Fallible<()> {
-    if matches!(result, crate::Ty::Result(t,e) if **t == crate::Ty::Unit && **e == crate::Ty::String)
-        && let Value::Variant(tag, fields, _) = value
-        && tag == "Err"
-    {
-        return Err(Diagnostic::new(
+    match (result, value) {
+        (crate::Ty::Result(..), Value::Variant(tag, fields, _)) if tag == "Err" => Err(
+            Diagnostic::new("SHK-R011", f.name.span, fields[0].to_string()),
+        ),
+        (crate::Ty::Option(_), Value::Variant(tag, _, _)) if tag == "None" => Err(Diagnostic::new(
             "SHK-R011",
             f.name.span,
-            fields[0].to_string(),
-        ));
+            "main returned None",
+        )),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 const INVARIANT_STEP_BUDGET: u32 = 10_000;
@@ -870,7 +872,7 @@ impl Vm<'_> {
         {
             return Ok(v);
         }
-        if self.depth >= 512 {
+        if self.depth >= crate::CALL_DEPTH_LIMIT {
             return Err(Diagnostic::new(
                 "SHK-R005",
                 f.name.span,
@@ -1020,7 +1022,7 @@ impl<'a> Operations for Vm<'a> {
     }
 
     fn resume(&mut self, machine: &mut Self::Producer, span: Span) -> Result<Option<Value>, Exit> {
-        if self.depth >= 512 {
+        if self.depth >= crate::CALL_DEPTH_LIMIT {
             return Err(Diagnostic::new("SHK-R005", span, "call depth limit exceeded").into());
         }
         self.depth += 1;
@@ -1062,7 +1064,7 @@ impl<'a> Operations for Vm<'a> {
             }
             Value::NamedFn(name) => Ok(self.invoke(self.globals.functions[name].function, args)?),
             Value::Closure(c, captures, _) => {
-                if self.depth >= 512 {
+                if self.depth >= crate::CALL_DEPTH_LIMIT {
                     return Err(
                         Diagnostic::new("SHK-R005", span, "call depth limit exceeded").into(),
                     );
@@ -1617,6 +1619,11 @@ impl Vm<'_> {
         {
             return Ok(result?);
         }
+        if !self.globals.functions.contains_key(&n.text)
+            && let Some(result) = crate::basics::static_builtin(self, &n.text, &args, span)
+        {
+            return result;
+        }
         Ok(match n.text.as_str() {
             "@static" => crate::hooks::static_call(self, args, span)?,
             "@iterate" => crate::hooks::iterate(args, span)?,
@@ -1763,6 +1770,7 @@ impl Vm<'_> {
                         "F64.E" => Value::Lit(Literal::Float(std::f64::consts::E)),
                         "Int.MIN" | "I64.MIN" => Value::Lit(Literal::Int(i64::MIN)),
                         "Int.MAX" | "I64.MAX" => Value::Lit(Literal::Int(i64::MAX)),
+                        id if let Some(limit) = shiki_syntax::float_limit(id) => Value::Lit(limit),
                         id if let Some(x) = self.globals.fixed_limit(id) => {
                             Value::Lit(Literal::Fixed(Box::new(x)))
                         }
@@ -2129,8 +2137,59 @@ fn matches_pattern(p: &Pattern, v: &Value, scope: &mut ScopeFrame) -> bool {
         // Every alternative binds the same names, so the one that matches
         // overwrites whatever a failed earlier alternative inserted.
         (PatKind::Or(alternatives), _) => alternatives.iter().any(|p| matches_pattern(p, v, scope)),
+        (PatKind::Struct(_, fields, _), Value::Record(_, values, _)) => fields
+            .iter()
+            .all(|(name, p)| matches_pattern(p, &values[&name.text], scope)),
+        (PatKind::Range(..), Value::Lit(value)) => {
+            let (lo, hi, inclusive) = p.kind.range().expect("checked range bounds");
+            in_range(value, lo, hi, inclusive)
+        }
+        (PatKind::Slice(prefix, rest, suffix), Value::Array(items, depth)) => {
+            let len = items.len();
+            let fixed = prefix.len() + suffix.len();
+            if len < fixed || (rest.is_none() && len != fixed) {
+                return false;
+            }
+            let element = |i: usize, p: &Pattern, scope: &mut ScopeFrame| {
+                matches_pattern(p, &items.item(i), scope)
+            };
+            prefix.iter().enumerate().all(|(i, p)| element(i, p, scope))
+                && suffix
+                    .iter()
+                    .enumerate()
+                    .all(|(i, p)| element(len - suffix.len() + i, p, scope))
+                && rest.as_ref().is_none_or(|r| {
+                    let middle: Vec<Value> = (prefix.len()..len - suffix.len())
+                        .map(|i| items.item(i))
+                        .collect();
+                    matches_pattern(r, &Value::Array(middle.into(), *depth), scope)
+                })
+        }
+        (PatKind::At(n, inner), _) => {
+            matches_pattern(inner, v, scope) && {
+                scope.insert(n.text.clone(), v.clone());
+                true
+            }
+        }
         _ => false,
     }
+}
+
+/// Whether a literal lies in a range pattern of the same type (ADR 0118).
+pub(crate) fn in_range(value: &Literal, lo: &Literal, hi: &Literal, inclusive: bool) -> bool {
+    use std::cmp::Ordering;
+    let order = |a: &Literal, b: &Literal| match (a, b) {
+        (Literal::Int(x), Literal::Int(y)) => x.cmp(y),
+        (Literal::Char(x), Literal::Char(y)) => x.cmp(y),
+        (Literal::Fixed(x), Literal::Fixed(y)) => x.cmp(y),
+        _ => Ordering::Less,
+    };
+    order(lo, value) != Ordering::Greater
+        && match order(value, hi) {
+            Ordering::Less => true,
+            Ordering::Equal => inclusive,
+            Ordering::Greater => false,
+        }
 }
 
 /// One lexical scope across submissions. Each input keeps its own source ID

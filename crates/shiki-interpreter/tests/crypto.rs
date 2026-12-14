@@ -140,11 +140,11 @@ async fn main() effects { Async, Random, Console } {
     );
     assert_eq!(
         run(src, json!({})).unwrap(),
-        "Err(permission denied: Random.bytes)\n".repeat(3)
+        "Err(\"permission denied: Random.bytes\")\n".repeat(3)
     );
     assert_eq!(
         run(src, json!({"random":true})).unwrap(),
-        "Ok([])\nErr(expected a random byte count of 0..65536)\nErr(expected a random byte count of 0..65536)\n"
+        "Ok([])\nErr(\"expected a random byte count of 0..65536\")\nErr(\"expected a random byte count of 0..65536\")\n"
     );
     run(
         r#"
@@ -217,7 +217,7 @@ fn guide_example_encrypts_with_fresh_os_entropy_only_when_allowed() {
     assert_eq!(shiki_syntax::format_source(example).unwrap(), example);
     assert_eq!(
         run(example, json!({})).unwrap(),
-        "Err(permission denied: Random.bytes)\n"
+        "Err(\"permission denied: Random.bytes\")\n"
     );
     assert_eq!(run(example, json!({"random":true})).unwrap(), "Ok(true)\n");
 }

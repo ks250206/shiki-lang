@@ -113,7 +113,7 @@ fn to_json_value<M: CodecVm>(
     Ok(match (shape, value) {
         (Shape::Text, V::Lit(L::String(s))) => {
             charge(bytes, s.len())?;
-            J::String(s.clone())
+            J::String(String::clone(s))
         }
         (Shape::Char, V::Lit(L::Char(c))) => {
             charge(bytes, c.len_utf8())?;

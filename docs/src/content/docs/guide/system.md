@@ -39,8 +39,8 @@ async fn main() effects { Async, Console, Environment } {
 
 ```text title="実行結果"
 permission denied: Sys.platform
-Err(permission denied: Sys.hostname)
-Err(permission denied: Sys.home_dir)
+Err("permission denied: Sys.hostname")
+Err("permission denied: Sys.home_dir")
 ```
 
 ポリシーの `system` に、読みたい項目だけを並べます。未知の名前や重複は読み込み時のエラーです。
@@ -51,8 +51,8 @@ Err(permission denied: Sys.home_dir)
 
 ```text title="許可した場合の出力例"
 macos/aarch64 10 CPUs, unix: true
-Ok(build-01)
-Ok(Some(/Users/me))
+Ok("build-01")
+Ok(Some("/Users/me"))
 ```
 
 - `os` は `"linux"`・`"macos"`・`"windows"` など、`arch` は `"x86_64"`・`"aarch64"` など、`family` は `"unix"` か `"windows"` です。
@@ -84,7 +84,7 @@ async fn main() effects { Async, Console, FileSystem } {
 ```
 
 ```text title="実行結果"
-Err(permission denied: Fs.create_temp_dir)
+Err("permission denied: Fs.create_temp_dir")
 ```
 
 ```text title="許可した場合の出力"

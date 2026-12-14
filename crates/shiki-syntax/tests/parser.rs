@@ -57,15 +57,41 @@ fn precedence_and_pipeline() {
 
 #[test]
 fn bounds_tree_depth_across_parenthesized_chains() {
+    // Each parenthesized group continues the chain, so the height adds up.
+    let terms = SYNTAX_HEIGHT_LIMIT / 50 + 1;
     let chain = format!(
         "{}1{}",
         "(".repeat(50),
-        format!("){}", "+1".repeat(45)).repeat(50)
+        format!("){}", "+1".repeat(terms)).repeat(50)
     );
-    let err = parse(&format!("fn main() {{ {chain} }}")).unwrap_err();
-    assert_eq!(err.code, "SHK-P001");
+    match parse(&format!("fn main() {{ {chain} }}")) {
+        Err(err) => assert_eq!(err.code, "SHK-P001"),
+        Ok(_) => panic!("a {}-tall chain parsed", 50 * terms),
+    }
     let nested = format!("{}(){}", "if true { ".repeat(120), " }".repeat(120));
     assert!(parse(&format!("fn main() {{ {nested} }}")).is_err());
+}
+
+#[test]
+fn tall_flat_chains_parse_and_drop_on_a_small_stack() {
+    // The parser and the syntax trees it frees must not recurse per operator:
+    // library callers may parse on an ordinary 2 MiB thread.
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(|| {
+            let chain = |n: usize| format!("fn main() -> Int {{ {} }}", vec!["1"; n].join(" + "));
+            let src = chain(SYNTAX_HEIGHT_LIMIT - 10);
+            let program = parse(&src).unwrap();
+            assert_eq!(program.cst.text(&src), src);
+            drop(program);
+            match parse(&chain(SYNTAX_HEIGHT_LIMIT * 2)) {
+                Err(err) => assert!(err.message.contains("syntax tree depth limit exceeded")),
+                Ok(_) => panic!("an over-tall chain parsed"),
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]
@@ -190,7 +216,7 @@ fn recovered_cst_keeps_successful_files_unchanged_and_bounds_depth() {
     assert_eq!(tree.text(good), good);
     let src = format!(
         "fn too_big() {{ 1{} }}\nfn f() {{ let b = ; }}",
-        "+1".repeat(1000)
+        "+1".repeat(SYNTAX_HEIGHT_LIMIT + 10)
     );
     let (tree, errors) = parse_recovering(&src, 0);
     assert_eq!(tree.text(&src), src);

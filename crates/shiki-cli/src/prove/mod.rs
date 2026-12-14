@@ -49,7 +49,8 @@ fn solve_until(
         .stdin(Stdio::null())
         .stdout(out.reopen()?)
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn()
+        .map_err(|e| missing_solver("z3", e))?;
     loop {
         if let Some(status) = child.try_wait()? {
             if start.elapsed() >= limit {
@@ -72,6 +73,31 @@ fn solve_until(
         std::thread::sleep(Duration::from_millis(2));
     }
 }
+/// How to get a solver that is not on PATH.
+pub(crate) fn solver_hint(name: &str) -> String {
+    match name {
+        "cvc5" => "cvc5 not found on PATH; install cvc5 (e.g. apt install cvc5) or pass --solver z3".into(),
+        _ => "z3 not found on PATH; install Z3 (e.g. apt install z3) or pass --solver cvc5 with --proof-terms --trust solver".into(),
+    }
+}
+
+fn missing_solver(name: &str, e: io::Error) -> io::Error {
+    if e.kind() == io::ErrorKind::NotFound {
+        io::Error::new(io::ErrorKind::NotFound, solver_hint(name))
+    } else {
+        e
+    }
+}
+
+/// The reason of an `unknown` verdict when the solver could not run.
+fn solver_failure(e: &io::Error) -> String {
+    if e.kind() == io::ErrorKind::NotFound {
+        e.to_string()
+    } else {
+        format!("Z3: {e}")
+    }
+}
+
 fn unsupported(error: vc::Unsupported) -> Value {
     let span = error.span;
     json!({"status":"unknown","reason":error.reason,
@@ -529,7 +555,7 @@ pub fn function(
     match vc::generate(f, p, checked, false, false) {
         Ok(q) => {
             let mut result = verify_group(f, &q, p, checked, false, ms)
-                .unwrap_or_else(|e| json!({"status":"unknown","reason":format!("Z3: {e}")}));
+                .unwrap_or_else(|e| json!({"status":"unknown","reason":solver_failure(&e)}));
             hint(&mut result, &q);
             result["obligations"] = json!(q.obligations.len());
             result
@@ -613,7 +639,7 @@ pub fn run(
                     Ok(q) => {
                         let mut result = verify_group(f, &q, p, checked, strict, ms)
                             .unwrap_or_else(
-                                |e| json!({"status":"unknown","reason":format!("Z3: {e}")}),
+                                |e| json!({"status":"unknown","reason":solver_failure(&e)}),
                             );
                         if certificate {
                             queries.push(json!({"name":f.name.text,"file":f.name.span.file,

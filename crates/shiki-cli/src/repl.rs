@@ -64,11 +64,23 @@ pub fn run() -> ExitCode {
                 session = Session::default();
                 continue;
             }
-            ":help" => {
-                println!(":type EXPR   :reset   :quit");
+            ":help" | ":h" | ":?" => {
+                println!(
+                    ":type EXPR  show the type of EXPR\n:reset      forget every definition\n:help       show this help\n:quit       leave the REPL"
+                );
                 continue;
             }
             "" if pending.is_empty() => continue,
+            command
+                if pending.is_empty()
+                    && command.starts_with(':')
+                    && !command.starts_with(":type ") =>
+            {
+                let name = command.split_whitespace().next().unwrap_or(command);
+                eprintln!("error: unknown command '{name}'; try :help");
+                failed = true;
+                continue;
+            }
             _ => {}
         }
         pending.push_str(&line);

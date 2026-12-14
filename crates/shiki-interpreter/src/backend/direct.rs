@@ -262,7 +262,7 @@ fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool)
         )
         .unwrap();
     }
-    writeln!(code, "#[unsafe(no_mangle)] pub extern \"C\" fn shiki_abi_version()->u32{{{}}}\nfn main(){{f{}(0);}}",
+    writeln!(code, "#[unsafe(no_mangle)] pub extern \"C\" fn shiki_abi_version()->u32{{{}}}\nfn main(){{big_stack(||{{f{}(0);}})}}",
         crate::ABI_VERSION, direct.functions[entry]).unwrap();
     Ok((code, direct.loops.get()))
 }
@@ -422,6 +422,10 @@ impl Direct<'_> {
                 "F64.E" => "std::f64::consts::E".into(),
                 "Int.MIN" | "I64.MIN" => "i64::MIN".into(),
                 "Int.MAX" | "I64.MAX" => "i64::MAX".into(),
+                name if let Some(Literal::Float(x)) = shiki_syntax::float_limit(name) => {
+                    format!("f64::from_bits({})", x.to_bits())
+                }
+                _ if shiki_syntax::float_limit(&n.text).is_some() => return None,
                 // The last use of an array or string moves it (ADR 0105).
                 _ if self.moved(e) => format!("std::mem::take(&mut {})", local(&n.text)),
                 _ => format!("{}.clone()", local(&n.text)),

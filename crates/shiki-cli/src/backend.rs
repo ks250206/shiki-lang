@@ -14,6 +14,29 @@ fn io(e: std::io::Error) -> Diagnostic {
     err(e.to_string())
 }
 
+/// The directory an output file is staged in, named by the requested path when
+/// it is missing so errors never show the staging file's temporary name.
+pub(crate) fn output_parent(path: &Path) -> Fallible<&Path> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if parent.is_dir() {
+        Ok(parent)
+    } else {
+        Err(err(format!(
+            "cannot write {}: directory {} does not exist",
+            path.display(),
+            parent.display()
+        )))
+    }
+}
+
+/// Write failures name the requested output, not the staging file.
+pub(crate) fn output_error(path: &Path, e: std::io::Error) -> Diagnostic {
+    err(format!("cannot write {}: {e}", path.display()))
+}
+
 // Guest stdout is streamed separately. Decode only the runtime error envelope.
 fn runtime_error(stderr: &str) -> Option<Diagnostic> {
     let (position, rest) = stderr
@@ -23,7 +46,7 @@ fn runtime_error(stderr: &str) -> Option<Diagnostic> {
     let (code, msg) = rest.split_once("]: ")?;
     let code = [
         "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004", "SHK-R005", "SHK-R006", "SHK-R007",
-        "SHK-R008", "SHK-R011",
+        "SHK-R008", "SHK-R011", "SHK-R012",
     ]
     .into_iter()
     .find(|x| *x == code)?;
@@ -372,6 +395,11 @@ pub fn compile(
         }
         return Ok(());
     }
+    let parent = if run {
+        Path::new(".")
+    } else {
+        output_parent(&path)?
+    };
     let dir = tempfile::tempdir().map_err(io)?;
     let binary = compile_program(&code, &features, optimization, dir.path(), target, suffix)?;
     if run || target == "wasm" {
@@ -388,13 +416,10 @@ pub fn compile(
         run_child(&mut runner, target)?;
     }
     if !run {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let tmp = tempfile::NamedTempFile::new_in(parent).map_err(io)?;
-        fs::copy(&binary, tmp.path()).map_err(io)?;
-        tmp.persist(&path).map_err(|e| io(e.error))?;
+        let tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| output_error(&path, e))?;
+        fs::copy(&binary, tmp.path()).map_err(|e| output_error(&path, e))?;
+        tmp.persist(&path)
+            .map_err(|e| output_error(&path, e.error))?;
         // Hash our private binary, not the destination another build can replace.
         let record = if json || cache.is_some() {
             Some(metadata(&binary, target))

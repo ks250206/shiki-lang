@@ -43,7 +43,7 @@ println(await Fs.read_bytes("new.bin"))"#,
     .unwrap();
     assert_eq!(
         out,
-        "Ok(false)\nOk(())\nOk(true)\ntrue\nOk(())\nOk(c)\nOk(())\nOk(())\nOk(false)\nOk(())\nOk([1, 2, 255])\n"
+        "Ok(false)\nOk(())\nOk(true)\ntrue\nOk(())\nOk(\"c\")\nOk(())\nOk(())\nOk(false)\nOk(())\nOk([1, 2, 255])\n"
     );
     // No temporary files are left behind.
     let names: Vec<_> = std::fs::read_dir(tmp.path().join("work"))
@@ -70,7 +70,7 @@ println(await Fs.remove("fresh"))"#;
         json!({"files": {"root": "work", "allow": ["read"]}}),
     )
     .unwrap();
-    assert_eq!(read.lines().next(), Some("Ok(original)"));
+    assert_eq!(read.lines().next(), Some("Ok(\"original\")"));
     assert_eq!(read.matches("permission denied").count(), 4, "{read}");
     // modify alone may replace an existing file but not create one.
     let modify = run(
@@ -81,7 +81,7 @@ println(await Fs.remove("fresh"))"#;
     .unwrap();
     assert_eq!(
         modify,
-        "Err(permission denied: Fs.read_text)\nErr(permission denied: Fs.write_text)\nOk(())\nErr(permission denied: Fs.replace_text)\nErr(No such file or directory (os error 2))\n"
+        "Err(\"permission denied: Fs.read_text\")\nErr(\"permission denied: Fs.write_text\")\nOk(())\nErr(\"permission denied: Fs.replace_text\")\nErr(\"No such file or directory (os error 2)\")\n"
     );
     assert_eq!(
         std::fs::read_to_string(work.join("kept")).unwrap(),
@@ -163,5 +163,8 @@ println(await Fs.replace_text("absent", "2"))"#,
         json!({"modify_root": "work", "create_root": "work"}),
     )
     .unwrap();
-    assert_eq!(legacy, "Ok(())\nErr(permission denied: Fs.replace_text)\n");
+    assert_eq!(
+        legacy,
+        "Ok(())\nErr(\"permission denied: Fs.replace_text\")\n"
+    );
 }

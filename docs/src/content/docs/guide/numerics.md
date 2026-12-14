@@ -85,7 +85,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 true
 3.141592653589793
 1
-Err(quad integrand is not finite at x = 0)
+Err("quad integrand is not finite at x = 0")
 ```
 
 - 無限区間は `t` の有限区間に変換します。`[a, ∞)` は `x = a + t/(1−t)`、`(−∞, b]` は `x = b − t/(1−t)`、`(−∞, ∞)` は `x = t/(1−t²)` です。減衰しない関数は `Err` になります。
@@ -113,7 +113,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 4
 [1000000007, 1000000009]
 [2, 3, 5, 7, 11, 13, 17, 19, 23, 29]
-Err(no modular inverse: value and modulus are not coprime)
+Err("no modular inverse: value and modulus are not coprime")
 ```
 
 | 関数 | 内容 |

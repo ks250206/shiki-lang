@@ -22,7 +22,7 @@ fn example_and_fallible_forwarding() {
     assert_eq!(run(src).unwrap(), "Ok((21, 123))\n");
     assert_eq!(
         run(&src.replace("== \"count\"", "== \"absent\"")).unwrap(),
-        "Err(missing count)\n"
+        "Err(\"missing count\")\n"
     );
 }
 
@@ -151,7 +151,7 @@ fn substitutes_are_inherited_by_workers_and_restored() {
         }"#;
     assert_eq!(
         run(&format!("{HOST}{src}")).unwrap(),
-        "[Ok(9), Ok(8)]\nErr(120000)\nOk(fixture)\n[Ok(7), Ok(8)]\nOk(8)\n"
+        "[Ok(9), Ok(8)]\nErr(\"120000\")\nOk(\"fixture\")\n[Ok(7), Ok(8)]\nOk(8)\n"
     );
 }
 
@@ -168,7 +168,7 @@ fn real_network_calls_remain_denied_inside_and_after_substitution() {
         }"#;
     assert_eq!(
         run(&format!("{HOST}{src}")).unwrap(),
-        "Ok(server/doc)\nErr(permission denied: Tcp.exchange)\nErr(permission denied: Http.get)\n"
+        "Ok(\"server/doc\")\nErr(\"permission denied: Tcp.exchange\")\nErr(\"permission denied: Http.get\")\n"
     );
     reject(
         &format!(
@@ -180,7 +180,10 @@ fn real_network_calls_remain_denied_inside_and_after_substitution() {
     let pure = r#"async fn main() effects { Async, Console } {
         println(await Http.handle(Http.get("fixture", "/doc"), get))
     }"#;
-    assert_eq!(run(&format!("{HOST}{pure}")).unwrap(), "Ok(fixture/doc)\n");
+    assert_eq!(
+        run(&format!("{HOST}{pure}")).unwrap(),
+        "Ok(\"fixture/doc\")\n"
+    );
 }
 
 #[test]
@@ -229,7 +232,7 @@ fn file_read_substitution_does_not_grant_other_access() {
         }"#;
     assert_eq!(
         run(src).unwrap(),
-        "Ok(read foo)\nErr(permission denied: Fs.read_bytes)\nOk([1, 2])\nErr(byte outside 0..255)\n"
+        "Ok(\"read foo\")\nErr(\"permission denied: Fs.read_bytes\")\nOk([1, 2])\nErr(\"byte outside 0..255\")\n"
     );
     reject(
         &src.replace(
@@ -254,7 +257,7 @@ fn timeout_keeps_substitutions_during_defer_and_unwinds_them_afterwards() {
         }"#;
     assert_eq!(
         run(src).unwrap(),
-        "Ok(cleanup)\nErr(timeout)\nErr(permission denied: Fs.read_text)\n"
+        "Ok(\"cleanup\")\nErr(\"timeout\")\nErr(\"permission denied: Fs.read_text\")\n"
     );
 }
 
@@ -266,7 +269,7 @@ fn request_callback_preserves_headers_and_binary_body_types() {
         async fn main() effects { Async, Network, Console } {
             println(await Http.handle_request(Http.get("127.0.0.1:80", "/"), reply))
         }"#;
-    assert_eq!(run(src).unwrap(), "Err(permission denied: Http.get)\n");
+    assert_eq!(run(src).unwrap(), "Err(\"permission denied: Http.get\")\n");
     reject(
         &src.replace("Async, Network, Console", "Async, Console"),
         "SHK-E001",
@@ -357,7 +360,7 @@ fn pure_host_callbacks_and_nested_residual_rows_are_checked() {
     let src = format!(
         "{HOST}{declarations}async fn main() effects {{ Async, Console }} {{ println(await Clock.handle(Random.handle(fetch(), uuid, bytes), now, nano, sleep)) }}"
     );
-    assert_eq!(run(&src).unwrap(), "Ok(fixture)\n");
+    assert_eq!(run(&src).unwrap(), "Ok(\"fixture\")\n");
     reject(
         &src.replace("Random.handle(fetch(), uuid, bytes)", "fetch()"),
         "SHK-E001",
@@ -389,7 +392,7 @@ async fn main() effects { Async, Console } {
 }"#;
     assert_eq!(
         run(src).unwrap(),
-        "Ok([7, 9])\nErr(random byte count mismatch)\nErr(expected a random byte count of 0..65536)\nOk((201, [(X-Tag, hello)], [1, 2]))\n"
+        "Ok([7, 9])\nErr(\"random byte count mismatch\")\nErr(\"expected a random byte count of 0..65536\")\nOk((201, [(\"X-Tag\", \"hello\")], [1, 2]))\n"
     );
 }
 

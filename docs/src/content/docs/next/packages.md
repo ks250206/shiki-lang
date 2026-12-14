@@ -14,15 +14,19 @@ shiki run demo
 shiki test numbers
 ```
 
+`shiki new` は `created application package 'demo' at demo/` のように作成したパッケージを表示します。`--lib` はディレクトリの前後どちらにも書けます。足りない親ディレクトリも作成します。パッケージ名（ディレクトリ名、または `--name NAME`）は英字で始め、英数字・`-`・`_` だけを使います。生成されるファイルは `shiki fmt --check` と `shiki lint` をそのまま通ります。
+
 `demo` は `Hello, Shiki!` を表示します。`numbers` は整数を2倍にする関数とテストを持ち、`shiki test numbers` を実行すると1件のテストが通ります。
 
 ```shiki title="numbers/src/lib.shiki"
 pub fn double(n: Int) -> Int { n * 2 }
 
-@test fn doubles() { assert double(21) == 42 }
+@test fn doubles() {
+  assert double(21) == 42
+}
 ```
 
-既存のディレクトリを使う場合は、その中で `shiki init` を実行します。既存の `src/main.shiki` や `src/lib.shiki` は保持されます。`shiki.toml` がすでにあれば作成を中止します。
+既存のディレクトリを使う場合は、その中で `shiki init` を実行します。ディレクトリ名がパッケージ名に使えない場合（`My Dir` など）は `shiki init --name my_dir` のように指定します。既存の `src/main.shiki` や `src/lib.shiki` は保持されます。`shiki.toml` がすでにあれば作成を中止します。
 
 ## パスで依存先を登録する
 

@@ -62,6 +62,8 @@ pub(crate) const CONSUMING: &[&str] = &[
     "extend",
     "insert",
     "remove",
+    "remove_at",
+    "swap",
     "push_front",
     "push_back",
 ];
@@ -145,9 +147,12 @@ fn each_name(e: &Expr, f: &mut impl FnMut(&Name)) {
 fn pattern_names<'p>(p: &'p Pattern, out: &mut Vec<&'p Name>) {
     match &p.kind {
         PatKind::Bind(n) if n.text != "_" => out.push(n),
-        PatKind::Variant(_, items) => items.iter().for_each(|q| pattern_names(q, out)),
         PatKind::Or(alts) => alts.iter().for_each(|q| pattern_names(q, out)),
-        _ => {}
+        PatKind::At(n, inner) => {
+            out.push(n);
+            pattern_names(inner, out);
+        }
+        _ => p.children().into_iter().for_each(|q| pattern_names(q, out)),
     }
 }
 

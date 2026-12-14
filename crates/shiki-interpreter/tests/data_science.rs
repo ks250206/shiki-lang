@@ -82,7 +82,7 @@ fn main() {{ assert verify().unwrap_or(false) }}
 fn dataframes_validate_nulls_names_types_and_row_counts() {
     assert_eq!(
         run(include_str!("../../../examples/dataframe.shiki")),
-        "[Some(海), Some(山)]\n[Some(15), None]\n"
+        "[Some(\"海\"), Some(\"山\")]\n[Some(15), None]\n"
     );
     run(r#"
 import std.data as d

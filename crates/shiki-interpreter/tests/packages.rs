@@ -191,7 +191,7 @@ fn main() effects { Console } {
 }"#;
     assert_eq!(
         run(source, &[("rule", limit)]).unwrap(),
-        "(0, 5)\nErr(Range invariant failed)\n"
+        "(0, 5)\nErr(\"Range invariant failed\")\n"
     );
     for (src, code) in [
         (

@@ -53,8 +53,8 @@ true true false false false true false false
 false false false
 1048576
 0
-Some(A)
-Some(🍎)
+Some('A')
+Some('🍎')
 None
 None
 None
@@ -66,29 +66,29 @@ abc
 a
 abc
 
-Some(abc)
+Some("abc")
 None
-Some(式🍎a)
-Some(abc)
-Some((k, v=w))
-Some((k=v, w))
-Some((, abc))
-Some((abc, ))
+Some("式🍎a")
+Some("abc")
+Some(("k", "v=w"))
+Some(("k=v", "w"))
+Some(("", "abc"))
+Some(("abc", ""))
 None
-Some((🍎, 式))
+Some(("🍎", "式"))
 Some(1)
 Some(4)
 Some(2)
 Some(0)
 None
-[a, b,c,d]
+["a", "b,c,d"]
 []
-[a,b,c,d]
-[a, b, c, d]
-[, 式, 🍎c]
-[, 式, 🍎, c, ]
-[, ]
-[]
+["a,b,c,d"]
+["a", "b", "c", "d"]
+["", "式", "🍎c"]
+["", "式", "🍎", "c", ""]
+["", ""]
+[""]
 bbaa
 式式
 -式-🍎
@@ -105,6 +105,6 @@ false
 false
 true
 true
-[a, b]
-Some((a, b))
+["a", "b"]
+Some(("a", "b"))
 true

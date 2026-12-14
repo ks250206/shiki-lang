@@ -511,7 +511,7 @@ fn main() effects { Console } {
 }
 "#)
     .unwrap();
-    assert_eq!(out, "(7, custom)\n");
+    assert_eq!(out, "(7, \"custom\")\n");
 }
 
 #[test]

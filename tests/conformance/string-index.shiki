@@ -1,0 +1,31 @@
+// `len` and `get` count Unicode scalar values on every backend, in any
+// access order and after appends (ADR 0105 updates strings in place).
+fn scan(s: String) -> String {
+  let mut out = ""
+  for i in 0..<s.len() {
+    let piece = match s.get(i) {
+      Some(c) => c.to_string(),
+      None => "?",
+    }
+    out = out + piece
+  }
+  out
+}
+
+fn main() effects { Console } {
+  let words = ["", "ascii", "aé式🍎b", "🍎🍎🍎"]
+  for w in words {
+    println((w.len(), scan(w) == w, w.get(w.len()), w.get(-1)))
+  }
+  let s = "aé式🍎b"
+  println([s.get(4), s.get(1), s.get(3), s.get(0), s.get(2), s.get(4), s.get(0)])
+  let mut t = "ab"
+  println((t.len(), t.get(1)))
+  t = t + "式"
+  println((t.len(), t.get(2)))
+  t = t + "d"
+  println((t.len(), t.get(3), t.get(2), t.get(0)))
+  let copy = t
+  t = t + "🍎"
+  println((copy.len(), copy.get(4), t.len(), t.get(4)))
+}

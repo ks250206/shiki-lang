@@ -31,7 +31,7 @@ impl<M: crate::operations::Operations> CodecVm for M {
         crate::hooks::static_call(
             self,
             vec![
-                V::Lit(L::String(desc.to_owned())),
+                V::Lit(L::String(desc.to_owned().into())),
                 V::Lit(L::String("@default".into())),
             ],
             span,
@@ -72,7 +72,7 @@ fn builtin_default(desc: &str, span: Span) -> Option<V> {
         "F64" => V::Lit(L::Float(0.0)),
         "Bool" => V::Lit(L::Bool(false)),
         "Char" => V::Lit(L::Char('\0')),
-        "String" => V::Lit(L::String(String::new())),
+        "String" => V::Lit(L::String(String::new().into())),
         "Unit" => V::Lit(L::Unit),
         "Array" => V::array(vec![], span).ok()?,
         "Option" => V::variant("None", vec![], span).ok()?,
@@ -479,7 +479,7 @@ pub(crate) fn short(name: &str) -> &str {
     name.rsplit("::").next().unwrap()
 }
 fn string(s: String) -> V {
-    V::Lit(L::String(s))
+    V::Lit(L::String(s.into()))
 }
 pub(crate) fn value_map(entries: Vec<(Key, V)>, span: Span) -> Data<V> {
     #[allow(clippy::mutable_key_type)]
@@ -573,7 +573,7 @@ pub(crate) fn custom_encode<M: CodecVm>(
     match out {
         V::Variant(tag, fields, _) if tag == "Ok" => Ok(fields[0].clone()),
         V::Variant(tag, fields, _) if tag == "Err" => match &fields[0] {
-            V::Lit(L::String(msg)) => Err(CodecErr::Data(msg.clone())),
+            V::Lit(L::String(msg)) => Err(CodecErr::Data(String::clone(msg))),
             _ => Err(CodecErr::Data("custom serialize failed".into())),
         },
         _ => unreachable!("checked Result from custom serialize"),
@@ -596,7 +596,7 @@ pub(crate) fn custom_decode<M: CodecVm>(
     match out {
         V::Variant(tag, fields, _) if tag == "Ok" => Ok(fields[0].clone()),
         V::Variant(tag, fields, _) if tag == "Err" => match &fields[0] {
-            V::Lit(L::String(msg)) => Err(CodecErr::Data(msg.clone())),
+            V::Lit(L::String(msg)) => Err(CodecErr::Data(String::clone(msg))),
             _ => Err(CodecErr::Data("custom deserialize failed".into())),
         },
         _ => unreachable!("checked Result from custom deserialize"),
@@ -3021,7 +3021,7 @@ impl Shape {
             names
                 .iter()
                 .map(|name| match name {
-                    V::Lit(L::String(s)) => s.clone(),
+                    V::Lit(L::String(s)) => String::clone(s),
                     _ => unreachable!("checked CSV header"),
                 })
                 .collect::<Vec<_>>()

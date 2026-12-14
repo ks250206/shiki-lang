@@ -119,10 +119,11 @@ fn main() effects { Console } {
 
 ### CLI で印刷用に保存する
 
-`examples/plot/publication.shiki` は上の点に推定直線と帯も加えます。`shiki plot` は標準出力に図を 1 件だけ出すプログラムを既定の権限で実行し、`-o` に指定した新規ファイルを作ります。入力を `-` にすると標準入力から同じ JSON を読めます。入力データにファイル権限が必要なら、`shiki run ... --policy ...` の結果をパイプで渡します。プログラム内で SVG 文字列を使う場合は `plot.to_svg(figure()?)?` とします。
+`examples/plot/publication.shiki` は上の点に推定直線と帯も加えます。`shiki plot` は標準出力に図を 1 件だけ出すプログラムを既定の権限で実行し、`-o` に指定した新規ファイルを作ります。既存のファイルは上書きせずに失敗するので、置き換えるときは `--force` を付けます（ディレクトリやシンボリックリンクは `--force` でも置き換えません）。入力を `-` にすると標準入力から同じ JSON を読めます。入力データにファイル権限が必要なら、`shiki run ... --policy ...` の結果をパイプで渡します。プログラム内で SVG 文字列を使う場合は `plot.to_svg(figure()?)?` とします。
 
 ```sh
 ./shiki plot examples/plot/publication.shiki -o figure.svg
+./shiki plot examples/plot/publication.shiki -o figure.svg --force
 ./shiki plot examples/plot/publication.shiki -o figure.pdf
 ./shiki plot examples/plot/publication.shiki -o figure.eps
 ./shiki plot examples/plot/publication.shiki -o figure.png --dpi 600

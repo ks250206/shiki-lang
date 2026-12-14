@@ -14,7 +14,7 @@ async fn main() effects { Async, Network, Console } {
 ```
 
 ```text title="実行結果"
-Err(permission denied: Http3.request)
+Err("permission denied: Http3.request")
 ```
 
 `Async` と `Network` は関数が行う処理の宣言です。実際の通信には接続先ごとの許可も必要です。

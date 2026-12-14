@@ -685,7 +685,7 @@ const SECRET: &str = "s3cr3t-Pa55";
 fn smtp_plaintext_loopback_sends_with_dot_stuffing_and_hides_bcc() {
     let (addr, log, worker, _) = start(Mock::default());
     let grant = json!({"network":[addr],"smtp":[{"address":addr,"name":"mail.test","security":"none","ehlo":"client.test"}]});
-    assert_eq!(send(addr, grant), "Ok(250 2.0.0 Ok: queued as MOCK1)\n");
+    assert_eq!(send(addr, grant), "Ok(\"250 2.0.0 Ok: queued as MOCK1\")\n");
     worker.join().unwrap();
     let log = log.lock().unwrap();
     assert_eq!(log[0], "EHLO client.test");
@@ -720,7 +720,7 @@ fn smtp_policy_denies_unlisted_servers_and_senders() {
             .extend(extra.as_object().unwrap().clone());
         g
     };
-    let denied = "Err(permission denied: Smtp.send)\n";
+    let denied = "Err(\"permission denied: Smtp.send\")\n";
     assert_eq!(send(addr, json!({})), denied);
     assert_eq!(send(addr, json!({"network":[addr]})), denied);
     assert_eq!(
@@ -739,7 +739,7 @@ fn smtp_policy_denies_unlisted_servers_and_senders() {
             addr,
             json!({"network":[addr],"smtp":[grant("mail.test", json!({"senders":["noreply@example.com"]}))]})
         ),
-        "Err(permission denied: SMTP sender)\n"
+        "Err(\"permission denied: SMTP sender\")\n"
     );
     // Unencrypted SMTP never leaves the machine.
     let remote: SocketAddr = "192.0.2.1:25".parse().unwrap();
@@ -748,7 +748,7 @@ fn smtp_policy_denies_unlisted_servers_and_senders() {
             remote,
             json!({"network":[remote],"smtp":[{"address":remote,"name":"mail.test","security":"none"}]})
         ),
-        "Err(unencrypted SMTP requires a loopback address)\n"
+        "Err(\"unencrypted SMTP requires a loopback address\")\n"
     );
     // Unknown fields and unknown security modes are configuration errors.
     for bad in [
@@ -773,7 +773,7 @@ async fn main() effects { Console, Async, Network } {
             &raw,
             json!({"network":[addr],"smtp":[grant("mail.test", json!({}))]})
         ),
-        "Err(invalid SMTP envelope address)\nErr(invalid SMTP envelope address)\nErr(expected 1..100 SMTP recipients)\nErr(SMTP message contains a bare CR)\n"
+        "Err(\"invalid SMTP envelope address\")\nErr(\"invalid SMTP envelope address\")\nErr(\"expected 1..100 SMTP recipients\")\nErr(\"SMTP message contains a bare CR\")\n"
     );
 }
 
@@ -794,7 +794,7 @@ async fn main() effects { Console, Async, Network } {
     );
     assert_eq!(
         out,
-        "Err(SMTP RCPT TO rejected: 550 5.1.1 mailbox ?unavailable)\n"
+        "Err(\"SMTP RCPT TO rejected: 550 5.1.1 mailbox ?unavailable\")\n"
     );
     drop(worker);
 }
@@ -834,7 +834,7 @@ fn smtp_tls_auth_and_secret_redaction() {
     });
     assert_eq!(
         send(addr, grant(addr, &ca, "starttls", json!({}))),
-        "Ok(250 2.0.0 Ok: queued as MOCK1)\n"
+        "Ok(\"250 2.0.0 Ok: queued as MOCK1\")\n"
     );
     worker.join().unwrap();
     let log = log.lock().unwrap().clone();
@@ -857,7 +857,7 @@ fn smtp_tls_auth_and_secret_redaction() {
     });
     assert_eq!(
         send(addr, grant(addr, &ca, "tls", json!({"auth":"login"}))),
-        "Ok(250 2.0.0 Ok: queued as MOCK1)\n"
+        "Ok(\"250 2.0.0 Ok: queued as MOCK1\")\n"
     );
     worker.join().unwrap();
     assert!(
@@ -881,7 +881,7 @@ fn smtp_tls_auth_and_secret_redaction() {
         .chain(std::iter::repeat_n('?', 300))
         .take(200)
         .collect();
-    assert_eq!(out, format!("Ok({expected}…)\n"));
+    assert_eq!(out, format!("Ok(\"{expected}…\")\n"));
     assert!(!out.contains(SECRET) && !out.contains('\u{1b}') && !out.contains('é'));
     worker.join().unwrap();
 
@@ -905,7 +905,7 @@ fn smtp_tls_auth_and_secret_redaction() {
     ] {
         let (addr, log, worker, ca) = start(mock);
         let out = send(addr, grant(addr, &ca, "tls", json!({"auth":auth})));
-        assert_eq!(out, "Err(SMTP authentication failed (535))\n");
+        assert_eq!(out, "Err(\"SMTP authentication failed (535)\")\n");
         assert!(!out.contains(SECRET) && !out.contains("user@example.com"));
         worker.join().unwrap();
         assert!(!log.lock().unwrap().iter().any(|l| l.starts_with("MAIL")));
@@ -915,7 +915,7 @@ fn smtp_tls_auth_and_secret_redaction() {
     let (addr, log, worker, ca) = start(Mock::default());
     assert_eq!(
         send(addr, grant(addr, &ca, "starttls", json!({}))),
-        "Err(SMTP server does not offer STARTTLS)\n"
+        "Err(\"SMTP server does not offer STARTTLS\")\n"
     );
     drop(worker);
     assert!(!log.lock().unwrap().iter().any(|l| l.starts_with("AUTH")));
@@ -928,7 +928,7 @@ fn smtp_tls_auth_and_secret_redaction() {
     });
     assert_eq!(
         send(addr, grant(addr, &ca, "starttls", json!({}))),
-        "Err(unexpected SMTP data after STARTTLS)\n"
+        "Err(\"unexpected SMTP data after STARTTLS\")\n"
     );
     drop(worker);
     assert!(!log.lock().unwrap().iter().any(|l| l.starts_with("AUTH")));
@@ -952,7 +952,7 @@ fn smtp_tls_auth_and_secret_redaction() {
     });
     let mut rules = grant(addr, &ca, "tls", json!({}));
     rules["smtp"][0]["password_env"] = json!("SHIKI_TEST_SMTP_UNSET_VARIABLE");
-    assert_eq!(send(addr, rules), "Err(missing SMTP credential)\n");
+    assert_eq!(send(addr, rules), "Err(\"missing SMTP credential\")\n");
     drop(worker);
     // One credential variable without the other is a configuration error.
     let mut rules = grant(addr, &ca, "tls", json!({}));
@@ -962,7 +962,7 @@ fn smtp_tls_auth_and_secret_redaction() {
         .remove("username_env");
     assert_eq!(
         send(addr, rules),
-        "Err(invalid SMTP credential configuration)\n"
+        "Err(\"invalid SMTP credential configuration\")\n"
     );
 }
 
@@ -979,7 +979,7 @@ fn smtp_times_out_on_a_silent_server() {
         addr,
         json!({"network":[addr],"timeout_ms":300,"smtp":[{"address":addr,"name":"mail.test","security":"none"}]}),
     );
-    assert_eq!(out, "Err(timeout or cancellation)\n");
+    assert_eq!(out, "Err(\"timeout or cancellation\")\n");
     worker.join().unwrap();
     let _ = TcpStream::connect(addr);
 }
@@ -1022,7 +1022,7 @@ fn smtp_preserves_success_when_quit_hangs_past_timeout() {
         addr,
         json!({"network":[addr],"timeout_ms":300,"smtp":[{"address":addr,"name":"mail.test","security":"none"}]}),
     );
-    assert_eq!(out, "Ok(250 accepted)\n");
+    assert_eq!(out, "Ok(\"250 accepted\")\n");
     worker.join().unwrap();
 }
 

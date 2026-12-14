@@ -462,16 +462,22 @@ fn watch_resolves_locked_local_dependencies_for_every_run() {
     )
     .unwrap();
     watch.wait_for("changed:");
-    // The project is resolved again instead of reusing the locked snapshot.
-    watch.wait_for("manifest or dependency SHA-256 changed; run shiki lock");
+    // The project is resolved again instead of reusing the locked snapshot:
+    // a plain run refreshes the lock for an edited path dependency and tests
+    // the new source.
+    watch.wait_for("refreshed");
+    watch.wait_for("0 test(s) passed, 1 failed: uses_dep");
+    // The refreshed lock is itself a change, which runs once more and settles.
+    watch.wait_for("changed:");
+    watch.wait_for("0 test(s) passed, 1 failed: uses_dep");
     watch.wait_for("watching 5 file(s) for changes");
     assert_eq!(
         watch.quiet(Duration::from_millis(1000)),
         Vec::<String>::new()
     );
-    assert!(shiki(&app, &["lock"]).status.success());
-    watch.wait_for("changed:");
-    watch.wait_for("0 test(s) passed, 1 failed: uses_dep");
+    let locked = shiki(&app, &["test", "--locked"]);
+    assert!(!locked.status.success());
+    assert!(!stderr(&locked).contains("SHA-256 changed"));
 }
 
 #[test]
@@ -664,4 +670,27 @@ fn reports_are_written_before_the_summary() {
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(lines[0]["code"], "SHK-I001");
     assert!(lines[0].get("passed").is_none());
+}
+
+#[test]
+fn empty_suites_say_so_and_endless_tests_hit_the_default_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("none.shiki"), "fn main() {}\n").unwrap();
+    let out = shiki(dir.path(), &["test", "none.shiki"]);
+    assert!(out.status.success());
+    assert_eq!(stderr(&out), "no tests found; mark a function with @test\n");
+    fs::write(
+        dir.path().join("spin.shiki"),
+        "@test\nfn spins() {\n  while true {\n  }\n}\n",
+    )
+    .unwrap();
+    let started = Instant::now();
+    let out = shiki(dir.path(), &["test", "spin.shiki"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("error[SHK-R009]: test timed out after 10000 ms"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(started.elapsed() < Duration::from_secs(60));
 }

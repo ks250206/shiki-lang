@@ -152,7 +152,7 @@ impl Evaluator<'_> {
     fn expr(&mut self, e: &Expr, depth: usize) -> Fallible<Literal> {
         use ExprKind::*;
         use Literal::*;
-        if depth > 256 {
+        if depth > crate::SYNTAX_HEIGHT_LIMIT {
             return Err(Diagnostic::new(
                 "SHK-C002",
                 e.span,
@@ -167,6 +167,7 @@ impl Evaluator<'_> {
             Var(n) if matches!(n.text.as_str(), "Int.MIN" | "I64.MIN") => Int(i64::MIN),
             Var(n) if n.text == "F64.PI" => Float(std::f64::consts::PI),
             Var(n) if n.text == "F64.E" => Float(std::f64::consts::E),
+            Var(n) if let Some(Float(x)) = crate::float_limit(&n.text) => Float(x),
             Var(n) if n.text.contains("::") => match (self.imported)(n)? {
                 Some(value) => value,
                 None => return Err(not_constant(n.span, &format!("'{}'", n.text))),
@@ -461,12 +462,11 @@ fn pattern(
             }
             p.kind = PatKind::Lit(literal);
         }
-        PatKind::Variant(_, args) | PatKind::Or(args) => {
-            for a in args {
+        _ => {
+            for a in p.children_mut() {
                 pattern(a, uses, value)?;
             }
         }
-        PatKind::Wild | PatKind::Bind(_) | PatKind::Lit(_) => {}
     }
     Ok(())
 }

@@ -74,7 +74,7 @@ fn main() effects { Console } {
 ```text title="実行結果"
 2
 7
-Some(🍎)
+Some('🍎')
 None
 ```
 
@@ -85,7 +85,7 @@ None
 | `is_empty()` | 空なら `true` |
 | `starts_with(s)` / `ends_with(s)` / `contains(s)` | 先頭・末尾・部分文字列の一致を判定 |
 
-見た目が同じでも、`"é"` は 1 個、`"e\u{301}"` は 2 個のスカラー値です。文字列の内容は自動で正規化されません。`get` は先頭から数えるため、長い文字列の後ろの位置ほど時間がかかります。
+見た目が同じでも、`"é"` は 1 個、`"e\u{301}"` は 2 個のスカラー値です。文字列の内容は自動で正規化されません。`len()` は数えた個数を文字列に記録し、2 回目からは一定時間で返します。ASCII だけの文字列の `get(i)` も一定時間です。それ以外の文字列の `get(i)` は直前に読んだ位置（または先頭・末尾の近いほう）から数えるため、`for i in 0..<s.len() { s.get(i) }` のように順に読むループは文字列の長さに比例する時間で終わります。離れた位置を読むときは、その距離に比例する時間がかかります。
 
 ## 前後を除き、区切りで分ける
 
@@ -105,11 +105,11 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-Some( = 式🍎 = 値  )
-Some((key, 式🍎 = 値))
-Some((key = 式🍎, 値))
+Some(" = 式🍎 = 値  ")
+Some(("key", "式🍎 = 値"))
+Some(("key = 式🍎", "値"))
 Some(9)
-[a, b,c,d]
+["a", "b,c,d"]
 x
 bbaa
 c🍎式
@@ -157,7 +157,7 @@ true
 Some(15)
 None
 SS
-Some(🍎)
+Some('🍎')
 None
 ```
 
@@ -172,6 +172,30 @@ None
 | `Char.from_int(n)` | スカラー値から `Option[Char]`。負数、サロゲート（`0xD800`〜`0xDFFF`）、`0x10FFFF` を超える値は `None` |
 
 `to_digit` は ASCII の数字だけを読みます。`'٣'` は `is_numeric()` ですが `to_digit(10)` は `None` です。
+
+## 文字列を組み立てる
+
+`+` は2つの文字列をつなげた新しい文字列を返します。`let mut` の変数には `line += 部分` と書けます。`line = line + 部分` と同じ意味です。文字や文字列のイテレータは `collect_string()` で1つの文字列にまとめます。
+
+```shiki
+fn main() effects { Console } {
+  let mut line = "id"
+  for n in 1..=3 {
+    line += "," + n.to_string()
+  }
+  println(line)
+  println("hello".chars().filter(fn(c: Char) { c != 'l' }).collect_string())
+  println(["a", "b", "c"].iter().collect_string())
+}
+```
+
+```text title="実行結果"
+id,1,2,3
+heo
+abc
+```
+
+区切り文字を挟むなら配列の `join(",")` も使えます。整数を `r` 進数の文字列にする `to_string_radix(r)` と逆向きの `Int.parse_radix(s, r)` は [整数の幅と範囲](../values/) にあります。
 
 ## 失敗したときの値を決める
 

@@ -9,16 +9,19 @@ use std::{
 use tempfile::{NamedTempFile, tempdir};
 
 const USAGE: &str =
-    "usage: shiki plot FILE.shiki|- -o FILE.{svg,pdf,eps,png,tiff} [--dpi 72..2400]";
-const HELP: &str = "Usage: shiki plot FILE.shiki|- -o FILE.{svg,pdf,eps,png,tiff} [--dpi 72..2400]
+    "usage: shiki plot FILE.shiki|- -o FILE.{svg,pdf,eps,png,tiff} [--dpi 72..2400] [--force]";
+const HELP: &str =
+    "Usage: shiki plot FILE.shiki|- -o FILE.{svg,pdf,eps,png,tiff} [--dpi 72..2400] [--force]
 
 Run FILE.shiki with the default policy, or read standard input with -, and
 write its single plot.publication figure to a new file. The output of
 plot.show and plot.svg is not accepted.
 
 Options:
-  -o FILE    Output path. The extension selects the format; the file must not exist.
+  -o FILE    Output path. The extension selects the format; the file must not
+             exist unless --force is given.
   --dpi N    Resolution for png and tiff, 72..2400 (default 600).
+  --force    Replace an existing regular file at the output path.
 
 External tools:
   svg              None.
@@ -96,9 +99,13 @@ fn export(args: &[String]) -> Result<(), String> {
     let Some((input, options)) = args.split_first() else {
         return Err(USAGE.into());
     };
-    let (mut output, mut dpi) = (None, None);
+    let (mut output, mut dpi, mut force) = (None, None, false);
     let mut it = options.iter();
     while let Some(key) = it.next() {
+        if key == "--force" && !force {
+            force = true;
+            continue;
+        }
         let value = it.next().ok_or(USAGE)?;
         match key.as_str() {
             "-o" if output.is_none() => output = Some(Path::new(value)),
@@ -119,13 +126,34 @@ fn export(args: &[String]) -> Result<(), String> {
     if !matches!(ext.as_str(), "svg" | "pdf" | "eps" | "png" | "tif" | "tiff") {
         return Err(USAGE.into());
     }
-    if path.exists() {
-        return Err("output already exists".into());
+    if path.is_symlink() || path.exists() && !(force && path.is_file()) {
+        return Err(if force || path.is_symlink() {
+            format!(
+                "{}: refusing to replace a directory, link or special file",
+                path.display()
+            )
+        } else {
+            format!(
+                "{}: output already exists; pass --force to replace it",
+                path.display()
+            )
+        });
     }
     let raw = read(input)?;
     let (svg, w, h) = shiki_interpreter::render_plot_json(raw.trim())?;
-    let mut tmp = NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
-        .map_err(|e| e.to_string())?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.is_dir() {
+        return Err(format!(
+            "cannot write {}: directory {} does not exist",
+            path.display(),
+            parent.display()
+        ));
+    }
+    let mut tmp = NamedTempFile::new_in(parent)
+        .map_err(|e| format!("cannot write {}: {}", path.display(), e.kind()))?;
     if ext == "svg" {
         tmp.write_all(svg.as_bytes()).map_err(|e| e.to_string())?;
     } else {
@@ -168,7 +196,11 @@ fn export(args: &[String]) -> Result<(), String> {
         let mut file = fs::File::open(cwd.join(name)).map_err(|e| e.to_string())?;
         io::copy(&mut file, &mut tmp).map_err(|e| e.to_string())?;
     }
-    tmp.persist_noclobber(path)
-        .map_err(|e| e.error.to_string())?;
+    if force {
+        tmp.persist(path)
+    } else {
+        tmp.persist_noclobber(path)
+    }
+    .map_err(|e| format!("{}: {}", path.display(), e.error))?;
     Ok(())
 }

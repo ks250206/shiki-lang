@@ -386,16 +386,21 @@ fn fail(d: Diagnostic) -> ! {
         if sig.function.asynchronous {
             writeln!(
                 out,
-                "fn main(){{let value=must(portable::block_on(task({main:?},vec![],0)));"
+                "fn main(){{big_stack(shiki_main)}}\nfn shiki_main(){{let value=must(portable::block_on(task({main:?},vec![],0)));"
             )
             .unwrap();
         } else {
-            writeln!(out, "fn main(){{let value=dispatch({main:?},vec![],0);").unwrap();
+            writeln!(
+                out,
+                "fn main(){{big_stack(shiki_main)}}\nfn shiki_main(){{let value=dispatch({main:?},vec![],0);"
+            )
+            .unwrap();
         }
-        // Both entry kinds report an `Err` from `Result[Unit, String]` as SHK-R011.
-        if matches!(&sig.result, crate::Ty::Result(t,e) if **t==crate::Ty::Unit && **e==crate::Ty::String)
-        {
+        // Both entry kinds report any `Err` or `None` from main as SHK-R011 (ADR 0114).
+        if matches!(&sig.result, crate::Ty::Result(..)) {
             writeln!(out, r#"if variant(&value,"Err"){{fail(Diagnostic::new("SHK-R011",{:?},part(&value,0).to_string()))}}"#, sig.function.name.span).unwrap();
+        } else if matches!(&sig.result, crate::Ty::Option(_)) {
+            writeln!(out, r#"if variant(&value,"None"){{fail(Diagnostic::new("SHK-R011",{:?},"main returned None".to_string()))}}"#, sig.function.name.span).unwrap();
         } else {
             out.push_str("let _=value;");
         }
@@ -632,6 +637,46 @@ impl Lower<'_> {
                 }
                 checks.join("||")
             }
+            PatKind::Struct(_, fields, _) => {
+                let mut check = String::from("true");
+                for (name, sub) in fields {
+                    let cond = self.pattern(sub, &format!("member({v},{:?})", name.text), bindings);
+                    write!(check, "&&({cond})").unwrap();
+                }
+                check
+            }
+            PatKind::Range(..) => {
+                let (lo, hi, inclusive) = p.kind.range().expect("checked range bounds");
+                format!("within({v},{},{},{inclusive})", lit(lo), lit(hi))
+            }
+            PatKind::Slice(prefix, rest, suffix) => {
+                let fixed = prefix.len() + suffix.len();
+                let mut check = if rest.is_some() {
+                    format!("elements({v})>={fixed}")
+                } else {
+                    format!("elements({v})=={fixed}")
+                };
+                for (i, sub) in prefix.iter().enumerate() {
+                    let cond = self.pattern(sub, &format!("&element({v},{i})"), bindings);
+                    write!(check, "&&({cond})").unwrap();
+                }
+                for (i, sub) in suffix.iter().enumerate() {
+                    let at = format!("&element({v},elements({v})-{})", suffix.len() - i);
+                    let cond = self.pattern(sub, &at, bindings);
+                    write!(check, "&&({cond})").unwrap();
+                }
+                if let Some(rest) = rest {
+                    let at = format!("&middle({v},{},{})", prefix.len(), suffix.len());
+                    let cond = self.pattern(rest, &at, bindings);
+                    write!(check, "&&({cond})").unwrap();
+                }
+                check
+            }
+            PatKind::At(n, inner) => {
+                let check = self.pattern(inner, v, bindings);
+                writeln!(bindings, "let mut {}=(*{v}).clone();", self.bind(n)).unwrap();
+                check
+            }
         }
     }
     fn stmt(&mut self, s: &Statement) -> String {
@@ -678,10 +723,12 @@ impl Lower<'_> {
             {
                 let id = local(&n.text);
                 match kind {
+                    // Only a string appends in place: any other `+`, including a
+                    // user `Add` the checker elaborated, takes the ordinary path.
                     crate::eval::SelfMut::StringAdd(arg) => format!(
-                        "{{let arg={};if matches!({id},V::Lit(Literal::String(_))){{{id}.string_append_in_place(arg);}}else{{{id}={};}}}}",
+                        "{{if matches!({id},V::Lit(Literal::String(_))){{let arg={};{id}.string_append_in_place(arg);}}else{{{id}={};}}}}",
                         self.expr(arg),
-                        self.binary(&format!("{id}.clone()"), "+", "arg", rhs.span)
+                        self.expr(rhs)
                     ),
                     crate::eval::SelfMut::Method(method, args) if args.len() == 2 => format!(
                         "{{let k={};let v={};match &{id}{{V::Map(..)=>{{{id}.map_insert_in_place(k,v,{:?})?;}},V::EnumMap(..)=>{{{id}.enum_map_set_in_place(k,v,{:?})?;}},_=>{{{id}=method({id}.clone(),{method:?},vec![k,v],d,{:?})?;}}}}}}",
@@ -872,6 +919,7 @@ impl Lower<'_> {
                 "F64.E" => lit(&Literal::Float(std::f64::consts::E)),
                 "Int.MIN" | "I64.MIN" => lit(&Literal::Int(i64::MIN)),
                 "Int.MAX" | "I64.MAX" => lit(&Literal::Int(i64::MAX)),
+                id if let Some(limit) = shiki_syntax::float_limit(id) => lit(&limit),
                 id if let Some(x) = self.checked.globals.fixed_limit(id) => {
                     lit(&Literal::Fixed(Box::new(x)))
                 }
@@ -919,6 +967,14 @@ impl Lower<'_> {
                     }
                     "Char.from_int" => {
                         format!("basics::char_from_int(({args})[0].integer(),{s:?})?")
+                    }
+                    "Array.filled" | "Array.from_fn" | "Int.parse_radix" | "F64.from_bits"
+                    | "panic" | "todo" | "unreachable"
+                        if !self.reference(id) =>
+                    {
+                        format!(
+                            "basics::static_builtin(&mut Engine(d),{id:?},&{args},{s:?}).unwrap()?"
+                        )
                     }
                     "Map.new" | "SortedMap.new" => "V::Map(Default::default(),1)".into(),
                     "Set.new" | "SortedSet.new" => "V::Set(Default::default())".into(),
@@ -1022,6 +1078,25 @@ impl Lower<'_> {
                 self.expr(i),
                 i.span
             ),
+            // A method of a String local reads its text in place rather than
+            // copying it, as the interpreter does, so `s.get(i)` over
+            // `0..<s.len()` stays linear.
+            Method(v, n, a)
+                if let Var(x) = &v.kind
+                    && self.locals.contains(&x.text)
+                    && !self.moved(v)
+                    && !n.text.starts_with('@')
+                    && a.iter().all(crate::eval::cannot_assign)
+                    && matches!(self.checked.type_at(v.span), Some(crate::Ty::String))
+                    && !self.checked.globals.identities.contains_key(&n.span) =>
+            {
+                format!(
+                    "{{let args={};match &{} {{V::Lit(Literal::String(t))=>operations::string_method(t,{:?},&args,{s:?})?,_=>unreachable!()}}}}",
+                    self.args(a),
+                    local(&x.text),
+                    n.text
+                )
+            }
             // A moved variable receiver is read after the arguments, as in
             // the interpreter (ADR 0105).
             Method(v, n, a)

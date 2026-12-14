@@ -49,8 +49,8 @@ async fn main() effects { Async, Network, LLM, Console } {
 
 ```text title="実行結果"
 permission denied: Ai.embed
-Err(permission denied: Ai.rerank)
-Err(permission denied: Ai.stream)
+Err("permission denied: Ai.rerank")
+Err("permission denied: Ai.stream")
 permission denied: Ai.tool
 ```
 

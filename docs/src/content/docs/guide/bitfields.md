@@ -31,10 +31,10 @@ fn main() effects { Console } {
 5
 139
 135
-Err(Status.mode: value does not fit in 3 bits)
-Err(Status: a field does not fit in its bits (mode: 3 bits, channel: 2 bits))
+Err("Status.mode: value does not fit in 3 bits")
+Err("Status: a field does not fit in its bits (mode: 3 bits, channel: 2 bits)")
 Ok(Status { channel: 2, mode: 5, ready: true })
-Err(Status: unused bits must be zero (mask 0x30))
+Err("Status: unused bits must be zero (mask 0x30)")
 ```
 
 `@bitfield(U8, lsb0)` は、背後の型が `U8` で、ビット 0 が最下位であることを表します。フィールドは宣言順に、前のフィールドの直後から並びます。
@@ -93,8 +93,8 @@ fn main() effects { Console } {
 [64, 185]
 2
 Ok(Fragment { dont_fragment: true, more_fragments: false, offset: 185 })
-Err(Fragment: unused bits must be zero (mask 0x8000))
-Err(Fragment: expected 2 bytes, got 1)
+Err("Fragment: unused bits must be zero (mask 0x8000)")
+Err("Fragment: expected 2 bytes, got 1")
 ```
 
 `to_bytes()` は `Array[Int]` を返し、`from_bytes(bytes)` は長さがちょうど `byte_len()` でない配列や、0 から 255 の外の要素を `Err` にします。
@@ -161,9 +161,9 @@ fn main() effects { Console } {
 [69, 0, 5, 220, 1, 0, 0, 0, 0]
 9
 true
-Err(Header: expected 9 bytes, got 8)
-Err(Header.urgent: expected byte 0 or 1)
-Err(Header: byte outside 0..255)
+Err("Header: expected 9 bytes, got 8")
+Err("Header.urgent: expected byte 0 or 1")
+Err("Header: byte outside 0..255")
 [69, 0, 5, 220, 2, 0, 0, 0, 0]
 ```
 

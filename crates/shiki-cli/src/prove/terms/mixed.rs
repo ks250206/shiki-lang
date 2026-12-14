@@ -761,7 +761,7 @@ fn verify(
                 }
             }
             None => {
-                item.reasons.push("proof tree: Z3 unavailable".into());
+                item.reasons.push("proof tree: z3 not found on PATH".into());
                 continue;
             }
         };
@@ -802,7 +802,8 @@ fn verify(
         let mut refused = false;
         for s in &solvers {
             let Some(version) = &s.version else {
-                item.reasons.push(format!("solver {}: unavailable", s.name));
+                item.reasons
+                    .push(format!("solver {}", crate::prove::solver_hint(s.name)));
                 continue;
             };
             let proven = if s.name == "z3" {

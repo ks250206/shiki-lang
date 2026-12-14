@@ -60,7 +60,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 ```text title="実行結果"
 2p3/2: 99.40 eV, FWHM 0.81 eV
 R^2 > 0.99: true
-[0.67, 0.33]
+["0.67", "0.33"]
 ```
 
 `xps.fit` の結果には、各ピークの値と標準誤差（固定したパラメーターは 0）、当てはめた範囲の背景、線ごとの曲線、包絡線、残差が入ります。`FitOptions` の `range` で範囲を絞り、`link_fwhm` ですべてのピークの FWHM をそろえます。`xps.plot_fit(s, result)` は結合エネルギーを右に向かって減少させた SVG を返します。

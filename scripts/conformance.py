@@ -53,7 +53,7 @@ def oracle():
         expected.extend([str(len(text)), str(len(text.encode()))])
         for i in [-1, 0, len(text)-1, len(text)]:
             lines.append(f"  println({literal}.get({i}))")
-            expected.append(f"Some({text[i]})" if 0 <= i < len(text) else "None")
+            expected.append(f"Some('{text[i]}')" if 0 <= i < len(text) else "None")
     # Compare independent Python iteration, including empty and singleton slices.
     def opt(x):
         return "None" if x is None else f"Some({x})"
@@ -146,18 +146,18 @@ def scalar_text(cli, work):
 [-9223372036854775808, 2, -2, 3]
 [0.125, 3, -1, 5]
 [2, 1, 2]
-Some(式AB)
+Some("式AB")
 Some(2)
-[🍎, 式]
-[式, 🍎]
+['🍎', '式']
+['式', '🍎']
 16
-[a, b]
+["a", "b"]
 STRASSEé
 |🍎|式|
 🍎🍎aa式式
-Some()
+Some("")
 {v =  1.25e-2} true
-[Some( 3.12), Some(1.0E1), Some(4.941e-324)]
+[Some(" 3.12"), Some("1.0E1"), Some("4.941e-324")]
 inside
 """.encode()
     targets = [*TARGETS, "js"]

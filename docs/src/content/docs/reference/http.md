@@ -47,7 +47,7 @@ async fn main() effects { Async, Network, Console } {
 ```
 
 ```text title="実行結果"
-Err(permission denied: Http.serve_once)
+Err("permission denied: Http.serve_once")
 ```
 
 上の結果は待受を許可しなかった場合です。`server.json` に `{"listen":["127.0.0.1:18081"]}` を保存します。ポートは 0 以外を指定します。
@@ -63,7 +63,7 @@ async fn main() effects { Async, Network, Console } {
 ```
 
 ```text title="実行結果"
-Err(permission denied: Http.get)
+Err("permission denied: Http.get")
 ```
 
 `client.json` に `{"network":["127.0.0.1:18081"]}` を保存します。サーバー用の `listen` と送信用の `network` は独立しています。

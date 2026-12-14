@@ -68,7 +68,7 @@ fn main() effects { Console } {
 "#;
     assert_eq!(
         shapes(main).unwrap(),
-        "(circle, 3)\n(rect, 6)\n(blob, 4)\n(blob, 0)\n13\nCircle { r: 1 }\n\
+        "(\"circle\", 3)\n(\"rect\", 6)\n(\"blob\", 4)\n(\"blob\", 0)\n13\nCircle { r: 1 }\n\
          [Circle { r: 1 }, Rect { h: 3, w: 2 }, Square(2), Dot]\n"
     );
 }
@@ -119,8 +119,8 @@ fn main() effects { Console } {
 "#;
     assert_eq!(
         shapes(main).unwrap(),
-        "3\n103\n4\n9\nrect\n6\nSome(blob)\ncircle\nOk(1)\n5\n\
-         [blob, circle, rect, circle, rect]\nSome(3)\n"
+        "3\n103\n4\n9\nrect\n6\nSome(\"blob\")\ncircle\nOk(1)\n5\n\
+         [\"blob\", \"circle\", \"rect\", \"circle\", \"rect\"]\nSome(3)\n"
     );
 }
 
@@ -154,7 +154,7 @@ fn objects_expose_only_trait_methods() {
         (
             "fn main() { let s: dyn Shape = Circle { r: 1.0 }; let _ = s.diameter() }",
             "SHK-T001",
-            "'diameter' is not defined for dyn Shape",
+            "no method 'diameter' on dyn Shape",
         ),
         (
             "fn main() { let s: dyn Shape = Circle { r: 1.0 }; let _ = s.r }",
@@ -596,7 +596,7 @@ fn main() effects { Console } {
 "#;
     assert_eq!(
         shapes(main).unwrap(),
-        "[circle, rect, blob]\n[circleblob, blobcircle]\n[4, 0]\n"
+        "[\"circle\", \"rect\", \"blob\"]\n[\"circleblob\", \"blobcircle\"]\n[4, 0]\n"
     );
     for (main, code, message) in [
         // The joined object keeps only the promises every branch makes.
@@ -650,7 +650,10 @@ fn main() effects { Console } {
   println(joined.iter().map(fn(x: dyn Shape) -> String { x.name() }).collect())
 }
 "#;
-    assert_eq!(shapes(main).unwrap(), "3\n[3, 6, 0, 12]\n[circle, blob]\n");
+    assert_eq!(
+        shapes(main).unwrap(),
+        "3\n[3, 6, 0, 12]\n[\"circle\", \"blob\"]\n"
+    );
     for (main, code, message) in [
         (
             "struct Plain {} fn main() { let _: Option[dyn Shape] = Some(Plain {}) }",
@@ -693,7 +696,7 @@ fn main() effects { Console } {
 "#;
     assert_eq!(
         shapes(main).unwrap(),
-        "Some(circle)\n[circle, rect]\n[blob, circle, rect]\n[circle, blob]\n[blob, rect]\n"
+        "Some(\"circle\")\n[\"circle\", \"rect\"]\n[\"blob\", \"circle\", \"rect\"]\n[\"circle\", \"blob\"]\n[\"blob\", \"rect\"]\n"
     );
     // Existing containers keep their element type: no covariance.
     for main in [

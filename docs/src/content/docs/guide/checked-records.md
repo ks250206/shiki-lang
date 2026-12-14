@@ -25,7 +25,7 @@ fn main() effects { Console } {
 
 ```text title="実行結果"
 3
-Err(Interval invariant failed)
+Err("Interval invariant failed")
 ```
 
 `Interval.try_from(lo, hi)` は宣言順に値を受け取り、`Result[Interval, String]` を返します。値を変更するときも新しい値を `try_from` に渡します。直接 `Interval { lo: 7, hi: 5 }` と書くと `SHK-T012` になります。フィールドの代入 `x.lo = 7` と更新構文 `Interval { lo: 7, ..x }` も条件を確かめずに値を作るので、同じく `SHK-T012` です。CSV や JSON はまず通常の構造体に読み込み、次に `try_from` を呼んでください。
@@ -53,7 +53,7 @@ fn main() effects { Console } {
 
 ```text title="実行結果"
 5
-Err(Batch invariant failed)
+Err("Batch invariant failed")
 ```
 
 総称型でも条件の型と純粋性は宣言時に検査され、実行時は渡した値ごとに条件を確かめます。空配列からは要素の型を推論できないので、2 回目は `[String]` を明示しました。アフィン構造体には不変条件を指定できません。

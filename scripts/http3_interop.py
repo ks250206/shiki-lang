@@ -89,7 +89,7 @@ async def main(cli):
                 if process.returncode is None:
                     process.kill()
                     await process.wait()
-            expected = b"Ok((404, [(x-tag, first), (x-tag, second)], [255, 0]))"
+            expected = b'Ok((404, [("x-tag", "first"), ("x-tag", "second")], [255, 0]))'
             if process.returncode or output.strip() != expected:
                 raise SystemExit(f"unexpected Shiki response: {output!r}")
             print(output.decode().strip())

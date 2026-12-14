@@ -52,16 +52,110 @@ fn lint_keeps_reasons_and_only_fixes_formatting() {
 #[test]
 fn api_documents_checked_contracts_without_claiming_solver_success() {
     let dir = tempdir().unwrap();
-    fs::write(dir.path().join("a.shiki"), PROGRAM).unwrap();
+    fs::write(
+        dir.path().join("a.shiki"),
+        format!(
+            "{}\npub fn shout() effects {{ Console }} {{ println(1) }}\n",
+            PROGRAM.replace("fn add", "pub fn add")
+        ),
+    )
+    .unwrap();
     let res = value(cli(dir.path(), &["doc", "a.shiki", "--format", "json"], 0));
     let f = &res["functions"][0];
     assert_eq!(f["documentation"], "Increase by one.");
     assert_eq!(f["status"], "typed");
     assert_eq!(f["requires"][0], "x < Int.MAX");
     assert_eq!(f["ensures"][0], "result > x");
+    // main is not pub, so it is not part of the API.
+    assert_eq!(res["functions"].as_array().unwrap().len(), 2, "{res}");
     assert_eq!(res["functions"][1]["effects"][0], "Console");
     let md = cli(dir.path(), &["doc", "a.shiki"], 0);
     assert!(String::from_utf8(md.stdout).unwrap().contains("## `add`"));
+}
+
+#[test]
+fn doc_covers_public_types_constants_and_every_package_module() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    cli(d, &["new", "geo", "--lib"], 0);
+    fs::write(
+        d.join("geo/src/lib.shiki"),
+        "/// A point.\npub struct Point { x: Int, y: Int }\nstruct Hidden { a: Int }\npub enum Color { Red, Green }\npub trait Area {\n  fn area(self: Self) -> Int\n}\nimpl Area for Point {\n  fn area(self: Self) -> Int { self.x * self.y }\n}\n/// The limit.\npub const LIMIT: Int = 10\nconst SECRET: Int = 1\nfn private() -> Int { SECRET }\npub fn origin() -> Point { Point { x: 0, y: private() } }\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("geo/src/shapes.shiki"),
+        "pub fn square(n: Int) -> Int { n * n }\nfn hidden() {}\n",
+    )
+    .unwrap();
+    let res = value(cli(d, &["doc", "geo", "--format", "json"], 0));
+    let names = |key: &str| -> Vec<String> {
+        res[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        names("types"),
+        ["lib.Point", "lib.Color", "lib.Area"],
+        "{res}"
+    );
+    assert_eq!(names("constants"), ["lib.LIMIT"], "{res}");
+    assert_eq!(
+        names("functions"),
+        ["lib.origin", "lib.Point.area", "shapes.square"],
+        "{res}"
+    );
+    assert_eq!(res["types"][0]["documentation"], "A point.");
+    assert_eq!(
+        res["types"][0]["signature"],
+        "pub struct Point { x: Int, y: Int }"
+    );
+    assert_eq!(
+        res["constants"][0]["signature"],
+        "pub const LIMIT: Int = 10"
+    );
+    let md = String::from_utf8(cli(d, &["doc", "geo"], 0).stdout).unwrap();
+    assert!(
+        md.contains("# Module `shapes`") && md.contains("## `shapes.square`"),
+        "{md}"
+    );
+    assert!(
+        !md.contains("Hidden") && !md.contains("SECRET") && !md.contains("hidden"),
+        "{md}"
+    );
+}
+
+#[test]
+fn lint_reports_unused_imports_and_locals_like_check() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("a.shiki"),
+        "import std.math\n\nfn add(a: Int) -> Int {\n  let unused = 3\n  let _ignored = 4\n  let mut never = 4\n  let mut changed = 1\n  changed = changed + never\n  // shiki-allow SHK-W003 kept for the example\n  let kept = 5\n  a + changed\n}\n\nfn main() effects { Console } {\n  println(add(1))\n}\n",
+    )
+    .unwrap();
+    let out = cli(d, &["lint", "a.shiki"], 1);
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "a.shiki:1:12: warning[SHK-W005]: unused import std.math\n\
+         a.shiki:4:7: warning[SHK-W003]: unused variable unused\n\
+         a.shiki:6:11: warning[SHK-W004]: variable never is never reassigned; remove mut\n"
+    );
+    let res = value(cli(d, &["lint", "a.shiki", "--format=json"], 1));
+    assert_eq!(res["suppressed"][0]["reason"], "kept for the example");
+    // A plain directory lints every file.
+    fs::write(d.join("b.shiki"), "fn f(x: Int) -> Int { 1 }\n").unwrap();
+    let out = cli(d, &["lint", "."], 1);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("b.shiki:1:6: warning[SHK-W001]: unused parameter x"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("a.shiki:4:7"), "{stderr}");
 }
 
 #[test]
@@ -126,6 +220,12 @@ fn debug_stops_before_evaluation_and_exposes_the_current_scope() {
     ));
     assert_eq!(stop["locals"]["n"], "41");
     assert_eq!(stop["line"], 11);
+    let past = cli(d, &["debug", "a.shiki", "--break", "999"], 1);
+    assert!(
+        String::from_utf8(past.stderr)
+            .unwrap()
+            .ends_with("error[SHK-D002]: line 999 is past the end of a.shiki (12 lines)\n")
+    );
     let limited = cli(d, &["debug", "a.shiki", "--steps", "2", "--format=json"], 1);
     assert_eq!(
         String::from_utf8(limited.stdout).unwrap().lines().count(),
@@ -181,6 +281,22 @@ fn newtype_helpers_are_not_source_functions_and_methods_have_owners() {
     )
     .unwrap();
     let report = value(cli(d, &["doc", "a.shiki", "--format=json"], 0));
+    // Sample is not pub, so its methods are not documented.
+    assert!(
+        !report["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["name"] == "Sample.read"),
+        "{report}"
+    );
+    fs::write(
+        d.join("a.shiki"),
+        include_str!("../../../examples/type_system.shiki")
+            .replace("struct Sample", "pub struct Sample"),
+    )
+    .unwrap();
+    let report = value(cli(d, &["doc", "a.shiki", "--format=json"], 0));
     assert!(
         report["functions"]
             .as_array()
@@ -207,6 +323,7 @@ fn doc_and_coverage_exclude_synthesized_default_helpers_and_auto_defaults() {
         .filter_map(|f| f["name"].as_str())
         .collect();
     assert_eq!(names, vec!["run"], "{report}");
+    assert_eq!(report["types"][0]["name"], "Opts", "{report}");
 
     let lcov_path = d.join("cov.lcov");
     cli(
@@ -225,4 +342,52 @@ fn doc_and_coverage_exclude_synthesized_default_helpers_and_auto_defaults() {
         !lcov.lines().any(|line| line.starts_with("DA:1,")),
         "unexpected coverage probe on struct declaration line:\n{lcov}"
     );
+}
+
+/// Every diagnostic code that the implementation can emit has advice.
+#[test]
+fn every_emitted_code_is_explainable() {
+    fn scan(dir: &Path, codes: &mut std::collections::BTreeSet<String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                scan(&path, codes);
+            } else if path
+                .extension()
+                .is_some_and(|e| ["rs", "in", "mjs", "py", "cs"].iter().any(|x| e == *x))
+            {
+                let text = fs::read_to_string(&path).unwrap_or_default();
+                for (i, _) in text.match_indices("SHK-") {
+                    let code = &text.as_bytes()[i + 4..];
+                    if code.len() >= 4
+                        && code[0].is_ascii_uppercase()
+                        && code[1..4].iter().all(u8::is_ascii_digit)
+                        && code.get(4).is_none_or(|b| !b.is_ascii_alphanumeric())
+                    {
+                        codes.insert(text[i..i + 8].to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut codes = std::collections::BTreeSet::new();
+    for krate in ["shiki-cli/src", "shiki-interpreter/src", "shiki-syntax/src"] {
+        scan(&root.join(krate), &mut codes);
+    }
+    assert!(codes.len() > 50, "{codes:?}");
+    let dir = tempdir().unwrap();
+    let missing: Vec<_> = codes
+        .iter()
+        .filter(|code| {
+            !Command::new(env!("CARGO_BIN_EXE_shiki"))
+                .current_dir(dir.path())
+                .args(["explain", code.as_str()])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        })
+        .collect();
+    assert!(missing.is_empty(), "codes without advice: {missing:?}");
 }

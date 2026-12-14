@@ -83,7 +83,7 @@ fn main() effects { Console } {
     );
     assert_eq!(
         out.stdout,
-        b"25\n[2, 2]\nErr(wrong row count)\nErr(non-finite numeric cell)\n"
+        b"25\n[2, 2]\nErr(\"wrong row count\")\nErr(\"non-finite numeric cell\")\n"
     );
 }
 #[test]

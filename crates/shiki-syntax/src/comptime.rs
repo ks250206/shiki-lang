@@ -796,7 +796,7 @@ impl Data {
         ExprKind::Lit(match self {
             Self::Int(n) => Literal::Int(*n),
             Self::Bool(b) => Literal::Bool(*b),
-            Self::Text(s) => Literal::String(s.to_string()),
+            Self::Text(s) => Literal::String(s.to_string().into()),
             Self::Unit => Literal::Unit,
             Self::Array(items) => {
                 return ExprKind::Array(

@@ -18,6 +18,7 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `affine struct Token { id: Int }` | [一度だけ使える値](../../guide/typestate/) |
 | `affine enum Slot[T] { Full(T), Vacant }` | [ハンドルを格納する列挙型](../../guide/typestate/#ハンドルを入れ物ごと渡す) |
 | `enum Color { Red, Green, Blue }` | 列挙型 |
+| `enum Shape { Rect { w: F64, h: F64 }, Empty }` | [フィールドに名前を付けた列挙子](../../guide/match/#フィールドに名前を付けた列挙子) |
 | `@derive(Eq, Hash, Ord, Default, Display)` | [標準トレイトの実装を生成する](../../next/traits/#標準トレイトと-derive) |
 | `@test` | [テスト関数の指定](../../guide/contracts/) |
 | `@test(cases = [(1, 2), (3, 4)], timeout_ms = 500, snapshot)` | [パラメーター化・タイムアウト・スナップショット](../../guide/contracts/#パラメーター化テスト) |
@@ -54,6 +55,8 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `@bitfield(U16Be, msb0) struct F { @bits(4) x: U8, ... }` | [ビットの配置を宣言する](../../guide/bitfields/) |
 | `@packet struct H { len: U16Be, ... }`、`H.from_bytes(bytes)` | [固定長のバイト列と変換する](../../guide/bitfields/#パケットを読み書きする) |
 | `fn(x: Int) { x * 2 }` | クロージャを作る |
+| `fn add((a, b): (Int, Int)) -> Int { a + b }` | [引数をパターンで受け取る](../../guide/functions/#引数をパターンで受け取る) |
+| `fn main() { fn helper() { ... } ... }` | [関数の中で関数を宣言する](../../guide/functions/#関数の中で関数を宣言する) |
 | `xs.iter().find(p)` | [条件を満たす最初の値を探す](../../next/iterator-search/) |
 | `xs.iter().try_fold(0, f)` | [最初のエラーで集約を止める](../../next/iterator-search/) |
 | `xs.iter().take(2).collect()` | [配列の先頭から最大2つの要素を集める](../../next/arrays/) |
@@ -62,6 +65,10 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `impl[T] Box[T] { ... }` | 総称型にメソッドを定義する |
 | `fn show[T: Named + Counted](x: T) { ... }` | 複数のトレイトを要求する |
 | `impl Rect { ... }` | 型固有のメソッドを定義する |
+| `impl P { fn new(x: Int) -> P { ... } }`、`P.new(1)` | [関連関数で値を作る](../../next/traits/#関連関数で値を作る) |
+| `trait Greeter: Named { ... }` | [親トレイトを要求する](../../next/traits/#親トレイトを要求する) |
+| `fn map[U](self: Self, f: fn(T) -> U) -> Box[U]` | [メソッドに型引数を付ける](../../next/traits/#メソッドに型引数を付ける) |
+| `struct Sorted[T: Ord] { items: Array[T] }` | [構造体の型引数に制約を付ける](../../next/traits/#構造体の型引数に制約を付ける) |
 | `impl From[Int] for Meters { ... }` | [型引数を持つトレイトを実装する](../../next/traits/#変換解析反復) |
 | `impl Mul[Vec2] for F64 { type Output = Vec2 ... }` | [演算子を定義する](../../next/traits/#演算子を定義する) |
 | `"42".parse[Int]()` / `T.default()` | [文字列の解析と既定値](../../next/traits/#標準トレイトと-derive) |
@@ -85,6 +92,8 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `n if n > 0 => n` | 分岐にガードを付ける |
 | `A \| B => ...`、`Some(1 \| 2)` | [複数のパターンをまとめる](../../guide/match/#複数のパターンをまとめる) |
 | `let Some(v) = x else { return }` | [一致しなければ抜ける](../../guide/match/#一致しなければ抜ける) |
+| `P { x, y: 0, .. }`、`1..=9`、`'a'..='z'`、`[first, ..rest]`、`n @ 1..=9` | [構造体・範囲・配列のパターン](../../guide/match/#構造体範囲配列のパターン) |
+| `let (mut a, mut b) = (1, 2)` | 書き換えられる複製として束縛する |
 | `'outer: for ...`、`break 'outer`、`continue 'outer` | [外側のループを抜ける](../../guide/match/#外側のループを抜ける) |
 | `xs.iter().map(fn(x) { x * 2 })` | [引数の型を省略したクロージャー](../../guide/functions/#引数の型を省略したクロージャー) |
 | `"""..."""`、`r"C:\dir"`、`r#"a "b""#` | [複数行の文字列と生文字列](../../guide/text/#複数行の文字列と生文字列) |

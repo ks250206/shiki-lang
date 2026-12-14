@@ -72,7 +72,7 @@ impl WidgetInput {
         Value::Lit(match self {
             Self::Int(n) => Literal::Int(*n),
             Self::F64(x) => Literal::Float(*x),
-            Self::Text(s) => Literal::String(s.clone()),
+            Self::Text(s) => Literal::String(s.clone().into()),
             Self::Bool(b) => Literal::Bool(*b),
         })
     }
@@ -122,7 +122,7 @@ impl Widgets {
     /// valid binding the function body runs and returns its default.
     pub(super) fn bind(&mut self, function: &str, args: &[Value]) -> Option<Value> {
         let text = |v: &Value| match v {
-            Value::Lit(Literal::String(s)) => Some(s.clone()),
+            Value::Lit(Literal::String(s)) => Some(String::clone(s)),
             _ => None,
         };
         let int = |v: &Value| match v {

@@ -1786,7 +1786,7 @@ fn bitfield_errors_are_proven_with_the_runtime_spelling_of_the_record() {
         .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "Err(Flags: unused bits must be zero (mask 0xf0))\nErr(Flags.b: value does not fit in 3 bits)\n"
+        "Err(\"Flags: unused bits must be zero (mask 0xf0)\")\nErr(\"Flags.b: value does not fit in 3 bits\")\n"
     );
 }
 

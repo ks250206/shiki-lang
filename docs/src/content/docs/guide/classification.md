@@ -186,7 +186,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 
 ```text title="実行結果"
 0.9632
-[0.6779, 0.7352]
+["0.6779", "0.7352"]
 0.8280
 ```
 
@@ -214,7 +214,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 
 ```text title="実行結果"
 1
-[1.000, 0.000]
+["1.000", "0.000"]
 2
 15.99
 ```
@@ -252,7 +252,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 0.667
 0.667
 0.75
-Err(ROC is undefined without both positive and negative labels)
+Err("ROC is undefined without both positive and negative labels")
 ```
 
 - `knn_classifier(rows, labels, classes, k, weights)` と `knn_regressor(rows, y, k, weights)` は訓練行を [`std.vector`](../rag/) の厳密な L2 索引に入れます。`neighbors` は距離順、同じ距離なら行番号順に k 件を返します。`learn.Uniform` は 1 件 1 票、`learn.InverseDistance` は距離の逆数で重み付けし、問い合わせと一致する点があればその点だけが投票します。票が同数なら小さいクラス番号を選びます。

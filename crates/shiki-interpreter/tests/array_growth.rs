@@ -53,7 +53,7 @@ fn main() effects { Console } {
     .unwrap();
     assert_eq!(
         out,
-        "[1, 2]\n[1, 2, 3, 4, 5]\n[0, 1, 2, 3, 4]\n[1, 2]\n[40]\ntrue\n[a, b]\n[[1], []]\n23\n"
+        "[1, 2]\n[1, 2, 3, 4, 5]\n[0, 1, 2, 3, 4]\n[1, 2]\n[40]\ntrue\n[\"a\", \"b\"]\n[[1], []]\n23\n"
     );
 }
 
@@ -79,17 +79,29 @@ fn main() effects { Console } {
 
 #[test]
 fn growth_still_enforces_the_value_depth_limit() {
-    let error = run(r#"
+    // Each round nests the array two levels deeper. Dropping the deep value
+    // recurses, so run on a large stack as the CLI does (ADR 0117).
+    let rounds = shiki_interpreter::VALUE_DEPTH_LIMIT / 2 + 1;
+    let error = std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(move || {
+            run(&r#"
 enum Tree { Leaf, Node(Array[Tree]) }
 fn main() effects { Console } {
   let mut items: Array[Tree] = [Leaf]
-  for _ in 0..<400 {
+  for _ in 0..<ROUNDS {
     let node = Node(items)
+    items = [Leaf]
     items = items.push(node)
   }
   println(items.len())
 }
-"#)
-    .unwrap_err();
+"#
+            .replace("ROUNDS", &rounds.to_string()))
+            .unwrap_err()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
     assert_eq!(error.code, "SHK-R005");
 }

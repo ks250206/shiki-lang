@@ -122,16 +122,50 @@ fn failed_assertion_fails_test_without_running_main() {
 
 #[test]
 fn deep_values_trap_before_recursive_drop_overflows() {
+    // Values may nest VALUE_DEPTH_LIMIT deep. Dropping, comparing and
+    // printing them recurses, so hosts run on a large stack (ADR 0117).
     let source = "enum List { End, Next(List) }
-        fn main() {
+        fn main() effects { Console } {
           let mut xs = End
-          let mut i = 0
-          while i < 10000 {
+          let mut i = 1
+          while i < LIMIT {
             xs = Next(xs)
             i += 1
           }
-        }";
-    assert_eq!(run(source).unwrap_err().code, "SHK-R005");
+          let ys = xs
+          println(xs == ys)
+          xs = Next(xs)
+        }"
+    .replace("LIMIT", &shiki_interpreter::VALUE_DEPTH_LIMIT.to_string());
+    let result = std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(move || {
+            let program = parse(&source).unwrap();
+            let mut out = vec![];
+            let code = check(&program).unwrap().run(&mut out).unwrap_err().code;
+            (String::from_utf8(out).unwrap(), code)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(result, ("true\n".to_owned(), "SHK-R005"));
+}
+
+#[test]
+fn recursion_reaches_the_call_depth_limit() {
+    // main is the first call, so sum can recurse LIMIT - 1 times.
+    let source = "fn sum(n: Int) -> Int { if n == 0 { 0 } else { n + sum(n - 1) } }
+        fn main() effects { Console } { println(sum(LIMIT - 2))\n println(sum(LIMIT - 1)) }"
+        .replace("LIMIT", &shiki_interpreter::CALL_DEPTH_LIMIT.to_string());
+    let program = parse(&source).unwrap();
+    let mut out = vec![];
+    let error = check(&program).unwrap().run(&mut out).unwrap_err();
+    let n = shiki_interpreter::CALL_DEPTH_LIMIT as i64 - 2;
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        format!("{}\n", n * (n + 1) / 2)
+    );
+    assert_eq!(error.code, "SHK-R005");
 }
 
 #[test]
@@ -341,7 +375,7 @@ fn inferred_generic_records_enums_and_tuples() {
     let src = include_str!("../../../examples/readings.shiki");
     assert_eq!(
         run(src).unwrap(),
-        "(0, x, Some(30))\n(2, z, Some(20))\n(10, 30)\n"
+        "(0, \"x\", Some(30))\n(2, \"z\", Some(20))\n(10, 30)\n"
     );
     let code = r#"
 struct Box[T] { value: T }
@@ -386,7 +420,7 @@ fn loop_control_keeps_scopes_and_checks_back_edges() {
     let src = include_str!("../../../tests/conformance/tuples.shiki");
     assert_eq!(
         run(src).unwrap(),
-        "(2, 式)\n(0, 3, p)\n[(0, (3, p)), (1, (1, q))]\n(2, 0)\n(3, 0)\n"
+        "(2, \"式\")\n(0, 3, \"p\")\n[(0, (3, \"p\")), (1, (1, \"q\"))]\n(2, 0)\n(3, 0)\n"
     );
     let bad = "fn main(){ let mut n=0; while n<1 invariant n==0; { n+=1; continue } }";
     assert_eq!(run(bad).unwrap_err().code, "SHK-R004");
@@ -399,7 +433,7 @@ fn branching_conformance_output_and_short_circuit_callbacks() {
     assert_eq!(
         run(src).unwrap(),
         concat!(
-            "9\nNone\n7\n3\n8\n16\nSome(5)\nSome(bad)\n3\n4\n",
+            "9\nNone\n7\n3\n8\n16\nSome(5)\nSome(\"bad\")\n3\n4\n",
             "3\n3\n3\n2\n1\n1\n0\ncleanup\n513\n8\n1\n-9223372036854775808\n-1\n"
         )
     );
@@ -419,7 +453,7 @@ fn branching_conformance_output_and_short_circuit_callbacks() {
         }"#;
     assert_eq!(
         run(src).unwrap(),
-        "None\nNone\n9\nSome(true)\nNone\nNone\n42\nErr(missing)\n"
+        "None\nNone\n9\nSome(true)\nNone\nNone\n42\nErr(\"missing\")\n"
     );
 }
 
@@ -543,8 +577,8 @@ fn field_assignment_copies_on_write_and_updates_in_place() {
     );
     assert_eq!(
         run(&src).unwrap(),
-        "Grid { cells: [Cell { f: 0.5, v: -3 }, Cell { f: 1.5, v: -5 }], name: g, origin: Cell { f: 0, v: 5 }, rows: [[9], [1]] }
-Grid { cells: [Cell { f: 0.5, v: 1 }, Cell { f: 1.5, v: 2 }], name: g, origin: Cell { f: 0, v: 0 }, rows: [[1, 2], [3]] }
+        "Grid { cells: [Cell { f: 0.5, v: -3 }, Cell { f: 1.5, v: -5 }], name: \"g\", origin: Cell { f: 0, v: 5 }, rows: [[9], [1]] }
+Grid { cells: [Cell { f: 0.5, v: 1 }, Cell { f: 1.5, v: 2 }], name: \"g\", origin: Cell { f: 0, v: 0 }, rows: [[1, 2], [3]] }
 [Cell { f: 0, v: 0 }]
 105
 hg
@@ -602,7 +636,7 @@ fn field_assignment_and_updates_follow_literal_rules() {
         ("let p = Cell { v: 1, f: 0.0 }; p.v = 2", "SHK-T004"),
         ("let mut p = Cell { v: 1, f: 0.0 }; p.w = 2", "SHK-N001"),
         ("let mut p = Cell { v: 1, f: 0.0 }; p.v = \"x\"", "SHK-T001"),
-        ("let mut p = grid(); p.name += \"x\"", "SHK-T001"),
+        ("let mut p = grid(); p.name -= \"x\"", "SHK-T001"),
         ("let mut t = (1, 2); t.0 = 3", "SHK-T001"),
         ("let mut x = 1; x.v = 2", "SHK-T001"),
         (
@@ -652,7 +686,7 @@ fn generic_updates_keep_the_type_and_generators_assign_fields() {
         println(q)
         println(counts().map(fn(p: Pair[Int, String]) { p.a }).collect())
     }";
-    assert_eq!(run(src).unwrap(), "Pair { a: 1, b: y }\n[0, 1, 3]\n");
+    assert_eq!(run(src).unwrap(), "Pair { a: 1, b: \"y\" }\n[0, 1, 3]\n");
     let changed = "struct Pair[A, B] { a: A, b: B }
     fn main() { let p = Pair { a: 1, b: \"x\" }; let q = Pair { b: 2, ..p } }";
     assert_eq!(run(changed).unwrap_err().code, "SHK-T001");
@@ -757,7 +791,7 @@ fn constants_are_literals_in_expressions_and_patterns() {
     }";
     assert_eq!(
         run(src).unwrap(),
-        "[limit, edge, edge, other]\n12 shiki 2 15\n1\n"
+        "[\"limit\", \"edge\", \"edge\", \"other\"]\n12 shiki 2 15\n1\n"
     );
 }
 
@@ -776,4 +810,41 @@ fn nested_closures_infer_through_annotated_and_nullary_outer_closures() {
         println(\"\"\"  hi\"\"\" + \"|\")
     }";
     assert_eq!(run(src).unwrap(), "[42, 42]\n[1, 2]\n  hi|\n");
+}
+
+#[test]
+fn long_flat_operator_chains_parse_check_and_run() {
+    // Each operator of a left-associative chain adds a tree level; 10,000
+    // terms stay within the syntax height limit (ADR 0117). The checker
+    // and evaluator walk the tree, so run on a stack as large as the CLI's.
+    let ints = vec!["1"; 10_000].join(" + ");
+    let words = vec!["\"ab\""; 3_000].join(" + ");
+    let tests = vec!["x > 0"; 2_000].join(" && ");
+    let source = format!(
+        "fn main() effects {{ Console }} {{\n  let x = {ints}\n  println(x)\n  println(({words}).len())\n  println({tests})\n}}"
+    );
+    let too_tall = format!(
+        "fn main() {{ let x = {} }}",
+        vec!["1"; shiki_syntax::SYNTAX_HEIGHT_LIMIT + 1].join(" + ")
+    );
+    let nested = format!(
+        "fn main() {{ let x = {}1{} }}",
+        "(".repeat(200),
+        ")".repeat(200)
+    );
+    let (out, tall, deep) = std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(move || {
+            (
+                run(&source).unwrap(),
+                parse(&too_tall).unwrap_err().message,
+                parse(&nested).unwrap_err().message,
+            )
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(out, "10000\n6000\ntrue\n");
+    assert_eq!(tall, "syntax tree depth limit exceeded");
+    assert_eq!(deep, "syntax nesting limit exceeded");
 }

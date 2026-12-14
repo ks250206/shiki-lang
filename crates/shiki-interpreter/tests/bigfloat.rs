@@ -26,7 +26,7 @@ fn main() effects {{ Console }} {{ println(test()) }}"#
 fn precision_controls_cancellation() {
     let source = include_str!("../../../examples/bigfloat.shiki");
     assert_eq!(shiki_syntax::format_source(source).unwrap(), source);
-    assert_eq!(run(source).unwrap(), "Ok(0)\nOk(1)\n");
+    assert_eq!(run(source).unwrap(), "Ok(\"0\")\nOk(\"1\")\n");
     let program = load(source, |_, _| Err(ErrorKind::NotFound.into())).unwrap();
     let checked = check(&program).unwrap();
     assert_eq!(checked.runtime_features(), ["exact"]);

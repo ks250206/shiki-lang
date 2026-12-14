@@ -74,7 +74,7 @@ fn spectra_are_validated_and_shifted_cropped_and_found() {
     assert_eq!(
         out,
         "true\ntrue\ntrue\ntrue\n[289.5, 288.5, 287.5, 286.5]\n([289, 288], [2, 3], 2)\n\
-         true\ntrue\nSome(4)\ntrue\n(O 1s, [531, 530.9, 530.8], [10, 12, 15])\ntrue\n"
+         true\ntrue\nSome(4)\ntrue\n(\"O 1s\", [531, 530.9, 530.8], [10, 12, 15])\ntrue\n"
     );
 }
 
@@ -211,8 +211,8 @@ fn vamas_blocks_become_binding_energy_spectra() {
     );
     assert_eq!(
         run(&body),
-        "(C 1s, [286.100, 285.600, 285.100], [10, 20, 30])\n\
-         (Si 2p, [100.000, 100.250, 100.500, 100.750], [1, 2, 3, 4])\n"
+        "(\"C 1s\", [\"286.100\", \"285.600\", \"285.100\"], [10, 20, 30])\n\
+         (\"Si 2p\", [\"100.000\", \"100.250\", \"100.500\", \"100.750\"], [1, 2, 3, 4])\n"
     );
     let excluded = vamas(&[("C 1s", "Binding Energy", 1.0, 1.0, 1, &[1.0, 2.0])], "1");
     let truncated = vamas(&[("C 1s", "Binding Energy", 1.0, 1.0, 1, &[1.0, 2.0])], "0");
@@ -228,9 +228,9 @@ fn vamas_blocks_become_binding_energy_spectra() {
     );
     assert_eq!(
         run(&body),
-        "Err(VAMAS parameter inclusion lists are not supported)\n\
-         Err(VAMAS block C 1s is truncated)\n\
-         Err(not a VAMAS file)\n"
+        "Err(\"VAMAS parameter inclusion lists are not supported\")\n\
+         Err(\"VAMAS block C 1s is truncated\")\n\
+         Err(\"not a VAMAS file\")\n"
     );
 }
 
@@ -460,7 +460,7 @@ fn fit_options_link_widths_restrict_the_range_and_reject_bad_models() {
     );
     assert_eq!(
         run(&body),
-        "true\ntrue\n(71, 71, 2)\nErr(pseudo-Voigt eta must be in 0..=1)\ntrue\ntrue\ntrue\n"
+        "true\ntrue\n(71, 71, 2)\nErr(\"pseudo-Voigt eta must be in 0..=1\")\ntrue\ntrue\ntrue\n"
     );
 }
 

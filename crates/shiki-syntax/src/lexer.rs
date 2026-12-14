@@ -477,11 +477,14 @@ pub(crate) fn literal(token: Token, source: &str, negative: bool) -> Fallible<Li
         Kind::String if s.starts_with('r') => {
             let hashes = s[1..].bytes().take_while(|&b| b == b'#').count();
             let body = &s[1 + hashes..s.len() - hashes];
-            Literal::String(if body.len() >= 6 && body.starts_with("\"\"\"") {
-                dedent(&body[3..body.len() - 3])
-            } else {
-                body[1..body.len() - 1].to_owned()
-            })
+            Literal::String(
+                if body.len() >= 6 && body.starts_with("\"\"\"") {
+                    dedent(&body[3..body.len() - 3])
+                } else {
+                    body[1..body.len() - 1].to_owned()
+                }
+                .into(),
+            )
         }
         Kind::String | Kind::Char => {
             let multiline = s.len() >= 6 && s.starts_with("\"\"\"");
@@ -537,7 +540,7 @@ pub(crate) fn literal(token: Token, source: &str, negative: bool) -> Fallible<Li
                 }
                 Literal::Char(c)
             } else {
-                Literal::String(text)
+                Literal::String(text.into())
             }
         }
         Kind::Int | Kind::Float => {
