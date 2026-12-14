@@ -1960,7 +1960,9 @@ impl Lower<'_> {
             | "top_k"
             | "bottom_k"
             | "top_k_by_key"
-            | "bottom_k_by_key" => Ok(format!(
+            | "bottom_k_by_key"
+            // collect() into Result/Option (#215).
+            | "@sequence" => Ok(format!(
                 "method($ctx, {v}, {}, [{args}], {bits}, {})",
                 quote(op),
                 site(span)
@@ -2083,8 +2085,6 @@ impl Lower<'_> {
                 } else if name == "@static" {
                     self.generic_statics = true;
                     format!("staticCall($ctx, {pos}, {a})")
-                } else if name == "@sequence" {
-                    format!("sequence({a}, {pos})")
                 } else if name == "@iterate" {
                     format!("iterateValue({a}, {pos})")
                 } else if self.variants.contains_key(tag) {

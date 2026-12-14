@@ -606,14 +606,6 @@ function staticCall(ctx, span, desc, member, ...args) {
 }
 // A lazy Iterator over a value implementing the standard Iterator trait.
 // collect() into Result[Array[T], E] or Option[Array[T]] (#215).
-function sequence(items, tag, span) {
-  const payloads = [];
-  for (const item of items) {
-    if (item.tag !== "Ok" && item.tag !== "Some") return item;
-    payloads.push(item.fields[0]);
-  }
-  return variant(tag, [array(payloads, span)], span);
-}
 function iterateValue(state, span) {
   return aggregate({ *iterate(ctx) {
     for (let s = state; ;) {
@@ -1918,6 +1910,15 @@ function method(ctx, v, op, args, bits, span) {
       return result;
     }
     case "collect": return array([...iterable(v, ctx)], span);
+    // collect() into Result/Option (#215): stops at the first Err or None.
+    case "@sequence": {
+      const payloads = [];
+      for (const item of iterable(v, ctx)) {
+        if (item.tag !== "Ok" && item.tag !== "Some") return item;
+        payloads.push(item.fields[0]);
+      }
+      return variant(a, [array(payloads, span)], span);
+    }
     case "fold": case "try_fold": {
       let acc = a;
       for (const x of iterable(v, ctx)) {

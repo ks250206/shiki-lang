@@ -1675,7 +1675,6 @@ impl Vm<'_> {
         Ok(match n.text.as_str() {
             "@static" => crate::hooks::static_call(self, args, span)?,
             "@iterate" => crate::hooks::iterate(args, span)?,
-            "@sequence" => crate::hooks::sequence(args, span)?,
             id if self.globals.complex_constructor(id) => crate::science::complex(&args),
             "Char.from_int" => crate::basics::char_from_int(args[0].integer(), span)?,
             "Map.new" | "SortedMap.new" => Value::Map(Default::default(), 1),

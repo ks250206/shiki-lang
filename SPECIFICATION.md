@@ -72,7 +72,7 @@ Shiki は、MoonBit に着想を得た静的型付き・式指向の汎用言語
 ~~~ebnf
 program       = [ module_decl ], { import_decl | declaration | sep } ;
 module_decl   = "module", path, sep ;
-import_decl   = "import", path, ( [ "as", ident ] | ".", "{", ident, { ",", ident }, "}" ), sep ;
+import_decl   = "import", path, ( [ "as", ident ] | ".", "{", ident, { ",", ident }, [ "," ], "}" ), sep ;
 path          = ident, { ".", ident } ;
 declaration   = { attribute }, [ "pub" ],
                 ( fn_decl | struct_decl | enum_decl | type_decl

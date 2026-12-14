@@ -7,7 +7,7 @@ use crate::development::{Finding, findings};
 fn unnecessary(code: &str) -> bool {
     matches!(
         code,
-        "SHK-W001" | "SHK-W003" | "SHK-W005" | "SHK-W006" | "SHK-W007"
+        "SHK-W001" | "SHK-W003" | "SHK-W005" | "SHK-W006" | "SHK-W007" | "SHK-W009"
     )
 }
 

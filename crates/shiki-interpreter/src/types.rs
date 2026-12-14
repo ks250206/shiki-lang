@@ -460,7 +460,8 @@ impl Inference {
             // expected payload or element types (#184).
             Ty::Option(item) => self.fixed_payload(item),
             Ty::Result(ok, err) => self.fixed_payload(ok) || self.fixed_payload(err),
-            Ty::Named(name, items) if name == TUPLE => items.iter().any(|t| self.fixed_payload(t)),
+            // A tuple, or a user generic type (`Tree[U8]`, `W[U8]`).
+            Ty::Named(_, items) => items.iter().any(|t| self.fixed_payload(t)),
             _ => false,
         }
     }
@@ -472,7 +473,8 @@ impl Inference {
             Ty::Fixed(_) => true,
             Ty::Array(item) | Ty::Option(item) => self.fixed_payload(item),
             Ty::Result(ok, err) => self.fixed_payload(ok) || self.fixed_payload(err),
-            Ty::Named(name, items) if name == TUPLE => items.iter().any(|t| self.fixed_payload(t)),
+            // A tuple, or a user generic type (`Tree[U8]`, `W[U8]`).
+            Ty::Named(_, items) => items.iter().any(|t| self.fixed_payload(t)),
             _ => false,
         }
     }
@@ -756,6 +758,8 @@ pub struct Globals<'a> {
     /// Targets of compound assignments whose right-hand side already holds
     /// the new value (#215); see [`Globals::assignment_op`].
     pub(crate) plain_assignments: HashSet<Span>,
+    /// See `Checked::redundant_arms`.
+    pub(crate) redundant_arms: Vec<Span>,
     /// Ends (file, offset) of integer literals written with `i64`.
     pub(crate) suffixed: HashSet<(usize, usize)>,
     pub records: HashMap<String, HashMap<String, Ty>>,

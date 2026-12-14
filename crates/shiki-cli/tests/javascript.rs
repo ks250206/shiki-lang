@@ -279,6 +279,7 @@ fn compare_execution_and_trap_spans() {
         "collection-loops",
         "int-euclid",
         "aliasing-updates",
+        "review-regressions",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

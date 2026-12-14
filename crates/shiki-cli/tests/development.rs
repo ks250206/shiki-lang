@@ -455,7 +455,7 @@ fn main() effects { Console } {
         (
             24,
             "SHK-W008",
-            "shiki-allow names unknown lint code SHK-W999",
+            "shiki-allow names unknown lint code SHK-W999; did you mean 'SHK-W009'?",
         ),
     ];
     let expected: Vec<(i64, String, String)> = expected
@@ -557,4 +557,41 @@ fn doc_names_members_by_their_type_and_hides_private_items() {
         !md.contains("leak") && !md.contains("Secret") && !md.contains("y: Int"),
         "{md}"
     );
+}
+
+#[test]
+fn lint_reports_unused_names_of_selective_imports() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("a.shiki"),
+        "import std.math.{pi, tau}\nimport std.order.{Reverse}\n\nfn main() effects { Console } {\n  println((tau(), Reverse(1)))\n}\n",
+    )
+    .unwrap();
+    let out = cli(d, &["lint", "a.shiki"], 1);
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "a.shiki:1:18: warning[SHK-W005]: unused import std.math.pi\n"
+    );
+}
+
+#[test]
+fn lint_reports_arms_after_exhaustive_integer_ranges() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    let src = "fn f(v: U8) -> Int {\n  match v {\n    0..=255 => 1,\n    _ => 2,\n  }\n}\n\nfn main() effects { Console } {\n  println(f(3))\n}\n";
+    fs::write(d.join("a.shiki"), src).unwrap();
+    // It still checks and runs: the arm is a warning, not an error.
+    cli(d, &["check", "a.shiki"], 0);
+    let out = cli(d, &["lint", "a.shiki"], 1);
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "a.shiki:4:5: warning[SHK-W009]: unreachable match arm: earlier integer ranges and literals match every value\n"
+    );
+    let allowed = src.replace(
+        "    _ => 2,",
+        "    // shiki-allow SHK-W009 kept for a wider type later\n    _ => 2,",
+    );
+    fs::write(d.join("a.shiki"), allowed).unwrap();
+    cli(d, &["lint", "a.shiki"], 0);
 }

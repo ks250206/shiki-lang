@@ -1051,7 +1051,6 @@ impl Lower<'_> {
                     }
                     "@static" => format!("hooks::static_call(&mut Engine(d),{args},{s:?})?"),
                     "@iterate" => format!("hooks::iterate({args},{s:?})?"),
-                    "@sequence" => format!("hooks::sequence({args},{s:?})?"),
                     "print" | "println" => {
                         format!("echo({args},{},false,d,{s:?})?", id == "println")
                     }

@@ -273,6 +273,13 @@ fn pattern_literals_and_payloads_take_the_matched_width() {
     let (code, message) = error("let v: U8 = 3\n let x = match v { 0..=254 => 1 }");
     assert_eq!(code, "SHK-M001");
     assert!(message.contains("missing `255`"), "{message}");
-    let (code, _) = error("let v: U8 = 3\n let x = match v { 0..=255 => 1, _ => 2 }");
-    assert_eq!(code, "SHK-M002");
+    // An arm that only the interval analysis finds unreachable is the lint
+    // SHK-W009, not an error: the program still checks and runs.
+    let src = "fn main() effects { Console } {\n  let v: U8 = 3\n  println(match v { 0..=255 => 1, _ => 2 })\n}";
+    let program = parse(src).unwrap();
+    let checked = check(&program).unwrap();
+    assert_eq!(checked.redundant_arms().len(), 1);
+    let mut out = vec![];
+    checked.run(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "1\n");
 }

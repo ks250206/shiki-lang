@@ -429,6 +429,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         macro_names: vec![],
         self_type: None,
         in_generator: false,
+        parens: std::collections::HashSet::new(),
         suffixed: vec![],
         declares_format,
         mutable_bindings: Default::default(),
@@ -591,7 +592,22 @@ fn header(p: &mut Parser<'_>) -> Fallible<(Option<String>, Vec<Import>)> {
                 if p.eat("{") {
                     // `import geo.shapes.{Point, origin}` (#216): a hidden
                     // alias that no source text can spell.
-                    names = p.list("}", Parser::name)?;
+                    p.nl();
+                    while !p.eat("}") {
+                        let name = p.name()?;
+                        if p.at("as") {
+                            return p.error(
+                                "a name imported in braces cannot be renamed; import the module with `import a.b as m` and write m.Name, or import the name as it is",
+                            );
+                        }
+                        names.push(name);
+                        p.nl();
+                        if p.eat("}") {
+                            break;
+                        }
+                        p.expect(",")?;
+                        p.nl();
+                    }
                     if names.is_empty() {
                         return p.error("expected a name to import");
                     }
@@ -605,14 +621,23 @@ fn header(p: &mut Parser<'_>) -> Fallible<(Option<String>, Vec<Import>)> {
             if names.is_empty() && p.eat("as") {
                 alias = p.name()?;
             }
-            if !p.aliases.insert(alias.text.clone()) {
-                return Err(Diagnostic::new(
-                    "SHK-N002",
-                    alias.span,
-                    "duplicate import alias",
-                ));
+            // `import geo.{A}` and `import geo.{B}` share one hidden alias.
+            if !names.is_empty()
+                && let Some(earlier) = imports
+                    .iter_mut()
+                    .find(|i: &&mut Import| !i.names.is_empty() && i.alias.text == alias.text)
+            {
+                earlier.names.extend(names);
+            } else {
+                if !p.aliases.insert(alias.text.clone()) {
+                    return Err(Diagnostic::new(
+                        "SHK-N002",
+                        alias.span,
+                        "duplicate import alias",
+                    ));
+                }
+                imports.push(Import { path, alias, names });
             }
-            imports.push(Import { path, alias, names });
             if !p.separators() && !p.at("") {
                 return p.error("expected separator after import");
             }
@@ -933,7 +958,9 @@ fn declarations(
                         let field = Name {
                             public,
                             text: i.to_string(),
-                            span: name.span,
+                            // The field's own type, so references to the
+                            // struct name do not include its fields.
+                            span: ty.span().unwrap_or(name.span),
                         };
                         fields.push((field, ty.clone()));
                         field_bits.push(None);
@@ -1740,6 +1767,9 @@ struct Parser<'a> {
     macro_names: Vec<Name>,
     self_type: Option<(String, Vec<Type>)>,
     in_generator: bool,
+    /// Spans of parenthesized expressions, so `if let P = (a && b)` keeps
+    /// `a && b` as the scrutinee instead of a let chain (#216).
+    parens: std::collections::HashSet<(usize, usize)>,
     /// Integer literal tokens written with `i64` (Program::suffixed).
     suffixed: Vec<Span>,
     /// Whether this file declares or imports a function named `format`,
@@ -3799,7 +3829,7 @@ impl<'a> Parser<'a> {
                         kind: Lit(Literal::Unit),
                         span: keyword,
                     });
-                    let (cond, guard) = Self::let_chain(cond);
+                    let (cond, guard) = self.let_chain(cond);
                     Self::let_match(cond, pattern, guard, yes, fallback)
                 } else {
                     If(Box::new(cond), Box::new(yes), no)
@@ -3861,7 +3891,7 @@ impl<'a> Parser<'a> {
                         kind: Break(None, None),
                         span: let_span,
                     };
-                    let (value, guard) = Self::let_chain(value);
+                    let (value, guard) = self.let_chain(value);
                     let choice = Self::let_match(value, pattern, guard, body, fallback);
                     While(
                         Box::new(Expr {
@@ -3923,6 +3953,8 @@ impl<'a> Parser<'a> {
                         Call(self.tuple(start, items.len())?.into(), items)
                     } else {
                         self.expect(")")?;
+                        let span = self.span(start);
+                        self.parens.insert((span.start, span.end));
                         inner.kind
                     }
                 }
@@ -4002,7 +4034,14 @@ impl<'a> Parser<'a> {
                 {
                     name.text = lifted.to_owned();
                 }
-                let type_args = self.call_types(&name, allow_struct);
+                let mut type_args = self.call_types(&name, allow_struct);
+                // `Self(0, 0)` and `Self` in an impl of a tuple or unit
+                // struct (#216).
+                if let Some(args) = self.positional_self(&mut name)
+                    && type_args.is_empty()
+                {
+                    type_args = args;
+                }
                 if self.eat("!") {
                     self.expect("(")?;
                     let args = self.list(")", |p| p.expr(0, true))?;
@@ -4353,15 +4392,17 @@ impl<'a> Parser<'a> {
                 start: hi.span.end,
                 ..hi.span
             };
+            // `hi.saturating_add(1)`: `xs[0..=Int.MAX]` is out of bounds,
+            // not an overflow.
             Expr {
                 span: hi.span,
-                kind: ExprKind::Binary(
-                    "+".into(),
+                kind: ExprKind::Method(
                     Box::new(hi),
-                    Box::new(Expr {
+                    name("saturating_add", one),
+                    vec![Expr {
                         span: one,
                         kind: ExprKind::Lit(Literal::Int(1)),
-                    }),
+                    }],
                 ),
             }
         } else {
@@ -4390,9 +4431,20 @@ impl<'a> Parser<'a> {
         )
     }
 
-    /// `if let P = v && c1 && c2` and `while let P = v && c`: the
-    /// conditions after the first `&&` guard the pattern and see its
-    /// bindings (#216). The leftmost operand is the matched value.
+    /// `Self` inside an impl of a tuple or unit struct names that struct;
+    /// returns the type arguments of `Self`.
+    fn positional_self(&self, name: &mut Name) -> Option<Vec<Type>> {
+        if name.text != "Self" || self.locals.contains(&name.text) {
+            return None;
+        }
+        let (target, args) = self.self_type.as_ref()?;
+        if !self.tuple_structs.contains(target) && !self.unit_structs.contains(target) {
+            return None;
+        }
+        name.text = target.clone();
+        Some(args.clone())
+    }
+
     /// The `:` after a const name, with a hint when the type is missing.
     fn const_colon(&mut self, name: &Name) -> Fallible<()> {
         if self.at(":") {
@@ -4408,11 +4460,15 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    fn let_chain(value: Expr) -> (Expr, Option<Expr>) {
+    /// `if let P = v && c1 && c2` and `while let P = v && c`: the
+    /// conditions after the first `&&` guard the pattern and see its
+    /// bindings (#216). The leftmost operand is the matched value.
+    /// A parenthesized scrutinee, `if let P = (a && b)`, is not split.
+    fn let_chain(&self, value: Expr) -> (Expr, Option<Expr>) {
         let mut conditions = vec![];
         let mut value = value;
         while let ExprKind::Binary(op, lhs, rhs) = value.kind {
-            if op != "&&" {
+            if op != "&&" || self.parens.contains(&(value.span.start, value.span.end)) {
                 value.kind = ExprKind::Binary(op, lhs, rhs);
                 break;
             }
@@ -4901,6 +4957,7 @@ impl<'a> Parser<'a> {
             PatKind::At(name, Box::new(inner))
         } else {
             let mut name = self.pattern_path()?;
+            self.positional_self(&mut name);
             if self.tuple_structs.contains(&name.text) && self.eat("(") {
                 // `P(x, 0)` matches the fields `0`, `1`, ... (#216).
                 let patterns = self.nested(|p| p.list(")", Self::pattern))?;

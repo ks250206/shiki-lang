@@ -29,8 +29,8 @@ fn main() effects { Console } {
 ### collect（FromIterator 相当）
 
 - `Iterator[Result[T, E]]` の `collect()` は、期待される型が `Result[Array[T], E]` なら、最初の `Err` か、すべての中身の配列を包んだ `Ok` を返す。`Iterator[Option[T]]` と `Option[Array[T]]` も同様に最初の `None` か `Some(配列)` を返す。
-- 期待される型は `let` の注釈、関数の戻り値（ブロックの末尾を含む）、引数などから決まる。期待される型がなければ従来どおり `Array[Result[T, E]]` を返す。
-- 型検査器は呼び出しを、配列に集めてから先頭の失敗を選ぶ実行時の補助関数 `@sequence` の呼び出しに置き換える。各ターゲットはこの補助関数を同じ規則で実装する。失敗した位置より後の要素も集めてから判定するので、`map` のコールバックの副作用は最後の要素まで起こる。
+- 期待される型は `let` の注釈、関数の戻り値（ブロックの末尾を含む）、関数の引数、構造体のフィールド、`if` と `match` の各分岐から決まる。`xs.iter().collect()?` は、`?` の後に `Array[T]` が期待され、関数の戻り値が `Result[_, E]`（`Option[_]`）なら、`Result[Array[T], E]`（`Option[Array[T]]`）に集めてから `?` を適用する。期待される型がなければ従来どおり `Array[Result[T, E]]` を返す。
+- 型検査器は呼び出しを、反復子のメソッド `@sequence` の呼び出しに置き換える。`@sequence` は反復子を先頭から一つずつ進め、最初の `Err`（`None`）でただちに止まってそれを返す（Rust の `FromIterator` と同じ）。そのため、失敗より後の要素に対する `map` のコールバックは呼ばれず、`cycle()` のような終わらない反復子も最初の失敗で止まる。各ターゲットはこの規則を同じように実装する。
 - 利用者が `FromIterator` を実装する仕組みは設けない。
 
 ### 演算子トレイトの複合代入
@@ -53,4 +53,4 @@ Issue #215 の次の項目は、この変更に含めない。
 
 ## 試験
 
-`tests/conformance/trait-collect-compound.shiki` をインタープリター、ネイティブ、WASM（`backends.rs`）と JavaScript（`javascript.rs`）で照合する。
+`tests/conformance/trait-collect-compound.shiki` と、失敗で止まることと期待される型の伝わり方を確かめる `tests/conformance/review-regressions.shiki` をインタープリター、ネイティブ、WASM（`backends.rs`）と JavaScript（`javascript.rs`）で照合する。

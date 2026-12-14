@@ -539,12 +539,30 @@ impl Scope<'_> {
         if self.selected.is_empty() || text.contains("::") {
             return None;
         }
-        let head = text.split('.').next()?;
+        // `Shape@Rect` is the payload struct of the variant `Shape.Rect`.
+        let head = text.split(['.', '@']).next()?;
         if self.local_counts.contains_key(head) {
             return None;
         }
         let alias = self.selected.get(head)?;
         Some(format!("{alias}::{text}"))
+    }
+
+    /// The owner of `owner.member(...)` written as `%alias::P` (or a `P`
+    /// imported by name) when its module exports the associated function
+    /// `P@member`.
+    fn associated_owner(&self, owner: &str, member: &str) -> Option<String> {
+        if self.locals.iter().any(|l| l == owner) {
+            return None;
+        }
+        let qualified = self.qualify(owner).unwrap_or_else(|| owner.to_owned());
+        let (alias, raw) = qualified.split_once("::")?;
+        let path = self.aliases.get(alias)?;
+        (raw.starts_with(char::is_uppercase)
+            && self.exports[path.as_str()]
+                .values
+                .contains_key(&format!("{raw}@{member}")))
+        .then_some(qualified)
     }
 
     fn resolve(&self, n: &mut Name, kind: &str) -> Fallible<()> {
@@ -1054,6 +1072,8 @@ impl Scope<'_> {
                     }
                 } else if !n
                     .text
+                    .rsplit_once("::")
+                    .map_or(n.text.as_str(), |(_, raw)| raw)
                     .split_once('.')
                     .is_some_and(|(_, member)| member.starts_with(char::is_lowercase))
                 {
@@ -1068,18 +1088,13 @@ impl Scope<'_> {
             }
             Method(v, member, args)
                 if let Var(owner) = &v.kind
-                    && let Some((alias, raw)) = owner.text.split_once("::")
-                    && raw.starts_with(char::is_uppercase)
-                    && self.aliases.get(alias).is_some_and(|path| {
-                        self.exports[path.as_str()]
-                            .values
-                            .contains_key(&format!("{raw}@{}", member.text))
-                    }) =>
+                    && let Some(qualified) = self.associated_owner(&owner.text, &member.text) =>
             {
                 // `geo.P.new(1)` calls the associated function `P@new` of
-                // module `geo` (ADR 0119).
+                // module `geo` (ADR 0119), and so does `P.new(1)` after
+                // `import geo.{P}` (#216).
                 let callee = Name {
-                    text: format!("{}@{}", owner.text, member.text),
+                    text: format!("{qualified}@{}", member.text),
                     span: Span {
                         end: member.span.end,
                         ..owner.span

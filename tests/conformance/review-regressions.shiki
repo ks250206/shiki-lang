@@ -1,0 +1,116 @@
+// Regressions from the review of #183, #184, #190 and #215 to #217:
+// parenthesized `&&` in `if let`, `Self` for tuple and unit structs,
+// range patterns with one fixed-width bound, lazy `collect()` into
+// Result/Option, collect targets from arguments, branches and `?`, arms
+// after an exhaustive integer range, and fixed-width generic constructors.
+const LIM: U8 = 200
+
+struct P(Int, Int)
+
+struct U
+
+struct W[T](T)
+
+enum Tree[T] {
+  Leaf(T),
+  Node(Array[Tree[T]]),
+}
+
+struct Holder {
+  r: Result[Array[Int], String],
+}
+
+impl P {
+  fn origin() -> Self {
+    Self(0, 0)
+  }
+
+  fn flip(self: Self) -> Self {
+    match self {
+      Self(a, b) => P(b, a),
+    }
+  }
+}
+
+impl U {
+  fn make() -> Self {
+    Self
+  }
+}
+
+fn bucket(v: U8) -> Int {
+  match v {
+    0..=LIM => 1,
+    _ => 2,
+  }
+}
+
+fn half(v: U8) -> Int {
+  match v {
+    0..=127u8 => 1,
+    128u8..=255 => 2,
+  }
+}
+
+fn takes(r: Result[Array[Int], String]) -> String {
+  format("{:?}", r)
+}
+
+fn checked(xs: Array[Result[Int, String]]) -> Result[Array[Int], String] {
+  let all: Array[Int] = xs.iter().collect()?
+  Ok(all)
+}
+
+fn chosen(flag: Bool, ys: Array[Option[Int]]) -> Option[Array[Int]] {
+  if flag {
+    ys.iter().collect()
+  } else {
+    Some([])
+  }
+}
+
+fn main() effects { Console } {
+  let a = true
+  let b = false
+  if let false = (a && b) {
+    println("parenthesized: matched")
+  } else {
+    println("parenthesized: not matched")
+  }
+  println((P.origin(), P(1, 2).flip(), U.make()))
+  println((bucket(3), bucket(201), half(200)))
+  // The callback stops at the first failure: 10 / (x + 1) never sees -1,
+  // and a cycled iterator ends.
+  let inverse = fn(x: Int) -> Result[Int, String] {
+    if x == 0 {
+      Err("zero")
+    } else {
+      Ok(10 / (x + 1))
+    }
+  }
+  let trap: Result[Array[Int], String] = [1, 0, -1].iter().map(inverse).collect()
+  println(trap)
+  let below = fn(x: Int) -> Result[Int, String] {
+    if x == 3 {
+      Err("three")
+    } else {
+      Ok(x)
+    }
+  }
+  let cycled: Result[Array[Int], String] = [1, 2, 3].iter().cycle().map(below).collect()
+  println(cycled)
+  let xs: Array[Result[Int, String]] = [Ok(1), Err("e1")]
+  println(takes(xs.iter().collect()))
+  let h = Holder { r: xs.iter().collect() }
+  println(h.r)
+  println((checked([Ok(1), Ok(2)]), checked(xs)))
+  println((chosen(true, [Some(1), None]), chosen(true, [Some(1)]), chosen(false, [])))
+  let v = 7u8
+  // shiki-allow SHK-W009 the fixture checks that an unreachable arm still runs
+  println(match v { 0u8..=255u8 => "all", _ => "other" })
+  let t: Tree[U8] = Tree.Leaf(3)
+  let w: W[U8] = W(3)
+  println((t, w))
+  let ns = [1, 2, 3]
+  println((ns[0..=1], "abc"[1..=1], ns[1..=0]))
+}

@@ -177,6 +177,13 @@ impl Checked<'_> {
         refs
     }
 
+    /// Match arms that earlier integer ranges and literals already cover
+    /// (`_` after `0..=255` on a U8). They are valid, but `shiki lint`
+    /// reports them as SHK-W009 (ADR 0138).
+    pub fn redundant_arms(&self) -> &[Span] {
+        &self.globals.redundant_arms
+    }
+
     /// See [`crate::types::Globals::assignment_op`].
     pub fn assignment_op<'o>(&self, target: &Name, op: &'o str) -> &'o str {
         self.globals.assignment_op(target, op)
@@ -440,6 +447,7 @@ fn infer_program<'a>(
     let defaults = globals.defaults.iter().map(|sig| (sig, false));
     let mut rewrites = HashMap::new();
     let mut plain_assignments = HashSet::new();
+    let mut redundant_arms = vec![];
     for (sig, imported) in functions.chain(methods).chain(defaults) {
         let f = sig.function;
         let mut required = std::collections::BTreeSet::new();
@@ -474,6 +482,7 @@ fn infer_program<'a>(
                 identities: &mut identities,
                 literals: &mut literals,
                 hint: None,
+                collect_targets: HashMap::new(),
                 tool_args: HashSet::new(),
                 streams: vec![],
                 stream_calls: vec![],
@@ -509,6 +518,7 @@ fn infer_program<'a>(
                 erased: false,
                 rewrites: HashMap::new(),
                 plain_assignments: vec![],
+                redundant_arms: vec![],
                 site: None,
                 witnesses: vec![],
                 performed: std::cell::Cell::new(0),
@@ -630,6 +640,7 @@ fn infer_program<'a>(
             }
             rewrites.extend(checker.finish_rewrites()?);
             plain_assignments.extend(checker.plain_assignments.drain(..));
+            redundant_arms.append(&mut checker.redundant_arms);
             // A generic stream function's I/O is attributed to the caller
             // that chose the concrete handle (ADR 0082).
             for (ty, bound, span, row) in &checker.stream_calls {
@@ -940,6 +951,9 @@ fn infer_program<'a>(
         .collect();
     globals.rewrites = rewrites;
     globals.plain_assignments = plain_assignments;
+    redundant_arms.sort_by_key(|s: &Span| (s.file, s.start));
+    redundant_arms.dedup();
+    globals.redundant_arms = redundant_arms;
     check_default_cycles(program, &globals, &types)?;
     let checked = Checked {
         #[cfg(not(target_family = "wasm"))]
@@ -1353,6 +1367,9 @@ struct Checker<'a> {
     // The expected type of the next inferred expression, if it can make an
     // integer literal fixed-width. infer() always takes it first.
     hint: Option<Ty>,
+    /// The expected Result or Option type of a `collect()` call, by the
+    /// span of its name (#215).
+    collect_targets: HashMap<Span, Ty>,
     tool_args: HashSet<Span>,
     // Handles passed to `Io` operations, the stream kind each needs and
     // the effect row active at the call.
@@ -1414,6 +1431,9 @@ struct Checker<'a> {
     /// Compound assignments whose elaborated right-hand side is the whole
     /// new value (`v += w` through a source operator trait, #215).
     plain_assignments: Vec<Span>,
+    /// Match arms that only the integer interval analysis finds
+    /// unreachable (ADR 0138), reported by `shiki lint` as SHK-W009.
+    redundant_arms: Vec<Span>,
     site: Option<(usize, Span)>,
     witnesses: Vec<(String, Ty, Span)>,
     // Effectful operations checked so far, handled ones included. A
@@ -1878,7 +1898,11 @@ impl Checker<'_> {
                 .find(|(name, _)| display_name(name) == owner)
                 .map(|(_, tags)| {
                     tags.iter()
-                        .map(|t| t.rsplit("::").next().unwrap_or(t).to_owned())
+                        .map(|t| {
+                            // `Light@Red` is the scoped tag of `Light.Red` (#183).
+                            let t = t.rsplit("::").next().unwrap_or(t);
+                            t.rsplit('@').next().unwrap_or(t).to_owned()
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1898,7 +1922,7 @@ impl Checker<'_> {
                     .variants
                     .iter()
                     .filter(|(_, (o, _))| display_name(o) == owner)
-                    .map(|(tag, _)| tag.clone()),
+                    .map(|(tag, _)| tag.rsplit('@').next().unwrap_or(tag).to_owned()),
             );
             if let Some(c) =
                 shiki_syntax::suggest::closest(member, members.iter().map(String::as_str))
@@ -2147,23 +2171,7 @@ impl Checker<'_> {
             self.trailing.insert(last.span);
         }
         self.set_hint(expected);
-        // `collect()` builds a Result or an Option of an Array when one is
-        // expected (#215).
-        let mut result = expr;
-        while let ExprKind::Block(_, Some(tail)) = &result.kind {
-            result = tail;
-        }
-        if let ExprKind::Method(_, name, args) = &result.kind
-            && name.text == "collect"
-            && args.is_empty()
-        {
-            let resolved = self.inf.resolve(expected);
-            if let Ty::Result(inner, _) | Ty::Option(inner) = &resolved
-                && matches!(**inner, Ty::Array(_))
-            {
-                self.hint = Some(resolved);
-            }
-        }
+        self.collect_hint(expr, expected);
         self.conversion_hint(expr, expected);
         let actual = self.flow_expr(expr, item)?;
         if actual != Ty::Never {
@@ -2176,8 +2184,47 @@ impl Checker<'_> {
     /// steer literals and coercions. Unification stays with the caller.
     pub(super) fn hinted(&mut self, expr: &Expr, expected: &Ty) -> Fallible<Ty> {
         self.set_hint(expected);
+        self.collect_hint(expr, expected);
         self.conversion_hint(expr, expected);
         self.expr(expr)
+    }
+
+    /// `collect()` builds a Result or an Option of an Array when one is
+    /// expected (#215), also as a block's value, in both branches of an
+    /// `if`, in match arms, and before `?` in a function that returns a
+    /// Result or an Option.
+    fn collect_hint(&mut self, expr: &Expr, expected: &Ty) {
+        let expected = self.inf.resolve(expected);
+        match &expr.kind {
+            ExprKind::Block(_, Some(tail)) => self.collect_hint(tail, &expected),
+            ExprKind::If(_, yes, no) => {
+                self.collect_hint(yes, &expected);
+                if let Some(no) = no {
+                    self.collect_hint(no, &expected);
+                }
+            }
+            ExprKind::Match(_, arms) => {
+                for arm in arms {
+                    self.collect_hint(&arm.body, &expected);
+                }
+            }
+            ExprKind::Try(inner) if matches!(expected, Ty::Array(_)) => {
+                let wrapped = match self.inf.resolve(&self.result) {
+                    Ty::Result(_, error) => Ty::Result(Box::new(expected), error),
+                    Ty::Option(_) => Ty::Option(Box::new(expected)),
+                    _ => return,
+                };
+                self.collect_hint(inner, &wrapped);
+            }
+            ExprKind::Method(_, name, args) if name.text == "collect" && args.is_empty() => {
+                if let Ty::Result(inner, _) | Ty::Option(inner) = &expected
+                    && matches!(**inner, Ty::Array(_))
+                {
+                    self.collect_targets.insert(name.span, expected);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// `value.into()` and `value.try_into()` take their target from the
@@ -2665,8 +2712,8 @@ impl Checker<'_> {
                             "SHK-T001",
                             name.span,
                             format!(
-                                "a compound assignment through an operator trait reads its target once; write the element out (`{0}[i] = {0}[i] {1} value`)",
-                                name.text,
+                                "a compound assignment through an operator trait reads its target once; write the element out (`{0} = {0} {1} value`)",
+                                written_place(name, path),
                                 &op[..op.len() - 1]
                             ),
                         ));
@@ -4224,6 +4271,25 @@ impl Checker<'_> {
         if let Some(op) = self.handler_operation(base, name) {
             return self.operation_handler(op, ty, args);
         }
+        // `x[lo..<hi]` is a call of `slice` whose expression starts at the
+        // bracket, after the receiver; an explicit `x.slice(lo, hi)` starts
+        // at the receiver. Range indexing is built in for Array and String
+        // only: a user type's `slice` method is not used by it (ADR 0140).
+        if name.text == "slice" && here.is_some_and(|(_, span)| span.start >= base.span.end) {
+            let resolved = self.inf.resolve(&ty);
+            if !matches!(
+                resolved,
+                Ty::Array(_) | Ty::Sized(..) | Ty::String | Ty::Var(_) | Ty::Never
+            ) {
+                return Err(Diagnostic::new(
+                    "SHK-T001",
+                    name.span,
+                    format!(
+                        "cannot slice {resolved} with a range; `x[lo..<hi]` works on Array and String only"
+                    ),
+                ));
+            }
+        }
         let ty = match self.trait_method(base, &ty, name, args, hint, here)? {
             traits::Resolved::Done(result) => return Ok(result),
             traits::Resolved::Receiver(receiver) => receiver,
@@ -4234,7 +4300,10 @@ impl Checker<'_> {
         if name.text == "collect"
             && args.is_empty()
             && let Ty::Iterator(item) = self.inf.resolve(&ty)
-            && let Some(expected) = hint.map(|h| self.inf.resolve(h))
+            && let Some(expected) = self
+                .collect_targets
+                .remove(&name.span)
+                .or_else(|| hint.map(|h| self.inf.resolve(h)))
             && let Some((tag, collected)) = match (&expected, self.inf.resolve(&item)) {
                 (Ty::Result(array, error), Ty::Result(..) | Ty::Var(_))
                     if matches!(**array, Ty::Array(_)) =>
@@ -4257,22 +4326,16 @@ impl Checker<'_> {
         {
             self.inf.unify(&item, &collected, name.span)?;
             let span = here.map_or(name.span, |(_, s)| s);
-            let items = traits::method(
+            // `@sequence` consumes the iterator lazily and stops at the
+            // first `Err` or `None`.
+            let replacement = traits::method(
                 self.elaborated(base),
-                "collect",
-                traits::at_end(span),
-                vec![],
-            );
-            let replacement = traits::call(
                 "@sequence",
                 span,
-                vec![
-                    items,
-                    Expr {
-                        span: traits::at_end(span),
-                        kind: ExprKind::Lit(Literal::String(tag.into())),
-                    },
-                ],
+                vec![Expr {
+                    span: traits::at_end(span),
+                    kind: ExprKind::Lit(Literal::String(tag.into())),
+                }],
             );
             if let Some((site, _)) = here {
                 self.rewrites.insert(site, replacement);
@@ -4519,7 +4582,7 @@ impl Checker<'_> {
                 arity(name, 1, args.len())?;
                 (vec![Int], quantity_power(*dim, &args[0])?)
             }
-            (Ty::Numeric(Numeric::Quantity(_)), "min" | "max") => {
+            (Ty::Numeric(Numeric::Quantity(own)), "min" | "max") => {
                 arity(name, 1, args.len())?;
                 let rhs = self.expr(&args[0])?;
                 if rhs != ty && rhs != Ty::Never {
@@ -4529,7 +4592,13 @@ impl Checker<'_> {
                         format!("expected {ty}, found {rhs}"),
                     ));
                 }
-                return Ok(rhs);
+                // The result keeps a Celsius or Fahrenheit origin of either
+                // side, so it cannot be scaled afterwards (#190).
+                let mut dim = *own;
+                if let Ty::Numeric(Numeric::Quantity(other)) = &rhs {
+                    dim.origin = own.origin.or(other.origin);
+                }
+                return Ok(Ty::Numeric(Numeric::Quantity(dim)));
             }
             (Ty::Numeric(Numeric::Quantity(_)), method)
                 if method == "value"
@@ -5952,7 +6021,13 @@ impl Checker<'_> {
                     && matches!(self.inf.resolve(&ty), Ty::Named(n, _)
                         if self.globals.enums.get(&n).is_some_and(Vec::is_empty));
                 if !uninhabited {
-                    coverage::check(self.globals, self.literals, arms, span)?;
+                    coverage::check(
+                        self.globals,
+                        self.literals,
+                        arms,
+                        span,
+                        &mut self.redundant_arms,
+                    )?;
                 }
                 if ty == Ty::Never || uninhabited {
                     Ty::Never
@@ -6268,6 +6343,23 @@ fn range_bounds(pat: &Pattern) -> Fallible<()> {
         (Literal::Int(a), Literal::Int(b)) => a.cmp(b),
         (Literal::Char(a), Literal::Char(b)) => a.cmp(b),
         (Literal::Fixed(a), Literal::Fixed(b)) => a.cmp(b),
+        // `0..=127u8` or `0..=LIMIT` with a U8 constant: the unsuffixed
+        // bound takes the other bound's width.
+        (Literal::Int(n), Literal::Fixed(f)) | (Literal::Fixed(f), Literal::Int(n)) => {
+            let Some(other) = f.width().from_int(*n) else {
+                return Err(Diagnostic::new(
+                    "SHK-T001",
+                    pat.span,
+                    format!("{n} is out of range for {}", f.width().name()),
+                ));
+            };
+            let fixed: &shiki_syntax::Fixed = f;
+            if matches!(lo, Literal::Int(_)) {
+                other.cmp(fixed)
+            } else {
+                fixed.cmp(&other)
+            }
+        }
         _ => {
             return Err(Diagnostic::new(
                 "SHK-T001",
@@ -6289,4 +6381,27 @@ fn range_bounds(pat: &Pattern) -> Fallible<()> {
         ));
     }
     Ok(())
+}
+
+/// `h.arr[0]` as the user wrote it, for hints; an index that is not a
+/// literal or a name reads `i`.
+fn written_place(name: &Name, path: &[Place]) -> String {
+    let mut text = name.text.clone();
+    for step in path {
+        match step {
+            Place::Field(f) => {
+                text.push('.');
+                text.push_str(&f.text);
+            }
+            Place::Index(i) => {
+                let index = match &i.kind {
+                    ExprKind::Lit(Literal::Int(n)) => n.to_string(),
+                    ExprKind::Var(v) => v.text.clone(),
+                    _ => "i".into(),
+                };
+                text.push_str(&format!("[{index}]"));
+            }
+        }
+    }
+    text
 }

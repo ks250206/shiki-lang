@@ -80,17 +80,25 @@ fn wild(span: Span) -> Pat {
 }
 
 fn normalize(globals: &Globals, widths: &Widths, p: &Pattern) -> Pat {
+    normalize_with(globals, widths, p, false)
+}
+
+/// `legacy` treats integer literals and ranges as opaque constructors, as
+/// the analysis did before ADR 0138, to tell which unreachable arms only
+/// the interval analysis finds.
+fn normalize_with(globals: &Globals, widths: &Widths, p: &Pattern, legacy: bool) -> Pat {
     let all = |ps: &[Pattern]| {
         ps.iter()
-            .map(|q| normalize(globals, widths, q))
+            .map(|q| normalize_with(globals, widths, q, legacy))
             .collect::<Vec<_>>()
     };
     let typed = |l: &Literal, span: Span| typed_literal(widths, l, span);
     let kind = match &p.kind {
         PatKind::Wild | PatKind::Bind(_) => Kind::Wild,
-        PatKind::At(_, inner) => return normalize(globals, widths, inner),
+        PatKind::At(_, inner) => return normalize_with(globals, widths, inner, legacy),
         PatKind::Lit(Literal::Bool(b)) => Kind::Ctor(Ctor::Bool(*b), vec![]),
         PatKind::Lit(Literal::Unit) => Kind::Ctor(Ctor::Unit, vec![]),
+        PatKind::Lit(l) if legacy => Kind::Ctor(Ctor::Opaque(format!("{l:?}")), vec![]),
         PatKind::Lit(l) => match integer_key(&typed(l, p.span)) {
             Some((n, min, max)) => Kind::Ctor(
                 Ctor::Ints {
@@ -104,7 +112,8 @@ fn normalize(globals: &Globals, widths: &Widths, p: &Pattern) -> Pat {
             None => Kind::Ctor(Ctor::Opaque(format!("{l:?}")), vec![]),
         },
         PatKind::Range(lo, hi, inclusive)
-            if let (PatKind::Lit(a), PatKind::Lit(b)) = (&lo.kind, &hi.kind)
+            if !legacy
+                && let (PatKind::Lit(a), PatKind::Lit(b)) = (&lo.kind, &hi.kind)
                 && let Some((a, min, max)) = integer_key(&typed(a, lo.span))
                 && let Some((b, ..)) = integer_key(&typed(b, hi.span)) =>
         {
@@ -144,10 +153,10 @@ fn normalize(globals: &Globals, widths: &Widths, p: &Pattern) -> Pat {
             let parts = order
                 .iter()
                 .map(|f| {
-                    fields
-                        .iter()
-                        .find(|(name, _)| name.text == *f)
-                        .map_or_else(|| wild(p.span), |(_, q)| normalize(globals, widths, q))
+                    fields.iter().find(|(name, _)| name.text == *f).map_or_else(
+                        || wild(p.span),
+                        |(_, q)| normalize_with(globals, widths, q, legacy),
+                    )
                 })
                 .collect();
             Kind::Ctor(Ctor::Record, parts)
@@ -801,25 +810,48 @@ fn check_flat(globals: &Globals, widths: &Widths, arms: &[Arm], span: Span) -> F
     Ok(())
 }
 
-pub fn check(globals: &Globals, widths: &Widths, arms: &[Arm], span: Span) -> Fallible<()> {
+/// Checks the arms of a match. An arm that only the integer interval
+/// analysis of ADR 0138 finds unreachable (`_` after `0..=255` on a U8)
+/// is not an error: its pattern span is added to `redundant` for the lint
+/// warning SHK-W009.
+pub fn check(
+    globals: &Globals,
+    widths: &Widths,
+    arms: &[Arm],
+    span: Span,
+    redundant: &mut Vec<Span>,
+) -> Fallible<()> {
     if arms.len() < 10_000 && arms.iter().all(|a| is_flat_pattern(widths, &a.pattern)) {
         return check_flat(globals, widths, arms, span);
     }
     let mut rows = vec![];
+    let mut legacy = vec![];
     let mut budget = 100_000;
     let limit = || Diagnostic::new("SHK-M003", span, "pattern coverage analysis limit exceeded");
     for arm in arms {
         let pattern = normalize(globals, widths, &arm.pattern);
         let row = vec![pattern.clone()];
+        let old = vec![normalize_with(globals, widths, &arm.pattern, true)];
         if !arm.implicit {
             if !useful(globals, &rows, row.clone(), &mut budget, 0).ok_or_else(limit)? {
-                return Err(unreachable_arm(arm));
+                if arm.let_else
+                    || !useful(globals, &legacy, old.clone(), &mut budget, 0).ok_or_else(limit)?
+                {
+                    return Err(unreachable_arm(arm));
+                }
+                redundant.push(arm.pattern.span);
+                if arm.guard.is_none() {
+                    rows.push(row);
+                    legacy.push(old);
+                }
+                continue;
             }
             dead_alternatives(globals, &rows, &pattern, &|p| p, &mut budget)
                 .ok_or_else(limit)??;
         }
         if arm.guard.is_none() {
             rows.push(row);
+            legacy.push(old);
         }
     }
     if useful(globals, &rows, vec![wild(span)], &mut budget, 0).ok_or_else(limit)? {

@@ -317,8 +317,37 @@ fn selective_imports_and_positional_structs() {
             "import geo.{flip}\nfn flip() {}\nfn main() {}",
             "'flip' is imported or declared twice",
         ),
+        ("import geo.{Pt as P}\nfn main() {}", "cannot be renamed"),
     ] {
         let error = run(entry, &[("geo", shapes)]).unwrap_err();
         assert!(error.message.contains(message), "{}", error.message);
     }
+}
+
+#[test]
+fn selected_names_keep_variants_and_associated_functions() {
+    let geo = "pub enum Shape { Rect { w: Int }, Dot }
+        pub fn mk() -> Shape { Shape.Rect { w: 7 } }
+        pub struct Holder { pub v: Int }
+        impl Holder { pub fn new(v: Int) -> Holder { Holder { v } } }
+        pub enum Dir { N, S }
+        impl Dir { pub fn all() -> Array[Dir] { [Dir.N, Dir.S] } }";
+    let other = "pub struct Pt(Int, Int)";
+    // Struct-form variants, associated functions, two selections from one
+    // module, and a selection over several lines with a trailing comma.
+    let entry = "import geo.{Shape, mk}
+        import geo.{
+          Holder,
+          Dir,
+        }
+        import a.b.{Pt}
+        fn main() effects { Console } {
+          let s = Shape.Rect { w: 5 }
+          match mk() { Shape.Rect { w } => println(w), Shape.Dot => println(0) }
+          println((s, Holder.new(3), Dir.all(), Pt(1, 2)))
+        }";
+    assert_eq!(
+        run(entry, &[("geo", geo), ("a.b", other)]).unwrap(),
+        "7\n(Rect { w: 5 }, Holder { v: 3 }, [N, S], Pt(1, 2))\n"
+    );
 }

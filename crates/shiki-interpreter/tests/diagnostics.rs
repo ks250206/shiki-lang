@@ -942,6 +942,9 @@ fn methods_and_temperatures_name_the_fix() {
         "1.0 / t",
         "t.powi(2)",
         "Quantity[F64, Joule / Kelvin](1.0) * t",
+        // min/max keep the shifted scale of either operand.
+        "t.max(Quantity[F64, Kelvin](300.0)) * 2.0",
+        "Quantity[F64, Kelvin](300.0).min(t) * 2.0",
     ] {
         let program = format!(
             "fn main() effects {{ Console }} {{\n  let t = Quantity[F64, Celsius](20.0)\n  println({scaled})\n}}"
@@ -1034,4 +1037,69 @@ fn compound_assignment_through_operator_traits_rejects_indexed_targets() {
     let src = "struct V { x: Int }\nimpl Add for V {\n  type Output = Int\n  fn add(self: Self, o: V) -> Int { self.x + o.x }\n}\nfn main() {\n  let mut v = V { x: 1 }\n  v += V { x: 2 }\n}";
     let (code, _) = message(src);
     assert_eq!(code, "SHK-T001");
+}
+
+#[test]
+fn review_findings_name_the_user_program() {
+    // Variant suggestions use the enum's own spelling, not its scoped
+    // internal name.
+    let variant = "enum Color { Red, Green }\nenum Light { Red, Yellow }\nfn main() effects { Console } {\n  println(Light.Green)\n}";
+    assert_eq!(
+        message(variant),
+        (
+            "SHK-N001",
+            "unknown name 'Light.Green'; expected one of 'Light.Red' or 'Light.Yellow'".into()
+        )
+    );
+    // The compound assignment hint writes out the actual target.
+    let compound = "struct V { x: Int }\nimpl Add for V {\n  type Output = V\n  fn add(self: Self, o: V) -> V { V { x: self.x + o.x } }\n}\nstruct H { arr: Array[V] }\nfn main() {\n  let mut h = H { arr: [V { x: 1 }] }\n  h.arr[0] += V { x: 2 }\n}";
+    assert_eq!(
+        message(compound).1,
+        "a compound assignment through an operator trait reads its target once; write the element out (`h.arr[0] = h.arr[0] + value`)"
+    );
+    // `..=` up to Int.MAX is out of bounds, not an overflow.
+    let slice =
+        "fn main() effects { Console } {\n  let xs = [1, 2, 3]\n  println(xs[0..=Int.MAX])\n}";
+    assert_eq!(
+        message(slice),
+        ("SHK-R003", "slice range out of bounds".into())
+    );
+    // Range indexing is built in for Array and String only.
+    let map =
+        "fn main() effects { Console } {\n  let m = Map.new().insert(1, 2)\n  println(m[1..<3])\n}";
+    assert_eq!(
+        message(map),
+        (
+            "SHK-T001",
+            "cannot slice Map[Int, Int] with a range; `x[lo..<hi]` works on Array and String only"
+                .into()
+        )
+    );
+    let user = "struct Bag { items: Array[Int] }\nimpl Bag {\n  fn slice(self: Bag, a: Int, b: Int) -> Option[Array[Int]] { self.items.slice(a, b) }\n}\nfn main() effects { Console } {\n  let g = Bag { items: [1, 2] }\n  println(g.slice(0, 1))\n  println(g[0..<1])\n}";
+    assert_eq!(
+        message(user),
+        (
+            "SHK-T001",
+            "cannot slice Bag with a range; `x[lo..<hi]` works on Array and String only".into()
+        )
+    );
+    // An untyped bound of a fixed-width range pattern is checked at the
+    // scrutinee's width.
+    let bound = "fn f(v: U8) -> Int { match v { 0..=300 => 1, _ => 2 } }\nfn main() {}";
+    assert_eq!(
+        message(bound),
+        (
+            "SHK-T001",
+            "integer literal 300 is out of range for U8 (0..=255)".into()
+        )
+    );
+    // A repeated literal arm stays an error; only arms that the integer
+    // range analysis alone finds unreachable become the lint SHK-W009.
+    let repeated = "fn f(v: Int) -> Int { match v { 1 => 1, 1 => 2, _ => 3 } }\nfn main() {}";
+    assert_eq!(message(repeated).0, "SHK-M002");
+    let ranged =
+        "fn f(v: U8) -> Int { match v { 0..=9 => 1, 10..=255 => 2, _ => 3 } }\nfn main() {}";
+    let program = load(ranged, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let checked = check(&program).unwrap();
+    assert_eq!(checked.redundant_arms().len(), 1);
 }

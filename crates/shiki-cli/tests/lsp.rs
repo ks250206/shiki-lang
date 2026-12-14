@@ -1576,3 +1576,63 @@ fn untitled_documents_do_not_import_files_from_their_made_up_directory() {
         "{report}"
     );
 }
+
+#[test]
+fn selective_imports_are_judged_by_each_selected_name() {
+    // Every selected name used: no warning and no quick fix.
+    let used =
+        "import std.math.{pi, tau}\nfn main() effects { Console } {\n  println(pi() + tau())\n}\n";
+    let all = json!({"start":{"line":0,"character":0},"end":{"line":3,"character":0}});
+    let result = editor_session(
+        used,
+        false,
+        vec![(
+            "textDocument/codeAction",
+            json!({"range":all,"context":{"diagnostics":[]}}),
+        )],
+    );
+    assert_eq!(result[1], json!([]), "{result:?}");
+    // One unused name: the fix removes only that name.
+    let src = "import std.math.{pi, tau}\nfn main() effects { Console } {\n  println(tau())\n}\n";
+    let result = editor_session(
+        src,
+        false,
+        vec![(
+            "textDocument/codeAction",
+            json!({"range":all,"context":{"diagnostics":[]}}),
+        )],
+    );
+    let edit = &result[1][0]["edit"]["changes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()[0];
+    assert_eq!(edit["newText"], "");
+    assert_eq!(edit["range"]["start"], loc(src, "pi,"));
+    assert_eq!(edit["range"]["end"], loc(src, "tau}"));
+}
+
+#[test]
+fn references_to_a_tuple_struct_name_skip_its_positional_fields() {
+    let src = "struct Pair(Int, String)\n\nfn main() effects { Console } {\n  let p = Pair(1, \"x\")\n  println((p, p.0))\n}\n";
+    let result = editor_session(
+        src,
+        false,
+        vec![(
+            "textDocument/references",
+            json!({"position":loc(src,"Pair("),"context":{"includeDeclaration":true}}),
+        )],
+    );
+    let starts: Vec<&Value> = result[1]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["range"]["start"])
+        .collect();
+    assert_eq!(
+        starts,
+        vec![&loc(src, "Pair("), &loc(src, "Pair(1")],
+        "{result:?}"
+    );
+}
