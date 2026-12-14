@@ -649,7 +649,7 @@ fn discarded_pure_values_are_rejected() {
         ),
         (
             "let xs = [2, 1]\nxs.iter().map(fn(x: Int) { x }).collect()\nprintln(xs)",
-            "the result of .collect(...) is discarded: it returns a new Array[Int] and has no effect; use the value, or write `let _ = ...` to discard it",
+            "the result of .collect(...) is discarded: it returns a value of type Array[Int] and has no effect; use the value, or write `let _ = ...` to discard it",
         ),
         (
             "1 + 2\nprintln(1)",
@@ -681,6 +681,7 @@ fn first(s: String) -> Result[Int, String] {
 }
 struct C { n: Int }
 impl C { fn get(self: Self) -> Int { self.n } }
+struct H { f: fn(Int) -> Int }
 fn report() -> Int effects { Console } { println("captured"); 3 }
 fn main() effects { Console } {
     let mut count = 0
@@ -693,6 +694,17 @@ fn main() effects { Console } {
     if count == 0 { count += 1; true } else { false }
     let _ = 1 + 2
     Console.capture(report)
+    // Operations that stop on a bad value check it; a field holding a
+    // function is called like a method.
+    let xs = [1, 2]
+    let o: Option[Int] = Some(1)
+    let r: Result[Int, String] = Ok(1)
+    xs[1]
+    o.unwrap()
+    o.expect("present")
+    r.unwrap()
+    10 / xs[0]
+    H { f: fn(x: Int) { x + 1 } }.f(1)
     println(first("x"))
     println(count)
 }
@@ -859,7 +871,7 @@ fn format_fields_are_checked() {
         (
             "println(format(\"{:1$}\", 5, 2.0))",
             "SHK-T001",
-            "a width or precision argument (`N$`) must be an Int",
+            "a width or precision argument (`N$`) must be an integer",
         ),
         (
             "println(format(\"{:g}\", 5))",
@@ -887,6 +899,18 @@ fn format_fields_are_checked() {
     // A name in a template points into the literal.
     let d = diagnose(&body("println(format(\"a {nope}\"))"));
     assert_eq!((d.span.start, d.span.end), (53, 57));
+    // Escapes and the raw prefix count as written.
+    let d = diagnose(&body("println(format(\"\\n\\n\u{e9}{zz}\"))"));
+    assert_eq!((d.span.start, d.span.end), (57, 59));
+    let d = diagnose(&body("println(format(r#\"{yy}\"#))"));
+    assert_eq!((d.span.start, d.span.end), (53, 55));
+    // An `i64` suffix keeps a literal Int; an unsuffixed one adapts.
+    let suffixed = body("let x: I128 = 5\n  println(x == 1_0i64)");
+    assert_eq!(message(&suffixed).1, "expected I128, found Int");
+    assert_eq!(
+        run_output(&body("let x: I128 = 5\n  println(x == 1_0)")),
+        "false\n"
+    );
     // A file that declares its own format keeps its templates as written.
     let own = "fn format(t: String) -> String { t }\nfn main() effects { Console } { println(format(\"{x}\")) }";
     assert_eq!(run_output(own), "{x}\n");

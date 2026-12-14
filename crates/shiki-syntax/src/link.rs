@@ -181,6 +181,7 @@ pub fn load_package(
         entry.traits.extend(dep.traits);
         entry.impls.extend(dep.impls);
         entry.synthetic.extend(dep.synthetic);
+        entry.suffixed.extend(dep.suffixed);
     }
     // A bound on an imported trait gains its supertraits (ADR 0119).
     expand_supertraits(&mut entry.traits, &mut entry.functions, &mut entry.impls);

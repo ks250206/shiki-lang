@@ -111,6 +111,9 @@ pub struct Program {
     /// The synthetic spans of generated layout code (ADR 0108), each range
     /// with the name of the record that produced it.
     pub synthetic: Vec<(Span, Span)>,
+    /// Integer literal tokens written with the `i64` suffix, which keep the
+    /// Int type where an unsuffixed literal adopts a fixed width (ADR 0124).
+    pub suffixed: Vec<Span>,
 }
 
 /// `const NAME: Type = expr` evaluated at compile time (ADR 0099).
@@ -509,6 +512,11 @@ pub fn format_names(template: &str, count: usize) -> (String, Vec<(String, usize
                 let start = piece[..d]
                     .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
                     .map_or(0, |j| j + 1);
+                let mut start = start;
+                // `{:0width$}`: the zero flag comes before a named width.
+                if piece[start..d].starts_with('0') && identifier(&piece[start + 1..d]) {
+                    start += 1;
+                }
                 let word = &piece[start..d];
                 out.push_str(&piece[..start]);
                 if identifier(word) {

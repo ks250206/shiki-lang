@@ -27,7 +27,8 @@ Shiki の値は別名から書き換えられない。`push`・`insert`・`remov
 - 式の検査の中で、エフェクトを必要とする操作が 1 つもない。宣言したエフェクトの呼び出し、`effects { | e }` の行変数を持つ呼び出し、`Console.capture` などのハンドラーで処理したエフェクト、`await` はどれも数える。
 - アフィン型の値を消費しない（`close(handle)` は消費そのものが目的）。
 - `?`・`return`・`break`・`continue`・ループ・代入・`assert` を含まない。
-- 最上位が利用者の宣言した関数・メソッド（トレイトのメソッドを含む）・局所の関数値の呼び出しではない。本体の契約や `assert` を確かめるために呼ぶことがある（試験の `f(0)` など）。対象は組み込みの演算・メソッド・構築子・リテラル・変数・フィールド・添字と、それらを組み合わせた `if`・`match`・ブロック。
+- 最上位が利用者の宣言した関数・メソッド（トレイトのメソッドを含む）・局所の関数値の呼び出しではない。本体の契約や `assert` を確かめるために呼ぶことがある（試験の `f(0)` など）。関数型のフィールドの呼び出し（`h.f(1)`）も関数値の呼び出しとして扱う。対象は組み込みの演算・メソッド・構築子・リテラル・変数・フィールドと、それらを組み合わせた `if`・`match`・ブロック。
+- 不正な値で停止する操作を含まない。添字（`xs[i]`）、除数がリテラルでない `/`・`%`、`unwrap`・`expect`・`unwrap_err`・`expect_err` は、値が正しいことを確かめるために文として書くことがある。
 
 値を返す更新メソッドをレシーバーの変数に対して呼び、結果がレシーバーと同じ型のときは、`xs = xs.push(...)` と書くよう案内する。変数が `mut` でなければ `let mut` の宣言も案内する。そのほかは「値を使うか `let _ = ...` で捨てる」と案内する。
 
@@ -46,4 +47,4 @@ Shiki の値は別名から書き換えられない。`push`・`insert`・`remov
 
 ## 試験
 
-`crates/shiki-interpreter/tests/diagnostics.rs` の `discarded_pure_values_are_rejected` が、更新メソッド・演算・`if` の値の報告と案内文、エフェクト・`Unit`・`?`・代入・`let _`・宣言した関数・ハンドラー・行変数を持つ呼び出しが通ることを確かめる。`tests/compile-fail/discarded_push.shiki` は `shiki check --format json` の番号を確かめる。`affine.rs` の既存の試験は、消費を伴う呼び出しが対象外であることを確かめる。
+`crates/shiki-interpreter/tests/diagnostics.rs` の `discarded_pure_values_are_rejected` が、更新メソッド・演算・`if` の値の報告と案内文、エフェクト・`Unit`・`?`・代入・`let _`・宣言した関数・関数型のフィールド・停止しうる操作（添字・`unwrap` など）・ハンドラー・行変数を持つ呼び出しが通ることを確かめる。`tests/compile-fail/discarded_push.shiki` は `shiki check --format json` の番号を確かめる。`affine.rs` の既存の試験は、消費を伴う呼び出しが対象外であることを確かめる。

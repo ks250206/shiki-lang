@@ -1,0 +1,52 @@
+// ADR 0123 and 0124: review fixes for format, to_string and literals.
+struct L { name: String }
+impl Display for L { fn to_string(self: Self) -> String { "<" + self.name + ">" } }
+struct M { c: Int }
+struct Money { cents: Int }
+impl Money {
+  // A method named `format` keeps named fields working in the file.
+  fn format(self: Self) -> String { format("{}.{:02}", self.cents / 100, self.cents % 100) }
+}
+
+// Generic functions show a Char as a Char and use Display like to_string.
+fn dbg[T](x: T) -> String { format("{:?}|{}", x, x) }
+fn ts[T](x: T) -> String { x.to_string() }
+fn show[T](x: T) effects { Console } { println(x) }
+
+fn shadowed() -> String {
+  // A local function named `format` takes its text as written.
+  let format = fn(t: String, n: Int) { t + n.to_string() }
+  let x = 3
+  format("{x}", x)
+}
+
+fn main() effects { Console } {
+  println(dbg('c'))
+  println(dbg("s"))
+  println(dbg(['a']))
+  println(dbg(L { name: "n" }))
+  println(dbg(Some('q')))
+  println(ts('c'))
+  println(ts(['a']))
+  println(ts(L { name: "k" }))
+  show('z')
+  show(L { name: "s" })
+  // Values without Display convert structurally.
+  println([M { c: 1 }].to_string())
+  println(Some(M { c: 2 }).to_string())
+  println((1, M { c: 3 }).to_string())
+  println(Money { cents: 1234 }.format())
+  let name = "Ann"
+  println(format("hi {name}"))
+  println(shadowed())
+  // Widths from fixed-width integers, and zero padding with a named width.
+  let w: U8 = 6
+  println(format("[{:>1$}]", 5, w))
+  let x: U8 = 3
+  let digits = 4
+  println(format("[{x:0digits$}]"))
+  // Literal forms take the type of the other operand.
+  println([x & 0b11, x | 0x00, x + 0o10, x * 1_0])
+  // The alternate flag on fixed and exponent forms.
+  println(format("[{:#.2}] [{:#e}] [{:#10.1E}]", 3.14159, 1234.5, 0.5))
+}

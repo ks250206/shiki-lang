@@ -1491,13 +1491,13 @@ fn check_template(
         let Piece::Field(_, spec) = piece else {
             continue;
         };
-        // `{:1$}` and `{:.2$}` take the width or precision from an Int.
+        // `{:1$}` and `{:.2$}` take the width or precision from an integer.
         for i in [spec.width_arg, spec.precision_arg].into_iter().flatten() {
             if classes[i].is_some_and(|c| c != crate::basics::FormatClass::Integer) {
                 return Err(Diagnostic::new(
                     "SHK-T001",
                     args[i + 1].span,
-                    "a width or precision argument (`N$`) must be an Int",
+                    "a width or precision argument (`N$`) must be an integer",
                 ));
             }
         }
@@ -4768,16 +4768,12 @@ impl Checker<'_> {
         // An unsuffixed integer literal takes the fixed width of the other
         // operand (`x == 3`, `x + 1` with `x: U8`), range-checked as in
         // `let x: U8 = 3` (ADR 0124).
-        // `0i64` keeps its written type: the lexer drops the suffix, but
-        // the literal is then three characters longer than its digits.
-        fn unsuffixed(e: &Expr) -> bool {
-            match &e.kind {
-                ExprKind::Lit(Literal::Int(n)) => {
-                    e.span.end - e.span.start != n.unsigned_abs().to_string().len() + 3
-                }
-                _ => false,
-            }
-        }
+        // `0i64` keeps its written type (Program::suffixed).
+        let suffixed = &self.globals.suffixed;
+        let unsuffixed = |e: &Expr| {
+            matches!(e.kind, ExprKind::Lit(Literal::Int(_)))
+                && !suffixed.contains(&(e.span.file, e.span.end))
+        };
         let integer = |e: &Expr| match &e.kind {
             ExprKind::Unary(op, inner) => op == "-" && unsuffixed(inner),
             _ => unsuffixed(e),

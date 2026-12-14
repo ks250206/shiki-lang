@@ -327,6 +327,11 @@ impl FormatSpec {
         let mut spec = *self;
         let arg = |i: usize, limit: usize| match values.get(i)? {
             V::Lit(L::Int(n)) => usize::try_from(*n).ok().filter(|&n| n <= limit),
+            // Any integer type, as the checker and JavaScript accept.
+            V::Lit(L::Fixed(x)) => x
+                .to_int()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n <= limit),
             _ => None,
         };
         if let Some(i) = self.width_arg {

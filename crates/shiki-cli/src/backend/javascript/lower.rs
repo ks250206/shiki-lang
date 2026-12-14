@@ -129,6 +129,8 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         bytes: false,
         random: false,
         shapes: HashMap::new(),
+        declarations: &program.functions,
+        generic: vec![],
     };
     // Imported modules often provide other APIs requiring unrelated host
     // effects. Only lower imported functions referenced by emitted code.
@@ -287,6 +289,11 @@ struct Lower<'a> {
     random: bool,
     /// Display shapes by their JavaScript expression (ADR 0121).
     shapes: HashMap<String, usize>,
+    /// Every top-level function, to find the type parameters of a callee.
+    declarations: &'a [Function],
+    /// The type parameters of the generic function being lowered: their
+    /// display shapes arrive in its `$shapes` parameter (ADR 0123).
+    generic: Vec<String>,
 }
 
 /// The static display shape of a type (ADR 0121). Strings and chars are
@@ -299,6 +306,8 @@ struct Shapes<'c> {
     checked: &'c Checked<'c>,
     defs: Vec<String>,
     ids: HashMap<String, usize>,
+    /// Type parameters whose shapes the caller passes in `$shapes`.
+    generic: &'c [String],
 }
 
 impl Shapes<'_> {
@@ -315,6 +324,7 @@ impl Shapes<'_> {
     fn has_char(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
         match ty {
             Ty::Char => true,
+            Ty::Param(p) => self.generic.contains(p),
             Ty::Array(t)
             | Ty::Sized(t, _)
             | Ty::Deque(t)
@@ -350,6 +360,7 @@ impl Shapes<'_> {
         };
         match ty {
             Ty::Char => "\"c\"".into(),
+            Ty::Param(p) => format!("($shapes?.[{}] ?? 0)", quote(p)),
             Ty::Array(t)
             | Ty::Sized(t, _)
             | Ty::Deque(t)
@@ -395,6 +406,65 @@ impl Shapes<'_> {
             }
             _ => "0".into(),
         }
+    }
+}
+
+/// A shape expression with the definitions of the recursive shapes it
+/// refers to (`$s0`, ...).
+fn with_definitions(root: String, defs: &[String]) -> String {
+    if defs.is_empty() {
+        return root;
+    }
+    let names: Vec<_> = (0..defs.len()).map(|i| format!("$s{i} = {{}}")).collect();
+    let fills: String = defs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| format!(" Object.assign($s{i}, {d});"))
+        .collect();
+    format!(
+        "(() => {{ const {};{fills} return {root}; }})()",
+        names.join(", ")
+    )
+}
+
+/// Bind the type parameters `names` that a declared parameter type
+/// mentions to the matching parts of an argument's type.
+fn instantiation(declared: &Type, actual: &Ty, names: &[String], out: &mut HashMap<String, Ty>) {
+    match declared {
+        Type::Named(n, args) if args.is_empty() && names.contains(&n.text) => {
+            out.entry(n.text.clone()).or_insert_with(|| actual.clone());
+        }
+        Type::Named(_, args) => {
+            let parts: Vec<&Ty> = match actual {
+                Ty::Array(t)
+                | Ty::Sized(t, _)
+                | Ty::Set(t)
+                | Ty::Deque(t)
+                | Ty::BinaryHeap(t)
+                | Ty::Soa(t)
+                | Ty::Iterator(t)
+                | Ty::Option(t) => vec![t],
+                Ty::Map(k, v) | Ty::Result(k, v) | Ty::EnumMap(k, v) => vec![k, v],
+                Ty::Named(_, items) => items.iter().collect(),
+                _ => vec![],
+            };
+            if parts.len() == args.len() {
+                for (d, t) in args.iter().zip(parts) {
+                    instantiation(d, t, names, out);
+                }
+            }
+        }
+        Type::Function(params, result, _) => {
+            if let Ty::Function(tps, tr, _) = actual
+                && tps.len() == params.len()
+            {
+                for (d, t) in params.iter().zip(tps) {
+                    instantiation(d, t, names, out);
+                }
+                instantiation(result, tr, names, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -538,9 +608,20 @@ impl Lower<'_> {
         self.host |= bindings::has_host(f);
         self.locals.clear();
         let params = self.params(f.params.iter().map(|(n, _)| n));
+        // A generic function receives the display shapes of its type
+        // parameters after its arguments (ADR 0123).
+        let saved = std::mem::replace(
+            &mut self.generic,
+            f.generics.iter().map(|g| g.name.text.clone()).collect(),
+        );
+        let signature = if f.generics.is_empty() {
+            params.clone()
+        } else {
+            format!("{params}, $shapes")
+        };
         let prefix = if f.asynchronous { "async " } else { "" };
         self.module
-            .line(span, format!("{prefix}function {id}({params}) {{"));
+            .line(span, format!("{prefix}function {id}({signature}) {{"));
         self.module.line(
             span,
             format!("const $ctx = enter($parent, {});", site(span)),
@@ -570,6 +651,7 @@ impl Lower<'_> {
         self.locals.insert("result".into(), "$result".into());
         self.guards(&f.ensures, "postcondition")?;
         self.module.line(span, "return $result; }");
+        self.generic = saved;
         Ok(())
     }
 
@@ -883,31 +965,60 @@ impl Lower<'_> {
             checked: self.checked,
             defs: vec![],
             ids: HashMap::new(),
+            generic: &self.generic,
         };
         if matches!(ty, Ty::Char) || !shapes.has_char(ty, &mut HashSet::new()) {
             return None;
         }
         let root = shapes.build(ty);
-        let body = if shapes.defs.is_empty() {
-            root
-        } else {
-            let names: Vec<_> = (0..shapes.defs.len())
-                .map(|i| format!("$s{i} = {{}}"))
-                .collect();
-            let fills: String = shapes
-                .defs
-                .iter()
-                .enumerate()
-                .map(|(i, d)| format!(" Object.assign($s{i}, {d});"))
-                .collect();
-            format!(
-                "(() => {{ const {};{fills} return {root}; }})()",
-                names.join(", ")
-            )
-        };
+        let body = with_definitions(root, &shapes.defs);
+        // A shape that reads the caller's `$shapes` differs per call.
+        if body.contains("$shapes") {
+            return Some(body);
+        }
         let next = self.shapes.len();
         let id = *self.shapes.entry(body.clone()).or_insert(next);
         Some(format!("shapeOf({id}, () => ({body}))"))
+    }
+
+    /// The `$shapes` argument of a call to a generic function: the shape of
+    /// each type parameter as this call instantiates it, read from the
+    /// argument types (ADR 0123). `None` when no parameter holds a Char.
+    fn type_shapes(&mut self, callee: &Function, args: &[Expr]) -> Option<String> {
+        if callee.generics.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = callee
+            .generics
+            .iter()
+            .map(|g| g.name.text.clone())
+            .collect();
+        let mut bound = HashMap::new();
+        for ((_, declared), arg) in callee.params.iter().zip(args) {
+            if let Some(ty) = self.checked.type_at(arg.span) {
+                instantiation(declared, ty, &names, &mut bound);
+            }
+        }
+        let mut shapes = Shapes {
+            checked: self.checked,
+            defs: vec![],
+            ids: HashMap::new(),
+            generic: &self.generic,
+        };
+        let mut entries = vec![];
+        for name in &names {
+            if let Some(ty) = bound.get(name)
+                && shapes.has_char(ty, &mut HashSet::new())
+            {
+                let shape = shapes.build(ty);
+                entries.push(format!("{}: {shape}", quote(name)));
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        let root = format!("{{{}}}", entries.join(", "));
+        Some(with_definitions(root, &shapes.defs))
     }
 
     fn args(&mut self, args: &[Expr]) -> Fallible<String> {
@@ -1515,7 +1626,11 @@ impl Lower<'_> {
                 if let Some(id) = local {
                     format!("invoke($ctx, {id}, {pos}, {a})")
                 } else if let Some(id) = self.reference(name) {
-                    format!("{id}($ctx, {a})")
+                    let callee = self.functions.get(name).map(|&i| &self.declarations[i]);
+                    match callee.and_then(|f| self.type_shapes(f, args)) {
+                        Some(shapes) => format!("{id}($ctx, {a}, {shapes})"),
+                        None => format!("{id}($ctx, {a})"),
+                    }
                 } else if let Some(id) = self.statics.get(name).cloned() {
                     self.used_methods.insert(id.clone());
                     format!("{id}($ctx, {a})")
