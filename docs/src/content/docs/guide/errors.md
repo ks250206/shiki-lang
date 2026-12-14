@@ -85,7 +85,7 @@ Some(42)
 Some(7)
 0
 None
-Some(unknown)
+Some("unknown")
 7
 ```
 

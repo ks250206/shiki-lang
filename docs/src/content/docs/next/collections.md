@@ -109,8 +109,8 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-(Li, 1)
-(Na, 3)
+("Li", 1)
+("Na", 3)
 ```
 
 ループ変数は本体の中だけで使えます。すべての要素に一致するパターンが必要です。`Option` の配列から `Some` だけを処理する場合は、ループ内で [match](../../guide/match/) を使います。
@@ -132,9 +132,9 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-[(1, a), (2, b)]
+[(1, "a"), (2, "b")]
 [1, 2, 3]
-Some((1, a))
+Some((1, "a"))
 Some(3)
 ```
 

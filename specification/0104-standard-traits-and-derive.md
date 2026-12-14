@@ -98,7 +98,7 @@ fn main() effects { Console } {
 
 ## 表示
 
-`println`、`print`、`format`、`to_string()` は、引数の型が `Display` を実装していればその `to_string` を使う。実装していない型は Edition 2026 と同じ構造的な表示（`Point { x: 1, y: 2 }`）を使う。`format` の引数は、従来の数値・`String`・`Char`・`Bool` に加えて、`Display` を実装した利用者の型と `[T: Display]` の型パラメータを受け付ける。配列やタプルなどの組み込みの型は従来どおり SHK-T001 である。この規則によって、既存のプログラムの出力は変わらない。標準ライブラリの型（`std.time.Date` など）にも `Display` の手書きの実装は追加しない。追加すると既存の出力が変わるためである。`Date.to_string()` などの固有メソッドは従来どおり使える。
+`println`、`print`、`format`、`to_string()` は、引数の型が `Display` を実装していればその `to_string` を使う。実装していない型は Edition 2026 と同じ構造的な表示（`Point { x: 1, y: 2 }`）を使う。`format` の引数は、従来の数値・`String`・`Char`・`Bool` に加えて、`Display` を実装した利用者の型と `[T: Display]` の型パラメータを受け付ける。配列やタプルなどの組み込みの型は従来どおり SHK-T001 である。この規則によって、既存のプログラムの出力は変わらない。（その後、入れ子の `String` と `Char` を引用符付きで表示するよう [ADR 0121](0121-nested-string-display.md) で構造的な表示を変更した。）標準ライブラリの型（`std.time.Date` など）にも `Display` の手書きの実装は追加しない。追加すると既存の出力が変わるためである。`Date.to_string()` などの固有メソッドは従来どおり使える。
 
 ## 変換: `From`・`TryFrom` と `to_u8()`、不変条件
 

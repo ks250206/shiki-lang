@@ -20,7 +20,7 @@ async fn main() effects { Async, Serial, Console } {
 ```
 
 ```text title="実行結果"
-Err(permission denied: Serial.open)
+Err("permission denied: Serial.open")
 ```
 
 ## 使うポートだけを許可する

@@ -34,8 +34,8 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
 ```
 
 ```text title="実行結果"
-Some(A)
-Some(B)
+Some("A")
+Some("B")
 None
 ```
 
@@ -108,7 +108,7 @@ async fn main() effects { Async, Clock, Console } {
 
 ```text title="実行結果"
 Ok(100)
-Err(not found)
+Err("not found")
 Ok(300)
 []
 ```
@@ -144,8 +144,8 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
 ```
 
 ```text title="実行結果"
-Ok((1, Some(ready)))
-Err(timeout)
+Ok((1, Some("ready")))
+Err("timeout")
 ```
 
 `Task.select(f(), g())` は同じ戻り値型のタスクを2〜32個開始し、最初に完了したタスクの位置と結果を返します。他のタスクには中止を伝えて終了を待ちます。完了済みの送信や書き込みは取り消せません。複数のチャネルで受信を競わせると、複数の値を取り出す可能性があります。1件だけ取り出す用途には `Channel.select` を使います。
@@ -236,7 +236,7 @@ async fn main() effects { Async, Network, Console } {
 ```
 
 ```text title="実行結果"
-Err(permission denied: Http.serve_once)
+Err("permission denied: Http.serve_once")
 ```
 
 既定では待受が許可されていません。リポジトリの `examples/loopback.json` は `{"listen":["127.0.0.1:8080"]}` だけを許可します。1つ目の端末で実行します。

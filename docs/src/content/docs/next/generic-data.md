@@ -56,7 +56,7 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-(22.5, 正常)
+(22.5, "正常")
 ```
 
 列挙型にも同じ形式で定義できます。型パラメータは受け手の宣言順にすべて並べます。具体的な型だけを対象にする特殊化や、メソッド固有の追加の型パラメータには対応していません。
@@ -119,8 +119,8 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-[b, a, c]
-Some(Point { current: 2.5, sample: a })
+["b", "a", "c"]
+Some(Point { current: 2.5, sample: "a" })
 6
 [(2.5, 1), (1, 2.5)]
 ```
@@ -136,7 +136,7 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-[O, Li, Na, Fe]
+["O", "Li", "Na", "Fe"]
 ```
 
 `sorted`、`sort_by_key` ともに浮動小数点の NaN を末尾にまとめます。NaN 同士は入力順を保ち、負のゼロは正のゼロより先に並びます。`sort_by` の場合は比較関数で順序を決めてください。

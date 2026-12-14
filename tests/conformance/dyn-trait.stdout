@@ -1,7 +1,7 @@
-(circle, 3)
-(rect, 6)
-(blob, 4)
-(blob, 0)
+("circle", 3)
+("rect", 6)
+("blob", 4)
+("blob", 0)
 13
 6
 [Circle { r: 1 }, Rect { h: 3, w: 2 }, Square(2), Dot]
@@ -11,10 +11,10 @@ Circle { r: 1 }
 Some(9)
 blob
 12
-[blob, rect, circle, blob, rect]
-Some(rect)
+["blob", "rect", "circle", "blob", "rect"]
+Some("rect")
 4.5
 [3, 1, 3]
-[circle, blob, blob]
+["circle", "blob", "blob"]
 3
 [Dot, Circle { r: 1 }, Rect { h: 2, w: 1 }]

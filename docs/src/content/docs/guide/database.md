@@ -21,7 +21,7 @@ async fn main() effects { Async, Console, Database } {
 ```
 
 ```text title="実行結果"
-Err(permission denied: Sql.transaction)
+Err("permission denied: Sql.transaction")
 ```
 
 この例は権限を渡すまでファイルを開きません。`Async` と `Database` は操作に必要な効果です。使用する SQLite ファイルと許可する SQL は実行者がポリシーで指定します。[メモリ内の問い合わせ](../async/) に使う `"sqlite": true` はファイルへのアクセスを許可しません。
@@ -187,6 +187,6 @@ async fn main() effects { Async, Console, Database } {
 ```
 
 ```text title="実行結果"
-Ok([User { id: 7, name: Ada }])
+Ok([User { id: 7, name: "Ada" }])
 constraint: SQLSTATE 23505
 ```

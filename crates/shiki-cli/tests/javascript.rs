@@ -218,6 +218,7 @@ fn compare_execution_and_trap_spans() {
         "soa-direct",
         "standard-traits",
         "struct-defaults",
+        "nested-display",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -309,6 +310,8 @@ fn main() effects { Console } {
         "[1.5, 2.0] != [1.5, 2.0]",
         "\"abc\" < \"abb\"",
         "Some(\"日本\".repeat(50)) == None",
+        "['a', '\\''] == ['a', 'b']",
+        "(\"x\", 'y', [Some('z')]) == (\"x\", 'y', [None])",
     ] {
         fs::write(
             dir.join("assertion.shiki"),

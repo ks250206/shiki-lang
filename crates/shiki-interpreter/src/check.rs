@@ -111,6 +111,42 @@ impl Checked<'_> {
         self.types.get(&span)
     }
 
+    /// The fields of a source record type, with its type arguments
+    /// substituted, in name order, as `println` shows them (ADR 0121).
+    pub fn display_fields(&self, ty: &Ty) -> Option<Vec<(&str, Ty)>> {
+        let Ty::Named(name, _) = ty else {
+            return None;
+        };
+        let fields = self.globals.records.get(name)?;
+        let mut fields: Vec<_> = fields
+            .iter()
+            .map(|(f, t)| (f.as_str(), self.globals.specialize(ty, t)))
+            .collect();
+        fields.sort_by_key(|(f, _)| *f);
+        Some(fields)
+    }
+
+    /// The variants of a source enum type with their payload types, with
+    /// its type arguments substituted, in declaration order (ADR 0121).
+    pub fn display_variants(&self, ty: &Ty) -> Option<Vec<(&str, Vec<Ty>)>> {
+        let Ty::Named(name, _) = ty else {
+            return None;
+        };
+        let tags = self.globals.enums.get(name)?;
+        Some(
+            tags.iter()
+                .filter_map(|tag| {
+                    let (_, payload) = self.globals.variants.get(tag)?;
+                    let payload = payload
+                        .iter()
+                        .map(|t| self.globals.specialize(ty, t))
+                        .collect();
+                    Some((tag.as_str(), payload))
+                })
+                .collect(),
+        )
+    }
+
     /// Updates of collections and structs that copy their operand, with
     /// the reason, in the functions of files accepted by `include`
     /// (`shiki build --explain`, ADR 0105).

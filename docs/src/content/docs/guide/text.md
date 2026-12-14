@@ -74,7 +74,7 @@ fn main() effects { Console } {
 ```text title="実行結果"
 2
 7
-Some(🍎)
+Some('🍎')
 None
 ```
 
@@ -105,11 +105,11 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-Some( = 式🍎 = 値  )
-Some((key, 式🍎 = 値))
-Some((key = 式🍎, 値))
+Some(" = 式🍎 = 値  ")
+Some(("key", "式🍎 = 値"))
+Some(("key = 式🍎", "値"))
 Some(9)
-[a, b,c,d]
+["a", "b,c,d"]
 x
 bbaa
 c🍎式
@@ -157,7 +157,7 @@ true
 Some(15)
 None
 SS
-Some(🍎)
+Some('🍎')
 None
 ```
 

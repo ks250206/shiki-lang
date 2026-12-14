@@ -30,7 +30,7 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-Ok(01890f3e-a1f8-752f-8195-42b1706c3478 6b433a68964b470c4897f6f6c22139bf0c1ed3a8a7e9758b984972d616cb6b4a)
+Ok("01890f3e-a1f8-752f-8195-42b1706c3478 6b433a68964b470c4897f6f6c22139bf0c1ed3a8a7e9758b984972d616cb6b4a")
 ```
 
 この例では `ok_or` で試料名が見つからないときのメッセージを指定しました。`regex.find` の戻り値も直接確認してみましょう。`Ok(None)` は一致がないこと、`Err` は正規表現の誤りや上限超過を表します。
@@ -47,8 +47,8 @@ fn main() effects { Console } {
 
 ```text title="実行結果"
 Ok(None)
-Ok(Some(試料57))
-Ok(試料X)
+Ok(Some("試料57"))
+Ok("試料X")
 ```
 
 - `regex.is_match` は一致の有無、`regex.find_all` は重なりのない一致を順番に返します。`replace_all` は置換文字列をそのまま使います。パターンは UTF-8 で 1,024 バイト、対象と置換結果はそれぞれ 64 KiB、全件検索と置換は 1,024 件までです。
@@ -82,7 +82,7 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-Ok(340282366920938463463374607431768211456 0.333333 6.65)
+Ok("340282366920938463463374607431768211456 0.333333 6.65")
 ```
 
 `std.exact` の 5 種類の値は、それぞれ同じ型どうしで `add`、`sub`、`mul`、`div` が使えます。演算と読み込みは `Result` を返します。
@@ -153,7 +153,7 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-Ok(-0.12 -0.13)
+Ok("-0.12 -0.13")
 ```
 
 ### 区間の端を読む
@@ -176,8 +176,8 @@ async fn main() effects { Async, Environment, Random, Console } {
 ```
 
 ```text title="実行結果"
-Err(permission denied: Env.get)
-Err(permission denied: Uuid.v4)
+Err("permission denied: Env.get")
+Err("permission denied: Uuid.v4")
 ```
 
 以下の内容を `policy.json` に保存します。プログラムに読ませる変数だけを `environment` に列挙します。

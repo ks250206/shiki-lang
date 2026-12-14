@@ -127,6 +127,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         host: false,
         bytes: false,
         random: false,
+        shapes: HashMap::new(),
     };
     // Imported modules often provide other APIs requiring unrelated host
     // effects. Only lower imported functions referenced by emitted code.
@@ -280,6 +281,117 @@ struct Lower<'a> {
     host: bool,
     bytes: bool,
     random: bool,
+    /// Display shapes by their JavaScript expression (ADR 0121).
+    shapes: HashMap<String, usize>,
+}
+
+/// The static display shape of a type (ADR 0121). Strings and chars are
+/// both JavaScript strings, and a nested one prints quoted as a String
+/// unless the shape marks its position with `"c"`: `{i}` for the items of
+/// a sequence, set or `EnumMap`, `{k, i}` for a map, `{f}` for record
+/// fields and `{v}` for payloads by variant (`"@tuple"` for a tuple). A
+/// recursive type refers to its own shape object.
+struct Shapes<'c> {
+    checked: &'c Checked<'c>,
+    defs: Vec<String>,
+    ids: HashMap<String, usize>,
+}
+
+impl Shapes<'_> {
+    fn parts(&self, ty: &Ty) -> Vec<Ty> {
+        if let Some(fields) = self.checked.display_fields(ty) {
+            fields.into_iter().map(|(_, t)| t).collect()
+        } else if let Some(variants) = self.checked.display_variants(ty) {
+            variants.into_iter().flat_map(|(_, p)| p).collect()
+        } else {
+            vec![]
+        }
+    }
+
+    fn has_char(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
+        match ty {
+            Ty::Char => true,
+            Ty::Array(t)
+            | Ty::Sized(t, _)
+            | Ty::Deque(t)
+            | Ty::BinaryHeap(t)
+            | Ty::Set(t)
+            | Ty::Soa(t)
+            | Ty::Option(t)
+            | Ty::EnumMap(_, t) => self.has_char(t, seen),
+            Ty::Map(k, v) | Ty::Result(k, v) => self.has_char(k, seen) || self.has_char(v, seen),
+            Ty::Named(n, args) if n == TUPLE => args.iter().any(|t| self.has_char(t, seen)),
+            Ty::Named(..) => {
+                let key = ty.to_string();
+                if !seen.insert(key.clone()) {
+                    return false;
+                }
+                let found = self.parts(ty).iter().any(|t| self.has_char(t, seen));
+                seen.remove(&key);
+                found
+            }
+            _ => false,
+        }
+    }
+
+    fn build(&mut self, ty: &Ty) -> String {
+        if !self.has_char(ty, &mut HashSet::new()) {
+            return "0".into();
+        }
+        let list = |shapes: &mut Self, tys: &[Ty]| {
+            tys.iter()
+                .map(|t| shapes.build(t))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        match ty {
+            Ty::Char => "\"c\"".into(),
+            Ty::Array(t)
+            | Ty::Sized(t, _)
+            | Ty::Deque(t)
+            | Ty::BinaryHeap(t)
+            | Ty::Set(t)
+            | Ty::Soa(t)
+            | Ty::EnumMap(_, t) => format!("{{i:{}}}", self.build(t)),
+            Ty::Option(t) => format!("{{v:{{Some:[{}]}}}}", self.build(t)),
+            Ty::Result(t, e) => format!("{{v:{{Ok:[{}],Err:[{}]}}}}", self.build(t), self.build(e)),
+            Ty::Map(k, v) => format!("{{k:{},i:{}}}", self.build(k), self.build(v)),
+            Ty::Named(n, args) if n == TUPLE => {
+                format!("{{v:{{\"@tuple\":[{}]}}}}", list(self, args))
+            }
+            Ty::Named(..) => {
+                let key = ty.to_string();
+                if let Some(id) = self.ids.get(&key) {
+                    return format!("$s{id}");
+                }
+                let id = self.defs.len();
+                self.ids.insert(key, id);
+                self.defs.push(String::new());
+                let body = if let Some(fields) = self.checked.display_fields(ty) {
+                    let mut parts = vec![];
+                    for (f, t) in fields {
+                        let shape = self.build(&t);
+                        if shape != "0" {
+                            parts.push(format!("{}:{shape}", quote(f)));
+                        }
+                    }
+                    format!("{{f:{{{}}}}}", parts.join(","))
+                } else if let Some(variants) = self.checked.display_variants(ty) {
+                    let mut parts = vec![];
+                    for (tag, payload) in variants {
+                        let tag = tag.rsplit("::").next().unwrap_or(tag);
+                        parts.push(format!("{}:[{}]", quote(tag), list(self, &payload)));
+                    }
+                    format!("{{v:{{{}}}}}", parts.join(","))
+                } else {
+                    "0".into()
+                };
+                self.defs[id] = body;
+                format!("$s{id}")
+            }
+            _ => "0".into(),
+        }
+    }
 }
 
 // Negative widths are signed, positive widths unsigned.
@@ -614,11 +726,15 @@ impl Lower<'_> {
                 self.module
                     .line(e.span, format!("const {right} = {value};"));
                 let bits = width(self.checked.type_at(l.span));
+                let shape = match self.shape(self.checked.type_at(l.span)) {
+                    Some(shape) => format!(", {shape}"),
+                    None => String::new(),
+                };
                 let (op, at) = (quote(op), site(e.span));
                 self.module.line(
                     e.span,
                     format!(
-                        "if (!binary({left}, {op}, {right}, {bits}, {at})) fail({at}, 'SHK-R003', assertion({op}, {left}, {right}));"
+                        "if (!binary({left}, {op}, {right}, {bits}, {at})) fail({at}, 'SHK-R003', assertion({op}, {left}, {right}{shape}));"
                     ),
                 );
             }
@@ -637,6 +753,41 @@ impl Lower<'_> {
             }
         }
         Ok(())
+    }
+
+    /// A shared display shape for values of `ty`, when a Char is nested in
+    /// them (ADR 0121).
+    fn shape(&mut self, ty: Option<&Ty>) -> Option<String> {
+        let ty = ty?;
+        let mut shapes = Shapes {
+            checked: self.checked,
+            defs: vec![],
+            ids: HashMap::new(),
+        };
+        if matches!(ty, Ty::Char) || !shapes.has_char(ty, &mut HashSet::new()) {
+            return None;
+        }
+        let root = shapes.build(ty);
+        let body = if shapes.defs.is_empty() {
+            root
+        } else {
+            let names: Vec<_> = (0..shapes.defs.len())
+                .map(|i| format!("$s{i} = {{}}"))
+                .collect();
+            let fills: String = shapes
+                .defs
+                .iter()
+                .enumerate()
+                .map(|(i, d)| format!(" Object.assign($s{i}, {d});"))
+                .collect();
+            format!(
+                "(() => {{ const {};{fills} return {root}; }})()",
+                names.join(", ")
+            )
+        };
+        let next = self.shapes.len();
+        let id = *self.shapes.entry(body.clone()).or_insert(next);
+        Some(format!("shapeOf({id}, () => ({body}))"))
     }
 
     fn args(&mut self, args: &[Expr]) -> Fallible<String> {
@@ -713,8 +864,15 @@ impl Lower<'_> {
                 self.used_methods.insert(id.clone());
                 return Ok(format!("{id}($ctx, {v}, {args})"));
             }
+            let shape = match op {
+                "@to_string" => match self.shape(ty) {
+                    Some(shape) => format!(", {shape}"),
+                    None => String::new(),
+                },
+                _ => String::new(),
+            };
             return Ok(format!(
-                "callHook($ctx, {v}, {}, [{args}], {})",
+                "callHook($ctx, {v}, {}, [{args}], {}{shape})",
                 quote(op),
                 site(span)
             ));
@@ -830,6 +988,12 @@ impl Lower<'_> {
                 )),
                 _ => Err(unsupported(name.span, format!("method '{op}'"))),
             };
+        }
+        // A built-in value prints as println shows it (ADR 0121).
+        if op == "to_string"
+            && let Some(shape) = self.shape(ty)
+        {
+            return Ok(format!("display({v}, {shape})"));
         }
         if matches!(ty, Some(Ty::Char)) && op != "to_string" {
             return Ok(format!(
@@ -1162,9 +1326,18 @@ impl Lower<'_> {
                             format!("withConsole($ctx, {pos}, {a})")
                         }
                         "format" => format!("formatValues([{a}],{pos})"),
-                        "eprintln" => format!("echo($ctx,{a},true,{pos},true)"),
+                        "eprintln" => match self.shape(self.checked.type_at(args[0].span)) {
+                            Some(shape) => format!("echo($ctx,{a},true,{pos},true,{shape})"),
+                            None => format!("echo($ctx,{a},true,{pos},true)"),
+                        },
                         "print" | "println" => {
-                            format!("echo($ctx, {a}, {}, {pos})", name == "println")
+                            let newline = name == "println";
+                            match self.shape(self.checked.type_at(args[0].span)) {
+                                Some(shape) => {
+                                    format!("echo($ctx, {a}, {newline}, {pos}, false, {shape})")
+                                }
+                                None => format!("echo($ctx, {a}, {newline}, {pos})"),
+                            }
                         }
                         "Ai.quantize_i8" | "Ai.logits" | "Ai.logits_i8" => {
                             self.inference = true;

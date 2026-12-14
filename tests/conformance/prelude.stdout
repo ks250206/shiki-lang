@@ -1,2 +1,2 @@
 fallback 42
-Some(🍎)
+Some('🍎')

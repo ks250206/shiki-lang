@@ -141,7 +141,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 
 ```text title="実行結果"
 None
-Some()
+Some("")
 true
 0,5;;""|1,5;;"two
 lines"|
@@ -248,9 +248,9 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-Err(JSON byte 35: unknown field "created")
-Ok(User { email: None, id: 7, name: 式, score: 0, tags: [] })
-Ok({"user-id":7,"name":"式","tags":[],"score":0.0,"email":null})
+Err("JSON byte 35: unknown field \"created\"")
+Ok(User { email: None, id: 7, name: "式", score: 0, tags: [] })
+Ok("{\"user-id\":7,\"name\":\"式\",\"tags\":[],\"score\":0.0,\"email\":null}")
 ```
 
 - `@json(rename = "user-id")` は JSON のキーだけを変えます。読み書きの両方で `user-id` を使い、元の `id` というキーは受け付けません。外部名は空にできず、構造体の中で一意である必要があります。

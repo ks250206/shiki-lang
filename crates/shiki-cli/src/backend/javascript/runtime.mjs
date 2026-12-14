@@ -17,8 +17,8 @@ function begin(ctx, fn, value, span) {
   ctx.measure = decrease(value, previous?.measure, span);
   ctx.fn = fn;
 }
-function echo(ctx, value, newline, span, error = false) {
-  try { (error ? (ctx.error ?? writeError) : ctx.emit)(display(value) + (newline ? "\n" : ""), ctx, span); }
+function echo(ctx, value, newline, span, error = false, shape = undefined) {
+  try { (error ? (ctx.error ?? writeError) : ctx.emit)(display(value, shape) + (newline ? "\n" : ""), ctx, span); }
   catch (e) {
     if (e.code?.startsWith?.("SHK-")) throw e;
     fail(span, "SHK-R006", e.message);
@@ -238,10 +238,10 @@ function nominal(v) {
   return v.name !== undefined && v.fields !== undefined && !EXACT_KINDS.includes(v.name);
 }
 let hookDepth = 0;
-function callHook(ctx, v, op, args, span) {
+function callHook(ctx, v, op, args, span, shape) {
   const owner = v?.tag !== undefined ? "variant:" + v.tag : v?.name !== undefined && v?.fields ? "record:" + v.name : null;
   const fn = owner && HOOKS.get(owner + "|" + op);
-  if (!fn) return builtinHook(ctx, v, op, args, span);
+  if (!fn) return builtinHook(ctx, v, op, args, span, shape);
   hookDepth++;
   try { return fn(ctx, v, ...args); }
   catch (e) {
@@ -250,7 +250,7 @@ function callHook(ctx, v, op, args, span) {
     throw e;
   } finally { hookDepth--; }
 }
-function builtinHook(ctx, v, op, args, span) {
+function builtinHook(ctx, v, op, args, span, shape) {
   const [a, b] = args;
   switch (op.split("#")[0]) {
     case "@cmp": return BigInt(Math.sign(nominal(v) ? structural(v, a) : compare(sortable(v), sortable(a), ctx, span)));
@@ -261,7 +261,7 @@ function builtinHook(ctx, v, op, args, span) {
     case "@eq": return equal(v, a);
     case "@ne": return !equal(v, a);
     case "@hash": return hashValue(v);
-    case "@to_string": return display(v);
+    case "@to_string": return display(v, shape);
     case "@min": return compare(sortable(a), sortable(v), ctx, span) < 0 ? a : v;
     case "@max": return compare(sortable(a), sortable(v), ctx, span) < 0 ? v : a;
     case "@clamp":
@@ -427,27 +427,53 @@ function numberText(value) {
     point >= digits.length ? digits.padEnd(point, "0") : digits.slice(0, point) + "." + digits.slice(point));
 }
 // Operands of a failed assertion, cut as the native backends cut them.
-function preview(value) {
-  const chars = Array.from(display(value));
+function preview(value, shape) {
+  const chars = Array.from(display(value, shape));
   return chars.length > 80 ? chars.slice(0, 80).join("") + "..." : chars.join("");
 }
-function assertion(op, left, right) {
-  return "assertion failed: left " + op + " right; left: " + preview(left) + ", right: " + preview(right);
+function assertion(op, left, right, shape) {
+  return "assertion failed: left " + op + " right; left: " + preview(left, shape) + ", right: " + preview(right, shape);
 }
-function display(value) {
+// Static display shapes (ADR 0121), built once per program site.
+const displayShapes = [];
+function shapeOf(id, build) {
+  return displayShapes[id] ??= build();
+}
+// A string or char inside a structure prints as a quoted literal with the
+// escapes of value::write_quoted (ADR 0121). Both are JavaScript strings:
+// the static shape marks the chars with "c", and a string is the default.
+function quoted(text, quote) {
+  let out = quote;
+  for (const c of text) {
+    const n = c.codePointAt(0);
+    if (c === "\\") out += "\\\\";
+    else if (c === "\n") out += "\\n";
+    else if (c === "\r") out += "\\r";
+    else if (c === "\t") out += "\\t";
+    else if (n === 0) out += "\\0";
+    else if (c === quote) out += "\\" + c;
+    else if (n < 0x20 || (n >= 0x7f && n <= 0x9f)) out += "\\u{" + n.toString(16) + "}";
+    else out += c;
+  }
+  return out + quote;
+}
+function nested(value, shape) {
+  return typeof value === "string" ? quoted(value, shape === "c" ? "'" : '"') : display(value, shape);
+}
+function display(value, shape) {
   if (value === undefined) return "()";
   if (typeof value === "function") return "<function>";
   if (typeof value === "number") return numberText(value);
   if (typeof value !== "object") return String(value);
-  if (Array.isArray(value)) return "[" + value.map(display).join(", ") + "]";
-  if (value.enumSet !== undefined) return "EnumSet{" + enumSetItems(value, "").map(display).join(", ") + "}";
-  if (value.enumMap !== undefined) return "EnumMap{" + value.variants.map((t, i) => t.split("::").at(-1) + ": " + display(value.values[i])).join(", ") + "}";
-  if (value.queue) return value.queue + display(queueItems(value));
-  if (value.soa) return "Soa" + display(soaRows(value));
+  if (Array.isArray(value)) return "[" + value.map(x => nested(x, shape?.i)).join(", ") + "]";
+  if (value.enumSet !== undefined) return "EnumSet{" + enumSetItems(value, "").map(x => display(x)).join(", ") + "}";
+  if (value.enumMap !== undefined) return "EnumMap{" + value.variants.map((t, i) => t.split("::").at(-1) + ": " + nested(value.values[i], shape?.i)).join(", ") + "}";
+  if (value.queue) return value.queue + display(queueItems(value), shape);
+  if (value.soa) return "Soa" + display(soaRows(value), shape);
   if (value instanceof Map || value instanceof Set) {
     const map = value instanceof Map;
     return (map ? "Map{" : "Set{") + iterable(value).map(k =>
-      display(k) + (map ? ": " + display(value.get(k)) : "")).join(", ") + "}";
+      nested(k, map ? shape?.k : shape?.i) + (map ? ": " + nested(value.get(k), shape?.i) : "")).join(", ") + "}";
   }
   if (value.unit !== undefined) {
     const x = value.value;
@@ -457,10 +483,11 @@ function display(value) {
   if (value.dtype) return displayTensor(value);
   if (value.tag) {
     const name = value.tag === "@tuple" ? "" : value.tag.split("::").at(-1);
-    return name + (value.fields.length ? "(" + value.fields.map(display).join(", ") + ")" : "");
+    const fields = shape?.v?.[name || "@tuple"];
+    return name + (value.fields.length ? "(" + value.fields.map((x, j) => nested(x, fields?.[j])).join(", ") + ")" : "");
   }
   if (value.name) return value.name.split("::").at(-1) + " { " +
-    Object.keys(value.fields).sort(compare).map(k => k + ": " + display(value.fields[k])).join(", ") + " }";
+    Object.keys(value.fields).sort(compare).map(k => k + ": " + nested(value.fields[k], shape?.f?.[k])).join(", ") + " }";
   return "<iterator>";
 }
 

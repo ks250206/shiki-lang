@@ -84,9 +84,9 @@ fn main() effects { Console } {
 
 ```text title="実行結果"
 Some(1)
-Some(🍎式)
-[🍎, 式]
-[🍎式, 12]
+Some("🍎式")
+['🍎', '式']
+["🍎式", "12"]
 00AB
 値・・・
 ```
@@ -98,6 +98,31 @@ Some(🍎式)
 - `repeat(n)` は文字列を n 回繰り返します。`pad_start(n, fill)` と `pad_end(n, fill)` は、長さが n に届くまで文字または文字列を繰り返して補います。空の補い文字列なら元の文字列を返します。
 
 繰り返し回数と幅は 0〜1,048,576、置換・大小文字変換・繰り返し・幅の調整・書式化で生成する文字列は UTF-8 で 1 MiB までです。範囲外の指定は `SHK-R007` です。
+
+## 配列や構造体の中の文字列の表示
+
+`println` は文字列や文字をそのまま出力しますが、配列・タプル・構造体・`Option` などの中にある文字列は `"…"`、文字は `'…'` で囲んで表示します。区切りの `, ` を含む文字列や空の文字列も、要素の数と境界がわかります。
+
+```shiki
+struct Sample { name: String, grade: Char }
+
+fn main() effects { Console } {
+  let parts = "a,b, c".split(", ")
+  println(parts)
+  println(parts[0])
+  println(Some(""))
+  println(Sample { name: "line\n2", grade: 'A' })
+}
+```
+
+```text title="実行結果"
+["a,b", "c"]
+a,b
+Some("")
+Sample { grade: 'A', name: "line\n2" }
+```
+
+引用符の中では `\`、引用符、改行などの制御文字を `\\`、`\"`、`\n` のように Shiki のリテラルと同じ書き方で表示します。`to_string()` と `@derive(Display)` も同じ文字列を返し、失敗した `assert` の値も同じ形式です。詳しくは [ADR 0121](https://github.com/ks250206/shiki-lang/blob/main/specification/0121-nested-string-display.md) を参照してください。
 
 ## 計算結果と診断を分ける
 

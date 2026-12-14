@@ -7,12 +7,41 @@ fn trap(at:&str, code:&str, message:impl Display)->! {
     std::process::exit(1)
 }
 // Render assertion operands as println does, cut at the length the other
-// backends use (value::ASSERTION_PREVIEW).
-trait Show { fn show(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result; }
+// backends use (value::ASSERTION_PREVIEW). Strings and chars inside an
+// array print as quoted literals (ADR 0121, value::write_quoted).
+trait Show {
+    fn show(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result;
+    fn nested(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { self.show(f) }
+}
 macro_rules! show { ($($t:ty),*) => {$(impl Show for $t {
     fn show(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { Display::fmt(self, f) }
 })*} }
-show!(i64, f64, bool, char, String);
+show!(i64, f64, bool);
+fn quoted(f:&mut std::fmt::Formatter<'_>, text:&str, quote:char)->std::fmt::Result {
+    use std::fmt::Write;
+    f.write_char(quote)?;
+    for c in text.chars() {
+        match c {
+            '\\' => f.write_str("\\\\")?,
+            '\n' => f.write_str("\\n")?,
+            '\r' => f.write_str("\\r")?,
+            '\t' => f.write_str("\\t")?,
+            '\0' => f.write_str("\\0")?,
+            c if c == quote => { f.write_char('\\')?; f.write_char(c)?; }
+            c if c.is_control() => write!(f, "\\u{{{:x}}}", c as u32)?,
+            c => f.write_char(c)?,
+        }
+    }
+    f.write_char(quote)
+}
+impl Show for char {
+    fn show(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { Display::fmt(self, f) }
+    fn nested(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { quoted(f, self.encode_utf8(&mut [0;4]), '\'') }
+}
+impl Show for String {
+    fn show(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { Display::fmt(self, f) }
+    fn nested(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { quoted(f, self, '"') }
+}
 impl Show for () {
     fn show(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { f.write_str("()") }
 }
@@ -21,7 +50,7 @@ impl<T:Show> Show for Rc<Vec<T>> {
         f.write_str("[")?;
         for (i, x) in self.iter().enumerate() {
             if i > 0 { f.write_str(", ")?; }
-            x.show(f)?;
+            x.nested(f)?;
         }
         f.write_str("]")
     }
