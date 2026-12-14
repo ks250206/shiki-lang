@@ -1171,6 +1171,67 @@ fn diagnostic_json(path: &str, d: &Diagnostic) -> serde_json::Value {
     })
 }
 
+/// `diagnostic_json` with the 1-based `line`, `column`, `endLine` and
+/// `endColumn` of the span in `source`, the same fields a lint warning has
+/// (ADR 0132). A diagnostic without a source position has none.
+fn located_json(path: &str, source: &str, d: &Diagnostic) -> serde_json::Value {
+    let mut value = diagnostic_json(path, d);
+    if !(source.is_empty() && d.span == Span::default()) {
+        let (line, column) = line_column(source, d.span.start);
+        let (end_line, end_column) = line_column(source, d.span.end.max(d.span.start));
+        value["line"] = json!(line);
+        value["column"] = json!(column);
+        value["endLine"] = json!(end_line);
+        value["endColumn"] = json!(end_column);
+    }
+    value
+}
+
+/// Whether human-readable diagnostics show the source line and a caret:
+/// `SHIKI_EXCERPT=1` or `0` decides, otherwise only when standard error is
+/// a terminal, so piped and recorded output keeps one line per diagnostic.
+fn excerpts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match env::var("SHIKI_EXCERPT").as_deref() {
+        Ok("1" | "always") => true,
+        Ok("0" | "never") => false,
+        _ => {
+            use std::io::IsTerminal;
+            io::stderr().is_terminal()
+        }
+    })
+}
+
+/// The lines that follow `file:line:column: severity[CODE]: message` when
+/// excerpts are on: the source line and carets under the span (to the end
+/// of the line when the span continues).
+pub(crate) fn excerpt(source: &str, span: Span) -> String {
+    if !excerpts() || span.start > source.len() || span.is_synthetic() {
+        return String::new();
+    }
+    let (line, column) = line_column(source, span.start);
+    let Some(text) = source.lines().nth(line - 1) else {
+        return String::new();
+    };
+    let text = text.trim_end_matches('\r');
+    let (end_line, end_column) = line_column(source, span.end.max(span.start));
+    let width = text.chars().count() + 1;
+    let end = if end_line == line { end_column } else { width };
+    let carets = end.saturating_sub(column).max(1);
+    let number = line.to_string();
+    let pad = " ".repeat(number.len());
+    // Tabs keep their width so the caret stays under the span.
+    let lead: String = text
+        .chars()
+        .take(column - 1)
+        .map(|c| if c == '\t' { '\t' } else { ' ' })
+        .collect();
+    format!(
+        "{pad} |\n{number} | {text}\n{pad} | {lead}{}\n",
+        "^".repeat(carets)
+    )
+}
+
 /// How to grant an operation that the host policy denied.
 fn permission_hint(message: &str) -> Option<&'static str> {
     let operation = message.split("permission denied: ").nth(1)?;
@@ -1198,13 +1259,18 @@ fn report(path: &str, source: &str, mut d: Diagnostic, json: bool) -> ExitCode {
         d.message = format!("{}; {hint}", d.message);
     }
     if json {
-        eprintln!("{}", diagnostic_json(path, &d));
+        eprintln!("{}", located_json(path, source, &d));
     } else if source.is_empty() && d.span == Span::default() {
         // A manifest, lock, policy or directory: no source position.
         eprintln!("{path}: error[{}]: {}", d.code, d.message);
     } else {
         let (line, column) = line_column(source, d.span.start);
-        eprintln!("{path}:{line}:{column}: error[{}]: {}", d.code, d.message);
+        eprint!(
+            "{path}:{line}:{column}: error[{}]: {}\n{}",
+            d.code,
+            d.message,
+            excerpt(source, d.span)
+        );
     }
     ExitCode::FAILURE
 }

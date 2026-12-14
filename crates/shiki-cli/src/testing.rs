@@ -320,7 +320,7 @@ fn print_failure(case: &TestCase, failure: &Failure, sources: &[(String, String)
     let d = &failure.diagnostic;
     let (path, source) = &sources[d.span.file];
     if json {
-        let mut value = super::diagnostic_json(path, d);
+        let mut value = super::located_json(path, source, d);
         value["test"] = json!(case.name);
         if let Some(i) = case.case {
             value["case"] = json!(i);

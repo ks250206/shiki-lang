@@ -752,12 +752,23 @@ fn lint(
     } else {
         // The same shape as check: `file:line:column: warning[CODE]: message`.
         for w in &warnings {
-            eprintln!(
-                "{}:{}:{}: warning[{}]: {}",
+            let code = w["code"].as_str().unwrap();
+            let span = Span {
+                file: 0,
+                start: w["span"]["startByte"].as_u64().unwrap_or(0) as usize,
+                end: w["span"]["endByte"].as_u64().unwrap_or(0) as usize,
+            };
+            // A formatting difference has no single position to show.
+            let excerpt = if code == "SHK-W002" {
+                String::new()
+            } else {
+                super::excerpt(src, span)
+            };
+            eprint!(
+                "{}:{}:{}: warning[{code}]: {}\n{excerpt}",
                 path.display(),
                 w["line"],
                 w["column"],
-                w["code"].as_str().unwrap(),
                 w["message"].as_str().unwrap()
             );
         }

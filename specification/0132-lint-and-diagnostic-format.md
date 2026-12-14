@@ -1,4 +1,4 @@
-# ADR 0132 — lint の検出範囲・抑制コメントの検査と、診断の位置の形式
+# ADR 0132 — lint の検出範囲・抑制コメントの検査と、診断の位置・抜粋の形式
 
 採用。対象は `shiki lint`、`shiki check` などの診断の表示と JSON、言語サーバーの lint の診断（[ADR 0130](0130-language-server-navigation-and-features.md)）。言語の構文・型検査・実行結果は変えない。
 
@@ -7,6 +7,7 @@
 - lint は `let` の未使用だけを `SHK-W003` で報告し、`match` の腕・`let ... else`・`if let`・`for` のパターンや、タプル・構造体の分解で束縛した未使用の名前、どこからも呼ばれない非公開の関数、`return` の後の到達しないコードを見逃していた。
 - `// shiki-allow SHK-W004`（理由なし）は黙って無視され（警告は残るが理由が分からない）、存在しないコード（`SHK-W999`）も報告されなかった。
 - lint の JSON は `line`・`column`、`check` の JSON はバイト位置だけで、形式が揃っていなかった。
+- テキストの診断は `file:line:column: error[CODE]: message` の 1 行だけで、ソースの抜粋と位置を示す記号がなかった（#224）。
 
 ## 決定
 
@@ -23,11 +24,34 @@
 
 各警告は従来の `code`・`severity`・`line`・`column`・`message` に加えて、終わりの位置 `endLine`・`endColumn`（1 から数える、Unicode スカラー値単位）とバイト位置 `span.startByte`・`span.endByte` を持つ。
 
+### 診断の JSON と抜粋
+
+- **`check` などの JSON**: エラーの診断（`schemaVersion` 1）は従来の `span.startByte`・`span.endByte` に加えて、lint と同じ `line`・`column`・`endLine`・`endColumn`（1 から数える。列は Unicode スカラー値単位）を持つ。マニフェストやロックファイルのようにソース上の位置がない診断には付けない。`specification/diagnostic.schema.json` に任意の項目として加えた。`shiki test --format json` の失敗も同じ。
+- **抜粋**: テキストの診断の 1 行目は変えない。標準エラーが端末のとき、または環境変数 `SHIKI_EXCERPT=1` のときだけ、その後に行番号付きのソースの行と、範囲の下に `^` を並べた行を出す（範囲が次の行に続くときは行末まで）。`SHIKI_EXCERPT=0` で端末でも出さない。lint の警告も同じ（`SHK-W002` の整形の差は位置を持たないので出さない）。
+
+```text
+e.shiki:2:16: error[SHK-T001]: expected Int, found String
+  |
+2 |   let x: Int = "abc"
+  |                ^^^^^
+```
+
+既定で抜粋を出さないのは、診断を 1 行ずつ読むエディターや CI のツール、出力をそのまま比べる既存の試験を壊さないためである。端末では人が読むので抜粋を出す。コマンドごとに引数の解析が分かれているため、すべてのコマンドに同じ意味で効く指定として、コマンドラインの引数ではなく環境変数を選んだ。
+
+### 使い方の表示と出力の形式
+
+- すべてのコマンドは `shiki COMMAND --help`（`-h`）で、そのコマンドの書式を標準出力に表示して終了コード 0 で終わる（`--` より後はプログラムの引数）。`shiki help` は全体を、`shiki help COMMAND` はそのコマンドの書式を表示する。従来は `notebook` が `--help` をファイル名とみなし、`fmt`・`lint`・`doc` などは使い方の誤り（終了コード 2）としていた（#212）。
+- `shiki plot` の使い方の誤り（未対応の拡張子、範囲外の `--dpi`、未知の引数）は、ほかのコマンドと同じく `error: 理由` と書式を出して終了コード 2 とする。図を出すプログラムの誤りは `check` と同じ `file:line:column: error[CODE]: message` で終了コード 1。
+- `shiki fmt` などの、位置を持たない失敗は `error: ` で始める。
+
 ## 互換性
 
 - これまで警告のなかったファイルに `SHK-W003`・`SHK-W006`・`SHK-W007`・`SHK-W008` の警告が出て、`shiki lint` の終了コードが 1 になることがある。意図的なものは名前を `_` で始めるか、`// shiki-allow CODE 理由` で抑制する。
-- 既存の `SHK-W001`〜`SHK-W005` の判定と、テキスト出力の形式は変わらない（`SHK-W001` の `self` を除く）。
+- 既存の `SHK-W001`〜`SHK-W005` の判定と、テキスト出力の 1 行目の形式は変わらない（`SHK-W001` の `self` を除く）。パイプやファイルへの出力は従来と同じ 1 行で、端末では抜粋の行が続く。
+- エラーの JSON に項目が増える。項目を列挙して完全一致を求める読み手は、新しい項目を無視する必要がある。
 
 ## 試験
+
+`crates/shiki-cli/tests/cli_usage.rs` に、抜粋の有無と JSON の位置の試験を追加した。
 
 `crates/shiki-cli/tests/development.rs` に、パターンの束縛・非公開の関数・到達しないコード・無効な抑制コメントと、JSON の終わりの位置とバイト位置の試験を追加した。既存の試験の `fn f` は、`SHK-W006` の対象外になるよう `pub fn f` にした。

@@ -171,3 +171,54 @@ fn repl_type_without_an_expression_says_what_is_missing() {
         "error: :type needs an expression, as in :type 1 + 2\n"
     );
 }
+
+/// The first line of a diagnostic stays `file:line:column: ...`; the source
+/// line and carets follow only on a terminal or with SHIKI_EXCERPT=1, and
+/// check JSON carries the same positions as lint JSON (ADR 0132).
+#[test]
+fn diagnostics_show_an_excerpt_on_request_and_positions_in_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("e.shiki"),
+        "fn main() {\n  let x: Int = \"abc\"\n}\n",
+    )
+    .unwrap();
+    let plain = shiki(d, &["check", "e.shiki"]);
+    assert_eq!(
+        text(&plain.stderr),
+        "e.shiki:2:16: error[SHK-T001]: expected Int, found String\n"
+    );
+    let shown = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .args(["check", "e.shiki"])
+        .current_dir(d)
+        .env("SHIKI_EXCERPT", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        text(&shown.stderr),
+        "e.shiki:2:16: error[SHK-T001]: expected Int, found String\n  |\n2 |   let x: Int = \"abc\"\n  |                ^^^^^\n"
+    );
+    let json = shiki(d, &["check", "e.shiki", "--format", "json"]);
+    let value: serde_json::Value = serde_json::from_slice(&json.stderr).unwrap();
+    assert_eq!(
+        (
+            &value["line"],
+            &value["column"],
+            &value["endLine"],
+            &value["endColumn"]
+        ),
+        (&2.into(), &16.into(), &2.into(), &21.into())
+    );
+    fs::write(d.join("w.shiki"), "pub fn f(x: Int, y: Int) -> Int { x }\n").unwrap();
+    let lint = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .args(["lint", "w.shiki"])
+        .current_dir(d)
+        .env("SHIKI_EXCERPT", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        text(&lint.stderr),
+        "w.shiki:1:18: warning[SHK-W001]: unused parameter y\n  |\n1 | pub fn f(x: Int, y: Int) -> Int { x }\n  |                  ^\n"
+    );
+}
