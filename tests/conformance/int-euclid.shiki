@@ -18,4 +18,10 @@ fn main() effects { Console } {
   println(7.div_euclid(-3))
   println(Int.MAX.rem_euclid(Int.MIN))
   println(Int.MIN.div_euclid(Int.MAX))
+  // Near the edge of JavaScript's safe integers the quotient stays exact.
+  let edge = -9007199254740991
+  for d in [3, -3, 2, -2, 7] {
+    println(d.to_string() + ": " + edge.div_euclid(d).to_string() + " " + edge.rem_euclid(d).to_string())
+    println((-edge).div_euclid(d).to_string() + " " + (edge + 1).div_euclid(d).to_string())
+  }
 }

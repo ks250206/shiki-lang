@@ -858,9 +858,11 @@ function iremEuclid(a, b, span) {
 }
 function idivEuclid(a, b, span) {
   if (typeof a === "number" && typeof b === "number" && b !== 0) {
-    let r = a % b;
-    if (r < 0) r += Math.abs(b);
-    return (a - r) / b + 0;
+    // `a - t` is an exact multiple of b no larger than a, so the quotient
+    // is exact; subtracting a negative remainder first could round.
+    const t = a % b;
+    const q = (a - t) / b;
+    return (t < 0 ? (b > 0 ? q - 1 : q + 1) : q) + 0;
   }
   return norm(integerMethod(big(a), "div_euclid", big(b), -64, span));
 }
