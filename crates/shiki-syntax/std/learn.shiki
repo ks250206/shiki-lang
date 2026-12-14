@@ -10,7 +10,7 @@ module std.learn
 //   (`fit_forest_regressor` / `fit_forest_classifier`) and gradient boosting
 //   (`fit_boosting_regressor` / `fit_boosting_classifier`).
 // - k-nearest neighbours over an exact `std.vector.Index`.
-// - Metrics: confusion matrix, precision, recall, F1, ROC curve and ROC AUC.
+// - Metrics: confusion matrix, precision, recall, F1, average precision, ROC curve and ROC AUC.
 //
 // Rows are `Array[Array[F64]]`, one observation per row, all of equal length
 // and finite. Every random choice draws from a `std.random.Rng` (SplitMix64)
@@ -1997,6 +1997,11 @@ fn check_binary_scores(truth: Array[Int], scores: Array[F64]) -> Result[(Int, In
     pos += truth[i]
   }
   let neg = truth.len() - pos
+  Ok((pos, neg))
+}
+
+fn roc_counts(truth: Array[Int], scores: Array[F64]) -> Result[(Int, Int), String] {
+  let (pos, neg) = check_binary_scores(truth, scores)?
   if pos == 0 || neg == 0 {
     return Err("ROC is undefined without both positive and negative labels")
   }
@@ -2005,13 +2010,33 @@ fn check_binary_scores(truth: Array[Int], scores: Array[F64]) -> Result[(Int, In
 
 fn descending(scores: Array[F64]) -> Array[Int] {
   let idx: Array[Int] = all_rows(scores.len())
-  idx.sort_by(fn(a: Int, b: Int) {
-      if scores[a] > scores[b] { -1 } else if scores[a] < scores[b] { 1 } else if a < b { -1 } else if a > b { 1 } else { 0 }
-    })
+  // Stable key extraction reads each score once. Treat both signed zeros as ties.
+  idx.sort_by_key(fn(i: Int) { 0.0 - scores[i] })
+}
+
+// Non-interpolated average precision: weight each threshold's precision
+// by its increase in recall. Tied scores enter together.
+pub fn average_precision(truth: Array[Int], scores: Array[F64]) -> Result[F64, String] {
+  let (pos, _) = check_binary_scores(truth, scores)?
+  if pos == 0 { return Err("average precision requires a positive label") }
+  let order = descending(scores)
+  let mut tp = 0
+  let mut total = 0.0
+  let mut i = 0
+  while i < order.len() {
+    let threshold = scores[order[i]]
+    let before = tp
+    while i < order.len() && scores[order[i]] == threshold {
+      tp += truth[order[i]]
+      i += 1
+    }
+    total += (tp - before).to_f64() * ratio(tp, i)
+  }
+  Ok(total / pos.to_f64())
 }
 
 pub fn roc_curve(truth: Array[Int], scores: Array[F64]) -> Result[Array[RocPoint], String] {
-  let (pos, neg) = check_binary_scores(truth, scores)?
+  let (pos, neg) = roc_counts(truth, scores)?
   let order = descending(scores)
   let mut tp = 0
   let mut fp = 0
@@ -2032,7 +2057,7 @@ pub fn roc_curve(truth: Array[Int], scores: Array[F64]) -> Result[Array[RocPoint
 // above a random negative, counting ties as one half. Constant scores give
 // 0.5. Needs both classes and finite scores.
 pub fn roc_auc(truth: Array[Int], scores: Array[F64]) -> Result[F64, String] {
-  let (pos, neg) = check_binary_scores(truth, scores)?
+  let (pos, neg) = roc_counts(truth, scores)?
   let order = descending(scores)
   // Count, in integers, pairs where the positive is ranked above (twice) or
   // tied with (once) the negative.

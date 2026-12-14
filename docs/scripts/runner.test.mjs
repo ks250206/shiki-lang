@@ -10,6 +10,7 @@ const geometry = 'math/geometry.shiki'
 
 test('CLI in Wasm runs the same programs as the host', async () => {
   for (const [files, stdout] of [
+    [{[main]: source('battery')}, '[0.25, 0.5]\n[1, 1.9375]\n'],
     [{[main]: source('cycles')}, 'Ok(["A", "B"])\nOk(["A", "B", "C", "D"])\nOk([])\nErr("graph index out of range")\n'],
     [{[main]: source('precision')}, 'None\n255\n[2, 4]\n'],
     [{[main]: source('standard')}, 'Ok("01890f3e-a1f8-752f-8195-42b1706c3478 6b433a68964b470c4897f6f6c22139bf0c1ed3a8a7e9758b984972d616cb6b4a")\n'],

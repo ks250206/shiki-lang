@@ -1,0 +1,81 @@
+module std.battery
+
+// One time-ordered trace. Positive current discharges the cell.
+pub struct Sample {
+  pub time_s: F64,
+  pub current_a: F64,
+  pub voltage_v: F64,
+}
+
+pub struct Throughput {
+  pub charge_ah: F64,
+  pub discharge_ah: F64,
+  pub charge_wh: F64,
+  pub discharge_wh: F64,
+}
+
+// For linear I and V, I*V is quadratic. Integrate the product exactly
+// over an interval of constant current sign, in hours.
+fn segment(hours: F64, a: F64, b: F64, v: F64, w: F64) -> (F64, F64) {
+  let q = hours * (a + b) / 2.0
+  let energy = hours * (a * (2.0 * v + w) + b * (v + 2.0 * w)) / 6.0
+  (q, energy)
+}
+
+pub fn integrate(samples: Array[Sample]) -> Result[Throughput, String] {
+  if samples.len() < 2 {
+    return Err("expected at least two battery samples")
+  }
+  let mut charge = 0.0
+  let mut discharge = 0.0
+  let mut input = 0.0
+  let mut output = 0.0
+  let mut prev = samples[0]
+  for i in 0..<samples.len() {
+    let s = samples[i]
+    if !s.time_s.is_finite() || !s.current_a.is_finite() || !s.voltage_v.is_finite() || s.voltage_v < 0.0 {
+      return Err("invalid battery sample at index " + i.to_string())
+    }
+    if i == 0 { continue }
+    let dt = s.time_s - prev.time_s
+    if !dt.is_finite() || dt <= 0.0 {
+      return Err("expected strictly increasing sample times")
+    }
+    let hours = dt / 3600.0
+    let a = prev.current_a
+    let b = s.current_a
+    let v = prev.voltage_v
+    let w = s.voltage_v
+    if (a < 0.0 && b > 0.0) || (a > 0.0 && b < 0.0) {
+      // Split at zero current so charging and discharging never cancel.
+      // Scale before adding magnitudes, and compute both fractions
+      // directly to retain the shorter interval near an endpoint.
+      let scale = if a.abs() > b.abs() { a.abs() } else { b.abs() }
+      let left = a.abs() / scale
+      let right = b.abs() / scale
+      let t = left / (left + right)
+      let u = right / (left + right)
+      let mid = v * u + w * t
+      let (q1, e1) = segment(hours * t, a.abs(), 0.0, v, mid)
+      let (q2, e2) = segment(hours * u, 0.0, b.abs(), mid, w)
+      charge += if a < 0.0 { q1 } else { q2 }
+      input += if a < 0.0 { e1 } else { e2 }
+      discharge += if a > 0.0 { q1 } else { q2 }
+      output += if a > 0.0 { e1 } else { e2 }
+    } else {
+      let (q, e) = segment(hours, a.abs(), b.abs(), v, w)
+      if a < 0.0 || b < 0.0 {
+        charge += q
+        input += e
+      } else {
+        discharge += q
+        output += e
+      }
+    }
+    prev = s
+  }
+  if !charge.is_finite() || !discharge.is_finite() || !input.is_finite() || !output.is_finite() {
+    return Err("non-finite battery integral")
+  }
+  Ok(Throughput { charge_ah: charge, discharge_ah: discharge, charge_wh: input, discharge_wh: output })
+}

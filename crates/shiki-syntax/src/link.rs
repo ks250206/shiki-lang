@@ -33,6 +33,7 @@ pub const STANDARD_MODULES: &[(&str, &str)] = &[
     ("std.numpy", include_str!("../std/numpy.shiki")),
     ("std.data", include_str!("../std/data.shiki")),
     ("std.eis", include_str!("../std/eis.shiki")),
+    ("std.battery", include_str!("../std/battery.shiki")),
     ("std.signal", include_str!("../std/signal.shiki")),
     ("std.hdf5", include_str!("../std/hdf5.shiki")),
     ("std.columnar", include_str!("../std/columnar.shiki")),

@@ -69,15 +69,26 @@ pub fn mse(y: Array[F64], target: Array[F64]) -> Result[F64, String] {
   if y.len() == 0 || y.len() != target.len() {
     return Err("loss shape mismatch")
   }
+  let n = y.len().to_f64()
   let mut s = 0.0
+  let mut scaled = false
   for i in 0..<y.len() {
     let d = y[i] - target[i]
-    s += d * d
+    // Match the training runtime. A finite mean can have an
+    // unrepresentable sum or individual square.
+    if !scaled {
+      let next = s + d * d
+      if next.is_finite() {
+        s = next
+        continue
+      }
+      s = s / n
+      scaled = true
+    }
+    s += (d / n) * d
   }
-  if !s.is_finite() {
-    return Err("non-finite squared error")
-  }
-  Ok(s / y.len().to_f64())
+  if !s.is_finite() { return Err("non-finite squared error") }
+  Ok(if scaled { s } else { s / n })
 }
 
 fn valid(p: Array[F64], g: Array[F64], rate: F64) -> Bool {
@@ -361,6 +372,17 @@ pub fn dataset(x: Batch, labels: Array[Int]) -> Result[Dataset, String] {
   Ok(Dataset { inputs: x, labels: labels })
 }
 
+// Indices and output limits are checked once by the caller. Walk each
+// contiguous row without dividing every flat output index by its width.
+fn gather_rows(values: Array[F64], width: Int, indices: Array[Int]) -> Array[F64] {
+  let mut out: Array[F64] = []
+  for i in indices {
+    let start = i * width
+    for j in start..<(start + width) { out = out.push(values[j]) }
+  }
+  out
+}
+
 // Gather a mini-batch in the requested order, preserving image/label pairs.
 pub fn select(data: Dataset, indices: Array[Int]) -> Result[Dataset, String] {
   let x = data.inputs
@@ -373,7 +395,7 @@ pub fn select(data: Dataset, indices: Array[Int]) -> Result[Dataset, String] {
       return Err("invalid sample index")
     }
   }
-  let values = (0..<(d * indices.len())).map(fn(i: Int) { x.values[indices[i / d] * d + i % d] }).collect()
+  let values = gather_rows(x.values, d, indices)
   let labels = indices.iter().map(fn(i: Int) { data.labels[i] }).collect()
   let mut shape = x.shape
   shape[0] = indices.len()
@@ -432,8 +454,8 @@ pub fn select_regression(data: RegressionDataset, indices: Array[Int]) -> Result
       return Err("invalid sample index")
     }
   }
-  let values = (0..<(d * indices.len())).map(fn(i: Int) { x.values[indices[i / d] * d + i % d] }).collect()
-  let targets = (0..<(c * indices.len())).map(fn(i: Int) { data.targets[indices[i / c] * c + i % c] }).collect()
+  let values = gather_rows(x.values, d, indices)
+  let targets = gather_rows(data.targets, c, indices)
   let mut shape = x.shape
   shape[0] = indices.len()
   regression_dataset(batch_with_limit(shape, values, x.limit)?, targets)

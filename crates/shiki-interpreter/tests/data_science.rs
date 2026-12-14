@@ -692,3 +692,76 @@ fn verify() -> Result[Unit, String] {
 fn main() { assert verify() == Ok(()) }
 "#);
 }
+
+#[test]
+fn battery_throughput_handles_irregular_samples_and_both_zero_crossings() {
+    run(r#"
+import std.battery as b
+fn s(t: F64, i: F64, v: F64) -> b.Sample {
+  b.Sample { time_s: t, current_a: i, voltage_v: v }
+}
+fn main() {
+  let a = s(0.0, -2.0, 3.0)
+  let z = s(1800.0, 0.0, 3.5)
+  let end = s(3600.0, 2.0, 4.0)
+  let r = b.integrate([a, end]).unwrap()
+  assert r == b.integrate([a, z, end]).unwrap()
+  assert r.charge_ah == 0.5 && r.discharge_ah == 0.5
+  assert (r.charge_wh - 19.0 / 12.0).abs() < 1.0e-14
+  assert (r.discharge_wh - 23.0 / 12.0).abs() < 1.0e-14
+  assert b.integrate([s(0.0, 2.0, 4.0), s(3600.0, -2.0, 3.0)]).unwrap() == r
+  let asymmetric = b.integrate([s(0.0, -1.0, 4.0), s(3600.0, 3.0, 4.0)]).unwrap()
+  assert asymmetric.charge_ah == 0.125 && asymmetric.discharge_ah == 1.125
+  let trace = b.integrate([s(0.0, 1.0, 3.0), s(900.0, 1.0, 3.0), s(3600.0, 1.0, 3.0)]).unwrap()
+  assert trace.discharge_ah == 1.0 && trace.discharge_wh == 3.0 && trace.charge_ah == 0.0
+  assert b.integrate([]).is_err() && b.integrate([a]).is_err()
+  assert b.integrate([a, a]).is_err() && b.integrate([end, a]).is_err()
+  assert b.integrate([a, s(1.0, F64.NAN, 3.0)]).is_err()
+  assert b.integrate([s(0.0, 0.0, -1.0), end]).is_err()
+  assert b.integrate([a, s(F64.INFINITY, 1.0, 3.0)]).is_err()
+}
+"#);
+}
+
+#[test]
+fn ideal_parallel_rc_accepts_roundoff_but_rejects_negative_resistance() {
+    run(r#"
+import std.eis
+fn arc(offset: F64) -> Array[eis.Row] {
+  let mut rows: Array[eis.Row] = []
+  for f in [1.0, 10.0, 100.0, 1000.0] {
+    let a = f / 5.0
+    let re = 0.05 / (1.0 + a * a)
+    rows = rows.push(eis.Row { frequency_hz: f, real_ohm: re + offset, imag_ohm: -a * re })
+  }
+  rows
+}
+fn main() {
+  let fit = eis.fit_rc(arc(0.0)).unwrap()
+  assert fit.series_ohm >= 0.0 && fit.series_ohm < 1.0e-14
+  assert (fit.peak_hz - 5.0).abs() < 1.0e-12 && fit.rms_ohm < 1.0e-14
+  assert eis.fit_rc(arc(-0.000001)) == Err("invalid series resistance")
+  let csv = "frequency_hz,real_ohm,imag_ohm\n1,2,0\n1,3,0\n"
+  assert eis.analyze(csv, true) == Err("CSV record 3: expected strictly monotonic frequencies")
+}
+"#);
+}
+
+#[test]
+fn stable_top_k_keeps_lower_token_ids_and_seeded_sampling() {
+    run(r#"
+import std.ai
+fn main() {
+  assert ai.sample([-0.0, 0.0, -1.0], 1.0, 1, 1) == Ok(0)
+  for seed in 1..<20 {
+    let tie = ai.sample([-0.0, 0.0, 0.0], 1.0, 2, seed).unwrap()
+    assert tie == ai.sample([0.0, 0.0], 1.0, 2, seed).unwrap()
+    let scores = [1.0, 4.0, 1.0, -1.0, 3.0, 4.0]
+    let rank = ai.sample([4.0, 4.0, 3.0], 0.7, 3, seed).unwrap()
+    assert ai.sample(scores, 0.7, 3, seed).unwrap() == [1, 5, 4][rank]
+  }
+  assert ai.sample([F64.NAN], 1.0, 1, 1).is_err()
+  assert ai.sample([0.0], 0.0, 1, 1).is_err()
+}
+"#);
+}

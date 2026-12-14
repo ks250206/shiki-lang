@@ -1,0 +1,11 @@
+// Sample from a full vocabulary and a short list with the same seeds.
+import std.ai
+
+fn main() effects { Console } {
+  let scores = Array.from_fn(512, fn(i: Int) { ((i * 317) % 127).to_f64() / 30.0 })
+  let mut total = 0
+  for seed in 1..<5 {
+    for k in [1, 40, 512] { total += ai.sample(scores, 0.8, k, seed).unwrap() }
+  }
+  println(total)
+}

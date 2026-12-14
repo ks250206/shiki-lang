@@ -240,6 +240,7 @@ fn main() -> Result[Unit, String] effects { Console } {
   println(learn.precision(truth, pred, 1)?.to_fixed(3).unwrap_or("?"))
   println(learn.f1(truth, pred, 1)?.to_fixed(3).unwrap_or("?"))
   println(learn.roc_auc([0, 0, 1, 1], [0.1, 0.4, 0.35, 0.8])?)
+  println(learn.average_precision([0, 0, 1, 1], [0.1, 0.4, 0.35, 0.8])?.to_fixed(3).unwrap_or("?"))
   println(learn.roc_auc([1, 1], [0.3, 0.9]))
   Ok(())
 }
@@ -252,9 +253,11 @@ fn main() -> Result[Unit, String] effects { Console } {
 0.667
 0.667
 0.75
+0.833
 Err("ROC is undefined without both positive and negative labels")
 ```
 
 - `knn_classifier(rows, labels, classes, k, weights)` と `knn_regressor(rows, y, k, weights)` は訓練行を [`std.vector`](../rag/) の厳密な L2 索引に入れます。`neighbors` は距離順、同じ距離なら行番号順に k 件を返します。`learn.Uniform` は 1 件 1 票、`learn.InverseDistance` は距離の逆数で重み付けし、問い合わせと一致する点があればその点だけが投票します。票が同数なら小さいクラス番号を選びます。
 - `confusion_matrix(truth, predicted, classes)` の `counts[正解][予測]` から、`report()` がクラス別の適合率・再現率・F1、マクロ平均、件数で重み付けした F1、正解率を求めます。`precision`、`recall`、`f1` は指定したクラスを陽性とする一対他の値です。分母が 0 の指標は 0 です。
 - `roc_auc(truth, scores)` は 0 と 1 の正解と有限のスコアから、陽性が陰性より高い確率（同点は 0.5）を整数の対数え上げで求めます。スコアが一定なら 0.5 です。陽性か陰性がない場合や、NaN・無限大のスコアは `Err` です。`roc_curve` はスコアの高い順に各しきい値の偽陽性率と真陽性率を返し、`roc_auc_ovr` は各クラスを一対他で評価したマクロ平均です。
+- `average_precision(truth, scores)` は陽性が少ない異常検出などで使う平均適合率（AP）です。スコアの高い順に同点の行を一度に加え、その時点の適合率に再現率の増分を掛けて合計します。上の例では陽性の順位が 1 位と 3 位なので、AP は (1 + 2/3) / 2 です。陽性がない場合は `Err`、すべて陽性の場合は 1 です。

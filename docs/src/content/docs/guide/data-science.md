@@ -307,4 +307,4 @@ shiki run examples/inference/main.shiki --policy examples/inference/policy.json
 
 `ai.transformer_logits(m, ids)?` は各埋め込みに位置を足し、3 つの行列で別々に射影します。幅をヘッド数で等分し、各ヘッドで未来を除いた注意を計算します。最後の行を出力行列で語彙のスコアに変換します。T は最大 128、ヘッド数は d の正の約数です。
 
-`ai.generate_sampled(m, prompt, 4, 0.8, 3, 42)?` は、スコア上位 3 件から温度 0.8 で 4 個の ID を順に抽選し、続きを返します。同じ計算環境、重み、入力、シードなら抽選を再現できます。温度は正にします。候補が 1 件なら最大値を選び、同点では ID の小さい順に優先します。スコアだけから選ぶ場合は `ai.sample(scores, temperature, top_k, seed)?` を使います。
+`ai.generate_sampled(m, prompt, 4, 0.8, 3, 42)?` は、スコア上位 3 件から温度 0.8 で 4 個の ID を順に抽選し、続きを返します。スコアが同点の場合は小さい ID から候補に入ります。上位 1 件に絞ると最大スコアの ID を選びます。同じ計算環境、重み、入力、シードなら抽選を再現できます。温度は正にします。スコアだけから選ぶ場合は `ai.sample(scores, temperature, top_k, seed)?` を使います。
