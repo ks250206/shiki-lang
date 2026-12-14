@@ -48,6 +48,48 @@ fn current() -> Snapshot {
     }
 }
 
+/// What differs between two sets: `removed a, b; added c`.
+fn set_change(old: &BTreeSet<String>, new: &BTreeSet<String>, added: bool) -> String {
+    let list = |items: Vec<&String>| {
+        let shown: Vec<_> = items.iter().take(10).map(|s| s.as_str()).collect();
+        let more = items.len().saturating_sub(10);
+        let mut text = shown.join(", ");
+        if more > 0 {
+            text.push_str(&format!(" and {more} more"));
+        }
+        text
+    };
+    let removed: Vec<_> = old.difference(new).collect();
+    let extra: Vec<_> = new.difference(old).collect();
+    let mut parts = vec![];
+    if !removed.is_empty() {
+        parts.push(format!("removed {}", list(removed)));
+    }
+    if added && !extra.is_empty() {
+        parts.push(format!("added {}", list(extra)));
+    }
+    parts.join("; ")
+}
+
+/// What differs between two operator tables: each changed, removed or
+/// added operator with its precedence.
+fn operator_change(old: &BTreeMap<String, u8>, new: &BTreeMap<String, u8>) -> String {
+    let mut parts = vec![];
+    for (op, level) in old {
+        match new.get(op) {
+            None => parts.push(format!("removed {op}")),
+            Some(now) if now != level => parts.push(format!("{op} precedence {level} -> {now}")),
+            _ => {}
+        }
+    }
+    for op in new.keys().filter(|op| !old.contains_key(*op)) {
+        parts.push(format!("added {op}"));
+    }
+    parts.join("; ")
+}
+
+/// Each incompatible surface with what changed, as in
+/// `reserved (added async)` or `methods.Int.abs (fn() -> Int -> removed)`.
 fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
     let mut changes = vec![];
     // Two adjacent stars were never a valid expression in Edition 2026.
@@ -57,29 +99,69 @@ fn changes(old: &Snapshot, new: &Snapshot) -> Vec<String> {
     operators.entry("**".to_owned()).or_insert(14);
     // Likewise `==` directly followed by `>` never parsed: implication (ADR 0073).
     operators.entry("==>".to_owned()).or_insert(3);
+    let number = |a: u32, b: u32| format!("{a} -> {b}");
     // Adding a reserved name can break an otherwise unchanged source file.
-    for (key, same) in [
-        ("schemaVersion", old.schema_version == new.schema_version),
-        ("edition", old.edition == new.edition),
-        ("abiVersion", old.abi_version == new.abi_version),
+    for (key, same, detail) in [
+        (
+            "schemaVersion",
+            old.schema_version == new.schema_version,
+            number(old.schema_version, new.schema_version),
+        ),
+        (
+            "edition",
+            old.edition == new.edition,
+            format!("{} -> {}", old.edition, new.edition),
+        ),
+        (
+            "abiVersion",
+            old.abi_version == new.abi_version,
+            number(old.abi_version, new.abi_version),
+        ),
         (
             "diagnosticSchema",
             old.diagnostic_schema == new.diagnostic_schema,
+            number(old.diagnostic_schema, new.diagnostic_schema),
         ),
-        ("lockSchema", old.lock_schema == new.lock_schema),
-        ("reserved", old.reserved == new.reserved),
-        ("effects", old.effects.is_subset(&new.effects)),
-        ("operators", operators == new.operators),
-        ("types", old.types == new.types),
-        ("values", old.values == new.values),
+        (
+            "lockSchema",
+            old.lock_schema == new.lock_schema,
+            number(old.lock_schema, new.lock_schema),
+        ),
+        (
+            "reserved",
+            old.reserved == new.reserved,
+            set_change(&old.reserved, &new.reserved, true),
+        ),
+        (
+            "effects",
+            old.effects.is_subset(&new.effects),
+            set_change(&old.effects, &new.effects, false),
+        ),
+        (
+            "operators",
+            operators == new.operators,
+            operator_change(&operators, &new.operators),
+        ),
+        (
+            "types",
+            old.types == new.types,
+            set_change(&old.types, &new.types, true),
+        ),
+        (
+            "values",
+            old.values == new.values,
+            set_change(&old.values, &new.values, true),
+        ),
     ] {
         if !same {
-            changes.push(key.to_owned());
+            changes.push(format!("{key} ({detail})"));
         }
     }
     for (name, signature) in &old.methods {
-        if new.methods.get(name) != Some(signature) {
-            changes.push(format!("methods.{name}"));
+        match new.methods.get(name) {
+            Some(now) if now == signature => {}
+            Some(now) => changes.push(format!("methods.{name} ({signature} -> {now})")),
+            None => changes.push(format!("methods.{name} ({signature} -> removed)")),
         }
     }
     changes
@@ -105,7 +187,7 @@ pub fn run(baseline: Option<&Path>) -> Fallible<()> {
     if !diff.is_empty() {
         return Err(invalid(format!(
             "incompatible surfaces: {}",
-            diff.join(", ")
+            diff.join("; ")
         )));
     }
     println!(
