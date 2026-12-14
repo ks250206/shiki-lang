@@ -55,7 +55,7 @@ block      = "{" members(statement) "}"
 statement  = "let" pattern [ ":" type ] "=" expr
            | "let" [ "mut" ] id [ ":" type ] "=" expr
            | "let" pattern "=" expr "else" block
-           | "assert" expr | id [ "[" expr "]" ] assign expr | expr
+           | "assert" expr | function | id [ "[" expr "]" ] assign expr | expr
 assign     = "=" | "+=" | "-=" | "*=" | "/=" | "%="
 expr       = prefix { postfix | binary prefix | "|>" ref [ [typeArgs] arguments ] }
 prefix     = { "-" | "!" | "~" } primary

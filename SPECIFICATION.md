@@ -115,7 +115,7 @@ block         = "{", { statement, sep }, [ expr ], "}" ;
 statement     = "let", [ "mut" ], pattern, [ ":", type ], "=", expr
               | "let", pattern, "=", expr, "else", block
               | "ghost", "let", ident, "=", expr
-              | "assert", expr | assignment | expr ;
+              | "assert", expr | fn_decl | assignment | expr ;
 assignment    = ident, { ".", ident | "[", expr, "]" },
                 ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" ), expr ;
 expr          = prefix_expr, { infix_op, prefix_expr } ;
@@ -293,7 +293,7 @@ Array は長さ可変の値セマンティクスを持つ統一シーケンス�
 
 ## 4. 関数・データ・モジュール
 
-関数は第一級で、高階関数、クロージャ、再帰、名前付きのトップレベル定義をサポートする。引数は左から右へ評価し、結果は式。パラメータ・let は immutable が既定。クロージャは immutable 値を値として捕捉し、可変状態の共有は明示 Cell 等に制限する。関数オーバーロードは初期版では禁止、演算子は所定トレイトで実装。引数既定値・キーワード引数は初期版に含めない（将来 RFC）。
+関数は第一級で、高階関数、クロージャ、再帰、名前付きのトップレベル定義をサポートする。引数は左から右へ評価し、結果は式。パラメータ・let は immutable が既定。クロージャは immutable 値を値として捕捉し、可変状態の共有は明示 Cell 等に制限する。ブロックの中で `fn name(...) { ... }` と宣言した関数はそのブロック全体（宣言の前を含む）から呼べ、局所変数を捕捉しない（[ADR 0120](specification/0120-record-variants-and-nested-functions.md)）。関数オーバーロードは初期版では禁止、演算子は所定トレイトで実装。引数既定値・キーワード引数は初期版に含めない（将来 RFC）。
 
 ~~~shiki
 fn map_twice[T](x: T, f: fn(T) -> T) -> T {

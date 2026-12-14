@@ -671,3 +671,34 @@ fn struct_like_variants_carry_a_hidden_payload_struct() {
     assert!(matches!(&g.body.kind, ExprKind::Block(_, Some(e))
         if matches!(&e.kind, ExprKind::Call(c, args) if c.text == "E.B" && args.len() == 1)));
 }
+
+#[test]
+fn nested_functions_are_lifted_with_block_scope() {
+    let source = "fn main() {\n  let a = twice(1)\n  fn twice(x: Int) -> Int { inc(inc(x)) }\n  fn inc(x: Int) -> Int { x + 1 }\n  {\n    fn inc(x: Int) -> Int { x }\n    let b = inc(a)\n  }\n  let inc = 3\n  let c = inc\n}\n";
+    let p = parse(source).unwrap();
+    let mut names: Vec<_> = p.functions.iter().map(|f| f.name.text.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["main", "main$inc", "main$inc$2", "main$twice"]);
+    let twice = p
+        .functions
+        .iter()
+        .find(|f| f.name.text == "main$twice")
+        .unwrap();
+    assert!(matches!(&twice.body.kind, ExprKind::Block(_, Some(e))
+        if matches!(&e.kind, ExprKind::Call(c, args) if c.text == "main$inc"
+            && matches!(&args[0].kind, ExprKind::Call(c, _) if c.text == "main$inc"))));
+    let main = body(&p, "main");
+    let ExprKind::Block(statements, _) = &main.kind else {
+        panic!()
+    };
+    assert!(matches!(&statements[0], Statement::Let { value, .. }
+        if matches!(&value.kind, ExprKind::Call(c, _) if c.text == "main$twice")));
+    // A later local shadows the function.
+    assert!(
+        matches!(statements.last(), Some(Statement::Let { value, .. })
+        if matches!(&value.kind, ExprKind::Var(n) if n.text == "inc"))
+    );
+    let (_, errors) = parse_recovering(source, 0);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(format_source(source).unwrap(), source);
+}

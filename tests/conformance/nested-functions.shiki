@@ -1,0 +1,51 @@
+// Functions declared inside blocks (ADR 0120).
+fn collatz_steps(n: Int) -> Int {
+  fn next(n: Int) -> Int {
+    if n % 2 == 0 { n / 2 } else { 3 * n + 1 }
+  }
+  let mut x = n
+  let mut steps = 0
+  while x != 1 {
+    x = next(x)
+    steps += 1
+  }
+  steps
+}
+
+fn parity(n: Int) -> Int {
+  fn is_even(n: Int) -> Bool { if n == 0 { true } else { is_odd(n - 1) } }
+  fn is_odd(n: Int) -> Bool { if n == 0 { false } else { is_even(n - 1) } }
+  if is_even(n) { 0 } else { 1 }
+}
+
+struct Grid { w: Int, h: Int }
+
+impl Grid {
+  fn cells(self: Self) -> Array[Int] {
+    fn index(w: Int, x: Int, y: Int) -> Int { y * w + x }
+    let (w, h) = (self.w, self.h)
+    let mut out = []
+    for y in 0..<h {
+      for x in 0..<w {
+        out = out.push(index(w, x, y))
+      }
+    }
+    out
+  }
+}
+
+fn main() effects { Console } {
+  println(collatz_steps(27))
+  println(parity(7))
+  println(Grid { w: 3, h: 2 }.cells())
+  println(square(4))
+  fn square(x: Int) -> Int { x * x }
+  let squares = [1, 2, 3].iter().map(square).collect()
+  println(squares)
+  {
+    fn square(x: Int) -> Int { -x }
+    println(square(4))
+  }
+  fn pick[T](xs: Array[T], i: Int) -> Option[T] { xs.get(i) }
+  println(pick([10, 20], 1))
+}

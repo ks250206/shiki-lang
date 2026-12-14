@@ -312,6 +312,10 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         }
     }
     let mut p = Parser {
+        enclosing: String::new(),
+        nested_functions: vec![],
+        lifted_names: Default::default(),
+        lifted: vec![],
         record_variants,
         associated_functions,
         layout_records,
@@ -1297,6 +1301,7 @@ fn declarations(
             Ok(())
         })?;
     }
+    functions.append(&mut p.lifted);
     let declared = structs
         .iter()
         .map(|s| &s.name)
@@ -1453,6 +1458,17 @@ struct Parser<'a> {
     layout_records: std::collections::HashSet<&'a str>,
     associated_functions: std::collections::HashSet<(String, String)>,
     record_variants: std::collections::HashMap<String, String>,
+    /// The function whose body is being parsed, naming the functions
+    /// declared inside it (ADR 0120).
+    enclosing: String,
+    /// Functions declared inside a block, in scope from the start of that
+    /// block: name, lifted module-level name and the number of locals
+    /// before the block (a later local of the same name shadows it).
+    nested_functions: Vec<(String, String, usize)>,
+    /// Lifted names already used in this file.
+    lifted_names: std::collections::HashSet<String>,
+    /// Functions declared inside blocks, lifted to the module.
+    lifted: Vec<Function>,
     const_names: std::collections::HashSet<String>,
     // Spans of names that refer to a constant, replaced after parsing.
     const_uses: std::collections::HashSet<Span>,
@@ -2860,6 +2876,9 @@ impl<'a> Parser<'a> {
     fn function(&mut self, test: bool, public: bool) -> Fallible<Function> {
         let mut name = self.name()?;
         name.public = public;
+        if self.nested_functions.is_empty() {
+            self.enclosing.clone_from(&name.text);
+        }
         let mut bounds = vec![];
         let generics = self.generic_parameters(&mut bounds)?;
         self.param_patterns = Some(vec![]);
@@ -2950,25 +2969,124 @@ impl<'a> Parser<'a> {
         Ok(Box::new(spec))
     }
 
+    /// Whether `fn name` starts a function declared inside a block.
+    fn nested_function_ahead(&self) -> bool {
+        self.at("fn")
+            && self.next_text() != "("
+            && self
+                .next_text()
+                .starts_with(|c: char| c == '_' || unicode_ident::is_xid_start(c))
+    }
+    /// Brings the functions declared directly in the block that starts at
+    /// the current token into scope, so they can call each other (ADR 0120).
+    fn declare_nested_functions(&mut self) {
+        let mut depth = 0usize;
+        let mut words = self.tokens[self.pos..]
+            .iter()
+            .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+            .map(|t| t.text(self.source))
+            .peekable();
+        let mut found = vec![];
+        while let Some(word) = words.next() {
+            match word {
+                "{" | "(" | "[" => depth += 1,
+                "}" | ")" | "]" => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                "fn" if depth == 0 => {
+                    if let Some(name) = words.peek()
+                        && *name != "("
+                    {
+                        found.push((*name).to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for name in found {
+            let mut lifted = format!("{}${name}", self.enclosing);
+            let mut n = 1;
+            while !self.lifted_names.insert(lifted.clone()) {
+                n += 1;
+                lifted = format!("{}${name}${n}", self.enclosing);
+            }
+            self.nested_functions
+                .push((name, lifted, self.locals.len()));
+        }
+    }
+    /// The lifted name of a function declared in an enclosing block, unless
+    /// a later local shadows it.
+    fn nested_function_name(&self, name: &str) -> Option<&str> {
+        let (_, lifted, depth) = self
+            .nested_functions
+            .iter()
+            .rev()
+            .find(|(n, _, _)| n == name)?;
+        (!self.locals[(*depth).min(self.locals.len())..]
+            .iter()
+            .any(|l| l == name))
+        .then_some(lifted.as_str())
+    }
+    /// `fn name(...) { ... }` inside a block: a module function that cannot
+    /// capture locals (ADR 0120).
+    fn nested_function(&mut self) -> Fallible<()> {
+        self.expect("fn")?;
+        let lifted = self
+            .nested_function_name(self.text())
+            .map(str::to_owned)
+            .unwrap_or_default();
+        // The body sees no local of the enclosing function, and every
+        // enclosing nested function stays visible.
+        let locals = std::mem::take(&mut self.locals);
+        let nested = self.nested_functions.clone();
+        for entry in &mut self.nested_functions {
+            entry.2 = 0;
+        }
+        let generator = std::mem::replace(&mut self.in_generator, false);
+        let parsed = self.function(false, false);
+        self.locals = locals;
+        self.nested_functions = nested;
+        self.in_generator = generator;
+        let mut f = parsed?;
+        f.name.text = lifted;
+        self.lifted.push(f);
+        Ok(())
+    }
     fn block(&mut self) -> Fallible<Expr> {
         self.nl();
         let start = self.token().span.start;
         let mark = self.mark();
         self.open_block()?;
         let base = self.locals.len();
+        let nested_base = self.nested_functions.len();
+        self.declare_nested_functions();
         let mut statements = vec![];
         let mut tail = None;
         // `let pattern = value else { ... }` and the index of the first
         // statement it guards (ADR 0099).
         let mut guards: Vec<(usize, Span, Pattern, Expr, Expr)> = vec![];
         while !self.at("}") {
-            if self.diagnostics.is_some() && self.declaration_start() {
+            if self.diagnostics.is_some()
+                && self.declaration_start()
+                && !self.nested_function_ahead()
+            {
                 return self.error("expected '}' before declaration");
             }
             self.item(false, |p| {
                 let stmt_mark = p.mark();
                 // `let mut x = x` after a pattern that binds `mut x`.
                 let mut rebinds = vec![];
+                if p.nested_function_ahead() {
+                    p.nested_function()?;
+                    p.finish(stmt_mark, "Function")?;
+                    if !p.separators() && !p.at("}") {
+                        return p.error("expected statement separator");
+                    }
+                    return Ok(());
+                }
                 let stmt = if p.at("let") {
                     let let_span = p.bump().span;
                     let mutable = p.eat("mut");
@@ -3073,6 +3191,7 @@ impl<'a> Parser<'a> {
         }
         self.expect("}")?;
         self.locals.truncate(base);
+        self.nested_functions.truncate(nested_base);
         self.finish(mark, "Block")?;
         let span = self.span(start);
         // The statements after a let-else run only when its pattern matches:
@@ -3471,7 +3590,12 @@ impl<'a> Parser<'a> {
             }
             _ if self.is_literal() => Lit(lexer::literal(self.bump(), self.source, false)?),
             _ => {
-                let name = self.qualified_name(true)?;
+                let mut name = self.qualified_name(true)?;
+                if !self.nested_functions.is_empty()
+                    && let Some(lifted) = self.nested_function_name(&name.text)
+                {
+                    name.text = lifted.to_owned();
+                }
                 let type_args = self.call_types(&name, allow_struct);
                 if self.eat("!") {
                     self.expect("(")?;
