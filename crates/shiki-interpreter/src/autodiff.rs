@@ -69,6 +69,11 @@ thread_local! {
     static ACTIVE: RefCell<Option<Tape>> = const { RefCell::new(None) };
 }
 
+/// Whether a derivative is being recorded, so values may be tracked.
+pub(crate) fn active() -> bool {
+    ACTIVE.with_borrow(Option::is_some)
+}
+
 // Never hold a RefCell borrow across a callback. Cleanup also runs on traps.
 struct Scope(Option<Tape>);
 
