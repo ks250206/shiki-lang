@@ -604,7 +604,7 @@ impl fmt::Display for Value {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
-                    f.write_str(s.layout.variants[idx].rsplit("::").next().unwrap())?;
+                    f.write_str(shiki_syntax::variant_name(&s.layout.variants[idx]))?;
                 }
                 f.write_str("}")
             }
@@ -614,7 +614,7 @@ impl fmt::Display for Value {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "{}: {}", tag.rsplit("::").next().unwrap(), Nested(v))?;
+                    write!(f, "{}: {}", shiki_syntax::variant_name(tag), Nested(v))?;
                 }
                 f.write_str("}")
             }
@@ -655,7 +655,7 @@ impl fmt::Display for Value {
             }
             Self::Variant(tag, args, _) => {
                 if tag != shiki_syntax::TUPLE {
-                    f.write_str(tag.rsplit("::").next().unwrap())?;
+                    f.write_str(shiki_syntax::variant_name(tag))?;
                 }
                 if !args.is_empty() {
                     f.write_str("(")?;

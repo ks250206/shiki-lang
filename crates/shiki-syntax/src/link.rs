@@ -499,6 +499,18 @@ impl Scope<'_> {
             }
         };
         if let Some((owner, tag)) = raw.split_once('.') {
+            // A variant that several enums of its module declare is keyed
+            // `Enum@Tag` (#183); `geo.Light.Red` names `Light@Red`.
+            let scoped = format!("{owner}@{tag}");
+            let declared = |name: &str| match path {
+                Some(path) => self.exports[path].values.contains_key(name),
+                None => self.values.contains_key(name),
+            };
+            let tag = if !declared(tag) && declared(&scoped) {
+                scoped.as_str()
+            } else {
+                tag
+            };
             n.text = format!("{}.{}", member(owner, "type")?, member(tag, "value")?);
         } else if path.is_none() {
             if kind == "value" && self.local_counts.contains_key(raw) {

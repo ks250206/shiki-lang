@@ -306,6 +306,9 @@ function registerHooks(entries) { for (const [key, fn] of entries) HOOKS.set(key
 const hookRoot = { depth: 0, workers: 1, emit: text => writeOutput(text) };
 const EXACT_KINDS = ["std::exact::BigInt", "std::exact::Rational", "std::exact::Decimal", "std::exact::BigFloat"];
 function shortName(name) { return name.split("::").at(-1); }
+// A variant that several enums of its module declare is tagged `Enum@Tag`
+// and shows only its tag (shiki_syntax::variant_name, #183).
+function variantName(tag) { const local = shortName(tag), i = local.indexOf("@"); return i > 0 ? local.slice(i + 1) : local; }
 function nominal(v) {
   if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
   if (v.tag !== undefined) return !["@tuple", "Some", "None", "Ok", "Err"].includes(v.tag) && !isReverse(v.tag);
@@ -580,7 +583,7 @@ function display(value, shape) {
   if (typeof value !== "object") return String(value);
   if (Array.isArray(value)) return "[" + value.map(x => nested(x, shape?.i)).join(", ") + "]";
   if (value.enumSet !== undefined) return "EnumSet{" + enumSetItems(value, "").map(x => display(x)).join(", ") + "}";
-  if (value.enumMap !== undefined) return "EnumMap{" + value.variants.map((t, i) => t.split("::").at(-1) + ": " + nested(value.values[i], shape?.i)).join(", ") + "}";
+  if (value.enumMap !== undefined) return "EnumMap{" + value.variants.map((t, i) => variantName(t) + ": " + nested(value.values[i], shape?.i)).join(", ") + "}";
   if (value.queue) return value.queue + display(queueItems(value), shape);
   if (value.soa) return "Soa" + display(soaRows(value), shape);
   if (value instanceof Map || value instanceof Set) {
@@ -597,9 +600,9 @@ function display(value, shape) {
   if (value.dtype) return displayTensor(value);
   if (value.tag) {
     // A struct-like variant shows its hidden payload struct `E@V` as `V { .. }` (ADR 0120).
-    const name = value.tag === "@tuple" ? "" : value.tag.split("::").at(-1);
-    if (value.fields.length === 1 && value.fields[0]?.name?.split("::").at(-1).includes("@")) return display(value.fields[0], shape?.v?.[name]?.[0]);
-    const fields = shape?.v?.[name || "@tuple"];
+    const key = value.tag === "@tuple" ? "" : value.tag.split("::").at(-1), name = variantName(key);
+    if (value.fields.length === 1 && value.fields[0]?.name?.split("::").at(-1).includes("@")) return display(value.fields[0], shape?.v?.[key]?.[0]);
+    const fields = shape?.v?.[key || "@tuple"];
     return name + (value.fields.length ? "(" + value.fields.map((x, j) => nested(x, fields?.[j])).join(", ") + ")" : "");
   }
   if (value.name) {

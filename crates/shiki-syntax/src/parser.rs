@@ -260,7 +260,11 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
     // Unqualified `Rect { w: 1.0 }` names a struct-like variant of an enum
     // declared in this file (ADR 0120): variant name to enum name.
     let mut record_variants = std::collections::HashMap::new();
+    // Variant names declared by more than one enum of this file (#183):
+    // each is scoped to its enum as `Enum.Variant` and is written qualified.
+    let mut scoped_variants = std::collections::HashSet::new();
     if source.contains("enum") {
+        let mut declared: std::collections::HashMap<&str, usize> = Default::default();
         let words: Vec<&str> = tokens
             .iter()
             .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
@@ -286,8 +290,16 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
                 i += 1;
             }
             let mut depth = 0usize;
+            let mut tags = std::collections::HashSet::new();
             while i < words.len() {
                 match words[i] {
+                    // Only variant names start with an uppercase letter
+                    // directly inside the enum's braces.
+                    tag if depth == 1 && tag.starts_with(char::is_uppercase) => {
+                        if tags.insert(tag) {
+                            *declared.entry(tag).or_default() += 1;
+                        }
+                    }
                     "{" | "(" | "[" => {
                         if depth == 1
                             && words[i] == "{"
@@ -310,6 +322,13 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
                 i += 1;
             }
         }
+        scoped_variants.extend(
+            declared
+                .into_iter()
+                .filter(|&(_, n)| n > 1)
+                .map(|(tag, _)| tag.to_owned()),
+        );
+        record_variants.retain(|tag, _| !scoped_variants.contains(tag));
     }
     let declares_format = source.contains("format") && {
         let words: Vec<&str> = tokens
@@ -333,6 +352,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         lifted: vec![],
         hoisted: Default::default(),
         record_variants,
+        scoped_variants,
         associated_functions,
         layout_records,
         const_names,
@@ -1030,6 +1050,12 @@ fn declarations(
                     }
                     let mut name = p.name()?;
                     name.public = public;
+                    let tag = name.text.clone();
+                    // A name shared with another enum of this file is keyed
+                    // `Enum@Tag` (#183); values display only the tag.
+                    if p.scoped_variants.contains(&tag) {
+                        name.text = format!("{}@{tag}", owner.text);
+                    }
                     if let Some(attrs) = v_serde {
                         serde_variants.insert(name.text.clone(), attrs);
                     }
@@ -1046,7 +1072,7 @@ fn declarations(
                             Ok((field, p.ty()?))
                         })?;
                         let payload = Name {
-                            text: format!("{}@{}", owner.text, name.text),
+                            text: format!("{}@{tag}", owner.text),
                             ..name.clone()
                         };
                         record_variants.push((payload.clone(), fields));
@@ -1496,6 +1522,8 @@ struct Parser<'a> {
     layout_records: std::collections::HashSet<&'a str>,
     associated_functions: std::collections::HashSet<(String, String)>,
     record_variants: std::collections::HashMap<String, String>,
+    /// Variant names that several enums of this file declare (#183).
+    scoped_variants: std::collections::HashSet<String>,
     /// The function whose body is being parsed, naming the functions
     /// declared inside it (ADR 0120).
     enclosing: String,
@@ -4385,11 +4413,21 @@ impl<'a> Parser<'a> {
         {
             self.bump();
             let tag = self.name()?;
-            name.text.push('.');
-            name.text.push_str(&tag.text);
+            name.text = self.scoped_tag(&name.text, &tag.text);
             name.span.end = tag.span.end;
         }
         Ok(name)
+    }
+
+    /// `Owner.Tag`, or `Owner.Owner@Tag` when several enums of this file
+    /// declare `Tag` (#183): the variant is keyed by its enum, and every
+    /// backend takes the part after the last `.` as its runtime tag.
+    fn scoped_tag(&self, owner: &str, tag: &str) -> String {
+        if !owner.contains("::") && self.scoped_variants.contains(tag) {
+            format!("{owner}.{owner}@{tag}")
+        } else {
+            format!("{owner}.{tag}")
+        }
     }
     fn is_literal(&self) -> bool {
         matches!(
@@ -4619,8 +4657,11 @@ impl<'a> Parser<'a> {
                 .map(|owner| (owner.clone(), name.text.clone())),
         };
         let (owner, tag) = qualified?;
+        // `Shape.Rect` already reads as `Shape.Shape@Rect` when the variant
+        // is scoped to its enum (#183).
+        let tag = tag.rsplit('@').next().unwrap_or(&tag).to_owned();
         let variant = Name {
-            text: format!("{owner}.{tag}"),
+            text: self.scoped_tag(&owner, &tag),
             ..name.clone()
         };
         let payload = Name {

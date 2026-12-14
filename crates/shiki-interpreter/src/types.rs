@@ -802,7 +802,15 @@ pub(crate) const PLATFORM: &str = "@host::Platform";
 
 pub fn display_name(name: &str) -> String {
     let name = name.strip_prefix("@host::").unwrap_or(name);
-    name.strip_prefix("@::").unwrap_or(name).replace("::", ".")
+    let name = name.strip_prefix("@::").unwrap_or(name);
+    // `Light.Light@Red` names a variant scoped to its enum (#183).
+    if let Some((owner, member)) = name.rsplit_once('.')
+        && let Some((scope, tag)) = member.split_once('@')
+        && owner.rsplit("::").next() == Some(scope.rsplit("::").next().unwrap_or(scope))
+    {
+        return format!("{owner}.{tag}").replace("::", ".");
+    }
+    name.replace("::", ".")
 }
 
 pub fn unique(names: &mut HashSet<String>, name: &Name) -> Fallible<()> {
@@ -1361,6 +1369,40 @@ impl<'a> Globals<'a> {
         self.variants.get(tag).map(|v| v.0.as_str())
     }
 
+    /// `SHK-N001` for an unqualified variant name that several enums of
+    /// the module declare (#183), naming the qualified spellings. Such a
+    /// variant is keyed `Enum@Tag`.
+    pub fn ambiguous_variant(&self, name: &Name) -> Option<Diagnostic> {
+        if name.text.contains('.') {
+            return None;
+        }
+        let local = name.text.rsplit("::").next().unwrap_or(&name.text);
+        let mut owners: Vec<String> = self
+            .variants
+            .iter()
+            .filter(|(key, _)| {
+                key.rsplit("::")
+                    .next()
+                    .and_then(|k| k.split_once('@'))
+                    .is_some_and(|(owner, t)| !owner.is_empty() && t == local)
+            })
+            .map(|(_, (owner, _))| display_name(owner))
+            .collect();
+        if owners.is_empty() {
+            return None;
+        }
+        owners.sort();
+        let spellings: Vec<String> = owners.iter().map(|o| format!("{o}.{local}")).collect();
+        Some(Diagnostic::new(
+            "SHK-N001",
+            name.span,
+            format!(
+                "variant '{local}' is declared by several enums; write {}",
+                spellings.join(" or ")
+            ),
+        ))
+    }
+
     // A marker is the built-in Send or Sync, never a declared trait that
     // shadows it. Only markers may follow the trait of a trait object.
     fn dyn_marker(&self, name: &Name) -> bool {
@@ -1767,7 +1809,10 @@ impl<'a> Globals<'a> {
                 )
             }
             _ => {
-                let (owner, params) = self.variants.get(variant).ok_or_else(|| unknown(name))?;
+                let (owner, params) = self.variants.get(variant).ok_or_else(|| {
+                    self.ambiguous_variant(name)
+                        .unwrap_or_else(|| unknown(name))
+                })?;
                 let ty = self.instantiate(owner, inf);
                 let fields = params.iter().map(|p| self.specialize(&ty, p)).collect();
                 (owner.as_str(), ty, fields)

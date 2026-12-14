@@ -475,8 +475,10 @@ fn unknown(kind: &str, key: &str) -> String {
     let preview = key.chars().take(64).collect::<String>();
     format!("unknown {kind} {preview:?}")
 }
+/// A type or variant name without its module prefix; a variant scoped to
+/// its enum (`Enum@Tag`, #183) shows only its tag.
 pub(crate) fn short(name: &str) -> &str {
-    name.rsplit("::").next().unwrap()
+    shiki_syntax::variant_name(name)
 }
 fn string(s: String) -> V {
     V::Lit(L::String(s.into()))

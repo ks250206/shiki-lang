@@ -920,3 +920,31 @@ fn methods_and_temperatures_name_the_fix() {
         )
     );
 }
+
+#[test]
+fn variants_shared_by_two_enums_are_written_qualified() {
+    // #183: both enums keep `Red`; an unqualified use names the choices,
+    // and a missing case is shown qualified.
+    let shared = "enum Color { Red, Green }\nenum Light { Red, Yellow }\n";
+    let program = format!("{shared}fn main() {{ let c = Red }}");
+    assert_eq!(
+        message(&program),
+        (
+            "SHK-N001",
+            "variant 'Red' is declared by several enums; write Color.Red or Light.Red".into()
+        )
+    );
+    let program = format!(
+        "{shared}fn f(l: Light) -> Int {{ match l {{ Light.Yellow => 1 }} }}\nfn main() {{}}"
+    );
+    assert_eq!(
+        message(&program),
+        (
+            "SHK-M001",
+            "non-exhaustive match: missing `Light.Red`; add the case or an unguarded wildcard"
+                .into()
+        )
+    );
+    // A duplicate inside one enum is still a duplicate name.
+    assert_eq!(message("enum E { A, A }\nfn main() {}").0, "SHK-N002");
+}

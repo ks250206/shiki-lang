@@ -113,7 +113,29 @@ fn main() effects { Console } {
 15
 ```
 
-`Range(10, 20)` と `Reading.Range(10, 20)` は同じ値を作ります。現在は大文字から始め、関数名やほかの列挙型のコンストラクタ名と重複しない名前を使います。
+`Range(10, 20)` と `Reading.Range(10, 20)` は同じ値を作ります。コンストラクタ名は大文字から始め、関数名と重複しない名前を使います。
+
+同じモジュールの 2 つの列挙型が同じ名前のコンストラクタを持つこともできます。その名前は式でもパターンでも型名で修飾して書きます。修飾せずに書くと、どの列挙型か決まらないため `SHK-N001` になり、書き方の候補が示されます。表示は修飾しない名前です。
+
+```shiki title="shared.shiki"
+enum Color { Red, Green }
+enum Light { Red, Yellow }
+
+fn stop(l: Light) -> Bool {
+  match l {
+    Light.Red => true,
+    Light.Yellow => false,
+  }
+}
+
+fn main() effects { Console } {
+  println((Color.Red, Light.Red, stop(Light.Red)))
+}
+```
+
+```text title="実行結果"
+(Red, Red, true)
+```
 
 ## 再帰的なデータ
 

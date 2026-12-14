@@ -991,7 +991,7 @@ impl<'a> Globals<'a> {
         let mut ext_names = HashSet::new();
 
         for (v, _) in &e.variants {
-            let short_name = v.text.rsplit("::").next().unwrap_or(&v.text);
+            let short_name = variant_name(&v.text);
             let va = e.serde_variants.get(&v.text);
             let ext = if let Some((r, rspan)) = va.and_then(|a| a.rename.as_ref()) {
                 if r.is_empty() {

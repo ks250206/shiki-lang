@@ -44,7 +44,7 @@ pub(crate) fn local(name: &str) -> &str {
 
 fn kebab(name: &str) -> String {
     let mut out = String::new();
-    for c in local(name).chars() {
+    for c in shiki_syntax::variant_name(name).chars() {
         if c.is_ascii_uppercase() && !out.is_empty() && !out.ends_with('-') {
             out.push('-');
         }

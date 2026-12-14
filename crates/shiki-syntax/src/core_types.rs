@@ -1482,3 +1482,14 @@ pub fn float_limit(name: &str) -> Option<Literal> {
         _ => None,
     }
 }
+
+/// The name a variant tag shows as: without its module prefix and, for a
+/// variant that several enums of its module declare (keyed `Enum@Tag`,
+/// #183), without its enum. The tuple tag `@tuple` is left alone.
+pub fn variant_name(tag: &str) -> &str {
+    let local = tag.rsplit("::").next().unwrap_or(tag);
+    match local.find('@') {
+        Some(i) if i > 0 => &local[i + 1..],
+        _ => local,
+    }
+}

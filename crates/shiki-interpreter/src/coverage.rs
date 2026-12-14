@@ -593,7 +593,12 @@ fn absent(globals: &Globals, heads: &[(Ctor, usize)]) -> String {
                 .map_or_else(
                     || "_".into(),
                     |(v, arity)| {
-                        let name = tag(&v).rsplit("::").next().unwrap_or(&v).to_owned();
+                        // A variant scoped to its enum (#183) shows qualified.
+                        let name = tag(&v)
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(&v)
+                            .replace('@', ".");
                         // A struct-like variant (ADR 0120).
                         let record = globals.variants.get(&v).is_some_and(|(_, f)| {
                             matches!(&f[..], [Ty::Named(n, _)] if n.rsplit("::").next().unwrap().contains('@'))
