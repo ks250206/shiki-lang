@@ -34,11 +34,11 @@ shiki doc calibrate.shiki --format json
 shiki explain SHK-T001
 ```
 
-`lint` は未使用引数を `SHK-W001`、整形の差を `SHK-W002`、読まれないローカルの `let` を `SHK-W003`、再代入されない `let mut` を `SHK-W004`、使われない `import` を `SHK-W005` で報告します。警告は `check` と同じ `calibrate.shiki:2:11: warning[SHK-W001]: unused parameter offset` の形で標準エラーに出ます。ディレクトリを指定すると、パッケージなら `src/` のすべてのモジュール、`shiki.toml` のないディレクトリならその下のすべての `.shiki` ファイルを点検します。試しに本体を `x` に変えると、ここでは契約に `offset` が残っているため未使用にはなりません。契約も外すと警告が出ます。意図的に使わない引数や変数は名前を `_` で始めます。宣言の直前の行で `// shiki-allow SHK-W001 外部の呼び出し規約を維持するため` のように理由を書くと（`let` なら `let` の直前の行にそのコードで書きます）、JSON の `suppressed` で確認できます。
+`lint` は未使用引数を `SHK-W001`、整形の差を `SHK-W002`、読まれないローカル変数を `SHK-W003`、再代入されない `let mut` を `SHK-W004`、使われない `import` を `SHK-W005`、どこからも呼ばれない `pub` でない関数を `SHK-W006`（`main` もテストもないファイルでは報告しません）、`return`・`break`・`continue`・`panic` の後の到達しないコードを `SHK-W007` で報告します。`SHK-W003` は `let` のほか、`match` の腕・`let ... else`・`if let`・`for` のパターンと、タプルや構造体の分解で束縛した名前も対象です。警告は `check` と同じ `calibrate.shiki:2:11: warning[SHK-W001]: unused parameter offset` の形で標準エラーに出ます。ディレクトリを指定すると、パッケージなら `src/` のすべてのモジュール、`shiki.toml` のないディレクトリならその下のすべての `.shiki` ファイルを点検します。試しに本体を `x` に変えると、ここでは契約に `offset` が残っているため未使用にはなりません。契約も外すと警告が出ます。意図的に使わない引数や変数は名前を `_` で始めます。宣言の直前の行で `// shiki-allow SHK-W001 外部の呼び出し規約を維持するため` のように理由を書くと（`let` なら `let` の直前の行にそのコードで書きます）、JSON の `suppressed` で確認できます。理由のない `// shiki-allow SHK-W004` や、存在しないコードを書いた `// shiki-allow` は抑制せず、`SHK-W008` で報告します。JSON の各警告には `line`・`column` のほか、終わりの位置 `endLine`・`endColumn` とバイト位置 `span` が入ります。
 
 `lint --fix` は整形のみを適用し、型検査後にファイルを書き換えます。警告が残ると終了コードは 1 です。
 
-`doc` は `pub` の関数、構造体、列挙型、トレイト、型の別名、定数と、公開された型のメソッドについて `///` コメント、宣言、結果型、副作用、契約を出力します。`pub` でない項目は含みません。JSON では関数が `functions`、型が `types`、定数が `constants` に入ります。パッケージのディレクトリを指定すると `src/` のすべてのモジュールを `# Module` ごとにまとめます。型検査済みの関数は `typed`、カーネルで検査した定理は `kernel_checked`、公理に依存する定理は `assumed` です。関数の事後条件を確かめるには [prove](../proof/) を使います。
+`doc` は `pub` の関数、構造体、列挙型、トレイト、型の別名、定数と、公開された型のメソッドについて `///` コメント、宣言、結果型、副作用、契約を出力します。`pub` でない項目は含みません。`pub` でない型のメソッドや関連関数は、`pub fn` でも含みません。メソッドと `self` を取らない関連関数は `P.get`・`P.make` のように型の名前を付けて、構造体形式の列挙子は `Shape.Rect` のように列挙型の名前を付けて（JSON の `kind` は `variant`）出力します。構造体の宣言には `pub` のフィールドだけを書き、残りは `/* private fields */` にまとめます。JSON では関数が `functions`、型が `types`、定数が `constants` に入ります。パッケージのディレクトリを指定すると `src/` のすべてのモジュールを `# Module` ごとにまとめます。型検査済みの関数は `typed`、カーネルで検査した定理は `kernel_checked`、公理に依存する定理は `assumed` です。関数の事後条件を確かめるには [prove](../proof/) を使います。
 
 ## 途中の値を追う
 

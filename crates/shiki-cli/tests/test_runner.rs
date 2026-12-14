@@ -204,7 +204,8 @@ fn junit_and_lcov_reports() {
         ],
     );
     assert_eq!(out.status.code(), Some(1), "{out:?}");
-    assert_eq!(out.stdout, "a < b & \u{1}\n".as_bytes());
+    // The passing test's output is captured (ADR 0131), but still reported.
+    assert_eq!(out.stdout, b"");
     let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
     assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites name=\"shiki test\" tests=\"2\" failures=\"1\" errors=\"0\" skipped=\"0\" time=\""), "{xml}");
     assert!(
@@ -317,7 +318,9 @@ fn filter_timeout_and_usage_errors() {
     assert!(stderr(&out).ends_with("error[SHK-I001]: no test name contains 'nothing'\n"));
     for args in [
         &["run", "t.shiki", "--filter", "x"][..],
-        &["check", "t.shiki", "--watch"],
+        // check and run accept --watch too; build does not.
+        &["build", "t.shiki", "--watch"],
+        &["run", "t.shiki", "--watch", "--target", "wasm"],
         &["run", "t.shiki", "-u"],
         &["build", "t.shiki", "--junit", "r.xml"],
         &["test", "t.shiki", "--junit"],
@@ -420,6 +423,64 @@ fn watch_reruns_after_a_source_change() {
         watch.quiet(Duration::from_millis(1000)),
         Vec::<String>::new()
     );
+}
+
+/// check and an interpreted run also re-run after a change (ADR 0131).
+#[test]
+fn check_and_run_watch_for_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("w.shiki");
+    fs::write(
+        &file,
+        "fn main() effects { Console } { eprintln(\"one\") }\n",
+    )
+    .unwrap();
+    let mut run = Watch::start(dir.path(), &["run", "w.shiki", "--watch"]);
+    run.wait_for("one");
+    run.wait_for("watching 1 file(s) for changes");
+    fs::write(
+        &file,
+        "fn main() effects { Console } { eprintln(\"two\") }\n",
+    )
+    .unwrap();
+    run.wait_for("two");
+    drop(run);
+    let mut check = Watch::start(dir.path(), &["check", "w.shiki", "--watch"]);
+    check.wait_for("checked w.shiki");
+    fs::write(&file, "fn main() { let x: Int = \"no\" }\n").unwrap();
+    check.wait_for("error[SHK-T001]");
+    check.wait_for("watching 1 file(s) for changes");
+}
+
+#[test]
+fn watch_covers_the_entry_and_manifest_of_a_package_with_integration_tests() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(shiki(root, &["new", "geo", "--lib"]).status.success());
+    let pkg = root.join("geo");
+    fs::write(
+        pkg.join("src/lib.shiki"),
+        "pub fn double(x: Int) -> Int { x * 2 }\n",
+    )
+    .unwrap();
+    fs::create_dir(pkg.join("tests")).unwrap();
+    fs::write(
+        pkg.join("tests/uses.shiki"),
+        "import geo\n\n@test\nfn doubles() { assert geo.double(2) == 4 }\n",
+    )
+    .unwrap();
+    let mut watch = Watch::start(&pkg, &["test", "--watch"]);
+    // The entry, the test file and shiki.toml: the generated root that
+    // runs tests/ is not a file, but the package's own entry is.
+    watch.wait_for("1 test(s) passed");
+    watch.wait_for("watching 3 file(s) for changes");
+    fs::write(
+        pkg.join("src/lib.shiki"),
+        "pub fn double(x: Int) -> Int { x * 3 }\n",
+    )
+    .unwrap();
+    watch.wait_for("changed:");
+    watch.wait_for("0 test(s) passed, 1 failed");
 }
 
 #[test]
@@ -693,4 +754,67 @@ fn empty_suites_say_so_and_endless_tests_hit_the_default_timeout() {
         stderr(&out)
     );
     assert!(started.elapsed() < Duration::from_secs(60));
+}
+
+/// A test is named the same whether its file or its directory is tested,
+/// apart from the declaring module in front, and a directory without
+/// shiki.toml keeps a failed-test record too (ADR 0131).
+#[test]
+fn directory_runs_name_tests_like_file_runs_and_record_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let tests = dir.path().join("tests/account");
+    fs::create_dir_all(&tests).unwrap();
+    fs::write(
+        tests.join("deposit.shiki"),
+        "@describe(\"account\") {\n  @test(cases = [1, 2])\n  fn keeps(n: Int) { assert n == 1 }\n}\n",
+    )
+    .unwrap();
+    let file = shiki(dir.path(), &["test", "tests/account/deposit.shiki"]);
+    assert!(
+        stderr(&file).ends_with("1 test(s) passed, 1 failed: account/keeps[1]\n"),
+        "{file:?}"
+    );
+    let all = shiki(dir.path(), &["test", "tests", "--junit", "j.xml"]);
+    assert!(
+        stderr(&all).ends_with("1 test(s) passed, 1 failed: account.deposit.account/keeps[1]\n"),
+        "{all:?}"
+    );
+    let xml = fs::read_to_string(dir.path().join("j.xml")).unwrap();
+    assert!(
+        xml.contains("<testcase name=\"keeps[1]\" classname=\"account.deposit.account\""),
+        "{xml}"
+    );
+    // A filter that selects in a file run selects in a directory run.
+    let filtered = shiki(dir.path(), &["test", "tests", "--filter", "account/keeps"]);
+    assert!(
+        stderr(&filtered)
+            .ends_with("1 test(s) passed, 1 failed: account.deposit.account/keeps[1]\n"),
+        "{filtered:?}"
+    );
+    let failed = shiki(dir.path(), &["test", "tests", "--failed"]);
+    assert_eq!(
+        stderr(&failed).lines().last(),
+        Some("0 test(s) passed, 1 failed: account.deposit.account/keeps[1]; 1 skipped"),
+        "{failed:?}"
+    );
+}
+
+/// Like cargo test, the output of a passing test is captured and the
+/// output of a failing test is shown before its diagnostic; --no-capture
+/// streams everything (ADR 0131).
+#[test]
+fn output_of_passing_tests_is_captured() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("t.shiki"),
+        "@test\nfn quiet() effects { Console } {\n  println(\"pass\")\n}\n\n@test\nfn loud() effects { Console } {\n  println(\"fail\")\n  assert 1 == 2\n}\n",
+    )
+    .unwrap();
+    let out = shiki(dir.path(), &["test", "t.shiki"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.stdout, b"fail\n");
+    let out = shiki(dir.path(), &["test", "t.shiki", "--no-capture"]);
+    assert_eq!(out.stdout, b"pass\nfail\n");
+    let out = shiki(dir.path(), &["run", "t.shiki", "--no-capture"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
 }

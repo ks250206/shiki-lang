@@ -382,8 +382,10 @@ pub fn compile(
             ));
         }
     };
+    // MIR shows the code a native build compiles: the direct path when the
+    // program fits it, with the same optimization level.
     let table = source_table(sources);
-    let (code, optimize) = if target == "native" {
+    let (code, optimize) = if matches!(target, "native" | "mir") {
         checked.lower_native_located(&table)?
     } else {
         (checked.lower_located(&table)?, false)

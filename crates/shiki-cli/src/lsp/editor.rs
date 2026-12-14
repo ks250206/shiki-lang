@@ -41,6 +41,7 @@ impl Server {
         let path = file(params).ok_or("expected a file URI")?;
         let doc = self.docs.get(&path).ok_or("the document is not open")?;
         let cursor = offset(&doc.text, &params["position"]).ok_or("invalid position")?;
+        let cursor = super::navigate::normalize(&doc.text, cursor);
         let blocked =
             |d: Diagnostic| format!("cannot rename while the file has errors: {}", d.message);
         let program = self.program(&path, &mut vec![]).map_err(blocked)?;
@@ -254,50 +255,6 @@ impl Server {
             .docs
             .keys()
             .any(|other| other != path && other.parent() == Some(dir))
-    }
-
-    /// Hover and definition from the parsed declarations, for a document
-    /// that does not type-check: top-level names resolve by their text.
-    pub(super) fn unchecked(
-        &self,
-        method: &str,
-        text: &str,
-        program: &Program,
-        files: &Sources,
-        cursor: usize,
-    ) -> Option<Value> {
-        let token = tokens(text)?
-            .into_iter()
-            .find(|t| t.kind == Kind::Ident && t.span.start <= cursor && cursor < t.span.end)?;
-        let word = token.text(text);
-        let mut names: Vec<&shiki_syntax::Name> = program
-            .functions
-            .iter()
-            .map(|f| &f.name)
-            .chain(program.structs.iter().map(|s| &s.name))
-            .chain(program.enums.iter().map(|e| &e.name))
-            .chain(program.traits.iter().map(|t| &t.name))
-            .chain(program.aliases.iter().map(|a| &a.name))
-            .chain(program.consts.iter().map(|c| &c.name))
-            .filter(|n| {
-                !n.span.is_synthetic()
-                    && files[n.span.file].1.get(n.span.start..n.span.end) == Some(word)
-            })
-            .collect();
-        // This file's own declaration wins over an imported one.
-        names.sort_by_key(|n| n.span.file != 0);
-        let target = names.first()?.span;
-        let (uri, source) = &files[target.file];
-        if method == "textDocument/definition" {
-            return Some(json!({"uri":uri,"range":range(source,target)}));
-        }
-        if method != "textDocument/hover" {
-            return None;
-        }
-        let start = source[..target.start].rfind('\n').map_or(0, |i| i + 1);
-        let line = source[start..].lines().next().unwrap_or("");
-        let line = line.split_once('{').map_or(line, |(head, _)| head).trim();
-        Some(json!({"contents":{"kind":"plaintext","value":line},"range":range(text,token.span)}))
     }
 }
 

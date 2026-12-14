@@ -86,5 +86,18 @@ fn baseline_comparison_is_directional_and_fails_closed() {
         let d = check(&changed, 1);
         assert!(d["message"].as_str().unwrap().contains(name));
     }
+    // The message says what changed, not only where.
+    let mut changed = base.clone();
+    changed["methods"]["Int.removed"] = json!("fn() -> String");
+    changed["reserved"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("zz_old"));
+    let message = check(&changed, 1)["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("reserved (removed zz_old)"), "{message}");
+    assert!(
+        message.contains("methods.Int.removed (fn() -> String -> removed)"),
+        "{message}"
+    );
     assert_eq!(check(&json!({}), 1)["code"], "SHK-B003");
 }

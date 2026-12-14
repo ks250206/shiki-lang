@@ -100,6 +100,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
             positions: vec![],
             declarations: bindings::TYPES.into(),
             exports: vec![],
+            export_spans: vec![],
             main: None,
         },
         functions,

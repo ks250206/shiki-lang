@@ -158,6 +158,19 @@ pub fn load(
 pub fn load_package(
     source: &str,
     resolve: impl Fn(usize, &str) -> (usize, String),
+    read: impl FnMut(usize, &str, usize) -> std::io::Result<String>,
+) -> Fallible<Program> {
+    load_package_with(source, &[], resolve, read)
+}
+
+/// [`load_package`], also loading the modules `extra` of the entry's
+/// package as if the entry imported them, so that `shiki check` and `shiki
+/// test` cover modules that no import reaches. A module that an import
+/// already reached is loaded once.
+pub fn load_package_with(
+    source: &str,
+    extra: &[String],
+    resolve: impl Fn(usize, &str) -> (usize, String),
     mut read: impl FnMut(usize, &str, usize) -> std::io::Result<String>,
 ) -> Fallible<Program> {
     let mut loader = Loader {
@@ -170,6 +183,17 @@ pub fn load_package(
         next_id: 1,
     };
     let mut entry = loader.visit(source, 0, 0, "@", None)?;
+    for module in extra {
+        let import = Import {
+            path: module.clone(),
+            alias: Name {
+                public: false,
+                text: module.clone(),
+                span: Span::default(),
+            },
+        };
+        loader.dependency(0, &import)?;
+    }
     for dep in loader.files {
         entry.expansions.extend(dep.expansions);
         entry.functions.extend(dep.functions);
@@ -179,6 +203,7 @@ pub fn load_package(
         entry.structs.extend(dep.structs);
         entry.enums.extend(dep.enums);
         entry.traits.extend(dep.traits);
+        entry.consts.extend(dep.consts);
         entry.impls.extend(dep.impls);
         entry.synthetic.extend(dep.synthetic);
         entry.suffixed.extend(dep.suffixed);
