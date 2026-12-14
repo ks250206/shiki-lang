@@ -1,0 +1,438 @@
+//! Document outline, workspace symbols and semantic tokens (ADR 0130).
+use super::navigate::{Index, Item};
+use super::*;
+use shiki_syntax::{Name, RESERVED, Token};
+
+const TOKEN_TYPES: &[&str] = &[
+    "namespace",
+    "type",
+    "enum",
+    "struct",
+    "interface",
+    "parameter",
+    "variable",
+    "property",
+    "enumMember",
+    "function",
+    "method",
+    "macro",
+    "keyword",
+    "comment",
+    "string",
+    "number",
+];
+const TOKEN_MODIFIERS: &[&str] = &["declaration", "readonly"];
+
+pub(super) fn legend() -> Value {
+    json!({"tokenTypes":TOKEN_TYPES,"tokenModifiers":TOKEN_MODIFIERS})
+}
+
+fn token_type(name: &str) -> u32 {
+    TOKEN_TYPES.iter().position(|t| *t == name).unwrap_or(0) as u32
+}
+
+/// The end of the item declared at `name`: the brace that closes its
+/// first block, else the end of its line.
+fn item_end(tokens: &[Token], text: &str, name: Span) -> usize {
+    let mut depth = 0usize;
+    let mut opened = false;
+    for t in tokens.iter().filter(|t| t.span.start >= name.end) {
+        match t.text(text) {
+            "{" => {
+                opened |= depth == 0;
+                depth += 1;
+            }
+            "(" | "[" => depth += 1,
+            "}" | ")" | "]" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && opened {
+                    return t.span.end;
+                }
+            }
+            _ if t.kind == Kind::Newline && depth == 0 && !opened => return t.span.start,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// The start of the line that declares `name`, after its indentation.
+fn item_start(text: &str, name: Span) -> usize {
+    let line = text[..name.start].rfind('\n').map_or(0, |i| i + 1);
+    line + (text[line..].len() - text[line..].trim_start().len()).min(name.start - line)
+}
+
+fn spelled<'t>(text: &'t str, n: &Name) -> Option<&'t str> {
+    (n.span.file == 0 && !n.span.is_synthetic())
+        .then(|| text.get(n.span.start..n.span.end))
+        .flatten()
+        .filter(|s| !s.is_empty())
+}
+
+/// The `.shiki` files below `dir`, without hidden directories, visiting at
+/// most a few thousand directory entries so a large folder stays fast.
+fn source_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = vec![];
+    let mut pending = vec![dir.to_owned()];
+    let mut budget = 20_000usize;
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            budget = budget.saturating_sub(1);
+            if budget == 0 {
+                return files;
+            }
+            let path = entry.path();
+            let hidden = entry.file_name().to_string_lossy().starts_with('.');
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() && !hidden && entry.file_name() != "target" => {
+                    pending.push(path)
+                }
+                Ok(kind) if kind.is_file() && path.extension().is_some_and(|e| e == "shiki") => {
+                    files.push(path)
+                }
+                _ => {}
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+impl Server {
+    pub(super) fn document_symbols(&self, params: &Value) -> Option<Value> {
+        let path = file(params)?;
+        let text = &self.docs.get(&path)?.text;
+        let program = shiki_syntax::parse(text).ok()?;
+        let tokens: Vec<Token> = lex(text)
+            .ok()?
+            .into_iter()
+            .filter(|t| t.kind != Kind::Trivia)
+            .collect();
+        let symbol = |name: &str, kind: u8, n: Span, children: Vec<Value>, detail: &str| {
+            let full = Span {
+                file: 0,
+                start: item_start(text, n),
+                end: item_end(&tokens, text, n).max(n.end),
+            };
+            let mut value = json!({"name":name,"kind":kind,"range":range(text,full),
+                "selectionRange":range(text,n),"children":children});
+            if !detail.is_empty() {
+                value["detail"] = json!(detail);
+            }
+            (n.start, value)
+        };
+        let leaf = |name: &str, kind: u8, n: Span| json!({"name":name,"kind":kind,"range":range(text,n),"selectionRange":range(text,n)});
+        let mut out = vec![];
+        for s in &program.structs {
+            let Some(name) = spelled(text, &s.name) else {
+                continue;
+            };
+            let fields = s
+                .fields
+                .iter()
+                .filter_map(|(f, _)| Some(leaf(spelled(text, f)?, 8, f.span)))
+                .collect();
+            out.push(symbol(name, 23, s.name.span, fields, ""));
+        }
+        for e in &program.enums {
+            let Some(name) = spelled(text, &e.name) else {
+                continue;
+            };
+            let variants = e
+                .variants
+                .iter()
+                .filter_map(|(v, _)| Some(leaf(spelled(text, v)?, 22, v.span)))
+                .collect();
+            out.push(symbol(name, 10, e.name.span, variants, ""));
+        }
+        for t in &program.traits {
+            let Some(name) = spelled(text, &t.name) else {
+                continue;
+            };
+            let methods = t
+                .methods
+                .iter()
+                .filter_map(|m| Some(leaf(spelled(text, &m.name)?, 6, m.name.span)))
+                .collect();
+            out.push(symbol(name, 11, t.name.span, methods, ""));
+        }
+        for a in &program.aliases {
+            if let Some(name) = spelled(text, &a.name) {
+                out.push(symbol(name, 26, a.name.span, vec![], "type"));
+            }
+        }
+        for c in &program.consts {
+            if let Some(name) = spelled(text, &c.name) {
+                out.push(symbol(name, 14, c.name.span, vec![], ""));
+            }
+        }
+        for f in &program.functions {
+            if let Some(name) = spelled(text, &f.name)
+                && f.body.span.start >= f.name.span.end
+            {
+                let detail = if f.test { "test" } else { "" };
+                out.push(symbol(name, 12, f.name.span, vec![], detail));
+            }
+        }
+        for i in program.impls.iter().filter(|i| !i.derived) {
+            let Some(target) = spelled(text, &i.target) else {
+                continue;
+            };
+            let name = match i.interface.as_ref().and_then(|t| spelled(text, t)) {
+                Some(interface) => format!("impl {interface} for {target}"),
+                None => format!("impl {target}"),
+            };
+            let methods: Vec<Value> = i
+                .methods
+                .iter()
+                .filter_map(|m| {
+                    let method = spelled(text, &m.name)?;
+                    Some(symbol(method, 6, m.name.span, vec![], "").1)
+                })
+                .collect();
+            let Some(first) = i.methods.iter().find(|m| spelled(text, &m.name).is_some()) else {
+                continue;
+            };
+            // The block spans from its first to its last method.
+            let start = item_start(text, i.target.span);
+            let end = i
+                .methods
+                .iter()
+                .filter(|m| spelled(text, &m.name).is_some())
+                .map(|m| item_end(&tokens, text, m.name.span))
+                .max()
+                .unwrap_or(first.name.span.end);
+            let full = Span {
+                file: 0,
+                start,
+                end: end.max(i.target.span.end),
+            };
+            out.push((
+                start,
+                json!({"name":name,"kind":5,"range":range(text,full),
+                    "selectionRange":range(text,i.target.span),"children":methods}),
+            ));
+        }
+        out.sort_by_key(|(start, _)| *start);
+        Some(Value::Array(out.into_iter().map(|(_, v)| v).collect()))
+    }
+
+    /// Items whose name contains the query's characters in order, in the
+    /// `.shiki` files of the workspace folders and the open documents.
+    pub(super) fn workspace_symbols(&self, params: &Value) -> Value {
+        let query: Vec<char> = params["query"]
+            .as_str()
+            .unwrap_or("")
+            .to_lowercase()
+            .chars()
+            .collect();
+        let matches = |name: &str| {
+            let mut wanted = query.iter().peekable();
+            for c in name.to_lowercase().chars() {
+                if wanted.peek() == Some(&&c) {
+                    wanted.next();
+                }
+            }
+            wanted.peek().is_none()
+        };
+        // The open documents first, then the files of the workspace
+        // folders or, without folders, of the packages of open documents.
+        let mut paths: Vec<PathBuf> = self.docs.keys().cloned().collect();
+        let mut dirs = self.roots.clone();
+        if dirs.is_empty() {
+            dirs.extend(self.docs.keys().filter_map(|p| {
+                p.ancestors()
+                    .skip(1)
+                    .find(|d| d.join("shiki.toml").is_file())
+                    .map(Path::to_owned)
+            }));
+            dirs.sort();
+            dirs.dedup();
+        }
+        for dir in dirs {
+            for path in source_files(&dir) {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+        let mut out = vec![];
+        for path in paths {
+            let Ok(text) = self.read(&path) else {
+                continue;
+            };
+            let Ok(program) = shiki_syntax::parse(&text) else {
+                continue;
+            };
+            let location = uri(&path);
+            let mut add = |n: &Name, kind: u8, container: Option<&str>| {
+                if let Some(name) = spelled(&text, n)
+                    && matches(name)
+                {
+                    let mut value = json!({"name":name,"kind":kind,
+                        "location":{"uri":location,"range":range(&text,n.span)}});
+                    if let Some(container) = container {
+                        value["containerName"] = json!(container);
+                    }
+                    out.push(value);
+                }
+            };
+            for s in &program.structs {
+                add(&s.name, 23, None);
+            }
+            for e in &program.enums {
+                add(&e.name, 10, None);
+            }
+            for t in &program.traits {
+                add(&t.name, 11, None);
+            }
+            for a in &program.aliases {
+                add(&a.name, 26, None);
+            }
+            for c in &program.consts {
+                add(&c.name, 14, None);
+            }
+            for f in program.functions.iter().filter(|f| !f.test) {
+                add(&f.name, 12, None);
+            }
+            for i in program.impls.iter().filter(|i| !i.derived) {
+                let target = spelled(&text, &i.target).map(str::to_owned);
+                for m in &i.methods {
+                    add(&m.name, 6, target.as_deref());
+                }
+            }
+            if out.len() > 1000 {
+                break;
+            }
+        }
+        Value::Array(out)
+    }
+
+    /// Every token of the document, classified by what it names where the
+    /// declarations resolve it, else by its spelling.
+    pub(super) fn semantic_tokens(&self, params: &Value) -> Option<Value> {
+        let path = file(params)?;
+        let text = &self.docs.get(&path)?.text;
+        let tokens = lex(text).ok()?;
+        let mut files = vec![];
+        let program = self.program(&path, &mut files).ok();
+        let checked = program
+            .as_ref()
+            .and_then(|p| shiki_interpreter::check(p).ok());
+        let index = program
+            .as_ref()
+            .map(|p| Index::new(&files, p, checked.as_ref(), &|_| None));
+        let params_of: Vec<Span> = program
+            .iter()
+            .flat_map(|p| {
+                p.functions
+                    .iter()
+                    .chain(p.impls.iter().flat_map(|i| &i.methods))
+            })
+            .flat_map(|f| f.params.iter().map(|(n, _)| n.span))
+            .collect();
+        let significant: Vec<Token> = tokens
+            .iter()
+            .copied()
+            .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline | Kind::Eof))
+            .collect();
+        // (line, UTF-16 character, length, type, modifiers), one token per
+        // line: clients need not support multiline tokens.
+        let mut absolute = vec![];
+        let mut emit = |span: Span, kind: &str, modifiers: u32| {
+            let mut start = span.start;
+            for piece in text[span.start..span.end].split_inclusive('\n') {
+                let body = piece.trim_end_matches(['\n', '\r']);
+                let lead = body.len() - body.trim_start().len();
+                let body = body.trim();
+                if !body.is_empty() {
+                    let at = position(text, start + lead);
+                    absolute.push((
+                        at["line"].as_u64().unwrap_or(0) as u32,
+                        at["character"].as_u64().unwrap_or(0) as u32,
+                        body.encode_utf16().count() as u32,
+                        token_type(kind),
+                        modifiers,
+                    ));
+                }
+                start += piece.len();
+            }
+        };
+        for (i, t) in significant.iter().enumerate() {
+            let word = t.text(text);
+            let next = significant.get(i + 1).map_or("", |n| n.text(text));
+            let previous = i.checked_sub(1).map_or("", |p| significant[p].text(text));
+            match t.kind {
+                Kind::String | Kind::Char => emit(t.span, "string", 0),
+                Kind::Int | Kind::Float => emit(t.span, "number", 0),
+                Kind::Label => emit(t.span, "keyword", 0),
+                Kind::Ident if RESERVED.contains(&word) || matches!(word, "true" | "false") => {
+                    emit(t.span, "keyword", 0)
+                }
+                Kind::Ident => {
+                    let decl = index
+                        .as_ref()
+                        .and_then(|index| index.resolve(0, t.span.start))
+                        .map(|(_, decl)| decl);
+                    let item = decl.and_then(|d| {
+                        index
+                            .as_ref()?
+                            .decls
+                            .iter()
+                            .find(|x| x.span == d)
+                            .map(|x| (x.item, x.owner.is_some()))
+                    });
+                    let declaration = u32::from(decl == Some(t.span));
+                    let type_kind = |d: Span| match program.as_ref() {
+                        Some(p) if p.structs.iter().any(|s| s.name.span == d) => "struct",
+                        Some(p) if p.enums.iter().any(|e| e.name.span == d) => "enum",
+                        Some(p) if p.traits.iter().any(|t| t.name.span == d) => "interface",
+                        _ => "type",
+                    };
+                    let kind = match item {
+                        Some((Item::Type, _)) => decl.map_or("type", type_kind),
+                        Some((Item::Const, _)) => "variable",
+                        Some((Item::Variant, _)) => "enumMember",
+                        Some((Item::Field, _)) => "property",
+                        Some((Item::TraitMethod, _)) | Some((Item::Function, true)) => "method",
+                        Some((Item::Function, false)) => "function",
+                        None if decl.is_some_and(|d| params_of.contains(&d)) => "parameter",
+                        None if decl.is_some() => "variable",
+                        None if next == "!" => "macro",
+                        None if previous == "." && next == "(" => "method",
+                        None if previous == "." => "property",
+                        None if next == "(" => "function",
+                        None if word.starts_with(char::is_uppercase) => "type",
+                        None => "variable",
+                    };
+                    let readonly = u32::from(matches!(item, Some((Item::Const, _)))) << 1;
+                    emit(t.span, kind, declaration | readonly);
+                }
+                _ => {}
+            }
+        }
+        // Comments are trivia.
+        for t in &tokens {
+            let w = t.text(text).trim_start();
+            if t.kind == Kind::Trivia && (w.starts_with("//") || w.starts_with("/*")) {
+                emit(t.span, "comment", 0);
+            }
+        }
+        absolute.sort_unstable();
+        let mut out = vec![];
+        let (mut last_line, mut last_char) = (0u32, 0u32);
+        for (line, character, length, kind, modifiers) in absolute {
+            let delta = if line == last_line {
+                character - last_char
+            } else {
+                character
+            };
+            out.extend([line - last_line, delta, length, kind, modifiers]);
+            (last_line, last_char) = (line, character);
+        }
+        Some(json!({"data":out}))
+    }
+}

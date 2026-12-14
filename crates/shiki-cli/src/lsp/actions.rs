@@ -1,0 +1,169 @@
+//! Lint warnings as diagnostics, their quick fixes, and range formatting
+//! (ADR 0130).
+use super::*;
+use crate::development::{Finding, findings};
+
+/// Lint codes whose subject is never used: editors grey it out.
+fn unnecessary(code: &str) -> bool {
+    matches!(
+        code,
+        "SHK-W001" | "SHK-W003" | "SHK-W005" | "SHK-W006" | "SHK-W007"
+    )
+}
+
+pub(super) fn diagnostic(text: &str, f: &Finding) -> Value {
+    let mut value = json!({"source":"Shiki","severity":2,"code":f.code,"message":f.message,
+        "range":range(text,f.span)});
+    if unnecessary(f.code) {
+        value["tags"] = json!([1]);
+    }
+    value
+}
+
+fn title(f: &Finding, text: &str) -> String {
+    let name = text.get(f.span.start..f.span.end).unwrap_or("");
+    match f.code {
+        "SHK-W004" => format!("Remove mut from '{name}'"),
+        "SHK-W005" => "Remove the unused import".into(),
+        _ => match f.fix.first() {
+            Some((_, insert)) if insert.starts_with(':') => {
+                format!("Ignore '{name}' with '{name}{insert}'")
+            }
+            _ => format!("Prefix '{name}' with _"),
+        },
+    }
+}
+
+impl Server {
+    /// The unsuppressed lint findings of an open document that checks.
+    pub(super) fn lint(&self, path: &Path) -> Vec<Finding> {
+        let mut files = vec![];
+        let Ok(program) = self.program(path, &mut files) else {
+            return vec![];
+        };
+        let Ok(checked) = shiki_interpreter::check(&program) else {
+            return vec![];
+        };
+        findings(&files[0].1, &program, &checked)
+            .into_iter()
+            .filter(|f| f.suppressed.is_none())
+            .collect()
+    }
+
+    pub(super) fn code_actions(&self, params: &Value) -> Option<Value> {
+        let path = file(params)?;
+        let doc = self.docs.get(&path)?;
+        let text = &doc.text;
+        let start = offset(text, &params["range"]["start"])?;
+        let end = offset(text, &params["range"]["end"])?;
+        let url = params["textDocument"]["uri"].as_str()?;
+        let mut actions = vec![];
+        for f in self.lint(&path) {
+            if f.fix.is_empty() || f.span.end < start || f.span.start > end {
+                continue;
+            }
+            let edits: Vec<Value> = f
+                .fix
+                .iter()
+                .map(|(span, new)| json!({"range":range(text,*span),"newText":new}))
+                .collect();
+            let edit = if self.versioned_edits {
+                json!({"documentChanges":[{"textDocument":{"uri":url,"version":doc.version},"edits":edits}]})
+            } else {
+                json!({"changes":{(url):edits}})
+            };
+            actions.push(json!({"title":title(&f, text),"kind":"quickfix",
+                "diagnostics":[diagnostic(text,&f)],"isPreferred":true,"edit":edit}));
+        }
+        Some(Value::Array(actions))
+    }
+
+    /// Format the document, then keep the changed lines that overlap the
+    /// requested lines. The formatter never joins lines, so each change
+    /// is a run of whole lines.
+    pub(super) fn range_formatting(&self, params: &Value) -> Option<Value> {
+        let path = file(params)?;
+        let text = &self.docs.get(&path)?.text;
+        let Ok(new) = format_source(text) else {
+            return Some(json!([]));
+        };
+        let first = params["range"]["start"]["line"].as_u64()? as usize;
+        let last = params["range"]["end"]["line"].as_u64()? as usize;
+        let old: Vec<&str> = text.split_inclusive('\n').collect();
+        let formatted: Vec<&str> = new.split_inclusive('\n').collect();
+        let mut edits = vec![];
+        for (a, b, c, d) in changed_lines(&old, &formatted) {
+            // Old lines a..b become new lines c..d.
+            let touches = a <= last && (b > first || (a == b && a >= first));
+            if !touches {
+                continue;
+            }
+            let start_byte: usize = old[..a].iter().map(|l| l.len()).sum();
+            let end_byte: usize = start_byte + old[a..b].iter().map(|l| l.len()).sum::<usize>();
+            let span = Span {
+                file: 0,
+                start: start_byte,
+                end: end_byte,
+            };
+            edits.push(json!({"range":range(text,span),"newText":formatted[c..d].concat()}));
+        }
+        Some(Value::Array(edits))
+    }
+}
+
+/// The differing runs between two line lists, as (old start, old end, new
+/// start, new end), from a longest common subsequence of lines. Large
+/// inputs fall back to one run between the common prefix and suffix.
+fn changed_lines(old: &[&str], new: &[&str]) -> Vec<(usize, usize, usize, usize)> {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (o, n) = (
+        &old[prefix..old.len() - suffix],
+        &new[prefix..new.len() - suffix],
+    );
+    if o.is_empty() && n.is_empty() {
+        return vec![];
+    }
+    if o.len() * n.len() > 4_000_000 {
+        return vec![(prefix, prefix + o.len(), prefix, prefix + n.len())];
+    }
+    // lcs[i][j]: the common length of o[i..] and n[j..].
+    let mut lcs = vec![vec![0u32; n.len() + 1]; o.len() + 1];
+    for i in (0..o.len()).rev() {
+        for j in (0..n.len()).rev() {
+            lcs[i][j] = if o[i] == n[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    let mut runs = vec![];
+    let (mut i, mut j) = (0, 0);
+    let mut open: Option<(usize, usize)> = None;
+    while i < o.len() || j < n.len() {
+        if i < o.len() && j < n.len() && o[i] == n[j] {
+            if let Some((a, c)) = open.take() {
+                runs.push((prefix + a, prefix + i, prefix + c, prefix + j));
+            }
+            i += 1;
+            j += 1;
+            continue;
+        }
+        open.get_or_insert((i, j));
+        if j < n.len() && (i == o.len() || lcs[i][j + 1] >= lcs[i + 1][j]) {
+            j += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if let Some((a, c)) = open {
+        runs.push((prefix + a, prefix + i, prefix + c, prefix + j));
+    }
+    runs
+}

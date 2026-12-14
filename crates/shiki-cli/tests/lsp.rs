@@ -29,6 +29,17 @@ fn session(messages: Vec<Value>) -> Vec<Value> {
     answers
 }
 
+/// The errors of a diagnostics notification, without lint warnings.
+fn errors(report: &Value) -> Vec<Value> {
+    report["params"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["severity"] == 1)
+        .cloned()
+        .collect()
+}
+
 #[test]
 fn stdio_uses_utf16_positions_and_open_module_overlays() {
     let dir = std::env::temp_dir().join("shiki LSP 仮想");
@@ -77,11 +88,11 @@ fn stdio_uses_utf16_positions_and_open_module_overlays() {
         .filter(|r| r["params"]["uri"] == main)
         .collect();
     assert_eq!(reports.len(), 3);
-    assert_eq!(reports[0]["params"]["diagnostics"], json!([]));
+    assert_eq!(errors(reports[0]), Vec::<Value>::new());
     let error = &reports[1]["params"]["diagnostics"][0];
     assert_eq!(error["code"], "SHK-T001");
     assert_eq!(error["range"]["start"], pos("2)"));
-    assert_eq!(reports[2]["params"]["diagnostics"], json!([]));
+    assert_eq!(errors(reports[2]), Vec::<Value>::new());
 }
 
 #[test]
@@ -110,7 +121,7 @@ fn hover_shows_trait_objects() {
         .iter()
         .find(|r| r["params"]["uri"] == main)
         .unwrap();
-    assert_eq!(report["params"]["diagnostics"], json!([]));
+    assert_eq!(errors(report), Vec::<Value>::new());
 }
 
 #[test]
@@ -182,7 +193,7 @@ fn publishes_independent_errors_with_utf16_ranges_and_clears_the_batch() {
         json!({"method":"initialized","params":{}}),
         json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":src,"version":1}}}),
         json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":"fn a() { assert 1 }\rfn b() { assert 2 }"}]}}),
-        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":3},"contentChanges":[{"text":"fn a() {}"}]}}),
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":3},"contentChanges":[{"text":"pub fn a() {}"}]}}),
         json!({"id":2,"method":"shutdown","params":null}),
         json!({"method":"exit"}),
     ]);
@@ -601,7 +612,7 @@ fn imported_macro_completion_and_definition_use_overlays_even_after_constant_fol
         .iter()
         .find(|r| r["params"]["uri"] == main && r["params"]["version"] == 1)
         .unwrap();
-    assert_eq!(diagnostics["params"]["diagnostics"], json!([]));
+    assert_eq!(errors(diagnostics), Vec::<Value>::new());
 }
 
 #[test]
@@ -785,7 +796,7 @@ fn bitfield_layouts_have_clean_hovers_definitions_and_diagnostics() {
         .iter()
         .filter(|r| r["params"]["uri"] == main)
         .collect();
-    assert_eq!(reports[0]["params"]["diagnostics"], json!([]));
+    assert_eq!(errors(reports[0]), Vec::<Value>::new());
     let errors = reports[1]["params"]["diagnostics"].as_array().unwrap();
     let codes: Vec<_> = errors.iter().map(|e| e["code"].as_str().unwrap()).collect();
     assert!(
@@ -955,7 +966,11 @@ fn hover_and_definition_survive_type_errors() {
         ],
     );
     assert_eq!(result[1]["range"]["start"], loc(src, "twice(n"));
-    assert_eq!(result[2]["contents"]["value"], "fn twice(n: Int) -> Int");
+    // The `///` documentation follows the declaration (ADR 0130).
+    assert_eq!(
+        result[2]["contents"]["value"],
+        "fn twice(n: Int) -> Int\n\nDoubles."
+    );
     assert_eq!(result[3]["range"]["start"], loc(src, "Point {"));
     assert!(
         result[4]["error"]["message"]
@@ -1007,5 +1022,326 @@ fn renaming_a_type_leaves_a_variant_and_a_field_of_the_same_spelling_alone() {
     assert_eq!(
         text,
         "struct Disk { r: Int }\nenum Shape { Circle(Disk), Dot }\nstruct W { Circle: Int }\nfn main() { let c = Disk { r: 1 }\n let s = Shape.Circle(c)\n let w = W { Circle: 2 }\n assert w.Circle == 2 }"
+    );
+}
+
+/// `needle` moved by `shift` UTF-16 units: `loc_at(src, "base", 4)` is
+/// right after `base`.
+fn loc_at(source: &str, needle: &str, shift: u64) -> Value {
+    let mut at = loc(source, needle);
+    at["character"] = json!(at["character"].as_u64().unwrap() + shift);
+    at
+}
+
+const ITEMS: &str = "struct Point { x: Int, y: Int }
+enum Shape { Circle(Int), Empty }
+trait Area { fn area(self: Self) -> Int }
+impl Area for Point { fn area(self: Self) -> Int { self.x * self.y } }
+const LIMIT: Int = 5
+fn norm(p: Point) -> Int { p.x + p.y }
+fn size(s: Shape) -> Int { match s { Shape.Circle(r) => r, Shape.Empty => LIMIT } }
+fn add(a: Int, b: Int) -> Int { a + b }
+fn main() effects { Console } {
+  let base = 20
+  let q = Point { x: 1, y: 2 }
+  println(add(base, 22) + q.area() + norm(q) + size(Shape.Circle(LIMIT)))
+}
+";
+
+#[test]
+fn types_variants_constants_fields_and_trait_methods_navigate() {
+    // ADR 0130: items without resolved uses resolve by spelling.
+    let src = ITEMS;
+    let refs = |needle: &str| {
+        (
+            "textDocument/references",
+            json!({"position":loc(src,needle),"context":{"includeDeclaration":true}}),
+        )
+    };
+    let def = |at: Value| ("textDocument/definition", json!({ "position": at }));
+    let result = editor_session(
+        src,
+        false,
+        vec![
+            def(loc(src, "Point) -> Int")),
+            def(loc(src, "Shape) -> Int")),
+            def(loc(src, "Circle(r)")),
+            def(loc(src, "LIMIT }")),
+            def(loc(src, "x * self")),
+            refs("Point {"),
+            refs("LIMIT: Int"),
+            refs("area(self: Self) -> Int }\nimpl"),
+            refs("Circle(Int)"),
+            refs("x: Int,"),
+            ("textDocument/hover", json!({"position":loc(src,"Point {")})),
+            ("textDocument/hover", json!({"position":loc(src,"LIMIT }")})),
+            // The cursor right after an identifier is on it.
+            def(loc_at(src, "base, 22", 4)),
+            (
+                "textDocument/hover",
+                json!({"position":loc_at(src,"base, 22",4)}),
+            ),
+            (
+                "textDocument/prepareRename",
+                json!({"position":loc_at(src,"base, 22",4)}),
+            ),
+        ],
+    );
+    let start = |v: &Value| v["range"]["start"].clone();
+    assert_eq!(start(&result[1]), loc(src, "Point {"));
+    assert_eq!(start(&result[2]), loc(src, "Shape {"));
+    assert_eq!(start(&result[3]), loc(src, "Circle(Int)"));
+    assert_eq!(start(&result[4]), loc(src, "LIMIT: Int"));
+    assert_eq!(start(&result[5]), loc(src, "x: Int"));
+    let starts = |v: &Value| v.as_array().unwrap().iter().map(start).collect::<Vec<_>>();
+    // Declaration, impl target, parameter type and literal.
+    assert_eq!(
+        starts(&result[6]),
+        vec![
+            loc(src, "Point {"),
+            loc(src, "Point { fn"),
+            loc(src, "Point) -> Int"),
+            loc(src, "Point { x: 1")
+        ]
+    );
+    assert_eq!(
+        starts(&result[7]),
+        vec![
+            loc(src, "LIMIT: Int"),
+            loc(src, "LIMIT }"),
+            loc(src, "LIMIT)))")
+        ]
+    );
+    // The trait method, its implementation and the call.
+    assert_eq!(
+        starts(&result[8]),
+        vec![
+            loc(src, "area(self: Self) -> Int }\nimpl"),
+            loc(src, "area(self: Self) -> Int {"),
+            loc(src, "area() +")
+        ]
+    );
+    assert_eq!(
+        starts(&result[9]),
+        vec![
+            loc(src, "Circle(Int)"),
+            loc(src, "Circle(r)"),
+            loc(src, "Circle(LIMIT")
+        ]
+    );
+    let fields = starts(&result[10]);
+    assert!(fields.contains(&loc(src, "x * self")), "{fields:?}");
+    assert!(fields.contains(&loc(src, "x: 1")), "{fields:?}");
+    assert_eq!(result[11]["contents"]["value"], "struct Point");
+    assert_eq!(result[12]["contents"]["value"], "const LIMIT: Int = 5");
+    assert_eq!(start(&result[13]), loc(src, "base = 20"));
+    assert_eq!(result[14]["contents"]["value"], "base: Int");
+    assert_eq!(result[15]["placeholder"], "base");
+}
+
+fn completion_labels(text: &str, position: Value) -> Vec<String> {
+    let uri = Url::from_file_path(std::env::temp_dir().join("shiki-complete-types.shiki"))
+        .unwrap()
+        .to_string();
+    let responses = session(vec![
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":text,"version":1}}}),
+        json!({"id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":uri},"position":position}}),
+        json!({"id":3,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let result = &responses.iter().find(|r| r["id"] == 2).unwrap()["result"];
+    result
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["label"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn member_completion_uses_the_receiver_type_and_stops_at_a_line_break() {
+    let base = "struct P { x: Int, y: Int }\nenum Shape { Circle(Int), Empty }\nimpl P {\n  fn make() -> P { P { x: 1, y: 2 } }\n  fn sum(self: Self) -> Int { self.x + self.y }\n}\nfn main() {\n  let p = P.make()\n  let s = \"abc\"\n  let a = p.x\n  ";
+    let end = |text: &str| json!({"line":text.matches('\n').count(),"character":text.rsplit('\n').next().unwrap().len()});
+    // Typing at the end of an unfinished block.
+    for (suffix, expected) in [
+        ("p.", vec!["sum", "x", "y"]),
+        ("p.s", vec!["sum", "x", "y"]),
+        ("Shape.", vec!["Circle", "Empty"]),
+        ("P.", vec!["make"]),
+    ] {
+        let text = format!("{base}{suffix}");
+        assert_eq!(completion_labels(&text, end(&text)), expected, "{suffix}");
+    }
+    let text = format!("{base}s.");
+    let methods = completion_labels(&text, end(&text));
+    assert!(methods.contains(&"to_upper".to_owned()), "{methods:?}");
+    assert!(!methods.contains(&"sqrt".to_owned()), "{methods:?}");
+    // `self.` inside a method, with the rest of the file after the cursor.
+    let text = "struct P { x: Int }\nimpl P {\n  fn get(self: Self) -> Int { self. }\n}\n";
+    assert_eq!(
+        completion_labels(text, json!({"line":2,"character":35})),
+        vec!["get", "x"]
+    );
+    // After a line break the next statement starts: keywords and locals.
+    let names = completion_labels(base, end(base));
+    assert!(names.contains(&"let".to_owned()) && names.contains(&"p".to_owned()));
+    assert!(!names.contains(&"abs".to_owned()), "{names:?}");
+}
+
+#[test]
+fn malformed_messages_and_requests_before_initialize_get_errors_and_the_server_continues() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let frame = |body: &str| format!("Content-Length: {}\r\n\r\n{body}", body.len());
+    let input = [
+        frame("{bad}"),
+        frame(r#"{"jsonrpc":"2.0","method":7}"#),
+        frame(r#"{"jsonrpc":"2.0","id":1,"method":"textDocument/hover","params":{}}"#),
+        frame(r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}"#),
+        frame(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown"}"#),
+        frame(r#"{"jsonrpc":"2.0","method":"exit"}"#),
+    ]
+    .concat();
+    stdin.write_all(input.as_bytes()).unwrap();
+    drop(stdin);
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut answers = vec![];
+    // Message::read rejects `"id": null`, so read the frames as JSON.
+    loop {
+        let mut header = String::new();
+        if std::io::BufRead::read_line(&mut stdout, &mut header).unwrap() == 0 {
+            break;
+        }
+        let length: usize = header.trim().rsplit(' ').next().unwrap().parse().unwrap();
+        let mut blank = String::new();
+        std::io::BufRead::read_line(&mut stdout, &mut blank).unwrap();
+        let mut body = vec![0; length];
+        std::io::Read::read_exact(&mut stdout, &mut body).unwrap();
+        answers.push(serde_json::from_slice::<Value>(&body).unwrap());
+    }
+    assert!(child.wait().unwrap().success());
+    assert_eq!(answers[0]["error"]["code"], -32700);
+    assert!(answers[0]["id"].is_null());
+    assert_eq!(answers[1]["error"]["code"], -32600);
+    assert_eq!(answers[2]["id"], 1);
+    assert_eq!(answers[2]["error"]["code"], -32002);
+    assert_eq!(answers[3]["id"], 2);
+    assert!(answers[3]["result"]["capabilities"].is_object());
+    assert_eq!(answers[4]["id"], 3);
+}
+
+#[test]
+fn lint_warnings_quick_fixes_outline_tokens_and_range_formatting() {
+    let src = "import std.math\n/// Twice the input.\n/// Never negative.\nfn twice(n: Int, unused: Int) -> Int\n  requires n >= 0\n{\n  let mut k = n * 2\n  k\n}\nfn main() effects { Console } {\n  println(twice(1, 0))\n  let  z  =  1\n}\n";
+    let all = json!({"start":{"line":0,"character":0},"end":{"line":12,"character":0}});
+    let result = editor_session(
+        src,
+        false,
+        vec![
+            (
+                "textDocument/codeAction",
+                json!({"range":all,"context":{"diagnostics":[]}}),
+            ),
+            ("textDocument/documentSymbol", json!({})),
+            ("textDocument/semanticTokens/full", json!({})),
+            (
+                "textDocument/rangeFormatting",
+                json!({"range":{"start":{"line":11,"character":0},"end":{"line":11,"character":5}},"options":{}}),
+            ),
+            ("textDocument/hover", json!({"position":loc(src,"twice(1")})),
+        ],
+    );
+    let titles: Vec<&str> = result[1]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        titles,
+        vec![
+            "Remove the unused import",
+            "Prefix 'unused' with _",
+            "Remove mut from 'k'",
+            "Prefix 'z' with _"
+        ]
+    );
+    let edit = &result[1][2]["edit"]["changes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()[0];
+    assert_eq!(edit["newText"], "");
+    assert_eq!(edit["range"]["start"], loc(src, "mut k"));
+    assert_eq!(edit["range"]["end"], loc(src, "k = n"));
+    let names: Vec<&str> = result[2]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["twice", "main"]);
+    assert_eq!(result[2][0]["selectionRange"]["start"], loc(src, "twice("));
+    let data = result[3]["data"].as_array().unwrap();
+    assert_eq!(data.len() % 5, 0);
+    assert!(data.len() > 50, "{data:?}");
+    // Only the requested line is formatted.
+    assert_eq!(
+        result[4],
+        json!([{"range":{"start":{"line":11,"character":0},"end":{"line":12,"character":0}},"newText":"  let z = 1\n"}])
+    );
+    assert_eq!(
+        result[5]["contents"]["value"],
+        "twice: fn(Int, Int) -> Int\n\nTwice the input.\nNever negative.\n\nrequires n >= 0"
+    );
+}
+
+#[test]
+fn lint_warnings_are_published_and_untitled_documents_are_checked() {
+    let file = Url::from_file_path(std::env::temp_dir().join("shiki-lsp-lint.shiki"))
+        .unwrap()
+        .to_string();
+    let untitled = "untitled:Untitled-1";
+    let responses = session(vec![
+        json!({"id":1,"method":"initialize","params":{"capabilities":{"textDocument":{"hover":{"contentFormat":["markdown","plaintext"]}}}}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":file,"text":"fn main() { let x = 1 }","version":1}}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":untitled,"text":"/// Seven.\nconst N: Int = 7\nfn main() { let y: Bool = N }","version":1}}}),
+        json!({"id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":untitled},"position":{"line":2,"character":27}}}),
+        json!({"id":3,"method":"workspace/symbol","params":{"query":"mn"}}),
+        json!({"id":4,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let last = |uri: &str| {
+        responses
+            .iter()
+            .rfind(|r| r["params"]["uri"] == uri)
+            .unwrap()["params"]["diagnostics"]
+            .clone()
+    };
+    let lint = last(&file);
+    assert_eq!(lint[0]["code"], "SHK-W003");
+    assert_eq!(lint[0]["severity"], 2);
+    assert_eq!(lint[0]["tags"], json!([1]));
+    assert_eq!(last(untitled)[0]["code"], "SHK-T001");
+    let hover = &responses.iter().find(|r| r["id"] == 2).unwrap()["result"];
+    assert_eq!(
+        hover["contents"],
+        json!({"kind":"markdown","value":"```shiki\nconst N: Int = 7\n```\n\nSeven."})
+    );
+    let symbols = &responses.iter().find(|r| r["id"] == 3).unwrap()["result"];
+    assert!(
+        symbols
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "main" && s["location"]["uri"] == file),
+        "{symbols}"
     );
 }
