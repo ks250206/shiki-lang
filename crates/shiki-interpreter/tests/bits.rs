@@ -175,10 +175,15 @@ fn unsuffixed_literals_take_an_expected_fixed_width() {
             "println(1u8.wrapping_add(256))",
             "integer literal 256 is out of range for U8 (0..=255)",
         ),
-        // Expressions, generic payloads and operands keep the Int type.
+        // Expressions of literals and generic payloads keep the Int type.
         ("let b: U8 = 1 + 2", "expected U8, found Int"),
         ("let b: Option[U8] = Some(3)", "expected U8, found Int"),
-        ("let b = 3u8 + 1", "expected U8, found Int"),
+        // A literal operand takes the other operand's width (ADR 0124).
+        (
+            "let b = 3u8 + 256",
+            "integer literal 256 is out of range for U8 (0..=255)",
+        ),
+        ("let n = 1\n let b = 3u8 + n", "expected U8, found Int"),
     ] {
         assert_eq!(error(body), ("SHK-T001", message.into()), "{body}");
     }

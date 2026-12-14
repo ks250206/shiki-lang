@@ -464,7 +464,7 @@ fn grouped(digits: &str, separator: char, size: usize) -> String {
     let mut out = String::with_capacity(digits.len() + whole.len() / size);
     out.push_str(&digits[..prefix]);
     for (i, c) in whole.chars().enumerate() {
-        if i > 0 && (whole.len() - i) % size == 0 {
+        if i > 0 && (whole.len() - i).is_multiple_of(size) {
             out.push(separator);
         }
         out.push(c);
@@ -649,7 +649,9 @@ pub(super) fn format(args: &[V], span: Span) -> Fallible<V> {
         for piece in &pieces {
             match piece {
                 Piece::Text(t) => append(&mut out, t)?,
-                Piece::Field(i, spec) => write_field(&values[*i], &spec.resolve(values)?, &mut out)?,
+                Piece::Field(i, spec) => {
+                    write_field(&values[*i], &spec.resolve(values)?, &mut out)?
+                }
             }
         }
         Some(text(out))

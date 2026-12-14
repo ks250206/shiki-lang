@@ -18,3 +18,14 @@ Point { x: 5, y: 6 }
 9
 2.5 Meter
 1.5 Second
+[Zero, Num(3), Pair { a: 1, b: 2 }]
+7
+Counter { n: 3 }
+Counter { n: 1 }
+[(10, 0), (20, 1)]
+[9, 1, 2]
+75 Ohm
+4 Hertz
+[true, true, true]
+4
+3

@@ -1764,6 +1764,17 @@ impl Checker<'_> {
             .chain(self.globals.operations.keys())
             .map(|k| display_name(k));
         if let Some((owner, member)) = target.rsplit_once('.') {
+            // `C.inc(c)`: a method is called on a value.
+            if self
+                .globals
+                .methods
+                .iter()
+                .any(|(ty, methods)| display_name(ty) == owner && methods.contains_key(member))
+            {
+                return format!(
+                    "; {member} is a method of {owner}: call it on a value, as value.{member}(...)"
+                );
+            }
             // The variants of a source enum, in declaration order.
             let variants: Vec<String> = self
                 .globals
@@ -1806,7 +1817,7 @@ impl Checker<'_> {
             }
             // A host task such as `Clock.monotonic_nanos` named outside
             // `await` is not a value.
-            if builtin.contains(&member) && self.globals.functions.get(target).is_none() {
+            if builtin.contains(&member) && !self.globals.functions.contains_key(target) {
                 return Self::await_hint(target).unwrap_or_default();
             }
             // A small built-in namespace is listed in full.
@@ -4754,11 +4765,39 @@ impl Checker<'_> {
         // An array literal operand takes the shape of a vector or matrix on
         // the other side (`v + [1.0, 0.0]`, ADR 0107).
         let literal = |e: &Expr| matches!(e.kind, ExprKind::Array(_));
+        // An unsuffixed integer literal takes the fixed width of the other
+        // operand (`x == 3`, `x + 1` with `x: U8`), range-checked as in
+        // `let x: U8 = 3` (ADR 0124).
+        // `0i64` keeps its written type: the lexer drops the suffix, but
+        // the literal is then three characters longer than its digits.
+        fn unsuffixed(e: &Expr) -> bool {
+            match &e.kind {
+                ExprKind::Lit(Literal::Int(n)) => {
+                    e.span.end - e.span.start != n.unsigned_abs().to_string().len() + 3
+                }
+                _ => false,
+            }
+        }
+        let integer = |e: &Expr| match &e.kind {
+            ExprKind::Unary(op, inner) => op == "-" && unsuffixed(inner),
+            _ => unsuffixed(e),
+        };
         let (a, b) = if literal(left) && !literal(right) {
             let b = self.expr(right)?;
             (self.shaped_operand(left, &b)?, b)
+        } else if integer(left) && !integer(right) && !literal(right) {
+            let b = self.expr(right)?;
+            if let fixed @ Ty::Fixed(_) = self.inf.resolve(&b) {
+                self.hint = Some(fixed);
+            }
+            (self.expr(left)?, b)
         } else {
             let a = self.expr(left)?;
+            if integer(right)
+                && let fixed @ Ty::Fixed(_) = self.inf.resolve(&a)
+            {
+                self.hint = Some(fixed);
+            }
             let b = self.shaped_operand(right, &a)?;
             (a, b)
         };
@@ -4785,11 +4824,16 @@ impl Checker<'_> {
                 && let Ty::Numeric(Numeric::Quantity(y)) = &b
             {
                 let dim = x.combine(op, *y).ok_or_else(|| {
-                    Diagnostic::new(
-                        "SHK-T010",
-                        right.span,
-                        format!("incompatible quantities: {x} {op} {y}"),
-                    )
+                    // Celsius and Fahrenheit are Kelvin temperatures with an
+                    // offset; the type keeps only the dimension.
+                    let message = if x.absolute && y.absolute && op == "+" {
+                        "cannot add two temperatures (Kelvin, Celsius or Fahrenheit); subtract them for a temperature difference, or add a DeltaKelvin, DeltaCelsius or DeltaFahrenheit".to_owned()
+                    } else if !x.absolute && y.absolute && op == "-" {
+                        "cannot subtract a temperature from a temperature difference; write temperature - difference".to_owned()
+                    } else {
+                        format!("incompatible quantities: {x} {op} {y}")
+                    };
+                    Diagnostic::new("SHK-T010", right.span, message)
                 })?;
                 return Ok(Ty::Numeric(Numeric::Quantity(dim)));
             }
@@ -4807,6 +4851,14 @@ impl Checker<'_> {
                 (Ty::Numeric(Numeric::Quantity(_) | Numeric::Complex(_)), Ty::F64) => return Ok(a),
                 (Ty::F64, Ty::Numeric(Numeric::Quantity(_) | Numeric::Complex(_))) if op == "*" => {
                     return Ok(b);
+                }
+                // `1.0 / r` has the inverse dimension (1/Ohm).
+                (Ty::F64, Ty::Numeric(y @ Numeric::Quantity(_))) => {
+                    let one = Numeric::Quantity(Dimension::named("One").expect("unit One"));
+                    let result = one.product(op, y).ok_or_else(|| {
+                        Diagnostic::new("SHK-T010", right.span, "dimension exponent overflow")
+                    })?;
+                    return Ok(Ty::Numeric(result));
                 }
                 _ => {}
             }

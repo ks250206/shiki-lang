@@ -231,6 +231,13 @@ impl Checker<'_> {
                 // or any nested function type.
                 *supplied = limit.clone();
             }
+            // A user type that implements Iterator enters an Iterator
+            // parameter (`xs.iter().zip(Up { n: 0 })`) as its iteration.
+            if matches!(self.inf.resolve(&param), Ty::Iterator(_))
+                && let Some(element) = self.trait_iterable(arg, &actual)?
+            {
+                actual = Ty::Iterator(Box::new(element));
+            }
             self.inf.unify(&param, &actual, arg.span)?;
         }
         if !row.labels.is_empty() || row.tail.is_some() {

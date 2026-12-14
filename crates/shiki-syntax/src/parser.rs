@@ -4104,10 +4104,29 @@ impl<'a> Parser<'a> {
         self.qualified_name(false)
     }
 
+    /// A name in a pattern, where `Self.Variant` names a variant of the
+    /// enum of the enclosing impl (ADR 0124).
+    fn pattern_path(&mut self) -> Fallible<Name> {
+        self.qualified_name_in(false, true)
+    }
+
     fn qualified_name(&mut self, in_expression: bool) -> Fallible<Name> {
+        self.qualified_name_in(in_expression, in_expression)
+    }
+
+    fn qualified_name_in(&mut self, in_expression: bool, values: bool) -> Fallible<Name> {
         let mut name = self.name()?;
         if !self.at(".") {
             return Ok(name);
+        }
+        // `Self.Num(n)` inside `impl E` is `E.Num(n)`. A type position keeps
+        // `Self.Item`, an associated type.
+        if values
+            && name.text == "Self"
+            && self.next_text().starts_with(char::is_uppercase)
+            && let Some((target, _)) = &self.self_type
+        {
+            name.text = target.clone();
         }
         // A local I8.MIN is a field access. Leave the dot for the postfix
         // parser so field visibility, captures and source spans are preserved.
@@ -4439,7 +4458,7 @@ impl<'a> Parser<'a> {
             let inner = self.nested(Self::single_pattern)?;
             PatKind::At(name, Box::new(inner))
         } else {
-            let name = self.path()?;
+            let name = self.pattern_path()?;
             if self.eat("(") {
                 PatKind::Variant(name, self.nested(|p| p.list(")", Self::pattern))?)
             } else if self.at("{") {
@@ -4509,7 +4528,7 @@ impl<'a> Parser<'a> {
             }
             PatKind::Lit(lexer::literal(self.bump(), self.source, false)?)
         } else if self.token().kind == Kind::Ident {
-            let name = self.path()?;
+            let name = self.pattern_path()?;
             // `Int.MIN..=-1`: the limits of the integer types that fit an Int.
             if let Some(limit) = integer_limit(&name.text) {
                 return Ok(Pattern {
@@ -4656,10 +4675,17 @@ impl<'a> Parser<'a> {
         if plain || self.param_patterns.is_none() {
             return self.name();
         }
+        // `mut self` stays the receiver `self`, rebound as mutable at the
+        // start of the body (ADR 0124).
+        let receiver = self.text() == "mut" && self.next_text() == "self";
         let pattern = self.single_pattern()?;
         let name = Name {
             public: false,
-            text: format!("param${index}"),
+            text: if receiver {
+                "self".into()
+            } else {
+                format!("param${index}")
+            },
             span: pattern.span,
         };
         if let Some(patterns) = &mut self.param_patterns {

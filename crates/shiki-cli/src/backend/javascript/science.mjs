@@ -110,7 +110,8 @@ function scientificBinary(a, op, b, unit) {
   const other = v === a ? b : a;
   if (v.dtype)
     return tensor(v.dtype, v.shape, v.data.map((x, i) => binary(x, op, other.data?.[i] ?? other)));
-  return { unit: unit ?? v.unit, value: binary(v.value, op, other.value ?? other) };
+  // Keep the operand order: `1.0 / r` is not `r / 1.0`.
+  return { unit: unit ?? v.unit, value: binary(a.value ?? a, op, b.value ?? b) };
 }
 function scientificMethod(v, op, [a], span) {
   if (op === "value") return v.value;

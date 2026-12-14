@@ -851,7 +851,11 @@ fn literal_and_syntax_messages_name_the_problem() {
 fn format_fields_are_checked() {
     let body = |line: &str| format!("fn main() effects {{ Console }} {{\n  {line}\n}}");
     for (line, code, text) in [
-        ("println(format(\"{nope}\"))", "SHK-N001", "unknown name 'nope'"),
+        (
+            "println(format(\"{nope}\"))",
+            "SHK-N001",
+            "unknown name 'nope'",
+        ),
         (
             "println(format(\"{:1$}\", 5, 2.0))",
             "SHK-T001",
@@ -886,4 +890,33 @@ fn format_fields_are_checked() {
     // A file that declares its own format keeps its templates as written.
     let own = "fn format(t: String) -> String { t }\nfn main() effects { Console } { println(format(\"{x}\")) }";
     assert_eq!(run_output(own), "{x}\n");
+}
+
+#[test]
+fn methods_and_temperatures_name_the_fix() {
+    let method = "struct C { n: Int }\nimpl C { fn get(self: Self) -> Int { self.n } }\nfn main() effects { Console } { println(C.get(C { n: 1 })) }";
+    assert_eq!(
+        message(method),
+        (
+            "SHK-N001",
+            "unknown name 'C.get'; get is a method of C: call it on a value, as value.get(...)"
+                .into()
+        )
+    );
+    let sum = "fn main() effects { Console } {\n  let t = Quantity[F64, Celsius](20.0)\n  println(t + t)\n}";
+    assert_eq!(
+        message(sum),
+        (
+            "SHK-T010",
+            "cannot add two temperatures (Kelvin, Celsius or Fahrenheit); subtract them for a temperature difference, or add a DeltaKelvin, DeltaCelsius or DeltaFahrenheit".into()
+        )
+    );
+    let range = "fn main() effects { Console } {\n  let x: U8 = 3\n  println(x + 256)\n}";
+    assert_eq!(
+        message(range),
+        (
+            "SHK-T001",
+            "integer literal 256 is out of range for U8 (0..=255)".into()
+        )
+    );
 }

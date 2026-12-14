@@ -449,7 +449,11 @@ pub fn format_names(template: &str, count: usize) -> (String, Vec<(String, usize
     // shows the value itself, the other field its Display rendering.
     let mut keys: Vec<String> = vec![];
     let mut index = |name: &str, debug: bool, at: usize, names: &mut Vec<(String, usize)>| {
-        let key = if debug { format!("{name}?") } else { name.to_owned() };
+        let key = if debug {
+            format!("{name}?")
+        } else {
+            name.to_owned()
+        };
         let i = match keys.iter().position(|k| *k == key) {
             Some(i) => i,
             None => {
@@ -471,7 +475,11 @@ pub fn format_names(template: &str, count: usize) -> (String, Vec<(String, usize
         let at = template.len() - rest.len() + i;
         rest = &rest[i..];
         if rest.starts_with("{{") || rest.starts_with("}}") || rest.starts_with('}') {
-            let n = if rest.starts_with("{{") || rest.starts_with("}}") { 2 } else { 1 };
+            let n = if rest.starts_with("{{") || rest.starts_with("}}") {
+                2
+            } else {
+                1
+            };
             out.push_str(&rest[..n]);
             rest = &rest[n..];
             continue;

@@ -991,7 +991,9 @@ impl Lower<'_> {
             out.push(match ty {
                 Some(Ty::Narrow(dt)) if format => format!("{{ narrow: {code}, dtype: '{dt:?}' }}"),
                 _ => match shape {
-                    Some(shape) => format!("{{ shaped: {}, shape: {shape} }}", self.shown(arg, code)),
+                    Some(shape) => {
+                        format!("{{ shaped: {}, shape: {shape} }}", self.shown(arg, code))
+                    }
                     None => self.shown(arg, code),
                 },
             });
