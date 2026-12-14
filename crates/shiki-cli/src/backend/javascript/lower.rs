@@ -120,6 +120,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         implementers,
         variants,
         locals: HashMap::new(),
+        owned: HashSet::new(),
         counter: 0,
         current_loop: String::new(),
         loop_labels: vec![],
@@ -272,6 +273,9 @@ struct Lower<'a> {
     implementers: HashMap<&'a str, HashSet<&'a str>>,
     variants: BTreeMap<&'a str, &'a str>,
     locals: HashMap<String, String>,
+    /// The ids of `let mut` locals: their reads go through `share` unless
+    /// the read cannot alias the container (see `ownedMethod`).
+    owned: HashSet<String>,
     counter: usize,
     current_loop: String,
     // Source loop labels and the ids of their JavaScript loops (ADR 0099).
@@ -344,6 +348,47 @@ impl Lower<'_> {
     fn fresh(&mut self) -> String {
         self.counter += 1;
         format!("v{}", self.counter)
+    }
+
+    /// `x = x.push(e)` and the other consuming updates of a builtin
+    /// collection held by a `let mut` local, which `ownedMethod` performs in
+    /// place when the local owns its container.
+    fn self_update<'e>(&self, n: &Name, e: &'e Expr) -> Option<(&'e str, &'e [Expr])> {
+        let ExprKind::Method(base, method, args) = &e.kind else {
+            return None;
+        };
+        let ExprKind::Var(v) = &base.kind else {
+            return None;
+        };
+        if v.text != n.text
+            || self.checked.rewrite(e).is_some()
+            || !self.owned.contains(self.locals.get(&n.text)?)
+        {
+            return None;
+        }
+        let ok = matches!(
+            (
+                self.checked.type_at(base.span)?,
+                method.text.as_str(),
+                args.len(),
+            ),
+            (Ty::Array(_), "push" | "concat" | "extend", 1)
+                | (Ty::Map(..), "insert", 2)
+                | (Ty::Map(..) | Ty::Set(_), "remove", 1)
+                | (Ty::Set(_), "insert", 1)
+        );
+        ok.then_some((method.text.as_str(), args.as_slice()))
+    }
+
+    /// A read of `e` that does not let the container escape.
+    fn unshared(&mut self, e: &Expr) -> Fallible<String> {
+        if let ExprKind::Var(n) = &e.kind
+            && let Some(id) = self.locals.get(&n.text)
+            && self.owned.contains(id)
+        {
+            return Ok(id.clone());
+        }
+        self.expr(e)
     }
 
     fn bind(&mut self, name: &Name) -> String {
@@ -500,8 +545,27 @@ impl Lower<'_> {
             } => {
                 let rhs = self.expr(value)?;
                 let id = self.bind(name);
+                if *mutable {
+                    self.owned.insert(id.clone());
+                }
                 let kind = if *mutable { "let" } else { "const" };
                 self.module.line(name.span, format!("{kind} {id} = {rhs};"));
+            }
+            Statement::Assign(n, path, op, e)
+                if op == "="
+                    && path.is_empty()
+                    && let Some((method, args)) = self.self_update(n, e) =>
+            {
+                let id = self.locals[&n.text].clone();
+                let args = self.args(args)?;
+                self.module.line(
+                    n.span,
+                    format!(
+                        "{id} = ownedMethod($ctx, {id}, {}, [{args}], {});",
+                        quote(method),
+                        site(e.span)
+                    ),
+                );
             }
             Statement::Assign(n, path, op, e) if let Some(index) = Place::element(path) => {
                 let id = self.locals[&n.text].clone();
@@ -537,7 +601,12 @@ impl Lower<'_> {
                     );
                 }
                 if let (Some(i), Some(expr)) = (idx, index) {
-                    rhs = format!("replace({id}, {i}, {rhs}, {})", site(expr.span));
+                    let replace = if self.owned.contains(&id) {
+                        "replaceOwned"
+                    } else {
+                        "replace"
+                    };
+                    rhs = format!("{replace}({id}, {i}, {rhs}, {})", site(expr.span));
                 }
                 self.module.line(n.span, format!("{id} = {rhs};"));
             }
@@ -591,12 +660,14 @@ impl Lower<'_> {
                         },
                     );
                 }
+                let assign = if self.owned.contains(&id) {
+                    "assignPlaceOwned"
+                } else {
+                    "assignPlace"
+                };
                 self.module.line(
                     n.span,
-                    format!(
-                        "{id} = assignPlace({id}, {place}, {rhs}, {});",
-                        site(n.span)
-                    ),
+                    format!("{id} = {assign}({id}, {place}, {rhs}, {});", site(n.span)),
                 );
             }
             Statement::Assert(e) if self.checked.ghost_clause(e) => {}
@@ -720,7 +791,19 @@ impl Lower<'_> {
     }
 
     fn method(&mut self, base: &Expr, name: &Name, args: &[Expr], span: Span) -> Fallible<String> {
-        let v = self.expr(base)?;
+        // These builtin queries return no reference to their receiver.
+        let query = matches!(
+            name.text.as_str(),
+            "len" | "is_empty" | "get" | "contains" | "contains_key" | "first" | "last"
+        ) && matches!(
+            self.checked.type_at(base.span),
+            Some(Ty::Array(_) | Ty::Map(..) | Ty::Set(_))
+        );
+        let v = if query {
+            self.unshared(base)?
+        } else {
+            self.expr(base)?
+        };
         let v = if name.text == "to_string" {
             self.shown(base, v)
         } else {
@@ -1143,7 +1226,11 @@ impl Lower<'_> {
                     .cloned()
                     .or_else(|| self.reference(name))
                 {
-                    id
+                    if self.owned.contains(&id) {
+                        format!("share({id})")
+                    } else {
+                        id
+                    }
                 } else if name == "F64.PI" {
                     return Ok("Math.PI".into());
                 } else if name == "F64.E" {
@@ -1311,7 +1398,12 @@ impl Lower<'_> {
                 return Ok(id);
             }
             Array(values) => format!("array([{}], {pos})", self.args(values)?),
-            Index(v, i) => format!("at({}, {}, {})", self.expr(v)?, self.expr(i)?, site(i.span)),
+            Index(v, i) => format!(
+                "at({}, {}, {})",
+                self.unshared(v)?,
+                self.expr(i)?,
+                site(i.span)
+            ),
             Method(v, n, args) => self.method(v, n, args, s)?,
             Struct(n, fields) | Validated(n, fields) => {
                 if let Some(slots) = self.checked.enum_map_slots(n.span) {

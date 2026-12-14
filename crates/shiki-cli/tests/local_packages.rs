@@ -162,3 +162,200 @@ fn invalid_manifest_and_remote_dependencies_are_rejected() {
         );
     }
 }
+
+#[test]
+fn add_and_remove_refresh_an_existing_lock() {
+    let temp = Temp::new("relock");
+    let root = &temp.0;
+    invoke(root, &["new", "app"], true);
+    for name in ["lib", "other"] {
+        invoke(root, &["new", name, "--lib"], true);
+    }
+    let app = root.join("app");
+    invoke(&app, &["lock"], true);
+    let lock = app.join("shiki.lock");
+    let before = fs::read_to_string(&lock).unwrap();
+    invoke(&app, &["add", "plib", "--path", "../lib"], true);
+    let added = fs::read_to_string(&lock).unwrap();
+    assert_ne!(added, before);
+    assert!(added.contains("\"name\": \"lib\""), "{added}");
+    fs::write(
+        app.join("src/main.shiki"),
+        "import plib\nfn main() effects { Console } { println(plib.double(2)) }",
+    )
+    .unwrap();
+    assert_eq!(invoke(&app, &["run"], true).stdout, b"4\n");
+    invoke(&app, &["run", "--locked"], true);
+    invoke(&app, &["add", "o", "--path", "../other"], true);
+    invoke(&app, &["remove", "o"], true);
+    assert_eq!(fs::read_to_string(&lock).unwrap(), added);
+    invoke(&app, &["run", "--locked"], true);
+
+    // Editing a path dependency's sources makes the lock stale: --locked
+    // still fails, while a plain command refreshes the lock.
+    let lib = root.join("lib/src/lib.shiki");
+    let source = fs::read_to_string(&lib).unwrap();
+    fs::write(
+        &lib,
+        format!("{source}\npub fn triple(n: Int) -> Int {{ n * 3 }}\n"),
+    )
+    .unwrap();
+    let out = invoke(&app, &["run", "--locked"], false);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("run shiki lock"),
+        "{out:?}"
+    );
+    let out = invoke(&app, &["run"], true);
+    assert_eq!(out.stdout, b"4\n");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("note: refreshed"),
+        "{out:?}"
+    );
+    invoke(&app, &["run", "--locked"], true);
+}
+
+#[test]
+fn adding_a_version_requirement_needs_a_registry() {
+    let temp = Temp::new("noregistry");
+    let root = &temp.0;
+    invoke(root, &["new", "app"], true);
+    let app = root.join("app");
+    let manifest = fs::read_to_string(app.join("shiki.toml")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .args(["add", "num", "--version", "^0.1"])
+        .env_remove("SHIKI_REGISTRY")
+        .current_dir(&app)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no registry configured"),
+        "{out:?}"
+    );
+    fs::create_dir(root.join("store")).unwrap();
+    let out = invoke(
+        &app,
+        &["add", "num", "--version", "^0.1", "--registry", "../store"],
+        false,
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("registry has no package 'num'"),
+        "{out:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(app.join("shiki.toml")).unwrap(),
+        manifest
+    );
+}
+
+#[test]
+fn new_templates_are_formatted_lint_clean_and_announced() {
+    let temp = Temp::new("templates");
+    let root = &temp.0;
+    // Flags may come before the directory; missing parents are created.
+    let out = invoke(root, &["new", "--lib", "fl"], true);
+    assert_eq!(out.stdout, b"created library package 'fl' at fl/\n");
+    let out = invoke(root, &["new", "nested/dirs/app"], true);
+    assert_eq!(
+        out.stdout,
+        b"created application package 'app' at nested/dirs/app/\n"
+    );
+    for dir in ["fl", "nested/dirs/app"] {
+        invoke(root, &["fmt", "--check", dir], true);
+        let lint = invoke(root, &["lint", dir], true);
+        assert!(lint.stderr.is_empty() && lint.stdout.is_empty(), "{lint:?}");
+    }
+    let out = invoke(root, &["new", "123"], false);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("invalid package name '123'"),
+        "{out:?}"
+    );
+    let spaced = root.join("My Dir");
+    fs::create_dir(&spaced).unwrap();
+    let out = invoke(root, &["init", "My Dir"], false);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("pass --name NAME"),
+        "{out:?}"
+    );
+    let out = invoke(root, &["init", "My Dir", "--name", "my_dir"], true);
+    assert_eq!(
+        out.stdout,
+        b"initialized application package 'my_dir' in My Dir/\n"
+    );
+    assert!(
+        fs::read_to_string(spaced.join("shiki.toml"))
+            .unwrap()
+            .contains("name = \"my_dir\"")
+    );
+}
+
+#[test]
+fn diagnostics_spell_dependencies_with_their_alias() {
+    let temp = Temp::new("aliases");
+    let root = &temp.0;
+    invoke(root, &["new", "app"], true);
+    invoke(root, &["new", "lib", "--lib"], true);
+    fs::write(
+        root.join("lib/src/lib.shiki"),
+        "fn priv_fn() -> Int { 1 }\npub fn x() -> Int { 2 }\n",
+    )
+    .unwrap();
+    fs::write(root.join("lib/src/math.shiki"), "pub fn m() -> Int { 3 }\n").unwrap();
+    let app = root.join("app");
+    invoke(&app, &["add", "plib", "--path", "../lib"], true);
+    for (call, message) in [
+        (
+            "plib.priv_fn()",
+            "error[SHK-N004]: 'plib.priv_fn' is private",
+        ),
+        ("plib.nope()", "error[SHK-N001]: unknown value 'plib.nope'"),
+        (
+            "plib.x(1)",
+            "error[SHK-T002]: 'plib.x' expects 0 argument(s), found 1",
+        ),
+        ("math.zz()", "error[SHK-N001]: unknown value 'plib.math.zz'"),
+    ] {
+        fs::write(
+            app.join("src/main.shiki"),
+            format!("import plib\nimport plib.math\nfn main() effects {{ Console }} {{ println({call}) }}\n"),
+        )
+        .unwrap();
+        for args in [&["check"][..], &["check", "--all"]] {
+            let out = invoke(&app, args, false);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.trim_end().ends_with(message), "{call}: {stderr}");
+            assert!(!stderr.contains('#'), "{call}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn a_package_file_run_alone_points_at_its_package() {
+    let tmp = Temp::new("loose-file");
+    let root = &tmp.0;
+    invoke(root, &["new", "myapp"], true);
+    invoke(root, &["new", "mylib", "--lib"], true);
+    invoke(
+        &root.join("myapp"),
+        &["add", "mylib", "--path", "../mylib"],
+        true,
+    );
+    fs::write(
+        root.join("myapp/src/main.shiki"),
+        "import mylib\n\nfn main() effects { Console } {\n  println(mylib.double(2))\n}\n",
+    )
+    .unwrap();
+    assert_eq!(invoke(root, &["run", "myapp"], true).stdout, b"4\n");
+    let alone = invoke(root, &["run", "myapp/src/main.shiki"], false);
+    let stderr = String::from_utf8_lossy(&alone.stderr);
+    assert!(
+        stderr.contains(
+            "this file belongs to the package at myapp/; pass the package directory (e.g. `shiki run myapp`)"
+        ),
+        "{stderr}"
+    );
+    // A file outside any package keeps the plain import error.
+    fs::write(root.join("loose.shiki"), "import nothing\n\nfn main() {}\n").unwrap();
+    let plain = invoke(root, &["check", "loose.shiki"], false);
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains("belongs to"));
+}

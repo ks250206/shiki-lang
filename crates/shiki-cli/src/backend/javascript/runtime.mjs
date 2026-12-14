@@ -68,6 +68,69 @@ function aggregate(value, parts, span) {
   return value;
 }
 function array(values, span) { return aggregate(values, values, span); }
+// Raise the depth of `value` after storing `part` in it (see aggregate).
+function deepen(value, part, span) {
+  const d = part?.[depth] ?? 0;
+  if (d >= 512) fail(span, "SHK-R005", "value depth limit exceeded");
+  if (d + 1 > value[depth]) value[depth] = d + 1;
+  return value;
+}
+
+// In-place updates of `let mut` locals. A container is marked owned only
+// when an update below copied it into the variable that holds it, so no other
+// variable, field or snapshot can see it. Every other read of a `let mut`
+// local goes through share(), which drops the mark: the next update copies
+// again, as the interpreter does when the reference count exceeds one.
+const OWNED = Symbol("owned");
+function share(v) {
+  if (v !== null && typeof v === "object" && v[OWNED]) v[OWNED] = false;
+  return v;
+}
+function plainArray(v) { return Array.isArray(v) && !v.soa && v.enumMap === undefined && !v.queue; }
+function own(v, copy, span) {
+  if (v[OWNED]) return v;
+  const fresh = aggregate(copy(v), [], span);
+  fresh[depth] = v[depth] ?? fresh[depth];
+  fresh[OWNED] = true;
+  return fresh;
+}
+function ownedMethod(ctx, v, op, args, span) {
+  const [a, b] = args;
+  if (plainArray(v) && (op === "push" || op === "concat" || op === "extend")) {
+    v = own(v, x => x.slice(), span);
+    if (op === "push") { v.push(a); return deepen(v, a, span); }
+    for (const item of a === v ? a.slice() : a) { v.push(item); deepen(v, item, span); }
+    return v;
+  }
+  if (v instanceof Map && (op === "insert" && args.length === 2 || op === "remove")) {
+    v = own(v, x => new Map(x), span);
+    if (op === "remove") v.delete(keyOf(a));
+    else { v.set(keyOf(a), b); deepen(v, b, span); }
+    return v;
+  }
+  if (v instanceof Set && (op === "insert" || op === "remove")) {
+    v = own(v, x => new Set(x), span);
+    if (op === "remove") v.delete(keyOf(a));
+    else { const key = keyOf(a); v.add(key); deepen(v, key, span); }
+    return v;
+  }
+  return method(ctx, v, op, args, 0, span);
+}
+function replaceOwned(values, index, value, span) {
+  if (!plainArray(values)) return replace(values, index, value, span);
+  at(values, index, span);
+  values = own(values, x => x.slice(), span);
+  values[index] = value;
+  return deepen(values, value, span);
+}
+function assignPlaceOwned(value, path, item, span) {
+  if (path.length === 0 || typeof path[0] === "string" || !plainArray(value)) return assignPlace(value, path, item, span);
+  const [[index, site], rest] = [path[0], path.slice(1)];
+  const inner = assignPlace(at(value, index, site), rest, item, span);
+  value = own(value, x => x.slice(), span);
+  value[index] = inner;
+  return deepen(value, inner, span);
+}
 function record(name, fields, span) { return aggregate({ name, fields }, Object.values(fields), span); }
 function variant(tag, fields, span) { return aggregate({ tag, fields }, fields, span); }
 function enumSet(name, variants, bits, span) { return aggregate({ enumSet: name, variants, bits }, [], span); }
@@ -415,11 +478,38 @@ function iterateValue(state, span) {
     }
   }}, [state], span);
 }
+// The shortest decimal that reads back as x > 0. When two decimals of that
+// length are equally close, ECMAScript picks the even last digit and Rust's
+// Display, which the other backends use, the larger one.
+function shortest(x) {
+  const text = String(x);
+  if (!Number.isFinite(x) || x === 0) return text;
+  const [m, e] = x.toExponential().split("e");
+  const digits = m.replace(".", "");
+  const last = Number(digits.at(-1));
+  if (last === 9) return text;
+  const up = digits.slice(0, -1) + (last + 1);
+  const candidate = up[0] + (up.length > 1 ? "." + up.slice(1) : "") + "e" + e;
+  if (Number(candidate) !== x) return text;
+  // x = mant * 2^exp exactly; the tie is x = (2 * digits + 1) * 10^k / 2.
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, x);
+  const bits = view.getBigUint64(0);
+  const biased = Number((bits >> 52n) & 0x7ffn);
+  const fraction = bits & 0xfffffffffffffn;
+  const mant = biased ? fraction | (1n << 52n) : fraction;
+  const exp = (biased || 1) - 1075;
+  const k = Number(e) - (digits.length - 1);
+  let left = 2n * mant, right = 2n * BigInt(digits) + 1n;
+  if (exp >= 0) left <<= BigInt(exp); else right <<= BigInt(-exp);
+  if (k >= 0) right *= 10n ** BigInt(k); else left *= 10n ** BigInt(-k);
+  return left === right ? candidate : text;
+}
 function numberText(value) {
   if (Object.is(value, -0)) return "-0";
   if (value === Infinity) return "inf";
   if (value === -Infinity) return "-inf";
-  const [mantissa, exponent] = String(Math.abs(value)).split("e");
+  const [mantissa, exponent] = shortest(Math.abs(value)).split("e");
   if (!exponent) return String(value);
   const digits = mantissa.replace(".", "");
   const point = 1 + Number(exponent);
@@ -553,6 +643,17 @@ function integer(a, op, b, bits) {
   }
   return wrap(value, bits) === value ? value : null;
 }
+// The integers start, start + step, ... below end. Ranges stay arithmetic
+// under skip, take and step_by, so these cost O(1) however many elements they
+// pass over, as Stage::Skip and Stage::StepBy do in cursor.rs.
+function stride(start, end, step) {
+  const limit = end > start ? (end - start + step - 1n) / step : 0n;
+  return {
+    [depth]: 1, limit, stride: true, start, end, step,
+    *[Symbol.iterator]() { for (let i = start; i < end; i += step) yield i; },
+    *backward() { for (let k = limit; k > 0n;) yield start + --k * step; }
+  };
+}
 function negate(value, bits, span) {
   if (Array.isArray(value)) return array(value.map(x => negate(x, bits, span)), span);
   if (value?.dtype || value?.unit !== undefined) return scientificBinary(value, "*", -1);
@@ -564,12 +665,7 @@ function binary(a, op, b, bits, span, unit, dtype) {
   if (Array.isArray(a) || Array.isArray(b)) return elementwise(a, op, b, bits, span, unit, dtype);
   if (a?.dtype || b?.dtype || a?.unit !== undefined || b?.unit !== undefined) return scientificBinary(a, op, b, unit);
   if (op === "..<" || op === "..=") {
-    const end = op === "..=" ? b + 1n : b;
-    return {
-      [depth]: 1, limit: end > a ? end - a : 0n,
-      *[Symbol.iterator]() { for (let i = a; i < end; ++i) yield i; },
-      *backward() { for (let i = end; i > a;) yield --i; }
-    };
+    return stride(a, op === "..=" ? b + 1n : b, 1n);
   }
   if (["<", ">", "<=", ">="].includes(op)) {
     if (Number.isNaN(a) || Number.isNaN(b)) return false;
@@ -1229,6 +1325,12 @@ function method(ctx, v, op, args, bits, span) {
       for (const x of iterable(v, nested)) yield* iterable(invoke(ctx, a, span, x), nested);
     }}, [v, a], span);
     case "step_by": {
+      if (v.stride) {
+        // Each stage still counts toward the value depth (aggregate).
+        const level = aggregate({}, [v], span)[depth];
+        if (a <= 0n) fail(span, "SHK-R007", "invalid step_by count");
+        return Object.assign(stride(v.start, v.end, v.step * a), { [depth]: level });
+      }
       const pipeline = aggregate({ *iterate(ctx) {
         let remaining = 0n;
         for (const x of iterable(v, ctx)) {
@@ -1241,6 +1343,13 @@ function method(ctx, v, op, args, bits, span) {
       return pipeline;
     }
     case "map": case "filter": case "take": case "skip": case "enumerate": case "filter_map": case "take_while": case "skip_while": {
+      if (v.stride && (op === "take" || op === "skip")) {
+        const level = aggregate({}, [v], span)[depth];
+        if (a < 0n) fail(span, "SHK-R007", "invalid " + op + " count");
+        const at = v.start + a * v.step, cut = at < v.end ? at : v.end;
+        const range = op === "take" ? stride(v.start, cut, v.step) : stride(cut, v.end, v.step);
+        return Object.assign(range, { [depth]: level });
+      }
       // Array.take/skip are eager copies bounded by the receiver's length.
       if (Array.isArray(v)) {
         if (a < 0n) fail(span, "SHK-R007", "invalid " + op + " count");
@@ -1283,6 +1392,10 @@ function method(ctx, v, op, args, bits, span) {
       }
       return none();
     case "find": case "position": case "count": {
+      if (op === "count" && v.stride) {
+        if (v.limit > 9223372036854775807n) fail(span, "SHK-R001", "iterator count overflow");
+        return v.limit;
+      }
       let index = 0n;
       for (const x of iterable(v, ctx)) {
         if (op !== "count" && invoke(ctx, a, span, x)) return some(op === "position" ? index : x);

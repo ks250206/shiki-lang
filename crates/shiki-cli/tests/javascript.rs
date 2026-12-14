@@ -54,6 +54,46 @@ fn package(dir: &Path) -> Value {
     serde_json::from_str(&json).unwrap()
 }
 
+/// Updates of a `let mut` collection are in place once the local owns it,
+/// so loops that grow or overwrite it take linear time on Node.js too.
+#[test]
+fn owned_local_updates_lower_to_in_place_helpers() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("grow.shiki"),
+        "fn main() effects { Console } {
+  let mut xs: Array[Int] = []
+  for i in 0..<4 { xs = xs.push(i) }
+  for i in 0..<xs.len() { xs[i] = xs[i] * 3 }
+  let mut grid = [[0]]
+  grid[0][0] = 1
+  let mut m: Map[Int, Int] = Map.new()
+  m = m.insert(1, 2)
+  let frozen = [1]
+  println(frozen.push(2))
+  println(xs)
+  println(grid)
+  println(m)
+}
+",
+    )
+    .unwrap();
+    success(cli(
+        dir,
+        &["build", "grow.shiki", "--target", "js", "-o", "grow.mjs"],
+    ));
+    let js = fs::read_to_string(dir.join("grow.mjs")).unwrap();
+    let main = &js[js.rfind("function f0(").unwrap()..];
+    assert!(main.contains("ownedMethod($ctx, "), "{main}");
+    assert!(main.contains("= replaceOwned("), "{main}");
+    assert!(main.contains("= assignPlaceOwned("), "{main}");
+    // A read that lets the container escape drops ownership first.
+    assert!(main.contains("share("), "{main}");
+    // An immutable local is never updated in place.
+    assert!(main.contains(", \"push\", ["), "{main}");
+}
+
 #[test]
 fn deterministic_standalone_build_and_package() {
     let temp = tempdir().unwrap();
@@ -218,6 +258,7 @@ fn compare_execution_and_trap_spans() {
         "soa-direct",
         "standard-traits",
         "struct-defaults",
+        "in-place-updates",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

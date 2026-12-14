@@ -186,8 +186,32 @@ pub(super) fn export(
         .map(|t| binding(t, span))
         .collect::<Fallible<Vec<_>>>()?;
     let shapes = args.iter().map(|b| &b.shape).collect::<Vec<_>>();
-    let exit_status =
-        matches!(result.as_ref(), Ty::Result(t,e) if **t == Ty::Unit && **e == Ty::String);
+    if name == "main" {
+        // Execution runs main itself, so any `Err` or `None` it returns fails
+        // the process with the value as `println` renders it (ADR 0114).
+        let host = has_host(f);
+        let call = if host {
+            format!("withHost(await cliHost(), async ctx => {id}(ctx))")
+        } else {
+            format!("{id}(root())")
+        };
+        let failure = match result.as_ref() {
+            Ty::Result(..) => format!(
+                " if (status?.tag === 'Err') fail({}, 'SHK-R011', display(status.fields[0]));",
+                site(span)
+            ),
+            Ty::Option(_) => format!(
+                " if (status?.tag === 'None') fail({}, 'SHK-R011', 'main returned None');",
+                site(span)
+            ),
+            _ => String::new(),
+        };
+        module.main = Some(format!("const status = await {call};{failure}"));
+        // A result without a JavaScript view keeps main out of the exports.
+        if binding(result, span).is_err() {
+            return Ok(());
+        }
+    }
     let result = binding(result, span)?;
     let api = format!("$api{}", module.exports.len());
     let signature = json!([shapes, result.shape]);
@@ -217,18 +241,5 @@ pub(super) fn export(
     )
     .unwrap();
     module.exports.push(name.to_owned());
-    if name == "main" {
-        // Only execution treats a Result[Unit, String] error from main as
-        // process failure. Imported functions return the ordinary result.
-        let options = if host { "await cliHost()" } else { "" };
-        module.main = Some(if exit_status {
-            format!(
-                "const status = await {api}({options}); if (status.tag === 'Err') fail({}, 'SHK-R011', status.error);",
-                site(span)
-            )
-        } else {
-            format!("await {api}({options});")
-        });
-    }
     Ok(())
 }

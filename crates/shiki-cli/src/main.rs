@@ -49,6 +49,11 @@ struct Package {
 struct Project {
     entry: PathBuf,
     packages: Vec<Package>,
+    /// The generated entry of a directory without shiki.toml, which imports
+    /// every module in it.
+    source: Option<String>,
+    /// A single file run on its own, outside any package it may sit in.
+    loose: bool,
 }
 impl Project {
     fn file(path: &str) -> Self {
@@ -63,7 +68,54 @@ impl Project {
                 #[cfg(not(target_family = "wasm"))]
                 registry: false,
             }],
+            source: None,
+            loose: true,
         }
+    }
+
+    /// A directory without shiki.toml: `check`, `prove` and `test` cover
+    /// every `.shiki` file below it, each imported as a module named by its
+    /// path from the directory (`tests/account/deposit.shiki` is
+    /// `account.deposit`).
+    #[cfg(not(target_family = "wasm"))]
+    fn directory(dir: &Path, cmd: &str) -> Result<Self, package::Error> {
+        let error = |file: &Path, message: &str| package::Error {
+            file: file.to_owned(),
+            message: message.to_owned(),
+        };
+        if !matches!(cmd, "check" | "test" | "prove") {
+            return Err(error(dir, "directory has no shiki.toml; pass a file"));
+        }
+        let mut source = String::new();
+        for (i, file) in shiki_files(dir).iter().enumerate() {
+            let relative = file.strip_prefix(dir).unwrap_or(file).with_extension("");
+            let module = relative
+                .components()
+                .map(|c| c.as_os_str().to_str().unwrap_or("-"))
+                .collect::<Vec<_>>()
+                .join(".");
+            if shiki_syntax::parse(&format!("import {module}"))
+                .ok()
+                .is_none_or(|p| p.imports.len() != 1 || p.imports[0].path != module)
+            {
+                return Err(error(
+                    file,
+                    "the file name is not a module name; rename it or pass the file",
+                ));
+            }
+            source.push_str(&format!("import {module} as module{i}\n"));
+        }
+        if source.is_empty() {
+            return Err(error(
+                dir,
+                "directory has no shiki.toml and no .shiki files",
+            ));
+        }
+        let mut project = Self::file(&dir.join("(directory)").display().to_string());
+        project.packages[0].src = dir.to_owned();
+        project.source = Some(source);
+        project.loose = false;
+        Ok(project)
     }
     /// The files that `shiki test --watch` polls after a run, each with the
     /// text the run read from it. A source of a locked dependency comes from
@@ -79,6 +131,10 @@ impl Project {
             .iter()
             .filter_map(|(path, text)| {
                 let path = PathBuf::from(path);
+                // The generated entry of a directory has no file.
+                if self.source.is_some() && path == self.entry {
+                    return None;
+                }
                 if self
                     .packages
                     .iter()
@@ -107,6 +163,48 @@ impl Project {
             }
         }
         files
+    }
+
+    /// Spell linked dependency paths (`#1.lib.f`, `#1.math.f`) in a message
+    /// with the alias the dependent uses (`plib.f`, `plib.math.f`).
+    fn user_names(&self, message: &str) -> String {
+        let alias = |id: usize| {
+            self.packages
+                .iter()
+                .find_map(|p| p.deps.iter().find(|(_, d)| **d == id).map(|(a, _)| a))
+        };
+        let mut out = String::with_capacity(message.len());
+        let mut rest = message;
+        while let Some(at) = rest.find('#') {
+            out.push_str(&rest[..at]);
+            let tail = &rest[at + 1..];
+            let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+            let linked = digits > 0 && tail[digits..].starts_with('.');
+            match tail[..digits]
+                .parse()
+                .ok()
+                .filter(|_| linked)
+                .and_then(alias)
+            {
+                Some(name) => {
+                    out.push_str(name);
+                    let module = &tail[digits..];
+                    // `import plib` names the dependency's lib module.
+                    rest = match module.strip_prefix(".lib") {
+                        Some(after) if after.is_empty() || after.starts_with(['.', ':', '\'']) => {
+                            after
+                        }
+                        _ => module,
+                    };
+                }
+                None => {
+                    out.push('#');
+                    rest = tail;
+                }
+            }
+        }
+        out.push_str(rest);
+        out
     }
 
     fn module_file(&self, package: usize, module: &str) -> PathBuf {
@@ -170,10 +268,10 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
        shiki fuzz [file.shiki|directory] [--seed N] [--iterations N] [--format json]
        shiki explain CODE [--format json]
        shiki update [directory] [--registry DIR]
-       shiki new <directory> [--lib]
-       shiki init [directory] [--lib]
+       shiki new <directory> [--lib] [--name NAME]
+       shiki init [directory] [--lib] [--name NAME]
        shiki add <alias> --path <directory>
-       shiki add <alias> --version <requirement>
+       shiki add <alias> --version <requirement> [--registry DIR]
        shiki add <alias> --git <url> [--tag TAG | --rev SHA | --branch NAME | --version REQ] [--subdir PATH]
        shiki remove <alias>
        shiki publish [directory] --registry DIR
@@ -235,7 +333,29 @@ struct ProofOptions {
     solvers: Option<Vec<String>>,
 }
 
+/// Whether an error message reports a reader that closed its end of the
+/// pipe, as `shiki doc FILE | head -1` does.
+fn broken_pipe(message: &str) -> bool {
+    message.contains("Broken pipe") || message.contains("os error 32") || message.contains("EPIPE")
+}
+
 fn main() -> ExitCode {
+    // Like other filters, stop quietly with status 0 once the reader of
+    // stdout goes away: `println!` panics on EPIPE because Rust ignores
+    // SIGPIPE, and every command prints through it.
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        if message.starts_with("failed printing to std") && broken_pipe(message) {
+            std::process::exit(0);
+        }
+        default(info);
+    }));
     // Deep recursion and deeply nested values (up to the limits of ADR
     // 0117) need more than the 8 MiB main stack. The reservation is
     // virtual: pages are committed only when used.
@@ -313,10 +433,13 @@ fn command() -> ExitCode {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             #[cfg(not(target_family = "wasm"))]
-            "--" if positional.first().is_some_and(|cmd| cmd == "run")
-                && matches!(target.as_deref(), None | Some("interpreter" | "js")) =>
-            {
+            "--" if positional.first().is_some_and(|cmd| cmd == "run") => {
                 input.args = args.collect();
+                if !matches!(target.as_deref(), None | Some("interpreter" | "js")) {
+                    return usage_error(
+                        "program arguments after -- are only supported by the interpreter and js targets",
+                    );
+                }
                 break;
             }
             #[cfg(not(target_family = "wasm"))]
@@ -468,6 +591,14 @@ fn command() -> ExitCode {
             "--stdio" if positional == ["lsp"] => continue,
             #[cfg(not(target_family = "wasm"))]
             "--lib" | "--path" => positional.push(arg),
+            #[cfg(not(target_family = "wasm"))]
+            "--name"
+                if positional
+                    .first()
+                    .is_some_and(|cmd| cmd == "new" || cmd == "init") =>
+            {
+                positional.push(arg)
+            }
             _ if arg.starts_with('-') => {
                 let hint = if OPTIONS.contains(&arg.as_str()) {
                     String::new()
@@ -484,17 +615,17 @@ fn command() -> ExitCode {
         && (positional.first().is_none_or(|cmd| cmd != "run")
             || !matches!(target.as_deref(), None | Some("interpreter")))
     {
-        return usage();
+        return usage_error("--stdin is only supported by shiki run on the interpreter target");
     }
     if bindings.is_some() && positional.first().is_none_or(|cmd| cmd != "build") {
-        return usage();
+        return usage_error("--bindings is only supported by shiki build");
     }
     // --explain reports how native code is generated, so it needs that build.
     if explain
         && (positional.first().is_none_or(|cmd| cmd != "build")
             || target.as_deref() != Some("native"))
     {
-        return usage();
+        return usage_error("--explain is only supported by shiki build --target native");
     }
     if policy_file.is_some()
         && (positional
@@ -502,7 +633,9 @@ fn command() -> ExitCode {
             .is_none_or(|c| c != "run" && c != "profile")
             || !matches!(target.as_deref(), None | Some("interpreter" | "js")))
     {
-        return usage();
+        return usage_error(
+            "--policy is only supported by shiki run and shiki profile on the interpreter and js targets",
+        );
     }
     #[cfg(not(target_family = "wasm"))]
     if positional.first().is_some_and(|cmd| cmd == "update") {
@@ -610,14 +743,30 @@ fn command() -> ExitCode {
         return repl::run();
     }
     if positional == ["doctor"] {
+        let mut data: serde_json::Value =
+            serde_json::from_str(CAPABILITIES).expect("capability manifest");
+        #[cfg(not(target_family = "wasm"))]
+        let tools = environment();
+        #[cfg(target_family = "wasm")]
+        let tools: Vec<serde_json::Value> = vec![];
         if json {
-            print!("{CAPABILITIES}");
+            data["environment"] = json!(tools);
+            println!("{}", serde_json::to_string_pretty(&data).unwrap());
         } else {
-            let data: serde_json::Value =
-                serde_json::from_str(CAPABILITIES).expect("capability manifest");
             println!("shiki {} (interpreter)", env!("CARGO_PKG_VERSION"));
             for row in data["features"].as_array().unwrap() {
                 println!("{}: {}", row[0].as_str().unwrap(), row[1].as_str().unwrap());
+            }
+            if !tools.is_empty() {
+                println!("environment:");
+            }
+            for tool in &tools {
+                println!(
+                    "  {}: {} ({})",
+                    tool["name"].as_str().unwrap(),
+                    tool["status"].as_str().unwrap(),
+                    tool["detail"].as_str().unwrap()
+                );
             }
         }
         return ExitCode::SUCCESS;
@@ -649,23 +798,37 @@ fn command() -> ExitCode {
             };
         }
         let action = match args.as_slice() {
-            ["new", dir] | ["new", dir, "--lib"] if !dir.starts_with('-') => {
-                Some(package::scaffold(Path::new(dir), false, args.len() == 3))
-            }
-            ["init"] | ["init", "--lib"] => {
-                Some(package::scaffold(Path::new("."), true, args.len() == 2))
-            }
-            ["init", dir] | ["init", dir, "--lib"] if !dir.starts_with('-') => {
-                Some(package::scaffold(Path::new(dir), true, args.len() == 3))
+            [cmd @ ("new" | "init"), rest @ ..] => {
+                // Flags may come before or after the directory.
+                let (mut dir, mut library, mut name) = (None, false, None);
+                let mut rest = rest.iter();
+                while let Some(arg) = rest.next() {
+                    match *arg {
+                        "--lib" if !library => library = true,
+                        "--name" if name.is_none() => match rest.next() {
+                            Some(value) if !value.starts_with('-') => name = Some(*value),
+                            _ => return usage_error("--name expects a package name"),
+                        },
+                        _ if arg.starts_with('-') || dir.is_some() => {
+                            return usage_error(&format!("unexpected argument '{arg}' for {cmd}"));
+                        }
+                        _ => dir = Some(*arg),
+                    }
+                }
+                let init = *cmd == "init";
+                let Some(dir) = dir.or(init.then_some(".")) else {
+                    return usage_error("shiki new expects a directory");
+                };
+                Some(package::scaffold(Path::new(dir), init, library, name))
             }
             ["add", alias, "--path", dir] if !dir.starts_with('-') => {
-                Some(package::edit(alias, Some(Path::new(dir)), None))
+                Some(package::edit(alias, Some(Path::new(dir)), None, &opts))
             }
-            ["add", alias, "--version", req] => Some(package::edit(alias, None, Some(req))),
+            ["add", alias, "--version", req] => Some(package::edit(alias, None, Some(req), &opts)),
             ["add", alias, rest @ ..] if !alias.starts_with('-') => {
                 parse_add_git(rest).map(|spec| package::add_git(alias, &spec, &opts))
             }
-            ["remove", alias] => Some(package::edit(alias, None, None)),
+            ["remove", alias] => Some(package::edit(alias, None, None, &opts)),
             ["mirror", base, name, version, key] => {
                 Some(package::mirror(base, name, version, key, &opts))
             }
@@ -713,7 +876,7 @@ fn command() -> ExitCode {
         [file] if !file.starts_with('-') && !Path::new(file).is_dir() => Project::file(file),
         #[cfg(not(target_family = "wasm"))]
         [] | [_] if !rest.iter().any(|arg| arg.starts_with('-')) => {
-            match package::resolve(rest.first().map(Path::new), &opts, cmd) {
+            match open_project(rest.first().copied(), &opts, cmd) {
                 Ok(project) => project,
                 Err(e) => return package_error(e, json),
             }
@@ -730,7 +893,7 @@ fn command() -> ExitCode {
             let project = if single {
                 Project::file(rest[0])
             } else {
-                match package::resolve(rest.first().map(Path::new), &opts, cmd) {
+                match open_project(rest.first().copied(), &opts, cmd) {
                     Ok(project) => project,
                     Err(e) => {
                         let _ = package_error(e, json);
@@ -760,7 +923,7 @@ fn command() -> ExitCode {
                 let (path, source) = &sources[d.span.file];
                 let _ = report(path, source, d, json);
             }
-            project.watched(&sources, !single)
+            project.watched(&sources, !single && project.source.is_none())
         });
     }
     let mut sources = vec![(project.entry.display().to_string(), String::new())];
@@ -781,11 +944,81 @@ fn command() -> ExitCode {
         &tests,
     ) {
         Ok(code) => code,
-        Err(d) => {
+        Err(mut d) => {
+            d.message = project.user_names(&d.message);
             let (path, source) = &sources[d.span.file];
             report(path, source, d, json)
         }
     }
+}
+
+/// The first output line of `program args`, when it runs successfully.
+#[cfg(not(target_family = "wasm"))]
+fn tool_version(program: &str, args: &[&str]) -> Option<String> {
+    std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.lines().next().map(|l| l.trim().to_owned()))
+        .filter(|s| !s.is_empty())
+}
+
+/// Informational checks of the external tools that some commands use.
+#[cfg(not(target_family = "wasm"))]
+fn environment() -> Vec<serde_json::Value> {
+    let row = |name: &str, found: Option<String>, missing: &str| match found {
+        Some(detail) => json!({"name":name,"status":"found","detail":detail}),
+        None => json!({"name":name,"status":"missing","detail":missing}),
+    };
+    let mut rows = vec![
+        row(
+            "z3",
+            tool_version("z3", &["-version"]),
+            "shiki prove needs it; install Z3 (e.g. apt install z3)",
+        ),
+        row(
+            "cvc5",
+            tool_version("cvc5", &["--version"]),
+            "optional for shiki prove --solver cvc5; install cvc5",
+        ),
+    ];
+    // The js target runs on Node.js 24.2 or later.
+    let node = tool_version("node", &["--version"]);
+    let recent = node.as_deref().and_then(|v| {
+        let mut parts = v.trim_start_matches('v').split('.');
+        let major: u32 = parts.next()?.parse().ok()?;
+        let minor: u32 = parts.next()?.parse().ok()?;
+        Some((major, minor) >= (24, 2))
+    });
+    rows.push(match (node, recent) {
+        (Some(v), Some(false)) => json!({"name":"node","status":"outdated",
+            "detail":format!("{v}; --target js needs Node.js 24.2 or later")}),
+        (node, _) => row("node", node, "--target js needs Node.js 24.2 or later"),
+    });
+    let rustc = tool_version("rustc", &["--version"]);
+    let wasm = rustc.as_ref().and_then(|_| {
+        let dir = tool_version(
+            "rustc",
+            &["--print", "target-libdir", "--target", "wasm32-wasip1"],
+        )?;
+        let installed = fs::read_dir(&dir).ok()?.next().is_some();
+        installed.then(|| "installed".to_owned())
+    });
+    rows.push(row(
+        "rustc",
+        rustc,
+        "--target native and wasm need a Rust toolchain; install rustup",
+    ));
+    rows.push(row(
+        "wasm32-wasip1",
+        wasm,
+        "--target wasm needs it; run rustup target add wasm32-wasip1",
+    ));
+    rows
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -864,9 +1097,37 @@ fn diagnostic_json(path: &str, d: &Diagnostic) -> serde_json::Value {
     })
 }
 
-fn report(path: &str, source: &str, d: Diagnostic, json: bool) -> ExitCode {
+/// How to grant an operation that the host policy denied.
+fn permission_hint(message: &str) -> Option<&'static str> {
+    let operation = message.split("permission denied: ").nth(1)?;
+    let family = operation.split(['.', ' ']).next().unwrap_or("");
+    Some(match family {
+        "Cli" if operation.starts_with("Cli.stdin") => "pass --stdin to shiki run",
+        "Fs" | "FileLines" | "CsvRecords" | "Hdf5" | "Image" => {
+            "pass --policy FILE with files.root and files.allow"
+        }
+        "Env" => "pass --policy FILE with environment",
+        "Process" => "pass --policy FILE with processes",
+        "Http" | "Tcp" | "Udp" | "Dns" | "HTTP" | "TLS" | "WebSocket" | "Http3" => {
+            "pass --policy FILE with network"
+        }
+        _ => "grant it with --policy FILE",
+    })
+}
+
+fn report(path: &str, source: &str, mut d: Diagnostic, json: bool) -> ExitCode {
+    // The program's output went to a reader that stopped reading.
+    if d.code == "SHK-R006" && broken_pipe(&d.message) {
+        return ExitCode::SUCCESS;
+    }
+    if let Some(hint) = permission_hint(&d.message) {
+        d.message = format!("{}; {hint}", d.message);
+    }
     if json {
         eprintln!("{}", diagnostic_json(path, &d));
+    } else if source.is_empty() && d.span == Span::default() {
+        // A manifest, lock, policy or directory: no source position.
+        eprintln!("{path}: error[{}]: {}", d.code, d.message);
     } else {
         let (line, column) = line_column(source, d.span.start);
         eprintln!("{path}:{line}:{column}: error[{}]: {}", d.code, d.message);
@@ -944,9 +1205,50 @@ fn explain_copies(
     }
 }
 
+/// Invalid arguments. Without any argument print the whole usage; otherwise
+/// only the usage lines of the command, so the error stays readable.
 fn usage() -> ExitCode {
-    eprintln!("{HELP}");
+    let Some(cmd) = env::args().skip(1).find(|a| !a.starts_with('-')) else {
+        eprintln!("{HELP}");
+        return ExitCode::from(2);
+    };
+    if !COMMANDS.contains(&cmd.as_str()) {
+        return usage_error(&format!("unknown command '{cmd}'"));
+    }
+    eprintln!("error: invalid arguments for shiki {cmd}");
+    let lines = command_usage(&cmd);
+    if !lines.is_empty() {
+        eprintln!("usage:\n{lines}");
+    }
+    eprintln!("run `shiki --help` for usage");
     ExitCode::from(2)
+}
+
+/// The lines of HELP that show `cmd`, with their continuation lines.
+fn command_usage(cmd: &str) -> String {
+    let mut out = vec![];
+    let mut keep = false;
+    for line in HELP.lines() {
+        let body = line.trim_start().trim_start_matches("Usage: ");
+        if let Some(rest) = body.strip_prefix("shiki ") {
+            let head = rest.split_whitespace().next().unwrap_or("");
+            keep = head == cmd
+                || head.starts_with('<')
+                    && head
+                        .trim_matches(|c| c == '<' || c == '>')
+                        .split('|')
+                        .any(|c| c == cmd);
+        } else if !line.starts_with("                 ") {
+            keep = false;
+        }
+        if keep {
+            out.push(format!(
+                "  {}",
+                line.trim_start().trim_start_matches("Usage: ")
+            ));
+        }
+    }
+    out.join("\n")
 }
 
 /// Commands and options named in HELP, for close-name suggestions.
@@ -1018,6 +1320,7 @@ const OPTIONS: &[&str] = &[
     "--help",
     "--version",
     "--lib",
+    "--name",
     "--path",
     "--git",
     "--tag",
@@ -1026,10 +1329,11 @@ const OPTIONS: &[&str] = &[
     "--subdir",
 ];
 
-/// One specific line ahead of the usage text.
+/// One specific line and a pointer to the full usage text.
 fn usage_error(message: &str) -> ExitCode {
     eprintln!("error: {message}");
-    usage()
+    eprintln!("run `shiki --help` for usage");
+    ExitCode::from(2)
 }
 
 fn invalid_value(option: &str, value: Option<&str>, values: &[&str]) -> ExitCode {
@@ -1063,9 +1367,91 @@ fn collect_diagnostics(
 }
 
 fn load(project: &Project, sources: &mut Vec<(String, String)>) -> Fallible<shiki_syntax::Program> {
-    let source = fs::read_to_string(&project.entry)
-        .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?;
-    load_source(project, sources, source)
+    let source = match &project.source {
+        Some(source) => source.clone(),
+        None => fs::read_to_string(&project.entry)
+            .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?,
+    };
+    let result = load_source(project, sources, source);
+    #[cfg(not(target_family = "wasm"))]
+    if project.loose {
+        return result.map_err(|mut d| {
+            if d.code == "SHK-I002"
+                && let Some(root) = owning_package(&project.entry)
+            {
+                d.message = format!(
+                    "{}; this file belongs to the package at {root}/; pass the package directory (e.g. `shiki run {root}`)",
+                    d.message
+                );
+            }
+            d
+        });
+    }
+    result
+}
+
+/// The package directory whose `src/` holds `file`, as the user would type it.
+#[cfg(not(target_family = "wasm"))]
+fn owning_package(file: &Path) -> Option<String> {
+    let file = fs::canonicalize(file).ok()?;
+    let root = file
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join("shiki.toml").is_file() && file.starts_with(dir.join("src")))?;
+    let cwd = std::env::current_dir()
+        .ok()
+        .and_then(|d| fs::canonicalize(d).ok());
+    Some(
+        match cwd.as_deref().and_then(|cwd| root.strip_prefix(cwd).ok()) {
+            Some(relative) if relative.as_os_str().is_empty() => ".".into(),
+            Some(relative) => relative.display().to_string(),
+            None => root.display().to_string(),
+        },
+    )
+}
+
+/// The `.shiki` files below `dir` in path order, without hidden
+/// directories and snapshot directories.
+#[cfg(not(target_family = "wasm"))]
+fn shiki_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = vec![];
+    let mut pending = vec![dir.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() && !name.starts_with('.') && name != "__snapshots__" {
+                pending.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|e| e == "shiki") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// The project for a command's optional file or directory argument.
+#[cfg(not(target_family = "wasm"))]
+fn open_project(
+    path: Option<&str>,
+    options: &package::Options,
+    cmd: &str,
+) -> Result<Project, package::Error> {
+    if let Some(dir) = path.map(Path::new)
+        && dir.is_dir()
+        && !dir.join("shiki.toml").is_file()
+    {
+        return Project::directory(dir, cmd);
+    }
+    package::resolve(path.map(Path::new), options, cmd)
 }
 
 fn load_source(
@@ -1111,7 +1497,8 @@ fn execute(
     let result = load(project, sources);
     if all {
         let mut status = ExitCode::SUCCESS;
-        for d in collect_diagnostics(result, sources) {
+        for mut d in collect_diagnostics(result, sources) {
+            d.message = project.user_names(&d.message);
             let (path, source) = &sources[d.span.file];
             status = report(path, source, d, json);
         }
@@ -1226,8 +1613,20 @@ fn execute(
         "run" | "profile" => {
             #[cfg(not(target_family = "wasm"))]
             let policy = match policy_file {
-                Some(p) => shiki_interpreter::Policy::load(p)
-                    .map_err(|e| Diagnostic::new("SHK-I005", Span::default(), e))?,
+                Some(p) => match shiki_interpreter::Policy::load(p) {
+                    Ok(policy) => policy,
+                    // Report the policy file, not the program.
+                    Err(e) => {
+                        let what = if Path::new(p).is_file() {
+                            "invalid policy"
+                        } else {
+                            "cannot read policy"
+                        };
+                        let d =
+                            Diagnostic::new("SHK-I005", Span::default(), format!("{what}: {e}"));
+                        return Ok(report(p, "", d, json));
+                    }
+                },
                 None => Default::default(),
             };
             #[cfg(target_family = "wasm")]

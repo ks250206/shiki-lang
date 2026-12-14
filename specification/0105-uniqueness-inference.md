@@ -39,7 +39,7 @@
 - `push`、`concat`、`extend`、`insert`、`remove`、`push_front`、`push_back` は受け手を消費し、参照が 1 つなら記憶域をそのまま使う。
 - `x = x.push(v)` などの既存の特別扱い（#114/#115）を、フィールドと要素に広げる：`x.f[i] = x.f[i].push(v)` は両辺が同じ場所（添字は変数かリテラル）で引数が代入しない場合、経路上の入れ物を共有されている場合だけコピーしながらたどり、その場所の値を直接更新する。
 - 最後の使用での `p.f`、`xs[i]`、`t.0` は、一意な入れ物から要素を取り出して共有を作らない。更新構文 `S { f: v, ..p }` は一意な `p` を上書きする。
-- ネイティブの完全なランタイムは移動を `std::mem::replace(&mut v, UNIT)`、direct 経路は配列と文字列の移動を `std::mem::take` と `Rc::make_mut` で表す。WASM AOT はインタープリターと同じ規則で動く。JavaScript の出力は従来どおり経路上のオブジェクトをコピーする（意味は同じ）。
+- ネイティブの完全なランタイムは移動を `std::mem::replace(&mut v, UNIT)`、direct 経路は配列と文字列の移動を `std::mem::take` と `Rc::make_mut` で表す。WASM AOT はインタープリターと同じ規則で動く。JavaScript の出力は `let mut` の局所変数が所有する入れ物だけを上書きする（[ADR 0113](0113-javascript-in-place-updates.md)）。
 
 ### コピーの報告
 

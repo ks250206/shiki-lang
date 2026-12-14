@@ -24,7 +24,9 @@ const MAIN: &str = r#"fn main() effects { Console } {
 "#;
 const LIB: &str = r#"pub fn double(n: Int) -> Int { n * 2 }
 
-@test fn doubles() { assert double(21) == 42 }
+@test fn doubles() {
+  assert double(21) == 42
+}
 "#;
 
 #[derive(Debug)]
@@ -100,24 +102,43 @@ fn write_manifest_atomic(root: &Path, file: &Path, content: &str) -> Result<()> 
     Ok(())
 }
 
-pub fn scaffold(dir: &Path, init: bool, library: bool) -> Result<()> {
+pub fn scaffold(dir: &Path, init: bool, library: bool, name: Option<&str>) -> Result<()> {
     let path = env::current_dir().map_err(|e| error(dir, e))?.join(dir);
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| valid_name(s))
-        .ok_or_else(|| {
+    let name = match name {
+        Some(name) => name,
+        None => path.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
             error(
                 dir,
-                "invalid package name; use letters, numbers, hyphens or underscores",
+                "cannot name the package after this directory; pass --name NAME",
             )
-        })?;
+        })?,
+    };
+    // A package name starts with a letter so that it also works as the
+    // default import alias in a dependent's shiki.toml.
+    if !valid_name(name) || !name.starts_with(|c: char| c.is_alphabetic()) {
+        let hint = if init { "; pass --name NAME" } else { "" };
+        return Err(error(
+            dir,
+            format!(
+                "invalid package name '{name}'; start with a letter and use letters, numbers, hyphens or underscores{hint}"
+            ),
+        ));
+    }
     if init {
         if !path.is_dir() {
             return Err(error(dir, "init expects an existing directory"));
         }
     } else {
-        fs::create_dir(&path).map_err(|e| error(dir, e))?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| error(dir, e))?;
+        }
+        fs::create_dir(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                error(dir, "directory already exists; use shiki init inside it")
+            } else {
+                error(dir, e)
+            }
+        })?;
     }
     let manifest = path.join(MANIFEST);
     let edition = shiki_syntax::EDITION;
@@ -143,6 +164,18 @@ pub fn scaffold(dir: &Path, init: bool, library: bool) -> Result<()> {
     if let Err(e) = create_source() {
         let _ = fs::remove_file(&manifest);
         return Err(e);
+    }
+    let kind = if library { "library" } else { "application" };
+    let shown = dir.display().to_string();
+    let shown = if shown.ends_with('/') {
+        shown
+    } else {
+        format!("{shown}/")
+    };
+    if init {
+        println!("initialized {kind} package '{name}' in {shown}");
+    } else {
+        println!("created {kind} package '{name}' at {shown}");
     }
     Ok(())
 }
@@ -415,9 +448,22 @@ pub fn add_git(alias: &str, spec: &AddGit, options: &Options) -> Result<()> {
     Ok(())
 }
 
-pub fn edit(alias: &str, add: Option<&Path>, version: Option<&str>) -> Result<()> {
+pub fn edit(
+    alias: &str,
+    add: Option<&Path>,
+    version: Option<&str>,
+    options: &Options,
+) -> Result<()> {
     let root = locate()?;
     let file = root.join(MANIFEST);
+    // A version requirement is only resolvable against a registry, so name
+    // the missing registry now instead of at the next `shiki lock`.
+    if version.is_some() && options.registry.is_none() {
+        return Err(error(
+            &file,
+            "no registry configured; pass --registry DIR or set SHIKI_REGISTRY",
+        ));
+    }
     let mut doc = read_manifest(&root)?;
     if !valid_alias(alias) {
         return Err(error(&file, "invalid import alias"));
@@ -449,7 +495,20 @@ pub fn edit(alias: &str, add: Option<&Path>, version: Option<&str>) -> Result<()
     }
     // Validate first, then atomically replace the manifest without reformatting unrelated entries.
     graph::validate_edit(&root, &doc)?;
+    if let Some(req) = version {
+        graph::check_registry(&root, alias, req, options)?;
+    }
+    // An existing lock follows the manifest, so the next plain command does
+    // not fail with a stale lock.
+    let relock = graph::Relock::prepare(&root, Some(&doc), options)?;
     write_manifest_atomic(&root, &file, &doc.to_string())?;
+    match relock {
+        Some(relock) => relock.write(&root)?,
+        None if root.join("shiki.lock").is_file() => {
+            eprintln!("note: run shiki lock --registry DIR to update shiki.lock");
+        }
+        None => {}
+    }
 
     if let Some((dir, shown)) = added_local
         && let Ok(dep_doc) = read_manifest(&dir)

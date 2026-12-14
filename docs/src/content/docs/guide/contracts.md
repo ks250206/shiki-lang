@@ -82,7 +82,7 @@ shiki test --failed tests/
 
 ## グループと前後処理
 
-`@describe("名前") { ... }` はテストをグループにまとめ、テスト名を `グループ/関数名` にします。グループには `@test`、`@before_each`、`@after_each` と入れ子の `@describe` だけを書けます。`@before_each` は各テストの前、`@after_each` は各テストの後に実行します。前後処理はグローバルな状態を書き換えるのではなく、値を受け渡します。`@before_each` が `Unit` 以外を返すと、その値（フィクスチャ）をそのグループのテストと `@after_each` が最初の引数として受け取ります。同じ値を複数の関数が受け取るため、フィクスチャには[一度だけ使える値](../typestate/)（`affine` な型）を使えません。
+`@describe("名前") { ... }` はテストをグループにまとめ、テスト名を `グループ/関数名` にします。グループの中の関数もモジュールの関数であることに変わりはないため、グループの外や別のグループの関数と同じ名前は付けられません（`SHK-N002 duplicate name`）。グループには `@test`、`@before_each`、`@after_each` と入れ子の `@describe` だけを書けます。`@before_each` は各テストの前、`@after_each` は各テストの後に実行します。前後処理はグローバルな状態を書き換えるのではなく、値を受け渡します。`@before_each` が `Unit` 以外を返すと、その値（フィクスチャ）をそのグループのテストと `@after_each` が最初の引数として受け取ります。同じ値を複数の関数が受け取るため、フィクスチャには[一度だけ使える値](../typestate/)（`affine` な型）を使えません。
 
 ```shiki title="account.shiki"
 struct Account { balance: Int }
@@ -165,7 +165,7 @@ report.shiki:10:4: error[SHK-R003]: snapshot 'inventory_report' does not match _
 
 ## 非同期テストとタイムアウト
 
-`@test async fn` は非同期のテストです。`--timeout-ms N`（1 以上）はすべてのテストと前後処理に、`@test(timeout_ms = N)` はそのテストに実行時間の上限を設けます。上限を超えると協調的に中止し、`defer` と `@after_each` を実行してから `SHK-R009 test timed out after N ms` として失敗にします。`defer` の後始末が長引いて上限を過ぎてから戻った場合も、同じく失敗にします。タイムアウトの計測はネイティブの CLI でだけ使えます。
+`@test async fn` は非同期のテストです。`--timeout-ms N`（1 以上）はすべてのテストと前後処理に、`@test(timeout_ms = N)` はそのテストに実行時間の上限を設けます。どちらも指定しない場合の上限は 10000 ms（10 秒）で、終わらないテストが実行全体を止めることはありません。それより長いテストには `--timeout-ms` か `@test(timeout_ms = N)` で上限を延ばします。上限を超えると協調的に中止し、`defer` と `@after_each` を実行してから `SHK-R009 test timed out after N ms` として失敗にします。`defer` の後始末が長引いて上限を過ぎてから戻った場合も、同じく失敗にします。タイムアウトの計測はネイティブの CLI でだけ使えます。
 
 ```shiki title="timeout.shiki"
 async fn fetch(x: Int) -> Int effects { Async, Clock } {

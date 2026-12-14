@@ -1001,12 +1001,106 @@ pub(super) fn validate_edit(root: &Path, doc: &DocumentMut) -> Result<()> {
     Ok(())
 }
 
+/// A lock re-resolved for an edited manifest or changed path dependencies.
+/// Pins of registry and Git dependencies that still match are kept, so no
+/// unrelated dependency moves.
+pub(super) struct Relock {
+    previous: Lock,
+    next: Lock,
+}
+
+impl Relock {
+    /// Resolve `doc` (or the manifest on disk) against the existing lock.
+    /// `Ok(None)` when there is no lock, or when an unpinned registry
+    /// dependency needs a registry that was not given.
+    pub(super) fn prepare(
+        root: &Path,
+        doc: Option<&DocumentMut>,
+        options: &Options,
+    ) -> Result<Option<Self>> {
+        let path = root.join("shiki.lock");
+        if !path.try_exists().map_err(|e| error(&path, e))? && !path.is_symlink() {
+            return Ok(None);
+        }
+        let previous = Lock::read(&path)?;
+        let mut graph = Graph::new(root, options, None, true);
+        graph.preserve_lock = Some(&previous);
+        match graph.visit(Source::Local(root.into()), None, Some(0), doc) {
+            Ok(_) => {}
+            Err(e) if e.message.contains("specify --registry DIR") => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        previous.check_update(&graph.next, &path)?;
+        let next = graph.next;
+        Ok(Some(Self { previous, next }))
+    }
+
+    /// Whether only path dependencies differ from the existing lock.
+    fn paths_only(&self) -> bool {
+        self.previous.packages.len() == self.next.packages.len()
+            && self
+                .previous
+                .packages
+                .iter()
+                .zip(&self.next.packages)
+                .all(|(old, new)| {
+                    old == new
+                        || old.source == "path" && new.source == "path" && old.name == new.name
+                })
+    }
+
+    pub(super) fn write(&self, root: &Path) -> Result<()> {
+        self.next.write(&root.join("shiki.lock"))
+    }
+}
+
+/// `shiki add ALIAS --version REQ`: the registry must offer a matching version.
+pub(super) fn check_registry(root: &Path, alias: &str, req: &str, options: &Options) -> Result<()> {
+    let req = VersionReq::parse(req).map_err(|e| error(&root.join(MANIFEST), e))?;
+    let registry = options.registry()?;
+    if !registry.join(alias).is_dir() {
+        return Err(error(
+            registry,
+            format!("registry has no package '{alias}'"),
+        ));
+    }
+    let graph = Graph::new(root, options, None, true);
+    graph.choose(0, alias, alias, &req).map(|_| ())
+}
+
 pub fn open(dir: Option<&Path>) -> Result<Project> {
     resolve(dir, &Options::default(), "check")
 }
 
 pub fn resolve(dir: Option<&Path>, options: &Options, cmd: &str) -> Result<Project> {
     let root = root(dir)?;
+    match resolve_root(&root, options, cmd) {
+        // Without --locked or --offline, a lock that is stale only because
+        // the sources of a path dependency changed is refreshed in place.
+        Err(e)
+            if cmd != "lock"
+                && !options.locked
+                && !options.offline
+                && e.message.contains("changed; run shiki lock") =>
+        {
+            match Relock::prepare(&root, None, options) {
+                Ok(Some(relock)) if relock.paths_only() => {
+                    relock.write(&root)?;
+                    eprintln!(
+                        "note: refreshed {} for changed path dependencies",
+                        root.join("shiki.lock").display()
+                    );
+                    resolve_root(&root, options, cmd)
+                }
+                _ => Err(e),
+            }
+        }
+        result => result,
+    }
+}
+
+fn resolve_root(root: &Path, options: &Options, cmd: &str) -> Result<Project> {
+    let root = root.to_owned();
     let path = root.join("shiki.lock");
     let updating = cmd == "lock";
     let previous = if path.try_exists().map_err(|e| error(&path, e))?
@@ -1049,5 +1143,7 @@ pub fn resolve(dir: Option<&Path>, options: &Options, cmd: &str) -> Result<Proje
     Ok(Project {
         entry,
         packages: graph.packages,
+        source: None,
+        loose: false,
     })
 }
