@@ -319,6 +319,28 @@ impl Control {
         }
     }
 }
+/// Name the guest's path in an OS error instead of the bare platform text
+/// "No such file or directory (os error 2)" (issue #192). The path is the
+/// one the program passed, never the resolved host path.
+fn file_error(e: Error, a: &[Value]) -> Error {
+    use std::io::ErrorKind::*;
+    let (Some(io), Some(Value::Lit(Literal::String(path)))) =
+        (e.downcast_ref::<std::io::Error>(), a.first())
+    else {
+        return e;
+    };
+    let what = match io.kind() {
+        NotFound => "file not found",
+        PermissionDenied => "permission denied",
+        AlreadyExists => "file already exists",
+        IsADirectory => "is a directory",
+        NotADirectory => "not a directory",
+        DirectoryNotEmpty => "directory not empty",
+        _ => return format!("{path}: {io}").into(),
+    };
+    format!("{what}: {path}").into()
+}
+
 /// The Task.sleep error for a duration above the policy's `timeout_ms`.
 pub(crate) fn sleep_limit(limit_ms: u64) -> String {
     if limit_ms % 1000 == 0 {
@@ -651,7 +673,10 @@ impl Policy {
             | "Fs.rename" | "Fs.append_text" | "Fs.lines" | "Fs.next" | "Fs.close" | "Fs.csv"
             | "Fs.next_record" | "Fs.close_records" | "Fs.replace_text" | "Fs.replace_bytes"
             | "Fs.open_reader" | "Fs.create_writer" | "Fs.append_writer" => {
-                return self.files.call(name, a, self.file_limit.0);
+                return self
+                    .files
+                    .call(name, a, self.file_limit.0)
+                    .map_err(|e| file_error(e, a));
             }
             // TCP streams read and write on the async runtime below.
             _ if name.starts_with("Io.") && !tcp_stream_io(name, a) => {

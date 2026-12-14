@@ -489,7 +489,17 @@ fn from_json_value<M: CodecVm>(
     match shape {
         Shape::Text => match value {
             J::String(s) => Ok(string(s)),
-            _ => Err(CodecErr::Data("expected '\"'".into())),
+            // YAML resolves plain `no`, `on`, `1.0` and `~` before the shape is
+            // known, so name what was found and how to keep it as text.
+            J::Bool(_) | J::Number(_) | J::Null => Err(CodecErr::Data(format!(
+                "expected a string, found {}; quote the value to keep it as text",
+                match value {
+                    J::Bool(b) => format!("the boolean {b}"),
+                    J::Number(n) => format!("the number {n}"),
+                    _ => "null".into(),
+                }
+            ))),
+            _ => Err(CodecErr::Data("expected a string".into())),
         },
         Shape::Char => match value {
             J::String(s) => {

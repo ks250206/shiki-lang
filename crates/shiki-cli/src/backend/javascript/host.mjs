@@ -211,7 +211,12 @@ async function hostTask(op, span, ctx, ...args) {
       await new Promise(resolve => setTimeout(resolve, Number(args[0])));
     } else value = await fileOp(ctx.host, op, args[0], args[1], span);
   } catch (e) {
-    // Do not leak host paths or file descriptor names in guest-visible errors.
+    // Do not leak host paths or file descriptor names in guest-visible errors;
+    // name the path the program passed, as the interpreter does.
+    const known = { ENOENT: "file not found", EACCES: "permission denied", EPERM: "permission denied",
+      EEXIST: "file already exists", EISDIR: "is a directory", ENOTDIR: "not a directory", ENOTEMPTY: "directory not empty" };
+    if (e.code && op.startsWith("Fs.") && typeof args[0] === "string")
+      return variant("Err", [(known[e.code] ?? String(e.code)) + ": " + args[0]], span);
     return variant("Err", [e.code ? String(e.code) : e.message], span);
   }
   return variant("Ok", [value], span);

@@ -62,7 +62,7 @@ async fn copy_lines(src: String, dst: String) -> Result[Unit, String] effects { 
 }
 ```
 
-各操作は `Task[Result[T, String]]` を返します。`await` には `Async` と表の効果を宣言します。`?` は失敗を呼び出し元に返します。`main`（`fn` と `async fn` のどちらでも）が `Result[Unit, String]` の `Err` を返すと `SHK-R011` になり、終了コードは 1 です。
+各操作は `Task[Result[T, String]]` を返します。OS のエラーは `Err("file not found: input/rows.txt")` のように、原因とプログラムが渡したパスで表します（`permission denied`、`file already exists`、`is a directory`、`not a directory`、`directory not empty`。それ以外は `パス: OS のメッセージ`）。`await` には `Async` と表の効果を宣言します。`?` は失敗を呼び出し元に返します。`main`（`fn` と `async fn` のどちらでも）が `Result[Unit, String]` の `Err` を返すと `SHK-R011` になり、終了コードは 1 です。
 
 | 操作 | 成功時の値 | 効果と条件 |
 | --- | --- | --- |

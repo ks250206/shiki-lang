@@ -1284,6 +1284,36 @@ try {
 }
 
 #[test]
+fn unsupported_std_features_point_at_the_programs_call() {
+    // Issue #192: the diagnostic names the user's call, not a std file the
+    // user cannot open.
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        "import std.serde as serde\n\nfn main() effects { Console } {\n  println(serde.parse_json(\"[1]\").is_ok())\n}\n",
+    )
+    .unwrap();
+    let out = cli(
+        dir,
+        &["build", "main.shiki", "--target", "js", "--format=json"],
+    );
+    let diag: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(diag["code"], "SHK-B001", "{diag}");
+    assert!(
+        diag["span"]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("main.shiki"),
+        "{diag}"
+    );
+    assert_eq!(
+        diag["message"],
+        "unsupported on the js target: Json.decode (used by std.serde.parse_json)"
+    );
+}
+
+#[test]
 fn imported_helpers_only_require_the_host_operations_they_use() {
     let temp = tempdir().unwrap();
     let dir = temp.path();

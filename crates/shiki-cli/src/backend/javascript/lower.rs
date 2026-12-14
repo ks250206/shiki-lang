@@ -109,6 +109,8 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
             .map(|f| f.name.span.file == 0)
             .collect(),
         pending: Vec::new(),
+        origin: vec![None; program.functions.len()],
+        current: None,
         used_methods: hooks
             .iter()
             .filter(|(_, id)| !deferred.contains(id))
@@ -248,7 +250,10 @@ fn settle(
             }
         }
         while let Some(i) = lower.pending.pop() {
-            lower.function(&program.functions[i], &format!("f{i}"))?;
+            lower.current = Some(i);
+            let result = lower.function(&program.functions[i], &format!("f{i}"));
+            lower.current = None;
+            result.map_err(|d| lower.attribute(program, i, d))?;
             progressed = true;
         }
         if !progressed {
@@ -263,6 +268,11 @@ struct Lower<'a> {
     functions: HashMap<&'a str, usize>,
     needed: Vec<bool>,
     pending: Vec<usize>,
+    /// The function and span that first referenced each function, so an
+    /// unsupported feature inside the standard library is reported at the
+    /// program's own call (issue #192).
+    origin: Vec<Option<(Option<usize>, Span)>>,
+    current: Option<usize>,
     /// Method IDs referenced by emitted code (see the lowering loop).
     used_methods: HashSet<String>,
     /// Whether emitted code dispatches a static hook by witness (ADR 0104).
@@ -448,13 +458,38 @@ fn literal(value: &Literal, span: Span) -> Fallible<String> {
 }
 
 impl Lower<'_> {
-    fn reference(&mut self, name: &str) -> Option<String> {
+    fn reference(&mut self, name: &str, span: Span) -> Option<String> {
         let &i = self.functions.get(name)?;
         if !self.needed[i] {
             self.needed[i] = true;
             self.pending.push(i);
+            self.origin[i] = Some((self.current, span));
         }
         Some(format!("f{i}"))
+    }
+
+    /// Move SHK-B001 from a standard-library body to the program's call
+    /// that reached it: `serde.parse_json` rather than `std/serde.shiki:98`.
+    fn attribute(&self, program: &Program, i: usize, d: Diagnostic) -> Diagnostic {
+        let in_std = |k: usize| program.functions[k].name.text.starts_with("std::");
+        if d.code != "SHK-B001" || !in_std(i) {
+            return d;
+        }
+        let mut k = i;
+        while let Some((caller, span)) = self.origin[k] {
+            match caller {
+                Some(c) if in_std(c) => k = c,
+                _ => {
+                    let entry = program.functions[k].name.text.replace("::", ".");
+                    return Diagnostic::new(
+                        d.code,
+                        span,
+                        format!("{} (used by {entry})", d.message),
+                    );
+                }
+            }
+        }
+        d
     }
 
     fn fresh(&mut self) -> String {
@@ -922,7 +957,7 @@ impl Lower<'_> {
         if let Some(id) = self.locals.get(&n.text) {
             return Ok(self.temp(n.span, id.clone()));
         }
-        if let Some(id) = self.reference(&n.text) {
+        if let Some(id) = self.reference(&n.text, n.span) {
             return Ok(id);
         }
         match n.text.as_str() {
@@ -1447,7 +1482,7 @@ impl Lower<'_> {
                     .locals
                     .get(name)
                     .cloned()
-                    .or_else(|| self.reference(name))
+                    .or_else(|| self.reference(name, n.span))
                 {
                     if self.owned.contains(&id) {
                         format!("share({id})")
@@ -1501,7 +1536,7 @@ impl Lower<'_> {
                 let tag = name.rsplit('.').next().unwrap();
                 if let Some(id) = local {
                     format!("invoke($ctx, {id}, {pos}, {a})")
-                } else if let Some(id) = self.reference(name) {
+                } else if let Some(id) = self.reference(name, n.span) {
                     format!("{id}($ctx, {a})")
                 } else if let Some(id) = self.statics.get(name).cloned() {
                     self.used_methods.insert(id.clone());

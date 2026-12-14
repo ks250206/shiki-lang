@@ -1282,7 +1282,7 @@ function method(ctx, v, op, args, bits, span) {
       case "unwrap_or_else": return success ? v.fields[0] : invoke(ctx, a, span, ...v.fields);
       case "ok": case "err": return (op === "ok") === success ? some(v.fields[0]) : none();
       case "unwrap": case "expect":
-        if (!success) fail(span, "SHK-R003", op === "expect" ? a : "called unwrap on " + v.tag);
+        if (!success) fail(span, "SHK-R003", op === "expect" ? a : "called unwrap on " + preview(v));
         return v.fields[0];
     }
   }

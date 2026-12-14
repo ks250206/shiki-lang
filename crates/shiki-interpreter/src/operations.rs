@@ -1374,7 +1374,7 @@ pub(crate) trait Operations: Sized {
                         let message = if op == "expect" {
                             text_arg(&args).to_owned()
                         } else {
-                            format!("called unwrap on {tag}")
+                            crate::value::unwrap_failed(&base)
                         };
                         return Err(Diagnostic::new("SHK-R003", span, message).into());
                     }

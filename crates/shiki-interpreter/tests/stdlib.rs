@@ -644,3 +644,20 @@ fn publication_only_adds_portable_dependencies_when_referenced() {
     assert_eq!(checked.runtime_features(), ["plot"]);
     assert!(checked.lower().unwrap().contains("standard::plot::call"));
 }
+
+#[test]
+fn time_range_errors_do_not_leak_library_parameters() {
+    // Issue #192: the library's "parameter 'Unix timestamp milliseconds'".
+    verify(
+        r#"
+import std.time as time
+fn main() {
+  let d = time.date("2024-01-01").unwrap()
+  let msg = "timestamp outside the supported range: years -9999 to 9999 (milliseconds -377705023201000..=253402207200999)"
+  assert d.add_days(1000000000) == Err(msg)
+  assert time.from_millis(-377705023201001) == Err(msg)
+  assert d.add_days(1).unwrap().iso == "2024-01-02"
+}
+"#,
+    );
+}
