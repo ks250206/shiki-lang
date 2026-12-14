@@ -559,7 +559,7 @@ function parseDescriptor(desc) {
 function callStatic(ctx, span, head, params, member, args) {
   const witnesses = params.filter(p => !/^[-0-9]/u.test(p));
   const fn = HOOKS.get("static:" + head + "." + member);
-  if (!fn) fail(span, "SHK-R003", head + "." + member.slice(1) + " is not supported on the JavaScript target");
+  if (!fn) fail(span, "SHK-R003", head + "." + member.replace(/^@/u, "") + " is not supported on the JavaScript target");
   return fn(ctx, ...args, ...witnesses);
 }
 // T.default(), T.parse(s) and the built-in From/TryFrom conversions.
@@ -602,6 +602,8 @@ function staticCall(ctx, span, desc, member, ...args) {
       return wrap(n, bits) === n ? ok(n) : err(n + " is out of range for " + head);
     }
   }
+  // An associated function of a source trait (#215).
+  if (!member.startsWith("@")) return callStatic(ctx, span, head, params, member, args);
   fail(span, "SHK-R003", "missing static method " + member);
 }
 // Cell[T] (ADR 0148): a shared mutable cell. Stored values are shared, so an

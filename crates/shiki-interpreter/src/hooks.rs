@@ -461,7 +461,8 @@ pub(crate) fn static_call<M: Operations>(
                 None => err(format!("{shown} is out of range for {head}"), span)?,
             }
         }
-        _ => unreachable!("checked static call"),
+        // An associated function of a source trait (#215).
+        _ => user(vm, head, &params, &member, rest, span)?,
     })
 }
 

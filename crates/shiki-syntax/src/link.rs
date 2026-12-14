@@ -917,6 +917,10 @@ impl Scope<'_> {
         for (_, n) in &mut f.bounds {
             self.resolve_trait(n)?;
         }
+        for e in &mut f.equations {
+            self.resolve_trait(&mut e.interface)?;
+            self.ty(&mut e.ty)?;
+        }
         for (n, t) in &mut f.params {
             self.ty(t)?;
             self.bind(n)?;
@@ -1113,6 +1117,28 @@ impl Scope<'_> {
                     d.message = d.message.replace('@', ".");
                     d
                 });
+            }
+            // `geo.V.zero()` names a type of another module: the checker
+            // calls the associated function of a trait it implements (#215).
+            Method(v, member, args)
+                if let Var(owner) = &v.kind
+                    && member.text.starts_with(|c: char| c.is_lowercase())
+                    && !self.locals.contains(&owner.text)
+                    && owner
+                        .text
+                        .rsplit("::")
+                        .next()
+                        .unwrap()
+                        .starts_with(char::is_uppercase)
+                    && self.resolve(&mut owner.clone(), "value").is_err()
+                    && self.resolve(&mut owner.clone(), "type").is_ok() =>
+            {
+                if let Var(owner) = &mut v.kind {
+                    self.resolve(owner, "type")?;
+                }
+                for a in args {
+                    self.expr(a)?;
+                }
             }
             Apply(v, args) | Method(v, _, args) => {
                 self.expr(v)?;

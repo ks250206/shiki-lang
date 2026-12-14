@@ -119,6 +119,8 @@ pub(super) struct Projection {
     pub item: String,
     pub output: Ty,
     pub span: Span,
+    /// Required by an equality in a bound (ADR 0149) rather than inferred.
+    pub required: bool,
 }
 
 impl Inference {
@@ -131,6 +133,7 @@ impl Inference {
             item: item.into(),
             output: output.clone(),
             span,
+            required: false,
         });
         output
     }
@@ -148,9 +151,14 @@ impl Inference {
                         self.projections.push(p);
                         continue;
                     }
-                    Ty::Param(param) => Ty::Projection(param.clone(), p.interface, p.item),
+                    Ty::Param(param) => {
+                        self.equation(param, &p.interface, &p.item)
+                            .unwrap_or_else(|| {
+                                Ty::Projection(param.clone(), p.interface.clone(), p.item.clone())
+                            })
+                    }
                     Ty::Named(record, args) => {
-                        let key = (record.clone(), p.interface);
+                        let key = (record.clone(), p.interface.clone());
                         let Some(binding) =
                             g.associated.get(&key).and_then(|items| items.get(&p.item))
                         else {
@@ -187,7 +195,23 @@ impl Inference {
                         ));
                     }
                 };
-                self.unify(&p.output, &item, p.span)?;
+                if p.required {
+                    let expected = self.resolve(&p.output);
+                    let found = self.resolve(&item);
+                    if self.unify(&p.output, &item, p.span).is_err() {
+                        let interface = display_name(&p.interface);
+                        return Err(Diagnostic::new(
+                            "SHK-T007",
+                            p.span,
+                            format!(
+                                "{interface}.{0} of {owner} is {found}, but a bound requires {interface}[{0} = {expected}]",
+                                p.item
+                            ),
+                        ));
+                    }
+                } else {
+                    self.unify(&p.output, &item, p.span)?;
+                }
             }
             if self.projections.is_empty() || self.projections.len() == before {
                 return Ok(());

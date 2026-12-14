@@ -512,7 +512,7 @@ fn infer_program<'a>(
                 moved: HashSet::new(),
                 repeat_base: 0,
                 locals: Vec::with_capacity(16),
-                inf: Inference::default(),
+                inf: Inference::with_equations(sig.equations.clone()),
                 types: Vec::with_capacity(32),
                 dyn_markers: vec![],
                 dyn_coercions: vec![],
@@ -4284,6 +4284,9 @@ impl Checker<'_> {
             self.hint = Some(expected.clone());
         }
         let here = self.site.take();
+        if let Some(result) = self.trait_static(base, name, args, hint, here)? {
+            return Ok(result);
+        }
         let ty = self.expr(base)?;
         if let Some(op) = self.handler_operation(base, name) {
             return self.operation_handler(op, ty, args);
@@ -4423,7 +4426,8 @@ impl Checker<'_> {
                     .bounds
                     .iter()
                     .filter(|(p, _)| p.text == *param)
-                    .filter_map(|(_, t)| self.globals.traits[&t.text].methods.get(&name.text));
+                    .filter_map(|(_, t)| self.globals.traits[&t.text].methods.get(&name.text))
+                    .filter(|req| req.receiver);
                 let first = candidates.next();
                 if candidates.next().is_some() {
                     return Err(Diagnostic::new(
@@ -4434,15 +4438,27 @@ impl Checker<'_> {
                 }
                 first.map(|req| req.for_receiver(&ty, None))
             }
-            // Only the trait's own methods are visible through a trait
-            // object. Object safety leaves Self only as the receiver.
+            // The methods of the trait and of its source supertraits are
+            // visible through a trait object (#215). Object safety leaves
+            // Self only as the receiver.
             Ty::Dyn(interface, _) => {
-                let Some(req) = self.globals.traits[interface].methods.get(&name.text) else {
+                // The trait's own methods, then those of its supertraits.
+                let Some((owner, req)) =
+                    self.globals
+                        .trait_family(interface)
+                        .into_iter()
+                        .find_map(|t| {
+                            let req = self.globals.traits.get(&t)?.methods.get(&name.text)?;
+                            Some((t, req))
+                        })
+                else {
                     return Err(self.unknown_method(name, &ty));
                 };
                 // A private trait can leak through an inferred or aliased
                 // type; its methods stay callable only in its own module.
-                if !self.globals.trait_visible(interface, name.span) {
+                if !self.globals.trait_visible(interface, name.span)
+                    || !self.globals.trait_visible(&owner, name.span)
+                {
                     return Err(Diagnostic::new(
                         "SHK-N004",
                         name.span,
@@ -4492,10 +4508,22 @@ impl Checker<'_> {
                     return d;
                 }
                 let methods = self.globals.methods.get(record).into_iter().flatten();
-                let hint = shiki_syntax::suggest::did_you_mean(
+                let mut hint = shiki_syntax::suggest::did_you_mean(
                     &name.text,
                     methods.map(|(m, _)| m.as_str()),
                 );
+                // `n.zero()` where `zero` is an associated function (#215).
+                if [".", "@"].iter().any(|sep| {
+                    self.globals
+                        .functions
+                        .contains_key(&format!("{record}{sep}{}", name.text))
+                }) {
+                    hint = format!(
+                        "; '{0}' is an associated function without self: call it on the type, as in {1}.{0}()",
+                        name.text,
+                        display_name(record)
+                    );
+                }
                 Diagnostic {
                     message: format!("no method '{}' on {ty}{hint}", name.text),
                     ..d

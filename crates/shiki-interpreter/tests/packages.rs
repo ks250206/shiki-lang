@@ -376,3 +376,48 @@ fn local_shared_variants_leave_imported_enums_alone() {
         "(Red, Red, 1, 1, Red, Red)\n"
     );
 }
+
+#[test]
+fn imported_traits_with_associated_functions() {
+    let geo = r#"module geo
+pub trait Zero {
+  fn zero() -> Self
+  fn of(n: Int) -> Self
+}
+pub trait Group: Zero {
+  fn inv(self: Self) -> Self
+}
+pub struct V { pub x: Int }
+impl Zero for V {
+  fn zero() -> Self { V { x: 0 } }
+  fn of(n: Int) -> Self { V { x: n } }
+}
+impl Group for V {
+  fn inv(self: Self) -> Self { V { x: -self.x } }
+}
+pub fn zeros[T: Zero](n: Int) -> Array[T] { (0..<n).map(fn(i: Int) { T.of(i) }).collect() }
+"#;
+    let entry = r#"import geo
+struct W { s: String }
+impl geo.Zero for W {
+  fn zero() -> Self { W { s: "" } }
+  fn of(n: Int) -> Self { W { s: n.to_string() } }
+}
+fn make[T: geo.Zero]() -> (T, T) { (T.zero(), T.of(7)) }
+fn inv0[T: geo.Group]() -> T { T.zero().inv() }
+fn main() effects { Console } {
+  let a: (geo.V, geo.V) = make()
+  let b: (W, W) = make()
+  println((a, b))
+  let zs: Array[W] = geo.zeros(3)
+  println(zs)
+  println(geo.V.of(4))
+  let v: geo.V = inv0()
+  println(v)
+}
+"#;
+    assert_eq!(
+        run(entry, &[("geo", geo)]).unwrap(),
+        "((V { x: 0 }, V { x: 7 }), (W { s: \"\" }, W { s: \"7\" }))\n[W { s: \"0\" }, W { s: \"1\" }, W { s: \"2\" }]\nV { x: 4 }\nV { x: 0 }\n"
+    );
+}

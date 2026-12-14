@@ -1205,3 +1205,166 @@ fn enum_collections_name_variants_shared_by_two_enums_as_written() {
         )
     );
 }
+
+#[test]
+fn trait_associated_functions_explain_their_rules() {
+    let base = "trait Zero {\n  fn zero() -> Self\n}\nstruct N { v: Int }\n";
+    let ok = format!(
+        "{base}impl Zero for N {{\n  fn zero() -> Self {{ N {{ v: 0 }} }}\n}}\nfn make[T: Zero](_: Array[T]) -> T {{ T.zero() }}\nfn main() effects {{ Console }} {{\n  let none: Array[N] = []\n  println((make(none), N.zero()))\n}}"
+    );
+    let program = load(&ok, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "(N { v: 0 }, N { v: 0 })\n"
+    );
+    let imp = "impl Zero for N {\n  fn zero() -> Self { N { v: 0 } }\n}\n";
+    for (rest, code, needle) in [
+        (
+            "impl Zero for N {\n  fn zero(self: Self) -> Self { self }\n}\nfn main() {}",
+            "SHK-T007",
+            "remove self",
+        ),
+        (
+            "impl Zero for N {\n  fn zero() -> Int { 0 }\n}\nfn main() {}",
+            "SHK-T007",
+            "must return N as the trait declares, not Int",
+        ),
+        ("impl Zero for N {}\nfn main() {}", "SHK-T007", "zero"),
+        (
+            "impl Zero for N {\n  fn zero() -> Self { N { v: 0 } }\n  fn one() -> Self { N { v: 1 } }\n}\nfn main() {}",
+            "SHK-T007",
+            "not declared in trait",
+        ),
+        (
+            "fn make[T](_: Array[T]) -> T { T.zero() }\nfn main() {}",
+            "SHK-T007",
+            "add the bound T: Zero",
+        ),
+        (
+            &format!("{imp}fn main() {{\n  let z: dyn Zero = N.zero()\n}}"),
+            "SHK-T007",
+            "associated function without self",
+        ),
+        (
+            &format!("{imp}fn main() {{\n  let z = N.zeroo()\n}}"),
+            "SHK-N001",
+            "did you mean 'zero'?",
+        ),
+        (
+            &format!("{imp}fn main() {{\n  let z = N {{ v: 1 }}.zero()\n}}"),
+            "SHK-N001",
+            "as in N.zero()",
+        ),
+        (
+            &format!(
+                "{imp}async fn make[T: Zero](_: Array[T]) -> T effects {{ Async }} {{ T.zero() }}\nfn main() {{}}"
+            ),
+            "SHK-T007",
+            "an async function cannot have a bound",
+        ),
+    ] {
+        let src = format!("{base}{rest}");
+        let (found, text) = message(&src);
+        assert_eq!(found, code, "{rest}: {text}");
+        assert!(text.contains(needle), "{rest}: {text}");
+    }
+    let default = "trait Zero {\n  fn zero() -> Self { 0 }\n}\nfn main() {}";
+    let (code, text) = message(default);
+    assert_eq!(code, "SHK-T007");
+    assert!(text.contains("cannot have a default body"), "{text}");
+    let unsafe_super = format!(
+        "{base}trait Big: Zero {{\n  fn size(self: Self) -> Int\n}}\n{imp}impl Big for N {{\n  fn size(self: Self) -> Int {{ self.v }}\n}}\nfn main() {{\n  let b: dyn Big = N {{ v: 1 }}\n}}"
+    );
+    let (code, text) = message(&unsafe_super);
+    assert_eq!(code, "SHK-T007");
+    assert!(text.contains("its supertrait Zero"), "{text}");
+    // An implementation may perform fewer effects than the trait allows, but
+    // not more.
+    let effects = "trait Log {\n  fn log(self: Self) effects { Console }\n}\nstruct Q {}\nimpl Log for Q {\n  fn log(self: Self) effects { Console, Clock } {}\n}\nfn main() {}";
+    let (code, text) = message(effects);
+    assert_eq!(code, "SHK-T007", "{text}");
+    assert!(text.contains("performs effects { Clock }"), "{text}");
+}
+
+#[test]
+fn bound_equalities_name_the_item_and_the_rule() {
+    let total = "fn total[T: Add[T, Output = T]](xs: Array[T], start: T) -> T {\n  let mut acc = start\n  for x in xs {\n    acc += x\n  }\n  acc\n}\n";
+    let program = load(
+        &format!("{total}fn main() effects {{ Console }} {{\n  println((total([1, 2], 3), total([\"b\"], \"a\")))\n}}"),
+        |_, _| Err(std::io::ErrorKind::NotFound.into()),
+    )
+    .unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "(6, \"ab\")\n");
+    for (src, code, needle) in [
+        (
+            format!(
+                "struct M {{ v: Int }}\nimpl Add for M {{\n  type Output = Int\n  fn add(self: Self, o: M) -> Int {{ self.v + o.v }}\n}}\n{total}fn main() {{\n  let m = total([M {{ v: 1 }}], M {{ v: 2 }})\n}}"
+            ),
+            "SHK-T007",
+            "Add.Output of M is Int, but a bound requires Add[Output = M]",
+        ),
+        (
+            format!("{total}fn main() {{\n  let a: U8 = 1\n  let b = total([a], a)\n}}"),
+            "SHK-T007",
+            "fixed-width integers use arithmetic operators only outside generic functions",
+        ),
+        (
+            "fn f[T: Add[Int, Output = T]](a: T) -> T { a }\nfn main() {}".into(),
+            "SHK-P001",
+            "the right operand of Add in a bound must be T itself",
+        ),
+        (
+            "fn f[T: Add[Out = T]](a: T) -> T { a }\nfn main() {}".into(),
+            "SHK-T007",
+            "Add has no associated type Out",
+        ),
+        (
+            "struct S[T: Add[Output = T]] { a: T }\nfn main() {}".into(),
+            "SHK-P001",
+            "supported on functions only",
+        ),
+        (
+            "fn f[T: Add[Output = T, Output = T]](a: T) -> T { a }\nfn main() {}".into(),
+            "SHK-P001",
+            "duplicate equality for Add.Output",
+        ),
+        (
+            "fn f[T: Add](a: T, b: T) -> T { a + b }\nfn main() {}".into(),
+            "SHK-T001",
+            "expected T, found T.Output; to make T.Output a known type, write the bound as T: Add[Output = ...]",
+        ),
+    ] {
+        let (found, text) = message(&src);
+        assert_eq!(found, code, "{src}: {text}");
+        assert!(text.contains(needle), "{src}: {text}");
+    }
+}
+
+#[test]
+fn unsupported_trait_forms_say_what_to_write_instead() {
+    for (src, code, needle) in [
+        (
+            "trait Conv[T] {\n  fn conv(self: Self) -> T\n}\nfn main() {}",
+            "SHK-P001",
+            "declare the varying type as an associated type",
+        ),
+        (
+            "trait Conv {\n  fn conv[U](self: Self, u: U) -> U\n}\nfn main() {}",
+            "SHK-P001",
+            "a trait method cannot have its own type parameters yet",
+        ),
+        (
+            "trait A {\n  fn name(self: Self) -> String\n}\ntrait B {\n  fn name(self: Self) -> String\n}\nstruct X {}\nimpl A for X {\n  fn name(self: Self) -> String { \"a\" }\n}\nimpl B for X {\n  fn name(self: Self) -> String { \"b\" }\n}\nfn main() {}",
+            "SHK-T007",
+            "X cannot implement both A and B because each declares a method 'name'",
+        ),
+    ] {
+        let (found, text) = message(src);
+        assert_eq!(found, code, "{src}: {text}");
+        assert!(text.contains(needle), "{src}: {text}");
+    }
+}

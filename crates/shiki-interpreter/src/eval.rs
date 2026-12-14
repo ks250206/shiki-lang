@@ -1275,6 +1275,7 @@ impl Vm<'_> {
             Statement::Assign(name, path, op, value)
                 if op == "+="
                     && path.is_empty()
+                    && self.globals.assignment_op(name, op) == "+="
                     && matches!(lookup(env, name), Value::Lit(Literal::String(_)))
                     && !self.records_coverage()
                     && cannot_assign(value) =>
