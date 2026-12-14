@@ -36,6 +36,7 @@ $ shiki test tests
 
 - **出力の捕捉**: テストの実行中の出力は既定で捕捉し、成功したテストの出力は表示しない。失敗したテストの出力は、その診断の前に標準出力へ出す。`--no-capture` で従来どおり実行しながら表示する。`--junit` の `system-out` には成否によらず出力を記録する。
 - **成果物の出力先**: パッケージ（`shiki.toml` があり、ファイルを指定しない場合）で `-o` を付けずに `shiki build` を実行すると、成果物を `shiki.toml` と同じ階層の `target/` に、エントリーと同じ名前で書く（`target/main.wasm`、`target/lib.js` と `target/lib.js.map`）。`target/` がなければ作る。`-o` を付けたときと単体ファイルは従来どおり。
+- **`--watch`**: `shiki test` に加えて `shiki check` と、インタプリタで実行する `shiki run` も `--watch` で変更を監視して再実行する。`check` は成功すると `checked FILE` を標準エラーに出す。`run --target wasm` などのビルドを伴う実行と `--stdin` は対象外（使い方の誤り）。
 - **`.gitignore`**: `shiki new` と `shiki init` は `/target/` を書いた `.gitignore` を作る。すでにあれば変更しない。`git init` は行わない。
 - **TypeScript の型宣言**: `index.d.ts` の引数名は Shiki の引数名とする。TypeScript・JavaScript の予約語（と `host` 引数との衝突を避けるため `host`）や ASCII の識別子でない名前は従来どおり `arg0` のような位置の名前にする。関数の直前の `///` コメントは JSDoc（`/** ... */`）にする。パッケージでは `package.json` の `name` を `shiki.toml` のパッケージ名にする。
 

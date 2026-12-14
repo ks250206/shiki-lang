@@ -318,7 +318,9 @@ fn filter_timeout_and_usage_errors() {
     assert!(stderr(&out).ends_with("error[SHK-I001]: no test name contains 'nothing'\n"));
     for args in [
         &["run", "t.shiki", "--filter", "x"][..],
-        &["check", "t.shiki", "--watch"],
+        // check and run accept --watch too; build does not.
+        &["build", "t.shiki", "--watch"],
+        &["run", "t.shiki", "--watch", "--target", "wasm"],
         &["run", "t.shiki", "-u"],
         &["build", "t.shiki", "--junit", "r.xml"],
         &["test", "t.shiki", "--junit"],
@@ -421,6 +423,33 @@ fn watch_reruns_after_a_source_change() {
         watch.quiet(Duration::from_millis(1000)),
         Vec::<String>::new()
     );
+}
+
+/// check and an interpreted run also re-run after a change (ADR 0131).
+#[test]
+fn check_and_run_watch_for_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("w.shiki");
+    fs::write(
+        &file,
+        "fn main() effects { Console } { eprintln(\"one\") }\n",
+    )
+    .unwrap();
+    let mut run = Watch::start(dir.path(), &["run", "w.shiki", "--watch"]);
+    run.wait_for("one");
+    run.wait_for("watching 1 file(s) for changes");
+    fs::write(
+        &file,
+        "fn main() effects { Console } { eprintln(\"two\") }\n",
+    )
+    .unwrap();
+    run.wait_for("two");
+    drop(run);
+    let mut check = Watch::start(dir.path(), &["check", "w.shiki", "--watch"]);
+    check.wait_for("checked w.shiki");
+    fs::write(&file, "fn main() { let x: Int = \"no\" }\n").unwrap();
+    check.wait_for("error[SHK-T001]");
+    check.wait_for("watching 1 file(s) for changes");
 }
 
 #[test]

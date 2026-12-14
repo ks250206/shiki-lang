@@ -45,12 +45,13 @@ pub(crate) struct Options {
 }
 
 impl Options {
-    /// Whether any test-only option was given.
+    /// Whether any test-only option was given. `--watch` also works for
+    /// run and check, so it is not one.
     pub fn any(&self) -> bool {
         let common =
             self.filter.is_some() || self.update || self.junit.is_some() || self.no_capture;
         #[cfg(not(target_family = "wasm"))]
-        return common || self.failed || self.watch || self.lcov.is_some();
+        return common || self.failed || self.lcov.is_some();
         #[cfg(target_family = "wasm")]
         common
     }

@@ -274,8 +274,8 @@ impl Project {
     }
 }
 
-const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- ARG...]
-       shiki check [file.shiki|directory] [--all] [--format json]
+const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --watch] [-- ARG...]
+       shiki check [file.shiki|directory] [--all] [--watch] [--format json]
        shiki <run|test> [file.shiki|directory] [--format json]
        shiki test [file.shiki|directory] [--filter TEXT] [--failed] [-u|--update-snapshots]
                  [--timeout-ms N] [--watch] [--coverage-lcov FILE] [--junit FILE] [--no-capture]
@@ -763,6 +763,19 @@ fn command() -> ExitCode {
     if tests.any() && positional.first().is_none_or(|cmd| cmd != "test") {
         return usage();
     }
+    // --watch re-runs test, check and an interpreted run after each change.
+    #[cfg(not(target_family = "wasm"))]
+    if tests.watch
+        && (!matches!(
+            positional.first().map(String::as_str),
+            Some("test" | "check" | "run")
+        ) || !matches!(target.as_deref(), None | Some("interpreter"))
+            || input.stdin)
+    {
+        return usage_error(
+            "--watch is supported by shiki test, shiki check and shiki run on the interpreter",
+        );
+    }
     if verified {
         if positional
             .first()
@@ -982,15 +995,18 @@ fn command() -> ExitCode {
             };
             let mut sources = vec![(project.entry.display().to_string(), String::new())];
             let options = (
-                5000,
-                None,
-                RunInput::default(),
-                false,
+                timeout.unwrap_or(5000),
+                policy_file.as_deref(),
+                RunInput {
+                    args: input.args.clone(),
+                    ..RunInput::default()
+                },
+                all,
                 Default::default(),
                 false,
             );
             // Each run reports its own result; watching continues either way.
-            if let Err(d) = execute(
+            match execute(
                 cmd,
                 &project,
                 &mut sources,
@@ -999,8 +1015,15 @@ fn command() -> ExitCode {
                 options,
                 &tests,
             ) {
-                let (path, source) = &sources[d.span.file];
-                let _ = report(path, source, d, json);
+                Err(d) => {
+                    let (path, source) = &sources[d.span.file];
+                    let _ = report(path, source, d, json);
+                }
+                // A successful check prints nothing else to show it ran.
+                Ok(code) if *cmd == "check" && !json && code == ExitCode::SUCCESS => {
+                    eprintln!("checked {}", project.entry.display());
+                }
+                Ok(_) => {}
             }
             project.watched(&sources, !single && project.source.is_none())
         });
