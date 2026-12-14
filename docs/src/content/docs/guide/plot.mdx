@@ -77,7 +77,7 @@ echo '{"files":{"root":"figures","allow":["create"]}}' > plot-policy.json
 
 対数軸には正の有限値が必要です。棒とヒストグラムはゼロを基準にするため、縦軸は線形にします。SVG、Playground、Notebook の表示は同じ軸設定を使います。
 
-Playground とブラウザ版 Notebook の出力上限は 64 KiB です。系列数や桁数によっては、点数の上限に達する前にこの制限にかかります。大きな図は CLI から SVG に保存できます。
+Playground のプログラム出力は 64 KiB、ブラウザ版 Notebook のセルの応答は合計 2 MiB までです。系列数や桁数によっては、点数の上限に達する前にこの制限にかかります。大きな図は CLI から SVG に保存できます。
 
 ## 論文用の図を作る
 

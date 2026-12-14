@@ -362,7 +362,44 @@ test('Notebook reuses pure cells, propagates edits and scopes approval to one up
   assert.match((await update({[main]:'fn x() -> Int { x() }'})).stderr, /cyclic/)
   assert.equal((await run()).answer.status, 'cached')
   assert.equal((await (await createNotebook(module))(book)).cells[0].status, 'computed')
-  await assert.rejects(update({[main]:'あ'.repeat(22000)}), /64 KiB/)
+  await assert.rejects(update({[main]:'あ'.repeat(175000)}), /512 KiB/)
+})
+
+test('Notebook accepts fallible mains and caches structured dependencies', async () => {
+  const {createNotebook} = await import('../src/runner.mjs')
+  const update = await createNotebook(module)
+  const files = {[main]: source('ndarray')}
+  const pending = await update(files)
+  assert.equal(pending.code, 0, pending.stderr)
+  assert.equal(pending.cells[0].status, 'approval_required')
+  assert.equal(pending.cells[0].stdout, '')
+  const approved = await update(files, ['main'])
+  assert.equal(approved.cells[0].stdout, '[-1, 3]\n[3, 2]\n[13, 26, 12, 25, 11, 24]\n')
+  assert.equal((await update(files)).cells[0].status, 'approval_required')
+
+  const code = `fn values() -> Result[Array[Option[Int]], String] { Ok([Some(42), None]) }
+fn first() -> Result[(Int, Int), String] { Ok((values()?[0].unwrap(), 7)) }`
+  const first = async text => (await update({[main]: text})).cells.find(c => c.name === 'first')
+  assert.equal((await first(code)).value, 'Ok((42, 7))')
+  assert.equal((await first(code)).status, 'cached')
+  assert.equal((await first(code.replace('Ok([Some(42), None])', 'Err("bad")'))).value, 'Err("bad")')
+})
+
+test('long notebooks support check, format and more than 1024 cells', async () => {
+  const {createNotebook} = await import('../src/runner.mjs')
+  const update = await createNotebook(module)
+  const text = '// 日本語のコメント\n'.repeat(3000) +
+    Array.from({length: 1100}, (_, i) => `fn c${i}() -> Int { ${i} }`).join('\n')
+  const files = {[main]: text}
+  assert.ok(new TextEncoder().encode(text).length > 65536)
+  const run = await update(files)
+  assert.equal(run.code, 0, run.stderr)
+  assert.equal(run.cells.length, 1100)
+  for (const mode of ['check', 'fmt']) {
+    const result = await execute(module, files, mode, main, true)
+    assert.equal(result.code, 0, result.stderr)
+  }
+  await assert.rejects(execute(module, files, 'check'), /64 KiB/)
 })
 
 test('Notebook tracks module edits and supports interactive figures', async () => {

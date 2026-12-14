@@ -231,10 +231,11 @@ async function start(mode, approve = []) {
     task.worker.onerror = () => {
       if (active === task) display({code:1, fatal: true, stderr:'実行環境の起動に失敗しました。'}, mode)
     }
+    const seconds = notebookMode ? 10 : 3
     task.timer = setTimeout(() => {
-      if (active === task) display({code:1, fatal: true, stderr:'実行時間が 3 秒を超えたため停止しました。'}, mode)
-    }, 3000)
-    task.worker.postMessage({module, files, mode, target: path, approve})
+      if (active === task) display({code:1, fatal: true, stderr:`実行時間が ${seconds} 秒を超えたため停止しました。`}, mode)
+    }, seconds * 1000)
+    task.worker.postMessage({module, files, mode, target: path, approve, notebookMode})
   } catch {
     if (active === task) display({code:1, fatal: true, stderr:'WebAssembly を読み込めませんでした。再試行してください。'}, mode)
   }

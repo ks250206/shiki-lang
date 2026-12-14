@@ -12,7 +12,7 @@ Issue #166 asks for a Jupyter- and marimo-like local workflow without changing t
 
 The canonical notebook is an ordinary `.shiki` source file. Nothing is stored beside it.
 
-- **Function cell**: each top-level `fn name() -> T` of the entry file, where `T` is a scalar, quantity, tensor or `Unit` as before. The cell is the function together with the comment lines directly above it.
+- **Function cell**: each top-level `fn name() -> T` of the entry file, where `T` is a scalar, quantity, tensor, `Unit`, or any tuple, `Array`, `Option` or `Result` of these types. The cell is the function together with the comment lines directly above it.
 - **Documentation**: `///` lines directly above a cell are Markdown rendered with the cell.
 - **Markdown cell**: a run of `//!` lines that starts a line at the top level.
 - **Shared declarations**: imports, type aliases, macros and effects form their own segments.
@@ -27,7 +27,7 @@ Dependencies remain resolved symbol references between cells; cycles are rejecte
 
 Pure cells (no effect, or `Async` only) are cached in the LRU. Effectful cells never enter it: the notebook keeps at most one **last run** per effectful cell, whose key also includes a fingerprint of the Policy (in `notebook serve`, the SHA-256 of the `--policy` file). In `notebook serve`, an approved effectful cell's value and output are reused only while that key is unchanged. **Run all** (`POST /api/run {"force": true}`) runs effectful cells again and its result replaces the last run, so a later edit elsewhere reuses the newest value and never an older one. The last run is dropped when the cell fails, is blocked, loses its approval or disappears, and a changed cell, input, widget value or Policy changes the key. The read-only app view may not force a run. `shiki notebook FILE` keeps the previous one-shot semantics.
 
-The cell limit rises from 128 to 1024 (`MAX_CELLS`). Every evaluated cell still has a wall-clock deadline (2 s by default, `--timeout-ms` up to 600 000 in `serve` and exports) and a 64 KiB output cap, and the server caps the source at 4 MiB and request bodies at 8 MiB.
+The cell limit is 4096 (`MAX_CELLS`). The Playground allows 512 KiB of UTF-8 source across files and 2 MiB of serialized notebook output per update, with a 10-second worker timeout. On the local server, each evaluated cell has a wall-clock deadline (2 s by default, `--timeout-ms` up to 600 000 in `serve` and exports) and a 64 KiB output cap, and the server caps the source at 4 MiB and request bodies at 8 MiB.
 
 ### Widget protocol (`std.ui`)
 
