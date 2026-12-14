@@ -2,6 +2,7 @@
 // (issue #199), and std.xml character references (issue #201).
 import std.text
 import std.xml
+import std.markdown as md
 
 fn main() -> Result[Unit, String] effects { Console } {
   println(text.to_snake_case("温度センサー Value"))
@@ -29,5 +30,7 @@ fn main() -> Result[Unit, String] effects { Console } {
   println(xml.parse("<r>&unknown;</r>"))
   println(xml.parse("<r>a & b</r>"))
   println(xml.parse("<r>&#0;</r>"))
+  println(md.to_plain_text("# **Title** _x_\n\n**b** _i_ `code` [link](http://x) ![img](a.png) *e* __u__ snake_case_word"))
+  println(md.to_html("snake_case_word _em_ __strong__ a_b_c"))
   Ok(())
 }

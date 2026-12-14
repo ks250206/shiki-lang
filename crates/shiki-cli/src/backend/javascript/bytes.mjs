@@ -76,11 +76,12 @@ function floatBytes(op, value, span) {
   try {
     if (op.includes("_to_")) {
       if (typeof value !== "number") return err("expected F64");
-      if (!Number.isFinite(value)) return err("non-finite float");
       const view = new DataView(new ArrayBuffer(size));
-      if (wide) view.setFloat64(0, value, little);
+      // NaN is written as the canonical quiet NaN, as on the other targets.
+      if (Number.isNaN(value)) view.setUint32(little ? size - 4 : 0, wide ? 0x7ff80000 : 0x7fc00000, little);
+      else if (wide) view.setFloat64(0, value, little);
       else {
-        if (!Number.isFinite(Math.fround(value))) return err("float overflows F32");
+        if (Number.isFinite(value) && !Number.isFinite(Math.fround(value))) return err("float overflows F32");
         view.setFloat32(0, value, little);
       }
       return ok(byteArray(new Uint8Array(view.buffer), span));
@@ -89,7 +90,6 @@ function floatBytes(op, value, span) {
     if (bytes.length !== size) return err(wide ? "expected 8 bytes for F64" : "expected 4 bytes for F32");
     const view = new DataView(bytes.buffer, bytes.byteOffset, size);
     const x = wide ? view.getFloat64(0, little) : view.getFloat32(0, little);
-    if (!Number.isFinite(x)) return err(wide ? "non-finite F64" : "non-finite F32");
     return ok(x);
   } catch (e) { return err(e.message); }
 }

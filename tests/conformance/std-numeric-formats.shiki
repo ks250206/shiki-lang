@@ -1,0 +1,28 @@
+// gamma, binomial, Poisson with lambda 0, non-finite float bytes, CSV
+// trailing blank lines and Markdown plain text (issue #205).
+import std.math
+import std.random
+import std.bytes
+import std.data
+import std.markdown as md
+struct Row { a: Int, b: String }
+fn main() -> Result[Unit, String] effects { Console } {
+  println((math.gamma(5.0), math.gamma(0.5), math.gamma(-1.5), math.gamma(-0.5), math.gamma(171.0).is_ok(), math.gamma(172.0), math.gamma(0.0), math.gamma(-3.0)))
+  println((math.gamma(1.5), math.gamma(10.3), math.gamma(-200.5), math.lgamma(-1.5), math.lgamma(100.0)))
+  println((math.binomial(5, 7), math.binomial(5, 2), math.binomial(-1, 0)))
+  println(random.poisson(3, 4, 0.0))
+  println(bytes.f32_from_le([0, 0, 192, 127]))
+  println(bytes.f32_from_le([0, 0, 128, 255]))
+  println(bytes.f64_to_le(0.0 / 0.0))
+  println(bytes.f32_to_le(1.0 / 0.0))
+  println(bytes.f32_to_le(1e300))
+  let rows: Result[Array[Row], String] = Csv.decode("a,b\n1,x\n2,y\n\n")
+  println(rows)
+  let rows2: Result[Array[Row], String] = Csv.decode("a,b\r\n1,x\r\n\r\n\r\n")
+  println(rows2)
+  let rows3: Result[Array[Row], String] = Csv.decode("a,b\n1,x\n\n2,y\n")
+  println(rows3)
+  println(data.read_csv("a\n1\n\n")?.row_count())
+  println(md.to_plain_text("**b** _i_ `code` [link](http://x) ![img](a.png) ~~s~~ *e* __u__"))
+  Ok(())
+}

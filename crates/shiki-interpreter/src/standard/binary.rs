@@ -64,12 +64,19 @@ fn run(name: &str, a: &[V]) -> Data<V> {
             Ok(s)
         }
     };
+    // IEEE 754 values, including NaN and the infinities, round-trip through
+    // the float encodings; NaN is written as the canonical quiet NaN so every
+    // target produces the same bytes (ADR 0134).
     let float_arg = |v: &V| -> Data<f64> {
         let x = v.float().ok_or_else(|| "expected F64".to_string())?;
-        if !x.is_finite() {
-            return Err("non-finite float".into());
+        Ok(if x.is_nan() { f64::NAN } else { x })
+    };
+    let narrow = |x: f64| -> Data<f32> {
+        let y = x as f32;
+        if x.is_finite() && !y.is_finite() {
+            return Err("float overflows F32".into());
         }
-        Ok(x)
+        Ok(if y.is_nan() { f32::NAN } else { y })
     };
     let s = match name {
         "Bytes.utf8" => return array_slice(input(BYTE_LIMIT)?.as_bytes()),
@@ -130,53 +137,29 @@ fn run(name: &str, a: &[V]) -> Data<V> {
                     .map_err(|_| "invalid base64url")?,
             );
         }
-        "Bytes.f32_to_be" => {
-            let x = float_arg(&a[0])? as f32;
-            if !x.is_finite() {
-                return Err("float overflows F32".into());
-            }
-            return array_slice(&x.to_be_bytes());
-        }
-        "Bytes.f32_to_le" => {
-            let x = float_arg(&a[0])? as f32;
-            if !x.is_finite() {
-                return Err("float overflows F32".into());
-            }
-            return array_slice(&x.to_le_bytes());
-        }
+        "Bytes.f32_to_be" => return array_slice(&narrow(float_arg(&a[0])?)?.to_be_bytes()),
+        "Bytes.f32_to_le" => return array_slice(&narrow(float_arg(&a[0])?)?.to_le_bytes()),
         "Bytes.f32_from_be" => {
             let raw = fixed_bytes::<4>(&a[0], "expected 4 bytes for F32")?;
             let x = f32::from_be_bytes(raw) as f64;
-            if !x.is_finite() {
-                return Err("non-finite F32".into());
-            }
-            return Ok(V::Lit(Literal::Float(x)));
+            return Ok(V::Lit(Literal::Float(if x.is_nan() { f64::NAN } else { x })));
         }
         "Bytes.f32_from_le" => {
             let raw = fixed_bytes::<4>(&a[0], "expected 4 bytes for F32")?;
             let x = f32::from_le_bytes(raw) as f64;
-            if !x.is_finite() {
-                return Err("non-finite F32".into());
-            }
-            return Ok(V::Lit(Literal::Float(x)));
+            return Ok(V::Lit(Literal::Float(if x.is_nan() { f64::NAN } else { x })));
         }
         "Bytes.f64_to_be" => return array_slice(&float_arg(&a[0])?.to_be_bytes()),
         "Bytes.f64_to_le" => return array_slice(&float_arg(&a[0])?.to_le_bytes()),
         "Bytes.f64_from_be" => {
             let raw = fixed_bytes::<8>(&a[0], "expected 8 bytes for F64")?;
             let x = f64::from_be_bytes(raw);
-            if !x.is_finite() {
-                return Err("non-finite F64".into());
-            }
-            return Ok(V::Lit(Literal::Float(x)));
+            return Ok(V::Lit(Literal::Float(if x.is_nan() { f64::NAN } else { x })));
         }
         "Bytes.f64_from_le" => {
             let raw = fixed_bytes::<8>(&a[0], "expected 8 bytes for F64")?;
             let x = f64::from_le_bytes(raw);
-            if !x.is_finite() {
-                return Err("non-finite F64".into());
-            }
-            return Ok(V::Lit(Literal::Float(x)));
+            return Ok(V::Lit(Literal::Float(if x.is_nan() { f64::NAN } else { x })));
         }
         "Hash.sha256" => hex::encode(Sha256::digest(bytes(&a[0])?)),
         "Hash.sha512" => hex::encode(Sha512::digest(bytes(&a[0])?)),

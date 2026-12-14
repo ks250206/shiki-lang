@@ -295,8 +295,9 @@ fn rate(v: &V) -> Data<f64> {
 
 fn lambda(v: &V) -> Data<f64> {
     match v {
-        V::Lit(L::Float(x)) if *x > 0.0 && *x <= POISSON_LIMIT => Ok(*x),
-        _ => Err("expected a lambda in (0, 2^52]".into()),
+        // λ = 0 is the point mass at 0: every sample is 0.
+        V::Lit(L::Float(x)) if *x >= 0.0 && *x <= POISSON_LIMIT => Ok(*x),
+        _ => Err("expected a lambda in [0, 2^52]".into()),
     }
 }
 

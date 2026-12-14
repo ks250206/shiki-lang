@@ -2282,6 +2282,16 @@ impl Shape {
 // CSV preserves the distinction between an absent optional cell (unquoted
 // empty) and a present empty string (quoted empty).
 impl<'a> Reader<'a> {
+    /// Whether another CSV record follows. Blank lines at the end of the
+    /// input (a trailing empty line or several) are not records (ADR 0134).
+    fn more_records(&mut self) -> bool {
+        if self.rest.starts_with(['\r', '\n']) && self.rest.bytes().all(|b| b == b'\r' || b == b'\n')
+        {
+            self.rest = "";
+        }
+        !self.rest.is_empty()
+    }
+
     fn row_into(
         &mut self,
         delimiter: char,
@@ -2422,7 +2432,7 @@ impl<'a> Reader<'a> {
         let est_rows = (self.rest.len() / (width * 6).max(8)).clamp(16, max_rows);
         let mut columns: Vec<Vec<V>> = (0..width).map(|_| Vec::with_capacity(est_rows)).collect();
         let mut cells = Vec::with_capacity(width);
-        while !self.rest.is_empty() {
+        while self.more_records() {
             let n = columns[0].len();
             if n >= 65_536 / width {
                 return Err("table exceeds 65536 cells".into());
@@ -2795,7 +2805,7 @@ impl Reader<'_> {
             allow_absent_option,
         )?;
         let mut rows = vec![];
-        while !self.rest.is_empty() {
+        while self.more_records() {
             self.record_into(delimiter, quote, None, RECORD_CELLS, &mut cells)
                 .map_err(|e| CodecErr::Data(format!("CSV record {index}: {e}")))?;
             let row = match plan.build(vm, &mut cells, options.decimal, span) {
@@ -2819,7 +2829,7 @@ impl Reader<'_> {
         self.eat('\u{feff}');
         let mut out = vec![];
         let mut cells = Vec::new();
-        while !self.rest.is_empty() {
+        while self.more_records() {
             let index = out.len() + 1;
             self.record_into(
                 dialect.delimiter,
