@@ -470,6 +470,49 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn dead_functions_and_suppressions_follow_adr_0132() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    let lint = |src: &str| -> Vec<(i64, String, String)> {
+        fs::write(d.join("a.shiki"), src).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(d)
+            .args(["lint", "a.shiki", "--format", "json"])
+            .output()
+            .unwrap();
+        value(out)["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["code"] != "SHK-W002")
+            .map(|w| {
+                (
+                    w["line"].as_i64().unwrap(),
+                    w["code"].as_str().unwrap().to_owned(),
+                    w["message"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    // An associated function nobody calls is not reported, and never by its
+    // internal name `P@unused`.
+    let found = lint(
+        "struct P { x: Int }\nimpl P {\n  fn make() -> P { P { x: 1 } }\n  fn unused() -> Int { 3 }\n}\nfn main() effects { Console } { println(P.make().x) }\n",
+    );
+    assert_eq!(found, vec![]);
+    // Without main or tests, zero-argument functions are notebook cells
+    // and the file is a library: nothing is dead.
+    let found = lint("fn cell() -> Int { 1 }\nfn helper(x: Int) -> Int { x }\n");
+    assert_eq!(found, vec![]);
+    // The code and the reason may be separated by any whitespace; a
+    // `// shiki-allow` inside a string literal is not a comment.
+    let found = lint(
+        "fn main() effects { Console } {\n  // shiki-allow  SHK-W003 two spaces\n  let a = 1\n  // shiki-allow SHK-W003\tkept for tab\n  let b = 2\n  let s = \"\"\"\n// shiki-allow\n\"\"\"\n  println(s)\n}\n",
+    );
+    assert_eq!(found, vec![]);
+}
+
+#[test]
 fn doc_names_members_by_their_type_and_hides_private_items() {
     let dir = tempdir().unwrap();
     let d = dir.path();
