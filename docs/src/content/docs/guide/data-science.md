@@ -124,14 +124,21 @@ fn main() -> Result[Unit, String] effects { Console } {
   let v = d.Floats(d.nullable("temp", [Some(12.0), None, Some(18.0)]))
   let df = d.sort_by(d.frame([key, v])?, "station", false)?
   let groups = d.group_by(df, "station")?
-  println(d.ints(d.count(groups, "temp")?, "temp")?.values)
+  let totals = groups.count_rows("rows")?
+  let rows = totals.column("rows")?
+  let valid = groups.count("temp")?.column("temp")?
+  let missing = rows.sub(valid, "missing")?
+  let report = totals.with_column(missing.div(rows, "missing_rate")?)?
+  println(report.int_values("station")?)
+  println(report.float_values("missing_rate")?)
   println(d.floats(d.mean(groups, "temp")?, "temp")?.values)
   Ok(())
 }
 ```
 
 ```text title="実行結果"
-[Some(0), Some(2)]
+[1, 2]
+[1, 0]
 [None, Some(15)]
 ```
 
@@ -139,6 +146,8 @@ fn main() -> Result[Unit, String] effects { Console } {
 - `with_column(df, column)` は同名列を置き換え、新しい名前なら末尾に追加します。`drop(df, name)` は列の削除、`rename(df, name, replacement)` は名前の変更です。最後の列の削除や重複する名前への変更はできません。
 - `group_by` と `inner_join`、`left_join` のキーは String または Int です。結合する左右の型を揃えます。重複は左の各行について右の順に全件を返し、欠損キーは一致しません。左外部結合では該当のない左の行も残し、右側の追加列を欠損可能にします。
 - 集計はキーが現れた順で、欠損キーと欠損値を除きます。Int と F64 に対し `sum`、`min`、`max` は元の型、`mean` は F64、`count` は Int です。値が全件欠損なら件数は 0、ほかは `None` です。整数の合計が範囲を超えれば `Err` です。
+
+欠測率を求めるときは、観測所ごとの総行数と有効な測定値の件数を分けて数えます。`groups.count_rows("rows")?` はキーと指定した名前の Int 列を返し、測定値が欠損した行も数えます。`groups.count("temp")?` は気温のある行だけを数えます。上の例では観測所 1 は 1 行中 0 件、観測所 2 は 2 行中 2 件が有効なので、欠測率はそれぞれ 1 と 0 です。どちらもキーが欠損した行は除きます。`d.count_rows(groups, "rows")` でも同じ結果を得られます。出力列名にはキーと異なる有効な列名を指定します。
 
 ### 表を表示して CSV に書き出す
 
@@ -207,7 +216,7 @@ Err("division by zero: ratio")
 ```
 
 - `int_values`、`float_values`、`string_values`、`bool_values` は `Option` を外した `Result[Array[T], String]` を返します。モジュール関数 `data.int_values(df, name)` も同じです。列がない、型が違う、欠損が 1 つでもある場合は `Err` です。`Series` からは `s.to_values()` で同じ変換ができます。
-- `data.add`、`sub`、`mul`、`div` は 2 つの Int または F64 の列から、指定した名前の新しい `Column` を作ります。`a.add(b, name)` のメソッド形式も使えます。どちらかが欠損の行は欠損です。Int 同士の `add`、`sub`、`mul` は Int で、範囲を超えれば `Err` です。`div` と F64 を含む計算は F64 です。F64 との計算に使う Int の絶対値は 2⁵³ 以下とします。長さの違い、0 での除算、非有限の結果、数値以外の列は `Err` です。
+- `data.add`、`sub`、`mul`、`div` は 2 つの Int または F64 の列から、指定した名前の新しい `Column` を作ります。`a.add(b, name)` のメソッド形式も使えます。どちらかが欠損の行では、もう一方の値を F64 に変換せず、結果を欠損にします。Int 同士の `add`、`sub`、`mul` は Int で、範囲を超えれば `Err` です。`div` と F64 を含む計算は F64 です。F64 との計算に使う Int の絶対値は 2⁵³ 以下とします。長さの違い、0 での除算、非有限の結果、数値以外の列は `Err` です。
 - `data.map(series, name, f)` は欠損でない各値に `f` を適用します。`data.zip_with(a, b, name, f)` は同じ位置の値を組み合わせ、長さが違えば `Err` です。結果の `Series` は `data.Floats(...)` などで包んでから `with_column` に渡します。`frame` と同じく非有限の F64 はそこで拒否されます。`Column` の `name()`、`dtype()`、`len()` で列の情報を調べられます。
 
 ### 複数の集計をまとめる

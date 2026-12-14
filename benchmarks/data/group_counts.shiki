@@ -1,0 +1,19 @@
+// Count valid readings across 100 stations. The checksum must be 200000.
+import std.data as data
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let n = 20000
+  let df = data.frame([
+      data.Ints(data.series("station", Array.from_fn(n, fn(i: Int) { i % 100 }))),
+      data.Floats(data.series("value", Array.filled(n, 1.0))),
+    ])?
+  let groups = df.group_by("station")?
+  let mut checksum = 0
+  for _ in 0..<10 {
+    let counts = groups.count("value")?.int_values("value")?
+    assert counts.len() == 100
+    for count in counts { checksum += count }
+  }
+  println(checksum)
+  Ok(())
+}

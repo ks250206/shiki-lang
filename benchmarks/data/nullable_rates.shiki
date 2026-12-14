@@ -1,0 +1,24 @@
+// Repeatedly compute rates from nullable event counts and sample durations.
+// Run with a release build of shiki. The checksum must be 160000.
+import std.data as data
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let n = 20000
+  let events = data.Ints(data.series("events", Array.from_fn(n, fn(i: Int) { 2 * i })))
+  let seconds = data.Ints(data.nullable("seconds", Array.from_fn(n, fn(i: Int) -> Option[Int] {
+          if i % 5 == 0 { None } else { Some(i) }
+        })))
+  let mut checksum = 0
+  for _ in 0..<10 {
+    let rate = events.div(seconds, "rate")?
+    match rate {
+      data.Floats(s) => {
+        assert s.values[0].is_none() && s.values[n - 1] == Some(2.0)
+        checksum += n - s.null_count()
+      },
+      _ => return Err("expected floating-point rates"),
+    }
+  }
+  println(checksum)
+  Ok(())
+}
