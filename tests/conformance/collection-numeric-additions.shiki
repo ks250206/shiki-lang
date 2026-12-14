@@ -1,0 +1,154 @@
+// Collection, iterator and numeric additions of ADR 0115. Every backend must
+// print the same values, including the effectful callbacks of eager methods.
+@derive(Eq)
+struct Job {
+  cost: Int,
+}
+
+impl Ord for Job {
+  fn cmp(self: Job, other: Job) -> Int { self.cost.cmp(other.cost) }
+}
+
+fn show(x: Int) -> Int effects { Console } {
+  println("show " + x.to_string())
+  x * 2
+}
+
+fn arrays() effects { Console } {
+  let mut xs = [3, 1, 2]
+  xs = xs.insert(1, 9)
+  xs = xs.remove_at(0)
+  xs = xs.swap(0, 2)
+  println(xs)
+  println(xs.pop())
+  println([1, 2, 3, 4].rotate_left(1))
+  println([1, 2, 3, 4].rotate_right(5))
+  println([1, 2, 3].fill(0))
+  println([1, 2, 3].split_at(1))
+  println([1, 2, 3].is_sorted())
+  println([[2, 1], [1, 5], [1]].sorted())
+  println([Some(3), None, Some(1)].sorted())
+  println([[2], [1, 5], [1]].top_k(2))
+  println([[1], [1, 5], [2]].binary_search([1, 5]))
+  println(BinaryHeap.min().push([2, 1]).push([1, 5]).push([1]).pop())
+  println([3, 1].sort_by_key(fn(x: Int) { (Some(x), [x]) }))
+  println([Job { cost: 2 }, Job { cost: 1 }].is_sorted())
+  println([[1, 2], [], [3]].flatten())
+  println(Array.filled(3, "a"))
+  println(Array.from_fn(4, fn(i: Int) -> Int { i * i }))
+}
+
+fn iterators() effects { Console } {
+  let it = [1, 2, 3].iter()
+  println(it.scan(0, fn(acc: Int, x: Int) -> Int { acc + x }).collect())
+  println(it.cycle().take(7).collect())
+  println([0].iter().filter(fn(x: Int) -> Bool { x > 0 }).cycle().take(3).collect())
+  println([(1, "a"), (2, "b")].iter().unzip())
+  println([[1], [2, 3]].iter().flatten().collect())
+  println(['h', 'i'].iter().collect_string())
+  println(["ab", "cd"].iter().collect_string())
+  println([3, 9, 9, 1].iter().max_by(fn(a: Int, b: Int) -> Int { a.cmp(b) }))
+  println([3, 1, 1].iter().min_by(fn(a: Int, b: Int) -> Int { a.cmp(b) }))
+  it.for_each(fn(x: Int) effects { Console } { println(x) })
+  println(it.fold(0, fn(acc: Int, x: Int) -> Int effects { Console } { acc + show(x) }))
+  println([3, 1, 2].iter().to_sorted_set())
+}
+
+fn sets_and_maps() effects { Console } {
+  let a = Set.new().insert(1).insert(2)
+  let b = Set.new().insert(2).insert(3)
+  println(a.union(b))
+  println(a.intersection(b))
+  println(a.difference(b))
+  println(a.symmetric_difference(b))
+  println(a.is_subset(b))
+  println(a.is_superset(Set.new().insert(1)))
+  println(a.is_disjoint(b))
+  println(a.to_array())
+  let m = Map.new().insert("a", 1).insert("b", 2)
+  println(m.get_or("z", 0))
+  println(m.update("a", fn(v: Int) -> Int { v + 10 }))
+  println(m.update("z", fn(v: Int) -> Int { v + 10 }))
+  println(m.upsert("c", 5, fn(v: Int) -> Int { v + 1 }))
+  println(m.upsert("b", 5, show))
+  println(m.merge(Map.new().insert("a", 100)))
+  println(m.filter(fn(k: String, v: Int) -> Bool { k == "a" || v > 5 }))
+  println(m.map_values(fn(v: Int) -> String { v.to_string() + "!" }))
+  let grid = Map.new().insert((1, 2), "a").insert((0, 5), "b")
+  println(grid.get((1, 2)))
+  println(grid)
+  let seen = Set.new().insert((1, 'x')).insert((1, 'x')).insert((0, 'y'))
+  println(seen)
+  println(seen.contains((0, 'y')))
+}
+
+fn numbers() effects { Console } {
+  println(F64.MAX)
+  println(F64.MIN_POSITIVE)
+  println(F64.EPSILON)
+  println([F64.INFINITY, F64.NEG_INFINITY])
+  println(F64.NAN.is_nan())
+  println(F64.INFINITY.is_infinite())
+  println(F32.MAX)
+  println(27.0.cbrt())
+  println(1.0.to_bits())
+  println(F64.from_bits(4611686018427387904u64))
+  println(5.wrapping_sub(7))
+  println(Int.MAX.wrapping_mul(2))
+  println(Int.MIN.wrapping_neg())
+  println(Int.MAX.saturating_mul(2))
+  println(Int.MIN.saturating_sub(1))
+  println((-7).rem_euclid(3))
+  println((-7).div_euclid(3))
+  println(Int.MIN.checked_neg())
+  println((-5).checked_abs())
+  println(2.checked_pow(10))
+  println(2.checked_pow(64))
+  println((-3).signum())
+  println(255.to_string_radix(16))
+  println((-255).to_string_radix(2))
+  println(Int.parse_radix("ff", 16))
+  println(Int.parse_radix("-8000000000000000", 16))
+  println(Int.parse_radix("zz", 10))
+  println(65.to_char())
+  println((-1).to_char())
+  println(200u8.wrapping_sub(250u8))
+  println(200u8.saturating_mul(2u8))
+  println((-128i8).checked_abs())
+  println((-3i8).abs())
+  println(3i32.pow(4))
+  println(3u8.checked_pow(6))
+  println((-7i32).rem_euclid(3i32))
+  println(255u8.to_string_radix(2))
+}
+
+fn operators() effects { Console } {
+  let mut s = "ab"
+  s += "cd"
+  println(s)
+  let mut d = Quantity[F64, Meter](1.5)
+  d += Quantity[F64, Meter](2.0)
+  d -= Quantity[F64, Meter](0.5)
+  println(d)
+  println(d < Quantity[F64, Meter](4.0))
+  println(d >= Quantity[F64, Meter](3.5))
+  println((1, "b") < (1, "c"))
+  println((2, 'a') <= (1, 'z'))
+  println((1.0, 2) > (1.0, 1))
+  println((F64.NAN, 1) < (F64.NAN, 2))
+}
+
+fn pick(n: Int) -> String {
+  if n > 0 { "positive" } else if n < 0 { "negative" } else { unreachable() }
+}
+
+fn main() effects { Console } {
+  arrays()
+  iterators()
+  sets_and_maps()
+  numbers()
+  operators()
+  println(pick(3))
+  let label: String = if pick(-1) == "negative" { "ok" } else { panic("bad sign") }
+  println(label)
+}

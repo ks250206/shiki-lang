@@ -120,6 +120,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         implementers,
         variants,
         locals: HashMap::new(),
+        owned: HashSet::new(),
         counter: 0,
         current_loop: String::new(),
         loop_labels: vec![],
@@ -272,6 +273,9 @@ struct Lower<'a> {
     implementers: HashMap<&'a str, HashSet<&'a str>>,
     variants: BTreeMap<&'a str, &'a str>,
     locals: HashMap<String, String>,
+    /// The ids of `let mut` locals: their reads go through `share` unless
+    /// the read cannot alias the container (see `ownedMethod`).
+    owned: HashSet<String>,
     counter: usize,
     current_loop: String,
     // Source loop labels and the ids of their JavaScript loops (ADR 0099).
@@ -344,6 +348,48 @@ impl Lower<'_> {
     fn fresh(&mut self) -> String {
         self.counter += 1;
         format!("v{}", self.counter)
+    }
+
+    /// `x = x.push(e)` and the other consuming updates of a builtin
+    /// collection held by a `let mut` local, which `ownedMethod` performs in
+    /// place when the local owns its container.
+    fn self_update<'e>(&self, n: &Name, e: &'e Expr) -> Option<(&'e str, &'e [Expr])> {
+        let ExprKind::Method(base, method, args) = &e.kind else {
+            return None;
+        };
+        let ExprKind::Var(v) = &base.kind else {
+            return None;
+        };
+        if v.text != n.text
+            || self.checked.rewrite(e).is_some()
+            || !self.owned.contains(self.locals.get(&n.text)?)
+        {
+            return None;
+        }
+        let ok = matches!(
+            (
+                self.checked.type_at(base.span)?,
+                method.text.as_str(),
+                args.len(),
+            ),
+            (Ty::Array(_), "push" | "concat" | "extend" | "remove_at", 1)
+                | (Ty::Array(_), "insert" | "swap", 2)
+                | (Ty::Map(..), "insert", 2)
+                | (Ty::Map(..) | Ty::Set(_), "remove", 1)
+                | (Ty::Set(_), "insert", 1)
+        );
+        ok.then_some((method.text.as_str(), args.as_slice()))
+    }
+
+    /// A read of `e` that does not let the container escape.
+    fn unshared(&mut self, e: &Expr) -> Fallible<String> {
+        if let ExprKind::Var(n) = &e.kind
+            && let Some(id) = self.locals.get(&n.text)
+            && self.owned.contains(id)
+        {
+            return Ok(id.clone());
+        }
+        self.expr(e)
     }
 
     fn bind(&mut self, name: &Name) -> String {
@@ -546,8 +592,27 @@ impl Lower<'_> {
             } => {
                 let rhs = self.expr(value)?;
                 let id = self.bind(name);
+                if *mutable {
+                    self.owned.insert(id.clone());
+                }
                 let kind = if *mutable { "let" } else { "const" };
                 self.module.line(name.span, format!("{kind} {id} = {rhs};"));
+            }
+            Statement::Assign(n, path, op, e)
+                if op == "="
+                    && path.is_empty()
+                    && let Some((method, args)) = self.self_update(n, e) =>
+            {
+                let id = self.locals[&n.text].clone();
+                let args = self.args(args)?;
+                self.module.line(
+                    n.span,
+                    format!(
+                        "{id} = ownedMethod($ctx, {id}, {}, [{args}], {});",
+                        quote(method),
+                        site(e.span)
+                    ),
+                );
             }
             Statement::Assign(n, path, op, e) if let Some(index) = Place::element(path) => {
                 let id = self.locals[&n.text].clone();
@@ -583,7 +648,12 @@ impl Lower<'_> {
                     );
                 }
                 if let (Some(i), Some(expr)) = (idx, index) {
-                    rhs = format!("replace({id}, {i}, {rhs}, {})", site(expr.span));
+                    let replace = if self.owned.contains(&id) {
+                        "replaceOwned"
+                    } else {
+                        "replace"
+                    };
+                    rhs = format!("{replace}({id}, {i}, {rhs}, {})", site(expr.span));
                 }
                 self.module.line(n.span, format!("{id} = {rhs};"));
             }
@@ -637,12 +707,14 @@ impl Lower<'_> {
                         },
                     );
                 }
+                let assign = if self.owned.contains(&id) {
+                    "assignPlaceOwned"
+                } else {
+                    "assignPlace"
+                };
                 self.module.line(
                     n.span,
-                    format!(
-                        "{id} = assignPlace({id}, {place}, {rhs}, {});",
-                        site(n.span)
-                    ),
+                    format!("{id} = {assign}({id}, {place}, {rhs}, {});", site(n.span)),
                 );
             }
             Statement::Assert(e) if self.checked.ghost_clause(e) => {}
@@ -661,10 +733,12 @@ impl Lower<'_> {
                     .line(e.span, format!("const {right} = {value};"));
                 let bits = width(self.checked.type_at(l.span));
                 let (op, at) = (quote(op), site(e.span));
+                let (shown_left, shown_right) =
+                    (self.shown(l, left.clone()), self.shown(r, right.clone()));
                 self.module.line(
                     e.span,
                     format!(
-                        "if (!binary({left}, {op}, {right}, {bits}, {at})) fail({at}, 'SHK-R003', assertion({op}, {left}, {right}));"
+                        "if (!binary({left}, {op}, {right}, {bits}, {at})) fail({at}, 'SHK-R003', assertion({op}, {shown_left}, {shown_right}));"
                     ),
                 );
             }
@@ -740,8 +814,48 @@ impl Lower<'_> {
         }
     }
 
+    /// `code` with its narrow floats in shortest form for display (see
+    /// `shown` in science.mjs), when the type of `e` holds any.
+    fn shown(&self, e: &Expr, code: String) -> String {
+        match self.checked.type_at(e.span).and_then(narrow_shape) {
+            Some(shape) => format!("shown({code}, {shape})"),
+            None => code,
+        }
+    }
+
+    /// Arguments of println, format and the like, shown as displayed. A
+    /// narrow float field of `format` keeps its exact value for `{:.2}`.
+    fn shown_args(&mut self, args: &[Expr], format: bool) -> Fallible<String> {
+        let mut out = vec![];
+        for arg in args {
+            let code = self.expr(arg)?;
+            out.push(match self.checked.type_at(arg.span) {
+                Some(Ty::Narrow(dt)) if format => format!("{{ narrow: {code}, dtype: '{dt:?}' }}"),
+                _ => self.shown(arg, code),
+            });
+        }
+        Ok(out.join(", "))
+    }
+
     fn method(&mut self, base: &Expr, name: &Name, args: &[Expr], span: Span) -> Fallible<String> {
-        let v = self.expr(base)?;
+        // These builtin queries return no reference to their receiver.
+        let query = matches!(
+            name.text.as_str(),
+            "len" | "is_empty" | "get" | "contains" | "contains_key" | "first" | "last"
+        ) && matches!(
+            self.checked.type_at(base.span),
+            Some(Ty::Array(_) | Ty::Map(..) | Ty::Set(_))
+        );
+        let v = if query {
+            self.unshared(base)?
+        } else {
+            self.expr(base)?
+        };
+        let v = if name.text == "to_string" {
+            self.shown(base, v)
+        } else {
+            v
+        };
         let args = self.args(args)?;
         let op = name.text.as_str();
         // An elaborated receiver (`@iterate(c)`) has the replacement's type.
@@ -1009,6 +1123,7 @@ impl Lower<'_> {
             | "log10"
             | "log2"
             | "hypot"
+            | "total_cmp"
             | "signum"
             | "replace"
             | "to_lower"
@@ -1104,6 +1219,18 @@ impl Lower<'_> {
                 quote(op),
                 site(span)
             )),
+            // Collection and numeric additions (ADR 0115).
+            "remove_at" | "swap" | "fill" | "split_at" | "is_sorted" | "flatten"
+            | "is_disjoint" | "get_or" | "update" | "upsert" | "merge" | "map_values" | "scan"
+            | "cycle" | "unzip" | "collect_string" | "for_each" | "min_by" | "max_by"
+            | "wrapping_sub" | "wrapping_mul" | "wrapping_neg" | "saturating_sub"
+            | "saturating_mul" | "rem_euclid" | "div_euclid" | "checked_neg" | "checked_abs"
+            | "checked_pow" | "to_string_radix" | "to_char" | "is_nan" | "is_infinite" | "cbrt"
+            | "to_bits" => Ok(format!(
+                "method($ctx, {v}, {}, [{args}], {bits}, {})",
+                quote(op),
+                site(span)
+            )),
             // Sorting helpers (ADR 0091) share the runtime's method dispatch.
             "binary_search"
             | "binary_search_by_key"
@@ -1158,11 +1285,27 @@ impl Lower<'_> {
                     .cloned()
                     .or_else(|| self.reference(name))
                 {
-                    id
+                    if self.owned.contains(&id) {
+                        format!("share({id})")
+                    } else {
+                        id
+                    }
                 } else if name == "F64.PI" {
                     return Ok("Math.PI".into());
                 } else if name == "F64.E" {
                     return Ok("Math.E".into());
+                } else if let Some(limit) = shiki_syntax::float_limit(name) {
+                    // F64 and F32 limits (ADR 0115), non-finite ones included.
+                    let (Literal::Float(x) | Literal::Narrow(_, x)) = limit else {
+                        unreachable!("float limit")
+                    };
+                    return Ok(match x {
+                        x if x.is_nan() => "NaN".into(),
+                        x if x.is_infinite() => {
+                            (if x > 0.0 { "Infinity" } else { "-Infinity" }).into()
+                        }
+                        x => format!("{x:?}"),
+                    });
                 } else if matches!(name, "Int.MAX" | "I64.MAX") {
                     return Ok(format!("{}n", i64::MAX));
                 } else if matches!(name, "Int.MIN" | "I64.MIN") {
@@ -1186,7 +1329,11 @@ impl Lower<'_> {
             Call(n, args) => {
                 let name = n.text.as_str();
                 let local = self.locals.get(name).cloned().map(|v| self.temp(n.span, v));
-                let a = self.args(args)?;
+                let a = if matches!(name, "format" | "print" | "println" | "eprintln") {
+                    self.shown_args(args, name == "format")?
+                } else {
+                    self.args(args)?
+                };
                 let tag = name.rsplit('.').next().unwrap();
                 if let Some(id) = local {
                     format!("invoke($ctx, {id}, {pos}, {a})")
@@ -1243,6 +1390,16 @@ impl Lower<'_> {
                             format!("emptyQueue({}, [{a}][0], {pos})", quote(name))
                         }
                         "Char.from_int" => format!("charFromInt({a}, {pos})"),
+                        // Static builtins of ADR 0115.
+                        "Array.filled" => format!("arrayFilled({a}, {pos})"),
+                        "Array.from_fn" => format!("arrayFromFn($ctx, {a}, {pos})"),
+                        "Int.parse_radix" => format!("parseRadix({a}, {pos})"),
+                        "F64.from_bits" => format!("floatFromBits({a})"),
+                        "panic" => format!("fail({pos}, \"SHK-R012\", {a})"),
+                        "todo" => format!("fail({pos}, \"SHK-R012\", \"not yet implemented\")"),
+                        "unreachable" => {
+                            format!("fail({pos}, \"SHK-R012\", \"entered unreachable code\")")
+                        }
                         "Soa.new" | "Soa.with_capacity" | "Soa.from_array" | "Soa.from_columns" => {
                             format!("soaConstruct({}, [{a}][0], {pos})", quote(name))
                         }
@@ -1322,7 +1479,12 @@ impl Lower<'_> {
                 return Ok(id);
             }
             Array(values) => format!("array([{}], {pos})", self.args(values)?),
-            Index(v, i) => format!("at({}, {}, {})", self.expr(v)?, self.expr(i)?, site(i.span)),
+            Index(v, i) => format!(
+                "at({}, {}, {})",
+                self.unshared(v)?,
+                self.expr(i)?,
+                site(i.span)
+            ),
             Method(v, n, args) => self.method(v, n, args, s)?,
             Struct(n, fields) | Validated(n, fields) => {
                 if let Some(slots) = self.checked.enum_map_slots(n.span) {
@@ -1622,5 +1784,30 @@ impl Lower<'_> {
         }
         self.current_loop = saved;
         result.map(|_| ())
+    }
+}
+
+/// Where a value of this type holds narrow floats, for `shown`: `'F32'`,
+/// `['a', d]` for each element, `['v', d]` for each variant field,
+/// `['r', ok, err]` and `['t', [d, ...]]`. None when it holds none.
+fn narrow_shape(ty: &Ty) -> Option<String> {
+    let or_null = |d: Option<String>| d.unwrap_or_else(|| "null".into());
+    match ty {
+        Ty::Narrow(dt) => Some(format!("'{dt:?}'")),
+        Ty::Array(t) | Ty::Sized(t, _) => narrow_shape(t).map(|d| format!("['a', {d}]")),
+        Ty::Option(t) => narrow_shape(t).map(|d| format!("['v', {d}]")),
+        Ty::Result(ok, err) => {
+            let (ok, err) = (narrow_shape(ok), narrow_shape(err));
+            (ok.is_some() || err.is_some())
+                .then(|| format!("['r', {}, {}]", or_null(ok), or_null(err)))
+        }
+        Ty::Named(n, items) if n == TUPLE => {
+            let items: Vec<_> = items.iter().map(narrow_shape).collect();
+            items.iter().any(Option::is_some).then(|| {
+                let items: Vec<_> = items.into_iter().map(or_null).collect();
+                format!("['t', [{}]]", items.join(", "))
+            })
+        }
+        _ => None,
     }
 }

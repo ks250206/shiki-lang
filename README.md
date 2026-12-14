@@ -278,7 +278,7 @@ The last two commands require a WebGPU adapter. With native wgpu, F64 requires a
 
 ## Reproducible packages and profiling
 
-Publish a library to a local directory with `shiki publish numbers --registry store`. In a separate application, run `shiki add numbers --version '^0.1'`, then `shiki lock --registry ../store`. Commit the manifest and lock. Use `shiki check --locked --registry ../store` to populate a fresh cache and `shiki sbom --offline` to export CycloneDX JSON.
+Publish a library to a local directory with `shiki publish numbers --registry store`. In a separate application, run `shiki add numbers --version '^0.1' --registry ../store`, then `shiki lock --registry ../store`. Commit the manifest and lock. Use `shiki check --locked --registry ../store` to populate a fresh cache and `shiki sbom --offline` to export CycloneDX JSON.
 
 Use [signed imports](specification/0037-mirror.md) to populate a local registry from HTTPS with a trusted Ed25519 key.
 

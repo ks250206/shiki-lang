@@ -174,6 +174,13 @@ impl Ty {
         }
     }
     pub fn check_key(&self, span: Span) -> Fallible<()> {
+        // A tuple of keys is a key (ADR 0115).
+        if let Self::Named(name, args) = self
+            && name == shiki_syntax::TUPLE
+            && !args.is_empty()
+        {
+            return args.iter().try_for_each(|arg| arg.check_key(span));
+        }
         if matches!(
             self,
             Self::Int | Self::Fixed(_) | Self::Bool | Self::Char | Self::String
@@ -184,7 +191,7 @@ impl Ty {
                 "SHK-T008",
                 span,
                 format!(
-                    "expected an integer, Bool, Char or String as collection key, found {self}"
+                    "expected an integer, Bool, Char or String as sorted collection key, found {self}"
                 ),
             ))
         }
@@ -224,6 +231,9 @@ impl Ty {
             Self::Named(name, args) if shiki_syntax::is_reverse(name) => {
                 args.len() == 1 && args[0].ordered()
             }
+            // Arrays and options of ordered keys sort lexicographically
+            // (ADR 0115); `<` keeps its element-wise meaning on arrays.
+            Self::Array(t) | Self::Option(t) => t.ordered(),
             _ => self.numeric() || matches!(self, Self::Char | Self::Bool | Self::String),
         }
     }
@@ -1163,10 +1173,25 @@ impl<'a> Globals<'a> {
                     ));
                 }
             }
-            g.functions.insert(
-                f.name.text.clone(),
-                g.signature(f, f.name.public, HashMap::new())?,
-            );
+            let signature = g.signature(f, f.name.public, HashMap::new())?;
+            // Only these results tell success from failure (ADR 0114).
+            if matches!(f.name.text.as_str(), "main" | "@::main")
+                && !f.generator
+                && !matches!(
+                    signature.result,
+                    Ty::Unit | Ty::Never | Ty::Result(..) | Ty::Option(_)
+                )
+            {
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    f.name.span,
+                    format!(
+                        "main must return Unit, Result[T, E] or Option[T], not {}",
+                        signature.result
+                    ),
+                ));
+            }
+            g.functions.insert(f.name.text.clone(), signature);
         }
         g.guarded_records = g
             .functions
@@ -1180,8 +1205,78 @@ impl<'a> Globals<'a> {
             .map(str::to_owned)
             .collect();
         g.collect_serde(program)?;
+        g.constructible(program)?;
         crate::testing::validate(&g, program)?;
         Ok(g)
+    }
+
+    /// A struct whose fields need a value of the struct itself, directly or
+    /// through other structs and enums, can never be built. Indirection
+    /// that may be empty (`Option[S]`, `Array[S]`, `Map`) breaks the cycle.
+    fn constructible(&self, program: &Program) -> Fallible<()> {
+        let mut built: HashSet<&str> = HashSet::new();
+        let fields_built = |ty: &Ty, built: &HashSet<&str>| match ty {
+            Ty::Named(n, _) if self.records.contains_key(n) => built.contains(n.as_str()),
+            Ty::Named(n, _) if self.enums.contains_key(n) => built.contains(n.as_str()),
+            // Tuples hold their items directly.
+            Ty::Named(n, items) if n == TUPLE => items.iter().all(|t| match t {
+                Ty::Named(m, _) if self.records.contains_key(m) || self.enums.contains_key(m) => {
+                    built.contains(m.as_str())
+                }
+                _ => true,
+            }),
+            _ => true,
+        };
+        loop {
+            let before = built.len();
+            for (name, fields) in &self.records {
+                if !built.contains(name.as_str())
+                    && fields.values().all(|t| fields_built(t, &built))
+                {
+                    built.insert(name);
+                }
+            }
+            for (name, tags) in &self.enums {
+                let any = tags.is_empty()
+                    || tags.iter().any(|tag| {
+                        self.variants.get(tag).is_none_or(|(_, fields)| {
+                            fields.iter().all(|t| fields_built(t, &built))
+                        })
+                    });
+                if !built.contains(name.as_str()) && any {
+                    built.insert(name);
+                }
+            }
+            if built.len() == before {
+                break;
+            }
+        }
+        for record in &program.structs {
+            let name = record.name.text.as_str();
+            if built.contains(name) || !self.records.contains_key(name) {
+                continue;
+            }
+            let fields = &self.records[name];
+            let (field, ty) = record
+                .fields
+                .iter()
+                .map(|(f, _)| f)
+                .find_map(|f| {
+                    let ty = fields.get(&f.text)?;
+                    (!fields_built(ty, &built)).then_some((f, ty))
+                })
+                .unwrap_or((&record.name, &Ty::Unit));
+            return Err(Diagnostic::new(
+                "SHK-T001",
+                field.span,
+                format!(
+                    "struct {} can never be built: field '{}' of type {ty} needs a value that contains it; use Option[{ty}] or Array[{ty}] to allow an end",
+                    display_name(name),
+                    field.text
+                ),
+            ));
+        }
+        Ok(())
     }
 
     fn signature(
@@ -1773,6 +1868,20 @@ impl Globals<'_> {
 
     pub fn has_type_name(&self, name: &str) -> bool {
         self.names.contains(name)
+    }
+
+    /// Every variant of the enum declaring `variant`, in declaration
+    /// order, with its payload arity.
+    pub fn variant_shapes(&self, variant: &str) -> Vec<(String, usize)> {
+        let Some((owner, _)) = self.variants.get(variant) else {
+            return vec![];
+        };
+        self.enums
+            .get(owner)
+            .into_iter()
+            .flatten()
+            .map(|v| (v.clone(), self.variants.get(v).map_or(0, |(_, f)| f.len())))
+            .collect()
     }
 
     pub fn variant_count(&self, variant: &str) -> usize {

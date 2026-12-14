@@ -216,6 +216,28 @@ fn main() effects { Console } {
 Some(Job { cost: 1, name: b })
 ```
 
+`a.total_cmp(b)` は `F64`・`F32`・`F16`・`BF16` の値を IEEE 754 の全順序で比べ、負・0・正の `Int` を返します。`-0.0` は `0.0` より前、NaN は符号に応じて両端に並びます。
+
+```shiki
+@derive(Eq)
+struct Reading { value: F64 }
+
+impl Ord for Reading {
+  fn cmp(self: Self, other: Self) -> Int { self.value.total_cmp(other.value) }
+}
+
+fn main() effects { Console } {
+  let readings = [Reading { value: 2.5 }, Reading { value: -0.0 }, Reading { value: -1.0 }]
+  println(readings.sorted())
+  println((-0.0).total_cmp(0.0))
+}
+```
+
+```text title="実行結果"
+[Reading { value: -1 }, Reading { value: -0 }, Reading { value: 2.5 }]
+-1
+```
+
 同じ名前のトレイト（`Display` など）を自分で宣言したプログラムでは、その宣言が優先します。
 
 ## 演算子を定義する

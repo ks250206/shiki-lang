@@ -375,6 +375,7 @@ fn infer_program<'a>(
                 enum_map_slots: &mut enum_map_slots,
                 holes: vec![],
                 effects: f.effects.clone(),
+                function: &f.name.text,
                 asynchronous: f.asynchronous,
                 deferred: false,
                 contract: true,
@@ -555,13 +556,13 @@ fn infer_program<'a>(
             for (span, key) in checker.heap_keys {
                 let key = checker.inf.resolve(&key);
                 if !key.ambiguous() && !globals.ordered(&key, sig.bounds) {
-                    return Err(invalid(span, "heap ordering", &key));
+                    return Err(unordered(span, "a binary heap", &key));
                 }
             }
             for (span, op, key) in checker.ordered_keys {
                 let key = checker.inf.resolve(&key);
                 if !key.ambiguous() && !globals.ordered(&key, sig.bounds) {
-                    return Err(invalid(span, &op, &key));
+                    return Err(unordered(span, &format!("'{op}'"), &key));
                 }
             }
             for (span, key, sorted) in checker.keys {
@@ -1236,6 +1237,8 @@ struct Checker<'a> {
     enum_map_slots: &'a mut HashMap<Span, Vec<usize>>,
     holes: Vec<Hole>,
     effects: EffectRow,
+    // The function or method whose body this is, as written in source.
+    function: &'a str,
     asynchronous: bool,
     deferred: bool,
     contract: bool,
@@ -1379,6 +1382,78 @@ fn sized_item(item: Ty, mut dims: Vec<Ty>) -> Ty {
     }
 }
 
+/// A literal `format` template must parse, use every argument, and give
+/// each field a value it can render: the runtime would report SHK-R007.
+fn check_template(
+    template: &str,
+    args: &[Expr],
+    classes: &[Option<crate::basics::FormatClass>],
+) -> Fallible<()> {
+    use crate::basics::{Piece, parse_template, uses_all};
+    let Some(pieces) = parse_template(template) else {
+        return Err(Diagnostic::new(
+            "SHK-T001",
+            args[0].span,
+            "invalid format template; a field is {}, {0} or {:spec}, and braces are written {{ and }}",
+        ));
+    };
+    let fields = pieces
+        .iter()
+        .filter(|p| matches!(p, Piece::Field(..)))
+        .count();
+    if !uses_all(&pieces, classes.len()) {
+        let highest = pieces
+            .iter()
+            .filter_map(|p| match p {
+                Piece::Field(i, _) => Some(*i + 1),
+                Piece::Text(_) => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let message = if highest > classes.len() {
+            format!(
+                "format template needs {highest} argument(s), found {}",
+                classes.len()
+            )
+        } else {
+            format!(
+                "format template has {fields} field(s) but not every one of the {} argument(s) is used",
+                classes.len()
+            )
+        };
+        return Err(Diagnostic::new("SHK-T002", args[0].span, message));
+    }
+    for piece in &pieces {
+        if let Piece::Field(i, spec) = piece
+            && let Some(class) = classes[*i]
+            && !spec.accepts(class)
+        {
+            let wanted = match spec.kind {
+                crate::basics::FormatKind::Fixed | crate::basics::FormatKind::Exponent(_) => {
+                    "a floating-point value"
+                }
+                crate::basics::FormatKind::Display if !spec.alternate => "a number",
+                _ => "an integer",
+            };
+            return Err(Diagnostic::new(
+                "SHK-T001",
+                args[*i + 1].span,
+                format!("this format field expects {wanted}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A sort, heap or search over values that have no order.
+fn unordered(span: Span, user: &str, key: &Ty) -> Diagnostic {
+    Diagnostic::new(
+        "SHK-T001",
+        span,
+        format!("{key} does not implement Ord, which {user} needs to compare its elements"),
+    )
+}
+
 fn invalid(span: Span, op: &str, t: &Ty) -> Diagnostic {
     // A user type gains an arithmetic operator through its trait (ADR 0104).
     let hint = match t {
@@ -1398,6 +1473,72 @@ fn invalid(span: Span, op: &str, t: &Ty) -> Diagnostic {
             hint.unwrap_or_default()
         ),
     )
+}
+
+/// Builtin methods that run their callback before returning (ADR 0115).
+/// They are effect-polymorphic: the call requires the callback's effects.
+/// Lazy adapters (`map`, `filter`, `scan`, ...) run callbacks later, when
+/// the iterator is consumed, so their callbacks stay pure.
+fn eager_callbacks(ty: &Ty, method: &str) -> bool {
+    match ty {
+        Ty::Iterator(_) => matches!(
+            method,
+            "all"
+                | "any"
+                | "find"
+                | "position"
+                | "find_map"
+                | "fold"
+                | "try_fold"
+                | "reduce"
+                | "for_each"
+                | "min_by_key"
+                | "max_by_key"
+                | "min_by"
+                | "max_by"
+                | "partition"
+                | "group_by_key"
+                | "top_k_by_key"
+                | "bottom_k_by_key"
+        ),
+        Ty::Array(_) => matches!(
+            method,
+            "sort_by"
+                | "sort_by_key"
+                | "binary_search_by_key"
+                | "partition"
+                | "group_by_key"
+                | "top_k_by_key"
+                | "bottom_k_by_key"
+        ),
+        Ty::Option(_) | Ty::Result(..) => matches!(
+            method,
+            "map" | "and_then" | "filter" | "or_else" | "unwrap_or_else" | "map_err"
+        ),
+        Ty::Map(..) => matches!(method, "update" | "upsert" | "filter" | "map_values"),
+        _ => false,
+    }
+}
+
+/// The signature with one row variable on every callback and on the call,
+/// as `fn(fn(T) -> U effects { | e }) -> V effects { | e }` (ADR 0115).
+fn effect_polymorphic(signature: Ty) -> Ty {
+    let Ty::Function(params, result, mut row) = signature else {
+        return signature;
+    };
+    let tail = Some("e".to_owned());
+    let params = params
+        .into_iter()
+        .map(|param| match param {
+            Ty::Function(inputs, output, mut callback) => {
+                callback.tail.clone_from(&tail);
+                Ty::Function(inputs, output, callback)
+            }
+            other => other,
+        })
+        .collect();
+    row.tail = tail;
+    Ty::Function(params, result, row)
 }
 
 /// An unknown method. Array and Iterator split eager, sized operations from
@@ -1475,7 +1616,7 @@ fn missing_method(name: &Name, ty: &Ty) -> Option<Diagnostic> {
         Diagnostic::new(
             "SHK-T001",
             name.span,
-            format!("method '{method}' is not defined for {ty}; {hint}"),
+            format!("no method '{method}' on {ty}; {hint}"),
         )
     })
 }
@@ -1517,12 +1658,26 @@ impl Checker<'_> {
             .chain(self.globals.operations.keys())
             .map(|k| display_name(k));
         if let Some((owner, member)) = target.rsplit_once('.') {
-            // A user's own `Soa` type replaces the built-in one (ADR 0109).
-            let builtin = if owner == "Soa" && self.globals.declares(owner) {
-                &[]
-            } else {
-                crate::prelude::namespace_members(owner)
-            };
+            // The variants of a source enum, in declaration order.
+            let variants: Vec<String> = self
+                .globals
+                .enums
+                .iter()
+                .find(|(name, _)| display_name(name) == owner)
+                .map(|(_, tags)| {
+                    tags.iter()
+                        .map(|t| t.rsplit("::").next().unwrap_or(t).to_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            // A user's own type replaces a built-in namespace of the same
+            // name, such as `Soa` (ADR 0109) or an enum `C`.
+            let builtin =
+                if !variants.is_empty() || (owner == "Soa" && self.globals.declares(owner)) {
+                    &[]
+                } else {
+                    crate::prelude::namespace_members(owner)
+                };
             let prefix = format!("{owner}.");
             let mut members: Vec<String> = builtin.iter().map(|m| (*m).to_owned()).collect();
             members.extend(declared.filter_map(|k| k.strip_prefix(&prefix).map(str::to_owned)));
@@ -1538,6 +1693,11 @@ impl Checker<'_> {
             {
                 return format!("; did you mean '{owner}.{c}'?");
             }
+            if !variants.is_empty() && variants.len() <= 8 {
+                let all: Vec<String> = variants.iter().map(|v| format!("{owner}.{v}")).collect();
+                let all: Vec<&str> = all.iter().map(String::as_str).collect();
+                return format!("; {}", shiki_syntax::suggest::one_of(&all));
+            }
             // A small built-in namespace is listed in full.
             if !builtin.is_empty() && builtin.len() <= 8 && !builtin.contains(&member) {
                 let all: Vec<String> = builtin.iter().map(|m| format!("{owner}.{m}")).collect();
@@ -1548,6 +1708,13 @@ impl Checker<'_> {
         }
         if target == "std" {
             return "; import a standard module first, as in 'import std.stats as stats'".into();
+        }
+        // A type is not a value: `Pair[String].default()` needs the type
+        // arguments on the binding instead.
+        if self.globals.records.contains_key(target) || self.globals.enums.contains_key(target) {
+            return format!(
+                "; {target} is a type, not a value; write its type arguments on the binding, as in 'let x: {target}[...] = {target}.default()'"
+            );
         }
         let mut names: Vec<String> = self.locals.iter().map(|(n, ..)| n.clone()).collect();
         names.extend(declared.filter(|k| !k.contains('.')));
@@ -1617,7 +1784,23 @@ impl Checker<'_> {
 
     /// An undefined method, with the closest method the receiver has.
     fn unknown_method(&self, name: &Name, ty: &Ty) -> Diagnostic {
-        let d = invalid(name.span, &name.text, ty);
+        // An ordering method exists for ordered elements only.
+        if let Ty::Array(t) | Ty::Iterator(t) = ty
+            && matches!(
+                name.text.as_str(),
+                "sorted" | "min" | "max" | "top_k" | "bottom_k" | "binary_search"
+            )
+            && !t.ambiguous()
+            && crate::prelude::signature(&Ty::Array(Box::new(Ty::Int)), &name.text, |_| Ty::Unit)
+                .is_some()
+        {
+            return unordered(name.span, &format!("'{}'", name.text), t);
+        }
+        let d = Diagnostic::new(
+            "SHK-T001",
+            name.span,
+            format!("no method '{}' on {ty}", name.text),
+        );
         if ty.ambiguous() {
             return d;
         }
@@ -2201,7 +2384,14 @@ impl Checker<'_> {
                         }
                     } else {
                         let actual = self.expect(value, &ty)?;
-                        if op != "=" && !resolved.numeric() {
+                        // `s += t` appends to a String, and quantities of one
+                        // unit add and subtract in place (ADR 0115).
+                        let compound = match (op.as_str(), &resolved) {
+                            ("+=", Ty::String) => true,
+                            ("+=" | "-=", Ty::Numeric(Numeric::Quantity(_))) => true,
+                            _ => resolved.numeric(),
+                        };
+                        if op != "=" && !compound {
                             match exact_operator(&op[..1], &resolved, name.span) {
                                 Some(result) => _ = result?,
                                 None => return Err(invalid(name.span, op, &ty)),
@@ -2260,13 +2450,20 @@ impl Checker<'_> {
 
     fn require(&self, effect: &str, span: Span) -> Fallible<()> {
         if self.contract || !self.effects.labels.contains(effect) {
+            let effect = display_name(effect);
+            let fix = if self.contract {
+                "; contracts cannot perform effects".to_owned()
+            } else if !self.closures.is_empty() {
+                format!("; declare it on the closure: fn(...) effects {{ {effect} }} {{ ... }}")
+            } else {
+                let name = display_name(self.function);
+                let name = name.rsplit("::").next().unwrap_or(&name).to_owned();
+                format!("; add effects {{ {effect} }} to the signature of fn {name}")
+            };
             return Err(Diagnostic::new(
                 "SHK-E001",
                 span,
-                format!(
-                    "call requires the {} effect outside contracts and pure closures",
-                    display_name(effect)
-                ),
+                format!("call requires the {effect} effect{fix}"),
             ));
         }
         Ok(())
@@ -3099,6 +3296,12 @@ impl Checker<'_> {
             let sig = Ty::pure_fn(vec![Ty::Int], Box::new(Ty::Option(Box::new(Ty::Char))));
             return self.apply(name, sig, args);
         }
+        // `Array.filled`, `Array.from_fn` and the other static builtins
+        // (ADR 0115). The callback of `from_fn` runs before the call returns.
+        let statics = crate::prelude::statics(|_| self.inf.fresh());
+        if let Some((_, signature)) = statics.into_iter().find(|(n, _)| *n == name.text) {
+            return self.apply_declared(name, effect_polymorphic(signature), args);
+        }
         if name.text.starts_with("Soa.") && !self.globals.declares("Soa") {
             return self.soa_constructor(name, args, hint);
         }
@@ -3246,9 +3449,16 @@ impl Checker<'_> {
                 arity(name, 1, 0)?;
             }
             let mut diverges = self.expect(&args[0], &Ty::String)? == Ty::Never;
+            let mut classes = vec![];
             for arg in &args[1..] {
                 let ty = self.expr(arg)?;
                 let ty = self.inf.resolve(&ty);
+                classes.push(match ty {
+                    Ty::Int | Ty::Fixed(_) => Some(crate::basics::FormatClass::Integer),
+                    Ty::F64 | Ty::Narrow(_) => Some(crate::basics::FormatClass::Float),
+                    Ty::Never => None,
+                    _ => Some(crate::basics::FormatClass::Other),
+                });
                 if !ty.numeric() && !matches!(ty, Ty::String | Ty::Char | Ty::Bool | Ty::Never) {
                     // A user type or parameter that implements Display formats
                     // as its string (ADR 0104); built-in arguments keep the
@@ -3268,7 +3478,21 @@ impl Checker<'_> {
                 }
                 diverges |= ty == Ty::Never;
             }
+            if let ExprKind::Lit(Literal::String(template)) = &args[0].kind {
+                check_template(template, args, &classes)?;
+            }
             return Ok(if diverges { Ty::Never } else { Ty::String });
+        }
+        // Diverging builtins (ADR 0115) fit any expression position. A
+        // declared function of the same name keeps the name.
+        if sig.is_none() && matches!(name.text.as_str(), "panic" | "todo" | "unreachable") {
+            let params = if name.text == "panic" {
+                vec![Ty::String]
+            } else {
+                vec![]
+            };
+            self.apply(name, Ty::pure_fn(params, Box::new(Ty::Never)), args)?;
+            return Ok(Ty::Never);
         }
         let print = matches!(name.text.as_str(), "print" | "println")
             || (name.text == "eprintln" && sig.is_none());
@@ -3343,8 +3567,17 @@ impl Checker<'_> {
                 fields.map(|(name, _)| name.as_str()),
             );
             if d.code == "SHK-N001" {
+                let kind = if self.globals.records.contains_key(record) {
+                    "struct"
+                } else {
+                    "type"
+                };
                 Diagnostic {
-                    message: d.message + &hint,
+                    message: format!(
+                        "{kind} {} has no field '{}'{hint}",
+                        display_name(record),
+                        field.text
+                    ),
                     ..d
                 }
             } else {
@@ -3682,7 +3915,7 @@ impl Checker<'_> {
             && record != TUPLE
         {
             let field = self.field_type(&ty, name).map_err(|d| {
-                if d.code != "SHK-N001" || d.message.contains(';') {
+                if d.code != "SHK-N001" {
                     return d;
                 }
                 let methods = self.globals.methods.get(record).into_iter().flatten();
@@ -3691,7 +3924,7 @@ impl Checker<'_> {
                     methods.map(|(m, _)| m.as_str()),
                 );
                 Diagnostic {
-                    message: d.message + &hint,
+                    message: format!("no method '{}' on {ty}{hint}", name.text),
                     ..d
                 }
             })?;
@@ -3884,11 +4117,17 @@ impl Checker<'_> {
                 .ok_or_else(|| {
                     missing_method(name, &ty).unwrap_or_else(|| self.unknown_method(name, &ty))
                 })?;
-                let result = self.adopted(signature, hint, |c, ty| c.apply(name, ty, args))?;
+                let signature = if eager_callbacks(&ty, &name.text) {
+                    effect_polymorphic(signature)
+                } else {
+                    signature
+                };
+                let result =
+                    self.adopted(signature, hint, |c, ty| c.apply_declared(name, ty, args))?;
                 if let Some(key) = order_key {
                     let key = self.inf.resolve(&key);
                     if !self.globals.ordered(&key, self.bounds) {
-                        return Err(invalid(name.span, &name.text, &key));
+                        return Err(unordered(name.span, &format!("'{}'", name.text), &key));
                     }
                 }
                 if let Some(key) = group_key {
@@ -3909,7 +4148,11 @@ impl Checker<'_> {
                     ) => {
                         self.comparisons.push((name.span, *t.clone()));
                     }
-                    (Ty::Map(k, _), "insert" | "get" | "contains_key" | "remove")
+                    (
+                        Ty::Map(k, _),
+                        "insert" | "get" | "contains_key" | "remove" | "get_or" | "update"
+                        | "upsert",
+                    )
                     | (Ty::Set(k), "insert" | "contains" | "remove") => {
                         self.keys.push((name.span, *k.clone(), false));
                     }
@@ -4365,7 +4608,19 @@ impl Checker<'_> {
             ));
         }
         let diverges = a == Ty::Never || b == Ty::Never;
-        let ty = self.join(a, b, right.span)?;
+        // `"n=" + 1`: text joins text only.
+        let text = op == "+" && (a == Ty::String) != (b == Ty::String);
+        let ty = self.join(a, b, right.span).map_err(|d| {
+            if text && d.code == "SHK-T001" {
+                Diagnostic {
+                    message: d.message
+                        + "; convert the other operand with .to_string(), or use format(\"{}{}\", a, b)",
+                    ..d
+                }
+            } else {
+                d
+            }
+        })?;
         if ty == Ty::Never {
             return Ok(ty);
         }
@@ -4378,9 +4633,7 @@ impl Checker<'_> {
                 self.comparisons.push((left.span, ty));
                 Ty::Bool
             }
-            "<" | "<=" | ">" | ">=" if ty.numeric() || matches!(ty, Ty::Char | Ty::String) => {
-                Ty::Bool
-            }
+            "<" | "<=" | ">" | ">=" if comparable(&ty) => Ty::Bool,
             "..<" | "..=" if ty == Ty::Int => Ty::Iterator(Box::new(Ty::Int)),
             "&" | "|" | "^" | "<<" | ">>" if matches!(ty, Ty::Int | Ty::Fixed(_)) => ty,
             "**" if matches!(ty, Ty::Int | Ty::F64) => ty,
@@ -4492,6 +4745,7 @@ impl Checker<'_> {
                     Ty::Int
                 }
                 None if matches!(n.text.as_str(), "F64.PI" | "F64.E") => Ty::F64,
+                None if let Some(limit) = shiki_syntax::float_limit(&n.text) => Ty::of(&limit),
                 None if let Some(x) = self.globals.fixed_limit(&n.text) => Ty::Fixed(x.width()),
                 None => {
                     let (owner, fields) = self
@@ -4582,6 +4836,18 @@ impl Checker<'_> {
                                 "indexing is not defined for {ty}; use .nth(i), \
                                  or .collect() to materialize an Array"
                             ),
+                        ));
+                    }
+                    resolved @ (Ty::Map(..) | Ty::Set(_) | Ty::String) => {
+                        let hint = match resolved {
+                            Ty::Map(..) => "use .get(key), which returns an Option",
+                            Ty::Set(_) => "use .contains(item)",
+                            _ => "use .get(i) for a character or .substring(start, end)",
+                        };
+                        return Err(Diagnostic::new(
+                            "SHK-T001",
+                            base.span,
+                            format!("{resolved} does not support indexing; {hint}"),
                         ));
                     }
                     _ => {
@@ -4985,7 +5251,21 @@ impl Checker<'_> {
                     | Ty::Map(t, _)
                     | Ty::EnumMap(t, _) => t.as_ref(),
                     Ty::Never => &Ty::Never,
-                    _ => return Err(invalid(items.span, "for", &source)),
+                    _ => {
+                        let hint = match &source {
+                            Ty::String => {
+                                "; use .chars() for its characters, .lines() or .split(sep)"
+                            }
+                            Ty::Option(_) => "; use if let Some(x) = ... or match",
+                            Ty::Int => "; use a range such as 0..<n",
+                            _ => "",
+                        };
+                        return Err(Diagnostic::new(
+                            "SHK-T001",
+                            items.span,
+                            format!("cannot iterate over {source}{hint}"),
+                        ));
+                    }
                 };
                 let base = self.locals.len();
                 let previous = std::mem::replace(&mut self.repeat_base, base);
@@ -5073,8 +5353,19 @@ impl Checker<'_> {
                 // Join after all arms, so an arm that is a trait object
                 // also draws in the arms before it.
                 let result = self.join_all(bodies)?;
-                coverage::check(self.globals, arms, span)?;
-                if ty == Ty::Never { Ty::Never } else { result }
+                // An enum without variants has no values: `match v { }`
+                // covers them all and never finishes.
+                let uninhabited = arms.is_empty()
+                    && matches!(self.inf.resolve(&ty), Ty::Named(n, _)
+                        if self.globals.enums.get(&n).is_some_and(Vec::is_empty));
+                if !uninhabited {
+                    coverage::check(self.globals, arms, span)?;
+                }
+                if ty == Ty::Never || uninhabited {
+                    Ty::Never
+                } else {
+                    result
+                }
             }
             Try(_) | Return(_) if self.deferred => {
                 return Err(Diagnostic::new(
@@ -5341,6 +5632,16 @@ fn check_c_import(signature: &Signature<'_>) -> Fallible<()> {
 /// Operators on `std.exact` numbers (ADR 0086): both operands have the same
 /// exact type, arithmetic keeps it and ordering gives Bool. `None` leaves
 /// the operator to the ordinary rules (including structural `==`).
+/// Operands of `<`, `<=`, `>` and `>=`: numbers, Char, String, quantities
+/// of one unit and tuples of these, compared lexicographically (ADR 0115).
+fn comparable(ty: &Ty) -> bool {
+    match ty {
+        Ty::Named(name, args) if name == TUPLE => !args.is_empty() && args.iter().all(comparable),
+        Ty::Numeric(Numeric::Quantity(_)) => true,
+        _ => ty.numeric() || matches!(ty, Ty::Char | Ty::String),
+    }
+}
+
 fn exact_operator(op: &str, ty: &Ty, span: Span) -> Option<Fallible<Ty>> {
     let Ty::Named(name, args) = ty else {
         return None;

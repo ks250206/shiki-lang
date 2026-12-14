@@ -9,7 +9,7 @@
 //! constructors that never form a complete set, so only a wildcard makes
 //! them exhaustive. Slices split their lengths as in Rust: every length
 //! below `L` and one constructor for all lengths from `L` on.
-use crate::types::{Globals, tag};
+use crate::types::{Globals, Ty, tag};
 use shiki_syntax::*;
 use std::collections::HashSet;
 
@@ -291,6 +291,145 @@ fn useful(
     Some(false)
 }
 
+/// A value that no row matches, as patterns for the `n` columns, when the
+/// rows are not exhaustive (`Ok(None)` when they are; `Err` at the limit).
+/// Values outside the listed constructors, such as integers, show as `_`.
+fn missing(
+    globals: &Globals,
+    matrix: &[Row],
+    n: usize,
+    budget: &mut usize,
+    depth: usize,
+) -> Result<Option<Vec<String>>, ()> {
+    *budget = budget.checked_sub(1).ok_or(())?;
+    if depth > 256 {
+        return Err(());
+    }
+    if matrix.is_empty() {
+        return Ok(Some(vec!["_".into(); n]));
+    }
+    if n == 0 {
+        return Ok(None);
+    }
+    if matrix.iter().any(|r| matches!(r[0].kind, Kind::Or(_))) {
+        let rows = expand(matrix, budget).ok_or(())?;
+        return missing(globals, &rows, n, budget, depth + 1);
+    }
+    let mut heads: Vec<(Ctor, usize)> = vec![];
+    let mut seen = HashSet::new();
+    for r in matrix {
+        if let Kind::Ctor(c, args) = &r[0].kind
+            && seen.insert(format!("{c:?}"))
+        {
+            heads.push((c.clone(), args.len()));
+        }
+    }
+    let slices = heads.first().is_some_and(|(c, _)| is_slice(c));
+    if slices || complete(globals, &heads.iter().map(|(c, _)| c).collect::<Vec<_>>()) {
+        // Slices try every split length; a split no row covers is missing.
+        let heads = if slices {
+            split_slices(heads.iter().map(|(c, _)| c)).0
+        } else {
+            heads
+        };
+        for (head, arity) in heads {
+            let rows: Vec<_> = matrix
+                .iter()
+                .filter_map(|r| specialize(r, &head, arity))
+                .collect();
+            if let Some(mut w) = missing(globals, &rows, arity + n - 1, budget, depth + 1)? {
+                let rest = w.split_off(arity);
+                let mut out = vec![constructor(&head, &w)];
+                out.extend(rest);
+                return Ok(Some(out));
+            }
+        }
+        return Ok(None);
+    }
+    let defaults: Vec<_> = matrix
+        .iter()
+        .filter(|r| matches!(r[0].kind, Kind::Wild))
+        .map(|r| r[1..].to_vec())
+        .collect();
+    let Some(rest) = missing(globals, &defaults, n - 1, budget, depth + 1)? else {
+        return Ok(None);
+    };
+    let mut out = vec![absent(globals, &heads)];
+    out.extend(rest);
+    Ok(Some(out))
+}
+
+/// `head` applied to the witnesses of its payload.
+fn constructor(head: &Ctor, args: &[String]) -> String {
+    match head {
+        Ctor::Variant(t) if t == TUPLE => format!("({})", args.join(", ")),
+        Ctor::Variant(t) if args.is_empty() => t.clone(),
+        Ctor::Variant(t) => format!("{t}({})", args.join(", ")),
+        Ctor::Bool(b) => b.to_string(),
+        Ctor::Unit => "()".into(),
+        Ctor::Slice(_) => format!("[{}]", args.join(", ")),
+        Ctor::SliceFrom(_) if args.is_empty() => "[..]".into(),
+        Ctor::SliceFrom(_) => format!("[{}, ..]", args.join(", ")),
+        _ => "_".into(),
+    }
+}
+
+/// A constructor of the column's type that no head names, or `_`.
+fn absent(globals: &Globals, heads: &[(Ctor, usize)]) -> String {
+    let named: HashSet<&str> = heads
+        .iter()
+        .filter_map(|(c, _)| match c {
+            Ctor::Variant(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    let Some((first, _)) = heads.first() else {
+        return "_".into();
+    };
+    match first {
+        Ctor::Bool(b) => (!b).to_string(),
+        Ctor::Variant(t) if t != TUPLE => {
+            let all: Vec<(String, usize)> = match t.as_str() {
+                "Some" | "None" => vec![("Some".into(), 1), ("None".into(), 0)],
+                "Ok" | "Err" => vec![("Ok".into(), 1), ("Err".into(), 1)],
+                t => globals.variant_shapes(t),
+            };
+            all.into_iter()
+                .find(|(v, _)| !named.contains(tag(v)))
+                .map_or_else(
+                    || "_".into(),
+                    |(v, arity)| {
+                        let name = tag(&v).rsplit("::").next().unwrap_or(&v).to_owned();
+                        // A struct-like variant (ADR 0120).
+                        let record = globals.variants.get(&v).is_some_and(|(_, f)| {
+                            matches!(&f[..], [Ty::Named(n, _)] if n.contains('@'))
+                        });
+                        if record {
+                            format!("{name} {{ .. }}")
+                        } else if arity == 0 {
+                            name
+                        } else {
+                            format!("{name}({})", vec!["_"; arity].join(", "))
+                        }
+                    },
+                )
+        }
+        _ => "_".into(),
+    }
+}
+
+fn non_exhaustive(globals: &Globals, rows: &[Row], span: Span) -> Diagnostic {
+    let mut budget = 100_000;
+    let message = match missing(globals, rows, 1, &mut budget, 0) {
+        Ok(Some(w)) if w[0] != "_" => format!(
+            "non-exhaustive match: missing `{}`; add the case or an unguarded wildcard",
+            w[0]
+        ),
+        _ => "non-exhaustive match; add a missing case or an unguarded wildcard".into(),
+    };
+    Diagnostic::new("SHK-M001", span, message)
+}
+
 /// `message` explains the failure where the pattern is used.
 pub fn irrefutable(globals: &Globals, pattern: &Pattern, message: &str) -> Fallible<()> {
     if matches!(pattern.kind, PatKind::Wild | PatKind::Bind(_)) {
@@ -447,11 +586,12 @@ fn check_flat(globals: &Globals, arms: &[Arm], span: Span) -> Fallible<()> {
         }
     }
     if !covered_all {
-        return Err(Diagnostic::new(
-            "SHK-M001",
-            span,
-            "non-exhaustive match; add a missing case or an unguarded wildcard",
-        ));
+        let rows: Vec<Row> = arms
+            .iter()
+            .filter(|a| a.guard.is_none())
+            .map(|a| vec![normalize(globals, &a.pattern)])
+            .collect();
+        return Err(non_exhaustive(globals, &rows, span));
     }
     Ok(())
 }
@@ -478,11 +618,7 @@ pub fn check(globals: &Globals, arms: &[Arm], span: Span) -> Fallible<()> {
         }
     }
     if useful(globals, &rows, vec![wild(span)], &mut budget, 0).ok_or_else(limit)? {
-        return Err(Diagnostic::new(
-            "SHK-M001",
-            span,
-            "non-exhaustive match; add a missing case or an unguarded wildcard",
-        ));
+        return Err(non_exhaustive(globals, &rows, span));
     }
     Ok(())
 }

@@ -54,6 +54,46 @@ fn package(dir: &Path) -> Value {
     serde_json::from_str(&json).unwrap()
 }
 
+/// Updates of a `let mut` collection are in place once the local owns it,
+/// so loops that grow or overwrite it take linear time on Node.js too.
+#[test]
+fn owned_local_updates_lower_to_in_place_helpers() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("grow.shiki"),
+        "fn main() effects { Console } {
+  let mut xs: Array[Int] = []
+  for i in 0..<4 { xs = xs.push(i) }
+  for i in 0..<xs.len() { xs[i] = xs[i] * 3 }
+  let mut grid = [[0]]
+  grid[0][0] = 1
+  let mut m: Map[Int, Int] = Map.new()
+  m = m.insert(1, 2)
+  let frozen = [1]
+  println(frozen.push(2))
+  println(xs)
+  println(grid)
+  println(m)
+}
+",
+    )
+    .unwrap();
+    success(cli(
+        dir,
+        &["build", "grow.shiki", "--target", "js", "-o", "grow.mjs"],
+    ));
+    let js = fs::read_to_string(dir.join("grow.mjs")).unwrap();
+    let main = &js[js.rfind("function f0(").unwrap()..];
+    assert!(main.contains("ownedMethod($ctx, "), "{main}");
+    assert!(main.contains("= replaceOwned("), "{main}");
+    assert!(main.contains("= assignPlaceOwned("), "{main}");
+    // A read that lets the container escape drops ownership first.
+    assert!(main.contains("share("), "{main}");
+    // An immutable local is never updated in place.
+    assert!(main.contains(", \"push\", ["), "{main}");
+}
+
 #[test]
 fn deterministic_standalone_build_and_package() {
     let temp = tempdir().unwrap();
@@ -218,6 +258,8 @@ fn compare_execution_and_trap_spans() {
         "soa-direct",
         "standard-traits",
         "struct-defaults",
+        "in-place-updates",
+        "collection-numeric-additions",
         "patterns",
         "associated-functions",
         "record-variants",
@@ -294,6 +336,18 @@ fn main() effects { Console } {
   println((-0.0).to_fixed(3))
   println(1 << 63)
   println(U8.MAX.wrapping_add(1u8))
+  println(format("[{:05}] [{:+}] [{:x}] [{:#X}] [{:b}] [{:#o}] [{:#010b}]", -42, 3, -255, 255u8, 5, 8, 5))
+  println(format("[{:<5}] [{:>8}] [{:^7}] [{:*^6}] [{:式<3}] {1}", "ab", "cd", "ef", 1, 'x'))
+  println(format("[{:>08.2f}] [{:<+9.1e}] [{:+}] [{:.1}]", -3.14159, 1234.5, 0.0 / 0.0, 2.5f32))
+  println((0.1f32, 1.0f32 / 3.0f32, 0.1f16, 0.1bf16, [Some(0.2f32)], 0.3f32.to_string()))
+  println(format("{} {:.10} {:+08}", 0.1f32, 0.1f32, 1.5f16))
+  let r: Result[F32, String] = Ok(0.3f32)
+  println((r, Tensor[F16, 2]([0.1, 0.2])))
+  let spec = "+08.3"
+  println((1.5.format(spec), 255.format("+x"), 1.5.format("x"), 1.format(".2")))
+  println(((-0.0).total_cmp(0.0), 2.5.total_cmp(2.5), (1.0 / 0.0).total_cmp(1.0e308), 1.0f32.total_cmp(0.5f32)))
+  let ratio = Quantity[F64, Meter](3.0) / Quantity[F64, Meter](2.0)
+  println((ratio, [ratio, Quantity[F64, One](2.0e10)]))
 }
 "#,
     )
@@ -562,18 +616,18 @@ fn closure_capture_depth_matches_the_interpreter_at_construction() {
                 &["run", "capture.shiki", "--target", target, "--format=json"],
             )
         };
-        let expected = run("interpreter");
+        // JavaScript keeps the value depth limit of 512; the interpreter
+        // allows 100,000 (ADR 0117).
+        let interpreter = run("interpreter");
+        assert_eq!(interpreter.stdout, b"42\nafter\n", "{expression}");
         let actual = run("js");
-        let diagnostic: Value = serde_json::from_slice(&expected.stderr).unwrap();
+        let diagnostic: Value = serde_json::from_slice(&actual.stderr).unwrap();
         assert_eq!(diagnostic["code"], "SHK-R005");
         assert_eq!(
             diagnostic["span"]["startByte"],
             source.rfind(expression).unwrap()
         );
-        assert_eq!(expected.stdout, b"42\n");
-        assert_eq!(actual.status.code(), expected.status.code(), "{expression}");
-        assert_eq!(actual.stdout, expected.stdout, "{expression}");
-        assert_eq!(actual.stderr, expected.stderr, "{expression}");
+        assert_eq!(actual.stdout, b"42\n", "{expression}");
     }
 }
 
@@ -827,15 +881,18 @@ fn lazy_iterators_retain_the_depth_of_their_source() {
                 &["run", "iter.shiki", "--target", target, "--format=json"],
             )
         };
-        let expected = run("interpreter");
+        // JavaScript keeps the value depth limit of 512; the interpreter
+        // allows 100,000 (ADR 0117).
+        let interpreter = run("interpreter");
+        assert_eq!(interpreter.stdout, b"before\nafter\n", "{source}");
         let actual = run("js");
-        assert_eq!(expected.stdout, b"before\n", "{source} {expected:?}");
+        assert_eq!(actual.stdout, b"before\n", "{source} {actual:?}");
+        let diagnostic: Value = serde_json::from_slice(&actual.stderr).unwrap();
+        assert_eq!(diagnostic["code"], "SHK-R005");
         assert_eq!(
-            serde_json::from_slice::<Value>(&expected.stderr).unwrap()["code"],
-            "SHK-R005"
+            diagnostic["span"]["startByte"],
+            source.find("[it]").unwrap()
         );
-        assert_eq!(actual.stderr, expected.stderr, "{source}");
-        assert_eq!(actual.stdout, expected.stdout, "{source}");
     }
 }
 
@@ -844,7 +901,9 @@ fn lazy_iterators_retain_the_depth_of_their_source() {
 fn depth_checks_follow_evaluation_order_and_report_closure_call_sites() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
-    let compare = |src: &str, outcome: Option<&str>| {
+    // `outcome` is JavaScript's trap; the interpreter's depth limits exceed
+    // JavaScript's 512 (ADR 0117), so it may get further (`reached`).
+    let compare = |src: &str, outcome: Option<&str>, reached: Option<&str>| {
         fs::write(dir.join("limits.shiki"), src).unwrap();
         let run = |target| {
             cli(
@@ -854,7 +913,7 @@ fn depth_checks_follow_evaluation_order_and_report_closure_call_sites() {
         };
         let expected = run("interpreter");
         let actual = run("js");
-        match outcome {
+        match reached {
             Some(code) => assert_eq!(
                 serde_json::from_slice::<Value>(&expected.stderr).unwrap()["code"],
                 code,
@@ -862,17 +921,28 @@ fn depth_checks_follow_evaluation_order_and_report_closure_call_sites() {
             ),
             None => assert!(expected.status.success(), "{expected:?}"),
         }
-        assert_eq!(actual.status.code(), expected.status.code(), "{src}");
-        assert_eq!(actual.stdout, expected.stdout, "{src}");
-        assert_eq!(actual.stderr, expected.stderr, "{src}");
+        match outcome {
+            Some(code) => assert_eq!(
+                serde_json::from_slice::<Value>(&actual.stderr).unwrap()["code"],
+                code,
+                "{src}"
+            ),
+            None => {
+                assert_eq!(actual.status.code(), expected.status.code(), "{src}");
+                assert_eq!(actual.stdout, expected.stdout, "{src}");
+                assert_eq!(actual.stderr, expected.stderr, "{src}");
+            }
+        }
     };
     compare(
         "fn main() {let mut f=fn(){0}\nfor _ in 0..<511 {let old=f; f=fn(){old()}}\nlet v=f()}",
         Some("SHK-R005"),
+        None,
     );
     compare(
         "fn main(){let mut xs=0..<2\nfor _ in 0..<511 {xs=xs.take(1)}\nlet v=xs.take(-1)}",
         Some("SHK-R005"),
+        Some("SHK-R007"),
     );
     for terminal in ["last()", "reduce(fn(a: fn()->Int,b: fn()->Int){b})"] {
         let src = r#"fn main(){
@@ -884,7 +954,7 @@ fn depth_checks_follow_evaluation_order_and_report_closure_call_sites() {
   let v=xs.TERMINAL
 }"#
         .replace("TERMINAL", terminal);
-        compare(&src, None);
+        compare(&src, None, None);
     }
 }
 

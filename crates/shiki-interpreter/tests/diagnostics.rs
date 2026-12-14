@@ -71,15 +71,15 @@ fn unknown_values_suggest_visible_names() {
         ),
         (
             "struct P { name: String }\nfn main() { let p = P { name: \"a\" }\n let y = p.nmae }",
-            "unknown name 'nmae'; did you mean 'name'?",
+            "struct P has no field 'nmae'; did you mean 'name'?",
         ),
         (
             "struct P { name: String }\nimpl P { fn greet(self: Self) -> String { self.name } }\nfn main() { let p = P { name: \"a\" }\n let y = p.gret() }",
-            "unknown name 'gret'; did you mean 'greet'?",
+            "no method 'gret' on P; did you mean 'greet'?",
         ),
         (
             "fn main() { let n = \"abc\".lenght() }",
-            "operator 'lenght' is not defined for String; did you mean 'len'?",
+            "no method 'lenght' on String; did you mean 'len'?",
         ),
         // Unrelated names are never offered.
         (
@@ -489,4 +489,140 @@ fn supertraits_struct_bounds_and_new_declarations_are_checked() {
         "{traits}impl A for S {{ fn a(self: Self) -> Int {{ 1 }} }}\nimpl B for S {{}}\nfn f[T: B](x: T) -> Int {{ x.a() + x.b() }}\nfn main() {{}}"
     );
     assert!(shiki_interpreter::check(&shiki_syntax::parse(&ok).unwrap()).is_ok());
+}
+
+#[test]
+fn checker_messages_name_the_problem_and_the_fix() {
+    for (source, code, expected) in [
+        // Methods, fields and variants that do not exist.
+        (
+            "fn main() { let s = \"a\"; let n = s.lenght() }",
+            "SHK-T001",
+            "no method 'lenght' on String; did you mean 'len'?",
+        ),
+        (
+            "fn main() { let xs = [3, 1]; xs.sort() }",
+            "SHK-T001",
+            "no method 'sort' on Array[Int]; did you mean 'sorted'?",
+        ),
+        (
+            "struct P { x: Int }\nimpl P { fn len(self: P) -> Int { 1 } }\nfn main() { let p = P { x: 1 }; let n = p.lne() }",
+            "SHK-N001",
+            "no method 'lne' on P; did you mean 'len'?",
+        ),
+        (
+            "struct P { x: Int, yy: Int }\nfn main() { let p = P { x: 1, yy: 2 }; let n = p.y }",
+            "SHK-N001",
+            "struct P has no field 'y'; did you mean 'yy'?",
+        ),
+        (
+            "enum C { Red, Green }\nfn main() { let c = C.Blue }",
+            "SHK-N001",
+            "unknown name 'C.Blue'; expected one of 'C.Red' or 'C.Green'",
+        ),
+        (
+            "fn main() { let s = Set.from([1]) }",
+            "SHK-N001",
+            "no associated function 'from' on Set; expected 'Set.new'",
+        ),
+        (
+            "@derive(Default)\nstruct Pair[T] { a: T, b: T }\nfn main() { let p = Pair[String].default() }",
+            "SHK-N001",
+            "Pair is a type, not a value; write its type arguments on the binding",
+        ),
+        // Operations a type does not support.
+        (
+            "fn main() effects { Console } { for c in \"abc\" { println(c) } }",
+            "SHK-T001",
+            "cannot iterate over String; use .chars()",
+        ),
+        (
+            "fn main() { let m: Map[String, Int] = Map.new(); let x = m[\"a\"] }",
+            "SHK-T001",
+            "Map[String, Int] does not support indexing; use .get(key)",
+        ),
+        (
+            "struct K { a: Int }\nfn main() { let ys = [K { a: 1 }].sorted() }",
+            "SHK-T001",
+            "K does not implement Ord, which 'sorted' needs to compare its elements",
+        ),
+        (
+            "fn main() { let m: Map[(Int, F64), Int] = Map.new() }",
+            "SHK-T008",
+            "or a tuple of these as collection key, found (Int, F64); every item of a tuple key must itself be a key",
+        ),
+        (
+            "fn main() { let s = \"n=\" + 1 }",
+            "SHK-T001",
+            "expected String, found Int; convert the other operand with .to_string()",
+        ),
+        // Effects.
+        (
+            "fn main() effects { Consol } { }",
+            "SHK-E001",
+            "unknown effect 'Consol'; did you mean 'Console'?",
+        ),
+        (
+            "fn main() effects { Console, Console } { }",
+            "SHK-E001",
+            "duplicate effect 'Console'",
+        ),
+        (
+            "fn helper() { println(1) }\nfn main() {}",
+            "SHK-E001",
+            "call requires the Console effect; add effects { Console } to the signature of fn helper",
+        ),
+        // Patterns name a missing value.
+        (
+            "enum S { Empty, One(Int), Two(Int, Int) }\nfn f(s: S) -> Int { match s { One(x) => x, Two(a, b) => a } }\nfn main() {}",
+            "SHK-M001",
+            "non-exhaustive match: missing `Empty`",
+        ),
+        (
+            "fn f(s: Option[Option[Bool]]) -> Int { match s { None => 0, Some(None) => 1, Some(Some(true)) => 2 } }\nfn main() {}",
+            "SHK-M001",
+            "non-exhaustive match: missing `Some(Some(false))`",
+        ),
+        (
+            "fn f(s: (Bool, Bool)) -> Int { match s { (true, _) => 0, (false, true) => 1 } }\nfn main() {}",
+            "SHK-M001",
+            "missing `(false, false)`",
+        ),
+        // Declarations and syntax.
+        (
+            "struct S { s: S }\nfn main() {}",
+            "SHK-T001",
+            "struct S can never be built: field 's' of type S needs a value that contains it",
+        ),
+        (
+            "fn main() {\n  let x = 1\n  if x > 0 {\n    let y = 2\n",
+            "SHK-P001",
+            "unclosed '{' opened at 3:12",
+        ),
+        (
+            "fn main() { let x = 1\n  if x = 1 { } }",
+            "SHK-P001",
+            "use == to compare values",
+        ),
+        (
+            "fn main() {}\nimport std.stats",
+            "SHK-P001",
+            "imports must come before other declarations",
+        ),
+        (
+            "fn main() { let mut n = 0\n  let r: Result[Int, String] = Ok(1)\n  match r { Ok(b) => n = b, Err(_) => n = 0 } }",
+            "SHK-P001",
+            "wrap it in braces",
+        ),
+    ] {
+        let (actual, message) = message(source);
+        assert_eq!(actual, code, "{source}: {message}");
+        assert!(message.contains(expected), "{source}: {message}");
+    }
+    // An enum without variants has no values to match.
+    let void = "enum Void {}\nfn absurd(n: Void) -> Int { match n { } }\nfn main() {}";
+    assert!(check(&shiki_syntax::parse(void).unwrap()).is_ok());
+    // Recursion through Option, Array or an enum with a base case is fine.
+    let list = "struct L { next: Option[L], v: Int }\nenum T { Leaf, Node(T, T) }\nstruct W { t: T, ws: Array[W] }\nfn main() {}";
+    assert!(check(&shiki_syntax::parse(list).unwrap()).is_ok());
 }

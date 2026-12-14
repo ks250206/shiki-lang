@@ -33,6 +33,8 @@ fn main() effects { Console } {
 | 基本単位 | `Kilogram`、`Meter`、`Second`、`Ampere`、`Kelvin`、`Mole`、`Candela` |
 | 組立単位など | `One`、`Hertz`、`Newton`、`Joule`、`Watt`、`Volt`、`Ohm`、`MeterPerSecond` |
 
+同じ次元の量どうしの比のような無次元量（`One`）は、単位を付けずに数値だけを表示します。`Quantity[F64, Meter](3.0) / Quantity[F64, Meter](2.0)` は `1.5` と表示されます。
+
 ## 電池の比容量とイオン伝導度
 
 `Quantity[F64, Milli[Ampere]](2.5)` は 2.5 mA を表します。入力時に A に換算するため、`.value()` は `0.0025` を返します。型注釈の `Milli[Ampere]` と `Ampere` は同じ次元で、代入によって値が再度換算されることはありません。
@@ -111,6 +113,24 @@ fn main() effects { Console } {
 ## 物理量の平方根・整数乗と定数
 
 `.abs()` は次元を保ち、`.min(other)` と `.max(other)` は同じ次元・種類の量を比較します。`.sqrt()` は次元の指数を半分にするため、すべての指数が偶数のときに使えます。`area.sqrt()` で面積から長さが求まります。`length.powi(2)`、`length.pow(2)`、`length ** 2` は同じ面積になります。指数は符号付き 16 ビットの整数リテラルで指定します。
+
+`<`、`<=`、`>`、`>=` は同じ次元・種類の量どうしを SI に換算した値で比べます。`let mut` の変数には `+=` と `-=` も使えます。次元が異なる量の比較や加算は `SHK-T010` です。
+
+```shiki
+fn main() effects { Console } {
+  let mut walked = Quantity[F64, Kilo[Meter]](1.2)
+  walked += Quantity[F64, Meter](300.0)
+  println(walked)
+  println(walked > Quantity[F64, Meter](1000.0))
+  println(Quantity[F64, Celsius](20.0) < Quantity[F64, Celsius](25.0))
+}
+```
+
+```text title="実行結果"
+1500 Meter
+true
+true
+```
 
 `import std.constants as physics` で次の定数を使えます。上の例では `physics.k_B() * temperature` から熱エネルギーを求めています。
 

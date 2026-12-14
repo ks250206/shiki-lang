@@ -84,34 +84,95 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    let project = match opts.file.as_deref() {
-        Some(path) if !Path::new(path).is_dir() => Project::file(path),
+    // lint and doc cover every module: all files of a plain directory, or
+    // the entry and the other modules under a package's src/.
+    let projects = match opts.file.as_deref() {
+        Some(path) if !Path::new(path).is_dir() => vec![Project::file(path)],
+        path if matches!(cmd.as_str(), "lint" | "doc") => match modules(path) {
+            Ok(projects) => projects,
+            Err(e) => return package_error(e, opts.json),
+        },
         path => match package::open(path.map(Path::new)) {
-            Ok(project) => project,
+            Ok(project) => vec![project],
             Err(e) => return package_error(e, opts.json),
         },
     };
-    let mut sources = vec![(project.entry.display().to_string(), String::new())];
-    let result = load(&project, &mut sources).and_then(|program| {
-        let checked = shiki_interpreter::check(&program)?;
-        let src = &sources[0].1;
-        match cmd.as_str() {
-            "lint" => lint(&project, src, &program, &checked, &opts),
-            "doc" => Ok(document(src, &program, &checked, opts.json)),
-            "fuzz" => fuzz(src, &opts),
-            "bench" => bench(&checked, &opts),
-            "debug" => debug(&sources, &checked, &opts),
-            _ => unreachable!(),
-        }
-    });
-    match result {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::FAILURE,
-        Err(e) => {
-            let (path, src) = &sources[e.span.file];
-            report(path, src, e, opts.json)
+    let several = projects.len() > 1;
+    let mut docs = Docs::default();
+    let mut status = ExitCode::SUCCESS;
+    for project in &projects {
+        let mut sources = vec![(project.entry.display().to_string(), String::new())];
+        let result = load(project, &mut sources).and_then(|program| {
+            let checked = shiki_interpreter::check(&program)?;
+            let src = &sources[0].1;
+            match cmd.as_str() {
+                "lint" => lint(project, src, &program, &checked, &opts),
+                "doc" => {
+                    let module = several.then(|| module_name(project));
+                    docs.add(src, &program, &checked, module);
+                    Ok(true)
+                }
+                "fuzz" => fuzz(src, &opts),
+                "bench" => bench(&checked, &opts),
+                "debug" => debug(&sources, &checked, &opts),
+                _ => unreachable!(),
+            }
+        });
+        match result {
+            Ok(true) => {}
+            Ok(false) => status = ExitCode::FAILURE,
+            Err(mut e) => {
+                e.message = project.user_names(&e.message);
+                let (path, src) = &sources[e.span.file];
+                status = report(path, src, e, opts.json);
+            }
         }
     }
+    if cmd == "doc" && status == ExitCode::SUCCESS {
+        docs.print(opts.json);
+    }
+    status
+}
+
+/// The projects of `lint` and `doc` for a directory argument.
+fn modules(path: Option<&str>) -> Result<Vec<Project>, package::Error> {
+    if let Some(dir) = path.map(Path::new)
+        && !dir.join("shiki.toml").is_file()
+    {
+        let files = shiki_files(dir);
+        if files.is_empty() {
+            return Err(package::Error {
+                file: dir.to_owned(),
+                message: "directory has no shiki.toml and no .shiki files".into(),
+            });
+        }
+        return Ok(files
+            .iter()
+            .map(|f| Project::file(&f.display().to_string()))
+            .collect());
+    }
+    let project = package::open(path.map(Path::new))?;
+    let src = project.packages[0].src.clone();
+    let entry = project.entry.clone();
+    let mut projects = vec![project];
+    for file in shiki_files(&src).into_iter().filter(|f| *f != entry) {
+        let mut module = package::open(path.map(Path::new))?;
+        module.entry = file;
+        projects.push(module);
+    }
+    Ok(projects)
+}
+
+/// The module path of a project's entry relative to its source directory.
+fn module_name(project: &Project) -> String {
+    let src = &project.packages[0].src;
+    let relative = project.entry.strip_prefix(src).unwrap_or(&project.entry);
+    relative
+        .with_extension("")
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 fn explain(code: &str) -> Option<&'static str> {
@@ -151,7 +212,15 @@ fn explain(code: &str) -> Option<&'static str> {
             "A @no_alloc function or one of its callees may allocate. Read the noted operation or call chain."
         }
         "SHK-M001" | "SHK-M002" => {
-            "Check pattern coverage, unreachable alternatives or model transitions."
+            "Check pattern coverage and unreachable alternatives; use let-else for a refutable let."
+        }
+        "SHK-M003" => "Simplify the match: pattern coverage analysis exceeded its limit.",
+        "SHK-M005" => {
+            "Check the state machine: state names, transition targets and temporal properties."
+        }
+        "SHK-N003" => "Start enum variant names with an uppercase letter.",
+        "SHK-R006" => {
+            "An input or output operation failed (console, files, sockets, processes). Check the message, paths and permissions."
         }
         "SHK-M004" => "Bind the same names in every alternative of an or-pattern.",
         "SHK-K001" => "Check the proof goal and the types of its dependent indices.",
@@ -169,6 +238,9 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-R009" | "SHK-R010" | "SHK-R011" => {
             "Check task cancellation, worker availability and async errors."
         }
+        "SHK-R012" => {
+            "The program called panic, todo or unreachable. Check the message and the code path that reached it."
+        }
         "SHK-B001" => "Check supported features for the selected target.",
         "SHK-B002" => "Check the required compiler, runtime and linker.",
         "SHK-B004" => {
@@ -180,7 +252,11 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-B003" => "Check the compatibility baseline and reported differences.",
         "SHK-W001" => "Remove unused parameters or prefix intentionally unused names with _.",
         "SHK-W002" => "Run shiki fmt or shiki lint --fix and review the formatting.",
+        "SHK-W003" => "Remove the unused local binding or prefix its name with _.",
+        "SHK-W004" => "Remove mut from a binding that is never reassigned.",
+        "SHK-W005" => "Remove the unused import.",
         "SHK-D001" => "The debugger stopped. Increase --steps to inspect a longer trace.",
+        "SHK-D002" => "Choose a --break line within the entry file.",
         _ => return None,
     })
 }
@@ -206,6 +282,94 @@ fn source_functions(p: &Program) -> impl Iterator<Item = (Option<Span>, &shiki_s
         })
 }
 
+fn warning(src: &str, span: Span, code: &str, message: String) -> serde_json::Value {
+    let (line, column) = line_column(src, span.start);
+    json!({"code":code,"severity":"warning","line":line,"column":column,"message":message})
+}
+
+/// `// shiki-allow CODE reason` on the line before `span`.
+fn allowed<'s>(src: &'s str, span: Span, code: &str) -> Option<&'s str> {
+    src[..span.start]
+        .lines()
+        .rev()
+        .nth(1)
+        .unwrap_or("")
+        .trim()
+        .strip_prefix("// shiki-allow ")
+        .and_then(|rest| rest.strip_prefix(code))
+        .and_then(|rest| rest.strip_prefix(' '))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Imports of the entry file whose alias is never used after the imports.
+fn unused_imports(src: &str) -> Vec<(Span, String)> {
+    // Linking resolves the imports away, so read them from the source.
+    let Ok(parsed) = shiki_syntax::parse(src) else {
+        return vec![];
+    };
+    let imports: Vec<_> = parsed.imports.iter().collect();
+    let Some(after) = imports.iter().map(|i| i.alias.span.end).max() else {
+        return vec![];
+    };
+    let Ok(tokens) = shiki_syntax::lex(src) else {
+        return vec![];
+    };
+    imports
+        .iter()
+        .filter(|i| {
+            !tokens.iter().any(|t| {
+                t.span.start >= after && t.identifier(src).as_deref() == Some(&i.alias.text)
+            })
+        })
+        .map(|i| (i.alias.span, format!("unused import {}", i.path)))
+        .collect()
+}
+
+/// Local `let` bindings that are never read, and `let mut` bindings that
+/// are never assigned.
+fn unused_locals(p: &Program, checked: &Checked<'_>) -> Vec<(Span, String, &'static str)> {
+    let mut lets = vec![];
+    let mut assigned = vec![];
+    for (_, f) in source_functions(p) {
+        f.body.any(&mut |e| {
+            if let shiki_syntax::ExprKind::Block(stmts, _) = &e.kind {
+                for stmt in stmts {
+                    match stmt {
+                        shiki_syntax::Statement::Let { mutable, name, .. } => {
+                            lets.push((*mutable, name.clone()))
+                        }
+                        shiki_syntax::Statement::Assign(name, ..) => assigned.push(name.span),
+                        _ => {}
+                    }
+                }
+            }
+            false
+        });
+    }
+    let mut out = vec![];
+    for (mutable, name) in lets {
+        if name.text.starts_with('_') || name.span.file != 0 || name.span.is_synthetic() {
+            continue;
+        }
+        let uses = checked.references(name.span);
+        if uses.is_empty() {
+            out.push((
+                name.span,
+                format!("unused variable {}", name.text),
+                "SHK-W003",
+            ));
+        } else if mutable && !uses.iter().any(|u| assigned.contains(u)) {
+            out.push((
+                name.span,
+                format!("variable {} is never reassigned; remove mut", name.text),
+                "SHK-W004",
+            ));
+        }
+    }
+    out
+}
+
 fn lint(
     project: &Project,
     src: &str,
@@ -216,29 +380,35 @@ fn lint(
     let path = &project.entry;
     let mut warnings = vec![];
     let mut suppressed = vec![];
+    let mut found = vec![];
     for (_, f) in source_functions(p) {
-        let previous = src[..f.name.span.start]
-            .lines()
-            .rev()
-            .nth(1)
-            .unwrap_or("")
-            .trim();
-        let reason = previous
-            .strip_prefix("// shiki-allow SHK-W001 ")
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
         for (name, _) in &f.params {
             if name.text.starts_with('_') || !checked.references(name.span).is_empty() {
                 continue;
             }
-            let (line, column) = line_column(src, name.span.start);
-            let mut record = json!({"code":"SHK-W001","severity":"warning","line":line,"column":column,"message":format!("unused parameter {}",name.text)});
-            if let Some(why) = reason {
-                record["reason"] = json!(why);
-                suppressed.push(record)
-            } else {
-                warnings.push(record)
-            }
+            // The reason sits on the line before the declaration.
+            found.push((
+                f.name.span,
+                name.span,
+                "SHK-W001",
+                format!("unused parameter {}", name.text),
+            ));
+        }
+    }
+    for (span, message) in unused_imports(src) {
+        found.push((span, span, "SHK-W005", message));
+    }
+    for (span, message, code) in unused_locals(p, checked) {
+        found.push((span, span, code, message));
+    }
+    found.sort_by_key(|(_, span, ..)| span.start);
+    for (anchor, span, code, message) in found {
+        let mut record = warning(src, span, code, message);
+        if let Some(why) = allowed(src, anchor, code) {
+            record["reason"] = json!(why);
+            suppressed.push(record)
+        } else {
+            warnings.push(record)
         }
     }
     let formatted = format_source(src)?;
@@ -272,9 +442,10 @@ fn lint(
             json!({"path":path,"diagnostics":warnings,"suppressed":suppressed})
         );
     } else {
+        // The same shape as check: `file:line:column: warning[CODE]: message`.
         for w in &warnings {
-            println!(
-                "{}:{}:{} warning[{}] {}",
+            eprintln!(
+                "{}:{}:{}: warning[{}]: {}",
                 path.display(),
                 w["line"],
                 w["column"],
@@ -286,67 +457,157 @@ fn lint(
     Ok(warnings.is_empty())
 }
 
-fn document(src: &str, p: &Program, checked: &Checked<'_>, as_json: bool) -> bool {
-    let mut items = vec![];
-    if !as_json {
-        println!("# Shiki API\n");
+/// The text of a declaration that starts on the line of `name`: up to the
+/// end of the line, or the brace that closes the first block on it.
+fn declaration(src: &str, name: Span) -> &str {
+    let start = src[..name.start].rfind('\n').map_or(0, |i| i + 1);
+    let mut depth = 0usize;
+    let mut end = src.len();
+    for (i, c) in src[name.end..].char_indices() {
+        match c {
+            '{' | '(' | '[' => depth += 1,
+            '}' | ')' | ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && c == '}' {
+                    end = name.end + i + 1;
+                    break;
+                }
+            }
+            '\n' if depth == 0 => {
+                end = name.end + i;
+                break;
+            }
+            _ => {}
+        }
     }
-    for (owner, f) in source_functions(p).filter(|(_, f)| !f.test) {
-        let body = &src[f.name.span.start..f.body.span.start];
-        let signature = format!(
-            "{}{}{}{}fn {}",
-            if f.no_alloc { "@no_alloc " } else { "" },
-            if f.name.public { "pub " } else { "" },
-            if f.lemma {
-                "lemma "
-            } else if f.ghost {
-                "ghost "
-            } else {
-                ""
-            },
-            if f.asynchronous { "async " } else { "" },
-            body.trim_end()
-        );
-        let name = &src[f.name.span.start..f.name.span.end];
-        let name = match owner {
-            Some(target) => format!("{}.{name}", &src[target.start..target.end]),
+    src[start..end].trim()
+}
+
+/// The `///` comment lines directly above the line of `span`, skipping
+/// attribute lines.
+fn doc_comment(src: &str, span: Span) -> String {
+    let mut comments = src[..span.start]
+        .lines()
+        .rev()
+        .skip(1)
+        .map(str::trim)
+        .skip_while(|s| s.starts_with('@'))
+        .map_while(|s| s.strip_prefix("///").map(str::trim))
+        .collect::<Vec<_>>();
+    comments.reverse();
+    comments.join("\n")
+}
+
+/// The public API of every documented module, printed once at the end.
+#[derive(Default)]
+struct Docs {
+    markdown: Vec<String>,
+    functions: Vec<serde_json::Value>,
+    types: Vec<serde_json::Value>,
+    constants: Vec<serde_json::Value>,
+    theorems: Vec<serde_json::Value>,
+}
+
+impl Docs {
+    fn add(&mut self, src: &str, p: &Program, checked: &Checked<'_>, module: Option<String>) {
+        if let Some(module) = &module {
+            self.markdown.push(format!("# Module `{module}`\n"));
+        }
+        let qualify = |name: &str| match &module {
+            Some(m) => format!("{m}.{name}"),
             None => name.to_owned(),
         };
-        let expr = |e: &shiki_syntax::Expr| src[e.span.start..e.span.end].to_string();
-        let ty = checked.type_at(f.name.span).map(ToString::to_string);
-        let mut comments = src[..f.name.span.start]
-            .lines()
-            .rev()
-            .skip(1)
-            .map(str::trim)
-            .skip_while(|s| s.starts_with('@'))
-            .map_while(|s| s.strip_prefix("///").map(str::trim))
-            .collect::<Vec<_>>();
-        comments.reverse();
-        if !as_json {
-            println!(
-                "## `{name}`\n\n{}\n\n{}\n\nStatus  `typed`\n",
-                comments.join("\n"),
-                signature
-                    .lines()
-                    .map(|line| format!("    {line}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
+        let local = |n: &shiki_syntax::Name| n.span.file == 0 && !n.span.is_synthetic();
+        let public_type = |name: &str| {
+            p.structs
+                .iter()
+                .map(|s| &s.name)
+                .chain(p.enums.iter().map(|e| &e.name))
+                .any(|n| local(n) && n.public && src[n.span.start..n.span.end] == *name)
+        };
+        let mut kinds: Vec<(&str, &shiki_syntax::Name)> = vec![];
+        kinds.extend(p.structs.iter().map(|s| ("struct", &s.name)));
+        kinds.extend(p.enums.iter().map(|e| ("enum", &e.name)));
+        kinds.extend(p.traits.iter().map(|t| ("trait", &t.name)));
+        kinds.extend(p.aliases.iter().map(|a| ("type", &a.name)));
+        kinds.sort_by_key(|(_, n)| n.span.start);
+        for (kind, name) in kinds {
+            if !local(name) || !name.public || name.span.start >= name.span.end {
+                continue;
+            }
+            let text = &src[name.span.start..name.span.end];
+            let signature = declaration(src, name.span);
+            let comments = doc_comment(src, name.span);
+            self.markdown
+                .push(section(&qualify(text), &comments, signature));
+            self.types.push(
+                json!({"name":qualify(text),"kind":kind,"signature":signature,
+                "documentation":comments}),
             );
         }
-        items.push(json!({"name":name,"signature":signature,"type":ty,"effects":f.effects.labels, "effectRow": f.effects.tail,"documentation":comments.join("\n"),
-             "requires":f.requires.iter().map(expr).collect::<Vec<_>>(),"ensures":f.ensures.iter().map(expr).collect::<Vec<_>>(),
-             "decreases":f.decreases.as_ref().map(expr),"status":"typed"}));
-    }
-    let proofs = crate::logic::report(&checked.proofs);
-    if as_json {
-        println!(
-            "{}",
-            json!({"schemaVersion":1,"functions":items,"theorems":proofs})
-        );
-    } else {
+        for c in p.consts.iter().filter(|c| local(&c.name) && c.name.public) {
+            let text = &src[c.name.span.start..c.name.span.end];
+            let signature = declaration(src, c.name.span);
+            let comments = doc_comment(src, c.name.span);
+            self.markdown
+                .push(section(&qualify(text), &comments, signature));
+            self.constants
+                .push(json!({"name":qualify(text),"signature":signature,
+                "documentation":comments}));
+        }
+        for (owner, f) in source_functions(p).filter(|(_, f)| !f.test) {
+            // A method is API when it is pub or implements a trait for a
+            // public type.
+            let public = match owner {
+                None => f.name.public,
+                Some(target) => {
+                    public_type(&src[target.start..target.end])
+                        && (f.name.public
+                            || p.impls.iter().any(|i| {
+                                i.interface.is_some()
+                                    && i.methods.iter().any(|m| m.name.span == f.name.span)
+                            }))
+                }
+            };
+            if !public {
+                continue;
+            }
+            let body = &src[f.name.span.start..f.body.span.start];
+            let signature = format!(
+                "{}{}{}{}fn {}",
+                if f.no_alloc { "@no_alloc " } else { "" },
+                if f.name.public { "pub " } else { "" },
+                if f.lemma {
+                    "lemma "
+                } else if f.ghost {
+                    "ghost "
+                } else {
+                    ""
+                },
+                if f.asynchronous { "async " } else { "" },
+                body.trim_end()
+            );
+            let name = &src[f.name.span.start..f.name.span.end];
+            let name = qualify(&match owner {
+                Some(target) => format!("{}.{name}", &src[target.start..target.end]),
+                None => name.to_owned(),
+            });
+            let expr = |e: &shiki_syntax::Expr| src[e.span.start..e.span.end].to_string();
+            let ty = checked.type_at(f.name.span).map(ToString::to_string);
+            let comments = doc_comment(src, f.name.span);
+            self.markdown.push(format!(
+                "{}Status  `typed`\n",
+                section(&name, &comments, &signature)
+            ));
+            self.functions.push(json!({"name":name,"signature":signature,"type":ty,"effects":f.effects.labels, "effectRow": f.effects.tail,"documentation":comments,
+                 "requires":f.requires.iter().map(expr).collect::<Vec<_>>(),"ensures":f.ensures.iter().map(expr).collect::<Vec<_>>(),
+                 "decreases":f.decreases.as_ref().map(expr),"status":"typed"}));
+        }
+        if let serde_json::Value::Array(proofs) = crate::logic::report(&checked.proofs) {
+            self.theorems.extend(proofs);
+        }
         for j in &checked.proofs {
-            println!(
+            self.markdown.push(format!(
                 "- `{}`  {}",
                 j.name,
                 if j.assumptions.is_empty() {
@@ -354,10 +615,35 @@ fn document(src: &str, p: &Program, checked: &Checked<'_>, as_json: bool) -> boo
                 } else {
                     "assumed"
                 }
-            );
+            ));
         }
     }
-    true
+
+    fn print(&self, as_json: bool) {
+        if as_json {
+            println!(
+                "{}",
+                json!({"schemaVersion":1,"functions":self.functions,"types":self.types,
+                    "constants":self.constants,"theorems":self.theorems})
+            );
+        } else {
+            println!("# Shiki API\n");
+            for part in &self.markdown {
+                println!("{part}");
+            }
+        }
+    }
+}
+
+fn section(name: &str, comments: &str, signature: &str) -> String {
+    format!(
+        "## `{name}`\n\n{comments}\n\n{}\n\n",
+        signature
+            .lines()
+            .map(|line| format!("    {line}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    )
 }
 
 fn measure(
@@ -506,6 +792,17 @@ fn debug(sources: &[(String, String)], checked: &Checked<'_>, o: &Options) -> Fa
         .collect::<Vec<_>>();
     let limit = o.steps.unwrap_or(10000);
     let breakpoint = o.stop;
+    let lines = index[0].1.len() - usize::from(sources[0].1.ends_with('\n'));
+    if let Some(line) = breakpoint.filter(|&line| line > lines) {
+        return Err(Diagnostic::new(
+            "SHK-D002",
+            Span::default(),
+            format!(
+                "line {line} is past the end of {} ({lines} lines)",
+                sources[0].0
+            ),
+        ));
+    }
     let interactive = o.interactive;
     let as_json = o.json;
     let state = Arc::new(Mutex::new((0usize, breakpoint.is_none(), false, 0usize)));

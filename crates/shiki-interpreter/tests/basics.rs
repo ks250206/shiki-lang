@@ -86,7 +86,7 @@ fn string_indices_padding_and_replacements_count_unicode_scalars() {
 
 #[test]
 fn formatting_is_ties_to_even_and_console_handlers_intercept_stderr() {
-    let output = run(r#"
+    let output = run(r##"
        assert format("{{}}")=="{}"
        assert format("{{{} = {:8.2e}}}", "v", 0.0125)=="{v =  1.25e-2}"
        assert format("{:3}: {} {:5.2f} {}", "式", true, 3.125, '🍎')=="  式: true  3.12 🍎"
@@ -98,9 +98,17 @@ fn formatting_is_ties_to_even_and_console_handlers_intercept_stderr() {
        assert 42.format("4")==Some("  42")
        assert 1.0.format(".19").is_none() && 1.0.format("-2").is_none()
        assert 1.0.format("1048577").is_none() && (1.0/0.0).format("8").is_none()
+       assert format("[{:05}] [{:05}] [{:+}] [{:+}] [{:+.2}]", 42, -42, 3, -3, 1.5)=="[00042] [-0042] [+3] [-3] [+1.50]"
+       assert format("{:x} {:X} {:#x} {:b} {:o} {:#010b} {:x}", 255, 255, 255, 5, 8, 5, -255)=="ff FF 0xff 101 10 0b00000101 -ff"
+       assert format("{:x} {:#X} {:b}", 255u8, U128.MAX, I8.MIN)=="ff 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF -10000000"
+       assert format("[{:<5}] [{:>8}] [{:^7}] [{:*^6}] [{:式<3}]", "ab", "cd", "ef", 1, 'x')=="[ab   ] [      cd] [  ef   ] [**1***] [x式式]"
+       assert format("{1} {0} {1} {}", "a", "b")=="b a b a"
+       assert format("[{:>08.2f}] [{:<+9.1e}]", -3.14159, 1234.5)=="[-0003.14] [+1.2e3   ]"
+       assert 255.format("#x")==Some("0xff") && 1.5.format("+08.3")==Some("+001.500")
+       assert 1.5.format("x").is_none() && 1.format(".2").is_none()
        let (_, text)=Console.capture(fn() effects { Console } { print("a"); eprintln("b") })
        print(text)
-    "#)
+    "##)
     .unwrap();
     assert_eq!(output, "ab\n");
     let source = r#"
@@ -124,9 +132,25 @@ fn failures_have_checked_diagnostics() {
         (r#""x".repeat(Int.MAX)"#, "SHK-R007"),
         (r#""🍎".repeat(262145)"#, "SHK-R007"),
         (r#""".pad_end(1048577,"a")"#, "SHK-R007"),
-        (r#"format("{")"#, "SHK-R007"),
-        (r#"format("{}",1,2)"#, "SHK-R007"),
-        (r#"format("{:.1}",true)"#, "SHK-R007"),
+        // A template that is not a literal is checked as it runs.
+        (r#"{ let t="{"; format(t) }"#, "SHK-R007"),
+        (r#"{ let t="{}"; format(t,1,2) }"#, "SHK-R007"),
+        (r#"{ let t="{1}"; format(t,1) }"#, "SHK-R007"),
+        (r#"{ let t="{:.1}"; format(t,true) }"#, "SHK-R007"),
+        (r#"{ let t="{:x}"; format(t,1.5) }"#, "SHK-R007"),
+        // A literal template is checked before the program runs.
+        (r#"format("{")"#, "SHK-T001"),
+        (r#"format("{} {}",1)"#, "SHK-T002"),
+        (r#"format("{}",1,2)"#, "SHK-T002"),
+        (r#"format("{1}",1,2)"#, "SHK-T002"),
+        (r#"format("{:.1}",true)"#, "SHK-T001"),
+        (r#"format("{:.2}",1)"#, "SHK-T001"),
+        (r#"format("{:x}",1.5)"#, "SHK-T001"),
+        (r##"format("{:#}",1)"##, "SHK-T001"),
+        (r#"format("{:+}","a")"#, "SHK-T001"),
+        (r#"format("{:05}",'a')"#, "SHK-T001"),
+        (r#"format("{:.2x}",1)"#, "SHK-T001"),
+        (r#"format("{:q}",1)"#, "SHK-T001"),
         (r#"format("{}",[1])"#, "SHK-T001"),
         ("format()", "SHK-T002"),
         ("1.0.pow(2)", "SHK-T001"),
@@ -203,6 +227,8 @@ fn string_trimming_splitting_and_searching() {
       assert "k=v=w".rsplit_once("=") == Some(("k=v", "w"))
       assert "abc".split_once("") == Some(("", "abc")) && "abc".rsplit_once("") == Some(("abc", ""))
       assert "abc".split_once("x") == None
+      assert "".split(",") == [""] && "".split(",").len() == 1 && "".split(",")[0].is_empty()
+      assert "a,,b,".split(",") == ["a", "", "b", ""] && ",".split(",").len() == 2
       let u = "式🍎ab🍎c"
       assert u.find("🍎") == Some(1) && u.rfind("🍎") == Some(4) && u.rfind("") == Some(6)
       assert u.rfind("x") == None

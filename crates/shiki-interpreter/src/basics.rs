@@ -100,6 +100,7 @@ pub(super) fn number(base: &V, x: f64, op: &str, args: &[V], span: Span) -> Fall
         "log10" => x.log10(),
         "hypot" => x.hypot(y()),
         "signum" => x.signum(),
+        "cbrt" => x.cbrt(),
         _ => unreachable!("checked F64 method"),
     })))
 }
@@ -161,76 +162,292 @@ pub(crate) fn char_count(s: &str) -> usize {
     }
 }
 
-fn write_field(value: &V, spec: &str, out: &mut String) -> Option<()> {
+/// How a field renders its value: `{:x}`, `{:.2e}` and so on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FormatKind {
+    /// No type letter and no precision: the value as `println` shows it.
+    Display,
+    /// `f`, or a precision without a type letter.
+    Fixed,
+    /// `e` or `E`.
+    Exponent(bool),
+    /// `x` or `X`.
+    Hex(bool),
+    /// `b`.
+    Binary,
+    /// `o`.
+    Octal,
+}
+
+/// `[[fill]align][+][#][0][width][.precision][type]` (a subset of Rust's
+/// format specification).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FormatSpec {
+    pub fill: char,
+    /// `<`, `>` or `^`; numbers and text both default to `>`.
+    pub align: Option<char>,
+    pub plus: bool,
+    pub alternate: bool,
+    pub zero: bool,
+    pub width: usize,
+    pub precision: Option<usize>,
+    pub kind: FormatKind,
+}
+
+/// The values a field accepts, so the checker can reject a literal
+/// template before it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FormatClass {
+    Integer,
+    Float,
+    Other,
+}
+
+impl FormatSpec {
+    pub(crate) fn parse(spec: &str) -> Option<Self> {
+        let mut out = FormatSpec {
+            fill: ' ',
+            align: None,
+            plus: false,
+            alternate: false,
+            zero: false,
+            width: 0,
+            precision: None,
+            kind: FormatKind::Display,
+        };
+        let is_align = |c: char| matches!(c, '<' | '>' | '^');
+        let mut rest = spec;
+        let mut chars = rest.chars();
+        match (chars.next(), chars.next()) {
+            (Some(fill), Some(align)) if is_align(align) => {
+                out.fill = fill;
+                out.align = Some(align);
+                rest = &rest[fill.len_utf8() + 1..];
+            }
+            (Some(align), _) if is_align(align) => {
+                out.align = Some(align);
+                rest = &rest[1..];
+            }
+            _ => {}
+        }
+        if let Some(r) = rest.strip_prefix('+') {
+            out.plus = true;
+            rest = r;
+        }
+        if let Some(r) = rest.strip_prefix('#') {
+            out.alternate = true;
+            rest = r;
+        }
+        if let Some(r) = rest.strip_prefix('0') {
+            out.zero = true;
+            rest = r;
+        }
+        let digits = |s: &str| s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        let n = digits(rest);
+        if n > 0 {
+            out.width = rest[..n].parse().ok().filter(|&w| w <= LIMIT)?;
+            rest = &rest[n..];
+        }
+        if let Some(r) = rest.strip_prefix('.') {
+            let n = digits(r);
+            if n == 0 {
+                return None;
+            }
+            out.precision = Some(r[..n].parse().ok().filter(|&p| p <= 18)?);
+            rest = &r[n..];
+        }
+        out.kind = match rest {
+            "" if out.precision.is_some() => FormatKind::Fixed,
+            "" => FormatKind::Display,
+            "f" => FormatKind::Fixed,
+            "e" => FormatKind::Exponent(false),
+            "E" => FormatKind::Exponent(true),
+            "x" | "X" | "b" | "o" if out.precision.is_some() => return None,
+            "x" => FormatKind::Hex(false),
+            "X" => FormatKind::Hex(true),
+            "b" => FormatKind::Binary,
+            "o" => FormatKind::Octal,
+            _ => return None,
+        };
+        Some(out)
+    }
+
+    /// Whether a value of this class can fill the field.
+    pub(crate) fn accepts(&self, class: FormatClass) -> bool {
+        let radix = matches!(
+            self.kind,
+            FormatKind::Hex(_) | FormatKind::Binary | FormatKind::Octal
+        );
+        match self.kind {
+            FormatKind::Fixed | FormatKind::Exponent(_) => class == FormatClass::Float,
+            _ if radix => class == FormatClass::Integer,
+            _ => !self.alternate && (class != FormatClass::Other || !(self.plus || self.zero)),
+        }
+    }
+}
+
+/// One piece of a template: literal text or a field naming its argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Piece<'a> {
+    Text(&'a str),
+    Field(usize, FormatSpec),
+}
+
+/// Split a template into text and fields. `{}` takes the next argument,
+/// `{n}` the argument at index n; `{{` and `}}` are braces.
+pub(crate) fn parse_template(template: &str) -> Option<Vec<Piece<'_>>> {
+    let mut pieces = vec![];
+    let mut rest = template;
+    let mut next = 0;
+    while let Some(index) = rest.find(['{', '}']) {
+        if index > 0 {
+            pieces.push(Piece::Text(&rest[..index]));
+        }
+        rest = &rest[index..];
+        if rest.starts_with("{{") || rest.starts_with("}}") {
+            pieces.push(Piece::Text(&rest[..1]));
+            rest = &rest[2..];
+            continue;
+        }
+        let (item, after) = rest.strip_prefix('{')?.split_once('}')?;
+        if item.contains('{') {
+            return None;
+        }
+        let (position, spec) = item.split_once(':').unwrap_or((item, ""));
+        let position = if position.is_empty() {
+            next += 1;
+            next - 1
+        } else if position.bytes().all(|b| b.is_ascii_digit()) {
+            position.parse().ok()?
+        } else {
+            return None;
+        };
+        pieces.push(Piece::Field(position, FormatSpec::parse(spec)?));
+        rest = after;
+    }
+    if !rest.is_empty() {
+        pieces.push(Piece::Text(rest));
+    }
+    Some(pieces)
+}
+
+/// Whether the fields of a parsed template use exactly the arguments
+/// `0..count`, each at least once.
+pub(crate) fn uses_all(pieces: &[Piece<'_>], count: usize) -> bool {
+    let mut used = vec![false; count];
+    for piece in pieces {
+        if let Piece::Field(i, _) = piece {
+            match used.get_mut(*i) {
+                Some(u) => *u = true,
+                None => return false,
+            }
+        }
+    }
+    used.into_iter().all(|u| u)
+}
+
+fn class_of(value: &V) -> FormatClass {
+    match value {
+        V::Lit(L::Int(_) | L::Fixed(_)) => FormatClass::Integer,
+        V::Lit(L::Float(_) | L::Narrow(..)) | V::Tracked(..) => FormatClass::Float,
+        _ => FormatClass::Other,
+    }
+}
+
+/// The sign and the digits of a field, before padding.
+fn render_field(value: &V, spec: &FormatSpec) -> Option<(bool, String)> {
     use std::fmt::Write as _;
     if matches!(value, V::Tracked(..)) {
         crate::autodiff::unsupported();
     }
-    let digits = |s: &str| {
-        s.bytes()
-            .all(|c| c.is_ascii_digit())
-            .then(|| s.parse::<usize>().ok())
-            .flatten()
-    };
-    let (spec, mode) = match spec.as_bytes().last() {
-        Some(&mode @ (b'f' | b'e' | b'E')) => (&spec[..spec.len() - 1], Some(mode)),
-        _ => (spec, None),
-    };
-    let (width, precision) = if let Some((w, p)) = spec.split_once('.') {
-        (w, Some(digits(p)?))
-    } else {
-        (spec, None)
-    };
-    let width = if width.is_empty() { 0 } else { digits(width)? };
-    if width > LIMIT {
+    if !spec.accepts(class_of(value)) {
         return None;
     }
-    let start_len = out.len();
-    if mode.is_some() || precision.is_some() {
-        let x = match value {
-            V::Lit(L::Narrow(_, x)) => *x,
-            _ => value.float()?,
-        };
-        let n = precision.unwrap_or(6);
-        if !x.is_finite() || n > 18 {
-            return None;
-        }
-        match mode {
-            Some(b'e') => {
-                let _ = write!(out, "{x:.n$e}");
-            }
-            Some(b'E') => {
-                let _ = write!(out, "{x:.n$E}");
-            }
-            _ => {
-                let _ = write!(out, "{x:.n$}");
-            }
-        }
-    } else {
-        match value {
-            V::Lit(L::String(s)) => append(out, s)?,
-            V::Lit(L::Int(n)) => {
-                let _ = write!(out, "{n}");
-            }
-            V::Lit(L::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
-            _ => {
-                let _ = write!(out, "{value}");
-            }
-        }
-    }
-    if out.len() > LIMIT {
-        return None;
-    }
-    if width > 0 {
-        let rendered_chars = char_count(&out[start_len..]);
-        let pad = width.saturating_sub(rendered_chars);
-        if pad > 0 {
-            if pad > LIMIT - out.len() {
+    let split = |s: String| match s.strip_prefix('-') {
+        Some(digits) => (true, digits.to_owned()),
+        None => (false, s),
+    };
+    let mut body = String::new();
+    Some(match spec.kind {
+        FormatKind::Fixed | FormatKind::Exponent(_) => {
+            let x = match value {
+                V::Lit(L::Narrow(_, x)) => *x,
+                _ => value.float()?,
+            };
+            let n = spec.precision.unwrap_or(6);
+            if !x.is_finite() {
                 return None;
             }
-            out.insert_str(start_len, &" ".repeat(pad));
+            let _ = match spec.kind {
+                FormatKind::Exponent(false) => write!(body, "{x:.n$e}"),
+                FormatKind::Exponent(true) => write!(body, "{x:.n$E}"),
+                _ => write!(body, "{x:.n$}"),
+            };
+            split(body)
         }
+        FormatKind::Hex(_) | FormatKind::Binary | FormatKind::Octal => {
+            // Negative integers keep their sign: -255 is -ff at every width.
+            let (negative, digits) = split(value.to_string());
+            let magnitude: u128 = digits.parse().ok()?;
+            let (prefix, _) = match spec.kind {
+                FormatKind::Hex(false) => ("0x", write!(body, "{magnitude:x}")),
+                FormatKind::Hex(true) => ("0x", write!(body, "{magnitude:X}")),
+                FormatKind::Binary => ("0b", write!(body, "{magnitude:b}")),
+                _ => ("0o", write!(body, "{magnitude:o}")),
+            };
+            if spec.alternate {
+                body.insert_str(0, prefix);
+            }
+            (negative, body)
+        }
+        FormatKind::Display => match value {
+            V::Lit(L::String(s)) => {
+                append(&mut body, s)?;
+                (false, body)
+            }
+            V::Lit(L::Bool(b)) => (false, b.to_string()),
+            _ if class_of(value) == FormatClass::Other => {
+                let _ = write!(body, "{value}");
+                (false, body)
+            }
+            _ => split(value.to_string()),
+        },
+    })
+}
+
+fn write_field(value: &V, spec: &FormatSpec, out: &mut String) -> Option<()> {
+    let (negative, digits) = render_field(value, spec)?;
+    let sign = if negative {
+        "-"
+    } else if spec.plus && digits != "NaN" {
+        "+"
+    } else {
+        ""
+    };
+    let len = sign.len() + char_count(&digits);
+    let pad = spec.width.saturating_sub(len);
+    if pad.saturating_mul(spec.fill.len_utf8()) + sign.len() + digits.len() > LIMIT - out.len() {
+        return None;
     }
+    let fill = |out: &mut String, n: usize, c: char| out.extend(std::iter::repeat_n(c, n));
+    if spec.zero {
+        // Zeros go between the sign (and radix prefix) and the digits.
+        out.push_str(sign);
+        let digits_at = if spec.alternate { 2 } else { 0 };
+        out.push_str(&digits[..digits_at]);
+        fill(out, pad, '0');
+        out.push_str(&digits[digits_at..]);
+        return Some(());
+    }
+    let (before, after) = match spec.align.unwrap_or('>') {
+        '<' => (0, pad),
+        '^' => (pad / 2, pad - pad / 2),
+        _ => (pad, 0),
+    };
+    fill(out, before, spec.fill);
+    out.push_str(sign);
+    out.push_str(&digits);
+    fill(out, after, spec.fill);
     Some(())
 }
 
@@ -239,35 +456,27 @@ pub(super) fn numeric_format(value: &V, spec: &str, span: Span) -> Fallible<V> {
         return optional(None, span);
     }
     let mut out = String::new();
-    optional(write_field(value, spec, &mut out).map(|()| text(out)), span)
+    let field = FormatSpec::parse(spec).and_then(|spec| write_field(value, &spec, &mut out));
+    optional(field.map(|()| text(out)), span)
 }
 
 // Only positional fields and doubled braces. The template is data and
 // cannot name variables or trigger evaluation of guest expressions.
 pub(super) fn format(args: &[V], span: Span) -> Fallible<V> {
     let render = || {
-        let mut rest = text_arg(args);
-        let mut values = args[1..].iter();
-        let mut out = String::with_capacity(rest.len().min(LIMIT));
-        while let Some(index) = rest.find(['{', '}']) {
-            append(&mut out, &rest[..index])?;
-            rest = &rest[index..];
-            if rest.starts_with("{{") || rest.starts_with("}}") {
-                append(&mut out, &rest[..1])?;
-                rest = &rest[2..];
-            } else {
-                let (item, next) = rest.strip_prefix('{')?.split_once('}')?;
-                let spec = if item.is_empty() {
-                    ""
-                } else {
-                    item.strip_prefix(':')?
-                };
-                write_field(values.next()?, spec, &mut out)?;
-                rest = next;
+        let values = &args[1..];
+        let pieces = parse_template(text_arg(args))?;
+        if !uses_all(&pieces, values.len()) {
+            return None;
+        }
+        let mut out = String::new();
+        for piece in &pieces {
+            match piece {
+                Piece::Text(t) => append(&mut out, t)?,
+                Piece::Field(i, spec) => write_field(&values[*i], spec, &mut out)?,
             }
         }
-        append(&mut out, rest)?;
-        values.next().is_none().then_some(text(out))
+        Some(text(out))
     };
     render().ok_or_else(|| invalid(span, "invalid format, argument count or output length"))
 }
@@ -527,4 +736,64 @@ pub(super) fn eq_ignore_case(a: &str, b: &str) -> bool {
     } else {
         a.to_lowercase() == b.to_lowercase()
     }
+}
+
+/// The static builtins of ADR 0115 (`Array.filled`, `Array.from_fn`,
+/// `Int.parse_radix`, `F64.from_bits`) and the diverging `panic`, `todo`
+/// and `unreachable`, shared by every evaluator. `None` for another name.
+pub(crate) fn static_builtin<M: crate::operations::Operations>(
+    vm: &mut M,
+    name: &str,
+    args: &[V],
+    span: Span,
+) -> Option<Result<V, M::Error>> {
+    let length = |n: i64| {
+        usize::try_from(n)
+            .ok()
+            .filter(|&n| n <= LIMIT)
+            .ok_or_else(|| invalid(span, "invalid array length: expected 0..=1048576"))
+    };
+    Some(match name {
+        "Array.filled" => (|| {
+            let n = length(args[0].integer())?;
+            vm.check_comptime_len(n, span)?;
+            Ok(V::array(vec![args[1].clone(); n], span)?)
+        })(),
+        "Array.from_fn" => (|| {
+            let n = length(args[0].integer())?;
+            vm.check_comptime_len(n, span)?;
+            let mut items = Vec::with_capacity(n);
+            for i in 0..n {
+                items.push(vm.apply(&args[1], vec![V::Lit(L::Int(i as i64))], span)?);
+            }
+            Ok(V::array(items, span)?)
+        })(),
+        "Int.parse_radix" => (|| {
+            let V::Lit(L::String(s)) = &args[0] else {
+                unreachable!("checked String argument")
+            };
+            let r = radix(&args[1..], span)?;
+            // Rust's from_str_radix also accepts a leading `+`.
+            let parsed = i64::from_str_radix(s, r).ok().map(|n| V::Lit(L::Int(n)));
+            Ok(optional(parsed, span)?)
+        })(),
+        "F64.from_bits" => {
+            let V::Lit(L::Fixed(bits)) = &args[0] else {
+                unreachable!("checked U64 argument")
+            };
+            let shiki_syntax::Fixed::U64(bits) = **bits else {
+                unreachable!("checked U64 argument")
+            };
+            Ok(V::Lit(L::Float(f64::from_bits(bits))))
+        }
+        "panic" | "todo" | "unreachable" => {
+            let message = match name {
+                "panic" => text_arg(args).to_owned(),
+                "todo" => "not yet implemented".to_owned(),
+                _ => "entered unreachable code".to_owned(),
+            };
+            Err(Diagnostic::new("SHK-R012", span, message).into())
+        }
+        _ => return None,
+    })
 }

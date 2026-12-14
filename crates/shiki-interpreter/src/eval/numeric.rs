@@ -17,8 +17,11 @@ enum Type {
     Scalar(Kind),
     Array(Kind),
     EmptyArray,
+    /// A read-only `Array[Array[k]]` whose rows are indexed in place, so
+    /// `a[i][k]` neither copies the row nor leaves the compiled loop.
+    Rows(Kind),
 }
-use Type::{Array, EmptyArray, Scalar};
+use Type::{Array, EmptyArray, Rows, Scalar};
 
 #[derive(Clone, Copy)]
 struct Reg {
@@ -33,6 +36,9 @@ enum Op {
     Release(usize),
     Len(usize, usize),
     Load(usize, usize, usize, Span),
+    /// Array register `d` = row `i` of rows register `s`.
+    Row(usize, usize, usize, Span),
+    RowsLen(usize, usize),
     Store(usize, usize, usize),
     Push(usize, usize),
     IncI64(usize),
@@ -87,7 +93,27 @@ enum Op {
 struct Frame {
     words: Vec<u64>,
     arrays: Vec<Option<Arc<Packed>>>,
+    rows: Vec<Kind>,
     code: Vec<Op>,
+}
+
+/// The rows of a matrix register and the kind of their elements.
+type RowsReg = (Arc<Vec<Value>>, Kind);
+
+/// Row `i` of a rows register as a packed array of `kind`. An empty row
+/// may be stored unpacked.
+fn row(rows: &[Value], i: i64, kind: Kind, span: Span) -> Fallible<Arc<Packed>> {
+    Ok(match &rows[offset(i, rows.len(), span)?] {
+        Value::Array(Buffer::Packed(xs), 1) if xs.kind == kind => Arc::clone(xs),
+        Value::Array(Buffer::Values(vs), _) => {
+            let mut packed = Packed::empty(kind);
+            for v in vs.iter() {
+                packed.push_word(Kind::scalar(v).expect("checked numeric row").1);
+            }
+            Arc::new(packed)
+        }
+        _ => unreachable!("checked numeric rows"),
+    })
 }
 
 #[inline]
@@ -100,7 +126,12 @@ fn overflow(span: Span) -> Diagnostic {
     Diagnostic::new("SHK-R001", span, "integer overflow")
 }
 
-fn execute_ops(code: &[Op], w: &mut [u64], a: &mut [Option<Arc<Packed>>]) -> Fallible<()> {
+fn execute_ops(
+    code: &[Op],
+    w: &mut [u64],
+    a: &mut [Option<Arc<Packed>>],
+    rows: &[Option<RowsReg>],
+) -> Fallible<()> {
     use Op::*;
     let mut pc = 0;
     #[cfg(target_family = "wasm")]
@@ -117,6 +148,11 @@ fn execute_ops(code: &[Op], w: &mut [u64], a: &mut [Option<Arc<Packed>>]) -> Fal
                 let xs = &a[s].as_ref().unwrap().data;
                 w[d] = xs[offset(w[i] as i64, xs.len(), span)?];
             }
+            Row(d, s, i, span) => {
+                let (xs, kind) = rows[s].as_ref().unwrap();
+                a[d] = Some(row(xs, w[i] as i64, *kind, span)?);
+            }
+            RowsLen(d, s) => w[d] = rows[s].as_ref().map_or(0, |(xs, _)| xs.len()) as u64,
             Store(d, i, s) => Packed::write(a[d].as_mut().unwrap(), w[i] as usize, w[s]),
             Push(d, s) => {
                 let packed = Arc::make_mut(a[d].as_mut().unwrap());
@@ -261,6 +297,7 @@ pub(super) struct Template {
     code: Vec<Op>,
     init_words: Vec<u64>,
     num_arrays: usize,
+    num_rows: usize,
     captures: Vec<(Source, Reg)>,
     /// Inlined closures by path and definition (ADR 0090).
     guards: Vec<(Vec<String>, usize)>,
@@ -280,7 +317,7 @@ pub(super) enum CacheEntry {
 const INLINE_RETRIES: u8 = 8;
 
 /// The evaluator's call depth limit (SHK-R005).
-const MAX_DEPTH: usize = 512;
+const MAX_DEPTH: usize = crate::CALL_DEPTH_LIMIT;
 
 pub(super) type Cache = HashMap<(usize, Span), CacheEntry>;
 
@@ -337,6 +374,15 @@ fn kind_of(value: &Value) -> Option<Type> {
     match value {
         Value::Array(Buffer::Packed(xs), 1) => Some(Array(xs.kind)),
         Value::Array(Buffer::Values(vs), 1) if vs.is_empty() => Some(EmptyArray),
+        // Differentiated rows keep their tape entries in the evaluator.
+        Value::Array(Buffer::Values(vs), 2) if !crate::autodiff::active() => vs
+            .iter()
+            .find_map(|row| match row {
+                Value::Array(Buffer::Packed(xs), 1) => Some(Rows(xs.kind)),
+                Value::Array(Buffer::Values(vs), 1) if vs.is_empty() => None,
+                _ => Some(EmptyArray),
+            })
+            .filter(|ty| matches!(ty, Rows(_))),
         _ => Kind::scalar(value).map(|(k, _)| Scalar(k)),
     }
 }
@@ -355,6 +401,7 @@ fn execute_template(tmpl: &Template, env: &mut Env, depth: usize) -> Option<Fall
     // Resolve every capture in `env` and verify its runtime type matches the template.
     let mut words = tmpl.init_words.clone();
     let mut arrays: Vec<Option<Arc<Packed>>> = vec![None; tmpl.num_arrays];
+    let mut rows: Vec<Option<RowsReg>> = vec![None; tmpl.num_rows];
     let mut moved: Vec<(usize, &str, Reg)> = Vec::with_capacity(tmpl.captures.len());
     let mut columns: Vec<(usize, &str, &str, Reg)> = vec![];
     for (source, reg) in &tmpl.captures {
@@ -383,7 +430,8 @@ fn execute_template(tmpl: &Template, env: &mut Env, depth: usize) -> Option<Fall
                 if matches!(env[scope], super::ScopeFrame::Shared(_)) != *shared {
                     return None;
                 }
-                if !*shared {
+                // Rows are only read, so they are shared, never moved.
+                if !*shared && !matches!(reg.ty, Rows(_)) {
                     moved.push((scope, name.as_str(), *reg));
                 }
                 (value, !*shared)
@@ -407,6 +455,12 @@ fn execute_template(tmpl: &Template, env: &mut Env, depth: usize) -> Option<Fall
             }
             (Array(_), EmptyArray) if writable => {}
             (EmptyArray, EmptyArray) => {}
+            (Rows(k), Rows(actual)) if k == actual => {
+                let Value::Array(Buffer::Values(xs), 2) = value else {
+                    unreachable!()
+                };
+                rows[reg.id] = Some((Arc::clone(xs), k));
+            }
             (Scalar(k), Scalar(actual)) if k == actual => {
                 words[reg.id] = Kind::scalar(value)?.1;
             }
@@ -438,7 +492,7 @@ fn execute_template(tmpl: &Template, env: &mut Env, depth: usize) -> Option<Fall
         };
         arrays[reg.id] = Some(xs);
     }
-    let result = execute_ops(&tmpl.code, &mut words, &mut arrays);
+    let result = execute_ops(&tmpl.code, &mut words, &mut arrays, &rows);
     for (scope, name, field, reg) in columns {
         let Some(Value::Soa(soa, _)) = env[scope].get_mut(name) else {
             unreachable!()
@@ -457,7 +511,7 @@ fn execute_template(tmpl: &Template, env: &mut Env, depth: usize) -> Option<Fall
                         Value::Array(Buffer::Packed(packed), 1)
                     };
                 }
-                EmptyArray => {}
+                EmptyArray | Rows(_) => {}
                 Scalar(k) => *slot = k.value(words[reg.id]),
             }
         }
@@ -520,6 +574,8 @@ pub(super) fn run(
         }
         return None;
     }
+    #[cfg(test)]
+    tests::TEMPLATES.with(|c| c.set(c.get() + 1));
     let Compiler {
         captures,
         guards,
@@ -531,6 +587,7 @@ pub(super) fn run(
         code: frame.code,
         init_words: frame.words,
         num_arrays: frame.arrays.len(),
+        num_rows: frame.rows.len(),
         captures,
         guards,
         calls,
@@ -583,6 +640,10 @@ impl<'e> Compiler<'e> {
             Scalar(_) => {
                 self.frame.words.push(0);
                 self.frame.words.len() - 1
+            }
+            Rows(k) => {
+                self.frame.rows.push(k);
+                self.frame.rows.len() - 1
             }
         };
         Reg { ty, id }
@@ -664,6 +725,9 @@ impl<'e> Compiler<'e> {
         Some(reg)
     }
     fn writable(&mut self, r: Reg) -> Option<()> {
+        if matches!(r.ty, Rows(_)) {
+            return None;
+        }
         if !matches!(r.ty, Scalar(_)) && self.borrowed.contains(&r.id) {
             return self.type_reject();
         }
@@ -785,6 +849,8 @@ impl<'e> Compiler<'e> {
         self.emit(match d.ty {
             Scalar(_) => Op::Copy(d.id, s.id),
             Array(_) => Op::Alias(d.id, s.id),
+            // Rows are read in place through their binding only.
+            Rows(_) => return None,
             EmptyArray => unreachable!(),
         });
         Some(())
@@ -796,12 +862,17 @@ impl<'e> Compiler<'e> {
         Some(d)
     }
     fn load(&mut self, a: Reg, i: Reg, span: Span) -> Option<Reg> {
-        let Array(k) = a.ty else {
-            return self.type_reject();
-        };
         if i.ty != Scalar(Int) {
             return self.type_reject();
         }
+        if let Rows(k) = a.ty {
+            let d = self.reg(Array(k));
+            self.emit(Op::Row(d.id, a.id, i.id, span));
+            return Some(d);
+        }
+        let Array(k) = a.ty else {
+            return self.type_reject();
+        };
         let d = self.reg(Scalar(k));
         self.emit(Op::Load(d.id, a.id, i.id, span));
         Some(d)
@@ -958,7 +1029,7 @@ impl<'e> Compiler<'e> {
                     && s.decreases.is_none() =>
             {
                 let Binary(op, lo, hi) = &items.kind else {
-                    return None;
+                    return self.each(p, items, s.label.as_ref(), body, e.span);
                 };
                 if op != "..<" && op != "..=" {
                     return None;
@@ -1055,6 +1126,76 @@ impl<'e> Compiler<'e> {
         }
         Some(())
     }
+    /// `for x in xs` over a numeric array (or the rows of a matrix): an
+    /// index loop over a snapshot of `xs`, as the evaluator iterates the
+    /// value `xs` had when the loop started.
+    fn each(
+        &mut self,
+        p: &'e shiki_syntax::Pattern,
+        items: &'e Expr,
+        label: Option<&Name>,
+        body: &'e Expr,
+        span: Span,
+    ) -> Option<()> {
+        let xs = self.expr(items)?;
+        let (snapshot, len) = match xs.ty {
+            Array(_) => {
+                let d = self.reg(xs.ty);
+                self.emit(Op::Alias(d.id, xs.id));
+                let len = self.reg(Scalar(Int));
+                self.emit(Op::Len(len.id, d.id));
+                (d, len)
+            }
+            Rows(_) => {
+                let len = self.reg(Scalar(Int));
+                self.emit(Op::RowsLen(len.id, xs.id));
+                (xs, len)
+            }
+            _ => return self.type_reject(),
+        };
+        let zero = self.constant(Int, 0);
+        let counter = self.reg(Scalar(Int));
+        self.emit(Op::Copy(counter.id, zero.id));
+        let start = self.pc();
+        let test = self.binary("<", counter, len, items.span)?;
+        let branch = self.pc();
+        self.emit(Op::Branch(test.id, false, 0));
+        let item = self.load(snapshot, counter, items.span)?;
+        let depth = self.locals.len();
+        match &p.kind {
+            PatKind::Bind(n) => self.locals.push((&n.text, item)),
+            PatKind::Wild => {}
+            _ => return None,
+        }
+        self.loops.push(LoopCtx {
+            label: label.map(|l| l.text.clone()),
+            local_depth: self.locals.len(),
+            breaks: vec![],
+            continues: vec![],
+        });
+        self.statement_expr(body)?;
+        let ctx = self.loops.pop().unwrap();
+        let next = self.pc();
+        self.emit(Op::IncI64(counter.id));
+        self.emit(Op::Jump(start, span));
+        self.patch(branch);
+        let end = self.pc();
+        for b in ctx.breaks {
+            self.patch_to(b, end);
+        }
+        for c in ctx.continues {
+            self.patch_to(c, next);
+        }
+        // The loop variable and the snapshot end with the loop.
+        self.locals.truncate(depth);
+        if matches!(item.ty, Array(_)) {
+            self.emit(Op::Release(item.id));
+        }
+        if matches!(snapshot.ty, Array(_)) {
+            self.emit(Op::Release(snapshot.id));
+        }
+        Some(())
+    }
     fn condition(&mut self, c: &'e Expr) -> Option<usize> {
         let r = self.expr(c)?;
         if r.ty != Scalar(Bool) {
@@ -1123,6 +1264,11 @@ impl<'e> Compiler<'e> {
                     (Type::Array(_) | Type::EmptyArray, "len") => {
                         let d = self.reg(Scalar(Int));
                         self.emit(Op::Len(d.id, x.id));
+                        Some(d)
+                    }
+                    (Rows(_), "len") => {
+                        let d = self.reg(Scalar(Int));
+                        self.emit(Op::RowsLen(d.id, x.id));
                         Some(d)
                     }
                     (Scalar(Int), "to_f64") => {
@@ -1285,6 +1431,8 @@ mod tests {
     thread_local! {
         /// Compile attempts on this thread, to catch cache churn.
         pub(super) static COMPILES: Cell<usize> = const { Cell::new(0) };
+        /// Loop nests compiled on this thread.
+        pub(super) static TEMPLATES: Cell<usize> = const { Cell::new(0) };
     }
 
     /// Runs `src` and returns its output, whether it trapped, and the
@@ -1300,6 +1448,51 @@ mod tests {
             trapped,
             COMPILES.with(Cell::get),
         )
+    }
+
+    #[test]
+    fn array_elements_and_matrix_rows_compile() {
+        // `for x in xs` and `a[i][k]` run in the compiled loop: one
+        // template per loop nest, and the evaluator's results.
+        TEMPLATES.with(|c| c.set(0));
+        let (out, trapped, n) = compiles(
+            r#"
+fn main() effects { Console } {
+  let mut xs = [1, 2, 3]
+  let mut s = 0
+  for x in xs { xs = xs.push(x * 10)
+    s += x }
+  let a = [[1.0, 2.0], [], [3.0]]
+  let mut t = 0.0
+  for i in 0..<a.len() { for k in 0..<a[i].len() { t += a[i][k] } }
+  for row in a { for v in row { t += v } }
+  let mut c = 0
+  let (us, vs) = ([1, 2, 3, 4], [10, 20])
+  'outer: for x in us {
+    for y in vs {
+      if x == 3 { continue 'outer }
+      if x == 4 { break 'outer }
+      c += x * y
+    }
+  }
+  let mut b = [[1, 2], [3, 4]]
+  for i in 0..<2 { let mut r = b[i]
+    r[0] = 100
+    c += r[0] + b[i][0] }
+  println((s, xs, t, c, b))
+  let mut d = 0
+  for i in 0..<3 { d += b[i][0] }
+}
+"#,
+        );
+        assert_eq!(
+            (out.as_str(), trapped),
+            (
+                "(6, [1, 2, 3, 10, 20, 30], 12, 294, [[1, 2], [3, 4]])\n",
+                true
+            )
+        );
+        assert_eq!((n, TEMPLATES.with(Cell::get)), (6, 6));
     }
 
     #[test]
@@ -1364,7 +1557,7 @@ fn main() effects { Console } {
         // depth) though the call is never made: compile it once, then leave
         // the loop to the evaluator instead of recompiling on every call.
         let mut refused = 0;
-        for depth in 505..=512 {
+        for depth in super::MAX_DEPTH - 7..=super::MAX_DEPTH {
             let (out, trapped, n) = compiles(&format!(
                 r#"
 fn deep(n: Int, xs: Array[F64]) -> F64 {{
@@ -1380,7 +1573,7 @@ fn deep(n: Int, xs: Array[F64]) -> F64 {{
 }}
 fn main() effects {{ Console }} {{
   let mut t = 0.0
-  for _ in 0..<50 {{ t += deep({depth}, [1.0, 2.0]) }}
+  for _ in 0..<10 {{ t += deep({depth}, [1.0, 2.0]) }}
   println(t)
 }}
 "#
@@ -1388,7 +1581,7 @@ fn main() effects {{ Console }} {{
             if trapped {
                 continue;
             }
-            assert_eq!(out, "150\n");
+            assert_eq!(out, "30\n");
             assert!(n <= 3, "{depth}: {n}");
             refused += 1;
         }

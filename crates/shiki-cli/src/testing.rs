@@ -16,6 +16,9 @@ use std::{
 };
 
 /// Options that only `shiki test` accepts.
+/// A test that never returns fails after this long instead of hanging the run.
+pub(crate) const DEFAULT_TIMEOUT_MS: u32 = 10_000;
+
 #[derive(Default)]
 pub(crate) struct Options {
     /// Run tests whose reported name contains this text.
@@ -24,7 +27,8 @@ pub(crate) struct Options {
     pub update: bool,
     /// Write a JUnit XML report to this file.
     pub junit: Option<PathBuf>,
-    /// The default timeout of each test and hook invocation.
+    /// The timeout of each test and hook invocation without
+    /// `@test(timeout_ms = N)`; [`DEFAULT_TIMEOUT_MS`] when not given.
     pub timeout_ms: Option<u32>,
     /// Run only the tests that failed in the previous recorded run.
     #[cfg(not(target_family = "wasm"))]
@@ -204,7 +208,7 @@ pub(crate) fn run(
     }
     #[allow(unused_mut)]
     let mut run_options = TestOptions {
-        timeout_ms: options.timeout_ms,
+        timeout_ms: Some(options.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS)),
         ..Default::default()
     };
     #[cfg(not(target_family = "wasm"))]
@@ -400,6 +404,10 @@ fn summary(outcomes: &[Outcome<'_>], sources: &[(String, String)], json: bool) {
     }
     // Edition 2026 wording first; new counts follow after semicolons so
     // that they never read as one more failed test name.
+    if outcomes.is_empty() {
+        eprintln!("no tests found; mark a function with @test");
+        return;
+    }
     let mut line = format!("{passed} test(s) passed");
     if !failures.is_empty() {
         line += &format!(", {} failed: {}", failures.len(), failures.join(", "));

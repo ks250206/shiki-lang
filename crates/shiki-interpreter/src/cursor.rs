@@ -23,7 +23,10 @@ enum Input<P> {
     Pending(Arc<Pipeline>),
     Zip(Box<Cursor<P>>, Box<Cursor<P>>, Option<u128>),
     Chain(Option<Box<Cursor<P>>>, Box<Cursor<P>>),
-    FlatMap(Box<Cursor<P>>, Value, Option<Box<Cursor<P>>>),
+    // A missing function flattens the items themselves.
+    FlatMap(Box<Cursor<P>>, Option<Value>, Option<Box<Cursor<P>>>),
+    // The recipe, the current pass, and whether it produced an item.
+    Cycle(Arc<Pipeline>, Box<Cursor<P>>, bool),
     Reverse(Arc<Pipeline>),
     Unfold(Option<Value>),
 }
@@ -43,7 +46,11 @@ impl<P> Cursor<P> {
         if let Source::Reverse(source) = &p.source
             && matches!(
                 source.source,
-                Source::Array(_) | Source::Chars(_) | Source::Range(_) | Source::Inclusive(_)
+                Source::Array(_)
+                    | Source::Chars(_)
+                    | Source::Range(_)
+                    | Source::Inclusive(_)
+                    | Source::Stepped { .. }
             )
             && source
                 .stages
@@ -61,7 +68,9 @@ impl<P> Cursor<P> {
             Source::Generator(name, args) => Input::Producer(vm.producer(name, args, span)),
             Source::Zip(a, b) => Input::Zip(child(a), child(b), upper_bound(b)),
             Source::Chain(a, b) => Input::Chain(Some(child(a)), child(b)),
-            Source::FlatMap(a, f) => Input::FlatMap(child(a), f.clone(), None),
+            Source::FlatMap(a, f) => Input::FlatMap(child(a), Some(f.clone()), None),
+            Source::Flatten(a) => Input::FlatMap(child(a), None, None),
+            Source::Cycle(a) => Input::Cycle(a.clone(), child(a), false),
             Source::Reverse(p) => Input::Reverse(p.clone()),
             Source::Unfold(state) => Input::Unfold(Some(state.clone())),
             source => Input::Items(owned_items(source, false), 0),
@@ -174,8 +183,24 @@ impl<P> Cursor<P> {
                 let Some(item) = outer.poll(vm, level)? else {
                     return Ok(None);
                 };
-                let (p, _) = vm.apply(function, vec![item], span)?.pipeline();
+                let inner_items = match function {
+                    Some(f) => vm.apply(f, vec![item], span)?,
+                    None => item,
+                };
+                let (p, _) = inner_items.pipeline();
                 *inner = Some(Self::pending(&p, span));
+            },
+            // An empty pass ends the cycle, so an empty input stays empty.
+            Input::Cycle(recipe, pass, produced) => loop {
+                if let Some(item) = pass.poll(vm, level)? {
+                    *produced = true;
+                    return Ok(Some(item));
+                }
+                if !std::mem::take(produced) {
+                    return Ok(None);
+                }
+                let finished = std::mem::replace(pass, Self::pending(recipe, span));
+                finished.close(vm)?;
             },
             Input::Reverse(p) => {
                 // A forward-only input must be finite. Buffer it only on
@@ -207,6 +232,7 @@ impl<P> Cursor<P> {
             Input::FlatMap(outer, _, inner) => inner
                 .map_or(Ok(()), |cursor| cursor.close(vm))
                 .and(outer.close(vm)),
+            Input::Cycle(_, pass, _) => pass.close(vm),
             _ => Ok(()),
         })
     }
@@ -253,6 +279,13 @@ fn owned_items(source: &Source, rev: bool) -> Box<dyn Iterator<Item = Value>> {
         }
         Source::Range(range) => direction(range.map(|n| Value::Lit(Literal::Int(n))), rev),
         Source::Inclusive(range) => direction(range.map(|n| Value::Lit(Literal::Int(n))), rev),
+        Source::Stepped { start, step, count } => direction(
+            (0..count).map(move |i| {
+                let n = i128::from(start) + i128::from(i) * i128::from(step);
+                Value::Lit(Literal::Int(n as i64))
+            }),
+            rev,
+        ),
         Source::Keys(map) | Source::Values(map) | Source::Entries(map) => {
             let mode = match source {
                 Source::Keys(_) => 0u8,
@@ -403,6 +436,7 @@ pub(crate) fn upper_bound(p: &Pipeline) -> Option<u128> {
         Source::Inclusive(r) => {
             Some((i128::from(*r.end()) - i128::from(*r.start()) + 1).max(0) as u128)
         }
+        Source::Stepped { count, .. } => Some(u128::from(*count)),
         Source::Reverse(before) => upper_bound(before),
         _ => None,
     };
@@ -427,6 +461,7 @@ pub(crate) fn exact_len(p: &Pipeline) -> Option<u128> {
         }
         Source::Range(r) => (i128::from(r.end) - i128::from(r.start)).max(0) as u128,
         Source::Inclusive(r) => (i128::from(*r.end()) - i128::from(*r.start()) + 1).max(0) as u128,
+        Source::Stepped { count, .. } => u128::from(*count),
         Source::Reverse(before) => exact_len(before)?,
         Source::Zip(a, b) => exact_len(a)?.min(exact_len(b)?),
         Source::Chain(a, b) => exact_len(a)?.checked_add(exact_len(b)?)?,

@@ -537,7 +537,10 @@ fn general_goals_are_never_labelled_beyond_the_evidence() {
     assert_eq!(report["code"], "SHK-K002");
     let reason = report["reason"].as_str().unwrap();
     assert!(reason.contains("Lean: unavailable"), "{reason}");
-    assert!(reason.contains("proof tree: Z3 unavailable"), "{reason}");
+    assert!(
+        reason.contains("proof tree: z3 not found on PATH"),
+        "{reason}"
+    );
     // An unavailable alternative solver degrades cleanly.
     let out = run(
         &src,
@@ -550,7 +553,7 @@ fn general_goals_are_never_labelled_beyond_the_evidence() {
         report["reason"]
             .as_str()
             .unwrap()
-            .contains("solver cvc5: unavailable")
+            .contains("solver cvc5 not found on PATH; install cvc5")
     );
 }
 
