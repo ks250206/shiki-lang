@@ -1084,6 +1084,44 @@ fn native_lowering_moves_last_uses_of_plain_data() {
     assert!(!closures.contains("&mut v6673"));
 }
 
+/// `shiki build --target wasm --explain` names the WASM path the same way as
+/// the native one (ADR 0155).
+#[test]
+#[ignore = "requires rustc and wasm32-wasip1 (run in CI)"]
+fn explain_describes_the_wasm_path() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("w.shiki");
+    let out_file = dir.path().join("w.wasm");
+    let (path, out_path) = (file.to_str().unwrap(), out_file.to_str().unwrap());
+    let build = |source: &str| {
+        fs::write(&file, source).unwrap();
+        let out = cli(&[
+            "build",
+            path,
+            "--target",
+            "wasm",
+            "--explain",
+            "-o",
+            out_path,
+        ]);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    assert_eq!(
+        build("fn main() effects { Console } { println(1) }\n"),
+        "note[SHK-B004]: WASM uses the direct path\n"
+    );
+    let full = build(
+        "fn f(x: Int) -> Int requires x > 0 { x }\nfn main() effects { Console } { println(f(1)) }\n",
+    );
+    assert!(
+        full.starts_with(&format!(
+            "{path}:1:4: note[SHK-B004]: WASM uses the full runtime because of contracts"
+        )),
+        "{full}"
+    );
+}
+
 /// `shiki build --explain` reports each update that copies, with the reason,
 /// as text and as JSON Lines, after the unchanged SHK-B004 note.
 #[test]
