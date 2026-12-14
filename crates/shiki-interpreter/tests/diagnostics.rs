@@ -908,8 +908,33 @@ fn methods_and_temperatures_name_the_fix() {
         message(sum),
         (
             "SHK-T010",
-            "cannot add two temperatures (Kelvin, Celsius or Fahrenheit); subtract them for a temperature difference, or add a DeltaKelvin, DeltaCelsius or DeltaFahrenheit".into()
+            "cannot add two temperatures (Celsius + Celsius); subtract them for a temperature difference, or add a DeltaKelvin, DeltaCelsius or DeltaFahrenheit".into()
         )
+    );
+    // #190: a temperature on a shifted scale cannot be scaled; Kelvin can.
+    for scaled in [
+        "t * 2.0",
+        "2.0 * t",
+        "1.0 / t",
+        "t.powi(2)",
+        "Quantity[F64, Joule / Kelvin](1.0) * t",
+    ] {
+        let program = format!(
+            "fn main() effects {{ Console }} {{\n  let t = Quantity[F64, Celsius](20.0)\n  println({scaled})\n}}"
+        );
+        assert_eq!(
+            message(&program),
+            (
+                "SHK-T010",
+                "a Celsius temperature cannot be multiplied, divided or raised to a power, because 0 Celsius is not absolute zero; convert it to Kelvin first (let t: Quantity[F64, Kelvin] = ...), or use DeltaCelsius for a temperature difference".into()
+            ),
+            "{scaled}"
+        );
+    }
+    let mixed = "fn main() effects { Console } {\n  println(Quantity[F64, Meter](1.0) + Quantity[F64, Fahrenheit](1.0))\n}";
+    assert_eq!(
+        message(mixed).1,
+        "incompatible quantities: Meter + Fahrenheit"
     );
     let range = "fn main() effects { Console } {\n  let x: U8 = 3\n  println(x + 256)\n}";
     assert_eq!(

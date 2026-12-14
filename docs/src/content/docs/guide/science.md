@@ -57,7 +57,7 @@ fn main() effects { Console } {
   let conductivity = Quantity[F64, SiemensPerMeter](0.12)
   println(conductivity.format_unit(Milli[Siemens] / Centi[Meter], 3))
 
-  let temperature = Quantity[F64, Celsius](25.0)
+  let temperature: Quantity[F64, Kelvin] = Quantity[F64, Celsius](25.0)
   let energy = physics.k_B() * temperature
   println(energy)
   println(energy.format_unit(eV, 5))
@@ -108,7 +108,7 @@ fn main() effects { Console } {
 20.0 °C
 ```
 
-`ice + room` や `rise.to(Celsius)` は型検査で拒否します。原点が異なる `Celsius` と `Fahrenheit` は単独で使います。積・商や接頭辞には `Kelvin` か温度差の単位を使ってください。型は次元だけを記録するため、`Celsius` の温度を積や商に使うと絶対温度（Kelvin）として計算します。物理量の積と商は SI に換算した値で計算し、計算結果の次元が温度だけになる場合は温度差として扱います。
+`ice + room` や `rise.to(Celsius)` は型検査で拒否します。原点が異なる `Celsius` と `Fahrenheit` は単独で使います。積・商や接頭辞には `Kelvin` か温度差の単位を使ってください。`Celsius` と `Fahrenheit` で書いた温度は 0 度が絶対零度ではないため、積・商・累乗（`t * 2.0`、`k_B * t`、`t.powi(2)`）は `SHK-T010` になります。絶対温度として計算するときは、`let t: Quantity[F64, Kelvin] = Quantity[F64, Celsius](25.0)` のように `Kelvin` の型に入れてから使います（値は同じで、型が絶対温度であることを示します）。温度の和などの診断は、書いた単位名（`Celsius + Celsius`）で示します。物理量の積と商は SI に換算した値で計算し、計算結果の次元が温度だけになる場合は温度差として扱います。
 
 ## 物理量の平方根・整数乗と定数
 

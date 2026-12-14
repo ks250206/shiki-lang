@@ -636,12 +636,24 @@ impl std::fmt::Display for Text {
 
 /// Canonical SI dimensions. A temperature reading is an affine point, while
 /// a difference (and the K in a product such as J/K) is a linear quantity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct Dimension {
     /// Exponents in kg, m, s, A, K, mol, cd order.
     pub exponents: [i16; 7],
     pub absolute: bool,
+    /// `Celsius` or `Fahrenheit` when a temperature was written in a unit
+    /// whose zero is not absolute zero. Its value is still kept in Kelvin
+    /// and the type equals the Kelvin type, but a product, quotient or
+    /// power of it is rejected and messages name it (#190).
+    pub origin: Option<&'static str>,
 }
+
+impl PartialEq for Dimension {
+    fn eq(&self, other: &Self) -> bool {
+        self.exponents == other.exponents && self.absolute == other.absolute
+    }
+}
+impl Eq for Dimension {}
 
 const UNITS: &[(&str, [i16; 7])] = &[
     ("One", [0, 0, 0, 0, 0, 0, 0]),
@@ -675,6 +687,7 @@ impl Dimension {
         UNITS.iter().find(|(n, _)| *n == name).map(|(_, e)| Self {
             exponents: *e,
             absolute: s == "Kelvin",
+            origin: None,
         })
     }
     pub fn pow(self, n: i16) -> Option<Self> {
@@ -683,12 +696,16 @@ impl Dimension {
             *e = e.checked_mul(n)?;
         }
         result.absolute &= n == 1;
+        if n != 1 {
+            result.origin = None;
+        }
         Some(result)
     }
     pub fn sqrt(self) -> Option<Self> {
         self.exponents.iter().all(|e| e % 2 == 0).then(|| Self {
             exponents: self.exponents.map(|e| e / 2),
             absolute: false,
+            origin: None,
         })
     }
     pub fn combine(self, op: &str, other: Self) -> Option<Self> {
@@ -701,7 +718,19 @@ impl Dimension {
                 (true, "-", true) => false,
                 _ => self.absolute || other.absolute,
             };
-            return Some(Self { absolute, ..self });
+            // A temperature moved by a difference keeps its written unit.
+            let origin = if !absolute {
+                None
+            } else if self.absolute {
+                self.origin
+            } else {
+                other.origin
+            };
+            return Some(Self {
+                absolute,
+                origin,
+                ..self
+            });
         }
         let mut v = self.exponents;
         for (a, b) in v.iter_mut().zip(other.exponents) {
@@ -714,7 +743,15 @@ impl Dimension {
         Some(Self {
             exponents: v,
             absolute: false,
+            origin: None,
         })
+    }
+}
+impl Dimension {
+    /// The unit as the program wrote it, for messages: `Celsius` for a
+    /// temperature written in Celsius, otherwise the canonical name (#190).
+    pub fn written(&self) -> String {
+        self.origin.map_or_else(|| self.to_string(), str::to_owned)
     }
 }
 impl std::fmt::Display for Dimension {
@@ -1320,6 +1357,7 @@ impl Numeric {
             _ => Dimension {
                 exponents: [0; 7],
                 absolute: false,
+                origin: None,
             },
         };
         if matches!(self, Self::Tensor(..)) || matches!(other, Self::Tensor(..)) {

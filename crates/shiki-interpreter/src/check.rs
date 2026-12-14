@@ -1700,7 +1700,21 @@ fn missing_method(name: &Name, ty: &Ty) -> Option<Diagnostic> {
     })
 }
 
+/// SHK-T010 for scaling a temperature written in Celsius or Fahrenheit (#190).
+fn shifted_temperature(unit: &str, span: Span) -> Diagnostic {
+    Diagnostic::new(
+        "SHK-T010",
+        span,
+        format!(
+            "a {unit} temperature cannot be multiplied, divided or raised to a power, because 0 {unit} is not absolute zero; convert it to Kelvin first (let t: Quantity[F64, Kelvin] = ...), or use Delta{unit} for a temperature difference"
+        ),
+    )
+}
+
 fn quantity_power(dim: Dimension, exponent: &Expr) -> Fallible<Ty> {
+    if let Some(unit) = dim.origin {
+        return Err(shifted_temperature(unit, exponent.span));
+    }
     let fail = || {
         Diagnostic::new(
             "SHK-T010",
@@ -4257,6 +4271,9 @@ impl Checker<'_> {
                 }
             }
             (Ty::Numeric(Numeric::Quantity(dim)), "sqrt") => {
+                if let Some(unit) = dim.origin {
+                    return Err(shifted_temperature(unit, name.span));
+                }
                 let result = dim.sqrt().ok_or_else(|| {
                     Diagnostic::new(
                         "SHK-T010",
@@ -4842,6 +4859,17 @@ impl Checker<'_> {
                 return self.lift(op, &ra, &rb, right.span);
             }
         }
+        // A temperature written in Celsius or Fahrenheit is a point on a
+        // shifted scale: scaling it has no physical meaning (#190).
+        if matches!(op, "*" | "/" | "**") {
+            for (ty, side) in [(&a, left), (&b, right)] {
+                if let Ty::Numeric(Numeric::Quantity(d)) = ty
+                    && let Some(unit) = d.origin
+                {
+                    return Err(shifted_temperature(unit, side.span));
+                }
+            }
+        }
         if let Ty::Numeric(Numeric::Quantity(x)) = &a {
             if op == "**" {
                 return quantity_power(*x, right);
@@ -4853,11 +4881,11 @@ impl Checker<'_> {
                     // Celsius and Fahrenheit are Kelvin temperatures with an
                     // offset; the type keeps only the dimension.
                     let message = if x.absolute && y.absolute && op == "+" {
-                        "cannot add two temperatures (Kelvin, Celsius or Fahrenheit); subtract them for a temperature difference, or add a DeltaKelvin, DeltaCelsius or DeltaFahrenheit".to_owned()
+                        format!("cannot add two temperatures ({} + {}); subtract them for a temperature difference, or add a DeltaKelvin, DeltaCelsius or DeltaFahrenheit", x.written(), y.written())
                     } else if !x.absolute && y.absolute && op == "-" {
-                        "cannot subtract a temperature from a temperature difference; write temperature - difference".to_owned()
+                        format!("cannot subtract a temperature from a temperature difference ({} - {}); write temperature - difference", x.written(), y.written())
                     } else {
-                        format!("incompatible quantities: {x} {op} {y}")
+                        format!("incompatible quantities: {} {op} {}", x.written(), y.written())
                     };
                     Diagnostic::new("SHK-T010", right.span, message)
                 })?;

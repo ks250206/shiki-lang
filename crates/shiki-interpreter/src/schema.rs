@@ -451,7 +451,7 @@ impl Shape {
                     None => "None".into(),
                 };
                 format!(
-                    "Quantity{{dim:Dimension{{exponents:{:?},absolute:{}}},unit:{unit_src}}}",
+                    "Quantity{{dim:Dimension{{exponents:{:?},absolute:{},origin:None}},unit:{unit_src}}}",
                     dim.exponents, dim.absolute
                 )
             }

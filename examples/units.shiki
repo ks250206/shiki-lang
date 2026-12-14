@@ -13,7 +13,7 @@ fn main() effects { Console } {
   let conductivity = Quantity[F64, SiemensPerMeter](0.12)
   println(conductivity.format_unit(Milli[Siemens] / Centi[Meter], 3))
 
-  let temperature = Quantity[F64, Celsius](25.0)
+  let temperature: Quantity[F64, Kelvin] = Quantity[F64, Celsius](25.0)
   let energy = physics.k_B() * temperature
   println(energy)
   println(energy.format_unit(eV, 5))
