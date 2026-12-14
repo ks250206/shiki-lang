@@ -863,6 +863,31 @@ fn native_map_and_set_self_updates_lower_in_place() {
     }
 }
 
+/// ADR 0127: native code inserts into a local array and appends to a local
+/// string in place instead of rebuilding the whole value.
+#[test]
+fn native_insert_and_string_append_lower_in_place() {
+    let program = shiki_syntax::parse(
+        r#"fn main() effects { Console } {
+          let mut xs: Array[Int] = []
+          let mut s = ""
+          for i in 0..<3 {
+            xs = xs.insert(xs.len(), i)
+            s += "x"
+          }
+          println(xs)
+          println(s)
+        }"#,
+    )
+    .unwrap();
+    let (code, _) = shiki_interpreter::check(&program)
+        .unwrap()
+        .lower_native()
+        .unwrap();
+    assert!(code.contains(".insert_in_place(&k,v,"), "{code}");
+    assert!(code.contains(".string_append_in_place(arg)"), "{code}");
+}
+
 /// ADR 0105: native code moves a local at its last use, so a uniquely
 /// owned value is updated in place; shared and resource-holding values are
 /// still cloned. (`xs` is `v7873`, `ys` is `v7973` and `fs` is `v6673`.)

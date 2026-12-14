@@ -731,9 +731,10 @@ impl Lower<'_> {
                         self.expr(rhs)
                     ),
                     crate::eval::SelfMut::Method(method, args) if args.len() == 2 => format!(
-                        "{{let k={};let v={};match &{id}{{V::Map(..)=>{{{id}.map_insert_in_place(k,v,{:?})?;}},V::EnumMap(..)=>{{{id}.enum_map_set_in_place(k,v,{:?})?;}},_=>{{{id}=method({id}.clone(),{method:?},vec![k,v],d,{:?})?;}}}}}}",
+                        "{{let k={};let v={};match &{id}{{V::Map(..)=>{{{id}.map_insert_in_place(k,v,{:?})?;}},V::EnumMap(..)=>{{{id}.enum_map_set_in_place(k,v,{:?})?;}},V::Array(..) if {method:?}==\"insert\"=>{{{id}.insert_in_place(&k,v,{:?})?;}},_=>{{{id}=method({id}.clone(),{method:?},vec![k,v],d,{:?})?;}}}}}}",
                         self.expr(&args[0]),
                         self.expr(&args[1]),
+                        rhs.span,
                         rhs.span,
                         rhs.span,
                         rhs.span
@@ -765,6 +766,18 @@ impl Lower<'_> {
                         }
                     }
                 }
+            }
+            // `s += t` appends to the local's own string (ADR 0127), as
+            // `Vm::statement` does.
+            Statement::Assign(n, path, op, rhs)
+                if op == "+=" && path.is_empty() && crate::eval::cannot_assign(rhs) =>
+            {
+                let id = local(&n.text);
+                let general = self.binary("old", "+", "arg", n.span);
+                format!(
+                    "{{let arg={};if matches!((&{id},&arg),(V::Lit(Literal::String(_)),V::Lit(Literal::String(_)))){{{id}.string_append_in_place(arg);}}else{{let old={id}.clone();{id}={general};}}}}",
+                    self.expr(rhs)
+                )
             }
             // `x.f[i] = x.f[i].push(v)`: the same order and fallback as
             // `Vm::mutate_place` (ADR 0105).
