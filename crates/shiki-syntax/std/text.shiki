@@ -16,14 +16,22 @@ fn slice_chars(cs: Array[Char], start: Int, end: Int) -> String {
   parts.join("")
 }
 
-// A combining mark (general category Mn/Me in the common blocks) belongs to
-// the preceding character: it never starts or splits a word.
+// A nonspacing combining mark (general category Mn/Me in the common
+// blocks): it takes no column and belongs to the preceding character.
 fn is_combining(c: Char) -> Bool {
   (c >= '\u{0300}' && c <= '\u{036F}') ||
   (c >= '\u{0483}' && c <= '\u{0489}') ||
   (c >= '\u{0591}' && c <= '\u{05BD}') ||
+  c == '\u{05BF}' || c == '\u{05C1}' || c == '\u{05C2}' || c == '\u{05C4}' || c == '\u{05C5}' || c == '\u{05C7}' ||
   (c >= '\u{0610}' && c <= '\u{061A}') ||
   (c >= '\u{064B}' && c <= '\u{065F}') ||
+  c == '\u{0670}' || (c >= '\u{06D6}' && c <= '\u{06DC}') || (c >= '\u{06DF}' && c <= '\u{06E4}') ||
+  c == '\u{06E7}' || c == '\u{06E8}' || (c >= '\u{06EA}' && c <= '\u{06ED}') ||
+  (c >= '\u{0900}' && c <= '\u{0902}') || c == '\u{093A}' || c == '\u{093C}' ||
+  (c >= '\u{0941}' && c <= '\u{0948}') || c == '\u{094D}' || (c >= '\u{0951}' && c <= '\u{0957}') ||
+  c == '\u{0962}' || c == '\u{0963}' ||
+  (c >= '\u{0980}' && c <= '\u{0D7F}' && (indic_offset(c) == 0x3C || indic_offset(c) == 0x4D)) ||
+  c == '\u{0DCA}' ||
   (c >= '\u{0E31}' && c <= '\u{0E3A}' && c != '\u{0E32}' && c != '\u{0E33}') ||
   (c >= '\u{0E47}' && c <= '\u{0E4E}') ||
   (c >= '\u{1AB0}' && c <= '\u{1AFF}') ||
@@ -32,6 +40,33 @@ fn is_combining(c: Char) -> Bool {
   (c >= '\u{302A}' && c <= '\u{302F}') ||
   (c >= '\u{3099}' && c <= '\u{309A}') ||
   (c >= '\u{FE20}' && c <= '\u{FE2F}')
+}
+
+// Offset of a character in its 128-character Indic block (Devanagari to
+// Malayalam share the ISCII layout).
+fn indic_offset(c: Char) -> Int { c.to_int() % 128 }
+
+// Any combining mark (Mn, Mc, Me), including the spacing vowel signs,
+// viramas and nuktas of Indic and Southeast Asian scripts, or a zero
+// width (non-)joiner: part of the word around it, never the start of one.
+fn is_mark(c: Char) -> Bool {
+  if is_combining(c) || c == '\u{200C}' || c == '\u{200D}' { return true }
+  if c >= '\u{0900}' && c <= '\u{0D7F}' {
+    let o = indic_offset(c)
+    return o <= 0x03 || (o >= 0x3A && o <= 0x3C) || (o >= 0x3E && o <= 0x4F) ||
+      (o >= 0x51 && o <= 0x57) || o == 0x62 || o == 0x63 ||
+      (c >= '\u{0A70}' && c <= '\u{0A71}') || c == '\u{0A75}'
+  }
+  (c >= '\u{0D81}' && c <= '\u{0D83}') || (c >= '\u{0DCF}' && c <= '\u{0DDF}') ||
+  c == '\u{0DF2}' || c == '\u{0DF3}' ||
+  c == '\u{0EB1}' || (c >= '\u{0EB4}' && c <= '\u{0EBC}') || (c >= '\u{0EC8}' && c <= '\u{0ECE}') ||
+  (c >= '\u{0F71}' && c <= '\u{0F84}') || c == '\u{0F86}' || c == '\u{0F87}' ||
+  (c >= '\u{0F8D}' && c <= '\u{0FBC}') ||
+  (c >= '\u{102B}' && c <= '\u{103E}') || (c >= '\u{1056}' && c <= '\u{1059}') ||
+  (c >= '\u{105E}' && c <= '\u{1060}') || (c >= '\u{1062}' && c <= '\u{1064}') ||
+  (c >= '\u{1067}' && c <= '\u{106D}') || (c >= '\u{1071}' && c <= '\u{1074}') ||
+  (c >= '\u{1082}' && c <= '\u{108D}') || c == '\u{108F}' || (c >= '\u{109A}' && c <= '\u{109D}') ||
+  (c >= '\u{17B4}' && c <= '\u{17D3}')
 }
 
 // Accents on Latin, Greek and Cyrillic letters (the generic combining
@@ -44,28 +79,29 @@ fn is_accent(c: Char) -> Bool {
   (c >= '\u{FE20}' && c <= '\u{FE2F}')
 }
 
-fn is_word_char(c: Char) -> Bool { c.is_alphanumeric() || is_combining(c) }
+fn is_word_char(c: Char) -> Bool { c.is_alphanumeric() || is_mark(c) }
 
-// Words are maximal runs of letters, digits and combining marks (Unicode
-// classes, so non-ASCII words survive). `camel` also splits `fooBar` and
-// `HTTPServer`; with `strict` a lower-to-upper boundary splits only before
-// an uppercase letter that starts a capitalized word, so `wORLD` stays one
-// word.
+// Words are maximal runs of letters, digits, combining marks and zero
+// width joiners (Unicode classes, so non-ASCII words survive). Camel case
+// also splits `fooBar` and `HTTPServer`; with `strict` a single lowercase
+// letter followed by uppercase letters (`wORLD`) stays one word.
 fn words_of(s: String, strict: Bool) -> Array[String] {
   let cs = s.chars().collect()
   let mut words: Array[String] = []
   let mut start = -1
   for i in 0..<cs.len() {
     let c = cs[i]
-    if !is_word_char(c) || (start < 0 && is_combining(c)) {
+    if !is_word_char(c) || (start < 0 && is_mark(c)) {
       if start >= 0 {
         words = words.push(slice_chars(cs, start, i))
         start = -1
       }
     } else {
       let next_lower = i + 1 < cs.len() && cs[i + 1].is_lowercase()
+      // With `strict`, only a single lowercase letter before an uppercase
+      // run (`wORLD`, `iPHONE`) keeps it in the word.
       let split_camel = start >= 0 && c.is_uppercase() && i > 0 && (
-        (cs[i - 1].is_lowercase() && (!strict || next_lower || i + 1 == cs.len() || !is_word_char(cs[i + 1]))) ||
+        (cs[i - 1].is_lowercase() && (!strict || i - start > 1 || next_lower || i + 1 == cs.len() || !is_word_char(cs[i + 1]))) ||
         (cs[i - 1].is_uppercase() && next_lower)
       )
       if split_camel {
@@ -184,10 +220,12 @@ pub fn dedent(s: String) -> String {
 // zero-width characters, variation selectors and control characters take
 // none.
 fn char_display_width(c: Char) -> Int {
-  if c < ' ' || (c >= '\u{7F}' && c < '\u{A0}') { return 0 }
+  if c < ' ' || (c >= '\u{7F}' && c < '\u{A0}') || c == '\u{AD}' { return 0 }
   if c < '\u{300}' { return 1 }
   if is_combining(c) { return 0 }
-  if c == '\u{AD}' || (c >= '\u{200B}' && c <= '\u{200F}') || (c >= '\u{2060}' && c <= '\u{2064}') { return 0 }
+  if (c >= '\u{200B}' && c <= '\u{200F}') || (c >= '\u{2060}' && c <= '\u{2064}') { return 0 }
+  // Hangul medial vowels and final consonants join the preceding syllable.
+  if (c >= '\u{1160}' && c <= '\u{11FF}') || (c >= '\u{D7B0}' && c <= '\u{D7FF}') { return 0 }
   if (c >= '\u{FE00}' && c <= '\u{FE0F}') || (c >= '\u{E0100}' && c <= '\u{E01EF}') || c == '\u{FEFF}' { return 0 }
   if c >= '\u{1F3FB}' && c <= '\u{1F3FF}' { return 0 }
   if c >= '\u{1100}' && c <= '\u{115F}' { return 2 }
@@ -231,19 +269,31 @@ fn emoji_symbol_width(c: Char) -> Int {
   if wide { 2 } else { 1 }
 }
 
-// Columns a terminal uses for `s`. A character joined to the previous one
-// with ZERO WIDTH JOINER (an emoji ZWJ sequence such as a family) adds no
-// further width.
+// Columns a terminal uses for `s`. A character joined to a wide one with
+// ZERO WIDTH JOINER (an emoji ZWJ sequence such as a family) adds no
+// further width, and VARIATION SELECTOR-16 after a symbol asks for the
+// two-column emoji presentation (`❤\u{FE0F}`).
 pub fn display_width(s: String) -> Int {
   let mut width = 0
+  let mut previous = ' '
+  let mut previous_width = 0
   let mut joined = false
   for c in s.chars() {
-    if joined {
+    let w = char_display_width(c)
+    if joined && w > 0 {
       joined = false
+    } else if c == '\u{FE0F}' && previous_width == 1 && previous >= '\u{203C}' {
+      width += 1
+      previous_width = 2
     } else {
-      width += char_display_width(c)
+      width += w
     }
-    if c == '\u{200D}' { joined = true }
+    if c == '\u{200D}' {
+      joined = previous_width == 2
+    } else if w > 0 {
+      previous = c
+      previous_width = w
+    }
   }
   width
 }

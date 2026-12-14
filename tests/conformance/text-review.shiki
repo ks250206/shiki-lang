@@ -1,0 +1,24 @@
+// std.text keeps camel-case acronyms, Indic marks and joiners in words and
+// measures display width; std.markdown keeps literal asterisks and
+// escapes; std.plot names the bad value (the same on every target).
+import std.text
+import std.markdown as md
+import std.plot as plot
+
+fn main() effects { Console } {
+  for s in ["getHTTPResponseCode", "MyURLParser", "hello wORLD", "iPHONE case", "XMLHttpRequest iPhone"] {
+    println((text.to_title_case(s), text.to_snake_case(s)))
+  }
+  println(text.to_snake_case("नमस्ते दुनिया"))
+  println(text.to_kebab_case("தமிழ் மொழி"))
+  println(text.slugify("می‌خواهم"))
+  for s in ["❤\u{FE0F}", "\u{AD}", "한\u{1161}", "👩🏽\u{200D}💻", "a\u{200D}b", "\u{200D}\u{200D}x", "नमस्ते"] {
+    println(text.display_width(s))
+  }
+  for s in ["a * b * c", "**_nested_**", "\\*lit\\* and \\\\", "__init__ and snake_case"] {
+    println((md.to_html(s), md.to_plain_text(s)))
+  }
+  let zero = 0.0
+  println(plot.auto_panel("x", "y", [plot.line("bad", ("", [1.0, 2.0]), ("", [1.0, zero / zero]))], false, false).map(fn(p: plot.Panel) { 1 }))
+  println(plot.auto_panel("x", "y", [plot.line("neg", ("", [1.0, 2.0]), ("", [1.0, -2.0]))], false, true).map(fn(p: plot.Panel) { 1 }))
+}

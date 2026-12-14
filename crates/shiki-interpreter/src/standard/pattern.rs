@@ -58,6 +58,61 @@ pub(crate) fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
     super::result(run(name, args, span), span)
 }
 
+/// Reject a replacement template that names a group the pattern lacks.
+/// `$name` takes the longest run of letters, digits and `_`, so `$1x`
+/// means a group named `1x`, not group 1 followed by `x`; without this
+/// check it would silently expand to "".
+fn check_template(regex: &Regex, template: &str) -> Result<(), String> {
+    let bytes = template.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'$' {
+            i += 1;
+            continue;
+        }
+        if bytes.get(i + 1) == Some(&b'$') {
+            i += 2;
+            continue;
+        }
+        let (name, braced, next) = if bytes.get(i + 1) == Some(&b'{') {
+            match template[i + 2..].find('}') {
+                Some(end) => (&template[i + 2..i + 2 + end], true, i + 3 + end),
+                None => ("", true, i + 1),
+            }
+        } else {
+            let end = template[i + 1..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .map_or(template.len(), |k| i + 1 + k);
+            (&template[i + 1..end], false, end)
+        };
+        i = next.max(i + 1);
+        if name.is_empty() {
+            continue;
+        }
+        let exists = match name.parse::<usize>() {
+            Ok(n) => n < regex.captures_len(),
+            Err(_) => regex.capture_names().flatten().any(|n| n == name),
+        };
+        if exists {
+            continue;
+        }
+        let digits = name.bytes().take_while(u8::is_ascii_digit).count();
+        return Err(if !braced && digits > 0 && digits < name.len() {
+            format!(
+                "no group named {name} in the replacement; write ${{{}}}{} for group {} followed by text",
+                &name[..digits],
+                &name[digits..],
+                &name[..digits]
+            )
+        } else if braced {
+            format!("no group ${{{name}}} in the pattern")
+        } else {
+            format!("no group ${name} in the pattern")
+        });
+    }
+    Ok(())
+}
+
 fn run(name: &str, args: &[V], span: Span) -> Data<V> {
     if name == "Regex.escape" {
         let raw = text(&args[0]);
@@ -118,6 +173,7 @@ fn run(name: &str, args: &[V], span: Span) -> Data<V> {
     };
     match name {
         "Regex.replace_expand" | "Regex.replace_all_expand" => {
+            check_template(&regex, replacement)?;
             let all = name == "Regex.replace_all_expand";
             let mut output = String::new();
             let mut start = 0;

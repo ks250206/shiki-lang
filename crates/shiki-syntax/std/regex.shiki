@@ -52,8 +52,10 @@ pub fn replace_all(pattern: String, text: String, replacement: String) -> Result
 }
 
 // Like `replace`, but the replacement is a template: `$1` or `${1}` is a
-// numbered group, `${name}` a named group, `$$` a literal `$`. A group that
-// did not participate expands to "".
+// numbered group, `$name` or `${name}` a named group, `$$` a literal `$`.
+// A name takes every following letter, digit and `_`, so write `${1}x` for
+// group 1 followed by `x` (`$1x` names a group `1x`). A group the pattern
+// does not have is an error; one that did not participate expands to "".
 pub fn replace_expand(pattern: String, text: String, template: String) -> Result[String, String] {
   Regex.replace_expand(pattern, text, template)
 }

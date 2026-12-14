@@ -111,9 +111,14 @@ fn extent(label: String, data: Array[Series], horizontal: Bool, log: Bool) -> Re
     if values.is_empty() || values.len() > MAX_POINTS {
       return Err("series '" + s.name + "' has " + values.len().to_string() + " coordinates; a series holds 1 to 65536 points")
     }
-    for v in values {
-      if !v.is_finite() || (log && v <= 0.0) {
-        return Err("invalid coordinate for axis")
+    let axis = if horizontal { "x" } else { "y" }
+    for i in 0..<values.len() {
+      let v = values[i]
+      if !v.is_finite() {
+        return Err("series '" + s.name + "': " + axis + " value " + i.to_string() + " (" + v.to_string() + ") is not finite")
+      }
+      if log && v <= 0.0 {
+        return Err("series '" + s.name + "': " + axis + " value " + i.to_string() + " (" + v.to_string() + ") is not positive on a log axis")
       }
       if first || v < lo { lo = v }
       if first || v > hi { hi = v }

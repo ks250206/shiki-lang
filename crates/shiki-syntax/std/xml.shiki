@@ -38,8 +38,12 @@ fn char_reference(body: Array[Char]) -> Option[Char] {
   // `body` is the text between `&#` and `;`.
   let hex = body.len() > 0 && (body[0] == 'x' || body[0] == 'X')
   let radix = if hex { 16 } else { 10 }
-  let first = if hex { 1 } else { 0 }
-  if first >= body.len() || body.len() - first > 8 { return None }
+  let mut first = if hex { 1 } else { 0 }
+  if first >= body.len() { return None }
+  // Leading zeros are allowed (`&#000065;`); they do not count toward
+  // the eight digits that bound the value.
+  while first + 1 < body.len() && body[first] == '0' { first += 1 }
+  if body.len() - first > 8 { return None }
   let mut code = 0
   for k in first..<body.len() {
     code = code * radix + body[k].to_digit(radix)?
@@ -66,7 +70,9 @@ fn decode_references(s: String, strict: Bool) -> Result[String, String] {
       continue
     }
     let mut j = i + 1
-    while j < n && j - i <= 12 && cs[j] != ';' && cs[j] != '&' { j += 1 }
+    // A reference name has no spaces or markup; each character is scanned
+    // for at most one `&`, so decoding stays linear.
+    while j < n && cs[j] != ';' && cs[j] != '&' && cs[j] != '<' && !cs[j].is_whitespace() { j += 1 }
     if j >= n || cs[j] != ';' {
       if strict { return Err("unescaped '&' in XML text; write &amp;") }
       run = run.push(c)
