@@ -896,7 +896,7 @@ fn if_let_proves_as_match_and_unmodeled_constructs_report_byte_ranges() {
         ("x.filter(fn(n:Int){n>0})", "Option"),
         ("x.map(fn(n:Int){n+1})", "Option"),
     ] {
-        let src = format!("// 式\nfn f(x:Option[Int]){{ {expression}; assert true }}");
+        let src = format!("// 式\nfn f(x:Option[Int]){{ let _ = {expression}; assert true }}");
         let out = run(&src, &["prove", "--profile", "strict"], true);
         assert!(!out.status.success());
         let row = &result(&out)["functions"][0];

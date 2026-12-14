@@ -177,10 +177,16 @@ pub(crate) enum FormatKind {
     Binary,
     /// `o`.
     Octal,
+    /// `g` or `G`: fixed or exponent notation, whichever is shorter for
+    /// the precision, without trailing zeros (ADR 0123).
+    General(bool),
+    /// `?`: the value as it appears nested in a collection, with strings
+    /// and characters quoted (ADR 0123).
+    Debug,
 }
 
-/// `[[fill]align][+][#][0][width][.precision][type]` (a subset of Rust's
-/// format specification).
+/// `[[fill]align][+][#][0][width][,|_][.precision][type]`, where width and
+/// precision may also be `N$`, the value of argument N (ADR 0123).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FormatSpec {
     pub fill: char,
@@ -191,6 +197,11 @@ pub(crate) struct FormatSpec {
     pub zero: bool,
     pub width: usize,
     pub precision: Option<usize>,
+    /// The arguments that supply the width and precision (`{:1$.2$}`).
+    pub width_arg: Option<usize>,
+    pub precision_arg: Option<usize>,
+    /// `,` or `_` between groups of digits.
+    pub group: Option<char>,
     pub kind: FormatKind,
 }
 
@@ -213,6 +224,9 @@ impl FormatSpec {
             zero: false,
             width: 0,
             precision: None,
+            width_arg: None,
+            precision_arg: None,
+            group: None,
             kind: FormatKind::Display,
         };
         let is_align = |c: char| matches!(c, '<' | '>' | '^');
@@ -238,25 +252,50 @@ impl FormatSpec {
             out.alternate = true;
             rest = r;
         }
-        if let Some(r) = rest.strip_prefix('0') {
+        // `0$` takes the width from argument 0, as in Rust; it is not the
+        // zero flag.
+        if let Some(r) = rest.strip_prefix('0')
+            && !r.starts_with('$')
+        {
             out.zero = true;
             rest = r;
         }
         let digits = |s: &str| s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
         let n = digits(rest);
         if n > 0 {
-            out.width = rest[..n].parse().ok().filter(|&w| w <= LIMIT)?;
-            rest = &rest[n..];
+            if let Some(r) = rest[n..].strip_prefix('$') {
+                out.width_arg = Some(rest[..n].parse().ok()?);
+                rest = r;
+            } else {
+                out.width = rest[..n].parse().ok().filter(|&w| w <= LIMIT)?;
+                rest = &rest[n..];
+            }
+        }
+        if let Some(c @ (',' | '_')) = rest.chars().next() {
+            out.group = Some(c);
+            rest = &rest[1..];
         }
         if let Some(r) = rest.strip_prefix('.') {
             let n = digits(r);
             if n == 0 {
                 return None;
             }
-            out.precision = Some(r[..n].parse().ok().filter(|&p| p <= 18)?);
-            rest = &r[n..];
+            if let Some(after) = r[n..].strip_prefix('$') {
+                out.precision_arg = Some(r[..n].parse().ok()?);
+                out.precision = Some(0);
+                rest = after;
+            } else {
+                out.precision = Some(r[..n].parse().ok().filter(|&p| p <= 18)?);
+                rest = &r[n..];
+            }
         }
         out.kind = match rest {
+            "?" if out.precision.is_some() || out.plus || out.alternate || out.zero => {
+                return None;
+            }
+            "?" => FormatKind::Debug,
+            "g" => FormatKind::General(false),
+            "G" => FormatKind::General(true),
             "" if out.precision.is_some() => FormatKind::Fixed,
             "" => FormatKind::Display,
             "f" => FormatKind::Fixed,
@@ -269,7 +308,43 @@ impl FormatSpec {
             "o" => FormatKind::Octal,
             _ => return None,
         };
+        // Groups of three decimal digits, or `_` between groups of four
+        // binary, octal or hexadecimal digits; never with zero padding.
+        if let Some(group) = out.group {
+            let radix = matches!(
+                out.kind,
+                FormatKind::Hex(_) | FormatKind::Binary | FormatKind::Octal
+            );
+            if out.zero
+                || matches!(out.kind, FormatKind::Exponent(_) | FormatKind::Debug)
+                || (radix && group == ',')
+            {
+                return None;
+            }
+        }
         Some(out)
+    }
+
+    /// The spec with its width and precision arguments filled in, or None
+    /// when one is not an Int in range.
+    fn resolve(&self, values: &[V]) -> Option<Self> {
+        let mut spec = *self;
+        let arg = |i: usize, limit: usize| match values.get(i)? {
+            V::Lit(L::Int(n)) => usize::try_from(*n).ok().filter(|&n| n <= limit),
+            // Any integer type, as the checker and JavaScript accept.
+            V::Lit(L::Fixed(x)) => x
+                .to_int()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n <= limit),
+            _ => None,
+        };
+        if let Some(i) = self.width_arg {
+            spec.width = arg(i, LIMIT)?;
+        }
+        if let Some(i) = self.precision_arg {
+            spec.precision = Some(arg(i, 18)?);
+        }
+        Some(spec)
     }
 
     /// Whether a value of this class can fill the field.
@@ -279,9 +354,16 @@ impl FormatSpec {
             FormatKind::Hex(_) | FormatKind::Binary | FormatKind::Octal
         );
         match self.kind {
-            FormatKind::Fixed | FormatKind::Exponent(_) => class == FormatClass::Float,
+            FormatKind::Fixed | FormatKind::Exponent(_) | FormatKind::General(_) => {
+                class == FormatClass::Float
+            }
+            FormatKind::Debug => true,
             _ if radix => class == FormatClass::Integer,
-            _ => !self.alternate && (class != FormatClass::Other || !(self.plus || self.zero)),
+            _ => {
+                !self.alternate
+                    && (class != FormatClass::Other
+                        || !(self.plus || self.zero || self.group.is_some()))
+            }
         }
     }
 }
@@ -332,18 +414,72 @@ pub(crate) fn parse_template(template: &str) -> Option<Vec<Piece<'_>>> {
 }
 
 /// Whether the fields of a parsed template use exactly the arguments
-/// `0..count`, each at least once.
+/// `0..count`, each at least once, as a value, width or precision.
 pub(crate) fn uses_all(pieces: &[Piece<'_>], count: usize) -> bool {
     let mut used = vec![false; count];
     for piece in pieces {
-        if let Piece::Field(i, _) = piece {
-            match used.get_mut(*i) {
-                Some(u) => *u = true,
-                None => return false,
+        if let Piece::Field(i, spec) = piece {
+            for i in [Some(*i), spec.width_arg, spec.precision_arg]
+                .into_iter()
+                .flatten()
+            {
+                match used.get_mut(i) {
+                    Some(u) => *u = true,
+                    None => return false,
+                }
             }
         }
     }
     used.into_iter().all(|u| u)
+}
+
+/// `{:g}`: `x` with `precision` significant digits (6 by default), in
+/// exponent notation when its exponent is below -4 or at least the
+/// precision, without trailing zeros unless `#` keeps them.
+fn general(x: f64, precision: Option<usize>, upper: bool, keep: bool) -> String {
+    let p = precision.unwrap_or(6).max(1);
+    let scientific = format!("{x:.*e}", p - 1);
+    let (mantissa, exponent) = scientific.split_once('e').unwrap();
+    let exponent: i64 = exponent.parse().unwrap();
+    let trim = |s: &str| -> String {
+        if keep || !s.contains('.') {
+            s.to_owned()
+        } else {
+            s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        }
+    };
+    if exponent < -4 || exponent >= p as i64 {
+        let e = if upper { 'E' } else { 'e' };
+        format!("{}{e}{exponent}", trim(mantissa))
+    } else {
+        let decimals = (p as i64 - 1 - exponent).max(0) as usize;
+        trim(&format!("{x:.decimals$}"))
+    }
+}
+
+/// Insert `separator` between groups of `size` digits of the integer
+/// part: groups of 4 follow a radix prefix, groups of 3 end at the decimal
+/// point.
+fn grouped(digits: &str, separator: char, size: usize) -> String {
+    let prefix = if ["0x", "0b", "0o"].iter().any(|p| digits.starts_with(p)) {
+        2
+    } else {
+        0
+    };
+    let end = digits[prefix..]
+        .find(|c: char| !c.is_ascii_hexdigit() || (size == 3 && !c.is_ascii_digit()))
+        .map_or(digits.len(), |i| i + prefix);
+    let whole = &digits[prefix..end];
+    let mut out = String::with_capacity(digits.len() + whole.len() / size);
+    out.push_str(&digits[..prefix]);
+    for (i, c) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i).is_multiple_of(size) {
+            out.push(separator);
+        }
+        out.push(c);
+    }
+    out.push_str(&digits[end..]);
+    out
 }
 
 fn class_of(value: &V) -> FormatClass {
@@ -368,6 +504,48 @@ fn render_field(value: &V, spec: &FormatSpec) -> Option<(bool, String)> {
         None => (false, s),
     };
     let mut body = String::new();
+    let (negative, digits) = match spec.kind {
+        FormatKind::Debug => {
+            let _ = write!(body, "{}", crate::value::Nested(value));
+            (false, body)
+        }
+        FormatKind::General(upper) => {
+            let x = match value {
+                V::Lit(L::Narrow(_, x)) => *x,
+                _ => value.float()?,
+            };
+            if !x.is_finite() {
+                return None;
+            }
+            split(general(x, spec.precision, upper, spec.alternate))
+        }
+        _ => render_plain(value, spec, body, split)?,
+    };
+    Some(match spec.group {
+        // Exponent forms (`1e21` displayed) keep their digits.
+        Some(c) if !digits.contains(['e', 'E']) || matches!(spec.kind, FormatKind::Hex(_)) => {
+            let size = if matches!(
+                spec.kind,
+                FormatKind::Hex(_) | FormatKind::Binary | FormatKind::Octal
+            ) {
+                4
+            } else {
+                3
+            };
+            (negative, grouped(&digits, c, size))
+        }
+        _ => (negative, digits),
+    })
+}
+
+/// The fixed, exponent, radix and display forms of a field.
+fn render_plain(
+    value: &V,
+    spec: &FormatSpec,
+    mut body: String,
+    split: impl Fn(String) -> (bool, String),
+) -> Option<(bool, String)> {
+    use std::fmt::Write as _;
     Some(match spec.kind {
         FormatKind::Fixed | FormatKind::Exponent(_) => {
             let x = match value {
@@ -412,6 +590,7 @@ fn render_field(value: &V, spec: &FormatSpec) -> Option<(bool, String)> {
             }
             _ => split(value.to_string()),
         },
+        FormatKind::General(_) | FormatKind::Debug => unreachable!("rendered by render_field"),
     })
 }
 
@@ -433,7 +612,11 @@ fn write_field(value: &V, spec: &FormatSpec, out: &mut String) -> Option<()> {
     if spec.zero {
         // Zeros go between the sign (and radix prefix) and the digits.
         out.push_str(sign);
-        let digits_at = if spec.alternate { 2 } else { 0 };
+        let radix = matches!(
+            spec.kind,
+            FormatKind::Hex(_) | FormatKind::Binary | FormatKind::Octal
+        );
+        let digits_at = if spec.alternate && radix { 2 } else { 0 };
         out.push_str(&digits[..digits_at]);
         fill(out, pad, '0');
         out.push_str(&digits[digits_at..]);
@@ -456,7 +639,9 @@ pub(super) fn numeric_format(value: &V, spec: &str, span: Span) -> Fallible<V> {
         return optional(None, span);
     }
     let mut out = String::new();
-    let field = FormatSpec::parse(spec).and_then(|spec| write_field(value, &spec, &mut out));
+    let field = FormatSpec::parse(spec)
+        .filter(|spec| spec.width_arg.is_none() && spec.precision_arg.is_none())
+        .and_then(|spec| write_field(value, &spec, &mut out));
     optional(field.map(|()| text(out)), span)
 }
 
@@ -473,7 +658,9 @@ pub(super) fn format(args: &[V], span: Span) -> Fallible<V> {
         for piece in &pieces {
             match piece {
                 Piece::Text(t) => append(&mut out, t)?,
-                Piece::Field(i, spec) => write_field(&values[*i], spec, &mut out)?,
+                Piece::Field(i, spec) => {
+                    write_field(&values[*i], &spec.resolve(values)?, &mut out)?
+                }
             }
         }
         Some(text(out))

@@ -408,6 +408,34 @@ impl Checker<'_> {
             let result = self.conversion(value, &ty, text == "try_into", None, hint, span, here)?;
             return Ok(Resolved::Done(result));
         }
+        // Quantities, complex numbers and tensors display like println
+        // (ADR 0123).
+        // So do compound values whose components lack Display: the
+        // structural display needs no Display of the elements (ADR 0123).
+        let structural = text == "to_string"
+            && args.is_empty()
+            && match &ty {
+                Ty::Numeric(_) => true,
+                Ty::Array(_)
+                | Ty::Sized(..)
+                | Ty::Option(_)
+                | Ty::Result(..)
+                | Ty::Map(..)
+                | Ty::Set(_)
+                | Ty::Named(..) => {
+                    !self.has_method(&ty, text)
+                        && !ty.ambiguous()
+                        && self.globals.standard("Display")
+                        && !self.globals.implements(&ty, "Display", self.bounds)
+                }
+                _ => false,
+            };
+        if structural {
+            let span = here.map_or(method_name.span, |(_, s)| s);
+            let replacement = method(self.elaborated(base), "@to_string", span, vec![]);
+            self.record(here, replacement);
+            return Ok(Resolved::Done(Ty::String));
+        }
         if self.has_method(&ty, text) {
             return Ok(Resolved::No);
         }
@@ -483,6 +511,19 @@ impl Checker<'_> {
                         self.rewrites.insert(site(base), iterate);
                         return Ok(Resolved::Receiver(iterator));
                     }
+                }
+                // Every value has the structural display of println, so
+                // `to_string()` works without Display too (ADR 0123).
+                if text == "to_string"
+                    && args.is_empty()
+                    && !matches!(ty, Ty::Var(_) | Ty::Never)
+                    && crate::prelude::signature(&ty, text, |_| Ty::Unit).is_none()
+                    && !(matches!(ty, Ty::Named(..)) && self.field_type(&ty, method_name).is_ok())
+                {
+                    let span = here.map_or(method_name.span, |(_, s)| s);
+                    let replacement = method(self.elaborated(base), "@to_string", span, vec![]);
+                    self.record(here, replacement);
+                    return Ok(Resolved::Done(Ty::String));
                 }
                 return Ok(Resolved::No);
             }
@@ -1148,7 +1189,10 @@ impl Checker<'_> {
                 .methods
                 .get(n)
                 .is_some_and(|m| m.contains_key("@to_string")),
-            Ty::Param(p) => self.standard_bound(p, "Display"),
+            // A type parameter dispatches on the value, as `x.to_string()`
+            // does, so a generic function shows a value as its caller would
+            // (ADR 0123).
+            Ty::Param(_) => self.globals.standard("Display"),
             Ty::Dyn(t, _) => t == "Display",
             _ => false,
         };

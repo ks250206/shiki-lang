@@ -118,7 +118,7 @@ fn fallible_conversions_and_fixed_keys() {
         );
     }
     for bad in [
-        "1u8 + 1",
+        "1u8 + Int.MAX",
         "1u8 + 1i8",
         "0i128 == 0i64",
         "1.0f32 + 1.0",

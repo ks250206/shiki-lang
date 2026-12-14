@@ -14,13 +14,37 @@ fn main() effects { Console } {
     subtotal + 30
   }
   println(total)
-  assert { total; } == ()
 }
 ```
 
 ```text title="実行結果"
 330
 ```
+
+最後の式の後にセミコロンを書くと、その式は文になり、ブロックの値は `()` になります。
+
+## 値を捨てる文
+
+配列や `Map` の `push`・`insert`・`remove`、`sorted` などは元の値を変えず、新しい値を返します。戻り値を使わない `xs.push(2)` は何もしないので、型検査で `SHK-T015` になります。結果を同じ変数に代入してください。
+
+```shiki
+fn main() effects { Console } {
+  let mut xs = [1]
+  xs = xs.push(2)
+  let _ = xs.len() + 1
+  println(xs)
+}
+```
+
+```text title="実行結果"
+[1, 2]
+```
+
+```text
+error[SHK-T015]: the result of xs.push(...) is discarded: push returns a new Array[Int] and does not change xs; write `xs = xs.push(...)` to keep it
+```
+
+対象は、エフェクトを持たない組み込みの演算・メソッド・構築子・リテラルの値を文として捨てた場合です。`println` のようにエフェクトを持つ呼び出し、`Unit` を返す式、`?`・`return`・`break` や代入を含む式、アフィン型の値を消費する呼び出し、利用者が宣言した関数とメソッドの呼び出し（本体の契約や `assert` を確かめるためにも呼ぶため）は対象外です。意図して捨てるときは `let _ = 式` と書きます。
 
 文は改行かセミコロンで区切ります。括弧の中や、演算子の後のように式が続く位置では改行できます。
 

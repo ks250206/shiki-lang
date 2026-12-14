@@ -472,7 +472,8 @@ fn number(s: &str) -> (usize, Kind) {
 
 pub(crate) fn literal(token: Token, source: &str, negative: bool) -> Fallible<Literal> {
     let s = token.text(source);
-    let err = || Diagnostic::new("SHK-L002", token.span, "invalid or out-of-range literal");
+    let fail = |message: String| Diagnostic::new("SHK-L002", token.span, message);
+    let err = || fail("invalid or out-of-range literal".into());
     Ok(match token.kind {
         Kind::String if s.starts_with('r') => {
             let hashes = s[1..].bytes().take_while(|&b| b == b'#').count();
@@ -505,7 +506,13 @@ pub(crate) fn literal(token: Token, source: &str, negative: bool) -> Fallible<Li
                         text.push(c);
                         continue;
                     }
-                    text.push(match chars.next().ok_or_else(err)? {
+                    let escape = || {
+                        fail(
+                            "invalid escape; use \\n, \\r, \\t, \\0, \\\\, \\\", \\' or \\u{hex}"
+                                .into(),
+                        )
+                    };
+                    text.push(match chars.next().ok_or_else(escape)? {
                         'n' => '\n',
                         'r' => '\r',
                         't' => '\t',
@@ -519,24 +526,36 @@ pub(crate) fn literal(token: Token, source: &str, negative: bool) -> Fallible<Li
                                     Some(d) if d.is_ascii_hexdigit() && hex.len() < 6 => {
                                         hex.push(d)
                                     }
-                                    _ => return Err(err()),
+                                    _ => return Err(escape()),
                                 }
                             }
                             u32::from_str_radix(&hex, 16)
                                 .ok()
                                 .and_then(char::from_u32)
-                                .ok_or_else(err)?
+                                .ok_or_else(|| {
+                                    fail(format!("\\u{{{hex}}} is not a Unicode scalar value"))
+                                })?
                         }
-                        _ => return Err(err()),
+                        c => {
+                            return Err(fail(format!(
+                                "invalid escape \\{c}; use \\n, \\r, \\t, \\0, \\\\, \\\", \\' or \\u{{hex}}"
+                            )));
+                        }
                     });
                 }
                 text
             };
             if token.kind == Kind::Char {
                 let mut it = text.chars();
-                let c = it.next().ok_or_else(err)?;
+                let several = || {
+                    fail(
+                        "a Char literal holds exactly one character; use \"...\" for a String"
+                            .into(),
+                    )
+                };
+                let c = it.next().ok_or_else(several)?;
                 if it.next().is_some() {
-                    return Err(err());
+                    return Err(several());
                 }
                 Literal::Char(c)
             } else {
@@ -614,9 +633,24 @@ pub(crate) fn literal(token: Token, source: &str, negative: bool) -> Fallible<Li
                     Literal::Narrow(dtype, f)
                 }
             } else if let Some(w) = width {
-                Literal::Fixed(Box::new(w.parse(&repr, base).ok_or_else(err)?))
+                Literal::Fixed(Box::new(w.parse(&repr, base).ok_or_else(|| {
+                    fail(format!(
+                        "{}{s} is out of range for {} ({}..={})",
+                        if negative { "-" } else { "" },
+                        w.name(),
+                        w.limit("MIN").unwrap(),
+                        w.limit("MAX").unwrap()
+                    ))
+                })?))
             } else {
-                Literal::Int(i64::from_str_radix(&repr, base).map_err(|_| err())?)
+                Literal::Int(i64::from_str_radix(&repr, base).map_err(|_| {
+                    fail(format!(
+                        "{}{s} is out of range for Int ({}..={})",
+                        if negative { "-" } else { "" },
+                        i64::MIN,
+                        i64::MAX
+                    ))
+                })?)
             }
         }
         _ => Literal::Bool(s == "true"),

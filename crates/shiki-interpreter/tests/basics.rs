@@ -151,7 +151,9 @@ fn failures_have_checked_diagnostics() {
         (r#"format("{:05}",'a')"#, "SHK-T001"),
         (r#"format("{:.2x}",1)"#, "SHK-T001"),
         (r#"format("{:q}",1)"#, "SHK-T001"),
-        (r#"format("{}",[1])"#, "SHK-T001"),
+        // Every value formats with `{}` (ADR 0123); only number specs reject it.
+        (r#"format("{:x}",[1])"#, "SHK-T001"),
+        (r#"format("{:,}",[1])"#, "SHK-T001"),
         ("format()", "SHK-T002"),
         ("1.0.pow(2)", "SHK-T001"),
         (r#""a".pad_end(2,0)"#, "SHK-T001"),

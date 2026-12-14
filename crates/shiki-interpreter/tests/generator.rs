@@ -420,6 +420,10 @@ fn marker_words_do_not_steal_record_literals_or_macro_calls() {
         struct comptime { n: Int }
         struct defer { n: Int }
         struct yield { n: Int }
+        // A statement may start with a record literal; calling a declared
+        // method keeps its value from being a discarded pure expression.
+        impl yield { fn get(self: Self) -> Int { self.n } }
+        impl defer { fn get(self: Self) -> Int { self.n } }
         macro yield(x: Int) -> Int { x + 2 }
         fn ordinary(yield: Int) -> Int { yield + 1 }
         fn m() -> Int { yield!(5) }
@@ -428,8 +432,8 @@ fn marker_words_do_not_steal_record_literals_or_macro_calls() {
             yield { true }
         }
         fn main() effects { Console } {
-            yield { n: 1 };
-            defer { n: 1 };
+            yield { n: 1 }.get();
+            defer { n: 1 }.get();
             defer {}
             println(comptime { n: 1 }.n)
             println({ yield { /* field */
