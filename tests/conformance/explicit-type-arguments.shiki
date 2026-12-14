@@ -1,0 +1,39 @@
+// Explicit type arguments on a method call, on a type before an
+// associated function, and on a generic function used as a value; and the
+// expected type of a builder chain fixing the widths of its literals.
+struct Box[T] { v: T }
+
+impl[T] Box[T] {
+  fn of(v: T) -> Box[T] { Box { v: v } }
+  fn map[U](self: Self, f: fn(T) -> U) -> Box[U] { Box { v: f(self.v) } }
+  fn get(self: Self) -> T { self.v }
+}
+
+struct P { x: Int }
+
+@derive(Default)
+struct Pair[T] { a: T, b: T }
+
+fn id[T](x: T) -> T { x }
+
+fn first[T](xs: Array[T]) -> Option[T] { xs.get(0) }
+
+fn apply(f: fn(U8) -> U8, v: U8) -> U8 { f(v) }
+
+fn main() effects { Console } {
+  let b = Box.of(3)
+  let c = b.map[String](fn(x) { x.to_string() + "!" })
+  let d = Box[U8].of(200)
+  let e = Box.of(1).map[Box[Int]](fn(x) { Box.of(x) }).get().map[F64](fn(x) { x.to_f64() / 2.0 })
+  println((c, d, e, Box[String].of("s").get(), Box.of[Char]('z'), Pair[U8].default()))
+
+  let f = id[String]
+  let g = first[Array[U8]]
+  let h = id[P]
+  println((f("a"), g([[1u8, 2u8]]), h(P { x: 3 }), apply(id[U8], 200), [1, 2].iter().map(id[Int]).collect()))
+
+  let m: Map[U8, String] = Map.new().insert(250, "a").insert(5, "b")
+  let s: Set[U8] = Set.new().insert(200)
+  let keys: Array[U8] = m.keys().collect()
+  println((m, s, keys.iter().map(fn(k: U8) { k.wrapping_add(10) }).collect()))
+}

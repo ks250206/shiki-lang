@@ -246,7 +246,7 @@ impl Ty {
     }
     // Rebuild a type while substituting only the selected leaves. Declared
     // parameters are rigid inside a body and freshened at each call site.
-    fn substitute(&self, replace: &mut impl FnMut(&Ty) -> Option<Ty>) -> Ty {
+    pub(crate) fn substitute(&self, replace: &mut impl FnMut(&Ty) -> Option<Ty>) -> Ty {
         let mut sub = |t: &Ty| t.substitute(replace);
         match self {
             Self::Shape(dt, dims) => Self::tensor(*dt, dims.iter().map(sub).collect()),
@@ -491,6 +491,10 @@ impl Inference {
             Ty::Named(_, items) => items.iter().any(|t| self.fixed_payload(t)),
             // `Cell.new(200)` expected as `Cell[U8]` (ADR 0148).
             Ty::Shared("Cell", item) => self.fixed_payload(item),
+            // `Map.new().insert(1, "a")` expected as `Map[U8, String]`: the
+            // builder chain takes the widths from its start (ADR 0150).
+            Ty::Map(key, value) => self.fixed_payload(key) || self.fixed_payload(value),
+            Ty::Set(item) | Ty::Deque(item) | Ty::BinaryHeap(item) => self.fixed_payload(item),
             _ => false,
         }
     }

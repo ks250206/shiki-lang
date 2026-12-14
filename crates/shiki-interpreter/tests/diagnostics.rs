@@ -526,7 +526,8 @@ fn checker_messages_name_the_problem_and_the_fix() {
             "no associated function 'from' on Set; expected 'Set.new'",
         ),
         (
-            "@derive(Default)\nstruct Pair[T] { a: T, b: T }\nfn main() { let p = Pair[String].default() }",
+            // `Pair[String].default()` is a call (ADR 0150); the type alone is not a value.
+            "@derive(Default)\nstruct Pair[T] { a: T, b: T }\nfn main() { let p = Pair[String] }",
             "SHK-N001",
             "Pair is a type, not a value; write its type arguments on the binding",
         ),
@@ -756,11 +757,12 @@ fn messages_name_the_written_construct() {
             "unknown name 'base'; a nested fn does not capture the local variables of main: pass base as a parameter, or use a closure".into()
         )
     );
-    let generic = "fn id[T](x: T) -> T { x }\nfn main() effects { Console } { let f = id[String]\n println(f(\"a\")) }";
-    let (code, text) = message(generic);
+    // `id[String]` names an instance of a generic function (ADR 0150).
+    let plain = "fn id(x: String) -> String { x }\nfn main() effects { Console } { let f = id[String]\n println(f(\"a\")) }";
+    let (code, text) = message(plain);
     assert_eq!(code, "SHK-T002");
     assert!(
-        text.starts_with("type arguments are written only on calls, as id[String](...)"),
+        text.starts_with("id has no type parameters, so id[String] names nothing"),
         "{text}"
     );
 }
@@ -1364,6 +1366,77 @@ fn unsupported_trait_forms_say_what_to_write_instead() {
         ),
     ] {
         let (found, text) = message(src);
+        assert_eq!(found, code, "{src}: {text}");
+        assert!(text.contains(needle), "{src}: {text}");
+    }
+}
+
+#[test]
+fn explicit_type_arguments_and_deferred_syntax_explain_themselves() {
+    let generic = "fn id[T](x: T) -> T { x }\nfn main() effects { Console } { let f = id[String]\n println(f(\"a\")) }";
+    let program = load(generic, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "a\n");
+    let default = "@derive(Default)\nstruct Pair[T] { a: T, b: T }\nfn main() effects { Console } { println(Pair[U8].default()) }";
+    let program = load(default, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "Pair { a: 0, b: 0 }\n");
+    let boxed = "struct Box[T] { v: T }\nimpl[T] Box[T] {\n  fn of(v: T) -> Box[T] { Box { v: v } }\n  fn map[U](self: Self, f: fn(T) -> U) -> Box[U] { Box { v: f(self.v) } }\n  fn get(self: Self) -> T { self.v }\n}\n";
+    for (src, code, needle) in [
+        (
+            format!("{boxed}fn main() {{\n  let g = Box.of(1).get[Int]()\n}}"),
+            "SHK-T002",
+            "method 'get' has no type parameters of its own",
+        ),
+        (
+            format!("{boxed}fn main() {{\n  let g = Box.of(1).map[String](fn(x: Int) {{ x }})\n}}"),
+            "SHK-T001",
+            "expected String, found Int",
+        ),
+        (
+            "fn main() {\n  let s = [1].iter().map[String](fn(x: Int) { x.to_string() }).collect()\n}".into(),
+            "SHK-T002",
+            "explicit type arguments are supported on methods declared in an impl of a user type",
+        ),
+        (
+            format!("{boxed}fn main() {{\n  let d = Box[U8].of(300)\n}}"),
+            "SHK-T001",
+            "out of range for U8",
+        ),
+        (
+            "fn pair[A, B](a: A, b: B) -> (A, B) { (a, b) }\nfn main() {\n  let p = pair[Int]\n}".into(),
+            "SHK-T002",
+            "pair takes 2 type arguments",
+        ),
+        (
+            "fn main() {\n  let m: Map[U8, String] = Map.new().insert(300, \"a\")\n}".into(),
+            "SHK-T001",
+            "integer literal 300 is out of range for U8",
+        ),
+        (
+            "pub import geo.{P}\nfn main() {}".into(),
+            "SHK-P001",
+            "`pub import` (re-exporting imported names) is not supported yet",
+        ),
+        (
+            "const XS: Array[Int] = [1, 2]\nfn main() {}".into(),
+            "SHK-T001",
+            "for an array, declare a function (`fn xs() -> ... { [...] }`)",
+        ),
+        (
+            "fn main() {\n  let x = 1\n  x = 2\n}".into(),
+            "SHK-T004",
+            "declare it with `let mut x = ...`",
+        ),
+        (
+            "fn main() {\n  let o: Option[Int] = None\n  let z = o + 1\n}".into(),
+            "SHK-T001",
+            "operator '+' is not defined for Option[Int]; take the value out first",
+        ),
+    ] {
+        let (found, text) = message(&src);
         assert_eq!(found, code, "{src}: {text}");
         assert!(text.contains(needle), "{src}: {text}");
     }

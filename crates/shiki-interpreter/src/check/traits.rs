@@ -889,6 +889,74 @@ impl Checker<'_> {
         hint: Option<&Ty>,
         here: Option<(usize, Span)>,
     ) -> Fallible<Option<Ty>> {
+        // `Box[Int].of(3)` calls `Box.of` with the type's arguments
+        // (ADR 0150).
+        if let ExprKind::Index(inner, index) = &base.kind
+            && let ExprKind::Var(owner) = &inner.kind
+            && !self.locals.iter().any(|(n, ..)| *n == owner.text)
+            && self.globals.type_parameters(&owner.text).is_some()
+            && member.text.starts_with(|c: char| c.is_lowercase())
+            && let Some(arg) = written_type(index)
+        {
+            // An inherent associated function is the module function
+            // `Box@of` (ADR 0119); a trait's is `Box.of` (ADR 0149).
+            let inherent = format!("{}@{}", owner.text, member.text);
+            let text = if self.globals.functions.contains_key(&inherent) {
+                inherent
+            } else {
+                format!("{}.{}", owner.text, member.text)
+            };
+            let declared = self
+                .globals
+                .functions
+                .get(&text)
+                .is_some_and(|sig| !sig.function.generics.is_empty());
+            let callee = Callee {
+                name: Name {
+                    public: false,
+                    text,
+                    span: member.span,
+                },
+                type_args: vec![arg.clone()],
+            };
+            self.site = here;
+            let result = if declared {
+                self.call(&callee, args, hint)?
+            } else {
+                // A standard trait's function such as `Pair[String].default()`
+                // returns the type itself.
+                let owner_ty = self
+                    .globals
+                    .ty(&Type::Named(owner.clone(), vec![arg]), self.scope)?;
+                // The parser spells `Pair.default()` as the call `Pair@default`.
+                let plain = Callee {
+                    name: Name {
+                        public: false,
+                        text: format!("{}@{}", owner.text, member.text),
+                        span: member.span,
+                    },
+                    type_args: vec![],
+                };
+                let result = self.call(&plain, args, Some(&owner_ty))?;
+                if matches!(self.inf.resolve(&result), Ty::Named(n, _) if n == owner.text) {
+                    self.inf.unify(&owner_ty, &result, base.span)?;
+                }
+                if let Some((site, span)) = here
+                    && !self.rewrites.contains_key(&site)
+                {
+                    let replacement = call(&plain.name.text, span, self.elaborated_all(args));
+                    self.rewrites.insert(site, replacement);
+                }
+                return Ok(Some(result));
+            };
+            if let Some((site, span)) = here
+                && !self.rewrites.contains_key(&site)
+            {
+                let replacement = call(&callee.name.text, span, self.elaborated_all(args));
+                self.rewrites.insert(site, replacement);
+            }
+            return Ok(Some(result));
+        }
         let ExprKind::Var(owner) = &base.kind else {
             return Ok(None);
         };

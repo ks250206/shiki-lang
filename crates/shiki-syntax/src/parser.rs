@@ -795,6 +795,11 @@ fn declarations(
             let no_alloc = p.no_alloc_attribute()?;
             let (test, testing) = p.test_attributes(&[])?;
             let public = p.eat("pub");
+            if public && p.at("import") {
+                return p.error(
+                    "`pub import` (re-exporting imported names) is not supported yet; importers import the original module, or wrap the item in a pub fn or pub type alias (ADR 0150)",
+                );
+            }
             // `ghost` and `lemma` are reserved in Edition 2026, so no existing
             // source can start a declaration with them (ADR 0074, ADR 0089).
             let lemma = p.eat("lemma");

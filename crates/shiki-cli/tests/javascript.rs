@@ -289,6 +289,7 @@ fn compare_execution_and_trap_spans() {
         "shared-cells",
         "trait-associated-functions",
         "bound-equalities",
+        "explicit-type-arguments",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

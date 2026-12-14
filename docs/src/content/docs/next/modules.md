@@ -66,7 +66,7 @@ fn main() effects { Console } {
 
 選んだ型の関連関数（`Holder.new()`）や、名前付きのフィールドを持つ列挙子（`Shape.Rect { w: 5 }`）もそのまま使えます。名前が多いときは波括弧の中で改行でき、最後の名前の後にカンマを置いても構いません。同じモジュールから二度選ぶと、選んだ名前を合わせたものになります。波括弧の中で名前を変えること（`import geo.{Pt as P}`）はできないので、`import geo as g` として `g.Pt` と書きます。`shiki lint` は選んだ名前ごとに使われているかを調べ、使っていない名前だけを `SHK-W005` で報告します。
 
-選んだ名前が同じファイルの宣言や別の `import` の名前と重なると `SHK-N002`、公開されていない名前や存在しない名前はそれぞれ `SHK-N004`、`SHK-N001` です。選んだ名前を他のモジュールに再公開する機能はまだありません。
+選んだ名前が同じファイルの宣言や別の `import` の名前と重なると `SHK-N002`、公開されていない名前や存在しない名前はそれぞれ `SHK-N004`、`SHK-N001` です。選んだ名前を他のモジュールに再公開する `pub import` はまだなく、書くと理由を示す `SHK-P001` になります。型は `pub type Point = geo.Point` の別名で公開できます（[ADR 0150](https://github.com/ks250206/shiki-lang/blob/main/specification/0150-explicit-type-arguments-and-builder-hints.md)）。
 
 ## 読み込みの規則
 

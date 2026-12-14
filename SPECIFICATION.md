@@ -162,7 +162,7 @@ sep           = ";" | NEWLINE | "," ;
 
 `if let P = v && c` と `while let P = v && c` は、値の後の最初の `&&` 以降を、パターンで束縛した名前が見えるガードとして読む。添字 `xs[lo..<hi]`・`xs[lo..=hi]` は配列と文字列の部分列で、範囲外は実行時エラーになる。`struct P(Int, Int)` のフィールド名は `0`、`1`、…で、`P(1, 2)` が構築、`P(x, y)` がパターンになる。`struct U` はフィールドのない構造体で、`U` が値とパターンになる。関数本体の `const` はそのブロックの終わりまで有効な定数である（[ADR 0140](specification/0140-positional-structs-slices-and-selective-imports.md)）。
 
-EBNF の `prefix_expr` と `infix_op` は precedence parser によって解釈し、`proof_block` 等は別途詳細化する。型引数を明示した呼び出し `f[T](x)` は名前解決と文脈型で添字と区別し、曖昧な場合はエラーにする。必要なら専用構文に改訂する（TBD）。構造体リテラルとブロックの曖昧性は条件式の文脈制限または括弧で解消する。
+EBNF の `prefix_expr` と `infix_op` は precedence parser によって解釈し、`proof_block` 等は別途詳細化する。型引数を明示した呼び出し `f[T](x)` は名前解決と文脈型で添字と区別し、曖昧な場合はエラーにする。同じ規則で、総称関数の値 `id[String]`、利用者の型のメソッドの型引数 `b.map[String](f)`、型引数を付けた型の関連関数 `Box[U8].of(200)` を書ける（[ADR 0150](specification/0150-explicit-type-arguments-and-builder-hints.md)）。必要なら専用構文に改訂する（TBD）。構造体リテラルとブロックの曖昧性は条件式の文脈制限または括弧で解消する。
 
 v0.2 開発版で利用できる関数の型パラメータ、クロージャ、配列の添字と組込みメソッドのサブセットは [ADR 0002](specification/0002-typed-map.md) に記載する。複数ファイルの名前解決、公開範囲、メソッド、`[T: Trait]` 制約は [ADR 0003](specification/0003-modules-traits-playground.md) に従う。開発版では `import` を宣言の前にまとめ、単体ファイルの場合は実行の起点となるファイルのディレクトリからパスを解決する。パッケージ単位の解決は第12節による。
 
