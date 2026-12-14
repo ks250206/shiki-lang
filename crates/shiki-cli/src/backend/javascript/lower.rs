@@ -1343,16 +1343,51 @@ impl Lower<'_> {
         if callee.generics.is_empty() {
             return None;
         }
+        let checked = self.checked;
+        let pairs = (callee.params.iter().zip(args))
+            .filter_map(|((_, declared), arg)| Some((declared, checked.type_at(arg.span)?)));
+        self.instantiated_shapes(callee, pairs)
+    }
+
+    /// A generic function used as a value keeps the shapes of the type it
+    /// is instantiated at: the value is a wrapper that passes them, so an
+    /// indirect call displays like a direct one (ADR 0123).
+    fn generic_value(&mut self, name: &str, id: String, at: Span) -> String {
+        let Some(callee) = self.functions.get(name).map(|&i| &self.declarations[i]) else {
+            return id;
+        };
+        if callee.generics.is_empty() {
+            return id;
+        }
+        let Some(Ty::Function(params, result, _)) = self.checked.type_at(at) else {
+            return id;
+        };
+        let declared = callee.params.iter().map(|(_, t)| t);
+        let mut pairs: Vec<(&Type, &Ty)> = declared.zip(params.iter()).collect();
+        if let Some(r) = &callee.result {
+            pairs.push((r, result));
+        }
+        match self.instantiated_shapes(callee, pairs.into_iter()) {
+            Some(shapes) => format!("(($c, ...$a) => {id}($c, ...$a, {shapes}))"),
+            None => id,
+        }
+    }
+
+    /// The `$shapes` object for the type parameters of `callee` bound by
+    /// matching its declared types against instantiated ones.
+    fn instantiated_shapes<'t>(
+        &mut self,
+        callee: &Function,
+        pairs: impl Iterator<Item = (&'t Type, &'t Ty)>,
+    ) -> Option<String> {
         let names: Vec<String> = callee
             .generics
             .iter()
             .map(|g| g.name.text.clone())
             .collect();
         let mut bound = HashMap::new();
-        for ((_, declared), arg) in callee.params.iter().zip(args) {
-            if let Some(ty) = self.checked.type_at(arg.span) {
-                instantiation(declared, ty, &names, &mut bound);
-            }
+        for (declared, ty) in pairs {
+            instantiation(declared, ty, &names, &mut bound);
         }
         let mut shapes = Shapes {
             checked: self.checked,
@@ -1963,13 +1998,16 @@ impl Lower<'_> {
             Quantifier(..) => return literal(&Literal::Bool(true), s),
             Var(n) => {
                 let name = n.text.as_str();
+                let global = !self.locals.contains_key(name);
                 if let Some(id) = self
                     .locals
                     .get(name)
                     .cloned()
                     .or_else(|| self.reference(name))
                 {
-                    if self.owned.contains(&id) {
+                    if global {
+                        self.generic_value(name, id, e.span)
+                    } else if self.owned.contains(&id) {
                         format!("share({id})")
                     } else if self.unboxed.contains(&id) {
                         format!("big({id})")
