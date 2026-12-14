@@ -50,6 +50,8 @@ struct Module {
     positions: Vec<Span>,
     declarations: String,
     exports: Vec<String>,
+    /// The name of each exported function, for its `///` documentation.
+    export_spans: Vec<Span>,
     main: Option<String>,
 }
 
@@ -101,6 +103,27 @@ impl Module {
     }
 }
 
+/// Each source's path, line starts, multi-byte characters as `[offset,
+/// extra bytes]` and length, for `locate` in runtime.mjs (ADR 0128).
+fn source_table(sources: &[(String, String)]) -> String {
+    let files: Vec<_> = sources
+        .iter()
+        .map(|(path, text)| {
+            let lines: Vec<usize> = crate::line_starts(text).collect();
+            let wide: Vec<[usize; 2]> = text
+                .char_indices()
+                .filter(|(_, c)| !c.is_ascii())
+                .map(|(i, c)| [i, c.len_utf8() - 1])
+                .collect();
+            json!([path, lines, wide, text.len()])
+        })
+        .collect();
+    json!(files)
+        .to_string()
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 fn vlq(out: &mut String, delta: i64) {
     const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut value = delta.unsigned_abs() * 2 + u64::from(delta < 0);
@@ -128,7 +151,7 @@ fn run(module: &Module, policy: Option<&str>, args: &[String]) -> Fallible<()> {
 import {{ writeFileSync }} from "node:fs";
 writeOutput = text => writeFileSync(1, text);
 writeError = text => writeFileSync(2, text);
-try {{ {main} }} catch (e) {{ console.error(e.message); process.exitCode = 1; }}
+try {{ {main} }} catch (e) {{ console.error(overflow(e).message); process.exitCode = 1; }}
 "#,
         module.code
     );
@@ -141,9 +164,20 @@ try {{ {main} }} catch (e) {{ console.error(e.message); process.exitCode = 1; }}
     run_child(node.arg("--").args(args), "js")
 }
 
-fn package_name(input: &Path) -> String {
-    let mut name = String::from("shiki-");
-    let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+/// The npm name: the Shiki package's own name when there is a shiki.toml,
+/// else `shiki-` and the file's stem.
+fn package_name(input: &Path, package: Option<&str>) -> String {
+    let (mut name, stem) = match package {
+        Some(package) => (String::new(), package.to_owned()),
+        None => (
+            String::from("shiki-"),
+            input
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        ),
+    };
     for c in stem.chars().take(200) {
         name.push(if c.is_ascii_alphanumeric() {
             c.to_ascii_lowercase()
@@ -181,6 +215,7 @@ fn package_dir(output: Option<&str>) -> Fallible<&Path> {
     Ok(dir)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compile(
     program: &Program,
     checked: &Checked<'_>,
@@ -189,8 +224,26 @@ pub fn compile(
     output: Option<&str>,
     mode: Mode<'_>,
     json: bool,
+    package_name_hint: Option<&str>,
 ) -> Fallible<()> {
     let mut module = lower::generate(program, checked)?;
+    // `///` comments above an exported function become its JSDoc.
+    for (i, span) in module.export_spans.iter().enumerate() {
+        let doc = crate::development::doc_comment(&sources[span.file].1, *span);
+        if doc.is_empty() {
+            continue;
+        }
+        let body: String = doc
+            .replace("*/", "*\\/")
+            .lines()
+            .map(|l| format!(" * {l}\n"))
+            .collect();
+        let head = format!("declare function $api{i}(");
+        module.declarations =
+            module
+                .declarations
+                .replacen(&head, &format!("/**\n{body} */\n{head}"), 1);
+    }
     if let Mode::Run(policy, args) = mode {
         return run(&module, policy, args);
     }
@@ -204,10 +257,13 @@ pub fn compile(
     let path = if package {
         package_dir(output)?.join("index.js")
     } else {
+        // Run as a program, the module reports a runtime error as `shiki
+        // run` does: `path:line:column: error[CODE]: message` (ADR 0128).
         if let Some(main) = &module.main {
-            module
-                .code
-                .push_str(&format!("if (import.meta.main) {{ {main} }}\n"));
+            let table = source_table(sources);
+            module.code.push_str(&format!(
+                "const $sources = {table};\nif (import.meta.main) {{ try {{ {main} }} catch (e) {{ reportFailure(e, $sources); }} }}\n"
+            ));
         }
         output.map_or_else(|| input.with_extension("js"), Into::into)
     };
@@ -234,7 +290,7 @@ pub fn compile(
         (path.clone(), module.code),
     ];
     if package {
-        let manifest = json!({"name":package_name(input),"version":"0.0.0","private":true,"type":"module",
+        let manifest = json!({"name":package_name(input, package_name_hint),"version":"0.0.0","private":true,"type":"module",
             "shiki":"esm-v1","types":"./index.d.ts","main":"./index.js",
             "exports":{".":{"types":"./index.d.ts","import":"./index.js"}},
             "files":["index.js","index.js.map","index.d.ts"]});
@@ -246,8 +302,7 @@ pub fn compile(
         if dest == input || dest.is_symlink() || dest.is_dir() {
             return Err(err("refusing to overwrite source, symlink or directory"));
         }
-        let file =
-            tempfile::NamedTempFile::new_in(parent).map_err(|e| super::output_error(dest, e))?;
+        let file = crate::output_file(parent, 0o666).map_err(|e| super::output_error(dest, e))?;
         fs::write(file.path(), content).map_err(|e| super::output_error(dest, e))?;
         staged.push((file, dest));
     }

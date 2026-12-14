@@ -794,6 +794,13 @@ impl Direct<'_> {
                         self.expr(a)?,
                         self.expr(&args[0])?
                     ),
+                    // operations.rs: a zero divisor traps before overflow.
+                    ("rem_euclid" | "div_euclid", Ty::Int) => format!(
+                        "{{let x={};let y={};if y==0{{trap({at},\"SHK-R002\",\"division by zero\")}}integer(x.checked_{}(y),{at})}}",
+                        self.expr(a)?,
+                        self.expr(&args[0])?,
+                        name.text
+                    ),
                     ("min" | "max", Ty::Int) => format!(
                         "({}).{}({})",
                         self.expr(a)?,

@@ -43,6 +43,8 @@ shiki build square.shiki --target native -o square
 
 Windows では実行ファイル名を `square.exe` にします。`wasm` は WASI Preview 1 に対応したモジュールです。Node.js の WebAssembly API で検証してから保存します。ブラウザ上の [Playground](../../playground/) は、入力を直接評価する WebAssembly 版インタプリタを使っています。
 
+保存した実行ファイルや Wasm モジュール、`node` で実行した JavaScript モジュールも、実行時エラーを `shiki run` と同じ `square.shiki:3:9: error[SHK-R001]: integer overflow` の形で標準エラーに出し、終了コード `1` で終わります。成果物は位置の表示のために、読み込んだソースファイルのパスと各行の先頭の位置を持ちます（ソースの本文は含みません）。
+
 ## ネイティブコードが速い経路に入ったかを確かめる
 
 スカラー、平らな配列、タプル、範囲の `for` ループ、精度指定の `format`、配列の一括演算（`add`、`stencil2d` など）、変更しない値だけを捕捉するクロージャーで書かれたプログラムは、値を箱詰めしない速い経路（direct）でネイティブコードになります。クロージャーは `let` で束縛するか、`fn(Int, Int) -> F64` のような関数型の引数に渡す使い方が対象です。名前付き関数も値として渡せます。関数からクロージャーを返す場合や、配列や構造体にクロージャーを入れる場合は完全な実行時の経路になります。それ以外の構文が 1 つでもあると、プログラム全体が完全な実行時の経路になります。`--explain` を付けると、どちらになったかと、外れた原因の位置を示します。
@@ -59,7 +61,7 @@ square.shiki:3:3: note[SHK-B004]: native code uses the full runtime because of a
 
 ## 値のコピーが起きる場所を確かめる
 
-配列や構造体は値なので、更新しても別の変数から見た値は変わりません。処理系は変数を最後に使う箇所で値を移動し、ほかに持ち主がいなければ `push` や `insert`、フィールドへの代入をコピーせずにその場で行います。関数に渡した配列や、ループで更新する構造体のフィールドも対象です。注釈は要りません。
+配列や構造体は値なので、更新しても別の変数から見た値は変わりません。処理系は変数を最後に使う箇所で値を移動し、ほかに持ち主がいなければ `push` や `insert`、フィールドへの代入をコピーせずにその場で行います。関数に渡した配列や、ループで更新する構造体のフィールド、文字列の `s += t`、マップの `upsert` と `update` も対象で、JavaScript を含むどのバックエンドでも同じです（[ADR 0127](https://github.com/ks250206/shiki-lang/blob/main/specification/0127-in-place-collection-loops.md)）。注釈は要りません。
 
 `--explain` は、更新がコピーになる箇所と理由を `SHK-B005` の注記で示します。
 
@@ -95,7 +97,7 @@ SHIKI_BUILD_CACHE=off shiki build square.shiki --target native -o square
 
 ## 中間表現を調べる
 
-`shiki build square.shiki --target mir -o square.mir` で、生成コードの制御フローと値の受け渡しを読めます。MIR の表記は Rust のバージョンによって変わります。
+`shiki build square.shiki --target mir -o square.mir` で、`--target native` が実際にコンパイルするコードの制御フローと値の受け渡しを読めます。プログラムが直接経路に収まれば直接経路のコードを、収まらなければ汎用ランタイムを使うコードを、ネイティブと同じ最適化レベルで出力します。どちらになるかは `shiki build square.shiki --target native --explain` で確かめられます。MIR の表記は Rust のバージョンによって変わります。
 
 ## 画像・日時・TOML・YAML を含むプログラム
 

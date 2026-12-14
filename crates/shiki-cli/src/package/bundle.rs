@@ -47,8 +47,7 @@ pub fn write(file: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     if bytes.len() > LIMIT || file.is_symlink() {
         return Err(error(file, "size limit exceeded or symlinked destination"));
     }
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(file.parent().unwrap()).map_err(|e| error(file, e))?;
+    let mut tmp = crate::output_file(file.parent().unwrap(), 0o666).map_err(|e| error(file, e))?;
     tmp.write_all(bytes).map_err(|e| error(file, e))?;
     if replace {
         tmp.persist(file)

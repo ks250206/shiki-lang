@@ -1271,6 +1271,35 @@ impl Vm<'_> {
                     && path.is_empty()
                     && !self.records_coverage()
                     && self.mutate_in_place(name, value, env)? => {}
+            // `s += t` appends to a uniquely owned string (ADR 0127).
+            Statement::Assign(name, path, op, value)
+                if op == "+="
+                    && path.is_empty()
+                    && matches!(lookup(env, name), Value::Lit(Literal::String(_)))
+                    && !self.records_coverage()
+                    && cannot_assign(value) =>
+            {
+                let rhs = self.expr(value, env)?;
+                if self.fuel.is_some()
+                    && let (Value::Lit(Literal::String(lhs)), Value::Lit(Literal::String(added))) =
+                        (lookup(env, name), &rhs)
+                    && lhs.len().saturating_add(added.len()) > INVARIANT_STRING_LIMIT
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-R009",
+                        value.span,
+                        "compile-time invariant check exceeded allocation limit",
+                    )
+                    .into());
+                }
+                if matches!(rhs, Value::Lit(Literal::String(_))) {
+                    lookup(env, name).string_append_in_place(rhs);
+                } else {
+                    let old = lookup(env, name).clone();
+                    let new = crate::standard::exact::binary(old, "+", rhs, name.span)?;
+                    *lookup(env, name) = new;
+                }
+            }
             Statement::Assign(name, path, op, value)
                 if op == "="
                     && !path.is_empty()
@@ -1464,6 +1493,23 @@ impl Vm<'_> {
                         }
                     }
                     lookup(env, name).grow_in_place(op, arg, value.span)?;
+                    Ok(true)
+                }
+                (Value::Array(..), "insert", 2) => {
+                    let i = self.expr(&args[0], env)?;
+                    let item = self.expr(&args[1], env)?;
+                    if self.fuel.is_some()
+                        && let Value::Array(lhs, _) = lookup(env, name)
+                        && lhs.len() >= INVARIANT_COLLECTION_LIMIT
+                    {
+                        return Err(Diagnostic::new(
+                            "SHK-R009",
+                            value.span,
+                            "compile-time invariant check exceeded allocation limit",
+                        )
+                        .into());
+                    }
+                    lookup(env, name).insert_in_place(&i, item, value.span)?;
                     Ok(true)
                 }
                 (Value::Map(..), "insert", 2) => {

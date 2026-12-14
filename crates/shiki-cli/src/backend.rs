@@ -222,7 +222,7 @@ for (const name of ['_start','shiki_abi_version']) {
  if(!exportsWasm.some(e=>e.kind==='function' && e.name===name))throw Error('missing export '+name);
 }
 if(process.argv[2]==='run'){
- const wasi=new WASI({version:'preview1',args:['shiki'],env:{},preopens:{},returnOnExit:true});
+ const wasi=new WASI({version:'preview1',args:['shiki'],env:{SHIKI_RUNTIME_SPANS:'bytes'},preopens:{},returnOnExit:true});
  const instance=new WebAssembly.Instance(moduleWasm,{wasi_snapshot_preview1:wasi.wasiImport});
  if(instance.exports.shiki_abi_version()!==Number(process.argv[3]))throw Error('unsupported Shiki ABI');
  process.exitCode=wasi.start(instance);
@@ -342,8 +342,28 @@ fn compile_program(
     Ok(binary)
 }
 
+/// The source table an executable embeds so that its runtime errors read
+/// `path:line:column` like those of `shiki run` (ADR 0128).
+fn source_table(sources: &[(String, String)]) -> String {
+    let lines: Vec<_> = sources
+        .iter()
+        .map(|(path, text)| {
+            (
+                path.clone(),
+                crate::line_starts(text).collect(),
+                text.as_str(),
+            )
+        })
+        .collect();
+    shiki_interpreter::source_table(&lines)
+}
+
+/// `shiki run` maps byte offsets itself, for `--format json` as well.
+const RAW_SPANS: &str = "SHIKI_RUNTIME_SPANS";
+
 pub fn compile(
     checked: &Checked<'_>,
+    sources: &[(String, String)],
     run: bool,
     target: &str,
     output: Option<&str>,
@@ -362,10 +382,13 @@ pub fn compile(
             ));
         }
     };
-    let (code, optimize) = if target == "native" {
-        checked.lower_native()?
+    // MIR shows the code a native build compiles: the direct path when the
+    // program fits it, with the same optimization level.
+    let table = source_table(sources);
+    let (code, optimize) = if matches!(target, "native" | "mir") {
+        checked.lower_native_located(&table)?
     } else {
-        (checked.lower()?, false)
+        (checked.lower_located(&table)?, false)
     };
     let optimization = if optimize {
         "-Copt-level=2"
@@ -411,7 +434,9 @@ pub fn compile(
                 .arg(ABI_VERSION.to_string());
             node
         } else {
-            Command::new(&binary)
+            let mut command = Command::new(&binary);
+            command.env(RAW_SPANS, "bytes");
+            command
         };
         run_child(&mut runner, target)?;
     }

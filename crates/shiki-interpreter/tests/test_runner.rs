@@ -623,7 +623,7 @@ fn snapshot_keys_use_the_name_in_the_source_file() {
     assert!(
         through_import
             .iter()
-            .any(|(n, k)| n == "text/report.shows" && k == "text/shows")
+            .any(|(n, k)| n == "report.text/shows" && k == "text/shows")
     );
     assert_eq!(
         keys(&direct),

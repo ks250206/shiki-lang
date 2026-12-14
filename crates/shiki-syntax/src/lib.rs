@@ -18,7 +18,9 @@ mod parser;
 pub const SYNTAX_HEIGHT_LIMIT: usize = 12_000;
 #[cfg(target_family = "wasm")]
 pub const SYNTAX_HEIGHT_LIMIT: usize = 256;
-pub use link::{STANDARD_MODULES, load, load_package, standard_module, with_standard_module};
+pub use link::{
+    STANDARD_MODULES, load, load_package, load_package_with, standard_module, with_standard_module,
+};
 
 pub use lexer::{Kind, Token, lex};
 pub use parser::{

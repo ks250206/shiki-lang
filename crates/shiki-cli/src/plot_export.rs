@@ -6,7 +6,7 @@ use std::{
     path::Path,
     process::{Command, ExitCode},
 };
-use tempfile::{NamedTempFile, tempdir};
+use tempfile::tempdir;
 
 const USAGE: &str =
     "usage: shiki plot FILE.shiki|- -o FILE.{svg,pdf,eps,png,tiff} [--dpi 72..2400] [--force]";
@@ -29,21 +29,54 @@ External tools:
   tiff             Inkscape 1.x, and ImageMagick as `convert` on PATH.";
 const MAX_INPUT: usize = 32 * 1024 * 1024 + 2;
 
+/// Why `shiki plot` stopped: wrong arguments (status 2, like every other
+/// command) or a failure while running or exporting the figure (status 1).
+enum Failure {
+    Usage(String),
+    Error(String),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Failure::Error(message)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        Failure::Error(message.to_owned())
+    }
+}
+
+/// Invalid arguments, with the reason in front of the usage line.
+fn usage(reason: &str) -> Failure {
+    Failure::Usage(reason.to_owned())
+}
+
 pub fn command(args: &[String]) -> ExitCode {
-    if matches!(args, [flag] if flag == "-h" || flag == "--help") {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{HELP}");
         return ExitCode::SUCCESS;
     }
     match export(args) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("shiki plot: {e}");
+        Err(Failure::Usage(reason)) => {
+            eprintln!("error: {reason}\n{USAGE}\nrun `shiki plot --help` for usage");
+            ExitCode::from(2)
+        }
+        Err(Failure::Error(e)) => {
+            // A diagnostic already starts with its file and position.
+            if e.contains(": error[") {
+                eprintln!("{e}");
+            } else {
+                eprintln!("error: {e}");
+            }
             ExitCode::FAILURE
         }
     }
 }
 
-fn read(input: &str) -> Result<String, String> {
+fn read(input: &str) -> Result<String, Failure> {
     let mut buf = vec![0; MAX_INPUT];
     let n = if input == "-" {
         let mut bytes = vec![];
@@ -59,7 +92,16 @@ fn read(input: &str) -> Result<String, String> {
         let project = super::Project::file(input);
         super::load(&project, &mut sources)
             .and_then(|program| shiki_interpreter::check(&program)?.run(&mut out))
-            .map_err(|e| format!("{}: {} {}", sources[e.span.file].0, e.code, e.message))?;
+            .map_err(|e| {
+                // The same `file:line:column: error[CODE]: message` as check.
+                let (path, source) = &sources[e.span.file];
+                if source.is_empty() && e.span == shiki_syntax::Span::default() {
+                    format!("{path}: error[{}]: {}", e.code, e.message)
+                } else {
+                    let (line, column) = super::line_column(source, e.span.start);
+                    format!("{path}:{line}:{column}: error[{}]: {}", e.code, e.message)
+                }
+            })?;
         out.position() as usize
     };
     if n == MAX_INPUT {
@@ -95,9 +137,9 @@ fn convert(program: &str, dir: &Path, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-fn export(args: &[String]) -> Result<(), String> {
+fn export(args: &[String]) -> Result<(), Failure> {
     let Some((input, options)) = args.split_first() else {
-        return Err(USAGE.into());
+        return Err(usage("missing input file"));
     };
     let (mut output, mut dpi, mut force) = (None, None, false);
     let mut it = options.iter();
@@ -106,28 +148,46 @@ fn export(args: &[String]) -> Result<(), String> {
             force = true;
             continue;
         }
-        let value = it.next().ok_or(USAGE)?;
+        if !matches!(key.as_str(), "-o" | "--dpi")
+            || key == "-o" && output.is_some()
+            || key == "--dpi" && dpi.is_some()
+        {
+            return Err(usage(&format!("unexpected argument '{key}'")));
+        }
+        let value = it
+            .next()
+            .ok_or_else(|| usage(&format!("missing value for '{key}'")))?;
         match key.as_str() {
-            "-o" if output.is_none() => output = Some(Path::new(value)),
-            "--dpi" if dpi.is_none() => dpi = Some(value.parse::<u32>().map_err(|_| USAGE)?),
-            _ => return Err(USAGE.into()),
+            "-o" => output = Some(Path::new(value)),
+            _ => {
+                dpi = Some(value.parse::<u32>().map_err(|_| {
+                    usage(&format!(
+                        "invalid value '{value}' for '--dpi'; expected 72..2400"
+                    ))
+                })?)
+            }
         }
     }
     let dpi = dpi.unwrap_or(600);
     if !(72..=2400).contains(&dpi) {
-        return Err(USAGE.into());
+        return Err(usage(&format!(
+            "invalid value '{dpi}' for '--dpi'; expected 72..2400"
+        )));
     }
-    let path = output.ok_or(USAGE)?;
+    let path = output.ok_or_else(|| usage("missing -o FILE"))?;
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
-        .ok_or(USAGE)?
+        .unwrap_or("")
         .to_ascii_lowercase();
     if !matches!(ext.as_str(), "svg" | "pdf" | "eps" | "png" | "tif" | "tiff") {
-        return Err(USAGE.into());
+        return Err(usage(&format!(
+            "unsupported output '{}'; expected .svg, .pdf, .eps, .png or .tiff",
+            path.display()
+        )));
     }
     if path.is_symlink() || path.exists() && !(force && path.is_file()) {
-        return Err(if force || path.is_symlink() {
+        return Err(Failure::Error(if force || path.is_symlink() {
             format!(
                 "{}: refusing to replace a directory, link or special file",
                 path.display()
@@ -137,7 +197,7 @@ fn export(args: &[String]) -> Result<(), String> {
                 "{}: output already exists; pass --force to replace it",
                 path.display()
             )
-        });
+        }));
     }
     let raw = read(input)?;
     let (svg, w, h) = shiki_interpreter::render_plot_json(raw.trim())?;
@@ -146,13 +206,13 @@ fn export(args: &[String]) -> Result<(), String> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     if !parent.is_dir() {
-        return Err(format!(
+        return Err(Failure::Error(format!(
             "cannot write {}: directory {} does not exist",
             path.display(),
             parent.display()
-        ));
+        )));
     }
-    let mut tmp = NamedTempFile::new_in(parent)
+    let mut tmp = crate::output_file(parent, 0o666)
         .map_err(|e| format!("cannot write {}: {}", path.display(), e.kind()))?;
     if ext == "svg" {
         tmp.write_all(svg.as_bytes()).map_err(|e| e.to_string())?;
@@ -201,6 +261,6 @@ fn export(args: &[String]) -> Result<(), String> {
     } else {
         tmp.persist_noclobber(path)
     }
-    .map_err(|e| format!("{}: {}", path.display(), e.error))?;
+    .map_err(|e| Failure::Error(format!("{}: {}", path.display(), e.error)))?;
     Ok(())
 }
