@@ -1,0 +1,35 @@
+// An argument that reassigns the receiver's variable runs after the
+// receiver is read, so every method sees the old value on every backend,
+// including the in-place updates and queries of ADR 0127.
+fn main() effects { Console } {
+  let mut m: Map[String, Int] = Map.new().insert("a", 1)
+  m = m.upsert("b", { m = Map.new().insert("z", 9); 2 }, fn(v: Int) { v + 1 })
+  println(m)
+  let mut n: Map[String, Int] = Map.new().insert("a", 1)
+  n = n.update("a", { n = Map.new().insert("a", 100); fn(v: Int) { v + 1 } })
+  println(n)
+  let mut k: Map[String, Int] = Map.new().insert("a", 1)
+  k = k.insert("b", { k = Map.new(); 2 })
+  println(k)
+  let mut g: Map[String, Int] = Map.new().insert("a", 1)
+  println(g.get_or("a", { g = Map.new().insert("a", 50); 0 }))
+  println(g.get({ g = Map.new().insert("a", 60); "a" }))
+  println(g.contains_key({ g = Map.new(); "a" }))
+  println(g.len())
+  let mut xs = [1, 2]
+  xs = xs.push({ xs = [7]; 3 })
+  println(xs)
+  xs = xs.insert(1, { xs = [8, 8]; 5 })
+  println(xs)
+  println(xs[{ xs = [9]; 0 }])
+  println(xs)
+  let mut s: Set[Int] = Set.new().insert(1)
+  s = s.insert({ s = Set.new(); 2 })
+  println(s)
+  let mut q: Map[Int, Int] = Map.new().insert(3, 30).insert(1, 10)
+  let low = q.min_key()
+  q = q.remove({ q = Map.new().insert(7, 70); 3 })
+  println(low)
+  println(q)
+  println(q.max_key())
+}

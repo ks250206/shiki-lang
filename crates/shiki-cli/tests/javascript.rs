@@ -270,6 +270,7 @@ fn compare_execution_and_trap_spans() {
         "int-arithmetic",
         "collection-loops",
         "int-euclid",
+        "aliasing-updates",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

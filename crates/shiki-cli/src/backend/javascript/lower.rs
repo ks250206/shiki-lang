@@ -579,9 +579,12 @@ impl Lower<'_> {
         let ExprKind::Var(v) = &base.kind else {
             return None;
         };
+        // An argument that reads or assigns `x` must see the old value,
+        // which the in-place update would already have changed.
         if v.text != n.text
             || self.checked.rewrite(e).is_some()
             || !self.owned.contains(self.locals.get(&n.text)?)
+            || args.iter().any(|a| mentions(a, &n.text) > 0)
         {
             return None;
         }
@@ -664,11 +667,15 @@ impl Lower<'_> {
         (quiet && rest_reads == 1).then_some(popped.span)
     }
 
-    /// A read of `e` that does not let the container escape.
-    fn unshared(&mut self, e: &Expr) -> Fallible<String> {
+    /// A read of `e` that does not let the container escape. The local
+    /// itself is read after `later`, which is evaluated next, so it is
+    /// used only when `later` cannot reassign it; otherwise `e` is
+    /// snapshotted first.
+    fn unshared(&mut self, e: &Expr, later: &[Expr]) -> Fallible<String> {
         if let ExprKind::Var(n) = &e.kind
             && let Some(id) = self.locals.get(&n.text)
             && self.owned.contains(id)
+            && later.iter().all(|x| mentions(x, &n.text) == 0)
         {
             return Ok(id.clone());
         }
@@ -1386,7 +1393,7 @@ impl Lower<'_> {
             Some(Ty::Array(_) | Ty::Map(..) | Ty::Set(_))
         );
         let v = if query {
-            self.unshared(base)?
+            self.unshared(base, args)?
         } else {
             self.expr(base)?
         };
@@ -2055,7 +2062,7 @@ impl Lower<'_> {
             Array(values) => format!("array([{}], {pos})", self.args(values)?),
             // `at` takes a hybrid Int index (ADR 0126).
             Index(v, i) => {
-                let values = self.unshared(v)?;
+                let values = self.unshared(v, std::slice::from_ref(i))?;
                 let index = if self.is_int(i) {
                     self.int(i)?
                 } else {
