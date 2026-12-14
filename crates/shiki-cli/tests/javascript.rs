@@ -953,7 +953,7 @@ fn depth_checks_follow_evaluation_order_and_report_closure_call_sites() {
     };
     // Recursion 3,000 deep and a 900-element linked list (#221).
     compare(
-        "enum L { Nil, Cons(Int, L) }\nfn build(n: Int) -> L { if n == 0 { Nil } else { Cons(n, build(n - 1)) } }\nfn len(l: L) -> Int { match l { Nil => 0, Cons(_, t) => 1 + len(t) } }\nfn count(n: Int) -> Int { if n == 0 { 0 } else { 1 + count(n - 1) } }\nfn main() effects { Console } {let l=build(900)\nprintln(len(l)); println(l == build(900)); println(\"{l}\".len()); println(count(3000))}",
+        "enum L { Nil, Cons(Int, L) }\nfn build(n: Int) -> L { if n == 0 { Nil } else { Cons(n, build(n - 1)) } }\nfn len(l: L) -> Int { match l { Nil => 0, Cons(_, t) => 1 + len(t) } }\nfn count(n: Int) -> Int { if n == 0 { 0 } else { 1 + count(n - 1) } }\nfn main() effects { Console } {let l=build(900)\nprintln(len(l)); println(l == build(900)); println(l); println(count(3000))}",
         None,
         None,
     );

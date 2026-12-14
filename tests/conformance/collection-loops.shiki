@@ -18,7 +18,7 @@ fn main() effects { Console } {
   }
   println(g)
   let mut pq: Map[Int, String] = Map.new()
-  for i in 0..<12 { pq = pq.insert((i * 7) % 12, "v{i}") }
+  for i in 0..<12 { pq = pq.insert((i * 7) % 12, "v" + i.to_string()) }
   let snapshot = pq
   let mut order: Array[Int] = []
   while !pq.is_empty() {
@@ -70,7 +70,7 @@ fn main() effects { Console } {
   let mut s = ""
   let base = s
   for i in 0..<5 { s += "ab" }
-  s += "{s.len()}"
+  s += s.len().to_string()
   println(s)
   println(base.len())
 }
