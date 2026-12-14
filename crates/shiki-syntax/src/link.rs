@@ -909,6 +909,39 @@ impl Scope<'_> {
                     self.expr(a)?;
                 }
             }
+            Method(v, member, args)
+                if let Var(owner) = &v.kind
+                    && let Some((alias, raw)) = owner.text.split_once("::")
+                    && raw.starts_with(char::is_uppercase)
+                    && self.aliases.get(alias).is_some_and(|path| {
+                        self.exports[path.as_str()]
+                            .values
+                            .contains_key(&format!("{raw}@{}", member.text))
+                    }) =>
+            {
+                // `geo.P.new(1)` calls the associated function `P@new` of
+                // module `geo` (ADR 0119).
+                let callee = Name {
+                    text: format!("{}@{}", owner.text, member.text),
+                    span: Span {
+                        end: member.span.end,
+                        ..owner.span
+                    },
+                    public: owner.public,
+                };
+                let args = std::mem::take(args);
+                e.kind = Call(
+                    Callee {
+                        name: callee,
+                        type_args: vec![],
+                    },
+                    args,
+                );
+                return self.visit_expr(e).map_err(|mut d| {
+                    d.message = d.message.replace('@', ".");
+                    d
+                });
+            }
             Apply(v, args) | Method(v, _, args) => {
                 self.expr(v)?;
                 for a in args {

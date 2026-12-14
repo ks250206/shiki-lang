@@ -619,3 +619,27 @@ fn parameter_patterns_destructure_hidden_parameters() {
     let source = "fn f((a, b): (Int, Int)) -> Int { a + b }\n";
     assert_eq!(format_source(source).unwrap(), source);
 }
+
+#[test]
+fn associated_functions_become_module_functions() {
+    let p = parse(
+        "fn main() { let c = C.new(1)\nlet f = C.new\nlet d = c.get() }\nstruct C { n: Int }\nimpl C {\n  fn new(n: Int) -> Self { Self.make(n) }\n  fn make(n: Int) -> C { C { n: n } }\n  fn get(self: Self) -> Int { self.n }\n}\n",
+    )
+    .unwrap();
+    let names: Vec<_> = p.functions.iter().map(|f| f.name.text.as_str()).collect();
+    assert!(names.contains(&"C@new") && names.contains(&"C@make"));
+    assert_eq!(p.impls[0].methods.len(), 1);
+    let main = p.functions.iter().find(|f| f.name.text == "main").unwrap();
+    let ExprKind::Block(statements, _) = &main.body.kind else {
+        panic!()
+    };
+    assert!(matches!(&statements[0], Statement::Let { value, .. }
+        if matches!(&value.kind, ExprKind::Call(c, _) if c.text == "C@new")));
+    assert!(matches!(&statements[1], Statement::Let { value, .. }
+        if matches!(&value.kind, ExprKind::Var(n) if n.text == "C@new")));
+    assert!(matches!(&statements[2], Statement::Let { value, .. }
+        if matches!(&value.kind, ExprKind::Method(..))));
+    let new = p.functions.iter().find(|f| f.name.text == "C@new").unwrap();
+    assert!(matches!(&new.body.kind, ExprKind::Block(_, Some(e))
+        if matches!(&e.kind, ExprKind::Call(c, _) if c.text == "C@make")));
+}

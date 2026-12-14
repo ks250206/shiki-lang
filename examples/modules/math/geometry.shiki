@@ -3,6 +3,10 @@ module math.geometry
 pub struct Point { pub x: Int, pub y: Int }
 fn square(n: Int) -> Int { n * n }
 
+impl Point {
+  pub fn new(x: Int, y: Int) -> Point { Point { x: x, y: y } }
+}
+
 pub fn norm2(p: Point) -> Int {
   square(p.x) + square(p.y)
 }

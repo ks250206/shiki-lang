@@ -2,6 +2,6 @@ module main
 import math.geometry as geo
 
 fn main() effects { Console } {
-  let p = geo.Point { x: 3, y: 4 }
+  let p = geo.Point.new(3, 4)
   println(geo.norm2(p))
 }

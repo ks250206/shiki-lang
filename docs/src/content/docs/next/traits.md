@@ -339,6 +339,32 @@ fn main() effects { Console } {
 
 既定値を持たないフィールドを `..` で省略するとコンパイルエラーになり、`invariant` を持つ構造体では既定値の組が不変条件を満たすこともコンパイル時に検証されます。既存の更新構文 `Opts { tol: 1e-4, ..a }` もそのまま併用できます。詳しい規則は [ADR 0111](https://github.com/ks250206/shiki-lang/blob/main/specification/0111-struct-default-field-values.md) を参照してください。
 
+## 関連関数で値を作る
+
+固有の `impl` に `self` を受け取らない関数を書くと、型の名前から `Counter.new()` のように呼び出せる関連関数になります。`impl` の中では `Self.new()` とも書けます。`pub` を付けた関連関数は、取り込んだモジュールから `geo.Point.new(3, 4)` のように呼べます。
+
+```shiki
+struct Counter { n: Int }
+
+impl Counter {
+  fn new() -> Counter { Counter { n: 0 } }
+  fn starting(n: Int) -> Self { Self.new().add(n) }
+  fn add(self: Self, k: Int) -> Counter { Counter { n: self.n + k } }
+}
+
+fn main() effects { Console } {
+  let c = Counter.starting(5).add(2)
+  let make = Counter.starting
+  println((Counter.new().n, c.n, make(1).n))
+}
+```
+
+```text title="実行結果"
+(0, 7, 1)
+```
+
+関連関数はメソッドではないので `c.new()` とは呼べません。トレイトの実装（`impl T for P`）に書けるのはトレイトが要求するメンバーだけで、型パラメータ `T` から `T.new()` を呼ぶ仕組みは標準トレイトの `T.default()` などに限られます。詳しい規則は [ADR 0119](https://github.com/ks250206/shiki-lang/blob/main/specification/0119-associated-functions-and-traits.md) を参照してください。
+
 ## 異なる型を 1 つの配列にまとめる
 
 `measure[T: Area]` の `T` は 1 回の呼び出しで 1 つの型に決まるので、円と長方形を混ぜた配列は渡せません。`dyn Shape` は「`Shape` を実装した何らかの型の値」を表す型（トレイトオブジェクト）です。具体的な型を消し、トレイトのメソッドだけを残します。

@@ -178,7 +178,87 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
             }
         }
     }
+    // `P.new(...)` calls an associated function: a function without `self`
+    // declared in an inherent `impl P` of this file (ADR 0119).
+    let mut associated_functions = std::collections::HashSet::new();
+    if source.contains("impl") {
+        let words: Vec<&str> = tokens
+            .iter()
+            .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+            .map(|t| t.text(source))
+            .collect();
+        let mut i = 0;
+        while i < words.len() {
+            if words[i] != "impl" {
+                i += 1;
+                continue;
+            }
+            i += 1;
+            let mut depth = 0usize;
+            let mut target = None;
+            let mut inherent = true;
+            while i < words.len() && !(depth == 0 && words[i] == "{") {
+                match words[i] {
+                    "[" | "(" => depth += 1,
+                    "]" | ")" => depth = depth.saturating_sub(1),
+                    "for" if depth == 0 => inherent = false,
+                    w if depth == 0 && target.is_none() && w.starts_with(char::is_alphabetic) => {
+                        target = Some(w);
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let mut depth = 0usize;
+            while i < words.len() {
+                match words[i] {
+                    "{" | "(" | "[" => depth += 1,
+                    "}" | ")" | "]" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    "fn" if depth == 1 && inherent => {
+                        if let (Some(target), Some(name)) = (target, words.get(i + 1)) {
+                            let mut j = i + 2;
+                            if words.get(j) == Some(&"[") {
+                                let mut nest = 0usize;
+                                while j < words.len() {
+                                    match words[j] {
+                                        "[" => nest += 1,
+                                        "]" => {
+                                            nest -= 1;
+                                            if nest == 0 {
+                                                break;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    j += 1;
+                                }
+                                j += 1;
+                            }
+                            let first = words.get(j + 1).copied();
+                            let first = if first == Some("mut") {
+                                words.get(j + 2).copied()
+                            } else {
+                                first
+                            };
+                            if words.get(j) == Some(&"(") && first != Some("self") {
+                                associated_functions
+                                    .insert((target.to_owned(), (*name).to_owned()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+    }
     let mut p = Parser {
+        associated_functions,
         layout_records,
         const_names,
         const_uses: Default::default(),
@@ -1083,7 +1163,16 @@ fn declarations(
                     }
                     method.generics.clone_from(&generics);
                     method.bounds.clone_from(&bounds);
-                    methods.push(method);
+                    if interface.is_none()
+                        && method.params.first().is_none_or(|(n, _)| n.text != "self")
+                    {
+                        // An associated function (ADR 0119) becomes the
+                        // module function `P@new`, called as `P.new(...)`.
+                        method.name.text = format!("{}@{}", target.text, method.name.text);
+                        functions.push(method);
+                    } else {
+                        methods.push(method);
+                    }
                     p.finish(mark, "Method")?;
                     p.separators();
                 }
@@ -1262,6 +1351,7 @@ enum TypePosition {
 
 struct Parser<'a> {
     layout_records: std::collections::HashSet<&'a str>,
+    associated_functions: std::collections::HashSet<(String, String)>,
     const_names: std::collections::HashSet<String>,
     // Spans of names that refer to a constant, replaced after parsing.
     const_uses: std::collections::HashSet<Span>,
@@ -3652,6 +3742,33 @@ impl<'a> Parser<'a> {
             name.text.push('@');
             name.text.push_str(member);
             return Ok(name);
+        }
+        // An associated function of an inherent impl (ADR 0119): `P.new(1)`
+        // in this file or `Self.new(1)` inside the impl. The linker rewrites
+        // `geo.P.new(1)` through an imported module.
+        if in_expression
+            && self
+                .next_text()
+                .starts_with(|c: char| c.is_lowercase() || c == '_')
+            && !self.locals.contains(&name.text)
+        {
+            let owner = if name.text == "Self"
+                && let Some((target, _)) = &self.self_type
+            {
+                target.clone()
+            } else {
+                name.text.clone()
+            };
+            let member = self.next_text().to_owned();
+            if self
+                .associated_functions
+                .contains(&(owner.clone(), member.clone()))
+            {
+                self.bump();
+                name.span.end = self.bump().span.end;
+                name.text = format!("{owner}@{member}");
+                return Ok(name);
+            }
         }
         if name
             .text
