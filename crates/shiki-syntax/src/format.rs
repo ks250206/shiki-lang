@@ -32,7 +32,9 @@ fn needs_space(prev: &str, current: &str, prefix: bool, binding: bool) -> bool {
         return false;
     }
     if matches!(current, "(" | "[") {
+        // `"text"[1..<3]` slices a string literal (#216).
         return !matches!(prev, ")" | "]" | "?" | "}")
+            && !(current == "[" && prev.ends_with('"'))
             && (matches!(
                 prev,
                 "let"
@@ -158,6 +160,10 @@ pub fn format_source(source: &str) -> Fallible<String> {
     let mut code = "";
     // The code token before `code`.
     let mut before = "";
+    // The first code token of the current line, and whether the formatter
+    // is inside the braces of `import a.{X, Y}` (#216).
+    let mut line_head = "";
+    let mut selection = false;
     // The last token was the `@` of a `name @ pattern` binding.
     let mut binding = false;
     for (index, token) in tokens.iter().enumerate() {
@@ -172,6 +178,15 @@ pub fn format_source(source: &str) -> Fallible<String> {
             _ => {}
         }
         let comment = token.kind == Kind::Trivia;
+        if !comment && (breaks > 0 || formatted.is_empty()) {
+            line_head = word;
+        }
+        let tight = selection && (prev == "{" || word == "}");
+        if word == "{" && prev == "." && line_head == "import" {
+            selection = true;
+        } else if word == "}" {
+            selection = false;
+        }
         if word == "struct" && stack.is_empty() {
             record = true;
         }
@@ -217,8 +232,8 @@ pub fn format_source(source: &str) -> Fallible<String> {
                 formatted.push_str(&"  ".repeat(stack.len() + extra));
             } else if comment
                 || (last_comment && !matches!(word, ")" | "]" | "," | ";"))
-                || (word == "?" && unary(code))
-                || needs_space(prev, word, prefix, binding)
+                || (!tight
+                    && ((word == "?" && unary(code)) || needs_space(prev, word, prefix, binding)))
             {
                 formatted.push(' ');
             }

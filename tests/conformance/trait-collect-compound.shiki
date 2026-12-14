@@ -1,0 +1,39 @@
+// collect() into Result[Array[T], E] and Option[Array[T]], and compound
+// assignment through source operator traits (#215).
+@derive(Eq)
+struct V { x: Int, y: Int }
+
+impl Add for V {
+  type Output = V
+  fn add(self: Self, o: V) -> V { V { x: self.x + o.x, y: self.y + o.y } }
+}
+
+impl Mul[Int] for V {
+  type Output = V
+  fn mul(self: Self, k: Int) -> V { V { x: self.x * k, y: self.y * k } }
+}
+
+struct Body { pos: V, vel: V }
+
+fn parse_all(xs: Array[String]) -> Result[Array[Int], String] {
+  xs.iter().map(fn(s) { s.parse[Int]().map_err(fn(e) { format("bad {}", s) }) }).collect()
+}
+
+fn main() effects { Console } {
+  println((parse_all(["1", "2"]), parse_all(["3", "x", "y"]), parse_all([])))
+  let halves: Option[Array[Int]] = [2, 4, 6].iter().map(fn(x) { if x % 2 == 0 { Some(x / 2) } else { None } }).collect()
+  let odd: Option[Array[Int]] = [2, 3].iter().map(fn(x) { if x % 2 == 0 { Some(x / 2) } else { None } }).collect()
+  println((halves, odd))
+  let plain = [1, 2].iter().map(fn(x) { Some(x) }).collect()
+  println(plain)
+  let mut v = V { x: 1, y: 2 }
+  let saved = v
+  v += V { x: 10, y: 10 }
+  v *= 3
+  println((v, saved))
+  let mut b = Body { pos: V { x: 0, y: 0 }, vel: V { x: 1, y: 2 } }
+  for _ in 0..<3 {
+    b.pos += b.vel
+  }
+  println(b.pos)
+}

@@ -2405,6 +2405,32 @@ pub(crate) trait Operations: Sized {
                     optional(found, span)?
                 }
             }
+            // `collect()` into `Result[Array[T], E]` or `Option[Array[T]]`
+            // (#215): stops at the first `Err` or `None`.
+            (Value::Iterator(p, _), "@sequence") => {
+                let tag = args.pop().unwrap();
+                let mut payloads = vec![];
+                let mut failed = None;
+                self.traverse(p, span, |_, v| match &v {
+                    Value::Variant(t, fields, _) if t == "Ok" || t == "Some" => {
+                        payloads.push(fields[0].clone());
+                        Ok(false)
+                    }
+                    _ => {
+                        failed = Some(v);
+                        Ok(true)
+                    }
+                })?;
+                match failed {
+                    Some(failure) => failure,
+                    None => {
+                        let Value::Lit(Literal::String(tag)) = &tag else {
+                            unreachable!("checked @sequence")
+                        };
+                        Value::variant(tag, vec![Value::array(payloads, span)?], span)?
+                    }
+                }
+            }
             (Value::Iterator(p, _), "try_fold") => {
                 let f = args.pop().unwrap();
                 let mut acc = args.pop().unwrap();

@@ -5,13 +5,31 @@
 //! Patterns are first normalized into constructors with their sub-patterns
 //! (ADR 0118): a struct pattern lists every field in declaration order, a
 //! binding and `name @ p` are wildcards around `p`, and a slice pattern is a
-//! constructor of its length. Literals and ranges of Int and Char are opaque
-//! constructors that never form a complete set, so only a wildcard makes
-//! them exhaustive. Slices split their lengths as in Rust: every length
-//! below `L` and one constructor for all lengths from `L` on.
+//! constructor of its length. Integer literals and ranges are intervals of
+//! their type's values: a column of them is split at every bound, as in
+//! Rust, and is complete when the intervals cover every value from MIN to
+//! MAX (`0u8..=255u8`, #184). Char and String literals and Char ranges are
+//! opaque constructors that never form a complete set, so only a wildcard
+//! makes them exhaustive. Slices split their lengths as in Rust: every
+//! length below `L` and one constructor for all lengths from `L` on.
 use crate::types::{Globals, Ty, tag};
 use shiki_syntax::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+/// The widths the checker gave unsuffixed integer literals (#184).
+pub type Widths = HashMap<Span, Option<Width>>;
+
+/// A pattern literal as checked: an unsuffixed integer matched against a
+/// fixed-width value has that width.
+fn typed_literal(widths: &Widths, l: &Literal, span: Span) -> Literal {
+    if let Literal::Int(n) = l
+        && let Some(Some(width)) = widths.get(&span)
+        && let Some(fixed) = width.from_int(*n)
+    {
+        return Literal::Fixed(Box::new(fixed));
+    }
+    l.clone()
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum Ctor {
@@ -23,6 +41,14 @@ enum Ctor {
     Unit,
     /// A literal or range of an infinite type, compared by its text.
     Opaque(String),
+    /// The integers `lo..=hi` of a type whose values are `min..=max`, each
+    /// mapped to `u128` in order (see [`integer_key`]).
+    Ints {
+        lo: u128,
+        hi: u128,
+        min: u128,
+        max: u128,
+    },
     /// A slice of exactly this length.
     Slice(usize),
     /// A slice pattern with a rest: the counts before and after it.
@@ -53,14 +79,63 @@ fn wild(span: Span) -> Pat {
     }
 }
 
-fn normalize(globals: &Globals, p: &Pattern) -> Pat {
-    let all = |ps: &[Pattern]| ps.iter().map(|q| normalize(globals, q)).collect::<Vec<_>>();
+fn normalize(globals: &Globals, widths: &Widths, p: &Pattern) -> Pat {
+    normalize_with(globals, widths, p, false)
+}
+
+/// `legacy` treats integer literals and ranges as opaque constructors, as
+/// the analysis did before ADR 0138, to tell which unreachable arms only
+/// the interval analysis finds.
+fn normalize_with(globals: &Globals, widths: &Widths, p: &Pattern, legacy: bool) -> Pat {
+    let all = |ps: &[Pattern]| {
+        ps.iter()
+            .map(|q| normalize_with(globals, widths, q, legacy))
+            .collect::<Vec<_>>()
+    };
+    let typed = |l: &Literal, span: Span| typed_literal(widths, l, span);
     let kind = match &p.kind {
         PatKind::Wild | PatKind::Bind(_) => Kind::Wild,
-        PatKind::At(_, inner) => return normalize(globals, inner),
+        PatKind::At(_, inner) => return normalize_with(globals, widths, inner, legacy),
         PatKind::Lit(Literal::Bool(b)) => Kind::Ctor(Ctor::Bool(*b), vec![]),
         PatKind::Lit(Literal::Unit) => Kind::Ctor(Ctor::Unit, vec![]),
-        PatKind::Lit(l) => Kind::Ctor(Ctor::Opaque(format!("{l:?}")), vec![]),
+        PatKind::Lit(l) if legacy => Kind::Ctor(Ctor::Opaque(format!("{l:?}")), vec![]),
+        PatKind::Lit(l) => match integer_key(&typed(l, p.span)) {
+            Some((n, min, max)) => Kind::Ctor(
+                Ctor::Ints {
+                    lo: n,
+                    hi: n,
+                    min,
+                    max,
+                },
+                vec![],
+            ),
+            None => Kind::Ctor(Ctor::Opaque(format!("{l:?}")), vec![]),
+        },
+        PatKind::Range(lo, hi, inclusive)
+            if !legacy
+                && let (PatKind::Lit(a), PatKind::Lit(b)) = (&lo.kind, &hi.kind)
+                && let Some((a, min, max)) = integer_key(&typed(a, lo.span))
+                && let Some((b, ..)) = integer_key(&typed(b, hi.span)) =>
+        {
+            let b = if *inclusive {
+                Some(b)
+            } else {
+                b.checked_sub(1)
+            };
+            match b.filter(|b| a <= *b) {
+                Some(b) => Kind::Ctor(
+                    Ctor::Ints {
+                        lo: a,
+                        hi: b,
+                        min,
+                        max,
+                    },
+                    vec![],
+                ),
+                // An empty range matches nothing; keep it opaque.
+                None => Kind::Ctor(Ctor::Opaque(format!("{:?}", p.span)), vec![]),
+            }
+        }
         PatKind::Range(..) => match p.kind.range() {
             Some((lo, hi, inclusive)) => {
                 Kind::Ctor(Ctor::Opaque(format!("{lo:?}..{inclusive}{hi:?}")), vec![])
@@ -78,10 +153,10 @@ fn normalize(globals: &Globals, p: &Pattern) -> Pat {
             let parts = order
                 .iter()
                 .map(|f| {
-                    fields
-                        .iter()
-                        .find(|(name, _)| name.text == *f)
-                        .map_or_else(|| wild(p.span), |(_, q)| normalize(globals, q))
+                    fields.iter().find(|(name, _)| name.text == *f).map_or_else(
+                        || wild(p.span),
+                        |(_, q)| normalize_with(globals, widths, q, legacy),
+                    )
                 })
                 .collect();
             Kind::Ctor(Ctor::Record, parts)
@@ -95,6 +170,73 @@ fn normalize(globals: &Globals, p: &Pattern) -> Pat {
         }
     };
     Pat { span: p.span, kind }
+}
+
+/// An integer literal as an order-preserving `u128` key, with the keys of
+/// its type's MIN and MAX. Signed values flip the sign bit, so a key never
+/// compares values of different types.
+fn integer_key(l: &Literal) -> Option<(u128, u128, u128)> {
+    let signed = |v: i128| (v as u128) ^ (1 << 127);
+    match l {
+        Literal::Int(n) => Some((
+            signed(i128::from(*n)),
+            signed(i128::from(i64::MIN)),
+            signed(i128::from(i64::MAX)),
+        )),
+        Literal::Fixed(f) => {
+            let width = f.width();
+            let key = |f: Fixed| -> Option<u128> {
+                let text = f.to_string_radix(10);
+                if width == Width::U128 {
+                    text.parse::<u128>().ok()
+                } else {
+                    text.parse::<i128>().ok().map(signed)
+                }
+            };
+            Some((
+                key(**f)?,
+                key(width.limit("MIN")?)?,
+                key(width.limit("MAX")?)?,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// The disjoint intervals of a column of integer constructors: the type's
+/// values cut at every bound, each with its `(lo, hi)`.
+fn split_ints<'a>(heads: impl Iterator<Item = &'a Ctor>) -> Vec<(Ctor, usize)> {
+    let mut cuts = std::collections::BTreeSet::new();
+    let mut domain = None;
+    for c in heads {
+        if let Ctor::Ints { lo, hi, min, max } = c {
+            domain = Some((*min, *max));
+            cuts.insert(*lo);
+            if let Some(next) = hi.checked_add(1) {
+                cuts.insert(next);
+            }
+        }
+    }
+    let Some((min, max)) = domain else {
+        return vec![];
+    };
+    cuts.insert(min);
+    let starts: Vec<u128> = cuts
+        .into_iter()
+        .filter(|c| (min..=max).contains(c))
+        .collect();
+    starts
+        .iter()
+        .enumerate()
+        .map(|(i, &lo)| {
+            let hi = starts.get(i + 1).map_or(max, |next| next - 1);
+            (Ctor::Ints { lo, hi, min, max }, 0)
+        })
+        .collect()
+}
+
+fn is_ints(c: &Ctor) -> bool {
+    matches!(c, Ctor::Ints { .. })
 }
 
 fn is_slice(c: &Ctor) -> bool {
@@ -113,6 +255,13 @@ fn specialize(row: &Row, head: &Ctor, arity: usize) -> Option<Row> {
                 parts.extend(std::iter::repeat_n(wild(first.span), arity - a - b));
                 parts.extend_from_slice(&args[*a..]);
                 parts
+            }
+            (Ctor::Ints { lo, hi, .. }, Ctor::Ints { lo: a, hi: b, .. }) => {
+                if lo <= a && b <= hi {
+                    args.clone()
+                } else {
+                    return None;
+                }
             }
             _ if c == head => args.clone(),
             _ => return None,
@@ -165,6 +314,7 @@ fn covers(pattern: &Ctor, split: &Ctor) -> bool {
     match (pattern, split) {
         (Ctor::Slice(n), Ctor::Slice(m)) => n == m,
         (Ctor::SliceRest(a, b), Ctor::Slice(m) | Ctor::SliceFrom(m)) => a + b <= *m,
+        (Ctor::Ints { lo, hi, .. }, Ctor::Ints { lo: a, hi: b, .. }) => lo <= a && b <= hi,
         _ => false,
     }
 }
@@ -239,6 +389,10 @@ fn useful(
             let (splits, _) = split_slices(column.iter().copied().chain([c]));
             heads.extend(splits.into_iter().filter(|(s, _)| covers(c, s)));
         }
+        Kind::Ctor(c, _) if is_ints(c) => {
+            let splits = split_ints(column.iter().copied().chain([c]));
+            heads.extend(splits.into_iter().filter(|(s, _)| covers(c, s)));
+        }
         Kind::Ctor(c, args) => heads.push((c.clone(), args.len())),
         _ => {
             // With a missing constructor, only wildcard rows can cover its
@@ -249,6 +403,13 @@ fn useful(
                     && splits
                         .iter()
                         .all(|(s, _)| column.iter().any(|c| covers(c, s)));
+                heads = splits;
+                !all
+            } else if column.first().is_some_and(|c| is_ints(c)) {
+                let splits = split_ints(column.iter().copied());
+                let all = splits
+                    .iter()
+                    .all(|(s, _)| column.iter().any(|c| covers(c, s)));
                 heads = splits;
                 !all
             } else {
@@ -325,10 +486,19 @@ fn missing(
         }
     }
     let slices = heads.first().is_some_and(|(c, _)| is_slice(c));
-    if slices || complete(globals, &heads.iter().map(|(c, _)| c).collect::<Vec<_>>()) {
-        // Slices try every split length; a split no row covers is missing.
+    let ints = heads.first().is_some_and(|(c, _)| is_ints(c)) && {
+        let splits = split_ints(heads.iter().map(|(c, _)| c));
+        splits
+            .iter()
+            .all(|(s, _)| heads.iter().any(|(c, _)| covers(c, s)))
+    };
+    if slices || ints || complete(globals, &heads.iter().map(|(c, _)| c).collect::<Vec<_>>()) {
+        // Slices try every split length and integers every split interval;
+        // a split no row covers is missing.
         let heads = if slices {
             split_slices(heads.iter().map(|(c, _)| c)).0
+        } else if ints {
+            split_ints(heads.iter().map(|(c, _)| c))
         } else {
             heads
         };
@@ -354,7 +524,20 @@ fn missing(
     let Some(rest) = missing(globals, &defaults, n - 1, budget, depth + 1)? else {
         return Ok(None);
     };
-    let mut out = vec![absent(globals, &heads)];
+    // An integer interval no row names (#184).
+    let uncovered = heads
+        .first()
+        .is_some_and(|(c, _)| is_ints(c))
+        .then(|| {
+            split_ints(heads.iter().map(|(c, _)| c))
+                .into_iter()
+                .find(|(s, _)| !heads.iter().any(|(c, _)| covers(c, s)))
+        })
+        .flatten();
+    let mut out = vec![match uncovered {
+        Some((split, _)) => constructor(&split, &[]),
+        None => absent(globals, &heads),
+    }];
     out.extend(rest);
     Ok(Some(out))
 }
@@ -370,6 +553,26 @@ fn constructor(head: &Ctor, args: &[String]) -> String {
         Ctor::Slice(_) => format!("[{}]", args.join(", ")),
         Ctor::SliceFrom(_) if args.is_empty() => "[..]".into(),
         Ctor::SliceFrom(_) => format!("[{}, ..]", args.join(", ")),
+        Ctor::Ints { lo, hi, min, max } => {
+            // Only `U128` has keys from zero to `u128::MAX`; the other
+            // types flip the sign bit (see `integer_key`).
+            let show = |k: u128| {
+                if *min == 0 && *max == u128::MAX {
+                    k.to_string()
+                } else {
+                    ((k ^ (1 << 127)) as i128).to_string()
+                }
+            };
+            let int = *min == (i128::from(i64::MIN) as u128) ^ (1 << 127);
+            if lo == hi {
+                show(*lo)
+            } else if int {
+                // An interval of Int is too wide to read; any value fits.
+                "_".into()
+            } else {
+                format!("{}..={}", show(*lo), show(*hi))
+            }
+        }
         _ => "_".into(),
     }
 }
@@ -399,7 +602,12 @@ fn absent(globals: &Globals, heads: &[(Ctor, usize)]) -> String {
                 .map_or_else(
                     || "_".into(),
                     |(v, arity)| {
-                        let name = tag(&v).rsplit("::").next().unwrap_or(&v).to_owned();
+                        // A variant scoped to its enum (#183) shows qualified.
+                        let name = tag(&v)
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(&v)
+                            .replace('@', ".");
                         // A struct-like variant (ADR 0120).
                         let record = globals.variants.get(&v).is_some_and(|(_, f)| {
                             matches!(&f[..], [Ty::Named(n, _)] if n.rsplit("::").next().unwrap().contains('@'))
@@ -431,12 +639,17 @@ fn non_exhaustive(globals: &Globals, rows: &[Row], span: Span) -> Diagnostic {
 }
 
 /// `message` explains the failure where the pattern is used.
-pub fn irrefutable(globals: &Globals, pattern: &Pattern, message: &str) -> Fallible<()> {
+pub fn irrefutable(
+    globals: &Globals,
+    widths: &Widths,
+    pattern: &Pattern,
+    message: &str,
+) -> Fallible<()> {
     if matches!(pattern.kind, PatKind::Wild | PatKind::Bind(_)) {
         return Ok(());
     }
     let mut budget = 100_000;
-    let row = vec![normalize(globals, pattern)];
+    let row = vec![normalize(globals, widths, pattern)];
     match useful(globals, &[row], vec![wild(pattern.span)], &mut budget, 0) {
         Some(false) => Ok(()),
         Some(true) => Err(Diagnostic::new("SHK-M001", pattern.span, message)),
@@ -448,16 +661,17 @@ pub fn irrefutable(globals: &Globals, pattern: &Pattern, message: &str) -> Falli
     }
 }
 
-fn is_flat_pattern(p: &Pattern) -> bool {
+fn is_flat_pattern(widths: &Widths, p: &Pattern) -> bool {
     match &p.kind {
         PatKind::Wild | PatKind::Bind(_) => true,
-        PatKind::Lit(
-            Literal::Unit
-            | Literal::Bool(_)
-            | Literal::Int(_)
-            | Literal::Char(_)
-            | Literal::String(_),
-        ) => true,
+        // An unsuffixed literal matched against a fixed-width value takes
+        // the interval analysis, which can find every value covered.
+        PatKind::Lit(l @ Literal::Int(_)) => {
+            matches!(typed_literal(widths, l, p.span), Literal::Int(_))
+        }
+        PatKind::Lit(Literal::Unit | Literal::Bool(_) | Literal::Char(_) | Literal::String(_)) => {
+            true
+        }
         PatKind::Lit(_) => false,
         PatKind::Variant(_, args) => args
             .iter()
@@ -530,7 +744,7 @@ fn unreachable_arm(arm: &Arm) -> Diagnostic {
     }
 }
 
-fn check_flat(globals: &Globals, arms: &[Arm], span: Span) -> Fallible<()> {
+fn check_flat(globals: &Globals, widths: &Widths, arms: &[Arm], span: Span) -> Fallible<()> {
     let mut covered_all = false;
     let mut seen_bools = 0u8;
     let mut seen_ints: HashSet<i64> = HashSet::new();
@@ -589,32 +803,55 @@ fn check_flat(globals: &Globals, arms: &[Arm], span: Span) -> Fallible<()> {
         let rows: Vec<Row> = arms
             .iter()
             .filter(|a| a.guard.is_none())
-            .map(|a| vec![normalize(globals, &a.pattern)])
+            .map(|a| vec![normalize(globals, widths, &a.pattern)])
             .collect();
         return Err(non_exhaustive(globals, &rows, span));
     }
     Ok(())
 }
 
-pub fn check(globals: &Globals, arms: &[Arm], span: Span) -> Fallible<()> {
-    if arms.len() < 10_000 && arms.iter().all(|a| is_flat_pattern(&a.pattern)) {
-        return check_flat(globals, arms, span);
+/// Checks the arms of a match. An arm that only the integer interval
+/// analysis of ADR 0138 finds unreachable (`_` after `0..=255` on a U8)
+/// is not an error: its pattern span is added to `redundant` for the lint
+/// warning SHK-W009.
+pub fn check(
+    globals: &Globals,
+    widths: &Widths,
+    arms: &[Arm],
+    span: Span,
+    redundant: &mut Vec<Span>,
+) -> Fallible<()> {
+    if arms.len() < 10_000 && arms.iter().all(|a| is_flat_pattern(widths, &a.pattern)) {
+        return check_flat(globals, widths, arms, span);
     }
     let mut rows = vec![];
+    let mut legacy = vec![];
     let mut budget = 100_000;
     let limit = || Diagnostic::new("SHK-M003", span, "pattern coverage analysis limit exceeded");
     for arm in arms {
-        let pattern = normalize(globals, &arm.pattern);
+        let pattern = normalize(globals, widths, &arm.pattern);
         let row = vec![pattern.clone()];
+        let old = vec![normalize_with(globals, widths, &arm.pattern, true)];
         if !arm.implicit {
             if !useful(globals, &rows, row.clone(), &mut budget, 0).ok_or_else(limit)? {
-                return Err(unreachable_arm(arm));
+                if arm.let_else
+                    || !useful(globals, &legacy, old.clone(), &mut budget, 0).ok_or_else(limit)?
+                {
+                    return Err(unreachable_arm(arm));
+                }
+                redundant.push(arm.pattern.span);
+                if arm.guard.is_none() {
+                    rows.push(row);
+                    legacy.push(old);
+                }
+                continue;
             }
             dead_alternatives(globals, &rows, &pattern, &|p| p, &mut budget)
                 .ok_or_else(limit)??;
         }
         if arm.guard.is_none() {
             rows.push(row);
+            legacy.push(old);
         }
     }
     if useful(globals, &rows, vec![wild(span)], &mut budget, 0).ok_or_else(limit)? {

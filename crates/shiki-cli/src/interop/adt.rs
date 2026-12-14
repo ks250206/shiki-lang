@@ -109,7 +109,8 @@ fn visit(
                 }
                 for (tag, fields) in &mut cases {
                     tags.push(tag.clone());
-                    *tag = local(tag).to_owned();
+                    // `Color@Red` (#183) crosses the boundary as `Red`.
+                    *tag = shiki_syntax::variant_name(tag).to_owned();
                     if !ident(tag, true) || tag == "Self" {
                         return Err(f.invalid(format!("unsupported boundary case {tag}")));
                     }

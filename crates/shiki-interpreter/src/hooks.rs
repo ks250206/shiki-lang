@@ -535,6 +535,9 @@ fn fixed_owner(w: Width) -> &'static str {
 
 /// `@iterate(v)`: a lazy `Iterator` over a value whose type implements the
 /// standard `Iterator` trait. Each step calls its `next` (ADR 0104).
+/// `collect()` into `Result[Array[T], E]` or `Option[Array[T]]` (#215):
+/// the first `Err` or `None` of the collected items, otherwise every payload
+/// in an `Ok` or a `Some` (the tag of the second argument).
 pub(crate) fn iterate(mut args: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
     let state = args.pop().unwrap();
     let depth = Value::depth(std::iter::once(&state), span)?;

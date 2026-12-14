@@ -225,10 +225,7 @@ pub(super) fn json_schema(shape: &Shape) -> Json {
             json!({"anyOf":options})
         }
         Shape::EnumSet(_, variants) => {
-            let names: Vec<_> = variants
-                .iter()
-                .map(|v| v.rsplit("::").next().unwrap())
-                .collect();
+            let names: Vec<_> = variants.iter().map(|v| crate::codec::short(v)).collect();
             json!({"type":"array","items":{"type":"string","enum":names}})
         }
         Shape::EnumMap(_, variants, value) => {
@@ -236,7 +233,8 @@ pub(super) fn json_schema(shape: &Shape) -> Json {
             let mut required = Vec::with_capacity(variants.len());
             let schema = json_schema(value);
             for tag in variants {
-                let key = tag.rsplit("::").next().unwrap();
+                // The codec's wire name: `Color@Red` (#183) is `Red`.
+                let key = crate::codec::short(tag);
                 properties.insert(key, schema.clone());
                 required.push(key);
             }
@@ -452,5 +450,22 @@ mod tests {
             enum_schema["anyOf"][0]["properties"]["type"],
             json!({"const": "Dynamic"})
         );
+    }
+
+    #[test]
+    fn enum_collection_schemas_use_the_codec_wire_names() {
+        // A variant scoped to its enum (#183) is `Color@Red` inside, but the
+        // codec reads and writes `Red`; the schema must advertise the same.
+        let variants = vec!["main::Color@Red".to_owned(), "main::Color@Green".to_owned()];
+        let set = json_schema(&Shape::EnumSet("main::Color".into(), variants.clone()));
+        assert_eq!(set["items"]["enum"], json!(["Red", "Green"]));
+        let map = json_schema(&Shape::EnumMap(
+            "main::Color".into(),
+            variants,
+            Box::new(Shape::Int),
+        ));
+        assert_eq!(map["required"], json!(["Red", "Green"]));
+        let keys: Vec<_> = map["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["Green", "Red"]);
     }
 }

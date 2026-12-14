@@ -26,6 +26,25 @@ None
 
 `xs.len()` は要素数を返します。`xs[i]` の範囲外アクセスは実行時エラー `SHK-R007` になります。添字が有効か分からないときは `xs.get(i)` で `Option[T]` を受け取れます。
 
+## 範囲で取り出す
+
+`xs[1..<3]` は添字 1 から 3 の手前まで、`xs[0..=1]` は 0 から 1 までの要素を新しい配列として返します。文字列では `s[1..<3]` が Unicode スカラー値の位置で部分文字列を返します。範囲が値の外にあると、添字と同じく実行時エラー（`SHK-R003`）で止まります。外れる可能性があるときは `xs.slice(lo, hi)` と `s.substring(lo, hi)` で `Option` を受け取れます。`s.slice(lo, hi)` は `substring` と同じです。範囲の添字は配列と文字列だけに使えます。`Map` や自分で定義した型に `m[1..<3]` と書くと、その型に `slice` メソッドがあっても型エラー（`SHK-T001`）になるので、`x.slice(lo, hi)` を明示して呼びます。
+
+```shiki
+fn main() effects { Console } {
+  let xs = [10, 20, 30, 40]
+  println((xs[1..<3], xs[0..=1], xs[2..<2]))
+  println(("こんにちは"[2..<5], xs.slice(3, 9)))
+}
+```
+
+```text title="実行結果"
+([20, 30], [10, 20], [])
+("にちは", None)
+```
+
+両端は省略できません。詳しくは [ADR 0140](https://github.com/ks250206/shiki-lang/blob/main/specification/0140-positional-structs-slices-and-selective-imports.md) にあります。
+
 ## 位置を指定して更新する
 
 配列は値なので、更新するメソッドは新しい配列を返します。`xs = xs.insert(i, x)` のように同じ変数へ代入し直すと、ほかから参照されていない配列はコピーせずにその場で更新されます（`push` と同じです）。
@@ -289,6 +308,29 @@ indexing is not defined for Iterator[Int]; use .nth(i), or .collect() to materia
 ```
 
 変換を何段も重ねるときは `xs.iter()` から始めて最後に1回だけ `collect()` すると、途中の配列を作りません。結果を何度も使う、長さや添字が必要、並べ替える、といった場合は配列のまま扱います。
+
+## 失敗をまとめて集める
+
+`Result` や `Option` を返す変換の結果は、期待される型が `Result[Array[T], E]` や `Option[Array[T]]` のとき、`collect()` でまとめて受け取れます。反復子を先頭から順に進め、最初の `Err` や `None` で止まり、それがそのまま結果になります。それより後の要素は取り出さないので、`map` の関数も呼ばれず、`cycle()` のような終わらない反復子でも失敗した時点で終わります。期待される型は `let` の注釈や戻り値のほか、関数の引数、`if` や `match` の分岐からも決まり、`xs.iter().collect()?` は関数の戻り値の `Result` や `Option` に合わせて集めてから `?` を適用します。すべて成功すれば、中身を並べた配列を `Ok` や `Some` で包みます。
+
+```shiki
+fn parse_all(xs: Array[String]) -> Result[Array[Int], String] {
+  xs.iter().map(fn(s) { s.parse[Int]().map_err(fn(e) { format("bad {}", s) }) }).collect()
+}
+
+fn main() effects { Console } {
+  println((parse_all(["1", "2"]), parse_all(["3", "x"])))
+  let halves: Option[Array[Int]] = [2, 4].iter().map(fn(x) { if x % 2 == 0 { Some(x / 2) } else { None } }).collect()
+  println(halves)
+}
+```
+
+```text title="実行結果"
+(Ok([1, 2]), Err("bad x"))
+Some([1, 2])
+```
+
+期待される型がない `collect()` は従来どおり `Array[Result[T, E]]` を返します。詳しくは [ADR 0141](https://github.com/ks250206/shiki-lang/blob/main/specification/0141-collect-into-result-and-compound-operator-traits.md) にあります。
 
 ## 並べ替えの補助
 

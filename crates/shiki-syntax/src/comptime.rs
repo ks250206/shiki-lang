@@ -32,6 +32,13 @@ pub(super) struct Library(
     Arc<HashMap<String, (bool, Literal)>>,
 );
 
+impl Library {
+    /// Whether the module declares a public constant `name`.
+    pub(super) fn exports_const(&self, name: &str) -> bool {
+        self.1.get(name).is_some_and(|(public, _)| *public)
+    }
+}
+
 struct Template {
     signature: Arc<Prototype>,
     body: Tree,

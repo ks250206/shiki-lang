@@ -260,7 +260,13 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
     // Unqualified `Rect { w: 1.0 }` names a struct-like variant of an enum
     // declared in this file (ADR 0120): variant name to enum name.
     let mut record_variants = std::collections::HashMap::new();
+    // Variant names declared by more than one enum of this file (#183):
+    // each is scoped to its enum and is written qualified. The set holds
+    // `Enum@Tag` for those enums only, so an imported enum's `Remote.Red`
+    // keeps its own module's name.
+    let mut scoped_variants = std::collections::HashSet::new();
     if source.contains("enum") {
+        let mut declared: std::collections::HashMap<&str, Vec<&str>> = Default::default();
         let words: Vec<&str> = tokens
             .iter()
             .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
@@ -286,8 +292,16 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
                 i += 1;
             }
             let mut depth = 0usize;
+            let mut tags = std::collections::HashSet::new();
             while i < words.len() {
                 match words[i] {
+                    // Only variant names start with an uppercase letter
+                    // directly inside the enum's braces.
+                    tag if depth == 1 && tag.starts_with(char::is_uppercase) => {
+                        if tags.insert(tag) {
+                            declared.entry(tag).or_default().push(owner);
+                        }
+                    }
                     "{" | "(" | "[" => {
                         if depth == 1
                             && words[i] == "{"
@@ -308,6 +322,61 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
                     _ => {}
                 }
                 i += 1;
+            }
+        }
+        let shared: std::collections::HashSet<&str> = declared
+            .iter()
+            .filter(|(_, owners)| owners.len() > 1)
+            .map(|(tag, _)| *tag)
+            .collect();
+        scoped_variants.extend(
+            declared
+                .iter()
+                .filter(|(_, owners)| owners.len() > 1)
+                .flat_map(|(tag, owners)| owners.iter().map(move |o| format!("{o}@{tag}"))),
+        );
+        record_variants.retain(|tag, _| !shared.contains(tag.as_str()));
+    }
+    // `struct P(Int, Int)` and `struct U` (#216): calls and patterns of
+    // these names build and match the record, whose fields are `0`, `1`...
+    let mut tuple_structs = std::collections::HashSet::new();
+    let mut unit_structs = std::collections::HashSet::new();
+    if source.contains("struct") {
+        let words: Vec<&lexer::Token> = tokens.iter().filter(|t| t.kind != Kind::Trivia).collect();
+        for (i, w) in words.iter().enumerate() {
+            if w.text(source) != "struct" || w.kind != Kind::Ident {
+                continue;
+            }
+            let Some(name) = words.get(i + 1).filter(|t| t.kind == Kind::Ident) else {
+                continue;
+            };
+            let mut j = i + 2;
+            if words.get(j).is_some_and(|t| t.text(source) == "[") {
+                let mut depth = 0usize;
+                while let Some(t) = words.get(j) {
+                    match t.text(source) {
+                        "[" => depth += 1,
+                        "]" => {
+                            depth -= 1;
+                            if depth == 0 {
+                                j += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+            }
+            if words.get(j).is_some_and(|t| t.text(source) == "(") {
+                tuple_structs.insert(name.text(source).to_owned());
+                continue;
+            }
+            while words.get(j).is_some_and(|t| t.kind == Kind::Newline) {
+                j += 1;
+            }
+            if words.get(j).is_none_or(|t| t.text(source) != "{") {
+                unit_structs.insert(name.text(source).to_owned());
             }
         }
     }
@@ -345,6 +414,12 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         lifted: vec![],
         hoisted: Default::default(),
         record_variants,
+        scoped_variants,
+        tuple_structs,
+        unit_structs,
+        selected_consts: Default::default(),
+        local_consts: vec![],
+        local_const_scope: vec![],
         associated_functions,
         layout_records,
         const_names,
@@ -361,6 +436,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         macro_names: vec![],
         self_type: None,
         in_generator: false,
+        parens: std::collections::HashSet::new(),
         suffixed: vec![],
         declares_format,
         mutable_bindings: Default::default(),
@@ -518,22 +594,57 @@ fn header(p: &mut Parser<'_>) -> Fallible<(Option<String>, Vec<Import>)> {
             p.bump();
             let mut alias = p.name()?;
             let mut path = alias.text.clone();
+            let mut names = vec![];
             while p.eat(".") {
+                if p.eat("{") {
+                    // `import geo.shapes.{Point, origin}` (#216): a hidden
+                    // alias that no source text can spell.
+                    p.nl();
+                    while !p.eat("}") {
+                        let name = p.name()?;
+                        if p.at("as") {
+                            return p.error(
+                                "a name imported in braces cannot be renamed; import the module with `import a.b as m` and write m.Name, or import the name as it is",
+                            );
+                        }
+                        names.push(name);
+                        p.nl();
+                        if p.eat("}") {
+                            break;
+                        }
+                        p.expect(",")?;
+                        p.nl();
+                    }
+                    if names.is_empty() {
+                        return p.error("expected a name to import");
+                    }
+                    alias.text = format!("%{path}");
+                    break;
+                }
                 alias = p.name()?;
                 path.push('.');
                 path.push_str(&alias.text);
             }
-            if p.eat("as") {
+            if names.is_empty() && p.eat("as") {
                 alias = p.name()?;
             }
-            if !p.aliases.insert(alias.text.clone()) {
-                return Err(Diagnostic::new(
-                    "SHK-N002",
-                    alias.span,
-                    "duplicate import alias",
-                ));
+            // `import geo.{A}` and `import geo.{B}` share one hidden alias.
+            if !names.is_empty()
+                && let Some(earlier) = imports
+                    .iter_mut()
+                    .find(|i: &&mut Import| !i.names.is_empty() && i.alias.text == alias.text)
+            {
+                earlier.names.extend(names);
+            } else {
+                if !p.aliases.insert(alias.text.clone()) {
+                    return Err(Diagnostic::new(
+                        "SHK-N002",
+                        alias.span,
+                        "duplicate import alias",
+                    ));
+                }
+                imports.push(Import { path, alias, names });
             }
-            imports.push(Import { path, alias });
             if !p.separators() && !p.at("") {
                 return p.error("expected separator after import");
             }
@@ -559,6 +670,14 @@ fn declarations(
     module: Option<String>,
     imports: Vec<Import>,
 ) -> Fallible<Program> {
+    for import in &imports {
+        for name in &import.names {
+            let qualified = format!("{}::{}", import.alias.text, name.text);
+            if p.meta.imports_const(&qualified) {
+                p.selected_consts.insert(name.text.clone(), qualified);
+            }
+        }
+    }
     let mut traits = vec![];
     let mut impls = vec![];
     let mut operations = vec![];
@@ -771,10 +890,18 @@ fn declarations(
                 name.public = public;
                 let generics = p.type_parameters()?;
                 p.expect("=")?;
+                let target = p.ty()?;
+                // A transparent alias cannot establish a predicate (#216).
+                if p.at("where") {
+                    return p.error(format!(
+                        "a type alias is transparent, so it cannot check a 'where' predicate; declare `newtype {} = ... where ...` and build values with {}.try_from(v)",
+                        name.text, name.text
+                    ));
+                }
                 aliases.push(TypeAlias {
                     name,
                     generics,
-                    target: p.ty()?,
+                    target,
                 });
                 p.finish(mark, "TypeAlias")?;
             } else if !test && p.eat("newtype") {
@@ -784,15 +911,9 @@ fn declarations(
                     return p.error("expected uppercase newtype name");
                 }
                 p.expect("=")?;
-                let base = p.name()?;
-                if !matches!(
-                    base.text.as_str(),
-                    "Int" | "I64" | "Bool" | "F64" | "Unit" | "Char" | "String"
-                ) && Width::named(&base.text).is_none()
-                    && Dtype::named(&base.text).is_none()
-                {
-                    return p.error("expected a scalar or Unit base type");
-                }
+                // A scalar, or a built-in type such as `Array[Int]`,
+                // `Option[String]` or `(Int, Int)` (#216).
+                let base = p.ty()?;
                 let predicate = if p.eat("where") {
                     Some(p.expr(0, false)?)
                 } else {
@@ -810,7 +931,25 @@ fn declarations(
                 name.public = public;
                 let mut struct_bounds = vec![];
                 let generics = p.generic_parameters(&mut struct_bounds)?;
-                p.open_block()?;
+                // `struct P(Int, Int)` names its fields `0`, `1`, ... and
+                // `struct U` has none (#216).
+                let positional = if p.eat("(") {
+                    Some(p.list(")", Parser::ty)?)
+                } else if p.tokens[p.pos..]
+                    .iter()
+                    .find(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+                    .is_none_or(|t| t.text(p.source) != "{")
+                {
+                    Some(vec![])
+                } else {
+                    None
+                };
+                if positional.is_some() && layout.is_some() {
+                    return p.error("a @bitfield or @packet record declares named fields in braces");
+                }
+                if positional.is_none() {
+                    p.open_block()?;
+                }
                 if layout.is_some() && (affine || !generics.is_empty()) {
                     return p.error("a @bitfield or @packet record has no type parameters and is not affine");
                 }
@@ -821,7 +960,20 @@ fn declarations(
                 let mut field_defaults = std::collections::BTreeMap::new();
                 let mut default_fns = vec![];
                 let mut serde_fields = std::collections::BTreeMap::new();
-                while !p.at("}") && !p.at("invariant") {
+                if let Some(types) = &positional {
+                    for (i, ty) in types.iter().enumerate() {
+                        let field = Name {
+                            public,
+                            text: i.to_string(),
+                            // The field's own type, so references to the
+                            // struct name do not include its fields.
+                            span: ty.span().unwrap_or(name.span),
+                        };
+                        fields.push((field, ty.clone()));
+                        field_bits.push(None);
+                    }
+                }
+                while positional.is_none() && !p.at("}") && !p.at("invariant") {
                     let mut arg = ArgAttrs {
                         help: p.documentation(),
                         ..Default::default()
@@ -951,11 +1103,13 @@ fn declarations(
                         return p.error("expected field separator");
                     }
                 }
-                if layout.is_some() && p.at("invariant") {
+                if positional.is_some() {
+                    // No body: the declaration ends here.
+                } else if layout.is_some() && p.at("invariant") {
                     return p.error("a @bitfield or @packet record cannot declare an invariant; its layout decides which values exist");
                 }
                 let mut has_invariant = false;
-                if p.eat("invariant") {
+                if positional.is_none() && p.eat("invariant") {
                     if affine {
                         return p.error("affine records cannot declare an invariant");
                     }
@@ -971,7 +1125,9 @@ fn declarations(
                     has_invariant = true;
                 }
                 functions.extend(default_fns);
-                p.expect("}")?;
+                if positional.is_none() {
+                    p.expect("}")?;
+                }
                 cli.about = p.documentation_at(doc_pos);
                 if let Some(attr) = layout {
                     if !name.text.starts_with(char::is_uppercase) {
@@ -1043,6 +1199,13 @@ fn declarations(
                     }
                     let mut name = p.name()?;
                     name.public = public;
+                    let tag = name.text.clone();
+                    // A name shared with another enum of this file is keyed
+                    // `Enum@Tag` (#183); values display only the tag.
+                    let scoped = format!("{}@{tag}", owner.text);
+                    if p.scoped_variants.contains(&scoped) {
+                        name.text = scoped;
+                    }
                     if let Some(attrs) = v_serde {
                         serde_variants.insert(name.text.clone(), attrs);
                     }
@@ -1059,7 +1222,7 @@ fn declarations(
                             Ok((field, p.ty()?))
                         })?;
                         let payload = Name {
-                            text: format!("{}@{}", owner.text, name.text),
+                            text: format!("{}@{tag}", owner.text),
                             ..name.clone()
                         };
                         record_variants.push((payload.clone(), fields));
@@ -1134,7 +1297,7 @@ fn declarations(
                         ),
                     ));
                 }
-                p.expect(":")?;
+                p.const_colon(&name)?;
                 let ty = p.ty()?;
                 p.expect("=")?;
                 let value = p.expr(0, true)?;
@@ -1234,7 +1397,7 @@ fn declarations(
                 // `impl From[Celsius] for Fahrenheit` passes type arguments to
                 // a generic standard trait (ADR 0104); `impl[T] Box[T]` names
                 // the receiver parameters of an inherent implementation.
-                let leading = if p.eat("[") {
+                let mut leading = if p.eat("[") {
                     if p.at("]") {
                         return p.error("expected receiver argument");
                     }
@@ -1242,6 +1405,24 @@ fn declarations(
                 } else {
                     vec![]
                 };
+                // `impl Point[F64] { ... }` specializes an inherent
+                // implementation (#215): hidden parameters stand for the
+                // target's own, and `Self` is the concrete instance.
+                let mut generics = generics;
+                let mut specialized = None;
+                if generics.is_empty() && !leading.is_empty() && !p.at("for") {
+                    generics = (0..leading.len())
+                        .map(|i| TypeParam {
+                            name: Name {
+                                public: false,
+                                text: format!("%S{i}"),
+                                span: first.span,
+                            },
+                            constant: false,
+                        })
+                        .collect();
+                    specialized = Some(std::mem::take(&mut leading));
+                }
                 let (interface, interface_args, target, arguments) = if p.eat("for") {
                     let target = p.path()?;
                     let arguments = if p.eat("[") {
@@ -1267,6 +1448,9 @@ fn declarations(
                             }
                         }
                     }
+                    if specialized.is_some() {
+                        arguments = generics.iter().map(|g| g.name.clone()).collect();
+                    }
                     (None, vec![], first, arguments)
                 };
                 if !generics
@@ -1280,7 +1464,10 @@ fn declarations(
                         "impl target must use each declared type parameter in order",
                     ));
                 }
-                p.self_type = Some((target.text.clone(), generics.clone()));
+                p.self_type = Some((
+                    target.text.clone(),
+                    specialized.clone().unwrap_or_else(|| param_types(&generics)),
+                ));
                 p.open_block()?;
                 let mut methods = vec![];
                 let mut associated = vec![];
@@ -1310,7 +1497,12 @@ fn declarations(
                     }
                     // Method type parameters follow the impl's (ADR 0119).
                     let own = std::mem::take(&mut method.generics);
-                    method.generics = generics.iter().cloned().chain(own).collect();
+                    let inherited = if specialized.is_some() {
+                        &[][..]
+                    } else {
+                        &generics[..]
+                    };
+                    method.generics = inherited.iter().cloned().chain(own).collect();
                     let own = std::mem::take(&mut method.bounds);
                     method.bounds = bounds.iter().cloned().chain(own).collect();
                     if interface.is_none()
@@ -1373,6 +1565,7 @@ fn declarations(
     expand_struct_bounds(&structs, &mut functions, &mut impls, &p.hoisted);
     expand_supertraits(&mut traits, &mut functions, &mut impls);
     derive::witnesses(&traits, &mut functions, &mut impls);
+    consts.append(&mut p.local_consts);
     let consts = resolve_constants(p, consts, &mut functions, &mut impls, &mut traits, &enums)?;
     Ok(Program {
         cst: Cst::new("Program", std::mem::take(&mut p.elements)),
@@ -1544,6 +1737,17 @@ struct Parser<'a> {
     layout_records: std::collections::HashSet<&'a str>,
     associated_functions: std::collections::HashSet<(String, String)>,
     record_variants: std::collections::HashMap<String, String>,
+    /// Variant names that several enums of this file declare (#183).
+    scoped_variants: std::collections::HashSet<String>,
+    /// `const` declarations inside function bodies (#216), evaluated with
+    /// the module's constants, and the names in scope with hidden names.
+    local_consts: Vec<constant::Pending>,
+    local_const_scope: Vec<(String, String)>,
+    /// Constants imported by name, each with its qualified name (#216).
+    selected_consts: std::collections::HashMap<String, String>,
+    /// Names of `struct P(Int, Int)` and `struct U` in this file (#216).
+    tuple_structs: std::collections::HashSet<String>,
+    unit_structs: std::collections::HashSet<String>,
     /// The function whose body is being parsed, naming the functions
     /// declared inside it (ADR 0120).
     enclosing: String,
@@ -1569,8 +1773,11 @@ struct Parser<'a> {
     inspect: bool,
     deferred: bool,
     macro_names: Vec<Name>,
-    self_type: Option<(String, Vec<TypeParam>)>,
+    self_type: Option<(String, Vec<Type>)>,
     in_generator: bool,
+    /// Spans of parenthesized expressions, so `if let P = (a && b)` keeps
+    /// `a && b` as the scrutinee instead of a let chain (#216).
+    parens: std::collections::HashSet<(usize, usize)>,
     /// Integer literal tokens written with `i64` (Program::suffixed).
     suffixed: Vec<Span>,
     /// Whether this file declares or imports a function named `format`,
@@ -2016,8 +2223,21 @@ impl<'a> Parser<'a> {
                 } else {
                     self.name()?
                 };
-                self.expect(":")?;
-                fields.push((field, self.expr(0, true)?));
+                if constructor.text != "EnumMap"
+                    && (self.at(",") || self.at("}") || self.token().kind == Kind::Newline)
+                {
+                    // `P { x, y }` is `P { x: x, y: y }` (#216).
+                    let mut name = field.clone();
+                    self.const_use(&mut name, false);
+                    let value = Expr {
+                        span: field.span,
+                        kind: ExprKind::Var(name),
+                    };
+                    fields.push((field, value));
+                } else {
+                    self.expect(":")?;
+                    fields.push((field, self.expr(0, true)?));
+                }
             }
             if !self.separators() && !self.at("}") {
                 return self.error("expected separator or '}'");
@@ -2849,7 +3069,7 @@ impl<'a> Parser<'a> {
             && let Some((target, params)) = &self.self_type
         {
             name.text = target.clone();
-            param_types(params)
+            params.clone()
         } else if self.eat("[") {
             if self.at("]") {
                 return self.error("expected type argument");
@@ -3235,10 +3455,39 @@ impl<'a> Parser<'a> {
         // `let pattern = value else { ... }` and the index of the first
         // statement it guards (ADR 0099).
         let mut guards: Vec<(usize, Span, Pattern, Expr, Expr)> = vec![];
+        let const_base = self.local_const_scope.len();
         while !self.at("}") {
             if self.at("const") {
-                return self
-                    .error("const is declared at module level; inside a function body, use let");
+                // `const N: Int = 4` in a block (#216) is a module constant
+                // under a hidden name, visible until the end of the block.
+                let mark = self.mark();
+                self.bump();
+                let mut name = self.name()?;
+                if !name.text.starts_with(char::is_uppercase) {
+                    return Err(Diagnostic::new(
+                        "SHK-P001",
+                        name.span,
+                        format!(
+                            "a const name starts with an uppercase letter, so patterns can tell it from a binding; rename it, e.g. {}",
+                            name.text.to_uppercase()
+                        ),
+                    ));
+                }
+                self.const_colon(&name)?;
+                let ty = self.ty()?;
+                self.expect("=")?;
+                let value = self.expr(0, true)?;
+                let hidden = format!("{}%{}", name.text, self.local_consts.len());
+                self.local_const_scope
+                    .push((name.text.clone(), hidden.clone()));
+                name.text = hidden;
+                self.local_consts
+                    .push(constant::Pending { name, ty, value });
+                self.finish(mark, "Const")?;
+                if !self.separators() && !self.at("}") {
+                    return self.error("expected separator after const");
+                }
+                continue;
             }
             if self.diagnostics.is_some()
                 && self.declaration_start()
@@ -3370,6 +3619,7 @@ impl<'a> Parser<'a> {
         }
         self.expect("}")?;
         self.locals.truncate(base);
+        self.local_const_scope.truncate(const_base);
         self.nested_functions.truncate(nested_base);
         self.finish(mark, "Block")?;
         let span = self.span(start);
@@ -3445,11 +3695,11 @@ impl<'a> Parser<'a> {
             );
         }
         Ok(pattern.unwrap_or_else(|| {
-            let name = name.expect("a name or a pattern follows let");
+            let mut name = name.expect("a name or a pattern follows let");
             let span = name.span;
             // `let None = value else { ... }` names a unit variant or constant.
             let kind = if name.text.starts_with(char::is_uppercase) {
-                self.const_use(&name, true);
+                self.const_use(&mut name, true);
                 PatKind::Variant(name, vec![])
             } else {
                 PatKind::Bind(name)
@@ -3587,7 +3837,8 @@ impl<'a> Parser<'a> {
                         kind: Lit(Literal::Unit),
                         span: keyword,
                     });
-                    Self::let_match(cond, pattern, yes, fallback)
+                    let (cond, guard) = self.let_chain(cond);
+                    Self::let_match(cond, pattern, guard, yes, fallback)
                 } else {
                     If(Box::new(cond), Box::new(yes), no)
                 }
@@ -3648,7 +3899,8 @@ impl<'a> Parser<'a> {
                         kind: Break(None, None),
                         span: let_span,
                     };
-                    let choice = Self::let_match(value, pattern, body, fallback);
+                    let (value, guard) = self.let_chain(value);
+                    let choice = Self::let_match(value, pattern, guard, body, fallback);
                     While(
                         Box::new(Expr {
                             kind: Lit(Literal::Bool(true)),
@@ -3709,6 +3961,8 @@ impl<'a> Parser<'a> {
                         Call(self.tuple(start, items.len())?.into(), items)
                     } else {
                         self.expect(")")?;
+                        let span = self.span(start);
+                        self.parens.insert((span.start, span.end));
                         inner.kind
                     }
                 }
@@ -3788,7 +4042,14 @@ impl<'a> Parser<'a> {
                 {
                     name.text = lifted.to_owned();
                 }
-                let type_args = self.call_types(&name, allow_struct);
+                let mut type_args = self.call_types(&name, allow_struct);
+                // `Self(0, 0)` and `Self` in an impl of a tuple or unit
+                // struct (#216).
+                if let Some(args) = self.positional_self(&mut name)
+                    && type_args.is_empty()
+                {
+                    type_args = args;
+                }
                 if self.eat("!") {
                     self.expect("(")?;
                     let args = self.list(")", |p| p.expr(0, true))?;
@@ -3802,6 +4063,32 @@ impl<'a> Parser<'a> {
                     } else {
                         self.meta.expand(name, args, self.span(start))?
                     }
+                } else if self.tuple_structs.contains(&name.text)
+                    && !self.locals.contains(&name.text)
+                    && self.eat("(")
+                {
+                    // `P(1, 2)` is `P { 0: 1, 1: 2 }` (#216).
+                    let args = self.list(")", |p| p.expr(0, true))?;
+                    let fields = args
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, arg)| {
+                            let field = Name {
+                                public: false,
+                                text: i.to_string(),
+                                span: arg.span,
+                            };
+                            (field, arg)
+                        })
+                        .collect();
+                    Struct(Callee { name, type_args }, fields)
+                } else if self.unit_structs.contains(&name.text)
+                    && !self.locals.contains(&name.text)
+                    && !self.at("(")
+                    && !(allow_struct && self.at("{"))
+                {
+                    // `U` is `U {}` (#216).
+                    Struct(Callee { name, type_args }, vec![])
                 } else if self.eat("(") {
                     let mut args = self.list(")", |p| p.expr(0, true))?;
                     // A local closure named `format` keeps its arguments.
@@ -3840,12 +4127,12 @@ impl<'a> Parser<'a> {
                         && let Some((target, params)) = &self.self_type
                     {
                         constructor.name.text = target.clone();
-                        constructor.type_args = param_types(params);
+                        constructor.type_args = params.clone();
                     }
                     self.open_block()?;
                     self.struct_body(constructor)?
                 } else {
-                    self.const_use(&name, false);
+                    self.const_use(&mut name, false);
                     Var(name)
                 }
             }
@@ -3916,9 +4203,15 @@ impl<'a> Parser<'a> {
                     }
                 }
                 "[" => {
+                    let open = self.tokens[self.pos - 1].span.start;
                     let i = self.expr(0, true)?;
                     self.expect("]")?;
-                    Index(Box::new(lhs), Box::new(i))
+                    match i.kind {
+                        Binary(op, lo, hi) if op == "..<" || op == "..=" => {
+                            Self::slice(lhs, *lo, *hi, op == "..=", self.span(open))
+                        }
+                        kind => Index(Box::new(lhs), Box::new(Expr { kind, ..i })),
+                    }
                 }
                 "(" => Apply(Box::new(lhs), self.list(")", |p| p.expr(0, true))?),
                 "?" => Try(Box::new(lhs)),
@@ -4008,12 +4301,12 @@ impl<'a> Parser<'a> {
                     ..span
                 },
             };
-            let name = Name {
+            let mut name = Name {
                 public: false,
                 span: name_span,
                 text,
             };
-            self.const_use(&name, false);
+            self.const_use(&mut name, false);
             args.push(Expr {
                 span: name.span,
                 kind: ExprKind::Var(name),
@@ -4025,7 +4318,25 @@ impl<'a> Parser<'a> {
     /// rather than a local, function or variant.
     /// In a pattern an uppercase name never binds or reads a local, so a
     /// local of the same name does not hide the constant there.
-    fn const_use(&mut self, name: &Name, pattern: bool) {
+    fn const_use(&mut self, name: &mut Name, pattern: bool) {
+        if let Some((_, hidden)) = self
+            .local_const_scope
+            .iter()
+            .rev()
+            .find(|(n, _)| *n == name.text)
+        {
+            name.text = hidden.clone();
+            self.const_uses.insert(name.span);
+            return;
+        }
+        // A constant imported by name (`import geo.{LIMIT}`, #216) is read
+        // through its module like `geo.LIMIT`.
+        if let Some(qualified) = self.selected_consts.get(&name.text)
+            && (pattern || !self.locals.contains(&name.text))
+            && !self.const_names.contains(&name.text)
+        {
+            name.text = qualified.clone();
+        }
         let constant = if name.text.contains("::") {
             self.meta.imports_const(&name.text)
         } else {
@@ -4074,7 +4385,122 @@ impl<'a> Parser<'a> {
         Ok(Some(pattern))
     }
 
-    fn let_match(value: Expr, pattern: Pattern, yes: Expr, no: Expr) -> ExprKind {
+    /// `xs[lo..<hi]` and `xs[lo..=hi]` are `xs.slice(lo, hi)` (an Array or
+    /// a String) that traps when the range is outside the value, like an
+    /// index (#216). `brackets` spans `[...]`, which keeps the inner call's
+    /// span distinct from the whole expression's.
+    fn slice(base: Expr, lo: Expr, hi: Expr, inclusive: bool, brackets: Span) -> ExprKind {
+        let name = |text: &str, span: Span| Name {
+            public: false,
+            text: text.into(),
+            span,
+        };
+        let hi = if inclusive {
+            let one = Span {
+                start: hi.span.end,
+                ..hi.span
+            };
+            // `hi.saturating_add(1)`: `xs[0..=Int.MAX]` is out of bounds,
+            // not an overflow.
+            Expr {
+                span: hi.span,
+                kind: ExprKind::Method(
+                    Box::new(hi),
+                    name("saturating_add", one),
+                    vec![Expr {
+                        span: one,
+                        kind: ExprKind::Lit(Literal::Int(1)),
+                    }],
+                ),
+            }
+        } else {
+            hi
+        };
+        let range = Span {
+            start: lo.span.start,
+            end: hi.span.end,
+            ..lo.span
+        };
+        let sliced = Expr {
+            span: brackets,
+            kind: ExprKind::Method(Box::new(base), name("slice", range), vec![lo, hi]),
+        };
+        let end = Span {
+            start: brackets.end - 1,
+            ..brackets
+        };
+        ExprKind::Method(
+            Box::new(sliced),
+            name("expect", end),
+            vec![Expr {
+                span: end,
+                kind: ExprKind::Lit(Literal::String("slice range out of bounds".into())),
+            }],
+        )
+    }
+
+    /// `Self` inside an impl of a tuple or unit struct names that struct;
+    /// returns the type arguments of `Self`.
+    fn positional_self(&self, name: &mut Name) -> Option<Vec<Type>> {
+        if name.text != "Self" || self.locals.contains(&name.text) {
+            return None;
+        }
+        let (target, args) = self.self_type.as_ref()?;
+        if !self.tuple_structs.contains(target) && !self.unit_structs.contains(target) {
+            return None;
+        }
+        name.text = target.clone();
+        Some(args.clone())
+    }
+
+    /// The `:` after a const name, with a hint when the type is missing.
+    fn const_colon(&mut self, name: &Name) -> Fallible<()> {
+        if self.at(":") {
+            return self.expect(":");
+        }
+        Err(Diagnostic::new(
+            "SHK-P001",
+            name.span,
+            format!(
+                "a const needs its type, e.g. `const {}: Int = ...`",
+                name.text
+            ),
+        ))
+    }
+
+    /// `if let P = v && c1 && c2` and `while let P = v && c`: the
+    /// conditions after the first `&&` guard the pattern and see its
+    /// bindings (#216). The leftmost operand is the matched value.
+    /// A parenthesized scrutinee, `if let P = (a && b)`, is not split.
+    fn let_chain(&self, value: Expr) -> (Expr, Option<Expr>) {
+        let mut conditions = vec![];
+        let mut value = value;
+        while let ExprKind::Binary(op, lhs, rhs) = value.kind {
+            if op != "&&" || self.parens.contains(&(value.span.start, value.span.end)) {
+                value.kind = ExprKind::Binary(op, lhs, rhs);
+                break;
+            }
+            conditions.push(*rhs);
+            value = *lhs;
+        }
+        let guard = conditions.into_iter().rev().reduce(|lhs, rhs| Expr {
+            span: Span {
+                start: lhs.span.start,
+                end: rhs.span.end,
+                ..lhs.span
+            },
+            kind: ExprKind::Binary("&&".into(), Box::new(lhs), Box::new(rhs)),
+        });
+        (value, guard)
+    }
+
+    fn let_match(
+        value: Expr,
+        pattern: Pattern,
+        guard: Option<Expr>,
+        yes: Expr,
+        no: Expr,
+    ) -> ExprKind {
         let fallback = Pattern {
             span: no.span,
             kind: PatKind::Wild,
@@ -4086,7 +4512,7 @@ impl<'a> Parser<'a> {
                     implicit: false,
                     let_else: false,
                     pattern,
-                    guard: None,
+                    guard,
                     body: yes,
                 },
                 Arm {
@@ -4455,11 +4881,23 @@ impl<'a> Parser<'a> {
         {
             self.bump();
             let tag = self.name()?;
-            name.text.push('.');
-            name.text.push_str(&tag.text);
+            name.text = self.scoped_tag(&name.text, &tag.text);
             name.span.end = tag.span.end;
         }
         Ok(name)
+    }
+
+    /// `Owner.Tag`, or `Owner.Owner@Tag` when `Owner` is one of several
+    /// enums of this file that declare `Tag` (#183): the variant is keyed by
+    /// its enum, and every backend takes the part after the last `.` as its
+    /// runtime tag. An imported owner is left to the linker, which knows
+    /// whether its module scopes the tag.
+    fn scoped_tag(&self, owner: &str, tag: &str) -> String {
+        if !owner.contains("::") && self.scoped_variants.contains(&format!("{owner}@{tag}")) {
+            format!("{owner}.{owner}@{tag}")
+        } else {
+            format!("{owner}.{tag}")
+        }
     }
     fn is_literal(&self) -> bool {
         matches!(
@@ -4528,8 +4966,27 @@ impl<'a> Parser<'a> {
             let inner = self.nested(Self::single_pattern)?;
             PatKind::At(name, Box::new(inner))
         } else {
-            let name = self.pattern_path()?;
-            if self.eat("(") {
+            let mut name = self.pattern_path()?;
+            self.positional_self(&mut name);
+            if self.tuple_structs.contains(&name.text) && self.eat("(") {
+                // `P(x, 0)` matches the fields `0`, `1`, ... (#216).
+                let patterns = self.nested(|p| p.list(")", Self::pattern))?;
+                let fields = patterns
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, pattern)| {
+                        let field = Name {
+                            public: false,
+                            text: i.to_string(),
+                            span: pattern.span,
+                        };
+                        (field, pattern)
+                    })
+                    .collect();
+                PatKind::Struct(name, fields, false)
+            } else if self.unit_structs.contains(&name.text) && !self.at("{") {
+                PatKind::Struct(name, vec![], false)
+            } else if self.eat("(") {
                 PatKind::Variant(name, self.nested(|p| p.list(")", Self::pattern))?)
             } else if self.at("{") {
                 if let Some((variant, payload)) = self.record_variant(&name) {
@@ -4560,7 +5017,7 @@ impl<'a> Parser<'a> {
                         kind: PatKind::Lit(limit),
                     },
                     _ => {
-                        self.const_use(&name, true);
+                        self.const_use(&mut name, true);
                         Pattern {
                             span: name.span,
                             kind: PatKind::Variant(name, vec![]),
@@ -4598,7 +5055,7 @@ impl<'a> Parser<'a> {
             }
             PatKind::Lit(lexer::literal(self.bump(), self.source, false)?)
         } else if self.token().kind == Kind::Ident {
-            let name = self.pattern_path()?;
+            let mut name = self.pattern_path()?;
             // `Int.MIN..=-1`: the limits of the integer types that fit an Int.
             if let Some(limit) = integer_limit(&name.text) {
                 return Ok(Pattern {
@@ -4614,7 +5071,7 @@ impl<'a> Parser<'a> {
                     "expected a literal or a constant as the end of a range pattern",
                 ));
             }
-            self.const_use(&name, true);
+            self.const_use(&mut name, true);
             PatKind::Variant(name, vec![])
         } else {
             return self.error("expected a literal or a constant as the end of a range pattern");
@@ -4689,8 +5146,11 @@ impl<'a> Parser<'a> {
                 .map(|owner| (owner.clone(), name.text.clone())),
         };
         let (owner, tag) = qualified?;
+        // `Shape.Rect` already reads as `Shape.Shape@Rect` when the variant
+        // is scoped to its enum (#183).
+        let tag = tag.rsplit('@').next().unwrap_or(&tag).to_owned();
         let variant = Name {
-            text: format!("{owner}.{tag}"),
+            text: self.scoped_tag(&owner, &tag),
             ..name.clone()
         };
         let payload = Name {
@@ -4978,7 +5438,7 @@ fn default_field_fn(
     }
 }
 
-fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function, Impl) {
+fn newtype(name: Name, base: Type, predicate: Option<Expr>) -> (Struct, Function, Impl) {
     let span = name.span;
     let named = |s: &str| Name {
         span,
@@ -4994,7 +5454,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         generics: vec![],
         bounds: vec![],
         name: name.clone(),
-        fields: vec![(field.clone(), ty(&base))],
+        fields: vec![(field.clone(), base.clone())],
         csv_names: Default::default(),
         json: Default::default(),
         defaults: Default::default(),
@@ -5040,7 +5500,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         ));
         make(
             ctor,
-            ty(&base),
+            base.clone(),
             result,
             expr(ExprKind::If(
                 Box::new(predicate),
@@ -5049,14 +5509,14 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
             )),
         )
     } else {
-        make(name.clone(), ty(&base), ty(&name), wrapped)
+        make(name.clone(), base.clone(), ty(&name), wrapped)
     };
     let mut getter = named("value");
     getter.public = name.public;
     let get = make(
         getter,
         ty(&name),
-        ty(&base),
+        base,
         expr(ExprKind::Field(Box::new(value()), field)),
     );
     (

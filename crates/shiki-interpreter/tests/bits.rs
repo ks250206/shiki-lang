@@ -175,9 +175,21 @@ fn unsuffixed_literals_take_an_expected_fixed_width() {
             "println(1u8.wrapping_add(256))",
             "integer literal 256 is out of range for U8 (0..=255)",
         ),
-        // Expressions of literals and generic payloads keep the Int type.
+        // Expressions of literals keep the Int type.
         ("let b: U8 = 1 + 2", "expected U8, found Int"),
-        ("let b: Option[U8] = Some(3)", "expected U8, found Int"),
+        // A constructor payload takes the expected width (#184).
+        (
+            "let b: Option[U8] = Some(300)",
+            "integer literal 300 is out of range for U8 (0..=255)",
+        ),
+        (
+            "let t: (U8, I16) = (1, -40000)",
+            "integer literal -40000 is out of range for I16 (-32768..=32767)",
+        ),
+        (
+            "let v: U8 = 3\n match v { 256 => 1, _ => 0 }",
+            "integer literal 256 is out of range for U8 (0..=255)",
+        ),
         // A literal operand takes the other operand's width (ADR 0124).
         (
             "let b = 3u8 + 256",
@@ -236,4 +248,38 @@ fn macro_results_and_numeric_loops_keep_their_declared_types() {
     "#)
     .unwrap();
     assert_eq!(out, "14\n");
+}
+
+#[test]
+fn pattern_literals_and_payloads_take_the_matched_width() {
+    // #184: literal patterns and range bounds are read at the width of the
+    // value they match, constructor payloads at the expected width, and
+    // intervals that cover MIN..=MAX make a match exhaustive.
+    let out = run(r#"
+        let v: U8 = 200
+        let a = match v { 0..=99 => "lo", 200 => "200", _ => "hi" }
+        let b = match v { 0..=127 => 0, 128..=255 => 1 }
+        let s: I8 = -3
+        let c = match s { -128..=-1 => "neg", 0 => "zero", 1..=127 => "pos" }
+        let o: Option[U8] = Some(255)
+        let t: (U8, I16) = (1, -2)
+        let d = match (true, v) { (true, 0..<200) => 1, (true, 200..=255) => 2, (false, _) => 3 }
+        println((a, b, c, o, t, d))
+        let e = match o { Some(255) => "max", Some(_) => "other", None => "none" }
+        println(e)
+    "#)
+    .unwrap();
+    assert_eq!(out, "(\"200\", 1, \"neg\", Some(255), (1, -2), 2)\nmax\n");
+    let (code, message) = error("let v: U8 = 3\n let x = match v { 0..=254 => 1 }");
+    assert_eq!(code, "SHK-M001");
+    assert!(message.contains("missing `255`"), "{message}");
+    // An arm that only the interval analysis finds unreachable is the lint
+    // SHK-W009, not an error: the program still checks and runs.
+    let src = "fn main() effects { Console } {\n  let v: U8 = 3\n  println(match v { 0..=255 => 1, _ => 2 })\n}";
+    let program = parse(src).unwrap();
+    let checked = check(&program).unwrap();
+    assert_eq!(checked.redundant_arms().len(), 1);
+    let mut out = vec![];
+    checked.run(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "1\n");
 }

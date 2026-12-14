@@ -201,8 +201,8 @@ impl Server {
                 let mut statics = vec![];
                 for e in program.enums.iter().filter(|e| spelled(&e.name)) {
                     for (v, _) in &e.variants {
-                        statics
-                            .push((v.text.rsplit("::").next().unwrap_or(&v.text).to_owned(), 20));
+                        // `Color@Red` (#183) is written `Color.Red`.
+                        statics.push((shiki_syntax::variant_name(&v.text).to_owned(), 20));
                     }
                 }
                 let typed = program

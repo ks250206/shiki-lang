@@ -812,7 +812,7 @@ fn literal_and_syntax_messages_name_the_problem() {
         (
             "const N = 3",
             "SHK-P001",
-            "const is declared at module level; inside a function body, use let",
+            "a const needs its type, e.g. `const N: Int = ...`",
         ),
         (
             "assert 1 < 2, \"m\"",
@@ -932,8 +932,36 @@ fn methods_and_temperatures_name_the_fix() {
         message(sum),
         (
             "SHK-T010",
-            "cannot add two temperatures (Kelvin, Celsius or Fahrenheit); subtract them for a temperature difference, or add a DeltaKelvin, DeltaCelsius or DeltaFahrenheit".into()
+            "cannot add two temperatures (Celsius + Celsius); subtract them for a temperature difference, or add a DeltaKelvin, DeltaCelsius or DeltaFahrenheit".into()
         )
+    );
+    // #190: a temperature on a shifted scale cannot be scaled; Kelvin can.
+    for scaled in [
+        "t * 2.0",
+        "2.0 * t",
+        "1.0 / t",
+        "t.powi(2)",
+        "Quantity[F64, Joule / Kelvin](1.0) * t",
+        // min/max keep the shifted scale of either operand.
+        "t.max(Quantity[F64, Kelvin](300.0)) * 2.0",
+        "Quantity[F64, Kelvin](300.0).min(t) * 2.0",
+    ] {
+        let program = format!(
+            "fn main() effects {{ Console }} {{\n  let t = Quantity[F64, Celsius](20.0)\n  println({scaled})\n}}"
+        );
+        assert_eq!(
+            message(&program),
+            (
+                "SHK-T010",
+                "a Celsius temperature cannot be multiplied, divided or raised to a power, because 0 Celsius is not absolute zero; convert it to Kelvin first (let t: Quantity[F64, Kelvin] = ...), or use DeltaCelsius for a temperature difference".into()
+            ),
+            "{scaled}"
+        );
+    }
+    let mixed = "fn main() effects { Console } {\n  println(Quantity[F64, Meter](1.0) + Quantity[F64, Fahrenheit](1.0))\n}";
+    assert_eq!(
+        message(mixed).1,
+        "incompatible quantities: Meter + Fahrenheit"
     );
     let range = "fn main() effects { Console } {\n  let x: U8 = 3\n  println(x + 256)\n}";
     assert_eq!(
@@ -941,6 +969,174 @@ fn methods_and_temperatures_name_the_fix() {
         (
             "SHK-T001",
             "integer literal 256 is out of range for U8 (0..=255)".into()
+        )
+    );
+}
+
+#[test]
+fn variants_shared_by_two_enums_are_written_qualified() {
+    // #183: both enums keep `Red`; an unqualified use names the choices,
+    // and a missing case is shown qualified.
+    let shared = "enum Color { Red, Green }\nenum Light { Red, Yellow }\n";
+    let program = format!("{shared}fn main() {{ let c = Red }}");
+    assert_eq!(
+        message(&program),
+        (
+            "SHK-N001",
+            "variant 'Red' is declared by several enums; write Color.Red or Light.Red".into()
+        )
+    );
+    let program = format!(
+        "{shared}fn f(l: Light) -> Int {{ match l {{ Light.Yellow => 1 }} }}\nfn main() {{}}"
+    );
+    assert_eq!(
+        message(&program),
+        (
+            "SHK-M001",
+            "non-exhaustive match: missing `Light.Red`; add the case or an unguarded wildcard"
+                .into()
+        )
+    );
+    // A duplicate inside one enum is still a duplicate name.
+    assert_eq!(message("enum E { A, A }\nfn main() {}").0, "SHK-N002");
+}
+
+#[test]
+fn closures_capture_mutable_variables_by_value() {
+    let ok = "fn main() effects { Console } {\n  let mut x = 1\n  let f = fn() -> Int { x }\n  x = 2\n  println((f(), x))\n}";
+    let program = load(ok, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "(1, 2)\n");
+    for body in [
+        "let mut total = 0; [1, 2].iter().for_each(fn(v) { total += v })",
+        "let mut xs = [1]; let f = fn() { xs[0] = 2 }",
+    ] {
+        let (code, text) = message(&format!("fn main() {{ {body} }}"));
+        assert_eq!(code, "SHK-T004", "{body}");
+        assert!(
+            text.contains("captures") && text.contains("by value"),
+            "{text}"
+        );
+    }
+    // A closure's own `let mut` stays assignable.
+    let own = "fn main() effects { Console } {\n  let f = fn() -> Int { let mut n = 1\n n += 1\n n }\n  println(f())\n}";
+    let program = load(own, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "2\n");
+}
+
+#[test]
+fn compound_assignment_through_operator_traits_rejects_indexed_targets() {
+    let src = "struct V { x: Int }\nimpl Add for V {\n  type Output = V\n  fn add(self: Self, o: V) -> V { V { x: self.x + o.x } }\n}\nfn main() {\n  let mut vs = [V { x: 1 }]\n  vs[0] += V { x: 2 }\n}";
+    let (code, text) = message(src);
+    assert_eq!(code, "SHK-T001");
+    assert!(text.contains("reads its target once"), "{text}");
+    // Wrong Output type is still a type error.
+    let src = "struct V { x: Int }\nimpl Add for V {\n  type Output = Int\n  fn add(self: Self, o: V) -> Int { self.x + o.x }\n}\nfn main() {\n  let mut v = V { x: 1 }\n  v += V { x: 2 }\n}";
+    let (code, _) = message(src);
+    assert_eq!(code, "SHK-T001");
+}
+
+#[test]
+fn review_findings_name_the_user_program() {
+    // Variant suggestions use the enum's own spelling, not its scoped
+    // internal name.
+    let variant = "enum Color { Red, Green }\nenum Light { Red, Yellow }\nfn main() effects { Console } {\n  println(Light.Green)\n}";
+    assert_eq!(
+        message(variant),
+        (
+            "SHK-N001",
+            "unknown name 'Light.Green'; expected one of 'Light.Red' or 'Light.Yellow'".into()
+        )
+    );
+    // The compound assignment hint writes out the actual target.
+    let compound = "struct V { x: Int }\nimpl Add for V {\n  type Output = V\n  fn add(self: Self, o: V) -> V { V { x: self.x + o.x } }\n}\nstruct H { arr: Array[V] }\nfn main() {\n  let mut h = H { arr: [V { x: 1 }] }\n  h.arr[0] += V { x: 2 }\n}";
+    assert_eq!(
+        message(compound).1,
+        "a compound assignment through an operator trait reads its target once; write the element out (`h.arr[0] = h.arr[0] + value`)"
+    );
+    // `..=` up to Int.MAX is out of bounds, not an overflow.
+    let slice =
+        "fn main() effects { Console } {\n  let xs = [1, 2, 3]\n  println(xs[0..=Int.MAX])\n}";
+    assert_eq!(
+        message(slice),
+        ("SHK-R003", "slice range out of bounds".into())
+    );
+    // Range indexing is built in for Array and String only.
+    let map =
+        "fn main() effects { Console } {\n  let m = Map.new().insert(1, 2)\n  println(m[1..<3])\n}";
+    assert_eq!(
+        message(map),
+        (
+            "SHK-T001",
+            "cannot slice Map[Int, Int] with a range; `x[lo..<hi]` works on Array and String only"
+                .into()
+        )
+    );
+    let user = "struct Bag { items: Array[Int] }\nimpl Bag {\n  fn slice(self: Bag, a: Int, b: Int) -> Option[Array[Int]] { self.items.slice(a, b) }\n}\nfn main() effects { Console } {\n  let g = Bag { items: [1, 2] }\n  println(g.slice(0, 1))\n  println(g[0..<1])\n}";
+    assert_eq!(
+        message(user),
+        (
+            "SHK-T001",
+            "cannot slice Bag with a range; `x[lo..<hi]` works on Array and String only".into()
+        )
+    );
+    // An untyped bound of a fixed-width range pattern is checked at the
+    // scrutinee's width.
+    let bound = "fn f(v: U8) -> Int { match v { 0..=300 => 1, _ => 2 } }\nfn main() {}";
+    assert_eq!(
+        message(bound),
+        (
+            "SHK-T001",
+            "integer literal 300 is out of range for U8 (0..=255)".into()
+        )
+    );
+    // A repeated literal arm stays an error; only arms that the integer
+    // range analysis alone finds unreachable become the lint SHK-W009.
+    let repeated = "fn f(v: Int) -> Int { match v { 1 => 1, 1 => 2, _ => 3 } }\nfn main() {}";
+    assert_eq!(message(repeated).0, "SHK-M002");
+    let ranged =
+        "fn f(v: U8) -> Int { match v { 0..=9 => 1, 10..=255 => 2, _ => 3 } }\nfn main() {}";
+    let program = load(ranged, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let checked = check(&program).unwrap();
+    assert_eq!(checked.redundant_arms().len(), 1);
+}
+
+#[test]
+fn enum_collections_name_variants_shared_by_two_enums_as_written() {
+    // `Red` is scoped to each enum (#183); messages show `Red`, and an
+    // EnumMap of Color takes the key `Red`.
+    let enums = "enum Color { Red, Green }\nenum Light { Red, Yellow }\n";
+    let program = |body: &str| format!("{enums}fn main() effects {{ Console }} {{\n{body}\n}}");
+    assert_eq!(
+        message(&program(
+            "  let m: EnumMap[Color, Int] = EnumMap { Color.Green: 2 }"
+        )),
+        (
+            "SHK-T002",
+            "missing variant 'Red' in EnumMap for Color".into()
+        )
+    );
+    assert_eq!(
+        message(&program(
+            "  let m: EnumMap[Color, Int] = EnumMap { Color.Red: 1, Color.Red: 2, Color.Green: 3 }"
+        )),
+        ("SHK-N002", "duplicate variant 'Red' in EnumMap".into())
+    );
+    assert_eq!(
+        run_output(&program(
+            "  let m: EnumMap[Color, Int] = EnumMap { Red: 1, Green: 2 }\n  println(m)"
+        )),
+        "EnumMap{Red: 1, Green: 2}\n"
+    );
+    let payload = "enum Color { Red, Green(Int) }\nenum Light { Red, Green }\nfn main() {\n  let s: EnumSet[Color] = EnumSet.empty()\n}";
+    assert_eq!(
+        message(payload),
+        (
+            "SHK-T002",
+            "EnumSet requires a unit-only enum; 'Color' has payload variant 'Green'".into()
         )
     );
 }

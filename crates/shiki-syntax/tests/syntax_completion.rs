@@ -344,7 +344,7 @@ fn constant_errors_explain_the_fix() {
         (
             "const X: Array[Int] = 1",
             "SHK-T001",
-            "Int, F64, Bool, Char or String",
+            "Int, F64, Bool, Char, String or a fixed-width integer type",
         ),
         (
             "const X: Int = 1\nconst X: Int = 2",

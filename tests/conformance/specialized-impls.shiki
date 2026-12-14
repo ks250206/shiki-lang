@@ -1,0 +1,28 @@
+struct Point[T] {
+  x: T,
+  y: T,
+}
+
+impl[T] Point[T] {
+  fn swap(self: Self) -> Point[T] { Point { x: self.y, y: self.x } }
+}
+
+impl Point[F64] {
+  fn norm2(self: Self) -> F64 {
+    self.x * self.x + self.y * self.y
+  }
+  fn origin() -> Self { Point { x: 0.0, y: 0.0 } }
+  fn scaled(self: Point[F64], k: F64) -> Self { Self { x: self.x * k, y: self.y * k } }
+}
+
+impl Point[Int] {
+  fn manhattan(self: Self) -> Int { self.x.abs() + self.y.abs() }
+}
+
+fn main() effects { Console } {
+  let p = Point { x: 3.0, y: 4.0 }
+  println(p.norm2())
+  println(p.swap().scaled(2.0))
+  println(Point.origin())
+  println(Point { x: -1, y: 2 }.manhattan())
+}

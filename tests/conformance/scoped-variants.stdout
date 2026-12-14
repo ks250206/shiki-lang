@@ -1,0 +1,7 @@
+(Red, Red)
+("red", "blue 4", Yellow, Blue(2))
+(true, false, true)
+(Rect { h: 2, w: 1 }, Rect { h: 4, w: 3 }, Dot, Dot)
+7
+[Yellow, Red]
+7

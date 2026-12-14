@@ -456,6 +456,25 @@ impl Inference {
             // matrix it is expected to be (ADR 0107).
             Ty::Fixed(_) | Ty::Sized(..) => true,
             Ty::Array(item) => self.literal_target_ref(item),
+            // `Some(3)`, `Ok(3)` and `(1, -2)` type their literals from the
+            // expected payload or element types (#184).
+            Ty::Option(item) => self.fixed_payload(item),
+            Ty::Result(ok, err) => self.fixed_payload(ok) || self.fixed_payload(err),
+            // A tuple, or a user generic type (`Tree[U8]`, `W[U8]`).
+            Ty::Named(_, items) => items.iter().any(|t| self.fixed_payload(t)),
+            _ => false,
+        }
+    }
+
+    /// Whether a payload type is or holds a fixed-width integer, so that a
+    /// constructor applied to literals takes its argument types from it.
+    pub fn fixed_payload(&self, t: &Ty) -> bool {
+        match self.follow(t) {
+            Ty::Fixed(_) => true,
+            Ty::Array(item) | Ty::Option(item) => self.fixed_payload(item),
+            Ty::Result(ok, err) => self.fixed_payload(ok) || self.fixed_payload(err),
+            // A tuple, or a user generic type (`Tree[U8]`, `W[U8]`).
+            Ty::Named(_, items) => items.iter().any(|t| self.fixed_payload(t)),
             _ => false,
         }
     }
@@ -685,6 +704,17 @@ impl ModuleLayout {
 }
 
 impl Globals<'_> {
+    /// The operator of an assignment to `target`: `=` when the checker
+    /// elaborated a compound assignment's right-hand side to the whole new
+    /// value (`v += w` through a source `Add`, #215).
+    pub fn assignment_op<'o>(&self, target: &Name, op: &'o str) -> &'o str {
+        if !self.plain_assignments.is_empty() && self.plain_assignments.contains(&target.span) {
+            "="
+        } else {
+            op
+        }
+    }
+
     /// A `requires`, `ensures`, loop `invariant` or `assert` clause that
     /// calls a ghost fn (ADR 0074), or the structural measure of a runtime
     /// function (ADR 0089). Execution and code generation skip it.
@@ -725,6 +755,11 @@ pub struct Globals<'a> {
     /// Reads of a local that are its last use and move the value out of
     /// the binding (ADR 0105).
     pub(crate) moves: HashSet<Span>,
+    /// Targets of compound assignments whose right-hand side already holds
+    /// the new value (#215); see [`Globals::assignment_op`].
+    pub(crate) plain_assignments: HashSet<Span>,
+    /// See `Checked::redundant_arms`.
+    pub(crate) redundant_arms: Vec<Span>,
     /// Ends (file, offset) of integer literals written with `i64`.
     pub(crate) suffixed: HashSet<(usize, usize)>,
     pub records: HashMap<String, HashMap<String, Ty>>,
@@ -787,7 +822,15 @@ pub(crate) const PLATFORM: &str = "@host::Platform";
 
 pub fn display_name(name: &str) -> String {
     let name = name.strip_prefix("@host::").unwrap_or(name);
-    name.strip_prefix("@::").unwrap_or(name).replace("::", ".")
+    let name = name.strip_prefix("@::").unwrap_or(name);
+    // `Light.Light@Red` names a variant scoped to its enum (#183).
+    if let Some((owner, member)) = name.rsplit_once('.')
+        && let Some((scope, tag)) = member.split_once('@')
+        && owner.rsplit("::").next() == Some(scope.rsplit("::").next().unwrap_or(scope))
+    {
+        return format!("{owner}.{tag}").replace("::", ".");
+    }
+    name.replace("::", ".")
 }
 
 pub fn unique(names: &mut HashSet<String>, name: &Name) -> Fallible<()> {
@@ -1021,11 +1064,16 @@ impl<'a> Globals<'a> {
                         .insert(field.text.clone());
                 }
                 let ty = g.ty(ty, TypeScope::plain(&s.generics))?;
-                if field.text == "@inner" && matches!(ty, Ty::Named(..)) {
+                // A newtype wraps a scalar or a built-in container such as
+                // Array, Option or a tuple (#216), not another record.
+                if field.text == "@inner"
+                    && let Ty::Named(base, _) = &ty
+                    && base != TUPLE
+                {
                     return Err(Diagnostic::new(
                         "SHK-T002",
                         field.span,
-                        "newtype requires a scalar base",
+                        "newtype requires a scalar or built-in base type; wrap a struct in a struct instead",
                     ));
                 }
                 if !s.affine {
@@ -1345,6 +1393,40 @@ impl<'a> Globals<'a> {
     }
     pub fn variant_owner(&self, tag: &str) -> Option<&str> {
         self.variants.get(tag).map(|v| v.0.as_str())
+    }
+
+    /// `SHK-N001` for an unqualified variant name that several enums of
+    /// the module declare (#183), naming the qualified spellings. Such a
+    /// variant is keyed `Enum@Tag`.
+    pub fn ambiguous_variant(&self, name: &Name) -> Option<Diagnostic> {
+        if name.text.contains('.') {
+            return None;
+        }
+        let local = name.text.rsplit("::").next().unwrap_or(&name.text);
+        let mut owners: Vec<String> = self
+            .variants
+            .iter()
+            .filter(|(key, _)| {
+                key.rsplit("::")
+                    .next()
+                    .and_then(|k| k.split_once('@'))
+                    .is_some_and(|(owner, t)| !owner.is_empty() && t == local)
+            })
+            .map(|(_, (owner, _))| display_name(owner))
+            .collect();
+        if owners.is_empty() {
+            return None;
+        }
+        owners.sort();
+        let spellings: Vec<String> = owners.iter().map(|o| format!("{o}.{local}")).collect();
+        Some(Diagnostic::new(
+            "SHK-N001",
+            name.span,
+            format!(
+                "variant '{local}' is declared by several enums; write {}",
+                spellings.join(" or ")
+            ),
+        ))
     }
 
     // A marker is the built-in Send or Sync, never a declared trait that
@@ -1753,7 +1835,10 @@ impl<'a> Globals<'a> {
                 )
             }
             _ => {
-                let (owner, params) = self.variants.get(variant).ok_or_else(|| unknown(name))?;
+                let (owner, params) = self.variants.get(variant).ok_or_else(|| {
+                    self.ambiguous_variant(name)
+                        .unwrap_or_else(|| unknown(name))
+                })?;
                 let ty = self.instantiate(owner, inf);
                 let fields = params.iter().map(|p| self.specialize(&ty, p)).collect();
                 (owner.as_str(), ty, fields)
@@ -1855,7 +1940,7 @@ impl Globals<'_> {
             ));
         }
         if let Some(variant) = payload {
-            let short = variant.rsplit("::").next().unwrap();
+            let short = shiki_syntax::variant_name(variant);
             return Err(Diagnostic::new(
                 "SHK-T002",
                 span,
@@ -2422,7 +2507,16 @@ impl<'a> Globals<'a> {
                     interface.map_or(m.name.public, |t| t.public),
                     items.clone(),
                 )?;
-                if sig.params.first() != Some(&receiver) || m.params[0].0.text != "self" {
+                // `impl Point[F64]` (#215): the receiver is one concrete
+                // instance of the target, and the hidden `%S` parameters
+                // stand for the target's own.
+                let specialized = interface.is_none()
+                    && i.generics.iter().all(|g| g.text.starts_with("%S"))
+                    && matches!(sig.params.first(), Some(Ty::Named(n, args))
+                        if n == target && args.len() == i.generics.len());
+                if !(specialized || sig.params.first() == Some(&receiver))
+                    || m.params[0].0.text != "self"
+                {
                     return Err(trait_error(
                         &m.name,
                         "expected self with the implementing type",

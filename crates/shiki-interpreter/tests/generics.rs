@@ -184,7 +184,12 @@ fn check_every_bound_at_definition_and_use() {
 fn reject_wrong_receiver_specialization_and_contract_bypasses() {
     for (src, code) in [
         ("struct X[T] { x:T } impl X {}", "SHK-T007"),
-        ("struct X[T] { x:T } impl X[Int] {}", "SHK-T007"),
+        // A specialized impl (ADR 0142) only serves its own instance.
+        (
+            "struct X[T] { x:T } impl X[Int] { fn get(self: Self) -> Int { self.x } } fn bad(x: X[Bool]) -> Int { x.get() }",
+            "SHK-T001",
+        ),
+        ("struct X[T, U] { x:T, y:U } impl X[Int] {}", "SHK-T007"),
         ("struct X[T] { x:T } impl[A] X[T] {}", "SHK-T007"),
         (
             "struct X[T] { x:T } impl[A] X[A] { fn x(self: Self) -> A { self.x } }",

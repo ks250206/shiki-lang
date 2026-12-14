@@ -331,6 +331,9 @@ pub enum Source {
     EnumMapEntries(Arc<EnumMap>),
     Range(std::ops::Range<i64>),
     Inclusive(std::ops::RangeInclusive<i64>),
+    /// `0u8..<10u8` (exclusive) or `lo..=hi` (inclusive) of a fixed-width
+    /// integer type (#216).
+    Fixed(shiki_syntax::Fixed, shiki_syntax::Fixed, bool),
     /// `count` integers from `start`, `step` apart: a range after `skip`
     /// and `step_by`, which jump instead of visiting skipped integers.
     Stepped {
@@ -604,7 +607,7 @@ impl fmt::Display for Value {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
-                    f.write_str(s.layout.variants[idx].rsplit("::").next().unwrap())?;
+                    f.write_str(shiki_syntax::variant_name(&s.layout.variants[idx]))?;
                 }
                 f.write_str("}")
             }
@@ -614,7 +617,7 @@ impl fmt::Display for Value {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "{}: {}", tag.rsplit("::").next().unwrap(), Nested(v))?;
+                    write!(f, "{}: {}", shiki_syntax::variant_name(tag), Nested(v))?;
                 }
                 f.write_str("}")
             }
@@ -655,7 +658,7 @@ impl fmt::Display for Value {
             }
             Self::Variant(tag, args, _) => {
                 if tag != shiki_syntax::TUPLE {
-                    f.write_str(tag.rsplit("::").next().unwrap())?;
+                    f.write_str(shiki_syntax::variant_name(tag))?;
                 }
                 if !args.is_empty() {
                     f.write_str("(")?;
@@ -684,6 +687,17 @@ impl fmt::Display for Value {
                 }
                 if fields.is_empty() {
                     return write!(f, "{name} {{}}");
+                }
+                // A tuple struct shows as its constructor call: `P(1, 2)` (#216).
+                if fields.contains_key("0") {
+                    write!(f, "{name}(")?;
+                    for i in 0..fields.len() {
+                        if i != 0 {
+                            f.write_str(", ")?;
+                        }
+                        Nested(&fields[&i.to_string()]).fmt(f)?;
+                    }
+                    return f.write_str(")");
                 }
                 write!(f, "{name} {{ ")?;
                 for (i, (key, value)) in fields.iter().enumerate() {
@@ -1034,6 +1048,11 @@ impl Value {
                 (Step::Field(name), Cow::Borrowed(Self::Record(_, fields, _))) => {
                     Cow::Borrowed(&fields[*name])
                 }
+                (Step::Field(name), Cow::Borrowed(Self::Variant(tag, fields, _)))
+                    if tag == shiki_syntax::TUPLE =>
+                {
+                    Cow::Borrowed(&fields[tuple_slot(name)])
+                }
                 (Step::EnumKey(tag), Cow::Borrowed(Self::EnumMap(m, _))) => {
                     Cow::Borrowed(&m.values[m.layout.ordinal(tag)])
                 }
@@ -1119,6 +1138,13 @@ impl Value {
                 slot.write_place(rest, item, span)?;
                 *depth = Self::depth(fields.values(), span)?;
             }
+            (Step::Field(name), Self::Variant(tag, fields, depth))
+                if tag == shiki_syntax::TUPLE =>
+            {
+                let fields = Arc::make_mut(fields);
+                fields[tuple_slot(name)].write_place(rest, item, span)?;
+                *depth = Self::depth(fields.iter(), span)?;
+            }
             (Step::Index(i, at), this @ Self::Array(..)) if rest.is_empty() => {
                 this.replace_item(*i, item, *at)?;
             }
@@ -1177,6 +1203,13 @@ impl Value {
                 slot.modify_place(rest, span, update)?;
                 *depth = Self::depth(fields.values(), span)?;
             }
+            (Step::Field(name), Self::Variant(tag, fields, depth))
+                if tag == shiki_syntax::TUPLE =>
+            {
+                let fields = Arc::make_mut(fields);
+                fields[tuple_slot(name)].modify_place(rest, span, update)?;
+                *depth = Self::depth(fields.iter(), span)?;
+            }
             (Step::Index(i, at), Self::Array(crate::array::Buffer::Values(xs), depth)) => {
                 let j = crate::array::offset(*i, xs.len(), *at)?;
                 let xs = Arc::make_mut(xs);
@@ -1201,6 +1234,11 @@ impl Value {
         for step in path {
             current = match (step, current) {
                 (Step::Field(name), Self::Record(_, fields, _)) => fields.get(*name)?,
+                (Step::Field(name), Self::Variant(tag, fields, _))
+                    if tag == shiki_syntax::TUPLE =>
+                {
+                    fields.get(name.parse::<usize>().ok()?)?
+                }
                 (Step::Index(i, span), Self::Array(crate::array::Buffer::Values(xs), _)) => {
                     &xs[crate::array::offset(*i, xs.len(), *span).ok()?]
                 }
@@ -1477,6 +1515,23 @@ impl Value {
         if let (Self::Data(a), Self::Data(b)) = (&self, &other) {
             return a.binary(op, b, span);
         }
+        // `'a'..='e'` and `0u8..<10u8` (#216).
+        if matches!(op, "..<" | "..=") {
+            let inclusive = op == "..=";
+            match (&self, &other) {
+                (Lit(Fixed(a)), Lit(Fixed(b))) => {
+                    let source = Source::Fixed(**a, **b, inclusive);
+                    return Ok(Value::Iterator(source.pipeline(), 1));
+                }
+                (Lit(Char(a)), Lit(Char(b))) => {
+                    let end = u32::from(*b) + u32::from(inclusive);
+                    let text: std::string::String =
+                        (u32::from(*a)..end).filter_map(char::from_u32).collect();
+                    return Ok(Value::Iterator(Source::Chars(text.into()).pipeline(), 1));
+                }
+                _ => {}
+            }
+        }
         Ok(Lit(match (self, other) {
             (Lit(Fixed(a)), Lit(Fixed(b))) => {
                 if matches!(op, "/" | "%") && b.to_int() == Some(0) {
@@ -1532,6 +1587,11 @@ impl Value {
             _ => unreachable!("checked binary operator"),
         }))
     }
+}
+
+/// The element of a tuple that `t.0 = v` writes (#216).
+fn tuple_slot(name: &str) -> usize {
+    name.parse().expect("checked tuple element")
 }
 
 /// The order of `<`, `<=`, `>` and `>=`. Tuples compare field by field from

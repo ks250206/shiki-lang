@@ -1,0 +1,28 @@
+// Two enums of one module may declare variants of the same name; each is
+// written qualified by its enum (#183).
+@derive(Eq, Ord)
+enum Color { Red, Green, Blue(Int) }
+@derive(Eq)
+enum Light { Red, Yellow, Blue(Int) }
+enum Shape { Rect { w: Int, h: Int }, Dot }
+enum Mark { Rect { w: Int, h: Int }, Dot }
+
+impl Light {
+  fn next(self: Self) -> Self { match self { Self.Red => Self.Yellow, Self.Yellow => Self.Blue(0), Self.Blue(n) => Self.Blue(n + 1) } }
+}
+
+fn name(c: Color) -> String {
+  match c { Color.Red => "red", Color.Green => "green", Color.Blue(n) => format("blue {}", n) }
+}
+
+fn main() effects { Console } {
+  println((Color.Red, Light.Red))
+  println((name(Color.Red), name(Color.Blue(4)), Light.Red.next(), Light.Blue(1).next()))
+  println((Color.Red == Color.Red, Light.Red == Light.Yellow, Color.Blue(1) < Color.Blue(2)))
+  let s = Shape.Rect { w: 1, h: 2 }
+  let m = Mark.Rect { w: 3, h: 4 }
+  println((s, m, Shape.Dot, Mark.Dot))
+  match m { Mark.Rect { w, h } => println(w + h), Mark.Dot => println(0) }
+  println([Light.Yellow, Light.Red])
+  if let Light.Blue(n) = Light.Blue(7) { println(n) }
+}

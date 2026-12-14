@@ -62,8 +62,15 @@ impl Unit {
             "Fahrenheit" => 273.15 - 32.0 * scale,
             _ => 0.0,
         };
+        let mut dim = Dimension::named(base)?;
+        // The type remembers a temperature written with a shifted zero (#190).
+        dim.origin = match name {
+            "Celsius" => Some("Celsius"),
+            "Fahrenheit" => Some("Fahrenheit"),
+            _ => None,
+        };
         Some(Self {
-            dim: Dimension::named(base)?,
+            dim,
             scale,
             offset,
             symbol: symbol.into(),

@@ -680,7 +680,7 @@ impl Lower<'_> {
                 writeln!(bindings, "let mut {}=(*{v}).clone();", self.bind(n)).unwrap();
                 "true".into()
             }
-            PatKind::Lit(l) => format!("*{v}=={}", lit(l)),
+            PatKind::Lit(l) => format!("*{v}=={}", lit(&self.checked.globals.literal(l, p.span))),
             PatKind::Variant(n, ps) => {
                 let mut check = format!("variant({v},{:?})", tag(&n.text));
                 for (i, sub) in ps.iter().enumerate() {
@@ -717,9 +717,12 @@ impl Lower<'_> {
                 }
                 check
             }
-            PatKind::Range(..) => {
+            PatKind::Range(lo_pattern, hi_pattern, _) => {
                 let (lo, hi, inclusive) = p.kind.range().expect("checked range bounds");
-                format!("within({v},{},{},{inclusive})", lit(lo), lit(hi))
+                let globals = &self.checked.globals;
+                let lo = lit(&globals.literal(lo, lo_pattern.span));
+                let hi = lit(&globals.literal(hi, hi_pattern.span));
+                format!("within({v},{lo},{hi},{inclusive})")
             }
             PatKind::Slice(prefix, rest, suffix) => {
                 let fixed = prefix.len() + suffix.len();
@@ -842,7 +845,10 @@ impl Lower<'_> {
             // `s += t` appends to the local's own string (ADR 0127), as
             // `Vm::statement` does.
             Statement::Assign(n, path, op, rhs)
-                if op == "+=" && path.is_empty() && crate::eval::cannot_assign(rhs) =>
+                if op == "+="
+                    && path.is_empty()
+                    && self.checked.globals.assignment_op(n, op) == "+="
+                    && crate::eval::cannot_assign(rhs) =>
             {
                 let id = local(&n.text);
                 let general = self.binary("old", "+", "arg", n.span);
@@ -877,6 +883,7 @@ impl Lower<'_> {
                 body
             }
             Statement::Assign(n, path, op, rhs) if let Some(index) = Place::element(path) => {
+                let op = self.checked.globals.assignment_op(n, op);
                 let id = local(&n.text);
                 let mut body = String::from("{");
                 if let Some(i) = index {
@@ -918,6 +925,7 @@ impl Lower<'_> {
             // Same order as the interpreter: each index is checked when it
             // is evaluated, then the old value, the RHS and the write.
             Statement::Assign(n, path, op, rhs) => {
+                let op = self.checked.globals.assignment_op(n, op);
                 let id = local(&n.text);
                 let mut body = self.steps(&id, path);
                 if op != "=" {

@@ -1,0 +1,45 @@
+// Closures capture `let mut` variables by value when they are created (#217).
+fn apply(f: fn(Int) -> Int, x: Int) -> Int { f(x) }
+
+fn main() effects { Console } {
+  let mut total = 10
+  let add = fn(x: Int) -> Int { x + total }
+  total = 100
+  println((add(1), total))
+  let mut xs = [1, 2]
+  let first = fn() -> Int { xs[0] + xs.len() }
+  xs = xs.push(3)
+  xs[0] = 50
+  println((first(), xs))
+  let mut acc = 0
+  for i in 0..<3 {
+    let show = fn(k: Int) -> Int { acc * 10 + k }
+    acc += i
+    println(show(i))
+  }
+  let mut n = 1
+  let fs = [fn() -> Int { n }, fn() -> Int { n + 1 }]
+  n = 5
+  println((fs[0](), fs[1](), n))
+  let mut s = "a"
+  let g = fn() -> String { s + "!" }
+  s = s + "b"
+  println((g(), s))
+  let mut base = 1
+  let outer = fn(x: Int) -> fn(Int) -> Int {
+    let inner = fn(y: Int) -> Int { x + y + base }
+    inner
+  }
+  base = 1000
+  println((outer(10)(100), base))
+  let mut scale = 3
+  let ys = [1, 2, 3].iter().map(fn(v) { v * scale }).collect()
+  scale = 0
+  println((ys, scale))
+  let mut k = 2
+  println(apply(fn(v: Int) -> Int { v * k }, 21))
+  let mut m = Map.new().insert("a", 1)
+  let look = fn() -> Option[Int] { m.get("a") }
+  m = m.insert("a", 9)
+  println((look(), m.get("a")))
+}

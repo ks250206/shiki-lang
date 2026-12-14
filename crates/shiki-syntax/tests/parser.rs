@@ -1081,3 +1081,30 @@ fn bounds_serde_default_some_nesting_depth() {
     let err = parse(&src).unwrap_err();
     assert_eq!(err.code, "SHK-P001");
 }
+
+#[test]
+fn formatter_keeps_selected_imports_and_string_slices_tight() {
+    let src = "import geo.{ Point ,norm2 }\nstruct P(Int,Int)\nfn main(){let s=\"abc\" [0..<2]\nlet p=P(1,2)\n}\n";
+    let formatted = format_source(src).unwrap();
+    assert_eq!(
+        formatted,
+        "import geo.{Point, norm2}\nstruct P(Int, Int)\nfn main() {\n  let s = \"abc\"[0..<2]\n  let p = P(1, 2)\n}\n"
+    );
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+}
+
+#[test]
+fn selected_imports_span_lines_and_parentheses_end_a_let_chain() {
+    // A selection may span lines and end with a comma; the formatter keeps
+    // that layout, and a second selection from the same module parses.
+    let src = "import geo.{\n  Pt,\n  Dir,\n}\nimport geo.{Other}\nfn main() {\n  let ok = if let false = (true && false) { 1 } else { 2 }\n}\n";
+    assert!(parse(src).is_ok());
+    assert_eq!(format_source(src).unwrap(), src);
+    // Renaming inside the braces is a clear error.
+    let renamed = parse("import geo.{Pt as P}\nfn main() {}\n").unwrap_err();
+    assert!(
+        renamed.message.contains("cannot be renamed"),
+        "{}",
+        renamed.message
+    );
+}

@@ -160,7 +160,7 @@ pub(super) enum Resolved {
     Receiver(Ty),
 }
 
-fn user(ty: &Ty) -> bool {
+pub(super) fn user(ty: &Ty) -> bool {
     match ty {
         Ty::Param(_) => true,
         Ty::Named(n, _) => n != TUPLE && crate::value::exact_kind(n).is_none(),

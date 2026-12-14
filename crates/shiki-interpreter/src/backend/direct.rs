@@ -1088,9 +1088,11 @@ impl Direct<'_> {
                     && (Place::element(path).is_none()
                         || matches!(self.checked.type_at(n.span), Some(Ty::Soa(_)))) =>
             {
+                let op = self.checked.assignment_op(n, op);
                 self.assign_place(n, path, op, rhs)?
             }
             Statement::Assign(n, path, op, rhs) => {
+                let op = self.checked.assignment_op(n, op);
                 // Evaluate and check the index before the RHS. A rebind in
                 // the RHS can change the length, so recheck before writing.
                 // Records and nested arrays are outside the direct subset.

@@ -201,7 +201,7 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-T003" => "Add an explicit type annotation where inference is ambiguous.",
         "SHK-T004" => "Use a mutable binding for reassignment.",
         "SHK-T005" => "Check early exits and the enclosing return type.",
-        "SHK-T006" => "Avoid capturing mutable bindings in a closure.",
+        "SHK-T006" => "Closures capture `let mut` variables by value; return new values instead.",
         "SHK-T007" => "Check trait bounds and implementation signatures.",
         "SHK-T008" => "Check whether the type is a valid map key.",
         "SHK-T009" | "SHK-T010" => "Check tensor shape, precision and physical dimensions.",
@@ -261,7 +261,10 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-W006" => "Remove the private function that nothing calls, or prefix its name with _.",
         "SHK-W007" => "Remove the code after return, break, continue or panic; it never runs.",
         "SHK-W008" => {
-            "Write // shiki-allow with a lint code (SHK-W001 to SHK-W007) and a reason on the line before the warning."
+            "Write // shiki-allow with a lint code (SHK-W001 to SHK-W007 or SHK-W009) and a reason on the line before the warning."
+        }
+        "SHK-W009" => {
+            "Earlier integer ranges and literals already match every value; remove the arm, or merge it into them."
         }
         "SHK-D001" => "The debugger stopped. Increase --steps to inspect a longer trace.",
         "SHK-D002" => "Choose a --break line within the entry file.",
@@ -300,7 +303,7 @@ fn warning(src: &str, span: Span, code: &str, message: String) -> serde_json::Va
 
 /// The lint codes a `// shiki-allow` comment may name.
 pub(crate) const LINT_CODES: &[&str] = &[
-    "SHK-W001", "SHK-W002", "SHK-W003", "SHK-W004", "SHK-W005", "SHK-W006", "SHK-W007",
+    "SHK-W001", "SHK-W002", "SHK-W003", "SHK-W004", "SHK-W005", "SHK-W006", "SHK-W007", "SHK-W009",
 ];
 
 /// A `// shiki-allow` comment alone on its line: where it is, and the
@@ -373,28 +376,113 @@ fn allowed<'s>(src: &str, list: &[Suppression<'s>], span: Span, code: &str) -> O
         })
 }
 
-/// Imports of the entry file whose alias is never used after the imports.
-fn unused_imports(src: &str) -> Vec<(Span, String)> {
+/// An unused import: where it is, the message, and the edits that remove it.
+type UnusedImport = (Span, String, Vec<(Span, String)>);
+
+/// Imports of the entry file whose alias is never used after the imports,
+/// and names of `import a.{X, Y}` that are never used (#216), each with
+/// the edits that remove it.
+fn unused_imports(src: &str) -> Vec<UnusedImport> {
     // Linking resolves the imports away, so read them from the source.
     let Ok(parsed) = shiki_syntax::parse(src) else {
         return vec![];
     };
     let imports: Vec<_> = parsed.imports.iter().collect();
-    let Some(after) = imports.iter().map(|i| i.alias.span.end).max() else {
+    let Some(after) = imports
+        .iter()
+        .flat_map(|i| std::iter::once(&i.alias).chain(&i.names))
+        .map(|n| n.span.end)
+        .max()
+    else {
         return vec![];
     };
     let Ok(tokens) = shiki_syntax::lex(src) else {
         return vec![];
     };
-    imports
-        .iter()
-        .filter(|i| {
-            !tokens.iter().any(|t| {
-                t.span.start >= after && t.identifier(src).as_deref() == Some(&i.alias.text)
-            })
-        })
-        .map(|i| (i.alias.span, format!("unused import {}", i.path)))
-        .collect()
+    let used = |text: &str| {
+        tokens
+            .iter()
+            .any(|t| t.span.start >= after && t.identifier(src).as_deref() == Some(text))
+    };
+    let mut found = vec![];
+    for i in imports {
+        if i.names.is_empty() {
+            if !used(&i.alias.text) {
+                found.push((
+                    i.alias.span,
+                    format!("unused import {}", i.path),
+                    import_line(src, i.alias.span),
+                ));
+            }
+            continue;
+        }
+        let unused: Vec<_> = i.names.iter().filter(|n| !used(&n.text)).collect();
+        if unused.len() == i.names.len() {
+            // Nothing selected is used: remove the whole import.
+            let fix = import_line(src, unused[0].span);
+            for n in unused {
+                found.push((
+                    n.span,
+                    format!("unused import {}.{}", i.path, n.text),
+                    fix.clone(),
+                ));
+            }
+            continue;
+        }
+        for n in unused {
+            found.push((
+                n.span,
+                format!("unused import {}.{}", i.path, n.text),
+                vec![(selected_name_extent(src, n.span), String::new())],
+            ));
+        }
+    }
+    found
+}
+
+/// The line of a single-line import, for deleting it.
+fn import_line(src: &str, span: Span) -> Vec<(Span, String)> {
+    let start = src[..span.start].rfind('\n').map_or(0, |i| i + 1);
+    let end = src[span.end..]
+        .find('\n')
+        .map_or(src.len(), |i| span.end + i + 1);
+    let line = &src[start..end];
+    let whole = line.trim_start().starts_with("import ")
+        && !line.contains(';')
+        && line.contains('{') == line.contains('}');
+    if whole {
+        vec![(
+            Span {
+                file: 0,
+                start,
+                end,
+            },
+            String::new(),
+        )]
+    } else {
+        vec![]
+    }
+}
+
+/// `X` in `import a.{X, Y}` with the comma that separates it from a
+/// neighbour.
+fn selected_name_extent(src: &str, span: Span) -> Span {
+    let rest = &src[span.end..];
+    let trimmed = rest.trim_start_matches([' ', '\t']);
+    if let Some(after) = trimmed.strip_prefix(',') {
+        let skipped = rest.len() - after.trim_start_matches([' ', '\t']).len();
+        return Span {
+            end: span.end + skipped,
+            ..span
+        };
+    }
+    // The last name: remove the comma before it.
+    let before = &src[..span.start];
+    let start = before
+        .trim_end_matches([' ', '\t', '\n'])
+        .strip_suffix(',')
+        .map_or(span.start, |b| b.len());
+    Span { start, ..span }
 }
 
 /// One lint warning with the span to suppress it at and the edits that
@@ -718,25 +806,7 @@ pub(crate) fn findings(src: &str, p: &Program, checked: &Checked<'_>) -> Vec<Fin
             });
         }
     }
-    for (span, message) in unused_imports(src) {
-        // Delete the whole line of a single import.
-        let start = src[..span.start].rfind('\n').map_or(0, |i| i + 1);
-        let end = src[span.end..]
-            .find('\n')
-            .map_or(src.len(), |i| span.end + i + 1);
-        let line = &src[start..end];
-        let fix = if line.trim_start().starts_with("import ") && !line.contains(';') {
-            vec![(
-                Span {
-                    file: 0,
-                    start,
-                    end,
-                },
-                String::new(),
-            )]
-        } else {
-            vec![]
-        };
+    for (span, message, fix) in unused_imports(src) {
         found.push(Finding {
             anchor: span,
             span,
@@ -748,6 +818,21 @@ pub(crate) fn findings(src: &str, p: &Program, checked: &Checked<'_>) -> Vec<Fin
     }
     found.extend(locals(p, checked, src));
     found.extend(dead_functions(p, checked));
+    // An arm after ranges that cover the whole integer type (ADR 0138).
+    for &span in checked.redundant_arms() {
+        if span.file == 0 && !span.is_synthetic() {
+            found.push(Finding {
+                anchor: span,
+                span,
+                code: "SHK-W009",
+                message:
+                    "unreachable match arm: earlier integer ranges and literals match every value"
+                        .into(),
+                fix: vec![],
+                suppressed: None,
+            });
+        }
+    }
     found.sort_by_key(|f| f.span.start);
     let list = suppressions(src);
     for f in &mut found {

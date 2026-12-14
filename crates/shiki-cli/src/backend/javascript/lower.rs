@@ -1240,6 +1240,7 @@ impl Lower<'_> {
                 self.module.line(n.span, format!("{id} = {rhs};"));
             }
             Statement::Assign(n, path, op, e) if let Some(index) = Place::element(path) => {
+                let op = self.checked.assignment_op(n, op);
                 let id = self.locals[&n.text].clone();
                 let idx = index.map(|i| self.expr(i)).transpose()?;
                 let old = if let (Some(i), Some(idx)) = (index, &idx) {
@@ -1249,7 +1250,7 @@ impl Lower<'_> {
                 };
                 let mut rhs = self.expr(e)?;
                 let float = index.is_none()
-                    && matches!(op.as_str(), "+=" | "-=" | "*=" | "/=" | "%=")
+                    && matches!(op, "+=" | "-=" | "*=" | "/=" | "%=")
                     && self.is_float(e)
                     && self.floats.contains(&id);
                 if float {
@@ -1291,6 +1292,7 @@ impl Lower<'_> {
             // Each index is checked against the current value as soon as it
             // is evaluated; the old value, the RHS and the copying write follow.
             Statement::Assign(n, path, op, e) => {
+                let op = self.checked.assignment_op(n, op);
                 let id = self.locals[&n.text].clone();
                 let mut steps: Vec<String> = vec![];
                 for place in path {
@@ -2049,7 +2051,9 @@ impl Lower<'_> {
             | "top_k"
             | "bottom_k"
             | "top_k_by_key"
-            | "bottom_k_by_key" => Ok(format!(
+            | "bottom_k_by_key"
+            // collect() into Result/Option (#215).
+            | "@sequence" => Ok(format!(
                 "method($ctx, {v}, {}, [{args}], {bits}, {})",
                 quote(op),
                 site(span)
@@ -2290,18 +2294,45 @@ impl Lower<'_> {
             Closure(c) => {
                 // Resolve captures in the enclosing scope before binding
                 // parameters. Stable ordering keeps builds reproducible.
-                let mut captures = self
-                    .checked
-                    .closure_captures(s)
-                    .map(|name| {
-                        self.locals.get(name).map(String::as_str).ok_or_else(|| {
-                            unsupported(s, format!("missing captured local '{name}'"))
-                        })
-                    })
-                    .collect::<Fallible<Vec<_>>>()?;
+                let saved = self.locals.clone();
+                let mut names: Vec<&str> = self.checked.closure_captures(s).collect();
+                names.sort_unstable();
+                let mut captures = vec![];
+                for name in names {
+                    let id = self.locals.get(name).cloned().ok_or_else(|| {
+                        unsupported(s, format!("missing captured local '{name}'"))
+                    })?;
+                    // A `let mut` local is captured by value when the closure
+                    // is created (#217): later assignments outside, including
+                    // in-place updates of an owned container, do not reach it.
+                    // Unboxed Int and F64 locals are JavaScript variables that
+                    // an arrow function would read by reference, so they are
+                    // copied too.
+                    let int = self.unboxed.contains(&id);
+                    let float = self.floats.contains(&id);
+                    let id = if self.owned.contains(&id) || int || float {
+                        let snapshot = self.fresh();
+                        let value = if int || float {
+                            id.clone()
+                        } else {
+                            format!("share({id})")
+                        };
+                        self.module.line(s, format!("const {snapshot} = {value};"));
+                        if int {
+                            self.unboxed.insert(snapshot.clone());
+                        }
+                        if float {
+                            self.floats.insert(snapshot.clone());
+                        }
+                        self.locals.insert(name.to_owned(), snapshot.clone());
+                        snapshot
+                    } else {
+                        id
+                    };
+                    captures.push(id);
+                }
                 captures.sort_unstable();
                 let captures = captures.join(", ");
-                let saved = self.locals.clone();
                 let outer_defers = std::mem::replace(&mut self.defers, has_defer(&c.body));
                 let id = self.fresh();
                 let params = self.params(c.params.iter().map(|(n, _)| n));

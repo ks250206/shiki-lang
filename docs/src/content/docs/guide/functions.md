@@ -100,6 +100,32 @@ fn main() effects { Console } {
 
 期待される型がない `let f = fn(x) { x + 1 }` は `SHK-T003` になり、`fn(x: Int)` のような注釈を案内します。作用は推論しないので、`effects { ... }` は従来どおり書きます。
 
+## 可変変数の捕捉
+
+クロージャーは `let mut` の変数も使えます。捕捉するのはクロージャーを作った時点の値で、後から変数に代入してもクロージャーの中の値は変わりません。
+
+```shiki
+fn main() effects { Console } {
+  let mut rate = 3
+  let scale = fn(x: Int) -> Int { x * rate }
+  rate = 10
+  println((scale(2), rate))
+  let mut total = 0
+  for v in [1, 2, 3] {
+    total += v
+  }
+  let report = fn() -> String { format("total {}", total) }
+  println(report())
+}
+```
+
+```text title="実行結果"
+(6, 10)
+total 6
+```
+
+クロージャーの中から捕捉した変数へ代入すると `SHK-T004` になります。外側の変数を更新したいときは、新しい値をクロージャーから返して外側で代入するか、`for` ループで書きます。詳しくは [ADR 0139](https://github.com/ks250206/shiki-lang/blob/main/specification/0139-closure-capture-by-value.md) にあります。
+
 ## 引数をパターンで受け取る
 
 関数とクロージャーの引数には、名前の代わりに必ず一致するパターンを書けます。タプルや構造体を受け取ってすぐに分解でき、`mut n` と書くと関数の中で書き換えられる引数になります。

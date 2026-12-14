@@ -191,6 +191,7 @@ pub fn load_package_with(
                 text: module.clone(),
                 span: Span::default(),
             },
+            names: vec![],
         };
         loader.dependency(0, &import)?;
     }
@@ -218,6 +219,9 @@ type Symbols = HashMap<String, bool>;
 struct Exports {
     prefix: String,
     types: Symbols,
+    /// Structs without named fields (#216): `struct P(Int, Int)` with its
+    /// field count, `struct U` and `struct E {}` with 0.
+    positional: HashMap<String, usize>,
     values: Symbols,
     operations: Symbols,
     intrinsic_parse: bool,
@@ -320,6 +324,46 @@ impl Loader<'_> {
         if file == 0 && p.imports.is_empty() {
             return Ok(p);
         }
+        let mut selected = HashMap::new();
+        for import in &p.imports {
+            for name in &import.names {
+                let declared = p
+                    .type_names()
+                    .chain(p.value_names())
+                    .any(|n| n.text == name.text);
+                if declared
+                    || selected
+                        .insert(name.text.clone(), import.alias.text.clone())
+                        .is_some()
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-N002",
+                        name.span,
+                        format!("'{}' is imported or declared twice", name.text),
+                    ));
+                }
+                // The module must export the name as a type or a value.
+                let exported = &self.exports[&aliases[&import.alias.text]];
+                let constant =
+                    self.libraries[&aliases[&import.alias.text]].exports_const(&name.text);
+                let public = |table: &Symbols| table.get(&name.text).copied();
+                let visible = [public(&exported.types), public(&exported.values)];
+                if !constant && visible.contains(&Some(false)) && !visible.contains(&Some(true)) {
+                    return Err(Diagnostic::new(
+                        "SHK-N004",
+                        name.span,
+                        format!("'{}.{}' is private", import.path, name.text),
+                    ));
+                }
+                if !constant && visible == [None, None] {
+                    return Err(Diagnostic::new(
+                        "SHK-N001",
+                        name.span,
+                        format!("unknown name '{}.{}'", import.path, name.text),
+                    ));
+                }
+            }
+        }
         p.imports.clear();
         for n in p.type_names().chain(p.value_names()) {
             if aliases.contains_key(&n.text) {
@@ -344,6 +388,7 @@ impl Loader<'_> {
             operations: p.operations.iter().map(|op| symbol(&op.name)).collect(),
             locals: vec![],
             local_counts: HashMap::new(),
+            selected,
         };
         scope.link(&mut p)?;
         // The concrete return type of cli.parse determines its schema and
@@ -351,9 +396,19 @@ impl Loader<'_> {
         // bundled source, even inside a package with a nonzero package ID.
         let intrinsic_parse = expected.is_some_and(|(module, _)| module == "std.cli")
             && Some(source) == standard_module("std.cli");
+        let positional = p
+            .structs
+            .iter()
+            .filter(|s| s.fields.first().is_none_or(|(f, _)| f.text == "0"))
+            .map(|s| {
+                let name = s.name.text.strip_prefix(&scope.prefix);
+                (name.unwrap_or(&s.name.text).to_owned(), s.fields.len())
+            })
+            .collect();
         let public = Exports {
             prefix: scope.prefix,
             types: scope.types,
+            positional,
             values: scope.values,
             operations: scope.operations,
             intrinsic_parse,
@@ -374,6 +429,9 @@ struct Scope<'a> {
     operations: Symbols,
     locals: Vec<String>,
     local_counts: HashMap<String, usize>,
+    /// Names imported with `import geo.shapes.{Point}` (#216), each with
+    /// the hidden alias of its module.
+    selected: HashMap<String, String>,
 }
 
 fn qualified_prefix(path: &str) -> String {
@@ -475,7 +533,42 @@ impl Scope<'_> {
         self.resolve(n, "type")
     }
 
+    /// `Point` or `Shape.Circle` when `Point` / `Shape` was imported by
+    /// name and is not a local: the qualified `%geo.shapes::Point`.
+    fn qualify(&self, text: &str) -> Option<String> {
+        if self.selected.is_empty() || text.contains("::") {
+            return None;
+        }
+        // `Shape@Rect` is the payload struct of the variant `Shape.Rect`.
+        let head = text.split(['.', '@']).next()?;
+        if self.local_counts.contains_key(head) {
+            return None;
+        }
+        let alias = self.selected.get(head)?;
+        Some(format!("{alias}::{text}"))
+    }
+
+    /// The owner of `owner.member(...)` written as `%alias::P` (or a `P`
+    /// imported by name) when its module exports the associated function
+    /// `P@member`.
+    fn associated_owner(&self, owner: &str, member: &str) -> Option<String> {
+        if self.locals.iter().any(|l| l == owner) {
+            return None;
+        }
+        let qualified = self.qualify(owner).unwrap_or_else(|| owner.to_owned());
+        let (alias, raw) = qualified.split_once("::")?;
+        let path = self.aliases.get(alias)?;
+        (raw.starts_with(char::is_uppercase)
+            && self.exports[path.as_str()]
+                .values
+                .contains_key(&format!("{raw}@{member}")))
+        .then_some(qualified)
+    }
+
     fn resolve(&self, n: &mut Name, kind: &str) -> Fallible<()> {
+        if let Some(qualified) = self.qualify(&n.text) {
+            n.text = qualified;
+        }
         let (path, raw) = match n.text.split_once("::") {
             Some((alias, raw)) => (Some(self.aliases[alias].as_str()), raw),
             None => (None, n.text.as_str()),
@@ -525,6 +618,18 @@ impl Scope<'_> {
             }
         };
         if let Some((owner, tag)) = raw.split_once('.') {
+            // A variant that several enums of its module declare is keyed
+            // `Enum@Tag` (#183); `geo.Light.Red` names `Light@Red`.
+            let scoped = format!("{owner}@{tag}");
+            let declared = |name: &str| match path {
+                Some(path) => self.exports[path].values.contains_key(name),
+                None => self.values.contains_key(name),
+            };
+            let tag = if !declared(tag) && declared(&scoped) {
+                scoped.as_str()
+            } else {
+                tag
+            };
             n.text = format!("{}.{}", member(owner, "type")?, member(tag, "value")?);
         } else if path.is_none() {
             if kind == "value" && self.local_counts.contains_key(raw) {
@@ -835,6 +940,13 @@ impl Scope<'_> {
         Ok(())
     }
     fn pattern(&mut self, p: &mut Pattern) -> Fallible<()> {
+        // `geo.P(x, y)` matches a tuple struct of another module (#216).
+        if let PatKind::Variant(n, _) = &p.kind
+            && self.positional(n).is_some()
+            && let PatKind::Variant(n, patterns) = std::mem::replace(&mut p.kind, PatKind::Wild)
+        {
+            p.kind = PatKind::Struct(n, numbered(patterns, |p| p.span), false);
+        }
         match &mut p.kind {
             PatKind::Bind(n) => self.bind(n)?,
             PatKind::Variant(n, patterns) => {
@@ -876,9 +988,37 @@ impl Scope<'_> {
     fn expr(&mut self, e: &mut Expr) -> Fallible<()> {
         stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || self.visit_expr(e))
     }
+    /// `geo.P` when module `geo` declares `struct P(Int, Int)` or a struct
+    /// without fields (#216): the struct, not a value.
+    fn positional(&self, n: &Name) -> Option<usize> {
+        let qualified = self.qualify(&n.text);
+        let (alias, raw) = qualified.as_deref().unwrap_or(&n.text).split_once("::")?;
+        let exported = &self.exports[self.aliases.get(alias)?];
+        if raw.contains('.') || exported.values.contains_key(raw) {
+            return None;
+        }
+        exported.positional.get(raw).copied()
+    }
+
     fn visit_expr(&mut self, e: &mut Expr) -> Fallible<()> {
         use ExprKind::*;
         let base = self.locals.len();
+        // `geo.P(1, 2)` and `geo.U` build a struct of another module (#216).
+        let positional = match &e.kind {
+            Call(n, args) => self
+                .positional(n)
+                .filter(|&count| count > 0 || args.is_empty()),
+            Var(n) => self.positional(n).filter(|&count| count == 0),
+            _ => None,
+        };
+        if positional.is_some() {
+            let kind = std::mem::replace(&mut e.kind, Lit(Literal::Unit));
+            e.kind = match kind {
+                Call(callee, args) => Struct(callee, numbered(args, |a| a.span)),
+                Var(name) => Struct(name.into(), vec![]),
+                _ => unreachable!(),
+            };
+        }
         match &mut e.kind {
             Break(_, None) | Continue(_) | Lit(_) | Return(None) => {}
             Break(_, Some(v)) => self.expr(v)?,
@@ -932,6 +1072,8 @@ impl Scope<'_> {
                     }
                 } else if !n
                     .text
+                    .rsplit_once("::")
+                    .map_or(n.text.as_str(), |(_, raw)| raw)
                     .split_once('.')
                     .is_some_and(|(_, member)| member.starts_with(char::is_lowercase))
                 {
@@ -946,18 +1088,13 @@ impl Scope<'_> {
             }
             Method(v, member, args)
                 if let Var(owner) = &v.kind
-                    && let Some((alias, raw)) = owner.text.split_once("::")
-                    && raw.starts_with(char::is_uppercase)
-                    && self.aliases.get(alias).is_some_and(|path| {
-                        self.exports[path.as_str()]
-                            .values
-                            .contains_key(&format!("{raw}@{}", member.text))
-                    }) =>
+                    && let Some(qualified) = self.associated_owner(&owner.text, &member.text) =>
             {
                 // `geo.P.new(1)` calls the associated function `P@new` of
-                // module `geo` (ADR 0119).
+                // module `geo` (ADR 0119), and so does `P.new(1)` after
+                // `import geo.{P}` (#216).
                 let callee = Name {
-                    text: format!("{}@{}", owner.text, member.text),
+                    text: format!("{qualified}@{}", member.text),
                     span: Span {
                         end: member.span.end,
                         ..owner.span
@@ -1115,4 +1252,20 @@ impl Scope<'_> {
         self.truncate_locals(base);
         Ok(())
     }
+}
+
+/// The fields `0`, `1`, ... of a tuple struct literal or pattern (#216).
+fn numbered<T>(items: Vec<T>, span: impl Fn(&T) -> Span) -> Vec<(Name, T)> {
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let name = Name {
+                public: false,
+                text: i.to_string(),
+                span: span(&item),
+            };
+            (name, item)
+        })
+        .collect()
 }

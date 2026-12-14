@@ -14,6 +14,9 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `let mut x: Int = 0` | 型を指定し、更新を許す束縛 |
 | `pub const MAX: Int = 4 * 256` | [コンパイル時の定数](../../guide/values/#定数を宣言する) |
 | `struct Point { x: Int, y: Int }` | [構造体](../../guide/data/) |
+| `Point { x, y }` | [フィールド名を省略して作る](../../guide/data/#フィールド名を省略して作る) |
+| `struct Pixel(Int, Int)` / `struct Marker` | [タプル構造体とユニット構造体](../../guide/data/#タプル構造体とユニット構造体) |
+| `import math.geometry.{Point, norm2}` | [名前を選んで読み込む](../../next/modules/#名前を選んで読み込む) |
 | `newtype Ready = Unit` | [名前で区別する型](../../guide/typestate/) |
 | `affine struct Token { id: Int }` | [一度だけ使える値](../../guide/typestate/) |
 | `affine enum Slot[T] { Full(T), Vacant }` | [ハンドルを格納する列挙型](../../guide/typestate/#ハンドルを入れ物ごと渡す) |
@@ -38,6 +41,9 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `Set.new().insert(3)` | 集合を作る |
 | `for i in 0..<n { ... }` | 0 から `n` の手前まで繰り返す |
 | `1..=5` | 1 から 5 を含む整数の範囲 |
+| `'a'..='e'`、`0u8..<10u8` | 文字と固定幅整数の範囲 |
+| `xs[1..<3]`、`s[0..=2]` | [配列と文字列を範囲で取り出す](../../next/arrays/#範囲で取り出す) |
+| `if let Some(x) = o && x > 0 { ... }` | [パターンに条件を続ける](../../guide/match/#一つのパターンに注目する) |
 | `import math.geometry as geo` | [別ファイルを読み込む](../../next/modules/) |
 | `pub fn square(n: Int) -> Int { n * n }` | 関数を公開する |
 | `struct Box[T] { value: T }` | [総称データ型](../../next/generic-data/) |
@@ -63,6 +69,7 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `trait Area { fn area(self: Self) -> Int }` | [必要なメソッドを宣言する](../../next/traits/) |
 | `impl Area for Rect { ... }` | トレイトを実装する |
 | `impl[T] Box[T] { ... }` | 総称型にメソッドを定義する |
+| `impl Point[F64] { ... }` | 特定の型引数の総称型にだけメソッドを定義する |
 | `fn show[T: Named + Counted](x: T) { ... }` | 複数のトレイトを要求する |
 | `impl Rect { ... }` | 型固有のメソッドを定義する |
 | `impl P { fn new(x: Int) -> P { ... } }`、`P.new(1)` | [関連関数で値を作る](../../next/traits/#関連関数で値を作る) |

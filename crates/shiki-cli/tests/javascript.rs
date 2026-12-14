@@ -275,10 +275,17 @@ fn compare_execution_and_trap_spans() {
         "sleep-limit",
         "language-fixes",
         "format-extensions",
+        "fixed-literal-patterns",
+        "scoped-variants",
+        "closure-mutable-captures",
+        "syntax-additions",
+        "trait-collect-compound",
+        "specialized-impls",
         "int-arithmetic",
         "collection-loops",
         "int-euclid",
         "aliasing-updates",
+        "review-regressions",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

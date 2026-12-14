@@ -211,6 +211,9 @@ pub struct Tactic {
 pub struct Import {
     pub path: String,
     pub alias: Name,
+    /// `import geo.shapes.{Point, origin}` (#216): the names usable without
+    /// the module prefix. The module's alias is then hidden.
+    pub names: Vec<Name>,
 }
 
 #[derive(Debug, Clone)]

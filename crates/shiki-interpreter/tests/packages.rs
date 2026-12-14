@@ -282,3 +282,97 @@ fn main() effects { Console } {
         assert!(d.message.contains(message), "{body}: {d:?}");
     }
 }
+
+#[test]
+fn selective_imports_and_positional_structs() {
+    let shapes = "pub struct Pt(Int, Int)
+        pub struct Origin
+        pub enum Dir { North, South }
+        pub const LIMIT: U8 = 3
+        pub fn flip(d: Dir) -> Dir { match d { Dir.North => Dir.South, Dir.South => Dir.North } }
+        fn hidden() {}";
+    let entry = "import geo.{Pt, Origin, Dir, flip, LIMIT}
+        import geo as g
+        fn main() effects { Console } {
+          let p: Pt = Pt(1, 2)
+          let Pt(a, b) = p
+          let q = g.Pt(3, 4)
+          match q { g.Pt(x, _) => println(x) }
+          println((p, a + b, Origin, flip(Dir.North), LIMIT, g.LIMIT))
+        }";
+    assert_eq!(
+        run(entry, &[("geo", shapes)]).unwrap(),
+        "3\n(Pt(1, 2), 3, Origin {}, South, 3, 3)\n"
+    );
+    for (entry, message) in [
+        (
+            "import geo.{Missing}\nfn main() {}",
+            "unknown name 'geo.Missing'",
+        ),
+        (
+            "import geo.{hidden}\nfn main() {}",
+            "'geo.hidden' is private",
+        ),
+        (
+            "import geo.{flip}\nfn flip() {}\nfn main() {}",
+            "'flip' is imported or declared twice",
+        ),
+        ("import geo.{Pt as P}\nfn main() {}", "cannot be renamed"),
+    ] {
+        let error = run(entry, &[("geo", shapes)]).unwrap_err();
+        assert!(error.message.contains(message), "{}", error.message);
+    }
+}
+
+#[test]
+fn selected_names_keep_variants_and_associated_functions() {
+    let geo = "pub enum Shape { Rect { w: Int }, Dot }
+        pub fn mk() -> Shape { Shape.Rect { w: 7 } }
+        pub struct Holder { pub v: Int }
+        impl Holder { pub fn new(v: Int) -> Holder { Holder { v } } }
+        pub enum Dir { N, S }
+        impl Dir { pub fn all() -> Array[Dir] { [Dir.N, Dir.S] } }";
+    let other = "pub struct Pt(Int, Int)";
+    // Struct-form variants, associated functions, two selections from one
+    // module, and a selection over several lines with a trailing comma.
+    let entry = "import geo.{Shape, mk}
+        import geo.{
+          Holder,
+          Dir,
+        }
+        import a.b.{Pt}
+        fn main() effects { Console } {
+          let s = Shape.Rect { w: 5 }
+          match mk() { Shape.Rect { w } => println(w), Shape.Dot => println(0) }
+          println((s, Holder.new(3), Dir.all(), Pt(1, 2)))
+        }";
+    assert_eq!(
+        run(entry, &[("geo", geo), ("a.b", other)]).unwrap(),
+        "7\n(Rect { w: 5 }, Holder { v: 3 }, [N, S], Pt(1, 2))\n"
+    );
+}
+
+#[test]
+fn local_shared_variants_leave_imported_enums_alone() {
+    // `Red` is shared by two local enums, but `Remote.Red` and `Solo.Red`
+    // name the imported enums' own variants: `Solo` does not scope `Red` in
+    // its module, and `Remote` shares it with `Pal` there.
+    let other = "pub enum Solo { Red, Gray }";
+    let palette = "pub enum Remote { Red, Blue }
+        pub enum Pal { Red, Green }";
+    let entry = "import other.{Solo}
+        import palette.{Remote}
+        enum A { Red, X }
+        enum B { Red, Y }
+        fn main() effects { Console } {
+          let s = Solo.Red
+          let r = Remote.Red
+          let n = match s { Solo.Red => 1, Solo.Gray => 2 }
+          let m = match r { Remote.Red => 1, Remote.Blue => 2 }
+          println((s, r, n, m, A.Red, B.Red))
+        }";
+    assert_eq!(
+        run(entry, &[("other", other), ("palette", palette)]).unwrap(),
+        "(Red, Red, 1, 1, Red, Red)\n"
+    );
+}

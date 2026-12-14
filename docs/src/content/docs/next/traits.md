@@ -276,6 +276,8 @@ Vec2 { x: 2, y: 5 }
 42
 ```
 
+演算子のトレイトを実装した型の変数やフィールドには、`v += w` や `b.pos *= 2` のような複合代入も使えます。`v = v + w` と同じ意味です。配列の要素（`vs[i] += w`）は `vs[i] = vs[i] + w` と書きます（[ADR 0141](https://github.com/ks250206/shiki-lang/blob/main/specification/0141-collect-into-result-and-compound-operator-traits.md)）。
+
 新しい演算子や優先順位は追加できません。`?` はエラーの型を `From` で変換しないので、`.map_err(fn(e: String) { AppError.from(e) })?` のように明示します。
 
 ## 変換、解析、反復
@@ -419,6 +421,34 @@ true
 ```
 
 トレイトのメソッドにはまだ型引数を付けられません。
+
+## 特定の型引数だけにメソッドを定義する
+
+`impl Point[F64] { ... }` のように型引数の代わりに具体的な型を書くと、その型の値だけが使えるメソッドと関連関数を定義できます。中の `Self` は `Point[F64]` です。
+
+```shiki
+struct Point[T] { x: T, y: T }
+
+impl Point[F64] {
+  fn norm2(self: Self) -> F64 { self.x * self.x + self.y * self.y }
+}
+
+impl Point[Int] {
+  fn manhattan(self: Self) -> Int { self.x.abs() + self.y.abs() }
+}
+
+fn main() effects { Console } {
+  println(Point { x: 3.0, y: 4.0 }.norm2())
+  println(Point { x: -1, y: 2 }.manhattan())
+}
+```
+
+```text title="実行結果"
+25
+3
+```
+
+`Point { x: 1, y: 2 }.norm2()` は `SHK-T001` です。同じ型の `impl` どうしで同じ名前のメソッドは宣言できないので、`Point[F64]` と `Point[Int]` に別々の `norm2` は書けません。詳しくは [ADR 0142](https://github.com/ks250206/shiki-lang/blob/main/specification/0142-specification-examples-and-specialized-impls.md) にあります。
 
 ## 構造体の型引数に制約を付ける
 

@@ -177,6 +177,18 @@ impl Checked<'_> {
         refs
     }
 
+    /// Match arms that earlier integer ranges and literals already cover
+    /// (`_` after `0..=255` on a U8). They are valid, but `shiki lint`
+    /// reports them as SHK-W009 (ADR 0138).
+    pub fn redundant_arms(&self) -> &[Span] {
+        &self.globals.redundant_arms
+    }
+
+    /// See [`crate::types::Globals::assignment_op`].
+    pub fn assignment_op<'o>(&self, target: &Name, op: &'o str) -> &'o str {
+        self.globals.assignment_op(target, op)
+    }
+
     pub fn type_at(&self, span: Span) -> Option<&Ty> {
         self.types.get(&span)
     }
@@ -434,6 +446,8 @@ fn infer_program<'a>(
     // A default method of a source trait is checked once, generically.
     let defaults = globals.defaults.iter().map(|sig| (sig, false));
     let mut rewrites = HashMap::new();
+    let mut plain_assignments = HashSet::new();
+    let mut redundant_arms = vec![];
     for (sig, imported) in functions.chain(methods).chain(defaults) {
         let f = sig.function;
         let mut required = std::collections::BTreeSet::new();
@@ -468,6 +482,7 @@ fn infer_program<'a>(
                 identities: &mut identities,
                 literals: &mut literals,
                 hint: None,
+                collect_targets: HashMap::new(),
                 tool_args: HashSet::new(),
                 streams: vec![],
                 stream_calls: vec![],
@@ -502,6 +517,8 @@ fn infer_program<'a>(
                 dyn_coercions: vec![],
                 erased: false,
                 rewrites: HashMap::new(),
+                plain_assignments: vec![],
+                redundant_arms: vec![],
                 site: None,
                 witnesses: vec![],
                 performed: std::cell::Cell::new(0),
@@ -622,6 +639,8 @@ fn infer_program<'a>(
                 }
             }
             rewrites.extend(checker.finish_rewrites()?);
+            plain_assignments.extend(checker.plain_assignments.drain(..));
+            redundant_arms.append(&mut checker.redundant_arms);
             // A generic stream function's I/O is attributed to the caller
             // that chose the concrete handle (ADR 0082).
             for (ty, bound, span, row) in &checker.stream_calls {
@@ -931,6 +950,10 @@ fn infer_program<'a>(
         .filter_map(|(span, width)| Some((span, width?)))
         .collect();
     globals.rewrites = rewrites;
+    globals.plain_assignments = plain_assignments;
+    redundant_arms.sort_by_key(|s: &Span| (s.file, s.start));
+    redundant_arms.dedup();
+    globals.redundant_arms = redundant_arms;
     check_default_cycles(program, &globals, &types)?;
     let checked = Checked {
         #[cfg(not(target_family = "wasm"))]
@@ -1344,6 +1367,9 @@ struct Checker<'a> {
     // The expected type of the next inferred expression, if it can make an
     // integer literal fixed-width. infer() always takes it first.
     hint: Option<Ty>,
+    /// The expected Result or Option type of a `collect()` call, by the
+    /// span of its name (#215).
+    collect_targets: HashMap<Span, Ty>,
     tool_args: HashSet<Span>,
     // Handles passed to `Io` operations, the stream kind each needs and
     // the effect row active at the call.
@@ -1402,6 +1428,12 @@ struct Checker<'a> {
     // Standard-trait elaborations of this body (ADR 0104), by expression
     // address; the expression being inferred; deferred witnesses.
     rewrites: HashMap<usize, Expr>,
+    /// Compound assignments whose elaborated right-hand side is the whole
+    /// new value (`v += w` through a source operator trait, #215).
+    plain_assignments: Vec<Span>,
+    /// Match arms that only the integer interval analysis finds
+    /// unreachable (ADR 0138), reported by `shiki lint` as SHK-W009.
+    redundant_arms: Vec<Span>,
     site: Option<(usize, Span)>,
     witnesses: Vec<(String, Ty, Span)>,
     // Effectful operations checked so far, handled ones included. A
@@ -1779,7 +1811,21 @@ fn missing_method(name: &Name, ty: &Ty) -> Option<Diagnostic> {
     })
 }
 
+/// SHK-T010 for scaling a temperature written in Celsius or Fahrenheit (#190).
+fn shifted_temperature(unit: &str, span: Span) -> Diagnostic {
+    Diagnostic::new(
+        "SHK-T010",
+        span,
+        format!(
+            "a {unit} temperature cannot be multiplied, divided or raised to a power, because 0 {unit} is not absolute zero; convert it to Kelvin first (let t: Quantity[F64, Kelvin] = ...), or use Delta{unit} for a temperature difference"
+        ),
+    )
+}
+
 fn quantity_power(dim: Dimension, exponent: &Expr) -> Fallible<Ty> {
+    if let Some(unit) = dim.origin {
+        return Err(shifted_temperature(unit, exponent.span));
+    }
     let fail = || {
         Diagnostic::new(
             "SHK-T010",
@@ -1862,7 +1908,11 @@ impl Checker<'_> {
                 .find(|(name, _)| display_name(name) == owner)
                 .map(|(_, tags)| {
                     tags.iter()
-                        .map(|t| t.rsplit("::").next().unwrap_or(t).to_owned())
+                        .map(|t| {
+                            // `Light@Red` is the scoped tag of `Light.Red` (#183).
+                            let t = t.rsplit("::").next().unwrap_or(t);
+                            t.rsplit('@').next().unwrap_or(t).to_owned()
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1882,7 +1932,7 @@ impl Checker<'_> {
                     .variants
                     .iter()
                     .filter(|(_, (o, _))| display_name(o) == owner)
-                    .map(|(tag, _)| tag.clone()),
+                    .map(|(tag, _)| tag.rsplit('@').next().unwrap_or(tag).to_owned()),
             );
             if let Some(c) =
                 shiki_syntax::suggest::closest(member, members.iter().map(String::as_str))
@@ -2102,23 +2152,21 @@ impl Checker<'_> {
                 self.inf.copy_required.push((ty.clone(), name.span, reason));
             }
         }
-        // Forward a free variable through every intervening closure.
+        // Forward a free variable through every intervening closure. A
+        // closure captures a `let mut` variable by value when it is created
+        // (#217): later assignments outside do not change the copy, and
+        // the closure cannot assign to it.
+        let mut captured = false;
         for &(span, base) in &self.closures {
             if level < base {
-                if *mutable {
-                    return Err(Diagnostic::new(
-                        "SHK-T006",
-                        name.span,
-                        "cannot capture a mutable variable; bind an immutable snapshot first",
-                    ));
-                }
+                captured = true;
                 self.captures
                     .entry(span)
                     .or_default()
                     .insert(name.text.clone());
             }
         }
-        Ok(Some((self.inf.resolve(ty), *mutable)))
+        Ok(Some((self.inf.resolve(ty), *mutable && !captured)))
     }
 
     fn expect(&mut self, expr: &Expr, expected: &Ty) -> Fallible<Ty> {
@@ -2133,6 +2181,7 @@ impl Checker<'_> {
             self.trailing.insert(last.span);
         }
         self.set_hint(expected);
+        self.collect_hint(expr, expected);
         self.conversion_hint(expr, expected);
         let actual = self.flow_expr(expr, item)?;
         if actual != Ty::Never {
@@ -2145,8 +2194,47 @@ impl Checker<'_> {
     /// steer literals and coercions. Unification stays with the caller.
     pub(super) fn hinted(&mut self, expr: &Expr, expected: &Ty) -> Fallible<Ty> {
         self.set_hint(expected);
+        self.collect_hint(expr, expected);
         self.conversion_hint(expr, expected);
         self.expr(expr)
+    }
+
+    /// `collect()` builds a Result or an Option of an Array when one is
+    /// expected (#215), also as a block's value, in both branches of an
+    /// `if`, in match arms, and before `?` in a function that returns a
+    /// Result or an Option.
+    fn collect_hint(&mut self, expr: &Expr, expected: &Ty) {
+        let expected = self.inf.resolve(expected);
+        match &expr.kind {
+            ExprKind::Block(_, Some(tail)) => self.collect_hint(tail, &expected),
+            ExprKind::If(_, yes, no) => {
+                self.collect_hint(yes, &expected);
+                if let Some(no) = no {
+                    self.collect_hint(no, &expected);
+                }
+            }
+            ExprKind::Match(_, arms) => {
+                for arm in arms {
+                    self.collect_hint(&arm.body, &expected);
+                }
+            }
+            ExprKind::Try(inner) if matches!(expected, Ty::Array(_)) => {
+                let wrapped = match self.inf.resolve(&self.result) {
+                    Ty::Result(_, error) => Ty::Result(Box::new(expected), error),
+                    Ty::Option(_) => Ty::Option(Box::new(expected)),
+                    _ => return,
+                };
+                self.collect_hint(inner, &wrapped);
+            }
+            ExprKind::Method(_, name, args) if name.text == "collect" && args.is_empty() => {
+                if let Ty::Result(inner, _) | Ty::Option(inner) = &expected
+                    && matches!(**inner, Ty::Array(_))
+                {
+                    self.collect_targets.insert(name.span, expected);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// `value.into()` and `value.try_into()` take their target from the
@@ -2289,6 +2377,17 @@ impl Checker<'_> {
         hint: Option<&Ty>,
         apply: impl Fn(&mut Self, Ty) -> Fallible<Ty>,
     ) -> Fallible<Ty> {
+        // A fixed-width payload (`Some(3)` expected as `Option[U8]`, #184)
+        // types the constructor's result first, so its literal arguments
+        // are checked at that width.
+        if let Some(expected) = hint
+            && !expected.mentions_dyn()
+            && self.inf.fixed_payload(expected)
+            && let Ty::Function(_, result, _) = &signature
+            && self.inf.try_unify(expected, result)
+        {
+            return apply(self, signature);
+        }
         if let Some(expected) = hint
             && expected.mentions_dyn()
             && let Ty::Function(_, result, _) = &signature
@@ -2512,6 +2611,7 @@ impl Checker<'_> {
                     self.bind_pattern(pattern, &ty)?;
                     coverage::irrefutable(
                         self.globals,
+                        self.literals,
                         pattern,
                         "let pattern must match every value; handle the other cases with let-else (`let pattern = value else { return }`) or match",
                     )?;
@@ -2558,11 +2658,24 @@ impl Checker<'_> {
                     }
                     let (ty, mutable) = self.lookup(name)?.ok_or_else(|| unknown(name))?;
                     if !mutable {
-                        return Err(Diagnostic::new(
-                            "SHK-T004",
-                            name.span,
-                            format!("'{}' is immutable", name.text),
-                        ));
+                        let outer = self.closures.last().is_some_and(|&(_, base)| {
+                            self.locals[..base]
+                                .iter()
+                                .rev()
+                                .find(|(n, ..)| n == &name.text)
+                                .is_some_and(|(_, _, m, _)| *m)
+                        }) && !self.locals[self.closures.last().map_or(0, |c| c.1)..]
+                            .iter()
+                            .any(|(n, ..)| n == &name.text);
+                        let message = if outer {
+                            format!(
+                                "a closure captures '{0}' by value when it is created, so it cannot assign to it; return the new value from the closure and assign it outside (`{0} = f({0})`), or use a for loop",
+                                name.text
+                            )
+                        } else {
+                            format!("'{}' is immutable", name.text)
+                        };
+                        return Err(Diagnostic::new("SHK-T004", name.span, message));
                     }
                     // Code generators choose a place's lowering by its type.
                     if !path.is_empty() {
@@ -2598,6 +2711,59 @@ impl Checker<'_> {
                         };
                     }
                     let resolved = self.inf.resolve(&ty);
+                    // `v += w` on a type with a source operator trait (#215)
+                    // assigns `v + w`: the right-hand side is elaborated to
+                    // the whole new value and code generators store it.
+                    if op != "="
+                        && traits::user(&resolved)
+                        && !path.iter().all(|p| matches!(p, Place::Field(_)))
+                    {
+                        return Err(Diagnostic::new(
+                            "SHK-T001",
+                            name.span,
+                            format!(
+                                "a compound assignment through an operator trait reads its target once; write the element out (`{0} = {0} {1} value`)",
+                                written_place(name, path),
+                                &op[..op.len() - 1]
+                            ),
+                        ));
+                    }
+                    if op != "="
+                        && traits::user(&resolved)
+                        && path.iter().all(|p| matches!(p, Place::Field(_)))
+                    {
+                        let rhs = self.expr(value)?;
+                        let mut target = Expr {
+                            span: name.span,
+                            kind: ExprKind::Var(name.clone()),
+                        };
+                        for place in path {
+                            let Place::Field(field) = place else {
+                                unreachable!()
+                            };
+                            target = Expr {
+                                span: Span {
+                                    end: field.span.end,
+                                    ..name.span
+                                },
+                                kind: ExprKind::Field(Box::new(target), field.clone()),
+                            };
+                        }
+                        let operator = &op[..op.len() - 1];
+                        let here = Some((traits::site(value), value.span));
+                        let Some(result) =
+                            self.trait_binary(operator, &target, value, &resolved, &rhs, here)?
+                        else {
+                            return Err(invalid(name.span, op, &ty));
+                        };
+                        self.inf.unify(&resolved, &result, value.span)?;
+                        self.plain_assignments.push(name.span);
+                        if diverges || rhs == Ty::Never {
+                            Ty::Never
+                        } else {
+                            rhs
+                        }
+                    } else
                     // `xs += ys` and `xs *= k` combine element by element
                     // and must keep the target's type (ADR 0107).
                     if op != "=" && elementwise::container(&resolved) {
@@ -3920,12 +4086,9 @@ impl Checker<'_> {
         let Ty::Named(record, _) = owner else {
             return Err(invalid(field.span, ".", owner));
         };
+        // `t.0 = v` replaces one element of a mutable tuple (#216).
         if record == TUPLE {
-            return Err(Diagnostic::new(
-                "SHK-T001",
-                field.span,
-                "tuple elements cannot be assigned; build a new tuple",
-            ));
+            return self.field_type(owner, field);
         }
         self.record_literal(record, field.span)?;
         let ty = self.field_type(owner, field)?;
@@ -4118,11 +4281,101 @@ impl Checker<'_> {
         if let Some(op) = self.handler_operation(base, name) {
             return self.operation_handler(op, ty, args);
         }
+        // `x[lo..<hi]` is a call of `slice` whose expression starts at the
+        // bracket, after the receiver; an explicit `x.slice(lo, hi)` starts
+        // at the receiver. Range indexing is built in for Array and String
+        // only: a user type's `slice` method is not used by it (ADR 0140).
+        if name.text == "slice" && here.is_some_and(|(_, span)| span.start >= base.span.end) {
+            let resolved = self.inf.resolve(&ty);
+            if !matches!(
+                resolved,
+                Ty::Array(_) | Ty::Sized(..) | Ty::String | Ty::Var(_) | Ty::Never
+            ) {
+                return Err(Diagnostic::new(
+                    "SHK-T001",
+                    name.span,
+                    format!(
+                        "cannot slice {resolved} with a range; `x[lo..<hi]` works on Array and String only"
+                    ),
+                ));
+            }
+        }
         let ty = match self.trait_method(base, &ty, name, args, hint, here)? {
             traits::Resolved::Done(result) => return Ok(result),
             traits::Resolved::Receiver(receiver) => receiver,
             traits::Resolved::No => ty,
         };
+        // `collect()` into `Result[Array[T], E]` or `Option[Array[T]]`
+        // (#215) stops at the first `Err` or `None`.
+        if name.text == "collect"
+            && args.is_empty()
+            && let Ty::Iterator(item) = self.inf.resolve(&ty)
+            && let Some(expected) = self
+                .collect_targets
+                .remove(&name.span)
+                .or_else(|| hint.map(|h| self.inf.resolve(h)))
+            && let Some((tag, collected)) = match (&expected, self.inf.resolve(&item)) {
+                (Ty::Result(array, error), Ty::Result(..) | Ty::Var(_))
+                    if matches!(**array, Ty::Array(_)) =>
+                {
+                    let Ty::Array(t) = &**array else {
+                        unreachable!()
+                    };
+                    Some(("Ok", Ty::Result(t.clone(), error.clone())))
+                }
+                (Ty::Option(array), Ty::Option(_) | Ty::Var(_))
+                    if matches!(**array, Ty::Array(_)) =>
+                {
+                    let Ty::Array(t) = &**array else {
+                        unreachable!()
+                    };
+                    Some(("Some", Ty::Option(t.clone())))
+                }
+                _ => None,
+            }
+        {
+            self.inf.unify(&item, &collected, name.span)?;
+            let span = here.map_or(name.span, |(_, s)| s);
+            // `@sequence` consumes the iterator lazily and stops at the
+            // first `Err` or `None`.
+            let replacement = traits::method(
+                self.elaborated(base),
+                "@sequence",
+                span,
+                vec![Expr {
+                    span: traits::at_end(span),
+                    kind: ExprKind::Lit(Literal::String(tag.into())),
+                }],
+            );
+            if let Some((site, _)) = here {
+                self.rewrites.insert(site, replacement);
+            }
+            return Ok(expected);
+        }
+        // `s[lo..<hi]` (#216) and `s.slice(lo, hi)` on a String take
+        // characters like `substring`, the method every backend lowers.
+        if name.text == "slice" && self.inf.resolve(&ty) == Ty::String {
+            if args.len() != 2 {
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    name.span,
+                    format!("'slice' expects 2 argument(s), found {}", args.len()),
+                ));
+            }
+            for arg in args {
+                self.expect(arg, &Int)?;
+            }
+            let replacement = traits::method(
+                self.elaborated(base),
+                "substring",
+                here.map_or(name.span, |(_, s)| s),
+                self.elaborated_all(args),
+            );
+            if let Some((site, _)) = here {
+                self.rewrites.insert(site, replacement);
+            }
+            return Ok(Ty::Option(Box::new(Ty::String)));
+        }
         let method = match &ty {
             Ty::Named(record, _) => {
                 if let Some(sig) = self
@@ -4323,6 +4576,9 @@ impl Checker<'_> {
                 }
             }
             (Ty::Numeric(Numeric::Quantity(dim)), "sqrt") => {
+                if let Some(unit) = dim.origin {
+                    return Err(shifted_temperature(unit, name.span));
+                }
                 let result = dim.sqrt().ok_or_else(|| {
                     Diagnostic::new(
                         "SHK-T010",
@@ -4336,7 +4592,7 @@ impl Checker<'_> {
                 arity(name, 1, args.len())?;
                 (vec![Int], quantity_power(*dim, &args[0])?)
             }
-            (Ty::Numeric(Numeric::Quantity(_)), "min" | "max") => {
+            (Ty::Numeric(Numeric::Quantity(own)), "min" | "max") => {
                 arity(name, 1, args.len())?;
                 let rhs = self.expr(&args[0])?;
                 if rhs != ty && rhs != Ty::Never {
@@ -4346,7 +4602,13 @@ impl Checker<'_> {
                         format!("expected {ty}, found {rhs}"),
                     ));
                 }
-                return Ok(rhs);
+                // The result keeps a Celsius or Fahrenheit origin of either
+                // side, so it cannot be scaled afterwards (#190).
+                let mut dim = *own;
+                if let Ty::Numeric(Numeric::Quantity(other)) = &rhs {
+                    dim.origin = own.origin.or(other.origin);
+                }
+                return Ok(Ty::Numeric(Numeric::Quantity(dim)));
             }
             (Ty::Numeric(Numeric::Quantity(_)), method)
                 if method == "value"
@@ -4624,6 +4886,19 @@ impl Checker<'_> {
             })
     }
 
+    /// A literal pattern or range bound. An unsuffixed integer matched
+    /// against a fixed-width value takes that width, with its range
+    /// checked, as in an expression (#184).
+    fn literal_pattern(&mut self, l: &Literal, ty: &Ty, span: Span) -> Fallible<()> {
+        if let Literal::Int(n) = l
+            && let fixed @ Ty::Fixed(_) = self.inf.resolve(ty)
+        {
+            self.integer_literal(*n, span, Some(&fixed))?;
+            return Ok(());
+        }
+        self.inf.unify(ty, &Ty::of(l), span)
+    }
+
     fn bind_pattern(&mut self, pat: &Pattern, ty: &Ty) -> Fallible<()> {
         match &pat.kind {
             PatKind::Wild => Ok(()),
@@ -4631,7 +4906,7 @@ impl Checker<'_> {
                 self.bind(n, ty.clone(), false);
                 Ok(())
             }
-            PatKind::Lit(l) => self.inf.unify(ty, &Ty::of(l), pat.span),
+            PatKind::Lit(l) => self.literal_pattern(l, ty, pat.span),
             PatKind::Variant(n, fields)
                 if fields.len() <= 1
                     && fields.iter().all(|f| {
@@ -4723,7 +4998,7 @@ impl Checker<'_> {
                 unique(names, n)?;
                 self.bind(n, ty.clone(), false);
             }
-            PatKind::Lit(l) => self.inf.unify(ty, &Ty::of(l), pat.span)?,
+            PatKind::Lit(l) => self.literal_pattern(l, ty, pat.span)?,
             PatKind::Variant(n, fields) => {
                 let (owner, params) = self.globals.constructor(n, &mut self.inf, fields.len())?;
                 self.inf.unify(ty, &owner, pat.span)?;
@@ -4891,6 +5166,17 @@ impl Checker<'_> {
                 return self.lift(op, &ra, &rb, right.span);
             }
         }
+        // A temperature written in Celsius or Fahrenheit is a point on a
+        // shifted scale: scaling it has no physical meaning (#190).
+        if matches!(op, "*" | "/" | "**") {
+            for (ty, side) in [(&a, left), (&b, right)] {
+                if let Ty::Numeric(Numeric::Quantity(d)) = ty
+                    && let Some(unit) = d.origin
+                {
+                    return Err(shifted_temperature(unit, side.span));
+                }
+            }
+        }
         if let Ty::Numeric(Numeric::Quantity(x)) = &a {
             if op == "**" {
                 return quantity_power(*x, right);
@@ -4902,11 +5188,11 @@ impl Checker<'_> {
                     // Celsius and Fahrenheit are Kelvin temperatures with an
                     // offset; the type keeps only the dimension.
                     let message = if x.absolute && y.absolute && op == "+" {
-                        "cannot add two temperatures (Kelvin, Celsius or Fahrenheit); subtract them for a temperature difference, or add a DeltaKelvin, DeltaCelsius or DeltaFahrenheit".to_owned()
+                        format!("cannot add two temperatures ({} + {}); subtract them for a temperature difference, or add a DeltaKelvin, DeltaCelsius or DeltaFahrenheit", x.written(), y.written())
                     } else if !x.absolute && y.absolute && op == "-" {
-                        "cannot subtract a temperature from a temperature difference; write temperature - difference".to_owned()
+                        format!("cannot subtract a temperature from a temperature difference ({} - {}); write temperature - difference", x.written(), y.written())
                     } else {
-                        format!("incompatible quantities: {x} {op} {y}")
+                        format!("incompatible quantities: {} {op} {}", x.written(), y.written())
                     };
                     Diagnostic::new("SHK-T010", right.span, message)
                 })?;
@@ -4979,7 +5265,9 @@ impl Checker<'_> {
                 Ty::Bool
             }
             "<" | "<=" | ">" | ">=" if comparable(&ty) => Ty::Bool,
-            "..<" | "..=" if ty == Ty::Int => Ty::Iterator(Box::new(Ty::Int)),
+            "..<" | "..=" if matches!(ty, Ty::Int | Ty::Fixed(_) | Ty::Char) => {
+                Ty::Iterator(Box::new(ty))
+            }
             "&" | "|" | "^" | "<<" | ">>" if matches!(ty, Ty::Int | Ty::Fixed(_)) => ty,
             "**" if matches!(ty, Ty::Int | Ty::F64) => ty,
             "+" if ty == Ty::String => ty,
@@ -5655,6 +5943,7 @@ impl Checker<'_> {
                 self.bind_pattern(pattern, element)?;
                 coverage::irrefutable(
                     self.globals,
+                    self.literals,
                     pattern,
                     "for pattern must match every element",
                 )?;
@@ -5742,7 +6031,13 @@ impl Checker<'_> {
                     && matches!(self.inf.resolve(&ty), Ty::Named(n, _)
                         if self.globals.enums.get(&n).is_some_and(Vec::is_empty));
                 if !uninhabited {
-                    coverage::check(self.globals, arms, span)?;
+                    coverage::check(
+                        self.globals,
+                        self.literals,
+                        arms,
+                        span,
+                        &mut self.redundant_arms,
+                    )?;
                 }
                 if ty == Ty::Never || uninhabited {
                     Ty::Never
@@ -5911,15 +6206,16 @@ impl Checker<'_> {
                         ),
                     ));
                 }
-                let tag_short = tag.rsplit("::").next().unwrap();
+                // `Color@Red` (#183) is written `Red`.
+                let tag_short = shiki_syntax::variant_name(tag);
                 variants
                     .iter()
-                    .position(|v| v == tag || v.rsplit("::").next().unwrap() == tag_short)
+                    .position(|v| v == tag || shiki_syntax::variant_name(v) == tag_short)
             } else {
-                let key_short = key.text.rsplit("::").next().unwrap();
+                let key_short = shiki_syntax::variant_name(&key.text);
                 variants
                     .iter()
-                    .position(|v| v == &key.text || v.rsplit("::").next().unwrap() == key_short)
+                    .position(|v| v == &key.text || shiki_syntax::variant_name(v) == key_short)
             };
             let Some(ord) = ord else {
                 return Err(Diagnostic::new(
@@ -5938,7 +6234,7 @@ impl Checker<'_> {
                     key.span,
                     format!(
                         "duplicate variant '{}' in EnumMap",
-                        variants[ord].rsplit("::").next().unwrap()
+                        shiki_syntax::variant_name(&variants[ord])
                     ),
                 ));
             }
@@ -5950,7 +6246,7 @@ impl Checker<'_> {
             .iter()
             .enumerate()
             .filter(|(i, _)| !seen[*i])
-            .map(|(_, v)| v.rsplit("::").next().unwrap())
+            .map(|(_, v)| shiki_syntax::variant_name(v))
             .collect();
         if !missing.is_empty() {
             let list = missing
@@ -6058,6 +6354,23 @@ fn range_bounds(pat: &Pattern) -> Fallible<()> {
         (Literal::Int(a), Literal::Int(b)) => a.cmp(b),
         (Literal::Char(a), Literal::Char(b)) => a.cmp(b),
         (Literal::Fixed(a), Literal::Fixed(b)) => a.cmp(b),
+        // `0..=127u8` or `0..=LIMIT` with a U8 constant: the unsuffixed
+        // bound takes the other bound's width.
+        (Literal::Int(n), Literal::Fixed(f)) | (Literal::Fixed(f), Literal::Int(n)) => {
+            let Some(other) = f.width().from_int(*n) else {
+                return Err(Diagnostic::new(
+                    "SHK-T001",
+                    pat.span,
+                    format!("{n} is out of range for {}", f.width().name()),
+                ));
+            };
+            let fixed: &shiki_syntax::Fixed = f;
+            if matches!(lo, Literal::Int(_)) {
+                other.cmp(fixed)
+            } else {
+                fixed.cmp(&other)
+            }
+        }
         _ => {
             return Err(Diagnostic::new(
                 "SHK-T001",
@@ -6079,4 +6392,27 @@ fn range_bounds(pat: &Pattern) -> Fallible<()> {
         ));
     }
     Ok(())
+}
+
+/// `h.arr[0]` as the user wrote it, for hints; an index that is not a
+/// literal or a name reads `i`.
+fn written_place(name: &Name, path: &[Place]) -> String {
+    let mut text = name.text.clone();
+    for step in path {
+        match step {
+            Place::Field(f) => {
+                text.push('.');
+                text.push_str(&f.text);
+            }
+            Place::Index(i) => {
+                let index = match &i.kind {
+                    ExprKind::Lit(Literal::Int(n)) => n.to_string(),
+                    ExprKind::Var(v) => v.text.clone(),
+                    _ => "i".into(),
+                };
+                text.push_str(&format!("[{index}]"));
+            }
+        }
+    }
+    text
 }
