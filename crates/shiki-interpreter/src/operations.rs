@@ -69,6 +69,23 @@ fn exponent(n: i64) -> u32 {
 /// Integer helpers of every width (ADR 0115): wrapping, saturating,
 /// Euclidean and checked forms, `signum`, `to_string_radix`, and `abs` and
 /// `pow` at a fixed width. Overflow traps with SHK-R001 unless checked.
+/// Non-negative gcd and lcm; None when the result leaves Int (ADR 0137).
+fn gcd_lcm(op: &str, x: i64, y: i64) -> Option<i64> {
+    let (mut a, mut b) = (x.unsigned_abs(), y.unsigned_abs());
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    if op == "gcd" {
+        return i64::try_from(a).ok();
+    }
+    if a == 0 {
+        return Some(0);
+    }
+    (x.unsigned_abs() / a)
+        .checked_mul(y.unsigned_abs())
+        .and_then(|n| i64::try_from(n).ok())
+}
+
 fn integer_method(base: &Value, op: &str, args: &[Value], span: Span) -> Result<Value, Diagnostic> {
     let int = |n: i64| Value::Lit(Literal::Int(n));
     let fixed = |n: shiki_syntax::Fixed| Value::Lit(Literal::Fixed(Box::new(n)));
@@ -91,6 +108,14 @@ fn integer_method(base: &Value, op: &str, args: &[Value], span: Span) -> Result<
                 "signum" => int(x.signum()),
                 "rem_euclid" => euclid(i64::checked_rem_euclid)?,
                 "div_euclid" => euclid(i64::checked_div_euclid)?,
+                // ADR 0137: None for a negative/zero argument or a result
+                // outside Int instead of a trap.
+                "isqrt" => optional((x >= 0).then(|| int(x.isqrt())), span)?,
+                "ilog2" => optional((x > 0).then(|| int(i64::from(x.ilog2()))), span)?,
+                "ilog10" => optional((x > 0).then(|| int(i64::from(x.ilog10()))), span)?,
+                "abs_diff" => optional(i64::try_from(x.abs_diff(y())).ok().map(int), span)?,
+                "gcd" | "lcm" => optional(gcd_lcm(op, x, y()).map(int), span)?,
+                "is_power_of_two" => Value::Lit(Literal::Bool(x > 0 && x & (x - 1) == 0)),
                 "checked_neg" => optional(x.checked_neg().map(int), span)?,
                 "checked_abs" => optional(x.checked_abs().map(int), span)?,
                 "checked_pow" => optional(
@@ -1179,6 +1204,13 @@ pub(crate) trait Operations: Sized {
                             _,
                             "wrapping_neg"
                                 | "signum"
+                                | "isqrt"
+                                | "ilog2"
+                                | "ilog10"
+                                | "abs_diff"
+                                | "gcd"
+                                | "lcm"
+                                | "is_power_of_two"
                                 | "checked_neg"
                                 | "checked_abs"
                                 | "checked_pow"
@@ -1367,6 +1399,51 @@ pub(crate) trait Operations: Sized {
                     "ok" | "err" => {
                         optional(((op == "ok") == success).then(|| fields[0].clone()), span)?
                     }
+                    // Option and Result combinators (ADR 0137).
+                    "map_or" if success => self.apply(&args[1], vec![fields[0].clone()], span)?,
+                    "map_or" => args[0].clone(),
+                    "is_some_and" | "is_ok_and" => Value::Lit(Literal::Bool(
+                        success && self.apply(&args[0], vec![fields[0].clone()], span)?.truth(),
+                    )),
+                    "is_err_and" => Value::Lit(Literal::Bool(
+                        !success && self.apply(&args[0], vec![fields[0].clone()], span)?.truth(),
+                    )),
+                    "ok_or_else" if success => Value::variant("Ok", vec![fields[0].clone()], span)?,
+                    "ok_or_else" => {
+                        let error = self.apply(&args[0], vec![], span)?;
+                        Value::variant("Err", vec![error], span)?
+                    }
+                    "unwrap_err" if !success => fields[0].clone(),
+                    "unwrap_err" => {
+                        let message = format!(
+                            "called unwrap_err on {}",
+                            crate::value::unwrap_failed(&base)
+                                .trim_start_matches("called unwrap on ")
+                        );
+                        return Err(Diagnostic::new("SHK-R003", span, message).into());
+                    }
+                    "xor" => {
+                        let other =
+                            matches!(&args[0], Value::Variant(t, ..) if t.as_str() == "Some");
+                        match (success, other) {
+                            (true, false) => base,
+                            (false, true) => args[0].clone(),
+                            _ => optional(None, span)?,
+                        }
+                    }
+                    "zip" => match &args[0] {
+                        Value::Variant(t, other, _) if success && t.as_str() == "Some" => {
+                            let pair = Value::variant(
+                                shiki_syntax::TUPLE,
+                                vec![fields[0].clone(), other[0].clone()],
+                                span,
+                            )?;
+                            optional(Some(pair), span)?
+                        }
+                        _ => optional(None, span)?,
+                    },
+                    "flatten" if success => fields[0].clone(),
+                    "flatten" => base,
                     "or_else" if success => base,
                     "unwrap" | "expect" | "unwrap_or_else" if success => fields[0].clone(),
                     "or_else" | "unwrap_or_else" => self.apply(&args[0], fields.to_vec(), span)?,
@@ -1374,7 +1451,7 @@ pub(crate) trait Operations: Sized {
                         let message = if op == "expect" {
                             text_arg(&args).to_owned()
                         } else {
-                            format!("called unwrap on {tag}")
+                            crate::value::unwrap_failed(&base)
                         };
                         return Err(Diagnostic::new("SHK-R003", span, message).into());
                     }

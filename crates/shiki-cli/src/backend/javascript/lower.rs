@@ -110,6 +110,9 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
             .map(|f| f.name.span.file == 0)
             .collect(),
         pending: Vec::new(),
+        origin: HashMap::new(),
+        current: None,
+        units: units(program, &defaults),
         used_methods: hooks
             .iter()
             .filter(|(_, id)| !deferred.contains(id))
@@ -232,6 +235,31 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
     Ok(lower.module)
 }
 
+/// Every function and method id with whether it belongs to the standard
+/// library (its name is `std::` qualified) and its name for messages.
+fn units(program: &Program, defaults: &[(usize, &Function)]) -> HashMap<String, (bool, String)> {
+    let named = |owner: Option<&str>, f: &Function| {
+        let name = match owner {
+            Some(owner) => format!("{owner}.{}", f.name.text),
+            None => f.name.text.clone(),
+        };
+        (name.starts_with("std::"), name.replace("::", "."))
+    };
+    let mut units = HashMap::new();
+    for (i, f) in program.functions.iter().enumerate() {
+        units.insert(format!("f{i}"), named(None, f));
+    }
+    for (i, imp) in program.impls.iter().enumerate() {
+        for (j, f) in imp.methods.iter().enumerate() {
+            units.insert(format!("m{i}_{j}"), named(Some(&imp.target.text), f));
+        }
+    }
+    for (k, (_, f)) in defaults.iter().enumerate() {
+        units.insert(format!("t{k}"), named(None, f));
+    }
+    units
+}
+
 /// Lower every function and method that emitted code reaches.
 fn settle(
     lower: &mut Lower<'_>,
@@ -247,7 +275,7 @@ fn settle(
                 if (f.name.span.file == 0 || lower.used_methods.contains(&id))
                     && lowered.insert(id.clone())
                 {
-                    lower.function(f, &id)?;
+                    lower.lower_unit(f, id)?;
                     progressed = true;
                 }
             }
@@ -255,12 +283,12 @@ fn settle(
         for (k, (_, f)) in defaults.iter().enumerate() {
             let id = format!("t{k}");
             if lower.used_methods.contains(&id) && lowered.insert(id.clone()) {
-                lower.function(f, &id)?;
+                lower.lower_unit(f, id)?;
                 progressed = true;
             }
         }
         while let Some(i) = lower.pending.pop() {
-            lower.function(&program.functions[i], &format!("f{i}"))?;
+            lower.lower_unit(&program.functions[i], format!("f{i}"))?;
             progressed = true;
         }
         if !progressed {
@@ -275,6 +303,15 @@ struct Lower<'a> {
     functions: HashMap<&'a str, usize>,
     needed: Vec<bool>,
     pending: Vec<usize>,
+    /// The function and span that first referenced each function, so an
+    /// unsupported feature inside the standard library is reported at the
+    /// program's own call (issue #192).
+    origin: HashMap<String, (Option<String>, Span)>,
+    /// The function or method being lowered, by its emitted id.
+    current: Option<String>,
+    /// Whether each function or method id comes from the standard library,
+    /// and its name for messages (`std.serde.Value.to_json`).
+    units: HashMap<String, (bool, String)>,
     /// Method IDs referenced by emitted code (see the lowering loop).
     used_methods: HashSet<String>,
     /// Whether emitted code dispatches a static hook by witness (ADR 0104).
@@ -626,13 +663,58 @@ fn literal(value: &Literal, span: Span) -> Fallible<String> {
 }
 
 impl Lower<'_> {
-    fn reference(&mut self, name: &str) -> Option<String> {
+    fn reference(&mut self, name: &str, span: Span) -> Option<String> {
         let &i = self.functions.get(name)?;
         if !self.needed[i] {
             self.needed[i] = true;
             self.pending.push(i);
+            self.reached(format!("f{i}"), span);
         }
         Some(format!("f{i}"))
+    }
+
+    /// Mark a method id as called by emitted code at `span`.
+    fn use_method(&mut self, id: &str, span: Span) {
+        if self.used_methods.insert(id.to_owned()) {
+            self.reached(id.to_owned(), span);
+        }
+    }
+
+    fn reached(&mut self, id: String, span: Span) {
+        let caller = self.current.clone();
+        self.origin.entry(id).or_insert((caller, span));
+    }
+
+    fn lower_unit(&mut self, f: &Function, id: String) -> Fallible<()> {
+        let outer = self.current.replace(id.clone());
+        let result = self.function(f, &id);
+        self.current = outer;
+        result.map_err(|d| self.attribute(&id, d))
+    }
+
+    /// Move SHK-B001 from a standard-library body to the program's call
+    /// that reached it: `serde.parse_json` rather than `std/serde.shiki:98`,
+    /// also through methods such as `Value.to_json`.
+    fn attribute(&self, id: &str, d: Diagnostic) -> Diagnostic {
+        let in_std = |k: &str| self.units.get(k).is_some_and(|(std, _)| *std);
+        if d.code != "SHK-B001" || !in_std(id) {
+            return d;
+        }
+        let mut k = id;
+        while let Some((caller, span)) = self.origin.get(k) {
+            match caller {
+                Some(c) if in_std(c) => k = c,
+                _ => {
+                    let entry = &self.units[k].1;
+                    return Diagnostic::new(
+                        d.code,
+                        *span,
+                        format!("{} (used by {entry})", d.message),
+                    );
+                }
+            }
+        }
+        d
     }
 
     fn fresh(&mut self) -> String {
@@ -1444,7 +1526,7 @@ impl Lower<'_> {
         if let Some(id) = self.locals.get(&n.text) {
             return Ok(self.temp(n.span, id.clone()));
         }
-        if let Some(id) = self.reference(&n.text) {
+        if let Some(id) = self.reference(&n.text, n.span) {
             return Ok(id);
         }
         match n.text.as_str() {
@@ -1576,7 +1658,7 @@ impl Lower<'_> {
             if let Some(owner) = ty.and_then(|t| checked.hook_owner(t))
                 && let Some(id) = self.methods.get(&(owner.as_str(), op)).cloned()
             {
-                self.used_methods.insert(id.clone());
+                self.use_method(&id, span);
                 return Ok(format!("{id}($ctx, {v}, {args})"));
             }
             let shape = match op {
@@ -1593,9 +1675,9 @@ impl Lower<'_> {
             ));
         }
         if let Some(Ty::Named(owner, _)) = ty
-            && let Some(id) = self.methods.get(&(owner.as_str(), op))
+            && let Some(id) = self.methods.get(&(owner.as_str(), op)).cloned()
         {
-            self.used_methods.insert(id.clone());
+            self.use_method(&id, span);
             return Ok(format!("{id}($ctx, {v}, {args})"));
         }
         // Calls through trait bounds and trait objects (ADR 0080) retain the
@@ -1616,7 +1698,10 @@ impl Lower<'_> {
                     None => true,
                 };
                 if method == op && candidate {
-                    self.used_methods.insert(id.clone());
+                    if self.used_methods.insert(id.clone()) {
+                        let caller = self.current.clone();
+                        self.origin.entry(id.clone()).or_insert((caller, span));
+                    }
                     // Record type names and enum constructor names are in
                     // different namespaces and can have the same spelling.
                     cases.insert(format!("record:{owner}"), id);
@@ -1945,7 +2030,13 @@ impl Lower<'_> {
             | "wrapping_sub" | "wrapping_mul" | "wrapping_neg" | "saturating_sub"
             | "saturating_mul" | "rem_euclid" | "div_euclid" | "checked_neg" | "checked_abs"
             | "checked_pow" | "to_string_radix" | "to_char" | "is_nan" | "is_infinite" | "cbrt"
-            | "to_bits" => Ok(format!(
+            | "to_bits"
+            // Option, Result, Int and F64 additions (ADR 0137).
+            | "map_or" | "is_some_and" | "is_ok_and" | "is_err_and" | "ok_or_else"
+            | "unwrap_err" | "xor" | "isqrt" | "ilog2" | "ilog10" | "abs_diff" | "gcd"
+            | "lcm" | "is_power_of_two" | "fract" | "recip" | "to_degrees" | "to_radians"
+            | "exp2" | "ln_1p" | "exp_m1" | "asinh" | "acosh" | "atanh" | "log" | "copysign"
+            | "mul_add" | "is_sign_negative" | "is_sign_positive" => Ok(format!(
                 "method($ctx, {v}, {}, [{args}], {bits}, {})",
                 quote(op),
                 site(span)
@@ -2003,7 +2094,7 @@ impl Lower<'_> {
                     .locals
                     .get(name)
                     .cloned()
-                    .or_else(|| self.reference(name))
+                    .or_else(|| self.reference(name, n.span))
                 {
                     if global {
                         self.generic_value(name, id, e.span)
@@ -2069,14 +2160,14 @@ impl Lower<'_> {
                 let tag = name.rsplit('.').next().unwrap();
                 if let Some(id) = local {
                     format!("invoke($ctx, {id}, {pos}, {a})")
-                } else if let Some(id) = self.reference(name) {
+                } else if let Some(id) = self.reference(name, n.span) {
                     let callee = self.functions.get(name).map(|&i| &self.declarations[i]);
                     match callee.and_then(|f| self.type_shapes(f, args)) {
                         Some(shapes) => format!("{id}($ctx, {a}, {shapes})"),
                         None => format!("{id}($ctx, {a})"),
                     }
                 } else if let Some(id) = self.statics.get(name).cloned() {
-                    self.used_methods.insert(id.clone());
+                    self.use_method(&id, n.span);
                     format!("{id}($ctx, {a})")
                 } else if name == "@static" {
                     self.generic_statics = true;

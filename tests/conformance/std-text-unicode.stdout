@@ -1,0 +1,26 @@
+温度センサー_value
+naïve-ünïcode
+CaféAuLait
+ελληνικάΛέξη
+http_response_code_parse_html
+Hello World
+Hello World Snake Case
+creme-brulee
+aeroskobing-strasse-tieng-viet-ca-va-e
+ガイド-2026
+2
+1
+4
+2
+12
+AB<&🍎
+Some("<A")
+<r a="&lt;A">AB&lt;&amp;🍎</r>
+A &unknown; & &#0; &#x110000;
+Ok("A&")
+Err("unknown XML entity: &unknown;")
+Err("unknown XML entity: &unknown;")
+Err("unescaped '&' in XML text; write &amp;")
+Err("invalid XML character reference: &#0;")
+Ok("Title x\nb i code link img e u snake_case_word")
+Ok("<p>snake_case_word <em>em</em> <strong>strong</strong> a_b_c</p>")

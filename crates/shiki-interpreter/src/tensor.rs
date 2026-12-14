@@ -80,8 +80,8 @@ pub(super) fn compute(
                 Mul => x * b[i / width],
                 Relu if x <= 0. => 0.,
                 Relu => x,
-                Tanh => x.tanh(),
-                Exp => x.exp(),
+                Tanh => crate::fmath::tanh(x),
+                Exp => crate::fmath::exp(x),
                 Sqrt => x.sqrt(),
                 ReluSlope => {
                     if x > 0. {
@@ -91,7 +91,7 @@ pub(super) fn compute(
                     }
                 }
                 TanhSlope => {
-                    let t = (-2. * x.abs()).exp();
+                    let t = crate::fmath::exp(-2. * x.abs());
                     4. * t / ((1. + t) * (1. + t))
                 }
                 SqrtSlope => 0.5 / x,
@@ -125,7 +125,7 @@ pub(super) fn compute(
                     }
                     Softmax => {
                         let start = out.len();
-                        out.extend(x.iter().map(|v| (v - max).exp()));
+                        out.extend(x.iter().map(|v| crate::fmath::exp(v - max)));
                         let sum: f64 = out[start..].iter().sum();
                         for v in &mut out[start..] {
                             *v /= sum;

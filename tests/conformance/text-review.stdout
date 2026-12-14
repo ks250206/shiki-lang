@@ -1,0 +1,26 @@
+("Get Http Response Code", "get_http_response_code")
+("My Url Parser", "my_url_parser")
+("Hello World", "hello_w_orld")
+("Iphone Case", "i_phone_case")
+("Xml Http Request I Phone", "xml_http_request_i_phone")
+नमस्ते_दुनिया
+தமிழ்-மொழி
+می‌خواهم
+2
+0
+2
+2
+2
+1
+4
+(Ok("<p>a * b * c</p>"), Ok("a * b * c"))
+(Ok("<p><strong><em>nested</em></strong></p>"), Ok("nested"))
+(Ok("<p>*lit* and \\</p>"), Ok("*lit* and \\"))
+(Ok("<p><strong>init</strong> and snake_case</p>"), Ok("init and snake_case"))
+Err("series 'bad': y value 1 (NaN) is not finite")
+Err("series 'neg': y value 1 (-2) is not positive on a log axis")
+Ok("<p>_a <em>b</em></p>")
+Ok("<p><em>a <em>b</em> c</em></p>")
+Ok("<p><em>a <strong>b</strong> c</em></p>")
+Ok("<p>_a_ b_</p>")
+(6017, true)

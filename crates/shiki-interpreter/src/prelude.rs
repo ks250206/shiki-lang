@@ -6,7 +6,9 @@ use shiki_syntax::{Dtype, Numeric, Width};
 
 pub const METHODS: &[&str] = &[
     "abs",
+    "abs_diff",
     "acos",
+    "acosh",
     "add",
     "add_bias",
     "add_scaled",
@@ -14,8 +16,10 @@ pub const METHODS: &[&str] = &[
     "and_then",
     "any",
     "asin",
+    "asinh",
     "atan",
     "atan2",
+    "atanh",
     "back",
     "binary_search",
     "binary_search_by_key",
@@ -43,6 +47,7 @@ pub const METHODS: &[&str] = &[
     "contains",
     "contains_key",
     "coordinates",
+    "copysign",
     "cos",
     "cosh",
     "count",
@@ -59,6 +64,8 @@ pub const METHODS: &[&str] = &[
     "eq_ignore_case",
     "err",
     "exp",
+    "exp2",
+    "exp_m1",
     "expect",
     "extend",
     "fft",
@@ -75,7 +82,9 @@ pub const METHODS: &[&str] = &[
     "fold",
     "for_each",
     "format",
+    "fract",
     "front",
+    "gcd",
     "get",
     "get_or",
     "grad",
@@ -83,6 +92,8 @@ pub const METHODS: &[&str] = &[
     "hvp",
     "hypot",
     "ifft",
+    "ilog10",
+    "ilog2",
     "index_of",
     "insert",
     "intersection",
@@ -103,6 +114,7 @@ pub const METHODS: &[&str] = &[
     "is_disjoint",
     "is_empty",
     "is_err",
+    "is_err_and",
     "is_finite",
     "is_infinite",
     "is_lowercase",
@@ -110,26 +122,36 @@ pub const METHODS: &[&str] = &[
     "is_none",
     "is_numeric",
     "is_ok",
+    "is_ok_and",
     "is_permutation_of",
+    "is_power_of_two",
+    "is_sign_negative",
+    "is_sign_positive",
     "is_some",
+    "is_some_and",
     "is_sorted",
     "is_subset",
     "is_superset",
     "is_uppercase",
     "is_whitespace",
+    "isqrt",
     "iter",
     "join",
     "join_path",
     "keys",
     "last",
+    "lcm",
     "leading_zeros",
     "len",
     "lines",
     "ln",
+    "ln_1p",
+    "log",
     "log10",
     "log2",
     "map",
     "map_err",
+    "map_or",
     "map_values",
     "max",
     "max_by",
@@ -141,9 +163,11 @@ pub const METHODS: &[&str] = &[
     "min_by_key",
     "min_key",
     "mul",
+    "mul_add",
     "nth",
     "ok",
     "ok_or",
+    "ok_or_else",
     "or_else",
     "pad_end",
     "pad_start",
@@ -163,6 +187,7 @@ pub const METHODS: &[&str] = &[
     "range",
     "range_inclusive",
     "reachable",
+    "recip",
     "reduce",
     "relu",
     "rem_euclid",
@@ -224,6 +249,7 @@ pub const METHODS: &[&str] = &[
     "to_bf16",
     "to_bits",
     "to_char",
+    "to_degrees",
     "to_deque",
     "to_digit",
     "to_f16",
@@ -242,6 +268,7 @@ pub const METHODS: &[&str] = &[
     "to_max_heap_by_key",
     "to_min_heap",
     "to_min_heap_by_key",
+    "to_radians",
     "to_sorted_map",
     "to_sorted_set",
     "to_string",
@@ -265,6 +292,7 @@ pub const METHODS: &[&str] = &[
     "union",
     "unique",
     "unwrap",
+    "unwrap_err",
     "unwrap_or",
     "unwrap_or_else",
     "unzip",
@@ -279,6 +307,7 @@ pub const METHODS: &[&str] = &[
     "wrapping_mul",
     "wrapping_neg",
     "wrapping_sub",
+    "xor",
     "zip",
 ];
 
@@ -579,6 +608,20 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::Narrow(_) | Ty::F64, "is_nan" | "is_infinite") => (vec![], Bool),
         (Ty::F64, "to_bits") => (vec![], Ty::Fixed(Width::U64)),
         (Ty::F64, "min" | "max" | "pow" | "atan2" | "hypot") => (vec![Ty::F64], Ty::F64),
+        // F64 and Int additions (ADR 0137).
+        (
+            Ty::F64,
+            "fract" | "recip" | "to_degrees" | "to_radians" | "exp2" | "ln_1p" | "exp_m1" | "asinh"
+            | "acosh" | "atanh",
+        ) => (vec![], Ty::F64),
+        (Ty::F64, "log" | "copysign") => (vec![Ty::F64], Ty::F64),
+        (Ty::F64, "mul_add") => (vec![Ty::F64, Ty::F64], Ty::F64),
+        (Ty::F64, "is_sign_negative" | "is_sign_positive") => (vec![], Bool),
+        (Int, "isqrt" | "ilog2" | "ilog10") => (vec![], Ty::Option(Box::new(Int))),
+        (Int, "abs_diff") => (vec![Int], Ty::Option(Box::new(Int))),
+        (Int, "gcd") => (vec![Int], Ty::Option(Box::new(Int))),
+        (Int, "lcm") => (vec![Int], Ty::Option(Box::new(Int))),
+        (Int, "is_power_of_two") => (vec![], Bool),
         (Ty::F64, "clamp") => (vec![Ty::F64, Ty::F64], Ty::F64),
         (Ty::F64, "powi") => (vec![Int], Ty::F64),
         (Int | Ty::F64, "format") => (vec![Ty::String], Ty::Option(Box::new(Ty::String))),
@@ -708,6 +751,43 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             let error = fresh("U");
             (vec![error.clone()], Ty::Result(t.clone(), Box::new(error)))
         }
+        // Option and Result combinators (ADR 0137).
+        (Ty::Option(t) | Ty::Result(t, _), "map_or") => {
+            let output = fresh("U");
+            (
+                vec![
+                    output.clone(),
+                    Ty::pure_fn(vec![*t.clone()], Box::new(output.clone())),
+                ],
+                output,
+            )
+        }
+        (Ty::Option(t), "is_some_and") | (Ty::Result(t, _), "is_ok_and") => {
+            (vec![Ty::pure_fn(vec![*t.clone()], Box::new(Bool))], Bool)
+        }
+        (Ty::Result(_, e), "is_err_and") => {
+            (vec![Ty::pure_fn(vec![*e.clone()], Box::new(Bool))], Bool)
+        }
+        (Ty::Option(t), "ok_or_else") => {
+            let error = fresh("U");
+            (
+                vec![Ty::pure_fn(vec![], Box::new(error.clone()))],
+                Ty::Result(t.clone(), Box::new(error)),
+            )
+        }
+        (Ty::Result(_, e), "unwrap_err") => (vec![], *e.clone()),
+        (Ty::Option(_), "xor") => (vec![ty.clone()], ty.clone()),
+        (Ty::Option(t), "zip") => {
+            let other = fresh("U");
+            (
+                vec![Ty::Option(Box::new(other.clone()))],
+                Ty::Option(Box::new(Ty::Named(
+                    shiki_syntax::TUPLE.into(),
+                    vec![*t.clone(), other],
+                ))),
+            )
+        }
+        (Ty::Option(t), "flatten") if matches!(**t, Ty::Option(_)) => (vec![], *t.clone()),
         (Ty::Result(t, e), "map_err") => {
             let error = Box::new(fresh("U"));
             (
@@ -1424,6 +1504,9 @@ pub fn namespace_members(receiver: &str) -> &'static [&'static str] {
             "find_all_spans",
             "replace",
             "escape",
+            "replace_expand",
+            "replace_all_expand",
+            "segments",
         ],
         "WebFormat" => &["encode", "decode", "query", "form", "cookie"],
         "Bytes" => &[

@@ -1,0 +1,36 @@
+// std.text case conversion, slugify and display_width on non-ASCII text
+// (issue #199), and std.xml character references (issue #201).
+import std.text
+import std.xml
+import std.markdown as md
+
+fn main() -> Result[Unit, String] effects { Console } {
+  println(text.to_snake_case("温度センサー Value"))
+  println(text.to_kebab_case("naïve Ünïcode"))
+  println(text.to_pascal_case("café au lait"))
+  println(text.to_camel_case("Ελληνικά λέξη"))
+  println(text.to_snake_case("HTTPResponseCode parseHTML"))
+  println(text.to_title_case("hello wORLD"))
+  println(text.to_title_case("helloWorld snake_case"))
+  println(text.slugify("Crème Brûlée"))
+  println(text.slugify("Ærøskøbing Straße Tiếng Việt Ça va? e\u{301}"))
+  println(text.slugify("ガイド 2026!"))
+  println(text.display_width("🍎"))
+  println(text.display_width("e\u{301}"))
+  println(text.display_width("aあb"))
+  println(text.display_width("👨\u{200D}👩\u{200D}👧"))
+  println(text.display_width("ｶﾅ ＡＢ ⌚ ✓"))
+  let doc = xml.parse("<r a=\"&#x3C;&#65;\">&#65;&#x42;&lt;&amp;&#x1F34E;</r>")?
+  println(doc.text_content())
+  println(doc.attr("a"))
+  println(doc.to_string())
+  println(xml.unescape("&#65; &unknown; & &#0; &#x110000;"))
+  println(xml.try_unescape("&#x41;&amp;"))
+  println(xml.try_unescape("&unknown;"))
+  println(xml.parse("<r>&unknown;</r>"))
+  println(xml.parse("<r>a & b</r>"))
+  println(xml.parse("<r>&#0;</r>"))
+  println(md.to_plain_text("# **Title** _x_\n\n**b** _i_ `code` [link](http://x) ![img](a.png) *e* __u__ snake_case_word"))
+  println(md.to_html("snake_case_word _em_ __strong__ a_b_c"))
+  Ok(())
+}

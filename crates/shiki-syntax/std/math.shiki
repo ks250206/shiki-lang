@@ -135,8 +135,7 @@ pub fn log_sum_exp(values: Array[F64]) -> Result[F64, String] {
 }
 
 // Lanczos approximation (g = 7, n = 9) for ln(Gamma(x)) with x > 0.
-pub fn lgamma(x: F64) -> Result[F64, String] {
-  if x <= 0.0 { return Err("lgamma requires positive argument") }
+fn lanczos_sum(z: F64) -> F64 {
   let coeffs = [
     0.99999999999980993,
     676.5203681218851,
@@ -148,27 +147,85 @@ pub fn lgamma(x: F64) -> Result[F64, String] {
     9.9843695780195716e-6,
     1.5056327351493116e-7,
   ]
-  if x < 0.5 {
-    // Reflection formula: Gamma(x) * Gamma(1-x) = pi / sin(pi*x)
-    let sin_px = (pi() * x).sin().abs()
-    if sin_px == 0.0 { return Err("lgamma pole") }
-    return Ok(pi().ln() - sin_px.ln() - lgamma(1.0 - x)?)
-  }
-  let z = x - 1.0
   let mut a = coeffs[0]
   for i in 1..<coeffs.len() {
     a += coeffs[i] / (z + i.to_f64())
   }
-  let t = z + 7.5
-  let half_ln_2pi = 0.9189385332046727
-  Ok(half_ln_2pi + (z + 0.5) * t.ln() - t + a.ln())
+  a
 }
 
+fn is_pole(x: F64) -> Bool { x <= 0.0 && x == x.floor() }
+
+// ln |Γ(x)|. Defined for every x except the poles 0, -1, -2, ...;
+// negative non-integers use the reflection formula.
+pub fn lgamma(x: F64) -> Result[F64, String] {
+  if x.is_nan() { return Err("lgamma of NaN") }
+  if is_pole(x) { return Err("lgamma pole at a non-positive integer") }
+  if x == 1.0 || x == 2.0 { return Ok(0.0) }
+  if x < 0.5 {
+    // Reflection formula: Gamma(x) * Gamma(1-x) = pi / sin(pi*x)
+    let sin_px = sin_pi(x).abs()
+    return Ok(pi().ln() - sin_px.ln() - lgamma(1.0 - x)?)
+  }
+  let z = x - 1.0
+  let t = z + 7.5
+  let half_ln_2pi = 0.9189385332046727
+  Ok(half_ln_2pi + (z + 0.5) * t.ln() - t + lanczos_sum(z).ln())
+}
+
+// sin(pi * x) with the argument reduced exactly to r in [-1, 1] first, so
+// integers and half integers give exact zeros and ones, and tiny or
+// near-integer arguments keep their digits (sin(pi r) = sin(pi (1 - r))).
+fn sin_pi(x: F64) -> F64 {
+  let r = x - 2.0 * (x / 2.0).round()
+  let a = r.abs()
+  if a == 0.0 || a == 1.0 { return 0.0 }
+  if a == 0.5 { return r * 2.0 }
+  let s = if a > 0.5 { (pi() * (1.0 - a)).sin() } else { (pi() * a).sin() }
+  if r < 0.0 { -s } else { s }
+}
+
+// Γ(x) for every x except the poles 0, -1, -2, ... Positive integers up
+// to 171 are exact factorials (rounded once per step), other arguments use
+// the Lanczos approximation and, below 0.5, the reflection formula. The
+// relative error is about 5e-15 below 10 and grows with |ln Γ(x)| to about
+// 2e-13 near the overflow limit. Results too large for F64 (x > 171.6 or
+// |x| below about 5.6e-309) are Err("gamma overflow"). For negative x the
+// result reaches subnormal values and then a signed zero below about -177.
 pub fn gamma(x: F64) -> Result[F64, String] {
-  if x <= 0.0 { return Err("gamma requires positive argument") }
-  let lg = lgamma(x)?
-  if lg > 709.0 { return Err("gamma overflow") }
-  Ok(lg.exp())
+  if x.is_nan() { return Err("gamma of NaN") }
+  if is_pole(x) { return Err("gamma pole at a non-positive integer") }
+  if x > 171.61447887182298 { return Err("gamma overflow") }
+  if x == x.floor() {
+    let mut acc = 1.0
+    let mut k = 2.0
+    while k < x {
+      acc *= k
+      k += 1.0
+    }
+    return Ok(acc)
+  }
+  if x < 0.5 {
+    let s = sin_pi(x)
+    // Below about -177 every value underflows. Between there and -170.6,
+    // Γ(1 - x) overflows although Γ(x) does not, so Γ(1 - x) is split as
+    // Γ(w) · d with w ≤ 171 and the two divisions keep subnormal results.
+    if 1.0 - x > 200.0 { return Ok(0.0 * s) }
+    let mut w = 1.0 - x
+    let mut d = 1.0
+    while w > 171.0 {
+      w -= 1.0
+      d *= w
+    }
+    let y = pi() / (s * gamma(w)?) / d
+    if y.is_infinite() { return Err("gamma overflow") }
+    return Ok(y)
+  }
+  let z = x - 1.0
+  let t = z + 7.5
+  // t^(z + 0.5) is split in two so large arguments do not overflow early.
+  let half = t.pow((z + 0.5) / 2.0)
+  Ok(2.5066282746310002 * half * (-t).exp() * half * lanczos_sum(z))
 }
 
 pub fn lbeta(a: F64, b: F64) -> Result[F64, String] {
@@ -344,7 +401,9 @@ pub fn factorial(n: Int) -> Result[Int, String] {
 }
 
 pub fn binomial(n: Int, k: Int) -> Result[Int, String] {
-  if n < 0 || k < 0 || k > n { return Err("invalid binomial arguments") }
+  if n < 0 || k < 0 { return Err("invalid binomial arguments") }
+  // Choosing more items than there are has no ways.
+  if k > n { return Ok(0) }
   let r = if k > n - k { n - k } else { k }
   let mut acc = 1
   for i in 1..=r {

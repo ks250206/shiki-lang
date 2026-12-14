@@ -1839,8 +1839,12 @@ impl DiscreteDistribution for Geometric {
     let raw = (ln_1p_f64(-q) / ln_1p_f64(-self.p)).ceil()
     let mut k = raw.to_int().ok_or("Geometric ppf overflow")?
     if k < 1 { k = 1 }
-    while k > 1 && self.cdf(k - 1)? >= q { k -= 1 }
-    while self.cdf(k)? < q { k += 1 }
+    // cdf(k) = 1 - (1 - p)^k goes through exp and ln, so it can land a few
+    // ULPs below an exactly representable q such as 1 - 0.75^3. Accept a
+    // value within 4 ULPs of q so ppf(cdf(k)) == k on every target.
+    let target = q - 4.0 * 2.220446049250313e-16 * q
+    while k > 1 && self.cdf(k - 1)? >= target { k -= 1 }
+    while self.cdf(k)? < target { k += 1 }
     Ok(k)
   }
 

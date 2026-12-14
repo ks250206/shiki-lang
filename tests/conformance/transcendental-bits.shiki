@@ -1,0 +1,19 @@
+// Transcendental F64 methods print the same digits on every target
+// (ADR 0135): each target runs the same fdlibm/musl port, not its platform
+// math library.
+fn main() effects { Console } {
+  let xs = [-1.0e6, -300.25, -2.5, -0.75, 1.0e-9, 0.3, 1.0, 2.75, 10.5, 123.456, 1.0e15]
+  for x in xs {
+    println([x, x.sin(), x.cos(), x.tan(), x.atan(), x.sinh(), x.tanh(), x.cbrt()])
+    let a = x.abs()
+    println([a.exp(), a.ln(), a.log2(), a.log10(), a.pow(0.37), x.atan2(1.5), x.hypot(2.5)])
+    let u = x / 1.0e6
+    println([u.asin(), u.acos(), (a / 1.0e3).cosh()])
+  }
+  let mut acc = 0.0
+  for i in 1..=500 {
+    let x = i.to_f64() * 0.731 - 180.0
+    acc = acc + x.sin() * x.cos() + x.abs().pow(1.37) / 1.0e3 + x.tanh() + (x.abs() + 1.0).ln()
+  }
+  println(acc)
+}

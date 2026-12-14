@@ -948,7 +948,8 @@ function binary(a, op, b, bits, span, unit, dtype) {
     case "+": return a + b;
     case "-": return a - b;
     case "*": return a * b;
-    case "**": return a === 1 || (a === -1 && Math.abs(b) === Infinity) ? 1 : a ** b;
+    // The shared pow, as in .pow() and on every other target (ADR 0135).
+    case "**": return fmPow(a, b);
     case "/": return a / b;
     case "%": return a % b;
     default: throw new Error("invalid operation");
@@ -1381,6 +1382,26 @@ function integerMethod(v, op, a, bits, span, some, none) {
       if (!fits(q)) fail(span, "SHK-R001", "integer overflow");
       return op === "rem_euclid" ? r : q;
     }
+    // ADR 0137: None instead of a trap for invalid arguments or overflow.
+    case "isqrt": {
+      if (v < 0n) return none();
+      let x = BigInt(Math.floor(Math.sqrt(Number(v))));
+      while (x * x > v) x -= 1n;
+      while ((x + 1n) * (x + 1n) <= v) x += 1n;
+      return some(x);
+    }
+    case "ilog2": case "ilog10": {
+      if (v <= 0n) return none();
+      return some(BigInt(op === "ilog2" ? v.toString(2).length - 1 : v.toString(10).length - 1));
+    }
+    case "abs_diff": { const d = v > a ? v - a : a - v; return fits(d) ? some(d) : none(); }
+    case "gcd": case "lcm": {
+      let x = v < 0n ? -v : v, y = a < 0n ? -a : a;
+      while (y !== 0n) [x, y] = [y, x % y];
+      const r = op === "gcd" ? x : x === 0n ? 0n : (v < 0n ? -v : v) / x * (a < 0n ? -a : a);
+      return fits(r) ? some(r) : none();
+    }
+    case "is_power_of_two": return v > 0n && (v & (v - 1n)) === 0n;
     case "checked_neg": return fits(-v) ? some(-v) : none();
     case "checked_abs": { const x = v < 0n ? -v : v; return fits(x) ? some(x) : none(); }
     case "abs": { const x = v < 0n ? -v : v; if (!fits(x)) fail(span, "SHK-R001", "integer overflow"); return x; }
@@ -1397,7 +1418,7 @@ function integerMethod(v, op, a, bits, span, some, none) {
   }
 }
 const INTEGER_METHODS = new Set(["wrapping_sub", "wrapping_mul", "wrapping_neg", "saturating_sub", "saturating_mul",
-  "signum", "rem_euclid", "div_euclid", "checked_neg", "checked_abs", "checked_pow", "to_string_radix"]);
+  "signum", "rem_euclid", "div_euclid", "checked_neg", "checked_abs", "checked_pow", "to_string_radix", "isqrt", "ilog2", "ilog10", "abs_diff", "gcd", "lcm", "is_power_of_two"]);
 function method(ctx, v, op, args, bits, span) {
   if (Array.isArray(v) && BULK.has(op)) return bulk(v, op, args, span);
   if (v?.iterate) ctx = { ...ctx, cursorSite: span };
@@ -1480,8 +1501,22 @@ function method(ctx, v, op, args, bits, span) {
       case "unwrap_or_else": return success ? v.fields[0] : invoke(ctx, a, span, ...v.fields);
       case "ok": case "err": return (op === "ok") === success ? some(v.fields[0]) : none();
       case "unwrap": case "expect":
-        if (!success) fail(span, "SHK-R003", op === "expect" ? a : "called unwrap on " + v.tag);
+        if (!success) fail(span, "SHK-R003", op === "expect" ? a : "called unwrap on " + preview(v));
         return v.fields[0];
+      // Option and Result combinators (ADR 0137).
+      case "map_or": return success ? invoke(ctx, args[1], span, v.fields[0]) : a;
+      case "is_some_and": case "is_ok_and": return success && Boolean(invoke(ctx, a, span, v.fields[0]));
+      case "is_err_and": return !success && Boolean(invoke(ctx, a, span, v.fields[0]));
+      case "ok_or_else": return success ? variant("Ok", v.fields, span) : variant("Err", [invoke(ctx, a, span)], span);
+      case "unwrap_err":
+        if (success) fail(span, "SHK-R003", "called unwrap_err on " + preview(v));
+        return v.fields[0];
+      case "xor": {
+        const other = a?.tag === "Some";
+        return success && !other ? v : !success && other ? a : none();
+      }
+      case "zip": return success && a?.tag === "Some" ? some(variant("@tuple", [v.fields[0], a.fields[0]], span)) : none();
+      case "flatten": return success ? v.fields[0] : v;
     }
   }
   if (typeof v === "bigint" || typeof v === "number") {
@@ -1523,15 +1558,39 @@ function method(ctx, v, op, args, bits, span) {
     case "is_finite": return Number.isFinite(v);
     case "is_nan": return Number.isNaN(v);
     case "is_infinite": return v === Infinity || v === -Infinity;
-    case "cbrt": return Math.cbrt(v);
+    case "cbrt": return fmCbrt(v);
+    // F64 additions (ADR 0137), on the shared fdlibm port.
+    case "fract": return v - Math.trunc(v);
+    case "recip": return 1 / v;
+    case "to_degrees": return v * (180 / Math.PI);
+    case "to_radians": return v * (Math.PI / 180);
+    case "exp2": return fmPow(2, v);
+    case "ln_1p": return fmLog1p(v);
+    case "exp_m1": return fmExpm1(v);
+    case "asinh": return fmAsinh(v);
+    case "acosh": return fmAcosh(v);
+    case "atanh": return fmAtanh(v);
+    case "log": return fmLog(v) / fmLog(a);
+    case "copysign": return (Object.is(a, -0) || a < 0 || (Number.isNaN(a) && floatBits(a) >> 63n)) ? -Math.abs(v) : Math.abs(v);
+    case "mul_add": return fmaF64(v, a, b);
+    case "is_sign_negative": return v < 0 || Object.is(v, -0) || (Number.isNaN(v) && (floatBits(v) >> 63n) === 1n);
+    case "is_sign_positive": return !(v < 0 || Object.is(v, -0) || (Number.isNaN(v) && (floatBits(v) >> 63n) === 1n));
     case "to_bits": return floatBits(v);
     case "to_char": return charFromInt(v, span);
     case "to_fixed": return Number.isFinite(v) && a >= 0n && a <= 18n ? some(fixed(v, a)) : none();
     case "abs": return typeof v === "bigint" ? (v < 0n ? negate(v, -64, span) : v) : Math.abs(v);
-    case "floor": case "ceil": case "trunc": case "tan": case "asin": case "acos": case "atan":
-    case "sinh": case "cosh": case "log10": case "log2": return Math[op](v);
-    case "atan2": return Math.atan2(v, a);
-    case "hypot": return Math.hypot(v, a);
+    case "floor": case "ceil": case "trunc": return Math[op](v);
+    // Shared transcendental implementation (ADR 0135), not the engine's Math.
+    case "tan": return fmTan(v);
+    case "asin": return fmAsin(v);
+    case "acos": return fmAcos(v);
+    case "atan": return fmAtan(v);
+    case "sinh": return fmSinh(v);
+    case "cosh": return fmCosh(v);
+    case "log10": return fmLog10(v);
+    case "log2": return fmLog2(v);
+    case "atan2": return fmAtan2(v, a);
+    case "hypot": return fmHypot(v, a);
     case "total_cmp": return totalCmp(v, a);
     case "round": {
       const integral = Math.trunc(v);
@@ -1569,8 +1628,12 @@ function method(ctx, v, op, args, bits, span) {
       const chars = Array.from(v);
       return a < 0n || b < a || b > BigInt(chars.length) ? none() : some(chars.slice(Number(a), Number(b)).join(""));
     }
-    case "sqrt": case "sin": case "cos": case "exp": case "tanh": return Math[op](v);
-    case "ln": return Math.log(v);
+    case "sqrt": return Math.sqrt(v);
+    case "sin": return fmSin(v);
+    case "cos": return fmCos(v);
+    case "exp": return fmExp(v);
+    case "tanh": return fmTanh(v);
+    case "ln": return fmLog(v);
     case "is_none": case "is_err": return !success;
     case "is_some": case "is_ok": return success;
     case "unwrap_or": return success ? v.fields[0] : a;

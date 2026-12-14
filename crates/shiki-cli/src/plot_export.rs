@@ -27,7 +27,7 @@ External tools:
   svg              None.
   pdf, eps, png    Inkscape 1.x as `inkscape` on PATH.
   tiff             Inkscape 1.x, and ImageMagick as `convert` on PATH.";
-const MAX_INPUT: usize = 2 * 1024 * 1024 + 2;
+const MAX_INPUT: usize = 32 * 1024 * 1024 + 2;
 
 /// Why `shiki plot` stopped: wrong arguments (status 2, like every other
 /// command) or a failure while running or exporting the figure (status 1).
@@ -105,7 +105,7 @@ fn read(input: &str) -> Result<String, Failure> {
         out.position() as usize
     };
     if n == MAX_INPUT {
-        return Err("figure exceeds 2 MiB".into());
+        return Err("figure exceeds 32 MiB".into());
     }
     buf.truncate(n);
     String::from_utf8(buf).map_err(|_| "expected UTF-8 figure data".into())

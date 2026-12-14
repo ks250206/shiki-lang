@@ -145,6 +145,153 @@ pub(super) struct Control {
     pub cleaning: Option<Cleanup>,
     /// Temporary entries of this execution, shared by its tasks (ADR 0081).
     pub temporaries: files::Temporaries,
+    /// Runnable-task accounting for deadlock detection and the policy's
+    /// wait limit for Channel, Mutex, Semaphore and Task.sleep (ADR 0136).
+    pub waits: Arc<Waits>,
+}
+
+/// Tasks that can still make progress (ADR 0136). Every worker thread of a
+/// task group counts as runnable until it finishes. A thread counts as
+/// blocked only while it waits for a channel, a lock or its children and has
+/// seen every change since it last checked: any completed channel or lock
+/// operation and any finished worker uncounts all waiters until they check
+/// again, so a woken waiter that has not run yet is never taken for a stuck
+/// one. When every thread is blocked, waiters report a deadlock instead of
+/// waiting for the policy timeout. Waits bounded by Task.timeout, Task.sleep
+/// and host I/O never count as blocked.
+pub(super) struct Waits {
+    pub limit: Duration,
+    state: std::sync::Mutex<WaitState>,
+    finished: std::sync::Condvar,
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct WaitState {
+    workers: usize,
+    blocked: usize,
+    generation: u64,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(10))
+    }
+}
+
+/// A waiter counted as blocked at one generation; dropping it uncounts the
+/// waiter unless a later change already did.
+pub(super) struct Blocked<'a> {
+    waits: &'a Waits,
+    generation: Option<u64>,
+}
+
+impl Drop for Blocked<'_> {
+    fn drop(&mut self) {
+        if let Some(generation) = self.generation {
+            let mut state = self.waits.state();
+            if state.generation == generation {
+                state.blocked -= 1;
+            }
+        }
+    }
+}
+
+pub(super) const DEADLOCK: &str = "deadlock: every task is waiting on a channel or lock";
+
+impl Waits {
+    pub fn new(limit: Duration) -> Self {
+        Self {
+            limit,
+            state: Default::default(),
+            finished: Default::default(),
+            changed: Default::default(),
+        }
+    }
+    fn state(&self) -> std::sync::MutexGuard<'_, WaitState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    pub fn spawned(&self) {
+        self.state().workers += 1;
+    }
+    pub fn finished(&self) {
+        self.state().workers -= 1;
+        self.progress();
+    }
+    /// The current generation; read it before checking whether to wait.
+    pub fn generation(&self) -> u64 {
+        self.state().generation
+    }
+    /// Resolve on the next change. Create it before reading the generation.
+    pub fn changed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
+    }
+    /// Count the caller as blocked unless something changed since `seen`.
+    pub fn blocked(&self, seen: u64) -> Blocked<'_> {
+        let mut state = self.state();
+        let generation = (state.generation == seen).then(|| {
+            state.blocked += 1;
+            seen
+        });
+        Blocked {
+            waits: self,
+            generation,
+        }
+    }
+    /// A channel or lock operation completed or a worker finished: every
+    /// waiter must check again before it counts as blocked.
+    pub fn progress(&self) {
+        {
+            let mut state = self.state();
+            state.generation += 1;
+            state.blocked = 0;
+        }
+        self.finished.notify_all();
+        self.changed.notify_waiters();
+    }
+    /// Block the calling thread, counted as blocked, until `done` holds.
+    /// `done` must become true before the change that announces it.
+    pub fn wait_until(&self, done: impl Fn() -> bool) {
+        let mut state = self.state();
+        let mut counted = None;
+        while !done() {
+            if counted != Some(state.generation) {
+                state.blocked += 1;
+                counted = Some(state.generation);
+            }
+            state = self
+                .finished
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if counted == Some(state.generation) {
+            state.blocked -= 1;
+        }
+    }
+    fn stalled(&self) -> Option<u64> {
+        let state = self.state();
+        (state.blocked > state.workers).then_some(state.generation)
+    }
+    /// Resolve once every thread has been blocked, with no change, for
+    /// 200 ms. The accounting is exact; the window only debounces it.
+    pub async fn deadlock(&self) {
+        let mut since: Option<(u64, tokio::time::Instant)> = None;
+        loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            since = match (self.stalled(), since) {
+                (Some(generation), Some((seen, at))) if generation == seen => {
+                    if at.elapsed() >= Duration::from_millis(200) {
+                        return;
+                    }
+                    Some((seen, at))
+                }
+                (Some(generation), _) => Some((generation, tokio::time::Instant::now())),
+                (None, _) => None,
+            };
+        }
+    }
 }
 
 // Cancellation belongs to the timeout or task group, not to any particular
@@ -211,8 +358,7 @@ impl Control {
         })
     }
     async fn interrupt(&self) {
-        let limit =
-            tokio::time::Instant::now() + self.host_timeout.unwrap_or(Duration::from_secs(10));
+        let limit = tokio::time::Instant::now() + self.host_timeout.unwrap_or(self.waits.limit);
         while !self.cancelled() && tokio::time::Instant::now() < limit {
             tokio::time::sleep(Duration::from_millis(3)).await;
         }
@@ -224,6 +370,39 @@ impl Control {
         while !self.cancelled() {
             tokio::time::sleep(Duration::from_millis(3)).await;
         }
+    }
+}
+/// Name the guest's path in an OS error instead of the bare platform text
+/// "No such file or directory (os error 2)" (issue #192). The path is the
+/// one the program passed, never the resolved host path.
+fn file_error(e: Error, a: &[Value]) -> Error {
+    use std::io::ErrorKind::*;
+    let (Some(io), Some(Value::Lit(Literal::String(path)))) =
+        (e.downcast_ref::<std::io::Error>(), a.first())
+    else {
+        return e;
+    };
+    let what = match io.kind() {
+        NotFound => "file not found",
+        PermissionDenied => "permission denied",
+        AlreadyExists => "file already exists",
+        IsADirectory => "is a directory",
+        NotADirectory => "not a directory",
+        DirectoryNotEmpty => "directory not empty",
+        _ => return format!("{path}: {io}").into(),
+    };
+    format!("{what}: {path}").into()
+}
+
+/// The Task.sleep error for a duration above the policy's `timeout_ms`.
+pub(crate) fn sleep_limit(limit_ms: u64) -> String {
+    if limit_ms.is_multiple_of(1000) {
+        format!(
+            "duration exceeds {} seconds; raise timeout_ms in the policy",
+            limit_ms / 1000
+        )
+    } else {
+        format!("duration exceeds {limit_ms} ms; raise timeout_ms in the policy")
     }
 }
 pub(super) fn outcome(v: std::result::Result<Value, String>, span: Span) -> Fallible<Value> {
@@ -380,6 +559,12 @@ impl Policy {
 
     pub(crate) fn timeout(&self) -> Duration {
         Duration::from_millis(self.timeout_ms.0 as u64)
+    }
+
+    /// The longest Task.sleep and the longest wait for a channel or lock:
+    /// `timeout_ms`, but never below the historical 10 seconds (ADR 0136).
+    pub(crate) fn wait_limit(&self) -> Duration {
+        self.timeout().max(Duration::from_secs(10))
     }
 
     pub(super) fn call(
@@ -541,7 +726,10 @@ impl Policy {
             | "Fs.rename" | "Fs.append_text" | "Fs.lines" | "Fs.next" | "Fs.close" | "Fs.csv"
             | "Fs.next_record" | "Fs.close_records" | "Fs.replace_text" | "Fs.replace_bytes"
             | "Fs.open_reader" | "Fs.create_writer" | "Fs.append_writer" => {
-                return self.files.call(name, a, self.file_limit.0);
+                return self
+                    .files
+                    .call(name, a, self.file_limit.0)
+                    .map_err(|e| file_error(e, a));
             }
             // TCP streams read and write on the async runtime below.
             _ if name.starts_with("Io.") && !tcp_stream_io(name, a) => {
@@ -619,8 +807,9 @@ impl Policy {
         }
         if name == "Task.sleep" {
             let ms = u64::try_from(a[0].integer()).map_err(|_| "negative duration")?;
-            if ms > 10000 {
-                return Err("duration exceeds 10 seconds".into());
+            let limit = self.wait_limit().as_millis() as u64;
+            if ms > limit {
+                return Err(sleep_limit(limit).into());
             }
             // The duration bounds the wait; only cancellation ends it early.
             return tokio::select! {

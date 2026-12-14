@@ -81,7 +81,7 @@ println(await Fs.remove("fresh"))"#;
     .unwrap();
     assert_eq!(
         modify,
-        "Err(\"permission denied: Fs.read_text\")\nErr(\"permission denied: Fs.write_text\")\nOk(())\nErr(\"permission denied: Fs.replace_text\")\nErr(\"No such file or directory (os error 2)\")\n"
+        "Err(\"permission denied: Fs.read_text\")\nErr(\"permission denied: Fs.write_text\")\nOk(())\nErr(\"permission denied: Fs.replace_text\")\nErr(\"file not found: fresh\")\n"
     );
     assert_eq!(
         std::fs::read_to_string(work.join("kept")).unwrap(),

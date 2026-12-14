@@ -330,7 +330,7 @@ fn main() effects { Console } {
 
 ### 5.1 評価
 
-先行評価、左から右、call-by-value（値のコピーは観測できなければ省略可能）。純粋な式では同じ入力が同じ値・同じ定義済み failure を与えることを目指す。評価順に依存する副作用は保持する。最適化で例外的な trap、IO、浮動小数点意味論を変更しない。整数除算はゼロ方向への切り捨て、剰余は a = (a / b) * b + a % b を満たす。ゼロ除算や範囲外は下記 failure 規則。文字列の長さ・添字の単位は API 名で区別（byte_len, char_count, grapheme_count）。String に曖昧な整数添字を提供しない。
+先行評価、左から右、call-by-value（値のコピーは観測できなければ省略可能）。純粋な式では同じ入力が同じ値・同じ定義済み failure を与えることを目指す。評価順に依存する副作用は保持する。最適化で例外的な trap、IO、浮動小数点意味論を変更しない。`F64` の超越関数（`sin`・`exp`・`ln`・`pow`・`hypot` など）は、すべてのターゲットが同じ fdlibm/musl 由来の実装でビット単位まで同じ結果を返す（[ADR 0135](specification/0135-shared-transcendental-functions.md)）。整数除算はゼロ方向への切り捨て、剰余は a = (a / b) * b + a % b を満たす。ゼロ除算や範囲外は下記 failure 規則。文字列の長さ・添字の単位は API 名で区別（byte_len, char_count, grapheme_count）。String に曖昧な整数添字を提供しない。
 
 ### 5.2 GC と値・参照セマンティクス
 
@@ -361,7 +361,7 @@ GC を標準採用する。所有権・ライフタイム注釈を通常のプ�
 
 回復可能なエラーは Result[T,E]、欠損は Option[T]。例外による非局所的な制御フローを廃止する。後置 ? は Result の Err / Option の None を同じ種類の外側の関数へ早期返却。エラー型変換は明示 map_err または唯一の From 制約。エラーと不在を暗黙変換しない。panic/trap はバグ・資源枯渇・検査失敗等の回復不能な failure として区別し、通常の try/catch を設けない。ホスト例外は FFI 境界で Result に翻訳するか、翻訳できない場合 trap。実行時契約違反を通常の成功として扱わない。
 
-`Option` と `Result` の `map` は成功値に純粋な関数を適用し、`and_then` は同種の型を返す関数を適用する。`Option.filter` は再利用可能な成功値を判定し、`or_else` は欠損時に代わりの `Option` を作る。`Result.ok()` と `err()` は対応する側の値を `Option` として取り出す。`unwrap_or_else` は欠損・失敗時だけ既定値を計算する。`unwrap()` と `expect(message)` は欠損・失敗時に `SHK-R003` のトラップを起こす。[Edition 2026 の型表](specification/edition-2026.json)に各メソッドの型を定める。
+`Option` と `Result` の `map` は成功値に純粋な関数を適用し、`and_then` は同種の型を返す関数を適用する。`Option.filter` は再利用可能な成功値を判定し、`or_else` は欠損時に代わりの `Option` を作る。`Result.ok()` と `err()` は対応する側の値を `Option` として取り出す。`unwrap_or_else` は欠損・失敗時だけ既定値を計算する。`unwrap()` と `expect(message)` は欠損・失敗時に `SHK-R003` のトラップを起こす。`map_or`・`is_some_and`・`is_ok_and`・`is_err_and`・`ok_or_else`・`xor`・`zip`・`flatten`・`unwrap_err`、`Int` の `isqrt`・`ilog2`・`gcd` など、`F64` の `mul_add`・`ln_1p` などはすべてのターゲットで同じ結果を返す（[ADR 0137](specification/0137-option-result-int-f64-methods.md)）。[Edition 2026 の型表](specification/edition-2026.json)に各メソッドの型を定める。
 
 ### 6.2 Effect System
 
@@ -405,7 +405,7 @@ Effect は何をするかを示す静的契約であり権限そのものでは�
 
 ### 6.3 非同期・並行性
 
-async fn の呼び出しは遅延 Task[T, ε] を返し、await または spawn で開始する（関数本体の副作用はその時点で発生）。型注釈の結果 T は await 後の型。Task を無制限に複製して同じ操作を二重実行しない。アフィンな Task/JoinHandle を推奨。構造化並行性を既定とし、親 scope は子タスク終了を待ち、失敗・キャンセル時に子をキャンセルして後始末する。タイムアウト、deadline、Channel、select、Semaphore、Mutex、Atomic、backpressure を提供する。detached task は明示的な権限付き API に限定。
+async fn の呼び出しは遅延 Task[T, ε] を返し、await または spawn で開始する（関数本体の副作用はその時点で発生）。型注釈の結果 T は await 後の型。Task を無制限に複製して同じ操作を二重実行しない。アフィンな Task/JoinHandle を推奨。構造化並行性を既定とし、親 scope は子タスク終了を待ち、失敗・キャンセル時に子をキャンセルして後始末する。タイムアウト、deadline、Channel、select、Semaphore、Mutex、Atomic、backpressure を提供する。チャネル・ロックの待ちと `Task.sleep` の上限は `max(10000, timeout_ms)` ミリ秒で、すべてのタスクがチャネル・ロック・子タスクを待って進めないときは待ちが `Err("deadlock: …")` で即座に終わる（[ADR 0136](specification/0136-wait-limits-and-deadlock-detection.md)）。detached task は明示的な権限付き API に限定。
 
 共有可変値へのデータ競合を safe code で禁止し、Send/Sync 相当の trait と検査済み同期プリミティブを用いる。同期メモリモデルは初期版 sequential consistency の Atomics を既定とし、弱い順序は後期 RFC。await を跨ぐ排他借用・lock 保持は静的制限または lint。キャンセルは協調的、任意の瞬間の強制割り込みではない。ブラウザ・WASI の並列機能の有無によりシングルスレッド scheduler にフォールバック可能。デッドロック自由性は一般には保証せず、別の検証対象とする。
 
@@ -560,6 +560,8 @@ DataFrame[Schema]、Series[T]、TimeSeries[T]、Signal[T]。Schema は列名・�
 新しい公開 API の設計と既存 API の移行をレビューする際は、[ADR 0067・標準 API の設計規約](specification/0067-stdlib-api.md)を参照する。既存の宣言と挙動には各機能の仕様と[互換性方針](specification/0013-compatibility.md)を適用する。
 
 [開発計画](docs/src/content/docs/reference/roadmap.md) に、現在使える機能、学習と推論の段階、分野別の検証例を記す。
+
+`std.text` の単語分割と大文字・小文字は Unicode に従い、`std.regex` の `Match.start`・`end` は Unicode スカラー単位（`byte_start`・`byte_end` は UTF-8 のバイト位置）とする。`std.xml` の数値文字参照、`std.serde` の非有限値と整数値の浮動小数点数、`std.plot` の 1 系列 65,536 点の上限、CSV の末尾の空行、`gamma`・`binomial` などの扱いは [ADR 0134](specification/0134-std-unicode-numeric-and-format-fixes.md) に従う。
 
 v1.14 開発版の型付き変換、日時、国際化の範囲を [ADR 0027](specification/0027-data-time.md) に記す。CSV の方言（引用符、見出しの有無、BOM、未知の列）を指定する型付き変換と、`FileSystem` 効果によるレコード単位の逐次読み込み（`std.csv`）は [ADR 0079](specification/0079-csv-stream.md) に従う。ファイル・標準入出力・TCP・メモリ上のバッファに共通の組み込みトレイト `Reader` / `Writer`（効果はハンドルの型と総称関数の具体化で決まる）、バッファ付きのファイル書き込み、`{a,b}` を展開し走査中に枝刈りする `fs.glob` は [ADR 0082](specification/0082-io-udp-glob.md) に従う。
 

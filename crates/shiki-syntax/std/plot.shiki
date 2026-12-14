@@ -1,5 +1,8 @@
 module std.plot
 
+// Points in one series (ADR 0134).
+const MAX_POINTS: Int = 65536
+
 pub struct Series {
   name: String,
   kind: String,
@@ -105,12 +108,17 @@ fn extent(label: String, data: Array[Series], horizontal: Bool, log: Bool) -> Re
   for s in data {
     let bins = s.kind == "histogram"
     let values = if horizontal { if bins { s.edges } else { s.x } } else { s.y }
-    if values.is_empty() || values.len() > 1024 {
-      return Err("expected 1 to 1024 coordinates")
+    if values.is_empty() || values.len() > MAX_POINTS {
+      return Err("series '" + s.name + "' has " + values.len().to_string() + " coordinates; a series holds 1 to 65536 points")
     }
-    for v in values {
-      if !v.is_finite() || (log && v <= 0.0) {
-        return Err("invalid coordinate for axis")
+    let axis = if horizontal { "x" } else { "y" }
+    for i in 0..<values.len() {
+      let v = values[i]
+      if !v.is_finite() {
+        return Err("series '" + s.name + "': " + axis + " value " + i.to_string() + " (" + v.to_string() + ") is not finite")
+      }
+      if log && v <= 0.0 {
+        return Err("series '" + s.name + "': " + axis + " value " + i.to_string() + " (" + v.to_string() + ") is not positive on a log axis")
       }
       if first || v < lo { lo = v }
       if first || v > hi { hi = v }
@@ -153,8 +161,11 @@ pub fn panel_scaled(x: Axis, y: Axis, data: Array[Series], log_x: Bool, log_y: B
     if s.x_unit != first.x_unit || s.y_unit != first.y_unit {
       return Err("incompatible axis units")
     }
-    if s.x.len() != s.y.len() || s.x.is_empty() || s.x.len() > 1024 {
-      return Err("expected 1 to 1024 paired coordinates")
+    if s.x.len() != s.y.len() {
+      return Err("series '" + s.name + "' has " + s.x.len().to_string() + " x values but " + s.y.len().to_string() + " y values")
+    }
+    if s.x.is_empty() || s.x.len() > MAX_POINTS {
+      return Err("series '" + s.name + "' has " + s.x.len().to_string() + " points; a series holds 1 to 65536 points")
     }
     if s.name.len() > 64 || s.x_unit.len() > 80 || s.y_unit.len() > 80 {
       return Err("series label too long")
@@ -173,7 +184,7 @@ pub fn panel_scaled(x: Axis, y: Axis, data: Array[Series], log_x: Bool, log_y: B
     }
     for i in 0..<s.x.len() {
       if !s.x[i].is_finite() || !s.y[i].is_finite() || !inside(x, s.x[i]) || !inside(y, s.y[i]) {
-        return Err("coordinate outside axis limits")
+        return Err("series '" + s.name + "': point " + i.to_string() + " (" + s.x[i].to_string() + ", " + s.y[i].to_string() + ") is not finite or lies outside the axis limits")
       }
     }
   }
@@ -283,8 +294,11 @@ fn render(p: Panel, index: Int, offset: Int) -> Result[String, String] {
   for j in 0..<p.series.len() {
     let s = p.series[j]
     let sn = s.x.len()
-    if sn == 0 || sn != s.y.len() || sn > 1024 {
-      return Err("expected 1 to 1024 paired coordinates")
+    if sn != s.y.len() {
+      return Err("series '" + s.name + "' has " + sn.to_string() + " x values but " + s.y.len().to_string() + " y values")
+    }
+    if sn == 0 || sn > MAX_POINTS {
+      return Err("series '" + s.name + "' has " + sn.to_string() + " points; a series holds 1 to 65536 points")
     }
     let is_hist = s.kind == "histogram"
     let is_bar = s.kind == "bar"
@@ -307,7 +321,7 @@ fn render(p: Panel, index: Int, offset: Int) -> Result[String, String] {
       let x = ((if p.log_x { sxi.ln() } else { sxi }) - x_lo) * x_inv
       let y = ((if p.log_y { syi.ln() } else { syi }) - y_lo) * y_inv
       if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || x > 1.0 || y > 1.0 {
-        return Err("coordinate outside axis limits")
+        return Err("series '" + s.name + "': point " + i.to_string() + " (" + sxi.to_string() + ", " + syi.to_string() + ") lies outside the axis limits")
       }
       let px = 94.0 + 652.0 * x
       let py = 244.0 - 186.0 * y

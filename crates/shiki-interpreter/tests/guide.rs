@@ -80,3 +80,64 @@ fn guide_examples() {
     assert!(count > 0);
     println!("{count} Shiki examples verified");
 }
+
+/// The JavaScript template literal starting at `text` (after the opening
+/// backtick): its unescaped value and the rest after the closing backtick.
+fn template(text: &str) -> (String, &str) {
+    let mut value = String::new();
+    let mut chars = text.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '`' => return (value, &text[i + 1..]),
+            '\\' => match chars.next().expect("escape at end").1 {
+                'n' => value.push('\n'),
+                't' => value.push('\t'),
+                other => value.push(other),
+            },
+            _ => value.push(c),
+        }
+    }
+    panic!("unclosed template literal");
+}
+
+// The std reference pages show these examples with their output
+// (issue #214); keep the recorded output in step with the interpreter.
+#[test]
+fn std_reference_examples() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/src/std-examples.mjs");
+    let file = fs::read_to_string(&path).unwrap();
+    let mut rest = file.as_str();
+    let mut count = 0;
+    while let Some(at) = rest.find("code: `") {
+        let (code, after) = template(&rest[at + 7..]);
+        let start = after.find("output: ").expect("example without output");
+        let Some(literal) = after[start + 8..].strip_prefix('`') else {
+            // `output: null`: shown without a recorded result.
+            rest = after;
+            continue;
+        };
+        let (expected, after) = template(literal);
+        // Only this example's fields, up to the next example's code.
+        let own = &after[..after.find("code: `").unwrap_or(after.len())];
+        let runnable = !own.contains("runnable: false");
+        rest = after;
+        if !runnable {
+            continue;
+        }
+        let title = code.lines().next().unwrap_or_default().to_owned();
+        let program = load(&code, |_, _| Err(std::io::ErrorKind::NotFound.into()))
+            .unwrap_or_else(|e| panic!("{title}: {e:?}"));
+        let checked = check(&program).unwrap_or_else(|e| panic!("{code}\n{e:?}"));
+        let mut output = vec![];
+        checked
+            .run(&mut output)
+            .unwrap_or_else(|e| panic!("{code}\n{e:?}"));
+        assert_eq!(
+            String::from_utf8(output).unwrap().trim_end_matches('\n'),
+            expected.trim_end_matches('\n'),
+            "{code}"
+        );
+        count += 1;
+    }
+    assert!(count > 50, "{count}");
+}
