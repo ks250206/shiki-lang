@@ -47,7 +47,9 @@ fn verify() -> Result[Bool, String] {
   assert np.add(np.transpose(a)?,a).is_err()
   assert np.array([],[-1,0]).is_err()
   assert np.array([],[65536,65536]).is_err()
-  assert np.broadcast_shape([1,65536],[2,1]).is_err()
+  // Issue #220: 1048576 elements (65536 before).
+  assert np.broadcast_shape([1,65536],[2,1])? == [2,65536]
+  assert np.broadcast_shape([1,1048576],[2,1]).is_err()
   Ok(true)
 }
 fn main() { assert verify().unwrap_or(false) }
@@ -138,7 +140,8 @@ fn verify() -> Result[Bool, String] {
   assert d.strings(j,"label")?.values == [Some("a"),Some("c"),Some("a"),Some("c")]
   assert d.inner_join(a,a,"key").is_err()
   assert d.inner_join(a,b,"value").is_err()
-  let many = d.frame([d.Strings(d.series("key",(0..<257).map(fn(i: Int) { "x" }).collect()))])?
+  // 1025 * 1025 rows exceed the 1048576-cell budget (issue #220).
+  let many = d.frame([d.Strings(d.series("key",(0..<1025).map(fn(i: Int) { "x" }).collect()))])?
   assert d.inner_join(many,many,"key").is_err()
   Ok(true)
 }
@@ -274,7 +277,7 @@ fn verify() -> Result[Unit, String] {
   assert np.values(np.sum(z,Some(1))?) == [0.0,0.0]
   assert np.max(z,Some(0))?.size == 0
   assert np.argmax(z,None).is_err() && np.mean(z,Some(1)).is_err()
-  assert np.sum(np.array([],[65536,0,2])?,Some(1)).is_err()
+  assert np.sum(np.array([],[1048576,0,2])?,Some(1)).is_err()
   Ok(())
 }
 fn main() { assert verify().is_ok() }
@@ -326,7 +329,7 @@ fn verify() -> Result[Unit, String] {
   assert d.left_join(df,d.head(other,0)?,"k")?.rows == 5
   let table = d.frame([d.Strings(d.series("k",["2"]))])?
   assert d.left_join(df,table,"k").is_err()
-  let many = d.frame([d.Ints(d.series("k",(0..<257).map(fn(i: Int) { 1 }).collect()))])?
+  let many = d.frame([d.Ints(d.series("k",(0..<1025).map(fn(i: Int) { 1 }).collect()))])?
   assert d.left_join(many,many,"k").is_err()
   let big = d.frame([d.Ints(d.series("k",[1,1])),d.Ints(d.series("v",[9223372036854775807,1]))])?
   assert d.sum(d.group_by(big,"k")?,"v").is_err()
@@ -688,9 +691,10 @@ fn verify() -> Result[Unit, String] {
   let big = d.frame([d.Ints(d.series("k", [1, 1])), d.Ints(d.series("v", [9223372036854775807, 1]))])?
   assert big.group_by("k")?.agg([("v", d.Count), ("v", d.Sum)]).is_err()
   // The cell budget is checked before any aggregation pass.
-  let many = d.frame([d.Ints(d.series("k", (0..<2000).collect())), d.Ints(d.series("v", (0..<2000).collect()))])?.group_by("k")?
-  assert many.agg((0..<32).map(fn(i: Int) { ("v", d.Sum) }).collect()) == Err("aggregate exceeds 65536 cells")
-  assert many.agg([("v", d.Sum), ("v", d.Mean)])?.rows == 2000
+  // Issue #220 raised the budget from 65536 to 1048576 cells.
+  let many = d.frame([d.Ints(d.series("k", (0..<40000).collect())), d.Ints(d.series("v", (0..<40000).collect()))])?.group_by("k")?
+  assert many.agg((0..<32).map(fn(i: Int) { ("v", d.Sum) }).collect()) == Err("aggregate exceeds 1048576 cells")
+  assert many.agg([("v", d.Sum), ("v", d.Mean)])?.rows == 40000
   assert d.Sum != d.Mean
   Ok(())
 }

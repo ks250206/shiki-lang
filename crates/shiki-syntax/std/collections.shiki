@@ -10,7 +10,7 @@ pub struct UnionFind {
 }
 
 pub fn union_find(size: Int) -> Result[UnionFind, String] {
-  if size < 0 || size > 65536 { return Err("union_find size must be in 0..=65536") }
+  if size < 0 || size > 1048576 { return Err("union_find size must be in 0..=1048576") }
   let mut parent: Array[Int] = []
   let mut rank: Array[Int] = []
   for i in 0..<size {
@@ -49,6 +49,9 @@ impl UnionFind {
     let ra = self.find(a)?
     let rb = self.find(b)?
     if ra == rb { return Ok(self) }
+    // Read before the arrays change: a later read of `self` would keep
+    // them shared, and every union would copy both arrays.
+    let components = self.components - 1
     let mut parent = self.parent
     let mut rank = self.rank
     if rank[ra] < rank[rb] {
@@ -59,7 +62,7 @@ impl UnionFind {
       parent[rb] = ra
       rank[ra] = rank[ra] + 1
     }
-    UnionFind.try_from(parent, rank, self.components - 1)
+    UnionFind.try_from(parent, rank, components)
   }
 }
 
@@ -72,7 +75,7 @@ pub struct BitSet {
 }
 
 pub fn bit_set(size: Int) -> Result[BitSet, String] {
-  if size < 0 || size > 65536 { return Err("bit_set size must be in 0..=65536") }
+  if size < 0 || size > 1048576 { return Err("bit_set size must be in 0..=1048576") }
   let word_count = (size + 59) / 60
   let mut words: Array[Int] = []
   for _ in 0..<word_count { words = words.push(0) }
@@ -93,21 +96,24 @@ impl BitSet {
     if index < 0 || index >= self.size { return Err("bit index out of bounds") }
     let w = index / 60
     let b = index % 60
+    // Read before the words change, so they are updated in place.
+    let size = self.size
     let mut words = self.words
     words[w] = words[w] | (1 << b)
-    BitSet.try_from(self.size, words)
+    BitSet.try_from(size, words)
   }
 
   pub fn remove(self: Self, index: Int) -> Result[Self, String] {
     if index < 0 || index >= self.size { return Err("bit index out of bounds") }
     let w = index / 60
     let b = index % 60
+    let size = self.size
     let mut words = self.words
     let bit = 1 << b
     if (words[w] & bit) != 0 {
       words[w] = words[w] ^ bit
     }
-    BitSet.try_from(self.size, words)
+    BitSet.try_from(size, words)
   }
 
   pub fn count_ones(self: Self) -> Int {
@@ -146,6 +152,8 @@ impl BitSet {
 }
 
 // --- Bounded LRU Cache (string keys, most-recently-used at tail) ---
+// The capacity stays at 4096 deliberately (ADR 0144): `V` is generic, so the
+// maps cannot be proven plain data and each update copies them.
 // Internal sequence counters track recency in O(log n); structural `==`
 // compares private metadata as well as entries, so compare `keys`/`peek` for
 // logical equivalence.
@@ -245,7 +253,7 @@ pub struct RingBuffer[T] {
 }
 
 pub fn ring_buffer[T](capacity: Int) -> Result[RingBuffer[T], String] {
-  if capacity < 1 || capacity > 65536 { return Err("ring_buffer capacity must be in 1..=65536") }
+  if capacity < 1 || capacity > 1048576 { return Err("ring_buffer capacity must be in 1..=1048576") }
   RingBuffer.try_from[T](capacity, Deque.new())
 }
 

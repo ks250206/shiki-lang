@@ -1,5 +1,9 @@
 module std.numpy
 
+// Elements in one array, and the largest dimension (ADR 0144; 65,536
+// before). Element-wise operations are linear in this count.
+const MAX_ELEMENTS: Int = 1048576
+
 // Immutable element strides. Only this module can construct a view.
 pub struct NDArray {
   storage: Array[F64],
@@ -15,15 +19,15 @@ fn count(shape: Array[Int]) -> Result[Int, String] {
   }
   let mut n = 1
   for d in shape {
-    if d < 0 || d > 65536 {
+    if d < 0 || d > MAX_ELEMENTS {
       return Err("invalid dimension")
     }
     if d == 0 { n = 0 }
   }
   for d in shape {
     n *= d
-    if n > 65536 {
-      return Err("array exceeds 65536 elements")
+    if n > MAX_ELEMENTS {
+      return Err("array exceeds 1048576 elements")
     }
   }
   Ok(n)
@@ -152,7 +156,7 @@ pub fn transpose(a: NDArray) -> Result[NDArray, String] {
 // Explicit half-open bounds. With a negative step, -1 is the exclusive
 // boundary before element zero. No implicit clipping or index wrapping.
 pub fn slice(a: NDArray, axis: Int, start: Int, stop: Int, step: Int) -> Result[NDArray, String] {
-  if axis < 0 || axis >= a.shape.len() || step == 0 || step < -65536 || step > 65536 {
+  if axis < 0 || axis >= a.shape.len() || step == 0 || step < -MAX_ELEMENTS || step > MAX_ELEMENTS {
     return Err("invalid axis or step")
   }
   let d = a.shape[axis]
