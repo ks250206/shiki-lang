@@ -171,10 +171,19 @@ impl Inference {
                     }
                     _ if let Some(item) = g.builtin_item(&owner, &p.interface, &p.item) => item,
                     _ => {
+                        let interface = display_name(&p.interface);
+                        let hint = if matches!(owner, Ty::Fixed(_)) {
+                            "; fixed-width integers use arithmetic operators only outside generic functions (ADR 0104)"
+                        } else {
+                            ""
+                        };
                         return Err(Diagnostic::new(
                             "SHK-T007",
                             p.span,
-                            format!("expected a trait implementation for {owner}"),
+                            format!(
+                                "{owner} does not implement {interface}, so {interface}.{} is undefined{hint}",
+                                p.item
+                            ),
                         ));
                     }
                 };

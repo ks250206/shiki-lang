@@ -703,6 +703,56 @@ fn main() effects { Console } {
     assert_eq!(message("fn f() -> Int { 42; }\nfn main() {}").0, "SHK-T001");
 }
 
+// Messages name what the user wrote (issue #192).
+#[test]
+fn messages_name_the_written_construct() {
+    let record = "enum Shape { Rect { w: Int, h: Int }, Dot }\nfn main() effects { Console } {\n  let r = Shape.Rect { w: 1, h: 2 }\n  println(Rect { w: 5, ..r })\n}";
+    let (code, text) = message(record);
+    assert_eq!(code, "SHK-T001");
+    assert!(
+        text.starts_with("a record variant has no `..base` update"),
+        "{text}"
+    );
+    let arity = "enum Shape { Rect { w: Int, h: Int }, Dot }\nfn main() effects { Console } { println(Shape.Rect(1, 2)) }";
+    assert_eq!(
+        message(arity),
+        (
+            "SHK-T002",
+            "Shape.Rect has named fields; write Shape.Rect { h: ..., w: ... }".into()
+        )
+    );
+    let tuple = "fn main() effects { Console } { let t = (1, 2); println(t.5) }";
+    assert_eq!(
+        message(tuple),
+        (
+            "SHK-N001",
+            "tuple (Int, Int) has no element 5; its elements are .0 to .1".into()
+        )
+    );
+    let closure = "fn main() effects { Console } {\n  for i in 0..<3 {\n    let f = fn() { break }\n    f()\n  }\n}";
+    let (code, text) = message(closure);
+    assert_eq!(code, "SHK-T005");
+    assert!(
+        text.starts_with("break and continue cannot leave a closure"),
+        "{text}"
+    );
+    let nested = "fn main() effects { Console } {\n  let base = 10\n  println(add(1))\n  fn add(n: Int) -> Int { n + base }\n}";
+    assert_eq!(
+        message(nested),
+        (
+            "SHK-N001",
+            "unknown name 'base'; a nested fn does not capture the local variables of main: pass base as a parameter, or use a closure".into()
+        )
+    );
+    let generic = "fn id[T](x: T) -> T { x }\nfn main() effects { Console } { let f = id[String]\n println(f(\"a\")) }";
+    let (code, text) = message(generic);
+    assert_eq!(code, "SHK-T002");
+    assert!(
+        text.starts_with("type arguments are written only on calls, as id[String](...)"),
+        "{text}"
+    );
+}
+
 // The REPL prints the value of each input instead of rejecting it.
 #[test]
 fn repl_shows_discarded_values() {
@@ -719,4 +769,80 @@ fn repl_shows_discarded_values() {
     let d = value(&mut repl, "xs.push(3)\nxs.len()").unwrap_err();
     assert_eq!(d.code, "SHK-T015");
     assert_eq!(value(&mut repl, "xs").unwrap(), "[1]");
+}
+
+// ADR 0124: parsing fixes and literal messages.
+#[test]
+fn literal_and_syntax_messages_name_the_problem() {
+    let body = |line: &str| format!("fn main() effects {{ Console }} {{\n  {line}\n}}");
+    for (line, code, text) in [
+        (
+            "let c = 'ab'",
+            "SHK-L002",
+            "a Char literal holds exactly one character; use \"...\" for a String",
+        ),
+        (
+            "let s = \"\\q\"",
+            "SHK-L002",
+            "invalid escape \\q; use \\n, \\r, \\t, \\0, \\\\, \\\", \\' or \\u{hex}",
+        ),
+        (
+            "let b = 256u8",
+            "SHK-L002",
+            "256u8 is out of range for U8 (0..=255)",
+        ),
+        (
+            "let n = -99999999999999999999",
+            "SHK-L002",
+            "-99999999999999999999 is out of range for Int (-9223372036854775808..=9223372036854775807)",
+        ),
+        ("let x = 1 +* 2", "SHK-P001", "expected expression"),
+        (
+            "const N = 3",
+            "SHK-P001",
+            "const is declared at module level; inside a function body, use let",
+        ),
+        (
+            "assert 1 < 2, \"m\"",
+            "SHK-P001",
+            "assert takes only a condition, not a message; explain it in a comment, or write `if !(condition) { panic(\"message\") }`",
+        ),
+        (
+            "let None = 5",
+            "SHK-N002",
+            "'None' is an enum variant; a let binding cannot reuse its name. To match a value against it, use `if let None = value` or match",
+        ),
+    ] {
+        assert_eq!(message(&body(line)), (code, text.into()), "{line}");
+    }
+    let newtype = "newtype Id = Int\nfn main() effects { Console } { println(Id(3).0) }";
+    assert_eq!(
+        message(newtype),
+        (
+            "SHK-N001",
+            "newtype Id has no field '0'; read the wrapped value with .value()".into()
+        )
+    );
+    let generic = "fn add[T: Add](a: T, b: T) -> T.Output { a + b }\nfn main() effects { Console } { println(add(1u8, 2u8)) }";
+    assert_eq!(
+        message(generic),
+        (
+            "SHK-T007",
+            "U8 does not implement Add, so Add.Output is undefined; fixed-width integers use arithmetic operators only outside generic functions (ADR 0104)".into()
+        )
+    );
+    let clock = "fn main() effects { Console, Clock } { println(Clock.monotonic_nanos()) }";
+    assert_eq!(
+        message(clock).1,
+        "unknown name 'Clock.monotonic_nanos'; Clock.monotonic_nanos is an async host operation: call it as `await Clock.monotonic_nanos(...)` inside an async fn that declares the Async effect"
+    );
+    let channel = "async fn main() -> Result[Unit, String] effects { Async } {\n  let c = Channel.new[Int](1)\n  Ok(())\n}";
+    assert!(message(channel).1.ends_with("Channel.new is an async host operation: call it as `await Channel.new(...)` inside an async fn that declares the Async effect"));
+    // Unary minus binds after a postfix method call on a literal.
+    assert_eq!(
+        run_output(
+            "fn main() effects { Console } { println((-5.abs(), -1.max(0), -2.5.abs(), -9223372036854775808)) }"
+        ),
+        "(-5, -1, -2.5, -9223372036854775808)\n"
+    );
 }

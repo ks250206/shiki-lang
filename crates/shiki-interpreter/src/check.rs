@@ -1707,11 +1707,38 @@ impl Checker<'_> {
         if d.code != "SHK-N001" || d.span != n.span || d.message.contains(';') {
             return d;
         }
-        let hint = self.name_hint(&display_name(&n.text));
+        let hint = match self.outer_local(&n.text) {
+            Some(outer) => format!(
+                "; a nested fn does not capture the local variables of {outer}: pass {} as a parameter, or use a closure",
+                n.text
+            ),
+            None => self.name_hint(&display_name(&n.text)),
+        };
         Diagnostic {
             message: d.message + &hint,
             ..d
         }
+    }
+
+    /// The enclosing function of this nested fn (ADR 0120) when it binds
+    /// `name` as a parameter or local.
+    fn outer_local(&self, name: &str) -> Option<String> {
+        let (mut outer, last) = self.function.rsplit_once('$')?;
+        if last.bytes().all(|b| b.is_ascii_digit()) {
+            outer = outer.rsplit_once('$')?.0;
+        }
+        let f = self.globals.functions.get(outer)?.function;
+        let binds = |e: &Expr| match &e.kind {
+            ExprKind::Block(statements, _) => statements.iter().any(|s| match s {
+                Statement::Let { name: n, .. } => n.text == name,
+                Statement::Bind(pattern, ..) => pattern.bindings().iter().any(|n| n.text == name),
+                _ => false,
+            }),
+            ExprKind::For(pattern, ..) => pattern.bindings().iter().any(|n| n.text == name),
+            _ => false,
+        };
+        (f.params.iter().any(|(p, _)| p.text == name) || f.body.any(&mut |e| binds(e)))
+            .then(|| display_name(outer))
     }
 
     fn name_hint(&self, target: &str) -> String {
@@ -1762,6 +1789,11 @@ impl Checker<'_> {
                 let all: Vec<&str> = all.iter().map(String::as_str).collect();
                 return format!("; {}", shiki_syntax::suggest::one_of(&all));
             }
+            // A host task such as `Clock.monotonic_nanos` named outside
+            // `await` is not a value.
+            if builtin.contains(&member) && self.globals.functions.get(target).is_none() {
+                return Self::await_hint(target).unwrap_or_default();
+            }
             // A small built-in namespace is listed in full.
             if !builtin.is_empty() && builtin.len() <= 8 && !builtin.contains(&member) {
                 let all: Vec<String> = builtin.iter().map(|m| format!("{owner}.{m}")).collect();
@@ -1791,6 +1823,20 @@ impl Checker<'_> {
                 .map(|s| (*s).to_owned()),
         );
         shiki_syntax::suggest::did_you_mean(target, names.iter().map(String::as_str))
+    }
+
+    /// The fix for a host task used without `await`.
+    fn await_hint(target: &str) -> Option<String> {
+        let (owner, _) = target.split_once('.')?;
+        matches!(
+            owner,
+            "Clock" | "Task" | "Channel" | "Atomic" | "Mutex" | "Semaphore"
+        )
+        .then(|| {
+            format!(
+                "; {target} is an async host operation: call it as `await {target}(...)` inside an async fn that declares the Async effect"
+            )
+        })
     }
 
     /// `std.stats.mean(...)` without an import fails on the root `std`.
@@ -2372,6 +2418,20 @@ impl Checker<'_> {
                     annotation,
                     value,
                 } => {
+                    // `let None = 5` would hide the constructor from every
+                    // later use (ADR 0124).
+                    if matches!(name.text.as_str(), "Some" | "None" | "Ok" | "Err")
+                        || self.globals.variants.contains_key(&name.text)
+                    {
+                        return Err(Diagnostic::new(
+                            "SHK-N002",
+                            name.span,
+                            format!(
+                                "'{}' is an enum variant; a let binding cannot reuse its name. To match a value against it, use `if let {0} = value` or match",
+                                name.text
+                            ),
+                        ));
+                    }
                     if let Some(t) = annotation {
                         let expected = self.globals.ty(t, self.scope)?;
                         let actual = self.expect(value, &expected)?;
@@ -3298,10 +3358,14 @@ impl Checker<'_> {
             && (local.is_some()
                 || (!self.globals.functions.contains_key(&name.text) && !enum_builtin))
         {
+            let hint = Self::await_hint(&name.text).filter(|_| local.is_none());
             return Err(Diagnostic::new(
                 "SHK-T002",
                 name.span,
-                "type arguments require a declared generic function",
+                format!(
+                    "type arguments require a declared generic function{}",
+                    hint.unwrap_or_default()
+                ),
             ));
         }
         if let Some((ty, _)) = local {
@@ -3619,6 +3683,30 @@ impl Checker<'_> {
                 .globals
                 .constructor(name, &mut self.inf, args.len())
                 .map_err(|d| self.suggest_name(d, name))?;
+            // A record variant (ADR 0120) is built with its field names.
+            if let [Ty::Named(record, _)] = params.as_slice()
+                && record.rfind('@').is_some_and(|i| i > 0)
+                && !matches!(
+                    args,
+                    [Expr { kind: ExprKind::Struct(n, _) | ExprKind::DefaultStruct(n, _) | ExprKind::Update(n, ..), .. }]
+                        if n.text == *record
+                )
+            {
+                let mut fields: Vec<_> = (self.globals.records.get(record).into_iter())
+                    .flatten()
+                    .map(|(field, _)| format!("{field}: ..."))
+                    .collect();
+                fields.sort();
+                let variant = display_name(&name.text);
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    name.span,
+                    format!(
+                        "{variant} has named fields; write {variant} {{ {} }}",
+                        fields.join(", ")
+                    ),
+                ));
+            }
             self.globals.check_constructor(&result, name.span)?;
             Ty::pure_fn(params, Box::new(result))
         };
@@ -3643,7 +3731,17 @@ impl Checker<'_> {
                 .ok()
                 .and_then(|i| args.get(i))
                 .cloned()
-                .ok_or_else(|| unknown(field));
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        "SHK-N001",
+                        field.span,
+                        format!(
+                            "tuple {owner} has no element {}; its elements are .0 to .{}",
+                            field.text,
+                            args.len().saturating_sub(1)
+                        ),
+                    )
+                });
         }
         let ty = self.globals.field(record, field).map_err(|d| {
             let fields = self.globals.records.get(record).into_iter().flatten();
@@ -3651,6 +3749,18 @@ impl Checker<'_> {
                 &field.text,
                 fields.map(|(name, _)| name.as_str()),
             );
+            let newtype = (self.globals.records.get(record))
+                .is_some_and(|fields| fields.len() == 1 && fields.contains_key("@inner"));
+            if d.code == "SHK-N001" && newtype {
+                return Diagnostic {
+                    message: format!(
+                        "newtype {} has no field '{}'; read the wrapped value with .value()",
+                        display_name(record),
+                        field.text
+                    ),
+                    ..d
+                };
+            }
             if d.code == "SHK-N001" {
                 let kind = if self.globals.records.contains_key(record) {
                     "struct"
@@ -4885,6 +4995,26 @@ impl Checker<'_> {
                 }
             }
             Index(base, index) => {
+                // `id[String]` without a call: type arguments are written on
+                // calls only.
+                if let (Var(f), Var(t)) = (&base.kind, &index.kind)
+                    && t.text.starts_with(|c: char| c.is_ascii_uppercase())
+                    && !self
+                        .locals
+                        .iter()
+                        .any(|(n, ..)| *n == f.text || *n == t.text)
+                    && self.globals.functions.contains_key(&f.text)
+                {
+                    let name = display_name(&f.text);
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        index.span,
+                        format!(
+                            "type arguments are written only on calls, as {name}[{}](...); to use {name} as a value, annotate the binding with its function type (`let g: fn(...) -> ... = {name}`)",
+                            t.text
+                        ),
+                    ));
+                }
                 let ty = self.expr(base)?;
                 let custom =
                     self.trait_index(base, index, &ty, Some((traits::site(expr), span)))?;
@@ -4942,6 +5072,19 @@ impl Checker<'_> {
                 }
             }
             Update(n, fields, base) => {
+                // `Rect { w: 5, ..r }` names the hidden record of a record
+                // variant (ADR 0120), which has no update.
+                if let Some(at) = n.text.rfind('@').filter(|&i| i > 0) {
+                    let owner = display_name(&n.text[..at]);
+                    let variant = format!("{owner}.{}", &n.text[at + 1..]);
+                    return Err(Diagnostic::new(
+                        "SHK-T001",
+                        base.span,
+                        format!(
+                            "a record variant has no `..base` update: the base is a {owner}, whose variant is known only to a match; take the fields with a pattern (`{variant} {{ .. }} => ...`) and build a new {variant} {{ .. }}"
+                        ),
+                    ));
+                }
                 self.record_literal(&n.text, n.span)?;
                 let record = self
                     .globals
@@ -5283,11 +5426,16 @@ impl Checker<'_> {
                     self.loop_target(Some(label))?;
                 }
                 if self.contract || self.loops.is_empty() {
-                    return Err(Diagnostic::new(
-                        "SHK-T005",
-                        span,
-                        "break and continue require a loop body outside contracts",
-                    ));
+                    let message = if self.contract {
+                        "break and continue cannot appear in a contract"
+                    } else if !self.closures.is_empty() {
+                        "break and continue cannot leave a closure; the loop around it is not visible inside. Return a value from the closure, or use a for loop instead of the callback"
+                    } else if self.deferred {
+                        "break and continue cannot leave a defer block"
+                    } else {
+                        "break and continue must be inside a loop body (for, while or loop)"
+                    };
+                    return Err(Diagnostic::new("SHK-T005", span, message));
                 }
                 let target = self.loop_target(label.as_ref())?;
                 if let Break(_, value) = &expr.kind {

@@ -1128,7 +1128,7 @@ fn declarations(
                 let mut methods = vec![];
                 let mut associated = vec![];
                 let mut defaults = vec![];
-                p.members(|p| {
+                p.trait_members(|p| {
                     if p.eat("type") {
                         associated.push(p.name()?);
                     } else {
@@ -1862,6 +1862,24 @@ impl<'a> Parser<'a> {
         self.expect("{")?;
         self.separators();
         Ok(())
+    }
+    /// Trait members, where a default body's `}` also ends its member, as
+    /// a method does in an impl (`trait A { fn a(self: Self) -> Int { 1 } fn b(...) }`).
+    fn trait_members<T>(
+        &mut self,
+        mut parse: impl FnMut(&mut Self) -> Fallible<T>,
+    ) -> Fallible<Vec<T>> {
+        let mut items = vec![];
+        while !self.eat("}") {
+            items.push(parse(self)?);
+            let closed = (self.tokens[..self.pos].iter().rev())
+                .find(|t| t.kind != Kind::Trivia)
+                .is_some_and(|t| t.text(self.source) == "}");
+            if !self.separators() && !self.at("}") && !closed {
+                return self.error("expected separator or '}'");
+            }
+        }
+        Ok(items)
     }
     fn members<T>(&mut self, mut parse: impl FnMut(&mut Self) -> Fallible<T>) -> Fallible<Vec<T>> {
         let mut items = vec![];
@@ -2999,7 +3017,10 @@ impl<'a> Parser<'a> {
             } else {
                 ensures.push(clause);
             }
-            if !self.separators() {
+            // `fn f(n: Int) -> Int ensures result > 0 { n }` on one line.
+            if !self.separators()
+                && !["{", "requires", "ensures", "decreases"].contains(&self.text())
+            {
                 return self.error("expected separator after contract");
             }
         }
@@ -3146,6 +3167,10 @@ impl<'a> Parser<'a> {
         // statement it guards (ADR 0099).
         let mut guards: Vec<(usize, Span, Pattern, Expr, Expr)> = vec![];
         while !self.at("}") {
+            if self.at("const") {
+                return self
+                    .error("const is declared at module level; inside a function body, use let");
+            }
             if self.diagnostics.is_some()
                 && self.declaration_start()
                 && !self.nested_function_ahead()
@@ -3220,7 +3245,15 @@ impl<'a> Parser<'a> {
                         }
                     }
                 } else if p.eat("assert") {
-                    Statement::Assert(p.expr(0, true)?)
+                    let condition = p.expr(0, true)?;
+                    // `assert x > 0, "message"` would discard the message
+                    // as a separate statement (ADR 0124).
+                    if p.at(",") {
+                        return p.error(
+                            "assert takes only a condition, not a message; explain it in a comment, or write `if !(condition) { panic(\"message\") }`",
+                        );
+                    }
+                    Statement::Assert(condition)
                 } else if (p.at("defer") && p.keyword_block()) || p.yield_statement() {
                     let keyword = p.bump();
                     let op = keyword.text(p.source);
@@ -3611,12 +3644,18 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            "-" if self.tokens[self.pos + 1..]
-                .iter()
-                .find(|t| t.kind != Kind::Trivia)
-                .unwrap()
-                .kind
-                == Kind::Int =>
+            // `-5` is one literal (so `-9223372036854775808` is Int.MIN),
+            // unless a postfix operator follows: `-5.abs()` is `-(5.abs())`
+            // as the precedence table says (ADR 0124).
+            "-" if {
+                let mut next = self.tokens[self.pos + 1..]
+                    .iter()
+                    .filter(|t| t.kind != Kind::Trivia);
+                next.next().unwrap().kind == Kind::Int
+                    && !next
+                        .next()
+                        .is_some_and(|t| matches!(t.text(self.source), "." | "[" | "?" | "("))
+            } =>
             {
                 self.bump();
                 Lit(lexer::literal(self.bump(), self.source, true)?)
@@ -3671,6 +3710,8 @@ impl<'a> Parser<'a> {
                 Construct(ty, Box::new(input), csv)
             }
             _ if self.is_literal() => Lit(lexer::literal(self.bump(), self.source, false)?),
+            // `1 +* 2` or `let y =` at the end of a block.
+            _ if self.token().kind != Kind::Ident => return self.error("expected expression"),
             _ => {
                 let mut name = self.qualified_name(true)?;
                 if !self.nested_functions.is_empty()
