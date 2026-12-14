@@ -15,7 +15,7 @@ function rounded(dtype, x) {
 
 // Dtype::shortest: the shortest decimal that rounds back to x at the
 // width, so that 0.1f32 shows as 0.1 (JavaScript's own shortest form).
-function shortest(dtype, x) {
+function dtypeShortest(dtype, x) {
   if (dtype === "F64" || !Number.isFinite(x) || x === 0) return x;
   for (let n = 0; n < 17; n++) {
     const y = Number(x.toExponential(n));
@@ -28,7 +28,7 @@ function shortest(dtype, x) {
 // them as their own width does (lower.rs narrow_shape describes where).
 function shown(v, d) {
   if (d === null || v === undefined || v === null) return v;
-  if (typeof d === "string") return typeof v === "number" ? shortest(d, v) : v;
+  if (typeof d === "string") return typeof v === "number" ? dtypeShortest(d, v) : v;
   if (d[0] === "a" && Array.isArray(v)) return v.map(x => shown(x, d[1]));
   if (!Array.isArray(v.fields)) return v;
   const field = d[0] === "v" ? () => d[1]
@@ -79,7 +79,7 @@ function displayTensor({dtype, shape, data}) {
       return x.toExponential().replace("e+", "e");
     return numberText(x) + (Number.isInteger(x) ? ".0" : "");
   };
-  return "Tensor[" + [dtype, ...shape].join(", ") + "] [" + data.map(x => debug(shortest(dtype, x))).join(", ") + "]";
+  return "Tensor[" + [dtype, ...shape].join(", ") + "] [" + data.map(x => debug(dtypeShortest(dtype, x))).join(", ") + "]";
 }
 
 function quantityMethod(v, op, [a, offset, symbol, digits], span, unit) {
