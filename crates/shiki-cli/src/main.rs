@@ -1141,8 +1141,9 @@ fn report(path: &str, source: &str, mut d: Diagnostic, json: bool) -> ExitCode {
 /// order. JSON keeps one diagnostic unless `--all` asks for every one
 /// (ADR 0036).
 fn report_check_errors(
+    project: &Project,
     program: &shiki_syntax::Program,
-    first: Diagnostic,
+    mut first: Diagnostic,
     sources: &[(String, String)],
     json: bool,
 ) -> ExitCode {
@@ -1155,9 +1156,11 @@ fn report_check_errors(
             .filter(|d| !same(d))
             .collect()
     };
+    first.message = project.user_names(&first.message);
     let (path, source) = &sources[first.span.file];
     let status = report(path, source, first, json);
-    for d in rest {
+    for mut d in rest {
+        d.message = project.user_names(&d.message);
         let (path, source) = &sources[d.span.file];
         report(path, source, d, json);
     }
@@ -1538,7 +1541,9 @@ fn execute(
     let loaded = allocations::Sample::now();
     let checked = match shiki_interpreter::check(&program) {
         Ok(checked) => checked,
-        Err(first) => return Ok(report_check_errors(&program, first, sources, json)),
+        Err(first) => {
+            return Ok(report_check_errors(project, &program, first, sources, json));
+        }
     };
     #[cfg(not(target_family = "wasm"))]
     let checked_at = allocations::Sample::now();
