@@ -29,9 +29,40 @@ pub(super) enum ScopeFrame {
     Small(Vec<(String, Value)>),
     Large(Scope),
     Shared(Arc<Scope>),
-    /// Closure arguments by position. The names stay in the closure's
-    /// definition, so a call never copies parameter names (ADR 0090).
-    Args(Arc<Closure>, Vec<Value>),
+    /// Arguments by position. The names stay in the closure's or function's
+    /// definition, so a call never copies parameter names (ADR 0090, 0155).
+    Args(Names, Vec<Value>),
+}
+
+/// The parameter names of a frame of positional arguments.
+pub(super) enum Names {
+    Closure(Arc<Closure>),
+    Function(Arc<[String]>),
+}
+
+impl Names {
+    #[inline]
+    fn get(&self, i: usize) -> Option<&str> {
+        match self {
+            Self::Closure(c) => c.params.get(i).map(|(n, _)| n.text.as_str()),
+            Self::Function(names) => names.get(i).map(String::as_str),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Closure(c) => c.params.len(),
+            Self::Function(names) => names.len(),
+        }
+    }
+
+    fn clone_names(&self) -> Self {
+        match self {
+            Self::Closure(c) => Self::Closure(Arc::clone(c)),
+            Self::Function(names) => Self::Function(Arc::clone(names)),
+        }
+    }
 }
 
 impl ScopeFrame {
@@ -69,11 +100,11 @@ impl ScopeFrame {
         }
     }
 
-    /// The position of a closure parameter. A repeated name resolves to the
-    /// last one, as inserting the arguments in order would.
+    /// The position of a parameter. A repeated name resolves to the last
+    /// one, as inserting the arguments in order would.
     #[inline]
-    fn arg(c: &Closure, key: &str) -> Option<usize> {
-        c.params.iter().rposition(|(n, _)| n.text == key)
+    fn arg(c: &Names, key: &str) -> Option<usize> {
+        (0..c.len()).rev().find(|&i| c.get(i) == Some(key))
     }
 
     #[inline]
@@ -107,10 +138,12 @@ impl ScopeFrame {
     }
 
     /// Name each argument, for the rare frame that gains another binding.
-    fn named(c: &Closure, values: Vec<Value>) -> Self {
+    fn named(c: &Names, values: Vec<Value>) -> Self {
         let mut frame = Self::with_capacity(values.len());
-        for ((n, _), v) in c.params.iter().zip(values) {
-            frame.insert(n.text.clone(), v);
+        for (i, v) in values.into_iter().enumerate() {
+            if let Some(n) = c.get(i) {
+                frame.insert(n.to_string(), v);
+            }
         }
         frame
     }
@@ -144,7 +177,7 @@ impl ScopeFrame {
                 if let Some(i) = Self::arg(c, &key) {
                     v[i] = value;
                 } else {
-                    let c = Arc::clone(c);
+                    let c = c.clone_names();
                     let values = std::mem::take(v);
                     *self = Self::named(&c, values);
                     self.insert(key, value);
@@ -229,8 +262,10 @@ impl ScopeFrame {
                 }
             }
             Self::Args(c, v) => {
-                for ((n, _), val) in c.params.iter().zip(v) {
-                    f(&n.text, val);
+                for (i, val) in v.iter().enumerate() {
+                    if let Some(n) = c.get(i) {
+                        f(n, val);
+                    }
                 }
             }
         }
@@ -905,6 +940,10 @@ impl Vm<'_> {
             }
         };
         self.postconditions(f, &mut env, &value)?;
+        env.clear();
+        if self.envs.len() < ENV_POOL {
+            self.envs.push(env);
+        }
         #[cfg(not(target_family = "wasm"))]
         if let (Some((start, (prev_count, prev_bytes))), Some(stats)) =
             (start, &self.control.profile)
@@ -930,11 +969,24 @@ impl Vm<'_> {
 
     fn parameters(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Env> {
         self.depth += 1;
-        let mut params = ScopeFrame::with_capacity(f.params.len());
-        for ((n, _), v) in f.params.iter().zip(args) {
-            params.insert(n.text.clone(), v);
-        }
-        let mut env = Vec::with_capacity(4);
+        // Keep the arguments by position when the checker named them, and
+        // reuse an environment vector (#225).
+        let params = match self.globals.parameter_names.get(&f.name.span) {
+            Some(names)
+                if names.len() == args.len()
+                    && names.iter().zip(&f.params).all(|(a, (n, _))| *a == n.text) =>
+            {
+                ScopeFrame::Args(Names::Function(Arc::clone(names)), args)
+            }
+            _ => {
+                let mut params = ScopeFrame::with_capacity(f.params.len());
+                for ((n, _), v) in f.params.iter().zip(args) {
+                    params.insert(n.text.clone(), v);
+                }
+                params
+            }
+        };
+        let mut env = self.envs.pop().unwrap_or_default();
         env.push(params);
         self.contract(&f.requires, &mut env, "precondition")?;
         // A structural measure is proven, never run (ADR 0089).
@@ -1082,7 +1134,7 @@ impl<'a> Operations for Vm<'a> {
                 if !captures.is_empty() {
                     env.push(ScopeFrame::shared(Arc::clone(captures)));
                 }
-                env.push(ScopeFrame::Args(Arc::clone(c), args));
+                env.push(ScopeFrame::Args(Names::Closure(Arc::clone(c)), args));
                 let result = self.expr(&c.body, &mut env);
                 env.clear();
                 if self.envs.len() < ENV_POOL {
@@ -1659,6 +1711,14 @@ impl Vm<'_> {
                 return crate::standard::convert(self, schema, &n.text, &args[0], span);
             }
             return schema.run_args(self, &n.text, &args, span);
+        }
+        // A program function with a plain name: every arm below would call
+        // it too, after comparing the name with each builtin (#225).
+        if !n.text.contains('.')
+            && !n.text.starts_with('@')
+            && let Some(sig) = self.globals.functions.get(&n.text)
+        {
+            return Ok(self.invoke(sig.function, args)?);
         }
         if self.fuel.is_some()
             && let Some(member) = n.text.strip_prefix("Random.")

@@ -15,6 +15,50 @@ pub(crate) use traits::{
     hook, trait_arity,
 };
 
+/// A hasher for the source spans and declared names the evaluator looks up
+/// on every read of a local or literal and every call (#225). Both come from
+/// the program being run, not from untrusted input, so the keyed SipHash of
+/// `std` buys nothing.
+#[derive(Default, Clone, Copy)]
+pub struct SpanHasher(u64);
+
+impl std::hash::Hasher for SpanHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.write_u64(u64::from_le_bytes(*chunk));
+        }
+        let mut tail = [0u8; 8];
+        tail[..rest.len()].copy_from_slice(rest);
+        self.write_u64(u64::from_le_bytes(tail) ^ (rest.len() as u64) << 56);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(u64::from(n));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        // The table picks buckets with the low bits: fold the high ones in.
+        self.0 ^ (self.0 >> 29)
+    }
+}
+
+pub type SpanState = std::hash::BuildHasherDefault<SpanHasher>;
+pub type SpanMap<V> = HashMap<Span, V, SpanState>;
+pub type SpanSet = HashSet<Span, SpanState>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
     Nat(usize),
@@ -740,24 +784,27 @@ pub struct Globals<'a> {
     dyn_traits: HashMap<String, Option<String>>,
     implemented: HashMap<String, HashMap<String, &'a Impl>>,
     pub operations: HashMap<String, (Span, Ty)>,
-    pub functions: HashMap<String, Signature<'a>>,
+    pub functions: HashMap<String, Signature<'a>, SpanState>,
     pub cli_commands: HashMap<Span, crate::cli::Command>,
     pub codecs: HashMap<Span, crate::codec::Shape>,
     // Keep the typed identity even when a traversal yields no elements.
-    pub identities: HashMap<Span, Literal>,
+    pub identities: SpanMap<Literal>,
     /// Unsuffixed integer literals typed at a fixed width by their context.
-    pub literals: HashMap<Span, Width>,
+    pub literals: SpanMap<Width>,
     /// Runtime clauses that call a ghost fn (ADR 0074) and structural
     /// measures of runtime functions (ADR 0089).
-    pub(crate) ghost_clauses: HashSet<Span>,
+    pub(crate) ghost_clauses: SpanSet,
     /// Lemma calls in runtime bodies (ADR 0089).
-    pub(crate) lemma_calls: HashSet<Span>,
+    pub(crate) lemma_calls: SpanSet,
     /// Reads of a local that are its last use and move the value out of
     /// the binding (ADR 0105).
-    pub(crate) moves: HashSet<Span>,
+    pub(crate) moves: SpanSet,
+    /// Parameter names of each runtime function by the span of its name, so
+    /// a call keeps its arguments by position (#225).
+    pub(crate) parameter_names: SpanMap<std::sync::Arc<[String]>>,
     /// Targets of compound assignments whose right-hand side already holds
     /// the new value (#215); see [`Globals::assignment_op`].
-    pub(crate) plain_assignments: HashSet<Span>,
+    pub(crate) plain_assignments: SpanSet,
     /// See `Checked::redundant_arms`.
     pub(crate) redundant_arms: Vec<Span>,
     /// Ends (file, offset) of integer literals written with `i64`.

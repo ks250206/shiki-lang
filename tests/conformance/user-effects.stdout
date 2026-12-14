@@ -1,0 +1,15 @@
+Ok(750)
+Err("sold out: tea")
+Ok(550)
+Ok(750)
+log: start 3
+log: step 0
+log: step 1
+log: step 2
+3
+outer log: inner
+outer log: price tea
+outer log: price cake
+Ok(7)
+Err("no x")
+Ok(750)

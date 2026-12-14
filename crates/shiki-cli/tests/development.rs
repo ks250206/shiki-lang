@@ -203,9 +203,10 @@ fn benchmark_and_fuzz_bound_work_and_report_reproducible_inputs() {
     }
     cli(d, &["bench", "--suite", "arrays", "a.shiki"], 2);
     cli(d, &["bench", "a.shiki", "--suite", "arrays"], 2);
-    // --explain describes native code generation, so only a native build takes it.
+    // --explain describes native and WASM code generation, so only a native
+    // or WASM build takes it (backends.rs covers the WASM build itself).
     cli(d, &["build", "a.shiki", "--explain"], 2);
-    cli(d, &["build", "a.shiki", "--target", "wasm", "--explain"], 2);
+    cli(d, &["build", "a.shiki", "--target", "js", "--explain"], 2);
     cli(d, &["run", "a.shiki", "--target", "native", "--explain"], 2);
     fs::write(d.join("a.shiki"), "fn main(){assert false}").unwrap();
     cli(d, &["bench", "a.shiki"], 1);
