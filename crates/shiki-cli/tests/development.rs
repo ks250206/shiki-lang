@@ -24,7 +24,8 @@ const PROGRAM: &str = "/// Increase by one.\nfn add(x: Int) -> Int\n  requires x
 fn lint_keeps_reasons_and_only_fixes_formatting() {
     let dir = tempdir().unwrap();
     let d = dir.path();
-    fs::write(d.join("a.shiki"), "fn f(x:Int,y:Int)->Int{x}").unwrap();
+    // pub: a private function that nothing calls is SHK-W006 (ADR 0132).
+    fs::write(d.join("a.shiki"), "pub fn f(x:Int,y:Int)->Int{x}").unwrap();
     let args = ["lint", "a.shiki", "--format=json"];
     let warnings = value(cli(d, &args, 1));
     assert_eq!(warnings["diagnostics"][0]["message"], "unused parameter y");
@@ -390,4 +391,78 @@ fn every_emitted_code_is_explainable() {
         })
         .collect();
     assert!(missing.is_empty(), "codes without advice: {missing:?}");
+}
+
+#[test]
+fn lint_reports_pattern_bindings_dead_functions_unreachable_code_and_bad_suppressions() {
+    // ADR 0132.
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    let src = "struct P { x: Int, y: Int }
+enum Shape { Circle(Int), Empty }
+fn helper() -> Int { 1 }
+fn _kept() -> Int { 2 }
+fn size(s: Shape) -> Int {
+  match s {
+    Shape.Circle(r) => 1,
+    Shape.Empty => 0,
+  }
+}
+fn first(xs: Array[Int]) -> Int {
+  let [a, ..] = xs else { return 0 }
+  return 1
+  let dead = 2
+  dead
+}
+fn main() effects { Console } {
+  let (q, w) = (1, 2)
+  let P { x, y } = P { x: 1, y: 2 }
+  println(w + y)
+  println(size(Shape.Empty) + first([1]))
+}
+// shiki-allow SHK-W004
+// shiki-allow SHK-W999 because
+";
+    fs::write(d.join("a.shiki"), src).unwrap();
+    let report = value(cli(d, &["lint", "a.shiki", "--format", "json"], 1));
+    let found: Vec<(i64, String, String)> = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["code"] != "SHK-W002")
+        .map(|w| {
+            (
+                w["line"].as_i64().unwrap(),
+                w["code"].as_str().unwrap().to_owned(),
+                w["message"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let expected = [
+        (3, "SHK-W006", "function helper is never used"),
+        (7, "SHK-W003", "unused variable r"),
+        (12, "SHK-W003", "unused variable a"),
+        (14, "SHK-W007", "unreachable code"),
+        (18, "SHK-W003", "unused variable q"),
+        (19, "SHK-W003", "unused variable x"),
+        (
+            23,
+            "SHK-W008",
+            "shiki-allow SHK-W004 needs a reason after the code",
+        ),
+        (
+            24,
+            "SHK-W008",
+            "shiki-allow names unknown lint code SHK-W999",
+        ),
+    ];
+    let expected: Vec<(i64, String, String)> = expected
+        .iter()
+        .map(|(l, c, m)| (*l, (*c).to_owned(), (*m).to_owned()))
+        .collect();
+    assert_eq!(found, expected);
+    // Every warning has an end position and byte span like check's JSON.
+    let first = &report["diagnostics"][0];
+    assert_eq!(first["endColumn"], 10);
+    assert_eq!(first["span"]["startByte"], src.find("helper").unwrap());
 }
