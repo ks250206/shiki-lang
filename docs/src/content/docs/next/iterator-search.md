@@ -108,5 +108,58 @@ false
 | `min_by_key(f)`、`max_by_key(f)` | [キーが最小または最大の最初の要素](../generic-data/)を包む `Option` | `None` |
 | `reduce(f)` | 先頭の値から左順に畳み込んだ結果を包む `Option` | `None` |
 | `try_fold(init, f)` | 最後の累積値を包む `Ok` または最初の `Err` | `Ok(init)` |
+| `min_by(cmp)`、`max_by(cmp)` | 比較関数 `cmp(a, b)` が負・0・正を返す順序で最小または最大の最初の要素を包む `Option` | `None` |
+| `unzip()` | 組の列を2つの配列に分けた `(Array[T], Array[U])` | `([], [])` |
+| `collect_string()` | `Char` または `String` の要素をつないだ `String` | `""` |
+| `for_each(f)` | 各要素で `f` を呼び、`Unit` を返す | 何もしない |
 
 `take` と `skip` の個数には 0 以上の整数を使います。負の数は `SHK-R007` になります。配列への変換や初期値を取る `fold` は [配列とイテレータ](../arrays/) を参照してください。
+
+## 累積し、繰り返し、ほどく
+
+```shiki
+fn report(x: Int) -> Int effects { Console } {
+  println("read " + x.to_string())
+  x
+}
+
+fn main() effects { Console } {
+  let readings = [3, 5, 2].iter()
+  println(readings.scan(0, fn(total: Int, x: Int) { total + x }).collect())
+  println(readings.cycle().take(7).collect())
+  println([[1, 2], [], [3]].iter().flatten().collect())
+  println([(1, 'a'), (2, 'b')].iter().unzip())
+  println(['o', 'k'].iter().collect_string())
+  let longest = ["ab", "abc", "xyz"].iter().max_by(fn(a: String, b: String) { a.len().cmp(b.len()) })
+  println(longest)
+  readings.for_each(fn(x: Int) effects { Console } { println(x * 10) })
+  println(readings.fold(0, fn(sum: Int, x: Int) effects { Console } { sum + report(x) }))
+}
+```
+
+```text title="実行結果"
+[3, 8, 10]
+[3, 5, 2, 3, 5, 2, 3]
+[1, 2, 3]
+([1, 2], ['a', 'b'])
+ok
+Some("abc")
+30
+50
+20
+read 3
+read 5
+read 2
+10
+```
+
+- `scan(init, f)` は `fold` の途中経過を順に流す遅延イテレータです。最初の要素は `f(init, x0)` で、`init` 自体は含みません。
+- `cycle()` は入力を最初から何度もたどります。終わらないので `take`、`take_while`、`find` などで止めます。`collect`、`count`、`rev` などを直接呼ぶと終わりません。入力が空なら結果も空です。
+- `flatten()` は `Iterator[Array[T]]` と `Iterator[Iterator[T]]` を1段つなげます。
+- 集合や辞書へ集めるには `to_sorted_set()` と、組の列からの `to_sorted_map()` を使います。`collect()` は常に配列を返し、代入先の型で集め先が変わることはありません。文字列には `collect_string()` を使います。
+
+### エフェクトを持つコールバック
+
+`for_each`、`fold`、`try_fold`、`reduce`、`any`、`all`、`find`、`position`、`find_map`、`min_by`、`max_by`、`min_by_key`、`max_by_key`、`partition`、`group_by_key`、`top_k_by_key`、`bottom_k_by_key` は呼び出しの中でコールバックを使い終えるので、`Console` などのエフェクトを持つ関数を渡せます。呼び出し元にはそのエフェクトが必要です（[多相エフェクト](../../guide/effects/)と同じ規則です）。配列の `sort_by`・`sort_by_key`・`binary_search_by_key`、`Option` と `Result` の `map`・`and_then` など、`Map` の `update`・`upsert`・`filter`・`map_values`、`Array.from_fn` も同じです。
+
+`map`、`filter`、`scan`、`flat_map` などの遅延アダプタは、作った時点ではなく後で `collect` や `for` が走査したときにコールバックを呼びます。イテレータは値として別の関数へ渡せるので、エフェクトを持つコールバックは受け付けず `SHK-E001` になります。途中で出力したいときは、`for_each` や `fold` に処理をまとめるか、`for` 文の本体で呼び出します。

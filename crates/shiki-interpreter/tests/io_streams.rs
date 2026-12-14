@@ -327,7 +327,7 @@ fn stream_effects_follow_the_handle_type() {
         check_error(
             "async fn f(s: UdpSocket) -> Result[Unit, String] effects { Async } {\n  await Udp.send_to(s, \"127.0.0.1:1\", \"x\")\n}\nfn main() { () }"
         ),
-        "SHK-E001: call requires the Network effect outside contracts and pure closures"
+        "SHK-E001: call requires the Network effect; add effects { Network } to the signature of fn f"
     );
 }
 

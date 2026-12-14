@@ -26,6 +26,47 @@ None
 
 `xs.len()` は要素数を返します。`xs[i]` の範囲外アクセスは実行時エラー `SHK-R007` になります。添字が有効か分からないときは `xs.get(i)` で `Option[T]` を受け取れます。
 
+## 位置を指定して更新する
+
+配列は値なので、更新するメソッドは新しい配列を返します。`xs = xs.insert(i, x)` のように同じ変数へ代入し直すと、ほかから参照されていない配列はコピーせずにその場で更新されます（`push` と同じです）。
+
+```shiki
+fn main() effects { Console } {
+  let mut xs = [10, 20, 30]
+  xs = xs.insert(1, 15)
+  xs = xs.remove_at(0)
+  xs = xs.swap(0, 2)
+  println(xs)
+  match xs.pop() {
+    Some((last, rest)) => println((last, rest)),
+    None => println("empty"),
+  }
+  println(xs.split_at(1))
+  println((xs.rotate_left(1), xs.rotate_right(1)))
+  println((xs.fill(0), xs.is_sorted(), xs.sorted().is_sorted()))
+  println([[1, 2], [], [3]].flatten())
+  println(Array.filled(3, '-'))
+  println(Array.from_fn(4, fn(i: Int) { i * i }))
+}
+```
+
+```text title="実行結果"
+[30, 20, 15]
+(15, [30, 20])
+([30], [20, 15])
+([20, 15, 30], [15, 30, 20])
+([0, 0, 0], false, true)
+[1, 2, 3]
+['-', '-', '-']
+[0, 1, 4, 9]
+```
+
+- `insert(i, x)` は位置 `i` に `x` を入れます。`i` は 0 から長さまでです。`remove_at(i)` は位置 `i` の要素を除き、`swap(i, j)` は2つの要素を入れ替えます。添字が範囲外なら `xs[i]` と同じく `SHK-R007` です。`remove_at` という名前は、キーで削除する `Map.remove` と区別するためです。取り除いた値が必要なら先に `xs[i]` で読みます。
+- `pop()` は末尾の要素と残りの配列を `Option[(T, Array[T])]` で返し、空なら `None` です。`Deque.pop_back` と同じ形です。
+- `split_at(i)` は先頭の `i` 個と残りに分けます。`i` が長さを超えると `SHK-R007` です。`rotate_left(n)` と `rotate_right(n)` は要素を回転させます。回転数は長さで割った余りを使い、負の数は逆向きです。
+- `fill(x)` は同じ長さですべてが `x` の配列を返します。`is_sorted()` は `sorted()` と同じ順序で昇順に並んでいるかを調べます。`flatten()` は `Array[Array[T]]` を1段つなげます。
+- `Array.filled(n, x)` は `x` を `n` 個並べ、`Array.from_fn(n, f)` は `f(0)` から `f(n - 1)` までを並べます。`n` は 0 から 1,048,576 までで、範囲外は `SHK-R007` です。
+
 ## 探す、重複を取り除く、区切る
 
 `contains` は値が含まれているかを調べます。`index_of` は最初の位置を `Some` で返し、見つからないと `None` を返します。`dedup` は連続した重複をまとめ、`unique` は離れて現れる重複も除いて最初の値を残します。
@@ -209,16 +250,22 @@ fn main() effects { Console } {
 | 要素数 | `len()`、`is_empty()` | `count()`（最後まで走査） |
 | 位置で取り出す | `xs[i]`、`get(i)` | `nth(i)` |
 | 先頭と末尾 | `first()`、`last()` | `first()`、`last()` |
+| 末尾を取り除く | `pop()` で `Option[(T, Array[T])]` | ― |
+| 位置を指定して更新する | `insert(i, x)`、`remove_at(i)`、`swap(i, j)`、`fill(x)` | ― |
 | 先頭から `n` 個、`n` 個を飛ばす | `take(n)`、`skip(n)`（新しい配列） | `take(n)`、`skip(n)`（遅延） |
-| 範囲を切り出す | `slice(a, b)` | `skip(a).take(b - a)` |
+| 範囲を切り出す | `slice(a, b)`、`split_at(i)` | `skip(a).take(b - a)` |
 | 条件で区切る | ― | `take_while(p)`、`skip_while(p)` |
 | 変換と絞り込み | ― | `map`、`filter`、`filter_map`、`flat_map` |
+| 入れ子をほどく | `flatten()` | `flatten()` |
+| 途中経過を流す | ― | `scan(init, f)` |
+| 繰り返す | `Array.filled(n, x)` | `cycle()`（`take` などで止める） |
 | 番号を付ける | ― | `enumerate()` |
 | 2つを組にする | `zip(ys)` で `Array[(T, U)]` | `zip(it)` で `Iterator[(T, U)]` |
-| 逆順 | `reverse()` | `rev()` |
+| 組を2つに分ける | ― | `unzip()` で `(Array[T], Array[U])` |
+| 逆順・回転 | `reverse()`、`rotate_left(n)`、`rotate_right(n)` | `rev()` |
 | つなげる | `push(x)`、`concat(ys)`、`extend(ys)` | `chain(it)` |
 | 間引く | ― | `step_by(n)` |
-| 並べ替え | `sorted()`、`sort_by(f)`、`sort_by_key(f)` | ―（`collect()` してから） |
+| 並べ替え | `sorted()`、`sort_by(f)`、`sort_by_key(f)`、`is_sorted()` | ―（`collect()` してから） |
 | 整列済みの配列を探す | `binary_search(x)`、`binary_search_by_key(k, f)` | ―（`collect()` して並べ替えてから） |
 | 上位・下位 `k` 件 | `top_k(k)`、`bottom_k(k)`、`top_k_by_key(k, f)`、`bottom_k_by_key(k, f)` | 同じ名前（1回の走査で `k` 件だけ保持し、配列を返す） |
 | 条件で2つに分ける | `partition(p)` | `partition(p)`（走査して配列の組を返す） |
@@ -226,17 +273,18 @@ fn main() effects { Console } {
 | 重複を除く | `dedup()`、`unique()` | ―（`collect()` してから） |
 | 部分配列に区切る | `windows(n)`、`chunks(n)` | ―（`collect()` してから） |
 | 探す | `contains(x)`、`index_of(x)` | `any`、`all`、`find`、`position`、`find_map` |
-| 集約する | ―（`iter()` してから） | `sum`、`product`、`min`、`max`、`min_by_key`、`max_by_key`、`fold`、`reduce`、`try_fold` |
-| 相手の型へ変える | `iter()` | `collect()`、`to_sorted_set()` など |
+| 集約する | ―（`iter()` してから） | `sum`、`product`、`min`、`max`、`min_by`、`max_by`、`min_by_key`、`max_by_key`、`fold`、`reduce`、`try_fold` |
+| 要素ごとに処理する | `for x in xs` | `for_each(f)`、`for x in it` |
+| 相手の型へ変える | `iter()` | `collect()`、`to_sorted_set()`、`to_sorted_map()`、`collect_string()` |
 
 一方にしかないメソッドを呼ぶと、型検査が `SHK-T001` で `.iter()` や `.collect()`、または対応する既存のメソッドを提案します。
 
 ```text title="診断"
-method 'len' is not defined for Iterator[Int]; an Iterator has no stored length; use .count() to traverse it, or .collect() to materialize an Array
-method 'sort_by_key' is not defined for Iterator[Row]; sort_by_key needs every element at once; call .collect() first to materialize a finite Array explicitly
-method 'binary_search' is not defined for Iterator[Int]; binary_search needs random access to a sorted Array; call .collect() first, then sort it
-method 'map' is not defined for Array[Int]; map is a lazy Iterator method; call .iter() first, then .collect() for an Array
-method 'rev' is not defined for Array[Int]; use .reverse() for a reversed Array, or .iter().rev() to stay lazy
+no method 'len' on Iterator[Int]; an Iterator has no stored length; use .count() to traverse it, or .collect() to materialize an Array
+no method 'sort_by_key' on Iterator[Row]; sort_by_key needs every element at once; call .collect() first to materialize a finite Array explicitly
+no method 'binary_search' on Iterator[Int]; binary_search needs random access to a sorted Array; call .collect() first, then sort it
+no method 'map' on Array[Int]; map is a lazy Iterator method; call .iter() first, then .collect() for an Array
+no method 'rev' on Array[Int]; use .reverse() for a reversed Array, or .iter().rev() to stay lazy
 indexing is not defined for Iterator[Int]; use .nth(i), or .collect() to materialize an Array
 ```
 
@@ -286,7 +334,7 @@ Ok(3)
 [(0, [1, 1, 2]), (1, [4, 5, 5, 6]), (2, [9])]
 ```
 
-- 順序を持つキーは数値、`Bool`、`Char`、`String`、それらのタプル、`order.Reverse` で包んだキーです。`sorted`、`sort_by_key`、`min_by_key`、`max_by_key` と下の補助はすべてこの順序を使います。浮動小数点数は `-0.0` が `0.0` の前、NaN がすべての数の後ろです。`<` などの比較演算子は今までどおり数値・文字・文字列だけに使えます。
+- 順序を持つキーは数値、`Bool`、`Char`、`String`、それらのタプル・配列・`Option`、`order.Reverse` で包んだキーです。配列は先頭の要素から順に比べ、短い方が前、`None` は `Some` の前です。`sorted`、`is_sorted`、`sort_by_key`、`min_by_key`、`max_by_key` と下の補助はすべてこの順序を使います。浮動小数点数は `-0.0` が `0.0` の前、NaN がすべての数の後ろです。`<` などの比較演算子は数値・文字・文字列と、それらのタプル（左から順に比較）、同じ単位の物理量に使えます。配列どうしの `<` は要素ごとの比較で、`Array[Bool]` を返します。
 - `binary_search(x)` は昇順に並んだ配列から `x` を探し、見つかれば `Ok(添字)`、なければ挿入すれば順序が保たれる位置を `Err(添字)` で返します。同じ値が複数あるときは最も左の添字です。`binary_search_by_key(k, f)` は `f` で取り出したキーで探し、`f` は調べる位置でだけ（最大で約 log2(長さ) 回）呼ばれます。配列が同じ順序で並んでいないときの結果は意味を持ちませんが、どの実行先でも同じ値になります。
 - `top_k(k)` は大きい順、`bottom_k(k)` は小さい順に最大 `k` 件を返します。等しい要素は元の順序を保つので、`xs.bottom_k(k) == xs.sorted().take(k)` です。全体を並べ替えず、`k` 件の二分ヒープで O(n log k) 時間、O(k) の記憶域で処理します。`k` が長さ以上なら全件、`k = 0` なら入力もキー関数も使わずに空の配列、負の `k` は `take` と同じく `SHK-R007` です。`_by_key` 版はキー関数を各要素に1回ずつ呼びます。
 - `partition(p)` は `p` が真になる要素と偽になる要素を、それぞれ元の順序のまま `(配列, 配列)` で返します。`group_by_key(f)` は隣り合う要素のうちキーが `==` で等しいものを `(キー, 配列)` にまとめます。離れた位置にある同じキーは別の組になるので、全体でまとめたいときは先に `sort_by_key(f)` で並べます。NaN のキーは自分自身とも等しくないため、それぞれ別の組になります。

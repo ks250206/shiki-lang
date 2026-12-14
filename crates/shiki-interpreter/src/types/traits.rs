@@ -396,15 +396,25 @@ impl Globals<'_> {
     /// A Map key or Set element (ADR 0104): a built-in hashable type or a
     /// type that implements `Hash`, which requires a derived `Eq`.
     pub fn check_key(&self, key: &Ty, available: &[(Name, Name)], span: Span) -> Fallible<()> {
+        // A tuple of keys is a key (ADR 0115).
+        if let Ty::Named(n, args) = key
+            && n == TUPLE
+            && !args.is_empty()
+        {
+            return args
+                .iter()
+                .try_for_each(|arg| self.check_key(arg, available, span));
+        }
         let nominal = matches!(key, Ty::Named(n, _) if n != TUPLE);
+        let hashed = |d| hashed_key(key, d);
         if !nominal && !matches!(key, Ty::Param(_)) {
-            return key.check_key(span);
+            return key.check_key(span).map_err(hashed);
         }
         if self.standard("Hash") && self.implements(key, "Hash", available) {
             return Ok(());
         }
         if !nominal {
-            return key.check_key(span);
+            return key.check_key(span).map_err(hashed);
         }
         Err(Diagnostic::new(
             "SHK-T008",
@@ -980,7 +990,24 @@ impl Globals<'_> {
         match key {
             Ty::Named(n, _) if n != TUPLE => Ok(()),
             Ty::Param(_) => Ok(()),
-            _ => key.check_key(span),
+            _ => key.check_key(span).map_err(|d| hashed_key(key, d)),
         }
+    }
+}
+
+/// The key rule of a Map or Set: a built-in key, or a struct or enum that
+/// implements Hash, or a tuple of keys (ADR 0115).
+fn hashed_key(key: &Ty, d: Diagnostic) -> Diagnostic {
+    let tuple = matches!(key, Ty::Named(n, _) if n == TUPLE);
+    Diagnostic {
+        message: format!(
+            "expected an integer, Bool, Char, String, a struct or enum with @derive(Eq, Hash), or a tuple of these as collection key, found {key}{}",
+            if tuple {
+                "; every item of a tuple key must itself be a key"
+            } else {
+                ""
+            }
+        ),
+        ..d
     }
 }

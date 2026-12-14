@@ -187,8 +187,8 @@ impl System {
             for i in 0..n {
                 let di = response.dz[i];
                 rhs[i] += row.weight * di.dot(residual);
-                for j in 0..=i {
-                    h[i][j] += row.weight * di.dot(response.dz[j]);
+                for (hij, dj) in h[i].iter_mut().zip(&response.dz[..=i]) {
+                    *hij += row.weight * di.dot(*dj);
                 }
             }
         }

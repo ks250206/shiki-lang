@@ -72,8 +72,57 @@ true
 | 存在の検査 | `contains_key(key)` | `contains(item)` |
 | 件数 | `len()` | `len()` |
 | イテレータ | `keys()`、`values()`、`entries()`、`iter()` | `iter()` |
+| 既定値付きの取得 | `get_or(key, default)` | ― |
+| 値を変える | `update(key, f)`、`upsert(key, default, f)`、`map_values(f)` | ― |
+| 絞り込む | `filter(f)`（`f(key, value)`） | ― |
+| 2つを合わせる | `merge(other)`（同じキーは `other` の値） | `union`、`intersection`、`difference`、`symmetric_difference` |
+| 包含関係 | ― | `is_subset(other)`、`is_superset(other)`、`is_disjoint(other)` |
+| 配列にする | `keys().collect()` など | `to_array()`（昇順） |
 
-キーと集合の要素には [固定幅整数](../../guide/values/)（`Int` を含む）、`Bool`、`Char`、`String` が使えます。`Map` の値には配列や構造体も指定できます。
+キーと集合の要素には [固定幅整数](../../guide/values/)（`Int` を含む）、`Bool`、`Char`、`String` と、それらのタプルが使えます。`Map[(Int, Int), Char]` のように座標をキーにでき、タプルは左の要素から順に比べた順序で並びます。`Map` の値には配列や構造体も指定できます。
+
+```shiki
+fn main() effects { Console } {
+  let stock = Map.new().insert("pen", 3).insert("ink", 0)
+  println(stock.get_or("cap", 0))
+  println(stock.update("pen", fn(n: Int) { n - 1 }))
+  println(stock.upsert("cap", 1, fn(n: Int) { n + 1 }))
+  println(stock.merge(Map.new().insert("ink", 5)))
+  println(stock.filter(fn(_name: String, n: Int) { n > 0 }))
+  println(stock.map_values(fn(n: Int) { n * 100 }))
+
+  let a = Set.new().insert(1).insert(2).insert(3)
+  let b = Set.new().insert(3).insert(4)
+  println((a.union(b), a.intersection(b)))
+  println((a.difference(b), a.symmetric_difference(b)))
+  println((a.is_subset(b), a.is_superset(Set.new().insert(2)), a.is_disjoint(b)))
+  println(a.to_array())
+
+  let mut visited: Set[(Int, Int)] = Set.new()
+  visited = visited.insert((0, 1)).insert((0, 0)).insert((0, 1))
+  let cells: Map[(Int, Int), Char] = Map.new().insert((2, 1), '#')
+  println((visited, cells.get((2, 1))))
+}
+```
+
+```text title="実行結果"
+0
+Map{"ink": 0, "pen": 2}
+Map{"cap": 1, "ink": 0, "pen": 3}
+Map{"ink": 5, "pen": 3}
+Map{"pen": 3}
+Map{"ink": 0, "pen": 300}
+(Set{1, 2, 3, 4}, Set{3})
+(Set{1, 2}, Set{1, 2, 4})
+(false, true, false)
+[1, 2, 3]
+(Set{(0, 0), (0, 1)}, Some('#'))
+```
+
+- `get_or(key, default)` はキーがなければ `default` を返します。`update(key, f)` はキーがあるときだけ値を `f(値)` に置き換え、なければ元の辞書をそのまま返します。`upsert(key, default, f)` はキーがなければ `default` を入れ、あれば `f(値)` に置き換えます。
+- `merge(other)` は両方のキーを持ち、同じキーでは `other` の値を残します。`filter(f)` と `map_values(f)` はキーの昇順にコールバックを呼びます。
+- 集合の演算は `EnumSet` と同じ名前です。`is_subset(b)` はすべての要素が `b` にあるか、`is_disjoint(b)` は共通の要素がないかを調べます。
+- イテレータから集合や辞書を作るには `to_sorted_set()` と `to_sorted_map()` を使います。`collect()` は常に配列を返します。
 
 ## 繰り返す範囲を選ぶ
 
@@ -324,7 +373,7 @@ X
 | 辞書と集合の `insert` と `remove` | 更新前の値を共有すると O(n)。辞書は値の深さの検査にも O(n) |
 | イテレータから n 件を変換 | O(n log n) |
 
-ヒープと両端キューは平衡二分木の変更した経路だけを複製し、残りを以前の値と共有します。どちらもタスク内で使い、別タスクに渡す場合は送信可能な要素を `iter().collect()` で配列にしてください。JavaScript では辞書と集合に組み込みの `Map` と `Set` を使い、更新時は複製に O(n)、キー順の反復・範囲検索・最小・最大の取得時はソートに O(n log n) かかります。
+ヒープと両端キューは平衡二分木の変更した経路だけを複製し、残りを以前の値と共有します。どちらもタスク内で使い、別タスクに渡す場合は送信可能な要素を `iter().collect()` で配列にしてください。JavaScript では辞書と集合に組み込みの `Map` と `Set` を使います。`let mut` の変数を `m = m.insert(k, v)` のように更新すると、ほかに参照がなければ複製せずに上書きします（別名やスナップショットがあると初回だけ O(n) で複製します）。キー順の反復・範囲検索・最小・最大の取得時はソートに O(n log n) かかります。
 
 リポジトリのルートで次のコマンドを実行すると、キューの追加と取り出し、辞書と集合の構築と 1 件ずつの範囲検索を測定できます。各ケースで n を倍にし、実行時間の中央値、前のサイズに対する比、中央値を n log₂ n で割った値を比較します。
 

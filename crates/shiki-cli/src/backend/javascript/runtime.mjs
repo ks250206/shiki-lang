@@ -68,6 +68,71 @@ function aggregate(value, parts, span) {
   return value;
 }
 function array(values, span) { return aggregate(values, values, span); }
+// Raise the depth of `value` after storing `part` in it (see aggregate).
+function deepen(value, part, span) {
+  const d = part?.[depth] ?? 0;
+  if (d >= 512) fail(span, "SHK-R005", "value depth limit exceeded");
+  if (d + 1 > value[depth]) value[depth] = d + 1;
+  return value;
+}
+
+// In-place updates of `let mut` locals. A container is marked owned only
+// when an update below copied it into the variable that holds it, so no other
+// variable, field or snapshot can see it. Every other read of a `let mut`
+// local goes through share(), which drops the mark: the next update copies
+// again, as the interpreter does when the reference count exceeds one.
+const OWNED = Symbol("owned");
+function share(v) {
+  if (v !== null && typeof v === "object" && v[OWNED]) v[OWNED] = false;
+  return v;
+}
+function plainArray(v) { return Array.isArray(v) && !v.soa && v.enumMap === undefined && !v.queue; }
+function own(v, copy, span) {
+  if (v[OWNED]) return v;
+  const fresh = aggregate(copy(v), [], span);
+  fresh[depth] = v[depth] ?? fresh[depth];
+  fresh[OWNED] = true;
+  return fresh;
+}
+function ownedMethod(ctx, v, op, args, span) {
+  const [a, b] = args;
+  if (plainArray(v) && (op === "push" || op === "concat" || op === "extend")) {
+    v = own(v, x => x.slice(), span);
+    if (op === "push") { v.push(a); return deepen(v, a, span); }
+    for (const item of a === v ? a.slice() : a) { v.push(item); deepen(v, item, span); }
+    return v;
+  }
+  if (plainArray(v) && (op === "insert" && args.length === 2 || op === "remove_at" || op === "swap"))
+    return arrayUpdate(own(v, x => x.slice(), span), op, args, span);
+  if (v instanceof Map && (op === "insert" && args.length === 2 || op === "remove")) {
+    v = own(v, x => new Map(x), span);
+    if (op === "remove") v.delete(keyOf(a));
+    else { v.set(keyOf(a), b); deepen(v, b, span); }
+    return v;
+  }
+  if (v instanceof Set && (op === "insert" || op === "remove")) {
+    v = own(v, x => new Set(x), span);
+    if (op === "remove") v.delete(keyOf(a));
+    else { const key = keyOf(a); v.add(key); deepen(v, key, span); }
+    return v;
+  }
+  return method(ctx, v, op, args, 0, span);
+}
+function replaceOwned(values, index, value, span) {
+  if (!plainArray(values)) return replace(values, index, value, span);
+  at(values, index, span);
+  values = own(values, x => x.slice(), span);
+  values[index] = value;
+  return deepen(values, value, span);
+}
+function assignPlaceOwned(value, path, item, span) {
+  if (path.length === 0 || typeof path[0] === "string" || !plainArray(value)) return assignPlace(value, path, item, span);
+  const [[index, site], rest] = [path[0], path.slice(1)];
+  const inner = assignPlace(at(value, index, site), rest, item, span);
+  value = own(value, x => x.slice(), span);
+  value[index] = inner;
+  return deepen(value, inner, span);
+}
 function record(name, fields, span) { return aggregate({ name, fields }, Object.values(fields), span); }
 function variant(tag, fields, span) { return aggregate({ tag, fields }, fields, span); }
 function enumSet(name, variants, bits, span) { return aggregate({ enumSet: name, variants, bits }, [], span); }
@@ -335,7 +400,8 @@ function internKey(v) {
   return "?";
 }
 function keyOf(v) {
-  if (!nominal(v)) return v;
+  // Nominal values and tuples (ADR 0115) are interned by their structure.
+  if (!nominal(v) && v?.tag !== "@tuple") return v;
   const text = internKey(v), known = interned.get(text)?.deref();
   if (known) return known;
   interned.set(text, typeof WeakRef === "function" ? new WeakRef(v) : { deref: () => v });
@@ -426,11 +492,38 @@ function scalars(s) {
   }
   return scalarItems;
 }
+// The shortest decimal that reads back as x > 0. When two decimals of that
+// length are equally close, ECMAScript picks the even last digit and Rust's
+// Display, which the other backends use, the larger one.
+function shortest(x) {
+  const text = String(x);
+  if (!Number.isFinite(x) || x === 0) return text;
+  const [m, e] = x.toExponential().split("e");
+  const digits = m.replace(".", "");
+  const last = Number(digits.at(-1));
+  if (last === 9) return text;
+  const up = digits.slice(0, -1) + (last + 1);
+  const candidate = up[0] + (up.length > 1 ? "." + up.slice(1) : "") + "e" + e;
+  if (Number(candidate) !== x) return text;
+  // x = mant * 2^exp exactly; the tie is x = (2 * digits + 1) * 10^k / 2.
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, x);
+  const bits = view.getBigUint64(0);
+  const biased = Number((bits >> 52n) & 0x7ffn);
+  const fraction = bits & 0xfffffffffffffn;
+  const mant = biased ? fraction | (1n << 52n) : fraction;
+  const exp = (biased || 1) - 1075;
+  const k = Number(e) - (digits.length - 1);
+  let left = 2n * mant, right = 2n * BigInt(digits) + 1n;
+  if (exp >= 0) left <<= BigInt(exp); else right <<= BigInt(-exp);
+  if (k >= 0) right *= 10n ** BigInt(k); else left *= 10n ** BigInt(-k);
+  return left === right ? candidate : text;
+}
 function numberText(value) {
   if (Object.is(value, -0)) return "-0";
   if (value === Infinity) return "inf";
   if (value === -Infinity) return "-inf";
-  const [mantissa, exponent] = String(Math.abs(value)).split("e");
+  const [mantissa, exponent] = shortest(Math.abs(value)).split("e");
   if (!exponent) return String(value);
   const digits = mantissa.replace(".", "");
   const point = 1 + Number(exponent);
@@ -489,7 +582,8 @@ function display(value, shape) {
   if (value.unit !== undefined) {
     const x = value.value;
     const exponential = x !== 0 && Number.isFinite(x) && (Math.abs(x) < 1e-6 || Math.abs(x) >= 1e9);
-    return (exponential ? x.toExponential().replace("e+", "e") : numberText(x)) + " " + value.unit;
+    // A ratio of like quantities (unit One) is a plain number.
+    return (exponential ? x.toExponential().replace("e+", "e") : numberText(x)) + (value.unit === "One" ? "" : " " + value.unit);
   }
   if (value.dtype) return displayTensor(value);
   if (value.tag) {
@@ -504,6 +598,18 @@ function display(value, shape) {
 
 // The sign of bits denotes signedness. Checked shifts discard shifted-out
 // bits but reject counts outside the declared width, just as checked_shl.
+// IEEE 754 totalOrder over the bit patterns: -NaN < -Inf < -0 < +0 < +Inf < +NaN.
+const totalBits = new DataView(new ArrayBuffer(8));
+function totalKey(x) {
+  totalBits.setFloat64(0, x);
+  const k = totalBits.getBigInt64(0);
+  return k < 0n ? k ^ 0x7fffffffffffffffn : k;
+}
+function totalCmp(x, y) {
+  const a = totalKey(x), b = totalKey(y);
+  return a < b ? -1n : a > b ? 1n : 0n;
+}
+
 function wrap(value, bits) {
   return bits < 0 ? BigInt.asIntN(-bits, value) : BigInt.asUintN(bits, value);
 }
@@ -578,23 +684,48 @@ function integer(a, op, b, bits) {
   }
   return wrap(value, bits) === value ? value : null;
 }
+// The integers start, start + step, ... below end. Ranges stay arithmetic
+// under skip, take and step_by, so these cost O(1) however many elements they
+// pass over, as Stage::Skip and Stage::StepBy do in cursor.rs.
+function stride(start, end, step) {
+  const limit = end > start ? (end - start + step - 1n) / step : 0n;
+  return {
+    [depth]: 1, limit, stride: true, start, end, step,
+    *[Symbol.iterator]() { for (let i = start; i < end; i += step) yield i; },
+    *backward() { for (let k = limit; k > 0n;) yield start + --k * step; }
+  };
+}
 function negate(value, bits, span) {
   if (Array.isArray(value)) return array(value.map(x => negate(x, bits, span)), span);
   if (value?.dtype || value?.unit !== undefined) return scientificBinary(value, "*", -1);
   if (bits && wrap(-value, bits) !== -value) fail(span, "SHK-R001", "integer overflow");
   return -value;
 }
+function partialCompare(a, b) {
+  if (a?.tag === "@tuple") {
+    for (let i = 0; i < a.fields.length; i++) {
+      const c = partialCompare(a.fields[i], b.fields[i]);
+      if (c !== 0) return c;
+    }
+    return 0;
+  }
+  if (a?.unit !== undefined) return partialCompare(a.value, b.value);
+  if (Number.isNaN(a) || Number.isNaN(b)) return NaN;
+  return compare(a, b);
+}
 function binary(a, op, b, bits, span, unit, dtype) {
   if (op === "==" || op === "!=") return equal(a, b) === (op === "==");
   if (Array.isArray(a) || Array.isArray(b)) return elementwise(a, op, b, bits, span, unit, dtype);
+  // Tuples compare lexicographically, quantities by value (ADR 0115). An
+  // unordered pair (NaN) makes every comparison false, as in Rust.
+  if (["<", ">", "<=", ">="].includes(op) && (a?.tag === "@tuple" || a?.unit !== undefined)) {
+    const c = partialCompare(a, b);
+    if (Number.isNaN(c)) return false;
+    return op === "<" ? c < 0 : op === ">" ? c > 0 : op === "<=" ? c <= 0 : c >= 0;
+  }
   if (a?.dtype || b?.dtype || a?.unit !== undefined || b?.unit !== undefined) return scientificBinary(a, op, b, unit);
   if (op === "..<" || op === "..=") {
-    const end = op === "..=" ? b + 1n : b;
-    return {
-      [depth]: 1, limit: end > a ? end - a : 0n,
-      *[Symbol.iterator]() { for (let i = a; i < end; ++i) yield i; },
-      *backward() { for (let i = end; i > a;) yield --i; }
-    };
+    return stride(a, op === "..=" ? b + 1n : b, 1n);
   }
   if (["<", ">", "<=", ">="].includes(op)) {
     if (Number.isNaN(a) || Number.isNaN(b)) return false;
@@ -722,6 +853,9 @@ function isReverse(tag) {
 }
 function sortable(value) {
   if (value?.tag === "@tuple") return value.fields.map(sortable);
+  // Arrays and options of ordered keys sort lexicographically (ADR 0115).
+  if (plainArray(value)) return value.map(sortable);
+  if (value?.tag === "Some") return { tag: "Some", fields: [sortable(value.fields[0])] };
   if (isReverse(value?.tag) && value.fields?.length === 1) return new Descending(sortable(value.fields[0]));
   if (typeof value !== "number") return value;
   if (Number.isNaN(value)) return 1n << 64n;
@@ -917,6 +1051,143 @@ function bulk(v, op, args, span) {
   }
   return array(out, span);
 }
+// The consuming Array updates of ADR 0115 on `values`, which the caller
+// owns: a fresh copy, or a local that owns its storage (ownedMethod).
+function arrayUpdate(values, op, [a, b], span) {
+  const length = values.length;
+  const index = (i, limit) => {
+    if (i < 0n || i >= BigInt(limit)) fail(span, "SHK-R007", "index " + i + " out of bounds for length " + length);
+    return Number(i);
+  };
+  switch (op) {
+    case "insert":
+      values.splice(index(a, length + 1), 0, b);
+      return deepen(values, b, span);
+    case "remove_at": values.splice(index(a, length), 1); return values;
+    case "swap": {
+      const i = index(a, length), j = index(b, length);
+      [values[i], values[j]] = [values[j], values[i]];
+      return values;
+    }
+    default: {
+      // Modular like Int.rotate_left: a negative count turns the other way.
+      if (!length) return values;
+      const n = BigInt(length);
+      let k = Number(((a % n) + n) % n);
+      if (op === "rotate_right") k = (length - k) % length;
+      values.push(...values.splice(0, k));
+      return values;
+    }
+  }
+}
+function arrayMethod(ctx, v, op, args, span, some, none) {
+  const [a] = args;
+  switch (op) {
+    case "pop": return v.length ? some(variant("@tuple", [v[v.length - 1], array(v.slice(0, -1), span)], span)) : none();
+    case "insert": case "remove_at": case "swap": case "rotate_left": case "rotate_right":
+      return arrayUpdate(array(v.slice(), span), op, args, span);
+    case "fill": return array(v.map(() => a), span);
+    case "split_at":
+      if (a < 0n || a > BigInt(v.length)) fail(span, "SHK-R007", "index " + a + " out of bounds for length " + v.length);
+      return variant("@tuple", [array(v.slice(0, Number(a)), span), array(v.slice(Number(a)), span)], span);
+    case "is_sorted":
+      for (let i = 1; i < v.length; i++)
+        if (compare(sortable(v[i - 1]), sortable(v[i]), ctx, span) > 0) return false;
+      return true;
+    case "flatten": return array(v.flat(), span);
+  }
+}
+// Set algebra (ADR 0115) on interned keys; to_array follows key order.
+function setMethod(v, op, a, span) {
+  const copy = keys => aggregate(new Set(keys), [], span);
+  switch (op) {
+    case "union": return copy([...v, ...a]);
+    case "intersection": return copy([...v].filter(k => a.has(k)));
+    case "difference": return copy([...v].filter(k => !a.has(k)));
+    case "symmetric_difference": return copy([...[...v].filter(k => !a.has(k)), ...[...a].filter(k => !v.has(k))]);
+    case "is_subset": return [...v].every(k => a.has(k));
+    case "is_superset": return [...a].every(k => v.has(k));
+    case "is_disjoint": return [...v].every(k => !a.has(k));
+    case "to_array": return array(iterable(v), span);
+  }
+}
+// Map helpers (ADR 0115). Callbacks run in key order, as in operations.rs.
+function mapMethod(ctx, v, op, [a, b, c], span) {
+  const result = entries => aggregate(entries, entries.values(), span);
+  switch (op) {
+    case "get_or": { const key = keyOf(a); return v.has(key) ? v.get(key) : b; }
+    case "update": case "upsert": {
+      const key = keyOf(a), f = op === "update" ? b : c;
+      if (!v.has(key) && op === "update") return v;
+      const copy = new Map(v);
+      copy.set(key, v.has(key) ? invoke(ctx, f, span, v.get(key)) : b);
+      return result(copy);
+    }
+    case "merge": {
+      const copy = new Map(v);
+      for (const [key, value] of a) copy.set(key, value);
+      return result(copy);
+    }
+    case "filter": case "map_values": {
+      const out = new Map();
+      for (const key of iterable(v)) {
+        const value = v.get(key);
+        if (op === "map_values") out.set(key, invoke(ctx, a, span, value));
+        else if (invoke(ctx, a, span, key, value)) out.set(key, value);
+      }
+      return result(out);
+    }
+  }
+}
+// Integer helpers of every width (ADR 0115). `bits` is negative for a
+// signed type; overflow traps unless the method is checked.
+function integerMethod(v, op, a, bits, span, some, none) {
+  const limits = () => {
+    const upper = (1n << BigInt(bits < 0 ? -bits - 1 : bits)) - 1n;
+    return [bits < 0 ? -upper - 1n : 0n, upper];
+  };
+  const saturate = x => { const [lower, upper] = limits(); return x > upper ? upper : x < lower ? lower : x; };
+  const fits = x => wrap(x, bits) === x;
+  const power = () => {
+    if (a < 0n) return null;
+    if (v === 0n || v === 1n || a === 0n) return a === 0n ? 1n : v;
+    if (v === -1n) return a % 2n === 0n ? 1n : -1n;
+    if (a > 130n) return null;
+    const y = v ** a;
+    return fits(y) ? y : null;
+  };
+  switch (op) {
+    case "wrapping_sub": return wrap(v - a, bits);
+    case "wrapping_mul": return wrap(v * a, bits);
+    case "wrapping_neg": return wrap(-v, bits);
+    case "saturating_sub": return saturate(v - a);
+    case "saturating_mul": return saturate(v * a);
+    case "signum": return v > 0n ? 1n : v < 0n ? -1n : 0n;
+    case "rem_euclid": case "div_euclid": {
+      if (a === 0n) fail(span, "SHK-R002", "division by zero");
+      let r = v % a;
+      if (r < 0n) r += a < 0n ? -a : a;
+      const q = (v - r) / a;
+      if (!fits(q)) fail(span, "SHK-R001", "integer overflow");
+      return op === "rem_euclid" ? r : q;
+    }
+    case "checked_neg": return fits(-v) ? some(-v) : none();
+    case "checked_abs": { const x = v < 0n ? -v : v; return fits(x) ? some(x) : none(); }
+    case "abs": { const x = v < 0n ? -v : v; if (!fits(x)) fail(span, "SHK-R001", "integer overflow"); return x; }
+    case "checked_pow": { const y = power(); return y === null ? none() : some(y); }
+    case "pow": {
+      if (a < 0n) fail(span, "SHK-R007", "negative integer exponent");
+      const y = power();
+      if (y === null) fail(span, "SHK-R001", "integer overflow");
+      return y;
+    }
+    case "to_string_radix":
+      if (a < 2n || a > 36n) fail(span, "SHK-R007", "invalid radix: expected 2..=36");
+      return v.toString(Number(a));
+  }
+}
+const INTEGER_METHODS = new Set(["wrapping_sub", "wrapping_mul", "wrapping_neg", "saturating_sub", "saturating_mul",
+  "signum", "rem_euclid", "div_euclid", "checked_neg", "checked_abs", "checked_pow", "to_string_radix"]);
 function method(ctx, v, op, args, bits, span) {
   if (Array.isArray(v) && BULK.has(op)) return bulk(v, op, args, span);
   if (v?.iterate) ctx = { ...ctx, cursorSite: span };
@@ -972,6 +1243,14 @@ function method(ctx, v, op, args, bits, span) {
     if (op !== "iter") return soaMethod(v, op, a, span, some, none);
     v = array(soaRows(v, span), span);
   }
+  if (plainArray(v) && ["pop", "insert", "remove_at", "swap", "rotate_left", "rotate_right", "fill", "split_at", "is_sorted", "flatten"].includes(op))
+    return arrayMethod(ctx, v, op, args, span, some, none);
+  if (v instanceof Set && ["union", "intersection", "difference", "symmetric_difference", "is_subset", "is_superset", "is_disjoint", "to_array"].includes(op))
+    return setMethod(v, op, a, span);
+  if (v instanceof Map && ["get_or", "update", "upsert", "merge", "filter", "map_values"].includes(op))
+    return mapMethod(ctx, v, op, args, span);
+  if (typeof v === "bigint" && (INTEGER_METHODS.has(op) || (bits !== -64 && (op === "abs" || op === "pow"))))
+    return integerMethod(v, op, a, bits, span, some, none);
   if (op === "iter" && v instanceof Map) op = "entries";
   if ((v instanceof Set || v instanceof Map) && ["min", "max", "min_key", "max_key"].includes(op)) {
     if (!v.size) return none();
@@ -1031,12 +1310,18 @@ function method(ctx, v, op, args, bits, span) {
     case "stop_gradient": return v;
     case "to_string": return display(v);
     case "is_finite": return Number.isFinite(v);
+    case "is_nan": return Number.isNaN(v);
+    case "is_infinite": return v === Infinity || v === -Infinity;
+    case "cbrt": return Math.cbrt(v);
+    case "to_bits": return floatBits(v);
+    case "to_char": return charFromInt(v, span);
     case "to_fixed": return Number.isFinite(v) && a >= 0n && a <= 18n ? some(fixed(v, a)) : none();
     case "abs": return typeof v === "bigint" ? (v < 0n ? negate(v, -64, span) : v) : Math.abs(v);
     case "floor": case "ceil": case "trunc": case "tan": case "asin": case "acos": case "atan":
     case "sinh": case "cosh": case "log10": case "log2": return Math[op](v);
     case "atan2": return Math.atan2(v, a);
     case "hypot": return Math.hypot(v, a);
+    case "total_cmp": return totalCmp(v, a);
     case "round": {
       const integral = Math.trunc(v);
       return Math.abs(v - integral) >= 0.5 ? integral + Math.sign(v) : integral;
@@ -1242,6 +1527,45 @@ function method(ctx, v, op, args, bits, span) {
             op === "values" ? v.get(item) : item;
       }
     };
+    case "flatten": return aggregate({ *iterate(ctx) {
+      const nested = childCursor(ctx, span);
+      for (const x of iterable(v, nested)) yield* iterable(x, nested);
+    }}, [v], span);
+    // An empty pass ends the cycle, so an empty input stays empty.
+    case "cycle": return aggregate({ *iterate(ctx) {
+      const nested = childCursor(ctx, span);
+      for (let produced = true; produced;) {
+        produced = false;
+        for (const x of iterable(v, nested)) { produced = true; yield x; }
+      }
+    }}, [v], span);
+    case "scan": return aggregate({ limit: v.limit, *iterate(ctx) {
+      let acc = a;
+      for (const x of iterable(v, ctx)) { acc = invoke(ctx, b, span, acc, x); yield acc; }
+    }}, [v, a, b], span);
+    case "unzip": {
+      const left = [], right = [];
+      for (const x of iterable(v, ctx)) { left.push(x.fields[0]); right.push(x.fields[1]); }
+      return variant("@tuple", [array(left, span), array(right, span)], span);
+    }
+    case "collect_string": {
+      let text = "";
+      for (const x of iterable(v, ctx)) text += x;
+      return text;
+    }
+    case "for_each":
+      for (const x of iterable(v, ctx)) invoke(ctx, a, span, x);
+      return undefined;
+    // Ties keep the earlier element, as min_by_key and max_by_key do.
+    case "min_by": case "max_by": {
+      let found = false, best;
+      for (const x of iterable(v, ctx)) {
+        if (!found) { found = true; best = x; continue; }
+        const c = invoke(ctx, a, span, x, best);
+        if (op === "min_by" ? c < 0n : c > 0n) best = x;
+      }
+      return found ? some(best) : none();
+    }
     case "rev": return aggregate({ limit: v.limit, *iterate(ctx) {
       if (v.backward) yield* v.backward(ctx);
       else yield* [...iterable(v, childCursor(ctx, span))].reverse();
@@ -1256,6 +1580,12 @@ function method(ctx, v, op, args, bits, span) {
       for (const x of iterable(v, nested)) yield* iterable(invoke(ctx, a, span, x), nested);
     }}, [v, a], span);
     case "step_by": {
+      if (v.stride) {
+        // Each stage still counts toward the value depth (aggregate).
+        const level = aggregate({}, [v], span)[depth];
+        if (a <= 0n) fail(span, "SHK-R007", "invalid step_by count");
+        return Object.assign(stride(v.start, v.end, v.step * a), { [depth]: level });
+      }
       const pipeline = aggregate({ *iterate(ctx) {
         let remaining = 0n;
         for (const x of iterable(v, ctx)) {
@@ -1268,6 +1598,13 @@ function method(ctx, v, op, args, bits, span) {
       return pipeline;
     }
     case "map": case "filter": case "take": case "skip": case "enumerate": case "filter_map": case "take_while": case "skip_while": {
+      if (v.stride && (op === "take" || op === "skip")) {
+        const level = aggregate({}, [v], span)[depth];
+        if (a < 0n) fail(span, "SHK-R007", "invalid " + op + " count");
+        const at = v.start + a * v.step, cut = at < v.end ? at : v.end;
+        const range = op === "take" ? stride(v.start, cut, v.step) : stride(cut, v.end, v.step);
+        return Object.assign(range, { [depth]: level });
+      }
       // Array.take/skip are eager copies bounded by the receiver's length.
       if (Array.isArray(v)) {
         if (a < 0n) fail(span, "SHK-R007", "invalid " + op + " count");
@@ -1310,6 +1647,10 @@ function method(ctx, v, op, args, bits, span) {
       }
       return none();
     case "find": case "position": case "count": {
+      if (op === "count" && v.stride) {
+        if (v.limit > 9223372036854775807n) fail(span, "SHK-R001", "iterator count overflow");
+        return v.limit;
+      }
       let index = 0n;
       for (const x of iterable(v, ctx)) {
         if (op !== "count" && invoke(ctx, a, span, x)) return some(op === "position" ? index : x);
@@ -1327,10 +1668,10 @@ function method(ctx, v, op, args, bits, span) {
       }
       return method(ctx, array(values, span), "iter", [], 0, span);
     }
-    case "to_sorted_set": return aggregate(new Set(iterable(v, ctx)), [], span);
+    case "to_sorted_set": return aggregate(new Set(Array.from(iterable(v, ctx), keyOf)), [], span);
     case "to_sorted_map": {
       const result = new Map();
-      for (const item of iterable(v, ctx)) result.set(item.fields[0], item.fields[1]);
+      for (const item of iterable(v, ctx)) result.set(keyOf(item.fields[0]), item.fields[1]);
       return aggregate(result, result.values(), span);
     }
     case "to_deque": case "to_min_heap": case "to_max_heap":

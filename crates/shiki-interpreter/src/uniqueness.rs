@@ -62,6 +62,8 @@ pub(crate) const CONSUMING: &[&str] = &[
     "extend",
     "insert",
     "remove",
+    "remove_at",
+    "swap",
     "push_front",
     "push_back",
 ];

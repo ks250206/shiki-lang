@@ -780,7 +780,14 @@ fn offline_cache_hit_miss_and_coexistence_with_path_and_registry() {
     shiki(
         &app,
         &cache,
-        &["add", "reg_lib", "--version", "^0.1"],
+        &[
+            "add",
+            "reg_lib",
+            "--version",
+            "^0.1",
+            "--registry",
+            "../store",
+        ],
         &[],
         true,
     );

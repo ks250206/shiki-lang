@@ -336,7 +336,10 @@ impl Policy {
                 policy.modify_root.as_deref(),
             ),
         }
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| match e.to_string() {
+            e if e.contains("os error") => format!("cannot open file root: {e}"),
+            e => e,
+        })?;
         Ok(policy)
     }
 

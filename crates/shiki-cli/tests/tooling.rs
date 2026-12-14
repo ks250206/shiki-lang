@@ -218,6 +218,18 @@ fn plain_check_and_run_report_one_error_per_independent_item() {
 }
 
 #[test]
+fn repl_names_unknown_commands_and_lists_the_known_ones() {
+    let result = pipe(&["repl"], ":foo bar\n:help\n1 + 1\n");
+    let errors = String::from_utf8(result.stderr).unwrap();
+    assert_eq!(errors, "error: unknown command ':foo'; try :help\n");
+    let output = String::from_utf8(result.stdout).unwrap();
+    for command in [":type", ":reset", ":help", ":quit"] {
+        assert!(output.contains(command), "{output}");
+    }
+    assert!(output.ends_with("2\n"), "{output}");
+}
+
+#[test]
 fn check_all_reports_independent_diagnostics_without_changing_legacy_json() {
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("main.shiki");

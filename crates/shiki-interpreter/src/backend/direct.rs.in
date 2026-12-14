@@ -80,10 +80,17 @@ fn preview<T:Show>(value:&T)->String {
 fn assertion<T:Show>(op:&str, l:&T, r:&T)->String {
     format!("assertion failed: left {op} right; left: {}, right: {}", preview(l), preview(r))
 }
+// The interpreter's CALL_DEPTH_LIMIT (ADR 0117).
 fn enter(depth:usize, at:&str) {
-    if depth >= 512 {
+    if depth >= if cfg!(target_family="wasm") { 512 } else { 10_000 } {
         trap(at,"SHK-R005","call depth limit exceeded")
     }
+}
+// Run `main` on a thread whose stack holds the deepest calls (ADR 0117).
+fn big_stack(main:fn()) {
+    if cfg!(target_family="wasm") { return main(); }
+    let thread = std::thread::Builder::new().stack_size(1 << 30).spawn(main);
+    if let Err(panic) = thread.expect("main thread").join() { std::panic::resume_unwind(panic) }
 }
 fn integer(value:Option<i64>, at:&str)->i64 {
     value.unwrap_or_else(|| trap(at,"SHK-R001","integer overflow"))

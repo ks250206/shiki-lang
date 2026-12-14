@@ -293,12 +293,18 @@ fn array_operations_are_structural_and_map_entries_follow_keys() {
 
 #[test]
 fn invalid_key_types_counts_and_comparator_traps_are_diagnostics() {
+    // Arrays and options of ordered keys are ordered keys (ADR 0115).
     for call in [
         "[1].sort_by_key(fn(x: Int) { [x] })",
-        "[1].sort_by(positive)",
         "[1].iter().max_by_key(fn(x: Int) { Some(x) })",
-        "[true].iter().sum()",
         "[[1]].iter().min()",
+    ] {
+        assert!(run(&format!("let _ = {call}")).is_ok(), "{call}");
+    }
+    for call in [
+        "[1].sort_by(positive)",
+        "[1].sort_by_key(fn(x: Int) { [positive] })",
+        "[true].iter().sum()",
         "[add].unique()",
         "[positive].contains(positive)",
         "[1].iter().chain([true].iter())",
@@ -465,10 +471,40 @@ fn wrong_side_methods_name_the_explicit_conversion() {
     // Methods neither side defines keep the generic diagnostic.
     assert_eq!(
         diagnose("xs.frobnicate()"),
-        "operator 'frobnicate' is not defined for Array[Int]"
+        "no method 'frobnicate' on Array[Int]"
     );
     assert_eq!(
         diagnose("[\"a\"].sum()"),
-        "operator 'sum' is not defined for Array[String]"
+        "no method 'sum' on Array[String]"
+    );
+}
+
+#[test]
+fn skip_step_by_and_nth_jump_over_integer_ranges() {
+    // Each line would visit 2^63 or 10^9 integers without the jump.
+    let out = run(r#"
+        println((0..=Int.MAX).step_by(Int.MAX).collect())
+        println((Int.MIN..=Int.MAX).step_by(Int.MAX).collect())
+        println((0..<1000000000).skip(999999997).collect())
+        println((0..=Int.MAX).nth(Int.MAX))
+        println((0..=Int.MAX).skip(Int.MAX).step_by(2).count())
+        println((0..<10).skip(3).step_by(3).collect())
+        println((0..<10).skip(3).step_by(3).rev().collect())
+        println((0..<10).step_by(4).skip(1).collect())
+        println((0..<10).skip(20).collect())
+        println((0..<10).skip(2).sum())
+        println((5..<10).nth(2))
+        println((5..<10).nth(9))
+        println((-5..=5).step_by(5).map(fn(x: Int) { x * 2 }).collect())
+        let evens = (0..<10).step_by(2)
+        println(evens.count())
+        println(evens.collect())
+    "#)
+    .unwrap();
+    assert_eq!(
+        out,
+        "[0, 9223372036854775807]\n[-9223372036854775808, -1, 9223372036854775806]\n\
+         [999999997, 999999998, 999999999]\nSome(9223372036854775807)\n1\n[3, 6, 9]\n\
+         [9, 6, 3]\n[4, 8]\n[]\n44\nSome(7)\nNone\n[-10, 0, 10]\n5\n[0, 2, 4, 6, 8]\n"
     );
 }

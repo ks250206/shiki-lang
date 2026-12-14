@@ -23,11 +23,11 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki mcp` | 標準入出力でコンパイラの検査機能を提供 |
 | `shiki science --seed 42 --format json` | [テンソル演算の誤差を測定](../../guide/science/) |
 | `shiki check file.shiki --profile strict` | [読み込んだ全関数の検証と証明書の再検査](../../guide/strict/) |
-| `shiki lint file.shiki` / `--fix` | [未使用引数と整形を検査し、指定時に整形](../../guide/development/) |
-| `shiki doc file.shiki` | API と契約を Markdown または JSON に出力 |
+| `shiki lint file.shiki` / `--fix` | [未使用の引数・ローカル変数・`import`、再代入されない `let mut`、整形を検査し、指定時に整形](../../guide/development/)。ディレクトリではすべてのモジュールを検査 |
+| `shiki doc file.shiki` | `pub` の関数・型・トレイト・定数の API と契約を Markdown または JSON に出力。パッケージでは `src/` のすべてのモジュール |
 | `shiki bench file.shiki --iterations 30` | 実行時間の最小値・中央値・最大値を計測 |
 | `shiki bench --suite arrays --iterations 3` | [配列の数値計算 4 例を計測](../../guide/profile/) |
-| `shiki debug file.shiki --interactive` | 式ごとに停止してローカル変数を表示 |
+| `shiki debug file.shiki --interactive` | 式ごとに停止してローカル変数を表示。`--break LINE` がファイルの行数を超えると `SHK-D002` |
 | `shiki fuzz file.shiki --seed 42` | パーサーの復帰と位置情報を検査 |
 | `shiki explain SHK-T001` | 診断への対処を確認 |
 | `shiki update --registry store` | `lock` と同じ規則で依存関係を更新 |
@@ -41,18 +41,18 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki build file.shiki --target wasm -o app.wasm` | [Wasm を生成して検証](../../guide/build/) |
 | `shiki build file.shiki --target native --explain` | [ネイティブコードが速い経路に入ったか、更新がコピーになる箇所を表示](../../guide/build/) |
 | `shiki run file.shiki --target native` | ホスト用にコンパイルして実行 |
-| `shiki test file.shiki` | 検査後に `@test` 付き関数を実行 |
+| `shiki test file.shiki` | 検査後に `@test` 付き関数を実行。テストが 1 つも無ければ `no tests found` と表示（終了コード 0） |
 | `shiki test --filter TEXT` / `--failed` | [名前に `TEXT` を含むテスト、前回失敗したテストだけを実行](../../guide/contracts/#テストを選んで実行する) |
 | `shiki test -u` / `--update-snapshots` | [一致しないスナップショットを書き換える](../../guide/contracts/#スナップショットテスト) |
-| `shiki test --timeout-ms N` | [各テストと前後処理の実行時間に上限を設ける](../../guide/contracts/#非同期テストとタイムアウト) |
+| `shiki test --timeout-ms N` | [各テストと前後処理の実行時間の上限を変える（既定は 10000 ms）](../../guide/contracts/#非同期テストとタイムアウト) |
 | `shiki test --watch` | ファイルの変更を監視してテストを再実行 |
 | `shiki test --coverage-lcov FILE` / `--junit FILE` | [行カバレッジを LCOV、結果を JUnit XML に書き出す](../../guide/contracts/#カバレッジと-ci-向けの出力) |
-| `shiki new demo` / `shiki new numbers --lib` | [アプリ・ライブラリを作成](../../next/packages/) |
-| `shiki init` | 現在のディレクトリを初期化 |
-| `shiki add numbers --path ../numbers` | ローカル依存を登録 |
-| `shiki add numbers --version '^0.1'` | バージョン条件を登録 |
+| `shiki new demo` / `shiki new numbers --lib` | [アプリ・ライブラリを作成](../../next/packages/)。足りない親ディレクトリも作成。パッケージ名は英字で始め、英数字・`-`・`_` を使う |
+| `shiki init [--name NAME]` | 現在のディレクトリを初期化。ディレクトリ名がパッケージ名に使えないときは `--name` で指定 |
+| `shiki add numbers --path ../numbers` | ローカル依存を登録（`shiki.lock` があれば更新） |
+| `shiki add numbers --version '^0.1' --registry DIR` | レジストリで版を確かめて条件を登録 |
 | `shiki add math --git github.com/owner/repo --tag v1.2.0` | Git リポジトリ依存を登録（`--rev`, `--branch`, `--version`, `--subdir` に対応） |
-| `shiki remove numbers` | 依存の登録を削除 |
+| `shiki remove numbers` | 依存の登録を削除（`shiki.lock` があれば更新） |
 | `shiki publish numbers --registry store` | [ディレクトリにライブラリを公開](../../guide/distribution/) |
 | `shiki mirror URL NAME VERSION ED25519_HEX --registry DIR` | [配布元の署名を検査して取り込む](../../guide/distribution/) |
 | `shiki lock --registry ../store` | 依存を解決して `shiki.lock` を更新 |
@@ -63,12 +63,13 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki compat` | [Edition 2026 の文法と標準メソッド](../compatibility/)を JSON に出力 |
 | `shiki compat --against edition.json` | 保存した基準との互換性を確認 |
 | `shiki check` / `run` / `test` | 現在のパッケージを検査・実行・テスト |
+| `shiki test tests/` / `shiki check tests/` | `shiki.toml` のないディレクトリでは、その下のすべての `.shiki` ファイルを相対パスのモジュール（`account/deposit.shiki` は `account.deposit`）として検査・テスト。`run` はファイルの指定が必要 |
 | `shiki fmt file.shiki` | ファイルを整形して上書き |
 | `shiki fmt --check src` | ファイルを変更せず、整形が必要なら終了コード 1 |
 | `shiki fmt --stdout file.shiki` / `shiki fmt -` | ファイルまたは標準入力の整形結果を標準出力に表示 |
 | `shiki repl` | [対話環境を起動](../../guide/tools/#対話環境で式を試す) |
 | `shiki lsp` | エディタ用の言語サーバーを標準入出力で起動 |
-| `shiki doctor` | 組み込まれた対応機能の一覧を表示 |
+| `shiki doctor` | 組み込まれた対応機能の一覧と、外部ツール（`z3`・`cvc5`・`node`・`rustc`・`wasm32-wasip1` ターゲット）の有無を表示 |
 | `shiki --version` | 処理系のバージョンを表示 |
 | `shiki --help` | コマンドの使い方を表示 |
 
@@ -82,8 +83,11 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | --- | --- |
 | `SHK-L001` / `SHK-L002` | 閉じ忘れ、エスケープ、数値の範囲 |
 | `SHK-F001` | 整形でトークンが変化するため処理を停止。元のコードを確認 |
+| `SHK-W001`〜`SHK-W005` | `shiki lint` の警告: 未使用の引数・ローカル変数（`W003`）・`import`（`W005`）、整形の差（`W002`）、再代入されない `let mut`（`W004`） |
+| `SHK-D001` / `SHK-D002` | `shiki debug` のステップ上限、ファイルの範囲外の `--break` |
 | `SHK-P001` | 括弧、区切り、対応している構文 |
 | `SHK-N001` / `SHK-N002` | 未定義の名前、同名の宣言 |
+| `SHK-N003` | 列挙型のバリアント名は大文字で始める |
 | `SHK-N004` | 名前、フィールド、メソッドの公開範囲 |
 | `SHK-I002` / `SHK-I003` | モジュール名とパスの対応、循環や深すぎる読み込み |
 | `SHK-I004` | `shiki.toml` の記述、依存パスと循環 |
@@ -104,20 +108,25 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `SHK-T012` | 不変条件のある構造体は [型名.try_from](../../guide/checked-records/) で作成 |
 | `SHK-R008` | 配列の長さとテンソルの要素数 |
 | `SHK-M001` / `SHK-M002` | 分岐の漏れ、到達不能な分岐、常に一致する let-else |
+| `SHK-M003` | パターンの網羅性解析の上限。`match` を分割・単純化 |
 | `SHK-M004` | or パターンの選択肢ごとに束縛する名前の違い |
 | `SHK-K001` / `SHK-K002` | 証明規則と証明書の対応 |
-| `SHK-M001` | 状態名、遷移先、時相条件の宣言 |
+| `SHK-M005` | `shiki model` の状態名、遷移先、時相条件の宣言 |
 | `SHK-H001` / `SHK-H002` | 未実装の式・パッチの対象やリビジョン |
 | `SHK-N005` | セルの循環参照や未対応の宣言 |
 | `SHK-E001` | `effects` 宣言と呼び出し元 |
 | `SHK-E002` | 非同期関数と `await` の使い方 |
 | `SHK-I005` | 実行ポリシーの形式・パス |
+| `SHK-R006` | 標準出力・ファイル・ソケット・プロセスの入出力の失敗。メッセージ、パス、権限を確認 |
 | `SHK-R007` | 配列の添字や take の個数 |
 | `SHK-R009` / `SHK-R010` | タスクの中止・ワーカーの起動失敗 |
-| `SHK-R011` | main（同期・非同期とも）が Result[Unit, String] の Err を返した。入力や権限を確認 |
+| `SHK-R011` | main（同期・非同期とも）が `Err(e)` または `None` を返した。メッセージは `e` を `println` と同じ形で表示したもの。入力や権限を確認 |
+| `SHK-R012` | `panic(msg)`・`todo()`・`unreachable()` を呼び出した。メッセージは `msg`、`not yet implemented`、`entered unreachable code` |
 | `SHK-R001` / `SHK-R002` | 整数の範囲、シフト数、ゼロ除算 |
 | `SHK-R003` / `SHK-R004` | `assert`、事前条件、事後条件 |
 | `SHK-R005` | 呼び出しや値の深さの上限 |
+
+`SHK-R005` の上限は、インタプリタとネイティブでは呼び出しの深さ 10,000・値の入れ子の深さ 100,000、WASM と JavaScript ではどちらも 512 です。`shiki` コマンドは深い再帰と値のために 1 GiB のスタックを予約したスレッドで動きます。
 
 `SHK-B001` は未対応のターゲット、`SHK-B002` はツールチェーンの不足やビルド・起動時の失敗を示します。
 
@@ -135,6 +144,12 @@ shiki check sample.shiki --all --format json
 shiki doctor --format json
 ```
 
+`shiki doctor --format json` は対応表の JSON に `environment` 配列を加えます。各要素の `name` はツール名、`status` は `found`・`missing`・`outdated`（`node` が 24.2 より古い場合）、`detail` は版または入手方法です。情報表示のみで、ツールがなくても終了コードは `0` です。`shiki prove` は Z3 が見つからないとき、`z3 not found on PATH; install Z3 (e.g. apt install z3)` のように入手方法を示します。
+
 `--all --format json` は診断ごとに1行の JSON を標準エラーへ書きます。検査に成功すると診断は出ません。機械処理には [診断スキーマ](https://github.com/ks250206/shiki-lang/blob/main/specification/diagnostic.schema.json) を使えます。`span.startByte` は0始まりのバイト位置で、`span.endByte` の直前までが対象です。日本語を含むソースでは文字数とバイト数が一致しないことに注意してください。
 
-終了コードは成功時に `0`、診断があるときに `1`、コマンドの使い方に誤りがあるときに `2` です。
+終了コードは成功時に `0`、診断があるときに `1`、コマンドの使い方に誤りがあるときに `2` です。使い方の誤りでは、具体的な理由（と該当コマンドの書式）だけを表示し、`run \`shiki --help\` for usage` で全体の使い方を案内します。引数なしの `shiki` と `shiki --help` は全体を表示します。出力先のパイプが閉じられたとき（`shiki doc file.shiki | head -1` など）は、メッセージを出さずに終了コード `0` で終わります。
+
+`--policy` のファイルが読めない・不正な場合は、プログラムではなくポリシーのパスを示して `SHK-I005` を報告します。ポリシーで許可されていない操作の `permission denied: …` には、`--stdin` や `--policy FILE` の `files` など、許可に必要な指定を続けて表示します。`--stdin` は interpreter ターゲットの `run` だけ、`--` に続くプログラム引数は interpreter と js ターゲットだけが受け付けます。
+
+`main` の戻り値の型は `Unit`、`Result[T, E]`、`Option[T]` のいずれかです。`Err(e)` または `None` を返すと、どのターゲット（interpreter・wasm・native・js）でも `SHK-R011` を報告して終了コード `1` になります。`Ok(_)` と `Some(_)` は成功です。それ以外の型（例えば `fn main() -> Int`）は終了コードとしては使わず、検査時に `SHK-T002` で拒否します（[ADR 0114](https://github.com/ks250206/shiki-lang/blob/main/specification/0114-main-result-exit-status.md)）。

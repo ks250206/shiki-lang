@@ -1,0 +1,71 @@
+// In-place updates of `let mut` locals keep value semantics on every
+// backend: snapshots, iterators and other variables never see a later write.
+struct P { x: Int, y: Int }
+
+struct V { x: Int }
+
+impl Add for V {
+  type Output = V
+  fn add(self: Self, other: V) -> V { V { x: self.x + other.x } }
+}
+
+fn main() effects { Console } {
+  let mut xs = [1, 2]
+  xs = xs.push(3)
+  let snap = xs
+  xs = xs.push(4)
+  xs[0] = 9
+  println(snap)
+  println(xs)
+  let mut ys = xs
+  ys[1] = 7
+  ys = ys.push(5)
+  println(xs)
+  println(ys)
+  let mut ps = [P { x: 1, y: 2 }]
+  ps = ps.push(P { x: 3, y: 4 })
+  let before = ps
+  ps[1].y += 10
+  println(before)
+  println(ps)
+  let mut grid = [[1, 2], [3, 4]]
+  grid = grid.push([5, 6])
+  let row = grid[0]
+  grid[0][1] = 99
+  println(row)
+  println(grid)
+  let mut m: Map[String, Int] = Map.new()
+  m = m.insert("a", 1)
+  let m0 = m
+  m = m.insert("b", 2)
+  m = m.remove("a")
+  println(m0)
+  println(m)
+  let mut s: Set[Int] = Set.new()
+  s = s.insert(1)
+  let it = s.iter()
+  s = s.insert(2)
+  println(it.collect())
+  println(s)
+  let mut zs = [1]
+  for z in zs {
+    zs = zs.push(z + 1)
+  }
+  zs = zs.concat(zs)
+  println(zs)
+  // A user `Add` is never an in-place string append.
+  let mut acc = V { x: 0 }
+  for _ in 0..<3 {
+    acc = acc + V { x: 2 }
+  }
+  acc = acc + acc
+  println(acc)
+  // Strided ranges.
+  println((0..<10).step_by(3).skip(1).take(2).collect())
+  println((0..<10).step_by(3).rev().collect())
+  println((1..=10).step_by(4).count())
+  println((5..<3).step_by(2).count())
+  // Ties between two shortest decimals round up.
+  println(1e15 + 0.3)
+  println(1e15 + 0.75)
+}

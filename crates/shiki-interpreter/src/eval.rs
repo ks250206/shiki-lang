@@ -740,18 +740,20 @@ pub struct TestOptions {
     pub coverage: Option<crate::testing::Probes>,
 }
 
+/// Any `Err(e)` or `None` that main returns fails the run with SHK-R011 and
+/// the error rendered as `println` would (ADR 0114).
 fn check_main_result(f: &Function, result: &crate::Ty, value: Value) -> Fallible<()> {
-    if matches!(result, crate::Ty::Result(t,e) if **t == crate::Ty::Unit && **e == crate::Ty::String)
-        && let Value::Variant(tag, fields, _) = value
-        && tag == "Err"
-    {
-        return Err(Diagnostic::new(
+    match (result, value) {
+        (crate::Ty::Result(..), Value::Variant(tag, fields, _)) if tag == "Err" => Err(
+            Diagnostic::new("SHK-R011", f.name.span, fields[0].to_string()),
+        ),
+        (crate::Ty::Option(_), Value::Variant(tag, _, _)) if tag == "None" => Err(Diagnostic::new(
             "SHK-R011",
             f.name.span,
-            fields[0].to_string(),
-        ));
+            "main returned None",
+        )),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 const INVARIANT_STEP_BUDGET: u32 = 10_000;
@@ -870,7 +872,7 @@ impl Vm<'_> {
         {
             return Ok(v);
         }
-        if self.depth >= 512 {
+        if self.depth >= crate::CALL_DEPTH_LIMIT {
             return Err(Diagnostic::new(
                 "SHK-R005",
                 f.name.span,
@@ -1020,7 +1022,7 @@ impl<'a> Operations for Vm<'a> {
     }
 
     fn resume(&mut self, machine: &mut Self::Producer, span: Span) -> Result<Option<Value>, Exit> {
-        if self.depth >= 512 {
+        if self.depth >= crate::CALL_DEPTH_LIMIT {
             return Err(Diagnostic::new("SHK-R005", span, "call depth limit exceeded").into());
         }
         self.depth += 1;
@@ -1062,7 +1064,7 @@ impl<'a> Operations for Vm<'a> {
             }
             Value::NamedFn(name) => Ok(self.invoke(self.globals.functions[name].function, args)?),
             Value::Closure(c, captures, _) => {
-                if self.depth >= 512 {
+                if self.depth >= crate::CALL_DEPTH_LIMIT {
                     return Err(
                         Diagnostic::new("SHK-R005", span, "call depth limit exceeded").into(),
                     );
@@ -1617,6 +1619,11 @@ impl Vm<'_> {
         {
             return Ok(result?);
         }
+        if !self.globals.functions.contains_key(&n.text)
+            && let Some(result) = crate::basics::static_builtin(self, &n.text, &args, span)
+        {
+            return result;
+        }
         Ok(match n.text.as_str() {
             "@static" => crate::hooks::static_call(self, args, span)?,
             "@iterate" => crate::hooks::iterate(args, span)?,
@@ -1763,6 +1770,7 @@ impl Vm<'_> {
                         "F64.E" => Value::Lit(Literal::Float(std::f64::consts::E)),
                         "Int.MIN" | "I64.MIN" => Value::Lit(Literal::Int(i64::MIN)),
                         "Int.MAX" | "I64.MAX" => Value::Lit(Literal::Int(i64::MAX)),
+                        id if let Some(limit) = shiki_syntax::float_limit(id) => Value::Lit(limit),
                         id if let Some(x) = self.globals.fixed_limit(id) => {
                             Value::Lit(Literal::Fixed(Box::new(x)))
                         }

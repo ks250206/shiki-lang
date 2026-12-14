@@ -303,6 +303,10 @@ pub enum Source {
     Zip(Arc<Pipeline>, Arc<Pipeline>),
     Chain(Arc<Pipeline>, Arc<Pipeline>),
     FlatMap(Arc<Pipeline>, Value),
+    /// Each item of an iterator of arrays or iterators (ADR 0115).
+    Flatten(Arc<Pipeline>),
+    /// The items of a finite recipe, repeated without end (ADR 0115).
+    Cycle(Arc<Pipeline>),
     Reverse(Arc<Pipeline>),
     Array(crate::array::Buffer),
     Chars(Arc<str>),
@@ -327,12 +331,50 @@ pub enum Source {
     EnumMapEntries(Arc<EnumMap>),
     Range(std::ops::Range<i64>),
     Inclusive(std::ops::RangeInclusive<i64>),
+    /// `count` integers from `start`, `step` apart: a range after `skip`
+    /// and `step_by`, which jump instead of visiting skipped integers.
+    Stepped {
+        start: i64,
+        step: u64,
+        count: u64,
+    },
     // A value implementing the standard Iterator trait (ADR 0104). Each
     // traversal starts from this state and calls its `next` hook.
     Unfold(Value),
 }
 
 impl Source {
+    /// An integer range as `(first, step, count)`.
+    fn progression(&self) -> Option<(i64, u64, u64)> {
+        let count = |a: i64, b: i128| (b - i128::from(a)).clamp(0, i128::from(u64::MAX)) as u64;
+        match self {
+            Self::Range(r) => Some((r.start, 1, count(r.start, r.end.into()))),
+            Self::Inclusive(r) => {
+                Some((*r.start(), 1, count(*r.start(), i128::from(*r.end()) + 1)))
+            }
+            Self::Stepped { start, step, count } => Some((*start, *step, *count)),
+            _ => None,
+        }
+    }
+
+    /// `skip(n)` or `step_by(n)` of an integer range with no other stage,
+    /// computed in O(1) (`(0..=Int.MAX).step_by(Int.MAX)` has two items).
+    pub(crate) fn jump(&self, op: &str, n: u64) -> Option<Self> {
+        let (start, step, count) = self.progression()?;
+        let (start, step, count) = match op {
+            "skip" => {
+                let skipped = n.min(count);
+                let start = i128::from(start) + i128::from(skipped) * i128::from(step);
+                // An empty remainder keeps the last start, which is in range.
+                let start = i64::try_from(start).unwrap_or(start.signum() as i64 * i64::MAX);
+                (start, step, count - skipped)
+            }
+            "step_by" => (start, step.saturating_mul(n), count.div_ceil(n)),
+            _ => return None,
+        };
+        Some(Self::Stepped { start, step, count })
+    }
+
     pub fn pipeline(self) -> Arc<Pipeline> {
         Arc::new(Pipeline {
             source: self,
@@ -350,12 +392,17 @@ pub struct Pipeline {
 #[derive(Clone)]
 pub enum Stage {
     Enumerate(i64),
+    /// The running accumulator and the step function (ADR 0115).
+    Scan(Value, Value),
     Map(Value),
     Filter(Value),
     FilterMap(Value),
     SkipWhile(Option<Value>),
     TakeWhile(Value),
-    StepBy { step: u64, remaining: u64 },
+    StepBy {
+        step: u64,
+        remaining: u64,
+    },
     Skip(u64),
     Take(u64),
 }
@@ -472,10 +519,20 @@ impl fmt::Display for Value {
                 shiki_syntax::Numeric::Quantity(unit) => {
                     let x = d.values[0];
                     if x != 0.0 && x.is_finite() && !(1e-6..1e9).contains(&x.abs()) {
-                        write!(f, "{x:e} {unit}")
+                        write!(f, "{x:e}")?;
                     } else {
-                        write!(f, "{x} {unit}")
+                        write!(f, "{x}")?;
                     }
+                    // A ratio of like quantities is a plain number.
+                    if unit.exponents == [0; 7] {
+                        Ok(())
+                    } else {
+                        write!(f, " {unit}")
+                    }
+                }
+                shiki_syntax::Numeric::Tensor(dt, _) if *dt != shiki_syntax::Dtype::F64 => {
+                    let values: Vec<f64> = d.values.iter().map(|x| dt.shortest(*x)).collect();
+                    write!(f, "{} {values:?}", d.spec)
                 }
                 ty => write!(f, "{ty} {:?}", d.values),
             },
@@ -484,7 +541,8 @@ impl fmt::Display for Value {
                 Unit => f.write_str("()"),
                 Int(i) => i.fmt(f),
                 Fixed(n) => n.fmt(f),
-                Narrow(_, n) | Float(n) => n.fmt(f),
+                Narrow(dt, n) => dt.shortest(*n).fmt(f),
+                Float(n) => n.fmt(f),
                 Bool(b) => b.fmt(f),
                 String(s) => s.fmt(f),
                 Char(c) => c.fmt(f),
@@ -622,6 +680,13 @@ fn overflow(span: Span) -> Diagnostic {
     Diagnostic::new("SHK-R001", span, "integer overflow")
 }
 
+/// Nesting depth of a compound value before `SHK-R005` (ADR 0117). Native
+/// programs run on a thread whose stack holds this depth; the browser
+/// build keeps the smaller limit its fixed WebAssembly stack allows.
+#[cfg(not(target_family = "wasm"))]
+pub const VALUE_DEPTH_LIMIT: usize = 100_000;
+#[cfg(target_family = "wasm")]
+pub const VALUE_DEPTH_LIMIT: usize = 512;
 impl Value {
     #[inline]
     pub fn shallow_depth(&self) -> usize {
@@ -646,7 +711,7 @@ impl Value {
     // equality, formatting and drop independently of the function call stack.
     pub fn depth<'a>(children: impl Iterator<Item = &'a Value>, span: Span) -> Fallible<usize> {
         let depth = 1 + children.map(Self::shallow_depth).max().unwrap_or(0);
-        if depth > 512 {
+        if depth > VALUE_DEPTH_LIMIT {
             return Err(Diagnostic::new(
                 "SHK-R005",
                 span,
@@ -974,7 +1039,7 @@ impl Value {
     pub fn assign_place(&mut self, path: &[Step<'_>], item: Value, span: Span) -> Fallible<()> {
         // The item gains one level per projection. Below this bound no
         // container on the path can exceed the limit.
-        if item.shallow_depth() + path.len() > 512 {
+        if item.shallow_depth() + path.len() > VALUE_DEPTH_LIMIT {
             return Err(Diagnostic::new(
                 "SHK-R005",
                 span,
@@ -1015,9 +1080,11 @@ impl Value {
                 let before = xs[j].shallow_depth();
                 xs[j].write_place(rest, item, span)?;
                 let after = xs[j].shallow_depth();
+                // Rescan the siblings only when the deepest element got
+                // shallower; an update at the same depth is O(1).
                 if after >= *depth {
                     *depth = after + 1;
-                } else if before + 1 == *depth {
+                } else if after < before && before + 1 == *depth {
                     *depth = Self::depth(xs.iter(), span)?;
                 }
             }
@@ -1032,7 +1099,7 @@ impl Value {
                 let after = m.values[idx].shallow_depth();
                 if after >= *depth {
                     *depth = after + 1;
-                } else if before + 1 == *depth {
+                } else if after < before && before + 1 == *depth {
                     *depth = Self::depth(m.values.iter(), span)?;
                 }
             }
@@ -1070,7 +1137,7 @@ impl Value {
                 let after = xs[j].shallow_depth();
                 if after >= *depth {
                     *depth = Self::depth(std::iter::once(&xs[j]), span)?;
-                } else if before + 1 == *depth {
+                } else if after < before && before + 1 == *depth {
                     *depth = Self::depth(xs.iter(), span)?;
                 }
             }
@@ -1331,27 +1398,17 @@ impl Value {
         if let (Self::Data(d), Lit(Float(x))) | (Lit(Float(x)), Self::Data(d)) = (&self, &other) {
             return Ok(d.scale(op, *x));
         }
-        if let (Self::Data(a), Self::Data(b)) = (&self, &other) {
-            return a.binary(op, b, span);
-        }
         if matches!(op, "<" | "<=" | ">" | ">=") {
-            let order = match (self, other) {
-                (Lit(Int(a)), Lit(Int(b))) => a.partial_cmp(&b),
-                (Lit(Fixed(a)), Lit(Fixed(b))) => a.partial_cmp(&b),
-                (Lit(Narrow(_, a)), Lit(Narrow(_, b))) => a.partial_cmp(&b),
-                (a, b) if a.float().is_some() => {
-                    a.float().unwrap().partial_cmp(&b.float().unwrap())
-                }
-                (Lit(Char(a)), Lit(Char(b))) => a.partial_cmp(&b),
-                (Lit(String(a)), Lit(String(b))) => a.partial_cmp(&b),
-                _ => unreachable!("checked comparison"),
-            };
+            let order = partial_order(&self, &other);
             return Ok(Lit(Bool(order.is_some_and(|o| match op {
                 "<" => o.is_lt(),
                 "<=" => o.is_le(),
                 ">" => o.is_gt(),
                 _ => o.is_ge(),
             }))));
+        }
+        if let (Self::Data(a), Self::Data(b)) = (&self, &other) {
+            return a.binary(op, b, span);
         }
         Ok(Lit(match (self, other) {
             (Lit(Fixed(a)), Lit(Fixed(b))) => {
@@ -1407,6 +1464,33 @@ impl Value {
             (a, b) if a.float().is_some() => return Ok(crate::autodiff::binary(op, &a, &b)),
             _ => unreachable!("checked binary operator"),
         }))
+    }
+}
+
+/// The order of `<`, `<=`, `>` and `>=`. Tuples compare field by field from
+/// the left and quantities of one unit by value (ADR 0115); a NaN anywhere
+/// on the deciding path leaves the pair unordered, as in Rust.
+fn partial_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    use Literal::*;
+    use Value::Lit;
+    match (a, b) {
+        (Lit(Int(a)), Lit(Int(b))) => a.partial_cmp(b),
+        (Lit(Fixed(a)), Lit(Fixed(b))) => a.partial_cmp(b),
+        (Lit(Narrow(_, a)), Lit(Narrow(_, b))) => a.partial_cmp(b),
+        (a, b) if a.float().is_some() => a.float().unwrap().partial_cmp(&b.float().unwrap()),
+        (Lit(Char(a)), Lit(Char(b))) => a.partial_cmp(b),
+        (Lit(String(a)), Lit(String(b))) => a.partial_cmp(b),
+        (Value::Data(a), Value::Data(b)) => a.values[0].partial_cmp(&b.values[0]),
+        (Value::Variant(tag, xs, _), Value::Variant(_, ys, _)) if tag == shiki_syntax::TUPLE => {
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                match partial_order(x, y)? {
+                    std::cmp::Ordering::Equal => {}
+                    order => return Some(order),
+                }
+            }
+            Some(xs.len().cmp(&ys.len()))
+        }
+        _ => unreachable!("checked comparison"),
     }
 }
 
