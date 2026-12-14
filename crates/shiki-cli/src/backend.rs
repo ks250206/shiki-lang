@@ -236,10 +236,14 @@ const wasi=new WASI({version:'preview1',args:['shiki'],env:{SHIKI_RUNTIME_SPANS:
 const instance=new WebAssembly.Instance(workerData.module,{wasi_snapshot_preview1:wasi.wasiImport});
 if(instance.exports.shiki_abi_version()!==workerData.abi)throw Error('unsupported Shiki ABI');
 let code;
+const sp=instance.exports.__stack_pointer;
+const top=sp?.value;
 try{code=wasi.start(instance);}catch(e){
  // The host stack (RangeError) or the linear-memory stack (an access
- // below the module's memory) ran out.
+ // below the module's memory) ran out. Rewind the linear-memory stack
+ // first: the site reader runs on it too.
  if(!(e instanceof RangeError||e instanceof WebAssembly.RuntimeError&&/memory access out of bounds/.test(e.message)))throw e;
+ if(sp)sp.value=top;
  const site=instance.exports.shiki_depth_site;
  let at=[];
  try{at=site?[0,1,2].map(i=>site(i)):[];}catch{}
@@ -249,9 +253,12 @@ try{code=wasi.start(instance);}catch(e){
 }
 parentPort.postMessage(code);
 `,{eval:true,workerData:{module:moduleWasm,abi:Number(process.argv[3])},
-  resourceLimits:{stackSizeMb:256},stdout:false,stderr:false});
+  resourceLimits:{stackSizeMb:256},stdout:true,stderr:true});
+ // WASI writes to the inherited descriptors directly. Neither thread
+ // opens process.stdout or process.stderr: Node would switch a pipe to
+ // non-blocking mode, and a large write would then fail with EAGAIN.
  worker.on('message',code=>{process.exitCode=code;});
- worker.on('error',e=>{console.error(e);process.exitCode=1;});
+ worker.on('error',e=>{require('node:fs').writeSync(2,String(e?.stack??e)+'\n');process.exitCode=1;});
 }
 "#;
 // Generated programs never inherit a Shiki project's Cargo manifest or
@@ -355,6 +362,9 @@ fn compile_program(
         // The linear-memory stack holds the deepest calls and values the
         // limits allow (ADR 0153). Unused pages are never touched.
         compiler.arg(format!("-Clink-arg=-zstack-size={WASM_STACK}"));
+        // The runner rewinds the exhausted stack before it reads the site
+        // of a depth trap (ADR 0153).
+        compiler.arg("-Clink-arg=--export=__stack_pointer");
     }
     let result = compiler
         .output()

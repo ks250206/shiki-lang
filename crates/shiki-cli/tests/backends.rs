@@ -1985,6 +1985,44 @@ fn main() effects { Console } {
     }
 }
 
+/// `shiki run --target wasm` writes a large output through a pipe in full,
+/// and reports an exhausted linear-memory stack as a located SHK-R005
+/// without a backend error (ADR 0153).
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn wasm_runner_writes_large_output_and_locates_stack_exhaustion() {
+    let dir = tempdir().unwrap();
+    let big = dir.path().join("big.shiki");
+    fs::write(
+        &big,
+        "fn main() effects { Console } {\n  let mut xs: Array[Int] = []\n  for i in 0..<300000 { xs = xs.push(i) }\n  println(xs)\n  println(\"END\")\n}\n",
+    )
+    .unwrap();
+    let run =
+        |path: &std::path::Path, target| cli(&["run", path.to_str().unwrap(), "--target", target]);
+    let wasm = run(&big, "wasm");
+    let reference = run(&big, "interpreter");
+    assert!(wasm.status.success(), "{wasm:?}");
+    assert!(wasm.stdout.len() > 1 << 20);
+    assert_eq!(wasm.stdout, reference.stdout);
+    // A deep value shown at the bottom of a deep recursion needs more
+    // linear-memory stack than the module has.
+    let deep = dir.path().join("deep.shiki");
+    fs::write(
+        &deep,
+        "enum L { Nil, Cons(Int, L) }\nfn build(n: Int) -> L {\n  let mut l = L.Nil\n  for i in 0..<n { l = L.Cons(i, l) }\n  l\n}\nfn rec(n: Int, l: L) -> Int { if n == 0 { l.to_string().len() } else { rec(n - 1, l) } }\nfn main() effects { Console } {\n  println(rec(9990, build(9990)))\n}\n",
+    )
+    .unwrap();
+    let wasm = run(&deep, "wasm");
+    assert_eq!(wasm.status.code(), Some(1), "{wasm:?}");
+    let stderr = String::from_utf8_lossy(&wasm.stderr);
+    assert!(
+        stderr.contains("deep.shiki:7:4: error[SHK-R005]: call depth limit exceeded"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("SHK-B002"), "{stderr}");
+}
+
 /// A WASI module has the interpreter's call depth limit (10,000) on both the
 /// direct path and the full runtime, and a value depth limit of 10,000
 /// (ADR 0153). `shiki run --target wasm` gives the module a large stack.
