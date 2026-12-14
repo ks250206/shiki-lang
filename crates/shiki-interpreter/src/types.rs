@@ -1940,7 +1940,7 @@ impl Globals<'_> {
             ));
         }
         if let Some(variant) = payload {
-            let short = variant.rsplit("::").next().unwrap();
+            let short = shiki_syntax::variant_name(variant);
             return Err(Diagnostic::new(
                 "SHK-T002",
                 span,

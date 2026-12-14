@@ -256,5 +256,27 @@ fn rust_records_and_variants_return_distinct_boundary_errors() {
     run(dir, exe.to_str().unwrap(), &[]);
 }
 
+#[test]
+fn variants_shared_by_two_enums_cross_the_boundary_as_written() {
+    // `Red` is scoped to each enum inside (#183); bindings name it `Red`.
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("entry.shiki"),
+        "pub enum Color { Red, Green }\npub enum Light { Red, Yellow }\npub fn echo(x: Color) -> Color { x }\n",
+    )
+    .unwrap();
+    success(cli(
+        dir,
+        &["entry.shiki", "--bindings", "python", "-o", "colors.py"],
+    ));
+    let bindings = fs::read_to_string(dir.join("colors.py")).unwrap();
+    assert!(
+        bindings.contains(r#"[["Red",[]],["Green",[]]]"#),
+        "{bindings}"
+    );
+    assert!(!bindings.contains("Color@"), "{bindings}");
+}
+
 #[path = "interop/wasm_adt.rs"]
 mod wasm_adt;

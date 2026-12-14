@@ -351,3 +351,28 @@ fn selected_names_keep_variants_and_associated_functions() {
         "7\n(Rect { w: 5 }, Holder { v: 3 }, [N, S], Pt(1, 2))\n"
     );
 }
+
+#[test]
+fn local_shared_variants_leave_imported_enums_alone() {
+    // `Red` is shared by two local enums, but `Remote.Red` and `Solo.Red`
+    // name the imported enums' own variants: `Solo` does not scope `Red` in
+    // its module, and `Remote` shares it with `Pal` there.
+    let other = "pub enum Solo { Red, Gray }";
+    let palette = "pub enum Remote { Red, Blue }
+        pub enum Pal { Red, Green }";
+    let entry = "import other.{Solo}
+        import palette.{Remote}
+        enum A { Red, X }
+        enum B { Red, Y }
+        fn main() effects { Console } {
+          let s = Solo.Red
+          let r = Remote.Red
+          let n = match s { Solo.Red => 1, Solo.Gray => 2 }
+          let m = match r { Remote.Red => 1, Remote.Blue => 2 }
+          println((s, r, n, m, A.Red, B.Red))
+        }";
+    assert_eq!(
+        run(entry, &[("other", other), ("palette", palette)]).unwrap(),
+        "(Red, Red, 1, 1, Red, Red)\n"
+    );
+}

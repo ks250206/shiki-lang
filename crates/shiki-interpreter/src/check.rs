@@ -6196,15 +6196,16 @@ impl Checker<'_> {
                         ),
                     ));
                 }
-                let tag_short = tag.rsplit("::").next().unwrap();
+                // `Color@Red` (#183) is written `Red`.
+                let tag_short = shiki_syntax::variant_name(tag);
                 variants
                     .iter()
-                    .position(|v| v == tag || v.rsplit("::").next().unwrap() == tag_short)
+                    .position(|v| v == tag || shiki_syntax::variant_name(v) == tag_short)
             } else {
-                let key_short = key.text.rsplit("::").next().unwrap();
+                let key_short = shiki_syntax::variant_name(&key.text);
                 variants
                     .iter()
-                    .position(|v| v == &key.text || v.rsplit("::").next().unwrap() == key_short)
+                    .position(|v| v == &key.text || shiki_syntax::variant_name(v) == key_short)
             };
             let Some(ord) = ord else {
                 return Err(Diagnostic::new(
@@ -6223,7 +6224,7 @@ impl Checker<'_> {
                     key.span,
                     format!(
                         "duplicate variant '{}' in EnumMap",
-                        variants[ord].rsplit("::").next().unwrap()
+                        shiki_syntax::variant_name(&variants[ord])
                     ),
                 ));
             }
@@ -6235,7 +6236,7 @@ impl Checker<'_> {
             .iter()
             .enumerate()
             .filter(|(i, _)| !seen[*i])
-            .map(|(_, v)| v.rsplit("::").next().unwrap())
+            .map(|(_, v)| shiki_syntax::variant_name(v))
             .collect();
         if !missing.is_empty() {
             let list = missing

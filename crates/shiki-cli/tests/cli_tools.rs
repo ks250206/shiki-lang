@@ -397,3 +397,33 @@ fn usage_status_is_preserved_with_structured_diagnostics() {
     let error: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
     assert!(error["message"].as_str().unwrap().contains("--output"));
 }
+
+#[test]
+fn value_enums_with_variants_shared_by_two_enums_use_their_written_names() {
+    // `V` is scoped to `Scale` because `Probe` declares it too (#183); the
+    // command line still reads and lists `V`.
+    let source = r#"
+import std.cli as cli
+
+enum Scale { V, MilliV }
+enum Probe { V, A }
+
+@command(name = "measure")
+struct Args {
+  @arg(long = "unit", default = "V")
+  unit: Scale,
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let args: Args = (await cli.parse())?
+  println(args.unit)
+  Ok(())
+}
+"#;
+    assert_eq!(success(run(source, &[])), "V\n");
+    assert_eq!(success(run(source, &["--unit", "MilliV"])), "MilliV\n");
+    usage_error(
+        run(source, &["--unit", "A"]),
+        "[possible values: V, MilliV]",
+    );
+}

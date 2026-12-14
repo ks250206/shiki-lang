@@ -35,10 +35,10 @@ fn main() effects { Console } {
 
 ### 列挙子の名前空間（#183）
 
-同じモジュールの 2 つ以上の列挙型が同じ名前の列挙子を宣言してよい。構文解析器はファイルの列挙型の宣言を先に調べ、そのような列挙子をモジュールの値の名前空間で `Enum@Tag` として登録する。修飾した使用（`Light.Red`、impl の中の `Self.Red`、`Light.Rect { .. }`、パターン）はすべてこの名前を指し、他のモジュールから `pal.Light.Red` と書く場合はリンカーが同じ名前に解決する。名前が衝突しない列挙子は従来どおり修飾せずに書ける。
+同じモジュールの 2 つ以上の列挙型が同じ名前の列挙子を宣言してよい。構文解析器はファイルの列挙型の宣言を先に調べ、そのような列挙子をモジュールの値の名前空間で `Enum@Tag` として登録する。修飾した使用（`Light.Red`、impl の中の `Self.Red`、`Light.Rect { .. }`、パターン）はすべてこの名前を指し、他のモジュールから `pal.Light.Red` と書く場合はリンカーが同じ名前に解決する。構文解析器がこの名前に置き換えるのは、そのファイルで宣言した列挙型の列挙子だけである。`import other.{Remote}` で選んだ列挙型の `Remote.Red` は、ファイル内の別の列挙型が `Red` を共有していても置き換えず、リンカーが `other` での名前に解決する。名前が衝突しない列挙子は従来どおり修飾せずに書ける。
 
 - 修飾しない `Red` は、どの列挙型か決まらないため SHK-N001「variant 'Red' is declared by several enums; write Color.Red or Light.Red」とする。型から推論して選ぶことはしない（パターンと式で規則を同じにするため）。
-- 値の表示、JSON などの直列化、`EnumSet`・`EnumMap` の表示は修飾しない `Red` を使う（`Enum@` の部分は内部の名前で、表示しない）。診断では、未知の列挙子に対する候補の一覧（`expected one of 'Light.Red' or 'Light.Yellow'`）も含めて `Light.Red` と書く。
+- 値の表示、JSON などの直列化、`EnumSet`・`EnumMap` の表示は修飾しない `Red` を使う（`Enum@` の部分は内部の名前で、表示しない）。診断では、未知の列挙子に対する候補の一覧（`expected one of 'Light.Red' or 'Light.Yellow'`）も含めて `Light.Red` と書く。外部に見える名前もすべて `Red` である。`EnumSet`・`EnumMap` の JSON と、構造化出力に渡す JSON Schema（`enum` と `required`）、CLI の値の列挙型（`--unit V` と `possible values`）、他の言語へのバインディング、LSP の補完、`EnumMap` のリテラルの診断（`missing variant 'Red'`）がこれに当たる。`EnumMap[Color, Int]` のリテラルは `EnumMap { Red: 1, Green: 2 }` と書ける。
 - 実行時の値は従来どおり列挙子の名前だけを持ち、メソッドの呼び出しはその名前から型を決める。`Enum@Tag` の名前はモジュールの中で一意なので、この仕組みを変えずに済む。
 
 ### 原点のずれた温度（#190）

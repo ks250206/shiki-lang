@@ -261,10 +261,12 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
     // declared in this file (ADR 0120): variant name to enum name.
     let mut record_variants = std::collections::HashMap::new();
     // Variant names declared by more than one enum of this file (#183):
-    // each is scoped to its enum as `Enum.Variant` and is written qualified.
+    // each is scoped to its enum and is written qualified. The set holds
+    // `Enum@Tag` for those enums only, so an imported enum's `Remote.Red`
+    // keeps its own module's name.
     let mut scoped_variants = std::collections::HashSet::new();
     if source.contains("enum") {
-        let mut declared: std::collections::HashMap<&str, usize> = Default::default();
+        let mut declared: std::collections::HashMap<&str, Vec<&str>> = Default::default();
         let words: Vec<&str> = tokens
             .iter()
             .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
@@ -297,7 +299,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
                     // directly inside the enum's braces.
                     tag if depth == 1 && tag.starts_with(char::is_uppercase) => {
                         if tags.insert(tag) {
-                            *declared.entry(tag).or_default() += 1;
+                            declared.entry(tag).or_default().push(owner);
                         }
                     }
                     "{" | "(" | "[" => {
@@ -322,13 +324,18 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
                 i += 1;
             }
         }
+        let shared: std::collections::HashSet<&str> = declared
+            .iter()
+            .filter(|(_, owners)| owners.len() > 1)
+            .map(|(tag, _)| *tag)
+            .collect();
         scoped_variants.extend(
             declared
-                .into_iter()
-                .filter(|&(_, n)| n > 1)
-                .map(|(tag, _)| tag.to_owned()),
+                .iter()
+                .filter(|(_, owners)| owners.len() > 1)
+                .flat_map(|(tag, owners)| owners.iter().map(move |o| format!("{o}@{tag}"))),
         );
-        record_variants.retain(|tag, _| !scoped_variants.contains(tag));
+        record_variants.retain(|tag, _| !shared.contains(tag.as_str()));
     }
     // `struct P(Int, Int)` and `struct U` (#216): calls and patterns of
     // these names build and match the record, whose fields are `0`, `1`...
@@ -1195,8 +1202,9 @@ fn declarations(
                     let tag = name.text.clone();
                     // A name shared with another enum of this file is keyed
                     // `Enum@Tag` (#183); values display only the tag.
-                    if p.scoped_variants.contains(&tag) {
-                        name.text = format!("{}@{tag}", owner.text);
+                    let scoped = format!("{}@{tag}", owner.text);
+                    if p.scoped_variants.contains(&scoped) {
+                        name.text = scoped;
                     }
                     if let Some(attrs) = v_serde {
                         serde_variants.insert(name.text.clone(), attrs);
@@ -4879,11 +4887,13 @@ impl<'a> Parser<'a> {
         Ok(name)
     }
 
-    /// `Owner.Tag`, or `Owner.Owner@Tag` when several enums of this file
-    /// declare `Tag` (#183): the variant is keyed by its enum, and every
-    /// backend takes the part after the last `.` as its runtime tag.
+    /// `Owner.Tag`, or `Owner.Owner@Tag` when `Owner` is one of several
+    /// enums of this file that declare `Tag` (#183): the variant is keyed by
+    /// its enum, and every backend takes the part after the last `.` as its
+    /// runtime tag. An imported owner is left to the linker, which knows
+    /// whether its module scopes the tag.
     fn scoped_tag(&self, owner: &str, tag: &str) -> String {
-        if !owner.contains("::") && self.scoped_variants.contains(tag) {
+        if !owner.contains("::") && self.scoped_variants.contains(&format!("{owner}@{tag}")) {
             format!("{owner}.{owner}@{tag}")
         } else {
             format!("{owner}.{tag}")

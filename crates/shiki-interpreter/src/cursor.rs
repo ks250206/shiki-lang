@@ -50,6 +50,7 @@ impl<P> Cursor<P> {
                     | Source::Chars(_)
                     | Source::Range(_)
                     | Source::Inclusive(_)
+                    | Source::Fixed(..)
                     | Source::Stepped { .. }
             )
             && source

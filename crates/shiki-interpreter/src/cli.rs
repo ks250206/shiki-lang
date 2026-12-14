@@ -38,8 +38,10 @@ pub(crate) enum Scalar {
     Choice(Vec<String>),
 }
 
+/// The name a user writes for a type or variant: no module prefix, and a
+/// variant scoped to its enum (`Color@Red`, #183) is `Red`.
 pub(crate) fn local(name: &str) -> &str {
-    name.rsplit("::").next().unwrap()
+    shiki_syntax::variant_name(name)
 }
 
 fn kebab(name: &str) -> String {

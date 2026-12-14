@@ -113,4 +113,10 @@ fn main() effects { Console } {
   println((t, w))
   let ns = [1, 2, 3]
   println((ns[0..=1], "abc"[1..=1], ns[1..=0]))
+  // A reversed fixed-width range is walked from its end, not buffered.
+  let top: Array[U64] = (0u64..=U64.MAX).rev().take(2).collect()
+  let evens: Array[U8] = (0u8..<10u8).rev().map(fn(x: U8) -> U8 { x * 2u8 }).filter(fn(x: U8) -> Bool { x > 4u8 }).collect()
+  let low: Array[I8] = (I8.MIN..=I8.MAX).rev().take(3).collect()
+  let none: Array[U8] = (5u8..<5u8).rev().collect()
+  println((top, evens, low, none))
 }

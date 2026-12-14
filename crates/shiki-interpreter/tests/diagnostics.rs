@@ -1103,3 +1103,40 @@ fn review_findings_name_the_user_program() {
     let checked = check(&program).unwrap();
     assert_eq!(checked.redundant_arms().len(), 1);
 }
+
+#[test]
+fn enum_collections_name_variants_shared_by_two_enums_as_written() {
+    // `Red` is scoped to each enum (#183); messages show `Red`, and an
+    // EnumMap of Color takes the key `Red`.
+    let enums = "enum Color { Red, Green }\nenum Light { Red, Yellow }\n";
+    let program = |body: &str| format!("{enums}fn main() effects {{ Console }} {{\n{body}\n}}");
+    assert_eq!(
+        message(&program(
+            "  let m: EnumMap[Color, Int] = EnumMap { Color.Green: 2 }"
+        )),
+        (
+            "SHK-T002",
+            "missing variant 'Red' in EnumMap for Color".into()
+        )
+    );
+    assert_eq!(
+        message(&program(
+            "  let m: EnumMap[Color, Int] = EnumMap { Color.Red: 1, Color.Red: 2, Color.Green: 3 }"
+        )),
+        ("SHK-N002", "duplicate variant 'Red' in EnumMap".into())
+    );
+    assert_eq!(
+        run_output(&program(
+            "  let m: EnumMap[Color, Int] = EnumMap { Red: 1, Green: 2 }\n  println(m)"
+        )),
+        "EnumMap{Red: 1, Green: 2}\n"
+    );
+    let payload = "enum Color { Red, Green(Int) }\nenum Light { Red, Green }\nfn main() {\n  let s: EnumSet[Color] = EnumSet.empty()\n}";
+    assert_eq!(
+        message(payload),
+        (
+            "SHK-T002",
+            "EnumSet requires a unit-only enum; 'Color' has payload variant 'Green'".into()
+        )
+    );
+}

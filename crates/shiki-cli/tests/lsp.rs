@@ -1636,3 +1636,14 @@ fn references_to_a_tuple_struct_name_skip_its_positional_fields() {
         "{result:?}"
     );
 }
+
+#[test]
+fn variant_completion_shows_variants_shared_by_two_enums_as_written() {
+    // `Red` is scoped to each enum (#183); completion offers `Red`.
+    let text =
+        "enum Color { Red, Green }\nenum Light { Red, Yellow }\nfn main() {\n  let c = Color.";
+    assert_eq!(
+        completion_labels(text, json!({"line":3,"character":16})),
+        vec!["Green", "Red"]
+    );
+}
