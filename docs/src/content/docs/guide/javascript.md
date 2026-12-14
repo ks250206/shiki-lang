@@ -100,6 +100,8 @@ console.log(await energy(Promise.resolve(3n), 4n));
 
 生成コードの中の `Int` の計算は、値が安全な整数の範囲にあるあいだは `number` で行い、範囲を超えると `BigInt` に切り替えます。結果とオーバーフローの検査は他の実行先と同じで、JavaScript との受け渡しでは常に `bigint` です（[ADR 0126](https://github.com/ks250206/shiki-lang/blob/main/specification/0126-javascript-integer-fast-path.md)）。
 
+呼び出しの深さの上限はインタプリタと同じ 10,000、値の入れ子の深さの上限は 1,000 です。`node` の既定のスタックでは単純な再帰でもおよそ 4,000 段で尽き、そのときは最後に呼び出した関数の位置で `SHK-R005` になります。深い再帰が必要なら `node --stack-size=4000 app.mjs` のようにスタックを大きくします（[ADR 0129](https://github.com/ks250206/shiki-lang/blob/main/specification/0129-javascript-depth-limits.md)）。
+
 `async fn` の引数には値のほか `Promise` も渡せます。すべての引数が解決されると型と[事前条件](../contracts/)を検査して計算を始めます。戻り値は `Promise` です。引数の拒否や契約違反も拒否として伝わるので `try` と `await` で処理します。`Task.join` の結果は呼び出した順に並びます。
 
 ## TypeScript から使う

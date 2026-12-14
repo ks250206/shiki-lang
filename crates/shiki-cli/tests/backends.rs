@@ -192,6 +192,12 @@ fn built_artifacts_report_runtime_errors_with_source_positions() {
             "imported.shiki",
             "import checks\nfn main() effects { Console } {\n  println(checks.check(3))\n  println(checks.check(12))\n}\n",
         ),
+        // Unbounded recursion: JavaScript reports its exhausted engine stack
+        // as the call depth limit at the same function (ADR 0129).
+        (
+            "recursion.shiki",
+            "fn down(n: Int) -> Int { 1 + down(n + 1) }\nfn main() effects { Console } {\n  println(\"start\")\n  println(down(0))\n}\n",
+        ),
         (
             "result.shiki",
             "fn main() -> Result[Unit, String] effects { Console } {\n  println(\"ran\")\n  Err(\"bad\")\n}\n",

@@ -6,6 +6,7 @@ function fail(span, code, message) {
 // `shiki run` does, as `path:line:column: error[CODE]: message`, and sets
 // the exit code. Other exceptions propagate unchanged.
 function reportFailure(e, sources) {
+  e = overflow(e);
   if (typeof e?.code !== "string" || !e.code.startsWith("SHK-") || typeof e.span !== "string") throw e;
   const [file, start] = e.span.split(":").map(Number);
   const line = locate(sources, file, start, e.span) + e.message.slice(e.span.length) + "\n";
@@ -13,6 +14,11 @@ function reportFailure(e, sources) {
     globalThis.process.stderr.write(line);
     globalThis.process.exitCode = 1;
   } else console.error(line.slice(0, -1));
+}
+// A RangeError from an exhausted engine stack becomes SHK-R005.
+function overflow(e) {
+  if (!(e instanceof RangeError) || e.code || !/call stack|recursion/i.test(e.message)) return e;
+  return Object.assign(new Error(entered + ": error[SHK-R005]: call depth limit exceeded"), { code: "SHK-R005", span: entered });
 }
 // `path:line:column` of a byte offset: the column counts characters.
 function locate(sources, file, byte, fallback) {
@@ -33,8 +39,17 @@ function locate(sources, file, byte, fallback) {
   for (let k = before(wide, ([at]) => at < lines[row]); k < wide.length && wide[k][0] < byte; k++) extra += wide[k][1];
   return path + ":" + (row + 1) + ":" + (byte - lines[row] - extra + 1);
 }
+// Active calls share the interpreter's limit (ADR 0129). The engine's own
+// stack can run out first; `overflow` then reports SHK-R005 at the
+// function entered last instead of a RangeError. Values nest at most
+// VALUE_LIMIT deep, which display, equality and hashing reach by
+// recursion within the engine's default stack.
+const CALL_LIMIT = 10000;
+const VALUE_LIMIT = 1000;
+let entered = "0:0:0";
 function enter(parent, span) {
-  if (parent.depth >= 512) fail(span, "SHK-R005", "call depth limit exceeded");
+  if (parent.depth >= CALL_LIMIT) fail(span, "SHK-R005", "call depth limit exceeded");
+  entered = span;
   return { parent, depth: parent.depth + 1, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host };
 }
 function decrease(value, previous, span) {
@@ -51,6 +66,7 @@ function begin(ctx, fn, value, span) {
 function echo(ctx, value, newline, span, error = false, shape = undefined) {
   try { (error ? (ctx.error ?? writeError) : ctx.emit)(display(value, shape) + (newline ? "\n" : ""), ctx, span); }
   catch (e) {
+    e = overflow(e);
     if (e.code?.startsWith?.("SHK-")) throw e;
     fail(span, "SHK-R006", e.message);
   }
@@ -94,7 +110,7 @@ const depth = Symbol("depth");
 function aggregate(value, parts, span) {
   let max = 0;
   for (const part of parts) max = Math.max(max, part?.[depth] ?? 0);
-  if (max >= 512) fail(span, "SHK-R005", "value depth limit exceeded");
+  if (max >= VALUE_LIMIT) fail(span, "SHK-R005", "value depth limit exceeded");
   value[depth] = max + 1;
   return value;
 }
@@ -102,7 +118,7 @@ function array(values, span) { return aggregate(values, values, span); }
 // Raise the depth of `value` after storing `part` in it (see aggregate).
 function deepen(value, part, span) {
   const d = part?.[depth] ?? 0;
-  if (d >= 512) fail(span, "SHK-R005", "value depth limit exceeded");
+  if (d >= VALUE_LIMIT) fail(span, "SHK-R005", "value depth limit exceeded");
   if (d + 1 > value[depth]) value[depth] = d + 1;
   return value;
 }
@@ -1062,7 +1078,7 @@ function childCursor(ctx, span) {
 }
 function invoke(ctx, fn, span, ...args) {
   // Closures report the call site. Named functions check at their definition.
-  if (ctx.depth >= 512 && fn[depth]) fail(span, "SHK-R005", "call depth limit exceeded");
+  if (ctx.depth >= CALL_LIMIT && fn[depth]) fail(span, "SHK-R005", "call depth limit exceeded");
   return fn(ctx, ...args);
 }
 function reduceNumbers(ctx, values, op, bits, dtype, span) {

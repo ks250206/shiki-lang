@@ -148,7 +148,7 @@ fn run(module: &Module, policy: Option<&str>, args: &[String]) -> Fallible<()> {
 import {{ writeFileSync }} from "node:fs";
 writeOutput = text => writeFileSync(1, text);
 writeError = text => writeFileSync(2, text);
-try {{ {main} }} catch (e) {{ console.error(e.message); process.exitCode = 1; }}
+try {{ {main} }} catch (e) {{ console.error(overflow(e).message); process.exitCode = 1; }}
 "#,
         module.code
     );

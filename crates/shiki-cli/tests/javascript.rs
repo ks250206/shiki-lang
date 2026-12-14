@@ -609,12 +609,12 @@ fn main() effects { Console } {
 fn closure_capture_depth_matches_the_interpreter_at_construction() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
-    // A capture-free closure plus 511 snapshots reaches the inclusive limit.
+    // A capture-free closure plus 999 snapshots reaches the inclusive limit.
     // A parameter that shadows the deep value must not capture it.
     for expression in ["fn() { old() }", "fn() { fn() { old() } }", "[old]"] {
         let source = r#"fn main() effects { Console } {
   let mut f = fn() { 0 }
-  for _ in 0..<511 {
+  for _ in 0..<999 {
     let old = f
     f = fn() { old() }
   }
@@ -632,8 +632,8 @@ fn closure_capture_depth_matches_the_interpreter_at_construction() {
                 &["run", "capture.shiki", "--target", target, "--format=json"],
             )
         };
-        // JavaScript keeps the value depth limit of 512; the interpreter
-        // allows 100,000 (ADR 0117).
+        // JavaScript limits value depth to 1,000; the interpreter allows
+        // 100,000 (ADR 0117, ADR 0129).
         let interpreter = run("interpreter");
         assert_eq!(interpreter.stdout, b"42\nafter\n", "{expression}");
         let actual = run("js");
@@ -880,7 +880,7 @@ fn lazy_iterators_retain_the_depth_of_their_source() {
   let s: Set[Int] = Set.new()
   let range = 0..<2
   {seed}
-  for _ in 0..<510 {{
+  for _ in 0..<998 {{
     let old = f
     f = fn() {{ old() }}
   }}
@@ -897,8 +897,8 @@ fn lazy_iterators_retain_the_depth_of_their_source() {
                 &["run", "iter.shiki", "--target", target, "--format=json"],
             )
         };
-        // JavaScript keeps the value depth limit of 512; the interpreter
-        // allows 100,000 (ADR 0117).
+        // JavaScript limits value depth to 1,000; the interpreter allows
+        // 100,000 (ADR 0117, ADR 0129).
         let interpreter = run("interpreter");
         assert_eq!(interpreter.stdout, b"before\nafter\n", "{source}");
         let actual = run("js");
@@ -917,8 +917,9 @@ fn lazy_iterators_retain_the_depth_of_their_source() {
 fn depth_checks_follow_evaluation_order_and_report_closure_call_sites() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
-    // `outcome` is JavaScript's trap; the interpreter's depth limits exceed
-    // JavaScript's 512 (ADR 0117), so it may get further (`reached`).
+    // `outcome` is JavaScript's trap; the interpreter's value depth limit
+    // exceeds JavaScript's 1,000 (ADR 0129), so it may get further
+    // (`reached`).
     let compare = |src: &str, outcome: Option<&str>, reached: Option<&str>| {
         fs::write(dir.join("limits.shiki"), src).unwrap();
         let run = |target| {
@@ -950,13 +951,32 @@ fn depth_checks_follow_evaluation_order_and_report_closure_call_sites() {
             }
         }
     };
+    // Recursion 3,000 deep and a 900-element linked list (#221).
+    compare(
+        "enum L { Nil, Cons(Int, L) }\nfn build(n: Int) -> L { if n == 0 { Nil } else { Cons(n, build(n - 1)) } }\nfn len(l: L) -> Int { match l { Nil => 0, Cons(_, t) => 1 + len(t) } }\nfn count(n: Int) -> Int { if n == 0 { 0 } else { 1 + count(n - 1) } }\nfn main() effects { Console } {let l=build(900)\nprintln(len(l)); println(l == build(900)); println(\"{l}\".len()); println(count(3000))}",
+        None,
+        None,
+    );
+    // 512 nested closure calls now run as in the interpreter. Unbounded
+    // recursion through a closure stops with SHK-R005 on both, at the
+    // limit or where the engine's stack runs out first.
     compare(
         "fn main() {let mut f=fn(){0}\nfor _ in 0..<511 {let old=f; f=fn(){old()}}\nlet v=f()}",
-        Some("SHK-R005"),
+        None,
         None,
     );
     compare(
+        "fn r(f: fn(Int) -> Int, n: Int) -> Int { f(n) + r(f, n + 1) }\nfn main() {let v=r(fn(x: Int) { x }, 0)}",
+        Some("SHK-R005"),
+        Some("SHK-R005"),
+    );
+    compare(
         "fn main(){let mut xs=0..<2\nfor _ in 0..<511 {xs=xs.take(1)}\nlet v=xs.take(-1)}",
+        None,
+        Some("SHK-R007"),
+    );
+    compare(
+        "fn main(){let mut xs=0..<2\nfor _ in 0..<999 {xs=xs.take(1)}\nlet v=xs.take(-1)}",
         Some("SHK-R005"),
         Some("SHK-R007"),
     );
