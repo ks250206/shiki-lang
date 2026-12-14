@@ -502,12 +502,16 @@ fn skip_step_by_and_nth_jump_over_integer_ranges() {
         let evens = (0..<10).step_by(2)
         println(evens.count())
         println(evens.collect())
+        // All 2^64 integers, one more than the jump's u64 count holds.
+        println((Int.MIN..=Int.MAX).step_by(1).rev().take(1).collect())
+        println((Int.MIN..=Int.MAX).skip(0).rev().take(1).collect())
     "#)
     .unwrap();
     assert_eq!(
         out,
         "[0, 9223372036854775807]\n[-9223372036854775808, -1, 9223372036854775806]\n\
          [999999997, 999999998, 999999999]\nSome(9223372036854775807)\n1\n[3, 6, 9]\n\
-         [9, 6, 3]\n[4, 8]\n[]\n44\nSome(7)\nNone\n[-10, 0, 10]\n5\n[0, 2, 4, 6, 8]\n"
+         [9, 6, 3]\n[4, 8]\n[]\n44\nSome(7)\nNone\n[-10, 0, 10]\n5\n[0, 2, 4, 6, 8]\n\
+         [9223372036854775807]\n[9223372036854775807]\n"
     );
 }

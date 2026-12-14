@@ -344,35 +344,41 @@ pub enum Source {
 }
 
 impl Source {
-    /// An integer range as `(first, step, count)`.
-    fn progression(&self) -> Option<(i64, u64, u64)> {
-        let count = |a: i64, b: i128| (b - i128::from(a)).clamp(0, i128::from(u64::MAX)) as u64;
+    /// An integer range as `(first, step, count)`. The count is wide because
+    /// `Int.MIN..=Int.MAX` holds 2^64 integers, one more than `u64` counts.
+    fn progression(&self) -> Option<(i64, u64, u128)> {
+        let count = |a: i64, b: i128| (b - i128::from(a)).max(0) as u128;
         match self {
             Self::Range(r) => Some((r.start, 1, count(r.start, r.end.into()))),
             Self::Inclusive(r) => {
                 Some((*r.start(), 1, count(*r.start(), i128::from(*r.end()) + 1)))
             }
-            Self::Stepped { start, step, count } => Some((*start, *step, *count)),
+            Self::Stepped { start, step, count } => Some((*start, *step, u128::from(*count))),
             _ => None,
         }
     }
 
     /// `skip(n)` or `step_by(n)` of an integer range with no other stage,
     /// computed in O(1) (`(0..=Int.MAX).step_by(Int.MAX)` has two items).
+    /// A result that still holds 2^64 integers (`skip(0)` or `step_by(1)` of
+    /// `Int.MIN..=Int.MAX`) is that whole range, which `Stepped` cannot count.
     pub(crate) fn jump(&self, op: &str, n: u64) -> Option<Self> {
         let (start, step, count) = self.progression()?;
         let (start, step, count) = match op {
             "skip" => {
-                let skipped = n.min(count);
-                let start = i128::from(start) + i128::from(skipped) * i128::from(step);
+                let skipped = u128::from(n).min(count);
+                let start = i128::from(start) + skipped as i128 * i128::from(step);
                 // An empty remainder keeps the last start, which is in range.
                 let start = i64::try_from(start).unwrap_or(start.signum() as i64 * i64::MAX);
                 (start, step, count - skipped)
             }
-            "step_by" => (start, step.saturating_mul(n), count.div_ceil(n)),
+            "step_by" => (start, step.saturating_mul(n), count.div_ceil(u128::from(n))),
             _ => return None,
         };
-        Some(Self::Stepped { start, step, count })
+        Some(match u64::try_from(count) {
+            Ok(count) => Self::Stepped { start, step, count },
+            Err(_) => Self::Inclusive(i64::MIN..=i64::MAX),
+        })
     }
 
     pub fn pipeline(self) -> Arc<Pipeline> {

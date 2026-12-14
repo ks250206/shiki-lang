@@ -23,6 +23,8 @@ fn arrays() effects { Console } {
   println(xs.pop())
   println([1, 2, 3, 4].rotate_left(1))
   println([1, 2, 3, 4].rotate_right(5))
+  // Longer than a JavaScript engine takes as call arguments.
+  println(Array.filled(300000, 1).rotate_left(200000).len())
   println([1, 2, 3].fill(0))
   println([1, 2, 3].split_at(1))
   println([1, 2, 3].is_sorted())

@@ -1086,7 +1086,9 @@ function arrayUpdate(values, op, [a, b], span) {
       const n = BigInt(length);
       let k = Number(((a % n) + n) % n);
       if (op === "rotate_right") k = (length - k) % length;
-      values.push(...values.splice(0, k));
+      // One by one: spreading a long segment into push overflows the
+      // engine's argument limit.
+      for (const x of values.splice(0, k)) values.push(x);
       return values;
     }
   }
