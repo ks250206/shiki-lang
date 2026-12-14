@@ -77,8 +77,9 @@ fn assertion(op: &str, l: V, r: V, s: Span) -> Fallible<()> {
     let ok = l.compare(op, &r, s)?;
     assertion_check(op, ok, &l, &r, s)
 }
+// The interpreter's CALL_DEPTH_LIMIT (ADR 0117).
 fn enter(d: usize, s: Span) -> Fallible<()> {
-    if d >= 512 {
+    if d >= if cfg!(target_family = "wasm") { 512 } else { 10_000 } {
         return Err(Diagnostic::new("SHK-R005", s, "call depth limit exceeded"));
     }
     portable::check(s)
@@ -94,6 +95,17 @@ fn part(v: &V, i: usize) -> &V {
         unreachable!()
     };
     &xs[i]
+}
+/// Run `main` on a thread whose stack holds the deepest calls and values
+/// the limits allow (ADR 0117).
+fn big_stack(main: fn()) {
+    if cfg!(target_family = "wasm") {
+        return main();
+    }
+    let thread = std::thread::Builder::new().stack_size(1 << 30).spawn(main);
+    if let Err(panic) = thread.expect("main thread").join() {
+        std::panic::resume_unwind(panic)
+    }
 }
 thread_local! {
     static CONSOLE: std::cell::RefCell<Vec<operations::Console>> = const { std::cell::RefCell::new(vec![]) };

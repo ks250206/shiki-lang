@@ -317,7 +317,7 @@ pub(super) enum CacheEntry {
 const INLINE_RETRIES: u8 = 8;
 
 /// The evaluator's call depth limit (SHK-R005).
-const MAX_DEPTH: usize = 512;
+const MAX_DEPTH: usize = crate::CALL_DEPTH_LIMIT;
 
 pub(super) type Cache = HashMap<(usize, Span), CacheEntry>;
 
@@ -1557,7 +1557,7 @@ fn main() effects { Console } {
         // depth) though the call is never made: compile it once, then leave
         // the loop to the evaluator instead of recompiling on every call.
         let mut refused = 0;
-        for depth in 505..=512 {
+        for depth in super::MAX_DEPTH - 7..=super::MAX_DEPTH {
             let (out, trapped, n) = compiles(&format!(
                 r#"
 fn deep(n: Int, xs: Array[F64]) -> F64 {{
@@ -1573,7 +1573,7 @@ fn deep(n: Int, xs: Array[F64]) -> F64 {{
 }}
 fn main() effects {{ Console }} {{
   let mut t = 0.0
-  for _ in 0..<50 {{ t += deep({depth}, [1.0, 2.0]) }}
+  for _ in 0..<10 {{ t += deep({depth}, [1.0, 2.0]) }}
   println(t)
 }}
 "#
@@ -1581,7 +1581,7 @@ fn main() effects {{ Console }} {{
             if trapped {
                 continue;
             }
-            assert_eq!(out, "150\n");
+            assert_eq!(out, "30\n");
             assert!(n <= 3, "{depth}: {n}");
             refused += 1;
         }

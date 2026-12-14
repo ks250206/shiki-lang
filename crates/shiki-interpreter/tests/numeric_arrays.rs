@@ -296,10 +296,11 @@ fn rebound_closures_and_changed_captures_are_not_reused() {
 
 #[test]
 fn inlined_closures_respect_the_call_depth_limit() {
-    // Near the 512-frame limit a numeric loop that calls closures must trap
-    // exactly where the tree-walking evaluator does.
+    // Near the call depth limit a numeric loop that calls closures must
+    // trap exactly where the tree-walking evaluator does.
     let mut traps = 0;
-    for n in [505, 508, 509, 510, 511, 512] {
+    let limit = shiki_interpreter::CALL_DEPTH_LIMIT;
+    for n in [limit - 7, limit - 4, limit - 3, limit - 2, limit - 1, limit] {
         let src = format!(
             r#"
 fn deep(n: Int, xs: Array[F64]) -> F64 {{

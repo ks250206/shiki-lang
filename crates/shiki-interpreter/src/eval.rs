@@ -870,7 +870,7 @@ impl Vm<'_> {
         {
             return Ok(v);
         }
-        if self.depth >= 512 {
+        if self.depth >= crate::CALL_DEPTH_LIMIT {
             return Err(Diagnostic::new(
                 "SHK-R005",
                 f.name.span,
@@ -1020,7 +1020,7 @@ impl<'a> Operations for Vm<'a> {
     }
 
     fn resume(&mut self, machine: &mut Self::Producer, span: Span) -> Result<Option<Value>, Exit> {
-        if self.depth >= 512 {
+        if self.depth >= crate::CALL_DEPTH_LIMIT {
             return Err(Diagnostic::new("SHK-R005", span, "call depth limit exceeded").into());
         }
         self.depth += 1;
@@ -1062,7 +1062,7 @@ impl<'a> Operations for Vm<'a> {
             }
             Value::NamedFn(name) => Ok(self.invoke(self.globals.functions[name].function, args)?),
             Value::Closure(c, captures, _) => {
-                if self.depth >= 512 {
+                if self.depth >= crate::CALL_DEPTH_LIMIT {
                     return Err(
                         Diagnostic::new("SHK-R005", span, "call depth limit exceeded").into(),
                     );

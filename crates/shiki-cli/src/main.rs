@@ -236,6 +236,25 @@ struct ProofOptions {
 }
 
 fn main() -> ExitCode {
+    // Deep recursion and deeply nested values (up to the limits of ADR
+    // 0117) need more than the 8 MiB main stack. The reservation is
+    // virtual: pages are committed only when used.
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let thread = std::thread::Builder::new()
+            .stack_size(1 << 30)
+            .spawn(command);
+        match thread.map(std::thread::JoinHandle::join) {
+            Ok(Ok(code)) => code,
+            Ok(Err(panic)) => std::panic::resume_unwind(panic),
+            Err(_) => command(),
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    command()
+}
+
+fn command() -> ExitCode {
     let mut args = env::args().skip(1).peekable();
     #[cfg(not(target_family = "wasm"))]
     if args.peek().is_some_and(|arg| arg == "plot") {

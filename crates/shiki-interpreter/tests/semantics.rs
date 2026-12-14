@@ -122,16 +122,50 @@ fn failed_assertion_fails_test_without_running_main() {
 
 #[test]
 fn deep_values_trap_before_recursive_drop_overflows() {
+    // Values may nest VALUE_DEPTH_LIMIT deep. Dropping, comparing and
+    // printing them recurses, so hosts run on a large stack (ADR 0117).
     let source = "enum List { End, Next(List) }
-        fn main() {
+        fn main() effects { Console } {
           let mut xs = End
-          let mut i = 0
-          while i < 10000 {
+          let mut i = 1
+          while i < LIMIT {
             xs = Next(xs)
             i += 1
           }
-        }";
-    assert_eq!(run(source).unwrap_err().code, "SHK-R005");
+          let ys = xs
+          println(xs == ys)
+          xs = Next(xs)
+        }"
+    .replace("LIMIT", &shiki_interpreter::VALUE_DEPTH_LIMIT.to_string());
+    let result = std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(move || {
+            let program = parse(&source).unwrap();
+            let mut out = vec![];
+            let code = check(&program).unwrap().run(&mut out).unwrap_err().code;
+            (String::from_utf8(out).unwrap(), code)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(result, ("true\n".to_owned(), "SHK-R005"));
+}
+
+#[test]
+fn recursion_reaches_the_call_depth_limit() {
+    // main is the first call, so sum can recurse LIMIT - 1 times.
+    let source = "fn sum(n: Int) -> Int { if n == 0 { 0 } else { n + sum(n - 1) } }
+        fn main() effects { Console } { println(sum(LIMIT - 2))\n println(sum(LIMIT - 1)) }"
+        .replace("LIMIT", &shiki_interpreter::CALL_DEPTH_LIMIT.to_string());
+    let program = parse(&source).unwrap();
+    let mut out = vec![];
+    let error = check(&program).unwrap().run(&mut out).unwrap_err();
+    let n = shiki_interpreter::CALL_DEPTH_LIMIT as i64 - 2;
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        format!("{}\n", n * (n + 1) / 2)
+    );
+    assert_eq!(error.code, "SHK-R005");
 }
 
 #[test]

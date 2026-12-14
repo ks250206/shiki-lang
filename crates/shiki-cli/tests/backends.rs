@@ -1324,7 +1324,8 @@ async fn fact(n: Int) -> Int effects { Async } {
   n * await fact(n - 1)
 }
 async fn skip_range() -> Int effects { Async } {
-  (0..=Int.MAX).step_by(Int.MAX).nth(1).unwrap()
+  // step_by and nth jump over a plain range, so a filter keeps it long.
+  (0..=Int.MAX).filter(fn(x: Int) { x < 0 }).count()
 }
 async fn worker() effects { Async, Clock, Console } {
   defer { let _ = await Task.sleep(1); println("cancelled") }

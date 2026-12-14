@@ -386,11 +386,15 @@ fn fail(d: Diagnostic) -> ! {
         if sig.function.asynchronous {
             writeln!(
                 out,
-                "fn main(){{let value=must(portable::block_on(task({main:?},vec![],0)));"
+                "fn main(){{big_stack(shiki_main)}}\nfn shiki_main(){{let value=must(portable::block_on(task({main:?},vec![],0)));"
             )
             .unwrap();
         } else {
-            writeln!(out, "fn main(){{let value=dispatch({main:?},vec![],0);").unwrap();
+            writeln!(
+                out,
+                "fn main(){{big_stack(shiki_main)}}\nfn shiki_main(){{let value=dispatch({main:?},vec![],0);"
+            )
+            .unwrap();
         }
         // Both entry kinds report an `Err` from `Result[Unit, String]` as SHK-R011.
         if matches!(&sig.result, crate::Ty::Result(t,e) if **t==crate::Ty::Unit && **e==crate::Ty::String)

@@ -631,6 +631,13 @@ fn overflow(span: Span) -> Diagnostic {
     Diagnostic::new("SHK-R001", span, "integer overflow")
 }
 
+/// Nesting depth of a compound value before `SHK-R005` (ADR 0117). Native
+/// programs run on a thread whose stack holds this depth; the browser
+/// build keeps the smaller limit its fixed WebAssembly stack allows.
+#[cfg(not(target_family = "wasm"))]
+pub const VALUE_DEPTH_LIMIT: usize = 100_000;
+#[cfg(target_family = "wasm")]
+pub const VALUE_DEPTH_LIMIT: usize = 512;
 impl Value {
     #[inline]
     pub fn shallow_depth(&self) -> usize {
@@ -655,7 +662,7 @@ impl Value {
     // equality, formatting and drop independently of the function call stack.
     pub fn depth<'a>(children: impl Iterator<Item = &'a Value>, span: Span) -> Fallible<usize> {
         let depth = 1 + children.map(Self::shallow_depth).max().unwrap_or(0);
-        if depth > 512 {
+        if depth > VALUE_DEPTH_LIMIT {
             return Err(Diagnostic::new(
                 "SHK-R005",
                 span,
@@ -983,7 +990,7 @@ impl Value {
     pub fn assign_place(&mut self, path: &[Step<'_>], item: Value, span: Span) -> Fallible<()> {
         // The item gains one level per projection. Below this bound no
         // container on the path can exceed the limit.
-        if item.shallow_depth() + path.len() > 512 {
+        if item.shallow_depth() + path.len() > VALUE_DEPTH_LIMIT {
             return Err(Diagnostic::new(
                 "SHK-R005",
                 span,

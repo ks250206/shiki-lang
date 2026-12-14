@@ -262,7 +262,7 @@ fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool)
         )
         .unwrap();
     }
-    writeln!(code, "#[unsafe(no_mangle)] pub extern \"C\" fn shiki_abi_version()->u32{{{}}}\nfn main(){{f{}(0);}}",
+    writeln!(code, "#[unsafe(no_mangle)] pub extern \"C\" fn shiki_abi_version()->u32{{{}}}\nfn main(){{big_stack(||{{f{}(0);}})}}",
         crate::ABI_VERSION, direct.functions[entry]).unwrap();
     Ok((code, direct.loops.get()))
 }

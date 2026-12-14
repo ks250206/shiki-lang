@@ -61,6 +61,15 @@ mod backend;
 
 pub const ABI_VERSION: u32 = 3;
 
+/// Calls that may be active at once before `SHK-R005` (ADR 0117). The
+/// evaluator grows its stack on the heap; the browser build keeps the
+/// smaller limit its fixed WebAssembly stack allows.
+#[cfg(not(target_family = "wasm"))]
+pub const CALL_DEPTH_LIMIT: usize = 10_000;
+#[cfg(target_family = "wasm")]
+pub const CALL_DEPTH_LIMIT: usize = 512;
+pub use value::VALUE_DEPTH_LIMIT;
+
 #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
 pub mod gpu;
 

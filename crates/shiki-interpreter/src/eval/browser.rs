@@ -52,7 +52,7 @@ impl<'a> Vm<'a> {
                 "extern C requires the native interpreter",
             ));
         }
-        if self.depth >= 512 {
+        if self.depth >= crate::CALL_DEPTH_LIMIT {
             return Err(Diagnostic::new(
                 "SHK-R005",
                 f.name.span,
