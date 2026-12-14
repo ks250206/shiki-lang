@@ -17,7 +17,10 @@ impl Token {
   fn value(self: Self) -> Int { match self { Self.Num(n) => n, Self.Zero => 0, Self.Pair { a, b } => a + b } }
 }
 struct Counter { n: Int }
-impl Counter { fn inc(mut self: Self) -> Self { self.n += 1; self } }
+impl Counter { fn inc(mut self: Self) -> Self { self.n += 1;
+    self
+  }
+}
 struct Up { n: Int }
 impl Iterator for Up {
   type Item = Int
