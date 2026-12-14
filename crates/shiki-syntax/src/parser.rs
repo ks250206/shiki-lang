@@ -178,7 +178,147 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
             }
         }
     }
+    // `P.new(...)` calls an associated function: a function without `self`
+    // declared in an inherent `impl P` of this file (ADR 0119).
+    let mut associated_functions = std::collections::HashSet::new();
+    if source.contains("impl") {
+        let words: Vec<&str> = tokens
+            .iter()
+            .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+            .map(|t| t.text(source))
+            .collect();
+        let mut i = 0;
+        while i < words.len() {
+            if words[i] != "impl" {
+                i += 1;
+                continue;
+            }
+            i += 1;
+            let mut depth = 0usize;
+            let mut target = None;
+            let mut inherent = true;
+            while i < words.len() && !(depth == 0 && words[i] == "{") {
+                match words[i] {
+                    "[" | "(" => depth += 1,
+                    "]" | ")" => depth = depth.saturating_sub(1),
+                    "for" if depth == 0 => inherent = false,
+                    w if depth == 0 && target.is_none() && w.starts_with(char::is_alphabetic) => {
+                        target = Some(w);
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let mut depth = 0usize;
+            while i < words.len() {
+                match words[i] {
+                    "{" | "(" | "[" => depth += 1,
+                    "}" | ")" | "]" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    "fn" if depth == 1 && inherent => {
+                        if let (Some(target), Some(name)) = (target, words.get(i + 1)) {
+                            let mut j = i + 2;
+                            if words.get(j) == Some(&"[") {
+                                let mut nest = 0usize;
+                                while j < words.len() {
+                                    match words[j] {
+                                        "[" => nest += 1,
+                                        "]" => {
+                                            nest -= 1;
+                                            if nest == 0 {
+                                                break;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    j += 1;
+                                }
+                                j += 1;
+                            }
+                            let first = words.get(j + 1).copied();
+                            let first = if first == Some("mut") {
+                                words.get(j + 2).copied()
+                            } else {
+                                first
+                            };
+                            if words.get(j) == Some(&"(") && first != Some("self") {
+                                associated_functions
+                                    .insert((target.to_owned(), (*name).to_owned()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+    }
+    // Unqualified `Rect { w: 1.0 }` names a struct-like variant of an enum
+    // declared in this file (ADR 0120): variant name to enum name.
+    let mut record_variants = std::collections::HashMap::new();
+    if source.contains("enum") {
+        let words: Vec<&str> = tokens
+            .iter()
+            .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+            .map(|t| t.text(source))
+            .collect();
+        let mut structs = std::collections::HashSet::new();
+        for (i, w) in words.iter().enumerate() {
+            if *w == "struct"
+                && let Some(name) = words.get(i + 1)
+            {
+                structs.insert(*name);
+            }
+        }
+        let mut i = 0;
+        while i + 1 < words.len() {
+            if words[i] != "enum" || !words[i + 1].starts_with(char::is_alphabetic) {
+                i += 1;
+                continue;
+            }
+            let owner = words[i + 1];
+            i += 2;
+            while i < words.len() && words[i] != "{" {
+                i += 1;
+            }
+            let mut depth = 0usize;
+            while i < words.len() {
+                match words[i] {
+                    "{" | "(" | "[" => {
+                        if depth == 1
+                            && words[i] == "{"
+                            && let Some(tag) = words.get(i - 1)
+                            && tag.starts_with(char::is_uppercase)
+                            && !structs.contains(tag)
+                        {
+                            record_variants.insert((*tag).to_owned(), owner.to_owned());
+                        }
+                        depth += 1;
+                    }
+                    "}" | ")" | "]" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+    }
     let mut p = Parser {
+        enclosing: String::new(),
+        nested_functions: vec![],
+        lifted_names: Default::default(),
+        lifted: vec![],
+        hoisted: Default::default(),
+        record_variants,
+        associated_functions,
         layout_records,
         const_names,
         const_uses: Default::default(),
@@ -194,6 +334,8 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         macro_names: vec![],
         self_type: None,
         in_generator: false,
+        mutable_bindings: Default::default(),
+        param_patterns: None,
         locals: vec![],
         pos: 0,
         build_cst: true,
@@ -637,7 +779,8 @@ fn declarations(
                 p.expect("struct")?;
                 let mut name = p.name()?;
                 name.public = public;
-                let generics = p.type_parameters()?;
+                let mut struct_bounds = vec![];
+                let generics = p.generic_parameters(&mut struct_bounds)?;
                 p.open_block()?;
                 if layout.is_some() && (affine || !generics.is_empty()) {
                     return p.error("a @bitfield or @packet record has no type parameters and is not affine");
@@ -834,6 +977,7 @@ fn declarations(
                     affine,
                     name,
                     generics,
+                    bounds: struct_bounds,
                     fields,
                     csv_names,
                     json: json_fields,
@@ -851,6 +995,8 @@ fn declarations(
                 name.public = public;
                 let generics = p.type_parameters()?;
                 p.open_block()?;
+                let owner = name.clone();
+                let mut record_variants = vec![];
                 let mut serde_variants = std::collections::BTreeMap::new();
                 let variants = p.members(|p| {
                     let mut v_serde: Option<SerdeVariantAttrs> = None;
@@ -873,11 +1019,55 @@ fn declarations(
                     }
                     let fields = if p.eat("(") {
                         p.list(")", |p| p.ty())?
+                    } else if p.at("{") {
+                        // A struct-like variant carries one hidden struct
+                        // `Enum@Variant` with the enum's parameters (ADR 0120).
+                        p.open_block()?;
+                        let fields = p.members(|p| {
+                            let mut field = p.name()?;
+                            field.public = public;
+                            p.expect(":")?;
+                            Ok((field, p.ty()?))
+                        })?;
+                        let payload = Name {
+                            text: format!("{}@{}", owner.text, name.text),
+                            ..name.clone()
+                        };
+                        record_variants.push((payload.clone(), fields));
+                        vec![Type::Named(payload, param_types(&generics))]
                     } else {
                         vec![]
                     };
                     Ok((name, fields))
                 })?;
+                for (payload, fields) in record_variants {
+                    if !derives.is_empty() && !affine {
+                        impls.extend(derive::impls(
+                            &derives,
+                            &payload,
+                            &generics,
+                            derive::Shape::Record {
+                                fields: &fields,
+                                defaults: &Default::default(),
+                                has_invariant: false,
+                            },
+                        )?);
+                    }
+                    structs.push(Struct {
+                        affine,
+                        name: payload,
+                        generics: generics.clone(),
+                        bounds: vec![],
+                        fields,
+                        csv_names: Default::default(),
+                        json: Default::default(),
+                        defaults: Default::default(),
+                        serde: None,
+                        serde_fields: Default::default(),
+                        cli: Default::default(),
+                        bitfield: None,
+                    });
+                }
                 if !derives.is_empty() {
                     if affine {
                         return Err(Diagnostic::new(
@@ -925,6 +1115,15 @@ fn declarations(
                 let mut name = p.name()?;
                 name.public = public;
                 let interface = name.clone();
+                let mut supertraits = vec![];
+                if p.eat(":") {
+                    loop {
+                        supertraits.push(p.path()?);
+                        if !p.eat("+") {
+                            break;
+                        }
+                    }
+                }
                 p.open_block()?;
                 let mut methods = vec![];
                 let mut associated = vec![];
@@ -993,6 +1192,7 @@ fn declarations(
                 })?;
                 traits.push(Trait {
                     name,
+                    supertraits,
                     methods,
                     associated,
                     defaults,
@@ -1072,16 +1272,29 @@ fn declarations(
                     p.expect("fn")?;
                     let mut method = p.function(false, public)?;
                     method.no_alloc = no_alloc;
-                    if !method.generics.is_empty() {
+                    if !method.generics.is_empty() && interface.is_some() {
                         return Err(Diagnostic::new(
                             "SHK-T007",
                             method.name.span,
                             "declare type parameters on the impl",
                         ));
                     }
-                    method.generics.clone_from(&generics);
-                    method.bounds.clone_from(&bounds);
-                    methods.push(method);
+                    // Method type parameters follow the impl's (ADR 0119).
+                    let own = std::mem::take(&mut method.generics);
+                    method.generics = generics.iter().cloned().chain(own).collect();
+                    let own = std::mem::take(&mut method.bounds);
+                    method.bounds = bounds.iter().cloned().chain(own).collect();
+                    if interface.is_none()
+                        && method.params.first().is_none_or(|(n, _)| n.text != "self")
+                    {
+                        // An associated function (ADR 0119) becomes the
+                        // module function `P@new`, called as `P.new(...)`.
+                        method.name.text = format!("{}@{}", target.text, method.name.text);
+                        p.hoisted.insert(method.name.text.clone());
+                        functions.push(method);
+                    } else {
+                        methods.push(method);
+                    }
                     p.finish(mark, "Method")?;
                     p.separators();
                 }
@@ -1108,6 +1321,7 @@ fn declarations(
             Ok(())
         })?;
     }
+    functions.append(&mut p.lifted);
     let declared = structs
         .iter()
         .map(|s| &s.name)
@@ -1127,6 +1341,8 @@ fn declarations(
         &mut synthetic,
     )?;
     derive::auto_defaults(&structs, &traits, &functions, &mut impls);
+    expand_struct_bounds(&structs, &mut functions, &mut impls, &p.hoisted);
+    expand_supertraits(&mut traits, &mut functions, &mut impls);
     derive::witnesses(&traits, &mut functions, &mut impls);
     let consts = resolve_constants(p, consts, &mut functions, &mut impls, &mut traits, &enums)?;
     Ok(Program {
@@ -1262,6 +1478,21 @@ enum TypePosition {
 
 struct Parser<'a> {
     layout_records: std::collections::HashSet<&'a str>,
+    associated_functions: std::collections::HashSet<(String, String)>,
+    record_variants: std::collections::HashMap<String, String>,
+    /// The function whose body is being parsed, naming the functions
+    /// declared inside it (ADR 0120).
+    enclosing: String,
+    /// Functions declared inside a block, in scope from the start of that
+    /// block: name, lifted module-level name and the number of locals
+    /// before the block (a later local of the same name shadows it).
+    nested_functions: Vec<(String, String, usize)>,
+    /// Lifted names already used in this file.
+    lifted_names: std::collections::HashSet<String>,
+    /// Functions declared inside blocks, lifted to the module.
+    lifted: Vec<Function>,
+    /// Associated functions of inherent impls, as module functions.
+    hoisted: std::collections::HashSet<String>,
     const_names: std::collections::HashSet<String>,
     // Spans of names that refer to a constant, replaced after parsing.
     const_uses: std::collections::HashSet<Span>,
@@ -1276,6 +1507,12 @@ struct Parser<'a> {
     macro_names: Vec<Name>,
     self_type: Option<(String, Vec<TypeParam>)>,
     in_generator: bool,
+    /// Spans of the names bound by `mut x` in a pattern (ADR 0118).
+    mutable_bindings: std::collections::HashSet<Span>,
+    /// While parsing the parameters of a function or closure with a body:
+    /// the patterns that destructure a parameter, each with the hidden
+    /// name of the parameter (ADR 0118). `None` elsewhere.
+    param_patterns: Option<Vec<(Name, Pattern)>>,
     locals: Vec<String>,
     tokens: Vec<Token>,
     pos: usize,
@@ -2640,8 +2877,10 @@ impl<'a> Parser<'a> {
 
     fn prototype(&mut self, name: Name) -> Fallible<Prototype> {
         self.expect("(")?;
+        let mut index = 0;
         let params = self.list(")", |p| {
-            let name = p.name()?;
+            let name = p.parameter_name(index)?;
+            index += 1;
             p.expect(":")?;
             Ok((name, p.type_at(TypePosition::Callback)?))
         })?;
@@ -2714,18 +2953,27 @@ impl<'a> Parser<'a> {
     fn function(&mut self, test: bool, public: bool) -> Fallible<Function> {
         let mut name = self.name()?;
         name.public = public;
+        if self.nested_functions.is_empty() {
+            self.enclosing.clone_from(&name.text);
+        }
         let mut bounds = vec![];
         let generics = self.generic_parameters(&mut bounds)?;
+        self.param_patterns = Some(vec![]);
+        let prototype = self.prototype(name);
+        let patterns = self.param_patterns.take().unwrap_or_default();
         let Prototype {
             name,
             params,
             result,
             effects,
             ..
-        } = self.prototype(name)?;
+        } = prototype?;
         let base = self.locals.len();
         self.locals
             .extend(params.iter().map(|(n, _)| n.text.clone()));
+        for (_, pattern) in &patterns {
+            self.bind_pattern(pattern);
+        }
         self.nl();
         let mut requires = vec![];
         let mut ensures = vec![];
@@ -2756,6 +3004,7 @@ impl<'a> Parser<'a> {
             }
         }
         let body = self.block()?;
+        let body = self.destructure_parameters(patterns, body);
         self.locals.truncate(base);
         Ok(Function {
             name,
@@ -2797,23 +3046,124 @@ impl<'a> Parser<'a> {
         Ok(Box::new(spec))
     }
 
+    /// Whether `fn name` starts a function declared inside a block.
+    fn nested_function_ahead(&self) -> bool {
+        self.at("fn")
+            && self.next_text() != "("
+            && self
+                .next_text()
+                .starts_with(|c: char| c == '_' || unicode_ident::is_xid_start(c))
+    }
+    /// Brings the functions declared directly in the block that starts at
+    /// the current token into scope, so they can call each other (ADR 0120).
+    fn declare_nested_functions(&mut self) {
+        let mut depth = 0usize;
+        let mut words = self.tokens[self.pos..]
+            .iter()
+            .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+            .map(|t| t.text(self.source))
+            .peekable();
+        let mut found = vec![];
+        while let Some(word) = words.next() {
+            match word {
+                "{" | "(" | "[" => depth += 1,
+                "}" | ")" | "]" => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                "fn" if depth == 0 => {
+                    if let Some(name) = words.peek()
+                        && *name != "("
+                    {
+                        found.push((*name).to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for name in found {
+            let mut lifted = format!("{}${name}", self.enclosing);
+            let mut n = 1;
+            while !self.lifted_names.insert(lifted.clone()) {
+                n += 1;
+                lifted = format!("{}${name}${n}", self.enclosing);
+            }
+            self.nested_functions
+                .push((name, lifted, self.locals.len()));
+        }
+    }
+    /// The lifted name of a function declared in an enclosing block, unless
+    /// a later local shadows it.
+    fn nested_function_name(&self, name: &str) -> Option<&str> {
+        let (_, lifted, depth) = self
+            .nested_functions
+            .iter()
+            .rev()
+            .find(|(n, _, _)| n == name)?;
+        (!self.locals[(*depth).min(self.locals.len())..]
+            .iter()
+            .any(|l| l == name))
+        .then_some(lifted.as_str())
+    }
+    /// `fn name(...) { ... }` inside a block: a module function that cannot
+    /// capture locals (ADR 0120).
+    fn nested_function(&mut self) -> Fallible<()> {
+        self.expect("fn")?;
+        let lifted = self
+            .nested_function_name(self.text())
+            .map(str::to_owned)
+            .unwrap_or_default();
+        // The body sees no local of the enclosing function, and every
+        // enclosing nested function stays visible.
+        let locals = std::mem::take(&mut self.locals);
+        let nested = self.nested_functions.clone();
+        for entry in &mut self.nested_functions {
+            entry.2 = 0;
+        }
+        let generator = std::mem::replace(&mut self.in_generator, false);
+        let parsed = self.function(false, false);
+        self.locals = locals;
+        self.nested_functions = nested;
+        self.in_generator = generator;
+        let mut f = parsed?;
+        f.name.text = lifted;
+        self.lifted.push(f);
+        Ok(())
+    }
     fn block(&mut self) -> Fallible<Expr> {
         self.nl();
         let start = self.token().span.start;
         let mark = self.mark();
         self.open_block()?;
         let base = self.locals.len();
+        let nested_base = self.nested_functions.len();
+        self.declare_nested_functions();
         let mut statements = vec![];
         let mut tail = None;
         // `let pattern = value else { ... }` and the index of the first
         // statement it guards (ADR 0099).
         let mut guards: Vec<(usize, Span, Pattern, Expr, Expr)> = vec![];
         while !self.at("}") {
-            if self.diagnostics.is_some() && self.declaration_start() {
+            if self.diagnostics.is_some()
+                && self.declaration_start()
+                && !self.nested_function_ahead()
+            {
                 return self.error("expected '}' before declaration");
             }
             self.item(false, |p| {
                 let stmt_mark = p.mark();
+                // `let mut x = x` after a pattern that binds `mut x`.
+                let mut rebinds = vec![];
+                if p.nested_function_ahead() {
+                    p.nested_function()?;
+                    p.finish(stmt_mark, "Function")?;
+                    if !p.separators() && !p.at("}") {
+                        return p.error("expected statement separator");
+                    }
+                    return Ok(());
+                }
                 let stmt = if p.at("let") {
                     let let_span = p.bump().span;
                     let mutable = p.eat("mut");
@@ -2846,7 +3196,9 @@ impl<'a> Parser<'a> {
                             kind: otherwise.kind,
                         };
                         p.bind_pattern(&pattern);
+                        let lets = p.mutable_rebinds(&pattern);
                         guards.push((statements.len(), span, pattern, value, otherwise));
+                        statements.extend(lets);
                         p.finish(stmt_mark, "Statement")?;
                         if !p.separators() && !p.at("}") {
                             return p.error("expected statement separator");
@@ -2855,6 +3207,7 @@ impl<'a> Parser<'a> {
                     }
                     if let Some(pattern) = pattern {
                         p.bind_pattern(&pattern);
+                        rebinds = p.mutable_rebinds(&pattern);
                         Statement::Bind(pattern, annotation, value)
                     } else {
                         let name = name.unwrap();
@@ -2905,6 +3258,7 @@ impl<'a> Parser<'a> {
                     }
                 };
                 statements.push(stmt);
+                statements.extend(rebinds);
                 p.finish(stmt_mark, "Statement")?;
                 if !p.separators() && !p.at("}") {
                     return p.error("expected statement separator");
@@ -2914,6 +3268,7 @@ impl<'a> Parser<'a> {
         }
         self.expect("}")?;
         self.locals.truncate(base);
+        self.nested_functions.truncate(nested_base);
         self.finish(mark, "Block")?;
         let span = self.span(start);
         // The statements after a let-else run only when its pattern matches:
@@ -2962,10 +3317,12 @@ impl<'a> Parser<'a> {
     /// pattern keeps its Edition 2026 meaning; a constructor, qualified
     /// variant, literal or alternative can only start a let-else.
     fn let_pattern_ahead(&self) -> bool {
-        if self.at("(") || self.at("-") || self.is_literal() {
+        if self.at("(") || self.at("[") || self.at("-") || self.is_literal() {
             return true;
         }
-        self.token().kind == Kind::Ident && matches!(self.next_text(), "(" | "." | "|")
+        self.token().kind == Kind::Ident
+            && (matches!(self.next_text(), "(" | "." | "|" | "@" | "..=" | "..<")
+                || (self.next_text() == "{" && self.text().starts_with(char::is_uppercase)))
     }
 
     fn let_else_pattern(
@@ -3061,11 +3418,17 @@ impl<'a> Parser<'a> {
                 self.expect("(")?;
                 // An omitted parameter type is inferred from the expected
                 // function type (ADR 0099).
+                let outer = self.param_patterns.replace(vec![]);
+                let mut index = 0;
                 let params = self.list(")", |p| {
-                    let name = p.name()?;
+                    let name = p.parameter_name(index)?;
+                    index += 1;
                     let ty = if p.eat(":") { Some(p.ty()?) } else { None };
                     Ok((name, ty))
-                })?;
+                });
+                let patterns =
+                    std::mem::replace(&mut self.param_patterns, outer).unwrap_or_default();
+                let params = params?;
                 let result = if self.eat("->") {
                     Some(self.type_at(TypePosition::Result)?)
                 } else {
@@ -3075,7 +3438,11 @@ impl<'a> Parser<'a> {
                 let base = self.locals.len();
                 self.locals
                     .extend(params.iter().map(|(n, _)| n.text.clone()));
+                for (_, pattern) in &patterns {
+                    self.bind_pattern(pattern);
+                }
                 let body = self.block()?;
+                let body = self.destructure_parameters(patterns, body);
                 self.locals.truncate(base);
                 Closure(std::sync::Arc::new(super::Closure {
                     effects,
@@ -3092,7 +3459,10 @@ impl<'a> Parser<'a> {
                 if let Some(pattern) = &binding {
                     self.bind_pattern(pattern);
                 }
-                let yes = self.block()?;
+                let mut yes = self.block()?;
+                if let Some(pattern) = &binding {
+                    yes = self.rebind_body(pattern, yes);
+                }
                 self.locals.truncate(base);
                 let next = self.tokens[self.pos..]
                     .iter()
@@ -3139,6 +3509,7 @@ impl<'a> Parser<'a> {
                 let base = self.locals.len();
                 self.bind_pattern(&binding);
                 let body = self.block()?;
+                let body = self.rebind_body(&binding, body);
                 self.locals.truncate(base);
                 For(binding, Box::new(items), spec, Box::new(body))
             }
@@ -3168,6 +3539,7 @@ impl<'a> Parser<'a> {
                     let base = self.locals.len();
                     self.bind_pattern(&pattern);
                     let body = self.block()?;
+                    let body = self.rebind_body(&pattern, body);
                     self.locals.truncate(base);
                     let span = self.span(pattern.span.start);
                     let fallback = Expr {
@@ -3207,6 +3579,7 @@ impl<'a> Parser<'a> {
                             "an assignment is a statement, not a match arm value; wrap it in braces: => { x = value }",
                         );
                     }
+                    let body = p.rebind_body(&pattern, body);
                     p.locals.truncate(base);
                     Ok(Arm {
                         implicit: false,
@@ -3299,7 +3672,12 @@ impl<'a> Parser<'a> {
             }
             _ if self.is_literal() => Lit(lexer::literal(self.bump(), self.source, false)?),
             _ => {
-                let name = self.qualified_name(true)?;
+                let mut name = self.qualified_name(true)?;
+                if !self.nested_functions.is_empty()
+                    && let Some(lifted) = self.nested_function_name(&name.text)
+                {
+                    name.text = lifted.to_owned();
+                }
                 let type_args = self.call_types(&name, allow_struct);
                 if self.eat("!") {
                     self.expect("(")?;
@@ -3318,6 +3696,27 @@ impl<'a> Parser<'a> {
                     Call(
                         Callee { name, type_args },
                         self.list(")", |p| p.expr(0, true))?,
+                    )
+                } else if allow_struct
+                    && self.at("{")
+                    && let Some((variant, payload)) = self.record_variant(&name)
+                {
+                    // `Shape.Rect { w: 1.0, h: 2.0 }` builds the hidden
+                    // payload struct and wraps it in the variant (ADR 0120).
+                    self.open_block()?;
+                    let fields = self.struct_body(Callee {
+                        name: payload,
+                        type_args: vec![],
+                    })?;
+                    Call(
+                        Callee {
+                            name: variant,
+                            type_args,
+                        },
+                        vec![Expr {
+                            kind: fields,
+                            span: self.span(start),
+                        }],
                     )
                 } else if allow_struct && self.at("{") {
                     let mut constructor = Callee { name, type_args };
@@ -3532,20 +3931,9 @@ impl<'a> Parser<'a> {
     }
 
     fn bind_pattern(&mut self, pattern: &Pattern) {
-        match &pattern.kind {
-            PatKind::Bind(n) => self.locals.push(n.text.clone()),
-            PatKind::Variant(_, args) => {
-                for arg in args {
-                    self.bind_pattern(arg);
-                }
-            }
-            // The checker requires the same names in every alternative.
-            PatKind::Or(alternatives) => {
-                if let Some(first) = alternatives.first() {
-                    self.bind_pattern(first);
-                }
-            }
-            _ => {}
+        // The checker requires the same names in every alternative.
+        for n in pattern.bindings() {
+            self.locals.push(n.text.clone());
         }
     }
 
@@ -3682,6 +4070,33 @@ impl<'a> Parser<'a> {
             name.text.push('@');
             name.text.push_str(member);
             return Ok(name);
+        }
+        // An associated function of an inherent impl (ADR 0119): `P.new(1)`
+        // in this file or `Self.new(1)` inside the impl. The linker rewrites
+        // `geo.P.new(1)` through an imported module.
+        if in_expression
+            && self
+                .next_text()
+                .starts_with(|c: char| c.is_lowercase() || c == '_')
+            && !self.locals.contains(&name.text)
+        {
+            let owner = if name.text == "Self"
+                && let Some((target, _)) = &self.self_type
+            {
+                target.clone()
+            } else {
+                name.text.clone()
+            };
+            let member = self.next_text().to_owned();
+            if self
+                .associated_functions
+                .contains(&(owner.clone(), member.clone()))
+            {
+                self.bump();
+                name.span.end = self.bump().span.end;
+                name.text = format!("{owner}@{member}");
+                return Ok(name);
+            }
         }
         if name
             .text
@@ -3891,23 +4306,57 @@ impl<'a> Parser<'a> {
             if self.eat(")") {
                 PatKind::Lit(Literal::Unit)
             } else {
-                let fields = self.nested(|p| p.list(")", Self::pattern))?;
-                PatKind::Variant(self.tuple(start, fields.len())?, fields)
+                let mut fields = self.nested(|p| p.list(")", Self::pattern))?;
+                if fields.len() == 1 {
+                    // `(p)` groups, as in `n @ (1 | 2)` (ADR 0118).
+                    fields.pop().unwrap().kind
+                } else {
+                    PatKind::Variant(self.tuple(start, fields.len())?, fields)
+                }
             }
-        } else if self.eat("-") {
-            if self.token().kind != Kind::Int {
-                return self.error("expected integer pattern");
+        } else if self.eat("[") {
+            self.nested(Self::slice_pattern)?
+        } else if self.at("-") || self.is_literal() {
+            let bound = self.range_bound()?;
+            if self.at("..=") || self.at("..<") {
+                self.range_pattern(bound)?
+            } else {
+                bound.kind
             }
-            PatKind::Lit(lexer::literal(self.bump(), self.source, true)?)
-        } else if self.is_literal() {
-            if self.token().kind == Kind::Float {
-                return self.error("float patterns are unsupported");
+        } else if self.eat("mut") {
+            // `mut x` binds a mutable copy (ADR 0118).
+            let name = self.name()?;
+            if self.at("@") {
+                return self
+                    .error("write `name @ pattern` without mut, then rebind with `let mut`");
             }
-            PatKind::Lit(lexer::literal(self.bump(), self.source, false)?)
+            self.mutable_bindings.insert(name.span);
+            PatKind::Bind(name)
+        } else if self.token().kind == Kind::Ident && self.next_text() == "@" {
+            // `name @ pattern` (ADR 0118).
+            let name = self.name()?;
+            self.bump();
+            let inner = self.nested(Self::single_pattern)?;
+            PatKind::At(name, Box::new(inner))
         } else {
             let name = self.path()?;
             if self.eat("(") {
                 PatKind::Variant(name, self.nested(|p| p.list(")", Self::pattern))?)
+            } else if self.at("{") {
+                if let Some((variant, payload)) = self.record_variant(&name) {
+                    // `Shape.Rect { w, .. }` matches the hidden payload
+                    // struct of a struct-like variant (ADR 0120).
+                    let fields = self.nested(|p| p.struct_pattern(payload))?;
+                    PatKind::Variant(
+                        variant,
+                        vec![Pattern {
+                            kind: fields,
+                            span: self.span(start),
+                        }],
+                    )
+                } else {
+                    self.nested(|p| p.struct_pattern(name))?
+                }
             } else if name
                 .text
                 .rsplit("::")
@@ -3916,7 +4365,15 @@ impl<'a> Parser<'a> {
                 .starts_with(char::is_uppercase)
             {
                 self.const_use(&name, true);
-                PatKind::Variant(name, vec![])
+                let bound = Pattern {
+                    span: name.span,
+                    kind: PatKind::Variant(name, vec![]),
+                };
+                if self.at("..=") || self.at("..<") {
+                    self.range_pattern(bound)?
+                } else {
+                    bound.kind
+                }
             } else {
                 PatKind::Bind(name)
             }
@@ -3926,6 +4383,237 @@ impl<'a> Parser<'a> {
             kind,
             span: self.span(start),
         })
+    }
+
+    /// A literal, a negative integer or a constant name: one end of a range
+    /// pattern, or a literal pattern on its own.
+    fn range_bound(&mut self) -> Fallible<Pattern> {
+        let start = self.token().span.start;
+        let kind = if self.eat("-") {
+            if self.token().kind != Kind::Int {
+                return self.error("expected integer pattern");
+            }
+            PatKind::Lit(lexer::literal(self.bump(), self.source, true)?)
+        } else if self.is_literal() {
+            if self.token().kind == Kind::Float {
+                return self.error("float patterns are unsupported");
+            }
+            PatKind::Lit(lexer::literal(self.bump(), self.source, false)?)
+        } else if self.token().kind == Kind::Ident {
+            let name = self.path()?;
+            let last = name.text.rsplit("::").next().unwrap();
+            if !last.starts_with(char::is_uppercase) {
+                return Err(Diagnostic::new(
+                    "SHK-P001",
+                    name.span,
+                    "expected a literal or a constant as the end of a range pattern",
+                ));
+            }
+            self.const_use(&name, true);
+            PatKind::Variant(name, vec![])
+        } else {
+            return self.error("expected a literal or a constant as the end of a range pattern");
+        };
+        Ok(Pattern {
+            kind,
+            span: self.span(start),
+        })
+    }
+
+    /// After the lower bound: `..= hi` or `..< hi` (ADR 0118).
+    fn range_pattern(&mut self, lo: Pattern) -> Fallible<PatKind> {
+        let inclusive = self.bump().text(self.source) == "..=";
+        let hi = self.range_bound()?;
+        Ok(PatKind::Range(Box::new(lo), Box::new(hi), inclusive))
+    }
+
+    /// After `[`: element patterns with at most one `..` or `..rest`.
+    fn slice_pattern(&mut self) -> Fallible<PatKind> {
+        let mut prefix = vec![];
+        let mut rest: Option<Box<Pattern>> = None;
+        let mut suffix = vec![];
+        while !self.eat("]") {
+            if self.at("..") {
+                let start = self.token().span.start;
+                let mark = self.mark();
+                self.bump();
+                if rest.is_some() {
+                    return self.error("a slice pattern has at most one '..'");
+                }
+                let kind = if self.at("]") || self.at(",") {
+                    PatKind::Wild
+                } else {
+                    PatKind::Bind(self.name()?)
+                };
+                self.finish(mark, "Pattern")?;
+                rest = Some(Box::new(Pattern {
+                    kind,
+                    span: self.span(start),
+                }));
+            } else {
+                let item = self.pattern()?;
+                if rest.is_some() {
+                    suffix.push(item);
+                } else {
+                    prefix.push(item);
+                }
+            }
+            if self.eat("]") {
+                break;
+            }
+            self.expect(",")?;
+        }
+        Ok(PatKind::Slice(prefix, rest, suffix))
+    }
+
+    /// After the name of a struct: `{ x, y: pattern, .. }` (ADR 0118).
+    /// The variant and its hidden payload struct if `name {` starts a
+    /// struct-like enum variant (ADR 0120): `Shape.Rect` or `geo.Shape.Rect`
+    /// is the variant of payload `Shape@Rect`, and an unqualified `Rect`
+    /// is one of an enum of this file.
+    fn record_variant(&self, name: &Name) -> Option<(Name, Name)> {
+        let qualified = match name.text.rsplit_once('.') {
+            Some((owner, tag)) if tag.starts_with(char::is_uppercase) => {
+                Some((owner.to_owned(), tag.to_owned()))
+            }
+            Some(_) => None,
+            None => self
+                .record_variants
+                .get(&name.text)
+                .filter(|_| !self.locals.contains(&name.text))
+                .map(|owner| (owner.clone(), name.text.clone())),
+        };
+        let (owner, tag) = qualified?;
+        let variant = Name {
+            text: format!("{owner}.{tag}"),
+            ..name.clone()
+        };
+        let payload = Name {
+            text: format!("{owner}@{tag}"),
+            ..name.clone()
+        };
+        Some((variant, payload))
+    }
+    fn struct_pattern(&mut self, name: Name) -> Fallible<PatKind> {
+        self.open_block()?;
+        let mut fields = vec![];
+        let mut rest = false;
+        while !self.eat("}") {
+            if rest {
+                return self.error("expected '}' after '..'");
+            }
+            if self.eat("..") {
+                rest = true;
+            } else {
+                let start = self.token().span.start;
+                let mark = self.mark();
+                let mutable = self.eat("mut");
+                let field = self.name()?;
+                let pattern = if !mutable && self.eat(":") {
+                    self.pattern()?
+                } else {
+                    if mutable {
+                        self.mutable_bindings.insert(field.span);
+                    }
+                    self.finish(mark, "Pattern")?;
+                    Pattern {
+                        span: self.span(start),
+                        kind: PatKind::Bind(field.clone()),
+                    }
+                };
+                fields.push((field, pattern));
+            }
+            if !self.separators() && !self.at("}") {
+                return self.error("expected separator or '}'");
+            }
+        }
+        Ok(PatKind::Struct(name, fields, rest))
+    }
+
+    /// A parameter name, or a pattern in a function or closure with a body
+    /// (`fn f((a, b): (Int, Int))`), which stands for a hidden parameter
+    /// `param$index` destructured at the start of the body (ADR 0118).
+    fn parameter_name(&mut self, index: usize) -> Fallible<Name> {
+        let plain = self.token().kind == Kind::Ident
+            && self.text() != "mut"
+            && matches!(self.next_text(), ":" | "," | ")");
+        if plain || self.param_patterns.is_none() {
+            return self.name();
+        }
+        let pattern = self.single_pattern()?;
+        let name = Name {
+            public: false,
+            text: format!("param${index}"),
+            span: pattern.span,
+        };
+        if let Some(patterns) = &mut self.param_patterns {
+            patterns.push((name.clone(), pattern));
+        }
+        Ok(name)
+    }
+
+    /// `{ let pattern = param$i; ...; body }` for each destructured parameter.
+    fn destructure_parameters(&self, patterns: Vec<(Name, Pattern)>, body: Expr) -> Expr {
+        if patterns.is_empty() {
+            return body;
+        }
+        let mut statements = vec![];
+        for (name, pattern) in patterns {
+            let rebinds = self.mutable_rebinds(&pattern);
+            let value = Expr {
+                span: name.span,
+                kind: ExprKind::Var(name),
+            };
+            statements.push(Statement::Bind(pattern, None, value));
+            statements.extend(rebinds);
+        }
+        Expr {
+            span: body.span,
+            kind: ExprKind::Block(statements, Some(Box::new(body))),
+        }
+    }
+
+    /// `let mut x = x` for every `mut x` the pattern binds: the pattern's own
+    /// bindings stay immutable, so every backend matches as before (ADR 0118).
+    fn mutable_rebinds(&self, pattern: &Pattern) -> Vec<Statement> {
+        fn walk(p: &Pattern, marked: &std::collections::HashSet<Span>, out: &mut Vec<String>) {
+            match &p.kind {
+                PatKind::Bind(n) if marked.contains(&n.span) => out.push(n.text.clone()),
+                PatKind::Or(alts) => alts.iter().for_each(|a| walk(a, marked, out)),
+                _ => p.children().into_iter().for_each(|c| walk(c, marked, out)),
+            }
+        }
+        if self.mutable_bindings.is_empty() {
+            return vec![];
+        }
+        let mut texts = vec![];
+        walk(pattern, &self.mutable_bindings, &mut texts);
+        pattern
+            .bindings()
+            .into_iter()
+            .filter(|n| texts.contains(&n.text))
+            .map(|n| Statement::Let {
+                mutable: true,
+                name: n.clone(),
+                annotation: None,
+                value: Expr {
+                    span: n.span,
+                    kind: ExprKind::Var(n.clone()),
+                },
+            })
+            .collect()
+    }
+
+    /// The body of an arm, loop or branch whose pattern binds `mut` names.
+    fn rebind_body(&self, pattern: &Pattern, body: Expr) -> Expr {
+        let lets = self.mutable_rebinds(pattern);
+        if lets.is_empty() {
+            return body;
+        }
+        Expr {
+            span: body.span,
+            kind: ExprKind::Block(lets, Some(Box::new(body))),
+        }
     }
 }
 
@@ -4092,6 +4780,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
     let record = Struct {
         affine: false,
         generics: vec![],
+        bounds: vec![],
         name: name.clone(),
         fields: vec![(field.clone(), ty(&base))],
         csv_names: Default::default(),

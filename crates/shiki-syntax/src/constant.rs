@@ -462,12 +462,11 @@ fn pattern(
             }
             p.kind = PatKind::Lit(literal);
         }
-        PatKind::Variant(_, args) | PatKind::Or(args) => {
-            for a in args {
+        _ => {
+            for a in p.children_mut() {
                 pattern(a, uses, value)?;
             }
         }
-        PatKind::Wild | PatKind::Bind(_) | PatKind::Lit(_) => {}
     }
     Ok(())
 }

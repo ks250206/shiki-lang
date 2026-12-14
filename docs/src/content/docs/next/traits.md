@@ -361,6 +361,114 @@ fn main() effects { Console } {
 
 既定値を持たないフィールドを `..` で省略するとコンパイルエラーになり、`invariant` を持つ構造体では既定値の組が不変条件を満たすこともコンパイル時に検証されます。既存の更新構文 `Opts { tol: 1e-4, ..a }` もそのまま併用できます。詳しい規則は [ADR 0111](https://github.com/ks250206/shiki-lang/blob/main/specification/0111-struct-default-field-values.md) を参照してください。
 
+## 親トレイトを要求する
+
+`trait Greeter: Named` と書くと、`Greeter` を実装する型は `Named` も実装しなければなりません。代わりに、制約 `T: Greeter` だけで `Named` のメソッドも呼べ、`Greeter` の既定実装からも `self.name()` を使えます。`+` で複数の親トレイトを並べられます。
+
+```shiki
+trait Named {
+  fn name(self: Self) -> String
+}
+
+trait Greeter: Named {
+  fn greeting(self: Self) -> String { format("hello, {}", self.name()) }
+}
+
+struct Cat {}
+
+impl Named for Cat {
+  fn name(self: Self) -> String { "cat" }
+}
+
+impl Greeter for Cat {}
+
+fn introduce[T: Greeter](x: T) -> String {
+  format("{} / {}", x.name(), x.greeting())
+}
+
+fn main() effects { Console } {
+  println(introduce(Cat {}))
+}
+```
+
+```text title="実行結果"
+cat / hello, cat
+```
+
+`impl Named for Cat` がなければ `impl Greeter for Cat` が `SHK-T007` になります。`dyn Greeter` から呼べるのは `Greeter` 自身のメソッドだけです。
+
+## メソッドに型引数を付ける
+
+固有の `impl` のメソッドと関連関数は、`impl` の型引数に加えて自身の型引数を持てます。
+
+```shiki
+struct Box[T] { v: T }
+
+impl[T] Box[T] {
+  fn map[U](self: Self, f: fn(T) -> U) -> Box[U] { Box { v: f(self.v) } }
+}
+
+fn main() effects { Console } {
+  let b = Box { v: 2 }
+  println(b.map(fn(x: Int) { x > 1 }).v)
+}
+```
+
+```text title="実行結果"
+true
+```
+
+トレイトのメソッドにはまだ型引数を付けられません。
+
+## 構造体の型引数に制約を付ける
+
+`struct Sorted[T: Ord]` のように構造体の型引数に制約を書くと、値を作るたびに制約を検査し、`impl[T] Sorted[T]` のメソッドは制約を書き直さずに `T` を比べられます。
+
+```shiki
+struct Sorted[T: Ord] { items: Array[T] }
+
+impl[T] Sorted[T] {
+  fn new(items: Array[T]) -> Sorted[T] { Sorted { items: items.sorted() } }
+  fn largest(self: Self) -> Option[T] { self.items.iter().max() }
+}
+
+fn main() effects { Console } {
+  println(Sorted.new([3, 1, 2]).largest())
+}
+```
+
+```text title="実行結果"
+Some(3)
+```
+
+`Sorted { items: [1.5] }` は `F64` が `Ord` を実装しないので `SHK-T007` です。
+
+## 関連関数で値を作る
+
+固有の `impl` に `self` を受け取らない関数を書くと、型の名前から `Counter.new()` のように呼び出せる関連関数になります。`impl` の中では `Self.new()` とも書けます。`pub` を付けた関連関数は、取り込んだモジュールから `geo.Point.new(3, 4)` のように呼べます。
+
+```shiki
+struct Counter { n: Int }
+
+impl Counter {
+  fn new() -> Counter { Counter { n: 0 } }
+  fn starting(n: Int) -> Self { Self.new().add(n) }
+  fn add(self: Self, k: Int) -> Counter { Counter { n: self.n + k } }
+}
+
+fn main() effects { Console } {
+  let c = Counter.starting(5).add(2)
+  let make = Counter.starting
+  println((Counter.new().n, c.n, make(1).n))
+}
+```
+
+```text title="実行結果"
+(0, 7, 1)
+```
+
+関連関数はメソッドではないので `c.new()` とは呼べません。トレイトの実装（`impl T for P`）に書けるのはトレイトが要求するメンバーだけで、型パラメータ `T` から `T.new()` を呼ぶ仕組みは標準トレイトの `T.default()` などに限られます。詳しい規則は [ADR 0119](https://github.com/ks250206/shiki-lang/blob/main/specification/0119-associated-functions-and-traits.md) を参照してください。
+
 ## 異なる型を 1 つの配列にまとめる
 
 `measure[T: Area]` の `T` は 1 回の呼び出しで 1 つの型に決まるので、円と長方形を混ぜた配列は渡せません。`dyn Shape` は「`Shape` を実装した何らかの型の値」を表す型（トレイトオブジェクト）です。具体的な型を消し、トレイトのメソッドだけを残します。

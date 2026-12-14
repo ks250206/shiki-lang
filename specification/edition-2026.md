@@ -24,10 +24,10 @@ path       = id { "." id }
 import     = "import" path [ "as" id ]
 ref        = id [ "." id ]
 decl       = [ "@" "test" ] [ "pub" ] function
-           | { derive } [ "pub" ] [ "affine" ] "struct" id [ typeParams ] "{" members(field) [ "invariant" expr { sep } ] "}"
+           | { derive } [ "pub" ] [ "affine" ] "struct" id [ "[" nonempty(generic) "]" ] "{" members(field) [ "invariant" expr { sep } ] "}"
            | { derive } [ "pub" ] [ "affine" ] "enum" id [ typeParams ] "{" members(variant) "}"
            | [ "pub" ] "type" id [ typeParams ] "=" type
-           | [ "pub" ] "trait" id "{" members(proto | function | "type" id) "}"
+           | [ "pub" ] "trait" id [ ":" ref { "+" ref } ] "{" members(proto | function | "type" id) "}"
            | "impl" [ "[" nonempty(generic) "]" ] ref [ typeArgs ] [ "for" ref ] [ "[" nonempty(id) "]" ] "{" { [ "pub" ] function [sep] | "type" id "=" type [sep] } "}"
            | [ "pub" ] "newtype" id "=" scalar [ "where" expr ]
            | [ "pub" ] "const" id ":" type "=" expr
@@ -35,13 +35,13 @@ derive     = "@" "derive" "(" nonempty(id) ")" [sep]
 typeParams = "[" nonempty(id | constParam) "]"
 constParam = "const" id ":" "Nat"
 field      = [ "pub" ] parameter [ "=" expr ]
-variant    = id [ "(" list(type) ")" ]
+variant    = id [ "(" list(type) ")" | "{" members(id ":" type) "}" ]
 function   = "fn" id [ "[" nonempty(generic) "]" ] signature { contract sep } block
 generic    = constParam | id [ ":" ref { "+" ref } ]
 typeArgs   = "[" nonempty(type | decimal) "]"
 proto      = "fn" id signature
 signature  = "(" list(parameter) ")" [ "->" type ] [ "effects" "{" members(id) "}" ]
-parameter  = id ":" type
+parameter  = ( id | pattern ) ":" type
 tuple(X)   = "(" X "," nonempty(X) ")"
 unit       = factor { ("*" | "/") factor }
 factor     = (id | "(" unit ")") [ "^" [ "-" ] decimal ]
@@ -52,10 +52,10 @@ scalar     = "Unit" | "Int" | "I64" | "Bool" | "F64" | "Char" | "String"
            | "F16" | "BF16" | "F32"
 contract   = ( "requires" | "ensures" | "decreases" ) expr
 block      = "{" members(statement) "}"
-statement  = "let" tuple(pattern) [ ":" type ] "=" expr
+statement  = "let" pattern [ ":" type ] "=" expr
            | "let" [ "mut" ] id [ ":" type ] "=" expr
            | "let" pattern "=" expr "else" block
-           | "assert" expr | id [ "[" expr "]" ] assign expr | expr
+           | "assert" expr | function | id [ "[" expr "]" ] assign expr | expr
 assign     = "=" | "+=" | "-=" | "*=" | "/=" | "%="
 expr       = prefix { postfix | binary prefix | "|>" ref [ [typeArgs] arguments ] }
 prefix     = { "-" | "!" | "~" } primary
@@ -63,7 +63,7 @@ postfix    = "." decimalIndex | arguments | "[" expr "]" | "." id | "?"
 arguments  = "(" list(expr) ")"
 primary    = tuple(expr) | "break" [label] [expr] | "continue" [label] | literal | ref | ref typeArgs arguments | ref "." id | "(" [expr] ")" | "[" list(expr) "]"
            | ref "{" members(initializer) [ ".." [ expr ] { sep } ] "}" | block
-           | "fn" "(" list(id [ ":" type ]) ")" [ "->" type ] block
+           | "fn" "(" list(( id | pattern ) [ ":" type ]) ")" [ "->" type ] block
            | conditional
            | [ label ":" ] "while" condition { loopSpec sep } block
            | [ label ":" ] "loop" { loopSpec sep } block
@@ -75,11 +75,17 @@ initializer = id ":" expr
 loopSpec    = ( "invariant" | "decreases" ) expr
 arm         = pattern [ "if" expr ] "=>" expr
 pattern     = alternative { "|" alternative }
-alternative = tuple(pattern) | "_" | id | "()" | patternLiteral | ref [ "." id ] [ "(" list(pattern) ")" ]
+alternative = tuple(pattern) | "_" | [ "mut" ] id | id "@" alternative | "()" | "(" pattern ")"
+            | patternLiteral | bound ( "..=" | "..<" ) bound
+            | ref [ "." id ] [ "(" list(pattern) ")" ]
+            | ref "{" members(fieldPattern) [ ".." { sep } ] "}"
+            | "[" list(pattern | ".." [ id ]) "]"
+fieldPattern = [ "mut" ] id | id ":" pattern
+bound       = patternLiteral | ref
 ~~~
 
 - `module` と `import` は次の項目の前に `sep` が必要。`ref` の先頭が import 別名のときは次の名前をそのモジュールで解決する。型のコンストラクタや `Map.new`、`Set.new`、`T.try_from` は修飾名として解決し、それ以外のドットはフィールドまたはメソッドを選ぶ。
-- `conditional` は `if` から始まる同じ規則。条件、ループの対象、契約、`match` の対象の最上位で構造体を構築するときは丸括弧で囲む。`literal` は文字、文字列、数値、`true`、`false`。`patternLiteral` は浮動小数点以外のリテラルで、整数には負号を許す。大文字で始まるパターン名はコンストラクタとして扱う。
+- `conditional` は `if` から始まる同じ規則。条件、ループの対象、契約、`match` の対象の最上位で構造体を構築するときは丸括弧で囲む。`literal` は文字、文字列、数値、`true`、`false`。`patternLiteral` は浮動小数点以外のリテラルで、整数には負号を許す。大文字で始まるパターン名はコンストラクタとして扱う。構造体・範囲・配列のパターン、`id @ alternative`、`mut id` は [ADR 0118](0118-patterns.md) に従う（後述）。
 - `binary` は [演算子表](edition-2026.json) の優先度 3 から 14。大きい値ほど強く、後置は 15、べき乗は 14、パイプは 2。単項は後置の次、べき乗より先に結合する。負号の直後の整数は一つの符号付き値として扱う。べき乗 `**` は右結合、他の二項演算は左結合。比較同士と範囲同士の連鎖は括弧を必要とする。`a |> f(b)` は `f(a, b)` に展開する。
 - 丸括弧、角括弧の直下の改行は空白。二項演算子の直後など式を必要とする場所では改行を許す。`return` または `break` の直後が区切りなら値は Unit。ブロック末尾の式は直後が改行だけでもブロックの値となる。末尾のセミコロンやコンマは値を破棄する。末尾に値がなければ Unit。
 
@@ -97,13 +103,17 @@ alternative = tuple(pattern) | "_" | id | "()" | patternLiteral | ref [ "." id ]
 
 [ADR 0099](0099-syntax-completion.md) に従う。`p | q` はいずれかの選択肢に一致すれば一致し、すべての選択肢が同じ名前を同じ型で束縛する（欠ければ `SHK-M004`、型が違えば `SHK-T001`）。`let p = e else { b }` は `b` が発散しなければならず（`SHK-T005`）、`match e { p => { ブロックの残り }, _ => b }` と同じ意味を持つ。常に一致する `p` は `SHK-M002`。ラベル付きの `break` と `continue` はその名前を持つ最も内側のループを対象にし、関数・クロージャー・`defer` の境界を越えない（存在しなければ `SHK-T005`）。値付きの `break` の対象は `loop` に限る。型を省略したクロージャーの引数は期待される関数型から決め、決まらなければ `SHK-T003`。最上位の `const` は大文字で始まり、`Int`、`F64`、`Bool`、`Char`、`String` の定数式（他の定数を含む）をコンパイル時に評価して、式とパターンの参照をその値のリテラルに置き換える。循環は `SHK-C004`。
 
+## 構造体・範囲・配列のパターン
+
+[ADR 0118](0118-patterns.md) に従う。`S { f: p, g, .. }` は構造体 `S` の値に一致し、名前を挙げたフィールドを照合する（`g` は `g: g`）。`..` がなければ全てのフィールドを挙げる（不足は `SHK-T002`、重複は `SHK-N002`、構造体でない名前は `SHK-T001`）。`lo..=hi` と `lo..<hi` は `Int`、固定幅整数、`Char` の範囲で、両端は同じ型のリテラルか定数、空の範囲は `SHK-T001`。`[p, q]` は長さがちょうど一致する `Array` に、`[p, ..r, q]` は長さが前後の要素数以上の `Array` に一致し、`..r` は間の要素を新しい `Array` として束縛する（`..` は束縛しない）。`n @ p` は `p` に一致した値全体を `n` に束縛し、`(p)` はパターンをまとめる。関数（本体を持つもの）とクロージャーの引数にも必ず一致するパターンを書け、本体の先頭の `let` と同じ意味を持つ。`mut n` はパターンの名前を書き換えられる複製として束縛し、`let mut n = n` を一致した先の先頭に置いたのと同じ意味を持つ。網羅性の検査では構造体を唯一のコンストラクタ、配列を長さによるコンストラクタとして扱い、範囲と整数・文字のリテラルはワイルドカードなしに網羅しない。
+
 ## ビットフィールドとパケット
 
 [ADR 0108](0108-bitfields-and-endian-integers.md) に従う。`@bitfield(背後の型, lsb0 | msb0)` と `@packet` は `struct` の直前に置く属性で、フィールドの前の `@bits(幅)`・`@bits(幅, at = 位置)` は `@bitfield` の構造体でだけ書ける。背後の型は `U8`、`U16`、`U32`、`U64` とそのエンディアン付きの別名、フィールドは `Bool`（幅 1）と `U8`〜`U64`（幅は 1 から型の幅、既定は型の幅）。フィールドは宣言順に前のフィールドの直後（`at` があればその位置）から置き、型の幅の超過、はみ出し、重なりは `SHK-T001`。`lsb0` はビット 0 が最下位、`msb0` は最上位。ビットフィールドは各フィールドが幅に収まるという不変条件を持つ構造体で、`try_from`、`with_<フィールド>`、`from_bits`、`from_bytes` は範囲外の値や 0 でない未使用ビットを `Err` にする。`to_bits` は未使用ビットを 0 にして詰め、`to_bytes` は背後の型のバイト順で並べる。`from_bytes` は長さがちょうどでない入力と 0..255 の外の要素を `Err` にする。`@packet` のフィールドは `U8`、`I8`、`Bool`（0 または 1 のバイト）、エンディアン付き整数、同じモジュールで先に宣言したバイト順付きのビットフィールドとパケットで、宣言順にすき間なくバイトを並べる。バイト順のない多バイトの整数は `SHK-T001`。`T.from_bits`、`T.from_bytes`、`T.byte_len` は、`T` が同じファイルの配置付きの構造体でローカル変数でないとき、または修飾名の直後が呼び出しのときに生成した関数を呼ぶ。`U16Be` などの 12 個の型名は、同名の型の宣言がなければ対応する固定幅整数（`I64Be`・`I64Le` は `Int`）の別名になる。
 
 ## v1.1 の総称型と反復
 
-構造体・列挙型の型引数は宣言時の順序を保ち、構築のたびに新しく推論する。フィールドと列挙子の引数に同じ型引数を代入する。引数の個数と型の一致を検査し、決定できない場合は型注釈を求める。タプルは 2 要素以上で、位置、要素数、各要素の型を照合する。decimalIndex は 0 始まりの十進整数。let と for のパターンは必ず成功する必要がある。
+構造体・列挙型の型引数は宣言時の順序を保ち、構築のたびに新しく推論する。フィールドと列挙子の引数に同じ型引数を代入する。引数の個数と型の一致を検査し、決定できない場合は型注釈を求める。名前付きフィールドの列挙子 `E.V { f: x }` は宣言のフィールドを全て過不足なく受け取り、パターン `E.V { f, .. }` は構造体のパターンと同じ規則で照合する。同じファイルの列挙型なら `V { .. }` と列挙型の名前を省ける（[ADR 0120](0120-record-variants-and-nested-functions.md)）。タプルは 2 要素以上で、位置、要素数、各要素の型を照合する。decimalIndex は 0 始まりの十進整数。let と for のパターンは必ず成功する必要がある。
 
 break は最も内側のループを直ちに抜け、continue は次の反復へ進む。while の continue では不変条件と減少量を通常の反復終了と同様に検査する。関数・クロージャ境界を越える移動と契約内の移動は拒否する。配列の push、zip、sorted は新しい値を返す。zip は短い方で止まり、slice(start, end) は半開区間が無効なら None。sorted は基本スカラーの昇順で、浮動小数点の NaN は末尾にまとめる。Iterator.enumerate は 0 始まりで、走査ごとに番号を初期化する。
 
@@ -111,7 +121,7 @@ break は最も内側のループを直ちに抜け、continue は次の反復�
 
 関数の型引数を明示するときはすべてを宣言順に指定する。`f[T](x)` の `f` が局所束縛なら、`f[T]` は添字アクセスである。制約を `+` で並べるとすべてを要求する。同じ制約の重複と、同名のメソッドが複数の制約から見える呼び出しは拒否する。
 
-`impl[T] R[T]` と `impl[T] Trait for R[T]` は、実装の型パラメータを対象型の引数に過不足なく宣言順に用いる。メソッドの `Self` は型引数を含む受け手の型を表す。`impl` の型パラメータに付けた制約は、直接呼び出しとトレイトを介した呼び出しの両方で検査する。構造体の不変条件を検査する `R.try_from[T]` も構造体と同じ型パラメータを持つ。詳細は [ADR 0031](0031-generics.md) に従う。
+`impl[T] R[T]` と `impl[T] Trait for R[T]` は、実装の型パラメータを対象型の引数に過不足なく宣言順に用いる。メソッドの `Self` は型引数を含む受け手の型を表す。`impl` の型パラメータに付けた制約は、直接呼び出しとトレイトを介した呼び出しの両方で検査する。構造体の不変条件を検査する `R.try_from[T]` も構造体と同じ型パラメータを持つ。詳細は [ADR 0031](0031-generics.md) に従う。固有の `impl` に書いた最初の引数が `self` でない関数は関連関数で、`R.f(...)`、`impl` の中の `Self.f(...)`、取り込んだモジュールの `m.R.f(...)` で呼ぶ。メソッドとしては呼べない。固有の `impl` のメソッドと関連関数は `impl` の型引数に続けて自身の型引数を宣言できる。`trait B: A` を実装する型は `A` も実装し、制約 `T: B` は `T: A` も与える。`struct S[T: Ord]` の制約は構築のたびに検査し、`S` の `impl` はそれを仮定する（[ADR 0119](0119-associated-functions-and-traits.md)）。
 
 `impl` のトレイト名に続く `typeArgs` は型引数を持つトレイト（`impl From[Int] for Meters`、`impl Mul[F64] for Vec2`）を実装する。トレイトのメソッドに本体を書くと既定実装になり、実装が同名のメソッドを書かなければそれを使う。`@derive(...)` は構造体と列挙型に標準トレイト `Eq`・`Hash`・`Ord`・`Default`・`Display` の実装を生成する。標準トレイトの一覧と解決規則は [ADR 0104](0104-standard-traits-and-derive.md) に従う。構造体フィールドの既定値（`field: Type = expr`）、省略構築構文 `S { f: v, .. }` / `S { .. }`、全フィールドに既定値を持つ構造体の自動 `Default`、および `invariant` 構造体の既定値検証は [ADR 0111](0111-struct-default-field-values.md) に従う。構造体・列挙型・フィールド・バリアントに付ける形式非依存の `@serde(...)` 属性（JSON・TOML・YAML・CSV 統一、`Quantity` 変換、既存 `@json` / `@csv` との優先順位）は [ADR 0112](0112-unified-serde-attributes.md) に従う。
 

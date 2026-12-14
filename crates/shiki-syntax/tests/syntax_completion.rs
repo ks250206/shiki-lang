@@ -501,3 +501,204 @@ fn uppercase_locals_do_not_hide_constants_in_patterns() {
     ));
     assert!(matches!(&arms[1].body.kind, ExprKind::Var(n) if n.text == "LIMIT"));
 }
+
+/// ADR 0118: struct, range, slice and `@` patterns, grouping and `mut`.
+#[test]
+fn extended_patterns_parse_into_their_forms() {
+    let p = parse(
+        "const LOW: Int = 1\nfn f(v: Option[Array[Int]]) -> Int {\n  match v {\n    Some([a, ..rest, z]) => a,\n    Some(xs @ [_]) => 0,\n    Some([.., 9]) | Some([]) => 1,\n    _ => 2,\n  }\n}\nfn g(n: Int) -> Int { match n { LOW..=9 => 1, -3..<0 => 2, x @ (10 | 11) => x, _ => 0 } }\nstruct P { x: Int, y: Int }\nfn h(p: P) -> Int { let P { x, y: mut b } = p\n b += 1\n match p { P { x: 0, .. } => b, P { mut y, .. } => { y += x\n y } } }\n",
+    )
+    .unwrap();
+    let arms = |name: &str| {
+        let mut e = body(&p, name);
+        while let ExprKind::Block(_, Some(tail)) = &e.kind {
+            e = tail;
+        }
+        let ExprKind::Match(_, arms) = &e.kind else {
+            panic!("{e:?}")
+        };
+        arms.clone()
+    };
+    let f = arms("f");
+    let PatKind::Variant(_, inner) = &f[0].pattern.kind else {
+        panic!()
+    };
+    assert!(
+        matches!(&inner[0].kind, PatKind::Slice(pre, Some(rest), post)
+        if pre.len() == 1 && post.len() == 1 && matches!(&rest.kind, PatKind::Bind(n) if n.text == "rest"))
+    );
+    assert_eq!(
+        f[1].pattern
+            .bindings()
+            .iter()
+            .map(|n| n.text.as_str())
+            .collect::<Vec<_>>(),
+        ["xs"]
+    );
+    let g = arms("g");
+    // A constant bound is replaced by its value like any constant pattern.
+    assert!(matches!(
+        g[0].pattern.kind.range(),
+        Some((Literal::Int(1), Literal::Int(9), true))
+    ));
+    assert!(matches!(
+        g[1].pattern.kind.range(),
+        Some((Literal::Int(-3), Literal::Int(0), false))
+    ));
+    // `(p)` groups without making a one-element tuple.
+    assert!(
+        matches!(&g[2].pattern.kind, PatKind::At(_, inner) if matches!(inner.kind, PatKind::Or(_)))
+    );
+    // `mut y` binds the pattern name, then rebinds a mutable copy in the arm.
+    let h = arms("h");
+    assert!(
+        matches!(&h[1].pattern.kind, PatKind::Struct(n, fields, true) if n.text == "P" && fields.len() == 1)
+    );
+    assert!(matches!(&h[1].body.kind, ExprKind::Block(lets, _)
+        if matches!(&lets[0], Statement::Let { mutable: true, name, .. } if name.text == "y")));
+    let ExprKind::Block(statements, _) = &body(&p, "h").kind else {
+        panic!()
+    };
+    assert!(
+        matches!(&statements[0], Statement::Bind(pattern, None, _) if matches!(pattern.kind, PatKind::Struct(_, _, false)))
+    );
+    assert!(
+        matches!(&statements[1], Statement::Let { mutable: true, name, .. } if name.text == "b")
+    );
+    for (source, fragment) in [
+        (
+            "fn f(x: Array[Int]) { match x { [.., ..] => 1, _ => 0 } }",
+            "at most one '..'",
+        ),
+        (
+            "fn f(x: Int) { match x { 1..=y => 1, _ => 0 } }",
+            "end of a range pattern",
+        ),
+        (
+            "fn f(x: Int) { match x { 1.5..=2.5 => 1, _ => 0 } }",
+            "float patterns",
+        ),
+        (
+            "fn f(x: Option[Int]) { match x { Some(mut y @ 1) => 1, _ => 0 } }",
+            "without mut",
+        ),
+    ] {
+        let d = error(source);
+        assert!(d.message.contains(fragment), "{source}: {}", d.message);
+    }
+    // Formatting keeps the new forms and spaces a binding's `@`.
+    let source = "fn f(v: Option[Int]) -> Int {\n  match v { Some(n @ 1..=5) => n, Some([first, ..rest]) => first, x @ _ => 0 }\n}\n";
+    assert_eq!(format_source(source).unwrap(), source);
+    assert_eq!(
+        format_source("fn f(v: Int) -> Int { match v { n@1..=2 => n, _ => 0 } }\n").unwrap(),
+        "fn f(v: Int) -> Int { match v { n @ 1..=2 => n, _ => 0 } }\n"
+    );
+}
+
+/// ADR 0118: a parameter pattern is a hidden parameter destructured first.
+#[test]
+fn parameter_patterns_destructure_hidden_parameters() {
+    let p = parse("fn f((a, b): (Int, Int), mut n: Int) -> Int { a + b + n }\nfn g() { let h = fn((x, _)) { x } }\n").unwrap();
+    let f = p.functions.iter().find(|f| f.name.text == "f").unwrap();
+    let names: Vec<_> = f.params.iter().map(|(n, _)| n.text.as_str()).collect();
+    assert_eq!(names, ["param$0", "param$1"]);
+    let ExprKind::Block(statements, Some(_)) = &f.body.kind else {
+        panic!()
+    };
+    assert!(matches!(&statements[0], Statement::Bind(p, None, v)
+        if matches!(p.kind, PatKind::Variant(..)) && matches!(&v.kind, ExprKind::Var(n) if n.text == "param$0")));
+    assert!(
+        matches!(&statements[1], Statement::Bind(p, None, _) if matches!(p.kind, PatKind::Bind(_)))
+    );
+    assert!(
+        matches!(&statements[2], Statement::Let { mutable: true, name, .. } if name.text == "n")
+    );
+    // Declarations without a body keep plain parameter names.
+    let d = error("trait T { fn f((a, b): (Int, Int)) -> Int }");
+    assert_eq!(d.code, "SHK-P001");
+    let source = "fn f((a, b): (Int, Int)) -> Int { a + b }\n";
+    assert_eq!(format_source(source).unwrap(), source);
+}
+
+#[test]
+fn associated_functions_become_module_functions() {
+    let p = parse(
+        "fn main() { let c = C.new(1)\nlet f = C.new\nlet d = c.get() }\nstruct C { n: Int }\nimpl C {\n  fn new(n: Int) -> Self { Self.make(n) }\n  fn make(n: Int) -> C { C { n: n } }\n  fn get(self: Self) -> Int { self.n }\n}\n",
+    )
+    .unwrap();
+    let names: Vec<_> = p.functions.iter().map(|f| f.name.text.as_str()).collect();
+    assert!(names.contains(&"C@new") && names.contains(&"C@make"));
+    assert_eq!(p.impls[0].methods.len(), 1);
+    let main = p.functions.iter().find(|f| f.name.text == "main").unwrap();
+    let ExprKind::Block(statements, _) = &main.body.kind else {
+        panic!()
+    };
+    assert!(matches!(&statements[0], Statement::Let { value, .. }
+        if matches!(&value.kind, ExprKind::Call(c, _) if c.text == "C@new")));
+    assert!(matches!(&statements[1], Statement::Let { value, .. }
+        if matches!(&value.kind, ExprKind::Var(n) if n.text == "C@new")));
+    assert!(matches!(&statements[2], Statement::Let { value, .. }
+        if matches!(&value.kind, ExprKind::Method(..))));
+    let new = p.functions.iter().find(|f| f.name.text == "C@new").unwrap();
+    assert!(matches!(&new.body.kind, ExprKind::Block(_, Some(e))
+        if matches!(&e.kind, ExprKind::Call(c, _) if c.text == "C@make")));
+}
+
+#[test]
+fn struct_like_variants_carry_a_hidden_payload_struct() {
+    let p = parse(
+        "pub enum E[T] { A, B { x: T, y: Int } }\nfn f(e: E[Int]) -> Int { match e { E.B { x, .. } => x, B { y, x: _ } => y, _ => 0 } }\nfn g() -> E[Int] { B { x: 1, y: 2 } }\n",
+    )
+    .unwrap();
+    let payload = p.structs.iter().find(|s| s.name.text == "E@B").unwrap();
+    assert!(payload.name.public && payload.fields.iter().all(|(n, _)| n.public));
+    assert_eq!(payload.generics.len(), 1);
+    assert!(
+        matches!(&p.enums[0].variants[1].1[..], [Type::Named(n, args)] if n.text == "E@B" && args.len() == 1)
+    );
+    let f = p.functions.iter().find(|f| f.name.text == "f").unwrap();
+    let ExprKind::Block(_, Some(m)) = &f.body.kind else {
+        panic!()
+    };
+    let ExprKind::Match(_, arms) = &m.kind else {
+        panic!()
+    };
+    for arm in &arms[..2] {
+        assert!(matches!(&arm.pattern.kind, PatKind::Variant(v, inner)
+            if v.text == "E.B" && matches!(&inner[..], [Pattern { kind: PatKind::Struct(s, _, _), .. }] if s.text == "E@B")));
+    }
+    let g = p.functions.iter().find(|f| f.name.text == "g").unwrap();
+    assert!(matches!(&g.body.kind, ExprKind::Block(_, Some(e))
+        if matches!(&e.kind, ExprKind::Call(c, args) if c.text == "E.B" && args.len() == 1)));
+}
+
+#[test]
+fn nested_functions_are_lifted_with_block_scope() {
+    let source = "fn main() {\n  let a = twice(1)\n  fn twice(x: Int) -> Int { inc(inc(x)) }\n  fn inc(x: Int) -> Int { x + 1 }\n  {\n    fn inc(x: Int) -> Int { x }\n    let b = inc(a)\n  }\n  let inc = 3\n  let c = inc\n}\n";
+    let p = parse(source).unwrap();
+    let mut names: Vec<_> = p.functions.iter().map(|f| f.name.text.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["main", "main$inc", "main$inc$2", "main$twice"]);
+    let twice = p
+        .functions
+        .iter()
+        .find(|f| f.name.text == "main$twice")
+        .unwrap();
+    assert!(matches!(&twice.body.kind, ExprKind::Block(_, Some(e))
+        if matches!(&e.kind, ExprKind::Call(c, args) if c.text == "main$inc"
+            && matches!(&args[0].kind, ExprKind::Call(c, _) if c.text == "main$inc"))));
+    let main = body(&p, "main");
+    let ExprKind::Block(statements, _) = &main.kind else {
+        panic!()
+    };
+    assert!(matches!(&statements[0], Statement::Let { value, .. }
+        if matches!(&value.kind, ExprKind::Call(c, _) if c.text == "main$twice")));
+    // A later local shadows the function.
+    assert!(
+        matches!(statements.last(), Some(Statement::Let { value, .. })
+        if matches!(&value.kind, ExprKind::Var(n) if n.text == "inc"))
+    );
+    let (_, errors) = parse_recovering(source, 0);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(format_source(source).unwrap(), source);
+}

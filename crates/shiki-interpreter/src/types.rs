@@ -726,6 +726,8 @@ pub struct Globals<'a> {
     /// the binding (ADR 0105).
     pub(crate) moves: HashSet<Span>,
     pub records: HashMap<String, HashMap<String, Ty>>,
+    /// The bounds of a struct's parameters, by position (ADR 0119).
+    pub record_bounds: HashMap<String, Vec<(usize, String)>>,
     /// Declared field order for each record, used to fill omitted defaults (ADR 0111).
     pub record_order: HashMap<String, Vec<String>>,
     /// Fields that declare a default value, keyed by record name (ADR 0111).
@@ -1037,6 +1039,17 @@ impl<'a> Globals<'a> {
                     .insert(s.name.text.clone(), s.defaults.keys().cloned().collect());
             }
             g.records.insert(s.name.text.clone(), fields);
+            if !s.bounds.is_empty() {
+                let bounds = s
+                    .bounds
+                    .iter()
+                    .filter_map(|(param, bound)| {
+                        let i = s.generics.iter().position(|g| g.name.text == param.text)?;
+                        Some((i, bound.text.clone()))
+                    })
+                    .collect();
+                g.record_bounds.insert(s.name.text.clone(), bounds);
+            }
         }
         for e in &program.enums {
             let mut tags = vec![];
@@ -1071,6 +1084,43 @@ impl<'a> Globals<'a> {
             g.enums.insert(e.name.text.clone(), tags);
         }
         g.collect_impls(program)?;
+        // `impl B for X` with `trait B: A` needs `impl A for X` (ADR 0119).
+        // A standard supertrait is checked where a bound requires it.
+        for t in &program.traits {
+            for parent in &t.supertraits {
+                if g.traits
+                    .get(&parent.text)
+                    .is_none_or(|i| i.standard || i.intrinsic)
+                {
+                    if !g.traits.contains_key(&parent.text) {
+                        return Err(Diagnostic::new(
+                            "SHK-N001",
+                            parent.span,
+                            format!("unknown trait '{}'", display_name(&parent.text)),
+                        ));
+                    }
+                    continue;
+                }
+                for i in &program.impls {
+                    if i.interface.as_ref().is_some_and(|n| n.text == t.name.text)
+                        && !g
+                            .implemented
+                            .get(&i.target.text)
+                            .is_some_and(|m| m.contains_key(&parent.text))
+                    {
+                        return Err(trait_error(
+                            i.interface.as_ref().unwrap(),
+                            format!(
+                                "implementing {} for {} requires an implementation of its supertrait {}",
+                                display_name(&t.name.text),
+                                display_name(&i.target.text),
+                                display_name(&parent.text)
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
         for op in &program.operations {
             unique(&mut values, &op.name)?;
             let mut seen = HashSet::new();

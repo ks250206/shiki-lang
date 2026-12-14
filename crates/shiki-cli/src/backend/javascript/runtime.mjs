@@ -135,6 +135,15 @@ function assignPlaceOwned(value, path, item, span) {
 }
 function record(name, fields, span) { return aggregate({ name, fields }, Object.values(fields), span); }
 function variant(tag, fields, span) { return aggregate({ tag, fields }, fields, span); }
+// Range and slice patterns (ADR 0118). A Char compares by code point.
+function within(value, lo, hi, inclusive) {
+  const key = (x) => (typeof x === "string" ? x.codePointAt(0) : x);
+  const k = key(value);
+  return k >= key(lo) && (inclusive ? k <= key(hi) : k < key(hi));
+}
+function middle(values, before, after, span) {
+  return array(values.slice(before, values.length - after), span);
+}
 function enumSet(name, variants, bits, span) { return aggregate({ enumSet: name, variants, bits }, [], span); }
 function enumSetAll(name, variants, span) {
   return enumSet(name, variants, variants.length ? (1n << BigInt(variants.length)) - 1n : 0n, span);
@@ -587,11 +596,13 @@ function display(value, shape) {
   }
   if (value.dtype) return displayTensor(value);
   if (value.tag) {
+    // A struct-like variant shows its hidden payload struct `E@V` as `V { .. }` (ADR 0120).
     const name = value.tag === "@tuple" ? "" : value.tag.split("::").at(-1);
+    if (value.fields.length === 1 && value.fields[0]?.name?.split("::").at(-1).includes("@")) return display(value.fields[0], shape?.v?.[name]?.[0]);
     const fields = shape?.v?.[name || "@tuple"];
     return name + (value.fields.length ? "(" + value.fields.map((x, j) => nested(x, fields?.[j])).join(", ") + ")" : "");
   }
-  if (value.name) return value.name.split("::").at(-1) + " { " +
+  if (value.name) return value.name.split("::").at(-1).split("@").at(-1) + " { " +
     Object.keys(value.fields).sort(compare).map(k => k + ": " + nested(value.fields[k], shape?.f?.[k])).join(", ") + " }";
   return "<iterator>";
 }

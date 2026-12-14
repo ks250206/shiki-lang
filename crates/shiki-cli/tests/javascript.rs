@@ -262,6 +262,11 @@ fn compare_execution_and_trap_spans() {
         "string-index",
         "in-place-updates",
         "collection-numeric-additions",
+        "patterns",
+        "associated-functions",
+        "record-variants",
+        "nested-functions",
+        "supertraits",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

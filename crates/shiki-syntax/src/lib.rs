@@ -230,6 +230,9 @@ pub struct TypeAlias {
 #[derive(Debug)]
 pub struct Trait {
     pub name: Name,
+    /// `trait B: A + C` (ADR 0119): every implementation of `B` needs one
+    /// of `A` and `C`, and a bound `T: B` also provides them.
+    pub supertraits: Vec<Name>,
     pub associated: Vec<Name>,
     /// Every method signature, including those with a default body.
     pub methods: Vec<Prototype>,
@@ -370,6 +373,9 @@ pub struct Struct {
     pub cli: CommandAttrs,
     pub affine: bool,
     pub generics: Vec<TypeParam>,
+    /// `struct S[T: Ord]` (ADR 0119): every literal requires the bounds,
+    /// and every `impl` of `S` assumes them.
+    pub bounds: Vec<(Name, Name)>,
     pub name: Name,
     pub fields: Vec<(Name, Type)>,
     /// Explicit CSV labels keyed by the local field name.
@@ -973,6 +979,31 @@ pub enum PatKind {
     Variant(Name, Vec<Pattern>),
     /// `p | q`: every alternative binds the same names at the same types.
     Or(Vec<Pattern>),
+    /// `P { x, y: 0, .. }`: field patterns in source order (shorthand `x`
+    /// is `x: x`) and whether `..` ignores the unlisted fields (ADR 0118).
+    Struct(Name, Vec<(Name, Pattern)>, bool),
+    /// `lo..=hi` (inclusive) or `lo..<hi` on Int, fixed-width integers or
+    /// Char. Each bound is a literal pattern once constants are replaced.
+    Range(Box<Pattern>, Box<Pattern>, bool),
+    /// `[a, b]`, `[first, ..rest]` or `[.., last]`: the elements before the
+    /// rest, the rest itself (`_` for `..`, a binding of the middle
+    /// `Array` for `..rest`) and the elements after it.
+    Slice(Vec<Pattern>, Option<Box<Pattern>>, Vec<Pattern>),
+    /// `name @ pattern`: binds the whole value when the pattern matches.
+    At(Name, Box<Pattern>),
+}
+
+impl PatKind {
+    /// The bounds of a range pattern, once both are literals.
+    pub fn range(&self) -> Option<(&Literal, &Literal, bool)> {
+        match self {
+            PatKind::Range(lo, hi, inclusive) => match (&lo.kind, &hi.kind) {
+                (PatKind::Lit(a), PatKind::Lit(b)) => Some((a, b, *inclusive)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 impl Pattern {
@@ -988,11 +1019,139 @@ impl Pattern {
                         walk(first, out);
                     }
                 }
+                PatKind::Struct(_, fields, _) => fields.iter().for_each(|(_, a)| walk(a, out)),
+                PatKind::Slice(..) => p.children().into_iter().for_each(|a| walk(a, out)),
+                PatKind::At(n, inner) => {
+                    out.push(n);
+                    walk(inner, out);
+                }
                 _ => {}
             }
         }
         let mut out = vec![];
         walk(self, &mut out);
         out
+    }
+
+    /// The direct sub-patterns that match parts of the value, in source
+    /// order: payloads, fields, elements and the rest of a slice, and the
+    /// inner pattern of `name @ p`. Alternatives and range bounds are not
+    /// parts.
+    pub fn children(&self) -> Vec<&Pattern> {
+        match &self.kind {
+            PatKind::Variant(_, args) => args.iter().collect(),
+            PatKind::Struct(_, fields, _) => fields.iter().map(|(_, p)| p).collect(),
+            PatKind::Slice(prefix, rest, suffix) => prefix
+                .iter()
+                .chain(rest.as_deref())
+                .chain(suffix.iter())
+                .collect(),
+            PatKind::At(_, inner) => vec![inner],
+            _ => vec![],
+        }
+    }
+
+    /// Mutable access to the same sub-patterns as [`Pattern::children`],
+    /// plus the alternatives of an or-pattern and the bounds of a range.
+    pub fn children_mut(&mut self) -> Vec<&mut Pattern> {
+        match &mut self.kind {
+            PatKind::Variant(_, args) | PatKind::Or(args) => args.iter_mut().collect(),
+            PatKind::Struct(_, fields, _) => fields.iter_mut().map(|(_, p)| p).collect(),
+            PatKind::Slice(prefix, rest, suffix) => prefix
+                .iter_mut()
+                .chain(rest.as_deref_mut())
+                .chain(suffix.iter_mut())
+                .collect(),
+            PatKind::At(_, inner) => vec![inner],
+            PatKind::Range(lo, hi, _) => vec![lo, hi],
+            PatKind::Wild | PatKind::Bind(_) | PatKind::Lit(_) => vec![],
+        }
+    }
+}
+
+/// Gives every `impl` of a struct with bounded parameters those bounds,
+/// renamed to the impl's parameters (ADR 0119). `hoisted` names the
+/// associated functions of each struct, which carry the impl's parameters.
+pub fn expand_struct_bounds(
+    structs: &[Struct],
+    functions: &mut [Function],
+    impls: &mut [Impl],
+    hoisted: &std::collections::HashSet<String>,
+) {
+    let rename = |s: &Struct, generics: &[TypeParam], bounds: &mut Vec<(Name, Name)>| {
+        for (param, bound) in &s.bounds {
+            let Some(i) = s.generics.iter().position(|g| g.name.text == param.text) else {
+                continue;
+            };
+            let Some(own) = generics.get(i) else {
+                continue;
+            };
+            if !bounds
+                .iter()
+                .any(|(p, b)| p.text == own.name.text && b.text == bound.text)
+            {
+                bounds.push((own.name.clone(), bound.clone()));
+            }
+        }
+    };
+    for s in structs.iter().filter(|s| !s.bounds.is_empty()) {
+        for i in impls.iter_mut().filter(|i| i.target.text == s.name.text) {
+            let generics = i.generics.clone();
+            rename(s, &generics, &mut i.bounds);
+            for m in &mut i.methods {
+                rename(s, &generics, &mut m.bounds);
+            }
+        }
+        let prefix = format!("{}@", s.name.text);
+        for f in functions
+            .iter_mut()
+            .filter(|f| f.name.text.starts_with(&prefix) && hoisted.contains(&f.name.text))
+        {
+            let generics = f.generics.clone();
+            rename(s, &generics, &mut f.bounds);
+        }
+    }
+}
+
+/// Adds the supertraits of every bound (ADR 0119): `T: B` with
+/// `trait B: A` also bounds `T: A`, so `A`'s methods and obligations are
+/// available wherever `B` is. Repeated calls add nothing.
+pub fn expand_supertraits(traits: &mut [Trait], functions: &mut [Function], impls: &mut [Impl]) {
+    let direct: std::collections::HashMap<String, Vec<Name>> = traits
+        .iter()
+        .filter(|t| !t.supertraits.is_empty())
+        .map(|t| (t.name.text.clone(), t.supertraits.clone()))
+        .collect();
+    if direct.is_empty() {
+        return;
+    }
+    let expand = |bounds: &mut Vec<(Name, Name)>| {
+        let mut i = 0;
+        while i < bounds.len() {
+            let (param, bound) = bounds[i].clone();
+            for parent in direct.get(&bound.text).into_iter().flatten() {
+                if !bounds
+                    .iter()
+                    .any(|(p, b)| p.text == param.text && b.text == parent.text)
+                {
+                    bounds.push((param.clone(), parent.clone()));
+                }
+            }
+            i += 1;
+        }
+    };
+    for f in functions.iter_mut() {
+        expand(&mut f.bounds);
+    }
+    for i in impls.iter_mut() {
+        expand(&mut i.bounds);
+        for m in &mut i.methods {
+            expand(&mut m.bounds);
+        }
+    }
+    for t in traits.iter_mut() {
+        for d in &mut t.defaults {
+            expand(&mut d.bounds);
+        }
     }
 }

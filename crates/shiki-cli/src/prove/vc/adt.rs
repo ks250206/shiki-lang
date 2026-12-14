@@ -573,6 +573,28 @@ impl<'a> Vc<'a> {
             PatKind::Or(_) => {
                 Err("or-patterns that bind variables are unsupported by the verifier")
             }
+            PatKind::Range(..) => match (pattern.kind.range(), sort) {
+                (Some((Literal::Int(lo), Literal::Int(hi), inclusive)), Sort::Int) => {
+                    let upper = if inclusive { "<=" } else { "<" };
+                    Ok(self.define(
+                        format!(
+                            "(and (<= {} {term}) ({upper} {term} {}))",
+                            integer(*lo),
+                            integer(*hi)
+                        ),
+                        Sort::Bool,
+                    ))
+                }
+                _ => Err("range patterns other than Int ranges are unsupported by the verifier"),
+            },
+            PatKind::At(n, inner) => {
+                self.env
+                    .insert(n.text.clone(), (term.to_string(), sort, false));
+                self.pattern(inner, term, sort, parent)
+            }
+            PatKind::Struct(..) | PatKind::Slice(..) => {
+                Err("struct and slice patterns are unsupported by the verifier")
+            }
         }
     }
 

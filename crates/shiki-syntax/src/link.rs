@@ -181,6 +181,8 @@ pub fn load_package(
         entry.impls.extend(dep.impls);
         entry.synthetic.extend(dep.synthetic);
     }
+    // A bound on an imported trait gains its supertraits (ADR 0119).
+    expand_supertraits(&mut entry.traits, &mut entry.functions, &mut entry.impls);
     Ok(entry)
 }
 
@@ -631,6 +633,9 @@ impl Scope<'_> {
         }
         for s in &mut p.structs {
             self.declare(&mut s.name);
+            for (_, bound) in &mut s.bounds {
+                self.resolve_trait(bound)?;
+            }
             for (_, t) in &mut s.fields {
                 self.ty(t)?;
             }
@@ -726,6 +731,9 @@ impl Scope<'_> {
         }
         for t in &mut p.traits {
             self.declare(&mut t.name);
+            for parent in &mut t.supertraits {
+                self.resolve_trait(parent)?;
+            }
             for m in &mut t.methods {
                 self.row(&mut m.effects, m.name.span)?;
                 for (_, ty) in &mut m.params {
@@ -818,7 +826,22 @@ impl Scope<'_> {
                     self.pattern(p)?;
                 }
             }
-            _ => {}
+            PatKind::Struct(n, fields, _) => {
+                self.resolve(n, "type")?;
+                for (_, p) in fields {
+                    self.pattern(p)?;
+                }
+            }
+            PatKind::At(n, inner) => {
+                self.bind(n)?;
+                self.pattern(inner)?;
+            }
+            PatKind::Slice(..) | PatKind::Range(..) => {
+                for p in p.children_mut() {
+                    self.pattern(p)?;
+                }
+            }
+            PatKind::Wild | PatKind::Lit(_) => {}
         }
         Ok(())
     }
@@ -893,6 +916,39 @@ impl Scope<'_> {
                 for a in args {
                     self.expr(a)?;
                 }
+            }
+            Method(v, member, args)
+                if let Var(owner) = &v.kind
+                    && let Some((alias, raw)) = owner.text.split_once("::")
+                    && raw.starts_with(char::is_uppercase)
+                    && self.aliases.get(alias).is_some_and(|path| {
+                        self.exports[path.as_str()]
+                            .values
+                            .contains_key(&format!("{raw}@{}", member.text))
+                    }) =>
+            {
+                // `geo.P.new(1)` calls the associated function `P@new` of
+                // module `geo` (ADR 0119).
+                let callee = Name {
+                    text: format!("{}@{}", owner.text, member.text),
+                    span: Span {
+                        end: member.span.end,
+                        ..owner.span
+                    },
+                    public: owner.public,
+                };
+                let args = std::mem::take(args);
+                e.kind = Call(
+                    Callee {
+                        name: callee,
+                        type_args: vec![],
+                    },
+                    args,
+                );
+                return self.visit_expr(e).map_err(|mut d| {
+                    d.message = d.message.replace('@', ".");
+                    d
+                });
             }
             Apply(v, args) | Method(v, _, args) => {
                 self.expr(v)?;

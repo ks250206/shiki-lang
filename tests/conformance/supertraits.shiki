@@ -1,0 +1,68 @@
+// Supertraits, method type parameters and bounded struct parameters (ADR 0119).
+trait Named {
+  fn name(self: Self) -> String
+}
+
+trait Greeter: Named {
+  fn greeting(self: Self) -> String { format("hello, {}", self.name()) }
+}
+
+trait Loud: Greeter + Display {
+  fn shout(self: Self) -> String
+}
+
+struct Cat { lives: Int }
+
+impl Named for Cat {
+  fn name(self: Self) -> String { "cat" }
+}
+
+impl Greeter for Cat {}
+
+impl Display for Cat {
+  fn to_string(self: Self) -> String { format("Cat({})", self.lives) }
+}
+
+impl Loud for Cat {
+  fn shout(self: Self) -> String { self.greeting().to_upper() }
+}
+
+fn introduce[T: Greeter](x: T) -> String {
+  format("{} / {}", x.name(), x.greeting())
+}
+
+fn yell[T: Loud](x: T) -> String {
+  format("{} {} {}", x, x.name(), x.shout())
+}
+
+struct Box[T] { v: T }
+
+impl[T] Box[T] {
+  fn map[U](self: Self, f: fn(T) -> U) -> Box[U] { Box { v: f(self.v) } }
+  fn both[U: Display](self: Self, u: U) -> (T, String) { (self.v, format("<{}>", u)) }
+  fn of[U](x: U) -> Box[U] { Box { v: x } }
+}
+
+struct Sorted[T: Ord] { items: Array[T] }
+
+impl[T] Sorted[T] {
+  fn new(items: Array[T]) -> Sorted[T] { Sorted { items: items.sorted() } }
+  fn largest(self: Self) -> Option[T] { self.items.iter().max() }
+  fn below(self: Self, x: T) -> Bool { self.items.iter().all(fn(y: T) { y < x }) }
+}
+
+fn main() effects { Console } {
+  let c = Cat { lives: 9 }
+  println(introduce(c).len())
+  println(yell(c).len())
+  println(c.shout() == "HELLO, CAT")
+  let b = Box { v: 2 }
+  println(b.map(fn(x: Int) { x * 10 }).v)
+  println(b.map(fn(x: Int) { x > 1 }).v)
+  println(b.both(3.5).0)
+  println(Box.of(7).map(fn(x: Int) { x + 1 }).v)
+  let s = Sorted.new([3, 1, 2])
+  println(s.items)
+  println(s.largest())
+  println(s.below(5))
+}

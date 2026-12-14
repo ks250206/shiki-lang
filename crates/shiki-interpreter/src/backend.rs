@@ -637,6 +637,46 @@ impl Lower<'_> {
                 }
                 checks.join("||")
             }
+            PatKind::Struct(_, fields, _) => {
+                let mut check = String::from("true");
+                for (name, sub) in fields {
+                    let cond = self.pattern(sub, &format!("member({v},{:?})", name.text), bindings);
+                    write!(check, "&&({cond})").unwrap();
+                }
+                check
+            }
+            PatKind::Range(..) => {
+                let (lo, hi, inclusive) = p.kind.range().expect("checked range bounds");
+                format!("within({v},{},{},{inclusive})", lit(lo), lit(hi))
+            }
+            PatKind::Slice(prefix, rest, suffix) => {
+                let fixed = prefix.len() + suffix.len();
+                let mut check = if rest.is_some() {
+                    format!("elements({v})>={fixed}")
+                } else {
+                    format!("elements({v})=={fixed}")
+                };
+                for (i, sub) in prefix.iter().enumerate() {
+                    let cond = self.pattern(sub, &format!("&element({v},{i})"), bindings);
+                    write!(check, "&&({cond})").unwrap();
+                }
+                for (i, sub) in suffix.iter().enumerate() {
+                    let at = format!("&element({v},elements({v})-{})", suffix.len() - i);
+                    let cond = self.pattern(sub, &at, bindings);
+                    write!(check, "&&({cond})").unwrap();
+                }
+                if let Some(rest) = rest {
+                    let at = format!("&middle({v},{},{})", prefix.len(), suffix.len());
+                    let cond = self.pattern(rest, &at, bindings);
+                    write!(check, "&&({cond})").unwrap();
+                }
+                check
+            }
+            PatKind::At(n, inner) => {
+                let check = self.pattern(inner, v, bindings);
+                writeln!(bindings, "let mut {}=(*{v}).clone();", self.bind(n)).unwrap();
+                check
+            }
         }
     }
     fn stmt(&mut self, s: &Statement) -> String {

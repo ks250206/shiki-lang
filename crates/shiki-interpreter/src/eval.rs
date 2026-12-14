@@ -2137,8 +2137,59 @@ fn matches_pattern(p: &Pattern, v: &Value, scope: &mut ScopeFrame) -> bool {
         // Every alternative binds the same names, so the one that matches
         // overwrites whatever a failed earlier alternative inserted.
         (PatKind::Or(alternatives), _) => alternatives.iter().any(|p| matches_pattern(p, v, scope)),
+        (PatKind::Struct(_, fields, _), Value::Record(_, values, _)) => fields
+            .iter()
+            .all(|(name, p)| matches_pattern(p, &values[&name.text], scope)),
+        (PatKind::Range(..), Value::Lit(value)) => {
+            let (lo, hi, inclusive) = p.kind.range().expect("checked range bounds");
+            in_range(value, lo, hi, inclusive)
+        }
+        (PatKind::Slice(prefix, rest, suffix), Value::Array(items, depth)) => {
+            let len = items.len();
+            let fixed = prefix.len() + suffix.len();
+            if len < fixed || (rest.is_none() && len != fixed) {
+                return false;
+            }
+            let element = |i: usize, p: &Pattern, scope: &mut ScopeFrame| {
+                matches_pattern(p, &items.item(i), scope)
+            };
+            prefix.iter().enumerate().all(|(i, p)| element(i, p, scope))
+                && suffix
+                    .iter()
+                    .enumerate()
+                    .all(|(i, p)| element(len - suffix.len() + i, p, scope))
+                && rest.as_ref().is_none_or(|r| {
+                    let middle: Vec<Value> = (prefix.len()..len - suffix.len())
+                        .map(|i| items.item(i))
+                        .collect();
+                    matches_pattern(r, &Value::Array(middle.into(), *depth), scope)
+                })
+        }
+        (PatKind::At(n, inner), _) => {
+            matches_pattern(inner, v, scope) && {
+                scope.insert(n.text.clone(), v.clone());
+                true
+            }
+        }
         _ => false,
     }
+}
+
+/// Whether a literal lies in a range pattern of the same type (ADR 0118).
+pub(crate) fn in_range(value: &Literal, lo: &Literal, hi: &Literal, inclusive: bool) -> bool {
+    use std::cmp::Ordering;
+    let order = |a: &Literal, b: &Literal| match (a, b) {
+        (Literal::Int(x), Literal::Int(y)) => x.cmp(y),
+        (Literal::Char(x), Literal::Char(y)) => x.cmp(y),
+        (Literal::Fixed(x), Literal::Fixed(y)) => x.cmp(y),
+        _ => Ordering::Less,
+    };
+    order(lo, value) != Ordering::Greater
+        && match order(value, hi) {
+            Ordering::Less => true,
+            Ordering::Equal => inclusive,
+            Ordering::Greater => false,
+        }
 }
 
 /// One lexical scope across submissions. Each input keeps its own source ID
