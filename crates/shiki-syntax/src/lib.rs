@@ -15,7 +15,7 @@ mod parser;
 /// keeps a limit its fixed WebAssembly stack allows. Nesting through
 /// brackets and blocks has its own, smaller limit.
 #[cfg(not(target_family = "wasm"))]
-pub const SYNTAX_HEIGHT_LIMIT: usize = 20_000;
+pub const SYNTAX_HEIGHT_LIMIT: usize = 12_000;
 #[cfg(target_family = "wasm")]
 pub const SYNTAX_HEIGHT_LIMIT: usize = 256;
 pub use link::{STANDARD_MODULES, load, load_package, standard_module, with_standard_module};
@@ -62,17 +62,31 @@ impl Cst {
     }
 
     pub fn text(&self, source: &str) -> String {
-        fn append(node: &Cst, source: &str, out: &mut String) {
-            for child in &node.children {
-                match child {
-                    Element::Node(n) => append(n, source, out),
-                    Element::Token(t) => out.push_str(t.text(source)),
+        // Iterative, as a flat operator chain may be thousands of nodes tall.
+        let mut out = String::new();
+        let mut stack = vec![self.children.iter()];
+        while let Some(children) = stack.last_mut() {
+            match children.next() {
+                Some(Element::Node(n)) => stack.push(n.children.iter()),
+                Some(Element::Token(t)) => out.push_str(t.text(source)),
+                None => {
+                    stack.pop();
                 }
             }
         }
-        let mut out = String::new();
-        append(self, source, &mut out);
         out
+    }
+}
+
+impl Drop for Cst {
+    /// Frees tall trees without recursing once per level.
+    fn drop(&mut self) {
+        let mut pending = std::mem::take(&mut self.children);
+        while let Some(element) = pending.pop() {
+            if let Element::Node(mut node) = element {
+                pending.append(&mut node.children);
+            }
+        }
     }
 }
 
