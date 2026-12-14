@@ -227,6 +227,17 @@ impl Project {
         shiki_syntax::with_standard_module(module, result)
     }
 
+    /// The directory of the package's shiki.toml when the project is a
+    /// package being built from its own sources.
+    #[cfg(not(target_family = "wasm"))]
+    fn package_root(&self) -> Option<PathBuf> {
+        if self.loose || self.source.is_some() || self.packages[0].snapshot.is_some() {
+            return None;
+        }
+        let root = self.packages[0].src.parent()?;
+        root.join("shiki.toml").is_file().then(|| root.to_owned())
+    }
+
     /// A missing module, said with the file that was looked for and, in a
     /// package, the dependency an `a.b` import may have meant.
     fn not_found(&self, package: usize, module: &str, path: &Path, e: io::Error) -> io::Error {
@@ -1772,6 +1783,25 @@ fn execute(
             "GPU support requires the gpu feature",
         ));
     }
+    // A package build without -o writes to target/ beside shiki.toml, not
+    // into src/ (ADR 0131): outputs are named as if the entry were there.
+    #[cfg(not(target_family = "wasm"))]
+    let root = project.package_root();
+    #[cfg(not(target_family = "wasm"))]
+    let named = match (&root, cmd, output) {
+        (Some(root), "build", None) => {
+            let dir = root.join("target");
+            fs::create_dir_all(&dir).map_err(|e| {
+                Diagnostic::new(
+                    "SHK-I001",
+                    Span::default(),
+                    format!("{}: {e}", dir.display()),
+                )
+            })?;
+            dir.join(project.entry.file_name().unwrap_or_default())
+        }
+        _ => project.entry.clone(),
+    };
     if cmd == "build" || target.is_some_and(|t| t != "interpreter") {
         #[cfg(not(target_family = "wasm"))]
         if target == Some("js") {
@@ -1788,14 +1818,16 @@ fn execute(
                     ));
                 }
             };
+            let name = root.as_deref().and_then(package::manifest_name);
             return javascript::compile(
                 &program,
                 &checked,
                 sources,
-                &project.entry,
+                &named,
                 output,
                 mode,
                 json,
+                name.as_deref(),
             )
             .map(|_| ExitCode::SUCCESS);
         }
@@ -1806,7 +1838,7 @@ fn execute(
             return interop::build(
                 &program,
                 &checked,
-                &project.entry,
+                &named,
                 target.unwrap_or("native"),
                 bindings,
                 output,
@@ -1824,7 +1856,7 @@ fn execute(
             cmd == "run",
             target.unwrap_or("wasm"),
             output,
-            &project.entry,
+            &named,
             json,
         )
         .map(|_| ExitCode::SUCCESS);

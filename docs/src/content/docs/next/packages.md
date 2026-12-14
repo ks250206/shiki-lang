@@ -14,7 +14,7 @@ shiki run demo
 shiki test numbers
 ```
 
-`shiki new` は `created application package 'demo' at demo/` のように作成したパッケージを表示します。`--lib` はディレクトリの前後どちらにも書けます。足りない親ディレクトリも作成します。パッケージ名（ディレクトリ名、または `--name NAME`）は英字で始め、英数字・`-`・`_` だけを使います。生成されるファイルは `shiki fmt --check` と `shiki lint` をそのまま通ります。
+`shiki new` は `created application package 'demo' at demo/` のように作成したパッケージを表示します。`--lib` はディレクトリの前後どちらにも書けます。足りない親ディレクトリも作成します。パッケージ名（ディレクトリ名、または `--name NAME`）は英字で始め、英数字・`-`・`_` だけを使います。生成されるファイルは `shiki fmt --check` と `shiki lint` をそのまま通ります。ビルドの成果物を置く `target/` を除外する `.gitignore` も作ります（すでにあれば変更しません）。`git init` は行いません。
 
 `demo` は `Hello, Shiki!` を表示します。`numbers` は整数を2倍にする関数とテストを持ち、`shiki test numbers` を実行すると1件のテストが通ります。
 
@@ -72,6 +72,8 @@ shiki test
 ```
 
 ファイルを省略すると、現在のディレクトリから上に向かって最初の `shiki.toml` を探します。`src/main.shiki` があればそこから、なければ `src/lib.shiki` から読み込みます。`check` と `test` は、エントリーが `import` していないものも含めて `src/` の下のすべてのモジュール（`src/util/other.shiki` は `util.other`）を読み込むので、まだ使っていないモジュールの誤りやテストも見落としません。ファイル名がモジュール名として書けないファイル（`bad-name.shiki` など）は対象になりません。`test` は読み込んだ依存先のテストも1回ずつ実行します。
+
+パッケージで `-o` を付けずに `shiki build` を実行すると、成果物を `src/` ではなく `shiki.toml` と同じ階層の `target/` に書きます（`target/main.wasm`、`--target js` なら `target/lib.js` と `target/lib.js.map` など）。`-o` を付けるとそのパスに書きます。
 
 ## 名前の解決と削除
 

@@ -895,7 +895,7 @@ fn public_fields(
 
 /// The `///` comment lines directly above the line of `span`, skipping
 /// attribute lines.
-fn doc_comment(src: &str, span: Span) -> String {
+pub(crate) fn doc_comment(src: &str, span: Span) -> String {
     let mut comments = src[..span.start]
         .lines()
         .rev()

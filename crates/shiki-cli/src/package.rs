@@ -180,6 +180,12 @@ pub fn scaffold(dir: &Path, init: bool, library: bool, name: Option<&str>) -> Re
         let _ = fs::remove_file(&manifest);
         return Err(e);
     }
+    // Build outputs go to target/ (ADR 0131); keep them out of version
+    // control. An existing .gitignore is left as it is.
+    let ignore = path.join(".gitignore");
+    if ignore.symlink_metadata().is_err() {
+        let _ = create_file(&ignore, "/target/\n");
+    }
     let kind = if library { "library" } else { "application" };
     let shown = dir.display().to_string();
     let shown = if shown.ends_with('/') {
@@ -193,6 +199,16 @@ pub fn scaffold(dir: &Path, init: bool, library: bool, name: Option<&str>) -> Re
         println!("created {kind} package '{name}' at {shown}");
     }
     Ok(())
+}
+
+/// `package.name` of the shiki.toml in `root`, if it has a valid one.
+pub fn manifest_name(root: &Path) -> Option<String> {
+    let doc = read_manifest(root).ok()?;
+    doc.get("package")?
+        .get("name")?
+        .as_str()
+        .filter(|n| valid_name(n))
+        .map(str::to_owned)
 }
 
 fn read_manifest(root: &Path) -> Result<DocumentMut> {

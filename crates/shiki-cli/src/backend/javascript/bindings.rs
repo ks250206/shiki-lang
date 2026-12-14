@@ -16,15 +16,82 @@ struct Binding {
     output: String,
 }
 
-fn params(args: &[Binding], input: bool, promise: bool) -> String {
+/// A parameter name in a declaration: the Shiki name, unless TypeScript
+/// reserves it or it is not an ASCII identifier, then `argN`.
+fn parameter_name(names: &[&str], i: usize) -> String {
+    const RESERVED: &[&str] = &[
+        "break",
+        "case",
+        "catch",
+        "class",
+        "const",
+        "continue",
+        "debugger",
+        "default",
+        "delete",
+        "do",
+        "else",
+        "enum",
+        "export",
+        "extends",
+        "false",
+        "finally",
+        "for",
+        "function",
+        "if",
+        "import",
+        "in",
+        "instanceof",
+        "new",
+        "null",
+        "return",
+        "super",
+        "switch",
+        "this",
+        "throw",
+        "true",
+        "try",
+        "typeof",
+        "var",
+        "void",
+        "while",
+        "with",
+        "yield",
+        "let",
+        "static",
+        "implements",
+        "interface",
+        "package",
+        "private",
+        "protected",
+        "public",
+        "await",
+        "arguments",
+        "eval",
+        "host",
+    ];
+    match names.get(i) {
+        Some(name)
+            if !RESERVED.contains(name)
+                && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+        {
+            (*name).to_owned()
+        }
+        _ => format!("arg{i}"),
+    }
+}
+
+fn params(args: &[Binding], names: &[&str], input: bool, promise: bool) -> String {
     args.iter()
         .enumerate()
         .map(|(i, b)| {
             let ty = if input { &b.input } else { &b.output };
+            let name = parameter_name(names, i);
             if promise {
-                format!("arg{i}: ({ty}) | PromiseLike<{ty}>")
+                format!("{name}: ({ty}) | PromiseLike<{ty}>")
             } else {
-                format!("arg{i}: {ty}")
+                format!("{name}: {ty}")
             }
         })
         .collect::<Vec<_>>()
@@ -143,8 +210,16 @@ fn binding(ty: &Ty, span: Span) -> Fallible<Binding> {
             let result = binding(result, span)?;
             Binding {
                 shape: json!(["function", shapes, result.shape]),
-                input: format!("(({}) => {})", params(&args, false, false), result.input),
-                output: format!("(({}) => {})", params(&args, true, false), result.output),
+                input: format!(
+                    "(({}) => {})",
+                    params(&args, &[], false, false),
+                    result.input
+                ),
+                output: format!(
+                    "(({}) => {})",
+                    params(&args, &[], true, false),
+                    result.output
+                ),
             }
         }
         _ => return Err(unsupported(span, format!("public binding for {ty}"))),
@@ -216,7 +291,8 @@ pub(super) fn export(
     let api = format!("$api{}", module.exports.len());
     let signature = json!([shapes, result.shape]);
     let asynchronous = f.asynchronous;
-    let mut parameters = params(&args, true, asynchronous);
+    let names: Vec<&str> = f.params.iter().map(|(n, _)| n.text.as_str()).collect();
+    let mut parameters = params(&args, &names, true, asynchronous);
     let host = has_host(f);
     if host {
         if !parameters.is_empty() {
@@ -241,5 +317,6 @@ pub(super) fn export(
     )
     .unwrap();
     module.exports.push(name.to_owned());
+    module.export_spans.push(span);
     Ok(())
 }

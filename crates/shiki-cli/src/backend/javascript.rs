@@ -49,6 +49,8 @@ struct Module {
     positions: Vec<Span>,
     declarations: String,
     exports: Vec<String>,
+    /// The name of each exported function, for its `///` documentation.
+    export_spans: Vec<Span>,
     main: Option<String>,
 }
 
@@ -140,9 +142,20 @@ try {{ {main} }} catch (e) {{ console.error(e.message); process.exitCode = 1; }}
     run_child(node.arg("--").args(args), "js")
 }
 
-fn package_name(input: &Path) -> String {
-    let mut name = String::from("shiki-");
-    let stem = input.file_stem().unwrap_or_default().to_string_lossy();
+/// The npm name: the Shiki package's own name when there is a shiki.toml,
+/// else `shiki-` and the file's stem.
+fn package_name(input: &Path, package: Option<&str>) -> String {
+    let (mut name, stem) = match package {
+        Some(package) => (String::new(), package.to_owned()),
+        None => (
+            String::from("shiki-"),
+            input
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        ),
+    };
     for c in stem.chars().take(200) {
         name.push(if c.is_ascii_alphanumeric() {
             c.to_ascii_lowercase()
@@ -188,8 +201,26 @@ pub fn compile(
     output: Option<&str>,
     mode: Mode<'_>,
     json: bool,
+    package_name_hint: Option<&str>,
 ) -> Fallible<()> {
     let mut module = lower::generate(program, checked)?;
+    // `///` comments above an exported function become its JSDoc.
+    for (i, span) in module.export_spans.iter().enumerate() {
+        let doc = crate::development::doc_comment(&sources[span.file].1, *span);
+        if doc.is_empty() {
+            continue;
+        }
+        let body: String = doc
+            .replace("*/", "*\\/")
+            .lines()
+            .map(|l| format!(" * {l}\n"))
+            .collect();
+        let head = format!("declare function $api{i}(");
+        module.declarations =
+            module
+                .declarations
+                .replacen(&head, &format!("/**\n{body} */\n{head}"), 1);
+    }
     if let Mode::Run(policy, args) = mode {
         return run(&module, policy, args);
     }
@@ -233,7 +264,7 @@ pub fn compile(
         (path.clone(), module.code),
     ];
     if package {
-        let manifest = json!({"name":package_name(input),"version":"0.0.0","private":true,"type":"module",
+        let manifest = json!({"name":package_name(input, package_name_hint),"version":"0.0.0","private":true,"type":"module",
             "shiki":"esm-v1","types":"./index.d.ts","main":"./index.js",
             "exports":{".":{"types":"./index.d.ts","import":"./index.js"}},
             "files":["index.js","index.js.map","index.d.ts"]});

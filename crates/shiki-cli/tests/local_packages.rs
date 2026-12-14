@@ -415,3 +415,55 @@ fn a_missing_import_names_the_file_it_looked_for() {
         "{stderr}"
     );
 }
+
+#[test]
+fn package_builds_write_to_target_and_typescript_uses_package_names() {
+    let temp = Temp::new("target-dir");
+    let root = &temp.0;
+    invoke(root, &["new", "geo-lib", "--lib"], true);
+    let lib = root.join("geo-lib");
+    assert_eq!(
+        fs::read_to_string(lib.join(".gitignore")).unwrap(),
+        "/target/\n"
+    );
+    fs::write(
+        lib.join("src/lib.shiki"),
+        "/// Adds two numbers.\npub fn add(left: Int, right: Int) -> Int { left + right }\npub fn neg(default: Int) -> Int { 0 - default }\n",
+    )
+    .unwrap();
+    let out = invoke(&lib, &["build", "--target", "js"], true);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim_end(),
+        lib.join("target/lib.js").display().to_string()
+    );
+    assert!(lib.join("target/lib.js.map").is_file());
+    assert!(!lib.join("src/lib.js").exists());
+    invoke(
+        &lib,
+        &[
+            "build",
+            "--target",
+            "js",
+            "--bindings",
+            "typescript",
+            "-o",
+            "pkg",
+        ],
+        true,
+    );
+    let types = fs::read_to_string(lib.join("pkg/index.d.ts")).unwrap();
+    assert!(
+        types.contains("/**\n * Adds two numbers.\n */\ndeclare function $api0(left: bigint | number, right: bigint | number): bigint;"),
+        "{types}"
+    );
+    // A name TypeScript reserves falls back to its position.
+    assert!(
+        types.contains("declare function $api1(arg0: bigint | number): bigint;"),
+        "{types}"
+    );
+    let manifest = fs::read_to_string(lib.join("pkg/package.json")).unwrap();
+    assert!(manifest.contains("\"name\": \"geo-lib\""), "{manifest}");
+    // An explicit -o is used as given.
+    invoke(&lib, &["build", "--target", "js", "-o", "out.js"], true);
+    assert!(lib.join("out.js").is_file());
+}
