@@ -88,7 +88,7 @@ fn main() effects { Console } { println(run()) }
             "{target}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(output.stdout, b"Ok(00000000-0000-7000-8000-000000000000 0.12 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad)\n");
+        assert_eq!(output.stdout, b"Ok(\"00000000-0000-7000-8000-000000000000 0.12 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\")\n");
     }
 }
 
@@ -236,7 +236,7 @@ fn main() effects { Console } { println(run()) }
             "{target}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(output.stdout, b"Ok(2024-02-29 {\"k\":42})\n");
+        assert_eq!(output.stdout, b"Ok(\"2024-02-29 {\\\"k\\\":42}\")\n");
     }
 }
 
@@ -308,7 +308,7 @@ fn main() effects { Console } { println(run()) }
             "{target}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(output.stdout, b"Ok(2024-06-03T09:00:00Z 2)\n");
+        assert_eq!(output.stdout, b"Ok(\"2024-06-03T09:00:00Z 2\")\n");
     }
 }
 
@@ -420,7 +420,7 @@ fn main() effects { Console } { println(run()) }
             "{target}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(output.stdout, b"Ok(755224 46119246 xn76c)\n");
+        assert_eq!(output.stdout, b"Ok(\"755224 46119246 xn76c\")\n");
     }
 }
 
@@ -472,7 +472,7 @@ fn main() effects { Console } { println(run()) }
             "{target}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(output.stdout, b"Ok(0.398942 -6.021 0.757 -19.767971)\n");
+        assert_eq!(output.stdout, b"Ok(\"0.398942 -6.021 0.757 -19.767971\")\n");
     }
 }
 
@@ -570,7 +570,7 @@ fn main() effects { Console } { println(run()) }
             "{target}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(output.stdout, b"Ok(2024-02-29 {\"k\":7})\n");
+        assert_eq!(output.stdout, b"Ok(\"2024-02-29 {\\\"k\\\":7}\")\n");
     }
 }
 
@@ -610,7 +610,7 @@ fn main() effects { Console } { println(run()) }
 "#,
     )
     .unwrap();
-    let expected = "Ok(地点;n;x;ok\r\n海;3;1,0;true\r\n\"a,\"\"b\"\"\nc\";-20;-0,0;false\r\n;9223372036854775807;;true\r\n\"\";4;0,30000000000000004;false\r\n\
+    let expected = shiki_ok("地点;n;x;ok\r\n海;3;1,0;true\r\n\"a,\"\"b\"\"\nc\";-20;-0,0;false\r\n;9223372036854775807;;true\r\n\"\";4;0,30000000000000004;false\r\n\
 | 地点     |                   n |    x | ok    | ratio |              scaled |
 | :------- | ------------------: | ---: | :---- | ----: | ------------------: |
 | 海       |                   3 |  1.0 | true  |  0.25 |                   1 |
@@ -621,7 +621,7 @@ fn main() effects { Console } { println(run()) }
 | k   | v_sum | v_mean | v_count |
 | :-- | ----: | -----: | ------: |
 | 東  |   5.5 |   2.75 |       2 |
-| 西  |   2.0 |    2.0 |       1 |)\n";
+| 西  |   2.0 |    2.0 |       1 |") + "\n";
     for target in ["interpreter", "native", "wasm"] {
         let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
             .current_dir(dir.path())
@@ -730,8 +730,8 @@ fn main() effects { Console } { println(run()) }
 100949249/184822854
 612937/613512412
 157196 -1.359212558864461 0.036432288596315913 34 6935990996951503568 a -1443681313275014894
-Err(expected a count in 0..=16777216)
-Ok(done)
+Err(\"expected a count in 0..=16777216\")
+Ok(\"done\")
 "
     );
 }
@@ -801,7 +801,7 @@ fn main() effects { Console } { println(run()) }
     }
     assert_eq!(
         first.unwrap(),
-        b"Ok(56,68,80,92,106, 0000a626,662666a6,266666a6,666666a6,333333bf, 500)\n".to_vec()
+        b"Ok(\"56,68,80,92,106, 0000a626,662666a6,266666a6,666666a6,333333bf, 500\")\n".to_vec()
     );
 }
 
@@ -855,7 +855,7 @@ fn main() effects { Console } { println(run()) }
         );
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(
-            text.starts_with("Ok(true 1.538497533 3.365159786 41.553487 8 true true "),
+            text.starts_with("Ok(\"true 1.538497533 3.365159786 41.553487 8 true true "),
             "{target}: {text}"
         );
         match &first {
@@ -928,12 +928,14 @@ fn main() effects { Console } { println(run()) }
     }
     assert_eq!(
         outputs[0],
-        "Ok(0.800000000000\n5\n\
+        shiki_ok(
+            "0.800000000000\n5\n\
 p1=0.969202,p8=0.969000,p2=0.958246\n\
 p1=0.969202,p8=0.969000,p2=0.958246\n\
 吾輩は猫である。名前はまだ無い。|どこで生れたか見当がつかぬ！|Is it? Yes.\n\
 2\na\n\
-p1=0.032787,p8=0.032258,p2=0.031746,p7=0.031250)\n"
+p1=0.032787,p8=0.032258,p2=0.031746,p7=0.031250"
+        ) + "\n"
     );
     assert_eq!(outputs[1], outputs[0], "native");
     assert_eq!(outputs[2], outputs[0], "wasm");
@@ -1035,7 +1037,7 @@ fn main() effects { Console } { println(run()) }
         );
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(
-            text.starts_with("Ok(山田 太郎 <taro@example.jp> "),
+            text.starts_with("Ok(\"山田 太郎 <taro@example.jp> "),
             "{target}: {text}"
         );
         outputs.push(text);
@@ -1087,8 +1089,8 @@ fn main() effects { Console } { println(run()) }
 "#,
     )
     .unwrap();
-    let expected = concat!(
-        "Ok(md5=900150983cd24fb0d6963f7d28e17f72/a216503cb86d01a23e71e047d4ccf001\n",
+    let expected = shiki_ok(concat!(
+        "md5=900150983cd24fb0d6963f7d28e17f72/a216503cb86d01a23e71e047d4ccf001\n",
         "sha1=a9993e364706816aba3e25717850c26c9cd0d89d/5e25a94c1eb80894140b670c6ae18f72d3358eec\n",
         "sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad/e8ca4bf83f56152c01649f88bd7c91b15ae8137d9a709572e04fae55894ea75e\n",
         "sha512=ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f/6be2d416221e4e20109412f5ebea5595eff4a0deb9d6bb2ebf31cf3bd02cd76ef1c85b2c8a963f018f1f1431b34527ca914dd799d27c7ed7cd3d579907015951\n",
@@ -1105,8 +1107,8 @@ fn main() effects { Console } { println(run()) }
         "2ed6657d-e927-568b-95e1-2665a8aea6a2 5df41881-3aed-3515-88a7-2f4a814cf09e\n",
         "01020304-0506-4708-890a-0b0c0d0e0f10 15\n",
         "01ARYZ6S41YYYYYYYYYYYYYYYY 01ARYZ6S41YYYYYYYYYYYYYYYZ 1469918176385\n",
-        "adca)\n",
-    );
+        "adca",
+    )) + "\n";
     for target in ["interpreter", "native", "wasm"] {
         let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
             .current_dir(dir.path())
@@ -1207,7 +1209,7 @@ fn main() effects { Console } { println(run()) }
         );
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
-            "kmeans 90.23860762717368 2 -0.8052103147991757\ndbscan 4 16\npca 8.337404157725542 0.7731654864690691 0.5322388228587019\ntree 11 0.15979672501411632\nforest 2.0072633273482485\nforest_cls 0.75\ngb_reg 9.968958053560346 -0.40869912223971405\ngb_cls 0.09959982393473024 0.08778068206262057\ngb_bin 0.5898291538174658\nknn 4.777445600118261 1\nmetrics 1 0.9166666666666666 1\nErr(\"ROC is undefined without both positive and negative labels\")\nOk(done)\n",
+            "kmeans 90.23860762717368 2 -0.8052103147991757\ndbscan 4 16\npca 8.337404157725542 0.7731654864690691 0.5322388228587019\ntree 11 0.15979672501411632\nforest 2.0072633273482485\nforest_cls 0.75\ngb_reg 9.968958053560346 -0.40869912223971405\ngb_cls 0.09959982393473024 0.08778068206262057\ngb_bin 0.5898291538174658\nknn 4.777445600118261 1\nmetrics 1 0.9166666666666666 1\nErr(\"ROC is undefined without both positive and negative labels\")\nOk(\"done\")\n",
             "{target}"
         );
     }
@@ -1304,7 +1306,7 @@ fn main() effects { Console } { println(run()) }
         );
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
-            "Ok(0.7428356572926678 0.02779489368362891 0.022830920242837727 0.0025843695439817576 1.416251556918016)\n",
+            "Ok(\"0.7428356572926678 0.02779489368362891 0.022830920242837727 0.0025843695439817576 1.416251556918016\")\n",
             "{target}"
         );
     }
@@ -1352,10 +1354,10 @@ fn main() effects { Console } {
         );
         assert_eq!(
             String::from_utf8(output.stdout).unwrap(),
-            "Ok(src/*.rs src/*.md tests/unit/*.rs tests/unit/*.md|xay xay.bak xby xby.bak xcy xcy.bak|1024)\n\
-             Err(unbalanced '}' in glob pattern)\n\
-             Err(glob brace expansion exceeds 1024 patterns)\n\
-             Err(glob braces nest deeper than 16 levels)\n\
+            "Ok(\"src/*.rs src/*.md tests/unit/*.rs tests/unit/*.md|xay xay.bak xby xby.bak xcy xcy.bak|1024\")\n\
+             Err(\"unbalanced '}' in glob pattern\")\n\
+             Err(\"glob brace expansion exceeds 1024 patterns\")\n\
+             Err(\"glob braces nest deeper than 16 levels\")\n\
              Err(\"glob pattern has more than 64 brace groups\")\n",
             "{target}"
         );
@@ -1415,4 +1417,21 @@ fn main() effects { Console } { println(run()) }
             "{target}"
         );
     }
+}
+
+/// `println(Ok(text))`: the string nested in `Ok` prints quoted (ADR 0121).
+fn shiki_ok(text: &str) -> String {
+    let mut out = String::from("Ok(\"");
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push_str("\")");
+    out
 }

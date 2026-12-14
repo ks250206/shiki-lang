@@ -130,7 +130,7 @@ mod enabled {
         let grants = json!({"webrtc":[[a,b]]});
         assert_eq!(
             run(&source(a, b), grants.clone()),
-            "Ok([温度 23.5, 測定終了])\nOk([[0, 128, 255], [42]])\n"
+            "Ok([\"温度 23.5\", \"測定終了\"])\nOk([[0, 128, 255], [42]])\n"
         );
         assert_released(a, b);
         let payload = "x".repeat(16384);
@@ -223,7 +223,7 @@ mod enabled {
         );
         assert_eq!(
             run(&src, json!({"webrtc":[[a,b]]})),
-            "Err(\"timeout\")\nOk([reuse])\n"
+            "Err(\"timeout\")\nOk([\"reuse\"])\n"
         );
         assert_released(a, b);
     }

@@ -1128,8 +1128,8 @@ async fn main() effects { Async, FileSystem, Console } {
             .output()
             .unwrap(),
     );
-    assert!(out.contains("Ok(あ)"));
-    assert!(out.contains("Ok([abc])"));
+    assert!(out.contains("Ok(\"あ\")"));
+    assert!(out.contains("Ok([\"abc\"])"));
     node(
         dir,
         r#"
@@ -1204,7 +1204,7 @@ async fn main() effects { Async, FileSystem, Console } {
     };
     let expected = run("interpreter");
     assert!(
-        expected.starts_with("Ok(あ)\nOk(())\nOk(new)\ntrue\nErr("),
+        expected.starts_with("Ok(\"あ\")\nOk(())\nOk(\"new\")\ntrue\nErr("),
         "{expected}"
     );
     fs::remove_file(dir.join("policy/work/b")).unwrap();
@@ -1525,7 +1525,7 @@ fn main() effects { Console } {
         &["run", "dyn_std.shiki", "--target", "interpreter"],
     ));
     let js = success(cli(dir, &["run", "dyn_std.shiki", "--target", "js"]));
-    assert_eq!(interp, "(a, None)\n(b, Some(c))\n");
+    assert_eq!(interp, "(\"a\", None)\n(\"b\", Some(\"c\"))\n");
     assert_eq!(js, interp);
 
     // P1-7: deferred generic static hook rolled back on JS fails cleanly with

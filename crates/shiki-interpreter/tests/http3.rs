@@ -293,7 +293,7 @@ mod enabled {
             .unwrap();
         assert_eq!(
             round_trip(response),
-            "Ok((404, [(x-tag, first), (x-tag, second)], [255, 0]))\n"
+            "Ok((404, [(\"x-tag\", \"first\"), (\"x-tag\", \"second\")], [255, 0]))\n"
         );
     }
 

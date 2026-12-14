@@ -171,7 +171,7 @@ fn standalone_modules_match_without_host_access() {
         );
         assert_eq!(
             result.stdout,
-            "Ok(2026年01月01日 09:00:00+09:00)\n".as_bytes()
+            "Ok(\"2026年01月01日 09:00:00+09:00\")\n".as_bytes()
         );
         assert!(result.stderr.is_empty());
     }
