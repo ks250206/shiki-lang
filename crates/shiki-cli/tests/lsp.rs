@@ -1425,6 +1425,55 @@ fn members_of_same_named_types_resolve_in_their_own_module() {
 }
 
 #[test]
+fn imports_of_a_dependency_resolve_in_the_dependency() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (name, deps) in [("geo", ""), ("app", "geo = { path = \"../geo\" }\n")] {
+        std::fs::create_dir_all(root.join(name).join("src")).unwrap();
+        std::fs::write(
+            root.join(name).join("shiki.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n{deps}"),
+        )
+        .unwrap();
+    }
+    // Both packages have a `helper` module with a `LIMIT`.
+    std::fs::write(
+        root.join("geo/src/helper.shiki"),
+        "pub const LIMIT: Int = 7\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("geo/src/lib.shiki"),
+        "import helper\npub fn limit() -> Int { helper.LIMIT }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/src/helper.shiki"),
+        "pub const LIMIT: Int = 3\n",
+    )
+    .unwrap();
+    let path = root.join("app/src/main.shiki");
+    let src = "import geo\nimport helper\nfn main() effects { Console } {\n  println(geo.limit() + helper.LIMIT)\n}\n";
+    std::fs::write(&path, src).unwrap();
+    let main = Url::from_file_path(&path).unwrap().to_string();
+    let mut params = json!({"textDocument":{"uri":main},"position":loc_at(src,"LIMIT",0)});
+    params["context"] = json!({"includeDeclaration":false});
+    let responses = session(vec![
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":main,"text":src,"version":1}}}),
+        json!({"id":2,"method":"textDocument/references","params":params}),
+        json!({"id":3,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let result = responses.iter().find(|r| r["id"] == 2).unwrap()["result"].clone();
+    // geo's `helper.LIMIT` is its own helper's, not the app's.
+    assert_eq!(
+        result,
+        json!([{"uri":main,"range":{"start":loc(src,"LIMIT"),"end":loc_at(src,"LIMIT",5)}}])
+    );
+}
+
+#[test]
 fn type_completion_inside_arguments_and_arrays_lists_the_type_members() {
     let base = "struct P { x: Int }\nimpl P {\n  fn make() -> P { P { x: 1 } }\n}\nenum Shape { Circle(Int), Square(Int) }\nfn area(s: Shape) -> Int { match s { Shape.Circle(r) => r, Shape.Square(q) => q } }\nfn main() effects { Console } {\n";
     for (line, expected) in [

@@ -402,9 +402,23 @@ impl Server {
             return editor::proof(&files, &program, checked.as_ref()?, cursor);
         }
         let project = self.project(&path).ok();
-        let module_file = |import: &str| {
+        // An import resolves in the package of the file that declares it:
+        // the open document's, or the package whose sources hold the file.
+        let module_file = |file: usize, import: &str| {
             let project = project.as_ref()?;
-            let (id, module) = project.resolve(0, import);
+            let from = if file == 0 {
+                0
+            } else {
+                let path = Url::parse(&files.get(file)?.0).ok()?.to_file_path().ok()?;
+                project
+                    .packages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| path.starts_with(&p.src))
+                    .max_by_key(|(_, p)| p.src.components().count())?
+                    .0
+            };
+            let (id, module) = project.resolve(from, import);
             Some(uri(&project.module_file(id, &module)))
         };
         let index = navigate::Index::new(&files, &program, checked.as_ref(), &module_file);

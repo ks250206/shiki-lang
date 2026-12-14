@@ -78,7 +78,7 @@ impl<'a> Index<'a> {
         files: &'a Sources,
         program: &'a Program,
         checked: Option<&'a Checked<'a>>,
-        module_file: &dyn Fn(&str) -> Option<String>,
+        module_file: &dyn Fn(usize, &str) -> Option<String>,
     ) -> Self {
         let mut decls = vec![];
         let real = |n: &Name| !n.span.is_synthetic() && n.span.start < n.span.end;
@@ -177,12 +177,13 @@ impl<'a> Index<'a> {
             .collect();
         let aliases = files
             .iter()
-            .map(|(_, text)| {
+            .enumerate()
+            .map(|(file, (_, text))| {
                 shiki_syntax::parse_imports(text)
                     .unwrap_or_default()
                     .into_iter()
                     .map(|i| {
-                        let target = module_file(&i.path)
+                        let target = module_file(file, &i.path)
                             .and_then(|uri| files.iter().position(|(u, _)| *u == uri));
                         (i.alias.text, target)
                     })

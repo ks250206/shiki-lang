@@ -373,7 +373,7 @@ impl Server {
             .and_then(|p| shiki_interpreter::check(p).ok());
         let index = program
             .as_ref()
-            .map(|p| Index::new(&files, p, checked.as_ref(), &|_| None));
+            .map(|p| Index::new(&files, p, checked.as_ref(), &|_, _| None));
         let params_of: Vec<Span> = program
             .iter()
             .flat_map(|p| {
