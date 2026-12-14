@@ -40,6 +40,22 @@ fn formatting_comments_and_literals_is_idempotent() {
             "fn f(){\nlet xs=[1,2]\nassert xs[1]==2\n}",
             "fn f() {\n  let xs = [1, 2]\n  assert xs[1] == 2\n}\n",
         ),
+        // A comment before a contract clause is indented like the clause
+        // (ADR 0133).
+        (
+            "fn f(n:Int)->Int\n// why\nrequires n>0\n  // because\nensures result>0\n{n}",
+            "fn f(n: Int) -> Int\n  // why\n  requires n > 0\n  // because\n  ensures result > 0\n{ n }\n",
+        ),
+        // No space between a comment and a closing token or separator.
+        (
+            "fn g[T /* c */ ](n:Int /* c */ ,m:Int)->Int{h(n /* c */ ,m)}",
+            "fn g[T /* c */](n: Int /* c */, m: Int) -> Int { h(n /* c */, m) }\n",
+        ),
+        // A line that continues a binary operator is indented one level.
+        (
+            "fn f()->Int{\nlet y=1+\n2+ // two\n3\ny\n}",
+            "fn f() -> Int {\n  let y = 1 +\n    2 + // two\n    3\n  y\n}\n",
+        ),
     ];
     for (src, expected) in cases {
         let first = pipe(&["fmt", "-"], src);
