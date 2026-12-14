@@ -1162,7 +1162,7 @@ fn report_check_errors(
     for mut d in rest {
         d.message = project.user_names(&d.message);
         let (path, source) = &sources[d.span.file];
-        report(path, source, d, json);
+        let _ = report(path, source, d, json);
     }
     status
 }
