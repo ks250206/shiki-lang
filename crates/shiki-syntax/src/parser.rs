@@ -4946,6 +4946,19 @@ fn line_column(source: &str, offset: usize) -> (usize, usize) {
     (line, before[start..].chars().count() + 1)
 }
 
+/// `Int.MIN`, `U8.MAX` and the other integer limits, as written at an end
+/// of a range pattern (ADR 0118).
+fn integer_limit(name: &str) -> Option<Literal> {
+    let (ty, end) = name.split_once('.')?;
+    match (ty, end) {
+        ("Int" | "I64", "MIN") => Some(Literal::Int(i64::MIN)),
+        ("Int" | "I64", "MAX") => Some(Literal::Int(i64::MAX)),
+        _ => Width::named(ty)?
+            .limit(end)
+            .map(|x| Literal::Fixed(Box::new(x))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::RESERVED;
@@ -4960,18 +4973,5 @@ mod tests {
                 pair[1]
             );
         }
-    }
-}
-
-/// `Int.MIN`, `U8.MAX` and the other integer limits, as written at an end
-/// of a range pattern (ADR 0118).
-fn integer_limit(name: &str) -> Option<Literal> {
-    let (ty, end) = name.split_once('.')?;
-    match (ty, end) {
-        ("Int" | "I64", "MIN") => Some(Literal::Int(i64::MIN)),
-        ("Int" | "I64", "MAX") => Some(Literal::Int(i64::MAX)),
-        _ => Width::named(ty)?
-            .limit(end)
-            .map(|x| Literal::Fixed(Box::new(x))),
     }
 }
