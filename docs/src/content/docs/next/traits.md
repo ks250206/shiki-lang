@@ -422,6 +422,34 @@ true
 
 トレイトのメソッドにはまだ型引数を付けられません。
 
+## 特定の型引数だけにメソッドを定義する
+
+`impl Point[F64] { ... }` のように型引数の代わりに具体的な型を書くと、その型の値だけが使えるメソッドと関連関数を定義できます。中の `Self` は `Point[F64]` です。
+
+```shiki
+struct Point[T] { x: T, y: T }
+
+impl Point[F64] {
+  fn norm2(self: Self) -> F64 { self.x * self.x + self.y * self.y }
+}
+
+impl Point[Int] {
+  fn manhattan(self: Self) -> Int { self.x.abs() + self.y.abs() }
+}
+
+fn main() effects { Console } {
+  println(Point { x: 3.0, y: 4.0 }.norm2())
+  println(Point { x: -1, y: 2 }.manhattan())
+}
+```
+
+```text title="実行結果"
+25
+3
+```
+
+`Point { x: 1, y: 2 }.norm2()` は `SHK-T001` です。同じ型の `impl` どうしで同じ名前のメソッドは宣言できないので、`Point[F64]` と `Point[Int]` に別々の `norm2` は書けません。詳しくは [ADR 0142](https://github.com/ks250206/shiki-lang/blob/main/specification/0142-specification-examples-and-specialized-impls.md) にあります。
+
 ## 構造体の型引数に制約を付ける
 
 `struct Sorted[T: Ord]` のように構造体の型引数に制約を書くと、値を作るたびに制約を検査し、`impl[T] Sorted[T]` のメソッドは制約を書き直さずに `T` を比べられます。

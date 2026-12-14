@@ -9,7 +9,7 @@
 - 対象: Shiki の言語、処理系、標準ライブラリ、公式ツール、相互運用、適合性試験
 - リポジトリ: ks250206/shiki-lang
 
-本書はこれまでの設計合意を統合し、未確定の詳細に実装開始用の既定案を与える。本文の MUST / SHALL は当該機能を提供する版における規範要件、SHOULD は推奨、MAY は任意、TBD は未確定を表す。コード例は新言語の提案構文であり、既存処理系での実行確認を意味しない。v0.1 から全機能を要求するものではない。実装状況は別途 capability manifest で公表し、未実装機能を成功したかのように扱わない。
+本書はこれまでの設計合意を統合し、未確定の詳細に実装開始用の既定案を与える。本文の MUST / SHALL は当該機能を提供する版における規範要件、SHOULD は推奨、MAY は任意、TBD は未確定を表す。本書の `shiki` コード例は、参照実装の型検査を通ることを試験（`crates/shiki-interpreter/tests/guide.rs` の `specification_examples`）で確かめている。未実装の設計は例ではなく本文で将来の案として述べる。v0.1 から全機能を要求するものではない。実装状況は別途 capability manifest で公表し、未実装機能を成功したかのように扱わない。
 
 ### Edition 2026
 
@@ -211,7 +211,7 @@ if、match、ブロックは式。両分岐の型が一致するか Never から
 
 `if let PAT = EXPR` は値を一度評価して `PAT` と照合する。束縛は成功したブロックでのみ有効。失敗時には `else` を選び、省略時には `Unit` を返す。`while let` は反復ごとに再評価し、不一致で終了する。通常の `match` と同じ移動検査を行い、反復による外側のアフィン値の重複消費は認めない。
 
-`'名前: for ...` のようにループにラベルを付けると、`break '名前` と `continue '名前` は外側のそのループを対象にする（同じ名前なら内側が優先。関数・クロージャー・`defer` の境界は越えない）。`p | q` の or パターンはどの選択肢でも同じ名前を同じ型で束縛する。構造体のパターン `P { x, y: 0, .. }`、整数・文字の範囲のパターン `1..=9`・`'a'..<'z'`、配列のパターン `[first, ..rest]`・`[.., last]`、`名前 @ パターン`、書き換えられる束縛 `mut x` を、`match`・`if let`・`while let`・let-else・`let`・`for` のどこでも使える。網羅性は構造体を唯一の構築子、配列を長さで分けた構築子として調べ、範囲とリテラルだけでは網羅しない（[ADR 0118](specification/0118-patterns.md)）。関数とクロージャーの引数には必ず一致するパターン（`fn f((a, b): (Int, Int))`、`fn(P { x, .. }) { x }`、`mut n: Int`）を書ける（[ADR 0118](specification/0118-patterns.md)）。`let パターン = 値 else { ... }` は一致しなければ発散するブロックを実行し、一致すればパターンの名前をブロックの残りで使える。期待される関数型がある位置のクロージャーは `fn(x) { x + 1 }` のように引数の型を省略できる。最上位の `[pub] const 名前: 型 = 式` は `Int`・`F64`・`Bool`・`Char`・`String` の定数で、コンパイル時に評価し、式とパターンでリテラルに置き換える（[ADR 0099](specification/0099-syntax-completion.md)）。
+`'名前: for ...` のようにループにラベルを付けると、`break '名前` と `continue '名前` は外側のそのループを対象にする（同じ名前なら内側が優先。関数・クロージャー・`defer` の境界は越えない）。`p | q` の or パターンはどの選択肢でも同じ名前を同じ型で束縛する。構造体のパターン `P { x, y: 0, .. }`、整数・文字の範囲のパターン `1..=9`・`'a'..<'z'`、配列のパターン `[first, ..rest]`・`[.., last]`、`名前 @ パターン`、書き換えられる束縛 `mut x` を、`match`・`if let`・`while let`・let-else・`let`・`for` のどこでも使える。網羅性は構造体を唯一の構築子、配列を長さで分けた構築子として調べ、範囲とリテラルだけでは網羅しない（[ADR 0118](specification/0118-patterns.md)）。関数とクロージャーの引数には必ず一致するパターン（`fn f((a, b): (Int, Int))`、`fn(P { x, .. }) { x }`、`mut n: Int`）を書ける（[ADR 0118](specification/0118-patterns.md)）。`let パターン = 値 else { ... }` は一致しなければ発散するブロックを実行し、一致すればパターンの名前をブロックの残りで使える。期待される関数型がある位置のクロージャーは `fn(x) { x + 1 }` のように引数の型を省略できる。`[pub] const 名前: 型 = 式` は `Int`・`F64`・`Bool`・`Char`・`String`・固定幅整数の定数で、コンパイル時に評価し、式とパターンでリテラルに置き換える（[ADR 0099](specification/0099-syntax-completion.md)）。最上位のほか、ブロックの中にも書け、その場合はブロックの終わりまで有効（[ADR 0140](specification/0140-positional-structs-slices-and-selective-imports.md)）。
 
 `break` は最内のループを抜ける。`break expr` は `loop` だけに使え、`expr` はクリーンアップより前に一度評価する。値のない `break` は `Unit`、脱出しない `loop` は `Never`。選択された関数を静的に検証するとき、`if let` は `match` と同様に扱う。`while let`、`loop`、`**` と下記の追加メソッドは検証対象外で、`unknown` と式の位置を返す。
 
@@ -264,23 +264,23 @@ Int の既定幅はターゲットに依存させない。仕様論理におけ�
 - ユーザーが要求した証明不能な型制約は、推測で受理しない。
 
 ~~~shiki
-newtype UserId = UUID
+newtype UserId = String
 newtype Positive = Int where self > 0
-newtype Probability = Rational where 0 <= self && self <= 1
+newtype Probability = F64 where 0.0 <= self && self <= 1.0
 
-enum Option[T] {
-  Some(T),
-  None,
-}
-
-enum Result[T, E] {
-  Ok(T),
-  Err(E),
-}
+// prelude の Option と Result は次の形をしている（概念定義。再宣言はできない）
+// enum Option[T] { Some(T), None }
+// enum Result[T, E] { Ok(T), Err(E) }
 
 struct Point[T] {
   x: T,
   y: T,
+}
+
+fn main() effects { Console } {
+  println(Positive.try_from(3))
+  println(Positive.try_from(0).is_err())
+  println(Probability.try_from(0.5))
 }
 ~~~
 
@@ -299,6 +299,11 @@ Array は長さ可変の値セマンティクスを持つ統一シーケンス�
 関数は第一級で、高階関数、クロージャ、再帰、名前付きのトップレベル定義をサポートする。引数は左から右へ評価し、結果は式。パラメータ・let は immutable が既定。クロージャは捕捉する変数を作成時の値として捕捉する。`let mut` の変数も捕捉でき、後からの代入はクロージャ内の値に影響せず、クロージャ内から捕捉した変数へ代入すると `SHK-T004` になる（[ADR 0139](specification/0139-closure-capture-by-value.md)）。ブロックの中で `fn name(...) { ... }` と宣言した関数はそのブロック全体（宣言の前を含む）から呼べ、局所変数を捕捉しない（[ADR 0120](specification/0120-record-variants-and-nested-functions.md)）。関数オーバーロードは初期版では禁止、演算子は所定トレイトで実装。引数既定値・キーワード引数は初期版に含めない（将来 RFC）。
 
 ~~~shiki
+struct Point[T] {
+  x: T,
+  y: T,
+}
+
 fn map_twice[T](x: T, f: fn(T) -> T) -> T {
   f(f(x))
 }
@@ -317,11 +322,13 @@ fn main() effects { Console } {
   let xs = [1, 2, 3]
   let ys = xs.iter().map(fn(x: Int) { x * 2 }).collect()
   println(ys)
+  println(map_twice(3, fn(x: Int) { x + 1 }))
+  println(Point { x: 3.0, y: 4.0 }.norm2())
 }
 ~~~
 
 - struct は原則値型。フィールド公開は個別に指定し、invariant がある型の構築・変更は検査済み経路のみ。`let mut` の変数ではフィールドや要素を経由した場所に代入でき（`p.a.xs[i].b += 1`）、`S { f: v, ..base }` は指定以外のフィールドを `base` から写した新しい値を作る。`p.f = v` は `p = S { f: v, ..p }` と同じ規則に従い、invariant がある型、他モジュールの非公開フィールドを持つ型、定義モジュール外のアフィン型には使えない。添字を左から評価・範囲検査し、次に右辺を評価して書き込む（[ADR 0088](specification/0088-struct-field-updates.md)）。フィールド宣言に純粋な既定値（`tol: F64 = 1e-8`）を書け、`S { tol: 1e-6, .. }` と `S { .. }` で省略したフィールドを既定値で埋められる。全フィールドに既定値を持つ非アフィン構造体は標準トレイト `Default` を自動で実装し、`invariant` を持つ構造体の既定値の組はコンパイル時に不変条件を検証する（[ADR 0111](specification/0111-struct-default-field-values.md)）。enum はタグ付き和型で、positional payload（`Circle(F64)`）か名前付きフィールドの payload（`Rect { w: F64, h: F64 }`）を持つ。後者は `Shape.Rect { w: 1.0, h: 2.0 }` で構築し、構造体のパターン `Shape.Rect { w, .. }` で分解する（[ADR 0120](specification/0120-record-variants-and-nested-functions.md)）。列挙子の名前は列挙型ごとの名前空間に置き、同じモジュールの別の列挙型が同名の列挙子を持てる。そのような列挙子は `Light.Red` と修飾して書き、修飾しない `Red` は曖昧として拒否する（[ADR 0138](specification/0138-literal-patterns-scoped-variants-and-unit-offsets.md)）。
-- メソッドは impl で定義する。receiver に対する参照・所有権注釈は通常不要。ADT のメソッドも同様。trait は関連型（`type Item`、`Self.Item`、`T.Item`）と既定実装（本体を持つトレイトのメソッド）を持ち、`impl From[Int] for Meters` のように型引数を持つトレイトを実装できる。標準トレイト `Eq`・`Hash`・`Ord`・`Display`・`Default`・`From`/`TryFrom`・`Parse`・`Iterator`/`IntoIterator`・演算子・`Error` と、構造体・列挙型の宣言に付ける `@derive(Eq, Hash, Ord, Default, Display)` は [ADR 0104](specification/0104-standard-traits-and-derive.md) に従う。`F64` は `Ord`・`Hash` を持たず、`?` は `From` でエラーを変換しない。標準トレイトは prelude の名前を増やさず、同名の利用者のトレイトが優先する。固有の `impl P` に書いた `self` のない関数は関連関数で、`P.new(...)`・`Self.new(...)`・取り込んだモジュールからは `geo.P.new(...)` と呼ぶ。固有の `impl` のメソッドは自身の型引数（`fn map[U](self: Self, f: fn(T) -> U)`）を持てる。`trait B: A` は親トレイトを宣言し、`B` の実装には `A` の実装が要り、`T: B` は `A` のメソッドも与える。`struct S[T: Ord]` の制約は構築時に検査され、`S` の `impl` が仮定する（[ADR 0119](specification/0119-associated-functions-and-traits.md)）。孤児規則: trait または対象型が当該パッケージに属する実装のみ原則許可。
+- メソッドは impl で定義する。receiver に対する参照・所有権注釈は通常不要。ADT のメソッドも同様。trait は関連型（`type Item`、`Self.Item`、`T.Item`）と既定実装（本体を持つトレイトのメソッド）を持ち、`impl From[Int] for Meters` のように型引数を持つトレイトを実装できる。標準トレイト `Eq`・`Hash`・`Ord`・`Display`・`Default`・`From`/`TryFrom`・`Parse`・`Iterator`/`IntoIterator`・演算子・`Error` と、構造体・列挙型の宣言に付ける `@derive(Eq, Hash, Ord, Default, Display)` は [ADR 0104](specification/0104-standard-traits-and-derive.md) に従う。`F64` は `Ord`・`Hash` を持たず、`?` は `From` でエラーを変換しない。標準トレイトは prelude の名前を増やさず、同名の利用者のトレイトが優先する。固有の `impl P` に書いた `self` のない関数は関連関数で、`P.new(...)`・`Self.new(...)`・取り込んだモジュールからは `geo.P.new(...)` と呼ぶ。固有の `impl` のメソッドは自身の型引数（`fn map[U](self: Self, f: fn(T) -> U)`）を持てる。`impl Point[F64] { ... }` のように型引数を具体的な型にした固有の `impl` は、その型の値だけが使えるメソッドと関連関数を与え、中の `Self` は `Point[F64]` を指す。同じ型の固有の `impl` どうしで同じ名前のメソッドは宣言できない（[ADR 0142](specification/0142-specification-examples-and-specialized-impls.md)）。`Iterator[Result[T, E]]` と `Iterator[Option[T]]` の `collect()` は、期待される型が `Result[Array[T], E]` か `Option[Array[T]]` なら最初の失敗か全体の配列を返し、演算子トレイトを実装した利用者の型の変数とフィールドには `+=` などの複合代入を使える（[ADR 0141](specification/0141-collect-into-result-and-compound-operator-traits.md)）。`trait B: A` は親トレイトを宣言し、`B` の実装には `A` の実装が要り、`T: B` は `A` のメソッドも与える。`struct S[T: Ord]` の制約は構築時に検査され、`S` の `impl` が仮定する（[ADR 0119](specification/0119-associated-functions-and-traits.md)）。孤児規則: trait または対象型が当該パッケージに属する実装のみ原則許可。
 - 値の構造的な表示（`println`・`print`・`eprintln`・`to_string()`・`@derive(Display)`・失敗した `assert` の値）では、最上位の `String` と `Char` は中身をそのまま出し、配列・Map・Set・キュー・タプル・構造体・列挙型の中の `String` は `"…"`、`Char` は `'…'` で囲み、`\`・引用符・改行などの制御文字をエスケープする（`println(["a,b", "c"])` は `["a,b", "c"]`、`println(Some('x'))` は `Some('x')`。[ADR 0121](specification/0121-nested-string-display.md)）。
 - `format` の `{}` と `to_string()` は `println` で表示できるすべての値を受け付ける。欄は `{位置:[[埋め文字]揃え][+][#][0][幅][桁区切り][.桁数][種類]}` で、位置は番号か名前（リテラルの書式で変数や定数を指す `{total}`）、幅と桁数は引数から取れる（`{:1$}`、`{:.digits$}`）。種類 `?` は入れ子の表示を最上位で示すデバッグ表示、`g`・`G` は有効数字の表記、桁区切りは `,` と `_`（[ADR 0123](specification/0123-format-every-value.md)）。
 - パッケージはバージョン管理単位、モジュールは名前解決単位、名前空間はドット区切り。ファイルとモジュールの対応は src/foo/bar.shiki → foo.bar を既定にする。循環 import は初期版で禁止。値初期化は依存グラフで決まり、トップレベル副作用は原則禁止。const のみコンパイル時評価。
@@ -388,16 +395,16 @@ v0.6 開発版で実装した非同期処理と外部操作の範囲は [ADR 000
 | Unsafe | 検査外操作・未検証 FFI |
 
 ~~~shiki
-fn read_text(path: Path) -> Result[String, IOError]
-  effects { FileSystem }
+async fn read_text(path: String) -> Result[String, String]
+  effects { Async, FileSystem }
 {
-  std.fs.read_text(path)
+  await Fs.read_text(path)
 }
 
-async fn get_data(url: Url) -> Result[Response, HttpError]
-  effects { Network, Async }
+async fn get_data(address: String) -> Result[String, String]
+  effects { Async, Network }
 {
-  await std.http.get(url)
+  await Http.get(address, "/data")
 }
 ~~~
 
@@ -453,11 +460,13 @@ fn divide(a: Int, b: Int) -> Int
   a / b
 }
 
-fn sum(n: Nat) -> Nat
+fn sum(n: Int) -> Int
+  requires 0 <= n && n <= 1000
   ensures 2 * result == n * (n + 1)
 {
-  let mut total: Nat = 0
+  let mut total = 0
   for i in 0..<n
+    invariant 0 <= i && i <= n && 0 <= total && total <= 500500
     invariant 2 * total == i * (i + 1)
     decreases n - i
   {
@@ -466,6 +475,8 @@ fn sum(n: Nat) -> Nat
   total
 }
 ~~~
+
+`shiki prove` は `divide` と `sum` を proven と報告する。`Int` は 64 ビットの整数なので、`sum` は `n` の範囲と途中の和の上限を不変条件に書いて、加算があふれないことを示す。
 
 ### 7.2 検証プロファイル
 
@@ -493,13 +504,11 @@ Lean 風の Prop、Pi/Sigma 型、帰納型、等式、induction/intro/exact/app
 ~~~shiki
 theorem add_comm(a: Nat, b: Nat): a + b == b + a
 by {
-  induction b
   simp
-  omega
 }
 ~~~
 
-上の tactic 列は構文イメージで、実際の proof goals に対する検証は未実施。
+現在の tactic は `exact`・`apply`・`trans`・`symm`・`rfl`・`simp` で、`shiki prove` は上の定理を kernel_checked と報告する。`induction`・`omega`・`auto` などは上記の段階導入の対象で、まだ使えない。
 
 ### 7.4 Shiki 自体の形式化
 
@@ -522,9 +531,12 @@ v0.5 開発版は `Quantity[F64, U]`、固定形状の `Tensor[F32, ...]` と `T
 `Quantity[T, U]` を型レベルの次元付き値として定義。U は SI の質量・長さ・時間・電流・温度・物質量・光度の指数ベクトルと scale、必要に応じて量の kind を持つ。加減算は同じ次元と互換 kind、乗除算は次元指数の加減。単位変換は明示し、Celsius のような affine unit と温度差を区別する。Celsius・Fahrenheit で書いた温度の積・商・累乗は拒否し、Kelvin の型に入れてから計算する（[ADR 0138](specification/0138-literal-patterns-scoped-variants-and-unit-offsets.md)）。角度・無次元量の区別は kind で検討。単位情報は静的に消去可能だが、I/O で単位メタデータを保持できる。
 
 ~~~shiki
-let voltage = Quantity[F64, Volt](3.7)
-let current = Quantity[F64, Ampere](2.0)
-let power: Quantity[F64, Watt] = voltage * current
+fn main() effects { Console } {
+  let voltage = Quantity[F64, Volt](3.7)
+  let current = Quantity[F64, Ampere](2.0)
+  let power: Quantity[F64, Watt] = voltage * current
+  println(power)
+}
 ~~~
 
 `3.7 V` などのリテラル sugar は将来提案。誤差伝播は統計モデル・相関仮定を宣言し、単純な ± が厳密区間か標準不確かさかを曖昧にしない。
@@ -545,11 +557,11 @@ let power: Quantity[F64, Watt] = voltage * current
 - 並列 reduction の演算順、FMA、アルゴリズム、backend、seed を記録可能にする。bitwise reproducibility は明示プロファイルで対応し、異種 GPU 間に無条件で保証しない。
 
 ~~~shiki
-fn matmul[M: Nat, K: Nat, N: Nat](
-  a: Matrix[F32, M, K],
-  b: Matrix[F32, K, N]
-) -> Matrix[F32, M, N] {
-  std.tensor.matmul(a, b)
+fn matmul[const M: Nat, const K: Nat, const N: Nat](
+  a: Tensor[F32, M, K],
+  b: Tensor[F32, K, N]
+) -> Tensor[F32, M, N] {
+  a.matmul(b)
 }
 ~~~
 
@@ -642,11 +654,10 @@ struct MaterialCandidate {
   reasoning: String,
 }
 
-async fn suggest(prompt: String)
-  -> Result[MaterialCandidate, LLMError]
+async fn suggest(prompt: String) -> Result[MaterialCandidate, String]
   effects { LLM, Network, Async }
 {
-  await std.ai.generate[MaterialCandidate](prompt)
+  await Ai.generate(prompt)
 }
 ~~~
 
@@ -937,26 +948,26 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 module chemistry.lgps
 
 struct Composition {
-  li: Nat,
-  ge: Nat,
-  p: Nat,
-  s: Nat,
+  li: Int,
+  ge: Int,
+  p: Int,
+  s: Int,
 
   invariant li + 4 * ge + 5 * p == 2 * s
 }
 
-fn lgps() -> Composition {
-  Composition { li: 10, ge: 1, p: 2, s: 12 }
+fn lgps() -> Result[Composition, String] {
+  Composition.try_from(10, 1, 2, 12)
 }
 
-theorem charge_neutrality(c: Composition):
+fn charge_neutral(c: Composition) -> Bool
+  ensures result
+{
   c.li + 4 * c.ge + 5 * c.p == 2 * c.s
-by {
-  auto
 }
 ~~~
 
-ここでの電荷中性は Li(+1), Ge(+4), P(+5), S(-2) と仮定した形式酸化数モデルに限る。実材料の安定性、相形成、導電率、欠陥、電子状態は保証しない。任意組成を外部入力から作る際は checked constructor が必要。
+ここでの電荷中性は Li(+1), Ge(+4), P(+5), S(-2) と仮定した形式酸化数モデルに限る。実材料の安定性、相形成、導電率、欠陥、電子状態は保証しない。不変条件を持つ構造体は構造体リテラルで作れず（SHK-T012）、`Composition.try_from(...)` が条件を検査して `Result` を返す。`shiki prove` は、不変条件を仮定して `charge_neutral` の `ensures` を proven と報告する。
 
 ### 16.2 計測・EIS の型付きデータと物理量
 
@@ -994,21 +1005,20 @@ v1.7 開発版では [模擬デバイスの実行例](examples/typestate/main.sh
 newtype Connected = Unit
 newtype Measuring = Unit
 
-// Device handle はアフィン型として設計（詳細構文 TBD）
-struct Device[State] {
-  handle: DeviceHandle,
+// 状態を変えるハンドルはアフィン型にし、旧ハンドルの再利用を防ぐ
+affine struct Device[State] {
+  handle: Int,
 }
 
-fn start_eis(device: Device[Connected])
-  -> Result[Device[Measuring], DeviceError]
-  effects { Network, State }
+fn start_eis(device: Device[Connected]) -> Result[Device[Measuring], String]
+  effects { Network }
 {
-  // platform-specific driver; 未実装 Hole
-  ?implementation
+  // 実機との通信は省略する。受け取ったハンドルを消費し、測定中のハンドルを返す
+  Ok(Device { handle: device.handle })
 }
 ~~~
 
-型検査で未接続状態の Device を渡す誤りを防ぐ。旧ハンドルを再利用できないことはアフィン型規則で別途保証する。実験装置との通信・物理状態・失敗時回復はドライバ契約と実機検証が必要。Hole を含む例は executable ではない。
+型検査で未接続状態の Device を渡す誤りを防ぐ。旧ハンドルを再利用できないことはアフィン型規則で別途保証する。実験装置との通信・物理状態・失敗時回復はドライバ契約と実機検証が必要。ドライバの本体を型付き Hole（`?implementation`）にすると、`shiki check` は SHK-H001 で期待される型を示し、プログラムは実行できない。
 
 ---
 

@@ -2500,7 +2500,16 @@ impl<'a> Globals<'a> {
                     interface.map_or(m.name.public, |t| t.public),
                     items.clone(),
                 )?;
-                if sig.params.first() != Some(&receiver) || m.params[0].0.text != "self" {
+                // `impl Point[F64]` (#215): the receiver is one concrete
+                // instance of the target, and the hidden `%S` parameters
+                // stand for the target's own.
+                let specialized = interface.is_none()
+                    && i.generics.iter().all(|g| g.text.starts_with("%S"))
+                    && matches!(sig.params.first(), Some(Ty::Named(n, args))
+                        if n == target && args.len() == i.generics.len());
+                if !(specialized || sig.params.first() == Some(&receiver))
+                    || m.params[0].0.text != "self"
+                {
                     return Err(trait_error(
                         &m.name,
                         "expected self with the implementing type",

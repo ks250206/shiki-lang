@@ -1349,7 +1349,7 @@ fn declarations(
                 // `impl From[Celsius] for Fahrenheit` passes type arguments to
                 // a generic standard trait (ADR 0104); `impl[T] Box[T]` names
                 // the receiver parameters of an inherent implementation.
-                let leading = if p.eat("[") {
+                let mut leading = if p.eat("[") {
                     if p.at("]") {
                         return p.error("expected receiver argument");
                     }
@@ -1357,6 +1357,24 @@ fn declarations(
                 } else {
                     vec![]
                 };
+                // `impl Point[F64] { ... }` specializes an inherent
+                // implementation (#215): hidden parameters stand for the
+                // target's own, and `Self` is the concrete instance.
+                let mut generics = generics;
+                let mut specialized = None;
+                if generics.is_empty() && !leading.is_empty() && !p.at("for") {
+                    generics = (0..leading.len())
+                        .map(|i| TypeParam {
+                            name: Name {
+                                public: false,
+                                text: format!("%S{i}"),
+                                span: first.span,
+                            },
+                            constant: false,
+                        })
+                        .collect();
+                    specialized = Some(std::mem::take(&mut leading));
+                }
                 let (interface, interface_args, target, arguments) = if p.eat("for") {
                     let target = p.path()?;
                     let arguments = if p.eat("[") {
@@ -1382,6 +1400,9 @@ fn declarations(
                             }
                         }
                     }
+                    if specialized.is_some() {
+                        arguments = generics.iter().map(|g| g.name.clone()).collect();
+                    }
                     (None, vec![], first, arguments)
                 };
                 if !generics
@@ -1395,7 +1416,10 @@ fn declarations(
                         "impl target must use each declared type parameter in order",
                     ));
                 }
-                p.self_type = Some((target.text.clone(), generics.clone()));
+                p.self_type = Some((
+                    target.text.clone(),
+                    specialized.clone().unwrap_or_else(|| param_types(&generics)),
+                ));
                 p.open_block()?;
                 let mut methods = vec![];
                 let mut associated = vec![];
@@ -1425,7 +1449,12 @@ fn declarations(
                     }
                     // Method type parameters follow the impl's (ADR 0119).
                     let own = std::mem::take(&mut method.generics);
-                    method.generics = generics.iter().cloned().chain(own).collect();
+                    let inherited = if specialized.is_some() {
+                        &[][..]
+                    } else {
+                        &generics[..]
+                    };
+                    method.generics = inherited.iter().cloned().chain(own).collect();
                     let own = std::mem::take(&mut method.bounds);
                     method.bounds = bounds.iter().cloned().chain(own).collect();
                     if interface.is_none()
@@ -1661,7 +1690,7 @@ struct Parser<'a> {
     inspect: bool,
     deferred: bool,
     macro_names: Vec<Name>,
-    self_type: Option<(String, Vec<TypeParam>)>,
+    self_type: Option<(String, Vec<Type>)>,
     in_generator: bool,
     /// Whether this file declares or imports a function named `format`,
     /// whose templates are its own.
@@ -2952,7 +2981,7 @@ impl<'a> Parser<'a> {
             && let Some((target, params)) = &self.self_type
         {
             name.text = target.clone();
-            param_types(params)
+            params.clone()
         } else if self.eat("[") {
             if self.at("]") {
                 return self.error("expected type argument");
@@ -3996,7 +4025,7 @@ impl<'a> Parser<'a> {
                         && let Some((target, params)) = &self.self_type
                     {
                         constructor.name.text = target.clone();
-                        constructor.type_args = param_types(params);
+                        constructor.type_args = params.clone();
                     }
                     self.open_block()?;
                     self.struct_body(constructor)?

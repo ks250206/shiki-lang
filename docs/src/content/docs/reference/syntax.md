@@ -69,6 +69,7 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `trait Area { fn area(self: Self) -> Int }` | [必要なメソッドを宣言する](../../next/traits/) |
 | `impl Area for Rect { ... }` | トレイトを実装する |
 | `impl[T] Box[T] { ... }` | 総称型にメソッドを定義する |
+| `impl Point[F64] { ... }` | 特定の型引数の総称型にだけメソッドを定義する |
 | `fn show[T: Named + Counted](x: T) { ... }` | 複数のトレイトを要求する |
 | `impl Rect { ... }` | 型固有のメソッドを定義する |
 | `impl P { fn new(x: Int) -> P { ... } }`、`P.new(1)` | [関連関数で値を作る](../../next/traits/#関連関数で値を作る) |
