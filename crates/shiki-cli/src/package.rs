@@ -556,6 +556,15 @@ pub fn edit(
             git::sanitize_terminal(&shown)
         );
         print_effect_summary(&effects, &permissions, &[], &[]);
+    } else if let Some(req) = version {
+        // The registry checked that a matching version exists; shiki lock
+        // picks and pins it.
+        println!(
+            "Added {alias} (registry, version {})",
+            git::sanitize_terminal(req)
+        );
+    } else if add.is_none() {
+        println!("Removed {alias}");
     }
     Ok(())
 }

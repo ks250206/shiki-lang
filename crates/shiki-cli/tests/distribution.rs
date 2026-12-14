@@ -155,7 +155,7 @@ fn path_sources_and_registry_diamonds_share_verified_snapshots() {
     )
     .unwrap();
     run(dir, &["publish", "wrapper", "--registry", "store"]);
-    run(
+    let added = run(
         app,
         &[
             "add",
@@ -166,6 +166,7 @@ fn path_sources_and_registry_diamonds_share_verified_snapshots() {
             "../store",
         ],
     );
+    assert_eq!(added.stdout, b"Added wrapper (registry, version =0.1.0)\n");
     run(app, &["add", "other", "--path", "../wrapper"]);
     fs::write(app.join("src/main.shiki"),"import wrapper\nimport other\nfn main() effects { Console } { println(wrapper.f()+other.f()) }").unwrap();
     run(app, LOCK);
@@ -187,7 +188,7 @@ fn path_sources_and_registry_diamonds_share_verified_snapshots() {
     run(app, &["run", "--offline"]);
     // `remove` refreshes the existing lock, keeping the registry pins.
     let pinned = fs::read_to_string(app.join("shiki.lock")).unwrap();
-    run(app, &["remove", "other"]);
+    assert_eq!(run(app, &["remove", "other"]).stdout, b"Removed other\n");
     run(app, &["run", "--locked"]);
     let relocked = fs::read_to_string(app.join("shiki.lock")).unwrap();
     assert_ne!(relocked, pinned);
