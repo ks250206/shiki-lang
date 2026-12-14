@@ -195,6 +195,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         self_type: None,
         in_generator: false,
         mutable_bindings: Default::default(),
+        param_patterns: None,
         locals: vec![],
         pos: 0,
         build_cst: true,
@@ -1277,6 +1278,10 @@ struct Parser<'a> {
     in_generator: bool,
     /// Spans of the names bound by `mut x` in a pattern (ADR 0118).
     mutable_bindings: std::collections::HashSet<Span>,
+    /// While parsing the parameters of a function or closure with a body:
+    /// the patterns that destructure a parameter, each with the hidden
+    /// name of the parameter (ADR 0118). `None` elsewhere.
+    param_patterns: Option<Vec<(Name, Pattern)>>,
     locals: Vec<String>,
     tokens: Vec<Token>,
     pos: usize,
@@ -2588,8 +2593,10 @@ impl<'a> Parser<'a> {
 
     fn prototype(&mut self, name: Name) -> Fallible<Prototype> {
         self.expect("(")?;
+        let mut index = 0;
         let params = self.list(")", |p| {
-            let name = p.name()?;
+            let name = p.parameter_name(index)?;
+            index += 1;
             p.expect(":")?;
             Ok((name, p.type_at(TypePosition::Callback)?))
         })?;
@@ -2664,16 +2671,22 @@ impl<'a> Parser<'a> {
         name.public = public;
         let mut bounds = vec![];
         let generics = self.generic_parameters(&mut bounds)?;
+        self.param_patterns = Some(vec![]);
+        let prototype = self.prototype(name);
+        let patterns = self.param_patterns.take().unwrap_or_default();
         let Prototype {
             name,
             params,
             result,
             effects,
             ..
-        } = self.prototype(name)?;
+        } = prototype?;
         let base = self.locals.len();
         self.locals
             .extend(params.iter().map(|(n, _)| n.text.clone()));
+        for (_, pattern) in &patterns {
+            self.bind_pattern(pattern);
+        }
         self.nl();
         let mut requires = vec![];
         let mut ensures = vec![];
@@ -2704,6 +2717,7 @@ impl<'a> Parser<'a> {
             }
         }
         let body = self.block()?;
+        let body = self.destructure_parameters(patterns, body);
         self.locals.truncate(base);
         Ok(Function {
             name,
@@ -3017,11 +3031,17 @@ impl<'a> Parser<'a> {
                 self.expect("(")?;
                 // An omitted parameter type is inferred from the expected
                 // function type (ADR 0099).
+                let outer = self.param_patterns.replace(vec![]);
+                let mut index = 0;
                 let params = self.list(")", |p| {
-                    let name = p.name()?;
+                    let name = p.parameter_name(index)?;
+                    index += 1;
                     let ty = if p.eat(":") { Some(p.ty()?) } else { None };
                     Ok((name, ty))
-                })?;
+                });
+                let patterns =
+                    std::mem::replace(&mut self.param_patterns, outer).unwrap_or_default();
+                let params = params?;
                 let result = if self.eat("->") {
                     Some(self.type_at(TypePosition::Result)?)
                 } else {
@@ -3031,7 +3051,11 @@ impl<'a> Parser<'a> {
                 let base = self.locals.len();
                 self.locals
                     .extend(params.iter().map(|(n, _)| n.text.clone()));
+                for (_, pattern) in &patterns {
+                    self.bind_pattern(pattern);
+                }
                 let body = self.block()?;
+                let body = self.destructure_parameters(patterns, body);
                 self.locals.truncate(base);
                 Closure(std::sync::Arc::new(super::Closure {
                     effects,
@@ -4015,6 +4039,49 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(PatKind::Struct(name, fields, rest))
+    }
+
+    /// A parameter name, or a pattern in a function or closure with a body
+    /// (`fn f((a, b): (Int, Int))`), which stands for a hidden parameter
+    /// `param$index` destructured at the start of the body (ADR 0118).
+    fn parameter_name(&mut self, index: usize) -> Fallible<Name> {
+        let plain = self.token().kind == Kind::Ident
+            && self.text() != "mut"
+            && matches!(self.next_text(), ":" | "," | ")");
+        if plain || self.param_patterns.is_none() {
+            return self.name();
+        }
+        let pattern = self.single_pattern()?;
+        let name = Name {
+            public: false,
+            text: format!("param${index}"),
+            span: pattern.span,
+        };
+        if let Some(patterns) = &mut self.param_patterns {
+            patterns.push((name.clone(), pattern));
+        }
+        Ok(name)
+    }
+
+    /// `{ let pattern = param$i; ...; body }` for each destructured parameter.
+    fn destructure_parameters(&self, patterns: Vec<(Name, Pattern)>, body: Expr) -> Expr {
+        if patterns.is_empty() {
+            return body;
+        }
+        let mut statements = vec![];
+        for (name, pattern) in patterns {
+            let rebinds = self.mutable_rebinds(&pattern);
+            let value = Expr {
+                span: name.span,
+                kind: ExprKind::Var(name),
+            };
+            statements.push(Statement::Bind(pattern, None, value));
+            statements.extend(rebinds);
+        }
+        Expr {
+            span: body.span,
+            kind: ExprKind::Block(statements, Some(Box::new(body))),
+        }
     }
 
     /// `let mut x = x` for every `mut x` the pattern binds: the pattern's own

@@ -100,6 +100,40 @@ fn main() effects { Console } {
 
 期待される型がない `let f = fn(x) { x + 1 }` は `SHK-T003` になり、`fn(x: Int)` のような注釈を案内します。作用は推論しないので、`effects { ... }` は従来どおり書きます。
 
+## 引数をパターンで受け取る
+
+関数とクロージャーの引数には、名前の代わりに必ず一致するパターンを書けます。タプルや構造体を受け取ってすぐに分解でき、`mut n` と書くと関数の中で書き換えられる引数になります。
+
+```shiki
+struct Point { x: Int, y: Int }
+
+fn manhattan(Point { x, y }: Point) -> Int { x.abs() + y.abs() }
+
+fn countdown(mut n: Int) -> Int {
+  let mut steps = 0
+  while n > 0 {
+    n -= 2
+    steps += 1
+  }
+  steps
+}
+
+fn main() effects { Console } {
+  println(manhattan(Point { x: -3, y: 4 }))
+  println(countdown(7))
+  let products: Array[Int] = [(2, 3), (4, 5)].iter().map(fn((a, b)) { a * b }).collect()
+  println(products)
+}
+```
+
+```text title="実行結果"
+7
+4
+[6, 20]
+```
+
+`Some(x)` のように一致しない値があるパターンは `SHK-M001` です。パターンで取り出した名前は関数の本体で使い、`requires` などの契約からは引数全体を名前で参照します。
+
 ## 副作用を宣言する
 
 `print` は値をそのまま出力し、`println` は末尾に改行を加えます。どちらも `effects { Console }` が必要です。その関数を呼ぶ側にも宣言を付けます。ローカル変数の更新だけなら宣言は不要です。

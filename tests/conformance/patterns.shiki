@@ -70,6 +70,15 @@ fn length(l: Line) -> Int {
   (x2 - x1).abs() + (y2 - y1).abs()
 }
 
+fn add((a, b): (Int, Int)) -> Int { a + b }
+
+fn norm(P { x, y }: P) -> Int { x.abs() + y.abs() }
+
+fn bump(mut n: Int) -> Int {
+  n += 1
+  n
+}
+
 fn main() effects { Console } {
   println([quadrant(P { x: 0, y: 0 }), quadrant(P { x: 0, y: 3 }), quadrant(P { x: 2, y: 0 }), quadrant(P { x: 2, y: 3 }), quadrant(P { x: -2, y: 3 })])
   println([digit(0), digit(7), digit(15), digit(-3), digit(20)])
@@ -107,4 +116,9 @@ fn main() effects { Console } {
     println(w)
     rest = more
   }
+  println([add((1, 2)), norm(P { x: -3, y: 4 }), bump(1)])
+  let products: Array[Int] = [(1, 2), (3, 4)].iter().map(fn((a, b)) { a * b }).collect()
+  println(products)
+  let join = fn((a, b): (Int, String), c: Int) -> String { format("{}{}{}", a, b, c) }
+  println(join((1, "x"), 2))
 }

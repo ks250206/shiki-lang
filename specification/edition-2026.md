@@ -41,7 +41,7 @@ generic    = constParam | id [ ":" ref { "+" ref } ]
 typeArgs   = "[" nonempty(type | decimal) "]"
 proto      = "fn" id signature
 signature  = "(" list(parameter) ")" [ "->" type ] [ "effects" "{" members(id) "}" ]
-parameter  = id ":" type
+parameter  = ( id | pattern ) ":" type
 tuple(X)   = "(" X "," nonempty(X) ")"
 unit       = factor { ("*" | "/") factor }
 factor     = (id | "(" unit ")") [ "^" [ "-" ] decimal ]
@@ -63,7 +63,7 @@ postfix    = "." decimalIndex | arguments | "[" expr "]" | "." id | "?"
 arguments  = "(" list(expr) ")"
 primary    = tuple(expr) | "break" [label] [expr] | "continue" [label] | literal | ref | ref typeArgs arguments | ref "." id | "(" [expr] ")" | "[" list(expr) "]"
            | ref "{" members(initializer) [ ".." [ expr ] { sep } ] "}" | block
-           | "fn" "(" list(id [ ":" type ]) ")" [ "->" type ] block
+           | "fn" "(" list(( id | pattern ) [ ":" type ]) ")" [ "->" type ] block
            | conditional
            | [ label ":" ] "while" condition { loopSpec sep } block
            | [ label ":" ] "loop" { loopSpec sep } block
@@ -105,7 +105,7 @@ bound       = patternLiteral | ref
 
 ## 構造体・範囲・配列のパターン
 
-[ADR 0118](0118-patterns.md) に従う。`S { f: p, g, .. }` は構造体 `S` の値に一致し、名前を挙げたフィールドを照合する（`g` は `g: g`）。`..` がなければ全てのフィールドを挙げる（不足は `SHK-T002`、重複は `SHK-N002`、構造体でない名前は `SHK-T001`）。`lo..=hi` と `lo..<hi` は `Int`、固定幅整数、`Char` の範囲で、両端は同じ型のリテラルか定数、空の範囲は `SHK-T001`。`[p, q]` は長さがちょうど一致する `Array` に、`[p, ..r, q]` は長さが前後の要素数以上の `Array` に一致し、`..r` は間の要素を新しい `Array` として束縛する（`..` は束縛しない）。`n @ p` は `p` に一致した値全体を `n` に束縛し、`(p)` はパターンをまとめる。`mut n` はパターンの名前を書き換えられる複製として束縛し、`let mut n = n` を一致した先の先頭に置いたのと同じ意味を持つ。網羅性の検査では構造体を唯一のコンストラクタ、配列を長さによるコンストラクタとして扱い、範囲と整数・文字のリテラルはワイルドカードなしに網羅しない。
+[ADR 0118](0118-patterns.md) に従う。`S { f: p, g, .. }` は構造体 `S` の値に一致し、名前を挙げたフィールドを照合する（`g` は `g: g`）。`..` がなければ全てのフィールドを挙げる（不足は `SHK-T002`、重複は `SHK-N002`、構造体でない名前は `SHK-T001`）。`lo..=hi` と `lo..<hi` は `Int`、固定幅整数、`Char` の範囲で、両端は同じ型のリテラルか定数、空の範囲は `SHK-T001`。`[p, q]` は長さがちょうど一致する `Array` に、`[p, ..r, q]` は長さが前後の要素数以上の `Array` に一致し、`..r` は間の要素を新しい `Array` として束縛する（`..` は束縛しない）。`n @ p` は `p` に一致した値全体を `n` に束縛し、`(p)` はパターンをまとめる。関数（本体を持つもの）とクロージャーの引数にも必ず一致するパターンを書け、本体の先頭の `let` と同じ意味を持つ。`mut n` はパターンの名前を書き換えられる複製として束縛し、`let mut n = n` を一致した先の先頭に置いたのと同じ意味を持つ。網羅性の検査では構造体を唯一のコンストラクタ、配列を長さによるコンストラクタとして扱い、範囲と整数・文字のリテラルはワイルドカードなしに網羅しない。
 
 ## ビットフィールドとパケット
 

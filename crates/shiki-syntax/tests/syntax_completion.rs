@@ -594,3 +594,28 @@ fn extended_patterns_parse_into_their_forms() {
         "fn f(v: Int) -> Int { match v { n @ 1..=2 => n, _ => 0 } }\n"
     );
 }
+
+/// ADR 0118: a parameter pattern is a hidden parameter destructured first.
+#[test]
+fn parameter_patterns_destructure_hidden_parameters() {
+    let p = parse("fn f((a, b): (Int, Int), mut n: Int) -> Int { a + b + n }\nfn g() { let h = fn((x, _)) { x } }\n").unwrap();
+    let f = p.functions.iter().find(|f| f.name.text == "f").unwrap();
+    let names: Vec<_> = f.params.iter().map(|(n, _)| n.text.as_str()).collect();
+    assert_eq!(names, ["param$0", "param$1"]);
+    let ExprKind::Block(statements, Some(_)) = &f.body.kind else {
+        panic!()
+    };
+    assert!(matches!(&statements[0], Statement::Bind(p, None, v)
+        if matches!(p.kind, PatKind::Variant(..)) && matches!(&v.kind, ExprKind::Var(n) if n.text == "param$0")));
+    assert!(
+        matches!(&statements[1], Statement::Bind(p, None, _) if matches!(p.kind, PatKind::Bind(_)))
+    );
+    assert!(
+        matches!(&statements[2], Statement::Let { mutable: true, name, .. } if name.text == "n")
+    );
+    // Declarations without a body keep plain parameter names.
+    let d = error("trait T { fn f((a, b): (Int, Int)) -> Int }");
+    assert_eq!(d.code, "SHK-P001");
+    let source = "fn f((a, b): (Int, Int)) -> Int { a + b }\n";
+    assert_eq!(format_source(source).unwrap(), source);
+}
