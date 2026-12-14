@@ -329,7 +329,7 @@ fn main() effects { Console } {
 
 ### 5.1 評価
 
-先行評価、左から右、call-by-value（値のコピーは観測できなければ省略可能）。純粋な式では同じ入力が同じ値・同じ定義済み failure を与えることを目指す。評価順に依存する副作用は保持する。最適化で例外的な trap、IO、浮動小数点意味論を変更しない。整数除算はゼロ方向への切り捨て、剰余は a = (a / b) * b + a % b を満たす。ゼロ除算や範囲外は下記 failure 規則。文字列の長さ・添字の単位は API 名で区別（byte_len, char_count, grapheme_count）。String に曖昧な整数添字を提供しない。
+先行評価、左から右、call-by-value（値のコピーは観測できなければ省略可能）。純粋な式では同じ入力が同じ値・同じ定義済み failure を与えることを目指す。評価順に依存する副作用は保持する。最適化で例外的な trap、IO、浮動小数点意味論を変更しない。`F64` の超越関数（`sin`・`exp`・`ln`・`pow`・`hypot` など）は、すべてのターゲットが同じ fdlibm/musl 由来の実装でビット単位まで同じ結果を返す（[ADR 0135](specification/0135-shared-transcendental-functions.md)）。整数除算はゼロ方向への切り捨て、剰余は a = (a / b) * b + a % b を満たす。ゼロ除算や範囲外は下記 failure 規則。文字列の長さ・添字の単位は API 名で区別（byte_len, char_count, grapheme_count）。String に曖昧な整数添字を提供しない。
 
 ### 5.2 GC と値・参照セマンティクス
 

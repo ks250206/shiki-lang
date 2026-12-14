@@ -127,7 +127,7 @@ function scientificMethod(v, op, [a], span) {
       return op === "sum" ? sum : sum / data.length;
     }
     case "relu": return tensor(dtype, shape, data.map(x => x <= 0 ? 0 : x));
-    case "tanh": return tensor(dtype, shape, data.map(Math.tanh));
+    case "tanh": return tensor(dtype, shape, data.map(fmTanh));
     case "add_bias": return tensor(dtype, shape, data.map((x, i) => x + a.data[i % k]));
     case "to_csv": {
       const rows = [];

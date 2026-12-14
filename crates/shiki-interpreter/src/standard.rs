@@ -368,9 +368,10 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         "Regex.capture" => (vec![Str, Str, Int], Ty::Option(Box::new(Str))),
         "Regex.capture_named" => (vec![Str, Str, Str], Ty::Option(Box::new(Str))),
         "Regex.split" | "Regex.find_all" => (vec![Str, Str], Array(Box::new(Str))),
-        "Regex.replace" | "Regex.replace_all" | "Regex.replace_expand" | "Regex.replace_all_expand" => {
-            (vec![Str, Str, Str], Str)
-        }
+        "Regex.replace"
+        | "Regex.replace_all"
+        | "Regex.replace_expand"
+        | "Regex.replace_all_expand" => (vec![Str, Str, Str], Str),
         "Bytes.utf8"
         | "Bytes.to_latin1"
         | "Bytes.to_windows1252"

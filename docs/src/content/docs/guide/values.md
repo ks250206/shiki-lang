@@ -193,7 +193,7 @@ fn main() effects { Console } {
 
 - 定数は `MAX`、`MIN`（最も小さい有限値、`-MAX`）、`MIN_POSITIVE`（最小の正の正規化数）、`EPSILON`（1 と次の値の差）、`INFINITY`、`NEG_INFINITY`、`NAN` です。`F32.MAX` などは `F32` の値です。
 - `is_nan()` と `is_infinite()` は `F64` と `F16`・`BF16`・`F32` に使えます。NaN はどの値とも等しくないため、`x == F64.NAN` ではなく `x.is_nan()` で調べます。
-- `cbrt()` は立方根です。`to_bits()` は IEEE 754 のビット列を `U64` で返し、`F64.from_bits(bits)` で戻します。`hypot`、`atan2`、`signum`、`clamp` も使えます。
+- `cbrt()` は立方根です。`to_bits()` は IEEE 754 のビット列を `U64` で返し、`F64.from_bits(bits)` で戻します。`hypot`、`atan2`、`signum`、`clamp` も使えます。`sin`・`exp`・`ln`・`pow`・`hypot` などの超越関数は、インタープリター・ネイティブ・WASM・JavaScript のどれでも同じ実装で計算するので、表示される桁はターゲットによらず同じです。
 
 ## 文字とコメント
 

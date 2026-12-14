@@ -411,8 +411,8 @@ impl Data {
             let part = match op {
                 "real" => re,
                 "imag" => im,
-                "abs" => re.hypot(im),
-                "arg" => return Ok(float(im.atan2(re))),
+                "abs" => crate::fmath::hypot(re, im),
+                "arg" => return Ok(float(crate::fmath::atan2(im, re))),
                 "conj" => return Ok(data(self.spec.clone(), vec![re, -im])),
                 _ => unreachable!(),
             };
@@ -747,7 +747,7 @@ pub(crate) fn window(xs: &crate::array::Buffer, kind: &str, span: Span) -> Falli
                 1.
             } else {
                 let phase = std::f64::consts::TAU * k as f64 / n as f64;
-                (a - b * phase.cos() + c * (2. * phase).cos()).clamp(0., 1.)
+                (a - b * crate::fmath::cos(phase) + c * crate::fmath::cos(2. * phase)).clamp(0., 1.)
             };
             out.push(v * weight);
         }
@@ -759,7 +759,7 @@ pub(crate) fn window(xs: &crate::array::Buffer, kind: &str, span: Span) -> Falli
         let weight = if n == 1 {
             1.
         } else {
-            (a - b * phase.cos() + c * (2. * phase).cos()).clamp(0., 1.)
+            (a - b * crate::fmath::cos(phase) + c * crate::fmath::cos(2. * phase)).clamp(0., 1.)
         };
         let value = match x {
             V::Lit(Literal::Narrow(dt, v)) => {

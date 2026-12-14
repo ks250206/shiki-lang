@@ -29,7 +29,7 @@ function sizedString(s, op, a, b, span) {
 function scalarPower(x, n, span) {
   if (typeof n === "number") {
     if (x === 1 || (x === -1 && Math.abs(n) === Infinity)) return 1;
-    return Math.pow(x, n);
+    return fmPow(x, n);
   }
   if (typeof x === "bigint") {
     if (n < 0n) fail(span, "SHK-R007", "negative integer exponent");

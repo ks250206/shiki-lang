@@ -142,24 +142,40 @@ fn run(name: &str, a: &[V]) -> Data<V> {
         "Bytes.f32_from_be" => {
             let raw = fixed_bytes::<4>(&a[0], "expected 4 bytes for F32")?;
             let x = f32::from_be_bytes(raw) as f64;
-            return Ok(V::Lit(Literal::Float(if x.is_nan() { f64::NAN } else { x })));
+            return Ok(V::Lit(Literal::Float(if x.is_nan() {
+                f64::NAN
+            } else {
+                x
+            })));
         }
         "Bytes.f32_from_le" => {
             let raw = fixed_bytes::<4>(&a[0], "expected 4 bytes for F32")?;
             let x = f32::from_le_bytes(raw) as f64;
-            return Ok(V::Lit(Literal::Float(if x.is_nan() { f64::NAN } else { x })));
+            return Ok(V::Lit(Literal::Float(if x.is_nan() {
+                f64::NAN
+            } else {
+                x
+            })));
         }
         "Bytes.f64_to_be" => return array_slice(&float_arg(&a[0])?.to_be_bytes()),
         "Bytes.f64_to_le" => return array_slice(&float_arg(&a[0])?.to_le_bytes()),
         "Bytes.f64_from_be" => {
             let raw = fixed_bytes::<8>(&a[0], "expected 8 bytes for F64")?;
             let x = f64::from_be_bytes(raw);
-            return Ok(V::Lit(Literal::Float(if x.is_nan() { f64::NAN } else { x })));
+            return Ok(V::Lit(Literal::Float(if x.is_nan() {
+                f64::NAN
+            } else {
+                x
+            })));
         }
         "Bytes.f64_from_le" => {
             let raw = fixed_bytes::<8>(&a[0], "expected 8 bytes for F64")?;
             let x = f64::from_le_bytes(raw);
-            return Ok(V::Lit(Literal::Float(if x.is_nan() { f64::NAN } else { x })));
+            return Ok(V::Lit(Literal::Float(if x.is_nan() {
+                f64::NAN
+            } else {
+                x
+            })));
         }
         "Hash.sha256" => hex::encode(Sha256::digest(bytes(&a[0])?)),
         "Hash.sha512" => hex::encode(Sha512::digest(bytes(&a[0])?)),

@@ -1,5 +1,5 @@
 (Ok(24), Ok(1.7724538509055159), Ok(2.363271801207352), Ok(-3.5449077018110295), true, Err("gamma overflow"), Err("gamma pole at a non-positive integer"), Err("gamma pole at a non-positive integer"))
-(Ok(0.8862269254527586), Ok(716430.6890623771), Ok(-0), Ok(0.8600470153764792), Ok(359.13420536957534))
+(Ok(0.8862269254527586), Ok(716430.6890623773), Ok(-0), Ok(0.8600470153764792), Ok(359.13420536957534))
 (Ok(0), Ok(10), Err("invalid binomial arguments"))
 Ok([0, 0, 0, 0])
 Ok(NaN)

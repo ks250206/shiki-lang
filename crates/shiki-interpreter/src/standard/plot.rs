@@ -667,9 +667,9 @@ impl Chart<'_> {
             ));
         }
         let axis = if t.right {
-            a.right
-                .as_ref()
-                .ok_or_else(|| format!("series '{name}' uses the right axis, but the panel has none"))?
+            a.right.as_ref().ok_or_else(|| {
+                format!("series '{name}' uses the right axis, but the panel has none")
+            })?
         } else {
             &a.y
         };

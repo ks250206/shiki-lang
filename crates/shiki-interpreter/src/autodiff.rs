@@ -140,29 +140,29 @@ pub(super) fn function(op: &str, v: &V) -> V {
     let x = v.float().unwrap();
     let y = match op {
         "stop_gradient" => return float(x),
-        "sin" => x.sin(),
-        "cos" => x.cos(),
+        "sin" => crate::fmath::sin(x),
+        "cos" => crate::fmath::cos(x),
         "abs" => x.abs(),
         "sqrt" => x.sqrt(),
-        "exp" => x.exp(),
-        "ln" => x.ln(),
-        "tanh" => x.tanh(),
-        "tan" => x.tan(),
-        "asin" => x.asin(),
-        "acos" => x.acos(),
-        "atan" => x.atan(),
-        "sinh" => x.sinh(),
-        "cosh" => x.cosh(),
-        "log2" => x.log2(),
-        "log10" => x.log10(),
+        "exp" => crate::fmath::exp(x),
+        "ln" => crate::fmath::log(x),
+        "tanh" => crate::fmath::tanh(x),
+        "tan" => crate::fmath::tan(x),
+        "asin" => crate::fmath::asin(x),
+        "acos" => crate::fmath::acos(x),
+        "atan" => crate::fmath::atan(x),
+        "sinh" => crate::fmath::sinh(x),
+        "cosh" => crate::fmath::cosh(x),
+        "log2" => crate::fmath::log2(x),
+        "log10" => crate::fmath::log10(x),
         _ => unreachable!("checked F64 method"),
     };
     let V::Tracked(_, index) = v else {
         return float(y);
     };
     let partial = match op {
-        "sin" => x.cos(),
-        "cos" => -x.sin(),
+        "sin" => crate::fmath::cos(x),
+        "cos" => -crate::fmath::sin(x),
         "abs" if x == 0. => f64::NAN,
         "abs" => x.signum(),
         "sqrt" => 0.5 / y,
@@ -170,15 +170,15 @@ pub(super) fn function(op: &str, v: &V) -> V {
         "ln" => 1. / x,
         "tanh" => {
             // 1 - tanh(x)^2 rounds to zero prematurely for large |x|.
-            let t = (-2. * x.abs()).exp();
+            let t = crate::fmath::exp(-2. * x.abs());
             4. * t / ((1. + t) * (1. + t))
         }
         "tan" => 1. + y * y,
         "asin" => 1. / (1. - x * x).sqrt(),
         "acos" => -1. / (1. - x * x).sqrt(),
         "atan" => 1. / (1. + x * x),
-        "sinh" => x.cosh(),
-        "cosh" => x.sinh(),
+        "sinh" => crate::fmath::cosh(x),
+        "cosh" => crate::fmath::sinh(x),
         "log2" => 1. / (x * std::f64::consts::LN_2),
         "log10" => 1. / (x * std::f64::consts::LN_10),
         _ => unreachable!(),
@@ -258,9 +258,9 @@ pub(super) fn binary(op: &str, lhs: &V, rhs: &V) -> V {
         "*" => a * b,
         "/" => a / b,
         "%" => a % b,
-        "**" | "pow" => a.powf(b),
-        "atan2" => a.atan2(b),
-        "hypot" => a.hypot(b),
+        "**" | "pow" => crate::fmath::pow(a, b),
+        "atan2" => crate::fmath::atan2(a, b),
+        "hypot" => crate::fmath::hypot(a, b),
         _ => unreachable!("checked float operator"),
     };
     let (ta, tb) = (matches!(lhs, V::Tracked(..)), matches!(rhs, V::Tracked(..)));
@@ -300,15 +300,19 @@ pub(super) fn binary(op: &str, lhs: &V, rhs: &V) -> V {
             if !tb && b == 1. {
                 return lhs.clone();
             }
-            let lna = if tb { a.ln() } else { 0. };
-            let pa = if ta { b * a.powf(b - 1.) } else { 0. };
+            let lna = if tb { crate::fmath::log(a) } else { 0. };
+            let pa = if ta {
+                b * crate::fmath::pow(a, b - 1.)
+            } else {
+                0.
+            };
             let aa = if ta {
-                b * (b - 1.) * a.powf(b - 2.)
+                b * (b - 1.) * crate::fmath::pow(a, b - 2.)
             } else {
                 0.
             };
             let ab = if ta && tb {
-                a.powf(b - 1.) * (1. + b * lna)
+                crate::fmath::pow(a, b - 1.) * (1. + b * lna)
             } else {
                 0.
             };

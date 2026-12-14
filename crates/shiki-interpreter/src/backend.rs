@@ -192,6 +192,7 @@ impl Checked<'_> {
             ("hooks", include_str!("hooks.rs")),
             ("queue", include_str!("queue.rs")),
             ("soa", include_str!("soa.rs")),
+            ("fmath", include_str!("fmath.rs")),
         ] {
             writeln!(out, "mod {name} {{\n{body}\n}}").unwrap();
         }

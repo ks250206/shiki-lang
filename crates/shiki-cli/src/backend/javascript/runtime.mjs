@@ -1325,15 +1325,23 @@ function method(ctx, v, op, args, bits, span) {
     case "is_finite": return Number.isFinite(v);
     case "is_nan": return Number.isNaN(v);
     case "is_infinite": return v === Infinity || v === -Infinity;
-    case "cbrt": return Math.cbrt(v);
+    case "cbrt": return fmCbrt(v);
     case "to_bits": return floatBits(v);
     case "to_char": return charFromInt(v, span);
     case "to_fixed": return Number.isFinite(v) && a >= 0n && a <= 18n ? some(fixed(v, a)) : none();
     case "abs": return typeof v === "bigint" ? (v < 0n ? negate(v, -64, span) : v) : Math.abs(v);
-    case "floor": case "ceil": case "trunc": case "tan": case "asin": case "acos": case "atan":
-    case "sinh": case "cosh": case "log10": case "log2": return Math[op](v);
-    case "atan2": return Math.atan2(v, a);
-    case "hypot": return Math.hypot(v, a);
+    case "floor": case "ceil": case "trunc": return Math[op](v);
+    // Shared transcendental implementation (ADR 0135), not the engine's Math.
+    case "tan": return fmTan(v);
+    case "asin": return fmAsin(v);
+    case "acos": return fmAcos(v);
+    case "atan": return fmAtan(v);
+    case "sinh": return fmSinh(v);
+    case "cosh": return fmCosh(v);
+    case "log10": return fmLog10(v);
+    case "log2": return fmLog2(v);
+    case "atan2": return fmAtan2(v, a);
+    case "hypot": return fmHypot(v, a);
     case "total_cmp": return totalCmp(v, a);
     case "round": {
       const integral = Math.trunc(v);
@@ -1371,8 +1379,12 @@ function method(ctx, v, op, args, bits, span) {
       const chars = Array.from(v);
       return a < 0n || b < a || b > BigInt(chars.length) ? none() : some(chars.slice(Number(a), Number(b)).join(""));
     }
-    case "sqrt": case "sin": case "cos": case "exp": case "tanh": return Math[op](v);
-    case "ln": return Math.log(v);
+    case "sqrt": return Math.sqrt(v);
+    case "sin": return fmSin(v);
+    case "cos": return fmCos(v);
+    case "exp": return fmExp(v);
+    case "tanh": return fmTanh(v);
+    case "ln": return fmLog(v);
     case "is_none": case "is_err": return !success;
     case "is_some": case "is_ok": return success;
     case "unwrap_or": return success ? v.fields[0] : a;

@@ -87,20 +87,20 @@ pub(super) fn number(base: &V, x: f64, op: &str, args: &[V], span: Span) -> Fall
             }
             x.clamp(lo, hi)
         }
-        "pow" => x.powf(y()),
+        "pow" => crate::fmath::pow(x, y()),
         "powi" => powi(x, args[0].integer()),
-        "tan" => x.tan(),
-        "asin" => x.asin(),
-        "acos" => x.acos(),
-        "atan" => x.atan(),
-        "atan2" => x.atan2(y()),
-        "sinh" => x.sinh(),
-        "cosh" => x.cosh(),
-        "log2" => x.log2(),
-        "log10" => x.log10(),
-        "hypot" => x.hypot(y()),
+        "tan" => crate::fmath::tan(x),
+        "asin" => crate::fmath::asin(x),
+        "acos" => crate::fmath::acos(x),
+        "atan" => crate::fmath::atan(x),
+        "atan2" => crate::fmath::atan2(x, y()),
+        "sinh" => crate::fmath::sinh(x),
+        "cosh" => crate::fmath::cosh(x),
+        "log2" => crate::fmath::log2(x),
+        "log10" => crate::fmath::log10(x),
+        "hypot" => crate::fmath::hypot(x, y()),
         "signum" => x.signum(),
-        "cbrt" => x.cbrt(),
+        "cbrt" => crate::fmath::cbrt(x),
         _ => unreachable!("checked F64 method"),
     })))
 }

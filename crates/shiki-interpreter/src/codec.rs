@@ -2285,7 +2285,8 @@ impl<'a> Reader<'a> {
     /// Whether another CSV record follows. Blank lines at the end of the
     /// input (a trailing empty line or several) are not records (ADR 0134).
     fn more_records(&mut self) -> bool {
-        if self.rest.starts_with(['\r', '\n']) && self.rest.bytes().all(|b| b == b'\r' || b == b'\n')
+        if self.rest.starts_with(['\r', '\n'])
+            && self.rest.bytes().all(|b| b == b'\r' || b == b'\n')
         {
             self.rest = "";
         }

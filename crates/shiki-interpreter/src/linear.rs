@@ -421,7 +421,7 @@ fn cholesky(a: Vec<f64>, n: usize, scale: f64, tol: f64) -> Result<Factors, &'st
 // Use the smaller tangent to avoid cancellation for nearly equal diagonals.
 fn rotation(a: f64, d: f64, b: f64) -> (f64, f64, f64) {
     let tau = (d - a) / (2. * b);
-    let t = tau.signum() / (tau.abs() + tau.hypot(1.));
+    let t = tau.signum() / (tau.abs() + crate::fmath::hypot(tau, 1.));
     let c = 1. / (1. + t * t).sqrt();
     (c, c * t, t)
 }
@@ -616,11 +616,11 @@ fn dlanv2(a: f64, b: f64, c: f64, d: f64) -> (f64, f64, bool) {
     if z >= 4.0 * f64::EPSILON {
         let root = scale.sqrt() * z.sqrt();
         let z1 = p + if p >= 0.0 { root } else { -root };
-        let tau = c.hypot(z1);
+        let tau = crate::fmath::hypot(c, z1);
         return (z1 / tau, c / tau, true);
     }
     let sigma = b + c;
-    let tau = sigma.hypot(temp);
+    let tau = crate::fmath::hypot(sigma, temp);
     let mut cs = (0.5 * (1.0 + sigma.abs() / tau)).sqrt();
     let mut sn = -(p / (tau * cs)) * (if sigma >= 0.0 { 1.0 } else { -1.0 });
     let aa = a * cs + b * sn;
@@ -1331,7 +1331,7 @@ pub(super) fn eig(
                     ai *= bal[r];
                     vecs_re[base0 + r] = ar;
                     vecs_im[base0 + r] = ai;
-                    let mag = ar.hypot(ai);
+                    let mag = crate::fmath::hypot(ar, ai);
                     if mag > max_elem {
                         max_elem = mag;
                         best_r = r;
@@ -1348,7 +1348,7 @@ pub(super) fn eig(
                     let inv_norm = 1.0 / (max_elem * sum_sq.sqrt());
                     let br = vecs_re[base0 + best_r];
                     let bi = vecs_im[base0 + best_r];
-                    let bmag = br.hypot(bi);
+                    let bmag = crate::fmath::hypot(br, bi);
                     let pr = (br / bmag) * inv_norm;
                     let pi = (-bi / bmag) * inv_norm;
                     for r in 0..n {
@@ -1377,8 +1377,8 @@ pub(super) fn eig(
     }
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&i, &j| {
-        let mi = vals_re[i].hypot(vals_im[i]);
-        let mj = vals_re[j].hypot(vals_im[j]);
+        let mi = crate::fmath::hypot(vals_re[i], vals_im[i]);
+        let mj = crate::fmath::hypot(vals_re[j], vals_im[j]);
         mj.total_cmp(&mi)
             .then_with(|| vals_re[j].total_cmp(&vals_re[i]))
             .then_with(|| vals_im[j].total_cmp(&vals_im[i]))
