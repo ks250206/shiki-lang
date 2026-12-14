@@ -781,6 +781,18 @@ fn aggregate(g: Groups, name: String, op: Aggregate) -> Result[DataFrame, String
   frame([g.key, aggregate_column(g, name, op, name)?])
 }
 
+fn count_present[T](g: Groups, s: Series[T], name: String) -> Column {
+  if !s.nullable { return row_counts(g, name) }
+  let mut counts = Array.filled(g.size, 0)
+  let vals = s.values
+  let buckets = g.buckets
+  for i in 0..<buckets.len() {
+    let j = buckets[i]
+    if j >= 0 && vals[i].is_some() { counts[j] += 1 }
+  }
+  Ints(series(name, counts))
+}
+
 fn aggregate_column(g: Groups, name: String, op: Aggregate, output_name: String) -> Result[Column, String] {
   let c = column(g.source, name)?
   let sz = g.size
@@ -788,23 +800,12 @@ fn aggregate_column(g: Groups, name: String, op: Aggregate, output_name: String)
   let buckets = g.buckets
   match c {
     Ints(s) => {
+      if op == Count { return Ok(count_present(g, s, output_name)) }
       let vals = s.values
-      if op == Count {
-        let mut counts: Array[Int] = []
-        for _ in 0..<sz { counts = counts.push(0) }
-        for i in 0..<rows {
-          let j = buckets[i]
-          if j >= 0 && vals[i].is_some() { counts[j] += 1 }
-        }
-        return Ok(Ints(series(output_name, counts)))
-      }
       if op == Mean {
-        let mut counts: Array[Int] = []
+        let mut counts = Array.filled(sz, 0)
         let mut real: Array[Option[F64]] = []
-        for _ in 0..<sz {
-          counts = counts.push(0)
-          real = real.push(None)
-        }
+        for _ in 0..<sz { real = real.push(None) }
         for i in 0..<rows {
           let j = buckets[i]
           if j < 0 { continue }
@@ -843,21 +844,12 @@ fn aggregate_column(g: Groups, name: String, op: Aggregate, output_name: String)
       Ok(Ints(nullable(output_name, whole)))
     },
     Floats(s) => {
+      if op == Count { return Ok(count_present(g, s, output_name)) }
       let vals = s.values
-      if op == Count {
-        let mut counts: Array[Int] = []
-        for _ in 0..<sz { counts = counts.push(0) }
-        for i in 0..<rows {
-          let j = buckets[i]
-          if j >= 0 && vals[i].is_some() { counts[j] += 1 }
-        }
-        return Ok(Ints(series(output_name, counts)))
-      }
       let mut real: Array[Option[F64]] = []
       for _ in 0..<sz { real = real.push(None) }
       if op == Mean {
-        let mut counts: Array[Int] = []
-        for _ in 0..<sz { counts = counts.push(0) }
+        let mut counts = Array.filled(sz, 0)
         for i in 0..<rows {
           let j = buckets[i]
           if j < 0 { continue }
@@ -894,6 +886,19 @@ fn aggregate_column(g: Groups, name: String, op: Aggregate, output_name: String)
     },
     _ => Err("expected Int or F64 measure"),
   }
+}
+
+// Count every row with a present key, including rows with missing measures.
+fn row_counts(g: Groups, name: String) -> Column {
+  let mut counts = Array.filled(g.size, 0)
+  for j in g.buckets {
+    if j >= 0 { counts[j] += 1 }
+  }
+  Ints(series(name, counts))
+}
+
+pub fn count_rows(g: Groups, name: String) -> Result[DataFrame, String] {
+  trusted_frame([g.key, row_counts(g, name)])
 }
 
 pub fn sum(g: Groups, name: String) -> Result[DataFrame, String] { aggregate(g, name, Sum) }
@@ -1185,27 +1190,53 @@ pub fn zip_with[A, B, C](a: Series[A], b: Series[B], name: String, f: fn(A, B) -
 
 enum Arithmetic { AddOp, SubOp, MulOp, DivOp }
 
-// Mixed Int/F64 arithmetic converts the Int side only when it is exact.
-fn exact_floats(s: Series[Int]) -> Result[Series[F64], String] {
+// Convert only complete pairs. A missing operand masks precision and
+// arithmetic errors in that row, and no converted columns are materialized.
+fn int_division(a: Series[Int], b: Series[Int], name: String) -> Result[Column, String] {
   let mut values: Array[Option[F64]] = []
-  for v in s.values {
-    match v {
-      Some(n) => {
-        if n > 9007199254740992 || n < -9007199254740992 {
-          return Err("Int value is not exact as F64: " + s.name)
+  for i in 0..<a.values.len() {
+    match (a.values[i], b.values[i]) {
+      (Some(x), Some(y)) => {
+        if x > 9007199254740992 || x < -9007199254740992 {
+          return Err("Int value is not exact as F64: " + a.name)
         }
-        values = values.push(Some(n.to_f64()))
+        if y > 9007199254740992 || y < -9007199254740992 {
+          return Err("Int value is not exact as F64: " + b.name)
+        }
+        if y == 0 { return Err("division by zero: " + name) }
+        values = values.push(Some(x.to_f64() / y.to_f64()))
       },
-      None => { values = values.push(None) },
+      _ => { values = values.push(None) },
     }
   }
-  Ok(Series { name: s.name, nullable: s.nullable, values: values })
+  Ok(Floats(Series { name: name, nullable: a.nullable || b.nullable, values: values }))
+}
+
+fn mixed_arithmetic(ints: Series[Int], floats: Series[F64], int_first: Bool, name: String, op: Arithmetic) -> Result[Column, String] {
+  let mut values: Array[Option[F64]] = []
+  for i in 0..<ints.values.len() {
+    match (ints.values[i], floats.values[i]) {
+      (Some(n), Some(f)) => {
+        if n > 9007199254740992 || n < -9007199254740992 {
+          return Err("Int value is not exact as F64: " + ints.name)
+        }
+        let (x, y) = if int_first { (n.to_f64(), f) } else { (f, n.to_f64()) }
+        if op == DivOp && y == 0.0 {
+          return Err("division by zero: " + name)
+        }
+        let r = if op == AddOp { x + y } else if op == SubOp { x - y } else if op == MulOp { x * y } else { x / y }
+        if !r.is_finite() {
+          return Err("non-finite result: " + name)
+        }
+        values = values.push(Some(r))
+      },
+      _ => { values = values.push(None) },
+    }
+  }
+  Ok(Floats(Series { name: name, nullable: ints.nullable || floats.nullable, values: values }))
 }
 
 fn int_arithmetic(a: Series[Int], b: Series[Int], name: String, op: Arithmetic) -> Result[Column, String] {
-  if a.values.len() != b.values.len() {
-    return Err("column length mismatch: " + a.name + ", " + b.name)
-  }
   let mut values: Array[Option[Int]] = []
   for i in 0..<a.values.len() {
     match (a.values[i], b.values[i]) {
@@ -1220,9 +1251,6 @@ fn int_arithmetic(a: Series[Int], b: Series[Int], name: String, op: Arithmetic) 
 }
 
 fn float_arithmetic(a: Series[F64], b: Series[F64], name: String, op: Arithmetic) -> Result[Column, String] {
-  if a.values.len() != b.values.len() {
-    return Err("column length mismatch: " + a.name + ", " + b.name)
-  }
   let mut values: Array[Option[F64]] = []
   for i in 0..<a.values.len() {
     match (a.values[i], b.values[i]) {
@@ -1254,12 +1282,12 @@ fn arithmetic(a: Column, b: Column, name: String, op: Arithmetic) -> Result[Colu
   }
   match a {
     Ints(x) => match b {
-      Ints(y) => if op == DivOp { float_arithmetic(exact_floats(x)?, exact_floats(y)?, name, op) } else { int_arithmetic(x, y, name, op) },
-      Floats(y) => float_arithmetic(exact_floats(x)?, y, name, op),
+      Ints(y) => if op == DivOp { int_division(x, y, name) } else { int_arithmetic(x, y, name, op) },
+      Floats(y) => mixed_arithmetic(x, y, true, name, op),
       _ => Err("expected Int or F64 column: " + b.name()),
     },
     Floats(x) => match b {
-      Ints(y) => float_arithmetic(x, exact_floats(y)?, name, op),
+      Ints(y) => mixed_arithmetic(y, x, false, name, op),
       Floats(y) => float_arithmetic(x, y, name, op),
       _ => Err("expected Int or F64 column: " + b.name()),
     },
@@ -1389,6 +1417,7 @@ impl DataFrame {
 }
 
 impl Groups {
+  pub fn count_rows(self: Self, name: String) -> Result[DataFrame, String] { count_rows(self, name) }
   pub fn sum(self: Self, name: String) -> Result[DataFrame, String] { sum(self, name) }
   pub fn count(self: Self, name: String) -> Result[DataFrame, String] { count(self, name) }
   pub fn min(self: Self, name: String) -> Result[DataFrame, String] { min(self, name) }

@@ -601,6 +601,60 @@ fn main() { assert verify() == Ok(()) }
 }
 
 #[test]
+fn nullable_rates_skip_conversion_only_for_incomplete_pairs() {
+    run(r#"
+import std.data as d
+fn verify() -> Result[Unit, String] {
+  let events = d.Ints(d.series("events", [100, 9223372036854775807, 0]))
+  let seconds = d.Ints(d.nullable("seconds", [Some(4), None, None]))
+  let scale = d.Floats(d.nullable("scale", [Some(0.5), None, None]))
+  assert events.div(seconds, "rate")? == d.Floats(d.nullable("rate", [Some(25.0), None, None]))
+  assert seconds.div(events, "q")? == d.Floats(d.nullable("q", [Some(0.04), None, None]))
+  assert events.sub(scale, "x")? == d.Floats(d.nullable("x", [Some(99.5), None, None]))
+  assert scale.sub(events, "x")? == d.Floats(d.nullable("x", [Some(-99.5), None, None]))
+  assert scale.div(events, "x")? == d.Floats(d.nullable("x", [Some(0.005), None, None]))
+  assert events.div(scale, "x")? == d.Floats(d.nullable("x", [Some(200.0), None, None]))
+  let one = d.Ints(d.series("one", [1, 1, 1]))
+  assert events.div(one, "x") == Err("Int value is not exact as F64: events")
+  assert one.div(events, "x") == Err("Int value is not exact as F64: events")
+  let limit = d.Ints(d.series("limit", [9007199254740992, -9007199254740992]))
+  assert limit.div(limit, "x")? == d.Floats(d.series("x", [1.0, 1.0]))
+  let zero = d.Floats(d.series("z", [-0.0, 1.0]))
+  assert limit.div(zero, "x") == Err("division by zero: x")
+  let huge = d.Floats(d.series("h", [1.0e308, 1.0]))
+  assert huge.mul(limit, "x") == Err("non-finite result: x")
+  Ok(())
+}
+fn main() { assert verify() == Ok(()) }
+"#);
+}
+
+#[test]
+fn group_row_counts_include_missing_measures_but_skip_missing_keys() {
+    run(r#"
+import std.data as d
+fn verify() -> Result[Unit, String] {
+  let df = d.read_csv("station,value\n海,3\n山,\n海,\n,4\n")?
+  let g = df.group_by("station")?
+  let totals = g.count_rows("rows")?
+  assert totals.string_values("station")? == ["海", "山"]
+  assert totals.int_values("rows")? == [2, 1] && !totals.schema[1].nullable
+  assert g.count("value")?.int_values("value")? == [1, 0]
+  assert g.count_rows("station") == Err("duplicate column: station")
+  assert g.count_rows("") == Err("invalid column name")
+  let ids = d.frame([d.Ints(d.series("id", [9, 2, 2]))])?
+  let by_id = d.count_rows(ids.group_by("id")?, "n")?
+  assert by_id.int_values("id")? == [9, 2] && by_id.int_values("n")? == [1, 2]
+  assert ids.head(0)?.group_by("id")?.count_rows("n")?.rows == 0
+  let missing = d.frame([d.Ints(d.nullable("id", [None, None]))])?
+  assert missing.group_by("id")?.count_rows("n")?.rows == 0
+  Ok(())
+}
+fn main() { assert verify() == Ok(()) }
+"#);
+}
+
+#[test]
 fn groups_aggregate_several_measures_with_distinct_names() {
     run(r#"
 import std.data as d

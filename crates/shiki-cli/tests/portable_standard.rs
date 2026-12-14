@@ -594,6 +594,9 @@ fn run() -> Result[String, String] {
   let csv = df.to_csv_options(opts)?
   assert d.read_csv_options(csv, opts)? == df && d.read_csv(df.to_csv()?)? == df
   assert df.float_values("x").is_err() && df.int_values("n")?[2] == 9223372036854775807
+  // The out-of-range integer is paired with a missing measurement.
+  let product = df.column("n")?.mul(df.column("x")?, "p")?
+  assert df.with_column(product)?.floats("p")?.values[2].is_none()
   let ratio = d.div(df.column("x")?, d.Floats(d.series("w", [4.0, 2.0, 1.0, 1.0])), "ratio")?
   let scaled = d.Ints(d.map(df.ints("n")?, "scaled", fn(v: Int) { v / 2 }))
   let wide = df.with_column(ratio)?.with_column(scaled)?
@@ -602,6 +605,10 @@ fn run() -> Result[String, String] {
     d.Strings(d.series("k", ["東", "西", "東"])),
     d.Floats(d.series("v", [1.5, 2.0, 4.0])),
   ])?.group_by("k")?
+  let totals = g.count_rows("rows")?
+  assert totals.int_values("rows")? == [2, 1]
+  let mean = g.sum("v")?.column("v")?.div(totals.column("rows")?, "mean")?
+  assert mean == d.Floats(d.nullable("mean", [Some(2.75), Some(2.0)]))
   let summary = g.agg([("v", d.Sum), ("v", d.Mean), ("v", d.Count)])?
   Ok(csv + wide.to_table(3)? + "\n" + summary.to_string())
 }
