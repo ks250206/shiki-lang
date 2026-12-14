@@ -125,19 +125,39 @@ impl Control {
         let gate = Cell::from_handle(gate)
             .map_or_else(|| handle::<Semaphore>(gate), |cell| cell.gate.clone());
         if let Ok(permit) = gate.clone().try_acquire_owned() {
+            self.waits.progress();
             return Ok(permit);
         }
-        tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
-            .map_err(|e| e.to_string())?
-            .block_on(async {
-                tokio::select! {
-                    biased;
-                    _=self.interrupt()=>Err("timeout or cancellation".into()),
-                    result=gate.acquire_owned()=>result.map_err(|e| e.to_string()),
-                }
-            })
+            .map_err(|e| e.to_string())?;
+        let _blocked = self.waits.blocked();
+        runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _=self.interrupt()=>Err("timeout or cancellation".into()),
+                _=self.waits.deadlock()=>Err(super::DEADLOCK.into()),
+                result=gate.acquire_owned()=>result.map_err(|e| e.to_string()),
+            }
+        })
+    }
+
+    /// Wait for a channel change, or report a deadlock when no task can
+    /// make progress (ADR 0136).
+    async fn park(&self, ready: tokio::sync::futures::Notified<'_>) -> Result<()> {
+        // The guard also unblocks when a timeout drops this future.
+        let _blocked = self.waits.blocked();
+        let woke = tokio::select! {
+            biased;
+            _ = ready => true,
+            _ = self.waits.deadlock() => false,
+        };
+        if woke {
+            Ok(())
+        } else {
+            Err(super::DEADLOCK.into())
+        }
     }
 
     pub(super) async fn resource(&self, op: &str, a: &[Value]) -> Result<Value> {
@@ -181,6 +201,7 @@ impl Control {
             )),
             "Channel.close" => {
                 handle::<Channel>(&a[0]).queue.lock().unwrap().closed = true;
+                self.waits.progress();
                 self.ready.notify_waiters();
                 Ok(unit)
             }
@@ -197,10 +218,11 @@ impl Control {
                         .unwrap()
                         .try_send(&channel.node, &mut msg)?
                     {
+                        self.waits.progress();
                         self.ready.notify_waiters();
                         return Ok(unit);
                     }
-                    ready.await;
+                    self.park(ready).await?;
                 }
             }
             "Channel.recv" | "Channel.select" => {
@@ -214,6 +236,7 @@ impl Control {
                     let ready = self.ready.notified();
                     for (i, q) in queues.iter().enumerate() {
                         if let Some(item) = q.queue.lock().unwrap().try_receive(&q.node) {
+                            self.waits.progress();
                             self.ready.notify_waiters();
                             let span = Span::default();
                             let v = match item {
@@ -229,7 +252,7 @@ impl Control {
                             };
                         }
                     }
-                    ready.await;
+                    self.park(ready).await?;
                 }
             }
             _ => unreachable!("checked resource operation"),

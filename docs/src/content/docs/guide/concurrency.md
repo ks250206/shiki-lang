@@ -221,6 +221,26 @@ Ok(1.25)
 
 `Atomic` は `Atomic[Int]` の略です。各アトミック操作は逐次一貫性を持ちます。`Atomic[F64]` の比較交換はビット列が一致したときだけ成功するため、`0.0` と `-0.0` を区別します。
 
+## 待ち時間の上限とデッドロック
+
+`Channel.send`・`Channel.recv`・`Channel.select`・`Mutex`・`Semaphore` の待ちと `Task.sleep` には上限があります。既定は 10 秒で、ポリシーの `timeout_ms`（[実行時間と受信量を調整する](../async/#実行時間と受信量を調整する)）を 10000 より大きくすると、その値（最大 600000 ミリ秒）まで延びます。10000 より小さい `timeout_ms` は通信や子プロセスの待ちを短くしますが、この上限は 10 秒のままです。上限を超えた待ちは `Err("timeout or cancellation")`、上限より長い `Task.sleep` はすぐに `Err("duration exceeds 10 seconds; raise timeout_ms in the policy")` を返します。
+
+どのタスクも進めない状態、つまりすべてのタスクがチャネルかロックか子タスクを待っていて、どの送受信も成功しないまま約 0.2 秒経つと、待っているすべての操作が `Err("deadlock: every task is waiting on a channel or lock")` を返します。上限まで待たずに原因がわかります。`Task.sleep` や通信を待っているタスク、計算中のタスクがあるあいだはデッドロックとみなしません。
+
+```shiki
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let c = (await Channel.new[Int](1))?
+  println(await Channel.recv(c))
+  Ok(())
+}
+```
+
+```text title="実行結果"
+Err("deadlock: every task is waiting on a channel or lock")
+```
+
+チャネル・`Mutex`・`Semaphore` はネイティブ CLI の標準インタプリタで使えます。JavaScript の `Task.sleep` も同じ上限で、`--policy` の `timeout_ms` を読みます。WASM と Playground の `Task.sleep` の上限は 10 秒です。
+
 ## ローカルで1件だけ HTTP に応答する
 
 次のサーバーはループバックで1件の HTTP/1.1 リクエストを受け付け、応答後に終了します。ハンドラーはメソッド、クエリを含むパス、本文を受け取る純粋な関数です。本文は UTF-8 の文字列で、既定では送受信とも64 KiBまでです。

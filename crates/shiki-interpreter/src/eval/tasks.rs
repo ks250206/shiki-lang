@@ -434,10 +434,17 @@ impl Vm<'_> {
         let jobs = std::thread::scope(|s| -> Fallible<_> {
             let last = tasks.pop().expect("checked join arity");
             let mut children = Vec::with_capacity(width - 1);
+            let waits = &control.waits;
             for (i, task) in tasks.into_iter().enumerate() {
+                waits.spawned();
                 let worker = std::thread::Builder::new()
-                    .spawn_scoped(s, move || run(i, task))
+                    .spawn_scoped(s, move || {
+                        let result = run(i, task);
+                        waits.finished();
+                        result
+                    })
                     .map_err(|_| {
+                        waits.finished();
                         // The scope will still wait for already-started children.
                         stop.get_or_init(Instant::now);
                         error()
@@ -446,8 +453,12 @@ impl Vm<'_> {
             }
             let current = run(width - 1, last);
             let mut results = Vec::with_capacity(width);
-            for child in children {
-                results.push(child.join().map_err(|_| error())?);
+            // Waiting for children is not progress (ADR 0136).
+            waits.block();
+            let joined: Vec<_> = children.into_iter().map(|child| child.join()).collect();
+            waits.unblock();
+            for child in joined {
+                results.push(child.map_err(|_| error())?);
             }
             results.push(current);
             Ok(results)

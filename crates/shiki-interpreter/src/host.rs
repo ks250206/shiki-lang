@@ -145,6 +145,100 @@ pub(super) struct Control {
     pub cleaning: Option<Cleanup>,
     /// Temporary entries of this execution, shared by its tasks (ADR 0081).
     pub temporaries: files::Temporaries,
+    /// Runnable-task accounting for deadlock detection and the policy's
+    /// wait limit for Channel, Mutex, Semaphore and Task.sleep (ADR 0136).
+    pub waits: Arc<Waits>,
+}
+
+/// Tasks that can still make progress. Every worker thread of a task group
+/// counts as runnable until it finishes; a thread waiting for a channel, a
+/// lock or its children counts as blocked. When no thread is runnable and no
+/// channel or lock operation succeeds for a short window, every waiter
+/// reports a deadlock instead of waiting for the policy timeout.
+pub(super) struct Waits {
+    pub limit: Duration,
+    workers: std::sync::atomic::AtomicUsize,
+    blocked: std::sync::atomic::AtomicUsize,
+    epoch: std::sync::atomic::AtomicU64,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(10))
+    }
+}
+
+pub(super) struct Blocked<'a>(&'a Waits);
+
+impl Drop for Blocked<'_> {
+    fn drop(&mut self) {
+        self.0.unblock();
+    }
+}
+
+pub(super) const DEADLOCK: &str = "deadlock: every task is waiting on a channel or lock";
+
+impl Waits {
+    pub fn new(limit: Duration) -> Self {
+        Self {
+            limit,
+            workers: Default::default(),
+            blocked: Default::default(),
+            epoch: Default::default(),
+        }
+    }
+    pub fn spawned(&self) {
+        self.workers
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn finished(&self) {
+        self.workers
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.progress();
+    }
+    /// Count this thread as blocked until the guard drops.
+    pub fn blocked(&self) -> Blocked<'_> {
+        self.block();
+        Blocked(self)
+    }
+    pub fn block(&self) {
+        self.blocked
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn unblock(&self) {
+        self.blocked
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.progress();
+    }
+    /// A channel or lock operation completed.
+    pub fn progress(&self) {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn stalled(&self) -> Option<u64> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let epoch = self.epoch.load(SeqCst);
+        let runnable = 1 + self.workers.load(SeqCst);
+        (self.blocked.load(SeqCst) >= runnable).then_some(epoch)
+    }
+    /// Resolve once every task has been blocked, with no completed channel
+    /// or lock operation, for 200 ms. The window absorbs a woken waiter that
+    /// has not yet been scheduled.
+    pub async fn deadlock(&self) {
+        let mut since: Option<(u64, tokio::time::Instant)> = None;
+        loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            since = match (self.stalled(), since) {
+                (Some(epoch), Some((seen, at))) if epoch == seen => {
+                    if at.elapsed() >= Duration::from_millis(200) {
+                        return;
+                    }
+                    Some((seen, at))
+                }
+                (Some(epoch), _) => Some((epoch, tokio::time::Instant::now())),
+                (None, _) => None,
+            };
+        }
+    }
 }
 
 // Cancellation belongs to the timeout or task group, not to any particular
@@ -211,8 +305,7 @@ impl Control {
         })
     }
     async fn interrupt(&self) {
-        let limit =
-            tokio::time::Instant::now() + self.host_timeout.unwrap_or(Duration::from_secs(10));
+        let limit = tokio::time::Instant::now() + self.host_timeout.unwrap_or(self.waits.limit);
         while !self.cancelled() && tokio::time::Instant::now() < limit {
             tokio::time::sleep(Duration::from_millis(3)).await;
         }
@@ -224,6 +317,17 @@ impl Control {
         while !self.cancelled() {
             tokio::time::sleep(Duration::from_millis(3)).await;
         }
+    }
+}
+/// The Task.sleep error for a duration above the policy's `timeout_ms`.
+pub(crate) fn sleep_limit(limit_ms: u64) -> String {
+    if limit_ms % 1000 == 0 {
+        format!(
+            "duration exceeds {} seconds; raise timeout_ms in the policy",
+            limit_ms / 1000
+        )
+    } else {
+        format!("duration exceeds {limit_ms} ms; raise timeout_ms in the policy")
     }
 }
 pub(super) fn outcome(v: std::result::Result<Value, String>, span: Span) -> Fallible<Value> {
@@ -380,6 +484,12 @@ impl Policy {
 
     pub(crate) fn timeout(&self) -> Duration {
         Duration::from_millis(self.timeout_ms.0 as u64)
+    }
+
+    /// The longest Task.sleep and the longest wait for a channel or lock:
+    /// `timeout_ms`, but never below the historical 10 seconds (ADR 0136).
+    pub(crate) fn wait_limit(&self) -> Duration {
+        self.timeout().max(Duration::from_secs(10))
     }
 
     pub(super) fn call(
@@ -619,8 +729,9 @@ impl Policy {
         }
         if name == "Task.sleep" {
             let ms = u64::try_from(a[0].integer()).map_err(|_| "negative duration")?;
-            if ms > 10000 {
-                return Err("duration exceeds 10 seconds".into());
+            let limit = self.wait_limit().as_millis() as u64;
+            if ms > limit {
+                return Err(sleep_limit(limit).into());
             }
             // The duration bounds the wait; only cancellation ends it early.
             return tokio::select! {

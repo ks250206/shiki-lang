@@ -572,3 +572,55 @@ fn typed_storage_bounds_nested_messages_and_preserves_prior_state_on_error() {
         "Err(\"message exceeds 64 KiB\")\nErr(\"message exceeds 64 KiB\")\nOk(\"prior\")\nOk(())\n"
     );
 }
+
+#[test]
+fn waits_report_a_deadlock_when_no_task_can_progress() {
+    // ADR 0136: no task can send, so every receiver fails at once instead
+    // of waiting for the 10-second limit.
+    let source = r#"
+async fn take(c: Channel[Int]) -> Result[Option[Int], String] effects { Async } {
+  await Channel.recv(c)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let a = (await Channel.new[Int](1))?
+  let b = (await Channel.new[Int](1))?
+  println(await Channel.recv(a))
+  println(await Task.join(take(a), take(b)))
+  (await Channel.send(a, 1))?
+  println(await Task.join(take(a), take(b)))
+  Ok(())
+}
+"#;
+    let start = Instant::now();
+    let deadlock = "Err(\"deadlock: every task is waiting on a channel or lock\")";
+    assert_eq!(
+        run(source, json!({})),
+        format!("{deadlock}\n[{deadlock}, {deadlock}]\n[Ok(Some(1)), {deadlock}]\n")
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn the_policy_timeout_raises_the_sleep_limit() {
+    let source = r#"
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.sleep(10001))
+  println(await Task.sleep(20001))
+  println(await Task.sleep(-1))
+}
+"#;
+    assert_eq!(
+        run(source, json!({})),
+        "Err(\"duration exceeds 10 seconds; raise timeout_ms in the policy\")\n\
+         Err(\"duration exceeds 10 seconds; raise timeout_ms in the policy\")\n\
+         Err(\"negative duration\")\n"
+    );
+    // A lower timeout_ms keeps the 10-second floor; a higher one raises it.
+    let raised = source.replace("Task.sleep(10001)", "Task.sleep(0)");
+    assert_eq!(
+        run(&raised, json!({"timeout_ms": 20000})),
+        "Ok(())\nErr(\"duration exceeds 20 seconds; raise timeout_ms in the policy\")\n\
+         Err(\"negative duration\")\n"
+    );
+}

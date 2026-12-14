@@ -420,6 +420,12 @@ impl Checked<'_> {
         // Dropping the last handle also cleans up when evaluation panics.
         #[cfg(not(target_family = "wasm"))]
         let temporaries = control.temporaries.clone();
+        // Channel, lock and Task.sleep waits follow the policy (ADR 0136).
+        #[cfg(not(target_family = "wasm"))]
+        let control = crate::host::Control {
+            waits: std::sync::Arc::new(crate::host::Waits::new(policy.wait_limit())),
+            ..control
+        };
         let value = Vm {
             globals: &self.globals,
             #[cfg(not(target_family = "wasm"))]
