@@ -888,7 +888,7 @@ fn split_descriptor(desc: &str) -> (&str, Vec<&str>) {
 /// Evaluate a witness descriptor expression (string literal, witness `@T`, or `+`).
 fn resolve_witness(e: &Expr, witnesses: &HashMap<String, String>) -> Option<String> {
     match &e.kind {
-        ExprKind::Lit(Literal::String(s)) => Some(s.clone()),
+        ExprKind::Lit(Literal::String(s)) => Some(String::clone(s)),
         ExprKind::Var(n) => witnesses.get(&n.text).cloned(),
         ExprKind::Binary(op, l, r) if op == "+" => Some(format!(
             "{}{}",

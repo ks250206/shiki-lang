@@ -266,7 +266,7 @@ pub(crate) fn builtin<M: Operations>(
         "@eq" => bool(base == args[0]),
         "@ne" => bool(base != args[0]),
         "@hash" => int(hash(&base)),
-        "@to_string" => Value::Lit(Literal::String(base.to_string())),
+        "@to_string" => Value::Lit(Literal::String(base.to_string().into())),
         "@min" => {
             let other = args.into_iter().next().unwrap();
             if compare(vm, &other, &base, span)?.is_lt() {
@@ -349,7 +349,11 @@ fn ok(v: Value, span: Span) -> Result<Value, Diagnostic> {
 }
 
 fn err(message: String, span: Span) -> Result<Value, Diagnostic> {
-    Value::variant("Err", vec![Value::Lit(Literal::String(message))], span)
+    Value::variant(
+        "Err",
+        vec![Value::Lit(Literal::String(message.into()))],
+        span,
+    )
 }
 
 /// `T.default()`, `T.parse(s)` and the built-in `From`/`TryFrom`
@@ -369,7 +373,7 @@ pub(crate) fn static_call<M: Operations>(
             "F64" => lit(Literal::Float(0.0)),
             "Bool" => lit(Literal::Bool(false)),
             "Char" => lit(Literal::Char('\0')),
-            "String" => lit(Literal::String(String::new())),
+            "String" => lit(Literal::String(String::new().into())),
             "Unit" => UNIT,
             "Array" => Value::array(vec![], span)?,
             "Option" => optional(None, span)?,
@@ -411,7 +415,7 @@ pub(crate) fn static_call<M: Operations>(
                         _ => None,
                     }
                 }
-                "String" => Some(lit(Literal::String(s.clone()))),
+                "String" => Some(lit(Literal::String(s.clone().into()))),
                 _ if let Some(w) = Width::named(head) => {
                     w.parse(&s, 10).map(|x| lit(Literal::Fixed(Box::new(x))))
                 }
@@ -430,7 +434,7 @@ pub(crate) fn static_call<M: Operations>(
         "@from" => match (&rest[0], head) {
             (Value::Lit(Literal::Fixed(x)), "Int") => lit(Literal::Int(x.to_int().unwrap())),
             (Value::Lit(Literal::Fixed(x)), "F64") => lit(Literal::Float(x.to_f64())),
-            (Value::Lit(Literal::Char(c)), "String") => lit(Literal::String(c.to_string())),
+            (Value::Lit(Literal::Char(c)), "String") => lit(Literal::String(c.to_string().into())),
             _ => unreachable!("checked conversion"),
         },
         "@try_from" => {

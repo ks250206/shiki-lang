@@ -291,7 +291,7 @@ impl Checker<'_> {
                 ExprKind::Lit(Literal::String(s))
                     if x.span.start == x.span.end && s.starts_with(WITNESS) =>
                 {
-                    match descriptors.get(s)? {
+                    match descriptors.get(s.as_str())? {
                         Ok(e) => Some(e.clone()),
                         Err(d) => {
                             let mut slot = error.borrow_mut();

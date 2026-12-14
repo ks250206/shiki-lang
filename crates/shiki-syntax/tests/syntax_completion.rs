@@ -4,7 +4,7 @@ use shiki_syntax::*;
 
 fn string(source: &str) -> String {
     match parse_expression(source).unwrap().kind {
-        ExprKind::Lit(Literal::String(s)) => s,
+        ExprKind::Lit(Literal::String(s)) => s.into_string(),
         other => panic!("{source}: {other:?}"),
     }
 }

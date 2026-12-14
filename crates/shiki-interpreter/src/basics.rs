@@ -8,7 +8,7 @@ fn invalid(span: Span, msg: &str) -> Diagnostic {
     Diagnostic::new("SHK-R007", span, msg)
 }
 fn text(s: String) -> V {
-    V::Lit(L::String(s))
+    V::Lit(L::String(s.into()))
 }
 
 pub(super) fn integer(x: i64, op: &str, args: &[V], span: Span) -> Fallible<V> {

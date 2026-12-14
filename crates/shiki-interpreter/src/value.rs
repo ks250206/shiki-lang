@@ -270,7 +270,7 @@ impl Key {
             Value::Lit(Literal::Fixed(n)) => Self::Fixed(n.clone()),
             Value::Lit(Literal::Bool(b)) => Self::Bool(*b),
             Value::Lit(Literal::Char(c)) => Self::Char(*c),
-            Value::Lit(Literal::String(s)) => Self::String(s.clone()),
+            Value::Lit(Literal::String(s)) => Self::String(String::clone(s)),
             _ => Self::Data(Box::new(crate::hooks::Data(value.clone()))),
         }
     }
@@ -280,7 +280,7 @@ impl Key {
             Value::Lit(Literal::Fixed(n)) => Self::Fixed(n),
             Value::Lit(Literal::Bool(b)) => Self::Bool(b),
             Value::Lit(Literal::Char(c)) => Self::Char(c),
-            Value::Lit(Literal::String(s)) => Self::String(s),
+            Value::Lit(Literal::String(s)) => Self::String(s.into_string()),
             value => Self::Data(Box::new(crate::hooks::Data(value))),
         }
     }
@@ -290,7 +290,7 @@ impl Key {
             Self::Fixed(n) => Literal::Fixed(n.clone()),
             Self::Bool(b) => Literal::Bool(*b),
             Self::Char(c) => Literal::Char(*c),
-            Self::String(s) => Literal::String(s.clone()),
+            Self::String(s) => Literal::String(s.clone().into()),
             Self::Data(d) => return d.0.clone(),
         })
     }
@@ -1273,7 +1273,7 @@ impl Value {
                         "exact number exceeds 4096 bytes",
                     ));
                 }
-                fields.insert("canonical".into(), Self::Lit(String(text)));
+                fields.insert("canonical".into(), Self::Lit(String(text.into())));
                 return Ok(Self::Record(name, fields.into(), depth));
             }
             ("-", Self::Lit(Float(n))) => Float(-n),
@@ -1466,6 +1466,27 @@ pub fn assertion_failed(op: &str, left: &dyn fmt::Display, right: &dyn fmt::Disp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_string_counts_do_not_grow_values() {
+        // A `Text` adds two words to a `String`, within the largest variant.
+        assert!(std::mem::size_of::<Literal>() <= 40);
+        assert!(std::mem::size_of::<Value>() <= 48);
+    }
+
+    #[test]
+    fn appending_in_place_clears_the_cached_counts() {
+        let mut s = Value::Lit(Literal::String("ab".into()));
+        let Value::Lit(Literal::String(t)) = &s else {
+            unreachable!()
+        };
+        assert_eq!((t.char_len(), t.char_at(1)), (2, Some('b')));
+        s.string_append_in_place(Value::Lit(Literal::String("式".into())));
+        let Value::Lit(Literal::String(t)) = &s else {
+            unreachable!()
+        };
+        assert_eq!((t.char_len(), t.char_at(2)), (3, Some('式')));
+    }
 
     fn int(n: i64) -> Value {
         Value::Lit(Literal::Int(n))

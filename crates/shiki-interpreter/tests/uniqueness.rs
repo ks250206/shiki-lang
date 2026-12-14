@@ -285,6 +285,35 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn string_scans_with_len_and_get_are_linear() {
+    // `len()` counted and `get(i)` walked the text on every call, so this
+    // scan was quadratic: about 20 s for 160k chars unoptimized. Both now
+    // use the counts cached in the string, which appends in place clear.
+    let start = Instant::now();
+    let out = run(r#"
+fn main() effects { Console } {
+  let mut s = ""
+  for i in 0..<400000 {
+    s = s + (if i % 1000 == 7 { "式" } else { "a" })
+  }
+  let mut wide = 0
+  for i in 0..<s.len() {
+    if s.get(i) == Some('式') { wide = wide + 1 }
+  }
+  let mut back = 0
+  let mut i = s.len() - 1
+  while i >= 0 {
+    if s.get(i) == Some('a') { back = back + 1 }
+    i = i - 1
+  }
+  println((s.len(), wide, back, s.get(400000)))
+}
+"#);
+    assert_eq!(out, "(400000, 400, 399600, None)\n");
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+#[test]
 fn copy_report_names_each_reason() {
     let src = r###"struct Bag { items: Array[Int] }
 

@@ -270,7 +270,7 @@ pub(super) fn parameters(input: &Value, typed: bool) -> Result<Vec<Sql>> {
                 Value::Lit(Literal::Int(i)) => Sql::Integer(*i),
                 Value::Lit(Literal::Bool(b)) => Sql::Integer(i64::from(*b)),
                 Value::Lit(Literal::Float(f)) if f.is_finite() => Sql::Real(*f),
-                Value::Lit(Literal::String(s)) => Sql::Text(s.clone()),
+                Value::Lit(Literal::String(s)) => Sql::Text(String::clone(s)),
                 Value::Array(..) => Sql::Blob(crate::standard::bytes(v)?),
                 _ => return Err("invalid SQL parameter, expected finite value".into()),
             })

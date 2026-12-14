@@ -351,7 +351,7 @@ pub(crate) fn permutation(xs: &Buffer, ys: &Buffer) -> bool {
     let text = |b: &Buffer| -> Option<Vec<String>> {
         (0..b.len())
             .map(|i| match b.item(i) {
-                Value::Lit(Literal::String(s)) => Some(s),
+                Value::Lit(Literal::String(s)) => Some(s.into_string()),
                 _ => None,
             })
             .collect()
@@ -596,12 +596,15 @@ fn parts(yes: Vec<Value>, no: Vec<Value>, span: Span) -> Result<Value, Diagnosti
     Value::variant(shiki_syntax::TUPLE, pair, span)
 }
 
+/// Methods of a `String`. `len` and `get` use the counts cached in the
+/// text, so a loop over `0..<s.len()` with `s.get(i)` is linear.
 pub(crate) fn string_method(
-    s: &str,
+    text: &shiki_syntax::Text,
     op: &str,
     args: &[Value],
     span: Span,
 ) -> Result<Value, Diagnostic> {
+    let s: &str = text;
     if let Some(w) = Width::conversion(op) {
         return optional(
             w.parse(s, 10)
@@ -610,19 +613,14 @@ pub(crate) fn string_method(
         );
     }
     Ok(match op {
-        "to_string" => Value::Lit(Literal::String(s.to_owned())),
-        "len" => Value::Lit(Literal::Int(crate::basics::char_count(s) as i64)),
+        "to_string" => Value::Lit(Literal::String(text.clone())),
+        "len" => Value::Lit(Literal::Int(text.char_len() as i64)),
         "byte_len" => Value::Lit(Literal::Int(s.len() as i64)),
         "is_empty" => Value::Lit(Literal::Bool(s.is_empty())),
         "get" => {
-            let ch = usize::try_from(args[0].integer()).ok().and_then(|i| {
-                let bytes = s.as_bytes();
-                if i < bytes.len() && bytes[..=i].is_ascii() {
-                    Some(bytes[i] as char)
-                } else {
-                    s.chars().nth(i)
-                }
-            });
+            let ch = usize::try_from(args[0].integer())
+                .ok()
+                .and_then(|i| text.char_at(i));
             optional(ch.map(|v| Value::Lit(Literal::Char(v))), span)?
         }
         "lines" => Value::array(
@@ -647,7 +645,7 @@ pub(crate) fn string_method(
                 }
                 _ => None,
             };
-            optional(result.map(|s| Value::Lit(Literal::String(s))), span)?
+            optional(result.map(|s| Value::Lit(Literal::String(s.into()))), span)?
         }
         "to_int" => optional(
             s.parse::<i64>().ok().map(|v| Value::Lit(Literal::Int(v))),
@@ -804,7 +802,11 @@ impl Console {
             }
             Self::Handle(handler) => {
                 let text = format!("{value}{end}");
-                machine.apply(handler, vec![Value::Lit(Literal::String(text))], span)
+                machine.apply(
+                    handler,
+                    vec![Value::Lit(Literal::String(text.into()))],
+                    span,
+                )
             }
         }
     }
@@ -813,7 +815,7 @@ impl Console {
         match self {
             Self::Capture(text) => Value::variant(
                 shiki_syntax::TUPLE,
-                vec![value, Value::Lit(Literal::String(text))],
+                vec![value, Value::Lit(Literal::String(text.into()))],
                 span,
             ),
             Self::Handle(_) => Ok(value),
@@ -969,7 +971,7 @@ pub(crate) trait Operations: Sized {
                 crate::autodiff::unsupported();
                 self.builtin(Value::Lit(Literal::Float(*x)), op, args, span)?
             }
-            (Value::Lit(_), "to_string") => Value::Lit(Literal::String(base.to_string())),
+            (Value::Lit(_), "to_string") => Value::Lit(Literal::String(base.to_string().into())),
             (Value::Lit(Literal::Int(_) | Literal::Fixed(_)), op)
                 if shiki_syntax::BIT_METHODS.contains(&op) =>
             {
@@ -1049,7 +1051,7 @@ pub(crate) trait Operations: Sized {
                 };
                 Value::variant(
                     shiki_syntax::TUPLE,
-                    vec![Value::Lit(Literal::String(label)), values],
+                    vec![Value::Lit(Literal::String(label.into())), values],
                     span,
                 )?
             }
@@ -1069,7 +1071,9 @@ pub(crate) trait Operations: Sized {
             (Value::Lit(Literal::Float(x)), "to_fixed") => {
                 let n = args[0].integer();
                 let text = (x.is_finite() && (0..=18).contains(&n)).then(|| {
-                    Value::Lit(Literal::String(format!("{x:.width$}", width = n as usize)))
+                    Value::Lit(Literal::String(
+                        format!("{x:.width$}", width = n as usize).into(),
+                    ))
                 });
                 optional(text, span)?
             }
@@ -1165,7 +1169,7 @@ pub(crate) trait Operations: Sized {
                         out.push_str(s);
                     }
                 }
-                Value::Lit(Literal::String(out))
+                Value::Lit(Literal::String(out.into()))
             }
             // The receiver is consumed: a uniquely owned array (one moved at
             // its last use, ADR 0105) grows in place; a shared one is copied

@@ -284,8 +284,285 @@ pub enum Literal {
     Narrow(Dtype, f64),
     Float(f64),
     Bool(bool),
-    String(String),
+    String(Text),
     Char(char),
+}
+
+/// The text of a `String` value. It caches its length in Unicode scalar
+/// values, so `len()` is O(1) after the first call and `get(i)` is O(1) for
+/// ASCII text, and the last char position it located, so a scan with
+/// `get(i)` over a non-ASCII string costs amortized O(1) per step. The
+/// caches never change the value: equality, ordering and hashing compare
+/// the text only. Any mutable access clears them.
+pub struct Text {
+    text: String,
+    /// Scalar count + 1, or 0 when not yet counted.
+    chars: std::sync::atomic::AtomicUsize,
+    /// The last located position as `char index << 32 | byte offset`;
+    /// both fit in 32 bits, else the text is too long to use it.
+    cursor: std::sync::atomic::AtomicU64,
+}
+
+impl Text {
+    pub const fn new() -> Self {
+        Self {
+            text: String::new(),
+            chars: std::sync::atomic::AtomicUsize::new(1),
+            cursor: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    pub fn into_string(self) -> String {
+        self.text
+    }
+
+    /// The number of Unicode scalar values, counted once.
+    pub fn char_len(&self) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        match self.chars.load(Relaxed) {
+            0 => {
+                let bytes = self.text.as_bytes();
+                let n = if bytes.is_ascii() {
+                    bytes.len()
+                } else {
+                    bytes.iter().filter(|&&b| (b & 0xC0) != 0x80).count()
+                };
+                self.chars.store(n + 1, Relaxed);
+                n
+            }
+            n => n - 1,
+        }
+    }
+
+    /// Whether every character is ASCII, so char and byte offsets agree.
+    pub fn is_ascii_text(&self) -> bool {
+        self.char_len() == self.text.len()
+    }
+
+    /// The char at scalar index `i`.
+    pub fn char_at(&self, i: usize) -> Option<char> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = self.char_len();
+        if i >= n {
+            return None;
+        }
+        let bytes = self.text.as_bytes();
+        if n == bytes.len() {
+            return Some(bytes[i] as char);
+        }
+        // Walk from the nearest of the start, the cached position and the
+        // end, then remember where the char was found.
+        let packed = self.cursor.load(Relaxed);
+        let (mut at, mut byte) = ((packed >> 32) as usize, (packed & 0xFFFF_FFFF) as usize);
+        if at >= n || !self.text.is_char_boundary(byte) {
+            (at, byte) = (0, 0);
+        }
+        if i < at && at - i > i {
+            (at, byte) = (0, 0);
+        }
+        if i > at && i - at > n - i {
+            (at, byte) = (n, bytes.len());
+        }
+        while at < i {
+            byte += utf8_width(bytes[byte]);
+            at += 1;
+        }
+        while at > i {
+            byte -= 1;
+            while (bytes[byte] & 0xC0) == 0x80 {
+                byte -= 1;
+            }
+            at -= 1;
+        }
+        if let (Ok(a), Ok(b)) = (u32::try_from(at), u32::try_from(byte)) {
+            self.cursor
+                .store((u64::from(a) << 32) | u64::from(b), Relaxed);
+        }
+        self.text[byte..].chars().next()
+    }
+}
+
+fn utf8_width(lead: u8) -> usize {
+    match lead {
+        0..0x80 => 1,
+        0xC0..0xE0 => 2,
+        0xE0..0xF0 => 3,
+        _ => 4,
+    }
+}
+
+impl Default for Text {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for Text {
+    fn clone(&self) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        Self {
+            text: self.text.clone(),
+            chars: std::sync::atomic::AtomicUsize::new(self.chars.load(Relaxed)),
+            cursor: std::sync::atomic::AtomicU64::new(self.cursor.load(Relaxed)),
+        }
+    }
+}
+
+impl From<String> for Text {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            chars: std::sync::atomic::AtomicUsize::new(0),
+            cursor: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+impl From<&str> for Text {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_owned())
+    }
+}
+
+impl From<&String> for Text {
+    fn from(text: &String) -> Self {
+        Self::from(text.clone())
+    }
+}
+
+impl From<char> for Text {
+    fn from(c: char) -> Self {
+        Self::from(c.to_string())
+    }
+}
+
+impl From<Text> for String {
+    fn from(text: Text) -> Self {
+        text.text
+    }
+}
+
+impl std::ops::Deref for Text {
+    type Target = String;
+    fn deref(&self) -> &String {
+        &self.text
+    }
+}
+
+impl std::ops::DerefMut for Text {
+    fn deref_mut(&mut self) -> &mut String {
+        *self.chars.get_mut() = 0;
+        *self.cursor.get_mut() = 0;
+        &mut self.text
+    }
+}
+
+impl AsRef<str> for Text {
+    fn as_ref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl std::borrow::Borrow<str> for Text {
+    fn borrow(&self) -> &str {
+        &self.text
+    }
+}
+
+impl PartialEq for Text {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for Text {}
+
+impl PartialEq<str> for Text {
+    fn eq(&self, other: &str) -> bool {
+        self.text == other
+    }
+}
+
+impl PartialEq<&str> for Text {
+    fn eq(&self, other: &&str) -> bool {
+        self.text == *other
+    }
+}
+
+impl PartialEq<String> for Text {
+    fn eq(&self, other: &String) -> bool {
+        &self.text == other
+    }
+}
+
+impl PartialEq<Text> for str {
+    fn eq(&self, other: &Text) -> bool {
+        self == other.text
+    }
+}
+
+impl PartialEq<Text> for &str {
+    fn eq(&self, other: &Text) -> bool {
+        *self == other.text
+    }
+}
+
+impl PartialEq<Text> for String {
+    fn eq(&self, other: &Text) -> bool {
+        *self == other.text
+    }
+}
+
+impl FromIterator<char> for Text {
+    fn from_iter<I: IntoIterator<Item = char>>(iter: I) -> Self {
+        Self::from(String::from_iter(iter))
+    }
+}
+
+impl<'a> FromIterator<&'a str> for Text {
+    fn from_iter<I: IntoIterator<Item = &'a str>>(iter: I) -> Self {
+        Self::from(String::from_iter(iter))
+    }
+}
+
+impl FromIterator<String> for Text {
+    fn from_iter<I: IntoIterator<Item = String>>(iter: I) -> Self {
+        Self::from(String::from_iter(iter))
+    }
+}
+
+impl PartialOrd for Text {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Text {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.text.cmp(&other.text)
+    }
+}
+
+impl std::hash::Hash for Text {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text.hash(state)
+    }
+}
+
+impl std::fmt::Debug for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.text, f)
+    }
+}
+
+impl std::fmt::Display for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.text, f)
+    }
 }
 
 /// Canonical SI dimensions. A temperature reading is an affine point, while

@@ -1,0 +1,9 @@
+(0, true, None, None)
+(5, true, None, None)
+(5, true, None, None)
+(3, true, None, None)
+[Some('b'), Some('é'), Some('🍎'), Some('a'), Some('式'), Some('b'), Some('a')]
+(2, Some('b'))
+(3, Some('式'))
+(4, Some('d'), Some('式'), Some('a'))
+(4, None, 5, Some('🍎'))

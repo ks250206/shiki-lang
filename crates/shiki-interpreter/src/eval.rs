@@ -514,7 +514,7 @@ impl Checked<'_> {
             result = self
                 .invoke_test(&functions[case.index], args, out, timeout, options)
                 .map(|value| match value {
-                    Value::Lit(Literal::String(text)) if case.snapshot => Some(text),
+                    Value::Lit(Literal::String(text)) if case.snapshot => Some(text.into_string()),
                     _ => None,
                 });
         }

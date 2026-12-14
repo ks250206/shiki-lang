@@ -415,6 +415,17 @@ function iterateValue(state, span) {
     }
   }}, [state], span);
 }
+// The Unicode scalars of the string last measured or indexed (null for
+// ASCII, whose code units are its scalars), so `s.get(i)` over
+// `0..<s.len()` is linear rather than quadratic.
+let scalarText, scalarItems = null;
+function scalars(s) {
+  if (s !== scalarText) {
+    scalarText = s;
+    scalarItems = /^[\0-\x7f]*$/u.test(s) ? null : Array.from(s);
+  }
+  return scalarItems;
+}
 function numberText(value) {
   if (Object.is(value, -0)) return "-0";
   if (value === Infinity) return "inf";
@@ -1069,11 +1080,14 @@ function method(ctx, v, op, args, bits, span) {
     case "unwrap_or": return success ? v.fields[0] : a;
     case "ok_or": return success ? variant("Ok", v.fields, span) : variant("Err", [a], span);
     case "map_err": return success ? v : variant("Err", [invoke(ctx, a, span, v.fields[0])], span);
-    case "len": return BigInt(typeof v === "string" ? Array.from(v).length : v.length ?? v.size);
+    case "len": {
+      if (typeof v !== "string") return BigInt(v.length ?? v.size);
+      return BigInt((scalars(v) ?? v).length);
+    }
     case "is_empty": return (v.length ?? v.size) === 0;
     case "get": {
       if (v instanceof Map) return v.has(keyOf(a)) ? some(v.get(keyOf(a))) : none();
-      const items = typeof v === "string" ? Array.from(v) : v;
+      const items = typeof v === "string" ? scalars(v) ?? v : v;
       return a < 0n || a >= BigInt(items.length) ? none() : some(items[a]);
     }
     case "contains_key": return v.has(keyOf(a));

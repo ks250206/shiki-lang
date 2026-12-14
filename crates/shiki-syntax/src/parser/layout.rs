@@ -317,7 +317,7 @@ impl Gen<'_> {
     }
 
     fn string(&mut self, s: String) -> Expr {
-        self.e(ExprKind::Lit(Literal::String(s)), &T::Str)
+        self.e(ExprKind::Lit(Literal::String(s.into())), &T::Str)
     }
 
     fn bin(&mut self, op: &str, a: Expr, b: Expr, ty: &T) -> Expr {
@@ -697,7 +697,8 @@ fn bitfield(
                 name.text,
                 ranges.join(", ")
             )
-        };
+        }
+        .into();
     }
     fns.push(ctor);
 
