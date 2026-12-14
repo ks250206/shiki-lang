@@ -343,7 +343,7 @@ fn file_error(e: Error, a: &[Value]) -> Error {
 
 /// The Task.sleep error for a duration above the policy's `timeout_ms`.
 pub(crate) fn sleep_limit(limit_ms: u64) -> String {
-    if limit_ms % 1000 == 0 {
+    if limit_ms.is_multiple_of(1000) {
         format!(
             "duration exceeds {} seconds; raise timeout_ms in the policy",
             limit_ms / 1000
