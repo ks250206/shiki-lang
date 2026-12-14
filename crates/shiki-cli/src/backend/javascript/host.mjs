@@ -54,6 +54,12 @@ async function withHost(options, run) {
           throw new TypeError("expected a limit in 1..=67108864");
         host.file_limit = value;
         break;
+      case "timeout_ms":
+        // Same range as the interpreter's policy (ADR 0136).
+        if (!Number.isInteger(value) || value < 1 || value > 600000)
+          throw new TypeError("expected a limit in 1..=600000");
+        host.timeout_ms = value;
+        break;
       case "network":
         for (const addr of fromJS(["array", "String"], value)) {
           const origin = httpOrigin(addr);

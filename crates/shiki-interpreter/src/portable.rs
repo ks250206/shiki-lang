@@ -186,7 +186,10 @@ pub fn clock(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
                     return outcome(Err("negative duration"), span);
                 }
                 if ms > 10_000 {
-                    return outcome(Err("duration exceeds 10 seconds"), span);
+                    return outcome(
+                        Err("duration exceeds 10 seconds; raise timeout_ms in the policy"),
+                        span,
+                    );
                 }
                 let until = Instant::now() + Duration::from_millis(ms as u64);
                 poll_fn(|_| {

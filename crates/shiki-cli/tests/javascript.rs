@@ -270,6 +270,9 @@ fn compare_execution_and_trap_spans() {
         "std-text-unicode",
         "transcendental-bits",
         "api-additions",
+        "numeric-review",
+        "text-review",
+        "sleep-limit",
         "int-arithmetic",
         "collection-loops",
         "int-euclid",
@@ -1168,6 +1171,73 @@ assert.throws(() => product({...a, data:[1.2]}), TypeError);
 }
 
 #[test]
+#[ignore = "requires Node.js 24"]
+fn the_policy_timeout_raises_the_javascript_sleep_limit() {
+    // ADR 0136: timeout_ms is a host option, so a policy with it must not
+    // reject the program, and it raises the Task.sleep limit.
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("t20.json"), r#"{"timeout_ms":20000}"#).unwrap();
+    fs::write(dir.join("t5.json"), r#"{"timeout_ms":5000}"#).unwrap();
+    fs::write(dir.join("bad.json"), r#"{"timeout_ms":600001}"#).unwrap();
+    fs::write(
+        dir.join("sleep.shiki"),
+        r#"
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.sleep(20001))
+  println(await Task.sleep(-1))
+}
+"#,
+    )
+    .unwrap();
+    for policy in [None, Some("t20.json"), Some("t5.json")] {
+        let run = |target| {
+            let mut args = vec!["run", "sleep.shiki", "--target", target];
+            if let Some(policy) = policy {
+                args.extend(["--policy", policy]);
+            }
+            success(cli(dir, &args))
+        };
+        let expected = run("interpreter");
+        assert_eq!(run("js"), expected, "{policy:?}");
+    }
+    let rejected = cli(
+        dir,
+        &[
+            "run",
+            "sleep.shiki",
+            "--target",
+            "js",
+            "--policy",
+            "bad.json",
+        ],
+    );
+    assert!(!rejected.status.success());
+    success(cli(
+        dir,
+        &["build", "sleep.shiki", "--target", "js", "-o", "sleep.mjs"],
+    ));
+    let standalone = |args: &[&str]| {
+        success(
+            Command::new("node")
+                .current_dir(dir)
+                .arg("sleep.mjs")
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    assert!(
+        standalone(&["--policy", "t20.json"])
+            .starts_with("Err(\"duration exceeds 20 seconds; raise timeout_ms in the policy\")")
+    );
+    assert!(
+        standalone(&[])
+            .starts_with("Err(\"duration exceeds 10 seconds; raise timeout_ms in the policy\")")
+    );
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 #[ignore = "requires Node.js 24"]
 fn filesystem_grants_are_local_to_the_call_and_cannot_follow_symlinks() {
@@ -1397,6 +1467,29 @@ fn unsupported_std_features_point_at_the_programs_call() {
     assert_eq!(
         diag["message"],
         "unsupported on the js target: Json.decode (used by std.serde.parse_json)"
+    );
+    // The same through a standard-library method.
+    fs::write(
+        dir.join("main.shiki"),
+        "import std.serde as serde\n\nfn main() effects { Console } {\n  println(serde.Value.Float(1.0).to_json())\n}\n",
+    )
+    .unwrap();
+    let out = cli(
+        dir,
+        &["build", "main.shiki", "--target", "js", "--format=json"],
+    );
+    let diag: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert!(
+        diag["span"]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with("main.shiki"),
+        "{diag}"
+    );
+    assert_eq!(diag["line"], 4, "{diag}");
+    assert_eq!(
+        diag["message"],
+        "unsupported on the js target: Json.encode (used by std.serde.Value.to_json)"
     );
 }
 
