@@ -966,3 +966,46 @@ fn hover_and_definition_survive_type_errors() {
         result[4]
     );
 }
+
+#[test]
+fn renaming_a_type_leaves_a_variant_and_a_field_of_the_same_spelling_alone() {
+    let src = "struct Circle { r: Int }\nenum Shape { Circle(Circle), Dot }\nstruct W { Circle: Int }\nfn main() { let c = Circle { r: 1 }\n let s = Shape.Circle(c)\n let w = W { Circle: 2 }\n assert w.Circle == 2 }";
+    let result = editor_session(
+        src,
+        false,
+        vec![(
+            "textDocument/rename",
+            json!({"position":loc(src,"Circle { r: Int"),"newName":"Disk"}),
+        )],
+    );
+    let edits = result[1]["changes"]
+        .as_object()
+        .unwrap_or_else(|| panic!("{}", result[1]))
+        .values()
+        .next()
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .clone();
+    let mut text = src.to_owned();
+    let mut starts: Vec<usize> = edits
+        .iter()
+        .map(|e| {
+            let line = e["range"]["start"]["line"].as_u64().unwrap() as usize;
+            let col = e["range"]["start"]["character"].as_u64().unwrap() as usize;
+            src.split('\n')
+                .take(line)
+                .map(|l| l.len() + 1)
+                .sum::<usize>()
+                + col
+        })
+        .collect();
+    starts.sort();
+    for at in starts.into_iter().rev() {
+        text.replace_range(at..at + "Circle".len(), "Disk");
+    }
+    assert_eq!(
+        text,
+        "struct Disk { r: Int }\nenum Shape { Circle(Disk), Dot }\nstruct W { Circle: Int }\nfn main() { let c = Disk { r: 1 }\n let s = Shape.Circle(c)\n let w = W { Circle: 2 }\n assert w.Circle == 2 }"
+    );
+}

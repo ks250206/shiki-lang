@@ -83,10 +83,41 @@ impl Server {
                         && text.get(n.span.start..n.span.end) == Some(word)
                 })?
                 .span;
-            let uses = tokens
+            // Fields, variants and members share the spelling but not the
+            // name: `w.Circle`, `Shape.Circle`, `W { Circle: 1 }` and the
+            // declarations of fields and variants are left alone.
+            let members: Vec<Span> = program
+                .structs
                 .iter()
-                .filter(|t| t.kind == Kind::Ident && t.text(text) == word && t.span != decl)
-                .map(|t| t.span)
+                .flat_map(|s| s.fields.iter().map(|(f, _)| f.span))
+                .chain(
+                    program
+                        .enums
+                        .iter()
+                        .flat_map(|e| e.variants.iter().map(|(v, _)| v.span)),
+                )
+                .collect();
+            let symbol = |i: Option<usize>| {
+                i.and_then(|i| tokens.get(i))
+                    .filter(|t| t.kind == Kind::Symbol)
+                    .map(|t| t.text(text))
+            };
+            let names_item = |i: usize| {
+                let t = tokens[i];
+                t.kind == Kind::Ident
+                    && t.text(text) == word
+                    && !members.contains(&t.span)
+                    && symbol(i.checked_sub(1)) != Some(".")
+                    && !(symbol(Some(i + 1)) == Some(":")
+                        && matches!(symbol(i.checked_sub(1)), Some("{" | "," | "(")))
+            };
+            let at = tokens.iter().position(|t| t.span == token.span)?;
+            if token.span != decl && !names_item(at) {
+                return None;
+            }
+            let uses = (0..tokens.len())
+                .filter(|&i| names_item(i) && tokens[i].span != decl)
+                .map(|i| tokens[i].span)
                 .collect::<Vec<_>>();
             Some((token.span, decl, uses))
         });
