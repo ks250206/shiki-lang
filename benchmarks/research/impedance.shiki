@@ -1,0 +1,16 @@
+// Fit a small-signal impedance spectrum from a CSV export.
+import std.eis
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let lines = Array.from_fn(512, fn(i: Int) {
+      let f = (i + 1).to_f64()
+      let t = f / 100.0
+      let r = 0.05 / (1.0 + t * t)
+      f.to_string() + "," + (0.01 + r).to_string() + "," + (-t * r).to_string()
+    })
+  let csv = "frequency_hz,real_ohm,imag_ohm\n" + lines.join("\n")
+  let mut total = 0.0
+  for _ in 0..<8 { total += eis.analyze(csv, true)?.fit.unwrap().peak_hz }
+  println(total)
+  Ok(())
+}

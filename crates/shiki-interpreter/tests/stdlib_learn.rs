@@ -583,3 +583,60 @@ fn main() {
 "#,
     );
 }
+
+#[test]
+fn average_precision_groups_ties_and_handles_rare_positives() {
+    verify(
+        r#"
+import std.learn
+fn main() {
+  let y = [0, 0, 1, 1]
+  let scores = [0.1, 0.4, 0.35, 0.8]
+  let ap = learn.average_precision(y, scores).unwrap()
+  assert (ap - 5.0 / 6.0).abs() < 1.0e-15
+  assert learn.roc_auc(y, scores) == Ok(0.75)
+  assert learn.average_precision([1,0,0,0], [-0.0,0.0,0.0,0.0]) == Ok(0.25)
+  assert learn.average_precision([0,0,0,1], [0.0,0.0,0.0,-0.0]) == Ok(0.25)
+  assert learn.average_precision([1,1], [0.1,0.2]) == Ok(1.0)
+  assert learn.roc_auc([1,1], [0.1,0.2]).is_err()
+  assert learn.average_precision([0], [0.1]).is_err()
+  assert learn.average_precision([1], []).is_err()
+  assert learn.average_precision([2], [0.5]).is_err()
+  assert learn.average_precision([1], [F64.INFINITY]).is_err()
+}
+"#,
+    );
+}
+
+#[test]
+fn regression_scales_overflowing_sums_and_preserves_minibatch_order() {
+    verify(
+        r#"
+import std.nn
+fn main() {
+  let x = nn.batch([2,1], [0.0,0.0]).unwrap()
+  let y = [1.0e154, -1.0e154]
+  let model = nn.from_weights([1], [nn.Linear(1)], [0.0,0.0], 100).unwrap()
+  let data = nn.regression_dataset(x, y).unwrap()
+  let expected = nn.mse([0.0,0.0], y).unwrap()
+  assert (expected / 1.0e308 - 1.0).abs() < 1.0e-14
+  let grad = nn.backward_mse(model, x, y).unwrap()
+  assert grad.loss == expected && grad.weights == [0.0,0.0]
+  let run = nn.train_regression(model, data, data, 2, 1, 42, 0.01).unwrap()
+  assert run.loss == [expected] && run.validation_mse == [expected]
+  assert nn.mse([1.5e154,0.0], [0.0,0.0]).unwrap().is_finite()
+  assert nn.mse([1.5e154], [0.0]).is_err()
+  assert nn.mse([F64.NAN], [0.0]).is_err()
+  let batch = nn.batch([2,2], [1.0,2.0,3.0,4.0]).unwrap()
+  let pairs = nn.regression_dataset(batch, [5.0,6.0,7.0,8.0]).unwrap()
+  let selected = nn.select_regression(pairs, [1,0,1]).unwrap()
+  assert selected.inputs.values == [3.0,4.0,1.0,2.0,3.0,4.0]
+  assert selected.targets == [7.0,8.0,5.0,6.0,7.0,8.0]
+  assert nn.select_regression(pairs, [-1]).is_err()
+  let labels = nn.dataset(batch, [0,1]).unwrap()
+  let cls = nn.select(labels, [1,0,1]).unwrap()
+  assert cls.inputs == selected.inputs && cls.labels == [1,0,1]
+}
+"#,
+    );
+}

@@ -1,0 +1,15 @@
+// Gather shuffled mini-batches of 64 features and two regression targets.
+import std.nn
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let x = nn.batch([512, 64], Array.from_fn(32768, fn(i: Int) { i.to_f64() }))?
+  let data = nn.regression_dataset(x, Array.from_fn(1024, fn(i: Int) { i.to_f64() }))?
+  let rows = Array.from_fn(128, fn(i: Int) { (i * 317) % 512 })
+  let mut total = 0.0
+  for _ in 0..<16 {
+    let b = nn.select_regression(data, rows)?
+    total += b.inputs.values[8191] + b.targets[255]
+  }
+  println(total)
+  Ok(())
+}

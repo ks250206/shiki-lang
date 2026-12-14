@@ -96,7 +96,7 @@ true
 ```
 
 - シャッフル、ミニバッチ、確率的勾配降下法、シードの範囲（1〜2147483646）、上限は `nn.train` と同じです。各エポックの訓練中の平均損失を `loss`、更新後の検証用データの平均二乗誤差を `validation_mse` に返します。`model.train_regression_with(train, valid, options)` は `TrainOptions` を受け取ります。
-- 損失は `nn.mse` と同じく全出力値の平均です。勾配は `nn.backward_mse(model, x, targets)?` で求めます。`nn.select_regression` または `data.select(indices)` で入力と正解を同じ順に取り出せます。`nn.predict(model, x)?` は [件数、出力数] の予測値を返します。
+- 損失は `nn.mse` と同じく全出力値の二乗誤差の平均です。二乗や合計が F64 の範囲を超える場合は、先に要素数で割ってから加算します。平均も非有限なら `Err` です。勾配は `nn.backward_mse(model, x, targets)?` で求めます。`nn.select_regression` または `data.select(indices)` で入力と正解を同じ順に取り出せます。`nn.predict(model, x)?` は [件数、出力数] の予測値を返します。
 - 画像のまま出力するモデルは `Err` です。`Flatten` と `Linear` で特徴量ベクトルにしてください。
 - `Linear`、`Conv2d`、プーリング、`Relu`、`BatchNorm2d` だけのモデルは、インタプリタ、ネイティブ、Wasm で同じ重みに学習します。`Tanh` と `Sigmoid` は各環境の数学ライブラリを使うため、分類の学習と同様に最下位の桁が異なることがあります。
 

@@ -125,3 +125,34 @@ fn main() -> Result[Unit, String] effects { Console } {
 標準誤差は、測定点数を N、パラメーター数を p として、最終点のヤコビ行列から求めた `(JᵀWJ)⁻¹` に「重み付き残差平方和 ÷ (2N − p)」を掛け、対角成分の平方根を取った局所近似です。測定誤差の独立性と重みの妥当性を仮定しています。初期値を変えて結果の安定性も確認してください。
 
 パラメーターは16個まで、測定点は4,096点までで `2N > p` が必要です。初期値が正の有限値でない場合、成分を独立に推定できない場合、または100回以内に収束しない場合は `Err` になります。単一の円弧に近いデータでは、`fit_rc` の推定値を最初の候補にできます。
+
+## 充放電の記録から容量とエネルギーを求める
+
+[Playground で試す](../../playground/?example=battery)
+
+インピーダンスと併せて充放電の経時データを調べるときは、`std.battery.integrate` に時刻（秒）、電流（A）、電圧（V）の配列を渡します。放電を正、充電を負とします。充電が正の計測器では電流の符号を反転してから渡してください。
+
+```shiki
+import std.battery
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let trace = [
+    battery.Sample { time_s: 0.0, current_a: -1.0, voltage_v: 4.0 },
+    battery.Sample { time_s: 3600.0, current_a: 1.0, voltage_v: 4.0 },
+    battery.Sample { time_s: 4500.0, current_a: 1.0, voltage_v: 3.5 },
+  ]
+  let totals = battery.integrate(trace)?
+  println([totals.charge_ah, totals.discharge_ah])
+  println([totals.charge_wh, totals.discharge_wh])
+  Ok(())
+}
+```
+
+```text title="実行結果"
+[0.25, 0.5]
+[1, 1.9375]
+```
+
+最初の 1 時間は電流が −1 A から +1 A に変わり、30 分後にゼロを通ります。前半の充電量と後半の放電量はそれぞれ 0.25 Ah です。次の 15 分でさらに 0.25 Ah 放電します。2 行目は充電と放電のエネルギー（Wh）です。
+
+測定間隔は不均一でも構いません。隣り合う測定点の間では電流と電圧がそれぞれ直線的に変化すると仮定し、電流と、その電圧との積を積分します。記録の空白も補間するので、測定を中断した区間は別々に集計してください。測定点が 2 点未満、時刻が重複または逆転、電圧が負、入力や結果が非有限の場合は `Err` になります。

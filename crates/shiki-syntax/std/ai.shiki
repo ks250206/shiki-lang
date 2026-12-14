@@ -318,19 +318,13 @@ fn draw(scores: Array[F64], temperature: F64, top_k: Int, u: F64) -> Result[Int,
   if scores.len() > 1024 || top_k < 1 || top_k > scores.len() || !temperature.is_finite() || temperature <= 0.0 || !finite(scores) {
     return Err("invalid top-k sampling input")
   }
-  let mut order = (0..<top_k).map(fn(i: Int) { -1 }).collect()
-  for i in 0..<scores.len() {
-    let mut j = top_k
-    while j > 0 && (order[j - 1] < 0 || scores[i] > scores[order[j - 1]]) {
-      if j < top_k { order[j] = order[j - 1] }
-      j -= 1
-    }
-    if j < top_k { order[j] = i }
-  }
+  if top_k == 1 { return Ok(argmax(scores)) }
+  // Stable ties retain the smaller token ID, including -0.0 versus +0.0.
+  let order = (0..<scores.len()).top_k_by_key(top_k, fn(i: Int) { scores[i] + 0.0 })
+  let peak = scores[order[0]]
   let mut weights: Array[F64] = []
   let mut total = 0.0
   for id in order {
-    let peak = scores[order[0]]
     let delta = scores[id] - peak
     let log_weight = if delta.is_finite() { delta / temperature } else { scores[id] / temperature - peak / temperature }
     let weight = log_weight.exp()

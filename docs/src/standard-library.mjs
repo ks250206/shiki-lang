@@ -53,7 +53,7 @@ const MODULE_CATEGORY = {
   parquet: 'data_ml', prompt: 'data_ml', safetensors: 'data_ml', ui: 'data_ml', vector: 'data_ml',
   // science
   audio: 'science', color: 'science', constants: 'science', crystal: 'science',
-  dsp: 'science', eis: 'science', geo: 'science', hdf5: 'science',
+  battery: 'science', dsp: 'science', eis: 'science', geo: 'science', hdf5: 'science',
   image: 'science', modbus: 'science', mqtt: 'science', netcdf: 'science', opcua: 'science',
   pde: 'science', plot: 'science', scpi: 'science', signal: 'science',
   spectroscopy: 'science', tiff: 'science', units: 'science', xps: 'science', zarr: 'science',
@@ -73,6 +73,7 @@ const descriptions = {
   crypto: ['crypto', 'HMAC、HKDF、AES-256-GCM、Ed25519、パスワードのハッシュと照合。CLI のインタプリタで使います。'],
   eventstore: ['eventstore', 'SQLite に版付きのイベントとスナップショットを保存し、射影を構築します。キーごとの文書も扱えます。'],
   data: ['data-science', 'CSV の列推定、欠損値を含む列と表の作成、選択、結合、グループ集計と JSON 変換。'],
+  battery: ['eis', '不等間隔の電流・電圧の測定値から充電量、放電量、入出力エネルギーを求めます。'],
   eis: ['eis', '単位付きのインピーダンス、Nyquist・Bode データと等価回路の推定。残差や標準誤差も取得できます。'],
   env: ['standard', '環境変数の読み取りと許可された変数の一覧。許可した名前が未設定なら Ok(None)、許可がなければ Err です。'],
   exact: ['standard', '多倍長整数、有理数、十進数、高精度浮動小数点数と区間演算。多倍長整数・有理数・十進数は演算子で計算し、数として表示します。丸め方は Rounding で選びます。'],

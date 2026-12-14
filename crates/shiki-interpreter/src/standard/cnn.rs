@@ -316,6 +316,46 @@ enum Target<'a> {
     Values(&'a [f64]),
 }
 
+// Accumulate nonnegative products in the original order. If the sum or
+// a product overflows, divide before multiplying for the remaining terms.
+// This also works across validation batches without retaining predictions.
+struct LossMean {
+    count: f64,
+    sum: f64,
+    scaled: bool,
+}
+
+impl LossMean {
+    fn new(count: usize) -> Self {
+        Self {
+            count: count as f64,
+            sum: 0.,
+            scaled: false,
+        }
+    }
+
+    fn add(&mut self, a: f64, b: f64) {
+        if !self.scaled {
+            let next = self.sum + a * b;
+            if next.is_finite() {
+                self.sum = next;
+                return;
+            }
+            self.sum /= self.count;
+            self.scaled = true;
+        }
+        self.sum += (a / self.count) * b;
+    }
+
+    fn mean(self) -> f64 {
+        if self.scaled {
+            self.sum
+        } else {
+            self.sum / self.count
+        }
+    }
+}
+
 // Mean squared error over every output element, as `nn.mse` defines it,
 // and its gradient with respect to the outputs.
 fn squared_error(y: &[f64], targets: &[f64]) -> Data<(f64, Vec<f64>)> {
@@ -324,17 +364,18 @@ fn squared_error(y: &[f64], targets: &[f64]) -> Data<(f64, Vec<f64>)> {
     }
     let inv_n = 1.0 / y.len() as f64;
     let mut gradient = Vec::with_capacity(y.len());
-    let mut loss = 0.;
+    let mut loss = LossMean::new(y.len());
     for (&v, &t) in y.iter().zip(targets) {
         let d = v - t;
-        loss += d * d;
+        loss.add(d, d);
         gradient.push(2. * d * inv_n);
     }
+    let loss = loss.mean();
     if !loss.is_finite() {
         return Err("non-finite squared error".into());
     }
     finite(&gradient)?;
-    Ok((loss * inv_n, gradient))
+    Ok((loss, gradient))
 }
 
 fn softmax(x: &[f64], classes: usize) -> Vec<f64> {
@@ -848,7 +889,7 @@ impl Plan {
         let mut targets = Vec::with_capacity(batch.min(n) * c);
         for _ in 0..epochs {
             rng.shuffle(&mut order);
-            let mut total = 0.;
+            let mut total = LossMean::new(n);
             for rows in order.chunks(batch) {
                 data.clear();
                 targets.clear();
@@ -857,14 +898,14 @@ impl Plan {
                     targets.extend_from_slice(&train.targets[i * c..(i + 1) * c]);
                 }
                 let (loss, grad, _) = self.backward_mse(&data, &mut w, &targets)?;
-                total += loss * rows.len() as f64;
+                total.add(rows.len() as f64, loss);
                 for (weight, g) in w.iter_mut().zip(grad) {
                     *weight -= rate * g;
                 }
                 finite(&w)?;
             }
             let rows = batch.min(test.count);
-            let mut squared = 0.;
+            let mut squared = LossMean::new(test.targets.len());
             for (values, expected) in test
                 .values
                 .chunks(rows * d)
@@ -873,11 +914,11 @@ impl Plan {
                 let tape = self.run(values, &mut w, false)?;
                 for (&v, &t) in tape.last().unwrap().iter().zip(expected) {
                     let e = v - t;
-                    squared += e * e;
+                    squared.add(e, e);
                 }
             }
-            losses.push(total / n as f64);
-            scores.push(squared * (1.0 / test.targets.len() as f64));
+            losses.push(total.mean());
+            scores.push(squared.mean());
         }
         finite(&losses)?;
         finite(&scores)?;
