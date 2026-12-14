@@ -396,3 +396,22 @@ fn check_and_test_cover_modules_the_entry_does_not_import() {
     .unwrap();
     invoke(root, &["run", "app"], true);
 }
+
+#[test]
+fn a_missing_import_names_the_file_it_looked_for() {
+    let temp = Temp::new("missing-import");
+    let root = &temp.0;
+    invoke(root, &["new", "app"], true);
+    let app = root.join("app");
+    fs::write(app.join("src/main.shiki"), "import pkg.geo\nfn main() {}\n").unwrap();
+    let stderr = invoke(&app, &["check"], false).stderr;
+    let stderr = String::from_utf8_lossy(&stderr);
+    let looked = app.join("src/pkg/geo.shiki");
+    assert!(
+        stderr.contains(&format!(
+            "error[SHK-I002]: cannot import 'pkg.geo': no module file; looked for {}, and 'pkg' is not a dependency in shiki.toml",
+            looked.display()
+        )),
+        "{stderr}"
+    );
+}

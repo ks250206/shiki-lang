@@ -227,6 +227,33 @@ impl Project {
         shiki_syntax::with_standard_module(module, result)
     }
 
+    /// A missing module, said with the file that was looked for and, in a
+    /// package, the dependency an `a.b` import may have meant.
+    fn not_found(&self, package: usize, module: &str, path: &Path, e: io::Error) -> io::Error {
+        if e.kind() != io::ErrorKind::NotFound {
+            return e;
+        }
+        let looked = if self.packages[package].snapshot.is_some() {
+            format!("{} in the locked package sources", module.replace('.', "/"))
+        } else {
+            path.display().to_string()
+        };
+        let mut message = format!("no module file; looked for {looked}");
+        if module.starts_with("std.") {
+            message.push_str(", and the standard library has no such module");
+        } else if let Some((prefix, _)) = module.split_once('.')
+            && self.packages[package]
+                .src
+                .parent()
+                .is_some_and(|root| root.join("shiki.toml").is_file())
+        {
+            message.push_str(&format!(
+                ", and '{prefix}' is not a dependency in shiki.toml (add it with shiki add {prefix} --path DIR)"
+            ));
+        }
+        io::Error::new(io::ErrorKind::NotFound, message)
+    }
+
     fn resolve(&self, from: usize, import: &str) -> (usize, String) {
         let (prefix, module) = import.split_once('.').unwrap_or((import, "lib"));
         match self.packages[from].deps.get(prefix) {
@@ -1593,7 +1620,9 @@ fn load_source(
         |from, name| project.resolve(from, name),
         |package, module, id| {
             let path = project.module_file(package, module);
-            let content = project.read_module(package, module, || fs::read_to_string(&path))?;
+            let content = project
+                .read_module(package, module, || fs::read_to_string(&path))
+                .map_err(|e| project.not_found(package, module, &path, e))?;
             debug_assert_eq!(id, sources.len());
             sources.push((path.display().to_string(), content.clone()));
             Ok(content)
