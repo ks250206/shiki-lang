@@ -222,6 +222,7 @@ fn compare_execution_and_trap_spans() {
         "associated-functions",
         "record-variants",
         "nested-functions",
+        "supertraits",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

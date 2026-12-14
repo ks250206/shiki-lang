@@ -316,6 +316,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         nested_functions: vec![],
         lifted_names: Default::default(),
         lifted: vec![],
+        hoisted: Default::default(),
         record_variants,
         associated_functions,
         layout_records,
@@ -778,7 +779,8 @@ fn declarations(
                 p.expect("struct")?;
                 let mut name = p.name()?;
                 name.public = public;
-                let generics = p.type_parameters()?;
+                let mut struct_bounds = vec![];
+                let generics = p.generic_parameters(&mut struct_bounds)?;
                 p.open_block()?;
                 if layout.is_some() && (affine || !generics.is_empty()) {
                     return p.error("a @bitfield or @packet record has no type parameters and is not affine");
@@ -975,6 +977,7 @@ fn declarations(
                     affine,
                     name,
                     generics,
+                    bounds: struct_bounds,
                     fields,
                     csv_names,
                     json: json_fields,
@@ -1054,6 +1057,7 @@ fn declarations(
                         affine,
                         name: payload,
                         generics: generics.clone(),
+                        bounds: vec![],
                         fields,
                         csv_names: Default::default(),
                         json: Default::default(),
@@ -1111,6 +1115,15 @@ fn declarations(
                 let mut name = p.name()?;
                 name.public = public;
                 let interface = name.clone();
+                let mut supertraits = vec![];
+                if p.eat(":") {
+                    loop {
+                        supertraits.push(p.path()?);
+                        if !p.eat("+") {
+                            break;
+                        }
+                    }
+                }
                 p.open_block()?;
                 let mut methods = vec![];
                 let mut associated = vec![];
@@ -1179,6 +1192,7 @@ fn declarations(
                 })?;
                 traits.push(Trait {
                     name,
+                    supertraits,
                     methods,
                     associated,
                     defaults,
@@ -1258,21 +1272,25 @@ fn declarations(
                     p.expect("fn")?;
                     let mut method = p.function(false, public)?;
                     method.no_alloc = no_alloc;
-                    if !method.generics.is_empty() {
+                    if !method.generics.is_empty() && interface.is_some() {
                         return Err(Diagnostic::new(
                             "SHK-T007",
                             method.name.span,
                             "declare type parameters on the impl",
                         ));
                     }
-                    method.generics.clone_from(&generics);
-                    method.bounds.clone_from(&bounds);
+                    // Method type parameters follow the impl's (ADR 0119).
+                    let own = std::mem::take(&mut method.generics);
+                    method.generics = generics.iter().cloned().chain(own).collect();
+                    let own = std::mem::take(&mut method.bounds);
+                    method.bounds = bounds.iter().cloned().chain(own).collect();
                     if interface.is_none()
                         && method.params.first().is_none_or(|(n, _)| n.text != "self")
                     {
                         // An associated function (ADR 0119) becomes the
                         // module function `P@new`, called as `P.new(...)`.
                         method.name.text = format!("{}@{}", target.text, method.name.text);
+                        p.hoisted.insert(method.name.text.clone());
                         functions.push(method);
                     } else {
                         methods.push(method);
@@ -1321,6 +1339,8 @@ fn declarations(
         &mut synthetic,
     )?;
     derive::auto_defaults(&structs, &traits, &functions, &mut impls);
+    expand_struct_bounds(&structs, &mut functions, &mut impls, &p.hoisted);
+    expand_supertraits(&mut traits, &mut functions, &mut impls);
     derive::witnesses(&traits, &mut functions, &mut impls);
     let consts = resolve_constants(p, consts, &mut functions, &mut impls, &mut traits, &enums)?;
     Ok(Program {
@@ -1469,6 +1489,8 @@ struct Parser<'a> {
     lifted_names: std::collections::HashSet<String>,
     /// Functions declared inside blocks, lifted to the module.
     lifted: Vec<Function>,
+    /// Associated functions of inherent impls, as module functions.
+    hoisted: std::collections::HashSet<String>,
     const_names: std::collections::HashSet<String>,
     // Spans of names that refer to a constant, replaced after parsing.
     const_uses: std::collections::HashSet<Span>,
@@ -4695,6 +4717,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
     let record = Struct {
         affine: false,
         generics: vec![],
+        bounds: vec![],
         name: name.clone(),
         fields: vec![(field.clone(), ty(&base))],
         csv_names: Default::default(),

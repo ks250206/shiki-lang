@@ -24,10 +24,10 @@ path       = id { "." id }
 import     = "import" path [ "as" id ]
 ref        = id [ "." id ]
 decl       = [ "@" "test" ] [ "pub" ] function
-           | { derive } [ "pub" ] [ "affine" ] "struct" id [ typeParams ] "{" members(field) [ "invariant" expr { sep } ] "}"
+           | { derive } [ "pub" ] [ "affine" ] "struct" id [ "[" nonempty(generic) "]" ] "{" members(field) [ "invariant" expr { sep } ] "}"
            | { derive } [ "pub" ] [ "affine" ] "enum" id [ typeParams ] "{" members(variant) "}"
            | [ "pub" ] "type" id [ typeParams ] "=" type
-           | [ "pub" ] "trait" id "{" members(proto | function | "type" id) "}"
+           | [ "pub" ] "trait" id [ ":" ref { "+" ref } ] "{" members(proto | function | "type" id) "}"
            | "impl" [ "[" nonempty(generic) "]" ] ref [ typeArgs ] [ "for" ref ] [ "[" nonempty(id) "]" ] "{" { [ "pub" ] function [sep] | "type" id "=" type [sep] } "}"
            | [ "pub" ] "newtype" id "=" scalar [ "where" expr ]
            | [ "pub" ] "const" id ":" type "=" expr
@@ -121,7 +121,7 @@ break は最も内側のループを直ちに抜け、continue は次の反復�
 
 関数の型引数を明示するときはすべてを宣言順に指定する。`f[T](x)` の `f` が局所束縛なら、`f[T]` は添字アクセスである。制約を `+` で並べるとすべてを要求する。同じ制約の重複と、同名のメソッドが複数の制約から見える呼び出しは拒否する。
 
-`impl[T] R[T]` と `impl[T] Trait for R[T]` は、実装の型パラメータを対象型の引数に過不足なく宣言順に用いる。メソッドの `Self` は型引数を含む受け手の型を表す。`impl` の型パラメータに付けた制約は、直接呼び出しとトレイトを介した呼び出しの両方で検査する。構造体の不変条件を検査する `R.try_from[T]` も構造体と同じ型パラメータを持つ。詳細は [ADR 0031](0031-generics.md) に従う。固有の `impl` に書いた最初の引数が `self` でない関数は関連関数で、`R.f(...)`、`impl` の中の `Self.f(...)`、取り込んだモジュールの `m.R.f(...)` で呼ぶ。メソッドとしては呼べない（[ADR 0119](0119-associated-functions-and-traits.md)）。
+`impl[T] R[T]` と `impl[T] Trait for R[T]` は、実装の型パラメータを対象型の引数に過不足なく宣言順に用いる。メソッドの `Self` は型引数を含む受け手の型を表す。`impl` の型パラメータに付けた制約は、直接呼び出しとトレイトを介した呼び出しの両方で検査する。構造体の不変条件を検査する `R.try_from[T]` も構造体と同じ型パラメータを持つ。詳細は [ADR 0031](0031-generics.md) に従う。固有の `impl` に書いた最初の引数が `self` でない関数は関連関数で、`R.f(...)`、`impl` の中の `Self.f(...)`、取り込んだモジュールの `m.R.f(...)` で呼ぶ。メソッドとしては呼べない。固有の `impl` のメソッドと関連関数は `impl` の型引数に続けて自身の型引数を宣言できる。`trait B: A` を実装する型は `A` も実装し、制約 `T: B` は `T: A` も与える。`struct S[T: Ord]` の制約は構築のたびに検査し、`S` の `impl` はそれを仮定する（[ADR 0119](0119-associated-functions-and-traits.md)）。
 
 `impl` のトレイト名に続く `typeArgs` は型引数を持つトレイト（`impl From[Int] for Meters`、`impl Mul[F64] for Vec2`）を実装する。トレイトのメソッドに本体を書くと既定実装になり、実装が同名のメソッドを書かなければそれを使う。`@derive(...)` は構造体と列挙型に標準トレイト `Eq`・`Hash`・`Ord`・`Default`・`Display` の実装を生成する。標準トレイトの一覧と解決規則は [ADR 0104](0104-standard-traits-and-derive.md) に従う。構造体フィールドの既定値（`field: Type = expr`）、省略構築構文 `S { f: v, .. }` / `S { .. }`、全フィールドに既定値を持つ構造体の自動 `Default`、および `invariant` 構造体の既定値検証は [ADR 0111](0111-struct-default-field-values.md) に従う。構造体・列挙型・フィールド・バリアントに付ける形式非依存の `@serde(...)` 属性（JSON・TOML・YAML・CSV 統一、`Quantity` 変換、既存 `@json` / `@csv` との優先順位）は [ADR 0112](0112-unified-serde-attributes.md) に従う。
 

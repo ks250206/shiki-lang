@@ -3486,6 +3486,22 @@ impl Checker<'_> {
     }
 
     /// Literals, updates and field writes construct a value of `record`.
+    /// A literal of `struct S[T: Ord]` requires `T: Ord` (ADR 0119).
+    fn record_obligations(&mut self, record: &str, owner: &Ty, span: Span) {
+        let Some(bounds) = self.globals.record_bounds.get(record) else {
+            return;
+        };
+        let Ty::Named(_, args) = owner else {
+            return;
+        };
+        for (i, bound) in bounds {
+            if let Some(arg) = args.get(*i) {
+                self.inf
+                    .obligations
+                    .push((arg.clone(), bound.clone(), span));
+            }
+        }
+    }
     fn record_literal(&self, record: &str, site: Span) -> Fallible<()> {
         if self.globals.affine.contains(record) && !self.globals.owns(record, site) {
             return Err(Diagnostic::new(
@@ -4659,6 +4675,7 @@ impl Checker<'_> {
                     diverges |= self.expect(value, &expected)? == Ty::Never;
                     elaborated_fields.push((field.clone(), self.elaborated(value)));
                 }
+                self.record_obligations(&n.text, &owner, n.span);
                 let order = self
                     .globals
                     .record_order
@@ -4774,6 +4791,7 @@ impl Checker<'_> {
                         format!("missing field '{missing}'"),
                     ));
                 }
+                self.record_obligations(&n.text, &owner, n.span);
                 if diverges {
                     Ty::Never
                 } else {

@@ -425,3 +425,68 @@ fn extended_patterns_are_typed_and_covered() {
         );
     }
 }
+
+#[test]
+fn supertraits_struct_bounds_and_new_declarations_are_checked() {
+    let traits = "trait A { fn a(self: Self) -> Int }\ntrait B: A { fn b(self: Self) -> Int { self.a() + 1 } }\nstruct S { n: Int }\n";
+    for (source, code, fragment) in [
+        (
+            format!("{traits}impl B for S {{}}"),
+            "SHK-T007",
+            "requires an implementation of its supertrait A",
+        ),
+        (
+            format!(
+                "{traits}impl A for S {{ fn a(self: Self) -> Int {{ 1 }} }}\nimpl B for S {{}}\nfn f[T: A](x: T) -> Int {{ x.b() }}"
+            ),
+            "SHK-T001",
+            "'b'",
+        ),
+        (
+            "trait B: Missing { fn b(self: Self) -> Int }".to_owned(),
+            "SHK-N001",
+            "Missing",
+        ),
+        (
+            "struct Sorted[T: Ord] { items: Array[T] }\nfn f() -> Sorted[F64] { Sorted { items: [1.5] } }"
+                .to_owned(),
+            "SHK-T007",
+            "F64 does not implement Ord",
+        ),
+        (
+            "struct Sorted[T: Ord] { items: Array[T] }\nfn f[T](xs: Array[T]) -> Sorted[T] { Sorted { items: xs } }"
+                .to_owned(),
+            "SHK-T007",
+            "Ord",
+        ),
+        (
+            "enum E { A { x: Int }, B }\nfn f(e: E) -> Int { match e { E.A { x } => x } }".to_owned(),
+            "SHK-M001",
+            "non-exhaustive",
+        ),
+        (
+            "enum E { A { x: Int, y: Int } }\nfn f(e: E) -> Int { match e { E.A { x } => x } }".to_owned(),
+            "SHK-T002",
+            "field 'y' of E.A",
+        ),
+        (
+            "fn f() -> Int { let k = 1\nfn g() -> Int { k }\ng() }".to_owned(),
+            "SHK-N001",
+            "'k'",
+        ),
+        (
+            "struct C { n: Int }\nimpl C { fn new() -> C { C { n: 0 } } }\nfn f(c: C) -> Int { c.new().n }".to_owned(),
+            "SHK-N001",
+            "'new'",
+        ),
+    ] {
+        let source = format!("{source}\nfn main() {{}}");
+        let (actual, message) = message(&source);
+        assert_eq!(actual, code, "{source}: {message}");
+        assert!(message.contains(fragment), "{source}: {message}");
+    }
+    let ok = format!(
+        "{traits}impl A for S {{ fn a(self: Self) -> Int {{ 1 }} }}\nimpl B for S {{}}\nfn f[T: B](x: T) -> Int {{ x.a() + x.b() }}\nfn main() {{}}"
+    );
+    assert!(shiki_interpreter::check(&shiki_syntax::parse(&ok).unwrap()).is_ok());
+}

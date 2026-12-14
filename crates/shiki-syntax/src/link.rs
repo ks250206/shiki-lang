@@ -181,6 +181,8 @@ pub fn load_package(
         entry.impls.extend(dep.impls);
         entry.synthetic.extend(dep.synthetic);
     }
+    // A bound on an imported trait gains its supertraits (ADR 0119).
+    expand_supertraits(&mut entry.traits, &mut entry.functions, &mut entry.impls);
     Ok(entry)
 }
 
@@ -631,6 +633,9 @@ impl Scope<'_> {
         }
         for s in &mut p.structs {
             self.declare(&mut s.name);
+            for (_, bound) in &mut s.bounds {
+                self.resolve_trait(bound)?;
+            }
             for (_, t) in &mut s.fields {
                 self.ty(t)?;
             }
@@ -726,6 +731,9 @@ impl Scope<'_> {
         }
         for t in &mut p.traits {
             self.declare(&mut t.name);
+            for parent in &mut t.supertraits {
+                self.resolve_trait(parent)?;
+            }
             for m in &mut t.methods {
                 self.row(&mut m.effects, m.name.span)?;
                 for (_, ty) in &mut m.params {

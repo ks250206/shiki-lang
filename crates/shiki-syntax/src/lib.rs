@@ -205,6 +205,9 @@ pub struct TypeAlias {
 #[derive(Debug)]
 pub struct Trait {
     pub name: Name,
+    /// `trait B: A + C` (ADR 0119): every implementation of `B` needs one
+    /// of `A` and `C`, and a bound `T: B` also provides them.
+    pub supertraits: Vec<Name>,
     pub associated: Vec<Name>,
     /// Every method signature, including those with a default body.
     pub methods: Vec<Prototype>,
@@ -345,6 +348,9 @@ pub struct Struct {
     pub cli: CommandAttrs,
     pub affine: bool,
     pub generics: Vec<TypeParam>,
+    /// `struct S[T: Ord]` (ADR 0119): every literal requires the bounds,
+    /// and every `impl` of `S` assumes them.
+    pub bounds: Vec<(Name, Name)>,
     pub name: Name,
     pub fields: Vec<(Name, Type)>,
     /// Explicit CSV labels keyed by the local field name.
@@ -1034,6 +1040,93 @@ impl Pattern {
             PatKind::At(_, inner) => vec![inner],
             PatKind::Range(lo, hi, _) => vec![lo, hi],
             PatKind::Wild | PatKind::Bind(_) | PatKind::Lit(_) => vec![],
+        }
+    }
+}
+
+/// Gives every `impl` of a struct with bounded parameters those bounds,
+/// renamed to the impl's parameters (ADR 0119). `hoisted` names the
+/// associated functions of each struct, which carry the impl's parameters.
+pub fn expand_struct_bounds(
+    structs: &[Struct],
+    functions: &mut [Function],
+    impls: &mut [Impl],
+    hoisted: &std::collections::HashSet<String>,
+) {
+    let rename = |s: &Struct, generics: &[TypeParam], bounds: &mut Vec<(Name, Name)>| {
+        for (param, bound) in &s.bounds {
+            let Some(i) = s.generics.iter().position(|g| g.name.text == param.text) else {
+                continue;
+            };
+            let Some(own) = generics.get(i) else {
+                continue;
+            };
+            if !bounds
+                .iter()
+                .any(|(p, b)| p.text == own.name.text && b.text == bound.text)
+            {
+                bounds.push((own.name.clone(), bound.clone()));
+            }
+        }
+    };
+    for s in structs.iter().filter(|s| !s.bounds.is_empty()) {
+        for i in impls.iter_mut().filter(|i| i.target.text == s.name.text) {
+            let generics = i.generics.clone();
+            rename(s, &generics, &mut i.bounds);
+            for m in &mut i.methods {
+                rename(s, &generics, &mut m.bounds);
+            }
+        }
+        let prefix = format!("{}@", s.name.text);
+        for f in functions
+            .iter_mut()
+            .filter(|f| f.name.text.starts_with(&prefix) && hoisted.contains(&f.name.text))
+        {
+            let generics = f.generics.clone();
+            rename(s, &generics, &mut f.bounds);
+        }
+    }
+}
+
+/// Adds the supertraits of every bound (ADR 0119): `T: B` with
+/// `trait B: A` also bounds `T: A`, so `A`'s methods and obligations are
+/// available wherever `B` is. Repeated calls add nothing.
+pub fn expand_supertraits(traits: &mut [Trait], functions: &mut [Function], impls: &mut [Impl]) {
+    let direct: std::collections::HashMap<String, Vec<Name>> = traits
+        .iter()
+        .filter(|t| !t.supertraits.is_empty())
+        .map(|t| (t.name.text.clone(), t.supertraits.clone()))
+        .collect();
+    if direct.is_empty() {
+        return;
+    }
+    let expand = |bounds: &mut Vec<(Name, Name)>| {
+        let mut i = 0;
+        while i < bounds.len() {
+            let (param, bound) = bounds[i].clone();
+            for parent in direct.get(&bound.text).into_iter().flatten() {
+                if !bounds
+                    .iter()
+                    .any(|(p, b)| p.text == param.text && b.text == parent.text)
+                {
+                    bounds.push((param.clone(), parent.clone()));
+                }
+            }
+            i += 1;
+        }
+    };
+    for f in functions.iter_mut() {
+        expand(&mut f.bounds);
+    }
+    for i in impls.iter_mut() {
+        expand(&mut i.bounds);
+        for m in &mut i.methods {
+            expand(&mut m.bounds);
+        }
+    }
+    for t in traits.iter_mut() {
+        for d in &mut t.defaults {
+            expand(&mut d.bounds);
         }
     }
 }
