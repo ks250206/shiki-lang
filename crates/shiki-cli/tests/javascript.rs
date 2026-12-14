@@ -288,6 +288,7 @@ fn compare_execution_and_trap_spans() {
         "review-regressions",
         "user-effects",
         "direct-structs-quantities",
+        "js-std-additions",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

@@ -2056,6 +2056,8 @@ impl Lower<'_> {
             | "bottom_k"
             | "top_k_by_key"
             | "bottom_k_by_key"
+            // Reachability over an adjacency list (#221).
+            | "reachable"
             // collect() into Result/Option (#215).
             | "@sequence" => Ok(format!(
                 "method($ctx, {v}, {}, [{args}], {bits}, {})",
@@ -2230,7 +2232,12 @@ impl Lower<'_> {
                         | "Bytes.hex"
                         | "Bytes.from_hex"
                         | "Bytes.base64"
-                        | "Bytes.from_base64" => {
+                        | "Bytes.from_base64"
+                        | "Bytes.base64url"
+                        | "Bytes.from_base64url"
+                        | "Bytes.to_latin1"
+                        | "Bytes.to_windows1252"
+                        | "Bytes.to_shift_jis" => {
                             self.bytes = true;
                             format!("byteMethod({}, {a}, {pos})", quote(name))
                         }

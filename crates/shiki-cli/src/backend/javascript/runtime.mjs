@@ -141,6 +141,38 @@ function aggregate(value, parts, span) {
   return value;
 }
 function array(values, span) { return aggregate(values, values, span); }
+// `values.reachable(links, roots)`: the values reachable from the roots, in
+// their original order, with the checks and messages of graph.rs.
+function reachable(values, links, roots, span) {
+  const err = message => variant("Err", [message], span);
+  if (values.length !== links.length) return err("expected one adjacency list per value");
+  if (values.length > 65536) return err("graph node limit exceeded");
+  const index = id => id >= 0n && id < BigInt(values.length) ? Number(id) : undefined;
+  const edges = [];
+  let remaining = 262144;
+  for (const row of links) {
+    remaining -= row.length;
+    if (remaining < 0) return err("graph edge limit exceeded");
+    const targets = [];
+    for (const id of row) {
+      const i = index(id);
+      if (i === undefined) return err("graph index out of range");
+      targets.push(i);
+    }
+    edges.push(targets);
+  }
+  if (roots.length > 65536) return err("graph root limit exceeded");
+  const live = new Array(values.length).fill(false), work = [];
+  for (const id of roots) {
+    const i = index(id);
+    if (i === undefined) return err("graph index out of range");
+    if (!live[i]) { live[i] = true; work.push(i); }
+  }
+  while (work.length) {
+    for (const i of edges[work.pop()]) if (!live[i]) { live[i] = true; work.push(i); }
+  }
+  return variant("Ok", [array(values.filter((_, i) => live[i]), span)], span);
+}
 // Raise the depth of `value` after storing `part` in it (see aggregate).
 function deepen(value, part, span) {
   const d = part?.[depth] ?? 0;
@@ -1766,6 +1798,7 @@ function method(ctx, v, op, args, bits, span) {
     }
     case "top_k": case "bottom_k": case "top_k_by_key": case "bottom_k_by_key":
       return bestOf(ctx, v, op, a, b, span);
+    case "reachable": return reachable(v, a, b, span);
     case "dedup": return array(v.filter((x, i) => !i || !equal(v[i - 1], x)), span);
     case "unique": {
       const seen = new Set(), result = [];

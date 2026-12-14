@@ -21,7 +21,7 @@ function byteMethod(op, value, span) {
   try {
     if (typeof value === "string") {
       const limit = op === "Bytes.from_hex" ? byteLimit * 2 :
-        op === "Bytes.from_base64" ? Math.ceil(byteLimit / 3) * 4 : byteLimit;
+        op === "Bytes.from_base64" || op === "Bytes.from_base64url" ? Math.ceil(byteLimit / 3) * 4 : byteLimit;
       if (value.length > limit || new TextEncoder().encode(value).length > limit)
         return err("byte limit exceeded");
       if (op === "Bytes.utf8") return ok(byteArray(new TextEncoder().encode(value), span));
@@ -30,9 +30,28 @@ function byteMethod(op, value, span) {
         return ok(array(Array.from({length: value.length / 2}, (_, i) =>
           BigInt("0x" + value.slice(2 * i, 2 * i + 2))), span));
       }
+      if (op === "Bytes.to_latin1") {
+        const out = [];
+        for (const ch of value) {
+          const code = ch.codePointAt(0);
+          if (code > 0xff) return err("character outside Latin-1");
+          out.push(code);
+        }
+        return ok(byteArray(out, span));
+      }
+      if (op === "Bytes.to_windows1252" || op === "Bytes.to_shift_jis") {
+        const out = encodeLegacy(op === "Bytes.to_windows1252", value);
+        return out ? ok(byteArray(out, span)) :
+          err(op === "Bytes.to_windows1252" ? "character outside Windows-1252" : "character outside Shift_JIS");
+      }
+      // The URL-safe alphabet without padding, rejecting nonzero trailing
+      // bits like the standard one (base64 crate, URL_SAFE_NO_PAD).
+      const url = op === "Bytes.from_base64url";
+      if (url && (/[^A-Za-z0-9_-]/u.test(value) || value.length % 4 === 1)) return err("invalid base64url");
+      const padded = url ? value.replace(/-/gu, "+").replace(/_/gu, "/") + "=".repeat((4 - value.length % 4) % 4) : value;
       let raw;
-      try { raw = atob(value); } catch { return err("invalid base64"); }
-      if (btoa(raw) !== value) return err("invalid base64");
+      try { raw = atob(padded); } catch { return err(url ? "invalid base64url" : "invalid base64"); }
+      if (btoa(raw) !== padded) return err(url ? "invalid base64url" : "invalid base64");
       return ok(byteArray(Uint8Array.from(raw, c => c.charCodeAt(0)), span));
     }
     const bytes = checkedBytes(value);
@@ -62,8 +81,55 @@ function byteMethod(op, value, span) {
     for (let i = 0; i < bytes.length; i += 8192)
       raw += String.fromCharCode(...bytes.subarray(i, i + 8192));
     // TextDecoder treats the Latin-1 label as Windows-1252.
-    return ok(op === "Bytes.from_latin1" ? raw : btoa(raw));
+    if (op === "Bytes.from_latin1") return ok(raw);
+    if (op === "Bytes.base64url") return ok(btoa(raw).replace(/\+/gu, "-").replace(/\//gu, "_").replace(/=+$/u, ""));
+    return ok(btoa(raw));
   } catch (e) { return err(e.message); }
+}
+// The WHATWG encoders of encoding_rs, built by inverting the platform's
+// decoders: each code point takes its first byte sequence, and Shift_JIS
+// skips the NEC-selected IBM duplicates (pointers 8272..8835).
+let legacyTables;
+function encodeLegacy(windows, text) {
+  if (!legacyTables) {
+    const single = new TextDecoder("Windows-1252"), table1252 = new Map();
+    for (let b = 0x80; b <= 0xff; b++) {
+      const ch = single.decode(Uint8Array.of(b));
+      if (!table1252.has(ch)) table1252.set(ch, [b]);
+    }
+    const sjis = new Map(), decoder = new TextDecoder("Shift_JIS", { fatal: true });
+    for (let pointer = 0; pointer < 60 * 188; pointer++) {
+      if (pointer >= 8272 && pointer <= 8835) continue;
+      const lead = Math.floor(pointer / 188), trail = pointer % 188;
+      const bytes = [lead + (lead < 0x1f ? 0x81 : 0xc1), trail + (trail < 0x3f ? 0x40 : 0x41)];
+      let ch;
+      try { ch = decoder.decode(Uint8Array.from(bytes)); } catch { continue; }
+      const code = ch.codePointAt(0);
+      if (ch.length !== 1 || (code >= 0xe000 && code <= 0xf8ff)) continue;
+      if (!sjis.has(ch)) sjis.set(ch, bytes);
+    }
+    legacyTables = { table1252, sjis };
+  }
+  const out = [];
+  for (let ch of text) {
+    let code = ch.codePointAt(0);
+    if (code < 0x80) { out.push(code); continue; }
+    if (windows) {
+      const bytes = legacyTables.table1252.get(ch);
+      if (!bytes) return undefined;
+      out.push(...bytes);
+      continue;
+    }
+    if (code === 0x80) { out.push(0x80); continue; }
+    if (code === 0xa5) { out.push(0x5c); continue; }
+    if (code === 0x203e) { out.push(0x7e); continue; }
+    if (code >= 0xff61 && code <= 0xff9f) { out.push(code - 0xff61 + 0xa1); continue; }
+    if (code === 0x2212) ch = "\uff0d";
+    const bytes = legacyTables.sjis.get(ch);
+    if (!bytes) return undefined;
+    out.push(...bytes);
+  }
+  return out;
 }
 // IEEE 754 encodings for std.bytes, std.msgpack and std.protobuf. The
 // checks and messages match the Rust runtime: only finite values cross.
