@@ -193,6 +193,7 @@ fn package_dir(output: Option<&str>) -> Fallible<&Path> {
     Ok(dir)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compile(
     program: &Program,
     checked: &Checked<'_>,
