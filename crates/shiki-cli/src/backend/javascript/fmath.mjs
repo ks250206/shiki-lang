@@ -833,3 +833,97 @@ function fmHypot(x, y) {
   const [hyy, lyy] = fmSq(y);
   return z * Math.sqrt(lyy + lxx + hyy + hxx);
 }
+
+function fmLog1p(x) {
+  const LG1 = 6.666666666666735130e-01, LG2 = 3.999999999940941908e-01, LG3 = 2.857142874366239149e-01,
+    LG4 = 2.222219843214978396e-01, LG5 = 1.818357216161805012e-01, LG6 = 1.531383769920937332e-01,
+    LG7 = 1.479819860511658591e-01;
+  const hx = fmHi(x);
+  let k = 1, c = 0, f = 0;
+  if (hx < 0x3fda827a || (hx >>> 31) !== 0) {
+    if (hx >= 0xbff00000) return x === -1 ? x / 0.0 : (x - x) / 0.0;
+    if (((hx << 1) >>> 0) < (0x3ca00000 << 1)) return x;
+    if (hx <= 0xbfd2bec4) { k = 0; c = 0; f = x; }
+  } else if (hx >= 0x7ff00000) {
+    return x;
+  }
+  if (k > 0) {
+    const u = 1 + x;
+    let hu = fmHi(u);
+    hu += 0x3ff00000 - 0x3fe6a09e;
+    k = (hu >>> 20) - 0x3ff;
+    if (k < 54) {
+      c = k >= 2 ? 1 - (u - x) : x - (u - 1);
+      c /= u;
+    } else {
+      c = 0;
+    }
+    hu = (hu & 0x000fffff) + 0x3fe6a09e;
+    f = fmWords(hu, fmLo(u)) - 1;
+  }
+  const hfsq = 0.5 * f * f;
+  const s = f / (2.0 + f);
+  const z = s * s, w = z * z;
+  const t1 = w * (LG2 + w * (LG4 + w * LG6));
+  const t2 = z * (LG1 + w * (LG3 + w * (LG5 + w * LG7)));
+  const r = t2 + t1;
+  return s * (hfsq + r) + (k * FM_LN2_LO + c) - hfsq + f + k * FM_LN2_HI;
+}
+
+const FM_LN2 = 0.693147180559945309417232121458176568;
+function fmAsinh(x) {
+  const h = fmHi(x), e = (h >>> 20) & 0x7ff, sign = h >>> 31;
+  x = Math.abs(x);
+  if (e >= 0x3ff + 26) x = fmLog(x) + FM_LN2;
+  else if (e >= 0x3ff + 1) x = fmLog(2.0 * x + 1.0 / (Math.sqrt(x * x + 1.0) + x));
+  else if (e >= 0x3ff - 26) x = fmLog1p(x + x * x / (Math.sqrt(x * x + 1.0) + 1.0));
+  return sign ? -x : x;
+}
+
+function fmAcosh(x) {
+  const e = (fmHi(x) >>> 20) & 0x7ff;
+  if (e < 0x3ff + 1) return fmLog1p(x - 1.0 + Math.sqrt((x - 1.0) * (x - 1.0) + 2.0 * (x - 1.0)));
+  if (e < 0x3ff + 26) return fmLog(2.0 * x - 1.0 / (x + Math.sqrt(x * x - 1.0)));
+  return fmLog(x) + FM_LN2;
+}
+
+function fmAtanh(x) {
+  const h = fmHi(x), e = (h >>> 20) & 0x7ff, sign = h >>> 31;
+  let y = Math.abs(x);
+  if (e < 0x3ff - 1) {
+    if (e >= 0x3ff - 32) y = 0.5 * fmLog1p(2.0 * y + 2.0 * y * y / (1.0 - y));
+  } else {
+    y = 0.5 * fmLog1p(2.0 * (y / (1.0 - y)));
+  }
+  return sign ? -y : y;
+}
+
+// Correctly rounded x * y + z (F64.mul_add, ADR 0137): the exact sum as a
+// scaled BigInt, cut to 64 bits with a sticky bit so Number() rounds once.
+function fmaF64(x, y, z) {
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z) || x === 0 || y === 0)
+    return x * y + z;
+  const parts = (d) => {
+    const hi = fmHi(d), lo = fmLo(d), exp = (hi >>> 20) & 0x7ff;
+    let mant = (BigInt(hi & 0xfffff) << 32n) | BigInt(lo);
+    if (exp !== 0) mant |= 1n << 52n;
+    return [hi >>> 31 ? -mant : mant, (exp === 0 ? 1 : exp) - 1075];
+  };
+  const [mx, ex] = parts(x), [my, ey] = parts(y), [mz, ez] = parts(z);
+  const ep = ex + ey;
+  let e = Math.min(ep, ez);
+  const sum = ((mx * my) << BigInt(ep - e)) + (mz << BigInt(ez - e));
+  if (sum === 0n) return x * y + z;
+  let mag = sum < 0n ? -sum : sum;
+  const shift = mag.toString(2).length - 64;
+  if (shift > 0) {
+    const sticky = (mag & ((1n << BigInt(shift)) - 1n)) !== 0n;
+    mag = (mag >> BigInt(shift)) | (sticky ? 1n : 0n);
+    e += shift;
+  }
+  let r = Number(mag);
+  while (e > 1000) { r *= 2 ** 1000; e -= 1000; }
+  while (e < -1000) { r *= 2 ** -1000; e += 1000; }
+  r *= 2 ** e;
+  return sum < 0n ? -r : r;
+}

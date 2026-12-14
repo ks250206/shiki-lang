@@ -1184,6 +1184,26 @@ function integerMethod(v, op, a, bits, span, some, none) {
       if (!fits(q)) fail(span, "SHK-R001", "integer overflow");
       return op === "rem_euclid" ? r : q;
     }
+    // ADR 0137: None instead of a trap for invalid arguments or overflow.
+    case "isqrt": {
+      if (v < 0n) return none();
+      let x = BigInt(Math.floor(Math.sqrt(Number(v))));
+      while (x * x > v) x -= 1n;
+      while ((x + 1n) * (x + 1n) <= v) x += 1n;
+      return some(x);
+    }
+    case "ilog2": case "ilog10": {
+      if (v <= 0n) return none();
+      return some(BigInt(op === "ilog2" ? v.toString(2).length - 1 : v.toString(10).length - 1));
+    }
+    case "abs_diff": { const d = v > a ? v - a : a - v; return fits(d) ? some(d) : none(); }
+    case "gcd": case "lcm": {
+      let x = v < 0n ? -v : v, y = a < 0n ? -a : a;
+      while (y !== 0n) [x, y] = [y, x % y];
+      const r = op === "gcd" ? x : x === 0n ? 0n : (v < 0n ? -v : v) / x * (a < 0n ? -a : a);
+      return fits(r) ? some(r) : none();
+    }
+    case "is_power_of_two": return v > 0n && (v & (v - 1n)) === 0n;
     case "checked_neg": return fits(-v) ? some(-v) : none();
     case "checked_abs": { const x = v < 0n ? -v : v; return fits(x) ? some(x) : none(); }
     case "abs": { const x = v < 0n ? -v : v; if (!fits(x)) fail(span, "SHK-R001", "integer overflow"); return x; }
@@ -1200,7 +1220,7 @@ function integerMethod(v, op, a, bits, span, some, none) {
   }
 }
 const INTEGER_METHODS = new Set(["wrapping_sub", "wrapping_mul", "wrapping_neg", "saturating_sub", "saturating_mul",
-  "signum", "rem_euclid", "div_euclid", "checked_neg", "checked_abs", "checked_pow", "to_string_radix"]);
+  "signum", "rem_euclid", "div_euclid", "checked_neg", "checked_abs", "checked_pow", "to_string_radix", "isqrt", "ilog2", "ilog10", "abs_diff", "gcd", "lcm", "is_power_of_two"]);
 function method(ctx, v, op, args, bits, span) {
   if (Array.isArray(v) && BULK.has(op)) return bulk(v, op, args, span);
   if (v?.iterate) ctx = { ...ctx, cursorSite: span };
@@ -1284,6 +1304,20 @@ function method(ctx, v, op, args, bits, span) {
       case "unwrap": case "expect":
         if (!success) fail(span, "SHK-R003", op === "expect" ? a : "called unwrap on " + preview(v));
         return v.fields[0];
+      // Option and Result combinators (ADR 0137).
+      case "map_or": return success ? invoke(ctx, args[1], span, v.fields[0]) : a;
+      case "is_some_and": case "is_ok_and": return success && Boolean(invoke(ctx, a, span, v.fields[0]));
+      case "is_err_and": return !success && Boolean(invoke(ctx, a, span, v.fields[0]));
+      case "ok_or_else": return success ? variant("Ok", v.fields, span) : variant("Err", [invoke(ctx, a, span)], span);
+      case "unwrap_err":
+        if (success) fail(span, "SHK-R003", "called unwrap_err on " + preview(v));
+        return v.fields[0];
+      case "xor": {
+        const other = a?.tag === "Some";
+        return success && !other ? v : !success && other ? a : none();
+      }
+      case "zip": return success && a?.tag === "Some" ? some(variant("@tuple", [v.fields[0], a.fields[0]], span)) : none();
+      case "flatten": return success ? v.fields[0] : v;
     }
   }
   if (typeof v === "bigint" || typeof v === "number") {
@@ -1326,6 +1360,22 @@ function method(ctx, v, op, args, bits, span) {
     case "is_nan": return Number.isNaN(v);
     case "is_infinite": return v === Infinity || v === -Infinity;
     case "cbrt": return fmCbrt(v);
+    // F64 additions (ADR 0137), on the shared fdlibm port.
+    case "fract": return v - Math.trunc(v);
+    case "recip": return 1 / v;
+    case "to_degrees": return v * (180 / Math.PI);
+    case "to_radians": return v * (Math.PI / 180);
+    case "exp2": return fmPow(2, v);
+    case "ln_1p": return fmLog1p(v);
+    case "exp_m1": return fmExpm1(v);
+    case "asinh": return fmAsinh(v);
+    case "acosh": return fmAcosh(v);
+    case "atanh": return fmAtanh(v);
+    case "log": return fmLog(v) / fmLog(a);
+    case "copysign": return (Object.is(a, -0) || a < 0 || (Number.isNaN(a) && floatBits(a) >> 63n)) ? -Math.abs(v) : Math.abs(v);
+    case "mul_add": return fmaF64(v, a, b);
+    case "is_sign_negative": return v < 0 || Object.is(v, -0) || (Number.isNaN(v) && (floatBits(v) >> 63n) === 1n);
+    case "is_sign_positive": return !(v < 0 || Object.is(v, -0) || (Number.isNaN(v) && (floatBits(v) >> 63n) === 1n));
     case "to_bits": return floatBits(v);
     case "to_char": return charFromInt(v, span);
     case "to_fixed": return Number.isFinite(v) && a >= 0n && a <= 18n ? some(fixed(v, a)) : none();

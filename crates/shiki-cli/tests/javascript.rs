@@ -269,6 +269,7 @@ fn compare_execution_and_trap_spans() {
         "supertraits",
         "std-text-unicode",
         "transcendental-bits",
+        "api-additions",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

@@ -1425,7 +1425,13 @@ impl Lower<'_> {
             | "wrapping_sub" | "wrapping_mul" | "wrapping_neg" | "saturating_sub"
             | "saturating_mul" | "rem_euclid" | "div_euclid" | "checked_neg" | "checked_abs"
             | "checked_pow" | "to_string_radix" | "to_char" | "is_nan" | "is_infinite" | "cbrt"
-            | "to_bits" => Ok(format!(
+            | "to_bits"
+            // Option, Result, Int and F64 additions (ADR 0137).
+            | "map_or" | "is_some_and" | "is_ok_and" | "is_err_and" | "ok_or_else"
+            | "unwrap_err" | "xor" | "isqrt" | "ilog2" | "ilog10" | "abs_diff" | "gcd"
+            | "lcm" | "is_power_of_two" | "fract" | "recip" | "to_degrees" | "to_radians"
+            | "exp2" | "ln_1p" | "exp_m1" | "asinh" | "acosh" | "atanh" | "log" | "copysign"
+            | "mul_add" | "is_sign_negative" | "is_sign_positive" => Ok(format!(
                 "method($ctx, {v}, {}, [{args}], {bits}, {})",
                 quote(op),
                 site(span)

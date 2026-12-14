@@ -101,6 +101,22 @@ pub(super) fn number(base: &V, x: f64, op: &str, args: &[V], span: Span) -> Fall
         "hypot" => crate::fmath::hypot(x, y()),
         "signum" => x.signum(),
         "cbrt" => crate::fmath::cbrt(x),
+        // ADR 0137. Transcendental ones share fmath with every target.
+        "fract" => x - x.trunc(),
+        "recip" => 1.0 / x,
+        "to_degrees" => x * (180.0f64 / std::f64::consts::PI),
+        "to_radians" => x * (std::f64::consts::PI / 180.0),
+        "exp2" => crate::fmath::exp2(x),
+        "ln_1p" => crate::fmath::log1p(x),
+        "exp_m1" => crate::fmath::expm1(x),
+        "asinh" => crate::fmath::asinh(x),
+        "acosh" => crate::fmath::acosh(x),
+        "atanh" => crate::fmath::atanh(x),
+        "log" => crate::fmath::log(x) / crate::fmath::log(y()),
+        "copysign" => x.copysign(y()),
+        "mul_add" => x.mul_add(y(), args[1].float().unwrap()),
+        "is_sign_negative" => return Ok(V::Lit(L::Bool(x.is_sign_negative()))),
+        "is_sign_positive" => return Ok(V::Lit(L::Bool(x.is_sign_positive()))),
         _ => unreachable!("checked F64 method"),
     })))
 }

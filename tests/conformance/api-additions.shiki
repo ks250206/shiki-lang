@@ -1,0 +1,33 @@
+// Option/Result combinators and Int/F64 additions (ADR 0137) on every target.
+fn main() effects { Console } {
+  let some: Option[Int] = Some(4)
+  let none: Option[Int] = None
+  let ok: Result[Int, String] = Ok(3)
+  let bad: Result[Int, String] = Err("no")
+  println((some.map_or(0, fn(x: Int) { x * 2 }), none.map_or(0, fn(x: Int) { x * 2 })))
+  println((ok.map_or(-1, fn(x: Int) { x + 1 }), bad.map_or(-1, fn(x: Int) { x + 1 })))
+  println((some.is_some_and(fn(x: Int) { x > 3 }), none.is_some_and(fn(x: Int) { x > 3 })))
+  println((ok.is_ok_and(fn(x: Int) { x == 3 }), bad.is_err_and(fn(e: String) { e == "no" })))
+  println((some.ok_or_else(fn() { "missing" }), none.ok_or_else(fn() { "missing" })))
+  println(bad.unwrap_err())
+  println((some.xor(none), some.xor(Some(1)), none.xor(Some(9))))
+  let no_text: Option[String] = None
+  println((some.zip(Some("a")), some.zip(no_text)))
+  let nested: Option[Option[Int]] = Some(Some(1))
+  println(nested.flatten())
+  println((17.isqrt(), (-1).isqrt(), 1024.ilog2(), 999.ilog10(), 0.ilog2()))
+  println((3.abs_diff(-7), 12.gcd(-18), 4.lcm(6), 0.lcm(5), 64.is_power_of_two(), 0.is_power_of_two()))
+  println((2.75.fract(), (-2.75).fract(), 4.0.recip(), 180.0.to_radians(), 1.0.to_degrees()))
+  println((10.0.exp2(), 1.0e-10.ln_1p(), 1.0e-10.exp_m1(), 1.0.asinh(), 2.0.acosh(), 0.5.atanh()))
+  more()
+  println((100.0.log(10.0), 3.0.copysign(-0.0), 2.0.mul_add(3.0, 1.0), (-0.0).is_sign_negative(), 1.0.is_sign_positive()))
+}
+
+fn more() effects { Console } {
+  println(0.1.mul_add(10.0, -1.0))
+  println(1.0e308.mul_add(10.0, -1.0e308))
+  println((1.0 + 1.0e-15).mul_add(1.0 - 1.0e-15, -1.0))
+  println(3.0e-320.mul_add(0.5, 1.0e-323))
+  println((-0.0).copysign(1.0))
+  println(2.0.log(0.0))
+}
