@@ -74,7 +74,7 @@ test('Notebook mode handles edits, approvals, charts and switching back to a pro
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
     await page.selectOption('#samples', 'portable-async')
     await calculate()
-    await page.locator('#output').getByText(/Err\(timeout\)/).waitFor()
+    await page.locator('#output').getByText('Err("timeout")').waitFor()
     assert.equal(await page.locator('#output').textContent(), '4\n5\n[16, 25]\nErr("timeout")\n')
     await page.selectOption('#samples','resistance')
     const starts = []
