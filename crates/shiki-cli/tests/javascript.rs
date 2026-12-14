@@ -995,6 +995,59 @@ fn depth_checks_follow_evaluation_order_and_report_closure_call_sites() {
     }
 }
 
+// When node's stack runs out inside display or `==` (ADR 0129), SHK-R005
+// names that expression, not a function that already returned. The
+// interpreter runs both programs; JavaScript may finish too, and must then
+// match it.
+#[test]
+#[ignore = "requires Node.js 24"]
+fn exhausted_engine_stack_reports_the_active_expression() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    for (body, site) in [
+        ("println(l); z", "println(l)"),
+        ("let _ = l == m; z", "l == m"),
+    ] {
+        let source = format!(
+            "enum L {{ Nil, Cons(Int, L) }}
+fn noop() -> Int {{ 0 }}
+fn show(n: Int, l: L, m: L) -> Int effects {{ Console }} {{
+  if n == 0 {{ let z = noop(); {body} }} else {{ show(n - 1, l, m) + 0 }}
+}}
+fn main() effects {{ Console }} {{
+  let mut l = L.Nil
+  let mut m = L.Nil
+  let mut i = 0
+  while i < 990 {{ l = L.Cons(i, l); m = L.Cons(i, m); i += 1 }}
+  println(\"start\")
+  println(show(2500, l, m) + 1)
+}}"
+        );
+        fs::write(dir.join("stack.shiki"), &source).unwrap();
+        let run = |target| {
+            cli(
+                dir,
+                &["run", "stack.shiki", "--target", target, "--format=json"],
+            )
+        };
+        let expected = run("interpreter");
+        assert!(expected.status.success(), "{expected:?}");
+        let actual = run("js");
+        if actual.status.success() {
+            assert_eq!(actual.stdout, expected.stdout, "{site}");
+            continue;
+        }
+        assert_eq!(actual.stdout, b"start\n", "{site}");
+        let diagnostic: Value = serde_json::from_slice(&actual.stderr).unwrap();
+        assert_eq!(diagnostic["code"], "SHK-R005", "{site}");
+        assert_eq!(
+            diagnostic["span"]["startByte"],
+            source.find(site).unwrap(),
+            "{site}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires Node.js 24"]
 fn reusable_generator_science_and_standard_modules() {

@@ -882,7 +882,7 @@ impl Lower<'_> {
         }
         self.locals.insert("result".into(), "$result".into());
         self.guards(&f.ensures, "postcondition")?;
-        self.module.line(span, "return $result; }");
+        self.module.line(span, "return leave($parent, $result); }");
         Ok(())
     }
 
@@ -2053,8 +2053,10 @@ impl Lower<'_> {
                     .line(s, format!("const $ctx = enter($parent, {pos});"));
                 self.unbox_params(c.params.iter().map(|(n, t)| (n, t.as_ref())));
                 self.body(&c.body)?;
-                self.module
-                    .line(s, format!("return $result; }}, [{captures}], {pos});"));
+                self.module.line(
+                    s,
+                    format!("return leave($parent, $result); }}, [{captures}], {pos});"),
+                );
                 self.locals = saved;
                 self.defers = outer_defers;
                 return Ok(id);

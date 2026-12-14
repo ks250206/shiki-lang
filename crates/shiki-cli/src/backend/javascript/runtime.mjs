@@ -15,10 +15,11 @@ function reportFailure(e, sources) {
     globalThis.process.exitCode = 1;
   } else console.error(line.slice(0, -1));
 }
-// A RangeError from an exhausted engine stack becomes SHK-R005.
-function overflow(e) {
+// A RangeError from an exhausted engine stack becomes SHK-R005, at `span`
+// or else at the innermost active function.
+function overflow(e, span = entered) {
   if (!(e instanceof RangeError) || e.code || !/call stack|recursion/i.test(e.message)) return e;
-  return Object.assign(new Error(entered + ": error[SHK-R005]: call depth limit exceeded"), { code: "SHK-R005", span: entered });
+  return Object.assign(new Error(span + ": error[SHK-R005]: call depth limit exceeded"), { code: "SHK-R005", span });
 }
 // `path:line:column` of a byte offset: the column counts characters.
 function locate(sources, file, byte, fallback) {
@@ -41,8 +42,9 @@ function locate(sources, file, byte, fallback) {
 }
 // Active calls share the interpreter's limit (ADR 0129). The engine's own
 // stack can run out first; `overflow` then reports SHK-R005 at the
-// function entered last instead of a RangeError. Values nest at most
-// VALUE_LIMIT deep, which display, equality and hashing reach by
+// innermost active function (`entered`, restored by `leave`) or, inside
+// display and equality, at the expression being evaluated. Values nest at
+// most VALUE_LIMIT deep, which display, equality and hashing reach by
 // recursion within the engine's default stack.
 const CALL_LIMIT = 10000;
 const VALUE_LIMIT = 1000;
@@ -50,7 +52,11 @@ let entered = "0:0:0";
 function enter(parent, span) {
   if (parent.depth >= CALL_LIMIT) fail(span, "SHK-R005", "call depth limit exceeded");
   entered = span;
-  return { parent, depth: parent.depth + 1, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host };
+  return { parent, depth: parent.depth + 1, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host, span };
+}
+function leave(parent, result) {
+  entered = parent.span ?? "0:0:0";
+  return result;
 }
 function decrease(value, previous, span) {
   if (value < 0n || (previous !== undefined && value >= previous))
@@ -66,7 +72,7 @@ function begin(ctx, fn, value, span) {
 function echo(ctx, value, newline, span, error = false, shape = undefined) {
   try { (error ? (ctx.error ?? writeError) : ctx.emit)(display(value, shape) + (newline ? "\n" : ""), ctx, span); }
   catch (e) {
-    e = overflow(e);
+    e = overflow(e, span);
     if (e.code?.startsWith?.("SHK-")) throw e;
     fail(span, "SHK-R006", e.message);
   }
@@ -905,7 +911,10 @@ function partialCompare(a, b) {
   return compare(a, b);
 }
 function binary(a, op, b, bits, span, unit, dtype) {
-  if (op === "==" || op === "!=") return equal(a, b) === (op === "==");
+  if (op === "==" || op === "!=") {
+    try { return equal(a, b) === (op === "=="); }
+    catch (e) { throw overflow(e, span); }
+  }
   if (Array.isArray(a) || Array.isArray(b)) return elementwise(a, op, b, bits, span, unit, dtype);
   // Tuples compare lexicographically, quantities by value (ADR 0115). An
   // unordered pair (NaN) makes every comparison false, as in Rust.
