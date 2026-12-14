@@ -39,14 +39,19 @@ pub(crate) struct Options {
     /// Write LCOV line coverage to this file.
     #[cfg(not(target_family = "wasm"))]
     pub lcov: Option<PathBuf>,
+    /// Stream every test's output as it runs instead of showing only the
+    /// output of failed tests.
+    pub no_capture: bool,
 }
 
 impl Options {
-    /// Whether any test-only option was given.
+    /// Whether any test-only option was given. `--watch` also works for
+    /// run and check, so it is not one.
     pub fn any(&self) -> bool {
-        let common = self.filter.is_some() || self.update || self.junit.is_some();
+        let common =
+            self.filter.is_some() || self.update || self.junit.is_some() || self.no_capture;
         #[cfg(not(target_family = "wasm"))]
-        return common || self.failed || self.watch || self.lcov.is_some();
+        return common || self.failed || self.lcov.is_some();
         #[cfg(target_family = "wasm")]
         common
     }
@@ -131,7 +136,7 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .unwrap_or(Path::new("."));
     #[cfg(not(target_family = "wasm"))]
     {
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        let mut file = crate::output_file(dir, 0o666)?;
         file.write_all(bytes)?;
         file.persist(path).map_err(|e| e.error)?;
         Ok(())
@@ -161,8 +166,15 @@ pub(crate) fn run(
     entry: &Path,
     json: bool,
     options: &Options,
+    rename: &dyn Fn(&str) -> String,
 ) -> Fallible<ExitCode> {
-    let plan = checked.test_plan()?;
+    let mut plan = checked.test_plan()?;
+    // Integration tests in a package's tests/ come from an internal
+    // package; name them `tests.file...` as the user wrote the path.
+    for case in &mut plan {
+        case.name = rename(&case.name);
+        case.module = rename(&case.module);
+    }
     #[cfg(not(target_family = "wasm"))]
     let record = state::path(entry);
     #[cfg(target_family = "wasm")]
@@ -242,13 +254,17 @@ pub(crate) fn run(
         }
         let mut output = vec![];
         let started = Instant::now();
-        let result = {
+        // Like cargo test, keep the output of a test and show it only when
+        // the test fails; --no-capture streams it (ADR 0131).
+        let result = if options.no_capture {
             let mut lock = stdout.lock();
             let mut tee = Tee {
                 out: &mut lock,
                 copy: options.junit.as_ref().map(|_| &mut output),
             };
             checked.run_test_case(case, &mut tee, &run_options)
+        } else {
+            checked.run_test_case(case, &mut output, &run_options)
         };
         let duration = started.elapsed();
         let (snapshot, failure) = match result {
@@ -269,6 +285,10 @@ pub(crate) fn run(
             ),
         };
         if let Some(failure) = &failure {
+            if !options.no_capture && !output.is_empty() {
+                let mut lock = stdout.lock();
+                let _ = lock.write_all(&output).and_then(|()| lock.flush());
+            }
             print_failure(case, failure, sources, json);
         }
         outcomes.push(Outcome {
@@ -320,7 +340,7 @@ fn print_failure(case: &TestCase, failure: &Failure, sources: &[(String, String)
     let d = &failure.diagnostic;
     let (path, source) = &sources[d.span.file];
     if json {
-        let mut value = super::diagnostic_json(path, d);
+        let mut value = super::located_json(path, source, d);
         value["test"] = json!(case.name);
         if let Some(i) = case.case {
             value["case"] = json!(i);
@@ -758,11 +778,22 @@ fn junit(outcomes: &[Outcome<'_>], sources: &[(String, String)]) -> String {
             .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
         for o in items {
             let case = o.case;
-            let classname = std::iter::once(class.as_str())
+            // The declaring module (the file's stem for the entry) and the
+            // groups, outermost first; the name is the function and case.
+            let module = if case.module.is_empty() {
+                class.as_str()
+            } else {
+                case.module.as_str()
+            };
+            let classname = std::iter::once(module)
                 .chain(case.groups.iter().map(String::as_str))
                 .collect::<Vec<_>>()
                 .join(".");
             let name = case.name.rsplit('/').next().unwrap_or(&case.name);
+            let name = name
+                .strip_prefix(case.module.as_str())
+                .and_then(|n| n.strip_prefix('.'))
+                .unwrap_or(name);
             let (line, _) = super::line_column(source, case.span.start);
             let head = format!(
                 "    <testcase name=\"{}\" classname=\"{}\" file=\"{}\" line=\"{line}\"",
@@ -874,7 +905,17 @@ mod state {
         if !base.is_absolute() {
             return None;
         }
-        let entry = fs::canonicalize(entry).ok()?.display().to_string();
+        // A directory without shiki.toml has no entry file: its record is
+        // keyed by the directory, through a name no file has
+        // (`DIR/(directory)`).
+        let entry = match fs::canonicalize(entry) {
+            Ok(entry) => entry,
+            Err(_) => fs::canonicalize(entry.parent()?)
+                .ok()?
+                .join(entry.file_name()?),
+        }
+        .display()
+        .to_string();
         let slot = Sha256::digest(entry.as_bytes())[0];
         Some(Record {
             path: base.join("test-v1").join(format!("{slot:02x}.json")),

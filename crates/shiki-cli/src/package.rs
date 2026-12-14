@@ -141,12 +141,27 @@ pub fn scaffold(dir: &Path, init: bool, library: bool, name: Option<&str>) -> Re
         })?;
     }
     let manifest = path.join(MANIFEST);
+    if init && manifest.symlink_metadata().is_ok() {
+        return Err(error(
+            &manifest,
+            "this directory already has a shiki.toml; edit it or run shiki init in another directory",
+        ));
+    }
+    // Existing sources decide the kind: src/main.shiki is an application,
+    // src/lib.shiki alone is a library, whatever --lib says.
+    let src = path.join("src");
+    let library = if init && src.join("main.shiki").is_file() {
+        false
+    } else if init && src.join("lib.shiki").is_file() {
+        true
+    } else {
+        library
+    };
     let edition = shiki_syntax::EDITION;
     let text = format!(
         "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n\n[dependencies]\n"
     );
     create_file(&manifest, &text)?;
-    let src = path.join("src");
     let create_source = || {
         if src.is_symlink() {
             return Err(error(&src, "refusing to initialize through a symlink"));
@@ -165,6 +180,12 @@ pub fn scaffold(dir: &Path, init: bool, library: bool, name: Option<&str>) -> Re
         let _ = fs::remove_file(&manifest);
         return Err(e);
     }
+    // Build outputs go to target/ (ADR 0131); keep them out of version
+    // control. An existing .gitignore is left as it is.
+    let ignore = path.join(".gitignore");
+    if ignore.symlink_metadata().is_err() {
+        let _ = create_file(&ignore, "/target/\n");
+    }
     let kind = if library { "library" } else { "application" };
     let shown = dir.display().to_string();
     let shown = if shown.ends_with('/') {
@@ -178,6 +199,16 @@ pub fn scaffold(dir: &Path, init: bool, library: bool, name: Option<&str>) -> Re
         println!("created {kind} package '{name}' at {shown}");
     }
     Ok(())
+}
+
+/// `package.name` of the shiki.toml in `root`, if it has a valid one.
+pub fn manifest_name(root: &Path) -> Option<String> {
+    let doc = read_manifest(root).ok()?;
+    doc.get("package")?
+        .get("name")?
+        .as_str()
+        .filter(|n| valid_name(n))
+        .map(str::to_owned)
 }
 
 fn read_manifest(root: &Path) -> Result<DocumentMut> {
@@ -525,6 +556,15 @@ pub fn edit(
             git::sanitize_terminal(&shown)
         );
         print_effect_summary(&effects, &permissions, &[], &[]);
+    } else if let Some(req) = version {
+        // The registry checked that a matching version exists; shiki lock
+        // picks and pins it.
+        println!(
+            "Added {alias} (registry, version {})",
+            git::sanitize_terminal(req)
+        );
+    } else if add.is_none() {
+        println!("Removed {alias}");
     }
     Ok(())
 }

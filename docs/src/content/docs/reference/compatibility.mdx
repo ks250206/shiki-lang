@@ -67,6 +67,6 @@ shiki compat > edition.json
 shiki compat --against edition.json
 ```
 
-最初のコマンドは更新前の `1.0.0-dev` 以降で実行し、`edition.json` を保存します。次のコマンドを更新後の CLI で実行します。既存メソッドの削除や型変更、予約語や優先順位の変更を検出すると `SHK-B003` と終了コード `1` を返します。メソッドの追加は許容します。アプリの動作は別途 `shiki test` で確認してください。
+最初のコマンドは更新前の `1.0.0-dev` 以降で実行し、`edition.json` を保存します。次のコマンドを更新後の CLI で実行します。既存メソッドの削除や型変更、予約語や優先順位の変更を検出すると `SHK-B003` と終了コード `1` を返します。メッセージには変わった区分ごとに内容を `;` で区切って示します（`reserved (added async)`、`operators (** precedence 14 -> 13)`、`methods.Int.abs (fn() -> Int -> removed)` など）。メソッドの追加は許容します。アプリの動作は別途 `shiki test` で確認してください。
 
 [規範文法・意味論](https://github.com/ks250206/shiki-lang/blob/main/specification/edition-2026.md) と [互換性ポリシー](https://github.com/ks250206/shiki-lang/blob/main/specification/0013-compatibility.md) に適用範囲を記載しています。

@@ -229,8 +229,13 @@ fn value(v: &CaseValue, span: Span) -> Fallible<Value> {
 
 /// One runnable test: a test function, or one case of a parameterized test.
 pub struct TestCase {
-    /// `group/sub/function`, with `[i]` for case `i`. Unique in a program.
+    /// `module.group/sub/function`, with `[i]` for case `i`: the module
+    /// that declares the test (none for the entry file), then the enclosing
+    /// groups and the function. Unique in a program.
     pub name: String,
+    /// The module that declares the test, such as `account.deposit`; empty
+    /// for the entry file.
+    pub module: String,
     /// The snapshot key: like `name` but with the function's name as written
     /// in its source file, so it does not depend on how the file was loaded.
     /// Unique in a source file.
@@ -273,6 +278,16 @@ pub(crate) fn plan(g: &Globals, program: &Program) -> Fallible<Vec<TestCase>> {
             .collect::<Vec<_>>();
         let function = display_name(&f.name.text);
         let local = f.name.text.rsplit("::").next().unwrap_or(&f.name.text);
+        let module = function
+            .strip_suffix(local)
+            .and_then(|m| m.strip_suffix('.'))
+            .unwrap_or_default()
+            .to_string();
+        let qualified = if module.is_empty() {
+            String::new()
+        } else {
+            format!("{module}.")
+        };
         let prefix: String = path.iter().map(|g| format!("{g}/")).collect();
         let attrs = f.testing.as_deref();
         let make = |name: String, case: Option<usize>, arguments, args| TestCase {
@@ -281,6 +296,7 @@ pub(crate) fn plan(g: &Globals, program: &Program) -> Fallible<Vec<TestCase>> {
                 None => format!("{prefix}{local}"),
             },
             name,
+            module: module.clone(),
             groups: path.to_vec(),
             function: function.clone(),
             case,
@@ -293,7 +309,12 @@ pub(crate) fn plan(g: &Globals, program: &Program) -> Fallible<Vec<TestCase>> {
             levels: levels.clone(),
         };
         match attrs.and_then(|t| t.cases.as_ref()) {
-            None => plan.push(make(format!("{prefix}{function}"), None, None, vec![])),
+            None => plan.push(make(
+                format!("{qualified}{prefix}{local}"),
+                None,
+                None,
+                vec![],
+            )),
             Some(cases) => {
                 // The checker matched one case parameter to a bare value and
                 // several case parameters to a tuple of the same length.
@@ -312,7 +333,7 @@ pub(crate) fn plan(g: &Globals, program: &Program) -> Fallible<Vec<TestCase>> {
                         other => format!("({other})"),
                     };
                     plan.push(make(
-                        format!("{prefix}{function}[{i}]"),
+                        format!("{qualified}{prefix}{local}[{i}]"),
                         Some(i),
                         Some(arguments),
                         args,

@@ -24,7 +24,8 @@ const PROGRAM: &str = "/// Increase by one.\nfn add(x: Int) -> Int\n  requires x
 fn lint_keeps_reasons_and_only_fixes_formatting() {
     let dir = tempdir().unwrap();
     let d = dir.path();
-    fs::write(d.join("a.shiki"), "fn f(x:Int,y:Int)->Int{x}").unwrap();
+    // pub: a private function that nothing calls is SHK-W006 (ADR 0132).
+    fs::write(d.join("a.shiki"), "pub fn f(x:Int,y:Int)->Int{x}").unwrap();
     let args = ["lint", "a.shiki", "--format=json"];
     let warnings = value(cli(d, &args, 1));
     assert_eq!(warnings["diagnostics"][0]["message"], "unused parameter y");
@@ -109,9 +110,11 @@ fn doc_covers_public_types_constants_and_every_package_module() {
         "{res}"
     );
     assert_eq!(res["types"][0]["documentation"], "A point.");
+    // Fields are private by default, so their names stay out of the API
+    // (ADR 0133).
     assert_eq!(
         res["types"][0]["signature"],
-        "pub struct Point { x: Int, y: Int }"
+        "pub struct Point { /* private fields */ }"
     );
     assert_eq!(
         res["constants"][0]["signature"],
@@ -390,4 +393,168 @@ fn every_emitted_code_is_explainable() {
         })
         .collect();
     assert!(missing.is_empty(), "codes without advice: {missing:?}");
+}
+
+#[test]
+fn lint_reports_pattern_bindings_dead_functions_unreachable_code_and_bad_suppressions() {
+    // ADR 0132.
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    let src = "struct P { x: Int, y: Int }
+enum Shape { Circle(Int), Empty }
+fn helper() -> Int { 1 }
+fn _kept() -> Int { 2 }
+fn size(s: Shape) -> Int {
+  match s {
+    Shape.Circle(r) => 1,
+    Shape.Empty => 0,
+  }
+}
+fn first(xs: Array[Int]) -> Int {
+  let [a, ..] = xs else { return 0 }
+  return 1
+  let dead = 2
+  dead
+}
+fn main() effects { Console } {
+  let (q, w) = (1, 2)
+  let P { x, y } = P { x: 1, y: 2 }
+  println(w + y)
+  println(size(Shape.Empty) + first([1]))
+}
+// shiki-allow SHK-W004
+// shiki-allow SHK-W999 because
+";
+    fs::write(d.join("a.shiki"), src).unwrap();
+    let report = value(cli(d, &["lint", "a.shiki", "--format", "json"], 1));
+    let found: Vec<(i64, String, String)> = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["code"] != "SHK-W002")
+        .map(|w| {
+            (
+                w["line"].as_i64().unwrap(),
+                w["code"].as_str().unwrap().to_owned(),
+                w["message"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let expected = [
+        (3, "SHK-W006", "function helper is never used"),
+        (7, "SHK-W003", "unused variable r"),
+        (12, "SHK-W003", "unused variable a"),
+        (14, "SHK-W007", "unreachable code"),
+        (18, "SHK-W003", "unused variable q"),
+        (19, "SHK-W003", "unused variable x"),
+        (
+            23,
+            "SHK-W008",
+            "shiki-allow SHK-W004 needs a reason after the code",
+        ),
+        (
+            24,
+            "SHK-W008",
+            "shiki-allow names unknown lint code SHK-W999",
+        ),
+    ];
+    let expected: Vec<(i64, String, String)> = expected
+        .iter()
+        .map(|(l, c, m)| (*l, (*c).to_owned(), (*m).to_owned()))
+        .collect();
+    assert_eq!(found, expected);
+    // Every warning has an end position and byte span like check's JSON.
+    let first = &report["diagnostics"][0];
+    assert_eq!(first["endColumn"], 10);
+    assert_eq!(first["span"]["startByte"], src.find("helper").unwrap());
+}
+
+#[test]
+fn dead_functions_and_suppressions_follow_adr_0132() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    let lint = |src: &str| -> Vec<(i64, String, String)> {
+        fs::write(d.join("a.shiki"), src).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(d)
+            .args(["lint", "a.shiki", "--format", "json"])
+            .output()
+            .unwrap();
+        value(out)["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["code"] != "SHK-W002")
+            .map(|w| {
+                (
+                    w["line"].as_i64().unwrap(),
+                    w["code"].as_str().unwrap().to_owned(),
+                    w["message"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    // An associated function nobody calls is not reported, and never by its
+    // internal name `P@unused`.
+    let found = lint(
+        "struct P { x: Int }\nimpl P {\n  fn make() -> P { P { x: 1 } }\n  fn unused() -> Int { 3 }\n}\nfn main() effects { Console } { println(P.make().x) }\n",
+    );
+    assert_eq!(found, vec![]);
+    // Without main or tests, zero-argument functions are notebook cells
+    // and the file is a library: nothing is dead.
+    let found = lint("fn cell() -> Int { 1 }\nfn helper(x: Int) -> Int { x }\n");
+    assert_eq!(found, vec![]);
+    // The code and the reason may be separated by any whitespace; a
+    // `// shiki-allow` inside a string literal is not a comment.
+    let found = lint(
+        "fn main() effects { Console } {\n  // shiki-allow  SHK-W003 two spaces\n  let a = 1\n  // shiki-allow SHK-W003\tkept for tab\n  let b = 2\n  let s = \"\"\"\n// shiki-allow\n\"\"\"\n  println(s)\n}\n",
+    );
+    assert_eq!(found, vec![]);
+}
+
+#[test]
+fn doc_names_members_by_their_type_and_hides_private_items() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("a.shiki"),
+        "pub struct P { pub x: Int, y: Int }\nimpl P {\n  /// Makes one.\n  pub fn make() -> P { P { x: 1, y: 2 } }\n  pub fn get(self: Self) -> Int { self.x + self.y }\n}\nstruct Priv { v: Int }\nimpl Priv {\n  pub fn leak() -> Int { 1 }\n}\n/// Shapes.\npub enum Shape {\n  /// A rectangle.\n  Rect { w: Int, h: Int },\n  Empty,\n}\nenum Hidden { Secret { a: Int } }\npub struct Wide {\n  pub a: Int,\n  b: Int,\n}\n",
+    )
+    .unwrap();
+    let res = value(cli(d, &["doc", "a.shiki", "--format", "json"], 0));
+    let names = |key: &str| -> Vec<String> {
+        res[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(names("functions"), ["P.make", "P.get"], "{res}");
+    assert_eq!(res["functions"][0]["documentation"], "Makes one.");
+    assert_eq!(
+        names("types"),
+        ["P", "Shape", "Shape.Rect", "Wide"],
+        "{res}"
+    );
+    assert_eq!(
+        res["types"][0]["signature"],
+        "pub struct P { pub x: Int, /* private fields */ }"
+    );
+    assert_eq!(res["types"][2]["kind"], "variant");
+    assert_eq!(res["types"][2]["signature"], "Rect { w: Int, h: Int }");
+    assert_eq!(res["types"][2]["documentation"], "A rectangle.");
+    assert_eq!(
+        res["types"][3]["signature"],
+        "pub struct Wide {\n  pub a: Int,\n  /* private fields */\n}"
+    );
+    let md = String::from_utf8(cli(d, &["doc", "a.shiki"], 0).stdout).unwrap();
+    assert!(
+        md.contains("## `P.make`") && md.contains("## `Shape.Rect`"),
+        "{md}"
+    );
+    assert!(
+        !md.contains("leak") && !md.contains("Secret") && !md.contains("y: Int"),
+        "{md}"
+    );
 }

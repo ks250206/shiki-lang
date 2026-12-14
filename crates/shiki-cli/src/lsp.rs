@@ -11,13 +11,21 @@ use std::{
     process::ExitCode,
 };
 use url::Url;
+mod actions;
+mod complete;
 mod editor;
+mod navigate;
+mod symbols;
 
 #[derive(Default)]
 struct Server {
     docs: BTreeMap<PathBuf, Document>,
     published: BTreeSet<String>,
     versioned_edits: bool,
+    /// The client renders Markdown hovers.
+    markdown: bool,
+    /// The workspace folders, for workspace/symbol.
+    roots: Vec<PathBuf>,
 }
 struct Document {
     text: String,
@@ -25,16 +33,65 @@ struct Document {
 }
 type Sources = Vec<(String, String)>;
 
+/// Documents without a file (`untitled:`, notebook cells) are keyed by a
+/// path that no file system holds, and published under their own URI.
+static VIRTUAL: std::sync::Mutex<BTreeMap<PathBuf, String>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn virtual_root() -> PathBuf {
+    std::env::temp_dir().join("shiki-lsp-virtual")
+}
+
+fn virtual_path(uri: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(uri.as_bytes());
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let path = virtual_root().join(hex).join("untitled.shiki");
+    VIRTUAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(path.clone(), uri.to_owned());
+    path
+}
+
 fn file(params: &Value) -> Option<PathBuf> {
-    let url = Url::parse(params["textDocument"]["uri"].as_str()?).ok()?;
+    let text = params["textDocument"]["uri"].as_str()?;
+    let url = Url::parse(text).ok()?;
+    if url.scheme() != "file" {
+        return Some(virtual_path(text));
+    }
     url.to_file_path()
         .ok()
         .filter(|path| path.is_absolute() && path.to_str().is_some())
 }
 fn uri(path: &Path) -> String {
+    if let Some(uri) = VIRTUAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(path)
+    {
+        return uri.clone();
+    }
     Url::from_file_path(path)
         .expect("absolute document path")
         .to_string()
+}
+
+fn capabilities() -> Value {
+    json!({
+        "capabilities":{"positionEncoding":"utf-16","textDocumentSync":{"openClose":true,"change":2,"save":true},
+        "renameProvider":{"prepareProvider":true},
+        "signatureHelpProvider":{"triggerCharacters":["(",","]},
+        "inlayHintProvider":true,
+        "experimental":{"shikiProof":true},
+        "referencesProvider":true,"hoverProvider":true,"definitionProvider":true,
+        "completionProvider":{"triggerCharacters":["."]},
+        "documentFormattingProvider":true,"documentRangeFormattingProvider":true,
+        "codeActionProvider":{"codeActionKinds":["quickfix"]},
+        "documentSymbolProvider":true,"workspaceSymbolProvider":true,
+        "semanticTokensProvider":{"legend":symbols::legend(),"full":true,"range":false}},
+        "serverInfo":{"name":"shiki","version":env!("CARGO_PKG_VERSION")}
+    })
 }
 
 // The language uses byte spans. LSP's default character count is UTF-16.
@@ -61,12 +118,78 @@ fn range(text: &str, span: Span) -> Value {
 }
 
 impl Server {
+    /// Read the client capabilities and workspace folders of `initialize`.
+    fn configure(&mut self, params: &Value) {
+        let capabilities = &params["capabilities"];
+        self.versioned_edits =
+            capabilities["workspace"]["workspaceEdit"]["documentChanges"] == true;
+        self.markdown = capabilities["textDocument"]["hover"]["contentFormat"]
+            .as_array()
+            .and_then(|formats| formats.first())
+            .is_some_and(|f| f == "markdown");
+        let mut roots: Vec<PathBuf> = params["workspaceFolders"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f["uri"].as_str())
+            .chain(params["rootUri"].as_str())
+            .filter_map(|u| Url::parse(u).ok()?.to_file_path().ok())
+            .collect();
+        roots.dedup();
+        self.roots = roots;
+    }
+
+    /// Answer a request after initialize.
+    fn request(&mut self, id: lsp_server::RequestId, method: &str, params: &Value) -> Response {
+        let result = match method {
+            "textDocument/prepareRename" | "textDocument/rename" => {
+                return match self.rename_request(method, params) {
+                    Ok(result) => Response::new_ok(id, result),
+                    // RequestFailed: the client shows the reason.
+                    Err(message) => Response::new_err(id, -32803, message),
+                };
+            }
+            "textDocument/codeAction" => self.code_actions(params).unwrap_or(json!([])),
+            "textDocument/documentSymbol" => self.document_symbols(params).unwrap_or(Value::Null),
+            "workspace/symbol" => self.workspace_symbols(params),
+            "textDocument/semanticTokens/full" => {
+                self.semantic_tokens(params).unwrap_or(Value::Null)
+            }
+            "textDocument/rangeFormatting" => self.range_formatting(params).unwrap_or(json!([])),
+            "shiki/source"
+            | "shiki/proof"
+            | "textDocument/inlayHint"
+            | "textDocument/signatureHelp"
+            | "textDocument/hover"
+            | "textDocument/references"
+            | "textDocument/definition"
+            | "textDocument/formatting"
+            | "textDocument/completion" => self.query(method, params).unwrap_or(Value::Null),
+            _ => {
+                return Response::new_err(id, -32601, format!("unknown method {method}"));
+            }
+        };
+        Response::new_ok(id, result)
+    }
+
     fn read(&self, path: &Path) -> io::Result<String> {
-        self.docs
-            .get(path)
-            .map_or_else(|| fs::read_to_string(path), |doc| Ok(doc.text.clone()))
+        if let Some(doc) = self.docs.get(path) {
+            return Ok(doc.text.clone());
+        }
+        // A document without a file imports standard modules only (ADR
+        // 0130): its directory is a made-up path, never read from disk.
+        if path.starts_with(virtual_root()) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "a document without a file imports only standard modules",
+            ));
+        }
+        fs::read_to_string(path)
     }
     fn project(&self, entry: &Path) -> Result<Project, package::Error> {
+        if entry.starts_with(virtual_root()) {
+            return Ok(Project::file(entry.to_str().expect("UTF-8 path")));
+        }
         for dir in entry.ancestors().skip(1) {
             if dir.join("shiki.toml").is_file() && entry.starts_with(dir.join("src")) {
                 let mut project = package::open(Some(dir))?;
@@ -119,6 +242,18 @@ impl Server {
             messages.entry(uri(path)).or_default();
             let mut files = vec![];
             let result = self.program(path, &mut files);
+            // A document that checks shows its lint warnings instead.
+            if let Ok(program) = &result
+                && let Ok(checked) = shiki_interpreter::check(program)
+            {
+                let list = messages.entry(uri(path)).or_default();
+                for f in crate::development::findings(&files[0].1, program, &checked) {
+                    if f.suppressed.is_none() {
+                        list.push(actions::diagnostic(&files[0].1, &f));
+                    }
+                }
+                continue;
+            }
             for d in crate::collect_diagnostics(result, &files) {
                 let (file, source) = &files[d.span.file];
                 let list = messages.entry(file.clone()).or_default();
@@ -245,8 +380,9 @@ impl Server {
             return self.signature_help(&path, text, cursor);
         }
         if method == "textDocument/completion" {
-            return Some(self.complete(&path, &text[..cursor]));
+            return Some(self.complete(&path, text, cursor));
         }
+        let cursor = navigate::normalize(text, cursor);
         let mut files = vec![];
         let program = self.program(&path, &mut files).ok()?;
         if method == "textDocument/definition"
@@ -260,398 +396,208 @@ impl Server {
             let (file, source) = &files[target.file];
             return Some(json!({"uri":file,"range":range(source,target)}));
         }
-        let checked = match shiki_interpreter::check(&program) {
-            Ok(checked) => checked,
-            // Still answer from the declarations while the file has errors.
-            Err(_) => return self.unchecked(method, text, &program, &files, cursor),
-        };
+        // Still answer from the declarations while the file has errors.
+        let checked = shiki_interpreter::check(&program).ok();
         if method == "shiki/proof" {
-            return editor::proof(&files, &program, &checked, cursor);
+            return editor::proof(&files, &program, checked.as_ref()?, cursor);
         }
-        let (span, decl, ty) = checked.symbol_at(0, cursor)?;
-        if method == "textDocument/references" {
-            let target = decl?;
-            let mut refs = checked.references(target);
-            if p["context"]["includeDeclaration"] == true {
-                refs.insert(0, target);
-            }
-            // Generated layout code (ADR 0108) stands for its record.
-            let mut sites: Vec<Span> = vec![];
-            for site in refs.into_iter().map(|s| program.origin(s)) {
-                if !sites.contains(&site) {
-                    sites.push(site);
-                }
-            }
-            let refs = sites;
-            return Some(Value::Array(
-                refs.into_iter()
-                    .map(|s| {
-                        let (path, src) = &files[s.file];
-                        json!({"uri":path,"range":range(src,s)})
-                    })
-                    .collect(),
-            ));
-        }
-        if method == "textDocument/definition" {
-            let target = program.origin(decl?);
-            let (file, source) = &files[target.file];
-            return Some(json!({"uri":file,"range":range(source,target)}));
-        }
-        let label = decl
-            .filter(|d| !d.is_synthetic())
-            .and_then(|d| files[d.file].1.get(d.start..d.end));
-        let ty = ty?;
-        let detail = match label {
-            Some(n) => format!("{n}: {ty}"),
-            None => ty.to_string(),
+        let project = self.project(&path).ok();
+        // An import resolves in the package of the file that declares it:
+        // the open document's, or the package whose sources hold the file.
+        let module_file = |file: usize, import: &str| {
+            let project = project.as_ref()?;
+            let from = if file == 0 {
+                0
+            } else {
+                let path = Url::parse(&files.get(file)?.0).ok()?.to_file_path().ok()?;
+                project
+                    .packages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| path.starts_with(&p.src))
+                    .max_by_key(|(_, p)| p.src.components().count())?
+                    .0
+            };
+            let (id, module) = project.resolve(from, import);
+            Some(uri(&project.module_file(id, &module)))
         };
-        Some(json!({"contents":{"kind":"plaintext","value":detail},"range":range(text,span)}))
+        let index = navigate::Index::new(&files, &program, checked.as_ref(), &module_file);
+        let location = |s: Span| {
+            let (path, src) = &files[s.file];
+            json!({"uri":path,"range":range(src,s)})
+        };
+        let resolved = index.resolve(0, cursor);
+        match method {
+            "textDocument/definition" => Some(location(resolved?.1)),
+            "textDocument/references" => {
+                let (_, decl) = resolved?;
+                let mut sites = index.uses(decl);
+                if p["context"]["includeDeclaration"] == true {
+                    sites.insert(0, decl);
+                }
+                Some(Value::Array(sites.into_iter().map(location).collect()))
+            }
+            "textDocument/hover" => self.hover(&index, text, cursor, resolved),
+            _ => None,
+        }
     }
 
-    // Lex the prefix independently. Completion must work in incomplete calls.
-    fn complete(&self, path: &Path, prefix: &str) -> Value {
-        let mut items = BTreeMap::new();
-        let mut add = |label: &str, kind: u8| {
-            items.insert(label.to_string(), json!({"label":label,"kind":kind}));
+    /// A resolved name shows its type, or its declaration as written for a
+    /// type, constant, variant or trait method, then its `///`
+    /// documentation and contracts. Any other expression shows its type.
+    fn hover(
+        &self,
+        index: &navigate::Index<'_>,
+        text: &str,
+        cursor: usize,
+        resolved: Option<(Span, Span)>,
+    ) -> Option<Value> {
+        let files = index.files;
+        let typed = index.checked.and_then(|c| c.symbol_at(0, cursor));
+        let (span, label, docs) = match resolved {
+            // Generated layout code (ADR 0108) shows its type alone.
+            _ if let Some((span, Some(raw), Some(ty))) = typed
+                && raw.is_synthetic() =>
+            {
+                (span, ty.to_string(), String::new())
+            }
+            Some((site, decl)) => {
+                let item = index.decls.iter().find(|d| d.span == decl).map(|d| d.item);
+                let ty = index.checked.and_then(|c| {
+                    c.type_at(decl)
+                        .or_else(|| c.definition(site).and(typed.and_then(|t| t.2)))
+                });
+                let declared = matches!(
+                    item,
+                    Some(
+                        navigate::Item::Type
+                            | navigate::Item::Const
+                            | navigate::Item::Variant
+                            | navigate::Item::TraitMethod
+                    )
+                );
+                let label = match ty {
+                    Some(ty) if !declared => match files[decl.file].1.get(decl.start..decl.end) {
+                        Some(name) if !decl.is_synthetic() => format!("{name}: {ty}"),
+                        _ => ty.to_string(),
+                    },
+                    _ => index.signature(decl),
+                };
+                (site, label, index.documentation(decl))
+            }
+            None => {
+                let (span, _, ty) = typed?;
+                (span, ty?.to_string(), String::new())
+            }
         };
-        let tokens = lex(prefix).unwrap_or_default();
-        let words: Vec<_> = tokens
-            .iter()
-            .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline | Kind::Eof))
-            .map(|t| t.text(prefix))
-            .collect();
-        let receiver = words
-            .iter()
-            .rposition(|w| *w == ".")
-            .filter(|i| *i > 0 && words.len() - i <= 2)
-            .map(|i| words[i - 1]);
-        if let Some(receiver) = receiver {
-            if let Ok(project) = self.project(path)
-                && let Ok(imports) = shiki_syntax::parse_imports(prefix)
-                && let Some(import) = imports.iter().find(|i| i.alias.text == receiver)
-            {
-                let (id, name) = project.resolve(0, &import.path);
-                if let Ok(source) =
-                    project.read_module(id, &name, || self.read(&project.module_file(id, &name)))
-                    && let Ok(module) = shiki_syntax::module_info(&source)
-                {
-                    for n in module.macros.iter().filter(|n| n.public) {
-                        add(&format!("{}!", n.text), 3);
-                    }
-                    for n in module.values.iter().filter(|n| n.public) {
-                        add(&n.text, 3);
-                    }
-                    for n in module.types.iter().filter(|n| n.public) {
-                        add(&n.text, 7);
-                    }
-                    return json!(items.into_values().collect::<Vec<_>>());
-                }
+        let value = if self.markdown {
+            let mut value = format!("```shiki\n{label}\n```");
+            if !docs.is_empty() {
+                value.push_str("\n\n");
+                value.push_str(&docs);
             }
-            for name in shiki_interpreter::prelude::METHODS {
-                add(name, 2);
-            }
-            for name in [
-                "real",
-                "rfft",
-                "window",
-                "imag",
-                "abs",
-                "conj",
-                "arg",
-                "is_finite",
-                "in_milli",
-                "in_micro",
-                "in_kilo",
-                "matmul",
-                "solve",
-                "least_squares",
-                "inverse",
-                "determinant",
-                "lu",
-                "cholesky",
-                "eigh",
-                "svd",
-                "transpose",
-                "shape",
-                "data",
-                "sum",
-                "mean",
-                "max",
-                "row_sum",
-                "row_mean",
-                "row_max",
-                "softmax",
-                "to_csv",
-                "value",
-                "try_from",
-            ] {
-                add(name, 2);
-            }
-            let methods: &[&str] = match shiki_interpreter::prelude::namespace_members(receiver) {
-                [] if words.windows(2).any(|p| p == ["effect", receiver]) => &["handle"],
-                members => members,
-            };
-            for method in methods {
-                add(method, 2);
-            }
-            if matches!(
-                receiver,
-                "Map" | "Set" | "SortedMap" | "SortedSet" | "Deque" | "BinaryHeap"
-            ) {
-                add("new", 2);
-            }
+            json!({"kind":"markdown","value":value})
+        } else if docs.is_empty() {
+            json!({"kind":"plaintext","value":label})
         } else {
-            for name in [
-                "fn",
-                "macro",
-                "comptime",
-                "theorem",
-                "ghost",
-                "lemma",
-                "by",
-                "symm",
-                "rfl",
-                "simp",
-                "exact",
-                "trans",
-                "apply",
-                "async",
-                "await",
-                "let",
-                "mut",
-                "if",
-                "else",
-                "while",
-                "loop",
-                "break",
-                "continue",
-                "for",
-                "in",
-                "return",
-                "match",
-                "affine",
-                "struct",
-                "enum",
-                "trait",
-                "impl",
-                "import",
-                "pub",
-                "effect",
-                "effects",
-                "assert",
-                "requires",
-                "ensures",
-                "decreases",
-                "invariant",
-                "newtype",
-                "where",
-                "const",
-                "true",
-                "false",
-            ] {
-                add(name, 14);
-            }
-            for name in [
-                "Int",
-                "I8",
-                "I16",
-                "I32",
-                "I64",
-                "I128",
-                "U8",
-                "U16",
-                "U32",
-                "U64",
-                "U128",
-                "String",
-                "Bool",
-                "F64",
-                "F32",
-                "F16",
-                "BF16",
-                "Tensor",
-                "Quantity",
-                "Complex",
-                "Char",
-                "Array",
-                "Map",
-                "Set",
-                "SortedMap",
-                "SortedSet",
-                "EnumSet",
-                "EnumMap",
-                "Deque",
-                "BinaryHeap",
-                "Soa",
-                "Csv",
-                "Json",
-                "Toml",
-                "Yaml",
-                "Clock",
-                "Cli",
-                "Fs",
-                "Iterator",
-                "Option",
-                "Result",
-                "Unit",
-                "Env",
-                "Uuid",
-                "Random",
-                "Crypto",
-                "Regex",
-                "Bytes",
-                "WebFormat",
-                "Hash",
-                "Console",
-                "Http",
-                "Https",
-                "Http2",
-                "Http3",
-                "WebRtc",
-                "Tcp",
-                "Udp",
-                "UdpSocket",
-                "Io",
-                "Stdin",
-                "Stdout",
-                "Stderr",
-                "ByteBuffer",
-                "FileReader",
-                "FileWriter",
-                "Serial",
-                "SerialPort",
-                "TcpStream",
-                "TcpChunks",
-                "WebSocket",
-                "WebSocketMessages",
-                "HttpClient",
-                "HttpServer",
-                "HttpExchange",
-                "Rpc",
-                "EventStore",
-                "Sql",
-                "Db",
-                "DbTransaction",
-                "Process",
-                "ProcessOutput",
-                "FileMetadata",
-                "Platform",
-                "Sys",
-                "Signal",
-                "FileLines",
-                "C",
-                "Wit",
-                "Task",
-                "Channel",
-                "Mutex",
-                "Semaphore",
-                "Atomic",
-            ]
-            .into_iter()
-            .chain(shiki_syntax::ENDIAN_TYPES.iter().copied())
-            {
-                add(name, 7);
-            }
-            for name in [
-                "println", "print", "eprintln", "format", "Some", "None", "Ok", "Err",
-            ] {
-                add(name, 3);
-            }
-            if let Ok(program) = shiki_syntax::module_info(&self.docs[path].text) {
-                for n in program.macros.iter().filter(|n| n.span.end <= prefix.len()) {
-                    add(&format!("{}!", n.text), 3);
-                }
-                for n in program.types {
-                    add(&n.text, 7);
-                }
-                for n in program.values {
-                    add(&n.text, 3);
-                }
-            }
-            let mut scopes = vec![Vec::new()];
-            for (i, word) in words.iter().enumerate() {
-                match *word {
-                    "{" => scopes.push(vec![]),
-                    "}" if scopes.len() > 1 => {
-                        scopes.pop();
-                    }
-                    "let" | "for" | "fn" | "effect" | "struct" | "enum" | "trait" => {
-                        let mut next = i + 1;
-                        if words.get(next) == Some(&"mut") {
-                            next += 1;
-                        }
-                        if let Some(name) = words.get(next)
-                            && !matches!(*name, "(" | "_")
-                        {
-                            scopes
-                                .last_mut()
-                                .unwrap()
-                                .push((*name, if *word == "fn" { 3 } else { 6 }));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            for (label, kind) in scopes.into_iter().flatten() {
-                add(label, kind);
-            }
-        }
-        json!(items.into_values().collect::<Vec<_>>())
+            json!({"kind":"plaintext","value":format!("{label}\n\n{docs}")})
+        };
+        Some(json!({"contents":value,"range":range(text,span)}))
     }
+}
+
+/// One framed message: the JSON body, or `None` at the end of the input.
+/// A malformed header cannot be resynchronized and ends the session; a
+/// body that is not a JSON-RPC message is answered and skipped.
+fn read_frame(input: &mut impl io::BufRead) -> io::Result<Option<Vec<u8>>> {
+    let mut size = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        let Some(header) = line.strip_suffix("\r\n") else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("malformed header: {line:?}"),
+            ));
+        };
+        if header.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case("Content-Length")
+        {
+            size = Some(value.trim().parse::<usize>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length")
+            })?);
+        }
+    }
+    let size =
+        size.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no Content-Length"))?;
+    let mut body = vec![0; size];
+    input.read_exact(&mut body)?;
+    Ok(Some(body))
+}
+
+/// A JSON-RPC error that answers no particular request (`id` null).
+fn error_without_id(output: &mut impl Write, code: i32, message: &str) -> io::Result<()> {
+    let body =
+        json!({"jsonrpc":"2.0","id":null,"error":{"code":code,"message":message}}).to_string();
+    write!(output, "Content-Length: {}\r\n\r\n{body}", body.len())
+}
+
+/// Decode a frame. `Err` is the JSON-RPC error to answer it with: Parse
+/// error (-32700) for text that is not JSON, Invalid Request (-32600) for
+/// JSON that is not a request, response or notification.
+fn decode(body: &[u8]) -> Result<Message, (i32, String)> {
+    let value: Value =
+        serde_json::from_slice(body).map_err(|e| (-32700, format!("parse error: {e}")))?;
+    serde_json::from_value(value).map_err(|e| (-32600, format!("invalid request: {e}")))
 }
 
 fn protocol() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut state = Server::default();
+    let mut initialized = false;
     let mut shutdown = false;
-    while let Some(message) = Message::read(&mut input)? {
+    while let Some(body) = read_frame(&mut input)? {
+        let message = match decode(&body) {
+            Ok(message) => message,
+            Err((code, reason)) => {
+                error_without_id(&mut output, code, &reason)?;
+                output.flush()?;
+                continue;
+            }
+        };
         match message {
             Message::Request(req) => {
                 let method = req.method.as_str();
                 let response = match method {
+                    "initialize" if initialized => Response::new_err(
+                        req.id,
+                        -32600,
+                        "the server is already initialized".into(),
+                    ),
                     "initialize" => {
-                        state.versioned_edits = req.params["capabilities"]["workspace"]["workspaceEdit"]
-                            ["documentChanges"]
-                            == true;
-                        Response::new_ok(
-                            req.id,
-                            json!({
-                                "capabilities":{"positionEncoding":"utf-16","textDocumentSync":{"openClose":true,"change":2,"save":true},
-                                "renameProvider":{"prepareProvider":true},
-                                "signatureHelpProvider":{"triggerCharacters":["(",","]},
-                                "inlayHintProvider":true,
-                                "experimental":{"shikiProof":true},
-                                "referencesProvider":true,"hoverProvider":true,"definitionProvider":true,"completionProvider":{"triggerCharacters":["."]},"documentFormattingProvider":true},
-                                "serverInfo":{"name":"shiki","version":env!("CARGO_PKG_VERSION")}
-                            }),
-                        )
+                        initialized = true;
+                        state.configure(&req.params);
+                        Response::new_ok(req.id, capabilities())
                     }
+                    // ServerNotInitialized
+                    _ if !initialized => Response::new_err(
+                        req.id,
+                        -32002,
+                        "the server is not initialized; send initialize first".into(),
+                    ),
                     "shutdown" => {
                         shutdown = true;
                         Response::new_ok(req.id, Value::Null)
                     }
                     _ if shutdown => Response::new_err(req.id, -32600, "server shut down".into()),
-                    "textDocument/prepareRename" | "textDocument/rename" => {
-                        match state.rename_request(method, &req.params) {
-                            Ok(result) => Response::new_ok(req.id, result),
-                            // RequestFailed: the client shows the reason.
-                            Err(message) => Response::new_err(req.id, -32803, message),
-                        }
-                    }
-                    "shiki/source"
-                    | "shiki/proof"
-                    | "textDocument/inlayHint"
-                    | "textDocument/signatureHelp"
-                    | "textDocument/hover"
-                    | "textDocument/references"
-                    | "textDocument/definition"
-                    | "textDocument/formatting"
-                    | "textDocument/completion" => Response::new_ok(
-                        req.id,
-                        state.query(method, &req.params).unwrap_or(Value::Null),
-                    ),
-                    _ => Response::new_err(req.id, -32601, format!("unknown method {method}")),
+                    _ => state.request(req.id, method, &req.params),
                 };
                 Message::Response(response).write(&mut output)?;
             }
@@ -662,7 +608,10 @@ fn protocol() -> io::Result<()> {
                     Err(io::Error::other("exit without shutdown"))
                 };
             }
-            Message::Notification(n) if !shutdown && state.update(&n.method, &n.params) => {
+            // Notifications before initialize are dropped (LSP 3.17).
+            Message::Notification(n)
+                if initialized && !shutdown && state.update(&n.method, &n.params) =>
+            {
                 state.publish(&mut output)?
             }
             _ => {}

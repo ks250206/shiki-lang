@@ -28,7 +28,7 @@ fn main() effects { Console } {
 }
 ```
 
-```text
+```text title="実行結果"
 Some(22.5)
 None
 ```
@@ -81,10 +81,10 @@ fn main() effects { Console } {
 }
 ```
 
-```text
-(点数, 3)
-(0, x, 30)
-(2, z, 20)
+```text title="実行結果"
+("点数", 3)
+(0, "x", 30)
+(2, "z", 20)
 Some([10, 20])
 [30, 10, 20]
 ```

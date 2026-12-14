@@ -359,3 +359,155 @@ fn a_package_file_run_alone_points_at_its_package() {
     let plain = invoke(root, &["check", "loose.shiki"], false);
     assert!(!String::from_utf8_lossy(&plain.stderr).contains("belongs to"));
 }
+
+#[test]
+fn check_and_test_cover_modules_the_entry_does_not_import() {
+    let temp = Temp::new("unreached");
+    let root = &temp.0;
+    invoke(root, &["new", "lib-demo", "--lib"], true);
+    let package = root.join("lib-demo");
+    let other = package.join("src/util/other.shiki");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(&other, "fn broken() -> Int { \"no\" }\n").unwrap();
+    let stderr = invoke(&package, &["check"], false).stderr;
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(
+        stderr.contains("other.shiki:1:20: error[SHK-T001]"),
+        "{stderr}"
+    );
+    fs::write(
+        &other,
+        "fn one() -> Int { 1 }\n\n@test fn counts() {\n  assert one() == 2\n}\n",
+    )
+    .unwrap();
+    invoke(&package, &["check"], true);
+    let stderr = invoke(&package, &["test"], false).stderr;
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(
+        stderr.contains("1 test(s) passed, 1 failed: util.other.counts"),
+        "{stderr}"
+    );
+    // A run still loads only what the entry imports.
+    invoke(root, &["new", "app"], true);
+    fs::write(
+        root.join("app/src/extra.shiki"),
+        "fn broken() -> Int { \"no\" }\n",
+    )
+    .unwrap();
+    invoke(root, &["run", "app"], true);
+}
+
+#[test]
+fn a_missing_import_names_the_file_it_looked_for() {
+    let temp = Temp::new("missing-import");
+    let root = &temp.0;
+    invoke(root, &["new", "app"], true);
+    let app = root.join("app");
+    fs::write(app.join("src/main.shiki"), "import pkg.geo\nfn main() {}\n").unwrap();
+    let stderr = invoke(&app, &["check"], false).stderr;
+    let stderr = String::from_utf8_lossy(&stderr);
+    let looked = app.join("src/pkg/geo.shiki");
+    assert!(
+        stderr.contains(&format!(
+            "error[SHK-I002]: cannot import 'pkg.geo': no module file; looked for {}, and 'pkg' is not a dependency in shiki.toml",
+            looked.display()
+        )),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn package_builds_write_to_target_and_typescript_uses_package_names() {
+    let temp = Temp::new("target-dir");
+    let root = &temp.0;
+    invoke(root, &["new", "geo-lib", "--lib"], true);
+    let lib = root.join("geo-lib");
+    assert_eq!(
+        fs::read_to_string(lib.join(".gitignore")).unwrap(),
+        "/target/\n"
+    );
+    fs::write(
+        lib.join("src/lib.shiki"),
+        "/// Adds two numbers.\npub fn add(left: Int, right: Int) -> Int { left + right }\npub fn neg(default: Int) -> Int { 0 - default }\npub fn sub(default: Int, arg0: Int) -> Int { default - arg0 }\n",
+    )
+    .unwrap();
+    let out = invoke(&lib, &["build", "--target", "js"], true);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim_end(),
+        lib.join("target/lib.js").display().to_string()
+    );
+    assert!(lib.join("target/lib.js.map").is_file());
+    assert!(!lib.join("src/lib.js").exists());
+    invoke(
+        &lib,
+        &[
+            "build",
+            "--target",
+            "js",
+            "--bindings",
+            "typescript",
+            "-o",
+            "pkg",
+        ],
+        true,
+    );
+    let types = fs::read_to_string(lib.join("pkg/index.d.ts")).unwrap();
+    assert!(
+        types.contains("/**\n * Adds two numbers.\n */\ndeclare function $api0(left: bigint | number, right: bigint | number): bigint;"),
+        "{types}"
+    );
+    // A name TypeScript reserves falls back to its position.
+    assert!(
+        types.contains("declare function $api1(arg0: bigint | number): bigint;"),
+        "{types}"
+    );
+    // ... unless another parameter already has that name.
+    assert!(
+        types.contains(
+            "declare function $api2(arg0_: bigint | number, arg0: bigint | number): bigint;"
+        ),
+        "{types}"
+    );
+    let manifest = fs::read_to_string(lib.join("pkg/package.json")).unwrap();
+    assert!(manifest.contains("\"name\": \"geo-lib\""), "{manifest}");
+    // An explicit -o is used as given.
+    invoke(&lib, &["build", "--target", "js", "-o", "out.js"], true);
+    assert!(lib.join("out.js").is_file());
+}
+
+#[test]
+fn package_tests_directory_imports_the_package_itself() {
+    let temp = Temp::new("integration");
+    let root = &temp.0;
+    invoke(root, &["new", "geo-lib", "--lib"], true);
+    let lib = root.join("geo-lib");
+    fs::create_dir_all(lib.join("tests/more")).unwrap();
+    fs::write(
+        lib.join("tests/integ.shiki"),
+        "import geo_lib\n\n@test fn doubles_twice() {\n  assert geo_lib.double(geo_lib.double(1)) == 4\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        lib.join("tests/more/deep.shiki"),
+        "import geo_lib as g\n\n@describe(\"group\") {\n  @test fn fails() {\n    assert g.double(1) == 3\n  }\n}\n",
+    )
+    .unwrap();
+    let stderr = invoke(&lib, &["test"], false).stderr;
+    let stderr = String::from_utf8_lossy(&stderr);
+    // The library's own test runs once, next to both integration tests.
+    assert!(
+        stderr.ends_with("2 test(s) passed, 1 failed: tests.more.deep.group/fails\n"),
+        "{stderr}"
+    );
+    invoke(&lib, &["check"], true);
+    fs::write(
+        lib.join("tests/more/deep.shiki"),
+        "fn bad() -> Int { \"x\" }\n",
+    )
+    .unwrap();
+    let stderr = invoke(&lib, &["check"], false).stderr;
+    assert!(
+        String::from_utf8_lossy(&stderr).contains("deep.shiki:1:17: error[SHK-T001]"),
+        "{stderr:?}"
+    );
+}

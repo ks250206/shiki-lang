@@ -17,7 +17,7 @@ pub fn train(seed: Int) -> Result[(F64, String), String] {
   let u = nn.uniform(seed, 9)?
   let p = u.iter().map(fn(x: F64) { x * 2.0 - 1.0 }).collect()
   let mut state = nn.adam(p)
-  for epoch in 0..<100 {
+  for _epoch in 0..<100 {
     let g = state.weights.grad(loss)?
     state = nn.step(state, g, 0.08)?
   }

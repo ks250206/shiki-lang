@@ -20,7 +20,7 @@ python3 scripts/bench_native.py target/release/shiki
 
 ## 配列の数値計算を比較する
 
-`bench --suite arrays` はインストールした CLI だけで次の 4 例を実行できます。
+`bench --suite arrays` はインストールした CLI だけで次の 5 例を実行できます。
 
 ```sh
 shiki bench --suite arrays --iterations 3 --format json
@@ -32,6 +32,7 @@ shiki bench --suite arrays --iterations 3 --format json
 | `diffusion` | 201 点の拡散方程式を陽解法で 5,000 ステップ進める | 中心値は 0.008919700054532733 |
 | `matmul` | 128×128 の密行列を掛ける | 全要素の和は 100624769 |
 | `dijkstra` | 3,000 頂点のグラフで最短距離を求める | 始点からの距離の和は 20846 |
+| `md` | 216 粒子の Lennard-Jones 流体を速度 Verlet 法で 20 ステップ進める | `U/N -3.875693 K/N 0.107106` |
 
 各例をインタプリタで 1 回予備実行してから、指定した回数だけ測ります。この組み込みセットの既定は 1 回です。JSON の `cases` には名前、予備実行の出力 `stdout`、計測回数、最小・中央・最大時間が入ります。時間の単位はナノ秒です。個別のファイルを指定する `bench` と同様に、読み込みと型検査の時間を除きます。
 

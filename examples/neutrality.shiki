@@ -1,7 +1,7 @@
 fn neutral(li: Int, ge: Int, p: Int, s: Int) -> Bool {
   li > 0 && li <= 1000000 && ge > 0 && ge <= 1000000 &&
-  p > 0 && p <= 1000000 && s > 0 && s <= 1000000 &&
-  li + 4 * ge + 5 * p == 2 * s
+    p > 0 && p <= 1000000 && s > 0 && s <= 1000000 &&
+    li + 4 * ge + 5 * p == 2 * s
 }
 
 struct Composition {

@@ -11,19 +11,19 @@ fn rounded() -> Bool
 {
   let n = 9007199254740993
   n.to_f64() == 9007199254740992.0 &&
-  n.to_f64_round("RNE") == 9007199254740992.0 &&
-  n.to_f64_round("RNA") == 9007199254740994.0 &&
-  n.to_f64_round("RTP") == 9007199254740994.0 &&
-  (-n).to_f64_round("RTN") == -9007199254740994.0 &&
-  (-n).to_f64_round("RTZ") == -9007199254740992.0 &&
-  (-2.5).to_int_round("RNA") == -3 &&
-  2.5.to_int_round("RNE") == 2 &&
-  3.5.to_int_round("RNE") == 4 &&
-  (-2.9).to_int_round("RTZ") == -2 &&
-  (-2.1).to_int_round("RTN") == -3 &&
-  (-2.9).to_int_round("RTP") == -2 &&
-  Int.MIN.to_f64().to_int_round("RTZ") == Int.MIN &&
-  Int.MAX.to_f64_round("RTZ").to_int_round("RTZ") == 9223372036854774784
+    n.to_f64_round("RNE") == 9007199254740992.0 &&
+    n.to_f64_round("RNA") == 9007199254740994.0 &&
+    n.to_f64_round("RTP") == 9007199254740994.0 &&
+    (-n).to_f64_round("RTN") == -9007199254740994.0 &&
+    (-n).to_f64_round("RTZ") == -9007199254740992.0 &&
+    (-2.5).to_int_round("RNA") == -3 &&
+    2.5.to_int_round("RNE") == 2 &&
+    3.5.to_int_round("RNE") == 4 &&
+    (-2.9).to_int_round("RTZ") == -2 &&
+    (-2.1).to_int_round("RTN") == -3 &&
+    (-2.9).to_int_round("RTP") == -2 &&
+    Int.MIN.to_f64().to_int_round("RTZ") == Int.MIN &&
+    Int.MAX.to_f64_round("RTZ").to_int_round("RTZ") == 9223372036854774784
 }
 
 fn remainder() -> Bool

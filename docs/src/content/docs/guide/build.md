@@ -97,7 +97,7 @@ SHIKI_BUILD_CACHE=off shiki build square.shiki --target native -o square
 
 ## 中間表現を調べる
 
-`shiki build square.shiki --target mir -o square.mir` で、生成コードの制御フローと値の受け渡しを読めます。MIR の表記は Rust のバージョンによって変わります。
+`shiki build square.shiki --target mir -o square.mir` で、`--target native` が実際にコンパイルするコードの制御フローと値の受け渡しを読めます。プログラムが直接経路に収まれば直接経路のコードを、収まらなければ汎用ランタイムを使うコードを、ネイティブと同じ最適化レベルで出力します。どちらになるかは `shiki build square.shiki --target native --explain` で確かめられます。MIR の表記は Rust のバージョンによって変わります。
 
 ## 画像・日時・TOML・YAML を含むプログラム
 
