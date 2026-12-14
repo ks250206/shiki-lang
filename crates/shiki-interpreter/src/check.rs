@@ -1,4 +1,5 @@
 mod csv;
+mod discard;
 pub(crate) mod effects;
 mod elementwise;
 mod ghost;
@@ -503,6 +504,22 @@ fn infer_program<'a>(
                 rewrites: HashMap::new(),
                 site: None,
                 witnesses: vec![],
+                performed: std::cell::Cell::new(0),
+                // The REPL prints the value of each submission (`xs.push(2)`):
+                // the last statement of each input, which has its own file.
+                trailing: match &f.body.kind {
+                    ExprKind::Block(statements, _) if f.name.text == "@session" => {
+                        let mut last = HashMap::new();
+                        for s in statements {
+                            let span = Recovery::span(s);
+                            let value = matches!(s, Statement::Discard(_)).then_some(span);
+                            last.insert(span.file, value);
+                        }
+                        last.into_values().flatten().collect()
+                    }
+                    _ => HashSet::new(),
+                },
+                discards: vec![],
             };
             let kind = if f.lemma { "lemma" } else { "ghost function" };
             if f.ghost && !f.effects.is_empty() {
@@ -834,6 +851,9 @@ fn infer_program<'a>(
                     ));
                 }
                 codecs.insert(span, shape);
+            }
+            if !checker.discards.is_empty() {
+                return Err(checker.discards.swap_remove(0));
             }
             Ok(())
         };
@@ -1384,6 +1404,14 @@ struct Checker<'a> {
     rewrites: HashMap<usize, Expr>,
     site: Option<(usize, Span)>,
     witnesses: Vec<(String, Ty, Span)>,
+    // Effectful operations checked so far, handled ones included. A
+    // discarded statement that adds none has no effect (ADR 0122).
+    performed: std::cell::Cell<usize>,
+    // Last statements of tail-less blocks that must produce a value: the
+    // mismatch with the expected type reports them (`{ 42; }`).
+    trailing: HashSet<Span>,
+    // Discarded values, reported once the rest of the body type-checks.
+    discards: Vec<Diagnostic>,
 }
 
 // Builder methods that return their receiver's collection type.
@@ -1499,7 +1527,7 @@ fn check_template(
         return Err(Diagnostic::new(
             "SHK-T001",
             args[0].span,
-            "invalid format template; a field is {}, {0} or {:spec}, and braces are written {{ and }}",
+            "invalid format template; a field is {}, {0}, {name} or {:spec}, and braces are written {{ and }}",
         ));
     };
     let fields = pieces
@@ -1529,14 +1557,29 @@ fn check_template(
         return Err(Diagnostic::new("SHK-T002", args[0].span, message));
     }
     for piece in &pieces {
+        let Piece::Field(_, spec) = piece else {
+            continue;
+        };
+        // `{:1$}` and `{:.2$}` take the width or precision from an integer.
+        for i in [spec.width_arg, spec.precision_arg].into_iter().flatten() {
+            if classes[i].is_some_and(|c| c != crate::basics::FormatClass::Integer) {
+                return Err(Diagnostic::new(
+                    "SHK-T001",
+                    args[i + 1].span,
+                    "a width or precision argument (`N$`) must be an integer",
+                ));
+            }
+        }
+    }
+    for piece in &pieces {
         if let Piece::Field(i, spec) = piece
             && let Some(class) = classes[*i]
             && !spec.accepts(class)
         {
             let wanted = match spec.kind {
-                crate::basics::FormatKind::Fixed | crate::basics::FormatKind::Exponent(_) => {
-                    "a floating-point value"
-                }
+                crate::basics::FormatKind::Fixed
+                | crate::basics::FormatKind::Exponent(_)
+                | crate::basics::FormatKind::General(_) => "a floating-point value",
                 crate::basics::FormatKind::Display if !spec.alternate => "a number",
                 _ => "an integer",
             };
@@ -1758,11 +1801,38 @@ impl Checker<'_> {
         if d.code != "SHK-N001" || d.span != n.span || d.message.contains(';') {
             return d;
         }
-        let hint = self.name_hint(&display_name(&n.text));
+        let hint = match self.outer_local(&n.text) {
+            Some(outer) => format!(
+                "; a nested fn does not capture the local variables of {outer}: pass {} as a parameter, or use a closure",
+                n.text
+            ),
+            None => self.name_hint(&display_name(&n.text)),
+        };
         Diagnostic {
             message: d.message + &hint,
             ..d
         }
+    }
+
+    /// The enclosing function of this nested fn (ADR 0120) when it binds
+    /// `name` as a parameter or local.
+    fn outer_local(&self, name: &str) -> Option<String> {
+        let (mut outer, last) = self.function.rsplit_once('$')?;
+        if last.bytes().all(|b| b.is_ascii_digit()) {
+            outer = outer.rsplit_once('$')?.0;
+        }
+        let f = self.globals.functions.get(outer)?.function;
+        let binds = |e: &Expr| match &e.kind {
+            ExprKind::Block(statements, _) => statements.iter().any(|s| match s {
+                Statement::Let { name: n, .. } => n.text == name,
+                Statement::Bind(pattern, ..) => pattern.bindings().iter().any(|n| n.text == name),
+                _ => false,
+            }),
+            ExprKind::For(pattern, ..) => pattern.bindings().iter().any(|n| n.text == name),
+            _ => false,
+        };
+        (f.params.iter().any(|(p, _)| p.text == name) || f.body.any(&mut |e| binds(e)))
+            .then(|| display_name(outer))
     }
 
     fn name_hint(&self, target: &str) -> String {
@@ -1773,6 +1843,17 @@ impl Checker<'_> {
             .chain(self.globals.operations.keys())
             .map(|k| display_name(k));
         if let Some((owner, member)) = target.rsplit_once('.') {
+            // `C.inc(c)`: a method is called on a value.
+            if self
+                .globals
+                .methods
+                .iter()
+                .any(|(ty, methods)| display_name(ty) == owner && methods.contains_key(member))
+            {
+                return format!(
+                    "; {member} is a method of {owner}: call it on a value, as value.{member}(...)"
+                );
+            }
             // The variants of a source enum, in declaration order.
             let variants: Vec<String> = self
                 .globals
@@ -1813,6 +1894,11 @@ impl Checker<'_> {
                 let all: Vec<&str> = all.iter().map(String::as_str).collect();
                 return format!("; {}", shiki_syntax::suggest::one_of(&all));
             }
+            // A host task such as `Clock.monotonic_nanos` named outside
+            // `await` is not a value.
+            if builtin.contains(&member) && !self.globals.functions.contains_key(target) {
+                return Self::await_hint(target).unwrap_or_default();
+            }
             // A small built-in namespace is listed in full.
             if !builtin.is_empty() && builtin.len() <= 8 && !builtin.contains(&member) {
                 let all: Vec<String> = builtin.iter().map(|m| format!("{owner}.{m}")).collect();
@@ -1842,6 +1928,20 @@ impl Checker<'_> {
                 .map(|s| (*s).to_owned()),
         );
         shiki_syntax::suggest::did_you_mean(target, names.iter().map(String::as_str))
+    }
+
+    /// The fix for a host task used without `await`.
+    fn await_hint(target: &str) -> Option<String> {
+        let (owner, _) = target.split_once('.')?;
+        matches!(
+            owner,
+            "Clock" | "Task" | "Channel" | "Atomic" | "Mutex" | "Semaphore"
+        )
+        .then(|| {
+            format!(
+                "; {target} is an async host operation: call it as `await {target}(...)` inside an async fn that declares the Async effect"
+            )
+        })
     }
 
     /// `std.stats.mean(...)` without an import fails on the root `std`.
@@ -2026,6 +2126,12 @@ impl Checker<'_> {
     }
 
     fn expect_flow(&mut self, expr: &Expr, expected: &Ty, item: Option<&Ty>) -> Fallible<Ty> {
+        if let ExprKind::Block(statements, None) = &expr.kind
+            && let Some(Statement::Discard(last)) = statements.last()
+            && !matches!(self.inf.resolve(expected), Ty::Unit | Ty::Var(_))
+        {
+            self.trailing.insert(last.span);
+        }
         self.set_hint(expected);
         self.conversion_hint(expr, expected);
         let actual = self.flow_expr(expr, item)?;
@@ -2417,6 +2523,20 @@ impl Checker<'_> {
                     annotation,
                     value,
                 } => {
+                    // `let None = 5` would hide the constructor from every
+                    // later use (ADR 0124).
+                    if matches!(name.text.as_str(), "Some" | "None" | "Ok" | "Err")
+                        || self.globals.variants.contains_key(&name.text)
+                    {
+                        return Err(Diagnostic::new(
+                            "SHK-N002",
+                            name.span,
+                            format!(
+                                "'{}' is an enum variant; a let binding cannot reuse its name. To match a value against it, use `if let {0} = value` or match",
+                                name.text
+                            ),
+                        ));
+                    }
                     if let Some(t) = annotation {
                         let expected = self.globals.ty(t, self.scope)?;
                         let actual = self.expect(value, &expected)?;
@@ -2535,7 +2655,20 @@ impl Checker<'_> {
                     self.contract = contract;
                     checked?
                 }
-                Statement::Discard(e) => self.flow_expr(e, item)?,
+                Statement::Discard(e) => {
+                    let before = self.performed.get();
+                    let moved = (self.moved.len(), self.inf.copy_required.len());
+                    let ty = self.flow_expr(e, item)?;
+                    // Consuming an affine value (`close(handle)`) is the point
+                    // of such a statement, like an effect.
+                    if self.performed.get() == before
+                        && (self.moved.len(), self.inf.copy_required.len()) <= moved
+                        && !self.trailing.contains(&e.span)
+                    {
+                        self.discarded(e, &ty);
+                    }
+                    ty
+                }
             };
             diverges |= ty == Ty::Never;
         }
@@ -2564,6 +2697,7 @@ impl Checker<'_> {
     }
 
     fn require(&self, effect: &str, span: Span) -> Fallible<()> {
+        self.performs();
         if self.contract || !self.effects.labels.contains(effect) {
             let effect = display_name(effect);
             let fix = if self.contract {
@@ -3274,6 +3408,7 @@ impl Checker<'_> {
                 });
             }
         };
+        self.performs();
         if !handlers.iter().any(|name| {
             effects::substitutions(name)
                 .is_some_and(|operations| effects::handles(operations, &n.text))
@@ -3328,10 +3463,14 @@ impl Checker<'_> {
             && (local.is_some()
                 || (!self.globals.functions.contains_key(&name.text) && !enum_builtin))
         {
+            let hint = Self::await_hint(&name.text).filter(|_| local.is_none());
             return Err(Diagnostic::new(
                 "SHK-T002",
                 name.span,
-                "type arguments require a declared generic function",
+                format!(
+                    "type arguments require a declared generic function{}",
+                    hint.unwrap_or_default()
+                ),
             ));
         }
         if let Some((ty, _)) = local {
@@ -3564,8 +3703,12 @@ impl Checker<'_> {
                 arity(name, 1, 0)?;
             }
             let mut diverges = self.expect(&args[0], &Ty::String)? == Ty::Never;
+            let template = match &args[0].kind {
+                ExprKind::Lit(Literal::String(text)) => crate::basics::parse_template(text),
+                _ => None,
+            };
             let mut classes = vec![];
-            for arg in &args[1..] {
+            for (i, arg) in args[1..].iter().enumerate() {
                 let ty = self.expr(arg)?;
                 let ty = self.inf.resolve(&ty);
                 classes.push(match ty {
@@ -3574,22 +3717,26 @@ impl Checker<'_> {
                     Ty::Never => None,
                     _ => Some(crate::basics::FormatClass::Other),
                 });
-                if !ty.numeric() && !matches!(ty, Ty::String | Ty::Char | Ty::Bool | Ty::Never) {
-                    // A user type or parameter that implements Display formats
-                    // as its string (ADR 0104); built-in arguments keep the
-                    // Edition 2026 scalar rule.
-                    let user = match &ty {
-                        Ty::Param(_) | Ty::Dyn(..) => true,
-                        Ty::Named(n, _) => n != TUPLE && crate::value::exact_kind(n).is_none(),
-                        _ => false,
-                    };
-                    if !user
-                        || !self.globals.standard("Display")
-                        || !self.globals.head_implements(&ty, "Display", self.bounds)
-                    {
-                        return Err(invalid(arg.span, "format", &ty));
-                    }
-                    self.display_argument(arg, &ty, true);
+                if matches!(ty, Ty::Var(_)) {
+                    return Err(Diagnostic::new(
+                        "SHK-T003",
+                        arg.span,
+                        "cannot infer the type of this format argument; annotate it",
+                    ));
+                }
+                // Every value println shows formats as println shows it
+                // (ADR 0123): a Display implementation renders it, except
+                // for a value that only `{:?}` fields show.
+                let only_debug = template.as_ref().is_some_and(|pieces| {
+                    pieces.iter().all(|p| match p {
+                        crate::basics::Piece::Field(j, spec) => {
+                            *j != i || spec.kind == crate::basics::FormatKind::Debug
+                        }
+                        crate::basics::Piece::Text(_) => true,
+                    })
+                });
+                if !only_debug && self.globals.standard("Display") {
+                    self.display_argument(arg, &ty, false);
                 }
                 diverges |= ty == Ty::Never;
             }
@@ -3649,6 +3796,30 @@ impl Checker<'_> {
                 .globals
                 .constructor(name, &mut self.inf, args.len())
                 .map_err(|d| self.suggest_name(d, name))?;
+            // A record variant (ADR 0120) is built with its field names.
+            if let [Ty::Named(record, _)] = params.as_slice()
+                && record.rfind('@').is_some_and(|i| i > 0)
+                && !matches!(
+                    args,
+                    [Expr { kind: ExprKind::Struct(n, _) | ExprKind::DefaultStruct(n, _) | ExprKind::Update(n, ..), .. }]
+                        if n.text == *record
+                )
+            {
+                let mut fields: Vec<_> = (self.globals.records.get(record).into_iter())
+                    .flatten()
+                    .map(|(field, _)| format!("{field}: ..."))
+                    .collect();
+                fields.sort();
+                let variant = display_name(&name.text);
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    name.span,
+                    format!(
+                        "{variant} has named fields; write {variant} {{ {} }}",
+                        fields.join(", ")
+                    ),
+                ));
+            }
             self.globals.check_constructor(&result, name.span)?;
             Ty::pure_fn(params, Box::new(result))
         };
@@ -3673,7 +3844,17 @@ impl Checker<'_> {
                 .ok()
                 .and_then(|i| args.get(i))
                 .cloned()
-                .ok_or_else(|| unknown(field));
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        "SHK-N001",
+                        field.span,
+                        format!(
+                            "tuple {owner} has no element {}; its elements are .0 to .{}",
+                            field.text,
+                            args.len().saturating_sub(1)
+                        ),
+                    )
+                });
         }
         let ty = self.globals.field(record, field).map_err(|d| {
             let fields = self.globals.records.get(record).into_iter().flatten();
@@ -3681,6 +3862,18 @@ impl Checker<'_> {
                 &field.text,
                 fields.map(|(name, _)| name.as_str()),
             );
+            let newtype = (self.globals.records.get(record))
+                .is_some_and(|fields| fields.len() == 1 && fields.contains_key("@inner"));
+            if d.code == "SHK-N001" && newtype {
+                return Diagnostic {
+                    message: format!(
+                        "newtype {} has no field '{}'; read the wrapped value with .value()",
+                        display_name(record),
+                        field.text
+                    ),
+                    ..d
+                };
+            }
             if d.code == "SHK-N001" {
                 let kind = if self.globals.records.contains_key(record) {
                     "struct"
@@ -4651,11 +4844,35 @@ impl Checker<'_> {
         // An array literal operand takes the shape of a vector or matrix on
         // the other side (`v + [1.0, 0.0]`, ADR 0107).
         let literal = |e: &Expr| matches!(e.kind, ExprKind::Array(_));
+        // An unsuffixed integer literal takes the fixed width of the other
+        // operand (`x == 3`, `x + 1` with `x: U8`), range-checked as in
+        // `let x: U8 = 3` (ADR 0124).
+        // `0i64` keeps its written type (Program::suffixed).
+        let suffixed = &self.globals.suffixed;
+        let unsuffixed = |e: &Expr| {
+            matches!(e.kind, ExprKind::Lit(Literal::Int(_)))
+                && !suffixed.contains(&(e.span.file, e.span.end))
+        };
+        let integer = |e: &Expr| match &e.kind {
+            ExprKind::Unary(op, inner) => op == "-" && unsuffixed(inner),
+            _ => unsuffixed(e),
+        };
         let (a, b) = if literal(left) && !literal(right) {
             let b = self.expr(right)?;
             (self.shaped_operand(left, &b)?, b)
+        } else if integer(left) && !integer(right) && !literal(right) {
+            let b = self.expr(right)?;
+            if let fixed @ Ty::Fixed(_) = self.inf.resolve(&b) {
+                self.hint = Some(fixed);
+            }
+            (self.expr(left)?, b)
         } else {
             let a = self.expr(left)?;
+            if integer(right)
+                && let fixed @ Ty::Fixed(_) = self.inf.resolve(&a)
+            {
+                self.hint = Some(fixed);
+            }
             let b = self.shaped_operand(right, &a)?;
             (a, b)
         };
@@ -4682,11 +4899,16 @@ impl Checker<'_> {
                 && let Ty::Numeric(Numeric::Quantity(y)) = &b
             {
                 let dim = x.combine(op, *y).ok_or_else(|| {
-                    Diagnostic::new(
-                        "SHK-T010",
-                        right.span,
-                        format!("incompatible quantities: {x} {op} {y}"),
-                    )
+                    // Celsius and Fahrenheit are Kelvin temperatures with an
+                    // offset; the type keeps only the dimension.
+                    let message = if x.absolute && y.absolute && op == "+" {
+                        "cannot add two temperatures (Kelvin, Celsius or Fahrenheit); subtract them for a temperature difference, or add a DeltaKelvin, DeltaCelsius or DeltaFahrenheit".to_owned()
+                    } else if !x.absolute && y.absolute && op == "-" {
+                        "cannot subtract a temperature from a temperature difference; write temperature - difference".to_owned()
+                    } else {
+                        format!("incompatible quantities: {x} {op} {y}")
+                    };
+                    Diagnostic::new("SHK-T010", right.span, message)
                 })?;
                 return Ok(Ty::Numeric(Numeric::Quantity(dim)));
             }
@@ -4704,6 +4926,14 @@ impl Checker<'_> {
                 (Ty::Numeric(Numeric::Quantity(_) | Numeric::Complex(_)), Ty::F64) => return Ok(a),
                 (Ty::F64, Ty::Numeric(Numeric::Quantity(_) | Numeric::Complex(_))) if op == "*" => {
                     return Ok(b);
+                }
+                // `1.0 / r` has the inverse dimension (1/Ohm).
+                (Ty::F64, Ty::Numeric(y @ Numeric::Quantity(_))) => {
+                    let one = Numeric::Quantity(Dimension::named("One").expect("unit One"));
+                    let result = one.product(op, y).ok_or_else(|| {
+                        Diagnostic::new("SHK-T010", right.span, "dimension exponent overflow")
+                    })?;
+                    return Ok(Ty::Numeric(result));
                 }
                 _ => {}
             }
@@ -4915,6 +5145,26 @@ impl Checker<'_> {
                 }
             }
             Index(base, index) => {
+                // `id[String]` without a call: type arguments are written on
+                // calls only.
+                if let (Var(f), Var(t)) = (&base.kind, &index.kind)
+                    && t.text.starts_with(|c: char| c.is_ascii_uppercase())
+                    && !self
+                        .locals
+                        .iter()
+                        .any(|(n, ..)| *n == f.text || *n == t.text)
+                    && self.globals.functions.contains_key(&f.text)
+                {
+                    let name = display_name(&f.text);
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        index.span,
+                        format!(
+                            "type arguments are written only on calls, as {name}[{}](...); to use {name} as a value, annotate the binding with its function type (`let g: fn(...) -> ... = {name}`)",
+                            t.text
+                        ),
+                    ));
+                }
                 let ty = self.expr(base)?;
                 let custom =
                     self.trait_index(base, index, &ty, Some((traits::site(expr), span)))?;
@@ -4972,6 +5222,19 @@ impl Checker<'_> {
                 }
             }
             Update(n, fields, base) => {
+                // `Rect { w: 5, ..r }` names the hidden record of a record
+                // variant (ADR 0120), which has no update.
+                if let Some(at) = n.text.rfind('@').filter(|&i| i > 0) {
+                    let owner = display_name(&n.text[..at]);
+                    let variant = format!("{owner}.{}", &n.text[at + 1..]);
+                    return Err(Diagnostic::new(
+                        "SHK-T001",
+                        base.span,
+                        format!(
+                            "a record variant has no `..base` update: the base is a {owner}, whose variant is known only to a match; take the fields with a pattern (`{variant} {{ .. }} => ...`) and build a new {variant} {{ .. }}"
+                        ),
+                    ));
+                }
                 self.record_literal(&n.text, n.span)?;
                 let record = self
                     .globals
@@ -5313,11 +5576,16 @@ impl Checker<'_> {
                     self.loop_target(Some(label))?;
                 }
                 if self.contract || self.loops.is_empty() {
-                    return Err(Diagnostic::new(
-                        "SHK-T005",
-                        span,
-                        "break and continue require a loop body outside contracts",
-                    ));
+                    let message = if self.contract {
+                        "break and continue cannot appear in a contract"
+                    } else if !self.closures.is_empty() {
+                        "break and continue cannot leave a closure; the loop around it is not visible inside. Return a value from the closure, or use a for loop instead of the callback"
+                    } else if self.deferred {
+                        "break and continue cannot leave a defer block"
+                    } else {
+                        "break and continue must be inside a loop body (for, while or loop)"
+                    };
+                    return Err(Diagnostic::new("SHK-T005", span, message));
                 }
                 let target = self.loop_target(label.as_ref())?;
                 if let Break(_, value) = &expr.kind {

@@ -1,0 +1,36 @@
+// ADR 0123: debug fields, named fields, argument widths, {:g} and digit groups.
+struct P { x: Int, s: String }
+struct Q { x: Int }
+impl Display for Q { fn to_string(self: Self) -> String { "Q" + self.x.to_string() } }
+enum E { A(Int), B { c: Char } }
+const LIMIT: Int = 7
+
+fn main() effects { Console } {
+  let p = P { x: 1, s: "a" }
+  let q = Q { x: 2 }
+  let name = "Ann"
+  let width = 6
+  let c = 'z'
+  // `{:?}` quotes text and keeps structure, as inside a collection.
+  println(format("{:?} {:?} {:?} {:?} {:?}", "hi\n", 'c', 1.5, [Some("x")], p))
+  println(format("{q} {q:?} {0:?} {1:>6?}|", q, "ab"))
+  println(format("{:?} {}", E.B { c: 'k' }, E.A(3)))
+  println(format("{:?}", (1, 'x', "y", [1.0, 2.5])))
+  // Named fields read variables and constants in scope.
+  println(format("[{name:>width$}] [{c}] [{c:?}] [{:?}] {LIMIT}", ['a', 'b']))
+  let xs = [1, 2]
+  let f = fn() { format("{xs:?}/{LIMIT}") }
+  println(f())
+  // Width and precision from arguments.
+  let digits = 2
+  println(format("{:.digits$} {:>1$}| {2:.1$}", 2.71828, 5, 3.14159))
+  // `{:g}`: significant digits, the shorter notation.
+  println(format("{:.3g} {:g} {:G} {:#g} {:g} {:g} {:g}", 3.14159, 1e-7, 1e20, 2.0, 0.0, 100000.0, 1234567.0))
+  println(format("{:g} {:.2g} {:+g}", -0.000123456, 0.0999, 42.0))
+  // Digit groups.
+  println(format("{:,} {:_} {:_b} {:#_x} {:,.2} {:>10,}|", -1234567, 1000000, 10, 65535, 9876543.219, 4096))
+  println(format("{:,} {:,} {:_o} {:+,}", 999, 1000, 4095, 1234))
+  // A template that is not a literal checks its fields at run time.
+  let t = "{:?}|{}|{:?}|{:,}"
+  println(format(t, "s", c, c, 12345))
+}

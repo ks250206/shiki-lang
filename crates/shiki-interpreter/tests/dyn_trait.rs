@@ -325,14 +325,15 @@ fn equality_ordering_and_codecs_are_rejected() {
             "SHK-T011",
             "trait objects cannot be serialized",
         ),
-        (
-            "fn main() { let s: dyn Shape = Dot; let _ = format(\"{}\", s) }",
-            "SHK-T001",
-            "'format' is not defined for dyn Shape",
-        ),
     ] {
         reject(main, code, message);
     }
+    // `format` shows a trait object as println does (ADR 0123).
+    assert_eq!(
+        shapes("fn main() effects { Console } { let s: dyn Shape = Dot; println(format(\"{}|{:?}\", s, s)); println(s) }")
+            .unwrap(),
+        "Dot|Dot\nDot\n"
+    );
     for key in ["Map[dyn Shape, Int]", "Set[dyn Shape]"] {
         reject(
             &format!("fn f(x: {key}) {{}}"),

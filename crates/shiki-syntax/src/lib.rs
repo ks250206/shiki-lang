@@ -113,6 +113,9 @@ pub struct Program {
     /// The synthetic spans of generated layout code (ADR 0108), each range
     /// with the name of the record that produced it.
     pub synthetic: Vec<(Span, Span)>,
+    /// Integer literal tokens written with the `i64` suffix, which keep the
+    /// Int type where an unsuffixed literal adopts a fixed width (ADR 0124).
+    pub suffixed: Vec<Span>,
 }
 
 /// `const NAME: Type = expr` evaluated at compile time (ADR 0099).
@@ -439,6 +442,101 @@ impl Bitfield {
             field.name, field.width
         )
     }
+}
+
+/// A literal `format` template with its named fields (`{total}`,
+/// `{:width$}`) replaced by positions after the `count` written arguments,
+/// and the names in order with their byte offsets in the unescaped
+/// template (ADR 0123).
+pub fn format_names(template: &str, count: usize) -> (String, Vec<(String, usize)>) {
+    let mut names: Vec<(String, usize)> = vec![];
+    // A name shown both with `{x}` and `{x:?}` is passed twice: `{:?}`
+    // shows the value itself, the other field its Display rendering.
+    let mut keys: Vec<String> = vec![];
+    let mut index = |name: &str, debug: bool, at: usize, names: &mut Vec<(String, usize)>| {
+        let key = if debug {
+            format!("{name}?")
+        } else {
+            name.to_owned()
+        };
+        let i = match keys.iter().position(|k| *k == key) {
+            Some(i) => i,
+            None => {
+                keys.push(key);
+                names.push((name.to_owned(), at));
+                names.len() - 1
+            }
+        };
+        (count + i).to_string()
+    };
+    let identifier = |s: &str| {
+        s.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+    };
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(i) = rest.find(['{', '}']) {
+        out.push_str(&rest[..i]);
+        let at = template.len() - rest.len() + i;
+        rest = &rest[i..];
+        if rest.starts_with("{{") || rest.starts_with("}}") || rest.starts_with('}') {
+            let n = if rest.starts_with("{{") || rest.starts_with("}}") {
+                2
+            } else {
+                1
+            };
+            out.push_str(&rest[..n]);
+            rest = &rest[n..];
+            continue;
+        }
+        let Some(close) = rest.find('}') else {
+            break;
+        };
+        let item = &rest[1..close];
+        let (position, spec) = match item.split_once(':') {
+            Some((p, s)) => (p, Some(s)),
+            None => (item, None),
+        };
+        out.push('{');
+        if identifier(position) {
+            let debug = spec.is_some_and(|s| s.ends_with('?'));
+            out.push_str(&index(position, debug, at + 1, &mut names));
+        } else {
+            out.push_str(position);
+        }
+        if let Some(spec) = spec {
+            out.push(':');
+            // `name$` names the width or precision argument; a `$` fill
+            // comes first and is followed by an alignment.
+            let mut piece = spec;
+            let spec_at = at + 2 + position.len();
+            while let Some(d) = piece.find('$') {
+                let start = piece[..d]
+                    .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .map_or(0, |j| j + 1);
+                let mut start = start;
+                // `{:0width$}`: the zero flag comes before a named width.
+                if piece[start..d].starts_with('0') && identifier(&piece[start + 1..d]) {
+                    start += 1;
+                }
+                let word = &piece[start..d];
+                out.push_str(&piece[..start]);
+                if identifier(word) {
+                    let offset = spec_at + (spec.len() - piece.len()) + start;
+                    out.push_str(&index(word, false, offset, &mut names));
+                } else {
+                    out.push_str(word);
+                }
+                out.push('$');
+                piece = &piece[d + 1..];
+            }
+            out.push_str(piece);
+        }
+        out.push('}');
+        rest = &rest[close + 1..];
+    }
+    out.push_str(rest);
+    (out, names)
 }
 
 /// The value with the lowest `width` bits set.

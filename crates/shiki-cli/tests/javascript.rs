@@ -273,6 +273,8 @@ fn compare_execution_and_trap_spans() {
         "numeric-review",
         "text-review",
         "sleep-limit",
+        "language-fixes",
+        "format-extensions",
         "int-arithmetic",
         "collection-loops",
         "int-euclid",

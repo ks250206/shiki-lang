@@ -211,6 +211,9 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-T014" => {
             "A @no_alloc function or one of its callees may allocate. Read the noted operation or call chain."
         }
+        "SHK-T015" => {
+            "Values never change in place: keep the result (`xs = xs.push(x)`), or discard it explicitly with `let _ = ...`."
+        }
         "SHK-M001" | "SHK-M002" => {
             "Check pattern coverage and unreachable alternatives; use let-else for a refutable let."
         }

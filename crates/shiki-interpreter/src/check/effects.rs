@@ -231,7 +231,17 @@ impl Checker<'_> {
                 // or any nested function type.
                 *supplied = limit.clone();
             }
+            // A user type that implements Iterator enters an Iterator
+            // parameter (`xs.iter().zip(Up { n: 0 })`) as its iteration.
+            if matches!(self.inf.resolve(&param), Ty::Iterator(_))
+                && let Some(element) = self.trait_iterable(arg, &actual)?
+            {
+                actual = Ty::Iterator(Box::new(element));
+            }
             self.inf.unify(&param, &actual, arg.span)?;
+        }
+        if !row.labels.is_empty() || row.tail.is_some() {
+            self.performs();
         }
         // Discharge complete labels only after solving the callback row.
         // An async task with Network or FileSystem may perform other real
@@ -285,6 +295,8 @@ impl Checker<'_> {
     // The body may perform the operation. The handler itself runs with
     // the outer binding, so its own effects remain in the result row.
     pub(super) fn operation_handler(&mut self, op: &Name, ty: Ty, args: &[Expr]) -> Fallible<Ty> {
+        // The handled effects still happen inside the call.
+        self.performs();
         let Ty::Function(params, output, mut handled) = ty else {
             unreachable!()
         };
@@ -307,6 +319,8 @@ impl Checker<'_> {
     // capture : (fn() -> T ! {Console | e}) -> (T, String) ! e
     // handle  : (fn() -> T ! {Console | e}, fn(String) -> Unit ! e) -> T ! e
     pub(super) fn console_handler(&mut self, name: &Name, args: &[Expr]) -> Fallible<Ty> {
+        // The handled effects still happen inside the call.
+        self.performs();
         let result = self.inf.fresh();
         let row = EffectRow {
             async_callback: false,

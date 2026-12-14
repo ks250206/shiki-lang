@@ -1,0 +1,76 @@
+// ADR 0123 and 0124: display, parsing and checking fixes that every backend shares.
+newtype Id = Int
+newtype Positive = Int where self > 0
+struct Empty {}
+struct Point { x: Int, y: Int }
+struct Labeled { name: String }
+impl Display for Labeled { fn to_string(self: Self) -> String { "<" + self.name + ">" } }
+enum Shape { Circle(Int), Rect { w: Int, h: Int } }
+trait Area { fn scale(self: Self) -> Int { 1 } fn area(self: Self) -> Int }
+impl Area for Point { fn area(self: Self) -> Int { self.x * self.y } }
+fn positive(n: Int) -> Int requires n > 0 ensures result > 0 { n }
+
+enum Token { Num(Int), Zero, Pair { a: Int, b: Int } }
+impl Token {
+  fn of(n: Int) -> Self { if n == 0 { Self.Zero } else { Self.Num(n) } }
+  fn pair() -> Self { Self.Pair { a: 1, b: 2 } }
+  fn value(self: Self) -> Int { match self { Self.Num(n) => n, Self.Zero => 0, Self.Pair { a, b } => a + b } }
+}
+struct Counter { n: Int }
+impl Counter { fn inc(mut self: Self) -> Self { self.n += 1;
+    self
+  }
+}
+struct Up { n: Int }
+impl Iterator for Up {
+  type Item = Int
+  fn next(self: Self) -> Option[(Int, Up)] { if self.n >= 3 { None } else { Some((self.n, Up { n: self.n + 1 })) } }
+}
+
+fn main() effects { Console } {
+  // Unary minus applies after a method call on a literal.
+  println(-5.abs())
+  println(-1.max(0))
+  println(-2.5.abs())
+  println(-9223372036854775808)
+  // Newtypes show as constructor calls, empty structs as `E {}`.
+  println(Id(3))
+  println([Id(4), Id(5)])
+  println(Positive.try_from(7))
+  println(Empty {})
+  println(Some(Empty {}))
+  // One-line trait bodies and contracts.
+  println(Point { x: 2, y: 3 }.area() + Point { x: 1, y: 1 }.scale())
+  println(positive(4))
+  // format and to_string accept every value println shows.
+  println(format("{} | {} | {}", [1, 2], Point { x: 1, y: 2 }, (1, "a", 'b')))
+  println(format("{:>10}|{:<8}|", Some(3), Empty {}))
+  println(format("{} {}", Labeled { name: "x" }, [Labeled { name: "y" }]))
+  println(format("{} {}", Shape.Rect { w: 1, h: 2 }, Shape.Circle(3)))
+  println(format("{}", Id(9)))
+  println(Point { x: 5, y: 6 }.to_string())
+  println(Shape.Circle(1).to_string().len())
+  println(Quantity[F64, Meter](2.5).to_string())
+  println(format("{}", Quantity[F64, Second](1.5)))
+  // `Self.Variant` inside an enum impl, in expressions and patterns.
+  println([Token.of(0), Token.of(3), Token.pair()])
+  println(Token.of(4).value() + Token.pair().value())
+  // A `mut self` receiver changes only its own copy.
+  let c = Counter { n: 1 }
+  println(c.inc().inc())
+  println(c)
+  // A user Iterator as the argument of zip and chain.
+  println([10, 20].iter().zip(Up { n: 0 }).collect())
+  println([9].iter().chain(Up { n: 1 }).collect())
+  // A scalar divided by a quantity has the inverse unit.
+  let r1 = Quantity[F64, Ohm](100.0)
+  let r2 = Quantity[F64, Ohm](300.0)
+  println(1.0 / (1.0 / r1 + 1.0 / r2))
+  println(2.0 / Quantity[F64, Second](0.5))
+  // Integer literals take the fixed width of the other operand.
+  let x: U8 = 3
+  println([x == 3, x < 10, 2 < x])
+  println(x + 1)
+  let w: U32 = 7
+  println(w >> 1)
+}

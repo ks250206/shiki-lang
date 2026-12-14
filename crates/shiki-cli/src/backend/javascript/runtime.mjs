@@ -718,8 +718,13 @@ function display(value, shape) {
     const fields = shape?.v?.[name || "@tuple"];
     return name + (value.fields.length ? "(" + value.fields.map((x, j) => nested(x, fields?.[j])).join(", ") + ")" : "");
   }
-  if (value.name) return value.name.split("::").at(-1).split("@").at(-1) + " { " +
-    Object.keys(value.fields).sort(compare).map(k => k + ": " + nested(value.fields[k], shape?.f?.[k])).join(", ") + " }";
+  if (value.name) {
+    const name = value.name.split("::").at(-1).split("@").at(-1), keys = Object.keys(value.fields);
+    // A newtype shows as its constructor call: `Id(3)` (ADR 0124).
+    if (keys.length === 1 && keys[0] === "@inner") return name + "(" + nested(value.fields["@inner"], shape?.f?.["@inner"]) + ")";
+    if (!keys.length) return name + " {}";
+    return name + " { " + keys.sort(compare).map(k => k + ": " + nested(value.fields[k], shape?.f?.[k])).join(", ") + " }";
+  }
   return "<iterator>";
 }
 

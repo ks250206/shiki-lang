@@ -675,7 +675,17 @@ impl fmt::Display for Value {
             }
             Self::Record(name, fields, _) => {
                 let name = name.rsplit("::").next().unwrap();
-                write!(f, "{} {{ ", name.rsplit('@').next().unwrap())?;
+                let name = name.rsplit('@').next().unwrap();
+                // A newtype shows as its constructor call: `Id(3)` (ADR 0124).
+                if let Some(inner) = fields.get("@inner")
+                    && fields.len() == 1
+                {
+                    return write!(f, "{name}({})", Nested(inner));
+                }
+                if fields.is_empty() {
+                    return write!(f, "{name} {{}}");
+                }
+                write!(f, "{name} {{ ")?;
                 for (i, (key, value)) in fields.iter().enumerate() {
                     if i != 0 {
                         f.write_str(", ")?;
@@ -1437,6 +1447,20 @@ impl Value {
         {
             crate::autodiff::unsupported();
             return Ok(d.scale(op, *x));
+        }
+        // `1.0 / r` divides a dimensionless 1.0 by the quantity (1/Ohm).
+        if op == "/"
+            && let (Lit(Float(x)), Self::Data(d)) = (&self, &other)
+            && matches!(d.spec, shiki_syntax::Numeric::Quantity(_))
+            && d.nodes.is_none()
+        {
+            let one = shiki_syntax::Dimension::named("One").expect("unit One");
+            let scalar = crate::science::Data {
+                spec: shiki_syntax::Numeric::Quantity(one),
+                values: vec![*x],
+                nodes: None,
+            };
+            return scalar.binary(op, d, span);
         }
         if let (Self::Data(d), Lit(Float(x))) | (Lit(Float(x)), Self::Data(d)) = (&self, &other) {
             return Ok(d.scale(op, *x));
