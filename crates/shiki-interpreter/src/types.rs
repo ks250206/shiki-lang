@@ -1043,11 +1043,16 @@ impl<'a> Globals<'a> {
                         .insert(field.text.clone());
                 }
                 let ty = g.ty(ty, TypeScope::plain(&s.generics))?;
-                if field.text == "@inner" && matches!(ty, Ty::Named(..)) {
+                // A newtype wraps a scalar or a built-in container such as
+                // Array, Option or a tuple (#216), not another record.
+                if field.text == "@inner"
+                    && let Ty::Named(base, _) = &ty
+                    && base != TUPLE
+                {
                     return Err(Diagnostic::new(
                         "SHK-T002",
                         field.span,
-                        "newtype requires a scalar base",
+                        "newtype requires a scalar or built-in base type; wrap a struct in a struct instead",
                     ));
                 }
                 if !s.affine {

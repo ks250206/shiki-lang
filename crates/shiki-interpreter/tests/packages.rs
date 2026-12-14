@@ -282,3 +282,43 @@ fn main() effects { Console } {
         assert!(d.message.contains(message), "{body}: {d:?}");
     }
 }
+
+#[test]
+fn selective_imports_and_positional_structs() {
+    let shapes = "pub struct Pt(Int, Int)
+        pub struct Origin
+        pub enum Dir { North, South }
+        pub const LIMIT: U8 = 3
+        pub fn flip(d: Dir) -> Dir { match d { Dir.North => Dir.South, Dir.South => Dir.North } }
+        fn hidden() {}";
+    let entry = "import geo.{Pt, Origin, Dir, flip, LIMIT}
+        import geo as g
+        fn main() effects { Console } {
+          let p: Pt = Pt(1, 2)
+          let Pt(a, b) = p
+          let q = g.Pt(3, 4)
+          match q { g.Pt(x, _) => println(x) }
+          println((p, a + b, Origin, flip(Dir.North), LIMIT, g.LIMIT))
+        }";
+    assert_eq!(
+        run(entry, &[("geo", shapes)]).unwrap(),
+        "3\n(Pt(1, 2), 3, Origin {}, South, 3, 3)\n"
+    );
+    for (entry, message) in [
+        (
+            "import geo.{Missing}\nfn main() {}",
+            "unknown name 'geo.Missing'",
+        ),
+        (
+            "import geo.{hidden}\nfn main() {}",
+            "'geo.hidden' is private",
+        ),
+        (
+            "import geo.{flip}\nfn flip() {}\nfn main() {}",
+            "'flip' is imported or declared twice",
+        ),
+    ] {
+        let error = run(entry, &[("geo", shapes)]).unwrap_err();
+        assert!(error.message.contains(message), "{}", error.message);
+    }
+}

@@ -25,7 +25,8 @@ fn literal_type(ty: &Type) -> Option<&'static str> {
             "Bool" => Some("Bool"),
             "Char" => Some("Char"),
             "String" => Some("String"),
-            _ => None,
+            // `const MASK: U8 = 0x0F` (#216): an Int value of that width.
+            other => Width::named(other).map(Width::name),
         },
         _ => None,
     }
@@ -84,7 +85,7 @@ pub(super) fn evaluate(
             return Err(Diagnostic::new(
                 "SHK-T001",
                 c.ty.span().unwrap_or(c.name.span),
-                "a const has type Int, F64, Bool, Char or String",
+                "a const has type Int, F64, Bool, Char, String or a fixed-width integer type such as U8",
             ));
         }
     }
@@ -133,7 +134,23 @@ impl Evaluator<'_> {
         let value = stacker::maybe_grow(64 * 1024, 1024 * 1024, || self.expr(&c.value, 0))?;
         self.active.pop();
         let expected = literal_type(&c.ty).unwrap();
-        let found = type_of(&value);
+        let value = match (Width::named(expected), value) {
+            (Some(width), Literal::Int(n)) => {
+                Literal::Fixed(Box::new(width.from_int(n).ok_or_else(|| {
+                    Diagnostic::new(
+                        "SHK-T001",
+                        c.value.span,
+                        format!("{n} is out of range for {expected}"),
+                    )
+                })?))
+            }
+            (Some(width), Literal::Fixed(f)) if f.width() == width => Literal::Fixed(f),
+            (_, value) => value,
+        };
+        let found = match &value {
+            Literal::Fixed(f) => f.width().name(),
+            value => type_of(value),
+        };
         if expected != found {
             let hint = match (expected, &value) {
                 ("F64", Literal::Int(n)) => format!("; write {n}.0"),
@@ -160,7 +177,7 @@ impl Evaluator<'_> {
             ));
         }
         Ok(match &e.kind {
-            Lit(l @ (Int(_) | Float(_) | Bool(_) | Char(_) | String(_))) => l.clone(),
+            Lit(l @ (Int(_) | Float(_) | Bool(_) | Char(_) | String(_) | Fixed(_))) => l.clone(),
             Lit(_) => return Err(not_constant(e.span, "this literal")),
             // The built-in constants of the scalar types.
             Var(n) if matches!(n.text.as_str(), "Int.MAX" | "I64.MAX") => Int(i64::MAX),

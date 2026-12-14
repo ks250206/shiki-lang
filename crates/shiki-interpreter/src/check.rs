@@ -2229,10 +2229,9 @@ impl Checker<'_> {
             && !expected.mentions_dyn()
             && self.inf.fixed_payload(expected)
             && let Ty::Function(_, result, _) = &signature
+            && self.inf.try_unify(expected, result)
         {
-            if self.inf.try_unify(expected, result) {
-                return apply(self, signature);
-            }
+            return apply(self, signature);
         }
         if let Some(expected) = hint
             && expected.mentions_dyn()
@@ -3879,12 +3878,9 @@ impl Checker<'_> {
         let Ty::Named(record, _) = owner else {
             return Err(invalid(field.span, ".", owner));
         };
+        // `t.0 = v` replaces one element of a mutable tuple (#216).
         if record == TUPLE {
-            return Err(Diagnostic::new(
-                "SHK-T001",
-                field.span,
-                "tuple elements cannot be assigned; build a new tuple",
-            ));
+            return self.field_type(owner, field);
         }
         self.record_literal(record, field.span)?;
         let ty = self.field_type(owner, field)?;
@@ -4082,6 +4078,30 @@ impl Checker<'_> {
             traits::Resolved::Receiver(receiver) => receiver,
             traits::Resolved::No => ty,
         };
+        // `s[lo..<hi]` (#216) and `s.slice(lo, hi)` on a String take
+        // characters like `substring`, the method every backend lowers.
+        if name.text == "slice" && self.inf.resolve(&ty) == Ty::String {
+            if args.len() != 2 {
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    name.span,
+                    format!("'slice' expects 2 argument(s), found {}", args.len()),
+                ));
+            }
+            for arg in args {
+                self.expect(arg, &Int)?;
+            }
+            let replacement = traits::method(
+                self.elaborated(base),
+                "substring",
+                here.map_or(name.span, |(_, s)| s),
+                self.elaborated_all(args),
+            );
+            if let Some((site, _)) = here {
+                self.rewrites.insert(site, replacement);
+            }
+            return Ok(Ty::Option(Box::new(Ty::String)));
+        }
         let method = match &ty {
             Ty::Named(record, _) => {
                 if let Some(sig) = self
@@ -4969,7 +4989,9 @@ impl Checker<'_> {
                 Ty::Bool
             }
             "<" | "<=" | ">" | ">=" if comparable(&ty) => Ty::Bool,
-            "..<" | "..=" if ty == Ty::Int => Ty::Iterator(Box::new(Ty::Int)),
+            "..<" | "..=" if matches!(ty, Ty::Int | Ty::Fixed(_) | Ty::Char) => {
+                Ty::Iterator(Box::new(ty))
+            }
             "&" | "|" | "^" | "<<" | ">>" if matches!(ty, Ty::Int | Ty::Fixed(_)) => ty,
             "**" if matches!(ty, Ty::Int | Ty::F64) => ty,
             "+" if ty == Ty::String => ty,

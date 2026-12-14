@@ -213,6 +213,12 @@ function assignPlace(value, path, item, span) {
   if (value.soa) return soaAssign(value, path, item, span);
   const [step, rest] = [path[0], path.slice(1)];
   if (typeof step === "string") {
+    if (value.tag !== undefined) {
+      // `t.0 = v` on a tuple (#216).
+      const fields = value.fields.slice();
+      fields[Number(step)] = assignPlace(fields[Number(step)], rest, item, span);
+      return variant(value.tag, fields, span);
+    }
     return record(value.name, { ...value.fields, [step]: assignPlace(value.fields[step], rest, item, span) }, span);
   }
   if (value.enumMap !== undefined) {
@@ -610,6 +616,8 @@ function display(value, shape) {
     // A newtype shows as its constructor call: `Id(3)` (ADR 0124).
     if (keys.length === 1 && keys[0] === "@inner") return name + "(" + nested(value.fields["@inner"], shape?.f?.["@inner"]) + ")";
     if (!keys.length) return name + " {}";
+    // A tuple struct shows as its constructor call: `P(1, 2)` (#216).
+    if ("0" in value.fields) return name + "(" + keys.map((_, i) => nested(value.fields[i], shape?.f?.[i])).join(", ") + ")";
     return name + " { " + keys.sort(compare).map(k => k + ": " + nested(value.fields[k], shape?.f?.[k])).join(", ") + " }";
   }
   return "<iterator>";
@@ -744,6 +752,12 @@ function binary(a, op, b, bits, span, unit, dtype) {
   }
   if (a?.dtype || b?.dtype || a?.unit !== undefined || b?.unit !== undefined) return scientificBinary(a, op, b, unit);
   if (op === "..<" || op === "..=") {
+    // `'a'..='e'` yields each scalar value between the bounds (#216).
+    if (typeof a === "string") {
+      const chars = [], end = b.codePointAt(0) + (op === "..=" ? 1 : 0);
+      for (let c = a.codePointAt(0); c < end; c++) if (c < 0xd800 || c > 0xdfff) chars.push(String.fromCodePoint(c));
+      return { [depth]: 1, *iterate() { yield* chars; }, *backward() { for (let i = chars.length; i > 0;) yield chars[--i]; } };
+    }
     return stride(a, op === "..=" ? b + 1n : b, 1n);
   }
   if (["<", ">", "<=", ">="].includes(op)) {

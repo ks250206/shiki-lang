@@ -29,6 +29,58 @@ fn main() effects { Console } {
 
 フィールドが同じでも、別の名前で宣言した構造体は異なる型です。構造体は値として渡され、変数に新しい値を代入しても以前の値を持つほかの変数には影響しません。
 
+## フィールド名を省略して作る
+
+フィールドと同じ名前の変数があれば、`Point { x, y }` のように `: 値` を省略できます。`Point { x: x, y: y }` と同じ意味で、省略しないフィールドと混ぜて書けます。
+
+```shiki
+struct Point { x: Int, y: Int }
+
+fn main() effects { Console } {
+  let x = 3
+  let y = 4
+  println(Point { x, y })
+  println(Point { y, x: 0 })
+}
+```
+
+```text title="実行結果"
+Point { x: 3, y: 4 }
+Point { x: 0, y: 4 }
+```
+
+## タプル構造体とユニット構造体
+
+`struct Meters(F64)` のように丸括弧で型だけを並べると、フィールドに名前のない構造体（タプル構造体）になります。`Meters(2.5)` で作り、`m.0` で読み、`Meters(x)` のパターンで分解します。`struct Marker` のように本体を書かない構造体はフィールドを持たず、`Marker` と書くだけで値になります。
+
+```shiki
+struct Pixel(Int, Int)
+struct Labeled[T](T, String)
+struct Marker
+
+fn axis(p: Pixel) -> String {
+  match p {
+    Pixel(0, y) => format("y {}", y),
+    Pixel(x, _) => format("x {}", x),
+  }
+}
+
+fn main() effects { Console } {
+  let mut p = Pixel(3, 4)
+  println((p, p.0 + p.1, axis(Pixel(0, 7))))
+  p.0 = 10
+  let Pixel(a, b) = p
+  println((a, b, Labeled(1.5, "m"), Marker))
+}
+```
+
+```text title="実行結果"
+(Pixel(3, 4), 7, "y 7")
+(10, 4, Labeled(1.5, "m"), Marker {})
+```
+
+タプル構造体のフィールドは `0`、`1`、... という名前の通常のフィールドです。`impl` やトレイトの実装、`@derive` も通常の構造体と同じように使えます。表示は `Pixel(3, 4)` です。ユニット構造体は `struct Marker {}` と同じ型で、`Marker {}` と表示します。詳しくは [ADR 0140](https://github.com/ks250206/shiki-lang/blob/main/specification/0140-positional-structs-slices-and-selective-imports.md) にあります。
+
 ## フィールドを書き換える
 
 `let mut` で宣言した変数では、`p.x = 値` でフィールドを書き換えられます。`+=`、`-=`、`*=`、`/=`、`%=` も使えます。`s.origin.x` のように入れ子のフィールドや、`s.points[1].y` のように配列の要素を経由した場所にも代入できます。
@@ -51,6 +103,8 @@ fn main() effects { Console } {
 Shape { origin: Point { x: 5, y: 0 }, points: [Point { x: 1, y: 1 }, Point { x: 2, y: 20 }] }
 Shape { origin: Point { x: 0, y: 0 }, points: [Point { x: 1, y: 1 }, Point { x: 2, y: 2 }] }
 ```
+
+タプルの要素も `t.0 = 値` や `t.1 += 1` で書き換えられます。`s.pair.0` のように構造体のフィールドを経由する場所や、`ts[1].0` のように配列の要素を経由する場所も同じです。
 
 代入は変数 `s` が持つ値だけを変えます。代入前にコピーした `before`、関数に渡した値、`for` で走査中の配列には影響しません。`let` で宣言した変数への代入は `SHK-T004` です。
 

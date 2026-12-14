@@ -330,6 +330,49 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         );
         record_variants.retain(|tag, _| !scoped_variants.contains(tag));
     }
+    // `struct P(Int, Int)` and `struct U` (#216): calls and patterns of
+    // these names build and match the record, whose fields are `0`, `1`...
+    let mut tuple_structs = std::collections::HashSet::new();
+    let mut unit_structs = std::collections::HashSet::new();
+    if source.contains("struct") {
+        let words: Vec<&lexer::Token> = tokens.iter().filter(|t| t.kind != Kind::Trivia).collect();
+        for (i, w) in words.iter().enumerate() {
+            if w.text(source) != "struct" || w.kind != Kind::Ident {
+                continue;
+            }
+            let Some(name) = words.get(i + 1).filter(|t| t.kind == Kind::Ident) else {
+                continue;
+            };
+            let mut j = i + 2;
+            if words.get(j).is_some_and(|t| t.text(source) == "[") {
+                let mut depth = 0usize;
+                while let Some(t) = words.get(j) {
+                    match t.text(source) {
+                        "[" => depth += 1,
+                        "]" => {
+                            depth -= 1;
+                            if depth == 0 {
+                                j += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+            }
+            if words.get(j).is_some_and(|t| t.text(source) == "(") {
+                tuple_structs.insert(name.text(source).to_owned());
+                continue;
+            }
+            while words.get(j).is_some_and(|t| t.kind == Kind::Newline) {
+                j += 1;
+            }
+            if words.get(j).is_none_or(|t| t.text(source) != "{") {
+                unit_structs.insert(name.text(source).to_owned());
+            }
+        }
+    }
     let declares_format = source.contains("format") && {
         let words: Vec<&str> = tokens
             .iter()
@@ -353,6 +396,11 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         hoisted: Default::default(),
         record_variants,
         scoped_variants,
+        tuple_structs,
+        unit_structs,
+        selected_consts: Default::default(),
+        local_consts: vec![],
+        local_const_scope: vec![],
         associated_functions,
         layout_records,
         const_names,
@@ -525,12 +573,23 @@ fn header(p: &mut Parser<'_>) -> Fallible<(Option<String>, Vec<Import>)> {
             p.bump();
             let mut alias = p.name()?;
             let mut path = alias.text.clone();
+            let mut names = vec![];
             while p.eat(".") {
+                if p.eat("{") {
+                    // `import geo.shapes.{Point, origin}` (#216): a hidden
+                    // alias that no source text can spell.
+                    names = p.list("}", Parser::name)?;
+                    if names.is_empty() {
+                        return p.error("expected a name to import");
+                    }
+                    alias.text = format!("%{path}");
+                    break;
+                }
                 alias = p.name()?;
                 path.push('.');
                 path.push_str(&alias.text);
             }
-            if p.eat("as") {
+            if names.is_empty() && p.eat("as") {
                 alias = p.name()?;
             }
             if !p.aliases.insert(alias.text.clone()) {
@@ -540,7 +599,7 @@ fn header(p: &mut Parser<'_>) -> Fallible<(Option<String>, Vec<Import>)> {
                     "duplicate import alias",
                 ));
             }
-            imports.push(Import { path, alias });
+            imports.push(Import { path, alias, names });
             if !p.separators() && !p.at("") {
                 return p.error("expected separator after import");
             }
@@ -566,6 +625,14 @@ fn declarations(
     module: Option<String>,
     imports: Vec<Import>,
 ) -> Fallible<Program> {
+    for import in &imports {
+        for name in &import.names {
+            let qualified = format!("{}::{}", import.alias.text, name.text);
+            if p.meta.imports_const(&qualified) {
+                p.selected_consts.insert(name.text.clone(), qualified);
+            }
+        }
+    }
     let mut traits = vec![];
     let mut impls = vec![];
     let mut operations = vec![];
@@ -778,10 +845,18 @@ fn declarations(
                 name.public = public;
                 let generics = p.type_parameters()?;
                 p.expect("=")?;
+                let target = p.ty()?;
+                // A transparent alias cannot establish a predicate (#216).
+                if p.at("where") {
+                    return p.error(format!(
+                        "a type alias is transparent, so it cannot check a 'where' predicate; declare `newtype {} = ... where ...` and build values with {}.try_from(v)",
+                        name.text, name.text
+                    ));
+                }
                 aliases.push(TypeAlias {
                     name,
                     generics,
-                    target: p.ty()?,
+                    target,
                 });
                 p.finish(mark, "TypeAlias")?;
             } else if !test && p.eat("newtype") {
@@ -791,15 +866,9 @@ fn declarations(
                     return p.error("expected uppercase newtype name");
                 }
                 p.expect("=")?;
-                let base = p.name()?;
-                if !matches!(
-                    base.text.as_str(),
-                    "Int" | "I64" | "Bool" | "F64" | "Unit" | "Char" | "String"
-                ) && Width::named(&base.text).is_none()
-                    && Dtype::named(&base.text).is_none()
-                {
-                    return p.error("expected a scalar or Unit base type");
-                }
+                // A scalar, or a built-in type such as `Array[Int]`,
+                // `Option[String]` or `(Int, Int)` (#216).
+                let base = p.ty()?;
                 let predicate = if p.eat("where") {
                     Some(p.expr(0, false)?)
                 } else {
@@ -817,7 +886,25 @@ fn declarations(
                 name.public = public;
                 let mut struct_bounds = vec![];
                 let generics = p.generic_parameters(&mut struct_bounds)?;
-                p.open_block()?;
+                // `struct P(Int, Int)` names its fields `0`, `1`, ... and
+                // `struct U` has none (#216).
+                let positional = if p.eat("(") {
+                    Some(p.list(")", Parser::ty)?)
+                } else if p.tokens[p.pos..]
+                    .iter()
+                    .find(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+                    .is_none_or(|t| t.text(p.source) != "{")
+                {
+                    Some(vec![])
+                } else {
+                    None
+                };
+                if positional.is_some() && layout.is_some() {
+                    return p.error("a @bitfield or @packet record declares named fields in braces");
+                }
+                if positional.is_none() {
+                    p.open_block()?;
+                }
                 if layout.is_some() && (affine || !generics.is_empty()) {
                     return p.error("a @bitfield or @packet record has no type parameters and is not affine");
                 }
@@ -828,7 +915,18 @@ fn declarations(
                 let mut field_defaults = std::collections::BTreeMap::new();
                 let mut default_fns = vec![];
                 let mut serde_fields = std::collections::BTreeMap::new();
-                while !p.at("}") && !p.at("invariant") {
+                if let Some(types) = &positional {
+                    for (i, ty) in types.iter().enumerate() {
+                        let field = Name {
+                            public,
+                            text: i.to_string(),
+                            span: name.span,
+                        };
+                        fields.push((field, ty.clone()));
+                        field_bits.push(None);
+                    }
+                }
+                while positional.is_none() && !p.at("}") && !p.at("invariant") {
                     let mut arg = ArgAttrs {
                         help: p.documentation(),
                         ..Default::default()
@@ -958,11 +1056,13 @@ fn declarations(
                         return p.error("expected field separator");
                     }
                 }
-                if layout.is_some() && p.at("invariant") {
+                if positional.is_some() {
+                    // No body: the declaration ends here.
+                } else if layout.is_some() && p.at("invariant") {
                     return p.error("a @bitfield or @packet record cannot declare an invariant; its layout decides which values exist");
                 }
                 let mut has_invariant = false;
-                if p.eat("invariant") {
+                if positional.is_none() && p.eat("invariant") {
                     if affine {
                         return p.error("affine records cannot declare an invariant");
                     }
@@ -978,7 +1078,9 @@ fn declarations(
                     has_invariant = true;
                 }
                 functions.extend(default_fns);
-                p.expect("}")?;
+                if positional.is_none() {
+                    p.expect("}")?;
+                }
                 cli.about = p.documentation_at(doc_pos);
                 if let Some(attr) = layout {
                     if !name.text.starts_with(char::is_uppercase) {
@@ -1386,6 +1488,7 @@ fn declarations(
     expand_struct_bounds(&structs, &mut functions, &mut impls, &p.hoisted);
     expand_supertraits(&mut traits, &mut functions, &mut impls);
     derive::witnesses(&traits, &mut functions, &mut impls);
+    consts.append(&mut p.local_consts);
     let consts = resolve_constants(p, consts, &mut functions, &mut impls, &mut traits, &enums)?;
     Ok(Program {
         cst: Cst::new("Program", std::mem::take(&mut p.elements)),
@@ -1524,6 +1627,15 @@ struct Parser<'a> {
     record_variants: std::collections::HashMap<String, String>,
     /// Variant names that several enums of this file declare (#183).
     scoped_variants: std::collections::HashSet<String>,
+    /// `const` declarations inside function bodies (#216), evaluated with
+    /// the module's constants, and the names in scope with hidden names.
+    local_consts: Vec<constant::Pending>,
+    local_const_scope: Vec<(String, String)>,
+    /// Constants imported by name, each with its qualified name (#216).
+    selected_consts: std::collections::HashMap<String, String>,
+    /// Names of `struct P(Int, Int)` and `struct U` in this file (#216).
+    tuple_structs: std::collections::HashSet<String>,
+    unit_structs: std::collections::HashSet<String>,
     /// The function whose body is being parsed, naming the functions
     /// declared inside it (ADR 0120).
     enclosing: String,
@@ -1994,8 +2106,21 @@ impl<'a> Parser<'a> {
                 } else {
                     self.name()?
                 };
-                self.expect(":")?;
-                fields.push((field, self.expr(0, true)?));
+                if constructor.text != "EnumMap"
+                    && (self.at(",") || self.at("}") || self.token().kind == Kind::Newline)
+                {
+                    // `P { x, y }` is `P { x: x, y: y }` (#216).
+                    let mut name = field.clone();
+                    self.const_use(&mut name, false);
+                    let value = Expr {
+                        span: field.span,
+                        kind: ExprKind::Var(name),
+                    };
+                    fields.push((field, value));
+                } else {
+                    self.expect(":")?;
+                    fields.push((field, self.expr(0, true)?));
+                }
             }
             if !self.separators() && !self.at("}") {
                 return self.error("expected separator or '}'");
@@ -3213,10 +3338,39 @@ impl<'a> Parser<'a> {
         // `let pattern = value else { ... }` and the index of the first
         // statement it guards (ADR 0099).
         let mut guards: Vec<(usize, Span, Pattern, Expr, Expr)> = vec![];
+        let const_base = self.local_const_scope.len();
         while !self.at("}") {
             if self.at("const") {
-                return self
-                    .error("const is declared at module level; inside a function body, use let");
+                // `const N: Int = 4` in a block (#216) is a module constant
+                // under a hidden name, visible until the end of the block.
+                let mark = self.mark();
+                self.bump();
+                let mut name = self.name()?;
+                if !name.text.starts_with(char::is_uppercase) {
+                    return Err(Diagnostic::new(
+                        "SHK-P001",
+                        name.span,
+                        format!(
+                            "a const name starts with an uppercase letter, so patterns can tell it from a binding; rename it, e.g. {}",
+                            name.text.to_uppercase()
+                        ),
+                    ));
+                }
+                self.expect(":")?;
+                let ty = self.ty()?;
+                self.expect("=")?;
+                let value = self.expr(0, true)?;
+                let hidden = format!("{}%{}", name.text, self.local_consts.len());
+                self.local_const_scope
+                    .push((name.text.clone(), hidden.clone()));
+                name.text = hidden;
+                self.local_consts
+                    .push(constant::Pending { name, ty, value });
+                self.finish(mark, "Const")?;
+                if !self.separators() && !self.at("}") {
+                    return self.error("expected separator after const");
+                }
+                continue;
             }
             if self.diagnostics.is_some()
                 && self.declaration_start()
@@ -3348,6 +3502,7 @@ impl<'a> Parser<'a> {
         }
         self.expect("}")?;
         self.locals.truncate(base);
+        self.local_const_scope.truncate(const_base);
         self.nested_functions.truncate(nested_base);
         self.finish(mark, "Block")?;
         let span = self.span(start);
@@ -3423,11 +3578,11 @@ impl<'a> Parser<'a> {
             );
         }
         Ok(pattern.unwrap_or_else(|| {
-            let name = name.expect("a name or a pattern follows let");
+            let mut name = name.expect("a name or a pattern follows let");
             let span = name.span;
             // `let None = value else { ... }` names a unit variant or constant.
             let kind = if name.text.starts_with(char::is_uppercase) {
-                self.const_use(&name, true);
+                self.const_use(&mut name, true);
                 PatKind::Variant(name, vec![])
             } else {
                 PatKind::Bind(name)
@@ -3565,7 +3720,8 @@ impl<'a> Parser<'a> {
                         kind: Lit(Literal::Unit),
                         span: keyword,
                     });
-                    Self::let_match(cond, pattern, yes, fallback)
+                    let (cond, guard) = Self::let_chain(cond);
+                    Self::let_match(cond, pattern, guard, yes, fallback)
                 } else {
                     If(Box::new(cond), Box::new(yes), no)
                 }
@@ -3626,7 +3782,8 @@ impl<'a> Parser<'a> {
                         kind: Break(None, None),
                         span: let_span,
                     };
-                    let choice = Self::let_match(value, pattern, body, fallback);
+                    let (value, guard) = Self::let_chain(value);
+                    let choice = Self::let_match(value, pattern, guard, body, fallback);
                     While(
                         Box::new(Expr {
                             kind: Lit(Literal::Bool(true)),
@@ -3780,6 +3937,32 @@ impl<'a> Parser<'a> {
                     } else {
                         self.meta.expand(name, args, self.span(start))?
                     }
+                } else if self.tuple_structs.contains(&name.text)
+                    && !self.locals.contains(&name.text)
+                    && self.eat("(")
+                {
+                    // `P(1, 2)` is `P { 0: 1, 1: 2 }` (#216).
+                    let args = self.list(")", |p| p.expr(0, true))?;
+                    let fields = args
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, arg)| {
+                            let field = Name {
+                                public: false,
+                                text: i.to_string(),
+                                span: arg.span,
+                            };
+                            (field, arg)
+                        })
+                        .collect();
+                    Struct(Callee { name, type_args }, fields)
+                } else if self.unit_structs.contains(&name.text)
+                    && !self.locals.contains(&name.text)
+                    && !self.at("(")
+                    && !(allow_struct && self.at("{"))
+                {
+                    // `U` is `U {}` (#216).
+                    Struct(Callee { name, type_args }, vec![])
                 } else if self.eat("(") {
                     let mut args = self.list(")", |p| p.expr(0, true))?;
                     if name.text == "format" && type_args.is_empty() && !self.declares_format {
@@ -3818,7 +4001,7 @@ impl<'a> Parser<'a> {
                     self.open_block()?;
                     self.struct_body(constructor)?
                 } else {
-                    self.const_use(&name, false);
+                    self.const_use(&mut name, false);
                     Var(name)
                 }
             }
@@ -3889,9 +4072,15 @@ impl<'a> Parser<'a> {
                     }
                 }
                 "[" => {
+                    let open = self.tokens[self.pos - 1].span.start;
                     let i = self.expr(0, true)?;
                     self.expect("]")?;
-                    Index(Box::new(lhs), Box::new(i))
+                    match i.kind {
+                        Binary(op, lo, hi) if op == "..<" || op == "..=" => {
+                            Self::slice(lhs, *lo, *hi, op == "..=", self.span(open))
+                        }
+                        kind => Index(Box::new(lhs), Box::new(Expr { kind, ..i })),
+                    }
                 }
                 "(" => Apply(Box::new(lhs), self.list(")", |p| p.expr(0, true))?),
                 "?" => Try(Box::new(lhs)),
@@ -3962,7 +4151,7 @@ impl<'a> Parser<'a> {
         let last = span.end.saturating_sub(1).max(span.start);
         for (text, at) in names {
             let start = (span.start + 1 + at).min(last);
-            let name = Name {
+            let mut name = Name {
                 public: false,
                 span: Span {
                     start,
@@ -3971,7 +4160,7 @@ impl<'a> Parser<'a> {
                 },
                 text,
             };
-            self.const_use(&name, false);
+            self.const_use(&mut name, false);
             args.push(Expr {
                 span: name.span,
                 kind: ExprKind::Var(name),
@@ -3983,7 +4172,25 @@ impl<'a> Parser<'a> {
     /// rather than a local, function or variant.
     /// In a pattern an uppercase name never binds or reads a local, so a
     /// local of the same name does not hide the constant there.
-    fn const_use(&mut self, name: &Name, pattern: bool) {
+    fn const_use(&mut self, name: &mut Name, pattern: bool) {
+        if let Some((_, hidden)) = self
+            .local_const_scope
+            .iter()
+            .rev()
+            .find(|(n, _)| *n == name.text)
+        {
+            name.text = hidden.clone();
+            self.const_uses.insert(name.span);
+            return;
+        }
+        // A constant imported by name (`import geo.{LIMIT}`, #216) is read
+        // through its module like `geo.LIMIT`.
+        if let Some(qualified) = self.selected_consts.get(&name.text)
+            && (pattern || !self.locals.contains(&name.text))
+            && !self.const_names.contains(&name.text)
+        {
+            name.text = qualified.clone();
+        }
         let constant = if name.text.contains("::") {
             self.meta.imports_const(&name.text)
         } else {
@@ -4032,7 +4239,90 @@ impl<'a> Parser<'a> {
         Ok(Some(pattern))
     }
 
-    fn let_match(value: Expr, pattern: Pattern, yes: Expr, no: Expr) -> ExprKind {
+    /// `xs[lo..<hi]` and `xs[lo..=hi]` are `xs.slice(lo, hi)` (an Array or
+    /// a String) that traps when the range is outside the value, like an
+    /// index (#216). `brackets` spans `[...]`, which keeps the inner call's
+    /// span distinct from the whole expression's.
+    fn slice(base: Expr, lo: Expr, hi: Expr, inclusive: bool, brackets: Span) -> ExprKind {
+        let name = |text: &str, span: Span| Name {
+            public: false,
+            text: text.into(),
+            span,
+        };
+        let hi = if inclusive {
+            let one = Span {
+                start: hi.span.end,
+                ..hi.span
+            };
+            Expr {
+                span: hi.span,
+                kind: ExprKind::Binary(
+                    "+".into(),
+                    Box::new(hi),
+                    Box::new(Expr {
+                        span: one,
+                        kind: ExprKind::Lit(Literal::Int(1)),
+                    }),
+                ),
+            }
+        } else {
+            hi
+        };
+        let range = Span {
+            start: lo.span.start,
+            end: hi.span.end,
+            ..lo.span
+        };
+        let sliced = Expr {
+            span: brackets,
+            kind: ExprKind::Method(Box::new(base), name("slice", range), vec![lo, hi]),
+        };
+        let end = Span {
+            start: brackets.end - 1,
+            ..brackets
+        };
+        ExprKind::Method(
+            Box::new(sliced),
+            name("expect", end),
+            vec![Expr {
+                span: end,
+                kind: ExprKind::Lit(Literal::String("slice range out of bounds".into())),
+            }],
+        )
+    }
+
+    /// `if let P = v && c1 && c2` and `while let P = v && c`: the
+    /// conditions after the first `&&` guard the pattern and see its
+    /// bindings (#216). The leftmost operand is the matched value.
+    fn let_chain(value: Expr) -> (Expr, Option<Expr>) {
+        let mut conditions = vec![];
+        let mut value = value;
+        while let ExprKind::Binary(op, lhs, rhs) = value.kind {
+            if op != "&&" {
+                value.kind = ExprKind::Binary(op, lhs, rhs);
+                break;
+            }
+            conditions.push(*rhs);
+            value = *lhs;
+        }
+        let guard = conditions.into_iter().rev().reduce(|lhs, rhs| Expr {
+            span: Span {
+                start: lhs.span.start,
+                end: rhs.span.end,
+                ..lhs.span
+            },
+            kind: ExprKind::Binary("&&".into(), Box::new(lhs), Box::new(rhs)),
+        });
+        (value, guard)
+    }
+
+    fn let_match(
+        value: Expr,
+        pattern: Pattern,
+        guard: Option<Expr>,
+        yes: Expr,
+        no: Expr,
+    ) -> ExprKind {
         let fallback = Pattern {
             span: no.span,
             kind: PatKind::Wild,
@@ -4044,7 +4334,7 @@ impl<'a> Parser<'a> {
                     implicit: false,
                     let_else: false,
                     pattern,
-                    guard: None,
+                    guard,
                     body: yes,
                 },
                 Arm {
@@ -4496,8 +4786,26 @@ impl<'a> Parser<'a> {
             let inner = self.nested(Self::single_pattern)?;
             PatKind::At(name, Box::new(inner))
         } else {
-            let name = self.pattern_path()?;
-            if self.eat("(") {
+            let mut name = self.pattern_path()?;
+            if self.tuple_structs.contains(&name.text) && self.eat("(") {
+                // `P(x, 0)` matches the fields `0`, `1`, ... (#216).
+                let patterns = self.nested(|p| p.list(")", Self::pattern))?;
+                let fields = patterns
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, pattern)| {
+                        let field = Name {
+                            public: false,
+                            text: i.to_string(),
+                            span: pattern.span,
+                        };
+                        (field, pattern)
+                    })
+                    .collect();
+                PatKind::Struct(name, fields, false)
+            } else if self.unit_structs.contains(&name.text) && !self.at("{") {
+                PatKind::Struct(name, vec![], false)
+            } else if self.eat("(") {
                 PatKind::Variant(name, self.nested(|p| p.list(")", Self::pattern))?)
             } else if self.at("{") {
                 if let Some((variant, payload)) = self.record_variant(&name) {
@@ -4528,7 +4836,7 @@ impl<'a> Parser<'a> {
                         kind: PatKind::Lit(limit),
                     },
                     _ => {
-                        self.const_use(&name, true);
+                        self.const_use(&mut name, true);
                         Pattern {
                             span: name.span,
                             kind: PatKind::Variant(name, vec![]),
@@ -4566,7 +4874,7 @@ impl<'a> Parser<'a> {
             }
             PatKind::Lit(lexer::literal(self.bump(), self.source, false)?)
         } else if self.token().kind == Kind::Ident {
-            let name = self.pattern_path()?;
+            let mut name = self.pattern_path()?;
             // `Int.MIN..=-1`: the limits of the integer types that fit an Int.
             if let Some(limit) = integer_limit(&name.text) {
                 return Ok(Pattern {
@@ -4582,7 +4890,7 @@ impl<'a> Parser<'a> {
                     "expected a literal or a constant as the end of a range pattern",
                 ));
             }
-            self.const_use(&name, true);
+            self.const_use(&mut name, true);
             PatKind::Variant(name, vec![])
         } else {
             return self.error("expected a literal or a constant as the end of a range pattern");
@@ -4949,7 +5257,7 @@ fn default_field_fn(
     }
 }
 
-fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function, Impl) {
+fn newtype(name: Name, base: Type, predicate: Option<Expr>) -> (Struct, Function, Impl) {
     let span = name.span;
     let named = |s: &str| Name {
         span,
@@ -4965,7 +5273,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         generics: vec![],
         bounds: vec![],
         name: name.clone(),
-        fields: vec![(field.clone(), ty(&base))],
+        fields: vec![(field.clone(), base.clone())],
         csv_names: Default::default(),
         json: Default::default(),
         defaults: Default::default(),
@@ -5011,7 +5319,7 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         ));
         make(
             ctor,
-            ty(&base),
+            base.clone(),
             result,
             expr(ExprKind::If(
                 Box::new(predicate),
@@ -5020,14 +5328,14 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
             )),
         )
     } else {
-        make(name.clone(), ty(&base), ty(&name), wrapped)
+        make(name.clone(), base.clone(), ty(&name), wrapped)
     };
     let mut getter = named("value");
     getter.public = name.public;
     let get = make(
         getter,
         ty(&name),
-        ty(&base),
+        base,
         expr(ExprKind::Field(Box::new(value()), field)),
     );
     (

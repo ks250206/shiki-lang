@@ -277,6 +277,27 @@ fn owned_items(source: &Source, rev: bool) -> Box<dyn Iterator<Item = Value>> {
                 Some(Value::Lit(Literal::Char(ch)))
             }))
         }
+        Source::Fixed(start, end, inclusive) => {
+            let one = start.width().from_int(1).expect("1 fits every width");
+            let within =
+                move |x: &shiki_syntax::Fixed| *x >= start && (*x < end || inclusive && *x <= end);
+            let first = if rev {
+                if inclusive {
+                    Some(end)
+                } else {
+                    end.binary("-", one)
+                }
+            } else {
+                Some(start)
+            };
+            let step = if rev { "-" } else { "+" };
+            Box::new(
+                std::iter::successors(first.filter(within), move |x| {
+                    x.binary(step, one).filter(within)
+                })
+                .map(|x| Value::Lit(Literal::Fixed(Box::new(x)))),
+            )
+        }
         Source::Range(range) => direction(range.map(|n| Value::Lit(Literal::Int(n))), rev),
         Source::Inclusive(range) => direction(range.map(|n| Value::Lit(Literal::Int(n))), rev),
         Source::Stepped { start, step, count } => direction(

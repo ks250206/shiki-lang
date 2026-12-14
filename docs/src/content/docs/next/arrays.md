@@ -26,6 +26,25 @@ None
 
 `xs.len()` は要素数を返します。`xs[i]` の範囲外アクセスは実行時エラー `SHK-R007` になります。添字が有効か分からないときは `xs.get(i)` で `Option[T]` を受け取れます。
 
+## 範囲で取り出す
+
+`xs[1..<3]` は添字 1 から 3 の手前まで、`xs[0..=1]` は 0 から 1 までの要素を新しい配列として返します。文字列では `s[1..<3]` が Unicode スカラー値の位置で部分文字列を返します。範囲が値の外にあると、添字と同じく実行時エラー（`SHK-R003`）で止まります。外れる可能性があるときは `xs.slice(lo, hi)` と `s.substring(lo, hi)` で `Option` を受け取れます。`s.slice(lo, hi)` は `substring` と同じです。
+
+```shiki
+fn main() effects { Console } {
+  let xs = [10, 20, 30, 40]
+  println((xs[1..<3], xs[0..=1], xs[2..<2]))
+  println(("こんにちは"[2..<5], xs.slice(3, 9)))
+}
+```
+
+```text title="実行結果"
+([20, 30], [10, 20], [])
+("にちは", None)
+```
+
+両端は省略できません。詳しくは [ADR 0140](https://github.com/ks250206/shiki-lang/blob/main/specification/0140-positional-structs-slices-and-selective-imports.md) にあります。
+
 ## 位置を指定して更新する
 
 配列は値なので、更新するメソッドは新しい配列を返します。`xs = xs.insert(i, x)` のように同じ変数へ代入し直すと、ほかから参照されていない配列はコピーせずにその場で更新されます（`push` と同じです）。

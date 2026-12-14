@@ -1,0 +1,80 @@
+// Tuple and unit structs, field init shorthand, if-let chains, slicing,
+// tuple element assignment, Char and fixed-width ranges, local and
+// fixed-width consts, newtypes over containers, selective imports (#216).
+import std.order.{Reverse}
+
+struct P(Int, Int)
+struct Labeled[T](T, String)
+struct Marker
+struct Point { x: Int, y: Int }
+newtype Ids = Array[Int]
+newtype Pair = (Int, String) where self.0 >= 0
+
+const MASK: U8 = 0x0F
+
+impl P {
+  fn sum(self: Self) -> Int { self.0 + self.1 }
+}
+
+fn axis(p: P) -> String {
+  match p {
+    P(0, 0) => "origin",
+    P(0, y) => format("y {}", y),
+    P(x, _) => format("x {}", x),
+  }
+}
+
+fn first_big(xs: Array[Int]) -> String {
+  if let Some(x) = xs.get(0) && x > 2 && xs.len() > 1 {
+    format("big {}", x)
+  } else if let Some(x) = xs.get(0) {
+    format("small {}", x)
+  } else {
+    "none"
+  }
+}
+
+fn scaled(x: Int) -> Int {
+  const FACTOR: Int = 3 * 4
+  x * FACTOR
+}
+
+fn main() effects { Console } {
+  let p = P(1, 2)
+  println((p, p.0, p.sum(), axis(P(0, 0)), axis(P(0, 5)), axis(p)))
+  let P(a, b) = p
+  println((a + b, Labeled(2.5, "w"), Marker))
+  match Marker { Marker => println("marker") }
+  let x = 3
+  let y = 4
+  println((Point { x, y }, Point { y, x: 1 }))
+  println([first_big([5, 1]), first_big([1]), first_big([5]), first_big([])])
+  let ys = [1, 2, 3, 10, 4]
+  let mut i = 0
+  while let Some(v) = ys.get(i) && v < 5 {
+    print(v)
+    i += 1
+  }
+  println("")
+  let xs = [1, 2, 3, 4, 5]
+  println((xs[1..<3], xs[0..=4], xs[2..<2], "héllo"[1..<3], "abc"[0..=0]))
+  let mut t = (1, "a", 2.5)
+  let saved = t
+  t.0 = 5
+  t.1 = t.1 + "b"
+  t.2 += 1.0
+  let mut q = P(1, 1)
+  q.1 = 10
+  println((t, saved, q))
+  let mut letters = ""
+  for c in 'a'..='e' {
+    letters = letters + c.to_string()
+  }
+  println((letters, ('x'..<'z').collect(), ('a'..='c').rev().collect()))
+  println(((250u8..=U8.MAX).collect(), (-2i16..=1i16).rev().collect(), (5u32..<5u32).collect()))
+  const GREETING: String = "hi"
+  println((scaled(2), MASK, 0xABu8 & MASK, GREETING))
+  let ids = Ids([1, 2])
+  println((ids, ids.value().len(), Pair.try_from((1, "a")), Pair.try_from((-1, "b"))))
+  println(Reverse(3))
+}

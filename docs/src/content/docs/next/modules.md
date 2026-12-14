@@ -46,6 +46,26 @@ fn main() effects { Console } {
 
 `as geo` はこのファイルで使う別名です。`import math.geometry` とだけ書く場合は、最後の名前を使って `geometry.Point` と `geometry.norm2(p)` と書きます。
 
+## 名前を選んで読み込む
+
+`import パス.{名前, ...}` と書くと、選んだ型、関数、定数、トレイトをモジュール名なしで使えます。列挙型を選ぶと、その列挙子は `Shape.Circle` のように型名から書けます。
+
+```shiki title="main.shiki"
+module main
+import math.geometry.{Point, norm2}
+
+fn main() effects { Console } {
+  let p = Point { x: 6, y: 8 }
+  println(norm2(p))
+}
+```
+
+```text title="実行結果"
+100
+```
+
+選んだ名前が同じファイルの宣言や別の `import` の名前と重なると `SHK-N002`、公開されていない名前や存在しない名前はそれぞれ `SHK-N004`、`SHK-N001` です。選んだ名前を他のモジュールに再公開する機能はまだありません。
+
 ## 読み込みの規則
 
 - 単体ファイルの場合、パスの起点は CLI に渡したファイルのあるディレクトリです。[パッケージ](../../next/packages/) では各パッケージの `src` が起点です。

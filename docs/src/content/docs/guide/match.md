@@ -196,6 +196,29 @@ fn main() effects { Console } {
 
 `text` や `n` は一致したブロックの中で使えます。`else` を省略するとき、成功時のブロックの値は `Unit` にします。値の移動には通常の `match` と同じ規則があり、反復の外で作ったアフィン値を `while let` の中で繰り返し消費することはできません。
 
+`if let` と `while let` の値の後には `&&` で条件を続けられます。条件はパターンが一致したときだけ評価し、パターンで束縛した変数を使えます。
+
+```shiki
+fn main() effects { Console } {
+  let scores = [72, 95, 40]
+  if let Some(top) = scores.get(1) && top >= 90 {
+    println(format("excellent {}", top))
+  }
+  let mut i = 0
+  while let Some(s) = scores.get(i) && s >= 50 {
+    i += 1
+  }
+  println(i)
+}
+```
+
+```text title="実行結果"
+excellent 95
+2
+```
+
+`if let P = a && b` の `&&` より後は条件として読みます。値そのものを `a && b` にしたいときは `(a && b)` と括弧で囲みます。
+
 ## 終了時の値を受け取る
 
 `loop` は `break` まで繰り返します。`break 値` を使うと、その値が `loop` の結果になります。ここでは 100 以上になる最初の 2 のべき乗を探します。
