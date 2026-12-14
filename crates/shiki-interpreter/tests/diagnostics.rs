@@ -626,3 +626,97 @@ fn checker_messages_name_the_problem_and_the_fix() {
     let list = "struct L { next: Option[L], v: Int }\nenum T { Leaf, Node(T, T) }\nstruct W { t: T, ws: Array[W] }\nfn main() {}";
     assert!(check(&shiki_syntax::parse(list).unwrap()).is_ok());
 }
+
+fn run_output(source: &str) -> String {
+    let program = load(source, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+// ADR 0122: a statement whose value is its only result is a mistake.
+#[test]
+fn discarded_pure_values_are_rejected() {
+    let main = |body: &str| format!("fn main() effects {{ Console }} {{\n{body}\n}}");
+    for (body, expected) in [
+        (
+            "let mut xs = [1]\nxs.push(2)\nprintln(xs)",
+            "the result of xs.push(...) is discarded: push returns a new Array[Int] and does not change xs; write `xs = xs.push(...)` to keep it",
+        ),
+        (
+            "let m: Map[Int, String] = Map.new()\nm.insert(1, \"a\")\nprintln(m)",
+            "the result of m.insert(...) is discarded: insert returns a new Map[Int, String] and does not change m; declare `let mut m` and write `m = m.insert(...)` to keep it",
+        ),
+        (
+            "let xs = [2, 1]\nxs.iter().map(fn(x: Int) { x }).collect()\nprintln(xs)",
+            "the result of .collect(...) is discarded: it returns a new Array[Int] and has no effect; use the value, or write `let _ = ...` to discard it",
+        ),
+        (
+            "1 + 2\nprintln(1)",
+            "this expression has no effect: its value of type Int is discarded; use the value, or write `let _ = ...` to discard it",
+        ),
+        (
+            "let x = 1\nif x > 0 { Some(x) } else { None }\nprintln(x)",
+            "this expression has no effect: its value of type Option[Int] is discarded; use the value, or write `let _ = ...` to discard it",
+        ),
+    ] {
+        assert_eq!(
+            message(&main(body)),
+            ("SHK-T015", expected.into()),
+            "{body}"
+        );
+    }
+    // Effects, Unit, control flow, assignments, explicit discards and
+    // declared functions (which may check contracts) stay allowed.
+    let allowed = r#"
+fn noisy(n: Int) -> Int effects { Console } { println(n); n }
+fn twice(f: fn(Int) -> Int effects { | e }) -> Int effects { | e } { f(1) + f(2) }
+fn positive(n: Int) -> Int
+    requires n > 0
+{ n }
+fn parse(s: String) -> Result[Int, String] { if s == "" { Err("empty") } else { Ok(1) } }
+fn first(s: String) -> Result[Int, String] {
+    parse(s)?
+    Ok(2)
+}
+struct C { n: Int }
+impl C { fn get(self: Self) -> Int { self.n } }
+fn report() -> Int effects { Console } { println("captured"); 3 }
+fn main() effects { Console } {
+    let mut count = 0
+    noisy(1)
+    twice(noisy)
+    let f = fn(x: Int) effects { Console } { println(x); x }
+    f(5)
+    positive(3)
+    C { n: 1 }.get()
+    if count == 0 { count += 1; true } else { false }
+    let _ = 1 + 2
+    Console.capture(report)
+    println(first("x"))
+    println(count)
+}
+"#;
+    assert_eq!(run_output(allowed), "1\n1\n2\n5\nOk(2)\n1\n");
+    // A trailing statement of a block that must produce a value keeps the
+    // type mismatch.
+    assert_eq!(message("fn f() -> Int { 42; }\nfn main() {}").0, "SHK-T001");
+}
+
+// The REPL prints the value of each input instead of rejecting it.
+#[test]
+fn repl_shows_discarded_values() {
+    let mut repl = shiki_interpreter::Session::default();
+    let mut out = vec![];
+    repl.submit("let xs = [1]", false, &mut out).unwrap();
+    let value = |repl: &mut shiki_interpreter::Session, input: &str| {
+        repl.submit(input, false, &mut vec![])
+            .map(|v| v.unwrap_or_default())
+    };
+    assert_eq!(value(&mut repl, "xs.push(2)").unwrap(), "[1, 2]");
+    assert_eq!(value(&mut repl, "1 + 2").unwrap(), "3");
+    // Earlier statements of one input are still checked.
+    let d = value(&mut repl, "xs.push(3)\nxs.len()").unwrap_err();
+    assert_eq!(d.code, "SHK-T015");
+    assert_eq!(value(&mut repl, "xs").unwrap(), "[1]");
+}

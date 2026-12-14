@@ -1,4 +1,5 @@
 mod csv;
+mod discard;
 pub(crate) mod effects;
 mod elementwise;
 mod ghost;
@@ -434,6 +435,22 @@ fn infer_program<'a>(
                 rewrites: HashMap::new(),
                 site: None,
                 witnesses: vec![],
+                performed: std::cell::Cell::new(0),
+                // The REPL prints the value of each submission (`xs.push(2)`):
+                // the last statement of each input, which has its own file.
+                trailing: match &f.body.kind {
+                    ExprKind::Block(statements, _) if f.name.text == "@session" => {
+                        let mut last = HashMap::new();
+                        for s in statements {
+                            let span = Recovery::span(s);
+                            let value = matches!(s, Statement::Discard(_)).then_some(span);
+                            last.insert(span.file, value);
+                        }
+                        last.into_values().flatten().collect()
+                    }
+                    _ => HashSet::new(),
+                },
+                discards: vec![],
             };
             let kind = if f.lemma { "lemma" } else { "ghost function" };
             if f.ghost && !f.effects.is_empty() {
@@ -765,6 +782,9 @@ fn infer_program<'a>(
                     ));
                 }
                 codecs.insert(span, shape);
+            }
+            if !checker.discards.is_empty() {
+                return Err(checker.discards.swap_remove(0));
             }
             Ok(())
         };
@@ -1315,6 +1335,14 @@ struct Checker<'a> {
     rewrites: HashMap<usize, Expr>,
     site: Option<(usize, Span)>,
     witnesses: Vec<(String, Ty, Span)>,
+    // Effectful operations checked so far, handled ones included. A
+    // discarded statement that adds none has no effect (ADR 0122).
+    performed: std::cell::Cell<usize>,
+    // Last statements of tail-less blocks that must produce a value: the
+    // mismatch with the expected type reports them (`{ 42; }`).
+    trailing: HashSet<Span>,
+    // Discarded values, reported once the rest of the body type-checks.
+    discards: Vec<Diagnostic>,
 }
 
 // Builder methods that return their receiver's collection type.
@@ -1947,6 +1975,12 @@ impl Checker<'_> {
     }
 
     fn expect_flow(&mut self, expr: &Expr, expected: &Ty, item: Option<&Ty>) -> Fallible<Ty> {
+        if let ExprKind::Block(statements, None) = &expr.kind
+            && let Some(Statement::Discard(last)) = statements.last()
+            && !matches!(self.inf.resolve(expected), Ty::Unit | Ty::Var(_))
+        {
+            self.trailing.insert(last.span);
+        }
         self.set_hint(expected);
         self.conversion_hint(expr, expected);
         let actual = self.flow_expr(expr, item)?;
@@ -2456,7 +2490,20 @@ impl Checker<'_> {
                     self.contract = contract;
                     checked?
                 }
-                Statement::Discard(e) => self.flow_expr(e, item)?,
+                Statement::Discard(e) => {
+                    let before = self.performed.get();
+                    let moved = (self.moved.len(), self.inf.copy_required.len());
+                    let ty = self.flow_expr(e, item)?;
+                    // Consuming an affine value (`close(handle)`) is the point
+                    // of such a statement, like an effect.
+                    if self.performed.get() == before
+                        && (self.moved.len(), self.inf.copy_required.len()) <= moved
+                        && !self.trailing.contains(&e.span)
+                    {
+                        self.discarded(e, &ty);
+                    }
+                    ty
+                }
             };
             diverges |= ty == Ty::Never;
         }
@@ -2485,6 +2532,7 @@ impl Checker<'_> {
     }
 
     fn require(&self, effect: &str, span: Span) -> Fallible<()> {
+        self.performs();
         if self.contract || !self.effects.labels.contains(effect) {
             let effect = display_name(effect);
             let fix = if self.contract {
@@ -3195,6 +3243,7 @@ impl Checker<'_> {
                 });
             }
         };
+        self.performs();
         if !handlers.iter().any(|name| {
             effects::substitutions(name)
                 .is_some_and(|operations| effects::handles(operations, &n.text))

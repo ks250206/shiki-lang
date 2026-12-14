@@ -1,0 +1,6 @@
+// SHK-T015
+fn main() effects { Console } {
+  let mut xs = [1]
+  xs.push(2)
+  println(xs)
+}
