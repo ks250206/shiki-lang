@@ -119,9 +119,21 @@ fn traps_restore_live_bindings_before_defer_and_keep_source_spans() {
         ("xs[0] = 7 % zero", "SHK-R002", "7 % zero"),
         ("xs[0] = min / -1", "SHK-R001", "min / -1"),
         ("xs[0] = -min", "SHK-R001", "-min"),
-        ("xs[0] = 7.rem_euclid(zero)", "SHK-R002", "7.rem_euclid(zero)"),
-        ("xs[0] = min.div_euclid(-1)", "SHK-R001", "min.div_euclid(-1)"),
-        ("xs[0] = min.rem_euclid(-1)", "SHK-R001", "min.rem_euclid(-1)"),
+        (
+            "xs[0] = 7.rem_euclid(zero)",
+            "SHK-R002",
+            "7.rem_euclid(zero)",
+        ),
+        (
+            "xs[0] = min.div_euclid(-1)",
+            "SHK-R001",
+            "min.div_euclid(-1)",
+        ),
+        (
+            "xs[0] = min.rem_euclid(-1)",
+            "SHK-R001",
+            "min.rem_euclid(-1)",
+        ),
     ] {
         let body = format!(
             "

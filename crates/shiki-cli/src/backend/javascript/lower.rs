@@ -754,7 +754,7 @@ impl Lower<'_> {
             return Ok(self.temp(e.span, format!("{f}({values}, {})", site(e.span))));
         }
         match &e.kind {
-            ExprKind::Lit(Literal::Int(n)) if n.unsigned_abs() <= (1 << 53) - 1 => {
+            ExprKind::Lit(Literal::Int(n)) if n.unsigned_abs() < (1 << 53) => {
                 return Ok(n.to_string());
             }
             ExprKind::Var(n)
