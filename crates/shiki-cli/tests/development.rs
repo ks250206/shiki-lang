@@ -110,9 +110,11 @@ fn doc_covers_public_types_constants_and_every_package_module() {
         "{res}"
     );
     assert_eq!(res["types"][0]["documentation"], "A point.");
+    // Fields are private by default, so their names stay out of the API
+    // (ADR 0133).
     assert_eq!(
         res["types"][0]["signature"],
-        "pub struct Point { x: Int, y: Int }"
+        "pub struct Point { /* private fields */ }"
     );
     assert_eq!(
         res["constants"][0]["signature"],
@@ -465,4 +467,51 @@ fn main() effects { Console } {
     let first = &report["diagnostics"][0];
     assert_eq!(first["endColumn"], 10);
     assert_eq!(first["span"]["startByte"], src.find("helper").unwrap());
+}
+
+#[test]
+fn doc_names_members_by_their_type_and_hides_private_items() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("a.shiki"),
+        "pub struct P { pub x: Int, y: Int }\nimpl P {\n  /// Makes one.\n  pub fn make() -> P { P { x: 1, y: 2 } }\n  pub fn get(self: Self) -> Int { self.x + self.y }\n}\nstruct Priv { v: Int }\nimpl Priv {\n  pub fn leak() -> Int { 1 }\n}\n/// Shapes.\npub enum Shape {\n  /// A rectangle.\n  Rect { w: Int, h: Int },\n  Empty,\n}\nenum Hidden { Secret { a: Int } }\npub struct Wide {\n  pub a: Int,\n  b: Int,\n}\n",
+    )
+    .unwrap();
+    let res = value(cli(d, &["doc", "a.shiki", "--format", "json"], 0));
+    let names = |key: &str| -> Vec<String> {
+        res[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(names("functions"), ["P.make", "P.get"], "{res}");
+    assert_eq!(res["functions"][0]["documentation"], "Makes one.");
+    assert_eq!(
+        names("types"),
+        ["P", "Shape", "Shape.Rect", "Wide"],
+        "{res}"
+    );
+    assert_eq!(
+        res["types"][0]["signature"],
+        "pub struct P { pub x: Int, /* private fields */ }"
+    );
+    assert_eq!(res["types"][2]["kind"], "variant");
+    assert_eq!(res["types"][2]["signature"], "Rect { w: Int, h: Int }");
+    assert_eq!(res["types"][2]["documentation"], "A rectangle.");
+    assert_eq!(
+        res["types"][3]["signature"],
+        "pub struct Wide {\n  pub a: Int,\n  /* private fields */\n}"
+    );
+    let md = String::from_utf8(cli(d, &["doc", "a.shiki"], 0).stdout).unwrap();
+    assert!(
+        md.contains("## `P.make`") && md.contains("## `Shape.Rect`"),
+        "{md}"
+    );
+    assert!(
+        !md.contains("leak") && !md.contains("Secret") && !md.contains("y: Int"),
+        "{md}"
+    );
 }

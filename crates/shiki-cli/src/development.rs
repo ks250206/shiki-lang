@@ -791,6 +791,97 @@ fn declaration(src: &str, name: Span) -> &str {
     src[start..end].trim()
 }
 
+/// The text from `name` to the brace that closes the first block after it:
+/// a record variant `Rect { w: Int, h: Int }`.
+fn braced(src: &str, name: Span) -> &str {
+    let mut depth = 0usize;
+    for (i, c) in src[name.start..].char_indices() {
+        match c {
+            '{' | '(' | '[' => depth += 1,
+            '}' | ')' | ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && c == '}' {
+                    return &src[name.start..name.start + i + 1];
+                }
+            }
+            ',' | '\n' if depth == 0 => return src[name.start..name.start + i].trim_end(),
+            _ => {}
+        }
+    }
+    &src[name.start..name.end]
+}
+
+/// A struct declaration that shows only its `pub` fields: the header as
+/// written, each public field as written, and a `/* private fields */`
+/// marker in place of the rest.
+fn public_fields(
+    src: &str,
+    name: Span,
+    fields: &[(shiki_syntax::Name, shiki_syntax::Type)],
+) -> String {
+    let start = src[..name.start].rfind('\n').map_or(0, |i| i + 1);
+    let mut depth = 0usize;
+    let mut open = src.len();
+    for (i, c) in src[name.end..].char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            '{' if depth == 0 => {
+                open = name.end + i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let header = src[start..open.min(src.len())].trim_end();
+    let multiline = declaration(src, name).contains('\n');
+    // A field runs from `pub` to the separator that ends it.
+    let field = |f: &shiki_syntax::Name| {
+        let mut depth = 0usize;
+        let mut quoted = false;
+        let mut end = src.len();
+        for (i, c) in src[f.span.end..].char_indices() {
+            match c {
+                '"' => quoted = !quoted,
+                _ if quoted => {}
+                '{' | '(' | '[' => depth += 1,
+                '}' if depth == 0 => {
+                    end = f.span.end + i;
+                    break;
+                }
+                '}' | ')' | ']' => depth = depth.saturating_sub(1),
+                ',' | '\n' if depth == 0 => {
+                    end = f.span.end + i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        format!("pub {}", src[f.span.start..end].trim_end())
+    };
+    let mut items: Vec<String> = fields
+        .iter()
+        .filter(|(f, _)| f.public)
+        .map(|(f, _)| field(f))
+        .collect();
+    items.push("/* private fields */".to_owned());
+    if multiline {
+        let body: String = items
+            .iter()
+            .map(|i| {
+                if i.starts_with("/*") {
+                    format!("  {i}\n")
+                } else {
+                    format!("  {i},\n")
+                }
+            })
+            .collect();
+        format!("{header} {{\n{body}}}")
+    } else {
+        format!("{header} {{ {} }}", items.join(", "))
+    }
+}
+
 /// The `///` comment lines directly above the line of `span`, skipping
 /// attribute lines.
 fn doc_comment(src: &str, span: Span) -> String {
@@ -843,8 +934,44 @@ impl Docs {
             if !local(name) || !name.public || name.span.start >= name.span.end {
                 continue;
             }
+            // The hidden payload struct `Shape@Rect` of a record variant
+            // (ADR 0120) is documented as the variant `Shape.Rect`.
+            if let Some((owner, tag)) = name.text.split_once('@') {
+                if !public_type(owner) {
+                    continue;
+                }
+                let signature = braced(src, name.span);
+                // Only a variant on a line of its own has `///` lines of
+                // its own; above the enum's line they document the enum.
+                let own_line = src[..name.span.start]
+                    .rsplit('\n')
+                    .next()
+                    .is_some_and(|l| l.trim().is_empty());
+                let comments = if own_line {
+                    doc_comment(src, name.span)
+                } else {
+                    String::new()
+                };
+                let text = qualify(&format!("{owner}.{tag}"));
+                self.markdown.push(section(&text, &comments, signature));
+                self.types
+                    .push(json!({"name":text,"kind":"variant","signature":signature,
+                    "documentation":comments}));
+                continue;
+            }
             let text = &src[name.span.start..name.span.end];
-            let signature = declaration(src, name.span);
+            let fields = p
+                .structs
+                .iter()
+                .find(|s| s.name.span == name.span)
+                .map(|s| &s.fields);
+            let signature = match fields {
+                Some(fields) if fields.iter().any(|(f, _)| !f.public) => {
+                    public_fields(src, name.span, fields)
+                }
+                _ => declaration(src, name.span).to_owned(),
+            };
+            let signature = signature.as_str();
             let comments = doc_comment(src, name.span);
             self.markdown
                 .push(section(&qualify(text), &comments, signature));
@@ -864,9 +991,15 @@ impl Docs {
                 "documentation":comments}));
         }
         for (owner, f) in source_functions(p).filter(|(_, f)| !f.test) {
+            // An associated function without self is hoisted to a function
+            // named `P@make`: it is API as `P.make` when `P` is public.
+            let associated = f.name.text.split_once('@').map(|(owner, _)| owner);
             // A method is API when it is pub or implements a trait for a
             // public type.
             let public = match owner {
+                None if associated.is_some() => {
+                    f.name.public && associated.is_some_and(public_type)
+                }
                 None => f.name.public,
                 Some(target) => {
                     public_type(&src[target.start..target.end])
@@ -896,9 +1029,10 @@ impl Docs {
                 body.trim_end()
             );
             let name = &src[f.name.span.start..f.name.span.end];
-            let name = qualify(&match owner {
-                Some(target) => format!("{}.{name}", &src[target.start..target.end]),
-                None => name.to_owned(),
+            let name = qualify(&match (owner, associated) {
+                (Some(target), _) => format!("{}.{name}", &src[target.start..target.end]),
+                (None, Some(owner)) => format!("{owner}.{name}"),
+                (None, None) => name.to_owned(),
             });
             let expr = |e: &shiki_syntax::Expr| src[e.span.start..e.span.end].to_string();
             let ty = checked.type_at(f.name.span).map(ToString::to_string);
