@@ -102,6 +102,27 @@ impl Module {
     }
 }
 
+/// Each source's path, line starts, multi-byte characters as `[offset,
+/// extra bytes]` and length, for `locate` in runtime.mjs (ADR 0128).
+fn source_table(sources: &[(String, String)]) -> String {
+    let files: Vec<_> = sources
+        .iter()
+        .map(|(path, text)| {
+            let lines: Vec<usize> = crate::line_starts(text).collect();
+            let wide: Vec<[usize; 2]> = text
+                .char_indices()
+                .filter(|(_, c)| !c.is_ascii())
+                .map(|(i, c)| [i, c.len_utf8() - 1])
+                .collect();
+            json!([path, lines, wide, text.len()])
+        })
+        .collect();
+    json!(files)
+        .to_string()
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 fn vlq(out: &mut String, delta: i64) {
     const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut value = delta.unsigned_abs() * 2 + u64::from(delta < 0);
@@ -129,7 +150,7 @@ fn run(module: &Module, policy: Option<&str>, args: &[String]) -> Fallible<()> {
 import {{ writeFileSync }} from "node:fs";
 writeOutput = text => writeFileSync(1, text);
 writeError = text => writeFileSync(2, text);
-try {{ {main} }} catch (e) {{ console.error(e.message); process.exitCode = 1; }}
+try {{ {main} }} catch (e) {{ console.error(overflow(e).message); process.exitCode = 1; }}
 "#,
         module.code
     );
@@ -235,10 +256,13 @@ pub fn compile(
     let path = if package {
         package_dir(output)?.join("index.js")
     } else {
+        // Run as a program, the module reports a runtime error as `shiki
+        // run` does: `path:line:column: error[CODE]: message` (ADR 0128).
         if let Some(main) = &module.main {
-            module
-                .code
-                .push_str(&format!("if (import.meta.main) {{ {main} }}\n"));
+            let table = source_table(sources);
+            module.code.push_str(&format!(
+                "const $sources = {table};\nif (import.meta.main) {{ try {{ {main} }} catch (e) {{ reportFailure(e, $sources); }} }}\n"
+            ));
         }
         output.map_or_else(|| input.with_extension("js"), Into::into)
     };

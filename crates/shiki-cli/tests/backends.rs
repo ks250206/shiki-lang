@@ -158,6 +158,118 @@ fn write_failure_keeps_imported_call_span() {
     }
 }
 
+// Built executables, WASI modules and JavaScript programs report runtime
+// errors at the same `path:line:column` as `shiki run` (ADR 0128).
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn built_artifacts_report_runtime_errors_with_source_positions() {
+    let dir = tempdir().unwrap();
+    let run_in = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    fs::write(
+        dir.path().join("checks.shiki"),
+        "// 範囲の検査\npub fn check(n: Int) -> Int {\n  if n > 9 { panic(\"too big: {n}\") }\n  n\n}\n",
+    )
+    .unwrap();
+    let programs = [
+        // The full runtime, with multi-byte characters before the column.
+        (
+            "full.shiki",
+            "fn main() effects { Console } {\n  let s = \"式式\"; println(s + \"a\"); println(Int.MAX + s.len())\n}\n",
+        ),
+        // The direct path.
+        (
+            "direct.shiki",
+            "fn f(n: Int) -> Int { n * 3 }\nfn main() effects { Console } {\n  let mut i = 1\r\n  while true { i = f(i) }\n}\n",
+        ),
+        // A failure inside an imported module.
+        (
+            "imported.shiki",
+            "import checks\nfn main() effects { Console } {\n  println(checks.check(3))\n  println(checks.check(12))\n}\n",
+        ),
+        // Unbounded recursion: JavaScript reports its exhausted engine stack
+        // as the call depth limit at the same function (ADR 0129).
+        (
+            "recursion.shiki",
+            "fn down(n: Int) -> Int { 1 + down(n + 1) }\nfn main() effects { Console } {\n  println(\"start\")\n  println(down(0))\n}\n",
+        ),
+        (
+            "result.shiki",
+            "fn main() -> Result[Unit, String] effects { Console } {\n  println(\"ran\")\n  Err(\"bad\")\n}\n",
+        ),
+    ];
+    for (file, source) in programs {
+        fs::write(dir.path().join(file), source).unwrap();
+        let expected = run_in(&["run", file]);
+        assert_eq!(expected.status.code(), Some(1), "{file}");
+        let stderr = String::from_utf8_lossy(&expected.stderr).into_owned();
+        assert!(
+            stderr.contains(".shiki:") && stderr.contains(": error[SHK-R"),
+            "{stderr}"
+        );
+        let stem = file.trim_end_matches(".shiki");
+        let check = |what: &str, out: Output| {
+            assert_eq!(out.status.code(), Some(1), "{what} {file}");
+            assert_eq!(out.stdout, expected.stdout, "{what} {file}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                stderr,
+                "{what} {file}"
+            );
+        };
+        let binary = format!("{stem}.bin");
+        let built = run_in(&["build", file, "--target", "native", "-o", &binary]);
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        check(
+            "native",
+            Command::new(dir.path().join(&binary)).output().unwrap(),
+        );
+        let module = format!("{stem}.wasm");
+        let built = run_in(&["build", file, "--target", "wasm", "-o", &module]);
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let wasi = "const {WASI}=require('node:wasi');const fs=require('node:fs');\
+            const w=new WASI({version:'preview1',args:['x'],env:{},returnOnExit:true});\
+            const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1])),\
+            {wasi_snapshot_preview1:w.wasiImport});process.exitCode=w.start(i);";
+        check(
+            "wasm",
+            Command::new("node")
+                .current_dir(dir.path())
+                .args(["--no-warnings", "-e", wasi, &module])
+                .output()
+                .unwrap(),
+        );
+        let script = format!("{stem}.mjs");
+        let built = run_in(&["build", file, "--target", "js", "-o", &script]);
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        check(
+            "js",
+            Command::new("node")
+                .current_dir(dir.path())
+                .arg(&script)
+                .output()
+                .unwrap(),
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn standalone_modules_match_without_host_access() {
@@ -861,6 +973,49 @@ fn native_map_and_set_self_updates_lower_in_place() {
             assert!(code.contains(call), "{call} in {source}");
         }
     }
+}
+
+/// ADR 0127: native code inserts into a local array and appends to a local
+/// string in place instead of rebuilding the whole value.
+#[test]
+fn native_insert_and_string_append_lower_in_place() {
+    let program = shiki_syntax::parse(
+        r#"fn main() effects { Console } {
+          let mut xs: Array[Int] = []
+          let mut s = ""
+          for i in 0..<3 {
+            xs = xs.insert(xs.len(), i)
+            s += "x"
+          }
+          println(xs)
+          println(s)
+        }"#,
+    )
+    .unwrap();
+    let (code, _) = shiki_interpreter::check(&program)
+        .unwrap()
+        .lower_native()
+        .unwrap();
+    assert!(code.contains(".insert_in_place(&k,v,"), "{code}");
+    assert!(code.contains(".string_append_in_place(arg)"), "{code}");
+}
+
+/// `Int.rem_euclid` and `div_euclid` keep a program on the direct path
+/// (#195), with the interpreter's zero-divisor and overflow traps.
+#[test]
+fn native_euclidean_division_uses_the_direct_path() {
+    let program = shiki_syntax::parse(
+        "fn main() effects { Console } {\n  let mut n = 0\n  for r in 0..<9 { n += (r - 7).rem_euclid(4) + r.div_euclid(-2) }\n  println(n)\n}",
+    )
+    .unwrap();
+    let (code, _) = shiki_interpreter::check(&program)
+        .unwrap()
+        .lower_native()
+        .unwrap();
+    assert!(!code.contains("mod science"));
+    assert!(code.contains(".checked_rem_euclid(y)"));
+    assert!(code.contains(".checked_div_euclid(y)"));
+    assert!(code.contains("\"SHK-R002\",\"division by zero\""));
 }
 
 /// ADR 0105: native code moves a local at its last use, so a uniquely

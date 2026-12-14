@@ -1935,6 +1935,7 @@ fn execute(
         #[cfg(not(target_family = "wasm"))]
         return backend::compile(
             &checked,
+            sources,
             cmd == "run",
             target.unwrap_or("wasm"),
             output,
