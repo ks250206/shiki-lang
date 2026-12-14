@@ -33,7 +33,7 @@ fn generate(source: &str, output: Option<&Path>) -> Result<(), Box<dyn std::erro
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        let mut tmp = crate::output_file(parent, 0o666)?;
         tmp.write_all(module.as_bytes())?;
         tmp.persist_noclobber(path)?;
     } else {

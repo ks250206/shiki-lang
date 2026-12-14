@@ -1,0 +1,173 @@
+//! Help, usage errors, messages and output files of the command line.
+#![cfg(not(target_family = "wasm"))]
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Output, Stdio},
+};
+
+fn shiki(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[test]
+fn every_command_answers_help_and_shiki_help_names_one() {
+    let dir = tempfile::tempdir().unwrap();
+    for cmd in [
+        "run", "check", "test", "build", "fmt", "lint", "doc", "bench", "explain", "debug", "fuzz",
+        "notebook", "new", "init", "repl", "lsp", "doctor", "compat", "kernel",
+    ] {
+        for flag in ["--help", "-h"] {
+            let out = shiki(dir.path(), &[cmd, flag]);
+            assert_eq!(out.status.code(), Some(0), "{cmd} {flag}: {out:?}");
+            let stdout = text(&out.stdout);
+            assert!(
+                stdout.starts_with("Usage:\n") && stdout.contains(&format!("shiki {cmd}"))
+                    || stdout.contains(&format!("|{cmd}|"))
+                    || stdout.contains(&format!("<{cmd}|")),
+                "{cmd} {flag}: {stdout}"
+            );
+        }
+    }
+    // A file name before the flag does not matter; after `--` it belongs to
+    // the program.
+    let out = shiki(dir.path(), &["notebook", "missing.shiki", "--help"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let out = shiki(dir.path(), &["help"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(text(&out.stdout).contains("shiki help [COMMAND]"));
+    assert!(
+        text(&out.stdout)
+            .contains("shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]")
+    );
+    let out = shiki(dir.path(), &["help", "test"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        text(&out.stdout).contains("      [--timeout-ms N] [--watch]"),
+        "{out:?}"
+    );
+    let out = shiki(dir.path(), &["help", "tset"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        text(&out.stderr).starts_with("error: unknown command 'tset'"),
+        "{out:?}"
+    );
+    let out = shiki(dir.path(), &["plot", "--help"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(text(&out.stdout).contains("--force    Replace"));
+}
+
+#[test]
+fn plot_usage_errors_exit_2_and_program_errors_have_positions() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("bad.shiki"), "fn main() { let x: Int = \"a\" }\n").unwrap();
+    for args in [
+        &["plot", "bad.shiki", "-o", "fig.jpg"][..],
+        &["plot", "bad.shiki", "-o", "fig.svg", "--dpi", "10"],
+        &["plot", "bad.shiki"],
+        &["plot", "bad.shiki", "--width", "3"],
+    ] {
+        let out = shiki(d, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(text(&out.stderr).starts_with("error: "), "{out:?}");
+    }
+    let out = shiki(d, &["plot", "bad.shiki", "-o", "fig.svg"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        text(&out.stderr),
+        "bad.shiki:1:26: error[SHK-T001]: expected Int, found String\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn build_outputs_get_the_mode_of_an_ordinary_new_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("m.shiki"),
+        "pub fn add(a: Int, b: Int) -> Int { a + b }\n",
+    )
+    .unwrap();
+    // What the umask of this process leaves of 0666.
+    fs::write(d.join("plain"), "").unwrap();
+    let expected = fs::metadata(d.join("plain")).unwrap().permissions().mode() & 0o777;
+    let out = shiki(d, &["build", "m.shiki", "--target", "js", "-o", "m.js"]);
+    assert!(out.status.success(), "{out:?}");
+    let out = shiki(d, &["build", "m.shiki", "--target", "wit", "-o", "m.wit"]);
+    assert!(out.status.success(), "{out:?}");
+    for file in ["m.js", "m.js.map", "m.wit"] {
+        let mode = fs::metadata(d.join(file)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, expected, "{file}");
+    }
+}
+
+#[test]
+fn init_package_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().join("lib-only");
+    fs::create_dir_all(d.join("src")).unwrap();
+    fs::write(d.join("src/lib.shiki"), "pub fn one() -> Int { 1 }\n").unwrap();
+    let out = shiki(&d, &["init"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        text(&out.stdout),
+        "initialized library package 'lib-only' in ./\n"
+    );
+    assert!(!d.join("src/main.shiki").exists());
+    let out = shiki(&d, &["init"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("this directory already has a shiki.toml"),
+        "{out:?}"
+    );
+    let out = shiki(&d, &["check", "--locked"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr)
+            .contains("--locked needs shiki.lock, which does not exist yet; run shiki lock first"),
+        "{out:?}"
+    );
+    // fmt without arguments outside a package says why it failed.
+    let out = shiki(dir.path(), &["fmt"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).starts_with("error: no shiki.toml found"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn repl_type_without_an_expression_says_what_is_missing() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .arg("repl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b":type\n:type 1 + 2\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(text(&out.stdout), "Int\n");
+    assert_eq!(
+        text(&out.stderr),
+        "error: :type needs an expression, as in :type 1 + 2\n"
+    );
+}

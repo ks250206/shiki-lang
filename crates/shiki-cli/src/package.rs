@@ -141,12 +141,27 @@ pub fn scaffold(dir: &Path, init: bool, library: bool, name: Option<&str>) -> Re
         })?;
     }
     let manifest = path.join(MANIFEST);
+    if init && manifest.symlink_metadata().is_ok() {
+        return Err(error(
+            &manifest,
+            "this directory already has a shiki.toml; edit it or run shiki init in another directory",
+        ));
+    }
+    // Existing sources decide the kind: src/main.shiki is an application,
+    // src/lib.shiki alone is a library, whatever --lib says.
+    let src = path.join("src");
+    let library = if init && src.join("main.shiki").is_file() {
+        false
+    } else if init && src.join("lib.shiki").is_file() {
+        true
+    } else {
+        library
+    };
     let edition = shiki_syntax::EDITION;
     let text = format!(
         "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n\n[dependencies]\n"
     );
     create_file(&manifest, &text)?;
-    let src = path.join("src");
     let create_source = || {
         if src.is_symlink() {
             return Err(error(&src, "refusing to initialize through a symlink"));

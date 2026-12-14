@@ -131,7 +131,7 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .unwrap_or(Path::new("."));
     #[cfg(not(target_family = "wasm"))]
     {
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        let mut file = crate::output_file(dir, 0o666)?;
         file.write_all(bytes)?;
         file.persist(path).map_err(|e| e.error)?;
         Ok(())

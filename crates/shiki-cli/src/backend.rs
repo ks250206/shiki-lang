@@ -362,7 +362,9 @@ pub fn compile(
             ));
         }
     };
-    let (code, optimize) = if target == "native" {
+    // MIR shows the code a native build compiles: the direct path when the
+    // program fits it, with the same optimization level.
+    let (code, optimize) = if matches!(target, "native" | "mir") {
         checked.lower_native()?
     } else {
         (checked.lower()?, false)

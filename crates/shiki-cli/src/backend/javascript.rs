@@ -245,8 +245,7 @@ pub fn compile(
         if dest == input || dest.is_symlink() || dest.is_dir() {
             return Err(err("refusing to overwrite source, symlink or directory"));
         }
-        let file =
-            tempfile::NamedTempFile::new_in(parent).map_err(|e| super::output_error(dest, e))?;
+        let file = crate::output_file(parent, 0o666).map_err(|e| super::output_error(dest, e))?;
         fs::write(file.path(), content).map_err(|e| super::output_error(dest, e))?;
         staged.push((file, dest));
     }

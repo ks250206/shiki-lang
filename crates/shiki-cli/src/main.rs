@@ -250,7 +250,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
                  [--solver z3|cvc5|z3,cvc5] [--timeout-ms N]
        shiki build [file.shiki|directory] [--target wasm|native|mir|js|wit|component|browser] [-o FILE]
        shiki build [file.shiki|directory] --target native --explain
-       shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N]
+       shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]
        shiki wit-bindings FILE.wit [-o FILE.shiki]
        shiki build [file.shiki|directory] --target js --bindings typescript -o DIR
        shiki build [file.shiki|directory] [--target native] --bindings python|rust|csharp [-o FILE]
@@ -291,6 +291,8 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
        shiki lsp
        shiki repl
        shiki doctor [--format json]
+       shiki help [COMMAND]
+       shiki <COMMAND> --help
        shiki --version";
 const DIAGNOSTIC_SCHEMA: u32 = 1;
 const CAPABILITIES: &str = include_str!("../../../capabilities.json");
@@ -369,7 +371,50 @@ fn main() -> ExitCode {
     command()
 }
 
+/// `shiki help [COMMAND]` and `shiki COMMAND --help` (or `-h`) before any
+/// `--`: the usage lines of that command, or the whole usage. Every command
+/// answers the same way, whichever module parses its arguments.
+fn help(args: &[String]) -> Option<ExitCode> {
+    let asked = |rest: &[String]| {
+        rest.iter()
+            .take_while(|a| *a != "--")
+            .any(|a| a == "-h" || a == "--help")
+    };
+    let cmd = match args {
+        [first, rest @ ..] if first == "help" => match rest {
+            [] => {
+                println!("{HELP}");
+                return Some(ExitCode::SUCCESS);
+            }
+            [flag] if flag == "-h" || flag == "--help" => {
+                println!("{HELP}");
+                return Some(ExitCode::SUCCESS);
+            }
+            [cmd] => cmd,
+            _ => return Some(usage_error("usage: shiki help [COMMAND]")),
+        },
+        // plot has a longer help of its own.
+        [first, ..] if first == "plot" => return None,
+        [first, rest @ ..] if COMMANDS.contains(&first.as_str()) && asked(rest) => first,
+        _ => return None,
+    };
+    #[cfg(not(target_family = "wasm"))]
+    if cmd == "plot" {
+        return Some(plot_export::command(&["--help".to_owned()]));
+    }
+    let lines = command_usage(cmd);
+    if !COMMANDS.contains(&cmd.as_str()) || lines.is_empty() {
+        let hint = shiki_syntax::suggest::did_you_mean(cmd, COMMANDS.iter().copied());
+        return Some(usage_error(&format!("unknown command '{cmd}'{hint}")));
+    }
+    println!("Usage:\n{lines}\n\nRun `shiki --help` for every command and option.");
+    Some(ExitCode::SUCCESS)
+}
+
 fn command() -> ExitCode {
+    if let Some(code) = help(&env::args().skip(1).collect::<Vec<_>>()) {
+        return code;
+    }
     let mut args = env::args().skip(1).peekable();
     #[cfg(not(target_family = "wasm"))]
     if args.peek().is_some_and(|arg| arg == "plot") {
@@ -1269,8 +1314,11 @@ fn command_usage(cmd: &str) -> String {
             keep = false;
         }
         if keep {
+            // Continuation lines stay indented under their usage line.
+            let continued = line.starts_with("                 ");
             out.push(format!(
-                "  {}",
+                "{}{}",
+                if continued { "      " } else { "  " },
                 line.trim_start().trim_start_matches("Usage: ")
             ));
         }
@@ -1317,6 +1365,7 @@ const COMMANDS: &[&str] = &[
     "lsp",
     "repl",
     "doctor",
+    "help",
 ];
 const OPTIONS: &[&str] = &[
     "--stdin",
@@ -1463,6 +1512,23 @@ fn shiki_files(dir: &Path) -> Vec<PathBuf> {
     }
     files.sort();
     files
+}
+
+/// A temporary file in `dir` that atomically replaces a build output. It
+/// gets the mode a newly created file gets (`mode` less the umask), not
+/// the owner-only 0600 of a temporary file, so the output can be served
+/// or shared like one written directly.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn output_file(dir: &Path, mode: u32) -> io::Result<tempfile::NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    builder.tempfile_in(dir)
 }
 
 /// The module that `file` below `dir` is, as an import names it

@@ -48,7 +48,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki test --watch` | ファイルの変更を監視してテストを再実行 |
 | `shiki test --coverage-lcov FILE` / `--junit FILE` | [行カバレッジを LCOV、結果を JUnit XML に書き出す](../../guide/contracts/#カバレッジと-ci-向けの出力) |
 | `shiki new demo` / `shiki new numbers --lib` | [アプリ・ライブラリを作成](../../next/packages/)。足りない親ディレクトリも作成。パッケージ名は英字で始め、英数字・`-`・`_` を使う |
-| `shiki init [--name NAME]` | 現在のディレクトリを初期化。ディレクトリ名がパッケージ名に使えないときは `--name` で指定 |
+| `shiki init [--name NAME]` | 現在のディレクトリを初期化。ディレクトリ名がパッケージ名に使えないときは `--name` で指定。`src/lib.shiki` だけがあればライブラリとして初期化 |
 | `shiki add numbers --path ../numbers` | ローカル依存を登録（`shiki.lock` があれば更新） |
 | `shiki add numbers --version '^0.1' --registry DIR` | レジストリで版を確かめて条件を登録 |
 | `shiki add math --git github.com/owner/repo --tag v1.2.0` | Git リポジトリ依存を登録（`--rev`, `--branch`, `--version`, `--subdir` に対応） |
@@ -56,7 +56,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki publish numbers --registry store` | [ディレクトリにライブラリを公開](../../guide/distribution/) |
 | `shiki mirror URL NAME VERSION ED25519_HEX --registry DIR` | [配布元の署名を検査して取り込む](../../guide/distribution/) |
 | `shiki lock --registry ../store` | 依存を解決して `shiki.lock` を更新 |
-| `shiki run --locked` / `--offline` | 依存を固定して実行。後者はレジストリへのアクセスも禁止 |
+| `shiki run --locked` / `--offline` | 依存を固定して実行。後者はレジストリへのアクセスも禁止。`shiki.lock` がなければ `shiki lock` を案内して失敗 |
 | `shiki sbom --offline` | 依存とライセンスを CycloneDX JSON に出力 |
 | `shiki profile file.shiki` | [実行時間とヒープの割り当てを計測](../../guide/profile/) |
 | `shiki abi app.wasm --metadata app.json` | ABI とハッシュを照合。v0.9・v1.0 開発版からの移行には `--compatible` を追加 |
@@ -71,7 +71,8 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki lsp` | エディタ用の言語サーバーを標準入出力で起動 |
 | `shiki doctor` | 組み込まれた対応機能の一覧と、外部ツール（`z3`・`cvc5`・`node`・`rustc`・`wasm32-wasip1` ターゲット）の有無を表示 |
 | `shiki --version` | 処理系のバージョンを表示 |
-| `shiki --help` | コマンドの使い方を表示 |
+| `shiki --help` / `shiki help` | すべてのコマンドの使い方を表示 |
+| `shiki help COMMAND` / `shiki COMMAND --help` | そのコマンドの書式だけを表示（`-h` も同じ。`shiki run file.shiki -- --help` の `--` より後はプログラムの引数） |
 
 `run` は戻り値を自動表示しません。値を表示するには `println` を呼びます。プログラムの出力は標準出力、診断は標準エラーに送られます。
 
@@ -149,7 +150,9 @@ shiki doctor --format json
 
 `--all --format json` は診断ごとに1行の JSON を標準エラーへ書きます。検査に成功すると診断は出ません。機械処理には [診断スキーマ](https://github.com/ks250206/shiki-lang/blob/main/specification/diagnostic.schema.json) を使えます。`span.startByte` は0始まりのバイト位置で、`span.endByte` の直前までが対象です。日本語を含むソースでは文字数とバイト数が一致しないことに注意してください。
 
-終了コードは成功時に `0`、診断があるときに `1`、コマンドの使い方に誤りがあるときに `2` です。使い方の誤りでは、具体的な理由（と該当コマンドの書式）だけを表示し、`run \`shiki --help\` for usage` で全体の使い方を案内します。引数なしの `shiki` と `shiki --help` は全体を表示します。出力先のパイプが閉じられたとき（`shiki doc file.shiki | head -1` など）は、メッセージを出さずに終了コード `0` で終わります。
+終了コードは成功時に `0`、診断があるときに `1`、コマンドの使い方に誤りがあるときに `2` です。使い方の誤りでは、具体的な理由（と該当コマンドの書式）だけを表示し、`run \`shiki --help\` for usage` で全体の使い方を案内します。引数なしの `shiki` と `shiki --help` は全体を、`shiki help COMMAND` と各コマンドの `--help` はそのコマンドの書式を表示して終了コード `0` で終わります。`shiki plot` の使い方の誤り（未対応の拡張子や範囲外の `--dpi` など）も `error: ...` と書式を表示して `2` で終わり、図を出すプログラムの誤りは `check` と同じ `file:line:column: error[CODE]: message` の形で `1` です。`shiki fmt` などの失敗は `error: ` で始まる 1 行で示します。出力先のパイプが閉じられたとき（`shiki doc file.shiki | head -1` など）は、メッセージを出さずに終了コード `0` で終わります。
+
+`shiki build` と `shiki plot` の出力（`.js`・`.js.map`・TypeScript のパッケージ・`.wit`・Python のバインディングと共有ライブラリ・図など）は、一時ファイルに書いてから置き換えますが、権限は通常の新しいファイルと同じく umask に従います（umask `022` なら `0644`、実行ファイルと共有ライブラリは `0755`）。
 
 `--policy` のファイルが読めない・不正な場合は、プログラムではなくポリシーのパスを示して `SHK-I005` を報告します。ポリシーで許可されていない操作の `permission denied: …` には、`--stdin` や `--policy FILE` の `files` など、許可に必要な指定を続けて表示します。`--stdin` は interpreter ターゲットの `run` だけ、`--` に続くプログラム引数は interpreter と js ターゲットだけが受け付けます。
 

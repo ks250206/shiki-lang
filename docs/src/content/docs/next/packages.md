@@ -26,7 +26,7 @@ pub fn double(n: Int) -> Int { n * 2 }
 }
 ```
 
-既存のディレクトリを使う場合は、その中で `shiki init` を実行します。ディレクトリ名がパッケージ名に使えない場合（`My Dir` など）は `shiki init --name my_dir` のように指定します。既存の `src/main.shiki` や `src/lib.shiki` は保持されます。`shiki.toml` がすでにあれば作成を中止します。
+既存のディレクトリを使う場合は、その中で `shiki init` を実行します。ディレクトリ名がパッケージ名に使えない場合（`My Dir` など）は `shiki init --name my_dir` のように指定します。既存の `src/main.shiki` や `src/lib.shiki` は保持され、`src/lib.shiki` だけがあれば `--lib` がなくてもライブラリとして初期化します（`src/main.shiki` は作りません）。`shiki.toml` がすでにあれば `this directory already has a shiki.toml` と示して作成を中止します。
 
 ## パスで依存先を登録する
 
