@@ -2210,6 +2210,18 @@ impl Checker<'_> {
         hint: Option<&Ty>,
         apply: impl Fn(&mut Self, Ty) -> Fallible<Ty>,
     ) -> Fallible<Ty> {
+        // A fixed-width payload (`Some(3)` expected as `Option[U8]`, #184)
+        // types the constructor's result first, so its literal arguments
+        // are checked at that width.
+        if let Some(expected) = hint
+            && !expected.mentions_dyn()
+            && self.inf.fixed_payload(expected)
+            && let Ty::Function(_, result, _) = &signature
+        {
+            if self.inf.try_unify(expected, result) {
+                return apply(self, signature);
+            }
+        }
         if let Some(expected) = hint
             && expected.mentions_dyn()
             && let Ty::Function(_, result, _) = &signature
@@ -2433,6 +2445,7 @@ impl Checker<'_> {
                     self.bind_pattern(pattern, &ty)?;
                     coverage::irrefutable(
                         self.globals,
+                        self.literals,
                         pattern,
                         "let pattern must match every value; handle the other cases with let-else (`let pattern = value else { return }`) or match",
                     )?;
@@ -4545,6 +4558,19 @@ impl Checker<'_> {
             })
     }
 
+    /// A literal pattern or range bound. An unsuffixed integer matched
+    /// against a fixed-width value takes that width, with its range
+    /// checked, as in an expression (#184).
+    fn literal_pattern(&mut self, l: &Literal, ty: &Ty, span: Span) -> Fallible<()> {
+        if let Literal::Int(n) = l
+            && let fixed @ Ty::Fixed(_) = self.inf.resolve(ty)
+        {
+            self.integer_literal(*n, span, Some(&fixed))?;
+            return Ok(());
+        }
+        self.inf.unify(ty, &Ty::of(l), span)
+    }
+
     fn bind_pattern(&mut self, pat: &Pattern, ty: &Ty) -> Fallible<()> {
         match &pat.kind {
             PatKind::Wild => Ok(()),
@@ -4552,7 +4578,7 @@ impl Checker<'_> {
                 self.bind(n, ty.clone(), false);
                 Ok(())
             }
-            PatKind::Lit(l) => self.inf.unify(ty, &Ty::of(l), pat.span),
+            PatKind::Lit(l) => self.literal_pattern(l, ty, pat.span),
             PatKind::Variant(n, fields)
                 if fields.len() <= 1
                     && fields.iter().all(|f| {
@@ -4644,7 +4670,7 @@ impl Checker<'_> {
                 unique(names, n)?;
                 self.bind(n, ty.clone(), false);
             }
-            PatKind::Lit(l) => self.inf.unify(ty, &Ty::of(l), pat.span)?,
+            PatKind::Lit(l) => self.literal_pattern(l, ty, pat.span)?,
             PatKind::Variant(n, fields) => {
                 let (owner, params) = self.globals.constructor(n, &mut self.inf, fields.len())?;
                 self.inf.unify(ty, &owner, pat.span)?;
@@ -5580,6 +5606,7 @@ impl Checker<'_> {
                 self.bind_pattern(pattern, element)?;
                 coverage::irrefutable(
                     self.globals,
+                    self.literals,
                     pattern,
                     "for pattern must match every element",
                 )?;
@@ -5667,7 +5694,7 @@ impl Checker<'_> {
                     && matches!(self.inf.resolve(&ty), Ty::Named(n, _)
                         if self.globals.enums.get(&n).is_some_and(Vec::is_empty));
                 if !uninhabited {
-                    coverage::check(self.globals, arms, span)?;
+                    coverage::check(self.globals, self.literals, arms, span)?;
                 }
                 if ty == Ty::Never || uninhabited {
                     Ty::Never

@@ -1,0 +1,26 @@
+// Unsuffixed integer literals in patterns and constructor payloads take the
+// fixed width of the value they match or the expected type (#184).
+fn whole(v: U8) -> String { match v { 0u8..=255u8 => "all" } }
+fn bucket(v: U8) -> String { match v { 0..=99 => "lo", 100..=199 => "mid", 200..=255 => "hi" } }
+fn sign(v: I8) -> Int { match v { -128..=-1 => -1, 0 => 0, 1..=127 => 1 } }
+fn pair(p: (Bool, U8)) -> Int { match p { (true, 0..=127) => 1, (true, 128..=255) => 2, (false, _) => 3 } }
+fn int_halves(v: Int) -> Int { match v { Int.MIN..=0 => 0, 1..=Int.MAX => 1 } }
+
+fn main() effects { Console } {
+  let v: U8 = 200
+  match v { 0..=99 => println("lo"), 200 => println("200"), _ => println("hi") }
+  println(whole(3u8))
+  println((bucket(5), bucket(150), bucket(255)))
+  println((sign(-5), sign(0), sign(9)))
+  println((pair((true, 200)), pair((true, 3)), pair((false, 1))))
+  println((int_halves(-3), int_halves(4)))
+  let w: U16 = 7
+  match w { 7 => println("seven"), _ => println("other") }
+  let o: Option[U8] = Some(255)
+  match o { Some(255) => println("max"), Some(_) => println("some"), None => println("none") }
+  let t: (U8, I16) = (1, -2)
+  println((t, t.1 - 1))
+  let r: Result[U8, String] = Ok(7)
+  println(r)
+  println(o.unwrap() - 5)
+}

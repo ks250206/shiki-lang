@@ -608,7 +608,7 @@ impl Lower<'_> {
                 writeln!(bindings, "let mut {}=(*{v}).clone();", self.bind(n)).unwrap();
                 "true".into()
             }
-            PatKind::Lit(l) => format!("*{v}=={}", lit(l)),
+            PatKind::Lit(l) => format!("*{v}=={}", lit(&self.checked.globals.literal(l, p.span))),
             PatKind::Variant(n, ps) => {
                 let mut check = format!("variant({v},{:?})", tag(&n.text));
                 for (i, sub) in ps.iter().enumerate() {
@@ -645,9 +645,12 @@ impl Lower<'_> {
                 }
                 check
             }
-            PatKind::Range(..) => {
+            PatKind::Range(lo_pattern, hi_pattern, _) => {
                 let (lo, hi, inclusive) = p.kind.range().expect("checked range bounds");
-                format!("within({v},{},{},{inclusive})", lit(lo), lit(hi))
+                let globals = &self.checked.globals;
+                let lo = lit(&globals.literal(lo, lo_pattern.span));
+                let hi = lit(&globals.literal(hi, hi_pattern.span));
+                format!("within({v},{lo},{hi},{inclusive})")
             }
             PatKind::Slice(prefix, rest, suffix) => {
                 let fixed = prefix.len() + suffix.len();

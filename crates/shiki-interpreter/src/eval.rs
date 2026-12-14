@@ -2126,6 +2126,10 @@ fn matches_pattern(p: &Pattern, v: &Value, scope: &mut ScopeFrame) -> bool {
             scope.insert(n.text.clone(), v.clone());
             true
         }
+        // An unsuffixed literal checked at the width of the value (#184).
+        (PatKind::Lit(Literal::Int(n)), Value::Lit(Literal::Fixed(f))) => {
+            f.width().from_int(*n).as_ref() == Some(&**f)
+        }
         (PatKind::Lit(l), _) => &Value::Lit(l.clone()) == v,
         (PatKind::Variant(n, patterns), Value::Variant(name, values, _)) => {
             tag(&n.text) == name
@@ -2182,6 +2186,15 @@ pub(crate) fn in_range(value: &Literal, lo: &Literal, hi: &Literal, inclusive: b
         (Literal::Int(x), Literal::Int(y)) => x.cmp(y),
         (Literal::Char(x), Literal::Char(y)) => x.cmp(y),
         (Literal::Fixed(x), Literal::Fixed(y)) => x.cmp(y),
+        // A range bound written without a suffix (#184); the checker
+        // proved it fits the width of the value.
+        (Literal::Int(x), Literal::Fixed(y)) => {
+            y.width().from_int(*x).map_or(Ordering::Less, |x| x.cmp(y))
+        }
+        (Literal::Fixed(x), Literal::Int(y)) => x
+            .width()
+            .from_int(*y)
+            .map_or(Ordering::Less, |y| (**x).cmp(&y)),
         _ => Ordering::Less,
     };
     order(lo, value) != Ordering::Greater

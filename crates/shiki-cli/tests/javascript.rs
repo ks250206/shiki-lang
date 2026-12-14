@@ -269,6 +269,7 @@ fn compare_execution_and_trap_spans() {
         "supertraits",
         "language-fixes",
         "format-extensions",
+        "fixed-literal-patterns",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

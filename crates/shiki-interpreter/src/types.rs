@@ -456,6 +456,23 @@ impl Inference {
             // matrix it is expected to be (ADR 0107).
             Ty::Fixed(_) | Ty::Sized(..) => true,
             Ty::Array(item) => self.literal_target_ref(item),
+            // `Some(3)`, `Ok(3)` and `(1, -2)` type their literals from the
+            // expected payload or element types (#184).
+            Ty::Option(item) => self.fixed_payload(item),
+            Ty::Result(ok, err) => self.fixed_payload(ok) || self.fixed_payload(err),
+            Ty::Named(name, items) if name == TUPLE => items.iter().any(|t| self.fixed_payload(t)),
+            _ => false,
+        }
+    }
+
+    /// Whether a payload type is or holds a fixed-width integer, so that a
+    /// constructor applied to literals takes its argument types from it.
+    pub fn fixed_payload(&self, t: &Ty) -> bool {
+        match self.follow(t) {
+            Ty::Fixed(_) => true,
+            Ty::Array(item) | Ty::Option(item) => self.fixed_payload(item),
+            Ty::Result(ok, err) => self.fixed_payload(ok) || self.fixed_payload(err),
+            Ty::Named(name, items) if name == TUPLE => items.iter().any(|t| self.fixed_payload(t)),
             _ => false,
         }
     }
