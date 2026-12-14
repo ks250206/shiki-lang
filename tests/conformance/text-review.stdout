@@ -19,3 +19,8 @@
 (Ok("<p><strong>init</strong> and snake_case</p>"), Ok("init and snake_case"))
 Err("series 'bad': y value 1 (NaN) is not finite")
 Err("series 'neg': y value 1 (-2) is not positive on a log axis")
+Ok("<p>_a <em>b</em></p>")
+Ok("<p><em>a <em>b</em> c</em></p>")
+Ok("<p><em>a <strong>b</strong> c</em></p>")
+Ok("<p>_a_ b_</p>")
+(6017, true)

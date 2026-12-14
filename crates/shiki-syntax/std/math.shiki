@@ -190,7 +190,8 @@ fn sin_pi(x: F64) -> F64 {
 // the Lanczos approximation and, below 0.5, the reflection formula. The
 // relative error is about 5e-15 below 10 and grows with |ln Γ(x)| to about
 // 2e-13 near the overflow limit. Results too large for F64 (x > 171.6 or
-// |x| below about 5.6e-309) are Err("gamma overflow").
+// |x| below about 5.6e-309) are Err("gamma overflow"). For negative x the
+// result reaches subnormal values and then a signed zero below about -177.
 pub fn gamma(x: F64) -> Result[F64, String] {
   if x.is_nan() { return Err("gamma of NaN") }
   if is_pole(x) { return Err("gamma pole at a non-positive integer") }
@@ -206,8 +207,17 @@ pub fn gamma(x: F64) -> Result[F64, String] {
   }
   if x < 0.5 {
     let s = sin_pi(x)
-    if 1.0 - x > 171.61447887182298 { return Ok(0.0 * s) }
-    let y = pi() / (s * gamma(1.0 - x)?)
+    // Below about -177 every value underflows. Between there and -170.6,
+    // Γ(1 - x) overflows although Γ(x) does not, so Γ(1 - x) is split as
+    // Γ(w) · d with w ≤ 171 and the two divisions keep subnormal results.
+    if 1.0 - x > 200.0 { return Ok(0.0 * s) }
+    let mut w = 1.0 - x
+    let mut d = 1.0
+    while w > 171.0 {
+      w -= 1.0
+      d *= w
+    }
+    let y = pi() / (s * gamma(w)?) / d
     if y.is_infinite() { return Err("gamma overflow") }
     return Ok(y)
   }

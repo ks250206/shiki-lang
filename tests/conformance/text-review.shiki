@@ -21,4 +21,11 @@ fn main() effects { Console } {
   let zero = 0.0
   println(plot.auto_panel("x", "y", [plot.line("bad", ("", [1.0, 2.0]), ("", [1.0, zero / zero]))], false, false).map(fn(p: plot.Panel) { 1 }))
   println(plot.auto_panel("x", "y", [plot.line("neg", ("", [1.0, 2.0]), ("", [1.0, -2.0]))], false, true).map(fn(p: plot.Panel) { 1 }))
+  // A closing underscore pairs with the nearest opener, and unmatched
+  // underscores are scanned once, not once per underscore.
+  for s in ["_a _b_", "_a _b_ c_", "_a __b__ c_", "\\_a_ b_"] { println(md.to_html(s)) }
+  let mut parts: Array[String] = []
+  for _ in 0..<2000 { parts = parts.push("_a ") }
+  let page = md.to_html(parts.join("") + "_b_").unwrap_or("")
+  println((page.len(), page.ends_with("<em>b</em></p>")))
 }

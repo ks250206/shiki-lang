@@ -166,17 +166,41 @@ fn underscore_opens(cs: Array[Char], i: Int, width: Int) -> Bool {
   (i == 0 || !cs[i - 1].is_alphanumeric()) && i + width < cs.len() && !cs[i + width].is_whitespace()
 }
 
-fn find_underscore_close(cs: Array[Char], from: Int, width: Int) -> Int {
-  let n = cs.len()
-  let mut i = from
-  while i + width <= n {
-    let run = if width == 2 { cs[i] == '_' && cs[i + 1] == '_' } else { cs[i] == '_' && (i + 1 >= n || cs[i + 1] != '_') }
-    if run && i > from && !cs[i - 1].is_whitespace() && (i + width == n || !cs[i + width].is_alphanumeric()) {
-      return i
-    }
-    i += 1
+fn underscore_run(cs: Array[Char], i: Int, width: Int) -> Bool {
+  if width == 2 {
+    i + 1 < cs.len() && cs[i] == '_' && cs[i + 1] == '_'
+  } else {
+    cs[i] == '_' && (i + 1 >= cs.len() || cs[i + 1] != '_')
   }
-  -1
+}
+
+// Pairs each closing `_` or `__` run with the nearest open run before it, as
+// CommonMark's delimiter stack does, in one pass: `_a _b_` emphasizes only
+// `b`. The entry of an opening run is the index of its closing run, or -1.
+fn underscore_pairs(cs: Array[Char], width: Int) -> Array[Int] {
+  let n = cs.len()
+  let mut pairs = Array.filled(n, -1)
+  let mut stack = Array.filled(n, 0)
+  let mut depth = 0
+  let mut i = 0
+  while i < n {
+    if cs[i] == '\\' && i + 1 < n && is_ascii_punctuation(cs[i + 1]) {
+      i += 2
+    } else if underscore_run(cs, i, width) {
+      let closes = i > 0 && !cs[i - 1].is_whitespace() && (i + width == n || !cs[i + width].is_alphanumeric())
+      if closes && depth > 0 && i > stack[depth - 1] + width {
+        depth -= 1
+        pairs[stack[depth]] = i
+      } else if underscore_opens(cs, i, width) {
+        stack[depth] = i
+        depth += 1
+      }
+      i += width
+    } else {
+      i += 1
+    }
+  }
+  pairs
 }
 
 // Runs in linear time: batches maximal plain-text runs and caches missing delimiters.
@@ -194,6 +218,9 @@ fn inline(text: String, plain: Bool, depth: Int) -> String {
   let mut no_strong = false
   let mut no_em = false
   let mut no_link = false
+  let has_under = text.contains("_")
+  let under = if has_under { underscore_pairs(cs, 1) } else { [] }
+  let double_under = if has_under { underscore_pairs(cs, 2) } else { [] }
   while i < n {
     let c = cs[i]
     if c == '\\' && i + 1 < n && is_ascii_punctuation(cs[i + 1]) {
@@ -232,7 +259,7 @@ fn inline(text: String, plain: Bool, depth: Int) -> String {
       }
     } else if c == '_' {
       let width = if i + 1 < n && cs[i + 1] == '_' { 2 } else { 1 }
-      let close = if underscore_opens(cs, i, width) { find_underscore_close(cs, i + width, width) } else { -1 }
+      let close = if width == 2 { double_under[i] } else { under[i] }
       if close < 0 {
         out = out.push(if width == 2 { "__" } else { "_" })
         i += width
