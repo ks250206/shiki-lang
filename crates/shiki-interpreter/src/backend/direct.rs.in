@@ -3,7 +3,12 @@ use std::{fmt::Display, io::Write, rc::Rc};
 
 #[cold]
 fn trap(at:&str, code:&str, message:impl Display)->! {
-    eprintln!("{at}: error[{code}]: {message}");
+    let mut parts = at.split(':').map(|p| p.parse::<usize>().ok());
+    let place = match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(file), Some(start)) => shiki_located(file, start),
+        _ => None,
+    };
+    eprintln!("{}: error[{code}]: {message}", place.as_deref().unwrap_or(at));
     std::process::exit(1)
 }
 // Render assertion operands as println does, cut at the length the other

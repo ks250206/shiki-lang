@@ -267,6 +267,10 @@ fn compare_execution_and_trap_spans() {
         "record-variants",
         "nested-functions",
         "supertraits",
+        "int-arithmetic",
+        "collection-loops",
+        "int-euclid",
+        "aliasing-updates",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -472,6 +476,15 @@ assert.deepEqual(main(), {tag:"Err",error:"sync failure"});
         "[3, 1].top_k(-1)",
         "(0..<3).bottom_k_by_key(Int.MIN, fn(x: Int) { -x })",
         "[1, 2, 3].binary_search_by_key(2, fn(x: Int) { 6 / (x - 2) })",
+        // Hybrid Int locals (ADR 0126) trap where BigInt values would.
+        "{ let mut k = Int.MAX - 1; k += 2; k }",
+        "{ let a = 9007199254740991; let b = a * 1024; b * a }",
+        "{ let z = 0; 7 % z }",
+        "{ let z = 0; let mut q = 9; q /= z; q }",
+        "{ let n = Int.MIN; n.abs() }",
+        "{ let n = 5; n.rem_euclid(0) }",
+        "{ let n = Int.MIN; n.div_euclid(-1) }",
+        "{ let mut s = 0; for j in 0..<10 { s += j * 1000000000000000000 }; s }",
         "bad_pre(0)",
         "bad_post(1)",
         "bad_decrease(1)",
@@ -597,12 +610,12 @@ fn main() effects { Console } {
 fn closure_capture_depth_matches_the_interpreter_at_construction() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
-    // A capture-free closure plus 511 snapshots reaches the inclusive limit.
+    // A capture-free closure plus 999 snapshots reaches the inclusive limit.
     // A parameter that shadows the deep value must not capture it.
     for expression in ["fn() { old() }", "fn() { fn() { old() } }", "[old]"] {
         let source = r#"fn main() effects { Console } {
   let mut f = fn() { 0 }
-  for _ in 0..<511 {
+  for _ in 0..<999 {
     let old = f
     f = fn() { old() }
   }
@@ -620,8 +633,8 @@ fn closure_capture_depth_matches_the_interpreter_at_construction() {
                 &["run", "capture.shiki", "--target", target, "--format=json"],
             )
         };
-        // JavaScript keeps the value depth limit of 512; the interpreter
-        // allows 100,000 (ADR 0117).
+        // JavaScript limits value depth to 1,000; the interpreter allows
+        // 100,000 (ADR 0117, ADR 0129).
         let interpreter = run("interpreter");
         assert_eq!(interpreter.stdout, b"42\nafter\n", "{expression}");
         let actual = run("js");
@@ -868,7 +881,7 @@ fn lazy_iterators_retain_the_depth_of_their_source() {
   let s: Set[Int] = Set.new()
   let range = 0..<2
   {seed}
-  for _ in 0..<510 {{
+  for _ in 0..<998 {{
     let old = f
     f = fn() {{ old() }}
   }}
@@ -885,8 +898,8 @@ fn lazy_iterators_retain_the_depth_of_their_source() {
                 &["run", "iter.shiki", "--target", target, "--format=json"],
             )
         };
-        // JavaScript keeps the value depth limit of 512; the interpreter
-        // allows 100,000 (ADR 0117).
+        // JavaScript limits value depth to 1,000; the interpreter allows
+        // 100,000 (ADR 0117, ADR 0129).
         let interpreter = run("interpreter");
         assert_eq!(interpreter.stdout, b"before\nafter\n", "{source}");
         let actual = run("js");
@@ -905,8 +918,9 @@ fn lazy_iterators_retain_the_depth_of_their_source() {
 fn depth_checks_follow_evaluation_order_and_report_closure_call_sites() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
-    // `outcome` is JavaScript's trap; the interpreter's depth limits exceed
-    // JavaScript's 512 (ADR 0117), so it may get further (`reached`).
+    // `outcome` is JavaScript's trap; the interpreter's value depth limit
+    // exceeds JavaScript's 1,000 (ADR 0129), so it may get further
+    // (`reached`).
     let compare = |src: &str, outcome: Option<&str>, reached: Option<&str>| {
         fs::write(dir.join("limits.shiki"), src).unwrap();
         let run = |target| {
@@ -938,13 +952,32 @@ fn depth_checks_follow_evaluation_order_and_report_closure_call_sites() {
             }
         }
     };
+    // Recursion 3,000 deep and a 900-element linked list (#221).
+    compare(
+        "enum L { Nil, Cons(Int, L) }\nfn build(n: Int) -> L { if n == 0 { Nil } else { Cons(n, build(n - 1)) } }\nfn len(l: L) -> Int { match l { Nil => 0, Cons(_, t) => 1 + len(t) } }\nfn count(n: Int) -> Int { if n == 0 { 0 } else { 1 + count(n - 1) } }\nfn main() effects { Console } {let l=build(900)\nprintln(len(l)); println(l == build(900)); println(l); println(count(3000))}",
+        None,
+        None,
+    );
+    // 512 nested closure calls now run as in the interpreter. Unbounded
+    // recursion through a closure stops with SHK-R005 on both, at the
+    // limit or where the engine's stack runs out first.
     compare(
         "fn main() {let mut f=fn(){0}\nfor _ in 0..<511 {let old=f; f=fn(){old()}}\nlet v=f()}",
-        Some("SHK-R005"),
+        None,
         None,
     );
     compare(
+        "fn r(f: fn(Int) -> Int, n: Int) -> Int { f(n) + r(f, n + 1) }\nfn main() {let v=r(fn(x: Int) { x }, 0)}",
+        Some("SHK-R005"),
+        Some("SHK-R005"),
+    );
+    compare(
         "fn main(){let mut xs=0..<2\nfor _ in 0..<511 {xs=xs.take(1)}\nlet v=xs.take(-1)}",
+        None,
+        Some("SHK-R007"),
+    );
+    compare(
+        "fn main(){let mut xs=0..<2\nfor _ in 0..<999 {xs=xs.take(1)}\nlet v=xs.take(-1)}",
         Some("SHK-R005"),
         Some("SHK-R007"),
     );
@@ -959,6 +992,59 @@ fn depth_checks_follow_evaluation_order_and_report_closure_call_sites() {
 }"#
         .replace("TERMINAL", terminal);
         compare(&src, None, None);
+    }
+}
+
+// When node's stack runs out inside display or `==` (ADR 0129), SHK-R005
+// names that expression, not a function that already returned. The
+// interpreter runs both programs; JavaScript may finish too, and must then
+// match it.
+#[test]
+#[ignore = "requires Node.js 24"]
+fn exhausted_engine_stack_reports_the_active_expression() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    for (body, site) in [
+        ("println(l); z", "println(l)"),
+        ("let _ = l == m; z", "l == m"),
+    ] {
+        let source = format!(
+            "enum L {{ Nil, Cons(Int, L) }}
+fn noop() -> Int {{ 0 }}
+fn show(n: Int, l: L, m: L) -> Int effects {{ Console }} {{
+  if n == 0 {{ let z = noop(); {body} }} else {{ show(n - 1, l, m) + 0 }}
+}}
+fn main() effects {{ Console }} {{
+  let mut l = L.Nil
+  let mut m = L.Nil
+  let mut i = 0
+  while i < 990 {{ l = L.Cons(i, l); m = L.Cons(i, m); i += 1 }}
+  println(\"start\")
+  println(show(2500, l, m) + 1)
+}}"
+        );
+        fs::write(dir.join("stack.shiki"), &source).unwrap();
+        let run = |target| {
+            cli(
+                dir,
+                &["run", "stack.shiki", "--target", target, "--format=json"],
+            )
+        };
+        let expected = run("interpreter");
+        assert!(expected.status.success(), "{expected:?}");
+        let actual = run("js");
+        if actual.status.success() {
+            assert_eq!(actual.stdout, expected.stdout, "{site}");
+            continue;
+        }
+        assert_eq!(actual.stdout, b"start\n", "{site}");
+        let diagnostic: Value = serde_json::from_slice(&actual.stderr).unwrap();
+        assert_eq!(diagnostic["code"], "SHK-R005", "{site}");
+        assert_eq!(
+            diagnostic["span"]["startByte"],
+            source.find(site).unwrap(),
+            "{site}"
+        );
     }
 }
 

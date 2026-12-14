@@ -48,6 +48,10 @@ enum Op {
     DivI64(usize, usize, usize, Span),
     RemI64(usize, usize, usize, Span),
     AbsI64(usize, usize, Span),
+    RemEuclidI64(usize, usize, usize, Span),
+    DivEuclidI64(usize, usize, usize, Span),
+    MinI64(usize, usize, usize),
+    MaxI64(usize, usize, usize),
     BitAnd(usize, usize, usize),
     BitOr(usize, usize, usize),
     BitXor(usize, usize, usize),
@@ -193,6 +197,25 @@ fn execute_ops(
             AbsI64(d, x, span) => {
                 w[d] = (w[x] as i64).checked_abs().ok_or_else(|| overflow(span))? as u64;
             }
+            // operations::integer_method: a zero divisor traps before overflow.
+            RemEuclidI64(d, x, y, span) => {
+                if w[y] == 0 {
+                    return Err(Diagnostic::new("SHK-R002", span, "division by zero"));
+                }
+                w[d] = (w[x] as i64)
+                    .checked_rem_euclid(w[y] as i64)
+                    .ok_or_else(|| overflow(span))? as u64;
+            }
+            DivEuclidI64(d, x, y, span) => {
+                if w[y] == 0 {
+                    return Err(Diagnostic::new("SHK-R002", span, "division by zero"));
+                }
+                w[d] = (w[x] as i64)
+                    .checked_div_euclid(w[y] as i64)
+                    .ok_or_else(|| overflow(span))? as u64;
+            }
+            MinI64(d, x, y) => w[d] = (w[x] as i64).min(w[y] as i64) as u64,
+            MaxI64(d, x, y) => w[d] = (w[x] as i64).max(w[y] as i64) as u64,
             BitAnd(d, x, y) => w[d] = w[x] & w[y],
             BitOr(d, x, y) => w[d] = w[x] | w[y],
             BitXor(d, x, y) => w[d] = w[x] ^ w[y],
@@ -1317,6 +1340,16 @@ impl<'e> Compiler<'e> {
                     (Scalar(Float), Scalar(Float), "max") => {
                         let d = self.reg(Scalar(Float));
                         self.emit(Op::MaxF64(d.id, x.id, y.id));
+                        Some(d)
+                    }
+                    (Scalar(Int), Scalar(Int), "rem_euclid" | "div_euclid" | "min" | "max") => {
+                        let d = self.reg(Scalar(Int));
+                        self.emit(match n.text.as_str() {
+                            "rem_euclid" => Op::RemEuclidI64(d.id, x.id, y.id, e.span),
+                            "div_euclid" => Op::DivEuclidI64(d.id, x.id, y.id, e.span),
+                            "min" => Op::MinI64(d.id, x.id, y.id),
+                            _ => Op::MaxI64(d.id, x.id, y.id),
+                        });
                         Some(d)
                     }
                     _ => {
