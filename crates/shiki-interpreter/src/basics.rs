@@ -100,6 +100,7 @@ pub(super) fn number(base: &V, x: f64, op: &str, args: &[V], span: Span) -> Fall
         "log10" => x.log10(),
         "hypot" => x.hypot(y()),
         "signum" => x.signum(),
+        "cbrt" => x.cbrt(),
         _ => unreachable!("checked F64 method"),
     })))
 }
@@ -527,4 +528,64 @@ pub(super) fn eq_ignore_case(a: &str, b: &str) -> bool {
     } else {
         a.to_lowercase() == b.to_lowercase()
     }
+}
+
+/// The static builtins of ADR 0115 (`Array.filled`, `Array.from_fn`,
+/// `Int.parse_radix`, `F64.from_bits`) and the diverging `panic`, `todo`
+/// and `unreachable`, shared by every evaluator. `None` for another name.
+pub(crate) fn static_builtin<M: crate::operations::Operations>(
+    vm: &mut M,
+    name: &str,
+    args: &[V],
+    span: Span,
+) -> Option<Result<V, M::Error>> {
+    let length = |n: i64| {
+        usize::try_from(n)
+            .ok()
+            .filter(|&n| n <= LIMIT)
+            .ok_or_else(|| invalid(span, "invalid array length: expected 0..=1048576"))
+    };
+    Some(match name {
+        "Array.filled" => (|| {
+            let n = length(args[0].integer())?;
+            vm.check_comptime_len(n, span)?;
+            Ok(V::array(vec![args[1].clone(); n], span)?)
+        })(),
+        "Array.from_fn" => (|| {
+            let n = length(args[0].integer())?;
+            vm.check_comptime_len(n, span)?;
+            let mut items = Vec::with_capacity(n);
+            for i in 0..n {
+                items.push(vm.apply(&args[1], vec![V::Lit(L::Int(i as i64))], span)?);
+            }
+            Ok(V::array(items, span)?)
+        })(),
+        "Int.parse_radix" => (|| {
+            let V::Lit(L::String(s)) = &args[0] else {
+                unreachable!("checked String argument")
+            };
+            let r = radix(&args[1..], span)?;
+            // Rust's from_str_radix also accepts a leading `+`.
+            let parsed = i64::from_str_radix(s, r).ok().map(|n| V::Lit(L::Int(n)));
+            Ok(optional(parsed, span)?)
+        })(),
+        "F64.from_bits" => {
+            let V::Lit(L::Fixed(bits)) = &args[0] else {
+                unreachable!("checked U64 argument")
+            };
+            let shiki_syntax::Fixed::U64(bits) = **bits else {
+                unreachable!("checked U64 argument")
+            };
+            Ok(V::Lit(L::Float(f64::from_bits(bits))))
+        }
+        "panic" | "todo" | "unreachable" => {
+            let message = match name {
+                "panic" => text_arg(args).to_owned(),
+                "todo" => "not yet implemented".to_owned(),
+                _ => "entered unreachable code".to_owned(),
+            };
+            Err(Diagnostic::new("SHK-R012", span, message).into())
+        }
+        _ => return None,
+    })
 }

@@ -120,9 +120,17 @@ fn main() {
 
 #[test]
 fn invalid_element_key_or_callback_is_rejected_before_running() {
+    // Arrays of ordered keys are ordered keys (ADR 0115).
     for body in [
         "let q: BinaryHeap[Array[Int]] = BinaryHeap.min()",
         "let q = BinaryHeap.max_by_key(fn(i: Int) { [i] })",
+    ] {
+        let src = format!("fn main() effects {{ Console }} {{ {body} }}");
+        assert!(check(&parse(&src).unwrap()).is_ok(), "{body}");
+    }
+    for body in [
+        "let q: BinaryHeap[Array[Map[Int, Int]]] = BinaryHeap.min()",
+        "let q = BinaryHeap.max_by_key(fn(i: Int) { [Some(Set.new().insert(i))] })",
         "let q = BinaryHeap.min_by_key(fn(i: Int) { println(i); i })",
         "let q = BinaryHeap.min().push(3).push(true)",
         "let q = Deque.new().push_front(3).push_back(false)",

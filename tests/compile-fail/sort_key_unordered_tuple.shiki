@@ -1,2 +1,2 @@
 // SHK-T001
-fn bad() -> Array[Int] { [1, 2].sort_by_key(fn(x: Int) { (x, [x]) }) }
+fn bad() -> Array[Int] { [1, 2].sort_by_key(fn(x: Int) { (x, Set.new().insert(x)) }) }

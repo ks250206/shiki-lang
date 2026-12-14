@@ -238,6 +238,9 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-R009" | "SHK-R010" | "SHK-R011" => {
             "Check task cancellation, worker availability and async errors."
         }
+        "SHK-R012" => {
+            "The program called panic, todo or unreachable. Check the message and the code path that reached it."
+        }
         "SHK-B001" => "Check supported features for the selected target.",
         "SHK-B002" => "Check the required compiler, runtime and linker.",
         "SHK-B004" => {

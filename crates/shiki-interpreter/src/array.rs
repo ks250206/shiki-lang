@@ -215,6 +215,65 @@ impl Buffer {
         }
     }
 
+    /// Apply an index rearrangement to the storage, in place when uniquely
+    /// owned (ADR 0105, 0115). `f` sees packed words or values alike.
+    fn rearrange(&mut self, f: impl FnOnce(&mut dyn Rearrange)) {
+        match self {
+            Self::Packed(xs) => {
+                let packed = Arc::make_mut(xs);
+                packed.view.take();
+                f(&mut packed.data);
+            }
+            Self::Values(xs) => {
+                let values: &mut Vec<Value> = Arc::make_mut(xs);
+                f(values);
+            }
+        }
+    }
+
+    /// Swap two in-bounds items.
+    pub fn swap(&mut self, i: usize, j: usize) {
+        self.rearrange(|xs| xs.swap_items(i, j));
+    }
+
+    /// Rotate in place: the item at `k` (left) moves to the front.
+    pub fn rotate(&mut self, k: usize, left: bool) {
+        self.rearrange(|xs| xs.rotate_items(k, left));
+    }
+
+    /// Remove and return the item at an in-bounds `index`.
+    pub fn remove(&mut self, index: usize) -> Value {
+        let item = self.item(index);
+        self.rearrange(|xs| xs.remove_item(index));
+        if self.is_empty() {
+            *self = Self::Values(Arc::new(Vec::new()));
+        }
+        item
+    }
+
+    /// Insert before `index` (at most the length).
+    pub fn insert(&mut self, index: usize, item: Value) {
+        if let Self::Packed(xs) = self
+            && let Some((kind, word)) = Kind::scalar(&item)
+            && kind == xs.kind
+        {
+            let packed = Arc::make_mut(xs);
+            packed.view.take();
+            packed.data.insert(index, word);
+            return;
+        }
+        if self.is_empty() {
+            *self = Self::from(vec![item]);
+            return;
+        }
+        let mut values = match std::mem::replace(self, Self::Values(Arc::new(Vec::new()))) {
+            Self::Values(xs) => Arc::unwrap_or_clone(xs),
+            packed => packed.to_vec(),
+        };
+        values.insert(index, item);
+        *self = Self::Values(Arc::new(values));
+    }
+
     /// Keep the first `len` items, copying only shared storage.
     pub fn truncate(&mut self, len: usize) {
         match self {
@@ -265,6 +324,29 @@ impl Buffer {
             Self::Values(ys) => values.extend(ys.iter().cloned()),
         }
         *self = Self::from(values);
+    }
+}
+
+/// Rearrangements shared by packed words and boxed values.
+trait Rearrange {
+    fn swap_items(&mut self, i: usize, j: usize);
+    fn rotate_items(&mut self, k: usize, left: bool);
+    fn remove_item(&mut self, index: usize);
+}
+
+impl<T> Rearrange for Vec<T> {
+    fn swap_items(&mut self, i: usize, j: usize) {
+        self.swap(i, j);
+    }
+    fn rotate_items(&mut self, k: usize, left: bool) {
+        if left {
+            self.rotate_left(k);
+        } else {
+            self.rotate_right(k);
+        }
+    }
+    fn remove_item(&mut self, index: usize) {
+        self.remove(index);
     }
 }
 

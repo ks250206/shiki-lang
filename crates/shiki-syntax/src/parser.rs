@@ -3696,6 +3696,10 @@ impl<'a> Parser<'a> {
                             | ("EnumSet", "empty" | "all" | "single" | "from_array")
                             | ("EnumMap", "from_fn" | "filled")
                             | ("Char", "from_int")
+                            // Static builtins of ADR 0115.
+                            | ("Array", "filled" | "from_fn")
+                            | ("Int", "parse_radix")
+                            | ("F64", "from_bits")
                             | (
                                 "Soa",
                                 "new" | "with_capacity" | "from_array" | "from_columns"

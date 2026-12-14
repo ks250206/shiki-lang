@@ -112,6 +112,24 @@ fn main() effects { Console } {
 
 `.abs()` は次元を保ち、`.min(other)` と `.max(other)` は同じ次元・種類の量を比較します。`.sqrt()` は次元の指数を半分にするため、すべての指数が偶数のときに使えます。`area.sqrt()` で面積から長さが求まります。`length.powi(2)`、`length.pow(2)`、`length ** 2` は同じ面積になります。指数は符号付き 16 ビットの整数リテラルで指定します。
 
+`<`、`<=`、`>`、`>=` は同じ次元・種類の量どうしを SI に換算した値で比べます。`let mut` の変数には `+=` と `-=` も使えます。次元が異なる量の比較や加算は `SHK-T010` です。
+
+```shiki
+fn main() effects { Console } {
+  let mut walked = Quantity[F64, Kilo[Meter]](1.2)
+  walked += Quantity[F64, Meter](300.0)
+  println(walked)
+  println(walked > Quantity[F64, Meter](1000.0))
+  println(Quantity[F64, Celsius](20.0) < Quantity[F64, Celsius](25.0))
+}
+```
+
+```text title="実行結果"
+1500 Meter
+true
+true
+```
+
 `import std.constants as physics` で次の定数を使えます。上の例では `physics.k_B() * temperature` から熱エネルギーを求めています。
 
 | 関数 | 物理定数 | 単位 |

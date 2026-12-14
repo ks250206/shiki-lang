@@ -1619,6 +1619,11 @@ impl Vm<'_> {
         {
             return Ok(result?);
         }
+        if !self.globals.functions.contains_key(&n.text)
+            && let Some(result) = crate::basics::static_builtin(self, &n.text, &args, span)
+        {
+            return result;
+        }
         Ok(match n.text.as_str() {
             "@static" => crate::hooks::static_call(self, args, span)?,
             "@iterate" => crate::hooks::iterate(args, span)?,
@@ -1765,6 +1770,7 @@ impl Vm<'_> {
                         "F64.E" => Value::Lit(Literal::Float(std::f64::consts::E)),
                         "Int.MIN" | "I64.MIN" => Value::Lit(Literal::Int(i64::MIN)),
                         "Int.MAX" | "I64.MAX" => Value::Lit(Literal::Int(i64::MAX)),
+                        id if let Some(limit) = shiki_syntax::float_limit(id) => Value::Lit(limit),
                         id if let Some(x) = self.globals.fixed_limit(id) => {
                             Value::Lit(Literal::Fixed(Box::new(x)))
                         }

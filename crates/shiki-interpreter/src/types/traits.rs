@@ -396,6 +396,15 @@ impl Globals<'_> {
     /// A Map key or Set element (ADR 0104): a built-in hashable type or a
     /// type that implements `Hash`, which requires a derived `Eq`.
     pub fn check_key(&self, key: &Ty, available: &[(Name, Name)], span: Span) -> Fallible<()> {
+        // A tuple of keys is a key (ADR 0115).
+        if let Ty::Named(n, args) = key
+            && n == TUPLE
+            && !args.is_empty()
+        {
+            return args
+                .iter()
+                .try_for_each(|arg| self.check_key(arg, available, span));
+        }
         let nominal = matches!(key, Ty::Named(n, _) if n != TUPLE);
         if !nominal && !matches!(key, Ty::Param(_)) {
             return key.check_key(span);

@@ -875,6 +875,7 @@ impl Lower<'_> {
                 "F64.E" => lit(&Literal::Float(std::f64::consts::E)),
                 "Int.MIN" | "I64.MIN" => lit(&Literal::Int(i64::MIN)),
                 "Int.MAX" | "I64.MAX" => lit(&Literal::Int(i64::MAX)),
+                id if let Some(limit) = shiki_syntax::float_limit(id) => lit(&limit),
                 id if let Some(x) = self.checked.globals.fixed_limit(id) => {
                     lit(&Literal::Fixed(Box::new(x)))
                 }
@@ -922,6 +923,14 @@ impl Lower<'_> {
                     }
                     "Char.from_int" => {
                         format!("basics::char_from_int(({args})[0].integer(),{s:?})?")
+                    }
+                    "Array.filled" | "Array.from_fn" | "Int.parse_radix" | "F64.from_bits"
+                    | "panic" | "todo" | "unreachable"
+                        if !self.reference(id) =>
+                    {
+                        format!(
+                            "basics::static_builtin(&mut Engine(d),{id:?},&{args},{s:?}).unwrap()?"
+                        )
                     }
                     "Map.new" | "SortedMap.new" => "V::Map(Default::default(),1)".into(),
                     "Set.new" | "SortedSet.new" => "V::Set(Default::default())".into(),

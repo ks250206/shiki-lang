@@ -131,46 +131,60 @@ fn ordered_keys_are_checked_statically() {
     };
     for (body, expected) in [
         (
-            "let _ = [[1]].top_k(1)",
-            "operator 'top_k' is not defined for Array[Int]",
+            "let _ = [[Set.new().insert(1)]].top_k(1)",
+            "operator 'top_k' is not defined for Array[Set[Int]]",
         ),
         (
-            "let _ = [[1]].binary_search([1])",
-            "operator 'binary_search' is not defined for Array[Int]",
+            "let _ = [Set.new().insert(1)].binary_search(Set.new())",
+            "operator 'binary_search' is not defined for Set[Int]",
         ),
         (
-            "let _ = [1].sort_by_key(fn(x: Int) { (x, [x]) })",
-            "operator 'sort_by_key' is not defined for (Int, Array[Int])",
+            "let _ = [1].sort_by_key(fn(x: Int) { (x, [Set.new().insert(x)]) })",
+            "operator 'sort_by_key' is not defined for (Int, Array[Set[Int]])",
         ),
         (
-            "let _ = [1].iter().max_by_key(fn(x: Int) { order.Reverse([x]) })",
+            "let _ = [1].iter().max_by_key(fn(x: Int) { order.Reverse(Some(Set.new().insert(x))) })",
             "operator 'max_by_key' is not defined",
         ),
         (
             "let _ = [1].iter().binary_search(1)",
             "needs random access to a sorted Array; call .collect() first",
         ),
-        // Tuple ordering is for sort keys; `<` stays scalar-only.
-        ("let _ = (1, 2) < (3, 4)", "operator '<' is not defined"),
+        // `<` compares tuples of comparable fields (ADR 0115), never Bool.
+        (
+            "let _ = (1, true) < (1, false)",
+            "operator '<' is not defined",
+        ),
     ] {
         let message = check_error(body);
         assert!(message.contains(expected), "{body}: {message}");
     }
+    // Arrays and options of ordered keys are ordered keys (ADR 0115).
+    assert_eq!(
+        main(
+            "println([[2], [1, 5], [1]].top_k(2))
+            println([[1], [1, 5], [2]].binary_search([1, 5]))
+            println([3, 1].sort_by_key(fn(x: Int) { (Some(x), [x]) }))
+            println((1, 2) < (1, 3))"
+        )
+        .unwrap(),
+        "[[2], [1, 5]]\nOk(1)\n[1, 3]\ntrue\n"
+    );
     // group_by_key compares keys with `==`.
     let e = error("let _ = [1].group_by_key(fn(x: Int) { fn(y: Int) { x + y } })");
     assert!(e.message.contains("equality"), "{}", e.message);
 
     // Deferred ordered-key checks catch unordered elements resolved after the call.
     for deferred in [
-        "let xs = [None, None]\nlet r = xs.top_k(1)\nlet _: Array[Option[Int]] = r",
-        "let xs = [(1, []), (1, [])]\nlet r = xs.binary_search((1, []))\nlet _: Array[(Int, Array[Int])] = xs",
-        "let xs = [None, None]\nlet r = xs.bottom_k(1)\nlet _: Array[Option[Int]] = r",
+        "let xs = [None, None]\nlet r = xs.top_k(1)\nlet _: Array[Option[Set[Int]]] = r",
+        "let xs = [(1, []), (1, [])]\nlet r = xs.binary_search((1, []))\nlet _: Array[(Int, Array[Set[Int]])] = xs",
+        "let xs = [None, None]\nlet r = xs.bottom_k(1)\nlet _: Array[Option[Set[Int]]] = r",
     ] {
         let e = error(deferred);
         assert_eq!(e.code, "SHK-T001", "{deferred}: {}", e.message);
     }
     let bad_empty =
-        shiki_syntax::parse("fn bad() -> Array[Array[Int]] { [].top_k(1) }\nfn main() {}").unwrap();
+        shiki_syntax::parse("fn bad() -> Array[Set[Int]] { [].top_k(1) }\nfn main() {}").unwrap();
     let e = shiki_interpreter::check(&bad_empty).err().unwrap();
     assert_eq!(e.code, "SHK-T001", "{}", e.message);
 

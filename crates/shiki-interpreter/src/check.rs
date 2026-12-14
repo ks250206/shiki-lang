@@ -1401,6 +1401,72 @@ fn invalid(span: Span, op: &str, t: &Ty) -> Diagnostic {
     )
 }
 
+/// Builtin methods that run their callback before returning (ADR 0115).
+/// They are effect-polymorphic: the call requires the callback's effects.
+/// Lazy adapters (`map`, `filter`, `scan`, ...) run callbacks later, when
+/// the iterator is consumed, so their callbacks stay pure.
+fn eager_callbacks(ty: &Ty, method: &str) -> bool {
+    match ty {
+        Ty::Iterator(_) => matches!(
+            method,
+            "all"
+                | "any"
+                | "find"
+                | "position"
+                | "find_map"
+                | "fold"
+                | "try_fold"
+                | "reduce"
+                | "for_each"
+                | "min_by_key"
+                | "max_by_key"
+                | "min_by"
+                | "max_by"
+                | "partition"
+                | "group_by_key"
+                | "top_k_by_key"
+                | "bottom_k_by_key"
+        ),
+        Ty::Array(_) => matches!(
+            method,
+            "sort_by"
+                | "sort_by_key"
+                | "binary_search_by_key"
+                | "partition"
+                | "group_by_key"
+                | "top_k_by_key"
+                | "bottom_k_by_key"
+        ),
+        Ty::Option(_) | Ty::Result(..) => matches!(
+            method,
+            "map" | "and_then" | "filter" | "or_else" | "unwrap_or_else" | "map_err"
+        ),
+        Ty::Map(..) => matches!(method, "update" | "upsert" | "filter" | "map_values"),
+        _ => false,
+    }
+}
+
+/// The signature with one row variable on every callback and on the call,
+/// as `fn(fn(T) -> U effects { | e }) -> V effects { | e }` (ADR 0115).
+fn effect_polymorphic(signature: Ty) -> Ty {
+    let Ty::Function(params, result, mut row) = signature else {
+        return signature;
+    };
+    let tail = Some("e".to_owned());
+    let params = params
+        .into_iter()
+        .map(|param| match param {
+            Ty::Function(inputs, output, mut callback) => {
+                callback.tail.clone_from(&tail);
+                Ty::Function(inputs, output, callback)
+            }
+            other => other,
+        })
+        .collect();
+    row.tail = tail;
+    Ty::Function(params, result, row)
+}
+
 /// An unknown method. Array and Iterator split eager, sized operations from
 /// lazy, single-pass ones; a call on the wrong side names the explicit
 /// conversion (`.iter()` or `.collect()`) or the existing equivalent.
@@ -2202,7 +2268,14 @@ impl Checker<'_> {
                         }
                     } else {
                         let actual = self.expect(value, &ty)?;
-                        if op != "=" && !resolved.numeric() {
+                        // `s += t` appends to a String, and quantities of one
+                        // unit add and subtract in place (ADR 0115).
+                        let compound = match (op.as_str(), &resolved) {
+                            ("+=", Ty::String) => true,
+                            ("+=" | "-=", Ty::Numeric(Numeric::Quantity(_))) => true,
+                            _ => resolved.numeric(),
+                        };
+                        if op != "=" && !compound {
                             match exact_operator(&op[..1], &resolved, name.span) {
                                 Some(result) => _ = result?,
                                 None => return Err(invalid(name.span, op, &ty)),
@@ -3100,6 +3173,12 @@ impl Checker<'_> {
             let sig = Ty::pure_fn(vec![Ty::Int], Box::new(Ty::Option(Box::new(Ty::Char))));
             return self.apply(name, sig, args);
         }
+        // `Array.filled`, `Array.from_fn` and the other static builtins
+        // (ADR 0115). The callback of `from_fn` runs before the call returns.
+        let statics = crate::prelude::statics(|_| self.inf.fresh());
+        if let Some((_, signature)) = statics.into_iter().find(|(n, _)| *n == name.text) {
+            return self.apply_declared(name, effect_polymorphic(signature), args);
+        }
         if name.text.starts_with("Soa.") && !self.globals.declares("Soa") {
             return self.soa_constructor(name, args, hint);
         }
@@ -3270,6 +3349,17 @@ impl Checker<'_> {
                 diverges |= ty == Ty::Never;
             }
             return Ok(if diverges { Ty::Never } else { Ty::String });
+        }
+        // Diverging builtins (ADR 0115) fit any expression position. A
+        // declared function of the same name keeps the name.
+        if sig.is_none() && matches!(name.text.as_str(), "panic" | "todo" | "unreachable") {
+            let params = if name.text == "panic" {
+                vec![Ty::String]
+            } else {
+                vec![]
+            };
+            self.apply(name, Ty::pure_fn(params, Box::new(Ty::Never)), args)?;
+            return Ok(Ty::Never);
         }
         let print = matches!(name.text.as_str(), "print" | "println")
             || (name.text == "eprintln" && sig.is_none());
@@ -3869,7 +3959,13 @@ impl Checker<'_> {
                 .ok_or_else(|| {
                     missing_method(name, &ty).unwrap_or_else(|| self.unknown_method(name, &ty))
                 })?;
-                let result = self.adopted(signature, hint, |c, ty| c.apply(name, ty, args))?;
+                let signature = if eager_callbacks(&ty, &name.text) {
+                    effect_polymorphic(signature)
+                } else {
+                    signature
+                };
+                let result =
+                    self.adopted(signature, hint, |c, ty| c.apply_declared(name, ty, args))?;
                 if let Some(key) = order_key {
                     let key = self.inf.resolve(&key);
                     if !self.globals.ordered(&key, self.bounds) {
@@ -3894,7 +3990,11 @@ impl Checker<'_> {
                     ) => {
                         self.comparisons.push((name.span, *t.clone()));
                     }
-                    (Ty::Map(k, _), "insert" | "get" | "contains_key" | "remove")
+                    (
+                        Ty::Map(k, _),
+                        "insert" | "get" | "contains_key" | "remove" | "get_or" | "update"
+                        | "upsert",
+                    )
                     | (Ty::Set(k), "insert" | "contains" | "remove") => {
                         self.keys.push((name.span, *k.clone(), false));
                     }
@@ -4267,9 +4367,7 @@ impl Checker<'_> {
                 self.comparisons.push((left.span, ty));
                 Ty::Bool
             }
-            "<" | "<=" | ">" | ">=" if ty.numeric() || matches!(ty, Ty::Char | Ty::String) => {
-                Ty::Bool
-            }
+            "<" | "<=" | ">" | ">=" if comparable(&ty) => Ty::Bool,
             "..<" | "..=" if ty == Ty::Int => Ty::Iterator(Box::new(Ty::Int)),
             "&" | "|" | "^" | "<<" | ">>" if matches!(ty, Ty::Int | Ty::Fixed(_)) => ty,
             "**" if matches!(ty, Ty::Int | Ty::F64) => ty,
@@ -4381,6 +4479,7 @@ impl Checker<'_> {
                     Ty::Int
                 }
                 None if matches!(n.text.as_str(), "F64.PI" | "F64.E") => Ty::F64,
+                None if let Some(limit) = shiki_syntax::float_limit(&n.text) => Ty::of(&limit),
                 None if let Some(x) = self.globals.fixed_limit(&n.text) => Ty::Fixed(x.width()),
                 None => {
                     let (owner, fields) = self
@@ -5228,6 +5327,16 @@ fn check_c_import(signature: &Signature<'_>) -> Fallible<()> {
 /// Operators on `std.exact` numbers (ADR 0086): both operands have the same
 /// exact type, arithmetic keeps it and ordering gives Bool. `None` leaves
 /// the operator to the ordinary rules (including structural `==`).
+/// Operands of `<`, `<=`, `>` and `>=`: numbers, Char, String, quantities
+/// of one unit and tuples of these, compared lexicographically (ADR 0115).
+fn comparable(ty: &Ty) -> bool {
+    match ty {
+        Ty::Named(name, args) if name == TUPLE => !args.is_empty() && args.iter().all(comparable),
+        Ty::Numeric(Numeric::Quantity(_)) => true,
+        _ => ty.numeric() || matches!(ty, Ty::Char | Ty::String),
+    }
+}
+
 fn exact_operator(op: &str, ty: &Ty, span: Span) -> Option<Fallible<Ty>> {
     let Ty::Named(name, args) = ty else {
         return None;
