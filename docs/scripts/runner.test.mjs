@@ -66,7 +66,7 @@ test('async waits return control to the event loop and resume without replaying 
   const timer = setInterval(() => ++turns, 1)
   try {
     const result = await execute(module, {[main]:source('portable_async')}, 'run')
-    assert.deepEqual(result, {code:0, stdout:'4\n5\n[16, 25]\nErr(timeout)\n', stderr:''})
+    assert.deepEqual(result, {code:0, stdout:'4\n5\n[16, 25]\nErr("timeout")\n', stderr:''})
     assert.ok(turns > 0, 'the event loop must be free while the guest sleeps')
   } finally {
     clearInterval(timer)
@@ -99,7 +99,7 @@ async fn main() effects { Async, Clock, Console } {
   assert true || (await calc.fact(-1)) == 0
 }`,
   }, 'run')
-  assert.deepEqual(result, {code:0, stdout:'(1, Ok(()))\nclosed\nErr(timeout)\n1\n2\n8\n', stderr:''})
+  assert.deepEqual(result, {code:0, stdout:'(1, Ok(()))\nclosed\nErr("timeout")\n1\n2\n8\n', stderr:''})
 })
 
 test('async main failures and privileged operations retain source locations', async () => {
