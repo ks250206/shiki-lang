@@ -23,9 +23,18 @@ The collector exposes diagnostics only. No failed program yields an executable
 checked value.
 
 CLI JSON uses one schema version 1 diagnostic per stderr line, sorted by
-source ID and byte offset. Success emits no lines. Plain `check` retains
-its single-error behavior. LSP groups errors by document, converts offsets
-to UTF-16 positions and clears previous errors on a successful update.
+source ID and byte offset. Success emits no lines. Plain `check --format
+json` retains its single-error behavior. LSP groups errors by document,
+converts offsets to UTF-16 positions and clears previous errors on a
+successful update.
+
+Amendment (v1.44): the text output of plain `check`, `run`, `test` and
+`build` reports independent type errors too. The first line is unchanged:
+it is the error the strict checker stops at. The other errors of the same
+collector follow in source order, without repeating the first. A program
+with any error still exits with status 1 and never runs. A failure that
+blocks dependent checking (loading, declaration resolution, proofs) still
+yields one error.
 
 ## Affine containers
 
