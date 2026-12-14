@@ -124,10 +124,13 @@ impl Project {
     ) -> Vec<(PathBuf, Option<String>)> {
         let mut files: Vec<(PathBuf, Option<String>)> = sources
             .iter()
-            .filter_map(|(path, text)| {
+            .enumerate()
+            .filter_map(|(i, (path, text))| {
                 let path = PathBuf::from(path);
-                // The generated entry of a directory has no file.
-                if self.source.is_some() && path == self.entry {
+                // A generated entry (a directory's, or the root that runs a
+                // package's tests/) has no file. The package's own entry
+                // file, read as a module under the same path, is watched.
+                if self.source.is_some() && i == 0 {
                     return None;
                 }
                 if self
@@ -1025,7 +1028,12 @@ fn command() -> ExitCode {
                 }
                 Ok(_) => {}
             }
-            project.watched(&sources, !single && project.source.is_none())
+            // A directory without shiki.toml has no manifest to watch;
+            // anything else that open_project resolves is a package.
+            let loose_dir = rest.first().is_some_and(|dir| {
+                Path::new(dir).is_dir() && !Path::new(dir).join("shiki.toml").is_file()
+            });
+            project.watched(&sources, !single && !loose_dir)
         });
     }
     let mut sources = vec![(project.entry.display().to_string(), String::new())];

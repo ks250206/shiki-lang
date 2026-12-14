@@ -453,6 +453,37 @@ fn check_and_run_watch_for_changes() {
 }
 
 #[test]
+fn watch_covers_the_entry_and_manifest_of_a_package_with_integration_tests() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(shiki(root, &["new", "geo", "--lib"]).status.success());
+    let pkg = root.join("geo");
+    fs::write(
+        pkg.join("src/lib.shiki"),
+        "pub fn double(x: Int) -> Int { x * 2 }\n",
+    )
+    .unwrap();
+    fs::create_dir(pkg.join("tests")).unwrap();
+    fs::write(
+        pkg.join("tests/uses.shiki"),
+        "import geo\n\n@test\nfn doubles() { assert geo.double(2) == 4 }\n",
+    )
+    .unwrap();
+    let mut watch = Watch::start(&pkg, &["test", "--watch"]);
+    // The entry, the test file and shiki.toml: the generated root that
+    // runs tests/ is not a file, but the package's own entry is.
+    watch.wait_for("1 test(s) passed");
+    watch.wait_for("watching 3 file(s) for changes");
+    fs::write(
+        pkg.join("src/lib.shiki"),
+        "pub fn double(x: Int) -> Int { x * 3 }\n",
+    )
+    .unwrap();
+    watch.wait_for("changed:");
+    watch.wait_for("0 test(s) passed, 1 failed");
+}
+
+#[test]
 fn watch_recovers_when_missing_source_file_is_created() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("later.shiki");
