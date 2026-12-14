@@ -34,7 +34,7 @@ fn main() effects { Console } {
 [12, 18, 24]
 Some(18)
 Some(54)
-Err(invalid reading: missing)
+Err("invalid reading: missing")
 ```
 
 `skip(1)` が見出しを飛ばし、`take_while` が `END` の手前で読み取りを終えます。その後ろの `99` は入りません。
@@ -65,7 +65,7 @@ fn main() effects { Console } {
 [2, 6, 10]
 Some(8)
 [6, 4, 2]
-[(2, A), (4, B)]
+[(2, "A"), (4, "B")]
 (20, 384, Some(2), Some(8))
 ```
 
@@ -141,9 +141,9 @@ fn main() effects { Console } {
 [3, 8, 10]
 [3, 5, 2, 3, 5, 2, 3]
 [1, 2, 3]
-([1, 2], [a, b])
+([1, 2], ['a', 'b'])
 ok
-Some(abc)
+Some("abc")
 30
 50
 20

@@ -285,26 +285,26 @@ fn main() -> Result[Unit, String] effects { Console } {
   Ok(())
 }
 "#),
-        "(0, 8, 吾輩は猫である。)
-(8, 16, 名前はまだ無い。)
-(17, 34, どこで生れたかとんと見当がつかぬ！)
-(34, 48, 何でも薄暗い所で泣いていた？)
-(48, 61, 「本当に。」と彼は言った。)
-[吾輩は猫である。名前はまだ無い。, どこで生れたかとんと見当がつかぬ！, 何でも薄暗い所で泣いていた？, 「本当に。」と彼は言った。]
-[吾輩は猫である。名前はまだ無い。\nどこで生れたかとんと見当がつかぬ！, どこで生れたかとんと見当がつかぬ！何でも薄暗い所で泣いていた？, 何でも薄暗い所で泣いていた？「本当に。」と彼は言った。]
-[Shiki checks effects., Values cost 3.14 dollars!, Is it fast?, Yes., See example.com today]
-[abcd, defg, ghij]
-[日本語の, 語の文章, 文章を分, を分割]
-[one two  three, three four five, five six seven]
-[a\n\nbb, bb\n\nccc, dddd]
-[一。二, 三三三, 三三三]
-(4, 6, bc)
+        "(0, 8, \"吾輩は猫である。\")
+(8, 16, \"名前はまだ無い。\")
+(17, 34, \"どこで生れたかとんと見当がつかぬ！\")
+(34, 48, \"何でも薄暗い所で泣いていた？\")
+(48, 61, \"「本当に。」と彼は言った。\")
+[\"吾輩は猫である。名前はまだ無い。\", \"どこで生れたかとんと見当がつかぬ！\", \"何でも薄暗い所で泣いていた？\", \"「本当に。」と彼は言った。\"]
+[\"吾輩は猫である。名前はまだ無い。\\nどこで生れたかとんと見当がつかぬ！\", \"どこで生れたかとんと見当がつかぬ！何でも薄暗い所で泣いていた？\", \"何でも薄暗い所で泣いていた？「本当に。」と彼は言った。\"]
+[\"Shiki checks effects.\", \"Values cost 3.14 dollars!\", \"Is it fast?\", \"Yes.\", \"See example.com today\"]
+[\"abcd\", \"defg\", \"ghij\"]
+[\"日本語の\", \"語の文章\", \"文章を分\", \"を分割\"]
+[\"one two  three\", \"three four five\", \"five six seven\"]
+[\"a\\n\\nbb\", \"bb\\n\\nccc\", \"dddd\"]
+[\"一。二\", \"三三三\", \"三三三\"]
+(4, 6, \"bc\")
 0
 0
-Err(overlap must be in 0..size)
-Err(chunk size must be in 1..=65536)
-Err(separator must not be empty)
-Err(text yields more than 65536 chunks)
+Err(\"overlap must be in 0..size\")
+Err(\"chunk size must be in 1..=65536\")
+Err(\"separator must not be empty\")
+Err(\"text yields more than 65536 chunks\")
 "
     );
 }
@@ -371,29 +371,29 @@ fn main() -> Result[Unit, String] effects { Console } {
   Ok(())
 }
 "#),
-        "[東, 東京, 京, 京タ, タ, タワ, ワ, ワー, ー, ーに, に, に行, 行, 行っ, っ, った, た, hello, world, ２０２４, 年]
-[東, 京, タ, ワ, ー, hello]
-[hello, world, test, 東京タワー]
+        "[\"東\", \"東京\", \"京\", \"京タ\", \"タ\", \"タワ\", \"ワ\", \"ワー\", \"ー\", \"ーに\", \"に\", \"に行\", \"行\", \"行っ\", \"っ\", \"った\", \"た\", \"hello\", \"world\", \"２０２４\", \"年\"]
+[\"東\", \"京\", \"タ\", \"ワ\", \"ー\", \"hello\"]
+[\"hello\", \"world\", \"test\", \"東京タワー\"]
 6
-[neko]
-[inu, neko]
-[tenki]
-[fox2, fox1]
-[fox2, fox1]
+[\"neko\"]
+[\"inu\", \"neko\"]
+[\"tenki\"]
+[\"fox2\", \"fox1\"]
+[\"fox2\", \"fox1\"]
 0
 true
-[fox1]
+[\"fox1\"]
 (5, false, true)
 true
 true
 true
-[a, b]
+[\"a\", \"b\"]
 true
 true
-[a, c, b]
+[\"a\", \"c\", \"b\"]
 true
-[c, a]
-[x]
+[\"c\", \"a\"]
+[\"x\"]
 0
 true
 true
@@ -569,8 +569,8 @@ async fn main() effects { Async, LLM, Network, Console } {
 "#;
     assert_eq!(
         run_with(source, &policy).unwrap(),
-        "Ok([犬は散歩が好きだ。, 雨の日は犬も家で眠る。])\n"
+        "Ok([\"犬は散歩が好きだ。\", \"雨の日は犬も家で眠る。\"])\n"
     );
     server.join().unwrap();
-    assert_eq!(run(source), "Err(permission denied: Ai.embed_batch)\n");
+    assert_eq!(run(source), "Err(\"permission denied: Ai.embed_batch\")\n");
 }

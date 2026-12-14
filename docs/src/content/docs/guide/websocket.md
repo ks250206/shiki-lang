@@ -20,13 +20,13 @@ shiki run examples/websocket/client.shiki --policy examples/websocket/client.jso
 ```
 
 ```text title="サーバーの表示"
-Some(Hello)
+Some("Hello")
 Some([0, 255])
 ```
 
 ```text title="クライアントの表示"
-Some(こんにちは)
-Some((binary, [255, 0]))
+Some("こんにちは")
+Some(("binary", [255, 0]))
 None
 ```
 

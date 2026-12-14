@@ -107,16 +107,16 @@ fn main() effects { Console } {
 
 ```text title="実行結果"
 0
-Map{ink: 0, pen: 2}
-Map{cap: 1, ink: 0, pen: 3}
-Map{ink: 5, pen: 3}
-Map{pen: 3}
-Map{ink: 0, pen: 300}
+Map{"ink": 0, "pen": 2}
+Map{"cap": 1, "ink": 0, "pen": 3}
+Map{"ink": 5, "pen": 3}
+Map{"pen": 3}
+Map{"ink": 0, "pen": 300}
 (Set{1, 2, 3, 4}, Set{3})
 (Set{1, 2}, Set{1, 2, 4})
 (false, true, false)
 [1, 2, 3]
-(Set{(0, 0), (0, 1)}, Some(#))
+(Set{(0, 0), (0, 1)}, Some('#'))
 ```
 
 - `get_or(key, default)` はキーがなければ `default` を返します。`update(key, f)` はキーがあるときだけ値を `f(値)` に置き換え、なければ元の辞書をそのまま返します。`upsert(key, default, f)` はキーがなければ `default` を入れ、あれば `f(値)` に置き換えます。
@@ -158,8 +158,8 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-(Li, 1)
-(Na, 3)
+("Li", 1)
+("Na", 3)
 ```
 
 ループ変数は本体の中だけで使えます。すべての要素に一致するパターンが必要です。`Option` の配列から `Some` だけを処理する場合は、ループ内で [match](../../guide/match/) を使います。
@@ -181,9 +181,9 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-[(1, a), (2, b)]
+[(1, "a"), (2, "b")]
 [1, 2, 3]
-Some((1, a))
+Some((1, "a"))
 Some(3)
 ```
 

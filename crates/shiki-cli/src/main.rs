@@ -1135,6 +1135,38 @@ fn report(path: &str, source: &str, mut d: Diagnostic, json: bool) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// Report a failed type check: the first error exactly as before, then, in
+/// text output, the independent errors the recovering checker finds in other
+/// statements and items (the collector of `--all` and the LSP), in source
+/// order. JSON keeps one diagnostic unless `--all` asks for every one
+/// (ADR 0036).
+fn report_check_errors(
+    project: &Project,
+    program: &shiki_syntax::Program,
+    mut first: Diagnostic,
+    sources: &[(String, String)],
+    json: bool,
+) -> ExitCode {
+    let same = |d: &Diagnostic| d.code == first.code && d.span == first.span;
+    let rest: Vec<_> = if json {
+        vec![]
+    } else {
+        shiki_interpreter::diagnostics(program)
+            .into_iter()
+            .filter(|d| !same(d))
+            .collect()
+    };
+    first.message = project.user_names(&first.message);
+    let (path, source) = &sources[first.span.file];
+    let status = report(path, source, first, json);
+    for mut d in rest {
+        d.message = project.user_names(&d.message);
+        let (path, source) = &sources[d.span.file];
+        report(path, source, d, json);
+    }
+    status
+}
+
 /// `shiki build --target native --explain`: say whether the program uses the
 /// direct native path and, if not, the first construct that left it.
 #[cfg(not(target_family = "wasm"))]
@@ -1507,7 +1539,12 @@ fn execute(
     let program = result?;
     #[cfg(not(target_family = "wasm"))]
     let loaded = allocations::Sample::now();
-    let checked = shiki_interpreter::check(&program)?;
+    let checked = match shiki_interpreter::check(&program) {
+        Ok(checked) => checked,
+        Err(first) => {
+            return Ok(report_check_errors(project, &program, first, sources, json));
+        }
+    };
     #[cfg(not(target_family = "wasm"))]
     let checked_at = allocations::Sample::now();
     if cmd == "prove" {

@@ -26,7 +26,7 @@ fn main() effects { Console } {
 ```text title="実行結果"
 true
 false
-Err(address contains a control character (CR, LF or NUL are not allowed))
+Err("address contains a control character (CR, LF or NUL are not allowed)")
 Doe, John / j.doe@example.com
 ```
 
@@ -100,11 +100,11 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-Some(鈴木 <suzuki@example.jp>)
+Some("鈴木 <suzuki@example.jp>")
 2
-Some(会議)
-Some(資料を送ります。)
-(Some(資料.pdf), application/pdf, 5)
+Some("会議")
+Some("資料を送ります。")
+(Some("資料.pdf"), "application/pdf", 5)
 ```
 
 - 文字コードは UTF-8、US-ASCII、ISO-8859-1、Windows-1252、Shift_JIS と ISO-2022-JP に対応します。未対応の文字コードの部分は `text` が `None` になり、`data` に復号前のバイト列が残ります。
@@ -131,7 +131,7 @@ async fn main() effects { Async, Network, Console } {
 ```
 
 ```text title="実行結果"
-Err(permission denied: Smtp.send)
+Err("permission denied: Smtp.send")
 ```
 
 ポリシーで接続先、暗号化の方式と資格情報の環境変数を指定します。プログラムはパスワードを受け取りません。

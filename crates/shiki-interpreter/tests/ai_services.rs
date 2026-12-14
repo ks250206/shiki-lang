@@ -105,7 +105,7 @@ fn new_services_require_independent_loopback_and_network_grants() {
         let policy = serde_json::from_value(settings).unwrap();
         assert_eq!(
             run(all, &policy),
-            "Err(permission denied: Ai.embed)\nErr(permission denied: Ai.embed_batch)\nErr(permission denied: Ai.rerank)\nErr(permission denied: Ai.stream)\nErr(permission denied: Ai.tool)\n"
+            "Err(\"permission denied: Ai.embed\")\nErr(\"permission denied: Ai.embed_batch\")\nErr(\"permission denied: Ai.rerank\")\nErr(\"permission denied: Ai.stream\")\nErr(\"permission denied: Ai.tool\")\n"
         );
     }
     grants["network"] = json!([addr]);
@@ -116,7 +116,7 @@ fn new_services_require_independent_loopback_and_network_grants() {
         println(await Ai.generate_int("test")) }"#,
             &settings
         ),
-        "Err(permission denied: Ai.generate_int)\n"
+        "Err(\"permission denied: Ai.generate_int\")\n"
     );
     socket.set_nonblocking(true).unwrap();
     assert_eq!(
@@ -150,7 +150,7 @@ fn one_finite_embedding_is_required() {
     });
     assert_eq!(run(EMBED, &grant), "Ok([0.125, -1.5, 0])\n");
     for _ in 1..count {
-        assert_eq!(run(EMBED, &grant), "Err(invalid AI embedding)\n");
+        assert_eq!(run(EMBED, &grant), "Err(\"invalid AI embedding\")\n");
     }
     server.join().unwrap();
 }
@@ -191,7 +191,7 @@ fn batch_embeddings_return_one_finite_row_per_input_in_input_order() {
         "Ok([[1, -1], [0.25, 2], [3, 0.5]])\n"
     );
     for _ in 1..count {
-        assert_eq!(run(EMBED_BATCH, &grant), "Err(invalid AI embedding)\n");
+        assert_eq!(run(EMBED_BATCH, &grant), "Err(\"invalid AI embedding\")\n");
     }
     server.join().unwrap();
 }
@@ -234,7 +234,7 @@ fn reranking_must_be_a_sorted_permutation_of_the_inputs() {
     });
     assert_eq!(run(RERANK, &grant), "Ok([(1, 0.9), (0, 0.1)])\n");
     for _ in 1..replies.len() {
-        assert_eq!(run(RERANK, &grant), "Err(invalid AI ranking)\n");
+        assert_eq!(run(RERANK, &grant), "Err(\"invalid AI ranking\")\n");
     }
     server.join().unwrap();
 }
@@ -411,7 +411,7 @@ struct Output {
 impl Write for Output {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.bytes.extend_from_slice(data);
-        if self.bytes == "Ok(Some(式))\n".as_bytes()
+        if self.bytes == "Ok(Some(\"式\"))\n".as_bytes()
             && let Some(tx) = self.first.take()
         {
             tx.send(()).unwrap();
@@ -470,7 +470,7 @@ fn guest_observes_each_token_before_the_server_sends_more() {
     worker.join().unwrap();
     assert_eq!(
         String::from_utf8(output.bytes).unwrap(),
-        "Ok(Some(式))\nOk(Some(です))\nOk(None)\nOk(None)\n"
+        "Ok(Some(\"式\"))\nOk(Some(\"です\"))\nOk(None)\nOk(None)\n"
     );
 }
 
@@ -522,10 +522,10 @@ fn invalid_sse_events_close_the_stream_and_never_echo_private_data() {
     for _ in 0..count {
         let out = run(source, &grant);
         assert!(out.starts_with("Err(") && !out.contains("secret"), "{out}");
-        assert!(out.ends_with("Err(AI stream closed)\n"), "{out}");
+        assert!(out.ends_with("Err(\"AI stream closed\")\n"), "{out}");
     }
     let open = r#"async fn main() effects { Async, LLM, Network, Console } { println(await Ai.stream("question")) }"#;
-    assert_eq!(run(open, &grant), "Err(expected an AI event stream)\n");
+    assert_eq!(run(open, &grant), "Err(\"expected an AI event stream\")\n");
     server.join().unwrap();
 }
 
@@ -562,7 +562,7 @@ fn timeout_explicit_cancel_and_last_reference_release_the_socket() {
         }"#;
     assert_eq!(
         run(source, &grant),
-        "Err(timeout)\nErr(AI stream closed)\nOk(())\nOk(())\nErr(AI stream closed)\n[true, true]\n"
+        "Err(\"timeout\")\nErr(\"AI stream closed\")\nOk(())\nOk(())\nErr(\"AI stream closed\")\n[true, true]\n"
     );
     server.join().unwrap();
 }
@@ -624,7 +624,7 @@ fn stream_slots_are_bounded_and_reusable() {
         }"#;
     assert_eq!(
         run(source, &policy),
-        "Err(AI stream limit exceeded)\ntrue\n"
+        "Err(\"AI stream limit exceeded\")\ntrue\n"
     );
     server.join().unwrap();
 }
@@ -635,7 +635,7 @@ fn example_is_formatted_and_denied_without_policy() {
     assert_eq!(shiki_syntax::format_source(src).unwrap(), src);
     assert_eq!(
         run(src, &Policy::default()),
-        "permission denied: Ai.embed\nErr(permission denied: Ai.rerank)\nErr(permission denied: Ai.stream)\npermission denied: Ai.tool\n"
+        "permission denied: Ai.embed\nErr(\"permission denied: Ai.rerank\")\nErr(\"permission denied: Ai.stream\")\npermission denied: Ai.tool\n"
     );
     let _: Policy =
         serde_json::from_str(include_str!("../../../examples/ai-services-policy.json")).unwrap();

@@ -28,7 +28,7 @@ fn main() effects { Console } {
 
 ```text title="実行結果"
 Ok(750)
-Err(売り切れ tea)
+Err("売り切れ tea")
 ```
 
 `Price.handle(total, menu)` は `total` を一度呼び、計算中の `Price(item)` を `menu(item)` で処理します。引数には関数そのものを渡します。`total()` と書くと、ハンドラーを設定する前に実行されます。
@@ -117,9 +117,9 @@ async fn main() effects { Async, Console } {
 ```
 
 ```text title="実行結果"
-Ok(tea)
-Ok(00000000-0000-4000-8000-000000000001)
-Ok(3)
+Ok("tea")
+Ok("00000000-0000-4000-8000-000000000001")
+Ok("3")
 ```
 
 ホスト用のコールバックは同期の純粋な関数です。引数と戻り値は対応する操作と同じ型です。例えば `Http.get` には `fn(String, String) -> Result[String, String]` を渡します。
@@ -162,6 +162,6 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
 
 ```text title="実行結果"
 404
-[first, second]
+["first", "second"]
 [0, 255]
 ```

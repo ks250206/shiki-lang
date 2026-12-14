@@ -63,7 +63,7 @@ fn short_circuiting_skips_traps_in_later_elements() {
     .unwrap();
     assert_eq!(
         out,
-        "Some(6)\ntrue\nfalse\nSome(6)\nSome(0)\nSome(6)\n[6]\nErr(negative)\nNone\nSome(7)\n2\n"
+        "Some(6)\ntrue\nfalse\nSome(6)\nSome(0)\nSome(\"6\")\n[6]\nErr(\"negative\")\nNone\nSome(7)\n2\n"
     );
     assert_eq!(
         run("println([0].iter().map(reciprocal).skip(1).count())")
@@ -92,7 +92,7 @@ fn empty_input_and_distinct_accumulator_and_error_types() {
     "#).unwrap();
     assert_eq!(
         out,
-        "false\ntrue\nNone\nNone\nNone\nNone\nNone\nOk(7)\n0\nOk(123)\nNone\n"
+        "false\ntrue\nNone\nNone\nNone\nNone\nNone\nOk(7)\n0\nOk(\"123\")\nNone\n"
     );
 }
 
@@ -159,7 +159,10 @@ fn stable_sorts_and_first_extreme_keep_the_original_rows() {
     "#,
     )
     .unwrap();
-    assert_eq!(output, "[B, D, A, C]\n[B, D, A, C]\n[A, B, C, D]\n");
+    assert_eq!(
+        output,
+        "[\"B\", \"D\", \"A\", \"C\"]\n[\"B\", \"D\", \"A\", \"C\"]\n[\"A\", \"B\", \"C\", \"D\"]\n"
+    );
 }
 
 #[test]
@@ -203,7 +206,7 @@ fn typed_numeric_identities_and_checked_reductions() {
     .unwrap();
     assert_eq!(
         out,
-        "(0, 1, None, None, None)\n(15, 120, 2.5)\n(Some(a), Some(true))\n"
+        "(0, 1, None, None, None)\n(15, 120, 2.5)\n(Some(\"a\"), Some(true))\n"
     );
     for body in ["[Int.MAX,1].iter().sum()", "[128u8,2u8].iter().product()"] {
         assert_eq!(
@@ -287,7 +290,7 @@ fn array_operations_are_structural_and_map_entries_follow_keys() {
     .unwrap();
     assert_eq!(
         out,
-        "[[1, 2, 3], [2, 3, 4], [3, 4, 5]]\n[[1, 2], [3, 4], [5]]\n[5, 4, 3, 2, 1, 6, 7]\n(a, 1)\n(b, 2)\n(c, 3)\nabc"
+        "[[1, 2, 3], [2, 3, 4], [3, 4, 5]]\n[[1, 2], [3, 4], [5]]\n[5, 4, 3, 2, 1, 6, 7]\n(\"a\", 1)\n(\"b\", 2)\n(\"c\", 3)\nabc"
     );
 }
 
@@ -397,7 +400,7 @@ fn array_take_and_skip_are_bounded_eager_copies() {
         println(xs)
     "#)
         .unwrap(),
-        "([4, 5], [6], [], [], [4, 5, 6], [])\n([b], [[1]], [0.5])\n([], [])\n[4, 5, 6]\n"
+        "([4, 5], [6], [], [], [4, 5, 6], [])\n([\"b\"], [[1]], [0.5])\n([], [])\n[4, 5, 6]\n"
     );
     // Same fail-closed count rule as Iterator.take/skip, after the receiver.
     for (call, message) in [

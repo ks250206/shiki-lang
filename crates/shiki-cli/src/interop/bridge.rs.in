@@ -9,13 +9,13 @@ macro_rules! scalar {
     ($ty:ty, $tag:ident) => {
         impl Bridge for $ty {
             fn into_value(self) -> V {
-                V::Lit(Literal::$tag(self))
+                V::Lit(Literal::$tag(self.into()))
             }
             fn from_value(value: V) -> Self {
                 let V::Lit(Literal::$tag(x)) = value else {
                     unreachable!()
                 };
-                x
+                x.into()
             }
         }
     };

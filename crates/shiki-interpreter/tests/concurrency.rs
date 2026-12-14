@@ -24,7 +24,7 @@ fn bounded_queue_waits_without_losing_a_wakeup() {
             include_str!("../../../examples/concurrency.shiki"),
             json!({})
         ),
-        "Some(A)\nSome(B)\nNone\n"
+        "Some(\"A\")\nSome(\"B\")\nNone\n"
     );
     let source = r#"
 async fn main() -> Result[Unit,String] effects { Async, Console } {
@@ -45,7 +45,7 @@ async fn main() -> Result[Unit,String] effects { Async, Console } {
 }"#;
     assert_eq!(
         run(source, json!({})),
-        "Err(timeout)\nOk((0, Some(second)))\nOk((0, Some(first)))\nErr(timeout)\nOk((1, None))\nErr(channel closed)\ntrue\ntrue\n"
+        "Err(\"timeout\")\nOk((0, Some(\"second\")))\nOk((0, Some(\"first\")))\nErr(\"timeout\")\nOk((1, None))\nErr(\"channel closed\")\ntrue\ntrue\n"
     );
 }
 
@@ -66,7 +66,7 @@ async fn main() -> Result[Unit,String] effects { Async, Console } {
 }"#;
     assert_eq!(
         run(source, json!({})),
-        "Err(timeout)\n(1, 42)\nOk(Ok(42))\nErr(timeout)\nOk(Ok(42))\n"
+        "Err(\"timeout\")\n(1, 42)\nOk(Ok(42))\nErr(\"timeout\")\nOk(Ok(42))\n"
     );
 }
 
@@ -91,7 +91,7 @@ async fn main() -> Result[Unit,String] effects { Async, Clock, Console } {
 }"#;
     assert_eq!(
         run(source, json!({})),
-        "[Ok(Ok(())), Ok(Ok(())), Ok(Ok(()))]\nOk(3)\nErr(atomic integer overflow)\nOk(1)\nOk(false)\n"
+        "[Ok(Ok(())), Ok(Ok(())), Ok(Ok(()))]\nOk(3)\nErr(\"atomic integer overflow\")\nOk(1)\nOk(false)\n"
     );
 }
 
@@ -127,14 +127,17 @@ fn dns_filters_answers_and_requires_an_exact_grant() {
             source,
             json!({"dns":["localhost"],"network":["127.0.0.1:9210"]})
         ),
-        "Ok([127.0.0.1:9210])\n"
+        "Ok([\"127.0.0.1:9210\"])\n"
     );
     for grant in [
         json!({"network":["127.0.0.1:9210"]}),
         json!({"dns":["localhost"],"network":["127.0.0.1:9211"]}),
         json!({"dns":["localhost"],"network":["192.0.2.10:9210"]}),
     ] {
-        assert_eq!(run(source, grant), "Err(permission denied: Dns.resolve)\n");
+        assert_eq!(
+            run(source, grant),
+            "Err(\"permission denied: Dns.resolve\")\n"
+        );
     }
 }
 
@@ -172,7 +175,7 @@ async fn main() -> Result[Unit,String] effects {{ Async, Network, Console }} {{
     );
     assert_eq!(
         run(&source, json!({"network":[addr]})),
-        "Err(timeout)\ntrue\ntrue\nOk([7])\nOk([8])\nOk([])\ntrue\n"
+        "Err(\"timeout\")\ntrue\ntrue\nOk([7])\nOk([8])\nOk([])\ntrue\n"
     );
     peer.join().unwrap();
 }
@@ -246,16 +249,16 @@ async fn main() effects {{ Network,Async,Console }} {{
         .replace("echo)))", "echo))");
     assert_eq!(
         run(&direct, json!({"network":[addr]})),
-        "Err(permission denied: Http.serve_once)\n"
+        "Err(\"permission denied: Http.serve_once\")\n"
     );
     assert_eq!(
         run(
             &direct.replace(&addr.to_string(), "0.0.0.0:80"),
             json!({"listen":["0.0.0.0:80"]})
         ),
-        "Err(permission denied: Http.serve_once)\n"
+        "Err(\"permission denied: Http.serve_once\")\n"
     );
-    assert_eq!(run(&src, json!({"listen":[addr]})), "Err(timeout)\n");
+    assert_eq!(run(&src, json!({"listen":[addr]})), "Err(\"timeout\")\n");
     let _listener = TcpListener::bind(addr).unwrap();
 }
 
@@ -323,11 +326,11 @@ fn https_verifies_both_trust_chain_and_hostname_before_sending() {
     let grant = |name: &str| json!({"network":[addr],"tls":[{"address":addr,"name":name,"ca_der":cert.der().as_ref()}]});
     assert_eq!(
         get("localhost", json!({"network":[addr]})),
-        "Err(permission denied: Https.get)\n"
+        "Err(\"permission denied: Https.get\")\n"
     );
     assert_eq!(
         get("localhost", grant("wrong.test")),
-        "Err(permission denied: Https.get)\n"
+        "Err(\"permission denied: Https.get\")\n"
     );
     assert!(
         get(
@@ -337,7 +340,7 @@ fn https_verifies_both_trust_chain_and_hostname_before_sending() {
         .starts_with("Err(")
     );
     assert!(get("wrong.test", grant("wrong.test")).starts_with("Err("));
-    assert_eq!(get("localhost", grant("localhost")), "Ok(ok)\n");
+    assert_eq!(get("localhost", grant("localhost")), "Ok(\"ok\")\n");
     worker.join().unwrap();
 }
 
@@ -371,7 +374,10 @@ async fn main() effects {{ Network,Async,Console }} {{
 }}"#
     );
     let peer = client(addr, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    assert_eq!(run(&src, json!({"listen":[addr]})), "Err(timeout)\n42\n");
+    assert_eq!(
+        run(&src, json!({"listen":[addr]})),
+        "Err(\"timeout\")\n42\n"
+    );
     let response = peer.join().unwrap();
     assert!(!response.starts_with("HTTP/1.1 200"));
 }
@@ -422,7 +428,7 @@ fn typed_channels_move_records_and_enums_between_workers_and_select_in_order() {
     "#;
     assert_eq!(
         run(src, json!({})),
-        "Err(timeout)\n1\n19\nOk((0, Some(Finished)))\nOk((0, None))\nErr(expected 1..32 channels)\n17\nOk(Some(legacy))\n"
+        "Err(\"timeout\")\n1\n19\nOk((0, Some(Finished)))\nOk((0, None))\nErr(\"expected 1..32 channels\")\n17\nOk(Some(\"legacy\"))\n"
     );
 }
 
@@ -444,7 +450,7 @@ fn typed_mutex_serializes_updates_and_keeps_the_state_on_timeout() {
     "#;
     assert_eq!(
         run(src, json!({})),
-        "[Ok(()), Ok(()), Ok(())]\nErr(timeout)\nOk(Ok(7))\n"
+        "[Ok(()), Ok(()), Ok(())]\nErr(\"timeout\")\nOk(Ok(7))\n"
     );
 }
 
@@ -498,7 +504,7 @@ fn shared_storage_rejects_recursive_ownership_but_releases_drained_edges() {
     "#;
     assert_eq!(
         run(src, json!({})),
-        "Err(cyclic resource ownership)\nErr(cyclic resource ownership)\nOk(())\nErr(cyclic resource ownership)\nOk(true)\n"
+        "Err(\"cyclic resource ownership\")\nErr(\"cyclic resource ownership\")\nOk(())\nErr(\"cyclic resource ownership\")\nOk(true)\n"
     );
 }
 
@@ -520,7 +526,10 @@ fn channel_ownership_depth_is_bounded_even_when_constructed_iteratively() {
             Ok(())
         }
     "#;
-    assert_eq!(run(src, json!({})), "Err(resource ownership is too deep)\n");
+    assert_eq!(
+        run(src, json!({})),
+        "Err(\"resource ownership is too deep\")\n"
+    );
 }
 
 #[test]
@@ -560,6 +569,6 @@ fn typed_storage_bounds_nested_messages_and_preserves_prior_state_on_error() {
     .replace("PAYLOAD", &"x".repeat(65536));
     assert_eq!(
         run(&src, json!({})),
-        "Err(message exceeds 64 KiB)\nErr(message exceeds 64 KiB)\nOk(prior)\nOk(())\n"
+        "Err(\"message exceeds 64 KiB\")\nErr(\"message exceeds 64 KiB\")\nOk(\"prior\")\nOk(())\n"
     );
 }

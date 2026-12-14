@@ -1,14 +1,14 @@
 (Point { x: 7, y: -1 }, Point { x: 1, y: 2 })
-Body { mass: 3, name: probe, pos: Point { x: 11, y: 9 }, trail: [Point { x: -1, y: 0 }, Point { x: 7, y: 9 }] }
-Body { mass: 1.5, name: probe, pos: Point { x: 7, y: -1 }, trail: [Point { x: 0, y: 0 }] }
+Body { mass: 3, name: "probe", pos: Point { x: 11, y: 9 }, trail: [Point { x: -1, y: 0 }, Point { x: 7, y: 9 }] }
+Body { mass: 1.5, name: "probe", pos: Point { x: 7, y: -1 }, trail: [Point { x: 0, y: 0 }] }
 ([[7], [33, 4]], [[1, 2], [3, 4]])
 [Point { x: -1, y: 18 }, Point { x: 7, y: 9 }]
 index
 value
 Point { x: 99, y: -1 }
-Body { mass: 0.25, name: copy, pos: Point { x: 11, y: 9 }, trail: [Point { x: -1, y: 0 }, Point { x: 7, y: 9 }] }
+Body { mass: 0.25, name: "copy", pos: Point { x: 11, y: 9 }, trail: [Point { x: -1, y: 0 }, Point { x: 7, y: 9 }] }
 true
 field
 base
 Point { x: 7, y: 7 }
-(Pair { left: 1, right: r }, Pair { left: 2, right: s })
+(Pair { left: 1, right: "r" }, Pair { left: 2, right: "s" })

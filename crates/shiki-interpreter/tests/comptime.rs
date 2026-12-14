@@ -298,7 +298,7 @@ fn bounded_strings_arrays_and_loops_fold_into_portable_literals() {
         }"#;
     assert_eq!(
         run(source),
-        "[東京, 東京駅, 東京湾]\n26\ntrue\ntrue\ntrue\ntrue\n[0, 1, 4, 9, 16]\n12\n"
+        "[\"東京\", \"東京駅\", \"東京湾\"]\n26\ntrue\ntrue\ntrue\ntrue\n[0, 1, 4, 9, 16]\n12\n"
     );
     let expr = parse_expression(r#"comptime { ["x", "y" + "z"] }"#).unwrap();
     let ExprKind::Array(items) = expr.kind else {

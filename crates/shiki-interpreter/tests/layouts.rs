@@ -52,7 +52,10 @@ fn bit_orders_place_fields_from_either_end() {
         "println(H.try_from(15, 1).unwrap().to_bits())\nprintln(H.from_bits(61440u16))",
     )
     .unwrap();
-    assert_eq!(at, "3856\nErr(H: unused bits must be zero (mask 0xf00f))\n");
+    assert_eq!(
+        at,
+        "3856\nErr(\"H: unused bits must be zero (mask 0xf00f)\")\n"
+    );
 }
 
 #[test]
@@ -76,9 +79,9 @@ fn reads_are_typed_and_writes_are_range_checked() {
     .unwrap();
     assert_eq!(
         out,
-        "8\n3\nErr(Flags: a field does not fit in its bits (b: 3 bits, c: 2 bits))\n\
-         Err(Flags.b: value does not fit in 3 bits)\nErr(Flags.c: value does not fit in 2 bits)\n\
-         63\nErr(Flags: unused bits must be zero (mask 0xc0))\ntrue\n"
+        "8\n3\nErr(\"Flags: a field does not fit in its bits (b: 3 bits, c: 2 bits)\")\n\
+         Err(\"Flags.b: value does not fit in 3 bits\")\nErr(\"Flags.c: value does not fit in 2 bits\")\n\
+         63\nErr(\"Flags: unused bits must be zero (mask 0xc0)\")\ntrue\n"
     );
     // Record literals, updates and field assignment would skip the checks.
     for body in [
@@ -109,8 +112,8 @@ fn bytes_follow_the_backing_byte_order_and_have_an_exact_length() {
     .unwrap();
     assert_eq!(
         out,
-        "[4, 3, 2, 1]\n[1, 2, 3, 4]\n16909060\nErr(B: expected 4 bytes, got 3)\n\
-         Err(B: expected 4 bytes, got 5)\nErr(B: byte outside 0..255)\n4\n"
+        "[4, 3, 2, 1]\n[1, 2, 3, 4]\n16909060\nErr(\"B: expected 4 bytes, got 3\")\n\
+         Err(\"B: expected 4 bytes, got 5\")\nErr(\"B: byte outside 0..255\")\n4\n"
     );
     // A U16 backing without a byte order has bits but no bytes.
     let error = main(
@@ -161,7 +164,7 @@ struct P {
         out,
         "[69, 1, 2, 2, 1, 255, 255, 255, 254, 254, 255, 255, 255, 255, 255, 255, 255, \
          255, 255, 255, 255, 255, 255, 255, 254, 0, 128, 1, 9, 255]\ntrue\ntrue\n\
-         Err(P.g: expected byte 0 or 1)\nfalse\n"
+         Err(\"P.g: expected byte 0 or 1\")\nfalse\n"
     );
 }
 
@@ -382,7 +385,7 @@ fn main() effects { Console } {
     check(&program).unwrap().run(&mut out).unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
-        "[1, 11, 1, 44]\n300\n4\nErr(Flags: unused bits must be zero (mask 0xf0))\n"
+        "[1, 11, 1, 44]\n300\n4\nErr(\"Flags: unused bits must be zero (mask 0xf0)\")\n"
     );
 }
 
@@ -510,7 +513,7 @@ fn compact_modules_have_more_generated_nodes_than_bytes() {
     check(&program).unwrap().run(&mut out).unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
-        "[1, 2]\n2\ntrue\nErr(A: expected 29 bytes, got 28)\n[13, 2, 1]\ntrue\nErr(B: unused bits must be zero (mask 0xf0))\n"
+        "[1, 2]\n2\ntrue\nErr(\"A: expected 29 bytes, got 28\")\n[13, 2, 1]\ntrue\nErr(\"B: unused bits must be zero (mask 0xf0)\")\n"
     );
 }
 

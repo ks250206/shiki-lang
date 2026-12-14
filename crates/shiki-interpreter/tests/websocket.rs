@@ -64,10 +64,10 @@ fn pair(
 }
 
 fn check_pair_results((server, output): (Result<String, String>, Result<String, String>)) {
-    assert_eq!(server.unwrap(), "Some(Hello)\nSome([0, 255])\n");
+    assert_eq!(server.unwrap(), "Some(\"Hello\")\nSome([0, 255])\n");
     assert_eq!(
         output.unwrap(),
-        "Some(こんにちは)\nSome((binary, [255, 0]))\nNone\n"
+        "Some(\"こんにちは\")\nSome((\"binary\", [255, 0]))\nNone\n"
     );
 }
 
@@ -172,7 +172,7 @@ fn ping_mixed_messages_invalid_payload_and_close_alias() {
     );
     assert_eq!(
         out,
-        "true\ntrue\nOk(Some((text, [195, 169])))\nErr(unexpected WebSocket message type)\nOk(Some([1, 2]))\nErr(WebSocket closed)\n"
+        "true\ntrue\nOk(Some((\"text\", [195, 169])))\nErr(\"unexpected WebSocket message type\")\nOk(Some([1, 2]))\nErr(\"WebSocket closed\")\n"
     );
 }
 
@@ -201,7 +201,7 @@ fn timeout_releases_connection_and_listener() {
             assert!(disconnected(ws.read()));
         },
     );
-    assert_eq!(out, "Err(timeout)\nErr(WebSocket closed)\n");
+    assert_eq!(out, "Err(\"timeout\")\nErr(\"WebSocket closed\")\n");
 
     let addr = free_addr();
     let source = format!(
@@ -211,7 +211,7 @@ fn timeout_releases_connection_and_listener() {
     );
     assert_eq!(
         run(&source, &grant(json!({"listen":[addr]}))).unwrap(),
-        "Err(timeout)\n"
+        "Err(\"timeout\")\n"
     );
     TcpListener::bind(addr).unwrap();
 }
@@ -233,7 +233,7 @@ fn reject_oversize_before_sending_and_on_receiving() {
     });
     assert_eq!(
         out,
-        "Err(WebSocket text exceeds 64 KiB)\ntrue\nErr(WebSocket closed)\n"
+        "Err(\"WebSocket text exceeds 64 KiB\")\ntrue\nErr(\"WebSocket closed\")\n"
     );
 }
 
@@ -261,7 +261,7 @@ fn checks_effects_types_addresses_path_and_grants() {
     }));
     let output = run(source, &policy).unwrap();
     assert_eq!(output.matches("permission denied").count(), 5, "{output}");
-    assert!(output.ends_with("Err(invalid WebSocket path)\n"));
+    assert!(output.ends_with("Err(\"invalid WebSocket path\")\n"));
 }
 
 #[test]
@@ -310,7 +310,7 @@ fn closing_an_alias_interrupts_a_worker() {
             assert!(disconnected(ws.read()));
         },
     );
-    assert_eq!(out, "[Err(WebSocket closed), Ok(())]\n");
+    assert_eq!(out, "[Err(\"WebSocket closed\"), Ok(())]\n");
 }
 
 #[test]
@@ -344,7 +344,7 @@ fn connection_quota_releases_on_close_and_last_drop() {
     let policy = grant(json!({"network":[addr]}));
     assert_eq!(
         run(&code, &policy).unwrap(),
-        "Err(WebSocket connection limit exceeded)\n"
+        "Err(\"WebSocket connection limit exceeded\")\n"
     );
     worker.join().unwrap();
 }
@@ -357,5 +357,5 @@ fn two_receivers_cannot_consume_the_same_message_stream() {
         "println(await Task.select(WebSocket.recv(s), WebSocket.recv(s)))",
         |mut ws| assert!(disconnected(ws.read())),
     );
-    assert!(out.ends_with(", Err(WebSocket busy))\n"), "{out}");
+    assert!(out.ends_with(", Err(\"WebSocket busy\"))\n"), "{out}");
 }

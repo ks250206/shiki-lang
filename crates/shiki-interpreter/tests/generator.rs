@@ -195,7 +195,7 @@ fn explicit_return_and_question_mark_evaluate_before_cleanup() {
         }"#;
     assert_eq!(
         run(source),
-        "inner\nouter\nSome(7)\ninner\nouter\nNone\nresult\nErr(bad)\n"
+        "inner\nouter\nSome(7)\ninner\nouter\nNone\nresult\nErr(\"bad\")\n"
     );
 }
 
@@ -236,7 +236,7 @@ fn timeout_runs_async_cleanup_before_parent_resumes() {
         }"#;
     assert_eq!(
         run(source),
-        "cancelled\nOk(())\nErr(timeout)\nOk(Ok(None))\n"
+        "cancelled\nOk(())\nErr(\"timeout\")\nOk(Ok(None))\n"
     );
 }
 
@@ -352,7 +352,7 @@ fn cancellation_checks_generator_loops_and_allows_in_progress_cleanup() {
             println(await Task.timeout(20, count()))
             println(await Task.timeout(30, finish()))
         }"#;
-    assert_eq!(run(source), "Err(timeout)\nclosed\nErr(timeout)\n");
+    assert_eq!(run(source), "Err(\"timeout\")\nclosed\nErr(\"timeout\")\n");
 }
 
 #[test]
@@ -388,7 +388,10 @@ fn one_cleanup_grace_per_timeout_across_bindings_and_blocks() {
             println(await Task.timeout(30, nested()))
             println(await Task.timeout(30, fresh()))
         }"#;
-    assert_eq!(run(source), "inner\nErr(timeout)\nfresh\nErr(timeout)\n");
+    assert_eq!(
+        run(source),
+        "inner\nErr(\"timeout\")\nfresh\nErr(\"timeout\")\n"
+    );
 }
 
 #[test]
@@ -408,7 +411,7 @@ fn group_stop_is_shared_by_cleanup_and_an_inner_timeout_is_still_enforced() {
             println(await Task.select(losing(q), winning(q)))
             Ok(())
         }"#;
-    assert_eq!(run(source), "Err(timeout)\nfinishing\n(1, ())\n");
+    assert_eq!(run(source), "Err(\"timeout\")\nfinishing\n(1, ())\n");
 }
 
 #[test]

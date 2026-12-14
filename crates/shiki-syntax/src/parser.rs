@@ -866,7 +866,7 @@ fn declarations(
                                 };
                                 p.expect(")")?;
                                 p.nl();
-                                alias = Some(label);
+                                alias = Some(label.into_string());
                             }
                             "arg" | "json" | "csv" | "bits" | "serde" => {
                                 return p.error("duplicate field attribute");
@@ -2175,6 +2175,7 @@ impl<'a> Parser<'a> {
         let Literal::String(name) = lexer::literal(self.bump(), self.source, false)? else {
             unreachable!()
         };
+        let name = name.into_string();
         self.expect(")")?;
         let invalid = |message: String| Err(Diagnostic::new("SHK-P001", self.span(start), message));
         if name.trim().is_empty() || name.contains('/') || name.chars().any(char::is_control) {
@@ -2259,7 +2260,7 @@ impl<'a> Parser<'a> {
         let Literal::String(value) = lexer::literal(self.bump(), self.source, false)? else {
             unreachable!()
         };
-        Ok(value)
+        Ok(value.into_string())
     }
 
     fn serde_type_attrs(&mut self) -> Fallible<SerdeTypeAttrs> {
@@ -2443,7 +2444,7 @@ impl<'a> Parser<'a> {
                 unreachable!()
             };
             return Ok(SerdeDefault::Quoted {
-                raw,
+                raw: raw.into_string(),
                 resolution: SerdeQuotedResolution::Unlinked,
                 span,
             });
@@ -4685,10 +4686,9 @@ fn checked_record(
             values,
         ))],
     ));
-    let message = expr(ExprKind::Lit(Literal::String(format!(
-        "{} invariant failed",
-        record.text
-    ))));
+    let message = expr(ExprKind::Lit(Literal::String(
+        format!("{} invariant failed", record.text).into(),
+    )));
     let err = expr(ExprKind::Call(named("Err").into(), vec![message]));
     let mut name = record.clone();
     name.text.push_str("@try_from");
@@ -4822,10 +4822,9 @@ fn newtype(name: Name, base: Name, predicate: Option<Expr>) -> (Struct, Function
         let ok = expr(ExprKind::Call(named("Ok").into(), vec![wrapped]));
         let err = expr(ExprKind::Call(
             named("Err").into(),
-            vec![expr(ExprKind::Lit(Literal::String(format!(
-                "{} refinement failed",
-                name.text
-            ))))],
+            vec![expr(ExprKind::Lit(Literal::String(
+                format!("{} refinement failed", name.text).into(),
+            )))],
         ));
         make(
             ctor,

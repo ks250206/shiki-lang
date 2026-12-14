@@ -77,7 +77,7 @@ fn every_grant_must_match_before_udp_io() {
     let addr = socket.local_addr().unwrap();
     let source = request(addr);
     let full = policy(addr);
-    let denied = "Err(permission denied: Http3.request)\n";
+    let denied = "Err(\"permission denied: Http3.request\")\n";
     assert_eq!(run(&source, json!({})), denied);
     for key in ["network", "tls", "http3"] {
         let mut grants = full.clone();
@@ -96,7 +96,7 @@ fn every_grant_must_match_before_udp_io() {
     #[cfg(not(feature = "http3"))]
     assert_eq!(
         run(&source, full),
-        "Err(Http3.request requires the http3 build feature)\n"
+        "Err(\"Http3.request requires the http3 build feature\")\n"
     );
     assert_quiet(&socket);
 }
@@ -145,7 +145,7 @@ mod enabled {
         grants["body_limit"] = json!(2);
         assert_eq!(
             run(&request(addr), grants),
-            "Err(HTTP body exceeds 2 bytes)\n"
+            "Err(\"HTTP body exceeds 2 bytes\")\n"
         );
         assert_quiet(&socket);
     }
@@ -161,7 +161,7 @@ mod enabled {
             )
             .replace("255])", "255]))");
         let start = Instant::now();
-        assert_eq!(run(&src, policy(addr)), "Err(timeout)\n");
+        assert_eq!(run(&src, policy(addr)), "Err(\"timeout\")\n");
         assert!(start.elapsed() < Duration::from_secs(3));
         socket
             .set_read_timeout(Some(Duration::from_secs(1)))
@@ -293,7 +293,7 @@ mod enabled {
             .unwrap();
         assert_eq!(
             round_trip(response),
-            "Ok((404, [(x-tag, first), (x-tag, second)], [255, 0]))\n"
+            "Ok((404, [(\"x-tag\", \"first\"), (\"x-tag\", \"second\")], [255, 0]))\n"
         );
     }
 
@@ -326,27 +326,27 @@ async fn main() -> Result[Unit, String] effects { Async, Network, Console } {
         let status = Response::builder().status(600).body(vec![1]).unwrap();
         assert_eq!(
             round_trip(status),
-            "Err(invalid HTTP response status or body)\n"
+            "Err(\"invalid HTTP response status or body\")\n"
         );
         let forbidden = Response::builder().status(204).body(vec![1]).unwrap();
         assert_eq!(
             round_trip(forbidden),
-            "Err(invalid HTTP response status or body)\n"
+            "Err(\"invalid HTTP response status or body\")\n"
         );
         let mut many = Response::new(vec![1]);
         for _ in 0..101 {
             many.headers_mut()
                 .append("x-tag", "sample".parse().unwrap());
         }
-        assert_eq!(round_trip(many), "Err(oversized HTTP headers)\n");
+        assert_eq!(round_trip(many), "Err(\"oversized HTTP headers\")\n");
         let bad = Response::builder()
             .header("content-length", "8")
             .body(vec![1])
             .unwrap();
-        assert_eq!(round_trip(bad), "Err(invalid HTTP/3 content-length)\n");
+        assert_eq!(round_trip(bad), "Err(\"invalid HTTP/3 content-length\")\n");
         assert_eq!(
             round_trip(Response::new(vec![1; 65537])),
-            "Err(HTTP/3 body exceeds 64 KiB)\n"
+            "Err(\"HTTP/3 body exceeds 64 KiB\")\n"
         );
     }
 }

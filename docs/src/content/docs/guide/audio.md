@@ -69,7 +69,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 2 ch、4000 フレーム、0.25 秒
 ch0：ピーク 437.5 Hz、RMS 0.341
 ch1：ピーク 3000 Hz、RMS 0.003
-Err(WAV: missing fmt chunk)
+Err("WAV: missing fmt chunk")
 ```
 
 左の 440 Hz は 1 kHz の低域通過フィルタをほぼそのまま通り、右の 3 kHz は大きく減衰します。Welch 法の区間長 256 では周波数の刻みが 62.5 Hz なので、440 Hz のピークは 437.5 Hz の位置に出ます。

@@ -43,7 +43,7 @@ fn main() effects { Console } {
 
 ```text title="実行結果"
 404
-Ok({"error":"missing"})
+Ok("{\"error\":\"missing\"}")
 ```
 
 `http.json` は JSON 文字列に Content-Type を付けます。値の変換は `std.serde`（`serde.parse_json`・`val.to_json()`）や `Json` で行います。同じ名前のヘッダーは `Array[(String, String)]` に繰り返し追加でき、`reply.header("x-example")` や `reply.header_values("X-Example")` で大文字・小文字を区別せず取得できます。新しいコードでは `req.with_header(...)` や `reply.with_header(...).with_cors_options(http.cors_options("https://example.com"))?` のメソッド形式を推奨します。本文は `Array[Int]` です。画像などのバイナリもそのまま渡せます。
@@ -66,7 +66,7 @@ shiki run examples/web/client.shiki --policy examples/web/client.json
 
 ```text title="クライアントの出力"
 200
-[shiki]
+["shiki"]
 /items?n=2
 404
 {"error":"missing"}

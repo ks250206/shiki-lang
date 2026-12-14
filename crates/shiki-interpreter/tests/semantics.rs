@@ -375,7 +375,7 @@ fn inferred_generic_records_enums_and_tuples() {
     let src = include_str!("../../../examples/readings.shiki");
     assert_eq!(
         run(src).unwrap(),
-        "(0, x, Some(30))\n(2, z, Some(20))\n(10, 30)\n"
+        "(0, \"x\", Some(30))\n(2, \"z\", Some(20))\n(10, 30)\n"
     );
     let code = r#"
 struct Box[T] { value: T }
@@ -420,7 +420,7 @@ fn loop_control_keeps_scopes_and_checks_back_edges() {
     let src = include_str!("../../../tests/conformance/tuples.shiki");
     assert_eq!(
         run(src).unwrap(),
-        "(2, 式)\n(0, 3, p)\n[(0, (3, p)), (1, (1, q))]\n(2, 0)\n(3, 0)\n"
+        "(2, \"式\")\n(0, 3, \"p\")\n[(0, (3, \"p\")), (1, (1, \"q\"))]\n(2, 0)\n(3, 0)\n"
     );
     let bad = "fn main(){ let mut n=0; while n<1 invariant n==0; { n+=1; continue } }";
     assert_eq!(run(bad).unwrap_err().code, "SHK-R004");
@@ -433,7 +433,7 @@ fn branching_conformance_output_and_short_circuit_callbacks() {
     assert_eq!(
         run(src).unwrap(),
         concat!(
-            "9\nNone\n7\n3\n8\n16\nSome(5)\nSome(bad)\n3\n4\n",
+            "9\nNone\n7\n3\n8\n16\nSome(5)\nSome(\"bad\")\n3\n4\n",
             "3\n3\n3\n2\n1\n1\n0\ncleanup\n513\n8\n1\n-9223372036854775808\n-1\n"
         )
     );
@@ -453,7 +453,7 @@ fn branching_conformance_output_and_short_circuit_callbacks() {
         }"#;
     assert_eq!(
         run(src).unwrap(),
-        "None\nNone\n9\nSome(true)\nNone\nNone\n42\nErr(missing)\n"
+        "None\nNone\n9\nSome(true)\nNone\nNone\n42\nErr(\"missing\")\n"
     );
 }
 
@@ -577,8 +577,8 @@ fn field_assignment_copies_on_write_and_updates_in_place() {
     );
     assert_eq!(
         run(&src).unwrap(),
-        "Grid { cells: [Cell { f: 0.5, v: -3 }, Cell { f: 1.5, v: -5 }], name: g, origin: Cell { f: 0, v: 5 }, rows: [[9], [1]] }
-Grid { cells: [Cell { f: 0.5, v: 1 }, Cell { f: 1.5, v: 2 }], name: g, origin: Cell { f: 0, v: 0 }, rows: [[1, 2], [3]] }
+        "Grid { cells: [Cell { f: 0.5, v: -3 }, Cell { f: 1.5, v: -5 }], name: \"g\", origin: Cell { f: 0, v: 5 }, rows: [[9], [1]] }
+Grid { cells: [Cell { f: 0.5, v: 1 }, Cell { f: 1.5, v: 2 }], name: \"g\", origin: Cell { f: 0, v: 0 }, rows: [[1, 2], [3]] }
 [Cell { f: 0, v: 0 }]
 105
 hg
@@ -686,7 +686,7 @@ fn generic_updates_keep_the_type_and_generators_assign_fields() {
         println(q)
         println(counts().map(fn(p: Pair[Int, String]) { p.a }).collect())
     }";
-    assert_eq!(run(src).unwrap(), "Pair { a: 1, b: y }\n[0, 1, 3]\n");
+    assert_eq!(run(src).unwrap(), "Pair { a: 1, b: \"y\" }\n[0, 1, 3]\n");
     let changed = "struct Pair[A, B] { a: A, b: B }
     fn main() { let p = Pair { a: 1, b: \"x\" }; let q = Pair { b: 2, ..p } }";
     assert_eq!(run(changed).unwrap_err().code, "SHK-T001");
@@ -791,7 +791,7 @@ fn constants_are_literals_in_expressions_and_patterns() {
     }";
     assert_eq!(
         run(src).unwrap(),
-        "[limit, edge, edge, other]\n12 shiki 2 15\n1\n"
+        "[\"limit\", \"edge\", \"edge\", \"other\"]\n12 shiki 2 15\n1\n"
     );
 }
 

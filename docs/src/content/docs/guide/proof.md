@@ -396,7 +396,7 @@ fn main() effects { Console } {
 
 ```text title="実行結果"
 42
-Err(Positive refinement failed)
+Err("Positive refinement failed")
 ```
 
 `shiki prove` は `try_from` を「条件が成り立てば `Ok`、成り立たなければ `Err`」として扱います。`unwrap()` と `expect(...)` は `Ok`（`Some`）であることを検証条件 `unwrap` にするので、事前条件が条件を含意すれば証明でき、含意しなければ反例になります。不変条件付きの型の仮引数は、`try_from` でしか作れないので条件を満たすと仮定します。
@@ -432,7 +432,7 @@ fn main() effects { Console } {
 
 ```text title="実行結果"
 true
-Err(Account invariant failed)
+Err("Account invariant failed")
 ```
 
 `open` の `requires amount >= 0` を消すと、`amount` が負の反例で `unwrap` の違反になります。

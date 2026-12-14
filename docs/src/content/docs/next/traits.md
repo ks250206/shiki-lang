@@ -92,7 +92,7 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-(室温, 2)
+("室温", 2)
 ```
 
 `Counted` を実装しない型を渡すと `SHK-T007` になります。制約の重複や、複数の制約が提供する同名のメソッドを呼ぶ場合もエラーです。
@@ -179,7 +179,7 @@ fn main() effects { Console } {
 ```text title="実行結果"
 false
 [Version { major: 1, minor: 2 }, Version { major: 1, minor: 10 }]
-Some(latest)
+Some("latest")
 Version { major: 0, minor: 0 }
 ```
 
@@ -213,7 +213,7 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-Some(Job { cost: 1, name: b })
+Some(Job { cost: 1, name: "b" })
 ```
 
 `a.total_cmp(b)` は `F64`・`F32`・`F16`・`BF16` の値を IEEE 754 の全順序で比べ、負・0・正の `Int` を返します。`-0.0` は `0.0` より前、NaN は符号に応じて両端に並びます。
@@ -327,7 +327,7 @@ fn main() effects { Console } {
 5
 Ok(Rgb { b: 0, g: 128, r: 255 })
 Ok(42)
-Err(300 is out of range for U8)
+Err("300 is out of range for U8")
 321
 [40, 30, 20, 10]
 ```
@@ -512,8 +512,8 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-(円, 3)
-(長方形, 6)
+("円", 3)
+("長方形", 6)
 9
 ```
 
@@ -553,7 +553,7 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-(屋上, [25, 20, 21.5])
+("屋上", [25, 20, 21.5])
 ```
 
 トレイトオブジェクトでできないこと：

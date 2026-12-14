@@ -220,7 +220,7 @@ impl Parser<'_> {
         let mut args = vec![witness, lit(Literal::Float(unit.offset))];
         if name.text == "format_unit" {
             self.expect(",")?;
-            args.push(lit(Literal::String(unit.symbol)));
+            args.push(lit(Literal::String(unit.symbol.into())));
             args.push(self.expr(0, true)?);
         }
         self.eat(",");

@@ -57,7 +57,7 @@ fn main() effects { Console } {
 ([20, 15, 30], [15, 30, 20])
 ([0, 0, 0], false, true)
 [1, 2, 3]
-[-, -, -]
+['-', '-', '-']
 [0, 1, 4, 9]
 ```
 
@@ -325,9 +325,9 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-[bo, di, cy, ana]
+["bo", "di", "cy", "ana"]
 Ok(3)
-[bo, cy]
+["bo", "cy"]
 ([9, 6, 5], [1, 1, 2])
 (Ok(4), Err(3))
 ([4, 2, 6], [5, 1, 1, 5, 9])
@@ -375,10 +375,10 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-Ok([A, B])
-Ok([A, B, C, D])
+Ok(["A", "B"])
+Ok(["A", "B", "C", "D"])
 Ok([])
-Err(graph index out of range)
+Err("graph index out of range")
 ```
 
 [Playground で試す](../../playground/?example=cycles)。同じ要素へ何度到達しても、結果には一度だけ現れます。実行時に一時的なグラフを作り、到達できない循環を回収します。元の値は変わりません。要素と始点はそれぞれ最大 65,536 個、矢印は合計 262,144 本までです。個数の不一致、上限超過、範囲外の添字は `Err` になります。

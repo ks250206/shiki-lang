@@ -66,7 +66,7 @@ Err: invalid CSV delimiter
 [""]
 Err: invalid CSV delimiter or decimal separator
 ["time/s;count;ok;mark;note;level\r\n0,1;1;true;,;\"\";-1e-7\r\n"]
-Err(expected finite number or boolean)
+Err("expected finite number or boolean")
 -- record
 {"name":"x","value":7}
 {"name":"","value":null}
@@ -81,5 +81,5 @@ Err: missing CSV header
 {"name":"x","value":2}
 Err: CSV record: expected 2 columns, found 1
 {"name":"a\r\nb","value":9}
-Err(CSV headers must be nonempty and unique)
-Err(CSV headers must be nonempty and unique)
+Err("CSV headers must be nonempty and unique")
+Err("CSV headers must be nonempty and unique")

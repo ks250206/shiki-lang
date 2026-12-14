@@ -105,7 +105,7 @@ fn example_appends_two_samples_and_returns_the_updated_mean() {
 fn separate_grant_and_exact_name_are_required() {
     let dir = seed();
     let memory = serde_json::from_value(json!({"sqlite": true})).unwrap();
-    let denied = "Err(permission denied: Sql.transaction)\n";
+    let denied = "Err(\"permission denied: Sql.transaction\")\n";
     assert_eq!(call(&Policy::default(), "change", "[[3,1],[1]]"), denied);
     assert_eq!(call(&memory, "change", "[[3,1],[1]]"), denied);
     let grants = policy(dir.path(), json!({"read": [SELECT]}));
@@ -115,7 +115,10 @@ fn separate_grant_and_exact_name_are_required() {
     let src = r#"async fn main() effects { Async, Console, Database } {
         println(await Sql.query_int("SELECT 1", []))
     }"#;
-    assert_eq!(run(src, &grants), "Err(permission denied: Sql.query_int)\n");
+    assert_eq!(
+        run(src, &grants),
+        "Err(\"permission denied: Sql.query_int\")\n"
+    );
     let path = dir.path().join("host.sqlite3");
     let actual = dir.path().join("real.sqlite3");
     fs::rename(&path, &actual).unwrap();
@@ -193,7 +196,7 @@ async fn main() effects { Async, Console, Database } {
   let result: Result[Array[Row], String] = await Sql.transaction("oversized", [[30,1],[]])
   println(result)
 }"#;
-    assert_eq!(run(src, &grants), "Err(SQL result exceeds 64 KiB)\n");
+    assert_eq!(run(src, &grants), "Err(\"SQL result exceeds 64 KiB\")\n");
     assert_eq!(read(dir.path()), 12);
     let tables = (0..24)
         .map(|i| format!("counters AS c{i}"))
@@ -230,7 +233,7 @@ async fn main() effects { Async, Console, Clock, Database } {
   assert result.is_ok()
 }"#;
     let start = Instant::now();
-    assert_eq!(run(src, &grants), "Err(timeout)\n1\n");
+    assert_eq!(run(src, &grants), "Err(\"timeout\")\n1\n");
     assert!(start.elapsed() < Duration::from_secs(4));
     drop(reader);
     assert_eq!(read(dir.path()), 12);
@@ -326,7 +329,7 @@ async fn main() effects { Async, Database, Console } {
 }"#;
     assert_eq!(
         run(src, &Policy::default()),
-        "Err(permission denied: Sql.transaction_params)\n"
+        "Err(\"permission denied: Sql.transaction_params\")\n"
     );
     assert!(run(&src.replace("\"save\"", "\"bad\""), &grants).starts_with("Err("));
     assert_eq!(
@@ -335,7 +338,7 @@ async fn main() effects { Async, Database, Console } {
             .unwrap(),
         0
     );
-    let expected = "Ok([Sample { active: true, memo: None, name: 東'λ, payload: [0, 127, 255], volts: 1.75 }])\n";
+    let expected = "Ok([Sample { active: true, memo: None, name: \"東'λ\", payload: [0, 127, 255], volts: 1.75 }])\n";
     assert_eq!(run(src, &grants), expected);
     assert_eq!(
         run(&src.replace("\"save\",args", "\"read\",3"), &grants),
@@ -363,11 +366,11 @@ async fn main() effects { Async, Database, Console } {
 }"#;
     assert_eq!(
         run(src, &policy),
-        "Ok([Sample { active: true, memo: Some(a'b), payload: Some([0, 255]), volts: 2.5 }])\n"
+        "Ok([Sample { active: true, memo: Some(\"a'b\"), payload: Some([0, 255]), volts: 2.5 }])\n"
     );
     assert_eq!(
         run(src, &Policy::default()),
-        "Err(permission denied: Sql.query_params)\n"
+        "Err(\"permission denied: Sql.query_params\")\n"
     );
     for bad in [
         src.replace("0,255", "0,256"),

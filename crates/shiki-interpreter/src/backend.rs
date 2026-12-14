@@ -1078,6 +1078,25 @@ impl Lower<'_> {
                 self.expr(i),
                 i.span
             ),
+            // A method of a String local reads its text in place rather than
+            // copying it, as the interpreter does, so `s.get(i)` over
+            // `0..<s.len()` stays linear.
+            Method(v, n, a)
+                if let Var(x) = &v.kind
+                    && self.locals.contains(&x.text)
+                    && !self.moved(v)
+                    && !n.text.starts_with('@')
+                    && a.iter().all(crate::eval::cannot_assign)
+                    && matches!(self.checked.type_at(v.span), Some(crate::Ty::String))
+                    && !self.checked.globals.identities.contains_key(&n.span) =>
+            {
+                format!(
+                    "{{let args={};match &{} {{V::Lit(Literal::String(t))=>operations::string_method(t,{:?},&args,{s:?})?,_=>unreachable!()}}}}",
+                    self.args(a),
+                    local(&x.text),
+                    n.text
+                )
+            }
             // A moved variable receiver is read after the arguments, as in
             // the interpreter (ADR 0105).
             Method(v, n, a)

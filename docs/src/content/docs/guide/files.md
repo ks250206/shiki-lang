@@ -30,8 +30,8 @@ fn main() effects { Console } {
 
 ```text title="実行結果"
 Ok(2.25)
-Err(invalid number on line 2)
-Some(1.50)
+Err("invalid number on line 2")
+Some("1.50")
 ```
 
 `String.to_f64()` は有限の十進数と指数表記を受け付けます。`F64.to_fixed(n)` は有限値かつ小数部 0〜18 桁のときだけ `Some` を返します。`Int.to_f64()` は大きな整数で精度を失う場合があります。`+` で文字列を連結するときは数値を `.to_string()` で変換します。
@@ -253,7 +253,7 @@ async fn main() effects { Async, Console } {
 ```
 
 ```text title="実行結果"
-Ok(the longest line)
+Ok("the longest line")
 ```
 
 `longest` 自体は `Async` だけを宣言します。必要な権限は、具体的なハンドルを渡す呼び出し側が宣言します。`longest((await Fs.open_reader("log.txt"))?)` を呼ぶ関数は `FileSystem` を、`longest((await Io.stdin())?)` を呼ぶ関数は `Console` を宣言しないと `SHK-E001` になります。
@@ -297,9 +297,9 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-Ok([src/*.rs, src/*.md, tests/unit/*.rs, tests/unit/*.md])
+Ok(["src/*.rs", "src/*.md", "tests/unit/*.rs", "tests/unit/*.md"])
 Ok(true)
-Err(unbalanced '{' in glob pattern)
+Err("unbalanced '{' in glob pattern")
 ```
 
 ## 従来の設定

@@ -194,7 +194,7 @@ fn effect_polymorphism_preserves_async_host_policy() {
     "#;
     assert_eq!(
         run(src).unwrap(),
-        "read=Err(permission denied: Fs.read_text)\n"
+        "read=Err(\"permission denied: Fs.read_text\")\n"
     );
     reject(
         &src.replace("Async, FileSystem, Console", "Async, Console"),

@@ -195,7 +195,7 @@ shiki build read.shiki --target js -o read.mjs
 node read.mjs --policy host.json
 ```
 
-許可なしでは `Err(permission denied: Fs.read_text)`、許可すると `Ok(hello)` が返ります。`--` の後に渡した引数は `await Cli.args()` で読めます。
+許可なしでは `Err("permission denied: Fs.read_text")`、許可すると `Ok("hello")` が表示されます。`--` の後に渡した引数は `await Cli.args()` で読めます。
 
 | ポリシーのキー | 対象 |
 | --- | --- |

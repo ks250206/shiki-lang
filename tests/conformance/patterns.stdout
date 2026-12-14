@@ -1,10 +1,10 @@
-[origin, y axis, x axis, odd, even]
-[zero, digit, teen, negative digit, other]
-[lower, upper, digit, other]
-[empty, one 4, same ends 3, 1 then 2]
+["origin", "y axis", "x axis", "odd", "even"]
+["zero", "digit", "teen", "negative digit", "other"]
+["lower", "upper", "digit", "other"]
+["empty", "one 4", "same ends 3", "1 then 2"]
 10
-[Some(b), None]
-[small 3, lucky 7, nine, none]
+[Some("b"), None]
+["small 3", "lucky 7", "nine", "none"]
 7
 (11, 6)
 12

@@ -171,7 +171,7 @@ fn standalone_modules_match_without_host_access() {
         );
         assert_eq!(
             result.stdout,
-            "Ok(2026年01月01日 09:00:00+09:00)\n".as_bytes()
+            "Ok(\"2026年01月01日 09:00:00+09:00\")\n".as_bytes()
         );
         assert!(result.stderr.is_empty());
     }
@@ -1342,7 +1342,7 @@ async fn main() effects { Async, Clock, Console } {
   }
 }
 "#,
-            "(1, Ok(()))\ncancelled\nErr(timeout)\nErr(timeout)\n6\n1\n2\n120\n6\n",
+            "(1, Ok(()))\ncancelled\nErr(\"timeout\")\nErr(\"timeout\")\n6\n1\n2\n120\n6\n",
             "",
         ),
         (

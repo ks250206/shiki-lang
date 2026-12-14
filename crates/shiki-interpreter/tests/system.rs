@@ -88,7 +88,7 @@ fn every_host_fact_needs_its_own_grant() {
     let out = run(&src, &policy(dir.path(), all).unwrap());
     let utf8 = |p: std::path::PathBuf| p.into_os_string().into_string().unwrap();
     let home = match std::env::home_dir().filter(|p| !p.as_os_str().is_empty()) {
-        Some(p) => format!("Ok(Some({}))", utf8(p)),
+        Some(p) => format!("Ok(Some(\"{}\"))", utf8(p)),
         None => "Ok(None)".into(),
     };
     let expected = [
@@ -98,9 +98,9 @@ fn every_host_fact_needs_its_own_grant() {
         "true".into(),
         "true".into(),
         format!("Ok({})", std::process::id()),
-        format!("Ok({})", utf8(std::env::current_dir().unwrap())),
+        format!("Ok(\"{}\")", utf8(std::env::current_dir().unwrap())),
         home,
-        format!("Ok({})", utf8(std::env::temp_dir())),
+        format!("Ok(\"{}\")", utf8(std::env::temp_dir())),
         "Ok(true)".into(),
     ];
     assert_eq!(out, expected.join("\n") + "\n");
@@ -195,9 +195,9 @@ println(await Fs.list("scratch/run"))"#,
         [
             "scratch/run/job-1",
             "Ok(())",
-            "Ok(in dir)",
+            "Ok(\"in dir\")",
             "scratch/run/data-2.csv",
-            "Ok()"
+            "Ok(\"\")"
         ]
     );
     // write_text never overwrites; the temporary file already exists.
@@ -206,9 +206,9 @@ println(await Fs.list("scratch/run"))"#,
         lines[6..],
         [
             "Ok(())",
-            "Ok(a,b)",
-            "Ok(scratch/run/3)",
-            "Ok([3, data-2.csv, job-1])"
+            "Ok(\"a,b\")",
+            "Ok(\"scratch/run/3\")",
+            "Ok([\"3\", \"data-2.csv\", \"job-1\"])"
         ]
     );
     // Everything the run created is gone; the area itself stays.
@@ -261,11 +261,11 @@ println(await Task.sleep(400))"#,
     let lines: Vec<_> = out.lines().collect();
     assert_eq!(lines[..2], [".tmp/job-3", ".tmp/job-4"]);
     assert!(
-        lines[2].starts_with("Err(temporary prefix must be"),
+        lines[2].starts_with("Err(\"temporary prefix must be"),
         "{out}"
     );
     assert!(
-        lines[3].starts_with("Err(temporary suffix must be"),
+        lines[3].starts_with("Err(\"temporary suffix must be"),
         "{out}"
     );
     assert_eq!(lines[4..], ["true", "Ok(())", "Ok(())"]);
@@ -282,7 +282,7 @@ println(await Task.sleep(400))"#,
         &main_with("FileSystem", r#"println(await Fs.create_temp_dir(""))"#),
         &policy,
     );
-    assert_eq!(out, "Ok(fresh/nested/1)\n");
+    assert_eq!(out, "Ok(\"fresh/nested/1\")\n");
     let mode = |p: &str| {
         fs::metadata(dir.path().join("work").join(p))
             .unwrap()
@@ -323,7 +323,8 @@ println(await sys.remove_temp(f))"#,
         lines[2].starts_with("Err("),
         "Fs.remove stays non-recursive: {out}"
     );
-    let unregistered = "Err(expected a path returned by Fs.create_temp_dir or Fs.create_temp_file)";
+    let unregistered =
+        "Err(\"expected a path returned by Fs.create_temp_dir or Fs.create_temp_file\")";
     assert_eq!(lines[3..6], [unregistered; 3]);
     assert!(lines[6].contains("relative path"), "{out}");
     assert_eq!(
@@ -404,7 +405,7 @@ async fn main() effects { Async, Console, FileSystem } {
     let (out, result) = execute(src, &policy);
     assert_eq!(
         out,
-        "Ok(true)\nOk(())\nOk(())\nErr(body failed)\nOk([])\n.tmp/left-3\n"
+        "Ok(true)\nOk(())\nOk(())\nErr(\"body failed\")\nOk([])\n.tmp/left-3\n"
     );
     assert!(result.is_err(), "the failed assertion ends main");
     assert!(entries(&area).is_empty(), "{:?}", entries(&area));
@@ -424,9 +425,9 @@ println(await Fs.remove_temp("x1"))"#,
         let out = run(&src, &policy(dir.path(), grant).unwrap());
         assert_eq!(
             out,
-            "Err(permission denied: Fs.create_temp_dir)\n\
-             Err(permission denied: Fs.create_temp_file)\n\
-             Err(permission denied: Fs.remove_temp)\n"
+            "Err(\"permission denied: Fs.create_temp_dir\")\n\
+             Err(\"permission denied: Fs.create_temp_file\")\n\
+             Err(\"permission denied: Fs.remove_temp\")\n"
         );
     };
     denied(json!({"files": {"root": "work", "allow": ["read", "create", "modify"]}}));
@@ -441,7 +442,7 @@ println(await Fs.remove_temp("x1"))"#,
         )
         .unwrap(),
     );
-    assert!(modify_only.starts_with("Err(permission denied: Fs.create_temp_dir)"));
+    assert!(modify_only.starts_with("Err(\"permission denied: Fs.create_temp_dir\")"));
     assert!(!dir.path().join("work/t").exists());
 }
 
@@ -453,8 +454,8 @@ fn signal_operations_are_denied_without_a_grant() {
     );
     assert_eq!(
         run(&src, &Policy::default()),
-        "Err(permission denied: Signal.listen)\nErr(permission denied: Signal.next)\n\
-         Err(permission denied: Signal.next)\n"
+        "Err(\"permission denied: Signal.listen\")\nErr(\"permission denied: Signal.next\")\n\
+         Err(\"permission denied: Signal.next\")\n"
     );
 }
 
@@ -479,7 +480,7 @@ fn signals_fail_closed_where_the_os_has_none() {
     let policy = policy(dir.path(), json!({"signals": ["interrupt"]})).unwrap();
     assert_eq!(
         run(&src, &policy),
-        "Err(signal handling is not supported on this platform)\n"
+        "Err(\"signal handling is not supported on this platform\")\n"
     );
 }
 
@@ -564,7 +565,7 @@ async fn main() -> Result[Unit, String] effects { Async, Network, Clock, Console
     assert!(refused, "the listener is closed after shutdown");
     assert_eq!(
         out,
-        "started\nfinished\n[Err(HTTP server closed), Ok(())]\n"
+        "started\nfinished\n[Err(\"HTTP server closed\"), Ok(())]\n"
     );
 }
 
@@ -617,7 +618,7 @@ fn granted_signals_are_queued_ordered_and_cancellable() {
             "println(await Signal.listen())\nprintln(await Signal.listen())\nprintln(await Task.timeout(30, Signal.next()))",
             &all
         ),
-        "Ok(())\nOk(())\nErr(timeout)\n"
+        "Ok(())\nOk(())\nErr(\"timeout\")\n"
     );
     // Signals that arrive while nobody waits are kept, and several pending
     // kinds come out as terminate, interrupt, hangup.
@@ -629,7 +630,7 @@ fn granted_signals_are_queued_ordered_and_cancellable() {
             "println(await Signal.next())\nprintln(await Signal.next())\nprintln(await sys.next_signal())",
             &all
         ),
-        "Ok(terminate)\nOk(interrupt)\nOk(hangup)\n"
+        "Ok(\"terminate\")\nOk(\"interrupt\")\nOk(\"hangup\")\n"
     );
     // A program only sees the kinds its policy grants.
     send(15);
@@ -638,11 +639,11 @@ fn granted_signals_are_queued_ordered_and_cancellable() {
             "println(await Task.timeout(50, Signal.next()))",
             &only_interrupt
         ),
-        "Err(timeout)\n"
+        "Err(\"timeout\")\n"
     );
     assert_eq!(
         wait("println(await Signal.next())", &all),
-        "Ok(terminate)\n"
+        "Ok(\"terminate\")\n"
     );
     // A waiting task wakes up; wait_for_shutdown skips hangup.
     let sender = thread::spawn(move || {
@@ -653,7 +654,7 @@ fn granted_signals_are_queued_ordered_and_cancellable() {
     });
     assert_eq!(
         wait("println(await sys.wait_for_shutdown())", &all),
-        "Ok(interrupt)\n"
+        "Ok(\"interrupt\")\n"
     );
     sender.join().unwrap();
     // Task.select cancels the wait as soon as the other task finishes.
@@ -669,7 +670,7 @@ async fn main() effects { Async, Console, Clock, Process } {
 }"#,
             &all
         ),
-        "(0, Ok(slept))\n"
+        "(0, Ok(\"slept\"))\n"
     );
     assert!(started.elapsed() < Duration::from_secs(2));
 
@@ -708,7 +709,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network
     let out = run(&src, &server_policy);
     let reply = client.join().unwrap();
     assert!(reply.ends_with("done /late"), "{reply}");
-    assert_eq!(out, "Ok(Some(terminate))\n");
+    assert_eq!(out, "Ok(Some(\"terminate\"))\n");
 }
 
 /// The first request that reaches a fresh server, sent once it accepts.
@@ -746,7 +747,7 @@ fn a_cancelled_signal_wait_leaves_the_signal_queued() {
         thread::sleep(Duration::from_millis(150));
         send(15);
     });
-    assert_eq!(run(timeouts, &all), "terminate\nErr(timeout)\n");
+    assert_eq!(run(timeouts, &all), "terminate\nErr(\"timeout\")\n");
     sender.join().unwrap();
     // The losing branch of Task.select does not take the signal either.
     let selects = r#"async fn nap() -> Result[String, String] effects { Async, Clock } {
@@ -771,7 +772,7 @@ async fn main() effects { Async, Console, Clock, Process } {
         thread::sleep(Duration::from_millis(150));
         send(2);
     });
-    assert_eq!(run(selects, &all), "interrupt\nErr(timeout)\n");
+    assert_eq!(run(selects, &all), "interrupt\nErr(\"timeout\")\n");
     sender.join().unwrap();
 }
 
@@ -823,7 +824,7 @@ fn graceful_stops_keep_handler_failures_and_need_no_grace_when_idle() {
     });
     let out = run(&serve_source(&addr, 5000), &policy);
     assert!(sender.join().unwrap().starts_with("HTTP/1.1 500"));
-    assert_eq!(out, "Err(failed handler)\n");
+    assert_eq!(out, "Err(\"failed handler\")\n");
     for _ in 0..5 {
         let addr = address();
         let policy: Policy = serde_json::from_value(
@@ -840,7 +841,7 @@ fn graceful_stops_keep_handler_failures_and_need_no_grace_when_idle() {
         });
         assert_eq!(
             run(&serve_source(&addr, 0), &policy),
-            "Ok(Some(interrupt))\n"
+            "Ok(Some(\"interrupt\"))\n"
         );
         sender.join().unwrap();
     }
@@ -873,7 +874,7 @@ fn grace_periods_longer_than_ten_seconds_let_long_handlers_finish() {
     let reply = long.join().unwrap();
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     assert!(reply.ends_with("done /long"), "{reply}");
-    assert_eq!(out, "Ok(Some(terminate))\n");
+    assert_eq!(out, "Ok(Some(\"terminate\"))\n");
     assert!(started.elapsed() >= Duration::from_millis(10400));
 }
 
@@ -920,9 +921,9 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network
             .unwrap();
     assert_eq!(
         run(&src.replace("ADDR", &addr), &granted),
-        "Err(grace_ms must be in 0..600000)\nrebound\n\
-         Err(invalid serve options: count must be >= 0 and limit in 1..32)\nrebound\n\
-         Err(timeout)\nrebound\n"
+        "Err(\"grace_ms must be in 0..600000\")\nrebound\n\
+         Err(\"invalid serve options: count must be >= 0 and limit in 1..32\")\nrebound\n\
+         Err(\"timeout\")\nrebound\n"
     );
     let denied = r#"
 import std.http
@@ -943,7 +944,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network
     let listen_only: Policy = serde_json::from_value(json!({"listen": [addr]})).unwrap();
     assert_eq!(
         run(&denied.replace("ADDR", &addr), &listen_only),
-        "Err(permission denied: Signal.listen)\nrebound\n"
+        "Err(\"permission denied: Signal.listen\")\nrebound\n"
     );
 }
 
@@ -1004,8 +1005,8 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console, Network
         let out = run(&src, &policy);
         assert_eq!(
             out,
-            "Ok(())\nErr(HTTP server is still accepting; call Http.shutdown first)\n\
-             Ok(false)\nErr(duration exceeds 10 seconds)\nOk(true)\n"
+            "Ok(())\nErr(\"HTTP server is still accepting; call Http.shutdown first\")\n\
+             Ok(false)\nErr(\"duration exceeds 10 seconds\")\nOk(true)\n"
         );
         request.join().unwrap()
     };
@@ -1051,12 +1052,12 @@ fn concurrent_runs_sharing_a_policy_keep_their_own_temporaries() {
         // Run B cannot remove A's entries, and finishing B leaves them alone.
         assert_eq!(
             run(quick, &policy),
-            "Err(expected a path returned by Fs.create_temp_dir or Fs.create_temp_file)\n"
+            "Err(\"expected a path returned by Fs.create_temp_dir or Fs.create_temp_file\")\n"
         );
         assert!(!tmp.join("b-3").exists());
         assert!(tmp.join("a-1/keep.txt").exists());
         fs::write(dir.path().join("work/b-done"), "").unwrap();
-        assert_eq!(a.join().unwrap(), "Ok(still here)\nOk(true)\nOk(())\n");
+        assert_eq!(a.join().unwrap(), "Ok(\"still here\")\nOk(true)\nOk(())\n");
     });
     assert!(entries(&tmp).is_empty());
 }

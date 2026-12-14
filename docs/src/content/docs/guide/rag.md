@@ -37,9 +37,9 @@ fn main() -> Result[Unit, String] effects { Console } {
 ```
 
 ```text title="実行結果"
-(0, 34, Shiki は効果を型で検査します。ネットワークには許可が必要です。)
-(35, 67, 埋め込みは Ai.embed_batch でまとめて計算します。)
-(67, 91, 検索結果は Ai.rerank で並べ替えます。)
+(0, 34, "Shiki は効果を型で検査します。ネットワークには許可が必要です。")
+(35, 67, "埋め込みは Ai.embed_batch でまとめて計算します。")
+(67, 91, "検索結果は Ai.rerank で並べ替えます。")
 c0 11.448
 c2 0.990, c1 0.551
 c1 0.033, c2 0.016
@@ -83,7 +83,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 red -0.200, orange -0.316
 red -0.200, orange -0.316
 red -0.200, green -1.281
-Err(vector data does not match ids and dimension)
+Err("vector data does not match ids and dimension")
 ```
 
 `hnsw_config(seed)` の既定は `m = 16`、`ef_construction = 64`、`ef_search = 64` です。`search_ef(query, k, ef)` で `ef` を大きくすると、時間をかけて厳密な結果に近づけられます。`remove` したノードは経路として残るため、削除が増えたら `compact()` で作り直してください。
@@ -130,7 +130,7 @@ async fn main() effects { Async, LLM, Network, Console } {
 ```
 
 ```text title="実行結果"
-Err(permission denied: Ai.embed_batch)
+Err("permission denied: Ai.embed_batch")
 ```
 
 権限を設定していないため、最初の外部アクセスで止まります。実行するには [AI サービスのポリシー](../ai-services/) の `ai_embed`、`ai_rerank`、`ai` と `network` を設定してください。`Ai.embed_batch` は要求本文全体を 64 KiB に制限し、応答の件数・`index` の重複・次元の一致を検査します。大量の塊は 256 件以下ずつに分け、応答が大きい場合はポリシーの `receive_limit` を引き上げます。

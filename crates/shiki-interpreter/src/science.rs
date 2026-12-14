@@ -129,7 +129,7 @@ fn float(x: f64) -> V {
     V::Lit(Literal::Float(x))
 }
 fn text(s: String) -> V {
-    V::Lit(Literal::String(s))
+    V::Lit(Literal::String(s.into()))
 }
 fn scalar(x: &V) -> f64 {
     if matches!(x, V::Tracked(..)) {

@@ -46,14 +46,14 @@ fn two_processes_cannot_both_append_at_the_same_version() {
     assert_eq!(
         results,
         [
-            "Err(version conflict: expected 0, found 1)\n",
+            "Err(\"version conflict: expected 0, found 1\")\n",
             "Ok((1, 1))\n"
         ]
     );
     fs::write(root.join("policy.json"), "{}").unwrap();
     assert_eq!(
         output(start(root, "race.shiki").output().unwrap()),
-        "Err(permission denied: EventStore.append)\n"
+        "Err(\"permission denied: EventStore.append\")\n"
     );
 }
 #[test]

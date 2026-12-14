@@ -258,6 +258,8 @@ fn compare_execution_and_trap_spans() {
         "soa-direct",
         "standard-traits",
         "struct-defaults",
+        "nested-display",
+        "string-index",
         "in-place-updates",
         "collection-numeric-additions",
         "patterns",
@@ -368,6 +370,8 @@ fn main() effects { Console } {
         "[1.5, 2.0] != [1.5, 2.0]",
         "\"abc\" < \"abb\"",
         "Some(\"日本\".repeat(50)) == None",
+        "['a', '\\''] == ['a', 'b']",
+        "(\"x\", 'y', [Some('z')]) == (\"x\", 'y', [None])",
     ] {
         fs::write(
             dir.join("assertion.shiki"),
@@ -1129,8 +1133,8 @@ async fn main() effects { Async, FileSystem, Console } {
             .output()
             .unwrap(),
     );
-    assert!(out.contains("Ok(あ)"));
-    assert!(out.contains("Ok([abc])"));
+    assert!(out.contains("Ok(\"あ\")"));
+    assert!(out.contains("Ok([\"abc\"])"));
     node(
         dir,
         r#"
@@ -1205,7 +1209,7 @@ async fn main() effects { Async, FileSystem, Console } {
     };
     let expected = run("interpreter");
     assert!(
-        expected.starts_with("Ok(あ)\nOk(())\nOk(new)\ntrue\nErr("),
+        expected.starts_with("Ok(\"あ\")\nOk(())\nOk(\"new\")\ntrue\nErr("),
         "{expected}"
     );
     fs::remove_file(dir.join("policy/work/b")).unwrap();
@@ -1526,7 +1530,7 @@ fn main() effects { Console } {
         &["run", "dyn_std.shiki", "--target", "interpreter"],
     ));
     let js = success(cli(dir, &["run", "dyn_std.shiki", "--target", "js"]));
-    assert_eq!(interp, "(a, None)\n(b, Some(c))\n");
+    assert_eq!(interp, "(\"a\", None)\n(\"b\", Some(\"c\"))\n");
     assert_eq!(js, interp);
 
     // P1-7: deferred generic static hook rolled back on JS fails cleanly with

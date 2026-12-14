@@ -216,7 +216,7 @@ impl Layout {
                 let len = u32_at(&src[4..]) as usize;
                 spend(remaining, len)?;
                 let text = std::str::from_utf8(guest.read(u32_at(src), len, 1)?)?;
-                Value::Lit(Literal::String(text.to_owned()))
+                Value::Lit(Literal::String(text.to_owned().into()))
             }
             (Kind::List(t), Shape::Array(element)) => {
                 let count = u32_at(&src[4..]) as usize;

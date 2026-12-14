@@ -527,7 +527,7 @@ impl<'a> Globals<'a> {
                 let is_string = matches!(fty, Ty::String)
                     || matches!(fty, Ty::Option(inner) if **inner == Ty::String);
                 let string_lit = || {
-                    let lit = Fallback::Lit(Literal::String(raw.clone()));
+                    let lit = Fallback::Lit(Literal::String(raw.clone().into()));
                     if matches!(fty, Ty::Option(_)) {
                         Fallback::SomeVal(Box::new(lit))
                     } else {

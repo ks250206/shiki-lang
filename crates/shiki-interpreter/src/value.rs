@@ -270,7 +270,7 @@ impl Key {
             Value::Lit(Literal::Fixed(n)) => Self::Fixed(n.clone()),
             Value::Lit(Literal::Bool(b)) => Self::Bool(*b),
             Value::Lit(Literal::Char(c)) => Self::Char(*c),
-            Value::Lit(Literal::String(s)) => Self::String(s.clone()),
+            Value::Lit(Literal::String(s)) => Self::String(String::clone(s)),
             _ => Self::Data(Box::new(crate::hooks::Data(value.clone()))),
         }
     }
@@ -280,7 +280,7 @@ impl Key {
             Value::Lit(Literal::Fixed(n)) => Self::Fixed(n),
             Value::Lit(Literal::Bool(b)) => Self::Bool(b),
             Value::Lit(Literal::Char(c)) => Self::Char(c),
-            Value::Lit(Literal::String(s)) => Self::String(s),
+            Value::Lit(Literal::String(s)) => Self::String(s.into_string()),
             value => Self::Data(Box::new(crate::hooks::Data(value))),
         }
     }
@@ -290,7 +290,7 @@ impl Key {
             Self::Fixed(n) => Literal::Fixed(n.clone()),
             Self::Bool(b) => Literal::Bool(*b),
             Self::Char(c) => Literal::Char(*c),
-            Self::String(s) => Literal::String(s.clone()),
+            Self::String(s) => Literal::String(s.clone().into()),
             Self::Data(d) => return d.0.clone(),
         })
     }
@@ -465,6 +465,45 @@ fn negate_exact(s: &str) -> String {
     if zero { s.to_owned() } else { format!("-{s}") }
 }
 
+/// Write `text` as a Shiki literal between `quote`s (ADR 0121): a backslash,
+/// the quote itself, `\n`, `\r`, `\t`, NUL and the other control
+/// characters (Unicode Cc) are escaped; every other character is kept.
+pub fn write_quoted(f: &mut impl fmt::Write, text: &str, quote: char) -> fmt::Result {
+    f.write_char(quote)?;
+    for c in text.chars() {
+        match c {
+            '\\' => f.write_str("\\\\")?,
+            '\n' => f.write_str("\\n")?,
+            '\r' => f.write_str("\\r")?,
+            '\t' => f.write_str("\\t")?,
+            '\0' => f.write_str("\\0")?,
+            c if c == quote => {
+                f.write_char('\\')?;
+                f.write_char(c)?;
+            }
+            c if c.is_control() => write!(f, "\\u{{{:x}}}", c as u32)?,
+            c => f.write_char(c)?,
+        }
+    }
+    f.write_char(quote)
+}
+
+/// A value inside an array, collection, tuple, struct or enum payload:
+/// strings and chars print as quoted literals, so `["a,b", "c"]` and
+/// `Some("")` stay unambiguous (ADR 0121). Every other value prints as at
+/// the top level.
+pub struct Nested<'a>(pub &'a Value);
+
+impl fmt::Display for Nested<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Value::Lit(Literal::String(s)) => write_quoted(f, s, '"'),
+            Value::Lit(Literal::Char(c)) => write_quoted(f, c.encode_utf8(&mut [0; 4]), '\''),
+            v => v.fmt(f),
+        }
+    }
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use Literal::*;
@@ -539,7 +578,7 @@ impl fmt::Display for Value {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "{}: {v}", k.value())?;
+                    write!(f, "{}: {}", Nested(&k.value()), Nested(v))?;
                 }
                 f.write_str("}")
             }
@@ -549,7 +588,7 @@ impl fmt::Display for Value {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
-                    k.value().fmt(f)?;
+                    Nested(&k.value()).fmt(f)?;
                 }
                 f.write_str("}")
             }
@@ -569,7 +608,7 @@ impl fmt::Display for Value {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "{}: {v}", tag.rsplit("::").next().unwrap())?;
+                    write!(f, "{}: {}", tag.rsplit("::").next().unwrap(), Nested(v))?;
                 }
                 f.write_str("}")
             }
@@ -586,7 +625,8 @@ impl fmt::Display for Value {
                                 crate::array::Kind::Float => f64::from_bits(w).fmt(f)?,
                                 crate::array::Kind::Bool => (w != 0).fmt(f)?,
                                 crate::array::Kind::Char => {
-                                    char::from_u32(w as u32).unwrap().fmt(f)?;
+                                    let c = char::from_u32(w as u32).unwrap();
+                                    Nested(&Self::Lit(Char(c))).fmt(f)?;
                                 }
                             }
                         }
@@ -596,7 +636,7 @@ impl fmt::Display for Value {
                             if i > 0 {
                                 f.write_str(", ")?;
                             }
-                            v.fmt(f)?;
+                            Nested(v).fmt(f)?;
                         }
                     }
                 }
@@ -617,7 +657,7 @@ impl fmt::Display for Value {
                         if i != 0 {
                             f.write_str(", ")?;
                         }
-                        v.fmt(f)?;
+                        Nested(v).fmt(f)?;
                     }
                     f.write_str(")")?;
                 }
@@ -634,7 +674,7 @@ impl fmt::Display for Value {
                     if i != 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "{key}: {value}")?;
+                    write!(f, "{key}: {}", Nested(value))?;
                 }
                 f.write_str(" }")
             }
@@ -1306,7 +1346,7 @@ impl Value {
                         "exact number exceeds 4096 bytes",
                     ));
                 }
-                fields.insert("canonical".into(), Self::Lit(String(text)));
+                fields.insert("canonical".into(), Self::Lit(String(text.into())));
                 return Ok(Self::Record(name, fields.into(), depth));
             }
             ("-", Self::Lit(Float(n))) => Float(-n),
@@ -1516,6 +1556,27 @@ pub fn assertion_failed(op: &str, left: &dyn fmt::Display, right: &dyn fmt::Disp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_string_counts_do_not_grow_values() {
+        // A `Text` adds two words to a `String`, within the largest variant.
+        assert!(std::mem::size_of::<Literal>() <= 40);
+        assert!(std::mem::size_of::<Value>() <= 48);
+    }
+
+    #[test]
+    fn appending_in_place_clears_the_cached_counts() {
+        let mut s = Value::Lit(Literal::String("ab".into()));
+        let Value::Lit(Literal::String(t)) = &s else {
+            unreachable!()
+        };
+        assert_eq!((t.char_len(), t.char_at(1)), (2, Some('b')));
+        s.string_append_in_place(Value::Lit(Literal::String("式".into())));
+        let Value::Lit(Literal::String(t)) = &s else {
+            unreachable!()
+        };
+        assert_eq!((t.char_len(), t.char_at(2)), (3, Some('式')));
+    }
 
     fn int(n: i64) -> Value {
         Value::Lit(Literal::Int(n))

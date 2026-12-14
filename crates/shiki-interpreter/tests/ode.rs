@@ -346,27 +346,27 @@ fn main() effects { Console } {
 "#,
         ),
         "true\n\
-         Err(invalid RK45 input)\n\
-         Err(invalid initial value)\n\
-         Err(derivative dimension mismatch)\n\
-         Err(non-finite derivative)\n\
-         Err(non-finite event value)\n\
-         Err(expected at most 64 event functions)\n\
-         Err(expected 2 to 65536 output times)\n\
-         Err(output times must be strictly monotonic)\n\
-         Err(output times must be strictly monotonic)\n\
-         Err(trajectory exceeds 4194304 stored values)\n\
-         Err(expected positions and velocities of equal length 1 to 65536)\n\
-         Err(expected a finite, non-empty time interval)\n\
-         Err(expected 1 to 16777216 steps and 1 <= every <= steps)\n\
-         Err(expected 1 to 16777216 steps and 1 <= every <= steps)\n\
-         Err(expected 1 to 16777216 steps and 1 <= every <= steps)\n\
-         Err(trajectory exceeds 4194304 stored values)\n\
-         Err(invalid initial value)\n\
-         Err(acceleration dimension mismatch)\n\
-         Err(non-finite acceleration)\n\
-         Err(non-finite value)\n\
-         Err(non-finite value)\n"
+         Err(\"invalid RK45 input\")\n\
+         Err(\"invalid initial value\")\n\
+         Err(\"derivative dimension mismatch\")\n\
+         Err(\"non-finite derivative\")\n\
+         Err(\"non-finite event value\")\n\
+         Err(\"expected at most 64 event functions\")\n\
+         Err(\"expected 2 to 65536 output times\")\n\
+         Err(\"output times must be strictly monotonic\")\n\
+         Err(\"output times must be strictly monotonic\")\n\
+         Err(\"trajectory exceeds 4194304 stored values\")\n\
+         Err(\"expected positions and velocities of equal length 1 to 65536\")\n\
+         Err(\"expected a finite, non-empty time interval\")\n\
+         Err(\"expected 1 to 16777216 steps and 1 <= every <= steps\")\n\
+         Err(\"expected 1 to 16777216 steps and 1 <= every <= steps\")\n\
+         Err(\"expected 1 to 16777216 steps and 1 <= every <= steps\")\n\
+         Err(\"trajectory exceeds 4194304 stored values\")\n\
+         Err(\"invalid initial value\")\n\
+         Err(\"acceleration dimension mismatch\")\n\
+         Err(\"non-finite acceleration\")\n\
+         Err(\"non-finite value\")\n\
+         Err(\"non-finite value\")\n"
     );
 }
 

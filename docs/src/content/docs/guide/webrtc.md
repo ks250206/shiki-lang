@@ -19,8 +19,8 @@ async fn main() effects { Async, Network, Console } {
 ```
 
 ```text title="実行結果"
-Err(permission denied: WebRtc.loopback)
-Err(permission denied: WebRtc.loopback_bytes)
+Err("permission denied: WebRtc.loopback")
+Err("permission denied: WebRtc.loopback_bytes")
 ```
 
 この結果は権限を渡さずに実行した場合です。`Async` と `Network` は関数に必要な効果を表します。通信を許可するには、実行者が UDP ポートの組を指定します。
@@ -42,7 +42,7 @@ cargo run --locked -p shiki-cli --features webrtc -- run examples/webrtc.shiki -
 ```
 
 ```text title="許可した場合の出力"
-Ok([温度 23.5, 測定終了])
+Ok(["温度 23.5", "測定終了"])
 Ok([[0, 128, 255], [42]])
 ```
 

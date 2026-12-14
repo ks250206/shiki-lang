@@ -179,7 +179,7 @@ fn compact_modules_run_in_the_interpreter() {
     assert!(ok, "{err}");
     assert_eq!(
         out,
-        "[1, 2]\n2\ntrue\nErr(A: expected 29 bytes, got 28)\n[13, 2, 1]\ntrue\nErr(B: unused bits must be zero (mask 0xf0))\n[11, 1, 44]\ntrue\n"
+        "[1, 2]\n2\ntrue\nErr(\"A: expected 29 bytes, got 28\")\n[13, 2, 1]\ntrue\nErr(\"B: unused bits must be zero (mask 0xf0)\")\n[11, 1, 44]\ntrue\n"
     );
 }
 

@@ -237,7 +237,7 @@ fn tcp_stream_io(name: &str, args: &[Value]) -> bool {
     name.starts_with("Io.") && matches!(args.first(), Some(Value::Handle("TcpStream", _)))
 }
 fn string(s: String) -> Value {
-    Value::Lit(Literal::String(s))
+    Value::Lit(Literal::String(s.into()))
 }
 fn int(n: i64) -> Value {
     Value::Lit(Literal::Int(n))

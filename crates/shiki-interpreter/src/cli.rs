@@ -70,7 +70,7 @@ fn safe(name: &str) -> bool {
 impl Scalar {
     pub fn convert(&self, s: &str, span: Span) -> Result<Value, String> {
         Ok(Value::Lit(match self {
-            Self::Text => Literal::String(s.to_owned()),
+            Self::Text => Literal::String(s.to_owned().into()),
             Self::Int => Literal::Int(s.parse().map_err(|_| "expected Int")?),
             Self::Float => Literal::Float(
                 s.parse::<f64>()

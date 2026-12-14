@@ -186,7 +186,7 @@ fn main() effects { Console } {
         r###"([1], ([1], 0), [1], [[1], [1]], [1, 2])
 ([5], [5, 9])
 [1, 2, 3]
-(defer sees, [4])
+("defer sees", [4])
 [4, 1]
 ([1], [1, 2, 3])
 [7, 8]
@@ -195,9 +195,9 @@ fn main() effects { Console } {
 ([1], [1, 0, 1, 2])
 (1, [1, 2, 9], [1, 2, 8], [1, 2, 3], [1], [1, 2])
 (Some([1, 2]), [1, 2, 3])
-(Box { items: [1], meta: Map{} }, Box { items: [1, 2], meta: Map{k: 1} }, Box { items: [100, 2, 3], meta: Map{k: 1} })
-(a, aa!)
-(Map{x: 1}, Map{x: 1, y: 2}, Map{})
+(Box { items: [1], meta: Map{} }, Box { items: [1, 2], meta: Map{"k": 1} }, Box { items: [100, 2, 3], meta: Map{"k": 1} })
+("a", "aa!")
+(Map{"x": 1}, Map{"x": 1, "y": 2}, Map{})
 (Set{1}, Set{1, 2})
 (Deque[], Deque[1], Deque[0, 1])
 ([2, 4, 6], [1, 2, 3, 4])
@@ -282,6 +282,35 @@ fn main() effects { Console } {
 "#);
     assert_eq!(out, "(100000, 100000, 100000, 100000, 100001, 100000)\n");
     assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+#[test]
+fn string_scans_with_len_and_get_are_linear() {
+    // `len()` counted and `get(i)` walked the text on every call, so this
+    // scan was quadratic: about 20 s for 160k chars unoptimized. Both now
+    // use the counts cached in the string, which appends in place clear.
+    let start = Instant::now();
+    let out = run(r#"
+fn main() effects { Console } {
+  let mut s = ""
+  for i in 0..<400000 {
+    s = s + (if i % 1000 == 7 { "式" } else { "a" })
+  }
+  let mut wide = 0
+  for i in 0..<s.len() {
+    if s.get(i) == Some('式') { wide = wide + 1 }
+  }
+  let mut back = 0
+  let mut i = s.len() - 1
+  while i >= 0 {
+    if s.get(i) == Some('a') { back = back + 1 }
+    i = i - 1
+  }
+  println((s.len(), wide, back, s.get(400000)))
+}
+"#);
+    assert_eq!(out, "(400000, 400, 399600, None)\n");
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
 
 #[test]
@@ -434,7 +463,7 @@ fn main() effects { Console } {
     assert_eq!(copies(src), []);
     assert_eq!(
         run(src),
-        "Bag { index: Map{a: 4, b: 5}, items: [0, 1, 2, 3, 4] }\n"
+        "Bag { index: Map{\"a\": 4, \"b\": 5}, items: [0, 1, 2, 3, 4] }\n"
     );
 }
 
@@ -522,7 +551,7 @@ fn main() effects { Console } {
 "#;
     assert_eq!(
         run(src),
-        "(true, -1, true, K { a: s, b: p }, K { a: , b: z }, [1, 2, 3])\n"
+        "(true, -1, true, K { a: \"s\", b: \"p\" }, K { a: \"\", b: \"z\" }, [1, 2, 3])\n"
     );
     assert!(
         copies(src).iter().all(|(line, ..)| *line > 3),

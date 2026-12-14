@@ -1,8 +1,8 @@
 4 12 15 hello, shiki 0.5 true *
 [1, 2, 3, 0]
-[tiny, small, small, limit, large]
+["tiny", "small", "small", "limit", "large"]
 [Some(0), Some(1), None]
-[one or two, other, none]
+["one or two", "other", "none"]
 [42, -1, -2, -3]
 6
 (4, 3)

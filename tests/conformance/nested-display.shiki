@@ -1,0 +1,61 @@
+// Strings and chars inside a structure print as quoted literals (ADR 0121).
+// A string or char at the top level prints as is.
+struct Person { name: String, initial: Char, tags: Array[String] }
+enum Token { Word(String), Sym(Char), Pair(Char, String), End }
+enum Chain { Link(Char, Chain), Stop }
+struct Boxed[T] { value: T }
+@derive(Display)
+struct Label { text: String, mark: Char }
+
+fn wrap[T](x: T) -> Array[T] {
+  [x]
+}
+
+fn main() effects { Console } {
+  println("plain, \"raw\" string")
+  println('c')
+  println(["a,b", "c"])
+  println(["", " "])
+  println(Some("x"))
+  println(Some('x'))
+  let none: Option[String] = None
+  println(none)
+  let ok: Result[Char, String] = Ok('y')
+  let err: Result[Char, String] = Err("bad input")
+  println([ok, err])
+  println(['a', '\'', '"', '\\'])
+  println(["quote \" and 'single'", "tab\tnew\nline", "nul\0bell\u{7}", "\u{9f}del\u{7f}"])
+  println(["日本語", "émoji 🎉"])
+  println(('q', "q", 1, 2.5, true))
+  let p = Person { name: "Ada", initial: 'A', tags: ["x", "y"] }
+  println(p)
+  println([Token.Word("w"), Token.Sym(';'), Token.Pair('k', "v"), Token.End])
+  println(Chain.Link('a', Chain.Link('b', Chain.Stop)))
+  println(Boxed { value: 'z' })
+  println(Boxed { value: "z" })
+  println(Boxed { value: Some(('1', "1")) })
+  let m: Map[String, Char] = Map.new()
+  println(m.insert("k", 'v').insert("a\"b", '\n'))
+  let chars: Map[Char, Array[String]] = Map.new()
+  println(chars.insert('x', ["1", "2"]))
+  let s: Set[String] = Set.new()
+  println(s.insert("b").insert("a"))
+  let cs: Set[Char] = Set.new()
+  println(cs.insert('b').insert('a'))
+  let mut q: Deque[Char] = Deque.new()
+  q = q.push_back('d').push_front('c')
+  println(q)
+  println([["nested", "twice"], []])
+  println(wrap("generic"))
+  println(wrap('g'))
+  println(Label { text: "t", mark: 'm' })
+  println(Label { text: "t", mark: 'm' }.to_string())
+  println(["a"].to_string())
+  println(['a'].to_string())
+  println(Some('s').to_string())
+  println("x".to_string())
+  println('x'.to_string())
+  let words = "split, me".split(", ")
+  println(words)
+  println("abc".chars().collect())
+}

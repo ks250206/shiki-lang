@@ -80,7 +80,7 @@ fn main() effects { Console } {
 ```
 ```text title="実行結果"
 Ok(70)
-Err(invalid device id)
+Err("invalid device id")
 ```
 
 [配布 ZIP](../rc/) のルートで `./shiki run examples/typestate/main.shiki` を実行しても同じ結果を確認できます。

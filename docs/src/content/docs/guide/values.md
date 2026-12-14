@@ -121,9 +121,9 @@ fn main() effects { Console } {
 (None, 3, 81)
 (Some(4611686018427387904), None)
 (None, -1)
-(ff, -101)
+("ff", "-101")
 (Some(255), None)
-(Some(A), None)
+(Some('A'), None)
 ```
 
 - `wrapping_add`・`wrapping_sub`・`wrapping_mul`・`wrapping_neg` は桁あふれを型の幅で折り返し、`saturating_add`・`saturating_sub`・`saturating_mul` は上下限で止めます。

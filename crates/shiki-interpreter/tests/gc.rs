@@ -19,7 +19,10 @@ fn example_keeps_a_cycle_alive_until_detached() {
     let src = include_str!("../../../examples/gc.shiki");
     let formatted = format_source(src).unwrap();
     assert_eq!(formatted, format_source(&formatted).unwrap());
-    assert_eq!(run(&formatted).unwrap(), "(batch, 42)\n2\n(1, 0, 4, 2)\n");
+    assert_eq!(
+        run(&formatted).unwrap(),
+        "(\"batch\", 42)\n2\n(1, 0, 4, 2)\n"
+    );
 }
 
 #[test]

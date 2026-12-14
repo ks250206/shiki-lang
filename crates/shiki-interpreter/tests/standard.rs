@@ -16,7 +16,7 @@ fn exact_example() {
     let s = run(include_str!("../../../examples/exact.shiki"), json!({})).unwrap();
     assert_eq!(
         s,
-        "Ok(340282366920938463463374607431768211456 0.333333 6.65)\n"
+        "Ok(\"340282366920938463463374607431768211456 0.333333 6.65\")\n"
     );
 }
 
@@ -27,11 +27,11 @@ fn standard_example() {
     let missing = program.replace("試料42 / 試料57", "記録なし");
     assert_eq!(
         run(&missing, json!({})).unwrap(),
-        "Err(試料名がありません)\n"
+        "Err(\"試料名がありません\")\n"
     );
     assert_eq!(
         s,
-        "Ok(01890f3e-a1f8-752f-8195-42b1706c3478 6b433a68964b470c4897f6f6c22139bf0c1ed3a8a7e9758b984972d616cb6b4a)\n"
+        "Ok(\"01890f3e-a1f8-752f-8195-42b1706c3478 6b433a68964b470c4897f6f6c22139bf0c1ed3a8a7e9758b984972d616cb6b4a\")\n"
     );
 }
 
@@ -44,7 +44,7 @@ fn environment_example_denied_by_default() {
     .unwrap();
     assert_eq!(
         s,
-        "Err(permission denied: Env.get)\nErr(permission denied: Uuid.v4)\n"
+        "Err(\"permission denied: Env.get\")\nErr(\"permission denied: Uuid.v4\")\n"
     );
 }
 
@@ -153,9 +153,9 @@ fn check_effects_before_host_privileges() {
     )
     .unwrap();
     let id = s
-        .strip_prefix("Err(invalid environment variable name)\nOk(")
+        .strip_prefix("Err(\"invalid environment variable name\")\nOk(\"")
         .unwrap()
-        .strip_suffix(")\n")
+        .strip_suffix("\")\n")
         .unwrap();
     let uuid = uuid::Uuid::parse_str(id).unwrap();
     assert_eq!(uuid.get_version_num(), 4);

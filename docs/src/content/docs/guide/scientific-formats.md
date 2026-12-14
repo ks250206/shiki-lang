@@ -96,8 +96,8 @@ fn main() -> Result[Unit, String] effects { Console } {
 ```
 
 ```text title="実行結果"
-[sample:BYTE_ARRAY, voltage:DOUBLE]
-Some(V)
+["sample:BYTE_ARRAY", "voltage:DOUBLE"]
+Some("V")
 [Some(3.71), None, Some(3.69)]
 ```
 
@@ -123,7 +123,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 ```
 
 ```text title="実行結果"
-[rain/c/0/0, rain/c/0/1, rain/c/1/0, rain/c/1/1, rain/zarr.json]
+["rain/c/0/0", "rain/c/0/1", "rain/c/1/0", "rain/c/1/1", "rain/zarr.json"]
 11
 0.001
 ```
@@ -187,8 +187,8 @@ WGS 84 / UTM zone 54N
 388433.375
 3949290.014
 JGD2011 / Japan Plane Rectangular CS IX
-(-5995.185, -35367.230)
-(35.681200000, 139.767100000)
+("-5995.185", "-35367.230")
+("35.681200000", "139.767100000")
 ```
 
 測地系の変換は行いません。JGD2011 や NAD83 の座標は、それぞれの楕円体の上の値として扱います。

@@ -1,0 +1,35 @@
+plain, "raw" string
+c
+["a,b", "c"]
+["", " "]
+Some("x")
+Some('x')
+None
+[Ok('y'), Err("bad input")]
+['a', '\'', '"', '\\']
+["quote \" and 'single'", "tab\tnew\nline", "nul\0bell\u{7}", "\u{9f}del\u{7f}"]
+["日本語", "émoji 🎉"]
+('q', "q", 1, 2.5, true)
+Person { initial: 'A', name: "Ada", tags: ["x", "y"] }
+[Word("w"), Sym(';'), Pair('k', "v"), End]
+Link('a', Link('b', Stop))
+Boxed { value: 'z' }
+Boxed { value: "z" }
+Boxed { value: Some(('1', "1")) }
+Map{"a\"b": '\n', "k": 'v'}
+Map{'x': ["1", "2"]}
+Set{"a", "b"}
+Set{'a', 'b'}
+Deque['c', 'd']
+[["nested", "twice"], []]
+["generic"]
+['g']
+Label { mark: 'm', text: "t" }
+Label { mark: 'm', text: "t" }
+["a"]
+['a']
+Some('s')
+x
+x
+["split", "me"]
+['a', 'b', 'c']

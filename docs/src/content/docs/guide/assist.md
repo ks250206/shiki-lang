@@ -134,7 +134,7 @@ async fn main() effects { Async, LLM, Network, Console } {
 ```
 
 ```text title="実行結果"
-Err(permission denied: Ai.generate_int)
+Err("permission denied: Ai.generate_int")
 ```
 
 ローカルで JSON Schema 対応の Chat Completions サーバーを起動している場合は、実際のモデル名とループバックの接続先を [実行ポリシー](../async/) に書きます。実行時に `--policy local.json` を付けます。
@@ -164,7 +164,7 @@ async fn main() effects { Async, LLM, Network, Console } {
 ```
 
 ```text title="実行結果"
-Err(permission denied: Ai.generate)
+Err("permission denied: Ai.generate")
 ```
 
 例えば応答本文が `{"value":{"stable":true,"readings":[2.5,2.5],"note":null}}` なら、`note` は `None` になります。すべてのフィールドが必須です。`"2.5"` のように文字列で返された数値や余分なキー、重複キー、ツール呼び出し、未完の応答は拒否します。

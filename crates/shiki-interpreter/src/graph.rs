@@ -99,7 +99,7 @@ pub fn reachable(values: &[Value], args: &[Value], span: Span) -> Fallible<Value
         Ok(values) => Value::variant("Ok", vec![Value::array(values, span)?], span),
         Err(message) => Value::variant(
             "Err",
-            vec![Value::Lit(Literal::String(message.to_owned()))],
+            vec![Value::Lit(Literal::String(message.to_owned().into()))],
             span,
         ),
     }

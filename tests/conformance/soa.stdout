@@ -16,9 +16,9 @@ Soa[Particle { id: 0, vx: 0.5, vy: -0.25, x: 0, y: 0 }, Particle { id: 1, vx: 0.
 Soa[Particle { id: 5, vx: 0.5, vy: -0.25, x: 5, y: 10 }]
 (true, true)
 (false, true)
-(Soa[Tag { mark: x, name: a, on: false }, Tag { mark: y, name: b!, on: false }], [false, false], [x, y])
-(Soa[Body { label: p, pos: Point { x: 41, y: 7 } }], [Point { x: 41, y: 7 }])
-([1, 2], [one, two], Pair { left: 2, right: two })
+(Soa[Tag { mark: 'x', name: "a", on: false }, Tag { mark: 'y', name: "b!", on: false }], [false, false], ['x', 'y'])
+(Soa[Body { label: "p", pos: Point { x: 41, y: 7 } }], [Point { x: 41, y: 7 }])
+([1, 2], ["one", "two"], Pair { left: 2, right: "two" })
 (Soa[Point { x: 12, y: 11 }, Point { x: 24, y: 21 }, Point { x: 36, y: 31 }, Point { x: 48, y: 41 }], Soa[Point { x: 1, y: 10 }, Point { x: 2, y: 20 }, Point { x: 3, y: 30 }, Point { x: 4, y: 40 }], 120, 100, [-1.6875, -3.4375, -5.1875], [1, 2, 3])
 ([10, 20], [1, 42], 1, [1, 2], [1, 2])
-(4, [x, id], [100, 11, 2, 21], 4)
+(4, ["x", "id"], [100, 11, 2, 21], 4)

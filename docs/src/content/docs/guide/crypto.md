@@ -66,7 +66,7 @@ fn main() effects { Console } {
 [4, 1, 1, 4, 5]
 2
 Ok([0.24700862987915123, 0.008465407658603518, 1.1551104891865704])
-Ok([晴, 晴, 雨, 曇, 晴, 晴])
+Ok(["晴", "晴", "雨", "曇", "晴", "晴"])
 ```
 
 - 1 件ずつ引くメソッドは `next_u64()`、`next_f64()`、`next_bool()`、`next_bernoulli(p)`、`next_int(low, high)`、`next_range(low, high)`、`next_normal(mean, deviation)`、`next_exponential(rate)`、`next_poisson(lambda)`、`next_index(size)`、`next_weighted_index(weights)` です。引数を検査するメソッドは `Result` を返します。
@@ -101,7 +101,7 @@ async fn main() effects { Async, Random, Console } {
 ```
 
 ```text title="実行結果"
-Err(permission denied: Random.bytes)
+Err("permission denied: Random.bytes")
 ```
 
 `await Random.bytes(n)` は OS から 0〜65,536 バイトの乱数を受け取ります。効果 `Async` と `Random` を宣言し、実行時にも乱数の利用を許可します。次の内容を `policy.json` に保存してください。
@@ -182,8 +182,8 @@ fn main() effects { Console } {
 
 ```text title="実行結果"
 25
-Ok(4cb26ddb0def20f27d5cf7e15a22b77aaf1d066ee26e1ae8e90844644dd8f514)
-Ok(4cb26ddb0def20f27d5cf7e15a22b77aaf1d066ee26e1ae8e90844644dd8f514)
+Ok("4cb26ddb0def20f27d5cf7e15a22b77aaf1d066ee26e1ae8e90844644dd8f514")
+Ok("4cb26ddb0def20f27d5cf7e15a22b77aaf1d066ee26e1ae8e90844644dd8f514")
 ```
 
 - 1 回の `update` は `digest` と同じ上限を持ち、合計は 2^61 − 1 バイトまでです。合計が上限を超える前に `Err` を返し、長さの計数が桁あふれすることはありません。`len()` は取り込んだバイト数です。
@@ -209,7 +209,7 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-Ok(164b7a7bfcf819e2e395fbe73b56e0a3)
+Ok("164b7a7bfcf819e2e395fbe73b56e0a3")
 Ok(true)
 Ok(false)
 ```
@@ -242,11 +242,7 @@ fn main() effects { Console } {
 ```
 
 ```text title="実行結果"
-Ok(38fcaf6d-63bc-5c9f-8a4f-de8cf4e651ed
-08f75c0b-3f8d-424d-be10-225578c90742
-01KDVDNA00041061050R3GG28A
-01KDVDNA00041061050R3GG28B
-520ed2df)
+Ok("38fcaf6d-63bc-5c9f-8a4f-de8cf4e651ed\n08f75c0b-3f8d-424d-be10-225578c90742\n01KDVDNA00041061050R3GG28A\n01KDVDNA00041061050R3GG28B\n520ed2df")
 ```
 
 | 識別子 | 関数と注意点 |
