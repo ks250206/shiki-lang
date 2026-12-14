@@ -402,7 +402,7 @@ fn absent(globals: &Globals, heads: &[(Ctor, usize)]) -> String {
                         let name = tag(&v).rsplit("::").next().unwrap_or(&v).to_owned();
                         // A struct-like variant (ADR 0120).
                         let record = globals.variants.get(&v).is_some_and(|(_, f)| {
-                            matches!(&f[..], [Ty::Named(n, _)] if n.contains('@'))
+                            matches!(&f[..], [Ty::Named(n, _)] if n.rsplit("::").next().unwrap().contains('@'))
                         });
                         if record {
                             format!("{name} {{ .. }}")

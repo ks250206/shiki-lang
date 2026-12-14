@@ -604,7 +604,7 @@ impl fmt::Display for Value {
             }
             // A struct-like variant shows its hidden payload struct
             // `E@V` as `V { .. }` (ADR 0120).
-            Self::Variant(_, args, _) if matches!(&args[..], [Self::Record(name, _, _)] if name.contains('@')) => {
+            Self::Variant(_, args, _) if matches!(&args[..], [Self::Record(name, _, _)] if name.rsplit("::").next().unwrap().contains('@')) => {
                 args[0].fmt(f)
             }
             Self::Variant(tag, args, _) => {

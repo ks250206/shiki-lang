@@ -560,7 +560,7 @@ function display(value) {
   if (value.dtype) return displayTensor(value);
   if (value.tag) {
     // A struct-like variant shows its hidden payload struct `E@V` as `V { .. }` (ADR 0120).
-    if (value.fields.length === 1 && value.fields[0]?.name?.includes("@")) return display(value.fields[0]);
+    if (value.fields.length === 1 && value.fields[0]?.name?.split("::").at(-1).includes("@")) return display(value.fields[0]);
     const name = value.tag === "@tuple" ? "" : value.tag.split("::").at(-1);
     return name + (value.fields.length ? "(" + value.fields.map(display).join(", ") + ")" : "");
   }
