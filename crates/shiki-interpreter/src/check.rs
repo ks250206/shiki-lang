@@ -2037,23 +2037,21 @@ impl Checker<'_> {
                 self.inf.copy_required.push((ty.clone(), name.span, reason));
             }
         }
-        // Forward a free variable through every intervening closure.
+        // Forward a free variable through every intervening closure. A
+        // closure captures a `let mut` variable by value when it is created
+        // (#217): later assignments outside do not change the copy, and
+        // the closure cannot assign to it.
+        let mut captured = false;
         for &(span, base) in &self.closures {
             if level < base {
-                if *mutable {
-                    return Err(Diagnostic::new(
-                        "SHK-T006",
-                        name.span,
-                        "cannot capture a mutable variable; bind an immutable snapshot first",
-                    ));
-                }
+                captured = true;
                 self.captures
                     .entry(span)
                     .or_default()
                     .insert(name.text.clone());
             }
         }
-        Ok(Some((self.inf.resolve(ty), *mutable)))
+        Ok(Some((self.inf.resolve(ty), *mutable && !captured)))
     }
 
     fn expect(&mut self, expr: &Expr, expected: &Ty) -> Fallible<Ty> {
@@ -2506,11 +2504,24 @@ impl Checker<'_> {
                     }
                     let (ty, mutable) = self.lookup(name)?.ok_or_else(|| unknown(name))?;
                     if !mutable {
-                        return Err(Diagnostic::new(
-                            "SHK-T004",
-                            name.span,
-                            format!("'{}' is immutable", name.text),
-                        ));
+                        let outer = self.closures.last().is_some_and(|&(_, base)| {
+                            self.locals[..base]
+                                .iter()
+                                .rev()
+                                .find(|(n, ..)| n == &name.text)
+                                .is_some_and(|(_, _, m, _)| *m)
+                        }) && !self.locals[self.closures.last().map_or(0, |c| c.1)..]
+                            .iter()
+                            .any(|(n, ..)| n == &name.text);
+                        let message = if outer {
+                            format!(
+                                "a closure captures '{0}' by value when it is created, so it cannot assign to it; return the new value from the closure and assign it outside (`{0} = f({0})`), or use a for loop",
+                                name.text
+                            )
+                        } else {
+                            format!("'{}' is immutable", name.text)
+                        };
+                        return Err(Diagnostic::new("SHK-T004", name.span, message));
                     }
                     // Code generators choose a place's lowering by its type.
                     if !path.is_empty() {

@@ -79,13 +79,13 @@ fn bump(mut n: Int) -> Int {
   n
 }
 
-// The limits of integer types bound a range (ADR 0118).
+// The limits of integer types bound a range (ADR 0118); ranges that cover
+// the whole type are exhaustive without `_` (ADR 0138).
 fn sign(n: Int) -> Int {
   match n {
     Int.MIN..=-1 => -1,
     0 => 0,
     1..=Int.MAX => 1,
-    _ => 0,
   }
 }
 

@@ -201,7 +201,7 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-T003" => "Add an explicit type annotation where inference is ambiguous.",
         "SHK-T004" => "Use a mutable binding for reassignment.",
         "SHK-T005" => "Check early exits and the enclosing return type.",
-        "SHK-T006" => "Avoid capturing mutable bindings in a closure.",
+        "SHK-T006" => "Closures capture `let mut` variables by value; return new values instead.",
         "SHK-T007" => "Check trait bounds and implementation signatures.",
         "SHK-T008" => "Check whether the type is a valid map key.",
         "SHK-T009" | "SHK-T010" => "Check tensor shape, precision and physical dimensions.",

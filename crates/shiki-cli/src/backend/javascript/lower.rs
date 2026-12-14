@@ -1640,18 +1640,30 @@ impl Lower<'_> {
             Closure(c) => {
                 // Resolve captures in the enclosing scope before binding
                 // parameters. Stable ordering keeps builds reproducible.
-                let mut captures = self
-                    .checked
-                    .closure_captures(s)
-                    .map(|name| {
-                        self.locals.get(name).map(String::as_str).ok_or_else(|| {
-                            unsupported(s, format!("missing captured local '{name}'"))
-                        })
-                    })
-                    .collect::<Fallible<Vec<_>>>()?;
+                let saved = self.locals.clone();
+                let mut names: Vec<&str> = self.checked.closure_captures(s).collect();
+                names.sort_unstable();
+                let mut captures = vec![];
+                for name in names {
+                    let id = self.locals.get(name).cloned().ok_or_else(|| {
+                        unsupported(s, format!("missing captured local '{name}'"))
+                    })?;
+                    // A `let mut` local is captured by value when the closure
+                    // is created (#217): later assignments outside, including
+                    // in-place updates of an owned container, do not reach it.
+                    let id = if self.owned.contains(&id) {
+                        let snapshot = self.fresh();
+                        self.module
+                            .line(s, format!("const {snapshot} = share({id});"));
+                        self.locals.insert(name.to_owned(), snapshot.clone());
+                        snapshot
+                    } else {
+                        id
+                    };
+                    captures.push(id);
+                }
                 captures.sort_unstable();
                 let captures = captures.join(", ");
-                let saved = self.locals.clone();
                 let id = self.fresh();
                 let params = self.params(c.params.iter().map(|(n, _)| n));
                 self.module

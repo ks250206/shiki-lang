@@ -973,3 +973,29 @@ fn variants_shared_by_two_enums_are_written_qualified() {
     // A duplicate inside one enum is still a duplicate name.
     assert_eq!(message("enum E { A, A }\nfn main() {}").0, "SHK-N002");
 }
+
+#[test]
+fn closures_capture_mutable_variables_by_value() {
+    let ok = "fn main() effects { Console } {\n  let mut x = 1\n  let f = fn() -> Int { x }\n  x = 2\n  println((f(), x))\n}";
+    let program = load(ok, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "(1, 2)\n");
+    for body in [
+        "let mut total = 0; [1, 2].iter().for_each(fn(v) { total += v })",
+        "let mut xs = [1]; let f = fn() { xs[0] = 2 }",
+    ] {
+        let (code, text) = message(&format!("fn main() {{ {body} }}"));
+        assert_eq!(code, "SHK-T004", "{body}");
+        assert!(
+            text.contains("captures") && text.contains("by value"),
+            "{text}"
+        );
+    }
+    // A closure's own `let mut` stays assignable.
+    let own = "fn main() effects { Console } {\n  let f = fn() -> Int { let mut n = 1\n n += 1\n n }\n  println(f())\n}";
+    let program = load(own, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "2\n");
+}
