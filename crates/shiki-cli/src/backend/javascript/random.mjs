@@ -153,7 +153,7 @@ function randomRate(x) {
   return x;
 }
 function randomLambda(x) {
-  if (!(x > 0 && x <= randomPoissonLimit)) randomFail("expected a lambda in (0, 2^52]");
+  if (!(x >= 0 && x <= randomPoissonLimit)) randomFail("expected a lambda in [0, 2^52]");
   return x;
 }
 function randomSpan(low, high) {

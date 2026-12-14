@@ -91,6 +91,33 @@ Some("unknown")
 
 コールバックはその場で呼ばれるので、呼び出し元が持つエフェクト（`Console` など）を使う関数も渡せます。`Option.filter` は条件を満たす値だけを残します。判定に使った値を再び返すので、アフィン型には使えません。`Option.or_else` は欠損時に代わりの `Option` を計算します。`Result.ok()` は成功値、`Result.err()` は失敗理由を `Option` にします。
 
+次のメソッドも `Option` と `Result` の両方、または片方に使えます。どれもインタープリター・ネイティブ・WASM・JavaScript で同じ結果になります。
+
+```shiki
+fn main() effects { Console } {
+  let some: Option[Int] = Some(4)
+  let none: Option[Int] = None
+  let bad: Result[Int, String] = Err("no")
+  println((some.map_or(0, fn(x: Int) { x * 2 }), none.map_or(0, fn(x: Int) { x * 2 })))
+  println((some.is_some_and(fn(x: Int) { x > 3 }), bad.is_err_and(fn(e: String) { e == "no" })))
+  println(none.ok_or_else(fn() { "missing" }))
+  println((some.xor(none), some.zip(Some("a")), bad.unwrap_err()))
+}
+```
+
+```text title="実行結果"
+(8, 0)
+(true, true)
+Err("missing")
+(Some(4), Some((4, "a")), "no")
+```
+
+- `map_or(default, f)` は成功値に `f` を適用し、欠損や失敗なら `default` を返します。`Option` と `Result` に使えます。
+- `is_some_and(f)`（`Option`）、`is_ok_and(f)`・`is_err_and(f)`（`Result`）は値があり、かつ `f` が `true` を返すときに `true` です。
+- `ok_or_else(f)` は `ok_or` と同じですが、`None` のときだけ `f()` で失敗理由を作ります。
+- `Option` の `xor(other)` はどちらか一方だけが `Some` ならその値、`zip(other)` は両方が `Some` なら組 `Some((a, b))` を返します。`Option[Option[T]]` の `flatten()` は入れ子を 1 段外します。
+- `Result` の `unwrap_err()` は失敗理由を取り出します。`Ok` なら `SHK-R003` で停止し、`called unwrap_err on Ok(…)` と成功値を表示します。
+
 `unwrap_or(default)` は常に `default` を評価します。`unwrap_or_else` なら欠損や失敗のときだけ代替値を計算します。`unwrap()` と `expect("説明")` は成功値を取り出します。欠損や失敗があると `SHK-R003` で実行を停止し、`expect` では指定した説明が表示されます。
 
 ## 起こらないはずの状態で止める

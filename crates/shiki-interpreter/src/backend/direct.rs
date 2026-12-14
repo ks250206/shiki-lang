@@ -210,6 +210,7 @@ fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool)
     let mut code = String::from(include_str!("direct.rs.in"));
     // The bulk Array[F64] kernels are the interpreter's own (ADR 0090).
     writeln!(code, "mod bulk {{\n{}\n}}", include_str!("../bulk.rs")).unwrap();
+    writeln!(code, "mod fmath {{\n{}\n}}", include_str!("../fmath.rs")).unwrap();
     let reachable = reachable(checked, &direct.functions, direct.functions[entry]);
     // Ghost fns are never executed (ADR 0074).
     for (i, f) in program
@@ -698,9 +699,17 @@ impl Direct<'_> {
                     }
                     ("swap_bytes", Ty::Int) => format!("({}).swap_bytes()", self.expr(a)?),
                     (
-                        "abs" | "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh"
-                        | "cosh" | "tanh" | "exp" | "ln" | "log2" | "log10" | "round" | "floor"
-                        | "ceil" | "trunc" | "signum" | "is_finite",
+                        "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh"
+                        | "exp" | "log2" | "log10",
+                        Ty::F64,
+                    ) => {
+                        // Shared transcendental implementation (ADR 0135).
+                        format!("fmath::{}({})", name.text, self.expr(a)?)
+                    }
+                    ("ln", Ty::F64) => format!("fmath::log({})", self.expr(a)?),
+                    (
+                        "abs" | "sqrt" | "round" | "floor" | "ceil" | "trunc" | "signum"
+                        | "is_finite",
                         Ty::F64,
                     ) => {
                         format!("({}).{}()", self.expr(a)?, name.text)
@@ -799,12 +808,12 @@ impl Direct<'_> {
                         self.expr(&args[0])?
                     ),
                     ("pow", Ty::F64) => {
-                        format!("({}).powf({})", self.expr(a)?, self.expr(&args[0])?)
+                        format!("fmath::pow({},{})", self.expr(a)?, self.expr(&args[0])?)
                     }
                     ("atan2" | "hypot", Ty::F64) => format!(
-                        "({}).{}({})",
-                        self.expr(a)?,
+                        "fmath::{}({},{})",
                         name.text,
+                        self.expr(a)?,
                         self.expr(&args[0])?
                     ),
                     ("push", Ty::Soa(item)) => format!(

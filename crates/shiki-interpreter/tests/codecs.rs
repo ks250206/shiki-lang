@@ -1461,3 +1461,37 @@ fn main() {}
     let err = run(flat_src).unwrap_err();
     assert_eq!(err.code, "SHK-T011", "{err:?}");
 }
+
+#[test]
+fn data_errors_name_what_was_found_and_the_fix() {
+    // Issue #192: YAML resolves plain `no` to a boolean before the String
+    // field is seen; fixed-width integers name the replacement type.
+    let out = run(r#"
+struct Person { name: String }
+fn main() effects { Console } {
+  let a: Result[Person, String] = Yaml.decode("name: no\n")
+  println(a)
+  let b: Result[Person, String] = Yaml.decode("name: 1.50\n")
+  println(b)
+  let c: Result[Person, String] = Yaml.decode("name: \"no\"\n")
+  println(c)
+}
+"#)
+    .unwrap();
+    assert_eq!(
+        out,
+        "Err(\"name: expected a string, found the boolean false; quote the value to keep it as text\")\n\
+         Err(\"name: expected a string, found the number 1.5; quote the value to keep it as text\")\n\
+         Ok(Person { name: \"no\" })\n"
+    );
+    let err = run("struct Row { n: U64 }\nfn f() -> Result[Row, String] { Json.decode(\"{}\") }\nfn main() {}")
+        .unwrap_err();
+    assert_eq!(err.code, "SHK-T011");
+    assert!(
+        err.message.contains(
+            "unsupported data type U64; declare the field as Int and convert with to_int()"
+        ),
+        "{}",
+        err.message
+    );
+}

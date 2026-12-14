@@ -572,3 +572,116 @@ fn typed_storage_bounds_nested_messages_and_preserves_prior_state_on_error() {
         "Err(\"message exceeds 64 KiB\")\nErr(\"message exceeds 64 KiB\")\nOk(\"prior\")\nOk(())\n"
     );
 }
+
+#[test]
+fn waits_report_a_deadlock_when_no_task_can_progress() {
+    // ADR 0136: no task can send, so every receiver fails at once instead
+    // of waiting for the 10-second limit.
+    let source = r#"
+async fn take(c: Channel[Int]) -> Result[Option[Int], String] effects { Async } {
+  await Channel.recv(c)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let a = (await Channel.new[Int](1))?
+  let b = (await Channel.new[Int](1))?
+  println(await Channel.recv(a))
+  println(await Task.join(take(a), take(b)))
+  (await Channel.send(a, 1))?
+  println(await Task.join(take(a), take(b)))
+  Ok(())
+}
+"#;
+    let start = Instant::now();
+    let deadlock = "Err(\"deadlock: every task is waiting on a channel or lock\")";
+    assert_eq!(
+        run(source, json!({})),
+        format!("{deadlock}\n[{deadlock}, {deadlock}]\n[Ok(Some(1)), {deadlock}]\n")
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn sleeping_and_timed_waits_are_not_deadlocks() {
+    // ADR 0136: a task in Task.sleep, or a wait under Task.timeout, will
+    // continue on its own, so the tasks waiting for it are not deadlocked.
+    // A lock held across a receive that nobody can satisfy still is.
+    let source = r#"
+async fn take(c: Channel[Int]) -> Result[Option[Int], String] effects { Async } {
+  await Channel.recv(c)
+}
+
+async fn late(c: Channel[Int]) -> Result[Option[Int], String] effects { Async, Clock } {
+  (await Task.sleep(400))?
+  (await Channel.send(c, 1))?
+  Ok(None)
+}
+
+async fn relay(a: Channel[Int], b: Channel[Int]) -> Result[Option[Int], String] effects { Async } {
+  let waited = await Task.timeout(400, Channel.recv(a))
+  (await Channel.send(b, 7))?
+  Ok(Some(match waited { Ok(_) => 0, Err(_) => -1 }))
+}
+
+async fn done() -> Result[Option[Int], String] effects { Async } {
+  Ok(Some(0))
+}
+
+async fn hold(m: Mutex, c: Channel[Int]) -> Result[Result[Option[Int], String], String] effects { Async } {
+  await Mutex.with(m, take(c))
+}
+
+async fn lock(m: Mutex) -> Result[Result[Option[Int], String], String] effects { Async, Clock } {
+  let _ = await Task.sleep(50)
+  await Mutex.with(m, done())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let a = (await Channel.new[Int](1))?
+  let b = (await Channel.new[Int](1))?
+  println(await Task.join(late(a), take(a)))
+  println(await Task.join(relay(a, b), take(b)))
+  let m = (await Mutex.new())?
+  println(await Task.join(hold(m, a), lock(m)))
+  Ok(())
+}
+"#;
+    let start = Instant::now();
+    let output = run(source, json!({}));
+    let (waits, locked) = output.split_at(output.find("\n[Ok(Err").unwrap() + 1);
+    assert_eq!(
+        waits,
+        "[Ok(None), Ok(Some(1))]\n[Ok(Some(-1)), Ok(Some(7))]\n"
+    );
+    // Every waiter of a deadlock may report it, so the lock waiter either
+    // reports too or takes the lock after the receiver gives up.
+    assert!(
+        locked.starts_with("[Ok(Err(\"deadlock: every task is waiting on a channel or lock\")), "),
+        "{output}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn the_policy_timeout_raises_the_sleep_limit() {
+    let source = r#"
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.sleep(10001))
+  println(await Task.sleep(20001))
+  println(await Task.sleep(-1))
+}
+"#;
+    assert_eq!(
+        run(source, json!({})),
+        "Err(\"duration exceeds 10 seconds; raise timeout_ms in the policy\")\n\
+         Err(\"duration exceeds 10 seconds; raise timeout_ms in the policy\")\n\
+         Err(\"negative duration\")\n"
+    );
+    // A lower timeout_ms keeps the 10-second floor; a higher one raises it.
+    let raised = source.replace("Task.sleep(10001)", "Task.sleep(0)");
+    assert_eq!(
+        run(&raised, json!({"timeout_ms": 20000})),
+        "Ok(())\nErr(\"duration exceeds 20 seconds; raise timeout_ms in the policy\")\n\
+         Err(\"negative duration\")\n"
+    );
+}

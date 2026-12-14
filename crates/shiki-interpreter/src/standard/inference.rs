@@ -259,7 +259,7 @@ impl<'a> Input<'a> {
         }
         let mut total = 0.0;
         for x in &mut scores {
-            *x = (*x - peak).exp();
+            *x = crate::fmath::exp(*x - peak);
             total += *x;
         }
         let mut hidden = vec![0.0; w];
@@ -395,7 +395,7 @@ fn multi_head(args: &[V]) -> Data<V> {
             }
             let mut total = 0.;
             for score in &mut scores {
-                *score = (*score - high).exp();
+                *score = crate::fmath::exp(*score - high);
                 total += *score;
             }
             let out_row = &mut out[q_row + base..q_row + base + size];

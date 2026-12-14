@@ -59,7 +59,7 @@ export const BUILTIN_META = {
   let labeled = pairs.map(fn(p: (Int, String)) { p.0.to_string() + ":" + p.1 }).collect()
   println(labeled)
 }`,
-        output: `220\n[0:a, 1:b, 2:c]`,
+        output: `220\n["0:a", "1:b", "2:c"]`,
         runnable: true,
       },
     ],
@@ -79,7 +79,7 @@ export const BUILTIN_META = {
   println("式言語".byte_len())
   println("hello_world".replace("_", "-"))
 }`,
-        output: `[Shiki, Rust, Go]\n3\n9\nhello-world`,
+        output: `["Shiki", "Rust", "Go"]\n3\n9\nhello-world`,
         runnable: true,
       },
     ],
@@ -548,7 +548,7 @@ fn main() -> Result[Unit, String] effects { Console } {
   println((entries[0].name, bytes.from_utf8(entries[0].data)?))
   Ok(())
 }`,
-      output: `(docs/hello.txt, hello tar)`,
+      output: `("docs/hello.txt", "hello tar")`,
       runnable: true,
     },
   ],
@@ -588,7 +588,7 @@ fn main() -> Result[Unit, String] effects { Console } {
   println(cache.etag_matches(tag, tag))
   Ok(())
 }`,
-      output: `(Some(value), None)\ntrue`,
+      output: `(Some("value"), None)\ntrue`,
       runnable: true,
     },
   ],
@@ -729,7 +729,7 @@ fn main() -> Result[Unit, String] effects { Console } {
   println((states, m.terminal_states()))
   Ok(())
 }`,
-      output: `([idle, running, done], [done])`,
+      output: `(["idle", "running", "done"], ["done"])`,
       runnable: true,
     },
   ],
@@ -745,7 +745,7 @@ fn main() -> Result[Unit, String] effects { Console } {
   println((km > 390.0 && km < 410.0, tokyo.to_geohash(5)?))
   Ok(())
 }`,
-      output: `(true, xn76u)`,
+      output: `(true, "xn76u")`,
       runnable: true,
     },
   ],
@@ -782,7 +782,7 @@ fn main() -> Result[Unit, String] effects { Console } {
   println((cfg.get("server", "host"), cfg.get("server", "port")))
   Ok(())
 }`,
-      output: `(Some(127.0.0.1), Some(8080))`,
+      output: `(Some("127.0.0.1"), Some("8080"))`,
       runnable: true,
     },
   ],
@@ -840,7 +840,7 @@ fn main() -> Result[Unit, String] effects { Console } {
   println(verified.sub)
   Ok(())
 }`,
-      output: `Some(u42)`,
+      output: `Some("u42")`,
       runnable: true,
     },
   ],
@@ -869,7 +869,7 @@ fn main() -> Result[Unit, String] effects { Console } {
   println(markdown.to_plain_text(doc)?)
   Ok(())
 }`,
-      output: `<h1>Shiki</h1>\n<p><strong>型安全</strong>な<code>式</code>言語です。</p>\nShiki\n**型安全**な\`式\`言語です。`,
+      output: `<h1>Shiki</h1>\n<p><strong>型安全</strong>な<code>式</code>言語です。</p>\nShiki\n型安全な式言語です。`,
       runnable: true,
     },
   ],
@@ -887,7 +887,7 @@ fn main() -> Result[Unit, String] effects { Console } {
   println(picked)
   Ok(())
 }`,
-      output: `Some(image/svg+xml)\nSome(application/json)`,
+      output: `Some("image/svg+xml")\nSome("application/json")`,
       runnable: true,
     },
   ],
@@ -931,7 +931,7 @@ fn main() effects { Console } {
   let p = path.normalize(path.join("src/app", "../lib/main.shiki"))
   println((p, path.extension(p), path.matches_glob("src/**/*.shiki", p)))
 }`,
-      output: `(src/lib/main.shiki, Some(shiki), true)`,
+      output: `("src/lib/main.shiki", Some("shiki"), true)`,
       runnable: true,
     },
   ],
@@ -1009,7 +1009,7 @@ fn main() -> Result[Unit, String] effects { Console } {
   println((semver.matches_req(v, req), v.bump_minor()?.to_string()))
   Ok(())
 }`,
-      output: `(true, 1.5.0)`,
+      output: `(true, "1.5.0")`,
       runnable: true,
     },
   ],
@@ -1100,7 +1100,7 @@ fn main() -> Result[Unit, String] effects { Console } {
   println(url.build_query([("q", "式"), ("page", "1")])?)
   Ok(())
 }`,
-      output: `(https, example.com, Some(8443), /search)\nq=%E5%BC%8F&page=1`,
+      output: `("https", "example.com", Some(8443), "/search")\nq=%E5%BC%8F&page=1`,
       runnable: true,
     },
   ],
@@ -1115,7 +1115,7 @@ fn main() -> Result[Unit, String] effects { Console } {
   println((root.attr("lang"), title.text_content()))
   Ok(())
 }`,
-      output: `(Some(ja), 式入門)`,
+      output: `(Some("ja"), "式入門")`,
       runnable: true,
     },
   ],

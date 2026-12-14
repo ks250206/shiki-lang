@@ -567,8 +567,11 @@ fn run() -> Result[Bool,String] {
   assert p.auto_panel("x","y",[long],false,false).is_ok()
   assert p.auto_panel("x","y",[s,s,s,s,s,s,s,s,s,s,s,s],true,false).is_ok()
   assert p.auto_panel("x","y",[s,s,s,s,s,s,s,s,s,s,s,s,s],true,false).is_err()
+  // A series holds up to 65,536 points (ADR 0134).
   let more = a.push(0.0)
-  assert p.auto_panel("x","y",[p.scatter("bad",("",more),("",more))],false,false).is_err()
+  assert p.auto_panel("x","y",[p.scatter("ok",("",more),("",more))],false,false).is_ok()
+  let huge = (0..<65537).map(fn(i: Int){ i.to_f64() }).collect()
+  assert p.auto_panel("x","y",[p.scatter("bad",("",huge),("",huge))],false,false) == Err("series 'bad' has 65537 coordinates; a series holds 1 to 65536 points")
   Ok(true)
 }
 fn main() { assert run().unwrap_or(false) }
@@ -597,7 +600,16 @@ fn run() -> Result[Bool,String] {
   assert p.publication("",p.mm(89.0,60.0,"A' onclick='x",7.0,1),[t]).is_err()
   assert p.publication("",p.layout(style,["url(x)"],"none",true,1),[t]).is_err()
   assert p.publication("",style,[]).is_err()
-  assert p.publication("",style,[t,t,t,t,t,t,t,t,t,t,t,t,t]).is_err()
+  assert p.publication("",style,[t,t,t,t,t,t,t,t,t,t,t,t,t]) == Err("a figure holds 1 to 12 panels (found 13)")
+  let dashed = p.tile(p.axes(a,a,[p.stroke(s,0.6,"none","dashed")]))
+  assert p.publication("",style,[dashed]) == Err("series 'L': unknown line style 'dashed'; use solid, dash, dot or dash-dot")
+  let n = 2000
+  let xs = (0..<n).map(fn(i: Int){ i.to_f64() / 1000.0 }).collect()
+  let long = p.tile(p.axes(a,a,[p.trace(p.line("L", ("s", xs), ("m", xs)))]))
+  assert p.publication("",style,[long]).is_ok()
+  let wide = p.Axis { label: "x", low: 0.0, high: 1.0, intervals: 2 }
+  let outside = p.tile(p.axes(wide,a,[s]))
+  assert p.publication("",style,[outside]) == Err("series 'L': point 1 (2, 2) lies outside the axis limits: 2 is outside the axis range 0..1")
   assert p.publication("",style,[p.tile(p.axes(a,a,[p.secondary(s)]))]).is_err()
   let other = p.trace(p.line("other", ("s", [1.0]), ("kg", [1.0])))
   assert p.publication("",style,[p.tile(p.axes(a,a,[s,other]))]).is_err()
@@ -631,4 +643,21 @@ fn publication_only_adds_portable_dependencies_when_referenced() {
     let checked = check(&program).unwrap();
     assert_eq!(checked.runtime_features(), ["plot"]);
     assert!(checked.lower().unwrap().contains("standard::plot::call"));
+}
+
+#[test]
+fn time_range_errors_do_not_leak_library_parameters() {
+    // Issue #192: the library's "parameter 'Unix timestamp milliseconds'".
+    verify(
+        r#"
+import std.time as time
+fn main() {
+  let d = time.date("2024-01-01").unwrap()
+  let msg = "timestamp outside the supported range: years -9999 to 9999 (milliseconds -377705023201000..=253402207200999)"
+  assert d.add_days(1000000000) == Err(msg)
+  assert time.from_millis(-377705023201001) == Err(msg)
+  assert d.add_days(1).unwrap().iso == "2024-01-02"
+}
+"#,
+    );
 }

@@ -461,7 +461,7 @@ fn branching_conformance_output_and_short_circuit_callbacks() {
 fn unwrap_and_expect_are_source_attributed_traps() {
     for (expr, msg) in [
         ("none.unwrap()", "called unwrap on None"),
-        ("bad.unwrap()", "called unwrap on Err"),
+        ("bad.unwrap()", "called unwrap on Err(false)"),
         ("none.expect(\"必要\")", "必要"),
         ("bad.expect(\"failed\")", "failed"),
     ] {

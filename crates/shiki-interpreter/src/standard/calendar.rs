@@ -93,6 +93,12 @@ pub(crate) fn call(name: &str, args: &[V], span: Span) -> shiki_syntax::Fallible
     super::result(run(name, args, span), span)
 }
 
+/// Timestamps outside years -9999..=9999 (ISO 8601 four-digit years). The
+/// library's own message names an internal parameter (issue #192).
+fn out_of_range() -> String {
+    "timestamp outside the supported range: years -9999 to 9999 (milliseconds -377705023201000..=253402207200999)".into()
+}
+
 fn run(name: &str, a: &[V], span: Span) -> Data<V> {
     let err = |e: jiff::Error| e.to_string();
     match name {
@@ -121,7 +127,7 @@ fn run(name: &str, a: &[V], span: Span) -> Data<V> {
         "Calendar.format" | "Calendar.format_millis" => {
             let fixed = name == "Calendar.format_millis";
             let ms = a[0].integer();
-            let timestamp = Timestamp::from_millisecond(ms).map_err(err)?;
+            let timestamp = Timestamp::from_millisecond(ms).map_err(|_| out_of_range())?;
             let zone = text(&a[1]);
             if !(MIN_RFC3339_MS..=MAX_RFC3339_MS).contains(&ms) {
                 return Err("outside RFC 3339 year range".into());
@@ -174,7 +180,8 @@ fn run(name: &str, a: &[V], span: Span) -> Data<V> {
             .map_err(|e| e.message)
         }
         "Calendar.parts" => {
-            let timestamp = Timestamp::from_millisecond(a[0].integer()).map_err(err)?;
+            let timestamp =
+                Timestamp::from_millisecond(a[0].integer()).map_err(|_| out_of_range())?;
             let zone = text(&a[1]);
             let tz = cached_zone(zone)?;
             let z = timestamp.to_zoned_datetime(tz);

@@ -10,6 +10,7 @@ mod codec;
 mod coverage;
 mod cursor;
 mod eval;
+mod fmath;
 #[cfg(not(target_family = "wasm"))]
 pub mod gc;
 #[cfg(not(target_family = "wasm"))]

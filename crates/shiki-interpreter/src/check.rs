@@ -1693,7 +1693,17 @@ fn eager_callbacks(ty: &Ty, method: &str) -> bool {
         ),
         Ty::Option(_) | Ty::Result(..) => matches!(
             method,
-            "map" | "and_then" | "filter" | "or_else" | "unwrap_or_else" | "map_err"
+            "map"
+                | "and_then"
+                | "filter"
+                | "or_else"
+                | "unwrap_or_else"
+                | "map_err"
+                | "map_or"
+                | "is_some_and"
+                | "is_ok_and"
+                | "is_err_and"
+                | "ok_or_else"
         ),
         Ty::Map(..) => matches!(method, "update" | "upsert" | "filter" | "map_values"),
         _ => false,

@@ -452,8 +452,13 @@ fn verify() -> Result[Unit, String] {
   assert whole.to_csv()? == "v\r\n1.0\r\n200000000000000000000.0\r\n"
   assert d.read_csv(whole.to_csv()?)? == whole
   assert d.head(df, 0)?.to_csv()? == "\"名前, \"\"id\"\"\",n,x,ok\r\n"
-  let single = d.frame([d.Ints(d.nullable("k", [None, Some(1), None]))])?
-  assert single.to_csv()? == "k\r\n\r\n1\r\n\r\n" && d.read_csv(single.to_csv()?)? == single
+  let single = d.frame([d.Ints(d.nullable("k", [None, Some(1), None, Some(2)]))])?
+  assert single.to_csv()? == "k\r\n\r\n1\r\n\r\n2\r\n" && d.read_csv(single.to_csv()?)? == single
+  // Blank lines at the end of the input are not records (ADR 0134), so a
+  // one-column table cannot end with missing cells after a round trip.
+  let trailing = d.frame([d.Ints(d.nullable("k", [Some(1), None]))])?
+  assert trailing.to_csv()? == "k\r\n1\r\n\r\n" && d.read_csv(trailing.to_csv()?)?.row_count() == 1
+  assert d.read_csv("a\n1\n\n")?.row_count() == 1
   // Inference does not see quoting: numeric-looking text is read as numbers.
   let codes = d.frame([d.Strings(d.series("code", ["007", "8"]))])?
   assert d.int_values(d.read_csv(codes.to_csv()?)?, "code")? == [7, 8]

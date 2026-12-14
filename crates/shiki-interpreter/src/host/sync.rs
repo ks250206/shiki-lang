@@ -117,27 +117,82 @@ impl Queue {
     }
 }
 
+/// A held lock or semaphore permit. Releasing it is progress: a waiter
+/// may take it next (ADR 0136).
+pub(crate) struct Permit {
+    permit: Option<OwnedSemaphorePermit>,
+    waits: std::sync::Arc<super::Waits>,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        self.waits.progress();
+    }
+}
+
 impl Control {
-    pub(crate) fn acquire(
-        &self,
-        gate: &Value,
-    ) -> std::result::Result<OwnedSemaphorePermit, String> {
+    pub(crate) fn acquire(&self, gate: &Value) -> std::result::Result<Permit, String> {
         let gate = Cell::from_handle(gate)
             .map_or_else(|| handle::<Semaphore>(gate), |cell| cell.gate.clone());
-        if let Ok(permit) = gate.clone().try_acquire_owned() {
-            return Ok(permit);
+        let permit = |permit| Permit {
+            permit: Some(permit),
+            waits: self.waits.clone(),
+        };
+        if let Ok(held) = gate.clone().try_acquire_owned() {
+            return Ok(permit(held));
         }
-        tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
-            .map_err(|e| e.to_string())?
-            .block_on(async {
+            .map_err(|e| e.to_string())?;
+        // A wait under Task.timeout resumes on its own when the timer fires,
+        // so it neither counts as blocked nor reports a deadlock.
+        let timed = !self.deadlines.is_empty();
+        runtime.block_on(async {
+            let interrupt = self.interrupt();
+            let acquired = gate.acquire_owned();
+            tokio::pin!(interrupt, acquired);
+            loop {
+                let changed = self.waits.changed();
+                let seen = self.waits.generation();
+                let _blocked = (!timed).then(|| self.waits.blocked(seen));
                 tokio::select! {
                     biased;
-                    _=self.interrupt()=>Err("timeout or cancellation".into()),
-                    result=gate.acquire_owned()=>result.map_err(|e| e.to_string()),
+                    _ = &mut interrupt => return Err("timeout or cancellation".into()),
+                    result = &mut acquired => {
+                        return result.map(permit).map_err(|e| e.to_string());
+                    }
+                    _ = self.waits.deadlock(), if !timed => return Err(super::DEADLOCK.into()),
+                    _ = changed => {}
                 }
-            })
+            }
+        })
+    }
+
+    /// Wait for a channel change, or report a deadlock when no task can
+    /// make progress (ADR 0136). `seen` is the generation read before the
+    /// caller checked its queues. A wait under Task.timeout is bounded by
+    /// its timer, which lets the task continue, so it is not counted.
+    async fn park(&self, ready: tokio::sync::futures::Notified<'_>, seen: u64) -> Result<()> {
+        if !self.deadlines.is_empty() {
+            ready.await;
+            return Ok(());
+        }
+        let changed = self.waits.changed();
+        // The guard also uncounts the waiter when a timeout drops this future.
+        let _blocked = self.waits.blocked(seen);
+        let woke = tokio::select! {
+            biased;
+            _ = ready => true,
+            _ = changed => true,
+            _ = self.waits.deadlock() => false,
+        };
+        if woke {
+            Ok(())
+        } else {
+            Err(super::DEADLOCK.into())
+        }
     }
 
     pub(super) async fn resource(&self, op: &str, a: &[Value]) -> Result<Value> {
@@ -181,6 +236,7 @@ impl Control {
             )),
             "Channel.close" => {
                 handle::<Channel>(&a[0]).queue.lock().unwrap().closed = true;
+                self.waits.progress();
                 self.ready.notify_waiters();
                 Ok(unit)
             }
@@ -191,16 +247,18 @@ impl Control {
                     // Register before checking capacity so a receive between
                     // the check and the await cannot be missed.
                     let ready = self.ready.notified();
+                    let seen = self.waits.generation();
                     if channel
                         .queue
                         .lock()
                         .unwrap()
                         .try_send(&channel.node, &mut msg)?
                     {
+                        self.waits.progress();
                         self.ready.notify_waiters();
                         return Ok(unit);
                     }
-                    ready.await;
+                    self.park(ready, seen).await?;
                 }
             }
             "Channel.recv" | "Channel.select" => {
@@ -212,8 +270,10 @@ impl Control {
                 let queues: Vec<_> = channels.iter().map(handle::<Channel>).collect();
                 loop {
                     let ready = self.ready.notified();
+                    let seen = self.waits.generation();
                     for (i, q) in queues.iter().enumerate() {
                         if let Some(item) = q.queue.lock().unwrap().try_receive(&q.node) {
+                            self.waits.progress();
                             self.ready.notify_waiters();
                             let span = Span::default();
                             let v = match item {
@@ -229,7 +289,7 @@ impl Control {
                             };
                         }
                     }
-                    ready.await;
+                    self.park(ready, seen).await?;
                 }
             }
             _ => unreachable!("checked resource operation"),

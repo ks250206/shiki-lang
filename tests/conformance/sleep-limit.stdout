@@ -1,0 +1,3 @@
+Err("duration exceeds 10 seconds; raise timeout_ms in the policy")
+Err("negative duration")
+Ok(())

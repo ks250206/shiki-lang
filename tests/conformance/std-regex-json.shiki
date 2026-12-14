@@ -1,0 +1,33 @@
+// Regex positions in Unicode scalar values (issue #202), template and
+// closure replacement (issue #220), serde.Value JSON floats (issue #200)
+// and XML character references with leading zeros or long entity names.
+// std.regex, std.serde and std.xml need the interpreter, native or wasm.
+import std.regex
+import std.serde as serde
+import std.xml
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let s = "温度=21.5 湿度=40"
+  let m = regex.find_span("[0-9.]+", s)?.unwrap()
+  println((m.start, m.end, m.byte_start, m.byte_end, m.byte_len(), m.len(), s.find("21")))
+  println(s.substring(m.start, m.end))
+  println(regex.find_all_spans("[0-9.]+", s)?.iter().map(fn(m: regex.Match) { (m.start, m.end) }).collect())
+  println(regex.replace_all_expand("(\\w+)@(\\w+)", "a@b c@d", "$2@$1"))
+  println(regex.replace_all("(\\w+)@(\\w+)", "a@b c@d", "$2@$1"))
+  println(regex.replace_expand("(?P<y>\\d{4})-(?P<m>\\d{2})", "on 2024-05 and 2025-06", "${m}/${y} $$"))
+  println(regex.replace_all_with("\\d+", "a1 b22 c333", fn(g: Array[Option[String]]) { g[0].unwrap().len().to_string() }))
+  println(regex.find_all("\\d", "a1 ".repeat(2000)).map(fn(x: Array[String]) { x.len() }))
+  // `$1x` names a group `1x`; a group the pattern lacks is an error.
+  println(regex.replace_all_expand("(\\w)(\\d)", "a1 b2", "$1x"))
+  println(regex.replace_all_expand("(\\w)(\\d)", "a1 b2", "${1}x"))
+  println(regex.replace_all_expand("(\\w)(\\d)", "a1 b2", "$9"))
+  println(regex.replace_all_expand("(?P<k>\\w)", "a", "$k ${kk}"))
+  println(xml.parse("<r>&#000000065;&#x0042;</r>"))
+  println(xml.parse("<r>&abcdefghijklmnop;</r>"))
+  println(xml.try_unescape("&abcdefghijklmnop;"))
+  let v = serde.Value.List([serde.Value.Float(0.0 / 0.0), serde.Value.Float(1.0 / 0.0), serde.Value.Float(1.0), serde.Value.Float(-0.0), serde.Value.Float(0.1), serde.Value.Int(3)])
+  println(v.to_json())
+  println(serde.parse_json(v.to_json()))
+  println(serde.parse_json(serde.Value.Float(2.0).to_json()))
+  Ok(())
+}

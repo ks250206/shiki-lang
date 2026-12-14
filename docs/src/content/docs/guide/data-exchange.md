@@ -43,7 +43,7 @@ mkdir reports
 
 ## CSV の列から型を決める
 
-`Csv.decode(text)` は `Result[Array[T], String]` を返します。`T` は列名に対応するフィールドを持つ構造体です。次の例では `?` でエラーを呼び出し元に返すため、変数には成功時の型を指定します。
+`Csv.decode(text)` は `Result[Array[T], String]` を返します。`T` は列名に対応するフィールドを持つ構造体です。次の例では `?` でエラーを呼び出し元に返すため、変数には成功時の型を指定します。入力の末尾の空行は読み飛ばします（途中の空行は列数が合わないので `Err` です）。
 
 ```shiki
 struct Measurement { name: String, voltage_v: F64, current_a: F64 }

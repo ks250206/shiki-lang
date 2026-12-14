@@ -1,0 +1,36 @@
+// gamma near zero, acosh below 1, correctly rounded mul_add, the F64 `**`
+// operator and NaN byte decoding give the same bits on every target.
+import std.math as math
+import std.bytes
+
+fn bits(r: Result[F64, String]) -> String {
+  match r {
+    Ok(v) => v.to_bits().to_string(),
+    Err(e) => e,
+  }
+}
+
+fn fma(x: F64, y: F64, z: F64) -> U64 { x.mul_add(y, z).to_bits() }
+
+fn main() effects { Console } {
+  for x in [-1.0e-300, -1.0e-17, -1.0e-10, -0.001, -0.9999999, -2.0000001, 1.0e-310, -1.0e-310, 4.9e-324, 100.5] {
+    println((x, bits(math.gamma(x)), bits(math.lgamma(x))))
+  }
+  println([(-3.0).acosh(), (-1.0e5).acosh(), (-1.0e300).acosh(), 0.5.acosh(), 1.0.acosh(), 2.0.acosh()])
+  println((fma(1.0e-200, -1.0e-200, 0.0), fma(-1.0e-200, 1.0e-200, -0.0), fma(1.0e-200, 1.0e-200, -0.0)))
+  println((fma(-5.0e-324, 0.25, 0.0), fma(5.0e-324, -0.5, 0.0), fma(1.0, -1.0, 1.0)))
+  println((F64.MAX.mul_add(2.0, F64.NEG_INFINITY), F64.MAX.mul_add(2.0, -F64.MAX), F64.INFINITY.mul_add(0.0, 1.0).is_nan()))
+  println(fma(7.304444451633005e-158, 1.6127513317340896e-153, -2.1455744769118775e-308))
+  println(fma(3.52523434539659e-148, 2.360070623192293e-160, -7.914694062915457e-308))
+  println((fma(0.1, 10.0, -1.0), fma(2.0, 3.0, 1.0), fma(1.0e308, 10.0, -1.0e308)))
+  let x = 1.1
+  for y in [25.0, -1.5, 0.37, 123.456, -0.5] {
+    println(((x ** y).to_bits(), x.pow(y).to_bits(), ((x + y) ** 2.5).to_bits()))
+  }
+  println(bytes.f32_from_le([1, 0, 128, 255]).map(fn(v: F64) { v.to_bits() }))
+  println(bytes.f64_from_le([1, 0, 0, 0, 0, 0, 240, 255]).map(fn(v: F64) { v.to_bits() }))
+  // Between -177 and -170.6 Γ(1 - x) overflows but Γ(x) is a (subnormal) F64.
+  for x in [-170.5, -170.7, -171.5, -175.5, -177.5, -180.5, -199.5, -250.5] {
+    println((x, bits(math.gamma(x))))
+  }
+}

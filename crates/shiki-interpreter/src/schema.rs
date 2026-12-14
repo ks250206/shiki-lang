@@ -269,10 +269,32 @@ impl Globals<'_> {
                 return Err(Diagnostic::new(
                     "SHK-T011",
                     span,
-                    format!("unsupported data type {ty}; use concrete, non-nested optional data"),
+                    unsupported_data(&ty.to_string()),
                 ));
             }
         })
+    }
+}
+
+/// SHK-T011 for a type with no data representation. Fixed-width numbers get
+/// a concrete replacement instead of the generic list.
+fn unsupported_data(ty: &str) -> String {
+    let fixed = [
+        "I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "F16", "BF16", "F32",
+    ];
+    if fixed.contains(&ty) {
+        let (wide, convert) = if ty.starts_with('F') || ty == "BF16" {
+            ("F64", "to_f64()")
+        } else {
+            ("Int", "to_int()")
+        };
+        format!(
+            "unsupported data type {ty}; declare the field as {wide} and convert with {convert} (data formats store 64-bit Int and F64)"
+        )
+    } else {
+        format!(
+            "unsupported data type {ty}; use Int, F64, Bool, String, Char, Option, arrays, tuples, Map[String, V], structs or enums"
+        )
     }
 }
 

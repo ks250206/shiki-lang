@@ -1,0 +1,7 @@
+// Task.sleep beyond the wait limit names the limit and the policy field on
+// every target (ADR 0136).
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.sleep(10001))
+  println(await Task.sleep(-1))
+  println(await Task.sleep(0))
+}

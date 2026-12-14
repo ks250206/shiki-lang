@@ -69,7 +69,7 @@ function localInference(op, args, span) {
   });
   if (!scores.every(Number.isFinite)) return err("non-finite attention score");
   const peak = Math.max(...scores);
-  const weights = scores.map(x => Math.exp(x - peak));
+  const weights = scores.map(x => fmExp(x - peak));
   const total = weights.reduce((a, b) => a + b, 0);
   const hidden = Array(width).fill(0);
   for (let j = 0; j < ids.length; ++j) {

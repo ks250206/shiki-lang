@@ -28,7 +28,7 @@ export function readPlot(text) {
       let bins
       for (const s of p.series) {
         if (!label(s.name) || !kinds.includes(s.kind) || !Array.isArray(s.x) || !Array.isArray(s.y) ||
-            s.x.length !== s.y.length || !s.x.length || s.x.length > 1024) return null
+            s.x.length !== s.y.length || !s.x.length || s.x.length > 65536) return null
         for (const k of ['x','y']) {
           const unit = k + '_unit'
           if (!label(s[unit]) || s[unit] !== p.series[0][unit] ||

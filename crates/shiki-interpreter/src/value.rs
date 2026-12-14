@@ -1665,6 +1665,12 @@ fn preview(value: &dyn fmt::Display) -> String {
     out.text
 }
 
+/// `called unwrap on Err("not found")`: the receiver, cut like an assertion
+/// operand, so the cause of the failure is visible.
+pub fn unwrap_failed(value: &dyn fmt::Display) -> String {
+    format!("called unwrap on {}", preview(value))
+}
+
 /// `assertion failed: left == right; left: 1, right: 2`.
 pub fn assertion_failed(op: &str, left: &dyn fmt::Display, right: &dyn fmt::Display) -> String {
     format!(
