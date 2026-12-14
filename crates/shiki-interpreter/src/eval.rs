@@ -1680,6 +1680,7 @@ impl Vm<'_> {
         }
         Ok(match n.text.as_str() {
             "@static" => crate::hooks::static_call(self, args, span)?,
+            "@cell" => crate::hooks::cell(self, args, span)?,
             "@iterate" => crate::hooks::iterate(args, span)?,
             id if self.globals.complex_constructor(id) => crate::science::complex(&args),
             "Char.from_int" => crate::basics::char_from_int(args[0].integer(), span)?,

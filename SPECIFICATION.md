@@ -349,7 +349,7 @@ GC を標準採用する。所有権・ライフタイム注釈を通常のプ�
 | --- | --- |
 | 数値、struct、ADT、Array、Map、Set | 値セマンティクス。代入や引数渡しによる観測可能な共有変更なし |
 | let mut | 局所束縛の再代入・値更新（フィールドと要素への代入を含む）。別束縛への波及なし |
-| Ref[T]/Cell[T] | 明示的な共有状態、同一性あり。State effect |
+| Cell[T] | 明示的な共有状態、同一性あり。State effect。中身はデータだけで、タスクへ渡せない（[ADR 0148](specification/0148-shared-mutable-cells.md)） |
 | Atomic/Mutex/Channel | 並行処理用の明示的共有 |
 | Slice/View | 寿命を GC で保持する読み取り専用ビューが既定 |
 | MutableView | スコープ限定・排他的アクセスを保証するアフィンな借用（後期） |

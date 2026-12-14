@@ -286,6 +286,7 @@ fn compare_execution_and_trap_spans() {
         "int-euclid",
         "aliasing-updates",
         "review-regressions",
+        "shared-cells",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

@@ -1,3 +1,4 @@
+mod cell;
 mod csv;
 mod discard;
 pub(crate) mod effects;
@@ -2669,7 +2670,7 @@ impl Checker<'_> {
                             .any(|(n, ..)| n == &name.text);
                         let message = if outer {
                             format!(
-                                "a closure captures '{0}' by value when it is created, so it cannot assign to it; return the new value from the closure and assign it outside (`{0} = f({0})`), or use a for loop",
+                                "a closure captures '{0}' by value when it is created, so it cannot assign to it; return the new value from the closure and assign it outside (`{0} = f({0})`), use a for loop, or share the value through a Cell (`let {0} = Cell.new(...)`, effect State)",
                                 name.text
                             )
                         } else {
@@ -3625,6 +3626,12 @@ impl Checker<'_> {
         {
             return Ok(result);
         }
+        if name.text == "Cell.new"
+            && local.is_none()
+            && !self.globals.functions.contains_key(&name.text)
+        {
+            return self.cell_new(name, args, hint, here);
+        }
         if !name.type_args.is_empty()
             && (local.is_some()
                 || (!self.globals.functions.contains_key(&name.text) && !enum_builtin))
@@ -4299,6 +4306,11 @@ impl Checker<'_> {
                     ),
                 ));
             }
+        }
+        if let Ty::Shared("Cell", payload) = self.inf.resolve(&ty)
+            && name.text != "to_string"
+        {
+            return self.cell_method(base, *payload, name, args, here);
         }
         let ty = match self.trait_method(base, &ty, name, args, hint, here)? {
             traits::Resolved::Done(result) => return Ok(result),

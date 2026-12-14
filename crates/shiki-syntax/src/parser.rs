@@ -64,6 +64,7 @@ pub const EFFECTS: &[&str] = &[
     "Process",
     "Random",
     "Serial",
+    "State",
     "Unsafe",
 ];
 
@@ -4726,6 +4727,7 @@ impl<'a> Parser<'a> {
                         | "Mutex"
                         | "Semaphore"
                         | "Atomic"
+                        | "Cell"
                         | "Dns"
                         | "Smtp"
                         | "Sys"

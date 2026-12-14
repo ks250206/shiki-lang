@@ -462,6 +462,8 @@ impl Inference {
             Ty::Result(ok, err) => self.fixed_payload(ok) || self.fixed_payload(err),
             // A tuple, or a user generic type (`Tree[U8]`, `W[U8]`).
             Ty::Named(_, items) => items.iter().any(|t| self.fixed_payload(t)),
+            // `Cell.new(200)` expected as `Cell[U8]` (ADR 0148).
+            Ty::Shared("Cell", item) => self.fixed_payload(item),
             _ => false,
         }
     }
@@ -471,7 +473,9 @@ impl Inference {
     pub fn fixed_payload(&self, t: &Ty) -> bool {
         match self.follow(t) {
             Ty::Fixed(_) => true,
-            Ty::Array(item) | Ty::Option(item) => self.fixed_payload(item),
+            Ty::Array(item) | Ty::Option(item) | Ty::Shared("Cell", item) => {
+                self.fixed_payload(item)
+            }
             Ty::Result(ok, err) => self.fixed_payload(ok) || self.fixed_payload(err),
             // A tuple, or a user generic type (`Tree[U8]`, `W[U8]`).
             Ty::Named(_, items) => items.iter().any(|t| self.fixed_payload(t)),
@@ -1656,6 +1660,17 @@ impl<'a> Globals<'a> {
                         ));
                     }
                 });
+            }
+            if name == "Cell" {
+                // A shared mutable cell (ADR 0148).
+                return match args.as_slice() {
+                    [t] => Ok(Ty::Shared("Cell", Box::new(resolve(t)?))),
+                    _ => Err(Diagnostic::new(
+                        "SHK-T002",
+                        span,
+                        "Cell expects one value type, as in Cell[Int]",
+                    )),
+                };
             }
             if let Some(kind) = ["Channel", "Mutex", "Atomic"]
                 .into_iter()

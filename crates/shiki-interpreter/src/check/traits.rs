@@ -415,7 +415,8 @@ impl Checker<'_> {
         let structural = text == "to_string"
             && args.is_empty()
             && match &ty {
-                Ty::Numeric(_) => true,
+                // A cell shows as `<Cell>` without reading it (ADR 0148).
+                Ty::Numeric(_) | Ty::Shared("Cell", _) => true,
                 Ty::Array(_)
                 | Ty::Sized(..)
                 | Ty::Option(_)

@@ -1028,6 +1028,71 @@ fn closures_capture_mutable_variables_by_value() {
 }
 
 #[test]
+fn cells_require_state_and_hold_data() {
+    let run = |src: &str| {
+        let program = load(src, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+        let mut out = vec![];
+        check(&program).unwrap().run(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let ok = "fn main() effects { Console, State } {\n  let c = Cell.new(1)\n  let d = c\n  [2, 3].iter().for_each(fn(x: Int) effects { State } { d.set(d.get() + x) })\n  let u: Cell[U8] = Cell.new(250)\n  u.update(fn(x: U8) { x + 5 })\n  println((c.get(), c.replace(0), c.get(), u.get(), c))\n}";
+    assert_eq!(run(ok), "(6, 6, 0, 255, <Cell>)\n");
+    // A user declaration named Cell keeps precedence.
+    let own = "struct Cell { x: Int }\nimpl Cell { fn new(x: Int) -> Cell { Cell { x: x } } }\nfn main() effects { Console } { println(Cell.new(2)) }";
+    assert_eq!(run(own), "Cell { x: 2 }\n");
+    for (body, code, needle) in [
+        ("let c = Cell.new(0)", "SHK-E001", "State effect"),
+        (
+            "let c = Cell.new(fn(x: Int) { x })",
+            "SHK-T007",
+            "a Cell holds data only",
+        ),
+        (
+            "let c = Cell.new(Cell.new(1))",
+            "SHK-T007",
+            "a Cell holds data only",
+        ),
+        (
+            "let c = Cell.new(1)\n  let b = c == c",
+            "SHK-T001",
+            "not defined for Cell[Int]",
+        ),
+        (
+            "let c = Cell.new(1)\n  c.sett(2)",
+            "SHK-N001",
+            "did you mean 'set'?",
+        ),
+        (
+            "let c = Cell.new(1)\n  let s = Json.encode(c)",
+            "SHK-T011",
+            "Cell[Int]",
+        ),
+        (
+            "let mut n = 0\n  [1].iter().for_each(fn(v: Int) { n += v })",
+            "SHK-T004",
+            "Cell.new",
+        ),
+    ] {
+        let src = if code == "SHK-E001" {
+            format!("fn main() {{\n  {body}\n}}")
+        } else {
+            format!("fn main() effects {{ State }} {{\n  {body}\n}}")
+        };
+        let (found, text) = message(&src);
+        assert_eq!(found, code, "{body}: {text}");
+        assert!(text.contains(needle), "{body}: {text}");
+    }
+    let generic = "fn keep[T](v: T) -> Cell[T] effects { State } { Cell.new(v) }\nfn main() {}";
+    let (code, text) = message(generic);
+    assert_eq!(code, "SHK-T007");
+    assert!(text.contains("T: Send"), "{text}");
+    let task = "async fn read(c: Cell[Int]) -> Int effects { Async, State } { c.get() }\nasync fn main() effects { Async, State } {\n  let c = Cell.new(0)\n  let pair = await Task.join(read(c), read(c))\n}";
+    let (code, text) = message(task);
+    assert_eq!(code, "SHK-T007");
+    assert!(text.contains("Send"), "{text}");
+}
+
+#[test]
 fn compound_assignment_through_operator_traits_rejects_indexed_targets() {
     let src = "struct V { x: Int }\nimpl Add for V {\n  type Output = V\n  fn add(self: Self, o: V) -> V { V { x: self.x + o.x } }\n}\nfn main() {\n  let mut vs = [V { x: 1 }]\n  vs[0] += V { x: 2 }\n}";
     let (code, text) = message(src);
