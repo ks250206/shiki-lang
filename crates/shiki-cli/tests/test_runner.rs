@@ -204,7 +204,8 @@ fn junit_and_lcov_reports() {
         ],
     );
     assert_eq!(out.status.code(), Some(1), "{out:?}");
-    assert_eq!(out.stdout, "a < b & \u{1}\n".as_bytes());
+    // The passing test's output is captured (ADR 0131), but still reported.
+    assert_eq!(out.stdout, b"");
     let xml = fs::read_to_string(dir.path().join("report.xml")).unwrap();
     assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites name=\"shiki test\" tests=\"2\" failures=\"1\" errors=\"0\" skipped=\"0\" time=\""), "{xml}");
     assert!(
@@ -736,4 +737,24 @@ fn directory_runs_name_tests_like_file_runs_and_record_failures() {
         Some("0 test(s) passed, 1 failed: account.deposit.account/keeps[1]; 1 skipped"),
         "{failed:?}"
     );
+}
+
+/// Like cargo test, the output of a passing test is captured and the
+/// output of a failing test is shown before its diagnostic; --no-capture
+/// streams everything (ADR 0131).
+#[test]
+fn output_of_passing_tests_is_captured() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("t.shiki"),
+        "@test\nfn quiet() effects { Console } {\n  println(\"pass\")\n}\n\n@test\nfn loud() effects { Console } {\n  println(\"fail\")\n  assert 1 == 2\n}\n",
+    )
+    .unwrap();
+    let out = shiki(dir.path(), &["test", "t.shiki"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.stdout, b"fail\n");
+    let out = shiki(dir.path(), &["test", "t.shiki", "--no-capture"]);
+    assert_eq!(out.stdout, b"pass\nfail\n");
+    let out = shiki(dir.path(), &["run", "t.shiki", "--no-capture"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
 }

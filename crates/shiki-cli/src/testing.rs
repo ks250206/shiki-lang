@@ -39,12 +39,16 @@ pub(crate) struct Options {
     /// Write LCOV line coverage to this file.
     #[cfg(not(target_family = "wasm"))]
     pub lcov: Option<PathBuf>,
+    /// Stream every test's output as it runs instead of showing only the
+    /// output of failed tests.
+    pub no_capture: bool,
 }
 
 impl Options {
     /// Whether any test-only option was given.
     pub fn any(&self) -> bool {
-        let common = self.filter.is_some() || self.update || self.junit.is_some();
+        let common =
+            self.filter.is_some() || self.update || self.junit.is_some() || self.no_capture;
         #[cfg(not(target_family = "wasm"))]
         return common || self.failed || self.watch || self.lcov.is_some();
         #[cfg(target_family = "wasm")]
@@ -242,13 +246,17 @@ pub(crate) fn run(
         }
         let mut output = vec![];
         let started = Instant::now();
-        let result = {
+        // Like cargo test, keep the output of a test and show it only when
+        // the test fails; --no-capture streams it (ADR 0131).
+        let result = if options.no_capture {
             let mut lock = stdout.lock();
             let mut tee = Tee {
                 out: &mut lock,
                 copy: options.junit.as_ref().map(|_| &mut output),
             };
             checked.run_test_case(case, &mut tee, &run_options)
+        } else {
+            checked.run_test_case(case, &mut output, &run_options)
         };
         let duration = started.elapsed();
         let (snapshot, failure) = match result {
@@ -269,6 +277,10 @@ pub(crate) fn run(
             ),
         };
         if let Some(failure) = &failure {
+            if !options.no_capture && !output.is_empty() {
+                let mut lock = stdout.lock();
+                let _ = lock.write_all(&output).and_then(|()| lock.flush());
+            }
             print_failure(case, failure, sources, json);
         }
         outcomes.push(Outcome {

@@ -43,6 +43,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki run file.shiki --target native` | ホスト用にコンパイルして実行 |
 | `shiki test file.shiki` | 検査後に `@test` 付き関数を実行。テストが 1 つも無ければ `no tests found` と表示（終了コード 0） |
 | `shiki test --filter TEXT` / `--failed` | [名前に `TEXT` を含むテスト、前回失敗したテストだけを実行](../../guide/contracts/#テストを選んで実行する) |
+| `shiki test --no-capture` | 成功したテストの出力も表示（既定では失敗したテストの出力だけを表示） |
 | `shiki test -u` / `--update-snapshots` | [一致しないスナップショットを書き換える](../../guide/contracts/#スナップショットテスト) |
 | `shiki test --timeout-ms N` | [各テストと前後処理の実行時間の上限を変える（既定は 10000 ms）](../../guide/contracts/#非同期テストとタイムアウト) |
 | `shiki test --watch` | ファイルの変更を監視してテストを再実行 |

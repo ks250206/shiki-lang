@@ -278,7 +278,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin] [-- 
        shiki check [file.shiki|directory] [--all] [--format json]
        shiki <run|test> [file.shiki|directory] [--format json]
        shiki test [file.shiki|directory] [--filter TEXT] [--failed] [-u|--update-snapshots]
-                 [--timeout-ms N] [--watch] [--coverage-lcov FILE] [--junit FILE]
+                 [--timeout-ms N] [--watch] [--coverage-lcov FILE] [--junit FILE] [--no-capture]
        shiki prove [file.shiki|directory] [--timeout-ms N] [--format json]
        shiki <check|run|test|build> [file.shiki|directory] --profile typed|checked
        shiki <check|prove> [file.shiki|directory] --profile verified|strict
@@ -575,6 +575,7 @@ fn command() -> ExitCode {
                 tests.filter = Some(text);
             }
             "-u" | "--update-snapshots" if !tests.update => tests.update = true,
+            "--no-capture" if !tests.no_capture => tests.no_capture = true,
             "--junit" if tests.junit.is_none() => {
                 let Some(path) = args.next().filter(|p| !p.is_empty() && !p.starts_with('-'))
                 else {
@@ -1488,6 +1489,7 @@ const OPTIONS: &[&str] = &[
     "--timeout-ms",
     "--all",
     "--filter",
+    "--no-capture",
     "--failed",
     "--update-snapshots",
     "--watch",

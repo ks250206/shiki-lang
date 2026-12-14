@@ -1,6 +1,6 @@
-# ADR 0131 — パッケージの検査とテストは src/ のすべてのモジュールを対象にし、テスト名をそろえる
+# ADR 0131 — パッケージの検査とテストは src/ のすべてのモジュールを対象にし、テスト名と出力、成果物の置き場所をそろえる
 
-採用。対象は `shiki check`・`shiki test` のパッケージとディレクトリの扱い、テスト名、JUnit XML、`--failed` の記録。言語の構文、型検査、実行時の意味は変えない。
+採用。対象は `shiki check`・`shiki test` のパッケージとディレクトリの扱い、テスト名、テストの出力、JUnit XML、`--failed` の記録、パッケージの `shiki build` の出力先と `shiki new` が作るファイル、TypeScript の型宣言。言語の構文、型検査、実行時の意味は変えない。
 
 ```text
 my-lib/
@@ -23,6 +23,8 @@ $ shiki test tests
 
 - パッケージの `shiki check` と `shiki test` はエントリー（`src/main.shiki`、なければ `src/lib.shiki`）から `import` でたどれるモジュールだけを読み込んでいた。まだどこからも使っていないモジュールの型の誤りや `@test` は、`shiki check` が成功し `shiki test` が数えないまま見落とされた（#209）。
 - テスト名は `グループ/モジュール.関数` の順に組み立てていたため、同じテストがファイル指定では `account/keeps_balance[1]`、ディレクトリ指定では `account/account.deposit.keeps_balance[1]` になった。ファイル指定で使える `--filter account/keeps` がディレクトリ指定では一致せず、JUnit の `classname` はファイル名とグループ（`deposit.account`）、`name` はモジュール付きの関数名で、どちらとも食い違っていた（#212）。
+- 成功したテストの `println` もそのまま表示され、多数のテストの出力に失敗の診断が埋もれた（#224）。
+- パッケージの `shiki build` は成果物を `src/main.wasm` や `src/lib.js` のようにソースの隣に書き、ソースの木を汚した。`shiki new` は `.gitignore` を作らなかった。`--bindings typescript` の `index.d.ts` は引数名が `arg0`・`arg1`、`///` の説明がなく、`package.json` の名前は常に `shiki-lib` だった（#224）。
 - `shiki.toml` のないディレクトリのテストは、記録のキーに実在しないエントリーのパス（`DIR/(directory)`）を正規化しようとして失敗し、`--failed` が「キャッシュの場所がない」という誤った理由で止まった（#210）。
 
 ## 決定
@@ -32,7 +34,15 @@ $ shiki test tests
 - **JUnit**: `testcase` の `classname` は宣言したモジュール（エントリーではファイル名から拡張子を除いたもの）とグループを `.` でつないだもの、`name` は関数名とケース番号とする。
 - **`--failed` の記録**: エントリーのファイルがない場合は、親のディレクトリを正規化してファイル名をつないだパスを記録のキーにする。`shiki.toml` のないディレクトリでも失敗したテストを記録し、`--failed` で再実行できる。
 
+- **出力の捕捉**: テストの実行中の出力は既定で捕捉し、成功したテストの出力は表示しない。失敗したテストの出力は、その診断の前に標準出力へ出す。`--no-capture` で従来どおり実行しながら表示する。`--junit` の `system-out` には成否によらず出力を記録する。
+- **成果物の出力先**: パッケージ（`shiki.toml` があり、ファイルを指定しない場合）で `-o` を付けずに `shiki build` を実行すると、成果物を `shiki.toml` と同じ階層の `target/` に、エントリーと同じ名前で書く（`target/main.wasm`、`target/lib.js` と `target/lib.js.map`）。`target/` がなければ作る。`-o` を付けたときと単体ファイルは従来どおり。
+- **`.gitignore`**: `shiki new` と `shiki init` は `/target/` を書いた `.gitignore` を作る。すでにあれば変更しない。`git init` は行わない。
+- **TypeScript の型宣言**: `index.d.ts` の引数名は Shiki の引数名とする。TypeScript・JavaScript の予約語（と `host` 引数との衝突を避けるため `host`）や ASCII の識別子でない名前は従来どおり `arg0` のような位置の名前にする。関数の直前の `///` コメントは JSDoc（`/** ... */`）にする。パッケージでは `package.json` の `name` を `shiki.toml` のパッケージ名にする。
+
 ## 互換性
+
+- 成功したテストの出力を見ていた利用者は `--no-capture` を付ける。
+- パッケージの成果物を `src/` から読んでいたスクリプトは `target/` を読むか、`-o` で場所を指定する。
 
 - これまで成功していたパッケージの `shiki check` が、使っていないモジュールの誤りで失敗するようになりうる。誤りを直すか、ファイルを `src/` の外に移す。
 - グループの中にあるテストを `import` 経由（ディレクトリやパッケージ）で実行したときの名前が変わる。`--failed` の記録にある旧名は一致しないため、最初の 1 回は記録がない場合と同じく何も実行しない。JUnit を読む CI の `classname` と `name` も変わる。
