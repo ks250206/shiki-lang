@@ -211,13 +211,14 @@ pub extern "C" fn shiki_notebook_update() {
         static BOOK: RefCell<Notebook> = RefCell::default();
     }
     let process = || -> Result<Value> {
-        // JSON escaping can expand a 64 KiB source by a factor of six.
+        // Allow JSON escaping of 512 KiB of source plus approvals and module paths.
+        const MAX_REQUEST: usize = 4 * 1024 * 1024;
         let mut input = Vec::new();
         io::stdin()
-            .take(409601)
+            .take(MAX_REQUEST as u64 + 1)
             .read_to_end(&mut input)
             .map_err(|e| e.to_string())?;
-        if input.len() > 409600 {
+        if input.len() > MAX_REQUEST {
             return Err("notebook request too large".into());
         }
         let msg: Value = serde_json::from_slice(&input).map_err(|_| "invalid notebook request")?;

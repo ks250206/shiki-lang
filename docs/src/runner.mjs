@@ -1,14 +1,18 @@
 import { ConsoleStdout, Directory, File, OpenFile, PreopenDirectory, WASI } from '@bjorn3/browser_wasi_shim'
 
+const programBudget = {sourceKiB: 64, outputKiB: 64}
+const notebookBudget = {sourceKiB: 512, outputKiB: 2048}
+
 // The CLI sees only the in-memory files for this run.
-export async function execute(module, files, mode, target = 'main.shiki') {
+export async function execute(module, files, mode, target = 'main.shiki', notebook = false) {
+  const budget = notebook && (mode === 'fmt' || mode === 'check') ? notebookBudget : programBudget
   const root = new Directory([])
   const encoder = new TextEncoder()
   let inputSize = 0
   for (const [path, source] of Object.entries(files)) {
     const bytes = encoder.encode(source)
     inputSize += bytes.length
-    if (inputSize > 65536) throw new Error('ソースの合計は 64 KiB までです。')
+    if (inputSize > budget.sourceKiB * 1024) throw new Error(`ソースの合計は ${budget.sourceKiB} KiB までです。`)
     const parts = path.split('/')
     const name = parts.pop()
     let dir = root
@@ -22,7 +26,7 @@ export async function execute(module, files, mode, target = 'main.shiki') {
   let size = 0
   const stream = (i) => new ConsoleStdout(bytes => {
     size += bytes.length
-    if (size > 65536) throw new Error('出力が 64 KiB を超えたため停止しました。')
+    if (size > budget.outputKiB * 1024) throw new Error(`出力が ${budget.outputKiB} KiB を超えたため停止しました。`)
     output[i].push(bytes.slice())
   })
   const args = mode === 'fmt' ? ['shiki', 'fmt', '--stdout', target] : ['shiki', mode, 'main.shiki']
@@ -57,7 +61,7 @@ export async function createNotebook(module) {
   let size, output
   const stream = new ConsoleStdout(bytes => {
     size += bytes.length
-    if (size > 65536) throw new Error('セルの出力の合計が 64 KiB を超えました。')
+    if (size > notebookBudget.outputKiB * 1024) throw new Error(`セルの出力の合計が ${notebookBudget.outputKiB} KiB を超えました。`)
     output.push(bytes.slice())
   })
   const fds = [null, stream, stream]
@@ -69,7 +73,7 @@ export async function createNotebook(module) {
     let length = 0
     for (const [path, text] of Object.entries(files)) {
       length += encoder.encode(text).length
-      if (length > 65536) throw new Error('ソースの合計は 64 KiB までです。')
+      if (length > notebookBudget.sourceKiB * 1024) throw new Error(`ソースの合計は ${notebookBudget.sourceKiB} KiB までです。`)
       if (path !== 'main.shiki') modules[path.replace(/\.shiki$/, '').replaceAll('/', '.')] = text
     }
     const input = encoder.encode(JSON.stringify({source: files['main.shiki'], modules, approve}))

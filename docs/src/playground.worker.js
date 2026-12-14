@@ -1,13 +1,13 @@
 import { createNotebook, execute } from './runner.mjs'
 
 let notebook
-self.onmessage = async ({data: {module, files, mode, target, approve}}) => {
+self.onmessage = async ({data: {module, files, mode, target, approve, notebookMode}}) => {
   try {
     if (mode === 'notebook') {
       notebook ??= await createNotebook(module)
       self.postMessage(await notebook(files, approve))
     } else {
-      self.postMessage(await execute(module, files, mode, target))
+      self.postMessage(await execute(module, files, mode, target, notebookMode))
     }
   } catch (e) {
     // Discard the worker on traps. A failed check in contrast is a normal

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 /// Function cells per notebook (ADR 0101). Each cell still runs under its
 /// own deadline and output cap, so the bound limits one update's work.
-pub const MAX_CELLS: usize = 1024;
+pub const MAX_CELLS: usize = 4096;
 /// Content-addressed results kept across updates, evicted least recently used.
 const CACHE_ENTRIES: usize = 4096;
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -392,7 +392,7 @@ impl Notebook {
     /// bindings and the values of the cells it calls) has no cached result.
     pub fn run(&mut self, src: &str, opts: Options<'_>) -> Fallible<Vec<Cell>> {
         use crate::Ty;
-        let problem = |s, m| Diagnostic::new("SHK-N005", s, m);
+        let problem = |s, m: &str| Diagnostic::new("SHK-N005", s, m);
         let modules = &opts.modules;
         if modules.len() > 128 || modules.keys().any(|name| name.starts_with("std.")) {
             return Err(problem(
@@ -434,7 +434,7 @@ impl Notebook {
         {
             return Err(problem(
                 Span::default(),
-                "notebooks support up to 1024 function cells only",
+                &format!("notebooks support up to {MAX_CELLS} function cells only"),
             ));
         }
         // Top-level constants, type aliases, effects, and macros can alter a
@@ -472,6 +472,27 @@ impl Notebook {
         }
         let funcs = &program.functions[..count];
         let display = |name: &str| name.strip_prefix("@::").unwrap_or(name).to_owned();
+        // Keep structured results as values so dependent cells can use
+        // match and ? without losing the original Ok/Err or Some/None.
+        fn displayable(ty: &Ty) -> bool {
+            match ty {
+                Ty::Int
+                | Ty::Unit
+                | Ty::Fixed(_)
+                | Ty::Narrow(_)
+                | Ty::F64
+                | Ty::String
+                | Ty::Char
+                | Ty::Bool
+                | Ty::Numeric(_) => true,
+                Ty::Result(ok, err) => displayable(ok) && displayable(err),
+                Ty::Option(t) | Ty::Array(t) => displayable(t),
+                Ty::Named(name, items) if name == shiki_syntax::TUPLE => {
+                    items.iter().all(displayable)
+                }
+                _ => false,
+            }
+        }
         let mut pending = BTreeMap::new();
         let mut edges = HashMap::new();
         for f in funcs {
@@ -484,71 +505,79 @@ impl Notebook {
                     .labels
                     .iter()
                     .any(|e| !CELL_EFFECTS.contains(&e.as_str()))
-                || !matches!(
-                    result,
-                    Ty::Int
-                        | Ty::Unit
-                        | Ty::Fixed(_)
-                        | Ty::Narrow(_)
-                        | Ty::F64
-                        | Ty::String
-                        | Ty::Char
-                        | Ty::Bool
-                        | Ty::Numeric(_)
-                )
+                || !displayable(result)
             {
                 return Err(problem(
                     f.name.span,
                     if cfg!(target_family = "wasm") {
-                        "expected a nullary scalar or scientific cell with at most Console"
+                        "expected a parameterless cell returning a scalar, scientific value, tuple, Array, Option or Result with at most Console"
                     } else {
-                        "expected a nullary scalar or scientific cell without Unsafe or custom effects"
+                        "expected a parameterless cell returning a scalar, scientific value, tuple, Array, Option or Result without Unsafe or custom effects"
                     },
                 ));
             }
             edges.insert(name.clone(), BTreeSet::new());
         }
-        // f depends on g when a resolved reference to g lies inside f. Look
-        // up each cell's references once and find the enclosing cell by
-        // position, so large notebooks stay near linear.
+        // Resolve all dependencies in one pass over the checked bindings.
+        let by_span = funcs
+            .iter()
+            .map(|f| (f.name.span, &f.name.text))
+            .collect::<HashMap<_, _>>();
         let mut ranges = funcs
             .iter()
             .map(|f| (f.name.span.start, f.body.span.end, &f.name.text))
             .collect::<Vec<_>>();
         ranges.sort_unstable();
-        for g in funcs {
-            for site in checked.references(g.name.span) {
+        for (site, target) in checked.resolved_bindings() {
+            if site.file != 0 || site == target {
+                continue;
+            }
+            if let Some(&g) = by_span.get(&target) {
                 let at = ranges.partition_point(|r| r.0 <= site.start);
-                if site.file == 0
-                    && let Some(&(_, end, f)) = at.checked_sub(1).map(|i| &ranges[i])
+                if let Some(&(_, end, f)) = at.checked_sub(1).map(|i| &ranges[i])
                     && site.end <= end
                 {
-                    edges.get_mut(f).unwrap().insert(g.name.text.clone());
+                    edges.get_mut(f).unwrap().insert(g.clone());
                 }
             }
         }
+        // Preserve alphabetical tie breaking without scanning every remaining
+        // cell after each step. Reject cycles before any approved effect runs.
+        let mut ready = BTreeSet::new();
+        let mut dependents = HashMap::<&String, Vec<&String>>::new();
         for (name, deps) in &edges {
-            pending.insert(name.clone(), deps.clone());
+            pending.insert(name, deps.len());
+            if deps.is_empty() {
+                ready.insert(name.clone());
+            }
+            for dep in deps {
+                dependents.entry(dep).or_default().push(name);
+            }
         }
-        if opts
-            .approved
-            .iter()
-            .any(|n| !pending.keys().any(|key| display(key) == *n))
-        {
-            return Err(problem(Span::default(), "unknown cell approval"));
+        if !opts.approved.is_empty() {
+            let names = edges
+                .keys()
+                .map(|key| display(key))
+                .collect::<BTreeSet<_>>();
+            if opts.approved.iter().any(|n| !names.contains(n)) {
+                return Err(problem(Span::default(), "unknown cell approval"));
+            }
         }
-        // Reject cycles before running even approved effects.
-        let mut order = vec![];
-        while !pending.is_empty() {
-            let Some((name, _)) = pending.iter().find(|(_, deps)| deps.is_empty()) else {
-                return Err(problem(Span::default(), "cyclic cell dependency"));
-            };
-            let name = name.clone();
-            pending.remove(&name);
-            for deps in pending.values_mut() {
-                deps.remove(&name);
+        let mut order = Vec::with_capacity(count);
+        while let Some(name) = ready.pop_first() {
+            if let Some(users) = dependents.get(&name) {
+                for user in users {
+                    let remaining = pending.get_mut(*user).unwrap();
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        ready.insert((*user).clone());
+                    }
+                }
             }
             order.push(name);
+        }
+        if order.len() != count {
+            return Err(problem(Span::default(), "cyclic cell dependency"));
         }
         let mut rows = vec![];
         let mut values = Scope::new();

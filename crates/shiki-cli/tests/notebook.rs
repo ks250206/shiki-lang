@@ -793,7 +793,7 @@ console.log(JSON.stringify({
 }
 
 #[test]
-fn notebooks_take_more_than_128_cells_up_to_1024() {
+fn notebooks_accept_4096_cells_and_reject_one_more() {
     let chain = |n: usize| {
         let mut src = String::from("fn c0() -> Int { 0 }\n");
         for i in 1..n {
@@ -802,7 +802,7 @@ fn notebooks_take_more_than_128_cells_up_to_1024() {
         src
     };
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("big.shiki"), chain(300)).unwrap();
+    fs::write(dir.path().join("big.shiki"), chain(4096)).unwrap();
     let start = Instant::now();
     let out = Command::new(SHIKI)
         .current_dir(dir.path())
@@ -815,17 +815,17 @@ fn notebooks_take_more_than_128_cells_up_to_1024() {
         String::from_utf8_lossy(&out.stderr)
     );
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["cells"].as_array().unwrap().len(), 300);
-    assert_eq!(cell(&report, "c299")["value"], "299");
+    assert_eq!(report["cells"].as_array().unwrap().len(), 4096);
+    assert_eq!(cell(&report, "c4095")["value"], "4095");
     assert!(start.elapsed() < Duration::from_secs(60));
-    fs::write(dir.path().join("big.shiki"), chain(1025)).unwrap();
+    fs::write(dir.path().join("big.shiki"), chain(4097)).unwrap();
     let out = Command::new(SHIKI)
         .current_dir(dir.path())
         .args(["notebook", "big.shiki"])
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("up to 1024 function cells"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("up to 4096 function cells"));
 }
 
 #[test]

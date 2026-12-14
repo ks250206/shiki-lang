@@ -25,6 +25,30 @@ async function serveGuide(page, rejectWasm = () => false) {
   })
 }
 
+test('switching the ndarray project to Notebook retains code and runs after approval', async t => {
+  const executablePath = process.env.CHROME_BIN ||
+    execFileSync('sh', ['-c', 'command -v google-chrome || command -v chromium'], {encoding:'utf8'}).trim()
+  const browser = await chromium.launch({executablePath})
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  await serveGuide(page)
+  await page.goto(base + 'playground/?example=ndarray')
+  const editor = page.locator('.cm-content')
+  await editor.waitFor()
+  const before = await editor.textContent()
+  await page.locator('#book-mode').click()
+  assert.equal(await page.locator('#samples').inputValue(), 'ndarray')
+  assert.equal(await editor.textContent(), before)
+  await page.locator('#run').click()
+  const results = page.locator('#book-output')
+  await results.getByRole('checkbox').check()
+  await results.locator('.approve').click()
+  await results.locator('[data-cell="main"][data-status="computed"]').waitFor()
+  assert.match(await results.textContent(), /\[13, 26, 12, 25, 11, 24\]/)
+  await page.locator('#program-mode').click()
+  assert.equal(await editor.textContent(), before)
+})
+
 test('Notebook mode handles edits, approvals, charts and switching back to a program', async t => {
   const executablePath = process.env.CHROME_BIN ||
     execFileSync('sh', ['-c', 'command -v google-chrome || command -v chromium'], {encoding:'utf8'}).trim()
