@@ -465,10 +465,12 @@ function display(value) {
   }
   if (value.dtype) return displayTensor(value);
   if (value.tag) {
+    // A struct-like variant shows its hidden payload struct `E@V` as `V { .. }` (ADR 0120).
+    if (value.fields.length === 1 && value.fields[0]?.name?.includes("@")) return display(value.fields[0]);
     const name = value.tag === "@tuple" ? "" : value.tag.split("::").at(-1);
     return name + (value.fields.length ? "(" + value.fields.map(display).join(", ") + ")" : "");
   }
-  if (value.name) return value.name.split("::").at(-1) + " { " +
+  if (value.name) return value.name.split("::").at(-1).split("@").at(-1) + " { " +
     Object.keys(value.fields).sort(compare).map(k => k + ": " + display(value.fields[k])).join(", ") + " }";
   return "<iterator>";
 }

@@ -93,7 +93,8 @@ struct_decl   = "struct", ident, [ generics ], "{",
 field         = [ "pub" ], ident, ":", type, sep ;
 invariant     = "invariant", expr, sep ;
 enum_decl     = "enum", ident, [ generics ], "{", { variant, sep }, "}" ;
-variant       = ident, [ "(", type, { ",", type }, ")" ] ;
+variant       = ident, [ "(", type, { ",", type }, ")"
+                       | "{", [ ident, ":", type, { sep, ident, ":", type } ], "}" ] ;
 type_decl     = "type", ident, [ generics ], "=", type,
                 [ "where", expr ], sep
               | "newtype", ident, [ generics ], "=", type,
@@ -316,7 +317,7 @@ fn main() effects { Console } {
 }
 ~~~
 
-- struct は原則値型。フィールド公開は個別に指定し、invariant がある型の構築・変更は検査済み経路のみ。`let mut` の変数ではフィールドや要素を経由した場所に代入でき（`p.a.xs[i].b += 1`）、`S { f: v, ..base }` は指定以外のフィールドを `base` から写した新しい値を作る。`p.f = v` は `p = S { f: v, ..p }` と同じ規則に従い、invariant がある型、他モジュールの非公開フィールドを持つ型、定義モジュール外のアフィン型には使えない。添字を左から評価・範囲検査し、次に右辺を評価して書き込む（[ADR 0088](specification/0088-struct-field-updates.md)）。フィールド宣言に純粋な既定値（`tol: F64 = 1e-8`）を書け、`S { tol: 1e-6, .. }` と `S { .. }` で省略したフィールドを既定値で埋められる。全フィールドに既定値を持つ非アフィン構造体は標準トレイト `Default` を自動で実装し、`invariant` を持つ構造体の既定値の組はコンパイル時に不変条件を検証する（[ADR 0111](specification/0111-struct-default-field-values.md)）。enum はタグ付き和型で positional payload を持ち、record payload は後期機能。
+- struct は原則値型。フィールド公開は個別に指定し、invariant がある型の構築・変更は検査済み経路のみ。`let mut` の変数ではフィールドや要素を経由した場所に代入でき（`p.a.xs[i].b += 1`）、`S { f: v, ..base }` は指定以外のフィールドを `base` から写した新しい値を作る。`p.f = v` は `p = S { f: v, ..p }` と同じ規則に従い、invariant がある型、他モジュールの非公開フィールドを持つ型、定義モジュール外のアフィン型には使えない。添字を左から評価・範囲検査し、次に右辺を評価して書き込む（[ADR 0088](specification/0088-struct-field-updates.md)）。フィールド宣言に純粋な既定値（`tol: F64 = 1e-8`）を書け、`S { tol: 1e-6, .. }` と `S { .. }` で省略したフィールドを既定値で埋められる。全フィールドに既定値を持つ非アフィン構造体は標準トレイト `Default` を自動で実装し、`invariant` を持つ構造体の既定値の組はコンパイル時に不変条件を検証する（[ADR 0111](specification/0111-struct-default-field-values.md)）。enum はタグ付き和型で、positional payload（`Circle(F64)`）か名前付きフィールドの payload（`Rect { w: F64, h: F64 }`）を持つ。後者は `Shape.Rect { w: 1.0, h: 2.0 }` で構築し、構造体のパターン `Shape.Rect { w, .. }` で分解する（[ADR 0120](specification/0120-record-variants-and-nested-functions.md)）。
 - メソッドは impl で定義する。receiver に対する参照・所有権注釈は通常不要。ADT のメソッドも同様。trait は関連型（`type Item`、`Self.Item`、`T.Item`）と既定実装（本体を持つトレイトのメソッド）を持ち、`impl From[Int] for Meters` のように型引数を持つトレイトを実装できる。標準トレイト `Eq`・`Hash`・`Ord`・`Display`・`Default`・`From`/`TryFrom`・`Parse`・`Iterator`/`IntoIterator`・演算子・`Error` と、構造体・列挙型の宣言に付ける `@derive(Eq, Hash, Ord, Default, Display)` は [ADR 0104](specification/0104-standard-traits-and-derive.md) に従う。`F64` は `Ord`・`Hash` を持たず、`?` は `From` でエラーを変換しない。標準トレイトは prelude の名前を増やさず、同名の利用者のトレイトが優先する。固有の `impl P` に書いた `self` のない関数は関連関数で、`P.new(...)`・`Self.new(...)`・取り込んだモジュールからは `geo.P.new(...)` と呼ぶ（[ADR 0119](specification/0119-associated-functions-and-traits.md)）。孤児規則: trait または対象型が当該パッケージに属する実装のみ原則許可。
 - パッケージはバージョン管理単位、モジュールは名前解決単位、名前空間はドット区切り。ファイルとモジュールの対応は src/foo/bar.shiki → foo.bar を既定にする。循環 import は初期版で禁止。値初期化は依存グラフで決まり、トップレベル副作用は原則禁止。const のみコンパイル時評価。
 - import は明示的。prelude を最小化（基本型、Option/Result、基本トレイト等）。名前衝突は明示修飾または as で解消。グロブ import は限定的または lint。

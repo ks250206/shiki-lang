@@ -1,0 +1,10 @@
+6
+Rect { h: 3, w: 2 }
+true
+8
+Labeled { id: 7, side: 2 }
+2
+[1, 2, 5, 8]
+3
+[Plain, At { x: 1, y: 9 }, At { x: 2, y: 1 }]
+Some(1)

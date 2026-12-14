@@ -220,6 +220,7 @@ fn compare_execution_and_trap_spans() {
         "struct-defaults",
         "patterns",
         "associated-functions",
+        "record-variants",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

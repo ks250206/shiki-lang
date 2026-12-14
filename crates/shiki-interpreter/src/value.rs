@@ -544,6 +544,11 @@ impl fmt::Display for Value {
                 }
                 f.write_str("]")
             }
+            // A struct-like variant shows its hidden payload struct
+            // `E@V` as `V { .. }` (ADR 0120).
+            Self::Variant(_, args, _) if matches!(&args[..], [Self::Record(name, _, _)] if name.contains('@')) => {
+                args[0].fmt(f)
+            }
             Self::Variant(tag, args, _) => {
                 if tag != shiki_syntax::TUPLE {
                     f.write_str(tag.rsplit("::").next().unwrap())?;
@@ -565,7 +570,8 @@ impl fmt::Display for Value {
                 f.write_str(exact_text(fields))
             }
             Self::Record(name, fields, _) => {
-                write!(f, "{} {{ ", name.rsplit("::").next().unwrap())?;
+                let name = name.rsplit("::").next().unwrap();
+                write!(f, "{} {{ ", name.rsplit('@').next().unwrap())?;
                 for (i, (key, value)) in fields.iter().enumerate() {
                     if i != 0 {
                         f.write_str(", ")?;

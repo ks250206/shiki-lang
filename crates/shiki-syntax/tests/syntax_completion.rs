@@ -643,3 +643,31 @@ fn associated_functions_become_module_functions() {
     assert!(matches!(&new.body.kind, ExprKind::Block(_, Some(e))
         if matches!(&e.kind, ExprKind::Call(c, _) if c.text == "C@make")));
 }
+
+#[test]
+fn struct_like_variants_carry_a_hidden_payload_struct() {
+    let p = parse(
+        "pub enum E[T] { A, B { x: T, y: Int } }\nfn f(e: E[Int]) -> Int { match e { E.B { x, .. } => x, B { y, x: _ } => y, _ => 0 } }\nfn g() -> E[Int] { B { x: 1, y: 2 } }\n",
+    )
+    .unwrap();
+    let payload = p.structs.iter().find(|s| s.name.text == "E@B").unwrap();
+    assert!(payload.name.public && payload.fields.iter().all(|(n, _)| n.public));
+    assert_eq!(payload.generics.len(), 1);
+    assert!(
+        matches!(&p.enums[0].variants[1].1[..], [Type::Named(n, args)] if n.text == "E@B" && args.len() == 1)
+    );
+    let f = p.functions.iter().find(|f| f.name.text == "f").unwrap();
+    let ExprKind::Block(_, Some(m)) = &f.body.kind else {
+        panic!()
+    };
+    let ExprKind::Match(_, arms) = &m.kind else {
+        panic!()
+    };
+    for arm in &arms[..2] {
+        assert!(matches!(&arm.pattern.kind, PatKind::Variant(v, inner)
+            if v.text == "E.B" && matches!(&inner[..], [Pattern { kind: PatKind::Struct(s, _, _), .. }] if s.text == "E@B")));
+    }
+    let g = p.functions.iter().find(|f| f.name.text == "g").unwrap();
+    assert!(matches!(&g.body.kind, ExprKind::Block(_, Some(e))
+        if matches!(&e.kind, ExprKind::Call(c, args) if c.text == "E.B" && args.len() == 1)));
+}

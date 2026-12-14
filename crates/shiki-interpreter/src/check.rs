@@ -4259,7 +4259,7 @@ impl Checker<'_> {
                 n.span,
                 format!(
                     "this pattern does not list field '{missing}' of {}; match it or end the pattern with '..'",
-                    display_name(&n.text)
+                    display_name(&n.text).replace('@', ".")
                 ),
             ));
         }

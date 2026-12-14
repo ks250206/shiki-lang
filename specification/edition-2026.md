@@ -35,7 +35,7 @@ derive     = "@" "derive" "(" nonempty(id) ")" [sep]
 typeParams = "[" nonempty(id | constParam) "]"
 constParam = "const" id ":" "Nat"
 field      = [ "pub" ] parameter [ "=" expr ]
-variant    = id [ "(" list(type) ")" ]
+variant    = id [ "(" list(type) ")" | "{" members(id ":" type) "}" ]
 function   = "fn" id [ "[" nonempty(generic) "]" ] signature { contract sep } block
 generic    = constParam | id [ ":" ref { "+" ref } ]
 typeArgs   = "[" nonempty(type | decimal) "]"
@@ -113,7 +113,7 @@ bound       = patternLiteral | ref
 
 ## v1.1 の総称型と反復
 
-構造体・列挙型の型引数は宣言時の順序を保ち、構築のたびに新しく推論する。フィールドと列挙子の引数に同じ型引数を代入する。引数の個数と型の一致を検査し、決定できない場合は型注釈を求める。タプルは 2 要素以上で、位置、要素数、各要素の型を照合する。decimalIndex は 0 始まりの十進整数。let と for のパターンは必ず成功する必要がある。
+構造体・列挙型の型引数は宣言時の順序を保ち、構築のたびに新しく推論する。フィールドと列挙子の引数に同じ型引数を代入する。引数の個数と型の一致を検査し、決定できない場合は型注釈を求める。名前付きフィールドの列挙子 `E.V { f: x }` は宣言のフィールドを全て過不足なく受け取り、パターン `E.V { f, .. }` は構造体のパターンと同じ規則で照合する。同じファイルの列挙型なら `V { .. }` と列挙型の名前を省ける（[ADR 0120](0120-record-variants-and-nested-functions.md)）。タプルは 2 要素以上で、位置、要素数、各要素の型を照合する。decimalIndex は 0 始まりの十進整数。let と for のパターンは必ず成功する必要がある。
 
 break は最も内側のループを直ちに抜け、continue は次の反復へ進む。while の continue では不変条件と減少量を通常の反復終了と同様に検査する。関数・クロージャ境界を越える移動と契約内の移動は拒否する。配列の push、zip、sorted は新しい値を返す。zip は短い方で止まり、slice(start, end) は半開区間が無効なら None。sorted は基本スカラーの昇順で、浮動小数点の NaN は末尾にまとめる。Iterator.enumerate は 0 始まりで、走査ごとに番号を初期化する。
 

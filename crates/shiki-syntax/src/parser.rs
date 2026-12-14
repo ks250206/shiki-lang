@@ -257,7 +257,62 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
             }
         }
     }
+    // Unqualified `Rect { w: 1.0 }` names a struct-like variant of an enum
+    // declared in this file (ADR 0120): variant name to enum name.
+    let mut record_variants = std::collections::HashMap::new();
+    if source.contains("enum") {
+        let words: Vec<&str> = tokens
+            .iter()
+            .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+            .map(|t| t.text(source))
+            .collect();
+        let mut structs = std::collections::HashSet::new();
+        for (i, w) in words.iter().enumerate() {
+            if *w == "struct"
+                && let Some(name) = words.get(i + 1)
+            {
+                structs.insert(*name);
+            }
+        }
+        let mut i = 0;
+        while i + 1 < words.len() {
+            if words[i] != "enum" || !words[i + 1].starts_with(char::is_alphabetic) {
+                i += 1;
+                continue;
+            }
+            let owner = words[i + 1];
+            i += 2;
+            while i < words.len() && words[i] != "{" {
+                i += 1;
+            }
+            let mut depth = 0usize;
+            while i < words.len() {
+                match words[i] {
+                    "{" | "(" | "[" => {
+                        if depth == 1
+                            && words[i] == "{"
+                            && let Some(tag) = words.get(i - 1)
+                            && tag.starts_with(char::is_uppercase)
+                            && !structs.contains(tag)
+                        {
+                            record_variants.insert((*tag).to_owned(), owner.to_owned());
+                        }
+                        depth += 1;
+                    }
+                    "}" | ")" | "]" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+    }
     let mut p = Parser {
+        record_variants,
         associated_functions,
         layout_records,
         const_names,
@@ -933,6 +988,8 @@ fn declarations(
                 name.public = public;
                 let generics = p.type_parameters()?;
                 p.open_block()?;
+                let owner = name.clone();
+                let mut record_variants = vec![];
                 let mut serde_variants = std::collections::BTreeMap::new();
                 let variants = p.members(|p| {
                     let mut v_serde: Option<SerdeVariantAttrs> = None;
@@ -955,11 +1012,54 @@ fn declarations(
                     }
                     let fields = if p.eat("(") {
                         p.list(")", |p| p.ty())?
+                    } else if p.at("{") {
+                        // A struct-like variant carries one hidden struct
+                        // `Enum@Variant` with the enum's parameters (ADR 0120).
+                        p.open_block()?;
+                        let fields = p.members(|p| {
+                            let mut field = p.name()?;
+                            field.public = public;
+                            p.expect(":")?;
+                            Ok((field, p.ty()?))
+                        })?;
+                        let payload = Name {
+                            text: format!("{}@{}", owner.text, name.text),
+                            ..name.clone()
+                        };
+                        record_variants.push((payload.clone(), fields));
+                        vec![Type::Named(payload, param_types(&generics))]
                     } else {
                         vec![]
                     };
                     Ok((name, fields))
                 })?;
+                for (payload, fields) in record_variants {
+                    if !derives.is_empty() && !affine {
+                        impls.extend(derive::impls(
+                            &derives,
+                            &payload,
+                            &generics,
+                            derive::Shape::Record {
+                                fields: &fields,
+                                defaults: &Default::default(),
+                                has_invariant: false,
+                            },
+                        )?);
+                    }
+                    structs.push(Struct {
+                        affine,
+                        name: payload,
+                        generics: generics.clone(),
+                        fields,
+                        csv_names: Default::default(),
+                        json: Default::default(),
+                        defaults: Default::default(),
+                        serde: None,
+                        serde_fields: Default::default(),
+                        cli: Default::default(),
+                        bitfield: None,
+                    });
+                }
                 if !derives.is_empty() {
                     if affine {
                         return Err(Diagnostic::new(
@@ -1352,6 +1452,7 @@ enum TypePosition {
 struct Parser<'a> {
     layout_records: std::collections::HashSet<&'a str>,
     associated_functions: std::collections::HashSet<(String, String)>,
+    record_variants: std::collections::HashMap<String, String>,
     const_names: std::collections::HashSet<String>,
     // Spans of names that refer to a constant, replaced after parsing.
     const_uses: std::collections::HashSet<Span>,
@@ -3390,6 +3491,27 @@ impl<'a> Parser<'a> {
                         Callee { name, type_args },
                         self.list(")", |p| p.expr(0, true))?,
                     )
+                } else if allow_struct
+                    && self.at("{")
+                    && let Some((variant, payload)) = self.record_variant(&name)
+                {
+                    // `Shape.Rect { w: 1.0, h: 2.0 }` builds the hidden
+                    // payload struct and wraps it in the variant (ADR 0120).
+                    self.open_block()?;
+                    let fields = self.struct_body(Callee {
+                        name: payload,
+                        type_args: vec![],
+                    })?;
+                    Call(
+                        Callee {
+                            name: variant,
+                            type_args,
+                        },
+                        vec![Expr {
+                            kind: fields,
+                            span: self.span(start),
+                        }],
+                    )
                 } else if allow_struct && self.at("{") {
                     let mut constructor = Callee { name, type_args };
                     if constructor.text == "Self"
@@ -4011,7 +4133,20 @@ impl<'a> Parser<'a> {
             if self.eat("(") {
                 PatKind::Variant(name, self.nested(|p| p.list(")", Self::pattern))?)
             } else if self.at("{") {
-                self.nested(|p| p.struct_pattern(name))?
+                if let Some((variant, payload)) = self.record_variant(&name) {
+                    // `Shape.Rect { w, .. }` matches the hidden payload
+                    // struct of a struct-like variant (ADR 0120).
+                    let fields = self.nested(|p| p.struct_pattern(payload))?;
+                    PatKind::Variant(
+                        variant,
+                        vec![Pattern {
+                            kind: fields,
+                            span: self.span(start),
+                        }],
+                    )
+                } else {
+                    self.nested(|p| p.struct_pattern(name))?
+                }
             } else if name
                 .text
                 .rsplit("::")
@@ -4122,6 +4257,33 @@ impl<'a> Parser<'a> {
     }
 
     /// After the name of a struct: `{ x, y: pattern, .. }` (ADR 0118).
+    /// The variant and its hidden payload struct if `name {` starts a
+    /// struct-like enum variant (ADR 0120): `Shape.Rect` or `geo.Shape.Rect`
+    /// is the variant of payload `Shape@Rect`, and an unqualified `Rect`
+    /// is one of an enum of this file.
+    fn record_variant(&self, name: &Name) -> Option<(Name, Name)> {
+        let qualified = match name.text.rsplit_once('.') {
+            Some((owner, tag)) if tag.starts_with(char::is_uppercase) => {
+                Some((owner.to_owned(), tag.to_owned()))
+            }
+            Some(_) => None,
+            None => self
+                .record_variants
+                .get(&name.text)
+                .filter(|_| !self.locals.contains(&name.text))
+                .map(|owner| (owner.clone(), name.text.clone())),
+        };
+        let (owner, tag) = qualified?;
+        let variant = Name {
+            text: format!("{owner}.{tag}"),
+            ..name.clone()
+        };
+        let payload = Name {
+            text: format!("{owner}@{tag}"),
+            ..name.clone()
+        };
+        Some((variant, payload))
+    }
     fn struct_pattern(&mut self, name: Name) -> Fallible<PatKind> {
         self.open_block()?;
         let mut fields = vec![];
