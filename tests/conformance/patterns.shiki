@@ -79,6 +79,23 @@ fn bump(mut n: Int) -> Int {
   n
 }
 
+// The limits of integer types bound a range (ADR 0118).
+fn sign(n: Int) -> Int {
+  match n {
+    Int.MIN..=-1 => -1,
+    0 => 0,
+    1..=Int.MAX => 1,
+    _ => 0,
+  }
+}
+
+fn high(b: U8) -> Bool {
+  match b {
+    200u8..=U8.MAX => true,
+    _ => false,
+  }
+}
+
 fn main() effects { Console } {
   println([quadrant(P { x: 0, y: 0 }), quadrant(P { x: 0, y: 3 }), quadrant(P { x: 2, y: 0 }), quadrant(P { x: 2, y: 3 }), quadrant(P { x: -2, y: 3 })])
   println([digit(0), digit(7), digit(15), digit(-3), digit(20)])
@@ -121,4 +138,6 @@ fn main() effects { Console } {
   println(products)
   let join = fn((a, b): (Int, String), c: Int) -> String { format("{}{}{}", a, b, c) }
   println(join((1, "x"), 2))
+  println([sign(Int.MIN), sign(0), sign(Int.MAX)])
+  println([high(255u8), high(199u8)])
 }

@@ -4364,12 +4364,21 @@ impl<'a> Parser<'a> {
                 .unwrap()
                 .starts_with(char::is_uppercase)
             {
-                self.const_use(&name, true);
-                let bound = Pattern {
-                    span: name.span,
-                    kind: PatKind::Variant(name, vec![]),
+                let ranged = self.at("..=") || self.at("..<");
+                let bound = match integer_limit(&name.text) {
+                    Some(limit) if ranged => Pattern {
+                        span: name.span,
+                        kind: PatKind::Lit(limit),
+                    },
+                    _ => {
+                        self.const_use(&name, true);
+                        Pattern {
+                            span: name.span,
+                            kind: PatKind::Variant(name, vec![]),
+                        }
+                    }
                 };
-                if self.at("..=") || self.at("..<") {
+                if ranged {
                     self.range_pattern(bound)?
                 } else {
                     bound.kind
@@ -4401,6 +4410,13 @@ impl<'a> Parser<'a> {
             PatKind::Lit(lexer::literal(self.bump(), self.source, false)?)
         } else if self.token().kind == Kind::Ident {
             let name = self.path()?;
+            // `Int.MIN..=-1`: the limits of the integer types that fit an Int.
+            if let Some(limit) = integer_limit(&name.text) {
+                return Ok(Pattern {
+                    kind: PatKind::Lit(limit),
+                    span: self.span(start),
+                });
+            }
             let last = name.text.rsplit("::").next().unwrap();
             if !last.starts_with(char::is_uppercase) {
                 return Err(Diagnostic::new(
@@ -4944,5 +4960,18 @@ mod tests {
                 pair[1]
             );
         }
+    }
+}
+
+/// `Int.MIN`, `U8.MAX` and the other integer limits, as written at an end
+/// of a range pattern (ADR 0118).
+fn integer_limit(name: &str) -> Option<Literal> {
+    let (ty, end) = name.split_once('.')?;
+    match (ty, end) {
+        ("Int" | "I64", "MIN") => Some(Literal::Int(i64::MIN)),
+        ("Int" | "I64", "MAX") => Some(Literal::Int(i64::MAX)),
+        _ => Width::named(ty)?
+            .limit(end)
+            .map(|x| Literal::Fixed(Box::new(x))),
     }
 }
