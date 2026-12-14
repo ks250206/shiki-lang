@@ -1040,23 +1040,30 @@ fn environment() -> Vec<serde_json::Value> {
         (node, _) => row("node", node, "--target js needs Node.js 24.2 or later"),
     });
     let rustc = tool_version("rustc", &["--version"]);
-    let wasm = rustc.as_ref().and_then(|_| {
-        let dir = tool_version(
-            "rustc",
-            &["--print", "target-libdir", "--target", "wasm32-wasip1"],
-        )?;
-        let installed = fs::read_dir(&dir).ok()?.next().is_some();
-        installed.then(|| "installed".to_owned())
-    });
+    // A Rust target is installed when its standard library directory exists.
+    let installed = |triple: &str| {
+        rustc.as_ref().and_then(|_| {
+            let dir = tool_version("rustc", &["--print", "target-libdir", "--target", triple])?;
+            let installed = fs::read_dir(&dir).ok()?.next().is_some();
+            installed.then(|| "installed".to_owned())
+        })
+    };
+    let wasi = installed("wasm32-wasip1");
+    let unknown = installed("wasm32-unknown-unknown");
     rows.push(row(
         "rustc",
-        rustc,
+        rustc.clone(),
         "--target native and wasm need a Rust toolchain; install rustup",
     ));
     rows.push(row(
         "wasm32-wasip1",
-        wasm,
+        wasi,
         "--target wasm needs it; run rustup target add wasm32-wasip1",
+    ));
+    rows.push(row(
+        "wasm32-unknown-unknown",
+        unknown,
+        "--target component and browser need it; run rustup target add wasm32-unknown-unknown",
     ));
     rows
 }

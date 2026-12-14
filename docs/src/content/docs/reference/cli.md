@@ -26,7 +26,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki lint file.shiki` / `--fix` | [未使用の引数・ローカル変数・`import`、再代入されない `let mut`、整形を検査し、指定時に整形](../../guide/development/)。ディレクトリではすべてのモジュールを検査 |
 | `shiki doc file.shiki` | `pub` の関数・型・トレイト・定数の API と契約を Markdown または JSON に出力。パッケージでは `src/` のすべてのモジュール |
 | `shiki bench file.shiki --iterations 30` | 実行時間の最小値・中央値・最大値を計測 |
-| `shiki bench --suite arrays --iterations 3` | [配列の数値計算 4 例を計測](../../guide/profile/) |
+| `shiki bench --suite arrays --iterations 3` | [配列の数値計算 5 例を計測](../../guide/profile/) |
 | `shiki debug file.shiki --interactive` | 式ごとに停止してローカル変数を表示。`--break LINE` がファイルの行数を超えると `SHK-D002` |
 | `shiki fuzz file.shiki --seed 42` | パーサーの復帰と位置情報を検査 |
 | `shiki explain SHK-T001` | 診断への対処を確認 |
@@ -69,7 +69,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki fmt --stdout file.shiki` / `shiki fmt -` | ファイルまたは標準入力の整形結果を標準出力に表示 |
 | `shiki repl` | [対話環境を起動](../../guide/tools/#対話環境で式を試す) |
 | `shiki lsp` | エディタ用の言語サーバーを標準入出力で起動 |
-| `shiki doctor` | 組み込まれた対応機能の一覧と、外部ツール（`z3`・`cvc5`・`node`・`rustc`・`wasm32-wasip1` ターゲット）の有無を表示 |
+| `shiki doctor` | 組み込まれた対応機能の一覧と、外部ツール（`z3`・`cvc5`・`node`・`rustc`、`--target wasm` が使う `wasm32-wasip1` と `--target component`・`browser` が使う `wasm32-unknown-unknown` の各ターゲット）の有無を表示 |
 | `shiki --version` | 処理系のバージョンを表示 |
 | `shiki --help` / `shiki help` | すべてのコマンドの使い方を表示 |
 | `shiki help COMMAND` / `shiki COMMAND --help` | そのコマンドの書式だけを表示（`-h` も同じ。`shiki run file.shiki -- --help` の `--` より後はプログラムの引数） |
