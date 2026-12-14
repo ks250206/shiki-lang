@@ -881,7 +881,11 @@ impl Checker<'_> {
     /// associated function `fn zero() -> Self`, and `N.zero()` on a type
     /// that implements it (#215). The former dispatches on the witness of
     /// `T` (`@static(@T, "zero")`), the latter calls `N.zero` directly.
-    pub(super) fn trait_static(
+    /// `Box[U8].of(200)` or `Pair[String].default()` (ADR 0150). Kept out
+    /// of `trait_static`, which every method call passes through, to keep
+    /// its frame small.
+    #[inline(never)]
+    fn typed_owner_call(
         &mut self,
         base: &Expr,
         member: &Name,
@@ -889,8 +893,6 @@ impl Checker<'_> {
         hint: Option<&Ty>,
         here: Option<(usize, Span)>,
     ) -> Fallible<Option<Ty>> {
-        // `Box[Int].of(3)` calls `Box.of` with the type's arguments
-        // (ADR 0150).
         if let ExprKind::Index(inner, index) = &base.kind
             && let ExprKind::Var(owner) = &inner.kind
             && !self.locals.iter().any(|(n, ..)| *n == owner.text)
@@ -956,6 +958,22 @@ impl Checker<'_> {
                 self.rewrites.insert(site, replacement);
             }
             return Ok(Some(result));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn trait_static(
+        &mut self,
+        base: &Expr,
+        member: &Name,
+        args: &[Expr],
+        hint: Option<&Ty>,
+        here: Option<(usize, Span)>,
+    ) -> Fallible<Option<Ty>> {
+        // `Box[Int].of(3)` calls `Box.of` with the type's arguments
+        // (ADR 0150).
+        if let ExprKind::Index(..) = &base.kind {
+            return self.typed_owner_call(base, member, args, hint, here);
         }
         let ExprKind::Var(owner) = &base.kind else {
             return Ok(None);

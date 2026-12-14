@@ -1383,6 +1383,12 @@ fn explicit_type_arguments_and_deferred_syntax_explain_themselves() {
     let mut out = vec![];
     check(&program).unwrap().run(&mut out).unwrap();
     assert_eq!(String::from_utf8(out).unwrap(), "Pair { a: 0, b: 0 }\n");
+    // A call of an EnumMap element indexed by a variant is not a method.
+    let table = "enum Color { Red, Green }\nstruct T { table: EnumMap[Color, fn(Int) -> Int] }\nfn main() effects { Console } {\n  let t = T { table: EnumMap.from_fn(fn(c: Color) -> fn(Int) -> Int { fn(x: Int) { x + 1 } }) }\n  println(t.table[Red](1))\n}";
+    let program = load(table, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "2\n");
     let boxed = "struct Box[T] { v: T }\nimpl[T] Box[T] {\n  fn of(v: T) -> Box[T] { Box { v: v } }\n  fn map[U](self: Self, f: fn(T) -> U) -> Box[U] { Box { v: f(self.v) } }\n  fn get(self: Self) -> T { self.v }\n}\n";
     for (src, code, needle) in [
         (

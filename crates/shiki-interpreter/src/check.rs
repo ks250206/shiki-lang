@@ -4268,6 +4268,91 @@ impl Checker<'_> {
         }
     }
 
+    /// `id[String]` without a call: the instance of a generic function as
+    /// a value (ADR 0150). Kept out of `infer` to keep its frame small.
+    #[inline(never)]
+    fn generic_value(&mut self, expr: &Expr, base: &Expr, index: &Expr) -> Fallible<Option<Ty>> {
+        use ExprKind::Var;
+        if let Var(f) = &base.kind
+            && !self.locals.iter().any(|(n, ..)| *n == f.text)
+            && let Some(sig) = self.globals.functions.get(&f.text)
+            && !sig.function.generics.is_empty()
+            && let Some(arg) = written_type(index)
+        {
+            let count = sig.function.generics.len();
+            if count != 1 {
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    index.span,
+                    format!(
+                        "{} takes {count} type arguments; to use one instance as a value, annotate the binding with its function type (`let g: fn(...) -> ... = {}`)",
+                        display_name(&f.text),
+                        display_name(&f.text)
+                    ),
+                ));
+            }
+            let value = Expr {
+                span: f.span,
+                kind: Var(f.clone()),
+            };
+            let generic = self.expr(&value)?;
+            let callee = Callee {
+                name: f.clone(),
+                type_args: vec![arg],
+            };
+            let instance = self.instantiate_call(&callee, sig)?;
+            self.inf.unify(&instance, &generic, index.span)?;
+            self.rewrites.insert(traits::site(expr), value);
+            return Ok(Some(self.inf.resolve(&generic)));
+        }
+        Ok(None)
+    }
+
+    /// `b.map[String](f)` (ADR 0150), or `None` for any other call of an
+    /// indexed value. Kept out of `infer` to keep its frame small.
+    #[inline(never)]
+    fn explicit_method(
+        &mut self,
+        expr: &Expr,
+        f: &Expr,
+        args: &[Expr],
+        hint: Option<&Ty>,
+    ) -> Fallible<Option<Ty>> {
+        use ExprKind::{Field, Index, Method};
+        let span = expr.span;
+        if let Index(callee, index) = &f.kind
+            && let Field(receiver, name) = &callee.kind
+            && let Some(arg) = written_type(index)
+            && !self
+                .locals
+                .iter()
+                .any(|(n, ..)| matches!(&arg, Type::Named(t, _) if *n == t.text))
+            // `m.table[Red](x)` indexes an EnumMap by a variant.
+            && self.globals.ty(&arg, self.scope).is_ok()
+        {
+            self.method_type_args = Some(arg);
+            let site = traits::site(expr);
+            self.site = Some((site, span));
+            let result = self
+                .method(receiver, name, args, hint)
+                .map_err(|d| self.module_hint(d, expr))?;
+            if !self.rewrites.contains_key(&site) {
+                let replacement = Expr {
+                    span,
+                    kind: Method(
+                        Box::new(self.elaborated(receiver)),
+                        name.clone(),
+                        self.elaborated_all(args),
+                    ),
+                };
+                self.rewrites.insert(site, replacement);
+            }
+            Ok(Some(result))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// The type parameters of a user method instantiated with the explicit
     /// argument of `b.map[String](f)` (ADR 0150): the method's own
     /// parameter takes it, the impl's are inferred from the receiver.
@@ -5379,26 +5464,8 @@ impl Checker<'_> {
             ));
         }
         let diverges = a == Ty::Never || b == Ty::Never;
-        // `o + 1` with `o: Option[Int]`: name the operand that has no
-        // arithmetic rather than the type the other one was expected to have.
-        if matches!(op, "+" | "-" | "*" | "/" | "%")
-            && let Some(wrapped @ (Ty::Option(_) | Ty::Result(..))) = [&a, &b]
-                .into_iter()
-                .find(|t| matches!(t, Ty::Option(_) | Ty::Result(..)))
-        {
-            let span = if matches!(a, Ty::Option(_) | Ty::Result(..)) {
-                left.span
-            } else {
-                right.span
-            };
-            return Err(Diagnostic::new(
-                "SHK-T001",
-                span,
-                format!(
-                    "operator '{op}' is not defined for {wrapped}; take the value out first with match, `?` or .unwrap_or(...)"
-                ),
-            ));
-        }
+        // `o + 1` with `o: Option[Int]` (ADR 0150).
+        wrapped_arithmetic(op, &a, &b, left, right)?;
         // `"n=" + 1`: text joins text only.
         let text = op == "+" && (a == Ty::String) != (b == Ty::String);
         let ty = self.join(a, b, right.span).map_err(|d| {
@@ -5558,32 +5625,9 @@ impl Checker<'_> {
             // `b.map[String](f)`: a method call with explicit type
             // arguments (ADR 0150).
             Apply(f, args)
-                if let Index(callee, index) = &f.kind
-                    && let Field(receiver, name) = &callee.kind
-                    && let Some(arg) = written_type(index)
-                    && !self
-                        .locals
-                        .iter()
-                        .any(|(n, ..)| matches!(&arg, Type::Named(t, _) if *n == t.text)) =>
+                if let Some(ty) = self.explicit_method(expr, f, args, hint.as_ref())? =>
             {
-                self.method_type_args = Some(arg);
-                let site = traits::site(expr);
-                self.site = Some((site, span));
-                let result = self
-                    .method(receiver, name, args, hint.as_ref())
-                    .map_err(|d| self.module_hint(d, expr))?;
-                if !self.rewrites.contains_key(&site) {
-                    let replacement = Expr {
-                        span,
-                        kind: Method(
-                            Box::new(self.elaborated(receiver)),
-                            name.clone(),
-                            self.elaborated_all(args),
-                        ),
-                    };
-                    self.rewrites.insert(site, replacement);
-                }
-                result
+                ty
             }
             Apply(f, args) => {
                 let ty = self.expr(f)?;
@@ -5625,37 +5669,8 @@ impl Checker<'_> {
             Index(base, index) => {
                 // `id[String]` without a call names the instance of a generic
                 // function as a value (ADR 0150).
-                if let Var(f) = &base.kind
-                    && !self.locals.iter().any(|(n, ..)| *n == f.text)
-                    && let Some(sig) = self.globals.functions.get(&f.text)
-                    && !sig.function.generics.is_empty()
-                    && let Some(arg) = written_type(index)
-                {
-                    let count = sig.function.generics.len();
-                    if count != 1 {
-                        return Err(Diagnostic::new(
-                            "SHK-T002",
-                            index.span,
-                            format!(
-                                "{} takes {count} type arguments; to use one instance as a value, annotate the binding with its function type (`let g: fn(...) -> ... = {}`)",
-                                display_name(&f.text),
-                                display_name(&f.text)
-                            ),
-                        ));
-                    }
-                    let value = Expr {
-                        span: f.span,
-                        kind: Var(f.clone()),
-                    };
-                    let generic = self.expr(&value)?;
-                    let callee = Callee {
-                        name: f.clone(),
-                        type_args: vec![arg],
-                    };
-                    let instance = self.instantiate_call(&callee, sig)?;
-                    self.inf.unify(&instance, &generic, index.span)?;
-                    self.rewrites.insert(traits::site(expr), value);
-                    return Ok(self.inf.resolve(&generic));
+                if let Some(ty) = self.generic_value(expr, base, index)? {
+                    return Ok(ty);
                 }
                 // `f[String]` of a function without type parameters.
                 if let (Var(f), Var(t)) = (&base.kind, &index.kind)
@@ -6561,6 +6576,30 @@ fn exact_operator(op: &str, ty: &Ty, span: Span) -> Option<Fallible<Ty>> {
         )),
         _ => return None,
     })
+}
+
+/// `o + 1` with `o: Option[Int]`: name the operand that has no arithmetic
+/// rather than the type the other one was expected to have (ADR 0150).
+fn wrapped_arithmetic(op: &str, a: &Ty, b: &Ty, left: &Expr, right: &Expr) -> Fallible<()> {
+    if matches!(op, "+" | "-" | "*" | "/" | "%")
+        && let Some(wrapped @ (Ty::Option(_) | Ty::Result(..))) = [a, b]
+            .into_iter()
+            .find(|t| matches!(t, Ty::Option(_) | Ty::Result(..)))
+    {
+        let span = if matches!(a, Ty::Option(_) | Ty::Result(..)) {
+            left.span
+        } else {
+            right.span
+        };
+        return Err(Diagnostic::new(
+            "SHK-T001",
+            span,
+            format!(
+                "operator '{op}' is not defined for {wrapped}; take the value out first with match, `?` or .unwrap_or(...)"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// The type written as an index, as in `id[String]` or `id[Array[U8]]`
