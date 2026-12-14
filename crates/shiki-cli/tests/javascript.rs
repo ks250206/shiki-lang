@@ -271,6 +271,7 @@ fn compare_execution_and_trap_spans() {
         "transcendental-bits",
         "api-additions",
         "std-api-additions",
+        "std-url-forms",
         "numeric-review",
         "text-review",
         "sleep-limit",

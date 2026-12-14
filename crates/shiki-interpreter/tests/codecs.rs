@@ -1464,8 +1464,9 @@ fn main() {}
 
 #[test]
 fn data_errors_name_what_was_found_and_the_fix() {
-    // Issue #192: YAML resolves plain `no` to a boolean before the String
-    // field is seen; fixed-width integers name the replacement type.
+    // YAML reads a plain scalar in a String field as its text (issue #220,
+    // ADR 0144; before, `no` failed as a boolean). Fixed-width integers name
+    // the replacement type (issue #192).
     let out = run(r#"
 struct Person { name: String }
 fn main() effects { Console } {
@@ -1475,14 +1476,17 @@ fn main() effects { Console } {
   println(b)
   let c: Result[Person, String] = Yaml.decode("name: \"no\"\n")
   println(c)
+  let d: Result[Person, String] = Yaml.decode("name: [1]\n")
+  println(d.is_err())
 }
 "#)
     .unwrap();
     assert_eq!(
         out,
-        "Err(\"name: expected a string, found the boolean false; quote the value to keep it as text\")\n\
-         Err(\"name: expected a string, found the number 1.5; quote the value to keep it as text\")\n\
-         Ok(Person { name: \"no\" })\n"
+        "Ok(Person { name: \"no\" })\n\
+         Ok(Person { name: \"1.50\" })\n\
+         Ok(Person { name: \"no\" })\n\
+         true\n"
     );
     let err = run("struct Row { n: U64 }\nfn f() -> Result[Row, String] { Json.decode(\"{}\") }\nfn main() {}")
         .unwrap_err();

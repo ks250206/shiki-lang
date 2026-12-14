@@ -1,0 +1,9 @@
+https://user:pw@example.com:8443/a/c?x=1#f origin=https://example.com:8443 user=user:pw host=example.com path=/a/c
+file:///etc/hosts origin=null user=- host= path=/etc/hosts
+mailto:someone@example.com origin=null user=- host= path=someone@example.com
+urn:isbn:0451450523 origin=null user=- host= path=isbn:0451450523
+error: invalid URL authority
+error: expected scheme: in URL
+https://example.com/ origin=https://example.com user=- host=example.com path=/
+Ok("https://example.com/c/d")
+Err("cannot resolve a relative reference against an opaque URL")

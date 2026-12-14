@@ -1132,9 +1132,12 @@ fn main() -> Result[Unit, String] effects { Console } {
   let u = url.parse("https://example.com:8443/search?q=shiki&lang=ja")?
   println((u.scheme, u.host, u.port, u.path))
   println(url.build_query([("q", "式"), ("page", "1")])?)
+  let login = url.parse("https://ana@example.com/a/./b/../c")?
+  println((login.userinfo, login.path, login.origin()))
+  println(url.parse("mailto:ana@example.com")?.origin())
   Ok(())
 }`,
-      output: `("https", "example.com", Some(8443), "/search")\nq=%E5%BC%8F&page=1`,
+      output: `("https", "example.com", Some(8443), "/search")\nq=%E5%BC%8F&page=1\n(Some("ana"), "/a/c", "https://example.com")\nnull`,
       runnable: true,
     },
   ],
