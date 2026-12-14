@@ -30,15 +30,24 @@ fn main() effects { Console } {
   println([(-7 % 7).to_f64(), (-3 * 0).to_f64(), (0 / -5).to_f64()])
   println(Int.MIN / 1)
   println(Int.MAX.to_f64())
-  for j in 9007199254740990..=9007199254740993 { print(j); print(" ") }
+  for j in 9007199254740990..=9007199254740993 { print(j);
+    print(" ")
+  }
   println("")
-  for j in (Int.MAX - 2)..=Int.MAX { print(j - Int.MAX); print(" ") }
+  for j in (Int.MAX - 2)..=Int.MAX { print(j - Int.MAX);
+    print(" ")
+  }
   println("")
-  for j in (Int.MIN)..<(Int.MIN + 2) { print(j); print(" ") }
+  for j in (Int.MIN)..<(Int.MIN + 2) { print(j);
+    print(" ")
+  }
   println("")
   for a in -9..=9 {
     for b in [-4, -3, 3, 4] {
-      print(a.rem_euclid(b)); print(","); print(a.div_euclid(b)); print(" ")
+      print(a.rem_euclid(b));
+      print(",");
+      print(a.div_euclid(b));
+      print(" ")
     }
     println(a.abs().min(5).max(-1))
   }
@@ -53,7 +62,9 @@ fn main() effects { Console } {
   }
   println("")
   let mut n = 0
-  println(weigh(n, { n += 5; n }))
+  println(weigh(n, { n += 5;
+        n
+      }))
   println(weigh(Int.MAX / 100, 7))
   println(ident(n))
   println(ident(n + 1))
