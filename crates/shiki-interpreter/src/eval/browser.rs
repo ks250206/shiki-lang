@@ -291,6 +291,13 @@ impl<'a> Vm<'a> {
                     lookup(env, name).enum_set_mutate_in_place(op, k);
                     Ok(true)
                 }
+                // `xs = xs.set(i, x)` writes the element (ADR 0143).
+                (Value::Array(..), "set", 2) => {
+                    let k = self.suspend(&args[0], env).await?;
+                    let v = self.suspend(&args[1], env).await?;
+                    lookup(env, name).replace_index(k, v, value.span)?;
+                    Ok(true)
+                }
                 (Value::EnumMap(..), "set" | "with", 2) => {
                     let k = self.suspend(&args[0], env).await?;
                     let v = self.suspend(&args[1], env).await?;

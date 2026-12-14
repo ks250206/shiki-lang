@@ -41,6 +41,19 @@ export const BUILTIN_META = {
         output: `[1, 2, 2, 5, 8]\n[5, 2, 8, 2, 1]\n[50, 80]`,
         runnable: true,
       },
+      {
+        title: '条件で残す・固定長に区切る・数値をつなぐ',
+        code: `fn main() effects { Console } {
+  let nums = [3, 8, 1, 9, 4, 8]
+  println(nums.retain(fn(x: Int) { x > 3 }))
+  println((nums.starts_with([3, 8]), nums.last_index_of(8)))
+  println(nums.chunks_exact(4))
+  println(nums.unique_by_key(fn(x: Int) { x % 3 }))
+  println(nums.set(0, 0).join("-"))
+}`,
+        output: `[8, 9, 4, 8]\n(true, Some(5))\n[[3, 8, 1, 9]]\n[3, 8, 1]\n0-8-1-9-4-8`,
+        runnable: true,
+      },
     ],
   },
   Iterator: {
@@ -62,6 +75,16 @@ export const BUILTIN_META = {
         output: `220\n["0:a", "1:b", "2:c"]`,
         runnable: true,
       },
+      {
+        title: 'map_while で途中まで変換し、counts で数える',
+        code: `fn main() effects { Console } {
+  let fields = ["12", "7", "x", "3"]
+  println(fields.iter().map_while(fn(s: String) { s.to_int() }).collect())
+  println("banana".chars().counts())
+}`,
+        output: `[12, 7]\nMap{'a': 3, 'b': 1, 'n': 2}`,
+        runnable: true,
+      },
     ],
   },
   String: {
@@ -80,6 +103,17 @@ export const BUILTIN_META = {
   println("hello_world".replace("_", "-"))
 }`,
         output: `["Shiki", "Rust", "Go"]\n3\n9\nhello-world`,
+        runnable: true,
+      },
+      {
+        title: '出現回数・後ろからの分割・文字の位置',
+        code: `fn main() effects { Console } {
+  println("a/b/c".rsplit("/"))
+  println("banana".count("an"))
+  println("--title--".trim_start_matches("-"))
+  println("式a".char_indices().collect())
+}`,
+        output: `["c", "b", "a"]\n2\ntitle--\n[(0, '式'), (1, 'a')]`,
         runnable: true,
       },
     ],

@@ -156,6 +156,8 @@ read 2
 - `scan(init, f)` は `fold` の途中経過を順に流す遅延イテレータです。最初の要素は `f(init, x0)` で、`init` 自体は含みません。
 - `cycle()` は入力を最初から何度もたどります。終わらないので `take`、`take_while`、`find` などで止めます。`collect`、`count`、`rev` などを直接呼ぶと終わりません。入力が空なら結果も空です。
 - `flatten()` は `Iterator[Array[T]]` と `Iterator[Iterator[T]]` を1段つなげます。
+- `map_while(f)` は `f` が `Some(y)` を返すあいだ `y` を流し、最初の `None` で終わる遅延イテレータです。`take_while` と `map` を 1 回で行います。
+- `counts()` は要素ごとの出現回数を `Map[T, Int]` にまとめます。要素は `to_sorted_set()` と同じく辞書のキーにできる型です。
 - 集合や辞書へ集めるには `to_sorted_set()` と、組の列からの `to_sorted_map()` を使います。`collect()` は常に配列を返し、代入先の型で集め先が変わることはありません。文字列には `collect_string()` を使います。
 
 ### エフェクトを持つコールバック

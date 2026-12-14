@@ -69,7 +69,7 @@ true
 | --- | --- | --- |
 | 追加・置換 | `insert(key, value)` | `insert(item)` |
 | 削除 | `remove(key)` | `remove(item)` |
-| 存在の検査 | `contains_key(key)` | `contains(item)` |
+| 存在の検査 | `contains_key(key)`、値を `==` で探す `contains_value(value)` | `contains(item)` |
 | 件数 | `len()` | `len()` |
 | イテレータ | `keys()`、`values()`、`entries()`、`iter()` | `iter()` |
 | 既定値付きの取得 | `get_or(key, default)` | ― |

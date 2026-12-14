@@ -270,6 +270,7 @@ fn compare_execution_and_trap_spans() {
         "std-text-unicode",
         "transcendental-bits",
         "api-additions",
+        "std-api-additions",
         "numeric-review",
         "text-review",
         "sleep-limit",

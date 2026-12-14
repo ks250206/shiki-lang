@@ -1,0 +1,76 @@
+// Option, Result, Iterator, Array, Map, String and fixed-width additions
+// and semver.Version ordering (ADR 0143) on every target.
+import std.semver
+
+fn main() effects { Console } {
+  let some: Option[Int] = Some(2)
+  let none: Option[Int] = None
+  println((some.or(Some(9)), none.or(Some(9)), none.or(None)))
+  println((some.iter().collect(), none.iter().count()))
+  let bad: Result[Int, String] = Err("abc")
+  let good: Result[Int, String] = Ok(1)
+  println(bad.or_else(fn(e: String) { if e.len() > 2 { Ok(e.len()) } else { Err(0) } }))
+  println(good.or_else(fn(e: String) { Err(e.len()) }))
+  let nested: Result[Result[Int, String], String] = Ok(Err("inner"))
+  println(nested.flatten())
+  println([1, 2, 5, 3, 7].iter().map_while(fn(x: Int) { if x < 5 { Some(x * 10) } else { None } }).collect())
+  println(("mississippi".chars().counts(), [3, 1, 3, 2, 1, 3].iter().counts()))
+  collections()
+  text()
+  fixed()
+  versions()
+}
+
+fn collections() effects { Console } {
+  let nan = 0.0 / 0.0
+  println([1, 2, 3, 4, 5, 6].retain(fn(x: Int) { x % 2 == 0 }))
+  println(([1, 2, 3].starts_with([1, 2]), [1, 2, 3].ends_with([2, 3]), [1, 2].starts_with([1, 2, 3]), [1].starts_with([])))
+  println(([1, 2, 1, 3].last_index_of(1), [1, 2].last_index_of(9), [nan, 1.0].last_index_of(nan)))
+  println(([nan].starts_with([nan]), [0.0].starts_with([-0.0])))
+  println(([1, 2, 3, 4, 5].chunks_exact(2), [1, 2].chunks_exact(3)))
+  println([1, 2, 3].set(1, 20))
+  let fruit = ["apple", "avocado", "banana", "blueberry", "cherry", "apricot"]
+  println(fruit.dedup_by_key(fn(s: String) { s.get(0) }))
+  println(fruit.unique_by_key(fn(s: String) { s.get(0) }))
+  println([1.0, -0.0, 0.0, nan, nan, 2.0].unique_by_key(fn(x: F64) { x }))
+  println([1.0, -0.0, 0.0, nan, nan, 2.0].dedup_by_key(fn(x: F64) { x }))
+  println(([1, 2, 3].join(", "), [1.5, -0.0, 2.0].join("|"), ['a', 'b'].join(""), [true, false].join(" ")))
+  println([nan, 1.0e300 * 1.0e10, 0.1 + 0.2].join(" "))
+  let e: Array[Int] = []
+  println((e.join(","), e.retain(fn(x: Int) { x > 0 }), e.chunks_exact(1), e.starts_with([]), e.last_index_of(1)))
+  let m = [("a", 1), ("b", 2)].iter().to_sorted_map()
+  println((m.contains_value(2), m.contains_value(3)))
+  println([(1, "x"), (1, "y"), (1, "x")].iter().counts())
+  let mut xs = [0, 0, 0, 0]
+  for i in 0..<4 {
+    xs = xs.set(i, i * i)
+  }
+  println(xs)
+}
+
+fn text() effects { Console } {
+  println("héllo".char_indices().collect())
+  println(("a,b,,c".rsplit(","), "banana".count("an"), "aaaa".count("aa"), "abc".count("")))
+  println(("".count(""), "🍎🍎🍎".count("🍎"), "".rsplit(","), "".char_indices().count()))
+  println(("xxhixx".trim_start_matches("x"), "xxhixx".trim_end_matches("x"), "--=a=--".trim_start_matches("-=")))
+  println(("🍎a🍎".trim_start_matches("🍎"), "e\u{301}".trim_end_matches("\u{301}")))
+}
+
+fn fixed() effects { Console } {
+  let n: I32 = -5i32
+  println((n.to_u32(), n.to_i8(), 300i32.to_u8(), 300i32.to_u16(), 255u8.to_i128()))
+  let big = 170141183460469231731687303715884105727i128
+  println((big.to_u128(), (-1i128).to_u128(), 340282366920938463463374607431768211455u128.to_i128()))
+  println((340282366920938463463374607431768211455u128.to_u128(), 255u8.to_i8(), 127u8.to_i8()))
+}
+
+fn versions() effects { Console } {
+  let texts = ["2.0.0", "1.0.0-alpha", "1.0.0+build", "1.0.0", "1.0.0-rc.1", "1.0.0-alpha.2"]
+  let parsed = texts.iter().filter_map(fn(s: String) { semver.parse(s).ok() }).collect()
+  println(parsed.sorted().iter().map(fn(v: semver.Version) { v.to_string() }).collect())
+  let a = parsed[1]
+  let b = parsed[3]
+  let c = parsed[2]
+  println((a < b, b < c, b == c, b.compare(c), b.cmp(c)))
+  println(parsed.iter().max().map(fn(v: semver.Version) { v.to_string() }))
+}

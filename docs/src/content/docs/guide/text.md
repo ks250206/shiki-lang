@@ -128,6 +128,10 @@ true
 | `reverse()` | スカラー値の順に逆転する。結合文字は前の文字から離れる |
 | `is_ascii()` | すべて ASCII なら `true` |
 | `eq_ignore_case(s)` | `to_lower()` 同士が等しいか。`"ß"` と `"SS"` のように小文字化で一致しない組は `false` |
+| `trim_start_matches(chars)` / `trim_end_matches(chars)` | `chars` に含まれる文字を先頭・末尾だけから除く。`trim_matches` と同じく文字の集合 |
+| `rsplit(sep)` | `split(sep)` の結果を後ろから並べた配列 |
+| `count(s)` | 重ならない `s` の出現回数。`"aaaa".count("aa")` は 2。空文字列は文字の間と両端に一致し、`len() + 1` |
+| `char_indices()` | `(位置, 文字)` の組のイテレータ。位置は `len()` や `get(i)` と同じスカラー値の番号で、`chars().enumerate()` と同じ |
 
 空の区切りは各スカラー値の境界に一致します。`"abc".split_once("")` は `Some((, abc))`、`"式🍎".replacen("", "-", 2)` は `-式-🍎` です。
 

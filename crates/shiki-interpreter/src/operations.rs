@@ -216,6 +216,13 @@ fn array_update(
             xs.insert(i, item);
             Value::Array(xs, depth)
         }
+        // ADR 0143: `xs[i] = x` as an expression.
+        "set" => {
+            let item = args.pop().unwrap();
+            let mut out = Value::Array(xs, depth);
+            out.replace_item(args[0].integer(), item, span)?;
+            out
+        }
         "remove_at" => {
             let i = index(&args[0], len)?;
             xs.remove(i);
@@ -871,6 +878,30 @@ pub(crate) fn string_method(
             let set = text_arg(args);
             Value::Lit(Literal::String(s.trim_matches(|c| set.contains(c)).into()))
         }
+        // ADR 0143: the argument is a set of characters, as in trim_matches.
+        "trim_start_matches" | "trim_end_matches" => {
+            let set = text_arg(args);
+            let rest = if op == "trim_start_matches" {
+                s.trim_start_matches(|c| set.contains(c))
+            } else {
+                s.trim_end_matches(|c| set.contains(c))
+            };
+            Value::Lit(Literal::String(rest.into()))
+        }
+        // Non-overlapping occurrences; an empty pattern matches between
+        // every pair of characters and at both ends (len + 1).
+        "count" => Value::Lit(Literal::Int(s.matches(text_arg(args)).count() as i64)),
+        "rsplit" => Value::array(
+            s.rsplit(text_arg(args))
+                .map(|v| Value::Lit(Literal::String(v.into())))
+                .collect(),
+            span,
+        )?,
+        "char_indices" => {
+            let mut p = Source::Chars(Arc::from(s)).pipeline();
+            Arc::make_mut(&mut p).stages.push(Stage::Enumerate(0));
+            Value::Iterator(p, 1)
+        }
         "reverse" => Value::Lit(Literal::String(s.chars().rev().collect())),
         "is_ascii" => Value::Lit(Literal::Bool(s.is_ascii())),
         "eq_ignore_case" => Value::Lit(Literal::Bool(crate::basics::eq_ignore_case(
@@ -939,13 +970,21 @@ fn count_arg(arg: &Value, op: &str, span: Span, positive: bool) -> Result<u64, D
 }
 
 fn unique(xs: &[Value]) -> Vec<Value> {
+    unique_indices(xs)
+        .into_iter()
+        .map(|i| xs[i].clone())
+        .collect()
+}
+
+/// The index of the first occurrence of each distinct value under `==`.
+fn unique_indices(xs: &[Value]) -> Vec<usize> {
     // `Key::Data` orders by immutable structure; the only interior
     // mutability inside a value is the lazy `OnceLock` view of packed arrays.
     #[allow(clippy::mutable_key_type)]
     let mut keys = BTreeSet::new();
     let mut floats = BTreeSet::new();
-    let mut result = vec![];
-    for value in xs {
+    let mut result: Vec<usize> = vec![];
+    for (i, value) in xs.iter().enumerate() {
         let new = match value {
             Value::Lit(
                 Literal::String(_)
@@ -958,10 +997,10 @@ fn unique(xs: &[Value]) -> Vec<Value> {
                 // Match ==: zeros coincide, each NaN is distinct.
                 n.is_nan() || floats.insert(if *n == 0.0 { 0 } else { n.to_bits() })
             }
-            _ => !result.contains(value),
+            _ => !result.iter().any(|&j| xs[j] == *value),
         };
         if new {
-            result.push(value.clone());
+            result.push(i);
         }
     }
     result
@@ -1135,6 +1174,15 @@ pub(crate) trait Operations: Sized {
                             break 'items;
                         }
                     }
+                    Stage::MapWhile(f) => {
+                        let Value::Variant(tag, fields, _) = self.apply(f, vec![v], span)? else {
+                            unreachable!("checked Option")
+                        };
+                        if tag == "None" {
+                            break 'items;
+                        }
+                        v = fields[0].clone();
+                    }
                     Stage::StepBy { step, remaining } => {
                         if *remaining != 0 {
                             *remaining -= 1;
@@ -1268,6 +1316,12 @@ pub(crate) trait Operations: Sized {
                 optional(x.to_int().map(|v| Value::Lit(Literal::Int(v))), span)?
             }
             (Value::Lit(Literal::Fixed(x)), "to_f64") => Value::Lit(Literal::Float(x.to_f64())),
+            // Between fixed widths, None when the value does not fit (ADR 0143).
+            (Value::Lit(Literal::Fixed(x)), op) if let Some(w) = Width::conversion(op) => optional(
+                x.convert(w)
+                    .map(|y| Value::Lit(Literal::Fixed(Box::new(y)))),
+                span,
+            )?,
             (Value::Lit(Literal::Fixed(x)), op) => {
                 let Value::Lit(Literal::Fixed(y)) = &args[0] else {
                     unreachable!()
@@ -1399,6 +1453,18 @@ pub(crate) trait Operations: Sized {
                     "ok" | "err" => {
                         optional(((op == "ok") == success).then(|| fields[0].clone()), span)?
                     }
+                    // ADR 0143.
+                    "or" if success => base,
+                    "or" => args[0].clone(),
+                    "iter" => {
+                        let items = if success {
+                            vec![fields[0].clone()]
+                        } else {
+                            vec![]
+                        };
+                        let (p, d) = Value::array(items, span)?.pipeline();
+                        Value::Iterator(p, d)
+                    }
                     // Option and Result combinators (ADR 0137).
                     "map_or" if success => self.apply(&args[1], vec![fields[0].clone()], span)?,
                     "map_or" => args[0].clone(),
@@ -1491,8 +1557,12 @@ pub(crate) trait Operations: Sized {
                     if i > 0 {
                         out.push_str(sep);
                     }
-                    if let Value::Lit(Literal::String(s)) = x {
-                        out.push_str(s);
+                    match x {
+                        Value::Lit(Literal::String(s)) => out.push_str(s),
+                        // Char, Int, F64 and Bool elements as println shows
+                        // them (ADR 0143).
+                        Value::Lit(_) => out.push_str(&x.to_string()),
+                        _ => {}
                     }
                 }
                 Value::Lit(Literal::String(out.into()))
@@ -1502,7 +1572,7 @@ pub(crate) trait Operations: Sized {
             // once, without re-deriving the depth or the element kind.
             (
                 Value::Array(..),
-                "pop" | "insert" | "remove_at" | "swap" | "rotate_left" | "rotate_right",
+                "pop" | "insert" | "remove_at" | "swap" | "rotate_left" | "rotate_right" | "set",
             ) => {
                 let Value::Array(xs, depth) = base else {
                     unreachable!("checked array")
@@ -1789,6 +1859,58 @@ pub(crate) trait Operations: Sized {
                     unreachable!("checked array argument")
                 };
                 Value::Lit(Literal::Bool(permutation(xs, ys)))
+            }
+            // ADR 0143.
+            (Value::Array(xs, _), "retain") => {
+                let mut kept = Vec::with_capacity(xs.len());
+                for x in xs.iter() {
+                    if self.apply(&args[0], vec![x.clone()], span)?.truth() {
+                        kept.push(x.clone());
+                    }
+                }
+                Value::array(kept, span)?
+            }
+            (Value::Array(xs, _), "starts_with" | "ends_with") => {
+                let Value::Array(ys, _) = &args[0] else {
+                    unreachable!("checked array argument")
+                };
+                let found = if op == "starts_with" {
+                    xs.starts_with(ys)
+                } else {
+                    xs.ends_with(ys)
+                };
+                Value::Lit(Literal::Bool(found))
+            }
+            (Value::Array(xs, _), "last_index_of") => {
+                let pos = xs.iter().rposition(|v| v == &args[0]);
+                optional(pos.map(|i| Value::Lit(Literal::Int(i as i64))), span)?
+            }
+            (Value::Array(xs, _), "chunks_exact") => {
+                let width =
+                    usize::try_from(count_arg(&args[0], op, span, true)?).unwrap_or(usize::MAX);
+                let parts = xs
+                    .chunks_exact(width)
+                    .map(|s| Value::array(s.to_vec(), span))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Value::array(parts, span)?
+            }
+            (Value::Array(xs, _), "dedup_by_key" | "unique_by_key") => {
+                let mut keys = Vec::with_capacity(xs.len());
+                for x in xs.iter() {
+                    keys.push(self.apply(&args[0], vec![x.clone()], span)?);
+                }
+                let kept: Vec<Value> = if op == "dedup_by_key" {
+                    (0..xs.len())
+                        .filter(|&i| i == 0 || keys[i - 1] != keys[i])
+                        .map(|i| xs[i].clone())
+                        .collect()
+                } else {
+                    unique_indices(&keys)
+                        .into_iter()
+                        .map(|i| xs[i].clone())
+                        .collect()
+                };
+                Value::array(kept, span)?
             }
             (Value::Array(xs, _), "dedup") => match xs {
                 Buffer::Packed(p) => {
@@ -2109,6 +2231,9 @@ pub(crate) trait Operations: Sized {
                 let depth = Value::depth(out.values(), span)?;
                 Value::Map(Arc::new(out), depth)
             }
+            (Value::Map(m, _), "contains_value") => {
+                Value::Lit(Literal::Bool(m.values().any(|v| v == &args[0])))
+            }
             (Value::Map(m, _), "contains_key") => {
                 let key = Key::into_key(args.pop().unwrap());
                 Value::Lit(Literal::Bool(m.contains_key(&key)))
@@ -2169,6 +2294,20 @@ pub(crate) trait Operations: Sized {
                     Ok(false)
                 })?;
                 Value::Set(Arc::new(set))
+            }
+            // Occurrences of each item, in key order (ADR 0143).
+            (Value::Iterator(p, _), "counts") => {
+                #[allow(clippy::mutable_key_type)] // see `unique`
+                let mut map = std::collections::BTreeMap::new();
+                self.traverse(p, span, |vm, v| {
+                    let n = map
+                        .entry(Key::into_key(v))
+                        .or_insert(Value::Lit(Literal::Int(0)));
+                    *n = Value::Lit(Literal::Int(n.integer() + 1));
+                    vm.check_comptime_len(map.len(), span)?;
+                    Ok(false)
+                })?;
+                Value::Map(Arc::new(map), 1)
             }
             (Value::Iterator(p, _), "to_sorted_map") => {
                 #[allow(clippy::mutable_key_type)] // see `unique`
@@ -2548,6 +2687,7 @@ pub(crate) trait Operations: Sized {
                     "filter_map" => Stage::FilterMap(args.pop().unwrap()),
                     "skip_while" => Stage::SkipWhile(args.pop()),
                     "take_while" => Stage::TakeWhile(args.pop().unwrap()),
+                    "map_while" => Stage::MapWhile(args.pop().unwrap()),
                     "step_by" => Stage::StepBy {
                         step: count_arg(&args[0], op, span, true)?,
                         remaining: 0,

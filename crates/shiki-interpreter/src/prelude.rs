@@ -30,6 +30,7 @@ pub const METHODS: &[&str] = &[
     "cbrt",
     "ceil",
     "chain",
+    "char_indices",
     "chars",
     "checked_abs",
     "checked_add",
@@ -40,12 +41,14 @@ pub const METHODS: &[&str] = &[
     "checked_rem",
     "checked_sub",
     "chunks",
+    "chunks_exact",
     "clamp",
     "collect",
     "collect_string",
     "concat",
     "contains",
     "contains_key",
+    "contains_value",
     "coordinates",
     "copysign",
     "cos",
@@ -53,8 +56,10 @@ pub const METHODS: &[&str] = &[
     "count",
     "count_ones",
     "count_zeros",
+    "counts",
     "cycle",
     "dedup",
+    "dedup_by_key",
     "difference",
     "div",
     "div_euclid",
@@ -140,6 +145,7 @@ pub const METHODS: &[&str] = &[
     "join_path",
     "keys",
     "last",
+    "last_index_of",
     "lcm",
     "leading_zeros",
     "len",
@@ -153,6 +159,7 @@ pub const METHODS: &[&str] = &[
     "map_err",
     "map_or",
     "map_values",
+    "map_while",
     "max",
     "max_by",
     "max_by_key",
@@ -168,6 +175,7 @@ pub const METHODS: &[&str] = &[
     "ok",
     "ok_or",
     "ok_or_else",
+    "or",
     "or_else",
     "pad_end",
     "pad_start",
@@ -196,6 +204,7 @@ pub const METHODS: &[&str] = &[
     "repeat",
     "replace",
     "replacen",
+    "retain",
     "rev",
     "reverse",
     "rfind",
@@ -203,6 +212,7 @@ pub const METHODS: &[&str] = &[
     "rotate_left",
     "rotate_right",
     "round",
+    "rsplit",
     "rsplit_once",
     "saturating_add",
     "saturating_mul",
@@ -285,12 +295,15 @@ pub const METHODS: &[&str] = &[
     "trailing_zeros",
     "trim",
     "trim_end",
+    "trim_end_matches",
     "trim_matches",
     "trim_start",
+    "trim_start_matches",
     "trunc",
     "try_fold",
     "union",
     "unique",
+    "unique_by_key",
     "unwrap",
     "unwrap_err",
     "unwrap_or",
@@ -718,7 +731,9 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             let output = Array(Box::new(Ty::Numeric(Numeric::Complex(unit))));
             (vec![], Ty::Result(Box::new(output), Box::new(Ty::String)))
         }
-        (Array(t), "join") if **t == Ty::String => (vec![Ty::String], Ty::String),
+        (Array(t), "join") if matches!(**t, Ty::String | Ty::Char | Int | Ty::F64 | Bool) => {
+            (vec![Ty::String], Ty::String)
+        }
         (Ty::Option(t) | Ty::Result(t, _), "map" | "and_then") => {
             let output = Box::new(fresh("U"));
             let container = match ty {
@@ -788,6 +803,56 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             )
         }
         (Ty::Option(t), "flatten") if matches!(**t, Ty::Option(_)) => (vec![], *t.clone()),
+        // More Option, Result, Iterator, Array, Map and String methods (ADR 0143).
+        (Ty::Option(_), "or") => (vec![ty.clone()], ty.clone()),
+        (Ty::Option(t), "iter") => (vec![], Iterator(t.clone())),
+        (Ty::Result(t, e), "or_else") => {
+            let other = Ty::Result(t.clone(), Box::new(fresh("U")));
+            (
+                vec![Ty::pure_fn(vec![*e.clone()], Box::new(other.clone()))],
+                other,
+            )
+        }
+        (Ty::Result(t, e), "flatten") if matches!(&**t, Ty::Result(_, inner) if inner == e) => {
+            (vec![], *t.clone())
+        }
+        (Iterator(t), "map_while") => {
+            let u = fresh("U");
+            (
+                vec![Ty::pure_fn(
+                    vec![*t.clone()],
+                    Box::new(Ty::Option(Box::new(u.clone()))),
+                )],
+                Iterator(Box::new(u)),
+            )
+        }
+        (Iterator(t), "counts") => (vec![], Map(t.clone(), Box::new(Int))),
+        (Array(t), "retain") => (
+            vec![Ty::pure_fn(vec![*t.clone()], Box::new(Bool))],
+            ty.clone(),
+        ),
+        (Array(_), "starts_with" | "ends_with") => (vec![ty.clone()], Bool),
+        (Array(t), "last_index_of") => (vec![*t.clone()], Ty::Option(Box::new(Int))),
+        (Array(_), "chunks_exact") => (vec![Int], Array(Box::new(ty.clone()))),
+        (Array(t), "set") => (vec![Int, *t.clone()], ty.clone()),
+        (Array(t), "dedup_by_key" | "unique_by_key") => (
+            vec![Ty::pure_fn(vec![*t.clone()], Box::new(fresh("G")))],
+            ty.clone(),
+        ),
+        (Map(_, v), "contains_value") => (vec![*v.clone()], Bool),
+        (Ty::String, "char_indices") => (
+            vec![],
+            Iterator(Box::new(Ty::Named(
+                shiki_syntax::TUPLE.into(),
+                vec![Int, Ty::Char],
+            ))),
+        ),
+        (Ty::String, "rsplit") => (vec![Ty::String], Array(Box::new(Ty::String))),
+        (Ty::String, "count") => (vec![Ty::String], Int),
+        (Ty::String, "trim_start_matches" | "trim_end_matches") => (vec![Ty::String], Ty::String),
+        (Ty::Fixed(_), op) if let Some(w) = Width::conversion(op) => {
+            (vec![], Ty::Option(Box::new(Ty::Fixed(w))))
+        }
         (Ty::Result(t, e), "map_err") => {
             let error = Box::new(fresh("U"));
             (

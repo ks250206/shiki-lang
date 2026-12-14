@@ -408,6 +408,8 @@ pub enum Stage {
     FilterMap(Value),
     SkipWhile(Option<Value>),
     TakeWhile(Value),
+    /// The `Some` payloads until the first `None` (ADR 0143).
+    MapWhile(Value),
     StepBy {
         step: u64,
         remaining: u64,
