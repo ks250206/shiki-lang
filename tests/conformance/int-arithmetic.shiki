@@ -1,0 +1,76 @@
+// Int arithmetic is exact and traps on overflow on every backend. The js
+// target computes safe integers with JavaScript numbers and larger values
+// with BigInt (ADR 0126); these cases cross that boundary in both
+// directions and mix both forms in comparisons, calls and indices.
+fn weigh(a: Int, b: Int) -> Int { a * 10 + b }
+
+fn ident[T](x: T) -> T { x }
+
+fn sum_to(n: Int) -> Int {
+  let mut total = 0
+  for i in 1..=n { total += i }
+  total
+}
+
+fn main() effects { Console } {
+  let mut i = 9007199254740990
+  i += 1
+  i += 1
+  println(i)
+  i = i - 3
+  println(i)
+  println(i * 1000 / 1000)
+  let mut k = Int.MAX - 2
+  k += 1
+  println(k)
+  println(k - Int.MAX)
+  println(Int.MIN + 1 < -9007199254740991)
+  println(9007199254740993 == 9007199254740992 + 1)
+  println([-7 % 7, -7 / 2, 7 / -2, -7 % 2, 0 / -5, -3 * 0])
+  println([(-7 % 7).to_f64(), (-3 * 0).to_f64(), (0 / -5).to_f64()])
+  println(Int.MIN / 1)
+  println(Int.MAX.to_f64())
+  for j in 9007199254740990..=9007199254740993 { print(j); print(" ") }
+  println("")
+  for j in (Int.MAX - 2)..=Int.MAX { print(j - Int.MAX); print(" ") }
+  println("")
+  for j in (Int.MIN)..<(Int.MIN + 2) { print(j); print(" ") }
+  println("")
+  for a in -9..=9 {
+    for b in [-4, -3, 3, 4] {
+      print(a.rem_euclid(b)); print(","); print(a.div_euclid(b)); print(" ")
+    }
+    println(a.abs().min(5).max(-1))
+  }
+  println(Int.MIN.rem_euclid(3))
+  println(Int.MIN.div_euclid(7))
+  println(Int.MAX.abs())
+  let xs = [10, 20, 30]
+  let mut idx = 0
+  while idx < xs.len() {
+    print(xs[idx])
+    idx += 1
+  }
+  println("")
+  let mut n = 0
+  println(weigh(n, { n += 5; n }))
+  println(weigh(Int.MAX / 100, 7))
+  println(ident(n))
+  println(ident(n + 1))
+  println([n, n * 2, Int.MAX])
+  let square = fn(x: Int) -> Int { x * x }
+  println(square(3037000499))
+  println(weigh(n, 3).to_string())
+  println(format("{} {}", n, n + 1))
+  println(sum_to(100000))
+  let m: Map[Int, String] = Map.new().insert(5, "five").insert(9007199254740993, "big")
+  println(m.get(n))
+  println(m.get(9007199254740992 + 1))
+  let mut acc = 0.0
+  let mut r = 0
+  while r < 1000 {
+    acc += (r % 7).to_f64() * 0.5
+    r += 1
+  }
+  println(acc)
+}

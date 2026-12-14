@@ -267,6 +267,8 @@ fn compare_execution_and_trap_spans() {
         "record-variants",
         "nested-functions",
         "supertraits",
+        "int-arithmetic",
+        "collection-loops",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -472,6 +474,15 @@ assert.deepEqual(main(), {tag:"Err",error:"sync failure"});
         "[3, 1].top_k(-1)",
         "(0..<3).bottom_k_by_key(Int.MIN, fn(x: Int) { -x })",
         "[1, 2, 3].binary_search_by_key(2, fn(x: Int) { 6 / (x - 2) })",
+        // Hybrid Int locals (ADR 0126) trap where BigInt values would.
+        "{ let mut k = Int.MAX - 1; k += 2; k }",
+        "{ let a = 9007199254740991; let b = a * 1024; b * a }",
+        "{ let z = 0; 7 % z }",
+        "{ let z = 0; let mut q = 9; q /= z; q }",
+        "{ let n = Int.MIN; n.abs() }",
+        "{ let n = 5; n.rem_euclid(0) }",
+        "{ let n = Int.MIN; n.div_euclid(-1) }",
+        "{ let mut s = 0; for j in 0..<10 { s += j * 1000000000000000000 }; s }",
         "bad_pre(0)",
         "bad_post(1)",
         "bad_decrease(1)",

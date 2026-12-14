@@ -106,17 +106,80 @@ function ownedMethod(ctx, v, op, args, span) {
     return arrayUpdate(own(v, x => x.slice(), span), op, args, span);
   if (v instanceof Map && (op === "insert" && args.length === 2 || op === "remove")) {
     v = own(v, x => new Map(x), span);
-    if (op === "remove") v.delete(keyOf(a));
-    else { v.set(keyOf(a), b); deepen(v, b, span); }
+    const key = keyOf(a);
+    if (op === "remove") { forgetKey(v, key); v.delete(key); }
+    else { rememberKey(v, key); v.set(key, b); deepen(v, b, span); }
     return v;
+  }
+  // `m = m.update(k, f)` and `m = m.upsert(k, v, f)` (ADR 0127): the
+  // callback sees the old value before the map changes.
+  if (v instanceof Map && (op === "update" && args.length === 2 || op === "upsert" && args.length === 3)) {
+    const key = keyOf(a), f = op === "update" ? b : args[2];
+    if (!v.has(key) && op === "update") return v;
+    const value = v.has(key) ? invoke(ctx, f, span, v.get(key)) : b;
+    v = own(v, x => new Map(x), span);
+    rememberKey(v, key);
+    v.set(key, value);
+    return deepen(v, value, span);
   }
   if (v instanceof Set && (op === "insert" || op === "remove")) {
     v = own(v, x => new Set(x), span);
-    if (op === "remove") v.delete(keyOf(a));
-    else { const key = keyOf(a); v.add(key); deepen(v, key, span); }
+    const key = keyOf(a);
+    if (op === "remove") { forgetKey(v, key); v.delete(key); }
+    else { rememberKey(v, key); v.add(key); deepen(v, key, span); }
     return v;
   }
   return method(ctx, v, op, args, 0, span);
+}
+// `let (x, rest) = xs.pop().unwrap()` followed by `xs = rest` (ADR 0127):
+// the lowering proves that nothing else reads `rest` or the old `xs`, so an
+// owned array gives up its last element in place.
+function popOwned(v, span) {
+  if (!plainArray(v)) return method(hookRoot, v, "pop", [], 0, span);
+  if (!v.length) return variant("None", [], span);
+  v = own(v, x => x.slice(), span);
+  const last = v.pop();
+  return variant("Some", [variant("@tuple", [last, v], span)], span);
+}
+// The sorted keys of a Map or Set, cached on it (ADR 0127). Only in-place
+// updates of an owned collection change one; they keep the cache in order.
+const SORTED = Symbol("sorted");
+function sortedKeys(v) {
+  let cache = v[SORTED];
+  if (cache === undefined) {
+    cache = v[SORTED] = { keys: [...v.keys()].sort(keyCompare), start: 0 };
+  } else if (cache.start > 32 && cache.start * 2 > cache.keys.length) {
+    cache.keys = cache.keys.slice(cache.start);
+    cache.start = 0;
+  }
+  return cache;
+}
+// The position of `key` in the cache, or where it belongs.
+function keySlot(cache, key) {
+  let lo = cache.start, hi = cache.keys.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (keyCompare(cache.keys[mid], key) < 0) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
+function rememberKey(v, key) {
+  const cache = v[SORTED];
+  if (cache === undefined || v.has(key)) return;
+  const keys = cache.keys;
+  if (keys.length === cache.start || keyCompare(keys[keys.length - 1], key) < 0) keys.push(key);
+  else keys.splice(keySlot(cache, key), 0, key);
+}
+function forgetKey(v, key) {
+  const cache = v[SORTED];
+  if (cache === undefined || !v.has(key)) return;
+  const keys = cache.keys;
+  if (keys[cache.start] === key) cache.start++;
+  else if (keys[keys.length - 1] === key) keys.pop();
+  else {
+    const at = keySlot(cache, key);
+    if (keys[at] === key) keys.splice(at, 1); else v[SORTED] = undefined;
+  }
 }
 function replaceOwned(values, index, value, span) {
   if (!plainArray(values)) return replace(values, index, value, span);
@@ -695,6 +758,74 @@ function integer(a, op, b, bits) {
   }
   return wrap(value, bits) === value ? value : null;
 }
+// ADR 0126: emitted Int arithmetic keeps a value in a JavaScript number while
+// it is a safe integer and in a BigInt beyond that. Every other Int value
+// (stored, passed, returned) is a BigInt. A number result is exact, never
+// -0, and takes the BigInt path, with its overflow checks, when it would
+// leave the safe range.
+const SAFE_INT = Number.MAX_SAFE_INTEGER;
+function norm(x) {
+  return typeof x === "bigint" && x >= -9007199254740991n && x <= 9007199254740991n ? Number(x) : x;
+}
+function big(x) { return typeof x === "number" ? BigInt(x) : x; }
+function islow(a, op, b, span) { return norm(binary(big(a), op, big(b), -64, span)); }
+function iadd(a, b, span) {
+  if (typeof a === "number" && typeof b === "number") {
+    const r = a + b;
+    if (r >= -SAFE_INT && r <= SAFE_INT) return r;
+  }
+  return islow(a, "+", b, span);
+}
+function isub(a, b, span) {
+  if (typeof a === "number" && typeof b === "number") {
+    const r = a - b;
+    if (r >= -SAFE_INT && r <= SAFE_INT) return r;
+  }
+  return islow(a, "-", b, span);
+}
+function imul(a, b, span) {
+  if (typeof a === "number" && typeof b === "number") {
+    const r = a * b;
+    if (r >= -SAFE_INT && r <= SAFE_INT) return r + 0;
+  }
+  return islow(a, "*", b, span);
+}
+function idiv(a, b, span) {
+  if (typeof a === "number" && typeof b === "number" && b !== 0) return (a - a % b) / b + 0;
+  return islow(a, "/", b, span);
+}
+function irem(a, b, span) {
+  if (typeof a === "number" && typeof b === "number" && b !== 0) return a % b + 0;
+  return islow(a, "%", b, span);
+}
+function ineg(a, span) {
+  if (typeof a === "number") return 0 - a;
+  return norm(negate(a, -64, span));
+}
+function iremEuclid(a, b, span) {
+  if (typeof a === "number" && typeof b === "number" && b !== 0) {
+    const r = a % b;
+    return r < 0 ? r + Math.abs(b) : r + 0;
+  }
+  return norm(integerMethod(big(a), "rem_euclid", big(b), -64, span));
+}
+function idivEuclid(a, b, span) {
+  if (typeof a === "number" && typeof b === "number" && b !== 0) {
+    let r = a % b;
+    if (r < 0) r += Math.abs(b);
+    return (a - r) / b + 0;
+  }
+  return norm(integerMethod(big(a), "div_euclid", big(b), -64, span));
+}
+function iabs(a, span) {
+  if (typeof a === "number") return Math.abs(a);
+  return norm(integerMethod(a, "abs", undefined, -64, span));
+}
+function imin(a, b) { return b < a ? b : a; }
+function imax(a, b) { return b > a ? b : a; }
+// The successor of a range counter; the loop ends before an out-of-range
+// value is observed, so this never traps.
+function inext(a) { return typeof a === "number" && a < SAFE_INT ? a + 1 : norm(big(a) + 1n); }
 // The integers start, start + step, ... below end. Ranges stay arithmetic
 // under skip, take and step_by, so these cost O(1) however many elements they
 // pass over, as Stage::Skip and Stage::StepBy do in cursor.rs.
@@ -885,7 +1016,10 @@ function iterable(value, ctx = hookRoot, span = "0:0:0") {
   if (value.queue === "Deque") return queueItems(value, ctx, span);
   if (value.soa) return soaRows(value);
   if (value.iterate) return value.iterate(ctx);
-  if (value instanceof Set || value instanceof Map) return [...value.keys()].sort(keyCompare);
+  if (value instanceof Set || value instanceof Map) {
+    const cache = sortedKeys(value);
+    return cache.keys.slice(cache.start);
+  }
   return value;
 }
 // Match Cursor::poll: only opening a child input adds a level. Stages
@@ -1267,7 +1401,8 @@ function method(ctx, v, op, args, bits, span) {
   if (op === "iter" && v instanceof Map) op = "entries";
   if ((v instanceof Set || v instanceof Map) && ["min", "max", "min_key", "max_key"].includes(op)) {
     if (!v.size) return none();
-    const key = iterable(v).at(op.startsWith("min") ? 0 : -1);
+    const cache = sortedKeys(v);
+    const key = cache.keys[op.startsWith("min") ? cache.start : cache.keys.length - 1];
     return some(v instanceof Map && !op.endsWith("_key") ? variant("@tuple", [key, v.get(key)], span) : key);
   }
   const success = v?.tag === "Ok" || v?.tag === "Some";

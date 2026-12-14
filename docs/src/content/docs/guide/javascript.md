@@ -98,6 +98,8 @@ console.log(await energy(Promise.resolve(3n), 4n));
 
 例えば `adjust(9007199254740993n, 1n)` は `9007199254740994n` を返します。末尾の `n` を外すと、最初の引数は JavaScript が正確に表現できる整数の範囲を超えるため `RangeError` になります。すでに丸められた `number` から `BigInt` を作っても元の精度は戻りません。大きな整数は最初から `bigint` で渡します。
 
+生成コードの中の `Int` の計算は、値が安全な整数の範囲にあるあいだは `number` で行い、範囲を超えると `BigInt` に切り替えます。結果とオーバーフローの検査は他の実行先と同じで、JavaScript との受け渡しでは常に `bigint` です（[ADR 0126](https://github.com/ks250206/shiki-lang/blob/main/specification/0126-javascript-integer-fast-path.md)）。
+
 `async fn` の引数には値のほか `Promise` も渡せます。すべての引数が解決されると型と[事前条件](../contracts/)を検査して計算を始めます。戻り値は `Promise` です。引数の拒否や契約違反も拒否として伝わるので `try` と `await` で処理します。`Task.join` の結果は呼び出した順に並びます。
 
 ## TypeScript から使う
