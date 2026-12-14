@@ -1024,9 +1024,11 @@ impl Value {
                 let before = xs[j].shallow_depth();
                 xs[j].write_place(rest, item, span)?;
                 let after = xs[j].shallow_depth();
+                // Rescan the siblings only when the deepest element got
+                // shallower; an update at the same depth is O(1).
                 if after >= *depth {
                     *depth = after + 1;
-                } else if before + 1 == *depth {
+                } else if after < before && before + 1 == *depth {
                     *depth = Self::depth(xs.iter(), span)?;
                 }
             }
@@ -1041,7 +1043,7 @@ impl Value {
                 let after = m.values[idx].shallow_depth();
                 if after >= *depth {
                     *depth = after + 1;
-                } else if before + 1 == *depth {
+                } else if after < before && before + 1 == *depth {
                     *depth = Self::depth(m.values.iter(), span)?;
                 }
             }
@@ -1079,7 +1081,7 @@ impl Value {
                 let after = xs[j].shallow_depth();
                 if after >= *depth {
                     *depth = Self::depth(std::iter::once(&xs[j]), span)?;
-                } else if before + 1 == *depth {
+                } else if after < before && before + 1 == *depth {
                     *depth = Self::depth(xs.iter(), span)?;
                 }
             }

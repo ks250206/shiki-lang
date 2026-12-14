@@ -530,3 +530,28 @@ fn main() effects { Console } {
         copies(src)
     );
 }
+
+#[test]
+fn field_updates_of_array_elements_are_constant_time() {
+    // `ps[i].y += 1` rescanned every element's depth before each write:
+    // quadratic, over 30 s for these updates in a debug build.
+    let start = Instant::now();
+    let out = run(r#"
+struct P { x: Int, y: Int, tags: Array[Int] }
+fn main() effects { Console } {
+  let n = 40000
+  let mut ps = (0..<n).map(fn(i: Int) { P { x: i, y: 0, tags: [] } }).collect()
+  for i in 0..<n {
+    ps[i].y += 1
+    ps[i].x = ps[i].x * 2
+  }
+  ps[3].tags = [1]
+  let mut nested = [[[1]], [[2]]]
+  nested[0][0] = [5, 6]
+  nested[1] = []
+  println((ps[n - 1].x, ps[n - 1].y, ps[3].tags, nested))
+}
+"#);
+    assert_eq!(out, "(79998, 1, [1], [[[5, 6]], []])\n");
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+}
