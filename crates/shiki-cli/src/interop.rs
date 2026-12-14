@@ -178,7 +178,12 @@ fn persist(path: &Path, bytes: &[u8]) -> Fallible<()> {
     }
     let parent = crate::backend::output_parent(path)?;
     let fail = |e| crate::backend::output_error(path, e);
-    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(fail)?;
+    // A shared library is executable like a linker's output.
+    let shared = path
+        .extension()
+        .is_some_and(|e| matches!(e.to_str(), Some("so" | "dylib" | "dll")));
+    let mode = if shared { 0o777 } else { 0o666 };
+    let mut tmp = crate::output_file(parent, mode).map_err(fail)?;
     tmp.write_all(bytes).map_err(fail)?;
     tmp.persist(path).map_err(|e| fail(e.error))?;
     Ok(())

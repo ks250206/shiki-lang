@@ -756,6 +756,8 @@ pub struct Globals<'a> {
     /// Targets of compound assignments whose right-hand side already holds
     /// the new value (#215); see [`Globals::assignment_op`].
     pub(crate) plain_assignments: HashSet<Span>,
+    /// Ends (file, offset) of integer literals written with `i64`.
+    pub(crate) suffixed: HashSet<(usize, usize)>,
     pub records: HashMap<String, HashMap<String, Ty>>,
     /// The bounds of a struct's parameters, by position (ADR 0119).
     pub record_bounds: HashMap<String, Vec<(usize, String)>>,
@@ -860,6 +862,7 @@ impl<'a> Globals<'a> {
         }
         let mut g = Self {
             layout,
+            suffixed: program.suffixed.iter().map(|s| (s.file, s.end)).collect(),
             ..Self::default()
         };
         g.names

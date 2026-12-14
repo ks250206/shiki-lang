@@ -32,7 +32,9 @@ fn needs_space(prev: &str, current: &str, prefix: bool, binding: bool) -> bool {
         return false;
     }
     if matches!(current, "(" | "[") {
+        // `"text"[1..<3]` slices a string literal (#216).
         return !matches!(prev, ")" | "]" | "?" | "}")
+            && !(current == "[" && prev.ends_with('"'))
             && (matches!(
                 prev,
                 "let"
@@ -116,6 +118,32 @@ fn unary(prev: &str) -> bool {
         )
 }
 
+/// A binary operator that leaves its expression open at the end of a line:
+/// the next line continues it and is indented one more level.
+fn continues(code: &str, before: &str) -> bool {
+    matches!(
+        code,
+        "+" | "-"
+            | "*"
+            | "**"
+            | "/"
+            | "%"
+            | "&&"
+            | "||"
+            | "&"
+            | "^"
+            | "=="
+            | "!="
+            | "<"
+            | ">"
+            | "<="
+            | ">="
+            | "<<"
+            | ">>"
+            | "|>"
+    ) && !(code == "*" && before == ".")
+}
+
 /// The same formatter is used by the native CLI, language server and WASI.
 pub fn format_source(source: &str) -> Fallible<String> {
     module_info(source)?;
@@ -130,9 +158,15 @@ pub fn format_source(source: &str) -> Fallible<String> {
     let mut after_statement = false;
     let mut record = false;
     let mut code = "";
+    // The code token before `code`.
+    let mut before = "";
+    // The first code token of the current line, and whether the formatter
+    // is inside the braces of `import a.{X, Y}` (#216).
+    let mut line_head = "";
+    let mut selection = false;
     // The last token was the `@` of a `name @ pattern` binding.
     let mut binding = false;
-    for token in &tokens {
+    for (index, token) in tokens.iter().enumerate() {
         let word = token.text(source);
         match token.kind {
             Kind::Eof => break,
@@ -144,6 +178,15 @@ pub fn format_source(source: &str) -> Fallible<String> {
             _ => {}
         }
         let comment = token.kind == Kind::Trivia;
+        if !comment && (breaks > 0 || formatted.is_empty()) {
+            line_head = word;
+        }
+        let tight = selection && (prev == "{" || word == "}");
+        if word == "{" && prev == "." && line_head == "import" {
+            selection = true;
+        } else if word == "}" {
+            selection = false;
+        }
         if word == "struct" && stack.is_empty() {
             record = true;
         }
@@ -168,17 +211,29 @@ pub fn format_source(source: &str) -> Fallible<String> {
         if !formatted.is_empty() {
             if breaks > 0 {
                 formatted.push_str(if breaks > 1 { "\n\n" } else { "\n" });
+                // A comment line is indented like the code line it precedes.
+                let lead = if comment {
+                    tokens[index + 1..]
+                        .iter()
+                        .find(|t| {
+                            !matches!(t.kind, Kind::Newline | Kind::Trivia) || t.kind == Kind::Eof
+                        })
+                        .map_or("", |t| t.text(source))
+                } else {
+                    word
+                };
                 let extra = usize::from(
-                    matches!(
-                        word,
+                    (matches!(
+                        lead,
                         "requires" | "ensures" | "invariant" | "decreases" | "."
-                    ) && !(record && stack.len() == 1 && word == "invariant"),
+                    ) && !(record && stack.len() == 1 && lead == "invariant"))
+                        || continues(code, before),
                 );
                 formatted.push_str(&"  ".repeat(stack.len() + extra));
             } else if comment
-                || last_comment
-                || (word == "?" && unary(code))
-                || needs_space(prev, word, prefix, binding)
+                || (last_comment && !matches!(word, ")" | "]" | "," | ";"))
+                || (!tight
+                    && ((word == "?" && unary(code)) || needs_space(prev, word, prefix, binding)))
             {
                 formatted.push(' ');
             }
@@ -202,6 +257,7 @@ pub fn format_source(source: &str) -> Fallible<String> {
             after_statement = word == ";";
             prefix = matches!(word, "!" | "~")
                 || (matches!(word, "-" | "?") && (unary(code) || breaks > 0));
+            before = code;
             code = word;
         }
         formatted.push_str(word);

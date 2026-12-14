@@ -18,7 +18,7 @@ impl Checker<'_> {
             || e.span.is_synthetic()
             || self.ghost
             || self.proof
-            || e.any(&mut |e| controls(e))
+            || e.any(&mut |e| controls(e) || traps(e))
         {
             return;
         }
@@ -40,11 +40,18 @@ impl Checker<'_> {
             ExprKind::Method(receiver, method, _) => {
                 let receiver_ty = type_at(receiver.span);
                 let declared = match &receiver_ty {
-                    Some(Ty::Named(record, _)) => self
-                        .globals
-                        .methods
-                        .get(record)
-                        .is_some_and(|m| m.contains_key(&method.text)),
+                    // A field holding a function is called like a method.
+                    Some(Ty::Named(record, _)) => {
+                        self.globals
+                            .methods
+                            .get(record)
+                            .is_some_and(|m| m.contains_key(&method.text))
+                            || self
+                                .globals
+                                .records
+                                .get(record)
+                                .is_some_and(|f| f.contains_key(&method.text))
+                    }
                     Some(Ty::Param(_) | Ty::Dyn(..)) | None => true,
                     _ => false,
                 } || self.globals.traits.iter().any(|(name, t)| {
@@ -69,7 +76,7 @@ impl Checker<'_> {
                         )
                     }
                     _ => format!(
-                        "the result of .{}(...) is discarded: it returns a new {ty} and has no effect; use the value, or write `let _ = ...` to discard it",
+                        "the result of .{}(...) is discarded: it returns a value of type {ty} and has no effect; use the value, or write `let _ = ...` to discard it",
                         method.text
                     ),
                 }
@@ -97,6 +104,22 @@ fn controls(e: &Expr) -> bool {
         ExprKind::Block(statements, _) => statements
             .iter()
             .any(|s| matches!(s, Statement::Assign(..) | Statement::Assert(_))),
+        _ => false,
+    }
+}
+
+/// Operations that stop the program on a bad value: a statement such as
+/// `o.unwrap()` or `xs[i]` checks that value, so its result may be dropped.
+fn traps(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Index(..) => true,
+        ExprKind::Binary(op, _, divisor) => {
+            matches!(op.as_str(), "/" | "%") && !matches!(divisor.kind, ExprKind::Lit(_))
+        }
+        ExprKind::Method(_, method, _) => matches!(
+            method.text.as_str(),
+            "unwrap" | "expect" | "unwrap_err" | "expect_err"
+        ),
         _ => false,
     }
 }

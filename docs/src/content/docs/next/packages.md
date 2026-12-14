@@ -14,7 +14,7 @@ shiki run demo
 shiki test numbers
 ```
 
-`shiki new` は `created application package 'demo' at demo/` のように作成したパッケージを表示します。`--lib` はディレクトリの前後どちらにも書けます。足りない親ディレクトリも作成します。パッケージ名（ディレクトリ名、または `--name NAME`）は英字で始め、英数字・`-`・`_` だけを使います。生成されるファイルは `shiki fmt --check` と `shiki lint` をそのまま通ります。
+`shiki new` は `created application package 'demo' at demo/` のように作成したパッケージを表示します。`--lib` はディレクトリの前後どちらにも書けます。足りない親ディレクトリも作成します。パッケージ名（ディレクトリ名、または `--name NAME`）は英字で始め、英数字・`-`・`_` だけを使います。生成されるファイルは `shiki fmt --check` と `shiki lint` をそのまま通ります。ビルドの成果物を置く `target/` を除外する `.gitignore` も作ります（すでにあれば変更しません）。`git init` は行いません。
 
 `demo` は `Hello, Shiki!` を表示します。`numbers` は整数を2倍にする関数とテストを持ち、`shiki test numbers` を実行すると1件のテストが通ります。
 
@@ -26,7 +26,7 @@ pub fn double(n: Int) -> Int { n * 2 }
 }
 ```
 
-既存のディレクトリを使う場合は、その中で `shiki init` を実行します。ディレクトリ名がパッケージ名に使えない場合（`My Dir` など）は `shiki init --name my_dir` のように指定します。既存の `src/main.shiki` や `src/lib.shiki` は保持されます。`shiki.toml` がすでにあれば作成を中止します。
+既存のディレクトリを使う場合は、その中で `shiki init` を実行します。ディレクトリ名がパッケージ名に使えない場合（`My Dir` など）は `shiki init --name my_dir` のように指定します。既存の `src/main.shiki` や `src/lib.shiki` は保持され、`src/lib.shiki` だけがあれば `--lib` がなくてもライブラリとして初期化します（`src/main.shiki` は作りません）。`shiki.toml` がすでにあれば `this directory already has a shiki.toml` と示して作成を中止します。
 
 ## パスで依存先を登録する
 
@@ -71,12 +71,24 @@ shiki run
 shiki test
 ```
 
-ファイルを省略すると、現在のディレクトリから上に向かって最初の `shiki.toml` を探します。`src/main.shiki` があればそこから、なければ `src/lib.shiki` から読み込みます。`test` は読み込んだ依存先のテストも1回ずつ実行します。
+ファイルを省略すると、現在のディレクトリから上に向かって最初の `shiki.toml` を探します。`src/main.shiki` があればそこから、なければ `src/lib.shiki` から読み込みます。`check` と `test` は、エントリーが `import` していないものも含めて `src/` の下のすべてのモジュール（`src/util/other.shiki` は `util.other`）を読み込むので、まだ使っていないモジュールの誤りやテストも見落としません。ファイル名がモジュール名として書けないファイル（`bad-name.shiki` など）は対象になりません。
+
+`shiki.toml` と同じ階層の `tests/` に置いたファイルは結合テストとして、`check` と `test` が自動で読み込みます。`tests/` のファイルは自分のパッケージをパッケージ名（`-` は `_` に置き換えた `geo_lib` など）で `import` でき、`import geo_lib` はエントリー（`src/lib.shiki`）を、`import geo_lib.util` は `src/util.shiki` を指します。テスト名は `tests.integ.doubles_twice` のように `tests.` とファイルのパスで始まります。`tests/` があるときはエントリーもほかのモジュールと同じく読み込むため、エントリーのテスト名にもモジュール名が付きます（`lib.doubles`）。
+
+```text title="geo-lib/tests/integ.shiki"
+import geo_lib
+
+@test fn doubles_twice() {
+  assert geo_lib.double(geo_lib.double(1)) == 4
+}
+````test` は読み込んだ依存先のテストも1回ずつ実行します。
+
+パッケージで `-o` を付けずに `shiki build` を実行すると、成果物を `src/` ではなく `shiki.toml` と同じ階層の `target/` に書きます（`target/main.wasm`、`--target js` なら `target/lib.js` と `target/lib.js.map` など）。`-o` を付けるとそのパスに書きます。
 
 ## 名前の解決と削除
 
 - `import numbers` は依存先の `src/lib.shiki` を、`import numbers.math` は依存先の `src/math.shiki` を読み込みます。依存名で始まらないパスは自パッケージの `src` から解決します。
 - `shiki run src/main.shiki` のようにファイルを明示すると、[単体ファイルのモジュール規則](../../next/modules/) が適用されます。`shiki.toml` の依存を使う場合はファイルを省略するかパッケージのディレクトリを指定します。
-- `shiki remove numbers` はマニフェストの登録を削除します。ライブラリのファイルは残ります。アプリ側の `import` と関数の呼び出しも忘れずに整理してください。
+- `shiki remove numbers` はマニフェストの登録を削除し、`Removed numbers` と表示します。ライブラリのファイルは残ります。アプリ側の `import` と関数の呼び出しも忘れずに整理してください。
 
 無効なマニフェストや依存の循環は `SHK-I004` で報告されます。特定の版を共有する方法は [依存の固定とオフライン実行](../../guide/distribution/) を参照してください。

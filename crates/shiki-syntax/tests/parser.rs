@@ -1081,3 +1081,14 @@ fn bounds_serde_default_some_nesting_depth() {
     let err = parse(&src).unwrap_err();
     assert_eq!(err.code, "SHK-P001");
 }
+
+#[test]
+fn formatter_keeps_selected_imports_and_string_slices_tight() {
+    let src = "import geo.{ Point ,norm2 }\nstruct P(Int,Int)\nfn main(){let s=\"abc\" [0..<2]\nlet p=P(1,2)\n}\n";
+    let formatted = format_source(src).unwrap();
+    assert_eq!(
+        formatted,
+        "import geo.{Point, norm2}\nstruct P(Int, Int)\nfn main() {\n  let s = \"abc\"[0..<2]\n  let p = P(1, 2)\n}\n"
+    );
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+}

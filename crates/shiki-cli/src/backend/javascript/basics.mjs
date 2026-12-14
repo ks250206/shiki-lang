@@ -126,7 +126,7 @@ function formatField(value, spec, args = []) {
       if (!float || !Number.isFinite(value)) return null;
       s = split(generalText(value, Number(precision ?? 6), mode === "G", !!alternate));
     } else if (precision !== undefined || mode === "f" || mode === "e" || mode === "E") {
-      if (!float || !Number.isFinite(value) || alternate) return null;
+      if (!float || !Number.isFinite(value)) return null;
       s = split(mode === "e" || mode === "E" ? scientificText(value, n, mode) : fixed(value, BigInt(n)));
     } else if (radix) {
       if (!integer) return null;

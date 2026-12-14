@@ -34,7 +34,7 @@ shiki add numbers --version '^0.1' --registry ../store
 shiki lock --registry ../store
 ```
 
-`add` はレジストリに条件を満たす版があることを確かめてから、`shiki.toml` に `numbers = "^0.1"` を書き込みます。版の条件はレジストリなしには解決できないため、`--registry DIR` も環境変数 `SHIKI_REGISTRY` もないときは `no registry configured` で失敗します。`lock` が条件を満たす最新の通常版を選びます。ここでは `0.1.0` 以上、`0.2.0` 未満が対象です。特定の版だけを許すなら `=0.1.0` を使います。公開名にハイフンが入るときは `numbers = { package = "my-numbers", version = "^0.1" }` のように別名を指定できます。
+`add` はレジストリに条件を満たす版があることを確かめてから、`shiki.toml` に `numbers = "^0.1"` を書き込み、`Added numbers (registry, version ^0.1)` と表示します。版の条件はレジストリなしには解決できないため、`--registry DIR` も環境変数 `SHIKI_REGISTRY` もないときは `no registry configured` で失敗します。`lock` が条件を満たす最新の通常版を選びます。ここでは `0.1.0` 以上、`0.2.0` 未満が対象です。特定の版だけを許すなら `=0.1.0` を使います。公開名にハイフンが入るときは `numbers = { package = "my-numbers", version = "^0.1" }` のように別名を指定できます。
 
 ```shiki title="demo/src/main.shiki"
 import numbers

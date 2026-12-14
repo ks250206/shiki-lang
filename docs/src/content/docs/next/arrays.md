@@ -423,4 +423,4 @@ Ok([])
 Err("graph index out of range")
 ```
 
-[Playground で試す](../../playground/?example=cycles)。同じ要素へ何度到達しても、結果には一度だけ現れます。実行時に一時的なグラフを作り、到達できない循環を回収します。元の値は変わりません。要素と始点はそれぞれ最大 65,536 個、矢印は合計 262,144 本までです。個数の不一致、上限超過、範囲外の添字は `Err` になります。
+[Playground で試す](../../playground/?example=cycles)。同じ要素へ何度到達しても、結果には一度だけ現れます。実行時に一時的なグラフを作り、到達できない循環を回収します。元の値は変わりません。要素と始点はそれぞれ最大 65,536 個、矢印は合計 262,144 本までです。個数の不一致、上限超過、範囲外の添字は `Err` になります。`reachable` はインタープリター・Wasm・ネイティブで使えます。JavaScript ターゲットには未対応で、`shiki build --target js` は `SHK-B001 unsupported on the js target: method 'reachable'` で止まります。

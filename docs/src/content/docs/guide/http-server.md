@@ -13,7 +13,7 @@ description: 純粋な関数でルーティングとミドルウェアをテス�
 import std.http
 import std.bytes
 
-fn missing(req: http.Request) -> http.Response {
+fn missing(_req: http.Request) -> http.Response {
   http.json(404, "{\"error\":\"missing\"}").unwrap_or(http.empty(500))
 }
 

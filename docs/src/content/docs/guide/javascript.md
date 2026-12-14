@@ -48,7 +48,7 @@ shiki build readings.shiki --target js -o readings.mjs
 node --enable-source-maps readings.mjs
 ```
 
-最初と最後のコマンドでそれぞれ `25` が表示されます。ビルド後は JavaScript ファイルだけで実行できます。`readings.mjs.map` があれば、実行時エラーのスタックに元の Shiki の位置が表示されます。マップには読み込んだモジュールを含むソース全文が入るので、配布前に内容を確認します。
+最初と最後のコマンドでそれぞれ `25` が表示されます。ビルド後は JavaScript ファイルだけで実行できます。`node` でプログラムとして実行したときの実行時エラーは、`shiki run` と同じ `readings.shiki:31:3: error[SHK-R001]: integer overflow` の形で標準エラーに出し、終了コードを `1` にします。`import` したモジュールの関数が失敗したときは、`code` と `span` を持つ `Error` を投げます。`readings.mjs.map` があれば、そのスタックに元の Shiki の位置が表示されます。マップには読み込んだモジュールを含むソース全文が入るので、配布前に内容を確認します。
 
 `-o readings.js` としても生成できます。CommonJS に設定したディレクトリでは `.mjs` を選びます。`import` で読み込むと `main` は自動実行されません。
 
@@ -58,7 +58,7 @@ node --enable-source-maps readings.mjs
 shiki build readings.shiki --target js --bindings typescript -o readings
 ```
 
-`readings` に `index.js`、`index.js.map`、`index.d.ts`、`package.json` が入ります。出力先は新しいディレクトリ、空のディレクトリ、または以前に同じ方法で生成したパッケージにします。ライブラリだけを作る場合、`main` は省略できます。
+`readings` に `index.js`、`index.js.map`、`index.d.ts`、`package.json` が入ります。`index.d.ts` の引数名は Shiki の引数名（TypeScript の予約語などに当たる名前は `arg0` のような位置の名前）で、関数の直前の `///` コメントは JSDoc になります。`shiki.toml` のあるパッケージでは、`package.json` の `name` はパッケージ名です（単体ファイルでは `shiki-` とファイル名）。出力先は新しいディレクトリ、空のディレクトリ、または以前に同じ方法で生成したパッケージにします。ライブラリだけを作る場合、`main` は省略できます。
 
 ```js title="use.mjs"
 import { adjust, calibrate, energy } from "./readings/index.js";
@@ -97,6 +97,10 @@ console.log(await energy(Promise.resolve(3n), 4n));
 | `Result[T, E]` | 右の形式 | `{tag: "Ok", value}` / `{tag: "Err", error}` |
 
 例えば `adjust(9007199254740993n, 1n)` は `9007199254740994n` を返します。末尾の `n` を外すと、最初の引数は JavaScript が正確に表現できる整数の範囲を超えるため `RangeError` になります。すでに丸められた `number` から `BigInt` を作っても元の精度は戻りません。大きな整数は最初から `bigint` で渡します。
+
+生成コードの中の `Int` の計算は、値が安全な整数の範囲にあるあいだは `number` で行い、範囲を超えると `BigInt` に切り替えます。結果とオーバーフローの検査は他の実行先と同じで、JavaScript との受け渡しでは常に `bigint` です（[ADR 0126](https://github.com/ks250206/shiki-lang/blob/main/specification/0126-javascript-integer-fast-path.md)）。
+
+呼び出しの深さの上限はインタプリタと同じ 10,000、値の入れ子の深さの上限は 1,000 です。`node` の既定のスタックでは単純な再帰でもおよそ 4,000 段で尽き、そのときは実行中の最も内側の関数（値の表示や `==` の途中なら、その式）の位置で `SHK-R005` になります。深い再帰が必要なら `node --stack-size=4000 app.mjs` のようにスタックを大きくします（[ADR 0129](https://github.com/ks250206/shiki-lang/blob/main/specification/0129-javascript-depth-limits.md)）。
 
 `async fn` の引数には値のほか `Promise` も渡せます。すべての引数が解決されると型と[事前条件](../contracts/)を検査して計算を始めます。戻り値は `Promise` です。引数の拒否や契約違反も拒否として伝わるので `try` と `await` で処理します。`Task.join` の結果は呼び出した順に並びます。
 
@@ -216,6 +220,6 @@ console.log(await read("sample.txt")); // こちらは Err
 
 ## 対応範囲
 
-整数・浮動小数点数・文字列の計算、配列、パターン照合、クロージャ、ループ、契約、`std.bytes`、`std.random`（シードによる再現可能な乱数と `Rng`）、`std.http` のデータ操作、`Console`、`await`、`Task.sleep` と `Task.join` が使えます。`Task.join` は JavaScript のイベントループ上で動きます。`Task.timeout` と失敗時の他のタスクの中断には対応していません。
+整数・浮動小数点数・文字列の計算、配列、パターン照合、クロージャ、ループ、契約、`std.bytes`（`base64url`・`from_base64url`・`to_latin1`・`to_windows1252`・`to_shift_jis` を除く。これらは `SHK-B001` になります）、`std.random`（シードによる再現可能な乱数と `Rng`）、`std.http` のデータ操作、`Console`、`await`、`Task.sleep` と `Task.join` が使えます。`Task.join` は JavaScript のイベントループ上で動きます。`Task.timeout` と失敗時の他のタスクの中断には対応していません。
 
 公開関数の引数と戻り値には表の型と同期関数を組み合わせます。ジェネリック関数を公開するには、具体的な型を指定した `pub fn` から呼び出します。複素数や自動微分、TCP ソケットなど未対応の機能には、ビルド時に位置付きの `SHK-B001` が表示されます。[実行先の選び方](../build/)も参照してください。

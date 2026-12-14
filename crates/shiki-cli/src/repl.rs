@@ -71,6 +71,11 @@ pub fn run() -> ExitCode {
                 continue;
             }
             "" if pending.is_empty() => continue,
+            ":type" if pending.is_empty() => {
+                eprintln!("error: :type needs an expression, as in :type 1 + 2");
+                failed = true;
+                continue;
+            }
             command
                 if pending.is_empty()
                     && command.starts_with(':')

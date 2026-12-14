@@ -710,7 +710,18 @@ fn missing_solvers_and_tools_are_named_with_how_to_get_them() {
             t["name"].as_str().unwrap().to_owned()
         })
         .collect();
-    assert_eq!(names, ["z3", "cvc5", "node", "rustc", "wasm32-wasip1"]);
+    // component and browser builds need wasm32-unknown-unknown too.
+    assert_eq!(
+        names,
+        [
+            "z3",
+            "cvc5",
+            "node",
+            "rustc",
+            "wasm32-wasip1",
+            "wasm32-unknown-unknown"
+        ]
+    );
     assert!(!report["features"].as_array().unwrap().is_empty());
     let text = String::from_utf8(run(&["doctor"]).stdout).unwrap();
     assert!(

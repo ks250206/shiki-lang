@@ -8,6 +8,10 @@
     "severity": { "const": "error" },
     "code": { "type": "string", "pattern": "^SHK-[A-Z][0-9]{3}$" },
     "message": { "type": "string" },
+    "line": { "type": "integer", "minimum": 1 },
+    "column": { "type": "integer", "minimum": 1 },
+    "endLine": { "type": "integer", "minimum": 1 },
+    "endColumn": { "type": "integer", "minimum": 1 },
     "span": {
       "type": "object",
       "required": ["file", "startByte", "endByte"],

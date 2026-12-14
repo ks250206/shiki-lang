@@ -379,7 +379,19 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
             .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
             .map(|t| t.text(source))
             .collect();
-        words.windows(2).any(|w| w == ["fn", "format"])
+        // A module-level `fn format`; a method of that name is called
+        // with a receiver and never takes a template's place.
+        let mut depth = 0usize;
+        let mut declared = false;
+        for w in words.windows(2) {
+            match w[0] {
+                "{" => depth += 1,
+                "}" => depth = depth.saturating_sub(1),
+                "fn" if depth == 0 && w[1] == "format" => declared = true,
+                _ => {}
+            }
+        }
+        declared
             || source.lines().any(|line| {
                 let line = line.trim_start().trim_start_matches("pub ");
                 (line.starts_with("use ") || line.starts_with("import "))
@@ -417,6 +429,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         macro_names: vec![],
         self_type: None,
         in_generator: false,
+        suffixed: vec![],
         declares_format,
         mutable_bindings: Default::default(),
         param_patterns: None,
@@ -1534,7 +1547,42 @@ fn declarations(
         enums,
         consts,
         synthetic,
+        suffixed: std::mem::take(&mut p.suffixed),
     })
+}
+
+/// The offset in a string literal's source of byte `at` of its value:
+/// escapes are longer in the source, and a raw literal has a prefix.
+/// `None` for a multi-line literal, whose value drops indentation.
+fn source_offset(literal: &str, at: usize) -> Option<usize> {
+    if literal.contains("\"\"\"") {
+        return None;
+    }
+    let open = literal.find('"')? + 1;
+    if literal.starts_with('r') {
+        return Some(open + at);
+    }
+    let body = &literal[open..];
+    let (mut value, mut i) = (0, 0);
+    while value < at {
+        let c = body[i..].chars().next()?;
+        if c == '\\' {
+            let escape = &body[i + 1..];
+            if escape.starts_with("u{") {
+                let close = escape.find('}')?;
+                let n = u32::from_str_radix(&escape[2..close], 16).ok()?;
+                value += char::from_u32(n)?.len_utf8();
+                i += close + 2;
+            } else {
+                value += 1;
+                i += 2;
+            }
+        } else {
+            value += c.len_utf8();
+            i += c.len_utf8();
+        }
+    }
+    (value == at).then_some(open + i)
 }
 
 /// Evaluate the module's constants and replace every use (ADR 0099).
@@ -1692,6 +1740,8 @@ struct Parser<'a> {
     macro_names: Vec<Name>,
     self_type: Option<(String, Vec<Type>)>,
     in_generator: bool,
+    /// Integer literal tokens written with `i64` (Program::suffixed).
+    suffixed: Vec<Span>,
     /// Whether this file declares or imports a function named `format`,
     /// whose templates are its own.
     declares_format: bool,
@@ -3891,7 +3941,7 @@ impl<'a> Parser<'a> {
             } =>
             {
                 self.bump();
-                Lit(lexer::literal(self.bump(), self.source, true)?)
+                Lit(self.expression_literal(true)?)
             }
             "-" | "!" | "~" | "await" => {
                 let op = self.bump().text(self.source);
@@ -3942,7 +3992,7 @@ impl<'a> Parser<'a> {
                 }
                 Construct(ty, Box::new(input), csv)
             }
-            _ if self.is_literal() => Lit(lexer::literal(self.bump(), self.source, false)?),
+            _ if self.is_literal() => Lit(self.expression_literal(false)?),
             // `1 +* 2` or `let y =` at the end of a block.
             _ if self.token().kind != Kind::Ident => return self.error("expected expression"),
             _ => {
@@ -3994,7 +4044,12 @@ impl<'a> Parser<'a> {
                     Struct(Callee { name, type_args }, vec![])
                 } else if self.eat("(") {
                     let mut args = self.list(")", |p| p.expr(0, true))?;
-                    if name.text == "format" && type_args.is_empty() && !self.declares_format {
+                    // A local closure named `format` keeps its arguments.
+                    if name.text == "format"
+                        && type_args.is_empty()
+                        && !self.declares_format
+                        && !self.locals.iter().any(|l| l == "format")
+                    {
                         self.name_format_fields(&mut args);
                     }
                     Call(Callee { name, type_args }, args)
@@ -4158,6 +4213,15 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
+    /// A literal in an expression, noting an `i64` suffix.
+    fn expression_literal(&mut self, negative: bool) -> Fallible<Literal> {
+        let token = self.bump();
+        if token.kind == Kind::Int && token.text(self.source).ends_with("i64") {
+            self.suffixed.push(token.span);
+        }
+        lexer::literal(token, self.source, negative)
+    }
+
     /// `format("{total:>width$}", ...)` reads variables in scope: the
     /// template names positions after the written arguments, and the
     /// names become those arguments (ADR 0123).
@@ -4175,18 +4239,24 @@ impl<'a> Parser<'a> {
             return;
         }
         args[0].kind = ExprKind::Lit(Literal::String(template.into()));
-        // A name's span lies inside the literal, where an escape before it
-        // can shift it; it never leaves the literal.
-        let last = span.end.saturating_sub(1).max(span.start);
+        let source = self.source.get(span.start..span.end).unwrap_or("");
         for (text, at) in names {
-            let start = (span.start + 1 + at).min(last);
-            let mut name = Name {
-                public: false,
-                span: Span {
-                    start,
-                    end: (start + text.len()).min(last).max(start),
+            let name_span = match source_offset(source, at) {
+                Some(start) => Span {
+                    start: span.start + start,
+                    end: span.start + start + text.len(),
                     ..span
                 },
+                // A multi-line literal drops its indentation: its opening
+                // quote stands for the name.
+                None => Span {
+                    end: span.start + 1,
+                    ..span
+                },
+            };
+            let mut name = Name {
+                public: false,
+                span: name_span,
                 text,
             };
             self.const_use(&mut name, false);

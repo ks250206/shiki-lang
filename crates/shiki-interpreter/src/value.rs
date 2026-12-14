@@ -826,6 +826,32 @@ impl Value {
         Ok(())
     }
 
+    /// `xs = xs.insert(i, v)` on the variable's own storage (ADR 0127): the
+    /// buffer is copied only when another value shares it, so appending at
+    /// the end in a loop is amortized O(1). The array is unchanged when the
+    /// index is out of bounds.
+    pub fn insert_in_place(&mut self, index: &Value, item: Value, span: Span) -> Fallible<()> {
+        let Self::Array(buffer, depth) = self else {
+            unreachable!("checked array")
+        };
+        let len = buffer.len();
+        let i = index.integer();
+        let at = usize::try_from(i)
+            .ok()
+            .filter(|&j| j <= len)
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    "SHK-R007",
+                    span,
+                    format!("index {i} out of bounds for length {len}"),
+                )
+            })?;
+        let item_depth = Self::depth(std::iter::once(&item), span)?;
+        buffer.insert(at, item);
+        *depth = (*depth).max(item_depth);
+        Ok(())
+    }
+
     /// `m = m.insert(k, v)` on the variable's own storage: `Arc::make_mut`
     /// copies only when another value shares the map, so a loop of updates is
     /// linear and earlier snapshots keep their contents.
@@ -1228,6 +1254,7 @@ impl Value {
         matches!(
             (self, op, args),
             (Self::Array(..), "push" | "concat" | "extend", 1)
+                | (Self::Array(..), "insert", 2)
                 | (Self::Map(..), "insert", 2)
                 | (Self::Map(..), "remove", 1)
                 | (Self::Set(_), "insert" | "remove", 1)
@@ -1246,6 +1273,10 @@ impl Value {
     ) -> Result<(), M::Error> {
         let arg = args.pop().unwrap();
         match (&*self, op) {
+            (Self::Array(..), "insert") => {
+                let index = args.pop().unwrap();
+                self.insert_in_place(&index, arg, span)?;
+            }
             (Self::Array(..), _) => self.grow_in_place(op, arg, span)?,
             (Self::Map(..), "insert") => {
                 let key = args.pop().unwrap();

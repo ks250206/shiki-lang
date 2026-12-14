@@ -2,9 +2,61 @@
 function fail(span, code, message) {
   throw Object.assign(new Error(span + ": error[" + code + "]: " + message), { code, span });
 }
+// ADR 0128: a built module run as a program reports a runtime error as
+// `shiki run` does, as `path:line:column: error[CODE]: message`, and sets
+// the exit code. Other exceptions propagate unchanged.
+function reportFailure(e, sources) {
+  e = overflow(e);
+  if (typeof e?.code !== "string" || !e.code.startsWith("SHK-") || typeof e.span !== "string") throw e;
+  const [file, start] = e.span.split(":").map(Number);
+  const line = locate(sources, file, start, e.span) + e.message.slice(e.span.length) + "\n";
+  if (globalThis.process?.stderr) {
+    globalThis.process.stderr.write(line);
+    globalThis.process.exitCode = 1;
+  } else console.error(line.slice(0, -1));
+}
+// A RangeError from an exhausted engine stack becomes SHK-R005, at `span`
+// or else at the innermost active function.
+function overflow(e, span = entered) {
+  if (!(e instanceof RangeError) || e.code || !/call stack|recursion/i.test(e.message)) return e;
+  return Object.assign(new Error(span + ": error[SHK-R005]: call depth limit exceeded"), { code: "SHK-R005", span });
+}
+// `path:line:column` of a byte offset: the column counts characters.
+function locate(sources, file, byte, fallback) {
+  const entry = sources[file];
+  if (!entry) return fallback;
+  const [path, lines, wide, length] = entry;
+  const before = (list, at) => {
+    let lo = 0, hi = list.length;
+    while (lo < hi) { const mid = (lo + hi) >>> 1; if (at(list[mid])) lo = mid + 1; else hi = mid; }
+    return lo;
+  };
+  byte = Math.min(byte, length);
+  const i = before(wide, ([at]) => at < byte);
+  if (i > 0 && byte <= wide[i - 1][0] + wide[i - 1][1]) byte = wide[i - 1][0];
+  const row = before(lines, start => start <= byte) - 1;
+  if (row < 0) return fallback;
+  let extra = 0;
+  for (let k = before(wide, ([at]) => at < lines[row]); k < wide.length && wide[k][0] < byte; k++) extra += wide[k][1];
+  return path + ":" + (row + 1) + ":" + (byte - lines[row] - extra + 1);
+}
+// Active calls share the interpreter's limit (ADR 0129). The engine's own
+// stack can run out first; `overflow` then reports SHK-R005 at the
+// innermost active function (`entered`, restored by `leave`) or, inside
+// display and equality, at the expression being evaluated. Values nest at
+// most VALUE_LIMIT deep, which display, equality and hashing reach by
+// recursion within the engine's default stack.
+const CALL_LIMIT = 10000;
+const VALUE_LIMIT = 1000;
+let entered = "0:0:0";
 function enter(parent, span) {
-  if (parent.depth >= 512) fail(span, "SHK-R005", "call depth limit exceeded");
-  return { parent, depth: parent.depth + 1, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host };
+  if (parent.depth >= CALL_LIMIT) fail(span, "SHK-R005", "call depth limit exceeded");
+  entered = span;
+  return { parent, depth: parent.depth + 1, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host, span };
+}
+function leave(parent, result) {
+  entered = parent.span ?? "0:0:0";
+  return result;
 }
 function decrease(value, previous, span) {
   if (value < 0n || (previous !== undefined && value >= previous))
@@ -20,6 +72,7 @@ function begin(ctx, fn, value, span) {
 function echo(ctx, value, newline, span, error = false, shape = undefined) {
   try { (error ? (ctx.error ?? writeError) : ctx.emit)(display(value, shape) + (newline ? "\n" : ""), ctx, span); }
   catch (e) {
+    e = overflow(e, span);
     if (e.code?.startsWith?.("SHK-")) throw e;
     fail(span, "SHK-R006", e.message);
   }
@@ -63,7 +116,7 @@ const depth = Symbol("depth");
 function aggregate(value, parts, span) {
   let max = 0;
   for (const part of parts) max = Math.max(max, part?.[depth] ?? 0);
-  if (max >= 512) fail(span, "SHK-R005", "value depth limit exceeded");
+  if (max >= VALUE_LIMIT) fail(span, "SHK-R005", "value depth limit exceeded");
   value[depth] = max + 1;
   return value;
 }
@@ -71,7 +124,7 @@ function array(values, span) { return aggregate(values, values, span); }
 // Raise the depth of `value` after storing `part` in it (see aggregate).
 function deepen(value, part, span) {
   const d = part?.[depth] ?? 0;
-  if (d >= 512) fail(span, "SHK-R005", "value depth limit exceeded");
+  if (d >= VALUE_LIMIT) fail(span, "SHK-R005", "value depth limit exceeded");
   if (d + 1 > value[depth]) value[depth] = d + 1;
   return value;
 }
@@ -106,17 +159,80 @@ function ownedMethod(ctx, v, op, args, span) {
     return arrayUpdate(own(v, x => x.slice(), span), op, args, span);
   if (v instanceof Map && (op === "insert" && args.length === 2 || op === "remove")) {
     v = own(v, x => new Map(x), span);
-    if (op === "remove") v.delete(keyOf(a));
-    else { v.set(keyOf(a), b); deepen(v, b, span); }
+    const key = keyOf(a);
+    if (op === "remove") { forgetKey(v, key); v.delete(key); }
+    else { rememberKey(v, key); v.set(key, b); deepen(v, b, span); }
     return v;
+  }
+  // `m = m.update(k, f)` and `m = m.upsert(k, v, f)` (ADR 0127): the
+  // callback sees the old value before the map changes.
+  if (v instanceof Map && (op === "update" && args.length === 2 || op === "upsert" && args.length === 3)) {
+    const key = keyOf(a), f = op === "update" ? b : args[2];
+    if (!v.has(key) && op === "update") return v;
+    const value = v.has(key) ? invoke(ctx, f, span, v.get(key)) : b;
+    v = own(v, x => new Map(x), span);
+    rememberKey(v, key);
+    v.set(key, value);
+    return deepen(v, value, span);
   }
   if (v instanceof Set && (op === "insert" || op === "remove")) {
     v = own(v, x => new Set(x), span);
-    if (op === "remove") v.delete(keyOf(a));
-    else { const key = keyOf(a); v.add(key); deepen(v, key, span); }
+    const key = keyOf(a);
+    if (op === "remove") { forgetKey(v, key); v.delete(key); }
+    else { rememberKey(v, key); v.add(key); deepen(v, key, span); }
     return v;
   }
   return method(ctx, v, op, args, 0, span);
+}
+// `let (x, rest) = xs.pop().unwrap()` followed by `xs = rest` (ADR 0127):
+// the lowering proves that nothing else reads `rest` or the old `xs`, so an
+// owned array gives up its last element in place.
+function popOwned(v, span) {
+  if (!plainArray(v)) return method(hookRoot, v, "pop", [], 0, span);
+  if (!v.length) return variant("None", [], span);
+  v = own(v, x => x.slice(), span);
+  const last = v.pop();
+  return variant("Some", [variant("@tuple", [last, v], span)], span);
+}
+// The sorted keys of a Map or Set, cached on it (ADR 0127). Only in-place
+// updates of an owned collection change one; they keep the cache in order.
+const SORTED = Symbol("sorted");
+function sortedKeys(v) {
+  let cache = v[SORTED];
+  if (cache === undefined) {
+    cache = v[SORTED] = { keys: [...v.keys()].sort(keyCompare), start: 0 };
+  } else if (cache.start > 32 && cache.start * 2 > cache.keys.length) {
+    cache.keys = cache.keys.slice(cache.start);
+    cache.start = 0;
+  }
+  return cache;
+}
+// The position of `key` in the cache, or where it belongs.
+function keySlot(cache, key) {
+  let lo = cache.start, hi = cache.keys.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (keyCompare(cache.keys[mid], key) < 0) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
+function rememberKey(v, key) {
+  const cache = v[SORTED];
+  if (cache === undefined || v.has(key)) return;
+  const keys = cache.keys;
+  if (keys.length === cache.start || keyCompare(keys[keys.length - 1], key) < 0) keys.push(key);
+  else keys.splice(keySlot(cache, key), 0, key);
+}
+function forgetKey(v, key) {
+  const cache = v[SORTED];
+  if (cache === undefined || !v.has(key)) return;
+  const keys = cache.keys;
+  if (keys[cache.start] === key) cache.start++;
+  else if (keys[keys.length - 1] === key) keys.pop();
+  else {
+    const at = keySlot(cache, key);
+    if (keys[at] === key) keys.splice(at, 1); else v[SORTED] = undefined;
+  }
 }
 function replaceOwned(values, index, value, span) {
   if (!plainArray(values)) return replace(values, index, value, span);
@@ -720,6 +836,76 @@ function integer(a, op, b, bits) {
   }
   return wrap(value, bits) === value ? value : null;
 }
+// ADR 0126: emitted Int arithmetic keeps a value in a JavaScript number while
+// it is a safe integer and in a BigInt beyond that. Every other Int value
+// (stored, passed, returned) is a BigInt. A number result is exact, never
+// -0, and takes the BigInt path, with its overflow checks, when it would
+// leave the safe range.
+const SAFE_INT = Number.MAX_SAFE_INTEGER;
+function norm(x) {
+  return typeof x === "bigint" && x >= -9007199254740991n && x <= 9007199254740991n ? Number(x) : x;
+}
+function big(x) { return typeof x === "number" ? BigInt(x) : x; }
+function islow(a, op, b, span) { return norm(binary(big(a), op, big(b), -64, span)); }
+function iadd(a, b, span) {
+  if (typeof a === "number" && typeof b === "number") {
+    const r = a + b;
+    if (r >= -SAFE_INT && r <= SAFE_INT) return r;
+  }
+  return islow(a, "+", b, span);
+}
+function isub(a, b, span) {
+  if (typeof a === "number" && typeof b === "number") {
+    const r = a - b;
+    if (r >= -SAFE_INT && r <= SAFE_INT) return r;
+  }
+  return islow(a, "-", b, span);
+}
+function imul(a, b, span) {
+  if (typeof a === "number" && typeof b === "number") {
+    const r = a * b;
+    if (r >= -SAFE_INT && r <= SAFE_INT) return r + 0;
+  }
+  return islow(a, "*", b, span);
+}
+function idiv(a, b, span) {
+  if (typeof a === "number" && typeof b === "number" && b !== 0) return (a - a % b) / b + 0;
+  return islow(a, "/", b, span);
+}
+function irem(a, b, span) {
+  if (typeof a === "number" && typeof b === "number" && b !== 0) return a % b + 0;
+  return islow(a, "%", b, span);
+}
+function ineg(a, span) {
+  if (typeof a === "number") return 0 - a;
+  return norm(negate(a, -64, span));
+}
+function iremEuclid(a, b, span) {
+  if (typeof a === "number" && typeof b === "number" && b !== 0) {
+    const r = a % b;
+    return r < 0 ? r + Math.abs(b) : r + 0;
+  }
+  return norm(integerMethod(big(a), "rem_euclid", big(b), -64, span));
+}
+function idivEuclid(a, b, span) {
+  if (typeof a === "number" && typeof b === "number" && b !== 0) {
+    // `a - t` is an exact multiple of b no larger than a, so the quotient
+    // is exact; subtracting a negative remainder first could round.
+    const t = a % b;
+    const q = (a - t) / b;
+    return (t < 0 ? (b > 0 ? q - 1 : q + 1) : q) + 0;
+  }
+  return norm(integerMethod(big(a), "div_euclid", big(b), -64, span));
+}
+function iabs(a, span) {
+  if (typeof a === "number") return Math.abs(a);
+  return norm(integerMethod(a, "abs", undefined, -64, span));
+}
+function imin(a, b) { return b < a ? b : a; }
+function imax(a, b) { return b > a ? b : a; }
+// The successor of a range counter; the loop ends before an out-of-range
+// value is observed, so this never traps.
+function inext(a) { return typeof a === "number" && a < SAFE_INT ? a + 1 : norm(big(a) + 1n); }
 // The integers start, start + step, ... below end. Ranges stay arithmetic
 // under skip, take and step_by, so these cost O(1) however many elements they
 // pass over, as Stage::Skip and Stage::StepBy do in cursor.rs.
@@ -750,7 +936,10 @@ function partialCompare(a, b) {
   return compare(a, b);
 }
 function binary(a, op, b, bits, span, unit, dtype) {
-  if (op === "==" || op === "!=") return equal(a, b) === (op === "==");
+  if (op === "==" || op === "!=") {
+    try { return equal(a, b) === (op === "=="); }
+    catch (e) { throw overflow(e, span); }
+  }
   if (Array.isArray(a) || Array.isArray(b)) return elementwise(a, op, b, bits, span, unit, dtype);
   // Tuples compare lexicographically, quantities by value (ADR 0115). An
   // unordered pair (NaN) makes every comparison false, as in Rust.
@@ -916,7 +1105,10 @@ function iterable(value, ctx = hookRoot, span = "0:0:0") {
   if (value.queue === "Deque") return queueItems(value, ctx, span);
   if (value.soa) return soaRows(value);
   if (value.iterate) return value.iterate(ctx);
-  if (value instanceof Set || value instanceof Map) return [...value.keys()].sort(keyCompare);
+  if (value instanceof Set || value instanceof Map) {
+    const cache = sortedKeys(value);
+    return cache.keys.slice(cache.start);
+  }
   return value;
 }
 // Match Cursor::poll: only opening a child input adds a level. Stages
@@ -928,7 +1120,7 @@ function childCursor(ctx, span) {
 }
 function invoke(ctx, fn, span, ...args) {
   // Closures report the call site. Named functions check at their definition.
-  if (ctx.depth >= 512 && fn[depth]) fail(span, "SHK-R005", "call depth limit exceeded");
+  if (ctx.depth >= CALL_LIMIT && fn[depth]) fail(span, "SHK-R005", "call depth limit exceeded");
   return fn(ctx, ...args);
 }
 function reduceNumbers(ctx, values, op, bits, dtype, span) {
@@ -1298,7 +1490,8 @@ function method(ctx, v, op, args, bits, span) {
   if (op === "iter" && v instanceof Map) op = "entries";
   if ((v instanceof Set || v instanceof Map) && ["min", "max", "min_key", "max_key"].includes(op)) {
     if (!v.size) return none();
-    const key = iterable(v).at(op.startsWith("min") ? 0 : -1);
+    const cache = sortedKeys(v);
+    const key = cache.keys[op.startsWith("min") ? cache.start : cache.keys.length - 1];
     return some(v instanceof Map && !op.endsWith("_key") ? variant("@tuple", [key, v.get(key)], span) : key);
   }
   const success = v?.tag === "Ok" || v?.tag === "Some";

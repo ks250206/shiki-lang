@@ -98,6 +98,75 @@ impl Checked<'_> {
             .map(|(&site, &target)| (site, target))
     }
 
+    /// Every typed expression and resolved name with its type.
+    pub fn typed_spans(&self) -> impl Iterator<Item = (Span, &Ty)> {
+        self.types.iter().map(|(&span, ty)| (span, ty))
+    }
+
+    /// Editor completion after `value.` (ADR 0130): the fields and the
+    /// receiver methods of a value of `ty`, by name, each with whether it
+    /// is a field and its type as text. `None` when `ty` is not known well
+    /// enough to list its members.
+    pub fn members(&self, ty: &Ty) -> Option<Vec<(String, bool, String)>> {
+        let mut out = vec![];
+        match ty {
+            Ty::Var(_) | Ty::Param(_) | Ty::Never | Ty::ConstParam(_) | Ty::Nat(_) => return None,
+            Ty::Named(name, _)
+                if self.globals.records.contains_key(name)
+                    || self.globals.enums.contains_key(name)
+                    || self.globals.methods.contains_key(name) =>
+            {
+                for (field, field_ty) in self.display_fields(ty).unwrap_or_default() {
+                    out.push((field.to_owned(), true, field_ty.to_string()));
+                }
+                for (method, sig) in self.globals.methods.get(name).into_iter().flatten() {
+                    let receiver = sig
+                        .function
+                        .params
+                        .first()
+                        .is_some_and(|(p, _)| p.text == "self");
+                    if receiver && !method.contains('@') {
+                        let params = sig.params.iter().skip(1).map(ToString::to_string);
+                        let detail = format!(
+                            "fn({}) -> {}",
+                            params.collect::<Vec<_>>().join(", "),
+                            sig.result
+                        );
+                        out.push((method.clone(), false, detail));
+                    }
+                }
+                for (owner, method, _) in self.globals.inherited.iter() {
+                    if owner == name {
+                        out.push((method.clone(), false, String::new()));
+                    }
+                }
+            }
+            Ty::Dyn(name, _) => {
+                for (method, req) in &self.globals.traits.get(name)?.methods {
+                    if req.receiver {
+                        out.push((method.clone(), false, String::new()));
+                    }
+                }
+            }
+            _ => {
+                for name in crate::prelude::METHODS {
+                    if let Some(sig) = crate::prelude::signature(ty, name, |n| Ty::Param(n.into()))
+                    {
+                        out.push(((*name).to_owned(), false, sig.to_string()));
+                    }
+                }
+            }
+        }
+        out.sort();
+        out.dedup_by(|a, b| a.0 == b.0);
+        Some(out)
+    }
+
+    /// The declaration that the name at exactly `site` resolves to.
+    pub fn definition(&self, site: Span) -> Option<Span> {
+        self.definitions.get(&site).copied()
+    }
+
     pub fn references(&self, decl: Span) -> Vec<Span> {
         let mut refs: Vec<_> = self
             .definitions
@@ -1503,13 +1572,13 @@ fn check_template(
         let Piece::Field(_, spec) = piece else {
             continue;
         };
-        // `{:1$}` and `{:.2$}` take the width or precision from an Int.
+        // `{:1$}` and `{:.2$}` take the width or precision from an integer.
         for i in [spec.width_arg, spec.precision_arg].into_iter().flatten() {
             if classes[i].is_some_and(|c| c != crate::basics::FormatClass::Integer) {
                 return Err(Diagnostic::new(
                     "SHK-T001",
                     args[i + 1].span,
-                    "a width or precision argument (`N$`) must be an Int",
+                    "a width or precision argument (`N$`) must be an integer",
                 ));
             }
         }
@@ -4974,16 +5043,12 @@ impl Checker<'_> {
         // An unsuffixed integer literal takes the fixed width of the other
         // operand (`x == 3`, `x + 1` with `x: U8`), range-checked as in
         // `let x: U8 = 3` (ADR 0124).
-        // `0i64` keeps its written type: the lexer drops the suffix, but
-        // the literal is then three characters longer than its digits.
-        fn unsuffixed(e: &Expr) -> bool {
-            match &e.kind {
-                ExprKind::Lit(Literal::Int(n)) => {
-                    e.span.end - e.span.start != n.unsigned_abs().to_string().len() + 3
-                }
-                _ => false,
-            }
-        }
+        // `0i64` keeps its written type (Program::suffixed).
+        let suffixed = &self.globals.suffixed;
+        let unsuffixed = |e: &Expr| {
+            matches!(e.kind, ExprKind::Lit(Literal::Int(_)))
+                && !suffixed.contains(&(e.span.file, e.span.end))
+        };
         let integer = |e: &Expr| match &e.kind {
             ExprKind::Unary(op, inner) => op == "-" && unsuffixed(inner),
             _ => unsuffixed(e),

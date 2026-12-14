@@ -1,0 +1,76 @@
+// Updates of a `let mut` collection inside a loop keep value semantics on
+// every backend while they run in place where nothing else can see the old
+// value (ADR 0127): Map.update and Map.upsert, min_key with remove, the
+// pop-and-reassign pattern, inserts at the end and string appends.
+fn main() effects { Console } {
+  let mut counts: Map[String, Int] = Map.new()
+  let words = ["b", "a", "c", "a", "b", "a"]
+  for w in words { counts = counts.upsert(w, 1, fn(v: Int) { v + 1 }) }
+  let before = counts
+  counts = counts.update("a", fn(v: Int) { v * 100 })
+  counts = counts.update("z", fn(v: Int) { v * 100 })
+  println(before)
+  println(counts)
+  let mut g: Map[Int, Int] = Map.new()
+  for i in 0..<20 {
+    let v = g.get_or(i % 4, 0)
+    g = g.insert(i % 4, v + i)
+  }
+  println(g)
+  let mut pq: Map[Int, String] = Map.new()
+  for i in 0..<12 { pq = pq.insert((i * 7) % 12, "v" + i.to_string()) }
+  let snapshot = pq
+  let mut order: Array[Int] = []
+  while !pq.is_empty() {
+    let k = pq.min_key().unwrap()
+    order = order.push(k)
+    pq = pq.remove(k)
+    if k == 3 { pq = pq.insert(100, "late").insert(-1, "early") }
+  }
+  println(order)
+  println(snapshot.min_key())
+  println(snapshot.max_key())
+  println(snapshot.len())
+  let mut set: Set[Int] = Set.new()
+  for i in [5, 3, 9, 1] { set = set.insert(i) }
+  let mut seen: Array[Int] = []
+  for x in set { seen = seen.push(x) }
+  set = set.remove(3)
+  for x in set { seen = seen.push(x) }
+  println(seen)
+  let mut xs = Array.from_fn(10, fn(i: Int) { i * i })
+  let kept = xs
+  let mut t = 0
+  while !xs.is_empty() {
+    let (x, rest) = xs.pop().unwrap()
+    t += x
+    xs = rest
+  }
+  println(t)
+  println(kept)
+  println(xs)
+  let mut ys = [1, 2, 3]
+  let mut popped: Array[Int] = []
+  loop {
+    let (y, rest) = ys.pop().unwrap()
+    if y == 2 { break }
+    popped = popped.push(y)
+    ys = rest
+  }
+  println(ys)
+  println(popped)
+  let mut zs: Array[Int] = []
+  for i in 0..<6 {
+    let n = zs.len()
+    zs = zs.insert(n, i)
+  }
+  zs = zs.insert(0, -1)
+  zs = zs.insert(3, 99)
+  println(zs)
+  let mut s = ""
+  let base = s
+  for i in 0..<5 { s += "ab" }
+  s += s.len().to_string()
+  println(s)
+  println(base.len())
+}

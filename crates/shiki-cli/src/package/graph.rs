@@ -1109,6 +1109,19 @@ fn resolve_root(root: &Path, options: &Options, cmd: &str) -> Result<Project> {
         || options.locked
         || cmd == "sbom"
     {
+        if !path.exists() && !path.is_symlink() {
+            let why = if options.locked {
+                "--locked"
+            } else if options.offline {
+                "--offline"
+            } else {
+                "shiki sbom"
+            };
+            return Err(error(
+                &path,
+                format!("{why} needs shiki.lock, which does not exist yet; run shiki lock first"),
+            ));
+        }
         Some(Lock::read(&path)?)
     } else {
         None
@@ -1145,5 +1158,6 @@ fn resolve_root(root: &Path, options: &Options, cmd: &str) -> Result<Project> {
         packages: graph.packages,
         source: None,
         loose: false,
+        extra: vec![],
     })
 }
