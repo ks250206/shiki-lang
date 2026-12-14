@@ -694,3 +694,46 @@ fn empty_suites_say_so_and_endless_tests_hit_the_default_timeout() {
     );
     assert!(started.elapsed() < Duration::from_secs(60));
 }
+
+/// A test is named the same whether its file or its directory is tested,
+/// apart from the declaring module in front, and a directory without
+/// shiki.toml keeps a failed-test record too (ADR 0131).
+#[test]
+fn directory_runs_name_tests_like_file_runs_and_record_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let tests = dir.path().join("tests/account");
+    fs::create_dir_all(&tests).unwrap();
+    fs::write(
+        tests.join("deposit.shiki"),
+        "@describe(\"account\") {\n  @test(cases = [1, 2])\n  fn keeps(n: Int) { assert n == 1 }\n}\n",
+    )
+    .unwrap();
+    let file = shiki(dir.path(), &["test", "tests/account/deposit.shiki"]);
+    assert!(
+        stderr(&file).ends_with("1 test(s) passed, 1 failed: account/keeps[1]\n"),
+        "{file:?}"
+    );
+    let all = shiki(dir.path(), &["test", "tests", "--junit", "j.xml"]);
+    assert!(
+        stderr(&all).ends_with("1 test(s) passed, 1 failed: account.deposit.account/keeps[1]\n"),
+        "{all:?}"
+    );
+    let xml = fs::read_to_string(dir.path().join("j.xml")).unwrap();
+    assert!(
+        xml.contains("<testcase name=\"keeps[1]\" classname=\"account.deposit.account\""),
+        "{xml}"
+    );
+    // A filter that selects in a file run selects in a directory run.
+    let filtered = shiki(dir.path(), &["test", "tests", "--filter", "account/keeps"]);
+    assert!(
+        stderr(&filtered)
+            .ends_with("1 test(s) passed, 1 failed: account.deposit.account/keeps[1]\n"),
+        "{filtered:?}"
+    );
+    let failed = shiki(dir.path(), &["test", "tests", "--failed"]);
+    assert_eq!(
+        stderr(&failed).lines().last(),
+        Some("0 test(s) passed, 1 failed: account.deposit.account/keeps[1]; 1 skipped"),
+        "{failed:?}"
+    );
+}

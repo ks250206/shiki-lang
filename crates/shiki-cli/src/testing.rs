@@ -758,11 +758,22 @@ fn junit(outcomes: &[Outcome<'_>], sources: &[(String, String)]) -> String {
             .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
         for o in items {
             let case = o.case;
-            let classname = std::iter::once(class.as_str())
+            // The declaring module (the file's stem for the entry) and the
+            // groups, outermost first; the name is the function and case.
+            let module = if case.module.is_empty() {
+                class.as_str()
+            } else {
+                case.module.as_str()
+            };
+            let classname = std::iter::once(module)
                 .chain(case.groups.iter().map(String::as_str))
                 .collect::<Vec<_>>()
                 .join(".");
             let name = case.name.rsplit('/').next().unwrap_or(&case.name);
+            let name = name
+                .strip_prefix(case.module.as_str())
+                .and_then(|n| n.strip_prefix('.'))
+                .unwrap_or(name);
             let (line, _) = super::line_column(source, case.span.start);
             let head = format!(
                 "    <testcase name=\"{}\" classname=\"{}\" file=\"{}\" line=\"{line}\"",
@@ -874,7 +885,17 @@ mod state {
         if !base.is_absolute() {
             return None;
         }
-        let entry = fs::canonicalize(entry).ok()?.display().to_string();
+        // A directory without shiki.toml has no entry file: its record is
+        // keyed by the directory, through a name no file has
+        // (`DIR/(directory)`).
+        let entry = match fs::canonicalize(entry) {
+            Ok(entry) => entry,
+            Err(_) => fs::canonicalize(entry.parent()?)
+                .ok()?
+                .join(entry.file_name()?),
+        }
+        .display()
+        .to_string();
         let slot = Sha256::digest(entry.as_bytes())[0];
         Some(Record {
             path: base.join("test-v1").join(format!("{slot:02x}.json")),

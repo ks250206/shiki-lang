@@ -71,7 +71,7 @@ arithmetic.shiki:10:10: error[SHK-R003]: assertion failed: left == right; left: 
 
 ## テストを選んで実行する
 
-`--filter TEXT` は名前に `TEXT` を含むテストだけを実行し、残りはスキップとして数えます。どのテストにも一致しない場合は誤りとして終了コード `1` を返します。`--failed` は前回の `shiki test` で失敗したテストだけを実行します。失敗の記録はソースのディレクトリではなく、ユーザーのキャッシュ（`$XDG_CACHE_HOME/shiki/test-v1`、未設定なら `~/.cache/shiki/test-v1`、Windows では `%LOCALAPPDATA%\shiki\test-v1`）に、対象のファイルまたはディレクトリごとに保存します。環境変数 `SHIKI_TEST_CACHE` を設定すると `$SHIKI_TEST_CACHE/test-v1` を使い、相対パス（たとえば `off`）を指定すると記録しません。記録がなければ何も実行しません。
+`--filter TEXT` は名前に `TEXT` を含むテストだけを実行し、残りはスキップとして数えます。どのテストにも一致しない場合は誤りとして終了コード `1` を返します。`--failed` は前回の `shiki test` で失敗したテストだけを実行します。失敗の記録はソースのディレクトリではなく、ユーザーのキャッシュ（`$XDG_CACHE_HOME/shiki/test-v1`、未設定なら `~/.cache/shiki/test-v1`、Windows では `%LOCALAPPDATA%\shiki\test-v1`）に、対象のファイルまたはディレクトリごとに保存します。`shiki.toml` のないディレクトリでも記録します。環境変数 `SHIKI_TEST_CACHE` を設定すると `$SHIKI_TEST_CACHE/test-v1` を使い、相対パス（たとえば `off`）を指定すると記録しません。記録がなければ何も実行しません。
 
 ```sh
 shiki test --filter account/ tests/
@@ -82,7 +82,7 @@ shiki test --failed tests/
 
 ## グループと前後処理
 
-`@describe("名前") { ... }` はテストをグループにまとめ、テスト名を `グループ/関数名` にします。グループの中の関数もモジュールの関数であることに変わりはないため、グループの外や別のグループの関数と同じ名前は付けられません（`SHK-N002 duplicate name`）。グループには `@test`、`@before_each`、`@after_each` と入れ子の `@describe` だけを書けます。`@before_each` は各テストの前、`@after_each` は各テストの後に実行します。前後処理はグローバルな状態を書き換えるのではなく、値を受け渡します。`@before_each` が `Unit` 以外を返すと、その値（フィクスチャ）をそのグループのテストと `@after_each` が最初の引数として受け取ります。同じ値を複数の関数が受け取るため、フィクスチャには[一度だけ使える値](../typestate/)（`affine` な型）を使えません。
+`@describe("名前") { ... }` はテストをグループにまとめ、テスト名を `グループ/関数名` にします。ディレクトリやパッケージをテストしたときは、エントリー以外のファイルのテストの前に宣言したモジュールが付き、`tests/account/deposit.shiki` のテストは `account.deposit.account/keeps_balance[1]` のようになります。モジュール名はグループの前に付くので、ファイルを直接テストしたときに `--filter account/keeps` で選べるテストはディレクトリでも同じ指定で選べます。グループの中の関数もモジュールの関数であることに変わりはないため、グループの外や別のグループの関数と同じ名前は付けられません（`SHK-N002 duplicate name`）。グループには `@test`、`@before_each`、`@after_each` と入れ子の `@describe` だけを書けます。`@before_each` は各テストの前、`@after_each` は各テストの後に実行します。前後処理はグローバルな状態を書き換えるのではなく、値を受け渡します。`@before_each` が `Unit` 以外を返すと、その値（フィクスチャ）をそのグループのテストと `@after_each` が最初の引数として受け取ります。同じ値を複数の関数が受け取るため、フィクスチャには[一度だけ使える値](../typestate/)（`affine` な型）を使えません。
 
 ```shiki title="account.shiki"
 struct Account { balance: Int }
@@ -181,7 +181,7 @@ async fn answers_in_time() effects { Async, Clock } {
 
 ## カバレッジと CI 向けの出力
 
-`--coverage-lcov FILE` は実行した行を LCOV 形式で書き出します。行ごとに最初の式を数え、関数は宣言の行、`defer` は登録した時点で実行したものとします。ディスク上のソースファイルだけを対象にします。`--junit FILE` は JUnit XML を書き出し、ソースファイルごとに `testsuite`、テストごとに `testcase` を作り、失敗の診断と標準出力も記録します。どちらも `--format json` と同時に使え、要約はすべてのファイルを書き終えてから出力します。
+`--coverage-lcov FILE` は実行した行を LCOV 形式で書き出します。行ごとに最初の式を数え、関数は宣言の行、`defer` は登録した時点で実行したものとします。ディスク上のソースファイルだけを対象にします。`--junit FILE` は JUnit XML を書き出し、ソースファイルごとに `testsuite`、テストごとに `testcase` を作り、失敗の診断と標準出力も記録します。`testcase` の `classname` は宣言したモジュール（エントリーのファイルではファイル名から拡張子を除いたもの）とグループを `.` でつないだもの、`name` は関数名とケース番号（`keeps_balance[1]`）です。どちらも `--format json` と同時に使え、要約はすべてのファイルを書き終えてから出力します。
 
 ```sh
 shiki test --coverage-lcov coverage.info --junit junit.xml tests/

@@ -54,6 +54,9 @@ struct Project {
     source: Option<String>,
     /// A single file run on its own, outside any package it may sit in.
     loose: bool,
+    /// The modules of the entry's package that `check` and `test` load
+    /// besides those its imports reach.
+    extra: Vec<String>,
 }
 impl Project {
     fn file(path: &str) -> Self {
@@ -70,6 +73,7 @@ impl Project {
             }],
             source: None,
             loose: true,
+            extra: vec![],
         }
     }
 
@@ -88,21 +92,12 @@ impl Project {
         }
         let mut source = String::new();
         for (i, file) in shiki_files(dir).iter().enumerate() {
-            let relative = file.strip_prefix(dir).unwrap_or(file).with_extension("");
-            let module = relative
-                .components()
-                .map(|c| c.as_os_str().to_str().unwrap_or("-"))
-                .collect::<Vec<_>>()
-                .join(".");
-            if shiki_syntax::parse(&format!("import {module}"))
-                .ok()
-                .is_none_or(|p| p.imports.len() != 1 || p.imports[0].path != module)
-            {
+            let Some(module) = module_name(dir, file) else {
                 return Err(error(
                     file,
                     "the file name is not a module name; rename it or pass the file",
                 ));
-            }
+            };
             source.push_str(&format!("import {module} as module{i}\n"));
         }
         if source.is_empty() {
@@ -1470,6 +1465,22 @@ fn shiki_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// The module that `file` below `dir` is, as an import names it
+/// (`account/deposit.shiki` is `account.deposit`), if its path spells one.
+#[cfg(not(target_family = "wasm"))]
+fn module_name(dir: &Path, file: &Path) -> Option<String> {
+    let relative = file.strip_prefix(dir).unwrap_or(file).with_extension("");
+    let module = relative
+        .components()
+        .map(|c| c.as_os_str().to_str().unwrap_or("-"))
+        .collect::<Vec<_>>()
+        .join(".");
+    shiki_syntax::parse(&format!("import {module}"))
+        .ok()
+        .filter(|p| p.imports.len() == 1 && p.imports[0].path == module)
+        .map(|_| module)
+}
+
 /// The project for a command's optional file or directory argument.
 #[cfg(not(target_family = "wasm"))]
 fn open_project(
@@ -1483,7 +1494,19 @@ fn open_project(
     {
         return Project::directory(dir, cmd);
     }
-    package::resolve(path.map(Path::new), options, cmd)
+    let mut project = package::resolve(path.map(Path::new), options, cmd)?;
+    // check and test cover every module under src/, also those that no
+    // import of the entry reaches (ADR 0131). A file whose name is not a
+    // module name cannot be imported and is left out.
+    if matches!(cmd, "check" | "test") {
+        let src = project.packages[0].src.clone();
+        project.extra = shiki_files(&src)
+            .iter()
+            .filter(|file| **file != project.entry)
+            .filter_map(|file| module_name(&src, file))
+            .collect();
+    }
+    Ok(project)
 }
 
 fn load_source(
@@ -1491,8 +1514,9 @@ fn load_source(
     sources: &mut Vec<(String, String)>,
     source: String,
 ) -> Fallible<shiki_syntax::Program> {
-    let result = shiki_syntax::load_package(
+    let result = shiki_syntax::load_package_with(
         &source,
+        &project.extra,
         |from, name| project.resolve(from, name),
         |package, module, id| {
             let path = project.module_file(package, module);

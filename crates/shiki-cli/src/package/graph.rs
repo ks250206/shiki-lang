@@ -1145,5 +1145,6 @@ fn resolve_root(root: &Path, options: &Options, cmd: &str) -> Result<Project> {
         packages: graph.packages,
         source: None,
         loose: false,
+        extra: vec![],
     })
 }

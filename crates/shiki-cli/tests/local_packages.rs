@@ -359,3 +359,40 @@ fn a_package_file_run_alone_points_at_its_package() {
     let plain = invoke(root, &["check", "loose.shiki"], false);
     assert!(!String::from_utf8_lossy(&plain.stderr).contains("belongs to"));
 }
+
+#[test]
+fn check_and_test_cover_modules_the_entry_does_not_import() {
+    let temp = Temp::new("unreached");
+    let root = &temp.0;
+    invoke(root, &["new", "lib-demo", "--lib"], true);
+    let package = root.join("lib-demo");
+    let other = package.join("src/util/other.shiki");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(&other, "fn broken() -> Int { \"no\" }\n").unwrap();
+    let stderr = invoke(&package, &["check"], false).stderr;
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(
+        stderr.contains("other.shiki:1:20: error[SHK-T001]"),
+        "{stderr}"
+    );
+    fs::write(
+        &other,
+        "fn one() -> Int { 1 }\n\n@test fn counts() {\n  assert one() == 2\n}\n",
+    )
+    .unwrap();
+    invoke(&package, &["check"], true);
+    let stderr = invoke(&package, &["test"], false).stderr;
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(
+        stderr.contains("1 test(s) passed, 1 failed: util.other.counts"),
+        "{stderr}"
+    );
+    // A run still loads only what the entry imports.
+    invoke(root, &["new", "app"], true);
+    fs::write(
+        root.join("app/src/extra.shiki"),
+        "fn broken() -> Int { \"no\" }\n",
+    )
+    .unwrap();
+    invoke(root, &["run", "app"], true);
+}
