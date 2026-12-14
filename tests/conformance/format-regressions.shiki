@@ -13,6 +13,8 @@ fn dbg[T](x: T) -> String { format("{:?}|{}", x, x) }
 fn ts[T](x: T) -> String { x.to_string() }
 fn show[T](x: T) effects { Console } { println(x) }
 
+fn apply(f: fn(Char) -> String, c: Char) -> String { f(c) }
+
 fn shadowed() -> String {
   // A local function named `format` takes its text as written.
   let format = fn(t: String, n: Int) { t + n.to_string() }
@@ -31,6 +33,11 @@ fn main() effects { Console } {
   println(ts(L { name: "k" }))
   show('z')
   show(L { name: "s" })
+  // A generic function used as a value keeps its instantiation.
+  let f: fn(Char) -> String = dbg
+  println(f('a'))
+  println(['x', 'y'].iter().map(ts).collect())
+  println(apply(dbg, 'b'))
   // Values without Display convert structurally.
   println([M { c: 1 }].to_string())
   println(Some(M { c: 2 }).to_string())
@@ -45,6 +52,10 @@ fn main() effects { Console } {
   let x: U8 = 3
   let digits = 4
   println(format("[{x:0digits$}]"))
+  // `0$` is argument 0, not the zero flag.
+  println(format("[{1:0$}] [{:>0$}] [{1:.0$}]", 3, 2.5))
+  let v = 7
+  println(format("[{digits} {v:digits$}] [{v:0digits$}]"))
   // Literal forms take the type of the other operand.
   println([x & 0b11, x | 0x00, x + 0o10, x * 1_0])
   // The alternate flag on fixed and exponent forms.

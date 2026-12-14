@@ -252,7 +252,11 @@ impl FormatSpec {
             out.alternate = true;
             rest = r;
         }
-        if let Some(r) = rest.strip_prefix('0') {
+        // `0$` takes the width from argument 0, as in Rust; it is not the
+        // zero flag.
+        if let Some(r) = rest.strip_prefix('0')
+            && !r.starts_with('$')
+        {
             out.zero = true;
             rest = r;
         }
