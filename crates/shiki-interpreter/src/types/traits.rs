@@ -996,14 +996,14 @@ impl Globals<'_> {
 }
 
 /// The key rule of a Map or Set: a built-in key, or a struct or enum that
-/// implements Hash. A tuple must become a struct.
+/// implements Hash, or a tuple of keys (ADR 0115).
 fn hashed_key(key: &Ty, d: Diagnostic) -> Diagnostic {
     let tuple = matches!(key, Ty::Named(n, _) if n == TUPLE);
     Diagnostic {
         message: format!(
-            "expected an integer, Bool, Char, String, or a struct or enum with @derive(Eq, Hash) as collection key, found {key}{}",
+            "expected an integer, Bool, Char, String, a struct or enum with @derive(Eq, Hash), or a tuple of these as collection key, found {key}{}",
             if tuple {
-                "; a tuple is not a key, so wrap its items in a struct with @derive(Eq, Hash)"
+                "; every item of a tuple key must itself be a key"
             } else {
                 ""
             }

@@ -349,9 +349,9 @@ fn checker_messages_name_the_problem_and_the_fix() {
             "K does not implement Ord, which 'sorted' needs to compare its elements",
         ),
         (
-            "fn main() { let m: Map[(Int, Int), Int] = Map.new() }",
+            "fn main() { let m: Map[(Int, F64), Int] = Map.new() }",
             "SHK-T008",
-            "or a struct or enum with @derive(Eq, Hash) as collection key, found (Int, Int); a tuple is not a key",
+            "or a tuple of these as collection key, found (Int, F64); every item of a tuple key must itself be a key",
         ),
         (
             "fn main() { let s = \"n=\" + 1 }",
