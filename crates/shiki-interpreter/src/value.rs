@@ -717,11 +717,15 @@ fn overflow(span: Span) -> Diagnostic {
 }
 
 /// Nesting depth of a compound value before `SHK-R005` (ADR 0117). Native
-/// programs run on a thread whose stack holds this depth; the browser
-/// build keeps the smaller limit its fixed WebAssembly stack allows.
+/// programs run on a thread whose stack holds this depth. A WASI module
+/// keeps its linear-memory stack small for its hosts, which holds 10,000
+/// levels (ADR 0153); the browser build keeps the smaller limit its fixed
+/// WebAssembly stack allows.
 #[cfg(not(target_family = "wasm"))]
 pub const VALUE_DEPTH_LIMIT: usize = 100_000;
-#[cfg(target_family = "wasm")]
+#[cfg(target_os = "wasi")]
+pub const VALUE_DEPTH_LIMIT: usize = 10_000;
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 pub const VALUE_DEPTH_LIMIT: usize = 512;
 impl Value {
     #[inline]

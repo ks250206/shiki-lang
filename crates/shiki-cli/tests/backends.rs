@@ -240,10 +240,16 @@ fn built_artifacts_report_runtime_errors_with_source_positions() {
             "{}",
             String::from_utf8_lossy(&built.stderr)
         );
-        let wasi = "const {WASI}=require('node:wasi');const fs=require('node:fs');\
+        // A host gives the module the stack its call depth limit needs
+        // (ADR 0153): here a worker with 8 MiB, enough for 10,000 calls.
+        let wasi = "const {Worker}=require('node:worker_threads');\
+            new Worker(`const {WASI}=require('node:wasi');const fs=require('node:fs');\
+            const {workerData}=require('node:worker_threads');\
             const w=new WASI({version:'preview1',args:['x'],env:{},returnOnExit:true});\
-            const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1])),\
-            {wasi_snapshot_preview1:w.wasiImport});process.exitCode=w.start(i);";
+            const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(workerData)),\
+            {wasi_snapshot_preview1:w.wasiImport});process.exitCode=w.start(i);`,\
+            {eval:true,workerData:process.argv[1],resourceLimits:{stackSizeMb:8}})\
+            .on('exit',c=>{process.exitCode=c;});";
         check(
             "wasm",
             Command::new("node")
@@ -1930,5 +1936,55 @@ fn main() effects { Console } {
         );
         assert_eq!(out.stdout, reference.stdout, "{target} stdout mismatch");
         assert_eq!(out.stderr, reference.stderr, "{target} stderr mismatch");
+    }
+}
+
+/// A WASI module has the interpreter's call depth limit (10,000) on both the
+/// direct path and the full runtime, and a value depth limit of 10,000
+/// (ADR 0153). `shiki run --target wasm` gives the module a large stack.
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn wasm_call_and_value_depth_match_the_interpreter() {
+    let dir = tempdir().unwrap();
+    let programs = [
+        // The direct path: 9,990 nested calls, then unbounded recursion.
+        (
+            "direct.shiki",
+            "fn sum(n: Int) -> Int { if n == 0 { 0 } else { n + sum(n - 1) } }\nfn down(n: Int) -> Int { 1 + down(n + 1) }\nfn main() effects { Console } {\n  println(sum(9990))\n  println(down(0))\n}\n",
+            true,
+        ),
+        // The full runtime: a 9,990-element list built by recursion and in a
+        // loop, compared, printed and walked, then unbounded recursion.
+        (
+            "full.shiki",
+            "enum L { Nil, Cons(Int, L) }\nfn build(n: Int) -> L { if n == 0 { L.Nil } else { L.Cons(n, build(n - 1)) } }\nfn len(l: L) -> Int { match l { L.Nil => 0, L.Cons(_, rest) => 1 + len(rest) } }\nfn down(m: Map[Int, Int], n: Int) -> Int { 1 + down(m, n + 1) }\nfn main() effects { Console } {\n  let l = build(9990)\n  let mut m = L.Nil\n  for i in 0..<9990 { m = L.Cons(i, m) }\n  println(len(l))\n  println(l == l && m != l)\n  println(format(\"{}\", m).len())\n  println(down(Map.new(), 0))\n}\n",
+            true,
+        ),
+        // Past the value depth limit of a WASI module.
+        (
+            "value.shiki",
+            "enum L { Nil, Cons(Int, L) }\nfn main() effects { Console } {\n  let mut m = L.Nil\n  for i in 0..<10001 { m = L.Cons(i, m) }\n  println(\"built\")\n}\n",
+            false,
+        ),
+    ];
+    for (file, source, same) in programs {
+        let path = dir.path().join(file);
+        fs::write(&path, source).unwrap();
+        let run = |target| cli(&["run", path.to_str().unwrap(), "--target", target]);
+        let wasm = run("wasm");
+        assert_eq!(wasm.status.code(), Some(1), "{file}: {wasm:?}");
+        let stderr = String::from_utf8_lossy(&wasm.stderr);
+        if same {
+            let reference = run("interpreter");
+            assert_eq!(wasm.stdout, reference.stdout, "{file}");
+            assert_eq!(stderr, String::from_utf8_lossy(&reference.stderr), "{file}");
+            assert!(stderr.contains("error[SHK-R005]: call depth limit exceeded"));
+        } else {
+            assert!(wasm.stdout.is_empty(), "{file}");
+            assert!(
+                stderr.contains("value.shiki:4:28: error[SHK-R005]: value depth limit exceeded"),
+                "{stderr}"
+            );
+        }
     }
 }

@@ -703,11 +703,12 @@ fn command() -> ExitCode {
         return usage_error("--bindings is only supported by shiki build");
     }
     // --explain reports how native code is generated, so it needs that build.
+    // A WASM module is generated the same way (ADR 0155).
     if explain
         && (positional.first().is_none_or(|cmd| cmd != "build")
-            || target.as_deref() != Some("native"))
+            || !matches!(target.as_deref(), Some("native" | "wasm")))
     {
-        return usage_error("--explain is only supported by shiki build --target native");
+        return usage_error("--explain is only supported by shiki build --target native or wasm");
     }
     if policy_file.is_some()
         && (positional

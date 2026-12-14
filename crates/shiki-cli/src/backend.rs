@@ -222,10 +222,36 @@ for (const name of ['_start','shiki_abi_version']) {
  if(!exportsWasm.some(e=>e.kind==='function' && e.name===name))throw Error('missing export '+name);
 }
 if(process.argv[2]==='run'){
- const wasi=new WASI({version:'preview1',args:['shiki'],env:{SHIKI_RUNTIME_SPANS:'bytes'},preopens:{},returnOnExit:true});
- const instance=new WebAssembly.Instance(moduleWasm,{wasi_snapshot_preview1:wasi.wasiImport});
- if(instance.exports.shiki_abi_version()!==Number(process.argv[3]))throw Error('unsupported Shiki ABI');
- process.exitCode=wasi.start(instance);
+ // A worker with a large stack holds the calls and values the limits allow
+ // (ADR 0153). A stack exhausted anyway reports SHK-R005 at the function
+ // the module entered last. Fast API calls are off: a collection
+ // inside WASI fd_write can crash V8 while a large module memory is live.
+ require('node:v8').setFlagsFromString('--no-turbo-fast-api-calls');
+ const {Worker}=require('node:worker_threads');
+ const worker=new Worker(`
+const {workerData,parentPort}=require('node:worker_threads');
+const {WASI}=require('node:wasi');
+const {writeSync}=require('node:fs');
+const wasi=new WASI({version:'preview1',args:['shiki'],env:{SHIKI_RUNTIME_SPANS:'bytes'},preopens:{},returnOnExit:true});
+const instance=new WebAssembly.Instance(workerData.module,{wasi_snapshot_preview1:wasi.wasiImport});
+if(instance.exports.shiki_abi_version()!==workerData.abi)throw Error('unsupported Shiki ABI');
+let code;
+try{code=wasi.start(instance);}catch(e){
+ // The host stack (RangeError) or the linear-memory stack (an access
+ // below the module's memory) ran out.
+ if(!(e instanceof RangeError||e instanceof WebAssembly.RuntimeError&&/memory access out of bounds/.test(e.message)))throw e;
+ const site=instance.exports.shiki_depth_site;
+ let at=[];
+ try{at=site?[0,1,2].map(i=>site(i)):[];}catch{}
+ const where=at.length===3&&at[0]!==0xffffffff?at.join(':')+': ':'';
+ writeSync(2,where+'error[SHK-R005]: call depth limit exceeded\\n');
+ code=1;
+}
+parentPort.postMessage(code);
+`,{eval:true,workerData:{module:moduleWasm,abi:Number(process.argv[3])},
+  resourceLimits:{stackSizeMb:256},stdout:false,stderr:false});
+ worker.on('message',code=>{process.exitCode=code;});
+ worker.on('error',e=>{console.error(e);process.exitCode=1;});
 }
 "#;
 // Generated programs never inherit a Shiki project's Cargo manifest or
@@ -262,6 +288,9 @@ pub fn fetch_runtime() -> Fallible<()> {
     }
     Ok(())
 }
+
+/// Bytes of the linear-memory stack of a WASI module (ADR 0153).
+const WASM_STACK: usize = 32 << 20;
 
 const RUSTC_FLAGS: [&str; 4] = [
     "--edition=2024",
@@ -323,7 +352,9 @@ fn compile_program(
         .arg("--remap-path-prefix")
         .arg(format!("{}=/shiki", dir.display()));
     if target == "wasm" {
-        compiler.arg("-Clink-arg=-zstack-size=16777216");
+        // The linear-memory stack holds the deepest calls and values the
+        // limits allow (ADR 0153). Unused pages are never touched.
+        compiler.arg(format!("-Clink-arg=-zstack-size={WASM_STACK}"));
     }
     let result = compiler
         .output()
@@ -383,13 +414,10 @@ pub fn compile(
         }
     };
     // MIR shows the code a native build compiles: the direct path when the
-    // program fits it, with the same optimization level.
+    // program fits it, with the same optimization level. A WASM module uses
+    // the same direct path (ADR 0155).
     let table = source_table(sources);
-    let (code, optimize) = if matches!(target, "native" | "mir") {
-        checked.lower_native_located(&table)?
-    } else {
-        (checked.lower_located(&table)?, false)
-    };
+    let (code, optimize) = checked.lower_native_located(&table)?;
     let optimization = if optimize {
         "-Copt-level=2"
     } else {
