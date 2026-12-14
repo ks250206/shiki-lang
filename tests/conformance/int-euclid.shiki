@@ -1,0 +1,21 @@
+// Euclidean division of Int with every sign combination. The program stays
+// on the native direct path (#195) and matches every other backend.
+fn main() effects { Console } {
+  let mut total = 0
+  for a in -9..=9 {
+    for b in [-4, -3, 3, 4] {
+      let q = a.div_euclid(b)
+      let r = a.rem_euclid(b)
+      assert q * b + r == a
+      assert r >= 0
+      total += q * 100 + r
+    }
+  }
+  println(total)
+  println((-7).rem_euclid(3))
+  println((-7).div_euclid(3))
+  println(7.rem_euclid(-3))
+  println(7.div_euclid(-3))
+  println(Int.MAX.rem_euclid(Int.MIN))
+  println(Int.MIN.div_euclid(Int.MAX))
+}

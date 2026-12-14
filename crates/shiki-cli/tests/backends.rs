@@ -994,6 +994,24 @@ fn native_insert_and_string_append_lower_in_place() {
     assert!(code.contains(".string_append_in_place(arg)"), "{code}");
 }
 
+/// `Int.rem_euclid` and `div_euclid` keep a program on the direct path
+/// (#195), with the interpreter's zero-divisor and overflow traps.
+#[test]
+fn native_euclidean_division_uses_the_direct_path() {
+    let program = shiki_syntax::parse(
+        "fn main() effects { Console } {\n  let mut n = 0\n  for r in 0..<9 { n += (r - 7).rem_euclid(4) + r.div_euclid(-2) }\n  println(n)\n}",
+    )
+    .unwrap();
+    let (code, _) = shiki_interpreter::check(&program)
+        .unwrap()
+        .lower_native()
+        .unwrap();
+    assert!(!code.contains("mod science"));
+    assert!(code.contains(".checked_rem_euclid(y)"));
+    assert!(code.contains(".checked_div_euclid(y)"));
+    assert!(code.contains("\"SHK-R002\",\"division by zero\""));
+}
+
 /// ADR 0105: native code moves a local at its last use, so a uniquely
 /// owned value is updated in place; shared and resource-holding values are
 /// still cloned. (`xs` is `v7873`, `ys` is `v7973` and `fs` is `v6673`.)

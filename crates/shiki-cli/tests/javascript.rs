@@ -269,6 +269,7 @@ fn compare_execution_and_trap_spans() {
         "supertraits",
         "int-arithmetic",
         "collection-loops",
+        "int-euclid",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
