@@ -136,6 +136,19 @@ loop_expr     = [ label, ":" ],
                 | "for", pattern, "in", expr, { invariant | contract }, block
                 | "loop", { invariant | contract }, block ) ;
 pattern       = single_pattern, { "|", single_pattern } ;
+single_pattern = "_" | [ "mut" ], ident | ident, "@", single_pattern
+              | literal_pattern | range_bound, ( "..=" | "..<" ), range_bound
+              | "(", ")" | "(", pattern, ")"
+              | "(", pattern, ",", pattern, { ",", pattern }, ")"
+              | path, [ "(", [ pattern, { ",", pattern } ], ")" ]
+              | path, "{", [ field_pattern, { sep, field_pattern } ],
+                [ sep, ".." ], "}"
+              | "[", [ slice_item, { ",", slice_item } ], "]" ;
+literal_pattern = [ "-" ], integer_literal | char_literal | string_literal
+              | "true" | "false" ;
+range_bound   = literal_pattern | path ;
+field_pattern = [ "mut" ], ident | ident, ":", pattern ;
+slice_item    = pattern | "..", [ ident ] ;
 closure       = "fn", "(", [ closure_param, { ",", closure_param } ], ")",
                 [ "->", type ], [ effect_clause ], block ;
 closure_param = ident, [ ":", type ] ;
@@ -194,7 +207,7 @@ if、match、ブロックは式。両分岐の型が一致するか Never から
 
 `if let PAT = EXPR` は値を一度評価して `PAT` と照合する。束縛は成功したブロックでのみ有効。失敗時には `else` を選び、省略時には `Unit` を返す。`while let` は反復ごとに再評価し、不一致で終了する。通常の `match` と同じ移動検査を行い、反復による外側のアフィン値の重複消費は認めない。
 
-`'名前: for ...` のようにループにラベルを付けると、`break '名前` と `continue '名前` は外側のそのループを対象にする（同じ名前なら内側が優先。関数・クロージャー・`defer` の境界は越えない）。`p | q` の or パターンはどの選択肢でも同じ名前を同じ型で束縛する。`let パターン = 値 else { ... }` は一致しなければ発散するブロックを実行し、一致すればパターンの名前をブロックの残りで使える。期待される関数型がある位置のクロージャーは `fn(x) { x + 1 }` のように引数の型を省略できる。最上位の `[pub] const 名前: 型 = 式` は `Int`・`F64`・`Bool`・`Char`・`String` の定数で、コンパイル時に評価し、式とパターンでリテラルに置き換える（[ADR 0099](specification/0099-syntax-completion.md)）。
+`'名前: for ...` のようにループにラベルを付けると、`break '名前` と `continue '名前` は外側のそのループを対象にする（同じ名前なら内側が優先。関数・クロージャー・`defer` の境界は越えない）。`p | q` の or パターンはどの選択肢でも同じ名前を同じ型で束縛する。構造体のパターン `P { x, y: 0, .. }`、整数・文字の範囲のパターン `1..=9`・`'a'..<'z'`、配列のパターン `[first, ..rest]`・`[.., last]`、`名前 @ パターン`、書き換えられる束縛 `mut x` を、`match`・`if let`・`while let`・let-else・`let`・`for` のどこでも使える。網羅性は構造体を唯一の構築子、配列を長さで分けた構築子として調べ、範囲とリテラルだけでは網羅しない（[ADR 0118](specification/0118-patterns.md)）。`let パターン = 値 else { ... }` は一致しなければ発散するブロックを実行し、一致すればパターンの名前をブロックの残りで使える。期待される関数型がある位置のクロージャーは `fn(x) { x + 1 }` のように引数の型を省略できる。最上位の `[pub] const 名前: 型 = 式` は `Int`・`F64`・`Bool`・`Char`・`String` の定数で、コンパイル時に評価し、式とパターンでリテラルに置き換える（[ADR 0099](specification/0099-syntax-completion.md)）。
 
 `break` は最内のループを抜ける。`break expr` は `loop` だけに使え、`expr` はクリーンアップより前に一度評価する。値のない `break` は `Unit`、脱出しない `loop` は `Never`。選択された関数を静的に検証するとき、`if let` は `match` と同様に扱う。`while let`、`loop`、`**` と下記の追加メソッドは検証対象外で、`unknown` と式の位置を返す。
 

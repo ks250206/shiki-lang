@@ -14,7 +14,11 @@ fn label(word: &str) -> bool {
     word.len() > 1 && word.starts_with('\'') && !word.ends_with('\'')
 }
 
-fn needs_space(prev: &str, current: &str, prefix: bool) -> bool {
+fn needs_space(prev: &str, current: &str, prefix: bool, binding: bool) -> bool {
+    // `n @ pattern` binds; `@derive` starts an attribute (ADR 0118).
+    if binding {
+        return true;
+    }
     if prefix
         || matches!(prev, "" | "(" | "[" | "." | "@" | "..<" | "..=")
         || (prev == ".." && current != "}")
@@ -126,6 +130,8 @@ pub fn format_source(source: &str) -> Fallible<String> {
     let mut after_statement = false;
     let mut record = false;
     let mut code = "";
+    // The last token was the `@` of a `name @ pattern` binding.
+    let mut binding = false;
     for token in &tokens {
         let word = token.text(source);
         match token.kind {
@@ -172,7 +178,7 @@ pub fn format_source(source: &str) -> Fallible<String> {
             } else if comment
                 || last_comment
                 || (word == "?" && unary(code))
-                || needs_space(prev, word, prefix)
+                || needs_space(prev, word, prefix, binding)
             {
                 formatted.push(' ');
             }
@@ -186,6 +192,13 @@ pub fn format_source(source: &str) -> Fallible<String> {
             stack.push(false);
         }
         if !comment {
+            binding = word == "@"
+                && breaks == 0
+                && code != "pub"
+                && code
+                    .chars()
+                    .last()
+                    .is_some_and(unicode_ident::is_xid_continue);
             after_statement = word == ";";
             prefix = matches!(word, "!" | "~")
                 || (matches!(word, "-" | "?") && (unary(code) || breaks > 0));

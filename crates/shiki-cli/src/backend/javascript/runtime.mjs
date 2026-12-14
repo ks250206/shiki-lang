@@ -70,6 +70,15 @@ function aggregate(value, parts, span) {
 function array(values, span) { return aggregate(values, values, span); }
 function record(name, fields, span) { return aggregate({ name, fields }, Object.values(fields), span); }
 function variant(tag, fields, span) { return aggregate({ tag, fields }, fields, span); }
+// Range and slice patterns (ADR 0118). A Char compares by code point.
+function within(value, lo, hi, inclusive) {
+  const key = (x) => (typeof x === "string" ? x.codePointAt(0) : x);
+  const k = key(value);
+  return k >= key(lo) && (inclusive ? k <= key(hi) : k < key(hi));
+}
+function middle(values, before, after, span) {
+  return array(values.slice(before, values.length - after), span);
+}
 function enumSet(name, variants, bits, span) { return aggregate({ enumSet: name, variants, bits }, [], span); }
 function enumSetAll(name, variants, span) {
   return enumSet(name, variants, variants.length ? (1n << BigInt(variants.length)) - 1n : 0n, span);

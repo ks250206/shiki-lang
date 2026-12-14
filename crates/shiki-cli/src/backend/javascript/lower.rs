@@ -482,6 +482,52 @@ impl Lower<'_> {
                 }
                 format!("({})", tests.join(" || "))
             }
+            PatKind::Struct(_, fields, _) => {
+                let mut tests = vec!["true".to_string()];
+                for (name, part) in fields {
+                    let at = format!("{value}.fields[{}]", quote(&name.text));
+                    tests.push(self.pattern(part, &at)?);
+                }
+                tests.join(" && ")
+            }
+            PatKind::Range(..) => {
+                let (lo, hi, inclusive) = pat.kind.range().expect("checked range bounds");
+                format!(
+                    "within({value}, {}, {}, {inclusive})",
+                    literal(lo, pat.span)?,
+                    literal(hi, pat.span)?
+                )
+            }
+            PatKind::Slice(prefix, rest, suffix) => {
+                let fixed = prefix.len() + suffix.len();
+                let mut tests = vec![if rest.is_some() {
+                    format!("{value}.length >= {fixed}")
+                } else {
+                    format!("{value}.length === {fixed}")
+                }];
+                for (i, part) in prefix.iter().enumerate() {
+                    tests.push(self.pattern(part, &format!("{value}[{i}]"))?);
+                }
+                for (i, part) in suffix.iter().enumerate() {
+                    let at = format!("{value}[{value}.length - {}]", suffix.len() - i);
+                    tests.push(self.pattern(part, &at)?);
+                }
+                if let Some(rest) = rest {
+                    let at = format!(
+                        "middle({value}, {}, {}, {})",
+                        prefix.len(),
+                        suffix.len(),
+                        site(rest.span)
+                    );
+                    tests.push(self.pattern(rest, &at)?);
+                }
+                format!("({})", tests.join(" && "))
+            }
+            PatKind::At(n, inner) => {
+                let test = self.pattern(inner, value)?;
+                self.locals.insert(n.text.clone(), value.into());
+                test
+            }
         })
     }
 

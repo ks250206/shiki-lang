@@ -272,12 +272,11 @@ impl Recovery {
             PatKind::Bind(n) => {
                 self.omitted.insert(unknown(n).message);
             }
-            PatKind::Variant(_, args) => {
-                for p in args {
-                    self.omit_pattern(p);
+            _ => {
+                for p in pattern.bindings() {
+                    self.omitted.insert(unknown(p).message);
                 }
             }
-            _ => {}
         }
     }
 }
@@ -4080,7 +4079,7 @@ impl Checker<'_> {
                 }
                 Ok(())
             }
-            PatKind::Variant(..) | PatKind::Or(_) => self.pattern(pat, ty, &mut HashSet::new()),
+            _ => self.pattern(pat, ty, &mut HashSet::new()),
         }
     }
 
@@ -4167,6 +4166,102 @@ impl Checker<'_> {
                 }
             }
             PatKind::Or(alternatives) => self.or_pattern(alternatives, ty, names)?,
+            PatKind::Struct(n, fields, rest) => self.struct_pattern(n, fields, *rest, ty, names)?,
+            PatKind::Range(lo, hi, _) => {
+                self.pattern(lo, ty, names)?;
+                self.pattern(hi, ty, names)?;
+                range_bounds(pat)?;
+            }
+            PatKind::Slice(prefix, rest, suffix) => {
+                let item = self.inf.fresh();
+                let array = Ty::Array(Box::new(item.clone()));
+                if !self.inf.try_unify(ty, &array) {
+                    return Err(Diagnostic::new(
+                        "SHK-T001",
+                        pat.span,
+                        format!(
+                            "a slice pattern matches an Array, but the value is {}",
+                            self.inf.resolve(ty)
+                        ),
+                    ));
+                }
+                for p in prefix.iter().chain(suffix) {
+                    self.pattern(p, &self.inf.resolve(&item), names)?;
+                }
+                if let Some(rest) = rest {
+                    self.pattern(rest, &self.inf.resolve(&array), names)?;
+                }
+            }
+            PatKind::At(n, inner) => {
+                unique(names, n)?;
+                // The whole value and its parts are both bound.
+                if !inner.bindings().is_empty() && !self.globals.affine.is_empty() {
+                    self.inf.copy_required.push((
+                        ty.clone(),
+                        n.span,
+                        "a value bound by `name @ pattern` that also binds its parts must be copyable",
+                    ));
+                }
+                self.bind(n, ty.clone(), false);
+                self.pattern(inner, ty, names)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `S { f: p, g, .. }` (ADR 0118): each listed field once, every field
+    /// unless `..` ends the pattern, with the field types of the struct.
+    fn struct_pattern(
+        &mut self,
+        n: &Name,
+        fields: &[(Name, Pattern)],
+        rest: bool,
+        ty: &Ty,
+        names: &mut HashSet<String>,
+    ) -> Fallible<()> {
+        if !self.globals.records.contains_key(&n.text) {
+            return Err(Diagnostic::new(
+                "SHK-T001",
+                n.span,
+                format!(
+                    "'{}' is not a struct; a struct pattern names a struct, as in P {{ x, y: 0, .. }}",
+                    display_name(&n.text)
+                ),
+            ));
+        }
+        let owner = self.globals.instantiate(&n.text, &mut self.inf);
+        self.inf.unify(ty, &owner, n.span)?;
+        let owner = self.inf.resolve(&owner);
+        let mut seen = HashSet::new();
+        for (field, p) in fields {
+            if !seen.insert(field.text.clone()) {
+                return Err(Diagnostic::new(
+                    "SHK-N002",
+                    field.span,
+                    format!("field '{}' appears twice in this pattern", field.text),
+                ));
+            }
+            let field_ty = self.field_type(&owner, field)?;
+            self.field_reference(&owner, field, &field_ty);
+            self.pattern(p, &self.inf.resolve(&field_ty), names)?;
+        }
+        if !rest
+            && let Some(missing) = self
+                .globals
+                .record_order
+                .get(&n.text)
+                .into_iter()
+                .flatten()
+                .find(|k| !seen.contains(*k))
+        {
+            return Err(Diagnostic::new(
+                "SHK-T002",
+                n.span,
+                format!(
+                    "this pattern does not list field '{missing}' of {}; match it or end the pattern with '..'",
+                    display_name(&n.text)
+                ),
+            ));
         }
         Ok(())
     }
@@ -5245,4 +5340,41 @@ fn exact_operator(op: &str, ty: &Ty, span: Span) -> Option<Fallible<Ty>> {
         )),
         _ => return None,
     })
+}
+
+/// The bounds of a range pattern (ADR 0118) after constants are replaced:
+/// literals of Int, a fixed-width integer or Char, low to high.
+fn range_bounds(pat: &Pattern) -> Fallible<()> {
+    let Some((lo, hi, inclusive)) = pat.kind.range() else {
+        return Err(Diagnostic::new(
+            "SHK-P001",
+            pat.span,
+            "a range pattern takes literal or constant bounds",
+        ));
+    };
+    let order = match (lo, hi) {
+        (Literal::Int(a), Literal::Int(b)) => a.cmp(b),
+        (Literal::Char(a), Literal::Char(b)) => a.cmp(b),
+        (Literal::Fixed(a), Literal::Fixed(b)) => a.cmp(b),
+        _ => {
+            return Err(Diagnostic::new(
+                "SHK-T001",
+                pat.span,
+                "range patterns match Int, fixed-width integers and Char",
+            ));
+        }
+    };
+    let empty = if inclusive {
+        order == std::cmp::Ordering::Greater
+    } else {
+        order != std::cmp::Ordering::Less
+    };
+    if empty {
+        return Err(Diagnostic::new(
+            "SHK-T001",
+            pat.span,
+            "this range pattern matches no value: its lower bound must not exceed the upper bound",
+        ));
+    }
+    Ok(())
 }

@@ -95,6 +95,47 @@ fn part(v: &V, i: usize) -> &V {
     };
     &xs[i]
 }
+// Struct, range and slice patterns (ADR 0118).
+fn member<'a>(v: &'a V, k: &str) -> &'a V {
+    let V::Record(_, fields, _) = v else {
+        unreachable!()
+    };
+    &fields[k]
+}
+fn within(v: &V, lo: V, hi: V, inclusive: bool) -> bool {
+    use std::cmp::Ordering::*;
+    let order = |a: &V, b: &V| match (a, b) {
+        (V::Lit(Literal::Int(x)), V::Lit(Literal::Int(y))) => x.cmp(y),
+        (V::Lit(Literal::Char(x)), V::Lit(Literal::Char(y))) => x.cmp(y),
+        (V::Lit(Literal::Fixed(x)), V::Lit(Literal::Fixed(y))) => x.cmp(y),
+        _ => Less,
+    };
+    order(&lo, v) != Greater
+        && match order(v, &hi) {
+            Less => true,
+            Equal => inclusive,
+            Greater => false,
+        }
+}
+fn elements(v: &V) -> usize {
+    let V::Array(xs, _) = v else {
+        unreachable!()
+    };
+    xs.len()
+}
+fn element(v: &V, i: usize) -> V {
+    let V::Array(xs, _) = v else {
+        unreachable!()
+    };
+    xs.item(i)
+}
+fn middle(v: &V, before: usize, after: usize) -> V {
+    let V::Array(xs, depth) = v else {
+        unreachable!()
+    };
+    let items: Vec<V> = (before..xs.len() - after).map(|i| xs.item(i)).collect();
+    V::Array(items.into(), *depth)
+}
 thread_local! {
     static CONSOLE: std::cell::RefCell<Vec<operations::Console>> = const { std::cell::RefCell::new(vec![]) };
 }

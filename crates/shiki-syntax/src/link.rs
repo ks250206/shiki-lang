@@ -818,7 +818,22 @@ impl Scope<'_> {
                     self.pattern(p)?;
                 }
             }
-            _ => {}
+            PatKind::Struct(n, fields, _) => {
+                self.resolve(n, "type")?;
+                for (_, p) in fields {
+                    self.pattern(p)?;
+                }
+            }
+            PatKind::At(n, inner) => {
+                self.bind(n)?;
+                self.pattern(inner)?;
+            }
+            PatKind::Slice(..) | PatKind::Range(..) => {
+                for p in p.children_mut() {
+                    self.pattern(p)?;
+                }
+            }
+            PatKind::Wild | PatKind::Lit(_) => {}
         }
         Ok(())
     }

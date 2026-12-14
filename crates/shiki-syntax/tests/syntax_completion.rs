@@ -501,3 +501,96 @@ fn uppercase_locals_do_not_hide_constants_in_patterns() {
     ));
     assert!(matches!(&arms[1].body.kind, ExprKind::Var(n) if n.text == "LIMIT"));
 }
+
+/// ADR 0118: struct, range, slice and `@` patterns, grouping and `mut`.
+#[test]
+fn extended_patterns_parse_into_their_forms() {
+    let p = parse(
+        "const LOW: Int = 1\nfn f(v: Option[Array[Int]]) -> Int {\n  match v {\n    Some([a, ..rest, z]) => a,\n    Some(xs @ [_]) => 0,\n    Some([.., 9]) | Some([]) => 1,\n    _ => 2,\n  }\n}\nfn g(n: Int) -> Int { match n { LOW..=9 => 1, -3..<0 => 2, x @ (10 | 11) => x, _ => 0 } }\nstruct P { x: Int, y: Int }\nfn h(p: P) -> Int { let P { x, y: mut b } = p\n b += 1\n match p { P { x: 0, .. } => b, P { mut y, .. } => { y += x\n y } } }\n",
+    )
+    .unwrap();
+    let arms = |name: &str| {
+        let mut e = body(&p, name);
+        while let ExprKind::Block(_, Some(tail)) = &e.kind {
+            e = tail;
+        }
+        let ExprKind::Match(_, arms) = &e.kind else {
+            panic!("{e:?}")
+        };
+        arms.clone()
+    };
+    let f = arms("f");
+    let PatKind::Variant(_, inner) = &f[0].pattern.kind else {
+        panic!()
+    };
+    assert!(
+        matches!(&inner[0].kind, PatKind::Slice(pre, Some(rest), post)
+        if pre.len() == 1 && post.len() == 1 && matches!(&rest.kind, PatKind::Bind(n) if n.text == "rest"))
+    );
+    assert_eq!(
+        f[1].pattern
+            .bindings()
+            .iter()
+            .map(|n| n.text.as_str())
+            .collect::<Vec<_>>(),
+        ["xs"]
+    );
+    let g = arms("g");
+    // A constant bound is replaced by its value like any constant pattern.
+    assert!(matches!(
+        g[0].pattern.kind.range(),
+        Some((Literal::Int(1), Literal::Int(9), true))
+    ));
+    assert!(matches!(
+        g[1].pattern.kind.range(),
+        Some((Literal::Int(-3), Literal::Int(0), false))
+    ));
+    // `(p)` groups without making a one-element tuple.
+    assert!(
+        matches!(&g[2].pattern.kind, PatKind::At(_, inner) if matches!(inner.kind, PatKind::Or(_)))
+    );
+    // `mut y` binds the pattern name, then rebinds a mutable copy in the arm.
+    let h = arms("h");
+    assert!(
+        matches!(&h[1].pattern.kind, PatKind::Struct(n, fields, true) if n.text == "P" && fields.len() == 1)
+    );
+    assert!(matches!(&h[1].body.kind, ExprKind::Block(lets, _)
+        if matches!(&lets[0], Statement::Let { mutable: true, name, .. } if name.text == "y")));
+    let ExprKind::Block(statements, _) = &body(&p, "h").kind else {
+        panic!()
+    };
+    assert!(
+        matches!(&statements[0], Statement::Bind(pattern, None, _) if matches!(pattern.kind, PatKind::Struct(_, _, false)))
+    );
+    assert!(
+        matches!(&statements[1], Statement::Let { mutable: true, name, .. } if name.text == "b")
+    );
+    for (source, fragment) in [
+        (
+            "fn f(x: Array[Int]) { match x { [.., ..] => 1, _ => 0 } }",
+            "at most one '..'",
+        ),
+        (
+            "fn f(x: Int) { match x { 1..=y => 1, _ => 0 } }",
+            "end of a range pattern",
+        ),
+        (
+            "fn f(x: Int) { match x { 1.5..=2.5 => 1, _ => 0 } }",
+            "float patterns",
+        ),
+        (
+            "fn f(x: Option[Int]) { match x { Some(mut y @ 1) => 1, _ => 0 } }",
+            "without mut",
+        ),
+    ] {
+        let d = error(source);
+        assert!(d.message.contains(fragment), "{source}: {}", d.message);
+    }
+    // Formatting keeps the new forms and spaces a binding's `@`.
+    let source = "fn f(v: Option[Int]) -> Int {\n  match v { Some(n @ 1..=5) => n, Some([first, ..rest]) => first, x @ _ => 0 }\n}\n";
+    assert_eq!(format_source(source).unwrap(), source);
+    assert_eq!(
+        format_source("fn f(v: Int) -> Int { match v { n@1..=2 => n, _ => 0 } }\n").unwrap(),
+        "fn f(v: Int) -> Int { match v { n @ 1..=2 => n, _ => 0 } }\n"
+    );
+}

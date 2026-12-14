@@ -194,6 +194,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         macro_names: vec![],
         self_type: None,
         in_generator: false,
+        mutable_bindings: Default::default(),
         locals: vec![],
         pos: 0,
         build_cst: true,
@@ -1274,6 +1275,8 @@ struct Parser<'a> {
     macro_names: Vec<Name>,
     self_type: Option<(String, Vec<TypeParam>)>,
     in_generator: bool,
+    /// Spans of the names bound by `mut x` in a pattern (ADR 0118).
+    mutable_bindings: std::collections::HashSet<Span>,
     locals: Vec<String>,
     tokens: Vec<Token>,
     pos: usize,
@@ -2759,6 +2762,8 @@ impl<'a> Parser<'a> {
             }
             self.item(false, |p| {
                 let stmt_mark = p.mark();
+                // `let mut x = x` after a pattern that binds `mut x`.
+                let mut rebinds = vec![];
                 let stmt = if p.at("let") {
                     let let_span = p.bump().span;
                     let mutable = p.eat("mut");
@@ -2791,7 +2796,9 @@ impl<'a> Parser<'a> {
                             kind: otherwise.kind,
                         };
                         p.bind_pattern(&pattern);
+                        let lets = p.mutable_rebinds(&pattern);
                         guards.push((statements.len(), span, pattern, value, otherwise));
+                        statements.extend(lets);
                         p.finish(stmt_mark, "Statement")?;
                         if !p.separators() && !p.at("}") {
                             return p.error("expected statement separator");
@@ -2800,6 +2807,7 @@ impl<'a> Parser<'a> {
                     }
                     if let Some(pattern) = pattern {
                         p.bind_pattern(&pattern);
+                        rebinds = p.mutable_rebinds(&pattern);
                         Statement::Bind(pattern, annotation, value)
                     } else {
                         let name = name.unwrap();
@@ -2850,6 +2858,7 @@ impl<'a> Parser<'a> {
                     }
                 };
                 statements.push(stmt);
+                statements.extend(rebinds);
                 p.finish(stmt_mark, "Statement")?;
                 if !p.separators() && !p.at("}") {
                     return p.error("expected statement separator");
@@ -2907,10 +2916,12 @@ impl<'a> Parser<'a> {
     /// pattern keeps its Edition 2026 meaning; a constructor, qualified
     /// variant, literal or alternative can only start a let-else.
     fn let_pattern_ahead(&self) -> bool {
-        if self.at("(") || self.at("-") || self.is_literal() {
+        if self.at("(") || self.at("[") || self.at("-") || self.is_literal() {
             return true;
         }
-        self.token().kind == Kind::Ident && matches!(self.next_text(), "(" | "." | "|")
+        self.token().kind == Kind::Ident
+            && (matches!(self.next_text(), "(" | "." | "|" | "@" | "..=" | "..<")
+                || (self.next_text() == "{" && self.text().starts_with(char::is_uppercase)))
     }
 
     fn let_else_pattern(
@@ -3037,7 +3048,10 @@ impl<'a> Parser<'a> {
                 if let Some(pattern) = &binding {
                     self.bind_pattern(pattern);
                 }
-                let yes = self.block()?;
+                let mut yes = self.block()?;
+                if let Some(pattern) = &binding {
+                    yes = self.rebind_body(pattern, yes);
+                }
                 self.locals.truncate(base);
                 let next = self.tokens[self.pos..]
                     .iter()
@@ -3084,6 +3098,7 @@ impl<'a> Parser<'a> {
                 let base = self.locals.len();
                 self.bind_pattern(&binding);
                 let body = self.block()?;
+                let body = self.rebind_body(&binding, body);
                 self.locals.truncate(base);
                 For(binding, Box::new(items), spec, Box::new(body))
             }
@@ -3113,6 +3128,7 @@ impl<'a> Parser<'a> {
                     let base = self.locals.len();
                     self.bind_pattern(&pattern);
                     let body = self.block()?;
+                    let body = self.rebind_body(&pattern, body);
                     self.locals.truncate(base);
                     let span = self.span(pattern.span.start);
                     let fallback = Expr {
@@ -3147,6 +3163,7 @@ impl<'a> Parser<'a> {
                     };
                     p.expect("=>")?;
                     let body = p.expr(0, true)?;
+                    let body = p.rebind_body(&pattern, body);
                     p.locals.truncate(base);
                     Ok(Arm {
                         implicit: false,
@@ -3472,20 +3489,9 @@ impl<'a> Parser<'a> {
     }
 
     fn bind_pattern(&mut self, pattern: &Pattern) {
-        match &pattern.kind {
-            PatKind::Bind(n) => self.locals.push(n.text.clone()),
-            PatKind::Variant(_, args) => {
-                for arg in args {
-                    self.bind_pattern(arg);
-                }
-            }
-            // The checker requires the same names in every alternative.
-            PatKind::Or(alternatives) => {
-                if let Some(first) = alternatives.first() {
-                    self.bind_pattern(first);
-                }
-            }
-            _ => {}
+        // The checker requires the same names in every alternative.
+        for n in pattern.bindings() {
+            self.locals.push(n.text.clone());
         }
     }
 
@@ -3827,23 +3833,44 @@ impl<'a> Parser<'a> {
             if self.eat(")") {
                 PatKind::Lit(Literal::Unit)
             } else {
-                let fields = self.nested(|p| p.list(")", Self::pattern))?;
-                PatKind::Variant(self.tuple(start, fields.len())?, fields)
+                let mut fields = self.nested(|p| p.list(")", Self::pattern))?;
+                if fields.len() == 1 {
+                    // `(p)` groups, as in `n @ (1 | 2)` (ADR 0118).
+                    fields.pop().unwrap().kind
+                } else {
+                    PatKind::Variant(self.tuple(start, fields.len())?, fields)
+                }
             }
-        } else if self.eat("-") {
-            if self.token().kind != Kind::Int {
-                return self.error("expected integer pattern");
+        } else if self.eat("[") {
+            self.nested(Self::slice_pattern)?
+        } else if self.at("-") || self.is_literal() {
+            let bound = self.range_bound()?;
+            if self.at("..=") || self.at("..<") {
+                self.range_pattern(bound)?
+            } else {
+                bound.kind
             }
-            PatKind::Lit(lexer::literal(self.bump(), self.source, true)?)
-        } else if self.is_literal() {
-            if self.token().kind == Kind::Float {
-                return self.error("float patterns are unsupported");
+        } else if self.eat("mut") {
+            // `mut x` binds a mutable copy (ADR 0118).
+            let name = self.name()?;
+            if self.at("@") {
+                return self
+                    .error("write `name @ pattern` without mut, then rebind with `let mut`");
             }
-            PatKind::Lit(lexer::literal(self.bump(), self.source, false)?)
+            self.mutable_bindings.insert(name.span);
+            PatKind::Bind(name)
+        } else if self.token().kind == Kind::Ident && self.next_text() == "@" {
+            // `name @ pattern` (ADR 0118).
+            let name = self.name()?;
+            self.bump();
+            let inner = self.nested(Self::single_pattern)?;
+            PatKind::At(name, Box::new(inner))
         } else {
             let name = self.path()?;
             if self.eat("(") {
                 PatKind::Variant(name, self.nested(|p| p.list(")", Self::pattern))?)
+            } else if self.at("{") {
+                self.nested(|p| p.struct_pattern(name))?
             } else if name
                 .text
                 .rsplit("::")
@@ -3852,7 +3879,15 @@ impl<'a> Parser<'a> {
                 .starts_with(char::is_uppercase)
             {
                 self.const_use(&name, true);
-                PatKind::Variant(name, vec![])
+                let bound = Pattern {
+                    span: name.span,
+                    kind: PatKind::Variant(name, vec![]),
+                };
+                if self.at("..=") || self.at("..<") {
+                    self.range_pattern(bound)?
+                } else {
+                    bound.kind
+                }
             } else {
                 PatKind::Bind(name)
             }
@@ -3862,6 +3897,167 @@ impl<'a> Parser<'a> {
             kind,
             span: self.span(start),
         })
+    }
+
+    /// A literal, a negative integer or a constant name: one end of a range
+    /// pattern, or a literal pattern on its own.
+    fn range_bound(&mut self) -> Fallible<Pattern> {
+        let start = self.token().span.start;
+        let kind = if self.eat("-") {
+            if self.token().kind != Kind::Int {
+                return self.error("expected integer pattern");
+            }
+            PatKind::Lit(lexer::literal(self.bump(), self.source, true)?)
+        } else if self.is_literal() {
+            if self.token().kind == Kind::Float {
+                return self.error("float patterns are unsupported");
+            }
+            PatKind::Lit(lexer::literal(self.bump(), self.source, false)?)
+        } else if self.token().kind == Kind::Ident {
+            let name = self.path()?;
+            let last = name.text.rsplit("::").next().unwrap();
+            if !last.starts_with(char::is_uppercase) {
+                return Err(Diagnostic::new(
+                    "SHK-P001",
+                    name.span,
+                    "expected a literal or a constant as the end of a range pattern",
+                ));
+            }
+            self.const_use(&name, true);
+            PatKind::Variant(name, vec![])
+        } else {
+            return self.error("expected a literal or a constant as the end of a range pattern");
+        };
+        Ok(Pattern {
+            kind,
+            span: self.span(start),
+        })
+    }
+
+    /// After the lower bound: `..= hi` or `..< hi` (ADR 0118).
+    fn range_pattern(&mut self, lo: Pattern) -> Fallible<PatKind> {
+        let inclusive = self.bump().text(self.source) == "..=";
+        let hi = self.range_bound()?;
+        Ok(PatKind::Range(Box::new(lo), Box::new(hi), inclusive))
+    }
+
+    /// After `[`: element patterns with at most one `..` or `..rest`.
+    fn slice_pattern(&mut self) -> Fallible<PatKind> {
+        let mut prefix = vec![];
+        let mut rest: Option<Box<Pattern>> = None;
+        let mut suffix = vec![];
+        while !self.eat("]") {
+            if self.at("..") {
+                let start = self.token().span.start;
+                let mark = self.mark();
+                self.bump();
+                if rest.is_some() {
+                    return self.error("a slice pattern has at most one '..'");
+                }
+                let kind = if self.at("]") || self.at(",") {
+                    PatKind::Wild
+                } else {
+                    PatKind::Bind(self.name()?)
+                };
+                self.finish(mark, "Pattern")?;
+                rest = Some(Box::new(Pattern {
+                    kind,
+                    span: self.span(start),
+                }));
+            } else {
+                let item = self.pattern()?;
+                if rest.is_some() {
+                    suffix.push(item);
+                } else {
+                    prefix.push(item);
+                }
+            }
+            if self.eat("]") {
+                break;
+            }
+            self.expect(",")?;
+        }
+        Ok(PatKind::Slice(prefix, rest, suffix))
+    }
+
+    /// After the name of a struct: `{ x, y: pattern, .. }` (ADR 0118).
+    fn struct_pattern(&mut self, name: Name) -> Fallible<PatKind> {
+        self.open_block()?;
+        let mut fields = vec![];
+        let mut rest = false;
+        while !self.eat("}") {
+            if rest {
+                return self.error("expected '}' after '..'");
+            }
+            if self.eat("..") {
+                rest = true;
+            } else {
+                let start = self.token().span.start;
+                let mark = self.mark();
+                let mutable = self.eat("mut");
+                let field = self.name()?;
+                let pattern = if !mutable && self.eat(":") {
+                    self.pattern()?
+                } else {
+                    if mutable {
+                        self.mutable_bindings.insert(field.span);
+                    }
+                    self.finish(mark, "Pattern")?;
+                    Pattern {
+                        span: self.span(start),
+                        kind: PatKind::Bind(field.clone()),
+                    }
+                };
+                fields.push((field, pattern));
+            }
+            if !self.separators() && !self.at("}") {
+                return self.error("expected separator or '}'");
+            }
+        }
+        Ok(PatKind::Struct(name, fields, rest))
+    }
+
+    /// `let mut x = x` for every `mut x` the pattern binds: the pattern's own
+    /// bindings stay immutable, so every backend matches as before (ADR 0118).
+    fn mutable_rebinds(&self, pattern: &Pattern) -> Vec<Statement> {
+        fn walk(p: &Pattern, marked: &std::collections::HashSet<Span>, out: &mut Vec<String>) {
+            match &p.kind {
+                PatKind::Bind(n) if marked.contains(&n.span) => out.push(n.text.clone()),
+                PatKind::Or(alts) => alts.iter().for_each(|a| walk(a, marked, out)),
+                _ => p.children().into_iter().for_each(|c| walk(c, marked, out)),
+            }
+        }
+        if self.mutable_bindings.is_empty() {
+            return vec![];
+        }
+        let mut texts = vec![];
+        walk(pattern, &self.mutable_bindings, &mut texts);
+        pattern
+            .bindings()
+            .into_iter()
+            .filter(|n| texts.contains(&n.text))
+            .map(|n| Statement::Let {
+                mutable: true,
+                name: n.clone(),
+                annotation: None,
+                value: Expr {
+                    span: n.span,
+                    kind: ExprKind::Var(n.clone()),
+                },
+            })
+            .collect()
+    }
+
+    /// The body of an arm, loop or branch whose pattern binds `mut` names.
+    fn rebind_body(&self, pattern: &Pattern, body: Expr) -> Expr {
+        let lets = self.mutable_rebinds(pattern);
+        if lets.is_empty() {
+            return body;
+        }
+        Expr {
+            span: body.span,
+            kind: ExprKind::Block(lets, Some(Box::new(body))),
+        }
     }
 }
 

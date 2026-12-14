@@ -52,7 +52,7 @@ scalar     = "Unit" | "Int" | "I64" | "Bool" | "F64" | "Char" | "String"
            | "F16" | "BF16" | "F32"
 contract   = ( "requires" | "ensures" | "decreases" ) expr
 block      = "{" members(statement) "}"
-statement  = "let" tuple(pattern) [ ":" type ] "=" expr
+statement  = "let" pattern [ ":" type ] "=" expr
            | "let" [ "mut" ] id [ ":" type ] "=" expr
            | "let" pattern "=" expr "else" block
            | "assert" expr | id [ "[" expr "]" ] assign expr | expr
@@ -75,11 +75,17 @@ initializer = id ":" expr
 loopSpec    = ( "invariant" | "decreases" ) expr
 arm         = pattern [ "if" expr ] "=>" expr
 pattern     = alternative { "|" alternative }
-alternative = tuple(pattern) | "_" | id | "()" | patternLiteral | ref [ "." id ] [ "(" list(pattern) ")" ]
+alternative = tuple(pattern) | "_" | [ "mut" ] id | id "@" alternative | "()" | "(" pattern ")"
+            | patternLiteral | bound ( "..=" | "..<" ) bound
+            | ref [ "." id ] [ "(" list(pattern) ")" ]
+            | ref "{" members(fieldPattern) [ ".." { sep } ] "}"
+            | "[" list(pattern | ".." [ id ]) "]"
+fieldPattern = [ "mut" ] id | id ":" pattern
+bound       = patternLiteral | ref
 ~~~
 
 - `module` と `import` は次の項目の前に `sep` が必要。`ref` の先頭が import 別名のときは次の名前をそのモジュールで解決する。型のコンストラクタや `Map.new`、`Set.new`、`T.try_from` は修飾名として解決し、それ以外のドットはフィールドまたはメソッドを選ぶ。
-- `conditional` は `if` から始まる同じ規則。条件、ループの対象、契約、`match` の対象の最上位で構造体を構築するときは丸括弧で囲む。`literal` は文字、文字列、数値、`true`、`false`。`patternLiteral` は浮動小数点以外のリテラルで、整数には負号を許す。大文字で始まるパターン名はコンストラクタとして扱う。
+- `conditional` は `if` から始まる同じ規則。条件、ループの対象、契約、`match` の対象の最上位で構造体を構築するときは丸括弧で囲む。`literal` は文字、文字列、数値、`true`、`false`。`patternLiteral` は浮動小数点以外のリテラルで、整数には負号を許す。大文字で始まるパターン名はコンストラクタとして扱う。構造体・範囲・配列のパターン、`id @ alternative`、`mut id` は [ADR 0118](0118-patterns.md) に従う（後述）。
 - `binary` は [演算子表](edition-2026.json) の優先度 3 から 14。大きい値ほど強く、後置は 15、べき乗は 14、パイプは 2。単項は後置の次、べき乗より先に結合する。負号の直後の整数は一つの符号付き値として扱う。べき乗 `**` は右結合、他の二項演算は左結合。比較同士と範囲同士の連鎖は括弧を必要とする。`a |> f(b)` は `f(a, b)` に展開する。
 - 丸括弧、角括弧の直下の改行は空白。二項演算子の直後など式を必要とする場所では改行を許す。`return` または `break` の直後が区切りなら値は Unit。ブロック末尾の式は直後が改行だけでもブロックの値となる。末尾のセミコロンやコンマは値を破棄する。末尾に値がなければ Unit。
 
@@ -96,6 +102,10 @@ alternative = tuple(pattern) | "_" | id | "()" | patternLiteral | ref [ "." id ]
 ## 構文の補完
 
 [ADR 0099](0099-syntax-completion.md) に従う。`p | q` はいずれかの選択肢に一致すれば一致し、すべての選択肢が同じ名前を同じ型で束縛する（欠ければ `SHK-M004`、型が違えば `SHK-T001`）。`let p = e else { b }` は `b` が発散しなければならず（`SHK-T005`）、`match e { p => { ブロックの残り }, _ => b }` と同じ意味を持つ。常に一致する `p` は `SHK-M002`。ラベル付きの `break` と `continue` はその名前を持つ最も内側のループを対象にし、関数・クロージャー・`defer` の境界を越えない（存在しなければ `SHK-T005`）。値付きの `break` の対象は `loop` に限る。型を省略したクロージャーの引数は期待される関数型から決め、決まらなければ `SHK-T003`。最上位の `const` は大文字で始まり、`Int`、`F64`、`Bool`、`Char`、`String` の定数式（他の定数を含む）をコンパイル時に評価して、式とパターンの参照をその値のリテラルに置き換える。循環は `SHK-C004`。
+
+## 構造体・範囲・配列のパターン
+
+[ADR 0118](0118-patterns.md) に従う。`S { f: p, g, .. }` は構造体 `S` の値に一致し、名前を挙げたフィールドを照合する（`g` は `g: g`）。`..` がなければ全てのフィールドを挙げる（不足は `SHK-T002`、重複は `SHK-N002`、構造体でない名前は `SHK-T001`）。`lo..=hi` と `lo..<hi` は `Int`、固定幅整数、`Char` の範囲で、両端は同じ型のリテラルか定数、空の範囲は `SHK-T001`。`[p, q]` は長さがちょうど一致する `Array` に、`[p, ..r, q]` は長さが前後の要素数以上の `Array` に一致し、`..r` は間の要素を新しい `Array` として束縛する（`..` は束縛しない）。`n @ p` は `p` に一致した値全体を `n` に束縛し、`(p)` はパターンをまとめる。`mut n` はパターンの名前を書き換えられる複製として束縛し、`let mut n = n` を一致した先の先頭に置いたのと同じ意味を持つ。網羅性の検査では構造体を唯一のコンストラクタ、配列を長さによるコンストラクタとして扱い、範囲と整数・文字のリテラルはワイルドカードなしに網羅しない。
 
 ## ビットフィールドとパケット
 

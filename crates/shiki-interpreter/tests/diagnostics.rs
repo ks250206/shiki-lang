@@ -292,3 +292,136 @@ fn completed_syntax_diagnostics_suggest_a_fix() {
         assert_eq!(actual, "SHK-M002", "{bad}");
     }
 }
+
+/// ADR 0118: typing and coverage of struct, range, slice and `@` patterns.
+#[test]
+fn extended_patterns_are_typed_and_covered() {
+    let point = "struct P { x: Int, y: Int }\n";
+    for (source, code, fragment) in [
+        (
+            "fn f(xs: Array[Int]) -> Int { match xs { [] => 0, [x] => x } }",
+            "SHK-M001",
+            "non-exhaustive",
+        ),
+        (
+            "fn f(xs: Array[Int]) -> Int { match xs { [_, _, ..] => 2, [] => 0 } }",
+            "SHK-M001",
+            "non-exhaustive",
+        ),
+        (
+            "fn f(xs: Array[Bool]) -> Int { match xs { [true, ..] => 2, [.., false] => 1, [] => 0 } }",
+            "SHK-M001",
+            "non-exhaustive",
+        ),
+        (
+            "fn f(xs: Array[Int]) -> Int { match xs { [x, ..rest] => x, [_, ..] => 1, _ => 0 } }",
+            "SHK-M002",
+            "unreachable",
+        ),
+        (
+            "fn f(n: Int) -> Int { match n { 1..=9 => 1 } }",
+            "SHK-M001",
+            "non-exhaustive",
+        ),
+        (
+            "fn f(c: Char) -> Int { match c { 'a'..='z' => 1 } }",
+            "SHK-M001",
+            "non-exhaustive",
+        ),
+        (
+            "fn f(n: Int) -> Int { match n { 1..=9 => 1, 1..=9 => 2, _ => 0 } }",
+            "SHK-M002",
+            "unreachable",
+        ),
+        (
+            "fn f(n: Int) -> Int { match n { 9..=1 => 1, _ => 0 } }",
+            "SHK-T001",
+            "matches no value",
+        ),
+        (
+            "fn f(n: Int) -> Int { match n { 1..<1 => 1, _ => 0 } }",
+            "SHK-T001",
+            "matches no value",
+        ),
+        (
+            "fn f(n: Int) -> Int { match n { 1..='c' => 1, _ => 0 } }",
+            "SHK-T001",
+            "expected Int",
+        ),
+        (
+            "fn f(s: String) -> Int { match s { [] => 1, _ => 0 } }",
+            "SHK-T001",
+            "slice pattern",
+        ),
+        (
+            "fn f(xs: Array[Int]) -> Int { match xs { [x, x] => x, _ => 0 } }",
+            "SHK-N002",
+            "duplicate",
+        ),
+        (
+            "fn f(o: Option[Int]) -> Int { match o { x @ Some(x) => 1, _ => 0 } }",
+            "SHK-N002",
+            "duplicate",
+        ),
+        (
+            "fn f(xs: Array[Int]) -> Int { let [a, b] = xs\n a + b }",
+            "SHK-M001",
+            "let-else",
+        ),
+        (
+            "fn f(o: Option[Int]) -> Int { match o { Some(x) => { x += 1\n x }, None => 0 } }",
+            "SHK-T004",
+            "immutable",
+        ),
+    ] {
+        let source = format!("{source}\nfn main() {{}}");
+        let (actual, message) = message(&source);
+        assert_eq!(actual, code, "{source}: {message}");
+        assert!(message.contains(fragment), "{source}: {message}");
+    }
+    for (source, code, fragment) in [
+        (
+            "fn f(p: P) -> Int { match p { P { x } => x } }",
+            "SHK-T002",
+            "field 'y'",
+        ),
+        (
+            "fn f(p: P) -> Int { match p { P { x, x: _, .. } => x } }",
+            "SHK-N002",
+            "twice",
+        ),
+        (
+            "fn f(p: P) -> Int { match p { P { x: 0, .. } => 1, P { y: 0, .. } => 2 } }",
+            "SHK-M001",
+            "non-exhaustive",
+        ),
+        (
+            "fn f(p: P) -> Int { let P { x, .. } = p else { return 0 }\n x }",
+            "SHK-M002",
+            "always matches",
+        ),
+        (
+            "enum E { A }\nfn f(e: E) -> Int { match e { E { .. } => 1 } }",
+            "SHK-T001",
+            "not a struct",
+        ),
+    ] {
+        let source = format!("{point}{source}\nfn main() {{}}");
+        let (actual, message) = message(&source);
+        assert_eq!(actual, code, "{source}: {message}");
+        assert!(message.contains(fragment), "{source}: {message}");
+    }
+    for fine in [
+        "fn f(xs: Array[Int]) -> Int { match xs { [_, _, ..] => 2, [_] => 1, [] => 0 } }",
+        "fn f(xs: Array[Bool]) -> Int { match xs { [true, ..] => 2, [.., false] => 1, [.., true] => 3, [] => 0 } }",
+        "fn f(xs: Array[Int]) -> Int { match xs { [] => 0, [x, ..] => x } }",
+        "struct Q { on: Bool, n: Int }\nfn f(q: Q) -> Int { match q { Q { on: true, .. } => 1, Q { on: false, n } => n } }",
+        "struct Q { on: Bool, n: Int }\nfn f(q: Q) -> Int { let Q { n, .. } = q\n n }",
+    ] {
+        let source = format!("{fine}\nfn main() {{}}");
+        assert!(
+            shiki_interpreter::check(&shiki_syntax::parse(&source).unwrap()).is_ok(),
+            "{fine}"
+        );
+    }
+}

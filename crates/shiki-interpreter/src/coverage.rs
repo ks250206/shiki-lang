@@ -1,68 +1,183 @@
 //! Pattern-matrix usefulness. A row is useful if it matches a value that none
 //! of the previous unguarded rows match. A final wildcard checks exhaustiveness.
 //! An or-pattern in the first column expands into one row per alternative.
+//!
+//! Patterns are first normalized into constructors with their sub-patterns
+//! (ADR 0118): a struct pattern lists every field in declaration order, a
+//! binding and `name @ p` are wildcards around `p`, and a slice pattern is a
+//! constructor of its length. Literals and ranges of Int and Char are opaque
+//! constructors that never form a complete set, so only a wildcard makes
+//! them exhaustive. Slices split their lengths as in Rust: every length
+//! below `L` and one constructor for all lengths from `L` on.
 use crate::types::{Globals, tag};
 use shiki_syntax::*;
 use std::collections::HashSet;
 
-type Cell<'a> = Option<&'a Pattern>;
-type Row<'a> = Vec<Cell<'a>>;
-
-fn cell(p: &Pattern) -> Cell<'_> {
-    (!matches!(p.kind, PatKind::Wild | PatKind::Bind(_))).then_some(p)
+#[derive(Clone, Debug, PartialEq)]
+enum Ctor {
+    /// An enum variant, `Some`/`None`/`Ok`/`Err` or the tuple constructor.
+    Variant(String),
+    /// The only constructor of a struct.
+    Record,
+    Bool(bool),
+    Unit,
+    /// A literal or range of an infinite type, compared by its text.
+    Opaque(String),
+    /// A slice of exactly this length.
+    Slice(usize),
+    /// A slice pattern with a rest: the counts before and after it.
+    SliceRest(usize, usize),
+    /// Every length from this one on (only produced by splitting).
+    SliceFrom(usize),
 }
 
-fn same(a: &Pattern, b: &Pattern) -> bool {
-    match (&a.kind, &b.kind) {
-        (PatKind::Lit(x), PatKind::Lit(y)) => x == y,
-        (PatKind::Variant(x, _), PatKind::Variant(y, _)) => tag(&x.text) == tag(&y.text),
-        _ => false,
+#[derive(Clone, Debug)]
+struct Pat {
+    span: Span,
+    kind: Kind,
+}
+
+#[derive(Clone, Debug)]
+enum Kind {
+    Wild,
+    Ctor(Ctor, Vec<Pat>),
+    Or(Vec<Pat>),
+}
+
+type Row = Vec<Pat>;
+
+fn wild(span: Span) -> Pat {
+    Pat {
+        span,
+        kind: Kind::Wild,
     }
 }
 
-fn fields(p: &Pattern) -> &[Pattern] {
-    if let PatKind::Variant(_, args) = &p.kind {
-        args
-    } else {
-        &[]
-    }
+fn normalize(globals: &Globals, p: &Pattern) -> Pat {
+    let all = |ps: &[Pattern]| ps.iter().map(|q| normalize(globals, q)).collect::<Vec<_>>();
+    let kind = match &p.kind {
+        PatKind::Wild | PatKind::Bind(_) => Kind::Wild,
+        PatKind::At(_, inner) => return normalize(globals, inner),
+        PatKind::Lit(Literal::Bool(b)) => Kind::Ctor(Ctor::Bool(*b), vec![]),
+        PatKind::Lit(Literal::Unit) => Kind::Ctor(Ctor::Unit, vec![]),
+        PatKind::Lit(l) => Kind::Ctor(Ctor::Opaque(format!("{l:?}")), vec![]),
+        PatKind::Range(..) => match p.kind.range() {
+            Some((lo, hi, inclusive)) => {
+                Kind::Ctor(Ctor::Opaque(format!("{lo:?}..{inclusive}{hi:?}")), vec![])
+            }
+            None => Kind::Ctor(Ctor::Opaque(format!("{:?}", p.span)), vec![]),
+        },
+        PatKind::Variant(n, args) => Kind::Ctor(Ctor::Variant(tag(&n.text).into()), all(args)),
+        PatKind::Or(alternatives) => Kind::Or(all(alternatives)),
+        PatKind::Struct(n, fields, _) => {
+            let order = globals
+                .record_order
+                .get(&n.text)
+                .cloned()
+                .unwrap_or_default();
+            let parts = order
+                .iter()
+                .map(|f| {
+                    fields
+                        .iter()
+                        .find(|(name, _)| name.text == *f)
+                        .map_or_else(|| wild(p.span), |(_, q)| normalize(globals, q))
+                })
+                .collect();
+            Kind::Ctor(Ctor::Record, parts)
+        }
+        PatKind::Slice(prefix, rest, suffix) => {
+            let parts = all(prefix).into_iter().chain(all(suffix)).collect();
+            match rest {
+                None => Kind::Ctor(Ctor::Slice(prefix.len()), parts),
+                Some(_) => Kind::Ctor(Ctor::SliceRest(prefix.len(), suffix.len()), parts),
+            }
+        }
+    };
+    Pat { span: p.span, kind }
 }
 
-// Replace a matching head by its payload patterns. A wildcard covers every payload.
-fn specialize<'a>(row: &Row<'a>, head: &Pattern) -> Option<Row<'a>> {
-    let mut result = match row[0] {
-        Some(p) if same(p, head) => fields(p).iter().map(cell).collect(),
-        Some(_) => return None,
-        None => vec![None; fields(head).len()],
+fn is_slice(c: &Ctor) -> bool {
+    matches!(c, Ctor::Slice(_) | Ctor::SliceRest(..) | Ctor::SliceFrom(_))
+}
+
+/// The sub-patterns of `row[0]` when the value has constructor `head` with
+/// `arity` parts, or `None` if `row[0]` cannot match it.
+fn specialize(row: &Row, head: &Ctor, arity: usize) -> Option<Row> {
+    let first = &row[0];
+    let mut result = match &first.kind {
+        Kind::Wild => vec![wild(first.span); arity],
+        Kind::Ctor(c, args) => match (c, head) {
+            (Ctor::SliceRest(a, b), Ctor::Slice(_) | Ctor::SliceFrom(_)) if a + b <= arity => {
+                let mut parts = args[..*a].to_vec();
+                parts.extend(std::iter::repeat_n(wild(first.span), arity - a - b));
+                parts.extend_from_slice(&args[*a..]);
+                parts
+            }
+            _ if c == head => args.clone(),
+            _ => return None,
+        },
+        Kind::Or(_) => unreachable!("expanded or-pattern"),
     };
     result.extend_from_slice(&row[1..]);
     Some(result)
 }
 
-fn complete(globals: &Globals, heads: &[&Pattern]) -> bool {
+/// Whether the constructors present in a column cover every value of
+/// their type (never for slices, which are split separately).
+fn complete(globals: &Globals, heads: &[&Ctor]) -> bool {
     let Some(first) = heads.first() else {
         return false;
     };
-    match &first.kind {
-        PatKind::Lit(Literal::Bool(_)) => heads.len() == 2,
-        PatKind::Lit(Literal::Unit) => true,
-        PatKind::Variant(n, _) => heads.len() == globals.variant_count(tag(&n.text)),
+    match first {
+        Ctor::Bool(_) => heads.len() == 2,
+        Ctor::Unit | Ctor::Record => true,
+        Ctor::Variant(t) => heads.len() == globals.variant_count(t),
+        _ => false,
+    }
+}
+
+/// The split constructors of a column of slice patterns: every length below
+/// `L` and all lengths from `L`, where `L` exceeds every exact length and
+/// covers the elements fixed before and after any rest. With no rest in the
+/// column the lengths above the longest exact one stay uncovered.
+fn split_slices<'a>(heads: impl Iterator<Item = &'a Ctor>) -> (Vec<(Ctor, usize)>, bool) {
+    let (mut exact, mut before, mut after, mut rest) = (0, 0, 0, false);
+    for c in heads {
+        match c {
+            Ctor::Slice(n) => exact = exact.max(n + 1),
+            Ctor::SliceRest(a, b) => {
+                rest = true;
+                before = before.max(*a);
+                after = after.max(*b);
+            }
+            _ => {}
+        }
+    }
+    let from = exact.max(before + after);
+    let mut ctors: Vec<_> = (0..from).map(|n| (Ctor::Slice(n), n)).collect();
+    ctors.push((Ctor::SliceFrom(from), from));
+    (ctors, rest)
+}
+
+/// Whether a pattern constructor matches some value of a split constructor.
+fn covers(pattern: &Ctor, split: &Ctor) -> bool {
+    match (pattern, split) {
+        (Ctor::Slice(n), Ctor::Slice(m)) => n == m,
+        (Ctor::SliceRest(a, b), Ctor::Slice(m) | Ctor::SliceFrom(m)) => a + b <= *m,
         _ => false,
     }
 }
 
 // Rows whose first cell is `p | q` become one row per alternative.
-fn expand<'a>(matrix: &[Row<'a>], budget: &mut usize) -> Option<Vec<Row<'a>>> {
+fn expand(matrix: &[Row], budget: &mut usize) -> Option<Vec<Row>> {
     let mut rows = Vec::with_capacity(matrix.len());
     for row in matrix {
-        match row.first() {
-            Some(Some(Pattern {
-                kind: PatKind::Or(alternatives),
-                ..
-            })) => {
+        match &row[0].kind {
+            Kind::Or(alternatives) => {
                 for alt in alternatives {
                     *budget = budget.checked_sub(1)?;
-                    let mut expanded = vec![cell(alt)];
+                    let mut expanded = vec![alt.clone()];
                     expanded.extend_from_slice(&row[1..]);
                     rows.push(expanded);
                 }
@@ -84,13 +199,9 @@ fn useful(
     if depth > 256 {
         return None;
     }
-    if let Some(Some(Pattern {
-        kind: PatKind::Or(alternatives),
-        ..
-    })) = query.first()
-    {
+    if let Some(Kind::Or(alternatives)) = query.first().map(|p| &p.kind) {
         for alt in alternatives {
-            let mut row = vec![cell(alt)];
+            let mut row = vec![alt.clone()];
             row.extend_from_slice(&query[1..]);
             if useful(globals, matrix, row, budget, depth + 1)? {
                 return Some(true);
@@ -100,7 +211,7 @@ fn useful(
     }
     if matrix
         .iter()
-        .any(|r| matches!(r.first(), Some(Some(p)) if matches!(p.kind, PatKind::Or(_))))
+        .any(|r| matches!(r.first().map(|p| &p.kind), Some(Kind::Or(_))))
     {
         let rows = expand(matrix, budget)?;
         return useful(globals, &rows, query, budget, depth + 1);
@@ -108,39 +219,72 @@ fn useful(
     if matrix.is_empty() {
         return Some(true);
     }
-    if query.is_empty() || matrix.iter().any(|r| r.iter().all(Option::is_none)) {
+    if query.is_empty()
+        || matrix
+            .iter()
+            .any(|r| r.iter().all(|p| matches!(p.kind, Kind::Wild)))
+    {
         return Some(false);
     }
-    let mut heads = vec![];
-    if let Some(p) = query[0] {
-        heads.push(p);
-    } else {
-        // With a missing constructor, only wildcard rows can cover its values.
-        // The same rows also cover their tails for all other constructors.
-        let mut seen = HashSet::new();
-        for p in matrix.iter().filter_map(|r| r[0]) {
-            let key = match &p.kind {
-                PatKind::Variant(n, _) => tag(&n.text),
-                PatKind::Lit(Literal::Bool(true)) => "true",
-                PatKind::Lit(Literal::Bool(false)) => "false",
-                _ => "",
+    let column: Vec<&Ctor> = matrix
+        .iter()
+        .filter_map(|r| match &r[0].kind {
+            Kind::Ctor(c, _) => Some(c),
+            _ => None,
+        })
+        .collect();
+    let mut heads: Vec<(Ctor, usize)> = vec![];
+    match &query[0].kind {
+        Kind::Ctor(c, args) if is_slice(c) => {
+            let (splits, _) = split_slices(column.iter().copied().chain([c]));
+            heads.extend(splits.into_iter().filter(|(s, _)| covers(c, s)));
+        }
+        Kind::Ctor(c, args) => heads.push((c.clone(), args.len())),
+        _ => {
+            // With a missing constructor, only wildcard rows can cover its
+            // values. The same rows also cover their tails for all others.
+            let missing = if column.first().is_some_and(|c| is_slice(c)) {
+                let (splits, rest) = split_slices(column.iter().copied());
+                let all = rest
+                    && splits
+                        .iter()
+                        .all(|(s, _)| column.iter().any(|c| covers(c, s)));
+                heads = splits;
+                !all
+            } else {
+                let mut seen = HashSet::new();
+                for r in matrix {
+                    if let Kind::Ctor(c, args) = &r[0].kind {
+                        let key = format!("{c:?}");
+                        if seen.insert(key) {
+                            heads.push((c.clone(), args.len()));
+                        }
+                    }
+                }
+                !complete(globals, &heads.iter().map(|(c, _)| c).collect::<Vec<_>>())
             };
-            if seen.insert(key) {
-                heads.push(p);
+            if missing {
+                let defaults: Vec<_> = matrix
+                    .iter()
+                    .filter(|r| matches!(r[0].kind, Kind::Wild))
+                    .map(|r| r[1..].to_vec())
+                    .collect();
+                return useful(globals, &defaults, query[1..].to_vec(), budget, depth + 1);
             }
         }
-        if !complete(globals, &heads) {
-            let defaults: Vec<_> = matrix
-                .iter()
-                .filter(|r| r[0].is_none())
-                .map(|r| r[1..].to_vec())
-                .collect();
-            return useful(globals, &defaults, query[1..].to_vec(), budget, depth + 1);
-        }
     }
-    for head in heads {
-        let rows: Vec<_> = matrix.iter().filter_map(|r| specialize(r, head)).collect();
-        if useful(globals, &rows, specialize(&query, head)?, budget, depth + 1)? {
+    for (head, arity) in heads {
+        let rows: Vec<_> = matrix
+            .iter()
+            .filter_map(|r| specialize(r, &head, arity))
+            .collect();
+        if useful(
+            globals,
+            &rows,
+            specialize(&query, &head, arity)?,
+            budget,
+            depth + 1,
+        )? {
             return Some(true);
         }
     }
@@ -153,7 +297,8 @@ pub fn irrefutable(globals: &Globals, pattern: &Pattern, message: &str) -> Falli
         return Ok(());
     }
     let mut budget = 100_000;
-    match useful(globals, &[vec![cell(pattern)]], vec![None], &mut budget, 0) {
+    let row = vec![normalize(globals, pattern)];
+    match useful(globals, &[row], vec![wild(pattern.span)], &mut budget, 0) {
         Some(false) => Ok(()),
         Some(true) => Err(Diagnostic::new("SHK-M001", pattern.span, message)),
         None => Err(Diagnostic::new(
@@ -178,7 +323,7 @@ fn is_flat_pattern(p: &Pattern) -> bool {
         PatKind::Variant(_, args) => args
             .iter()
             .all(|a| matches!(a.kind, PatKind::Wild | PatKind::Bind(_))),
-        PatKind::Or(_) => false,
+        _ => false,
     }
 }
 
@@ -188,18 +333,18 @@ fn is_flat_pattern(p: &Pattern) -> bool {
 fn dead_alternatives(
     globals: &Globals,
     rows: &[Row],
-    pattern: &Pattern,
-    plug: &dyn Fn(Pattern) -> Pattern,
+    pattern: &Pat,
+    plug: &dyn Fn(Pat) -> Pat,
     budget: &mut usize,
 ) -> Option<Fallible<()>> {
     match &pattern.kind {
-        PatKind::Or(alternatives) => {
-            let mut earlier: Vec<Pattern> = vec![];
+        Kind::Or(alternatives) => {
+            let mut earlier: Vec<Pat> = vec![];
             for alt in alternatives {
                 let whole = plug(alt.clone());
                 let mut matrix = rows.to_vec();
-                matrix.extend(earlier.iter().map(|p| vec![cell(p)]));
-                if !useful(globals, &matrix, vec![cell(&whole)], budget, 0)? {
+                matrix.extend(earlier.iter().map(|p| vec![p.clone()]));
+                if !useful(globals, &matrix, vec![whole.clone()], budget, 0)? {
                     return Some(Err(Diagnostic::new(
                         "SHK-M002",
                         alt.span,
@@ -213,14 +358,14 @@ fn dead_alternatives(
             }
             Some(Ok(()))
         }
-        PatKind::Variant(n, args) => {
+        Kind::Ctor(c, args) => {
             for (i, arg) in args.iter().enumerate() {
-                let child_plug = |replacement: Pattern| {
+                let child_plug = |replacement: Pat| {
                     let mut next = args.clone();
                     next[i] = replacement;
-                    plug(Pattern {
+                    plug(Pat {
                         span: pattern.span,
-                        kind: PatKind::Variant(n.clone(), next),
+                        kind: Kind::Ctor(c.clone(), next),
                     })
                 };
                 if let Err(d) = dead_alternatives(globals, rows, arg, &child_plug, budget)? {
@@ -229,7 +374,7 @@ fn dead_alternatives(
             }
             Some(Ok(()))
         }
-        _ => Some(Ok(())),
+        Kind::Wild => Some(Ok(())),
     }
 }
 
@@ -263,8 +408,8 @@ fn check_flat(globals: &Globals, arms: &[Arm], span: Span) -> Fallible<()> {
                 PatKind::Lit(Literal::Int(n)) => seen_ints.contains(n),
                 PatKind::Lit(Literal::Char(c)) => seen_chars.contains(c),
                 PatKind::Lit(Literal::String(s)) => seen_strs.contains(s.as_str()),
-                PatKind::Lit(_) | PatKind::Or(_) => unreachable!("flat pattern"),
                 PatKind::Variant(n, _) => seen_variants.contains(tag(&n.text)),
+                _ => unreachable!("flat pattern"),
             }
         };
         if !arm.implicit && redundant {
@@ -290,7 +435,6 @@ fn check_flat(globals: &Globals, arms: &[Arm], span: Span) -> Fallible<()> {
                 PatKind::Lit(Literal::String(s)) => {
                     seen_strs.insert(s.as_str());
                 }
-                PatKind::Lit(_) | PatKind::Or(_) => unreachable!("flat pattern"),
                 PatKind::Variant(n, _) => {
                     let t = tag(&n.text);
                     seen_variants.insert(t);
@@ -298,6 +442,7 @@ fn check_flat(globals: &Globals, arms: &[Arm], span: Span) -> Fallible<()> {
                         covered_all = true;
                     }
                 }
+                _ => unreachable!("flat pattern"),
             }
         }
     }
@@ -319,19 +464,20 @@ pub fn check(globals: &Globals, arms: &[Arm], span: Span) -> Fallible<()> {
     let mut budget = 100_000;
     let limit = || Diagnostic::new("SHK-M003", span, "pattern coverage analysis limit exceeded");
     for arm in arms {
-        let row = vec![cell(&arm.pattern)];
+        let pattern = normalize(globals, &arm.pattern);
+        let row = vec![pattern.clone()];
         if !arm.implicit {
             if !useful(globals, &rows, row.clone(), &mut budget, 0).ok_or_else(limit)? {
                 return Err(unreachable_arm(arm));
             }
-            dead_alternatives(globals, &rows, &arm.pattern, &|p| p, &mut budget)
+            dead_alternatives(globals, &rows, &pattern, &|p| p, &mut budget)
                 .ok_or_else(limit)??;
         }
         if arm.guard.is_none() {
             rows.push(row);
         }
     }
-    if useful(globals, &rows, vec![None], &mut budget, 0).ok_or_else(limit)? {
+    if useful(globals, &rows, vec![wild(span)], &mut budget, 0).ok_or_else(limit)? {
         return Err(Diagnostic::new(
             "SHK-M001",
             span,
