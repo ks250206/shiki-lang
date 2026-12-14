@@ -225,7 +225,7 @@ Ok(1.25)
 
 `Channel.send`・`Channel.recv`・`Channel.select`・`Mutex`・`Semaphore` の待ちと `Task.sleep` には上限があります。既定は 10 秒で、ポリシーの `timeout_ms`（[実行時間と受信量を調整する](../async/#実行時間と受信量を調整する)）を 10000 より大きくすると、その値（最大 600000 ミリ秒）まで延びます。10000 より小さい `timeout_ms` は通信や子プロセスの待ちを短くしますが、この上限は 10 秒のままです。上限を超えた待ちは `Err("timeout or cancellation")`、上限より長い `Task.sleep` はすぐに `Err("duration exceeds 10 seconds; raise timeout_ms in the policy")` を返します。
 
-どのタスクも進めない状態、つまりすべてのタスクがチャネルかロックか子タスクを待っていて、どの送受信も成功しないまま約 0.2 秒経つと、待っているすべての操作が `Err("deadlock: every task is waiting on a channel or lock")` を返します。上限まで待たずに原因がわかります。`Task.sleep` や通信を待っているタスク、計算中のタスクがあるあいだはデッドロックとみなしません。
+どのタスクも進めない状態、つまりすべてのタスクがチャネルかロックか子タスクを待っていて、どの送受信も成功しないまま約 0.2 秒経つと、待っているすべての操作が `Err("deadlock: every task is waiting on a channel or lock")` を返します。上限まで待たずに原因がわかります。`Task.sleep` や通信を待っているタスク、計算中のタスク、`Task.timeout` の中で待っているタスクがあるあいだはデッドロックとみなしません。時間切れで先に進めるからです。送受信やロックの解放で起こされたタスクも、実際に動いて再び待つまでは進めるタスクに数えるので、起こされたばかりのタスクを待っている他のタスクが誤ってデッドロックを報告することはありません。デッドロックでは待っているすべての操作がこのエラーを返すことがあり、どれが先に返すかは決まっていません。
 
 ```shiki
 async fn main() -> Result[Unit, String] effects { Async, Console } {

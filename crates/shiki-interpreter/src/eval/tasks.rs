@@ -431,20 +431,22 @@ impl Vm<'_> {
             }
             (res, out)
         };
+        let running = &AtomicUsize::new(0);
         let jobs = std::thread::scope(|s| -> Fallible<_> {
             let last = tasks.pop().expect("checked join arity");
             let mut children = Vec::with_capacity(width - 1);
             let waits = &control.waits;
             for (i, task) in tasks.into_iter().enumerate() {
                 waits.spawned();
+                running.fetch_add(1, Ordering::SeqCst);
                 let worker = std::thread::Builder::new()
                     .spawn_scoped(s, move || {
-                        let result = run(i, task);
-                        waits.finished();
-                        result
+                        // Also on a panic, so the parent's wait ends.
+                        let _done = Finished(waits, running);
+                        run(i, task)
                     })
                     .map_err(|_| {
-                        waits.finished();
+                        drop(Finished(waits, running));
                         // The scope will still wait for already-started children.
                         stop.get_or_init(Instant::now);
                         error()
@@ -454,9 +456,8 @@ impl Vm<'_> {
             let current = run(width - 1, last);
             let mut results = Vec::with_capacity(width);
             // Waiting for children is not progress (ADR 0136).
-            waits.block();
+            waits.wait_until(|| running.load(Ordering::SeqCst) == 0);
             let joined: Vec<_> = children.into_iter().map(|child| child.join()).collect();
-            waits.unblock();
             for child in joined {
                 results.push(child.map_err(|_| error())?);
             }
@@ -499,5 +500,16 @@ impl Vm<'_> {
             }
             None => Value::array(values, span),
         }
+    }
+}
+
+/// Marks a task-group worker as finished when dropped: first the group's
+/// running count, then the change that wakes its parent (ADR 0136).
+struct Finished<'a>(&'a crate::host::Waits, &'a AtomicUsize);
+
+impl Drop for Finished<'_> {
+    fn drop(&mut self) {
+        self.1.fetch_sub(1, Ordering::SeqCst);
+        self.0.finished();
     }
 }

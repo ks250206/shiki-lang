@@ -150,16 +150,27 @@ pub(super) struct Control {
     pub waits: Arc<Waits>,
 }
 
-/// Tasks that can still make progress. Every worker thread of a task group
-/// counts as runnable until it finishes; a thread waiting for a channel, a
-/// lock or its children counts as blocked. When no thread is runnable and no
-/// channel or lock operation succeeds for a short window, every waiter
-/// reports a deadlock instead of waiting for the policy timeout.
+/// Tasks that can still make progress (ADR 0136). Every worker thread of a
+/// task group counts as runnable until it finishes. A thread counts as
+/// blocked only while it waits for a channel, a lock or its children and has
+/// seen every change since it last checked: any completed channel or lock
+/// operation and any finished worker uncounts all waiters until they check
+/// again, so a woken waiter that has not run yet is never taken for a stuck
+/// one. When every thread is blocked, waiters report a deadlock instead of
+/// waiting for the policy timeout. Waits bounded by Task.timeout, Task.sleep
+/// and host I/O never count as blocked.
 pub(super) struct Waits {
     pub limit: Duration,
-    workers: std::sync::atomic::AtomicUsize,
-    blocked: std::sync::atomic::AtomicUsize,
-    epoch: std::sync::atomic::AtomicU64,
+    state: std::sync::Mutex<WaitState>,
+    finished: std::sync::Condvar,
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct WaitState {
+    workers: usize,
+    blocked: usize,
+    generation: u64,
 }
 
 impl Default for Waits {
@@ -168,11 +179,21 @@ impl Default for Waits {
     }
 }
 
-pub(super) struct Blocked<'a>(&'a Waits);
+/// A waiter counted as blocked at one generation; dropping it uncounts the
+/// waiter unless a later change already did.
+pub(super) struct Blocked<'a> {
+    waits: &'a Waits,
+    generation: Option<u64>,
+}
 
 impl Drop for Blocked<'_> {
     fn drop(&mut self) {
-        self.0.unblock();
+        if let Some(generation) = self.generation {
+            let mut state = self.waits.state();
+            if state.generation == generation {
+                state.blocked -= 1;
+            }
+        }
     }
 }
 
@@ -182,59 +203,91 @@ impl Waits {
     pub fn new(limit: Duration) -> Self {
         Self {
             limit,
-            workers: Default::default(),
-            blocked: Default::default(),
-            epoch: Default::default(),
+            state: Default::default(),
+            finished: Default::default(),
+            changed: Default::default(),
         }
     }
+    fn state(&self) -> std::sync::MutexGuard<'_, WaitState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
     pub fn spawned(&self) {
-        self.workers
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.state().workers += 1;
     }
     pub fn finished(&self) {
-        self.workers
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.state().workers -= 1;
         self.progress();
     }
-    /// Count this thread as blocked until the guard drops.
-    pub fn blocked(&self) -> Blocked<'_> {
-        self.block();
-        Blocked(self)
+    /// The current generation; read it before checking whether to wait.
+    pub fn generation(&self) -> u64 {
+        self.state().generation
     }
-    pub fn block(&self) {
-        self.blocked
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    /// Resolve on the next change. Create it before reading the generation.
+    pub fn changed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
     }
-    pub fn unblock(&self) {
-        self.blocked
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        self.progress();
+    /// Count the caller as blocked unless something changed since `seen`.
+    pub fn blocked(&self, seen: u64) -> Blocked<'_> {
+        let mut state = self.state();
+        let generation = (state.generation == seen).then(|| {
+            state.blocked += 1;
+            seen
+        });
+        Blocked {
+            waits: self,
+            generation,
+        }
     }
-    /// A channel or lock operation completed.
+    /// A channel or lock operation completed or a worker finished: every
+    /// waiter must check again before it counts as blocked.
     pub fn progress(&self) {
-        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut state = self.state();
+            state.generation += 1;
+            state.blocked = 0;
+        }
+        self.finished.notify_all();
+        self.changed.notify_waiters();
+    }
+    /// Block the calling thread, counted as blocked, until `done` holds.
+    /// `done` must become true before the change that announces it.
+    pub fn wait_until(&self, done: impl Fn() -> bool) {
+        let mut state = self.state();
+        let mut counted = None;
+        while !done() {
+            if counted != Some(state.generation) {
+                state.blocked += 1;
+                counted = Some(state.generation);
+            }
+            state = self
+                .finished
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if counted == Some(state.generation) {
+            state.blocked -= 1;
+        }
     }
     fn stalled(&self) -> Option<u64> {
-        use std::sync::atomic::Ordering::SeqCst;
-        let epoch = self.epoch.load(SeqCst);
-        let runnable = 1 + self.workers.load(SeqCst);
-        (self.blocked.load(SeqCst) >= runnable).then_some(epoch)
+        let state = self.state();
+        (state.blocked > state.workers).then_some(state.generation)
     }
-    /// Resolve once every task has been blocked, with no completed channel
-    /// or lock operation, for 200 ms. The window absorbs a woken waiter that
-    /// has not yet been scheduled.
+    /// Resolve once every thread has been blocked, with no change, for
+    /// 200 ms. The accounting is exact; the window only debounces it.
     pub async fn deadlock(&self) {
         let mut since: Option<(u64, tokio::time::Instant)> = None;
         loop {
             tokio::time::sleep(Duration::from_millis(10)).await;
             since = match (self.stalled(), since) {
-                (Some(epoch), Some((seen, at))) if epoch == seen => {
+                (Some(generation), Some((seen, at))) if generation == seen => {
                     if at.elapsed() >= Duration::from_millis(200) {
                         return;
                     }
                     Some((seen, at))
                 }
-                (Some(epoch), _) => Some((epoch, tokio::time::Instant::now())),
+                (Some(generation), _) => Some((generation, tokio::time::Instant::now())),
                 (None, _) => None,
             };
         }

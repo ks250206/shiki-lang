@@ -602,6 +602,67 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
 }
 
 #[test]
+fn sleeping_and_timed_waits_are_not_deadlocks() {
+    // ADR 0136: a task in Task.sleep, or a wait under Task.timeout, will
+    // continue on its own, so the tasks waiting for it are not deadlocked.
+    // A lock held across a receive that nobody can satisfy still is.
+    let source = r#"
+async fn take(c: Channel[Int]) -> Result[Option[Int], String] effects { Async } {
+  await Channel.recv(c)
+}
+
+async fn late(c: Channel[Int]) -> Result[Option[Int], String] effects { Async, Clock } {
+  (await Task.sleep(400))?
+  (await Channel.send(c, 1))?
+  Ok(None)
+}
+
+async fn relay(a: Channel[Int], b: Channel[Int]) -> Result[Option[Int], String] effects { Async } {
+  let waited = await Task.timeout(400, Channel.recv(a))
+  (await Channel.send(b, 7))?
+  Ok(Some(match waited { Ok(_) => 0, Err(_) => -1 }))
+}
+
+async fn done() -> Result[Option[Int], String] effects { Async } {
+  Ok(Some(0))
+}
+
+async fn hold(m: Mutex, c: Channel[Int]) -> Result[Result[Option[Int], String], String] effects { Async } {
+  await Mutex.with(m, take(c))
+}
+
+async fn lock(m: Mutex) -> Result[Result[Option[Int], String], String] effects { Async, Clock } {
+  let _ = await Task.sleep(50)
+  await Mutex.with(m, done())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let a = (await Channel.new[Int](1))?
+  let b = (await Channel.new[Int](1))?
+  println(await Task.join(late(a), take(a)))
+  println(await Task.join(relay(a, b), take(b)))
+  let m = (await Mutex.new())?
+  println(await Task.join(hold(m, a), lock(m)))
+  Ok(())
+}
+"#;
+    let start = Instant::now();
+    let output = run(source, json!({}));
+    let (waits, locked) = output.split_at(output.find("\n[Ok(Err").unwrap() + 1);
+    assert_eq!(
+        waits,
+        "[Ok(None), Ok(Some(1))]\n[Ok(Some(-1)), Ok(Some(7))]\n"
+    );
+    // Every waiter of a deadlock may report it, so the lock waiter either
+    // reports too or takes the lock after the receiver gives up.
+    assert!(
+        locked.starts_with("[Ok(Err(\"deadlock: every task is waiting on a channel or lock\")), "),
+        "{output}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
 fn the_policy_timeout_raises_the_sleep_limit() {
     let source = r#"
 async fn main() effects { Async, Clock, Console } {
