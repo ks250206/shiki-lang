@@ -47,7 +47,7 @@ fn main() effects { Console } {
 - `plot.line` は入力順に点を結び、`plot.scatter` は点だけを描きます。`plot.bar` の縦軸には 0 を含めます。
 - `plot.histogram("標本", values.coordinates(), 4)` は最小値から最大値までを 4 等分します。各区間は左端を含み、最後の区間だけ右端も含みます。区間数は 1〜32 で、すべて同じ値のときは `Err` です。横軸に区間の両端を含めます。複数のヒストグラムを並べるときは、区間の境界をそろえると棒が区間内で等幅に並びます。
 - `Axis` の `low` が左端（縦軸では下端）、`high` が右端（上端）です。`low` を `high` より大きくすると軸が反転します。XPS の結合エネルギーのように右へ行くほど値が小さい軸は `plot.Axis { label: "Binding energy", low: 805.0, high: 775.0, intervals: 6 }` と書きます。`plot.svg`、`plot.show` の対話表示、`plot.publication` による論文用の出力のいずれでも同じ向きになります。対数軸も反転できます。`low` と `high` が等しい軸は `Err` です。
-- 1 枚の図に最大 12 段、各段に最大 12 系列、各系列に最大 1,024 点を指定できます。座標数の不一致、範囲外、非有限値、同じ軸に異なる単位の系列を置く場合は `Err` です。
+- 1 枚の図に最大 12 段、各段に最大 12 系列、各系列に最大 65,536 点を指定できます（`plot.publication` も同じ）。座標数の不一致、範囲外、非有限値、同じ軸に異なる単位の系列を置く場合は `Err` です。エラー文は系列名と原因を示します（例：`series 'signal' has 70000 points; a series holds 1 to 65536 points`、`series 'L': unknown line style 'dashed'; use solid, dash, dot or dash-dot`、`series 'L': point 6 (6, 0.06) lies outside the axis limits: ...`）。点数の多い時系列は、上限に収まるよう間引いてから渡してください。
 
 ## 操作と保存
 
@@ -134,4 +134,4 @@ pdffonts figure.pdf
 
 SVG は外部ツール不要です。PDF、EPS、PNG、TIFF は Inkscape 1.x、TIFF は加えて ImageMagick の `convert` を PATH に置きます。解像度は既定 600 dpi、指定範囲 72〜2400 dpi で、ラスター化は 6,400 万画素までです。PDF ではフォントを埋め込み、EPS では文字をアウトライン化します。指定書体が無いと代替されるため、投稿前に `pdffonts` の書体と `emb` 列を確認します。89 × 65 mm なら `pdfinfo` のページサイズは約 252.28 × 184.25 pt です。
 
-`plot.publication` の JSON は最大 2 MiB です。物理寸法を保持するためブラウザでは静止画として表示します。Playground は Wasm で動作します。JavaScript トランスパイラは図の JSON エンコードに未対応です。単体のネイティブ・Wasm プログラムを生成する場合、論文用の関数は `shiki runtime fetch` で事前に依存を用意します。
+`plot.publication` の JSON は最大 32 MiB です（`shiki plot` の入力も同じ）。物理寸法を保持するためブラウザでは静止画として表示します。Playground は Wasm で動作します。JavaScript トランスパイラは図の JSON エンコードに未対応です。単体のネイティブ・Wasm プログラムを生成する場合、論文用の関数は `shiki runtime fetch` で事前に依存を用意します。

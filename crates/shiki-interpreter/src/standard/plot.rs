@@ -9,7 +9,12 @@ use std::fmt::Write;
 
 const PT: f64 = 72.0 / 25.4;
 const INK: &str = "#202020";
-const LIMIT: usize = 2 * 1024 * 1024;
+/// Figure JSON and plot input size in bytes (32 MiB; SVG output may be 4x).
+const LIMIT: usize = 32 * 1024 * 1024;
+/// Points in one series (ADR 0134).
+pub(crate) const POINTS: usize = 65_536;
+/// Series in one panel.
+const SERIES: usize = 12;
 
 #[derive(Deserialize)]
 struct Article {
@@ -170,7 +175,7 @@ fn escape(s: &str) -> std::borrow::Cow<'_, str> {
 /// physical dimensions in millimetres, including the full page margins.
 pub fn render_plot_json(input: &str) -> Data<(String, f64, f64)> {
     if input.len() > LIMIT {
-        return Err("figure exceeds 2 MiB".into());
+        return Err("figure exceeds 32 MiB".into());
     }
     let fig: Scene =
         serde_json::from_str(input).map_err(|_| "expected a plot.publication figure")?;
@@ -178,7 +183,7 @@ pub fn render_plot_json(input: &str) -> Data<(String, f64, f64)> {
     if fig.shiki_plot != 2
         || !page(w, h, &fig.font)
         || !label(&fig.title)
-        || !(1..=16384).contains(&fig.shapes.len())
+        || !(1..=65536).contains(&fig.shapes.len())
     {
         return Err("invalid plot page".into());
     }
@@ -338,18 +343,40 @@ impl Scene {
 }
 
 impl Axis {
-    fn valid(&self, log: bool) -> bool {
-        label(&self.label)
-            && self.label.chars().count() <= 80
-            && self.low != self.high
-            && (self.high - self.low).is_finite()
-            && (1..=12).contains(&self.intervals)
-            && (!log || self.low > 0.0 && self.high > 0.0 && self.low.ln() != self.high.ln())
+    /// Why the axis is invalid, if it is (`which` names it in the message).
+    fn check(&self, which: &str, log: bool) -> Data<()> {
+        if !label(&self.label) || self.label.chars().count() > 80 {
+            return Err(format!(
+                "{which} axis label must be at most 80 characters without control characters"
+            ));
+        }
+        if self.low == self.high || !(self.high - self.low).is_finite() {
+            return Err(format!(
+                "{which} axis limits must be finite and distinct (low {}, high {})",
+                self.low, self.high
+            ));
+        }
+        if !(1..=12).contains(&self.intervals) {
+            return Err(format!(
+                "{which} axis must have 1 to 12 tick intervals (found {})",
+                self.intervals
+            ));
+        }
+        if log && !(self.low > 0.0 && self.high > 0.0 && self.low.ln() != self.high.ln()) {
+            return Err(format!(
+                "{which} axis is logarithmic, so its limits must be positive (low {}, high {})",
+                self.low, self.high
+            ));
+        }
+        Ok(())
     }
     // `low` maps to 0 and `high` to 1, so `low > high` reverses the axis.
     fn pos(&self, value: f64, log: bool) -> Data<f64> {
         if !(self.low.min(self.high)..=self.low.max(self.high)).contains(&value) {
-            return Err("coordinate outside axis limits".into());
+            return Err(format!(
+                "{value} is outside the axis range {}..{}",
+                self.low, self.high
+            ));
         }
         Ok(if log {
             (value.ln() - self.low.ln()) / (self.high.ln() - self.low.ln())
@@ -443,13 +470,19 @@ impl Chart<'_> {
         if w < 4. * pt || h < 4. * pt {
             return Err("plot area too small for layout".into());
         }
-        if !a.x.valid(a.log_x)
-            || !a.y.valid(a.log_y)
-            || a.right.as_ref().is_some_and(|r| !r.valid(false))
-            || a.traces.len() > 12
-            || a.traces.is_empty() && a.field.is_none()
-        {
-            return Err("expected valid axes and up to twelve series".into());
+        a.x.check("x", a.log_x)?;
+        a.y.check("y", a.log_y)?;
+        if let Some(r) = &a.right {
+            r.check("right", false)?;
+        }
+        if a.traces.len() > SERIES {
+            return Err(format!(
+                "a panel holds at most {SERIES} series (found {})",
+                a.traces.len()
+            ));
+        }
+        if a.traces.is_empty() && a.field.is_none() {
+            return Err("a panel needs at least one series or a field".into());
         }
         if let Some(field) = &a.field {
             field.draw(fig, self.area, pt, a.right.is_some())?;
@@ -464,8 +497,19 @@ impl Chart<'_> {
         let mut bins: Option<&[f64]> = None;
         for (i, t) in a.traces.iter().enumerate() {
             let s = &t.data;
-            if s.x_unit != x_unit || s.y_unit != unit(t.right) {
-                return Err("incompatible axis units".into());
+            if s.x_unit != x_unit {
+                return Err(format!(
+                    "series '{}': x unit '{}' differs from '{x_unit}' of the first series",
+                    s.name, s.x_unit
+                ));
+            }
+            if s.y_unit != unit(t.right) {
+                return Err(format!(
+                    "series '{}': y unit '{}' differs from '{}' on the same axis",
+                    s.name,
+                    s.y_unit,
+                    unit(t.right)
+                ));
             }
             if s.kind == "histogram" {
                 if bins.is_some_and(|e| e != s.edges) {
@@ -535,35 +579,97 @@ impl Chart<'_> {
         let bars = hist || s.kind == "bar";
         let bounded = t.bounds != "none";
         let band = t.bounds == "band";
-        if !label(&s.name)
-            || s.name.chars().count() > 64
-            || [&s.x_unit, &s.y_unit]
-                .iter()
-                .any(|u| !label(u) || u.chars().count() > 80)
-            || !(1..=1024).contains(&n)
-            || s.y.len() != n
-            || !matches!(s.kind.as_str(), "line" | "scatter" | "bar" | "histogram")
-            || !(0.1..=8.).contains(&t.width)
-            || !valid_dash(&t.dash)
-            || !matches!(
-                t.marker.as_str(),
-                "none" | "circle" | "triangle" | "square" | "diamond" | "plus"
-            )
-            || s.kind == "scatter" && t.marker == "none"
-            || !matches!(t.bounds.as_str(), "none" | "error" | "band")
-        {
-            return Err("invalid plot series or line style".into());
+        let name = &s.name;
+        if !label(name) || name.chars().count() > 64 {
+            return Err(format!(
+                "series name '{name}' must be at most 64 characters without control characters"
+            ));
         }
-        if bounded && (t.lower.len() != n || t.upper.len() != n)
-            || band && (bars || n < 2 || s.x.windows(2).any(|x| x[0] >= x[1]))
+        if [&s.x_unit, &s.y_unit]
+            .iter()
+            .any(|u| !label(u) || u.chars().count() > 80)
         {
-            return Err("expected paired limits and increasing band coordinates".into());
+            return Err(format!(
+                "series '{name}': units must be at most 80 characters without control characters"
+            ));
+        }
+        if !(1..=POINTS).contains(&n) {
+            return Err(format!(
+                "series '{name}' has {n} points; a series holds 1 to {POINTS} points"
+            ));
+        }
+        if s.y.len() != n {
+            return Err(format!(
+                "series '{name}' has {n} x values but {} y values",
+                s.y.len()
+            ));
+        }
+        if let Some(i) = (0..n).find(|&i| !s.x[i].is_finite() || !s.y[i].is_finite()) {
+            return Err(format!(
+                "series '{name}': point {i} ({}, {}) is not finite",
+                s.x[i], s.y[i]
+            ));
+        }
+        if !matches!(s.kind.as_str(), "line" | "scatter" | "bar" | "histogram") {
+            return Err(format!(
+                "series '{name}': unknown kind '{}'; use line, scatter, bar or histogram",
+                s.kind
+            ));
+        }
+        if !(0.1..=8.).contains(&t.width) {
+            return Err(format!(
+                "series '{name}': line width {} pt is outside 0.1..8",
+                t.width
+            ));
+        }
+        if !valid_dash(&t.dash) {
+            return Err(format!(
+                "series '{name}': unknown line style '{}'; use solid, dash, dot or dash-dot",
+                t.dash
+            ));
+        }
+        if !matches!(
+            t.marker.as_str(),
+            "none" | "circle" | "triangle" | "square" | "diamond" | "plus"
+        ) {
+            return Err(format!(
+                "series '{name}': unknown marker '{}'; use none, circle, triangle, square, diamond or plus",
+                t.marker
+            ));
+        }
+        if s.kind == "scatter" && t.marker == "none" {
+            return Err(format!(
+                "series '{name}': a scatter series needs a marker other than none"
+            ));
+        }
+        if !matches!(t.bounds.as_str(), "none" | "error" | "band") {
+            return Err(format!(
+                "series '{name}': unknown bounds '{}'; use none, error or band",
+                t.bounds
+            ));
+        }
+        if bounded && (t.lower.len() != n || t.upper.len() != n) {
+            return Err(format!(
+                "series '{name}' has {n} points but {} lower and {} upper limits",
+                t.lower.len(),
+                t.upper.len()
+            ));
+        }
+        if band && (bars || n < 2 || s.x.windows(2).any(|x| x[0] >= x[1])) {
+            return Err(format!(
+                "series '{name}': a band needs a line or scatter series of at least 2 points with increasing x"
+            ));
         }
         if hist && (s.edges.len() != n + 1 || s.edges.windows(2).any(|pair| pair[0] >= pair[1])) {
-            return Err("invalid histogram bins".into());
+            return Err(format!(
+                "series '{name}': a histogram needs {} increasing bin edges",
+                n + 1
+            ));
         }
         let axis = if t.right {
-            a.right.as_ref().ok_or("missing secondary axis")?
+            a.right
+                .as_ref()
+                .ok_or_else(|| format!("series '{name}' uses the right axis, but the panel has none"))?
         } else {
             &a.y
         };
@@ -576,9 +682,15 @@ impl Chart<'_> {
         let mut marks = String::new();
         let mut limits = String::new();
         let radius = self.size * 0.24;
+        let outside = |i: usize, e: String| {
+            format!(
+                "series '{name}': point {i} ({}, {}) lies outside the axis limits: {e}",
+                s.x[i], s.y[i]
+            )
+        };
         for i in 0..n {
-            let mut xi = px(s.x[i])?;
-            let yi = py(s.y[i])?;
+            let mut xi = px(s.x[i]).map_err(|e| outside(i, e))?;
+            let yi = py(s.y[i]).map_err(|e| outside(i, e))?;
             if bars {
                 let (left, step) = if hist {
                     let lo = px(s.edges[i])?;
@@ -595,7 +707,10 @@ impl Chart<'_> {
             }
             if bounded {
                 if t.lower[i] > s.y[i] || t.upper[i] < s.y[i] {
-                    return Err("limits must enclose the observation".into());
+                    return Err(format!(
+                        "series '{name}': limits [{}, {}] of point {i} do not enclose y = {}",
+                        t.lower[i], t.upper[i], s.y[i]
+                    ));
                 }
                 let lo = py(t.lower[i])?;
                 let hi = py(t.upper[i])?;
@@ -775,26 +890,51 @@ impl Field {
 
 fn paper(input: &str) -> Data<String> {
     if input.len() > LIMIT {
-        return Err("plot input exceeds 2 MiB".into());
+        return Err("plot input exceeds 32 MiB".into());
     }
     let Article {
         title,
         style: s,
         panels,
     } = serde_json::from_str(input).map_err(|_| "invalid plot data")?;
-    if !page(s.width_mm, s.height_mm, &s.font)
-        || !label(&title)
-        || !(1..=12).contains(&panels.len())
-        || !(1..=12).contains(&s.columns)
-        || !(4.0..=24.0).contains(&s.pt)
-        || s.minor > 9
-        || !palette(&s.palette)
-        || !matches!(
-            s.legend.as_str(),
-            "none" | "top-left" | "top-right" | "bottom-left" | "bottom-right"
-        )
-    {
-        return Err("invalid plot style or panel count".into());
+    if !page(s.width_mm, s.height_mm, &s.font) {
+        return Err(format!(
+            "page must be 25..500 mm on each side with a font name of letters, digits, '-' and spaces (got {} x {} mm, font '{}')",
+            s.width_mm, s.height_mm, s.font
+        ));
+    }
+    if !label(&title) {
+        return Err("title must be at most 256 characters without control characters".into());
+    }
+    if !(1..=12).contains(&panels.len()) {
+        return Err(format!(
+            "a figure holds 1 to 12 panels (found {})",
+            panels.len()
+        ));
+    }
+    if !(1..=12).contains(&s.columns) {
+        return Err(format!("columns must be 1 to 12 (found {})", s.columns));
+    }
+    if !(4.0..=24.0).contains(&s.pt) {
+        return Err(format!("font size must be 4 to 24 pt (found {})", s.pt));
+    }
+    if s.minor > 9 {
+        return Err(format!(
+            "minor ticks must be 0 to 9 per interval (found {})",
+            s.minor
+        ));
+    }
+    if !palette(&s.palette) {
+        return Err("palette must hold 1 to 32 colors written as #rrggbb".into());
+    }
+    if !matches!(
+        s.legend.as_str(),
+        "none" | "top-left" | "top-right" | "bottom-left" | "bottom-right"
+    ) {
+        return Err(format!(
+            "unknown legend position '{}'; use none, top-left, top-right, bottom-left or bottom-right",
+            s.legend
+        ));
     }
     let mut fig = Scene {
         shiki_plot: 2,
@@ -875,7 +1015,7 @@ fn paper(input: &str) -> Data<String> {
     }
     let encoded = serde_json::to_string(&fig).map_err(|e| e.to_string())?;
     if encoded.len() > LIMIT {
-        return Err("figure exceeds 2 MiB".into());
+        return Err("figure exceeds 32 MiB".into());
     }
     Ok(encoded)
 }

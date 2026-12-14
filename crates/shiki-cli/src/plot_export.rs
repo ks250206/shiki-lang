@@ -27,7 +27,7 @@ External tools:
   svg              None.
   pdf, eps, png    Inkscape 1.x as `inkscape` on PATH.
   tiff             Inkscape 1.x, and ImageMagick as `convert` on PATH.";
-const MAX_INPUT: usize = 2 * 1024 * 1024 + 2;
+const MAX_INPUT: usize = 32 * 1024 * 1024 + 2;
 
 pub fn command(args: &[String]) -> ExitCode {
     if matches!(args, [flag] if flag == "-h" || flag == "--help") {
@@ -63,7 +63,7 @@ fn read(input: &str) -> Result<String, String> {
         out.position() as usize
     };
     if n == MAX_INPUT {
-        return Err("figure exceeds 2 MiB".into());
+        return Err("figure exceeds 32 MiB".into());
     }
     buf.truncate(n);
     String::from_utf8(buf).map_err(|_| "expected UTF-8 figure data".into())
