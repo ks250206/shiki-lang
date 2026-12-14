@@ -121,6 +121,15 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         variants,
         locals: HashMap::new(),
         owned: HashSet::new(),
+        unboxed: HashSet::new(),
+        floats: HashSet::new(),
+        owned_pops: HashSet::new(),
+        defers: false,
+        int_params: program
+            .functions
+            .iter()
+            .map(|f| f.params.iter().map(|(_, t)| int_type(t)).collect())
+            .collect(),
         counter: 0,
         current_loop: String::new(),
         loop_labels: vec![],
@@ -279,6 +288,22 @@ struct Lower<'a> {
     /// The ids of `let mut` locals: their reads go through `share` unless
     /// the read cannot alias the container (see `ownedMethod`).
     owned: HashSet<String>,
+    /// The ids of `Int` locals that hold a safe integer as a JavaScript
+    /// number and only a larger value as a BigInt (ADR 0126). Reads outside
+    /// Int arithmetic convert them back with `big`.
+    unboxed: HashSet<String>,
+    /// The ids of `F64` locals: compound assignments to them are plain
+    /// JavaScript arithmetic.
+    floats: HashSet<String>,
+    /// Which parameters of each program function are declared `Int`: a
+    /// direct call passes them hybrid values (ADR 0126).
+    int_params: Vec<Vec<bool>>,
+    /// The spans of `xs.pop()` calls that pop an owned array in place
+    /// (see `owned_pop`).
+    owned_pops: HashSet<Span>,
+    /// Whether the function being lowered has a `defer`, which might read
+    /// a local after a trap.
+    defers: bool,
     counter: usize,
     current_loop: String,
     // Source loop labels and the ids of their JavaScript loops (ADR 0099).
@@ -504,6 +529,88 @@ pub(super) fn width(ty: Option<&Ty>) -> i32 {
     }
 }
 
+/// How often `e` mentions `name`: reads, calls and assignments, closure
+/// bodies included.
+fn mentions(e: &Expr, name: &str) -> usize {
+    let mut count = 0;
+    e.any(&mut |x| {
+        match &x.kind {
+            ExprKind::Var(n) if n.text == name => count += 1,
+            ExprKind::Call(n, _) if n.text == name => count += 1,
+            ExprKind::Block(stmts, _) => {
+                for st in stmts {
+                    if let Statement::Assign(n, ..) = st
+                        && n.text == name
+                    {
+                        count += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        false
+    });
+    count
+}
+
+/// `mentions` for a statement.
+fn statement_mentions(st: &Statement, name: &str) -> usize {
+    match st {
+        Statement::Bind(_, _, e)
+        | Statement::Let { value: e, .. }
+        | Statement::Assert(e)
+        | Statement::Discard(e) => mentions(e, name),
+        Statement::Assign(n, path, _, e) => {
+            let indices: usize = path
+                .iter()
+                .map(|p| match p {
+                    Place::Index(i) => mentions(i, name),
+                    Place::Field(_) => 0,
+                })
+                .sum();
+            usize::from(n.text == name) + indices + mentions(e, name)
+        }
+    }
+}
+
+/// Whether a statement may leave its block other than by finishing or
+/// trapping: `break`, `continue`, `return` or `?`.
+fn statement_exits(st: &Statement) -> bool {
+    let exits = |e: &Expr| {
+        e.any(&mut |x| {
+            matches!(
+                x.kind,
+                ExprKind::Break(..)
+                    | ExprKind::Continue(_)
+                    | ExprKind::Return(_)
+                    | ExprKind::Try(_)
+            )
+        })
+    };
+    match st {
+        Statement::Bind(_, _, e)
+        | Statement::Let { value: e, .. }
+        | Statement::Assert(e)
+        | Statement::Discard(e) => exits(e),
+        Statement::Assign(_, path, _, e) => {
+            exits(e)
+                || path
+                    .iter()
+                    .any(|p| matches!(p, Place::Index(i) if exits(i)))
+        }
+    }
+}
+
+/// Whether `body` registers a `defer` anywhere.
+fn has_defer(body: &Expr) -> bool {
+    body.any(&mut |x| matches!(&x.kind, ExprKind::Unary(op, _) if op == "defer"))
+}
+
+/// Whether a declared parameter type is `Int`.
+fn int_type(ty: &Type) -> bool {
+    matches!(ty, Type::Named(t, args) if t.text == "Int" && args.is_empty())
+}
+
 fn literal(value: &Literal, span: Span) -> Fallible<String> {
     Ok(match value {
         Literal::Int(n) => format!("{n}n"),
@@ -542,9 +649,12 @@ impl Lower<'_> {
         let ExprKind::Var(v) = &base.kind else {
             return None;
         };
+        // An argument that reads or assigns `x` must see the old value,
+        // which the in-place update would already have changed.
         if v.text != n.text
             || self.checked.rewrite(e).is_some()
             || !self.owned.contains(self.locals.get(&n.text)?)
+            || args.iter().any(|a| mentions(a, &n.text) > 0)
         {
             return None;
         }
@@ -556,22 +666,223 @@ impl Lower<'_> {
             ),
             (Ty::Array(_), "push" | "concat" | "extend" | "remove_at", 1)
                 | (Ty::Array(_), "insert" | "swap", 2)
-                | (Ty::Map(..), "insert", 2)
+                | (Ty::Map(..), "insert" | "update", 2)
+                | (Ty::Map(..), "upsert", 3)
                 | (Ty::Map(..) | Ty::Set(_), "remove", 1)
                 | (Ty::Set(_), "insert", 1)
         );
         ok.then_some((method.text.as_str(), args.as_slice()))
     }
 
-    /// A read of `e` that does not let the container escape.
-    fn unshared(&mut self, e: &Expr) -> Fallible<String> {
+    /// `let (x, rest) = xs.pop().unwrap()` (or `.expect(m)`) at `stmts[i]`
+    /// on an owned array local, followed in the same block by `xs = rest`
+    /// (ADR 0127). Between the two nothing mentions `xs` or leaves the
+    /// block early, `rest` is read only there, and no `defer` of the
+    /// function could see `xs` after a trap, so the array may lose its last
+    /// element in place: no remaining reference can observe the old value.
+    /// Returns the span of the `pop` call.
+    fn owned_pop(&self, stmts: &[Statement], tail: Option<&Expr>, i: usize) -> Option<Span> {
+        let Statement::Bind(pat, _, value) = &stmts[i] else {
+            return None;
+        };
+        let PatKind::Variant(tuple, parts) = &pat.kind else {
+            return None;
+        };
+        let [first, second] = parts.as_slice() else {
+            return None;
+        };
+        let (PatKind::Bind(_) | PatKind::Wild, PatKind::Bind(rest)) = (&first.kind, &second.kind)
+        else {
+            return None;
+        };
+        let ExprKind::Method(popped, unwrap, unwrap_args) = &value.kind else {
+            return None;
+        };
+        let ExprKind::Method(base, pop, pop_args) = &popped.kind else {
+            return None;
+        };
+        let ExprKind::Var(xs) = &base.kind else {
+            return None;
+        };
+        if self.defers
+            || tuple.text != TUPLE
+            || pop.text != "pop"
+            || !pop_args.is_empty()
+            || !matches!(unwrap.text.as_str(), "unwrap" | "expect")
+            || rest.text == xs.text
+            || pat.bindings().iter().any(|n| n.text == xs.text)
+            || unwrap_args.iter().any(|a| mentions(a, &xs.text) > 0)
+            || self.checked.rewrite(value).is_some()
+            || self.checked.rewrite(popped).is_some()
+            || !matches!(self.checked.type_at(base.span), Some(Ty::Array(_)))
+            || !self.owned.contains(self.locals.get(&xs.text)?)
+        {
+            return None;
+        }
+        let later = &stmts[i + 1..];
+        let j = later.iter().position(|st| {
+            matches!(st, Statement::Assign(n, path, op, e)
+                if n.text == xs.text && path.is_empty() && op == "="
+                    && matches!(&e.kind, ExprKind::Var(r) if r.text == rest.text))
+        })?;
+        let between = &later[..j];
+        let rest_reads: usize = later
+            .iter()
+            .map(|st| statement_mentions(st, &rest.text))
+            .sum::<usize>()
+            + tail.map_or(0, |t| mentions(t, &rest.text));
+        let quiet = between
+            .iter()
+            .all(|st| statement_mentions(st, &xs.text) == 0 && !statement_exits(st));
+        (quiet && rest_reads == 1).then_some(popped.span)
+    }
+
+    /// A read of `e` that does not let the container escape. The local
+    /// itself is read after `later`, which is evaluated next, so it is
+    /// used only when `later` cannot reassign it; otherwise `e` is
+    /// snapshotted first.
+    fn unshared(&mut self, e: &Expr, later: &[Expr]) -> Fallible<String> {
         if let ExprKind::Var(n) = &e.kind
             && let Some(id) = self.locals.get(&n.text)
             && self.owned.contains(id)
+            && later.iter().all(|x| mentions(x, &n.text) == 0)
         {
             return Ok(id.clone());
         }
         self.expr(e)
+    }
+
+    /// Whether `e` is a plain `Int` expression (ADR 0126).
+    fn is_int(&self, e: &Expr) -> bool {
+        self.checked.rewrite(e).is_none() && matches!(self.checked.type_at(e.span), Some(Ty::Int))
+    }
+
+    /// Whether `e` is a plain `F64` expression: a JavaScript number.
+    fn is_float(&self, e: &Expr) -> bool {
+        self.checked.rewrite(e).is_none() && matches!(self.checked.type_at(e.span), Some(Ty::F64))
+    }
+
+    /// Integer arithmetic that `int` lowers without the generic `binary`.
+    fn int_arithmetic<'e>(&self, e: &'e Expr) -> Option<(&'static str, &'e Expr, &'e Expr)> {
+        let ExprKind::Binary(op, l, r) = &e.kind else {
+            return None;
+        };
+        let f = match op.as_str() {
+            "+" => "iadd",
+            "-" => "isub",
+            "*" => "imul",
+            "/" => "idiv",
+            "%" => "irem",
+            _ => return None,
+        };
+        (self.is_int(e) && self.is_int(l) && self.is_int(r)).then_some((f, l, r))
+    }
+
+    /// An `Int` method on `Int` operands that `int` lowers without the
+    /// generic `method` (ADR 0126).
+    fn int_method<'e>(&self, e: &'e Expr) -> Option<(&'static str, &'e Expr, &'e [Expr])> {
+        let ExprKind::Method(base, name, args) = &e.kind else {
+            return None;
+        };
+        let f = match (name.text.as_str(), args.len()) {
+            ("rem_euclid", 1) => "iremEuclid",
+            ("div_euclid", 1) => "idivEuclid",
+            ("abs", 0) => "iabs",
+            ("min", 1) => "imin",
+            ("max", 1) => "imax",
+            _ => return None,
+        };
+        (self.is_int(e) && self.is_int(base) && args.iter().all(|a| self.is_int(a))).then_some((
+            f,
+            base,
+            args.as_slice(),
+        ))
+    }
+
+    /// Hybrid `Int` operands, read in order. A local read before an operand
+    /// that might assign it is copied first.
+    fn int_operands(&mut self, operands: &[&Expr]) -> Fallible<Vec<String>> {
+        let mut out = Vec::with_capacity(operands.len());
+        for (i, e) in operands.iter().enumerate() {
+            let mut value = self.int(e)?;
+            let later_effects = operands[i + 1..]
+                .iter()
+                .any(|r| !matches!(r.kind, ExprKind::Lit(_) | ExprKind::Var(_)));
+            if self.unboxed.contains(&value) && later_effects {
+                value = self.temp(e.span, value);
+            }
+            out.push(value);
+        }
+        Ok(out)
+    }
+
+    /// An `Int` expression as a hybrid value: a safe integer as a JavaScript
+    /// number, a larger one as a BigInt (ADR 0126). The result is a literal,
+    /// a temporary or an unboxed local.
+    fn int(&mut self, e: &Expr) -> Fallible<String> {
+        if let Some((f, l, r)) = self.int_arithmetic(e) {
+            let values = self.int_operands(&[l, r])?;
+            let (a, b) = (&values[0], &values[1]);
+            return Ok(self.temp(e.span, format!("{f}({a}, {b}, {})", site(e.span))));
+        }
+        if let Some((f, base, args)) = self.int_method(e) {
+            let operands: Vec<&Expr> = std::iter::once(base).chain(args).collect();
+            let values = self.int_operands(&operands)?.join(", ");
+            return Ok(self.temp(e.span, format!("{f}({values}, {})", site(e.span))));
+        }
+        match &e.kind {
+            ExprKind::Lit(Literal::Int(n)) if n.unsigned_abs() < (1 << 53) => {
+                return Ok(n.to_string());
+            }
+            ExprKind::Var(n)
+                if self.checked.rewrite(e).is_none()
+                    && let Some(id) = self.locals.get(&n.text)
+                    && self.unboxed.contains(id) =>
+            {
+                return Ok(id.clone());
+            }
+            ExprKind::Unary(op, v) if op == "-" && self.is_int(e) && self.is_int(v) => {
+                let a = self.int(v)?;
+                return Ok(self.temp(e.span, format!("ineg({a}, {})", site(e.span))));
+            }
+            _ => {}
+        }
+        let code = self.expr(e)?;
+        Ok(self.temp(e.span, format!("norm({code})")))
+    }
+
+    /// Bind `name` to an unboxed `Int` local holding `value` (ADR 0126).
+    fn bind_int(&mut self, name: &Name) -> String {
+        let id = self.bind(name);
+        if name.text != "_" {
+            self.unboxed.insert(id.clone());
+        }
+        id
+    }
+
+    /// Unbox the parameters declared `Int` on entry (ADR 0126).
+    fn unbox_params<'n>(&mut self, params: impl Iterator<Item = (&'n Name, Option<&'n Type>)>) {
+        for (name, ty) in params {
+            let Some(Type::Named(t, args)) = ty else {
+                continue;
+            };
+            if name.text == "_" || !args.is_empty() {
+                continue;
+            }
+            let Some(id) = self.locals.get(&name.text).cloned() else {
+                continue;
+            };
+            match t.text.as_str() {
+                "Int" => {
+                    self.module.line(name.span, format!("{id} = norm({id});"));
+                    self.unboxed.insert(id);
+                }
+                "F64" => {
+                    self.floats.insert(id);
+                }
+                _ => {}
+            }
+        }
     }
 
     fn bind(&mut self, name: &Name) -> String {
@@ -607,6 +918,7 @@ impl Lower<'_> {
         }
         self.host |= bindings::has_host(f);
         self.locals.clear();
+        self.defers = has_defer(&f.body);
         let params = self.params(f.params.iter().map(|(n, _)| n));
         // A generic function receives the display shapes of its type
         // parameters after its arguments (ADR 0123).
@@ -626,6 +938,7 @@ impl Lower<'_> {
             span,
             format!("const $ctx = enter($parent, {});", site(span)),
         );
+        self.unbox_params(f.params.iter().map(|(n, t)| (n, Some(t))));
         self.guards(&f.requires, "precondition")?;
         // A structural measure is proven, never run (ADR 0089).
         if let Some(e) = &f.decreases
@@ -650,7 +963,7 @@ impl Lower<'_> {
         }
         self.locals.insert("result".into(), "$result".into());
         self.guards(&f.ensures, "postcondition")?;
-        self.module.line(span, "return $result; }");
+        self.module.line(span, "return leave($parent, $result); }");
         self.generic = saved;
         Ok(())
     }
@@ -784,9 +1097,18 @@ impl Lower<'_> {
                 value,
                 ..
             } => {
+                if self.is_int(value) {
+                    let rhs = self.int(value)?;
+                    let id = self.bind_int(name);
+                    let kind = if *mutable { "let" } else { "const" };
+                    self.module.line(name.span, format!("{kind} {id} = {rhs};"));
+                    return Ok(());
+                }
                 let rhs = self.expr(value)?;
                 let id = self.bind(name);
-                if *mutable {
+                if self.is_float(value) {
+                    self.floats.insert(id.clone());
+                } else if *mutable {
                     self.owned.insert(id.clone());
                 }
                 let kind = if *mutable { "let" } else { "const" };
@@ -808,6 +1130,32 @@ impl Lower<'_> {
                     ),
                 );
             }
+            // An unboxed Int local (ADR 0126).
+            Statement::Assign(n, path, op, e)
+                if path.is_empty() && self.unboxed.contains(&self.locals[&n.text]) =>
+            {
+                let id = self.locals[&n.text].clone();
+                let rhs = if op == "=" {
+                    self.int(e)?
+                } else {
+                    let old = if matches!(e.kind, ExprKind::Lit(_) | ExprKind::Var(_)) {
+                        id.clone()
+                    } else {
+                        self.temp(n.span, &id)
+                    };
+                    let rhs = self.int(e)?;
+                    let at = site(n.span);
+                    match &op[..op.len() - 1] {
+                        "+" => format!("iadd({old}, {rhs}, {at})"),
+                        "-" => format!("isub({old}, {rhs}, {at})"),
+                        "*" => format!("imul({old}, {rhs}, {at})"),
+                        "/" => format!("idiv({old}, {rhs}, {at})"),
+                        "%" => format!("irem({old}, {rhs}, {at})"),
+                        other => format!("islow({old}, {}, {rhs}, {at})", quote(other)),
+                    }
+                };
+                self.module.line(n.span, format!("{id} = {rhs};"));
+            }
             Statement::Assign(n, path, op, e) if let Some(index) = Place::element(path) => {
                 let id = self.locals[&n.text].clone();
                 let idx = index.map(|i| self.expr(i)).transpose()?;
@@ -817,7 +1165,13 @@ impl Lower<'_> {
                     self.temp(n.span, &id)
                 };
                 let mut rhs = self.expr(e)?;
-                if op != "=" {
+                let float = index.is_none()
+                    && matches!(op.as_str(), "+=" | "-=" | "*=" | "/=" | "%=")
+                    && self.is_float(e)
+                    && self.floats.contains(&id);
+                if float {
+                    rhs = self.temp(n.span, format!("{old} {} {rhs}", &op[..1]));
+                } else if op != "=" {
                     let target = self.checked.type_at(n.span);
                     let container = matches!(target, Some(Ty::Array(_) | Ty::Sized(..)));
                     let ty = if container {
@@ -1029,6 +1383,27 @@ impl Lower<'_> {
             .join(", "))
     }
 
+    /// Arguments of a direct call: a parameter declared `Int` receives a
+    /// hybrid value, which the callee normalizes on entry (ADR 0126).
+    fn call_args(&mut self, args: &[Expr], ints: &[bool]) -> Fallible<String> {
+        let mut out = Vec::with_capacity(args.len());
+        for (i, (arg, &int)) in args.iter().zip(ints).enumerate() {
+            if int && self.is_int(arg) {
+                let mut value = self.int(arg)?;
+                let later_effects = args[i + 1..]
+                    .iter()
+                    .any(|r| !matches!(r.kind, ExprKind::Lit(_) | ExprKind::Var(_)));
+                if self.unboxed.contains(&value) && later_effects {
+                    value = self.temp(arg.span, value);
+                }
+                out.push(value);
+            } else {
+                out.push(self.expr(arg)?);
+            }
+        }
+        Ok(out.join(", "))
+    }
+
     fn task_function(&mut self, n: &Name) -> Fallible<String> {
         if let Some(id) = self.locals.get(&n.text) {
             return Ok(self.temp(n.span, id.clone()));
@@ -1113,16 +1488,36 @@ impl Lower<'_> {
     }
 
     fn method(&mut self, base: &Expr, name: &Name, args: &[Expr], span: Span) -> Fallible<String> {
+        if name.text == "pop"
+            && self.owned_pops.contains(&span)
+            && let ExprKind::Var(n) = &base.kind
+        {
+            let id = self.locals[&n.text].clone();
+            return Ok(format!("popOwned({id}, {})", site(span)));
+        }
+        // Rounds to nearest, as `Int.to_f64` does on every target.
+        if name.text == "to_f64" && args.is_empty() && self.is_int(base) {
+            return Ok(format!("Number({})", self.int(base)?));
+        }
         // These builtin queries return no reference to their receiver.
         let query = matches!(
             name.text.as_str(),
-            "len" | "is_empty" | "get" | "contains" | "contains_key" | "first" | "last"
+            "len"
+                | "is_empty"
+                | "get"
+                | "get_or"
+                | "contains"
+                | "contains_key"
+                | "first"
+                | "last"
+                | "min_key"
+                | "max_key"
         ) && matches!(
             self.checked.type_at(base.span),
             Some(Ty::Array(_) | Ty::Map(..) | Ty::Set(_))
         );
         let v = if query {
-            self.unshared(base)?
+            self.unshared(base, args)?
         } else {
             self.expr(base)?
         };
@@ -1575,6 +1970,8 @@ impl Lower<'_> {
                 {
                     if self.owned.contains(&id) {
                         format!("share({id})")
+                    } else if self.unboxed.contains(&id) {
+                        format!("big({id})")
                     } else {
                         id
                     }
@@ -1617,7 +2014,15 @@ impl Lower<'_> {
             Call(n, args) => {
                 let name = n.text.as_str();
                 let local = self.locals.get(name).cloned().map(|v| self.temp(n.span, v));
-                let a = if matches!(name, "format" | "print" | "println" | "eprintln") {
+                let direct = match (&local, self.functions.get(name)) {
+                    (None, Some(&i)) if self.int_params[i].len() == args.len() => {
+                        Some(self.int_params[i].clone())
+                    }
+                    _ => None,
+                };
+                let a = if let Some(ints) = direct {
+                    self.call_args(args, &ints)?
+                } else if matches!(name, "format" | "print" | "println" | "eprintln") {
                     self.shown_args(args, name == "format")?
                 } else {
                     self.args(args)?
@@ -1767,25 +2172,35 @@ impl Lower<'_> {
                 captures.sort_unstable();
                 let captures = captures.join(", ");
                 let saved = self.locals.clone();
+                let outer_defers = std::mem::replace(&mut self.defers, has_defer(&c.body));
                 let id = self.fresh();
                 let params = self.params(c.params.iter().map(|(n, _)| n));
                 self.module
                     .line(s, format!("const {id} = aggregate(({params}) => {{"));
                 self.module
                     .line(s, format!("const $ctx = enter($parent, {pos});"));
+                self.unbox_params(c.params.iter().map(|(n, t)| (n, t.as_ref())));
                 self.body(&c.body)?;
-                self.module
-                    .line(s, format!("return $result; }}, [{captures}], {pos});"));
+                self.module.line(
+                    s,
+                    format!("return leave($parent, $result); }}, [{captures}], {pos});"),
+                );
                 self.locals = saved;
+                self.defers = outer_defers;
                 return Ok(id);
             }
             Array(values) => format!("array([{}], {pos})", self.args(values)?),
-            Index(v, i) => format!(
-                "at({}, {}, {})",
-                self.unshared(v)?,
-                self.expr(i)?,
-                site(i.span)
-            ),
+            // `at` takes a hybrid Int index (ADR 0126).
+            Index(v, i) => {
+                let values = self.unshared(v, std::slice::from_ref(i))?;
+                let index = if self.is_int(i) {
+                    self.int(i)?
+                } else {
+                    self.expr(i)?
+                };
+                format!("at({values}, {index}, {})", site(i.span))
+            }
+            Method(..) if self.int_method(e).is_some() => format!("big({})", self.int(e)?),
             Method(v, n, args) => self.method(v, n, args, s)?,
             Struct(n, fields) | Validated(n, fields) => {
                 if let Some(slots) = self.checked.enum_map_slots(n.span) {
@@ -1845,6 +2260,9 @@ impl Lower<'_> {
             }
             Unary(op, v) if op == "await" => self.task(v)?,
             Unary(op, v) if op == "!" => format!("!{}", self.expr(v)?),
+            Unary(op, v) if op == "-" && self.is_int(e) && self.is_int(v) => {
+                format!("big({})", self.int(e)?)
+            }
             Unary(op, v) if op == "-" => format!(
                 "negate({}, {}, {pos})",
                 self.expr(v)?,
@@ -1868,6 +2286,34 @@ impl Lower<'_> {
                 let right = self.expr(r)?;
                 self.module.line(s, format!("{result} = {right}; }}"));
                 return Ok(result);
+            }
+            // Int arithmetic and comparisons run on hybrid values (ADR 0126);
+            // JavaScript compares a number with a BigInt exactly.
+            Binary(..) if self.int_arithmetic(e).is_some() => format!("big({})", self.int(e)?),
+            Binary(op, l, r)
+                if matches!(op.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=")
+                    && self.is_int(l)
+                    && self.is_int(r) =>
+            {
+                let values = self.int_operands(&[l, r])?;
+                format!("{} {op} {}", values[0], values[1])
+            }
+            // F64 arithmetic and comparisons are plain JavaScript operators.
+            Binary(op, l, r)
+                if matches!(
+                    op.as_str(),
+                    "+" | "-" | "*" | "/" | "%" | "<" | "<=" | ">" | ">=" | "==" | "!="
+                ) && self.is_float(l)
+                    && self.is_float(r) =>
+            {
+                let left = self.expr(l)?;
+                let right = self.expr(r)?;
+                let op = match op.as_str() {
+                    "==" => "===",
+                    "!=" => "!==",
+                    op => op,
+                };
+                format!("({left} {op} {right})")
             }
             Binary(op, l, r) => {
                 let left = self.expr(l)?;
@@ -1894,6 +2340,11 @@ impl Lower<'_> {
                 let saved = self.locals.clone();
                 let mut cleanups = vec![];
                 let result = self.fresh();
+                for i in 0..stmts.len() {
+                    if let Some(pop) = self.owned_pop(stmts, tail.as_deref(), i) {
+                        self.owned_pops.insert(pop);
+                    }
+                }
                 for st in stmts {
                     if let Statement::Discard(Expr {
                         kind: Unary(op, body),
@@ -2043,6 +2494,43 @@ impl Lower<'_> {
                 } else {
                     "undefined".into()
                 });
+            }
+            // A range of Ints counts in a hybrid local (ADR 0126). The bounds
+            // are evaluated once, the lower one first.
+            For(pat, items, spec, body)
+                if let PatKind::Bind(name) = &pat.kind
+                    && let Binary(op, lo, hi) = &items.kind
+                    && matches!(op.as_str(), "..<" | "..=")
+                    && self.checked.rewrite(items).is_none()
+                    && self.is_int(lo)
+                    && self.is_int(hi) =>
+            {
+                let id = self.fresh();
+                let start = self.int(lo)?;
+                let start = self.temp(lo.span, start);
+                let end = self.int(hi)?;
+                let end = self.temp(hi.span, end);
+                let saved = self.locals.clone();
+                let item = self.bind_int(name);
+                let test = if op == "..<" { "<" } else { "<=" };
+                self.module.line(
+                    s,
+                    format!(
+                        "let prev{id}; loop{id}: for (let {item} = {start}; {item} {test} {end}; {item} = inext({item})) {{"
+                    ),
+                );
+                self.guards(&spec.invariants, "invariant")?;
+                if let Some(m) = &spec.decreases {
+                    let value = self.expr(m)?;
+                    self.module.line(
+                        m.span,
+                        format!("prev{id} = decrease({value}, prev{id}, {});", site(m.span)),
+                    );
+                }
+                self.loop_body(&id, spec, body)?;
+                self.module.line(s, "}");
+                self.locals = saved;
+                return Ok("undefined".into());
             }
             For(pat, items, spec, body) => {
                 let id = self.fresh();
