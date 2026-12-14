@@ -38,14 +38,15 @@ type Sources = Vec<(String, String)>;
 static VIRTUAL: std::sync::Mutex<BTreeMap<PathBuf, String>> =
     std::sync::Mutex::new(BTreeMap::new());
 
+fn virtual_root() -> PathBuf {
+    std::env::temp_dir().join("shiki-lsp-virtual")
+}
+
 fn virtual_path(uri: &str) -> PathBuf {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(uri.as_bytes());
     let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    let path = std::env::temp_dir()
-        .join("shiki-lsp-virtual")
-        .join(hex)
-        .join("untitled.shiki");
+    let path = virtual_root().join(hex).join("untitled.shiki");
     VIRTUAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -172,11 +173,23 @@ impl Server {
     }
 
     fn read(&self, path: &Path) -> io::Result<String> {
-        self.docs
-            .get(path)
-            .map_or_else(|| fs::read_to_string(path), |doc| Ok(doc.text.clone()))
+        if let Some(doc) = self.docs.get(path) {
+            return Ok(doc.text.clone());
+        }
+        // A document without a file imports standard modules only (ADR
+        // 0130): its directory is a made-up path, never read from disk.
+        if path.starts_with(virtual_root()) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "a document without a file imports only standard modules",
+            ));
+        }
+        fs::read_to_string(path)
     }
     fn project(&self, entry: &Path) -> Result<Project, package::Error> {
+        if entry.starts_with(virtual_root()) {
+            return Ok(Project::file(entry.to_str().expect("UTF-8 path")));
+        }
         for dir in entry.ancestors().skip(1) {
             if dir.join("shiki.toml").is_file() && entry.starts_with(dir.join("src")) {
                 let mut project = package::open(Some(dir))?;

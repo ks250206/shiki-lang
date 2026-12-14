@@ -159,13 +159,21 @@ impl<'a> Index<'a> {
         }
         // Standard modules are large and never edited: leave their uses out.
         let editable = |uri: &str| !uri.starts_with("shiki-source:");
+        // Each token carries the file it is in, so that a use in a module
+        // is not taken for a position in the open document.
         let tokens = files
             .iter()
-            .map(
-                |(uri, text)| {
-                    if editable(uri) { words(text) } else { vec![] }
-                },
-            )
+            .enumerate()
+            .map(|(file, (uri, text))| {
+                if !editable(uri) {
+                    return vec![];
+                }
+                let mut tokens = words(text);
+                for t in &mut tokens {
+                    t.span.file = file;
+                }
+                tokens
+            })
             .collect();
         let aliases = files
             .iter()
@@ -358,6 +366,13 @@ impl<'a> Index<'a> {
         sites.retain(|s| *s != decl && !s.is_synthetic());
         sites.sort_unstable();
         sites.dedup();
+        // The checker reports a qualified use (`geo.double`) as a whole and
+        // the tokens find its name: keep only the innermost of nested sites.
+        let all = sites.clone();
+        sites.retain(|s| {
+            !all.iter()
+                .any(|t| t != s && t.file == s.file && s.start <= t.start && t.end <= s.end)
+        });
         sites
     }
 
@@ -398,6 +413,18 @@ impl<'a> Index<'a> {
     /// contracts, as Markdown paragraphs.
     pub fn documentation(&self, decl: Span) -> String {
         let source = self.text(decl.file);
+        // A field or variant has `///` lines of its own only on a line of
+        // its own; above the type's line they document the type (ADR 0133).
+        let member = self
+            .decl(decl)
+            .is_some_and(|d| matches!(d.item, Item::Field | Item::Variant));
+        let before = source[..decl.start].rsplit('\n').next().unwrap_or("");
+        let own_line = before
+            .trim()
+            .strip_prefix("pub")
+            .unwrap_or(before.trim())
+            .trim()
+            .is_empty();
         let mut lines = source[..decl.start]
             .lines()
             .rev()
@@ -406,6 +433,9 @@ impl<'a> Index<'a> {
             .skip_while(|s| s.starts_with('@'))
             .map_while(|s| s.strip_prefix("///").map(str::trim))
             .collect::<Vec<_>>();
+        if member && !own_line {
+            lines.clear();
+        }
         lines.reverse();
         let mut parts = vec![];
         if !lines.is_empty() {

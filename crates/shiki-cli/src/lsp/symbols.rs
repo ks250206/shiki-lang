@@ -111,18 +111,37 @@ impl Server {
             .into_iter()
             .filter(|t| t.kind != Kind::Trivia)
             .collect();
-        let symbol = |name: &str, kind: u8, n: Span, children: Vec<Value>, detail: &str| {
-            let full = Span {
-                file: 0,
-                start: item_start(text, n),
-                end: item_end(&tokens, text, n).max(n.end),
-            };
-            let mut value = json!({"name":name,"kind":kind,"range":range(text,full),
-                "selectionRange":range(text,n),"children":children});
-            if !detail.is_empty() {
-                value["detail"] = json!(detail);
+        // A function ends with its body, after any `effects { .. }` and
+        // contract clauses.
+        let function_end = |f: &shiki_syntax::Function| {
+            if f.body.span.start >= f.name.span.end && !f.body.span.is_synthetic() {
+                f.body.span.end
+            } else {
+                item_end(&tokens, text, f.name.span)
             }
-            (n.start, value)
+        };
+        let symbol_to =
+            |name: &str, kind: u8, n: Span, end: usize, children: Vec<Value>, detail: &str| {
+                let full = Span {
+                    file: 0,
+                    start: item_start(text, n),
+                    end: end.max(n.end),
+                };
+                let mut value = json!({"name":name,"kind":kind,"range":range(text,full),
+                "selectionRange":range(text,n),"children":children});
+                if !detail.is_empty() {
+                    value["detail"] = json!(detail);
+                }
+                (n.start, value)
+            };
+        let symbol = |name: &str, kind: u8, n: Span, children: Vec<Value>, detail: &str| {
+            symbol_to(name, kind, n, item_end(&tokens, text, n), children, detail)
+        };
+        // An associated function is hoisted as the module function
+        // `Type@name`; it belongs under its impl.
+        let owner_of = |f: &shiki_syntax::Function| {
+            let local = f.name.text.rsplit("::").next().unwrap_or(&f.name.text);
+            local.split_once('@').map(|(owner, _)| owner.to_owned())
         };
         let leaf = |name: &str, kind: u8, n: Span| json!({"name":name,"kind":kind,"range":range(text,n),"selectionRange":range(text,n)});
         let mut out = vec![];
@@ -172,9 +191,17 @@ impl Server {
         for f in &program.functions {
             if let Some(name) = spelled(text, &f.name)
                 && f.body.span.start >= f.name.span.end
+                && owner_of(f).is_none()
             {
                 let detail = if f.test { "test" } else { "" };
-                out.push(symbol(name, 12, f.name.span, vec![], detail));
+                out.push(symbol_to(
+                    name,
+                    12,
+                    f.name.span,
+                    function_end(f),
+                    vec![],
+                    detail,
+                ));
             }
         }
         for i in program.impls.iter().filter(|i| !i.derived) {
@@ -185,24 +212,46 @@ impl Server {
                 Some(interface) => format!("impl {interface} for {target}"),
                 None => format!("impl {target}"),
             };
-            let methods: Vec<Value> = i
+            // Methods, and for an inherent impl the associated functions
+            // declared inside its braces.
+            let start = item_start(text, i.target.span);
+            let inside = |f: &shiki_syntax::Function| {
+                i.interface.is_none()
+                    && owner_of(f).as_deref() == Some(target)
+                    && f.name.span.start > start
+                    && f.name.span.file == 0
+            };
+            let mut members: Vec<&shiki_syntax::Function> = i
                 .methods
+                .iter()
+                .chain(program.functions.iter().filter(|f| inside(f)))
+                .filter(|m| spelled(text, &m.name).is_some())
+                .collect();
+            members.sort_by_key(|m| m.name.span.start);
+            members.dedup_by_key(|m| m.name.span);
+            // Another `impl` block of the same type claims its own.
+            let next = program
+                .impls
+                .iter()
+                .map(|j| item_start(text, j.target.span))
+                .filter(|s| *s > start)
+                .min()
+                .unwrap_or(usize::MAX);
+            members.retain(|m| m.name.span.start < next);
+            let methods: Vec<Value> = members
                 .iter()
                 .filter_map(|m| {
                     let method = spelled(text, &m.name)?;
-                    Some(symbol(method, 6, m.name.span, vec![], "").1)
+                    Some(symbol_to(method, 6, m.name.span, function_end(m), vec![], "").1)
                 })
                 .collect();
-            let Some(first) = i.methods.iter().find(|m| spelled(text, &m.name).is_some()) else {
+            let Some(first) = members.first() else {
                 continue;
             };
-            // The block spans from its first to its last method.
-            let start = item_start(text, i.target.span);
-            let end = i
-                .methods
+            // The block spans from its first to its last member.
+            let end = members
                 .iter()
-                .filter(|m| spelled(text, &m.name).is_some())
-                .map(|m| item_end(&tokens, text, m.name.span))
+                .map(|m| function_end(m))
                 .max()
                 .unwrap_or(first.name.span.end);
             let full = Span {

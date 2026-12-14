@@ -1345,3 +1345,157 @@ fn lint_warnings_are_published_and_untitled_documents_are_checked() {
         "{symbols}"
     );
 }
+
+#[test]
+fn navigation_across_modules_reports_positions_in_the_right_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let geo_text = "/// A point in the plane.\npub struct Point { pub x: Int, pub y: Int }\npub enum Shape { Circle(Int), Square(Int) }\npub const LIMIT: Int = 10\npub fn double(n: Int) -> Int { n * 2 }\n";
+    std::fs::write(dir.path().join("geo.shiki"), geo_text).unwrap();
+    let main = Url::from_file_path(dir.path().join("main.shiki"))
+        .unwrap()
+        .to_string();
+    let geo = Url::from_file_path(dir.path().join("geo.shiki"))
+        .unwrap()
+        .to_string();
+    let src = "import geo\nfn main() effects { Console } {\n  let p = geo.Point { x: 1, y: 2 }\n  let s = geo.Shape.Circle(3)\n  println(geo.double(p.x) + geo.LIMIT + geo.double(p.y))\n}\n";
+    let at = |needle: &str, shift: u64| json!({"textDocument":{"uri":main},"position":loc_at(src,needle,shift)});
+    let refs = |needle: &str| {
+        let mut p = at(needle, 0);
+        p["context"] = json!({"includeDeclaration":false});
+        p
+    };
+    let responses = session(vec![
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":main,"text":src,"version":1}}}),
+        json!({"id":2,"method":"textDocument/references","params":refs("double(p.x")}),
+        json!({"id":3,"method":"textDocument/references","params":refs("Point")}),
+        json!({"id":4,"method":"textDocument/references","params":refs("Shape")}),
+        json!({"id":5,"method":"textDocument/definition","params":at("LIMIT",0)}),
+        json!({"id":6,"method":"textDocument/hover","params":at("LIMIT",0)}),
+        json!({"id":7,"method":"textDocument/hover","params":at("x) +",0)}),
+        json!({"id":8,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let result = |id: i32| responses.iter().find(|r| r["id"] == id).unwrap()["result"].clone();
+    // `name` at `needle` in `text`.
+    let place = |uri: &str, text: &str, needle: &str, name: &str| json!({"uri":uri,"range":{"start":loc(text,needle),"end":loc_at(text,needle,name.len() as u64)}});
+    assert_eq!(
+        result(2),
+        json!([
+            place(&main, src, "double(p.x", "double"),
+            place(&main, src, "double(p.y", "double")
+        ])
+    );
+    assert_eq!(result(3), json!([place(&main, src, "Point", "Point")]));
+    assert_eq!(result(4), json!([place(&main, src, "Shape", "Shape")]));
+    // An imported constant resolves to its declaration (ADR 0130).
+    assert_eq!(result(5), place(&geo, geo_text, "LIMIT", "LIMIT"));
+    assert_eq!(result(6)["contents"]["value"], "pub const LIMIT: Int = 10");
+    // The `///` above the struct's line documents the struct, not a field
+    // declared on that line (ADR 0133).
+    assert_eq!(result(7)["contents"]["value"], "x: Int");
+}
+
+#[test]
+fn type_completion_inside_arguments_and_arrays_lists_the_type_members() {
+    let base = "struct P { x: Int }\nimpl P {\n  fn make() -> P { P { x: 1 } }\n}\nenum Shape { Circle(Int), Square(Int) }\nfn area(s: Shape) -> Int { match s { Shape.Circle(r) => r, Shape.Square(q) => q } }\nfn main() effects { Console } {\n";
+    for (line, expected) in [
+        ("  println(area(Shape.", vec!["Circle", "Square"]),
+        ("  let q = [P.]", vec!["make"]),
+        ("  println(Shape.Ci)", vec!["Circle", "Square"]),
+    ] {
+        let text = format!("{base}{line}\n  println(1)\n}}\n");
+        let column = line.find('.').unwrap() + 1 + usize::from(line.contains(".Ci")) * 2;
+        let position = json!({"line":base.matches('\n').count(),"character":column});
+        assert_eq!(completion_labels(&text, position), expected, "{line}");
+    }
+}
+
+#[test]
+fn or_pattern_fixes_outlines_and_range_formatting_stay_in_bounds() {
+    let src = "enum E { A(Int), B(Int), C }\nstruct P { x: Int }\nimpl P {\n  fn make() -> P { P { x: 1 } }\n  fn get(self: Self) -> Int { self.x }\n}\nfn f(e: E) -> Int\n  requires true\n{\n  match e {\n    E.A(v) | E.B(v) => 1,\n    E.C => 0,\n  }\n}\nfn g() effects { Console } {\n  let  a  =  1\n  let  b  =  2\n  println(a + b)\n}\nfn main() effects { Console } { println(f(E.C) + P.make().get()) }\n";
+    let all = json!({"start":{"line":0,"character":0},"end":{"line":20,"character":0}});
+    let result = editor_session(
+        src,
+        false,
+        vec![
+            (
+                "textDocument/codeAction",
+                json!({"range":all,"context":{"diagnostics":[]}}),
+            ),
+            ("textDocument/documentSymbol", json!({})),
+            (
+                "textDocument/rangeFormatting",
+                json!({"range":{"start":{"line":15,"character":0},"end":{"line":16,"character":0}},"options":{}}),
+            ),
+        ],
+    );
+    // Both bindings of `v` are renamed, or the pattern would not check.
+    let edits = result[1][0]["edit"]["changes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        edits,
+        json!([
+            {"range":{"start":loc(src,"v) |"),"end":loc(src,"v) |")},"newText":"_"},
+            {"range":{"start":loc(src,"v) =>"),"end":loc(src,"v) =>")},"newText":"_"}
+        ])
+    );
+    let outline = result[2].as_array().unwrap();
+    let names: Vec<&str> = outline
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["E", "P", "impl P", "f", "g", "main"]);
+    let members: Vec<&str> = outline[2]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(members, vec!["make", "get"]);
+    // A function with contracts ends at its body's closing brace.
+    assert_eq!(outline[3]["range"]["end"], json!({"line":13,"character":1}));
+    // The selection ends at the start of line 16: only line 15 changes,
+    // although line 16 is unformatted too.
+    assert_eq!(
+        result[3],
+        json!([{"range":{"start":{"line":15,"character":0},"end":{"line":16,"character":0}},"newText":"  let a = 1\n"}])
+    );
+}
+
+#[test]
+fn untitled_documents_do_not_import_files_from_their_made_up_directory() {
+    use sha2::{Digest, Sha256};
+    let uri = "untitled:Untitled-import";
+    // The directory the server keys this document by (lsp.rs).
+    let hex: String = Sha256::digest(uri.as_bytes())[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let dir = std::env::temp_dir().join("shiki-lsp-virtual").join(hex);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("planted.shiki"), "pub fn f() -> Int { 1 }\n").unwrap();
+    let responses = session(vec![
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":"import planted\nimport std.math\nfn main() { let x: Int = planted.f() }","version":1}}}),
+        json!({"id":2,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let report = responses
+        .iter()
+        .rfind(|r| r["params"]["uri"] == uri)
+        .unwrap();
+    // The planted file is not read: the import fails; std.math loads.
+    let errors = errors(report);
+    assert_eq!(errors.len(), 1, "{report}");
+    assert!(
+        errors[0]["message"].as_str().unwrap().contains("planted"),
+        "{report}"
+    );
+}

@@ -69,6 +69,25 @@ fn closed(source: &str) -> String {
     out
 }
 
+/// The closers of the parentheses and brackets `source` leaves open inside
+/// its innermost open block: `f(g(x` needs `))` before the rest of the
+/// line's block goes on.
+fn closers(source: &str) -> String {
+    let mut open = vec![];
+    for t in lex(source).unwrap_or_default() {
+        match t.text(source) {
+            "(" => open.push(')'),
+            "[" => open.push(']'),
+            "{" => open.push('}'),
+            ")" | "]" | "}" => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    open.iter().rev().take_while(|c| **c != '}').collect()
+}
+
 impl Server {
     // Lex the prefix independently. Completion must work in incomplete calls.
     pub(super) fn complete(&self, path: &Path, text: &str, cursor: usize) -> Value {
@@ -138,28 +157,39 @@ impl Server {
             let (head, tail) = (&text[..start], &text[rest..]);
             let wrapped = format!("{head}{{ let _ = {receiver_text}; todo() }}{tail}");
             let shift = "{ let _ = ".len();
+            // An argument list still open at the cursor (`f(Type.`) is
+            // closed right after the receiver.
+            let open = closers(&format!("{head}{receiver_text}"));
             let candidates = [
                 (wrapped, start + shift),
                 (format!("{head}{receiver_text}{tail}"), start),
                 (format!("{head}{receiver_text};{tail}"), start),
+                (format!("{head}{receiver_text}{open}{tail}"), start),
             ];
             let mut files = vec![];
-            let mut program = Err(Diagnostic::new("SHK-P001", dot, ""));
             let mut found = None;
+            // The first candidate that parses, for the declarations when no
+            // candidate checks (`Type.` inside an argument list or array).
+            let mut parsed = None;
             'found: for (source, at) in candidates
                 .iter()
                 .flat_map(|(s, at)| [(s.clone(), *at), (closed(s), *at)])
             {
                 files.clear();
-                program = self.program_source(path, &source, &mut files);
-                if let Ok(p) = &program
-                    && shiki_interpreter::check(p).is_ok()
-                {
+                let Ok(p) = self.program_source(path, &source, &mut files) else {
+                    continue;
+                };
+                if shiki_interpreter::check(&p).is_ok() {
                     found = Some((source, at));
                     break 'found;
                 }
+                if parsed.is_none() {
+                    parsed = Some(source);
+                }
             }
-            if let Some((source, _)) = &found {
+            let chosen = found.as_ref().map(|(s, _)| s).or(parsed.as_ref());
+            let mut program = Err(Diagnostic::new("SHK-P001", dot, ""));
+            if let Some(source) = chosen {
                 files.clear();
                 program = self.program_source(path, source, &mut files);
             }

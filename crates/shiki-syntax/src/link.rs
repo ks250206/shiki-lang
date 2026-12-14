@@ -203,6 +203,7 @@ pub fn load_package_with(
         entry.structs.extend(dep.structs);
         entry.enums.extend(dep.enums);
         entry.traits.extend(dep.traits);
+        entry.consts.extend(dep.consts);
         entry.impls.extend(dep.impls);
         entry.synthetic.extend(dep.synthetic);
     }

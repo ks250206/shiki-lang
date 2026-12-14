@@ -88,24 +88,37 @@ impl Server {
             return Some(json!([]));
         };
         let first = params["range"]["start"]["line"].as_u64()? as usize;
-        let last = params["range"]["end"]["line"].as_u64()? as usize;
+        let mut last = params["range"]["end"]["line"].as_u64()? as usize;
+        // A selection that ends at the start of a line leaves that line out.
+        if last > first && params["range"]["end"]["character"] == 0 {
+            last -= 1;
+        }
         let old: Vec<&str> = text.split_inclusive('\n').collect();
         let formatted: Vec<&str> = new.split_inclusive('\n').collect();
         let mut edits = vec![];
-        for (a, b, c, d) in changed_lines(&old, &formatted) {
-            // Old lines a..b become new lines c..d.
-            let touches = a <= last && (b > first || (a == b && a >= first));
-            if !touches {
-                continue;
-            }
-            let start_byte: usize = old[..a].iter().map(|l| l.len()).sum();
-            let end_byte: usize = start_byte + old[a..b].iter().map(|l| l.len()).sum::<usize>();
+        let mut edit = |a: usize, b: usize, new: String| {
+            let start: usize = old[..a].iter().map(|l| l.len()).sum();
+            let end: usize = start + old[a..b].iter().map(|l| l.len()).sum::<usize>();
             let span = Span {
                 file: 0,
-                start: start_byte,
-                end: end_byte,
+                start,
+                end,
             };
-            edits.push(json!({"range":range(text,span),"newText":formatted[c..d].concat()}));
+            edits.push(json!({"range":range(text,span),"newText":new}));
+        };
+        for (a, b, c, d) in changed_lines(&old, &formatted) {
+            // Old lines a..b become new lines c..d. A run that keeps its
+            // line count changes line by line: only the requested lines.
+            if b - a == d - c {
+                for i in (a..b).filter(|i| (first..=last).contains(i)) {
+                    edit(i, i + 1, formatted[c + i - a].to_owned());
+                }
+                continue;
+            }
+            let touches = a <= last && (b > first || (a == b && a >= first));
+            if touches {
+                edit(a, b, formatted[c..d].concat());
+            }
         }
         Some(Value::Array(edits))
     }
