@@ -800,7 +800,7 @@ fn literal_and_syntax_messages_name_the_problem() {
         (
             "const N = 3",
             "SHK-P001",
-            "const is declared at module level; inside a function body, use let",
+            "a const needs its type, e.g. `const N: Int = ...`",
         ),
         (
             "assert 1 < 2, \"m\"",
@@ -998,4 +998,16 @@ fn closures_capture_mutable_variables_by_value() {
     let mut out = vec![];
     check(&program).unwrap().run(&mut out).unwrap();
     assert_eq!(String::from_utf8(out).unwrap(), "2\n");
+}
+
+#[test]
+fn compound_assignment_through_operator_traits_rejects_indexed_targets() {
+    let src = "struct V { x: Int }\nimpl Add for V {\n  type Output = V\n  fn add(self: Self, o: V) -> V { V { x: self.x + o.x } }\n}\nfn main() {\n  let mut vs = [V { x: 1 }]\n  vs[0] += V { x: 2 }\n}";
+    let (code, text) = message(src);
+    assert_eq!(code, "SHK-T001");
+    assert!(text.contains("reads its target once"), "{text}");
+    // Wrong Output type is still a type error.
+    let src = "struct V { x: Int }\nimpl Add for V {\n  type Output = Int\n  fn add(self: Self, o: V) -> Int { self.x + o.x }\n}\nfn main() {\n  let mut v = V { x: 1 }\n  v += V { x: 2 }\n}";
+    let (code, _) = message(src);
+    assert_eq!(code, "SHK-T001");
 }

@@ -1271,6 +1271,7 @@ impl Vm<'_> {
                     && !self.records_coverage()
                     && self.mutate_place(name, path, value, env)? => {}
             Statement::Assign(name, path, op, value) if let Some(index) = Place::element(path) => {
+                let op = self.globals.assignment_op(name, op);
                 let index = if let Some(i) = index {
                     Some((self.expr(i, env)?, i.span))
                 } else {
@@ -1307,6 +1308,7 @@ impl Vm<'_> {
                 }
             }
             Statement::Assign(name, path, op, value) => {
+                let op = self.globals.assignment_op(name, op);
                 let mut steps = Vec::with_capacity(path.len());
                 for place in path {
                     match place {
@@ -1627,6 +1629,7 @@ impl Vm<'_> {
         Ok(match n.text.as_str() {
             "@static" => crate::hooks::static_call(self, args, span)?,
             "@iterate" => crate::hooks::iterate(args, span)?,
+            "@sequence" => crate::hooks::sequence(args, span)?,
             id if self.globals.complex_constructor(id) => crate::science::complex(&args),
             "Char.from_int" => crate::basics::char_from_int(args[0].integer(), span)?,
             "Map.new" | "SortedMap.new" => Value::Map(Default::default(), 1),

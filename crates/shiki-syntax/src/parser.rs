@@ -1249,7 +1249,7 @@ fn declarations(
                         ),
                     ));
                 }
-                p.expect(":")?;
+                p.const_colon(&name)?;
                 let ty = p.ty()?;
                 p.expect("=")?;
                 let value = p.expr(0, true)?;
@@ -3356,7 +3356,7 @@ impl<'a> Parser<'a> {
                         ),
                     ));
                 }
-                self.expect(":")?;
+                self.const_colon(&name)?;
                 let ty = self.ty()?;
                 self.expect("=")?;
                 let value = self.expr(0, true)?;
@@ -4294,6 +4294,21 @@ impl<'a> Parser<'a> {
     /// `if let P = v && c1 && c2` and `while let P = v && c`: the
     /// conditions after the first `&&` guard the pattern and see its
     /// bindings (#216). The leftmost operand is the matched value.
+    /// The `:` after a const name, with a hint when the type is missing.
+    fn const_colon(&mut self, name: &Name) -> Fallible<()> {
+        if self.at(":") {
+            return self.expect(":");
+        }
+        Err(Diagnostic::new(
+            "SHK-P001",
+            name.span,
+            format!(
+                "a const needs its type, e.g. `const {}: Int = ...`",
+                name.text
+            ),
+        ))
+    }
+
     fn let_chain(value: Expr) -> (Expr, Option<Expr>) {
         let mut conditions = vec![];
         let mut value = value;

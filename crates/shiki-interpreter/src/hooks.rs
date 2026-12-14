@@ -535,6 +535,28 @@ fn fixed_owner(w: Width) -> &'static str {
 
 /// `@iterate(v)`: a lazy `Iterator` over a value whose type implements the
 /// standard `Iterator` trait. Each step calls its `next` (ADR 0104).
+/// `collect()` into `Result[Array[T], E]` or `Option[Array[T]]` (#215):
+/// the first `Err` or `None` of the collected items, otherwise every payload
+/// in an `Ok` or a `Some` (the tag of the second argument).
+pub(crate) fn sequence(args: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
+    let [items, tag] = <[Value; 2]>::try_from(args)
+        .ok()
+        .expect("checked @sequence");
+    let Value::Array(buffer, _) = &items else {
+        unreachable!("checked @sequence")
+    };
+    let mut payloads = Vec::with_capacity(buffer.len());
+    for i in 0..buffer.len() {
+        match buffer.item(i) {
+            Value::Variant(t, fields, _) if t == "Ok" || t == "Some" => {
+                payloads.push(fields[0].clone());
+            }
+            failed => return Ok(failed),
+        }
+    }
+    Value::variant(text(&tag), vec![Value::array(payloads, span)?], span)
+}
+
 pub(crate) fn iterate(mut args: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
     let state = args.pop().unwrap();
     let depth = Value::depth(std::iter::once(&state), span)?;

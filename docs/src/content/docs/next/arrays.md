@@ -309,6 +309,29 @@ indexing is not defined for Iterator[Int]; use .nth(i), or .collect() to materia
 
 変換を何段も重ねるときは `xs.iter()` から始めて最後に1回だけ `collect()` すると、途中の配列を作りません。結果を何度も使う、長さや添字が必要、並べ替える、といった場合は配列のまま扱います。
 
+## 失敗をまとめて集める
+
+`Result` や `Option` を返す変換の結果は、期待される型が `Result[Array[T], E]` や `Option[Array[T]]` のとき、`collect()` でまとめて受け取れます。最初の `Err` や `None` で止まり、それがそのまま結果になります。すべて成功すれば、中身を並べた配列を `Ok` や `Some` で包みます。
+
+```shiki
+fn parse_all(xs: Array[String]) -> Result[Array[Int], String] {
+  xs.iter().map(fn(s) { s.parse[Int]().map_err(fn(e) { format("bad {}", s) }) }).collect()
+}
+
+fn main() effects { Console } {
+  println((parse_all(["1", "2"]), parse_all(["3", "x"])))
+  let halves: Option[Array[Int]] = [2, 4].iter().map(fn(x) { if x % 2 == 0 { Some(x / 2) } else { None } }).collect()
+  println(halves)
+}
+```
+
+```text title="実行結果"
+(Ok([1, 2]), Err("bad x"))
+Some([1, 2])
+```
+
+期待される型がない `collect()` は従来どおり `Array[Result[T, E]]` を返します。詳しくは [ADR 0141](https://github.com/ks250206/shiki-lang/blob/main/specification/0141-collect-into-result-and-compound-operator-traits.md) にあります。
+
 ## 並べ替えの補助
 
 `std.order` の `Reverse` でキーを包むと、その部分だけ逆順に並びます。タプルのキーは左の要素から順に比べるので、`(p.team, order.Reverse(p.score))` はチーム名の昇順、同じチームの中では点数の降順です。キーが等しい要素は元の順序を保ちます。

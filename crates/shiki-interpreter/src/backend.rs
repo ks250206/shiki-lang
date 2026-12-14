@@ -795,6 +795,7 @@ impl Lower<'_> {
                 body
             }
             Statement::Assign(n, path, op, rhs) if let Some(index) = Place::element(path) => {
+                let op = self.checked.globals.assignment_op(n, op);
                 let id = local(&n.text);
                 let mut body = String::from("{");
                 if let Some(i) = index {
@@ -836,6 +837,7 @@ impl Lower<'_> {
             // Same order as the interpreter: each index is checked when it
             // is evaluated, then the old value, the RHS and the write.
             Statement::Assign(n, path, op, rhs) => {
+                let op = self.checked.globals.assignment_op(n, op);
                 let id = local(&n.text);
                 let mut body = self.steps(&id, path);
                 if op != "=" {
@@ -962,6 +964,7 @@ impl Lower<'_> {
                     }
                     "@static" => format!("hooks::static_call(&mut Engine(d),{args},{s:?})?"),
                     "@iterate" => format!("hooks::iterate({args},{s:?})?"),
+                    "@sequence" => format!("hooks::sequence({args},{s:?})?"),
                     "print" | "println" => {
                         format!("echo({args},{},false,d,{s:?})?", id == "println")
                     }

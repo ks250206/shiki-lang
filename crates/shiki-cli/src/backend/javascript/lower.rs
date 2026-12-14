@@ -727,6 +727,7 @@ impl Lower<'_> {
                 );
             }
             Statement::Assign(n, path, op, e) if let Some(index) = Place::element(path) => {
+                let op = self.checked.assignment_op(n, op);
                 let id = self.locals[&n.text].clone();
                 let idx = index.map(|i| self.expr(i)).transpose()?;
                 let old = if let (Some(i), Some(idx)) = (index, &idx) {
@@ -772,6 +773,7 @@ impl Lower<'_> {
             // Each index is checked against the current value as soon as it
             // is evaluated; the old value, the RHS and the copying write follow.
             Statement::Assign(n, path, op, e) => {
+                let op = self.checked.assignment_op(n, op);
                 let id = self.locals[&n.text].clone();
                 let mut steps: Vec<String> = vec![];
                 for place in path {
@@ -1522,6 +1524,8 @@ impl Lower<'_> {
                 } else if name == "@static" {
                     self.generic_statics = true;
                     format!("staticCall($ctx, {pos}, {a})")
+                } else if name == "@sequence" {
+                    format!("sequence({a}, {pos})")
                 } else if name == "@iterate" {
                     format!("iterateValue({a}, {pos})")
                 } else if self.variants.contains_key(tag) {

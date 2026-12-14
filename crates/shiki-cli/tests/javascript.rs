@@ -273,6 +273,7 @@ fn compare_execution_and_trap_spans() {
         "scoped-variants",
         "closure-mutable-captures",
         "syntax-additions",
+        "trait-collect-compound",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

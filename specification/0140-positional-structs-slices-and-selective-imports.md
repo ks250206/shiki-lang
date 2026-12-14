@@ -48,7 +48,7 @@ fn main() effects { Console } {
 ### 宣言
 
 - **名前を選ぶ import**: `import geo.shapes.{Point, origin, LIMIT}` は選んだ型、関数、定数、トレイトをモジュール名なしで使えるようにする。モジュール自体の別名は作らない（同じモジュールを `import geo.shapes as gs` で別に読み込める）。列挙型を選ぶと列挙子は `Dir.North` と書ける。同じファイルの宣言や他の import と名前が重なると SHK-N002、非公開の名前は SHK-N004、存在しない名前は SHK-N001。
-- **関数の中の `const`**: ブロックの中の `const N: T = e` は、モジュールの定数と同じ規則でコンパイル時に評価し、ブロックの終わりまで使える。前の版の「関数の中では let を使う」という SHK-P001 は削除した。
+- **関数の中の `const`**: ブロックの中の `const N: T = e` は、モジュールの定数と同じ規則でコンパイル時に評価し、ブロックの終わりまで使える。ADR 0124 の「関数の中では let を使う」という SHK-P001 は、この決定で置き換える。型を省いた `const N = 3` は、モジュールでもブロックでも SHK-P001「a const needs its type」とする。
 - **固定幅整数の定数**: `const MASK: U8 = 0x0F` のように定数の型に固定幅整数を使える。初期化式は `Int` として評価してから型の範囲を検査し（範囲外は SHK-T001）、`18446744073709551615u64` のような接尾辞付きリテラルはそのまま使える。固定幅整数どうしの演算を含む初期化式は受け付けない。
 - **newtype の基底型**: `newtype Ids = Array[Int]`、`newtype Pair = (Int, String)`、`newtype MaybeName = Option[String]` のように、スカラー以外の組み込み型も基底型にできる。利用者の構造体や列挙型を基底型にすることは従来どおり拒否する（構造体で包む）。
 - **refinement の型別名**: 透過的な別名は述語を検査する場所を持たないため、`type X = Int where ...` は SHK-P001 とし、`newtype X = Int where ...` と `X.try_from(v)` を案内する。EBNF から `type` の `where` を削除した。

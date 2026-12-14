@@ -108,6 +108,11 @@ impl Checked<'_> {
         refs
     }
 
+    /// See [`crate::types::Globals::assignment_op`].
+    pub fn assignment_op<'o>(&self, target: &Name, op: &'o str) -> &'o str {
+        self.globals.assignment_op(target, op)
+    }
+
     pub fn type_at(&self, span: Span) -> Option<&Ty> {
         self.types.get(&span)
     }
@@ -365,6 +370,7 @@ fn infer_program<'a>(
     // A default method of a source trait is checked once, generically.
     let defaults = globals.defaults.iter().map(|sig| (sig, false));
     let mut rewrites = HashMap::new();
+    let mut plain_assignments = HashSet::new();
     for (sig, imported) in functions.chain(methods).chain(defaults) {
         let f = sig.function;
         let mut required = std::collections::BTreeSet::new();
@@ -433,6 +439,7 @@ fn infer_program<'a>(
                 dyn_coercions: vec![],
                 erased: false,
                 rewrites: HashMap::new(),
+                plain_assignments: vec![],
                 site: None,
                 witnesses: vec![],
                 performed: std::cell::Cell::new(0),
@@ -553,6 +560,7 @@ fn infer_program<'a>(
                 }
             }
             rewrites.extend(checker.finish_rewrites()?);
+            plain_assignments.extend(checker.plain_assignments.drain(..));
             // A generic stream function's I/O is attributed to the caller
             // that chose the concrete handle (ADR 0082).
             for (ty, bound, span, row) in &checker.stream_calls {
@@ -862,6 +870,7 @@ fn infer_program<'a>(
         .filter_map(|(span, width)| Some((span, width?)))
         .collect();
     globals.rewrites = rewrites;
+    globals.plain_assignments = plain_assignments;
     check_default_cycles(program, &globals, &types)?;
     let checked = Checked {
         #[cfg(not(target_family = "wasm"))]
@@ -1333,6 +1342,9 @@ struct Checker<'a> {
     // Standard-trait elaborations of this body (ADR 0104), by expression
     // address; the expression being inferred; deferred witnesses.
     rewrites: HashMap<usize, Expr>,
+    /// Compound assignments whose elaborated right-hand side is the whole
+    /// new value (`v += w` through a source operator trait, #215).
+    plain_assignments: Vec<Span>,
     site: Option<(usize, Span)>,
     witnesses: Vec<(String, Ty, Span)>,
     // Effectful operations checked so far, handled ones included. A
@@ -2066,6 +2078,23 @@ impl Checker<'_> {
             self.trailing.insert(last.span);
         }
         self.set_hint(expected);
+        // `collect()` builds a Result or an Option of an Array when one is
+        // expected (#215).
+        let mut result = expr;
+        while let ExprKind::Block(_, Some(tail)) = &result.kind {
+            result = tail;
+        }
+        if let ExprKind::Method(_, name, args) = &result.kind
+            && name.text == "collect"
+            && args.is_empty()
+        {
+            let resolved = self.inf.resolve(expected);
+            if let Ty::Result(inner, _) | Ty::Option(inner) = &resolved
+                && matches!(**inner, Ty::Array(_))
+            {
+                self.hint = Some(resolved);
+            }
+        }
         self.conversion_hint(expr, expected);
         let actual = self.flow_expr(expr, item)?;
         if actual != Ty::Never {
@@ -2556,6 +2585,59 @@ impl Checker<'_> {
                         };
                     }
                     let resolved = self.inf.resolve(&ty);
+                    // `v += w` on a type with a source operator trait (#215)
+                    // assigns `v + w`: the right-hand side is elaborated to
+                    // the whole new value and code generators store it.
+                    if op != "="
+                        && traits::user(&resolved)
+                        && !path.iter().all(|p| matches!(p, Place::Field(_)))
+                    {
+                        return Err(Diagnostic::new(
+                            "SHK-T001",
+                            name.span,
+                            format!(
+                                "a compound assignment through an operator trait reads its target once; write the element out (`{0}[i] = {0}[i] {1} value`)",
+                                name.text,
+                                &op[..op.len() - 1]
+                            ),
+                        ));
+                    }
+                    if op != "="
+                        && traits::user(&resolved)
+                        && path.iter().all(|p| matches!(p, Place::Field(_)))
+                    {
+                        let rhs = self.expr(value)?;
+                        let mut target = Expr {
+                            span: name.span,
+                            kind: ExprKind::Var(name.clone()),
+                        };
+                        for place in path {
+                            let Place::Field(field) = place else {
+                                unreachable!()
+                            };
+                            target = Expr {
+                                span: Span {
+                                    end: field.span.end,
+                                    ..name.span
+                                },
+                                kind: ExprKind::Field(Box::new(target), field.clone()),
+                            };
+                        }
+                        let operator = &op[..op.len() - 1];
+                        let here = Some((traits::site(value), value.span));
+                        let Some(result) =
+                            self.trait_binary(operator, &target, value, &resolved, &rhs, here)?
+                        else {
+                            return Err(invalid(name.span, op, &ty));
+                        };
+                        self.inf.unify(&resolved, &result, value.span)?;
+                        self.plain_assignments.push(name.span);
+                        if diverges || rhs == Ty::Never {
+                            Ty::Never
+                        } else {
+                            rhs
+                        }
+                    } else
                     // `xs += ys` and `xs *= k` combine element by element
                     // and must keep the target's type (ADR 0107).
                     if op != "=" && elementwise::container(&resolved) {
@@ -4078,6 +4160,56 @@ impl Checker<'_> {
             traits::Resolved::Receiver(receiver) => receiver,
             traits::Resolved::No => ty,
         };
+        // `collect()` into `Result[Array[T], E]` or `Option[Array[T]]`
+        // (#215) stops at the first `Err` or `None`.
+        if name.text == "collect"
+            && args.is_empty()
+            && let Ty::Iterator(item) = self.inf.resolve(&ty)
+            && let Some(expected) = hint.map(|h| self.inf.resolve(h))
+            && let Some((tag, collected)) = match (&expected, self.inf.resolve(&item)) {
+                (Ty::Result(array, error), Ty::Result(..) | Ty::Var(_))
+                    if matches!(**array, Ty::Array(_)) =>
+                {
+                    let Ty::Array(t) = &**array else {
+                        unreachable!()
+                    };
+                    Some(("Ok", Ty::Result(t.clone(), error.clone())))
+                }
+                (Ty::Option(array), Ty::Option(_) | Ty::Var(_))
+                    if matches!(**array, Ty::Array(_)) =>
+                {
+                    let Ty::Array(t) = &**array else {
+                        unreachable!()
+                    };
+                    Some(("Some", Ty::Option(t.clone())))
+                }
+                _ => None,
+            }
+        {
+            self.inf.unify(&item, &collected, name.span)?;
+            let span = here.map_or(name.span, |(_, s)| s);
+            let items = traits::method(
+                self.elaborated(base),
+                "collect",
+                traits::at_end(span),
+                vec![],
+            );
+            let replacement = traits::call(
+                "@sequence",
+                span,
+                vec![
+                    items,
+                    Expr {
+                        span: traits::at_end(span),
+                        kind: ExprKind::Lit(Literal::String(tag.into())),
+                    },
+                ],
+            );
+            if let Some((site, _)) = here {
+                self.rewrites.insert(site, replacement);
+            }
+            return Ok(expected);
+        }
         // `s[lo..<hi]` (#216) and `s.slice(lo, hi)` on a String take
         // characters like `substring`, the method every backend lowers.
         if name.text == "slice" && self.inf.resolve(&ty) == Ty::String {

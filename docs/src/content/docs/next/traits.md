@@ -276,6 +276,8 @@ Vec2 { x: 2, y: 5 }
 42
 ```
 
+演算子のトレイトを実装した型の変数やフィールドには、`v += w` や `b.pos *= 2` のような複合代入も使えます。`v = v + w` と同じ意味です。配列の要素（`vs[i] += w`）は `vs[i] = vs[i] + w` と書きます（[ADR 0141](https://github.com/ks250206/shiki-lang/blob/main/specification/0141-collect-into-result-and-compound-operator-traits.md)）。
+
 新しい演算子や優先順位は追加できません。`?` はエラーの型を `From` で変換しないので、`.map_err(fn(e: String) { AppError.from(e) })?` のように明示します。
 
 ## 変換、解析、反復

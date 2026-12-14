@@ -702,6 +702,17 @@ impl ModuleLayout {
 }
 
 impl Globals<'_> {
+    /// The operator of an assignment to `target`: `=` when the checker
+    /// elaborated a compound assignment's right-hand side to the whole new
+    /// value (`v += w` through a source `Add`, #215).
+    pub fn assignment_op<'o>(&self, target: &Name, op: &'o str) -> &'o str {
+        if !self.plain_assignments.is_empty() && self.plain_assignments.contains(&target.span) {
+            "="
+        } else {
+            op
+        }
+    }
+
     /// A `requires`, `ensures`, loop `invariant` or `assert` clause that
     /// calls a ghost fn (ADR 0074), or the structural measure of a runtime
     /// function (ADR 0089). Execution and code generation skip it.
@@ -742,6 +753,9 @@ pub struct Globals<'a> {
     /// Reads of a local that are its last use and move the value out of
     /// the binding (ADR 0105).
     pub(crate) moves: HashSet<Span>,
+    /// Targets of compound assignments whose right-hand side already holds
+    /// the new value (#215); see [`Globals::assignment_op`].
+    pub(crate) plain_assignments: HashSet<Span>,
     pub records: HashMap<String, HashMap<String, Ty>>,
     /// The bounds of a struct's parameters, by position (ADR 0119).
     pub record_bounds: HashMap<String, Vec<(usize, String)>>,

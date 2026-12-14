@@ -489,6 +489,15 @@ function staticCall(ctx, span, desc, member, ...args) {
   fail(span, "SHK-R003", "missing static method " + member);
 }
 // A lazy Iterator over a value implementing the standard Iterator trait.
+// collect() into Result[Array[T], E] or Option[Array[T]] (#215).
+function sequence(items, tag, span) {
+  const payloads = [];
+  for (const item of items) {
+    if (item.tag !== "Ok" && item.tag !== "Some") return item;
+    payloads.push(item.fields[0]);
+  }
+  return variant(tag, [array(payloads, span)], span);
+}
 function iterateValue(state, span) {
   return aggregate({ *iterate(ctx) {
     for (let s = state; ;) {
