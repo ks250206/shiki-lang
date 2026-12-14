@@ -1424,6 +1424,9 @@ pub fn namespace_members(receiver: &str) -> &'static [&'static str] {
             "find_all_spans",
             "replace",
             "escape",
+            "replace_expand",
+            "replace_all_expand",
+            "segments",
         ],
         "WebFormat" => &["encode", "decode", "query", "form", "cookie"],
         "Bytes" => &[

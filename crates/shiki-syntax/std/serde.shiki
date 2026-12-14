@@ -314,12 +314,21 @@ fn escape_json_string(s: String) -> String {
   }
 }
 
+// JSON has no NaN or infinity: like JavaScript's JSON.stringify, a
+// non-finite Float is written as `null`. An integral Float keeps a
+// fraction (`2.0`) so that parse_json reads it back as a Float.
+fn float_json(x: F64) -> String {
+  if !x.is_finite() { return "null" }
+  let s = x.to_string()
+  if s.contains(".") || s.contains("e") || s.contains("E") { s } else { s + ".0" }
+}
+
 fn render_json(v: Value, indent: Int, level: Int) -> String {
   match v {
     Null => "null",
     Bool(b) => if b { "true" } else { "false" },
     Int(n) => n.to_string(),
-    Float(x) => x.to_string(),
+    Float(x) => float_json(x),
     Text(s) => quote_json_string(s),
     List(items) => {
       if items.is_empty() { return "[]" }

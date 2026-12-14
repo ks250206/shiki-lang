@@ -69,13 +69,17 @@ fn main() {
 }
 "#,
     );
+    // Patterns stay bounded at 1 KiB; subjects, outputs and match counts
+    // have practical limits (16 MiB and 2^20 matches, ADR 0134).
     let repeated = "x".repeat(1025);
     verify(&format!(
         r#"
 fn main() {{
   assert Regex.is_match("{repeated}", "").is_err()
-  assert Regex.find_all(".", "{repeated}").is_err()
-  assert Regex.replace_all(".", "{}", "{repeated}").is_err()
+  assert Regex.find_all(".", "{repeated}").map(fn(xs: Array[String]) {{ xs.len() }}) == Ok(1025)
+  assert Regex.replace_all(".", "{}", "{repeated}").map(fn(s: String) {{ s.len() }}) == Ok(65600)
+  assert Regex.find_all("1", "a1 ".repeat(2000)).map(fn(xs: Array[String]) {{ xs.len() }}) == Ok(2000)
+  assert Regex.find_all(".", "x".repeat(1048576) + "x").is_err()
 }}"#,
         "x".repeat(64)
     ));

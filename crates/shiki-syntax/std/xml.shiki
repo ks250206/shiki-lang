@@ -21,16 +21,89 @@ pub fn escape(s: String) -> String {
   out
 }
 
+// Decode the predefined entities (`&amp;` `&lt;` `&gt;` `&quot;` `&apos;`)
+// and decimal (`&#65;`) or hexadecimal (`&#x42;`) character references.
+// An unknown entity or a malformed reference is left as written.
 pub fn unescape(s: String) -> String {
-  if !s.contains("&") { return s }
-  let mut out = s
-  if out.contains("&apos;") { out = out.replace("&apos;", "'") }
-  if out.contains("&#39;") { out = out.replace("&#39;", "'") }
-  if out.contains("&quot;") { out = out.replace("&quot;", "\"") }
-  if out.contains("&gt;") { out = out.replace("&gt;", ">") }
-  if out.contains("&lt;") { out = out.replace("&lt;", "<") }
-  if out.contains("&amp;") { out = out.replace("&amp;", "&") }
-  out
+  decode_references(s, false).unwrap_or(s)
+}
+
+// Like `unescape`, but an unknown entity, a malformed or out-of-range
+// character reference, or a bare `&` is an error, as in `parse`.
+pub fn try_unescape(s: String) -> Result[String, String] {
+  decode_references(s, true)
+}
+
+fn char_reference(body: Array[Char]) -> Option[Char] {
+  // `body` is the text between `&#` and `;`.
+  let hex = body.len() > 0 && (body[0] == 'x' || body[0] == 'X')
+  let radix = if hex { 16 } else { 10 }
+  let first = if hex { 1 } else { 0 }
+  if first >= body.len() || body.len() - first > 8 { return None }
+  let mut code = 0
+  for k in first..<body.len() {
+    code = code * radix + body[k].to_digit(radix)?
+  }
+  // XML 1.0 Char: #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]
+  let allowed = code == 9 || code == 10 || code == 13 || (code >= 32 && code <= 55295) ||
+    (code >= 57344 && code <= 65533) || (code >= 65536 && code <= 1114111)
+  if !allowed { return None }
+  code.to_char()
+}
+
+fn decode_references(s: String, strict: Bool) -> Result[String, String] {
+  if !s.contains("&") { return Ok(s) }
+  let cs = s.chars().collect()
+  let n = cs.len()
+  let mut parts: Array[String] = []
+  let mut run: Array[Char] = []
+  let mut i = 0
+  while i < n {
+    let c = cs[i]
+    if c != '&' {
+      run = run.push(c)
+      i += 1
+      continue
+    }
+    let mut j = i + 1
+    while j < n && j - i <= 12 && cs[j] != ';' && cs[j] != '&' { j += 1 }
+    if j >= n || cs[j] != ';' {
+      if strict { return Err("unescaped '&' in XML text; write &amp;") }
+      run = run.push(c)
+      i += 1
+      continue
+    }
+    let body = cs.slice(i + 1, j).unwrap_or([])
+    let name = body.iter().collect_string()
+    let decoded = match name {
+      "amp" => Some('&'),
+      "lt" => Some('<'),
+      "gt" => Some('>'),
+      "quot" => Some('"'),
+      "apos" => Some('\''),
+      _ => if body.len() > 1 && body[0] == '#' { char_reference(body.slice(1, body.len()).unwrap_or([])) } else { None },
+    }
+    match decoded {
+      Some(ch) => {
+        run = run.push(ch)
+        i = j + 1
+      },
+      None => {
+        if strict {
+          if name.starts_with("#") { return Err("invalid XML character reference: &" + name + ";") }
+          return Err("unknown XML entity: &" + name + ";")
+        }
+        run = run.push(c)
+        i += 1
+      },
+    }
+    if run.len() >= 4096 {
+      parts = parts.push(run.iter().collect_string())
+      run = []
+    }
+  }
+  parts = parts.push(run.iter().collect_string())
+  Ok(parts.join(""))
 }
 
 impl Element {
@@ -206,7 +279,7 @@ fn parse_element(slice: fn(Int, Int) -> String, cs: Array[Char], start: Int, dep
     let val_start = i
     while i < n && cs[i] != quote { i += 1 }
     if i >= n { return Err("unterminated XML attribute value") }
-    let val = unescape(slice(val_start, i))
+    let val = decode_references(slice(val_start, i), true)?
     attrs = attrs.push((aname, val))
     i += 1
   }
@@ -258,7 +331,7 @@ fn parse_element(slice: fn(Int, Int) -> String, cs: Array[Char], start: Int, dep
       let text_start = i
       while i < n && cs[i] != '<' { i += 1 }
       let raw = slice(text_start, i)
-      children = children.push(Text(unescape(raw)))
+      children = children.push(Text(decode_references(raw, true)?))
     }
   }
 }

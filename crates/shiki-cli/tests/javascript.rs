@@ -267,6 +267,7 @@ fn compare_execution_and_trap_spans() {
         "record-variants",
         "nested-functions",
         "supertraits",
+        "std-text-unicode",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

@@ -6,10 +6,7 @@ pub enum DiffOp {
   Delete(String),
 }
 
-fn is_ascii_upper(c: Char) -> Bool { c >= 'A' && c <= 'Z' }
-fn is_ascii_lower(c: Char) -> Bool { c >= 'a' && c <= 'z' }
 fn is_ascii_digit(c: Char) -> Bool { c >= '0' && c <= '9' }
-fn is_ascii_alnum(c: Char) -> Bool { is_ascii_upper(c) || is_ascii_lower(c) || is_ascii_digit(c) }
 
 fn slice_chars(cs: Array[Char], start: Int, end: Int) -> String {
   let mut parts: Array[String] = []
@@ -19,21 +16,57 @@ fn slice_chars(cs: Array[Char], start: Int, end: Int) -> String {
   parts.join("")
 }
 
-fn split_words(s: String) -> Array[String] {
+// A combining mark (general category Mn/Me in the common blocks) belongs to
+// the preceding character: it never starts or splits a word.
+fn is_combining(c: Char) -> Bool {
+  (c >= '\u{0300}' && c <= '\u{036F}') ||
+  (c >= '\u{0483}' && c <= '\u{0489}') ||
+  (c >= '\u{0591}' && c <= '\u{05BD}') ||
+  (c >= '\u{0610}' && c <= '\u{061A}') ||
+  (c >= '\u{064B}' && c <= '\u{065F}') ||
+  (c >= '\u{0E31}' && c <= '\u{0E3A}' && c != '\u{0E32}' && c != '\u{0E33}') ||
+  (c >= '\u{0E47}' && c <= '\u{0E4E}') ||
+  (c >= '\u{1AB0}' && c <= '\u{1AFF}') ||
+  (c >= '\u{1DC0}' && c <= '\u{1DFF}') ||
+  (c >= '\u{20D0}' && c <= '\u{20FF}') ||
+  (c >= '\u{302A}' && c <= '\u{302F}') ||
+  (c >= '\u{3099}' && c <= '\u{309A}') ||
+  (c >= '\u{FE20}' && c <= '\u{FE2F}')
+}
+
+// Accents on Latin, Greek and Cyrillic letters (the generic combining
+// diacritic blocks). Kana voicing marks are not accents.
+fn is_accent(c: Char) -> Bool {
+  (c >= '\u{0300}' && c <= '\u{036F}') ||
+  (c >= '\u{1AB0}' && c <= '\u{1AFF}') ||
+  (c >= '\u{1DC0}' && c <= '\u{1DFF}') ||
+  (c >= '\u{20D0}' && c <= '\u{20FF}') ||
+  (c >= '\u{FE20}' && c <= '\u{FE2F}')
+}
+
+fn is_word_char(c: Char) -> Bool { c.is_alphanumeric() || is_combining(c) }
+
+// Words are maximal runs of letters, digits and combining marks (Unicode
+// classes, so non-ASCII words survive). `camel` also splits `fooBar` and
+// `HTTPServer`; with `strict` a lower-to-upper boundary splits only before
+// an uppercase letter that starts a capitalized word, so `wORLD` stays one
+// word.
+fn words_of(s: String, strict: Bool) -> Array[String] {
   let cs = s.chars().collect()
   let mut words: Array[String] = []
   let mut start = -1
   for i in 0..<cs.len() {
     let c = cs[i]
-    if !is_ascii_alnum(c) {
+    if !is_word_char(c) || (start < 0 && is_combining(c)) {
       if start >= 0 {
         words = words.push(slice_chars(cs, start, i))
         start = -1
       }
     } else {
-      let split_camel = start >= 0 && is_ascii_upper(c) && (
-        (i > 0 && is_ascii_lower(cs[i - 1])) ||
-        (i > 0 && is_ascii_upper(cs[i - 1]) && i + 1 < cs.len() && is_ascii_lower(cs[i + 1]))
+      let next_lower = i + 1 < cs.len() && cs[i + 1].is_lowercase()
+      let split_camel = start >= 0 && c.is_uppercase() && i > 0 && (
+        (cs[i - 1].is_lowercase() && (!strict || next_lower || i + 1 == cs.len() || !is_word_char(cs[i + 1]))) ||
+        (cs[i - 1].is_uppercase() && next_lower)
       )
       if split_camel {
         words = words.push(slice_chars(cs, start, i))
@@ -48,6 +81,8 @@ fn split_words(s: String) -> Array[String] {
   }
   words
 }
+
+fn split_words(s: String) -> Array[String] { words_of(s, false) }
 
 fn capitalize(word: String) -> String {
   if word.is_empty() { return "" }
@@ -77,11 +112,46 @@ pub fn to_camel_case(s: String) -> String {
 }
 
 pub fn to_title_case(s: String) -> String {
-  split_words(s).iter().map(fn(w: String) { capitalize(w) }).collect().join(" ")
+  words_of(s, true).iter().map(fn(w: String) { capitalize(w) }).collect().join(" ")
 }
 
+// Latin letters with diacritics and their base letters, position by
+// position (precomposed forms of Latin-1, Latin Extended-A/B and Vietnamese).
+const ACCENTED: String = "ÀÁÂÃÄÅĀĂĄǍǞǠǺȀȂȦẠẢẤẦẨẪẬẮẰẲẴẶàáâãäåāăąǎǟǡǻȁȃȧạảấầẩẫậắằẳẵặÇĆĈĊČçćĉċčĎĐďđÈÉÊËĒĔĖĘĚȄȆȨẸẺẼẾỀỂỄỆèéêëēĕėęěȅȇȩẹẻẽếềểễệĜĞĠĢǦǴĝğġģǧǵĤĦȞĥħȟÌÍÎÏĨĪĬĮİǏȈȊỈỊìíîïĩīĭįıǐȉȋỉịĴĵǰĶǨķǩĹĻĽĿŁĺļľŀłÑŃŅŇǸñńņňǹÒÓÔÕÖØŌŎŐƠǑǪǬȌȎȪȬȮȰỌỎỐỒỔỖỘỚỜỞỠỢòóôõöøōŏőơǒǫǭȍȏȫȭȯȱọỏốồổỗộớờởỡợŔŖŘȐȒŕŗřȑȓŚŜŞŠȘśŝşšșŢŤŦȚţťŧțÙÚÛÜŨŪŬŮŰŲƯǓǕǗǙǛȔȖỤỦỨỪỬỮỰùúûüũūŭůűųưǔǖǘǚǜȕȗụủứừửữựŴŵÝŸŶȲỲỴỶỸýÿŷȳỳỵỷỹŹŻŽźżž"
+const UNACCENTED: String = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaaaaaaaaaaaaaCCCCCcccccDDddEEEEEEEEEEEEEEEEEEEEeeeeeeeeeeeeeeeeeeeeGGGGGGggggggHHHhhhIIIIIIIIIIIIIIiiiiiiiiiiiiiiJjjKKkkLLLLLlllllNNNNNnnnnnOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOoooooooooooooooooooooooooooooooRRRRRrrrrrSSSSSsssssTTTTttttUUUUUUUUUUUUUUUUUUUUUUUUUuuuuuuuuuuuuuuuuuuuuuuuuuWwYYYYYYYYyyyyyyyyZZZzzz"
+
+fn fold_accent(c: Char, accented: Array[Char], plain: Array[Char]) -> String {
+  if c < '\u{C0}' { return c.to_string() }
+  match c {
+    'ß' => return "ss",
+    'Æ' => return "Ae",
+    'æ' => return "ae",
+    'Œ' => return "Oe",
+    'œ' => return "oe",
+    'Þ' => return "Th",
+    'þ' => return "th",
+    'Ð' => return "D",
+    'ð' => return "d",
+    _ => (),
+  }
+  match accented.index_of(c) {
+    Some(i) => plain[i].to_string(),
+    None => c.to_string(),
+  }
+}
+
+// Lowercase kebab case with accents removed: a Latin letter with a
+// diacritic becomes its base letter (`é` becomes `e`, `ß` becomes `ss`) and
+// combining accent marks are dropped. Other letters, such as kana and kanji,
+// are kept.
 pub fn slugify(s: String) -> String {
-  to_kebab_case(s)
+  let accented = ACCENTED.chars().collect()
+  let plain = UNACCENTED.chars().collect()
+  let mut kept: Array[String] = []
+  for c in s.chars() {
+    if !is_accent(c) { kept = kept.push(fold_accent(c, accented, plain)) }
+  }
+  to_kebab_case(kept.join(""))
 }
 
 pub fn collapse_whitespace(s: String) -> String {
@@ -108,24 +178,72 @@ pub fn dedent(s: String) -> String {
   }).collect().join("\n")
 }
 
-// Approximate terminal display width (East Asian Wide/Fullwidth characters count as 2).
+// Terminal display width of one character, following East Asian Width:
+// Wide and Fullwidth characters (CJK, kana, Hangul, fullwidth forms and
+// emoji with emoji presentation) take two columns; combining marks,
+// zero-width characters, variation selectors and control characters take
+// none.
 fn char_display_width(c: Char) -> Int {
-  if c < ' ' { return 0 }
+  if c < ' ' || (c >= '\u{7F}' && c < '\u{A0}') { return 0 }
+  if c < '\u{300}' { return 1 }
+  if is_combining(c) { return 0 }
+  if c == '\u{AD}' || (c >= '\u{200B}' && c <= '\u{200F}') || (c >= '\u{2060}' && c <= '\u{2064}') { return 0 }
+  if (c >= '\u{FE00}' && c <= '\u{FE0F}') || (c >= '\u{E0100}' && c <= '\u{E01EF}') || c == '\u{FEFF}' { return 0 }
+  if c >= '\u{1F3FB}' && c <= '\u{1F3FF}' { return 0 }
   if c >= '\u{1100}' && c <= '\u{115F}' { return 2 }
-  if c >= '\u{2E80}' && c <= '\u{A4CF}' { return 2 }
+  if c >= '\u{2E80}' && c <= '\u{303E}' { return 2 }
+  if c >= '\u{3041}' && c <= '\u{A4CF}' { return 2 }
+  if c >= '\u{A960}' && c <= '\u{A97F}' { return 2 }
   if c >= '\u{AC00}' && c <= '\u{D7A3}' { return 2 }
   if c >= '\u{F900}' && c <= '\u{FAFF}' { return 2 }
-  if c >= '\u{FE10}' && c <= '\u{FE6F}' { return 2 }
-  if c >= '\u{FF01}' && c <= '\u{FF60}' { return 2 }
+  if c >= '\u{FE10}' && c <= '\u{FE19}' { return 2 }
+  if c >= '\u{FE30}' && c <= '\u{FE6F}' { return 2 }
+  if c >= '\u{FF00}' && c <= '\u{FF60}' { return 2 }
   if c >= '\u{FFE0}' && c <= '\u{FFE6}' { return 2 }
+  if c >= '\u{2300}' && c <= '\u{2BFF}' { return emoji_symbol_width(c) }
+  if c >= '\u{16FE0}' && c <= '\u{18CFF}' { return 2 }
+  if c >= '\u{1B000}' && c <= '\u{1B2FF}' { return 2 }
+  if c == '\u{1F004}' || c == '\u{1F0CF}' || c == '\u{1F18E}' { return 2 }
+  if c >= '\u{1F191}' && c <= '\u{1F19A}' { return 2 }
+  if c >= '\u{1F200}' && c <= '\u{1F64F}' { return 2 }
+  if c >= '\u{1F680}' && c <= '\u{1F6FF}' { return 2 }
+  if c >= '\u{1F7E0}' && c <= '\u{1F7EB}' { return 2 }
+  if c >= '\u{1F90C}' && c <= '\u{1F9FF}' { return 2 }
+  if c >= '\u{1FA70}' && c <= '\u{1FAFF}' { return 2 }
   if c >= '\u{20000}' && c <= '\u{3FFFD}' { return 2 }
   1
 }
 
+// Symbols in U+2300..U+2BFF with East Asian Width W (emoji presentation).
+fn emoji_symbol_width(c: Char) -> Int {
+  let wide = c == '\u{231A}' || c == '\u{231B}' || c == '\u{2329}' || c == '\u{232A}' ||
+    (c >= '\u{23E9}' && c <= '\u{23EC}') || c == '\u{23F0}' || c == '\u{23F3}' ||
+    c == '\u{25FD}' || c == '\u{25FE}' || c == '\u{2614}' || c == '\u{2615}' ||
+    (c >= '\u{2648}' && c <= '\u{2653}') || c == '\u{267F}' || c == '\u{2693}' ||
+    c == '\u{26A1}' || c == '\u{26AA}' || c == '\u{26AB}' || c == '\u{26BD}' ||
+    c == '\u{26BE}' || c == '\u{26C4}' || c == '\u{26C5}' || c == '\u{26CE}' ||
+    c == '\u{26D4}' || c == '\u{26EA}' || c == '\u{26F2}' || c == '\u{26F3}' ||
+    c == '\u{26F5}' || c == '\u{26FA}' || c == '\u{26FD}' || c == '\u{2705}' ||
+    c == '\u{270A}' || c == '\u{270B}' || c == '\u{2728}' || c == '\u{274C}' ||
+    c == '\u{274E}' || (c >= '\u{2753}' && c <= '\u{2755}') || c == '\u{2757}' ||
+    (c >= '\u{2795}' && c <= '\u{2797}') || c == '\u{27B0}' || c == '\u{27BF}' ||
+    c == '\u{2B1B}' || c == '\u{2B1C}' || c == '\u{2B50}' || c == '\u{2B55}'
+  if wide { 2 } else { 1 }
+}
+
+// Columns a terminal uses for `s`. A character joined to the previous one
+// with ZERO WIDTH JOINER (an emoji ZWJ sequence such as a family) adds no
+// further width.
 pub fn display_width(s: String) -> Int {
   let mut width = 0
+  let mut joined = false
   for c in s.chars() {
-    width += char_display_width(c)
+    if joined {
+      joined = false
+    } else {
+      width += char_display_width(c)
+    }
+    if c == '\u{200D}' { joined = true }
   }
   width
 }

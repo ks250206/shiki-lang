@@ -1,0 +1,11 @@
+(3, 7, 7, 11, 4, 4, Some(3))
+Some("21.5")
+[(3, 7), (11, 13)]
+Ok("b@a d@c")
+Ok("$2@$1 $2@$1")
+Ok("on 05/2024 $ and 2025-06")
+Ok("a1 b2 c3")
+Ok(2000)
+[null,null,1.0,-0.0,0.1,3]
+Ok(List([Null, Null, Float(1), Float(-0), Float(0.1), Int(3)]))
+Ok(Float(2))

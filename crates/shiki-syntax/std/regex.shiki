@@ -1,9 +1,18 @@
 module std.regex
 
+// `start` and `end` count Unicode scalar values, like `String.find` and
+// `String.substring`, so `text.substring(m.start, m.end)` is the match.
+// `byte_start` and `byte_end` are the UTF-8 byte offsets.
 pub struct Match {
   pub text: String,
   pub start: Int,
   pub end: Int,
+  pub byte_start: Int,
+  pub byte_end: Int,
+}
+
+fn to_match(m: (String, Int, Int, Int, Int)) -> Match {
+  Match { text: m.0, start: m.1, end: m.2, byte_start: m.3, byte_end: m.4 }
 }
 
 pub fn escape(literal: String) -> Result[String, String] {
@@ -24,14 +33,14 @@ pub fn find_all(pattern: String, text: String) -> Result[Array[String], String] 
 
 pub fn find_span(pattern: String, text: String) -> Result[Option[Match], String] {
   match Regex.find_span(pattern, text)? {
-    Some(m) => Ok(Some(Match { text: m.0, start: m.1, end: m.2 })),
+    Some(m) => Ok(Some(to_match(m))),
     None => Ok(None),
   }
 }
 
 pub fn find_all_spans(pattern: String, text: String) -> Result[Array[Match], String] {
   let raw = Regex.find_all_spans(pattern, text)?
-  Ok(raw.iter().map(fn(m: (String, Int, Int)) { Match { text: m.0, start: m.1, end: m.2 } }).collect())
+  Ok(raw.iter().map(fn(m: (String, Int, Int, Int, Int)) { to_match(m) }).collect())
 }
 
 pub fn replace(pattern: String, text: String, replacement: String) -> Result[String, String] {
@@ -40,6 +49,30 @@ pub fn replace(pattern: String, text: String, replacement: String) -> Result[Str
 
 pub fn replace_all(pattern: String, text: String, replacement: String) -> Result[String, String] {
   Regex.replace_all(pattern, text, replacement)
+}
+
+// Like `replace`, but the replacement is a template: `$1` or `${1}` is a
+// numbered group, `${name}` a named group, `$$` a literal `$`. A group that
+// did not participate expands to "".
+pub fn replace_expand(pattern: String, text: String, template: String) -> Result[String, String] {
+  Regex.replace_expand(pattern, text, template)
+}
+
+// `replace_expand` for every match.
+pub fn replace_all_expand(pattern: String, text: String, template: String) -> Result[String, String] {
+  Regex.replace_all_expand(pattern, text, template)
+}
+
+// Replace every match with `f(groups)`, where `groups[0]` is the whole match
+// and `groups[i]` the i-th group (None when it did not participate).
+pub fn replace_all_with(pattern: String, text: String, f: fn(Array[Option[String]]) -> String) -> Result[String, String] {
+  let (pieces, tail) = Regex.segments(pattern, text)?
+  let mut out: Array[String] = []
+  for piece in pieces {
+    out = out.push(piece.0)
+    out = out.push(f(piece.1))
+  }
+  Ok(out.push(tail).join(""))
 }
 
 pub fn capture(pattern: String, text: String, group: Int) -> Result[Option[String], String] {
@@ -64,6 +97,8 @@ pub fn split(pattern: String, text: String) -> Result[Array[String], String] {
 
 impl Match {
   // UTF-8 byte length of the matched span (matching String.byte_len).
-  pub fn byte_len(self: Self) -> Int { self.end - self.start }
+  pub fn byte_len(self: Self) -> Int { self.byte_end - self.byte_start }
+  // Unicode scalar length of the matched span (matching String.len).
+  pub fn len(self: Self) -> Int { self.end - self.start }
   pub fn is_empty(self: Self) -> Bool { self.start == self.end }
 }

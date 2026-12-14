@@ -329,13 +329,33 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         "Regex.escape" => (vec![Str], Str),
         "Regex.is_match" => (vec![Str, Str], Bool),
         "Regex.find" => (vec![Str, Str], Ty::Option(Box::new(Str))),
+        // (text, start, end, byte_start, byte_end); positions in scalars.
         "Regex.find_span" => (
             vec![Str, Str],
-            Ty::Option(Box::new(Ty::Named(TUPLE.into(), vec![Str, Int, Int]))),
+            Ty::Option(Box::new(Ty::Named(
+                TUPLE.into(),
+                vec![Str, Int, Int, Int, Int],
+            ))),
         ),
         "Regex.find_all_spans" => (
             vec![Str, Str],
-            Array(Box::new(Ty::Named(TUPLE.into(), vec![Str, Int, Int]))),
+            Array(Box::new(Ty::Named(
+                TUPLE.into(),
+                vec![Str, Int, Int, Int, Int],
+            ))),
+        ),
+        "Regex.segments" => (
+            vec![Str, Str],
+            Ty::Named(
+                TUPLE.into(),
+                vec![
+                    Array(Box::new(Ty::Named(
+                        TUPLE.into(),
+                        vec![Str, Array(Box::new(Ty::Option(Box::new(Str))))],
+                    ))),
+                    Str,
+                ],
+            ),
         ),
         "Regex.captures" => (
             vec![Str, Str],
@@ -348,7 +368,9 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         "Regex.capture" => (vec![Str, Str, Int], Ty::Option(Box::new(Str))),
         "Regex.capture_named" => (vec![Str, Str, Str], Ty::Option(Box::new(Str))),
         "Regex.split" | "Regex.find_all" => (vec![Str, Str], Array(Box::new(Str))),
-        "Regex.replace" | "Regex.replace_all" => (vec![Str, Str, Str], Str),
+        "Regex.replace" | "Regex.replace_all" | "Regex.replace_expand" | "Regex.replace_all_expand" => {
+            (vec![Str, Str, Str], Str)
+        }
         "Bytes.utf8"
         | "Bytes.to_latin1"
         | "Bytes.to_windows1252"

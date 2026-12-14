@@ -1,12 +1,26 @@
-//! Bound compilation, repeated searches and expansion independently. Replacement
-//! is literal, so untrusted text cannot be interpreted as capture references.
+//! Bound compilation, repeated searches and expansion independently. `replace`
+//! and `replace_all` insert the replacement literally, so untrusted text cannot
+//! be interpreted as capture references; only the `*_expand` forms read `$1`
+//! and `${name}` (ADR 0134). Positions are Unicode scalar values, like the
+//! String API; byte offsets are reported separately.
 use super::{Data, int, string, text};
 use crate::value::Value as V;
 use regex::{Regex, RegexBuilder};
 use shiki_syntax::{Fallible, Literal, Span, TUPLE};
 use std::cell::RefCell;
 
-const LIMIT: usize = 65536;
+/// Subject, replacement and output size in bytes (16 MiB; 1 MiB on wasm).
+const LIMIT: usize = if cfg!(target_family = "wasm") {
+    1 << 20
+} else {
+    16 << 20
+};
+/// Matches, captures or split pieces one call returns.
+const MATCHES: usize = if cfg!(target_family = "wasm") {
+    65_536
+} else {
+    1 << 20
+};
 const CACHE_CAPACITY: usize = 64;
 
 thread_local! {
@@ -58,7 +72,10 @@ fn run(name: &str, args: &[V], span: Span) -> Data<V> {
     }
     let pattern = text(&args[0]);
     let subject = text(&args[1]);
-    let replacement = if matches!(name, "Regex.replace_all" | "Regex.replace") {
+    let replacement = if matches!(
+        name,
+        "Regex.replace_all" | "Regex.replace" | "Regex.replace_expand" | "Regex.replace_all_expand"
+    ) {
         text(&args[2])
     } else {
         ""
@@ -80,7 +97,67 @@ fn run(name: &str, args: &[V], span: Span) -> Data<V> {
         }
         V::array(items, span).map_err(|d| d.message)
     };
+    // Scalar positions of successive (non-decreasing) byte offsets.
+    let mut cursor = (0usize, 0usize);
+    let mut scalar = |byte: usize| -> usize {
+        let (from_byte, from_char) = cursor;
+        let n = from_char + subject[from_byte..byte].chars().count();
+        cursor = (byte, n);
+        n
+    };
+    let mut span_tuple = |m: regex::Match<'_>| -> Data<V> {
+        let start = scalar(m.start());
+        let end = scalar(m.end());
+        tuple(vec![
+            string(m.as_str().into()),
+            int(start as i64),
+            int(end as i64),
+            int(m.start() as i64),
+            int(m.end() as i64),
+        ])
+    };
     match name {
+        "Regex.replace_expand" | "Regex.replace_all_expand" => {
+            let all = name == "Regex.replace_all_expand";
+            let mut output = String::new();
+            let mut start = 0;
+            for (i, caps) in regex.captures_iter(subject).enumerate() {
+                if !all && i == 1 {
+                    break;
+                }
+                if i >= MATCHES {
+                    return Err("regex match limit exceeded".into());
+                }
+                let m = caps.get(0).expect("group 0 always participates");
+                output.push_str(&subject[start..m.start()]);
+                caps.expand(replacement, &mut output);
+                if output.len() > LIMIT {
+                    return Err("regex output limit exceeded".into());
+                }
+                start = m.end();
+            }
+            if output.len() + subject.len() - start > LIMIT {
+                return Err("regex output limit exceeded".into());
+            }
+            output.push_str(&subject[start..]);
+            return Ok(string(output));
+        }
+        "Regex.segments" => {
+            // The text before each match with that match's groups, then the tail.
+            let mut items = vec![];
+            let mut start = 0;
+            for (i, caps) in regex.captures_iter(subject).enumerate() {
+                if i >= MATCHES {
+                    return Err("regex match limit exceeded".into());
+                }
+                let m = caps.get(0).expect("group 0 always participates");
+                let gap = string(subject[start..m.start()].into());
+                items.push(tuple(vec![gap, capture_group(caps)?])?);
+                start = m.end();
+            }
+            let items = V::array(items, span).map_err(|d| d.message)?;
+            return tuple(vec![items, string(subject[start..].into())]);
+        }
         "Regex.is_match" => return Ok(V::Lit(Literal::Bool(regex.is_match(subject)))),
         "Regex.replace" => {
             return match regex.find(subject) {
@@ -101,11 +178,7 @@ fn run(name: &str, args: &[V], span: Span) -> Data<V> {
         "Regex.find_span" => {
             return match regex.find(subject) {
                 Some(m) => {
-                    let t = tuple(vec![
-                        string(m.as_str().into()),
-                        int(m.start() as i64),
-                        int(m.end() as i64),
-                    ])?;
+                    let t = span_tuple(m)?;
                     V::variant("Some", vec![t], span).map_err(|d| d.message)
                 }
                 None => V::variant("None", vec![], span).map_err(|d| d.message),
@@ -114,14 +187,10 @@ fn run(name: &str, args: &[V], span: Span) -> Data<V> {
         "Regex.find_all_spans" => {
             let mut items = vec![];
             for (i, m) in regex.find_iter(subject).enumerate() {
-                if i >= 1024 {
+                if i >= MATCHES {
                     return Err("regex match limit exceeded".into());
                 }
-                items.push(tuple(vec![
-                    string(m.as_str().into()),
-                    int(m.start() as i64),
-                    int(m.end() as i64),
-                ])?);
+                items.push(span_tuple(m)?);
             }
             return V::array(items, span).map_err(|d| d.message);
         }
@@ -137,7 +206,7 @@ fn run(name: &str, args: &[V], span: Span) -> Data<V> {
         "Regex.captures_all" => {
             let mut items = vec![];
             for (i, caps) in regex.captures_iter(subject).enumerate() {
-                if i >= 1024 {
+                if i >= MATCHES {
                     return Err("regex match limit exceeded".into());
                 }
                 items.push(capture_group(caps)?);
@@ -147,10 +216,10 @@ fn run(name: &str, args: &[V], span: Span) -> Data<V> {
         "Regex.split" => {
             let parts: Vec<_> = regex
                 .split(subject)
-                .take(1026)
+                .take(MATCHES + 2)
                 .map(|s| string(s.into()))
                 .collect();
-            if parts.len() > 1025 {
+            if parts.len() > MATCHES + 1 {
                 return Err("regex match limit exceeded".into());
             }
             return V::array(parts, span).map_err(|d| d.message);
@@ -188,7 +257,7 @@ fn run(name: &str, args: &[V], span: Span) -> Data<V> {
     };
     let mut start = 0;
     for (i, m) in regex.find_iter(subject).enumerate() {
-        if i >= 1024 {
+        if i >= MATCHES {
             return Err("regex match limit exceeded".into());
         }
         if name == "Regex.find_all" {
