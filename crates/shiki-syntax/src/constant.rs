@@ -152,7 +152,7 @@ impl Evaluator<'_> {
     fn expr(&mut self, e: &Expr, depth: usize) -> Fallible<Literal> {
         use ExprKind::*;
         use Literal::*;
-        if depth > 256 {
+        if depth > crate::SYNTAX_HEIGHT_LIMIT {
             return Err(Diagnostic::new(
                 "SHK-C002",
                 e.span,

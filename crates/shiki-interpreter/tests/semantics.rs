@@ -811,3 +811,40 @@ fn nested_closures_infer_through_annotated_and_nullary_outer_closures() {
     }";
     assert_eq!(run(src).unwrap(), "[42, 42]\n[1, 2]\n  hi|\n");
 }
+
+#[test]
+fn long_flat_operator_chains_parse_check_and_run() {
+    // Each operator of a left-associative chain adds a tree level; 10,000
+    // terms stay within the syntax height limit (ADR 0117). The checker
+    // and evaluator walk the tree, so run on a stack as large as the CLI's.
+    let ints = vec!["1"; 10_000].join(" + ");
+    let words = vec!["\"ab\""; 3_000].join(" + ");
+    let tests = vec!["x > 0"; 2_000].join(" && ");
+    let source = format!(
+        "fn main() effects {{ Console }} {{\n  let x = {ints}\n  println(x)\n  println(({words}).len())\n  println({tests})\n}}"
+    );
+    let too_tall = format!(
+        "fn main() {{ let x = {} }}",
+        vec!["1"; shiki_syntax::SYNTAX_HEIGHT_LIMIT + 1].join(" + ")
+    );
+    let nested = format!(
+        "fn main() {{ let x = {}1{} }}",
+        "(".repeat(200),
+        ")".repeat(200)
+    );
+    let (out, tall, deep) = std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(move || {
+            (
+                run(&source).unwrap(),
+                parse(&too_tall).unwrap_err().message,
+                parse(&nested).unwrap_err().message,
+            )
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(out, "10000\n6000\ntrue\n");
+    assert_eq!(tall, "syntax tree depth limit exceeded");
+    assert_eq!(deep, "syntax nesting limit exceeded");
+}

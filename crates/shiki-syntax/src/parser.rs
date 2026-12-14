@@ -1516,13 +1516,13 @@ impl<'a> Parser<'a> {
         // Left-associated expressions grow the tree without making recursive parser calls.
         if self.build_cst {
             let node = Cst::new(kind, self.elements.split_off(mark));
-            if node.height > 256 {
+            if node.height > crate::SYNTAX_HEIGHT_LIMIT {
                 return self.error("syntax tree depth limit exceeded");
             }
             self.elements.push(Element::Node(node));
         } else {
             let height = 1 + self.heights.drain(mark..).max().unwrap_or(0);
-            if height > 256 {
+            if usize::from(height) > crate::SYNTAX_HEIGHT_LIMIT {
                 return self.error("syntax tree depth limit exceeded");
             }
             self.heights.push(height);
