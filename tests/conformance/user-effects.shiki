@@ -1,0 +1,59 @@
+// User effects on every target (ADR 0060, 0154).
+effect Price(item: String) -> Result[Int, String]
+effect Log(message: String)
+
+fn total() -> Result[Int, String] effects { Price } {
+  Ok(Price("tea")? + Price("cake")?)
+}
+
+fn menu(item: String) -> Result[Int, String] {
+  if item == "tea" { Ok(300) } else { Ok(450) }
+}
+
+// A handler that forwards the same operation to the next handler.
+fn discount(item: String) -> Result[Int, String] effects { Price } {
+  if item == "tea" { Ok(100) } else { Price(item) }
+}
+
+fn twice(f: fn(String) -> Result[Int, String] effects { Price }) -> Result[Int, String] effects { Price } {
+  Ok(f("tea")? + f("cake")?)
+}
+
+fn steps(n: Int) -> Int effects { Log } {
+  Log("start " + n.to_string())
+  let mut sum = 0
+  for i in 0..<n {
+    Log("step " + i.to_string())
+    sum += i
+  }
+  sum
+}
+
+fn main() effects { Console } {
+  println(Price.handle(total, menu))
+  println(Price.handle(total, fn(item: String) { Err("sold out: " + item) }))
+  println(Price.handle(fn() effects { Price } { Price.handle(total, discount) }, menu))
+  // The operation itself as a function value.
+  println(Price.handle(fn() effects { Price } { twice(Price) }, menu))
+  // A handler with its own effects and an operation inside a loop.
+  println(Log.handle(fn() effects { Log } { steps(3) }, fn(m: String) effects { Console } { println("log: " + m) }))
+  // Nested handlers of different operations see each other.
+  let nested = Log.handle(
+    fn() effects { Log } {
+      Price.handle(fn() effects { Log, Price } { Log("inner");
+          total()
+        }, fn(item: String) effects { Log } { Log("price " + item);
+          Ok(item.len())
+        })
+    },
+    fn(m: String) effects { Console } { println("outer log: " + m) },
+  )
+  println(nested)
+  // The handler is gone after an early exit from the body.
+  let failed = Price.handle(fn() -> Result[Int, String] effects { Price } {
+      let x = Price("x")?;
+      Ok(x + 1)
+    }, fn(item: String) { Err("no " + item) })
+  println(failed)
+  println(Price.handle(total, menu))
+}

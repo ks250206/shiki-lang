@@ -286,6 +286,8 @@ fn compare_execution_and_trap_spans() {
         "int-euclid",
         "aliasing-updates",
         "review-regressions",
+        "user-effects",
+        "direct-structs-quantities",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -316,6 +318,7 @@ fn compare_execution_and_trap_spans() {
         "bitfields",
         "prove-bitfields",
         "layouts/main",
+        "price",
     ] {
         compare(&root, &format!("examples/{fixture}.shiki"), true);
     }

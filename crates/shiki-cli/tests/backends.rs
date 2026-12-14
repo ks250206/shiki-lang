@@ -544,6 +544,14 @@ fn native_lowering_requires_a_closed_checked_program() {
     ] {
         assert_eq!(explain(program), None, "{program}");
     }
+    // Structs with array fields and `Quantity[F64, U]` values stay direct
+    // (ADR 0156); the differential test compares what they print.
+    assert_eq!(
+        explain(include_str!(
+            "../../../tests/conformance/direct-structs-quantities.shiki"
+        )),
+        None
+    );
     assert_eq!(
         explain(
             "fn adder(k: F64) -> fn(F64) -> F64 { fn(x: F64) { x + k } }\nfn main() effects { Console } { let f = adder(1.0); println(f(2.0)) }"

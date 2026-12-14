@@ -109,6 +109,15 @@ fn big_stack(main:fn()) {
     let thread = std::thread::Builder::new().stack_size(1 << 30).spawn(main);
     if let Err(panic) = thread.expect("main thread").join() { std::panic::resume_unwind(panic) }
 }
+// A quantity as Display shows it (value.rs): scientific notation outside
+// 1e-6..1e9, then the unit of its type.
+fn quantity(x:f64, unit:&str)->String {
+    if x != 0.0 && x.is_finite() && !(1e-6..1e9).contains(&x.abs()) {
+        format!("{x:e}{unit}")
+    } else {
+        format!("{x}{unit}")
+    }
+}
 fn integer(value:Option<i64>, at:&str)->i64 {
     value.unwrap_or_else(|| trap(at,"SHK-R001","integer overflow"))
 }

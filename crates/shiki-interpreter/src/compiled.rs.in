@@ -191,6 +191,40 @@ fn with_console(args: Vec<V>, d: usize, span: Span) -> Eval {
     let frame = CONSOLE.with_borrow_mut(|frames| frames.pop().unwrap());
     Ok(frame.finish(result, span)?)
 }
+thread_local! {
+    static HANDLERS: std::cell::RefCell<Vec<(&'static str, V)>> = const { std::cell::RefCell::new(vec![]) };
+}
+// `Op.handle(body, handler)` (ADR 0060, 0154): the handler is in scope while
+// the body runs, and removed however the body ends.
+fn handle_op(op: &'static str, mut a: Vec<V>, d: usize, span: Span) -> Eval {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HANDLERS.with_borrow_mut(|frames| frames.truncate(self.0));
+        }
+    }
+    let handler = a.pop().unwrap();
+    let _restore = HANDLERS.with_borrow_mut(|frames| {
+        let outer = Restore(frames.len());
+        frames.push((op, handler));
+        outer
+    });
+    Engine(d).apply(&a[0], vec![], span)
+}
+// `Op(args)` runs the innermost handler of `Op` without it, so that the same
+// operation inside the handler forwards to the next one.
+fn perform(op: &str, a: Vec<V>, d: usize, span: Span) -> Eval {
+    let found = HANDLERS.with_borrow_mut(|frames| {
+        let i = frames.iter().rposition(|(name, _)| *name == op)?;
+        Some((i, frames.remove(i)))
+    });
+    let Some((i, frame)) = found else {
+        return Err(Diagnostic::new("SHK-E001", span, format!("unhandled operation {op}")).into());
+    };
+    let result = Engine(d).apply(&frame.1, a, span);
+    HANDLERS.with_borrow_mut(|frames| frames.insert(i.min(frames.len()), frame));
+    result
+}
 fn echo(a: Vec<V>, newline: bool, stderr: bool, d: usize, span: Span) -> Eval {
     use std::io::Write;
     if let Some(mut frame) = CONSOLE.with_borrow_mut(|frames| frames.pop()) {

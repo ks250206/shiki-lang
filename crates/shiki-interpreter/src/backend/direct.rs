@@ -16,14 +16,48 @@ fn scalar(ty: &Ty) -> Option<&'static str> {
         Ty::Char => "char",
         Ty::String => "String",
         Ty::Unit => "()",
+        // A quantity's unit is static: its value is the F64 in SI units
+        // (ADR 0156).
+        _ if unit(ty).is_some() => "f64",
         _ => return None,
     })
 }
 
+/// The unit a quantity prints after its value (empty for a ratio of like
+/// quantities), for a `Quantity[F64, U]` outside a shifted temperature scale.
+fn unit(ty: &Ty) -> Option<String> {
+    let Ty::Numeric(shiki_syntax::Numeric::Quantity(d)) = ty else {
+        return None;
+    };
+    if d.origin.is_some() {
+        return None;
+    }
+    Some(if d.exponents == [0; 7] {
+        String::new()
+    } else {
+        format!(" {d}")
+    })
+}
+
+/// Types whose Rust value prints as Shiki prints it.
+fn printable(ty: &Ty) -> bool {
+    matches!(ty, Ty::Int | Ty::F64 | Ty::Bool | Ty::Char | Ty::String)
+}
+
+/// A value of a printable type or a quantity as text, as `println` shows it.
+fn shown(ty: &Ty, value: &str) -> Option<String> {
+    if printable(ty) {
+        return Some(format!("{value}.to_string()"));
+    }
+    Some(format!("quantity({value},{:?})", unit(ty)?))
+}
+
 thread_local! {
     /// The flat structs of the program being lowered: every field a direct
-    /// scalar, in field (name) order. A row is a Rust tuple in this order,
-    /// and a `Soa[T]` a tuple of one `Rc<Vec<_>>` column per field (ADR 0109).
+    /// value (a scalar, an array, a tuple or another flat struct), in field
+    /// (name) order. A row is a Rust tuple in this order, and a `Soa[T]` of
+    /// a struct with scalar fields a tuple of one `Rc<Vec<_>>` column per
+    /// field (ADR 0109, 0156).
     static FLAT: RefCell<HashMap<String, Vec<(String, Ty)>>> = RefCell::new(HashMap::new());
 }
 
@@ -33,7 +67,7 @@ struct FlatScope;
 impl FlatScope {
     fn enter(checked: &Checked<'_>) -> Self {
         let globals = &checked.globals;
-        let flat = globals
+        let candidates: Vec<(String, Vec<(String, Ty)>)> = globals
             .records
             .iter()
             .filter(|(name, fields)| {
@@ -44,9 +78,7 @@ impl FlatScope {
                     && !globals.guarded(name)
                     && crate::value::exact_kind(name).is_none()
                     && (1..=12).contains(&fields.len())
-                    && fields
-                        .iter()
-                        .all(|(k, t)| !k.starts_with('@') && scalar(t).is_some())
+                    && fields.iter().all(|(k, _)| !k.starts_with('@'))
             })
             .map(|(name, fields)| {
                 let mut fields: Vec<_> =
@@ -55,7 +87,23 @@ impl FlatScope {
                 (name.clone(), fields)
             })
             .collect();
-        FLAT.with(|f| *f.borrow_mut() = flat);
+        // Admit a struct once each field is a direct value given the structs
+        // already admitted, so a struct that contains itself never is.
+        FLAT.with(|f| f.borrow_mut().clear());
+        loop {
+            let admitted: Vec<_> = candidates
+                .iter()
+                .filter(|(name, fields)| {
+                    FLAT.with(|f| !f.borrow().contains_key(name))
+                        && fields.iter().all(|(_, t)| stored(t))
+                })
+                .cloned()
+                .collect();
+            if admitted.is_empty() {
+                break;
+            }
+            FLAT.with(|f| f.borrow_mut().extend(admitted));
+        }
         Self
     }
 }
@@ -89,8 +137,23 @@ fn slot(ty: &Ty, field: &str) -> Option<usize> {
 /// A flat struct row as a Rust tuple type.
 fn row(ty: &Ty) -> Option<String> {
     let fields = flat(ty)?;
-    let items: Vec<_> = fields.iter().map(|(_, t)| scalar(t).unwrap()).collect();
+    let items = fields
+        .iter()
+        .map(|(_, t)| repr(t))
+        .collect::<Option<Vec<_>>>()?;
     Some(format!("({},)", items.join(",")))
+}
+
+/// Whether a struct field of this type has a direct representation. Function
+/// values stay out: Rust closures have no common type to store.
+fn stored(ty: &Ty) -> bool {
+    !matches!(ty, Ty::Function(..)) && repr(ty).is_some()
+}
+
+/// The fields of a flat struct whose every field is a scalar, the rows a
+/// `Soa` can split into columns (ADR 0109).
+fn columns(ty: &Ty) -> Option<Vec<(String, Ty)>> {
+    flat(ty).filter(|fields| fields.iter().all(|(_, t)| scalar(t).is_some()))
 }
 
 fn repr(ty: &Ty) -> Option<String> {
@@ -103,7 +166,7 @@ fn repr(ty: &Ty) -> Option<String> {
         // array of rows, outside the direct subset.
         Ty::Sized(item, dims) if dims.len() == 1 => Some(format!("Rc<Vec<{}>>", scalar(item)?)),
         Ty::Soa(item) => {
-            let columns: Vec<_> = flat(item)?
+            let columns: Vec<_> = columns(item)?
                 .iter()
                 .map(|(_, t)| format!("Rc<Vec<{}>>", scalar(t).unwrap()))
                 .collect();
@@ -451,10 +514,17 @@ impl Direct<'_> {
                     && !self.functions.contains_key(n.text.as_str()) =>
             {
                 let arg = self.checked.type_at(a[0].span)?;
-                if !matches!(arg, Ty::Int | Ty::F64 | Ty::Bool | Ty::Char | Ty::String) {
+                if let Some(unit) = unit(arg) {
+                    format!(
+                        "emit(quantity({},{unit:?}), {}, {at})",
+                        self.expr(&a[0])?,
+                        n.text == "println"
+                    )
+                } else if printable(arg) {
+                    format!("emit({}, {}, {at})", self.expr(&a[0])?, n.text == "println")
+                } else {
                     return None;
                 }
-                format!("emit({}, {}, {at})", self.expr(&a[0])?, n.text == "println")
             }
             Call(n, a) if n.text == TUPLE => {
                 let items = a.iter().map(|x| self.expr(x)).collect::<Option<Vec<_>>>()?;
@@ -622,6 +692,15 @@ impl Direct<'_> {
                     self.expr(x)?
                 )
             }
+            // `Quantity[F64, U](x)` (ADR 0156).
+            Construct(shiki_syntax::Numeric::Quantity(_), x, false) => {
+                unit(ty)?;
+                self.expr(x)?
+            }
+            // As the runtime scales a quantity by -1.
+            Unary(op, x) if op == "-" && unit(ty).is_some() => {
+                format!("(({}) * -1.0)", self.expr(x)?)
+            }
             Unary(op, x) if op == "-" && ty == &Ty::Int => {
                 format!("integer(({}).checked_neg(), {at})", self.expr(x)?)
             }
@@ -707,6 +786,10 @@ impl Direct<'_> {
                         format!("fmath::{}({})", name.text, self.expr(a)?)
                     }
                     ("ln", Ty::F64) => format!("fmath::log({})", self.expr(a)?),
+                    ("value", q) if unit(q).is_some() => self.expr(a)?,
+                    ("abs" | "sqrt" | "is_finite", q) if unit(q).is_some() => {
+                        format!("({}).{}()", self.expr(a)?, name.text)
+                    }
                     (
                         "abs" | "sqrt" | "round" | "floor" | "ceil" | "trunc" | "signum"
                         | "is_finite",
@@ -772,6 +855,16 @@ impl Direct<'_> {
             Method(a, name, args) if args.len() == 1 => {
                 let receiver = self.checked.type_at(a.span)?;
                 match (name.text.as_str(), receiver) {
+                    ("min", q) if unit(q).is_some() => format!(
+                        "{{let x={};let y={};if x.is_nan()||y<x{{y}}else{{x}}}}",
+                        self.expr(a)?,
+                        self.expr(&args[0])?
+                    ),
+                    ("max", q) if unit(q).is_some() => format!(
+                        "{{let x={};let y={};if x.is_nan()||y>x{{y}}else{{x}}}}",
+                        self.expr(a)?,
+                        self.expr(&args[0])?
+                    ),
                     ("min", Ty::F64) => format!(
                         "{{let x={};let y={};if x.is_nan()||y<x{{y}}else{{x}}}}",
                         self.expr(a)?,
@@ -966,10 +1059,7 @@ impl Direct<'_> {
             let ty = self.checked.type_at(value.span)?;
             let value = format!("arg{i}");
             if item.is_empty() {
-                if !matches!(ty, Ty::Int | Ty::F64 | Ty::Bool | Ty::Char | Ty::String) {
-                    return None;
-                }
-                write!(code, "append(&mut s,&{value}.to_string(),{at});").unwrap();
+                write!(code, "append(&mut s,&{},{at});", shown(ty, &value)?).unwrap();
                 continue;
             }
             let spec = item.strip_prefix(":.")?;
@@ -1058,8 +1148,8 @@ impl Direct<'_> {
                 },
             ) if crate::value::is_comparison(op) => {
                 let shown = |ty: &Ty| match ty {
-                    Ty::Array(item) => scalar(item).is_some(),
-                    _ => scalar(ty).is_some(),
+                    Ty::Array(item) => scalar(item).is_some() && unit(item).is_none(),
+                    _ => scalar(ty).is_some() && unit(ty).is_none(),
                 };
                 if !shown(self.checked.type_at(l.span)?) {
                     return self.miss(e.span, "an assertion comparing compound values");
@@ -1200,7 +1290,7 @@ impl Direct<'_> {
 
 /// Row `j` of the Soa `s` as a tuple expression (ADR 0109).
 fn soa_row(item: &Ty, s: &str, j: &str) -> Option<String> {
-    let items: Vec<_> = (0..flat(item)?.len())
+    let items: Vec<_> = (0..columns(item)?.len())
         .map(|k| format!("{s}.{k}[{j}].clone()"))
         .collect();
     Some(format!("({},)", items.join(",")))
@@ -1209,7 +1299,7 @@ fn soa_row(item: &Ty, s: &str, j: &str) -> Option<String> {
 /// Append the row `r` to the Soa place `s`, copying only shared columns.
 fn soa_push(item: &Ty, s: &str, r: &str) -> Option<String> {
     let mut code = String::new();
-    for k in 0..flat(item)?.len() {
+    for k in 0..columns(item)?.len() {
         write!(code, "Rc::make_mut(&mut {s}.{k}).push({r}.{k});").unwrap();
     }
     Some(code)
@@ -1222,7 +1312,7 @@ impl Direct<'_> {
         let Ty::Soa(item) = ty else {
             return None;
         };
-        let fields = flat(item)?;
+        let fields = columns(item)?;
         let n = fields.len();
         let columns = |each: &dyn Fn(usize) -> String| -> String {
             let items: Vec<_> = (0..n).map(each).collect();
@@ -1298,7 +1388,7 @@ impl Direct<'_> {
                     "{{let i={i};offset(i,{id}.0.len(),{at});let rhs={};let j=offset(i,{id}.0.len(),{at});",
                     self.expr(rhs)?
                 );
-                for k in 0..flat(item)?.len() {
+                for k in 0..columns(item)?.len() {
                     write!(code, "Rc::make_mut(&mut {id}.{k})[j]=rhs.{k};").unwrap();
                 }
                 code.push('}');
@@ -1314,9 +1404,11 @@ impl Direct<'_> {
                     f.text
                 )
             }
-            // `xs.f[i] = v` and `xs[i].f = v` write one column element.
+            // `xs.f[i] = v` and `xs[i].f = v` write one column element, and
+            // `p.f[i] = v` one element of an array field (ADR 0156).
             (Ty::Soa(_), [Place::Field(f), Place::Index(i)])
-            | (Ty::Soa(_), [Place::Index(i), Place::Field(f)]) => {
+            | (Ty::Soa(_), [Place::Index(i), Place::Field(f)])
+            | (Ty::Named(..), [Place::Field(f), Place::Index(i)]) => {
                 let k = slot(owner, &f.text)?;
                 let (i, at) = index(i)?;
                 let old = if op == "=" {
@@ -1446,6 +1538,12 @@ fn binary(ty: &Ty, op: &str, a: &str, b: &str, span: Span) -> Option<String> {
         return Some(format!(
             "{{let a={a};let b={b};{zero}integer(a.{checked}(b),{at})}}"
         ));
+    }
+    if unit(ty).is_some() && matches!(op, "+" | "-" | "*" | "/") {
+        // The checker admits `+` and `-` only between quantities, and the
+        // runtime multiplies and divides a quantity and an F64 in operand
+        // order (science.rs).
+        return Some(format!("(({a}) {op} ({b}))"));
     }
     match (ty, op) {
         (Ty::String, "+") => Some(format!("(({a}) + &({b}))")),

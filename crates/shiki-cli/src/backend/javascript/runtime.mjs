@@ -52,7 +52,7 @@ let entered = "0:0:0";
 function enter(parent, span) {
   if (parent.depth >= CALL_LIMIT) fail(span, "SHK-R005", "call depth limit exceeded");
   entered = span;
-  return { parent, depth: parent.depth + 1, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host, span };
+  return { parent, depth: parent.depth + 1, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host, operations: parent.operations, span };
 }
 function leave(parent, result) {
   entered = parent.span ?? "0:0:0";
@@ -88,6 +88,26 @@ function withConsole(ctx, span, body, handler) {
       };
   const result = invoke({ ...ctx, emit, error: emit }, body, span);
   return handler ? result : variant("@tuple", [result, output], span);
+}
+// User effects (ADR 0060, 0154). `ctx.operations` maps each operation to
+// its innermost handler and the handlers outside it; a handler runs without
+// its own entry, so the same operation inside it forwards outward.
+function handleOperation(ctx, op, span, body, handler) {
+  const outer = ctx.operations?.get(op);
+  const operations = new Map(ctx.operations ?? []);
+  operations.set(op, { handler, outer });
+  return invoke({ ...ctx, operations }, body, span);
+}
+function perform(ctx, op, span, args) {
+  const frame = ctx.operations?.get(op);
+  if (!frame) fail(span, "SHK-E001", "unhandled operation " + op);
+  const operations = new Map(ctx.operations);
+  if (frame.outer) operations.set(op, frame.outer);
+  else operations.delete(op);
+  return invoke({ ...ctx, operations }, frame.handler, span, ...args);
+}
+function operation(op, span) {
+  return (ctx, ...args) => perform(ctx, op, span, args);
 }
 let writeError = text => {
   if (typeof process !== "undefined" && process.stderr?.write) process.stderr.write(text);
