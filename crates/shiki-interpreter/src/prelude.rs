@@ -23,17 +23,22 @@ pub const METHODS: &[&str] = &[
     "bottom_k",
     "bottom_k_by_key",
     "byte_len",
+    "cbrt",
     "ceil",
     "chain",
     "chars",
+    "checked_abs",
     "checked_add",
     "checked_div",
     "checked_mul",
+    "checked_neg",
+    "checked_pow",
     "checked_rem",
     "checked_sub",
     "chunks",
     "clamp",
     "collect",
+    "collect_string",
     "concat",
     "contains",
     "contains_key",
@@ -43,9 +48,11 @@ pub const METHODS: &[&str] = &[
     "count",
     "count_ones",
     "count_zeros",
+    "cycle",
     "dedup",
     "difference",
     "div",
+    "div_euclid",
     "ends_with",
     "entries",
     "enumerate",
@@ -56,17 +63,21 @@ pub const METHODS: &[&str] = &[
     "extend",
     "fft",
     "file_name",
+    "fill",
     "filter",
     "filter_map",
     "find",
     "find_map",
     "first",
     "flat_map",
+    "flatten",
     "floor",
     "fold",
+    "for_each",
     "format",
     "front",
     "get",
+    "get_or",
     "grad",
     "group_by_key",
     "hvp",
@@ -89,15 +100,19 @@ pub const METHODS: &[&str] = &[
     "is_ascii_uppercase",
     "is_ascii_whitespace",
     "is_digit",
+    "is_disjoint",
     "is_empty",
     "is_err",
     "is_finite",
+    "is_infinite",
     "is_lowercase",
+    "is_nan",
     "is_none",
     "is_numeric",
     "is_ok",
     "is_permutation_of",
     "is_some",
+    "is_sorted",
     "is_subset",
     "is_superset",
     "is_uppercase",
@@ -115,10 +130,14 @@ pub const METHODS: &[&str] = &[
     "log2",
     "map",
     "map_err",
+    "map_values",
     "max",
+    "max_by",
     "max_by_key",
     "max_key",
+    "merge",
     "min",
+    "min_by",
     "min_by_key",
     "min_key",
     "mul",
@@ -146,7 +165,9 @@ pub const METHODS: &[&str] = &[
     "reachable",
     "reduce",
     "relu",
+    "rem_euclid",
     "remove",
+    "remove_at",
     "repeat",
     "replace",
     "replacen",
@@ -159,7 +180,10 @@ pub const METHODS: &[&str] = &[
     "round",
     "rsplit_once",
     "saturating_add",
+    "saturating_mul",
+    "saturating_sub",
     "scale",
+    "scan",
     "second_derivative",
     "select",
     "set",
@@ -175,6 +199,7 @@ pub const METHODS: &[&str] = &[
     "sort_by_key",
     "sorted",
     "split",
+    "split_at",
     "split_once",
     "split_whitespace",
     "splitn",
@@ -188,6 +213,7 @@ pub const METHODS: &[&str] = &[
     "sub",
     "substring",
     "sum",
+    "swap",
     "swap_bytes",
     "symmetric_difference",
     "take",
@@ -196,6 +222,8 @@ pub const METHODS: &[&str] = &[
     "tanh",
     "to_array",
     "to_bf16",
+    "to_bits",
+    "to_char",
     "to_deque",
     "to_digit",
     "to_f16",
@@ -217,6 +245,7 @@ pub const METHODS: &[&str] = &[
     "to_sorted_map",
     "to_sorted_set",
     "to_string",
+    "to_string_radix",
     "to_u128",
     "to_u16",
     "to_u32",
@@ -238,12 +267,18 @@ pub const METHODS: &[&str] = &[
     "unwrap",
     "unwrap_or",
     "unwrap_or_else",
+    "unzip",
+    "update",
+    "upsert",
     "value_and_grad",
     "values",
     "windows",
     "with",
     "with_bit",
     "wrapping_add",
+    "wrapping_mul",
+    "wrapping_neg",
+    "wrapping_sub",
     "zip",
 ];
 
@@ -271,10 +306,19 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
     for constant in ["F64.PI", "F64.E"] {
         api.insert(constant.into(), "F64".into());
     }
+    for (ty, limit) in FLOAT_LIMITS
+        .iter()
+        .flat_map(|limit| ["F64", "F32"].map(|ty| (ty, limit)))
+    {
+        api.insert(format!("{ty}.{limit}"), ty.into());
+    }
     api.insert(
         "Char.from_int".into(),
         Ty::pure_fn(vec![Int], Box::new(Ty::Option(Box::new(Ty::Char)))).to_string(),
     );
+    for (name, signature) in statics(|n| Ty::Param(n.into())) {
+        api.insert(name.into(), signature.to_string());
+    }
     let widths = || {
         Width::ALL
             .iter()
@@ -363,6 +407,34 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
             .unwrap()
             .to_string(),
     );
+    let nested = [
+        Array(Box::new(Array(param("T")))),
+        Iterator(Box::new(Array(param("T")))),
+        Iterator(Box::new(Iterator(param("T")))),
+    ];
+    for receiver in nested {
+        api.insert(
+            format!("{receiver}.flatten"),
+            signature(&receiver, "flatten", |_| unreachable!())
+                .unwrap()
+                .to_string(),
+        );
+    }
+    api.insert(
+        format!("{pairs}.unzip"),
+        signature(&pairs, "unzip", |_| unreachable!())
+            .unwrap()
+            .to_string(),
+    );
+    for text in [Ty::Char, Ty::String] {
+        let iter = Iterator(Box::new(text));
+        api.insert(
+            format!("{iter}.collect_string"),
+            signature(&iter, "collect_string", |_| unreachable!())
+                .unwrap()
+                .to_string(),
+        );
+    }
     let mask = Array(Box::new(Bool));
     api.insert(
         format!("{mask}.select"),
@@ -388,14 +460,55 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
             }
         }
         let array = Array(Box::new(element));
-        api.insert(
-            format!("{array}.sorted"),
-            signature(&array, "sorted", |_| unreachable!())
-                .unwrap()
-                .to_string(),
-        );
+        for name in ["sorted", "is_sorted"] {
+            api.insert(
+                format!("{array}.{name}"),
+                signature(&array, name, |_| unreachable!())
+                    .unwrap()
+                    .to_string(),
+            );
+        }
     }
     api
+}
+
+/// Named limits of `F64` and `F32` (ADR 0115), as `F64.MAX`.
+pub const FLOAT_LIMITS: [&str; 7] = [
+    "MAX",
+    "MIN",
+    "MIN_POSITIVE",
+    "EPSILON",
+    "INFINITY",
+    "NEG_INFINITY",
+    "NAN",
+];
+
+/// Built-in static functions of prelude types (ADR 0115). `fresh` makes
+/// each type parameter; a callback is pure here and effect-polymorphic in
+/// the checker, as for the receiver methods.
+pub(crate) fn statics(mut fresh: impl FnMut(&str) -> Ty) -> Vec<(&'static str, Ty)> {
+    let t = fresh("T");
+    vec![
+        (
+            "Array.filled",
+            Ty::pure_fn(vec![Int, t.clone()], Box::new(Array(Box::new(t.clone())))),
+        ),
+        (
+            "Array.from_fn",
+            Ty::pure_fn(
+                vec![Int, Ty::pure_fn(vec![Int], Box::new(t.clone()))],
+                Box::new(Array(Box::new(t))),
+            ),
+        ),
+        (
+            "Int.parse_radix",
+            Ty::pure_fn(vec![Ty::String, Int], Box::new(Ty::Option(Box::new(Int)))),
+        ),
+        (
+            "F64.from_bits",
+            Ty::pure_fn(vec![Ty::Fixed(Width::U64)], Box::new(Ty::F64)),
+        ),
+    ]
 }
 
 /// A full-column-rank M×N system maps M or M×P to N or N×P.
@@ -461,8 +574,10 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (
             Ty::F64,
             "floor" | "ceil" | "round" | "trunc" | "tan" | "asin" | "acos" | "atan" | "sinh"
-            | "cosh" | "log2" | "log10" | "signum",
+            | "cosh" | "log2" | "log10" | "signum" | "cbrt",
         ) => (vec![], Ty::F64),
+        (Ty::Narrow(_) | Ty::F64, "is_nan" | "is_infinite") => (vec![], Bool),
+        (Ty::F64, "to_bits") => (vec![], Ty::Fixed(Width::U64)),
         (Ty::F64, "min" | "max" | "pow" | "atan2" | "hypot") => (vec![Ty::F64], Ty::F64),
         (Ty::F64, "clamp") => (vec![Ty::F64, Ty::F64], Ty::F64),
         (Ty::F64, "powi") => (vec![Int], Ty::F64),
@@ -649,7 +764,23 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             Int | Ty::Fixed(_),
             "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem",
         ) => (vec![ty.clone()], Ty::Option(Box::new(ty.clone()))),
-        (Int | Ty::Fixed(_), "wrapping_add" | "saturating_add") => (vec![ty.clone()], ty.clone()),
+        (
+            Int | Ty::Fixed(_),
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add" | "saturating_sub"
+            | "saturating_mul" | "rem_euclid" | "div_euclid",
+        ) => (vec![ty.clone()], ty.clone()),
+        // Integer helpers (ADR 0115). `abs` and `pow` on a fixed width trap
+        // on overflow (SHK-R001) like the operators; the checked forms do not.
+        (Int | Ty::Fixed(_), "wrapping_neg" | "signum") | (Ty::Fixed(_), "abs") => {
+            (vec![], ty.clone())
+        }
+        (Ty::Fixed(_), "pow") => (vec![Int], ty.clone()),
+        (Int | Ty::Fixed(_), "checked_neg" | "checked_abs") => {
+            (vec![], Ty::Option(Box::new(ty.clone())))
+        }
+        (Int | Ty::Fixed(_), "checked_pow") => (vec![Int], Ty::Option(Box::new(ty.clone()))),
+        (Int | Ty::Fixed(_), "to_string_radix") => (vec![Int], Ty::String),
+        (Int, "to_char") => (vec![], Ty::Option(Box::new(Ty::Char))),
         // Width-aware bit methods (shiki_syntax::bit_method).
         (Int | Ty::Fixed(_), "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros") => {
             (vec![], Int)
@@ -663,12 +794,31 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         }
         (Ty::Option(t) | Ty::Result(t, _), "unwrap_or") => (vec![*t.clone()], *t.clone()),
         (Ty::String | Array(_) | Map(..) | Set(_), "is_empty") => (vec![], Bool),
-        (Array(t), "push") => (vec![*t.clone()], ty.clone()),
+        (Array(t), "push" | "fill") => (vec![*t.clone()], ty.clone()),
+        // Updates of an immutable Array (ADR 0115). Each returns the new
+        // value; a uniquely owned receiver is updated in place (ADR 0105).
+        // An index outside the array traps (SHK-R007), like `xs[i] = x`.
+        (Array(t), "insert") => (vec![Int, *t.clone()], ty.clone()),
+        (Array(_), "remove_at" | "rotate_left" | "rotate_right") => (vec![Int], ty.clone()),
+        (Array(_), "swap") => (vec![Int, Int], ty.clone()),
+        (Array(t), "pop") => (
+            vec![],
+            Ty::Option(Box::new(Ty::Named(
+                shiki_syntax::TUPLE.into(),
+                vec![*t.clone(), ty.clone()],
+            ))),
+        ),
+        (Array(_), "split_at") => (
+            vec![Int],
+            Ty::Named(shiki_syntax::TUPLE.into(), vec![ty.clone(), ty.clone()]),
+        ),
+        (Array(t), "flatten") if matches!(**t, Array(_)) => (vec![], *t.clone()),
         (Array(_), "slice") => (vec![Int, Int], Ty::Option(Box::new(ty.clone()))),
         // Eager prefix/suffix of a finite Array: the result never has more
         // elements than the receiver. A negative count fails closed (SHK-R007).
         (Array(_), "take" | "skip") => (vec![Int], ty.clone()),
         (Array(t), "sorted") if t.ordered() => (vec![], ty.clone()),
+        (Array(t), "is_sorted") if t.ordered() => (vec![], Bool),
         (Array(t), "sort_by_key") | (Iterator(t), "min_by_key" | "max_by_key") => {
             let key = Ty::pure_fn(vec![*t.clone()], Box::new(fresh("K")));
             let output = if name == "sort_by_key" {
@@ -756,7 +906,50 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Iterator(t), "min" | "max") if t.ordered() => (vec![], Ty::Option(t.clone())),
         (Iterator(t), "nth") => (vec![Int], Ty::Option(t.clone())),
         (Iterator(_), "chain") => (vec![ty.clone()], ty.clone()),
-        (Iterator(_), "rev") => (vec![], ty.clone()),
+        (Iterator(_), "rev" | "cycle") => (vec![], ty.clone()),
+        (Iterator(t), "scan") => {
+            let acc = fresh("U");
+            (
+                vec![
+                    acc.clone(),
+                    Ty::pure_fn(vec![acc.clone(), *t.clone()], Box::new(acc.clone())),
+                ],
+                Iterator(Box::new(acc)),
+            )
+        }
+        (Iterator(t), "flatten") => match t.as_ref() {
+            Array(u) | Iterator(u) => (vec![], Iterator(u.clone())),
+            _ => return None,
+        },
+        (Iterator(t), "unzip") => {
+            let Ty::Named(name, pair) = t.as_ref() else {
+                return None;
+            };
+            if name != shiki_syntax::TUPLE || pair.len() != 2 {
+                return None;
+            }
+            (
+                vec![],
+                Ty::Named(
+                    shiki_syntax::TUPLE.into(),
+                    vec![
+                        Array(Box::new(pair[0].clone())),
+                        Array(Box::new(pair[1].clone())),
+                    ],
+                ),
+            )
+        }
+        (Iterator(t), "collect_string") if matches!(**t, Ty::Char | Ty::String) => {
+            (vec![], Ty::String)
+        }
+        (Iterator(t), "for_each") => (
+            vec![Ty::pure_fn(vec![*t.clone()], Box::new(Ty::Unit))],
+            Ty::Unit,
+        ),
+        (Iterator(t), "min_by" | "max_by") => (
+            vec![Ty::pure_fn(vec![*t.clone(), *t.clone()], Box::new(Int))],
+            Ty::Option(t.clone()),
+        ),
         (Iterator(_), "step_by") => (vec![Int], ty.clone()),
         (Iterator(t), "zip") => {
             let u = fresh("U");
@@ -876,6 +1069,35 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             (vec![*k.clone(), *k.clone()], Iterator(k.clone()))
         }
         (Map(k, v), "insert") => (vec![*k.clone(), *v.clone()], ty.clone()),
+        // Set algebra and Map helpers (ADR 0115), mirroring EnumSet.
+        (Set(_), "union" | "intersection" | "difference" | "symmetric_difference")
+        | (Map(..), "merge") => (vec![ty.clone()], ty.clone()),
+        (Set(_), "is_subset" | "is_superset" | "is_disjoint") => (vec![ty.clone()], Bool),
+        (Set(k), "to_array") => (vec![], Array(k.clone())),
+        (Map(k, v), "get_or") => (vec![*k.clone(), *v.clone()], *v.clone()),
+        (Map(k, v), "update") => (
+            vec![*k.clone(), Ty::pure_fn(vec![*v.clone()], v.clone())],
+            ty.clone(),
+        ),
+        (Map(k, v), "upsert") => (
+            vec![
+                *k.clone(),
+                *v.clone(),
+                Ty::pure_fn(vec![*v.clone()], v.clone()),
+            ],
+            ty.clone(),
+        ),
+        (Map(k, v), "filter") => (
+            vec![Ty::pure_fn(vec![*k.clone(), *v.clone()], Box::new(Bool))],
+            ty.clone(),
+        ),
+        (Map(k, v), "map_values") => {
+            let u = Box::new(fresh("U"));
+            (
+                vec![Ty::pure_fn(vec![*v.clone()], u.clone())],
+                Map(k.clone(), u),
+            )
+        }
         (Map(k, _), "remove") | (Set(k), "remove" | "insert") => (vec![*k.clone()], ty.clone()),
         (Map(k, _), "contains_key") | (Set(k), "contains") => (vec![*k.clone()], Bool),
         (Map(k, v), "get") => (vec![*k.clone()], Ty::Option(v.clone())),
@@ -956,7 +1178,21 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
 /// for close-name suggestions on an unknown `Namespace.member`.
 pub fn namespace_members(receiver: &str) -> &'static [&'static str] {
     match receiver {
-        "F64" => &["PI", "E"],
+        "F64" => &[
+            "PI",
+            "E",
+            "MAX",
+            "MIN",
+            "MIN_POSITIVE",
+            "EPSILON",
+            "INFINITY",
+            "NEG_INFINITY",
+            "NAN",
+            "from_bits",
+        ],
+        "F32" => &FLOAT_LIMITS,
+        "Int" => &["MIN", "MAX", "parse_radix"],
+        "Array" => &["filled", "from_fn"],
         "Ai" => &[
             "multi_head",
             "chat",

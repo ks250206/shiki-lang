@@ -167,6 +167,7 @@ impl Evaluator<'_> {
             Var(n) if matches!(n.text.as_str(), "Int.MIN" | "I64.MIN") => Int(i64::MIN),
             Var(n) if n.text == "F64.PI" => Float(std::f64::consts::PI),
             Var(n) if n.text == "F64.E" => Float(std::f64::consts::E),
+            Var(n) if let Some(Float(x)) = crate::float_limit(&n.text) => Float(x),
             Var(n) if n.text.contains("::") => match (self.imported)(n)? {
                 Some(value) => value,
                 None => return Err(not_constant(n.span, &format!("'{}'", n.text))),

@@ -174,6 +174,13 @@ impl Ty {
         }
     }
     pub fn check_key(&self, span: Span) -> Fallible<()> {
+        // A tuple of keys is a key (ADR 0115).
+        if let Self::Named(name, args) = self
+            && name == shiki_syntax::TUPLE
+            && !args.is_empty()
+        {
+            return args.iter().try_for_each(|arg| arg.check_key(span));
+        }
         if matches!(
             self,
             Self::Int | Self::Fixed(_) | Self::Bool | Self::Char | Self::String
@@ -224,6 +231,9 @@ impl Ty {
             Self::Named(name, args) if shiki_syntax::is_reverse(name) => {
                 args.len() == 1 && args[0].ordered()
             }
+            // Arrays and options of ordered keys sort lexicographically
+            // (ADR 0115); `<` keeps its element-wise meaning on arrays.
+            Self::Array(t) | Self::Option(t) => t.ordered(),
             _ => self.numeric() || matches!(self, Self::Char | Self::Bool | Self::String),
         }
     }

@@ -98,6 +98,40 @@ None
 - 同じ型どうしで演算します。`channel + 10` は `U8` と `Int` が混ざるので型エラー、`channel + 10u8` は実行時にオーバーフローします。加減乗除と剰余の失敗を受け取るには [checked 系メソッド](../text/) を使います。
 - `Int` と十進文字列は `to_u8()` や `to_i128()` で指定した型へ、追加の整数型は `to_int()` で `Int` へ変換できます。結果は `Option` で、範囲外なら `None` です。
 
+`Int` とすべての固定幅整数には、次の補助メソッドがあります。
+
+```shiki
+fn main() effects { Console } {
+  println((-7).rem_euclid(3))
+  println((-7).div_euclid(3))
+  println((200u8.wrapping_sub(250u8), 200u8.saturating_mul(2u8)))
+  println(((-128i8).checked_abs(), (-3i8).abs(), 3i32.pow(4)))
+  println((2.checked_pow(62), 2.checked_pow(63)))
+  println((Int.MIN.checked_neg(), (-9).signum()))
+  println((255.to_string_radix(16), (-5).to_string_radix(2)))
+  println((Int.parse_radix("ff", 16), Int.parse_radix("12", 2)))
+  println((65.to_char(), 0xd800.to_char()))
+}
+```
+
+```text title="実行結果"
+2
+-3
+(206, 255)
+(None, 3, 81)
+(Some(4611686018427387904), None)
+(None, -1)
+(ff, -101)
+(Some(255), None)
+(Some(A), None)
+```
+
+- `wrapping_add`・`wrapping_sub`・`wrapping_mul`・`wrapping_neg` は桁あふれを型の幅で折り返し、`saturating_add`・`saturating_sub`・`saturating_mul` は上下限で止めます。
+- `rem_euclid(m)` は常に 0 以上の余り、`div_euclid(m)` はそれに対応する商です。`m` が 0 なら `SHK-R002`、`Int.MIN.div_euclid(-1)` のような桁あふれは `SHK-R001` です。
+- `checked_neg()`・`checked_abs()`・`checked_pow(n)` は範囲外を `None` で返します。`checked_pow` は負の指数でも `None` です。固定幅整数の `abs()` と `pow(n)` は範囲外で `SHK-R001`、`pow` の負の指数は `SHK-R007` です（`Int` の `abs` と `pow` は従来どおりです）。`signum()` は -1、0、1 を返します。
+- `to_string_radix(r)` は `r` 進数の文字列（小文字、負なら先頭に `-`）、`Int.parse_radix(s, r)` はその逆で `Option[Int]` を返します。基数は 2 から 36 までで、範囲外は `SHK-R007` です。
+- `Int` の `to_char()` は Unicode のスカラー値なら `Some(文字)`、サロゲートや範囲外なら `None` で、`Char.from_int(n)` と同じです。
+
 ## ビットを操作する
 
 `~x` はすべてのビットを反転します。`Int` と幅を指定した整数に使え、結果は元の型の幅で解釈します。`U8` の `~0x0f` は 240、`Int` の `~0` は -1 です。
@@ -135,6 +169,31 @@ true
 ## 浮動小数点数の精度を選ぶ
 
 `1.0f16`、`1.0bf16`、`1.0f32` のように書きます。`F64` の値から変換するには `to_f16()`、`to_bf16()`、`to_f32()` を使います。`to_f64()` で戻しても丸めた桁は復元されません。`println` や `to_string` は、その幅で同じ値に戻る最短の 10 進数で表示します。`0.1f32` は `0.1`、`1.0f32 / 3.0f32` は `0.33333334`、`65504.0f16` は `65500` と表示されます。`format` の `{:.10}` などの桁数指定は丸めた値そのものを書くので、`0.1f32` は `0.1000000015` です。[テンソルの精度](../science/) で丸めの違いを実行して確かめられます。
+
+`F64` と `F32` には上下限と特別な値の定数があります。
+
+```shiki
+fn main() effects { Console } {
+  println((F64.MAX > 1.0e308, F32.MAX.to_f64() < F64.MAX))
+  println((F64.EPSILON, F64.MIN_POSITIVE > 0.0))
+  let inf = F64.INFINITY
+  println((inf, F64.NEG_INFINITY, F64.NAN.is_nan(), inf.is_infinite()))
+  println((27.0.cbrt(), 3.0.hypot(4.0), (-2.0).signum()))
+  println((1.0.to_bits(), F64.from_bits(4611686018427387904u64)))
+}
+```
+
+```text title="実行結果"
+(true, true)
+(0.0000000000000002220446049250313, true)
+(inf, -inf, true, true)
+(3, 5, -1)
+(4607182418800017408, 2)
+```
+
+- 定数は `MAX`、`MIN`（最も小さい有限値、`-MAX`）、`MIN_POSITIVE`（最小の正の正規化数）、`EPSILON`（1 と次の値の差）、`INFINITY`、`NEG_INFINITY`、`NAN` です。`F32.MAX` などは `F32` の値です。
+- `is_nan()` と `is_infinite()` は `F64` と `F16`・`BF16`・`F32` に使えます。NaN はどの値とも等しくないため、`x == F64.NAN` ではなく `x.is_nan()` で調べます。
+- `cbrt()` は立方根です。`to_bits()` は IEEE 754 のビット列を `U64` で返し、`F64.from_bits(bits)` で戻します。`hypot`、`atan2`、`signum`、`clamp` も使えます。
 
 ## 文字とコメント
 

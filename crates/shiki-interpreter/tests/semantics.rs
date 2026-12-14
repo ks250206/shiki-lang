@@ -636,7 +636,7 @@ fn field_assignment_and_updates_follow_literal_rules() {
         ("let p = Cell { v: 1, f: 0.0 }; p.v = 2", "SHK-T004"),
         ("let mut p = Cell { v: 1, f: 0.0 }; p.w = 2", "SHK-N001"),
         ("let mut p = Cell { v: 1, f: 0.0 }; p.v = \"x\"", "SHK-T001"),
-        ("let mut p = grid(); p.name += \"x\"", "SHK-T001"),
+        ("let mut p = grid(); p.name -= \"x\"", "SHK-T001"),
         ("let mut t = (1, 2); t.0 = 3", "SHK-T001"),
         ("let mut x = 1; x.v = 2", "SHK-T001"),
         (

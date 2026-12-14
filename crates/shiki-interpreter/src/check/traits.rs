@@ -413,7 +413,7 @@ impl Checker<'_> {
         }
         // Ordering helpers on elements (including tuples) that implement Ord.
         match (&ty, text) {
-            (Ty::Array(t), "sorted") | (Ty::Iterator(t), "min" | "max")
+            (Ty::Array(t), "sorted" | "is_sorted") | (Ty::Iterator(t), "min" | "max")
                 if !self.inf.resolve(t).ordered() && self.globals.standard("Ord") =>
             {
                 arity(method_name, 0, args.len())?;
@@ -426,6 +426,8 @@ impl Checker<'_> {
                     .push((t.clone(), "Ord".into(), method_name.span));
                 return Ok(Resolved::Done(if text == "sorted" {
                     ty.clone()
+                } else if text == "is_sorted" {
+                    Ty::Bool
                 } else {
                     Ty::Option(Box::new(t))
                 }));

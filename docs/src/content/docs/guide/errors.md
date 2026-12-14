@@ -89,6 +89,50 @@ Some(unknown)
 7
 ```
 
-コールバックには純粋な関数を渡します。`Option.filter` は条件を満たす値だけを残します。判定に使った値を再び返すので、アフィン型には使えません。`Option.or_else` は欠損時に代わりの `Option` を計算します。`Result.ok()` は成功値、`Result.err()` は失敗理由を `Option` にします。
+コールバックはその場で呼ばれるので、呼び出し元が持つエフェクト（`Console` など）を使う関数も渡せます。`Option.filter` は条件を満たす値だけを残します。判定に使った値を再び返すので、アフィン型には使えません。`Option.or_else` は欠損時に代わりの `Option` を計算します。`Result.ok()` は成功値、`Result.err()` は失敗理由を `Option` にします。
 
 `unwrap_or(default)` は常に `default` を評価します。`unwrap_or_else` なら欠損や失敗のときだけ代替値を計算します。`unwrap()` と `expect("説明")` は成功値を取り出します。欠損や失敗があると `SHK-R003` で実行を停止し、`expect` では指定した説明が表示されます。
+
+## 起こらないはずの状態で止める
+
+`panic(message)` は実行を止め、`SHK-R012` と `message` を報告します。`todo()` はまだ書いていない処理、`unreachable()` は到達しないはずの分岐に置きます。どれも値を返さない（`Never` 型の）式なので、`Int` や `String` が必要な位置にもそのまま書けます。`?` や `match` で扱える失敗には、これらではなく `Option` と `Result` を使います。
+
+```shiki
+enum Shape {
+  Circle(F64),
+  Square(F64),
+}
+
+fn area(s: Shape) -> F64 {
+  match s {
+    Circle(r) => 3.0 * r * r,
+    Square(_) => todo(),
+  }
+}
+
+fn grade(score: Int) -> String {
+  if score < 0 || score > 100 {
+    panic("score out of range: " + score.to_string())
+  }
+  if score >= 60 { "pass" } else { "fail" }
+}
+
+fn main() effects { Console } {
+  println(area(Circle(1.0)))
+  println(grade(75))
+}
+```
+
+```text title="実行結果"
+3
+pass
+```
+
+`grade(120)` を呼ぶと次のように止まり、終了コードは `1` です。`todo()` のメッセージは `not yet implemented`、`unreachable()` は `entered unreachable code` です。どの実行先（interpreter、native、wasm、js）でも同じです。
+
+```text
+example.shiki:15:5: error[SHK-R012]: score out of range: 120
+```
+
+同じ名前の関数を自分で定義した場合は、そちらが呼ばれます。
+

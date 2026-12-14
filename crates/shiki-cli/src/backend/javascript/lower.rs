@@ -372,7 +372,8 @@ impl Lower<'_> {
                 method.text.as_str(),
                 args.len(),
             ),
-            (Ty::Array(_), "push" | "concat" | "extend", 1)
+            (Ty::Array(_), "push" | "concat" | "extend" | "remove_at", 1)
+                | (Ty::Array(_), "insert" | "swap", 2)
                 | (Ty::Map(..), "insert", 2)
                 | (Ty::Map(..) | Ty::Set(_), "remove", 1)
                 | (Ty::Set(_), "insert", 1)
@@ -1172,6 +1173,18 @@ impl Lower<'_> {
                 quote(op),
                 site(span)
             )),
+            // Collection and numeric additions (ADR 0115).
+            "remove_at" | "swap" | "fill" | "split_at" | "is_sorted" | "flatten"
+            | "is_disjoint" | "get_or" | "update" | "upsert" | "merge" | "map_values" | "scan"
+            | "cycle" | "unzip" | "collect_string" | "for_each" | "min_by" | "max_by"
+            | "wrapping_sub" | "wrapping_mul" | "wrapping_neg" | "saturating_sub"
+            | "saturating_mul" | "rem_euclid" | "div_euclid" | "checked_neg" | "checked_abs"
+            | "checked_pow" | "to_string_radix" | "to_char" | "is_nan" | "is_infinite" | "cbrt"
+            | "to_bits" => Ok(format!(
+                "method($ctx, {v}, {}, [{args}], {bits}, {})",
+                quote(op),
+                site(span)
+            )),
             // Sorting helpers (ADR 0091) share the runtime's method dispatch.
             "binary_search"
             | "binary_search_by_key"
@@ -1235,6 +1248,18 @@ impl Lower<'_> {
                     return Ok("Math.PI".into());
                 } else if name == "F64.E" {
                     return Ok("Math.E".into());
+                } else if let Some(limit) = shiki_syntax::float_limit(name) {
+                    // F64 and F32 limits (ADR 0115), non-finite ones included.
+                    let (Literal::Float(x) | Literal::Narrow(_, x)) = limit else {
+                        unreachable!("float limit")
+                    };
+                    return Ok(match x {
+                        x if x.is_nan() => "NaN".into(),
+                        x if x.is_infinite() => {
+                            (if x > 0.0 { "Infinity" } else { "-Infinity" }).into()
+                        }
+                        x => format!("{x:?}"),
+                    });
                 } else if matches!(name, "Int.MAX" | "I64.MAX") {
                     return Ok(format!("{}n", i64::MAX));
                 } else if matches!(name, "Int.MIN" | "I64.MIN") {
@@ -1319,6 +1344,16 @@ impl Lower<'_> {
                             format!("emptyQueue({}, [{a}][0], {pos})", quote(name))
                         }
                         "Char.from_int" => format!("charFromInt({a}, {pos})"),
+                        // Static builtins of ADR 0115.
+                        "Array.filled" => format!("arrayFilled({a}, {pos})"),
+                        "Array.from_fn" => format!("arrayFromFn($ctx, {a}, {pos})"),
+                        "Int.parse_radix" => format!("parseRadix({a}, {pos})"),
+                        "F64.from_bits" => format!("floatFromBits({a})"),
+                        "panic" => format!("fail({pos}, \"SHK-R012\", {a})"),
+                        "todo" => format!("fail({pos}, \"SHK-R012\", \"not yet implemented\")"),
+                        "unreachable" => {
+                            format!("fail({pos}, \"SHK-R012\", \"entered unreachable code\")")
+                        }
                         "Soa.new" | "Soa.with_capacity" | "Soa.from_array" | "Soa.from_columns" => {
                             format!("soaConstruct({}, [{a}][0], {pos})", quote(name))
                         }

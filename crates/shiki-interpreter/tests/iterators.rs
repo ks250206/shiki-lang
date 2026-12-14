@@ -293,12 +293,18 @@ fn array_operations_are_structural_and_map_entries_follow_keys() {
 
 #[test]
 fn invalid_key_types_counts_and_comparator_traps_are_diagnostics() {
+    // Arrays and options of ordered keys are ordered keys (ADR 0115).
     for call in [
         "[1].sort_by_key(fn(x: Int) { [x] })",
-        "[1].sort_by(positive)",
         "[1].iter().max_by_key(fn(x: Int) { Some(x) })",
-        "[true].iter().sum()",
         "[[1]].iter().min()",
+    ] {
+        assert!(run(&format!("let _ = {call}")).is_ok(), "{call}");
+    }
+    for call in [
+        "[1].sort_by(positive)",
+        "[1].sort_by_key(fn(x: Int) { [positive] })",
+        "[true].iter().sum()",
         "[add].unique()",
         "[positive].contains(positive)",
         "[1].iter().chain([true].iter())",

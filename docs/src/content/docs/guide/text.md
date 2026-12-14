@@ -173,6 +173,30 @@ None
 
 `to_digit` は ASCII の数字だけを読みます。`'٣'` は `is_numeric()` ですが `to_digit(10)` は `None` です。
 
+## 文字列を組み立てる
+
+`+` は2つの文字列をつなげた新しい文字列を返します。`let mut` の変数には `line += 部分` と書けます。`line = line + 部分` と同じ意味です。文字や文字列のイテレータは `collect_string()` で1つの文字列にまとめます。
+
+```shiki
+fn main() effects { Console } {
+  let mut line = "id"
+  for n in 1..=3 {
+    line += "," + n.to_string()
+  }
+  println(line)
+  println("hello".chars().filter(fn(c: Char) { c != 'l' }).collect_string())
+  println(["a", "b", "c"].iter().collect_string())
+}
+```
+
+```text title="実行結果"
+id,1,2,3
+heo
+abc
+```
+
+区切り文字を挟むなら配列の `join(",")` も使えます。整数を `r` 進数の文字列にする `to_string_radix(r)` と逆向きの `Int.parse_radix(s, r)` は [整数の幅と範囲](../values/) にあります。
+
 ## 失敗したときの値を決める
 
 ```shiki

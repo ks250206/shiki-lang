@@ -44,6 +44,173 @@ fn bit_method(base: &Value, op: &str, args: &[Value], span: Span) -> Result<Valu
     ))
 }
 
+fn overflow(span: Span) -> Diagnostic {
+    Diagnostic::new("SHK-R001", span, "integer overflow")
+}
+
+fn radix_arg(arg: &Value, span: Span) -> Result<u32, Diagnostic> {
+    let r = arg.integer();
+    if !(2..=36).contains(&r) {
+        return Err(Diagnostic::new(
+            "SHK-R007",
+            span,
+            "invalid radix: expected 2..=36",
+        ));
+    }
+    Ok(r as u32)
+}
+
+/// An exponent for a fixed-width power. A count beyond u32 keeps its parity,
+/// which alone decides the result for a base of -1, 0 or 1.
+fn exponent(n: i64) -> u32 {
+    u32::try_from(n).unwrap_or(if n % 2 == 0 { u32::MAX - 1 } else { u32::MAX })
+}
+
+/// Integer helpers of every width (ADR 0115): wrapping, saturating,
+/// Euclidean and checked forms, `signum`, `to_string_radix`, and `abs` and
+/// `pow` at a fixed width. Overflow traps with SHK-R001 unless checked.
+fn integer_method(base: &Value, op: &str, args: &[Value], span: Span) -> Result<Value, Diagnostic> {
+    let int = |n: i64| Value::Lit(Literal::Int(n));
+    let fixed = |n: shiki_syntax::Fixed| Value::Lit(Literal::Fixed(Box::new(n)));
+    match base {
+        Value::Lit(Literal::Int(x)) => {
+            let x = *x;
+            let y = || args[0].integer();
+            let euclid = |f: fn(i64, i64) -> Option<i64>| {
+                if y() == 0 {
+                    return Err(Diagnostic::new("SHK-R002", span, "division by zero"));
+                }
+                f(x, y()).map(int).ok_or_else(|| overflow(span))
+            };
+            Ok(match op {
+                "wrapping_sub" => int(x.wrapping_sub(y())),
+                "wrapping_mul" => int(x.wrapping_mul(y())),
+                "saturating_sub" => int(x.saturating_sub(y())),
+                "saturating_mul" => int(x.saturating_mul(y())),
+                "wrapping_neg" => int(x.wrapping_neg()),
+                "signum" => int(x.signum()),
+                "rem_euclid" => euclid(i64::checked_rem_euclid)?,
+                "div_euclid" => euclid(i64::checked_div_euclid)?,
+                "checked_neg" => optional(x.checked_neg().map(int), span)?,
+                "checked_abs" => optional(x.checked_abs().map(int), span)?,
+                "checked_pow" => optional(
+                    (y() >= 0)
+                        .then(|| shiki_syntax::checked_int_pow(x, y()))
+                        .flatten()
+                        .map(int),
+                    span,
+                )?,
+                "to_string_radix" => Value::Lit(Literal::String(shiki_syntax::radix_digits(
+                    x < 0,
+                    u128::from(x.unsigned_abs()),
+                    radix_arg(&args[0], span)?,
+                ))),
+                _ => unreachable!("checked Int method"),
+            })
+        }
+        Value::Lit(Literal::Fixed(x)) => {
+            let x = **x;
+            Ok(match op {
+                "wrapping_neg" | "signum" | "abs" => {
+                    fixed(x.unary(op).ok_or_else(|| overflow(span))?)
+                }
+                "checked_neg" => optional(x.checked_neg().map(fixed), span)?,
+                "checked_abs" => optional(x.unary(op).map(fixed), span)?,
+                "pow" | "checked_pow" => {
+                    let n = args[0].integer();
+                    let power = (n >= 0).then(|| x.checked_pow(exponent(n))).flatten();
+                    if op == "checked_pow" {
+                        optional(power.map(fixed), span)?
+                    } else if n < 0 {
+                        return Err(Diagnostic::new(
+                            "SHK-R007",
+                            span,
+                            "negative integer exponent",
+                        ));
+                    } else {
+                        fixed(power.ok_or_else(|| overflow(span))?)
+                    }
+                }
+                "to_string_radix" => Value::Lit(Literal::String(
+                    x.to_string_radix(radix_arg(&args[0], span)?),
+                )),
+                _ => unreachable!("checked fixed-width method"),
+            })
+        }
+        _ => unreachable!("checked integer receiver"),
+    }
+}
+
+/// A copy of `range` of an array, keeping packed storage packed.
+fn sub_array(xs: &Buffer, range: std::ops::Range<usize>, span: Span) -> Result<Value, Diagnostic> {
+    Ok(match xs {
+        Buffer::Packed(p) => Value::Array(Buffer::packed(p.kind, p.data[range].to_vec()), 1),
+        Buffer::Values(items) => Value::array(items[range].to_vec(), span)?,
+    })
+}
+
+/// The consuming Array updates of ADR 0115 on the receiver's own storage:
+/// in place when uniquely owned, otherwise copied once (ADR 0105). An
+/// index outside the array traps with SHK-R007, as `xs[i] = x` does.
+fn array_update(
+    mut xs: Buffer,
+    depth: usize,
+    op: &str,
+    mut args: Vec<Value>,
+    span: Span,
+) -> Result<Value, Diagnostic> {
+    let len = xs.len();
+    let index = |v: &Value, limit: usize| {
+        let i = v.integer();
+        usize::try_from(i)
+            .ok()
+            .filter(|&j| j < limit)
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    "SHK-R007",
+                    span,
+                    format!("index {i} out of bounds for length {len}"),
+                )
+            })
+    };
+    Ok(match op {
+        "pop" if len == 0 => optional(None, span)?,
+        "pop" => {
+            let last = xs.remove(len - 1);
+            let rest = Value::Array(xs, depth);
+            let pair = Value::variant(shiki_syntax::TUPLE, vec![last, rest], span)?;
+            optional(Some(pair), span)?
+        }
+        "insert" => {
+            let item = args.pop().unwrap();
+            let i = index(&args[0], len + 1)?;
+            let depth = depth.max(Value::depth(std::iter::once(&item), span)?);
+            xs.insert(i, item);
+            Value::Array(xs, depth)
+        }
+        "remove_at" => {
+            let i = index(&args[0], len)?;
+            xs.remove(i);
+            Value::Array(xs, depth)
+        }
+        "swap" => {
+            let (i, j) = (index(&args[0], len)?, index(&args[1], len)?);
+            xs.swap(i, j);
+            Value::Array(xs, depth)
+        }
+        "rotate_left" | "rotate_right" => {
+            if len > 0 {
+                // Modular, like Int.rotate_left: a negative count turns the
+                // other way. The remainder lies in 0..len.
+                let k = args[0].integer().rem_euclid(len as i64) as usize;
+                xs.rotate(k, op == "rotate_left");
+            }
+            Value::Array(xs, depth)
+        }
+        _ => unreachable!("checked Array update"),
+    })
+}
+
 pub(super) fn text_arg(args: &[Value]) -> &str {
     let Value::Lit(Literal::String(s)) = &args[0] else {
         unreachable!("checked String argument")
@@ -405,6 +572,21 @@ pub(super) fn order(a: &Value, b: &Value) -> Ordering {
                 && ys.len() == 1 =>
         {
             order(&ys[0], &xs[0])
+        }
+        // Arrays compare element by element; None orders before Some
+        // (ADR 0115), as in Rust.
+        (Value::Array(xs, _), Value::Array(ys, _)) => (0..xs.len().min(ys.len()))
+            .map(|i| order(&xs.item(i), &ys.item(i)))
+            .find(|o| o.is_ne())
+            .unwrap_or_else(|| xs.len().cmp(&ys.len())),
+        (Value::Variant(tag, xs, _), Value::Variant(tag2, ys, _))
+            if matches!(tag.as_str(), "Some" | "None")
+                && matches!(tag2.as_str(), "Some" | "None") =>
+        {
+            match (xs.first(), ys.first()) {
+                (Some(x), Some(y)) => order(x, y),
+                (x, y) => x.is_some().cmp(&y.is_some()),
+            }
         }
         (Value::Lit(Literal::Int(x)), Value::Lit(Literal::Int(y))) => x.cmp(y),
         (Value::Lit(Literal::Bool(x)), Value::Lit(Literal::Bool(y))) => x.cmp(y),
@@ -891,6 +1073,11 @@ pub(crate) trait Operations: Sized {
             for stage in stages.iter_mut() {
                 match stage {
                     Stage::Map(f) => v = self.apply(f, vec![v], span)?,
+                    Stage::Scan(acc, f) => {
+                        let prior = std::mem::replace(acc, UNIT);
+                        *acc = self.apply(f, vec![prior, v], span)?;
+                        v = acc.clone();
+                    }
                     Stage::Filter(f) => {
                         if !self.apply(f, vec![v.clone()], span)?.truth() {
                             continue 'items;
@@ -970,6 +1157,49 @@ pub(crate) trait Operations: Sized {
                 self.builtin(Value::Lit(Literal::Float(*x)), op, args, span)?
             }
             (Value::Lit(_), "to_string") => Value::Lit(Literal::String(base.to_string())),
+            // Integer and float helpers (ADR 0115).
+            (Value::Lit(Literal::Int(_) | Literal::Fixed(_)), _)
+                if matches!(
+                    (&base, op),
+                    (
+                        Value::Lit(Literal::Int(_)),
+                        "wrapping_sub"
+                            | "wrapping_mul"
+                            | "saturating_sub"
+                            | "saturating_mul"
+                            | "rem_euclid"
+                            | "div_euclid"
+                    ) | (Value::Lit(Literal::Fixed(_)), "abs" | "pow")
+                        | (
+                            _,
+                            "wrapping_neg"
+                                | "signum"
+                                | "checked_neg"
+                                | "checked_abs"
+                                | "checked_pow"
+                                | "to_string_radix"
+                        )
+                ) =>
+            {
+                integer_method(&base, op, &args, span)?
+            }
+            (Value::Lit(Literal::Int(x)), "to_char") => crate::basics::char_from_int(*x, span)?,
+            (
+                Value::Lit(Literal::Float(x) | Literal::Narrow(_, x)) | Value::Tracked(x, _),
+                "is_nan" | "is_infinite",
+            ) => Value::Lit(Literal::Bool(if op == "is_nan" {
+                x.is_nan()
+            } else {
+                x.is_infinite()
+            })),
+            (Value::Lit(Literal::Float(x)) | Value::Tracked(x, _), "to_bits") => {
+                if matches!(base, Value::Tracked(..)) {
+                    crate::autodiff::unsupported();
+                }
+                Value::Lit(Literal::Fixed(Box::new(shiki_syntax::Fixed::U64(
+                    x.to_bits(),
+                ))))
+            }
             (Value::Lit(Literal::Int(_) | Literal::Fixed(_)), op)
                 if shiki_syntax::BIT_METHODS.contains(&op) =>
             {
@@ -1010,6 +1240,11 @@ pub(crate) trait Operations: Sized {
                     .map(|n| Value::Lit(Literal::Fixed(Box::new(n))));
                 if op.starts_with("checked_") {
                     optional(value, span)?
+                } else if matches!(op, "rem_euclid" | "div_euclid") {
+                    if y.to_int() == Some(0) {
+                        return Err(Diagnostic::new("SHK-R002", span, "division by zero").into());
+                    }
+                    value.ok_or_else(|| overflow(span))?
                 } else {
                     value.expect("wrapping and saturating operations are total")
                 }
@@ -1181,6 +1416,65 @@ pub(crate) trait Operations: Sized {
             // The receiver is consumed: a uniquely owned array (one moved at
             // its last use, ADR 0105) grows in place; a shared one is copied
             // once, without re-deriving the depth or the element kind.
+            (
+                Value::Array(..),
+                "pop" | "insert" | "remove_at" | "swap" | "rotate_left" | "rotate_right",
+            ) => {
+                let Value::Array(xs, depth) = base else {
+                    unreachable!("checked array")
+                };
+                array_update(xs, depth, op, args, span)?
+            }
+            (Value::Array(xs, _), "fill") => {
+                let item = args.pop().unwrap();
+                Value::array(vec![item; xs.len()], span)?
+            }
+            (Value::Array(xs, _), "split_at") => {
+                let i = args[0].integer();
+                let at = usize::try_from(i)
+                    .ok()
+                    .filter(|&j| j <= xs.len())
+                    .ok_or_else(|| {
+                        Diagnostic::new(
+                            "SHK-R007",
+                            span,
+                            format!("index {i} out of bounds for length {}", xs.len()),
+                        )
+                    })?;
+                let parts = vec![
+                    sub_array(xs, 0..at, span)?,
+                    sub_array(xs, at..xs.len(), span)?,
+                ];
+                Value::variant(shiki_syntax::TUPLE, parts, span)?
+            }
+            (Value::Array(xs, _), "flatten") => {
+                let mut out = Buffer::Values(Arc::new(vec![]));
+                let mut depth = 1;
+                for row in xs.iter() {
+                    let Value::Array(items, d) = row else {
+                        unreachable!("checked nested array")
+                    };
+                    out.extend(items);
+                    depth = depth.max(*d);
+                }
+                Value::Array(out, depth)
+            }
+            (Value::Array(xs, _), "is_sorted") => {
+                let mut sorted = true;
+                for i in 1..xs.len() {
+                    let (a, b) = (xs.item(i - 1), xs.item(i));
+                    let o = if crate::hooks::hooked(&a) {
+                        crate::hooks::compare(self, &a, &b, span)?
+                    } else {
+                        order(&a, &b)
+                    };
+                    if o.is_gt() {
+                        sorted = false;
+                        break;
+                    }
+                }
+                Value::Lit(Literal::Bool(sorted))
+            }
             (Value::Array(..), "push" | "concat" | "extend") => {
                 let mut out = base;
                 out.grow_in_place(op, args.pop().unwrap(), span)?;
@@ -1649,6 +1943,88 @@ pub(crate) trait Operations: Sized {
             (Value::EnumMap(m, d), "values") => {
                 Value::Iterator(Source::EnumMapValues(m.clone()).pipeline(), *d)
             }
+            // Set algebra (ADR 0115), on the receiver's storage when unique.
+            (Value::Set(_), "union" | "intersection" | "difference" | "symmetric_difference") => {
+                let (Value::Set(mut a), Value::Set(b)) = (base, args.pop().unwrap()) else {
+                    unreachable!("checked set")
+                };
+                #[allow(clippy::mutable_key_type)] // see `unique`
+                let keys = Arc::make_mut(&mut a);
+                match op {
+                    "union" => keys.extend(b.iter().cloned()),
+                    "intersection" => keys.retain(|k| b.contains(k)),
+                    "difference" => keys.retain(|k| !b.contains(k)),
+                    _ => {
+                        for k in b.iter() {
+                            if !keys.remove(k) {
+                                keys.insert(k.clone());
+                            }
+                        }
+                    }
+                }
+                Value::Set(a)
+            }
+            (Value::Set(a), "is_subset" | "is_superset" | "is_disjoint") => {
+                let Value::Set(b) = &args[0] else {
+                    unreachable!("checked set")
+                };
+                Value::Lit(Literal::Bool(match op {
+                    "is_subset" => a.is_subset(b),
+                    "is_superset" => a.is_superset(b),
+                    _ => a.is_disjoint(b),
+                }))
+            }
+            (Value::Set(a), "to_array") => Value::array(a.iter().map(Key::value).collect(), span)?,
+            (Value::Map(m, _), "get_or") => {
+                let default = args.pop().unwrap();
+                m.get(&Key::into_key(args.pop().unwrap()))
+                    .cloned()
+                    .unwrap_or(default)
+            }
+            (Value::Map(m, _), "update" | "upsert") => {
+                let f = args.pop().unwrap();
+                let default = (op == "upsert").then(|| args.pop().unwrap());
+                let key = args.pop().unwrap();
+                let current = m.get(&Key::from_value(&key)).cloned();
+                let value = match (current, default) {
+                    (Some(v), _) => self.apply(&f, vec![v], span)?,
+                    (None, Some(d)) => d,
+                    (None, None) => return Ok(base),
+                };
+                let mut out = base;
+                out.map_insert_in_place(key, value, span)?;
+                out
+            }
+            (Value::Map(..), "merge") => {
+                let Value::Map(other, other_depth) = args.pop().unwrap() else {
+                    unreachable!("checked map")
+                };
+                let Value::Map(mut m, depth) = base else {
+                    unreachable!("checked map")
+                };
+                #[allow(clippy::mutable_key_type)] // see `unique`
+                let entries = Arc::make_mut(&mut m);
+                for (k, v) in other.iter() {
+                    entries.insert(k.clone(), v.clone());
+                }
+                Value::Map(m, depth.max(other_depth))
+            }
+            (Value::Map(m, _), "filter" | "map_values") => {
+                #[allow(clippy::mutable_key_type)] // see `unique`
+                let mut out = std::collections::BTreeMap::new();
+                for (k, v) in m.iter() {
+                    if op == "filter" {
+                        let keep = self.apply(&args[0], vec![k.value(), v.clone()], span)?;
+                        if keep.truth() {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    } else {
+                        out.insert(k.clone(), self.apply(&args[0], vec![v.clone()], span)?);
+                    }
+                }
+                let depth = Value::depth(out.values(), span)?;
+                Value::Map(Arc::new(out), depth)
+            }
             (Value::Map(m, _), "contains_key") => {
                 let key = Key::into_key(args.pop().unwrap());
                 Value::Lit(Literal::Bool(m.contains_key(&key)))
@@ -1976,12 +2352,67 @@ pub(crate) trait Operations: Sized {
                 })?;
                 acc
             }
-            (Value::Iterator(p, _), "zip" | "chain" | "flat_map" | "rev") => {
+            (Value::Iterator(p, _), "for_each") => {
+                self.traverse(p, span, |vm, v| {
+                    vm.apply(&args[0], vec![v], span)?;
+                    Ok(false)
+                })?;
+                UNIT
+            }
+            (Value::Iterator(p, _), "min_by" | "max_by") => {
+                // Ties keep the earlier element, as min_by_key and max_by_key do.
+                let mut best = None::<Value>;
+                let wanted = if op == "min_by" { -1 } else { 1 };
+                self.traverse(p, span, |vm, v| {
+                    let better = match &best {
+                        None => true,
+                        Some(prior) => {
+                            let c = vm.apply(&args[0], vec![v.clone(), prior.clone()], span)?;
+                            c.integer().signum() == wanted
+                        }
+                    };
+                    if better {
+                        best = Some(v);
+                    }
+                    Ok(false)
+                })?;
+                optional(best, span)?
+            }
+            (Value::Iterator(p, _), "unzip") => {
+                let (mut left, mut right) = (vec![], vec![]);
+                self.traverse(p, span, |vm, v| {
+                    let Value::Variant(_, pair, _) = v else {
+                        unreachable!("checked pair")
+                    };
+                    left.push(pair[0].clone());
+                    right.push(pair[1].clone());
+                    vm.check_comptime_len(left.len(), span)?;
+                    Ok(false)
+                })?;
+                let parts = vec![Value::array(left, span)?, Value::array(right, span)?];
+                Value::variant(shiki_syntax::TUPLE, parts, span)?
+            }
+            (Value::Iterator(p, _), "collect_string") => {
+                let mut out = String::new();
+                self.traverse(p, span, |vm, v| {
+                    match v {
+                        Value::Lit(Literal::Char(c)) => out.push(c),
+                        Value::Lit(Literal::String(s)) => out.push_str(&s),
+                        _ => unreachable!("checked text item"),
+                    }
+                    vm.check_comptime_len(out.len(), span)?;
+                    Ok(false)
+                })?;
+                Value::Lit(Literal::String(out))
+            }
+            (Value::Iterator(p, _), "zip" | "chain" | "flat_map" | "rev" | "flatten" | "cycle") => {
                 let depth = Value::depth(std::iter::once(&base).chain(args.iter()), span)?;
                 let source = match op {
                     "zip" => Source::Zip(p.clone(), args[0].pipeline().0),
                     "chain" => Source::Chain(p.clone(), args[0].pipeline().0),
                     "flat_map" => Source::FlatMap(p.clone(), args.pop().unwrap()),
+                    "flatten" => Source::Flatten(p.clone()),
+                    "cycle" => Source::Cycle(p.clone()),
                     _ => Source::Reverse(p.clone()),
                 };
                 Value::Iterator(source.pipeline(), depth)
@@ -1998,6 +2429,10 @@ pub(crate) trait Operations: Sized {
                 let depth = Value::depth(std::iter::once(&base).chain(args.iter()), span)?;
                 let stage = match op {
                     "enumerate" => Stage::Enumerate(0),
+                    "scan" => {
+                        let f = args.pop().unwrap();
+                        Stage::Scan(args.pop().unwrap(), f)
+                    }
                     "map" => Stage::Map(args.pop().unwrap()),
                     "filter" => Stage::Filter(args.pop().unwrap()),
                     "filter_map" => Stage::FilterMap(args.pop().unwrap()),

@@ -123,7 +123,7 @@ break は最も内側のループを直ちに抜け、continue は次の反復�
 2. エントリは引数なしの `main`。受け手、引数、演算のオペランドを左から評価する。`&&` と `||` は短絡し、`if` は選択した枝だけを評価する。`match` は上から最初にパターンとガードが成立した枝を選び、ガードのある枝を網羅性の根拠にしない。`for` は失敗しないパターンを必要とする。
 3. `Int` と `I64` は同じ符号付き 64 ビット整数。加減乗除、単項負号、剰余で表現できない結果は `SHK-R001`。除算は 0 方向に切り捨て、剰余の符号は被除数に従う。`Int.MIN` と `-1` の除算・剰余はともにオーバーフロー。ゼロ除算は `SHK-R002`。シフト数は 0 以上ビット幅未満、左シフトは上位ビットを捨て、右シフトは符号付きなら符号拡張、符号なしなら 0 拡張する。単項 `~` は `Int` と固定幅整数のビットを反転し、同じ型の 2 の補数として解釈する。`rotate_left` と `rotate_right` は回転数をビット幅で割った非負の剰余で回し、`bit` と `with_bit` のビット位置が 0 以上ビット幅未満でなければ `SHK-R001`。幅ごとの境界と丸めは [ADR 0032](0032-precision.md) に従う。`F64` への暗黙変換はない。浮動小数点比較は IEEE 754 に従う。
 4. `?` は `Some`、`Ok` の中身を返す。`None`、`Err` は同じ種類の戻り型を持つ関数から早期に戻る。エラー型は一致が必要。`requires` は本体の前、`ensures` は早期返却を含む正常終了時に引数と `result` を使って検査する。偽の `assert` は `SHK-R003`、契約違反は `SHK-R004`。`print` と `println` は Console 効果を要する。後者は末尾に LF を一つ加える。
-5. `Array` は 0 始まり。範囲外の添字は `SHK-R007`、`get` は `None`。`Map` と `Set` のキーは固定幅整数（Int を含む）、Bool、Char、String。辞書と集合はキーの昇順に反復する。`..<` は終端を含まず、`..=` は含む。降順の範囲は空。Iterator の `map`、`filter`、`take` は遅延評価し、走査ごとにカウンタを初期化する。
+5. `Array` は 0 始まり。範囲外の添字は `SHK-R007`、`get` は `None`。`Map` と `Set` のキーは固定幅整数（Int を含む）、Bool、Char、String と、これらを要素とする空でないタプル（[ADR 0115](0115-collection-and-numeric-api-additions.md)）。辞書と集合はキーの昇順に反復する。`..<` は終端を含まず、`..=` は含む。降順の範囲は空。Iterator の `map`、`filter`、`take` は遅延評価し、走査ごとにカウンタを初期化する。
 6. [標準メソッド一覧](edition-2026.json) の `T`、`U`、`E`、`K`、`V` は型変数。`unwrap_or` は通常の呼び出しと同じく引数を必ず評価する。`checked_` 系は整数のオーバーフローとゼロ除算を `None` に変換する。`String.to_int` は省略可能な先頭の符号と 1 個以上の ASCII 十進数字だけを受理し、失敗時は `None`。`trim` は両端の Unicode 空白を除去する。`len` と `get` はスカラー値単位、`byte_len` は UTF-8 のバイト数。`split` は区切りの一致を左から重ならないように消費し、空要素を残す。空の区切りは先頭、スカラー間、末尾で一致する。
 7. `Option[T]` と `Result[T, E]` の `map` と `and_then` は `Some` と `Ok` の場合にのみ純粋な関数を 1 回呼ぶ。`map` は結果を同じ種類の成功値で包み、`and_then` は関数の返した `Option[U]` または `Result[U, E]` を返す。`None` と `Err` はそのまま伝える。`Option.filter` は成功値が述語を満たすときだけ残す。述語に渡した値を再利用するのでアフィン型には使えない。`Option.or_else` は `None` の場合のみ引数なしの関数を呼ぶ。`Result.ok()` と `err()` は対応する側を `Some` として取り出し、もう片方では `None` を返す。
 8. `unwrap_or_else` は欠損時には引数なし、失敗時にはエラーを引数として代替値を計算する。`unwrap` と `expect(message)` は成功値を返し、欠損時や失敗時は呼び出し範囲に `SHK-R003` のトラップを起こす。`expect` の診断には指定したメッセージを用いる。
@@ -146,7 +146,7 @@ break は最も内側のループを直ちに抜け、continue は次の反復�
 
 `sort_by(fn(T, T) -> Int)` は比較結果の符号が負なら左、正なら右を優先し、0 なら同順位とする。比較関数には一貫した順序を指定する。長さ1の列から始めて隣り合う列を左から順に併合し、各段階で列の長さを倍にする。比較中のトラップは直ちに伝播する。いずれの整列も同順位の入力順を保つ。
 
-順序を持つキー（[ADR 0091](0091-sorting-helpers.md)）は上の型に加え、順序を持つキーを要素とするタプルと `std.order.Reverse` で包んだ順序を持つキーとする。タプルは左の要素から順に比べ、最初に異なる要素の順序に従う。`Reverse(x)` は `x` の順序を逆にし、同順位は変えない。`sorted()`、`sort_by_key`、`min()`、`max()`、`min_by_key`、`max_by_key`、`to_min_heap(_by_key)`、`to_max_heap(_by_key)` と下の補助はこの順序を使う。比較演算子 `<`、`<=`、`>`、`>=` の対象は変えない。
+順序を持つキー（[ADR 0091](0091-sorting-helpers.md)）は上の型に加え、順序を持つキーを要素とするタプル・配列・`Option`（[ADR 0115](0115-collection-and-numeric-api-additions.md)）と `std.order.Reverse` で包んだ順序を持つキーとする。タプルと配列は左の要素から順に比べ、最初に異なる要素の順序に従い、一方が尽きたら短い方を前に置く。`None` は `Some` の前に置く。`Reverse(x)` は `x` の順序を逆にし、同順位は変えない。`sorted()`、`sort_by_key`、`min()`、`max()`、`min_by_key`、`max_by_key`、`to_min_heap(_by_key)`、`to_max_heap(_by_key)` と下の補助はこの順序を使う。比較演算子 `<`、`<=`、`>`、`>=` は数値、Char、String、同じ次元・種類の物理量と、これらを要素とするタプルに使える。タプルは IEEE 754 の部分順序で左から比べ、決定に関わる要素が NaN なら結果は偽とする。配列の比較演算子は要素ごとの演算のままとする。
 
 - `Array[T].binary_search(x)` と `binary_search_by_key(k, f)` は区間 `[lo, hi)` を `[0, len)` から始め、`mid = lo + (hi - lo) / 2` のキーが目標より小さければ `lo = mid + 1`、そうでなければ `hi = mid` とする。`lo == hi` で止まり、最後に `hi` を動かした比較が同順位なら `Ok(lo)`、それ以外は `Err(lo)` を返す。整列済みの入力では最も左の一致または挿入位置になる。`f` は調べた位置でだけ呼ぶ。
 - `top_k(k)` と `top_k_by_key(k, f)` はキーの降順、`bottom_k(k)` と `bottom_k_by_key(k, f)` は昇順に最大 `k` 個を返し、同順位は入力順とする。`xs.bottom_k(k) == xs.sorted().take(k)`、`xs.top_k(k) == xs.sort_by_key(fn(x: T) { order.Reverse(x) }).take(k)` が成り立つ。キーは入力順に各要素で1回計算し、保持する要素は `k` 個以下とする。`k = 0` では入力を読まずキーも計算しない。負の `k` は呼び出し時に `SHK-R007`。`Array[T]` と `Iterator[T]` の両方に定義し、結果は配列とする。
@@ -174,6 +174,10 @@ break は最も内側のループを直ちに抜け、continue は次の反復�
 - `nth(i)` は 0 始まりの位置 `i` で走査を止め、その要素を `Some` で返す。先に入力が尽きた場合は `None`。`step_by(n)` は位置 0、`n`、`2*n` の順に取り出す。`nth` の負の位置と `step_by`、`windows`、`chunks` の 0 以下の幅は呼び出し時に `SHK-R007`。
 - `zip(other)` は左右のイテレータから対を作る。右の個数の既知の上限に達した場合は次の左要素も要求しない。それ以外は左から順に1要素ずつ要求し、どちらかが尽きた時点で終了する。`chain(other)` は左が尽きてから右を走査する。`flat_map(f)` は各要素に対し `f` が返す配列またはイテレータを順番に展開する。短絡時も開いた順の逆に走査を終了し、ジェネレータの後始末を行う。
 - `rev()` は配列・整数範囲・文字列の `chars()` を末尾から読む。これらの入力に `map`、`filter`、`filter_map` のみを適用した場合も逆方向に走査する。他の入力は有限であることを要し、最初に要素が要求されたときに全入力を保持して逆順に返す。`rev().take(0)` では入力を読まない。コールバックはいずれも純粋とする。
+
+## コレクションと数値の追加 API
+
+配列の `insert`、`remove_at`、`swap`、`fill`、`split_at`、`rotate_left`、`rotate_right`、`pop`、`is_sorted`、`flatten`、`Array.filled`、`Array.from_fn`、イテレータの `scan`、`cycle`、`flatten`、`unzip`、`collect_string`、`for_each`、`min_by`、`max_by`、集合演算、辞書の `get_or`、`update`、`upsert`、`merge`、`filter`、`map_values`、整数と浮動小数点数の補助メソッドと定数、`panic`、`todo`、`unreachable`（`SHK-R012`）、`String` と物理量の複合代入、即時に呼び出すコールバックのエフェクトは [ADR 0115](0115-collection-and-numeric-api-additions.md) に従う。
 
 ## フーリエ変換
 

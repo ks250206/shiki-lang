@@ -303,6 +303,10 @@ pub enum Source {
     Zip(Arc<Pipeline>, Arc<Pipeline>),
     Chain(Arc<Pipeline>, Arc<Pipeline>),
     FlatMap(Arc<Pipeline>, Value),
+    /// Each item of an iterator of arrays or iterators (ADR 0115).
+    Flatten(Arc<Pipeline>),
+    /// The items of a finite recipe, repeated without end (ADR 0115).
+    Cycle(Arc<Pipeline>),
     Reverse(Arc<Pipeline>),
     Array(crate::array::Buffer),
     Chars(Arc<str>),
@@ -388,12 +392,17 @@ pub struct Pipeline {
 #[derive(Clone)]
 pub enum Stage {
     Enumerate(i64),
+    /// The running accumulator and the step function (ADR 0115).
+    Scan(Value, Value),
     Map(Value),
     Filter(Value),
     FilterMap(Value),
     SkipWhile(Option<Value>),
     TakeWhile(Value),
-    StepBy { step: u64, remaining: u64 },
+    StepBy {
+        step: u64,
+        remaining: u64,
+    },
     Skip(u64),
     Take(u64),
 }
@@ -1349,27 +1358,17 @@ impl Value {
         if let (Self::Data(d), Lit(Float(x))) | (Lit(Float(x)), Self::Data(d)) = (&self, &other) {
             return Ok(d.scale(op, *x));
         }
-        if let (Self::Data(a), Self::Data(b)) = (&self, &other) {
-            return a.binary(op, b, span);
-        }
         if matches!(op, "<" | "<=" | ">" | ">=") {
-            let order = match (self, other) {
-                (Lit(Int(a)), Lit(Int(b))) => a.partial_cmp(&b),
-                (Lit(Fixed(a)), Lit(Fixed(b))) => a.partial_cmp(&b),
-                (Lit(Narrow(_, a)), Lit(Narrow(_, b))) => a.partial_cmp(&b),
-                (a, b) if a.float().is_some() => {
-                    a.float().unwrap().partial_cmp(&b.float().unwrap())
-                }
-                (Lit(Char(a)), Lit(Char(b))) => a.partial_cmp(&b),
-                (Lit(String(a)), Lit(String(b))) => a.partial_cmp(&b),
-                _ => unreachable!("checked comparison"),
-            };
+            let order = partial_order(&self, &other);
             return Ok(Lit(Bool(order.is_some_and(|o| match op {
                 "<" => o.is_lt(),
                 "<=" => o.is_le(),
                 ">" => o.is_gt(),
                 _ => o.is_ge(),
             }))));
+        }
+        if let (Self::Data(a), Self::Data(b)) = (&self, &other) {
+            return a.binary(op, b, span);
         }
         Ok(Lit(match (self, other) {
             (Lit(Fixed(a)), Lit(Fixed(b))) => {
@@ -1425,6 +1424,33 @@ impl Value {
             (a, b) if a.float().is_some() => return Ok(crate::autodiff::binary(op, &a, &b)),
             _ => unreachable!("checked binary operator"),
         }))
+    }
+}
+
+/// The order of `<`, `<=`, `>` and `>=`. Tuples compare field by field from
+/// the left and quantities of one unit by value (ADR 0115); a NaN anywhere
+/// on the deciding path leaves the pair unordered, as in Rust.
+fn partial_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    use Literal::*;
+    use Value::Lit;
+    match (a, b) {
+        (Lit(Int(a)), Lit(Int(b))) => a.partial_cmp(b),
+        (Lit(Fixed(a)), Lit(Fixed(b))) => a.partial_cmp(b),
+        (Lit(Narrow(_, a)), Lit(Narrow(_, b))) => a.partial_cmp(b),
+        (a, b) if a.float().is_some() => a.float().unwrap().partial_cmp(&b.float().unwrap()),
+        (Lit(Char(a)), Lit(Char(b))) => a.partial_cmp(b),
+        (Lit(String(a)), Lit(String(b))) => a.partial_cmp(b),
+        (Value::Data(a), Value::Data(b)) => a.values[0].partial_cmp(&b.values[0]),
+        (Value::Variant(tag, xs, _), Value::Variant(_, ys, _)) if tag == shiki_syntax::TUPLE => {
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                match partial_order(x, y)? {
+                    std::cmp::Ordering::Equal => {}
+                    order => return Some(order),
+                }
+            }
+            Some(xs.len().cmp(&ys.len()))
+        }
+        _ => unreachable!("checked comparison"),
     }
 }
 

@@ -121,6 +121,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `SHK-R007` | 配列の添字や take の個数 |
 | `SHK-R009` / `SHK-R010` | タスクの中止・ワーカーの起動失敗 |
 | `SHK-R011` | main（同期・非同期とも）が `Err(e)` または `None` を返した。メッセージは `e` を `println` と同じ形で表示したもの。入力や権限を確認 |
+| `SHK-R012` | `panic(msg)`・`todo()`・`unreachable()` を呼び出した。メッセージは `msg`、`not yet implemented`、`entered unreachable code` |
 | `SHK-R001` / `SHK-R002` | 整数の範囲、シフト数、ゼロ除算 |
 | `SHK-R003` / `SHK-R004` | `assert`、事前条件、事後条件 |
 | `SHK-R005` | 呼び出しや値の深さの上限 |

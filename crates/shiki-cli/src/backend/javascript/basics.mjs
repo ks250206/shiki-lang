@@ -195,6 +195,35 @@ function trimMatches(s, set) {
 }
 // Char is a one-scalar string. Classification follows the Unicode
 // properties used by Rust's char methods.
+// Static builtins (ADR 0115).
+function arrayFilled(n, value, span) {
+  if (n < 0n || n > 1048576n) fail(span, "SHK-R007", "invalid array length: expected 0..=1048576");
+  return array(Array.from({ length: Number(n) }, () => value), span);
+}
+function arrayFromFn(ctx, n, f, span) {
+  if (n < 0n || n > 1048576n) fail(span, "SHK-R007", "invalid array length: expected 0..=1048576");
+  const items = [];
+  for (let i = 0n; i < n; i++) items.push(invoke(ctx, f, span, i));
+  return array(items, span);
+}
+function parseRadix(s, r, span) {
+  if (r < 2n || r > 36n) fail(span, "SHK-R007", "invalid radix: expected 2..=36");
+  const radix = Number(r), body = s.replace(/^[+-]/u, "");
+  const valid = body.length > 0 && Array.from(body).every(c => {
+    const d = parseInt(c, 36);
+    return /^[0-9a-zA-Z]$/u.test(c) && d < radix;
+  });
+  if (!valid) return variant("None", [], span);
+  let n = 0n;
+  for (const c of body) n = n * r + BigInt(parseInt(c, 36));
+  if (s.startsWith("-")) n = -n;
+  return BigInt.asIntN(64, n) === n ? variant("Some", [n], span) : variant("None", [], span);
+}
+function floatFromBits(bits) {
+  const view = new DataView(new ArrayBuffer(8));
+  view.setBigUint64(0, bits);
+  return view.getFloat64(0);
+}
 function charFromInt(n, span) {
   const ok = n >= 0n && n <= 0x10ffffn && !(n >= 0xd800n && n <= 0xdfffn);
   return variant(ok ? "Some" : "None", ok ? [String.fromCodePoint(Number(n))] : [], span);
