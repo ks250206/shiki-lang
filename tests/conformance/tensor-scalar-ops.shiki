@@ -1,0 +1,15 @@
+// Tensor and F64 scalar operators on every target (#222, ADR 0145).
+fn main() effects { Console } {
+  let t = Tensor[F64, 2, 2]([1.0, -2.0, 0.5, 4.0])
+  println((t * 2.0).data())
+  println((t + 1.0).data())
+  println((t - 1.5).data())
+  println((t / 4.0).data())
+  println((2.0 * t).data())
+  println((10.0 + t).data())
+  println((t * 0.0).data())
+  let p = Tensor[F32, 2, 2]([1.0, 2.0, 3.0, 4.0])
+  // A gradient-descent step with scalar ops.
+  let w = p - p * 0.1
+  println(w.data())
+}

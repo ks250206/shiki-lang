@@ -5182,6 +5182,27 @@ impl Checker<'_> {
                 }
             }
         }
+        // A tensor combines with an F64 scalar element by element (#222).
+        // Only the commutative operators take the scalar on the left, so the
+        // result never depends on operand order.
+        let tensor = |t: &Ty| matches!(t, Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..));
+        if tensor(&a) && b == Ty::F64 && matches!(op, "+" | "-" | "*" | "/") {
+            return Ok(a);
+        }
+        if a == Ty::F64 && tensor(&b) {
+            if matches!(op, "+" | "*") {
+                return Ok(b);
+            }
+            if matches!(op, "-" | "/") {
+                return Err(Diagnostic::new(
+                    "SHK-T009",
+                    left.span,
+                    format!(
+                        "cannot compute F64 {op} {b}; write the tensor on the left, as in t * -1.0 + k"
+                    ),
+                ));
+            }
+        }
         if let Ty::Numeric(Numeric::Quantity(x)) = &a {
             if op == "**" {
                 return quantity_power(*x, right);
