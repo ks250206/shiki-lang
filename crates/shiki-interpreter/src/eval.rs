@@ -1269,9 +1269,9 @@ impl Vm<'_> {
             Statement::Assign(name, path, op, value)
                 if op == "+="
                     && path.is_empty()
-                    && cannot_assign(value)
+                    && matches!(lookup(env, name), Value::Lit(Literal::String(_)))
                     && !self.records_coverage()
-                    && matches!(lookup(env, name), Value::Lit(Literal::String(_))) =>
+                    && cannot_assign(value) =>
             {
                 let rhs = self.expr(value, env)?;
                 if self.fuel.is_some()

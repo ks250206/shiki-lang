@@ -90,6 +90,27 @@ fn arithmetic_branches_and_ieee_values_match_reference() {
 }
 
 #[test]
+fn integer_methods_run_in_compiled_loops() {
+    compare(
+        r#"
+        let mut lo = 0
+        let mut hi = 0
+        let mut q = 0
+        for r in -50..<50 {
+          lo = lo.min(r * 3)
+          hi = hi.max(r * r)
+          q += r.div_euclid(7) * 100 + r.rem_euclid(-6) + (r - 7).rem_euclid(64)
+        }
+        println(lo)
+        println(hi)
+        println(q)
+    "#,
+        "-150\n2500\n-1852\n",
+        None,
+    );
+}
+
+#[test]
 fn traps_restore_live_bindings_before_defer_and_keep_source_spans() {
     for (statement, code, at) in [
         ("xs[3] = 1 / zero", "SHK-R007", "3"),
@@ -98,6 +119,9 @@ fn traps_restore_live_bindings_before_defer_and_keep_source_spans() {
         ("xs[0] = 7 % zero", "SHK-R002", "7 % zero"),
         ("xs[0] = min / -1", "SHK-R001", "min / -1"),
         ("xs[0] = -min", "SHK-R001", "-min"),
+        ("xs[0] = 7.rem_euclid(zero)", "SHK-R002", "7.rem_euclid(zero)"),
+        ("xs[0] = min.div_euclid(-1)", "SHK-R001", "min.div_euclid(-1)"),
+        ("xs[0] = min.rem_euclid(-1)", "SHK-R001", "min.rem_euclid(-1)"),
     ] {
         let body = format!(
             "
