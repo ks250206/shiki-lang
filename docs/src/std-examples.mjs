@@ -713,6 +713,24 @@ fn main() -> Result[Unit, String] effects { Console } {
       runnable: true,
     },
   ],
+  time: [
+    {
+      title: 'strftime 形式の書式化と解析',
+      code: `import std.time
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let t = time.parse("2024-07-14T17:31:59.041987Z")?
+  println(t.format_with("%Y年%m月%d日 %H:%M:%S.%3f %Z", "Asia/Tokyo")?)
+  match time.parse_with("Mon, 15 Jul 2024 16:24:59 -0400", "%a, %d %b %Y %T %z", "UTC")? {
+    time.Unique(u) => println(u.format("UTC")?),
+    _ => println("ambiguous"),
+  }
+  Ok(())
+}`,
+      output: `2024年07月15日 02:31:59.041 JST\n2024-07-15T20:24:59Z`,
+      runnable: true,
+    },
+  ],
   diag: [
     {
       title: 'ソーススパン付きコンパイラ風診断の整形',
