@@ -48,7 +48,7 @@ shiki build readings.shiki --target js -o readings.mjs
 node --enable-source-maps readings.mjs
 ```
 
-最初と最後のコマンドでそれぞれ `25` が表示されます。ビルド後は JavaScript ファイルだけで実行できます。`readings.mjs.map` があれば、実行時エラーのスタックに元の Shiki の位置が表示されます。マップには読み込んだモジュールを含むソース全文が入るので、配布前に内容を確認します。
+最初と最後のコマンドでそれぞれ `25` が表示されます。ビルド後は JavaScript ファイルだけで実行できます。`node` でプログラムとして実行したときの実行時エラーは、`shiki run` と同じ `readings.shiki:31:3: error[SHK-R001]: integer overflow` の形で標準エラーに出し、終了コードを `1` にします。`import` したモジュールの関数が失敗したときは、`code` と `span` を持つ `Error` を投げます。`readings.mjs.map` があれば、そのスタックに元の Shiki の位置が表示されます。マップには読み込んだモジュールを含むソース全文が入るので、配布前に内容を確認します。
 
 `-o readings.js` としても生成できます。CommonJS に設定したディレクトリでは `.mjs` を選びます。`import` で読み込むと `main` は自動実行されません。
 

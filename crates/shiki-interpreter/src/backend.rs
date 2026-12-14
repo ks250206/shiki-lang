@@ -133,7 +133,15 @@ impl Checked<'_> {
 
     /// Produce a standalone compilation unit with the versioned runtime ABI.
     pub fn lower(&self) -> Fallible<String> {
-        self.lower_runtime(Some(self.entry()?))
+        self.lower_located("")
+    }
+
+    /// `lower` with the source table of [`source_table`], so that runtime
+    /// errors name the file, line and column (ADR 0128).
+    pub fn lower_located(&self, table: &str) -> Fallible<String> {
+        let mut code = self.lower_runtime(Some(self.entry()?))?;
+        locate(&mut code, table);
+        Ok(code)
     }
 
     /// Use Rust scalars for a closed subset. The entry point and every
@@ -142,11 +150,18 @@ impl Checked<'_> {
     /// Generators, async functions and `defer` are rejected only where they
     /// are reachable from the entry (ADR 0090).
     pub fn lower_native(&self) -> Fallible<(String, bool)> {
+        self.lower_native_located("")
+    }
+
+    /// `lower_native` with the source table of [`source_table`] (ADR 0128).
+    pub fn lower_native_located(&self, table: &str) -> Fallible<(String, bool)> {
         let name = self.entry()?;
-        if let Some(code) = direct::lower(self, name) {
-            return Ok(code);
-        }
-        Ok((self.lower_runtime(Some(name))?, false))
+        let (mut code, optimize) = match direct::lower(self, name) {
+            Some(code) => code,
+            None => (self.lower_runtime(Some(name))?, false),
+        };
+        locate(&mut code, table);
+        Ok((code, optimize))
     }
 
     /// Why `lower_native` falls back to the full runtime: `None` when the
@@ -368,10 +383,13 @@ fn method(v:V,n:&str,mut a:Vec<V>,d:usize,s:Span)->Eval{{
         out.push_str(
             r#"
 fn fail(d: Diagnostic) -> ! {
-    eprintln!(
-        "{}:{}:{}: error[{}]: {}",
-        d.span.file, d.span.start, d.span.end, d.code, d.message
-    );
+    match shiki_located(d.span.file, d.span.start) {
+        Some(at) => eprintln!("{at}: error[{}]: {}", d.code, d.message),
+        None => eprintln!(
+            "{}:{}:{}: error[{}]: {}",
+            d.span.file, d.span.start, d.span.end, d.code, d.message
+        ),
+    }
     std::process::exit(1)
 }
 "#,
@@ -408,6 +426,59 @@ fn fail(d: Diagnostic) -> ! {
         Ok(out)
     }
 }
+/// Rust source for the table of an executable's sources (ADR 0128): each
+/// file's display path, the byte offsets where its lines start, the offset
+/// and extra byte count of each multi-byte character, and its length.
+/// `sources` are the paths and texts in file-index order; the line starts
+/// follow the CLI's own rule for diagnostics.
+pub fn source_table(sources: &[(String, Vec<usize>, &str)]) -> String {
+    let mut out = String::from("static SHIKI_SOURCES:&[(&str,&[u32],&[(u32,u8)],u32)]=&[");
+    for (path, lines, text) in sources {
+        write!(out, "({path:?},&{lines:?},&[").unwrap();
+        for (i, c) in text.char_indices().filter(|(_, c)| !c.is_ascii()) {
+            write!(out, "({i},{}),", c.len_utf8() - 1).unwrap();
+        }
+        writeln!(out, "],{}),", text.len()).unwrap();
+    }
+    out.push_str("];\n");
+    out
+}
+
+/// Append the source table and the lookup that runtime errors use.
+fn locate(code: &mut String, table: &str) {
+    if table.is_empty() {
+        code.push_str("static SHIKI_SOURCES:&[(&str,&[u32],&[(u32,u8)],u32)]=&[];\n");
+    } else {
+        code.push_str(table);
+    }
+    code.push_str(
+        r#"
+/// `path:line:column` of a byte offset, as `shiki run` reports it (ADR 0128).
+/// `shiki run` asks for byte offsets instead, which it maps itself.
+#[cold]
+fn shiki_located(file: usize, byte: usize) -> Option<String> {
+    if std::env::var_os("SHIKI_RUNTIME_SPANS").is_some() {
+        return None;
+    }
+    let &(path, lines, wide, len) = SHIKI_SOURCES.get(file)?;
+    let mut byte = u32::try_from(byte).unwrap_or(u32::MAX).min(len);
+    let i = wide.partition_point(|&(at, _)| at < byte);
+    if let Some(&(at, extra)) = i.checked_sub(1).map(|i| &wide[i])
+        && byte <= at + u32::from(extra)
+    {
+        byte = at;
+    }
+    let row = lines.partition_point(|&start| start <= byte).checked_sub(1)?;
+    let start = lines[row];
+    let first = wide.partition_point(|&(at, _)| at < start);
+    let last = wide.partition_point(|&(at, _)| at < byte);
+    let extra: u32 = wide[first..last].iter().map(|&(_, e)| u32::from(e)).sum();
+    Some(format!("{path}:{}:{}", row + 1, byte - start - extra + 1))
+}
+"#,
+    );
+}
+
 impl Lower<'_> {
     /// One binary operation. Only a program that uses `std.exact` carries
     /// its runtime, so only it dispatches exact records (ADR 0086).

@@ -2,6 +2,37 @@
 function fail(span, code, message) {
   throw Object.assign(new Error(span + ": error[" + code + "]: " + message), { code, span });
 }
+// ADR 0128: a built module run as a program reports a runtime error as
+// `shiki run` does, as `path:line:column: error[CODE]: message`, and sets
+// the exit code. Other exceptions propagate unchanged.
+function reportFailure(e, sources) {
+  if (typeof e?.code !== "string" || !e.code.startsWith("SHK-") || typeof e.span !== "string") throw e;
+  const [file, start] = e.span.split(":").map(Number);
+  const line = locate(sources, file, start, e.span) + e.message.slice(e.span.length) + "\n";
+  if (globalThis.process?.stderr) {
+    globalThis.process.stderr.write(line);
+    globalThis.process.exitCode = 1;
+  } else console.error(line.slice(0, -1));
+}
+// `path:line:column` of a byte offset: the column counts characters.
+function locate(sources, file, byte, fallback) {
+  const entry = sources[file];
+  if (!entry) return fallback;
+  const [path, lines, wide, length] = entry;
+  const before = (list, at) => {
+    let lo = 0, hi = list.length;
+    while (lo < hi) { const mid = (lo + hi) >>> 1; if (at(list[mid])) lo = mid + 1; else hi = mid; }
+    return lo;
+  };
+  byte = Math.min(byte, length);
+  const i = before(wide, ([at]) => at < byte);
+  if (i > 0 && byte <= wide[i - 1][0] + wide[i - 1][1]) byte = wide[i - 1][0];
+  const row = before(lines, start => start <= byte) - 1;
+  if (row < 0) return fallback;
+  let extra = 0;
+  for (let k = before(wide, ([at]) => at < lines[row]); k < wide.length && wide[k][0] < byte; k++) extra += wide[k][1];
+  return path + ":" + (row + 1) + ":" + (byte - lines[row] - extra + 1);
+}
 function enter(parent, span) {
   if (parent.depth >= 512) fail(span, "SHK-R005", "call depth limit exceeded");
   return { parent, depth: parent.depth + 1, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host };
