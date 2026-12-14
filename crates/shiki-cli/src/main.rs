@@ -1683,6 +1683,54 @@ fn module_name(dir: &Path, file: &Path) -> Option<String> {
         .map(|_| module)
 }
 
+/// `check` and `test` of a package also load its integration tests: every
+/// module under `tests/` beside shiki.toml (ADR 0131). They live in an
+/// internal package that depends on the package itself under its name
+/// (with `_` for `-`), so `import geo` there is the package's entry module.
+/// The entry is then imported like any other module, once, instead of
+/// being the root file, and the test files are reached as `tests.FILE`.
+#[cfg(not(target_family = "wasm"))]
+fn integration_tests(project: &mut Project) {
+    let Some(root) = project.package_root() else {
+        return;
+    };
+    let dir = root.join("tests");
+    if !dir.is_dir() || project.packages[0].deps.contains_key("tests") {
+        return;
+    }
+    let modules: Vec<String> = shiki_files(&dir)
+        .iter()
+        .filter_map(|file| module_name(&dir, file))
+        .collect();
+    let (Some(name), Some(entry)) = (
+        package::manifest_name(&root),
+        project
+            .entry
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_owned),
+    ) else {
+        return;
+    };
+    if modules.is_empty() {
+        return;
+    }
+    let id = project.packages.len();
+    let mut deps = project.packages[0].deps.clone();
+    deps.insert(name.replace('-', "_"), 0);
+    project.packages.push(Package {
+        src: dir,
+        deps,
+        snapshot: None,
+        registry: false,
+    });
+    project.packages[0].deps.insert("tests".to_owned(), id);
+    project.source = Some(format!("import {entry} as module0\n"));
+    project
+        .extra
+        .extend(modules.iter().map(|m| format!("tests.{m}")));
+}
+
 /// The project for a command's optional file or directory argument.
 #[cfg(not(target_family = "wasm"))]
 fn open_project(
@@ -1707,6 +1755,7 @@ fn open_project(
             .filter(|file| **file != project.entry)
             .filter_map(|file| module_name(&src, file))
             .collect();
+        integration_tests(&mut project);
     }
     Ok(project)
 }
@@ -1982,7 +2031,11 @@ fn execute(
             #[cfg(target_family = "wasm")]
             checked.run_with(&mut io::stdout().lock(), &policy)?;
         }
-        "test" => return testing::run(&checked, sources, &project.entry, json, tests),
+        "test" => {
+            return testing::run(&checked, sources, &project.entry, json, tests, &|name| {
+                project.user_names(name)
+            });
+        }
         _ => {}
     }
     Ok(ExitCode::SUCCESS)

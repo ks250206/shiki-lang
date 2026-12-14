@@ -166,8 +166,15 @@ pub(crate) fn run(
     entry: &Path,
     json: bool,
     options: &Options,
+    rename: &dyn Fn(&str) -> String,
 ) -> Fallible<ExitCode> {
-    let plan = checked.test_plan()?;
+    let mut plan = checked.test_plan()?;
+    // Integration tests in a package's tests/ come from an internal
+    // package; name them `tests.file...` as the user wrote the path.
+    for case in &mut plan {
+        case.name = rename(&case.name);
+        case.module = rename(&case.module);
+    }
     #[cfg(not(target_family = "wasm"))]
     let record = state::path(entry);
     #[cfg(target_family = "wasm")]
