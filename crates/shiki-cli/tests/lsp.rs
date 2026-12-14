@@ -1397,6 +1397,34 @@ fn navigation_across_modules_reports_positions_in_the_right_file() {
 }
 
 #[test]
+fn members_of_same_named_types_resolve_in_their_own_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let shape = "pub enum Shape { Circle(Int), Square(Int) }\n";
+    std::fs::write(dir.path().join("a.shiki"), shape).unwrap();
+    std::fs::write(dir.path().join("b.shiki"), shape).unwrap();
+    let main = Url::from_file_path(dir.path().join("main.shiki"))
+        .unwrap()
+        .to_string();
+    let b = Url::from_file_path(dir.path().join("b.shiki"))
+        .unwrap()
+        .to_string();
+    let src = "import a\nimport b\nfn main() {\n  let x = a.Shape.Circle(1)\n  let y = b.Shape.Circle(2)\n}\n";
+    let at = |needle: &str| json!({"textDocument":{"uri":main},"position":loc_at(src,needle,0)});
+    let responses = session(vec![
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":main,"text":src,"version":1}}}),
+        json!({"id":2,"method":"textDocument/definition","params":at("Circle(2)")}),
+        json!({"id":3,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let result = responses.iter().find(|r| r["id"] == 2).unwrap()["result"].clone();
+    assert_eq!(
+        result,
+        json!({"uri":b,"range":{"start":loc(shape,"Circle"),"end":loc_at(shape,"Circle",6)}})
+    );
+}
+
+#[test]
 fn type_completion_inside_arguments_and_arrays_lists_the_type_members() {
     let base = "struct P { x: Int }\nimpl P {\n  fn make() -> P { P { x: 1 } }\n}\nenum Shape { Circle(Int), Square(Int) }\nfn area(s: Shape) -> Int { match s { Shape.Circle(r) => r, Shape.Square(q) => q } }\nfn main() effects { Console } {\n";
     for (line, expected) in [

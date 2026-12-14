@@ -279,15 +279,18 @@ impl<'a> Index<'a> {
                 .find(|d| d.span.file == target)
                 .map(|d| d.span);
         }
-        let owner = self.resolve_token(file, at - 2)?;
-        let owner = spelling(self.files, owner)?;
+        let declared = self.resolve_token(file, at - 2)?;
+        let owner = spelling(self.files, declared)?;
+        // Two modules can declare types of one spelling: a member declared
+        // in the resolved type's own file comes first.
         self.decls
             .iter()
-            .find(|d| {
+            .filter(|d| {
                 matches!(d.item, Item::Variant | Item::Function)
                     && d.owner.as_deref() == Some(owner)
                     && spelling(self.files, d.span) == Some(word)
             })
+            .min_by_key(|d| d.span.file != declared.file)
             .map(|d| d.span)
     }
 

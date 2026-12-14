@@ -428,7 +428,7 @@ fn package_builds_write_to_target_and_typescript_uses_package_names() {
     );
     fs::write(
         lib.join("src/lib.shiki"),
-        "/// Adds two numbers.\npub fn add(left: Int, right: Int) -> Int { left + right }\npub fn neg(default: Int) -> Int { 0 - default }\n",
+        "/// Adds two numbers.\npub fn add(left: Int, right: Int) -> Int { left + right }\npub fn neg(default: Int) -> Int { 0 - default }\npub fn sub(default: Int, arg0: Int) -> Int { default - arg0 }\n",
     )
     .unwrap();
     let out = invoke(&lib, &["build", "--target", "js"], true);
@@ -459,6 +459,13 @@ fn package_builds_write_to_target_and_typescript_uses_package_names() {
     // A name TypeScript reserves falls back to its position.
     assert!(
         types.contains("declare function $api1(arg0: bigint | number): bigint;"),
+        "{types}"
+    );
+    // ... unless another parameter already has that name.
+    assert!(
+        types.contains(
+            "declare function $api2(arg0_: bigint | number, arg0: bigint | number): bigint;"
+        ),
         "{types}"
     );
     let manifest = fs::read_to_string(lib.join("pkg/package.json")).unwrap();

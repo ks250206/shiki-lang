@@ -16,9 +16,9 @@ struct Binding {
     output: String,
 }
 
-/// A parameter name in a declaration: the Shiki name, unless TypeScript
-/// reserves it or it is not an ASCII identifier, then `argN`.
-fn parameter_name(names: &[&str], i: usize) -> String {
+/// The Shiki name of parameter `i`, unless TypeScript reserves it or it is
+/// not an ASCII identifier.
+fn parameter_name(names: &[&str], i: usize) -> Option<String> {
     const RESERVED: &[&str] = &[
         "break",
         "case",
@@ -76,18 +76,29 @@ fn parameter_name(names: &[&str], i: usize) -> String {
                 && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
                 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
         {
-            (*name).to_owned()
+            Some((*name).to_owned())
         }
-        _ => format!("arg{i}"),
+        _ => None,
     }
 }
 
 fn params(args: &[Binding], names: &[&str], input: bool, promise: bool) -> String {
+    // A parameter without a usable name is `argN`, then `argN_`, ... until
+    // it differs from every other parameter's name.
+    let kept: Vec<Option<String>> = (0..args.len()).map(|i| parameter_name(names, i)).collect();
+    let mut taken: Vec<String> = kept.iter().flatten().cloned().collect();
     args.iter()
         .enumerate()
         .map(|(i, b)| {
             let ty = if input { &b.input } else { &b.output };
-            let name = parameter_name(names, i);
+            let name = kept[i].clone().unwrap_or_else(|| {
+                let mut name = format!("arg{i}");
+                while taken.contains(&name) {
+                    name.push('_');
+                }
+                taken.push(name.clone());
+                name
+            });
             if promise {
                 format!("{name}: ({ty}) | PromiseLike<{ty}>")
             } else {
