@@ -978,11 +978,22 @@ impl Lower<'_> {
     /// narrow float field of `format` keeps its exact value for `{:.2}`.
     fn shown_args(&mut self, args: &[Expr], format: bool) -> Fallible<String> {
         let mut out = vec![];
-        for arg in args {
+        for (i, arg) in args.iter().enumerate() {
             let code = self.expr(arg)?;
-            out.push(match self.checked.type_at(arg.span) {
+            let ty = self.checked.type_at(arg.span);
+            // A format value that holds a Char keeps its shape, so `{}` and
+            // `{:?}` tell 'a' from "a" (ADR 0123).
+            let shape = match ty {
+                _ if !format || i == 0 || self.checked.rewrite(arg).is_some() => None,
+                Some(Ty::Char) => Some("'c'".to_string()),
+                _ => self.shape(ty),
+            };
+            out.push(match ty {
                 Some(Ty::Narrow(dt)) if format => format!("{{ narrow: {code}, dtype: '{dt:?}' }}"),
-                _ => self.shown(arg, code),
+                _ => match shape {
+                    Some(shape) => format!("{{ shaped: {}, shape: {shape} }}", self.shown(arg, code)),
+                    None => self.shown(arg, code),
+                },
             });
         }
         Ok(out.join(", "))

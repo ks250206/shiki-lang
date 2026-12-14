@@ -1,0 +1,20 @@
+-5
+-1
+-2.5
+-9223372036854775808
+Id(3)
+[Id(4), Id(5)]
+Ok(Positive(7))
+Empty {}
+Some(Empty {})
+7
+4
+[1, 2] | Point { x: 1, y: 2 } | (1, "a", 'b')
+   Some(3)|Empty {}|
+<x> [Labeled { name: "y" }]
+Rect { h: 2, w: 1 } Circle(3)
+Id(9)
+Point { x: 5, y: 6 }
+9
+2.5 Meter
+1.5 Second

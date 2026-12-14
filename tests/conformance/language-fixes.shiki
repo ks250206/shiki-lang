@@ -1,0 +1,38 @@
+// ADR 0123 and 0124: display and parsing fixes that every backend shares.
+newtype Id = Int
+newtype Positive = Int where self > 0
+struct Empty {}
+struct Point { x: Int, y: Int }
+struct Labeled { name: String }
+impl Display for Labeled { fn to_string(self: Self) -> String { "<" + self.name + ">" } }
+enum Shape { Circle(Int), Rect { w: Int, h: Int } }
+trait Area { fn scale(self: Self) -> Int { 1 } fn area(self: Self) -> Int }
+impl Area for Point { fn area(self: Self) -> Int { self.x * self.y } }
+fn positive(n: Int) -> Int requires n > 0 ensures result > 0 { n }
+
+fn main() effects { Console } {
+  // Unary minus applies after a method call on a literal.
+  println(-5.abs())
+  println(-1.max(0))
+  println(-2.5.abs())
+  println(-9223372036854775808)
+  // Newtypes show as constructor calls, empty structs as `E {}`.
+  println(Id(3))
+  println([Id(4), Id(5)])
+  println(Positive.try_from(7))
+  println(Empty {})
+  println(Some(Empty {}))
+  // One-line trait bodies and contracts.
+  println(Point { x: 2, y: 3 }.area() + Point { x: 1, y: 1 }.scale())
+  println(positive(4))
+  // format and to_string accept every value println shows.
+  println(format("{} | {} | {}", [1, 2], Point { x: 1, y: 2 }, (1, "a", 'b')))
+  println(format("{:>10}|{:<8}|", Some(3), Empty {}))
+  println(format("{} {}", Labeled { name: "x" }, [Labeled { name: "y" }]))
+  println(format("{} {}", Shape.Rect { w: 1, h: 2 }, Shape.Circle(3)))
+  println(format("{}", Id(9)))
+  println(Point { x: 5, y: 6 }.to_string())
+  println(Shape.Circle(1).to_string().len())
+  println(Quantity[F64, Meter](2.5).to_string())
+  println(format("{}", Quantity[F64, Second](1.5)))
+}

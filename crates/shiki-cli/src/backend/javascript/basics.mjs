@@ -67,39 +67,83 @@ function scientificText(x, precision, symbol) {
   const digits = String(rounded).padStart(precision + 1, "0");
   return (bits >> 63n ? "-" : "") + digits[0] + (precision ? "." + digits.slice(1) : "") + symbol + e;
 }
-// `[[fill]align][+][#][0][width][.precision][type]`, as basics::FormatSpec.
-function formatField(value, spec) {
-  const parts = /^(?:(.)?([<>^]))?(\+)?(#)?(0)?([0-9]*)(?:\.([0-9]+))?([eEfxXbo])?$/su.exec(spec);
+// `{:g}` as basics::general: significant digits, the shorter notation and
+// no trailing zeros unless `#` keeps them.
+function generalText(x, precision, upper, keep) {
+  const p = Math.max(1, precision);
+  const sci = scientificText(x, p - 1, "e");
+  const [mantissa, e] = sci.split("e");
+  const exponent = Number(e);
+  const trim = t => keep || !t.includes(".") ? t : t.replace(/0+$/u, "").replace(/\.$/u, "");
+  if (exponent < -4 || exponent >= p) return trim(mantissa) + (upper ? "E" : "e") + exponent;
+  return trim(fixed(x, BigInt(Math.max(0, p - 1 - exponent))));
+}
+// Separators between groups of the integer part (basics::grouped).
+function groupedText(s, separator, size) {
+  const prefix = /^0[xbo]/u.test(s) ? 2 : 0;
+  const rest = s.slice(prefix);
+  const match = (size === 3 ? /^[0-9]*/u : /^[0-9a-fA-F]*/u).exec(rest)[0];
+  let out = "";
+  for (let i = 0; i < match.length; i++) {
+    if (i > 0 && (match.length - i) % size === 0) out += separator;
+    out += match[i];
+  }
+  return s.slice(0, prefix) + out + rest.slice(match.length);
+}
+// `[[fill]align][+][#][0][width][,|_][.precision][type]`, as basics::FormatSpec;
+// width and precision may be `N$`, taken from argument N (ADR 0123).
+function formatField(value, spec, args = []) {
+  const parts = /^(?:(.)?([<>^]))?(\+)?(#)?(0)?(?:([0-9]+)(\$)?)?([,_])?(?:\.([0-9]+)(\$)?)?([eEfxXbogG?])?$/su.exec(spec);
   if (!parts) return null;
-  let [, fill = " ", align, plus, alternate, zero, width, precision, mode] = parts;
+  let [, fill = " ", align, plus, alternate, zero, width = "", widthArg, group, precision, precisionArg, mode] = parts;
   if (align === undefined && fill !== " ") return null;
+  const argument = (i, limit) => {
+    const n = args[Number(i)];
+    return typeof n === "bigint" && n >= 0n && n <= BigInt(limit) ? String(n) : null;
+  };
+  if (widthArg && (width = argument(width, textLimit)) === null) return null;
+  if (precisionArg && (precision = argument(precision, 18)) === null) return null;
   if (Number(width) > textLimit || (precision !== undefined && Number(precision) > 18)) return null;
   const radix = { x: 16, X: 16, b: 2, o: 8 }[mode];
   if (radix && precision !== undefined) return null;
+  if (group && (zero || mode === "e" || mode === "E" || mode === "?" || (radix && group === ","))) return null;
   const n = Number(precision ?? 6);
-  // A narrow float shows its shortest form; precision uses its exact value.
-  if (value?.narrow !== undefined)
-    value = precision !== undefined || mode ? value.narrow : shown(value.narrow, value.dtype);
-  const integer = typeof value === "bigint", float = typeof value === "number";
   let negative = false, s;
   const split = text => text.startsWith("-") ? (negative = true, text.slice(1)) : text;
-  if (precision !== undefined || mode === "f" || mode === "e" || mode === "E") {
-    if (!float || !Number.isFinite(value) || alternate) return null;
-    s = split(mode === "e" || mode === "E" ? scientificText(value, n, mode) : fixed(value, BigInt(n)));
-  } else if (radix) {
-    if (!integer) return null;
-    s = split(value.toString(radix));
-    if (mode === "X") s = s.toUpperCase();
-    if (alternate) s = { 16: "0x", 2: "0b", 8: "0o" }[radix] + s;
+  if (mode === "?") {
+    if (precision !== undefined || plus || alternate || zero) return null;
+    s = value?.shaped !== undefined ? nested(value.shaped, value.shape)
+      : nested(value?.narrow !== undefined ? shown(value.narrow, value.dtype) : value);
+  } else if (value?.shaped !== undefined) {
+    if (precision !== undefined || plus || alternate || zero || group || mode) return null;
+    s = display(value.shaped, value.shape);
   } else {
-    if (alternate || ((plus || zero) && !integer && !float)) return null;
-    s = integer || float ? split(display(value)) : display(value);
+    // A narrow float shows its shortest form; precision uses its exact value.
+    if (value?.narrow !== undefined)
+      value = precision !== undefined || mode ? value.narrow : shown(value.narrow, value.dtype);
+    const integer = typeof value === "bigint", float = typeof value === "number";
+    if (mode === "g" || mode === "G") {
+      if (!float || !Number.isFinite(value)) return null;
+      s = split(generalText(value, Number(precision ?? 6), mode === "G", !!alternate));
+    } else if (precision !== undefined || mode === "f" || mode === "e" || mode === "E") {
+      if (!float || !Number.isFinite(value) || alternate) return null;
+      s = split(mode === "e" || mode === "E" ? scientificText(value, n, mode) : fixed(value, BigInt(n)));
+    } else if (radix) {
+      if (!integer) return null;
+      s = split(value.toString(radix));
+      if (mode === "X") s = s.toUpperCase();
+      if (alternate) s = { 16: "0x", 2: "0b", 8: "0o" }[radix] + s;
+    } else {
+      if (alternate || ((plus || zero || group) && !integer && !float)) return null;
+      s = integer || float ? split(display(value)) : display(value);
+    }
+    if (group && (radix === 16 || !/[eE]/u.test(s))) s = groupedText(s, group, radix ? 4 : 3);
   }
   const sign = negative ? "-" : plus && s !== "NaN" ? "+" : "";
   const pad = Math.max(0, Number(width) - Array.from(sign + s).length);
   if (pad * textSize(fill) + textSize(sign + s) > textLimit) return null;
   if (zero) {
-    const at = alternate ? 2 : 0;
+    const at = alternate && radix ? 2 : 0;
     return sign + s.slice(0, at) + "0".repeat(pad) + s.slice(at);
   }
   const before = align === "<" ? 0 : align === "^" ? Math.floor(pad / 2) : pad;
@@ -118,7 +162,12 @@ function formatValues([template, ...args], span) {
       const index = match[1] === "" ? next++ : Number(match[1]);
       if (index >= args.length) invalid();
       used[index] = true;
-      part = formatField(args[index], match[2] ?? "");
+      // Arguments named as a width or precision (`{:1$}`) count as used.
+      for (const m of (match[2] ?? "").matchAll(/([0-9]+)\$/gu)) {
+        if (Number(m[1]) >= args.length) invalid();
+        used[Number(m[1])] = true;
+      }
+      part = formatField(args[index], match[2] ?? "", args);
       if (part === null) invalid();
     }
     offset += textSize(part);

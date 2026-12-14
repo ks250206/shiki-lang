@@ -311,6 +311,21 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
             }
         }
     }
+    let declares_format = source.contains("format") && {
+        let words: Vec<&str> = tokens
+            .iter()
+            .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+            .map(|t| t.text(source))
+            .collect();
+        words.windows(2).any(|w| w == ["fn", "format"])
+            || source.lines().any(|line| {
+                let line = line.trim_start().trim_start_matches("pub ");
+                (line.starts_with("use ") || line.starts_with("import "))
+                    && line
+                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .any(|w| w == "format")
+            })
+    };
     let mut p = Parser {
         enclosing: String::new(),
         nested_functions: vec![],
@@ -334,6 +349,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         macro_names: vec![],
         self_type: None,
         in_generator: false,
+        declares_format,
         mutable_bindings: Default::default(),
         param_patterns: None,
         locals: vec![],
@@ -1507,6 +1523,9 @@ struct Parser<'a> {
     macro_names: Vec<Name>,
     self_type: Option<(String, Vec<TypeParam>)>,
     in_generator: bool,
+    /// Whether this file declares or imports a function named `format`,
+    /// whose templates are its own.
+    declares_format: bool,
     /// Spans of the names bound by `mut x` in a pattern (ADR 0118).
     mutable_bindings: std::collections::HashSet<Span>,
     /// While parsing the parameters of a function or closure with a body:
@@ -3734,10 +3753,11 @@ impl<'a> Parser<'a> {
                         self.meta.expand(name, args, self.span(start))?
                     }
                 } else if self.eat("(") {
-                    Call(
-                        Callee { name, type_args },
-                        self.list(")", |p| p.expr(0, true))?,
-                    )
+                    let mut args = self.list(")", |p| p.expr(0, true))?;
+                    if name.text == "format" && type_args.is_empty() && !self.declares_format {
+                        self.name_format_fields(&mut args);
+                    }
+                    Call(Callee { name, type_args }, args)
                 } else if allow_struct
                     && self.at("{")
                     && let Some((variant, payload)) = self.record_variant(&name)
@@ -3890,6 +3910,45 @@ impl<'a> Parser<'a> {
             self.finish(mark, "Expression")?;
         }
         Ok(lhs)
+    }
+
+    /// `format("{total:>width$}", ...)` reads variables in scope: the
+    /// template names positions after the written arguments, and the
+    /// names become those arguments (ADR 0123).
+    fn name_format_fields(&mut self, args: &mut Vec<Expr>) {
+        let Some(Expr {
+            kind: ExprKind::Lit(Literal::String(text)),
+            span,
+        }) = args.first()
+        else {
+            return;
+        };
+        let span = *span;
+        let (template, names) = crate::format_names(text, args.len() - 1);
+        if names.is_empty() {
+            return;
+        }
+        args[0].kind = ExprKind::Lit(Literal::String(template.into()));
+        // A name's span lies inside the literal, where an escape before it
+        // can shift it; it never leaves the literal.
+        let last = span.end.saturating_sub(1).max(span.start);
+        for (text, at) in names {
+            let start = (span.start + 1 + at).min(last);
+            let name = Name {
+                public: false,
+                span: Span {
+                    start,
+                    end: (start + text.len()).min(last).max(start),
+                    ..span
+                },
+                text,
+            };
+            self.const_use(&name, false);
+            args.push(Expr {
+                span: name.span,
+                kind: ExprKind::Var(name),
+            });
+        }
     }
 
     /// Record a name that refers to a module-level or imported constant

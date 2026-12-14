@@ -1458,7 +1458,7 @@ fn check_template(
         return Err(Diagnostic::new(
             "SHK-T001",
             args[0].span,
-            "invalid format template; a field is {}, {0} or {:spec}, and braces are written {{ and }}",
+            "invalid format template; a field is {}, {0}, {name} or {:spec}, and braces are written {{ and }}",
         ));
     };
     let fields = pieces
@@ -1488,14 +1488,29 @@ fn check_template(
         return Err(Diagnostic::new("SHK-T002", args[0].span, message));
     }
     for piece in &pieces {
+        let Piece::Field(_, spec) = piece else {
+            continue;
+        };
+        // `{:1$}` and `{:.2$}` take the width or precision from an Int.
+        for i in [spec.width_arg, spec.precision_arg].into_iter().flatten() {
+            if classes[i].is_some_and(|c| c != crate::basics::FormatClass::Integer) {
+                return Err(Diagnostic::new(
+                    "SHK-T001",
+                    args[i + 1].span,
+                    "a width or precision argument (`N$`) must be an Int",
+                ));
+            }
+        }
+    }
+    for piece in &pieces {
         if let Piece::Field(i, spec) = piece
             && let Some(class) = classes[*i]
             && !spec.accepts(class)
         {
             let wanted = match spec.kind {
-                crate::basics::FormatKind::Fixed | crate::basics::FormatKind::Exponent(_) => {
-                    "a floating-point value"
-                }
+                crate::basics::FormatKind::Fixed
+                | crate::basics::FormatKind::Exponent(_)
+                | crate::basics::FormatKind::General(_) => "a floating-point value",
                 crate::basics::FormatKind::Display if !spec.alternate => "a number",
                 _ => "an integer",
             };
@@ -3598,8 +3613,12 @@ impl Checker<'_> {
                 arity(name, 1, 0)?;
             }
             let mut diverges = self.expect(&args[0], &Ty::String)? == Ty::Never;
+            let template = match &args[0].kind {
+                ExprKind::Lit(Literal::String(text)) => crate::basics::parse_template(text),
+                _ => None,
+            };
             let mut classes = vec![];
-            for arg in &args[1..] {
+            for (i, arg) in args[1..].iter().enumerate() {
                 let ty = self.expr(arg)?;
                 let ty = self.inf.resolve(&ty);
                 classes.push(match ty {
@@ -3608,22 +3627,26 @@ impl Checker<'_> {
                     Ty::Never => None,
                     _ => Some(crate::basics::FormatClass::Other),
                 });
-                if !ty.numeric() && !matches!(ty, Ty::String | Ty::Char | Ty::Bool | Ty::Never) {
-                    // A user type or parameter that implements Display formats
-                    // as its string (ADR 0104); built-in arguments keep the
-                    // Edition 2026 scalar rule.
-                    let user = match &ty {
-                        Ty::Param(_) | Ty::Dyn(..) => true,
-                        Ty::Named(n, _) => n != TUPLE && crate::value::exact_kind(n).is_none(),
-                        _ => false,
-                    };
-                    if !user
-                        || !self.globals.standard("Display")
-                        || !self.globals.head_implements(&ty, "Display", self.bounds)
-                    {
-                        return Err(invalid(arg.span, "format", &ty));
-                    }
-                    self.display_argument(arg, &ty, true);
+                if matches!(ty, Ty::Var(_)) {
+                    return Err(Diagnostic::new(
+                        "SHK-T003",
+                        arg.span,
+                        "cannot infer the type of this format argument; annotate it",
+                    ));
+                }
+                // Every value println shows formats as println shows it
+                // (ADR 0123): a Display implementation renders it, except
+                // for a value that only `{:?}` fields show.
+                let only_debug = template.as_ref().is_some_and(|pieces| {
+                    pieces.iter().all(|p| match p {
+                        crate::basics::Piece::Field(j, spec) => {
+                            *j != i || spec.kind == crate::basics::FormatKind::Debug
+                        }
+                        crate::basics::Piece::Text(_) => true,
+                    })
+                });
+                if !only_debug && self.globals.standard("Display") {
+                    self.display_argument(arg, &ty, false);
                 }
                 diverges |= ty == Ty::Never;
             }

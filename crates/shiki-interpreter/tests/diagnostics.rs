@@ -846,3 +846,44 @@ fn literal_and_syntax_messages_name_the_problem() {
         "(-5, -1, -2.5, -9223372036854775808)\n"
     );
 }
+
+#[test]
+fn format_fields_are_checked() {
+    let body = |line: &str| format!("fn main() effects {{ Console }} {{\n  {line}\n}}");
+    for (line, code, text) in [
+        ("println(format(\"{nope}\"))", "SHK-N001", "unknown name 'nope'"),
+        (
+            "println(format(\"{:1$}\", 5, 2.0))",
+            "SHK-T001",
+            "a width or precision argument (`N$`) must be an Int",
+        ),
+        (
+            "println(format(\"{:g}\", 5))",
+            "SHK-T001",
+            "this format field expects a floating-point value",
+        ),
+        (
+            "println(format(\"{:,}\", \"s\"))",
+            "SHK-T001",
+            "this format field expects a number",
+        ),
+        (
+            "println(format(\"{:,x}\", 5))",
+            "SHK-T001",
+            "invalid format template; a field is {}, {0}, {name} or {:spec}, and braces are written {{ and }}",
+        ),
+        (
+            "println(format(\"{:.2?}\", 5))",
+            "SHK-T001",
+            "invalid format template; a field is {}, {0}, {name} or {:spec}, and braces are written {{ and }}",
+        ),
+    ] {
+        assert_eq!(message(&body(line)), (code, text.into()), "{line}");
+    }
+    // A name in a template points into the literal.
+    let d = diagnose(&body("println(format(\"a {nope}\"))"));
+    assert_eq!((d.span.start, d.span.end), (53, 57));
+    // A file that declares its own format keeps its templates as written.
+    let own = "fn format(t: String) -> String { t }\nfn main() effects { Console } { println(format(\"{x}\")) }";
+    assert_eq!(run_output(own), "{x}\n");
+}
