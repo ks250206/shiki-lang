@@ -220,7 +220,7 @@ console.log(await read("sample.txt")); // こちらは Err
 
 ## 対応範囲
 
-整数・浮動小数点数・文字列の計算、配列、パターン照合、クロージャ、ループ、契約、`std.bytes`、`std.random`（シードによる再現可能な乱数と `Rng`）、`std.http` のデータ操作、`Console`、`await`、`Task.sleep` と `Task.join` が使えます。`Task.join` は JavaScript のイベントループ上で動きます。`Task.timeout` と失敗時の他のタスクの中断には対応していません。
+整数・浮動小数点数・文字列の計算、配列、パターン照合、クロージャ、ループ、契約、`std.bytes`、`std.random`（シードによる再現可能な乱数と `Rng`）、`std.http` のデータ操作、`Console`、`await`、`Task.sleep`、`Task.join`、`Task.zip` と `Task.all` が使えます。これらは JavaScript のイベントループ上で動きます。`Task.timeout` と失敗時の他のタスクの中断には対応していません。
 
 独自の操作と `Op.handle`（[独自の操作とタスクのハンドラー](../host-effects/)）もインタプリタと同じ結果になります。`Json`・`Csv`・`Toml`・`Yaml` の型付きの変換、`Task.timeout`・`Task.select`、`Channel`、`std.exact`、自動微分などは未対応で、ビルド時に呼び出し位置の `SHK-B001` になります。
 

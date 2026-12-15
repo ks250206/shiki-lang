@@ -668,6 +668,56 @@ const TAKE_SKIP_DIRECT: &str = r#"fn main() effects { Console } {
   println(names.take(1)[0] + names.skip(1)[0])
 }"#;
 
+const STREAMED_JOIN: &str = r#"async fn slow(name: String, steps: Int) -> Int effects { Async, Clock, Console } {
+  for i in 0..<steps {
+    println((name, i))
+    let _ = await Task.sleep(700)
+  }
+  steps
+}
+
+async fn quick(name: String) -> Int effects { Async, Console } {
+  println((name, "done"))
+  1
+}
+
+async fn main() effects { Async, Clock, Console } {
+  println("start")
+  println(await Task.join(quick("q"), slow("a", 3), slow("b", 2)))
+}"#;
+
+/// A task group writes the output of its first unfinished task while the
+/// group runs, and the whole output keeps the argument order (ADR 0166).
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn task_groups_stream_output_in_argument_order() {
+    use std::io::{BufRead, BufReader, Read};
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("stream.shiki");
+    fs::write(&file, STREAMED_JOIN).unwrap();
+    for target in ["interpreter", "js", "native", "wasm"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .args(["run", file.to_str().unwrap(), "--target", target])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut seen = String::new();
+        while !seen.ends_with("(\"a\", 1)\n") {
+            assert_ne!(out.read_line(&mut seen).unwrap(), 0, "{target}: {seen}");
+        }
+        // The second step of the head task arrived before the group ended.
+        assert!(child.try_wait().unwrap().is_none(), "{target}: {seen}");
+        out.read_to_string(&mut seen).unwrap();
+        assert!(child.wait().unwrap().success(), "{target}");
+        assert_eq!(
+            seen,
+            "start\n(\"q\", \"done\")\n(\"a\", 0)\n(\"a\", 1)\n(\"a\", 2)\n(\"b\", 0)\n(\"b\", 1)\n[1, 3, 2]\n",
+            "{target}"
+        );
+    }
+}
+
 /// Array.take/skip agree on the interpreter, both native paths (the direct
 /// subset and the full runtime), WASM and JavaScript, including the trap.
 #[test]
@@ -1348,6 +1398,16 @@ fn native_scalars_preserve_checks_spans_order_and_array_copies() {
         ),
         (
             "fn f(n: Int) -> Int requires n > 0\n { n } fn main() { let _ = f(0) }",
+            "SHK-R004",
+        ),
+        // A literal or an update of a record with an invariant checks it
+        // when it builds the value (ADR 0166).
+        (
+            "struct R { lo: Int, hi: Int, invariant lo <= hi } fn mk(lo: Int) -> R { R { lo, hi: 1 } } fn main() effects { Console } { println(mk(1).lo); let _ = mk(2) }",
+            "SHK-R004",
+        ),
+        (
+            "struct R { lo: Int, hi: Int, invariant lo <= hi } fn up(r: R, d: Int) -> R { R { hi: r.hi - d, ..r } } fn main() effects { Console } { let r = up(R { lo: 0, hi: 5 }, 5); println(r.hi); let _ = up(r, 1) }",
             "SHK-R004",
         ),
     ] {

@@ -309,7 +309,7 @@ fn main() effects { Console } {
 }
 
 #[test]
-fn invariant_structs_validate_defaults_at_compile_time_and_reject_literal_bypass() {
+fn invariant_structs_validate_defaults_at_compile_time_and_check_literals_when_built() {
     // Valid defaults on an invariant struct: Default.default() works!
     let valid = r#"
 struct Positive {
@@ -328,18 +328,30 @@ fn main() effects { Console } {
 "#;
     assert_eq!(run(valid), "(5, 10, true)\n");
 
-    // Guarded struct literal with `..` MUST still fail with SHK-T012!
-    let err = check_err(
-        r#"
+    // A guarded literal with `..` checks the invariant when it builds the
+    // value (ADR 0166): valid fields build it, others trap with SHK-R004.
+    let guarded = r#"
 struct Positive {
   pub x: Int = 5,
   invariant x > 0
 }
-fn main() { let _ = Positive { .. } }
-"#,
+fn make(x: Int) -> Positive { Positive { x, .. } }
+fn main() effects { Console } {
+  println((Positive { .. }.x, make(7).x))
+  println(make(0).x)
+}
+"#;
+    let program = parse(guarded).unwrap();
+    let mut out = Vec::new();
+    let err = check(&program)
+        .unwrap()
+        .run_with(&mut out, &Policy::default())
+        .unwrap_err();
+    assert_eq!(String::from_utf8(out).unwrap(), "(5, 7)\n");
+    assert_eq!(
+        (err.code, err.message.as_str()),
+        ("SHK-R004", "Positive invariant failed")
     );
-    assert_eq!(err.code, "SHK-T012");
-    assert!(err.message.contains("Positive.try_from"), "{err:?}");
 
     // Invalid constant defaults on an invariant struct MUST fail at compile time!
     let err = check_err(

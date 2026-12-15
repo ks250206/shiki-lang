@@ -681,7 +681,7 @@ fn bitfield(
         Some(p) => p,
         None => g.e(ExprKind::Lit(Literal::Bool(true)), &T::Bool),
     };
-    let mut ctor = checked_record(&name, &[], &record.fields, predicate);
+    let mut ctor = checked_record(&name, &[], &[], &record.fields, predicate);
     // A precise message; the shape stays the one `shiki prove` reads.
     if let ExprKind::If(_, _, Some(err)) = &mut ctor.body.kind
         && let ExprKind::Call(_, args) = &mut err.kind

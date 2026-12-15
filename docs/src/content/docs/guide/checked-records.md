@@ -28,7 +28,34 @@ fn main() effects { Console } {
 Err("Interval invariant failed")
 ```
 
-`Interval.try_from(lo, hi)` は宣言順に値を受け取り、`Result[Interval, String]` を返します。値を変更するときも新しい値を `try_from` に渡します。直接 `Interval { lo: 7, hi: 5 }` と書くと `SHK-T012` になります。フィールドの代入 `x.lo = 7` と更新構文 `Interval { lo: 7, ..x }` も条件を確かめずに値を作るので、同じく `SHK-T012` です。CSV や JSON はまず通常の構造体に読み込み、次に `try_from` を呼んでください。
+`Interval.try_from(lo, hi)` は宣言順に値を受け取り、`Result[Interval, String]` を返します。条件を満たさない値を `Err` として扱いたいときは `try_from` を使います。
+
+フィールドが見える場所では、構造体リテラル `Interval { lo: 2, hi: 5 }` と更新構文 `Interval { hi: 9, ..x }` でも値を作れます。どちらも値を作るときに条件を確かめ、満たさなければ `SHK-R004`（`Interval invariant failed`）で停止します。フィールドがすべて定数のリテラルは、コンパイル時に確かめます。`Interval { lo: 7, hi: 5 }` は `SHK-T012` です。フィールドの代入 `x.lo = 7` は条件を確かめずに値を変えるので、`SHK-T012` になります。CSV や JSON はまず通常の構造体に読み込み、次に `try_from` を呼んでください。
+
+```shiki
+struct Interval {
+  lo: Int,
+  hi: Int,
+  invariant lo <= hi
+}
+
+fn widen(x: Interval, by: Int) -> Interval {
+  Interval { hi: x.hi + by, ..x }
+}
+
+fn main() effects { Console } {
+  let x = widen(Interval { lo: 2, hi: 5 }, 3)
+  println((x.lo, x.hi))
+}
+```
+
+```text title="実行結果"
+(2, 8)
+```
+
+`widen(x, -7)` は終点が始点より小さくなるので、`SHK-R004` で停止します。
+
+`shiki prove` は、リテラルと更新構文で作る値が条件を満たすことを `invariant` という義務として確かめます。
 
 大文字から始まる通常の構造体に、フィールドを 1 つ以上と、最後に 1 つの純粋な `Bool` 式を書けます。条件は `&&` で組み合わせます。式の評価中に起きた整数オーバーフローはトラップになるので、先に範囲を確かめます。
 
@@ -83,7 +110,16 @@ fn first(xs: Array[Int]) -> Int
 }
 ```
 
-`shiki prove first.shiki --format json` を実行すると、`array bounds` を理由に `disproven` が返ります。`counterexample.parameters` の `xs.len=v0` と `model` の `(v0 0)` は長さ 0 の配列を表します。`ensures` の前に `requires !xs.is_empty()` を加えると検証が通ります。
+`shiki prove first.shiki` を実行すると、`disproven` と反例が表示されます。
+
+```text
+first: disproven
+  array bounds may fail at first.shiki:4:6
+  counterexample: xs = []
+unverified (1 functions, annotated functions, solver-trusted)
+```
+
+違反する位置は行と列で、反例は引数ごとの値で示します。構造体はフィールド名付き、`Option` は `Some(...)`、配列は先頭の 16 要素までを表示します。`--format json` では、`violations` の各要素に `line` と `column`、`counterexample.values` に引数ごとの `name` と `value` が入ります。SMT ソルバーの生のモデルは `counterexample.model` に残ります。`ensures` の前に `requires !xs.is_empty()` を加えると検証が通ります。
 
 ## 呼び出し先の事前条件を満たす
 

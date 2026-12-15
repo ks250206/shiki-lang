@@ -1084,6 +1084,29 @@ impl Lower<'_> {
         id
     }
 
+    /// A literal or `..` update of a record with an invariant runs its
+    /// checked constructor on the fields in declaration order (ADR 0166).
+    /// Other records are built as they are.
+    fn checked_record(&mut self, record: &str, value: String, span: Span, pos: &str) -> String {
+        let ctor = format!("{record}@try_from");
+        let Some(&i) = self.functions.get(ctor.as_str()) else {
+            return value;
+        };
+        let names: Vec<String> = (self.declarations[i].params.iter())
+            .map(|(p, _)| p.text.clone())
+            .collect();
+        let Some(id) = self.reference(&ctor, span) else {
+            return value;
+        };
+        let r = self.temp(span, value);
+        let args = names
+            .iter()
+            .map(|p| format!("{r}.fields[{}]", quote(p)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("invariantResult({id}($ctx, {args}), {pos})")
+    }
+
     fn temp(&mut self, span: Span, value: impl std::fmt::Display) -> String {
         let id = self.fresh();
         self.module.line(span, format!("const {id} = {value};"));
@@ -1632,6 +1655,94 @@ impl Lower<'_> {
         Ok(out.join(", "))
     }
 
+    /// The JavaScript variables that a closure at `s` reads. Resolve
+    /// captures in the enclosing scope before binding parameters. Stable
+    /// ordering keeps builds reproducible.
+    fn captures(&mut self, s: Span) -> Fallible<Vec<String>> {
+        let mut names: Vec<&str> = self.checked.closure_captures(s).collect();
+        names.sort_unstable();
+        let mut captures = vec![];
+        for name in names {
+            let id = self
+                .locals
+                .get(name)
+                .cloned()
+                .ok_or_else(|| unsupported(s, format!("missing captured local '{name}'")))?;
+            // A `let mut` local is captured by value when the closure
+            // is created (#217): later assignments outside, including
+            // in-place updates of an owned container, do not reach it.
+            // Unboxed Int and F64 locals are JavaScript variables that
+            // an arrow function would read by reference, so they are
+            // copied too.
+            let int = self.unboxed.contains(&id);
+            let float = self.floats.contains(&id);
+            let id = if self.owned.contains(&id) || int || float {
+                let snapshot = self.fresh();
+                let value = if int || float {
+                    id.clone()
+                } else {
+                    format!("share({id})")
+                };
+                self.module.line(s, format!("const {snapshot} = {value};"));
+                if int {
+                    self.unboxed.insert(snapshot.clone());
+                }
+                if float {
+                    self.floats.insert(snapshot.clone());
+                }
+                self.locals.insert(name.to_owned(), snapshot.clone());
+                snapshot
+            } else {
+                id
+            };
+            captures.push(id);
+        }
+        Ok(captures)
+    }
+
+    /// `Task.all(items, limit, worker)`. The worker becomes a function
+    /// from an item to the `[function, arguments]` pair of its task, called
+    /// just before the item's group starts. For a worker closure it
+    /// evaluates the arguments of the task its body names (ADR 0170).
+    fn task_all(&mut self, args: &[Expr], span: Span) -> Fallible<String> {
+        let items = self.expr(&args[0])?;
+        let limit = self.expr(&args[1])?;
+        let worker = self.fresh();
+        match &args[2].kind {
+            ExprKind::Closure(c) => {
+                let ExprKind::Block(_, Some(body)) = &c.body.kind else {
+                    unreachable!("checked worker closure")
+                };
+                let ExprKind::Call(task, inputs) = &body.kind else {
+                    return Err(unsupported(body.span, "task expression"));
+                };
+                let saved = self.locals.clone();
+                self.captures(args[2].span)?;
+                let param = self.bind(&c.params[0].0);
+                self.module
+                    .line(args[2].span, format!("const {worker} = ({param}) => {{"));
+                self.unbox_params(c.params.iter().map(|(n, t)| (n, t.as_ref())));
+                let function = self.task_function(task)?;
+                let values = self.args(inputs)?;
+                self.module
+                    .line(body.span, format!("return [{function}, [{values}]]; }};"));
+                self.locals = saved;
+            }
+            ExprKind::Var(n) => {
+                let function = self.task_function(n)?;
+                self.module.line(
+                    args[2].span,
+                    format!("const {worker} = item => [{function}, [item]];"),
+                );
+            }
+            _ => unreachable!("checked Task.all worker"),
+        }
+        Ok(format!(
+            "await taskAll($ctx, {items}, {limit}, {worker}, {})",
+            site(span)
+        ))
+    }
+
     fn task_function(&mut self, n: &Name) -> Fallible<String> {
         if let Some(id) = self.locals.get(&n.text) {
             return Ok(self.temp(n.span, id.clone()));
@@ -1657,7 +1768,10 @@ impl Lower<'_> {
         let ExprKind::Call(n, args) = &e.kind else {
             return Err(unsupported(e.span, "task expression"));
         };
-        if n.text == "Task.join" {
+        if n.text == "Task.all" {
+            return self.task_all(args, e.span);
+        }
+        if n.text == "Task.join" || n.text == "Task.zip" {
             let mut jobs = vec![];
             for arg in args {
                 let ExprKind::Call(task, inputs) = &arg.kind else {
@@ -1667,11 +1781,13 @@ impl Lower<'_> {
                 let values = self.args(inputs)?;
                 jobs.push(format!("[{function}, [{values}]]"));
             }
-            Ok(format!(
-                "await join($ctx, [{}], {})",
-                jobs.join(", "),
-                site(e.span)
-            ))
+            let joined = format!("await join($ctx, [{}], {})", jobs.join(", "), site(e.span));
+            Ok(if n.text == "Task.zip" {
+                // One result per task as a tuple (ADR 0166).
+                format!("variant(\"@tuple\", [...({joined})], {})", site(e.span))
+            } else {
+                joined
+            })
         } else {
             let function = self.task_function(n)?;
             let values = self.args(args)?;
@@ -1884,6 +2000,15 @@ impl Lower<'_> {
                 }
             });
         }
+        // Differentiating a struct or tuple of parameters (ADR 0165), like
+        // every `grad`, is not available on this target.
+        if let Some(owner @ Ty::Named(..)) = ty
+            && matches!(op, "grad" | "value_and_grad" | "hvp")
+            && (self.checked.display_fields(owner))
+                .is_none_or(|fields| fields.iter().all(|(field, _)| *field != op))
+        {
+            return Err(unsupported(name.span, format!("method '{op}'")));
+        }
         if let Some(Ty::Named(_, _)) = ty {
             // A checked call without a nominal method invokes a function field.
             return Ok(format!(
@@ -1913,6 +2038,8 @@ impl Lower<'_> {
                 ));
             }
             return match op {
+                // Elementwise through the callback, rounded to the dtype (ADR 0165).
+                "map" => Ok(format!("tensorMap($ctx, {v}, {args}, {})", site(span))),
                 "value" | "is_finite" | "abs" | "data" | "shape" | "mean" | "sum" | "to_csv"
                 | "transpose" | "matmul" | "solve" | "least_squares" | "add_bias" | "relu"
                 | "tanh" | "stop_gradient" => Ok(format!(
@@ -2462,45 +2589,8 @@ impl Lower<'_> {
                 format!("invoke($ctx, {fun}, {pos}, {values})")
             }
             Closure(c) => {
-                // Resolve captures in the enclosing scope before binding
-                // parameters. Stable ordering keeps builds reproducible.
                 let saved = self.locals.clone();
-                let mut names: Vec<&str> = self.checked.closure_captures(s).collect();
-                names.sort_unstable();
-                let mut captures = vec![];
-                for name in names {
-                    let id = self.locals.get(name).cloned().ok_or_else(|| {
-                        unsupported(s, format!("missing captured local '{name}'"))
-                    })?;
-                    // A `let mut` local is captured by value when the closure
-                    // is created (#217): later assignments outside, including
-                    // in-place updates of an owned container, do not reach it.
-                    // Unboxed Int and F64 locals are JavaScript variables that
-                    // an arrow function would read by reference, so they are
-                    // copied too.
-                    let int = self.unboxed.contains(&id);
-                    let float = self.floats.contains(&id);
-                    let id = if self.owned.contains(&id) || int || float {
-                        let snapshot = self.fresh();
-                        let value = if int || float {
-                            id.clone()
-                        } else {
-                            format!("share({id})")
-                        };
-                        self.module.line(s, format!("const {snapshot} = {value};"));
-                        if int {
-                            self.unboxed.insert(snapshot.clone());
-                        }
-                        if float {
-                            self.floats.insert(snapshot.clone());
-                        }
-                        self.locals.insert(name.to_owned(), snapshot.clone());
-                        snapshot
-                    } else {
-                        id
-                    };
-                    captures.push(id);
-                }
+                let mut captures = self.captures(s)?;
                 captures.sort_unstable();
                 let captures = captures.join(", ");
                 let outer_defers = std::mem::replace(&mut self.defers, has_defer(&c.body));
@@ -2576,11 +2666,16 @@ impl Lower<'_> {
                     for (field, expr) in fields {
                         parts.push(format!("[{}]: {}", quote(&field.text), self.expr(expr)?));
                     }
-                    format!(
+                    let record = format!(
                         "record({}, {{{}}}, {pos})",
                         quote(&n.text),
                         parts.join(", ")
-                    )
+                    );
+                    if matches!(e.kind, Struct(..)) {
+                        self.checked_record(&n.text, record, n.span, &pos)
+                    } else {
+                        record
+                    }
                 }
             }
             DefaultStruct(..) => unreachable!("elaborated by checker"),
@@ -2594,7 +2689,14 @@ impl Lower<'_> {
                     parts.push(format!("[{}]: {temp}", quote(&field.text)));
                 }
                 let base = self.expr(base)?;
-                format!("updateRecord({base}, {{{}}}, {pos})", parts.join(", "))
+                let update = format!("updateRecord({base}, {{{}}}, {pos})", parts.join(", "));
+                match self.checked.type_at(s) {
+                    Some(Ty::Named(record, _)) => {
+                        let record = record.clone();
+                        self.checked_record(&record, update, s, &pos)
+                    }
+                    _ => update,
+                }
             }
             // A field of a struct of arrays is its column (ADR 0109).
             Field(v, n) if matches!(self.checked.type_at(v.span), Some(Ty::Soa(_))) => {

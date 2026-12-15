@@ -37,6 +37,15 @@ fn finish(r: Eval) -> Fallible<V> {
         }
     }
 }
+// The task that a `Task.all` worker closure names (ADR 0170). Its body
+// cannot return or leave a loop, so only a trap ends it early.
+fn prepared(r: Result<portable::Job<'static>, Flow>) -> Fallible<portable::Job<'static>> {
+    match r {
+        Ok(job) => Ok(job),
+        Err(Flow::Trap(d)) => Err(d),
+        Err(_) => unreachable!("checked worker closure"),
+    }
+}
 fn cleaned(result: Eval, cleanup: Eval) -> Eval {
     match (result, cleanup) {
         (original @ Err(Flow::Trap(_)), _) | (original, Ok(_)) => original,

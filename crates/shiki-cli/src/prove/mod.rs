@@ -1,5 +1,6 @@
 //! SMT is an explicit external trust boundary. Never treat an unavailable,
 //! timed-out or unsupported query as a proof.
+mod counterexample;
 mod terms;
 mod vc;
 use serde_json::{Value, json};
@@ -433,6 +434,7 @@ fn disprove(
         .filter_map(|i| i.split_once('=').map(|(_, v)| v.to_string()))
         .chain((0..q.obligations.len()).map(|i| format!("bad{i}")))
         .chain(q.calls.iter().map(|(_, _, term)| term.clone()))
+        .chain(counterexample::terms(q))
         .collect::<Vec<_>>()
         .join(" ");
     let Some(values) = run(&format!("{script}(get-value ({names}))\n"))? else {
@@ -454,8 +456,8 @@ fn disprove(
         .map(|(_, (kind, span))| json!({"kind":kind,"file":span.file,"startByte":span.start}))
         .collect::<Vec<_>>();
     let model = values[4..].trim();
-    let mut counterexample =
-        json!({"parameters":q.inputs,"constructors":q.constructors,"model":model});
+    let mut counterexample = json!({"parameters":q.inputs,"constructors":q.constructors,
+        "model":model,"values":counterexample::values(q, model)});
     if !q.calls.is_empty() {
         // Ghost calls with their values in this model (ADR 0074).
         counterexample["calls"] = q
@@ -654,6 +656,7 @@ pub fn run(
             }
         };
         row["function"] = json!(f.name.text);
+        counterexample::locate(&mut row, sources);
         if selected && row["status"] != "proven" {
             success = false;
         }
@@ -757,8 +760,8 @@ pub fn run(
             if let Some(reason) = row["reason"].as_str() {
                 println!("  {reason}");
             }
-            if let Some(model) = row.get("counterexample") {
-                println!("  {} {model}", row["violations"]);
+            for line in counterexample::describe(&row, sources) {
+                println!("  {line}");
             }
             for hint in row["hints"].as_array().into_iter().flatten() {
                 println!("  hint: {}", hint["message"].as_str().unwrap_or_default());

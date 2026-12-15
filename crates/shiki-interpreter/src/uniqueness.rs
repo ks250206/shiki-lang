@@ -100,6 +100,77 @@ pub(crate) fn moves(program: &Program, definitions: &HashMap<Span, Span>) -> Has
     out
 }
 
+/// Reads that rename their binding (ADR 0164): `let y = x` or
+/// `let S { a, b } = x` in the block that declares `x` (the function body
+/// for a parameter), where the pattern binds every part of the value. When
+/// such a read is the last use of `x`, the value moves to the new names,
+/// which live exactly as long as `x` would have. Nothing is released before
+/// the block ends that the program could not release by binding the value
+/// to the new names in the first place, so the move is unobservable
+/// whatever the type, including a type parameter.
+///
+/// The value is `true` for `let mut y = x`: overwriting `y` releases the
+/// value before the block ends, which the checker accepts only for data
+/// whose release is unobservable.
+pub(crate) fn renames(program: &Program, definitions: &HashMap<Span, Span>) -> HashMap<Span, bool> {
+    let mut out = HashMap::new();
+    for f in runtime_functions(program) {
+        let params: HashSet<Binding> = f.params.iter().map(|(n, _)| n.span).collect();
+        let body = &f.body;
+        body.any(&mut |x| {
+            let ExprKind::Block(stmts, _) = &x.kind else {
+                return false;
+            };
+            let mut declared: HashSet<Binding> = if std::ptr::eq(x, body) {
+                params.clone()
+            } else {
+                HashSet::new()
+            };
+            for s in stmts {
+                let (value, total, mutable) = match s {
+                    Statement::Let {
+                        name,
+                        value,
+                        mutable,
+                        ..
+                    } => (value, name.text != "_", *mutable),
+                    Statement::Bind(p, _, value) => (value, binds_all(p), false),
+                    _ => continue,
+                };
+                if total
+                    && let ExprKind::Var(v) = &value.kind
+                    && definitions
+                        .get(&v.span)
+                        .is_some_and(|d| declared.contains(d))
+                {
+                    out.insert(v.span, mutable);
+                }
+                match s {
+                    Statement::Let { name, .. } => {
+                        declared.insert(name.span);
+                    }
+                    Statement::Bind(p, ..) => declared.extend(decls(p)),
+                    _ => {}
+                }
+            }
+            false
+        });
+    }
+    out
+}
+
+/// A pattern that binds every part of the value it matches: nothing it
+/// matches is dropped by the binding itself.
+fn binds_all(p: &Pattern) -> bool {
+    match &p.kind {
+        PatKind::Bind(n) => n.text != "_",
+        PatKind::At(_, inner) => binds_all(inner),
+        PatKind::Struct(_, fields, rest) => !rest && fields.iter().all(|(_, q)| binds_all(q)),
+        PatKind::Variant(n, items) => n.text == TUPLE && items.iter().all(binds_all),
+        _ => false,
+    }
+}
+
 /// The parameter names of each runtime function, by the span of its name.
 pub(crate) fn parameter_names(
     program: &Program,

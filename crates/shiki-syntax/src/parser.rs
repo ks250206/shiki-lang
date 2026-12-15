@@ -1129,7 +1129,13 @@ fn declarations(
                     let predicate = p.expr(0, false)?;
                     p.locals.truncate(base);
                     p.separators();
-                    functions.push(checked_record(&name, &generics, &fields, predicate));
+                    functions.push(checked_record(
+                        &name,
+                        &generics,
+                        &struct_bounds,
+                        &fields,
+                        predicate,
+                    ));
                     has_invariant = true;
                 }
                 functions.extend(default_fns);
@@ -5557,6 +5563,7 @@ fn param_types(names: &[TypeParam]) -> Vec<Type> {
 fn checked_record(
     record: &Name,
     generics: &[TypeParam],
+    bounds: &[(Name, Name)],
     fields: &[(Name, Type)],
     predicate: Expr,
 ) -> Function {
@@ -5621,7 +5628,9 @@ fn checked_record(
         no_alloc: false,
         effects: EffectRow::default(),
         generics: generics.to_vec(),
-        bounds: vec![],
+        // The constructor builds a literal, which requires the record's
+        // bounds (ADR 0119).
+        bounds: bounds.to_vec(),
         equations: vec![],
         requires: vec![],
         ensures: vec![],

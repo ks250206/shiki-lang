@@ -1,3 +1,0 @@
-// SHK-T012
-struct Range { lo: Int, hi: Int, invariant lo <= hi }
-fn widen(r: Range) -> Range { Range { hi: 0, ..r } }

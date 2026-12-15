@@ -702,6 +702,11 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..), "stop_gradient" | "tanh" | "relu") => {
             (vec![], ty.clone())
         }
+        // Elementwise with a pure F64 callback, also inside grad (ADR 0165).
+        (Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..), "map") => (
+            vec![Ty::pure_fn(vec![Ty::F64], Box::new(Ty::F64))],
+            ty.clone(),
+        ),
         (_, "grad" | "value_and_grad" | "hvp") | (Ty::F64, "second_derivative")
             if matches!(
                 ty,
@@ -1383,7 +1388,7 @@ pub fn namespace_members(receiver: &str) -> &'static [&'static str] {
             "cancel",
             "tool",
         ],
-        "Task" => &["all", "join", "select", "sleep", "timeout"],
+        "Task" => &["all", "join", "select", "sleep", "timeout", "zip"],
         "Channel" => &["new", "send", "recv", "select", "close"],
         "Atomic" => &["new", "load", "store", "compare_exchange", "fetch_add"],
         "Cell" => &["new"],

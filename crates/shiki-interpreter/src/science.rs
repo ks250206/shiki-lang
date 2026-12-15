@@ -291,7 +291,13 @@ fn divide(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
 }
 
 impl Data {
-    fn element(&self, i: usize) -> V {
+    /// A tensor of this shape from F64 elements, tracked or not, rounded
+    /// to the tensor's dtype.
+    pub(crate) fn with_elements(&self, values: Vec<V>) -> V {
+        elements(self.spec.clone(), values.into_iter())
+    }
+
+    pub(crate) fn element(&self, i: usize) -> V {
         match &self.nodes {
             Some(nodes) if nodes[i] != ad::CONSTANT => V::Tracked(self.values[i], nodes[i]),
             _ => float(self.values[i]),

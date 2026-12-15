@@ -113,6 +113,9 @@ function scientificBinary(a, op, b, unit) {
   // Keep the operand order: `1.0 / r` is not `r / 1.0`.
   return { unit: unit ?? v.unit, value: binary(a.value ?? a, op, b.value ?? b) };
 }
+function tensorMap(ctx, {dtype, shape, data}, f, span) {
+  return tensor(dtype, shape, data.map(x => invoke(ctx, f, span, x)));
+}
 function scientificMethod(v, op, [a], span) {
   if (op === "value") return v.value;
   if (op === "abs") return { unit: v.unit, value: Math.abs(v.value) };

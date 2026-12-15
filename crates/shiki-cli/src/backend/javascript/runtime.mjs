@@ -126,13 +126,46 @@ function root() { return { depth: 0, workers: 1, emit: writeOutput }; }
 async function join(ctx, jobs, span) {
   const workers = jobs.length * ctx.workers;
   if (workers > 32) fail(span, "SHK-R005", "join worker limit exceeded");
-  const buffers = jobs.map(() => "");
-  const settled = await Promise.allSettled(jobs.map(([fn, args], i) =>
-    fn({ ...ctx, workers, emit: text => { buffers[i] += text; } }, ...args)));
-  buffers.forEach(text => { if (text) echo(ctx, text, false, span); });
+  // Output streams in argument order (ADR 0166): the first unfinished task
+  // writes through, later ones buffer until every task before them settles.
+  const buffers = jobs.map(() => ""), done = jobs.map(() => false);
+  let head = 0, written;
+  const pass = text => {
+    if (written === undefined && text) {
+      try { echo(ctx, text, false, span); } catch (e) { written = e; }
+    }
+  };
+  const settle = i => {
+    done[i] = true;
+    while (head < jobs.length && done[head]) {
+      head++;
+      if (head < jobs.length) { pass(buffers[head]); buffers[head] = ""; }
+    }
+  };
+  const settled = await Promise.allSettled(jobs.map(([fn, args], i) => {
+    const emit = text => { if (i === head) pass(text); else buffers[i] += text; };
+    return (async () => fn({ ...ctx, workers, emit }, ...args))().then(
+      value => { settle(i); return value; },
+      error => { settle(i); throw error; });
+  }));
+  if (written !== undefined) throw written;
   const failure = settled.find(task => task.status === "rejected");
   if (failure) throw failure.reason;
   return array(settled.map(task => task.value), span);
+}
+// `Task.all` (ADR 0170): groups of at most `limit` jobs, one after another.
+// `worker` makes the `[function, arguments]` job of an item just before
+// its group starts. Results keep the order of the items.
+async function taskAll(ctx, items, limit, worker, span) {
+  const width = Number(limit);
+  if (!(width >= 1 && width <= 32)) fail(span, "SHK-R005", "Task.all limit must be 1..32");
+  const values = [];
+  for (let start = 0; start < items.length; start += width) {
+    const jobs = [];
+    for (const item of items.slice(start, start + width)) jobs.push(worker(item));
+    values.push(...await join(ctx, jobs, span));
+  }
+  return array(values, span);
 }
 
 const depth = Symbol("depth");

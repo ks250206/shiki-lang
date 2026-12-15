@@ -584,3 +584,45 @@ fn main() effects { Console } {
     assert_eq!(out, "(79998, 1, [1], [[[5, 6]], []])\n");
     assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
 }
+
+#[test]
+fn renaming_a_generic_value_moves_it() {
+    // ADR 0164: `let S { .. } = self` and `let m = m0` in the block that
+    // declares the binding rename it, so even a value whose type mentions
+    // a type parameter moves and its maps update in place.
+    let src = r#"struct Bag[K: Hash, V] { items: Map[K, V], count: Int }
+impl[K: Hash, V] Bag[K, V] {
+  fn add(self: Self, k: K, v: V) -> Self {
+    let Bag { items, count } = self
+    let mut items = items
+    items = items.insert(k, v)
+    Bag { items: items, count: count + 1 }
+  }
+}
+fn keep[V](m: Map[Int, V], k: Int, v: V) -> (Map[Int, V], Map[Int, V]) {
+  let old = m
+  let mut fresh = m
+  fresh = fresh.insert(k, v)
+  (old, fresh)
+}
+fn main() effects { Console } {
+  let mut bag: Bag[String, Int] = Bag { items: Map.new(), count: 0 }
+  for i in 0..<30000 {
+    bag = bag.add(i.to_string(), i)
+  }
+  let before = bag
+  let after = bag.add("x", 1)
+  println((before.count, after.count, before.items.len(), after.items.len()))
+  println(keep(Map.new().insert(1, "a"), 2, "b"))
+}
+"#;
+    let start = Instant::now();
+    assert_eq!(
+        run(src),
+        "(30000, 30001, 30000, 30001)\n(Map{1: \"a\"}, Map{1: \"a\", 2: \"b\"})\n"
+    );
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    // Only `keep` copies: `old` still refers to the map `fresh` updates.
+    let notes = copies(src);
+    assert!(notes.iter().all(|(line, ..)| *line >= 10), "{notes:?}");
+}

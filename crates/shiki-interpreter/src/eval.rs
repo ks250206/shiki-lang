@@ -644,6 +644,107 @@ impl Checked<'_> {
         result
     }
 
+    /// Run `f` at compile time with no output and the invariant step
+    /// budget.
+    fn quiet_invoke(&self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
+        let mut sink = std::io::sink();
+        Vm {
+            globals: &self.globals,
+            #[cfg(not(target_family = "wasm"))]
+            control: crate::host::Control::default(),
+            cells: None,
+            widgets: None,
+            captures: &self.captures,
+            out: &mut sink,
+            #[cfg(not(target_family = "wasm"))]
+            policy: &crate::Policy::default(),
+            depth: 0,
+            expr_depth: 0,
+            console: vec![],
+            handlers: vec![],
+            measures: vec![],
+            numeric_cache: HashMap::new(),
+            envs: Vec::new(),
+            fuel: Some(std::cell::Cell::new(INVARIANT_STEP_BUDGET)),
+        }
+        .invoke(f, args)
+    }
+
+    /// A literal of a record with an invariant whose fields are all
+    /// constants is checked at compile time; any other literal is checked
+    /// when it builds the value (ADR 0166).
+    pub(crate) fn verify_literal_invariants(&self) -> Fallible<()> {
+        fn constant(globals: &crate::types::Globals, e: &Expr) -> Option<Value> {
+            let literal = match &e.kind {
+                ExprKind::Lit(l) => globals.literal(l, e.span),
+                ExprKind::Unary(op, x) if op == "-" => match &x.kind {
+                    ExprKind::Lit(Literal::Int(n))
+                        if globals.literal(&Literal::Int(*n), x.span) == Literal::Int(*n) =>
+                    {
+                        Literal::Int(n.checked_neg()?)
+                    }
+                    ExprKind::Lit(Literal::Float(f)) => Literal::Float(-f),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            Some(Value::Lit(literal))
+        }
+        let bodies = (self.program.functions.iter())
+            .chain(self.program.impls.iter().flat_map(|i| &i.methods))
+            .filter(|f| !f.name.text.ends_with("@try_from"));
+        let mut found = None;
+        for f in bodies {
+            f.body.any(&mut |e| {
+                let ExprKind::Struct(name, fields) = &e.kind else {
+                    return false;
+                };
+                if !self.globals.guarded(&name.text) {
+                    return false;
+                }
+                let Some(ctor) = self
+                    .globals
+                    .functions
+                    .get(&format!("{}@try_from", name.text))
+                else {
+                    return false;
+                };
+                let ctor = ctor.function;
+                if !ctor.generics.is_empty() {
+                    return false;
+                }
+                let mut args = vec![];
+                for (param, _) in &ctor.params {
+                    match fields.iter().find(|(n, _)| n.text == param.text) {
+                        Some((_, value)) => match constant(&self.globals, value) {
+                            Some(value) => args.push(value),
+                            None => return false,
+                        },
+                        None => return false,
+                    }
+                }
+                match self.quiet_invoke(ctor, args) {
+                    Ok(Value::Variant(tag, _, _)) if tag == "Err" => {
+                        found = Some(Diagnostic::new(
+                            "SHK-T012",
+                            e.span,
+                            format!(
+                                "this literal violates the invariant of {}",
+                                crate::types::display_name(&name.text)
+                            ),
+                        ));
+                        true
+                    }
+                    _ => false,
+                }
+            });
+            if let Some(d) = found.take() {
+                return Err(d);
+            }
+        }
+        Ok(())
+    }
+
     /// Compile-time verification of default field values on guarded structs
     /// with `invariant` clauses (ADR 0111).
     pub(crate) fn verify_default_invariants(&self) -> Fallible<()> {
@@ -670,29 +771,7 @@ impl Checked<'_> {
                 .get(&format!("{}@try_from", s.name.text))
                 .expect("guarded record has @try_from")
                 .function;
-            let eval_fn = |f: &Function, args: Vec<Value>| -> Fallible<Value> {
-                let mut sink = std::io::sink();
-                Vm {
-                    globals: &self.globals,
-                    #[cfg(not(target_family = "wasm"))]
-                    control: crate::host::Control::default(),
-                    cells: None,
-                    widgets: None,
-                    captures: &self.captures,
-                    out: &mut sink,
-                    #[cfg(not(target_family = "wasm"))]
-                    policy: &crate::Policy::default(),
-                    depth: 0,
-                    expr_depth: 0,
-                    console: vec![],
-                    handlers: vec![],
-                    measures: vec![],
-                    numeric_cache: HashMap::new(),
-                    envs: Vec::new(),
-                    fuel: Some(std::cell::Cell::new(INVARIANT_STEP_BUDGET)),
-                }
-                .invoke(f, args)
-            };
+            let eval_fn = |f: &Function, args: Vec<Value>| self.quiet_invoke(f, args);
             let field_values: Vec<Value> = if derived_default {
                 let default_fn = self
                     .globals
@@ -884,6 +963,33 @@ struct Vm<'a> {
 }
 
 impl Vm<'_> {
+    /// A literal or `..` update of a record with an invariant runs its
+    /// checked constructor (ADR 0166); a violation traps.
+    fn checked_record(&mut self, value: Value, span: Span) -> Fallible<Value> {
+        let Value::Record(name, fields, _) = &value else {
+            unreachable!("checked record literal")
+        };
+        let ctor = self.globals.functions[&format!("{name}@try_from")].function;
+        // The constructor's parameters are the fields in declaration order.
+        let args = ctor
+            .params
+            .iter()
+            .map(|(p, _)| fields[&p.text].clone())
+            .collect();
+        drop(value);
+        let result = self.invoke(ctor, args)?;
+        crate::operations::invariant_result(result, span)
+    }
+
+    fn checked_update(&mut self, value: Value, span: Span) -> Fallible<Value> {
+        match &value {
+            Value::Record(name, ..) if self.globals.guarded(name) => {
+                self.checked_record(value, span)
+            }
+            _ => Ok(value),
+        }
+    }
+
     fn invoke(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
         // A caller can still run deferred code after a callee traps.
         let depth = self.depth;
@@ -2028,7 +2134,12 @@ impl Vm<'_> {
                     for (n, e) in fields {
                         values.insert(n.text.clone(), self.expr(e, env)?);
                     }
-                    Value::record(&name.text, values, span)?
+                    let value = Value::record(&name.text, values, span)?;
+                    if matches!(expr.kind, Struct(..)) && self.globals.guarded(&name.text) {
+                        self.checked_record(value, span)?
+                    } else {
+                        value
+                    }
                 }
             }
             DefaultStruct(..) => unreachable!("elaborated by checker"),
@@ -2037,7 +2148,8 @@ impl Vm<'_> {
                 for (n, e) in fields {
                     values.push((n.text.clone(), self.expr(e, env)?));
                 }
-                self.expr(base, env)?.update_record(values, span)?
+                let value = self.expr(base, env)?.update_record(values, span)?;
+                self.checked_update(value, span)?
             }
             Field(base, n) => {
                 #[cfg(not(target_family = "wasm"))]

@@ -1,0 +1,26 @@
+// Task.zip runs tasks of different result types like Task.join and returns
+// their results as a tuple in argument order (#222, ADR 0166).
+async fn count(n: Int, delay: Int) -> Int effects { Async, Clock, Console } {
+  let _ = await Task.sleep(delay)
+  println(("count", n))
+  n * 2
+}
+
+async fn name(s: String) -> String effects { Async, Console } {
+  println(("name", s))
+  s + "!"
+}
+
+async fn pair(n: Int) -> (Int, Option[String]) effects { Async, Clock, Console } {
+  let (a, b) = await Task.zip(count(n, 2), name("inner"))
+  (a, Some(b))
+}
+
+async fn main() effects { Async, Clock, Console } {
+  let (n, s) = await Task.zip(count(4, 20), name("shiki"))
+  println((n, s))
+  let triple = await Task.zip(count(1, 1), name("a"), count(2, 0))
+  println(triple)
+  let nested = await Task.zip(pair(5), name("outer"))
+  println(nested)
+}

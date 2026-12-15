@@ -821,3 +821,25 @@ fn glob_reports_real_names_and_listing_limits() {
         assert_eq!(raw, "Ok(())\n");
     }
 }
+
+#[test]
+fn a_mutable_alias_keeps_a_writer_until_the_block_ends() {
+    // ADR 0164: `let mut alias = w` is no rename for a resource. Moving the
+    // writer would let `alias = ...` release it, flushing its buffer early.
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    fs::create_dir(base.join("work")).unwrap();
+    let out = run(
+        base,
+        json!({"files":{"root":"work","allow":["read","create"]}}),
+        r#"
+  let w = (await io.create_writer("a.txt"))?
+  (await io.write_line(w, "x"))?
+  let mut alias = w
+  alias = (await io.create_writer("b.txt"))?
+  println((await Fs.read_text("a.txt"))?)
+  (await Io.close(alias))?
+"#,
+    );
+    assert_eq!(out, "\nOk(())\n");
+}
