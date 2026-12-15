@@ -456,9 +456,18 @@ fn compare_execution_and_trap_spans() {
         "dataframe",
         "instrument-csv",
         "current-ramp",
+        "concurrency",
+        "typed-channels",
     ] {
         compare(&root, &format!("examples/{fixture}.shiki"), true);
     }
+    // Channels have no native or WASI implementation to share a
+    // conformance fixture with.
+    compare(
+        &root,
+        "crates/shiki-cli/tests/fixtures/channels.shiki",
+        true,
+    );
     let temp = tempdir().unwrap();
     let dir = temp.path();
     fs::write(

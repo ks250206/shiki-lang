@@ -189,6 +189,10 @@ function stop(scope) {
   scope.end = clock();
   for (const wake of [...scope.waiters]) wake();
 }
+// Logical threads for the deadlock report of channels (sync.mjs): the
+// interpreter runs the first task of a group on its parent, which then
+// waits for the others, each on a worker.
+const threads = { workers: 0, joining: 0, progress() {}, reconsider() {} };
 // A prepared task: a function with its evaluated arguments, or a group,
 // `Task.timeout` or `Task.all` (see `job` in lower.rs).
 async function runJob(ctx, [fn, args], span) {
@@ -229,6 +233,8 @@ async function join(ctx, jobs, span, select = false) {
       try { echo(ctx, text, false, span); } catch (e) { written = e; }
     }
   };
+  let pending = jobs.length, waiting = false;
+  threads.workers += jobs.length - 1;
   const settle = (i, failed) => {
     if (first < 0) first = i;
     if (select || failed) stop(scope);
@@ -236,6 +242,19 @@ async function join(ctx, jobs, span, select = false) {
     while (head < jobs.length && done[head]) {
       head++;
       if (head < jobs.length) { pass(buffers[head]); buffers[head] = ""; }
+    }
+    // The parent waits once its own task is done; a finished worker is
+    // progress.
+    pending--;
+    if (i === 0 && pending > 0) {
+      waiting = true;
+      threads.joining++;
+      threads.reconsider();
+    }
+    if (i > 0) {
+      threads.workers--;
+      if (pending === 0 && waiting) threads.joining--;
+      threads.progress();
     }
   };
   const settled = await Promise.allSettled(jobs.map((job, i) => {
@@ -955,6 +974,7 @@ function display(value, shape) {
   if (value === undefined) return "()";
   if (typeof value === "function") return "<function>";
   if (value instanceof ShikiCell) return "<Cell>";
+  if (value.handle !== undefined) return "<" + value.handle + ">";
   if (typeof value === "number") return numberText(value);
   if (typeof value !== "object") return String(value);
   if (Array.isArray(value)) return "[" + value.map(x => nested(x, shape?.i)).join(", ") + "]";

@@ -153,6 +153,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         host: false,
         bytes: false,
         random: false,
+        sync: false,
         codecs: 0,
         shapes: HashMap::new(),
         declarations: &program.functions,
@@ -198,7 +199,13 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
             lower.needed.clone(),
             lower.used_methods.clone(),
             lowered.clone(),
-            (lower.inference, lower.host, lower.bytes, lower.random),
+            (
+                lower.inference,
+                lower.host,
+                lower.bytes,
+                lower.random,
+                lower.sync,
+            ),
         );
         lower.used_methods.insert(id.clone());
         match settle(&mut lower, program, &defaults, &mut lowered) {
@@ -211,7 +218,13 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
                 lower.pending.clear();
                 lower.used_methods = used;
                 lowered = done;
-                (lower.inference, lower.host, lower.bytes, lower.random) = flags;
+                (
+                    lower.inference,
+                    lower.host,
+                    lower.bytes,
+                    lower.random,
+                    lower.sync,
+                ) = flags;
             }
             Err(d) => return Err(d),
         }
@@ -244,6 +257,9 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
     }
     if lower.host {
         lower.module.code.push_str(include_str!("host.mjs"));
+    }
+    if lower.sync {
+        lower.module.code.push_str(include_str!("sync.mjs"));
     }
     if lower.codecs > 0 {
         let names = (0..lower.codecs)
@@ -411,6 +427,8 @@ struct Lower<'a> {
     host: bool,
     bytes: bool,
     random: bool,
+    /// Channels are used (sync.mjs).
+    sync: bool,
     /// The number of data shapes of `Json.*` calls, each kept in a module
     /// variable `$codecN` once first used (ADR 0172).
     codecs: usize,
@@ -2080,14 +2098,14 @@ impl Lower<'_> {
                 self.module
                     .line(args[2].span, format!("const {worker} = ({param}) => {{"));
                 self.unbox_params(c.params.iter().map(|(n, t)| (n, t.as_ref())));
-                let function = self.task_function(task)?;
+                let function = self.task_function(task, &[])?;
                 let values = self.args(inputs)?;
                 self.module
                     .line(body.span, format!("return [{function}, [{values}]]; }};"));
                 self.locals = saved;
             }
             ExprKind::Var(n) => {
-                let function = self.task_function(n)?;
+                let function = self.task_function(n, &[])?;
                 self.module.line(
                     args[2].span,
                     format!("const {worker} = item => [{function}, [item]];"),
@@ -2098,7 +2116,9 @@ impl Lower<'_> {
         Ok((items, limit, worker))
     }
 
-    fn task_function(&mut self, n: &Name) -> Fallible<String> {
+    /// The function of a task call to `n`. `args` are the call's
+    /// arguments, if any: a channel message is charged by its type.
+    fn task_function(&mut self, n: &Name, args: &[Expr]) -> Fallible<String> {
         if let Some(id) = self.locals.get(&n.text) {
             return Ok(self.temp(n.span, id.clone()));
         }
@@ -2113,6 +2133,22 @@ impl Lower<'_> {
                     "hostTask.bind(null, {}, {})",
                     quote(&n.text),
                     site(n.span)
+                ))
+            }
+            "Channel.new" | "Channel.send" | "Channel.recv" | "Channel.close"
+            | "Channel.select" => {
+                self.sync = true;
+                let payload = args.get(1).and_then(|a| self.checked.type_at(a.span));
+                let shape = match payload {
+                    _ if n.text != "Channel.send" => None,
+                    Some(Ty::Char) => Some("\"c\"".into()),
+                    ty => self.shape(ty),
+                };
+                Ok(format!(
+                    "channelTask.bind(null, {}, {}, {})",
+                    quote(&n.text),
+                    site(n.span),
+                    shape.as_deref().unwrap_or("0")
                 ))
             }
             _ => Err(unsupported(n.span, &n.text)),
@@ -2151,7 +2187,7 @@ impl Lower<'_> {
                 Ok(format!("[timeout, [{ms}, {job}, {pos}]]"))
             }
             _ => {
-                let function = self.task_function(n)?;
+                let function = self.task_function(n, args)?;
                 let values = self.args(args)?;
                 Ok(format!("[{function}, [{values}]]"))
             }
@@ -2166,7 +2202,7 @@ impl Lower<'_> {
                 "Task.all" | "Task.join" | "Task.zip" | "Task.select" | "Task.timeout"
             )
         {
-            let function = self.task_function(n)?;
+            let function = self.task_function(n, args)?;
             let values = self.args(args)?;
             return Ok(format!(
                 "resumed($ctx, await {function}($ctx, {values}), {pos})"
