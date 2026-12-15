@@ -273,7 +273,10 @@ fn constants_are_evaluated_and_substituted_while_parsing() {
     let values: Vec<_> = p
         .consts
         .iter()
-        .map(|c| (c.name.text.as_str(), c.value.clone()))
+        .map(|c| match &c.value {
+            Constant::Literal(l) => (c.name.text.as_str(), l.clone()),
+            Constant::Array(_) => panic!("scalar constants only"),
+        })
         .collect();
     assert_eq!(
         values,
@@ -341,10 +344,17 @@ fn constant_errors_explain_the_fix() {
             "SHK-T001",
             "operands of one type",
         ),
+        // Arrays of these types are constants too (ADR 0168); other
+        // types are not.
+        (
+            "const X: Map[Int, Int] = 1",
+            "SHK-T001",
+            "Int, F64, Bool, Char, String, a fixed-width integer type such as U8, or an Array of them",
+        ),
         (
             "const X: Array[Int] = 1",
             "SHK-T001",
-            "Int, F64, Bool, Char, String or a fixed-width integer type",
+            "expected Array[Int], found a scalar",
         ),
         (
             "const X: Int = 1\nconst X: Int = 2",
@@ -390,7 +400,7 @@ fn imported_constants_resolve_through_the_loader() {
         loader(files),
     )
     .unwrap();
-    assert_eq!(p.consts[0].value, Literal::Int(16));
+    assert_eq!(p.consts[0].value, Constant::Literal(Literal::Int(16)));
     let f = p
         .functions
         .iter()
@@ -480,6 +490,29 @@ fn metadata_parses_skip_const_evaluation_and_strings_are_bounded() {
     assert_eq!(d.code, "SHK-C002", "{d:?}");
     assert!(d.message.contains("1 MiB"), "{}", d.message);
     assert!(module_info(&source).is_ok());
+    // So does an array constant that doubles by naming the previous one:
+    // each name is a copy of its elements (ADR 0168).
+    let mut source = String::from("const A0: Array[Int] = [1]\n");
+    for i in 1..=24 {
+        let ty = format!("{}Int{}", "Array[".repeat(i + 1), "]".repeat(i + 1));
+        source.push_str(&format!("const A{i}: {ty} = [A{0}, A{0}]\n", i - 1));
+    }
+    let d = parse(&source).unwrap_err();
+    assert_eq!(d.code, "SHK-C002", "{d:?}");
+    assert!(d.message.contains("65536 elements"), "{}", d.message);
+    // A long String copied into a chain of arrays stays under the element
+    // limit, so its text is bounded too: each use is a copy.
+    let mut source = format!(
+        "const S: String = \"{}\"\nconst A0: Array[String] = [S, S]\n",
+        "x".repeat(60 * 1024)
+    );
+    for i in 1..=13 {
+        let ty = format!("{}String{}", "Array[".repeat(i + 1), "]".repeat(i + 1));
+        source.push_str(&format!("const A{i}: {ty} = [A{0}, A{0}]\n", i - 1));
+    }
+    let d = parse(&source).unwrap_err();
+    assert_eq!(d.code, "SHK-C002", "{d:?}");
+    assert!(d.message.contains("16 MiB of text"), "{}", d.message);
 }
 
 #[test]
@@ -701,4 +734,220 @@ fn nested_functions_are_lifted_with_block_scope() {
     let (_, errors) = parse_recovering(source, 0);
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(format_source(source).unwrap(), source);
+}
+
+#[test]
+fn copied_trait_defaults_copy_each_array_constant_range_once() {
+    // Each instance after the first copies the default body and its array
+    // constant's element range (ADR 0161, ADR 0168): one range per copy.
+    let mut source = String::from(
+        "const ONES: Array[Int] = [1, 2]\nstruct P {}\ntrait Fill[T] {\n  fn ones(self: Self) -> Array[T] { ONES }\n}\n",
+    );
+    let widths = ["U8", "U16", "U32", "U64", "I8", "I16", "I32", "I64"];
+    for t in widths {
+        source.push_str(&format!("impl Fill[{t}] for P {{}}\n"));
+    }
+    let p = parse(&source).unwrap();
+    assert_eq!(p.synthetic.len(), widths.len(), "{:?}", p.synthetic);
+}
+
+#[test]
+fn uses_of_large_constants_are_bounded() {
+    // Each use of a constant is a copy (ADR 0168): naming a large array
+    // constant many times fails before the copies exhaust memory.
+    let mut source = format!(
+        "const S: String = \"{}\"\nconst A0: Array[String] = [S, S]\n",
+        "x".repeat(60 * 1024)
+    );
+    for i in 1..=6 {
+        let ty = format!("{}String{}", "Array[".repeat(i + 1), "]".repeat(i + 1));
+        source.push_str(&format!("const A{i}: {ty} = [A{0}, A{0}]\n", i - 1));
+    }
+    source.push_str("fn main() {\n");
+    for _ in 0..256 {
+        source.push_str("  let _ = A6\n");
+    }
+    source.push_str("}\n");
+    let d = parse(&source).unwrap_err();
+    assert_eq!(d.code, "SHK-C002", "{d:?}");
+    assert!(d.message.contains("64 MiB of text"), "{}", d.message);
+    // So does a String constant named many times.
+    let mut source = format!(
+        "const S: String = \"{}\"\nfn main() {{\n",
+        "x".repeat(1 << 20)
+    );
+    for _ in 0..100 {
+        source.push_str("  let _ = S\n");
+    }
+    source.push_str("}\n");
+    let d = parse(&source).unwrap_err();
+    assert!(d.message.contains("64 MiB of text"), "{}", d.message);
+    // And an array constant named many times.
+    let mut source = format!(
+        "const A: Array[Int] = [{}]\nfn main() {{\n",
+        vec!["1"; 60_000].join(", ")
+    );
+    for _ in 0..10 {
+        source.push_str("  let _ = A\n");
+    }
+    source.push_str("}\n");
+    let d = parse(&source).unwrap_err();
+    assert!(d.message.contains("524288 elements"), "{}", d.message);
+}
+
+#[test]
+fn instances_of_generic_traits_copy_bounded_defaults() {
+    // Every instance copies the template's default bodies (ADR 0161): many
+    // small impls of a template with a large default fail before the
+    // copies exhaust memory.
+    let mut source = format!(
+        "const S: String = \"{}\"\nconst A0: Array[String] = [S, S]\n",
+        "x".repeat(60 * 1024)
+    );
+    for i in 1..=6 {
+        let ty = format!("{}String{}", "Array[".repeat(i + 1), "]".repeat(i + 1));
+        source.push_str(&format!("const A{i}: {ty} = [A{0}, A{0}]\n", i - 1));
+    }
+    let ty = format!("{}String{}", "Array[".repeat(7), "]".repeat(7));
+    source.push_str(&format!(
+        "struct P {{}}\ntrait Bomb[T] {{\n  fn big(self: Self) -> {ty} {{ A6 }}\n}}\n"
+    ));
+    for i in 0..250 {
+        source.push_str(&format!("struct X{i} {{}}\nimpl Bomb[X{i}] for P {{}}\n"));
+    }
+    source.push_str("fn main() {}\n");
+    let d = parse(&source).unwrap_err();
+    assert_eq!(d.code, "SHK-C002", "{d:?}");
+    assert!(
+        d.message.contains("instances of generic traits"),
+        "{}",
+        d.message
+    );
+}
+
+#[test]
+fn the_modules_of_a_package_share_the_budgets_of_constants() {
+    // Each module alone stays under the limits; together they pass them, so
+    // splitting a program into modules does not multiply them (ADR 0168).
+    let big = "x".repeat(1 << 20);
+    let declares = format!(
+        "pub const S: String = \"{big}\"\npub const A: Array[String] = [S, S, S, S, S, S, S, S]\n"
+    );
+    let mut uses = format!("pub const S: String = \"{big}\"\npub fn f() {{\n");
+    for _ in 0..40 {
+        uses.push_str("  let _ = S\n");
+    }
+    uses.push_str("}\n");
+    for (module, code) in [(&declares, "16 MiB of text"), (&uses, "64 MiB of text")] {
+        assert!(parse(module).is_ok());
+        let loaded = load_package(
+            "import m1\nimport m2\nfn main() {}\n",
+            |_, path| (0, path.into()),
+            |_, _, _| Ok(module.clone()),
+        );
+        let d = loaded.unwrap_err();
+        assert_eq!(d.code, "SHK-C002", "{d:?}");
+        assert!(d.message.contains(code), "{}", d.message);
+        // The budgets of one load do not carry over to the next.
+        assert!(parse(module).is_ok());
+    }
+}
+
+#[test]
+fn copies_of_patterns_reexports_and_elements_are_bounded() {
+    // A String pattern of a default body is copied into every instance.
+    let mut source = format!(
+        "struct P {{}}\ntrait Bomb[T] {{\n  fn big(self: Self, s: String) -> Int {{\n    match s {{\n      \"{}\" => 1\n      _ => 0\n    }}\n  }}\n}}\n",
+        "x".repeat(1 << 20)
+    );
+    let one = format!("{source}fn main() {{}}\n");
+    for i in 0..70 {
+        source.push_str(&format!("struct X{i} {{}}\nimpl Bomb[X{i}] for P {{}}\n"));
+    }
+    source.push_str("fn main() {}\n");
+    assert!(parse(&one).is_ok());
+    let d = parse(&source).unwrap_err();
+    assert_eq!(d.code, "SHK-C002", "{d:?}");
+    assert!(
+        d.message.contains("instances of generic traits"),
+        "{}",
+        d.message
+    );
+    // `pub import base.{A}` copies A into each re-exporting module.
+    let base = format!(
+        "pub const S: String = \"{}\"\npub const A: Array[String] = [S, S, S, S, S, S, S, S]\n",
+        "x".repeat(1 << 20)
+    );
+    let d = load_package(
+        "import w1\nimport w2\nfn main() {}\n",
+        |_, path| (0, path.into()),
+        |_, name, _| {
+            Ok(if name == "base" {
+                base.clone()
+            } else {
+                "pub import base.{A}\n".into()
+            })
+        },
+    )
+    .unwrap_err();
+    assert_eq!(d.code, "SHK-C002", "{d:?}");
+    assert!(d.message.contains("16 MiB of text"), "{}", d.message);
+    // The elements of array constants count across the modules.
+    let module = format!(
+        "pub const A: Array[Int] = [{}]\n",
+        vec!["1"; 40_000].join(", ")
+    );
+    assert!(parse(&module).is_ok());
+    let d = load_package(
+        "import m1\nimport m2\nfn main() {}\n",
+        |_, path| (0, path.into()),
+        |_, _, _| Ok(module.clone()),
+    )
+    .unwrap_err();
+    assert_eq!(d.code, "SHK-C002", "{d:?}");
+    assert!(d.message.contains("65536 elements"), "{}", d.message);
+}
+
+#[test]
+fn copies_of_large_defaults_take_linear_time() {
+    // Each copy of a default body finds the spans inside it by binary
+    // search: a default with many uses of an array constant, copied into a
+    // second instance, does not compare every span with every use.
+    let mut source = String::from(
+        "const A: Array[Int] = [1]\nstruct P {}\ntrait Many[T] {\n  fn f(self: Self) -> Int {\n",
+    );
+    for _ in 0..100_000 {
+        source.push_str("    let _ = A\n");
+    }
+    source.push_str("    0\n  }\n}\nstruct X {}\nstruct Y {}\nimpl Many[X] for P {}\nimpl Many[Y] for P {}\nfn main() {}\n");
+    let start = std::time::Instant::now();
+    parse(&source).unwrap();
+    let elapsed = start.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(60), "{elapsed:?}");
+}
+
+#[test]
+fn type_arguments_substituted_into_defaults_are_bounded() {
+    // Every use of a type parameter in a default copies its argument: a
+    // large argument used many times stops at the budget of copies.
+    let mut source = String::from(
+        "struct Q[A, B, C, D, E, F, G, H] { a: A, b: B, c: C, d: D, e: E, f: F, g: G, h: H }\nstruct P {}\ntrait Wide[T] {\n  fn f(self: Self) -> Int {\n",
+    );
+    for _ in 0..5_000 {
+        source.push_str("    let _: Option[T] = None\n");
+    }
+    source.push_str("    0\n  }\n}\n");
+    // An argument of 585 nodes, three levels deep.
+    let wide = |inner: &str| format!("Q[{}]", [inner; 8].join(", "));
+    let deep = wide(&wide(&wide("Int")));
+    let small = format!("{source}impl Wide[Int] for P {{}}\nfn main() {{}}\n");
+    assert!(parse(&small).is_ok());
+    source.push_str(&format!("impl Wide[{deep}] for P {{}}\nfn main() {{}}\n"));
+    let d = parse(&source).unwrap_err();
+    assert_eq!(d.code, "SHK-C002", "{d:?}");
+    assert!(
+        d.message.contains("instances of generic traits"),
+        "{}",
+        d.message
+    );
 }

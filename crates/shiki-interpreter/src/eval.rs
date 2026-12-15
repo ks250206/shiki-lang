@@ -477,6 +477,7 @@ impl Checked<'_> {
             handlers: vec![],
             measures: vec![],
             numeric_cache: HashMap::new(),
+            constants: Default::default(),
             envs: Vec::new(),
             fuel: None,
         }
@@ -617,6 +618,7 @@ impl Checked<'_> {
             handlers: vec![],
             measures: vec![],
             numeric_cache: HashMap::new(),
+            constants: Default::default(),
             envs: Vec::new(),
             fuel: None,
         }
@@ -664,6 +666,7 @@ impl Checked<'_> {
             handlers: vec![],
             measures: vec![],
             numeric_cache: HashMap::new(),
+            constants: Default::default(),
             envs: Vec::new(),
             fuel: Some(std::cell::Cell::new(INVARIANT_STEP_BUDGET)),
         }
@@ -956,6 +959,9 @@ struct Vm<'a> {
     console: Vec<Console>,
     handlers: Vec<(String, Value)>,
     numeric_cache: numeric::Cache,
+    /// The array literal of each use of an array const, built once
+    /// (ADR 0168).
+    constants: HashMap<Span, Value>,
     envs: Vec<Env>,
     /// Deterministic step & size budget used during compile-time invariant
     /// validation on both native and wasm targets (ADR 0111).
@@ -963,6 +969,23 @@ struct Vm<'a> {
 }
 
 impl Vm<'_> {
+    /// A use of an array const: its elements are literals, so every
+    /// evaluation builds the same value, built once (ADR 0168). Kept out
+    /// of `expr` so that its frame stays small for deep recursion.
+    #[inline(never)]
+    fn constant_array(&mut self, items: &[Expr], span: Span, env: &mut Env) -> Eval {
+        if let Some(value) = self.constants.get(&span) {
+            return Ok(value.clone());
+        }
+        let values = items
+            .iter()
+            .map(|e| self.expr(e, env))
+            .collect::<Result<Vec<_>, _>>()?;
+        let value = Value::array(values, span)?;
+        self.constants.insert(span, value.clone());
+        Ok(value)
+    }
+
     /// A literal or `..` update of a record with an invariant runs its
     /// checked constructor (ADR 0166); a violation traps.
     fn checked_record(&mut self, value: Value, span: Span) -> Fallible<Value> {
@@ -1978,6 +2001,7 @@ impl Vm<'_> {
                 expr,
                 env,
                 &self.globals.literals,
+                (&self.globals.constant_arrays, &mut self.constants),
                 &mut self.numeric_cache,
                 self.depth,
             )
@@ -2017,6 +2041,9 @@ impl Vm<'_> {
                         _ => Value::variant(tag(&n.text), vec![], span)?,
                     }
                 }
+            }
+            Array(items) if self.globals.constant_arrays.contains(&span) => {
+                self.constant_array(items, span, env)?
             }
             Array(items) => {
                 let values = items
@@ -2540,6 +2567,7 @@ impl Session {
             handlers: vec![],
             measures: vec![],
             numeric_cache: HashMap::new(),
+            constants: Default::default(),
             envs: Vec::new(),
             fuel: None,
         };

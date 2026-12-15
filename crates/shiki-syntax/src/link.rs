@@ -173,9 +173,19 @@ pub fn load_package_with(
     resolve: impl Fn(usize, &str) -> (usize, String),
     mut read: impl FnMut(usize, &str, usize) -> std::io::Result<String>,
 ) -> Fallible<Program> {
+    // The files of a package share the budgets of their constants (ADR 0168).
+    crate::constant::package_scope(|| load_package_in_scope(source, extra, &resolve, &mut read))
+}
+
+fn load_package_in_scope(
+    source: &str,
+    extra: &[String],
+    resolve: &dyn Fn(usize, &str) -> (usize, String),
+    mut read: &mut dyn FnMut(usize, &str, usize) -> std::io::Result<String>,
+) -> Fallible<Program> {
     let mut loader = Loader {
         read: &mut read,
-        resolve: &resolve,
+        resolve,
         active: HashSet::new(),
         exports: HashMap::new(),
         libraries: HashMap::new(),
@@ -209,6 +219,7 @@ pub fn load_package_with(
         entry.impls.extend(dep.impls);
         entry.synthetic.extend(dep.synthetic);
         entry.shifted.extend(dep.shifted);
+        entry.constant_arrays.extend(dep.constant_arrays);
         entry.suffixed.extend(dep.suffixed);
     }
     // Every use of a generic trait names its instance (ADR 0161).
@@ -229,6 +240,15 @@ struct Exports {
     values: Symbols,
     operations: Symbols,
     intrinsic_parse: bool,
+    /// The file the module was read from.
+    file: usize,
+    /// Names re-exported with `pub import geo.{Shape}` (ADR 0167), each
+    /// with the module that declares it: the end of any chain of
+    /// re-exports, so a lookup takes one step.
+    reexports: HashMap<String, String>,
+    /// Names the module imports by name without re-exporting them, for a
+    /// precise error when another module tries to import them from it.
+    selected: HashSet<String>,
 }
 
 impl Exports {
@@ -321,6 +341,9 @@ impl Loader<'_> {
             for import in imports {
                 let dep = self.dependency(package, import)?;
                 meta.import(&import.alias.text, &self.libraries[&dep]);
+                for name in import.names.iter().filter(|n| n.public) {
+                    meta.reexport(name, &self.libraries[&dep])?;
+                }
                 aliases.insert(import.alias.text.clone(), dep);
             }
             Ok(())
@@ -329,6 +352,8 @@ impl Loader<'_> {
             return Ok(p);
         }
         let mut selected = HashMap::new();
+        let mut reexports = HashMap::new();
+        let mut reexported = vec![];
         for import in &p.imports {
             for name in &import.names {
                 let declared = p
@@ -346,10 +371,12 @@ impl Loader<'_> {
                         format!("'{}' is imported or declared twice", name.text),
                     ));
                 }
-                // The module must export the name as a type or a value.
-                let exported = &self.exports[&aliases[&import.alias.text]];
-                let constant =
-                    self.libraries[&aliases[&import.alias.text]].exports_const(&name.text);
+                // The module must export the name as a type or a value,
+                // declared there or re-exported (ADR 0167).
+                let dep = &aliases[&import.alias.text];
+                let origin = self.exports[dep].reexports.get(&name.text).unwrap_or(dep);
+                let exported = &self.exports[origin];
+                let constant = self.libraries[dep].exports_const(&name.text);
                 let public = |table: &Symbols| table.get(&name.text).copied();
                 let visible = [public(&exported.types), public(&exported.values)];
                 if !constant && visible.contains(&Some(false)) && !visible.contains(&Some(true)) {
@@ -360,15 +387,43 @@ impl Loader<'_> {
                     ));
                 }
                 if !constant && visible == [None, None] {
+                    let hint = if self.exports[dep].selected.contains(&name.text) {
+                        format!(
+                            "; {} imports it without re-exporting it (`pub import` there re-exports it)",
+                            import.path
+                        )
+                    } else {
+                        String::new()
+                    };
                     return Err(Diagnostic::new(
                         "SHK-N001",
                         name.span,
-                        format!("unknown name '{}.{}'", import.path, name.text),
+                        format!("unknown name '{}.{}'{hint}", import.path, name.text),
                     ));
+                }
+                if name.public {
+                    // A constant was folded while parsing; it re-exports
+                    // through the module's constants alone.
+                    if visible != [None, None] {
+                        reexports.insert(name.text.clone(), origin.clone());
+                    }
+                    // A dependency's module path is `#2.geo.core`.
+                    let module = match origin.strip_prefix('#') {
+                        Some(rest) => rest.split_once('.').map_or(rest, |(_, m)| m),
+                        None => origin,
+                    };
+                    reexported.push(Reexport {
+                        name: name.clone(),
+                        path: import.path.clone(),
+                        module: module.to_owned(),
+                        file: exported.file,
+                        original: name.text.clone(),
+                    });
                 }
             }
         }
         p.imports.clear();
+        p.reexports = reexported.clone();
         for n in p.type_names().chain(p.value_names()) {
             if aliases.contains_key(&n.text) {
                 return Err(Diagnostic::new(
@@ -416,6 +471,13 @@ impl Loader<'_> {
             values: scope.values,
             operations: scope.operations,
             intrinsic_parse,
+            file,
+            reexports,
+            selected: scope
+                .selected
+                .into_keys()
+                .filter(|name| !reexported.iter().any(|r| r.name.text == *name))
+                .collect(),
         };
         self.exports.insert(path.into(), public);
         self.libraries.insert(path.into(), library);
@@ -459,6 +521,18 @@ fn with_prefix(prefix: &str, name: &str) -> String {
 }
 
 impl Scope<'_> {
+    /// The module that exports `raw` (`Shape`, `Shape.Circle`, `P@new`)
+    /// for an import of `path`: `path` itself, or the module that declares
+    /// a name `path` re-exports (ADR 0167), with its exports.
+    fn exported<'p>(&'p self, path: &'p str, raw: &str) -> (&'p str, &'p Exports) {
+        let head = raw.split(['.', '@']).next().unwrap_or(raw);
+        let module = &self.exports[path];
+        match module.reexports.get(head) {
+            Some(origin) => (origin.as_str(), &self.exports[origin.as_str()]),
+            None => (path, module),
+        }
+    }
+
     fn declare(&self, n: &mut Name) {
         n.text = with_prefix(&self.prefix, &n.text);
     }
@@ -563,7 +637,9 @@ impl Scope<'_> {
         let (alias, raw) = qualified.split_once("::")?;
         let path = self.aliases.get(alias)?;
         (raw.starts_with(char::is_uppercase)
-            && self.exports[path.as_str()]
+            && self
+                .exported(path, raw)
+                .1
                 .values
                 .contains_key(&format!("{raw}@{member}")))
         .then_some(qualified)
@@ -581,7 +657,7 @@ impl Scope<'_> {
             Some((alias, raw)) => self
                 .aliases
                 .get(alias)
-                .is_some_and(|path| self.exports[path.as_str()].values.contains_key(raw)),
+                .is_some_and(|path| self.exported(path, raw).1.values.contains_key(raw)),
             None => self.values.contains_key(qualified.as_str()),
         }
     }
@@ -612,23 +688,45 @@ impl Scope<'_> {
                     return Ok(false);
                 }
                 self.resolve(n, "type")?;
-                if !self.written_type(arg)? {
-                    self.expr(arg)?;
-                }
+                self.written_arguments(arg)?;
                 Ok(true)
             }
             _ => Ok(false),
         }
     }
 
+    /// The bracket after a written type or generic function: one type,
+    /// or the list of `pair[Int, String]` (ADR 0169). An element that is
+    /// not a written type resolves as an expression, for the checker to
+    /// report.
+    fn written_arguments(&mut self, e: &mut Expr) -> Fallible<()> {
+        if let ExprKind::Call(n, items) = &mut e.kind
+            && n.text == TYPE_LIST
+        {
+            for item in items {
+                if !self.written_type(item)? {
+                    self.expr(item)?;
+                }
+            }
+        } else if !self.written_type(e)? {
+            self.expr(e)?;
+        }
+        Ok(())
+    }
+
     fn resolve(&self, n: &mut Name, kind: &str) -> Fallible<()> {
         if let Some(qualified) = self.qualify(&n.text) {
             n.text = qualified;
         }
-        let (path, raw) = match n.text.split_once("::") {
+        let text = n.text.clone();
+        let (path, raw) = match text.split_once("::") {
             Some((alias, raw)) => (Some(self.aliases[alias].as_str()), raw),
-            None => (None, n.text.as_str()),
+            None => (None, text.as_str()),
         };
+        // A re-exported name resolves in the module that declares it, and
+        // so do the variants and associated functions of a re-exported
+        // type (ADR 0167).
+        let path = path.map(|path| self.exported(path, raw).0);
         let member = |name: &str, kind: &str| -> Fallible<String> {
             if let Some(path) = path {
                 let exported = &self.exports[path];
@@ -647,7 +745,8 @@ impl Scope<'_> {
                         let visible = table
                             .iter()
                             .filter(|(_, visible)| **visible)
-                            .map(|(key, _)| key.as_str());
+                            .map(|(key, _)| key.as_str())
+                            .chain(exported.reexports.keys().map(String::as_str));
                         let hint = crate::suggest::closest(name, visible)
                             .map(|c| format!("; did you mean '{path}.{c}'?"))
                             .unwrap_or_default();
@@ -789,7 +888,7 @@ impl Scope<'_> {
                         && !member.contains('.')
                         && !member.is_empty()
                     {
-                        let exported = &self.exports[path];
+                        let exported = self.exported(path, member).1;
                         *resolution = match exported.values.get(member) {
                             Some(true) => SerdeQuotedResolution::Resolved(with_prefix(
                                 &exported.prefix,
@@ -1053,7 +1152,7 @@ impl Scope<'_> {
     fn positional(&self, n: &Name) -> Option<usize> {
         let qualified = self.qualify(&n.text);
         let (alias, raw) = qualified.as_deref().unwrap_or(&n.text).split_once("::")?;
-        let exported = &self.exports[self.aliases.get(alias)?];
+        let exported = self.exported(self.aliases.get(alias)?, raw).1;
         if raw.contains('.') || exported.values.contains_key(raw) {
             return None;
         }
@@ -1256,9 +1355,7 @@ impl Scope<'_> {
                 if !self.written_type(a)? {
                     self.expr(a)?;
                 }
-                if !self.written_type(b)? {
-                    self.expr(b)?;
-                }
+                self.written_arguments(b)?;
             }
             Binary(_, a, b) => {
                 self.expr(a)?;

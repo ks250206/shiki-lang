@@ -378,6 +378,166 @@ fn selected_names_keep_variants_and_associated_functions() {
     );
 }
 
+/// `pub import` (ADR 0167): a module re-exports names it selects, and the
+/// re-exported name is the same item as the original.
+const CORE: &str = "module geo.core
+pub enum Dir { North, South }
+pub enum Shape { Rect { w: Int, h: Int }, Dot }
+pub struct Pt(Int, Int)
+pub struct Marker
+pub struct Holder { pub v: Int }
+impl Holder {
+  pub fn new(v: Int) -> Holder { Holder { v } }
+  pub fn get(self: Self) -> Int { self.v }
+}
+pub trait Zero {
+  fn zero() -> Self
+}
+impl Zero for Holder {
+  fn zero() -> Self { Holder { v: 0 } }
+}
+impl Display for Dir {
+  fn to_string(self: Self) -> String { match self { Dir.North => \"N\", Dir.South => \"S\" } }
+}
+pub const LIMIT: U8 = 7
+pub const STEPS: Array[Int] = [3, 4]
+pub fn flip(d: Dir) -> Dir { match d { Dir.North => Dir.South, Dir.South => Dir.North } }
+fn hidden() -> Int { 1 }";
+
+#[test]
+fn reexported_names_are_the_original_items() {
+    // A chain: `lib` re-exports from `geo`, which re-exports from `geo.core`.
+    let geo = "module geo
+pub import geo.core.{Dir, Shape, Pt, Marker, Holder, Zero, LIMIT, STEPS, flip}";
+    let lib = "module lib
+pub import geo.{Dir, Shape, Pt, Marker, Holder, Zero, LIMIT, STEPS, flip}
+pub fn area(s: Shape) -> Int { match s { Shape.Rect { w, h } => w * h, Shape.Dot => 0 } }";
+    let entry = "import lib
+import lib.{Dir, Holder, Zero, Pt}
+import geo.core
+fn make[T: Zero]() -> T { T.zero() }
+fn name(d: core.Dir) -> String { d.to_string() }
+fn main() effects { Console } {
+  let d: Dir = lib.Dir.North
+  let same: core.Dir = d
+  let e = lib.flip(same)
+  let n = match e { Dir.North => 0, lib.Dir.South => 1 }
+  let h: Holder = lib.Holder.new(4)
+  let z: Holder = make()
+  let Pt(a, b) = lib.Pt(1, 2)
+  let s = lib.Shape.Rect { w: 2, h: 3 }
+  let w = match s { lib.Shape.Rect { w, .. } => w, lib.Shape.Dot => 0 }
+  println((d, e, n, name(e), h.get(), Holder.new(5).get(), z, a + b, Pt(3, 4)))
+  println((lib.area(s), w, lib.LIMIT, core.LIMIT, lib.Marker, d == core.Dir.North))
+  println((lib.STEPS, lib.STEPS[1] + core.STEPS[0]))
+}";
+    assert_eq!(
+        run(entry, &[("lib", lib), ("geo", geo), ("geo.core", CORE)]).unwrap(),
+        "(North, South, 1, \"S\", 4, 5, Holder { v: 0 }, 3, Pt(3, 4))\n(6, 2, 7, 7, Marker {}, true)\n([3, 4], 7)\n"
+    );
+}
+
+#[test]
+fn reexport_errors() {
+    let modules = |lib: &'static str| {
+        [
+            ("lib", lib),
+            ("geo.core", CORE),
+            (
+                "geo",
+                "module geo\nimport geo.core.{Dir}\npub fn d() -> Dir { Dir.North }",
+            ),
+        ]
+    };
+    for (lib, code, message) in [
+        (
+            "pub import geo.core.{Dir}\npub enum Dir { A }",
+            "SHK-N002",
+            "'Dir' is imported or declared twice",
+        ),
+        (
+            "pub import geo.core.{Dir}\npub import geo.core.{Dir}",
+            "SHK-N002",
+            "'Dir' is imported or declared twice",
+        ),
+        (
+            "import geo.core.{flip}\npub import geo.core.{flip}",
+            "SHK-N002",
+            "'flip' is imported or declared twice",
+        ),
+        (
+            "pub import geo.core.{hidden}",
+            "SHK-N004",
+            "'geo.core.hidden' is private",
+        ),
+        (
+            "pub import geo.core.{Missing}",
+            "SHK-N001",
+            "unknown name 'geo.core.Missing'",
+        ),
+        (
+            "pub import geo.{Dir}",
+            "SHK-N001",
+            "geo imports it without re-exporting it",
+        ),
+        (
+            "pub import geo.core",
+            "SHK-P001",
+            "`pub import` re-exports selected names only, not a whole module",
+        ),
+        ("pub import geo.core as c", "SHK-P001", "not a whole module"),
+        (
+            "pub import geo.core.{Dir as D}",
+            "SHK-P001",
+            "`pub import` adds no new aliases",
+        ),
+        (
+            "pub import geo.core.*",
+            "SHK-P001",
+            "`pub import` re-exports the names it lists",
+        ),
+        (
+            "fn f() {}\npub import geo.core.{Dir}",
+            "SHK-P001",
+            "imports must come before other declarations",
+        ),
+    ] {
+        let error = run("import lib\nfn main() {}", &modules(lib)).unwrap_err();
+        assert_eq!(error.code, code, "{lib}: {error:?}");
+        assert!(error.message.contains(message), "{lib}: {}", error.message);
+    }
+    // A name that is not re-exported stays unknown through the module.
+    let error = run(
+        "import lib\nfn main() { let d = lib.Shape.Dot }",
+        &modules("pub import geo.core.{Dir}"),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "SHK-N001", "{error:?}");
+    // The re-exporting module uses the names it re-exports, too.
+    let lib = "pub import geo.core.{Dir, flip}\npub fn back() -> Dir { flip(Dir.South) }";
+    assert_eq!(
+        run(
+            "import lib\nfn main() effects { Console } { println(lib.back()) }",
+            &modules(lib)
+        )
+        .unwrap(),
+        "N\n"
+    );
+}
+
+#[test]
+fn traits_imported_by_name_take_their_witness() {
+    // `T: Zero` after `import geo.{Zero}` names a trait with an associated
+    // function, so the bound passes its witness as `T: geo.Zero` does.
+    let entry = "import geo.core.{Zero, Holder}
+fn make[T: Zero]() -> T { T.zero() }
+fn main() effects { Console } { let h: Holder = make(); println(h) }";
+    assert_eq!(
+        run(entry, &[("geo.core", CORE)]).unwrap(),
+        "Holder { v: 0 }\n"
+    );
+}
+
 #[test]
 fn local_shared_variants_leave_imported_enums_alone() {
     // `Red` is shared by two local enums, but `Remote.Red` and `Solo.Red`

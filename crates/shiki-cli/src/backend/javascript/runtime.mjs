@@ -306,6 +306,8 @@ function aggregate(value, parts, span) {
   return value;
 }
 function array(values, span) { return aggregate(values, values, span); }
+// The uses of array consts, each built on first evaluation (ADR 0168).
+const constantArrays = [];
 // `values.reachable(links, roots)`: the values reachable from the roots, in
 // their original order, with the checks and messages of graph.rs.
 function reachable(values, links, roots, span) {

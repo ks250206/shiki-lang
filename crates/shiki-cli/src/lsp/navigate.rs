@@ -64,6 +64,9 @@ pub(super) struct Index<'a> {
     pub decls: Vec<Decl>,
     /// Per file: the import aliases and the file of the module they name.
     aliases: Vec<Vec<(String, Option<usize>)>>,
+    /// Per file: the names it re-exports with `pub import` (ADR 0167) and
+    /// the file of the module each comes from.
+    reexports: Vec<Vec<(String, Option<usize>)>>,
     tokens: Vec<Vec<Token>>,
 }
 
@@ -175,27 +178,32 @@ impl<'a> Index<'a> {
                 tokens
             })
             .collect();
-        let aliases = files
-            .iter()
-            .enumerate()
-            .map(|(file, (_, text))| {
-                shiki_syntax::parse_imports(text)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|i| {
-                        let target = module_file(file, &i.path)
-                            .and_then(|uri| files.iter().position(|(u, _)| *u == uri));
-                        (i.alias.text, target)
-                    })
-                    .collect()
-            })
-            .collect();
+        let mut aliases = vec![];
+        let mut reexports = vec![];
+        for (file, (_, text)) in files.iter().enumerate() {
+            let mut own = vec![];
+            let mut public = vec![];
+            for i in shiki_syntax::parse_imports(text).unwrap_or_default() {
+                let target = module_file(file, &i.path)
+                    .and_then(|uri| files.iter().position(|(u, _)| *u == uri));
+                public.extend(
+                    i.names
+                        .iter()
+                        .filter(|n| n.public)
+                        .map(|n| (n.text.clone(), target)),
+                );
+                own.push((i.alias.text, target));
+            }
+            aliases.push(own);
+            reexports.push(public);
+        }
         Self {
             files,
             program,
             checked,
             decls,
             aliases,
+            reexports,
             tokens,
         }
     }
@@ -273,12 +281,7 @@ impl<'a> Index<'a> {
             .filter(|t| t.kind == Kind::Ident)?;
         let q = qualifier.text(text);
         if let Some((_, target)) = self.aliases[file].iter().find(|(a, _)| a == q) {
-            let target = (*target)?;
-            return self
-                .named(target, word, &[Item::Type, Item::Const, Item::Function])
-                .into_iter()
-                .find(|d| d.span.file == target)
-                .map(|d| d.span);
+            return self.exported((*target)?, word);
         }
         let declared = self.resolve_token(file, at - 2)?;
         let owner = spelling(self.files, declared)?;
@@ -293,6 +296,26 @@ impl<'a> Index<'a> {
             })
             .min_by_key(|d| d.span.file != declared.file)
             .map(|d| d.span)
+    }
+
+    /// The item `word` of the module in file `target`: declared there, or
+    /// re-exported from another module (ADR 0167), through a chain of
+    /// re-exports.
+    fn exported(&self, mut target: usize, word: &str) -> Option<Span> {
+        for _ in 0..64 {
+            let declared = self
+                .named(target, word, &[Item::Type, Item::Const, Item::Function])
+                .into_iter()
+                .find(|d| d.span.file == target);
+            if let Some(d) = declared {
+                return Some(d.span);
+            }
+            target = self.reexports[target]
+                .iter()
+                .find(|(name, _)| name == word)?
+                .1?;
+        }
+        None
     }
 
     /// A type or constant by its spelling, this file's first; a variant

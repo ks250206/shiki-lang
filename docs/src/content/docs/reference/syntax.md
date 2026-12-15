@@ -13,10 +13,12 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `let x = 42` | [型を推論する束縛](../../guide/values/) |
 | `let mut x: Int = 0` | 型を指定し、更新を許す束縛 |
 | `pub const MAX: Int = 4 * 256` | [コンパイル時の定数](../../guide/values/#定数を宣言する) |
+| `const PRIMES: Array[Int] = [2, 3, 5, 7]` | [配列の定数](../../guide/values/#配列の定数) |
 | `struct Point { x: Int, y: Int }` | [構造体](../../guide/data/) |
 | `Point { x, y }` | [フィールド名を省略して作る](../../guide/data/#フィールド名を省略して作る) |
 | `struct Pixel(Int, Int)` / `struct Marker` | [タプル構造体とユニット構造体](../../guide/data/#タプル構造体とユニット構造体) |
 | `import math.geometry.{Point, norm2}` | [名前を選んで読み込む](../../next/modules/#名前を選んで読み込む) |
+| `pub import math.geometry.{Point, norm2}` | [選んだ名前を再公開する](../../next/modules/#選んだ名前を再公開する) |
 | `newtype Ready = Unit` | [名前で区別する型](../../guide/typestate/) |
 | `affine struct Token { id: Int }` | [一度だけ使える値](../../guide/typestate/) |
 | `affine enum Slot[T] { Full(T), Vacant }` | [ハンドルを格納する列挙型](../../guide/typestate/#ハンドルを入れ物ごと渡す) |
@@ -59,7 +61,7 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `let row: Row = Csv.decode_record(reader.header, cells, reader.options)?` | [CSV を 1 行ずつ読む](../../guide/data-exchange/) |
 | `fn id[T](x: T) -> T { x }` | [型パラメータを持つ関数](../../next/functions/) |
 | `id[Int](3)` | 関数の型引数を明示する |
-| `id[String]`、`b.map[String](f)`、`Box[U8].of(200)` | [関数の値・メソッド・関連関数の型引数を明示する](../../next/functions/#呼び出すときに型を指定する) |
+| `pair[Int, String]`、`b.map[String](f)`、`Pair[U8, String].of(1, "a")`、`xs.iter().map[String](f)` | [関数の値・メソッド・関連関数・標準のメソッドの型引数を明示する](../../next/functions/#呼び出すときに型を指定する) |
 | `Batch.try_from[Int]([1, 2])` | [総称型の不変条件を確かめる](../../guide/checked-records/) |
 | `@bitfield(U16Be, msb0) struct F { @bits(4) x: U8, ... }` | [ビットの配置を宣言する](../../guide/bitfields/) |
 | `@packet struct H { len: U16Be, ... }`、`H.from_bytes(bytes)` | [固定長のバイト列と変換する](../../guide/bitfields/#パケットを読み書きする) |

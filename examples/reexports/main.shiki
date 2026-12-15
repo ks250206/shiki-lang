@@ -1,0 +1,20 @@
+module main
+import shapes
+import shapes.{Dir, Holder, Zero}
+import shapes.core
+
+fn make[T: Zero]() -> T { T.zero() }
+
+fn total(items: Array[core.Shape]) -> Int {
+  items.iter().map(fn(s) { shapes.area(s) }).sum()
+}
+
+fn main() effects { Console } {
+  // `shapes.Dir` and `shapes.core.Dir` are one type.
+  let d: core.Dir = shapes.turn(Dir.North)
+  let name = match d { shapes.Dir.East => "east", _ => "other" }
+  let z: Holder = make()
+  let items = [shapes.Shape.Rect { w: 2, h: 3 }, core.Shape.Circle(2)]
+  println((d, name, z, Holder.new(4), shapes.Pt(1, 2)))
+  println((total(items), shapes.LIMIT, core.LIMIT.wrapping_add(100u8)))
+}

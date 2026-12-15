@@ -1,0 +1,28 @@
+module shapes.core
+
+/// A compass direction.
+pub enum Dir { North, East, South, West }
+
+pub enum Shape { Rect { w: Int, h: Int }, Circle(Int) }
+
+pub struct Pt(Int, Int)
+
+pub struct Holder { pub v: Int }
+
+impl Holder {
+  pub fn new(v: Int) -> Holder { Holder { v } }
+}
+
+pub trait Zero {
+  fn zero() -> Self
+}
+
+impl Zero for Holder {
+  fn zero() -> Self { Holder { v: 0 } }
+}
+
+pub const LIMIT: U8 = 200
+
+pub fn turn(d: Dir) -> Dir {
+  match d { Dir.North => Dir.East, Dir.East => Dir.South, Dir.South => Dir.West, Dir.West => Dir.North }
+}

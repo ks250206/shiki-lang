@@ -288,6 +288,9 @@ enum Source {
     /// A packed column `name.field` of a struct of arrays (ADR 0109). A
     /// writable one is moved out of the Soa and put back, like a Local.
     Column(String, bool, String),
+    /// The array that a use of an array const evaluates to (ADR 0168),
+    /// built once per evaluator and only read.
+    Constant(Span, Value),
 }
 
 fn same(a: &Source, b: &Source) -> bool {
@@ -295,6 +298,7 @@ fn same(a: &Source, b: &Source) -> bool {
         (Source::Local(x, _), Source::Local(y, _)) => x == y,
         (Source::Captured(p, x), Source::Captured(q, y)) => p == q && x == y,
         (Source::Column(x, _, f), Source::Column(y, _, g)) => x == y && f == g,
+        (Source::Constant(x, _), Source::Constant(y, _)) => x == y,
         _ => false,
     }
 }
@@ -366,6 +370,9 @@ struct Compiler<'e> {
     env: &'e Env,
     // Fixed-width literals (`let b: U8 = 200`) stay in the evaluator.
     literals: &'e crate::types::SpanMap<Width>,
+    /// The uses of array consts, and the arrays built for them so far.
+    constant_arrays: &'e std::collections::HashSet<Span>,
+    constants: &'e mut HashMap<Span, Value>,
     locals: Vec<(&'e str, Reg)>,
     captures: Vec<(Source, Reg)>,
     guards: Vec<(Vec<String>, usize)>,
@@ -465,6 +472,7 @@ fn execute_template(tmpl: &Template, env: &mut Env, depth: usize) -> Option<Fall
                 };
                 (captures.get(name)?, false)
             }
+            Source::Constant(_, value) => (value, false),
         };
         let ty = kind_of(value)?;
         match (reg.ty, ty) {
@@ -546,6 +554,7 @@ pub(super) fn run(
     expr: &Expr,
     env: &mut Env,
     literals: &crate::types::SpanMap<Width>,
+    (constant_arrays, constants): (&std::collections::HashSet<Span>, &mut HashMap<Span, Value>),
     cache: &mut Cache,
     depth: usize,
 ) -> Option<Fallible<()>> {
@@ -573,6 +582,8 @@ pub(super) fn run(
     let mut compiler = Compiler {
         env,
         literals,
+        constant_arrays,
+        constants,
         locals: vec![],
         captures: vec![],
         guards: vec![],
@@ -716,6 +727,47 @@ impl<'e> Compiler<'e> {
         }
         self.captures.push((source, reg));
         Some(reg)
+    }
+    /// The read-only register of a use of an array const (ADR 0168). The
+    /// array is built here on first use, as the evaluator would build it,
+    /// and shared with the evaluator afterwards.
+    fn constant_array(&mut self, e: &'e Expr) -> Option<Reg> {
+        let source = Source::Constant(e.span, UNIT);
+        if let Some((_, r)) = self.captures.iter().find(|(s, _)| same(s, &source)) {
+            return Some(*r);
+        }
+        let value = match self.constants.get(&e.span) {
+            Some(value) => value.clone(),
+            None => {
+                let value = self.constant_value(e)?;
+                self.constants.insert(e.span, value.clone());
+                value
+            }
+        };
+        let ty = kind_of(&value)?;
+        if matches!(ty, Scalar(_)) {
+            return None;
+        }
+        let reg = self.reg(ty);
+        self.borrowed.push(reg.id);
+        self.captures.push((Source::Constant(e.span, value), reg));
+        Some(reg)
+    }
+    /// The value of the literal elements of a use of an array const. A
+    /// literal that its context reads at a fixed width stays with the
+    /// evaluator.
+    fn constant_value(&self, e: &Expr) -> Option<Value> {
+        match &e.kind {
+            ExprKind::Lit(l) if !self.literals.contains_key(&e.span) => Some(Value::Lit(l.clone())),
+            ExprKind::Array(items) => {
+                let items = items
+                    .iter()
+                    .map(|item| self.constant_value(item))
+                    .collect::<Option<Vec<_>>>()?;
+                Value::array(items, e.span).ok()
+            }
+            _ => None,
+        }
     }
     /// The register of the packed column `base.field` of a struct of
     /// arrays bound in the environment (ADR 0109).
@@ -1243,6 +1295,7 @@ impl<'e> Compiler<'e> {
                 Some(self.constant(k, w))
             }
             Var(n) => self.lookup(n),
+            Array(_) if self.constant_arrays.contains(&e.span) => self.constant_array(e),
             Field(base, field) if let Var(n) = &base.kind => self.column(n, field),
             Call(n, args) => self.inline(n, args),
             Block(stmts, Some(tail)) => self.block(stmts, tail, true),
@@ -1526,6 +1579,36 @@ fn main() effects { Console } {
             )
         );
         assert_eq!((n, TEMPLATES.with(Cell::get)), (6, 6));
+    }
+
+    #[test]
+    fn array_constants_compile_as_shared_reads() {
+        // A use of an array const (ADR 0168) is a read-only register: the
+        // loop compiles once, and a copy changed in the loop starts from
+        // the constant's value on every iteration.
+        TEMPLATES.with(|c| c.set(0));
+        let (out, trapped, n) = compiles(
+            r#"
+const W: Array[Int] = [1, 2, 3, 4]
+const F: Array[F64] = [0.5, 0.25]
+fn main() effects { Console } {
+  let mut acc = 0
+  let mut f = 0.0
+  for i in 0..<1000 {
+    let mut xs = W
+    xs[i % 4] = xs[i % 4] + i
+    acc = acc + xs[i % 4] + W[i % 4]
+    f = f + F[i % 2]
+  }
+  println((acc, f, W))
+}
+"#,
+        );
+        assert_eq!(
+            (out.as_str(), trapped),
+            ("(504500, 375, [1, 2, 3, 4])\n", false)
+        );
+        assert_eq!((n, TEMPLATES.with(Cell::get)), (1, 1));
     }
 
     #[test]

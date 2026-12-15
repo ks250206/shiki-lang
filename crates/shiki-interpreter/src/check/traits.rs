@@ -954,10 +954,22 @@ impl Checker<'_> {
         if let ExprKind::Index(inner, index) = &base.kind
             && let ExprKind::Var(owner) = &inner.kind
             && !self.locals.iter().any(|(n, ..)| *n == owner.text)
-            && self.globals.type_parameters(&owner.text).is_some()
+            && let Some(params) = self.globals.type_parameters(&owner.text)
             && member.text.starts_with(|c: char| c.is_lowercase())
-            && let Some(arg) = written_type(index)
         {
+            // `Pair[Int, String].of(1, "a")` (ADR 0169).
+            let shown = display_name(&owner.text);
+            let Some(written) = written_types(index) else {
+                return Err(not_written_types(&shown, index));
+            };
+            if written.len() != params.len() {
+                return Err(type_argument_count(
+                    &shown,
+                    params.len(),
+                    written.len(),
+                    index.span,
+                ));
+            }
             // An inherent associated function is the module function
             // `Box@of` (ADR 0119); a trait's is `Box.of` (ADR 0149).
             let inherent = format!("{}@{}", owner.text, member.text);
@@ -977,7 +989,7 @@ impl Checker<'_> {
                     text,
                     span: member.span,
                 },
-                type_args: vec![arg.clone()],
+                type_args: written.clone(),
             };
             self.site = here;
             let result = if declared {
@@ -987,7 +999,7 @@ impl Checker<'_> {
                 // returns the type itself.
                 let owner_ty = self
                     .globals
-                    .ty(&Type::Named(owner.clone(), vec![arg]), self.scope)?;
+                    .ty(&Type::Named(owner.clone(), written), self.scope)?;
                 // The parser spells `Pair.default()` as the call `Pair@default`.
                 let plain = Callee {
                     name: Name {
@@ -1154,22 +1166,25 @@ impl Checker<'_> {
             && let Some(known) = self.globals.instances.get(&owner.text)
         {
             let shown = display_name(&owner.text);
-            let Some(arg) = written_type(index) else {
-                return Err(Diagnostic::new(
-                    "SHK-T002",
-                    index.span,
-                    format!(
-                        "write one type argument, as in {shown}[String].{}(x); for more, annotate the expected type instead (ADR 0161)",
-                        member.text
-                    ),
-                ));
+            // `Conv[String, Int].conv(p)` lists every type argument
+            // (ADR 0169).
+            let Some(written) = written_types(index) else {
+                return Err(not_written_types(&shown, index));
             };
-            let ty = self.globals.ty(&arg, self.scope)?;
-            let Some((_, instance)) = known.iter().find(|(args, _)| *args == [ty.clone()]) else {
+            let tys = written
+                .iter()
+                .map(|arg| self.globals.ty(arg, self.scope))
+                .collect::<Fallible<Vec<_>>>()?;
+            let Some((_, instance)) = known.iter().find(|(args, _)| *args == tys) else {
+                let listed = tys
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 return Err(Diagnostic::new(
                     "SHK-T007",
                     index.span,
-                    format!("no type implements {shown}[{ty}]"),
+                    format!("no type implements {shown}[{listed}]"),
                 ));
             };
             let instance = instance.clone();

@@ -1,0 +1,95 @@
+// Array constants (ADR 0168): a const of an array type, nested arrays and
+// fixed-width elements. Every use reads the same value; a `let mut` copy
+// can change without changing the constant.
+const PRIMES: Array[Int] = [2, 3, 5, 7]
+const SQUARES: Array[Int] = [1 * 1, 2 * 2, 3 * 3]
+const GRID: Array[Array[U8]] = [[1, 2], [3, 4, 255]]
+const NAMES: Array[String] = ["north", "east" + "ward"]
+const FLAGS: Array[Bool] = [true, 1 < 0]
+const LETTERS: Array[Char] = ['a', 'b']
+const LIMIT: Int = 4
+const BOUNDS: Array[Int] = [0, LIMIT, LIMIT * 2]
+const RATES: Array[F64] = [0.5, 1.5]
+
+fn bumped() -> Array[Int] {
+  let mut xs = PRIMES
+  xs[0] = xs[0] + 100
+  xs = xs.push(11)
+  xs
+}
+
+fn sum(xs: Array[Int]) -> Int {
+  let mut total = 0
+  for x in xs {
+    total = total + x
+  }
+  total
+}
+
+// A loop that reads the constant and changes a copy of it on every
+// iteration: each copy starts from the constant's value.
+fn churn() -> (Int, F64) {
+  let mut acc = 0
+  let mut f = 0.0
+  for i in 0..<1000 {
+    let mut xs = PRIMES
+    xs[i % 4] = xs[i % 4] + i
+    acc = acc + xs[i % 4] + PRIMES[i % 4]
+    f = f + RATES[i % 2]
+  }
+  (acc, f)
+}
+
+// A default body copied into each generic trait instance uses the
+// constant too (ADR 0161, ADR 0168).
+struct Picker {}
+trait Pick[T] {
+  fn pick(self: Self, i: Int, d: T) -> (Int, T) { (PRIMES[i], d) }
+}
+impl Pick[Int] for Picker {}
+impl Pick[String] for Picker {}
+
+// Each instance reads the elements at its own integer width.
+const ONES: Array[Int] = [1, 2]
+const NEST: Array[Array[Int]] = [[3], [4, 5]]
+trait Fill[T] {
+  fn ones(self: Self) -> Array[T] { ONES }
+  fn nest(self: Self) -> Array[Array[T]] { NEST }
+}
+impl Fill[U8] for Picker {}
+impl Fill[Int] for Picker {}
+impl Fill[I16] for Picker {}
+
+fn main() effects { Console } {
+  println(PRIMES)
+  println(churn())
+  println(bumped())
+  println(bumped())
+  println(PRIMES)
+  println(SQUARES)
+  println(GRID[1][2])
+  println(GRID)
+  println(NAMES)
+  println(FLAGS)
+  println(LETTERS)
+  println(BOUNDS)
+  println(RATES)
+  println(sum(PRIMES))
+  let mut total = 0
+  for i in 0..<10 {
+    total = total + PRIMES[i % PRIMES.len()]
+  }
+  println(total)
+  // An unsuffixed Int element takes the width its use asks for, as the
+  // value of an Int const does.
+  let small: Array[U8] = PRIMES
+  println(small)
+  println(PRIMES == [2, 3, 5, 7])
+  const LOCAL: Array[Int] = [LIMIT, LIMIT + 1]
+  println(LOCAL)
+  println((Pick[Int].pick(Picker {}, 0, 1), Pick[String].pick(Picker {}, 3, "s")))
+  let narrow: Array[U8] = Picker {}.ones()
+  let wide: Array[Int] = Picker {}.ones()
+  let rows: Array[Array[I16]] = Picker {}.nest()
+  println((narrow, wide, rows, ONES))
+}

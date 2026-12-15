@@ -204,29 +204,107 @@ pub fn expand_generic_traits(p: &mut Program) -> Fallible<()> {
             *instances.entry(template.text.clone()).or_default() += 1;
         }
     }
+    // Only the ranges made before any copy belong to template bodies; a
+    // copy's own ranges are never copied again.
+    let originals = Originals::of(p);
     let mut next = p
         .synthetic
         .iter()
         .map(|(range, _)| range.end)
         .chain(p.shifted.iter().map(|(range, _)| range.end))
         .fold(Span::SYNTHETIC, usize::max);
+    // Each instance copies its template's default bodies: the copies are
+    // charged before they are made, so that many small impls of a template
+    // with a large default fail fast.
+    let mut weights: HashMap<usize, Weight> = HashMap::new();
+    let mut copied = Weight::default();
     for (t, args, name) in wanted {
         if existing.contains(&name) {
             continue;
         }
+        let weight = *weights
+            .entry(t)
+            .or_insert_with(|| Weight::of(&mut p.templates[t].defaults));
+        copied.nodes += weight.nodes;
+        copied.text += weight.text;
+        if copied.nodes > MAX_COPIED_NODES || copied.text > MAX_COPIED_TEXT {
+            return Err(too_many_copies(p.templates[t].name.span));
+        }
+        // Substituting the type arguments builds nodes of its own: each
+        // use of a parameter copies its argument.
+        SUBSTITUTED.with(|c| c.set((0, MAX_COPIED_NODES - copied.nodes)));
         let mut instance = instantiate(&p.templates[t], &args, &name);
+        let (built, limit) = SUBSTITUTED.with(|c| c.replace((0, usize::MAX)));
+        copied.nodes += built;
+        if built > limit {
+            return Err(too_many_copies(p.templates[t].name.span));
+        }
         let seen = instances
             .entry(p.templates[t].name.text.clone())
             .or_default();
         if *seen > 0 {
             for d in &mut instance.defaults {
-                move_default(d, &mut next, &mut p.shifted, &mut p.suffixed);
+                move_default(
+                    d,
+                    &mut next,
+                    &mut p.shifted,
+                    &mut p.suffixed,
+                    &mut p.constant_arrays,
+                    &mut p.synthetic,
+                    &originals,
+                );
             }
         }
         *seen += 1;
         p.traits.push(instance);
     }
     Ok(())
+}
+
+fn too_many_copies(span: Span) -> Diagnostic {
+    Diagnostic::new(
+        "SHK-C002",
+        span,
+        format!(
+            "the instances of generic traits copy their default bodies, and together they may copy at most {MAX_COPIED_NODES} syntax nodes and 64 MiB of text; move a large default body into a function that the defaults call (ADR 0161)"
+        ),
+    )
+}
+
+/// The spans that the parser made, before any default body is copied,
+/// each list sorted by file and start: a copy finds the spans inside its
+/// body by binary search, so that many instances of a template whose
+/// program holds many such spans take time in proportion to their copies.
+struct Originals {
+    /// Synthetic ranges with the source each stands for, sorted by source.
+    synthetic: Vec<(Span, Span)>,
+    suffixed: Vec<Span>,
+    constant_arrays: Vec<Span>,
+}
+
+impl Originals {
+    fn of(p: &Program) -> Self {
+        let key = |s: &Span| (s.file, s.start);
+        let mut synthetic = p.synthetic.clone();
+        synthetic.sort_by_key(|(_, source)| key(source));
+        let mut suffixed = p.suffixed.clone();
+        suffixed.sort_by_key(key);
+        let mut constant_arrays: Vec<Span> = p.constant_arrays.iter().copied().collect();
+        constant_arrays.sort_by_key(key);
+        Originals {
+            synthetic,
+            suffixed,
+            constant_arrays,
+        }
+    }
+}
+
+/// The items of `sorted` whose span, given by `span`, starts within
+/// `lo..=hi` of `file` and ends by `hi`.
+fn inside<T>(sorted: &[T], span: impl Fn(&T) -> Span, file: usize, lo: usize, hi: usize) -> &[T] {
+    let from = sorted.partition_point(|t| (span(t).file, span(t).start) < (file, lo));
+    let to = sorted.partition_point(|t| (span(t).file, span(t).start) <= (file, hi));
+    &sorted[from..to.max(from)]
 }
 
 /// Moves the spans of a default body copied into another instance to a
@@ -239,6 +317,9 @@ fn move_default(
     next: &mut usize,
     shifted: &mut Vec<(Span, usize)>,
     suffixed: &mut Vec<Span>,
+    constant_arrays: &mut HashSet<Span>,
+    synthetic: &mut Vec<(Span, Span)>,
+    originals: &Originals,
 ) {
     let (file, lo, hi) = (d.name.span.file, d.name.span.start, d.body.span.end);
     if d.name.span.is_synthetic() || hi < lo {
@@ -254,17 +335,54 @@ fn move_default(
         },
         lo,
     ));
+    // The elements of an array constant's use have synthetic spans of
+    // their own (ADR 0168); the copy's elements get a fresh range, so that
+    // each instance types them on its own.
+    let mut elements: Vec<(Span, usize)> = vec![];
+    let used: Vec<(Span, Span)> = inside(&originals.synthetic, |(_, source)| *source, file, lo, hi)
+        .iter()
+        .filter(|(range, source)| range.file == file && source.end <= hi)
+        .copied()
+        .collect();
+    for (range, source) in used {
+        elements.push((range, *next));
+        synthetic.push((
+            Span {
+                file,
+                start: *next,
+                end: *next + range.end - range.start,
+            },
+            source,
+        ));
+        *next += range.end - range.start + 1;
+    }
+    // Disjoint ranges sorted by start, for a binary search per span.
+    elements.sort_by_key(|(range, _)| range.start);
     let mut shift = |s: &mut Span| {
-        if s.file == file && !s.is_synthetic() && lo <= s.start && s.end <= hi {
-            s.start = s.start - lo + base;
-            s.end = s.end - lo + base;
+        if s.file != file {
+            return;
+        }
+        if !s.is_synthetic() {
+            if lo <= s.start && s.end <= hi {
+                s.start = s.start - lo + base;
+                s.end = s.end - lo + base;
+            }
+        } else if let Some((range, to)) = elements
+            [..elements.partition_point(|(range, _)| range.start <= s.start)]
+            .last()
+            // Half-open, as `Program::origin` reads them: adjacent ranges
+            // share an end, which belongs to the next one.
+            .filter(|(range, _)| s.start < range.end)
+        {
+            s.start = s.start - range.start + to;
+            s.end = s.end - range.start + to;
         }
     };
     // `0i64` is recognized by its span (ADR 0124); the copy keeps its
     // suffix.
-    let moved: Vec<Span> = suffixed
+    let moved: Vec<Span> = inside(&originals.suffixed, |s| *s, file, lo, hi)
         .iter()
-        .filter(|s| s.file == file && lo <= s.start && s.end <= hi)
+        .filter(|s| s.end <= hi)
         .map(|s| {
             let mut s = *s;
             shift(&mut s);
@@ -272,6 +390,18 @@ fn move_default(
         })
         .collect();
     suffixed.extend(moved);
+    // An array constant's use is built once by its span (ADR 0168); so is
+    // the copy's.
+    let arrays: Vec<Span> = inside(&originals.constant_arrays, |s| *s, file, lo, hi)
+        .iter()
+        .filter(|s| s.end <= hi)
+        .map(|s| {
+            let mut s = *s;
+            shift(&mut s);
+            s
+        })
+        .collect();
+    constant_arrays.extend(arrays);
     shift(&mut d.name.span);
     for (n, _) in &mut d.params {
         shift(&mut n.span);
@@ -287,14 +417,74 @@ fn move_default(
     respan_expr(&mut d.body, &mut shift);
 }
 
-fn respan_pattern(p: &mut Pattern, f: &mut impl FnMut(&mut Span)) {
-    f(&mut p.span);
+/// The most syntax nodes the instances of generic traits may copy from
+/// their templates' default bodies together.
+const MAX_COPIED_NODES: usize = 1 << 21;
+
+/// The most bytes of literal text those copies may hold together.
+const MAX_COPIED_TEXT: usize = 1 << 26;
+
+/// The size of a copy of default bodies: its syntax nodes, counted by
+/// their spans, and the bytes of its String literals.
+#[derive(Clone, Copy, Default)]
+struct Weight {
+    nodes: usize,
+    text: usize,
+}
+
+impl Weight {
+    fn of(defaults: &mut [Function]) -> Self {
+        let mut w = Self::default();
+        for d in defaults {
+            for e in d
+                .requires
+                .iter_mut()
+                .chain(&mut d.ensures)
+                .chain(&mut d.decreases)
+                .chain([&mut d.body])
+            {
+                respan_expr(e, &mut w);
+            }
+        }
+        w
+    }
+}
+
+impl Respan for Weight {
+    fn span(&mut self, _: &mut Span) {
+        self.nodes += 1;
+    }
+    fn lit(&mut self, l: &Literal) {
+        if let Literal::String(s) = l {
+            self.text += s.len();
+        }
+    }
+}
+
+/// What a walk over the spans of a copied body sees: every span, and the
+/// literals, whose text a copy duplicates.
+trait Respan {
+    fn span(&mut self, s: &mut Span);
+    fn lit(&mut self, _: &Literal) {}
+}
+
+impl<F: FnMut(&mut Span)> Respan for F {
+    fn span(&mut self, s: &mut Span) {
+        self(s);
+    }
+}
+
+fn respan_pattern(p: &mut Pattern, f: &mut impl Respan) {
+    f.span(&mut p.span);
     match &mut p.kind {
-        PatKind::Bind(n) | PatKind::At(n, _) | PatKind::Variant(n, _) => f(&mut n.span),
+        // A String pattern is copied with its default body, like a String
+        // literal in an expression.
+        PatKind::Lit(l) => f.lit(l),
+        PatKind::Bind(n) | PatKind::At(n, _) | PatKind::Variant(n, _) => f.span(&mut n.span),
         PatKind::Struct(n, fields, _) => {
-            f(&mut n.span);
+            f.span(&mut n.span);
             for (field, _) in fields {
-                f(&mut field.span);
+                f.span(&mut field.span);
             }
         }
         _ => {}
@@ -304,18 +494,18 @@ fn respan_pattern(p: &mut Pattern, f: &mut impl FnMut(&mut Span)) {
     }
 }
 
-fn respan_spec(spec: &mut LoopSpec, f: &mut impl FnMut(&mut Span)) {
+fn respan_spec(spec: &mut LoopSpec, f: &mut impl Respan) {
     if let Some(label) = &mut spec.label {
-        f(&mut label.span);
+        f.span(&mut label.span);
     }
     for e in spec.invariants.iter_mut().chain(&mut spec.decreases) {
         respan_expr(e, f);
     }
 }
 
-fn respan_expr(e: &mut Expr, f: &mut impl FnMut(&mut Span)) {
+fn respan_expr(e: &mut Expr, f: &mut impl Respan) {
     use ExprKind::*;
-    f(&mut e.span);
+    f.span(&mut e.span);
     match &mut e.kind {
         Block(stmts, tail) => {
             for s in stmts {
@@ -325,14 +515,14 @@ fn respan_expr(e: &mut Expr, f: &mut impl FnMut(&mut Span)) {
                         respan_expr(value, f);
                     }
                     Statement::Let { name, value, .. } => {
-                        f(&mut name.span);
+                        f.span(&mut name.span);
                         respan_expr(value, f);
                     }
                     Statement::Assign(name, path, _, value) => {
-                        f(&mut name.span);
+                        f.span(&mut name.span);
                         for step in path {
                             match step {
-                                Place::Field(n) => f(&mut n.span),
+                                Place::Field(n) => f.span(&mut n.span),
                                 Place::Index(i) => respan_expr(i, f),
                             }
                         }
@@ -374,28 +564,28 @@ fn respan_expr(e: &mut Expr, f: &mut impl FnMut(&mut Span)) {
             }
         }
         Struct(c, fields) | Validated(c, fields) | DefaultStruct(c, fields) => {
-            f(&mut c.name.span);
+            f.span(&mut c.name.span);
             for (n, v) in fields {
-                f(&mut n.span);
+                f.span(&mut n.span);
                 respan_expr(v, f);
             }
         }
         Update(c, fields, base) => {
-            f(&mut c.name.span);
+            f.span(&mut c.name.span);
             for (n, v) in fields {
-                f(&mut n.span);
+                f.span(&mut n.span);
                 respan_expr(v, f);
             }
             respan_expr(base, f);
         }
         Call(c, args) => {
-            f(&mut c.name.span);
+            f.span(&mut c.name.span);
             args.iter_mut().for_each(|a| respan_expr(a, f));
         }
         Array(args) => args.iter_mut().for_each(|a| respan_expr(a, f)),
         Method(v, n, args) => {
             respan_expr(v, f);
-            f(&mut n.span);
+            f.span(&mut n.span);
             args.iter_mut().for_each(|a| respan_expr(a, f));
         }
         Apply(v, args) => {
@@ -409,30 +599,31 @@ fn respan_expr(e: &mut Expr, f: &mut impl FnMut(&mut Span)) {
         Closure(c) => {
             let c = std::sync::Arc::make_mut(c);
             for (n, _) in &mut c.params {
-                f(&mut n.span);
+                f.span(&mut n.span);
             }
             respan_expr(&mut c.body, f);
         }
         Quantifier(_, n, _, body) => {
-            f(&mut n.span);
+            f.span(&mut n.span);
             respan_expr(body, f);
         }
         Field(x, n) => {
             respan_expr(x, f);
-            f(&mut n.span);
+            f.span(&mut n.span);
         }
         Break(label, value) => {
             if let Some(l) = label {
-                f(&mut l.span);
+                f.span(&mut l.span);
             }
             if let Some(v) = value {
                 respan_expr(v, f);
             }
         }
-        Continue(Some(l)) => f(&mut l.span),
-        Var(n) => f(&mut n.span),
+        Continue(Some(l)) => f.span(&mut l.span),
+        Var(n) => f.span(&mut n.span),
         Construct(_, x, _) | Unary(_, x) | Try(x) | Return(Some(x)) => respan_expr(x, f),
-        Continue(None) | Lit(_) | Return(None) => {}
+        Lit(l) => f.lit(l),
+        Continue(None) | Return(None) => {}
     }
 }
 
@@ -523,10 +714,47 @@ fn instantiate(template: &Trait, args: &[Type], name: &str) -> Trait {
     }
 }
 
+thread_local! {
+    /// The syntax nodes that substituting type arguments into an instance
+    /// has built so far, and how many it may build (ADR 0161): a type
+    /// argument is copied at every use of its parameter, so a large
+    /// argument used many times stops at the budget instead of filling
+    /// memory.
+    static SUBSTITUTED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, usize::MAX)) };
+}
+
+/// The syntax nodes of a type.
+fn type_size(t: &Type) -> usize {
+    1 + match t {
+        Type::Named(_, args) | Type::Tensor(_, args, _) => args.iter().map(type_size).sum(),
+        Type::Function(args, r, _) => args.iter().map(type_size).sum::<usize>() + type_size(r),
+        _ => 0,
+    }
+}
+
+/// Charges a copy of `t` against [`SUBSTITUTED`]; `false` once the budget
+/// is spent, and the copy is then not made.
+fn charge_substitution(t: &Type) -> bool {
+    SUBSTITUTED.with(|c| {
+        let (used, limit) = c.get();
+        if used > limit {
+            return false;
+        }
+        let used = used.saturating_add(type_size(t));
+        c.set((used, limit));
+        used <= limit
+    })
+}
+
 fn substitute(t: &Type, map: &HashMap<&str, &Type>) -> Type {
     match t {
         Type::Named(n, args) if args.is_empty() && map.contains_key(n.text.as_str()) => {
-            (*map[n.text.as_str()]).clone()
+            let arg = map[n.text.as_str()];
+            if charge_substitution(arg) {
+                arg.clone()
+            } else {
+                t.clone()
+            }
         }
         Type::Named(n, args) => {
             Type::Named(n.clone(), args.iter().map(|a| substitute(a, map)).collect())
@@ -714,6 +942,7 @@ fn substitute_index(e: &mut Expr, map: &HashMap<&str, &Type>, values: &HashSet<S
         // A value named like the parameter (`T: Int` in `xs[T]`) is an index.
         ExprKind::Var(n) if !values.contains(&n.text) => {
             if let Some(t) = map.get(n.text.as_str())
+                && charge_substitution(t)
                 && let Some(written) = type_expr(t, e.span)
             {
                 *e = written;
@@ -721,6 +950,12 @@ fn substitute_index(e: &mut Expr, map: &HashMap<&str, &Type>, values: &HashSet<S
         }
         ExprKind::Index(base, arg) if matches!(base.kind, ExprKind::Var(_)) => {
             substitute_index(arg, map, values);
+        }
+        // `h.pair[T, U](x)` lists its type arguments (ADR 0169).
+        ExprKind::Call(c, items) if c.name.text == crate::core_types::TYPE_LIST => {
+            items
+                .iter_mut()
+                .for_each(|i| substitute_index(i, map, values));
         }
         _ => {}
     }
@@ -740,7 +975,26 @@ fn type_expr(t: &Type, span: Span) -> Option<Expr> {
             span,
             kind: ExprKind::Index(Box::new(base), Box::new(type_expr(arg, span)?)),
         }),
-        _ => None,
+        // `Pair[Int, String]` is written as a list (ADR 0169).
+        args => {
+            let items = args
+                .iter()
+                .map(|a| type_expr(a, span))
+                .collect::<Option<Vec<_>>>()?;
+            let name = Name {
+                public: false,
+                text: crate::core_types::TYPE_LIST.into(),
+                span,
+            };
+            let list = Expr {
+                span,
+                kind: ExprKind::Call(name.into(), items),
+            };
+            Some(Expr {
+                span,
+                kind: ExprKind::Index(Box::new(base), Box::new(list)),
+            })
+        }
     }
 }
 
