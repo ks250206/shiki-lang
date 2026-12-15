@@ -891,12 +891,16 @@ pub(crate) fn string_method(
         // Non-overlapping occurrences; an empty pattern matches between
         // every pair of characters and at both ends (len + 1).
         "count" => Value::Lit(Literal::Int(s.matches(text_arg(args)).count() as i64)),
-        "rsplit" => Value::array(
-            s.rsplit(text_arg(args))
+        // The forward split, reversed: overlapping separators are matched from
+        // the left on every target, so `"aaa".rsplit("aa")` is `["a", ""]`.
+        "rsplit" => {
+            let mut parts: Vec<_> = s
+                .split(text_arg(args))
                 .map(|v| Value::Lit(Literal::String(v.into())))
-                .collect(),
-            span,
-        )?,
+                .collect();
+            parts.reverse();
+            Value::array(parts, span)?
+        }
         "char_indices" => {
             let mut p = Source::Chars(Arc::from(s)).pipeline();
             Arc::make_mut(&mut p).stages.push(Stage::Enumerate(0));

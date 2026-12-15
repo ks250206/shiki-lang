@@ -52,6 +52,7 @@ fn text() effects { Console } {
   println("héllo".char_indices().collect())
   println(("a,b,,c".rsplit(","), "banana".count("an"), "aaaa".count("aa"), "abc".count("")))
   println(("".count(""), "🍎🍎🍎".count("🍎"), "".rsplit(","), "".char_indices().count()))
+  println(("aaa".rsplit("aa"), "aaaa".rsplit("aa"), "abc".rsplit("")))
   println(("xxhixx".trim_start_matches("x"), "xxhixx".trim_end_matches("x"), "--=a=--".trim_start_matches("-=")))
   println(("🍎a🍎".trim_start_matches("🍎"), "e\u{301}".trim_end_matches("\u{301}")))
 }
