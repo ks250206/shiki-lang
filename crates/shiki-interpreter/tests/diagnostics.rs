@@ -1407,6 +1407,18 @@ fn unsupported_trait_forms_say_what_to_write_instead() {
             "SHK-T007",
             "ambiguous method 'name' in trait bounds: A and B each declare it; call it as A.name(x) or B.name(x)",
         ),
+        // The expected result picks only among instances of one generic
+        // trait (ADR 0161), never between unrelated traits.
+        (
+            "trait A {\n  fn get(self: Self) -> Int\n}\ntrait B {\n  fn get(self: Self) -> String\n}\nstruct X {}\nimpl A for X {\n  fn get(self: Self) -> Int { 1 }\n}\nimpl B for X {\n  fn get(self: Self) -> String { \"b\" }\n}\nfn main() { let n: Int = X {}.get() }".to_string(),
+            "SHK-T007",
+            "ambiguous method 'get' on X: A and B each declare it; call it as A.get(x) or B.get(x) (ADR 0160)",
+        ),
+        (
+            "trait A {\n  fn get(self: Self) -> Int\n}\ntrait B {\n  fn get(self: Self) -> String\n}\nfn f[T: A + B](x: T) -> Int {\n  let n: Int = x.get()\n  n\n}\nfn main() {}".to_string(),
+            "SHK-T007",
+            "ambiguous method 'get' in trait bounds: A and B each declare it",
+        ),
         (
             format!("{two}fn main() effects {{ Console }} {{ println(A.nme(X {{}})) }}"),
             "SHK-N001",

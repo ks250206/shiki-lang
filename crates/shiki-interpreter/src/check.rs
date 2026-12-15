@@ -2120,6 +2120,7 @@ impl Checker<'_> {
         }
         if let Some(expected) = hint.map(|h| self.inf.resolve(h))
             && !expected.ambiguous()
+            && one_template(candidates.iter().map(|(t, _)| t.as_str()))
         {
             let fitting: Vec<&(String, String)> = candidates
                 .iter()
@@ -2157,7 +2158,9 @@ impl Checker<'_> {
             .iter()
             .filter_map(|(_, q)| Some(self.globals.methods[record].get(q)?.result.to_string()))
             .collect();
-        let annotate = if results.len() == candidates.len() {
+        let annotate = if results.len() == candidates.len()
+            && one_template(candidates.iter().map(|(t, _)| t.as_str()))
+        {
             " or annotate the expected result type"
         } else {
             ""
@@ -4783,7 +4786,9 @@ impl Checker<'_> {
                     _ => {
                         // Instances of one generic trait (ADR 0161) are told
                         // apart by the expected result.
-                        let expected = hint.map(|h| self.inf.resolve(h));
+                        let expected = hint
+                            .filter(|_| one_template(candidates.iter().map(|(t, _)| *t)))
+                            .map(|h| self.inf.resolve(h));
                         let fitting: Vec<_> = candidates
                             .iter()
                             .filter(|(_, req)| {
@@ -6940,4 +6945,15 @@ fn written_place(name: &Name, path: &[Place]) -> String {
         }
     }
     text
+}
+
+/// Whether the traits are all instances of one generic trait (`Conv[Int]`,
+/// `Conv[String]`): only those are told apart by the expected result;
+/// unrelated traits need a qualified call (ADR 0160, ADR 0161).
+fn one_template<'a>(mut traits: impl Iterator<Item = &'a str>) -> bool {
+    let template = |t: &'a str| t.split_once('[').map(|(name, _)| name);
+    match traits.next().and_then(template) {
+        Some(first) => traits.all(|t| template(t) == Some(first)),
+        None => false,
+    }
 }

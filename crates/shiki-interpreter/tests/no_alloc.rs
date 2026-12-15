@@ -562,17 +562,12 @@ impl B for P {
         "{decls}
 @no_alloc
 fn qualified(p: P) -> Int {{ A.get(p) + 1 }}
-@no_alloc
-fn expected(p: P) -> Int {{
-  let n: Int = p.get()
-  n * 2
-}}
 fn main() effects {{ Console }} {{
-  println((qualified(P {{ n: 3 }}), expected(P {{ n: 3 }})))
+  println(qualified(P {{ n: 3 }}))
 }}
 "
     );
-    assert_eq!(run(&src).unwrap(), "(4, 6)\n");
+    assert_eq!(run(&src).unwrap(), "4\n");
     let src = format!(
         "{decls}
 @no_alloc
@@ -584,33 +579,54 @@ fn main() {{}}
     assert!(message.contains("calls 'P.get'"), "{message}");
     assert!(message.contains("a string literal allocates"), "{message}");
     assert_eq!(at, "get");
-    // Through a type parameter with both bounds, the analysis follows the
-    // bound the checker chose, not the first bound that declares `get`.
+    // Instances of one generic trait are told apart by the expected result
+    // (ADR 0161); the analysis follows the instance the checker chose, not
+    // the first bound that declares `get`.
+    let generic = r#"
+trait G[T] {
+  fn get(self: Self) -> T
+}
+struct P { n: Int }
+impl G[Int] for P {
+  @no_alloc
+  fn get(self: Self) -> Int { self.n }
+}
+impl G[String] for P {
+  fn get(self: Self) -> String { "b" }
+}
+"#;
     let src = format!(
-        "{decls}
+        "{generic}
 @no_alloc
-fn chosen[T: B + A](x: T) -> Int {{
-  let n: Int = x.get()
-  n + A.get(x)
+fn expected(p: P) -> Int {{
+  let n: Int = p.get()
+  n * 2
 }}
 fn main() effects {{ Console }} {{
-  println(chosen(P {{ n: 3 }}))
+  println(expected(P {{ n: 3 }}))
 }}
 "
     );
     assert_eq!(run(&src).unwrap(), "6\n");
-    for body in ["let s: String = x.get()\n  s.len()", "B.get(x).len()"] {
+    for (body, chosen) in [
+        ("let n: Int = x.get()\n  n", "G[Int].get"),
+        ("let s: String = x.get()\n  s.len()", "G[String].get"),
+        ("G[String].get(x).len()", "G[String].get"),
+    ] {
         let src = format!(
-            "{decls}
+            "{generic}
 @no_alloc
-fn other[T: A + B](x: T) -> Int {{
+fn other[T: G[String] + G[Int]](x: T) -> Int {{
   {body}
 }}
 fn main() {{}}
 "
         );
         let (message, at) = rejected(&src);
-        assert!(message.contains("mark 'B.get' @no_alloc"), "{message}");
+        assert!(
+            message.contains(&format!("mark '{chosen}' @no_alloc")),
+            "{message}"
+        );
         assert_eq!(at, "get");
     }
 }
