@@ -1693,6 +1693,7 @@ fn declarations(
         enums,
         consts,
         synthetic,
+        shifted: vec![],
         suffixed: std::mem::take(&mut p.suffixed),
     })
 }

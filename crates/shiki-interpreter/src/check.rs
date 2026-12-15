@@ -4477,14 +4477,19 @@ impl Checker<'_> {
         receiver: &Ty,
         name: &Name,
         arg: &Type,
+        hint: Option<&Ty>,
     ) -> Fallible<Vec<Ty>> {
         let resolved = self.inf.resolve(receiver);
         let sig = match &resolved {
-            Ty::Named(record, _) => self
-                .globals
-                .methods
-                .get(record)
-                .and_then(|m| m.get(&name.text)),
+            Ty::Named(record, _) => {
+                let methods = self.globals.methods.get(record);
+                // A trait method may run under its qualified name (ADR 0160).
+                let key = match methods.is_some_and(|m| m.contains_key(&name.text)) {
+                    true => Some(name.text.clone()),
+                    false => self.qualified_choice(&resolved, name, hint)?,
+                };
+                key.and_then(|k| methods.and_then(|m| m.get(&k)))
+            }
             _ => None,
         };
         let Some(sig) = sig else {
@@ -4609,7 +4614,7 @@ impl Checker<'_> {
             self.inf.try_unify(expected, &ty);
         }
         let explicit = match explicit {
-            Some(arg) => Some(self.method_type_arguments(&ty, name, &arg)?),
+            Some(arg) => Some(self.method_type_arguments(&ty, name, &arg, hint)?),
             None => None,
         };
         if let Some(op) = self.handler_operation(base, name) {

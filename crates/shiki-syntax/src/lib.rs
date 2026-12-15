@@ -118,6 +118,12 @@ pub struct Program {
     /// The synthetic spans of generated layout code (ADR 0108), each range
     /// with the name of the record that produced it.
     pub synthetic: Vec<(Span, Span)>,
+    /// Regions of moved copies of source text (ADR 0161): a default body
+    /// that a second instance of a generic trait inherits keeps its
+    /// layout at a synthetic offset, so the checker can record its types
+    /// apart from the first instance's. Each region starts at the source
+    /// offset given with it.
+    pub shifted: Vec<(Span, usize)>,
     /// Integer literal tokens written with the `i64` suffix, which keep the
     /// Int type where an unsuffixed literal adopts a fixed width (ADR 0124).
     pub suffixed: Vec<Span>,
@@ -146,6 +152,15 @@ impl Program {
     pub fn origin(&self, span: Span) -> Span {
         if !span.is_synthetic() {
             return span;
+        }
+        if let Some((range, source)) = self.shifted.iter().find(|(range, _)| {
+            range.file == span.file && range.start <= span.start && span.end <= range.end
+        }) {
+            return Span {
+                file: span.file,
+                start: span.start - range.start + source,
+                end: span.end - range.start + source,
+            };
         }
         self.synthetic
             .iter()

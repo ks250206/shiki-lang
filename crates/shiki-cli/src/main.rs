@@ -1830,6 +1830,12 @@ fn execute(
         return Ok(status);
     }
     let program = result?;
+    // A runtime error in a moved copy of source text (ADR 0161) is
+    // reported where the text is.
+    let located = |mut d: Diagnostic| {
+        d.span = program.origin(d.span);
+        d
+    };
     #[cfg(not(target_family = "wasm"))]
     let loaded = allocations::Sample::now();
     let checked = match shiki_interpreter::check(&program) {
@@ -1863,7 +1869,8 @@ fn execute(
         #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
         {
             shiki_interpreter::gpu::with_device(|_| checked.run(&mut io::stdout().lock()))
-                .map_err(|e| Diagnostic::new("SHK-B002", Span::default(), e))??;
+                .map_err(|e| Diagnostic::new("SHK-B002", Span::default(), e))?
+                .map_err(located)?;
             return Ok(ExitCode::SUCCESS);
         }
         #[cfg(not(all(feature = "gpu", not(target_family = "wasm"))))]
@@ -1919,7 +1926,8 @@ fn execute(
                 json,
                 name.as_deref(),
             )
-            .map(|_| ExitCode::SUCCESS);
+            .map(|_| ExitCode::SUCCESS)
+            .map_err(located);
         }
         #[cfg(not(target_family = "wasm"))]
         if cmd == "build"
@@ -1950,7 +1958,8 @@ fn execute(
             &named,
             json,
         )
-        .map(|_| ExitCode::SUCCESS);
+        .map(|_| ExitCode::SUCCESS)
+        .map_err(located);
         #[cfg(target_family = "wasm")]
         {
             let _ = (bindings, output);
@@ -2033,7 +2042,10 @@ fn execute(
                 return result;
             }
             #[cfg(not(target_family = "wasm"))]
-            match checked.run_cli(&mut io::stdout().lock(), &policy)? {
+            match checked
+                .run_cli(&mut io::stdout().lock(), &policy)
+                .map_err(located)?
+            {
                 shiki_interpreter::CliOutcome::Exit(code) => return Ok(ExitCode::from(code)),
                 shiki_interpreter::CliOutcome::Usage(error) => {
                     if json {
@@ -2046,7 +2058,9 @@ fn execute(
                 }
             }
             #[cfg(target_family = "wasm")]
-            checked.run_with(&mut io::stdout().lock(), &policy)?;
+            checked
+                .run_with(&mut io::stdout().lock(), &policy)
+                .map_err(located)?;
         }
         "test" => {
             return testing::run(&checked, sources, &project.entry, json, tests, &|name| {

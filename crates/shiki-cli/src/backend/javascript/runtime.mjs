@@ -5,10 +5,13 @@ function fail(span, code, message) {
 // ADR 0128: a built module run as a program reports a runtime error as
 // `shiki run` does, as `path:line:column: error[CODE]: message`, and sets
 // the exit code. Other exceptions propagate unchanged.
-function reportFailure(e, sources) {
+function reportFailure(e, sources, shifted = []) {
   e = overflow(e);
   if (typeof e?.code !== "string" || !e.code.startsWith("SHK-") || typeof e.span !== "string") throw e;
-  const [file, start] = e.span.split(":").map(Number);
+  let [file, start] = e.span.split(":").map(Number);
+  // A moved copy of source text (ADR 0161) reports where the text is.
+  const moved = shifted.find(([f, lo, hi]) => f === file && lo <= start && start <= hi);
+  if (moved) start = start - moved[1] + moved[3];
   const line = locate(sources, file, start, e.span) + e.message.slice(e.span.length) + "\n";
   if (globalThis.process?.stderr) {
     globalThis.process.stderr.write(line);

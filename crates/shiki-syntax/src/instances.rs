@@ -196,14 +196,227 @@ pub fn expand_generic_traits(p: &mut Program) -> Fallible<()> {
         }
     }
     let existing: HashSet<String> = p.traits.iter().map(|t| t.name.text.clone()).collect();
+    // The instances of each template so far: the first keeps the source
+    // spans of the default bodies, later ones get moved copies.
+    let mut instances: HashMap<String, usize> = HashMap::new();
+    for t in &p.traits {
+        if let Some((template, _)) = &t.instance {
+            *instances.entry(template.text.clone()).or_default() += 1;
+        }
+    }
+    let mut next = p
+        .synthetic
+        .iter()
+        .map(|(range, _)| range.end)
+        .chain(p.shifted.iter().map(|(range, _)| range.end))
+        .fold(Span::SYNTHETIC, usize::max);
     for (t, args, name) in wanted {
         if existing.contains(&name) {
             continue;
         }
-        let instance = instantiate(&p.templates[t], &args, &name);
+        let mut instance = instantiate(&p.templates[t], &args, &name);
+        let seen = instances
+            .entry(p.templates[t].name.text.clone())
+            .or_default();
+        if *seen > 0 {
+            for d in &mut instance.defaults {
+                move_default(d, &mut next, &mut p.shifted);
+            }
+        }
+        *seen += 1;
         p.traits.push(instance);
     }
     Ok(())
+}
+
+/// Moves the spans of a default body copied into another instance to a
+/// synthetic region of the same length (ADR 0161). The checker records
+/// types and resolved methods by span, and each instance types the same
+/// text differently; [`Program::origin`](crate::Program::origin) maps the
+/// copy back to the source for diagnostics.
+fn move_default(d: &mut Function, next: &mut usize, shifted: &mut Vec<(Span, usize)>) {
+    let (file, lo, hi) = (d.name.span.file, d.name.span.start, d.body.span.end);
+    if d.name.span.is_synthetic() || hi < lo {
+        return;
+    }
+    let base = *next;
+    *next += hi - lo + 1;
+    shifted.push((
+        Span {
+            file,
+            start: base,
+            end: base + hi - lo,
+        },
+        lo,
+    ));
+    let mut shift = |s: &mut Span| {
+        if s.file == file && !s.is_synthetic() && lo <= s.start && s.end <= hi {
+            s.start = s.start - lo + base;
+            s.end = s.end - lo + base;
+        }
+    };
+    shift(&mut d.name.span);
+    for (n, _) in &mut d.params {
+        shift(&mut n.span);
+    }
+    for e in d
+        .requires
+        .iter_mut()
+        .chain(&mut d.ensures)
+        .chain(&mut d.decreases)
+    {
+        respan_expr(e, &mut shift);
+    }
+    respan_expr(&mut d.body, &mut shift);
+}
+
+fn respan_pattern(p: &mut Pattern, f: &mut impl FnMut(&mut Span)) {
+    f(&mut p.span);
+    match &mut p.kind {
+        PatKind::Bind(n) | PatKind::At(n, _) | PatKind::Variant(n, _) => f(&mut n.span),
+        PatKind::Struct(n, fields, _) => {
+            f(&mut n.span);
+            for (field, _) in fields {
+                f(&mut field.span);
+            }
+        }
+        _ => {}
+    }
+    for child in p.children_mut() {
+        respan_pattern(child, f);
+    }
+}
+
+fn respan_spec(spec: &mut LoopSpec, f: &mut impl FnMut(&mut Span)) {
+    if let Some(label) = &mut spec.label {
+        f(&mut label.span);
+    }
+    for e in spec.invariants.iter_mut().chain(&mut spec.decreases) {
+        respan_expr(e, f);
+    }
+}
+
+fn respan_expr(e: &mut Expr, f: &mut impl FnMut(&mut Span)) {
+    use ExprKind::*;
+    f(&mut e.span);
+    match &mut e.kind {
+        Block(stmts, tail) => {
+            for s in stmts {
+                match s {
+                    Statement::Bind(pattern, _, value) => {
+                        respan_pattern(pattern, f);
+                        respan_expr(value, f);
+                    }
+                    Statement::Let { name, value, .. } => {
+                        f(&mut name.span);
+                        respan_expr(value, f);
+                    }
+                    Statement::Assign(name, path, _, value) => {
+                        f(&mut name.span);
+                        for step in path {
+                            match step {
+                                Place::Field(n) => f(&mut n.span),
+                                Place::Index(i) => respan_expr(i, f),
+                            }
+                        }
+                        respan_expr(value, f);
+                    }
+                    Statement::Assert(value) | Statement::Discard(value) => respan_expr(value, f),
+                }
+            }
+            if let Some(t) = tail {
+                respan_expr(t, f);
+            }
+        }
+        While(c, spec, b) => {
+            respan_spec(spec, f);
+            respan_expr(c, f);
+            respan_expr(b, f);
+        }
+        For(pattern, c, spec, b) => {
+            respan_pattern(pattern, f);
+            respan_spec(spec, f);
+            respan_expr(c, f);
+            respan_expr(b, f);
+        }
+        If(c, y, n) => {
+            respan_expr(c, f);
+            respan_expr(y, f);
+            if let Some(n) = n {
+                respan_expr(n, f);
+            }
+        }
+        Match(v, arms) => {
+            respan_expr(v, f);
+            for a in arms {
+                respan_pattern(&mut a.pattern, f);
+                if let Some(g) = &mut a.guard {
+                    respan_expr(g, f);
+                }
+                respan_expr(&mut a.body, f);
+            }
+        }
+        Struct(c, fields) | Validated(c, fields) | DefaultStruct(c, fields) => {
+            f(&mut c.name.span);
+            for (n, v) in fields {
+                f(&mut n.span);
+                respan_expr(v, f);
+            }
+        }
+        Update(c, fields, base) => {
+            f(&mut c.name.span);
+            for (n, v) in fields {
+                f(&mut n.span);
+                respan_expr(v, f);
+            }
+            respan_expr(base, f);
+        }
+        Call(c, args) => {
+            f(&mut c.name.span);
+            args.iter_mut().for_each(|a| respan_expr(a, f));
+        }
+        Array(args) => args.iter_mut().for_each(|a| respan_expr(a, f)),
+        Method(v, n, args) => {
+            respan_expr(v, f);
+            f(&mut n.span);
+            args.iter_mut().for_each(|a| respan_expr(a, f));
+        }
+        Apply(v, args) => {
+            respan_expr(v, f);
+            args.iter_mut().for_each(|a| respan_expr(a, f));
+        }
+        Index(x, y) | Binary(_, x, y) => {
+            respan_expr(x, f);
+            respan_expr(y, f);
+        }
+        Closure(c) => {
+            let c = std::sync::Arc::make_mut(c);
+            for (n, _) in &mut c.params {
+                f(&mut n.span);
+            }
+            respan_expr(&mut c.body, f);
+        }
+        Quantifier(_, n, _, body) => {
+            f(&mut n.span);
+            respan_expr(body, f);
+        }
+        Field(x, n) => {
+            respan_expr(x, f);
+            f(&mut n.span);
+        }
+        Break(label, value) => {
+            if let Some(l) = label {
+                f(&mut l.span);
+            }
+            if let Some(v) = value {
+                respan_expr(v, f);
+            }
+        }
+        Continue(Some(l)) => f(&mut l.span),
+        Var(n) => f(&mut n.span),
+        Construct(_, x, _) | Unary(_, x) | Try(x) | Return(Some(x)) => respan_expr(x, f),
+        Continue(None) | Lit(_) | Return(None) => {}
+    }
 }
 
 fn arity(template: &Trait, found: usize, at: Span) -> Diagnostic {

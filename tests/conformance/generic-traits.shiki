@@ -52,6 +52,19 @@ trait Echo {
   fn twice[T](self: Self, x: T) -> (T, T) { (x, x) }
 }
 impl[T] Echo for Wrap[T] {}
+// A type with an inherent `echo` makes Echo's method run under a
+// qualified name; explicit type arguments still reach it.
+struct Loud { v: Int }
+impl Echo for Loud {}
+impl Loud {
+  fn echo(self: Self, x: Int) -> Int { x * 2 }
+}
+// Each instance types an inherited default body on its own.
+trait Measure[T] {
+  fn size(self: Self, x: T) -> Int { x.len() }
+}
+impl Measure[Array[Int]] for P {}
+impl Measure[String] for P {}
 // The expected type picks an instance even when the result mentions the
 // receiver's own type arguments.
 trait Tag[T] {
@@ -159,4 +172,7 @@ fn main() effects { Console } {
   let tagged: (Int, Wrap[Bool]) = Wrap { inner: true }.tag()
   let named: (String, Wrap[Int]) = n.tag()
   println((n.echo[String]("e"), n.twice[Bool](false), tagged, named))
+  let loud = Loud { v: 0 }
+  let sizes = (Measure[Array[Int]].size(p, [1, 2, 3]), Measure[String].size(p, "hello"))
+  println((loud.echo(3), Echo.echo(loud, 3), sizes))
 }
