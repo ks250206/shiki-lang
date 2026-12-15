@@ -1,0 +1,87 @@
+// Generic traits (ADR 0161) and type parameters of trait methods
+// (ADR 0162). `Conv[String]` and `Conv[Int]` are two traits; a type may
+// implement both, and the expected type, a bound or `Conv[Int].conv(x)`
+// picks one. The module has an import, so the linker qualifies its names.
+import std.math
+
+trait Conv[T] {
+  fn conv(self: Self) -> T
+  fn label(self: Self) -> String { "conv" }
+}
+
+trait Build[T] {
+  fn build(v: T) -> Self
+}
+
+trait Container {
+  fn size(self: Self) -> Int
+  fn fold[A](self: Self, init: A, f: fn(A, Int) -> A) -> A
+  fn tagged[U](self: Self, tag: U) -> (U, Int) { (tag, self.size()) }
+}
+
+struct P { x: Int, y: Int }
+struct Celsius { v: F64 }
+struct Bag { items: Array[Int] }
+
+impl Conv[String] for P {
+  fn conv(self: Self) -> String { "(" + self.x.to_string() + ", " + self.y.to_string() + ")" }
+}
+
+impl Conv[Int] for P {
+  fn conv(self: Self) -> Int { self.x + self.y }
+  fn label(self: Self) -> String { "sum" }
+}
+
+impl Conv[F64] for Celsius {
+  fn conv(self: Self) -> F64 { self.v * 1.8 + 32.0 }
+}
+
+impl Build[Int] for P {
+  fn build(v: Int) -> Self { P { x: v, y: v } }
+}
+
+impl Container for Bag {
+  fn size(self: Self) -> Int { self.items.len() }
+  fn fold[A](self: Self, init: A, f: fn(A, Int) -> A) -> A {
+    let mut acc = init
+    for x in self.items {
+      acc = f(acc, x)
+    }
+    acc
+  }
+}
+
+fn show[X: Conv[String]](x: X) -> String { "<" + x.conv() + ">" }
+
+fn total[X: Conv[Int]](xs: Array[X]) -> Int {
+  let mut sum = 0
+  for x in xs {
+    sum += x.conv()
+  }
+  sum
+}
+
+fn make[X: Build[Int]](n: Int) -> X { X.build(n) }
+
+fn describe[C: Container](c: C) -> String {
+  let sum = c.fold(0, fn(a, x) { a + x })
+  let digits = c.fold("", fn(a, x) { a + x.to_string() })
+  digits + "=" + sum.to_string()
+}
+
+fn product(c: dyn Container) -> Int { c.fold(1, fn(a, x) { a * x }) }
+
+fn main() effects { Console } {
+  let p = P { x: 1, y: 2 }
+  let text: String = p.conv()
+  let n: Int = p.conv()
+  println((text, n, show(p), total([p, P { x: 10, y: 20 }])))
+  println((Conv[String].conv(p), Conv[Int].label(p), Conv[String].label(p)))
+  println((Celsius { v: 100.0 }.conv(), Celsius { v: -40.0 }.label(), math.pi() > 3.0))
+  let built: P = make(7)
+  println((built, P.build(2)))
+  let b = Bag { items: [1, 2, 3, 4] }
+  println((describe(b), product(b), b.tagged("bag"), Container.fold(b, 0.5, fn(a, x) { a + x.to_f64() })))
+  let empty = Bag { items: [] }
+  println((describe(empty), product(empty), empty.tagged(true)))
+}

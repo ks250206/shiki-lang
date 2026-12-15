@@ -133,14 +133,20 @@ impl Checked<'_> {
                             params.collect::<Vec<_>>().join(", "),
                             sig.result
                         );
-                        out.push((method.clone(), false, detail));
+                        // A trait method qualified by its trait (ADR 0160)
+                        // is still written by its plain name.
+                        let plain = method.split('#').next().unwrap_or(method);
+                        out.push((plain.to_owned(), false, detail));
                     }
                 }
                 for (owner, method, _) in self.globals.inherited.iter() {
                     if owner == name {
-                        out.push((method.clone(), false, String::new()));
+                        let plain = method.split('#').next().unwrap_or(method);
+                        out.push((plain.to_owned(), false, String::new()));
                     }
                 }
+                let mut seen = HashSet::new();
+                out.retain(|(n, field, _)| seen.insert((n.clone(), *field)));
             }
             Ty::Dyn(name, _) => {
                 for (method, req) in &self.globals.traits.get(name)?.methods {
@@ -2057,6 +2063,88 @@ impl Checker<'_> {
         }
     }
 
+    /// A trait method's own type parameters (ADR 0162), as fresh
+    /// variables for one call through a bound or a trait object.
+    pub(super) fn fresh_method_generics(&mut self, req: &Requirement, sig: Ty, span: Span) -> Ty {
+        if req.generics.is_empty() {
+            return sig;
+        }
+        let vars: HashMap<&str, Ty> = req
+            .generics
+            .iter()
+            .map(|g| (g.as_str(), self.inf.fresh()))
+            .collect();
+        for v in vars.values() {
+            self.inf.copy_required.push((
+                v.clone(),
+                span,
+                "generic function arguments must be copyable",
+            ));
+        }
+        sig.substitute(&mut |t| match t {
+            Ty::Param(p) => vars.get(p.as_str()).cloned(),
+            _ => None,
+        })
+    }
+
+    /// The runtime name of a receiver method of a nominal type that only
+    /// traits provide, each under its qualified name (ADR 0160). Several
+    /// traits make the call ambiguous unless they are instances of one
+    /// generic trait and the expected type picks one (ADR 0161).
+    fn qualified_choice(
+        &self,
+        record: &str,
+        name: &Name,
+        hint: Option<&Ty>,
+    ) -> Fallible<Option<String>> {
+        let candidates = self.globals.qualified_members(record, &name.text);
+        match candidates.as_slice() {
+            [] => return Ok(None),
+            [(_, q)] => return Ok(Some(q.clone())),
+            _ => {}
+        }
+        if let Some(expected) = hint.map(|h| self.inf.resolve(h))
+            && !expected.ambiguous()
+        {
+            let fitting: Vec<&(String, String)> = candidates
+                .iter()
+                .filter(|(_, q)| {
+                    self.globals.methods[record]
+                        .get(q)
+                        .is_some_and(|sig| sig.result == expected)
+                })
+                .collect();
+            if let [(_, q)] = fitting.as_slice() {
+                return Ok(Some(q.clone()));
+            }
+        }
+        let traits: Vec<String> = candidates.iter().map(|(t, _)| display_name(t)).collect();
+        let calls = traits
+            .iter()
+            .map(|t| format!("{t}.{}(x)", name.text))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        let results: HashSet<String> = candidates
+            .iter()
+            .filter_map(|(_, q)| Some(self.globals.methods[record].get(q)?.result.to_string()))
+            .collect();
+        let annotate = if results.len() == candidates.len() {
+            " or annotate the expected result type"
+        } else {
+            ""
+        };
+        Err(Diagnostic::new(
+            "SHK-T007",
+            name.span,
+            format!(
+                "ambiguous method '{}' on {}: {} each declare it; call it as {calls}{annotate} (ADR 0160)",
+                name.text,
+                display_name(record),
+                traits.join(" and ")
+            ),
+        ))
+    }
+
     /// An undefined method, with the closest method the receiver has.
     fn unknown_method(&self, name: &Name, ty: &Ty) -> Diagnostic {
         // An ordering method exists for ordered elements only.
@@ -2248,12 +2336,13 @@ impl Checker<'_> {
     }
 
     /// `value.into()` and `value.try_into()` take their target from the
-    /// expected type (ADR 0104).
+    /// expected type (ADR 0104), and so does a method that several
+    /// instances of a generic trait declare (ADR 0161).
     fn conversion_hint(&mut self, expr: &Expr, expected: &Ty) {
         if self.hint.is_none()
             && let ExprKind::Method(_, name, args) = &expr.kind
-            && args.is_empty()
-            && matches!(name.text.as_str(), "into" | "try_into")
+            && (args.is_empty() && matches!(name.text.as_str(), "into" | "try_into")
+                || self.globals.qualified.iter().any(|(_, m)| *m == name.text))
         {
             self.hint = Some(self.inf.resolve(expected));
         }
@@ -4579,14 +4668,26 @@ impl Checker<'_> {
             }
             return Ok(Ty::Option(Box::new(Ty::String)));
         }
+        // A trait method that runs under a qualified name (ADR 0160).
+        let mut runtime: Option<String> = None;
         let method = match &ty {
             Ty::Named(record, _) => {
-                if let Some(sig) = self
+                let key = match self
                     .globals
                     .methods
                     .get(record)
-                    .and_then(|m| m.get(&name.text))
+                    .is_some_and(|m| m.contains_key(&name.text))
                 {
+                    true => name.text.clone(),
+                    false => match self.qualified_choice(record, name, hint)? {
+                        Some(q) => {
+                            runtime = Some(q.clone());
+                            q
+                        }
+                        None => name.text.clone(),
+                    },
+                };
+                if let Some(sig) = self.globals.methods.get(record).and_then(|m| m.get(&key)) {
                     self.ghost_reference(name, sig.function, false)?;
                     if !sig.exported && !self.globals.owns(record, name.span) {
                         return Err(Diagnostic::new(
@@ -4612,21 +4713,66 @@ impl Checker<'_> {
                 }
             }
             Ty::Param(param) => {
-                let mut candidates = self
+                let candidates: Vec<(&str, &Requirement)> = self
                     .bounds
                     .iter()
                     .filter(|(p, _)| p.text == *param)
-                    .filter_map(|(_, t)| self.globals.traits[&t.text].methods.get(&name.text))
-                    .filter(|req| req.receiver);
-                let first = candidates.next();
-                if candidates.next().is_some() {
-                    return Err(Diagnostic::new(
-                        "SHK-T007",
-                        name.span,
-                        format!("ambiguous method '{}' in trait bounds", name.text),
-                    ));
+                    .filter_map(|(_, t)| {
+                        let req = self.globals.traits[&t.text].methods.get(&name.text)?;
+                        Some((t.text.as_str(), req))
+                    })
+                    .filter(|(_, req)| req.receiver)
+                    .collect();
+                let chosen = match candidates.as_slice() {
+                    [] => None,
+                    [one] => Some(*one),
+                    _ => {
+                        // Instances of one generic trait (ADR 0161) are told
+                        // apart by the expected result.
+                        let expected = hint.map(|h| self.inf.resolve(h));
+                        let fitting: Vec<_> = candidates
+                            .iter()
+                            .filter(|(_, req)| {
+                                let Ty::Function(_, result, _) = req.for_receiver(&ty, None) else {
+                                    return false;
+                                };
+                                expected.as_ref().is_some_and(|e| *e == *result)
+                            })
+                            .collect();
+                        match fitting.as_slice() {
+                            [one] => Some(**one),
+                            _ => {
+                                let mut traits: Vec<String> =
+                                    candidates.iter().map(|(t, _)| display_name(t)).collect();
+                                traits.sort();
+                                let calls = traits
+                                    .iter()
+                                    .map(|t| format!("{t}.{}(x)", name.text))
+                                    .collect::<Vec<_>>()
+                                    .join(" or ");
+                                return Err(Diagnostic::new(
+                                    "SHK-T007",
+                                    name.span,
+                                    format!(
+                                        "ambiguous method '{}' in trait bounds: {} each declare it; call it as {calls} (ADR 0160)",
+                                        name.text,
+                                        traits.join(" and ")
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                };
+                if let Some((t, _)) = chosen {
+                    let q = self.globals.trait_method_name(t, &name.text);
+                    if q != name.text {
+                        runtime = Some(q);
+                    }
                 }
-                first.map(|req| req.for_receiver(&ty, None))
+                chosen.map(|(_, req)| {
+                    let sig = req.for_receiver(&ty, None);
+                    self.fresh_method_generics(req, sig, name.span)
+                })
             }
             // The methods of the trait and of its source supertraits are
             // visible through a trait object (#215). Object safety leaves
@@ -4656,6 +4802,11 @@ impl Checker<'_> {
                     ));
                 }
                 let sig = req.for_receiver(&ty, None);
+                let sig = self.fresh_method_generics(req, sig, name.span);
+                let q = self.globals.trait_method_name(&owner, &name.text);
+                if q != name.text {
+                    runtime = Some(q);
+                }
                 if self.globals.standard(interface) {
                     let result =
                         self.adopted(sig, hint, |c, ty| c.apply_declared(name, ty, args))?;
@@ -4676,7 +4827,15 @@ impl Checker<'_> {
             _ => None,
         };
         if let Some(signature) = method {
-            return self.adopted(signature, hint, |c, ty| c.apply_declared(name, ty, args));
+            let result = self.adopted(signature, hint, |c, ty| c.apply_declared(name, ty, args))?;
+            if let Some(q) = runtime
+                && let Some((site, span)) = here
+            {
+                let replacement =
+                    traits::method(self.elaborated(base), &q, span, self.elaborated_all(args));
+                self.rewrites.insert(site, replacement);
+            }
+            return Ok(result);
         }
         // filter both passes the payload to the predicate and can return
         // it unchanged. A moving callback would duplicate an affine handle.

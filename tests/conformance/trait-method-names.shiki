@@ -1,0 +1,63 @@
+// Methods of the same name from two traits and from an inherent impl
+// (ADR 0160): the inherent method wins on a concrete value, a bound or a
+// trait object calls its own trait's method, and `Trait.name(x)` names one
+// trait's method. A trait default body calls its own trait's method too.
+trait Named {
+  fn name(self: Self) -> String
+}
+
+trait Labeled {
+  fn name(self: Self, suffix: String) -> String
+  fn shout(self: Self) -> String { self.name("!").to_upper() }
+}
+
+struct P { v: Int }
+struct R { v: Int }
+struct Solo { v: Int }
+
+impl P {
+  fn name(self: Self) -> String { "inherent " + self.v.to_string() }
+}
+
+impl Named for P {
+  fn name(self: Self) -> String { "named " + self.v.to_string() }
+}
+
+impl Labeled for P {
+  fn name(self: Self, suffix: String) -> String { "labeled" + suffix }
+}
+
+impl Named for R {
+  fn name(self: Self) -> String { "r named" }
+}
+
+impl Labeled for R {
+  fn name(self: Self, suffix: String) -> String { "r labeled" + suffix }
+}
+
+impl Named for Solo {
+  fn name(self: Self) -> String { "solo" }
+}
+
+fn via_named[T: Named](x: T) -> String { x.name() }
+
+fn via_labeled[T: Labeled](x: T) -> String { x.name("?") + " " + x.shout() }
+
+fn both[T: Named + Labeled](x: T) -> String { Named.name(x) + " / " + Labeled.name(x, ".") }
+
+fn via_dyn(xs: Array[dyn Named]) -> Array[String] {
+  xs.iter().map(fn(x) { x.name() }).collect()
+}
+
+fn main() effects { Console } {
+  let p = P { v: 1 }
+  let r = R { v: 2 }
+  println(p.name())
+  println((Named.name(p), Labeled.name(p, "#")))
+  println((via_named(p), via_named(r), via_named(Solo { v: 3 })))
+  println((via_labeled(p), via_labeled(r)))
+  println((both(p), both(r)))
+  let objects: Array[dyn Named] = [p, r, Solo { v: 4 }]
+  println(via_dyn(objects))
+  println((Solo { v: 5 }.name(), Named.name(Solo { v: 6 })))
+}

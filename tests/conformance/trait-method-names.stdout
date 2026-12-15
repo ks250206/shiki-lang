@@ -1,0 +1,7 @@
+inherent 1
+("named 1", "labeled#")
+("named 1", "r named", "solo")
+("labeled? LABELED!", "r labeled? R LABELED!")
+("named 1 / labeled.", "r named / r labeled.")
+["named 1", "r named", "solo"]
+("solo", "solo")

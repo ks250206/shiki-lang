@@ -1348,24 +1348,110 @@ fn bound_equalities_name_the_item_and_the_rule() {
 
 #[test]
 fn unsupported_trait_forms_say_what_to_write_instead() {
+    let two = "trait A {\n  fn name(self: Self) -> String\n}\ntrait B {\n  fn name(self: Self) -> String\n}\nstruct X {}\nimpl A for X {\n  fn name(self: Self) -> String { \"a\" }\n}\nimpl B for X {\n  fn name(self: Self) -> String { \"b\" }\n}\n";
+    let conv = "trait Conv[T] {\n  fn conv(self: Self) -> T\n}\nstruct P { v: Int }\n";
     for (src, code, needle) in [
+        // Same-named methods (ADR 0160).
         (
-            "trait Conv[T] {\n  fn conv(self: Self) -> T\n}\nfn main() {}",
-            "SHK-P001",
-            "declare the varying type as an associated type",
-        ),
-        (
-            "trait Conv {\n  fn conv[U](self: Self, u: U) -> U\n}\nfn main() {}",
-            "SHK-P001",
-            "a trait method cannot have its own type parameters yet",
-        ),
-        (
-            "trait A {\n  fn name(self: Self) -> String\n}\ntrait B {\n  fn name(self: Self) -> String\n}\nstruct X {}\nimpl A for X {\n  fn name(self: Self) -> String { \"a\" }\n}\nimpl B for X {\n  fn name(self: Self) -> String { \"b\" }\n}\nfn main() {}",
+            format!("{two}fn main() effects {{ Console }} {{ println(X {{}}.name()) }}"),
             "SHK-T007",
-            "X cannot implement both A and B because each declares a method 'name'",
+            "ambiguous method 'name' on X: A and B each declare it; call it as A.name(x) or B.name(x)",
+        ),
+        (
+            format!("{two}fn f[T: A + B](x: T) -> String {{ x.name() }}\nfn main() {{}}"),
+            "SHK-T007",
+            "ambiguous method 'name' in trait bounds: A and B each declare it; call it as A.name(x) or B.name(x)",
+        ),
+        (
+            format!("{two}fn main() effects {{ Console }} {{ println(A.nme(X {{}})) }}"),
+            "SHK-N001",
+            "trait A declares no method 'nme'; did you mean 'name'?",
+        ),
+        (
+            format!("{two}struct Y {{}}\nfn main() effects {{ Console }} {{ println(A.name(Y {{}})) }}"),
+            "SHK-T007",
+            "Y does not implement A, so A.name does not apply to it",
+        ),
+        (
+            format!("{two}fn main() effects {{ Console }} {{ println(A.name()) }}"),
+            "SHK-T002",
+            "A.name(x) takes the receiver as its first argument",
+        ),
+        (
+            "trait M {\n  fn zero() -> Self\n}\ntrait N {\n  fn zero() -> Self\n}\nstruct X {}\nimpl M for X {\n  fn zero() -> Self { X {} }\n}\nimpl N for X {\n  fn zero() -> Self { X {} }\n}\nfn main() {}".into(),
+            "SHK-T007",
+            "X cannot implement both M and N because each declares the associated function 'zero'",
+        ),
+        // Generic traits (ADR 0161).
+        (
+            format!("{conv}impl Conv[String] for P {{\n  fn conv(self: Self) -> String {{ \"p\" }}\n}}\nimpl Conv[Int] for P {{\n  fn conv(self: Self) -> Int {{ 1 }}\n}}\nfn main() effects {{ Console }} {{ println(P {{ v: 1 }}.conv()) }}"),
+            "SHK-T007",
+            "call it as Conv[Int].conv(x) or Conv[String].conv(x) or annotate the expected result type",
+        ),
+        (
+            format!("{conv}impl Conv for P {{\n  fn conv(self: Self) -> Int {{ 1 }}\n}}\nfn main() {{}}"),
+            "SHK-T007",
+            "the generic trait Conv takes 1 type argument(s), found 0; write Conv[T] with types for T",
+        ),
+        (
+            format!("{conv}struct W[T] {{ v: T }}\nimpl[T] Conv[T] for W[T] {{\n  fn conv(self: Self) -> T {{ self.v }}\n}}\nfn main() {{}}"),
+            "SHK-T007",
+            "the type arguments of Conv in an impl must be concrete types",
+        ),
+        (
+            format!("{conv}fn f[T, X: Conv[T]](x: X) -> T {{ x.conv() }}\nfn main() {{}}"),
+            "SHK-T007",
+            "a bound on the generic trait Conv takes concrete type arguments, not type parameters",
+        ),
+        (
+            format!("{conv}fn f(x: dyn Conv[Int]) -> Int {{ 1 }}\nfn main() {{}}"),
+            "SHK-P001",
+            "a trait object of a generic trait (dyn Conv[...]) is not supported yet",
+        ),
+        (
+            format!("{conv}struct S[X: Conv] {{ x: X }}\nfn main() {{}}"),
+            "SHK-T007",
+            "the generic trait Conv can be a bound of a function only",
+        ),
+        (
+            format!("{conv}type Text = String\nimpl Conv[String] for P {{\n  fn conv(self: Self) -> String {{ \"p\" }}\n}}\nfn f[X: Conv[Text]](x: X) -> String {{ x.conv() }}\nfn main() {{}}"),
+            "SHK-T007",
+            "name the same instance of Conv",
+        ),
+        (
+            format!("{conv}impl Conv[Int] for P {{\n  fn conv(self: Self) -> Int {{ 1 }}\n}}\nfn main() effects {{ Console }} {{ println(Conv[String].conv(P {{ v: 1 }})) }}"),
+            "SHK-T007",
+            "no type implements Conv[String]",
+        ),
+        (
+            "trait Plain {\n  fn conv(self: Self) -> Int\n}\nfn f[X: Plain[Int]](x: X) -> Int { 1 }\nfn main() {}".into(),
+            "SHK-P001",
+            "trait Plain has no type parameters",
+        ),
+        (
+            "trait Conv[T: Display] {\n  fn conv(self: Self) -> T\n}\nfn main() {}".into(),
+            "SHK-P001",
+            "a type parameter of a trait takes no bound",
+        ),
+        // Type parameters of trait methods and specialized trait impls
+        // (ADR 0162).
+        (
+            "trait T1 {\n  fn ap[U](self: Self, u: U) -> U\n}\nstruct P { v: Int }\nimpl T1 for P {\n  fn ap(self: Self, u: Int) -> Int { u }\n}\nfn main() {}".into(),
+            "SHK-T007",
+            "method 'ap' must declare the type parameters the trait declares: [U]",
+        ),
+        (
+            "trait T1 {\n  fn ap[U: Display](self: Self, u: U) -> U\n}\nfn main() {}".into(),
+            "SHK-P001",
+            "a type parameter of the trait method 'ap' takes no bound yet",
+        ),
+        (
+            "struct Box[T] { v: T }\nimpl Display for Box[Int] {\n  fn to_string(self: Self) -> String { \"b\" }\n}\nfn main() {}".into(),
+            "SHK-T007",
+            "a trait is implemented for every instance of a generic type, not for one such as Box[Int]; write impl[T] Display for Box[T]",
         ),
     ] {
-        let (found, text) = message(src);
+        let (found, text) = message(&src);
         assert_eq!(found, code, "{src}: {text}");
         assert!(text.contains(needle), "{src}: {text}");
     }

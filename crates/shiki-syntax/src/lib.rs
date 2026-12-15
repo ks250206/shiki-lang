@@ -3,7 +3,9 @@ mod comptime;
 mod constant;
 pub use comptime::MacroExpansion;
 mod format;
+mod instances;
 pub use format::format_source;
+pub use instances::expand_generic_traits;
 mod lexer;
 mod link;
 mod parser;
@@ -101,6 +103,9 @@ pub struct Program {
     pub expansions: Vec<MacroExpansion>,
     pub aliases: Vec<TypeAlias>,
     pub traits: Vec<Trait>,
+    /// Generic traits (ADR 0161), moved out of `traits` once every use has
+    /// been replaced by an instance.
+    pub templates: Vec<Trait>,
     pub impls: Vec<Impl>,
     pub functions: Vec<Function>,
     pub operations: Vec<Prototype>,
@@ -249,6 +254,13 @@ pub struct TypeAlias {
 #[derive(Debug)]
 pub struct Trait {
     pub name: Name,
+    /// `trait Conv[T]` (ADR 0161): the type parameters of a generic trait.
+    /// Linking replaces each use `Conv[String]` with an instance trait of
+    /// its own, so the checker sees only traits without parameters.
+    pub generics: Vec<TypeParam>,
+    /// For an instance of a generic trait, the generic trait's name and
+    /// the type arguments of this instance.
+    pub instance: Option<(Name, Vec<Type>)>,
     /// `trait B: A + C` (ADR 0119): every implementation of `B` needs one
     /// of `A` and `C`, and a bound `T: B` also provides them.
     pub supertraits: Vec<Name>,
@@ -322,9 +334,11 @@ impl std::fmt::Display for EffectRow {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Prototype {
     pub name: Name,
+    /// The type parameters of a trait method itself (ADR 0162).
+    pub generics: Vec<TypeParam>,
     pub params: Vec<(Name, Type)>,
     pub result: Option<Type>,
     pub effects: EffectRow,
@@ -845,7 +859,7 @@ pub struct TestAttrs {
     pub snapshot: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Function {
     pub name: Name,
     /// Every test-runner item: `@test`, `@before_each` and `@after_each`.

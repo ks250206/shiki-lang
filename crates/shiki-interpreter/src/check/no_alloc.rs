@@ -103,11 +103,18 @@ pub(super) fn check(
     }
     for i in &program.impls {
         for m in &i.methods {
-            if globals
-                .methods
-                .get(&i.target.text)
-                .and_then(|methods| methods.get(&m.name.text))
-                .is_none()
+            // A trait method qualified by its trait (ADR 0160) is checked
+            // like any other method; standard-trait hooks are not.
+            let qualified = globals
+                .hooks
+                .get(&(std::ptr::from_ref(m) as usize))
+                .is_some_and(|h| h.receiver && !h.name.starts_with('@'));
+            if !qualified
+                && globals
+                    .methods
+                    .get(&i.target.text)
+                    .and_then(|methods| methods.get(&m.name.text))
+                    .is_none()
             {
                 continue;
             }

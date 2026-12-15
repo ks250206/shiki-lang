@@ -294,6 +294,8 @@ fn compare_execution_and_trap_spans() {
         "bound-equalities",
         "explicit-type-arguments",
         "explicit-type-arguments-imported",
+        "trait-method-names",
+        "generic-traits",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

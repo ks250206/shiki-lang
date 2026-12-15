@@ -95,7 +95,9 @@ operators! {
 }
 
 pub fn parse(source: &str) -> Fallible<Program> {
-    parse_file(source, 0)
+    let mut program = parse_file(source, 0)?;
+    crate::expand_generic_traits(&mut program)?;
+    Ok(program)
 }
 
 fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
@@ -1313,10 +1315,21 @@ fn declarations(
                 let mut name = p.name()?;
                 name.public = public;
                 let interface = name.clone();
-                if p.at("[") {
-                    return p.error(format!(
-                        "a trait cannot have type parameters yet; declare the varying type as an associated type (`type Target` in trait {}) (ADR 0149)",
-                        name.text
+                // `trait Conv[T]` (ADR 0161). Its parameters take no bounds.
+                let mut trait_bounds = vec![];
+                let generics = p.generic_parameters(&mut trait_bounds)?;
+                if let Some((_, bound)) = trait_bounds.first() {
+                    return Err(Diagnostic::new(
+                        "SHK-P001",
+                        bound.span,
+                        "a type parameter of a trait takes no bound; put the bound on the functions that need it (ADR 0161)",
+                    ));
+                }
+                if let Some(g) = generics.iter().find(|g| g.constant || g.name.text == "Self") {
+                    return Err(Diagnostic::new(
+                        "SHK-P001",
+                        g.name.span,
+                        "a trait's type parameters are types, other than Self (ADR 0161)",
                     ));
                 }
                 let mut supertraits = vec![];
@@ -1340,14 +1353,34 @@ fn declarations(
                         let no_alloc = p.no_alloc_attribute()?;
                         p.expect("fn")?;
                         let name = p.name()?;
-                        if p.at("[") {
-                            return p.error(format!(
-                                "a trait method cannot have its own type parameters yet; make '{}' a generic function outside the trait, or an inherent method of each type (ADR 0149)",
-                                name.text
+                        // `fn map[U](self: Self, f: fn(Int) -> U) -> U`
+                        // (ADR 0162): type parameters of the method itself,
+                        // without bounds.
+                        let mut method_bounds = vec![];
+                        let method_generics = p.generic_parameters(&mut method_bounds)?;
+                        if let Some((param, _)) = method_bounds.first() {
+                            return Err(Diagnostic::new(
+                                "SHK-P001",
+                                param.span,
+                                format!(
+                                    "a type parameter of the trait method '{}' takes no bound yet; put the bound on a generic function outside the trait (ADR 0162)",
+                                    name.text
+                                ),
+                            ));
+                        }
+                        if let Some(g) = method_generics
+                            .iter()
+                            .find(|g| g.constant || g.name.text == "Self" || generics.iter().any(|t| t.name.text == g.name.text))
+                        {
+                            return Err(Diagnostic::new(
+                                "SHK-P001",
+                                g.name.span,
+                                "a trait method's type parameter is a type with a name of its own, other than Self and the trait's parameters (ADR 0162)",
                             ));
                         }
                         let mut prototype = p.prototype(name)?;
                         prototype.no_alloc = no_alloc;
+                        prototype.generics.clone_from(&method_generics);
                         // A body on the same line is a default (ADR 0104).
                         if p.at("{") {
                             let base = p.locals.len();
@@ -1367,14 +1400,16 @@ fn declarations(
                                 generator: false,
                                 // Checked once, generically over the
                                 // implementing type (ADR 0104).
-                                generics: vec![TypeParam {
+                                generics: std::iter::once(TypeParam {
                                     name: Name {
                                         public: false,
                                         text: "Self".into(),
                                         span: prototype.name.span,
                                     },
                                     constant: false,
-                                }],
+                                })
+                                .chain(method_generics)
+                                .collect(),
                                 equations: vec![],
                                 bounds: vec![(
                                     Name {
@@ -1403,6 +1438,8 @@ fn declarations(
                 })?;
                 traits.push(Trait {
                     name,
+                    generics,
+                    instance: None,
                     supertraits,
                     methods,
                     associated,
@@ -1477,6 +1514,30 @@ fn declarations(
                     .map(|n| &n.text)
                     .eq(arguments.iter().map(|n| &n.text))
                 {
+                    // `impl Display for Box[Int]` (#215): a trait impl
+                    // covers every instance of its target.
+                    if let Some(interface) = &interface
+                        && arguments
+                            .iter()
+                            .any(|a| !generics.iter().any(|g| g.name.text == a.text))
+                    {
+                        let params = (0..arguments.len())
+                            .map(|i| ["T", "U", "V", "W"].get(i).map_or_else(|| format!("T{i}"), |t| (*t).to_owned()))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(Diagnostic::new(
+                            "SHK-T007",
+                            target.span,
+                            format!(
+                                "a trait is implemented for every instance of a generic type, not for one such as {}[{}]; write impl[{params}] {} for {}[{params}], or put the methods in an inherent impl {}[...] {{ ... }} (ADR 0162)",
+                                target.text,
+                                arguments.iter().map(|a| a.text.as_str()).collect::<Vec<_>>().join(", "),
+                                interface.text,
+                                target.text,
+                                target.text
+                            ),
+                        ));
+                    }
                     return Err(Diagnostic::new(
                         "SHK-T007",
                         target.span,
@@ -1507,11 +1568,14 @@ fn declarations(
                     p.expect("fn")?;
                     let mut method = p.function(false, public)?;
                     method.no_alloc = no_alloc;
-                    if !method.generics.is_empty() && interface.is_some() {
+                    // A trait impl's method declares the type parameters of
+                    // the trait's method, if any (ADR 0162); the checker
+                    // compares them.
+                    if !method.bounds.is_empty() && interface.is_some() {
                         return Err(Diagnostic::new(
                             "SHK-T007",
                             method.name.span,
-                            "declare type parameters on the impl",
+                            "declare bounds on the impl",
                         ));
                     }
                     // Method type parameters follow the impl's (ADR 0119).
@@ -1597,6 +1661,7 @@ fn declarations(
         expansions: std::mem::take(&mut p.meta.expansions),
         aliases,
         traits,
+        templates: vec![],
         impls,
         functions,
         operations,
@@ -3132,6 +3197,12 @@ impl<'a> Parser<'a> {
     fn trait_object(&mut self, mark: usize) -> Fallible<Type> {
         let start = self.bump().span;
         let mut bounds = vec![self.path()?];
+        if self.at("[") {
+            return self.error(format!(
+                "a trait object of a generic trait (dyn {}[...]) is not supported yet; take a type parameter with the bound X: {}[...] instead (ADR 0161)",
+                bounds[0].text, bounds[0].text
+            ));
+        }
         while self.eat("+") {
             bounds.push(self.path()?);
         }
@@ -3245,6 +3316,7 @@ impl<'a> Parser<'a> {
         }
         Ok(Prototype {
             name,
+            generics: vec![],
             params,
             result,
             effects,
@@ -3329,6 +3401,23 @@ impl<'a> Parser<'a> {
             let start = p.token().span.start;
             let ty = p.ty()?;
             let operator = matches!(bound.text.as_str(), "Add" | "Sub" | "Mul" | "Div" | "Rem");
+            // `X: Conv[String]`: a type argument of a generic trait
+            // (ADR 0161), kept as the equality `@0 = String` until linking
+            // replaces the bound with the instance trait.
+            if !operator && !named {
+                equations.push(Equation {
+                    param: param.clone(),
+                    interface: bound.clone(),
+                    item: Name {
+                        public: false,
+                        text: format!("@{positional}"),
+                        span: p.span(start),
+                    },
+                    ty,
+                });
+                positional += 1;
+                return Ok(());
+            }
             let itself = matches!(&ty, Type::Named(n, args) if n.text == param.text && args.is_empty());
             if named || positional > 0 || !operator || !itself {
                 return Err(Diagnostic::new(
@@ -3346,8 +3435,8 @@ impl<'a> Parser<'a> {
                         )
                     } else {
                         format!(
-                            "'{0}[...]' is not supported as a bound: a bound with type arguments takes only associated-type equalities, as in {1}: Add[Output = {1}] (ADR 0149)",
-                            bound.text, param.text
+                            "a bound gives the type arguments of {} before its equalities (ADR 0161)",
+                            bound.text
                         )
                     },
                 ));
