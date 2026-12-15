@@ -1486,6 +1486,15 @@ fn declarations(
                     specialized = Some(std::mem::take(&mut leading));
                 }
                 let (interface, interface_args, target, arguments) = if p.eat("for") {
+                    // `impl[A: Show, B: Show] Show for (A, B)` implements a
+                    // trait for every pair (ADR 0174).
+                    if p.at("(") {
+                        let start = p.token().span.start;
+                        p.expect("(")?;
+                        let arguments = p.nested(|p| p.list(")", Parser::name))?;
+                        let target = p.tuple(start, arguments.len())?;
+                        (Some(first), leading, target, arguments)
+                    } else {
                     let target = p.path()?;
                     let arguments = if p.eat("[") {
                         if p.at("]") {
@@ -1496,6 +1505,7 @@ fn declarations(
                         vec![]
                     };
                     (Some(first), leading, target, arguments)
+                    }
                 } else {
                     let mut arguments = vec![];
                     for ty in leading {
