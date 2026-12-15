@@ -1190,6 +1190,12 @@ impl Lower<'_> {
                     "make_closure(Captures::from([{captures}]),Closure(|cap,args,d|{{{reads}{params}finish((||->Result<V,Flow>{{Ok({body})}})())}}),{s:?})?"
                 )
             }
+            // A use of an array const is built once per thread (ADR 0168);
+            // updates copy the shared buffer first.
+            Array(items) if self.checked.program.constant_arrays.contains(&s) => format!(
+                "{{thread_local!(static K:std::cell::OnceCell<V>=const{{std::cell::OnceCell::new()}});match K.with(|k|k.get().cloned()){{Some(v)=>v,None=>{{let v=V::array({},{s:?})?;K.with(|k|{{let _=k.set(v.clone());}});v}}}}}}",
+                self.args(items)
+            ),
             Array(items) => format!("V::array({},{s:?})?", self.args(items)),
             // A moved variable base is read after its index, as in the
             // interpreter's fast path (ADR 0105).

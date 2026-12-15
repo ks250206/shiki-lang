@@ -127,6 +127,10 @@ pub struct Program {
     /// Integer literal tokens written with the `i64` suffix, which keep the
     /// Int type where an unsuffixed literal adopts a fixed width (ADR 0124).
     pub suffixed: Vec<Span>,
+    /// The array literals that replace uses of array constants (ADR 0168),
+    /// by span. Every backend builds each of them once and shares it, as
+    /// the value of the constant.
+    pub constant_arrays: std::collections::HashSet<Span>,
     /// The names this module (the entry, after linking) re-exports with
     /// `pub import` (ADR 0167), for documentation and editors.
     pub reexports: Vec<Reexport>,
@@ -137,7 +141,15 @@ pub struct Program {
 pub struct Const {
     pub name: Name,
     pub ty: Type,
-    pub value: Literal,
+    pub value: Constant,
+}
+
+/// The value of a constant: a literal, or an array of constant values
+/// (ADR 0168), each element with the span of the initializer that made it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Constant {
+    Literal(Literal),
+    Array(std::sync::Arc<Vec<(Span, Constant)>>),
 }
 
 impl Program {

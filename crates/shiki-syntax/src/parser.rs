@@ -422,6 +422,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         unit_structs,
         selected_consts: Default::default(),
         local_consts: vec![],
+        constant_arrays: Default::default(),
         local_const_scope: vec![],
         associated_functions,
         layout_records,
@@ -1705,7 +1706,15 @@ fn declarations(
     });
     p.meta.static_traits = statics;
     consts.append(&mut p.local_consts);
-    let consts = resolve_constants(p, consts, &mut functions, &mut impls, &mut traits, &enums)?;
+    let consts = resolve_constants(
+        p,
+        consts,
+        &mut functions,
+        &mut impls,
+        &mut traits,
+        &enums,
+        &mut synthetic,
+    )?;
     Ok(Program {
         cst: Cst::new("Program", std::mem::take(&mut p.elements)),
         module,
@@ -1725,6 +1734,7 @@ fn declarations(
         shifted: vec![],
         suffixed: std::mem::take(&mut p.suffixed),
         reexports: vec![],
+        constant_arrays: std::mem::take(&mut p.constant_arrays),
     })
 }
 
@@ -1770,6 +1780,7 @@ fn resolve_constants(
     impls: &mut [Impl],
     traits: &mut [Trait],
     enums: &[Enum],
+    synthetic: &mut Vec<(Span, Span)>,
 ) -> Fallible<Vec<Const>> {
     if pending.is_empty() && p.const_uses.is_empty() {
         return Ok(vec![]);
@@ -1782,12 +1793,12 @@ fn resolve_constants(
             .map(|c| Const {
                 name: c.name,
                 ty: c.ty,
-                value: Literal::Unit,
+                value: Constant::Literal(Literal::Unit),
             })
             .collect());
     }
     let (meta, aliases) = (&p.meta, &p.aliases);
-    let imported = |n: &Name| -> Fallible<Option<Literal>> {
+    let imported = |n: &Name| -> Fallible<Option<Constant>> {
         if let Some(value) = meta.imported_const(n)? {
             return Ok(Some(value));
         }
@@ -1840,14 +1851,27 @@ fn resolve_constants(
     }
     if !p.const_uses.is_empty() {
         let meta = &p.meta;
-        let lookup = |n: &Name| -> Fallible<Literal> {
+        let lookup = |n: &Name| -> Fallible<Constant> {
             if let Some(v) = table.get(&n.text) {
                 return Ok(v.clone());
             }
             meta.imported_const(n)?
                 .ok_or_else(|| Diagnostic::new("SHK-N001", n.span, "unknown const"))
         };
-        let uses = &p.const_uses;
+        let uses = constant::Uses {
+            spans: &p.const_uses,
+            value: &lookup,
+            arrays: Default::default(),
+            // After the spans of generated layout code (layout.rs).
+            next: std::cell::Cell::new(
+                synthetic
+                    .iter()
+                    .map(|(range, _): &(Span, Span)| range.end)
+                    .max()
+                    .unwrap_or(Span::SYNTHETIC),
+            ),
+            origins: Default::default(),
+        };
         for f in functions
             .iter_mut()
             .chain(impls.iter_mut().flat_map(|i| &mut i.methods))
@@ -1860,9 +1884,11 @@ fn resolve_constants(
                 .chain(&mut f.decreases)
                 .chain([&mut f.body])
             {
-                constant::substitute(e, uses, &lookup)?;
+                constant::substitute(e, &uses)?;
             }
         }
+        p.constant_arrays.extend(uses.arrays.into_inner());
+        synthetic.extend(uses.origins.into_inner());
     }
     Ok(consts)
 }
@@ -1884,6 +1910,8 @@ struct Parser<'a> {
     /// `const` declarations inside function bodies (#216), evaluated with
     /// the module's constants, and the names in scope with hidden names.
     local_consts: Vec<constant::Pending>,
+    /// The array literals that replaced uses of array constants (ADR 0168).
+    constant_arrays: std::collections::HashSet<Span>,
     local_const_scope: Vec<(String, String)>,
     /// Constants imported by name, each with its qualified name (#216).
     selected_consts: std::collections::HashMap<String, String>,

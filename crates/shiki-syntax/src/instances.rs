@@ -220,7 +220,13 @@ pub fn expand_generic_traits(p: &mut Program) -> Fallible<()> {
             .or_default();
         if *seen > 0 {
             for d in &mut instance.defaults {
-                move_default(d, &mut next, &mut p.shifted, &mut p.suffixed);
+                move_default(
+                    d,
+                    &mut next,
+                    &mut p.shifted,
+                    &mut p.suffixed,
+                    &mut p.constant_arrays,
+                );
             }
         }
         *seen += 1;
@@ -239,6 +245,7 @@ fn move_default(
     next: &mut usize,
     shifted: &mut Vec<(Span, usize)>,
     suffixed: &mut Vec<Span>,
+    constant_arrays: &mut HashSet<Span>,
 ) {
     let (file, lo, hi) = (d.name.span.file, d.name.span.start, d.body.span.end);
     if d.name.span.is_synthetic() || hi < lo {
@@ -272,6 +279,18 @@ fn move_default(
         })
         .collect();
     suffixed.extend(moved);
+    // An array constant's use is built once by its span (ADR 0168); so is
+    // the copy's.
+    let arrays: Vec<Span> = constant_arrays
+        .iter()
+        .filter(|s| s.file == file && lo <= s.start && s.end <= hi)
+        .map(|s| {
+            let mut s = *s;
+            shift(&mut s);
+            s
+        })
+        .collect();
+    constant_arrays.extend(arrays);
     shift(&mut d.name.span);
     for (n, _) in &mut d.params {
         shift(&mut n.span);

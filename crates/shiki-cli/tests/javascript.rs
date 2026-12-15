@@ -360,6 +360,7 @@ fn compare_execution_and_trap_spans() {
         "explicit-type-arguments",
         "explicit-type-arguments-imported",
         "explicit-type-argument-lists",
+        "array-constants",
         "trait-method-names",
         "generic-traits",
         "consuming-callbacks",

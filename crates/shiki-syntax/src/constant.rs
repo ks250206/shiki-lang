@@ -2,7 +2,9 @@
 //! expression over literals, operators and other constants. It is evaluated
 //! once while parsing, with the same checked arithmetic as the runtime, and
 //! every use is replaced by the resulting literal, so no backend, checker or
-//! verifier sees a constant at all.
+//! verifier sees a constant at all. An array constant (ADR 0168) is replaced
+//! by an array literal of its values; the use is recorded so that every
+//! backend builds it once and shares it.
 use super::*;
 use std::collections::{HashMap, HashSet};
 
@@ -15,6 +17,17 @@ pub(super) struct Pending {
 
 /// The longest String a constant initializer may build.
 const MAX_STRING: usize = 1 << 20;
+
+/// The most elements, counting nested arrays, an array constant may hold.
+const MAX_ELEMENTS: usize = 1 << 16;
+
+/// The type a constant can have: a scalar, or an array of them (ADR 0168).
+#[derive(Clone, Copy)]
+enum ConstType {
+    Scalar(&'static str),
+    /// The element type and the depth of nesting (1 for `Array[Int]`).
+    Array(&'static str, usize),
+}
 
 /// The scalar types a constant can have.
 fn literal_type(ty: &Type) -> Option<&'static str> {
@@ -29,6 +42,18 @@ fn literal_type(ty: &Type) -> Option<&'static str> {
             other => Width::named(other).map(Width::name),
         },
         _ => None,
+    }
+}
+
+fn const_type(ty: &Type) -> Option<ConstType> {
+    match ty {
+        Type::Named(name, args) if name.text == "Array" && args.len() == 1 => {
+            match const_type(&args[0])? {
+                ConstType::Scalar(element) => Some(ConstType::Array(element, 1)),
+                ConstType::Array(element, depth) => Some(ConstType::Array(element, depth + 1)),
+            }
+        }
+        _ => literal_type(ty).map(ConstType::Scalar),
     }
 }
 
@@ -49,7 +74,7 @@ fn not_constant(span: Span, what: &str) -> Diagnostic {
         "SHK-C001",
         span,
         format!(
-            "{what} is not a constant expression; a const initializer may only use literals, arithmetic, bitwise, comparison and boolean operators, if/else, Int.MIN/MAX, F64.PI/E and other consts (compute other values in a fn or a let binding)"
+            "{what} is not a constant expression; a const initializer may only use literals, array literals, arithmetic, bitwise, comparison and boolean operators, if/else, Int.MIN/MAX, F64.PI/E and other consts (compute other values in a fn or a let binding)"
         ),
     )
 }
@@ -58,20 +83,34 @@ fn arithmetic(span: Span, message: &str) -> Diagnostic {
     Diagnostic::new("SHK-C003", span, message)
 }
 
+/// A scalar operand: an array constant takes no operators (ADR 0168).
+fn scalar(value: Constant, span: Span) -> Fallible<Literal> {
+    match value {
+        Constant::Literal(l) => Ok(l),
+        Constant::Array(_) => Err(Diagnostic::new(
+            "SHK-T001",
+            span,
+            "an operator in a const initializer applies to a scalar, not an array",
+        )),
+    }
+}
+
 struct Evaluator<'a> {
     pending: &'a [Pending],
     index: HashMap<&'a str, usize>,
-    values: Vec<Option<Literal>>,
+    values: Vec<Option<Constant>>,
     active: Vec<usize>,
-    imported: &'a dyn Fn(&Name) -> Fallible<Option<Literal>>,
+    imported: &'a dyn Fn(&Name) -> Fallible<Option<Constant>>,
+    /// Array elements built so far, against [`MAX_ELEMENTS`].
+    elements: usize,
 }
 
 /// Evaluate every declaration in dependency order. `imported` resolves a
 /// qualified `alias::NAME` to the value an imported module exports.
 pub(super) fn evaluate(
     pending: &[Pending],
-    imported: &dyn Fn(&Name) -> Fallible<Option<Literal>>,
-) -> Fallible<Vec<Literal>> {
+    imported: &dyn Fn(&Name) -> Fallible<Option<Constant>>,
+) -> Fallible<Vec<Constant>> {
     let mut index = HashMap::new();
     for (i, c) in pending.iter().enumerate() {
         if index.insert(c.name.text.as_str(), i).is_some() {
@@ -81,21 +120,11 @@ pub(super) fn evaluate(
                 format!("duplicate const '{}'", c.name.text),
             ));
         }
-        if literal_type(&c.ty).is_none() {
-            // A const is replaced by a literal at each use, so only scalar
-            // and string types have one (ADR 0150).
-            let array = matches!(&c.ty, Type::Named(n, _) if n.text == "Array");
+        if const_type(&c.ty).is_none() {
             return Err(Diagnostic::new(
                 "SHK-T001",
                 c.ty.span().unwrap_or(c.name.span),
-                if array {
-                    format!(
-                        "a const has type Int, F64, Bool, Char, String or a fixed-width integer type such as U8; for an array, declare a function (`fn {}() -> ... {{ [...] }}`) or a local `let`",
-                        c.name.text.to_lowercase()
-                    )
-                } else {
-                    "a const has type Int, F64, Bool, Char, String or a fixed-width integer type such as U8".to_owned()
-                },
+                "a const has type Int, F64, Bool, Char, String, a fixed-width integer type such as U8, or an Array of them (for other values, declare a function or use a let binding)",
             ));
         }
     }
@@ -105,6 +134,7 @@ pub(super) fn evaluate(
         values: vec![None; pending.len()],
         active: vec![],
         imported,
+        elements: 0,
     };
     for (i, c) in pending.iter().enumerate() {
         evaluator.constant(i, c.name.span)?;
@@ -112,8 +142,93 @@ pub(super) fn evaluate(
     Ok(evaluator.values.into_iter().map(Option::unwrap).collect())
 }
 
+/// The name of a constant type, for messages.
+fn type_name(ty: ConstType) -> String {
+    match ty {
+        ConstType::Scalar(name) => name.to_owned(),
+        ConstType::Array(element, depth) => {
+            format!("{}{element}{}", "Array[".repeat(depth), "]".repeat(depth))
+        }
+    }
+}
+
+/// Whether `value` is a scalar or holds one at some depth.
+fn has_element(value: &Constant) -> bool {
+    match value {
+        Constant::Literal(_) => true,
+        Constant::Array(items) => items.iter().any(|(_, item)| has_element(item)),
+    }
+}
+
+/// `value` as a constant of `expected`: an unsuffixed Int becomes the
+/// declared fixed width, and every element of an array is converted.
+fn convert(value: Constant, expected: ConstType, span: Span) -> Fallible<Constant> {
+    let (element, depth) = match expected {
+        ConstType::Scalar(expected) => {
+            let value = scalar(value, span).map_err(|_| {
+                Diagnostic::new(
+                    "SHK-T001",
+                    span,
+                    format!("expected {expected}, found an array"),
+                )
+            })?;
+            return convert_scalar(value, expected, span).map(Constant::Literal);
+        }
+        ConstType::Array(element, depth) => (element, depth),
+    };
+    let Constant::Array(items) = value else {
+        return Err(Diagnostic::new(
+            "SHK-T001",
+            span,
+            format!("expected {}, found a scalar", type_name(expected)),
+        ));
+    };
+    let inner = if depth == 1 {
+        ConstType::Scalar(element)
+    } else {
+        ConstType::Array(element, depth - 1)
+    };
+    let items = std::sync::Arc::unwrap_or_clone(items)
+        .into_iter()
+        .map(|(span, item)| Ok((span, convert(item, inner, span)?)))
+        .collect::<Fallible<Vec<_>>>()?;
+    Ok(Constant::Array(std::sync::Arc::new(items)))
+}
+
+fn convert_scalar(value: Literal, expected: &str, span: Span) -> Fallible<Literal> {
+    let value = match (Width::named(expected), value) {
+        (Some(width), Literal::Int(n)) => {
+            Literal::Fixed(Box::new(width.from_int(n).ok_or_else(|| {
+                Diagnostic::new(
+                    "SHK-T001",
+                    span,
+                    format!("{n} is out of range for {expected}"),
+                )
+            })?))
+        }
+        (Some(width), Literal::Fixed(f)) if f.width() == width => Literal::Fixed(f),
+        (_, value) => value,
+    };
+    let found = match &value {
+        Literal::Fixed(f) => f.width().name(),
+        value => type_of(value),
+    };
+    if expected != found {
+        let hint = match (expected, &value) {
+            ("F64", Literal::Int(n)) => format!("; write {n}.0"),
+            _ => String::new(),
+        };
+        return Err(Diagnostic::new(
+            "SHK-T001",
+            span,
+            format!("expected {expected}, found {found}{hint}"),
+        ));
+    }
+    Ok(value)
+}
+
 impl Evaluator<'_> {
-    fn constant(&mut self, i: usize, site: Span) -> Fallible<Literal> {
+    fn constant(&mut self, i: usize, site: Span) -> Fallible<Constant> {
         if let Some(value) = &self.values[i] {
             return Ok(value.clone());
         }
@@ -143,40 +258,25 @@ impl Evaluator<'_> {
         let c = &self.pending[i];
         let value = stacker::maybe_grow(64 * 1024, 1024 * 1024, || self.expr(&c.value, 0))?;
         self.active.pop();
-        let expected = literal_type(&c.ty).unwrap();
-        let value = match (Width::named(expected), value) {
-            (Some(width), Literal::Int(n)) => {
-                Literal::Fixed(Box::new(width.from_int(n).ok_or_else(|| {
-                    Diagnostic::new(
-                        "SHK-T001",
-                        c.value.span,
-                        format!("{n} is out of range for {expected}"),
-                    )
-                })?))
-            }
-            (Some(width), Literal::Fixed(f)) if f.width() == width => Literal::Fixed(f),
-            (_, value) => value,
-        };
-        let found = match &value {
-            Literal::Fixed(f) => f.width().name(),
-            value => type_of(value),
-        };
-        if expected != found {
-            let hint = match (expected, &value) {
-                ("F64", Literal::Int(n)) => format!("; write {n}.0"),
-                _ => String::new(),
-            };
+        let expected = const_type(&c.ty).unwrap();
+        let value = convert(value, expected, c.value.span)?;
+        // A use is an array literal, typed by its elements like any other:
+        // with none, the use could not tell its element type.
+        if !has_element(&value) {
             return Err(Diagnostic::new(
-                "SHK-T001",
+                "SHK-C001",
                 c.value.span,
-                format!("expected {expected}, found {found}{hint}"),
+                format!(
+                    "array const '{}' holds no element; an array const needs at least one, so write `[]` where the empty array is used",
+                    c.name.text
+                ),
             ));
         }
         self.values[i] = Some(value.clone());
         Ok(value)
     }
 
-    fn expr(&mut self, e: &Expr, depth: usize) -> Fallible<Literal> {
+    fn expr(&mut self, e: &Expr, depth: usize) -> Fallible<Constant> {
         use ExprKind::*;
         use Literal::*;
         if depth > crate::SYNTAX_HEIGHT_LIMIT {
@@ -186,31 +286,53 @@ impl Evaluator<'_> {
                 "const initializer is nested too deeply",
             ));
         }
-        Ok(match &e.kind {
+        let literal = match &e.kind {
             Lit(l @ (Int(_) | Float(_) | Bool(_) | Char(_) | String(_) | Fixed(_))) => l.clone(),
             Lit(_) => return Err(not_constant(e.span, "this literal")),
+            // `[2, 3, 5]` and `[[1], [2, 3]]` (ADR 0168).
+            Array(items) => {
+                self.elements += items.len();
+                if self.elements > MAX_ELEMENTS {
+                    return Err(Diagnostic::new(
+                        "SHK-C002",
+                        e.span,
+                        "array constants hold at most 65536 elements",
+                    ));
+                }
+                let items = items
+                    .iter()
+                    .map(|item| Ok((item.span, self.expr(item, depth + 1)?)))
+                    .collect::<Fallible<Vec<_>>>()?;
+                return Ok(Constant::Array(std::sync::Arc::new(items)));
+            }
             // The built-in constants of the scalar types.
             Var(n) if matches!(n.text.as_str(), "Int.MAX" | "I64.MAX") => Int(i64::MAX),
             Var(n) if matches!(n.text.as_str(), "Int.MIN" | "I64.MIN") => Int(i64::MIN),
             Var(n) if n.text == "F64.PI" => Float(std::f64::consts::PI),
             Var(n) if n.text == "F64.E" => Float(std::f64::consts::E),
             Var(n) if let Some(Float(x)) = crate::float_limit(&n.text) => Float(x),
-            Var(n) if n.text.contains("::") => match (self.imported)(n)? {
-                Some(value) => value,
-                None => return Err(not_constant(n.span, &format!("'{}'", n.text))),
-            },
-            Var(n) => match self.index.get(n.text.as_str()) {
-                Some(&i) => self.constant(i, n.span)?,
-                None => return Err(not_constant(n.span, &format!("'{}'", n.text))),
-            },
-            Block(stmts, Some(tail)) if stmts.is_empty() => self.expr(tail, depth + 1)?,
-            If(cond, yes, Some(no)) => match self.expr(cond, depth + 1)? {
-                Bool(true) => self.expr(yes, depth + 1)?,
-                Bool(false) => self.expr(no, depth + 1)?,
-                other => return Err(mismatch(cond.span, "Bool", &other)),
-            },
+            Var(n) if n.text.contains("::") => {
+                return match (self.imported)(n)? {
+                    Some(value) => Ok(value),
+                    None => Err(not_constant(n.span, &format!("'{}'", n.text))),
+                };
+            }
+            Var(n) => {
+                return match self.index.get(n.text.as_str()) {
+                    Some(&i) => self.constant(i, n.span),
+                    None => Err(not_constant(n.span, &format!("'{}'", n.text))),
+                };
+            }
+            Block(stmts, Some(tail)) if stmts.is_empty() => return self.expr(tail, depth + 1),
+            If(cond, yes, Some(no)) => {
+                return match scalar(self.expr(cond, depth + 1)?, cond.span)? {
+                    Bool(true) => self.expr(yes, depth + 1),
+                    Bool(false) => self.expr(no, depth + 1),
+                    other => Err(mismatch(cond.span, "Bool", &other)),
+                };
+            }
             Unary(op, arg) => {
-                let value = self.expr(arg, depth + 1)?;
+                let value = scalar(self.expr(arg, depth + 1)?, arg.span)?;
                 match (op.as_str(), value) {
                     ("-", Int(n)) => Int(n
                         .checked_neg()
@@ -228,16 +350,17 @@ impl Evaluator<'_> {
                 }
             }
             Binary(op, left, right) => {
-                let a = self.expr(left, depth + 1)?;
+                let a = scalar(self.expr(left, depth + 1)?, left.span)?;
                 if matches!((op.as_str(), &a), ("&&", Bool(false)) | ("||", Bool(true))) {
-                    return Ok(a);
+                    return Ok(Constant::Literal(a));
                 }
-                let b = self.expr(right, depth + 1)?;
+                let b = scalar(self.expr(right, depth + 1)?, right.span)?;
                 binary(op, a, b, e.span)?
             }
             Call(..) | Method(..) | Apply(..) => return Err(not_constant(e.span, "a call")),
             _ => return Err(not_constant(e.span, "this expression")),
-        })
+        };
+        Ok(Constant::Literal(literal))
     }
 }
 
@@ -347,26 +470,83 @@ fn binary(op: &str, a: Literal, b: Literal, span: Span) -> Fallible<Literal> {
 }
 
 /// Replace every recorded use: `Var` in expressions and the unit-variant
-/// spelling in patterns. `value` returns `None` for a use whose constant
-/// failed to resolve, which was already reported.
-pub(super) fn substitute(
-    expr: &mut Expr,
-    uses: &HashSet<Span>,
-    value: &dyn Fn(&Name) -> Fallible<Literal>,
-) -> Fallible<()> {
-    stacker::maybe_grow(64 * 1024, 1024 * 1024, || visit(expr, uses, value))
+/// spelling in patterns. `value` returns the constant of a use; one that
+/// failed to resolve was already reported.
+///
+/// Every use of an array constant becomes an array literal at the span of
+/// the use (ADR 0168). Its elements get fresh synthetic spans, so that
+/// each use types its elements on its own (an unsuffixed `Int` element
+/// may adopt a fixed width at one use and not at another, as the literal
+/// of a scalar constant does); `origins` maps them back to the use.
+pub(super) struct Uses<'a> {
+    pub spans: &'a HashSet<Span>,
+    pub value: &'a dyn Fn(&Name) -> Fallible<Constant>,
+    /// The spans of the array literals that replaced uses.
+    pub arrays: std::cell::RefCell<Vec<Span>>,
+    /// The next synthetic offset of this file.
+    pub next: std::cell::Cell<usize>,
+    /// Synthetic span ranges and the use each stands for (Program::synthetic).
+    pub origins: std::cell::RefCell<Vec<(Span, Span)>>,
 }
 
-fn visit(
-    e: &mut Expr,
-    uses: &HashSet<Span>,
-    value: &dyn Fn(&Name) -> Fallible<Literal>,
-) -> Fallible<()> {
+pub(super) fn substitute(expr: &mut Expr, uses: &Uses<'_>) -> Fallible<()> {
+    stacker::maybe_grow(64 * 1024, 1024 * 1024, || visit(expr, uses))
+}
+
+/// The expression of a constant value at `span`: a literal, or an array
+/// literal whose elements take spans from `fresh`.
+fn constant_expr(value: &Constant, span: Span, fresh: &mut dyn FnMut() -> Span) -> Expr {
+    let kind = match value {
+        Constant::Literal(l) => ExprKind::Lit(l.clone()),
+        Constant::Array(items) => ExprKind::Array(
+            items
+                .iter()
+                .map(|(_, item)| {
+                    let span = fresh();
+                    constant_expr(item, span, fresh)
+                })
+                .collect(),
+        ),
+    };
+    Expr { span, kind }
+}
+
+/// The expression that replaces a use of a constant at `span`.
+fn use_expr(value: &Constant, span: Span, uses: &Uses<'_>) -> Expr {
+    let Constant::Array(_) = value else {
+        return constant_expr(value, span, &mut || span);
+    };
+    uses.arrays.borrow_mut().push(span);
+    let first = uses.next.get();
+    let mut next = first;
+    let expr = constant_expr(value, span, &mut || {
+        let start = next;
+        next += 1;
+        Span {
+            file: span.file,
+            start,
+            end: start,
+        }
+    });
+    uses.next.set(next);
+    uses.origins.borrow_mut().push((
+        Span {
+            file: span.file,
+            start: first,
+            end: next,
+        },
+        span,
+    ));
+    expr
+}
+
+fn visit(e: &mut Expr, uses: &Uses<'_>) -> Fallible<()> {
     use ExprKind::*;
-    let go = |e: &mut Expr| substitute(e, uses, value);
+    let go = |e: &mut Expr| substitute(e, uses);
     match &mut e.kind {
-        Var(n) if uses.contains(&n.span) => {
-            e.kind = Lit(value(n)?);
+        Var(n) if uses.spans.contains(&n.span) => {
+            let value = (uses.value)(n)?;
+            *e = use_expr(&value, e.span, uses);
         }
         Var(_) | Lit(_) | Continue(_) | Break(_, None) | Return(None) => {}
         Break(_, Some(x))
@@ -419,7 +599,7 @@ fn visit(
             go(body)?;
         }
         For(p, items, spec, body) => {
-            pattern(p, uses, value)?;
+            pattern(p, uses)?;
             go(items)?;
             spec_exprs(spec, &go)?;
             go(body)?;
@@ -427,7 +607,7 @@ fn visit(
         Match(v, arms) => {
             go(v)?;
             for arm in arms {
-                pattern(&mut arm.pattern, uses, value)?;
+                pattern(&mut arm.pattern, uses)?;
                 if let Some(g) = &mut arm.guard {
                     go(g)?;
                 }
@@ -438,7 +618,7 @@ fn visit(
             for stmt in stmts {
                 match stmt {
                     Statement::Bind(p, _, v) => {
-                        pattern(p, uses, value)?;
+                        pattern(p, uses)?;
                         go(v)?;
                     }
                     Statement::Let { value: v, .. }
@@ -469,14 +649,22 @@ fn spec_exprs(spec: &mut LoopSpec, go: &dyn Fn(&mut Expr) -> Fallible<()>) -> Fa
     Ok(())
 }
 
-fn pattern(
-    p: &mut Pattern,
-    uses: &HashSet<Span>,
-    value: &dyn Fn(&Name) -> Fallible<Literal>,
-) -> Fallible<()> {
+fn pattern(p: &mut Pattern, uses: &Uses<'_>) -> Fallible<()> {
     match &mut p.kind {
-        PatKind::Variant(n, args) if args.is_empty() && uses.contains(&n.span) => {
-            let literal = value(n)?;
+        PatKind::Variant(n, args) if args.is_empty() && uses.spans.contains(&n.span) => {
+            let literal = match (uses.value)(n)? {
+                Constant::Literal(l) => l,
+                Constant::Array(_) => {
+                    return Err(Diagnostic::new(
+                        "SHK-P001",
+                        n.span,
+                        format!(
+                            "array const '{}' cannot be a pattern; compare in a guard: `xs if xs == {}`",
+                            n.text, n.text
+                        ),
+                    ));
+                }
+            };
             if matches!(literal, Literal::Float(_)) {
                 return Err(Diagnostic::new(
                     "SHK-P001",
@@ -491,7 +679,7 @@ fn pattern(
         }
         _ => {
             for a in p.children_mut() {
-                pattern(a, uses, value)?;
+                pattern(a, uses)?;
             }
         }
     }

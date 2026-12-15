@@ -374,6 +374,7 @@ impl Display for Dir {
   fn to_string(self: Self) -> String { match self { Dir.North => \"N\", Dir.South => \"S\" } }
 }
 pub const LIMIT: U8 = 7
+pub const STEPS: Array[Int] = [3, 4]
 pub fn flip(d: Dir) -> Dir { match d { Dir.North => Dir.South, Dir.South => Dir.North } }
 fn hidden() -> Int { 1 }";
 
@@ -381,9 +382,9 @@ fn hidden() -> Int { 1 }";
 fn reexported_names_are_the_original_items() {
     // A chain: `lib` re-exports from `geo`, which re-exports from `geo.core`.
     let geo = "module geo
-pub import geo.core.{Dir, Shape, Pt, Marker, Holder, Zero, LIMIT, flip}";
+pub import geo.core.{Dir, Shape, Pt, Marker, Holder, Zero, LIMIT, STEPS, flip}";
     let lib = "module lib
-pub import geo.{Dir, Shape, Pt, Marker, Holder, Zero, LIMIT, flip}
+pub import geo.{Dir, Shape, Pt, Marker, Holder, Zero, LIMIT, STEPS, flip}
 pub fn area(s: Shape) -> Int { match s { Shape.Rect { w, h } => w * h, Shape.Dot => 0 } }";
     let entry = "import lib
 import lib.{Dir, Holder, Zero, Pt}
@@ -402,10 +403,11 @@ fn main() effects { Console } {
   let w = match s { lib.Shape.Rect { w, .. } => w, lib.Shape.Dot => 0 }
   println((d, e, n, name(e), h.get(), Holder.new(5).get(), z, a + b, Pt(3, 4)))
   println((lib.area(s), w, lib.LIMIT, core.LIMIT, lib.Marker, d == core.Dir.North))
+  println((lib.STEPS, lib.STEPS[1] + core.STEPS[0]))
 }";
     assert_eq!(
         run(entry, &[("lib", lib), ("geo", geo), ("geo.core", CORE)]).unwrap(),
-        "(North, South, 1, \"S\", 4, 5, Holder { v: 0 }, 3, Pt(3, 4))\n(6, 2, 7, 7, Marker {}, true)\n"
+        "(North, South, 1, \"S\", 4, 5, Holder { v: 0 }, 3, Pt(3, 4))\n(6, 2, 7, 7, Marker {}, true)\n([3, 4], 7)\n"
     );
 }
 

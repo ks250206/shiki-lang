@@ -1691,10 +1691,71 @@ fn explicit_type_arguments_and_deferred_syntax_explain_themselves() {
             "SHK-P001",
             "`pub import` re-exports selected names only, not a whole module",
         ),
+        // Array constants (ADR 0168).
         (
-            "const XS: Array[Int] = [1, 2]\nfn main() {}".into(),
+            "const XS: Array[Int] = []\nfn main() {}".into(),
+            "SHK-C001",
+            "array const 'XS' holds no element; an array const needs at least one",
+        ),
+        (
+            "const XS: Array[Array[Int]] = [[]]\nfn main() {}".into(),
+            "SHK-C001",
+            "array const 'XS' holds no element",
+        ),
+        (
+            "const XS: Array[U8] = [1, 300]\nfn main() {}".into(),
             "SHK-T001",
-            "for an array, declare a function (`fn xs() -> ... { [...] }`)",
+            "300 is out of range for U8",
+        ),
+        (
+            "fn f() -> Int { 1 }\nconst XS: Array[Int] = [1, f()]\nfn main() {}".into(),
+            "SHK-C001",
+            "a call is not a constant expression; a const initializer may only use literals, array literals,",
+        ),
+        (
+            "const XS: Array[Int] = 5\nfn main() {}".into(),
+            "SHK-T001",
+            "expected Array[Int], found a scalar",
+        ),
+        (
+            "const X: Int = [1]\nfn main() {}".into(),
+            "SHK-T001",
+            "expected Int, found an array",
+        ),
+        (
+            "const XS: Array[Int] = [1, \"a\"]\nfn main() {}".into(),
+            "SHK-T001",
+            "expected Int, found String",
+        ),
+        (
+            "const XS: Array[Int] = [1] + [2]\nfn main() {}".into(),
+            "SHK-T001",
+            "an operator in a const initializer applies to a scalar, not an array",
+        ),
+        (
+            "const XS: Array[(Int, Int)] = [(1, 2)]\nfn main() {}".into(),
+            "SHK-T001",
+            "a const has type Int, F64, Bool, Char, String, a fixed-width integer type such as U8, or an Array of them",
+        ),
+        (
+            "const XS: Array[Int] = [1, 2]\nconst N: Int = XS.len()\nfn main() {}".into(),
+            "SHK-C001",
+            "a call is not a constant expression",
+        ),
+        (
+            "const XS: Array[Int] = [1, 2]\nfn g(xs: Array[Int]) -> Int {\n  match xs {\n    XS => 1\n    _ => 0\n  }\n}\nfn main() {}".into(),
+            "SHK-P001",
+            "array const 'XS' cannot be a pattern; compare in a guard: `xs if xs == XS`",
+        ),
+        (
+            "const XS: Array[Int] = [1, 2]\nfn main() {\n  XS[0] = 5\n}".into(),
+            "SHK-T004",
+            "'XS' is a const, which cannot be assigned or updated; copy it into a variable to change the copy: `let mut copy = XS`",
+        ),
+        (
+            "const LIMIT: Int = 1\nfn main() {\n  LIMIT = 5\n}".into(),
+            "SHK-T004",
+            "'LIMIT' is a const, which cannot be assigned or updated",
         ),
         (
             "fn main() {\n  let x = 1\n  x = 2\n}".into(),

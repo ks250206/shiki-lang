@@ -477,6 +477,7 @@ impl Checked<'_> {
             handlers: vec![],
             measures: vec![],
             numeric_cache: HashMap::new(),
+            constants: Default::default(),
             envs: Vec::new(),
             fuel: None,
         }
@@ -617,6 +618,7 @@ impl Checked<'_> {
             handlers: vec![],
             measures: vec![],
             numeric_cache: HashMap::new(),
+            constants: Default::default(),
             envs: Vec::new(),
             fuel: None,
         }
@@ -688,6 +690,7 @@ impl Checked<'_> {
                     handlers: vec![],
                     measures: vec![],
                     numeric_cache: HashMap::new(),
+                    constants: Default::default(),
                     envs: Vec::new(),
                     fuel: Some(std::cell::Cell::new(INVARIANT_STEP_BUDGET)),
                 }
@@ -877,6 +880,9 @@ struct Vm<'a> {
     console: Vec<Console>,
     handlers: Vec<(String, Value)>,
     numeric_cache: numeric::Cache,
+    /// The array literal of each use of an array const, built once
+    /// (ADR 0168).
+    constants: HashMap<Span, Value>,
     envs: Vec<Env>,
     /// Deterministic step & size budget used during compile-time invariant
     /// validation on both native and wasm targets (ADR 0111).
@@ -1866,6 +1872,7 @@ impl Vm<'_> {
                 expr,
                 env,
                 &self.globals.literals,
+                (&self.globals.constant_arrays, &mut self.constants),
                 &mut self.numeric_cache,
                 self.depth,
             )
@@ -1906,12 +1913,19 @@ impl Vm<'_> {
                     }
                 }
             }
+            Array(_) if let Some(value) = self.constants.get(&span) => value.clone(),
             Array(items) => {
                 let values = items
                     .iter()
                     .map(|e| self.expr(e, env))
                     .collect::<Result<Vec<_>, _>>()?;
-                Value::array(values, span)?
+                let value = Value::array(values, span)?;
+                // A use of an array const: its elements are literals, so
+                // every evaluation builds the same value (ADR 0168).
+                if self.globals.constant_arrays.contains(&span) {
+                    self.constants.insert(span, value.clone());
+                }
+                value
             }
             Index(base, i) => {
                 #[cfg(not(target_family = "wasm"))]
@@ -2421,6 +2435,7 @@ impl Session {
             handlers: vec![],
             measures: vec![],
             numeric_cache: HashMap::new(),
+            constants: Default::default(),
             envs: Vec::new(),
             fuel: None,
         };

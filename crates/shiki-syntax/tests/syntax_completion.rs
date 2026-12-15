@@ -273,7 +273,10 @@ fn constants_are_evaluated_and_substituted_while_parsing() {
     let values: Vec<_> = p
         .consts
         .iter()
-        .map(|c| (c.name.text.as_str(), c.value.clone()))
+        .map(|c| match &c.value {
+            Constant::Literal(l) => (c.name.text.as_str(), l.clone()),
+            Constant::Array(_) => panic!("scalar constants only"),
+        })
         .collect();
     assert_eq!(
         values,
@@ -341,10 +344,17 @@ fn constant_errors_explain_the_fix() {
             "SHK-T001",
             "operands of one type",
         ),
+        // Arrays of these types are constants too (ADR 0168); other
+        // types are not.
+        (
+            "const X: Map[Int, Int] = 1",
+            "SHK-T001",
+            "Int, F64, Bool, Char, String, a fixed-width integer type such as U8, or an Array of them",
+        ),
         (
             "const X: Array[Int] = 1",
             "SHK-T001",
-            "Int, F64, Bool, Char, String or a fixed-width integer type",
+            "expected Array[Int], found a scalar",
         ),
         (
             "const X: Int = 1\nconst X: Int = 2",
@@ -390,7 +400,7 @@ fn imported_constants_resolve_through_the_loader() {
         loader(files),
     )
     .unwrap();
-    assert_eq!(p.consts[0].value, Literal::Int(16));
+    assert_eq!(p.consts[0].value, Constant::Literal(Literal::Int(16)));
     let f = p
         .functions
         .iter()

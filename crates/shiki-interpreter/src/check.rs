@@ -2857,7 +2857,18 @@ impl Checker<'_> {
                             "assignment in contract",
                         ));
                     }
-                    let (ty, mutable) = self.lookup(name)?.ok_or_else(|| unknown(name))?;
+                    let found = self.lookup(name)?;
+                    if found.is_none() && self.globals.consts.contains(&name.text) {
+                        return Err(Diagnostic::new(
+                            "SHK-T004",
+                            name.span,
+                            format!(
+                                "'{0}' is a const, which cannot be assigned or updated; copy it into a variable to change the copy: `let mut copy = {0}`",
+                                name.text
+                            ),
+                        ));
+                    }
+                    let (ty, mutable) = found.ok_or_else(|| unknown(name))?;
                     if !mutable {
                         let outer = self.closures.last().is_some_and(|&(_, base)| {
                             self.locals[..base]

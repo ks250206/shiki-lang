@@ -723,7 +723,16 @@ impl Direct<'_> {
                     .iter()
                     .map(|x| self.expr(x))
                     .collect::<Option<Vec<_>>>()?;
-                format!("{{let a:{rust}=Rc::new(vec![{}]);a}}", elements.join(","))
+                let array = format!("{{let a:{rust}=Rc::new(vec![{}]);a}}", elements.join(","));
+                // A use of an array const is built once per thread (ADR 0168);
+                // updates copy the shared vector first (Rc::make_mut).
+                if self.checked.program.constant_arrays.contains(&e.span) {
+                    format!(
+                        "{{thread_local!(static K:std::cell::OnceCell<{rust}>=const{{std::cell::OnceCell::new()}});K.with(|k|k.get_or_init(||{array}).clone())}}"
+                    )
+                } else {
+                    array
+                }
             }
             Index(a, i) if let Some(Ty::Soa(item)) = self.checked.type_at(a.span) => {
                 let base = if let Var(n) = &a.kind

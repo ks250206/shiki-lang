@@ -1689,3 +1689,50 @@ fn variant_completion_shows_variants_shared_by_two_enums_as_written() {
         vec!["Green", "Red"]
     );
 }
+
+/// Uses of an array const become array literals whose elements have
+/// synthetic spans (ADR 0168): the editor features still point at the
+/// declaration and never at the synthetic elements.
+#[test]
+fn array_constants_navigate_and_hover_like_other_constants() {
+    let src = "const PRIMES: Array[Int] = [2, 3, 5]\nfn main() effects { Console } {\n  let xs = PRIMES\n  println(PRIMES[1] + xs[0])\n}\n";
+    let at = |needle: &str| json!({"position": loc(src, needle)});
+    let result = editor_session(
+        src,
+        false,
+        vec![
+            ("textDocument/definition", at("PRIMES\n")),
+            ("textDocument/hover", at("PRIMES[1]")),
+            (
+                "textDocument/inlayHint",
+                json!({"range":{"start":loc(src,"fn main"),"end":loc(src,"}\n")}}),
+            ),
+            ("textDocument/semanticTokens/full", json!({})),
+            (
+                "textDocument/references",
+                json!({"position": loc(src, "PRIMES:"), "context": {"includeDeclaration": false}}),
+            ),
+        ],
+    );
+    let decl = json!({"start":loc(src,"PRIMES:"),"end":loc_at(src,"PRIMES:",6)});
+    assert_eq!(result[1]["range"], decl, "{}", result[1]);
+    assert_eq!(
+        result[2]["contents"]["value"],
+        "const PRIMES: Array[Int] = [2, 3, 5]"
+    );
+    let labels: Vec<_> = result[3]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["label"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(labels, [": Array[Int]"]);
+    assert!(result[4]["data"].is_array(), "{}", result[4]);
+    let lines: Vec<_> = result[5]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["range"]["start"]["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, [2, 3], "{}", result[5]);
+}

@@ -209,6 +209,7 @@ pub fn load_package_with(
         entry.impls.extend(dep.impls);
         entry.synthetic.extend(dep.synthetic);
         entry.shifted.extend(dep.shifted);
+        entry.constant_arrays.extend(dep.constant_arrays);
         entry.suffixed.extend(dep.suffixed);
     }
     // Every use of a generic trait names its instance (ADR 0161).
