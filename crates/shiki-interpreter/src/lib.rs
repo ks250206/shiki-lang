@@ -78,7 +78,14 @@ pub use value::VALUE_DEPTH_LIMIT;
 /// It covers the deepest drop of a value (`VALUE_DEPTH_LIMIT` levels,
 /// about 200 bytes each in a debug build), which no code can interrupt to
 /// grow the stack, plus the builtin frames between two checks.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) const STACK_RESERVE: usize = 32 << 20;
+/// In WebAssembly (the Playground runs the interpreter in a 64 MiB linear
+/// memory with an 8 MiB stack) a 64 MiB segment cannot be allocated, and the
+/// call and value depth limits are lower there, so the evaluator keeps the
+/// headroom it had before ADR 0159.
+#[cfg(target_family = "wasm")]
+pub(crate) const STACK_RESERVE: usize = 1 << 20;
 
 /// Runs one evaluation step with at least `STACK_RESERVE` bytes of stack.
 #[inline]
