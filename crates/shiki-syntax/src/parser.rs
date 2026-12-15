@@ -445,7 +445,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         declares_format,
         mutable_bindings: Default::default(),
         param_patterns: None,
-        locals: vec![],
+        locals: Locals::default(),
         pos: 0,
         build_cst: true,
         elements: vec![],
@@ -1910,6 +1910,60 @@ enum TypePosition {
     Result,
 }
 
+/// The locals in scope, innermost last, with the number of each name, so
+/// that asking whether a name is a local takes constant time however long
+/// the function is.
+#[derive(Default)]
+struct Locals {
+    names: Vec<String>,
+    counts: std::collections::HashMap<String, usize>,
+}
+
+impl Locals {
+    fn contains(&self, name: &str) -> bool {
+        self.counts.contains_key(name)
+    }
+
+    fn push(&mut self, name: String) {
+        *self.counts.entry(name.clone()).or_default() += 1;
+        self.names.push(name);
+    }
+
+    fn extend(&mut self, names: impl IntoIterator<Item = String>) {
+        for name in names {
+            self.push(name);
+        }
+    }
+
+    fn pop(&mut self) {
+        if let Some(name) = self.names.pop() {
+            self.forget(&name);
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        while self.names.len() > len {
+            self.pop();
+        }
+    }
+
+    fn forget(&mut self, name: &str) {
+        if let Some(count) = self.counts.get_mut(name) {
+            *count -= 1;
+            if *count == 0 {
+                self.counts.remove(name);
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for Locals {
+    type Target = [String];
+    fn deref(&self) -> &[String] {
+        &self.names
+    }
+}
+
 struct Parser<'a> {
     layout_records: std::collections::HashSet<&'a str>,
     associated_functions: std::collections::HashSet<(String, String)>,
@@ -1968,7 +2022,7 @@ struct Parser<'a> {
     /// the patterns that destructure a parameter, each with the hidden
     /// name of the parameter (ADR 0118). `None` elsewhere.
     param_patterns: Option<Vec<(Name, Pattern)>>,
-    locals: Vec<String>,
+    locals: Locals,
     tokens: Vec<Token>,
     pos: usize,
     build_cst: bool,
@@ -4027,8 +4081,7 @@ impl<'a> Parser<'a> {
                 Var(hole)
             }
             "comptime"
-                if self.keyword_block()
-                    && (allow_struct || !self.locals.iter().any(|n| n == "comptime")) =>
+                if self.keyword_block() && (allow_struct || !self.locals.contains("comptime")) =>
             {
                 self.bump();
                 let body = self.block()?;
@@ -4386,7 +4439,7 @@ impl<'a> Parser<'a> {
                     if name.text == "format"
                         && type_args.is_empty()
                         && !self.declares_format
-                        && !self.locals.iter().any(|l| l == "format")
+                        && !self.locals.contains("format")
                     {
                         self.name_format_fields(&mut args);
                     }
