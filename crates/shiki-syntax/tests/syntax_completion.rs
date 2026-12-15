@@ -750,3 +750,47 @@ fn copied_trait_defaults_copy_each_array_constant_range_once() {
     let p = parse(&source).unwrap();
     assert_eq!(p.synthetic.len(), widths.len(), "{:?}", p.synthetic);
 }
+
+#[test]
+fn uses_of_large_constants_are_bounded() {
+    // Each use of a constant is a copy (ADR 0168): naming a large array
+    // constant many times fails before the copies exhaust memory.
+    let mut source = format!(
+        "const S: String = \"{}\"\nconst A0: Array[String] = [S, S]\n",
+        "x".repeat(60 * 1024)
+    );
+    for i in 1..=6 {
+        let ty = format!("{}String{}", "Array[".repeat(i + 1), "]".repeat(i + 1));
+        source.push_str(&format!("const A{i}: {ty} = [A{0}, A{0}]\n", i - 1));
+    }
+    source.push_str("fn main() {\n");
+    for _ in 0..256 {
+        source.push_str("  let _ = A6\n");
+    }
+    source.push_str("}\n");
+    let d = parse(&source).unwrap_err();
+    assert_eq!(d.code, "SHK-C002", "{d:?}");
+    assert!(d.message.contains("64 MiB of text"), "{}", d.message);
+    // So does a String constant named many times.
+    let mut source = format!(
+        "const S: String = \"{}\"\nfn main() {{\n",
+        "x".repeat(1 << 20)
+    );
+    for _ in 0..100 {
+        source.push_str("  let _ = S\n");
+    }
+    source.push_str("}\n");
+    let d = parse(&source).unwrap_err();
+    assert!(d.message.contains("64 MiB of text"), "{}", d.message);
+    // And an array constant named many times.
+    let mut source = format!(
+        "const A: Array[Int] = [{}]\nfn main() {{\n",
+        vec!["1"; 60_000].join(", ")
+    );
+    for _ in 0..10 {
+        source.push_str("  let _ = A\n");
+    }
+    source.push_str("}\n");
+    let d = parse(&source).unwrap_err();
+    assert!(d.message.contains("524288 elements"), "{}", d.message);
+}

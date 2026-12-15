@@ -32,6 +32,7 @@ fn main() effects { Console } {
 - 要素の型は宣言の型で読む。`Array[U8]` の `300` は「300 is out of range for U8」（SHK-T001）、`Array[Int]` の `"a"` は「expected Int, found String」とする。
 - 要素は合わせて 65,536 個まで（入れ子の配列も数える）。別の配列の定数の名前を書くと、その定数の要素を写すので、その要素も数える（`[A, A]` は A の要素を 2 回数える）。超えると SHK-C002 とする。
 - 定数が作る文字列と写す文字列は、プログラム全体で合わせて 16 MiB まで。文字列の定数の名前を書くたびに、その文字列を写すものとして数える（`[S, S]` は S を 2 回数える）。要素の数の上限だけでは、長い文字列を配列の定数で何度も写すとパース中に大量のメモリを使うため。超えると SHK-C002 とする。
+- 定数を使う箇所は、使うたびに定数の値を写す。1 つのファイルで写す量は、配列の要素が合わせて 524,288 個まで、文字列が合わせて 64 MiB まで。大きな定数を何度も使うときは、一度ローカル変数に束縛してから使う。超えると SHK-C002 とする。
 - 要素を 1 つも持たない配列（`[]`、`[[]]`）は「array const 'XS' holds no element; an array const needs at least one, so write `[]` where the empty array is used」（SHK-C001）とする。使う場所は配列リテラルになり、要素の型をそこで推論するためである。
 - 配列の定数はパターンに書けない。「array const 'XS' cannot be a pattern; compare in a guard: `xs if xs == XS`」（SHK-P001）とする。
 - 最上位、関数の本体（[ADR 0140](0140-positional-structs-slices-and-selective-imports.md)）、`pub const` と他のモジュールからの参照、`pub import`（[ADR 0167](0167-selective-reexports.md)）は、スカラーの定数と同じである。

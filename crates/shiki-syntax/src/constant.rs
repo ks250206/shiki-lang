@@ -557,6 +557,51 @@ pub(super) struct Uses<'a> {
     pub next: std::cell::Cell<usize>,
     /// Synthetic span ranges and the use each stands for (Program::synthetic).
     pub origins: std::cell::RefCell<Vec<(Span, Span)>>,
+    /// Elements and bytes of text the replaced uses copied so far, against
+    /// [`MAX_USE_ELEMENTS`] and [`MAX_USE_TEXT`].
+    pub copied: std::cell::Cell<(usize, usize)>,
+}
+
+/// The most array elements the uses of constants in one file may copy
+/// together: each use becomes its own array literal (ADR 0168).
+const MAX_USE_ELEMENTS: usize = 1 << 19;
+
+/// The most bytes of text the uses of String constants in one file may
+/// copy together.
+const MAX_USE_TEXT: usize = 1 << 26;
+
+/// Charges a use of `value` against the copies of its file before the use
+/// is built, so that naming a large constant many times fails fast.
+fn charge_use(value: &Constant, span: Span, uses: &Uses<'_>) -> Fallible<()> {
+    fn walk(value: &Constant, elements: &mut usize, text: &mut usize) -> bool {
+        match value {
+            Constant::Literal(Literal::String(s)) => {
+                *text += s.len();
+                *text <= MAX_USE_TEXT
+            }
+            Constant::Literal(_) => true,
+            Constant::Array(items) => {
+                *elements += items.len();
+                *elements <= MAX_USE_ELEMENTS
+                    && items.iter().all(|(_, item)| walk(item, elements, text))
+            }
+        }
+    }
+    let (mut elements, mut text) = uses.copied.get();
+    let ok = walk(value, &mut elements, &mut text);
+    uses.copied.set((elements, text));
+    if ok {
+        return Ok(());
+    }
+    Err(Diagnostic::new(
+        "SHK-C002",
+        span,
+        if elements > MAX_USE_ELEMENTS {
+            "the uses of array constants in a file copy at most 524288 elements together; each use is a copy, so bind a large constant to a local once and use the local"
+        } else {
+            "the uses of String constants in a file copy at most 64 MiB of text together; each use is a copy, so bind a large constant to a local once and use the local"
+        },
+    ))
 }
 
 pub(super) fn substitute(expr: &mut Expr, uses: &Uses<'_>) -> Fallible<()> {
@@ -616,6 +661,7 @@ fn visit(e: &mut Expr, uses: &Uses<'_>) -> Fallible<()> {
     match &mut e.kind {
         Var(n) if uses.spans.contains(&n.span) => {
             let value = (uses.value)(n)?;
+            charge_use(&value, e.span, uses)?;
             *e = use_expr(&value, e.span, uses);
         }
         Var(_) | Lit(_) | Continue(_) | Break(_, None) | Return(None) => {}
@@ -722,7 +768,9 @@ fn spec_exprs(spec: &mut LoopSpec, go: &dyn Fn(&mut Expr) -> Fallible<()>) -> Fa
 fn pattern(p: &mut Pattern, uses: &Uses<'_>) -> Fallible<()> {
     match &mut p.kind {
         PatKind::Variant(n, args) if args.is_empty() && uses.spans.contains(&n.span) => {
-            let literal = match (uses.value)(n)? {
+            let value = (uses.value)(n)?;
+            charge_use(&value, n.span, uses)?;
+            let literal = match value {
                 Constant::Literal(l) => l,
                 Constant::Array(_) => {
                     return Err(Diagnostic::new(

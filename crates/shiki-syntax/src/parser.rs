@@ -1877,6 +1877,7 @@ fn resolve_constants(
                     .unwrap_or(Span::SYNTHETIC),
             ),
             origins: Default::default(),
+            copied: Default::default(),
         };
         for f in functions
             .iter_mut()
