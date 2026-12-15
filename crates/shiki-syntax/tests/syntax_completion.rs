@@ -907,3 +907,21 @@ fn copies_of_patterns_reexports_and_elements_are_bounded() {
     assert_eq!(d.code, "SHK-C002", "{d:?}");
     assert!(d.message.contains("65536 elements"), "{}", d.message);
 }
+
+#[test]
+fn copies_of_large_defaults_take_linear_time() {
+    // Each copy of a default body finds the spans inside it by binary
+    // search: a default with many uses of an array constant, copied into a
+    // second instance, does not compare every span with every use.
+    let mut source = String::from(
+        "const A: Array[Int] = [1]\nstruct P {}\ntrait Many[T] {\n  fn f(self: Self) -> Int {\n",
+    );
+    for _ in 0..100_000 {
+        source.push_str("    let _ = A\n");
+    }
+    source.push_str("    0\n  }\n}\nstruct X {}\nstruct Y {}\nimpl Many[X] for P {}\nimpl Many[Y] for P {}\nfn main() {}\n");
+    let start = std::time::Instant::now();
+    parse(&source).unwrap();
+    let elapsed = start.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(60), "{elapsed:?}");
+}
