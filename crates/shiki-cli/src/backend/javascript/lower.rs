@@ -244,6 +244,15 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
     if lower.host {
         lower.module.code.push_str(include_str!("host.mjs"));
     }
+    // Exact records reach the runtime's operators, so std.exact brings its
+    // arithmetic along whether or not a primitive is called.
+    if program
+        .structs
+        .iter()
+        .any(|s| s.name.text.starts_with("std::exact::"))
+    {
+        lower.module.code.push_str(include_str!("exact.mjs"));
+    }
     Ok(lower.module)
 }
 
@@ -2874,6 +2883,13 @@ impl Lower<'_> {
                             format!("emptyQueue({}, [{a}][0], {pos})", quote(name))
                         }
                         "Char.from_int" => format!("charFromInt({a}, {pos})"),
+                        // The std.exact primitives (ADR 0173).
+                        _ if ["BigInt.", "Rational.", "Decimal.", "BigFloat.", "Interval."]
+                            .iter()
+                            .any(|kind| name.starts_with(kind)) =>
+                        {
+                            format!("exactOp({}, [{a}], {pos})", quote(name))
+                        }
                         // Static builtins of ADR 0115.
                         "Array.filled" => format!("arrayFilled({a}, {pos})"),
                         "Array.from_fn" => format!("arrayFromFn($ctx, {a}, {pos})"),

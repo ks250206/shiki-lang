@@ -412,6 +412,7 @@ fn compare_execution_and_trap_spans() {
         "consuming-callbacks",
         "handed-values",
         "task-cancellation",
+        "exact-numbers",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -444,6 +445,8 @@ fn compare_execution_and_trap_spans() {
         "layouts/main",
         "price",
         "portable_async",
+        "exact",
+        "bigfloat",
     ] {
         compare(&root, &format!("examples/{fixture}.shiki"), true);
     }
@@ -585,6 +588,23 @@ async fn failing(ms: Int) -> Int effects { Async, Clock, Console } {
         )
         .unwrap();
         compare(dir, "tasks.shiki", false);
+    }
+    // Exact operators trap as the interpreter does (ADR 0173).
+    for expr in [
+        "exact.bigint(\"1\").unwrap() / exact.bigint(\"0\").unwrap()",
+        "exact.bigint(\"5\").unwrap() % exact.bigint(\"0\").unwrap()",
+        "exact.ratio(1, 2).unwrap() / exact.ratio(0, 1).unwrap()",
+        "exact.bigint(\"9\".repeat(3000)).unwrap() * exact.bigint(\"9\".repeat(3000)).unwrap()",
+        "-exact.bigint(\"9\".repeat(4096)).unwrap()",
+    ] {
+        fs::write(
+            dir.join("exact.shiki"),
+            format!(
+                "import std.exact\nfn main() effects {{ Console }} {{\n  println({expr})\n}}\n"
+            ),
+        )
+        .unwrap();
+        compare(dir, "exact.shiki", false);
     }
     fs::write(
         dir.join("stderr.shiki"),

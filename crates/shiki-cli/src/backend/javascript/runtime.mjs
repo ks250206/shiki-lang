@@ -982,6 +982,8 @@ function display(value, shape) {
     return name + (value.fields.length ? "(" + value.fields.map((x, j) => nested(x, fields?.[j])).join(", ") + ")" : "");
   }
   if (value.name) {
+    // Exact numbers print as numbers: 12345, 3/4, 12.34.
+    if (exactKind(value)) return value.fields.canonical;
     const name = value.name.split("::").at(-1).split("@").at(-1), keys = Object.keys(value.fields);
     // A newtype shows as its constructor call: `Id(3)` (ADR 0124).
     if (keys.length === 1 && keys[0] === "@inner") return name + "(" + nested(value.fields["@inner"], shape?.f?.["@inner"]) + ")";
@@ -1162,8 +1164,19 @@ function stride(start, end, step) {
     *backward() { for (let k = limit; k > 0n;) yield start + --k * step; }
   };
 }
+// The kind of a std.exact record (ADR 0173), whose operators are exact.
+function exactKind(value) {
+  return typeof value?.name === "string" ? /^(?:#\d+::)?std::exact::(BigInt|Rational|Decimal|BigFloat)$/u.exec(value.name)?.[1] : undefined;
+}
 function negate(value, bits, span) {
   if (Array.isArray(value)) return array(value.map(x => negate(x, bits, span)), span);
+  if (exactKind(value)) {
+    // A sign flip on the canonical text; zero of any scale stays unsigned.
+    const text = value.fields.canonical;
+    const flipped = text.startsWith("-") ? text.slice(1) : /^[0.]*$/u.test(text.split("/")[0]) ? text : "-" + text;
+    if (flipped.length > 4096) fail(span, "SHK-R001", "exact number exceeds 4096 bytes");
+    return record(value.name, { ...value.fields, canonical: flipped }, span);
+  }
   if (value?.dtype || value?.unit !== undefined) return scientificBinary(value, "*", -1);
   if (bits && wrap(-value, bits) !== -value) fail(span, "SHK-R001", "integer overflow");
   return -value;
@@ -1186,6 +1199,8 @@ function binary(a, op, b, bits, span, unit, dtype) {
     catch (e) { throw overflow(e, span); }
   }
   if (Array.isArray(a) || Array.isArray(b)) return elementwise(a, op, b, bits, span, unit, dtype);
+  const exact = exactKind(a);
+  if (exact !== undefined && exact !== "BigFloat") return exactBinary(exact, a, op, b, span);
   // Tuples compare lexicographically, quantities by value (ADR 0115). An
   // unordered pair (NaN) makes every comparison false, as in Rust.
   if (["<", ">", "<=", ">="].includes(op) && (a?.tag === "@tuple" || a?.unit !== undefined)) {
