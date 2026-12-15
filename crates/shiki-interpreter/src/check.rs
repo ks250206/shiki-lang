@@ -5312,6 +5312,27 @@ impl Checker<'_> {
                         }
                         None => None,
                     };
+                    // With U written, check the callback against Array[U],
+                    // then Iterator[U], so that its literals are read at U
+                    // (`flat_map[U8](fn(x) { [200] })`).
+                    if let Some(u) = &element {
+                        for wrap in [Ty::Array as fn(Box<Ty>) -> Ty, Ty::Iterator] {
+                            let snapshot = self.snapshot();
+                            let callback = Ty::pure_fn(
+                                vec![*t.clone()],
+                                Box::new(wrap(Box::new(u.clone()))),
+                            );
+                            let attempt = self.apply(
+                                name,
+                                Ty::pure_fn(vec![callback], Box::new(u.clone())),
+                                args,
+                            );
+                            if attempt.is_ok() {
+                                return Ok(Ty::Iterator(Box::new(u.clone())));
+                            }
+                            self.restore(snapshot);
+                        }
+                    }
                     let sequence = self.inf.fresh();
                     let callback = Ty::pure_fn(vec![*t.clone()], Box::new(sequence.clone()));
                     let result =

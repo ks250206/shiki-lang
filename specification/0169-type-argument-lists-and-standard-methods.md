@@ -53,6 +53,7 @@ ADR 0150 の 1 つの型引数の規則を広げる。
 
 - 標準の型のメソッドにも、メソッド自身の型引数を書ける。`xs.iter().map[String](f)`、`xs.iter().fold[Int](0, f)`、`xs.iter().flat_map[Int](f)`、`xs.iter().try_fold[Int, String](0, f)`、`opt.map[Int](f)`、`opt.and_then[String](f)`、`res.map_err[String](f)` などである。
 - 組み込みのメソッドの型引数は、型検査器がそのメソッドの型を作るときに新しく作る型変数を、作る順に並べたものとする（`map` は結果の要素型、`try_fold` は畳み込む値の型と誤りの型）。書いた型をその型変数に結び付けてから引数を検査するので、型引数は検査に使われる。`[1].iter().map[String](fn(x) { x })` は型の不一致、`fold[U8](300, f)` は「integer literal 300 is out of range for U8」になる。
+- `flat_map[U](f)` は、コールバックの結果を `Array[U]`、次に `Iterator[U]` として検査する。書いた型でコールバックの中のリテラルを読むので、`xs.iter().flat_map[U8](fn(x) { [200] })` の `200` は `U8` になる。
 - 数が合わないと「method 'map' on Iterator[Int] takes 1 type argument, found 2; write all of them, or none to infer them (U)」のように、メソッドの型引数の名前を添えて示す。型引数のないメソッド（`len`）は「method 'len' on Array[Int] has no type parameters」で始まる SHK-T002 とする。
 - 実行時の表現は変わらない。型検査器が `xs.map[String](f)` を `xs.map(f)` に書き換えるので、4 つのバックエンドに変更は要らない。
 

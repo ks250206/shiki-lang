@@ -32,6 +32,10 @@ fn main() effects { Console } {
   let nested = [[1, 2], [3]].iter().flat_map[Int](fn(ys) { ys }).collect()
   let tried = xs.iter().try_fold[Int, String](0, fn(acc, x) { if x < 3 { Ok(acc + x) } else { Err("stop at " + x.to_string()) } })
   println((words, total, nested, tried))
+  // The written element type reads the callback's literals.
+  let bytes = xs.iter().flat_map[U8](fn(x) { [200, 1] }).collect()
+  let lazy = [1].iter().flat_map[I8](fn(x) { let ys: Array[I8] = [-3]; ys.iter() }).collect()
+  println((bytes, lazy))
 
   let o = Some(4).map[F64](fn(x) { x.to_f64() / 8.0 })
   let r: Result[Int, Int] = Err(7)

@@ -226,6 +226,7 @@ pub fn expand_generic_traits(p: &mut Program) -> Fallible<()> {
                     &mut p.shifted,
                     &mut p.suffixed,
                     &mut p.constant_arrays,
+                    &mut p.synthetic,
                 );
             }
         }
@@ -246,6 +247,7 @@ fn move_default(
     shifted: &mut Vec<(Span, usize)>,
     suffixed: &mut Vec<Span>,
     constant_arrays: &mut HashSet<Span>,
+    synthetic: &mut Vec<(Span, Span)>,
 ) {
     let (file, lo, hi) = (d.name.span.file, d.name.span.start, d.body.span.end);
     if d.name.span.is_synthetic() || hi < lo {
@@ -261,10 +263,39 @@ fn move_default(
         },
         lo,
     ));
+    // The elements of an array constant's use have synthetic spans of
+    // their own (ADR 0168); the copy's elements get a fresh range, so that
+    // each instance types them on its own.
+    let mut elements: Vec<(Span, usize)> = vec![];
+    for (range, source) in synthetic.clone() {
+        if range.file == file && source.file == file && lo <= source.start && source.end <= hi {
+            elements.push((range, *next));
+            synthetic.push((
+                Span {
+                    file,
+                    start: *next,
+                    end: *next + range.end - range.start,
+                },
+                source,
+            ));
+            *next += range.end - range.start + 1;
+        }
+    }
     let mut shift = |s: &mut Span| {
-        if s.file == file && !s.is_synthetic() && lo <= s.start && s.end <= hi {
-            s.start = s.start - lo + base;
-            s.end = s.end - lo + base;
+        if s.file != file {
+            return;
+        }
+        if !s.is_synthetic() {
+            if lo <= s.start && s.end <= hi {
+                s.start = s.start - lo + base;
+                s.end = s.end - lo + base;
+            }
+        } else if let Some((range, to)) = elements
+            .iter()
+            .find(|(range, _)| range.start <= s.start && s.end <= range.end)
+        {
+            s.start = s.start - range.start + to;
+            s.end = s.end - range.start + to;
         }
     };
     // `0i64` is recognized by its span (ADR 0124); the copy keeps its

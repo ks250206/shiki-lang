@@ -38,6 +38,7 @@ fn main() effects { Console } {
 ### 意味
 
 - 使う場所は配列リテラルになり、どこで使っても同じ値である。値の意味論は通常の配列と同じで、`let mut copy = PRIMES` で写した変数を変えても定数は変わらない。
+- 総称トレイトの既定の本体（[ADR 0161](0161-generic-traits.md)）で配列の定数を使うと、インスタンスごとに要素の型を読む。`Array[T]` を返す既定の本体は、`T = U8` のインスタンスと `T = Int` のインスタンスで、同じ定数の要素をそれぞれの幅で読む。
 - 定数には代入できない。`PRIMES[0] = 1` と `LIMIT = 5` は、従来の「unknown name」ではなく「'PRIMES' is a const, which cannot be assigned or updated; copy it into a variable to change the copy: `let mut copy = PRIMES`」（SHK-T004）とする。スカラーの定数も同じ診断になる。
 - 接尾辞のない `Int` の要素は、スカラーの `Int` の定数と同じく、使う場所の期待される型の幅を取る（`let small: Array[U8] = PRIMES`）。使う場所ごとに要素に別の合成の位置（`Span::SYNTHETIC` 以降）を与えるので、ある場所の幅が別の場所に影響しない。合成の位置の診断は使う場所を指す。
 

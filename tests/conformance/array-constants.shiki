@@ -49,6 +49,17 @@ trait Pick[T] {
 impl Pick[Int] for Picker {}
 impl Pick[String] for Picker {}
 
+// Each instance reads the elements at its own integer width.
+const ONES: Array[Int] = [1, 2]
+const NEST: Array[Array[Int]] = [[3], [4, 5]]
+trait Fill[T] {
+  fn ones(self: Self) -> Array[T] { ONES }
+  fn nest(self: Self) -> Array[Array[T]] { NEST }
+}
+impl Fill[U8] for Picker {}
+impl Fill[Int] for Picker {}
+impl Fill[I16] for Picker {}
+
 fn main() effects { Console } {
   println(PRIMES)
   println(churn())
@@ -77,4 +88,8 @@ fn main() effects { Console } {
   const LOCAL: Array[Int] = [LIMIT, LIMIT + 1]
   println(LOCAL)
   println((Pick[Int].pick(Picker {}, 0, 1), Pick[String].pick(Picker {}, 3, "s")))
+  let narrow: Array[U8] = Picker {}.ones()
+  let wide: Array[Int] = Picker {}.ones()
+  let rows: Array[Array[I16]] = Picker {}.nest()
+  println((narrow, wide, rows, ONES))
 }
