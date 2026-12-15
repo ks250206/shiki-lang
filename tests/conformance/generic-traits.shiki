@@ -175,7 +175,13 @@ impl Helper {
   fn id[U](self: Helper, x: U) -> U { x }
 }
 trait Keep[T] {
-  fn keep(self: Self, x: T) -> T { Helper {}.id[T](x) }
+  fn keep(self: Self, x: T) -> T {
+    let f = fn(T: Int) { T + 1 }
+    let n = f(1)
+    let xs = [n, n]
+    let _ = xs[n - 2]
+    Helper {}.id[T](x)
+  }
   fn boxed(self: Self, x: T) -> Option[T] { Helper {}.id[Option[T]](Some(x)) }
 }
 impl Keep[Int] for P {}

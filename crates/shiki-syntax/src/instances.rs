@@ -499,8 +499,10 @@ fn instantiate(template: &Trait, args: &[Type], name: &str) -> Trait {
                 d.params = params(&d.params);
                 d.result = d.result.as_ref().map(sub);
                 // A value named like a type parameter (`T: Int` used as
-                // `xs[T]`) stays a value; only types are replaced.
-                let values = value_names(&d);
+                // `xs[T]`) stays a value in its scope; only types are
+                // replaced.
+                let values: HashSet<String> =
+                    d.params.iter().map(|(n, _)| n.text.clone()).collect();
                 for e in d
                     .requires
                     .iter_mut()
@@ -565,17 +567,25 @@ fn substitute_expr(e: &mut Expr, map: &HashMap<&str, &Type>, values: &HashSet<St
     };
     match &mut e.kind {
         Block(stmts, tail) => {
+            // Each binding is in scope from the next statement on.
+            let mut values = values.clone();
+            let values = &mut values;
             for s in stmts {
                 match s {
-                    Statement::Bind(_, ty, value) => {
+                    Statement::Bind(p, ty, value) => {
                         ty.iter_mut().for_each(sub);
                         substitute_expr(value, map, values);
+                        values.extend(p.bindings().into_iter().map(|n| n.text.clone()));
                     }
                     Statement::Let {
-                        annotation, value, ..
+                        name,
+                        annotation,
+                        value,
+                        ..
                     } => {
                         annotation.iter_mut().for_each(sub);
                         substitute_expr(value, map, values);
+                        values.insert(name.text.clone());
                     }
                     Statement::Assign(_, path, _, value) => {
                         for step in path {
@@ -594,12 +604,20 @@ fn substitute_expr(e: &mut Expr, map: &HashMap<&str, &Type>, values: &HashSet<St
                 substitute_expr(t, map, values);
             }
         }
-        While(c, spec, b) | For(_, c, spec, b) => {
+        While(c, spec, b) => {
             for i in spec.invariants.iter_mut().chain(&mut spec.decreases) {
                 substitute_expr(i, map, values);
             }
             substitute_expr(c, map, values);
             substitute_expr(b, map, values);
+        }
+        For(p, c, spec, b) => {
+            substitute_expr(c, map, values);
+            let inner = with(values, p.bindings().into_iter().map(|n| &n.text));
+            for i in spec.invariants.iter_mut().chain(&mut spec.decreases) {
+                substitute_expr(i, map, &inner);
+            }
+            substitute_expr(b, map, &inner);
         }
         If(c, y, n) => {
             substitute_expr(c, map, values);
@@ -611,10 +629,11 @@ fn substitute_expr(e: &mut Expr, map: &HashMap<&str, &Type>, values: &HashSet<St
         Match(v, arms) => {
             substitute_expr(v, map, values);
             for a in arms {
+                let inner = with(values, a.pattern.bindings().into_iter().map(|n| &n.text));
                 if let Some(g) = &mut a.guard {
-                    substitute_expr(g, map, values);
+                    substitute_expr(g, map, &inner);
                 }
-                substitute_expr(&mut a.body, map, values);
+                substitute_expr(&mut a.body, map, &inner);
             }
         }
         Struct(c, fields) | Validated(c, fields) | DefaultStruct(c, fields) => {
@@ -660,11 +679,12 @@ fn substitute_expr(e: &mut Expr, map: &HashMap<&str, &Type>, values: &HashSet<St
                 t.iter_mut().for_each(sub);
             }
             c.result.iter_mut().for_each(sub);
-            substitute_expr(&mut c.body, map, values);
+            let inner = with(values, c.params.iter().map(|(n, _)| &n.text));
+            substitute_expr(&mut c.body, map, &inner);
         }
-        Quantifier(_, _, t, body) => {
+        Quantifier(_, n, t, body) => {
             sub(t);
-            substitute_expr(body, map, values);
+            substitute_expr(body, map, &with(values, [&n.text]));
         }
         Construct(_, x, _)
         | Unary(_, x)
@@ -676,41 +696,14 @@ fn substitute_expr(e: &mut Expr, map: &HashMap<&str, &Type>, values: &HashSet<St
     }
 }
 
-/// Every name a default body binds as a value: parameters, `let`, patterns,
-/// loops, closures and quantifiers.
-fn value_names(d: &Function) -> HashSet<String> {
-    let mut out: HashSet<String> = d.params.iter().map(|(n, _)| n.text.clone()).collect();
-    let add = |p: &Pattern, out: &mut HashSet<String>| {
-        out.extend(p.bindings().into_iter().map(|n| n.text.clone()));
-    };
-    let mut bodies: Vec<&Expr> = vec![&d.body];
-    bodies.extend(d.requires.iter().chain(&d.ensures).chain(&d.decreases));
-    for body in bodies {
-        body.any(&mut |e| {
-            match &e.kind {
-                ExprKind::Block(stmts, _) => {
-                    for st in stmts {
-                        match st {
-                            Statement::Bind(p, _, _) => add(p, &mut out),
-                            Statement::Let { name, .. } => {
-                                out.insert(name.text.clone());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                ExprKind::For(p, ..) => add(p, &mut out),
-                ExprKind::Match(_, arms) => arms.iter().for_each(|a| add(&a.pattern, &mut out)),
-                ExprKind::Closure(c) => out.extend(c.params.iter().map(|(n, _)| n.text.clone())),
-                ExprKind::Quantifier(_, n, _, _) => {
-                    out.insert(n.text.clone());
-                }
-                _ => {}
-            }
-            false
-        });
-    }
-    out
+/// The value names in scope, with more bound.
+fn with<'a>(
+    values: &HashSet<String>,
+    more: impl IntoIterator<Item = &'a String>,
+) -> HashSet<String> {
+    let mut all = values.clone();
+    all.extend(more.into_iter().cloned());
+    all
 }
 
 /// Replaces a type parameter written as an index (`T` in `h.id[T]`, or in
