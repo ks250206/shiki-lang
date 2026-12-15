@@ -1542,6 +1542,106 @@ fn from_toml_value<M: CodecVm>(
     }
 }
 
+/// A YAML document read into JSON values with the decoded type as a guide:
+/// where the type expects text (`String` or `Char`, also inside `Option`,
+/// arrays, tuples, maps and record fields), a plain scalar is read as its
+/// text, so `no`, `0123` and `1.0` stay as written (ADR 0144). Elsewhere
+/// YAML resolves scalars as before, and the Shape check reports mismatches.
+#[derive(Clone, Copy)]
+struct YamlSeed<'a>(&'a Shape);
+
+impl<'de> serde::de::DeserializeSeed<'de> for YamlSeed<'_> {
+    type Value = serde_json::Value;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        match self.0 {
+            // Through deserialize_option so that a null still reaches the
+            // Shape check, which names what was found.
+            Shape::Text | Shape::Char | Shape::Maybe(_) => {
+                d.deserialize_option(YamlVisitor(self.0))
+            }
+            Shape::Custom { wire, .. } => YamlSeed(wire).deserialize(d),
+            Shape::Array(_) | Shape::Tuple(_) | Shape::Map(_) | Shape::Record(..) => {
+                d.deserialize_any(YamlVisitor(self.0))
+            }
+            _ => serde::Deserialize::deserialize(d),
+        }
+    }
+}
+
+struct YamlVisitor<'a>(&'a Shape);
+
+impl<'de> serde::de::Visitor<'de> for YamlVisitor<'_> {
+    type Value = serde_json::Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a YAML value")
+    }
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v.to_owned()))
+    }
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v))
+    }
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Bool(v))
+    }
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(v.into())
+    }
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(v.into())
+    }
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(serde_json::Number::from_f64(v).map_or(serde_json::Value::Null, Into::into))
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+    fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        match self.0 {
+            Shape::Maybe(inner) => serde::de::DeserializeSeed::deserialize(YamlSeed(inner), d),
+            Shape::Text | Shape::Char => d.deserialize_string(self),
+            other => serde::de::DeserializeSeed::deserialize(YamlSeed(other), d),
+        }
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::new();
+        loop {
+            let item = match self.0 {
+                Shape::Array(element) => seq.next_element_seed(YamlSeed(element))?,
+                Shape::Tuple(items) if out.len() < items.len() => {
+                    seq.next_element_seed(YamlSeed(&items[out.len()]))?
+                }
+                _ => seq.next_element::<serde_json::Value>()?,
+            };
+            match item {
+                Some(v) => out.push(v),
+                None => return Ok(serde_json::Value::Array(out)),
+            }
+        }
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let field = match self.0 {
+                Shape::Map(value) => Some(&**value),
+                Shape::Record(_, fields, wire) => wire
+                    .field_for(&key, fields, crate::codec::FormatKind::Serde)
+                    .map(|(_, shape)| shape),
+                _ => None,
+            };
+            let value = match field {
+                Some(shape) => map.next_value_seed(YamlSeed(shape))?,
+                None => map.next_value::<serde_json::Value>()?,
+            };
+            out.insert(key, value);
+        }
+        Ok(serde_json::Value::Object(out))
+    }
+}
+
 // The format parser is responsible for syntax, duplicate keys and resource
 // limits. Only the checked Shape constructs Shiki records, options and enums.
 fn decode_direct<M: CodecVm>(
@@ -1568,13 +1668,15 @@ fn decode_direct<M: CodecVm>(
         options.budget = Some(budget);
         options.merge_keys = MergeKeyPolicy::Error;
         options.non_finite_float_policy = NonFiniteFloatPolicy::Reject;
-        let value: serde_json::Value =
-            serde_saphyr::from_str_with_options(raw, options).map_err(|e| {
-                CodecErr::Data(format!(
-                    "YAML: {}",
-                    e.to_string().chars().take(256).collect::<String>()
-                ))
-            })?;
+        let value = serde_saphyr::with_deserializer_from_str_with_options(raw, options, |d| {
+            serde::de::DeserializeSeed::deserialize(YamlSeed(shape), d)
+        })
+        .map_err(|e| {
+            CodecErr::Data(format!(
+                "YAML: {}",
+                e.to_string().chars().take(256).collect::<String>()
+            ))
+        })?;
         from_json_value(vm, shape, value, &mut remaining, span)
     } else {
         let doc: toml::Table =

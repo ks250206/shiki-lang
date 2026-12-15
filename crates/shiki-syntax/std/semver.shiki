@@ -1,6 +1,7 @@
 module std.semver
 
 // Semantic Versioning 2.0.0 with validated non-negative numeric components.
+@derive(Eq)
 pub struct Version {
   pub major: Int,
   pub minor: Int,
@@ -114,6 +115,21 @@ fn compare_pre(a: Option[String], b: Option[String]) -> Int {
         }
       }
       if pa.len() < pb.len() { -1 } else if pa.len() > pb.len() { 1 } else { 0 }
+    }
+  }
+}
+
+// Precedence (compare) first; build metadata, which precedence ignores,
+// breaks ties so that cmp is 0 exactly when the versions are equal.
+impl Ord for Version {
+  fn cmp(self: Self, other: Self) -> Int {
+    let c = self.compare(other)
+    if c != 0 { return c }
+    match (self.build, other.build) {
+      (None, None) => 0,
+      (None, Some(_)) => -1,
+      (Some(_), None) => 1,
+      (Some(a), Some(b)) => if a < b { -1 } else if a > b { 1 } else { 0 },
     }
   }
 }

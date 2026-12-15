@@ -752,7 +752,7 @@ impl Lower<'_> {
                 args.len(),
             ),
             (Ty::Array(_), "push" | "concat" | "extend" | "remove_at", 1)
-                | (Ty::Array(_), "insert" | "swap", 2)
+                | (Ty::Array(_), "insert" | "swap" | "set", 2)
                 | (Ty::Map(..), "insert" | "update", 2)
                 | (Ty::Map(..), "upsert", 3)
                 | (Ty::Map(..) | Ty::Set(_), "remove", 1)
@@ -2042,7 +2042,11 @@ impl Lower<'_> {
             | "unwrap_err" | "xor" | "isqrt" | "ilog2" | "ilog10" | "abs_diff" | "gcd"
             | "lcm" | "is_power_of_two" | "fract" | "recip" | "to_degrees" | "to_radians"
             | "exp2" | "ln_1p" | "exp_m1" | "asinh" | "acosh" | "atanh" | "log" | "copysign"
-            | "mul_add" | "is_sign_negative" | "is_sign_positive" => Ok(format!(
+            | "mul_add" | "is_sign_negative" | "is_sign_positive"
+            // More collection, text and Option/Result methods (ADR 0143).
+            | "or" | "map_while" | "counts" | "retain" | "last_index_of" | "chunks_exact"
+            | "dedup_by_key" | "unique_by_key" | "contains_value" | "char_indices" | "rsplit"
+            | "trim_start_matches" | "trim_end_matches" => Ok(format!(
                 "method($ctx, {v}, {}, [{args}], {bits}, {})",
                 quote(op),
                 site(span)

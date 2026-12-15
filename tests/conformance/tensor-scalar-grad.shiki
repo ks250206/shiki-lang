@@ -1,0 +1,29 @@
+// Tensor and F64 scalar operators (#222, ADR 0145). The gradient part is
+// not in the JavaScript fixture list: value_and_grad is SHK-B001 there.
+fn loss(p: Tensor[F32, 2, 2]) -> F64 {
+  let q = p * 3.0 + 1.0
+  let r = 2.0 * q - 0.5
+  ((r / 4.0) * (0.5 + r)).sum()
+}
+
+fn main() effects { Console } {
+  let t = Tensor[F64, 2, 2]([1.0, -2.0, 0.5, 4.0])
+  println((t * 2.0).data())
+  println((t + 1.0).data())
+  println((t - 1.5).data())
+  println((t / 4.0).data())
+  println((2.0 * t).data())
+  println((10.0 + t).data())
+  println((t * 0.0).data())
+  let p = Tensor[F32, 2, 2]([1.0, 2.0, 3.0, 4.0])
+  match p.value_and_grad(loss) {
+    Ok(pair) => {
+      println(pair.0)
+      println(pair.1.data())
+    },
+    Err(e) => println(e),
+  }
+  // A gradient-descent step with scalar ops.
+  let w = p - p * 0.1
+  println(w.data())
+}

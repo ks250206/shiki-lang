@@ -19,7 +19,7 @@ incremental = false
 
 [features]
 plot = ["dep:serde", "dep:serde_json"]
-formats = ["dep:serde_json", "dep:toml", "dep:serde-saphyr"]
+formats = ["dep:serde", "dep:serde_json", "dep:toml", "dep:serde-saphyr"]
 calendar = ["dep:jiff"]
 binary = ["dep:encoding_rs", "dep:base64", "dep:hex", "dep:sha2", "dep:crc32fast", "dep:uuid"]
 compress = ["dep:flate2"]

@@ -1,0 +1,6 @@
+Ok(Conf { code: "0123", count: 7, flag: "no", name: "yes", note: None, on: true, ratio: 1.5, tags: ["on", "1.0", "x"] })
+Err("name: expected a string, found null; quote the value to keep it as text")
+Ok(Pair { n: 1, name: "line1\nline2\n" })
+Err("n: expected decimal digits")
+Ok(Mixed { m: Map{"a": "true", "b": "0x10"}, o: Some("off"), t: ("1e3", 2) })
+true

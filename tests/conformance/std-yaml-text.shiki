@@ -1,0 +1,32 @@
+// YAML reads a plain scalar as text where the type expects String (ADR 0144).
+// Not part of the JavaScript fixture list: Yaml.decode is SHK-B001 there.
+struct Conf {
+  name: String,
+  code: String,
+  flag: String,
+  count: Int,
+  on: Bool,
+  ratio: F64,
+  tags: Array[String],
+  note: Option[String],
+}
+
+struct Pair { name: String, n: Int }
+
+struct Mixed { m: Map[String, String], o: Option[String], t: (String, Int) }
+
+fn main() effects { Console } {
+  let text = "name: yes\ncode: 0123\nflag: no\ncount: 7\non: true\nratio: 1.50\ntags: [on, 1.0, x]\nnote: ~\n"
+  let c: Result[Conf, String] = Yaml.decode(text)
+  println(c)
+  let null_text: Result[Pair, String] = Yaml.decode("name: ~\nn: 1\n")
+  println(null_text)
+  let block: Result[Pair, String] = Yaml.decode("name: |\n  line1\n  line2\nn: 1\n")
+  println(block)
+  let quoted_int: Result[Pair, String] = Yaml.decode("name: x\nn: \"7\"\n")
+  println(quoted_int)
+  let mixed: Result[Mixed, String] = Yaml.decode("m: {a: true, b: 0x10}\no: off\nt: [1e3, 2]\n")
+  println(mixed)
+  let nested: Result[Pair, String] = Yaml.decode("name: [1]\nn: 1\n")
+  println(nested.is_err())
+}

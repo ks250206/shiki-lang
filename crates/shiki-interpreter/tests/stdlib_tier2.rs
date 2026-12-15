@@ -246,6 +246,12 @@ fn main() {
   assert !cache3.contains_key("b") && cache3.contains_key("a") && cache3.contains_key("c")
   let rb = col.ring_buffer[Int](2).unwrap().push(10).push(20).push(30)
   assert rb.to_array() == [20, 30]
+  // Issue #220: sizes up to 1048576; the LRU cache keeps 4096 (ADR 0144).
+  let wide = col.bit_set(1048576).unwrap().insert(1048575).unwrap()
+  assert wide.contains(1048575) == Ok(true) && wide.count_ones() == 1
+  assert col.bit_set(1048577).is_err() && col.union_find(1048577).is_err()
+  assert col.ring_buffer[Int](1048576).is_ok() && col.ring_buffer[Int](1048577).is_err()
+  assert col.lru_cache[Int](4096).is_ok() && col.lru_cache[Int](4097).is_err()
   let ps = col.prefix_set().insert("apple").insert("app").insert("banana")
   assert ps.with_prefix("app") == ["app", "apple"]
 

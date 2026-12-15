@@ -1,0 +1,2 @@
+// SHK-T009
+fn flip(t: Tensor[F64, 2]) -> Tensor[F64, 2] { 1.0 - t }

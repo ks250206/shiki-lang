@@ -87,6 +87,9 @@ macro_rules! fixed_widths {
             pub fn from_int(self, n: i64) -> Option<Fixed> {
                 match self { $(Self::$tag => n.try_into().ok().map(Fixed::$tag)),+ }
             }
+            pub fn from_i128(self, n: i128) -> Option<Fixed> {
+                match self { $(Self::$tag => n.try_into().ok().map(Fixed::$tag)),+ }
+            }
             pub fn limit(self, name: &str) -> Option<Fixed> {
                 match (self, name) {
                     $((Self::$tag, "MIN") => Some(Fixed::$tag(<$repr>::MIN)),
@@ -101,6 +104,16 @@ macro_rules! fixed_widths {
             }
             pub fn to_int(self) -> Option<i64> {
                 match self { $(Self::$tag(x) => x.try_into().ok()),+ }
+            }
+            /// The same value at width `w`, if it fits.
+            pub fn convert(self, w: Width) -> Option<Fixed> {
+                let wide: Option<i128> = match self { $(Self::$tag(x) => x.try_into().ok()),+ };
+                match (wide, self, w) {
+                    (Some(n), _, _) => w.from_i128(n),
+                    // Only a U128 above i128::MAX is left; only U128 holds it.
+                    (None, Self::U128(x), Width::U128) => Some(Self::U128(x)),
+                    _ => None,
+                }
             }
             pub fn to_f64(self) -> f64 {
                 match self { $(Self::$tag(x) => x as f64),+ }

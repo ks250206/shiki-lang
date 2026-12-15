@@ -116,6 +116,8 @@ Err("missing")
 - `is_some_and(f)`（`Option`）、`is_ok_and(f)`・`is_err_and(f)`（`Result`）は値があり、かつ `f` が `true` を返すときに `true` です。
 - `ok_or_else(f)` は `ok_or` と同じですが、`None` のときだけ `f()` で失敗理由を作ります。
 - `Option` の `xor(other)` はどちらか一方だけが `Some` ならその値、`zip(other)` は両方が `Some` なら組 `Some((a, b))` を返します。`Option[Option[T]]` の `flatten()` は入れ子を 1 段外します。
+- `Option` の `or(other)` は `Some` ならそのまま、`None` なら `other` を返します（`other` は常に評価されます。必要なときだけ計算するには `or_else(f)`）。`iter()` は値があれば 1 個、なければ 0 個の要素を返すイテレータです。
+- `Result` の `or_else(f)` は `Err(e)` のときだけ `f(e)` を呼び、その `Result` を返します。失敗の型は `f` が返す型に変わります。`Result[Result[T, E], E]` の `flatten()` は入れ子を 1 段外します。
 - `Result` の `unwrap_err()` は失敗理由を取り出します。`Ok` なら `SHK-R003` で停止し、`called unwrap_err on Ok(…)` と成功値を表示します。
 
 `unwrap_or(default)` は常に `default` を評価します。`unwrap_or_else` なら欠損や失敗のときだけ代替値を計算します。`unwrap()` と `expect("説明")` は成功値を取り出します。欠損や失敗があると `SHK-R003` で実行を停止し、`expect` では指定した説明が表示されます。

@@ -1,0 +1,22 @@
+import std.url
+
+fn show(text: String) -> String {
+  match url.parse(text) {
+    Ok(u) => u.to_string() + " origin=" + u.origin() + " user=" + u.userinfo.unwrap_or("-") + " host=" + u.host + " path=" + u.path
+    Err(e) => "error: " + e
+  }
+}
+
+fn main() effects { Console } {
+  println(show("https://user:pw@example.com:8443/a/./b/../c?x=1#f"))
+  println(show("file:///etc/hosts"))
+  println(show("mailto:someone@example.com"))
+  println(show("urn:isbn:0451450523"))
+  println(show("http:///nohost"))
+  println(show("noscheme"))
+  println(show("https://example.com/a/b/../../.."))
+  let base = url.parse("https://example.com/a/b").unwrap()
+  println(base.resolve("../c/./d").map(fn(u: url.Url) { u.to_string() }))
+  let mail = url.parse("mailto:x@example.com").unwrap()
+  println(mail.resolve("y").map(fn(u: url.Url) { u.to_string() }))
+}
