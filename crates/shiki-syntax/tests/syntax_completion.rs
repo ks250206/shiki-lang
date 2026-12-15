@@ -824,3 +824,31 @@ fn instances_of_generic_traits_copy_bounded_defaults() {
         d.message
     );
 }
+
+#[test]
+fn the_modules_of_a_package_share_the_budgets_of_constants() {
+    // Each module alone stays under the limits; together they pass them, so
+    // splitting a program into modules does not multiply them (ADR 0168).
+    let big = "x".repeat(1 << 20);
+    let declares = format!(
+        "pub const S: String = \"{big}\"\npub const A: Array[String] = [S, S, S, S, S, S, S, S]\n"
+    );
+    let mut uses = format!("pub const S: String = \"{big}\"\npub fn f() {{\n");
+    for _ in 0..40 {
+        uses.push_str("  let _ = S\n");
+    }
+    uses.push_str("}\n");
+    for (module, code) in [(&declares, "16 MiB of text"), (&uses, "64 MiB of text")] {
+        assert!(parse(module).is_ok());
+        let loaded = load_package(
+            "import m1\nimport m2\nfn main() {}\n",
+            |_, path| (0, path.into()),
+            |_, _, _| Ok(module.clone()),
+        );
+        let d = loaded.unwrap_err();
+        assert_eq!(d.code, "SHK-C002", "{d:?}");
+        assert!(d.message.contains(code), "{}", d.message);
+        // The budgets of one load do not carry over to the next.
+        assert!(parse(module).is_ok());
+    }
+}

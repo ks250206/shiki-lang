@@ -173,9 +173,19 @@ pub fn load_package_with(
     resolve: impl Fn(usize, &str) -> (usize, String),
     mut read: impl FnMut(usize, &str, usize) -> std::io::Result<String>,
 ) -> Fallible<Program> {
+    // The files of a package share the budgets of their constants (ADR 0168).
+    crate::constant::package_scope(|| load_package_in_scope(source, extra, &resolve, &mut read))
+}
+
+fn load_package_in_scope(
+    source: &str,
+    extra: &[String],
+    resolve: &dyn Fn(usize, &str) -> (usize, String),
+    mut read: &mut dyn FnMut(usize, &str, usize) -> std::io::Result<String>,
+) -> Fallible<Program> {
     let mut loader = Loader {
         read: &mut read,
-        resolve: &resolve,
+        resolve,
         active: HashSet::new(),
         exports: HashMap::new(),
         libraries: HashMap::new(),

@@ -23,6 +23,53 @@ const MAX_STRING: usize = 1 << 20;
 /// constant, is a copy.
 const MAX_TEXT: usize = 1 << 24;
 
+/// What the constants of the files of one package have spent so far
+/// against [`MAX_TEXT`], [`MAX_USE_ELEMENTS`] and [`MAX_USE_TEXT`]
+/// (ADR 0168): the files share these budgets, so splitting a program into
+/// many modules does not multiply them.
+#[derive(Clone, Copy, Default)]
+struct Spent {
+    text: usize,
+    use_elements: usize,
+    use_text: usize,
+}
+
+thread_local! {
+    /// The budgets of the package being loaded; `None` outside
+    /// [`package_scope`], where each parse starts at zero.
+    static PACKAGE: std::cell::Cell<Option<Spent>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `load`, the loading of one package, with budgets that every file
+/// it parses shares. A nested call joins the budgets of the outer one.
+pub(crate) fn package_scope<T>(load: impl FnOnce() -> T) -> T {
+    struct Leave;
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            PACKAGE.with(|p| p.set(None));
+        }
+    }
+    if PACKAGE.with(|p| p.get()).is_some() {
+        return load();
+    }
+    PACKAGE.with(|p| p.set(Some(Spent::default())));
+    let _leave = Leave;
+    load()
+}
+
+fn spent() -> Spent {
+    PACKAGE.with(|p| p.get()).unwrap_or_default()
+}
+
+fn spend(update: impl FnOnce(&mut Spent)) {
+    PACKAGE.with(|p| {
+        if let Some(mut spent) = p.get() {
+            update(&mut spent);
+            p.set(Some(spent));
+        }
+    });
+}
+
 /// The most elements, counting nested arrays, an array constant may hold.
 const MAX_ELEMENTS: usize = 1 << 16;
 
@@ -150,11 +197,14 @@ pub(super) fn evaluate(
         active: vec![],
         imported,
         elements: 0,
-        text: 0,
+        text: spent().text,
     };
-    for (i, c) in pending.iter().enumerate() {
-        evaluator.constant(i, c.name.span)?;
-    }
+    let result = pending
+        .iter()
+        .enumerate()
+        .try_for_each(|(i, c)| evaluator.constant(i, c.name.span).map(drop));
+    spend(|s| s.text = evaluator.text);
+    result?;
     Ok(evaluator.values.into_iter().map(Option::unwrap).collect())
 }
 
@@ -562,16 +612,17 @@ pub(super) struct Uses<'a> {
     pub copied: std::cell::Cell<(usize, usize)>,
 }
 
-/// The most array elements the uses of constants in one file may copy
-/// together: each use becomes its own array literal (ADR 0168).
+/// The most array elements the uses of constants in a program may copy
+/// together, across the files of its package: each use becomes its own
+/// array literal (ADR 0168).
 const MAX_USE_ELEMENTS: usize = 1 << 19;
 
-/// The most bytes of text the uses of String constants in one file may
+/// The most bytes of text the uses of String constants in a program may
 /// copy together.
 const MAX_USE_TEXT: usize = 1 << 26;
 
-/// Charges a use of `value` against the copies of its file before the use
-/// is built, so that naming a large constant many times fails fast.
+/// Charges a use of `value` against the copies of its program before the
+/// use is built, so that naming a large constant many times fails fast.
 fn charge_use(value: &Constant, span: Span, uses: &Uses<'_>) -> Fallible<()> {
     fn walk(value: &Constant, elements: &mut usize, text: &mut usize) -> bool {
         match value {
@@ -597,11 +648,22 @@ fn charge_use(value: &Constant, span: Span, uses: &Uses<'_>) -> Fallible<()> {
         "SHK-C002",
         span,
         if elements > MAX_USE_ELEMENTS {
-            "the uses of array constants in a file copy at most 524288 elements together; each use is a copy, so bind a large constant to a local once and use the local"
+            "the uses of array constants in a program copy at most 524288 elements together; each use is a copy, so bind a large constant to a local once and use the local"
         } else {
-            "the uses of String constants in a file copy at most 64 MiB of text together; each use is a copy, so bind a large constant to a local once and use the local"
+            "the uses of String constants in a program copy at most 64 MiB of text together; each use is a copy, so bind a large constant to a local once and use the local"
         },
     ))
+}
+
+/// Where the uses of a file start: what the files before it copied.
+pub(super) fn copied_before() -> (usize, usize) {
+    let s = spent();
+    (s.use_elements, s.use_text)
+}
+
+/// Records what the uses of a file copied, for the files after it.
+pub(super) fn copied_after(copied: (usize, usize)) {
+    spend(|s| (s.use_elements, s.use_text) = copied);
 }
 
 pub(super) fn substitute(expr: &mut Expr, uses: &Uses<'_>) -> Fallible<()> {

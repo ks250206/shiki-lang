@@ -1877,7 +1877,7 @@ fn resolve_constants(
                     .unwrap_or(Span::SYNTHETIC),
             ),
             origins: Default::default(),
-            copied: Default::default(),
+            copied: std::cell::Cell::new(constant::copied_before()),
         };
         for f in functions
             .iter_mut()
@@ -1891,7 +1891,9 @@ fn resolve_constants(
                 .chain(&mut f.decreases)
                 .chain([&mut f.body])
             {
-                constant::substitute(e, &uses)?;
+                let done = constant::substitute(e, &uses);
+                constant::copied_after(uses.copied.get());
+                done?;
             }
         }
         p.constant_arrays.extend(uses.arrays.into_inner());
