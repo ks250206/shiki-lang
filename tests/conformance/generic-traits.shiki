@@ -77,7 +77,7 @@ fn describe[C: Container](c: C) -> String {
   digits + "=" + sum.to_string()
 }
 
-fn product[C: Container](c: C) -> Int { c.fold(1, fn(a, x) { a * x }) }
+fn product(c: dyn Container) -> Int { c.fold(1, fn(a, x) { a * x }) }
 
 fn main() effects { Console } {
   let p = P { x: 1, y: 2 }

@@ -529,7 +529,6 @@ fn infer_program<'a>(
                 redundant_arms: vec![],
                 site: None,
                 witnesses: vec![],
-                fixed_operators: HashSet::new(),
                 performed: std::cell::Cell::new(0),
                 // The REPL prints the value of each submission (`xs.push(2)`):
                 // the last statement of each input, which has its own file.
@@ -639,28 +638,13 @@ fn infer_program<'a>(
             // Function values can be constrained by a later call or annotation.
             for (ty, bound, span) in &checker.inf.obligations {
                 let ty = checker.inf.resolve(ty);
-                if globals.implements(&ty, bound, &f.bounds) {
-                    continue;
+                if !globals.implements(&ty, bound, &f.bounds) {
+                    return Err(Diagnostic::new(
+                        "SHK-T007",
+                        *span,
+                        format!("{ty} does not implement {}", display_name(bound)),
+                    ));
                 }
-                // A fixed-width integer satisfies the operator bounds of a
-                // free generic function (ADR 0162).
-                let hint = match ty {
-                    Ty::Fixed(w) if fixed_operator(bound) && globals.standard(bound) => {
-                        if bound == "Neg" && !signed(w) {
-                            "; an unsigned integer has no negation"
-                        } else if checker.fixed_operators.contains(&(*span, bound.clone())) {
-                            continue;
-                        } else {
-                            "; a fixed-width integer satisfies an operator bound of a generic function, not of an impl, struct or trait (ADR 0162)"
-                        }
-                    }
-                    _ => "",
-                };
-                return Err(Diagnostic::new(
-                    "SHK-T007",
-                    *span,
-                    format!("{ty} does not implement {}{hint}", display_name(bound)),
-                ));
             }
             rewrites.extend(checker.finish_rewrites()?);
             plain_assignments.extend(checker.plain_assignments.drain(..));
@@ -1468,10 +1452,6 @@ struct Checker<'a> {
     redundant_arms: Vec<Span>,
     site: Option<(usize, Span)>,
     witnesses: Vec<(String, Ty, Span)>,
-    /// Operator-trait obligations of a free generic function's
-    /// instantiation, by span and trait: a fixed-width integer satisfies
-    /// them (ADR 0162).
-    fixed_operators: HashSet<(Span, String)>,
     // Effectful operations checked so far, handled ones included. A
     // discarded statement that adds none has no effect (ADR 0122).
     performed: std::cell::Cell<usize>,
@@ -2874,9 +2854,6 @@ impl Checker<'_> {
                                 kind: ExprKind::Field(Box::new(target), field.clone()),
                             };
                         }
-                        // Code generators read the target's type: a type
-                        // parameter's arithmetic takes its width (ADR 0162).
-                        self.types.push((target.span, resolved.clone()));
                         let operator = &op[..op.len() - 1];
                         let here = Some((traits::site(value), value.span));
                         let Some(result) =
@@ -3732,7 +3709,6 @@ impl Checker<'_> {
             .collect::<Fallible<Vec<_>>>()?;
         let start = self.inf.obligations.len();
         let ty = sig.instantiate(&mut self.inf, name.span, &explicit);
-        self.free_operator_bounds(sig, name.span);
         self.stream_obligations(start);
         Ok(ty)
     }
@@ -5808,9 +5784,7 @@ impl Checker<'_> {
                     }
                     self.ghost_reference(n, sig.function, true)?;
                     self.definitions.insert(n.span, sig.function.name.span);
-                    let ty = sig.instantiate(&mut self.inf, n.span, &[]);
-                    self.free_operator_bounds(sig, n.span);
-                    ty
+                    sig.instantiate(&mut self.inf, n.span, &[])
                 }
                 Some((ty, _)) => ty,
                 None if matches!(

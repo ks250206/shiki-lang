@@ -306,30 +306,7 @@ fn main() effects { Console } {
 (6, "abc", 11)
 ```
 
-等式は関連型を持つ利用者のトレイトにも書けます（`S: Source[Item = Int]`）。書けるのは関数の制約だけで、右辺の型は制約する型パラメータ自身に限ります（[ADR 0149](https://github.com/ks250206/shiki-lang/blob/main/specification/0149-trait-associated-functions-and-bound-equalities.md)）。
-
-`U8`・`I16`・`U64` などの幅を指定した整数も、関数の演算子の制約を満たします。総称関数の中の計算はその幅で行い、桁あふれは `SHK-R001` です。
-
-```shiki
-fn total[T: Add[T, Output = T]](xs: Array[T], start: T) -> T {
-  let mut acc = start
-  for x in xs {
-    acc += x
-  }
-  acc
-}
-
-fn main() effects { Console } {
-  let bytes: Array[U8] = [10, 20, 30]
-  println((total(bytes, 0u8), total([1, 2], 3)))
-}
-```
-
-```text title="実行結果"
-(60, 6)
-```
-
-`total([200u8, 100u8], 0u8)` は `U8` の範囲を超えるので `SHK-R001` です。幅の違う型は混ぜられず（`total([1u8], 2u16)` は `SHK-T001`）、符号なしの整数は `Neg` を満たしません。`impl[T: Add] Pair[T]` のような `impl`・構造体・トレイトの制約は、幅を指定した整数では満たせません（[ADR 0162](https://github.com/ks250206/shiki-lang/blob/main/specification/0162-trait-method-type-parameters-and-remaining-limits.md)）。
+等式は関連型を持つ利用者のトレイトにも書けます（`S: Source[Item = Int]`）。書けるのは関数の制約だけで、右辺の型は制約する型パラメータ自身に限ります。`U8` などの幅を指定した整数は、総称関数の中では演算子のトレイトを満たしません（[ADR 0149](https://github.com/ks250206/shiki-lang/blob/main/specification/0149-trait-associated-functions-and-bound-equalities.md)）。
 
 新しい演算子や優先順位は追加できません。`?` はエラーの型を `From` で変換しないので、`.map_err(fn(e: String) { AppError.from(e) })?` のように明示します。
 
@@ -475,7 +452,7 @@ true
 
 呼び出し側で `b.map[Bool](fn(x) { x > 1 })` のように型引数を明示することもできます。
 
-トレイトのメソッドも自身の型引数を持てます。実装は同じ名前の型引数を宣言し、制約を通した呼び出しでも呼び出しごとに型引数が決まります。
+トレイトのメソッドも自身の型引数を持てます。実装は同じ名前の型引数を宣言し、制約や `dyn` を通した呼び出しでは呼び出しごとに型引数が決まります。
 
 ```shiki
 trait Container {
@@ -508,7 +485,7 @@ fn main() effects { Console } {
 (6, "123")
 ```
 
-トレイトのメソッドの型引数にはまだ制約を書けません。必要なら、トレイトの外の総称関数に制約を付けます。Rust と同じく、自身の型引数を持つメソッドがあるトレイトは `dyn` にできません（[ADR 0162](https://github.com/ks250206/shiki-lang/blob/main/specification/0162-trait-method-type-parameters-and-remaining-limits.md)）。
+トレイトのメソッドの型引数にはまだ制約を書けません。必要なら、トレイトの外の総称関数に制約を付けます（[ADR 0162](https://github.com/ks250206/shiki-lang/blob/main/specification/0162-trait-method-type-parameters-and-remaining-limits.md)）。
 
 ## 特定の型引数だけにメソッドを定義する
 

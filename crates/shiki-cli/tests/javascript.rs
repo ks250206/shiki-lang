@@ -299,7 +299,6 @@ fn compare_execution_and_trap_spans() {
         "explicit-type-arguments-imported",
         "trait-method-names",
         "generic-traits",
-        "fixed-width-operator-bounds",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -518,17 +517,6 @@ assert.deepEqual(main(), {tag:"Err",error:"sync failure"});
         "bad_pre(0)",
         "bad_post(1)",
         "bad_decrease(1)",
-        // Fixed-width arguments of operator bounds trap at their width
-        // (ADR 0162), directly, through a function value and through
-        // another generic function.
-        "add(200u8, 100u8)",
-        "add(-100i8, -29i8)",
-        "add(18446744073709551615u64, 1u64)",
-        "{ let f = add; f(65535u16, 1u16) }",
-        "twice(100i8)",
-        "less(3u32, 4u32)",
-        "neg(-128i8)",
-        "{ let mut s = 0u8; for j in [100u8, 100u8, 100u8] { s = add(s, j) }; s }",
     ] {
         fs::write(
             dir.join("traps.shiki"),
@@ -537,10 +525,6 @@ assert.deepEqual(main(), {tag:"Err",error:"sync failure"});
 fn bad_pre(n: Int) -> Int requires n > 0 {{ n }}
 fn bad_post(n: Int) -> Int ensures result == 0 {{ return n; }}
 fn bad_decrease(n: Int) -> Int decreases n {{ bad_decrease(n) }}
-fn add[T: Add[Output = T]](a: T, b: T) -> T {{ a + b }}
-fn twice[T: Add[Output = T]](a: T) -> T {{ add(a, a) }}
-fn less[T: Sub[Output = T]](a: T, b: T) -> T {{ a - b }}
-fn neg[T: Neg[Output = T]](a: T) -> T {{ -a }}
 fn main() effects {{ Console }} {{ println("before"); println({expression}) }}
 "#
             ),
