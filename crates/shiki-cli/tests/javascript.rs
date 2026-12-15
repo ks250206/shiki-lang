@@ -415,6 +415,9 @@ fn compare_execution_and_trap_spans() {
         "exact-numbers",
         "json-codec",
         "json-serde",
+        "codecs",
+        "csv",
+        "csv-serde",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -449,6 +452,10 @@ fn compare_execution_and_trap_spans() {
         "portable_async",
         "exact",
         "bigfloat",
+        "exchange",
+        "dataframe",
+        "instrument-csv",
+        "current-ramp",
     ] {
         compare(&root, &format!("examples/{fixture}.shiki"), true);
     }

@@ -954,12 +954,25 @@ impl Lower<'_> {
         Some(format!("f{i}"))
     }
 
-    /// A typed `Json.*` call: the checker's data shape of the call becomes
+    /// A typed `Json.*` or `Csv.*` call: the checker's data shape of the call becomes
     /// a module constant the runtime codec reads (ADR 0172).
     fn codec(&mut self, n: &Name, args: &[Expr], pos: &str) -> Fallible<Option<String>> {
         if !matches!(
             n.text.as_str(),
-            "Json.encode" | "Json.encode_declared" | "Json.decode" | "Json.decode_lenient"
+            "Json.encode"
+                | "Json.encode_declared"
+                | "Json.decode"
+                | "Json.decode_lenient"
+                | "Csv.encode"
+                | "Csv.encode_with"
+                | "Csv.encode_sorted"
+                | "Csv.decode"
+                | "Csv.decode_with"
+                | "Csv.columns"
+                | "Csv.records"
+                | "Csv.decode_options"
+                | "Csv.encode_options"
+                | "Csv.decode_record"
         ) {
             return Ok(None);
         }

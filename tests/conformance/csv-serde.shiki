@@ -1,0 +1,146 @@
+// Typed CSV through serde attributes, dialects and std.csv options (ADR 0172).
+import std.csv
+
+@serde(rename_all = "snake_case", unit = "string")
+enum Kind { Voltage, @serde(rename = "temp_c") Temperature }
+
+struct Meta { @serde(rename = "site-id") site: String, batch: Int }
+
+struct Row {
+  @serde(flatten) meta: Meta,
+  kind: Kind,
+  @serde(unit = "ms") latency: Quantity[F64, Second],
+  temp: Quantity[F64, Kelvin],
+  @serde(default = 3) retries: Int,
+  @serde(serialize = level_text, deserialize = level_value) level: Int,
+  @serde(skip_if_none) note: Option[String],
+  @serde(skip, default = 0) local: Int,
+  @csv("ch/µA") @serde(default = None) ch: Option[F64],
+  mark: Char,
+  ok: Bool,
+}
+
+fn level_text(n: Int) -> String { "L" + n.to_string() }
+fn level_value(s: String) -> Result[Int, String] {
+  if s.starts_with("L") { s.trim_start_matches("L").parse[Int]() } else { Err("bad level " + s) }
+}
+
+struct Pair { name: String, value: Option[Int] }
+
+fn rows(t: String) -> Result[Array[Row], String] { Csv.decode(t) }
+fn rows_with(t: String, d: Char, m: Char) -> Result[Array[Row], String] { Csv.decode_with(t, d, m) }
+fn rows_opts(t: String, o: csv.Options) -> Result[Array[Row], String] { Csv.decode_options(t, o) }
+fn pairs(t: String) -> Result[Array[Pair], String] { Csv.decode(t) }
+fn pairs_opts(t: String, o: csv.Options) -> Result[Array[Pair], String] { Csv.decode_options(t, o) }
+fn show(r: Result[String, String]) -> String {
+  match r { Ok(t) => Json.encode([t]).unwrap_or("?"), Err(e) => "Err: " + e }
+}
+
+fn main() effects { Console } {
+  let r = Row {
+    meta: Meta { site: "lab,1 \"x\"", batch: 7 },
+    kind: Temperature,
+    latency: Quantity[F64, Second](0.025),
+    temp: Quantity[F64, Kelvin](298.15),
+    retries: 4,
+    level: 9,
+    note: None,
+    local: 5,
+    ch: Some(1.5e-7),
+    mark: '😀',
+    ok: true,
+  }
+  let r2 = Row {
+    meta: Meta { site: "", batch: -1 },
+    kind: Voltage,
+    latency: Quantity[F64, Second](1e20),
+    temp: Quantity[F64, Kelvin](0.1),
+    retries: 0,
+    level: 0,
+    note: Some("multi\nline\r\nnote"),
+    local: 0,
+    ch: None,
+    mark: ',',
+    ok: false,
+  }
+  let text = Csv.encode([r, r2]).unwrap()
+  println(Json.encode([text]))
+  println(show(Csv.encode_sorted([r, r2])))
+  println(show(Csv.encode_with([r, r2], ';', ',')))
+  println(show(Csv.encode_with([r, r2], 'e', '.')))
+  println(show(Csv.encode_with([r, r2], '\t', ',')))
+  println(show(Csv.encode_with([r, r2], '"', '.')))
+  println(show(Csv.encode_with([r, r2], ',', ';')))
+  println(show(Csv.encode_with([r], '😀', '.')))
+  println(rows(text))
+  println(rows_with(Csv.encode_with([r, r2], ';', ',').unwrap(), ';', ','))
+  println(rows_with(Csv.encode_with([r], '😀', '.').unwrap(), '😀', '.'))
+  let o = csv.options()
+  println(show(Csv.encode_options([r, r2], o.with_bom(true).with_quote('\''))))
+  println(show(Csv.encode_options([r, r2], o.with_header(false).with_delimiter('|'))))
+  println(rows_opts(Csv.encode_options([r, r2], o.with_bom(true).with_quote('\'')).unwrap(), o.with_quote('\'')))
+  println(rows_opts(Csv.encode_options([r, r2], o.with_header(false)).unwrap(), o.with_header(false)))
+  println(rows_opts(Csv.encode_options([r, r2], o.with_header(false)).unwrap(), o.with_header(false).with_ignore_unknown(true)))
+  for opts in [o.with_delimiter('.'), o.with_decimal(';'), o.with_quote('a'), o.with_quote(','), o.with_quote('.'), o.with_delimiter('\n'), o.with_delimiter(',').with_decimal(',')] {
+    println(rows_opts("", opts))
+  }
+  let h = "site-id,batch,kind,latency,temp,level,mark,ok"
+  for t in [
+    h + "\r\nx,1,voltage,3,1 K,L1,a,true\r\n",
+    h + "\nx,1,voltage,3,20 °C,L1,a,true\n\n\n",
+    h + "\nx,1,voltage,3,20 °C,L1,a,true\n\r\n\nx,1,voltage,3,20 °C,L1,a,true",
+    h + "\nx,1,volt,3,1 K,L1,a,true\n",
+    h + "\nx,1,voltage,3,1 m,L1,a,true\n",
+    h + "\nx,1,voltage,3,1 K,X1,a,true\n",
+    h + "\nx,1,voltage,3,1 K,L1,ab,true\n",
+    h + "\nx,1,voltage,3,1 K,L1,a,yes\n",
+    h + "\nx,1.5,voltage,3,1 K,L1,a,true\n",
+    h + "\nx,+15,voltage,3,1 K,L1,a,true\n",
+    h + "\nx,1,voltage,3,1 K,L1,a\n",
+    h + "\nx,1,voltage,3,1 K,L1,a,true,extra\n",
+    h + "\n\"x\"y,1,voltage,3,1 K,L1,a,true\n",
+    h + "\n\"x,1,voltage,3,1 K,L1,a,true\n",
+    h + "\nx,1,voltage,3,1 K,L1,a,true\rx",
+    h + ",zzz\nx,1,voltage,3,1 K,L1,a,true,1\n",
+    "site-id,batch,kind\nx,1,voltage\n",
+    "site-id,site-id\n",
+    ",a\n",
+    "",
+    "\u{FEFF}",
+    "\u{FEFF}" + h + "\nx,1,voltage,3e-3,1 K,L1,a,true\n",
+    h + ",note,retries,ch/µA\nx,1,voltage,3,1 K,L1,a,true,,,\n",
+    h + ",note,retries,ch/µA\nx,1,voltage,3,1 K,L1,a,true,\"\",9,\"\"\n",
+    h + ",note,retries,ch/µA\nx,1,voltage,3,1 K,L1,a,true,n,9,1e400\n",
+  ] {
+    println(rows(t))
+  }
+  println(rows_opts(h + ",zzz\nx,1,voltage,3,1 K,L1,a,true,1\n", o.with_ignore_unknown(true)))
+  println(rows_opts(h + "\nx,1,voltage,3,1 K,L1,a,true\n", o))
+  for t in ["name,value\n\"a\"\"b\",1\n", "name,value\na,\n", "name,value\na,\"\"\n", "name\na\n", "name,value\r\n", "value,name\n1,é\n", "name,value\na,1,2\n", "name,value\na\n", "name,value\n'a',1\n"] {
+    println(pairs(t))
+  }
+  println(pairs_opts("name\na\n", o))
+  println(pairs_opts("'a''b',1\n", o.with_header(false).with_quote('\'')))
+  println(pairs_opts("a;1;9\n", o.with_header(false).with_delimiter(';')))
+  println(pairs_opts("a;1;9\n", o.with_header(false).with_delimiter(';').with_ignore_unknown(true)))
+  println(Csv.records("a,b\r\n\"c\"\"\",\r\n\"\",x\n\n", o))
+  println(Csv.records("a,\"b\nc\"\r\nd", o))
+  println(Csv.records("a,\"b", o))
+  println(Csv.records("", o))
+  println(Csv.records("\n\n", o))
+  println(Csv.columns("x,y\n1,\n\"\",3\n", ','))
+  println(Csv.columns("x;y\n1;2;3\n", ';'))
+  println(Csv.columns("x,x\n", ','))
+  println(Csv.columns("", ','))
+  println(Csv.columns("a,b", '"'))
+  let rec: Result[Pair, String] = Csv.decode_record(["value", "name"], [Some("4"), Some("n")], o)
+  println(rec)
+  let rec2: Result[Pair, String] = Csv.decode_record(["value"], [Some("4")], o)
+  println(rec2)
+  let rec3: Result[Pair, String] = Csv.decode_record(["name", "value"], [Some("n"), Some("x")], o)
+  println(rec3)
+  let rec4: Result[Pair, String] = Csv.decode_record([], [Some("n")], o.with_header(false))
+  println(rec4)
+  let rec5: Result[Pair, String] = Csv.decode_record([], [Some("n")], o)
+  println(rec5)
+}

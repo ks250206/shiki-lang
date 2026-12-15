@@ -243,7 +243,7 @@ function writeJson(vm, shape, value, w, declared) {
       return w.push("}");
     }
     case "custom": {
-      const out = shape.encode(vm.ctx, value);
+      const out = shape.encode(vm.ctx, share(value));
       return writeJson(vm, shape.t, customResult(out, shape.encodeResult, "custom serialize failed"), w, declared);
     }
     case "maybe":
@@ -1158,4 +1158,437 @@ function quantityText(shape, text, decimal) {
   const raw = RUST_FLOAT.test(number) ? Number(number) : NaN;
   if (!Number.isFinite(raw)) dataError("expected finite F64");
   return quantityValue(shape, unitValue(shape, raw, unit));
+}
+// CSV (codec.rs): RFC 4180 records, typed tables and std.csv options.
+const CSV_TABLE_CELLS = 1 << 20;
+const CSV_RECORD_CELLS = 65536;
+const csvEscape = c => c.replace(/[\\\]^-]/gu, "\\$&");
+function csvScalar(shape, text, decimal = ".") {
+  switch (shape) {
+    case "Text": return text;
+    case "Char":
+      if (text === "" || String.fromCodePoint(text.codePointAt(0)).length !== text.length) dataError("expected one character");
+      return text;
+    case "Int": {
+      if (!/^[+-]?[0-9]+$/u.test(text)) dataError("expected signed 64-bit integer");
+      const n = BigInt(text);
+      if (n < -(2n ** 63n) || n >= 2n ** 63n) dataError("expected signed 64-bit integer");
+      return n;
+    }
+    case "Float": {
+      if (decimal === ",") {
+        if (text.includes(".")) dataError("expected decimal comma");
+        text = text.replaceAll(",", ".");
+      }
+      const n = RUST_FLOAT.test(text) ? Number(text) : NaN;
+      if (!Number.isFinite(n)) dataError("expected finite F64");
+      return n;
+    }
+    case "Bool":
+      if (text === "true") return true;
+      if (text === "false") return false;
+      return dataError("expected true or false");
+  }
+  throw new Error("unreachable CSV scalar");
+}
+function csvColumns(fields, prefix, out) {
+  const shape = prepared(fields);
+  for (const field of declaredOrder(shape)) {
+    if (shape.skipped.has(field)) continue;
+    const inner = shape.shapes.get(field);
+    if (shape.flattened.has(field)) {
+      csvColumns(inner, [...prefix, field], out);
+      continue;
+    }
+    out.push({
+      path: [...prefix, field],
+      label: wireKey(shape, field, "csv"),
+      shape: prepared(inner),
+      fallback: shape.serdeDefaults.get(field),
+      skipIfNone: shape.skippedNone.has(field),
+    });
+  }
+  return out;
+}
+function pathOrder(a, b) {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    const c = codeOrder(a[i], b[i]);
+    if (c !== 0) return c;
+  }
+  return a.length - b.length;
+}
+class CsvReader {
+  constructor(text) {
+    this.text = text;
+    this.at = 0;
+    this.remaining = CODEC_MAX_VALUES;
+    this.blank = -1;
+    this.blankEnd = -1;
+  }
+  eat(c) {
+    if (!this.text.startsWith(c, this.at)) return false;
+    this.at += c.length;
+    return true;
+  }
+  count() {
+    if (this.remaining === 0) dataError("too many values");
+    this.remaining--;
+  }
+  // Blank lines at the end of the input are not records (ADR 0134).
+  more() {
+    const text = this.text, c = text.charCodeAt(this.at);
+    if (c === 13 || c === 10) {
+      if (!(this.at >= this.blank && this.at <= this.blankEnd)) {
+        let end = this.at;
+        while (end < text.length && (text.charCodeAt(end) === 13 || text.charCodeAt(end) === 10)) end++;
+        [this.blank, this.blankEnd] = [this.at, end];
+      }
+      if (this.blankEnd === text.length) this.at = text.length;
+    }
+    return this.at < text.length;
+  }
+  plain(delimiter, quote) {
+    const key = delimiter + quote;
+    if (this.pattern?.key !== key)
+      this.pattern = { key, re: new RegExp("[^" + csvEscape(delimiter) + "\\r\\n" + csvEscape(quote) + "]*", "uy") };
+    const re = this.pattern.re;
+    re.lastIndex = this.at;
+    const value = re.exec(this.text)[0];
+    this.at += value.length;
+    return value;
+  }
+  record(delimiter, quote, width, maxCells, row) {
+    row.length = 0;
+    const text = this.text;
+    for (;;) {
+      if (row.length === maxCells) dataError("too many columns");
+      this.count();
+      const quoted = this.eat(quote);
+      let value;
+      if (quoted) {
+        value = "";
+        for (;;) {
+          const end = text.indexOf(quote, this.at);
+          if (end < 0) {
+            this.at = text.length;
+            dataError("unexpected end of input");
+          }
+          value += text.slice(this.at, end);
+          if (text.startsWith(quote, end + 1)) {
+            value += quote;
+            this.at = end + 2;
+          } else {
+            this.at = end + 1;
+            break;
+          }
+        }
+      } else value = this.plain(delimiter, quote);
+      row.push([value, quoted]);
+      if (this.eat(delimiter)) continue;
+      if (this.eat("\r")) {
+        if (!this.eat("\n")) dataError("expected LF after CR");
+      } else if (!this.eat("\n") && this.at < text.length) dataError("unexpected quote or data after closing quote");
+      break;
+    }
+    if (width !== undefined && row.length !== width) dataError("expected " + width + " columns, found " + row.length);
+  }
+  header(delimiter, width) {
+    this.eat("﻿");
+    if (this.at >= this.text.length) dataError("missing CSV header");
+    const cells = [];
+    try { this.record(delimiter, '"', width, width ?? 64, cells); }
+    catch (e) { throw csvPrefixed(e, "CSV header: "); }
+    const seen = new Set();
+    for (const [name] of cells) {
+      if (name === "" || seen.has(name)) dataError("CSV headers must be nonempty and unique");
+      seen.add(name);
+    }
+    return cells.map(([name]) => name);
+  }
+  // Raw columns for std.data, spelled as written.
+  columns(delimiter, span) {
+    this.remaining = CSV_TABLE_CELLS + 64;
+    const names = this.header(delimiter, undefined);
+    const width = names.length, columns = names.map(() => []), cells = [];
+    while (this.more()) {
+      const n = columns[0].length;
+      if (n >= Math.floor(CSV_TABLE_CELLS / width)) dataError("table exceeds 1048576 cells");
+      try { this.record(delimiter, '"', width, width, cells); }
+      catch (e) { throw csvPrefixed(e, "CSV record " + (n + 2) + ": "); }
+      cells.forEach(([value, quoted], i) => columns[i].push(csvOption(value, quoted, span)));
+    }
+    return array(names.map((label, i) => variant("@tuple", [label, array(columns[i], span)], span)), span);
+  }
+  table(vm, shape, options, allowAbsent) {
+    const { delimiter, quote } = options;
+    this.eat("﻿");
+    const cells = [];
+    let index = 1, header;
+    if (options.header) {
+      if (this.at >= this.text.length) dataError("missing CSV header");
+      try { this.record(delimiter, quote, undefined, CSV_RECORD_CELLS, cells); }
+      catch (e) { throw csvPrefixed(e, "CSV header: "); }
+      index++;
+      header = cells.map(([name]) => name);
+    }
+    const plan = new CsvPlan(shape, header, options.ignoreUnknown, allowAbsent);
+    const rows = [];
+    while (this.more()) {
+      try { this.record(delimiter, quote, undefined, CSV_RECORD_CELLS, cells); }
+      catch (e) { throw csvPrefixed(e, "CSV record " + index + ": "); }
+      rows.push(plan.build(vm, cells, options.decimal, label =>
+        "CSV record " + index + (label === undefined ? ": " : ", " + label + ": ")));
+      index++;
+    }
+    return array(rows, vm.span);
+  }
+  // Every record as cells, the header included.
+  records(options, span) {
+    this.eat("﻿");
+    const out = [], cells = [];
+    while (this.more()) {
+      try { this.record(options.delimiter, options.quote, undefined, CSV_RECORD_CELLS, cells); }
+      catch (e) { throw csvPrefixed(e, "CSV record " + (out.length + 1) + ": "); }
+      out.push(array(cells.map(([value, quoted]) => csvOption(value, quoted, span)), span));
+    }
+    return array(out, span);
+  }
+}
+function csvPrefixed(e, prefix) {
+  if (e instanceof CodecData) e.message = prefix + e.message;
+  return e;
+}
+// An unquoted empty cell is absent; every other cell is present.
+const csvOption = (value, quoted, span) =>
+  value === "" && !quoted ? variant("None", [], span) : variant("Some", [value], span);
+function csvCell(vm, shape, text, quoted, decimal) {
+  if (typeof shape === "string") return csvScalar(shape, text, decimal);
+  switch (shape.k) {
+    case "maybe":
+      if (text === "" && !quoted) return variant("None", [], vm.span);
+      return variant("Some", [csvCell(vm, prepared(shape.t), text, quoted, decimal)], vm.span);
+    case "custom": {
+      const wire = csvCell(vm, prepared(shape.t), text, quoted, decimal);
+      return customResult(shape.decode(vm.ctx, wire), shape.decodeResult, "custom deserialize failed");
+    }
+    case "quantity":
+      if (shape.fixed) return quantityValue(shape, csvScalar("Float", text, decimal) * shape.fixed[0] + shape.fixed[1]);
+      return quantityText(shape, text, decimal);
+    case "variants": {
+      const found = shape.tags.find(([, key, fields]) => !fields.length && key === text);
+      if (!found) dataError(unknownKey("variant", text));
+      return variant(found[0], [], vm.span);
+    }
+  }
+  throw new Error("unreachable CSV cell");
+}
+// Each cell position of a record mapped to a flattened column.
+class CsvPlan {
+  constructor(shape, header, ignoreUnknown, allowAbsent) {
+    this.row = prepared(shape.t);
+    this.columns = csvColumns(this.row, [], []);
+    const ignore = allowsUnknown(this.row, ignoreUnknown);
+    this.absent = [];
+    if (header === undefined) {
+      this.slots = this.columns.map((_, i) => i);
+      this.exact = !ignore;
+      return;
+    }
+    if (!header.length) dataError("missing CSV header");
+    const labels = new Map(this.columns.map((c, i) => [c.label, i]));
+    const seen = new Set(), used = new Set();
+    this.slots = [];
+    for (const label of header) {
+      if (label === "" || seen.has(label)) dataError("CSV headers must be nonempty and unique");
+      seen.add(label);
+      const i = labels.get(label);
+      if (i !== undefined) {
+        used.add(i);
+        this.slots.push(i);
+      } else if (ignore) this.slots.push(undefined);
+      else dataError(unknownKey("CSV header", label));
+    }
+    this.columns.forEach((column, i) => {
+      if (used.has(i)) return;
+      if (column.fallback !== undefined || ((allowAbsent || column.skipIfNone) && column.shape.k === "maybe")) this.absent.push(i);
+      else dataError("missing CSV column " + rustDebug(column.label));
+    });
+    this.exact = true;
+  }
+  build(vm, cells, decimal, prefix) {
+    const width = this.slots.length;
+    if (cells.length < width || (this.exact && cells.length !== width))
+      dataError(prefix() + "expected " + width + " columns, found " + cells.length);
+    const values = new Array(this.columns.length);
+    const labelled = (column, read) => {
+      try { return read(); }
+      catch (e) { throw csvPrefixed(e, prefix(column.label)); }
+    };
+    for (let i = 0; i < width; i++) {
+      const slot = this.slots[i];
+      if (slot === undefined) continue;
+      const column = this.columns[slot], [text, quoted] = cells[i];
+      values[slot] = labelled(column, () => csvCell(vm, column.shape, text, quoted, decimal));
+    }
+    for (const i of this.absent) {
+      const column = this.columns[i];
+      values[i] = column.fallback !== undefined
+        ? labelled(column, () => fallbackValue(vm, column.fallback))
+        : variant("None", [], vm.span);
+    }
+    const leaves = new Map(this.columns.map((column, i) => [column.path.join("\0"), values[i]]));
+    try { return csvRecord(vm, this.row, [], leaves); }
+    catch (e) { throw csvPrefixed(e, prefix()); }
+  }
+}
+function csvRecord(vm, shape, path, leaves) {
+  const values = {};
+  for (const field of declaredOrder(shape)) {
+    if (shape.skipped.has(field)) {
+      values[field] = fallbackValue(vm, shape.serdeDefaults.get(field));
+      continue;
+    }
+    const inner = [...path, field];
+    values[field] = shape.flattened.has(field)
+      ? csvRecord(vm, prepared(shape.shapes.get(field)), inner, leaves)
+      : leaves.get(inner.join("\0"));
+  }
+  return codecRecord(shape, values, vm.span);
+}
+class CsvWriter {
+  constructor(delimiter, quote) {
+    this.text = "";
+    this.bytes = 0;
+    this.delimiter = delimiter;
+    this.quote = quote;
+    this.special = new RegExp("[" + csvEscape(delimiter) + csvEscape(quote) + "\\r\\n]", "u");
+  }
+  push(piece) {
+    this.text += piece;
+    this.bytes += utf8Size(piece);
+    if (this.bytes > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+  }
+  cell(s) {
+    if (s.length > CODEC_MAX_BYTES / 3 && utf8Size(s) > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+    if (s === "" || s.startsWith("﻿") || this.special.test(s)) {
+      const q = this.quote;
+      this.push(q + s.split(q).join(q + q) + q);
+    } else this.push(s);
+  }
+}
+function csvNumber(value) {
+  if (typeof value === "bigint" || typeof value === "boolean") return String(value);
+  if (typeof value === "number" && Number.isFinite(value)) return debugFloat(value);
+  return dataError("expected finite number or boolean");
+}
+function writeCsvValue(vm, shape, value, w, decimal, direct) {
+  const number = n => {
+    const text = csvNumber(n);
+    if (direct) w.push(text);
+    else w.cell(decimal === "," ? text.replaceAll(".", ",") : text);
+  };
+  if (typeof shape === "string") {
+    if (typeof value === "string") return w.cell(value);
+    return number(value);
+  }
+  switch (shape.k) {
+    case "maybe":
+      if (value.fields.length) writeCsvValue(vm, prepared(shape.t), value.fields[0], w, decimal, direct);
+      return;
+    case "custom": {
+      const out = shape.encode(vm.ctx, share(value));
+      return writeCsvValue(vm, prepared(shape.t), customResult(out, shape.encodeResult, "custom serialize failed"), w, decimal, direct);
+    }
+    case "quantity": {
+      const si = value.value;
+      if (!Number.isFinite(si)) dataError("expected finite quantity value");
+      if (shape.fixed) {
+        const v = (si - shape.fixed[1]) / shape.fixed[0];
+        if (!Number.isFinite(v)) dataError("expected finite quantity value");
+        return number(v);
+      }
+      const text = debugFloat(si);
+      return w.cell((decimal === "," ? text.replaceAll(".", ",") : text) + " " + shape.symbol);
+    }
+    case "variants": return w.cell(shape.tagKeys.get(value.tag));
+  }
+  throw new Error("unreachable CSV value");
+}
+function writeCsv(vm, rows, w, columns, decimal, header) {
+  const { delimiter, quote } = w;
+  if (header) {
+    columns.forEach((column, i) => {
+      if (i > 0) w.push(delimiter);
+      w.cell(column.label);
+    });
+    w.push("\r\n");
+  }
+  // Numbers and booleans never contain the default quote, a CR or LF.
+  const direct = decimal === "." && quote === '"' && !/^[0-9A-Za-z.+-]$/u.test(delimiter);
+  for (const row of rows) {
+    columns.forEach((column, i) => {
+      if (i > 0) w.push(delimiter);
+      let value = row;
+      for (const segment of column.path) value = value.fields[segment];
+      writeCsvValue(vm, column.shape, value, w, decimal, direct);
+    });
+    w.push("\r\n");
+  }
+  return w.text;
+}
+// std.csv.Options, read from its record.
+function csvOptions(value) {
+  const { delimiter, quote, decimal, header, bom, ignore_unknown: ignoreUnknown } = value.fields;
+  if ((decimal !== "." && decimal !== ",") || delimiter === decimal) dataError("invalid CSV delimiter or decimal separator");
+  if (quote === decimal) dataError("CSV quote must differ from the decimal separator");
+  csvDialect(delimiter, quote);
+  return { delimiter, quote, decimal, header, bom, ignoreUnknown };
+}
+function csvDialect(delimiter, quote) {
+  if (["\r", "\n", "\0", "﻿"].includes(delimiter)) dataError("invalid CSV delimiter");
+  if (!/^[!-/:-@[-`{-~]$/u.test(quote)) dataError("CSV quote must be ASCII punctuation");
+  if (quote === delimiter) dataError("CSV quote must differ from the delimiter");
+}
+function csvCodec(vm, shape, op, args) {
+  shape = prepared(shape);
+  switch (op) {
+    case "Csv.decode_options": {
+      const options = csvOptions(args[1]);
+      return new CsvReader(codecInput(args[0])).table(vm, shape, options, true);
+    }
+    case "Csv.decode_record": {
+      const options = csvOptions(args[2]);
+      const header = options.header ? [...args[0]] : undefined;
+      const plan = new CsvPlan(shape, header, options.ignoreUnknown, true);
+      const cells = [...args[1]].map(cell => cell.fields.length ? [cell.fields[0], true] : ["", false]);
+      return plan.build(vm, cells, options.decimal, label => label === undefined ? "CSV record: " : "CSV column " + label + ": ");
+    }
+    case "Csv.records": {
+      const options = csvOptions(args[1]);
+      return new CsvReader(codecInput(args[0])).records(options, vm.span);
+    }
+    case "Csv.encode_options": {
+      const options = csvOptions(args[1]);
+      const w = new CsvWriter(options.delimiter, options.quote);
+      if (options.bom) w.push("﻿");
+      return writeCsv(vm, args[0], w, csvColumns(shape.t, [], []), options.decimal, options.header);
+    }
+  }
+  const delimiter = args[1] ?? ",", decimal = args[2] ?? ".";
+  if (['"', "\r", "\n", "\0", "﻿"].includes(delimiter)) dataError("invalid CSV delimiter");
+  if (decimal !== "." && decimal !== ",") dataError("expected '.' or ',' decimal mark");
+  switch (op) {
+    case "Csv.columns": return new CsvReader(codecInput(args[0])).columns(delimiter, vm.span);
+    case "Csv.decode":
+    case "Csv.decode_with": {
+      const options = { delimiter, quote: '"', decimal, header: true, ignoreUnknown: false };
+      return new CsvReader(codecInput(args[0])).table(vm, shape, options, false);
+    }
+    default: {
+      const columns = csvColumns(shape.t, [], []);
+      if (op === "Csv.encode_sorted") columns.sort((a, b) => pathOrder(a.path, b.path) || codeOrder(a.label, b.label));
+      return writeCsv(vm, args[0], new CsvWriter(delimiter, '"'), columns, decimal, true);
+    }
+  }
 }
