@@ -219,7 +219,10 @@ impl Pairing[String] for P {
   fn pair[U](self: P, x: U) -> (String, U) { ("p", x) }
 }
 trait Reading[T] {
-  fn read(self: Self, xs: Array[T], T: Int) -> T { xs[T] }
+  fn read(self: Self, xs: Array[T], T: Int) -> T {
+    let y: T = xs[T]
+    y
+  }
 }
 impl Reading[String] for P {}
 fn paired[A: Pairing[String]](a: A) -> (String, Bool) { a.pair(true) }

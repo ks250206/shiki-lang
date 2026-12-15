@@ -501,20 +501,15 @@ fn instantiate(template: &Trait, args: &[Type], name: &str) -> Trait {
                 // A value named like a type parameter (`T: Int` used as
                 // `xs[T]`) stays a value; only types are replaced.
                 let values = value_names(&d);
-                let map: HashMap<&str, &Type> = map
-                    .iter()
-                    .filter(|(k, _)| !values.contains(**k))
-                    .map(|(k, v)| (*k, *v))
-                    .collect();
                 for e in d
                     .requires
                     .iter_mut()
                     .chain(&mut d.ensures)
                     .chain(&mut d.decreases)
                 {
-                    substitute_expr(e, &map);
+                    substitute_expr(e, &map, &values);
                 }
-                substitute_expr(&mut d.body, &map);
+                substitute_expr(&mut d.body, &map, &values);
                 for (_, b) in &mut d.bounds {
                     if b.text == template.name.text {
                         name.clone_into(&mut b.text);
@@ -549,7 +544,7 @@ fn substitute(t: &Type, map: &HashMap<&str, &Type>) -> Type {
 /// Replaces the trait's type parameters in every type written inside a
 /// default body: annotations, closures, explicit type arguments and
 /// quantifiers.
-fn substitute_expr(e: &mut Expr, map: &HashMap<&str, &Type>) {
+fn substitute_expr(e: &mut Expr, map: &HashMap<&str, &Type>, values: &HashSet<String>) {
     use ExprKind::*;
     if map.is_empty() {
         return;
@@ -574,86 +569,90 @@ fn substitute_expr(e: &mut Expr, map: &HashMap<&str, &Type>) {
                 match s {
                     Statement::Bind(_, ty, value) => {
                         ty.iter_mut().for_each(sub);
-                        substitute_expr(value, map);
+                        substitute_expr(value, map, values);
                     }
                     Statement::Let {
                         annotation, value, ..
                     } => {
                         annotation.iter_mut().for_each(sub);
-                        substitute_expr(value, map);
+                        substitute_expr(value, map, values);
                     }
                     Statement::Assign(_, path, _, value) => {
                         for step in path {
                             if let Place::Index(i) = step {
-                                substitute_expr(i, map);
+                                substitute_expr(i, map, values);
                             }
                         }
-                        substitute_expr(value, map);
+                        substitute_expr(value, map, values);
                     }
                     Statement::Assert(value) | Statement::Discard(value) => {
-                        substitute_expr(value, map);
+                        substitute_expr(value, map, values);
                     }
                 }
             }
             if let Some(t) = tail {
-                substitute_expr(t, map);
+                substitute_expr(t, map, values);
             }
         }
         While(c, spec, b) | For(_, c, spec, b) => {
             for i in spec.invariants.iter_mut().chain(&mut spec.decreases) {
-                substitute_expr(i, map);
+                substitute_expr(i, map, values);
             }
-            substitute_expr(c, map);
-            substitute_expr(b, map);
+            substitute_expr(c, map, values);
+            substitute_expr(b, map, values);
         }
         If(c, y, n) => {
-            substitute_expr(c, map);
-            substitute_expr(y, map);
+            substitute_expr(c, map, values);
+            substitute_expr(y, map, values);
             if let Some(n) = n {
-                substitute_expr(n, map);
+                substitute_expr(n, map, values);
             }
         }
         Match(v, arms) => {
-            substitute_expr(v, map);
+            substitute_expr(v, map, values);
             for a in arms {
                 if let Some(g) = &mut a.guard {
-                    substitute_expr(g, map);
+                    substitute_expr(g, map, values);
                 }
-                substitute_expr(&mut a.body, map);
+                substitute_expr(&mut a.body, map, values);
             }
         }
         Struct(c, fields) | Validated(c, fields) | DefaultStruct(c, fields) => {
             callee(c);
             for (_, v) in fields {
-                substitute_expr(v, map);
+                substitute_expr(v, map, values);
             }
         }
         Update(c, fields, base) => {
             callee(c);
             for (_, v) in fields {
-                substitute_expr(v, map);
+                substitute_expr(v, map, values);
             }
-            substitute_expr(base, map);
+            substitute_expr(base, map, values);
         }
         Call(c, args) => {
             callee(c);
-            args.iter_mut().for_each(|a| substitute_expr(a, map));
+            args.iter_mut()
+                .for_each(|a| substitute_expr(a, map, values));
         }
-        Array(args) => args.iter_mut().for_each(|a| substitute_expr(a, map)),
+        Array(args) => args
+            .iter_mut()
+            .for_each(|a| substitute_expr(a, map, values)),
         Method(v, _, args) | Apply(v, args) => {
-            substitute_expr(v, map);
-            args.iter_mut().for_each(|a| substitute_expr(a, map));
+            substitute_expr(v, map, values);
+            args.iter_mut()
+                .for_each(|a| substitute_expr(a, map, values));
         }
         // `h.id[T](x)` and `id[T]` carry their type argument as an index
         // expression (ADR 0150).
         Index(x, y) => {
-            substitute_expr(x, map);
-            substitute_index(y, map);
-            substitute_expr(y, map);
+            substitute_expr(x, map, values);
+            substitute_index(y, map, values);
+            substitute_expr(y, map, values);
         }
         Binary(_, x, y) => {
-            substitute_expr(x, map);
-            substitute_expr(y, map);
+            substitute_expr(x, map, values);
+            substitute_expr(y, map, values);
         }
         Closure(c) => {
             let c = std::sync::Arc::make_mut(c);
@@ -661,18 +660,18 @@ fn substitute_expr(e: &mut Expr, map: &HashMap<&str, &Type>) {
                 t.iter_mut().for_each(sub);
             }
             c.result.iter_mut().for_each(sub);
-            substitute_expr(&mut c.body, map);
+            substitute_expr(&mut c.body, map, values);
         }
         Quantifier(_, _, t, body) => {
             sub(t);
-            substitute_expr(body, map);
+            substitute_expr(body, map, values);
         }
         Construct(_, x, _)
         | Unary(_, x)
         | Field(x, _)
         | Try(x)
         | Return(Some(x))
-        | Break(_, Some(x)) => substitute_expr(x, map),
+        | Break(_, Some(x)) => substitute_expr(x, map, values),
         Break(_, None) | Continue(_) | Lit(_) | Var(_) | Return(None) => {}
     }
 }
@@ -717,9 +716,10 @@ fn value_names(d: &Function) -> HashSet<String> {
 /// Replaces a type parameter written as an index (`T` in `h.id[T]`, or in
 /// `h.id[Box[T]]`) with its argument, where the argument can be written
 /// the same way: a named type with at most one argument.
-fn substitute_index(e: &mut Expr, map: &HashMap<&str, &Type>) {
+fn substitute_index(e: &mut Expr, map: &HashMap<&str, &Type>, values: &HashSet<String>) {
     match &mut e.kind {
-        ExprKind::Var(n) => {
+        // A value named like the parameter (`T: Int` in `xs[T]`) is an index.
+        ExprKind::Var(n) if !values.contains(&n.text) => {
             if let Some(t) = map.get(n.text.as_str())
                 && let Some(written) = type_expr(t, e.span)
             {
@@ -727,7 +727,7 @@ fn substitute_index(e: &mut Expr, map: &HashMap<&str, &Type>) {
             }
         }
         ExprKind::Index(base, arg) if matches!(base.kind, ExprKind::Var(_)) => {
-            substitute_index(arg, map);
+            substitute_index(arg, map, values);
         }
         _ => {}
     }
