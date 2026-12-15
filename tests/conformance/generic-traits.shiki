@@ -209,6 +209,16 @@ impl Probe[Int] for P {
 impl Probe[String] for P {
   fn probe[U](self: P, x: U) -> String { "probe" }
 }
+trait Pairing[T] {
+  fn pair[U](self: Self, x: U) -> (T, U)
+}
+impl Pairing[Int] for P {
+  fn pair[U](self: P, x: U) -> (Int, U) { (self.x, x) }
+}
+impl Pairing[String] for P {
+  fn pair[U](self: P, x: U) -> (String, U) { ("p", x) }
+}
+fn paired[A: Pairing[String]](a: A) -> (String, Bool) { a.pair(true) }
 
 fn main() effects { Console } {
   let p = P { x: 1, y: 2 }
@@ -243,4 +253,7 @@ fn main() effects { Console } {
   let empty: String = p.fallback()
   let probed: String = p.probe[Bool](true)
   println((zero, empty, probed))
+  let explicit: (String, Bool) = p.pair[Bool](true)
+  let inferred: (Int, Char) = p.pair('c')
+  println((explicit, inferred, paired(p)))
 }

@@ -2144,7 +2144,16 @@ impl Checker<'_> {
                             }
                             _ => None,
                         });
-                        result == expected
+                        // The method's own type parameters (`fn conv[U]`)
+                        // take whatever the expected type has there.
+                        let own: Vec<&str> = sig
+                            .generics
+                            .iter()
+                            .skip(arguments.len())
+                            .map(|g| g.text.as_str())
+                            .chain(sig.own.iter().map(String::as_str))
+                            .collect();
+                        self.result_fits(&result, &expected, &own)
                     })
                 })
                 .collect();
@@ -2598,6 +2607,23 @@ impl Checker<'_> {
             }
         }
         apply(self, signature)
+    }
+
+    /// Whether a candidate's result, with the method's own type parameters
+    /// open, can be the expected type (ADR 0161). Nothing is recorded.
+    fn result_fits(&self, result: &Ty, expected: &Ty, own: &[&str]) -> bool {
+        if own.is_empty() {
+            return result == expected;
+        }
+        let mut inf = self.inf.clone();
+        let mut open: HashMap<String, Ty> = HashMap::new();
+        let result = result.substitute(&mut |leaf| match leaf {
+            Ty::Param(n) if own.contains(&n.as_str()) => {
+                Some(open.entry(n.clone()).or_insert_with(|| inf.fresh()).clone())
+            }
+            _ => None,
+        });
+        inf.try_unify(expected, &result)
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -4843,9 +4869,11 @@ impl Checker<'_> {
                                 };
                                 // A bound's equality fixes its projection
                                 // (`Swap[Int, Out = Int]`).
-                                expected
-                                    .as_ref()
-                                    .is_some_and(|e| *e == self.inf.resolve(&result))
+                                let own: Vec<&str> =
+                                    req.generics.iter().map(String::as_str).collect();
+                                expected.as_ref().is_some_and(|e| {
+                                    self.result_fits(&self.inf.resolve(&result), e, &own)
+                                })
                             })
                             .collect();
                         match fitting.as_slice() {
