@@ -1397,6 +1397,48 @@ fn navigation_across_modules_reports_positions_in_the_right_file() {
 }
 
 #[test]
+fn reexported_names_navigate_to_the_original_declaration() {
+    let dir = tempfile::tempdir().unwrap();
+    let geo_text = "/// A point in the plane.\npub struct Point { pub x: Int, pub y: Int }\npub enum Shape { Circle(Int), Square(Int) }\npub const LIMIT: Int = 10\npub fn double(n: Int) -> Int { n * 2 }\n";
+    std::fs::write(dir.path().join("geo.shiki"), geo_text).unwrap();
+    // `lib` re-exports from `geo` (ADR 0167), and `api` from `lib`.
+    std::fs::write(
+        dir.path().join("lib.shiki"),
+        "pub import geo.{Point, Shape, LIMIT, double}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("api.shiki"), "pub import lib.{Point}\n").unwrap();
+    let main = Url::from_file_path(dir.path().join("main.shiki"))
+        .unwrap()
+        .to_string();
+    let geo = Url::from_file_path(dir.path().join("geo.shiki"))
+        .unwrap()
+        .to_string();
+    let src = "import lib\nimport api\nfn main() effects { Console } {\n  let p: api.Point = lib.Point { x: 1, y: 2 }\n  let s = lib.Shape.Circle(3)\n  println(lib.double(p.x) + lib.LIMIT)\n}\n";
+    let at = |needle: &str| json!({"textDocument":{"uri":main},"position":loc_at(src,needle,0)});
+    let responses = session(vec![
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":main,"text":src,"version":1}}}),
+        json!({"id":2,"method":"textDocument/definition","params":at("Point {")}),
+        json!({"id":3,"method":"textDocument/definition","params":at("Point =")}),
+        json!({"id":4,"method":"textDocument/definition","params":at("Circle")}),
+        json!({"id":5,"method":"textDocument/definition","params":at("LIMIT")}),
+        json!({"id":6,"method":"textDocument/definition","params":at("double")}),
+        json!({"id":7,"method":"textDocument/hover","params":at("LIMIT")}),
+        json!({"id":8,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let result = |id: i32| responses.iter().find(|r| r["id"] == id).unwrap()["result"].clone();
+    let place = |needle: &str, name: &str| json!({"uri":geo,"range":{"start":loc(geo_text,needle),"end":loc_at(geo_text,needle,name.len() as u64)}});
+    assert_eq!(result(2), place("Point", "Point"));
+    assert_eq!(result(3), place("Point", "Point"));
+    assert_eq!(result(4), place("Circle", "Circle"));
+    assert_eq!(result(5), place("LIMIT", "LIMIT"));
+    assert_eq!(result(6), place("double", "double"));
+    assert_eq!(result(7)["contents"]["value"], "pub const LIMIT: Int = 10");
+}
+
+#[test]
 fn members_of_same_named_types_resolve_in_their_own_module() {
     let dir = tempfile::tempdir().unwrap();
     let shape = "pub enum Shape { Circle(Int), Square(Int) }\n";

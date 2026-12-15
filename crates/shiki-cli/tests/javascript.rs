@@ -392,6 +392,7 @@ fn compare_execution_and_trap_spans() {
         "bitfields",
         "prove-bitfields",
         "layouts/main",
+        "reexports/main",
         "price",
     ] {
         compare(&root, &format!("examples/{fixture}.shiki"), true);

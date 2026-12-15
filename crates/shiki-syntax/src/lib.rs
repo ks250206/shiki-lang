@@ -127,6 +127,9 @@ pub struct Program {
     /// Integer literal tokens written with the `i64` suffix, which keep the
     /// Int type where an unsuffixed literal adopts a fixed width (ADR 0124).
     pub suffixed: Vec<Span>,
+    /// The names this module (the entry, after linking) re-exports with
+    /// `pub import` (ADR 0167), for documentation and editors.
+    pub reexports: Vec<Reexport>,
 }
 
 /// `const NAME: Type = expr` evaluated at compile time (ADR 0099).
@@ -241,8 +244,26 @@ pub struct Import {
     pub path: String,
     pub alias: Name,
     /// `import geo.shapes.{Point, origin}` (#216): the names usable without
-    /// the module prefix. The module's alias is then hidden.
+    /// the module prefix. The module's alias is then hidden. A name of
+    /// `pub import geo.{Point}` is `public`: the module re-exports it.
     pub names: Vec<Name>,
+}
+
+/// A name that `pub import geo.{Shape}` re-exports: the importing module's
+/// spelling and the original declaration it stands for.
+#[derive(Debug, Clone)]
+pub struct Reexport {
+    /// The name as written in the braces of the `pub import`.
+    pub name: Name,
+    /// The dotted path written in the `pub import`.
+    pub path: String,
+    /// The module that declares the original item, as its package names
+    /// it (`geo.core`).
+    pub module: String,
+    /// The file that declares the original item.
+    pub file: usize,
+    /// The original item's name in that file, as written there.
+    pub original: String,
 }
 
 /// An equality on an associated type of a bound (ADR 0149): in

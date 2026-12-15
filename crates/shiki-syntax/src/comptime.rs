@@ -24,6 +24,10 @@ pub(super) struct Context {
     pub consts: HashMap<String, (bool, Literal)>,
     /// This module's traits with associated functions (see [`Library`]).
     pub(super) static_traits: std::collections::HashSet<String>,
+    /// Constants and traits with associated functions that this module
+    /// re-exports with `pub import` (ADR 0167), under their own names.
+    reexported_consts: HashMap<String, (bool, Literal)>,
+    reexported_traits: std::collections::HashSet<String>,
 }
 
 // Keep the validated slot tree in the defining module. Import aliases
@@ -392,7 +396,12 @@ impl<'a> Validator<'a> {
 }
 
 impl Context {
-    pub(super) fn library(self) -> Library {
+    pub(super) fn library(mut self) -> Library {
+        // A local declaration of the same name was already rejected.
+        for (name, value) in self.reexported_consts {
+            self.consts.entry(name).or_insert(value);
+        }
+        self.static_traits.extend(self.reexported_traits);
         Library(
             Arc::new(self.macros),
             Arc::new(self.consts),
@@ -402,6 +411,20 @@ impl Context {
 
     pub(super) fn import(&mut self, alias: &str, library: &Library) {
         self.imports.insert(alias.to_string(), library.clone());
+    }
+
+    /// `pub import geo.{LIMIT, Zero}` (ADR 0167): the module exports the
+    /// constant `LIMIT` and the trait `Zero` of `library` as its own, so
+    /// that a constant of a chain of re-exports still folds while parsing
+    /// and a bound on the trait still takes a witness.
+    pub(super) fn reexport(&mut self, name: &str, library: &Library) {
+        if let Some((true, value)) = library.1.get(name) {
+            self.reexported_consts
+                .insert(name.to_owned(), (true, value.clone()));
+        }
+        if library.2.contains(name) {
+            self.reexported_traits.insert(name.to_owned());
+        }
     }
 
     /// Whether the module loader resolved this import alias.

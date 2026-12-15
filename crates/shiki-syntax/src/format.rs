@@ -181,6 +181,10 @@ pub fn format_source(source: &str) -> Fallible<String> {
         if !comment && (breaks > 0 || formatted.is_empty()) {
             line_head = word;
         }
+        // `pub import a.{X}` re-exports (ADR 0167).
+        if line_head == "pub" && word == "import" && prev == "pub" {
+            line_head = word;
+        }
         let tight = selection && (prev == "{" || word == "}");
         if word == "{" && prev == "." && line_head == "import" {
             selection = true;

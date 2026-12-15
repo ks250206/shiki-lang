@@ -591,25 +591,36 @@ fn header(p: &mut Parser<'_>) -> Fallible<(Option<String>, Vec<Import>)> {
         })?;
     }
     let mut imports = vec![];
-    while p.at("import") {
+    while p.at("import") || p.at("pub") && p.next_text() == "import" {
         p.item(true, |p| {
             let mark = p.mark();
+            // `pub import geo.{Shape}` re-exports the names it selects
+            // (ADR 0167).
+            let public = p.eat("pub");
             p.bump();
             let mut alias = p.name()?;
             let mut path = alias.text.clone();
             let mut names = vec![];
             while p.eat(".") {
+                if public && p.at("*") {
+                    return p.error(
+                        "`pub import` re-exports the names it lists; write them in braces, as in `pub import geo.{Shape, Dir}`",
+                    );
+                }
                 if p.eat("{") {
                     // `import geo.shapes.{Point, origin}` (#216): a hidden
                     // alias that no source text can spell.
                     p.nl();
                     while !p.eat("}") {
-                        let name = p.name()?;
+                        let mut name = p.name()?;
                         if p.at("as") {
-                            return p.error(
-                                "a name imported in braces cannot be renamed; import the module with `import a.b as m` and write m.Name, or import the name as it is",
-                            );
+                            return p.error(if public {
+                                "a re-exported name keeps its name: `pub import` adds no new aliases, so every importer sees one name for one item; re-export it as it is, or declare `pub type New = Old` for a type"
+                            } else {
+                                "a name imported in braces cannot be renamed; import the module with `import a.b as m` and write m.Name, or import the name as it is"
+                            });
                         }
+                        name.public = public;
                         names.push(name);
                         p.nl();
                         if p.eat("}") {
@@ -627,6 +638,15 @@ fn header(p: &mut Parser<'_>) -> Fallible<(Option<String>, Vec<Import>)> {
                 alias = p.name()?;
                 path.push('.');
                 path.push_str(&alias.text);
+            }
+            if public && names.is_empty() {
+                return Err(Diagnostic::new(
+                    "SHK-P001",
+                    alias.span,
+                    format!(
+                        "`pub import` re-exports selected names only, not a whole module; list them, as in `pub import {path}.{{Name}}`"
+                    ),
+                ));
             }
             if names.is_empty() && p.eat("as") {
                 alias = p.name()?;
@@ -673,12 +693,15 @@ fn declarations(
     module: Option<String>,
     imports: Vec<Import>,
 ) -> Fallible<Program> {
+    let mut selected = std::collections::HashMap::new();
     for import in &imports {
         for name in &import.names {
             let qualified = format!("{}::{}", import.alias.text, name.text);
             if p.meta.imports_const(&qualified) {
-                p.selected_consts.insert(name.text.clone(), qualified);
+                p.selected_consts
+                    .insert(name.text.clone(), qualified.clone());
             }
+            selected.insert(name.text.clone(), qualified);
         }
     }
     let mut traits = vec![];
@@ -798,9 +821,7 @@ fn declarations(
             let (test, testing) = p.test_attributes(&[])?;
             let public = p.eat("pub");
             if public && p.at("import") {
-                return p.error(
-                    "`pub import` (re-exporting imported names) is not supported yet; importers import the original module, or wrap the item in a pub fn or pub type alias (ADR 0150)",
-                );
+                return p.error("imports must come before other declarations");
             }
             // `ghost` and `lemma` are reserved in Edition 2026, so no existing
             // source can start a declaration with them (ADR 0074, ADR 0089).
@@ -1670,9 +1691,17 @@ fn declarations(
     derive::auto_defaults(&structs, &traits, &functions, &mut impls);
     expand_struct_bounds(&structs, &mut functions, &mut impls, &p.hoisted);
     expand_supertraits(&mut traits, &mut functions, &mut impls);
-    let statics = derive::static_traits(&traits, &|n| p.meta.imports_static_trait(n));
+    // A trait imported by name (`import geo.{Zero}`) is spelled without
+    // its module's alias.
+    let imported = |n: &str| {
+        p.meta.imports_static_trait(n)
+            || selected
+                .get(n)
+                .is_some_and(|q: &String| p.meta.imports_static_trait(q))
+    };
+    let statics = derive::static_traits(&traits, &imported);
     derive::witnesses(&traits, &mut functions, &mut impls, &|n| {
-        statics.contains(n) || p.meta.imports_static_trait(n)
+        statics.contains(n) || imported(n)
     });
     p.meta.static_traits = statics;
     consts.append(&mut p.local_consts);
@@ -1695,6 +1724,7 @@ fn declarations(
         synthetic,
         shifted: vec![],
         suffixed: std::mem::take(&mut p.suffixed),
+        reexports: vec![],
     })
 }
 

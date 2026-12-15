@@ -47,6 +47,7 @@ fn differential_execution() {
         .collect();
     assert!(!cases.is_empty());
     cases.push(root.join("examples/modules/main.shiki"));
+    cases.push(root.join("examples/reexports/main.shiki"));
     cases.push(root.join("examples/constants/main.shiki"));
     cases.push(root.join("examples/traits.shiki"));
     cases.push(root.join("examples/type_system.shiki"));

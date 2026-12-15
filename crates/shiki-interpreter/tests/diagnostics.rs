@@ -1626,9 +1626,9 @@ fn explicit_type_arguments_and_deferred_syntax_explain_themselves() {
             "integer literal 300 is out of range for U8",
         ),
         (
-            "pub import geo.{P}\nfn main() {}".into(),
+            "pub import geo\nfn main() {}".into(),
             "SHK-P001",
-            "`pub import` (re-exporting imported names) is not supported yet",
+            "`pub import` re-exports selected names only, not a whole module",
         ),
         (
             "const XS: Array[Int] = [1, 2]\nfn main() {}".into(),
