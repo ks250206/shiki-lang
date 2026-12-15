@@ -366,6 +366,7 @@ fn compare_execution_and_trap_spans() {
         "explicit-type-arguments-imported",
         "trait-method-names",
         "generic-traits",
+        "builtin-trait-impls",
         "consuming-callbacks",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);

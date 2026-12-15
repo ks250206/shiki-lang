@@ -1,0 +1,343 @@
+// Source traits implemented for built-in types (ADR 0174): scalars,
+// fixed-width integers, Array, Option, Result, Map, Set and tuples, called
+// on values, through bounds, through `dyn`, with trait-qualified calls, as
+// associated functions and through default methods. A built-in method of
+// the same name wins on a value of the built-in type (ADR 0160).
+trait Show {
+  fn show(self: Self) -> String
+
+  fn shout(self: Self) -> String {
+    self.show() + "!"
+  }
+}
+
+impl Show for Int {
+  fn show(self: Self) -> String {
+    "i" + self.to_string()
+  }
+}
+
+impl Show for F64 {
+  fn show(self: Self) -> String {
+    "f" + self.to_string()
+  }
+}
+
+impl Show for Bool {
+  fn show(self: Self) -> String {
+    if self { "yes" } else { "no" }
+  }
+}
+
+impl Show for String {
+  fn show(self: Self) -> String {
+    "'" + self + "'"
+  }
+}
+
+impl Show for Unit {
+  fn show(self: Self) -> String {
+    "unit"
+  }
+}
+
+impl[T: Show] Show for Array[T] {
+  fn show(self: Self) -> String {
+    "[" + self.iter().map(fn(x: T) { x.show() }).collect().join(" ") + "]"
+  }
+}
+
+impl[T: Show] Show for Option[T] {
+  fn show(self: Self) -> String {
+    match self {
+      Some(x) => "some " + x.show(),
+      None => "none",
+    }
+  }
+}
+
+impl[T: Show, E: Show] Show for Result[T, E] {
+  fn show(self: Self) -> String {
+    match self {
+      Ok(x) => "ok " + x.show(),
+      Err(e) => "err " + e.show(),
+    }
+  }
+}
+
+impl[K: Show, V: Show] Show for Map[K, V] {
+  fn show(self: Self) -> String {
+    let mut parts = []
+    for (k, v) in self.entries() {
+      parts = parts.push(k.show() + "=" + v.show())
+    }
+    "{" + parts.join(", ") + "}"
+  }
+}
+
+impl[T: Show] Show for Set[T] {
+  fn show(self: Self) -> String {
+    let mut parts = []
+    for x in self {
+      parts = parts.push(x.show())
+    }
+    "#{" + parts.join(", ") + "}"
+  }
+}
+
+impl[A: Show, B: Show] Show for (A, B) {
+  fn show(self: Self) -> String {
+    "<" + self.0.show() + ", " + self.1.show() + ">"
+  }
+}
+
+impl[A: Show, B: Show, C: Show] Show for (A, B, C) {
+  fn show(self: Self) -> String {
+    "<" + self.0.show() + ", " + self.1.show() + ", " + self.2.show() + ">"
+  }
+}
+
+struct Point {
+  x: Int,
+  y: Int,
+}
+
+impl Show for Point {
+  fn show(self: Self) -> String {
+    "P(" + self.x.show() + ", " + self.y.show() + ")"
+  }
+}
+
+fn describe[T: Show](x: T) -> String {
+  "<<" + x.show() + ">>"
+}
+
+// `len` and `is_empty` are also built-in methods of String and Array.
+trait Measure {
+  fn len(self: Self) -> Int
+
+  fn is_empty(self: Self) -> Bool
+
+  fn twice(self: Self) -> Int {
+    self.len() * 2
+  }
+}
+
+impl Measure for String {
+  fn len(self: Self) -> Int {
+    100
+  }
+
+  fn is_empty(self: Self) -> Bool {
+    true
+  }
+}
+
+impl[T] Measure for Array[T] {
+  fn len(self: Self) -> Int {
+    200
+  }
+
+  fn is_empty(self: Self) -> Bool {
+    true
+  }
+}
+
+fn measured[T: Measure](x: T) -> Int {
+  x.len()
+}
+
+// Each integer width and Char have their own implementation: a call on a
+// value of known type picks it on every target.
+trait Bits {
+  fn bits(self: Self) -> String
+}
+
+impl Bits for Int {
+  fn bits(self: Self) -> String {
+    "64"
+  }
+}
+
+impl Bits for U8 {
+  fn bits(self: Self) -> String {
+    "8:" + self.to_string()
+  }
+}
+
+impl Bits for I32 {
+  fn bits(self: Self) -> String {
+    "32:" + self.to_string()
+  }
+}
+
+impl Bits for Char {
+  fn bits(self: Self) -> String {
+    "21:" + self.to_string()
+  }
+}
+
+impl Bits for String {
+  fn bits(self: Self) -> String {
+    "text:" + self
+  }
+}
+
+trait Zero {
+  fn zero() -> Self
+
+  fn is_zero(self: Self) -> Bool
+}
+
+impl Zero for Int {
+  fn zero() -> Self {
+    0
+  }
+
+  fn is_zero(self: Self) -> Bool {
+    self == 0
+  }
+}
+
+impl Zero for F64 {
+  fn zero() -> Self {
+    0.0
+  }
+
+  fn is_zero(self: Self) -> Bool {
+    self == 0.0
+  }
+}
+
+impl[T] Zero for Array[T] {
+  fn zero() -> Self {
+    []
+  }
+
+  fn is_zero(self: Self) -> Bool {
+    self.is_empty()
+  }
+}
+
+impl[A: Zero, B: Zero] Zero for (A, B) {
+  fn zero() -> Self {
+    (A.zero(), B.zero())
+  }
+
+  fn is_zero(self: Self) -> Bool {
+    self.0.is_zero() && self.1.is_zero()
+  }
+}
+
+fn zeros[T: Zero](n: Int) -> Array[T] {
+  let mut out = []
+  for _ in 0..<n {
+    out = out.push(T.zero())
+  }
+  out
+}
+
+trait Conv[T] {
+  fn conv(self: Self) -> T
+}
+
+impl Conv[String] for Int {
+  fn conv(self: Self) -> String {
+    "#" + self.to_string()
+  }
+}
+
+impl Conv[F64] for Int {
+  fn conv(self: Self) -> F64 {
+    self.to_f64() / 2.0
+  }
+}
+
+trait Named {
+  fn name(self: Self) -> String
+}
+
+trait Greet: Named {
+  fn greet(self: Self) -> String {
+    "hello " + self.name()
+  }
+}
+
+impl Named for Bool {
+  fn name(self: Self) -> String {
+    if self { "T" } else { "F" }
+  }
+}
+
+impl Greet for Bool {}
+
+fn greet_all[T: Greet](xs: Array[T]) -> String {
+  xs.iter().map(fn(x: T) { x.greet() }).collect().join(", ")
+}
+
+// A method's own type parameters (ADR 0162) and associated types.
+trait Pick {
+  fn pick[U](self: Self, other: U) -> U
+}
+
+impl Pick for Int {
+  fn pick[U](self: Self, other: U) -> U {
+    other
+  }
+}
+
+trait Holder {
+  type Item
+
+  fn size(self: Self) -> Self.Item
+}
+
+impl[T] Holder for Array[T] {
+  type Item = Int
+
+  fn size(self: Self) -> Int {
+    self.len()
+  }
+}
+
+fn sizes[H: Holder[Item = Int]](xs: Array[H]) -> Int {
+  let mut sum = 0
+  for x in xs {
+    sum += x.size()
+  }
+  sum
+}
+
+fn main() effects { Console } {
+  println((5.show(), 2.5.show(), true.shout(), "hi".show(), ().show()))
+  println(([1, 2, 3].show(), Some(4).show(), Some([true]).shout()))
+  let none: Option[Int] = None
+  let bad: Result[Int, String] = Err("bad")
+  let good: Result[Int, String] = Ok(1)
+  println((none.show(), bad.show(), good.show()))
+  println(Map.new().insert(1, "a").insert(2, "b").show())
+  println(Set.new().insert("x").show())
+  println(((1, "x").show(), (1, 2.5, false).show()))
+  println((describe(42), describe([[1], [2, 3]]), describe((Point { x: 1, y: 2 }, [Some(1.5), None]))))
+  let items: Array[dyn Show] = [1, "two", Point { x: 3, y: 4 }, [5, 6], (7, Some(8))]
+  for item in items {
+    println(item.show())
+  }
+  println((Show.show(9), Show.shout([false])))
+  let show = fn(x: Int) -> String { x.show() }
+  println([1, 2].iter().map(show).collect())
+  // A built-in method of the same name wins.
+  println(("abc".len(), [1, 2].len(), "".is_empty(), [1].is_empty()))
+  println((Measure.len("abc"), Measure.len([1, 2]), Measure.is_empty([1]), "abc".twice(), [1].twice()))
+  println((measured("abc"), measured([1, 2, 3])))
+  println((7.bits(), 7u8.bits(), (-7i32).bits(), 'x'.bits(), "x".bits(), Bits.bits(255u8)))
+  let is: Array[Int] = zeros(2)
+  let fs: Array[F64] = zeros(1)
+  let pairs: Array[(Int, Array[Bool])] = zeros(1)
+  println((is, fs, pairs, Int.zero(), F64.zero().is_zero(), [0].is_zero(), (0, 0.0).is_zero()))
+  let s: String = 7.conv()
+  let f: F64 = 7.conv()
+  println((s, f, Conv[String].conv(8)))
+  println((true.greet(), greet_all([true, false])))
+  println((1.pick("a"), 1.pick[Bool](true), [1, 2].size(), sizes([[1], [2, 3]])))
+}

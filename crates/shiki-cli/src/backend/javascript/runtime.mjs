@@ -531,6 +531,18 @@ function nominal(v) {
   return v.name !== undefined && v.fields !== undefined && !EXACT_KINDS.includes(v.name);
 }
 let hookDepth = 0;
+// The dispatch key of a value for source-trait methods (ADR 0174):
+// structs and enums by name, built-in values by representation.
+function traitKey(v) {
+  switch (typeof v) {
+    case "bigint": case "number": case "string": case "boolean": case "undefined": return typeof v;
+  }
+  if (Array.isArray(v)) return "array";
+  if (v instanceof Map) return "map";
+  if (v instanceof Set) return "set";
+  if (v.tag === "@tuple") return "tuple:" + v.fields.length;
+  return v.tag !== undefined ? "variant:" + v.tag : "record:" + v.name;
+}
 function callHook(ctx, v, op, args, span, shape) {
   const owner = v?.tag !== undefined ? "variant:" + v.tag : v?.name !== undefined && v?.fields ? "record:" + v.name : null;
   const fn = owner && HOOKS.get(owner + "|" + op);
@@ -652,7 +664,9 @@ function parseDescriptor(desc) {
 }
 function callStatic(ctx, span, head, params, member, args) {
   const witnesses = params.filter(p => !/^[-0-9]/u.test(p));
-  const fn = HOOKS.get("static:" + head + "." + member);
+  // A tuple's implementations are keyed by its length (ADR 0174).
+  const owner = head === "@tuple" ? head + params.length : head;
+  const fn = HOOKS.get("static:" + owner + "." + member);
   if (!fn) fail(span, "SHK-R003", head + "." + member.replace(/^@/u, "") + " is not supported on the JavaScript target");
   return fn(ctx, ...args, ...witnesses);
 }

@@ -14,7 +14,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         .map(|(i, f)| (f.name.text.as_str(), i))
         .collect();
     let mut methods = HashMap::new();
-    let mut implementers = HashMap::<&str, HashSet<&str>>::new();
+    let mut implementers = HashMap::<&str, HashSet<String>>::new();
     // Standard-trait impls (ADR 0104): receiver methods dispatch under their
     // hook names, and every method is also callable by name.
     let mut statics = HashMap::new();
@@ -28,7 +28,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
             implementers
                 .entry(interface.text.as_str())
                 .or_default()
-                .insert(imp.target.text.as_str());
+                .insert(checked.impl_owner(imp));
         }
         for (j, f) in imp.methods.iter().enumerate() {
             let id = format!("m{i}_{j}");
@@ -326,7 +326,7 @@ struct Lower<'a> {
     /// Standard-trait impl methods by name, as `Point.@default` (ADR 0104).
     statics: HashMap<String, String>,
     /// The types that implement each trait, by its resolved name.
-    implementers: HashMap<&'a str, HashSet<&'a str>>,
+    implementers: HashMap<&'a str, HashSet<String>>,
     variants: BTreeMap<&'a str, &'a str>,
     locals: HashMap<String, String>,
     /// The ids of `let mut` locals: their reads go through `share` unless
@@ -1930,6 +1930,16 @@ impl Lower<'_> {
             self.use_method(&id, span);
             return Ok(format!("{id}($ctx, {v}, {args})"));
         }
+        // A source trait implemented for a built-in type (ADR 0174): the
+        // static type names the implementation, even where the value
+        // alone could not (`Char` and `String`, `Int` and `U8`).
+        if shiki_interpreter::is_qualified(op)
+            && let Some(owner) = ty.and_then(|t| self.checked.trait_owner(t))
+            && let Some(id) = self.methods.get(&(owner.as_str(), op)).cloned()
+        {
+            self.use_method(&id, span);
+            return Ok(format!("{id}($ctx, {v}, {args})"));
+        }
         // Calls through trait bounds and trait objects (ADR 0080) retain the
         // runtime owner. Build the dispatch table in stable order and use
         // compiler-generated IDs.
@@ -1942,6 +1952,7 @@ impl Lower<'_> {
         };
         if let Some(Ty::Param(_) | Ty::Dyn(..)) = ty {
             let mut cases = BTreeMap::new();
+            let mut builtin = false;
             for (&(owner, method), id) in &self.methods {
                 let candidate = match object {
                     Some(owners) => owners.is_some_and(|o| o.contains(owner)),
@@ -1951,6 +1962,16 @@ impl Lower<'_> {
                     if self.used_methods.insert(id.clone()) {
                         let caller = self.current.clone();
                         self.origin.entry(id.clone()).or_insert((caller, span));
+                    }
+                    // A built-in owner is keyed by its JavaScript
+                    // representation (ADR 0174); the checker admits one
+                    // implementer per representation here.
+                    if let Some(keys) = builtin_keys(owner) {
+                        builtin = true;
+                        for key in keys {
+                            cases.insert(key, id);
+                        }
+                        continue;
                     }
                     // Record type names and enum constructor names are in
                     // different namespaces and can have the same spelling.
@@ -1970,9 +1991,12 @@ impl Lower<'_> {
                     .map(|(key, id)| format!("[{}]: {id}", quote(key)))
                     .collect::<Vec<_>>()
                     .join(", ");
-                return Ok(format!(
-                    "({{{fields}}})[{v}.tag ? 'variant:' + {v}.tag : 'record:' + {v}.name]($ctx, {v}, {args})"
-                ));
+                let key = if builtin {
+                    format!("traitKey({v})")
+                } else {
+                    format!("{v}.tag ? 'variant:' + {v}.tag : 'record:' + {v}.name")
+                };
+                return Ok(format!("({{{fields}}})[{key}]($ctx, {v}, {args})"));
             }
         }
         // Vectors and matrices are arrays and arrays of rows (ADR 0107).
@@ -3048,5 +3072,30 @@ fn narrow_shape(ty: &Ty) -> Option<String> {
             })
         }
         _ => None,
+    }
+}
+
+/// The `traitKey` values of the runtime owner of a built-in type
+/// (ADR 0174), or `None` for a struct or enum. Integers share `BigInt`
+/// and `Char` and `String` share strings, so each such owner takes the
+/// key of its representation.
+fn builtin_keys(owner: &str) -> Option<Vec<String>> {
+    let key = |k: &str| Some(vec![k.to_owned()]);
+    match owner {
+        "Int" => key("bigint"),
+        _ if Width::named(owner).is_some() => key("bigint"),
+        "F64" => key("number"),
+        "String" | "Char" => key("string"),
+        "Bool" => key("boolean"),
+        "Unit" => key("undefined"),
+        "Array" => key("array"),
+        "Map" => key("map"),
+        "Set" => key("set"),
+        "Option" => Some(vec!["variant:Some".into(), "variant:None".into()]),
+        "Result" => Some(vec!["variant:Ok".into(), "variant:Err".into()]),
+        _ => {
+            let n = owner.strip_prefix(TUPLE)?.parse::<usize>().ok()?;
+            key(&format!("tuple:{n}"))
+        }
     }
 }
