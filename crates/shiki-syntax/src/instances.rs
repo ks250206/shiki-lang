@@ -213,9 +213,28 @@ pub fn expand_generic_traits(p: &mut Program) -> Fallible<()> {
         .map(|(range, _)| range.end)
         .chain(p.shifted.iter().map(|(range, _)| range.end))
         .fold(Span::SYNTHETIC, usize::max);
+    // Each instance copies its template's default bodies: the copies are
+    // charged before they are made, so that many small impls of a template
+    // with a large default fail fast.
+    let mut weights: HashMap<usize, Weight> = HashMap::new();
+    let mut copied = Weight::default();
     for (t, args, name) in wanted {
         if existing.contains(&name) {
             continue;
+        }
+        let weight = *weights
+            .entry(t)
+            .or_insert_with(|| Weight::of(&mut p.templates[t].defaults));
+        copied.nodes += weight.nodes;
+        copied.text += weight.text;
+        if copied.nodes > MAX_COPIED_NODES || copied.text > MAX_COPIED_TEXT {
+            return Err(Diagnostic::new(
+                "SHK-C002",
+                p.templates[t].name.span,
+                format!(
+                    "the instances of generic traits copy their default bodies, and together they may copy at most {MAX_COPIED_NODES} syntax nodes and 64 MiB of text; move a large default body into a function that the defaults call (ADR 0161)"
+                ),
+            ));
         }
         let mut instance = instantiate(&p.templates[t], &args, &name);
         let seen = instances
@@ -349,14 +368,71 @@ fn move_default(
     respan_expr(&mut d.body, &mut shift);
 }
 
-fn respan_pattern(p: &mut Pattern, f: &mut impl FnMut(&mut Span)) {
-    f(&mut p.span);
+/// The most syntax nodes the instances of generic traits may copy from
+/// their templates' default bodies together.
+const MAX_COPIED_NODES: usize = 1 << 21;
+
+/// The most bytes of literal text those copies may hold together.
+const MAX_COPIED_TEXT: usize = 1 << 26;
+
+/// The size of a copy of default bodies: its syntax nodes, counted by
+/// their spans, and the bytes of its String literals.
+#[derive(Clone, Copy, Default)]
+struct Weight {
+    nodes: usize,
+    text: usize,
+}
+
+impl Weight {
+    fn of(defaults: &mut [Function]) -> Self {
+        let mut w = Self::default();
+        for d in defaults {
+            for e in d
+                .requires
+                .iter_mut()
+                .chain(&mut d.ensures)
+                .chain(&mut d.decreases)
+                .chain([&mut d.body])
+            {
+                respan_expr(e, &mut w);
+            }
+        }
+        w
+    }
+}
+
+impl Respan for Weight {
+    fn span(&mut self, _: &mut Span) {
+        self.nodes += 1;
+    }
+    fn lit(&mut self, l: &Literal) {
+        if let Literal::String(s) = l {
+            self.text += s.len();
+        }
+    }
+}
+
+/// What a walk over the spans of a copied body sees: every span, and the
+/// literals, whose text a copy duplicates.
+trait Respan {
+    fn span(&mut self, s: &mut Span);
+    fn lit(&mut self, _: &Literal) {}
+}
+
+impl<F: FnMut(&mut Span)> Respan for F {
+    fn span(&mut self, s: &mut Span) {
+        self(s);
+    }
+}
+
+fn respan_pattern(p: &mut Pattern, f: &mut impl Respan) {
+    f.span(&mut p.span);
     match &mut p.kind {
-        PatKind::Bind(n) | PatKind::At(n, _) | PatKind::Variant(n, _) => f(&mut n.span),
+        PatKind::Bind(n) | PatKind::At(n, _) | PatKind::Variant(n, _) => f.span(&mut n.span),
         PatKind::Struct(n, fields, _) => {
-            f(&mut n.span);
+            f.span(&mut n.span);
             for (field, _) in fields {
-                f(&mut field.span);
+                f.span(&mut field.span);
             }
         }
         _ => {}
@@ -366,18 +442,18 @@ fn respan_pattern(p: &mut Pattern, f: &mut impl FnMut(&mut Span)) {
     }
 }
 
-fn respan_spec(spec: &mut LoopSpec, f: &mut impl FnMut(&mut Span)) {
+fn respan_spec(spec: &mut LoopSpec, f: &mut impl Respan) {
     if let Some(label) = &mut spec.label {
-        f(&mut label.span);
+        f.span(&mut label.span);
     }
     for e in spec.invariants.iter_mut().chain(&mut spec.decreases) {
         respan_expr(e, f);
     }
 }
 
-fn respan_expr(e: &mut Expr, f: &mut impl FnMut(&mut Span)) {
+fn respan_expr(e: &mut Expr, f: &mut impl Respan) {
     use ExprKind::*;
-    f(&mut e.span);
+    f.span(&mut e.span);
     match &mut e.kind {
         Block(stmts, tail) => {
             for s in stmts {
@@ -387,14 +463,14 @@ fn respan_expr(e: &mut Expr, f: &mut impl FnMut(&mut Span)) {
                         respan_expr(value, f);
                     }
                     Statement::Let { name, value, .. } => {
-                        f(&mut name.span);
+                        f.span(&mut name.span);
                         respan_expr(value, f);
                     }
                     Statement::Assign(name, path, _, value) => {
-                        f(&mut name.span);
+                        f.span(&mut name.span);
                         for step in path {
                             match step {
-                                Place::Field(n) => f(&mut n.span),
+                                Place::Field(n) => f.span(&mut n.span),
                                 Place::Index(i) => respan_expr(i, f),
                             }
                         }
@@ -436,28 +512,28 @@ fn respan_expr(e: &mut Expr, f: &mut impl FnMut(&mut Span)) {
             }
         }
         Struct(c, fields) | Validated(c, fields) | DefaultStruct(c, fields) => {
-            f(&mut c.name.span);
+            f.span(&mut c.name.span);
             for (n, v) in fields {
-                f(&mut n.span);
+                f.span(&mut n.span);
                 respan_expr(v, f);
             }
         }
         Update(c, fields, base) => {
-            f(&mut c.name.span);
+            f.span(&mut c.name.span);
             for (n, v) in fields {
-                f(&mut n.span);
+                f.span(&mut n.span);
                 respan_expr(v, f);
             }
             respan_expr(base, f);
         }
         Call(c, args) => {
-            f(&mut c.name.span);
+            f.span(&mut c.name.span);
             args.iter_mut().for_each(|a| respan_expr(a, f));
         }
         Array(args) => args.iter_mut().for_each(|a| respan_expr(a, f)),
         Method(v, n, args) => {
             respan_expr(v, f);
-            f(&mut n.span);
+            f.span(&mut n.span);
             args.iter_mut().for_each(|a| respan_expr(a, f));
         }
         Apply(v, args) => {
@@ -471,30 +547,31 @@ fn respan_expr(e: &mut Expr, f: &mut impl FnMut(&mut Span)) {
         Closure(c) => {
             let c = std::sync::Arc::make_mut(c);
             for (n, _) in &mut c.params {
-                f(&mut n.span);
+                f.span(&mut n.span);
             }
             respan_expr(&mut c.body, f);
         }
         Quantifier(_, n, _, body) => {
-            f(&mut n.span);
+            f.span(&mut n.span);
             respan_expr(body, f);
         }
         Field(x, n) => {
             respan_expr(x, f);
-            f(&mut n.span);
+            f.span(&mut n.span);
         }
         Break(label, value) => {
             if let Some(l) = label {
-                f(&mut l.span);
+                f.span(&mut l.span);
             }
             if let Some(v) = value {
                 respan_expr(v, f);
             }
         }
-        Continue(Some(l)) => f(&mut l.span),
-        Var(n) => f(&mut n.span),
+        Continue(Some(l)) => f.span(&mut l.span),
+        Var(n) => f.span(&mut n.span),
         Construct(_, x, _) | Unary(_, x) | Try(x) | Return(Some(x)) => respan_expr(x, f),
-        Continue(None) | Lit(_) | Return(None) => {}
+        Lit(l) => f.lit(l),
+        Continue(None) | Return(None) => {}
     }
 }
 

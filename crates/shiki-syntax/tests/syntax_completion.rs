@@ -794,3 +794,33 @@ fn uses_of_large_constants_are_bounded() {
     let d = parse(&source).unwrap_err();
     assert!(d.message.contains("524288 elements"), "{}", d.message);
 }
+
+#[test]
+fn instances_of_generic_traits_copy_bounded_defaults() {
+    // Every instance copies the template's default bodies (ADR 0161): many
+    // small impls of a template with a large default fail before the
+    // copies exhaust memory.
+    let mut source = format!(
+        "const S: String = \"{}\"\nconst A0: Array[String] = [S, S]\n",
+        "x".repeat(60 * 1024)
+    );
+    for i in 1..=6 {
+        let ty = format!("{}String{}", "Array[".repeat(i + 1), "]".repeat(i + 1));
+        source.push_str(&format!("const A{i}: {ty} = [A{0}, A{0}]\n", i - 1));
+    }
+    let ty = format!("{}String{}", "Array[".repeat(7), "]".repeat(7));
+    source.push_str(&format!(
+        "struct P {{}}\ntrait Bomb[T] {{\n  fn big(self: Self) -> {ty} {{ A6 }}\n}}\n"
+    ));
+    for i in 0..250 {
+        source.push_str(&format!("struct X{i} {{}}\nimpl Bomb[X{i}] for P {{}}\n"));
+    }
+    source.push_str("fn main() {}\n");
+    let d = parse(&source).unwrap_err();
+    assert_eq!(d.code, "SHK-C002", "{d:?}");
+    assert!(
+        d.message.contains("instances of generic traits"),
+        "{}",
+        d.message
+    );
+}
