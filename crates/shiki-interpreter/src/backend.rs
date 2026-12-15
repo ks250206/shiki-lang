@@ -821,9 +821,10 @@ impl Lower<'_> {
                         self.expr(rhs)
                     ),
                     crate::eval::SelfMut::Method(method, args) if args.len() == 2 => format!(
-                        "{{let k={};let v={};match &{id}{{V::Map(..)=>{{{id}.map_insert_in_place(k,v,{:?})?;}},V::EnumMap(..)=>{{{id}.enum_map_set_in_place(k,v,{:?})?;}},V::Array(..) if {method:?}==\"insert\"=>{{{id}.insert_in_place(&k,v,{:?})?;}},_=>{{{id}=method({id}.clone(),{method:?},vec![k,v],d,{:?})?;}}}}}}",
+                        "{{let k={};let v={};match &{id}{{V::Map(..)=>{{{id}.map_insert_in_place(k,v,{:?})?;}},V::EnumMap(..)=>{{{id}.enum_map_set_in_place(k,v,{:?})?;}},V::Array(..) if {method:?}==\"insert\"=>{{{id}.insert_in_place(&k,v,{:?})?;}},V::Array(..) if {method:?}==\"set\"=>{{{id}.replace_index(k,v,{:?})?;}},_=>{{{id}=method({id}.clone(),{method:?},vec![k,v],d,{:?})?;}}}}}}",
                         self.expr(&args[0]),
                         self.expr(&args[1]),
+                        rhs.span,
                         rhs.span,
                         rhs.span,
                         rhs.span,

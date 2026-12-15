@@ -113,6 +113,32 @@ fn main() effects { Console } {
 
 `reverse` は逆順の配列を、`concat` と `extend` は後ろに別の配列を連結した配列を返します。元の値は変わりません。
 
+```shiki
+fn main() effects { Console } {
+  let xs = [3, 8, 1, 9, 4, 8]
+  println(xs.retain(fn(x: Int) { x > 3 }))
+  println((xs.starts_with([3, 8]), xs.ends_with([8]), xs.last_index_of(8)))
+  println(xs.chunks_exact(4))
+  println((xs.dedup_by_key(fn(x: Int) { x % 2 }), xs.unique_by_key(fn(x: Int) { x % 3 })))
+  println(xs.set(0, 0).join(", "))
+}
+```
+
+```text title="実行結果"
+[8, 9, 4, 8]
+(true, true, Some(5))
+[[3, 8, 1, 9]]
+([3, 8, 1, 4], [3, 8, 1])
+0, 8, 1, 9, 4, 8
+```
+
+- `retain(p)` は `p` が `true` を返す要素だけを残した配列を返します。`p` は呼び出しの中で使い終えるので、エフェクトを持つ関数も渡せます。
+- `starts_with(ys)` と `ends_with(ys)` は先頭・末尾が `ys` と `==` で一致するかを調べます。空の配列はどの配列の先頭にも一致します。`last_index_of(x)` は最後に現れた位置です。
+- `chunks_exact(n)` は `chunks(n)` と同じく区切りますが、長さが `n` に足りない末尾は捨てます。`n` は1以上です。
+- `dedup_by_key(f)` は `f` の値が連続して等しい要素をまとめ、`unique_by_key(f)` は `f` の値が初めて現れた要素だけを残します。キーは `==` で比べます（`F64` の NaN はどれとも等しくありません）。
+- `set(i, x)` は位置 `i` を `x` にした配列を返し、`xs[i] = x` と同じく範囲外は `SHK-R007` です。`xs = xs.set(i, x)` は他から参照されていなければその場で書き換えます。
+- `join(sep)` は `Array[String]` のほか、`Char`、`Int`、`F64`、`Bool` の配列にも使えます。要素は `println` と同じ表記になります。
+
 ## 配列全体をまとめて計算する
 
 `Array[F64]` の `add`、`sub`、`mul`、`div` は同じ位置の要素どうしを計算します。`scale(k)` は全要素に k を掛け、`add_scaled(k, b)` は `a[i] + k * b[i]` を計算します。`shift(k, fill)` は位置 i に `a[i + k]` を置き、範囲外を `fill` で埋めます。`Array[Bool]` の `select(a, b)` は、真の位置で a、偽の位置で b の要素を選びます。
@@ -289,9 +315,10 @@ fn main() effects { Console } {
 | 上位・下位 `k` 件 | `top_k(k)`、`bottom_k(k)`、`top_k_by_key(k, f)`、`bottom_k_by_key(k, f)` | 同じ名前（1回の走査で `k` 件だけ保持し、配列を返す） |
 | 条件で2つに分ける | `partition(p)` | `partition(p)`（走査して配列の組を返す） |
 | 連続する同じキーをまとめる | `group_by_key(f)` | `group_by_key(f)`（走査して配列を返す） |
-| 重複を除く | `dedup()`、`unique()` | ―（`collect()` してから） |
-| 部分配列に区切る | `windows(n)`、`chunks(n)` | ―（`collect()` してから） |
-| 探す | `contains(x)`、`index_of(x)` | `any`、`all`、`find`、`position`、`find_map` |
+| 重複を除く | `dedup()`、`unique()`、`dedup_by_key(f)`、`unique_by_key(f)` | ―（`collect()` してから） |
+| 部分配列に区切る | `windows(n)`、`chunks(n)`、`chunks_exact(n)` | ―（`collect()` してから） |
+| 条件で残す | `retain(p)` | `filter(p)`（遅延） |
+| 探す | `contains(x)`、`index_of(x)`、`last_index_of(x)`、`starts_with(ys)`、`ends_with(ys)` | `any`、`all`、`find`、`position`、`find_map` |
 | 集約する | ―（`iter()` してから） | `sum`、`product`、`min`、`max`、`min_by`、`max_by`、`min_by_key`、`max_by_key`、`fold`、`reduce`、`try_fold` |
 | 要素ごとに処理する | `for x in xs` | `for_each(f)`、`for x in it` |
 | 相手の型へ変える | `iter()` | `collect()`、`to_sorted_set()`、`to_sorted_map()`、`collect_string()` |

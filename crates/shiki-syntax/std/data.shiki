@@ -2,6 +2,10 @@ module std.data
 
 import std.text as txt
 
+// Cells in one table, a join result or an aggregate (ADR 0144; 65,536
+// before). Every operation is linear or n log n in the cell count.
+const MAX_CELLS: Int = 1048576
+
 pub struct Series[T] {
   pub name: String,
   pub nullable: Bool,
@@ -64,8 +68,8 @@ fn trusted_frame(columns: Array[Column]) -> Result[DataFrame, String] {
     Floats(s) => s.values.len(),
     Bools(s) => s.values.len(),
   }
-  if n > 65536 / columns.len() {
-    return Err("table exceeds 65536 cells")
+  if n > MAX_CELLS / columns.len() {
+    return Err("table exceeds 1048576 cells")
   }
   let mut names: Set[String] = Set.new()
   let mut fields: Array[Field] = []
@@ -101,8 +105,8 @@ pub fn frame(columns: Array[Column]) -> Result[DataFrame, String] {
     Floats(s) => s.values.len(),
     Bools(s) => s.values.len(),
   }
-  if n > 65536 / columns.len() {
-    return Err("table exceeds 65536 cells")
+  if n > MAX_CELLS / columns.len() {
+    return Err("table exceeds 1048576 cells")
   }
   let mut names: Set[String] = Set.new()
   let mut fields: Array[Field] = []
@@ -436,14 +440,14 @@ fn join(left: DataFrame, right: DataFrame, key: String, outer: Bool) -> Result[D
         }
       }
       let mut n = 0
-      let cap = 65536 / width
+      let cap = MAX_CELLS / width
       for value in a {
         let matches = match value {
           Some(k) => index.get(k).unwrap_or((-1, 0)).1,
           None => 0,
         }
         n += if matches == 0 && outer { 1 } else { matches }
-        if n > cap { return Err("join exceeds 65536 cells") }
+        if n > cap { return Err("join exceeds 1048576 cells") }
       }
       for i in 0..<a.len() {
         let before = li.len()
@@ -488,14 +492,14 @@ fn join(left: DataFrame, right: DataFrame, key: String, outer: Bool) -> Result[D
         }
       }
       let mut n = 0
-      let cap = 65536 / width
+      let cap = MAX_CELLS / width
       for value in a {
         let matches = match value {
           Some(k) => index.get(k).unwrap_or((-1, 0)).1,
           None => 0,
         }
         n += if matches == 0 && outer { 1 } else { matches }
-        if n > cap { return Err("join exceeds 65536 cells") }
+        if n > cap { return Err("join exceeds 1048576 cells") }
       }
       for i in 0..<a.len() {
         let before = li.len()
@@ -721,7 +725,7 @@ pub fn group_by(df: DataFrame, key: String) -> Result[Groups, String] {
               Some(b) => { buckets = buckets.push(b) },
               None => {
                 let b = first_vals.len()
-                if b >= 32768 { return Err("aggregate exceeds 65536 cells") }
+                if b >= MAX_CELLS / 2 { return Err("aggregate exceeds 1048576 cells") }
                 index = index.insert(k, b)
                 first_vals = first_vals.push(Some(k))
                 buckets = buckets.push(b)
@@ -746,7 +750,7 @@ pub fn group_by(df: DataFrame, key: String) -> Result[Groups, String] {
               Some(b) => { buckets = buckets.push(b) },
               None => {
                 let b = first_vals.len()
-                if b >= 32768 { return Err("aggregate exceeds 65536 cells") }
+                if b >= MAX_CELLS / 2 { return Err("aggregate exceeds 1048576 cells") }
                 index = index.insert(k, b)
                 first_vals = first_vals.push(Some(k))
                 buckets = buckets.push(b)
@@ -1307,8 +1311,8 @@ pub fn agg(g: Groups, specs: Array[(String, Aggregate)]) -> Result[DataFrame, St
     return Err("expected 1..63 aggregations")
   }
   // Fail before scanning the table once per aggregation.
-  if g.size > 65536 / (specs.len() + 1) {
-    return Err("aggregate exceeds 65536 cells")
+  if g.size > MAX_CELLS / (specs.len() + 1) {
+    return Err("aggregate exceeds 1048576 cells")
   }
   let mut columns: Array[Column] = [g.key]
   for spec in specs {

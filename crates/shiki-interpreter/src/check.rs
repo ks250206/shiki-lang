@@ -1720,6 +1720,9 @@ fn eager_callbacks(ty: &Ty, method: &str) -> bool {
         Ty::Array(_) => matches!(
             method,
             "sort_by"
+                | "retain"
+                | "dedup_by_key"
+                | "unique_by_key"
                 | "sort_by_key"
                 | "binary_search_by_key"
                 | "partition"
@@ -5127,8 +5130,10 @@ impl Checker<'_> {
                 match (&ty, name.text.as_str()) {
                     (
                         Array(t),
-                        "dedup" | "unique" | "contains" | "index_of" | "is_permutation_of",
-                    ) => {
+                        "dedup" | "unique" | "contains" | "index_of" | "is_permutation_of"
+                        | "starts_with" | "ends_with" | "last_index_of",
+                    )
+                    | (Ty::Map(_, t), "contains_value") => {
                         self.comparisons.push((name.span, *t.clone()));
                     }
                     (
@@ -5142,7 +5147,7 @@ impl Checker<'_> {
                     (Ty::Iterator(t), "to_min_heap" | "to_max_heap") => {
                         self.heap_keys.push((name.span, *t.clone()));
                     }
-                    (Ty::Iterator(t), "to_sorted_set") => {
+                    (Ty::Iterator(t), "to_sorted_set" | "counts") => {
                         self.keys.push((name.span, *t.clone(), true));
                     }
                     (Ty::Iterator(_), "to_sorted_map") => {
@@ -5588,6 +5593,27 @@ impl Checker<'_> {
                 {
                     return Err(shifted_temperature(unit, side.span));
                 }
+            }
+        }
+        // A tensor combines with an F64 scalar element by element (#222).
+        // Only the commutative operators take the scalar on the left, so the
+        // result never depends on operand order.
+        let tensor = |t: &Ty| matches!(t, Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..));
+        if tensor(&a) && b == Ty::F64 && matches!(op, "+" | "-" | "*" | "/") {
+            return Ok(a);
+        }
+        if a == Ty::F64 && tensor(&b) {
+            if matches!(op, "+" | "*") {
+                return Ok(b);
+            }
+            if matches!(op, "-" | "/") {
+                return Err(Diagnostic::new(
+                    "SHK-T009",
+                    left.span,
+                    format!(
+                        "cannot compute F64 {op} {b}; write the tensor on the left, as in t * -1.0 + k"
+                    ),
+                ));
             }
         }
         if let Ty::Numeric(Numeric::Quantity(x)) = &a {

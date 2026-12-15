@@ -1,0 +1,41 @@
+// strftime-style text, fractions up to 9 digits and the range limit (ADR 0144).
+// Not in the JavaScript fixture list: std.time is SHK-B001 there.
+import std.time
+
+fn show(r: Result[time.Local, String]) -> String {
+  match r {
+    Ok(time.Gap) => "gap"
+    Ok(time.Unique(t)) => "unique " + t.format_millis("UTC").unwrap_or("?")
+    Ok(time.Fold(a, b)) => "fold " + a.format("UTC").unwrap_or("?") + " " + b.format("UTC").unwrap_or("?")
+    Err(e) => "error: " + e
+  }
+}
+
+fn main() effects { Console } {
+  println(time.parse("2024-02-29T12:00:00.123456789Z").map(fn(t: time.Timestamp) { t.millis }))
+  println(time.parse("1969-12-31T23:59:59.9999Z").map(fn(t: time.Timestamp) { t.millis }))
+  println(time.parse("2024-02-29T12:00:00.1234567891Z"))
+  println(time.parse("9999-12-30T22:00:00.999Z").map(fn(t: time.Timestamp) { t.millis }))
+  println(time.parse("9999-12-31T23:59:59Z"))
+  println(time.parse("0000-01-01T00:00:00+01:00"))
+  println(time.parse("2023-02-30T00:00:00Z"))
+  println(time.resolve("2024-03-10T02:30:00.5", "America/New_York").map(fn(l: time.Local) { l == time.Gap }))
+  let t = time.parse("2024-07-14T17:31:59.041Z").unwrap()
+  println(t.format_with("%Y/%m/%d %H:%M:%S.%3f %z %Z %a %A %b %B %j %e %I%p %P %F %T %R %y %%", "Asia/Tokyo"))
+  println(t.format_with("%s %f %.f %.3f %:z", "America/New_York"))
+  println(t.format_with("%Q", "UTC"))
+  println(t.format_with("%-d", "UTC"))
+  println(show(time.parse_with("Mon, 15 Jul 2024 16:24:59 -0400", "%a, %d %b %Y %T %z", "UTC")))
+  println(show(time.parse_with("2024-07-15 16:24", "%F %H:%M", "Asia/Tokyo")))
+  println(show(time.parse_with("2024-03-10 02:30", "%F %H:%M", "America/New_York")))
+  println(show(time.parse_with("2024-11-03 01:30", "%F %H:%M", "America/New_York")))
+  println(show(time.parse_with("15/07/2024", "%d/%m/%Y", "UTC")))
+  println(show(time.parse_with("1721060699", "%s", "UTC")))
+  println(show(time.parse_with("2024-07-15 EDT", "%F %Z", "UTC")))
+  println(show(time.parse_with("Tue, 15 Jul 2024", "%a, %d %b %Y", "UTC")))
+  println(show(time.parse_with("2024-07-15 12:00:00.123456", "%F %T.%f", "UTC")))
+  println(show(time.parse_with("9999-12-31 23:00 +0000", "%F %H:%M %z", "UTC")))
+  println(show(time.parse_with("9999-12-31 23:00", "%F %H:%M", "UTC")))
+  println(show(time.parse_with("2024-07", "%Y-%m", "UTC")))
+  println(show(time.parse_with("2024-07-15", "%F", "Nowhere/Zone")))
+}

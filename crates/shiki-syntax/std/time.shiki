@@ -105,6 +105,18 @@ pub fn format_millis(t: Timestamp, zone: String) -> Result[String, String] {
   Calendar.format_millis(t.millis, zone)
 }
 
+// strftime-style text in a zone. The supported directives are listed in the
+// time guide; others are an error (ADR 0144).
+pub fn format_with(t: Timestamp, pattern: String, zone: String) -> Result[String, String] {
+  Calendar.strftime(t.millis, zone, pattern)
+}
+
+// strptime-style parsing. With %z, %:z or %s in the pattern the text names
+// one instant; otherwise the local time is resolved in `zone` like `resolve`.
+pub fn parse_with(text: String, pattern: String, zone: String) -> Result[Local, String] {
+  local_of(Calendar.strptime(text, pattern, zone)?)
+}
+
 pub fn parts_in_zone(t: Timestamp, zone: String) -> Result[DateTimeParts, String] {
   let (y, m, d, h, min, s, ms) = Calendar.parts(t.millis, zone)?
   Ok(DateTimeParts { year: y, month: m, day: d, hour: h, minute: min, second: s, millis: ms })
@@ -151,8 +163,8 @@ pub fn sub(t: Timestamp, delta: Duration) -> Result[Timestamp, String] {
   from_millis(t.millis.checked_sub(delta.millis).ok_or("timestamp overflow")?)
 }
 
-pub fn resolve(local: String, zone: String) -> Result[Local, String] {
-  let values = Calendar.resolve(local, zone)?
+// No instant (a gap), one, or the earlier and later instants of a fold.
+fn local_of(values: Array[Int]) -> Result[Local, String] {
   if values.len() == 0 {
     return Ok(Gap)
   }
@@ -161,6 +173,10 @@ pub fn resolve(local: String, zone: String) -> Result[Local, String] {
     return Ok(Unique(first))
   }
   Ok(Fold(first, from_millis(values[1])?))
+}
+
+pub fn resolve(local: String, zone: String) -> Result[Local, String] {
+  local_of(Calendar.resolve(local, zone)?)
 }
 
 pub fn to_date(t: Timestamp, zone: String) -> Result[Date, String] {
@@ -246,5 +262,6 @@ impl Timestamp {
   pub fn format(self: Self, zone: String) -> Result[String, String] { format(self, zone) }
   pub fn format_millis(self: Self, zone: String) -> Result[String, String] { format_millis(self, zone) }
   pub fn parts_in_zone(self: Self, zone: String) -> Result[DateTimeParts, String] { parts_in_zone(self, zone) }
+  pub fn format_with(self: Self, pattern: String, zone: String) -> Result[String, String] { format_with(self, pattern, zone) }
   pub fn to_date(self: Self, zone: String) -> Result[Date, String] { to_date(self, zone) }
 }

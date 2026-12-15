@@ -34,7 +34,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 
 **ブロードキャスト**は末尾の軸から形状を比較します。長さが同じか、一方が 1 なら計算できます。足りない軸の長さは 1 として扱います。例の `bias` を `np.broadcast_to(bias, [3, 2])?` で明示的に広げると、ストライドは `[0, 1]` になります。どの行でも同じ 2 要素を読みます。
 
-`np.at(y, [1, 0])?` は 12、`np.values(y)` は行優先の `[13, 26, 12, 25, 11, 24]` です。`np.reshape(y, [6])?` で 1 次元にできます。`NDArray` のメソッド形式（`y.at([1, 0])?`、`y.reshape([6])?`、`y.transpose()?`、`y.slice_range(np.SliceRange { axis: 0, start: 2, stop: -1, step: -1 })?`、`y.to_values()`）を推奨します。要素数の変更や範囲外の添字は `Err` になります。`std.numpy` は実行時に形状を検査する CPU 用の F64 配列です。最大 16 軸、65,536 要素です。固定形状と微分を使う場合は [Tensor と勾配](../tensor-grad/) も参照してください。
+`np.at(y, [1, 0])?` は 12、`np.values(y)` は行優先の `[13, 26, 12, 25, 11, 24]` です。`np.reshape(y, [6])?` で 1 次元にできます。`NDArray` のメソッド形式（`y.at([1, 0])?`、`y.reshape([6])?`、`y.transpose()?`、`y.slice_range(np.SliceRange { axis: 0, start: 2, stop: -1, step: -1 })?`、`y.to_values()`）を推奨します。要素数の変更や範囲外の添字は `Err` になります。`std.numpy` は実行時に形状を検査する CPU 用の F64 配列です。最大 16 軸、1,048,576 要素です。固定形状と微分を使う場合は [Tensor と勾配](../tensor-grad/) も参照してください。
 
 ### 行列積と軸ごとの集計
 
@@ -112,7 +112,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 
 引用符のない空欄だけが欠損です。`""` は長さ0の文字列です。欠損以外の全行を確認し、整数だけなら `Int`、小数や指数を含む有限の数値なら `F64`、`true` と `false` なら `Bool` と推定します。値がない列や数値と文字列が混ざった列では元の文字列を残します。整数と小数が混在し、絶対値が 2⁵³ を超える整数がある場合も、丸めを避けるため文字列のままにします。
 
-タブ区切りで小数点がカンマの場合は `data.read_csv_with(text, '\t', ',')` を使います。上限は 4 MiB、64列、見出しを除いて合計 65,536 セルです。番号の先頭のゼロを残すなど、変換の型を指定したいときは [構造体を使った CSV 読み込み](../data-exchange/) を選べます。`Csv.columns(text, '\t')` なら推定前の各列を `Result[Array[(String, Array[Option[String]])], String]` として受け取れます。
+タブ区切りで小数点がカンマの場合は `data.read_csv_with(text, '\t', ',')` を使います。上限は 4 MiB、64列、見出しを除いて合計 1,048,576 セルです。表の作成、結合、集計の結果も同じ 1,048,576 セルまでです。番号の先頭のゼロを残すなど、変換の型を指定したいときは [構造体を使った CSV 読み込み](../data-exchange/) を選べます。`Csv.columns(text, '\t')` なら推定前の各列を `Result[Array[(String, Array[Option[String]])], String]` として受け取れます。
 
 ### 順序を保ちながら集計する
 
