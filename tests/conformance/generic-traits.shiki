@@ -44,6 +44,7 @@ trait Container {
 struct P { x: Int, y: Int }
 struct Celsius { v: F64 }
 struct Bag { items: Array[Int] }
+struct Wrap[T] { inner: T }
 
 impl Pick[String] for P {
   fn elems(self: Self) -> Array[String] { [self.x.to_string(), self.y.to_string()] }
@@ -68,6 +69,12 @@ impl Conv[F64] for Celsius {
 
 impl Build[Int] for P {
   fn build(v: Int) -> Self { P { x: v, y: v } }
+}
+
+// A generic type inherits a default method that has its own type
+// parameter.
+impl[T] Pick[Int] for Wrap[T] {
+  fn elems(self: Self) -> Array[Int] { [7] }
 }
 
 impl Container for Bag {
@@ -124,4 +131,6 @@ fn main() effects { Console } {
   let empty = Bag { items: [] }
   println((describe(empty), product(empty), empty.tagged(true)))
   println((p.first(), b.first(), empty.first(), p.wrap(1.5), b.wrap('c')))
+  let w = Wrap { inner: "x" }
+  println((w.first(), w.wrap(true), Wrap { inner: 2 }.wrap("y")))
 }

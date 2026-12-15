@@ -53,6 +53,8 @@ struct Context<'a> {
     dyn_coercions: &'a HashMap<Span, (Ty, Ty)>,
     /// Standard-trait elaborations (ADR 0104), by source expression address.
     rewrites: &'a HashMap<usize, Expr>,
+    /// The rewrites that only rename a call of a source method.
+    source_calls: &'a HashSet<usize>,
 }
 
 /// What one body does: its first allocating operation, in source order,
@@ -65,6 +67,7 @@ struct Facts {
 
 /// Diagnostics for every `@no_alloc` function or trait method that the
 /// program breaks, sorted by position. Empty when nothing is annotated.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check(
     program: &Program,
     globals: &Globals<'_>,
@@ -73,6 +76,7 @@ pub(super) fn check(
     captures: &HashMap<Span, HashSet<String>>,
     dyn_coercions: &HashMap<Span, (Ty, Ty)>,
     rewrites: &HashMap<usize, Expr>,
+    source_calls: &HashSet<usize>,
 ) -> Vec<Diagnostic> {
     let annotated_trait = program
         .traits
@@ -143,6 +147,7 @@ pub(super) fn check(
         captures,
         dyn_coercions,
         rewrites,
+        source_calls,
     };
     let mut errors = vec![];
     // An implementation of a `@no_alloc` trait method carries the attribute,
@@ -384,11 +389,10 @@ impl Walk<'_, '_> {
         // A standard-trait use (ADR 0104) runs a user hook such as `cmp` or
         // `add` that the analysis cannot follow from the elaborated call.
         // A struct literal with defaults (ADR 0111) is rejected below.
+        let site = std::ptr::from_ref(e) as usize;
         if !matches!(e.kind, DefaultStruct(..))
-            && self
-                .cx
-                .rewrites
-                .contains_key(&(std::ptr::from_ref(e) as usize))
+            && self.cx.rewrites.contains_key(&site)
+            && !self.cx.source_calls.contains(&site)
         {
             self.fail(
                 e.span,
@@ -645,7 +649,10 @@ impl Walk<'_, '_> {
         if let Some(decl) = self.cx.definitions.get(&name.span)
             && let Some(&j) = self.cx.method_by_span.get(decl)
         {
-            self.expr(base);
+            // `A.get(p)` names the trait, which is no value (ADR 0160).
+            if self.ty(base.span).is_some() {
+                self.expr(base);
+            }
             self.facts.calls.push((name.span, j));
             for arg in args {
                 self.expr(arg);

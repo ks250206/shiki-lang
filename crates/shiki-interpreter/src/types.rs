@@ -826,7 +826,9 @@ impl Signature<'_> {
             self.function.effects.clone(),
         );
         ty.substitute(&mut |leaf| match leaf {
-            Ty::Param(n) | Ty::ConstParam(n) => Some(vars[n].clone()),
+            // A parameter outside `vars` belongs to an inherited default
+            // method (ADR 0162); `instantiate` replaces it afterwards.
+            Ty::Param(n) | Ty::ConstParam(n) => vars.get(n).cloned(),
             Ty::Projection(owner, interface, item) => {
                 let output = inf.fresh();
                 inf.projections.push(Projection {

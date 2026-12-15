@@ -454,6 +454,7 @@ fn infer_program<'a>(
     let defaults = globals.defaults.iter().map(|sig| (sig, false));
     let mut rewrites = HashMap::new();
     let mut plain_assignments = HashSet::new();
+    let mut source_calls = HashSet::new();
     let mut redundant_arms = vec![];
     for (sig, imported) in functions.chain(methods).chain(defaults) {
         let f = sig.function;
@@ -526,6 +527,7 @@ fn infer_program<'a>(
                 erased: false,
                 rewrites: HashMap::new(),
                 plain_assignments: vec![],
+                source_calls: vec![],
                 redundant_arms: vec![],
                 site: None,
                 witnesses: vec![],
@@ -644,6 +646,7 @@ fn infer_program<'a>(
             }
             rewrites.extend(checker.finish_rewrites()?);
             plain_assignments.extend(checker.plain_assignments.drain(..));
+            source_calls.extend(checker.source_calls.drain(..));
             redundant_arms.append(&mut checker.redundant_arms);
             // A generic stream function's I/O is attributed to the caller
             // that chose the concrete handle (ADR 0082).
@@ -931,6 +934,7 @@ fn infer_program<'a>(
         &captures,
         &dyn_coercions,
         &rewrites,
+        &source_calls,
     )
     .into_iter();
     if let Some(first) = allocations.next() {
@@ -1443,6 +1447,10 @@ struct Checker<'a> {
     /// Compound assignments whose elaborated right-hand side is the whole
     /// new value (`v += w` through a source operator trait, #215).
     plain_assignments: Vec<Span>,
+    /// Rewrites that only rename a call of a source method, such as a
+    /// trait-qualified call or a method under its qualified runtime name
+    /// (ADR 0160): the allocation analysis follows the method itself.
+    source_calls: Vec<usize>,
     /// Match arms that only the integer interval analysis finds
     /// unreachable (ADR 0138), reported by `shiki lint` as SHK-W009.
     redundant_arms: Vec<Span>,
@@ -4826,6 +4834,7 @@ impl Checker<'_> {
                 let replacement =
                     traits::method(self.elaborated(base), &q, span, self.elaborated_all(args));
                 self.rewrites.insert(site, replacement);
+                self.source_calls.push(site);
             }
             return Ok(result);
         }

@@ -1091,6 +1091,7 @@ impl Checker<'_> {
             ));
         }
         let runtime = self.globals.trait_method_name(interface, &member.text);
+        let mut source = false;
         let signature = match &resolved {
             Ty::Named(record, _)
                 if let Some(sig) = self
@@ -1100,6 +1101,7 @@ impl Checker<'_> {
                     .and_then(|m| m.get(&runtime)) =>
             {
                 self.definitions.insert(member.span, sig.function.name.span);
+                source = true;
                 let Ty::Function(mut params, result, row) =
                     sig.instantiate(&mut self.inf, member.span, &[])
                 else {
@@ -1122,6 +1124,9 @@ impl Checker<'_> {
             self.elaborated_all(rest),
         );
         self.record(here, replacement);
+        if source && let Some((site, _)) = here {
+            self.source_calls.push(site);
+        }
         Ok(result)
     }
 

@@ -535,3 +535,53 @@ fn standard_traits_and_default_literals_are_checked() {
     );
     assert_eq!(at, "O { .. }");
 }
+
+#[test]
+fn trait_qualified_and_renamed_calls_follow_the_method() {
+    // Two traits declare `get` (ADR 0160), so each runs under a qualified
+    // name. The analysis follows the chosen method instead of treating the
+    // renamed call as a standard-trait operation.
+    let decls = r#"
+trait A {
+  @no_alloc
+  fn get(self: Self) -> Int
+}
+trait B {
+  fn get(self: Self) -> String
+}
+struct P { n: Int }
+impl A for P {
+  @no_alloc
+  fn get(self: Self) -> Int { self.n }
+}
+impl B for P {
+  fn get(self: Self) -> String { "b" }
+}
+"#;
+    let src = format!(
+        "{decls}
+@no_alloc
+fn qualified(p: P) -> Int {{ A.get(p) + 1 }}
+@no_alloc
+fn expected(p: P) -> Int {{
+  let n: Int = p.get()
+  n * 2
+}}
+fn main() effects {{ Console }} {{
+  println((qualified(P {{ n: 3 }}), expected(P {{ n: 3 }})))
+}}
+"
+    );
+    assert_eq!(run(&src).unwrap(), "(4, 6)\n");
+    let src = format!(
+        "{decls}
+@no_alloc
+fn other(p: P) -> Int {{ B.get(p).len() }}
+fn main() {{}}
+"
+    );
+    let (message, at) = rejected(&src);
+    assert!(message.contains("calls 'P.get'"), "{message}");
+    assert!(message.contains("a string literal allocates"), "{message}");
+    assert_eq!(at, "get");
+}
