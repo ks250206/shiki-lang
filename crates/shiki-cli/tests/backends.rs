@@ -1338,6 +1338,16 @@ fn native_scalars_preserve_checks_spans_order_and_array_copies() {
             "fn f(n: Int) -> Int requires n > 0\n { n } fn main() { let _ = f(0) }",
             "SHK-R004",
         ),
+        // A literal or an update of a record with an invariant checks it
+        // when it builds the value (ADR 0165).
+        (
+            "struct R { lo: Int, hi: Int, invariant lo <= hi } fn mk(lo: Int) -> R { R { lo, hi: 1 } } fn main() effects { Console } { println(mk(1).lo); let _ = mk(2) }",
+            "SHK-R004",
+        ),
+        (
+            "struct R { lo: Int, hi: Int, invariant lo <= hi } fn up(r: R, d: Int) -> R { R { hi: r.hi - d, ..r } } fn main() effects { Console } { let r = up(R { lo: 0, hi: 5 }, 5); println(r.hi); let _ = up(r, 1) }",
+            "SHK-R004",
+        ),
     ] {
         fs::write(&file, source).unwrap();
         let run = |target| {

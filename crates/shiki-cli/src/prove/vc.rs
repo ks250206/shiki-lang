@@ -28,6 +28,7 @@ const DYNAMIC_DISPATCH: &str =
     "dynamic dispatch through a trait object (dyn) is outside the verification subset";
 type Env = BTreeMap<String, (String, Sort, bool)>; // SSA term, sort, mutable
 
+#[derive(Default)]
 pub struct Query {
     pub smt: String,
     divisions: Vec<(std::ops::Range<usize>, String)>,
@@ -49,6 +50,12 @@ pub struct Query {
     pub admissible_relaxed: bool,
     pub inputs: Vec<String>,
     pub constructors: BTreeMap<String, String>,
+    /// Field names of each record constructor, to show a counterexample as
+    /// Shiki values.
+    pub fields: BTreeMap<String, Vec<String>>,
+    /// Array parameters: name, length term and storage, whose first
+    /// elements a counterexample shows.
+    pub arrays: Vec<(String, String, String)>,
     pub obligations: Vec<(&'static str, Span)>,
     /// Ghost calls outside quantifiers: function, call site and SMT term,
     /// whose model values accompany a counterexample (ADR 0074).
@@ -319,6 +326,8 @@ pub fn generate(
             admissible_relaxed: false,
             inputs: vec![],
             constructors: BTreeMap::new(),
+            fields: BTreeMap::new(),
+            arrays: vec![],
             obligations: vec![],
             calls: vec![],
             uncontracted: vec![],
@@ -412,6 +421,7 @@ fn build(v: &mut Vc<'_>) -> Result<()> {
             if !f.ghost {
                 v.real_arrays.insert(storage.clone());
             }
+            (v.query.arrays).push((n.text.clone(), len.clone(), storage.clone()));
             let array = v.parameter_array(sort, len, storage, true);
             v.arrays.insert(n.text.clone(), (array, false));
             continue;

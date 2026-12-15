@@ -97,7 +97,7 @@ impl<'a> Vc<'a> {
         if matches!(ty, Ty::EnumSet(_) | Ty::EnumMap(..)) {
             return self.enum_coll_sort(ty, depth);
         }
-        let mut fields = None;
+        let mut fields: Option<Vec<String>> = None;
         let constructors = match ty {
             Ty::Option(t) => vec![("None".into(), vec![]), ("Some".into(), vec![*t.clone()])],
             Ty::Result(t, e) => vec![
@@ -178,6 +178,9 @@ impl<'a> Vc<'a> {
             "))\n(define-fun valid{id} ((x D{id})) Bool (and {domain}))"
         )
         .unwrap();
+        if let Some(names) = &fields {
+            (self.query.fields).insert(format!("c{id}_0"), names.clone());
+        }
         self.data.push(Data {
             ty: ty.clone(),
             fields,
@@ -296,7 +299,9 @@ impl<'a> Vc<'a> {
             write!(term, " {}", values.get(name).ok_or("missing field")?).unwrap();
         }
         term.push(')');
-        Ok(self.define(term, sort))
+        let term = self.define(term, sort);
+        self.built_invariant(&term, i, span)?;
+        Ok(term)
     }
 
     /// `S { f: v, .. }` (ADR 0111): listed fields in source order, then omitted
@@ -359,7 +364,9 @@ impl<'a> Vc<'a> {
             write!(term, " {arg}").unwrap();
         }
         term.push(')');
-        Ok(self.define(term, sort))
+        let term = self.define(term, sort);
+        self.built_invariant(&term, i, span)?;
+        Ok(term)
     }
 
     /// `S { f: v, ..base }`: the listed fields in source order, then the
@@ -389,7 +396,9 @@ impl<'a> Vc<'a> {
                     .unwrap_or_else(|| format!("(s{i}_0_{j} {base})"))
             })
             .collect();
-        Ok(self.define(self.rebuild(i, parts), sort))
+        let term = self.define(self.rebuild(i, parts), sort);
+        self.built_invariant(&term, i, span)?;
+        Ok(term)
     }
 
     /// `p.a.b = v` and `p.a.b += v`: every record on the path is rebuilt
@@ -717,6 +726,53 @@ impl<'a> Vc<'a> {
         };
         let ctor = format!("{name}@try_from");
         self.program.functions.iter().find(|f| f.name.text == ctor)
+    }
+
+    /// A literal or `..` update of a record with an invariant runs its
+    /// checked constructor and traps (SHK-R004) when the predicate is false
+    /// (ADR 0165): the predicate over the built fields is an obligation, and
+    /// its own trap checks are obligations too.
+    pub(super) fn built_invariant(&mut self, term: &str, i: usize, span: Span) -> Result<()> {
+        let Some(ctor) = self.guard_of(i) else {
+            return Ok(());
+        };
+        let unsupported = "a literal of a record with this invariant";
+        let ExprKind::If(predicate, ok, _) = &ctor.body.kind else {
+            return Err(unsupported);
+        };
+        let ExprKind::Call(_, args) = &ok.kind else {
+            return Err(unsupported);
+        };
+        let Some(ExprKind::Validated(_, values)) = args.first().map(|e| &e.kind) else {
+            return Err(unsupported);
+        };
+        if !ctor.generics.is_empty() {
+            return Err("a literal of a generic record with an invariant");
+        }
+        let order = self.data[i].fields.clone().ok_or("expected a record")?;
+        let mut env = Env::new();
+        for (field, value) in values {
+            let (ExprKind::Var(param), Some(j)) =
+                (&value.kind, order.iter().position(|n| n == &field.text))
+            else {
+                return Err(unsupported);
+            };
+            let sort = self.data[i].variants[0].1[j];
+            env.insert(
+                param.text.clone(),
+                (format!("(s{i}_0_{j} {term})"), sort, false),
+            );
+        }
+        let env = std::mem::replace(&mut self.env, env);
+        let arrays = std::mem::take(&mut self.arrays);
+        let measure = self.measure.take();
+        self.callers.push(self.f);
+        self.f = ctor;
+        let test = self.expr(predicate);
+        self.f = self.callers.pop().expect("caller");
+        (self.env, self.arrays, self.measure) = (env, arrays, measure);
+        self.require(test?, span, "invariant");
+        Ok(())
     }
 
     /// Assume the invariant of an opaque value of a guarded type: every

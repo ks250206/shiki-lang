@@ -319,3 +319,10 @@ function charMethod(c, op, [a], span) {
   }
   fail(span, "SHK-B001", "unsupported Char method " + op);
 }
+
+// The record a checked constructor built for a literal or `..` update of a
+// record with an invariant, or the trap of the violated invariant (ADR 0165).
+function invariantResult(result, span) {
+  if (result.tag === "Ok") return result.fields[0];
+  fail(span, "SHK-R004", result.fields[0]);
+}

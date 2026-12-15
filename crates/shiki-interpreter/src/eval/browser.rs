@@ -426,7 +426,12 @@ impl<'a> Vm<'a> {
                         for (name, e) in fields {
                             values.insert(name.text.clone(), self.suspend(e, env).await?);
                         }
-                        Value::record(&n.text, values, span)?
+                        let value = Value::record(&n.text, values, span)?;
+                        if matches!(expr.kind, Struct(..)) && self.globals.guarded(&n.text) {
+                            self.checked_record(value, span)?
+                        } else {
+                            value
+                        }
                     }
                 }
                 DefaultStruct(..) => unreachable!("elaborated by checker"),
@@ -435,7 +440,8 @@ impl<'a> Vm<'a> {
                     for (name, e) in fields {
                         values.push((name.text.clone(), self.suspend(e, env).await?));
                     }
-                    self.suspend(base, env).await?.update_record(values, span)?
+                    let value = self.suspend(base, env).await?.update_record(values, span)?;
+                    self.checked_update(value, span)?
                 }
                 Field(base, n) => self.suspend(base, env).await?.into_field(&n.text),
                 Unary(op, v) if op == "await" => {

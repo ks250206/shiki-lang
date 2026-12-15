@@ -1076,6 +1076,23 @@ impl Console {
     }
 }
 
+/// The record a checked constructor built for a literal or `..` update,
+/// or the trap of its violated invariant (ADR 0165).
+pub(crate) fn invariant_result(result: Value, span: Span) -> Result<Value, Diagnostic> {
+    match result {
+        Value::Variant(tag, fields, _) if tag == "Ok" => Ok(fields[0].clone()),
+        Value::Variant(_, fields, _) => Err(Diagnostic::new(
+            "SHK-R004",
+            span,
+            match &fields[0] {
+                Value::Lit(Literal::String(message)) => message.to_string(),
+                _ => unreachable!("checked constructor message"),
+            },
+        )),
+        _ => unreachable!("checked constructor result"),
+    }
+}
+
 pub(crate) trait Operations: Sized {
     type Error: From<Diagnostic>;
     fn check_cancelled(&self, span: Span) -> Result<(), Self::Error>;

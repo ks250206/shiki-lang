@@ -978,6 +978,7 @@ fn infer_program<'a>(
         trait_objects,
     };
     checked.verify_default_invariants()?;
+    checked.verify_literal_invariants()?;
     Ok(checked)
 }
 
@@ -4232,22 +4233,31 @@ impl Checker<'_> {
             }
         }
     }
+    /// A field write: it would skip the invariant of a checked record.
     fn record_literal(&self, record: &str, site: Span) -> Fallible<()> {
-        if self.globals.affine.contains(record) && !self.globals.owns(record, site) {
-            return Err(Diagnostic::new(
-                "SHK-N004",
-                site,
-                "only the defining module can construct an affine record",
-            ));
-        }
+        self.record_construction(record, site)?;
         if self.globals.guarded(record) {
             return Err(Diagnostic::new(
                 "SHK-T012",
                 site,
                 format!(
-                    "use {}.try_from to validate the fields",
+                    "a field write skips the invariant of {0}; build a new value with a literal or `..` update, which checks it, or use {0}.try_from to validate the fields",
                     display_name(record)
                 ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A literal or `..` update. Wherever its fields are visible it may
+    /// build a record with an invariant: the invariant is checked when the
+    /// value is built (ADR 0165).
+    fn record_construction(&self, record: &str, site: Span) -> Fallible<()> {
+        if self.globals.affine.contains(record) && !self.globals.owns(record, site) {
+            return Err(Diagnostic::new(
+                "SHK-N004",
+                site,
+                "only the defining module can construct an affine record",
             ));
         }
         Ok(())
@@ -5799,7 +5809,7 @@ impl Checker<'_> {
                         ),
                     ));
                 }
-                self.record_literal(&n.text, n.span)?;
+                self.record_construction(&n.text, n.span)?;
                 let record = self
                     .globals
                     .records
@@ -5854,7 +5864,7 @@ impl Checker<'_> {
                 self.enum_map_literal(n, fields, span, hint.as_ref())?
             }
             DefaultStruct(n, fields) => {
-                self.record_literal(&n.text, n.span)?;
+                self.record_construction(&n.text, n.span)?;
                 let record = self
                     .globals
                     .records
@@ -5961,7 +5971,7 @@ impl Checker<'_> {
             Struct(n, fields) | Validated(n, fields) => {
                 // Only a checked constructor emits Validated literals.
                 if matches!(expr.kind, Struct(..)) {
-                    self.record_literal(&n.text, n.span)?;
+                    self.record_construction(&n.text, n.span)?;
                 }
                 let record = self
                     .globals

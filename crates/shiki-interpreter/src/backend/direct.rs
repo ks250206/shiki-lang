@@ -461,6 +461,13 @@ impl Direct<'_> {
         if !matches!(e.kind, DefaultStruct(..)) && self.checked.rewrite(e).is_some() {
             return self.miss(e.span, "standard traits");
         }
+        // A literal of a record with an invariant runs its checked
+        // constructor (ADR 0165) through the full runtime.
+        if let Struct(n, _) | DefaultStruct(n, _) = &e.kind
+            && self.checked.globals.guarded(&n.text)
+        {
+            return self.miss(e.span, "a struct with an invariant");
+        }
         let ty = self.checked.type_at(e.span)?;
         let at = location(e.span);
         // A function value is only named or written as a literal; branches

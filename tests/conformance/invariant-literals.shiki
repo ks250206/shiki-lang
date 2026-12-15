@@ -1,0 +1,42 @@
+// A literal or `..` update of a record with an invariant checks it when it
+// builds the value, wherever the fields are visible (#222, ADR 0165).
+import std.optimize as opt
+
+struct Range {
+  lo: Int,
+  hi: Int,
+  invariant lo <= hi,
+}
+
+struct Tagged[T] {
+  label: String,
+  value: T,
+  invariant !label.is_empty(),
+}
+
+fn widen(r: Range, by: Int) -> Range { Range { hi: r.hi + by, ..r } }
+
+fn span(lo: Int, hi: Int) -> Option[Range] {
+  if lo <= hi { Some(Range { lo, hi }) } else { None }
+}
+
+fn main() effects { Console } {
+  let r = Range { lo: 1, hi: 3 }
+  let w = widen(r, 2)
+  println((w.lo, w.hi, w == Range.try_from(1, 5).unwrap()))
+  println((span(2, 4).map(fn(r: Range) { r.hi - r.lo }), span(5, 4).is_none()))
+  let mut total = 0
+  for i in 0..<1000 {
+    let s = Range { lo: i, hi: i + 1 }
+    total += s.hi - s.lo
+  }
+  println(total)
+  let t = Tagged { label: "x", value: [1, 2] }
+  println((t.label, t.value))
+
+  // Named fields and defaults for std options with an invariant.
+  let tight = opt.MinimizeOptions { tol: 1e-10, max_iter: 2000 }
+  let loose = opt.MinimizeOptions { tol: 1e-4, .. }
+  println((tight.tol, tight.max_iter, loose.tol, loose.max_iter))
+  println(opt.MinimizeOptions { .. } == opt.default_minimize_options())
+}

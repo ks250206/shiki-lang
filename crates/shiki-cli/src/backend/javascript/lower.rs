@@ -980,6 +980,29 @@ impl Lower<'_> {
         id
     }
 
+    /// A literal or `..` update of a record with an invariant runs its
+    /// checked constructor on the fields in declaration order (ADR 0165).
+    /// Other records are built as they are.
+    fn checked_record(&mut self, record: &str, value: String, span: Span, pos: &str) -> String {
+        let ctor = format!("{record}@try_from");
+        let Some(&i) = self.functions.get(ctor.as_str()) else {
+            return value;
+        };
+        let names: Vec<String> = (self.declarations[i].params.iter())
+            .map(|(p, _)| p.text.clone())
+            .collect();
+        let Some(id) = self.reference(&ctor, span) else {
+            return value;
+        };
+        let r = self.temp(span, value);
+        let args = names
+            .iter()
+            .map(|p| format!("{r}.fields[{}]", quote(p)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("invariantResult({id}($ctx, {args}), {pos})")
+    }
+
     fn temp(&mut self, span: Span, value: impl std::fmt::Display) -> String {
         let id = self.fresh();
         self.module.line(span, format!("const {id} = {value};"));
@@ -2446,11 +2469,16 @@ impl Lower<'_> {
                     for (field, expr) in fields {
                         parts.push(format!("[{}]: {}", quote(&field.text), self.expr(expr)?));
                     }
-                    format!(
+                    let record = format!(
                         "record({}, {{{}}}, {pos})",
                         quote(&n.text),
                         parts.join(", ")
-                    )
+                    );
+                    if matches!(e.kind, Struct(..)) {
+                        self.checked_record(&n.text, record, n.span, &pos)
+                    } else {
+                        record
+                    }
                 }
             }
             DefaultStruct(..) => unreachable!("elaborated by checker"),
@@ -2464,7 +2492,14 @@ impl Lower<'_> {
                     parts.push(format!("[{}]: {temp}", quote(&field.text)));
                 }
                 let base = self.expr(base)?;
-                format!("updateRecord({base}, {{{}}}, {pos})", parts.join(", "))
+                let update = format!("updateRecord({base}, {{{}}}, {pos})", parts.join(", "));
+                match self.checked.type_at(s) {
+                    Some(Ty::Named(record, _)) => {
+                        let record = record.clone();
+                        self.checked_record(&record, update, s, &pos)
+                    }
+                    _ => update,
+                }
             }
             // A field of a struct of arrays is its column (ADR 0109).
             Field(v, n) if matches!(self.checked.type_at(v.span), Some(Ty::Soa(_))) => {

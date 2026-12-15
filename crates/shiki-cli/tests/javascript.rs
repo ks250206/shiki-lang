@@ -275,6 +275,7 @@ fn compare_execution_and_trap_spans() {
         "tensor-scalar-ops",
         "tensor-map",
         "lru-generic",
+        "invariant-literals",
         "numeric-review",
         "text-review",
         "sleep-limit",
@@ -517,6 +518,9 @@ assert.deepEqual(main(), {tag:"Err",error:"sync failure"});
         "bad_pre(0)",
         "bad_post(1)",
         "bad_decrease(1)",
+        // Literals and updates check the invariant of the value (ADR 0165).
+        "mk(2).lo",
+        "R { hi: 0, ..mk(1) }.hi",
     ] {
         fs::write(
             dir.join("traps.shiki"),
@@ -525,6 +529,8 @@ assert.deepEqual(main(), {tag:"Err",error:"sync failure"});
 fn bad_pre(n: Int) -> Int requires n > 0 {{ n }}
 fn bad_post(n: Int) -> Int ensures result == 0 {{ return n; }}
 fn bad_decrease(n: Int) -> Int decreases n {{ bad_decrease(n) }}
+struct R {{ lo: Int, hi: Int, invariant lo <= hi }}
+fn mk(lo: Int) -> R {{ R {{ lo, hi: 1 }} }}
 fn main() effects {{ Console }} {{ println("before"); println({expression}) }}
 "#
             ),

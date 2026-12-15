@@ -612,6 +612,22 @@ impl Lower<'_> {
         .unwrap()
     }
 
+    /// A literal or `..` update of a record with an invariant: run its
+    /// checked constructor on the fields in declaration order (ADR 0165).
+    fn checked_record(&mut self, record: &str, value: &str, s: Span) -> String {
+        let ctor = format!("{record}@try_from");
+        self.reference(&ctor);
+        let params = &self.checked.globals.functions[&ctor].function.params;
+        let args = params
+            .iter()
+            .map(|(p, _)| format!("field(r.clone(),{:?})", p.text))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{let r={value};operations::invariant_result(call({ctor:?},vec![{args}],d+1)?,{s:?})?}}"
+        )
+    }
+
     fn reference(&mut self, name: &str) -> bool {
         if let Some(index) = self.imports.remove(name) {
             self.pending.push(index);
@@ -1262,7 +1278,12 @@ impl Lower<'_> {
                         .map(|(k, v)| format!("({:?}.into(),{})", k.text, self.expr(v)))
                         .collect::<Vec<_>>()
                         .join(",");
-                    format!("V::record({:?},[{fs}].into(),{s:?})?", n.text)
+                    let record = format!("V::record({:?},[{fs}].into(),{s:?})?", n.text);
+                    if matches!(e.kind, Struct(..)) && self.checked.globals.guarded(&n.text) {
+                        self.checked_record(&n.text, &record, s)
+                    } else {
+                        record
+                    }
                 }
             }
             DefaultStruct(..) => unreachable!("elaborated by checker"),
@@ -1272,10 +1293,17 @@ impl Lower<'_> {
                     .map(|(k, v)| format!("({:?}.into(),{})", k.text, self.expr(v)))
                     .collect::<Vec<_>>()
                     .join(",");
-                format!(
+                let update = format!(
                     "{{let fields:Vec<(String,V)>=vec![{fs}];({}).update_record(fields,{s:?})?}}",
                     self.expr(base)
-                )
+                );
+                match self.checked.type_at(e.span) {
+                    Some(crate::Ty::Named(record, _)) if self.checked.globals.guarded(record) => {
+                        let record = record.clone();
+                        self.checked_record(&record, &update, s)
+                    }
+                    _ => update,
+                }
             }
             Field(v, n) => format!("field({},{:?})", self.expr(v), n.text),
             Unary(op, x) if op == "yield" => format!("sink.emit({}).await?", self.expr(x)),
