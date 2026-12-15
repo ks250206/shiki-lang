@@ -101,7 +101,7 @@ printf '1.5\n2.5\n' | shiki run examples/cli-tool.shiki -- stats
 
 ### 件数が実行時に決まる処理
 
-`await Task.all(items, limit, worker)` は、配列の各要素を引数 1 個の名前付き `async fn` に渡します。`limit` は 1～32 です。最大 `limit` 件ずつまとめて実行し、その組が終わると次の組を始めます。戻り値と標準出力は入力順です。空配列には空配列を返します。
+`await Task.all(items, limit, worker)` は、配列の各要素を引数 1 個の名前付き `async fn` に渡します。`fn(x) { convert(x, unit) }` のように、本体が非同期関数の呼び出し 1 つのクロージャーも書けます（[ワーカーをクロージャーで書く](../concurrency/#ワーカーをクロージャーで書く)）。`limit` は 1～32 です。最大 `limit` 件ずつまとめて実行し、その組が終わると次の組を始めます。戻り値と標準出力は入力順です。空配列には空配列を返します。
 
 ```shiki
 async fn square(x: Int) -> Int effects { Async } {

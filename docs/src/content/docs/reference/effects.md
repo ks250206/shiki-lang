@@ -19,7 +19,7 @@ description: 13 種類の組み込みエフェクトを型検査と実行権限�
 
 | エフェクト | 代表的な操作 | 実行時に必要な指定 |
 | --- | --- | --- |
-| `Async` | `Task.join`、`Task.zip`、`Task.timeout`、`Channel.new` | タスクの操作自体に追加の許可は不要。子の操作にはそれぞれの許可が必要 |
+| `Async` | `Task.join`、`Task.zip`、`Task.all`、`Task.timeout`、`Channel.new` | タスクの操作自体に追加の許可は不要。子の操作にはそれぞれの許可が必要 |
 | `Console` | `print`、`println`、`Cli.stdin` | 標準出力に追加指定は不要。標準入力には `--stdin` |
 | `Clock` | `Clock.now_millis`、`Clock.monotonic_nanos`、`Task.sleep` | 追加指定は不要 |
 | `Random` | `Uuid.v4`、`Random.bytes` | `random` を `true` に設定 |

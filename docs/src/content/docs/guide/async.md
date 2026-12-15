@@ -38,7 +38,7 @@ shiki run examples/portable_async.shiki --target native
 shiki run examples/portable_async.shiki --target wasm
 ```
 
-ネイティブと WASI の生成コード、ブラウザの Playground では、1 つのスレッドがタスクを順に進めます。待機中には別のタスクが進み、Playground はタイマーを待つ間にブラウザに制御を返します。`Task.join`、`Task.zip`、`Task.select`、`Task.timeout`、`Task.sleep`、`Clock.now_millis`、`Clock.monotonic_nanos` が使えます。中止したタスクの [後始末](../generator/) も、呼び出し元に結果を返す前に実行します。長い同期処理があると、ほかのタスクの開始や中止の検知が遅れることがあります。
+ネイティブと WASI の生成コード、ブラウザの Playground では、1 つのスレッドがタスクを順に進めます。待機中には別のタスクが進み、Playground はタイマーを待つ間にブラウザに制御を返します。`Task.join`、`Task.zip`、`Task.select`、`Task.all`、`Task.timeout`、`Task.sleep`、`Clock.now_millis`、`Clock.monotonic_nanos` が使えます。中止したタスクの [後始末](../generator/) も、呼び出し元に結果を返す前に実行します。長い同期処理があると、ほかのタスクの開始や中止の検知が遅れることがあります。
 
 ## CLI でデータベースを使う
 
@@ -88,7 +88,7 @@ async fn main() effects { Async, Console } {
 
 `Task.zip` はインタプリタ、ネイティブ、WASI、Playground で `Task.timeout` の中でも使えます。JavaScript の出力では、`Task.join` と同じく `await` で直接待つ場合だけ使えます。
 
-タスクは `await square(4)` のように直接待つか、`Task.join` や `Task.timeout` に直接渡します。変数への保存や再利用はできません。`Result` を `?` で伝播するときは `(await fetch())?` と書きます。
+タスクは `await square(4)` のように直接待つか、`Task.join` や `Task.timeout` に直接渡します。変数への保存や再利用はできません。`Task.all` のワーカーに直接書くクロージャー `fn(x) { square(x) }` は、要素ごとにタスクを1つ表すだけで、タスクを値として保存しません（[並行処理](../concurrency/#ワーカーをクロージャーで書く)）。`Result` を `?` で伝播するときは `(await fetch())?` と書きます。
 
 複数のタスクのうち最初に完了したものを選ぶ方法や、タスク間でデータを受け渡す方法は [チャネル・同期とネットワーク](../concurrency/) を参照してください。
 

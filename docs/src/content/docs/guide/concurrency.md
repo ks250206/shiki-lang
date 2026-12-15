@@ -89,7 +89,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
 
 ## 件数が実行時に決まるタスクをまとめて待つ
 
-`Task.join` は書いた数だけタスクを受け取ります。配列の要素ごとに同じ処理を走らせる場合は `await Task.all(items, limit, worker)` を使います。`worker` は引数1個の名前付き `async fn` で、各要素を一度ずつ受け取ります。`limit` は同時に動かすタスクの上限で、1〜32を指定します。範囲外の値は実行時に `SHK-R005` で停止します。
+`Task.join` は書いた数だけタスクを受け取ります。配列の要素ごとに同じ処理を走らせる場合は `await Task.all(items, limit, worker)` を使います。`worker` は引数1個の名前付き `async fn` か、後述のクロージャーで、各要素を一度ずつ受け取ります。`limit` は同時に動かすタスクの上限で、1〜32を指定します。範囲外の値は実行時に `SHK-R005` で停止します。
 
 ```shiki
 async fn fetch_size(id: Int) -> Result[Int, String] effects { Async, Clock } {
@@ -119,6 +119,41 @@ Ok(300)
 - アサーション違反などで1つが異常終了すると、ほかのタスクに中止を伝え、全体が同じ診断で終わります。
 - ワーカーの効果（上の例では `Clock`）は呼び出し元でも宣言します。
 - 全体に期限を付けるときは `await Task.timeout(5000, Task.all(ids, 4, fetch_size))` のように包みます。
+
+インタープリター、ネイティブ、WASI、Playground、JavaScript の出力で使えます。JavaScript では `Task.timeout` に包めません（`Task.join` と同じ）。
+
+### ワーカーをクロージャーで書く
+
+要素のほかに値を渡したいときは、`worker` の位置にクロージャーを直接書きます。本体は非同期関数の呼び出し1つで、要素1個分のタスクを表します。クロージャーは外側の変数を取り込めます。
+
+```shiki
+async fn scale(n: Int, factor: Int) -> Int effects { Async, Console } {
+  println(n)
+  n * factor
+}
+
+async fn main() effects { Async, Console } {
+  let factor = 10
+  println(await Task.all([1, 2, 3], 2, fn(n) { scale(n, factor) }))
+  println(await Task.all([4, 5], 1, fn(n: Int) { scale(n + 1, factor) }))
+}
+```
+
+```text title="実行結果"
+1
+2
+3
+[10, 20, 30]
+5
+6
+[50, 60]
+```
+
+- クロージャーは組ごとに、その組を始める直前に要素の順で呼ばれ、呼び出しの引数を評価します。引数の評価は `Task.all` を待っているタスクで行い、`Task.join` の引数と同じく、タスクの開始前に済みます。
+- 呼び出すタスクの効果は呼び出し元で宣言します。クロージャーに `effects` は書きません。
+- 本体に書けるのは `Task.join` の引数に書けるタスク1つだけです。文を並べる、同期関数を呼ぶ、`await`・`?`・`return` を使うと `SHK-E002` または `SHK-T005` で拒否されます。前処理が必要なら、それも呼び出す `async fn` の中に書きます。
+- 取り込む値はタスク間で移動できる [`Send`](../transfer/) の型に限ります。関数や `Cell` は取り込めません。
+- クロージャーを変数に入れてから渡すことはできません。保留中のタスクを値として持ち歩けないためです（[ADR 0170](https://github.com/ks250206/shiki-lang/blob/main/specification/0170-task-all-worker-closures.md)）。
 
 | 使い分け | 操作 |
 | --- | --- |
