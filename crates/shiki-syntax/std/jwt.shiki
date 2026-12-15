@@ -164,7 +164,7 @@ fn validate_claims(claims: Claims, opts: VerifyOptions) -> Result[Claims, String
   Ok(claims)
 }
 
-// HS256 signing and verification (requires native interpreter via std.crypto).
+// HS256 signing and verification (std.crypto: interpreter, native and WASI builds).
 pub fn sign_hs256(key: Array[Int], claims: Claims) -> Result[String, String] {
   if key.len() < 32 { return Err("HS256 key must be at least 32 bytes") }
   let input = signing_input(Hs256, claims)?
@@ -183,7 +183,7 @@ pub fn verify_hs256(key: Array[Int], token: String, opts: VerifyOptions) -> Resu
   validate_claims(payload_claims(p64)?, opts)
 }
 
-// EdDSA (Ed25519) signing and verification (requires native interpreter via std.crypto).
+// EdDSA (Ed25519) signing and verification (std.crypto: interpreter, native and WASI builds).
 pub fn sign_ed25519(seed: Array[Int], claims: Claims) -> Result[String, String] {
   let input = signing_input(EdDsa, claims)?
   let sig = crypto.ed25519_sign(seed, bytes.utf8(input)?)?

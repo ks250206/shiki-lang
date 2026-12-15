@@ -1,0 +1,118 @@
+// std.crypto on every native target (ADR 0182): AES-256-GCM, HMAC,
+// HKDF, Ed25519 (including non-canonical keys and scalars) and PBKDF2 give
+// the same bytes and errors on the interpreter, native and WASI.
+import std.bytes
+import std.crypto
+
+fn seq(n: Int, k: Int) -> Array[Int] {
+  (0..<n).map(fn(i: Int) { (i * k + 7) % 256 }).collect()
+}
+
+fn edges() effects { Console } {
+  let p = [237].concat(Array.filled(30, 255)).concat([127])
+  let p1 = [238].concat(Array.filled(30, 255)).concat([127])
+  let ones = Array.filled(32, 255)
+  let zero_neg = Array.filled(31, 0).concat([128])
+  let one_neg = [1].concat(Array.filled(30, 0)).concat([128])
+  let pm1_neg = [236].concat(Array.filled(30, 255)).concat([255])
+  let pm1 = [236].concat(Array.filled(30, 255)).concat([127])
+  let p2 = [239].concat(Array.filled(30, 255)).concat([127])
+  let p2_neg = [239].concat(Array.filled(30, 255)).concat([255])
+  let msgs = [[], [1, 2, 3]]
+  for a in [p, p1, ones, zero_neg, one_neg, pm1_neg, pm1, p2, p2_neg] {
+    for m in msgs {
+      // R = the same encoding, s = 0, and s = 1.
+      println(crypto.ed25519_verify(a, m, a.concat(Array.filled(32, 0))))
+      println(crypto.ed25519_verify(a, m, a.concat([1]).concat(Array.filled(31, 0))))
+      println(crypto.ed25519_verify(a, m, one_neg.concat(Array.filled(32, 0))))
+      println(crypto.ed25519_verify(a, m, [1].concat(Array.filled(63, 0))))
+      println(crypto.ed25519_verify(a, m, pm1.concat(Array.filled(32, 0))))
+    }
+  }
+  // A valid signature with R replaced by a non-canonical encoding of R.
+  let seed = Array.filled(32, 7)
+  let public = crypto.ed25519_public(seed).unwrap()
+  let sig = crypto.ed25519_sign(seed, [9]).unwrap()
+  println(crypto.ed25519_verify(public, [9], sig))
+  let bad = sig.set(31, sig[31] ^ 128)
+  println(crypto.ed25519_verify(public, [9], bad))
+  let flipped = public.set(31, public[31] ^ 128)
+  println(crypto.ed25519_verify(flipped, [9], sig))
+}
+
+fn scalars() effects { Console } {
+  let id = [1].concat(Array.filled(31, 0))
+  let l = [237, 211, 245, 92, 26, 99, 18, 88, 214, 156, 247, 162, 222, 249, 222, 20].concat(Array.filled(15, 0)).concat([16])
+  let lm1 = l.set(0, 236)
+  let lp1 = l.set(0, 238)
+  for s in [l, lm1, lp1, Array.filled(32, 0)] {
+    println(crypto.ed25519_verify(id, [], id.concat(s)))
+    println(crypto.ed25519_verify(id, [5], id.concat(s)))
+  }
+}
+
+fn main() effects { Console } {
+  let key = seq(32, 3)
+  let nonce = seq(12, 5)
+  let aad = bytes.utf8("label/v1").unwrap()
+  for n in [0, 1, 15, 16, 17, 100, 1000] {
+    let msg = seq(n, 11)
+    let sealed = crypto.aes256gcm_seal(key, nonce, aad, msg)
+    println(sealed.map(fn(b: Array[Int]) { bytes.hex(b).unwrap() }))
+    let opened = crypto.aes256gcm_open(key, nonce, aad, sealed.unwrap())
+    println(opened == Ok(msg))
+  }
+  let sealed = crypto.aes256gcm_seal(key, nonce, aad, seq(40, 1)).unwrap()
+  println(crypto.aes256gcm_open(key, nonce, seq(3, 1), sealed))
+  println(crypto.aes256gcm_open(key, nonce, aad, seq(15, 1)))
+  println(crypto.aes256gcm_open(key, nonce, aad, seq(16, 1)))
+  println(crypto.aes256gcm_seal(seq(31, 1), nonce, aad, []))
+  println(crypto.aes256gcm_seal(key, seq(11, 1), aad, []))
+  println(crypto.aes256gcm_seal(key, nonce, [256], []))
+  println(crypto.aes256gcm_seal(key, nonce, aad, [-1]))
+  println(crypto.aes256gcm_seal(key, nonce, aad, seq(65521, 1)).map(fn(b: Array[Int]) { b.len() }))
+  println(crypto.aes256gcm_seal(key, nonce, aad, seq(65520, 1)).map(fn(b: Array[Int]) { b.len() }))
+  println(crypto.hmac_sha256(seq(20, 1), bytes.utf8("Hi There").unwrap()).map(fn(b: Array[Int]) { bytes.hex(b).unwrap() }))
+  println(crypto.hmac_sha512(seq(131, 7), seq(500, 3)).map(fn(b: Array[Int]) { bytes.hex(b).unwrap() }))
+  let tag = crypto.hmac_sha256(seq(5, 1), seq(9, 2)).unwrap()
+  println(crypto.hmac_sha256_verify(seq(5, 1), seq(9, 2), tag))
+  println(crypto.hmac_sha256_verify(seq(5, 1), seq(9, 3), tag))
+  println(crypto.hmac_sha256_verify(seq(5, 1), seq(9, 3), seq(31, 1)))
+  println(crypto.hmac_sha256([], seq(9, 3)))
+  let tag5 = crypto.hmac_sha512(seq(70, 1), []).unwrap()
+  println(crypto.hmac_sha512_verify(seq(70, 1), [], tag5))
+  for len in [1, 32, 42, 8160] {
+    println(crypto.hkdf_sha256(seq(22, 1), seq(13, 1), seq(10, 1), len).map(fn(b: Array[Int]) { bytes.hex(b).unwrap().len() }))
+  }
+  println(crypto.hkdf_sha256(seq(22, 11), seq(13, 1), seq(10, 1), 42).map(fn(b: Array[Int]) { bytes.hex(b).unwrap() }))
+  println(crypto.hkdf_sha256(seq(22, 11), [], [], 42).map(fn(b: Array[Int]) { bytes.hex(b).unwrap() }))
+  println(crypto.hkdf_sha256(seq(22, 11), [], [], 8161))
+  println(crypto.hkdf_sha256(seq(22, 11), [], [], 0))
+  let seed = seq(32, 9)
+  let public = crypto.ed25519_public(seed).unwrap()
+  println(bytes.hex(public).unwrap())
+  let sig = crypto.ed25519_sign(seed, bytes.utf8("東京 21.5").unwrap()).unwrap()
+  println(bytes.hex(sig).unwrap())
+  println(crypto.ed25519_verify(public, bytes.utf8("東京 21.5").unwrap(), sig))
+  println(crypto.ed25519_verify(public, bytes.utf8("東京 21.6").unwrap(), sig))
+  println(crypto.ed25519_verify(seq(32, 1), bytes.utf8("東京 21.5").unwrap(), sig))
+  println(crypto.ed25519_verify(public, [], seq(64, 1)))
+  println(crypto.ed25519_sign(seq(31, 1), []))
+  // A signature whose scalar is not reduced.
+  let mut big = sig
+  big = big.set(63, big[63] + 16)
+  println(crypto.ed25519_verify(public, bytes.utf8("東京 21.5").unwrap(), big))
+  // An all-zero public key (small order) and the identity point.
+  println(crypto.ed25519_verify(Array.filled(32, 0), [], Array.filled(64, 0)))
+  let id = [1].concat(Array.filled(31, 0))
+  println(crypto.ed25519_verify(id, [], id.concat(Array.filled(32, 0))))
+  let salt = seq(16, 3)
+  let digest = crypto.password_hash(bytes.utf8("correct horse").unwrap(), salt).unwrap()
+  println(bytes.hex(digest).unwrap())
+  println(crypto.password_verify(bytes.utf8("correct horse").unwrap(), salt, digest))
+  println(crypto.password_verify(bytes.utf8("wrong horse").unwrap(), salt, digest))
+  println(crypto.password_verify(bytes.utf8("x").unwrap(), salt, seq(31, 1)))
+  println(crypto.password_hash([], salt))
+  edges()
+  scalars()
+}

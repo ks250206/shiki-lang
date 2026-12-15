@@ -76,4 +76,4 @@ fn main() effects { Console } {
 Ok("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
 ```
 
-[乱数と暗号のガイド](../../guide/crypto/)では、再現可能な `std.random` の分布・標本抽出と、OS から最大 64 KiB を受け取る `Random.bytes` の使い分けを説明しています。標準インタプリタの `std.crypto` では HMAC-SHA256、HKDF、AES-256-GCM、Ed25519、PBKDF2-HMAC-SHA256 を利用できます。HTTPS クライアントの内部で行う証明書の検証は、[通信](../http/)の一部です。
+[乱数と暗号のガイド](../../guide/crypto/)では、再現可能な `std.random` の分布・標本抽出と、OS から最大 64 KiB を受け取る `Random.bytes` の使い分けを説明しています。標準インタプリタとネイティブ・WASI の生成コードの `std.crypto` では HMAC-SHA256、HKDF、AES-256-GCM、Ed25519、PBKDF2-HMAC-SHA256 を利用できます。HTTPS クライアントの内部で行う証明書の検証は、[通信](../http/)の一部です。

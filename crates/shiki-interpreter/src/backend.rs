@@ -82,14 +82,7 @@ impl Checked<'_> {
             .filter(|&name| {
                 !matches!(
                     name,
-                    "discrete"
-                        | "cnn"
-                        | "eis"
-                        | "inference"
-                        | "random"
-                        | "digest"
-                        | "crypto"
-                        | "webform"
+                    "discrete" | "cnn" | "eis" | "inference" | "random" | "digest" | "webform"
                 )
             })
             .collect();
@@ -98,19 +91,7 @@ impl Checked<'_> {
         features
     }
 
-    fn require_portable(&self) -> Fallible<()> {
-        if self.runtime.contains("crypto") {
-            return Err(Diagnostic::new(
-                "SHK-B001",
-                Span::default(),
-                "std.crypto requires the native interpreter",
-            ));
-        }
-        Ok(())
-    }
-
     fn entry(&self) -> Fallible<&str> {
-        self.require_portable()?;
         let main = self
             .globals
             .functions
@@ -171,7 +152,6 @@ impl Checked<'_> {
     /// Standalone library source, with no command entry or process exits.
     /// The caller supplies a trap boundary and checked foreign adapters.
     pub fn lower_library(&self) -> Fallible<String> {
-        self.require_portable()?;
         if !self.runtime_features().is_empty() {
             return Err(Diagnostic::new(
                 "SHK-B001",
@@ -256,6 +236,8 @@ impl Checked<'_> {
                     "inference" => include_str!("standard/inference.rs"),
                     "random" => include_str!("standard/random.rs"),
                     "digest" => include_str!("standard/digest.rs"),
+                    // RustCrypto in place of the interpreter's aws-lc (ADR 0182).
+                    "crypto" => include_str!("standard/crypto_portable.rs"),
                     _ => unreachable!(),
                 };
                 writeln!(out, "pub(crate) mod {name} {{\n{body}\n}}").unwrap();
