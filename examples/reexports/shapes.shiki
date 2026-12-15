@@ -1,0 +1,9 @@
+module shapes
+
+// The public API of `shapes`: names declared in `shapes.core`, re-exported
+// as they are (ADR 0167).
+pub import shapes.core.{Dir, Shape, Pt, Holder, Zero, LIMIT, turn}
+
+pub fn area(s: Shape) -> Int {
+  match s { Shape.Rect { w, h } => w * h, Shape.Circle(r) => 3 * r * r }
+}

@@ -1397,6 +1397,48 @@ fn navigation_across_modules_reports_positions_in_the_right_file() {
 }
 
 #[test]
+fn reexported_names_navigate_to_the_original_declaration() {
+    let dir = tempfile::tempdir().unwrap();
+    let geo_text = "/// A point in the plane.\npub struct Point { pub x: Int, pub y: Int }\npub enum Shape { Circle(Int), Square(Int) }\npub const LIMIT: Int = 10\npub fn double(n: Int) -> Int { n * 2 }\n";
+    std::fs::write(dir.path().join("geo.shiki"), geo_text).unwrap();
+    // `lib` re-exports from `geo` (ADR 0167), and `api` from `lib`.
+    std::fs::write(
+        dir.path().join("lib.shiki"),
+        "pub import geo.{Point, Shape, LIMIT, double}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("api.shiki"), "pub import lib.{Point}\n").unwrap();
+    let main = Url::from_file_path(dir.path().join("main.shiki"))
+        .unwrap()
+        .to_string();
+    let geo = Url::from_file_path(dir.path().join("geo.shiki"))
+        .unwrap()
+        .to_string();
+    let src = "import lib\nimport api\nfn main() effects { Console } {\n  let p: api.Point = lib.Point { x: 1, y: 2 }\n  let s = lib.Shape.Circle(3)\n  println(lib.double(p.x) + lib.LIMIT)\n}\n";
+    let at = |needle: &str| json!({"textDocument":{"uri":main},"position":loc_at(src,needle,0)});
+    let responses = session(vec![
+        json!({"id":1,"method":"initialize","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":main,"text":src,"version":1}}}),
+        json!({"id":2,"method":"textDocument/definition","params":at("Point {")}),
+        json!({"id":3,"method":"textDocument/definition","params":at("Point =")}),
+        json!({"id":4,"method":"textDocument/definition","params":at("Circle")}),
+        json!({"id":5,"method":"textDocument/definition","params":at("LIMIT")}),
+        json!({"id":6,"method":"textDocument/definition","params":at("double")}),
+        json!({"id":7,"method":"textDocument/hover","params":at("LIMIT")}),
+        json!({"id":8,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let result = |id: i32| responses.iter().find(|r| r["id"] == id).unwrap()["result"].clone();
+    let place = |needle: &str, name: &str| json!({"uri":geo,"range":{"start":loc(geo_text,needle),"end":loc_at(geo_text,needle,name.len() as u64)}});
+    assert_eq!(result(2), place("Point", "Point"));
+    assert_eq!(result(3), place("Point", "Point"));
+    assert_eq!(result(4), place("Circle", "Circle"));
+    assert_eq!(result(5), place("LIMIT", "LIMIT"));
+    assert_eq!(result(6), place("double", "double"));
+    assert_eq!(result(7)["contents"]["value"], "pub const LIMIT: Int = 10");
+}
+
+#[test]
 fn members_of_same_named_types_resolve_in_their_own_module() {
     let dir = tempfile::tempdir().unwrap();
     let shape = "pub enum Shape { Circle(Int), Square(Int) }\n";
@@ -1646,4 +1688,51 @@ fn variant_completion_shows_variants_shared_by_two_enums_as_written() {
         completion_labels(text, json!({"line":3,"character":16})),
         vec!["Green", "Red"]
     );
+}
+
+/// Uses of an array const become array literals whose elements have
+/// synthetic spans (ADR 0168): the editor features still point at the
+/// declaration and never at the synthetic elements.
+#[test]
+fn array_constants_navigate_and_hover_like_other_constants() {
+    let src = "const PRIMES: Array[Int] = [2, 3, 5]\nfn main() effects { Console } {\n  let xs = PRIMES\n  println(PRIMES[1] + xs[0])\n}\n";
+    let at = |needle: &str| json!({"position": loc(src, needle)});
+    let result = editor_session(
+        src,
+        false,
+        vec![
+            ("textDocument/definition", at("PRIMES\n")),
+            ("textDocument/hover", at("PRIMES[1]")),
+            (
+                "textDocument/inlayHint",
+                json!({"range":{"start":loc(src,"fn main"),"end":loc(src,"}\n")}}),
+            ),
+            ("textDocument/semanticTokens/full", json!({})),
+            (
+                "textDocument/references",
+                json!({"position": loc(src, "PRIMES:"), "context": {"includeDeclaration": false}}),
+            ),
+        ],
+    );
+    let decl = json!({"start":loc(src,"PRIMES:"),"end":loc_at(src,"PRIMES:",6)});
+    assert_eq!(result[1]["range"], decl, "{}", result[1]);
+    assert_eq!(
+        result[2]["contents"]["value"],
+        "const PRIMES: Array[Int] = [2, 3, 5]"
+    );
+    let labels: Vec<_> = result[3]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["label"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(labels, [": Array[Int]"]);
+    assert!(result[4]["data"].is_array(), "{}", result[4]);
+    let lines: Vec<_> = result[5]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["range"]["start"]["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, [2, 3], "{}", result[5]);
 }

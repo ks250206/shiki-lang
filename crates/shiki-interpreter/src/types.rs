@@ -939,6 +939,11 @@ pub struct Globals<'a> {
     pub(crate) redundant_arms: Vec<Span>,
     /// Ends (file, offset) of integer literals written with `i64`.
     pub(crate) suffixed: HashSet<(usize, usize)>,
+    /// The array literals that replaced uses of array consts (ADR 0168).
+    pub(crate) constant_arrays: HashSet<Span>,
+    /// The names of consts, which every use already replaced: an
+    /// assignment to one is reported as such.
+    pub(crate) consts: HashSet<String>,
     pub records: HashMap<String, HashMap<String, Ty>>,
     /// The bounds of a struct's parameters, by position (ADR 0119).
     pub record_bounds: HashMap<String, Vec<(usize, String)>>,
@@ -1065,6 +1070,19 @@ impl<'a> Globals<'a> {
         let mut g = Self {
             layout,
             suffixed: program.suffixed.iter().map(|s| (s.file, s.end)).collect(),
+            constant_arrays: program.constant_arrays.clone(),
+            consts: program
+                .consts
+                .iter()
+                .map(|c| {
+                    c.name
+                        .text
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+                .collect(),
             ..Self::default()
         };
         g.names

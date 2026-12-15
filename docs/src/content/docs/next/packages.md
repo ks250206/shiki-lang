@@ -88,6 +88,7 @@ import geo_lib
 ## 名前の解決と削除
 
 - `import numbers` は依存先の `src/lib.shiki` を、`import numbers.math` は依存先の `src/math.shiki` を読み込みます。依存名で始まらないパスは自パッケージの `src` から解決します。
+- ライブラリの `src/lib.shiki` に `pub import math.{mean}` のような [再公開](../../next/modules/#選んだ名前を再公開する) を書くと、利用者は `import numbers.{mean}` や `numbers.mean` で下位のモジュールの名前を使えます。
 - `shiki run src/main.shiki` のようにファイルを明示すると、[単体ファイルのモジュール規則](../../next/modules/) が適用されます。`shiki.toml` の依存を使う場合はファイルを省略するかパッケージのディレクトリを指定します。
 - `shiki remove numbers` はマニフェストの登録を削除し、`Removed numbers` と表示します。ライブラリのファイルは残ります。アプリ側の `import` と関数の呼び出しも忘れずに整理してください。
 

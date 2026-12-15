@@ -1605,10 +1605,71 @@ fn explicit_type_arguments_and_deferred_syntax_explain_themselves() {
             "SHK-T001",
             "expected String, found Int",
         ),
+        // Standard methods take their own type parameters (ADR 0169).
         (
-            "fn main() {\n  let s = [1].iter().map[String](fn(x: Int) { x.to_string() }).collect()\n}".into(),
+            "fn main() {\n  let s = [1].iter().map[Int](fn(x: Int) { x.to_string() }).collect()\n}".into(),
+            "SHK-T001",
+            "expected Int, found String",
+        ),
+        (
+            "fn main() {\n  let s = [1].iter().fold[U8](300, fn(a: U8, x: Int) { a })\n}".into(),
+            "SHK-T001",
+            "integer literal 300 is out of range for U8",
+        ),
+        (
+            "fn main() {\n  let s = [1].iter().map[Int, String](fn(x: Int) { x })\n}".into(),
             "SHK-T002",
-            "explicit type arguments are supported on methods declared in an impl of a user type",
+            "method 'map' on Iterator[Int] takes 1 type argument, found 2; write all of them, or none to infer them (U)",
+        ),
+        (
+            "fn main() {\n  let n = [1].len[Int]()\n}".into(),
+            "SHK-T002",
+            "method 'len' on Array[Int] has no type parameters",
+        ),
+        (
+            "fn main() {\n  let s = [1].iter().map[_](fn(x: Int) { x })\n}".into(),
+            "SHK-T002",
+            "`_` cannot stand for a type argument of method 'map'",
+        ),
+        (
+            "fn main() {\n  let a = [[1]]\n  let x = a[0, 0]\n}".into(),
+            "SHK-T002",
+            "an index is a single expression (write `a[i][j]` for an array of arrays)",
+        ),
+        (
+            "fn f(x: Int) -> Int { x }\nfn main() {\n  let g = f[Int, String]\n}".into(),
+            "SHK-T002",
+            "f has no type parameters; remove the type arguments",
+        ),
+        (
+            "fn pair[A, B](a: A, b: B) -> (A, B) { (a, b) }\nfn main() {\n  let p = pair[Int, 1]\n}".into(),
+            "SHK-T002",
+            "pair takes type arguments in brackets, and this is not a type",
+        ),
+        (
+            "fn pair[A, B](a: A, b: B) -> (A, B) { (a, b) }\nfn main() {\n  let p = pair[_, String](1, \"a\")\n}".into(),
+            "SHK-T002",
+            "`_` cannot stand for a type argument of pair; write every type argument, or none to infer them all",
+        ),
+        (
+            "fn pair[A, B](a: A, b: B) -> (A, B) { (a, b) }\nfn main() {\n  let p = pair[Int](1, \"a\")\n}".into(),
+            "SHK-T002",
+            "pair takes 2 type arguments, found 1",
+        ),
+        (
+            "struct P[A, B] { a: A, b: B }\nimpl[A, B] P[A, B] {\n  fn of(a: A, b: B) -> P[A, B] { P { a: a, b: b } }\n}\nfn main() {\n  let p = P[Int].of(1, 2)\n}".into(),
+            "SHK-T002",
+            "P takes 2 type arguments, found 1",
+        ),
+        (
+            "struct P[A, B] { a: A, b: B }\nimpl[A, B] P[A, B] {\n  fn of(a: A, b: B) -> P[A, B] { P { a: a, b: b } }\n}\nfn main() {\n  let p = P[U8, String].of(300, \"a\")\n}".into(),
+            "SHK-T001",
+            "out of range for U8",
+        ),
+        (
+            format!("{boxed}fn main() {{\n  let g = Box.of(1).map[String, Int](fn(x: Int) {{ x.to_string() }})\n}}"),
+            "SHK-T002",
+            "method 'map' takes 1 type argument of its own, found 2",
         ),
         (
             format!("{boxed}fn main() {{\n  let d = Box[U8].of(300)\n}}"),
@@ -1618,7 +1679,7 @@ fn explicit_type_arguments_and_deferred_syntax_explain_themselves() {
         (
             "fn pair[A, B](a: A, b: B) -> (A, B) { (a, b) }\nfn main() {\n  let p = pair[Int]\n}".into(),
             "SHK-T002",
-            "pair takes 2 type arguments",
+            "pair takes 2 type arguments, found 1; write all of them, or none to infer them",
         ),
         (
             "fn main() {\n  let m: Map[U8, String] = Map.new().insert(300, \"a\")\n}".into(),
@@ -1626,14 +1687,75 @@ fn explicit_type_arguments_and_deferred_syntax_explain_themselves() {
             "integer literal 300 is out of range for U8",
         ),
         (
-            "pub import geo.{P}\nfn main() {}".into(),
+            "pub import geo\nfn main() {}".into(),
             "SHK-P001",
-            "`pub import` (re-exporting imported names) is not supported yet",
+            "`pub import` re-exports selected names only, not a whole module",
+        ),
+        // Array constants (ADR 0168).
+        (
+            "const XS: Array[Int] = []\nfn main() {}".into(),
+            "SHK-C001",
+            "array const 'XS' holds no element; an array const needs at least one",
         ),
         (
-            "const XS: Array[Int] = [1, 2]\nfn main() {}".into(),
+            "const XS: Array[Array[Int]] = [[]]\nfn main() {}".into(),
+            "SHK-C001",
+            "array const 'XS' holds no element",
+        ),
+        (
+            "const XS: Array[U8] = [1, 300]\nfn main() {}".into(),
             "SHK-T001",
-            "for an array, declare a function (`fn xs() -> ... { [...] }`)",
+            "300 is out of range for U8",
+        ),
+        (
+            "fn f() -> Int { 1 }\nconst XS: Array[Int] = [1, f()]\nfn main() {}".into(),
+            "SHK-C001",
+            "a call is not a constant expression; a const initializer may only use literals, array literals,",
+        ),
+        (
+            "const XS: Array[Int] = 5\nfn main() {}".into(),
+            "SHK-T001",
+            "expected Array[Int], found a scalar",
+        ),
+        (
+            "const X: Int = [1]\nfn main() {}".into(),
+            "SHK-T001",
+            "expected Int, found an array",
+        ),
+        (
+            "const XS: Array[Int] = [1, \"a\"]\nfn main() {}".into(),
+            "SHK-T001",
+            "expected Int, found String",
+        ),
+        (
+            "const XS: Array[Int] = [1] + [2]\nfn main() {}".into(),
+            "SHK-T001",
+            "an operator in a const initializer applies to a scalar, not an array",
+        ),
+        (
+            "const XS: Array[(Int, Int)] = [(1, 2)]\nfn main() {}".into(),
+            "SHK-T001",
+            "a const has type Int, F64, Bool, Char, String, a fixed-width integer type such as U8, or an Array of them",
+        ),
+        (
+            "const XS: Array[Int] = [1, 2]\nconst N: Int = XS.len()\nfn main() {}".into(),
+            "SHK-C001",
+            "a call is not a constant expression",
+        ),
+        (
+            "const XS: Array[Int] = [1, 2]\nfn g(xs: Array[Int]) -> Int {\n  match xs {\n    XS => 1\n    _ => 0\n  }\n}\nfn main() {}".into(),
+            "SHK-P001",
+            "array const 'XS' cannot be a pattern; compare in a guard: `xs if xs == XS`",
+        ),
+        (
+            "const XS: Array[Int] = [1, 2]\nfn main() {\n  XS[0] = 5\n}".into(),
+            "SHK-T004",
+            "'XS' is a const, which cannot be assigned or updated; copy it into a variable to change the copy: `let mut copy = XS`",
+        ),
+        (
+            "const LIMIT: Int = 1\nfn main() {\n  LIMIT = 5\n}".into(),
+            "SHK-T004",
+            "'LIMIT' is a const, which cannot be assigned or updated",
         ),
         (
             "fn main() {\n  let x = 1\n  x = 2\n}".into(),
@@ -1650,4 +1772,20 @@ fn explicit_type_arguments_and_deferred_syntax_explain_themselves() {
         assert_eq!(found, code, "{src}: {text}");
         assert!(text.contains(needle), "{src}: {text}");
     }
+}
+
+#[test]
+fn copied_array_constant_elements_keep_their_own_use() {
+    // Two array constants used side by side in a generic trait default:
+    // the U8 copy reports 300 at the use of B, not past the end of the
+    // file (ADR 0168).
+    let source = "const A: Array[Int] = [1]\nconst B: Array[Int] = [300]\nstruct P {}\ntrait Two[T] {\n  fn two(self: Self) -> (Array[T], Array[T]) { (A, B) }\n}\nimpl Two[Int] for P {}\nimpl Two[U8] for P {}\nfn main() {}";
+    let d = diagnose(source);
+    assert_eq!(d.code, "SHK-T001", "{d:?}");
+    assert!(
+        d.message.contains("300 is out of range for U8"),
+        "{}",
+        d.message
+    );
+    assert_eq!(d.span.start, source.find("B) }").unwrap(), "{d:?}");
 }

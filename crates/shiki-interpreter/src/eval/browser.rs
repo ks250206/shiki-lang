@@ -33,6 +33,7 @@ impl Checked<'_> {
             handlers: vec![],
             measures: vec![],
             numeric_cache: std::collections::HashMap::new(),
+            constants: Default::default(),
             envs: Vec::new(),
             fuel: None,
         }
@@ -121,6 +122,7 @@ impl<'a> Vm<'a> {
                                 console: vec![],
                                 handlers: vec![],
                                 numeric_cache: std::collections::HashMap::new(),
+                                constants: Default::default(),
                                 envs: Vec::new(),
                                 fuel: None,
                             };
@@ -194,6 +196,7 @@ impl<'a> Vm<'a> {
                             console: vec![],
                             handlers: vec![],
                             numeric_cache: std::collections::HashMap::new(),
+                            constants: Default::default(),
                             envs: Vec::new(),
                             fuel: None,
                         }

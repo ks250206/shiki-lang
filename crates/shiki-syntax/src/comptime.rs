@@ -21,9 +21,13 @@ pub(super) struct Context {
     generated: usize,
     pub expansions: Vec<MacroExpansion>,
     /// This module's evaluated constants and whether each is public.
-    pub consts: HashMap<String, (bool, Literal)>,
+    pub consts: HashMap<String, (bool, Constant)>,
     /// This module's traits with associated functions (see [`Library`]).
     pub(super) static_traits: std::collections::HashSet<String>,
+    /// Constants and traits with associated functions that this module
+    /// re-exports with `pub import` (ADR 0167), under their own names.
+    reexported_consts: HashMap<String, (bool, Constant)>,
+    reexported_traits: std::collections::HashSet<String>,
 }
 
 // Keep the validated slot tree in the defining module. Import aliases
@@ -31,7 +35,7 @@ pub(super) struct Context {
 #[derive(Clone)]
 pub(super) struct Library(
     Arc<HashMap<String, Template>>,
-    Arc<HashMap<String, (bool, Literal)>>,
+    Arc<HashMap<String, (bool, Constant)>>,
     /// Traits whose bounds need a witness: they declare (or inherit) an
     /// associated function such as `fn zero() -> Self` (#215).
     Arc<std::collections::HashSet<String>>,
@@ -392,7 +396,12 @@ impl<'a> Validator<'a> {
 }
 
 impl Context {
-    pub(super) fn library(self) -> Library {
+    pub(super) fn library(mut self) -> Library {
+        // A local declaration of the same name was already rejected.
+        for (name, value) in self.reexported_consts {
+            self.consts.entry(name).or_insert(value);
+        }
+        self.static_traits.extend(self.reexported_traits);
         Library(
             Arc::new(self.macros),
             Arc::new(self.consts),
@@ -402,6 +411,24 @@ impl Context {
 
     pub(super) fn import(&mut self, alias: &str, library: &Library) {
         self.imports.insert(alias.to_string(), library.clone());
+    }
+
+    /// `pub import geo.{LIMIT, Zero}` (ADR 0167): the module exports the
+    /// constant `LIMIT` and the trait `Zero` of `library` as its own, so
+    /// that a constant of a chain of re-exports still folds while parsing
+    /// and a bound on the trait still takes a witness.
+    /// Each re-export copies the constant, so the copy counts against the
+    /// budgets of the package (ADR 0168).
+    pub(super) fn reexport(&mut self, name: &Name, library: &Library) -> Fallible<()> {
+        if let Some((true, value)) = library.1.get(&name.text) {
+            crate::constant::charge_reexport(value, name.span)?;
+            self.reexported_consts
+                .insert(name.text.clone(), (true, value.clone()));
+        }
+        if library.2.contains(&name.text) {
+            self.reexported_traits.insert(name.text.clone());
+        }
+        Ok(())
     }
 
     /// Whether the module loader resolved this import alias.
@@ -425,7 +452,7 @@ impl Context {
     }
 
     /// The value of an imported constant `alias::NAME`, if it is one.
-    pub fn imported_const(&self, name: &Name) -> Fallible<Option<Literal>> {
+    pub fn imported_const(&self, name: &Name) -> Fallible<Option<Constant>> {
         let Some((alias, member)) = name.text.split_once("::") else {
             return Ok(None);
         };

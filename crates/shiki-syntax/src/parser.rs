@@ -422,6 +422,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         unit_structs,
         selected_consts: Default::default(),
         local_consts: vec![],
+        constant_arrays: Default::default(),
         local_const_scope: vec![],
         associated_functions,
         layout_records,
@@ -444,7 +445,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         declares_format,
         mutable_bindings: Default::default(),
         param_patterns: None,
-        locals: vec![],
+        locals: Locals::default(),
         pos: 0,
         build_cst: true,
         elements: vec![],
@@ -591,25 +592,36 @@ fn header(p: &mut Parser<'_>) -> Fallible<(Option<String>, Vec<Import>)> {
         })?;
     }
     let mut imports = vec![];
-    while p.at("import") {
+    while p.at("import") || p.at("pub") && p.next_text() == "import" {
         p.item(true, |p| {
             let mark = p.mark();
+            // `pub import geo.{Shape}` re-exports the names it selects
+            // (ADR 0167).
+            let public = p.eat("pub");
             p.bump();
             let mut alias = p.name()?;
             let mut path = alias.text.clone();
             let mut names = vec![];
             while p.eat(".") {
+                if public && p.at("*") {
+                    return p.error(
+                        "`pub import` re-exports the names it lists; write them in braces, as in `pub import geo.{Shape, Dir}`",
+                    );
+                }
                 if p.eat("{") {
                     // `import geo.shapes.{Point, origin}` (#216): a hidden
                     // alias that no source text can spell.
                     p.nl();
                     while !p.eat("}") {
-                        let name = p.name()?;
+                        let mut name = p.name()?;
                         if p.at("as") {
-                            return p.error(
-                                "a name imported in braces cannot be renamed; import the module with `import a.b as m` and write m.Name, or import the name as it is",
-                            );
+                            return p.error(if public {
+                                "a re-exported name keeps its name: `pub import` adds no new aliases, so every importer sees one name for one item; re-export it as it is, or declare `pub type New = Old` for a type"
+                            } else {
+                                "a name imported in braces cannot be renamed; import the module with `import a.b as m` and write m.Name, or import the name as it is"
+                            });
                         }
+                        name.public = public;
                         names.push(name);
                         p.nl();
                         if p.eat("}") {
@@ -627,6 +639,15 @@ fn header(p: &mut Parser<'_>) -> Fallible<(Option<String>, Vec<Import>)> {
                 alias = p.name()?;
                 path.push('.');
                 path.push_str(&alias.text);
+            }
+            if public && names.is_empty() {
+                return Err(Diagnostic::new(
+                    "SHK-P001",
+                    alias.span,
+                    format!(
+                        "`pub import` re-exports selected names only, not a whole module; list them, as in `pub import {path}.{{Name}}`"
+                    ),
+                ));
             }
             if names.is_empty() && p.eat("as") {
                 alias = p.name()?;
@@ -673,12 +694,15 @@ fn declarations(
     module: Option<String>,
     imports: Vec<Import>,
 ) -> Fallible<Program> {
+    let mut selected = std::collections::HashMap::new();
     for import in &imports {
         for name in &import.names {
             let qualified = format!("{}::{}", import.alias.text, name.text);
             if p.meta.imports_const(&qualified) {
-                p.selected_consts.insert(name.text.clone(), qualified);
+                p.selected_consts
+                    .insert(name.text.clone(), qualified.clone());
             }
+            selected.insert(name.text.clone(), qualified);
         }
     }
     let mut traits = vec![];
@@ -798,9 +822,7 @@ fn declarations(
             let (test, testing) = p.test_attributes(&[])?;
             let public = p.eat("pub");
             if public && p.at("import") {
-                return p.error(
-                    "`pub import` (re-exporting imported names) is not supported yet; importers import the original module, or wrap the item in a pub fn or pub type alias (ADR 0150)",
-                );
+                return p.error("imports must come before other declarations");
             }
             // `ghost` and `lemma` are reserved in Edition 2026, so no existing
             // source can start a declaration with them (ADR 0074, ADR 0089).
@@ -1676,13 +1698,29 @@ fn declarations(
     derive::auto_defaults(&structs, &traits, &functions, &mut impls);
     expand_struct_bounds(&structs, &mut functions, &mut impls, &p.hoisted);
     expand_supertraits(&mut traits, &mut functions, &mut impls);
-    let statics = derive::static_traits(&traits, &|n| p.meta.imports_static_trait(n));
+    // A trait imported by name (`import geo.{Zero}`) is spelled without
+    // its module's alias.
+    let imported = |n: &str| {
+        p.meta.imports_static_trait(n)
+            || selected
+                .get(n)
+                .is_some_and(|q: &String| p.meta.imports_static_trait(q))
+    };
+    let statics = derive::static_traits(&traits, &imported);
     derive::witnesses(&traits, &mut functions, &mut impls, &|n| {
-        statics.contains(n) || p.meta.imports_static_trait(n)
+        statics.contains(n) || imported(n)
     });
     p.meta.static_traits = statics;
     consts.append(&mut p.local_consts);
-    let consts = resolve_constants(p, consts, &mut functions, &mut impls, &mut traits, &enums)?;
+    let consts = resolve_constants(
+        p,
+        consts,
+        &mut functions,
+        &mut impls,
+        &mut traits,
+        &enums,
+        &mut synthetic,
+    )?;
     Ok(Program {
         cst: Cst::new("Program", std::mem::take(&mut p.elements)),
         module,
@@ -1701,6 +1739,8 @@ fn declarations(
         synthetic,
         shifted: vec![],
         suffixed: std::mem::take(&mut p.suffixed),
+        reexports: vec![],
+        constant_arrays: std::mem::take(&mut p.constant_arrays),
     })
 }
 
@@ -1746,6 +1786,7 @@ fn resolve_constants(
     impls: &mut [Impl],
     traits: &mut [Trait],
     enums: &[Enum],
+    synthetic: &mut Vec<(Span, Span)>,
 ) -> Fallible<Vec<Const>> {
     if pending.is_empty() && p.const_uses.is_empty() {
         return Ok(vec![]);
@@ -1758,12 +1799,12 @@ fn resolve_constants(
             .map(|c| Const {
                 name: c.name,
                 ty: c.ty,
-                value: Literal::Unit,
+                value: Constant::Literal(Literal::Unit),
             })
             .collect());
     }
     let (meta, aliases) = (&p.meta, &p.aliases);
-    let imported = |n: &Name| -> Fallible<Option<Literal>> {
+    let imported = |n: &Name| -> Fallible<Option<Constant>> {
         if let Some(value) = meta.imported_const(n)? {
             return Ok(Some(value));
         }
@@ -1816,14 +1857,28 @@ fn resolve_constants(
     }
     if !p.const_uses.is_empty() {
         let meta = &p.meta;
-        let lookup = |n: &Name| -> Fallible<Literal> {
+        let lookup = |n: &Name| -> Fallible<Constant> {
             if let Some(v) = table.get(&n.text) {
                 return Ok(v.clone());
             }
             meta.imported_const(n)?
                 .ok_or_else(|| Diagnostic::new("SHK-N001", n.span, "unknown const"))
         };
-        let uses = &p.const_uses;
+        let uses = constant::Uses {
+            spans: &p.const_uses,
+            value: &lookup,
+            arrays: Default::default(),
+            // After the spans of generated layout code (layout.rs).
+            next: std::cell::Cell::new(
+                synthetic
+                    .iter()
+                    .map(|(range, _): &(Span, Span)| range.end)
+                    .max()
+                    .unwrap_or(Span::SYNTHETIC),
+            ),
+            origins: Default::default(),
+            copied: std::cell::Cell::new(constant::copied_before()),
+        };
         for f in functions
             .iter_mut()
             .chain(impls.iter_mut().flat_map(|i| &mut i.methods))
@@ -1836,9 +1891,13 @@ fn resolve_constants(
                 .chain(&mut f.decreases)
                 .chain([&mut f.body])
             {
-                constant::substitute(e, uses, &lookup)?;
+                let done = constant::substitute(e, &uses);
+                constant::copied_after(uses.copied.get());
+                done?;
             }
         }
+        p.constant_arrays.extend(uses.arrays.into_inner());
+        synthetic.extend(uses.origins.into_inner());
     }
     Ok(consts)
 }
@@ -1851,6 +1910,60 @@ enum TypePosition {
     Result,
 }
 
+/// The locals in scope, innermost last, with the number of each name, so
+/// that asking whether a name is a local takes constant time however long
+/// the function is.
+#[derive(Default)]
+struct Locals {
+    names: Vec<String>,
+    counts: std::collections::HashMap<String, usize>,
+}
+
+impl Locals {
+    fn contains(&self, name: &str) -> bool {
+        self.counts.contains_key(name)
+    }
+
+    fn push(&mut self, name: String) {
+        *self.counts.entry(name.clone()).or_default() += 1;
+        self.names.push(name);
+    }
+
+    fn extend(&mut self, names: impl IntoIterator<Item = String>) {
+        for name in names {
+            self.push(name);
+        }
+    }
+
+    fn pop(&mut self) {
+        if let Some(name) = self.names.pop() {
+            self.forget(&name);
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        while self.names.len() > len {
+            self.pop();
+        }
+    }
+
+    fn forget(&mut self, name: &str) {
+        if let Some(count) = self.counts.get_mut(name) {
+            *count -= 1;
+            if *count == 0 {
+                self.counts.remove(name);
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for Locals {
+    type Target = [String];
+    fn deref(&self) -> &[String] {
+        &self.names
+    }
+}
+
 struct Parser<'a> {
     layout_records: std::collections::HashSet<&'a str>,
     associated_functions: std::collections::HashSet<(String, String)>,
@@ -1860,6 +1973,8 @@ struct Parser<'a> {
     /// `const` declarations inside function bodies (#216), evaluated with
     /// the module's constants, and the names in scope with hidden names.
     local_consts: Vec<constant::Pending>,
+    /// The array literals that replaced uses of array constants (ADR 0168).
+    constant_arrays: std::collections::HashSet<Span>,
     local_const_scope: Vec<(String, String)>,
     /// Constants imported by name, each with its qualified name (#216).
     selected_consts: std::collections::HashMap<String, String>,
@@ -1907,7 +2022,7 @@ struct Parser<'a> {
     /// the patterns that destructure a parameter, each with the hidden
     /// name of the parameter (ADR 0118). `None` elsewhere.
     param_patterns: Option<Vec<(Name, Pattern)>>,
-    locals: Vec<String>,
+    locals: Locals,
     tokens: Vec<Token>,
     pos: usize,
     build_cst: bool,
@@ -3966,8 +4081,7 @@ impl<'a> Parser<'a> {
                 Var(hole)
             }
             "comptime"
-                if self.keyword_block()
-                    && (allow_struct || !self.locals.iter().any(|n| n == "comptime")) =>
+                if self.keyword_block() && (allow_struct || !self.locals.contains("comptime")) =>
             {
                 self.bump();
                 let body = self.block()?;
@@ -4325,7 +4439,7 @@ impl<'a> Parser<'a> {
                     if name.text == "format"
                         && type_args.is_empty()
                         && !self.declares_format
-                        && !self.locals.iter().any(|l| l == "format")
+                        && !self.locals.contains("format")
                     {
                         self.name_format_fields(&mut args);
                     }
@@ -4435,12 +4549,38 @@ impl<'a> Parser<'a> {
                 "[" => {
                     let open = self.tokens[self.pos - 1].span.start;
                     let i = self.expr(0, true)?;
-                    self.expect("]")?;
-                    match i.kind {
-                        Binary(op, lo, hi) if op == "..<" || op == "..=" => {
-                            Self::slice(lhs, *lo, *hi, op == "..=", self.span(open))
+                    // `pair[Int, String]` and `Pair[U8, String].of(1, "a")`
+                    // list type arguments (ADR 0169); the checker decides
+                    // whether the left side takes them.
+                    if self.at(",") {
+                        let mut items = vec![i];
+                        while self.eat(",") {
+                            items.push(self.expr(0, true)?);
                         }
-                        kind => Index(Box::new(lhs), Box::new(Expr { kind, ..i })),
+                        self.expect("]")?;
+                        let span = Span {
+                            start: open + 1,
+                            end: self.tokens[self.pos - 1].span.start,
+                            ..lhs.span
+                        };
+                        let name = Name {
+                            public: false,
+                            text: TYPE_LIST.into(),
+                            span,
+                        };
+                        let list = Expr {
+                            span,
+                            kind: Call(name.into(), items),
+                        };
+                        Index(Box::new(lhs), Box::new(list))
+                    } else {
+                        self.expect("]")?;
+                        match i.kind {
+                            Binary(op, lo, hi) if op == "..<" || op == "..=" => {
+                                Self::slice(lhs, *lo, *hi, op == "..=", self.span(open))
+                            }
+                            kind => Index(Box::new(lhs), Box::new(Expr { kind, ..i })),
+                        }
                     }
                 }
                 "(" => Apply(Box::new(lhs), self.list(")", |p| p.expr(0, true))?),

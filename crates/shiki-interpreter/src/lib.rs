@@ -75,11 +75,13 @@ pub use value::VALUE_DEPTH_LIMIT;
 
 /// Stack that the evaluator keeps free below every step (ADR 0159). A
 /// step that finds less starts a fresh heap segment of twice this size.
-/// It covers the deepest drop of a value (`VALUE_DEPTH_LIMIT` levels,
-/// about 200 bytes each in a debug build), which no code can interrupt to
-/// grow the stack, plus the builtin frames between two checks.
+/// It covers the deepest drop of a value (`VALUE_DEPTH_LIMIT` levels),
+/// which no code can interrupt to grow the stack, plus the builtin frames
+/// between two checks. A chain of structs with an `Option` field takes
+/// about 430 bytes a level to drop in a debug build (each struct holds
+/// its fields in a map), over 40 MiB at the depth limit.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) const STACK_RESERVE: usize = 32 << 20;
+pub(crate) const STACK_RESERVE: usize = 64 << 20;
 /// In WebAssembly (the Playground runs the interpreter in a 64 MiB linear
 /// memory with an 8 MiB stack) a 64 MiB segment cannot be allocated, and the
 /// call and value depth limits are lower there, so the evaluator keeps the

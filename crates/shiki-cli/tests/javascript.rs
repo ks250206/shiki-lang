@@ -364,6 +364,8 @@ fn compare_execution_and_trap_spans() {
         "fixed-width-operator-bounds",
         "explicit-type-arguments",
         "explicit-type-arguments-imported",
+        "explicit-type-argument-lists",
+        "array-constants",
         "trait-method-names",
         "generic-traits",
         "consuming-callbacks",
@@ -397,6 +399,7 @@ fn compare_execution_and_trap_spans() {
         "bitfields",
         "prove-bitfields",
         "layouts/main",
+        "reexports/main",
         "price",
     ] {
         compare(&root, &format!("examples/{fixture}.shiki"), true);

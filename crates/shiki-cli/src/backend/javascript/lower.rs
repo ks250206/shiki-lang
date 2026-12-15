@@ -139,6 +139,8 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
             .map(|f| f.params.iter().map(|(_, t)| int_type(t)).collect())
             .collect(),
         counter: 0,
+        constant_arrays: &program.constant_arrays,
+        constants: HashMap::new(),
         current_loop: String::new(),
         loop_labels: vec![],
         inference: false,
@@ -355,6 +357,10 @@ struct Lower<'a> {
     /// a local after a trap.
     defers: bool,
     counter: usize,
+    /// The array literals that replaced uses of array consts, and the slot
+    /// in `constantArrays` that holds each once built (ADR 0168).
+    constant_arrays: &'a HashSet<Span>,
+    constants: HashMap<Span, usize>,
     current_loop: String,
     // Source loop labels and the ids of their JavaScript loops (ADR 0099).
     loop_labels: Vec<(String, String)>,
@@ -2612,6 +2618,16 @@ impl Lower<'_> {
                     return Ok(format!("consuming({id})"));
                 }
                 return Ok(id);
+            }
+            // A use of an array const is built once (ADR 0168). Updates copy
+            // it first: it never carries the OWNED mark.
+            Array(values) if self.constant_arrays.contains(&e.span) => {
+                let next = self.constants.len();
+                let slot = *self.constants.entry(e.span).or_insert(next);
+                format!(
+                    "(constantArrays[{slot}] ??= array([{}], {pos}))",
+                    self.args(values)?
+                )
             }
             Array(values) => format!("array([{}], {pos})", self.args(values)?),
             // `at` takes a hybrid Int index (ADR 0126).

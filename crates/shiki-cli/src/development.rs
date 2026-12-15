@@ -110,6 +110,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> ExitCode {
                 "doc" => {
                     let module = several.then(|| module_name(project));
                     docs.add(src, &program, &checked, module);
+                    docs.reexports(&sources, &program, several.then(|| module_name(project)));
                     Ok(true)
                 }
                 "fuzz" => fuzz(src, &opts),
@@ -416,7 +417,12 @@ fn unused_imports(src: &str) -> Vec<UnusedImport> {
             }
             continue;
         }
-        let unused: Vec<_> = i.names.iter().filter(|n| !used(&n.text)).collect();
+        // A re-exported name (`pub import`, ADR 0167) is used by importers.
+        let unused: Vec<_> = i
+            .names
+            .iter()
+            .filter(|n| !n.public && !used(&n.text))
+            .collect();
         if unused.len() == i.names.len() {
             // Nothing selected is used: remove the whole import.
             let fix = import_line(src, unused[0].span);
@@ -1076,6 +1082,9 @@ struct Docs {
     types: Vec<serde_json::Value>,
     constants: Vec<serde_json::Value>,
     theorems: Vec<serde_json::Value>,
+    /// Names re-exported with `pub import` (ADR 0167), each documented by
+    /// its original declaration.
+    reexports: Vec<serde_json::Value>,
 }
 
 impl Docs {
@@ -1232,12 +1241,77 @@ impl Docs {
         }
     }
 
+    /// `pub import geo.{Shape}` of the documented module: a section named
+    /// as importers write it, with the original declaration and its
+    /// comments, and the module that declares it.
+    fn reexports(&mut self, sources: &[(String, String)], p: &Program, module: Option<String>) {
+        for r in p.reexports.iter().filter(|r| r.name.span.file == 0) {
+            let Some((_, src)) = sources.get(r.file) else {
+                continue;
+            };
+            let declared = |n: &shiki_syntax::Name| {
+                n.span.file == r.file
+                    && !n.span.is_synthetic()
+                    && src.get(n.span.start..n.span.end) == Some(r.original.as_str())
+            };
+            let function = p.functions.iter().find(|f| declared(&f.name)).map(|f| {
+                let start = src[..f.name.span.start].rfind('\n').map_or(0, |i| i + 1);
+                (f.name.span, src[start..f.body.span.start].trim().to_owned())
+            });
+            let other = || {
+                let fields = |span: Span| {
+                    p.structs
+                        .iter()
+                        .find(|s| s.name.span == span)
+                        .map(|s| &s.fields)
+                        .filter(|fields| fields.iter().any(|(f, _)| !f.public))
+                };
+                // A generic trait is in `templates` (ADR 0161), even one
+                // that nothing instantiates.
+                p.type_names()
+                    .chain(p.templates.iter().map(|t| &t.name))
+                    .chain(p.consts.iter().map(|c| &c.name))
+                    .find(|n| declared(n))
+                    .map(|n| {
+                        let signature = match fields(n.span) {
+                            Some(fields) => public_fields(src, n.span, fields),
+                            None => declaration(src, n.span).to_owned(),
+                        };
+                        (n.span, signature)
+                    })
+            };
+            let Some((span, signature)) = function.or_else(other) else {
+                continue;
+            };
+            let name = match &module {
+                Some(m) => format!("{m}.{}", r.name.text),
+                None => r.name.text.clone(),
+            };
+            let comments = doc_comment(src, span);
+            let note = if r.module == r.path {
+                format!("Re-exported from `{}`.", r.path)
+            } else {
+                format!("Re-exported from `{}`; declared in `{}`.", r.path, r.module)
+            };
+            let text = if comments.is_empty() {
+                note.clone()
+            } else {
+                format!("{note}\n\n{comments}")
+            };
+            self.markdown.push(section(&name, &text, &signature));
+            self.reexports
+                .push(json!({"name":name,"from":r.path,"declaredIn":r.module,
+                "signature":signature,"documentation":comments}));
+        }
+    }
+
     fn print(&self, as_json: bool) {
         if as_json {
             println!(
                 "{}",
                 json!({"schemaVersion":1,"functions":self.functions,"types":self.types,
-                    "constants":self.constants,"theorems":self.theorems})
+                    "constants":self.constants,"theorems":self.theorems,
+                    "reexports":self.reexports})
             );
         } else {
             println!("# Shiki API\n");

@@ -66,7 +66,44 @@ fn main() effects { Console } {
 
 選んだ型の関連関数（`Holder.new()`）や、名前付きのフィールドを持つ列挙子（`Shape.Rect { w: 5 }`）もそのまま使えます。名前が多いときは波括弧の中で改行でき、最後の名前の後にカンマを置いても構いません。同じモジュールから二度選ぶと、選んだ名前を合わせたものになります。波括弧の中で名前を変えること（`import geo.{Pt as P}`）はできないので、`import geo as g` として `g.Pt` と書きます。`shiki lint` は選んだ名前ごとに使われているかを調べ、使っていない名前だけを `SHK-W005` で報告します。
 
-選んだ名前が同じファイルの宣言や別の `import` の名前と重なると `SHK-N002`、公開されていない名前や存在しない名前はそれぞれ `SHK-N004`、`SHK-N001` です。選んだ名前を他のモジュールに再公開する `pub import` はまだなく、書くと理由を示す `SHK-P001` になります。型は `pub type Point = geo.Point` の別名で公開できます（[ADR 0150](https://github.com/ks250206/shiki-lang/blob/main/specification/0150-explicit-type-arguments-and-builder-hints.md)）。
+選んだ名前が同じファイルの宣言や別の `import` の名前と重なると `SHK-N002`、公開されていない名前や存在しない名前はそれぞれ `SHK-N004`、`SHK-N001` です。選んだ名前を他のモジュールにも公開するには、次の `pub import` を使います。
+
+## 選んだ名前を再公開する
+
+`pub import パス.{名前, ...}` と書くと、選んだ名前がこのモジュールの公開する名前にもなります。ライブラリの `lib.shiki` が下位のモジュールの型や関数をまとめて公開するときに使います。`math` フォルダの隣に `shapes.shiki` を保存します。
+
+```shiki title="shapes.shiki"
+module shapes
+pub import math.geometry.{Point, norm2}
+
+pub fn origin() -> Point {
+  Point { x: 0, y: 0 }
+}
+```
+
+```shiki title="main.shiki"
+module main
+import shapes.{Point, norm2, origin}
+
+fn main() effects { Console } {
+  let p = Point { x: 5, y: 12 }
+  println(norm2(p))
+  println(norm2(origin()))
+}
+```
+
+```text title="実行結果"
+169
+0
+```
+
+再公開した名前は元の宣言そのものです。`shapes.Point` と `math.geometry.Point` は同じ型で、メソッド、トレイトの実装、列挙子のパターンもそのまま使えます。再公開をさらに `pub import` で再公開することも、依存パッケージの `lib.shiki` から再公開することもできます。言語サーバーの定義への移動とホバー、`shiki doc` は元の宣言を示します。
+
+- 再公開できるのは `pub` の名前だけです。公開されていない名前は `SHK-N004` です。
+- 再公開した名前が同じファイルの宣言や別の `import` の名前と重なると `SHK-N002` です。
+- `pub import geo` のようにモジュール全体を再公開すること、`pub import geo.*`、`as` で名前を変えることはできず、`SHK-P001` になります。再公開は新しい名前を作りません。
+
+型に別の名前を付けて公開するときは、`pub type Pt = geo.Point` の別名を使います（[ADR 0150](https://github.com/ks250206/shiki-lang/blob/main/specification/0150-explicit-type-arguments-and-builder-hints.md)、[ADR 0167](https://github.com/ks250206/shiki-lang/blob/main/specification/0167-selective-reexports.md)）。
 
 ## 読み込みの規則
 

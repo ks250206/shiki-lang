@@ -462,6 +462,7 @@ impl Vm<'_> {
                 widgets: None,
                 out,
                 numeric_cache: std::collections::HashMap::new(),
+                constants: Default::default(),
                 envs: Vec::new(),
                 fuel: None,
             };
