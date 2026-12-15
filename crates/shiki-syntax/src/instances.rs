@@ -741,6 +741,12 @@ fn substitute_index(e: &mut Expr, map: &HashMap<&str, &Type>, values: &HashSet<S
         ExprKind::Index(base, arg) if matches!(base.kind, ExprKind::Var(_)) => {
             substitute_index(arg, map, values);
         }
+        // `h.pair[T, U](x)` lists its type arguments (ADR 0169).
+        ExprKind::Call(c, items) if c.name.text == crate::core_types::TYPE_LIST => {
+            items
+                .iter_mut()
+                .for_each(|i| substitute_index(i, map, values));
+        }
         _ => {}
     }
 }
@@ -759,7 +765,26 @@ fn type_expr(t: &Type, span: Span) -> Option<Expr> {
             span,
             kind: ExprKind::Index(Box::new(base), Box::new(type_expr(arg, span)?)),
         }),
-        _ => None,
+        // `Pair[Int, String]` is written as a list (ADR 0169).
+        args => {
+            let items = args
+                .iter()
+                .map(|a| type_expr(a, span))
+                .collect::<Option<Vec<_>>>()?;
+            let name = Name {
+                public: false,
+                text: crate::core_types::TYPE_LIST.into(),
+                span,
+            };
+            let list = Expr {
+                span,
+                kind: ExprKind::Call(name.into(), items),
+            };
+            Some(Expr {
+                span,
+                kind: ExprKind::Index(Box::new(base), Box::new(list)),
+            })
+        }
     }
 }
 

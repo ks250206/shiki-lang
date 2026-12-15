@@ -173,6 +173,7 @@ fn product(c: dyn Container) -> Int { c.fold(1, fn(a, x) { a * x }) }
 struct Helper {}
 impl Helper {
   fn id[U](self: Helper, x: U) -> U { x }
+  fn pair[A, B](self: Helper, a: A, b: B) -> (A, B) { (a, b) }
 }
 trait Keep[T] {
   fn keep(self: Self, x: T) -> T {
@@ -233,6 +234,16 @@ trait Reading[T] {
 impl Reading[String] for P {}
 fn paired[A: Pairing[String]](a: A) -> (String, Bool) { a.pair(true) }
 
+// Lists of type arguments in a default body take each instance's types
+// (ADR 0161, ADR 0169).
+struct Two[A, B] { a: A, b: B }
+trait Both[T] {
+  fn both(self: Self, x: T) -> (T, Int) { Helper {}.pair[T, Int](x, 1) }
+  fn two(self: Self, x: T) -> Two[T, Bool] { Helper {}.id[Two[T, Bool]](Two { a: x, b: true }) }
+}
+impl Both[String] for P {}
+impl Both[Int] for P {}
+
 fn main() effects { Console } {
   let p = P { x: 1, y: 2 }
   let text: String = p.conv()
@@ -269,4 +280,5 @@ fn main() effects { Console } {
   let explicit: (String, Bool) = p.pair[Bool](true)
   let inferred: (Int, Char) = p.pair('c')
   println((explicit, inferred, paired(p), p.read(["a", "b"], 1)))
+  println((Both[String].both(p, "s"), Both[Int].both(p, 2), Both[String].two(p, "t")))
 }

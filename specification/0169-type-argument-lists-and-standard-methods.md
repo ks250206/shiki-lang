@@ -56,6 +56,8 @@ ADR 0150 の 1 つの型引数の規則を広げる。
 - 数が合わないと「method 'map' on Iterator[Int] takes 1 type argument, found 2; write all of them, or none to infer them (U)」のように、メソッドの型引数の名前を添えて示す。型引数のないメソッド（`len`）は「method 'len' on Array[Int] has no type parameters」で始まる SHK-T002 とする。
 - 実行時の表現は変わらない。型検査器が `xs.map[String](f)` を `xs.map(f)` に書き換えるので、4 つのバックエンドに変更は要らない。
 
+型引数を持つトレイトの既定の本体を具体化するとき（[ADR 0161](0161-generic-traits.md)）は、並べた型引数（`h.pair[T, Int](x, 1)`、`h.id[Two[T, Bool]](v)`）の `T` も具体化の型に置き換える。
+
 ## 理由
 
 型引数の並びは、型検査器が左側の宣言を知ってから解釈する。構文解析器は名前の種類を知らないので、カンマの並びを内部の呼び出しとして残し、添字か型引数かの判断を型検査器に任せる。これは ADR 0150 の 1 つの型引数の扱い（添字の木を型検査器が書き換える）と同じで、`a[i]` の意味は変わらない。
