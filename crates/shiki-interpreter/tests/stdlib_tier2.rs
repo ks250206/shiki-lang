@@ -239,19 +239,23 @@ fn main() {
   assert uf.component_count() == 3
   let bs = col.bit_set(128).unwrap().insert(5).unwrap().insert(70).unwrap()
   assert bs.contains(5) == Ok(true) && bs.contains(70) == Ok(true) && bs.count_ones() == 2
-  let cache = col.lru_cache[Int](2).unwrap().put("a", 1).put("b", 2)
+  let cache = col.lru_cache[String, Int](2).unwrap().put("a", 1).put("b", 2)
   let (got, cache2) = cache.get("a")
   assert got == Some(1)
   let cache3 = cache2.put("c", 3)
   assert !cache3.contains_key("b") && cache3.contains_key("a") && cache3.contains_key("c")
   let rb = col.ring_buffer[Int](2).unwrap().push(10).push(20).push(30)
   assert rb.to_array() == [20, 30]
-  // Issue #220: sizes up to 1048576; the LRU cache keeps 4096 (ADR 0144).
+  // Issue #220: sizes up to 1048576 (ADR 0144); the LRU cache has no upper
+  // bound and takes any hashable key (ADR 0163).
   let wide = col.bit_set(1048576).unwrap().insert(1048575).unwrap()
   assert wide.contains(1048575) == Ok(true) && wide.count_ones() == 1
   assert col.bit_set(1048577).is_err() && col.union_find(1048577).is_err()
   assert col.ring_buffer[Int](1048576).is_ok() && col.ring_buffer[Int](1048577).is_err()
-  assert col.lru_cache[Int](4096).is_ok() && col.lru_cache[Int](4097).is_err()
+  assert col.lru_cache[String, Int](4097).is_ok() && col.lru_cache[String, Int](0).is_err()
+  let pairs = col.lru_cache[(Int, Char), F64](2).unwrap().put((1, 'a'), 0.5).put((2, 'b'), 1.5)
+  let (hit, pairs2) = pairs.get((1, 'a'))
+  assert hit == Some(0.5) && pairs2.put((3, 'c'), 2.5).keys() == [(1, 'a'), (3, 'c')]
   let ps = col.prefix_set().insert("apple").insert("app").insert("banana")
   assert ps.with_prefix("app") == ["app", "apple"]
 

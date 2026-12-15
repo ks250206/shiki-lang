@@ -375,7 +375,7 @@ fn main() {
   assert time.format(nxt, "UTC").unwrap() == "2026-06-01T09:45:00Z"
 
   // std.collections: LruCache in-place shift order.
-  let mut lru = col.lru_cache[Int](3).unwrap()
+  let mut lru = col.lru_cache[String, Int](3).unwrap()
   lru = lru.put("a", 1).put("b", 2).put("c", 3)
   let (got, lru2) = lru.get("a")
   assert got == Some(1)

@@ -939,11 +939,14 @@ fn infer_program<'a>(
     }
     // Only plain data moves: releasing a resource, closure or iterator at
     // its last use instead of at scope exit would be observable.
+    // A move that renames its binding releases nothing early (ADR 0163).
     let mut moves = crate::uniqueness::moves(program, &definitions);
+    let renames = crate::uniqueness::renames(program, &definitions);
     moves.retain(|span| {
-        types
-            .get(span)
-            .is_some_and(|ty| globals.plain_data(ty, &mut HashSet::new()))
+        renames.contains(span)
+            || types
+                .get(span)
+                .is_some_and(|ty| globals.plain_data(ty, &mut HashSet::new()))
     });
     globals.moves = moves.into_iter().collect();
     globals.parameter_names = crate::uniqueness::parameter_names(program);

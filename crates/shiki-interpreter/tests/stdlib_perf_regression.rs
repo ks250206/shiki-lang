@@ -261,7 +261,7 @@ fn main() {
   assert kvs == [("b", "3"), ("a", "5"), ("c", "4")]
 
   // LruCache MRU hit, miss, update-at-tail, and eviction
-  let mut lru: collections.LruCache[Int] = collections.lru_cache(2).unwrap()
+  let mut lru: collections.LruCache[String, Int] = collections.lru_cache(2).unwrap()
   lru = lru.put("a", 1).put("b", 2)
   let (v1, lru1) = lru.get("b")
   assert v1.unwrap() == 2 && lru1.keys() == ["a", "b"]

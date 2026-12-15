@@ -151,36 +151,38 @@ impl BitSet {
   }
 }
 
-// --- Bounded LRU Cache (string keys, most-recently-used at tail) ---
-// The capacity stays at 4096 deliberately (ADR 0144): `V` is generic, so the
-// maps cannot be proven plain data and each update copies them.
-// Internal sequence counters track recency in O(log n); structural `==`
-// compares private metadata as well as entries, so compare `keys`/`peek` for
-// logical equivalence.
+// --- Bounded LRU Cache (hashable keys, most-recently-used at tail) ---
+// Recency is a sequence number per entry: `items` maps a key to its number
+// and value, `order` maps each number back to its key, so the least recently
+// used entry is `order.min()`. Every operation is O(log n) in the size of
+// the cache (ADR 0163). Each method takes `self` apart with a pattern so the
+// maps it updates are uniquely owned and change in place. Structural `==`
+// compares the private sequence numbers as well as the entries, so compare
+// `keys`/`peek` for logical equivalence.
 
-pub struct LruCache[V] {
+pub struct LruCache[K: Hash, V] {
   cap: Int,
-  items: Map[String, (Int, V)],
-  order: Map[Int, String],
+  items: Map[K, (Int, V)],
+  order: Map[Int, K],
   next_seq: Int,
   invariant cap > 0 && items.len() <= cap && items.len() == order.len()
 }
 
-pub fn lru_cache[V](capacity: Int) -> Result[LruCache[V], String] {
-  if capacity < 1 || capacity > 4096 { return Err("lru_cache capacity must be in 1..=4096") }
-  LruCache.try_from[V](capacity, Map.new(), Map.new(), 0)
+pub fn lru_cache[K: Hash, V](capacity: Int) -> Result[LruCache[K, V], String] {
+  if capacity < 1 { return Err("lru_cache capacity must be at least 1") }
+  LruCache.try_from[K, V](capacity, Map.new(), Map.new(), 0)
 }
 
-impl[V] LruCache[V] {
+impl[K: Hash, V] LruCache[K, V] {
   pub fn len(self: Self) -> Int { self.items.len() }
   pub fn capacity(self: Self) -> Int { self.cap }
   pub fn is_empty(self: Self) -> Bool { self.items.is_empty() }
 
-  pub fn contains_key(self: Self, key: String) -> Bool {
+  pub fn contains_key(self: Self, key: K) -> Bool {
     self.items.contains_key(key)
   }
 
-  pub fn peek(self: Self, key: String) -> Option[V] {
+  pub fn peek(self: Self, key: K) -> Option[V] {
     match self.items.get(key) {
       Some((_, v)) => Some(v),
       None => None,
@@ -188,30 +190,34 @@ impl[V] LruCache[V] {
   }
 
   // Returns (value, updated_cache) promoting key to most-recently-used.
-  pub fn get(self: Self, key: String) -> (Option[V], Self) {
-    match self.items.get(key) {
-      None => (None, self),
+  pub fn get(self: Self, key: K) -> (Option[V], Self) {
+    let LruCache { cap, items, order, next_seq } = self
+    let mut items = items
+    let mut order = order
+    match items.get(key) {
+      None => (None, LruCache.try_from[K, V](cap, items, order, next_seq).unwrap()),
       Some((old_seq, v)) => {
-        if self.order.max_key() == Some(old_seq) {
-          return (Some(v), self)
+        if order.max_key() == Some(old_seq) {
+          return (Some(v), LruCache.try_from[K, V](cap, items, order, next_seq).unwrap())
         }
-        let seq = self.next_seq
-        let order = self.order.remove(old_seq).insert(seq, key)
-        let items = self.items.insert(key, (seq, v))
-        (Some(v), LruCache.try_from[V](self.cap, items, order, seq + 1).unwrap())
+        order = order.remove(old_seq)
+        order = order.insert(next_seq, key)
+        items = items.insert(key, (next_seq, v))
+        (Some(v), LruCache.try_from[K, V](cap, items, order, next_seq + 1).unwrap())
       }
     }
   }
 
-  pub fn put(self: Self, key: String, value: V) -> Self {
-    let mut items = self.items
-    let mut order = self.order
+  pub fn put(self: Self, key: K, value: V) -> Self {
+    let LruCache { cap, items, order, next_seq } = self
+    let mut items = items
+    let mut order = order
     match items.get(key) {
       Some((old_seq, _)) => {
         order = order.remove(old_seq)
       }
       None => {
-        if items.len() >= self.cap {
+        if items.len() >= cap {
           match order.min() {
             Some((evict_seq, evict_key)) => {
               order = order.remove(evict_seq)
@@ -222,24 +228,26 @@ impl[V] LruCache[V] {
         }
       }
     }
-    let seq = self.next_seq
-    items = items.insert(key, (seq, value))
-    order = order.insert(seq, key)
-    LruCache.try_from[V](self.cap, items, order, seq + 1).unwrap()
+    items = items.insert(key, (next_seq, value))
+    order = order.insert(next_seq, key)
+    LruCache.try_from[K, V](cap, items, order, next_seq + 1).unwrap()
   }
 
-  pub fn remove(self: Self, key: String) -> Self {
-    match self.items.get(key) {
-      None => self,
+  pub fn remove(self: Self, key: K) -> Self {
+    let LruCache { cap, items, order, next_seq } = self
+    let mut items = items
+    let mut order = order
+    match items.get(key) {
+      None => (),
       Some((old_seq, _)) => {
-        let items = self.items.remove(key)
-        let order = self.order.remove(old_seq)
-        LruCache.try_from[V](self.cap, items, order, self.next_seq).unwrap()
+        items = items.remove(key)
+        order = order.remove(old_seq)
       }
     }
+    LruCache.try_from[K, V](cap, items, order, next_seq).unwrap()
   }
 
-  pub fn keys(self: Self) -> Array[String] {
+  pub fn keys(self: Self) -> Array[K] {
     self.order.values().collect()
   }
 }
