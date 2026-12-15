@@ -161,3 +161,30 @@ fn indistinct_built_in_implementers_are_called_only_on_known_types() {
         d.message
     );
 }
+
+#[test]
+fn rejected_built_in_targets_suggest_only_what_compiles() {
+    // A built-in generic type takes no inherent impl, so the advice for a
+    // concrete instance names only the generic trait impl.
+    let array = failure(&format!(
+        "{SHOW}impl Show for Array[Int] {{\n  fn show(self: Self) -> String {{ \"a\" }}\n}}\nfn main() {{}}"
+    ));
+    assert_eq!(
+        array.message,
+        "a trait is implemented for every instance of a generic type, not for one such as Array[Int]; write impl[T] Show for Array[T] (ADR 0162)"
+    );
+    let tuple = failure(&format!(
+        "{SHOW}impl Show for (Int, String) {{\n  fn show(self: Self) -> String {{ \"t\" }}\n}}\nfn main() {{}}"
+    ));
+    assert_eq!(
+        tuple.message,
+        "a trait is implemented for every instance of a generic type, not for one such as (Int, String); write impl[T, U] Show for (T, U) (ADR 0162)"
+    );
+    // A specialized inherent impl never shows its synthetic parameters.
+    let inherent =
+        failure("impl Array[Int] {\n  fn total(self: Self) -> Int { 0 }\n}\nfn main() {}");
+    assert_eq!(
+        inherent.message,
+        "an inherent impl cannot add methods to the built-in type Array; declare a trait in this module and implement it for Array (ADR 0174)"
+    );
+}

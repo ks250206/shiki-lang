@@ -1541,16 +1541,41 @@ fn declarations(
                             .map(|i| ["T", "U", "V", "W"].get(i).map_or_else(|| format!("T{i}"), |t| (*t).to_owned()))
                             .collect::<Vec<_>>()
                             .join(", ");
+                        let given = arguments
+                            .iter()
+                            .map(|a| a.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        // A built-in generic type takes no inherent impl
+                        // (ADR 0174), and a tuple reads `(A, B)`.
+                        let tuple = target.text == TUPLE;
+                        let builtin = tuple
+                            || matches!(
+                                target.text.as_str(),
+                                "Array" | "Option" | "Set" | "Map" | "Result"
+                            );
+                        let (shown, general) = if tuple {
+                            (format!("({given})"), format!("({params})"))
+                        } else {
+                            (
+                                format!("{}[{given}]", target.text),
+                                format!("{}[{params}]", target.text),
+                            )
+                        };
+                        let inherent = if builtin {
+                            String::new()
+                        } else {
+                            format!(
+                                ", or put the methods in an inherent impl {}[...] {{ ... }}",
+                                target.text
+                            )
+                        };
                         return Err(Diagnostic::new(
                             "SHK-T007",
                             target.span,
                             format!(
-                                "a trait is implemented for every instance of a generic type, not for one such as {}[{}]; write impl[{params}] {} for {}[{params}], or put the methods in an inherent impl {}[...] {{ ... }} (ADR 0162)",
-                                target.text,
-                                arguments.iter().map(|a| a.text.as_str()).collect::<Vec<_>>().join(", "),
+                                "a trait is implemented for every instance of a generic type, not for one such as {shown}; write impl[{params}] {} for {general}{inherent} (ADR 0162)",
                                 interface.text,
-                                target.text,
-                                target.text
                             ),
                         ));
                     }

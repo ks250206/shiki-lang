@@ -688,9 +688,12 @@ impl<'a> Globals<'a> {
             .map(|g| g.text.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        let shown = if target == TUPLE {
+        // A specialized inherent impl (`impl Array[Int]`) has synthetic
+        // parameter names (`%S0`), which never reach a message.
+        let synthetic = i.generics.iter().any(|g| g.text.starts_with('%'));
+        let shown = if target == TUPLE && !synthetic {
             format!("({params})")
-        } else if params.is_empty() {
+        } else if params.is_empty() || synthetic {
             display_name(target)
         } else {
             format!("{}[{params}]", display_name(target))
