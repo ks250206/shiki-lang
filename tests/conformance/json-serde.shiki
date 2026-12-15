@@ -74,7 +74,14 @@ fn kelvin(t: String) -> Result[Quantity[F64, Kelvin], String] { Json.decode(t) }
 fn maps(t: String) -> Result[Map[String, Array[Int]], String] { Json.decode(t) }
 fn tup(t: String) -> Result[(Int, String, Bool), String] { Json.decode(t) }
 
+// A field may be named like a JavaScript object's prototype.
+struct Proto { __proto__: Int, b: Int }
+fn proto(t: String) -> Result[Proto, String] { Json.decode(t) }
+
 fn main() effects { Console } {
+  let p = proto("{\"__proto__\": 42, \"b\": 3}")
+  println(p)
+  println(Json.encode(p.unwrap()))
   let r = Reading {
     meta: Meta { site_id: "lab-1", batch: 7 },
     kind: Temperature,

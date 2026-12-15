@@ -2120,7 +2120,10 @@ impl Lower<'_> {
                 self.locals = saved;
             }
             ExprKind::Var(n) => {
-                let function = self.task_function(n, &[])?;
+                let function = match self.task_function(n, &[])? {
+                    id if self.locals.contains_key(&n.text) => id,
+                    id => self.generic_value(&n.text, id, args[2].span),
+                };
                 self.module.line(
                     args[2].span,
                     format!("const {worker} = item => [{function}, [item]];"),
@@ -2138,7 +2141,17 @@ impl Lower<'_> {
             return Ok(self.temp(n.span, id.clone()));
         }
         if let Some(id) = self.reference(&n.text, n.span) {
-            return Ok(id);
+            // A generic async function receives the shapes of its
+            // instantiation after its arguments, as in a direct call: a
+            // `Channel.send` inside it charges `T` by them.
+            let callee = self
+                .functions
+                .get(n.text.as_str())
+                .map(|&i| &self.declarations[i]);
+            return Ok(match callee.and_then(|f| self.type_shapes(f, args)) {
+                Some(shapes) => format!("(($ctx, ...$args) => {id}($ctx, ...$args, {shapes}))"),
+                None => id,
+            });
         }
         match n.text.as_str() {
             "Fs.read_text" | "Fs.read_bytes" | "Fs.list" | "Fs.write_text" | "Fs.write_bytes"

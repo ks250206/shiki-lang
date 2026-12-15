@@ -1,3 +1,4 @@
+Ok([Proto { __proto__: 7, b: 8 }])
 Ok("[\"site-id,batch,kind,latency,temp,retries,level,note,ch/µA,mark,ok\\r\\n\\\"lab,1 \\\"\\\"x\\\"\\\"\\\",7,temp_c,25.0,298.15 K,4,L9,,1.5e-7,😀,true\\r\\n\\\"\\\",-1,voltage,1e23,0.1 K,0,L0,\\\"multi\\nline\\r\\nnote\\\",,\\\",\\\",false\\r\\n\"]")
 ["ch/µA,kind,latency,level,mark,batch,site-id,note,ok,retries,temp\r\n1.5e-7,temp_c,25.0,L9,😀,7,\"lab,1 \"\"x\"\"\",,true,4,298.15 K\r\n,voltage,1e23,L0,\",\",-1,\"\",\"multi\nline\r\nnote\",false,0,0.1 K\r\n"]
 ["site-id;batch;kind;latency;temp;retries;level;note;ch/µA;mark;ok\r\n\"lab,1 \"\"x\"\"\";7;temp_c;25,0;298,15 K;4;L9;;1,5e-7;😀;true\r\n\"\";-1;voltage;1e23;0,1 K;0;L0;\"multi\nline\r\nnote\";;,;false\r\n"]

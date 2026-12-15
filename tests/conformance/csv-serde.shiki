@@ -36,7 +36,12 @@ fn show(r: Result[String, String]) -> String {
   match r { Ok(t) => Json.encode([t]).unwrap_or("?"), Err(e) => "Err: " + e }
 }
 
+// A field may be named like a JavaScript object's prototype.
+struct Proto { __proto__: Int, b: Int }
+fn protos(t: String) -> Result[Array[Proto], String] { Csv.decode(t) }
+
 fn main() effects { Console } {
+  println(protos("__proto__,b\n7,8\n"))
   let r = Row {
     meta: Meta { site: "lab,1 \"x\"", batch: 7 },
     kind: Temperature,

@@ -1,3 +1,5 @@
+Ok(Proto { __proto__: 42, b: 3 })
+Ok("{\"__proto__\":42,\"b\":3}")
 {"batch":7,"kind":"temp_c","latency":25.0,"level":"9","retries":3,"site-id":"lab-1","temp":25.0}
 Ok("{\"site-id\":\"lab-1\",\"batch\":7,\"kind\":\"temp_c\",\"latency\":25.0,\"temp\":25.0,\"retries\":3,\"level\":\"9\"}")
 Ok(Reading { kind: Temperature, latency: 0.025 Second, level: 9, local_id: 0, meta: Meta { batch: 7, site_id: "lab-1" }, note: None, retries: 3, temp: 298.15 Kelvin })

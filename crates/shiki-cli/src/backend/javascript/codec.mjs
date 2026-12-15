@@ -904,9 +904,12 @@ function prefixed(key, read) {
 function codecMap(entries, span) {
   return aggregate(new Map(entries), entries.map(([, v]) => v), span);
 }
+// Own properties, also for a field named `__proto__`, as the computed keys
+// of a record literal make them.
 function codecRecord(shape, values, span) {
   const fields = {};
-  for (const name of shape.names) fields[name] = values[name];
+  for (const name of shape.names)
+    Object.defineProperty(fields, name, { value: values[name], writable: true, enumerable: true, configurable: true });
   return record(shape.name, fields, span);
 }
 function codecInput(text) {
@@ -1446,7 +1449,7 @@ class CsvPlan {
   }
 }
 function csvRecord(vm, shape, path, leaves) {
-  const values = {};
+  const values = Object.create(null);
   for (const field of declaredOrder(shape)) {
     if (shape.skipped.has(field)) {
       values[field] = fallbackValue(vm, shape.serdeDefaults.get(field));

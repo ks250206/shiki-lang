@@ -60,6 +60,8 @@ function transferItem(value, shape) {
       push(v.values, s?.i);
       bytes += v.values.length * 8 + 8;
     } else if (v.unit !== undefined) bytes += 8;
+    // A tensor: eight bytes per element, as storage.rs charges `Data`.
+    else if (v.dtype !== undefined && v.data !== undefined) bytes += v.data.length * 8;
     else if (v.tag !== undefined) {
       const fields = s?.v?.[v.tag === "@tuple" ? "@tuple" : v.tag.split("::").at(-1)];
       if (v.fields.length <= SYNC_LIMIT) v.fields.forEach((x, i) => pending.push([x, depth + 1, fields?.[i]]));

@@ -82,6 +82,11 @@ async fn sizes(input: Channel[String]) -> Result[Array[Int], String] effects { A
   Ok(out)
 }
 
+// A generic sender charges `T` by the shapes of its instantiation.
+async fn send_any[T: Send](ch: Channel[T], value: T) -> Result[Unit, String] effects { Async } {
+  await Channel.send(ch, value)
+}
+
 async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
   let numbers = (await Channel.new[Int](4))?
   println(await Task.zip(produce(numbers, 2000), total(numbers)))
@@ -133,6 +138,11 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
   // A worker of Task.all charges the same message size.
   let spare = (await Channel.new[Array[Char]](1))?
   println(await Task.all([letters], 1, fn(xs: Array[Char]) { Channel.send(spare, xs) }))
+  println(await send_any(spare, letters))
+  println(await Task.zip(send_any(spare, letters), send_any(spare, ['a'])))
+  let tensors = (await Channel.new[Tensor[F64, 2]](1))?
+  println(await Channel.send(tensors, Tensor[F64, 2]([1.0, 2.0])))
+  println(await Channel.recv(tensors))
   let words = (await Channel.new[Array[String]](1))?
   let mut ws: Array[String] = []
   for i in 0..<7300 {
