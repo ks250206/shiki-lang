@@ -62,7 +62,7 @@ impl Area for Square {
 `impl Area for Rect` を `impl Rect` に変更すると、`r.area()` は呼び出せても `measure(r)` は `SHK-T007` になります。制約を満たすには `Area` を実装すると明示します。
 
 - メソッド名、引数と戻り値の型を宣言に合わせます。`effects` は宣言にあるものだけを使えます。`Console` を宣言したメソッドを、何も出力しない実装で `effects` なしに書くこともできます。実装の不足や重複、同じ型のフィールドとメソッドの名前の重複はエラーです。メソッドは名前で探すので、同じ名前のメソッドを宣言する 2 つのトレイトを 1 つの型に実装することはできません。
-- 開発版では `struct` または `enum` を定義したモジュールに `impl` を書きます。固有メソッドの公開には `pub fn` を使います。トレイトのメソッドは `trait` の公開範囲に従います。
+- `impl` を書けるのは、トレイトか型のどちらかを宣言したモジュールです（孤児規則）。自分のモジュールのトレイトは、組み込みの型や他のモジュールの型にも実装できます（[組み込みの型に実装する](#組み込みの型に実装する)）。固有の `impl` は型を宣言したモジュールにだけ書けます。固有メソッドの公開には `pub fn` を使います。トレイトのメソッドは `trait` の公開範囲に従います。
 - [関連型](../../guide/type-system/)で実装ごとに戻り値の型を指定できます。トレイトのメソッドに本体を書くと既定の実装になります（[既定の実装](#既定の実装)）。トレイトのメソッド固有の型パラメータ（`fn conv[U](...)`）と、型パラメータを持つトレイト（`trait Conv[T]`）は今後の拡張で、書くと `SHK-P001` になります。
 
 ## 複数の制約を使う
@@ -681,6 +681,60 @@ fn main() effects { Console } {
 - どちらの `conv` を呼ぶかは、`let s: String = p.conv()` のような期待される型、制約 `X: Conv[String]`、または `Conv[Int].conv(p)` で決まります。決まらなければ `SHK-T007` です。
 - `impl` と制約には具体的な型を書きます。`impl[T] Conv[T] for Wrapper[T]` や `fn f[T, X: Conv[T]]` のように型パラメータを書くと `SHK-T007` です。
 - 型引数を持つトレイトは関数の制約にだけ書けます。構造体と `impl` の制約、親トレイト、`dyn Conv[Int]` にはまだ使えません。型引数には制約を書けません（[ADR 0161](https://github.com/ks250206/shiki-lang/blob/main/specification/0161-generic-traits.md)）。
+
+## 組み込みの型に実装する
+
+自分のモジュールで宣言したトレイトは、`Int`・`F64`・`Bool`・`Char`・`String`・`Unit`・固定幅整数（`U8` など）と、`Array[T]`・`Option[T]`・`Result[T, E]`・`Map[K, V]`・`Set[T]`・タプル（`(A, B)` から 12 要素まで）に実装できます。型引数を持つ型は、`impl[T: Show] Show for Array[T]` のようにすべての具体化に対して実装します。
+
+```shiki
+trait Show {
+  fn show(self: Self) -> String
+}
+
+impl Show for Int {
+  fn show(self: Self) -> String { "#" + self.to_string() }
+}
+
+impl Show for String {
+  fn show(self: Self) -> String { "'" + self + "'" }
+}
+
+impl[T: Show] Show for Array[T] {
+  fn show(self: Self) -> String {
+    "[" + self.iter().map(fn(x: T) { x.show() }).collect().join(" ") + "]"
+  }
+}
+
+impl[A: Show, B: Show] Show for (A, B) {
+  fn show(self: Self) -> String { self.0.show() + " => " + self.1.show() }
+}
+
+fn describe[T: Show](x: T) -> String { "<" + x.show() + ">" }
+
+fn main() effects { Console } {
+  println(5.show())
+  println(describe([(1, "one"), (2, "two")]))
+  let items: Array[dyn Show] = [3, "four", [5, 6]]
+  for item in items {
+    println(item.show())
+  }
+}
+```
+
+```text title="実行結果"
+#5
+<[#1 => 'one' #2 => 'two']>
+#3
+'four'
+[#5 #6]
+```
+
+- `5.show()` のように値に対して呼べるほか、制約 `T: Show`、`dyn Show`、`Show.show(x)` からも呼べます。`T.zero()` のような関連関数は `Int.zero()` と書きます。
+- 組み込みの型がすでに同じ名前のメソッドを持つときは、値に対する `"abc".len()` は組み込みのメソッドです。トレイトのメソッドは `Measure.len("abc")` や、制約と `dyn` を通して呼びます（[同名のメソッド](#同名のメソッド)と同じ規則）。
+- 他のモジュールのトレイト（標準の `Display` や `Add` を含む）を組み込みの型や他のモジュールの型に実装すると `SHK-T007` です。自分のモジュールでトレイトを宣言して実装します。固有の `impl Int { ... }` も `SHK-T007` です。同じ型に同じトレイトを 2 回実装することもできません。
+- JavaScript の実行時は、整数（`Int` と固定幅整数）を幅のない数で、`Char` を 1 文字の文字列で表します。そのため、1 つのトレイトを `Int` と `U8`、あるいは `Char` と `String` の両方に実装したときは、それらの値を制約・`dyn`・トレイトの既定の実装を通して使えず `SHK-T007` になります。`'x'.show()` のように型の決まった値に対する呼び出しは使えます。
+
+詳しくは [ADR 0174](https://github.com/ks250206/shiki-lang/blob/main/specification/0174-traits-for-built-in-types.md) にあります。
 
 ## 異なる型を 1 つの配列にまとめる
 

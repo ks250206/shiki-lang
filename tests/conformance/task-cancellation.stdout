@@ -1,0 +1,35 @@
+Err("negative timeout")
+finished 1
+cleanup 1
+Ok(1)
+finished 1
+cleanup 1
+cleanup 5
+Err("timeout")
+Ok(Err("negative"))
+Ok(Ok(8))
+Err("timeout")
+Ok(29994)
+cleanup 6
+finished 1
+cleanup 1
+(1, 1)
+finished 1
+cleanup 1
+(1, 1)
+cleanup 4
+finished 1
+cleanup 1
+Ok((1, 1))
+cleanup 4
+cleanup 3
+Err("timeout")
+finished 1
+cleanup 1
+finished 2
+cleanup 2
+cleanup 3
+Err("timeout")
+finished 1
+cleanup 1
+Ok((Ok(2), 1))

@@ -277,6 +277,21 @@ impl Checked<'_> {
         self.globals.owner_of(ty)
     }
 
+    /// The runtime owner of a type for source-trait methods: a nominal
+    /// type's name, or a built-in type's owner such as `Array` or `@tuple2`
+    /// (ADR 0174).
+    pub fn trait_owner(&self, ty: &Ty) -> Option<String> {
+        match ty {
+            Ty::Named(n, _) if n != TUPLE => Some(n.clone()),
+            other => trait_owner(other).map(|(owner, _)| owner),
+        }
+    }
+
+    /// The key of an impl's target among the runtime owners (ADR 0174).
+    pub fn impl_owner(&self, i: &Impl) -> String {
+        self.globals.impl_owner(i)
+    }
+
     /// Free variables captured at this closure, including values forwarded
     /// to nested closures. The iteration order is unspecified.
     pub fn closure_captures(&self, span: Span) -> impl Iterator<Item = &str> {
@@ -322,6 +337,27 @@ pub fn inspect(program: &Program) -> Fallible<Vec<Hole>> {
 fn located(program: &Program, mut d: Diagnostic) -> Diagnostic {
     d.span = program.origin(d.span);
     d
+}
+
+/// Whether a built-in type has a method of this name of its own, which a
+/// source trait's method of the same name does not hide (ADR 0174).
+fn builtin_inherent(ty: &Ty, method: &str) -> bool {
+    crate::prelude::signature(ty, method, |_| Ty::Unit).is_some()
+        || matches!(method, "to_string" | "into" | "try_into")
+        || builtin_special(ty, method)
+}
+
+/// Built-in methods the checker types outside the prelude's table, on the
+/// receivers that have them. On any other built-in type the name is free
+/// for a source trait's method (ADR 0174).
+pub(crate) fn builtin_special(ty: &Ty, method: &str) -> bool {
+    match method {
+        "slice" => matches!(ty, Ty::Array(_) | Ty::Sized(..) | Ty::String),
+        "collect" | "flat_map" => matches!(ty, Ty::Iterator(_)),
+        "pad_start" | "pad_end" => *ty == Ty::String,
+        "matmul" => matches!(ty, Ty::Sized(..)) || ty.shape().is_some(),
+        _ => false,
+    }
 }
 
 fn hole_error(hole: &Hole) -> Diagnostic {
@@ -646,6 +682,9 @@ fn infer_program<'a>(
                 let ty = checker.inf.resolve(ty);
                 if !globals.implements(&ty, bound, &f.bounds) {
                     return Err(unsatisfied(&ty, bound, *span));
+                }
+                if let Some((value, interface, other)) = globals.indistinct(&ty, bound) {
+                    return Err(indistinct(&value, &interface, &other, *span));
                 }
             }
             rewrites.extend(checker.finish_rewrites()?);
@@ -2128,15 +2167,79 @@ impl Checker<'_> {
     /// traits provide, each under its qualified name (ADR 0160). Several
     /// traits make the call ambiguous unless they are instances of one
     /// generic trait and the expected type picks one (ADR 0161).
+    /// A method of a source trait implemented for a built-in receiver such
+    /// as `5.show()` (ADR 0174), with the name it runs under. A method that
+    /// the built-in type already has wins, as an inherent method does on a
+    /// struct (ADR 0160); the trait's is reached as `Show.len(x)`.
+    fn builtin_trait_method(
+        &mut self,
+        ty: &Ty,
+        name: &Name,
+        hint: Option<&Ty>,
+        explicit: Option<&[Ty]>,
+    ) -> Fallible<Option<(Ty, String)>> {
+        let Some((owner, _)) = trait_owner(ty) else {
+            return Ok(None);
+        };
+        if self
+            .globals
+            .qualified_members(&owner, &name.text)
+            .is_empty()
+            || builtin_inherent(ty, &name.text)
+        {
+            return Ok(None);
+        }
+        let Some(q) = self.qualified_choice(ty, name, hint)? else {
+            return Ok(None);
+        };
+        let globals = self.globals;
+        let Some(sig) = globals.methods.get(&owner).and_then(|m| m.get(&q)) else {
+            return Ok(None);
+        };
+        self.ghost_reference(name, sig.function, false)?;
+        if !sig.exported && !globals.same_module(sig.function.name.span, name.span) {
+            return Err(Diagnostic::new(
+                "SHK-N004",
+                name.span,
+                format!("method '{}' is private", name.text),
+            ));
+        }
+        self.definitions.insert(name.span, sig.function.name.span);
+        let Ty::Function(mut params, result, row) =
+            sig.instantiate(&mut self.inf, name.span, explicit.unwrap_or_default())
+        else {
+            unreachable!()
+        };
+        self.inf.unify(&params.remove(0), ty, name.span)?;
+        // A trait's default body calls the other methods through `Self`,
+        // by the value (ADR 0174).
+        if globals.inherits(&owner, &q)
+            && let Some((_, interface)) = q.split_once('#')
+        {
+            self.inf
+                .obligations
+                .push((ty.clone(), interface.to_owned(), name.span));
+        }
+        Ok(Some((Ty::Function(params, result, row), q)))
+    }
+
     fn qualified_choice(
         &self,
         receiver: &Ty,
         name: &Name,
         hint: Option<&Ty>,
     ) -> Fallible<Option<String>> {
-        let Ty::Named(record, arguments) = receiver else {
-            return Ok(None);
+        // A built-in receiver's methods belong to its runtime owner, such
+        // as `Array` or `@tuple2` (ADR 0174).
+        let (record, arguments): (String, Vec<Ty>) = match receiver {
+            Ty::Named(record, arguments) if record != TUPLE => (record.clone(), arguments.clone()),
+            other => match trait_owner(other) {
+                Some((owner, arguments)) => (owner, arguments.into_iter().cloned().collect()),
+                None => return Ok(None),
+            },
         };
+        let record = record.as_str();
+        let arguments = arguments.as_slice();
         let candidates = self.globals.qualified_members(record, &name.text);
         match candidates.as_slice() {
             [] => return Ok(None),
@@ -2205,7 +2308,10 @@ impl Checker<'_> {
             format!(
                 "ambiguous method '{}' on {}: {} each declare it; call it as {calls}{annotate} (ADR 0160)",
                 name.text,
-                display_name(record),
+                match receiver {
+                    Ty::Named(n, _) if n != TUPLE => display_name(record),
+                    other => other.to_string(),
+                },
                 traits.join(" and ")
             ),
         ))
@@ -2529,7 +2635,14 @@ impl Checker<'_> {
                     actual
                 },
             ),
-            Ty::Named(..) | Ty::Param(_) => {
+            // A built-in type enters a trait object of a source trait that
+            // its module implements for it (ADR 0174).
+            _ if matches!(source, Ty::Named(..) | Ty::Param(_))
+                || !self.globals.standard(name)
+                    && trait_owner(&source).is_some_and(|(owner, _)| {
+                        self.globals.implementations(&owner).any(|t| t == name)
+                    }) =>
+            {
                 self.inf
                     .obligations
                     .push((source.clone(), name.clone(), span));
@@ -4656,7 +4769,7 @@ impl Checker<'_> {
     ) -> Fallible<Option<Vec<Ty>>> {
         let resolved = self.inf.resolve(receiver);
         let sig = match &resolved {
-            Ty::Named(record, _) => {
+            Ty::Named(record, _) if record != TUPLE => {
                 let methods = self.globals.methods.get(record);
                 // A trait method may run under its qualified name (ADR 0160).
                 let key = match methods.is_some_and(|m| m.contains_key(&name.text)) {
@@ -4664,6 +4777,18 @@ impl Checker<'_> {
                     false => self.qualified_choice(&resolved, name, hint)?,
                 };
                 key.and_then(|k| methods.and_then(|m| m.get(&k)))
+            }
+            // A source trait's method on a built-in type (ADR 0174).
+            other if !builtin_inherent(other, &name.text) => {
+                match (
+                    trait_owner(other),
+                    self.qualified_choice(other, name, hint)?,
+                ) {
+                    (Some((owner, _)), Some(key)) => {
+                        self.globals.methods.get(&owner).and_then(|m| m.get(&key))
+                    }
+                    _ => None,
+                }
             }
             _ => None,
         };
@@ -4906,7 +5031,7 @@ impl Checker<'_> {
         let mut runtime: Option<String> = None;
         let mut through: Option<String> = None;
         let method = match &ty {
-            Ty::Named(record, _) => {
+            Ty::Named(record, _) if record != TUPLE => {
                 let key = match self
                     .globals
                     .methods
@@ -4924,7 +5049,14 @@ impl Checker<'_> {
                 };
                 if let Some(sig) = self.globals.methods.get(record).and_then(|m| m.get(&key)) {
                     self.ghost_reference(name, sig.function, false)?;
-                    if !sig.exported && !self.globals.owns(record, name.span) {
+                    // A private method is visible in the module of its type
+                    // and in the module of the impl that declares it (a
+                    // private trait implemented for another module's type,
+                    // ADR 0174).
+                    if !sig.exported
+                        && !self.globals.owns(record, name.span)
+                        && !self.globals.same_module(sig.function.name.span, name.span)
+                    {
                         return Err(Diagnostic::new(
                             "SHK-N004",
                             name.span,
@@ -5064,7 +5196,13 @@ impl Checker<'_> {
                 }
                 Some(sig)
             }
-            _ => None,
+            _ => match self.builtin_trait_method(&ty, name, hint, explicit.as_deref())? {
+                Some((sig, q)) => {
+                    runtime = Some(q);
+                    Some(sig)
+                }
+                None => None,
+            },
         };
         if let Some(signature) = method {
             let result = self.adopted(signature, hint, |c, ty| c.apply_declared(name, ty, args))?;

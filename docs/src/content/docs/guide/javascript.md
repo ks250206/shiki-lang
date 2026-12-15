@@ -220,8 +220,8 @@ console.log(await read("sample.txt")); // こちらは Err
 
 ## 対応範囲
 
-整数・浮動小数点数・文字列の計算、配列、パターン照合、クロージャ、ループ、契約、`std.bytes`、`std.random`（シードによる再現可能な乱数と `Rng`）、`std.http` のデータ操作、`Console`、`await`、`Task.sleep`、`Task.join`、`Task.zip` と `Task.all` が使えます。これらは JavaScript のイベントループ上で動きます。`Task.timeout` と失敗時の他のタスクの中断には対応していません。
+整数・浮動小数点数・文字列の計算、配列、パターン照合、クロージャ、ループ、契約、`std.bytes`、`std.random`（シードによる再現可能な乱数と `Rng`）、`std.http` のデータ操作、`Console`、`await`、`Task.sleep`、`Task.join`、`Task.zip`、`Task.all`、`Task.select`、`Task.timeout`、`Channel` が使えます。これらは JavaScript のイベントループ上で動きます。失敗したタスクや `Task.select` で負けたタスク、期限を過ぎたタスクは、インタプリタと同じく関数の入口・ループの繰り返し・`await` の後で止まり、`defer` の後始末を 250 ms 延長して実行します。チャネルの容量と 64 KiB の上限、待ちの上限、すべてのタスクが待って進めないときの `Err("deadlock: …")` もインタプリタと同じです。
 
-独自の操作と `Op.handle`（[独自の操作とタスクのハンドラー](../host-effects/)）もインタプリタと同じ結果になります。`Json`・`Csv`・`Toml`・`Yaml` の型付きの変換、`Task.timeout`・`Task.select`、`Channel`、`std.exact`、自動微分などは未対応で、ビルド時に呼び出し位置の `SHK-B001` になります。
+独自の操作と `Op.handle`（[独自の操作とタスクのハンドラー](../host-effects/)）もインタプリタと同じ結果になります。`Json` と `Csv` の型付きの変換（`std.csv` のオプション、`Csv.columns` と `std.data` の読み込みを含む）、`std.serde`、`std.exact` の多倍長整数・有理数・10 進数・`BigFloat`・区間も、出力・エラーの文言・上限がインタプリタと同じです。`Toml`・`Yaml` の型付きの変換、`Mutex`・`Semaphore`・`Atomic`、自動微分などは未対応で、ビルド時に呼び出し位置の `SHK-B001` になります。
 
 公開関数の引数と戻り値には表の型と同期関数を組み合わせます。ジェネリック関数を公開するには、具体的な型を指定した `pub fn` から呼び出します。複素数や自動微分、TCP ソケットなど未対応の機能には、ビルド時に位置付きの `SHK-B001` が表示されます。[実行先の選び方](../build/)も参照してください。

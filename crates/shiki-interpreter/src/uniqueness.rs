@@ -100,6 +100,18 @@ pub(crate) fn moves(program: &Program, definitions: &HashMap<Span, Span>) -> Has
     out
 }
 
+impl crate::check::Checked<'_> {
+    /// Every read that is the last use of its binding on every path,
+    /// whatever the type of the value (ADR 0171). The checker keeps only
+    /// the moves of plain data for evaluation; a backend that tracks
+    /// ownership with marks instead of reference counts may treat every
+    /// one of these reads as handing over its reference.
+    pub fn last_uses(&self) -> HashSet<Span> {
+        let definitions = self.resolved_bindings().collect();
+        moves(self.program, &definitions)
+    }
+}
+
 /// Reads that rename their binding (ADR 0164): `let y = x` or
 /// `let S { a, b } = x` in the block that declares `x` (the function body
 /// for a parameter), where the pattern binds every part of the value. When
@@ -1513,9 +1525,9 @@ impl Report<'_, '_> {
     /// The impl method a method call resolves to, as an index after the
     /// free functions.
     fn method(&self, base: &Expr, name: &Name) -> Option<usize> {
-        let Some(crate::Ty::Named(owner, _)) = self.checked.type_at(base.span) else {
-            return None;
-        };
+        // A built-in receiver's source-trait methods (ADR 0174).
+        let owner = self.checked.trait_owner(self.checked.type_at(base.span)?)?;
+        let owner = owner.as_str();
         let program = self.checked.program;
         // The method the checker resolved: an inherent or plainly named
         // trait method, else the one trait method qualified by its trait

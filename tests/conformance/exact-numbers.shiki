@@ -1,0 +1,133 @@
+// std.exact: parsing, arithmetic, rounding, limits and messages are the
+// same on every target (ADR 0173).
+import std.exact
+
+fn modes() -> Array[exact.Rounding] {
+  [exact.HalfEven, exact.TowardZero, exact.Floor, exact.Ceil]
+}
+
+fn one_tenth() -> exact.Interval {
+  exact.interval(0.1, 0.1).unwrap()
+}
+
+fn main() effects { Console } {
+  let texts = ["0", "-0", "+17", "007", "-12345678901234567890123", "", " 1", "1e5", "١٢", "12a", "-", "+", "3/4", "6/-4", "-6/4", "0/5", "1/0", "x/0", "1/x", "1.5", "-0.00", ".5", "1.", "+2.50", "1.2.3"]
+  for t in texts {
+    println(format("{:?} {} {} {}", t, exact.bigint(t), exact.rational(t), exact.decimal(t)))
+  }
+  for t in ["9".repeat(4096), "9".repeat(4097), "-" + "9".repeat(4096), "é".repeat(2049), "1/" + "3".repeat(4095)] {
+    let sizes = (exact.bigint(t).map(fn(x: exact.BigInt) { x.format().len() }), exact.rational(t).map(fn(x: exact.Rational) { x.format().len() }), exact.decimal(t).map(fn(x: exact.Decimal) { x.format().len() }))
+    println(format("{} {}", t.len(), sizes))
+  }
+  let ints = ["0", "-1", "7", "-3", "123456789012345678901234567890"]
+  for a in ints {
+    let x = exact.bigint(a).unwrap()
+    println(format("{} abs {} isqrt {} pow0 {} pow3 {} pown {} int {}", x, x.abs(), x.isqrt(), x.pow(0), x.pow(3), x.pow(-1), x.to_int()))
+    for b in ints {
+      let y = exact.bigint(b).unwrap()
+      println(format("{} {} | {} {} {} {} {} {} {}", a, b, x.add(y), x.sub(y), x.mul(y), x.div(y), x.rem(y), x.gcd(y), x.compare(y)))
+    }
+  }
+  let digits = fn(r: Result[exact.BigInt, String]) { r.map(fn(x: exact.BigInt) { x.format().len() }) }
+  println(digits(exact.bigint("2").unwrap().pow(13607)))
+  println(digits(exact.bigint("2").unwrap().pow(13608)))
+  println(exact.bigint("-1").unwrap().pow(1000001))
+  println(digits(exact.bigint("9".repeat(2048)).unwrap().mul(exact.bigint("9".repeat(2049)).unwrap())))
+  println(digits(exact.bigint("9".repeat(2048)).unwrap().mul(exact.bigint("9".repeat(2048)).unwrap())))
+  println(exact.bigint("9".repeat(4000)).unwrap().isqrt().map(fn(x: exact.BigInt) { x.format().len() }))
+  let rats = ["0", "1/3", "-2/7", "22/7"]
+  for a in rats {
+    let x = exact.rational(a).unwrap()
+    println(format("{} n {} d {} abs {}", x, x.numerator(), x.denominator(), x.abs()))
+    for m in modes() {
+      println(format("  {} {} {} {}", x.to_decimal(3, m), x.to_decimal(0, m), x.to_bigfloat(8, m), x.to_bigfloat(53, m)))
+    }
+    for b in rats {
+      let y = exact.rational(b).unwrap()
+      println(format("{} {} | {} {} {} {} {}", a, b, x.add(y), x.sub(y), x.mul(y), x.div(y), x.compare(y)))
+    }
+  }
+  println(exact.rational("1/3").unwrap().to_decimal(1025, exact.Floor))
+  println(exact.rational("1/3").unwrap().to_decimal(-1, exact.Floor))
+  println(exact.rational("1/3").unwrap().to_bigfloat(1, exact.Floor))
+  println(exact.rational("1/3").unwrap().to_bigfloat(4097, exact.Floor))
+  let decs = ["0", "2.5", "-3.5", "-0.135", "99.995"]
+  for a in decs {
+    let x = exact.decimal(a).unwrap()
+    println(format("{} scale {} rat {} abs {}", x, x.scale(), x.to_rational(), x.abs()))
+    for m in modes() {
+      println(format("  {} {} {} {}", x.round(0, m), x.round(2, m), x.round(5, m), x.div(exact.decimal("-3").unwrap(), 2, m)))
+    }
+    for b in decs {
+      let y = exact.decimal(b).unwrap()
+      println(format("{} {} | {} {} {} {} {}", a, b, x.add(y), x.sub(y), x.mul(y), x.div(y, 3, exact.HalfEven), x.compare(y)))
+    }
+  }
+  let floats = ["0", "-1", "0.1", "-2.5e30", "123456789.987654321", "1e8193", "1E5", "1e", "1e+3"]
+  for t in floats {
+    println(format("{} {} {}", t, exact.bigfloat(t, 10, exact.HalfEven), exact.bigfloat(t, 3, exact.Floor)))
+  }
+  let p = exact.bigfloat("0.1", 53, exact.HalfEven).unwrap()
+  let q = exact.bigfloat("3", 24, exact.HalfEven).unwrap()
+  println(format("{} {} {}", p, p.precision(), q))
+  for m in modes() {
+    println(format("{} {} {} {} {} {}", p.add(q, 20, m), p.sub(q, 20, m), p.mul(q, 20, m), p.div(q, 20, m), p.to_decimal(5, m), p.round(4, m)))
+  }
+  println(p.div(exact.bigfloat("0", 10, exact.Floor).unwrap(), 10, exact.Floor))
+  println(p.compare(q))
+  println(exact.bigfloat("1e-300", 30, exact.Floor).map(fn(x: exact.BigFloat) { x.format().len() }))
+  println(exact.bigfloat("0.1", 4096, exact.Floor).map(fn(x: exact.BigFloat) { x.format().len() }))
+  println(exact.bigfloat("1e8191", 2, exact.Ceil))
+  let pairs = [(0.0, 0.0), (-0.0, 0.1), (0.1, 0.3), (2.0, 1.0), (-3.0, -0.5)]
+  for (lo, hi) in pairs {
+    let a = exact.interval(lo, hi)
+    println(a)
+    match a {
+      Ok(x) => {
+        println(format("{} {} {} {} {}", x.lower(), x.upper(), x.width(), x.midpoint(), x.contains(0.2)))
+        for (lo2, hi2) in pairs {
+          match exact.interval(lo2, hi2) {
+            Ok(y) => println(format("  {} {} {} {}", x.add(y), x.sub(y), x.mul(y), x.div(y))),
+            Err(e) => println(e),
+          }
+        }
+      },
+      Err(e) => println(e),
+    }
+  }
+  let huge = exact.interval(-1.0e308, 1.7976931348623157e308).unwrap()
+  println([huge.add(huge).is_ok(), huge.mul(one_tenth()).is_ok(), huge.width().is_ok(), huge.sub(huge).is_ok()])
+  let tiny = exact.interval(5.0e-324, 1.0e-310).unwrap()
+  let scaled = tiny.mul(one_tenth()).unwrap()
+  println([scaled.lower() == 0.0, scaled.upper() > 1.0e-311, tiny.div(exact.interval(3.0, 3.0).unwrap()).unwrap().lower() == 0.0])
+  println(exact.interval(0.0 / 0.0, 1.0))
+  println(exact.interval(1.0, 1.0 / 0.0))
+  let one = exact.interval(1.0, 1.0).unwrap()
+  println(one.div(exact.interval(3.0, 3.0).unwrap()))
+  println(one.div(exact.interval(-3.0, 3.0).unwrap()))
+  // Operators
+  let a = exact.bigint("123456789123456789").unwrap()
+  let b = exact.bigint("-1000").unwrap()
+  println([a + b, a - b, a * b, a / b, a % b, -a, -b, -(a - a)])
+  println([a < b, a <= b, a > b, a >= b, a == b, a != b])
+  let r = exact.ratio(1, 3).unwrap()
+  let s = exact.ratio(-1, 6).unwrap()
+  println([r + s, r - s, r * s, r / s, -r, -(r - r)])
+  println([r < s, r >= s])
+  let d = exact.decimal("1.50").unwrap()
+  let e = exact.decimal("-0.25").unwrap()
+  println([d + e, d - e, d * e, -d, -(d - d), -exact.decimal("0.00").unwrap()])
+  println([d < e, d > e])
+  println(format("{:?} {} {:?}", Some(a), (r, d), [exact.bigint_from_int(5), exact.bigint_from_int(Int.MIN)]))
+  let mut acc = exact.bigint_from_int(1)
+  for i in 1..=60 {
+    acc = acc * exact.bigint_from_int(i)
+  }
+  println(acc)
+  let mut sum = exact.rational_from_int(0)
+  for i in 1..=30 {
+    sum += exact.ratio(1, i).unwrap()
+  }
+  println(sum)
+  println(exact.decimal_from_int(-42))
+}

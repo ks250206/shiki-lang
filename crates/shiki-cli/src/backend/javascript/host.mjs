@@ -110,7 +110,7 @@ async function withHost(options, run) {
   }
 }
 
-async function httpGet(host, address, path) {
+async function httpGet(host, address, path, cancel) {
   const origin = httpOrigin(address);
   if (!origin || !host?.network.has(origin)) throw new Error("permission denied: Http.get");
   if (new TextEncoder().encode(path).length > 65536) throw new Error("input exceeds 64 KiB");
@@ -119,7 +119,7 @@ async function httpGet(host, address, path) {
   const url = new URL(origin + path);
   if (url.origin !== origin || url.username || url.password) throw new Error("permission denied: Http.get");
   const response = await fetch(url, {
-    redirect: "manual", credentials: "omit", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(host.timeout_ms ?? 10000)
+    redirect: "manual", credentials: "omit", referrerPolicy: "no-referrer", signal: abortable(AbortSignal.timeout(host.timeout_ms ?? 10000), cancel)
   });
   if (!response.ok) {
     await response.body?.cancel();
@@ -140,6 +140,18 @@ async function httpGet(host, address, path) {
   } finally {
     await reader.cancel().catch(() => {});
   }
+}
+
+// The policy timeout, ended early by a cancelled task scope.
+function abortable(timeout, cancel) {
+  if (cancel === undefined) return timeout;
+  if (AbortSignal.any) return AbortSignal.any([timeout, cancel]);
+  const controller = new AbortController();
+  for (const signal of [timeout, cancel]) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener("abort", () => controller.abort(), { once: true });
+  }
+  return controller.signal;
 }
 
 // Resolve each guest component through a pinned directory descriptor. Never
@@ -202,9 +214,11 @@ async function fileOp(host, op, raw, value, span) {
 }
 
 async function hostTask(op, span, ctx, ...args) {
+  check(ctx, span);
   let value;
   try {
-    if (op === "Http.get") value = await httpGet(ctx.host, args[0], args[1]);
+    // A deadline or a winning sibling aborts the request (ADR 0172).
+    if (op === "Http.get") value = await interruptible(ctx, signal => httpGet(ctx.host, args[0], args[1], signal));
     else if (op === "Cli.args") value = ctx.host?.args ?? array([], span);
     else if (op === "Task.sleep") {
       if (args[0] < 0n) throw new Error("negative duration");
@@ -214,7 +228,8 @@ async function hostTask(op, span, ctx, ...args) {
           ? `duration exceeds ${limit / 1000} seconds; raise timeout_ms in the policy`
           : `duration exceeds ${limit} ms; raise timeout_ms in the policy`);
       }
-      await new Promise(resolve => setTimeout(resolve, Number(args[0])));
+      // A cancelled scope ends the sleep early (ADR 0172).
+      if (await wait(ctx, clock() + Number(args[0]))) throw new Error("timeout or cancellation");
     } else value = await fileOp(ctx.host, op, args[0], args[1], span);
   } catch (e) {
     // Do not leak host paths or file descriptor names in guest-visible errors;

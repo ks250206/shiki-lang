@@ -85,6 +85,20 @@ pub(crate) fn unsatisfied(ty: &Ty, bound: &str, span: Span) -> Diagnostic {
     Diagnostic::new("SHK-T007", span, message)
 }
 
+/// A bound met by a built-in type that JavaScript cannot tell apart from
+/// another implementer of the trait (ADR 0174).
+pub(crate) fn indistinct(ty: &Ty, interface: &str, other: &str, span: Span) -> Diagnostic {
+    let shown = display_name(interface);
+    let other = owner_display(other);
+    Diagnostic::new(
+        "SHK-T007",
+        span,
+        format!(
+            "{ty} and {other} both implement {shown}, and a call through a bound, a trait object or a default method of {shown} picks the implementation from the value, which cannot tell {ty} from {other} on every target (ADR 0174); call a method that {ty} implements itself, on a value of known type"
+        ),
+    )
+}
+
 /// The type argument of a generic standard trait inside its requirements.
 pub(crate) const ARGUMENT: &str = "@Arg";
 
@@ -279,6 +293,113 @@ pub(crate) fn builtin_owner(ty: &Ty) -> Option<String> {
         Ty::Fixed(w) => format!("{w:?}"),
         _ => return None,
     })
+}
+
+/// The longest tuple that can be the target of a source trait (ADR 0174),
+/// as far as `hooks::value_owner` names tuple owners.
+pub(crate) const TUPLE_TARGETS: usize = 12;
+
+/// The type parameters a built-in generic target takes (ADR 0174):
+/// `Array[T]`, `Option[T]`, `Set[T]`, `Map[K, V]`, `Result[T, E]` and
+/// tuples, written `(A, B)`.
+fn builtin_arity(name: &str, given: usize) -> Option<usize> {
+    Some(match name {
+        "Array" | "Option" | "Set" => 1,
+        "Map" | "Result" => 2,
+        TUPLE => given,
+        _ => return None,
+    })
+}
+
+/// The receiver type and runtime owner of an implementation of a source
+/// trait for a built-in type (ADR 0174), such as `impl Show for Int` or
+/// `impl[T: Show] Show for Array[T]`. `None` when `name` is not such a
+/// type; `Some(Err(expected))` when it takes another number of parameters.
+pub(crate) fn builtin_receiver(
+    name: &str,
+    generics: &[TypeParam],
+) -> Option<Result<(Ty, String), usize>> {
+    if let Some(ty) = builtin_target(name) {
+        if !generics.is_empty() {
+            return Some(Err(0));
+        }
+        let owner = builtin_owner(&ty).expect("built-in owner");
+        return Some(Ok((ty, owner)));
+    }
+    let expected = builtin_arity(name, generics.len())?;
+    if generics.len() != expected
+        || generics.iter().any(|g| g.constant)
+        || name == TUPLE && !(2..=TUPLE_TARGETS).contains(&expected)
+    {
+        return Some(Err(expected));
+    }
+    let mut params = generics.iter().map(|g| Ty::Param(g.text.clone()));
+    let mut next = || Box::new(params.next().expect("checked arity"));
+    let ty = match name {
+        "Array" => Ty::Array(next()),
+        "Option" => Ty::Option(next()),
+        "Set" => Ty::Set(next()),
+        "Map" => Ty::Map(next(), next()),
+        "Result" => Ty::Result(next(), next()),
+        _ => Ty::Named(
+            TUPLE.into(),
+            generics.iter().map(|g| Ty::Param(g.text.clone())).collect(),
+        ),
+    };
+    let owner = trait_owner(&ty).expect("built-in owner").0;
+    Some(Ok((ty, owner)))
+}
+
+/// The runtime owner under which a built-in type's implementations of
+/// source traits dispatch (ADR 0174), with the type's arguments in the
+/// order of the impl's parameters: `Int`, `U8`, `Array`, `Map`,
+/// `@tuple2`. Every backend derives the same owner from a value
+/// (`hooks::value_owner`, `traitKey` in JavaScript).
+pub(crate) fn trait_owner(ty: &Ty) -> Option<(String, Vec<&Ty>)> {
+    Some(match ty {
+        Ty::Array(t) => ("Array".into(), vec![&**t]),
+        Ty::Option(t) => ("Option".into(), vec![&**t]),
+        Ty::Set(t) => ("Set".into(), vec![&**t]),
+        Ty::Map(k, v) => ("Map".into(), vec![&**k, &**v]),
+        Ty::Result(t, e) => ("Result".into(), vec![&**t, &**e]),
+        Ty::Named(n, args) if n == TUPLE && (2..=TUPLE_TARGETS).contains(&args.len()) => {
+            (format!("{TUPLE}{}", args.len()), args.iter().collect())
+        }
+        _ => (builtin_owner(ty)?, vec![]),
+    })
+}
+
+/// How a runtime owner of [`trait_owner`] reads in a message: `(A, B)` for
+/// a tuple owner, the type's own name otherwise.
+pub(crate) fn owner_display(owner: &str) -> String {
+    match owner
+        .strip_prefix(TUPLE)
+        .and_then(|n| n.parse::<usize>().ok())
+    {
+        Some(n) => format!(
+            "({})",
+            (0..n)
+                .map(|i| format!("T{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => display_name(owner),
+    }
+}
+
+/// Built-in types whose values the JavaScript runtime cannot tell apart
+/// (ADR 0174): every integer is a `BigInt` and a `Char` is a one-character
+/// string. A call through a bound or a trait object picks the
+/// implementation from the value, so it cannot choose between two of
+/// them.
+pub(crate) fn runtime_family(owner: &str) -> Option<&'static str> {
+    if owner == "Int" || Width::named(owner).is_some() {
+        Some("integer")
+    } else if matches!(owner, "String" | "Char") {
+        Some("text")
+    } else {
+        None
+    }
 }
 
 /// The type descriptor of a concrete type: the runtime witness of a static
@@ -525,6 +646,109 @@ impl<'a> Globals<'a> {
         found
     }
 
+    /// The key of an impl's target in the method and implementation tables:
+    /// the name of a struct or enum, or the runtime owner of a built-in
+    /// type such as `Array` or `@tuple2` (ADR 0174).
+    pub(crate) fn impl_owner(&self, i: &Impl) -> String {
+        let target = &i.target.text;
+        if !self.owners.contains_key(target)
+            && let Some(Ok((_, owner))) = builtin_receiver(target, &i.generics)
+        {
+            return owner;
+        }
+        target.clone()
+    }
+
+    /// Whether `owner` runs the method `runtime` from a trait's default
+    /// body.
+    pub(crate) fn inherits(&self, owner: &str, runtime: &str) -> bool {
+        self.inherited
+            .iter()
+            .any(|(o, n, _)| o == owner && n == runtime)
+    }
+
+    /// The traits and standard-trait slots implemented for `owner`.
+    pub(crate) fn implementations(&self, owner: &str) -> impl Iterator<Item = &str> {
+        self.implemented
+            .get(owner)
+            .into_iter()
+            .flat_map(|t| t.keys().map(String::as_str))
+    }
+
+    /// The orphan rule for an impl whose type is not declared in its module
+    /// (ADR 0174): it must implement a source trait declared there. `known`
+    /// says whether the target is a type at all (another module's struct or
+    /// enum, or a built-in type that can implement a trait).
+    pub(super) fn orphan(&self, i: &Impl, known: bool) -> Fallible<()> {
+        let target = &i.target.text;
+        let builtin = !self.owners.contains_key(target);
+        let params = i
+            .generics
+            .iter()
+            .map(|g| g.text.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        // A specialized inherent impl (`impl Array[Int]`) has synthetic
+        // parameter names (`%S0`), which never reach a message.
+        let synthetic = i.generics.iter().any(|g| g.text.starts_with('%'));
+        let shown = if target == TUPLE && !synthetic {
+            format!("({params})")
+        } else if params.is_empty() || synthetic {
+            display_name(target)
+        } else {
+            format!("{}[{params}]", display_name(target))
+        };
+        let Some(n) = &i.interface else {
+            return Err(trait_error(
+                &i.target,
+                if builtin && known {
+                    format!(
+                        "an inherent impl cannot add methods to the built-in type {shown}; declare a trait in this module and implement it for {shown} (ADR 0174)"
+                    )
+                } else if known {
+                    format!(
+                        "impl requires a struct or enum defined in this module: {shown} is declared in another module; declare a trait in this module and implement it for {shown} (ADR 0174)"
+                    )
+                } else {
+                    "impl requires a struct or enum defined in this module".to_owned()
+                },
+            ));
+        };
+        let module = self.layout.module(i.target.span);
+        match self.traits.get(&n.text) {
+            // Reported where the impl is registered: an unknown trait,
+            // Into, Send, Reader and the like.
+            None => Ok(()),
+            Some(t) if t.intrinsic => Ok(()),
+            Some(t) if t.module == module && !t.standard => {
+                if known {
+                    return Ok(());
+                }
+                Err(trait_error(
+                    &i.target,
+                    format!(
+                        "{} can be implemented for a struct or enum, or for a built-in type such as Int, F64, String, Array[T], Option[T], Map[K, V] or a tuple; {shown} is not one of them (ADR 0174)",
+                        display_name(&n.text)
+                    ),
+                ))
+            }
+            Some(_) => Err(trait_error(
+                &i.target,
+                format!(
+                    "impl requires the trait or the type to be declared in this module (orphan rule, ADR 0174): {} is declared in another module and {shown} is {}; declare a trait in this module and implement it instead",
+                    display_name(&n.text),
+                    if !known {
+                        "not declared in this module"
+                    } else if builtin {
+                        "a built-in type"
+                    } else {
+                        "declared in another module"
+                    }
+                ),
+            )),
+        }
+    }
+
     /// Validate and register an implementation of a standard trait.
     pub(super) fn standard_impl(
         &mut self,
@@ -565,7 +789,14 @@ impl<'a> Globals<'a> {
             if !self.owns(target, i.target.span) {
                 return Err(trait_error(
                     &i.target,
-                    "impl requires a struct or enum defined in this module",
+                    if self.owners.contains_key(target) {
+                        format!(
+                            "impl requires the trait or the type to be declared in this module (orphan rule, ADR 0174): {name} is a standard trait and {} is declared in another module",
+                            display_name(target)
+                        )
+                    } else {
+                        "impl requires a struct or enum defined in this module".to_owned()
+                    },
                 ));
             }
             if !self.const_slots[target]
@@ -633,7 +864,7 @@ impl<'a> Globals<'a> {
                 return Err(trait_error(
                     &i.target,
                     format!(
-                        "only binary operator traits (Add, Sub, Mul, Div, Rem) can be implemented for the built-in type {}",
+                        "only binary operator traits (Add, Sub, Mul, Div, Rem) can be implemented for the built-in type {}, with a type of this module as the argument; {name} is a standard trait, so declare a trait in this module and implement that instead (orphan rule, ADR 0174)",
                         display_name(target)
                     ),
                 ));
@@ -924,10 +1155,16 @@ impl<'a> Globals<'a> {
             }
         }
         for i in &program.impls {
-            let owner = i.target.text.as_str();
-            if let Some(methods) = self.methods.get(owner) {
+            let owner = self.impl_owner(i);
+            if let Some(methods) = self.methods.get(&owner) {
                 for m in &i.methods {
-                    if let Some(sig) = methods.get(&m.name.text) {
+                    // A source-trait method may run under its qualified
+                    // name (ADR 0160, ADR 0174).
+                    let name = match self.hooks.get(&(std::ptr::from_ref(m) as usize)) {
+                        Some(h) if !h.name.starts_with('@') => &h.name,
+                        _ => &m.name.text,
+                    };
+                    if let Some(sig) = methods.get(name) {
                         for ((n, _), ty) in m.params.iter().zip(&sig.params) {
                             visit(self, ty, n.span)?;
                         }

@@ -139,6 +139,32 @@ impl Inference {
     }
 
     pub fn solve_items(&mut self, g: &Globals<'_>) -> Fallible<()> {
+        /// The associated type that the impl of `p.interface` for `record`
+        /// binds, with the receiver's type arguments `args`.
+        fn bound_item(
+            g: &Globals<'_>,
+            record: &str,
+            args: &[&Ty],
+            p: &Projection,
+            owner: &Ty,
+        ) -> Fallible<Ty> {
+            let key = (record.to_owned(), p.interface.clone());
+            let Some(binding) = g.associated.get(&key).and_then(|items| items.get(&p.item)) else {
+                return Err(Diagnostic::new(
+                    "SHK-T007",
+                    p.span,
+                    format!("no associated type {} for {owner}", p.item),
+                ));
+            };
+            let vars = &g.implemented[&key.0][&key.1].generics;
+            Ok(binding.substitute(&mut |t| match t {
+                Ty::Param(n) | Ty::ConstParam(n) => vars
+                    .iter()
+                    .position(|p| p.text == *n)
+                    .map(|i| args[i].clone()),
+                _ => None,
+            }))
+        }
         if self.projections.is_empty() {
             return Ok(());
         }
@@ -157,25 +183,17 @@ impl Inference {
                                 Ty::Projection(param.clone(), p.interface.clone(), p.item.clone())
                             })
                     }
-                    Ty::Named(record, args) => {
-                        let key = (record.clone(), p.interface.clone());
-                        let Some(binding) =
-                            g.associated.get(&key).and_then(|items| items.get(&p.item))
-                        else {
-                            return Err(Diagnostic::new(
-                                "SHK-T007",
-                                p.span,
-                                format!("no associated type {} for {owner}", p.item),
-                            ));
-                        };
-                        let vars = &g.implemented[&key.0][&key.1].generics;
-                        binding.substitute(&mut |t| match t {
-                            Ty::Param(n) | Ty::ConstParam(n) => vars
-                                .iter()
-                                .position(|p| p.text == *n)
-                                .map(|i| args[i].clone()),
-                            _ => None,
-                        })
+                    Ty::Named(record, args) if record != TUPLE => {
+                        bound_item(g, record, &args.iter().collect::<Vec<_>>(), &p, &owner)?
+                    }
+                    // A source trait implemented for a built-in type
+                    // (ADR 0174).
+                    _ if let Some((record, args)) =
+                        super::trait_owner(&owner).filter(|(o, _)| {
+                            g.associated.contains_key(&(o.clone(), p.interface.clone()))
+                        }) =>
+                    {
+                        bound_item(g, &record, &args, &p, &owner)?
                     }
                     _ if let Some(item) = g.builtin_item(&owner, &p.interface, &p.item) => item,
                     _ => {

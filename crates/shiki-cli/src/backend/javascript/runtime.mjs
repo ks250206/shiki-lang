@@ -55,7 +55,8 @@ let entered = "0:0:0";
 function enter(parent, span) {
   if (parent.depth >= CALL_LIMIT) fail(span, "SHK-R005", "call depth limit exceeded");
   entered = span;
-  return { parent, depth: parent.depth + 1, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host, operations: parent.operations, span };
+  if (parent.scope !== undefined) tick(parent, span);
+  return { parent, depth: parent.depth + 1, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host, operations: parent.operations, scope: parent.scope, span };
 }
 function leave(parent, result) {
   entered = parent.span ?? "0:0:0";
@@ -121,11 +122,141 @@ let writeOutput = text => {
   else console.log(text.replace(/\n$/, ""));
 };
 function root() { return { depth: 0, workers: 1, emit: writeOutput }; }
+// Cancellation (ADR 0172). A task inside `Task.timeout`, `Task.select` or
+// `Task.join` runs in a scope: `{ parent, end, waiters }` for a deadline
+// or a group that stops at `end`, `{ parent, grace: true }` for a `defer`
+// cleanup, which gives the scopes outside it 250 ms more, as the
+// interpreter does. Code outside every scope never reads the clock.
+const GRACE = 250;
+const clock = () => performance.now();
+function limitOf(scope) {
+  let limit = Infinity, grace = 0;
+  for (let s = scope; s !== undefined; s = s.parent) {
+    if (s.grace) grace = GRACE;
+    else if (s.end !== undefined && s.end + grace < limit) limit = s.end + grace;
+  }
+  return limit;
+}
+function cancelled(ctx) {
+  return ctx.scope !== undefined && clock() >= limitOf(ctx.scope);
+}
+function check(ctx, span) {
+  if (cancelled(ctx)) fail(span, "SHK-R009", "task cancelled");
+}
+// Function entries and loop iterations in a scope. They read the clock
+// once in 64 ticks; a task resumed after an await checks at once.
+// Whether an async loop should let the event loop run other tasks.
+let ticks = 0;
+function tick(ctx, span) {
+  if ((++ticks & 63) !== 0) return false;
+  check(ctx, span);
+  return (ticks & 255) === 0;
+}
+const later = globalThis.setImmediate ?? (resume => setTimeout(resume, 0));
+async function pause(ctx, span) {
+  await new Promise(resume => later(resume));
+  check(ctx, span);
+}
+// The value of an awaited task, unless its scope was cancelled meanwhile.
+function resumed(ctx, value, span) {
+  check(ctx, span);
+  return value;
+}
+function cleaning(ctx) {
+  return ctx.scope === undefined ? ctx : { ...ctx, scope: { parent: ctx.scope, grace: true } };
+}
+// Resolves with true when the scope of `ctx` is cancelled, else with
+// false at `until`. `dispose` stops waiting early: it releases the timer
+// and the group registrations, and the promise then never settles.
+function watch(ctx, until) {
+  const groups = [];
+  let timer, wake, finished = false;
+  const dispose = () => {
+    finished = true;
+    clearTimeout(timer);
+    for (const s of groups) s.waiters.delete(wake);
+  };
+  const promise = new Promise(resolve => {
+    wake = () => {
+      if (finished) return;
+      clearTimeout(timer);
+      const now = clock(), limit = ctx.scope === undefined ? Infinity : limitOf(ctx.scope);
+      if (now >= limit || now >= until) {
+        dispose();
+        resolve(now >= limit);
+      } else {
+        // With no finite deadline only a group's `stop` wakes the wait.
+        const next = Math.min(until, limit);
+        if (next !== Infinity) timer = setTimeout(wake, Math.max(1, Math.ceil(next - now)));
+      }
+    };
+    for (let s = ctx.scope; s !== undefined; s = s.parent)
+      if (s.waiters !== undefined) { s.waiters.add(wake); groups.push(s); }
+    wake();
+  });
+  return { promise, dispose };
+}
+function wait(ctx, until) {
+  return watch(ctx, until).promise;
+}
+// Runs a host operation that `start(signal)` begins; a cancelled scope
+// aborts it and ends it early with the interpreter's error (ADR 0172).
+async function interruptible(ctx, start) {
+  if (ctx.scope === undefined) return await start(undefined);
+  const controller = new AbortController();
+  const cancel = watch(ctx, Infinity);
+  try {
+    return await Promise.race([
+      start(controller.signal),
+      cancel.promise.then(() => {
+        controller.abort();
+        throw new Error("timeout or cancellation");
+      }),
+    ]);
+  } finally {
+    cancel.dispose();
+  }
+}
+function stop(scope) {
+  if (scope.end !== undefined) return;
+  scope.end = clock();
+  for (const wake of [...scope.waiters]) wake();
+}
+// Logical threads for the deadlock report of channels (sync.mjs): the
+// interpreter runs the first task of a group on its parent, which then
+// waits for the others, each on a worker.
+const threads = { workers: 0, joining: 0, progress() {}, reconsider() {} };
+// A prepared task: a function with its evaluated arguments, or a group,
+// `Task.timeout` or `Task.all` (see `job` in lower.rs).
+async function runJob(ctx, [fn, args], span) {
+  check(ctx, span);
+  return resumed(ctx, await fn(ctx, ...args), span);
+}
+// `Task.timeout(ms, task)`: Ok(value) or Err("timeout") when the task did
+// not finish in time. Only the deadline of this scope becomes an Err.
+async function timeout(ctx, ms, job, span) {
+  if (ms < 0n) return variant("Err", ["negative timeout"], span);
+  const end = clock() + Number(ms);
+  let value, error;
+  try { value = await runJob({ ...ctx, scope: { parent: ctx.scope, end } }, job, span); }
+  catch (e) {
+    if (e?.code !== "SHK-R009") throw e;
+    error = e;
+  }
+  check(ctx, span);
+  if (clock() >= end) return variant("Err", ["timeout"], span);
+  if (error !== undefined) throw error;
+  return variant("Ok", [value], span);
+}
 // Jobs receive snapshots of all arguments. Buffer their Console output so
-// that completion order cannot reorder observable writes.
-async function join(ctx, jobs, span) {
+// that completion order cannot reorder observable writes. A failure stops
+// the other tasks of a join; the first task to finish stops the others of
+// a select, whose value is `(index, value)`.
+async function join(ctx, jobs, span, select = false) {
   const workers = jobs.length * ctx.workers;
   if (workers > 32) fail(span, "SHK-R005", "join worker limit exceeded");
+  const scope = { parent: ctx.scope, end: undefined, waiters: new Set() };
+  let first = -1;
   // Output streams in argument order (ADR 0166): the first unfinished task
   // writes through, later ones buffer until every task before them settles.
   const buffers = jobs.map(() => ""), done = jobs.map(() => false);
@@ -135,23 +266,53 @@ async function join(ctx, jobs, span) {
       try { echo(ctx, text, false, span); } catch (e) { written = e; }
     }
   };
-  const settle = i => {
+  let pending = jobs.length, waiting = false;
+  threads.workers += jobs.length - 1;
+  const settle = (i, failed) => {
+    if (first < 0) first = i;
+    if (select || failed) stop(scope);
     done[i] = true;
     while (head < jobs.length && done[head]) {
       head++;
       if (head < jobs.length) { pass(buffers[head]); buffers[head] = ""; }
     }
+    // The parent waits once its own task is done; a finished worker is
+    // progress.
+    pending--;
+    if (i === 0 && pending > 0) {
+      waiting = true;
+      threads.joining++;
+      threads.reconsider();
+    }
+    if (i > 0) {
+      threads.workers--;
+      if (pending === 0 && waiting) threads.joining--;
+      threads.progress();
+    }
   };
-  const settled = await Promise.allSettled(jobs.map(([fn, args], i) => {
+  const settled = await Promise.allSettled(jobs.map((job, i) => {
     const emit = text => { if (i === head) pass(text); else buffers[i] += text; };
-    return (async () => fn({ ...ctx, workers, emit }, ...args))().then(
-      value => { settle(i); return value; },
-      error => { settle(i); throw error; });
+    return runJob({ ...ctx, workers, emit, scope }, job, span).then(
+      value => { settle(i, false); return value; },
+      error => { settle(i, true); throw error; });
   }));
   if (written !== undefined) throw written;
-  const failure = settled.find(task => task.status === "rejected");
-  if (failure) throw failure.reason;
+  let failure;
+  settled.forEach((task, i) => {
+    if (task.status !== "rejected") return;
+    // A losing task stopped by the winner is no failure.
+    if (select && i !== first && task.reason?.code === "SHK-R009") return;
+    // A sibling observing cancellation must never hide the cause.
+    if (failure === undefined || failure?.code === "SHK-R009") failure = task.reason;
+  });
+  if (failure !== undefined) throw failure;
+  check(ctx, span);
+  if (select) return variant("@tuple", [BigInt(first), settled[first].value], span);
   return array(settled.map(task => task.value), span);
+}
+// `Task.zip`: a join whose results form a tuple (ADR 0166).
+async function zip(ctx, jobs, span) {
+  return variant("@tuple", [...await join(ctx, jobs, span)], span);
 }
 // `Task.all` (ADR 0170): groups of at most `limit` jobs, one after another.
 // `worker` makes the `[function, arguments]` job of an item just before
@@ -161,6 +322,7 @@ async function taskAll(ctx, items, limit, worker, span) {
   if (!(width >= 1 && width <= 32)) fail(span, "SHK-R005", "Task.all limit must be 1..32");
   const values = [];
   for (let start = 0; start < items.length; start += width) {
+    check(ctx, span);
     const jobs = [];
     for (const item of items.slice(start, start + width)) jobs.push(worker(item));
     values.push(...await join(ctx, jobs, span));
@@ -225,8 +387,20 @@ function deepen(value, part, span) {
 // local goes through share(), which drops the mark: the next update copies
 // again, as the interpreter does when the reference count exceeds one.
 const OWNED = Symbol("owned");
+// A record, tuple or variant built from a marked part is marked too: its
+// marked parts are reachable only through it (ADR 0171). Sharing it
+// shares those parts.
 function share(v) {
-  if (v !== null && typeof v === "object" && v[OWNED]) v[OWNED] = false;
+  if (v !== null && typeof v === "object" && v[OWNED]) {
+    v[OWNED] = false;
+    const parts = v.fields;
+    if (Array.isArray(parts)) for (const part of parts) share(part);
+    else if (parts !== undefined && v.name !== undefined) for (const key in parts) share(parts[key]);
+  }
+  return v;
+}
+function claim(v, parts) {
+  for (const part of parts) if (part !== null && typeof part === "object" && part[OWNED]) { v[OWNED] = true; break; }
   return v;
 }
 // A `fold` or `Cell.update` callback that only updates its first parameter
@@ -345,8 +519,11 @@ function assignPlaceOwned(value, path, item, span) {
   value[index] = inner;
   return deepen(value, inner, span);
 }
-function record(name, fields, span) { return aggregate({ name, fields }, Object.values(fields), span); }
-function variant(tag, fields, span) { return aggregate({ tag, fields }, fields, span); }
+function record(name, fields, span) {
+  const parts = Object.values(fields);
+  return claim(aggregate({ name, fields }, parts, span), parts);
+}
+function variant(tag, fields, span) { return claim(aggregate({ tag, fields }, fields, span), fields); }
 // Range and slice patterns (ADR 0118). A Char compares by code point.
 function within(value, lo, hi, inclusive) {
   const key = (x) => (typeof x === "string" ? x.codePointAt(0) : x);
@@ -533,12 +710,24 @@ function nominal(v) {
   return v.name !== undefined && v.fields !== undefined && !EXACT_KINDS.includes(v.name);
 }
 let hookDepth = 0;
+// The dispatch key of a value for source-trait methods (ADR 0174):
+// structs and enums by name, built-in values by representation.
+function traitKey(v) {
+  switch (typeof v) {
+    case "bigint": case "number": case "string": case "boolean": case "undefined": return typeof v;
+  }
+  if (Array.isArray(v)) return "array";
+  if (v instanceof Map) return "map";
+  if (v instanceof Set) return "set";
+  if (v.tag === "@tuple") return "tuple:" + v.fields.length;
+  return v.tag !== undefined ? "variant:" + v.tag : "record:" + v.name;
+}
 function callHook(ctx, v, op, args, span, shape) {
   const owner = v?.tag !== undefined ? "variant:" + v.tag : v?.name !== undefined && v?.fields ? "record:" + v.name : null;
   const fn = owner && HOOKS.get(owner + "|" + op);
   if (!fn) return builtinHook(ctx, v, op, args, span, shape);
   hookDepth++;
-  try { return fn(ctx, v, ...args); }
+  try { return share(fn(ctx, v, ...args)); }
   catch (e) {
     if (hookDepth === 1 && e instanceof RangeError && !e.code && /stack|recursion/i.test(e.message))
       fail(span, "SHK-R005", "call depth limit exceeded");
@@ -654,9 +843,13 @@ function parseDescriptor(desc) {
 }
 function callStatic(ctx, span, head, params, member, args) {
   const witnesses = params.filter(p => !/^[-0-9]/u.test(p));
-  const fn = HOOKS.get("static:" + head + "." + member);
+  // A tuple's implementations are keyed by its length (ADR 0174).
+  const owner = head === "@tuple" ? head + params.length : head;
+  const fn = HOOKS.get("static:" + owner + "." + member);
   if (!fn) fail(span, "SHK-R003", head + "." + member.replace(/^@/u, "") + " is not supported on the JavaScript target");
-  return fn(ctx, ...args, ...witnesses);
+  // Callers store the result (`T.default()`, a serde default, a tuple's
+  // fields): it keeps no ownership mark, as for hooks.
+  return share(fn(ctx, ...args, ...witnesses));
 }
 const OPERATOR_HOOKS = new Map([["@add", "+"], ["@sub", "-"], ["@mul", "*"], ["@div", "/"], ["@rem", "%"], ["@neg", "-"]]);
 // T.default(), T.parse(s) and the built-in From/TryFrom conversions.
@@ -832,6 +1025,7 @@ function display(value, shape) {
   if (value === undefined) return "()";
   if (typeof value === "function") return "<function>";
   if (value instanceof ShikiCell) return "<Cell>";
+  if (value.handle !== undefined) return "<" + value.handle + ">";
   if (typeof value === "number") return numberText(value);
   if (typeof value !== "object") return String(value);
   if (Array.isArray(value)) return "[" + value.map(x => nested(x, shape?.i)).join(", ") + "]";
@@ -859,6 +1053,8 @@ function display(value, shape) {
     return name + (value.fields.length ? "(" + value.fields.map((x, j) => nested(x, fields?.[j])).join(", ") + ")" : "");
   }
   if (value.name) {
+    // Exact numbers print as numbers: 12345, 3/4, 12.34.
+    if (exactKind(value)) return value.fields.canonical;
     const name = value.name.split("::").at(-1).split("@").at(-1), keys = Object.keys(value.fields);
     // A newtype shows as its constructor call: `Id(3)` (ADR 0124).
     if (keys.length === 1 && keys[0] === "@inner") return name + "(" + nested(value.fields["@inner"], shape?.f?.["@inner"]) + ")";
@@ -1039,8 +1235,19 @@ function stride(start, end, step) {
     *backward() { for (let k = limit; k > 0n;) yield start + --k * step; }
   };
 }
+// The kind of a std.exact record (ADR 0173), whose operators are exact.
+function exactKind(value) {
+  return typeof value?.name === "string" ? /^(?:#\d+::)?std::exact::(BigInt|Rational|Decimal|BigFloat)$/u.exec(value.name)?.[1] : undefined;
+}
 function negate(value, bits, span) {
   if (Array.isArray(value)) return array(value.map(x => negate(x, bits, span)), span);
+  if (exactKind(value)) {
+    // A sign flip on the canonical text; zero of any scale stays unsigned.
+    const text = value.fields.canonical;
+    const flipped = text.startsWith("-") ? text.slice(1) : /^[0.]*$/u.test(text.split("/")[0]) ? text : "-" + text;
+    if (flipped.length > 4096) fail(span, "SHK-R001", "exact number exceeds 4096 bytes");
+    return record(value.name, { ...value.fields, canonical: flipped }, span);
+  }
   if (value?.dtype || value?.unit !== undefined) return scientificBinary(value, "*", -1);
   if (bits && wrap(-value, bits) !== -value) fail(span, "SHK-R001", "integer overflow");
   return -value;
@@ -1063,6 +1270,8 @@ function binary(a, op, b, bits, span, unit, dtype) {
     catch (e) { throw overflow(e, span); }
   }
   if (Array.isArray(a) || Array.isArray(b)) return elementwise(a, op, b, bits, span, unit, dtype);
+  const exact = exactKind(a);
+  if (exact !== undefined && exact !== "BigFloat") return exactBinary(exact, a, op, b, span);
   // Tuples compare lexicographically, quantities by value (ADR 0115). An
   // unordered pair (NaN) makes every comparison false, as in Rust.
   if (["<", ">", "<=", ">="].includes(op) && (a?.tag === "@tuple" || a?.unit !== undefined)) {
@@ -1244,7 +1453,10 @@ function childCursor(ctx, span) {
 function invoke(ctx, fn, span, ...args) {
   // Closures report the call site. Named functions check at their definition.
   if (ctx.depth >= CALL_LIMIT && fn[depth]) fail(span, "SHK-R005", "call depth limit exceeded");
-  return fn(ctx, ...args);
+  // What a callback returns may be stored anywhere: it keeps no marks,
+  // except the accumulator of a consuming callback (ADR 0158, 0171).
+  const result = fn(ctx, ...args);
+  return fn[CONSUMES] ? result : share(result);
 }
 function reduceNumbers(ctx, values, op, bits, dtype, span) {
   const sum = op === "sum";

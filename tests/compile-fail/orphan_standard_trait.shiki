@@ -1,0 +1,4 @@
+// SHK-T007
+impl Display for Int {
+  fn to_string(self: Self) -> String { "n" }
+}

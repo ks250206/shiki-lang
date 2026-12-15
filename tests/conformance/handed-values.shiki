@@ -1,0 +1,178 @@
+// Values handed on at their last use keep being updated in place on the
+// JavaScript target, and every copy keeps its own contents (#240, ADR 0171).
+import std.collections as c
+
+struct Bag { items: Map[Int, Int], log: Array[Int] }
+
+struct Inner { xs: Array[Int] }
+struct Outer { inner: Inner, tag: String }
+
+impl Outer {
+  fn push(self: Self, v: Int) -> Self {
+    let Outer { inner, tag } = self
+    let Inner { xs } = inner
+    let mut xs = xs
+    xs = xs.push(v)
+    Outer { inner: Inner { xs }, tag }
+  }
+  fn count(self: Self) -> Int { self.inner.xs.len() }
+  fn pair(self: Self, v: Int) -> (Int, Self) {
+    let n = self.count()
+    (n, self.push(v))
+  }
+}
+
+fn add(self: Bag, k: Int) -> Bag {
+  let Bag { items, log } = self
+  let mut items = items
+  let mut log = log
+  items = items.insert(k, k * 10)
+  log = log.push(k)
+  Bag { items, log }
+}
+
+fn dup(b: Bag) -> (Bag, Bag) { (b, b) }
+
+fn keep(b: Bag) -> Array[Bag] { [b, b] }
+
+fn id[T](x: T) -> T { x }
+
+// A custom deserializer's result is stored inside the decoded rows.
+struct Row {
+  @serde(serialize = row_out, deserialize = row_in) xs: Array[Int],
+}
+
+fn row_out(xs: Array[Int]) -> Int { xs[0] }
+fn row_in(n: Int) -> Result[Array[Int], String] {
+  let mut xs: Array[Int] = []
+  xs = xs.push(n)
+  Ok(xs)
+}
+fn json_rows(t: String) -> Result[Array[Row], String] { Json.decode(t) }
+
+// Values from a `Default` impl (a serde fallback, `T.default()`) and from
+// an early `?` in an async function are stored by their callers too.
+struct Pack { xs: Array[Int] }
+
+impl Default for Pack {
+  fn default() -> Self {
+    let mut xs: Array[Int] = []
+    xs = xs.push(7)
+    Pack { xs }
+  }
+}
+
+struct Packed {
+  name: String,
+  @serde(default) pack: Pack,
+}
+
+fn packed(t: String) -> Result[Array[Packed], String] { Json.decode(t) }
+fn defaults[T: Default]() -> Array[T] { [T.default()] }
+fn failing(n: Int) -> Result[Int, Array[Int]] { Err(row_in(n).unwrap()) }
+async fn early(n: Int) -> Result[Int, Array[Int]] effects { Async } {
+  let v = failing(n)?
+  Ok(v)
+}
+fn csv_rows(t: String) -> Result[Array[Row], String] { Csv.decode(t) }
+
+fn stash(cell: Cell[Bag], b: Bag) -> Bag effects { State } {
+  cell.set(b)
+  b
+}
+
+fn pick(o: Outer, flag: Bool) -> Outer {
+  if flag { o.push(1) } else { o }
+}
+
+generator fn grown(o: Outer) -> Iterator[Int] {
+  let mut x = o
+  x = x.push(100)
+  yield x.count()
+}
+
+async fn later(b: Bag) -> Bag effects { Async } { add(b, 50) }
+
+async fn main() -> Result[Unit, String] effects { Async, Console, State } {
+  let mut b = Bag { items: Map.new(), log: [] }
+  b = add(b, 1)
+  b = add(b, 2)
+  let snapshot = b
+  b = add(b, 3)
+  println((snapshot.log, b.log))
+  let (x, y) = dup(b)
+  let x2 = add(x, 4)
+  println((y.log, x2.log))
+  let arr = keep(x2)
+  let grown2 = add(arr[0], 5)
+  println((arr[1].log, grown2.log))
+  let mut d = grown2
+  let f = fn() { d.log.len() }
+  d = add(d, 6)
+  let e = d
+  d = add(d, 7)
+  println((f(), e.log.len(), d.log.len(), d.items.len()))
+  let same = id(d)
+  let other = add(same, 8)
+  println((same.log.len(), other.log.len()))
+  let cell = Cell.new(Bag { items: Map.new(), log: [] })
+  let stored = stash(cell, other)
+  let more = add(stored, 9)
+  println((cell.get().log.len(), more.log.len()))
+  let opt = Some(more)
+  let mut z = opt.unwrap()
+  z = add(z, 10)
+  println((opt.map(fn(v: Bag) { v.log.len() }), z.log.len()))
+  let tasks = await Task.join(later(z), later(z))
+  println((tasks[0].log.len(), tasks[1].log.len(), z.log.len()))
+
+  let mut o = Outer { inner: Inner { xs: [] }, tag: "t" }
+  for i in 0..<5 { o = o.push(i) }
+  let saved = o
+  let (n, o2) = o.pair(9)
+  println((n, o2.count(), saved.count()))
+  let g = grown(o2)
+  println((g.collect(), g.collect(), o2.count()))
+  let p = pick(o2, true)
+  let q = pick(o2, false)
+  let mut r = q
+  r = r.push(77)
+  println((p.count(), q.count(), r.count(), o2.count()))
+  let rows = [r, r]
+  let mut s = rows[0]
+  s = s.push(1)
+  println((rows[0].count(), rows[1].count(), s.count()))
+
+  let mut cache = c.lru_cache[Int, Int](3)?
+  for i in 0..<5 { cache = cache.put(i, i * i) }
+  let kept = cache
+  let (hit, touched) = cache.get(2)
+  cache = touched.put(9, 81)
+  println((hit, kept.keys(), cache.keys(), cache.len()))
+  for rows in [json_rows("[{\"xs\": 1}]")?, csv_rows("xs\n1\n")?] {
+    let Row { xs } = rows[0]
+    let mut copied = xs
+    copied = copied.push(2)
+    println((rows[0].xs, copied))
+  }
+  let rows = packed("[{\"name\": \"a\"}]")?
+  let Packed { pack, .. } = rows[0]
+  let Pack { xs } = pack
+  let mut copied = xs
+  copied = copied.push(8)
+  let made: Array[Pack] = defaults()
+  let Pack { xs } = made[0]
+  let mut again = xs
+  again = again.push(8)
+  println((rows[0].pack.xs, made[0].xs, copied, again))
+  let results = await Task.join(early(1), early(2))
+  match results[0] {
+    Err(xs) => {
+      let mut copied = xs
+      copied = copied.push(9)
+      println((results, copied))
+    }
+    Ok(_) => {}
+  }
+  Ok(())
+}

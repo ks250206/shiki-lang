@@ -1508,6 +1508,15 @@ fn declarations(
                     specialized = Some(std::mem::take(&mut leading));
                 }
                 let (interface, interface_args, target, arguments) = if p.eat("for") {
+                    // `impl[A: Show, B: Show] Show for (A, B)` implements a
+                    // trait for every pair (ADR 0174).
+                    if p.at("(") {
+                        let start = p.token().span.start;
+                        p.expect("(")?;
+                        let arguments = p.nested(|p| p.list(")", Parser::name))?;
+                        let target = p.tuple(start, arguments.len())?;
+                        (Some(first), leading, target, arguments)
+                    } else {
                     let target = p.path()?;
                     let arguments = if p.eat("[") {
                         if p.at("]") {
@@ -1518,6 +1527,7 @@ fn declarations(
                         vec![]
                     };
                     (Some(first), leading, target, arguments)
+                    }
                 } else {
                     let mut arguments = vec![];
                     for ty in leading {
@@ -1553,16 +1563,41 @@ fn declarations(
                             .map(|i| ["T", "U", "V", "W"].get(i).map_or_else(|| format!("T{i}"), |t| (*t).to_owned()))
                             .collect::<Vec<_>>()
                             .join(", ");
+                        let given = arguments
+                            .iter()
+                            .map(|a| a.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        // A built-in generic type takes no inherent impl
+                        // (ADR 0174), and a tuple reads `(A, B)`.
+                        let tuple = target.text == TUPLE;
+                        let builtin = tuple
+                            || matches!(
+                                target.text.as_str(),
+                                "Array" | "Option" | "Set" | "Map" | "Result"
+                            );
+                        let (shown, general) = if tuple {
+                            (format!("({given})"), format!("({params})"))
+                        } else {
+                            (
+                                format!("{}[{given}]", target.text),
+                                format!("{}[{params}]", target.text),
+                            )
+                        };
+                        let inherent = if builtin {
+                            String::new()
+                        } else {
+                            format!(
+                                ", or put the methods in an inherent impl {}[...] {{ ... }}",
+                                target.text
+                            )
+                        };
                         return Err(Diagnostic::new(
                             "SHK-T007",
                             target.span,
                             format!(
-                                "a trait is implemented for every instance of a generic type, not for one such as {}[{}]; write impl[{params}] {} for {}[{params}], or put the methods in an inherent impl {}[...] {{ ... }} (ADR 0162)",
-                                target.text,
-                                arguments.iter().map(|a| a.text.as_str()).collect::<Vec<_>>().join(", "),
+                                "a trait is implemented for every instance of a generic type, not for one such as {shown}; write impl[{params}] {} for {general}{inherent} (ADR 0162)",
                                 interface.text,
-                                target.text,
-                                target.text
                             ),
                         ));
                     }

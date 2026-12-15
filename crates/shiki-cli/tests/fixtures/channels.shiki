@@ -1,0 +1,175 @@
+// Channels on the JavaScript target (ADR 0172): queues, close, select,
+// limits, held channels and deadlocks. Native and WASI builds have no
+// channels, so this program is compared with the interpreter only.
+enum Link { End, Next(Channel[Link]) }
+
+struct Reading { station: String, mark: Char, values: Array[Int] }
+
+enum Event { Sample(Reading), Marks(Array[Char]), Stop }
+
+async fn produce(out: Channel[Int], n: Int) -> Result[Unit, String] effects { Async } {
+  for i in 0..<n {
+    (await Channel.send(out, i))?
+  }
+  await Channel.close(out)
+}
+
+async fn total(input: Channel[Int]) -> Result[Int, String] effects { Async } {
+  let mut sum = 0
+  while true {
+    match (await Channel.recv(input))? {
+      Some(v) => { sum = sum + v },
+      None => break,
+    }
+  }
+  Ok(sum)
+}
+
+async fn events(out: Channel[Event]) -> Result[Unit, String] effects { Async } {
+  (await Channel.send(out, Sample(Reading { station: "北", mark: 'x', values: [1, 2] })))?
+  (await Channel.send(out, Marks(['a', 'é'])))?
+  await Channel.send(out, Stop)
+}
+
+async fn collect(input: Channel[Event]) -> Result[Int, String] effects { Async, Console } {
+  let mut seen = 0
+  while true {
+    match (await Channel.recv(input))? {
+      Some(Stop) => break,
+      Some(e) => {
+        println(e)
+        seen = seen + 1
+      },
+      None => break,
+    }
+  }
+  Ok(seen)
+}
+
+async fn late(out: Channel[String], ms: Int, text: String) -> Result[Unit, String] effects { Async, Clock } {
+  (await Task.sleep(ms))?
+  await Channel.send(out, text)
+}
+
+async fn pick(a: Channel[String], b: Channel[String]) -> Result[(Int, Option[String]), String] effects { Async } {
+  await Channel.select([a, b])
+}
+
+async fn stuck(c: Channel[Int]) -> Result[Option[Int], String] effects { Async, Console } {
+  defer { println("stuck cleanup") }
+  await Channel.recv(c)
+}
+
+async fn quick(ms: Int) -> Result[Option[Int], String] effects { Async, Clock } {
+  (await Task.sleep(ms))?
+  Ok(Some(ms))
+}
+
+async fn big(out: Channel[String], text: String) -> Result[Unit, String] effects { Async } {
+  (await Channel.send(out, text))?
+  (await Channel.send(out, text))?
+  await Channel.close(out)
+}
+
+async fn sizes(input: Channel[String]) -> Result[Array[Int], String] effects { Async } {
+  let mut out: Array[Int] = []
+  while true {
+    match (await Channel.recv(input))? {
+      Some(t) => { out = out.push(t.len()) },
+      None => break,
+    }
+  }
+  Ok(out)
+}
+
+// A generic sender charges `T` by the shapes of its instantiation.
+async fn send_any[T: Send](ch: Channel[T], value: T) -> Result[Unit, String] effects { Async } {
+  await Channel.send(ch, value)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let numbers = (await Channel.new[Int](4))?
+  println(await Task.zip(produce(numbers, 2000), total(numbers)))
+  let tiny = (await Channel.new[Int](1))?
+  println(await Task.zip(produce(tiny, 300), total(tiny)))
+  let typed = (await Channel.new[Event](1))?
+  println(await Task.zip(events(typed), collect(typed)))
+  let a = (await Channel.new[String](1))?
+  let b = (await Channel.new[String](1))?
+  println(await Task.zip(late(b, 20, "from b"), pick(a, b)))
+  (await Channel.send(a, "ready"))?
+  println(await pick(a, b))
+  (await Channel.close(b))?
+  println(await pick(a, b))
+  println(await Channel.select[String]([]))
+  println(a)
+  for n in [0, 1, 1024, 1025, -3] {
+    println(await Channel.new[Int](n))
+  }
+  let closed = (await Channel.new[Int](2))?
+  (await Channel.send(closed, 7))?
+  (await Channel.close(closed))?
+  (await Channel.close(closed))?
+  println(await Channel.send(closed, 8))
+  println(await Channel.recv(closed))
+  println(await Channel.recv(closed))
+  let empty = (await Channel.new[Int](1))?
+  println(await Task.timeout(50, stuck(empty)))
+  println(await Task.select(stuck(empty), quick(30)))
+  println(await Channel.recv(empty))
+  println(await Task.join(stuck(empty), quick(10)))
+  let text = (await Channel.new[String](8))?
+  let mut chunk = ""
+  for i in 0..<40000 {
+    chunk = chunk + "a"
+  }
+  println(await Task.zip(big(text, chunk), sizes(text)))
+  let mut huge = chunk
+  for i in 0..<30000 {
+    huge = huge + "é"
+  }
+  println(await Channel.send(text, huge))
+  let chars = (await Channel.new[Array[Char]](1))?
+  let mut letters: Array[Char] = []
+  for i in 0..<7300 {
+    letters = letters.push('z')
+  }
+  println(await Channel.send(chars, letters))
+  // A worker of Task.all charges the same message size.
+  let spare = (await Channel.new[Array[Char]](1))?
+  println(await Task.all([letters], 1, fn(xs: Array[Char]) { Channel.send(spare, xs) }))
+  println(await send_any(spare, letters))
+  println(await Task.zip(send_any(spare, letters), send_any(spare, ['a'])))
+  let tensors = (await Channel.new[Tensor[F64, 2]](1))?
+  println(await Channel.send(tensors, Tensor[F64, 2]([1.0, 2.0])))
+  println(await Channel.recv(tensors))
+  let words = (await Channel.new[Array[String]](1))?
+  let mut ws: Array[String] = []
+  for i in 0..<7300 {
+    ws = ws.push("z")
+  }
+  println(await Channel.send(words, ws))
+  let outer = (await Channel.new[Channel[Int]](2))?
+  let inner = (await Channel.new[Int](1))?
+  println(await Channel.send(outer, inner))
+  let held = (await Channel.recv(outer))?
+  println(held)
+  let ring = (await Channel.new[Channel[Channel[Int]]](1))?
+  println(await Channel.send(ring, outer))
+  let selfish = (await Channel.new[Array[Channel[Int]]](1))?
+  println(await Channel.send(selfish, [inner, inner]))
+  let cycle = (await Channel.new[Link](2))?
+  println(await Channel.send(cycle, Link.Next(cycle)))
+  println(await Channel.send(cycle, Link.End))
+  let mut last = (await Channel.new[Link](1))?
+  for i in 0..<70 {
+    let next = (await Channel.new[Link](1))?
+    let sent = await Channel.send(next, Link.Next(last))
+    if sent.is_err() {
+      println((i, sent))
+      break
+    }
+    last = next
+  }
+  Ok(())
+}
