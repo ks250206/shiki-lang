@@ -51,4 +51,8 @@ fn main() effects { Console } {
   println(loss(m))
   println(m.hvp(loss, m))
   println((1.0, [2.0, 3.0]).grad(fn(q: (F64, Array[F64])) { q.0 * q.1[0] * q.1[1] }))
+  // Each array of the direction matches its parameter, not only the total.
+  let q = ([1.0], [2.0, 3.0])
+  let f = fn(q: (Array[F64], Array[F64])) { q.0[0] * q.1[0] * q.1[1] }
+  println((q.hvp(f, ([10.0], [20.0, 30.0])).is_ok(), q.hvp(f, ([10.0, 20.0], [30.0]))))
 }

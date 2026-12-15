@@ -108,8 +108,12 @@ pub(crate) fn moves(program: &Program, definitions: &HashMap<Span, Span>) -> Has
 /// the block ends that the program could not release by binding the value
 /// to the new names in the first place, so the move is unobservable
 /// whatever the type, including a type parameter.
-pub(crate) fn renames(program: &Program, definitions: &HashMap<Span, Span>) -> HashSet<Span> {
-    let mut out = HashSet::new();
+///
+/// The value is `true` for `let mut y = x`: overwriting `y` releases the
+/// value before the block ends, which the checker accepts only for data
+/// whose release is unobservable.
+pub(crate) fn renames(program: &Program, definitions: &HashMap<Span, Span>) -> HashMap<Span, bool> {
+    let mut out = HashMap::new();
     for f in runtime_functions(program) {
         let params: HashSet<Binding> = f.params.iter().map(|(n, _)| n.span).collect();
         let body = &f.body;
@@ -123,9 +127,14 @@ pub(crate) fn renames(program: &Program, definitions: &HashMap<Span, Span>) -> H
                 HashSet::new()
             };
             for s in stmts {
-                let (value, total) = match s {
-                    Statement::Let { name, value, .. } => (value, name.text != "_"),
-                    Statement::Bind(p, _, value) => (value, binds_all(p)),
+                let (value, total, mutable) = match s {
+                    Statement::Let {
+                        name,
+                        value,
+                        mutable,
+                        ..
+                    } => (value, name.text != "_", *mutable),
+                    Statement::Bind(p, _, value) => (value, binds_all(p), false),
                     _ => continue,
                 };
                 if total
@@ -134,7 +143,7 @@ pub(crate) fn renames(program: &Program, definitions: &HashMap<Span, Span>) -> H
                         .get(&v.span)
                         .is_some_and(|d| declared.contains(d))
                 {
-                    out.insert(v.span);
+                    out.insert(v.span, mutable);
                 }
                 match s {
                     Statement::Let { name, .. } => {

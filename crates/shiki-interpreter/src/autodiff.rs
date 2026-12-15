@@ -963,7 +963,9 @@ pub(super) fn differentiate<M: Operations>(
     // its scalars, field by field in name order (ADR 0165).
     let mut values = vec![];
     let mut nodes = vec![];
+    let mut shape = vec![];
     leaves(base, &mut |leaf| {
+        shape.push(leaf.values.len());
         values.extend_from_slice(&leaf.values);
         nodes.extend(leaf.nodes);
     });
@@ -985,11 +987,15 @@ pub(super) fn differentiate<M: Operations>(
         let tangent = match args.get(1) {
             None => vec![1.],
             Some(direction) => {
+                // Each leaf of the direction matches the parameter's leaf,
+                // not only the total length.
                 let mut tangent = vec![];
+                let mut lengths = vec![];
                 leaves(direction, &mut |leaf| {
+                    lengths.push(leaf.values.len());
                     tangent.extend_from_slice(&leaf.values)
                 });
-                if tangent.len() != len {
+                if lengths != shape {
                     return bad("direction length mismatch");
                 }
                 tangent

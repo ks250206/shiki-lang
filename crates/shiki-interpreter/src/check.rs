@@ -951,11 +951,18 @@ fn infer_program<'a>(
     // A move that renames its binding releases nothing early (ADR 0164).
     let mut moves = crate::uniqueness::moves(program, &definitions);
     let renames = crate::uniqueness::renames(program, &definitions);
-    moves.retain(|span| {
-        renames.contains(span)
-            || types
-                .get(span)
-                .is_some_and(|ty| globals.plain_data(ty, &mut HashSet::new()))
+    // `let mut y = x` can overwrite `y` before the block ends, so it moves
+    // only data whose release is unobservable; a type parameter counts as
+    // data there, as in a definition (`let mut items = items` in a generic
+    // impl).
+    moves.retain(|span| match renames.get(span) {
+        Some(false) => true,
+        Some(true) => types.get(span).is_some_and(|ty| {
+            globals.plain_data(ty, &mut HashSet::from(["@parameters".to_string()]))
+        }),
+        None => types
+            .get(span)
+            .is_some_and(|ty| globals.plain_data(ty, &mut HashSet::new())),
     });
     globals.moves = moves.into_iter().collect();
     globals.parameter_names = crate::uniqueness::parameter_names(program);
