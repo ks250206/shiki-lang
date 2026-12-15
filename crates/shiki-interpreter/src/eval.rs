@@ -890,6 +890,23 @@ struct Vm<'a> {
 }
 
 impl Vm<'_> {
+    /// A use of an array const: its elements are literals, so every
+    /// evaluation builds the same value, built once (ADR 0168). Kept out
+    /// of `expr` so that its frame stays small for deep recursion.
+    #[inline(never)]
+    fn constant_array(&mut self, items: &[Expr], span: Span, env: &mut Env) -> Eval {
+        if let Some(value) = self.constants.get(&span) {
+            return Ok(value.clone());
+        }
+        let values = items
+            .iter()
+            .map(|e| self.expr(e, env))
+            .collect::<Result<Vec<_>, _>>()?;
+        let value = Value::array(values, span)?;
+        self.constants.insert(span, value.clone());
+        Ok(value)
+    }
+
     fn invoke(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
         // A caller can still run deferred code after a callee traps.
         let depth = self.depth;
@@ -1913,19 +1930,15 @@ impl Vm<'_> {
                     }
                 }
             }
-            Array(_) if let Some(value) = self.constants.get(&span) => value.clone(),
+            Array(items) if self.globals.constant_arrays.contains(&span) => {
+                self.constant_array(items, span, env)?
+            }
             Array(items) => {
                 let values = items
                     .iter()
                     .map(|e| self.expr(e, env))
                     .collect::<Result<Vec<_>, _>>()?;
-                let value = Value::array(values, span)?;
-                // A use of an array const: its elements are literals, so
-                // every evaluation builds the same value (ADR 0168).
-                if self.globals.constant_arrays.contains(&span) {
-                    self.constants.insert(span, value.clone());
-                }
-                value
+                Value::array(values, span)?
             }
             Index(base, i) => {
                 #[cfg(not(target_family = "wasm"))]
