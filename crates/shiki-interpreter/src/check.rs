@@ -5318,10 +5318,8 @@ impl Checker<'_> {
                     if let Some(u) = &element {
                         for wrap in [Ty::Array as fn(Box<Ty>) -> Ty, Ty::Iterator] {
                             let snapshot = self.snapshot();
-                            let callback = Ty::pure_fn(
-                                vec![*t.clone()],
-                                Box::new(wrap(Box::new(u.clone()))),
-                            );
+                            let callback =
+                                Ty::pure_fn(vec![*t.clone()], Box::new(wrap(Box::new(u.clone()))));
                             let attempt = self.apply(
                                 name,
                                 Ty::pure_fn(vec![callback], Box::new(u.clone())),
