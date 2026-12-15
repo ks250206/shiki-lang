@@ -78,6 +78,8 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `fn map[U](self: Self, f: fn(T) -> U) -> Box[U]` | [メソッドに型引数を付ける](../../next/traits/#メソッドに型引数を付ける) |
 | `struct Sorted[T: Ord] { items: Array[T] }` | [構造体の型引数に制約を付ける](../../next/traits/#構造体の型引数に制約を付ける) |
 | `impl From[Int] for Meters { ... }` | [型引数を持つトレイトを実装する](../../next/traits/#変換解析反復) |
+| `trait Conv[T] { ... }`、`impl Conv[String] for P`、`X: Conv[String]` | [型引数を持つトレイトを宣言する](../../next/traits/#型引数を持つトレイト) |
+| `Named.name(x)`、`Conv[Int].conv(p)` | [トレイトを指定してメソッドを呼ぶ](../../next/traits/#同名のメソッド) |
 | `impl Mul[Vec2] for F64 { type Output = Vec2 ... }` | [演算子を定義する](../../next/traits/#演算子を定義する) |
 | `"42".parse[Int]()` / `T.default()` | [文字列の解析と既定値](../../next/traits/#標準トレイトと-derive) |
 | `fn measure[T: Area](x: T) -> Int { x.area() }` | 型パラメータに制約を付ける |

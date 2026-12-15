@@ -113,7 +113,7 @@ impl<'a> Index<'a> {
                 });
             }
         }
-        for t in program.traits.iter().filter(|t| real(&t.name)) {
+        for t in program.declared_traits().filter(|t| real(&t.name)) {
             decls.push(Decl {
                 span: t.name.span,
                 item: Item::Type,

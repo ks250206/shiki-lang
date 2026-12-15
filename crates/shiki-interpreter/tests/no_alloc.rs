@@ -535,3 +535,138 @@ fn standard_traits_and_default_literals_are_checked() {
     );
     assert_eq!(at, "O { .. }");
 }
+
+#[test]
+fn trait_qualified_and_renamed_calls_follow_the_method() {
+    // Two traits declare `get` (ADR 0160), so each runs under a qualified
+    // name. The analysis follows the chosen method instead of treating the
+    // renamed call as a standard-trait operation.
+    let decls = r#"
+trait A {
+  @no_alloc
+  fn get(self: Self) -> Int
+}
+trait B {
+  fn get(self: Self) -> String
+}
+struct P { n: Int }
+impl A for P {
+  @no_alloc
+  fn get(self: Self) -> Int { self.n }
+}
+impl B for P {
+  fn get(self: Self) -> String { "b" }
+}
+"#;
+    let src = format!(
+        "{decls}
+@no_alloc
+fn qualified(p: P) -> Int {{ A.get(p) + 1 }}
+fn main() effects {{ Console }} {{
+  println(qualified(P {{ n: 3 }}))
+}}
+"
+    );
+    assert_eq!(run(&src).unwrap(), "4\n");
+    let src = format!(
+        "{decls}
+@no_alloc
+fn other(p: P) -> Int {{ B.get(p).len() }}
+fn main() {{}}
+"
+    );
+    let (message, at) = rejected(&src);
+    assert!(message.contains("calls 'P.get'"), "{message}");
+    assert!(message.contains("a string literal allocates"), "{message}");
+    assert_eq!(at, "get");
+    // Instances of one generic trait are told apart by the expected result
+    // (ADR 0161); the analysis follows the instance the checker chose, not
+    // the first bound that declares `get`.
+    let generic = r#"
+trait G[T] {
+  fn get(self: Self) -> T
+}
+struct P { n: Int }
+impl G[Int] for P {
+  @no_alloc
+  fn get(self: Self) -> Int { self.n }
+}
+impl G[String] for P {
+  fn get(self: Self) -> String { "b" }
+}
+"#;
+    let src = format!(
+        "{generic}
+@no_alloc
+fn expected(p: P) -> Int {{
+  let n: Int = p.get()
+  n * 2
+}}
+fn main() effects {{ Console }} {{
+  println(expected(P {{ n: 3 }}))
+}}
+"
+    );
+    assert_eq!(run(&src).unwrap(), "6\n");
+    for (body, chosen) in [
+        ("let n: Int = x.get()\n  n", "G[Int].get"),
+        ("let s: String = x.get()\n  s.len()", "G[String].get"),
+        ("G[String].get(x).len()", "G[String].get"),
+    ] {
+        let src = format!(
+            "{generic}
+@no_alloc
+fn other[T: G[String] + G[Int]](x: T) -> Int {{
+  {body}
+}}
+fn main() {{}}
+"
+        );
+        let (message, at) = rejected(&src);
+        assert!(
+            message.contains(&format!("mark '{chosen}' @no_alloc")),
+            "{message}"
+        );
+        assert_eq!(at, "get");
+    }
+    // A trait-qualified call on a trait object runs the named trait's
+    // method, not the method of the trait the object names.
+    let objects = r#"
+trait A {
+  fn get(self: Self) -> Int
+}
+trait B: A {
+  @no_alloc
+  fn get(self: Self) -> Int
+}
+struct P { n: Int }
+impl A for P {
+  fn get(self: Self) -> Int { self.n }
+}
+impl B for P {
+  @no_alloc
+  fn get(self: Self) -> Int { self.n }
+}
+"#;
+    let src = format!(
+        "{objects}
+@no_alloc
+fn f(x: dyn B) -> Int {{ A.get(x) }}
+fn main() {{}}
+"
+    );
+    let (message, at) = rejected(&src);
+    assert!(message.contains("mark 'A.get' @no_alloc"), "{message}");
+    assert_eq!(at, "get");
+    let src = format!(
+        "{objects}
+@no_alloc
+fn f(x: dyn B) -> Int {{ B.get(x) }}
+fn main() effects {{ Console }} {{
+  let p: dyn B = P {{ n: 5 }}
+  println(f(p))
+}}
+"
+    );
+    assert_eq!(run(&src).unwrap(), "5\n");
+}

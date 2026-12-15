@@ -204,11 +204,15 @@ pub fn load_package_with(
         entry.structs.extend(dep.structs);
         entry.enums.extend(dep.enums);
         entry.traits.extend(dep.traits);
+        entry.templates.extend(dep.templates);
         entry.consts.extend(dep.consts);
         entry.impls.extend(dep.impls);
         entry.synthetic.extend(dep.synthetic);
+        entry.shifted.extend(dep.shifted);
         entry.suffixed.extend(dep.suffixed);
     }
+    // Every use of a generic trait names its instance (ADR 0161).
+    crate::expand_generic_traits(&mut entry)?;
     // A bound on an imported trait gains its supertraits (ADR 0119).
     expand_supertraits(&mut entry.traits, &mut entry.functions, &mut entry.impls);
     Ok(entry)

@@ -244,6 +244,7 @@ impl Interface {
                             signature,
                             receiver,
                             provided,
+                            generics: vec![],
                         },
                     )
                 })
@@ -698,6 +699,12 @@ impl<'a> Globals<'a> {
             };
             if !defined.insert(method.clone()) {
                 return Err(trait_error(&m.name, format!("duplicate member '{method}'")));
+            }
+            if m.generics.len() > i.generics.len() {
+                return Err(trait_error(
+                    &m.name,
+                    format!("method '{method}' of {name} takes no type parameters"),
+                ));
             }
             let sig = self.signature(m, true, items.clone())?;
             let expected = req.with_argument(&receiver, Some(&items), &argument);

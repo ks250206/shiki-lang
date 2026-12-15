@@ -1,0 +1,272 @@
+// Generic traits (ADR 0161) and type parameters of trait methods
+// (ADR 0162). `Conv[String]` and `Conv[Int]` are two traits; a type may
+// implement both, and the expected type, a bound or `Conv[Int].conv(x)`
+// picks one. The module has an import, so the linker qualifies its names.
+import std.math
+
+trait Conv[T] {
+  fn conv(self: Self) -> T
+  fn label(self: Self) -> String { "conv" }
+}
+
+trait Build[T] {
+  fn build(v: T) -> Self
+}
+
+// A default body may write the trait's type parameter in annotations and
+// closures, next to a type parameter of the method itself.
+trait Pick[T] {
+  fn elems(self: Self) -> Array[T]
+  fn first(self: Self) -> Option[T] {
+    let xs: Array[T] = self.elems()
+    let keep = fn(x: T) -> Option[T] { Some(x) }
+    match xs.get(0) {
+      Some(v) => {
+        let w: T = v
+        keep(w)
+      },
+      None => None,
+    }
+  }
+  fn wrap[U](self: Self, x: U) -> (Array[U], Array[T]) {
+    let ys: Array[U] = [x]
+    let zs: Array[T] = self.elems()
+    (ys, zs)
+  }
+}
+
+trait Container {
+  fn size(self: Self) -> Int
+  fn fold[A](self: Self, init: A, f: fn(A, Int) -> A) -> A
+  fn tagged[U](self: Self, tag: U) -> (U, Int) { (tag, self.size()) }
+}
+
+struct P { x: Int, y: Int }
+struct Celsius { v: F64 }
+struct Bag { items: Array[Int] }
+struct Wrap[T] { inner: T }
+// Inherited defaults keep their own type parameters apart from the impl's,
+// even under the same name.
+trait Echo {
+  fn echo[T](self: Self, x: T) -> T { x }
+  fn twice[T](self: Self, x: T) -> (T, T) { (x, x) }
+}
+impl[T] Echo for Wrap[T] {}
+// A type with an inherent `echo` makes Echo's method run under a
+// qualified name; explicit type arguments still reach it.
+struct Loud { v: Int }
+impl Echo for Loud {}
+impl Loud {
+  fn echo(self: Self, x: Int) -> Int { x * 2 }
+}
+// Each instance types an inherited default body on its own.
+trait Measure[T] {
+  fn size(self: Self, x: T) -> Int { x.len() }
+}
+impl Measure[Array[Int]] for P {}
+impl Measure[String] for P {}
+// Each instance in a bound list constrains its own associated type.
+trait Swap[T] {
+  type Out
+  fn swap(self: Self, x: T) -> Self.Out
+}
+impl Swap[Int] for P {
+  type Out = Int
+  fn swap(self: Self, x: Int) -> Int { x + self.x }
+}
+impl Swap[String] for P {
+  type Out = String
+  fn swap(self: Self, x: String) -> String { x + "!" }
+}
+fn swapped[X: Swap[Int, Out = Int] + Swap[String, Out = String]](x: X) -> (Int, String) {
+  let a: Int = Swap[Int].swap(x, 1)
+  let b: String = x.swap("s")
+  (a + 1, b + "?")
+}
+// The expected type picks an instance even when the result mentions the
+// receiver's own type arguments.
+trait Tag[T] {
+  fn tag(self: Self) -> (T, Self)
+}
+impl[T] Tag[Int] for Wrap[T] {
+  fn tag(self: Self) -> (Int, Self) { (1, self) }
+}
+impl[T] Tag[String] for Wrap[T] {
+  fn tag(self: Self) -> (String, Self) { ("s", self) }
+}
+fn echoed[T: Echo](v: T) -> (String, (Bool, Bool)) {
+  (v.echo("t"), v.twice(true))
+}
+
+impl Pick[String] for P {
+  fn elems(self: Self) -> Array[String] { [self.x.to_string(), self.y.to_string()] }
+}
+
+impl Pick[Int] for Bag {
+  fn elems(self: Self) -> Array[Int] { self.items }
+}
+
+impl Conv[String] for P {
+  fn conv(self: Self) -> String { "(" + self.x.to_string() + ", " + self.y.to_string() + ")" }
+}
+
+impl Conv[Int] for P {
+  fn conv(self: Self) -> Int { self.x + self.y }
+  fn label(self: Self) -> String { "sum" }
+}
+
+impl Conv[F64] for Celsius {
+  fn conv(self: Self) -> F64 { self.v * 1.8 + 32.0 }
+}
+
+impl Build[Int] for P {
+  fn build(v: Int) -> Self { P { x: v, y: v } }
+}
+
+// A generic type inherits a default method that has its own type
+// parameter.
+impl[T] Pick[Int] for Wrap[T] {
+  fn elems(self: Self) -> Array[Int] { [7] }
+}
+
+impl Container for Bag {
+  fn size(self: Self) -> Int { self.items.len() }
+  fn fold[A](self: Self, init: A, f: fn(A, Int) -> A) -> A {
+    let mut acc = init
+    for x in self.items {
+      acc = f(acc, x)
+    }
+    acc
+  }
+}
+
+fn show[X: Conv[String]](x: X) -> String { "<" + x.conv() + ">" }
+
+// Two instances of one generic trait in a bound; the expected type or the
+// trait picks the method.
+fn both[X: Conv[String] + Conv[Int]](x: X) -> (Int, String, Int) {
+  let a: Int = x.conv()
+  let b: String = x.conv()
+  (a, b, Conv[Int].conv(x) + 1)
+}
+
+fn total[X: Conv[Int]](xs: Array[X]) -> Int {
+  let mut sum = 0
+  for x in xs {
+    sum += x.conv()
+  }
+  sum
+}
+
+fn make[X: Build[Int]](n: Int) -> X { X.build(n) }
+
+fn describe[C: Container](c: C) -> String {
+  let sum = c.fold(0, fn(a, x) { a + x })
+  let digits = c.fold("", fn(a, x) { a + x.to_string() })
+  digits + "=" + sum.to_string()
+}
+
+fn product(c: dyn Container) -> Int { c.fold(1, fn(a, x) { a * x }) }
+
+// A default body passes its type parameter on as an explicit type argument
+// of a method (ADR 0150); each instance gets its own argument.
+struct Helper {}
+impl Helper {
+  fn id[U](self: Helper, x: U) -> U { x }
+}
+trait Keep[T] {
+  fn keep(self: Self, x: T) -> T {
+    let f = fn(T: Int) { T + 1 }
+    let n = f(1)
+    let xs = [n, n]
+    let _ = xs[n - 2]
+    Helper {}.id[T](x)
+  }
+  fn boxed(self: Self, x: T) -> Option[T] { Helper {}.id[Option[T]](Some(x)) }
+}
+impl Keep[Int] for P {}
+impl Keep[String] for P {}
+
+// The return type, the branches of an `if` and the arms of a match pass the
+// expected result on to the call (ADR 0161).
+fn kept_text(p: P, short: Bool) -> String {
+  if short { p.keep("a") } else { p.keep("bb") }
+}
+fn kept_number(p: P) -> Int {
+  match 1 {
+    0 => p.keep(0),
+    _ => p.keep(7),
+  }
+}
+
+// `T.default()` in a default body names the instance's type argument; an
+// explicitly generic method is still chosen by the expected result.
+trait Fallback[T] {
+  fn fallback(self: Self) -> T { T.default() }
+}
+impl Fallback[Int] for P {}
+impl Fallback[String] for P {}
+trait Probe[T] {
+  fn probe[U](self: Self, x: U) -> T
+}
+impl Probe[Int] for P {
+  fn probe[U](self: P, x: U) -> Int { 1 }
+}
+impl Probe[String] for P {
+  fn probe[U](self: P, x: U) -> String { "probe" }
+}
+trait Pairing[T] {
+  fn pair[U](self: Self, x: U) -> (T, U)
+}
+impl Pairing[Int] for P {
+  fn pair[U](self: P, x: U) -> (Int, U) { (self.x, x) }
+}
+impl Pairing[String] for P {
+  fn pair[U](self: P, x: U) -> (String, U) { ("p", x) }
+}
+trait Reading[T] {
+  fn read(self: Self, xs: Array[T], T: Int) -> T {
+    let y: T = xs[T]
+    y
+  }
+}
+impl Reading[String] for P {}
+fn paired[A: Pairing[String]](a: A) -> (String, Bool) { a.pair(true) }
+
+fn main() effects { Console } {
+  let p = P { x: 1, y: 2 }
+  let text: String = p.conv()
+  let n: Int = p.conv()
+  println((text, n, show(p), total([p, P { x: 10, y: 20 }])))
+  println(both(p))
+  println((Conv[String].conv(p), Conv[Int].label(p), Conv[String].label(p)))
+  println((Celsius { v: 100.0 }.conv(), Celsius { v: -40.0 }.label(), math.pi() > 3.0))
+  let built: P = make(7)
+  println((built, P.build(2)))
+  let b = Bag { items: [1, 2, 3, 4] }
+  println((describe(b), product(b), b.tagged("bag"), Container.fold(b, 0.5, fn(a, x) { a + x.to_f64() })))
+  let empty = Bag { items: [] }
+  println((describe(empty), product(empty), empty.tagged(true)))
+  println((p.first(), b.first(), empty.first(), p.wrap(1.5), b.wrap('c')))
+  let w = Wrap { inner: "x" }
+  println((w.first(), w.wrap(true), Wrap { inner: 2 }.wrap("y")))
+  let n = Wrap { inner: 1 }
+  println((n.echo("s"), n.twice(2.5), Echo.echo(n, 'c'), echoed(w)))
+  let tagged: (Int, Wrap[Bool]) = Wrap { inner: true }.tag()
+  let named: (String, Wrap[Int]) = n.tag()
+  println((n.echo[String]("e"), n.twice[Bool](false), tagged, named))
+  let loud = Loud { v: 0 }
+  let sizes = (Measure[Array[Int]].size(p, [1, 2, 3]), Measure[String].size(p, "hello"))
+  println((loud.echo(3), Echo.echo(loud, 3), sizes, swapped(p)))
+  let kept: Int = p.keep(3)
+  let wrapped: Option[String] = p.boxed("w")
+  println((kept, Keep[String].keep(p, "k"), wrapped))
+  println((kept_text(p, false), kept_number(p)))
+  let zero: Int = p.fallback()
+  let empty: String = p.fallback()
+  let probed: String = p.probe[Bool](true)
+  println((zero, empty, probed))
+  let explicit: (String, Bool) = p.pair[Bool](true)
+  let inferred: (Int, Char) = p.pair('c')
+  println((explicit, inferred, paired(p), p.read(["a", "b"], 1)))
+}

@@ -202,6 +202,12 @@ fn built_artifacts_report_runtime_errors_with_source_positions() {
             "result.shiki",
             "fn main() -> Result[Unit, String] effects { Console } {\n  println(\"ran\")\n  Err(\"bad\")\n}\n",
         ),
+        // A default body that a second instance of a generic trait inherits
+        // runs as a moved copy, reported at its source text (ADR 0161).
+        (
+            "instance.shiki",
+            "trait L[T] {\n  fn ratio(self: Self, x: T) -> Int {\n    let n = x.len()\n    10 / n\n  }\n}\nstruct P { n: Int }\nimpl L[Array[Int]] for P {}\nimpl L[String] for P {}\nfn main() effects { Console } {\n  println(L[Array[Int]].ratio(P { n: 1 }, [1, 2]))\n  println(L[String].ratio(P { n: 1 }, \"\"))\n}\n",
+        ),
     ];
     for (file, source) in programs {
         fs::write(dir.path().join(file), source).unwrap();
@@ -212,6 +218,12 @@ fn built_artifacts_report_runtime_errors_with_source_positions() {
             stderr.contains(".shiki:") && stderr.contains(": error[SHK-R"),
             "{stderr}"
         );
+        if file == "instance.shiki" {
+            assert!(
+                stderr.starts_with("instance.shiki:4:5: error[SHK-R002]"),
+                "{stderr}"
+            );
+        }
         let stem = file.trim_end_matches(".shiki");
         let check = |what: &str, out: Output| {
             assert_eq!(out.status.code(), Some(1), "{what} {file}");

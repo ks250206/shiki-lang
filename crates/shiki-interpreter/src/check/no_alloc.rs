@@ -53,6 +53,9 @@ struct Context<'a> {
     dyn_coercions: &'a HashMap<Span, (Ty, Ty)>,
     /// Standard-trait elaborations (ADR 0104), by source expression address.
     rewrites: &'a HashMap<usize, Expr>,
+    /// The rewrites that only rename a call of a source method, with the
+    /// trait the checker chose for a type-parameter receiver.
+    source_calls: &'a HashMap<usize, Option<String>>,
 }
 
 /// What one body does: its first allocating operation, in source order,
@@ -65,6 +68,7 @@ struct Facts {
 
 /// Diagnostics for every `@no_alloc` function or trait method that the
 /// program breaks, sorted by position. Empty when nothing is annotated.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check(
     program: &Program,
     globals: &Globals<'_>,
@@ -73,6 +77,7 @@ pub(super) fn check(
     captures: &HashMap<Span, HashSet<String>>,
     dyn_coercions: &HashMap<Span, (Ty, Ty)>,
     rewrites: &HashMap<usize, Expr>,
+    source_calls: &HashMap<usize, Option<String>>,
 ) -> Vec<Diagnostic> {
     let annotated_trait = program
         .traits
@@ -103,11 +108,18 @@ pub(super) fn check(
     }
     for i in &program.impls {
         for m in &i.methods {
-            if globals
-                .methods
-                .get(&i.target.text)
-                .and_then(|methods| methods.get(&m.name.text))
-                .is_none()
+            // A trait method qualified by its trait (ADR 0160) is checked
+            // like any other method; standard-trait hooks are not.
+            let qualified = globals
+                .hooks
+                .get(&(std::ptr::from_ref(m) as usize))
+                .is_some_and(|h| h.receiver && !h.name.starts_with('@'));
+            if !qualified
+                && globals
+                    .methods
+                    .get(&i.target.text)
+                    .and_then(|methods| methods.get(&m.name.text))
+                    .is_none()
             {
                 continue;
             }
@@ -136,6 +148,7 @@ pub(super) fn check(
         captures,
         dyn_coercions,
         rewrites,
+        source_calls,
     };
     let mut errors = vec![];
     // An implementation of a `@no_alloc` trait method carries the attribute,
@@ -377,11 +390,10 @@ impl Walk<'_, '_> {
         // A standard-trait use (ADR 0104) runs a user hook such as `cmp` or
         // `add` that the analysis cannot follow from the elaborated call.
         // A struct literal with defaults (ADR 0111) is rejected below.
+        let site = std::ptr::from_ref(e) as usize;
         if !matches!(e.kind, DefaultStruct(..))
-            && self
-                .cx
-                .rewrites
-                .contains_key(&(std::ptr::from_ref(e) as usize))
+            && self.cx.rewrites.contains_key(&site)
+            && !self.cx.source_calls.contains_key(&site)
         {
             self.fail(
                 e.span,
@@ -638,7 +650,10 @@ impl Walk<'_, '_> {
         if let Some(decl) = self.cx.definitions.get(&name.span)
             && let Some(&j) = self.cx.method_by_span.get(decl)
         {
-            self.expr(base);
+            // `A.get(p)` names the trait, which is no value (ADR 0160).
+            if self.ty(base.span).is_some() {
+                self.expr(base);
+            }
             self.facts.calls.push((name.span, j));
             for arg in args {
                 self.expr(arg);
@@ -653,7 +668,23 @@ impl Walk<'_, '_> {
                 return;
             }
         }
-        let through = match &receiver {
+        // The trait the checker chose among bounds that share the method
+        // (ADR 0160), or of a trait-qualified call such as `A.get(x)`.
+        let chosen = self
+            .cx
+            .source_calls
+            .get(&(std::ptr::from_ref(e) as usize))
+            .and_then(Option::as_ref);
+        // `A.get(x)` with `x: T` dispatches on its first argument.
+        let dispatch = match (&receiver, chosen, args.first()) {
+            (None, Some(_), Some(first)) => self.ty(first.span).cloned(),
+            _ => receiver.clone(),
+        };
+        let through = match &dispatch {
+            Some(Ty::Param(param)) if let Some(t) = chosen => Some((
+                format!("the type parameter {}", display_name(param)),
+                self.cx.trait_method(t, &name.text).map(|m| (t, m)),
+            )),
             Some(Ty::Param(param)) => {
                 let found = self.unit.function.bounds.iter().find_map(|(p, t)| {
                     (p.text == *param)
@@ -666,12 +697,15 @@ impl Walk<'_, '_> {
                 });
                 Some((format!("the type parameter {}", display_name(param)), found))
             }
-            Some(Ty::Dyn(interface, _)) => Some((
-                format!("the trait object dyn {}", display_name(interface)),
-                self.cx
-                    .trait_method(interface, &name.text)
-                    .map(|m| (interface, m)),
-            )),
+            // `A.get(x)` with `x: dyn B` runs `A.get`, whichever trait
+            // the object names.
+            Some(Ty::Dyn(interface, _)) => {
+                let t = chosen.unwrap_or(interface);
+                Some((
+                    format!("the trait object dyn {}", display_name(interface)),
+                    self.cx.trait_method(t, &name.text).map(|m| (t, m)),
+                ))
+            }
             _ => None,
         };
         if let Some((via, found)) = through {

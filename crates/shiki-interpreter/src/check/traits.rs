@@ -373,6 +373,10 @@ impl Checker<'_> {
                     .methods
                     .get(n)
                     .is_some_and(|m| m.contains_key(method))
+                    // A source trait's method kept under its qualified name
+                    // because another type also has one of that name
+                    // (ADR 0160).
+                    || !self.globals.qualified_members(n, method).is_empty()
                     || self
                         .globals
                         .records
@@ -1016,6 +1020,115 @@ impl Checker<'_> {
         Ok(None)
     }
 
+    /// `Trait.method(x, args...)`: the method of one trait, called with
+    /// its receiver first (ADR 0160). It names the trait's method when a
+    /// type also has an inherent method or another trait's method of the
+    /// same name.
+    fn qualified_call(
+        &mut self,
+        interface: &str,
+        member: &Name,
+        args: &[Expr],
+        hint: Option<&Ty>,
+        here: Option<(usize, Span)>,
+    ) -> Fallible<Ty> {
+        let shown = display_name(interface);
+        if !self.globals.trait_visible(interface, member.span) {
+            return Err(Diagnostic::new(
+                "SHK-N004",
+                member.span,
+                format!("trait {shown} is private"),
+            ));
+        }
+        let methods = &self.globals.traits[interface].methods;
+        let Some(req) = methods.get(&member.text) else {
+            let hint = shiki_syntax::suggest::did_you_mean(
+                &member.text,
+                methods.keys().map(String::as_str),
+            );
+            return Err(Diagnostic::new(
+                "SHK-N001",
+                member.span,
+                format!("trait {shown} declares no method '{}'{hint}", member.text),
+            ));
+        };
+        if !req.receiver {
+            return Err(Diagnostic::new(
+                "SHK-T007",
+                member.span,
+                format!(
+                    "'{0}' is an associated function of {shown} without self; call it on a type, as in Sum.{0}(), or through a bound, as in T.{0}()",
+                    member.text
+                ),
+            ));
+        }
+        let Some((receiver, rest)) = args.split_first() else {
+            return Err(Diagnostic::new(
+                "SHK-T002",
+                member.span,
+                format!(
+                    "{shown}.{0}(x) takes the receiver as its first argument, as in {shown}.{0}(value)",
+                    member.text
+                ),
+            ));
+        };
+        let ty = self.expr(receiver)?;
+        let resolved = self.inf.resolve(&ty);
+        if resolved.ambiguous() {
+            return Err(Diagnostic::new(
+                "SHK-T003",
+                receiver.span,
+                format!(
+                    "the receiver of {shown}.{} needs a known type; annotate it",
+                    member.text
+                ),
+            ));
+        }
+        if !self.globals.implements(&resolved, interface, self.bounds) {
+            return Err(Diagnostic::new(
+                "SHK-T007",
+                receiver.span,
+                format!(
+                    "{resolved} does not implement {shown}, so {shown}.{} does not apply to it",
+                    member.text
+                ),
+            ));
+        }
+        let runtime = self.globals.trait_method_name(interface, &member.text);
+        let signature = match &resolved {
+            Ty::Named(record, _)
+                if let Some(sig) = self
+                    .globals
+                    .methods
+                    .get(record)
+                    .and_then(|m| m.get(&runtime)) =>
+            {
+                self.definitions.insert(member.span, sig.function.name.span);
+                let Ty::Function(mut params, result, row) =
+                    sig.instantiate(&mut self.inf, member.span, &[])
+                else {
+                    unreachable!()
+                };
+                self.inf.unify(&params.remove(0), &ty, receiver.span)?;
+                Ty::Function(params, result, row)
+            }
+            _ => self.fresh_method_generics(req, &resolved, member.span),
+        };
+        let result = self.adopted(signature, hint, |c, ty| c.apply_declared(member, ty, rest))?;
+        let span = here.map_or(member.span, |(_, s)| s);
+        let replacement = method(
+            self.elaborated(receiver),
+            &runtime,
+            span,
+            self.elaborated_all(rest),
+        );
+        self.record(here, replacement);
+        if let Some((site, _)) = here {
+            self.source_calls.push((site, Some(interface.to_owned())));
+        }
+        Ok(result)
+    }
+
     pub(super) fn trait_static(
         &mut self,
         base: &Expr,
@@ -1024,6 +1137,37 @@ impl Checker<'_> {
         hint: Option<&Ty>,
         here: Option<(usize, Span)>,
     ) -> Fallible<Option<Ty>> {
+        // `Conv[String].conv(p)`: the method of one instance of a generic
+        // trait (ADR 0161).
+        if let ExprKind::Index(inner, index) = &base.kind
+            && let ExprKind::Var(owner) = &inner.kind
+            && !self.locals.iter().any(|(n, ..)| *n == owner.text)
+            && let Some(known) = self.globals.instances.get(&owner.text)
+        {
+            let shown = display_name(&owner.text);
+            let Some(arg) = written_type(index) else {
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    index.span,
+                    format!(
+                        "write one type argument, as in {shown}[String].{}(x); for more, annotate the expected type instead (ADR 0161)",
+                        member.text
+                    ),
+                ));
+            };
+            let ty = self.globals.ty(&arg, self.scope)?;
+            let Some((_, instance)) = known.iter().find(|(args, _)| *args == [ty.clone()]) else {
+                return Err(Diagnostic::new(
+                    "SHK-T007",
+                    index.span,
+                    format!("no type implements {shown}[{ty}]"),
+                ));
+            };
+            let instance = instance.clone();
+            return self
+                .qualified_call(&instance, member, args, hint, here)
+                .map(Some);
+        }
         // `Box[Int].of(3)` calls `Box.of` with the type's arguments
         // (ADR 0150).
         if let ExprKind::Index(..) = &base.kind {
@@ -1036,25 +1180,33 @@ impl Checker<'_> {
             return Ok(None);
         }
         let span = here.map_or(member.span, |(_, s)| s);
-        if self
+        let parameter = self
             .scope
             .params
             .iter()
-            .any(|p| p.text == owner.text && !p.constant)
+            .any(|p| p.text == owner.text && !p.constant);
+        if !parameter
+            && self.globals.type_parameters(&owner.text).is_none()
+            && self
+                .globals
+                .traits
+                .get(&owner.text)
+                .is_some_and(Interface::source)
         {
+            return self
+                .qualified_call(&owner.text, member, args, hint, here)
+                .map(Some);
+        }
+        if parameter {
             let mut found = self
                 .bounds
                 .iter()
                 .filter(|(p, _)| p.text == owner.text)
                 .filter_map(|(_, b)| {
                     let t = self.globals.traits.get(&b.text)?;
-                    let req = t.methods.get(&member.text).filter(|r| !r.receiver)?;
-                    Some((
-                        b.text.clone(),
-                        req.for_receiver(&Ty::Param(owner.text.clone()), None),
-                    ))
+                    t.methods.get(&member.text).filter(|r| !r.receiver)
                 });
-            let Some((_, signature)) = found.next() else {
+            let Some(req) = found.next() else {
                 // No bound provides it: name the traits that would.
                 let traits: Vec<String> = self
                     .globals
@@ -1093,6 +1245,8 @@ impl Checker<'_> {
                     ),
                 ));
             }
+            let signature =
+                self.fresh_method_generics(req, &Ty::Param(owner.text.clone()), member.span);
             let result =
                 self.adopted(signature, hint, |c, ty| c.apply_declared(member, ty, args))?;
             let ty = Ty::Param(owner.text.clone());
