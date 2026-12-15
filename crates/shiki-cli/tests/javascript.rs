@@ -54,6 +54,31 @@ fn package(dir: &Path) -> Value {
     serde_json::from_str(&json).unwrap()
 }
 
+/// A module built with `shiki build` and run by plain `node` forgets the
+/// channels a program dropped, as `shiki run` does (issue #244, ADR 0175).
+#[test]
+fn built_module_forgets_dropped_channels() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let source = root.join("crates/shiki-cli/tests/fixtures/channel-chain.shiki");
+    let source = source.to_str().unwrap();
+    let expected = success(cli(dir, &["run", source]));
+    success(cli(
+        dir,
+        &["build", source, "--target", "js", "-o", "chain.mjs"],
+    ));
+    let js = fs::read_to_string(dir.join("chain.mjs")).unwrap();
+    // The arguments of an awaited call are cleared before it waits.
+    assert!(js.contains("await promised("), "{js}");
+    let out = Command::new("node")
+        .current_dir(dir)
+        .arg("chain.mjs")
+        .output()
+        .unwrap();
+    assert_eq!(success(out), expected);
+}
+
 /// Updates of a `let mut` collection are in place once the local owns it,
 /// so loops that grow or overwrite it take linear time on Node.js too.
 #[test]
@@ -470,6 +495,12 @@ fn compare_execution_and_trap_spans() {
     compare(
         &root,
         "crates/shiki-cli/tests/fixtures/channels.shiki",
+        true,
+    );
+    // Dropped channels leave the ownership graph (issue #244).
+    compare(
+        &root,
+        "crates/shiki-cli/tests/fixtures/channel-chain.shiki",
         true,
     );
     let temp = tempdir().unwrap();

@@ -162,6 +162,11 @@ function resumed(ctx, value, span) {
   check(ctx, span);
   return value;
 }
+// `await promised(call(a, b), a = b = undefined)`: the later arguments
+// clear the caller's temporaries before it waits (ADR 0175).
+function promised(promise) {
+  return promise;
+}
 function cleaning(ctx) {
   return ctx.scope === undefined ? ctx : { ...ctx, scope: { parent: ctx.scope, grace: true } };
 }

@@ -99,6 +99,8 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
             exports: vec![],
             export_spans: vec![],
             main: None,
+            blocks: vec![],
+            opened: 0,
         },
         functions,
         operations: program
@@ -140,6 +142,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         borrowed: HashMap::new(),
         program,
         defers: false,
+        temps: vec![],
         awaits: false,
         int_params: program
             .functions
@@ -421,6 +424,9 @@ struct Lower<'a> {
     /// Whether the function being lowered has a `defer`, which might read
     /// a local after a trap.
     defers: bool,
+    /// The temporaries of the async body being lowered, with the
+    /// JavaScript block that declares each (see `statement_temps`).
+    temps: Vec<(usize, String)>,
     counter: usize,
     /// The array literals that replaced uses of array consts, and the slot
     /// in `constantArrays` that holds each once built (ADR 0168).
@@ -677,6 +683,11 @@ fn mentions(e: &Expr, name: &str) -> usize {
         false
     });
     count
+}
+
+/// Whether `e` has a closure, whose body reads variables when it runs.
+fn has_closure(e: &Expr) -> bool {
+    e.any(&mut |x| matches!(x.kind, ExprKind::Closure(_)))
 }
 
 /// `mentions` for a statement.
@@ -1365,12 +1376,12 @@ impl Lower<'_> {
         if let Some((f, l, r)) = self.int_arithmetic(e) {
             let values = self.int_operands(&[l, r])?;
             let (a, b) = (&values[0], &values[1]);
-            return Ok(self.temp(e.span, format!("{f}({a}, {b}, {})", site(e.span))));
+            return Ok(self.plain(e.span, format!("{f}({a}, {b}, {})", site(e.span))));
         }
         if let Some((f, base, args)) = self.int_method(e) {
             let operands: Vec<&Expr> = std::iter::once(base).chain(args).collect();
             let values = self.int_operands(&operands)?.join(", ");
-            return Ok(self.temp(e.span, format!("{f}({values}, {})", site(e.span))));
+            return Ok(self.plain(e.span, format!("{f}({values}, {})", site(e.span))));
         }
         match &e.kind {
             ExprKind::Lit(Literal::Int(n)) if n.unsigned_abs() < (1 << 53) => {
@@ -1385,12 +1396,12 @@ impl Lower<'_> {
             }
             ExprKind::Unary(op, v) if op == "-" && self.is_int(e) && self.is_int(v) => {
                 let a = self.int(v)?;
-                return Ok(self.temp(e.span, format!("ineg({a}, {})", site(e.span))));
+                return Ok(self.plain(e.span, format!("ineg({a}, {})", site(e.span))));
             }
             _ => {}
         }
         let code = self.expr(e)?;
-        Ok(self.temp(e.span, format!("norm({code})")))
+        Ok(self.plain(e.span, format!("norm({code})")))
     }
 
     /// Bind `name` to an unboxed `Int` local holding `value` (ADR 0126).
@@ -1460,8 +1471,87 @@ impl Lower<'_> {
 
     fn temp(&mut self, span: Span, value: impl std::fmt::Display) -> String {
         let id = self.fresh();
+        if self.awaits {
+            // A temporary of an async body may be cleared once its
+            // statement is done (`statement_temps`).
+            self.temps.push((self.module.block(), id.clone()));
+            self.module.line(span, format!("let {id} = {value};"));
+        } else {
+            self.module.line(span, format!("const {id} = {value};"));
+        }
+        id
+    }
+
+    /// A temporary that holds a primitive value, which holds no channel and
+    /// is never cleared (see `statement_temps`).
+    fn plain(&mut self, span: Span, value: impl std::fmt::Display) -> String {
+        let id = self.fresh();
         self.module.line(span, format!("const {id} = {value};"));
         id
+    }
+
+    /// Clear the temporaries that statement `st` declared in the current
+    /// block once it is done (issue #244). A suspended async function keeps
+    /// every variable of its frame, even one that is no longer read, so a
+    /// temporary that held a binding's initial value would keep that value
+    /// reachable until the function returns: a channel and every channel
+    /// queued in it would outlive the binding, unlike in the interpreter,
+    /// and fill the ownership graph (ADR 0175). `mark` is the length of
+    /// `temps` before the statement. Synchronous bodies cannot wait on a
+    /// channel and keep their `const` temporaries.
+    fn statement_temps(&mut self, mark: usize, st: &Statement) {
+        let e = match st {
+            Statement::Bind(_, _, e)
+            | Statement::Let { value: e, .. }
+            | Statement::Assert(e)
+            | Statement::Discard(e) => e,
+            Statement::Assign(_, path, _, e) => {
+                if path
+                    .iter()
+                    .any(|p| matches!(p, Place::Index(i) if has_closure(i)))
+                {
+                    return;
+                }
+                e
+            }
+        };
+        if let Some(clear) = self.released(mark, e) {
+            self.module.line(e.span, format!("{clear};"));
+        }
+    }
+
+    /// `a = b = undefined` for the temporaries declared since `mark` in the
+    /// current block that no binding reads, or None when there are none.
+    /// Kept are all temporaries of code with a closure, whose body reads
+    /// the enclosing variables later; they stay in `temps`, where an
+    /// enclosing statement may clear them.
+    fn released(&mut self, mark: usize, e: &Expr) -> Option<String> {
+        if !self.awaits || self.temps.len() == mark || has_closure(e) {
+            return None;
+        }
+        let block = self.module.block();
+        let mut read = HashSet::new();
+        for code in self.locals.values() {
+            read.extend(
+                code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+                    .filter(|w| w.starts_with('v')),
+            );
+        }
+        let mut kept = vec![];
+        let mut dead = vec![];
+        for (at, id) in self.temps.drain(mark..) {
+            if at != block {
+                // Declared in a block that is closed now.
+                continue;
+            }
+            if read.contains(id.as_str()) {
+                kept.push((at, id));
+            } else {
+                dead.push(id);
+            }
+        }
+        self.temps.extend(kept);
+        (!dead.is_empty()).then(|| format!("{} = undefined", dead.join(" = ")))
     }
 
     fn params<'n>(&mut self, params: impl Iterator<Item = &'n Name>) -> String {
@@ -1489,6 +1579,7 @@ impl Lower<'_> {
         self.linear = !f.generator;
         self.hands = !f.generator && !f.asynchronous;
         self.awaits = f.asynchronous;
+        self.temps.clear();
         if self.hands {
             self.sinks.insert(f.body.span);
         }
@@ -2224,20 +2315,35 @@ impl Lower<'_> {
 
     fn task(&mut self, e: &Expr) -> Fallible<String> {
         let pos = site(e.span);
-        if let ExprKind::Call(n, args) = &e.kind
-            && !matches!(
-                n.text.as_str(),
-                "Task.all" | "Task.join" | "Task.zip" | "Task.select" | "Task.timeout"
-            )
-        {
-            let function = self.task_function(n, args)?;
-            let values = self.args(args)?;
-            return Ok(format!(
-                "resumed($ctx, await {function}($ctx, {values}), {pos})"
-            ));
-        }
-        let job = self.job(e)?;
-        Ok(format!("await runJob($ctx, {job}, {pos})"))
+        let mark = self.temps.len();
+        let direct = matches!(&e.kind, ExprKind::Call(n, _) if !matches!(
+            n.text.as_str(),
+            "Task.all" | "Task.join" | "Task.zip" | "Task.select" | "Task.timeout"
+        ));
+        let call = match &e.kind {
+            ExprKind::Call(n, args) if direct => {
+                let function = self.task_function(n, args)?;
+                let values = self.args(args)?;
+                format!("{function}($ctx, {values})")
+            }
+            _ => {
+                let job = self.job(e)?;
+                format!("runJob($ctx, {job}, {pos})")
+            }
+        };
+        // The arguments' temporaries are cleared before the function waits:
+        // optimized code saves only the variables it reads later when it
+        // suspends, so a variable written at an earlier, unoptimized wait
+        // would keep its old value as long as the function runs (ADR 0175).
+        let call = match self.released(mark, e) {
+            Some(clear) => format!("promised({call}, {clear})"),
+            None => call,
+        };
+        Ok(if direct {
+            format!("resumed($ctx, await {call}, {pos})")
+        } else {
+            format!("await {call}")
+        })
     }
 
     /// `code` with its narrow floats in shortest form for display (see
@@ -3361,7 +3467,9 @@ impl Lower<'_> {
                             .line(body.span, format!("let {trap} = false; try {{"));
                         cleanups.push((body, self.locals.clone(), trap));
                     } else {
+                        let mark = self.temps.len();
                         self.statement(st)?;
+                        self.statement_temps(mark, st);
                     }
                 }
                 if let Some(tail) = tail
@@ -3579,7 +3687,12 @@ impl Lower<'_> {
                 return Ok("undefined".into());
             }
         };
-        Ok(self.temp(s, code))
+        // A primitive holds no channel: it need not be cleared.
+        Ok(if primitive(self.checked.type_at(s)) {
+            self.plain(s, code)
+        } else {
+            self.temp(s, code)
+        })
     }
 
     fn loop_body(&mut self, id: &str, spec: &LoopSpec, body: &Expr) -> Fallible<()> {

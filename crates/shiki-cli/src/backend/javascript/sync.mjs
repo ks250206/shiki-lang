@@ -2,11 +2,14 @@
 // with the interpreter's limits, messages and deadlock report (ADR 0136).
 const SYNC_LIMIT = 65536;
 const DEADLOCK = "deadlock: every task is waiting on a channel or lock";
+const SYNC_DEEP = "resource ownership is too deep";
 class SyncError {
   constructor(message) { this.message = message; }
 }
 const syncError = message => { throw new SyncError(message); };
-const sync = { next: 0, generation: 0, parked: new Set(), edges: new Map(), timer: undefined };
+// `edges` holds the channels queued in each channel by its id, and `refs`
+// a weak reference to each channel with edges (ADR 0175).
+const sync = { next: 0, generation: 0, parked: new Set(), edges: new Map(), refs: new Map(), timer: undefined };
 class ShikiChannel {
   constructor(capacity) {
     this.handle = "Channel";
@@ -101,7 +104,7 @@ function validateGraph() {
     for (const [target, weight] of links.keys()) {
       const d = degrees.get(target);
       d.height = Math.max(d.height, height + weight);
-      if (d.height > 512) return "resource ownership is too deep";
+      if (d.height > 512) return SYNC_DEEP;
       if (--d.count === 0) ready.push(target);
     }
   }
@@ -120,21 +123,64 @@ function detach(channel, item) {
     if (count === 0) links.delete(key);
     else links.set(key, count);
   }
-  if (!links.size) sync.edges.delete(channel.id);
+  if (!links.size) forgetChannel(channel.id);
 }
+// The interpreter drops the edges of a channel nobody holds any more
+// (storage.rs). Here a collected channel's edges go when the host reports
+// it, and a send that would exceed the depth collects first (ADR 0175).
+function forgetChannel(id) {
+  sync.edges.delete(id);
+  sync.refs.delete(id);
+}
+const syncCollected = typeof FinalizationRegistry === "function" ? new FinalizationRegistry(forgetChannel) : undefined;
+// Link the channels of `item` under `channel`: undefined, or the error
+// when the graph would become cyclic or too deep.
 function attach(channel, item) {
-  if (!item.targets.length) return;
+  if (!item.targets.length) return undefined;
   let links = sync.edges.get(channel.id);
-  if (links === undefined) sync.edges.set(channel.id, links = new Map());
+  if (links === undefined) {
+    sync.edges.set(channel.id, links = new Map());
+    if (typeof WeakRef === "function") sync.refs.set(channel.id, new WeakRef(channel));
+    if (!channel.watched) {
+      channel.watched = true;
+      syncCollected?.register(channel, channel.id);
+    }
+  }
   for (const [target, depth] of item.targets) {
     const key = edgeKey(links, target, depth);
     links.set(key, (links.get(key) ?? 0) + 1);
   }
   const error = validateGraph();
-  if (error !== undefined) {
-    detach(channel, item);
-    syncError(error);
-  }
+  if (error !== undefined) detach(channel, item);
+  return error;
+}
+// The host's garbage collector, if a program may run it: Node's once
+// exposed, Bun's, or a `gc` the host already exposes. Null elsewhere.
+let syncCollector;
+async function collector() {
+  if (syncCollector !== undefined) return syncCollector;
+  syncCollector = null;
+  try {
+    if (typeof globalThis.gc === "function") syncCollector = globalThis.gc;
+    else if (typeof globalThis.Bun?.gc === "function") syncCollector = () => globalThis.Bun.gc(true);
+    else if (globalThis.process?.versions?.node !== undefined) {
+      const v8 = await import("node:v8"), vm = await import("node:vm");
+      v8.setFlagsFromString("--expose-gc");
+      syncCollector = vm.runInNewContext("gc");
+    }
+  } catch { syncCollector = null; }
+  return syncCollector;
+}
+// Collect, then forget every channel that is gone. False when the host
+// cannot collect on request: the limit is reported as it stands.
+async function collectChannels() {
+  const gc = await collector();
+  if (gc === null || typeof WeakRef !== "function") return false;
+  // A new job, so the sender's own references of this job do not count.
+  await new Promise(resolve => setTimeout(resolve, 0));
+  gc();
+  for (const [id, ref] of sync.refs) if (ref.deref() === undefined) forgetChannel(id);
+  return true;
 }
 // Every task is blocked when the waiters on channels outside any
 // Task.timeout and the parents waiting for their groups outnumber the
@@ -223,10 +269,19 @@ async function channelOp(ctx, op, shape, args, span) {
       return undefined;
     case "Channel.send": {
       const channel = args[0], item = transferItem(share(args[1]), shape);
+      let collected = false;
       for (;;) {
         if (channel.closed) syncError("channel closed");
         if (channel.size < channel.capacity && channel.bytes + item.bytes <= SYNC_LIMIT) {
-          attach(channel, item);
+          const error = attach(channel, item);
+          if (error !== undefined) {
+            // Channels nobody holds any more may still have edges: only
+            // depth can come from them, as a cycle always passes through
+            // the live sender. Collect once, then check again.
+            if (collected || error !== SYNC_DEEP || !(await collectChannels())) syncError(error);
+            collected = true;
+            continue;
+          }
           channel.bytes += item.bytes;
           channel.items.push(item);
           syncProgress();

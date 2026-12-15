@@ -53,13 +53,51 @@ struct Module {
     /// The name of each exported function, for its `///` documentation.
     export_spans: Vec<Span>,
     main: Option<String>,
+    /// The JavaScript blocks open after the lines so far, innermost last,
+    /// each with a number of its own: a `const` or `let` declared in one is
+    /// visible only while it stays open (see `Lower::statement_temps`).
+    blocks: Vec<usize>,
+    opened: usize,
 }
 
 impl Module {
     fn line(&mut self, span: Span, line: impl AsRef<str>) {
+        let line = line.as_ref();
         self.positions.push(span);
-        self.code.push_str(line.as_ref());
+        self.track_blocks(line);
+        self.code.push_str(line);
         self.code.push('\n');
+    }
+
+    /// Follow the braces of a generated line outside its string literals.
+    /// Generated code has no template literals, regular expressions or
+    /// comments with braces.
+    fn track_blocks(&mut self, line: &str) {
+        let mut quote = None;
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match (quote, c) {
+                (Some(_), '\\') => {
+                    chars.next();
+                }
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), _) => {}
+                (None, '"' | '\'') => quote = Some(c),
+                (None, '{') => {
+                    self.opened += 1;
+                    self.blocks.push(self.opened);
+                }
+                (None, '}') => {
+                    self.blocks.pop();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The innermost open block, or 0 at the top level.
+    fn block(&self) -> usize {
+        self.blocks.last().copied().unwrap_or(0)
     }
 
     fn source_map(&self, sources: &[(String, String)], file: &str) -> String {
