@@ -24,8 +24,8 @@ pub use link::{
 
 pub use lexer::{Kind, Token, lex};
 pub use parser::{
-    DERIVABLE, EDITION, EFFECTS, OPERATORS, RESERVED, STATIC_BOUNDS, parse, parse_expression,
-    parse_file, parse_imports, parse_recovering, parse_submission,
+    DERIVABLE, EDITION, EFFECTS, OPERATOR_BOUNDS, OPERATORS, RESERVED, STATIC_BOUNDS, parse,
+    parse_expression, parse_file, parse_imports, parse_recovering, parse_submission,
 };
 pub use parser::{ModuleInfo, module_info, parse_expression_with_imports};
 

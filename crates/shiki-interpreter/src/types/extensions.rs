@@ -180,8 +180,8 @@ impl Inference {
                     _ if let Some(item) = g.builtin_item(&owner, &p.interface, &p.item) => item,
                     _ => {
                         let interface = display_name(&p.interface);
-                        let hint = if matches!(owner, Ty::Fixed(_)) {
-                            "; fixed-width integers use arithmetic operators only outside generic functions (ADR 0104)"
+                        let hint = if matches!(owner, Ty::Fixed(_)) && p.interface == "Neg" {
+                            "; unsigned integers have no negation"
                         } else {
                             ""
                         };

@@ -363,6 +363,9 @@ pub(crate) fn static_call<M: Operations>(
     mut args: Vec<Value>,
     span: Span,
 ) -> Result<Value, M::Error> {
+    if let Some(symbol) = operator(text(&args[1])) {
+        return witnessed_operator(vm, args, symbol, span);
+    }
     let rest = args.split_off(2);
     let (desc, member) = (text(&args[0]).to_owned(), text(&args[1]).to_owned());
     let (head, params) = parse_descriptor(&desc);
@@ -464,6 +467,41 @@ pub(crate) fn static_call<M: Operations>(
         // An associated function of a source trait (#215).
         _ => user(vm, head, &params, &member, rest, span)?,
     })
+}
+
+/// The operator of an arithmetic hook (`@add` is `+`), `-` for `@neg`.
+fn operator(hook: &str) -> Option<&'static str> {
+    Some(match hook {
+        "@add" => "+",
+        "@sub" => "-",
+        "@mul" => "*",
+        "@div" => "/",
+        "@rem" => "%",
+        "@neg" => "-",
+        _ => return None,
+    })
+}
+
+/// `a op b` or `-a` inside a generic function, through an operator bound
+/// whose parameter's witness is `args[0]` (ADR 0163). A fixed-width integer
+/// follows its width's rule, as the same operator outside a generic function
+/// does; every other type dispatches on the value as a hook method.
+fn witnessed_operator<M: Operations>(
+    vm: &mut M,
+    args: Vec<Value>,
+    symbol: &str,
+    span: Span,
+) -> Result<Value, M::Error> {
+    let mut args = args.into_iter();
+    let (desc, hook) = (args.next().unwrap(), args.next().unwrap());
+    let base = args.next().unwrap();
+    let right = args.next();
+    let fixed = Width::named(text(&desc)).is_some();
+    match right {
+        Some(right) if fixed => vm.arithmetic(base, symbol, right, span),
+        None if fixed => Ok(base.unary("-", span)?),
+        _ => vm.call_method(base, text(&hook), right.into_iter().collect(), span),
+    }
 }
 
 /// A static method of a source implementation, with the witnesses of the

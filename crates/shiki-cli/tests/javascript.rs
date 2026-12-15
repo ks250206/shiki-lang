@@ -292,6 +292,7 @@ fn compare_execution_and_trap_spans() {
         "shared-cells",
         "trait-associated-functions",
         "bound-equalities",
+        "fixed-width-operator-bounds",
         "explicit-type-arguments",
         "explicit-type-arguments-imported",
     ] {
@@ -512,11 +513,22 @@ assert.deepEqual(main(), {tag:"Err",error:"sync failure"});
         "bad_pre(0)",
         "bad_post(1)",
         "bad_decrease(1)",
+        // Operators through a bound keep the width's rule (ADR 0163).
+        "total([200u8, 100u8], 0u8)",
+        "total([1u64], U64.MAX)",
+        "flip(I8.MIN)",
+        "{ let f = total; f([I16.MAX], 1i16) }",
     ] {
         fs::write(
             dir.join("traps.shiki"),
             format!(
                 r#"
+fn total[T: Add[T, Output = T]](xs: Array[T], start: T) -> T {{
+  let mut acc = start
+  for x in xs {{ acc += x }}
+  acc
+}}
+fn flip[T: Neg[Output = T]](x: T) -> T {{ -x }}
 fn bad_pre(n: Int) -> Int requires n > 0 {{ n }}
 fn bad_post(n: Int) -> Int ensures result == 0 {{ return n; }}
 fn bad_decrease(n: Int) -> Int decreases n {{ bad_decrease(n) }}
