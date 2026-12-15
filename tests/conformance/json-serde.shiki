@@ -1,0 +1,165 @@
+@derive(Eq, Default)
+struct Meta {
+  @serde(rename = "site-id") site_id: String,
+  batch: Int,
+}
+
+@serde(rename_all = "snake_case", unit = "string")
+enum Kind {
+  Voltage,
+  @serde(rename = "temp_c")
+  Temperature,
+}
+
+@serde(tag = "type", rename_all = "snake_case")
+enum Ev {
+  Ping,
+  Recorded(Meta),
+}
+
+@serde(tag = "k", content = "v")
+enum Adj {
+  Empty,
+  One(Int),
+  Two(Int, String),
+}
+
+@serde(untagged, unit = "string")
+enum AnyV {
+  NoneTag,
+  I(Int),
+  S(String),
+}
+
+enum Shape { Circle(F64), Rect(F64, F64), Dot }
+
+@serde(rename_all = "camelCase", allow_unknown_fields)
+struct Reading {
+  @serde(flatten) meta: Meta,
+  kind: Kind,
+  @serde(unit = "ms") latency: Quantity[F64, Second],
+  @serde(unit = "°C") temp: Quantity[F64, Kelvin],
+  @serde(default = fallback_retries) retries: Int,
+  @serde(serialize = level_text, deserialize = level_value) level: Int,
+  @serde(skip_if_none) note: Option[String],
+  @serde(skip) local_id: Int,
+}
+
+enum Perm { Read, Write, Exec }
+
+struct Config { flags: EnumSet[Perm], quotas: EnumMap[Perm, Int] }
+
+fn level_text(n: Int) -> String { n.to_string() }
+fn level_value(s: String) -> Result[Int, String] { s.parse[Int]() }
+fn fallback_retries() -> Int { 3 }
+fn config(t: String) -> Result[Config, String] { Json.decode(t) }
+
+struct Plain { a: Int, b: F64, c: String, d: Char, e: Bool, f: Option[Int], g: Array[(Int, String)], h: Map[String, Int] }
+
+struct Q { len: Quantity[F64, Meter], t: Quantity[F64, Kelvin], dt: Quantity[F64, DeltaKelvin], v: Quantity[F64, MeterPerSecond] }
+
+fn plain(t: String) -> Result[Plain, String] { Json.decode(t) }
+fn ints(t: String) -> Result[Array[Int], String] { Json.decode(t) }
+fn floats(t: String) -> Result[Array[F64], String] { Json.decode(t) }
+fn strs(t: String) -> Result[Array[String], String] { Json.decode(t) }
+fn chars(t: String) -> Result[Array[Char], String] { Json.decode(t) }
+fn shapes(t: String) -> Result[Array[Shape], String] { Json.decode(t) }
+fn qs(t: String) -> Result[Q, String] { Json.decode(t) }
+fn adj(t: String) -> Result[Adj, String] { Json.decode(t) }
+fn ev(t: String) -> Result[Ev, String] { Json.decode(t) }
+fn anyv(t: String) -> Result[AnyV, String] { Json.decode(t) }
+fn reading(t: String) -> Result[Reading, String] { Json.decode(t) }
+fn meter(t: String) -> Result[Quantity[F64, Meter], String] { Json.decode(t) }
+fn kelvin(t: String) -> Result[Quantity[F64, Kelvin], String] { Json.decode(t) }
+fn maps(t: String) -> Result[Map[String, Array[Int]], String] { Json.decode(t) }
+fn tup(t: String) -> Result[(Int, String, Bool), String] { Json.decode(t) }
+
+fn main() effects { Console } {
+  let r = Reading {
+    meta: Meta { site_id: "lab-1", batch: 7 },
+    kind: Temperature,
+    latency: Quantity[F64, Second](0.025),
+    temp: Quantity[F64, Kelvin](298.15),
+    retries: 3,
+    level: 9,
+    note: None,
+    local_id: 0,
+  }
+  let j = Json.encode(r).unwrap()
+  println(j)
+  println(Json.encode_declared(r))
+  println(reading(j))
+  println(reading("{\"site-id\":\"x\",\"batch\":1,\"kind\":\"voltage\",\"latency\":\"3 ms\",\"temp\":{\"value\":20,\"unit\":\"°C\"},\"level\":\"12\",\"zzz\":[1,{}]}"))
+  println(reading("{\"site-id\":\"x\",\"batch\":1,\"kind\":\"volt\",\"latency\":3,\"temp\":1,\"level\":\"12\"}"))
+  println(reading("{\"site-id\":\"x\",\"batch\":1,\"kind\":\"voltage\",\"latency\":3,\"temp\":1,\"level\":\"1x\"}"))
+  println(Json.encode(Recorded(Meta { site_id: "s", batch: 2 })))
+  println(Json.encode(Ping))
+  println(ev("{\"type\":\"recorded\",\"site-id\":\"q\",\"batch\":5}"))
+  println(ev("{\"type\":\"ping\"}"))
+  println(ev("{\"type\":\"pong\"}"))
+  println(ev("{\"batch\":5}"))
+  println(Json.encode(Two(4, "ok")))
+  println(Json.encode(One(4)))
+  println(Json.encode(Empty))
+  for t in ["{\"k\":\"Two\",\"v\":[1,\"x\"]}", "{\"k\":\"One\",\"v\":2}", "{\"k\":\"Empty\"}", "{\"v\":2,\"k\":\"One\"}", "{\"k\":\"Empty\",\"v\":1}", "{\"k\":\"One\"}", "{\"k\":\"Nope\"}", "[]"] {
+    println(adj(t))
+  }
+  for t in ["\"hello\"", "5", "\"NoneTag\"", "true", "null", "1.5"] {
+    println(anyv(t))
+  }
+  println(Json.encode([NoneTag, I(3), S("z")]))
+  let p = Plain { a: -9223372036854775808, b: 1e300, c: "é\u{1F600}\n\t\"\\\u{7}\u{7f}\u{2028}", d: '😀', e: true, f: Some(-1), g: [(1, "a"), (2, "b")], h: Map.new().insert("z", 1).insert("a", 2).insert("é", 3) }
+  let pj = Json.encode(p).unwrap()
+  println(pj)
+  println(Json.encode_declared(p))
+  println(plain(pj) == Ok(p))
+  println(Json.encode([0.1, 1.0, -0.0, 1e16, 1.5e-7, 123456789012345680.0, 5e-324, 1.7976931348623157e308, 0.0001, 0.00001]))
+  println(Json.encode([0.0 / 0.0]))
+  println(Json.encode([1.0 / 0.0]))
+  println(Json.encode(Circle(1.5)))
+  println(Json.encode([Circle(1.5), Rect(1.0, 2.0), Dot]))
+  println(shapes("[{\"Circle\":[2]},{\"Rect\":[1,2]},{\"Dot\":[]},\"Dot\"]"))
+  println(shapes("[{\"Square\":[2]}]"))
+  println(shapes("[{\"Circle\":[2,3]}]"))
+  println(shapes("[{\"Circle\":2}]"))
+  for t in ["", " ", "[", "[1,", "[1,]", "[1 2]", "[9223372036854775807]", "[9223372036854775808]", "[-9223372036854775809]", "[1.0]", "[1e3]", "[-0]", "[ 1 , 2 ]\n", "[1] x", "{}", "null", "[\"1\"]", "[01]", "[-]", "[+1]", "\u{FEFF}[1]"] {
+    println(ints(t))
+  }
+  for t in ["[1, 2.5, -0.0, 1e308, 1e309, -1e400, 1E-5, 0.1e1, 5e-324, 2e-324]", "[NaN]", "[Infinity]", "[.5]", "[5.]", "[1e]", "[\"1\"]", "[true]"] {
+    println(floats(t))
+  }
+  for t in ["[\"a\\u00e9\\ud83d\\ude00\"]", "[\"\\ud83d\"]", "[\"\\ude00\"]", "[\"\\ud83dx\"]", "[\"\\u12\"]", "[\"tab\there\"]", "[\"\\/\\b\\f\\n\\r\\t\"]", "[\"é😀\"]", "[\"abc", "[\"\\x\"]", "[\"\\uD83D\\uDE00\"]"] {
+    println(strs(t))
+  }
+  for t in ["[\"a\",\"😀\",\"é\"]", "[\"ab\"]", "[\"\"]", "[1]"] {
+    println(chars(t))
+  }
+  println(Json.encode(Q { len: Quantity[F64, Meter](2.5), t: Quantity[F64, Kelvin](300.0), dt: Quantity[F64, DeltaKelvin](5.0), v: Quantity[F64, MeterPerSecond](3.0) }))
+  for t in ["\"1.5 km\"", "\"3 mm\"", "\"2 Kilo[Meter]\"", "\"1 Å\"", "{\"value\":3,\"unit\":\"cm\"}", "{\"unit\":\"m\",\"value\":3}", "\"1 s\"", "\"5\"", "\"x m\"", "\"1 qq\"", "\"1 m m\"", "\"1 m^2\"", "\"1 (m\"", "\"1 Foo[m]\"", "3", "{\"value\":1}", "{\"unit\":\"m\"}", "\"1e400 m\"", "\"NaN m\"", "\"1 m/s*s\"", "\"1 m²/m\"", "\"1  dam\"", "\"1 µm\"", "\"1 m^99999\"", "\"1 ((((((((((((((((((m))))))))))))))))))\"", "\"1 m)\""] {
+    println(meter(t))
+  }
+  for t in ["\"20 °C\"", "\"68 °F\"", "\"300 K\"", "\"1 ΔK\"", "\"1 mK\"", "\"1 °C^2\"", "\"1 °C*m\"", "\"1 kK\""] {
+    println(kelvin(t))
+  }
+  println(qs("{\"len\":\"1 m\",\"t\":\"1 K\",\"dt\":\"1 ΔK\",\"v\":\"36 km/h\"}"))
+  println(qs("{\"len\":\"1 m\",\"t\":\"1 K\",\"dt\":\"1 K\",\"v\":\"36 km/h\"}"))
+  println(maps("{\"b\":[1],\"a\":[2,3],\"\":[]}"))
+  println(maps("{\"b\":[1],\"b\":[2]}"))
+  println(maps("{\"b\":[1,\"x\"]}"))
+  println(Json.encode(Map.new().insert("b", [1]).insert("a", [])))
+  println(tup("[1,\"x\",true]"))
+  println(tup("[1,\"x\"]"))
+  println(tup("[1,\"x\",true,4]"))
+  println(Json.encode((1, "x", false)))
+  let cfg = Config { flags: EnumSet.from_array([Perm.Exec, Perm.Read]), quotas: EnumMap { Read: 100, Write: 50, Exec: 10 } }
+  println(Json.encode(cfg))
+  println(Json.encode_declared(cfg))
+  println(config("{\"flags\":[\"Write\"],\"quotas\":{\"Exec\":1,\"Read\":2,\"Write\":3}}"))
+  println(config("{\"flags\":[],\"quotas\":{\"Read\":1,\"Write\":2}}"))
+  println(config("{\"flags\":[\"Read\",\"Delete\"],\"quotas\":{}}"))
+  println(config("{\"flags\":[\"Read\",\"Read\"],\"quotas\":{\"Exec\":1,\"Read\":2,\"Write\":3,\"Other\":4}}"))
+  println(plain("{\"a\":1,\"b\":1,\"c\":\"\",\"d\":\"x\",\"e\":false,\"f\":null,\"g\":[],\"h\":{}}"))
+  println(plain("{\"a\":1,\"b\":1,\"c\":\"\",\"d\":\"x\",\"e\":false,\"g\":[],\"h\":{}}"))
+  println(plain("{\"a\":1,\"b\":1,\"c\":\"\",\"d\":\"x\",\"e\":false,\"f\":5,\"g\":[[1]],\"h\":{}}"))
+  println(plain("{\"a\":1,\"b\":1,\"c\":\"\",\"d\":\"x\",\"e\":false,\"f\":5,\"g\":[[1,\"a\"]],\"h\":{\"k\":\"v\"}}"))
+}

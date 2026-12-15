@@ -720,3 +720,187 @@ impl crate::Checked<'_> {
         Some((fields, checked))
     }
 }
+
+/// A JavaScript string literal.
+#[cfg(not(target_family = "wasm"))]
+fn js_text(text: &str) -> String {
+    serde_json::to_string(text).expect("a string serializes")
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn js_list<T>(items: impl IntoIterator<Item = T>, emit: impl FnMut(T) -> String) -> String {
+    format!(
+        "[{}]",
+        items.into_iter().map(emit).collect::<Vec<_>>().join(",")
+    )
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn js_unknown(u: UnknownFields) -> &'static str {
+    match u {
+        UnknownFields::Default => "\"default\"",
+        UnknownFields::Deny => "\"deny\"",
+        UnknownFields::Allow => "\"allow\"",
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn js_fallback(d: &Fallback, function: &mut dyn FnMut(&str) -> String) -> String {
+    match d {
+        Fallback::Empty => "{empty:1}".into(),
+        Fallback::NoneVal => "{none:1}".into(),
+        Fallback::SomeVal(inner) => format!("{{some:{}}}", js_fallback(inner, function)),
+        Fallback::DefaultTrait(desc) => format!("{{trait:{}}}", js_text(desc)),
+        Fallback::Fn(name) => format!("{{fn:{}}}", function(name)),
+        Fallback::Lit(lit) => format!(
+            "{{lit:{}}}",
+            match lit {
+                Literal::Int(i) => format!("{i}n"),
+                Literal::Float(x) if x.is_nan() => "NaN".into(),
+                Literal::Float(x) if x.is_infinite() => {
+                    if *x > 0.0 { "Infinity" } else { "-Infinity" }.into()
+                }
+                Literal::Float(x) => format!("{x:?}"),
+                Literal::Bool(b) => b.to_string(),
+                Literal::Char(c) => js_text(&c.to_string()),
+                Literal::String(s) => js_text(s),
+                _ => unreachable!("checked serde/JSON default"),
+            }
+        ),
+    }
+}
+
+impl Shape {
+    /// The shape as a JavaScript literal for the codecs of the JavaScript
+    /// backend (ADR 0172). Each wire key and default is resolved here, so
+    /// the runtime reads them as the interpreter's `Wire` would.
+    /// `function` names a Shiki function in the emitted module.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn javascript(&self, function: &mut dyn FnMut(&str) -> String) -> String {
+        match self {
+            Self::Int => "\"Int\"".into(),
+            Self::Float => "\"Float\"".into(),
+            Self::Bool => "\"Bool\"".into(),
+            Self::Char => "\"Char\"".into(),
+            Self::Text => "\"Text\"".into(),
+            Self::Maybe(t) => format!("{{k:\"maybe\",t:{}}}", t.javascript(function)),
+            Self::Array(t) => format!("{{k:\"array\",t:{}}}", t.javascript(function)),
+            Self::Map(t) => format!("{{k:\"map\",t:{}}}", t.javascript(function)),
+            Self::Tuple(ts) => format!(
+                "{{k:\"tuple\",ts:{}}}",
+                js_list(ts, |t| t.javascript(&mut *function))
+            ),
+            Self::Quantity { dim, unit } => format!(
+                "{{k:\"quantity\",unit:{},symbol:{},dim:{},fixed:{}}}",
+                js_text(&dim.to_string()),
+                js_text(&dim.canonical_symbol()),
+                js_list(
+                    dim.exponents.iter().chain([&i16::from(dim.absolute)]),
+                    |e| e.to_string()
+                ),
+                match unit {
+                    Some(u) => format!("[{:?},{:?}]", u.scale, u.offset),
+                    None => "null".into(),
+                }
+            ),
+            Self::Custom {
+                wire,
+                encode,
+                decode,
+                encode_result,
+                decode_result,
+            } => format!(
+                "{{k:\"custom\",t:{},encode:{},decode:{},encodeResult:{encode_result},decodeResult:{decode_result}}}",
+                wire.javascript(function),
+                function(encode),
+                function(decode)
+            ),
+            Self::Record(name, fields, wire) => {
+                let pairs = |m: &BTreeMap<String, String>| {
+                    js_list(m, |(f, k)| format!("[{},{}]", js_text(f), js_text(k)))
+                };
+                let set = |s: &BTreeSet<String>| js_list(s, |f| js_text(f));
+                let mut json = wire.serde_rename.clone();
+                json.extend(wire.json_rename.clone());
+                let mut csv = wire.serde_rename.clone();
+                csv.extend(wire.csv_rename.clone());
+                let mut defaults = wire.serde_default.clone();
+                defaults.extend(wire.json_default.clone());
+                let mut fallbacks = |m: &BTreeMap<String, Fallback>| {
+                    js_list(m, |(f, d)| {
+                        format!("[{},{}]", js_text(f), js_fallback(d, &mut *function))
+                    })
+                };
+                let json_default = fallbacks(&defaults);
+                let serde_default = fallbacks(&wire.serde_default);
+                format!(
+                    "{{k:\"record\",name:{},fields:{},order:{},json:{},serde:{},csv:{},jsonDefault:{json_default},serdeDefault:{serde_default},skip:{},skipIfNone:{},flatten:{},unknown:{}}}",
+                    js_text(name),
+                    js_list(fields, |(f, t)| format!(
+                        "[{},{}]",
+                        js_text(f),
+                        t.javascript(&mut *function)
+                    )),
+                    js_list(&wire.order, |f| js_text(f)),
+                    pairs(&json),
+                    pairs(&wire.serde_rename),
+                    pairs(&csv),
+                    set(&wire.skip),
+                    set(&wire.skip_if_none),
+                    set(&wire.flatten),
+                    js_unknown(wire.unknown)
+                )
+            }
+            Self::Variants(name, tags, ewire) => {
+                let tagging = match &ewire.tagging {
+                    EnumTagging::External => "\"external\"".into(),
+                    EnumTagging::Untagged => "\"untagged\"".into(),
+                    EnumTagging::Internal { tag } => format!("{{internal:{}}}", js_text(tag)),
+                    EnumTagging::Adjacent { tag, content } => {
+                        format!("{{adjacent:[{},{}]}}", js_text(tag), js_text(content))
+                    }
+                };
+                format!(
+                    "{{k:\"variants\",name:{},short:{},tags:{},order:{},tagging:{tagging},unitAsString:{},unknown:{}}}",
+                    js_text(name),
+                    js_text(crate::codec::short(name)),
+                    js_list(tags, |(tag, fields)| format!(
+                        "[{},{},{}]",
+                        js_text(tag),
+                        js_text(ewire.key(tag)),
+                        js_list(fields, |t| t.javascript(&mut *function))
+                    )),
+                    js_list(&ewire.order, |t| js_text(t)),
+                    ewire.unit_as_string,
+                    js_unknown(ewire.unknown)
+                )
+            }
+            Self::EnumSet(name, variants) => format!(
+                "{{k:\"enumSet\",name:{},variants:{},keys:{}}}",
+                js_text(name),
+                js_list(variants, |v| js_text(v)),
+                js_list(variants, |v| js_text(crate::codec::short(v)))
+            ),
+            Self::EnumMap(name, variants, value) => format!(
+                "{{k:\"enumMap\",name:{},variants:{},keys:{},t:{}}}",
+                js_text(name),
+                js_list(variants, |v| js_text(v)),
+                js_list(variants, |v| js_text(crate::codec::short(v))),
+                value.javascript(function)
+            ),
+        }
+    }
+}
+
+impl crate::Checked<'_> {
+    /// The data shape of the `Json.*` or `Csv.*` call at `span` as a
+    /// JavaScript literal (see [`Shape::javascript`]).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn codec_javascript(
+        &self,
+        span: Span,
+        function: &mut dyn FnMut(&str) -> String,
+    ) -> Option<String> {
+        Some(self.globals.codecs.get(&span)?.javascript(function))
+    }
+}

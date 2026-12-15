@@ -153,6 +153,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         host: false,
         bytes: false,
         random: false,
+        codecs: 0,
         shapes: HashMap::new(),
         declarations: &program.functions,
         generic: vec![],
@@ -243,6 +244,14 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
     }
     if lower.host {
         lower.module.code.push_str(include_str!("host.mjs"));
+    }
+    if lower.codecs > 0 {
+        let names = (0..lower.codecs)
+            .map(|i| format!("$codec{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lower.module.code.push_str(&format!("var {names};\n"));
+        lower.module.code.push_str(include_str!("codec.mjs"));
     }
     // Exact records reach the runtime's operators, so std.exact brings its
     // arithmetic along whether or not a primitive is called.
@@ -402,6 +411,9 @@ struct Lower<'a> {
     host: bool,
     bytes: bool,
     random: bool,
+    /// The number of data shapes of `Json.*` calls, each kept in a module
+    /// variable `$codecN` once first used (ADR 0172).
+    codecs: usize,
     /// Display shapes by their JavaScript expression (ADR 0121).
     shapes: HashMap<String, usize>,
     /// Every top-level function, to find the type parameters of a callee.
@@ -940,6 +952,40 @@ impl Lower<'_> {
             self.reached(format!("f{i}"), span);
         }
         Some(format!("f{i}"))
+    }
+
+    /// A typed `Json.*` call: the checker's data shape of the call becomes
+    /// a module constant the runtime codec reads (ADR 0172).
+    fn codec(&mut self, n: &Name, args: &[Expr], pos: &str) -> Fallible<Option<String>> {
+        if !matches!(
+            n.text.as_str(),
+            "Json.encode" | "Json.encode_declared" | "Json.decode" | "Json.decode_lenient"
+        ) {
+            return Ok(None);
+        }
+        let checked = self.checked;
+        let mut missing = None;
+        let Some(shape) = checked.codec_javascript(n.span, &mut |f| {
+            self.reference(f, n.span).unwrap_or_else(|| {
+                missing.get_or_insert_with(|| f.to_owned());
+                "undefined".into()
+            })
+        }) else {
+            return Ok(None);
+        };
+        if let Some(f) = missing {
+            return Err(unsupported(n.span, format!("codec function '{f}'")));
+        }
+        if shape.contains("{trait:") {
+            self.generic_statics = true;
+        }
+        let a = self.args(args)?;
+        let i = self.codecs;
+        self.codecs += 1;
+        Ok(Some(format!(
+            "dataCodec($ctx, ($codec{i} ??= {shape}), {}, [{a}], {pos})",
+            quote(&n.text)
+        )))
     }
 
     /// Mark a method id as called by emitted code at `span`.
@@ -2777,6 +2823,11 @@ impl Lower<'_> {
                     && matches!(&op.kind, Lit(Literal::String(s)) if &**s == "update")
                 {
                     self.consumer(callback);
+                }
+                if !self.locals.contains_key(name)
+                    && let Some(call) = self.codec(n, args, &pos)?
+                {
+                    return Ok(call);
                 }
                 let local = self.locals.get(name).cloned().map(|v| self.temp(n.span, v));
                 let direct = match (&local, self.functions.get(name)) {

@@ -413,6 +413,8 @@ fn compare_execution_and_trap_spans() {
         "handed-values",
         "task-cancellation",
         "exact-numbers",
+        "json-codec",
+        "json-serde",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -1650,7 +1652,7 @@ fn unsupported_std_features_point_at_the_programs_call() {
     let dir = temp.path();
     fs::write(
         dir.join("main.shiki"),
-        "import std.serde as serde\n\nfn main() effects { Console } {\n  println(serde.parse_json(\"[1]\").is_ok())\n}\n",
+        "import std.regex as regex\n\nfn main() effects { Console } {\n  println(regex.find_all(\"a\", \"aa\").is_ok())\n}\n",
     )
     .unwrap();
     let out = cli(
@@ -1668,12 +1670,12 @@ fn unsupported_std_features_point_at_the_programs_call() {
     );
     assert_eq!(
         diag["message"],
-        "unsupported on the js target: Json.decode (used by std.serde.parse_json)"
+        "unsupported on the js target: Regex.find_all (used by std.regex.find_all)"
     );
     // The same through a standard-library method.
     fs::write(
         dir.join("main.shiki"),
-        "import std.serde as serde\n\nfn main() effects { Console } {\n  println(serde.Value.Float(1.0).to_json())\n}\n",
+        "import std.i18n as tr\nimport std.time as time\n\nfn main() effects { Console } {\n  println(tr.locale(\"en\").unwrap().format_datetime(time.parse(\"2024-02-29T03:00:00Z\").unwrap(), \"UTC\"))\n}\n",
     )
     .unwrap();
     let out = cli(
@@ -1688,10 +1690,10 @@ fn unsupported_std_features_point_at_the_programs_call() {
             .ends_with("main.shiki"),
         "{diag}"
     );
-    assert_eq!(diag["line"], 4, "{diag}");
+    assert_eq!(diag["line"], 5, "{diag}");
     assert_eq!(
         diag["message"],
-        "unsupported on the js target: Json.encode (used by std.serde.Value.to_json)"
+        "unsupported on the js target: Calendar.format (used by std.i18n.Locale.format_datetime)"
     );
 }
 
