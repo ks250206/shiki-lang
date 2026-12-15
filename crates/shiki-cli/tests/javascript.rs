@@ -94,6 +94,67 @@ fn owned_local_updates_lower_to_in_place_helpers() {
     assert!(main.contains(", \"push\", ["), "{main}");
 }
 
+/// A closure literal passed to a builtin `fold` or to `Cell.update` that
+/// only updates its first parameter in tail position consumes it: the
+/// runtime keeps the container owned between calls (ADR 0158).
+#[test]
+fn consuming_callbacks_lower_to_in_place_updates() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("fold.shiki"),
+        "fn main() effects { Console, State } {
+  let xs = (0..<4).fold([], fn(acc: Array[Int], i: Int) { if i > 1 { acc.push(i) } else { acc } })
+  let c = Cell.new([0])
+  c.update(fn(ys: Array[Int]) { ys.push(1) })
+  let twice = (0..<2).fold([1], fn(acc: Array[Int], i: Int) { acc.concat(acc) })
+  println(format(\"{} {} {}\", xs, c.get(), twice))
+}
+",
+    )
+    .unwrap();
+    success(cli(
+        dir,
+        &["build", "fold.shiki", "--target", "js", "-o", "fold.mjs"],
+    ));
+    let js = fs::read_to_string(dir.join("fold.mjs")).unwrap();
+    let main = &js[js.rfind("function f0(").unwrap()..];
+    assert_eq!(main.matches("consuming(").count(), 2, "{main}");
+    assert_eq!(main.matches("ownedMethod($ctx, ").count(), 2, "{main}");
+    // A callback that reads its parameter twice copies as before.
+    assert!(main.contains(", \"concat\", ["), "{main}");
+}
+
+/// 200k pushes through `fold` and `Cell.update` took minutes on Node.js
+/// when every push copied the accumulator (#233).
+#[test]
+#[ignore = "requires Node.js 24"]
+fn consuming_callbacks_grow_in_linear_time() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("grow.shiki"),
+        "fn main() effects { Console, State } {
+  let n = 200000
+  let xs = (0..<n).fold([], fn(acc: Array[Int], i: Int) { acc.push(i) })
+  let evens = (0..<n).fold([], fn(acc: Array[Int], i: Int) { if i % 2 == 0 { acc.push(i) } else { acc } })
+  let seen = (0..<n).fold(Set.new(), fn(s: Set[Int], i: Int) { s.insert(i) })
+  let log = Cell.new([])
+  for i in 0..<n {
+    log.update(fn(ys: Array[Int]) { ys.push(i) })
+  }
+  println(xs.len() + evens.len() + seen.len() + log.get().len())
+}
+",
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    let out = success(cli(dir, &["run", "grow.shiki", "--target", "js"]));
+    assert_eq!(out, "700000\n");
+    // About 0.5 s in a release build; the copying runtime took minutes.
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}
+
 #[test]
 fn deterministic_standalone_build_and_package() {
     let temp = tempdir().unwrap();
@@ -298,6 +359,7 @@ fn compare_execution_and_trap_spans() {
         "fixed-width-operator-bounds",
         "explicit-type-arguments",
         "explicit-type-arguments-imported",
+        "consuming-callbacks",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
