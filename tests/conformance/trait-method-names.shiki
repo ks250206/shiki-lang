@@ -64,6 +64,35 @@ fn via_dyn(xs: Array[dyn Named]) -> Array[String] {
   xs.iter().map(fn(x) { x.name() }).collect()
 }
 
+// A source trait's `to_string` and `into` stay qualified on every type
+// once one type also has an inherent method of that name; a type with
+// only the trait method still runs it instead of the standard display
+// or conversion.
+trait Show {
+  fn to_string(self: Self) -> String
+}
+trait Count {
+  fn into(self: Self) -> Int
+}
+struct Both { v: Int }
+struct Only { v: Int }
+impl Both {
+  fn to_string(self: Both) -> String { "inherent" }
+  fn into(self: Both) -> Int { 100 }
+}
+impl Show for Both {
+  fn to_string(self: Both) -> String { "show both" }
+}
+impl Count for Both {
+  fn into(self: Both) -> Int { self.v }
+}
+impl Show for Only {
+  fn to_string(self: Only) -> String { "show only" }
+}
+impl Count for Only {
+  fn into(self: Only) -> Int { self.v * 2 }
+}
+
 fn main() effects { Console } {
   let p = P { v: 1 }
   let r = R { v: 2 }
@@ -76,4 +105,6 @@ fn main() effects { Console } {
   println(via_dyn(objects))
   println((Solo { v: 5 }.name(), Named.name(Solo { v: 6 })))
   println((Light.Red.name(), via_named(Light.Dim(3)), Named.name(Light.Red)))
+  let counts: (Int, Int) = (Both { v: 1 }.into(), Only { v: 3 }.into())
+  println((Both { v: 1 }.to_string(), Only { v: 2 }.to_string(), Show.to_string(Both { v: 1 }), counts))
 }

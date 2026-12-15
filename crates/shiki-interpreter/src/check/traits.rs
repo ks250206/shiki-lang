@@ -373,6 +373,10 @@ impl Checker<'_> {
                     .methods
                     .get(n)
                     .is_some_and(|m| m.contains_key(method))
+                    // A source trait's method kept under its qualified name
+                    // because another type also has one of that name
+                    // (ADR 0160).
+                    || !self.globals.qualified_members(n, method).is_empty()
                     || self
                         .globals
                         .records
