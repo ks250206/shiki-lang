@@ -155,6 +155,10 @@ impl Rem[Int] for Clock {
   fn rem(self: Clock, m: Int) -> Int { self.minutes % m }
 }
 
+// `into()` as a function's value takes its target from the return type
+// (ADR 0104).
+fn widened(x: I32) -> Int { x.into() }
+
 fn main() effects { Console } {
   let p: Pair[Int] = Pair.default()
   println(p)
@@ -257,4 +261,6 @@ fn main() effects { Console } {
   println(ds.sorted())
   println(time.millis(5) < time.millis(9))
   println(Map.new().insert(time.millis(5), "five").insert(time.millis(1), "one"))
+  let small: I32 = 41
+  println(widened(small) + 1)
 }

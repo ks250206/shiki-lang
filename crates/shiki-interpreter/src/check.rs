@@ -492,6 +492,7 @@ fn infer_program<'a>(
                 hint: None,
                 method_type_args: None,
                 collect_targets: HashMap::new(),
+                conversion_targets: HashMap::new(),
                 tool_args: HashSet::new(),
                 streams: vec![],
                 stream_calls: vec![],
@@ -1386,6 +1387,9 @@ struct Checker<'a> {
     /// The expected Result or Option type of a `collect()` call, by the
     /// span of its name (#215).
     collect_targets: HashMap<Span, Ty>,
+    /// The expected type of a conversion or generic-trait method call that
+    /// is the value of a block, a branch or an arm, by the call's span.
+    conversion_targets: HashMap<Span, Ty>,
     tool_args: HashSet<Span>,
     // Handles passed to `Io` operations, the stream kind each needs and
     // the effect row active at the call.
@@ -2370,13 +2374,45 @@ impl Checker<'_> {
     /// `value.into()` and `value.try_into()` take their target from the
     /// expected type (ADR 0104), and so does a method that several
     /// instances of a generic trait declare (ADR 0161).
+    /// The expectation also reaches such a call that is the value of a
+    /// block, of both branches of an `if` or of match arms, as for
+    /// `collect()`.
     fn conversion_hint(&mut self, expr: &Expr, expected: &Ty) {
-        if self.hint.is_none()
-            && let ExprKind::Method(_, name, args) = &expr.kind
-            && (args.is_empty() && matches!(name.text.as_str(), "into" | "try_into")
-                || self.globals.qualified.iter().any(|(_, m)| *m == name.text))
-        {
-            self.hint = Some(self.inf.resolve(expected));
+        match &expr.kind {
+            ExprKind::Method(_, name, args)
+                if args.is_empty() && matches!(name.text.as_str(), "into" | "try_into")
+                    || self.globals.qualified.iter().any(|(_, m)| *m == name.text) =>
+            {
+                if self.hint.is_none() {
+                    self.hint = Some(self.inf.resolve(expected));
+                }
+            }
+            ExprKind::Block(_, Some(tail)) => self.conversion_target(tail, expected),
+            ExprKind::If(_, yes, no) => {
+                self.conversion_target(yes, expected);
+                if let Some(no) = no {
+                    self.conversion_target(no, expected);
+                }
+            }
+            ExprKind::Match(_, arms) => {
+                for arm in arms {
+                    self.conversion_target(&arm.body, expected);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn conversion_target(&mut self, expr: &Expr, expected: &Ty) {
+        if let ExprKind::Method(..) = &expr.kind {
+            let saved = self.hint.take();
+            self.conversion_hint(expr, expected);
+            if let Some(hint) = self.hint.take() {
+                self.conversion_targets.insert(expr.span, hint);
+            }
+            self.hint = saved;
+        } else {
+            self.conversion_hint(expr, expected);
         }
     }
 
@@ -5767,7 +5803,10 @@ impl Checker<'_> {
     fn infer(&mut self, expr: &Expr, item: Option<&Ty>) -> Fallible<Ty> {
         use ExprKind::*;
         let span = expr.span;
-        let hint = self.hint.take();
+        let hint = match self.hint.take() {
+            None if matches!(expr.kind, Method(..)) => self.conversion_targets.remove(&span),
+            hint => hint,
+        };
         let ty = match &expr.kind {
             Construct(spec, input, csv) => {
                 let output = Ty::Numeric(spec.clone());

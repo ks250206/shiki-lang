@@ -181,6 +181,18 @@ trait Keep[T] {
 impl Keep[Int] for P {}
 impl Keep[String] for P {}
 
+// The return type, the branches of an `if` and the arms of a match pass the
+// expected result on to the call (ADR 0161).
+fn kept_text(p: P, short: Bool) -> String {
+  if short { p.keep("a") } else { p.keep("bb") }
+}
+fn kept_number(p: P) -> Int {
+  match 1 {
+    0 => p.keep(0),
+    _ => p.keep(7),
+  }
+}
+
 fn main() effects { Console } {
   let p = P { x: 1, y: 2 }
   let text: String = p.conv()
@@ -209,4 +221,5 @@ fn main() effects { Console } {
   let kept: Int = p.keep(3)
   let wrapped: Option[String] = p.boxed("w")
   println((kept, Keep[String].keep(p, "k"), wrapped))
+  println((kept_text(p, false), kept_number(p)))
 }

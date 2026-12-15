@@ -71,3 +71,4 @@ true
 [Duration { millis: 5 }, Duration { millis: 12 }, Duration { millis: 30 }]
 true
 Map{Duration { millis: 1 }: "one", Duration { millis: 5 }: "five"}
+42
