@@ -1,0 +1,10 @@
+Sum { v: 3 }
+Words { ws: [] }
+Sum { v: 0 }
+Pair { a: Sum { v: 0 }, b: Sum { v: 0 } }
+Pair { a: Sum { v: 3 }, b: Sum { v: 11 } }
+(1, 2)
+("a1", "<a1>", "A1", "A1!")
+<a1>
+["<a2>A2", "<a3>A3"]
+log: x

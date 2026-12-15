@@ -216,6 +216,17 @@ pub struct Import {
     pub names: Vec<Name>,
 }
 
+/// An equality on an associated type of a bound (ADR 0149): in
+/// `fn f[T: Add[T, Output = T]]`, `param` is `T`, `interface` is `Add`,
+/// `item` is `Output` and `ty` is `T`.
+#[derive(Debug, Clone)]
+pub struct Equation {
+    pub param: Name,
+    pub interface: Name,
+    pub item: Name,
+    pub ty: Type,
+}
+
 #[derive(Debug, Clone)]
 pub struct TypeParam {
     pub name: Name,
@@ -856,6 +867,8 @@ pub struct Function {
     pub no_alloc: bool,
     pub generics: Vec<TypeParam>,
     pub bounds: Vec<(Name, Name)>,
+    /// Associated-type equalities of the bounds (ADR 0149).
+    pub equations: Vec<Equation>,
     pub params: Vec<(Name, Type)>,
     pub result: Option<Type>,
     pub effects: EffectRow,

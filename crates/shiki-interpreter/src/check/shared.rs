@@ -115,6 +115,12 @@ impl Globals<'_> {
                     "Atomic requires Int, Bool or F64",
                 ));
             }
+            Ty::Shared("Cell", t) => {
+                if let Some(reason) = self.cell_payload(t, bounds) {
+                    return Err(Diagnostic::new("SHK-T007", span, reason));
+                }
+                check(t)?;
+            }
             Ty::Shared(kind, t) => {
                 if *kind == "Mutex" {
                     self.copyable(t, span, "mutex state must be reusable")?;

@@ -430,6 +430,7 @@ impl Gen<'_> {
             no_alloc: false,
             generics: vec![],
             bounds: vec![],
+            equations: vec![],
             effects: EffectRow::default(),
             requires: vec![],
             ensures: vec![],

@@ -454,6 +454,7 @@ impl Server {
                 "Mutex",
                 "Semaphore",
                 "Atomic",
+                "Cell",
             ]
             .into_iter()
             .chain(shiki_syntax::ENDIAN_TYPES.iter().copied())

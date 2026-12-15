@@ -1,3 +1,4 @@
+mod cell;
 mod csv;
 mod discard;
 pub(crate) mod effects;
@@ -482,6 +483,7 @@ fn infer_program<'a>(
                 identities: &mut identities,
                 literals: &mut literals,
                 hint: None,
+                method_type_args: None,
                 collect_targets: HashMap::new(),
                 tool_args: HashSet::new(),
                 streams: vec![],
@@ -511,7 +513,7 @@ fn infer_program<'a>(
                 moved: HashSet::new(),
                 repeat_base: 0,
                 locals: Vec::with_capacity(16),
-                inf: Inference::default(),
+                inf: Inference::with_equations(sig.equations.clone()),
                 types: Vec::with_capacity(32),
                 dyn_markers: vec![],
                 dyn_coercions: vec![],
@@ -912,8 +914,12 @@ fn infer_program<'a>(
         return Err(d);
     }
     ghost::recursion(program, &definitions)?;
-    globals.ghost_clauses = ghost::clauses(program, &definitions, &types, &globals.enums);
-    globals.lemma_calls = ghost::lemma_calls(program, &definitions);
+    globals.ghost_clauses = ghost::clauses(program, &definitions, &types, &globals.enums)
+        .into_iter()
+        .collect();
+    globals.lemma_calls = ghost::lemma_calls(program, &definitions)
+        .into_iter()
+        .collect();
     // Allocation-free functions (ADR 0106). An editor sees every violation.
     let mut allocations = no_alloc::check(
         program,
@@ -939,18 +945,19 @@ fn infer_program<'a>(
             .get(span)
             .is_some_and(|ty| globals.plain_data(ty, &mut HashSet::new()))
     });
-    globals.moves = moves;
+    globals.moves = moves.into_iter().collect();
+    globals.parameter_names = crate::uniqueness::parameter_names(program);
     globals.cli_commands = cli_commands;
     globals.codecs = codecs;
     globals.enum_layouts = enum_layouts;
     globals.enum_map_slots = enum_map_slots;
-    globals.identities = identities;
+    globals.identities = identities.into_iter().collect();
     globals.literals = literals
         .into_iter()
         .filter_map(|(span, width)| Some((span, width?)))
         .collect();
     globals.rewrites = rewrites;
-    globals.plain_assignments = plain_assignments;
+    globals.plain_assignments = plain_assignments.into_iter().collect();
     redundant_arms.sort_by_key(|s: &Span| (s.file, s.start));
     redundant_arms.dedup();
     globals.redundant_arms = redundant_arms;
@@ -1367,6 +1374,9 @@ struct Checker<'a> {
     // The expected type of the next inferred expression, if it can make an
     // integer literal fixed-width. infer() always takes it first.
     hint: Option<Ty>,
+    /// The explicit type arguments of the next method call,
+    /// `b.map[String](f)` (ADR 0150).
+    method_type_args: Option<Type>,
     /// The expected Result or Option type of a `collect()` call, by the
     /// span of its name (#215).
     collect_targets: HashMap<Span, Ty>,
@@ -2672,11 +2682,14 @@ impl Checker<'_> {
                             .any(|(n, ..)| n == &name.text);
                         let message = if outer {
                             format!(
-                                "a closure captures '{0}' by value when it is created, so it cannot assign to it; return the new value from the closure and assign it outside (`{0} = f({0})`), or use a for loop",
+                                "a closure captures '{0}' by value when it is created, so it cannot assign to it; return the new value from the closure and assign it outside (`{0} = f({0})`), use a for loop, or share the value through a Cell (`let {0} = Cell.new(...)`, effect State)",
                                 name.text
                             )
                         } else {
-                            format!("'{}' is immutable", name.text)
+                            format!(
+                                "'{0}' is immutable; declare it with `let mut {0} = ...` to assign to it (for a parameter, shadow it with `let mut {0} = {0}`)",
+                                name.text
+                            )
                         };
                         return Err(Diagnostic::new("SHK-T004", name.span, message));
                     }
@@ -3628,6 +3641,12 @@ impl Checker<'_> {
         {
             return Ok(result);
         }
+        if name.text == "Cell.new"
+            && local.is_none()
+            && !self.globals.functions.contains_key(&name.text)
+        {
+            return self.cell_new(name, args, hint, here);
+        }
         if !name.type_args.is_empty()
             && (local.is_some()
                 || (!self.globals.functions.contains_key(&name.text) && !enum_builtin))
@@ -4257,6 +4276,167 @@ impl Checker<'_> {
         }
     }
 
+    /// `id[String]` without a call: the instance of a generic function as
+    /// a value (ADR 0150). Kept out of `infer` to keep its frame small.
+    #[inline(never)]
+    fn generic_value(&mut self, expr: &Expr, base: &Expr, index: &Expr) -> Fallible<Option<Ty>> {
+        use ExprKind::Var;
+        if let Var(f) = &base.kind
+            && !self.locals.iter().any(|(n, ..)| *n == f.text)
+            && let Some(sig) = self.globals.functions.get(&f.text)
+            && !sig.function.generics.is_empty()
+            && let Some(arg) = written_type(index)
+        {
+            let count = sig.function.generics.len();
+            if count != 1 {
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    index.span,
+                    format!(
+                        "{} takes {count} type arguments; to use one instance as a value, annotate the binding with its function type (`let g: fn(...) -> ... = {}`)",
+                        display_name(&f.text),
+                        display_name(&f.text)
+                    ),
+                ));
+            }
+            let value = Expr {
+                span: f.span,
+                kind: Var(f.clone()),
+            };
+            let generic = self.expr(&value)?;
+            let callee = Callee {
+                name: f.clone(),
+                type_args: vec![arg],
+            };
+            let instance = self.instantiate_call(&callee, sig)?;
+            self.inf.unify(&instance, &generic, index.span)?;
+            self.rewrites.insert(traits::site(expr), value);
+            return Ok(Some(self.inf.resolve(&generic)));
+        }
+        Ok(None)
+    }
+
+    /// `b.map[String](f)` (ADR 0150), or `None` for any other call of an
+    /// indexed value. Kept out of `infer` to keep its frame small.
+    #[inline(never)]
+    fn explicit_method(
+        &mut self,
+        expr: &Expr,
+        f: &Expr,
+        args: &[Expr],
+        hint: Option<&Ty>,
+    ) -> Fallible<Option<Ty>> {
+        use ExprKind::{Field, Index, Method};
+        let span = expr.span;
+        if let Index(callee, index) = &f.kind
+            && let Field(receiver, name) = &callee.kind
+            && let Some(arg) = written_type(index)
+            && !self
+                .locals
+                .iter()
+                .any(|(n, ..)| matches!(&arg, Type::Named(t, _) if *n == t.text))
+            // `m.table[Red](x)` indexes an EnumMap by a variant.
+            && self.globals.ty(&arg, self.scope).is_ok()
+        {
+            self.method_type_args = Some(arg);
+            let site = traits::site(expr);
+            self.site = Some((site, span));
+            let result = self
+                .method(receiver, name, args, hint)
+                .map_err(|d| self.module_hint(d, expr))?;
+            if !self.rewrites.contains_key(&site) {
+                let replacement = Expr {
+                    span,
+                    kind: Method(
+                        Box::new(self.elaborated(receiver)),
+                        name.clone(),
+                        self.elaborated_all(args),
+                    ),
+                };
+                self.rewrites.insert(site, replacement);
+            }
+            Ok(Some(result))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// The type parameters of a user method instantiated with the explicit
+    /// argument of `b.map[String](f)` (ADR 0150): the method's own
+    /// parameter takes it, the impl's are inferred from the receiver.
+    fn method_type_arguments(
+        &mut self,
+        receiver: &Ty,
+        name: &Name,
+        arg: &Type,
+    ) -> Fallible<Vec<Ty>> {
+        let resolved = self.inf.resolve(receiver);
+        let sig = match &resolved {
+            Ty::Named(record, _) => self
+                .globals
+                .methods
+                .get(record)
+                .and_then(|m| m.get(&name.text)),
+            _ => None,
+        };
+        let Some(sig) = sig else {
+            return Err(Diagnostic::new(
+                "SHK-T002",
+                name.span,
+                format!(
+                    "explicit type arguments are supported on methods declared in an impl of a user type; '{}' on {resolved} takes its types from the arguments and the expected type (ADR 0150)",
+                    name.text
+                ),
+            ));
+        };
+        let mut seen = vec![];
+        if let Some(first) = sig.params.first() {
+            first.substitute(&mut |leaf| {
+                if let Ty::Param(n) | Ty::ConstParam(n) = leaf {
+                    seen.push(n.clone());
+                }
+                None
+            });
+        }
+        let own: Vec<&TypeParam> = sig
+            .function
+            .generics
+            .iter()
+            .filter(|g| !seen.contains(&g.text))
+            .collect();
+        let [param] = own.as_slice() else {
+            return Err(Diagnostic::new(
+                "SHK-T002",
+                name.span,
+                if own.is_empty() {
+                    format!(
+                        "method '{}' has no type parameters of its own; remove the type argument",
+                        name.text
+                    )
+                } else {
+                    format!(
+                        "method '{}' has {} type parameters of its own; explicit type arguments are supported on methods with one (ADR 0150)",
+                        name.text,
+                        own.len()
+                    )
+                },
+            ));
+        };
+        let explicit = self.globals.argument(arg, param.constant, self.scope)?;
+        Ok(sig
+            .function
+            .generics
+            .iter()
+            .map(|g| {
+                if g.text == param.text {
+                    explicit.clone()
+                } else {
+                    self.inf.fresh()
+                }
+            })
+            .collect())
+    }
+
     fn method(
         &mut self,
         base: &Expr,
@@ -4270,17 +4450,35 @@ impl Checker<'_> {
         // the expected type from its start, so every element can enter a
         // trait object (ADR 0080). An existing container keeps its own type:
         // there is no covariance.
-        if let Some(expected) = hint
-            && builds(expected, &name.text)
-            && matches!(
-                base.kind,
-                ExprKind::Call(..) | ExprKind::Method(..) | ExprKind::Array(_)
-            )
-        {
+        let builder = hint.filter(|expected| {
+            builds(expected, &name.text)
+                && matches!(
+                    base.kind,
+                    ExprKind::Call(..) | ExprKind::Method(..) | ExprKind::Array(_)
+                )
+        });
+        if let Some(expected) = builder {
             self.hint = Some(expected.clone());
         }
+        let explicit = self.method_type_args.take();
         let here = self.site.take();
+        if explicit.is_none()
+            && let Some(result) = self.trait_static(base, name, args, hint, here)?
+        {
+            return Ok(result);
+        }
         let ty = self.expr(base)?;
+        // `let m: Map[U8, String] = Map.new().insert(1, "a")`: the fresh
+        // receiver takes the expected type before the arguments are
+        // checked, so their literals are read at its widths.
+        if let Some(expected) = builder {
+            // A mismatch is reported where the result meets the expected type.
+            self.inf.try_unify(expected, &ty);
+        }
+        let explicit = match explicit {
+            Some(arg) => Some(self.method_type_arguments(&ty, name, &arg)?),
+            None => None,
+        };
         if let Some(op) = self.handler_operation(base, name) {
             return self.operation_handler(op, ty, args);
         }
@@ -4302,6 +4500,11 @@ impl Checker<'_> {
                     ),
                 ));
             }
+        }
+        if let Ty::Shared("Cell", payload) = self.inf.resolve(&ty)
+            && name.text != "to_string"
+        {
+            return self.cell_method(base, *payload, name, args, here);
         }
         let ty = match self.trait_method(base, &ty, name, args, hint, here)? {
             traits::Resolved::Done(result) => return Ok(result),
@@ -4398,9 +4601,11 @@ impl Checker<'_> {
                     self.definitions.insert(name.span, sig.function.name.span);
                     // Instantiate the impl once per call and constrain all of
                     // its parameters by the receiver, including phantom types.
-                    let Ty::Function(mut params, result, row) =
-                        sig.instantiate(&mut self.inf, name.span, &[])
-                    else {
+                    let Ty::Function(mut params, result, row) = sig.instantiate(
+                        &mut self.inf,
+                        name.span,
+                        explicit.as_deref().unwrap_or_default(),
+                    ) else {
                         unreachable!()
                     };
                     self.inf.unify(&params.remove(0), &ty, base.span)?;
@@ -4414,7 +4619,8 @@ impl Checker<'_> {
                     .bounds
                     .iter()
                     .filter(|(p, _)| p.text == *param)
-                    .filter_map(|(_, t)| self.globals.traits[&t.text].methods.get(&name.text));
+                    .filter_map(|(_, t)| self.globals.traits[&t.text].methods.get(&name.text))
+                    .filter(|req| req.receiver);
                 let first = candidates.next();
                 if candidates.next().is_some() {
                     return Err(Diagnostic::new(
@@ -4425,15 +4631,27 @@ impl Checker<'_> {
                 }
                 first.map(|req| req.for_receiver(&ty, None))
             }
-            // Only the trait's own methods are visible through a trait
-            // object. Object safety leaves Self only as the receiver.
+            // The methods of the trait and of its source supertraits are
+            // visible through a trait object (#215). Object safety leaves
+            // Self only as the receiver.
             Ty::Dyn(interface, _) => {
-                let Some(req) = self.globals.traits[interface].methods.get(&name.text) else {
+                // The trait's own methods, then those of its supertraits.
+                let Some((owner, req)) =
+                    self.globals
+                        .trait_family(interface)
+                        .into_iter()
+                        .find_map(|t| {
+                            let req = self.globals.traits.get(&t)?.methods.get(&name.text)?;
+                            Some((t, req))
+                        })
+                else {
                     return Err(self.unknown_method(name, &ty));
                 };
                 // A private trait can leak through an inferred or aliased
                 // type; its methods stay callable only in its own module.
-                if !self.globals.trait_visible(interface, name.span) {
+                if !self.globals.trait_visible(interface, name.span)
+                    || !self.globals.trait_visible(&owner, name.span)
+                {
                     return Err(Diagnostic::new(
                         "SHK-N004",
                         name.span,
@@ -4483,10 +4701,22 @@ impl Checker<'_> {
                     return d;
                 }
                 let methods = self.globals.methods.get(record).into_iter().flatten();
-                let hint = shiki_syntax::suggest::did_you_mean(
+                let mut hint = shiki_syntax::suggest::did_you_mean(
                     &name.text,
                     methods.map(|(m, _)| m.as_str()),
                 );
+                // `n.zero()` where `zero` is an associated function (#215).
+                if [".", "@"].iter().any(|sep| {
+                    self.globals
+                        .functions
+                        .contains_key(&format!("{record}{sep}{}", name.text))
+                }) {
+                    hint = format!(
+                        "; '{0}' is an associated function without self: call it on the type, as in {1}.{0}()",
+                        name.text,
+                        display_name(record)
+                    );
+                }
                 Diagnostic {
                     message: format!("no method '{}' on {ty}{hint}", name.text),
                     ..d
@@ -5265,6 +5495,8 @@ impl Checker<'_> {
             ));
         }
         let diverges = a == Ty::Never || b == Ty::Never;
+        // `o + 1` with `o: Option[Int]` (ADR 0150).
+        wrapped_arithmetic(op, &a, &b, left, right)?;
         // `"n=" + 1`: text joins text only.
         let text = op == "+" && (a == Ty::String) != (b == Ty::String);
         let ty = self.join(a, b, right.span).map_err(|d| {
@@ -5421,6 +5653,13 @@ impl Checker<'_> {
                 self.call(name, args, hint.as_ref())?
             }
             Closure(c) => self.closure(span, c, hint.as_ref())?,
+            // `b.map[String](f)`: a method call with explicit type
+            // arguments (ADR 0150).
+            Apply(f, args)
+                if let Some(ty) = self.explicit_method(expr, f, args, hint.as_ref())? =>
+            {
+                ty
+            }
             Apply(f, args) => {
                 let ty = self.expr(f)?;
                 self.apply(
@@ -5459,8 +5698,12 @@ impl Checker<'_> {
                 }
             }
             Index(base, index) => {
-                // `id[String]` without a call: type arguments are written on
-                // calls only.
+                // `id[String]` without a call names the instance of a generic
+                // function as a value (ADR 0150).
+                if let Some(ty) = self.generic_value(expr, base, index)? {
+                    return Ok(ty);
+                }
+                // `f[String]` of a function without type parameters.
                 if let (Var(f), Var(t)) = (&base.kind, &index.kind)
                     && t.text.starts_with(|c: char| c.is_ascii_uppercase())
                     && !self
@@ -5474,7 +5717,7 @@ impl Checker<'_> {
                         "SHK-T002",
                         index.span,
                         format!(
-                            "type arguments are written only on calls, as {name}[{}](...); to use {name} as a value, annotate the binding with its function type (`let g: fn(...) -> ... = {name}`)",
+                            "{name} has no type parameters, so {name}[{}] names nothing; use {name} itself",
                             t.text
                         ),
                     ));
@@ -6364,6 +6607,50 @@ fn exact_operator(op: &str, ty: &Ty, span: Span) -> Option<Fallible<Ty>> {
         )),
         _ => return None,
     })
+}
+
+/// `o + 1` with `o: Option[Int]`: name the operand that has no arithmetic
+/// rather than the type the other one was expected to have (ADR 0150).
+fn wrapped_arithmetic(op: &str, a: &Ty, b: &Ty, left: &Expr, right: &Expr) -> Fallible<()> {
+    if matches!(op, "+" | "-" | "*" | "/" | "%")
+        && let Some(wrapped @ (Ty::Option(_) | Ty::Result(..))) = [a, b]
+            .into_iter()
+            .find(|t| matches!(t, Ty::Option(_) | Ty::Result(..)))
+    {
+        let span = if matches!(a, Ty::Option(_) | Ty::Result(..)) {
+            left.span
+        } else {
+            right.span
+        };
+        return Err(Diagnostic::new(
+            "SHK-T001",
+            span,
+            format!(
+                "operator '{op}' is not defined for {wrapped}; take the value out first with match, `?` or .unwrap_or(...)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The type written as an index, as in `id[String]` or `id[Array[U8]]`
+/// (ADR 0150): a capitalized name with optional nested arguments.
+fn written_type(e: &Expr) -> Option<Type> {
+    // The linker qualifies a type of a module with imports (`@::P`).
+    let typed = |n: &Name| {
+        n.text
+            .rsplit("::")
+            .next()
+            .is_some_and(|raw| raw.starts_with(|c: char| c.is_ascii_uppercase()))
+    };
+    match &e.kind {
+        ExprKind::Var(n) if typed(n) => Some(Type::Named(n.clone(), vec![])),
+        ExprKind::Index(base, arg) => match &base.kind {
+            ExprKind::Var(n) if typed(n) => Some(Type::Named(n.clone(), vec![written_type(arg)?])),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The bounds of a range pattern (ADR 0118) after constants are replaced:

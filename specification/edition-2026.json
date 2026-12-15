@@ -60,6 +60,7 @@
     "Process",
     "Random",
     "Serial",
+    "State",
     "Unsafe"
   ],
   "operators": {
@@ -235,6 +236,11 @@
     "BinaryHeap[T].pop": "fn() -> Option[(T, BinaryHeap[T])]",
     "BinaryHeap[T].push": "fn(T) -> BinaryHeap[T]",
     "Bool.to_string": "fn() -> String",
+    "Cell.new": "fn(T) -> Cell[T] effects { State }",
+    "Cell[T].get": "fn() -> T effects { State }",
+    "Cell[T].replace": "fn(T) -> T effects { State }",
+    "Cell[T].set": "fn(T) -> Unit effects { State }",
+    "Cell[T].update": "fn(fn(T) -> T) -> Unit effects { State }",
     "Char.from_int": "fn(Int) -> Option[Char]",
     "Char.is_alphabetic": "fn() -> Bool",
     "Char.is_alphanumeric": "fn() -> Bool",

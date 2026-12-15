@@ -32,9 +32,10 @@ const CELL_EFFECTS: &[&str] = &[
     "Database",
     "Process",
     "LLM",
+    "State",
 ];
 #[cfg(target_family = "wasm")]
-const CELL_EFFECTS: &[&str] = &["Console"];
+const CELL_EFFECTS: &[&str] = &["Console", "State"];
 
 #[derive(Default)]
 pub struct Notebook {

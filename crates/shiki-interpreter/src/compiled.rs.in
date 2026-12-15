@@ -77,12 +77,36 @@ fn assertion(op: &str, l: V, r: V, s: Span) -> Fallible<()> {
     let ok = l.compare(op, &r, s)?;
     assertion_check(op, ok, &l, &r, s)
 }
-// The interpreter's CALL_DEPTH_LIMIT (ADR 0117).
+// The interpreter's CALL_DEPTH_LIMIT (ADR 0117). A WASI module has the
+// same limit; a component keeps the smaller one of its fixed stack (ADR 0153).
 fn enter(d: usize, s: Span) -> Fallible<()> {
-    if d >= if cfg!(target_family = "wasm") { 512 } else { 10_000 } {
+    if d >= if cfg!(all(target_family = "wasm", not(target_os = "wasi"))) {
+        512
+    } else {
+        10_000
+    } {
         return Err(Diagnostic::new("SHK-R005", s, "call depth limit exceeded"));
     }
+    #[cfg(target_os = "wasi")]
+    entered(s);
     portable::check(s)
+}
+// The definition of the function entered last, for a host that runs out of
+// stack before the limit (ADR 0153). `shiki_depth_site` reads it after the
+// trap without using the stack of the module.
+#[cfg(target_os = "wasi")]
+static SITE: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(u32::MAX) }; 3];
+#[cfg(target_os = "wasi")]
+fn entered(s: Span) {
+    use std::sync::atomic::Ordering::Relaxed;
+    SITE[0].store(s.file as u32, Relaxed);
+    SITE[1].store(s.start as u32, Relaxed);
+    SITE[2].store(s.end as u32, Relaxed);
+}
+#[cfg(target_os = "wasi")]
+#[unsafe(no_mangle)]
+pub extern "C" fn shiki_depth_site(i: u32) -> u32 {
+    SITE[i as usize % 3].load(std::sync::atomic::Ordering::Relaxed)
 }
 fn field(v: V, k: &str) -> V {
     v.into_field(k)
@@ -166,6 +190,40 @@ fn with_console(args: Vec<V>, d: usize, span: Span) -> Eval {
     let result = Engine(d).apply(&args[0], vec![], span)?;
     let frame = CONSOLE.with_borrow_mut(|frames| frames.pop().unwrap());
     Ok(frame.finish(result, span)?)
+}
+thread_local! {
+    static HANDLERS: std::cell::RefCell<Vec<(&'static str, V)>> = const { std::cell::RefCell::new(vec![]) };
+}
+// `Op.handle(body, handler)` (ADR 0060, 0154): the handler is in scope while
+// the body runs, and removed however the body ends.
+fn handle_op(op: &'static str, mut a: Vec<V>, d: usize, span: Span) -> Eval {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HANDLERS.with_borrow_mut(|frames| frames.truncate(self.0));
+        }
+    }
+    let handler = a.pop().unwrap();
+    let _restore = HANDLERS.with_borrow_mut(|frames| {
+        let outer = Restore(frames.len());
+        frames.push((op, handler));
+        outer
+    });
+    Engine(d).apply(&a[0], vec![], span)
+}
+// `Op(args)` runs the innermost handler of `Op` without it, so that the same
+// operation inside the handler forwards to the next one.
+fn perform(op: &str, a: Vec<V>, d: usize, span: Span) -> Eval {
+    let found = HANDLERS.with_borrow_mut(|frames| {
+        let i = frames.iter().rposition(|(name, _)| *name == op)?;
+        Some((i, frames.remove(i)))
+    });
+    let Some((i, frame)) = found else {
+        return Err(Diagnostic::new("SHK-E001", span, format!("unhandled operation {op}")).into());
+    };
+    let result = Engine(d).apply(&frame.1, a, span);
+    HANDLERS.with_borrow_mut(|frames| frames.insert(i.min(frames.len()), frame));
+    result
 }
 fn echo(a: Vec<V>, newline: bool, stderr: bool, d: usize, span: Span) -> Eval {
     use std::io::Write;

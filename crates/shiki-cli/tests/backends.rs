@@ -240,10 +240,16 @@ fn built_artifacts_report_runtime_errors_with_source_positions() {
             "{}",
             String::from_utf8_lossy(&built.stderr)
         );
-        let wasi = "const {WASI}=require('node:wasi');const fs=require('node:fs');\
+        // A host gives the module the stack its call depth limit needs
+        // (ADR 0153): here a worker with 8 MiB, enough for 10,000 calls.
+        let wasi = "const {Worker}=require('node:worker_threads');\
+            new Worker(`const {WASI}=require('node:wasi');const fs=require('node:fs');\
+            const {workerData}=require('node:worker_threads');\
             const w=new WASI({version:'preview1',args:['x'],env:{},returnOnExit:true});\
-            const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1])),\
-            {wasi_snapshot_preview1:w.wasiImport});process.exitCode=w.start(i);";
+            const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(workerData)),\
+            {wasi_snapshot_preview1:w.wasiImport});process.exitCode=w.start(i);`,\
+            {eval:true,workerData:process.argv[1],resourceLimits:{stackSizeMb:8}})\
+            .on('exit',c=>{process.exitCode=c;});";
         check(
             "wasm",
             Command::new("node")
@@ -538,6 +544,14 @@ fn native_lowering_requires_a_closed_checked_program() {
     ] {
         assert_eq!(explain(program), None, "{program}");
     }
+    // Structs with array fields and `Quantity[F64, U]` values stay direct
+    // (ADR 0156); the differential test compares what they print.
+    assert_eq!(
+        explain(include_str!(
+            "../../../tests/conformance/direct-structs-quantities.shiki"
+        )),
+        None
+    );
     assert_eq!(
         explain(
             "fn adder(k: F64) -> fn(F64) -> F64 { fn(x: F64) { x + k } }\nfn main() effects { Console } { let f = adder(1.0); println(f(2.0)) }"
@@ -1068,6 +1082,44 @@ fn native_lowering_moves_last_uses_of_plain_data() {
         }"#,
     );
     assert!(!closures.contains("&mut v6673"));
+}
+
+/// `shiki build --target wasm --explain` names the WASM path the same way as
+/// the native one (ADR 0155).
+#[test]
+#[ignore = "requires rustc and wasm32-wasip1 (run in CI)"]
+fn explain_describes_the_wasm_path() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("w.shiki");
+    let out_file = dir.path().join("w.wasm");
+    let (path, out_path) = (file.to_str().unwrap(), out_file.to_str().unwrap());
+    let build = |source: &str| {
+        fs::write(&file, source).unwrap();
+        let out = cli(&[
+            "build",
+            path,
+            "--target",
+            "wasm",
+            "--explain",
+            "-o",
+            out_path,
+        ]);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    assert_eq!(
+        build("fn main() effects { Console } { println(1) }\n"),
+        "note[SHK-B004]: WASM uses the direct path\n"
+    );
+    let full = build(
+        "fn f(x: Int) -> Int requires x > 0 { x }\nfn main() effects { Console } { println(f(1)) }\n",
+    );
+    assert!(
+        full.starts_with(&format!(
+            "{path}:1:4: note[SHK-B004]: WASM uses the full runtime because of contracts"
+        )),
+        "{full}"
+    );
 }
 
 /// `shiki build --explain` reports each update that copies, with the reason,
@@ -1930,5 +1982,93 @@ fn main() effects { Console } {
         );
         assert_eq!(out.stdout, reference.stdout, "{target} stdout mismatch");
         assert_eq!(out.stderr, reference.stderr, "{target} stderr mismatch");
+    }
+}
+
+/// `shiki run --target wasm` writes a large output through a pipe in full,
+/// and reports an exhausted linear-memory stack as a located SHK-R005
+/// without a backend error (ADR 0153).
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn wasm_runner_writes_large_output_and_locates_stack_exhaustion() {
+    let dir = tempdir().unwrap();
+    let big = dir.path().join("big.shiki");
+    fs::write(
+        &big,
+        "fn main() effects { Console } {\n  let mut xs: Array[Int] = []\n  for i in 0..<300000 { xs = xs.push(i) }\n  println(xs)\n  println(\"END\")\n}\n",
+    )
+    .unwrap();
+    let run =
+        |path: &std::path::Path, target| cli(&["run", path.to_str().unwrap(), "--target", target]);
+    let wasm = run(&big, "wasm");
+    let reference = run(&big, "interpreter");
+    assert!(wasm.status.success(), "{wasm:?}");
+    assert!(wasm.stdout.len() > 1 << 20);
+    assert_eq!(wasm.stdout, reference.stdout);
+    // A deep value shown at the bottom of a deep recursion needs more
+    // linear-memory stack than the module has.
+    let deep = dir.path().join("deep.shiki");
+    fs::write(
+        &deep,
+        "enum L { Nil, Cons(Int, L) }\nfn build(n: Int) -> L {\n  let mut l = L.Nil\n  for i in 0..<n { l = L.Cons(i, l) }\n  l\n}\nfn rec(n: Int, l: L) -> Int { if n == 0 { l.to_string().len() } else { rec(n - 1, l) } }\nfn main() effects { Console } {\n  println(rec(9990, build(9990)))\n}\n",
+    )
+    .unwrap();
+    let wasm = run(&deep, "wasm");
+    assert_eq!(wasm.status.code(), Some(1), "{wasm:?}");
+    let stderr = String::from_utf8_lossy(&wasm.stderr);
+    assert!(
+        stderr.contains("deep.shiki:7:4: error[SHK-R005]: call depth limit exceeded"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("SHK-B002"), "{stderr}");
+}
+
+/// A WASI module has the interpreter's call depth limit (10,000) on both the
+/// direct path and the full runtime, and a value depth limit of 10,000
+/// (ADR 0153). `shiki run --target wasm` gives the module a large stack.
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn wasm_call_and_value_depth_match_the_interpreter() {
+    let dir = tempdir().unwrap();
+    let programs = [
+        // The direct path: 9,990 nested calls, then unbounded recursion.
+        (
+            "direct.shiki",
+            "fn sum(n: Int) -> Int { if n == 0 { 0 } else { n + sum(n - 1) } }\nfn down(n: Int) -> Int { 1 + down(n + 1) }\nfn main() effects { Console } {\n  println(sum(9990))\n  println(down(0))\n}\n",
+            true,
+        ),
+        // The full runtime: a 9,990-element list built by recursion and in a
+        // loop, compared, printed and walked, then unbounded recursion.
+        (
+            "full.shiki",
+            "enum L { Nil, Cons(Int, L) }\nfn build(n: Int) -> L { if n == 0 { L.Nil } else { L.Cons(n, build(n - 1)) } }\nfn len(l: L) -> Int { match l { L.Nil => 0, L.Cons(_, rest) => 1 + len(rest) } }\nfn down(m: Map[Int, Int], n: Int) -> Int { 1 + down(m, n + 1) }\nfn main() effects { Console } {\n  let l = build(9990)\n  let mut m = L.Nil\n  for i in 0..<9990 { m = L.Cons(i, m) }\n  println(len(l))\n  println(l == l && m != l)\n  println(format(\"{}\", m).len())\n  println(down(Map.new(), 0))\n}\n",
+            true,
+        ),
+        // Past the value depth limit of a WASI module.
+        (
+            "value.shiki",
+            "enum L { Nil, Cons(Int, L) }\nfn main() effects { Console } {\n  let mut m = L.Nil\n  for i in 0..<10001 { m = L.Cons(i, m) }\n  println(\"built\")\n}\n",
+            false,
+        ),
+    ];
+    for (file, source, same) in programs {
+        let path = dir.path().join(file);
+        fs::write(&path, source).unwrap();
+        let run = |target| cli(&["run", path.to_str().unwrap(), "--target", target]);
+        let wasm = run("wasm");
+        assert_eq!(wasm.status.code(), Some(1), "{file}: {wasm:?}");
+        let stderr = String::from_utf8_lossy(&wasm.stderr);
+        if same {
+            let reference = run("interpreter");
+            assert_eq!(wasm.stdout, reference.stdout, "{file}");
+            assert_eq!(stderr, String::from_utf8_lossy(&reference.stderr), "{file}");
+            assert!(stderr.contains("error[SHK-R005]: call depth limit exceeded"));
+        } else {
+            assert!(wasm.stdout.is_empty(), "{file}");
+            assert!(
+                stderr.contains("value.shiki:4:28: error[SHK-R005]: value depth limit exceeded"),
+                "{stderr}"
+            );
+        }
     }
 }

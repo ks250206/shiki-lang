@@ -461,7 +461,8 @@ pub(crate) fn static_call<M: Operations>(
                 None => err(format!("{shown} is out of range for {head}"), span)?,
             }
         }
-        _ => unreachable!("checked static call"),
+        // An associated function of a source trait (#215).
+        _ => user(vm, head, &params, &member, rest, span)?,
     })
 }
 
@@ -535,6 +536,69 @@ fn fixed_owner(w: Width) -> &'static str {
 
 /// `@iterate(v)`: a lazy `Iterator` over a value whose type implements the
 /// standard `Iterator` trait. Each step calls its `next` (ADR 0104).
+/// The operations of `Cell[T]` (ADR 0148): `@cell(op, cell, args...)`.
+/// `update` moves the payload into its pure callback, so an array or map in
+/// the cell is updated in place when nothing else shares it.
+pub(crate) fn cell<M: Operations>(
+    vm: &mut M,
+    mut args: Vec<Value>,
+    span: Span,
+) -> Result<Value, M::Error> {
+    let op = text(&args[0]).to_owned();
+    if op == "new" {
+        let v = args.pop().expect("checked Cell.new");
+        return Ok(Value::Cell(Arc::new(std::sync::Mutex::new(Some(v)))));
+    }
+    let Value::Cell(slot) = &args[1] else {
+        unreachable!("checked Cell receiver")
+    };
+    let slot = slot.clone();
+    let lock = |slot: &std::sync::Mutex<Option<Value>>| {
+        slot.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    };
+    let emptied = || {
+        Diagnostic::new(
+            "SHK-R003",
+            span,
+            "the Cell lost its value when an earlier update callback failed",
+        )
+    };
+    let put = |slot: &std::sync::Mutex<Option<Value>>, v: Value| {
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(v);
+    };
+    match op.as_str() {
+        "get" => {
+            let guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(guard.clone().ok_or_else(emptied)?)
+        }
+        "set" => {
+            let v = args.pop().expect("checked Cell.set");
+            put(&slot, v);
+            Ok(UNIT)
+        }
+        "replace" => {
+            let v = args.pop().expect("checked Cell.replace");
+            let old = lock(&slot).ok_or_else(emptied)?;
+            put(&slot, v);
+            Ok(old)
+        }
+        "update" => {
+            let f = args.pop().expect("checked Cell.update");
+            let old = lock(&slot).ok_or_else(emptied)?;
+            let new = vm.apply(&f, vec![old], span)?;
+            put(&slot, new);
+            Ok(UNIT)
+        }
+        _ => unreachable!("checked Cell operation"),
+    }
+}
+
 /// `collect()` into `Result[Array[T], E]` or `Option[Array[T]]` (#215):
 /// the first `Err` or `None` of the collected items, otherwise every payload
 /// in an `Ok` or a `Some` (the tag of the second argument).

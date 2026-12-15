@@ -703,11 +703,12 @@ fn command() -> ExitCode {
         return usage_error("--bindings is only supported by shiki build");
     }
     // --explain reports how native code is generated, so it needs that build.
+    // A WASM module is generated the same way (ADR 0155).
     if explain
         && (positional.first().is_none_or(|cmd| cmd != "build")
-            || target.as_deref() != Some("native"))
+            || !matches!(target.as_deref(), Some("native" | "wasm")))
     {
-        return usage_error("--explain is only supported by shiki build --target native");
+        return usage_error("--explain is only supported by shiki build --target native or wasm");
     }
     if policy_file.is_some()
         && (positional
@@ -1350,25 +1351,32 @@ fn report_check_errors(
     status
 }
 
-/// `shiki build --target native --explain`: say whether the program uses the
-/// direct native path and, if not, the first construct that left it.
+/// `shiki build --target native|wasm --explain`: say whether the program uses
+/// the direct path and, if not, the first construct that left it.
 #[cfg(not(target_family = "wasm"))]
 fn explain_native(
     checked: &shiki_interpreter::Checked<'_>,
     sources: &[(String, String)],
+    target: &str,
     json: bool,
 ) -> Fallible<()> {
     let code = "SHK-B004";
+    let output = if target == "wasm" {
+        "WASM"
+    } else {
+        "native code"
+    };
+    let direct = format!("{output} uses the direct path");
     match checked.explain_native()? {
         None if json => eprintln!(
             "{}",
             json!({"schemaVersion":DIAGNOSTIC_SCHEMA,"code":code,"severity":"note",
-                "message":"native code uses the direct path","suggestedFixes":[]})
+                "message":direct,"suggestedFixes":[]})
         ),
-        None => eprintln!("note[{code}]: native code uses the direct path"),
+        None => eprintln!("note[{code}]: {direct}"),
         Some((span, why)) => {
             let (path, source) = &sources[span.file];
-            let message = format!("native code uses the full runtime because of {why}");
+            let message = format!("{output} uses the full runtime because of {why}");
             if json {
                 eprintln!(
                     "{}",
@@ -1930,7 +1938,7 @@ fn execute(
         }
         #[cfg(not(target_family = "wasm"))]
         if explain {
-            explain_native(&checked, sources, json)?;
+            explain_native(&checked, sources, target.unwrap_or("native"), json)?;
         }
         #[cfg(not(target_family = "wasm"))]
         return backend::compile(

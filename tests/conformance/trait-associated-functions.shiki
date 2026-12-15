@@ -1,0 +1,119 @@
+// Associated functions in traits (`fn zero() -> Self`) called through a
+// type parameter, a concrete type and `Self`; supertrait methods through
+// `dyn`; and implementations that use fewer effects than the trait declares.
+trait Monoid {
+  fn zero() -> Self
+  fn combine(self: Self, other: Self) -> Self
+}
+
+struct Sum { v: Int }
+struct Words { ws: Array[String] }
+struct Pair[T] { a: T, b: T }
+
+impl Monoid for Sum {
+  fn zero() -> Self { Sum { v: 0 } }
+  fn combine(self: Self, other: Self) -> Self { Sum { v: self.v + other.v } }
+}
+
+impl Monoid for Words {
+  fn zero() -> Self { Words { ws: [] } }
+  fn combine(self: Self, other: Self) -> Self { Words { ws: self.ws.concat(other.ws) } }
+}
+
+impl[T: Monoid] Monoid for Pair[T] {
+  fn zero() -> Self { Pair { a: T.zero(), b: T.zero() } }
+  fn combine(self: Self, other: Self) -> Self {
+    Pair { a: self.a.combine(other.a), b: self.b.combine(other.b) }
+  }
+}
+
+fn fold_all[M: Monoid](xs: Array[M]) -> M {
+  let mut acc = M.zero()
+  for x in xs {
+    acc = acc.combine(x)
+  }
+  acc
+}
+
+trait Shape {
+  fn unit() -> Self
+  fn area(self: Self) -> Int
+  fn twice() -> Int
+}
+
+struct Square { side: Int }
+
+impl Shape for Square {
+  fn unit() -> Self { Square { side: 1 } }
+  fn area(self: Self) -> Int { self.side * self.side }
+  fn twice() -> Int { Self.unit().area() * 2 }
+}
+
+fn unit_area[S: Shape](_: Array[S]) -> Int { S.unit().area() }
+
+trait Describe {
+  fn name(self: Self) -> String
+  fn describe(self: Self) -> String { "<" + self.name() + ">" }
+}
+
+trait Loud: Describe {
+  fn shout(self: Self) -> String
+}
+
+trait Louder: Loud {
+  fn scream(self: Self) -> String { self.shout() + "!" }
+}
+
+struct A { n: Int }
+
+impl Describe for A {
+  fn name(self: Self) -> String { "a" + self.n.to_string() }
+}
+
+impl Loud for A {
+  fn shout(self: Self) -> String { self.name().to_upper() }
+}
+
+impl Louder for A {}
+
+fn show[T: Describe](x: T) -> String { x.describe() }
+
+trait Logger {
+  fn log(self: Self, message: String) effects { Console }
+}
+
+struct Quiet {}
+
+struct Echo {}
+
+impl Logger for Quiet {
+  fn log(self: Self, message: String) {}
+}
+
+impl Logger for Echo {
+  fn log(self: Self, message: String) effects { Console } { println("log: " + message) }
+}
+
+fn main() effects { Console } {
+  println(fold_all([Sum { v: 1 }, Sum { v: 2 }]))
+  let empty: Array[Words] = []
+  println(fold_all(empty))
+  println(Sum.zero())
+  let p: Pair[Sum] = Pair.zero()
+  println(p)
+  println(fold_all([Pair { a: Sum { v: 1 }, b: Sum { v: 5 } }, Pair { a: Sum { v: 2 }, b: Sum { v: 6 } }]))
+  let squares: Array[Square] = []
+  println((unit_area(squares), Square.twice()))
+
+  let l: dyn Louder = A { n: 1 }
+  println((l.name(), l.describe(), l.shout(), l.scream()))
+  println(show(l))
+  let xs: Array[dyn Loud] = [A { n: 2 }, A { n: 3 }]
+  println(xs.iter().map(fn(x: dyn Loud) { x.describe() + x.shout() }).collect())
+
+  let loggers: Array[dyn Logger] = [Quiet {}, Echo {}]
+  for logger in loggers {
+    logger.log("x")
+  }
+  Quiet {}.log("y")
+}

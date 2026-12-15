@@ -22,6 +22,8 @@ pub(super) struct Context {
     pub expansions: Vec<MacroExpansion>,
     /// This module's evaluated constants and whether each is public.
     pub consts: HashMap<String, (bool, Literal)>,
+    /// This module's traits with associated functions (see [`Library`]).
+    pub(super) static_traits: std::collections::HashSet<String>,
 }
 
 // Keep the validated slot tree in the defining module. Import aliases
@@ -30,6 +32,9 @@ pub(super) struct Context {
 pub(super) struct Library(
     Arc<HashMap<String, Template>>,
     Arc<HashMap<String, (bool, Literal)>>,
+    /// Traits whose bounds need a witness: they declare (or inherit) an
+    /// associated function such as `fn zero() -> Self` (#215).
+    Arc<std::collections::HashSet<String>>,
 );
 
 impl Library {
@@ -388,7 +393,11 @@ impl<'a> Validator<'a> {
 
 impl Context {
     pub(super) fn library(self) -> Library {
-        Library(Arc::new(self.macros), Arc::new(self.consts))
+        Library(
+            Arc::new(self.macros),
+            Arc::new(self.consts),
+            Arc::new(self.static_traits),
+        )
     }
 
     pub(super) fn import(&mut self, alias: &str, library: &Library) {
@@ -398,6 +407,14 @@ impl Context {
     /// Whether the module loader resolved this import alias.
     pub fn imports(&self, alias: &str) -> bool {
         self.imports.contains_key(alias)
+    }
+
+    /// Whether `alias::Trait` names an imported trait with associated
+    /// functions, whose bounds take a witness (#215).
+    pub(super) fn imports_static_trait(&self, name: &str) -> bool {
+        name.split_once("::")
+            .and_then(|(alias, member)| self.imports.get(alias).map(|l| (l, member)))
+            .is_some_and(|(library, member)| library.2.contains(member))
     }
 
     /// Whether `alias::NAME` names a constant of an imported module.

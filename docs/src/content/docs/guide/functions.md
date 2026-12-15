@@ -46,7 +46,7 @@ fn main() effects { Console } {
 6
 ```
 
-関数の呼び出しの深さは、インタプリタとネイティブでは 10,000 まで、WASM と JavaScript では 512 までです。超えると `SHK-R005` で止まります。反復回数が大きい処理には `while` を使えます。
+関数の呼び出しの深さは、インタプリタ・ネイティブ・WASM・JavaScript のどれでも 10,000 までです。超えると `SHK-R005` で止まります。JavaScript ではエンジンのスタックが先に尽きることがあり、そのときも `SHK-R005` になります。反復回数が大きい処理には `while` を使えます。
 
 ## 繰り返し
 
@@ -124,7 +124,49 @@ fn main() effects { Console } {
 total 6
 ```
 
-クロージャーの中から捕捉した変数へ代入すると `SHK-T004` になります。外側の変数を更新したいときは、新しい値をクロージャーから返して外側で代入するか、`for` ループで書きます。詳しくは [ADR 0139](https://github.com/ks250206/shiki-lang/blob/main/specification/0139-closure-capture-by-value.md) にあります。
+クロージャーの中から捕捉した変数へ代入すると `SHK-T004` になります。外側の変数を更新したいときは、新しい値をクロージャーから返して外側で代入するか、`for` ループで書くか、次の `Cell` を使います。詳しくは [ADR 0139](https://github.com/ks250206/shiki-lang/blob/main/specification/0139-closure-capture-by-value.md) にあります。
+
+## 共有される可変状態（Cell）
+
+クロージャーと外側で同じ値を読み書きしたいときは、`Cell[T]` に入れます。`Cell.new(v)` で作り、`get()` で読み、`set(v)` で書き、`update(f)` で今の値に関数を適用して書き戻し、`replace(v)` で書き込んで前の値を受け取ります。`Cell` の値を複製（代入、引数、捕捉）しても同じ記憶域を指します。どの操作も `State` エフェクトを行うので、使う関数とクロージャーに `effects { State }` を書きます。
+
+```shiki
+type Counter = fn() -> Int effects { State }
+
+fn counter() -> Counter effects { State } {
+  let n = Cell.new(0)
+  fn() effects { State } {
+    n.update(fn(x: Int) { x + 1 })
+    n.get()
+  }
+}
+
+fn main() effects { Console, State } {
+  let total = Cell.new(0)
+  [1, 2, 3].iter().for_each(fn(x: Int) effects { State } { total.set(total.get() + x) })
+  println(total.get())
+  let next = counter()
+  println((next(), next(), next()))
+  let log: Cell[Array[String]] = Cell.new([])
+  for w in ["a", "b"] {
+    log.update(fn(xs: Array[String]) { xs.push(w) })
+  }
+  println((log.get(), log))
+}
+```
+
+```text title="実行結果"
+6
+(1, 2, 3)
+(["a", "b"], <Cell>)
+```
+
+- `Cell` に入れられるのはデータだけです。関数、イテレーター、別の `Cell`、トレイトオブジェクト、ホストのハンドルを含む型は `SHK-T007` になります。
+- `Cell` 同士は `==` で比べられず、JSON などに直列化できません。表示は中身を読まずに `<Cell>` です。
+- `Cell` はタスクやワーカーに渡せません（`Send` ではありません）。タスク間の共有には `Atomic` や `Mutex` を使います。
+- `update(f)` の `f` は純粋な関数で、今の値を受け取り新しい値を返します。中の配列や Map をほかから参照していなければ、その場で更新します（インタープリター・ネイティブ・WASM）。大きな値を `c.set(c.get().push(x))` と更新すると、そのたびに複製します。
+
+詳しくは [ADR 0148](https://github.com/ks250206/shiki-lang/blob/main/specification/0148-shared-mutable-cells.md) にあります。
 
 ## 引数をパターンで受け取る
 

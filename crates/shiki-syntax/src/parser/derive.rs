@@ -164,6 +164,7 @@ impl Builder<'_> {
             no_alloc: false,
             generics: vec![],
             bounds: vec![],
+            equations: vec![],
             params,
             result: Some(result),
             effects: EffectRow::default(),
@@ -502,11 +503,48 @@ pub(super) fn auto_defaults(
 /// parameter, that a static call such as `T.default()` dispatches on.
 pub const STATIC_BOUNDS: &[&str] = &["Default", "Parse"];
 
+/// The traits of a module whose bounds need a witness: those that declare
+/// an associated function (`fn zero() -> Self`, #215), directly or through a
+/// supertrait (of this module or, by `imported`, of another).
+pub(super) fn static_traits(
+    traits: &[Trait],
+    imported: &dyn Fn(&str) -> bool,
+) -> std::collections::HashSet<String> {
+    let mut out: std::collections::HashSet<String> = traits
+        .iter()
+        .filter(|t| {
+            t.methods
+                .iter()
+                .any(|m| m.params.first().is_none_or(|(n, _)| n.text != "self"))
+        })
+        .map(|t| t.name.text.clone())
+        .collect();
+    loop {
+        let before = out.len();
+        for t in traits {
+            if t.supertraits
+                .iter()
+                .any(|s| out.contains(&s.text) || imported(&s.text))
+            {
+                out.insert(t.name.text.clone());
+            }
+        }
+        if out.len() == before {
+            return out;
+        }
+    }
+}
+
 /// Append the hidden witness parameters. A static impl method, which has no
 /// receiver to carry its type arguments, takes one for every type parameter
 /// of its impl; a free function takes one for every parameter with a static
 /// bound. They follow the declared parameters and never appear in source.
-pub(super) fn witnesses(traits: &[Trait], functions: &mut [Function], impls: &mut [Impl]) {
+pub(super) fn witnesses(
+    traits: &[Trait],
+    functions: &mut [Function],
+    impls: &mut [Impl],
+    static_trait: &dyn Fn(&str) -> bool,
+) {
     fn hidden(param: &Name) -> (Name, Type) {
         let string = Name {
             public: false,
@@ -524,8 +562,8 @@ pub(super) fn witnesses(traits: &[Trait], functions: &mut [Function], impls: &mu
     for f in functions.iter_mut().filter(|f| !f.extern_c) {
         let mut seen = vec![];
         for (param, bound) in &f.bounds {
-            if STATIC_BOUNDS.contains(&bound.text.as_str())
-                && !shadowed(&bound.text)
+            if (STATIC_BOUNDS.contains(&bound.text.as_str()) && !shadowed(&bound.text)
+                || static_trait(&bound.text))
                 && !seen.contains(&param.text)
             {
                 seen.push(param.text.clone());
@@ -538,9 +576,12 @@ pub(super) fn witnesses(traits: &[Trait], functions: &mut [Function], impls: &mu
         }
     }
     for imp in impls {
+        // A source trait's associated function (#215) also takes one
+        // witness per impl parameter, like `Default.default`.
         let static_standard = imp.interface.as_ref().is_some_and(|i| {
             matches!(i.text.as_str(), "Default" | "Parse" | "From" | "TryFrom")
                 && !shadowed(&i.text)
+                || static_trait(&i.text)
         });
         if !static_standard {
             continue;

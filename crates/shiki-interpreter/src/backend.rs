@@ -52,6 +52,9 @@ struct Lower<'a> {
     imports: HashMap<&'a str, usize>,
     pending: Vec<usize>,
     unsupported: Option<Diagnostic>,
+    /// The index of each synchronous function by name: a call to one names
+    /// its Rust function `f{i}` instead of matching the name (ADR 0156).
+    synchronous: HashMap<&'a str, usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -101,13 +104,6 @@ impl Checked<'_> {
                 "SHK-B001",
                 Span::default(),
                 "std.crypto requires the native interpreter",
-            ));
-        }
-        if let Some(operation) = self.program.operations.first() {
-            return Err(Diagnostic::new(
-                "SHK-B001",
-                operation.name.span,
-                "user effects require the interpreter",
             ));
         }
         Ok(())
@@ -296,6 +292,14 @@ impl Checked<'_> {
                 .map(|(i, _)| i)
                 .collect(),
             unsupported: None,
+            synchronous: self
+                .program
+                .functions
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| !f.asynchronous && !f.extern_c && !f.ghost)
+                .map(|(i, f)| (f.name.text.as_str(), i))
+                .collect(),
         };
         for e in &self.program.enums {
             for (v, _) in &e.variants {
@@ -309,6 +313,8 @@ impl Checked<'_> {
                 // one is callable by name for static dispatch (ADR 0104).
                 let hook = self.globals.hooks.get(&(std::ptr::from_ref(f) as usize));
                 if let Some(hook) = hook {
+                    // The hook comes first in `call`, so its name keeps the match.
+                    lower.synchronous.remove(hook.function().as_str());
                     writeln!(funcs, "{:?}=>{id}(a,d),", hook.function()).unwrap();
                 }
                 if hook.is_none_or(|h| h.receiver) {
@@ -367,6 +373,15 @@ impl Checked<'_> {
         }
         if let Some(error) = lower.unsupported {
             return Err(error);
+        }
+        // An operation used as a function value (ADR 0154).
+        for op in &self.program.operations {
+            writeln!(
+                funcs,
+                "{0:?}=>finish(perform({0:?},a,d.saturating_sub(1),{1:?})),",
+                op.name.text, op.name.span
+            )
+            .unwrap();
         }
         writeln!(out,r#"
 fn dispatch(n:&str,a:Vec<V>,d:usize)->V{{must(call(n,a,d))}}
@@ -1017,7 +1032,7 @@ impl Lower<'_> {
                 id if let Some(x) = self.checked.globals.fixed_limit(id) => {
                     lit(&Literal::Fixed(Box::new(x)))
                 }
-                id if self.reference(id) => {
+                id if self.reference(id) || self.checked.globals.operations.contains_key(id) => {
                     format!("V::NamedFn({id:?}.into())")
                 }
                 id => format!("V::variant({:?},vec![],{s:?})?", tag(id)),
@@ -1045,6 +1060,10 @@ impl Lower<'_> {
                     _ if self.locals.contains(id) => {
                         format!("Engine(d).apply(&{}.clone(),{args},{s:?})?", local(id))
                     }
+                    // A user effect operation (ADR 0154).
+                    _ if self.checked.globals.operations.contains_key(id) => {
+                        format!("perform({id:?},{args},d,{s:?})?")
+                    }
                     _ if let Some(runtime) = crate::standard::runtime(id) => {
                         format!("standard::{runtime}::call({id:?},&{args},{s:?})?")
                     }
@@ -1052,6 +1071,7 @@ impl Lower<'_> {
                         format!("with_console({args},d,{s:?})?")
                     }
                     "@static" => format!("hooks::static_call(&mut Engine(d),{args},{s:?})?"),
+                    "@cell" => format!("hooks::cell(&mut Engine(d),{args},{s:?})?"),
                     "@iterate" => format!("hooks::iterate({args},{s:?})?"),
                     "print" | "println" => {
                         format!("echo({args},{},false,d,{s:?})?", id == "println")
@@ -1112,9 +1132,10 @@ impl Lower<'_> {
                     | "BinaryHeap.max_by_key" => {
                         format!("queue::Queue::empty({id:?},&{args},{s:?})?.value()")
                     }
-                    _ if self.reference(id) => {
-                        format!("call({id:?},{args},d+1)?")
-                    }
+                    _ if self.reference(id) => match self.synchronous.get(id) {
+                        Some(i) => format!("f{i}({args},d+1)?"),
+                        None => format!("call({id:?},{args},d+1)?"),
+                    },
                     "Soa.new" | "Soa.with_capacity" | "Soa.from_array" | "Soa.from_columns" => {
                         format!("soa::Soa::construct({id:?},&{args},{s:?})?")
                     }
@@ -1204,6 +1225,15 @@ impl Lower<'_> {
                     self.expr(v),
                     n.text
                 )
+            }
+            // `Op.handle(body, handler)` for a user effect (ADR 0154).
+            Method(v, n, a)
+                if n.text == "handle"
+                    && let Var(op) = &v.kind
+                    && !self.locals.contains(&op.text)
+                    && self.checked.globals.operations.contains_key(&op.text) =>
+            {
+                format!("handle_op({:?},{},d,{s:?})?", op.text, self.args(a))
             }
             Method(v, n, a) => format!(
                 "method({},{:?},{},d,{s:?})?",

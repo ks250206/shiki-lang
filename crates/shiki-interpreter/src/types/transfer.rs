@@ -90,6 +90,9 @@ impl Globals<'_> {
                 | Ty::Soa(t) => pending.push((t, template, required)),
                 // Workers only share the synchronized handle. Its contents
                 // cross the lock by value, so even for Sync require only Send.
+                // A cell is unsynchronized shared state (ADR 0148): it
+                // stays with the task that created it.
+                Ty::Shared("Cell", _) => return false,
                 Ty::Shared(_, t) => pending.push((t, template, "Send")),
                 // Each permitted resource has its own synchronization. Other
                 // host handles stay local until audited for cross-thread use.

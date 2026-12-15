@@ -365,7 +365,7 @@ const INLINE_DEPTH: usize = 4;
 struct Compiler<'e> {
     env: &'e Env,
     // Fixed-width literals (`let b: U8 = 200`) stay in the evaluator.
-    literals: &'e HashMap<Span, Width>,
+    literals: &'e crate::types::SpanMap<Width>,
     locals: Vec<(&'e str, Reg)>,
     captures: Vec<(Source, Reg)>,
     guards: Vec<(Vec<String>, usize)>,
@@ -545,7 +545,7 @@ fn execute_template(tmpl: &Template, env: &mut Env, depth: usize) -> Option<Fall
 pub(super) fn run(
     expr: &Expr,
     env: &mut Env,
-    literals: &HashMap<Span, Width>,
+    literals: &crate::types::SpanMap<Width>,
     cache: &mut Cache,
     depth: usize,
 ) -> Option<Fallible<()>> {

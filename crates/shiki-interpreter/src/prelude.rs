@@ -361,6 +361,35 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
     for (name, signature) in statics(|n| Ty::Param(n.into())) {
         api.insert(name.into(), signature.to_string());
     }
+    // Cell[T] (ADR 0148): every operation performs State.
+    let state = |params: Vec<Ty>, result: Ty| {
+        let row = shiki_syntax::EffectRow {
+            labels: ["State".to_owned()].into(),
+            ..Default::default()
+        };
+        Ty::Function(params, Box::new(result), row).to_string()
+    };
+    let cell = Ty::Shared("Cell", param("T"));
+    api.insert(
+        "Cell.new".into(),
+        state(vec![Ty::Param("T".into())], cell.clone()),
+    );
+    for (name, params, result) in [
+        ("get", vec![], Ty::Param("T".into())),
+        ("set", vec![Ty::Param("T".into())], Ty::Unit),
+        (
+            "replace",
+            vec![Ty::Param("T".into())],
+            Ty::Param("T".into()),
+        ),
+        (
+            "update",
+            vec![Ty::pure_fn(vec![Ty::Param("T".into())], param("T"))],
+            Ty::Unit,
+        ),
+    ] {
+        api.insert(format!("{cell}.{name}"), state(params, result));
+    }
     let widths = || {
         Width::ALL
             .iter()
@@ -1357,6 +1386,7 @@ pub fn namespace_members(receiver: &str) -> &'static [&'static str] {
         "Task" => &["all", "join", "select", "sleep", "timeout"],
         "Channel" => &["new", "send", "recv", "select", "close"],
         "Atomic" => &["new", "load", "store", "compare_exchange", "fetch_add"],
+        "Cell" => &["new"],
         "Mutex" | "Semaphore" => &["new", "with"],
         "Dns" => &["resolve"],
         "Smtp" => &["send"],

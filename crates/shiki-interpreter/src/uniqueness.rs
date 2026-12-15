@@ -100,6 +100,18 @@ pub(crate) fn moves(program: &Program, definitions: &HashMap<Span, Span>) -> Has
     out
 }
 
+/// The parameter names of each runtime function, by the span of its name.
+pub(crate) fn parameter_names(
+    program: &Program,
+) -> crate::types::SpanMap<std::sync::Arc<[String]>> {
+    runtime_functions(program)
+        .map(|f| {
+            let names: Vec<String> = f.params.iter().map(|(n, _)| n.text.clone()).collect();
+            (f.name.span, names.into())
+        })
+        .collect()
+}
+
 fn runtime_functions(program: &Program) -> impl Iterator<Item = &Function> {
     program
         .functions

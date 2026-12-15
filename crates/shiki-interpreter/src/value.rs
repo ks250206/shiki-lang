@@ -27,6 +27,11 @@ pub enum Value {
     #[cfg(not(target_family = "wasm"))]
     Handle(&'static str, Arc<dyn std::any::Any + Send + Sync>),
     Closure(Arc<Closure>, Arc<HashMap<String, Value>>, usize),
+    /// A shared mutable cell (ADR 0148). Its payload holds only data (no
+    /// function, iterator or cell), so the heap stays acyclic.
+    /// `None` only after an `update` callback failed (the payload was moved
+    /// into the callback so that it can be updated in place).
+    Cell(Arc<std::sync::Mutex<Option<Value>>>),
     Iterator(Arc<Pipeline>, usize),
     Variant(String, Arc<[Value]>, usize),
     Record(String, Arc<BTreeMap<String, Value>>, usize),
@@ -561,6 +566,7 @@ impl fmt::Display for Value {
             #[cfg(not(target_family = "wasm"))]
             Self::Handle(name, _) => write!(f, "<{name}>"),
             Self::Closure(..) | Self::NamedFn(_) => f.write_str("<function>"),
+            Self::Cell(_) => f.write_str("<Cell>"),
             Self::Iterator(..) => f.write_str("<iterator>"),
             Self::Queue(queue, depth) => {
                 f.write_str(if queue.is_heap() {
@@ -719,11 +725,15 @@ fn overflow(span: Span) -> Diagnostic {
 }
 
 /// Nesting depth of a compound value before `SHK-R005` (ADR 0117). Native
-/// programs run on a thread whose stack holds this depth; the browser
-/// build keeps the smaller limit its fixed WebAssembly stack allows.
+/// programs run on a thread whose stack holds this depth. A WASI module
+/// keeps its linear-memory stack small for its hosts, which holds 10,000
+/// levels (ADR 0153); the browser build keeps the smaller limit its fixed
+/// WebAssembly stack allows.
 #[cfg(not(target_family = "wasm"))]
 pub const VALUE_DEPTH_LIMIT: usize = 100_000;
-#[cfg(target_family = "wasm")]
+#[cfg(target_os = "wasi")]
+pub const VALUE_DEPTH_LIMIT: usize = 10_000;
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 pub const VALUE_DEPTH_LIMIT: usize = 512;
 impl Value {
     #[inline]
@@ -737,7 +747,7 @@ impl Value {
             | Self::Iterator(_, d) => *d,
             #[cfg(not(target_family = "wasm"))]
             Self::Handle(..) => 0,
-            Self::Set(_) | Self::EnumSet(_) => 1,
+            Self::Set(_) | Self::EnumSet(_) | Self::Cell(_) => 1,
             Self::Map(_, d)
             | Self::EnumMap(_, d)
             | Self::Record(_, _, d)
