@@ -223,8 +223,20 @@ function deepen(value, part, span) {
 // local goes through share(), which drops the mark: the next update copies
 // again, as the interpreter does when the reference count exceeds one.
 const OWNED = Symbol("owned");
+// A record, tuple or variant built from a marked part is marked too: its
+// marked parts are reachable only through it (ADR 0171). Sharing it
+// shares those parts.
 function share(v) {
-  if (v !== null && typeof v === "object" && v[OWNED]) v[OWNED] = false;
+  if (v !== null && typeof v === "object" && v[OWNED]) {
+    v[OWNED] = false;
+    const parts = v.fields;
+    if (Array.isArray(parts)) for (const part of parts) share(part);
+    else if (parts !== undefined && v.name !== undefined) for (const key in parts) share(parts[key]);
+  }
+  return v;
+}
+function claim(v, parts) {
+  for (const part of parts) if (part !== null && typeof part === "object" && part[OWNED]) { v[OWNED] = true; break; }
   return v;
 }
 // A `fold` or `Cell.update` callback that only updates its first parameter
@@ -343,8 +355,11 @@ function assignPlaceOwned(value, path, item, span) {
   value[index] = inner;
   return deepen(value, inner, span);
 }
-function record(name, fields, span) { return aggregate({ name, fields }, Object.values(fields), span); }
-function variant(tag, fields, span) { return aggregate({ tag, fields }, fields, span); }
+function record(name, fields, span) {
+  const parts = Object.values(fields);
+  return claim(aggregate({ name, fields }, parts, span), parts);
+}
+function variant(tag, fields, span) { return claim(aggregate({ tag, fields }, fields, span), fields); }
 // Range and slice patterns (ADR 0118). A Char compares by code point.
 function within(value, lo, hi, inclusive) {
   const key = (x) => (typeof x === "string" ? x.codePointAt(0) : x);
@@ -536,7 +551,7 @@ function callHook(ctx, v, op, args, span, shape) {
   const fn = owner && HOOKS.get(owner + "|" + op);
   if (!fn) return builtinHook(ctx, v, op, args, span, shape);
   hookDepth++;
-  try { return fn(ctx, v, ...args); }
+  try { return share(fn(ctx, v, ...args)); }
   catch (e) {
     if (hookDepth === 1 && e instanceof RangeError && !e.code && /stack|recursion/i.test(e.message))
       fail(span, "SHK-R005", "call depth limit exceeded");
@@ -1242,7 +1257,10 @@ function childCursor(ctx, span) {
 function invoke(ctx, fn, span, ...args) {
   // Closures report the call site. Named functions check at their definition.
   if (ctx.depth >= CALL_LIMIT && fn[depth]) fail(span, "SHK-R005", "call depth limit exceeded");
-  return fn(ctx, ...args);
+  // What a callback returns may be stored anywhere: it keeps no marks,
+  // except the accumulator of a consuming callback (ADR 0158, 0171).
+  const result = fn(ctx, ...args);
+  return fn[CONSUMES] ? result : share(result);
 }
 function reduceNumbers(ctx, values, op, bits, dtype, span) {
   const sum = op === "sum";

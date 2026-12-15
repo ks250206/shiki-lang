@@ -132,6 +132,13 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         owned_pops: HashSet::new(),
         consuming: HashSet::new(),
         consumers: HashSet::new(),
+        last_uses: last_uses(program, checked),
+        sinks: HashSet::new(),
+        exempt: HashSet::new(),
+        linear: true,
+        hands: false,
+        borrowed: HashMap::new(),
+        program,
         defers: false,
         int_params: program
             .functions
@@ -351,6 +358,26 @@ struct Lower<'a> {
     consuming: HashSet<Span>,
     /// The spans of the callback closures whose sites are in `consuming`.
     consumers: HashSet<Span>,
+    /// Reads that are the last use of their binding (ADR 0171), except
+    /// spans that several reads of one name share.
+    last_uses: HashSet<Span>,
+    /// Expressions whose value is handed on whole: to a binding, a
+    /// direct call, a constructor or the function's result (ADR 0171). A
+    /// last use there keeps the ownership marks of the value.
+    sinks: HashSet<Span>,
+    /// Reads that do not let the value escape: the receiver of a query,
+    /// the base of a field access, an argument of a borrowed parameter.
+    exempt: HashSet<Span>,
+    /// Whether the body being lowered may hand marked values on: not in
+    /// generators, whose parameters every traversal reads again.
+    linear: bool,
+    /// Whether the result of the code being lowered goes to the direct
+    /// caller of a synchronous function, which may keep its marks.
+    hands: bool,
+    /// Which parameters of each function or method id only read fields
+    /// and queries (ADR 0171), by id.
+    borrowed: HashMap<String, Vec<bool>>,
+    program: &'a Program,
     /// Whether the function being lowered has a `defer`, which might read
     /// a local after a trap.
     defers: bool,
@@ -708,6 +735,166 @@ fn tail_uses<'e>(e: &'e Expr, name: &str, sites: &mut Vec<&'e Expr>) -> bool {
     }
 }
 
+/// Whether values of this type are JavaScript primitives, which carry no
+/// ownership mark (ADR 0171).
+fn primitive(ty: Option<&Ty>) -> bool {
+    matches!(
+        ty,
+        Some(
+            Ty::Int
+                | Ty::F64
+                | Ty::Bool
+                | Ty::Char
+                | Ty::String
+                | Ty::Unit
+                | Ty::Fixed(_)
+                | Ty::Narrow(_)
+        )
+    )
+}
+
+/// Builtin queries that return no reference to their receiver.
+fn query(ty: Option<&Ty>, method: &str) -> bool {
+    matches!(
+        method,
+        "len"
+            | "is_empty"
+            | "get"
+            | "get_or"
+            | "contains"
+            | "contains_key"
+            | "first"
+            | "last"
+            | "min"
+            | "max"
+            | "min_key"
+            | "max_key"
+    ) && matches!(ty, Some(Ty::Array(_) | Ty::Map(..) | Ty::Set(_)))
+}
+
+/// The variable at the root of `x` or of a chain of field accesses on it.
+fn field_root(e: &Expr) -> Option<&Name> {
+    match &e.kind {
+        ExprKind::Var(n) => Some(n),
+        ExprKind::Field(base, _) => field_root(base),
+        _ => None,
+    }
+}
+
+/// The last uses of bindings (ADR 0171), without a span that two reads
+/// of the same name share: code the parser writes may give several reads
+/// one span, and only one of them can be the last.
+fn last_uses(program: &Program, checked: &Checked<'_>) -> HashSet<Span> {
+    let mut reads: HashMap<(Span, String), usize> = HashMap::new();
+    let mut count = |e: &Expr| {
+        if let ExprKind::Var(n) = &e.kind {
+            *reads.entry((n.span, n.text.clone())).or_default() += 1;
+        }
+        false
+    };
+    let methods = program.impls.iter().flat_map(|i| &i.methods);
+    for f in program.functions.iter().chain(methods) {
+        let contracts = f.requires.iter().chain(&f.ensures).chain(&f.decreases);
+        for e in std::iter::once(&f.body).chain(contracts) {
+            e.any(&mut count);
+        }
+    }
+    let shared: HashSet<Span> = reads
+        .into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|((span, _), _)| span)
+        .collect();
+    let mut uses = checked.last_uses();
+    uses.retain(|s| !shared.contains(s));
+    uses
+}
+
+/// Which parameters of `f` its body reads only as the base of a field of
+/// a primitive type or of a query (ADR 0171). Nothing keeps or updates
+/// such a parameter, so a caller may lend it its value without clearing
+/// the value's marks. A lazy or asynchronous body may run after its caller
+/// has moved on, so none of its parameters are borrowed.
+fn borrowed(checked: &Checked<'_>, f: &Function) -> Vec<bool> {
+    f.params
+        .iter()
+        .map(|(p, _)| {
+            if f.asynchronous || f.generator {
+                return false;
+            }
+            let name = p.text.as_str();
+            let mut allowed = HashSet::new();
+            let mut uses = vec![];
+            let mut escapes = false;
+            let mut visit = |e: &Expr| {
+                match &e.kind {
+                    ExprKind::Var(n) if n.text == name => uses.push(n.span),
+                    ExprKind::Closure(c) if mentions(&c.body, name) > 0 => escapes = true,
+                    ExprKind::Field(..) if primitive(checked.type_at(e.span)) => {
+                        if let Some(root) = field_root(e).filter(|r| r.text == name) {
+                            allowed.insert(root.span);
+                        }
+                    }
+                    ExprKind::Method(base, m, _)
+                        if query(checked.type_at(base.span), &m.text)
+                            && checked.rewrite(base).is_none() =>
+                    {
+                        if let Some(root) = field_root(base).filter(|r| r.text == name) {
+                            allowed.insert(root.span);
+                        }
+                    }
+                    _ => {}
+                }
+                if checked.rewrite(e).is_some() && mentions(e, name) > 0 {
+                    escapes = true;
+                }
+                false
+            };
+            let contracts = f.requires.iter().chain(&f.ensures).chain(&f.decreases);
+            for e in std::iter::once(&f.body).chain(contracts) {
+                e.any(&mut visit);
+            }
+            !escapes && uses.iter().all(|s| allowed.contains(s))
+        })
+        .collect()
+}
+
+/// The span of the one read of `name` in `e`, when `e` mentions it once,
+/// outside any loop or closure, and declares no binding of that name.
+fn sole_read(e: &Expr, name: &str) -> Option<Span> {
+    if mentions(e, name) != 1 {
+        return None;
+    }
+    let mut read = None;
+    let blocked = e.any(&mut |x| match &x.kind {
+        ExprKind::While(..) | ExprKind::For(..) | ExprKind::Closure(_) => true,
+        ExprKind::Block(stmts, _) => stmts.iter().any(|st| match st {
+            Statement::Let { name: n, .. } => n.text == name,
+            Statement::Bind(p, ..) => p.bindings().iter().any(|n| n.text == name),
+            _ => false,
+        }),
+        ExprKind::Match(_, arms) => arms
+            .iter()
+            .any(|a| a.pattern.bindings().iter().any(|n| n.text == name)),
+        ExprKind::Var(n) if n.text == name => {
+            read = Some(n.span);
+            false
+        }
+        _ => false,
+    });
+    if blocked { None } else { read }
+}
+
+/// A pattern that only takes a value apart: bindings, wildcards, records
+/// and tuples. Each binding names a distinct part (ADR 0171).
+fn destructures(p: &Pattern) -> bool {
+    match &p.kind {
+        PatKind::Bind(_) | PatKind::Wild => true,
+        PatKind::Struct(_, fields, _) => fields.iter().all(|(_, q)| destructures(q)),
+        PatKind::Variant(n, items) => n.text == TUPLE && items.iter().all(destructures),
+        _ => false,
+    }
+}
+
 /// Whether `body` registers a `defer` anywhere.
 fn has_defer(body: &Expr) -> bool {
     body.any(&mut |x| matches!(&x.kind, ExprKind::Unary(op, _) if op == "defer"))
@@ -940,7 +1127,75 @@ impl Lower<'_> {
         {
             return Ok(id.clone());
         }
+        self.lend(e, later);
         self.expr(e)
+    }
+
+    /// Reads `e` without clearing its marks when it is a local or a field
+    /// of one that `later` does not mention: the read lets nothing escape
+    /// and nothing updates the value before it is used (ADR 0171).
+    fn lend(&mut self, e: &Expr, later: &[Expr]) {
+        if self.checked.rewrite(e).is_none()
+            && let Some(root) = field_root(e)
+            && self.locals.contains_key(&root.text)
+            && later.iter().all(|x| mentions(x, &root.text) == 0)
+        {
+            self.exempt.insert(e.span);
+        }
+    }
+
+    /// Whether the read of `n` at `span` keeps the marks of its value
+    /// (ADR 0171): it lets nothing escape, or it is the binding's last use
+    /// and hands the value on whole.
+    fn keeps(&self, n: &Name, span: Span) -> bool {
+        self.exempt.contains(&span)
+            || self.linear && self.sinks.contains(&span) && self.last_uses.contains(&n.span)
+    }
+
+    /// The arguments of a direct call of `id`, its receiver first for a
+    /// method: each one is handed to a parameter, and one that the callee
+    /// only borrows is lent instead (ADR 0171).
+    fn hand_args(&mut self, id: &str, args: &[&Expr]) {
+        let lent = self.borrowed_of(id);
+        for (i, arg) in args.iter().enumerate() {
+            self.sinks.insert(arg.span);
+            if lent.get(i).copied().unwrap_or(false) {
+                let later: Vec<Expr> = args[i + 1..].iter().map(|&a| a.clone()).collect();
+                self.lend(arg, &later);
+            }
+        }
+    }
+
+    /// The result of a call of source code at `span`: a value that may
+    /// carry ownership marks, which a use other than handing it on clears.
+    fn handed(&self, span: Span, call: String) -> String {
+        if self.sinks.contains(&span)
+            || self.exempt.contains(&span)
+            || primitive(self.checked.type_at(span))
+        {
+            call
+        } else {
+            format!("share({call})")
+        }
+    }
+
+    fn borrowed_of(&mut self, id: &str) -> Vec<bool> {
+        if let Some(found) = self.borrowed.get(id) {
+            return found.clone();
+        }
+        let f = if let Some(i) = id.strip_prefix('f').and_then(|i| i.parse::<usize>().ok()) {
+            self.declarations.get(i)
+        } else if let Some((i, j)) = id.strip_prefix('m').and_then(|r| r.split_once('_')) {
+            match (i.parse::<usize>(), j.parse::<usize>()) {
+                (Ok(i), Ok(j)) => self.program.impls.get(i).and_then(|m| m.methods.get(j)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let found = f.map(|f| borrowed(self.checked, f)).unwrap_or_default();
+        self.borrowed.insert(id.to_owned(), found.clone());
+        found
     }
 
     /// Whether `e` is a plain `Int` expression (ADR 0126).
@@ -1133,6 +1388,13 @@ impl Lower<'_> {
         self.host |= bindings::has_host(f);
         self.locals.clear();
         self.defers = has_defer(&f.body);
+        // A generator reads its parameters on every traversal, and a task
+        // result may be stored by the runtime: their values keep no marks.
+        self.linear = !f.generator;
+        self.hands = !f.generator && !f.asynchronous;
+        if self.hands {
+            self.sinks.insert(f.body.span);
+        }
         let params = self.params(f.params.iter().map(|(n, _)| n));
         // A generic function receives the display shapes of its type
         // parameters after its arguments (ADR 0123).
@@ -1301,6 +1563,11 @@ impl Lower<'_> {
     fn statement(&mut self, st: &Statement) -> Fallible<()> {
         match st {
             Statement::Bind(p, _, e) => {
+                // Taking a value apart hands each part to its binding
+                // (ADR 0171).
+                if destructures(p) {
+                    self.sinks.insert(e.span);
+                }
                 let value = self.expr(e)?;
                 let var = self.temp(e.span, value);
                 self.pattern(p, &var)?;
@@ -1318,6 +1585,7 @@ impl Lower<'_> {
                     self.module.line(name.span, format!("{kind} {id} = {rhs};"));
                     return Ok(());
                 }
+                self.sinks.insert(value.span);
                 let rhs = self.expr(value)?;
                 let id = self.bind(name);
                 if self.is_float(value) {
@@ -1379,6 +1647,17 @@ impl Lower<'_> {
                 } else {
                     self.temp(n.span, &id)
                 };
+                if index.is_none() && op == "=" {
+                    self.sinks.insert(e.span);
+                    // `x = x.m(..)`: the assignment ends the old value, so
+                    // the one read of `x` on its right-hand side is its last
+                    // use unless a `defer` could still read it (ADR 0171).
+                    if !self.defers
+                        && let Some(read) = sole_read(e, &n.text)
+                    {
+                        self.last_uses.insert(read);
+                    }
+                }
                 let mut rhs = self.expr(e)?;
                 let float = index.is_none()
                     && matches!(op, "+=" | "-=" | "*=" | "/=" | "%=")
@@ -1676,6 +1955,10 @@ impl Lower<'_> {
             // copied too.
             let int = self.unboxed.contains(&id);
             let float = self.floats.contains(&id);
+            if !self.owned.contains(&id) && !int && !float {
+                // The closure keeps another reference (ADR 0171).
+                self.module.line(s, format!("share({id});"));
+            }
             let id = if self.owned.contains(&id) || int || float {
                 let snapshot = self.fresh();
                 let value = if int || float {
@@ -1867,23 +2150,40 @@ impl Lower<'_> {
         if name.text == "to_f64" && args.is_empty() && self.is_int(base) {
             return Ok(format!("Number({})", self.int(base)?));
         }
+        // `unwrap` and `expect` hand on the payload of a value that is
+        // itself handed on (ADR 0171).
+        if matches!(name.text.as_str(), "unwrap" | "expect")
+            && self.sinks.contains(&span)
+            && matches!(
+                self.checked.type_at(base.span),
+                Some(Ty::Option(_) | Ty::Result(..))
+            )
+        {
+            self.sinks.insert(base.span);
+        }
+        // A method of source code receives its receiver and arguments as
+        // parameters (ADR 0171).
+        let target = {
+            let ty = match self.checked.rewrite(base) {
+                Some(replacement) => self.checked.type_at(replacement.span),
+                None => self.checked.type_at(base.span),
+            };
+            let op = name.text.as_str();
+            if shiki_interpreter::is_hook(op) {
+                ty.and_then(|t| self.checked.hook_owner(t))
+                    .and_then(|owner| self.methods.get(&(owner.as_str(), op)).cloned())
+            } else if let Some(Ty::Named(owner, _)) = ty {
+                self.methods.get(&(owner.as_str(), op)).cloned()
+            } else {
+                None
+            }
+        };
+        if let Some(id) = &target {
+            let parts: Vec<&Expr> = std::iter::once(base).chain(args).collect();
+            self.hand_args(id, &parts);
+        }
         // These builtin queries return no reference to their receiver.
-        let query = matches!(
-            name.text.as_str(),
-            "len"
-                | "is_empty"
-                | "get"
-                | "get_or"
-                | "contains"
-                | "contains_key"
-                | "first"
-                | "last"
-                | "min_key"
-                | "max_key"
-        ) && matches!(
-            self.checked.type_at(base.span),
-            Some(Ty::Array(_) | Ty::Map(..) | Ty::Set(_))
-        );
+        let query = query(self.checked.type_at(base.span), &name.text);
         let v = if query {
             self.unshared(base, args)?
         } else {
@@ -1909,7 +2209,7 @@ impl Lower<'_> {
                 && let Some(id) = self.methods.get(&(owner.as_str(), op)).cloned()
             {
                 self.use_method(&id, span);
-                return Ok(format!("{id}($ctx, {v}, {args})"));
+                return Ok(self.handed(span, format!("{id}($ctx, {v}, {args})")));
             }
             let shape = match op {
                 "@to_string" => match self.shape(ty) {
@@ -1928,7 +2228,7 @@ impl Lower<'_> {
             && let Some(id) = self.methods.get(&(owner.as_str(), op)).cloned()
         {
             self.use_method(&id, span);
-            return Ok(format!("{id}($ctx, {v}, {args})"));
+            return Ok(self.handed(span, format!("{id}($ctx, {v}, {args})")));
         }
         // Calls through trait bounds and trait objects (ADR 0080) retain the
         // runtime owner. Build the dispatch table in stable order and use
@@ -1971,7 +2271,7 @@ impl Lower<'_> {
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Ok(format!(
-                    "({{{fields}}})[{v}.tag ? 'variant:' + {v}.tag : 'record:' + {v}.name]($ctx, {v}, {args})"
+                    "share(({{{fields}}})[{v}.tag ? 'variant:' + {v}.tag : 'record:' + {v}.name]($ctx, {v}, {args}))"
                 ));
             }
         }
@@ -2377,12 +2677,14 @@ impl Lower<'_> {
                     } else if self.consuming.contains(&e.span) {
                         // Handed back to `fold` or `Cell.update` (ADR 0158).
                         id
-                    } else if self.owned.contains(&id) {
-                        format!("share({id})")
                     } else if self.unboxed.contains(&id) {
                         format!("big({id})")
-                    } else {
+                    } else if self.keeps(n, e.span) || primitive(self.checked.type_at(e.span)) {
                         id
+                    } else {
+                        // Another reference to the value: it is no longer
+                        // the only one (ADR 0171).
+                        format!("share({id})")
                     }
                 } else if name == "F64.PI" {
                     return Ok("Math.PI".into());
@@ -2444,6 +2746,21 @@ impl Lower<'_> {
                     }
                     _ => None,
                 };
+                // A function of source code receives its arguments as
+                // parameters; a constructor that is handed on hands on its
+                // parts (ADR 0171).
+                let tag = name.rsplit('.').next().unwrap();
+                if local.is_none()
+                    && let Some(&i) = self.functions.get(name)
+                {
+                    let parts: Vec<&Expr> = args.iter().collect();
+                    self.hand_args(&format!("f{i}"), &parts);
+                } else if local.is_none()
+                    && self.sinks.contains(&s)
+                    && self.variants.contains_key(tag)
+                {
+                    self.sinks.extend(args.iter().map(|a| a.span));
+                }
                 let a = if let Some(ints) = direct {
                     self.call_args(args, &ints)?
                 } else if matches!(name, "format" | "print" | "println" | "eprintln") {
@@ -2451,18 +2768,18 @@ impl Lower<'_> {
                 } else {
                     self.args(args)?
                 };
-                let tag = name.rsplit('.').next().unwrap();
                 if let Some(id) = local {
                     format!("invoke($ctx, {id}, {pos}, {a})")
                 } else if let Some(id) = self.reference(name, n.span) {
                     let callee = self.functions.get(name).map(|&i| &self.declarations[i]);
-                    match callee.and_then(|f| self.type_shapes(f, args)) {
+                    let call = match callee.and_then(|f| self.type_shapes(f, args)) {
                         Some(shapes) => format!("{id}($ctx, {a}, {shapes})"),
                         None => format!("{id}($ctx, {a})"),
-                    }
+                    };
+                    self.handed(s, call)
                 } else if let Some(id) = self.statics.get(name).cloned() {
                     self.use_method(&id, n.span);
-                    format!("{id}($ctx, {a})")
+                    format!("share({id}($ctx, {a}))")
                 } else if name == "@static" {
                     self.generic_statics = true;
                     format!("staticCall($ctx, {pos}, {a})")
@@ -2594,6 +2911,8 @@ impl Lower<'_> {
                 captures.sort_unstable();
                 let captures = captures.join(", ");
                 let outer_defers = std::mem::replace(&mut self.defers, has_defer(&c.body));
+                // The runtime may store what a closure returns.
+                let outer_hands = std::mem::replace(&mut self.hands, false);
                 let id = self.fresh();
                 let params = self.params(c.params.iter().map(|(n, _)| n));
                 self.module
@@ -2608,6 +2927,7 @@ impl Lower<'_> {
                 );
                 self.locals = saved;
                 self.defers = outer_defers;
+                self.hands = outer_hands;
                 if self.consumers.contains(&s) {
                     return Ok(format!("consuming({id})"));
                 }
@@ -2662,6 +2982,9 @@ impl Lower<'_> {
                         ordered.join(", ")
                     )
                 } else {
+                    if self.sinks.contains(&s) {
+                        self.sinks.extend(fields.iter().map(|(_, e)| e.span));
+                    }
                     let mut parts = vec![];
                     for (field, expr) in fields {
                         parts.push(format!("[{}]: {}", quote(&field.text), self.expr(expr)?));
@@ -2702,7 +3025,17 @@ impl Lower<'_> {
             Field(v, n) if matches!(self.checked.type_at(v.span), Some(Ty::Soa(_))) => {
                 format!("soaColumn({}, {})", self.expr(v)?, quote(&n.text))
             }
-            Field(v, n) => format!("{}.fields[{}]", self.expr(v)?, quote(&n.text)),
+            // Taking a field out of a value keeps the value's marks; the
+            // field itself is another reference to the part (ADR 0171).
+            Field(v, n) => {
+                self.exempt.insert(v.span);
+                let code = format!("{}.fields[{}]", self.expr(v)?, quote(&n.text));
+                if self.exempt.contains(&s) || primitive(self.checked.type_at(s)) {
+                    code
+                } else {
+                    format!("share({code})")
+                }
+            }
             Unary(op, v) if op == "yield" => {
                 let value = self.expr(v)?;
                 self.module.line(s, format!("yield {value};"));
@@ -2813,6 +3146,11 @@ impl Lower<'_> {
                         self.statement(st)?;
                     }
                 }
+                if let Some(tail) = tail
+                    && self.sinks.contains(&s)
+                {
+                    self.sinks.insert(tail.span);
+                }
                 let value = self.optional(tail.as_deref())?;
                 if cleanups.is_empty() {
                     self.locals = saved;
@@ -2837,6 +3175,10 @@ impl Lower<'_> {
                 return Ok(result);
             }
             If(cond, yes, no) => {
+                if self.sinks.contains(&s) {
+                    self.sinks.insert(yes.span);
+                    self.sinks.extend(no.iter().map(|n| n.span));
+                }
                 let test = self.expr(cond)?;
                 let result = self.fresh();
                 self.module.line(s, format!("let {result}; if ({test}) {{"));
@@ -2847,6 +3189,9 @@ impl Lower<'_> {
                 return Ok(result);
             }
             Match(v, arms) => {
+                if self.sinks.contains(&s) {
+                    self.sinks.extend(arms.iter().map(|a| a.body.span));
+                }
                 let value = self.expr(v)?;
                 let var = self.temp(s, value);
                 let result = self.fresh();
@@ -2876,11 +3221,19 @@ impl Lower<'_> {
                 return Ok(result);
             }
             Try(v) => {
+                if self.sinks.contains(&s) {
+                    self.sinks.insert(v.span);
+                }
                 let value = self.expr(v)?;
                 self.module.line(s,format!("if ({value}.tag === 'Err' || {value}.tag === 'None') {{ $result = {value}; break $exit; }}"));
                 format!("{value}.fields[0]")
             }
             Return(v) => {
+                if self.hands
+                    && let Some(v) = v
+                {
+                    self.sinks.insert(v.span);
+                }
                 let value = self.optional(v.as_deref())?;
                 self.module
                     .line(s, format!("$result = {value}; break $exit;"));

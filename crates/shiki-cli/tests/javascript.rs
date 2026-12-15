@@ -156,6 +156,50 @@ fn consuming_callbacks_grow_in_linear_time() {
 }
 
 #[test]
+#[ignore = "requires Node.js 24"]
+fn handed_records_update_in_place() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("lru.shiki"),
+        "import std.collections as c
+struct Log { lines: Array[Int], total: Int }
+fn add(log: Log, n: Int) -> Log {
+  let Log { lines, total } = log
+  let mut lines = lines
+  lines = lines.push(n)
+  Log { lines, total: total + n }
+}
+fn size(log: Log) -> Int { log.lines.len() }
+fn main() -> Result[Unit, String] effects { Console } {
+  let mut m = c.lru_cache[Int, Int](20000)?
+  for i in 0..<20000 { m = m.put(i, i) }
+  let mut hits = 0
+  for i in 0..<20000 {
+    let (hit, touched) = m.get(i)
+    m = touched.put(i + 20000, i)
+    if hit.is_some() && m.len() > 0 { hits += 1 }
+  }
+  let mut log = Log { lines: [], total: 0 }
+  for i in 0..<100000 {
+    log = add(log, i)
+    if size(log) < 0 { return Err(\"never\") }
+  }
+  println((m.len(), hits, size(log), log.total))
+  Ok(())
+}
+",
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    let out = success(cli(dir, &["run", "lru.shiki", "--target", "js"]));
+    assert_eq!(out, "(20000, 1, 100000, 4999950000)\n");
+    // Well under a second in a release build (#240); copying the maps of
+    // the cache on every `put` took minutes.
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}
+
+#[test]
 fn deterministic_standalone_build_and_package() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
@@ -367,6 +411,7 @@ fn compare_execution_and_trap_spans() {
         "trait-method-names",
         "generic-traits",
         "consuming-callbacks",
+        "handed-values",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
