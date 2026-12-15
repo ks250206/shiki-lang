@@ -1,0 +1,58 @@
+// grad, value_and_grad and hvp over a struct or tuple of parameters
+// (#222, ADR 0165). JavaScript has no grad, so this fixture is compared on
+// the interpreter, native and WASM only.
+struct Layer { w: Tensor[F64, 2, 2], b: Tensor[F64, 2] }
+
+struct Model {
+  layer: Layer,
+  scale: F64,
+  extra: Array[F64],
+  pair: (F64, Tensor[F32, 1]),
+}
+
+fn loss(m: Model) -> F64 {
+  let x = Tensor[F64, 1, 2]([1.0, 2.0])
+  let h = x.matmul(m.layer.w).add_bias(m.layer.b).map(fn(v: F64) { v.tanh() })
+  let s = m.extra[0] * m.extra[1]
+  h.sum() * m.scale + s * s + m.pair.0 * m.pair.1.sum()
+}
+
+fn step(m: Model, g: Model, lr: F64) -> Model {
+  Model {
+    layer: Layer { w: m.layer.w - g.layer.w * lr, b: m.layer.b - g.layer.b * lr },
+    scale: m.scale - g.scale * lr,
+    extra: [m.extra[0] - g.extra[0] * lr, m.extra[1] - g.extra[1] * lr],
+    pair: (m.pair.0 - g.pair.0 * lr, m.pair.1 - g.pair.1 * lr),
+  }
+}
+
+fn main() effects { Console } {
+  let mut m = Model {
+    layer: Layer { w: Tensor[F64, 2, 2]([0.1, -0.2, 0.3, 0.4]), b: Tensor[F64, 2]([0.0, 0.5]) },
+    scale: 2.0,
+    extra: [1.5, -1.0],
+    pair: (3.0, Tensor[F32, 1]([0.25])),
+  }
+  match m.value_and_grad(loss) {
+    Ok((l, g)) => {
+      println(l)
+      println(g)
+    },
+    Err(e) => println(e),
+  }
+  for _ in 0..<5 {
+    match m.grad(loss) {
+      Ok(g) => {
+        m = step(m, g, 0.05)
+      },
+      Err(e) => println(e),
+    }
+  }
+  println(loss(m))
+  println(m.hvp(loss, m))
+  println((1.0, [2.0, 3.0]).grad(fn(q: (F64, Array[F64])) { q.0 * q.1[0] * q.1[1] }))
+  // Each array of the direction matches its parameter, not only the total.
+  let q = ([1.0], [2.0, 3.0])
+  let f = fn(q: (Array[F64], Array[F64])) { q.0[0] * q.1[0] * q.1[1] }
+  println((q.hvp(f, ([10.0], [20.0, 30.0])).is_ok(), q.hvp(f, ([10.0, 20.0], [30.0]))))
+}

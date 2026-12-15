@@ -32,8 +32,16 @@ fn discard(signal: bool, value: &Value) {
 }
 
 enum Job {
-    Call { callee: Name, args: Vec<Value> },
-    Group { tasks: Vec<Task>, select: bool },
+    Call {
+        callee: Name,
+        args: Vec<Value>,
+    },
+    /// `Task.join`, `Task.select` or `Task.zip` (`tuple`, ADR 0166).
+    Group {
+        tasks: Vec<Task>,
+        select: bool,
+        tuple: bool,
+    },
     Guarded(Value, Box<Task>),
     Update(Value, Value),
     Handled(Box<Task>, Vec<(String, Value)>),
@@ -62,13 +70,14 @@ impl Vm<'_> {
                 bindings.push((operation.to_string(), self.expr(expr, env)?));
             }
             Job::Handled(Box::new(task), bindings)
-        } else if matches!(n.text.as_str(), "Task.join" | "Task.select") {
+        } else if matches!(n.text.as_str(), "Task.join" | "Task.select" | "Task.zip") {
             Job::Group {
                 tasks: args
                     .iter()
                     .map(|e| self.prepare(e, env))
                     .collect::<Result<_, _>>()?,
                 select: n.text == "Task.select",
+                tuple: n.text == "Task.zip",
             }
         } else if matches!(n.text.as_str(), "Mutex.with" | "Semaphore.with") {
             let gate = self.expr(&args[0], env)?;
@@ -96,6 +105,42 @@ impl Vm<'_> {
             job,
             span: expr.span,
         })
+    }
+
+    /// The task of one `Task.all` item: a call of the named worker, or the
+    /// task that the body of a worker closure names (ADR 0170). The
+    /// closure's arguments are evaluated here, in the task that runs
+    /// `Task.all`.
+    fn worker_task(&mut self, worker: &Value, item: Value, span: Span) -> Fallible<Task> {
+        match worker {
+            Value::NamedFn(name) => Ok(Task {
+                span,
+                job: Job::Call {
+                    callee: Name {
+                        text: name.clone(),
+                        span,
+                        public: false,
+                    },
+                    args: vec![item],
+                },
+            }),
+            Value::Closure(c, captures, _) => {
+                let ExprKind::Block(_, Some(task)) = &c.body.kind else {
+                    unreachable!("checked worker closure")
+                };
+                let mut env: Env = Vec::with_capacity(2);
+                if !captures.is_empty() {
+                    env.push(ScopeFrame::shared(Arc::clone(captures)));
+                }
+                env.push(ScopeFrame::Args(Names::Closure(Arc::clone(c)), vec![item]));
+                match self.prepare(task, &mut env) {
+                    Ok(task) => Ok(task),
+                    Err(Exit::Trap(error)) => Err(error),
+                    Err(_) => unreachable!("checked worker closure"),
+                }
+            }
+            _ => unreachable!("checked Task.all worker"),
+        }
     }
 
     fn substitute(&mut self, operation: &str, args: Vec<Value>, span: Span) -> Fallible<Value> {
@@ -160,7 +205,11 @@ impl Vm<'_> {
         }
         let signal = t.waits_for_signal();
         let value = match t.job {
-            Job::Group { tasks, select } => self.group(tasks, select, t.span)?,
+            Job::Group {
+                tasks,
+                select,
+                tuple,
+            } => self.group(tasks, select, tuple, t.span)?,
             Job::Handled(task, handlers) => {
                 let base = self.handlers.len();
                 self.handlers.extend(handlers);
@@ -216,8 +265,7 @@ impl Vm<'_> {
                     })?;
                     return Err(self.control.cli_exit(code, t.span));
                 } else if callee.text == "Task.all" {
-                    let [Value::Array(items, _), limit, Value::NamedFn(worker)] = args.as_slice()
-                    else {
+                    let [Value::Array(items, _), limit, worker] = args.as_slice() else {
                         unreachable!("checked Task.all arguments")
                     };
                     let limit = usize::try_from(limit.integer())
@@ -228,21 +276,14 @@ impl Vm<'_> {
                         })?;
                     let mut output = Vec::with_capacity(items.len());
                     for chunk in items.chunks(limit) {
+                        // A closure worker names the task of each item. It is
+                        // applied just before its chunk starts (ADR 0170).
                         let tasks = chunk
                             .iter()
-                            .map(|item| Task {
-                                span: t.span,
-                                job: Job::Call {
-                                    callee: Name {
-                                        text: worker.clone(),
-                                        span: t.span,
-                                        public: false,
-                                    },
-                                    args: vec![item.clone()],
-                                },
-                            })
-                            .collect();
-                        let Value::Array(values, _) = self.group(tasks, false, t.span)? else {
+                            .map(|item| self.worker_task(worker, item.clone(), t.span))
+                            .collect::<Fallible<_>>()?;
+                        let Value::Array(values, _) = self.group(tasks, false, false, t.span)?
+                        else {
                             unreachable!()
                         };
                         output.extend(values.iter().cloned());
@@ -380,7 +421,13 @@ impl Vm<'_> {
         }
     }
 
-    fn group(&mut self, mut tasks: Vec<Task>, select: bool, span: Span) -> Fallible<Value> {
+    fn group(
+        &mut self,
+        tasks: Vec<Task>,
+        select: bool,
+        tuple: bool,
+        span: Span,
+    ) -> Fallible<Value> {
         // A binary tree used to be limited to depth five. Bound the product
         // instead, so wider groups cannot multiply the old 32-worker limit.
         let width = tasks.len();
@@ -397,8 +444,10 @@ impl Vm<'_> {
         let handlers = &self.handlers;
         let error = || Diagnostic::new("SHK-R010", span, "task worker failed");
         let winner = AtomicUsize::new(usize::MAX);
-        let run = |i, t| {
-            let mut out = vec![];
+        // Output streams in argument order while the tasks run (ADR 0166).
+        let relay = Relay::new(width);
+        let relay = &relay;
+        let run = |i: usize, t, out: &mut dyn Write| {
             let mut vm = Vm {
                 globals,
                 captures,
@@ -411,7 +460,7 @@ impl Vm<'_> {
                 control: control.clone(),
                 cells: None,
                 widgets: None,
-                out: &mut out,
+                out,
                 numeric_cache: std::collections::HashMap::new(),
                 constants: Default::default(),
                 envs: Vec::new(),
@@ -430,21 +479,35 @@ impl Vm<'_> {
             } else if res.is_err() {
                 stop.get_or_init(Instant::now);
             }
-            (res, out)
+            // Before the change that wakes the parent.
+            relay.finish(i);
+            res
         };
         let running = &AtomicUsize::new(0);
+        let out = &mut *self.out;
+        let mut written = Ok(());
         let jobs = std::thread::scope(|s| -> Fallible<_> {
-            let last = tasks.pop().expect("checked join arity");
+            let mut tasks = tasks.into_iter();
+            let first = tasks.next().expect("checked join arity");
             let mut children = Vec::with_capacity(width - 1);
             let waits = &control.waits;
-            for (i, task) in tasks.into_iter().enumerate() {
+            for (i, task) in tasks.enumerate() {
+                let i = i + 1;
                 waits.spawned();
                 running.fetch_add(1, Ordering::SeqCst);
                 let worker = std::thread::Builder::new()
                     .spawn_scoped(s, move || {
                         // Also on a panic, so the parent's wait ends.
                         let _done = Finished(waits, running);
-                        run(i, task)
+                        run(
+                            i,
+                            task,
+                            &mut Streamed {
+                                relay,
+                                waits,
+                                index: i,
+                            },
+                        )
                     })
                     .map_err(|_| {
                         drop(Finished(waits, running));
@@ -454,25 +517,38 @@ impl Vm<'_> {
                     })?;
                 children.push(worker);
             }
-            let current = run(width - 1, last);
+            // The first task leads the output: it writes through directly.
+            let current = run(0, first, &mut *out);
+            // Waiting for children is not progress (ADR 0136); their output
+            // in order is not either, but the parent writes it as it comes.
+            loop {
+                let ready = relay.take_ready();
+                if written.is_ok() && !ready.is_empty() {
+                    written = out.write_all(&ready).and_then(|()| out.flush());
+                }
+                if running.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                waits.wait_until(|| running.load(Ordering::SeqCst) == 0 || relay.has_ready());
+            }
+            let ready = relay.take_ready();
+            if written.is_ok() && !ready.is_empty() {
+                written = out.write_all(&ready);
+            }
             let mut results = Vec::with_capacity(width);
-            // Waiting for children is not progress (ADR 0136).
-            waits.wait_until(|| running.load(Ordering::SeqCst) == 0);
+            results.push(current);
             let joined: Vec<_> = children.into_iter().map(|child| child.join()).collect();
             for child in joined {
                 results.push(child.map_err(|_| error())?);
             }
-            results.push(current);
             Ok(results)
         })?;
+        written.map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
         let mut values = Vec::with_capacity(width);
         let mut kept = Vec::with_capacity(width);
         let mut failure: Option<Diagnostic> = None;
         let first = winner.load(Ordering::Acquire);
-        for (i, (result, bytes)) in jobs.into_iter().enumerate() {
-            self.out
-                .write_all(&bytes)
-                .map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
+        for (i, result) in jobs.into_iter().enumerate() {
             match result {
                 Ok(value) if !select || i == first => {
                     kept.push(signals[i]);
@@ -499,8 +575,97 @@ impl Vm<'_> {
                 values.insert(0, Value::Lit(Literal::Int(first as i64)));
                 Value::variant(TUPLE, values, span)
             }
+            None if tuple => Value::variant(TUPLE, values, span),
             None => Value::array(values, span),
         }
+    }
+}
+
+/// The output of a task group in argument order while its tasks run
+/// (ADR 0166). The first unfinished task leads: its output is ready for the
+/// parent to write at once. Every later task buffers until all tasks before
+/// it have finished, so the bytes are those of running the tasks one after
+/// another.
+struct Relay {
+    state: std::sync::Mutex<RelayState>,
+}
+
+struct RelayState {
+    head: usize,
+    done: Vec<bool>,
+    pending: Vec<Vec<u8>>,
+    ready: Vec<u8>,
+}
+
+impl Relay {
+    fn new(width: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(RelayState {
+                head: 0,
+                done: vec![false; width],
+                pending: vec![vec![]; width],
+                ready: vec![],
+            }),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, RelayState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the bytes are ready for the parent.
+    fn write(&self, index: usize, bytes: &[u8]) -> bool {
+        let mut state = self.state();
+        if index == state.head {
+            state.ready.extend_from_slice(bytes);
+            true
+        } else {
+            state.pending[index].extend_from_slice(bytes);
+            false
+        }
+    }
+
+    fn finish(&self, index: usize) {
+        let mut guard = self.state();
+        let state = &mut *guard;
+        state.done[index] = true;
+        while state.head < state.done.len() && state.done[state.head] {
+            state.head += 1;
+            if let Some(next) = state.pending.get_mut(state.head) {
+                state.ready.append(next);
+            }
+        }
+    }
+
+    fn has_ready(&self) -> bool {
+        !self.state().ready.is_empty()
+    }
+
+    fn take_ready(&self) -> Vec<u8> {
+        std::mem::take(&mut self.state().ready)
+    }
+}
+
+/// The output of a task on a worker thread.
+struct Streamed<'a> {
+    relay: &'a Relay,
+    waits: &'a crate::host::Waits,
+    index: usize,
+}
+
+impl Write for Streamed<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.relay.write(self.index, buf) {
+            // Wake the parent, which writes the output in order.
+            self.waits.progress();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

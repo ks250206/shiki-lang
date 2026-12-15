@@ -4,7 +4,7 @@
 use crate::science::{self, Data};
 use crate::tensor::{self, Kernel};
 use crate::{operations::Operations, value::Value as V};
-use shiki_syntax::{Literal, Numeric, Span, TUPLE};
+use shiki_syntax::{Fallible, Literal, Numeric, Span, TUPLE};
 use std::cell::RefCell;
 
 const MAX_INPUTS: usize = 65_536;
@@ -959,57 +959,47 @@ pub(super) fn differentiate<M: Operations>(
         return bad(NESTED);
     }
     let offset = parent.map_or(0, |(n, _)| n);
-    let len = match base {
-        V::Array(xs, _) => xs.len(),
-        V::Data(t) => t.values.len(),
-        _ => 1,
-    };
+    // A struct or tuple of parameters is differentiated as the sequence of
+    // its scalars, field by field in name order (ADR 0165).
+    let mut values = vec![];
+    let mut nodes = vec![];
+    let mut shape = vec![];
+    leaves(base, &mut |leaf| {
+        shape.push(leaf.values.len());
+        values.extend_from_slice(&leaf.values);
+        nodes.extend(leaf.nodes);
+    });
+    let len = values.len();
     if len > MAX_INPUTS {
         return bad("gradient input exceeds 65536 elements");
     }
+    if !values.iter().all(|x| x.is_finite()) {
+        return bad(NONFINITE);
+    }
     let inputs = offset + len;
-    let point = match base {
-        V::Data(t) => {
-            if !t.values.iter().all(|x| x.is_finite()) {
-                return bad(NONFINITE);
-            }
-            science::tracked(
-                t.spec.clone(),
-                t.values.clone(),
-                Some((offset..inputs).collect()),
-            )
-        }
-        V::Array(xs, _) => {
-            if !xs.iter().all(|v| v.float().unwrap().is_finite()) {
-                return bad(NONFINITE);
-            }
-            V::array(
-                xs.iter()
-                    .enumerate()
-                    .map(|(i, v)| V::Tracked(v.float().unwrap(), offset + i))
-                    .collect(),
-                span,
-            )?
-        }
-        _ => {
-            let x = base.float().unwrap();
-            if !x.is_finite() {
-                return bad(NONFINITE);
-            }
-            V::Tracked(x, offset)
-        }
-    };
+    let mut next = offset;
+    let point = rebuild(base, span, &mut |leaf| {
+        let start = next;
+        next += leaf.len;
+        Leaf::tracked(leaf, start, span)
+    })?;
     let direction = if higher {
         let tangent = match args.get(1) {
             None => vec![1.],
-            Some(V::Data(t)) => t.values.clone(),
-            Some(V::Array(xs, _)) => {
-                if xs.len() != len {
+            Some(direction) => {
+                // Each leaf of the direction matches the parameter's leaf,
+                // not only the total length.
+                let mut tangent = vec![];
+                let mut lengths = vec![];
+                leaves(direction, &mut |leaf| {
+                    lengths.push(leaf.values.len());
+                    tangent.extend_from_slice(&leaf.values)
+                });
+                if lengths != shape {
                     return bad("direction length mismatch");
                 }
-                xs.iter().map(|v| v.float().unwrap()).collect()
+                tangent
             }
-            Some(x) => vec![x.float().unwrap()],
         };
         if !tangent.iter().all(|x| x.is_finite()) {
             return bad(NONFINITE);
@@ -1043,27 +1033,23 @@ pub(super) fn differentiate<M: Operations>(
         Ok(g) => g[offset..].iter().map(|v| v.unwrap_or(0.)).collect(),
         Err(e) => return bad(e),
     };
-    if let V::Data(t) = base {
-        let Numeric::Tensor(dtype, _) = t.spec else {
-            unreachable!()
-        };
-        if !gradient
-            .iter()
-            .all(|&x| science::round(dtype, x).is_finite())
-        {
-            return bad(NONFINITE);
+    let mut position = 0;
+    let mut rounded = true;
+    leaves(base, &mut |leaf| {
+        if let Some(dtype) = leaf.dtype {
+            let part = &gradient[position..position + leaf.len];
+            rounded &= part.iter().all(|&x| science::round(dtype, x).is_finite());
         }
+        position += leaf.len;
+    });
+    if !rounded {
+        return bad(NONFINITE);
     }
     let value = op == "value_and_grad";
     if parent.is_some() {
-        let base = match base {
-            V::Array(xs, _) => xs.iter().map(node).collect(),
-            V::Data(data) => data.nodes.clone().unwrap_or_else(|| vec![CONSTANT; len]),
-            _ => vec![node(base)],
-        };
         let child = Nested {
             tape,
-            base,
+            base: nodes,
             root,
             value,
         };
@@ -1078,26 +1064,128 @@ pub(super) fn differentiate<M: Operations>(
             float(x)
         }
     };
-    let grad = match base {
-        V::Data(t) => science::tracked(
-            t.spec.clone(),
-            gradient,
-            parent.map(|_| (offset..inputs).collect()),
-        ),
-        V::Array(..) => V::array(
-            gradient
-                .into_iter()
-                .enumerate()
-                .map(|(i, x)| wrap(x, i))
-                .collect(),
-            span,
-        )?,
-        _ => wrap(gradient[0], 0),
-    };
+    let mut next = 0;
+    let grad = rebuild(base, span, &mut |leaf| {
+        let start = next;
+        next += leaf.len;
+        let part = gradient[start..next].to_vec();
+        match leaf.dtype {
+            Some(_) => Ok(science::tracked(
+                leaf.spec.clone().unwrap(),
+                part,
+                parent.map(|_| (offset + start..offset + next).collect()),
+            )),
+            None if leaf.array => V::array(
+                part.into_iter()
+                    .enumerate()
+                    .map(|(i, x)| wrap(x, start + i))
+                    .collect(),
+                span,
+            ),
+            None => Ok(wrap(part[0], start)),
+        }
+    })?;
     let result = if value {
         V::variant(TUPLE, vec![wrap(y, len), grad], span)?
     } else {
         grad
     };
     Ok(V::variant("Ok", vec![result], span)?)
+}
+
+/// One differentiable part of a gradient input: an F64, an `Array[F64]` or
+/// a tensor, with its values and their tape nodes.
+struct Leaf {
+    values: Vec<f64>,
+    nodes: Vec<usize>,
+    len: usize,
+    array: bool,
+    dtype: Option<shiki_syntax::Dtype>,
+    spec: Option<Numeric>,
+}
+
+impl Leaf {
+    fn of(v: &V) -> Leaf {
+        match v {
+            V::Data(t) => Leaf {
+                len: t.values.len(),
+                values: t.values.clone(),
+                nodes: t
+                    .nodes
+                    .clone()
+                    .unwrap_or_else(|| vec![CONSTANT; t.values.len()]),
+                array: false,
+                dtype: match t.spec {
+                    Numeric::Tensor(dtype, _) => Some(dtype),
+                    _ => unreachable!("checked gradient input"),
+                },
+                spec: Some(t.spec.clone()),
+            },
+            V::Array(xs, _) => Leaf {
+                len: xs.len(),
+                values: xs.iter().map(|v| v.float().unwrap()).collect(),
+                nodes: xs.iter().map(node).collect(),
+                array: true,
+                dtype: None,
+                spec: None,
+            },
+            _ => Leaf {
+                len: 1,
+                values: vec![v.float().unwrap()],
+                nodes: vec![node(v)],
+                array: false,
+                dtype: None,
+                spec: None,
+            },
+        }
+    }
+
+    /// The leaf with its scalars recorded as tape inputs `start..`.
+    fn tracked(leaf: &Leaf, start: usize, span: Span) -> Fallible<V> {
+        let ids = start..start + leaf.len;
+        Ok(match &leaf.spec {
+            Some(spec) => science::tracked(spec.clone(), leaf.values.clone(), Some(ids.collect())),
+            None if leaf.array => V::array(
+                leaf.values
+                    .iter()
+                    .zip(ids)
+                    .map(|(&x, i)| V::Tracked(x, i))
+                    .collect(),
+                span,
+            )?,
+            None => V::Tracked(leaf.values[0], start),
+        })
+    }
+}
+
+/// Visit the leaves of a gradient input in order: the fields of a struct
+/// by name, the items of a tuple by position.
+fn leaves(v: &V, visit: &mut dyn FnMut(Leaf)) {
+    match v {
+        V::Record(_, fields, _) => fields.values().for_each(|f| leaves(f, visit)),
+        V::Variant(tag, items, _) if tag == TUPLE => items.iter().for_each(|x| leaves(x, visit)),
+        _ => visit(Leaf::of(v)),
+    }
+}
+
+/// A value of the same shape as `v` with each leaf replaced, in the order
+/// of [`leaves`].
+fn rebuild(v: &V, span: Span, replace: &mut dyn FnMut(&Leaf) -> Fallible<V>) -> Fallible<V> {
+    match v {
+        V::Record(name, fields, _) => {
+            let mut out = std::collections::BTreeMap::new();
+            for (k, f) in fields.iter() {
+                out.insert(k.clone(), rebuild(f, span, replace)?);
+            }
+            V::record(name, out, span)
+        }
+        V::Variant(tag, items, _) if tag == TUPLE => {
+            let items = items
+                .iter()
+                .map(|x| rebuild(x, span, replace))
+                .collect::<Fallible<Vec<_>>>()?;
+            V::variant(TUPLE, items, span)
+        }
+        _ => replace(&Leaf::of(v)),
+    }
 }

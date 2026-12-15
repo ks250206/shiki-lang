@@ -474,3 +474,110 @@ fn tensor_pullbacks_match_first_and_second_centered_differences() {
     .unwrap();
     assert!(run("let t=Tensor[F64,1]([1.0]).row_sum()").is_err());
 }
+
+fn run_program(src: &str) -> Fallible<String> {
+    let program = parse(src)?;
+    let mut out = vec![];
+    check(&program)?.run(&mut out)?;
+    Ok(String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn struct_parameters_differentiate_field_by_field() {
+    // ADR 0165: one grad over a struct equals one grad per field.
+    let out = run_program(
+        r#"
+struct Layer { w: Tensor[F64, 2, 2], b: Tensor[F64, 2] }
+struct Model { layer: Layer, scale: F64, extra: Array[F64], pair: (F64, Tensor[F32, 1]) }
+
+fn loss(m: Model) -> F64 {
+  let x = Tensor[F64, 1, 2]([1.0, 2.0])
+  let h = x.matmul(m.layer.w).add_bias(m.layer.b).tanh()
+  let s = m.extra[0] * m.extra[1]
+  h.sum() * m.scale + s * s + m.pair.0 * m.pair.1.sum()
+}
+
+fn main() effects { Console } {
+  let m = Model {
+    layer: Layer { w: Tensor[F64, 2, 2]([0.1, -0.2, 0.3, 0.4]), b: Tensor[F64, 2]([0.0, 0.5]) },
+    scale: 2.0,
+    extra: [1.5, -1.0],
+    pair: (3.0, Tensor[F32, 1]([0.25])),
+  }
+  let (l, g) = m.value_and_grad(loss).unwrap()
+  assert l == loss(m)
+  let gw = m.layer.w.grad(fn(w: Tensor[F64, 2, 2]) { loss(Model { layer: Layer { w: w, ..m.layer }, ..m }) }).unwrap()
+  let gb = m.layer.b.grad(fn(b: Tensor[F64, 2]) { loss(Model { layer: Layer { b: b, ..m.layer }, ..m }) }).unwrap()
+  let gs = m.scale.grad(fn(s: F64) { loss(Model { scale: s, ..m }) }).unwrap()
+  let ge = m.extra.grad(fn(e: Array[F64]) { loss(Model { extra: e, ..m }) }).unwrap()
+  assert g.layer.w == gw && g.layer.b == gb && g.scale == gs && g.extra == ge
+  assert g.pair.0 == 0.25 && g.pair.1.data() == [3.0]
+  println(g.extra)
+  // H v with v = m: the Array block of the Hessian is [[2, -6], [-6, 4.5]].
+  let hv = m.hvp(loss, m).unwrap()
+  println((hv.extra, hv.pair.0, hv.pair.1.data()))
+  // An inner grad inside a struct grad records a nested derivative.
+  let pair = (2.0, 5.0)
+  println(pair.grad(fn(q: (F64, F64)) { q.0.grad(fn(x: F64) { x * x * q.1 }).unwrap_or(0.0) }))
+  // Non-finite inputs are rejected like any other gradient input.
+  println((1.0, [0.0 / 0.0]).grad(fn(q: (F64, Array[F64])) { q.0 }))
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        "[3, -4.5]\n([9, -13.5], 0.25, [3])\nOk((10, 4))\nErr(\"non-finite value or derivative\")\n"
+    );
+}
+
+#[test]
+fn struct_gradients_reject_fields_that_are_not_parameters() {
+    let fails = |src: &str, needle: &str| {
+        let message = run_program(src).unwrap_err().message;
+        assert!(message.contains(needle), "{message}");
+    };
+    fails(
+        "struct B { w: F64, name: String }\nfn main() { let _ = B { w: 1.0, name: \"x\" }.grad(fn(b: B) { b.w }) }",
+        "B contains String",
+    );
+    fails(
+        "struct P { w: F64, invariant w > 0.0 }\nfn main() { let _ = P.try_from(1.0).unwrap().grad(fn(p: P) { p.w }) }",
+        "invariant",
+    );
+    fails(
+        "fn main() { let _ = (1.0, 2).grad(fn(p: (F64, Int)) { p.0 }) }",
+        "contains Int",
+    );
+    // A field named grad is still called like a function field.
+    let out = run_program(
+        "struct F { grad: fn(F64) -> F64 }\nfn main() effects { Console } { println(F { grad: fn(x: F64) { x + 1.0 } }.grad(1.0)) }",
+    )
+    .unwrap();
+    assert_eq!(out, "2\n");
+}
+
+#[test]
+fn tensor_map_records_each_element_for_gradients() {
+    // ADR 0165: map applies an F64 callback per element, inside grad too.
+    let out = run_program(
+        r#"
+fn main() effects { Console } {
+  let t = Tensor[F64, 2, 2]([0.5, -1.0, 2.0, 0.0])
+  assert t.map(fn(x: F64) { x.tanh() }) == t.tanh()
+  let g1 = t.grad(fn(p: Tensor[F64, 2, 2]) { p.map(fn(x: F64) { x.tanh() * 3.0 }).sum() }).unwrap()
+  let g2 = t.grad(fn(p: Tensor[F64, 2, 2]) { (p.tanh() * 3.0).sum() }).unwrap()
+  assert g1 == g2
+  let h1 = t.hvp(fn(p: Tensor[F64, 2, 2]) { p.map(fn(x: F64) { x * x * x }).sum() }, t).unwrap()
+  println(h1.data())
+  println(Tensor[F32, 2]([1.0, 3.0]).map(fn(x: F64) { x / 3.0 }).data())
+  println(t.grad(fn(p: Tensor[F64, 2, 2]) { p.map(fn(x: F64) { x.sqrt() }).sum() }))
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        "[1.5, 6, 24, 0]\n[0.3333333432674408, 1]\nErr(\"non-finite value or derivative\")\n"
+    );
+}

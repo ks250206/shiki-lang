@@ -54,7 +54,16 @@ fn next(x: Int) -> Int
 }
 ```
 
-`shiki prove next.shiki --format json` を実行すると、`overflow` の反例として `x = 9223372036854775807` が見つかります。`ensures` の前に `requires x < Int.MAX` を追加して試してください。
+`shiki prove next.shiki` を実行すると、`overflow` の反例が見つかります。
+
+```text
+next: disproven
+  overflow may fail at next.shiki:4:3
+  counterexample: x = 9223372036854775807
+unverified (1 functions, annotated functions, solver-trusted)
+```
+
+違反の位置は 1 から数える行と列、反例は引数ごとの Shiki の値です。`--format json` では `violations` の各要素に `line`・`column`・`startByte`、`counterexample.values` に `{"name": "x", "value": "9223372036854775807"}` の形の値、`counterexample.model` に SMT ソルバーの生のモデルが入ります。`ensures` の前に `requires x < Int.MAX` を追加して試してください。
 
 | 結果 | 意味 |
 | --- | --- |
@@ -191,7 +200,7 @@ shiki prove examples/ghost-functions.shiki --format json
 - 定義は Z3 の `define-funs-rec` に、`ensures` は呼び出しをトリガーとする公理になります。`ghost fn` 自身は帰納法で検証し、各再帰呼び出しで尺度の減少と事前条件を示します。使っている `ghost fn` が証明できないと、呼び出し側は `unknown`（`dependency` に関数名）になります。
 - `ghost fn` の本体では、量化子の中で自分（相互再帰の相手を含む）を呼べません（`unknown`）。
 - 量化子の中の呼び出しでは、すべての束縛変数の値で呼び出し先の事前条件を示します。`forall k: Int :: k <= n ==> sum_to(k) <= sum_to(n)` は `k` が負のとき `callee precondition` の反例になるため、`0 <= k &&` を前提にします。
-- 反例の `counterexample.calls` には、量化子の外で評価した `ghost fn` の呼び出しごとに関数名、位置（`startByte`）、モデルでの値が入ります。
+- 反例の `counterexample.calls` には、量化子の外で評価した `ghost fn` の呼び出しごとに関数名、位置（`startByte`・`line`・`column`）、モデルでの値が入ります。
 - 証明項（`--proof-terms`）と Lean 4 の出力は `ghost fn` にまだ対応していません。
 
 配列の合計・個数・最大値、相互再帰する `even`/`odd` の例は `examples/ghost-functions.shiki` にあります。
@@ -399,7 +408,7 @@ fn main() effects { Console } {
 Err("Positive refinement failed")
 ```
 
-`shiki prove` は `try_from` を「条件が成り立てば `Ok`、成り立たなければ `Err`」として扱います。`unwrap()` と `expect(...)` は `Ok`（`Some`）であることを検証条件 `unwrap` にするので、事前条件が条件を含意すれば証明でき、含意しなければ反例になります。不変条件付きの型の仮引数は、`try_from` でしか作れないので条件を満たすと仮定します。
+`shiki prove` は `try_from` を「条件が成り立てば `Ok`、成り立たなければ `Err`」として扱います。`unwrap()` と `expect(...)` は `Ok`（`Some`）であることを検証条件 `unwrap` にするので、事前条件が条件を含意すれば証明でき、含意しなければ反例になります。不変条件付きの型の仮引数は、条件を確かめてからしか作れないので条件を満たすと仮定します。構造体リテラルと更新構文で作る値は、条件が成り立つことを `invariant` の検証条件として確かめます。
 
 ```shiki
 struct Account {

@@ -60,6 +60,157 @@ println(await Task.timeout(1000, Task.sleep(1)))"#,
     assert!(t.elapsed() < Duration::from_secs(4));
 }
 #[test]
+fn zip_returns_a_tuple_of_differently_typed_results() {
+    let source = r#"async fn wait(n: Int) -> Int effects { Async, Clock } { let _ = await Task.sleep(n); n }
+async fn text(s: String) -> String effects { Async } { s }
+async fn fail() -> Bool effects { Async } { assert false; true }
+async fn busy() -> Int effects { Async } { while true {}; 0 }
+async fn main() effects { Async, Clock, Console } {
+    let (n, s): (Int, String) = await Task.zip(wait(3), text("x"))
+    println((n, s))
+    println(await Task.timeout(5, Task.zip(busy(), text("y"))))
+    println(await Task.timeout(500, Task.zip(wait(1), text("z"), wait(2))))
+    println(await Task.zip(busy(), fail()))
+}"#;
+    let p = parse(source).unwrap();
+    let mut out = vec![];
+    let e = check(&p).unwrap().run(&mut out).unwrap_err();
+    assert_eq!(e.code, "SHK-R003");
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "(3, \"x\")\nErr(\"timeout\")\nOk((1, \"z\", 2))\n"
+    );
+    for (body, code) in [
+        ("let _ = await Task.zip(text(\"a\"))", "SHK-T002"),
+        (
+            "let (a, b): (String, Int) = await Task.zip(text(\"a\"), text(\"b\"))",
+            "SHK-T001",
+        ),
+    ] {
+        let src = format!(
+            "async fn text(s: String) -> String effects {{ Async }} {{ s }}\nasync fn main() effects {{ Async }} {{ {body} }}"
+        );
+        assert_eq!(
+            check(&parse(&src).unwrap()).err().unwrap().code,
+            code,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn task_all_closures_name_one_task_per_item_and_keep_group_semantics() {
+    // A closure worker is applied per group, just before it starts, in the
+    // task that runs Task.all; its captures and arguments reach the task by
+    // value (ADR 0170).
+    let source = r#"fn log(n: Int) -> Int effects { Console } { println(("arg", n)); n }
+async fn scaled(n: Int, k: Int) -> Int effects { Async, Console } { println(("task", n)); n * k }
+async fn wait(n: Int) -> Int effects { Async, Clock, Console } { let _ = await Task.sleep(n); println(n); n }
+async fn bad(n: Int) -> Int effects { Async } { [0][n] }
+async fn main() effects { Async, Clock, Console } {
+    let k = 3
+    let mut m = 1
+    m = m + 100
+    println(await Task.all([1, 2, 3], 2, fn(i: Int) { scaled(log(i + 1), k + m) }))
+    println(await Task.all([], 1, fn(i: Int) { scaled(i, k) }))
+    println(await Task.timeout(30, Task.all([5000, 5000, 1], 2, fn(i) { wait(i) })))
+    println(await Task.all([0, 9], 2, fn(i: Int) { bad(i * k) }))
+}"#;
+    let p = parse(source).unwrap();
+    let mut out = vec![];
+    let start = Instant::now();
+    let e = check(&p).unwrap().run(&mut out).unwrap_err();
+    assert_eq!(e.code, "SHK-R007");
+    assert_eq!(&source[e.span.start..e.span.end], "n");
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "(\"arg\", 2)\n(\"arg\", 3)\n(\"task\", 2)\n(\"task\", 3)\n(\"arg\", 4)\n(\"task\", 4)\n[208, 312, 416]\n[]\nErr(\"timeout\")\n"
+    );
+    assert!(start.elapsed() < Duration::from_secs(4));
+    let limit = source.replace("[0, 9], 2", "[0, 9], 0");
+    let e = check(&parse(&limit).unwrap())
+        .unwrap()
+        .run(&mut vec![])
+        .unwrap_err();
+    assert_eq!(
+        (e.code, e.message.as_str()),
+        ("SHK-R005", "Task.all limit must be 1..32")
+    );
+}
+
+#[test]
+fn task_all_rejects_worker_closures_that_are_not_one_async_call() {
+    let shape = "SHK-E002: Task.all expects a named async fn or a closure literal whose body is one async call, as in fn(x) { work(x) }";
+    for (worker, expected) in [
+        ("fn(i: Int) { let j = i * k\n w(j) }", shape),
+        ("fn(i: Int) { sq(i) }", shape),
+        ("fn(i: Int) { i }", shape),
+        ("fn(i: Int) { Task.join(w(i), w(i)) }", shape),
+        ("sq", shape),
+        (
+            "fn(i: Int, j: Int) { w(i) }",
+            "SHK-T002: Task.all expects a unary async worker",
+        ),
+        (
+            "fn(i: Int) effects { Async } { w(i) }",
+            "SHK-E002: a Task.all worker closure has no effects clause: the effects of the task it names count for the caller",
+        ),
+        (
+            "fn(i: Int) { w(r(i)?) }",
+            "SHK-T005: cannot return or propagate from a Task.all worker closure: its body is the task for one item; handle the error in the async fn it calls",
+        ),
+        (
+            "fn(i: Int) { w(return Ok(())) }",
+            "SHK-T005: cannot return or propagate from a Task.all worker closure: its body is the task for one item; handle the error in the async fn it calls",
+        ),
+        (
+            "fn(i: Int) { w(await w(i)) }",
+            "SHK-E002: a Task.all worker closure cannot await: Task.all starts the task its body names; await inside the async fn it calls",
+        ),
+        (
+            "fn(i: Int) { w(g(i)) }",
+            "SHK-T007: fn(Int) -> Int does not implement Send",
+        ),
+        (
+            "fn(i: Int) { read(i) }",
+            "SHK-E001: call requires the FileSystem effect; add effects { FileSystem } to the signature of fn main",
+        ),
+        (
+            "fn(i: String) { w(1) }",
+            "SHK-T001: expected Int, found String",
+        ),
+        (
+            "fn(i: Int) -> String { w(i) }",
+            "SHK-T001: expected String, found Int",
+        ),
+    ] {
+        let source = format!(
+            "async fn w(n: Int) -> Int effects {{ Async }} {{ n }}\n\
+             async fn r(n: Int) -> Result[Int, String] effects {{ Async }} {{ Ok(n) }}\n\
+             async fn read(n: Int) -> Int effects {{ Async, FileSystem }} {{ n }}\n\
+             fn sq(n: Int) -> Int {{ n * n }}\n\
+             async fn main() -> Result[Unit, String] effects {{ Async, Console }} {{\n\
+             let k = 3\nlet g = fn(x: Int) {{ x * k }}\n\
+             println(await Task.all([1], 1, {worker}))\nOk(())\n}}"
+        );
+        let error = check(&parse(&source).unwrap()).err().expect(worker);
+        assert_eq!(
+            format!("{}: {}", error.code, error.message),
+            expected,
+            "{worker}"
+        );
+    }
+    // The closure is no value that holds a pending task.
+    let stored = "async fn w(n: Int) -> Int effects { Async } { n }\n\
+        async fn main() effects { Async } {\n\
+        let f = fn(i: Int) { w(i) }\nlet _ = await Task.all([1], 1, f)\n}";
+    assert_eq!(
+        check(&parse(stored).unwrap()).err().unwrap().code,
+        "SHK-E002"
+    );
+}
+
+#[test]
 fn trap_interrupts_sibling_and_timeouts_restore_vm() {
     let p = parse(
         r#"async fn fail() -> Int effects { Async } { assert false; 1 }

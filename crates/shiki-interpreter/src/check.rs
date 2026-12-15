@@ -4,6 +4,7 @@ mod discard;
 pub(crate) mod effects;
 mod elementwise;
 mod ghost;
+mod gradient;
 mod no_alloc;
 mod shared;
 pub(crate) mod streams;
@@ -510,6 +511,7 @@ fn infer_program<'a>(
                 function: &f.name.text,
                 asynchronous: f.asynchronous,
                 deferred: false,
+                task_closure: false,
                 contract: true,
                 asserting: false,
                 record_invariant: f.name.text.ends_with("@try_from"),
@@ -947,11 +949,21 @@ fn infer_program<'a>(
     }
     // Only plain data moves: releasing a resource, closure or iterator at
     // its last use instead of at scope exit would be observable.
+    // A move that renames its binding releases nothing early (ADR 0164).
     let mut moves = crate::uniqueness::moves(program, &definitions);
-    moves.retain(|span| {
-        types
+    let renames = crate::uniqueness::renames(program, &definitions);
+    // `let mut y = x` can overwrite `y` before the block ends, so it moves
+    // only data whose release is unobservable; a type parameter counts as
+    // data there, as in a definition (`let mut items = items` in a generic
+    // impl).
+    moves.retain(|span| match renames.get(span) {
+        Some(false) => true,
+        Some(true) => types.get(span).is_some_and(|ty| {
+            globals.plain_data(ty, &mut HashSet::from(["@parameters".to_string()]))
+        }),
+        None => types
             .get(span)
-            .is_some_and(|ty| globals.plain_data(ty, &mut HashSet::new()))
+            .is_some_and(|ty| globals.plain_data(ty, &mut HashSet::new())),
     });
     globals.moves = moves.into_iter().collect();
     globals.parameter_names = crate::uniqueness::parameter_names(program);
@@ -982,6 +994,7 @@ fn infer_program<'a>(
         trait_objects,
     };
     checked.verify_default_invariants()?;
+    checked.verify_literal_invariants()?;
     Ok(checked)
 }
 
@@ -1417,6 +1430,9 @@ struct Checker<'a> {
     function: &'a str,
     asynchronous: bool,
     deferred: bool,
+    // The body of a `Task.all` worker closure (ADR 0170): it is the task
+    // for one item, so it cannot return, propagate or await.
+    task_closure: bool,
     contract: bool,
     // Quantifiers are ghost: allowed in contracts, loop invariants and
     // assertions, never in record invariants, which validate at run time.
@@ -1505,7 +1521,7 @@ struct Snapshot {
     result: Ty,
     effects: EffectRow,
     loops: Vec<LoopFrame>,
-    flags: [bool; 9],
+    flags: [bool; 10],
     repeat_base: usize,
     lengths: [usize; 14],
 }
@@ -2642,6 +2658,7 @@ impl Checker<'_> {
             flags: [
                 self.asynchronous,
                 self.deferred,
+                self.task_closure,
                 self.contract,
                 self.asserting,
                 self.record_invariant,
@@ -2682,6 +2699,7 @@ impl Checker<'_> {
         [
             self.asynchronous,
             self.deferred,
+            self.task_closure,
             self.contract,
             self.asserting,
             self.record_invariant,
@@ -3083,7 +3101,7 @@ impl Checker<'_> {
             let effect = display_name(effect);
             let fix = if self.contract {
                 "; contracts cannot perform effects".to_owned()
-            } else if !self.closures.is_empty() {
+            } else if !self.closures.is_empty() && !self.task_closure {
                 format!("; declare it on the closure: fn(...) effects {{ {effect} }} {{ ... }}")
             } else {
                 let name = display_name(self.function);
@@ -3242,7 +3260,30 @@ impl Checker<'_> {
         let (effect, params, result) = match n.text.as_str() {
             "Task.all" if group => {
                 arity(n, 3, args.len())?;
-                let Ty::Function(params, result, row) = self.async_argument(&args[2])? else {
+                if let ExprKind::Closure(c) = &args[2].kind {
+                    // A closure literal whose body names the task for one
+                    // item (ADR 0170). Its task performs in this row.
+                    let item = self.inf.fresh();
+                    self.expect(&args[0], &Ty::Array(Box::new(item.clone())))?;
+                    self.expect(&args[1], &Int)?;
+                    let result = self.worker_closure(&args[2], c, &item, handlers)?;
+                    self.transfers.push((args[0].span, item, true));
+                    self.transfers.push((args[2].span, result.clone(), false));
+                    self.inf.copy_required.push((
+                        result.clone(),
+                        n.span,
+                        "Task.all collects reusable results",
+                    ));
+                    return Ok(Ty::Array(Box::new(result)));
+                }
+                let worker = self.async_argument(&args[2]).map_err(|e| {
+                    if e.code == "SHK-E002" && e.span == args[2].span {
+                        Diagnostic::new("SHK-E002", e.span, effects::TASK_ALL_WORKER)
+                    } else {
+                        e
+                    }
+                })?;
+                let Ty::Function(params, result, row) = worker else {
                     unreachable!()
                 };
                 let [item] = params.as_slice() else {
@@ -3265,13 +3306,27 @@ impl Checker<'_> {
                 ));
                 return Ok(Ty::Array(Box::new(result)));
             }
-            "Task.join" | "Task.select" if group => {
+            "Task.join" | "Task.select" | "Task.zip" if group => {
                 if !(2..=MAX_TASKS).contains(&args.len()) {
                     return Err(Diagnostic::new(
                         "SHK-T002",
                         n.span,
                         format!("{} expects 2 to {MAX_TASKS} tasks", n.text),
                     ));
+                }
+                if n.text == "Task.zip" {
+                    // One result per task, each of its own type (ADR 0166).
+                    let mut items = Vec::with_capacity(args.len());
+                    for arg in args {
+                        let t = self.worker(arg, handlers)?;
+                        self.inf.copy_required.push((
+                            t.clone(),
+                            n.span,
+                            "Task.zip collects reusable results",
+                        ));
+                        items.push(t);
+                    }
+                    return Ok(Ty::Named(TUPLE.into(), items));
                 }
                 let mut t = self.worker(&args[0], handlers)?;
                 for arg in &args[1..] {
@@ -3302,7 +3357,7 @@ impl Checker<'_> {
             "Task.timeout" if group && handlers.is_empty() => {
                 arity(n, 2, args.len())?;
                 self.expect(&args[0], &Int)?;
-                let join = matches!(&Self::task_target(&args[1]).kind, ExprKind::Call(name, _) if matches!(name.text.as_str(),"Task.join" | "Task.select" | "Task.all" | "Mutex.with" | "Semaphore.with"));
+                let join = matches!(&Self::task_target(&args[1]).kind, ExprKind::Call(name, _) if matches!(name.text.as_str(),"Task.join" | "Task.select" | "Task.zip" | "Task.all" | "Mutex.with" | "Semaphore.with"));
                 return Ok(fallible(self.task(&args[1], join)?));
             }
             "Sql.query_params" | "Sql.transaction_params" => {
@@ -4428,22 +4483,31 @@ impl Checker<'_> {
             }
         }
     }
+    /// A field write: it would skip the invariant of a checked record.
     fn record_literal(&self, record: &str, site: Span) -> Fallible<()> {
-        if self.globals.affine.contains(record) && !self.globals.owns(record, site) {
-            return Err(Diagnostic::new(
-                "SHK-N004",
-                site,
-                "only the defining module can construct an affine record",
-            ));
-        }
+        self.record_construction(record, site)?;
         if self.globals.guarded(record) {
             return Err(Diagnostic::new(
                 "SHK-T012",
                 site,
                 format!(
-                    "use {}.try_from to validate the fields",
+                    "a field write skips the invariant of {0}; build a new value with a literal or `..` update, which checks it, or use {0}.try_from to validate the fields",
                     display_name(record)
                 ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A literal or `..` update. Wherever its fields are visible it may
+    /// build a record with an invariant: the invariant is checked when the
+    /// value is built (ADR 0166).
+    fn record_construction(&self, record: &str, site: Span) -> Fallible<()> {
+        if self.globals.affine.contains(record) && !self.globals.owns(record, site) {
+            return Err(Diagnostic::new(
+                "SHK-N004",
+                site,
+                "only the defining module can construct an affine record",
             ));
         }
         Ok(())
@@ -5025,6 +5089,9 @@ impl Checker<'_> {
                 "Option.filter requires a reusable payload",
             ));
         }
+        if let Some(signature) = self.parameter_gradient(&ty, name)? {
+            return self.adopted(signature, hint, |c, ty| c.apply_declared(name, ty, args));
+        }
         // A dotted call on a record applies the value stored in the field.
         if let Ty::Named(record, _) = &ty
             && record != TUPLE
@@ -5458,10 +5525,12 @@ impl Checker<'_> {
         let contract = std::mem::replace(&mut self.contract, false);
         let outer_loops = std::mem::take(&mut self.loops);
         let deferred = std::mem::take(&mut self.deferred);
+        let task_closure = std::mem::take(&mut self.task_closure);
         let outer_effects = std::mem::replace(&mut self.effects, c.effects.clone());
         let outer_async = std::mem::take(&mut self.asynchronous);
         self.expect(&c.body, &expected)?;
         self.asynchronous = outer_async;
+        self.task_closure = task_closure;
         self.effects = outer_effects;
         self.deferred = deferred;
         self.loops = outer_loops;
@@ -6205,7 +6274,7 @@ impl Checker<'_> {
                         ),
                     ));
                 }
-                self.record_literal(&n.text, n.span)?;
+                self.record_construction(&n.text, n.span)?;
                 let record = self
                     .globals
                     .records
@@ -6260,7 +6329,7 @@ impl Checker<'_> {
                 self.enum_map_literal(n, fields, span, hint.as_ref())?
             }
             DefaultStruct(n, fields) => {
-                self.record_literal(&n.text, n.span)?;
+                self.record_construction(&n.text, n.span)?;
                 let record = self
                     .globals
                     .records
@@ -6367,7 +6436,7 @@ impl Checker<'_> {
             Struct(n, fields) | Validated(n, fields) => {
                 // Only a checked constructor emits Validated literals.
                 if matches!(expr.kind, Struct(..)) {
-                    self.record_literal(&n.text, n.span)?;
+                    self.record_construction(&n.text, n.span)?;
                 }
                 let record = self
                     .globals
@@ -6444,6 +6513,13 @@ impl Checker<'_> {
                 Ty::Unit
             }
             Unary(op, v) if op == "await" => {
+                if self.task_closure {
+                    return Err(Diagnostic::new(
+                        "SHK-E002",
+                        span,
+                        "a Task.all worker closure cannot await: Task.all starts the task its body names; await inside the async fn it calls",
+                    ));
+                }
                 if !self.asynchronous {
                     return Err(Diagnostic::new(
                         "SHK-E002",
@@ -6726,6 +6802,13 @@ impl Checker<'_> {
                 } else {
                     result
                 }
+            }
+            Try(_) | Return(_) if self.task_closure => {
+                return Err(Diagnostic::new(
+                    "SHK-T005",
+                    span,
+                    "cannot return or propagate from a Task.all worker closure: its body is the task for one item; handle the error in the async fn it calls",
+                ));
             }
             Try(_) | Return(_) if self.deferred => {
                 return Err(Diagnostic::new(

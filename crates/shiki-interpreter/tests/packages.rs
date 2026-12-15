@@ -193,18 +193,43 @@ fn main() effects { Console } {
         run(source, &[("rule", limit)]).unwrap(),
         "(0, 5)\nErr(\"Range invariant failed\")\n"
     );
-    for (src, code) in [
+    // A literal wherever the fields are visible runs the invariant when it
+    // builds the value, in another module too (ADR 0166).
+    for (src, out) in [
+        (
+            "import rule\nfn main() effects { Console } { println(rule.Range {lo: 1, hi: 2}.hi) }",
+            Ok("2\n".to_string()),
+        ),
+        (
+            "import rule\nfn f(lo: Int) -> rule.Range {rule.Range {lo, hi: 1}}\nfn main() { let _ = f(2) }",
+            Err(("SHK-R004", "Range invariant failed")),
+        ),
+        (
+            "struct A { n:Int, invariant n>0 } fn f(n: Int)->A { A { n } }\nfn main() { let _ = f(0) }",
+            Err(("SHK-R004", "A invariant failed")),
+        ),
+        // Constant fields are checked at compile time.
         (
             "import rule\nfn f() -> rule.Range {rule.Range {lo: 2, hi: 1}}",
-            "SHK-T012",
+            Err((
+                "SHK-T012",
+                "this literal violates the invariant of rule.Range",
+            )),
         ),
+    ] {
+        let result = run(src, &[("rule", limit)]);
+        match out {
+            Ok(text) => assert_eq!(result.unwrap(), text, "{src}"),
+            Err((code, message)) => {
+                let d = result.unwrap_err();
+                assert_eq!((d.code, d.message.as_str()), (code, message), "{src}");
+            }
+        }
+    }
+    for (src, code) in [
         (
             "import rule\nfn f(s:String) -> Result[rule.Range,String] {Json.decode(s)}",
             "SHK-T011",
-        ),
-        (
-            "struct A { n:Int, invariant n>0 } fn f()->A { A { n: 0 } }",
-            "SHK-T012",
         ),
         ("struct A { n:Int, invariant n+1 }", "SHK-T001"),
         (
@@ -270,10 +295,11 @@ fn main() effects { Console } {
             "SHK-T012",
             "try_from",
         ),
+        // An update checks the invariant of the new value (ADR 0166).
         (
             "let r = match rule.Range.try_from(0, 5) { Ok(r) => rule.Range { lo: 9, ..r }, Err(_) => return }",
-            "SHK-T012",
-            "try_from",
+            "SHK-R004",
+            "Range invariant failed",
         ),
     ] {
         let src = format!("import geo\nimport rule\nfn main() {{ {body} }}");

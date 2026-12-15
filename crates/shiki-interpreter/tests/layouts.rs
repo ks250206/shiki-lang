@@ -83,15 +83,28 @@ fn reads_are_typed_and_writes_are_range_checked() {
          Err(\"Flags.b: value does not fit in 3 bits\")\nErr(\"Flags.c: value does not fit in 2 bits\")\n\
          63\nErr(\"Flags: unused bits must be zero (mask 0xc0)\")\ntrue\n"
     );
-    // Record literals, updates and field assignment would skip the checks.
+    // Field assignment would skip the checks; a literal of constants is
+    // checked at compile time (ADR 0166).
     for body in [
         "let f = Flags { a: true, b: 9, c: 0 }",
-        "let f = Flags.try_from(true, 1, 1).unwrap()\nlet g = Flags { b: 9, ..f }",
         "let mut f = Flags.try_from(true, 1, 1).unwrap()\nf.b = 9",
     ] {
         let error = main(FLAGS, body).unwrap_err();
         assert_eq!(error.code, "SHK-T012", "{body}: {error:?}");
     }
+    // Other literals and updates run the checks when they build the value.
+    let out = main(
+        FLAGS,
+        "let f = Flags.try_from(true, 1, 1).unwrap()\nlet n: U8 = 2\nprintln(Flags { b: n, ..f }.to_bits())\nlet g = Flags { b: n + 7u8, ..f }",
+    );
+    let error = out.unwrap_err();
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (
+            "SHK-R004",
+            "Flags: a field does not fit in its bits (b: 3 bits, c: 2 bits)"
+        )
+    );
 }
 
 #[test]

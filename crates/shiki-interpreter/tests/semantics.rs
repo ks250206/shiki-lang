@@ -697,7 +697,8 @@ fn field_assignment_and_updates_follow_literal_rules() {
             "let mut w = Wrap { i: sample(), n: 0 }; w.i.hi = -1",
             "SHK-T012",
         ),
-        ("let i = Interval { lo: 5, ..sample() }", "SHK-T012"),
+        // An update checks the invariant of the new value (ADR 0166).
+        ("let i = Interval { lo: 5, ..sample() }", "SHK-R004"),
         ("let c = Cell { v: 1, v: 2, ..grid().origin }", "SHK-N002"),
         ("let c = Cell { w: 1, ..grid().origin }", "SHK-N001"),
         ("let c = Cell { v: 1, ..grid() }", "SHK-T001"),

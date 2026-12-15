@@ -53,7 +53,7 @@ Err("Status: unused bits must be zero (mask 0x30)")
 | `s.to_bits()` | フィールドを詰めた `U8` |
 | `Status.from_bits(b)` | `U8` から取り出す。未使用ビットが 1 なら `Err` |
 
-`Status { ready: true, mode: 9, channel: 0 }` のように直接書くと、範囲の検査を飛ばすので `SHK-T012` になります。
+構造体リテラル `Status { ready: true, mode: m, channel: 0 }` と更新構文 `Status { mode: m, ..s }` も、値を作るときに各フィールドが幅に収まるかを確かめ、収まらなければ `SHK-R004` で停止します。`Status { ready: true, mode: 9, channel: 0 }` のようにすべて定数で書いた値はコンパイル時に確かめ、`SHK-T012` になります。フィールドの代入 `s.mode = 9` は検査を飛ばすので `SHK-T012` です。
 
 `pub struct` の `with_<フィールド>` は、そのフィールドも `pub` のときだけ他のモジュールから呼べます。非公開のフィールドは、宣言したモジュールの中でだけ書き換えられます。
 

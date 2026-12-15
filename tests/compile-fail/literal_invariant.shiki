@@ -1,0 +1,4 @@
+// SHK-T012
+// A literal whose fields are all constants is checked at compile time (ADR 0166).
+struct Range { lo: Int, hi: Int, invariant lo <= hi }
+fn empty() -> Range { Range { lo: 1, hi: 0 } }

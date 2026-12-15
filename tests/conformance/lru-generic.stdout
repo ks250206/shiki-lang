@@ -1,0 +1,5 @@
+(Some("one"), [1, 3])
+(2, Some(2.5), [Key { id: 2, tag: "β" }, Key { id: 1, tag: "a" }])
+(700, 1048577, Some([1405]), (600, 'k'))
+Err("lru_cache capacity must be at least 1")
+([1, 2], [2, 4])

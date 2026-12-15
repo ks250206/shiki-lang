@@ -275,6 +275,54 @@ pub fn timeout<'a>(ms: i64, mut job: Job<'a>, span: Span) -> Job<'a> {
     })
 }
 
+/// `Task.zip`: a join whose results form a tuple (ADR 0166).
+pub fn zip<'a>(jobs: Vec<Job<'a>>, span: Span) -> Job<'a> {
+    let group = group(jobs, false, span);
+    Box::pin(async move {
+        let Value::Array(items, _) = group.await? else {
+            unreachable!("a join returns an array")
+        };
+        let values = (0..items.len()).map(|i| items.item(i)).collect();
+        Value::variant(TUPLE, values, span)
+    })
+}
+
+/// `Task.all(items, limit, worker)`: groups of at most `limit` tasks, one
+/// after another, with the results in item order. `worker` makes the task
+/// of one item just before its group starts; for a worker closure that
+/// evaluates the arguments of the task its body names (ADR 0170).
+pub fn all<'a, W, F>(items: Value, limit: Value, mut worker: W, span: Span) -> Job<'a>
+where
+    W: FnMut(Value) -> F + 'a,
+    F: Future<Output = Fallible<Job<'a>>> + 'a,
+{
+    Box::pin(async move {
+        let Value::Array(items, _) = items else {
+            unreachable!("checked Task.all items")
+        };
+        let limit = usize::try_from(limit.integer())
+            .ok()
+            .filter(|n| (1..=32).contains(n))
+            .ok_or_else(|| Diagnostic::new("SHK-R005", span, "Task.all limit must be 1..32"))?;
+        let mut values = Vec::with_capacity(items.len());
+        let mut start = 0;
+        while start < items.len() {
+            check(span)?;
+            let end = items.len().min(start + limit);
+            let mut jobs = Vec::with_capacity(end - start);
+            for i in start..end {
+                jobs.push(worker(items.item(i)).await?);
+            }
+            let Value::Array(results, _) = group(jobs, false, span).await? else {
+                unreachable!("a join returns an array")
+            };
+            values.extend((0..results.len()).map(|i| results.item(i)));
+            start = end;
+        }
+        Value::array(values, span)
+    })
+}
+
 pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
     Box::pin(async move {
         let width = CURRENT.with_borrow(|s| s.width.max(1)) * jobs.len();
@@ -299,6 +347,10 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
             .collect();
         let mut first = None;
         let mut cancel = None;
+        // Output streams in argument order (ADR 0166): the first unfinished
+        // task writes through after each poll, later ones wait their turn.
+        let mut head = 0;
+        let mut written = Ok(());
         poll_fn(|cx| {
             let mut pending = false;
             for (i, (job, state, value)) in children.iter_mut().enumerate() {
@@ -332,6 +384,17 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
                     pending = true;
                 }
             }
+            while let Some((_, state, value)) = children.get_mut(head) {
+                let output = state.output.as_mut().expect("task output");
+                if written.is_ok() && !output.is_empty() {
+                    written = Output.write_all(output);
+                }
+                output.clear();
+                if value.is_none() {
+                    break;
+                }
+                head += 1;
+            }
             if pending {
                 Poll::Pending
             } else {
@@ -339,12 +402,10 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
             }
         })
         .await;
+        written.map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
         let mut values = Vec::new();
         let mut error = None;
-        for (i, (_, state, result)) in children.into_iter().enumerate() {
-            Output
-                .write_all(&state.output.unwrap())
-                .map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
+        for (i, (_, _, result)) in children.into_iter().enumerate() {
             match result.unwrap() {
                 Ok(v) if !select || Some(i) == first => values.push(v),
                 Err(e) if e.code != "SHK-R009" && error.is_none() => error = Some(e),
