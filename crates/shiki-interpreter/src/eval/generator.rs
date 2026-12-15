@@ -47,9 +47,7 @@ impl<'a> Machine<'a> {
     }
 
     pub(super) fn close(mut self, vm: &mut Vm<'a>) -> Result<(), Exit> {
-        stacker::maybe_grow(1024 * 1024, 2 * 1024 * 1024, || {
-            self.unwind(vm, Exit::Return(UNIT))
-        })
+        crate::reserve_stack(|| self.unwind(vm, Exit::Return(UNIT)))
     }
 
     pub(super) fn resume(&mut self, vm: &mut Vm<'a>) -> Result<Option<Value>, Exit> {

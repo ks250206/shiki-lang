@@ -73,6 +73,30 @@ pub const CALL_DEPTH_LIMIT: usize = 10_000;
 pub const CALL_DEPTH_LIMIT: usize = 512;
 pub use value::VALUE_DEPTH_LIMIT;
 
+/// Stack that the evaluator keeps free below every step (ADR 0159). A
+/// step that finds less starts a fresh heap segment of twice this size.
+/// It covers the deepest drop of a value (`VALUE_DEPTH_LIMIT` levels,
+/// about 200 bytes each in a debug build), which no code can interrupt to
+/// grow the stack, plus the builtin frames between two checks.
+pub(crate) const STACK_RESERVE: usize = 32 << 20;
+
+/// Runs one evaluation step with at least `STACK_RESERVE` bytes of stack.
+#[inline]
+pub(crate) fn reserve_stack<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(STACK_RESERVE, 2 * STACK_RESERVE, f)
+}
+
+/// Runs `f`, one level of a recursion over a nested value (comparison,
+/// hashing, display), on a fresh heap stack segment when the current one is
+/// nearly full (ADR 0159). Values are up to `VALUE_DEPTH_LIMIT` deep and may
+/// be visited at the bottom of a deep call recursion, where the evaluator
+/// guarantees much less stack than such a walk needs in a debug build.
+/// The native runtime keeps its headroom below the call depth check instead.
+#[inline]
+pub(crate) fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, f)
+}
+
 #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
 pub mod gpu;
 

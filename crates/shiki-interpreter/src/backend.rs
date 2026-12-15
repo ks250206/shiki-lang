@@ -408,6 +408,10 @@ fn fail(d: Diagnostic) -> ! {
     }
     std::process::exit(1)
 }
+// The main thread ran out of stack below the last call (ADR 0159).
+fn stack_trap(site: Span) -> ! {
+    fail(Diagnostic::new("SHK-R005", site, "call depth limit exceeded"))
+}
 "#,
         );
         writeln!(
@@ -420,13 +424,13 @@ fn fail(d: Diagnostic) -> ! {
         if sig.function.asynchronous {
             writeln!(
                 out,
-                "fn main(){{big_stack(shiki_main)}}\nfn shiki_main(){{let value=must(portable::block_on(task({main:?},vec![],0)));"
+                "fn main(){{big_stack(shiki_main,stack_trap)}}\nfn shiki_main(){{let value=must(portable::block_on(task({main:?},vec![],0)));"
             )
             .unwrap();
         } else {
             writeln!(
                 out,
-                "fn main(){{big_stack(shiki_main)}}\nfn shiki_main(){{let value=dispatch({main:?},vec![],0);"
+                "fn main(){{big_stack(shiki_main,stack_trap)}}\nfn shiki_main(){{let value=dispatch({main:?},vec![],0);"
             )
             .unwrap();
         }

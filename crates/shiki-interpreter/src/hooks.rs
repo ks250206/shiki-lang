@@ -71,8 +71,8 @@ pub(crate) fn nominal(v: &Value) -> bool {
 pub(crate) fn hooked(v: &Value) -> bool {
     match v {
         _ if nominal(v) => true,
-        Value::Variant(_, xs, _) => xs.iter().any(hooked),
-        Value::Array(xs, _) => (0..xs.len()).any(|i| hooked(&xs.item(i))),
+        Value::Variant(_, xs, _) => crate::grow_stack(|| xs.iter().any(hooked)),
+        Value::Array(xs, _) => crate::grow_stack(|| (0..xs.len()).any(|i| hooked(&xs.item(i)))),
         _ => false,
     }
 }
@@ -120,6 +120,16 @@ fn nested<M: Operations>(
     b: &Value,
     span: Span,
 ) -> Result<Ordering, M::Error> {
+    // Nested values recurse once per level (ADR 0159).
+    crate::grow_stack(|| nested_order(vm, a, b, span))
+}
+
+fn nested_order<M: Operations>(
+    vm: &mut M,
+    a: &Value,
+    b: &Value,
+    span: Span,
+) -> Result<Ordering, M::Error> {
     match (a, b) {
         (Value::Variant(tag, xs, _), Value::Variant(_, ys, _))
             if shiki_syntax::is_reverse(tag) && xs.len() == 1 && ys.len() == 1 =>
@@ -149,6 +159,14 @@ fn nested<M: Operations>(
 /// types iterate in this order on every target. Names compare by their
 /// last segment, record fields by name, then values from the left.
 pub(crate) fn structural(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Lit(_), Value::Lit(_)) => structural_order(a, b),
+        // Nested values recurse once per level (ADR 0159).
+        _ => crate::grow_stack(|| structural_order(a, b)),
+    }
+}
+
+fn structural_order(a: &Value, b: &Value) -> Ordering {
     fn all(
         xs: impl ExactSizeIterator<Item = Value>,
         ys: impl ExactSizeIterator<Item = Value>,
@@ -185,6 +203,14 @@ pub(crate) fn structural(a: &Value, b: &Value) -> Ordering {
 
 /// The canonical text of a hashable value, identical on every target.
 fn canonical(v: &Value, out: &mut String) {
+    match v {
+        Value::Lit(_) => canonical_text(v, out),
+        // Nested values recurse once per level (ADR 0159).
+        _ => crate::grow_stack(|| canonical_text(v, out)),
+    }
+}
+
+fn canonical_text(v: &Value, out: &mut String) {
     use std::fmt::Write;
     match v {
         Value::Lit(Literal::Int(n)) => write!(out, "i{n};").unwrap(),
