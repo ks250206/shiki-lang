@@ -228,15 +228,17 @@ pub fn expand_generic_traits(p: &mut Program) -> Fallible<()> {
         copied.nodes += weight.nodes;
         copied.text += weight.text;
         if copied.nodes > MAX_COPIED_NODES || copied.text > MAX_COPIED_TEXT {
-            return Err(Diagnostic::new(
-                "SHK-C002",
-                p.templates[t].name.span,
-                format!(
-                    "the instances of generic traits copy their default bodies, and together they may copy at most {MAX_COPIED_NODES} syntax nodes and 64 MiB of text; move a large default body into a function that the defaults call (ADR 0161)"
-                ),
-            ));
+            return Err(too_many_copies(p.templates[t].name.span));
         }
+        // Substituting the type arguments builds nodes of its own: each
+        // use of a parameter copies its argument.
+        SUBSTITUTED.with(|c| c.set((0, MAX_COPIED_NODES - copied.nodes)));
         let mut instance = instantiate(&p.templates[t], &args, &name);
+        let (built, limit) = SUBSTITUTED.with(|c| c.replace((0, usize::MAX)));
+        copied.nodes += built;
+        if built > limit {
+            return Err(too_many_copies(p.templates[t].name.span));
+        }
         let seen = instances
             .entry(p.templates[t].name.text.clone())
             .or_default();
@@ -257,6 +259,16 @@ pub fn expand_generic_traits(p: &mut Program) -> Fallible<()> {
         p.traits.push(instance);
     }
     Ok(())
+}
+
+fn too_many_copies(span: Span) -> Diagnostic {
+    Diagnostic::new(
+        "SHK-C002",
+        span,
+        format!(
+            "the instances of generic traits copy their default bodies, and together they may copy at most {MAX_COPIED_NODES} syntax nodes and 64 MiB of text; move a large default body into a function that the defaults call (ADR 0161)"
+        ),
+    )
 }
 
 /// The spans that the parser made, before any default body is copied,
@@ -702,10 +714,47 @@ fn instantiate(template: &Trait, args: &[Type], name: &str) -> Trait {
     }
 }
 
+thread_local! {
+    /// The syntax nodes that substituting type arguments into an instance
+    /// has built so far, and how many it may build (ADR 0161): a type
+    /// argument is copied at every use of its parameter, so a large
+    /// argument used many times stops at the budget instead of filling
+    /// memory.
+    static SUBSTITUTED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, usize::MAX)) };
+}
+
+/// The syntax nodes of a type.
+fn type_size(t: &Type) -> usize {
+    1 + match t {
+        Type::Named(_, args) | Type::Tensor(_, args, _) => args.iter().map(type_size).sum(),
+        Type::Function(args, r, _) => args.iter().map(type_size).sum::<usize>() + type_size(r),
+        _ => 0,
+    }
+}
+
+/// Charges a copy of `t` against [`SUBSTITUTED`]; `false` once the budget
+/// is spent, and the copy is then not made.
+fn charge_substitution(t: &Type) -> bool {
+    SUBSTITUTED.with(|c| {
+        let (used, limit) = c.get();
+        if used > limit {
+            return false;
+        }
+        let used = used.saturating_add(type_size(t));
+        c.set((used, limit));
+        used <= limit
+    })
+}
+
 fn substitute(t: &Type, map: &HashMap<&str, &Type>) -> Type {
     match t {
         Type::Named(n, args) if args.is_empty() && map.contains_key(n.text.as_str()) => {
-            (*map[n.text.as_str()]).clone()
+            let arg = map[n.text.as_str()];
+            if charge_substitution(arg) {
+                arg.clone()
+            } else {
+                t.clone()
+            }
         }
         Type::Named(n, args) => {
             Type::Named(n.clone(), args.iter().map(|a| substitute(a, map)).collect())
@@ -893,6 +942,7 @@ fn substitute_index(e: &mut Expr, map: &HashMap<&str, &Type>, values: &HashSet<S
         // A value named like the parameter (`T: Int` in `xs[T]`) is an index.
         ExprKind::Var(n) if !values.contains(&n.text) => {
             if let Some(t) = map.get(n.text.as_str())
+                && charge_substitution(t)
                 && let Some(written) = type_expr(t, e.span)
             {
                 *e = written;

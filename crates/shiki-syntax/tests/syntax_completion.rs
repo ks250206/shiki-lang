@@ -925,3 +925,29 @@ fn copies_of_large_defaults_take_linear_time() {
     let elapsed = start.elapsed();
     assert!(elapsed < std::time::Duration::from_secs(60), "{elapsed:?}");
 }
+
+#[test]
+fn type_arguments_substituted_into_defaults_are_bounded() {
+    // Every use of a type parameter in a default copies its argument: a
+    // large argument used many times stops at the budget of copies.
+    let mut source = String::from(
+        "struct Q[A, B, C, D, E, F, G, H] { a: A, b: B, c: C, d: D, e: E, f: F, g: G, h: H }\nstruct P {}\ntrait Wide[T] {\n  fn f(self: Self) -> Int {\n",
+    );
+    for _ in 0..5_000 {
+        source.push_str("    let _: Option[T] = None\n");
+    }
+    source.push_str("    0\n  }\n}\n");
+    // An argument of 585 nodes, three levels deep.
+    let wide = |inner: &str| format!("Q[{}]", [inner; 8].join(", "));
+    let deep = wide(&wide(&wide("Int")));
+    let small = format!("{source}impl Wide[Int] for P {{}}\nfn main() {{}}\n");
+    assert!(parse(&small).is_ok());
+    source.push_str(&format!("impl Wide[{deep}] for P {{}}\nfn main() {{}}\n"));
+    let d = parse(&source).unwrap_err();
+    assert_eq!(d.code, "SHK-C002", "{d:?}");
+    assert!(
+        d.message.contains("instances of generic traits"),
+        "{}",
+        d.message
+    );
+}
