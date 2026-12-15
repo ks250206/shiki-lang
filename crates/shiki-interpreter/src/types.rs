@@ -709,6 +709,10 @@ pub struct Signature<'a> {
     /// `T: Add[T, Output = T]` (ADR 0149): the parameter, trait, item and
     /// the type the item equals.
     pub equations: Vec<(String, String, String, Ty)>,
+    /// The type parameters of an inherited trait default method (ADR 0162),
+    /// as they appear in `params` and `result`: fresh at each call. One
+    /// that shares its name with a parameter of the impl is renamed.
+    pub own: Vec<String>,
 }
 
 /// Where an impl method of a standard trait runs (ADR 0104): the runtime
@@ -732,13 +736,7 @@ impl Signature<'_> {
         let ty = self.instantiate_declared(inf, span, explicit);
         // A trait default method inherited by an impl keeps the trait
         // method's own type parameters (ADR 0162), fresh at each call.
-        let extra: HashMap<&str, Ty> = self
-            .function
-            .generics
-            .iter()
-            .filter(|g| g.text != "Self" && !self.generics.iter().any(|h| h.text == g.text))
-            .map(|g| (g.text.as_str(), inf.fresh()))
-            .collect();
+        let extra: HashMap<&str, Ty> = self.own.iter().map(|g| (g.as_str(), inf.fresh())).collect();
         if extra.is_empty() {
             return ty;
         }
@@ -1612,6 +1610,7 @@ impl<'a> Globals<'a> {
             generics: &f.generics,
             bounds: &f.bounds,
             equations,
+            own: vec![],
         })
     }
 
@@ -2519,6 +2518,28 @@ impl Requirement {
         })
     }
 
+    /// The requirement at a call through a bound or a trait object: `Self`
+    /// is the receiver and each of the method's own type parameters is
+    /// `own(name)`, in one pass so that a receiver `Param("T")` stays
+    /// distinct from a method parameter also named `T` (ADR 0162).
+    pub fn with_own(
+        &self,
+        receiver: &Ty,
+        items: Option<&HashMap<String, Ty>>,
+        own: &HashMap<String, Ty>,
+    ) -> Ty {
+        self.signature.substitute(&mut |t| match t {
+            Ty::Param(p) if p == ARGUMENT => Some(receiver.clone()),
+            Ty::Param(p) if self.generics.contains(p) => own.get(p).cloned(),
+            Ty::Param(_) => Some(receiver.clone()),
+            Ty::Projection(_, interface, item) => match receiver {
+                Ty::Param(n) => Some(Ty::Projection(n.clone(), interface.clone(), item.clone())),
+                _ => items.and_then(|i| i.get(item)).cloned(),
+            },
+            _ => None,
+        })
+    }
+
     /// The requirement for one implementation: `Self` is the receiver and
     /// the trait argument (`Add[Rhs]`) is `argument`.
     pub fn with_argument(
@@ -3167,7 +3188,28 @@ impl<'a> Globals<'a> {
                         continue;
                     }
                     let req = &t.methods[&d.name.text];
-                    let Ty::Function(params, result, _) = req.for_receiver(&receiver, Some(&items))
+                    // The method's own type parameters stay parameters,
+                    // renamed apart from the impl's (`impl[T]` and
+                    // `fn identity[T]` are two parameters).
+                    let own: Vec<String> = req
+                        .generics
+                        .iter()
+                        .map(|g| {
+                            if i.generics.iter().any(|h| h.name.text == *g) {
+                                format!("{g}'")
+                            } else {
+                                g.clone()
+                            }
+                        })
+                        .collect();
+                    let renamed = req
+                        .generics
+                        .iter()
+                        .zip(&own)
+                        .map(|(g, o)| (g.clone(), Ty::Param(o.clone())))
+                        .collect();
+                    let Ty::Function(params, result, _) =
+                        req.with_own(&receiver, Some(&items), &renamed)
                     else {
                         unreachable!("method signature")
                     };
@@ -3180,6 +3222,7 @@ impl<'a> Globals<'a> {
                         generics: &i.generics,
                         bounds: &i.bounds,
                         equations: vec![],
+                        own,
                     };
                     let runtime = self.trait_method_name(&n.text, &d.name.text);
                     if self

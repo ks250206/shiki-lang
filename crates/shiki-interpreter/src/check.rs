@@ -454,7 +454,7 @@ fn infer_program<'a>(
     let defaults = globals.defaults.iter().map(|sig| (sig, false));
     let mut rewrites = HashMap::new();
     let mut plain_assignments = HashSet::new();
-    let mut source_calls = HashSet::new();
+    let mut source_calls = HashMap::new();
     let mut redundant_arms = vec![];
     for (sig, imported) in functions.chain(methods).chain(defaults) {
         let f = sig.function;
@@ -1449,8 +1449,9 @@ struct Checker<'a> {
     plain_assignments: Vec<Span>,
     /// Rewrites that only rename a call of a source method, such as a
     /// trait-qualified call or a method under its qualified runtime name
-    /// (ADR 0160): the allocation analysis follows the method itself.
-    source_calls: Vec<usize>,
+    /// (ADR 0160): the allocation analysis follows the method itself,
+    /// through the named trait when the receiver is a type parameter.
+    source_calls: Vec<(usize, Option<String>)>,
     /// Match arms that only the integer interval analysis finds
     /// unreachable (ADR 0138), reported by `shiki lint` as SHK-W009.
     redundant_arms: Vec<Span>,
@@ -2072,14 +2073,21 @@ impl Checker<'_> {
 
     /// A trait method's own type parameters (ADR 0162), as fresh
     /// variables for one call through a bound or a trait object.
-    pub(super) fn fresh_method_generics(&mut self, req: &Requirement, sig: Ty, span: Span) -> Ty {
+    /// The requirement at a call on `receiver` through a bound or a trait
+    /// object, with fresh variables for the method's own type parameters.
+    pub(super) fn fresh_method_generics(
+        &mut self,
+        req: &Requirement,
+        receiver: &Ty,
+        span: Span,
+    ) -> Ty {
         if req.generics.is_empty() {
-            return sig;
+            return req.for_receiver(receiver, None);
         }
-        let vars: HashMap<&str, Ty> = req
+        let vars: HashMap<String, Ty> = req
             .generics
             .iter()
-            .map(|g| (g.as_str(), self.inf.fresh()))
+            .map(|g| (g.clone(), self.inf.fresh()))
             .collect();
         for v in vars.values() {
             self.inf.copy_required.push((
@@ -2088,10 +2096,7 @@ impl Checker<'_> {
                 "generic function arguments must be copyable",
             ));
         }
-        sig.substitute(&mut |t| match t {
-            Ty::Param(p) => vars.get(p.as_str()).cloned(),
-            _ => None,
-        })
+        req.with_own(receiver, None, &vars)
     }
 
     /// The runtime name of a receiver method of a nominal type that only
@@ -4668,8 +4673,10 @@ impl Checker<'_> {
             }
             return Ok(Ty::Option(Box::new(Ty::String)));
         }
-        // A trait method that runs under a qualified name (ADR 0160).
+        // A trait method that runs under a qualified name (ADR 0160), and
+        // the bound that provides it when the receiver is a type parameter.
         let mut runtime: Option<String> = None;
+        let mut through: Option<String> = None;
         let method = match &ty {
             Ty::Named(record, _) => {
                 let key = match self
@@ -4767,12 +4774,10 @@ impl Checker<'_> {
                     let q = self.globals.trait_method_name(t, &name.text);
                     if q != name.text {
                         runtime = Some(q);
+                        through = Some(t.to_string());
                     }
                 }
-                chosen.map(|(_, req)| {
-                    let sig = req.for_receiver(&ty, None);
-                    self.fresh_method_generics(req, sig, name.span)
-                })
+                chosen.map(|(_, req)| self.fresh_method_generics(req, &ty, name.span))
             }
             // The methods of the trait and of its source supertraits are
             // visible through a trait object (#215). Object safety leaves
@@ -4801,8 +4806,7 @@ impl Checker<'_> {
                         format!("method '{}' is private", name.text),
                     ));
                 }
-                let sig = req.for_receiver(&ty, None);
-                let sig = self.fresh_method_generics(req, sig, name.span);
+                let sig = self.fresh_method_generics(req, &ty, name.span);
                 let q = self.globals.trait_method_name(&owner, &name.text);
                 if q != name.text {
                     runtime = Some(q);
@@ -4834,7 +4838,7 @@ impl Checker<'_> {
                 let replacement =
                     traits::method(self.elaborated(base), &q, span, self.elaborated_all(args));
                 self.rewrites.insert(site, replacement);
-                self.source_calls.push(site);
+                self.source_calls.push((site, through));
             }
             return Ok(result);
         }

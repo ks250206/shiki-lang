@@ -53,8 +53,9 @@ struct Context<'a> {
     dyn_coercions: &'a HashMap<Span, (Ty, Ty)>,
     /// Standard-trait elaborations (ADR 0104), by source expression address.
     rewrites: &'a HashMap<usize, Expr>,
-    /// The rewrites that only rename a call of a source method.
-    source_calls: &'a HashSet<usize>,
+    /// The rewrites that only rename a call of a source method, with the
+    /// trait the checker chose for a type-parameter receiver.
+    source_calls: &'a HashMap<usize, Option<String>>,
 }
 
 /// What one body does: its first allocating operation, in source order,
@@ -76,7 +77,7 @@ pub(super) fn check(
     captures: &HashMap<Span, HashSet<String>>,
     dyn_coercions: &HashMap<Span, (Ty, Ty)>,
     rewrites: &HashMap<usize, Expr>,
-    source_calls: &HashSet<usize>,
+    source_calls: &HashMap<usize, Option<String>>,
 ) -> Vec<Diagnostic> {
     let annotated_trait = program
         .traits
@@ -392,7 +393,7 @@ impl Walk<'_, '_> {
         let site = std::ptr::from_ref(e) as usize;
         if !matches!(e.kind, DefaultStruct(..))
             && self.cx.rewrites.contains_key(&site)
-            && !self.cx.source_calls.contains(&site)
+            && !self.cx.source_calls.contains_key(&site)
         {
             self.fail(
                 e.span,
@@ -667,7 +668,23 @@ impl Walk<'_, '_> {
                 return;
             }
         }
-        let through = match &receiver {
+        // The trait the checker chose among bounds that share the method
+        // (ADR 0160), or of a trait-qualified call such as `A.get(x)`.
+        let chosen = self
+            .cx
+            .source_calls
+            .get(&(std::ptr::from_ref(e) as usize))
+            .and_then(Option::as_ref);
+        // `A.get(x)` with `x: T` dispatches on its first argument.
+        let dispatch = match (&receiver, chosen, args.first()) {
+            (None, Some(_), Some(first)) => self.ty(first.span).cloned(),
+            _ => receiver.clone(),
+        };
+        let through = match &dispatch {
+            Some(Ty::Param(param)) if let Some(t) = chosen => Some((
+                format!("the type parameter {}", display_name(param)),
+                self.cx.trait_method(t, &name.text).map(|m| (t, m)),
+            )),
             Some(Ty::Param(param)) => {
                 let found = self.unit.function.bounds.iter().find_map(|(p, t)| {
                     (p.text == *param)

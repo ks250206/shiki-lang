@@ -1578,7 +1578,30 @@ fn declarations(
                             "declare bounds on the impl",
                         ));
                     }
-                    // Method type parameters follow the impl's (ADR 0119).
+                    // Method type parameters follow the impl's (ADR 0119),
+                    // under names of their own: `T` in `impl[T]` and
+                    // `fn f[T]` would be one type.
+                    if let Some(g) = method
+                        .generics
+                        .iter()
+                        .find(|g| generics.iter().any(|t| t.name.text == g.name.text))
+                    {
+                        return Err(Diagnostic::new(
+                            "SHK-P001",
+                            g.name.span,
+                            if interface.is_some() {
+                                format!(
+                                    "the type parameter {0} of method '{1}' is already a type parameter of the impl; rename the impl's, as in impl[{0}2]",
+                                    g.name.text, method.name.text
+                                )
+                            } else {
+                                format!(
+                                    "the type parameter {0} of method '{1}' is already a type parameter of the impl; rename it, as in fn {1}[{0}2](...)",
+                                    g.name.text, method.name.text
+                                )
+                            },
+                        ));
+                    }
                     let own = std::mem::take(&mut method.generics);
                     let inherited = if specialized.is_some() {
                         &[][..]

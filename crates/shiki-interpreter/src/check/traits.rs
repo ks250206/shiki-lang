@@ -1091,7 +1091,6 @@ impl Checker<'_> {
             ));
         }
         let runtime = self.globals.trait_method_name(interface, &member.text);
-        let mut source = false;
         let signature = match &resolved {
             Ty::Named(record, _)
                 if let Some(sig) = self
@@ -1101,7 +1100,6 @@ impl Checker<'_> {
                     .and_then(|m| m.get(&runtime)) =>
             {
                 self.definitions.insert(member.span, sig.function.name.span);
-                source = true;
                 let Ty::Function(mut params, result, row) =
                     sig.instantiate(&mut self.inf, member.span, &[])
                 else {
@@ -1110,10 +1108,7 @@ impl Checker<'_> {
                 self.inf.unify(&params.remove(0), &ty, receiver.span)?;
                 Ty::Function(params, result, row)
             }
-            _ => {
-                let sig = req.for_receiver(&resolved, None);
-                self.fresh_method_generics(req, sig, member.span)
-            }
+            _ => self.fresh_method_generics(req, &resolved, member.span),
         };
         let result = self.adopted(signature, hint, |c, ty| c.apply_declared(member, ty, rest))?;
         let span = here.map_or(member.span, |(_, s)| s);
@@ -1124,8 +1119,8 @@ impl Checker<'_> {
             self.elaborated_all(rest),
         );
         self.record(here, replacement);
-        if source && let Some((site, _)) = here {
-            self.source_calls.push(site);
+        if let Some((site, _)) = here {
+            self.source_calls.push((site, Some(interface.to_owned())));
         }
         Ok(result)
     }
@@ -1205,10 +1200,9 @@ impl Checker<'_> {
                 .filter(|(p, _)| p.text == owner.text)
                 .filter_map(|(_, b)| {
                     let t = self.globals.traits.get(&b.text)?;
-                    let req = t.methods.get(&member.text).filter(|r| !r.receiver)?;
-                    Some((req, req.for_receiver(&Ty::Param(owner.text.clone()), None)))
+                    t.methods.get(&member.text).filter(|r| !r.receiver)
                 });
-            let Some((req, signature)) = found.next() else {
+            let Some(req) = found.next() else {
                 // No bound provides it: name the traits that would.
                 let traits: Vec<String> = self
                     .globals
@@ -1247,7 +1241,8 @@ impl Checker<'_> {
                     ),
                 ));
             }
-            let signature = self.fresh_method_generics(req, signature, member.span);
+            let signature =
+                self.fresh_method_generics(req, &Ty::Param(owner.text.clone()), member.span);
             let result =
                 self.adopted(signature, hint, |c, ty| c.apply_declared(member, ty, args))?;
             let ty = Ty::Param(owner.text.clone());

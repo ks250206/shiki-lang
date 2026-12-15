@@ -584,4 +584,33 @@ fn main() {{}}
     assert!(message.contains("calls 'P.get'"), "{message}");
     assert!(message.contains("a string literal allocates"), "{message}");
     assert_eq!(at, "get");
+    // Through a type parameter with both bounds, the analysis follows the
+    // bound the checker chose, not the first bound that declares `get`.
+    let src = format!(
+        "{decls}
+@no_alloc
+fn chosen[T: B + A](x: T) -> Int {{
+  let n: Int = x.get()
+  n + A.get(x)
+}}
+fn main() effects {{ Console }} {{
+  println(chosen(P {{ n: 3 }}))
+}}
+"
+    );
+    assert_eq!(run(&src).unwrap(), "6\n");
+    for body in ["let s: String = x.get()\n  s.len()", "B.get(x).len()"] {
+        let src = format!(
+            "{decls}
+@no_alloc
+fn other[T: A + B](x: T) -> Int {{
+  {body}
+}}
+fn main() {{}}
+"
+        );
+        let (message, at) = rejected(&src);
+        assert!(message.contains("mark 'B.get' @no_alloc"), "{message}");
+        assert_eq!(at, "get");
+    }
 }

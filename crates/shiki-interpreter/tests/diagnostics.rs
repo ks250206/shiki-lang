@@ -1479,6 +1479,17 @@ fn unsupported_trait_forms_say_what_to_write_instead() {
             "SHK-T007",
             "a trait is implemented for every instance of a generic type, not for one such as Box[Int]; write impl[T] Display for Box[T]",
         ),
+        // A method's type parameter under the impl's name would be one type.
+        (
+            "struct Box[T] { v: T }\nimpl[T] Box[T] {\n  fn twice[T](self: Self, x: T) -> (T, T) { (x, x) }\n}\nfn main() {}".into(),
+            "SHK-P001",
+            "the type parameter T of method 'twice' is already a type parameter of the impl; rename it, as in fn twice[T2](...)",
+        ),
+        (
+            "trait T1 {\n  fn ap[T](self: Self, u: T) -> T\n}\nstruct Box[T] { v: T }\nimpl[T] T1 for Box[T] {\n  fn ap[T](self: Self, u: T) -> T { u }\n}\nfn main() {}".into(),
+            "SHK-P001",
+            "the type parameter T of method 'ap' is already a type parameter of the impl; rename the impl's, as in impl[T2]",
+        ),
     ] {
         let (found, text) = message(&src);
         assert_eq!(found, code, "{src}: {text}");
