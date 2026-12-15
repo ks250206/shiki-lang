@@ -38,7 +38,7 @@ shiki run examples/portable_async.shiki --target native
 shiki run examples/portable_async.shiki --target wasm
 ```
 
-ネイティブと WASI の生成コード、ブラウザの Playground では、1 つのスレッドがタスクを順に進めます。待機中には別のタスクが進み、Playground はタイマーを待つ間にブラウザに制御を返します。`Task.join`、`Task.select`、`Task.timeout`、`Task.sleep`、`Clock.now_millis`、`Clock.monotonic_nanos` が使えます。中止したタスクの [後始末](../generator/) も、呼び出し元に結果を返す前に実行します。長い同期処理があると、ほかのタスクの開始や中止の検知が遅れることがあります。
+ネイティブと WASI の生成コード、ブラウザの Playground では、1 つのスレッドがタスクを順に進めます。待機中には別のタスクが進み、Playground はタイマーを待つ間にブラウザに制御を返します。`Task.join`、`Task.zip`、`Task.select`、`Task.timeout`、`Task.sleep`、`Clock.now_millis`、`Clock.monotonic_nanos` が使えます。中止したタスクの [後始末](../generator/) も、呼び出し元に結果を返す前に実行します。長い同期処理があると、ほかのタスクの開始や中止の検知が遅れることがあります。
 
 ## CLI でデータベースを使う
 
@@ -62,6 +62,31 @@ Err("permission denied: Sql.query_int")
 ```
 
 `Task.join` は戻り値が同じ型のタスクを2〜32個受け取ります。引数は左から順に一度だけ評価し、子タスクの出力と結果を引数順にまとめます。アサーション違反などで1つが異常終了すると、ほかのタスクにも中止を伝え、すべてのタスクの終了を待ちます。`Err` は通常の戻り値なので、ほかのタスクは処理を続けます。
+
+出力は、まだ終わっていない最初のタスクの分を実行中に書き出します。後ろのタスクの出力は、それより前のタスクがすべて終わるまで保留します。並びは各タスクを順に実行したときと同じで、長いタスクの途中経過もすぐに表示されます。
+
+戻り値の型が異なるタスクは `Task.zip` で待ちます。結果は引数の順のタプルです。中止、タスク数の上限、引数の評価順は `Task.join` と同じです。
+
+```shiki
+async fn count(text: String) -> Int effects { Async } {
+  text.len()
+}
+
+async fn label(n: Int) -> String effects { Async } {
+  "item-" + n.to_string()
+}
+
+async fn main() effects { Async, Console } {
+  let (n, name) = await Task.zip(count("shiki"), label(7))
+  println((n, name))
+}
+```
+
+```text title="実行結果"
+(5, "item-7")
+```
+
+`Task.zip` はインタプリタ、ネイティブ、WASI、Playground で `Task.timeout` の中でも使えます。JavaScript の出力では、`Task.join` と同じく `await` で直接待つ場合だけ使えます。
 
 タスクは `await square(4)` のように直接待つか、`Task.join` や `Task.timeout` に直接渡します。変数への保存や再利用はできません。`Result` を `?` で伝播するときは `(await fetch())?` と書きます。
 

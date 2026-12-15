@@ -27,7 +27,12 @@ pub(super) fn values(q: &Query, model: &str) -> Vec<Value> {
             continue;
         };
         let Some(array) = name.strip_suffix(".len") else {
-            out.push(json!({"name": name, "value": render(q, &value)}));
+            let shown = match q.widths.get(name) {
+                Some(width) => fixed(&value, width.starts_with('I')),
+                None => None,
+            };
+            let shown = shown.unwrap_or_else(|| render(q, &value));
+            out.push(json!({"name": name, "value": shown}));
             continue;
         };
         let Some((_, _, storage)) = q.arrays.iter().find(|(n, ..)| n == array) else {
@@ -108,6 +113,30 @@ fn shiki(q: &Query, sexp: &Sexp) -> String {
             }
         }
     }
+}
+
+/// A fixed-width integer from its bit vector `#x7fffffff` or `#b1010`.
+fn fixed(value: &str, signed: bool) -> Option<String> {
+    let (bits, width) = if let Some(x) = value.strip_prefix("#x") {
+        (u128::from_str_radix(x, 16).ok()?, x.len() * 4)
+    } else if let Some(b) = value.strip_prefix("#b") {
+        (u128::from_str_radix(b, 2).ok()?, b.len())
+    } else {
+        return None;
+    };
+    if !(1..=128).contains(&width) {
+        return None;
+    }
+    if signed && bits >> (width - 1) & 1 == 1 {
+        // Two's complement: subtract 2^width, which fits in i128 below 128 bits.
+        let magnitude = if width == 128 {
+            (!bits).wrapping_add(1)
+        } else {
+            (1u128 << width) - bits
+        };
+        return Some(format!("-{magnitude}"));
+    }
+    Some(bits.to_string())
 }
 
 /// An IEEE 754 binary64 or binary32 value `(fp sign exponent significand)`.
@@ -237,6 +266,24 @@ mod tests {
         assert_eq!(render(&q, "(fp #b0 #b01111111111 #x8000000000000)"), "1.5");
         assert_eq!(render(&q, "(fp #b1 #b10000000000 #x0000000000000)"), "-2.0");
         assert_eq!(render(&q, "(_ NaN 11 53)"), "NaN");
+    }
+
+    #[test]
+    fn fixed_width_integers_read_their_sign() {
+        assert_eq!(
+            super::fixed("#x7fffffff", true).as_deref(),
+            Some("2147483647")
+        );
+        assert_eq!(super::fixed("#xffffffff", true).as_deref(), Some("-1"));
+        assert_eq!(
+            super::fixed("#xffffffff", false).as_deref(),
+            Some("4294967295")
+        );
+        assert_eq!(super::fixed("#b10000000", true).as_deref(), Some("-128"));
+        assert_eq!(
+            super::fixed(&format!("#x8{}", "0".repeat(31)), true).as_deref(),
+            Some("-170141183460469231731687303715884105728")
+        );
     }
 
     #[test]

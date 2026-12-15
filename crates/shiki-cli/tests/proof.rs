@@ -3291,3 +3291,99 @@ fn inc(x: Int) -> Int
         .collect();
     assert_eq!(term_fns, vec!["inc"], "{report4}");
 }
+
+/// A counterexample shows where the obligation fails in lines and columns
+/// and the inputs as Shiki values; literals and updates of a record with an
+/// invariant must establish it (ADR 0165).
+#[test]
+#[ignore = "requires Z3"]
+fn counterexamples_show_positions_and_values_and_literals_check_invariants() {
+    let src = r#"struct Range { lo: Int, hi: Int, invariant lo <= hi }
+
+fn shrink(r: Range, by: Int) -> Range
+  requires by >= 0 && by <= 100 && r.lo > -1000 && r.hi < 1000
+{
+  Range { hi: r.hi - by, ..r }
+}
+
+fn widen(r: Range, by: Int) -> Range
+  requires by >= 0 && by <= 100 && r.hi < 1000
+{
+  Range { hi: r.hi + by, ..r }
+}
+
+fn make(a: Int) -> Range
+  requires a >= 0 && a < 1000
+{
+  Range { lo: 0, hi: a }
+}
+
+fn first(xs: Array[Int], small: I8, o: Option[(Int, Bool)]) -> Int
+  requires xs.len() > 2
+  ensures result > 0
+{
+  xs[0]
+}
+"#;
+    let out = run(src, &["prove"], false);
+    let report = result(&out);
+    let rows: std::collections::HashMap<_, _> = report["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["function"].as_str().unwrap().to_owned(), row.clone()))
+        .collect();
+    assert_eq!(rows["widen"]["status"], "proven", "{}", rows["widen"]);
+    assert_eq!(rows["make"]["status"], "proven", "{}", rows["make"]);
+    let shrink = &rows["shrink"];
+    assert_eq!(shrink["status"], "disproven", "{shrink}");
+    let violation = &shrink["violations"][0];
+    assert_eq!(violation["kind"], "invariant", "{shrink}");
+    assert_eq!(
+        (violation["line"].as_u64(), violation["column"].as_u64()),
+        (Some(6), Some(3))
+    );
+    let values = shrink["counterexample"]["values"].as_array().unwrap();
+    assert_eq!(values[0]["name"], "r");
+    assert!(
+        values[0]["value"]
+            .as_str()
+            .unwrap()
+            .starts_with("Range { lo: "),
+        "{shrink}"
+    );
+    assert_eq!(values[1]["name"], "by");
+    let first = &rows["first"];
+    assert_eq!(first["status"], "disproven", "{first}");
+    assert_eq!(first["violations"][0]["kind"], "postcondition");
+    assert_eq!(first["violations"][0]["line"], 23);
+    let values = first["counterexample"]["values"].as_array().unwrap();
+    let names: Vec<_> = values.iter().map(|v| v["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["xs", "small", "o"]);
+    let xs = values[0]["value"].as_str().unwrap();
+    assert!(
+        xs.starts_with('[') && xs.matches(", ").count() >= 2,
+        "{first}"
+    );
+    let small: i64 = values[1]["value"].as_str().unwrap().parse().unwrap();
+    assert!((-128..=127).contains(&small), "{first}");
+    let o = values[2]["value"].as_str().unwrap();
+    assert!(o == "None" || o.starts_with("Some(("), "{first}");
+    // The text report prints the same.
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("ranges.shiki");
+    fs::write(&path, src).unwrap();
+    let text = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .arg("prove")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.contains(&format!(
+            "  invariant may fail at {}:6:3\n  counterexample: r = Range {{ lo: ",
+            path.display()
+        )),
+        "{text}"
+    );
+}

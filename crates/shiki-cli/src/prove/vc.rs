@@ -56,6 +56,8 @@ pub struct Query {
     /// Array parameters: name, length term and storage, whose first
     /// elements a counterexample shows.
     pub arrays: Vec<(String, String, String)>,
+    /// Fixed-width integer parameters and their type names (`I32`, `U8`).
+    pub widths: BTreeMap<String, &'static str>,
     pub obligations: Vec<(&'static str, Span)>,
     /// Ghost calls outside quantifiers: function, call site and SMT term,
     /// whose model values accompany a counterexample (ADR 0074).
@@ -328,6 +330,7 @@ pub fn generate(
             constructors: BTreeMap::new(),
             fields: BTreeMap::new(),
             arrays: vec![],
+            widths: BTreeMap::new(),
             obligations: vec![],
             calls: vec![],
             uncontracted: vec![],
@@ -428,6 +431,9 @@ fn build(v: &mut Vc<'_>) -> Result<()> {
         }
         let sort = v.sort(n.span)?;
         let term = input(v, sort);
+        if let Some(width) = v.fixed(n.span) {
+            v.query.widths.insert(n.text.clone(), width.name());
+        }
         v.query.inputs.push(format!("{}={term}", n.text));
         v.env.insert(n.text.clone(), (term, sort, false));
     }

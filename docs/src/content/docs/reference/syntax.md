@@ -36,6 +36,7 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | --- | --- |
 | `async fn f() effects { Async } {}` | [非同期関数を定義する](../../guide/async/) |
 | `await Task.join(f(), g())` | 2つの処理の完了を待つ |
+| `let (a, b) = await Task.zip(f(), g())` | 型の異なる2つの処理の結果をタプルで受け取る |
 | `theorem same(n: Nat): n == n by { rfl }` | [論理宣言と証明](../../guide/kernel/) |
 | `Map.new().insert("本", 3)` | [キーと値を対応付ける](../../next/collections/) |
 | `Set.new().insert(3)` | 集合を作る |
