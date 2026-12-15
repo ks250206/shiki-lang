@@ -275,6 +275,18 @@ pub fn timeout<'a>(ms: i64, mut job: Job<'a>, span: Span) -> Job<'a> {
     })
 }
 
+/// `Task.zip`: a join whose results form a tuple (ADR 0165).
+pub fn zip<'a>(jobs: Vec<Job<'a>>, span: Span) -> Job<'a> {
+    let group = group(jobs, false, span);
+    Box::pin(async move {
+        let Value::Array(items, _) = group.await? else {
+            unreachable!("a join returns an array")
+        };
+        let values = (0..items.len()).map(|i| items.item(i)).collect();
+        Value::variant(TUPLE, values, span)
+    })
+}
+
 pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
     Box::pin(async move {
         let width = CURRENT.with_borrow(|s| s.width.max(1)) * jobs.len();
@@ -299,6 +311,10 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
             .collect();
         let mut first = None;
         let mut cancel = None;
+        // Output streams in argument order (ADR 0165): the first unfinished
+        // task writes through after each poll, later ones wait their turn.
+        let mut head = 0;
+        let mut written = Ok(());
         poll_fn(|cx| {
             let mut pending = false;
             for (i, (job, state, value)) in children.iter_mut().enumerate() {
@@ -332,6 +348,17 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
                     pending = true;
                 }
             }
+            while let Some((_, state, value)) = children.get_mut(head) {
+                let output = state.output.as_mut().expect("task output");
+                if written.is_ok() && !output.is_empty() {
+                    written = Output.write_all(output);
+                }
+                output.clear();
+                if value.is_none() {
+                    break;
+                }
+                head += 1;
+            }
             if pending {
                 Poll::Pending
             } else {
@@ -339,12 +366,10 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
             }
         })
         .await;
+        written.map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
         let mut values = Vec::new();
         let mut error = None;
-        for (i, (_, state, result)) in children.into_iter().enumerate() {
-            Output
-                .write_all(&state.output.unwrap())
-                .map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
+        for (i, (_, _, result)) in children.into_iter().enumerate() {
             match result.unwrap() {
                 Ok(v) if !select || Some(i) == first => values.push(v),
                 Err(e) if e.code != "SHK-R009" && error.is_none() => error = Some(e),

@@ -3071,13 +3071,27 @@ impl Checker<'_> {
                 ));
                 return Ok(Ty::Array(Box::new(result)));
             }
-            "Task.join" | "Task.select" if group => {
+            "Task.join" | "Task.select" | "Task.zip" if group => {
                 if !(2..=MAX_TASKS).contains(&args.len()) {
                     return Err(Diagnostic::new(
                         "SHK-T002",
                         n.span,
                         format!("{} expects 2 to {MAX_TASKS} tasks", n.text),
                     ));
+                }
+                if n.text == "Task.zip" {
+                    // One result per task, each of its own type (ADR 0165).
+                    let mut items = Vec::with_capacity(args.len());
+                    for arg in args {
+                        let t = self.worker(arg, handlers)?;
+                        self.inf.copy_required.push((
+                            t.clone(),
+                            n.span,
+                            "Task.zip collects reusable results",
+                        ));
+                        items.push(t);
+                    }
+                    return Ok(Ty::Named(TUPLE.into(), items));
                 }
                 let mut t = self.worker(&args[0], handlers)?;
                 for arg in &args[1..] {
@@ -3108,7 +3122,7 @@ impl Checker<'_> {
             "Task.timeout" if group && handlers.is_empty() => {
                 arity(n, 2, args.len())?;
                 self.expect(&args[0], &Int)?;
-                let join = matches!(&Self::task_target(&args[1]).kind, ExprKind::Call(name, _) if matches!(name.text.as_str(),"Task.join" | "Task.select" | "Task.all" | "Mutex.with" | "Semaphore.with"));
+                let join = matches!(&Self::task_target(&args[1]).kind, ExprKind::Call(name, _) if matches!(name.text.as_str(),"Task.join" | "Task.select" | "Task.zip" | "Task.all" | "Mutex.with" | "Semaphore.with"));
                 return Ok(fallible(self.task(&args[1], join)?));
             }
             "Sql.query_params" | "Sql.transaction_params" => {

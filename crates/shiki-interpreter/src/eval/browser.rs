@@ -83,12 +83,16 @@ impl<'a> Vm<'a> {
                 .into());
             };
             let job: Job<'a> = match name.text.as_str() {
-                "Task.join" | "Task.select" => {
+                "Task.join" | "Task.select" | "Task.zip" => {
                     let mut jobs = vec![];
                     for arg in args {
                         jobs.push(self.prepare(arg, env).await?);
                     }
-                    portable::group(jobs, name.text == "Task.select", span)
+                    if name.text == "Task.zip" {
+                        portable::zip(jobs, span)
+                    } else {
+                        portable::group(jobs, name.text == "Task.select", span)
+                    }
                 }
                 "Task.timeout" => {
                     let ms = self.suspend(&args[0], env).await?.integer();

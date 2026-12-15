@@ -640,16 +640,20 @@ impl Lower<'_> {
         if let ExprKind::Call(n, args) = &e.kind {
             let name = n.text.as_str();
             return match name {
-                "Task.join" | "Task.select" => {
+                "Task.join" | "Task.select" | "Task.zip" => {
                     let children = args
                         .iter()
                         .map(|a| self.task(a))
                         .collect::<Vec<_>>()
                         .join(",");
-                    format!(
-                        "portable::group(vec![{children}],{},{span:?})",
-                        name == "Task.select"
-                    )
+                    if name == "Task.zip" {
+                        format!("portable::zip(vec![{children}],{span:?})")
+                    } else {
+                        format!(
+                            "portable::group(vec![{children}],{},{span:?})",
+                            name == "Task.select"
+                        )
+                    }
                 }
                 "Task.timeout" => format!(
                     "portable::timeout(({}).integer(),{},{span:?})",

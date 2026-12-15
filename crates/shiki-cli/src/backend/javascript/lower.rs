@@ -1576,7 +1576,7 @@ impl Lower<'_> {
         let ExprKind::Call(n, args) = &e.kind else {
             return Err(unsupported(e.span, "task expression"));
         };
-        if n.text == "Task.join" {
+        if n.text == "Task.join" || n.text == "Task.zip" {
             let mut jobs = vec![];
             for arg in args {
                 let ExprKind::Call(task, inputs) = &arg.kind else {
@@ -1586,11 +1586,13 @@ impl Lower<'_> {
                 let values = self.args(inputs)?;
                 jobs.push(format!("[{function}, [{values}]]"));
             }
-            Ok(format!(
-                "await join($ctx, [{}], {})",
-                jobs.join(", "),
-                site(e.span)
-            ))
+            let joined = format!("await join($ctx, [{}], {})", jobs.join(", "), site(e.span));
+            Ok(if n.text == "Task.zip" {
+                // One result per task as a tuple (ADR 0165).
+                format!("variant(\"@tuple\", [...({joined})], {})", site(e.span))
+            } else {
+                joined
+            })
         } else {
             let function = self.task_function(n)?;
             let values = self.args(args)?;

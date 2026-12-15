@@ -1388,7 +1388,7 @@ pub fn namespace_members(receiver: &str) -> &'static [&'static str] {
             "cancel",
             "tool",
         ],
-        "Task" => &["all", "join", "select", "sleep", "timeout"],
+        "Task" => &["all", "join", "select", "sleep", "timeout", "zip"],
         "Channel" => &["new", "send", "recv", "select", "close"],
         "Atomic" => &["new", "load", "store", "compare_exchange", "fetch_add"],
         "Cell" => &["new"],

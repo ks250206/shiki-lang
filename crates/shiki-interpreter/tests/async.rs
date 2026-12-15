@@ -60,6 +60,45 @@ println(await Task.timeout(1000, Task.sleep(1)))"#,
     assert!(t.elapsed() < Duration::from_secs(4));
 }
 #[test]
+fn zip_returns_a_tuple_of_differently_typed_results() {
+    let source = r#"async fn wait(n: Int) -> Int effects { Async, Clock } { let _ = await Task.sleep(n); n }
+async fn text(s: String) -> String effects { Async } { s }
+async fn fail() -> Bool effects { Async } { assert false; true }
+async fn busy() -> Int effects { Async } { while true {}; 0 }
+async fn main() effects { Async, Clock, Console } {
+    let (n, s): (Int, String) = await Task.zip(wait(3), text("x"))
+    println((n, s))
+    println(await Task.timeout(5, Task.zip(busy(), text("y"))))
+    println(await Task.timeout(500, Task.zip(wait(1), text("z"), wait(2))))
+    println(await Task.zip(busy(), fail()))
+}"#;
+    let p = parse(source).unwrap();
+    let mut out = vec![];
+    let e = check(&p).unwrap().run(&mut out).unwrap_err();
+    assert_eq!(e.code, "SHK-R003");
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "(3, \"x\")\nErr(\"timeout\")\nOk((1, \"z\", 2))\n"
+    );
+    for (body, code) in [
+        ("let _ = await Task.zip(text(\"a\"))", "SHK-T002"),
+        (
+            "let (a, b): (String, Int) = await Task.zip(text(\"a\"), text(\"b\"))",
+            "SHK-T001",
+        ),
+    ] {
+        let src = format!(
+            "async fn text(s: String) -> String effects {{ Async }} {{ s }}\nasync fn main() effects {{ Async }} {{ {body} }}"
+        );
+        assert_eq!(
+            check(&parse(&src).unwrap()).err().unwrap().code,
+            code,
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn trap_interrupts_sibling_and_timeouts_restore_vm() {
     let p = parse(
         r#"async fn fail() -> Int effects { Async } { assert false; 1 }

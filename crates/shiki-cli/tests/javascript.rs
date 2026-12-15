@@ -276,6 +276,7 @@ fn compare_execution_and_trap_spans() {
         "tensor-map",
         "lru-generic",
         "invariant-literals",
+        "task-zip",
         "numeric-review",
         "text-review",
         "sleep-limit",
