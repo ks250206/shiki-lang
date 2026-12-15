@@ -1,0 +1,45 @@
+// Task.timeout, Task.select and cancellation of sibling tasks: output,
+// cleanups and results are the same on every target.
+async fn slow(n: Int) -> Int effects { Async, Clock, Console } {
+  defer { println(format("cleanup {}", n)) }
+  let _ = await Task.sleep(n * 50)
+  println(format("finished {}", n))
+  n
+}
+
+async fn spin() -> Int effects { Async } {
+  let mut n = 0
+  while true {
+    n += 1
+  }
+  n
+}
+
+async fn count(limit: Int) -> Int effects { Async } {
+  let mut total = 0
+  for i in 0..<limit {
+    total += i % 7
+  }
+  total
+}
+
+async fn checked(n: Int) -> Result[Int, String] effects { Async, Clock } {
+  (await Task.sleep(1))?
+  if n < 0 { Err("negative") } else { Ok(n * 2) }
+}
+
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.timeout(-1, slow(1)))
+  println(await Task.timeout(1000, slow(1)))
+  println(await Task.timeout(100, Task.join(slow(1), slow(5))))
+  println(await Task.timeout(1000, checked(-4)))
+  println(await Task.timeout(1000, checked(4)))
+  println(await Task.timeout(30, spin()))
+  println(await Task.timeout(5000, count(10000)))
+  println(await Task.select(slow(6), slow(1)))
+  println(await Task.select(spin(), slow(1)))
+  println(await Task.timeout(150, Task.select(slow(4), slow(1))))
+  println(await Task.timeout(20, Task.select(slow(4), slow(3))))
+  println(await Task.timeout(175, Task.all([1, 2, 3], 2, slow)))
+  println(await Task.timeout(1000, Task.zip(checked(1), slow(1))))
+}

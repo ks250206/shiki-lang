@@ -86,7 +86,7 @@ async fn main() effects { Async, Console } {
 (5, "item-7")
 ```
 
-`Task.zip` はインタプリタ、ネイティブ、WASI、Playground で `Task.timeout` の中でも使えます。JavaScript の出力では、`Task.join` と同じく `await` で直接待つ場合だけ使えます。
+`Task.zip` はインタプリタ、ネイティブ、WASI、Playground、JavaScript の出力で `Task.timeout` の中でも使えます。
 
 タスクは `await square(4)` のように直接待つか、`Task.join` や `Task.timeout` に直接渡します。変数への保存や再利用はできません。`Task.all` のワーカーに直接書くクロージャー `fn(x) { square(x) }` は、要素ごとにタスクを1つ表すだけで、タスクを値として保存しません（[並行処理](../concurrency/#ワーカーをクロージャーで書く)）。`Result` を `?` で伝播するときは `(await fetch())?` と書きます。
 

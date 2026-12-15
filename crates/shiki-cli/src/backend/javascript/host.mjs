@@ -202,6 +202,7 @@ async function fileOp(host, op, raw, value, span) {
 }
 
 async function hostTask(op, span, ctx, ...args) {
+  check(ctx, span);
   let value;
   try {
     if (op === "Http.get") value = await httpGet(ctx.host, args[0], args[1]);
@@ -214,7 +215,8 @@ async function hostTask(op, span, ctx, ...args) {
           ? `duration exceeds ${limit / 1000} seconds; raise timeout_ms in the policy`
           : `duration exceeds ${limit} ms; raise timeout_ms in the policy`);
       }
-      await new Promise(resolve => setTimeout(resolve, Number(args[0])));
+      // A cancelled scope ends the sleep early (ADR 0172).
+      if (await wait(ctx, clock() + Number(args[0]))) throw new Error("timeout or cancellation");
     } else value = await fileOp(ctx.host, op, args[0], args[1], span);
   } catch (e) {
     // Do not leak host paths or file descriptor names in guest-visible errors;

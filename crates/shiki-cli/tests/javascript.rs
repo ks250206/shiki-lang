@@ -156,6 +156,50 @@ fn consuming_callbacks_grow_in_linear_time() {
 }
 
 #[test]
+#[ignore = "requires Node.js 24"]
+fn handed_records_update_in_place() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("lru.shiki"),
+        "import std.collections as c
+struct Log { lines: Array[Int], total: Int }
+fn add(log: Log, n: Int) -> Log {
+  let Log { lines, total } = log
+  let mut lines = lines
+  lines = lines.push(n)
+  Log { lines, total: total + n }
+}
+fn size(log: Log) -> Int { log.lines.len() }
+fn main() -> Result[Unit, String] effects { Console } {
+  let mut m = c.lru_cache[Int, Int](20000)?
+  for i in 0..<20000 { m = m.put(i, i) }
+  let mut hits = 0
+  for i in 0..<20000 {
+    let (hit, touched) = m.get(i)
+    m = touched.put(i + 20000, i)
+    if hit.is_some() && m.len() > 0 { hits += 1 }
+  }
+  let mut log = Log { lines: [], total: 0 }
+  for i in 0..<100000 {
+    log = add(log, i)
+    if size(log) < 0 { return Err(\"never\") }
+  }
+  println((m.len(), hits, size(log), log.total))
+  Ok(())
+}
+",
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    let out = success(cli(dir, &["run", "lru.shiki", "--target", "js"]));
+    assert_eq!(out, "(20000, 1, 100000, 4999950000)\n");
+    // Well under a second in a release build (#240); copying the maps of
+    // the cache on every `put` took minutes.
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}
+
+#[test]
 fn deterministic_standalone_build_and_package() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
@@ -216,7 +260,6 @@ fn unsupported_features_and_unsafe_output_fail_before_emission() {
         "pub fn samples(x: Map[Int, Int]) -> Int { x.len() }",
         "fn main() { let x = Complex(1.0,2.0); }",
         "async fn main() effects { Async, Network } { let x = await Tcp.exchange(\"127.0.0.1:9\", \"\"); }",
-        "async fn main() effects { Async } { let t = await Task.timeout(10, main()); }",
         "async fn main() effects { Async, Environment } { let p = await Sys.platform(); }",
         "async fn main() effects { Async, Process } { let s = await Signal.next(); }",
         "async fn main() effects { Async, FileSystem } { let d = await Fs.create_temp_dir(\"x\"); }",
@@ -368,6 +411,14 @@ fn compare_execution_and_trap_spans() {
         "generic-traits",
         "builtin-trait-impls",
         "consuming-callbacks",
+        "handed-values",
+        "task-cancellation",
+        "exact-numbers",
+        "json-codec",
+        "json-serde",
+        "codecs",
+        "csv",
+        "csv-serde",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -399,9 +450,25 @@ fn compare_execution_and_trap_spans() {
         "prove-bitfields",
         "layouts/main",
         "price",
+        "portable_async",
+        "exact",
+        "bigfloat",
+        "exchange",
+        "dataframe",
+        "instrument-csv",
+        "current-ramp",
+        "concurrency",
+        "typed-channels",
     ] {
         compare(&root, &format!("examples/{fixture}.shiki"), true);
     }
+    // Channels have no native or WASI implementation to share a
+    // conformance fixture with.
+    compare(
+        &root,
+        "crates/shiki-cli/tests/fixtures/channels.shiki",
+        true,
+    );
     let temp = tempdir().unwrap();
     let dir = temp.path();
     fs::write(
@@ -512,6 +579,52 @@ fn main() effects { Console } {
     )
     .unwrap();
     compare(dir, "exit.shiki", false);
+    // A trap in a task group stops its siblings, whose cleanups still run,
+    // and a trapping winner of Task.select reports its own trap (ADR 0172).
+    let tasks = r#"
+async fn slow(n: Int) -> Int effects { Async, Clock, Console } {
+  defer { println(format("cleanup {}", n)) }
+  let _ = await Task.sleep(n * 50)
+  println(format("finished {}", n))
+  n
+}
+async fn failing(ms: Int) -> Int effects { Async, Clock, Console } {
+  let _ = await Task.sleep(ms)
+  println("failing")
+  let empty: Array[Int] = []
+  empty[ms]
+}
+"#;
+    for main in [
+        "println(await Task.timeout(1000, Task.select(slow(4), failing(10))))",
+        "println(await Task.select(slow(1), slow(2)))\n  println(await Task.join(slow(3), failing(10), slow(2)))",
+    ] {
+        fs::write(
+            dir.join("tasks.shiki"),
+            format!(
+                "{tasks}async fn main() effects {{ Async, Clock, Console }} {{\n  {main}\n}}\n"
+            ),
+        )
+        .unwrap();
+        compare(dir, "tasks.shiki", false);
+    }
+    // Exact operators trap as the interpreter does (ADR 0173).
+    for expr in [
+        "exact.bigint(\"1\").unwrap() / exact.bigint(\"0\").unwrap()",
+        "exact.bigint(\"5\").unwrap() % exact.bigint(\"0\").unwrap()",
+        "exact.ratio(1, 2).unwrap() / exact.ratio(0, 1).unwrap()",
+        "exact.bigint(\"9\".repeat(3000)).unwrap() * exact.bigint(\"9\".repeat(3000)).unwrap()",
+        "-exact.bigint(\"9\".repeat(4096)).unwrap()",
+    ] {
+        fs::write(
+            dir.join("exact.shiki"),
+            format!(
+                "import std.exact\nfn main() effects {{ Console }} {{\n  println({expr})\n}}\n"
+            ),
+        )
+        .unwrap();
+        compare(dir, "exact.shiki", false);
+    }
     fs::write(
         dir.join("stderr.shiki"),
         r#"async fn main() -> Result[Unit, String] effects { Async, Console } {
@@ -1556,7 +1669,7 @@ fn unsupported_std_features_point_at_the_programs_call() {
     let dir = temp.path();
     fs::write(
         dir.join("main.shiki"),
-        "import std.serde as serde\n\nfn main() effects { Console } {\n  println(serde.parse_json(\"[1]\").is_ok())\n}\n",
+        "import std.regex as regex\n\nfn main() effects { Console } {\n  println(regex.find_all(\"a\", \"aa\").is_ok())\n}\n",
     )
     .unwrap();
     let out = cli(
@@ -1574,12 +1687,12 @@ fn unsupported_std_features_point_at_the_programs_call() {
     );
     assert_eq!(
         diag["message"],
-        "unsupported on the js target: Json.decode (used by std.serde.parse_json)"
+        "unsupported on the js target: Regex.find_all (used by std.regex.find_all)"
     );
     // The same through a standard-library method.
     fs::write(
         dir.join("main.shiki"),
-        "import std.serde as serde\n\nfn main() effects { Console } {\n  println(serde.Value.Float(1.0).to_json())\n}\n",
+        "import std.i18n as tr\nimport std.time as time\n\nfn main() effects { Console } {\n  println(tr.locale(\"en\").unwrap().format_datetime(time.parse(\"2024-02-29T03:00:00Z\").unwrap(), \"UTC\"))\n}\n",
     )
     .unwrap();
     let out = cli(
@@ -1594,10 +1707,10 @@ fn unsupported_std_features_point_at_the_programs_call() {
             .ends_with("main.shiki"),
         "{diag}"
     );
-    assert_eq!(diag["line"], 4, "{diag}");
+    assert_eq!(diag["line"], 5, "{diag}");
     assert_eq!(
         diag["message"],
-        "unsupported on the js target: Json.encode (used by std.serde.Value.to_json)"
+        "unsupported on the js target: Calendar.format (used by std.i18n.Locale.format_datetime)"
     );
 }
 

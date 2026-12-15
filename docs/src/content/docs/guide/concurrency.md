@@ -120,7 +120,7 @@ Ok(300)
 - ワーカーの効果（上の例では `Clock`）は呼び出し元でも宣言します。
 - 全体に期限を付けるときは `await Task.timeout(5000, Task.all(ids, 4, fetch_size))` のように包みます。
 
-インタープリター、ネイティブ、WASI、Playground、JavaScript の出力で使えます。JavaScript では `Task.timeout` に包めません（`Task.join` と同じ）。
+インタープリター、ネイティブ、WASI、Playground、JavaScript の出力で使えます。
 
 ### ワーカーをクロージャーで書く
 
@@ -274,7 +274,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
 Err("deadlock: every task is waiting on a channel or lock")
 ```
 
-チャネル・`Mutex`・`Semaphore` はネイティブ CLI の標準インタプリタで使えます。JavaScript の `Task.sleep` も同じ上限で、`--policy` の `timeout_ms` を読みます。WASM と Playground の `Task.sleep` の上限は 10 秒です。
+チャネル・`Mutex`・`Semaphore` はネイティブ CLI の標準インタプリタで使えます。チャネルは JavaScript の出力でも使え、待ちの上限と `deadlock` の報告もインタプリタと同じです。JavaScript の `Task.sleep` とチャネルの待ちも同じ上限で、`--policy` の `timeout_ms` を読みます。WASM と Playground の `Task.sleep` の上限は 10 秒です。
 
 ## ローカルで1件だけ HTTP に応答する
 
