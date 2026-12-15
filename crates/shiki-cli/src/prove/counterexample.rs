@@ -119,10 +119,9 @@ fn shiki(q: &Query, sexp: &Sexp) -> String {
 fn fixed(value: &str, signed: bool) -> Option<String> {
     let (bits, width) = if let Some(x) = value.strip_prefix("#x") {
         (u128::from_str_radix(x, 16).ok()?, x.len() * 4)
-    } else if let Some(b) = value.strip_prefix("#b") {
-        (u128::from_str_radix(b, 2).ok()?, b.len())
     } else {
-        return None;
+        let b = value.strip_prefix("#b")?;
+        (u128::from_str_radix(b, 2).ok()?, b.len())
     };
     if !(1..=128).contains(&width) {
         return None;
@@ -149,10 +148,9 @@ fn float(parts: &[Sexp]) -> Option<String> {
         };
         let (value, width) = if let Some(b) = atom.strip_prefix("#b") {
             (u64::from_str_radix(b, 2).ok()?, b.len())
-        } else if let Some(x) = atom.strip_prefix("#x") {
-            (u64::from_str_radix(x, 16).ok()?, x.len() * 4)
         } else {
-            return None;
+            let x = atom.strip_prefix("#x")?;
+            (u64::from_str_radix(x, 16).ok()?, x.len() * 4)
         };
         bits = bits.checked_shl(width as u32)? | value;
         widths.push(width);
