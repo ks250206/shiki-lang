@@ -191,6 +191,12 @@ function share(v) {
   if (v !== null && typeof v === "object" && v[OWNED]) v[OWNED] = false;
   return v;
 }
+// A `fold` or `Cell.update` callback that only updates its first parameter
+// in tail position or returns it (ADR 0158). The runtime is the sole holder
+// of the container it passes, so an owned one stays owned across calls; the
+// lowering marks only closure literals written as that argument.
+const CONSUMES = Symbol("consumes");
+function consuming(f) { f[CONSUMES] = true; return f; }
 function plainArray(v) { return Array.isArray(v) && !v.soa && v.enumMap === undefined && !v.queue; }
 function own(v, copy, span) {
   if (v[OWNED]) return v;
@@ -660,19 +666,22 @@ function staticCall(ctx, span, desc, member, ...args) {
 }
 // Cell[T] (ADR 0148): a shared mutable cell. Stored values are shared, so an
 // in-place update of an owned collection never reaches the cell's payload.
+// Only the result of a consuming `update` callback stays owned (ADR 0158):
+// the cell is then its sole holder, and `get` and `replace` share it.
 class ShikiCell { constructor(value) { this.value = share(value); this.full = true; } }
 function cellOp(ctx, span, op, cell, arg) {
   if (op === "new") return new ShikiCell(cell);
   if (!cell.full) fail(span, "SHK-R003", "the Cell lost its value when an earlier update callback failed");
   const old = cell.value;
   switch (op) {
-    case "get": return old;
+    case "get": return share(old);
     case "set": cell.value = share(arg); return undefined;
-    case "replace": cell.value = share(arg); return old;
+    case "replace": cell.value = share(arg); return share(old);
   }
   cell.full = false;
   cell.value = undefined;
-  cell.value = share(invoke(ctx, arg, span, old));
+  const next = invoke(ctx, arg, span, arg[CONSUMES] ? old : share(old));
+  cell.value = arg[CONSUMES] ? next : share(next);
   cell.full = true;
   return undefined;
 }
@@ -2065,7 +2074,7 @@ function method(ctx, v, op, args, bits, span) {
           acc = acc.fields[0];
         }
       }
-      return op === "try_fold" ? variant("Ok", [acc], span) : acc;
+      return op === "try_fold" ? variant("Ok", [acc], span) : share(acc);
     }
     default: throw new Error("invalid method");
   }
