@@ -614,8 +614,18 @@ function callStatic(ctx, span, head, params, member, args) {
   if (!fn) fail(span, "SHK-R003", head + "." + member.replace(/^@/u, "") + " is not supported on the JavaScript target");
   return fn(ctx, ...args, ...witnesses);
 }
+const OPERATOR_HOOKS = new Map([["@add", "+"], ["@sub", "-"], ["@mul", "*"], ["@div", "/"], ["@rem", "%"], ["@neg", "-"]]);
 // T.default(), T.parse(s) and the built-in From/TryFrom conversions.
 function staticCall(ctx, span, desc, member, ...args) {
+  // An operator through a bound inside a generic function (ADR 0163): a
+  // fixed-width integer is a BigInt without its width, so the witness gives
+  // the width's overflow rule; every other value dispatches as a hook.
+  const symbol = OPERATOR_HOOKS.get(member);
+  if (symbol !== undefined) {
+    const bits = FIXED_BITS[desc];
+    if (bits === undefined) return callHook(ctx, args[0], member, args.slice(1), span);
+    return args.length === 1 ? negate(args[0], bits, span) : binary(args[0], symbol, args[1], bits, span);
+  }
   const [head, params] = parseDescriptor(desc);
   const ok = x => variant("Ok", [x], span), err = m => variant("Err", [m], span);
   switch (member) {

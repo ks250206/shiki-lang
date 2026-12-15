@@ -2,7 +2,7 @@ use super::*;
 mod derive;
 mod layout;
 mod units;
-pub use derive::{DERIVABLE, STATIC_BOUNDS};
+pub use derive::{DERIVABLE, OPERATOR_BOUNDS, STATIC_BOUNDS};
 
 pub const EDITION: &str = "2026";
 /// A layout record's value is its bits (ADR 0108); derived comparisons,
