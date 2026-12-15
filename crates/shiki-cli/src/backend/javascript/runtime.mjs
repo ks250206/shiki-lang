@@ -847,7 +847,9 @@ function callStatic(ctx, span, head, params, member, args) {
   const owner = head === "@tuple" ? head + params.length : head;
   const fn = HOOKS.get("static:" + owner + "." + member);
   if (!fn) fail(span, "SHK-R003", head + "." + member.replace(/^@/u, "") + " is not supported on the JavaScript target");
-  return fn(ctx, ...args, ...witnesses);
+  // Callers store the result (`T.default()`, a serde default, a tuple's
+  // fields): it keeps no ownership mark, as for hooks.
+  return share(fn(ctx, ...args, ...witnesses));
 }
 const OPERATOR_HOOKS = new Map([["@add", "+"], ["@sub", "-"], ["@mul", "*"], ["@div", "/"], ["@rem", "%"], ["@neg", "-"]]);
 // T.default(), T.parse(s) and the built-in From/TryFrom conversions.

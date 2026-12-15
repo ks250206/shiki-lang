@@ -49,6 +49,31 @@ fn row_in(n: Int) -> Result[Array[Int], String] {
   Ok(xs)
 }
 fn json_rows(t: String) -> Result[Array[Row], String] { Json.decode(t) }
+
+// Values from a `Default` impl (a serde fallback, `T.default()`) and from
+// an early `?` in an async function are stored by their callers too.
+struct Pack { xs: Array[Int] }
+
+impl Default for Pack {
+  fn default() -> Self {
+    let mut xs: Array[Int] = []
+    xs = xs.push(7)
+    Pack { xs }
+  }
+}
+
+struct Packed {
+  name: String,
+  @serde(default) pack: Pack,
+}
+
+fn packed(t: String) -> Result[Array[Packed], String] { Json.decode(t) }
+fn defaults[T: Default]() -> Array[T] { [T.default()] }
+fn failing(n: Int) -> Result[Int, Array[Int]] { Err(row_in(n).unwrap()) }
+async fn early(n: Int) -> Result[Int, Array[Int]] effects { Async } {
+  let v = failing(n)?
+  Ok(v)
+}
 fn csv_rows(t: String) -> Result[Array[Row], String] { Csv.decode(t) }
 
 fn stash(cell: Cell[Bag], b: Bag) -> Bag effects { State } {
@@ -129,6 +154,25 @@ async fn main() -> Result[Unit, String] effects { Async, Console, State } {
     let mut copied = xs
     copied = copied.push(2)
     println((rows[0].xs, copied))
+  }
+  let rows = packed("[{\"name\": \"a\"}]")?
+  let Packed { pack, .. } = rows[0]
+  let Pack { xs } = pack
+  let mut copied = xs
+  copied = copied.push(8)
+  let made: Array[Pack] = defaults()
+  let Pack { xs } = made[0]
+  let mut again = xs
+  again = again.push(8)
+  println((rows[0].pack.xs, made[0].xs, copied, again))
+  let results = await Task.join(early(1), early(2))
+  match results[0] {
+    Err(xs) => {
+      let mut copied = xs
+      copied = copied.push(9)
+      println((results, copied))
+    }
+    Ok(_) => {}
   }
   Ok(())
 }

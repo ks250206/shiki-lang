@@ -1536,7 +1536,15 @@ impl Lower<'_> {
         }
         self.locals.insert("result".into(), "$result".into());
         self.guards(&f.ensures, "postcondition")?;
-        self.module.line(span, "return leave($parent, $result); }");
+        // A task's result may be stored by the runtime (`Task.join`): an
+        // early `?` or `return` must not hand it a marked value either.
+        let result = if f.asynchronous {
+            "share($result)"
+        } else {
+            "$result"
+        };
+        self.module
+            .line(span, format!("return leave($parent, {result}); }}"));
         self.generic = saved;
         Ok(())
     }
@@ -3098,9 +3106,17 @@ impl Lower<'_> {
                     .line(s, format!("const $ctx = enter($parent, {pos});"));
                 self.unbox_params(c.params.iter().map(|(n, t)| (n, t.as_ref())));
                 self.body(&c.body)?;
+                // The runtime may store what a closure returns, also through
+                // an early `?` or `return`; only a consuming callback hands
+                // its accumulator back (ADR 0158).
+                let result = if self.consumers.contains(&s) {
+                    "$result"
+                } else {
+                    "share($result)"
+                };
                 self.module.line(
                     s,
-                    format!("return leave($parent, $result); }}, [{captures}], {pos});"),
+                    format!("return leave($parent, {result}); }}, [{captures}], {pos});"),
                 );
                 self.locals = saved;
                 self.defers = outer_defers;
