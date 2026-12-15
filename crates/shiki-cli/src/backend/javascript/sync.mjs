@@ -207,7 +207,8 @@ async function parked(ctx, until) {
   if (reason !== "ready") syncError("timeout or cancellation");
 }
 async function channelOp(ctx, op, shape, args, span) {
-  const until = clock() + Number(ctx.host?.timeout_ms ?? 10000);
+  // The wait limit of Task.sleep: `timeout_ms`, at least 10 seconds.
+  const until = clock() + Math.max(10000, Number(ctx.host?.timeout_ms ?? 10000));
   switch (op) {
     case "Channel.new": {
       const n = args[0];
