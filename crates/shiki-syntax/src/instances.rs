@@ -498,6 +498,14 @@ fn instantiate(template: &Trait, args: &[Type], name: &str) -> Trait {
                 let mut d = d.clone();
                 d.params = params(&d.params);
                 d.result = d.result.as_ref().map(sub);
+                // A value named like a type parameter (`T: Int` used as
+                // `xs[T]`) stays a value; only types are replaced.
+                let values = value_names(&d);
+                let map: HashMap<&str, &Type> = map
+                    .iter()
+                    .filter(|(k, _)| !values.contains(**k))
+                    .map(|(k, v)| (*k, *v))
+                    .collect();
                 for e in d
                     .requires
                     .iter_mut()
@@ -667,6 +675,43 @@ fn substitute_expr(e: &mut Expr, map: &HashMap<&str, &Type>) {
         | Break(_, Some(x)) => substitute_expr(x, map),
         Break(_, None) | Continue(_) | Lit(_) | Var(_) | Return(None) => {}
     }
+}
+
+/// Every name a default body binds as a value: parameters, `let`, patterns,
+/// loops, closures and quantifiers.
+fn value_names(d: &Function) -> HashSet<String> {
+    let mut out: HashSet<String> = d.params.iter().map(|(n, _)| n.text.clone()).collect();
+    let add = |p: &Pattern, out: &mut HashSet<String>| {
+        out.extend(p.bindings().into_iter().map(|n| n.text.clone()));
+    };
+    let mut bodies: Vec<&Expr> = vec![&d.body];
+    bodies.extend(d.requires.iter().chain(&d.ensures).chain(&d.decreases));
+    for body in bodies {
+        body.any(&mut |e| {
+            match &e.kind {
+                ExprKind::Block(stmts, _) => {
+                    for st in stmts {
+                        match st {
+                            Statement::Bind(p, _, _) => add(p, &mut out),
+                            Statement::Let { name, .. } => {
+                                out.insert(name.text.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ExprKind::For(p, ..) => add(p, &mut out),
+                ExprKind::Match(_, arms) => arms.iter().for_each(|a| add(&a.pattern, &mut out)),
+                ExprKind::Closure(c) => out.extend(c.params.iter().map(|(n, _)| n.text.clone())),
+                ExprKind::Quantifier(_, n, _, _) => {
+                    out.insert(n.text.clone());
+                }
+                _ => {}
+            }
+            false
+        });
+    }
+    out
 }
 
 /// Replaces a type parameter written as an index (`T` in `h.id[T]`, or in

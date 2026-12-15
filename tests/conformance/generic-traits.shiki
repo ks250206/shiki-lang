@@ -218,6 +218,10 @@ impl Pairing[Int] for P {
 impl Pairing[String] for P {
   fn pair[U](self: P, x: U) -> (String, U) { ("p", x) }
 }
+trait Reading[T] {
+  fn read(self: Self, xs: Array[T], T: Int) -> T { xs[T] }
+}
+impl Reading[String] for P {}
 fn paired[A: Pairing[String]](a: A) -> (String, Bool) { a.pair(true) }
 
 fn main() effects { Console } {
@@ -255,5 +259,5 @@ fn main() effects { Console } {
   println((zero, empty, probed))
   let explicit: (String, Bool) = p.pair[Bool](true)
   let inferred: (Int, Char) = p.pair('c')
-  println((explicit, inferred, paired(p)))
+  println((explicit, inferred, paired(p), p.read(["a", "b"], 1)))
 }
