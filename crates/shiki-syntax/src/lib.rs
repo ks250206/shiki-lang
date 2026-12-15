@@ -132,6 +132,15 @@ pub struct Const {
 }
 
 impl Program {
+    /// The traits as declared in source: generic traits, not their
+    /// instances (ADR 0161), and every other trait.
+    pub fn declared_traits(&self) -> impl Iterator<Item = &Trait> {
+        self.traits
+            .iter()
+            .filter(|t| t.instance.is_none())
+            .chain(&self.templates)
+    }
+
     /// The source span that stands for `span`: the record name for the
     /// synthetic span of generated layout code, otherwise `span` itself.
     pub fn origin(&self, span: Span) -> Span {

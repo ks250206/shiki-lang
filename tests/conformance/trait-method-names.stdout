@@ -5,3 +5,4 @@ inherent 1
 ("named 1 / labeled.", "r named / r labeled.")
 ["named 1", "r named", "solo"]
 ("solo", "solo")
+("light", "dim 3", "red")

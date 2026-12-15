@@ -1388,6 +1388,13 @@ fn unsupported_trait_forms_say_what_to_write_instead() {
             "SHK-T007",
             "call it as Conv[Int].conv(x) or Conv[String].conv(x) or annotate the expected result type",
         ),
+        // With an import, linked names gain a module prefix; the message
+        // still shows the type argument as written.
+        (
+            format!("import std.math\n{conv}struct Q {{ v: Int }}\nimpl Conv[Q] for P {{\n  fn conv(self: Self) -> Q {{ Q {{ v: 1 }} }}\n}}\nimpl Conv[Int] for P {{\n  fn conv(self: Self) -> Int {{ 1 }}\n}}\nfn main() effects {{ Console }} {{ println(P {{ v: 1 }}.conv()) }}"),
+            "SHK-T007",
+            "on P: Conv[Q] and Conv[Int] each declare it; call it as Conv[Q].conv(x) or Conv[Int].conv(x)",
+        ),
         (
             format!("{conv}impl Conv for P {{\n  fn conv(self: Self) -> Int {{ 1 }}\n}}\nfn main() {{}}"),
             "SHK-T007",

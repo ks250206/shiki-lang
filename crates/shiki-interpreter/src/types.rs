@@ -990,6 +990,14 @@ pub fn display_name(name: &str) -> String {
     {
         return format!("{owner}.{tag}").replace("::", ".");
     }
+    // An instance of a generic trait names its type arguments inside
+    // brackets (ADR 0161): `Conv[@::Q]` is written `Conv[Q]`.
+    if name.contains('[') {
+        return name
+            .replace("@host::", "")
+            .replace("@::", "")
+            .replace("::", ".");
+    }
     name.replace("::", ".")
 }
 

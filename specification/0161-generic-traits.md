@@ -1,0 +1,75 @@
+# ADR 0161 — 型引数を持つトレイト
+
+採用。対象は構文解析器（トレイトの型引数、制約の型引数）、リンクの後の展開、型検査器。新しい予約語と演算子は追加しない。実行時の表現は変わらない。Issue #215 の「`trait Conv[T] { ... }` がパースエラー（仕様の EBNF には `trait_decl [generics]` がある）」に対応し、[ADR 0149](0149-trait-associated-functions-and-bound-equalities.md) で見送った項目を扱う。
+
+```shiki
+trait Conv[T] {
+  fn conv(self: Self) -> T
+}
+
+struct Point { x: Int, y: Int }
+
+impl Conv[String] for Point {
+  fn conv(self: Self) -> String { "(" + self.x.to_string() + ", " + self.y.to_string() + ")" }
+}
+
+impl Conv[Int] for Point {
+  fn conv(self: Self) -> Int { self.x + self.y }
+}
+
+fn label[X: Conv[String]](x: X) -> String { "<" + x.conv() + ">" }
+
+fn main() effects { Console } {
+  let p = Point { x: 1, y: 2 }
+  let s: String = p.conv()
+  let n: Int = p.conv()
+  println((s, n, label(p), Conv[Int].conv(p)))
+}
+```
+
+```text title="実行結果"
+("(1, 2)", 3, "<(1, 2)>", 3)
+```
+
+## 決定
+
+### 具体化ごとのトレイト
+
+- `trait Conv[T] { ... }` は型引数を持つトレイトである。型引数は型（定数でない）で、制約を書けない（「a type parameter of a trait takes no bound」）。
+- `Conv[String]` と書いた使用は、`T` を `String` に置き換えたトレイト `Conv[String]` を指す。具体化（型引数の組）ごとに別のトレイトで、1 つの型が `Conv[String]` と `Conv[Int]` の両方を実装できる。具体化どうしは同じ名前のメソッドを宣言するので、[ADR 0160](0160-same-named-trait-methods.md) の規則で実行時の名前を修飾する。
+- 具体化は使われた所だけで作る。`impl Conv[String] for P` と関数の制約 `X: Conv[String]` が具体化を作る。関連型（`type Out`）、既定の本体、関連関数（`fn build(v: T) -> Self`）、制約の関連型の等式（`X: Conv[String, Out = Int]`）は通常のトレイトと同じである。
+- 型の別名（`type Text = String`）を通すと同じ具体化を二通りに書ける。`Conv[Text]` と `Conv[String]` が両方現れたら「Conv[String] and Conv[Text] name the same instance of Conv; write its type arguments one way」（SHK-T007）とする。
+
+### 呼び出し
+
+- 具体的な型の値の `p.conv()` は、その型が実装する具体化が 1 つならそれを呼ぶ。2 つ以上なら、期待される型（`let s: String = p.conv()`、関数の引数、戻り値）に戻り値の型が一致する具体化を選ぶ。決まらなければ SHK-T007 とし、`Conv[Int].conv(x) or Conv[String].conv(x)` と期待される型の注釈を案内する。
+- `Conv[Int].conv(p)` は具体化を指定した呼び出しである（ADR 0160 の `A.name(x)` と同じ）。角括弧の中は型の名前と入れ子の型引数で 1 つだけ書ける（[ADR 0150](0150-explicit-type-arguments-and-builder-hints.md) の `Box[U8].of(200)` と同じ制限）。どの型も実装しない具体化は「no type implements Conv[String]」とする。
+- 制約 `X: Conv[String]` を持つ型パラメータの `x.conv()` は `Conv[String]` のメソッドである。`X: Conv[String] + Conv[Int]` のように 2 つの具体化を制約に持てば、期待される型で選ぶ。
+
+### 展開の仕組み
+
+型を書いた位置の名前はリンクで解決される（モジュールの修飾、選んだ取り込み）。そこで、リンクの後に構文木を展開する（`shiki_syntax::expand_generic_traits`）。
+
+1. 型引数を持つトレイトを `Program::templates` に移す。
+2. `impl Conv[String] for P` の対象のトレイトの名前を具体化の名前 `Conv[String]`（取り込んだモジュールのトレイトは `geo::Conv[geo::P]` のように修飾した名前）に置き換える。
+3. 関数の制約の型引数は、構文解析で `@0 = String` という等式として持ち、展開で制約のトレイトの名前を具体化の名前に置き換える。
+4. 使われた具体化ごとに、メソッドの引数・戻り値と既定の本体の引数・戻り値の `T` を置き換えたトレイトを加える。
+
+型検査器と 4 つのバックエンドは、型引数のないトレイトだけを扱う。具体化に対する呼び出しは、型検査器が ADR 0160 の修飾した名前に書き換える。
+
+### 理由を示して拒否するもの
+
+- `impl[T] Conv[T] for Wrapper[T]` のように `impl` の型引数を具体化の型引数に書くこと：「the type arguments of Conv in an impl must be concrete types, not the impl's type parameters」。実行時のメソッドは具体化の名前で選ばれ、型パラメータの具体化は実行時に名前が決まらないためである。型引数ごとに `impl` を書く。
+- `fn f[T, X: Conv[T]]` のように関数の型パラメータを制約の型引数に書くこと：「a bound on the generic trait Conv takes concrete type arguments, not type parameters」。同じ理由による。
+- 構造体と `impl` の制約、親トレイト（`trait B: Conv[Int]`）：「the generic trait Conv can be a bound of a function only」。
+- `dyn Conv[Int]`：「a trait object of a generic trait (dyn Conv[...]) is not supported yet」（SHK-P001）。`dyn` の型の構文に型引数の位置がないためである。
+- 型引数の数の誤り（`impl Conv for P`）：「the generic trait Conv takes 1 type argument(s), found 0; write Conv[T] with types for T」。型引数を持たないトレイトに型引数を書くと「trait Plain has no type parameters」。
+- 既定の本体の中の型注釈に `T` を書くこと。展開は既定の本体の引数と戻り値だけを置き換えるので、本体の中の `let x: T` は未知の型（SHK-N001）になる。引数と戻り値の型から推論させる。
+
+## 互換性
+
+これまで構文エラー（「a trait cannot have type parameters yet」）だった `trait Conv[T]` が使えるようになる。標準トレイトの `From[T]` などの扱い（ADR 0104）と、`From[...]` を制約に書けないことは変わらない。
+
+## 試験
+
+`tests/conformance/generic-traits.shiki` を、インタープリター、ネイティブ、WASM（差分実行）と JavaScript で照合する。取り込みのあるモジュール（名前を修飾する経路）で書いた。`crates/shiki-interpreter/tests/diagnostics.rs` の `unsupported_trait_forms_say_what_to_write_instead` が拒否する形の診断を確かめる。

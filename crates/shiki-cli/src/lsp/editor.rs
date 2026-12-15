@@ -75,7 +75,7 @@ impl Server {
                 .iter()
                 .map(|s| &s.name)
                 .chain(program.enums.iter().map(|e| &e.name))
-                .chain(program.traits.iter().map(|t| &t.name))
+                .chain(program.declared_traits().map(|t| &t.name))
                 .chain(program.aliases.iter().map(|a| &a.name))
                 .chain(program.consts.iter().map(|c| &c.name))
                 .find(|n| {
@@ -147,7 +147,7 @@ impl Server {
             .map(|f| &f.name)
             .chain(program.structs.iter().map(|s| &s.name))
             .chain(program.enums.iter().map(|e| &e.name))
-            .chain(program.traits.iter().map(|t| &t.name))
+            .chain(program.declared_traits().map(|t| &t.name))
             .chain(program.aliases.iter().map(|a| &a.name))
             .chain(program.consts.iter().map(|c| &c.name))
             .find(|n| n.span == decl && !n.span.is_synthetic());

@@ -216,8 +216,7 @@ fn arity(template: &Trait, found: usize, at: Span) -> Diagnostic {
 
 /// A linked name as written: `geo::Conv` is `geo.Conv`.
 fn shown(name: &str) -> String {
-    let name = name.strip_prefix("@::").unwrap_or(name);
-    name.replace("::", ".")
+    name.replace("@::", "").replace("::", ".")
 }
 
 /// The instance of `template` for `args`, named `name`.
