@@ -639,11 +639,7 @@ fn infer_program<'a>(
             for (ty, bound, span) in &checker.inf.obligations {
                 let ty = checker.inf.resolve(ty);
                 if !globals.implements(&ty, bound, &f.bounds) {
-                    return Err(Diagnostic::new(
-                        "SHK-T007",
-                        *span,
-                        format!("{ty} does not implement {}", display_name(bound)),
-                    ));
+                    return Err(unsatisfied(&ty, bound, *span));
                 }
             }
             rewrites.extend(checker.finish_rewrites()?);
@@ -1451,7 +1447,7 @@ struct Checker<'a> {
     /// unreachable (ADR 0138), reported by `shiki lint` as SHK-W009.
     redundant_arms: Vec<Span>,
     site: Option<(usize, Span)>,
-    witnesses: Vec<(String, Ty, Span)>,
+    witnesses: Vec<(String, Ty, Span, bool)>,
     // Effectful operations checked so far, handled ones included. A
     // discarded statement that adds none has no effect (ADR 0122).
     performed: std::cell::Cell<usize>,
@@ -2504,14 +2500,7 @@ impl Checker<'_> {
                                 if matches!(resolved, Ty::Dyn(..))
                                     && !self.globals.implements(&resolved, bound, self.bounds)
                                 {
-                                    Some(Diagnostic::new(
-                                        "SHK-T007",
-                                        *span,
-                                        format!(
-                                            "{resolved} does not implement {}",
-                                            display_name(bound)
-                                        ),
-                                    ))
+                                    Some(unsatisfied(&resolved, bound, *span))
                                 } else {
                                     None
                                 }
@@ -5763,17 +5752,17 @@ impl Checker<'_> {
                 }
                 None if self.globals.functions.contains_key(&n.text) => {
                     let sig = &self.globals.functions[&n.text];
-                    if sig
-                        .function
-                        .params
-                        .iter()
-                        .any(|(p, _)| p.text.starts_with('@'))
+                    if !sig.function.asynchronous
+                        && sig.function.effects.tail.is_none()
+                        && sig
+                            .function
+                            .params
+                            .iter()
+                            .any(|(p, _)| p.text.starts_with('@'))
                     {
-                        return Err(Diagnostic::new(
-                            "SHK-T007",
-                            n.span,
-                            "a function with Default or Parse bounds must be called directly (ADR 0104)",
-                        ));
+                        self.ghost_reference(n, sig.function, true)?;
+                        self.definitions.insert(n.span, sig.function.name.span);
+                        return self.witnessed_value(n, traits::site(expr));
                     }
                     if sig.function.asynchronous || sig.function.effects.tail.is_some() {
                         return Err(Diagnostic::new(

@@ -503,6 +503,12 @@ pub(super) fn auto_defaults(
 /// parameter, that a static call such as `T.default()` dispatches on.
 pub const STATIC_BOUNDS: &[&str] = &["Default", "Parse"];
 
+/// Standard operator traits. A synchronous generic function bounded by one
+/// of them also receives the witness of the bounded parameter, so that a
+/// fixed-width integer argument keeps its width's overflow rule inside the
+/// generic body (ADR 0163). An async function cannot take a witness.
+pub const OPERATOR_BOUNDS: &[&str] = &["Add", "Sub", "Mul", "Div", "Rem", "Neg"];
+
 /// The traits of a module whose bounds need a witness: those that declare
 /// an associated function (`fn zero() -> Self`, #215), directly or through a
 /// supertrait (of this module or, by `imported`, of another).
@@ -562,8 +568,9 @@ pub(super) fn witnesses(
     for f in functions.iter_mut().filter(|f| !f.extern_c) {
         let mut seen = vec![];
         for (param, bound) in &f.bounds {
-            if (STATIC_BOUNDS.contains(&bound.text.as_str()) && !shadowed(&bound.text)
-                || static_trait(&bound.text))
+            let standard = STATIC_BOUNDS.contains(&bound.text.as_str())
+                || !f.asynchronous && OPERATOR_BOUNDS.contains(&bound.text.as_str());
+            if (standard && !shadowed(&bound.text) || static_trait(&bound.text))
                 && !seen.contains(&param.text)
             {
                 seen.push(param.text.clone());

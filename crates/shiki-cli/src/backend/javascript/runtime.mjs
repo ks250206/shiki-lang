@@ -191,6 +191,12 @@ function share(v) {
   if (v !== null && typeof v === "object" && v[OWNED]) v[OWNED] = false;
   return v;
 }
+// A `fold` or `Cell.update` callback that only updates its first parameter
+// in tail position or returns it (ADR 0158). The runtime is the sole holder
+// of the container it passes, so an owned one stays owned across calls; the
+// lowering marks only closure literals written as that argument.
+const CONSUMES = Symbol("consumes");
+function consuming(f) { f[CONSUMES] = true; return f; }
 function plainArray(v) { return Array.isArray(v) && !v.soa && v.enumMap === undefined && !v.queue; }
 function own(v, copy, span) {
   if (v[OWNED]) return v;
@@ -614,8 +620,18 @@ function callStatic(ctx, span, head, params, member, args) {
   if (!fn) fail(span, "SHK-R003", head + "." + member.replace(/^@/u, "") + " is not supported on the JavaScript target");
   return fn(ctx, ...args, ...witnesses);
 }
+const OPERATOR_HOOKS = new Map([["@add", "+"], ["@sub", "-"], ["@mul", "*"], ["@div", "/"], ["@rem", "%"], ["@neg", "-"]]);
 // T.default(), T.parse(s) and the built-in From/TryFrom conversions.
 function staticCall(ctx, span, desc, member, ...args) {
+  // An operator through a bound inside a generic function (ADR 0163): a
+  // fixed-width integer is a BigInt without its width, so the witness gives
+  // the width's overflow rule; every other value dispatches as a hook.
+  const symbol = OPERATOR_HOOKS.get(member);
+  if (symbol !== undefined) {
+    const bits = FIXED_BITS[desc];
+    if (bits === undefined) return callHook(ctx, args[0], member, args.slice(1), span);
+    return args.length === 1 ? negate(args[0], bits, span) : binary(args[0], symbol, args[1], bits, span);
+  }
   const [head, params] = parseDescriptor(desc);
   const ok = x => variant("Ok", [x], span), err = m => variant("Err", [m], span);
   switch (member) {
@@ -660,19 +676,22 @@ function staticCall(ctx, span, desc, member, ...args) {
 }
 // Cell[T] (ADR 0148): a shared mutable cell. Stored values are shared, so an
 // in-place update of an owned collection never reaches the cell's payload.
+// Only the result of a consuming `update` callback stays owned (ADR 0158):
+// the cell is then its sole holder, and `get` and `replace` share it.
 class ShikiCell { constructor(value) { this.value = share(value); this.full = true; } }
 function cellOp(ctx, span, op, cell, arg) {
   if (op === "new") return new ShikiCell(cell);
   if (!cell.full) fail(span, "SHK-R003", "the Cell lost its value when an earlier update callback failed");
   const old = cell.value;
   switch (op) {
-    case "get": return old;
+    case "get": return share(old);
     case "set": cell.value = share(arg); return undefined;
-    case "replace": cell.value = share(arg); return old;
+    case "replace": cell.value = share(arg); return share(old);
   }
   cell.full = false;
   cell.value = undefined;
-  cell.value = share(invoke(ctx, arg, span, old));
+  const next = invoke(ctx, arg, span, arg[CONSUMES] ? old : share(old));
+  cell.value = arg[CONSUMES] ? next : share(next);
   cell.full = true;
   return undefined;
 }
@@ -2143,7 +2162,7 @@ function method(ctx, v, op, args, bits, span) {
           acc = acc.fields[0];
         }
       }
-      return op === "try_fold" ? variant("Ok", [acc], span) : acc;
+      return op === "try_fold" ? variant("Ok", [acc], span) : share(acc);
     }
     default: throw new Error("invalid method");
   }

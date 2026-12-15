@@ -14,6 +14,11 @@ pub(super) fn site(e: &Expr) -> usize {
 /// Placeholder prefix of a witness decided at the end of a function.
 const WITNESS: char = '\u{0}';
 
+/// The witness of a type parameter that has none of its own, passed to an
+/// operator bound only (ADR 0163). It names no type, so the operator hooks
+/// dispatch on the values.
+const OPAQUE: &str = "?";
+
 fn name(text: &str, span: Span) -> Name {
     Name {
         public: false,
@@ -196,9 +201,17 @@ impl Checker<'_> {
 
     /// The witness descriptor of `ty` for a static trait call.
     fn witness(&mut self, ty: &Ty, span: Span) -> Fallible<Expr> {
+        self.witness_of(ty, span, false)
+    }
+
+    /// The witness of `ty`. One that only serves operator bounds (ADR 0163)
+    /// may describe a type parameter without a witness of its own, such as
+    /// one of an async function or an impl: none of them is a fixed-width
+    /// integer, so the operators dispatch on the values.
+    fn witness_of(&mut self, ty: &Ty, span: Span, operators: bool) -> Fallible<Expr> {
         let ty = self.inf.resolve(ty);
         if !ty.ambiguous() {
-            return self.described(&ty, span);
+            return self.described_for(&ty, span, operators);
         }
         // Decided at the end of the function. A closure that may need it
         // captures every witness in scope now, while its frame is open.
@@ -214,8 +227,49 @@ impl Checker<'_> {
             }
         }
         let key = format!("{WITNESS}{}", self.witnesses.len());
-        self.witnesses.push((key.clone(), ty, span));
+        self.witnesses.push((key.clone(), ty, span, operators));
         Ok(string(&key, at_end(span)))
+    }
+
+    /// [`Checker::described`], with the leniency of [`Checker::witness_of`].
+    fn described_for(&mut self, ty: &Ty, span: Span, operators: bool) -> Fallible<Expr> {
+        if operators
+            && let Ty::Param(p) = ty
+            && self.lookup(&name(&format!("@{p}"), span))?.is_none()
+        {
+            return Ok(string(OPAQUE, at_end(span)));
+        }
+        self.described(ty, span)
+    }
+
+    /// The witness of type parameter `p` in scope, if its function takes one.
+    fn operator_witness(&mut self, p: &str, span: Span) -> Fallible<Option<Expr>> {
+        let local = format!("@{p}");
+        let span = at_end(span);
+        Ok(self.lookup(&name(&local, span))?.map(|_| Expr {
+            span,
+            kind: ExprKind::Var(name(&local, span)),
+        }))
+    }
+
+    /// `a op b` or `-a` through an operator bound on `p`: the hook dispatches
+    /// on the witness of `p` when its function takes one, so a fixed-width
+    /// integer keeps its width's overflow rule (ADR 0163).
+    fn operator_call(
+        &mut self,
+        p: &str,
+        hook_name: &str,
+        span: Span,
+        operands: Vec<Expr>,
+    ) -> Fallible<Expr> {
+        let Some(witness) = self.operator_witness(p, span)? else {
+            let mut operands = operands.into_iter();
+            let receiver = operands.next().expect("an operand");
+            return Ok(method(receiver, hook_name, span, operands.collect()));
+        };
+        let mut args = vec![witness, string(hook_name, at_end(span))];
+        args.extend(operands);
+        Ok(call("@static", span, args))
     }
 
     /// A descriptor expression: a literal, or a concatenation that reads the
@@ -281,9 +335,9 @@ impl Checker<'_> {
             return Ok(rewrites);
         }
         let mut descriptors = HashMap::new();
-        for (key, ty, span) in std::mem::take(&mut self.witnesses) {
+        for (key, ty, span, operators) in std::mem::take(&mut self.witnesses) {
             let ty = self.inf.resolve(&ty);
-            descriptors.insert(key, self.described(&ty, span));
+            descriptors.insert(key, self.described_for(&ty, span, operators));
         }
         let error: std::cell::RefCell<Option<Diagnostic>> = std::cell::RefCell::new(None);
         for v in rewrites.values_mut() {
@@ -1310,7 +1364,11 @@ impl Checker<'_> {
                 .iter()
                 .position(|p| p.text == *g)
                 .expect("witness of a declared parameter");
-            values.push(self.witness(&explicit[i], span)?);
+            let operators = !sig
+                .bounds
+                .iter()
+                .any(|(p, b)| p.text == *g && self.globals.static_bound(&b.text));
+            values.push(self.witness_of(&explicit[i], span, operators)?);
         }
         let replacement = Expr {
             span,
@@ -1324,6 +1382,78 @@ impl Checker<'_> {
         };
         self.record(here, replacement);
         Ok(result)
+    }
+
+    /// A function with hidden witnesses used as a value: a closure that
+    /// forwards its arguments and appends the witnesses of the type
+    /// arguments that the value's uses decide (ADR 0163).
+    pub(super) fn witnessed_value(&mut self, n: &Name, site: usize) -> Fallible<Ty> {
+        let sig = &self.globals.functions[&n.text];
+        let hidden: Vec<String> = sig
+            .function
+            .params
+            .iter()
+            .filter_map(|(p, _)| p.text.strip_prefix('@').map(str::to_owned))
+            .collect();
+        let explicit: Vec<Ty> = sig.generics.iter().map(|_| self.inf.fresh()).collect();
+        let generics: Vec<String> = sig.generics.iter().map(|g| g.text.clone()).collect();
+        let operators: Vec<bool> = hidden
+            .iter()
+            .map(|g| {
+                !sig.bounds
+                    .iter()
+                    .any(|(p, b)| p.text == *g && self.globals.static_bound(&b.text))
+            })
+            .collect();
+        let effects = sig.function.effects.clone();
+        let Ty::Function(mut params, result, row) =
+            sig.instantiate(&mut self.inf, n.span, &explicit)
+        else {
+            unreachable!("function signature")
+        };
+        params.truncate(params.len() - hidden.len());
+        let span = at_end(n.span);
+        // The closure captures every witness in scope: a deferred one may
+        // turn out to read any of them.
+        let witnesses: Vec<String> = self
+            .locals
+            .iter()
+            .filter(|(l, ..)| l.starts_with('@'))
+            .map(|(l, ..)| l.clone())
+            .collect();
+        for local in witnesses {
+            self.lookup(&name(&local, span))?;
+            self.captures.entry(n.span).or_default().insert(local);
+        }
+        let names: Vec<String> = (0..params.len()).map(|i| format!("@{i}")).collect();
+        let mut args: Vec<Expr> = names
+            .iter()
+            .map(|a| Expr {
+                span,
+                kind: ExprKind::Var(name(a, span)),
+            })
+            .collect();
+        for (g, operators) in hidden.iter().zip(operators) {
+            let i = generics
+                .iter()
+                .position(|p| p == g)
+                .expect("declared parameter");
+            args.push(self.witness_of(&explicit[i], span, operators)?);
+        }
+        let closure = shiki_syntax::Closure {
+            effects,
+            params: names.iter().map(|a| (name(a, span), None)).collect(),
+            result: None,
+            body: call(&n.text, span, args),
+        };
+        self.rewrites.insert(
+            site,
+            Expr {
+                span: n.span,
+                kind: ExprKind::Closure(Arc::new(closure)),
+            },
+        );
+        Ok(Ty::Function(params, result, row))
     }
 
     /// `a op b` through a standard trait: `<` and friends through `Ord`,
@@ -1385,12 +1515,8 @@ impl Checker<'_> {
                 return Ok(None);
             }
             self.inf.unify(&a, &b, right.span)?;
-            let replacement = method(
-                self.elaborated(left),
-                &hook(member, None),
-                span,
-                vec![self.elaborated(right)],
-            );
+            let operands = vec![self.elaborated(left), self.elaborated(right)];
+            let replacement = self.operator_call(p, &hook(member, None), span, operands)?;
             self.record(here, replacement);
             return Ok(Some(
                 self.inf
@@ -1466,7 +1592,11 @@ impl Checker<'_> {
             _ => return Ok(None),
         };
         let span = here.map_or(operand.span, |(_, s)| s);
-        let replacement = method(self.elaborated(operand), "@neg", span, vec![]);
+        let value = self.elaborated(operand);
+        let replacement = match &ty {
+            Ty::Param(p) => self.operator_call(p, "@neg", span, vec![value])?,
+            _ => method(value, "@neg", span, vec![]),
+        };
         self.record(here, replacement);
         Ok(Some(output))
     }

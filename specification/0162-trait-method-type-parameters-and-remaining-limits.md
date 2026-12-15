@@ -49,7 +49,7 @@ fn main() effects { Console } {
 
 ### 固定幅整数と総称の演算子トレイト
 
-`U8` などの幅を指定した整数を、総称関数の中の演算子のトレイト（`T: Add[Output = T]`）の型に使うことは、引き続き扱わない。JavaScript の実行時は値に幅を持たないので、`@add` のような型パラメータの演算で桁あふれの規則を選べない（ADR 0149）。対応するには、関連関数と同じ型の記述子を演算子の制約にも渡し、4 つのバックエンドの演算をそれで選ぶ必要がある。診断は従来どおり「U8 does not implement Add, so Add.Output is undefined; fixed-width integers use arithmetic operators only outside generic functions」（SHK-T007）である。
+`U8` などの幅を指定した整数を総称関数の演算子のトレイト（`T: Add[Output = T]`）に使うことは、[ADR 0163](0163-fixed-width-integers-in-operator-bounds.md) で扱う。同期の総称関数は呼び出し側から型記述子を受け取り、4 つのバックエンドが記述子の幅で演算する。
 
 ## Issue #215 の項目の状況
 
@@ -58,7 +58,7 @@ fn main() effects { Console } {
 | `trait Conv[T]` | ADR 0161 |
 | トレイトの関連関数と `T.zero()` | ADR 0149 |
 | 制約の関連型の等式 `T: Add[T, Output = T]` | ADR 0149 |
-| 固定幅整数と総称の演算子トレイト | 見送り（上記） |
+| 固定幅整数と総称の演算子トレイト | ADR 0163 |
 | 同名のメソッドを持つ 2 つのトレイト、トレイトと固有のメソッドの同名 | ADR 0160 |
 | `dyn` からの親トレイトのメソッド | ADR 0149 |
 | 宣言より少ない効果の実装 | ADR 0149 |

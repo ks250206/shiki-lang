@@ -168,6 +168,54 @@ fn recursion_reaches_the_call_depth_limit() {
     assert_eq!(error.code, "SHK-R005");
 }
 
+/// Comparing, hashing, showing and dropping a value recurse once per level
+/// of it. At the bottom of a deep recursion the evaluator used to leave too
+/// little stack for that in a debug build, and the process crashed (#234,
+/// ADR 0159). This test runs on the test harness's small thread.
+#[test]
+fn deep_values_at_the_bottom_of_a_deep_recursion() {
+    let source = "@derive(Eq, Hash)
+enum List { Nil, Cons(Int, List) }
+@derive(Eq, Hash)
+struct Node { value: Int, next: Option[Node] }
+fn build(n: Int) -> List {
+  let mut l = List.Nil
+  for i in 0..<n { l = List.Cons(i, l) }
+  l
+}
+fn chain(n: Int) -> Option[Node] {
+  let mut l: Option[Node] = None
+  for i in 0..<n { l = Some(Node { value: i, next: l }) }
+  l
+}
+fn bottom(n: Int, l: List) -> Int {
+  if n > 0 { return bottom(n - 1, l) }
+  let a = build(DEEP)
+  let b = build(DEEP)
+  let c = chain(DEEP / 2)
+  let mut score = 0
+  if l == l && a == b && c == chain(DEEP / 2) { score += 1 }
+  if a.hash() == b.hash() && c.hash() == c.hash() { score += 2 }
+  if a.to_string().len() > DEEP && c.to_string().len() > DEEP { score += 4 }
+  if Set.new().insert(a).insert(b).len() == 1 { score += 8 }
+  if Map.new().insert(c.unwrap(), 1).len() == 1 { score += 16 }
+  score
+}
+fn main() effects { Console } {
+  println(bottom(CALLS, build(9990)))
+}
+"
+    .replace(
+        "DEEP",
+        &(shiki_interpreter::VALUE_DEPTH_LIMIT - 1000).to_string(),
+    )
+    .replace(
+        "CALLS",
+        &(shiki_interpreter::CALL_DEPTH_LIMIT - 1000).to_string(),
+    );
+    assert_eq!(run(&source).unwrap(), "31\n");
+}
+
 #[test]
 fn eager_operands_propagate_never_but_short_circuits_can_skip_the_rhs() {
     for expr in [

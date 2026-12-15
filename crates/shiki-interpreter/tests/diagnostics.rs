@@ -837,12 +837,25 @@ fn literal_and_syntax_messages_name_the_problem() {
             "newtype Id has no field '0'; read the wrapped value with .value()".into()
         )
     );
+    // A fixed-width integer satisfies the operator bounds of a synchronous
+    // generic function, which receives its descriptor (ADR 0163), but not
+    // those of an async function, which cannot.
     let generic = "fn add[T: Add](a: T, b: T) -> T.Output { a + b }\nfn main() effects { Console } { println(add(1u8, 2u8)) }";
+    assert_eq!(run_output(generic), "3\n");
+    let asynchronous = "async fn add[T: Add](a: T, b: T) -> T.Output effects { Async } { a + b }\nasync fn main() -> Result[Unit, String] effects { Async, Console } {\n  println(await add(1u8, 2u8))\n  Ok(())\n}";
     assert_eq!(
-        message(generic),
+        message(asynchronous),
         (
             "SHK-T007",
-            "U8 does not implement Add, so Add.Output is undefined; fixed-width integers use arithmetic operators only outside generic functions (ADR 0104)".into()
+            "U8 does not implement Add in a bound of an async function: a fixed-width integer needs the type's descriptor for its operators, which an async function cannot receive (ADR 0163); call a synchronous generic function instead".into()
+        )
+    );
+    let unsigned = "fn neg[T: Neg](a: T) -> T.Output { -a }\nfn main() effects { Console } { println(neg(1u8)) }";
+    assert_eq!(
+        message(unsigned),
+        (
+            "SHK-T007",
+            "U8 does not implement Neg, so Neg.Output is undefined; unsigned integers have no negation".into()
         )
     );
     let clock = "fn main() effects { Console, Clock } { println(Clock.monotonic_nanos()) }";
@@ -1294,13 +1307,13 @@ fn trait_associated_functions_explain_their_rules() {
 fn bound_equalities_name_the_item_and_the_rule() {
     let total = "fn total[T: Add[T, Output = T]](xs: Array[T], start: T) -> T {\n  let mut acc = start\n  for x in xs {\n    acc += x\n  }\n  acc\n}\n";
     let program = load(
-        &format!("{total}fn main() effects {{ Console }} {{\n  println((total([1, 2], 3), total([\"b\"], \"a\")))\n}}"),
+        &format!("{total}fn main() effects {{ Console }} {{\n  println((total([1, 2], 3), total([\"b\"], \"a\"), total([200u8], 55u8)))\n}}"),
         |_, _| Err(std::io::ErrorKind::NotFound.into()),
     )
     .unwrap();
     let mut out = vec![];
     check(&program).unwrap().run(&mut out).unwrap();
-    assert_eq!(String::from_utf8(out).unwrap(), "(6, \"ab\")\n");
+    assert_eq!(String::from_utf8(out).unwrap(), "(6, \"ab\", 255)\n");
     for (src, code, needle) in [
         (
             format!(
@@ -1310,9 +1323,18 @@ fn bound_equalities_name_the_item_and_the_rule() {
             "Add.Output of M is Int, but a bound requires Add[Output = M]",
         ),
         (
-            format!("{total}fn main() {{\n  let a: U8 = 1\n  let b = total([a], a)\n}}"),
+            format!(
+                "struct W[T] {{ a: T }}\nimpl[T: Add] W[T] {{\n  fn twice(self: Self) -> T.Output {{ self.a + self.a }}\n}}\n{total}fn main() {{\n  let a: U8 = 1\n  let b = W {{ a }}.twice()\n}}"
+            ),
             "SHK-T007",
-            "fixed-width integers use arithmetic operators only outside generic functions",
+            "U8 does not implement Add here: fixed-width integers satisfy operator-trait bounds only of synchronous top-level generic functions, which receive the type's descriptor (ADR 0163)",
+        ),
+        (
+            format!(
+                "{total}async fn run[T: Add[Output = T]](a: T) -> T effects {{ Async }} {{ total([a], a) }}\nasync fn main() -> Result[Unit, String] effects {{ Async }} {{\n  let b = await run(1u8)\n  Ok(())\n}}"
+            ),
+            "SHK-T007",
+            "U8 does not implement Add in a bound of an async function",
         ),
         (
             "fn f[T: Add[Int, Output = T]](a: T) -> T { a }\nfn main() {}".into(),

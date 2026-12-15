@@ -12,7 +12,7 @@ use std::{
 };
 pub(crate) use traits::{
     ARGUMENT, Arity, OPERATOR_TRAITS, STANDARD, builtin_conversion, builtin_target, descriptor,
-    hook, trait_arity,
+    hook, trait_arity, unsatisfied,
 };
 
 /// A hasher for the source spans and declared names the evaluator looks up
@@ -787,8 +787,24 @@ impl Signature<'_> {
             ));
         }
         for (param, bound) in self.bounds {
+            // An operator bound of a function that takes the parameter's
+            // witness admits fixed-width integers (ADR 0163).
+            let operator = shiki_syntax::OPERATOR_BOUNDS.contains(&bound.text.as_str());
+            let witnessed = || {
+                self.function
+                    .params
+                    .iter()
+                    .any(|(n, _)| n.text.strip_prefix('@') == Some(param.text.as_str()))
+            };
+            let bound = if operator && self.function.asynchronous {
+                format!("{}{}", traits::ASYNC_BOUND, bound.text)
+            } else if operator && witnessed() {
+                format!("{}{}", traits::WITNESSED, bound.text)
+            } else {
+                bound.text.clone()
+            };
             inf.obligations
-                .push((vars[&param.text].clone(), bound.text.clone(), span));
+                .push((vars[&param.text].clone(), bound, span));
         }
         for (param, interface, item, ty) in &self.equations {
             let output = ty.substitute(&mut |leaf| match leaf {
@@ -2607,6 +2623,15 @@ impl<'a> Globals<'a> {
     // Impl bounds always descend into a proper argument of the receiver.
     // Deduplicate requirements at a type node when several paths imply them.
     pub fn implements(&self, ty: &Ty, bound: &str, available: &[(Name, Name)]) -> bool {
+        if let Some(interface) = bound.strip_prefix(traits::WITNESSED) {
+            if self.standard(interface) && traits::fixed_operator(ty, interface) {
+                return true;
+            }
+            return self.implements(ty, interface, available);
+        }
+        if let Some(interface) = bound.strip_prefix(traits::ASYNC_BOUND) {
+            return self.implements(ty, interface, available);
+        }
         let mut pending = vec![(ty, bound)];
         let mut visited = HashSet::new();
         while let Some((ty, required)) = pending.pop() {

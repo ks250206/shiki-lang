@@ -428,6 +428,16 @@ impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Lit(a), Self::Lit(b)) => a == b,
+            // Nested values recurse once per level (ADR 0159).
+            _ => crate::grow_stack(|| self.equal(other)),
+        }
+    }
+}
+
+impl Value {
+    fn equal(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Lit(a), Self::Lit(b)) => a == b,
             (Self::Tracked(a, _), b) | (b, Self::Tracked(a, _)) => b.float() == Some(*a),
             (Self::Data(a), Self::Data(b)) => a == b,
             (Self::Array(a, _), Self::Array(b, _)) => a == b,
@@ -522,7 +532,18 @@ impl fmt::Display for Nested<'_> {
 
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lit(_) | Self::Tracked(..) => self.show(f),
+            // Nested values recurse once per level (ADR 0159).
+            _ => crate::grow_stack(|| self.show(f)),
+        }
+    }
+}
+
+impl Value {
+    fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use Literal::*;
+        use fmt::Display;
         match self {
             Self::Data(d) => match &d.spec {
                 shiki_syntax::Numeric::Complex(unit) => {
@@ -1610,6 +1631,13 @@ fn tuple_slot(name: &str) -> usize {
 /// the left and quantities of one unit by value (ADR 0115); a NaN anywhere
 /// on the deciding path leaves the pair unordered, as in Rust.
 fn partial_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (Value::Variant(..), _) => crate::grow_stack(|| scalar_order(a, b)),
+        _ => scalar_order(a, b),
+    }
+}
+
+fn scalar_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     use Literal::*;
     use Value::Lit;
     match (a, b) {

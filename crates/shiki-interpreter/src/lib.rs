@@ -73,6 +73,37 @@ pub const CALL_DEPTH_LIMIT: usize = 10_000;
 pub const CALL_DEPTH_LIMIT: usize = 512;
 pub use value::VALUE_DEPTH_LIMIT;
 
+/// Stack that the evaluator keeps free below every step (ADR 0159). A
+/// step that finds less starts a fresh heap segment of twice this size.
+/// It covers the deepest drop of a value (`VALUE_DEPTH_LIMIT` levels,
+/// about 200 bytes each in a debug build), which no code can interrupt to
+/// grow the stack, plus the builtin frames between two checks.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const STACK_RESERVE: usize = 32 << 20;
+/// In WebAssembly (the Playground runs the interpreter in a 64 MiB linear
+/// memory with an 8 MiB stack) a 64 MiB segment cannot be allocated, and the
+/// call and value depth limits are lower there, so the evaluator keeps the
+/// headroom it had before ADR 0159.
+#[cfg(target_family = "wasm")]
+pub(crate) const STACK_RESERVE: usize = 1 << 20;
+
+/// Runs one evaluation step with at least `STACK_RESERVE` bytes of stack.
+#[inline]
+pub(crate) fn reserve_stack<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(STACK_RESERVE, 2 * STACK_RESERVE, f)
+}
+
+/// Runs `f`, one level of a recursion over a nested value (comparison,
+/// hashing, display), on a fresh heap stack segment when the current one is
+/// nearly full (ADR 0159). Values are up to `VALUE_DEPTH_LIMIT` deep and may
+/// be visited at the bottom of a deep call recursion, where the evaluator
+/// guarantees much less stack than such a walk needs in a debug build.
+/// The native runtime keeps its headroom below the call depth check instead.
+#[inline]
+pub(crate) fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, f)
+}
+
 #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
 pub mod gpu;
 
