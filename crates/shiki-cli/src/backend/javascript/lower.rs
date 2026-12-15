@@ -2112,7 +2112,8 @@ impl Lower<'_> {
                 self.module
                     .line(args[2].span, format!("const {worker} = ({param}) => {{"));
                 self.unbox_params(c.params.iter().map(|(n, t)| (n, t.as_ref())));
-                let function = self.task_function(task, &[])?;
+                // The inputs' types give a channel message its shape.
+                let function = self.task_function(task, inputs)?;
                 let values = self.args(inputs)?;
                 self.module
                     .line(body.span, format!("return [{function}, [{values}]]; }};"));

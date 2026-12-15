@@ -130,6 +130,9 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
     letters = letters.push('z')
   }
   println(await Channel.send(chars, letters))
+  // A worker of Task.all charges the same message size.
+  let spare = (await Channel.new[Array[Char]](1))?
+  println(await Task.all([letters], 1, fn(xs: Array[Char]) { Channel.send(spare, xs) }))
   let words = (await Channel.new[Array[String]](1))?
   let mut ws: Array[String] = []
   for i in 0..<7300 {
