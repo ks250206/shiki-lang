@@ -136,7 +136,7 @@ impl Checked<'_> {
     /// errors name the file, line and column (ADR 0128).
     pub fn lower_located(&self, table: &str) -> Fallible<String> {
         let mut code = self.lower_runtime(Some(self.entry()?))?;
-        locate(&mut code, table);
+        locate(&mut code, table, &self.program.shifted);
         Ok(code)
     }
 
@@ -156,7 +156,7 @@ impl Checked<'_> {
             Some(code) => code,
             None => (self.lower_runtime(Some(name))?, false),
         };
-        locate(&mut code, table);
+        locate(&mut code, table, &self.program.shifted);
         Ok((code, optimize))
     }
 
@@ -408,6 +408,10 @@ fn fail(d: Diagnostic) -> ! {
     }
     std::process::exit(1)
 }
+// The main thread ran out of stack below the last call (ADR 0159).
+fn stack_trap(site: Span) -> ! {
+    fail(Diagnostic::new("SHK-R005", site, "call depth limit exceeded"))
+}
 "#,
         );
         writeln!(
@@ -420,13 +424,13 @@ fn fail(d: Diagnostic) -> ! {
         if sig.function.asynchronous {
             writeln!(
                 out,
-                "fn main(){{big_stack(shiki_main)}}\nfn shiki_main(){{let value=must(portable::block_on(task({main:?},vec![],0)));"
+                "fn main(){{big_stack(shiki_main,stack_trap)}}\nfn shiki_main(){{let value=must(portable::block_on(task({main:?},vec![],0)));"
             )
             .unwrap();
         } else {
             writeln!(
                 out,
-                "fn main(){{big_stack(shiki_main)}}\nfn shiki_main(){{let value=dispatch({main:?},vec![],0);"
+                "fn main(){{big_stack(shiki_main,stack_trap)}}\nfn shiki_main(){{let value=dispatch({main:?},vec![],0);"
             )
             .unwrap();
         }
@@ -461,12 +465,18 @@ pub fn source_table(sources: &[(String, Vec<usize>, &str)]) -> String {
 }
 
 /// Append the source table and the lookup that runtime errors use.
-fn locate(code: &mut String, table: &str) {
+fn locate(code: &mut String, table: &str, shifted: &[(Span, usize)]) {
     if table.is_empty() {
         code.push_str("static SHIKI_SOURCES:&[(&str,&[u32],&[(u32,u8)],u32)]=&[];\n");
     } else {
         code.push_str(table);
     }
+    // Moved copies of source text (ADR 0161): file, region and source offset.
+    code.push_str("static SHIKI_SHIFTED:&[(usize,usize,usize,usize)]=&[");
+    for (r, source) in shifted {
+        write!(code, "({},{},{},{source}),", r.file, r.start, r.end).unwrap();
+    }
+    code.push_str("];\n");
     code.push_str(
         r#"
 /// `path:line:column` of a byte offset, as `shiki run` reports it (ADR 0128).
@@ -476,6 +486,10 @@ fn shiki_located(file: usize, byte: usize) -> Option<String> {
     if std::env::var_os("SHIKI_RUNTIME_SPANS").is_some() {
         return None;
     }
+    let byte = SHIKI_SHIFTED
+        .iter()
+        .find(|&&(f, lo, hi, _)| f == file && lo <= byte && byte <= hi)
+        .map_or(byte, |&(_, lo, _, source)| byte - lo + source);
     let &(path, lines, wide, len) = SHIKI_SOURCES.get(file)?;
     let mut byte = u32::try_from(byte).unwrap_or(u32::MAX).min(len);
     let i = wide.partition_point(|&(at, _)| at < byte);

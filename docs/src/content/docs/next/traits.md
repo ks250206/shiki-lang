@@ -95,7 +95,7 @@ fn main() effects { Console } {
 ("室温", 2)
 ```
 
-`Counted` を実装しない型を渡すと `SHK-T007` になります。制約の重複や、複数の制約が提供する同名のメソッドを呼ぶ場合もエラーです。
+`Counted` を実装しない型を渡すと `SHK-T007` になります。制約の重複もエラーです。複数の制約が同名のメソッドを提供する場合は、`Counted.count(x)` のようにトレイトを指定して呼びます（「[同名のメソッド](#同名のメソッド)」）。
 
 ## 受け手の型引数に制約を付ける
 
@@ -306,7 +306,7 @@ fn main() effects { Console } {
 (6, "abc", 11)
 ```
 
-等式は関連型を持つ利用者のトレイトにも書けます（`S: Source[Item = Int]`）。書けるのは関数の制約だけで、右辺の型は制約する型パラメータ自身に限ります。`U8` などの幅を指定した整数は、総称関数の中では演算子のトレイトを満たしません（[ADR 0149](https://github.com/ks250206/shiki-lang/blob/main/specification/0149-trait-associated-functions-and-bound-equalities.md)）。
+等式は関連型を持つ利用者のトレイトにも書けます（`S: Source[Item = Int]`）。書けるのは関数の制約だけで、右辺の型は制約する型パラメータ自身に限ります。`U8` などの幅を指定した整数も演算子のトレイトを満たし、`total([200u8, 50u8], 5u8)` は `255` になります。総称関数の中の `+` は総称関数の外と同じく、幅を超えると `SHK-R001` で止まります。呼び出し側が型の情報を渡すので、`async fn` の制約や `impl` の制約では幅を指定した整数を使えません（[ADR 0163](https://github.com/ks250206/shiki-lang/blob/main/specification/0163-fixed-width-integers-in-operator-bounds.md)）。
 
 新しい演算子や優先順位は追加できません。`?` はエラーの型を `From` で変換しないので、`.map_err(fn(e: String) { AppError.from(e) })?` のように明示します。
 
@@ -450,7 +450,42 @@ fn main() effects { Console } {
 true
 ```
 
-呼び出し側で `b.map[Bool](fn(x) { x > 1 })` のように型引数を明示することもできます。トレイトのメソッドにはまだ型引数を付けられません。
+呼び出し側で `b.map[Bool](fn(x) { x > 1 })` のように型引数を明示することもできます。
+
+トレイトのメソッドも自身の型引数を持てます。実装は同じ名前の型引数を宣言し、制約や `dyn` を通した呼び出しでは呼び出しごとに型引数が決まります。
+
+```shiki
+trait Container {
+  fn size(self: Self) -> Int
+  fn fold[A](self: Self, init: A, f: fn(A, Int) -> A) -> A
+}
+
+struct Bag { items: Array[Int] }
+
+impl Container for Bag {
+  fn size(self: Self) -> Int { self.items.len() }
+  fn fold[A](self: Self, init: A, f: fn(A, Int) -> A) -> A {
+    let mut acc = init
+    for x in self.items {
+      acc = f(acc, x)
+    }
+    acc
+  }
+}
+
+fn digits[C: Container](c: C) -> String { c.fold("", fn(a, x) { a + x.to_string() }) }
+
+fn main() effects { Console } {
+  let b = Bag { items: [1, 2, 3] }
+  println((b.fold(0, fn(a, x) { a + x }), digits(b)))
+}
+```
+
+```text title="実行結果"
+(6, "123")
+```
+
+トレイトのメソッドの型引数にはまだ制約を書けません。必要なら、トレイトの外の総称関数に制約を付けます（[ADR 0162](https://github.com/ks250206/shiki-lang/blob/main/specification/0162-trait-method-type-parameters-and-remaining-limits.md)）。
 
 ## 特定の型引数だけにメソッドを定義する
 
@@ -478,7 +513,7 @@ fn main() effects { Console } {
 3
 ```
 
-`Point { x: 1, y: 2 }.norm2()` は `SHK-T001` です。同じ型の `impl` どうしで同じ名前のメソッドは宣言できないので、`Point[F64]` と `Point[Int]` に別々の `norm2` は書けません。詳しくは [ADR 0142](https://github.com/ks250206/shiki-lang/blob/main/specification/0142-specification-examples-and-specialized-impls.md) にあります。
+`Point { x: 1, y: 2 }.norm2()` は `SHK-T001` です。同じ型の `impl` どうしで同じ名前のメソッドは宣言できないので、`Point[F64]` と `Point[Int]` に別々の `norm2` は書けません。詳しくは [ADR 0142](https://github.com/ks250206/shiki-lang/blob/main/specification/0142-specification-examples-and-specialized-impls.md) にあります。トレイトは型のすべての具体化に対して実装するので、`impl Display for Point[F64]` は `SHK-T007` です。`impl[T] Display for Point[T]` と書くか、固有の `impl Point[F64]` にメソッドを書きます（[ADR 0162](https://github.com/ks250206/shiki-lang/blob/main/specification/0162-trait-method-type-parameters-and-remaining-limits.md)）。
 
 ## 構造体の型引数に制約を付ける
 
@@ -563,6 +598,89 @@ fn main() effects { Console } {
 ```
 
 トレイトの関連関数には既定の本体を書けません。関連関数を持つトレイトは `dyn` にできず、`T: Monoid` を制約に持つ関数は呼び出し時に型の情報を受け取るので、`async fn` の制約には使えません（[ADR 0149](https://github.com/ks250206/shiki-lang/blob/main/specification/0149-trait-associated-functions-and-bound-equalities.md)）。
+
+## 同名のメソッド
+
+1 つの型は、同じ名前のメソッドを宣言する 2 つのトレイトを実装でき、トレイトのメソッドと同じ名前の固有のメソッドも持てます。
+
+```shiki
+trait Named {
+  fn name(self: Self) -> String
+}
+
+trait Labeled {
+  fn name(self: Self) -> String
+}
+
+struct Cat { age: Int }
+
+impl Cat {
+  fn name(self: Self) -> String { "cat" }
+}
+
+impl Named for Cat {
+  fn name(self: Self) -> String { "Tama" }
+}
+
+impl Labeled for Cat {
+  fn name(self: Self) -> String { "No. " + self.age.to_string() }
+}
+
+fn call[T: Named](x: T) -> String { x.name() }
+
+fn main() effects { Console } {
+  let c = Cat { age: 3 }
+  println((c.name(), call(c), Named.name(c), Labeled.name(c)))
+}
+```
+
+```text title="実行結果"
+("cat", "Tama", "Tama", "No. 3")
+```
+
+- 具体的な型の値に `c.name()` と書くと、固有のメソッドが優先します。
+- 制約 `T: Named` や `dyn Named` を通した呼び出しは、そのトレイトのメソッドです。
+- `Named.name(c)` のように、トレイト名の後にメソッドを書き、受け手を最初の引数に渡すと、そのトレイトのメソッドを呼べます。取り込んだモジュールのトレイトは `geo.Named.name(c)` です。
+- 固有のメソッドがなく、2 つのトレイトが同じ名前のメソッドを宣言しているときの `c.name()` や、両方を制約に持つ型パラメータの `x.name()` は `SHK-T007` になり、`Labeled.name(x) or Named.name(x)` のように書き方を示します。
+
+`self` のない関連関数（`fn zero() -> Self`）は型と名前だけで呼ぶので、同じ名前の関連関数を宣言する 2 つのトレイトは同じ型に実装できません（[ADR 0160](https://github.com/ks250206/shiki-lang/blob/main/specification/0160-same-named-trait-methods.md)）。
+
+## 型引数を持つトレイト
+
+`trait Conv[T]` のようにトレイトに型引数を付けると、型引数ごとに別のトレイトになります。1 つの型が `Conv[String]` と `Conv[Int]` の両方を実装できます。
+
+```shiki
+trait Conv[T] {
+  fn conv(self: Self) -> T
+}
+
+struct Point { x: Int, y: Int }
+
+impl Conv[String] for Point {
+  fn conv(self: Self) -> String { "(" + self.x.to_string() + ", " + self.y.to_string() + ")" }
+}
+
+impl Conv[Int] for Point {
+  fn conv(self: Self) -> Int { self.x + self.y }
+}
+
+fn label[X: Conv[String]](x: X) -> String { "<" + x.conv() + ">" }
+
+fn main() effects { Console } {
+  let p = Point { x: 1, y: 2 }
+  let s: String = p.conv()
+  let n: Int = p.conv()
+  println((s, n, label(p), Conv[Int].conv(p)))
+}
+```
+
+```text title="実行結果"
+("(1, 2)", 3, "<(1, 2)>", 3)
+```
+
+- どちらの `conv` を呼ぶかは、`let s: String = p.conv()` のような期待される型、制約 `X: Conv[String]`、または `Conv[Int].conv(p)` で決まります。決まらなければ `SHK-T007` です。
+- `impl` と制約には具体的な型を書きます。`impl[T] Conv[T] for Wrapper[T]` や `fn f[T, X: Conv[T]]` のように型パラメータを書くと `SHK-T007` です。
+- 型引数を持つトレイトは関数の制約にだけ書けます。構造体と `impl` の制約、親トレイト、`dyn Conv[Int]` にはまだ使えません。型引数には制約を書けません（[ADR 0161](https://github.com/ks250206/shiki-lang/blob/main/specification/0161-generic-traits.md)）。
 
 ## 異なる型を 1 つの配列にまとめる
 

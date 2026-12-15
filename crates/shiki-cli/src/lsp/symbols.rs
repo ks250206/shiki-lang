@@ -167,7 +167,7 @@ impl Server {
                 .collect();
             out.push(symbol(name, 10, e.name.span, variants, ""));
         }
-        for t in &program.traits {
+        for t in program.declared_traits() {
             let Some(name) = spelled(text, &t.name) else {
                 continue;
             };
@@ -335,7 +335,7 @@ impl Server {
             for e in &program.enums {
                 add(&e.name, 10, None);
             }
-            for t in &program.traits {
+            for t in program.declared_traits() {
                 add(&t.name, 11, None);
             }
             for a in &program.aliases {
@@ -438,7 +438,7 @@ impl Server {
                     let type_kind = |d: Span| match program.as_ref() {
                         Some(p) if p.structs.iter().any(|s| s.name.span == d) => "struct",
                         Some(p) if p.enums.iter().any(|e| e.name.span == d) => "enum",
-                        Some(p) if p.traits.iter().any(|t| t.name.span == d) => "interface",
+                        Some(p) if p.declared_traits().any(|t| t.name.span == d) => "interface",
                         _ => "type",
                     };
                     let kind = match item {

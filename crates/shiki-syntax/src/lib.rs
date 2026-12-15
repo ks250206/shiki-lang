@@ -3,7 +3,9 @@ mod comptime;
 mod constant;
 pub use comptime::MacroExpansion;
 mod format;
+mod instances;
 pub use format::format_source;
+pub use instances::expand_generic_traits;
 mod lexer;
 mod link;
 mod parser;
@@ -24,8 +26,8 @@ pub use link::{
 
 pub use lexer::{Kind, Token, lex};
 pub use parser::{
-    DERIVABLE, EDITION, EFFECTS, OPERATORS, RESERVED, STATIC_BOUNDS, parse, parse_expression,
-    parse_file, parse_imports, parse_recovering, parse_submission,
+    DERIVABLE, EDITION, EFFECTS, OPERATOR_BOUNDS, OPERATORS, RESERVED, STATIC_BOUNDS, parse,
+    parse_expression, parse_file, parse_imports, parse_recovering, parse_submission,
 };
 pub use parser::{ModuleInfo, module_info, parse_expression_with_imports};
 
@@ -101,6 +103,9 @@ pub struct Program {
     pub expansions: Vec<MacroExpansion>,
     pub aliases: Vec<TypeAlias>,
     pub traits: Vec<Trait>,
+    /// Generic traits (ADR 0161), moved out of `traits` once every use has
+    /// been replaced by an instance.
+    pub templates: Vec<Trait>,
     pub impls: Vec<Impl>,
     pub functions: Vec<Function>,
     pub operations: Vec<Prototype>,
@@ -113,6 +118,12 @@ pub struct Program {
     /// The synthetic spans of generated layout code (ADR 0108), each range
     /// with the name of the record that produced it.
     pub synthetic: Vec<(Span, Span)>,
+    /// Regions of moved copies of source text (ADR 0161): a default body
+    /// that a second instance of a generic trait inherits keeps its
+    /// layout at a synthetic offset, so the checker can record its types
+    /// apart from the first instance's. Each region starts at the source
+    /// offset given with it.
+    pub shifted: Vec<(Span, usize)>,
     /// Integer literal tokens written with the `i64` suffix, which keep the
     /// Int type where an unsuffixed literal adopts a fixed width (ADR 0124).
     pub suffixed: Vec<Span>,
@@ -127,11 +138,29 @@ pub struct Const {
 }
 
 impl Program {
+    /// The traits as declared in source: generic traits, not their
+    /// instances (ADR 0161), and every other trait.
+    pub fn declared_traits(&self) -> impl Iterator<Item = &Trait> {
+        self.traits
+            .iter()
+            .filter(|t| t.instance.is_none())
+            .chain(&self.templates)
+    }
+
     /// The source span that stands for `span`: the record name for the
     /// synthetic span of generated layout code, otherwise `span` itself.
     pub fn origin(&self, span: Span) -> Span {
         if !span.is_synthetic() {
             return span;
+        }
+        if let Some((range, source)) = self.shifted.iter().find(|(range, _)| {
+            range.file == span.file && range.start <= span.start && span.end <= range.end
+        }) {
+            return Span {
+                file: span.file,
+                start: span.start - range.start + source,
+                end: span.end - range.start + source,
+            };
         }
         self.synthetic
             .iter()
@@ -249,6 +278,13 @@ pub struct TypeAlias {
 #[derive(Debug)]
 pub struct Trait {
     pub name: Name,
+    /// `trait Conv[T]` (ADR 0161): the type parameters of a generic trait.
+    /// Linking replaces each use `Conv[String]` with an instance trait of
+    /// its own, so the checker sees only traits without parameters.
+    pub generics: Vec<TypeParam>,
+    /// For an instance of a generic trait, the generic trait's name and
+    /// the type arguments of this instance.
+    pub instance: Option<(Name, Vec<Type>)>,
     /// `trait B: A + C` (ADR 0119): every implementation of `B` needs one
     /// of `A` and `C`, and a bound `T: B` also provides them.
     pub supertraits: Vec<Name>,
@@ -322,9 +358,11 @@ impl std::fmt::Display for EffectRow {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Prototype {
     pub name: Name,
+    /// The type parameters of a trait method itself (ADR 0162).
+    pub generics: Vec<TypeParam>,
     pub params: Vec<(Name, Type)>,
     pub result: Option<Type>,
     pub effects: EffectRow,
@@ -845,7 +883,7 @@ pub struct TestAttrs {
     pub snapshot: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Function {
     pub name: Name,
     /// Every test-runner item: `@test`, `@before_each` and `@after_each`.

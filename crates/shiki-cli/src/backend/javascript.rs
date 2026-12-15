@@ -261,8 +261,15 @@ pub fn compile(
         // run` does: `path:line:column: error[CODE]: message` (ADR 0128).
         if let Some(main) = &module.main {
             let table = source_table(sources);
+            // Moved copies of source text (ADR 0161): region and source offset.
+            let shifted: Vec<[usize; 4]> = program
+                .shifted
+                .iter()
+                .map(|(r, source)| [r.file, r.start, r.end, *source])
+                .collect();
+            let shifted = json!(shifted);
             module.code.push_str(&format!(
-                "const $sources = {table};\nif (import.meta.main) {{ try {{ {main} }} catch (e) {{ reportFailure(e, $sources); }} }}\n"
+                "const $sources = {table};\nconst $shifted = {shifted};\nif (import.meta.main) {{ try {{ {main} }} catch (e) {{ reportFailure(e, $sources, $shifted); }} }}\n"
             ));
         }
         output.map_or_else(|| input.with_extension("js"), Into::into)

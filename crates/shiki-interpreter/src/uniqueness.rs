@@ -1508,10 +1508,22 @@ impl Report<'_, '_> {
             return None;
         };
         let program = self.checked.program;
+        // The method the checker resolved: an inherent or plainly named
+        // trait method, else the one trait method qualified by its trait
+        // (ADR 0160).
+        let globals = &self.checked.globals;
+        let methods = globals.methods.get(owner)?;
+        let sig = match methods.get(&name.text) {
+            Some(sig) => sig,
+            None => match globals.qualified_members(owner, &name.text).as_slice() {
+                [(_, runtime)] => methods.get(runtime)?,
+                _ => return None,
+            },
+        };
         let mut index = program.functions.len();
         for imp in &program.impls {
             for m in &imp.methods {
-                if &imp.target.text == owner && m.name.text == name.text {
+                if std::ptr::eq(m, sig.function) {
                     return Some(index);
                 }
                 index += 1;

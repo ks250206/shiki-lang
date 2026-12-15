@@ -1,0 +1,62 @@
+// Fixed-width integers satisfy operator-trait bounds of synchronous generic
+// functions (ADR 0163): the caller passes the type's descriptor, so `+`,
+// `-`, `*`, `/`, `%` and unary `-` inside the generic body follow the same
+// width as outside it on every target.
+fn total[T: Add[T, Output = T]](xs: Array[T], start: T) -> T {
+  let mut acc = start
+  for x in xs {
+    acc += x
+  }
+  acc
+}
+fn both[T: Add[Output = T]](a: T, b: T) -> T { total([a, b], a) }
+fn flip[T: Neg[Output = T]](x: T) -> T { -(-(-x)) }
+fn sum2[T: Add](a: T, b: T) -> T.Output { a + b }
+fn arith[T: Sub[Output = T] + Mul[Output = T] + Div[Output = T] + Rem[Output = T]](a: T, b: T) -> (T, T, T, T) {
+  (a - b, a * b, a / b, a % b)
+}
+fn twice[T: Add[Output = T]](x: T) -> T {
+  let f = fn(y: T) -> T { y + x }
+  f(x)
+}
+fn zero_plus[T: Default + Add[Output = T]](x: T) -> T { T.default() + x }
+fn apply2[A](f: fn(A, A) -> A, a: A, b: A) -> A { f(a, b) }
+fn add2[T: Add[Output = T]](a: T, b: T) -> T { a + b }
+fn through[T: Add[Output = T]](a: T, b: T) -> T { apply2(add2, a, b) }
+async fn doubled[T: Add[Output = T]](a: T) -> T effects { Async } { total([a], a) }
+
+fn widths() effects { Console } {
+  println((total([200u8, 50u8], 5u8), total([60000u16], 5535u16), total([1u32, 2u32], 4294967292u32)))
+  println((total([18446744073709551614u64], 1u64), total([-100i8, -27i8], -1i8), total([I16.MIN], 0i16)))
+  println((total([170141183460469231731687303715884105726i128], 1i128), total([340282366920938463463374607431768211454u128], 1u128)))
+  println((both(3u16, 4u16), flip(-127i8), flip(I32.MAX), sum2(1u8, 2u8), twice(7u32)))
+  println(arith(17u8, 5u8))
+  println(arith(-17i32, 5i32))
+  println(arith(-100i8, -1i8 + 2i8))
+  println(zero_plus(9i16))
+  println(total[U64]([1u64], 2u64))
+}
+
+fn values() effects { Console } {
+  // A function with a witness is also a value: the closure that stands for
+  // it passes the descriptor its uses decide.
+  let f = total
+  println(f([250u8], 5u8))
+  println((apply2(add2, 100i8, 27i8), through(200u8, 55u8), through(2, 3)))
+  println([1u8, 2u8, 3u8].iter().fold(240u8, add2))
+}
+
+fn others() effects { Console } {
+  // Int, F64, String and source types keep dispatching on the value.
+  println((total([1, 2, 3], 0), total([0.5, 0.25], 1.0), total(["b", "c"], "a")))
+  println((flip(4), flip(2.5), arith(17, 5), arith(7.5, 2.0)))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  widths()
+  values()
+  others()
+  // An async function's bound takes no witness; Int still works through it.
+  println(await doubled(21))
+  Ok(())
+}

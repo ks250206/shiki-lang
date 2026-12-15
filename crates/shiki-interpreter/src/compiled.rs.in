@@ -93,11 +93,14 @@ fn enter(d: usize, s: Span) -> Fallible<()> {
         512
     } else {
         10_000
-    } {
+    } || stack_low()
+    {
         return Err(Diagnostic::new("SHK-R005", s, "call depth limit exceeded"));
     }
     #[cfg(target_os = "wasi")]
     entered(s);
+    #[cfg(not(target_family = "wasm"))]
+    STACK.with(|stack| stack.site.set(s));
     portable::check(s)
 }
 // The definition of the function entered last, for a host that runs out of
@@ -172,11 +175,69 @@ fn middle(v: &V, before: usize, after: usize) -> V {
 }
 /// Run `main` on a thread whose stack holds the deepest calls and values
 /// the limits allow (ADR 0117).
-fn big_stack(main: fn()) {
+// Stack headroom on the main thread (ADR 0159). A function at opt-level 0
+// can take hundreds of KiB of stack per call, and showing a value takes
+// kilobytes per level, so the depth limits alone do not keep the stack
+// from overflowing. A call stops with SHK-R005 once less than
+// `STACK_RESERVE` remains, which keeps room for the drop, comparison, hash
+// and display of deep values below the last call; a walk over a value that
+// still reaches `STACK_LAST` stops with SHK-R005 at the function entered
+// last. Other threads and WebAssembly (ADR 0153) keep no bounds.
+const STACK_SIZE: usize = 1 << 30;
+const STACK_RESERVE: usize = 128 << 20;
+const STACK_LAST: usize = 16 << 20;
+struct Stack {
+    // The lowest addresses at which a call and a step of a walk may start,
+    // or 0 when unknown.
+    calls: std::cell::Cell<usize>,
+    walks: std::cell::Cell<usize>,
+    site: std::cell::Cell<Span>,
+}
+thread_local! {
+    static STACK: Stack = const {
+        Stack {
+            calls: std::cell::Cell::new(0),
+            walks: std::cell::Cell::new(0),
+            site: std::cell::Cell::new(Span { file: 0, start: 0, end: 0 }),
+        }
+    };
+}
+static STACK_TRAP: std::sync::OnceLock<fn(Span) -> !> = std::sync::OnceLock::new();
+#[inline(always)]
+fn stack_position() -> usize {
+    let marker = 0u8;
+    std::hint::black_box(&marker) as *const u8 as usize
+}
+fn stack_low() -> bool {
+    let floor = STACK.with(|stack| stack.calls.get());
+    floor != 0 && stack_position() < floor
+}
+// One level of a walk over a nested value (the interpreter's `grow_stack`).
+#[inline(always)]
+fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
+    let (floor, site) = STACK.with(|stack| (stack.walks.get(), stack.site.get()));
+    if floor != 0
+        && stack_position() < floor
+        && let Some(trap) = STACK_TRAP.get()
+    {
+        trap(site)
+    }
+    f()
+}
+fn big_stack(main: fn(), trap: fn(Span) -> !) {
     if cfg!(target_family = "wasm") {
         return main();
     }
-    let thread = std::thread::Builder::new().stack_size(1 << 30).spawn(main);
+    let _ = STACK_TRAP.set(trap);
+    let thread = std::thread::Builder::new().stack_size(STACK_SIZE).spawn(move || {
+        // Stacks grow down on every host target.
+        let end = stack_position().saturating_sub(STACK_SIZE);
+        STACK.with(|stack| {
+            stack.calls.set(end + STACK_RESERVE);
+            stack.walks.set(end + STACK_LAST);
+        });
+        main()
+    });
     if let Err(panic) = thread.expect("main thread").join() {
         std::panic::resume_unwind(panic)
     }

@@ -130,6 +130,8 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         unboxed: HashSet::new(),
         floats: HashSet::new(),
         owned_pops: HashSet::new(),
+        consuming: HashSet::new(),
+        consumers: HashSet::new(),
         defers: false,
         int_params: program
             .functions
@@ -343,6 +345,12 @@ struct Lower<'a> {
     /// The spans of `xs.pop()` calls that pop an owned array in place
     /// (see `owned_pop`).
     owned_pops: HashSet<Span>,
+    /// The tail-position reads and updates of a callback's first parameter
+    /// that hand the container back to `fold` or `Cell.update` without a
+    /// copy (see `consumer`).
+    consuming: HashSet<Span>,
+    /// The spans of the callback closures whose sites are in `consuming`.
+    consumers: HashSet<Span>,
     /// Whether the function being lowered has a `defer`, which might read
     /// a local after a trap.
     defers: bool,
@@ -643,6 +651,63 @@ fn statement_exits(st: &Statement) -> bool {
     }
 }
 
+/// `x.method(args)` with `args.len()` arguments on a container of type `ty`
+/// is a consuming update that `ownedMethod` performs in place.
+fn in_place(ty: &Ty, method: &str, args: usize) -> bool {
+    matches!(
+        (ty, method, args),
+        (Ty::Array(_), "push" | "concat" | "extend" | "remove_at", 1)
+            | (Ty::Array(_), "insert" | "swap" | "set", 2)
+            | (Ty::Map(..), "insert" | "update", 2)
+            | (Ty::Map(..), "upsert", 3)
+            | (Ty::Map(..) | Ty::Set(_), "remove", 1)
+            | (Ty::Set(_), "insert", 1)
+    )
+}
+
+/// Whether every mention of `name` in `e`, evaluated in tail position, is
+/// itself the value of `e`: `name` alone or `name.method(args)` with `args`
+/// not mentioning it, reached only through blocks, `if` and `match` whose
+/// other parts do not mention or rebind `name`. Collects those sites.
+fn tail_uses<'e>(e: &'e Expr, name: &str, sites: &mut Vec<&'e Expr>) -> bool {
+    let binds = |p: &Pattern| p.bindings().iter().any(|n| n.text == name);
+    match &e.kind {
+        ExprKind::Var(n) if n.text == name => {
+            sites.push(e);
+            true
+        }
+        ExprKind::Method(base, _, args) if matches!(&base.kind, ExprKind::Var(n) if n.text == name) =>
+        {
+            sites.push(e);
+            args.iter().all(|a| mentions(a, name) == 0)
+        }
+        ExprKind::Block(stmts, tail) => {
+            stmts.iter().all(|st| {
+                statement_mentions(st, name) == 0
+                    && match st {
+                        Statement::Let { name: n, .. } => n.text != name,
+                        Statement::Bind(p, ..) => !binds(p),
+                        _ => true,
+                    }
+            }) && tail.as_ref().is_none_or(|t| tail_uses(t, name, sites))
+        }
+        ExprKind::If(cond, then, other) => {
+            mentions(cond, name) == 0
+                && tail_uses(then, name, sites)
+                && other.as_ref().is_none_or(|o| tail_uses(o, name, sites))
+        }
+        ExprKind::Match(scrutinee, arms) => {
+            mentions(scrutinee, name) == 0
+                && arms.iter().all(|arm| {
+                    !binds(&arm.pattern)
+                        && arm.guard.as_ref().is_none_or(|g| mentions(g, name) == 0)
+                        && tail_uses(&arm.body, name, sites)
+                })
+        }
+        _ => mentions(e, name) == 0,
+    }
+}
+
 /// Whether `body` registers a `defer` anywhere.
 fn has_defer(body: &Expr) -> bool {
     body.any(&mut |x| matches!(&x.kind, ExprKind::Unary(op, _) if op == "defer"))
@@ -745,20 +810,59 @@ impl Lower<'_> {
         {
             return None;
         }
-        let ok = matches!(
-            (
-                self.checked.type_at(base.span)?,
-                method.text.as_str(),
-                args.len(),
-            ),
-            (Ty::Array(_), "push" | "concat" | "extend" | "remove_at", 1)
-                | (Ty::Array(_), "insert" | "swap" | "set", 2)
-                | (Ty::Map(..), "insert" | "update", 2)
-                | (Ty::Map(..), "upsert", 3)
-                | (Ty::Map(..) | Ty::Set(_), "remove", 1)
-                | (Ty::Set(_), "insert", 1)
-        );
+        let ok = in_place(self.checked.type_at(base.span)?, &method.text, args.len());
         ok.then_some((method.text.as_str(), args.as_slice()))
+    }
+
+    /// Registers `callback`, the function argument of a builtin `fold` or
+    /// of `Cell.update`, as a consumer of its first parameter when it is a
+    /// closure literal whose every use of that parameter is in tail
+    /// position: either an update that `ownedMethod` can perform in place
+    /// or the parameter itself, returned unchanged. The runtime is then the
+    /// only holder of the container on either side of the call, so a
+    /// container it marked owned stays owned (ADR 0158).
+    fn consumer(&mut self, callback: &Expr) {
+        let ExprKind::Closure(c) = &callback.kind else {
+            return;
+        };
+        let Some((acc, _)) = c.params.first() else {
+            return;
+        };
+        if has_defer(&c.body) || self.checked.rewrite(callback).is_some() {
+            return;
+        }
+        let mut sites = vec![];
+        if !tail_uses(&c.body, &acc.text, &mut sites) {
+            return;
+        }
+        let mut updates = 0;
+        for &e in &sites {
+            if self.checked.rewrite(e).is_some() {
+                return;
+            }
+            let ok = match &e.kind {
+                ExprKind::Method(base, method, args) => {
+                    updates += 1;
+                    self.checked.rewrite(base).is_none()
+                        && self
+                            .checked
+                            .type_at(base.span)
+                            .is_some_and(|t| in_place(t, &method.text, args.len()))
+                }
+                _ => matches!(
+                    self.checked.type_at(e.span),
+                    Some(Ty::Array(_) | Ty::Map(..) | Ty::Set(_))
+                ),
+            };
+            if !ok {
+                return;
+            }
+        }
+        if updates == 0 {
+            return;
+        }
+        self.consuming.extend(sites.iter().map(|e| e.span));
+        self.consumers.insert(callback.span);
     }
 
     /// `let (x, rest) = xs.pop().unwrap()` (or `.expect(m)`) at `stmts[i]`
@@ -1735,6 +1839,30 @@ impl Lower<'_> {
             let id = self.locals[&n.text].clone();
             return Ok(format!("popOwned({id}, {})", site(span)));
         }
+        // A consuming update in a `fold` or `Cell.update` callback (ADR 0158).
+        if self.consuming.contains(&span)
+            && let ExprKind::Var(n) = &base.kind
+            && let Some(id) = self.locals.get(&n.text).cloned()
+        {
+            let args = self.args(args)?;
+            return Ok(format!(
+                "ownedMethod($ctx, {id}, {}, [{args}], {})",
+                quote(&name.text),
+                site(span)
+            ));
+        }
+        // A builtin `fold` hands its accumulator to the callback and takes
+        // it back; it shares the final result (ADR 0158).
+        if name.text == "fold"
+            && args.len() == 2
+            && self.checked.rewrite(base).is_none()
+            && matches!(
+                self.checked.type_at(base.span),
+                Some(Ty::Array(_) | Ty::Iterator(_) | Ty::Map(..) | Ty::Set(_))
+            )
+        {
+            self.consumer(&args[1]);
+        }
         // Rounds to nearest, as `Int.to_f64` does on every target.
         if name.text == "to_f64" && args.is_empty() && self.is_int(base) {
             return Ok(format!("Number({})", self.int(base)?));
@@ -2246,6 +2374,9 @@ impl Lower<'_> {
                 {
                     if global {
                         self.generic_value(name, id, e.span)
+                    } else if self.consuming.contains(&e.span) {
+                        // Handed back to `fold` or `Cell.update` (ADR 0158).
+                        id
                     } else if self.owned.contains(&id) {
                         format!("share({id})")
                     } else if self.unboxed.contains(&id) {
@@ -2299,6 +2430,13 @@ impl Lower<'_> {
             }
             Call(n, args) => {
                 let name = n.text.as_str();
+                // `c.update(f)` moves the payload through `f` (ADR 0158).
+                if name == "@cell"
+                    && let [op, _, callback] = args.as_slice()
+                    && matches!(&op.kind, Lit(Literal::String(s)) if &**s == "update")
+                {
+                    self.consumer(callback);
+                }
                 let local = self.locals.get(name).cloned().map(|v| self.temp(n.span, v));
                 let direct = match (&local, self.functions.get(name)) {
                     (None, Some(&i)) if self.int_params[i].len() == args.len() => {
@@ -2470,6 +2608,9 @@ impl Lower<'_> {
                 );
                 self.locals = saved;
                 self.defers = outer_defers;
+                if self.consumers.contains(&s) {
+                    return Ok(format!("consuming({id})"));
+                }
                 return Ok(id);
             }
             Array(values) => format!("array([{}], {pos})", self.args(values)?),

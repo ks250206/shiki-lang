@@ -12,7 +12,7 @@ use std::{
 };
 pub(crate) use traits::{
     ARGUMENT, Arity, OPERATOR_TRAITS, STANDARD, builtin_conversion, builtin_target, descriptor,
-    hook, trait_arity,
+    hook, trait_arity, unsatisfied,
 };
 
 /// A hasher for the source spans and declared names the evaluator looks up
@@ -709,6 +709,10 @@ pub struct Signature<'a> {
     /// `T: Add[T, Output = T]` (ADR 0149): the parameter, trait, item and
     /// the type the item equals.
     pub equations: Vec<(String, String, String, Ty)>,
+    /// The type parameters of an inherited trait default method (ADR 0162),
+    /// as they appear in `params` and `result`: fresh at each call. One
+    /// that shares its name with a parameter of the impl is renamed.
+    pub own: Vec<String>,
 }
 
 /// Where an impl method of a standard trait runs (ADR 0104): the runtime
@@ -728,7 +732,42 @@ impl Hook {
 }
 
 impl Signature<'_> {
+    /// `explicit` gives every parameter in `generics`, then, for an
+    /// inherited default, those in `own`.
     pub fn instantiate(&self, inf: &mut Inference, span: Span, explicit: &[Ty]) -> Ty {
+        let (declared, own) = explicit.split_at(explicit.len().min(self.generics.len()));
+        let ty = self.instantiate_declared(inf, span, declared);
+        // A trait default method inherited by an impl keeps the trait
+        // method's own type parameters (ADR 0162), fresh at each call
+        // unless given explicitly.
+        let extra: HashMap<&str, Ty> = self
+            .own
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                (
+                    g.as_str(),
+                    own.get(i).cloned().unwrap_or_else(|| inf.fresh()),
+                )
+            })
+            .collect();
+        if extra.is_empty() {
+            return ty;
+        }
+        for v in extra.values() {
+            inf.copy_required.push((
+                v.clone(),
+                span,
+                "generic function arguments must be copyable",
+            ));
+        }
+        ty.substitute(&mut |leaf| match leaf {
+            Ty::Param(n) => extra.get(n.as_str()).cloned(),
+            _ => None,
+        })
+    }
+
+    fn instantiate_declared(&self, inf: &mut Inference, span: Span, explicit: &[Ty]) -> Ty {
         debug_assert!(explicit.is_empty() || explicit.len() == self.generics.len());
         if self.generics.is_empty() && self.bounds.is_empty() {
             return Ty::Function(
@@ -760,8 +799,24 @@ impl Signature<'_> {
             ));
         }
         for (param, bound) in self.bounds {
+            // An operator bound of a function that takes the parameter's
+            // witness admits fixed-width integers (ADR 0163).
+            let operator = shiki_syntax::OPERATOR_BOUNDS.contains(&bound.text.as_str());
+            let witnessed = || {
+                self.function
+                    .params
+                    .iter()
+                    .any(|(n, _)| n.text.strip_prefix('@') == Some(param.text.as_str()))
+            };
+            let bound = if operator && self.function.asynchronous {
+                format!("{}{}", traits::ASYNC_BOUND, bound.text)
+            } else if operator && witnessed() {
+                format!("{}{}", traits::WITNESSED, bound.text)
+            } else {
+                bound.text.clone()
+            };
             inf.obligations
-                .push((vars[&param.text].clone(), bound.text.clone(), span));
+                .push((vars[&param.text].clone(), bound, span));
         }
         for (param, interface, item, ty) in &self.equations {
             let output = ty.substitute(&mut |leaf| match leaf {
@@ -783,7 +838,9 @@ impl Signature<'_> {
             self.function.effects.clone(),
         );
         ty.substitute(&mut |leaf| match leaf {
-            Ty::Param(n) | Ty::ConstParam(n) => Some(vars[n].clone()),
+            // A parameter outside `vars` belongs to an inherited default
+            // method (ADR 0162); `instantiate` replaces it afterwards.
+            Ty::Param(n) | Ty::ConstParam(n) => vars.get(n).cloned(),
             Ty::Projection(owner, interface, item) => {
                 let output = inf.fresh();
                 inf.projections.push(Projection {
@@ -929,6 +986,13 @@ pub struct Globals<'a> {
     pub inherited: Vec<(String, String, &'a Function)>,
     /// Checked default bodies of source traits, by (trait, method).
     pub defaults: Vec<Signature<'a>>,
+    /// Source-trait methods that share their name with another member of
+    /// some implementing type (ADR 0160): (trait, method). Every
+    /// implementation of such a method runs under [`qualified_method`].
+    pub qualified: HashSet<(String, String)>,
+    /// The instances of each generic trait (ADR 0161): their resolved type
+    /// arguments and the name of the instance trait.
+    pub instances: HashMap<String, Vec<(Vec<Ty>, String)>>,
     /// Expressions elaborated by the checker (ADR 0104), keyed by the
     /// address of the source expression they replace. Every backend lowers
     /// the replacement, which uses only existing expression forms.
@@ -940,6 +1004,12 @@ pub(crate) const PROCESS_OUTPUT: &str = "@host::ProcessOutput";
 pub(crate) const FILE_METADATA: &str = "@host::FileMetadata";
 pub(crate) const PLATFORM: &str = "@host::Platform";
 
+/// The runtime name of a trait method that shares its name with another
+/// member of an implementing type: `name#Trait` (ADR 0160).
+pub fn qualified_method(interface: &str, method: &str) -> String {
+    format!("{method}#{interface}")
+}
+
 pub fn display_name(name: &str) -> String {
     let name = name.strip_prefix("@host::").unwrap_or(name);
     let name = name.strip_prefix("@::").unwrap_or(name);
@@ -949,6 +1019,14 @@ pub fn display_name(name: &str) -> String {
         && owner.rsplit("::").next() == Some(scope.rsplit("::").next().unwrap_or(scope))
     {
         return format!("{owner}.{tag}").replace("::", ".");
+    }
+    // An instance of a generic trait names its type arguments inside
+    // brackets (ADR 0161): `Conv[@::Q]` is written `Conv[Q]`.
+    if name.contains('[') {
+        return name
+            .replace("@host::", "")
+            .replace("@::", "")
+            .replace("::", ".");
     }
     name.replace("::", ".")
 }
@@ -1546,6 +1624,7 @@ impl<'a> Globals<'a> {
             generics: &f.generics,
             bounds: &f.bounds,
             equations,
+            own: vec![],
         })
     }
 
@@ -1553,6 +1632,88 @@ impl<'a> Globals<'a> {
     /// method already has the name. Methods are found by name alone, so two
     /// traits with a method of the same name cannot both be implemented
     /// for one type (ADR 0149).
+    /// Marks the source-trait methods that some implementing type also
+    /// has from another trait or from an inherent impl (ADR 0160). Such a
+    /// method runs under a name qualified by its trait on every type, so a
+    /// call through a bound or a trait object finds it however the
+    /// concrete type resolves the plain name.
+    fn qualify_shared_names(&mut self, program: &Program) {
+        let receiver_methods = |t: &Trait| -> Vec<String> {
+            t.methods
+                .iter()
+                .filter(|m| m.params.first().is_some_and(|(n, _)| n.text == "self"))
+                .map(|m| m.name.text.clone())
+                .collect()
+        };
+        let declared: HashMap<&str, Vec<String>> = program
+            .traits
+            .iter()
+            .map(|t| (t.name.text.as_str(), receiver_methods(t)))
+            .collect();
+        // (target, member) -> the traits that provide it; `None` for an
+        // inherent method.
+        let mut sources: HashMap<(&str, &str), Vec<Option<&str>>> = HashMap::new();
+        for i in &program.impls {
+            let target = i.target.text.as_str();
+            match &i.interface {
+                Some(n) if !self.standard(&n.text) => {
+                    for m in declared.get(n.text.as_str()).into_iter().flatten() {
+                        sources
+                            .entry((target, m.as_str()))
+                            .or_default()
+                            .push(Some(n.text.as_str()));
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    for m in &i.methods {
+                        sources
+                            .entry((target, m.name.text.as_str()))
+                            .or_default()
+                            .push(None);
+                    }
+                }
+            }
+        }
+        for ((_, member), owners) in sources {
+            let traits = owners.iter().flatten().collect::<HashSet<_>>();
+            if owners.len() < 2 || traits.is_empty() {
+                continue;
+            }
+            for t in traits {
+                self.qualified.insert(((*t).to_owned(), member.to_owned()));
+            }
+        }
+    }
+
+    /// The runtime name of a source-trait method: the plain name, or
+    /// [`qualified_method`] when another member shares it (ADR 0160).
+    pub fn trait_method_name(&self, interface: &str, method: &str) -> String {
+        if self
+            .qualified
+            .contains(&(interface.to_owned(), method.to_owned()))
+        {
+            qualified_method(interface, method)
+        } else {
+            method.to_owned()
+        }
+    }
+
+    /// The source traits that `target` implements with a receiver method
+    /// `method` under a qualified name, with that name (ADR 0160).
+    pub fn qualified_members(&self, target: &str, method: &str) -> Vec<(String, String)> {
+        let mut found: Vec<(String, String)> = self
+            .implemented
+            .get(target)
+            .into_iter()
+            .flat_map(|slots| slots.keys())
+            .filter(|t| self.qualified.contains(&((*t).clone(), method.to_owned())))
+            .map(|t| (t.clone(), qualified_method(t, method)))
+            .collect();
+        found.sort();
+        found
+    }
+
     fn member_clash(&self, target: &str, name: &str) -> String {
         let shown = display_name(target);
         if self
@@ -2333,10 +2494,20 @@ pub struct Interface {
 
 pub struct Requirement {
     signature: Ty,
+    /// The method's own type parameters (ADR 0162), which stay parameters
+    /// when `Self` is replaced and are instantiated at each call.
+    pub generics: Vec<String>,
     /// Whether the method takes `self` (else a static method, ADR 0104).
     pub receiver: bool,
     /// Whether the trait provides a default implementation.
     pub provided: bool,
+}
+
+impl Interface {
+    /// A trait declared in source, not a marker, stream or standard trait.
+    pub fn source(&self) -> bool {
+        !self.intrinsic && !self.standard
+    }
 }
 
 impl Requirement {
@@ -2354,8 +2525,31 @@ impl Requirement {
     ) -> Ty {
         self.signature.substitute(&mut |t| match t {
             Ty::Param(p) if p == ARGUMENT => Some(argument.clone()),
+            Ty::Param(p) if self.generics.contains(p) => None,
             Ty::Param(_) => Some(receiver.clone()),
             Ty::Projection(_, interface, name) => Some(item(interface, name)),
+            _ => None,
+        })
+    }
+
+    /// The requirement at a call through a bound or a trait object: `Self`
+    /// is the receiver and each of the method's own type parameters is
+    /// `own(name)`, in one pass so that a receiver `Param("T")` stays
+    /// distinct from a method parameter also named `T` (ADR 0162).
+    pub fn with_own(
+        &self,
+        receiver: &Ty,
+        items: Option<&HashMap<String, Ty>>,
+        own: &HashMap<String, Ty>,
+    ) -> Ty {
+        self.signature.substitute(&mut |t| match t {
+            Ty::Param(p) if p == ARGUMENT => Some(receiver.clone()),
+            Ty::Param(p) if self.generics.contains(p) => own.get(p).cloned(),
+            Ty::Param(_) => Some(receiver.clone()),
+            Ty::Projection(_, interface, item) => match receiver {
+                Ty::Param(n) => Some(Ty::Projection(n.clone(), interface.clone(), item.clone())),
+                _ => items.and_then(|i| i.get(item)).cloned(),
+            },
             _ => None,
         })
     }
@@ -2370,6 +2564,7 @@ impl Requirement {
     ) -> Ty {
         self.signature.substitute(&mut |t| match t {
             Ty::Param(p) if p == ARGUMENT => Some(argument.clone()),
+            Ty::Param(p) if self.generics.contains(p) => None,
             Ty::Param(_) => Some(receiver.clone()),
             Ty::Projection(_, interface, item) => match receiver {
                 Ty::Param(n) => Some(Ty::Projection(n.clone(), interface.clone(), item.clone())),
@@ -2465,6 +2660,15 @@ impl<'a> Globals<'a> {
     // Impl bounds always descend into a proper argument of the receiver.
     // Deduplicate requirements at a type node when several paths imply them.
     pub fn implements(&self, ty: &Ty, bound: &str, available: &[(Name, Name)]) -> bool {
+        if let Some(interface) = bound.strip_prefix(traits::WITNESSED) {
+            if self.standard(interface) && traits::fixed_operator(ty, interface) {
+                return true;
+            }
+            return self.implements(ty, interface, available);
+        }
+        if let Some(interface) = bound.strip_prefix(traits::ASYNC_BOUND) {
+            return self.implements(ty, interface, available);
+        }
         let mut pending = vec![(ty, bound)];
         let mut visited = HashSet::new();
         while let Some((ty, required)) = pending.pop() {
@@ -2592,6 +2796,12 @@ impl<'a> Globals<'a> {
                 unique(&mut seen, &m.name)?;
                 let mut args = vec![];
                 let mut parameters = HashSet::new();
+                // A method's own type parameters (ADR 0162).
+                let own: Vec<TypeParam> = generics.iter().chain(&m.generics).cloned().collect();
+                let scope = TypeScope {
+                    params: &own,
+                    ..scope
+                };
                 for (n, ty) in &m.params {
                     unique(&mut parameters, n)?;
                     args.push(self.ty(ty, scope)?);
@@ -2624,12 +2834,32 @@ impl<'a> Globals<'a> {
                         ),
                         receiver,
                         provided: t.defaults.iter().any(|d| d.name.text == m.name.text),
+                        generics: m.generics.iter().map(|g| g.name.text.clone()).collect(),
                     },
                 );
             }
             for d in &t.defaults {
                 let sig = self.signature(d, t.name.public, placeholders.clone())?;
                 self.defaults.push(sig);
+            }
+            if let Some((template, args)) = &t.instance {
+                let args = args
+                    .iter()
+                    .map(|a| self.ty(a, TypeScope::plain(&[])))
+                    .collect::<Fallible<Vec<_>>>()?;
+                let known = self.instances.entry(template.text.clone()).or_default();
+                if let Some((_, other)) = known.iter().find(|(a, _)| *a == args) {
+                    return Err(trait_error(
+                        &t.name,
+                        format!(
+                            "{} and {} name the same instance of {}; write its type arguments one way (ADR 0161)",
+                            display_name(other),
+                            display_name(&t.name.text),
+                            display_name(&template.text)
+                        ),
+                    ));
+                }
+                known.push((args, t.name.text.clone()));
             }
             self.traits.insert(
                 t.name.text.clone(),
@@ -2643,6 +2873,7 @@ impl<'a> Globals<'a> {
                 },
             );
         }
+        self.qualify_shared_names(program);
         for constraints in program
             .functions
             .iter()
@@ -2863,7 +3094,30 @@ impl<'a> Globals<'a> {
                         receiver: false,
                     };
                     if self.functions.insert(hook.function(), sig).is_some() {
-                        return Err(trait_error(&m.name, format!("duplicate member '{name}'")));
+                        let mut owners = self
+                            .implemented
+                            .get(target)
+                            .into_iter()
+                            .flat_map(|slots| slots.keys())
+                            .filter(|t| {
+                                self.traits.get(*t).is_some_and(|t| {
+                                    t.methods.get(name).is_some_and(|r| !r.receiver)
+                                })
+                            })
+                            .map(|t| display_name(t))
+                            .collect::<Vec<_>>();
+                        owners.sort();
+                        let message = if owners.len() > 1 {
+                            format!(
+                                "{} cannot implement both {} because each declares the associated function '{name}'; it is called by type and name only, as in {}.{name}(...), so rename one of them (ADR 0160)",
+                                display_name(target),
+                                owners.join(" and "),
+                                display_name(target)
+                            )
+                        } else {
+                            format!("duplicate member '{name}'")
+                        };
+                        return Err(trait_error(&m.name, message));
                     }
                     self.hooks.insert(std::ptr::from_ref(m) as usize, hook);
                     continue;
@@ -2887,12 +3141,41 @@ impl<'a> Globals<'a> {
                     let req = t.methods.get(name).ok_or_else(|| {
                         trait_error(&m.name, format!("method '{name}' is not declared in trait"))
                     })?;
+                    let own = m.generics[i.generics.len().min(m.generics.len())..]
+                        .iter()
+                        .map(|g| g.name.text.clone())
+                        .collect::<Vec<_>>();
+                    if own != req.generics {
+                        return Err(trait_error(
+                            &m.name,
+                            format!(
+                                "method '{name}' must declare the type parameters the trait declares: [{}] (ADR 0162)",
+                                req.generics.join(", ")
+                            ),
+                        ));
+                    }
                     if let Some(message) =
                         sig.requirement_mismatch(name, req.for_receiver(&receiver, Some(&items)))
                     {
                         return Err(trait_error(&m.name, message));
                     }
                     required.remove(name);
+                }
+                // A trait method that shares its name with another member
+                // runs under its qualified name (ADR 0160).
+                let runtime = match &i.interface {
+                    Some(n) => self.trait_method_name(&n.text, name),
+                    None => name.clone(),
+                };
+                if runtime != *name {
+                    self.hooks.insert(
+                        std::ptr::from_ref(m) as usize,
+                        Hook {
+                            owner: target.clone(),
+                            name: runtime.clone(),
+                            receiver: true,
+                        },
+                    );
                 }
                 if self
                     .records
@@ -2902,7 +3185,7 @@ impl<'a> Globals<'a> {
                         .methods
                         .entry(target.clone())
                         .or_default()
-                        .insert(name.clone(), sig)
+                        .insert(runtime, sig)
                         .is_some()
                 {
                     return Err(trait_error(&m.name, self.member_clash(target, name)));
@@ -2919,7 +3202,28 @@ impl<'a> Globals<'a> {
                         continue;
                     }
                     let req = &t.methods[&d.name.text];
-                    let Ty::Function(params, result, _) = req.for_receiver(&receiver, Some(&items))
+                    // The method's own type parameters stay parameters,
+                    // renamed apart from the impl's (`impl[T]` and
+                    // `fn identity[T]` are two parameters).
+                    let own: Vec<String> = req
+                        .generics
+                        .iter()
+                        .map(|g| {
+                            if i.generics.iter().any(|h| h.name.text == *g) {
+                                format!("{g}'")
+                            } else {
+                                g.clone()
+                            }
+                        })
+                        .collect();
+                    let renamed = req
+                        .generics
+                        .iter()
+                        .zip(&own)
+                        .map(|(g, o)| (g.clone(), Ty::Param(o.clone())))
+                        .collect();
+                    let Ty::Function(params, result, _) =
+                        req.with_own(&receiver, Some(&items), &renamed)
                     else {
                         unreachable!("method signature")
                     };
@@ -2932,12 +3236,14 @@ impl<'a> Globals<'a> {
                         generics: &i.generics,
                         bounds: &i.bounds,
                         equations: vec![],
+                        own,
                     };
+                    let runtime = self.trait_method_name(&n.text, &d.name.text);
                     if self
                         .methods
                         .entry(target.clone())
                         .or_default()
-                        .insert(d.name.text.clone(), sig)
+                        .insert(runtime.clone(), sig)
                         .is_some()
                     {
                         return Err(trait_error(
@@ -2945,8 +3251,7 @@ impl<'a> Globals<'a> {
                             self.member_clash(target, &d.name.text),
                         ));
                     }
-                    self.inherited
-                        .push((target.clone(), d.name.text.clone(), d));
+                    self.inherited.push((target.clone(), runtime, d));
                 }
             }
             if let Some(name) = required.first() {

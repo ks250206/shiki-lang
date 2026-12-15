@@ -37,6 +37,54 @@ pub(crate) const OPERATOR_TRAITS: &[(&str, &str, &str)] = &[
     ("%", "Rem", "rem"),
 ];
 
+/// Prefix of an operator-trait obligation of a synchronous generic function,
+/// which receives the witness of the bounded parameter (ADR 0163): the hook
+/// dispatches on that witness, so a fixed-width integer satisfies it.
+pub(crate) const WITNESSED: &str = "@witnessed:";
+
+/// Prefix of an operator-trait obligation of an async function, which takes
+/// no witness (ADR 0149): it differs from a plain bound only in its
+/// diagnostic for a fixed-width integer.
+pub(crate) const ASYNC_BOUND: &str = "@async:";
+
+/// The trait of an obligation, without its witness prefix.
+pub(crate) fn bound_trait(bound: &str) -> &str {
+    bound
+        .strip_prefix(WITNESSED)
+        .or_else(|| bound.strip_prefix(ASYNC_BOUND))
+        .unwrap_or(bound)
+}
+
+/// Whether a fixed-width integer has the operator of `interface` outside a
+/// generic function: every width adds, subtracts, multiplies, divides and
+/// takes remainders; only the signed widths negate.
+pub(crate) fn fixed_operator(ty: &Ty, interface: &str) -> bool {
+    matches!(ty, Ty::Fixed(_))
+        && match interface {
+            "Add" | "Sub" | "Mul" | "Div" | "Rem" => true,
+            "Neg" => ty.negatable(),
+            _ => false,
+        }
+}
+
+/// The diagnostic of an obligation that `ty` does not satisfy.
+pub(crate) fn unsatisfied(ty: &Ty, bound: &str, span: Span) -> Diagnostic {
+    let interface = bound_trait(bound);
+    let shown = display_name(interface);
+    let message = if fixed_operator(ty, interface) && bound.starts_with(ASYNC_BOUND) {
+        format!(
+            "{ty} does not implement {shown} in a bound of an async function: a fixed-width integer needs the type's descriptor for its operators, which an async function cannot receive (ADR 0163); call a synchronous generic function instead"
+        )
+    } else if fixed_operator(ty, interface) {
+        format!(
+            "{ty} does not implement {shown} here: fixed-width integers satisfy operator-trait bounds only of synchronous top-level generic functions, which receive the type's descriptor (ADR 0163)"
+        )
+    } else {
+        format!("{ty} does not implement {shown}")
+    };
+    Diagnostic::new("SHK-T007", span, message)
+}
+
 /// The type argument of a generic standard trait inside its requirements.
 pub(crate) const ARGUMENT: &str = "@Arg";
 
@@ -196,6 +244,7 @@ impl Interface {
                             signature,
                             receiver,
                             provided,
+                            generics: vec![],
                         },
                     )
                 })
@@ -363,7 +412,26 @@ impl Globals<'_> {
 
     /// The associated type of a built-in implementation: `Int.Output` is
     /// `Int`, `Int.Error` (Parse) is `String`.
+    /// Whether the witness of a parameter bounded by `bound` serves more than
+    /// its operators (ADR 0163): `Default`, `Parse`, or a source trait that
+    /// may declare an associated function itself or through a supertrait.
+    pub(crate) fn static_bound(&self, bound: &str) -> bool {
+        match self.traits.get(bound) {
+            Some(t) if t.standard => shiki_syntax::STATIC_BOUNDS.contains(&bound),
+            Some(t) => {
+                t.methods.values().any(|m| !m.receiver)
+                    || self.supertraits.get(bound).is_some_and(|s| !s.is_empty())
+            }
+            None => true,
+        }
+    }
+
     pub(crate) fn builtin_item(&self, owner: &Ty, interface: &str, item: &str) -> Option<Ty> {
+        // `U8.Output` is `U8`; whether the bound holds is the obligation's
+        // question, which depends on the witness (ADR 0163).
+        if item == "Output" && self.standard(interface) && fixed_operator(owner, interface) {
+            return Some(owner.clone());
+        }
         if !self.standard(interface) || self.builtin_implements(owner, interface, &[]) != Some(true)
         {
             return None;
@@ -631,6 +699,12 @@ impl<'a> Globals<'a> {
             };
             if !defined.insert(method.clone()) {
                 return Err(trait_error(&m.name, format!("duplicate member '{method}'")));
+            }
+            if m.generics.len() > i.generics.len() {
+                return Err(trait_error(
+                    &m.name,
+                    format!("method '{method}' of {name} takes no type parameters"),
+                ));
             }
             let sig = self.signature(m, true, items.clone())?;
             let expected = req.with_argument(&receiver, Some(&items), &argument);

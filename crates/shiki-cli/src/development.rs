@@ -1098,7 +1098,7 @@ impl Docs {
         let mut kinds: Vec<(&str, &shiki_syntax::Name)> = vec![];
         kinds.extend(p.structs.iter().map(|s| ("struct", &s.name)));
         kinds.extend(p.enums.iter().map(|e| ("enum", &e.name)));
-        kinds.extend(p.traits.iter().map(|t| ("trait", &t.name)));
+        kinds.extend(p.declared_traits().map(|t| ("trait", &t.name)));
         kinds.extend(p.aliases.iter().map(|a| ("type", &a.name)));
         kinds.sort_by_key(|(_, n)| n.span.start);
         for (kind, name) in kinds {

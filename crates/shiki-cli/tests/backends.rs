@@ -202,6 +202,12 @@ fn built_artifacts_report_runtime_errors_with_source_positions() {
             "result.shiki",
             "fn main() -> Result[Unit, String] effects { Console } {\n  println(\"ran\")\n  Err(\"bad\")\n}\n",
         ),
+        // A default body that a second instance of a generic trait inherits
+        // runs as a moved copy, reported at its source text (ADR 0161).
+        (
+            "instance.shiki",
+            "trait L[T] {\n  fn ratio(self: Self, x: T) -> Int {\n    let n = x.len()\n    10 / n\n  }\n}\nstruct P { n: Int }\nimpl L[Array[Int]] for P {}\nimpl L[String] for P {}\nfn main() effects { Console } {\n  println(L[Array[Int]].ratio(P { n: 1 }, [1, 2]))\n  println(L[String].ratio(P { n: 1 }, \"\"))\n}\n",
+        ),
     ];
     for (file, source) in programs {
         fs::write(dir.path().join(file), source).unwrap();
@@ -212,6 +218,12 @@ fn built_artifacts_report_runtime_errors_with_source_positions() {
             stderr.contains(".shiki:") && stderr.contains(": error[SHK-R"),
             "{stderr}"
         );
+        if file == "instance.shiki" {
+            assert!(
+                stderr.starts_with("instance.shiki:4:5: error[SHK-R002]"),
+                "{stderr}"
+            );
+        }
         let stem = file.trim_end_matches(".shiki");
         let check = |what: &str, out: Output| {
             assert_eq!(out.status.code(), Some(1), "{what} {file}");
@@ -2131,4 +2143,72 @@ fn wasm_call_and_value_depth_match_the_interpreter() {
             );
         }
     }
+}
+
+/// A function with many locals takes hundreds of KiB of stack per call in
+/// the native full runtime (opt-level 0), so 9,000 calls overflowed its
+/// 1 GiB stack before the call depth limit. It stops with a located
+/// SHK-R005 instead, and deep values compared, hashed, shown and dropped
+/// at the bottom of a deep recursion still match the interpreter (#234,
+/// ADR 0159).
+#[test]
+#[ignore = "requires rustc (run in CI)"]
+fn native_stack_exhaustion_stops_with_a_located_diagnostic() {
+    let dir = tempdir().unwrap();
+    let mut heavy = String::from("fn heavy(n: Int, k: Int) -> Int {\n  if n == 0 { return k }\n");
+    for i in 0..150 {
+        heavy.push_str(&match i % 3 {
+            0 => format!("  let v{i} = [k, {i}].len() + k * {i}\n"),
+            1 => format!(
+                "  let v{i} = if k > {i} {{ k - {i} }} else {{ match k % 3 {{ 0 => k, _ => {i} }} }}\n"
+            ),
+            _ => format!("  let v{i} = format(\"{{}}\", k + {i}).len()\n"),
+        });
+    }
+    heavy.push_str("  heavy(n - 1, (v0 + v1 + v2 + v149) % 7) + 3\n}\n");
+    heavy.push_str("fn main() effects { Console } {\n  println(heavy(9000, 1))\n}\n");
+    let path = dir.path().join("heavy.shiki");
+    fs::write(&path, &heavy).unwrap();
+    let out = cli(&["run", path.to_str().unwrap(), "--target", "native"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(out.stdout.is_empty());
+    assert!(
+        stderr.contains("heavy.shiki:1:4: error[SHK-R005]: call depth limit exceeded"),
+        "{stderr}"
+    );
+    let deep = "@derive(Eq, Hash)
+enum List { Nil, Cons(Int, List) }
+fn build(n: Int) -> List {
+  let mut l = List.Nil
+  for i in 0..<n { l = List.Cons(i, l) }
+  l
+}
+fn bottom(n: Int, l: List) -> Int {
+  if n > 0 { return bottom(n - 1, l) }
+  let a = build(99000)
+  let b = build(99000)
+  let mut score = 0
+  if l == l && a == b { score += 1 }
+  if a.hash() == b.hash() { score += 2 }
+  if a.to_string().len() > 99000 { score += 4 }
+  if Set.new().insert(a).insert(b).len() == 1 { score += 8 }
+  score
+}
+fn main() effects { Console } {
+  println(bottom(9000, build(9990)))
+}
+";
+    let path = dir.path().join("deep.shiki");
+    fs::write(&path, deep).unwrap();
+    let run = |target| cli(&["run", path.to_str().unwrap(), "--target", target]);
+    let reference = run("interpreter");
+    assert_eq!(String::from_utf8_lossy(&reference.stdout), "15\n");
+    let native = run("native");
+    assert_eq!(
+        native.stdout,
+        reference.stdout,
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
 }

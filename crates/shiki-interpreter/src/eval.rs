@@ -1178,7 +1178,7 @@ impl<'a> Operations for Vm<'a> {
     type Producer = generator::Machine<'a>;
 
     fn on_stack<T>(f: impl FnOnce() -> T) -> T {
-        stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, f)
+        crate::reserve_stack(f)
     }
 
     fn producer(&self, name: &str, args: &Arc<Scope>, _: Span) -> Self::Producer {
@@ -1190,7 +1190,7 @@ impl<'a> Operations for Vm<'a> {
             return Err(Diagnostic::new("SHK-R005", span, "call depth limit exceeded").into());
         }
         self.depth += 1;
-        let result = stacker::maybe_grow(1024 * 1024, 2 * 1024 * 1024, || machine.resume(self));
+        let result = crate::reserve_stack(|| machine.resume(self));
         self.depth -= 1;
         result
     }
@@ -1798,7 +1798,7 @@ impl Vm<'_> {
         // Check on first entry (`expr_depth == 1`) and every 8 levels so
         // small-stack worker threads grow immediately without overflowing.
         let res = if (self.expr_depth & 7) == 1 {
-            stacker::maybe_grow(1024 * 1024, 2 * 1024 * 1024, || self.eval(expr, env))
+            crate::reserve_stack(|| self.eval(expr, env))
         } else {
             self.eval(expr, env)
         };
@@ -2503,6 +2503,9 @@ impl Session {
             }
         }
         program.functions[0].body.kind = ExprKind::Block(statements, None);
+        // The session is assembled from submissions, so generic traits are
+        // expanded here as `parse` does for a file (ADR 0161).
+        expand_generic_traits(&mut program)?;
         let checked = crate::check::check_with_layout(&program, crate::types::ModuleLayout::Repl)?;
         if type_only {
             let ty = tail_span.and_then(|s| checked.type_at(s)).ok_or_else(|| {
