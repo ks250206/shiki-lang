@@ -1266,7 +1266,10 @@ impl Docs {
                         .map(|s| &s.fields)
                         .filter(|fields| fields.iter().any(|(f, _)| !f.public))
                 };
+                // A generic trait is in `templates` (ADR 0161), even one
+                // that nothing instantiates.
                 p.type_names()
+                    .chain(p.templates.iter().map(|t| &t.name))
                     .chain(p.consts.iter().map(|c| &c.name))
                     .find(|n| declared(n))
                     .map(|n| {

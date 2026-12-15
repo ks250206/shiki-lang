@@ -139,7 +139,7 @@ fn doc_and_lint_cover_reexported_names() {
     fs::create_dir_all(d.join("geo/src/shapes")).unwrap();
     fs::write(
         d.join("geo/src/shapes/core.shiki"),
-        "/// A point.\npub struct Point { pub x: Int, y: Int }\n/// Twice n.\npub fn double(n: Int) -> Int { n * 2 }\n",
+        "/// A point.\npub struct Point { pub x: Int, y: Int }\n/// Twice n.\npub fn double(n: Int) -> Int { n * 2 }\n/// Converts to T.\npub trait Conv[T] {\n  fn conv(self: Self) -> T\n}\n",
     )
     .unwrap();
     fs::write(
@@ -147,16 +147,18 @@ fn doc_and_lint_cover_reexported_names() {
         "pub import shapes.core.{Point}\n",
     )
     .unwrap();
-    // `lib` re-exports `Point` through `shapes` and `double` directly; a
-    // re-exported name is not an unused import (ADR 0167).
+    // `lib` re-exports `Point` through `shapes`, and `double` and the
+    // generic trait `Conv` directly; a re-exported name is not an unused
+    // import (ADR 0167).
     fs::write(
         d.join("geo/src/lib.shiki"),
-        "pub import shapes.{Point}\npub import shapes.core.{double}\n",
+        "pub import shapes.{Point}\npub import shapes.core.{double, Conv}\n",
     )
     .unwrap();
     let res = value(cli(d, &["doc", "geo/src/lib.shiki", "--format", "json"], 0));
     let reexports = res["reexports"].as_array().unwrap();
-    assert_eq!(reexports.len(), 2, "{res}");
+    // A generic trait that nothing instantiates is documented too.
+    assert_eq!(reexports.len(), 3, "{res}");
     assert_eq!(reexports[0]["name"], "Point");
     assert_eq!(reexports[0]["from"], "shapes");
     assert_eq!(reexports[0]["declaredIn"], "shapes.core");
@@ -166,6 +168,8 @@ fn doc_and_lint_cover_reexported_names() {
         "pub struct Point { pub x: Int, /* private fields */ }"
     );
     assert_eq!(reexports[1]["signature"], "pub fn double(n: Int) -> Int");
+    assert_eq!(reexports[2]["name"], "Conv");
+    assert_eq!(reexports[2]["documentation"], "Converts to T.");
     let md = String::from_utf8(cli(d, &["doc", "geo/src/lib.shiki"], 0).stdout).unwrap();
     assert!(
         md.contains("## `double`\n\nRe-exported from `shapes.core`.\n\nTwice n."),
