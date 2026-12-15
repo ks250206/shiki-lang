@@ -42,7 +42,7 @@ fn main() effects { Console } {
 
 ### 呼び出し
 
-- 具体的な型の値の `p.conv()` は、その型が実装する具体化が 1 つならそれを呼ぶ。2 つ以上なら、期待される型（`let s: String = p.conv()`、関数の引数、戻り値）に戻り値の型が一致する具体化を選ぶ。決まらなければ SHK-T007 とし、`Conv[Int].conv(x) or Conv[String].conv(x)` と期待される型の注釈を案内する。
+- 具体的な型の値の `p.conv()` は、その型が実装する具体化が 1 つならそれを呼ぶ。2 つ以上なら、期待される型（`let s: String = p.conv()`、関数の引数、戻り値）に戻り値の型が一致する具体化を選ぶ。比べる戻り値の型では、`impl[T]` の型パラメータを受け手の型引数に置き換える（`Wrap[Bool]` の受け手で `(Int, Self)` は `(Int, Wrap[Bool])`）。決まらなければ SHK-T007 とし、`Conv[Int].conv(x) or Conv[String].conv(x)` と期待される型の注釈を案内する。
 - `Conv[Int].conv(p)` は具体化を指定した呼び出しである（ADR 0160 の `A.name(x)` と同じ）。角括弧の中は型の名前と入れ子の型引数で 1 つだけ書ける（[ADR 0150](0150-explicit-type-arguments-and-builder-hints.md) の `Box[U8].of(200)` と同じ制限）。どの型も実装しない具体化は「no type implements Conv[String]」とする。
 - 制約 `X: Conv[String]` を持つ型パラメータの `x.conv()` は `Conv[String]` のメソッドである。`X: Conv[String] + Conv[Int]` のように 2 つの具体化を制約に持てば、期待される型で選ぶ。
 

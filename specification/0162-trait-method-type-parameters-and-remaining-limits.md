@@ -41,7 +41,7 @@ fn main() effects { Console } {
 - 型引数に制約は書けない（「a type parameter of the trait method 'fold' takes no bound yet」）。`Default`・`Parse`・関連関数を持つトレイトの制約は、呼び出し時に型の記述子を受け渡す（[ADR 0149](0149-trait-associated-functions-and-bound-equalities.md)）が、制約や `dyn` を通した呼び出しでは渡す経路がないためである。制約の要る処理は、トレイトの外の総称関数に書く。
 - 実装のメソッドは、トレイトの宣言と同じ名前・同じ順の型引数を宣言する（`impl` の型引数の後に置かれる）。違えば「method 'fold' must declare the type parameters the trait declares: [A]」（SHK-T007）。標準トレイトのメソッドに型引数を書くと「method 'cmp' of Ord takes no type parameters」とする。
 - 型引数は呼び出しごとに決まる。具体的な型の値、制約、`dyn`、トレイトを指定した呼び出し（[ADR 0160](0160-same-named-trait-methods.md)）、既定の本体を受け継いだ実装のどれでも、型検査器は呼び出しごとに新しい型変数を作る。総称関数の引数と同じく、型引数の値は複製できなければならない。
-- メソッドの型パラメータは、`impl[T]` の型パラメータと別の名前にする。`impl[T] Box[T] { fn f[T](...) }` のように同じ名前を書くと 1 つの型として扱われてしまうので、「the type parameter T of method 'f' is already a type parameter of the impl」（SHK-P001）で拒否する（Rust の E0403 と同じ）。トレイトのメソッドの実装はトレイトと同じ名前を宣言するので、そのときは `impl` の側の名前を変える。既定の本体を受け継ぐ実装では利用者は名前を書かないので、型検査器が重なる名前を `T'` に付け替えて区別する。
+- メソッドの型パラメータは、`impl[T]` の型パラメータと別の名前にする。`impl[T] Box[T] { fn f[T](...) }` のように同じ名前を書くと 1 つの型として扱われてしまうので、「the type parameter T of method 'f' is already a type parameter of the impl」（SHK-P001）で拒否する（Rust の E0403 と同じ）。トレイトのメソッドの実装はトレイトと同じ名前を宣言するので、そのときは `impl` の側の名前を変える。既定の本体を受け継ぐ実装では利用者は名前を書かないので、型検査器が重なる名前を `T'` に付け替えて区別する。受け継いだメソッドにも `w.echo[String]("e")` のように型引数を明示できる。
 - 型引数は型検査だけの情報で、実行時には消える。`dyn` の値からも呼べる。
 
 ### 1 つの具体化に対するトレイトの実装

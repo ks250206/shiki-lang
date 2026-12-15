@@ -52,6 +52,17 @@ trait Echo {
   fn twice[T](self: Self, x: T) -> (T, T) { (x, x) }
 }
 impl[T] Echo for Wrap[T] {}
+// The expected type picks an instance even when the result mentions the
+// receiver's own type arguments.
+trait Tag[T] {
+  fn tag(self: Self) -> (T, Self)
+}
+impl[T] Tag[Int] for Wrap[T] {
+  fn tag(self: Self) -> (Int, Self) { (1, self) }
+}
+impl[T] Tag[String] for Wrap[T] {
+  fn tag(self: Self) -> (String, Self) { ("s", self) }
+}
 fn echoed[T: Echo](v: T) -> (String, (Bool, Bool)) {
   (v.echo("t"), v.twice(true))
 }
@@ -145,4 +156,7 @@ fn main() effects { Console } {
   println((w.first(), w.wrap(true), Wrap { inner: 2 }.wrap("y")))
   let n = Wrap { inner: 1 }
   println((n.echo("s"), n.twice(2.5), Echo.echo(n, 'c'), echoed(w)))
+  let tagged: (Int, Wrap[Bool]) = Wrap { inner: true }.tag()
+  let named: (String, Wrap[Int]) = n.tag()
+  println((n.echo[String]("e"), n.twice[Bool](false), tagged, named))
 }

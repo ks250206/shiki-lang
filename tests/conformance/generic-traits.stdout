@@ -8,3 +8,4 @@
 (Some("1"), Some(1), None, ([1.5], ["1", "2"]), (['c'], [1, 2, 3, 4]))
 (Some(7), ([true], [7]), (["y"], [7]))
 ("s", (2.5, 2.5), 'c', ("t", (true, true)))
+("e", (false, false), (1, Wrap { inner: true }), ("s", Wrap { inner: 1 }))

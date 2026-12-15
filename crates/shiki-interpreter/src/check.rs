@@ -2105,10 +2105,13 @@ impl Checker<'_> {
     /// generic trait and the expected type picks one (ADR 0161).
     fn qualified_choice(
         &self,
-        record: &str,
+        receiver: &Ty,
         name: &Name,
         hint: Option<&Ty>,
     ) -> Fallible<Option<String>> {
+        let Ty::Named(record, arguments) = receiver else {
+            return Ok(None);
+        };
         let candidates = self.globals.qualified_members(record, &name.text);
         match candidates.as_slice() {
             [] => return Ok(None),
@@ -2121,9 +2124,23 @@ impl Checker<'_> {
             let fitting: Vec<&(String, String)> = candidates
                 .iter()
                 .filter(|(_, q)| {
-                    self.globals.methods[record]
-                        .get(q)
-                        .is_some_and(|sig| sig.result == expected)
+                    // The impl's parameters take the receiver's arguments
+                    // (`(Int, Box[X])` is `(Int, Box[Bool])` on a Box[Bool]).
+                    self.globals.methods[record].get(q).is_some_and(|sig| {
+                        let impl_args: HashMap<&str, &Ty> = sig
+                            .generics
+                            .iter()
+                            .map(|g| g.text.as_str())
+                            .zip(arguments)
+                            .collect();
+                        let result = sig.result.substitute(&mut |leaf| match leaf {
+                            Ty::Param(n) | Ty::ConstParam(n) => {
+                                impl_args.get(n.as_str()).map(|t| self.inf.resolve(t))
+                            }
+                            _ => None,
+                        });
+                        result == expected
+                    })
                 })
                 .collect();
             if let [(_, q)] = fitting.as_slice() {
@@ -4480,6 +4497,31 @@ impl Checker<'_> {
                 ),
             ));
         };
+        // An inherited default (ADR 0162) lists the trait method's own
+        // parameters apart from the impl's.
+        if !sig.own.is_empty() {
+            let [own] = sig.own.as_slice() else {
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    name.span,
+                    format!(
+                        "method '{}' has {} type parameters of its own; explicit type arguments are supported on methods with one (ADR 0150)",
+                        name.text,
+                        sig.own.len()
+                    ),
+                ));
+            };
+            let declared = own.trim_end_matches('\'');
+            let constant = sig
+                .function
+                .generics
+                .iter()
+                .any(|g| g.constant && g.text == declared);
+            let explicit = self.globals.argument(arg, constant, self.scope)?;
+            let mut all: Vec<Ty> = sig.generics.iter().map(|_| self.inf.fresh()).collect();
+            all.push(explicit);
+            return Ok(all);
+        }
         let mut seen = vec![];
         if let Some(first) = sig.params.first() {
             first.substitute(&mut |leaf| {
@@ -4686,7 +4728,7 @@ impl Checker<'_> {
                     .is_some_and(|m| m.contains_key(&name.text))
                 {
                     true => name.text.clone(),
-                    false => match self.qualified_choice(record, name, hint)? {
+                    false => match self.qualified_choice(&ty, name, hint)? {
                         Some(q) => {
                             runtime = Some(q.clone());
                             q

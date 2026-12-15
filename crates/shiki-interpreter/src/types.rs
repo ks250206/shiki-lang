@@ -732,11 +732,25 @@ impl Hook {
 }
 
 impl Signature<'_> {
+    /// `explicit` gives every parameter in `generics`, then, for an
+    /// inherited default, those in `own`.
     pub fn instantiate(&self, inf: &mut Inference, span: Span, explicit: &[Ty]) -> Ty {
-        let ty = self.instantiate_declared(inf, span, explicit);
+        let (declared, own) = explicit.split_at(explicit.len().min(self.generics.len()));
+        let ty = self.instantiate_declared(inf, span, declared);
         // A trait default method inherited by an impl keeps the trait
-        // method's own type parameters (ADR 0162), fresh at each call.
-        let extra: HashMap<&str, Ty> = self.own.iter().map(|g| (g.as_str(), inf.fresh())).collect();
+        // method's own type parameters (ADR 0162), fresh at each call
+        // unless given explicitly.
+        let extra: HashMap<&str, Ty> = self
+            .own
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                (
+                    g.as_str(),
+                    own.get(i).cloned().unwrap_or_else(|| inf.fresh()),
+                )
+            })
+            .collect();
         if extra.is_empty() {
             return ty;
         }
