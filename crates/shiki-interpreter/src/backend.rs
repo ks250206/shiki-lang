@@ -193,6 +193,7 @@ impl Checked<'_> {
             ("bulk", include_str!("bulk.rs")),
             ("cursor", include_str!("cursor.rs")),
             ("portable", include_str!("portable.rs")),
+            ("ownership", include_str!("ownership.rs")),
             ("autodiff", include_str!("autodiff.rs")),
             ("basics", include_str!("basics.rs")),
             ("science", include_str!("science.rs")),
@@ -678,6 +679,11 @@ impl Lower<'_> {
                 ),
                 "Task.sleep" | "Clock.now_millis" | "Clock.monotonic_nanos" => {
                     format!("portable::clock({name:?},{},{span:?})", self.args(args))
+                }
+                // Cooperative channels (ADR 0181).
+                "Channel.new" | "Channel.send" | "Channel.recv" | "Channel.select"
+                | "Channel.close" => {
+                    format!("portable::channel({name:?},{},{span:?})", self.args(args))
                 }
                 _ if self.locals.contains(name) => {
                     // Async parameters hold checked, capture-free named functions.

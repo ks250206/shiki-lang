@@ -465,8 +465,7 @@ fn compare_execution_and_trap_spans() {
     ] {
         compare(&root, &format!("examples/{fixture}.shiki"), true);
     }
-    // Channels have no native or WASI implementation to share a
-    // conformance fixture with.
+    // Also compared on native and WASI by `backends.rs` (ADR 0181).
     compare(
         &root,
         "crates/shiki-cli/tests/fixtures/channels.shiki",

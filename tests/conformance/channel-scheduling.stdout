@@ -1,0 +1,15 @@
+Err("timeout")
+(Ok(Some(9)), Ok(()))
+(Ok((1, Some(4))), Ok(()))
+(Ok(()), Ok(500), Ok(249500))
+[Err("deadlock: every task is waiting on a channel or lock"), Err("deadlock: every task is waiting on a channel or lock")]
+[Err("deadlock: every task is waiting on a channel or lock"), Err("deadlock: every task is waiting on a channel or lock")]
+Ok(Some(1))
+(Err("deadlock: every task is waiting on a channel or lock"), Ok(Some(4999950000)))
+[Ok(()), Ok(()), Ok(())]
+[Ok(Some(1)), Ok(Some(2)), Ok(Some(3)), Err("deadlock: every task is waiting on a channel or lock")]
+Err("timeout")
+(1, Ok(None))
+Ok(Some(1))
+200
+Ok(())

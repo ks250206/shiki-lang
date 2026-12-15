@@ -24,7 +24,7 @@ pub enum Value {
     NamedFn(String),
     // Typed storage admits Send payloads only. Its per-run ownership graph
     // rejects back edges before a queue or state cell retains a handle.
-    #[cfg(not(target_family = "wasm"))]
+    // WebAssembly programs hold their cooperative channels here (ADR 0181).
     Handle(&'static str, Arc<dyn std::any::Any + Send + Sync>),
     Closure(Arc<Closure>, Arc<HashMap<String, Value>>, usize),
     /// A shared mutable cell (ADR 0148). Its payload holds only data (no
@@ -584,7 +584,6 @@ impl Value {
                 String(s) => s.fmt(f),
                 Char(c) => c.fmt(f),
             },
-            #[cfg(not(target_family = "wasm"))]
             Self::Handle(name, _) => write!(f, "<{name}>"),
             Self::Closure(..) | Self::NamedFn(_) => f.write_str("<function>"),
             Self::Cell(_) => f.write_str("<Cell>"),
@@ -766,7 +765,6 @@ impl Value {
             | Self::Array(_, d)
             | Self::Closure(_, _, d)
             | Self::Iterator(_, d) => *d,
-            #[cfg(not(target_family = "wasm"))]
             Self::Handle(..) => 0,
             Self::Set(_) | Self::EnumSet(_) | Self::Cell(_) => 1,
             Self::Map(_, d)

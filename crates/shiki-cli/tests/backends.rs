@@ -82,6 +82,8 @@ fn differential_execution() {
     cases.push(root.join("examples/ghost-functions.shiki"));
     cases.push(root.join("examples/prove-arrays.shiki"));
     cases.push(root.join("examples/induction.shiki"));
+    // Channels on the cooperative scheduler (ADR 0181).
+    cases.push(root.join("crates/shiki-cli/tests/fixtures/channels.shiki"));
     cases.push(fixture.clone());
     for path in &cases {
         let file = path.to_str().unwrap();
