@@ -500,6 +500,19 @@ fn metadata_parses_skip_const_evaluation_and_strings_are_bounded() {
     let d = parse(&source).unwrap_err();
     assert_eq!(d.code, "SHK-C002", "{d:?}");
     assert!(d.message.contains("65536 elements"), "{}", d.message);
+    // A long String copied into a chain of arrays stays under the element
+    // limit, so its text is bounded too: each use is a copy.
+    let mut source = format!(
+        "const S: String = \"{}\"\nconst A0: Array[String] = [S, S]\n",
+        "x".repeat(60 * 1024)
+    );
+    for i in 1..=13 {
+        let ty = format!("{}String{}", "Array[".repeat(i + 1), "]".repeat(i + 1));
+        source.push_str(&format!("const A{i}: {ty} = [A{0}, A{0}]\n", i - 1));
+    }
+    let d = parse(&source).unwrap_err();
+    assert_eq!(d.code, "SHK-C002", "{d:?}");
+    assert!(d.message.contains("16 MiB of text"), "{}", d.message);
 }
 
 #[test]

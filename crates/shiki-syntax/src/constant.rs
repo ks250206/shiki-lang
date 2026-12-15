@@ -18,6 +18,11 @@ pub(super) struct Pending {
 /// The longest String a constant initializer may build.
 const MAX_STRING: usize = 1 << 20;
 
+/// The most bytes of text the constants of a program may build or copy
+/// together: each reference to a String constant, alone or inside an array
+/// constant, is a copy.
+const MAX_TEXT: usize = 1 << 24;
+
 /// The most elements, counting nested arrays, an array constant may hold.
 const MAX_ELEMENTS: usize = 1 << 16;
 
@@ -79,6 +84,14 @@ fn not_constant(span: Span, what: &str) -> Diagnostic {
     )
 }
 
+fn too_much_text(span: Span) -> Diagnostic {
+    Diagnostic::new(
+        "SHK-C002",
+        span,
+        "the constants of a program hold at most 16 MiB of text, counting each use of a String constant as a copy",
+    )
+}
+
 fn arithmetic(span: Span, message: &str) -> Diagnostic {
     Diagnostic::new("SHK-C003", span, message)
 }
@@ -103,6 +116,8 @@ struct Evaluator<'a> {
     imported: &'a dyn Fn(&Name) -> Fallible<Option<Constant>>,
     /// Array elements built so far, against [`MAX_ELEMENTS`].
     elements: usize,
+    /// Bytes of text built or copied so far, against [`MAX_TEXT`].
+    text: usize,
 }
 
 /// Evaluate every declaration in dependency order. `imported` resolves a
@@ -135,6 +150,7 @@ pub(super) fn evaluate(
         active: vec![],
         imported,
         elements: 0,
+        text: 0,
     };
     for (i, c) in pending.iter().enumerate() {
         evaluator.constant(i, c.name.span)?;
@@ -280,23 +296,43 @@ impl Evaluator<'_> {
     /// [`MAX_ELEMENTS`]: each reference is a copy, so `[A, A]` holds A's
     /// elements twice. The walk stops as soon as the limit is passed, so a
     /// chain of doubling constants fails fast instead of growing.
+    /// The text of the copied Strings counts against [`MAX_TEXT`], so a
+    /// long String copied into a chain of arrays fails before it is cloned.
     fn charge(&mut self, value: Constant, span: Span) -> Fallible<Constant> {
-        fn walk(value: &Constant, elements: &mut usize) -> bool {
-            let Constant::Array(items) = value else {
-                return true;
-            };
-            *elements += items.len();
-            *elements <= MAX_ELEMENTS && items.iter().all(|(_, item)| walk(item, elements))
+        fn walk(value: &Constant, elements: &mut usize, text: &mut usize) -> bool {
+            match value {
+                Constant::Literal(Literal::String(s)) => {
+                    *text += s.len();
+                    *text <= MAX_TEXT
+                }
+                Constant::Literal(_) => true,
+                Constant::Array(items) => {
+                    *elements += items.len();
+                    *elements <= MAX_ELEMENTS
+                        && items.iter().all(|(_, item)| walk(item, elements, text))
+                }
+            }
         }
-        if walk(&value, &mut self.elements) {
+        if walk(&value, &mut self.elements, &mut self.text) {
             Ok(value)
-        } else {
+        } else if self.elements > MAX_ELEMENTS {
             Err(Diagnostic::new(
                 "SHK-C002",
                 span,
                 "array constants hold at most 65536 elements",
             ))
+        } else {
+            Err(too_much_text(span))
         }
+    }
+
+    /// Charges a String built by a literal or by `+` against [`MAX_TEXT`].
+    fn charge_text(&mut self, len: usize, span: Span) -> Fallible<()> {
+        self.text += len;
+        if self.text > MAX_TEXT {
+            return Err(too_much_text(span));
+        }
+        Ok(())
     }
 
     fn expr(&mut self, e: &Expr, depth: usize) -> Fallible<Constant> {
@@ -310,7 +346,11 @@ impl Evaluator<'_> {
             ));
         }
         let literal = match &e.kind {
-            Lit(l @ (Int(_) | Float(_) | Bool(_) | Char(_) | String(_) | Fixed(_))) => l.clone(),
+            Lit(String(x)) => {
+                self.charge_text(x.len(), e.span)?;
+                String(x.clone())
+            }
+            Lit(l @ (Int(_) | Float(_) | Bool(_) | Char(_) | Fixed(_))) => l.clone(),
             Lit(_) => return Err(not_constant(e.span, "this literal")),
             // `[2, 3, 5]` and `[[1], [2, 3]]` (ADR 0168).
             Array(items) => {
@@ -381,7 +421,11 @@ impl Evaluator<'_> {
                     return Ok(Constant::Literal(a));
                 }
                 let b = scalar(self.expr(right, depth + 1)?, right.span)?;
-                binary(op, a, b, e.span)?
+                let result = binary(op, a, b, e.span)?;
+                if let String(x) = &result {
+                    self.charge_text(x.len(), e.span)?;
+                }
+                result
             }
             Call(..) | Method(..) | Apply(..) => return Err(not_constant(e.span, "a call")),
             _ => return Err(not_constant(e.span, "this expression")),
