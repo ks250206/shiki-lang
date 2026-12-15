@@ -1,0 +1,36 @@
+// Explicit type arguments and trait-associated calls of local types in a
+// module with imports (ADR 0149, ADR 0150): the linker qualifies local
+// types, so `P`, `Box[Int]` and `Sum` resolve in the type namespace while
+// constants and variants in an index stay values.
+import std.math
+
+struct P { x: Int }
+struct Box[T] { v: T }
+impl[T] Box[T] {
+  fn of(v: T) -> Box[T] { Box { v: v } }
+  fn map[U](self: Self, f: fn(T) -> U) -> Box[U] { Box { v: f(self.v) } }
+}
+trait Zero { fn zero() -> Self }
+struct Sum { v: Int }
+impl Zero for Sum { fn zero() -> Self { Sum { v: 0 } } }
+fn total[T: Zero](xs: Array[T], add: fn(T, T) -> T) -> T {
+  let mut acc = T.zero()
+  for x in xs { acc = add(acc, x) }
+  acc
+}
+fn id[T](x: T) -> T { x }
+enum Color { Red, Green }
+const LAST: Int = 2
+
+fn main() effects { Console } {
+  let f = id[P]
+  println(f(P { x: 1 }))
+  println(id[Box[P]](Box.of(P { x: 2 })).v)
+  println(Box[Int].of(3).map[P](fn(x: Int) { P { x: x } }).v)
+  println((Sum.zero(), total([Sum { v: 4 }, Sum { v: 5 }], fn(a: Sum, b: Sum) { Sum { v: a.v + b.v } })))
+  let xs = [10, 20, 30]
+  println(xs[LAST])
+  let table: EnumMap[Color, Int] = EnumMap.from_fn(fn(c: Color) { if c == Red { 1 } else { 2 } })
+  println((table[Red], table[Green]))
+  println(math.sqrt2() > 1.4)
+}

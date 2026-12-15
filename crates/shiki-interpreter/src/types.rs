@@ -290,7 +290,7 @@ impl Ty {
     }
     // Rebuild a type while substituting only the selected leaves. Declared
     // parameters are rigid inside a body and freshened at each call site.
-    fn substitute(&self, replace: &mut impl FnMut(&Ty) -> Option<Ty>) -> Ty {
+    pub(crate) fn substitute(&self, replace: &mut impl FnMut(&Ty) -> Option<Ty>) -> Ty {
         let mut sub = |t: &Ty| t.substitute(replace);
         match self {
             Self::Shape(dt, dims) => Self::tensor(*dt, dims.iter().map(sub).collect()),
@@ -375,8 +375,27 @@ pub struct Inference {
     projections: Vec<Projection>,
     pub constants: Vec<(Ty, Span)>,
     pub obligations: Vec<(Ty, String, Span)>,
+    /// The associated-type equalities of the function being checked
+    /// (ADR 0149): `T.Output` is `T` under `T: Add[Output = T]`.
+    pub equations: Vec<(String, String, String, Ty)>,
 }
 impl Inference {
+    /// The type `owner.item` of `interface` equals in the function being
+    /// checked, if one of its bounds says so (ADR 0149).
+    pub fn with_equations(equations: Vec<(String, String, String, Ty)>) -> Self {
+        Self {
+            equations,
+            ..Self::default()
+        }
+    }
+
+    pub fn equation(&self, owner: &str, interface: &str, item: &str) -> Option<Ty> {
+        self.equations
+            .iter()
+            .find(|(p, i, n, _)| p == owner && i == interface && n == item)
+            .map(|(.., ty)| ty.clone())
+    }
+
     pub fn fresh(&mut self) -> Ty {
         self.variables.push(None);
         Ty::Var(self.variables.len() - 1)
@@ -393,6 +412,14 @@ impl Inference {
     }
 
     pub fn resolve(&self, t: &Ty) -> Ty {
+        if !self.equations.is_empty() {
+            // `T.Output` is `T` under `T: Add[Output = T]` (ADR 0149).
+            return t.substitute(&mut |leaf| match leaf {
+                Ty::Var(i) => self.variables[*i].as_ref().map(|v| self.resolve(v)),
+                Ty::Projection(owner, interface, item) => self.equation(owner, interface, item),
+                _ => None,
+            });
+        }
         if !t.any_var(|i| self.variables[i].is_some()) {
             return t.clone();
         }
@@ -506,6 +533,12 @@ impl Inference {
             Ty::Result(ok, err) => self.fixed_payload(ok) || self.fixed_payload(err),
             // A tuple, or a user generic type (`Tree[U8]`, `W[U8]`).
             Ty::Named(_, items) => items.iter().any(|t| self.fixed_payload(t)),
+            // `Cell.new(200)` expected as `Cell[U8]` (ADR 0148).
+            Ty::Shared("Cell", item) => self.fixed_payload(item),
+            // `Map.new().insert(1, "a")` expected as `Map[U8, String]`: the
+            // builder chain takes the widths from its start (ADR 0150).
+            Ty::Map(key, value) => self.fixed_payload(key) || self.fixed_payload(value),
+            Ty::Set(item) | Ty::Deque(item) | Ty::BinaryHeap(item) => self.fixed_payload(item),
             _ => false,
         }
     }
@@ -515,7 +548,9 @@ impl Inference {
     pub fn fixed_payload(&self, t: &Ty) -> bool {
         match self.follow(t) {
             Ty::Fixed(_) => true,
-            Ty::Array(item) | Ty::Option(item) => self.fixed_payload(item),
+            Ty::Array(item) | Ty::Option(item) | Ty::Shared("Cell", item) => {
+                self.fixed_payload(item)
+            }
             Ty::Result(ok, err) => self.fixed_payload(ok) || self.fixed_payload(err),
             // A tuple, or a user generic type (`Tree[U8]`, `W[U8]`).
             Ty::Named(_, items) => items.iter().any(|t| self.fixed_payload(t)),
@@ -559,6 +594,12 @@ impl Inference {
             (Ty::Var(i), t) | (t, Ty::Var(i)) if !self.occurs(*i, t) => {
                 self.variables[*i] = Some(self.resolve(t));
                 Ok(())
+            }
+            (Ty::Projection(owner, interface, item), other)
+            | (other, Ty::Projection(owner, interface, item))
+                if let Some(equal) = self.equation(owner, interface, item) =>
+            {
+                self.unify(&equal, other, span)
             }
             (Ty::Option(a), Ty::Option(b))
             | (Ty::Deque(a), Ty::Deque(b))
@@ -621,10 +662,22 @@ impl Inference {
             _ => {
                 let l = self.resolve(left);
                 let r = self.resolve(right);
+                // `a + b` of `T: Add` is a `T.Output`, which is not `T`
+                // unless a bound says so (ADR 0149).
+                let hint = match (&l, &r) {
+                    (Ty::Projection(owner, interface, item), _)
+                    | (_, Ty::Projection(owner, interface, item)) => {
+                        format!(
+                            "; to make {owner}.{item} a known type, write the bound as {owner}: {}[{item} = ...] (ADR 0149)",
+                            display_name(interface)
+                        )
+                    }
+                    _ => String::new(),
+                };
                 Err(Diagnostic::new(
                     "SHK-T001",
                     span,
-                    format!("expected {l}, found {r}"),
+                    format!("expected {l}, found {r}{hint}"),
                 ))
             }
         }
@@ -653,6 +706,9 @@ pub struct Signature<'a> {
     /// function's own, or the impl's for an inherited default method.
     pub generics: &'a [TypeParam],
     pub bounds: &'a [(Name, Name)],
+    /// `T: Add[T, Output = T]` (ADR 0149): the parameter, trait, item and
+    /// the type the item equals.
+    pub equations: Vec<(String, String, String, Ty)>,
 }
 
 /// Where an impl method of a standard trait runs (ADR 0104): the runtime
@@ -707,6 +763,20 @@ impl Signature<'_> {
             inf.obligations
                 .push((vars[&param.text].clone(), bound.text.clone(), span));
         }
+        for (param, interface, item, ty) in &self.equations {
+            let output = ty.substitute(&mut |leaf| match leaf {
+                Ty::Param(n) | Ty::ConstParam(n) => vars.get(n).cloned(),
+                _ => None,
+            });
+            inf.projections.push(Projection {
+                owner: vars[param].clone(),
+                interface: interface.clone(),
+                item: item.clone(),
+                output,
+                span,
+                required: true,
+            });
+        }
         let ty = Ty::Function(
             self.params.clone(),
             Box::new(self.result.clone()),
@@ -722,6 +792,7 @@ impl Signature<'_> {
                     item: item.clone(),
                     output: output.clone(),
                     span,
+                    required: false,
                 });
                 Some(output)
             }
@@ -782,6 +853,8 @@ pub struct Globals<'a> {
     /// Every declared trait, with the reason it cannot be a trait object
     /// (`None` when it can). Known before any type is lowered (ADR 0080).
     dyn_traits: HashMap<String, Option<String>>,
+    /// The declared supertraits of each source trait (ADR 0119).
+    supertraits: HashMap<String, Vec<String>>,
     implemented: HashMap<String, HashMap<String, &'a Impl>>,
     pub operations: HashMap<String, (Span, Ty)>,
     pub functions: HashMap<String, Signature<'a>, SpanState>,
@@ -972,6 +1045,35 @@ impl<'a> Globals<'a> {
         // themselves are collected. Object safety is purely syntactic.
         for t in &program.traits {
             g.dyn_traits.insert(t.name.text.clone(), object_safety(t));
+            g.supertraits.insert(
+                t.name.text.clone(),
+                t.supertraits.iter().map(|n| n.text.clone()).collect(),
+            );
+        }
+        // A trait object also answers its supertraits' methods (#215), so
+        // each source supertrait must be usable as a trait object too.
+        loop {
+            let mut changed = false;
+            for t in &program.traits {
+                if g.dyn_traits[&t.name.text].is_some() {
+                    continue;
+                }
+                let blocked = t.supertraits.iter().find_map(|parent| {
+                    g.supertraits.contains_key(&parent.text).then_some(())?;
+                    let reason = g.dyn_traits.get(&parent.text)?.as_ref()?;
+                    Some(format!(
+                        "its supertrait {} cannot: {reason}",
+                        display_name(&parent.text)
+                    ))
+                });
+                if let Some(reason) = blocked {
+                    g.dyn_traits.insert(t.name.text.clone(), Some(reason));
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
         }
         for name in program
             .structs
@@ -1271,6 +1373,18 @@ impl<'a> Globals<'a> {
                     ));
                 }
             }
+            if f.asynchronous
+                && let Some((p, _)) = f.params.iter().find(|(p, _)| p.text.starts_with('@'))
+            {
+                return Err(Diagnostic::new(
+                    "SHK-T007",
+                    p.span,
+                    format!(
+                        "an async function cannot have a bound on {} that needs its type at run time (Default, Parse or a trait with an associated function) yet; call a synchronous generic helper",
+                        &p.text[1..]
+                    ),
+                ));
+            }
             let signature = g.signature(f, f.name.public, HashMap::new())?;
             // Only these results tell success from failure (ADR 0114).
             if matches!(f.name.text.as_str(), "main" | "@::main")
@@ -1400,6 +1514,29 @@ impl<'a> Globals<'a> {
             .map(|t| self.ty(t, scope))
             .transpose()?
             .unwrap_or(Ty::Unit);
+        let mut equations = vec![];
+        for e in &f.equations {
+            if !self
+                .traits
+                .get(&e.interface.text)
+                .is_some_and(|t| t.items.contains(&e.item.text))
+            {
+                return Err(trait_error(
+                    &e.item,
+                    format!(
+                        "{} has no associated type {}",
+                        display_name(&e.interface.text),
+                        e.item.text
+                    ),
+                ));
+            }
+            equations.push((
+                e.param.text.clone(),
+                e.interface.text.clone(),
+                e.item.text.clone(),
+                self.ty(&e.ty, scope)?,
+            ));
+        }
         Ok(Signature {
             items,
             function: f,
@@ -1408,7 +1545,44 @@ impl<'a> Globals<'a> {
             result,
             generics: &f.generics,
             bounds: &f.bounds,
+            equations,
         })
+    }
+
+    /// Why a method cannot be added to `target`: a field or another
+    /// method already has the name. Methods are found by name alone, so two
+    /// traits with a method of the same name cannot both be implemented
+    /// for one type (ADR 0149).
+    fn member_clash(&self, target: &str, name: &str) -> String {
+        let shown = display_name(target);
+        if self
+            .records
+            .get(target)
+            .is_some_and(|r| r.contains_key(name))
+        {
+            return format!("'{name}' is already a field of {shown}");
+        }
+        let mut owners = self
+            .implemented
+            .get(target)
+            .into_iter()
+            .flat_map(|slots| slots.keys())
+            .filter(|t| {
+                self.traits
+                    .get(*t)
+                    .is_some_and(|t| t.methods.contains_key(name))
+            })
+            .map(|t| display_name(t))
+            .collect::<Vec<_>>();
+        owners.sort();
+        if owners.len() > 1 {
+            format!(
+                "{shown} cannot implement both {} because each declares a method '{name}'; methods are found by name, so rename one of them (ADR 0149)",
+                owners.join(" and ")
+            )
+        } else {
+            format!("duplicate member '{name}' of {shown}")
+        }
     }
 
     pub fn guarded(&self, record: &str) -> bool {
@@ -1703,6 +1877,17 @@ impl<'a> Globals<'a> {
                         ));
                     }
                 });
+            }
+            if name == "Cell" {
+                // A shared mutable cell (ADR 0148).
+                return match args.as_slice() {
+                    [t] => Ok(Ty::Shared("Cell", Box::new(resolve(t)?))),
+                    _ => Err(Diagnostic::new(
+                        "SHK-T002",
+                        span,
+                        "Cell expects one value type, as in Cell[Int]",
+                    )),
+                };
             }
             if let Some(kind) = ["Channel", "Mutex", "Atomic"]
                 .into_iter()
@@ -2196,7 +2381,7 @@ impl Requirement {
 }
 
 impl Signature<'_> {
-    fn matches_requirement(&self, expected: Ty) -> bool {
+    fn requirement_mismatch(&self, name: &str, expected: Ty) -> Option<String> {
         let Ty::Function(mut params, result, mut row) = expected else {
             unreachable!("method signature")
         };
@@ -2212,8 +2397,64 @@ impl Signature<'_> {
             }
             row.tail.clone_from(&self.function.effects.tail);
         }
-        self.params[1..] == params && self.result == *result && self.function.effects == row
+        requirement_mismatch(
+            name,
+            (&self.params[1..], &params),
+            (&self.result, &result),
+            (&self.function.effects, &row),
+        )
     }
+}
+
+/// Which part of an implementation differs from the trait's declaration of
+/// the same method, as a message, or `None` when it fits.
+fn requirement_mismatch(
+    name: &str,
+    (params, declared_params): (&[Ty], &[Ty]),
+    (result, declared_result): (&Ty, &Ty),
+    (effects, declared_effects): (&EffectRow, &EffectRow),
+) -> Option<String> {
+    if params != declared_params {
+        let list = declared_params
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!(
+            "method '{name}' must take the parameters the trait declares: ({list})"
+        ));
+    }
+    if result != declared_result {
+        return Some(format!(
+            "method '{name}' must return {declared_result} as the trait declares, not {result}"
+        ));
+    }
+    if effects_within(effects, declared_effects) {
+        return None;
+    }
+    let extra = effects
+        .labels
+        .iter()
+        .filter(|l| !declared_effects.labels.contains(*l))
+        .map(|l| l.strip_prefix("@::").unwrap_or(l).replace("::", "."))
+        .collect::<Vec<_>>();
+    Some(if extra.is_empty() {
+        format!("method '{name}' must keep the effects of the trait declaration{declared_effects}")
+    } else {
+        format!(
+            "method '{name}' performs effects {{ {} }} that the trait does not declare; an implementation may perform fewer effects than the trait, not more",
+            extra.join(", ")
+        )
+    })
+}
+
+/// Whether an implementation's effects fit the trait's declaration: it may
+/// perform fewer effects than declared (#215), with the same calling
+/// convention and, if it has one, the same effect tail.
+fn effects_within(implemented: &EffectRow, declared: &EffectRow) -> bool {
+    implemented.async_callback == declared.async_callback
+        && implemented.labels.is_subset(&declared.labels)
+        && (implemented.tail.is_none() || implemented.tail == declared.tail)
 }
 
 fn trait_error(n: &Name, message: impl Into<String>) -> Diagnostic {
@@ -2278,7 +2519,7 @@ impl<'a> Globals<'a> {
                 // A trait object implements its own trait, so it satisfies
                 // a bound such as `S: Shape` (ADR 0080).
                 Ty::Dyn(name, _) => {
-                    if name != required {
+                    if !self.trait_family(name).iter().any(|t| t == required) {
                         return false;
                     }
                 }
@@ -2286,6 +2527,21 @@ impl<'a> Globals<'a> {
             }
         }
         true
+    }
+
+    /// A source trait followed by its transitive source supertraits.
+    pub(crate) fn trait_family(&self, name: &str) -> Vec<String> {
+        let mut out = vec![name.to_owned()];
+        let mut i = 0;
+        while i < out.len() {
+            for parent in self.supertraits.get(&out[i]).into_iter().flatten() {
+                if self.supertraits.contains_key(parent) && !out.contains(parent) {
+                    out.push(parent.clone());
+                }
+            }
+            i += 1;
+        }
+        out
     }
 
     fn collect_impls(&mut self, program: &'a Program) -> Fallible<()> {
@@ -2340,8 +2596,17 @@ impl<'a> Globals<'a> {
                     unique(&mut parameters, n)?;
                     args.push(self.ty(ty, scope)?);
                 }
-                if args.first() != Some(&Ty::Param("Self".into())) || m.params[0].0.text != "self" {
+                // A method without `self` is an associated function, called
+                // as `T.zero()` through a bound (#215).
+                let receiver = m.params.first().is_some_and(|(n, _)| n.text == "self");
+                if receiver && args.first() != Some(&Ty::Param("Self".into())) {
                     return Err(trait_error(&m.name, "first parameter must be self: Self"));
+                }
+                if !receiver && t.defaults.iter().any(|d| d.name.text == m.name.text) {
+                    return Err(trait_error(
+                        &m.name,
+                        "an associated function of a trait cannot have a default body; implement it in each impl",
+                    ));
                 }
                 let result = m
                     .result
@@ -2353,11 +2618,11 @@ impl<'a> Globals<'a> {
                     m.name.text.clone(),
                     Requirement {
                         signature: Ty::Function(
-                            args[1..].to_vec(),
+                            args[usize::from(receiver)..].to_vec(),
                             Box::new(result),
                             m.effects.clone(),
                         ),
-                        receiver: true,
+                        receiver,
                         provided: t.defaults.iter().any(|d| d.name.text == m.name.text),
                     },
                 );
@@ -2549,11 +2814,60 @@ impl<'a> Globals<'a> {
             );
             for m in &i.methods {
                 let name = &m.name.text;
+                if let (Some(t), Some(n)) = (interface, &i.interface)
+                    && !t.methods.contains_key(name)
+                {
+                    return Err(trait_error(
+                        &m.name,
+                        format!(
+                            "method '{name}' is not declared in trait {}",
+                            display_name(&n.text)
+                        ),
+                    ));
+                }
                 let sig = self.signature(
                     m,
                     interface.map_or(m.name.public, |t| t.public),
                     items.clone(),
                 )?;
+                // An associated function of a source trait (#215) runs as
+                // the function `Target.name`, like a static standard hook.
+                if let Some(t) = interface
+                    && let Some(req) = t.methods.get(name)
+                    && !req.receiver
+                {
+                    if m.params.first().is_some_and(|(n, _)| n.text == "self") {
+                        return Err(trait_error(
+                            &m.name,
+                            format!("'{name}' is an associated function of the trait; remove self"),
+                        ));
+                    }
+                    let hidden = i.generics.iter().filter(|g| !g.constant).count();
+                    let Ty::Function(params, result, row) =
+                        req.for_receiver(&receiver, Some(&items))
+                    else {
+                        unreachable!("method signature")
+                    };
+                    if let Some(message) = requirement_mismatch(
+                        name,
+                        (&sig.params[..sig.params.len() - hidden], &params),
+                        (&sig.result, &result),
+                        (&m.effects, &row),
+                    ) {
+                        return Err(trait_error(&m.name, message));
+                    }
+                    required.remove(name);
+                    let hook = Hook {
+                        owner: target.clone(),
+                        name: name.clone(),
+                        receiver: false,
+                    };
+                    if self.functions.insert(hook.function(), sig).is_some() {
+                        return Err(trait_error(&m.name, format!("duplicate member '{name}'")));
+                    }
+                    self.hooks.insert(std::ptr::from_ref(m) as usize, hook);
+                    continue;
+                }
                 // `impl Point[F64]` (#215): the receiver is one concrete
                 // instance of the target, and the hidden `%S` parameters
                 // stand for the target's own.
@@ -2573,11 +2887,10 @@ impl<'a> Globals<'a> {
                     let req = t.methods.get(name).ok_or_else(|| {
                         trait_error(&m.name, format!("method '{name}' is not declared in trait"))
                     })?;
-                    if !sig.matches_requirement(req.for_receiver(&receiver, Some(&items))) {
-                        return Err(trait_error(
-                            &m.name,
-                            format!("method '{name}' must match the trait signature and effects"),
-                        ));
+                    if let Some(message) =
+                        sig.requirement_mismatch(name, req.for_receiver(&receiver, Some(&items)))
+                    {
+                        return Err(trait_error(&m.name, message));
                     }
                     required.remove(name);
                 }
@@ -2592,7 +2905,7 @@ impl<'a> Globals<'a> {
                         .insert(name.clone(), sig)
                         .is_some()
                 {
-                    return Err(trait_error(&m.name, format!("duplicate member '{name}'")));
+                    return Err(trait_error(&m.name, self.member_clash(target, name)));
                 }
             }
             if let (Some(t), Some(n)) = (interface, &i.interface) {
@@ -2618,6 +2931,7 @@ impl<'a> Globals<'a> {
                         result: *result,
                         generics: &i.generics,
                         bounds: &i.bounds,
+                        equations: vec![],
                     };
                     if self
                         .methods
@@ -2628,7 +2942,7 @@ impl<'a> Globals<'a> {
                     {
                         return Err(trait_error(
                             &d.name,
-                            format!("duplicate member '{}'", d.name.text),
+                            self.member_clash(target, &d.name.text),
                         ));
                     }
                     self.inherited
@@ -2652,6 +2966,12 @@ fn object_safety(t: &Trait) -> Option<String> {
         return Some(format!("it declares the associated type '{}'", item.text));
     }
     for m in &t.methods {
+        if m.params.first().is_none_or(|(n, _)| n.text != "self") {
+            return Some(format!(
+                "'{}' is an associated function without self",
+                m.name.text
+            ));
+        }
         if m.params.iter().skip(1).any(|(_, ty)| mentions_self(ty)) {
             return Some(format!(
                 "method '{}' takes Self in a parameter other than self",

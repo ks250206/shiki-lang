@@ -43,6 +43,31 @@ fn main() effects { Console } {
 
 `empty[Int]().push("5")` は型エラーです。型引数を明示しても、型変換は行いません。`x |> first[Int](y)` のようにパイプでも指定できます。関数を入れた配列 `fs` に対する `fs[i](x)` は、これまでどおり添字 `i` の関数を呼び出します。
 
+呼び出さずに `id[String]` と書くと、型を決めた関数を値として使えます。型引数を 1 つ持つ関数に限ります。メソッドは `b.map[String](f)` のようにメソッドの名前の後に、自身の型引数を 1 つだけ書けます。`impl` の型引数は型の名前の後に書き、`Box[U8].of(200)` や `Pair[String].default()` のように関連関数を呼びます。
+
+```shiki
+struct Box[T] { v: T }
+
+impl[T] Box[T] {
+  fn of(v: T) -> Box[T] { Box { v: v } }
+  fn map[U](self: Self, f: fn(T) -> U) -> Box[U] { Box { v: f(self.v) } }
+}
+
+fn id[T](x: T) -> T { x }
+
+fn main() effects { Console } {
+  let show = id[String]
+  let b = Box[U8].of(200).map[String](fn(x) { x.to_string() + " 個" })
+  println((show("値"), b, [1, 2].iter().map(id[Int]).collect()))
+}
+```
+
+```text title="実行結果"
+("値", Box { v: "200 個" }, [1, 2])
+```
+
+標準の型のメソッド（`xs.iter().map[String](f)`）には型引数を書けません。クロージャーの引数の型か、束縛の型注釈で決めます（[ADR 0150](https://github.com/ks250206/shiki-lang/blob/main/specification/0150-explicit-type-arguments-and-builder-hints.md)）。
+
 ## 関数を引数にする
 
 `fn(T) -> T` は、`T` を受け取って同じ型を返す純粋な関数の型です。引数として名前付き関数も無名関数も渡せます。

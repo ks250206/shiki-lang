@@ -1,6 +1,6 @@
 ---
 title: エフェクト・権限・乱数
-description: 12 種類の組み込みエフェクトを型検査と実行権限に分け、処理を差し替えられる範囲と、ハッシュ・UUID・擬似乱数の使い分けを示します。
+description: 13 種類の組み込みエフェクトを型検査と実行権限に分け、処理を差し替えられる範囲と、ハッシュ・UUID・擬似乱数の使い分けを示します。
 ---
 
 ## 型検査が確認すること
@@ -30,6 +30,7 @@ description: 12 種類の組み込みエフェクトを型検査と実行権限�
 | `Process` | `Process.run`、`Process.spawn`、`Signal.next` | [実行ファイルと引数](../../guide/async/)を前者は `processes`、後者は `spawns` に指定。シグナルは [`signals`](../../guide/system/) に名前を列挙 |
 | `Serial` | `Serial.open`、`Serial.read`、`Serial.write` | [使用するポート名](../../guide/serial/)を `serial_ports` に列挙 |
 | `LLM` | `Ai.generate`、`Ai.embed`、`Ai.embed_batch`、`Ai.stream` | `Network` の宣言と `network` の許可に加えて [操作ごとの接続設定](../../guide/ai-services/) |
+| `State` | `Cell.new`、`Cell[T]` の `get`・`set`・`update`・`replace`（[共有される可変状態](../../guide/functions/#共有される可変状態cell)） | 追加指定は不要 |
 | `Unsafe` | `C.abs`、`extern "C"`、`Wit.apply`、`Wit.call` | [C 関数](../../guide/async/)は `c_abs`・`c_functions`、[WIT](../../guide/wit/) は `wit`・`wit_modules` |
 
 現在の検査では、時計の読み取りと明示的な待機の `Task.sleep` に `Clock` が必要です。`Task.timeout` で期限を与えること自体は `Async` に含まれます。時間や実行順序への依存がすべて `Clock` に現れるわけではありません。

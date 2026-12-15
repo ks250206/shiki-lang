@@ -82,10 +82,20 @@ pub(super) fn evaluate(
             ));
         }
         if literal_type(&c.ty).is_none() {
+            // A const is replaced by a literal at each use, so only scalar
+            // and string types have one (ADR 0150).
+            let array = matches!(&c.ty, Type::Named(n, _) if n.text == "Array");
             return Err(Diagnostic::new(
                 "SHK-T001",
                 c.ty.span().unwrap_or(c.name.span),
-                "a const has type Int, F64, Bool, Char, String or a fixed-width integer type such as U8",
+                if array {
+                    format!(
+                        "a const has type Int, F64, Bool, Char, String or a fixed-width integer type such as U8; for an array, declare a function (`fn {}() -> ... {{ [...] }}`) or a local `let`",
+                        c.name.text.to_lowercase()
+                    )
+                } else {
+                    "a const has type Int, F64, Bool, Char, String or a fixed-width integer type such as U8".to_owned()
+                },
             ));
         }
     }

@@ -289,6 +289,11 @@ fn compare_execution_and_trap_spans() {
         "user-effects",
         "direct-structs-quantities",
         "js-std-additions",
+        "shared-cells",
+        "trait-associated-functions",
+        "bound-equalities",
+        "explicit-type-arguments",
+        "explicit-type-arguments-imported",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

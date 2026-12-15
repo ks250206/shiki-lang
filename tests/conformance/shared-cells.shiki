@@ -1,0 +1,74 @@
+// Cell[T]: shared mutable state with the State effect (ADR 0148).
+type Counter = fn() -> Int effects { State }
+
+struct Meter {
+  name: String,
+  hits: Cell[Int],
+}
+
+impl Meter {
+  fn hit(self: Self) effects { State } {
+    self.hits.update(fn(n: Int) { n + 1 })
+  }
+}
+
+fn counter(start: Int) -> Counter effects { State } {
+  let n = Cell.new(start)
+  fn() effects { State } {
+    n.update(fn(x: Int) { x + 1 })
+    n.get()
+  }
+}
+
+fn add_all(total: Cell[Int], xs: Array[Int]) effects { State } {
+  xs.iter().for_each(fn(x: Int) effects { State } { total.set(total.get() + x) })
+}
+
+fn main() effects { Console, State } {
+  let total = Cell.new(0)
+  add_all(total, [1, 2, 3])
+  let alias = total
+  alias.set(alias.get() * 10)
+  println(total.get())
+  let next = counter(5)
+  println((next(), next(), next()))
+  let other = counter(0)
+  println((other(), next()))
+  let m = Meter { name: "door", hits: Cell.new(0) }
+  let copy = m
+  m.hit()
+  copy.hit()
+  println((m.hits.get(), m.name, m))
+  let small: Cell[U8] = Cell.new(200)
+  small.update(fn(x: U8) { x + 55 })
+  println(small.get())
+  let words: Cell[Array[String]] = Cell.new([])
+  for w in ["a", "b,c", "\"d\""] {
+    words.update(fn(xs: Array[String]) { xs.push(w) })
+  }
+  let before = words.get()
+  words.update(fn(xs: Array[String]) { xs.push("e") })
+  println((before, words.get()))
+  let old = words.replace(["x"])
+  println((old.len(), words.get()))
+  let seen: Cell[Map[String, Int]] = Cell.new(Map.new())
+  for w in ["a", "b", "a"] {
+    seen.update(fn(m: Map[String, Int]) { m.insert(w, m.get(w).unwrap_or(0) + 1) })
+  }
+  println(seen.get())
+  let cells = [Cell.new(1), Cell.new(2)]
+  cells[1].set(20)
+  let mut sum = 0
+  for c in cells {
+    sum += c.get()
+  }
+  println((sum, cells, format("{} {:?}", total, total), total.to_string()))
+  let big = Cell.new([0])
+  for i in 1..<3000 {
+    big.update(fn(xs: Array[Int]) { xs.push(i) })
+  }
+  println(big.get().iter().sum())
+  let opt: Cell[Option[(Int, String)]] = Cell.new(None)
+  opt.set(Some((1, "one")))
+  println(opt.get())
+}

@@ -1327,6 +1327,7 @@ impl Vm<'_> {
             Statement::Assign(name, path, op, value)
                 if op == "+="
                     && path.is_empty()
+                    && self.globals.assignment_op(name, op) == "+="
                     && matches!(lookup(env, name), Value::Lit(Literal::String(_)))
                     && !self.records_coverage()
                     && cannot_assign(value) =>
@@ -1740,6 +1741,7 @@ impl Vm<'_> {
         }
         Ok(match n.text.as_str() {
             "@static" => crate::hooks::static_call(self, args, span)?,
+            "@cell" => crate::hooks::cell(self, args, span)?,
             "@iterate" => crate::hooks::iterate(args, span)?,
             id if self.globals.complex_constructor(id) => crate::science::complex(&args),
             "Char.from_int" => crate::basics::char_from_int(args[0].integer(), span)?,

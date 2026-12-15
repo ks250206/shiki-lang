@@ -998,7 +998,7 @@ impl Lower<'_> {
         if let Some(effect) = f.effects.labels.iter().find(|s| {
             !matches!(
                 s.as_str(),
-                "Async" | "Console" | "FileSystem" | "Network" | "Clock"
+                "Async" | "Console" | "FileSystem" | "Network" | "Clock" | "State"
             ) && !self.operations.contains(s.as_str())
         }) {
             return Err(unsupported(span, format!("effect {effect}")));
@@ -2197,6 +2197,8 @@ impl Lower<'_> {
                 } else if name == "@static" {
                     self.generic_statics = true;
                     format!("staticCall($ctx, {pos}, {a})")
+                } else if name == "@cell" {
+                    format!("cellOp($ctx, {pos}, {a})")
                 } else if name == "@iterate" {
                     format!("iterateValue({a}, {pos})")
                 } else if self.variants.contains_key(tag) {

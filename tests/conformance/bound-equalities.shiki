@@ -1,0 +1,59 @@
+// Associated-type equalities in bounds: `T: Add[T, Output = T]` lets
+// generic code accumulate with `+=`, and `S: Source[Item = Int]` fixes the
+// item type of a user trait.
+struct V { x: Int, y: Int }
+impl Add for V {
+  type Output = V
+  fn add(self: Self, o: V) -> V { V { x: self.x + o.x, y: self.y + o.y } }
+}
+impl Mul for V {
+  type Output = V
+  fn mul(self: Self, o: V) -> V { V { x: self.x * o.x, y: self.y * o.y } }
+}
+impl Neg for V {
+  type Output = V
+  fn neg(self: Self) -> V { V { x: -self.x, y: -self.y } }
+}
+fn total[T: Add[T, Output = T]](xs: Array[T], start: T) -> T {
+  let mut acc = start
+  for x in xs {
+    acc += x
+  }
+  acc
+}
+fn dot[T: Add[Output = T] + Mul[Output = T]](a: Array[T], b: Array[T], zero: T) -> T {
+  let mut acc = zero
+  for i in 0..<a.len() {
+    acc = acc + a[i] * b[i]
+  }
+  acc
+}
+fn both[T: Add[Output = T]](a: T, b: T) -> T { total([a, b], a) }
+fn flip[T: Neg[Output = T]](x: T) -> T { -(-(-x)) }
+trait Source {
+  type Item
+  fn first(self: Self) -> Self.Item
+}
+struct Ints { xs: Array[Int] }
+struct Names { xs: Array[String] }
+impl Source for Ints {
+  type Item = Int
+  fn first(self: Self) -> Int { self.xs[0] }
+}
+impl Source for Names {
+  type Item = String
+  fn first(self: Self) -> String { self.xs[0] }
+}
+fn next_of[S: Source[Item = Int]](s: S) -> Int { s.first() + 1 }
+fn label[S: Source[Item = String]](s: S) -> String { s.first().to_upper() }
+fn main() effects { Console } {
+  println(total([1, 2, 3], 0))
+  println(total([0.5, 0.25], 1.0))
+  println(total(["b", "c"], "a"))
+  println(total([V { x: 1, y: 2 }], V { x: 10, y: 20 }))
+  println(dot([1, 2], [3, 4], 0))
+  println(dot([V { x: 1, y: 2 }], [V { x: 3, y: 4 }], V { x: 0, y: 0 }))
+  println(both(2, 3))
+  println((flip(4), flip(V { x: 1, y: -1 }), flip(2.5)))
+  println((next_of(Ints { xs: [4] }), label(Names { xs: ["ab"] })))
+}

@@ -237,7 +237,7 @@ impl Checker<'_> {
                         "SHK-T007",
                         span,
                         format!(
-                            "a static trait call through {} needs a Default or Parse bound on the function",
+                            "a static trait call through {} needs a bound on the function (Default, Parse or a trait that declares the associated function)",
                             display_name(p)
                         ),
                     ));
@@ -415,7 +415,8 @@ impl Checker<'_> {
         let structural = text == "to_string"
             && args.is_empty()
             && match &ty {
-                Ty::Numeric(_) => true,
+                // A cell shows as `<Cell>` without reading it (ADR 0148).
+                Ty::Numeric(_) | Ty::Shared("Cell", _) => true,
                 Ty::Array(_)
                 | Ty::Sized(..)
                 | Ty::Option(_)
@@ -876,6 +877,228 @@ impl Checker<'_> {
         Ok(Some(result))
     }
 
+    /// `T.zero()` through a bound `T: Zero` whose trait declares the
+    /// associated function `fn zero() -> Self`, and `N.zero()` on a type
+    /// that implements it (#215). The former dispatches on the witness of
+    /// `T` (`@static(@T, "zero")`), the latter calls `N.zero` directly.
+    /// `Box[U8].of(200)` or `Pair[String].default()` (ADR 0150). Kept out
+    /// of `trait_static`, which every method call passes through, to keep
+    /// its frame small.
+    #[inline(never)]
+    fn typed_owner_call(
+        &mut self,
+        base: &Expr,
+        member: &Name,
+        args: &[Expr],
+        hint: Option<&Ty>,
+        here: Option<(usize, Span)>,
+    ) -> Fallible<Option<Ty>> {
+        if let ExprKind::Index(inner, index) = &base.kind
+            && let ExprKind::Var(owner) = &inner.kind
+            && !self.locals.iter().any(|(n, ..)| *n == owner.text)
+            && self.globals.type_parameters(&owner.text).is_some()
+            && member.text.starts_with(|c: char| c.is_lowercase())
+            && let Some(arg) = written_type(index)
+        {
+            // An inherent associated function is the module function
+            // `Box@of` (ADR 0119); a trait's is `Box.of` (ADR 0149).
+            let inherent = format!("{}@{}", owner.text, member.text);
+            let text = if self.globals.functions.contains_key(&inherent) {
+                inherent
+            } else {
+                format!("{}.{}", owner.text, member.text)
+            };
+            let declared = self
+                .globals
+                .functions
+                .get(&text)
+                .is_some_and(|sig| !sig.function.generics.is_empty());
+            let callee = Callee {
+                name: Name {
+                    public: false,
+                    text,
+                    span: member.span,
+                },
+                type_args: vec![arg.clone()],
+            };
+            self.site = here;
+            let result = if declared {
+                self.call(&callee, args, hint)?
+            } else {
+                // A standard trait's function such as `Pair[String].default()`
+                // returns the type itself.
+                let owner_ty = self
+                    .globals
+                    .ty(&Type::Named(owner.clone(), vec![arg]), self.scope)?;
+                // The parser spells `Pair.default()` as the call `Pair@default`.
+                let plain = Callee {
+                    name: Name {
+                        public: false,
+                        text: format!("{}@{}", owner.text, member.text),
+                        span: member.span,
+                    },
+                    type_args: vec![],
+                };
+                let result = self.call(&plain, args, Some(&owner_ty))?;
+                if matches!(self.inf.resolve(&result), Ty::Named(n, _) if n == owner.text) {
+                    self.inf.unify(&owner_ty, &result, base.span)?;
+                }
+                if let Some((site, span)) = here
+                    && !self.rewrites.contains_key(&site)
+                {
+                    let replacement = call(&plain.name.text, span, self.elaborated_all(args));
+                    self.rewrites.insert(site, replacement);
+                }
+                return Ok(Some(result));
+            };
+            if let Some((site, span)) = here
+                && !self.rewrites.contains_key(&site)
+            {
+                let replacement = call(&callee.name.text, span, self.elaborated_all(args));
+                self.rewrites.insert(site, replacement);
+            }
+            return Ok(Some(result));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn trait_static(
+        &mut self,
+        base: &Expr,
+        member: &Name,
+        args: &[Expr],
+        hint: Option<&Ty>,
+        here: Option<(usize, Span)>,
+    ) -> Fallible<Option<Ty>> {
+        // `Box[Int].of(3)` calls `Box.of` with the type's arguments
+        // (ADR 0150).
+        if let ExprKind::Index(..) = &base.kind {
+            return self.typed_owner_call(base, member, args, hint, here);
+        }
+        let ExprKind::Var(owner) = &base.kind else {
+            return Ok(None);
+        };
+        if self.locals.iter().any(|(n, ..)| *n == owner.text) {
+            return Ok(None);
+        }
+        let span = here.map_or(member.span, |(_, s)| s);
+        if self
+            .scope
+            .params
+            .iter()
+            .any(|p| p.text == owner.text && !p.constant)
+        {
+            let mut found = self
+                .bounds
+                .iter()
+                .filter(|(p, _)| p.text == owner.text)
+                .filter_map(|(_, b)| {
+                    let t = self.globals.traits.get(&b.text)?;
+                    let req = t.methods.get(&member.text).filter(|r| !r.receiver)?;
+                    Some((
+                        b.text.clone(),
+                        req.for_receiver(&Ty::Param(owner.text.clone()), None),
+                    ))
+                });
+            let Some((_, signature)) = found.next() else {
+                // No bound provides it: name the traits that would.
+                let traits: Vec<String> = self
+                    .globals
+                    .traits
+                    .iter()
+                    .filter(|(_, t)| t.methods.get(&member.text).is_some_and(|r| !r.receiver))
+                    .map(|(n, _)| display_name(n))
+                    .collect();
+                let fix = match traits.as_slice() {
+                    [] => format!(
+                        "add a bound {}: Trait for a trait that declares fn {}(...) without self",
+                        owner.text, member.text
+                    ),
+                    _ => {
+                        let mut traits = traits;
+                        traits.sort();
+                        format!("add the bound {}: {}", owner.text, traits.join(" or "))
+                    }
+                };
+                return Err(Diagnostic::new(
+                    "SHK-T007",
+                    member.span,
+                    format!(
+                        "{}.{}() calls an associated function through the type parameter {}; {fix}",
+                        owner.text, member.text, owner.text
+                    ),
+                ));
+            };
+            if found.next().is_some() {
+                return Err(Diagnostic::new(
+                    "SHK-T007",
+                    member.span,
+                    format!(
+                        "ambiguous associated function '{}' in trait bounds",
+                        member.text
+                    ),
+                ));
+            }
+            let result =
+                self.adopted(signature, hint, |c, ty| c.apply_declared(member, ty, args))?;
+            let ty = Ty::Param(owner.text.clone());
+            let mut values = vec![self.witness(&ty, span)?, string(&member.text, at_end(span))];
+            values.extend(self.elaborated_all(args));
+            self.record(here, call("@static", span, values));
+            return Ok(Some(result));
+        }
+        let function = format!("{}.{}", owner.text, member.text);
+        if self.globals.type_parameters(&owner.text).is_none()
+            || !member.text.starts_with(|c: char| c.is_lowercase())
+        {
+            return Ok(None);
+        }
+        if !self.globals.functions.contains_key(&function) {
+            // `N.zeroo()` on a type: suggest its associated functions.
+            let prefix = |sep: char| format!("{}{sep}", owner.text);
+            let (dot, at) = (prefix('.'), prefix('@'));
+            let known: Vec<&str> = self
+                .globals
+                .functions
+                .keys()
+                .filter_map(|k| k.strip_prefix(&dot).or_else(|| k.strip_prefix(&at)))
+                .filter(|m| !m.starts_with('@'))
+                .collect();
+            if self.globals.variants.contains_key(&owner.text)
+                || known.contains(&member.text.as_str())
+            {
+                return Ok(None);
+            }
+            let hint = shiki_syntax::suggest::did_you_mean(&member.text, known.iter().copied());
+            return Err(Diagnostic::new(
+                "SHK-N001",
+                member.span,
+                format!(
+                    "no associated function '{}' on {}{hint}",
+                    member.text,
+                    display_name(&owner.text)
+                ),
+            ));
+        }
+        let callee = Callee {
+            name: Name {
+                public: false,
+                text: function,
+                span: member.span,
+            },
+            type_args: vec![],
+        };
+        self.site = here;
+        let result = self.call(&callee, args, hint)?;
+        if let Some((site, _)) = here
+            && !self.rewrites.contains_key(&site)
+        {
+            let replacement = call(&callee.name.text, span, self.elaborated_all(args));
+            self.rewrites.insert(site, replacement);
+        }
+        Ok(Some(result))
+    }
+
     /// A call of a function with static trait bounds: append the witness
     /// of each bounded type parameter (ADR 0104).
     pub(super) fn witnessed_call(
@@ -1019,11 +1242,13 @@ impl Checker<'_> {
                 vec![self.elaborated(right)],
             );
             self.record(here, replacement);
-            return Ok(Some(Ty::Projection(
-                p.clone(),
-                interface.into(),
-                "Output".into(),
-            )));
+            return Ok(Some(
+                self.inf
+                    .equation(p, interface, "Output")
+                    .unwrap_or_else(|| {
+                        Ty::Projection(p.clone(), interface.into(), "Output".into())
+                    }),
+            ));
         }
         let Some(owner) = self.globals.owner_of(&a) else {
             return Ok(None);
@@ -1076,9 +1301,10 @@ impl Checker<'_> {
             return Ok(None);
         }
         let output = match &ty {
-            Ty::Param(p) if self.standard_bound(p, "Neg") => {
-                Ty::Projection(p.clone(), "Neg".into(), "Output".into())
-            }
+            Ty::Param(p) if self.standard_bound(p, "Neg") => self
+                .inf
+                .equation(p, "Neg", "Output")
+                .unwrap_or_else(|| Ty::Projection(p.clone(), "Neg".into(), "Output".into())),
             Ty::Named(n, _) if self.globals.slots(n, "Neg").contains(&None) => {
                 self.inf
                     .obligations

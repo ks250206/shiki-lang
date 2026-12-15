@@ -64,6 +64,7 @@ pub const EFFECTS: &[&str] = &[
     "Process",
     "Random",
     "Serial",
+    "State",
     "Unsafe",
 ];
 
@@ -794,6 +795,11 @@ fn declarations(
             let no_alloc = p.no_alloc_attribute()?;
             let (test, testing) = p.test_attributes(&[])?;
             let public = p.eat("pub");
+            if public && p.at("import") {
+                return p.error(
+                    "`pub import` (re-exporting imported names) is not supported yet; importers import the original module, or wrap the item in a pub fn or pub type alias (ADR 0150)",
+                );
+            }
             // `ghost` and `lemma` are reserved in Edition 2026, so no existing
             // source can start a declaration with them (ADR 0074, ADR 0089).
             let lemma = p.eat("lemma");
@@ -1307,6 +1313,12 @@ fn declarations(
                 let mut name = p.name()?;
                 name.public = public;
                 let interface = name.clone();
+                if p.at("[") {
+                    return p.error(format!(
+                        "a trait cannot have type parameters yet; declare the varying type as an associated type (`type Target` in trait {}) (ADR 0149)",
+                        name.text
+                    ));
+                }
                 let mut supertraits = vec![];
                 if p.eat(":") {
                     loop {
@@ -1328,6 +1340,12 @@ fn declarations(
                         let no_alloc = p.no_alloc_attribute()?;
                         p.expect("fn")?;
                         let name = p.name()?;
+                        if p.at("[") {
+                            return p.error(format!(
+                                "a trait method cannot have its own type parameters yet; make '{}' a generic function outside the trait, or an inherent method of each type (ADR 0149)",
+                                name.text
+                            ));
+                        }
                         let mut prototype = p.prototype(name)?;
                         prototype.no_alloc = no_alloc;
                         // A body on the same line is a default (ADR 0104).
@@ -1357,6 +1375,7 @@ fn declarations(
                                     },
                                     constant: false,
                                 }],
+                                equations: vec![],
                                 bounds: vec![(
                                     Name {
                                         public: false,
@@ -1564,7 +1583,11 @@ fn declarations(
     derive::auto_defaults(&structs, &traits, &functions, &mut impls);
     expand_struct_bounds(&structs, &mut functions, &mut impls, &p.hoisted);
     expand_supertraits(&mut traits, &mut functions, &mut impls);
-    derive::witnesses(&traits, &mut functions, &mut impls);
+    let statics = derive::static_traits(&traits, &|n| p.meta.imports_static_trait(n));
+    derive::witnesses(&traits, &mut functions, &mut impls, &|n| {
+        statics.contains(n) || p.meta.imports_static_trait(n)
+    });
+    p.meta.static_traits = statics;
     consts.append(&mut p.local_consts);
     let consts = resolve_constants(p, consts, &mut functions, &mut impls, &mut traits, &enums)?;
     Ok(Program {
@@ -3229,6 +3252,15 @@ impl<'a> Parser<'a> {
         })
     }
     fn generic_parameters(&mut self, bounds: &mut Vec<(Name, Name)>) -> Fallible<Vec<TypeParam>> {
+        self.generic_parameters_with(bounds, None)
+    }
+    /// Type parameters with bounds. A function also accepts associated-type
+    /// equalities in its bounds, as in `T: Add[T, Output = T]` (ADR 0149).
+    fn generic_parameters_with(
+        &mut self,
+        bounds: &mut Vec<(Name, Name)>,
+        mut equations: Option<&mut Vec<Equation>>,
+    ) -> Fallible<Vec<TypeParam>> {
         if !self.eat("[") {
             return Ok(vec![]);
         }
@@ -3240,13 +3272,15 @@ impl<'a> Parser<'a> {
             if !param.constant && p.eat(":") {
                 loop {
                     let bound = p.path()?;
-                    // A bound names a whole trait: `From[Int]` or
-                    // `Add[Rhs]` would need the argument (ADR 0104).
                     if p.at("[") {
-                        return p.error(format!(
-                            "a bound names a trait without type arguments; '{}[...]' is not supported as a bound (ADR 0104)",
-                            bound.text
-                        ));
+                        let Some(equations) = equations.as_deref_mut() else {
+                            return p.error(format!(
+                                "a bound with type arguments ('{}[...]') is supported on functions only (ADR 0149)",
+                                bound.text
+                            ));
+                        };
+                        p.bump();
+                        p.bound_arguments(&param.name, &bound, equations)?;
                     }
                     bounds.push((param.name.clone(), bound));
                     if !p.eat("+") {
@@ -3257,6 +3291,72 @@ impl<'a> Parser<'a> {
             Ok(param)
         })
     }
+    /// The arguments of a bound after its `[`: equalities `Item = Type`,
+    /// and for an operator trait the right operand, which must be the
+    /// bounded parameter itself (ADR 0149).
+    fn bound_arguments(
+        &mut self,
+        param: &Name,
+        bound: &Name,
+        equations: &mut Vec<Equation>,
+    ) -> Fallible<()> {
+        let mut positional = 0;
+        let mut named = false;
+        self.list("]", |p| {
+            if p.token().kind == Kind::Ident && p.next_text() == "=" {
+                let item = p.name()?;
+                p.expect("=")?;
+                let ty = p.ty()?;
+                if equations
+                    .iter()
+                    .any(|e| e.param.text == param.text && e.interface.text == bound.text && e.item.text == item.text)
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-P001",
+                        item.span,
+                        format!("duplicate equality for {}.{}", bound.text, item.text),
+                    ));
+                }
+                equations.push(Equation {
+                    param: param.clone(),
+                    interface: bound.clone(),
+                    item,
+                    ty,
+                });
+                named = true;
+                return Ok(());
+            }
+            let start = p.token().span.start;
+            let ty = p.ty()?;
+            let operator = matches!(bound.text.as_str(), "Add" | "Sub" | "Mul" | "Div" | "Rem");
+            let itself = matches!(&ty, Type::Named(n, args) if n.text == param.text && args.is_empty());
+            if named || positional > 0 || !operator || !itself {
+                return Err(Diagnostic::new(
+                    "SHK-P001",
+                    p.span(start),
+                    if operator && !named && positional == 0 {
+                        format!(
+                            "the right operand of {} in a bound must be {} itself, as in {}: {}[{}, Output = {}]; give other operand types in a concrete impl (ADR 0149)",
+                            bound.text, param.text, param.text, bound.text, param.text, param.text
+                        )
+                    } else if operator {
+                        format!(
+                            "a bound takes the right operand once, before the equalities, as in {0}: {1}[{0}, Output = {0}] (ADR 0149)",
+                            param.text, bound.text
+                        )
+                    } else {
+                        format!(
+                            "'{0}[...]' is not supported as a bound: a bound with type arguments takes only associated-type equalities, as in {1}: Add[Output = {1}] (ADR 0149)",
+                            bound.text, param.text
+                        )
+                    },
+                ));
+            }
+            positional += 1;
+            Ok(())
+        })?;
+        Ok(())
+    }
     fn function(&mut self, test: bool, public: bool) -> Fallible<Function> {
         let mut name = self.name()?;
         name.public = public;
@@ -3264,7 +3364,8 @@ impl<'a> Parser<'a> {
             self.enclosing.clone_from(&name.text);
         }
         let mut bounds = vec![];
-        let generics = self.generic_parameters(&mut bounds)?;
+        let mut equations = vec![];
+        let generics = self.generic_parameters_with(&mut bounds, Some(&mut equations))?;
         self.param_patterns = Some(vec![]);
         let prototype = self.prototype(name);
         let patterns = self.param_patterns.take().unwrap_or_default();
@@ -3328,6 +3429,7 @@ impl<'a> Parser<'a> {
             no_alloc: false,
             generics,
             bounds,
+            equations,
             params,
             result,
             effects,
@@ -4712,6 +4814,12 @@ impl<'a> Parser<'a> {
                 name.text = format!("{owner}@{member}");
                 return Ok(name);
             }
+            // `Self.zero()` inside an impl calls an associated function of
+            // a trait that the target implements (#215).
+            if name.text == "Self" && self.self_type.is_some() {
+                name.text = owner;
+                return Ok(name);
+            }
         }
         if name
             .text
@@ -4726,6 +4834,7 @@ impl<'a> Parser<'a> {
                         | "Mutex"
                         | "Semaphore"
                         | "Atomic"
+                        | "Cell"
                         | "Dns"
                         | "Smtp"
                         | "Sys"
@@ -5391,6 +5500,7 @@ fn checked_record(
         effects: EffectRow::default(),
         generics: generics.to_vec(),
         bounds: vec![],
+        equations: vec![],
         requires: vec![],
         ensures: vec![],
         decreases: None,
@@ -5428,6 +5538,7 @@ fn default_field_fn(
         no_alloc: false,
         generics: generics.to_vec(),
         bounds: vec![],
+        equations: vec![],
         params: vec![],
         result: Some(ty.clone()),
         effects: EffectRow::default(),
@@ -5483,6 +5594,7 @@ fn newtype(name: Name, base: Type, predicate: Option<Expr>) -> (Struct, Function
         no_alloc: false,
         generics: vec![],
         bounds: vec![],
+        equations: vec![],
         requires: vec![],
         ensures: vec![],
         decreases: None,
@@ -5578,6 +5690,7 @@ fn c_import(mut decl: Prototype) -> Fallible<Function> {
         no_alloc: false,
         generics: vec![],
         bounds: vec![],
+        equations: vec![],
         params: decl.params,
         result: Some(Type::Named(
             name("Result"),

@@ -61,9 +61,9 @@ impl Area for Square {
 
 `impl Area for Rect` を `impl Rect` に変更すると、`r.area()` は呼び出せても `measure(r)` は `SHK-T007` になります。制約を満たすには `Area` を実装すると明示します。
 
-- メソッド名、引数と戻り値の型、`effects` を宣言に合わせます。実装の不足や重複、同じ型のフィールドとメソッドの名前の重複はエラーです。
+- メソッド名、引数と戻り値の型を宣言に合わせます。`effects` は宣言にあるものだけを使えます。`Console` を宣言したメソッドを、何も出力しない実装で `effects` なしに書くこともできます。実装の不足や重複、同じ型のフィールドとメソッドの名前の重複はエラーです。メソッドは名前で探すので、同じ名前のメソッドを宣言する 2 つのトレイトを 1 つの型に実装することはできません。
 - 開発版では `struct` または `enum` を定義したモジュールに `impl` を書きます。固有メソッドの公開には `pub fn` を使います。トレイトのメソッドは `trait` の公開範囲に従います。
-- [関連型](../../guide/type-system/)で実装ごとに戻り値の型を指定できます。トレイトのメソッドに本体を書くと既定の実装になります（[既定の実装](#既定の実装)）。メソッド固有の追加の型パラメータは今後の拡張です。
+- [関連型](../../guide/type-system/)で実装ごとに戻り値の型を指定できます。トレイトのメソッドに本体を書くと既定の実装になります（[既定の実装](#既定の実装)）。トレイトのメソッド固有の型パラメータ（`fn conv[U](...)`）と、型パラメータを持つトレイト（`trait Conv[T]`）は今後の拡張で、書くと `SHK-P001` になります。
 
 ## 複数の制約を使う
 
@@ -278,6 +278,36 @@ Vec2 { x: 2, y: 5 }
 
 演算子のトレイトを実装した型の変数やフィールドには、`v += w` や `b.pos *= 2` のような複合代入も使えます。`v = v + w` と同じ意味です。配列の要素（`vs[i] += w`）は `vs[i] = vs[i] + w` と書きます（[ADR 0141](https://github.com/ks250206/shiki-lang/blob/main/specification/0141-collect-into-result-and-compound-operator-traits.md)）。
 
+制約 `T: Add` だけでは `x + y` の型は `T.Output` で、`T` とは限りません。`T: Add[T, Output = T]`（右辺の型を省いて `T: Add[Output = T]` とも書けます）のように結果の型を制約に書くと、総称関数の中でも `acc += x` で足し合わせられます。呼び出し側の型の `Output` が違うと `SHK-T007` です。
+
+```shiki
+fn total[T: Add[T, Output = T]](xs: Array[T], start: T) -> T {
+  let mut acc = start
+  for x in xs {
+    acc += x
+  }
+  acc
+}
+
+fn dot[T: Add[Output = T] + Mul[Output = T]](a: Array[T], b: Array[T], zero: T) -> T {
+  let mut acc = zero
+  for i in 0..<a.len() {
+    acc += a[i] * b[i]
+  }
+  acc
+}
+
+fn main() effects { Console } {
+  println((total([1, 2, 3], 0), total(["b", "c"], "a"), dot([1.5, 2.0], [2.0, 4.0], 0.0)))
+}
+```
+
+```text title="実行結果"
+(6, "abc", 11)
+```
+
+等式は関連型を持つ利用者のトレイトにも書けます（`S: Source[Item = Int]`）。書けるのは関数の制約だけで、右辺の型は制約する型パラメータ自身に限ります。`U8` などの幅を指定した整数は、総称関数の中では演算子のトレイトを満たしません（[ADR 0149](https://github.com/ks250206/shiki-lang/blob/main/specification/0149-trait-associated-functions-and-bound-equalities.md)）。
+
 新しい演算子や優先順位は追加できません。`?` はエラーの型を `From` で変換しないので、`.map_err(fn(e: String) { AppError.from(e) })?` のように明示します。
 
 ## 変換、解析、反復
@@ -397,7 +427,7 @@ fn main() effects { Console } {
 cat / hello, cat
 ```
 
-`impl Named for Cat` がなければ `impl Greeter for Cat` が `SHK-T007` になります。`dyn Greeter` から呼べるのは `Greeter` 自身のメソッドだけです。
+`impl Named for Cat` がなければ `impl Greeter for Cat` が `SHK-T007` になります。`dyn Greeter` からも親トレイトのメソッド（`name`）を呼べ、`dyn Greeter` の値を `T: Named` の引数に渡せます。
 
 ## メソッドに型引数を付ける
 
@@ -420,7 +450,7 @@ fn main() effects { Console } {
 true
 ```
 
-トレイトのメソッドにはまだ型引数を付けられません。
+呼び出し側で `b.map[Bool](fn(x) { x > 1 })` のように型引数を明示することもできます。トレイトのメソッドにはまだ型引数を付けられません。
 
 ## 特定の型引数だけにメソッドを定義する
 
@@ -497,7 +527,42 @@ fn main() effects { Console } {
 (0, 7, 1)
 ```
 
-関連関数はメソッドではないので `c.new()` とは呼べません。トレイトの実装（`impl T for P`）に書けるのはトレイトが要求するメンバーだけで、型パラメータ `T` から `T.new()` を呼ぶ仕組みは標準トレイトの `T.default()` などに限られます。詳しい規則は [ADR 0119](https://github.com/ks250206/shiki-lang/blob/main/specification/0119-associated-functions-and-traits.md) を参照してください。
+関連関数はメソッドではないので `c.new()` とは呼べません。トレイトの実装（`impl T for P`）に書けるのはトレイトが要求するメンバーだけです。詳しい規則は [ADR 0119](https://github.com/ks250206/shiki-lang/blob/main/specification/0119-associated-functions-and-traits.md) を参照してください。
+
+トレイトにも `self` のない関数を宣言できます。実装ごとに定義し、型パラメータ `M: Monoid` からは `M.zero()`、具体的な型からは `Sum.zero()` と呼びます。
+
+```shiki
+trait Monoid {
+  fn zero() -> Self
+  fn combine(self: Self, other: Self) -> Self
+}
+
+struct Sum { v: Int }
+
+impl Monoid for Sum {
+  fn zero() -> Self { Sum { v: 0 } }
+  fn combine(self: Self, other: Self) -> Self { Sum { v: self.v + other.v } }
+}
+
+fn fold_all[M: Monoid](xs: Array[M]) -> M {
+  let mut acc = M.zero()
+  for x in xs {
+    acc = acc.combine(x)
+  }
+  acc
+}
+
+fn main() effects { Console } {
+  let none: Array[Sum] = []
+  println((fold_all([Sum { v: 1 }, Sum { v: 2 }]), fold_all(none), Sum.zero()))
+}
+```
+
+```text title="実行結果"
+(Sum { v: 3 }, Sum { v: 0 }, Sum { v: 0 })
+```
+
+トレイトの関連関数には既定の本体を書けません。関連関数を持つトレイトは `dyn` にできず、`T: Monoid` を制約に持つ関数は呼び出し時に型の情報を受け取るので、`async fn` の制約には使えません（[ADR 0149](https://github.com/ks250206/shiki-lang/blob/main/specification/0149-trait-associated-functions-and-bound-equalities.md)）。
 
 ## 異なる型を 1 つの配列にまとめる
 
@@ -594,6 +659,6 @@ fn main() effects { Console } {
 - [アフィン型](../../guide/typestate/)の値は入れられません（`SHK-T013`）。
 - 並行タスクに渡すには `dyn Shape + Send`、共有するには `+ Sync` と型に書きます。変換するときに実際の型が条件を満たすか確かめます。
 
-`dyn` にできるのは、値の型を知らなくても全メソッドを呼べるトレイトだけです。関連型を宣言するトレイトと、`self` 以外の引数や戻り値に `Self` を使うトレイト（`fn merge(self: Self, other: Self) -> Self` など）は `SHK-T007` になります。こうしたトレイトも型パラメータの制約には使えます。詳しい規則は [ADR 0080](https://github.com/ks250206/shiki-lang/blob/main/specification/0080-dyn-trait.md) を参照してください。
+`dyn` にできるのは、値の型を知らなくても全メソッドを呼べるトレイトだけです。関連型を宣言するトレイト、`self` 以外の引数や戻り値に `Self` を使うトレイト（`fn merge(self: Self, other: Self) -> Self` など）、`self` のない関数を宣言するトレイト、`dyn` にできない親トレイトを持つトレイトは `SHK-T007` になります。こうしたトレイトも型パラメータの制約には使えます。詳しい規則は [ADR 0080](https://github.com/ks250206/shiki-lang/blob/main/specification/0080-dyn-trait.md) を参照してください。
 
 `dyn` は型の位置でトレイト名の前に書いたときだけ特別な意味を持ちます。`dyn` という名前の変数や型を使う既存のコードはそのまま動きます。

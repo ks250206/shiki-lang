@@ -611,7 +611,7 @@ function parseDescriptor(desc) {
 function callStatic(ctx, span, head, params, member, args) {
   const witnesses = params.filter(p => !/^[-0-9]/u.test(p));
   const fn = HOOKS.get("static:" + head + "." + member);
-  if (!fn) fail(span, "SHK-R003", head + "." + member.slice(1) + " is not supported on the JavaScript target");
+  if (!fn) fail(span, "SHK-R003", head + "." + member.replace(/^@/u, "") + " is not supported on the JavaScript target");
   return fn(ctx, ...args, ...witnesses);
 }
 // T.default(), T.parse(s) and the built-in From/TryFrom conversions.
@@ -654,7 +654,27 @@ function staticCall(ctx, span, desc, member, ...args) {
       return wrap(n, bits) === n ? ok(n) : err(n + " is out of range for " + head);
     }
   }
+  // An associated function of a source trait (#215).
+  if (!member.startsWith("@")) return callStatic(ctx, span, head, params, member, args);
   fail(span, "SHK-R003", "missing static method " + member);
+}
+// Cell[T] (ADR 0148): a shared mutable cell. Stored values are shared, so an
+// in-place update of an owned collection never reaches the cell's payload.
+class ShikiCell { constructor(value) { this.value = share(value); this.full = true; } }
+function cellOp(ctx, span, op, cell, arg) {
+  if (op === "new") return new ShikiCell(cell);
+  if (!cell.full) fail(span, "SHK-R003", "the Cell lost its value when an earlier update callback failed");
+  const old = cell.value;
+  switch (op) {
+    case "get": return old;
+    case "set": cell.value = share(arg); return undefined;
+    case "replace": cell.value = share(arg); return old;
+  }
+  cell.full = false;
+  cell.value = undefined;
+  cell.value = share(invoke(ctx, arg, span, old));
+  cell.full = true;
+  return undefined;
 }
 // A lazy Iterator over a value implementing the standard Iterator trait.
 // collect() into Result[Array[T], E] or Option[Array[T]] (#215).
@@ -754,6 +774,7 @@ function nested(value, shape) {
 function display(value, shape) {
   if (value === undefined) return "()";
   if (typeof value === "function") return "<function>";
+  if (value instanceof ShikiCell) return "<Cell>";
   if (typeof value === "number") return numberText(value);
   if (typeof value !== "object") return String(value);
   if (Array.isArray(value)) return "[" + value.map(x => nested(x, shape?.i)).join(", ") + "]";

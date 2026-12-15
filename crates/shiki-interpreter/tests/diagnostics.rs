@@ -526,7 +526,8 @@ fn checker_messages_name_the_problem_and_the_fix() {
             "no associated function 'from' on Set; expected 'Set.new'",
         ),
         (
-            "@derive(Default)\nstruct Pair[T] { a: T, b: T }\nfn main() { let p = Pair[String].default() }",
+            // `Pair[String].default()` is a call (ADR 0150); the type alone is not a value.
+            "@derive(Default)\nstruct Pair[T] { a: T, b: T }\nfn main() { let p = Pair[String] }",
             "SHK-N001",
             "Pair is a type, not a value; write its type arguments on the binding",
         ),
@@ -756,11 +757,12 @@ fn messages_name_the_written_construct() {
             "unknown name 'base'; a nested fn does not capture the local variables of main: pass base as a parameter, or use a closure".into()
         )
     );
-    let generic = "fn id[T](x: T) -> T { x }\nfn main() effects { Console } { let f = id[String]\n println(f(\"a\")) }";
-    let (code, text) = message(generic);
+    // `id[String]` names an instance of a generic function (ADR 0150).
+    let plain = "fn id(x: String) -> String { x }\nfn main() effects { Console } { let f = id[String]\n println(f(\"a\")) }";
+    let (code, text) = message(plain);
     assert_eq!(code, "SHK-T002");
     assert!(
-        text.starts_with("type arguments are written only on calls, as id[String](...)"),
+        text.starts_with("id has no type parameters, so id[String] names nothing"),
         "{text}"
     );
 }
@@ -1028,6 +1030,71 @@ fn closures_capture_mutable_variables_by_value() {
 }
 
 #[test]
+fn cells_require_state_and_hold_data() {
+    let run = |src: &str| {
+        let program = load(src, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+        let mut out = vec![];
+        check(&program).unwrap().run(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let ok = "fn main() effects { Console, State } {\n  let c = Cell.new(1)\n  let d = c\n  [2, 3].iter().for_each(fn(x: Int) effects { State } { d.set(d.get() + x) })\n  let u: Cell[U8] = Cell.new(250)\n  u.update(fn(x: U8) { x + 5 })\n  println((c.get(), c.replace(0), c.get(), u.get(), c))\n}";
+    assert_eq!(run(ok), "(6, 6, 0, 255, <Cell>)\n");
+    // A user declaration named Cell keeps precedence.
+    let own = "struct Cell { x: Int }\nimpl Cell { fn new(x: Int) -> Cell { Cell { x: x } } }\nfn main() effects { Console } { println(Cell.new(2)) }";
+    assert_eq!(run(own), "Cell { x: 2 }\n");
+    for (body, code, needle) in [
+        ("let c = Cell.new(0)", "SHK-E001", "State effect"),
+        (
+            "let c = Cell.new(fn(x: Int) { x })",
+            "SHK-T007",
+            "a Cell holds data only",
+        ),
+        (
+            "let c = Cell.new(Cell.new(1))",
+            "SHK-T007",
+            "a Cell holds data only",
+        ),
+        (
+            "let c = Cell.new(1)\n  let b = c == c",
+            "SHK-T001",
+            "not defined for Cell[Int]",
+        ),
+        (
+            "let c = Cell.new(1)\n  c.sett(2)",
+            "SHK-N001",
+            "did you mean 'set'?",
+        ),
+        (
+            "let c = Cell.new(1)\n  let s = Json.encode(c)",
+            "SHK-T011",
+            "Cell[Int]",
+        ),
+        (
+            "let mut n = 0\n  [1].iter().for_each(fn(v: Int) { n += v })",
+            "SHK-T004",
+            "Cell.new",
+        ),
+    ] {
+        let src = if code == "SHK-E001" {
+            format!("fn main() {{\n  {body}\n}}")
+        } else {
+            format!("fn main() effects {{ State }} {{\n  {body}\n}}")
+        };
+        let (found, text) = message(&src);
+        assert_eq!(found, code, "{body}: {text}");
+        assert!(text.contains(needle), "{body}: {text}");
+    }
+    let generic = "fn keep[T](v: T) -> Cell[T] effects { State } { Cell.new(v) }\nfn main() {}";
+    let (code, text) = message(generic);
+    assert_eq!(code, "SHK-T007");
+    assert!(text.contains("T: Send"), "{text}");
+    let task = "async fn read(c: Cell[Int]) -> Int effects { Async, State } { c.get() }\nasync fn main() effects { Async, State } {\n  let c = Cell.new(0)\n  let pair = await Task.join(read(c), read(c))\n}";
+    let (code, text) = message(task);
+    assert_eq!(code, "SHK-T007");
+    assert!(text.contains("Send"), "{text}");
+}
+
+#[test]
 fn compound_assignment_through_operator_traits_rejects_indexed_targets() {
     let src = "struct V { x: Int }\nimpl Add for V {\n  type Output = V\n  fn add(self: Self, o: V) -> V { V { x: self.x + o.x } }\n}\nfn main() {\n  let mut vs = [V { x: 1 }]\n  vs[0] += V { x: 2 }\n}";
     let (code, text) = message(src);
@@ -1139,4 +1206,244 @@ fn enum_collections_name_variants_shared_by_two_enums_as_written() {
             "EnumSet requires a unit-only enum; 'Color' has payload variant 'Green'".into()
         )
     );
+}
+
+#[test]
+fn trait_associated_functions_explain_their_rules() {
+    let base = "trait Zero {\n  fn zero() -> Self\n}\nstruct N { v: Int }\n";
+    let ok = format!(
+        "{base}impl Zero for N {{\n  fn zero() -> Self {{ N {{ v: 0 }} }}\n}}\nfn make[T: Zero](_: Array[T]) -> T {{ T.zero() }}\nfn main() effects {{ Console }} {{\n  let none: Array[N] = []\n  println((make(none), N.zero()))\n}}"
+    );
+    let program = load(&ok, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "(N { v: 0 }, N { v: 0 })\n"
+    );
+    let imp = "impl Zero for N {\n  fn zero() -> Self { N { v: 0 } }\n}\n";
+    for (rest, code, needle) in [
+        (
+            "impl Zero for N {\n  fn zero(self: Self) -> Self { self }\n}\nfn main() {}",
+            "SHK-T007",
+            "remove self",
+        ),
+        (
+            "impl Zero for N {\n  fn zero() -> Int { 0 }\n}\nfn main() {}",
+            "SHK-T007",
+            "must return N as the trait declares, not Int",
+        ),
+        ("impl Zero for N {}\nfn main() {}", "SHK-T007", "zero"),
+        (
+            "impl Zero for N {\n  fn zero() -> Self { N { v: 0 } }\n  fn one() -> Self { N { v: 1 } }\n}\nfn main() {}",
+            "SHK-T007",
+            "not declared in trait",
+        ),
+        (
+            "fn make[T](_: Array[T]) -> T { T.zero() }\nfn main() {}",
+            "SHK-T007",
+            "add the bound T: Zero",
+        ),
+        (
+            &format!("{imp}fn main() {{\n  let z: dyn Zero = N.zero()\n}}"),
+            "SHK-T007",
+            "associated function without self",
+        ),
+        (
+            &format!("{imp}fn main() {{\n  let z = N.zeroo()\n}}"),
+            "SHK-N001",
+            "did you mean 'zero'?",
+        ),
+        (
+            &format!("{imp}fn main() {{\n  let z = N {{ v: 1 }}.zero()\n}}"),
+            "SHK-N001",
+            "as in N.zero()",
+        ),
+        (
+            &format!(
+                "{imp}async fn make[T: Zero](_: Array[T]) -> T effects {{ Async }} {{ T.zero() }}\nfn main() {{}}"
+            ),
+            "SHK-T007",
+            "an async function cannot have a bound",
+        ),
+    ] {
+        let src = format!("{base}{rest}");
+        let (found, text) = message(&src);
+        assert_eq!(found, code, "{rest}: {text}");
+        assert!(text.contains(needle), "{rest}: {text}");
+    }
+    let default = "trait Zero {\n  fn zero() -> Self { 0 }\n}\nfn main() {}";
+    let (code, text) = message(default);
+    assert_eq!(code, "SHK-T007");
+    assert!(text.contains("cannot have a default body"), "{text}");
+    let unsafe_super = format!(
+        "{base}trait Big: Zero {{\n  fn size(self: Self) -> Int\n}}\n{imp}impl Big for N {{\n  fn size(self: Self) -> Int {{ self.v }}\n}}\nfn main() {{\n  let b: dyn Big = N {{ v: 1 }}\n}}"
+    );
+    let (code, text) = message(&unsafe_super);
+    assert_eq!(code, "SHK-T007");
+    assert!(text.contains("its supertrait Zero"), "{text}");
+    // An implementation may perform fewer effects than the trait allows, but
+    // not more.
+    let effects = "trait Log {\n  fn log(self: Self) effects { Console }\n}\nstruct Q {}\nimpl Log for Q {\n  fn log(self: Self) effects { Console, Clock } {}\n}\nfn main() {}";
+    let (code, text) = message(effects);
+    assert_eq!(code, "SHK-T007", "{text}");
+    assert!(text.contains("performs effects { Clock }"), "{text}");
+}
+
+#[test]
+fn bound_equalities_name_the_item_and_the_rule() {
+    let total = "fn total[T: Add[T, Output = T]](xs: Array[T], start: T) -> T {\n  let mut acc = start\n  for x in xs {\n    acc += x\n  }\n  acc\n}\n";
+    let program = load(
+        &format!("{total}fn main() effects {{ Console }} {{\n  println((total([1, 2], 3), total([\"b\"], \"a\")))\n}}"),
+        |_, _| Err(std::io::ErrorKind::NotFound.into()),
+    )
+    .unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "(6, \"ab\")\n");
+    for (src, code, needle) in [
+        (
+            format!(
+                "struct M {{ v: Int }}\nimpl Add for M {{\n  type Output = Int\n  fn add(self: Self, o: M) -> Int {{ self.v + o.v }}\n}}\n{total}fn main() {{\n  let m = total([M {{ v: 1 }}], M {{ v: 2 }})\n}}"
+            ),
+            "SHK-T007",
+            "Add.Output of M is Int, but a bound requires Add[Output = M]",
+        ),
+        (
+            format!("{total}fn main() {{\n  let a: U8 = 1\n  let b = total([a], a)\n}}"),
+            "SHK-T007",
+            "fixed-width integers use arithmetic operators only outside generic functions",
+        ),
+        (
+            "fn f[T: Add[Int, Output = T]](a: T) -> T { a }\nfn main() {}".into(),
+            "SHK-P001",
+            "the right operand of Add in a bound must be T itself",
+        ),
+        (
+            "fn f[T: Add[Out = T]](a: T) -> T { a }\nfn main() {}".into(),
+            "SHK-T007",
+            "Add has no associated type Out",
+        ),
+        (
+            "struct S[T: Add[Output = T]] { a: T }\nfn main() {}".into(),
+            "SHK-P001",
+            "supported on functions only",
+        ),
+        (
+            "fn f[T: Add[Output = T, Output = T]](a: T) -> T { a }\nfn main() {}".into(),
+            "SHK-P001",
+            "duplicate equality for Add.Output",
+        ),
+        (
+            "fn f[T: Add](a: T, b: T) -> T { a + b }\nfn main() {}".into(),
+            "SHK-T001",
+            "expected T, found T.Output; to make T.Output a known type, write the bound as T: Add[Output = ...]",
+        ),
+    ] {
+        let (found, text) = message(&src);
+        assert_eq!(found, code, "{src}: {text}");
+        assert!(text.contains(needle), "{src}: {text}");
+    }
+}
+
+#[test]
+fn unsupported_trait_forms_say_what_to_write_instead() {
+    for (src, code, needle) in [
+        (
+            "trait Conv[T] {\n  fn conv(self: Self) -> T\n}\nfn main() {}",
+            "SHK-P001",
+            "declare the varying type as an associated type",
+        ),
+        (
+            "trait Conv {\n  fn conv[U](self: Self, u: U) -> U\n}\nfn main() {}",
+            "SHK-P001",
+            "a trait method cannot have its own type parameters yet",
+        ),
+        (
+            "trait A {\n  fn name(self: Self) -> String\n}\ntrait B {\n  fn name(self: Self) -> String\n}\nstruct X {}\nimpl A for X {\n  fn name(self: Self) -> String { \"a\" }\n}\nimpl B for X {\n  fn name(self: Self) -> String { \"b\" }\n}\nfn main() {}",
+            "SHK-T007",
+            "X cannot implement both A and B because each declares a method 'name'",
+        ),
+    ] {
+        let (found, text) = message(src);
+        assert_eq!(found, code, "{src}: {text}");
+        assert!(text.contains(needle), "{src}: {text}");
+    }
+}
+
+#[test]
+fn explicit_type_arguments_and_deferred_syntax_explain_themselves() {
+    let generic = "fn id[T](x: T) -> T { x }\nfn main() effects { Console } { let f = id[String]\n println(f(\"a\")) }";
+    let program = load(generic, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "a\n");
+    let default = "@derive(Default)\nstruct Pair[T] { a: T, b: T }\nfn main() effects { Console } { println(Pair[U8].default()) }";
+    let program = load(default, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "Pair { a: 0, b: 0 }\n");
+    // A call of an EnumMap element indexed by a variant is not a method.
+    let table = "enum Color { Red, Green }\nstruct T { table: EnumMap[Color, fn(Int) -> Int] }\nfn main() effects { Console } {\n  let t = T { table: EnumMap.from_fn(fn(c: Color) -> fn(Int) -> Int { fn(x: Int) { x + 1 } }) }\n  println(t.table[Red](1))\n}";
+    let program = load(table, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "2\n");
+    let boxed = "struct Box[T] { v: T }\nimpl[T] Box[T] {\n  fn of(v: T) -> Box[T] { Box { v: v } }\n  fn map[U](self: Self, f: fn(T) -> U) -> Box[U] { Box { v: f(self.v) } }\n  fn get(self: Self) -> T { self.v }\n}\n";
+    for (src, code, needle) in [
+        (
+            format!("{boxed}fn main() {{\n  let g = Box.of(1).get[Int]()\n}}"),
+            "SHK-T002",
+            "method 'get' has no type parameters of its own",
+        ),
+        (
+            format!("{boxed}fn main() {{\n  let g = Box.of(1).map[String](fn(x: Int) {{ x }})\n}}"),
+            "SHK-T001",
+            "expected String, found Int",
+        ),
+        (
+            "fn main() {\n  let s = [1].iter().map[String](fn(x: Int) { x.to_string() }).collect()\n}".into(),
+            "SHK-T002",
+            "explicit type arguments are supported on methods declared in an impl of a user type",
+        ),
+        (
+            format!("{boxed}fn main() {{\n  let d = Box[U8].of(300)\n}}"),
+            "SHK-T001",
+            "out of range for U8",
+        ),
+        (
+            "fn pair[A, B](a: A, b: B) -> (A, B) { (a, b) }\nfn main() {\n  let p = pair[Int]\n}".into(),
+            "SHK-T002",
+            "pair takes 2 type arguments",
+        ),
+        (
+            "fn main() {\n  let m: Map[U8, String] = Map.new().insert(300, \"a\")\n}".into(),
+            "SHK-T001",
+            "integer literal 300 is out of range for U8",
+        ),
+        (
+            "pub import geo.{P}\nfn main() {}".into(),
+            "SHK-P001",
+            "`pub import` (re-exporting imported names) is not supported yet",
+        ),
+        (
+            "const XS: Array[Int] = [1, 2]\nfn main() {}".into(),
+            "SHK-T001",
+            "for an array, declare a function (`fn xs() -> ... { [...] }`)",
+        ),
+        (
+            "fn main() {\n  let x = 1\n  x = 2\n}".into(),
+            "SHK-T004",
+            "declare it with `let mut x = ...`",
+        ),
+        (
+            "fn main() {\n  let o: Option[Int] = None\n  let z = o + 1\n}".into(),
+            "SHK-T001",
+            "operator '+' is not defined for Option[Int]; take the value out first",
+        ),
+    ] {
+        let (found, text) = message(&src);
+        assert_eq!(found, code, "{src}: {text}");
+        assert!(text.contains(needle), "{src}: {text}");
+    }
 }
