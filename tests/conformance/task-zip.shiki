@@ -1,5 +1,5 @@
 // Task.zip runs tasks of different result types like Task.join and returns
-// their results as a tuple in argument order (#222, ADR 0165).
+// their results as a tuple in argument order (#222, ADR 0166).
 async fn count(n: Int, delay: Int) -> Int effects { Async, Clock, Console } {
   let _ = await Task.sleep(delay)
   println(("count", n))

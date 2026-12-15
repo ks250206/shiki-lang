@@ -213,7 +213,7 @@ fn reject_wrong_receiver_specialization_and_contract_bypasses() {
             "SHK-E001",
         ),
         (
-            // A literal checks the invariant (ADR 0165); a field write cannot.
+            // A literal checks the invariant (ADR 0166); a field write cannot.
             "struct X[T] { x:T, invariant true } fn bad() -> X[Int] { let mut v = X { x:1 }; v.x = 2; v }",
             "SHK-T012",
         ),

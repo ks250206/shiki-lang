@@ -675,7 +675,7 @@ async fn main() effects { Async, Clock, Console } {
 }"#;
 
 /// A task group writes the output of its first unfinished task while the
-/// group runs, and the whole output keeps the argument order (ADR 0165).
+/// group runs, and the whole output keeps the argument order (ADR 0166).
 #[test]
 #[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn task_groups_stream_output_in_argument_order() {
@@ -1389,7 +1389,7 @@ fn native_scalars_preserve_checks_spans_order_and_array_copies() {
             "SHK-R004",
         ),
         // A literal or an update of a record with an invariant checks it
-        // when it builds the value (ADR 0165).
+        // when it builds the value (ADR 0166).
         (
             "struct R { lo: Int, hi: Int, invariant lo <= hi } fn mk(lo: Int) -> R { R { lo, hi: 1 } } fn main() effects { Console } { println(mk(1).lo); let _ = mk(2) }",
             "SHK-R004",

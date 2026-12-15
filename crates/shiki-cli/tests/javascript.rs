@@ -519,7 +519,7 @@ assert.deepEqual(main(), {tag:"Err",error:"sync failure"});
         "bad_pre(0)",
         "bad_post(1)",
         "bad_decrease(1)",
-        // Literals and updates check the invariant of the value (ADR 0165).
+        // Literals and updates check the invariant of the value (ADR 0166).
         "mk(2).lo",
         "R { hi: 0, ..mk(1) }.hi",
     ] {

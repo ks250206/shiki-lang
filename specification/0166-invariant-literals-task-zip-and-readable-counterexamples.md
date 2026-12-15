@@ -1,4 +1,4 @@
-# ADR 0165 — 不変条件を持つ構造体のリテラル、`Task.zip`、タスク出力の逐次表示、読める反例
+# ADR 0166 — 不変条件を持つ構造体のリテラル、`Task.zip`、タスク出力の逐次表示、読める反例
 
 採用。対象はインタープリター（同期・非同期）、ネイティブ AOT（完全なランタイムと direct 経路）、WASM AOT、Playground、JavaScript、型検査、`shiki prove`。新しい構文、予約語、演算子は追加しない。prelude の `Task` に `zip` を追加する。
 
@@ -33,7 +33,7 @@ async fn main() effects { Async, Console } {
 
 ## 背景
 
-issue #222 は、[ADR 0145](0145-tensor-scalar-operators.md) が対象外とした項目のうち次を挙げた（`Tensor.map` と構造体の微分は [ADR 0164](0164-tensor-map-and-structured-gradients.md)）。
+issue #222 は、[ADR 0145](0145-tensor-scalar-operators.md) が対象外とした項目のうち次を挙げた（`Tensor.map` と構造体の微分は [ADR 0165](0165-tensor-map-and-structured-gradients.md)）。
 
 - 不変条件を持つ構造体は、定義したモジュールの中でもリテラルで作れず、`T.try_from(...)` の `Result` を毎回取り出す必要があった。`MinimizeOptions` のような標準ライブラリの設定の構造体も、`try_from` に全フィールドを位置で渡すしかなかった。
 - `Task.join` は同じ型の結果しか待てない。

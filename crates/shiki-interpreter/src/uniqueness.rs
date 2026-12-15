@@ -100,7 +100,7 @@ pub(crate) fn moves(program: &Program, definitions: &HashMap<Span, Span>) -> Has
     out
 }
 
-/// Reads that rename their binding (ADR 0163): `let y = x` or
+/// Reads that rename their binding (ADR 0164): `let y = x` or
 /// `let S { a, b } = x` in the block that declares `x` (the function body
 /// for a parameter), where the pattern binds every part of the value. When
 /// such a read is the last use of `x`, the value moves to the new names,

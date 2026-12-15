@@ -247,7 +247,7 @@ fn main() {
   let rb = col.ring_buffer[Int](2).unwrap().push(10).push(20).push(30)
   assert rb.to_array() == [20, 30]
   // Issue #220: sizes up to 1048576 (ADR 0144); the LRU cache has no upper
-  // bound and takes any hashable key (ADR 0163).
+  // bound and takes any hashable key (ADR 0164).
   let wide = col.bit_set(1048576).unwrap().insert(1048575).unwrap()
   assert wide.contains(1048575) == Ok(true) && wide.count_ones() == 1
   assert col.bit_set(1048577).is_err() && col.union_find(1048577).is_err()

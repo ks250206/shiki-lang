@@ -702,7 +702,7 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..), "stop_gradient" | "tanh" | "relu") => {
             (vec![], ty.clone())
         }
-        // Elementwise with a pure F64 callback, also inside grad (ADR 0164).
+        // Elementwise with a pure F64 callback, also inside grad (ADR 0165).
         (Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..), "map") => (
             vec![Ty::pure_fn(vec![Ty::F64], Box::new(Ty::F64))],
             ty.clone(),

@@ -960,7 +960,7 @@ pub(super) fn differentiate<M: Operations>(
     }
     let offset = parent.map_or(0, |(n, _)| n);
     // A struct or tuple of parameters is differentiated as the sequence of
-    // its scalars, field by field in name order (ADR 0164).
+    // its scalars, field by field in name order (ADR 0165).
     let mut values = vec![];
     let mut nodes = vec![];
     leaves(base, &mut |leaf| {

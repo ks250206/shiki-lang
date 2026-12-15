@@ -1077,7 +1077,7 @@ impl Console {
 }
 
 /// The record a checked constructor built for a literal or `..` update,
-/// or the trap of its violated invariant (ADR 0165).
+/// or the trap of its violated invariant (ADR 0166).
 pub(crate) fn invariant_result(result: Value, span: Span) -> Result<Value, Diagnostic> {
     match result {
         Value::Variant(tag, fields, _) if tag == "Ok" => Ok(fields[0].clone()),
@@ -1259,7 +1259,7 @@ pub(crate) trait Operations: Sized {
             return crate::hooks::builtin(self, base, op, args, span);
         }
         Ok(match (&base, op) {
-            // A struct without a field of that name is a gradient input (ADR 0164).
+            // A struct without a field of that name is a gradient input (ADR 0165).
             (Value::Record(_, fields, _), _) if fields.contains_key(op) => {
                 self.apply(&fields[op], args, span)?
             }
@@ -1267,7 +1267,7 @@ pub(crate) trait Operations: Sized {
                 crate::autodiff::differentiate(self, &base, &args, op, span)?
             }
             // Each element goes through the callback as an F64; inside grad
-            // a tracked element records its own operations (ADR 0164).
+            // a tracked element records its own operations (ADR 0165).
             (Value::Data(v), "map") => {
                 let mut out = Vec::with_capacity(v.values.len());
                 for i in 0..v.values.len() {

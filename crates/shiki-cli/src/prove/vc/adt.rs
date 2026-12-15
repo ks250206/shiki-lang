@@ -730,7 +730,7 @@ impl<'a> Vc<'a> {
 
     /// A literal or `..` update of a record with an invariant runs its
     /// checked constructor and traps (SHK-R004) when the predicate is false
-    /// (ADR 0165): the predicate over the built fields is an obligation, and
+    /// (ADR 0166): the predicate over the built fields is an obligation, and
     /// its own trap checks are obligations too.
     pub(super) fn built_invariant(&mut self, term: &str, i: usize, span: Span) -> Result<()> {
         let Some(ctor) = self.guard_of(i) else {

@@ -36,7 +36,7 @@ enum Job {
         callee: Name,
         args: Vec<Value>,
     },
-    /// `Task.join`, `Task.select` or `Task.zip` (`tuple`, ADR 0165).
+    /// `Task.join`, `Task.select` or `Task.zip` (`tuple`, ADR 0166).
     Group {
         tasks: Vec<Task>,
         select: bool,
@@ -417,7 +417,7 @@ impl Vm<'_> {
         let handlers = &self.handlers;
         let error = || Diagnostic::new("SHK-R010", span, "task worker failed");
         let winner = AtomicUsize::new(usize::MAX);
-        // Output streams in argument order while the tasks run (ADR 0165).
+        // Output streams in argument order while the tasks run (ADR 0166).
         let relay = Relay::new(width);
         let relay = &relay;
         let run = |i: usize, t, out: &mut dyn Write| {
@@ -554,7 +554,7 @@ impl Vm<'_> {
 }
 
 /// The output of a task group in argument order while its tasks run
-/// (ADR 0165). The first unfinished task leads: its output is ready for the
+/// (ADR 0166). The first unfinished task leads: its output is ready for the
 /// parent to write at once. Every later task buffers until all tasks before
 /// it have finished, so the bytes are those of running the tasks one after
 /// another.

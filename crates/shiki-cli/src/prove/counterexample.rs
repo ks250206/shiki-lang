@@ -1,6 +1,6 @@
 //! A counterexample as the programmer wrote it: source positions in lines
 //! and columns, and input values as Shiki values instead of SMT terms
-//! (ADR 0165). The raw model stays in the report for tools.
+//! (ADR 0166). The raw model stays in the report for tools.
 use super::{Sexp, model_value, vc::Query};
 use serde_json::{Value, json};
 use shiki_syntax::TUPLE;

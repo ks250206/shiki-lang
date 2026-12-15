@@ -123,7 +123,7 @@ function root() { return { depth: 0, workers: 1, emit: writeOutput }; }
 async function join(ctx, jobs, span) {
   const workers = jobs.length * ctx.workers;
   if (workers > 32) fail(span, "SHK-R005", "join worker limit exceeded");
-  // Output streams in argument order (ADR 0165): the first unfinished task
+  // Output streams in argument order (ADR 0166): the first unfinished task
   // writes through, later ones buffer until every task before them settles.
   const buffers = jobs.map(() => ""), done = jobs.map(() => false);
   let head = 0, written;

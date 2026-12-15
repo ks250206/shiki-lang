@@ -1,5 +1,5 @@
 // A literal or `..` update of a record with an invariant checks it when it
-// builds the value, wherever the fields are visible (#222, ADR 0165).
+// builds the value, wherever the fields are visible (#222, ADR 0166).
 import std.optimize as opt
 
 struct Range {

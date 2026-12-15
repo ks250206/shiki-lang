@@ -462,7 +462,7 @@ impl Direct<'_> {
             return self.miss(e.span, "standard traits");
         }
         // A literal of a record with an invariant runs its checked
-        // constructor (ADR 0165) through the full runtime.
+        // constructor (ADR 0166) through the full runtime.
         if let Struct(n, _) | DefaultStruct(n, _) = &e.kind
             && self.checked.globals.guarded(&n.text)
         {

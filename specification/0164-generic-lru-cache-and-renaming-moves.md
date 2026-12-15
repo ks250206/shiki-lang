@@ -1,4 +1,4 @@
-# ADR 0163 — LRU キャッシュのキーを総称にし、容量の上限をなくす
+# ADR 0164 — LRU キャッシュのキーを総称にし、容量の上限をなくす
 
 採用。対象は `std.collections` の `LruCache`、構造体の検査付き構築子（`S@try_from`）の型の制約、一意性の推論（[ADR 0105](0105-uniqueness-inference.md)）。新しい構文、予約語、演算子、prelude の名前は追加しない。`lru_cache` と `LruCache` の型引数が 1 個から 2 個に変わる。
 

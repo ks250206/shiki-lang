@@ -155,7 +155,7 @@ impl BitSet {
 // Recency is a sequence number per entry: `items` maps a key to its number
 // and value, `order` maps each number back to its key, so the least recently
 // used entry is `order.min()`. Every operation is O(log n) in the size of
-// the cache (ADR 0163). Each method takes `self` apart with a pattern so the
+// the cache (ADR 0164). Each method takes `self` apart with a pattern so the
 // maps it updates are uniquely owned and change in place. Structural `==`
 // compares the private sequence numbers as well as the entries, so compare
 // `keys`/`peek` for logical equivalence.

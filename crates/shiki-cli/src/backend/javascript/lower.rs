@@ -981,7 +981,7 @@ impl Lower<'_> {
     }
 
     /// A literal or `..` update of a record with an invariant runs its
-    /// checked constructor on the fields in declaration order (ADR 0165).
+    /// checked constructor on the fields in declaration order (ADR 0166).
     /// Other records are built as they are.
     fn checked_record(&mut self, record: &str, value: String, span: Span, pos: &str) -> String {
         let ctor = format!("{record}@try_from");
@@ -1588,7 +1588,7 @@ impl Lower<'_> {
             }
             let joined = format!("await join($ctx, [{}], {})", jobs.join(", "), site(e.span));
             Ok(if n.text == "Task.zip" {
-                // One result per task as a tuple (ADR 0165).
+                // One result per task as a tuple (ADR 0166).
                 format!("variant(\"@tuple\", [...({joined})], {})", site(e.span))
             } else {
                 joined
@@ -1781,7 +1781,7 @@ impl Lower<'_> {
                 }
             });
         }
-        // Differentiating a struct or tuple of parameters (ADR 0164), like
+        // Differentiating a struct or tuple of parameters (ADR 0165), like
         // every `grad`, is not available on this target.
         if let Some(owner @ Ty::Named(..)) = ty
             && matches!(op, "grad" | "value_and_grad" | "hvp")
@@ -1819,7 +1819,7 @@ impl Lower<'_> {
                 ));
             }
             return match op {
-                // Elementwise through the callback, rounded to the dtype (ADR 0164).
+                // Elementwise through the callback, rounded to the dtype (ADR 0165).
                 "map" => Ok(format!("tensorMap($ctx, {v}, {args}, {})", site(span))),
                 "value" | "is_finite" | "abs" | "data" | "shape" | "mean" | "sum" | "to_csv"
                 | "transpose" | "matmul" | "solve" | "least_squares" | "add_bias" | "relu"

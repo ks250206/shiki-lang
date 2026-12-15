@@ -940,7 +940,7 @@ fn infer_program<'a>(
     }
     // Only plain data moves: releasing a resource, closure or iterator at
     // its last use instead of at scope exit would be observable.
-    // A move that renames its binding releases nothing early (ADR 0163).
+    // A move that renames its binding releases nothing early (ADR 0164).
     let mut moves = crate::uniqueness::moves(program, &definitions);
     let renames = crate::uniqueness::renames(program, &definitions);
     moves.retain(|span| {
@@ -3080,7 +3080,7 @@ impl Checker<'_> {
                     ));
                 }
                 if n.text == "Task.zip" {
-                    // One result per task, each of its own type (ADR 0165).
+                    // One result per task, each of its own type (ADR 0166).
                     let mut items = Vec::with_capacity(args.len());
                     for arg in args {
                         let t = self.worker(arg, handlers)?;
@@ -4265,7 +4265,7 @@ impl Checker<'_> {
 
     /// A literal or `..` update. Wherever its fields are visible it may
     /// build a record with an invariant: the invariant is checked when the
-    /// value is built (ADR 0165).
+    /// value is built (ADR 0166).
     fn record_construction(&self, record: &str, site: Span) -> Fallible<()> {
         if self.globals.affine.contains(record) && !self.globals.owns(record, site) {
             return Err(Diagnostic::new(

@@ -84,7 +84,7 @@ fn reads_are_typed_and_writes_are_range_checked() {
          63\nErr(\"Flags: unused bits must be zero (mask 0xc0)\")\ntrue\n"
     );
     // Field assignment would skip the checks; a literal of constants is
-    // checked at compile time (ADR 0165).
+    // checked at compile time (ADR 0166).
     for body in [
         "let f = Flags { a: true, b: 9, c: 0 }",
         "let mut f = Flags.try_from(true, 1, 1).unwrap()\nf.b = 9",

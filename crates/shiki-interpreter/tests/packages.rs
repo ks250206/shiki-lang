@@ -194,7 +194,7 @@ fn main() effects { Console } {
         "(0, 5)\nErr(\"Range invariant failed\")\n"
     );
     // A literal wherever the fields are visible runs the invariant when it
-    // builds the value, in another module too (ADR 0165).
+    // builds the value, in another module too (ADR 0166).
     for (src, out) in [
         (
             "import rule\nfn main() effects { Console } { println(rule.Range {lo: 1, hi: 2}.hi) }",
@@ -295,7 +295,7 @@ fn main() effects { Console } {
             "SHK-T012",
             "try_from",
         ),
-        // An update checks the invariant of the new value (ADR 0165).
+        // An update checks the invariant of the new value (ADR 0166).
         (
             "let r = match rule.Range.try_from(0, 5) { Ok(r) => rule.Range { lo: 9, ..r }, Err(_) => return }",
             "SHK-R004",

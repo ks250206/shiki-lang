@@ -587,7 +587,7 @@ fn main() effects { Console } {
 
 #[test]
 fn renaming_a_generic_value_moves_it() {
-    // ADR 0163: `let S { .. } = self` and `let m = m0` in the block that
+    // ADR 0164: `let S { .. } = self` and `let m = m0` in the block that
     // declares the binding rename it, so even a value whose type mentions
     // a type parameter moves and its maps update in place.
     let src = r#"struct Bag[K: Hash, V] { items: Map[K, V], count: Int }

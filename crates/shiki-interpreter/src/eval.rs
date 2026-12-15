@@ -672,7 +672,7 @@ impl Checked<'_> {
 
     /// A literal of a record with an invariant whose fields are all
     /// constants is checked at compile time; any other literal is checked
-    /// when it builds the value (ADR 0165).
+    /// when it builds the value (ADR 0166).
     pub(crate) fn verify_literal_invariants(&self) -> Fallible<()> {
         fn constant(globals: &crate::types::Globals, e: &Expr) -> Option<Value> {
             let literal = match &e.kind {
@@ -964,7 +964,7 @@ struct Vm<'a> {
 
 impl Vm<'_> {
     /// A literal or `..` update of a record with an invariant runs its
-    /// checked constructor (ADR 0165); a violation traps.
+    /// checked constructor (ADR 0166); a violation traps.
     fn checked_record(&mut self, value: Value, span: Span) -> Fallible<Value> {
         let Value::Record(name, fields, _) = &value else {
             unreachable!("checked record literal")

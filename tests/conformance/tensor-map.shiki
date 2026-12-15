@@ -1,5 +1,5 @@
 // Tensor.map applies an F64 callback to each element and rounds the
-// result to the tensor's dtype (#222, ADR 0164).
+// result to the tensor's dtype (#222, ADR 0165).
 fn halve(x: F64) -> F64 { x / 2.0 }
 
 fn main() effects { Console } {

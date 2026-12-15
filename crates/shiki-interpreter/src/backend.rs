@@ -613,7 +613,7 @@ impl Lower<'_> {
     }
 
     /// A literal or `..` update of a record with an invariant: run its
-    /// checked constructor on the fields in declaration order (ADR 0165).
+    /// checked constructor on the fields in declaration order (ADR 0166).
     fn checked_record(&mut self, record: &str, value: &str, s: Span) -> String {
         let ctor = format!("{record}@try_from");
         self.reference(&ctor);

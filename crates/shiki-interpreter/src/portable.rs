@@ -275,7 +275,7 @@ pub fn timeout<'a>(ms: i64, mut job: Job<'a>, span: Span) -> Job<'a> {
     })
 }
 
-/// `Task.zip`: a join whose results form a tuple (ADR 0165).
+/// `Task.zip`: a join whose results form a tuple (ADR 0166).
 pub fn zip<'a>(jobs: Vec<Job<'a>>, span: Span) -> Job<'a> {
     let group = group(jobs, false, span);
     Box::pin(async move {
@@ -311,7 +311,7 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
             .collect();
         let mut first = None;
         let mut cancel = None;
-        // Output streams in argument order (ADR 0165): the first unfinished
+        // Output streams in argument order (ADR 0166): the first unfinished
         // task writes through after each poll, later ones wait their turn.
         let mut head = 0;
         let mut written = Ok(());

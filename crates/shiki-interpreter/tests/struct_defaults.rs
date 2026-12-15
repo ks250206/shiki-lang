@@ -329,7 +329,7 @@ fn main() effects { Console } {
     assert_eq!(run(valid), "(5, 10, true)\n");
 
     // A guarded literal with `..` checks the invariant when it builds the
-    // value (ADR 0165): valid fields build it, others trap with SHK-R004.
+    // value (ADR 0166): valid fields build it, others trap with SHK-R004.
     let guarded = r#"
 struct Positive {
   pub x: Int = 5,

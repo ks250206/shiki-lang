@@ -484,7 +484,7 @@ fn run_program(src: &str) -> Fallible<String> {
 
 #[test]
 fn struct_parameters_differentiate_field_by_field() {
-    // ADR 0164: one grad over a struct equals one grad per field.
+    // ADR 0165: one grad over a struct equals one grad per field.
     let out = run_program(
         r#"
 struct Layer { w: Tensor[F64, 2, 2], b: Tensor[F64, 2] }
@@ -559,7 +559,7 @@ fn struct_gradients_reject_fields_that_are_not_parameters() {
 
 #[test]
 fn tensor_map_records_each_element_for_gradients() {
-    // ADR 0164: map applies an F64 callback per element, inside grad too.
+    // ADR 0165: map applies an F64 callback per element, inside grad too.
     let out = run_program(
         r#"
 fn main() effects { Console } {

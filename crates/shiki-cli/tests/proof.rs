@@ -904,7 +904,7 @@ fn if_let_proves_as_match_and_unmodeled_constructs_report_byte_ranges() {
         assert!(row["reason"].as_str().unwrap().contains(reason), "{row}");
         let span = &row["span"];
         let start = src.find(expression).unwrap();
-        // Line and column count characters from 1 (ADR 0165).
+        // Line and column count characters from 1 (ADR 0166).
         let column = src[..start].rsplit('\n').next().unwrap().chars().count() + 1;
         assert_eq!(
             span,
@@ -3294,7 +3294,7 @@ fn inc(x: Int) -> Int
 
 /// A counterexample shows where the obligation fails in lines and columns
 /// and the inputs as Shiki values; literals and updates of a record with an
-/// invariant must establish it (ADR 0165).
+/// invariant must establish it (ADR 0166).
 #[test]
 #[ignore = "requires Z3"]
 fn counterexamples_show_positions_and_values_and_literals_check_invariants() {
