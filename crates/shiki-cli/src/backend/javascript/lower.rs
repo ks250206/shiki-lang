@@ -140,6 +140,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         borrowed: HashMap::new(),
         program,
         defers: false,
+        awaits: false,
         int_params: program
             .functions
             .iter()
@@ -378,6 +379,9 @@ struct Lower<'a> {
     /// and queries (ADR 0171), by id.
     borrowed: HashMap<String, Vec<bool>>,
     program: &'a Program,
+    /// Whether the code being lowered is the body of an async function,
+    /// whose loops let other tasks run (ADR 0172).
+    awaits: bool,
     /// Whether the function being lowered has a `defer`, which might read
     /// a local after a trap.
     defers: bool,
@@ -1392,6 +1396,7 @@ impl Lower<'_> {
         // result may be stored by the runtime: their values keep no marks.
         self.linear = !f.generator;
         self.hands = !f.generator && !f.asynchronous;
+        self.awaits = f.asynchronous;
         if self.hands {
             self.sinks.insert(f.body.span);
         }
@@ -1987,7 +1992,9 @@ impl Lower<'_> {
     /// from an item to the `[function, arguments]` pair of its task, called
     /// just before the item's group starts. For a worker closure it
     /// evaluates the arguments of the task its body names (ADR 0170).
-    fn task_all(&mut self, args: &[Expr], span: Span) -> Fallible<String> {
+    /// The items, limit and worker of `Task.all`: the worker makes the job
+    /// of one item.
+    fn task_all(&mut self, args: &[Expr]) -> Fallible<(String, String, String)> {
         let items = self.expr(&args[0])?;
         let limit = self.expr(&args[1])?;
         let worker = self.fresh();
@@ -2020,10 +2027,7 @@ impl Lower<'_> {
             }
             _ => unreachable!("checked Task.all worker"),
         }
-        Ok(format!(
-            "await taskAll($ctx, {items}, {limit}, {worker}, {})",
-            site(span)
-        ))
+        Ok((items, limit, worker))
     }
 
     fn task_function(&mut self, n: &Name) -> Fallible<String> {
@@ -2047,35 +2051,61 @@ impl Lower<'_> {
         }
     }
 
-    fn task(&mut self, e: &Expr) -> Fallible<String> {
+    /// A prepared task for the runtime: `[function, arguments]`, called with
+    /// the context of the task that runs it. Every argument, also of the
+    /// tasks of a group, is evaluated here, before any task starts.
+    fn job(&mut self, e: &Expr) -> Fallible<String> {
         let ExprKind::Call(n, args) = &e.kind else {
             return Err(unsupported(e.span, "task expression"));
         };
-        if n.text == "Task.all" {
-            return self.task_all(args, e.span);
-        }
-        if n.text == "Task.join" || n.text == "Task.zip" {
-            let mut jobs = vec![];
-            for arg in args {
-                let ExprKind::Call(task, inputs) = &arg.kind else {
-                    return Err(unsupported(arg.span, "task expression"));
-                };
-                let function = self.task_function(task)?;
-                let values = self.args(inputs)?;
-                jobs.push(format!("[{function}, [{values}]]"));
+        let pos = site(e.span);
+        match n.text.as_str() {
+            "Task.all" => {
+                let (items, limit, worker) = self.task_all(args)?;
+                Ok(format!("[taskAll, [{items}, {limit}, {worker}, {pos}]]"))
             }
-            let joined = format!("await join($ctx, [{}], {})", jobs.join(", "), site(e.span));
-            Ok(if n.text == "Task.zip" {
-                // One result per task as a tuple (ADR 0166).
-                format!("variant(\"@tuple\", [...({joined})], {})", site(e.span))
-            } else {
-                joined
-            })
-        } else {
+            "Task.join" | "Task.zip" | "Task.select" => {
+                let jobs = args
+                    .iter()
+                    .map(|arg| self.job(arg))
+                    .collect::<Fallible<Vec<_>>>()?
+                    .join(", ");
+                Ok(match n.text.as_str() {
+                    // One result per task as a tuple (ADR 0166).
+                    "Task.zip" => format!("[zip, [[{jobs}], {pos}]]"),
+                    "Task.select" => format!("[join, [[{jobs}], {pos}, true]]"),
+                    _ => format!("[join, [[{jobs}], {pos}]]"),
+                })
+            }
+            "Task.timeout" => {
+                let ms = self.expr(&args[0])?;
+                let job = self.job(&args[1])?;
+                Ok(format!("[timeout, [{ms}, {job}, {pos}]]"))
+            }
+            _ => {
+                let function = self.task_function(n)?;
+                let values = self.args(args)?;
+                Ok(format!("[{function}, [{values}]]"))
+            }
+        }
+    }
+
+    fn task(&mut self, e: &Expr) -> Fallible<String> {
+        let pos = site(e.span);
+        if let ExprKind::Call(n, args) = &e.kind
+            && !matches!(
+                n.text.as_str(),
+                "Task.all" | "Task.join" | "Task.zip" | "Task.select" | "Task.timeout"
+            )
+        {
             let function = self.task_function(n)?;
             let values = self.args(args)?;
-            Ok(format!("await {function}($ctx, {values})"))
+            return Ok(format!(
+                "resumed($ctx, await {function}($ctx, {values}), {pos})"
+            ));
         }
+        let job = self.job(e)?;
+        Ok(format!("await runJob($ctx, {job}, {pos})"))
     }
 
     /// `code` with its narrow floats in shortest form for display (see
@@ -2913,6 +2943,7 @@ impl Lower<'_> {
                 let outer_defers = std::mem::replace(&mut self.defers, has_defer(&c.body));
                 // The runtime may store what a closure returns.
                 let outer_hands = std::mem::replace(&mut self.hands, false);
+                let outer_awaits = std::mem::replace(&mut self.awaits, false);
                 let id = self.fresh();
                 let params = self.params(c.params.iter().map(|(n, _)| n));
                 self.module
@@ -2928,6 +2959,7 @@ impl Lower<'_> {
                 self.locals = saved;
                 self.defers = outer_defers;
                 self.hands = outer_hands;
+                self.awaits = outer_awaits;
                 if self.consumers.contains(&s) {
                     return Ok(format!("consuming({id})"));
                 }
@@ -3161,9 +3193,10 @@ impl Lower<'_> {
                 // Preserve the original trap if a cleanup fails as well.
                 for (body, scope, trap) in cleanups.into_iter().rev() {
                     self.locals = scope;
+                    // A cleanup runs with the grace of `cleaning` (ADR 0172).
                     self.module.line(
                         body.span,
-                        format!("}} catch (e) {{ {trap} = true; throw e; }} finally {{ try {{"),
+                        format!("}} catch (e) {{ {trap} = true; throw e; }} finally {{ const $outer{trap} = $ctx; try {{ const $ctx = cleaning($outer{trap});"),
                     );
                     self.expr(body)?;
                     self.module.line(
@@ -3368,6 +3401,21 @@ impl Lower<'_> {
         if let Some(label) = &spec.label {
             self.loop_labels.push((label.text.clone(), id.into()));
         }
+        // Loops in a cancellation scope check it (ADR 0172).
+        self.module.line(
+            body.span,
+            if self.awaits {
+                format!(
+                    "if ($ctx.scope !== undefined && tick($ctx, {0})) await pause($ctx, {0});",
+                    site(body.span)
+                )
+            } else {
+                format!(
+                    "if ($ctx.scope !== undefined) tick($ctx, {});",
+                    site(body.span)
+                )
+            },
+        );
         self.module.line(body.span, format!("step{id}: {{"));
         let result = self.expr(body);
         self.module.line(body.span, "}");

@@ -260,7 +260,6 @@ fn unsupported_features_and_unsafe_output_fail_before_emission() {
         "pub fn samples(x: Map[Int, Int]) -> Int { x.len() }",
         "fn main() { let x = Complex(1.0,2.0); }",
         "async fn main() effects { Async, Network } { let x = await Tcp.exchange(\"127.0.0.1:9\", \"\"); }",
-        "async fn main() effects { Async } { let t = await Task.timeout(10, main()); }",
         "async fn main() effects { Async, Environment } { let p = await Sys.platform(); }",
         "async fn main() effects { Async, Process } { let s = await Signal.next(); }",
         "async fn main() effects { Async, FileSystem } { let d = await Fs.create_temp_dir(\"x\"); }",
@@ -412,6 +411,7 @@ fn compare_execution_and_trap_spans() {
         "generic-traits",
         "consuming-callbacks",
         "handed-values",
+        "task-cancellation",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -443,6 +443,7 @@ fn compare_execution_and_trap_spans() {
         "prove-bitfields",
         "layouts/main",
         "price",
+        "portable_async",
     ] {
         compare(&root, &format!("examples/{fixture}.shiki"), true);
     }
@@ -556,6 +557,35 @@ fn main() effects { Console } {
     )
     .unwrap();
     compare(dir, "exit.shiki", false);
+    // A trap in a task group stops its siblings, whose cleanups still run,
+    // and a trapping winner of Task.select reports its own trap (ADR 0172).
+    let tasks = r#"
+async fn slow(n: Int) -> Int effects { Async, Clock, Console } {
+  defer { println(format("cleanup {}", n)) }
+  let _ = await Task.sleep(n * 50)
+  println(format("finished {}", n))
+  n
+}
+async fn failing(ms: Int) -> Int effects { Async, Clock, Console } {
+  let _ = await Task.sleep(ms)
+  println("failing")
+  let empty: Array[Int] = []
+  empty[ms]
+}
+"#;
+    for main in [
+        "println(await Task.timeout(1000, Task.select(slow(4), failing(10))))",
+        "println(await Task.select(slow(1), slow(2)))\n  println(await Task.join(slow(3), failing(10), slow(2)))",
+    ] {
+        fs::write(
+            dir.join("tasks.shiki"),
+            format!(
+                "{tasks}async fn main() effects {{ Async, Clock, Console }} {{\n  {main}\n}}\n"
+            ),
+        )
+        .unwrap();
+        compare(dir, "tasks.shiki", false);
+    }
     fs::write(
         dir.join("stderr.shiki"),
         r#"async fn main() -> Result[Unit, String] effects { Async, Console } {

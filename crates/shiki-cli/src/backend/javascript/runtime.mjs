@@ -55,7 +55,8 @@ let entered = "0:0:0";
 function enter(parent, span) {
   if (parent.depth >= CALL_LIMIT) fail(span, "SHK-R005", "call depth limit exceeded");
   entered = span;
-  return { parent, depth: parent.depth + 1, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host, operations: parent.operations, span };
+  if (parent.scope !== undefined) tick(parent, span);
+  return { parent, depth: parent.depth + 1, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host, operations: parent.operations, scope: parent.scope, span };
 }
 function leave(parent, result) {
   entered = parent.span ?? "0:0:0";
@@ -121,11 +122,104 @@ let writeOutput = text => {
   else console.log(text.replace(/\n$/, ""));
 };
 function root() { return { depth: 0, workers: 1, emit: writeOutput }; }
+// Cancellation (ADR 0172). A task inside `Task.timeout`, `Task.select` or
+// `Task.join` runs in a scope: `{ parent, end, waiters }` for a deadline
+// or a group that stops at `end`, `{ parent, grace: true }` for a `defer`
+// cleanup, which gives the scopes outside it 250 ms more, as the
+// interpreter does. Code outside every scope never reads the clock.
+const GRACE = 250;
+const clock = () => performance.now();
+function limitOf(scope) {
+  let limit = Infinity, grace = 0;
+  for (let s = scope; s !== undefined; s = s.parent) {
+    if (s.grace) grace = GRACE;
+    else if (s.end !== undefined && s.end + grace < limit) limit = s.end + grace;
+  }
+  return limit;
+}
+function cancelled(ctx) {
+  return ctx.scope !== undefined && clock() >= limitOf(ctx.scope);
+}
+function check(ctx, span) {
+  if (cancelled(ctx)) fail(span, "SHK-R009", "task cancelled");
+}
+// Function entries and loop iterations in a scope. They read the clock
+// once in 64 ticks; a task resumed after an await checks at once.
+// Whether an async loop should let the event loop run other tasks.
+let ticks = 0;
+function tick(ctx, span) {
+  if ((++ticks & 63) !== 0) return false;
+  check(ctx, span);
+  return (ticks & 255) === 0;
+}
+const later = globalThis.setImmediate ?? (resume => setTimeout(resume, 0));
+async function pause(ctx, span) {
+  await new Promise(resume => later(resume));
+  check(ctx, span);
+}
+// The value of an awaited task, unless its scope was cancelled meanwhile.
+function resumed(ctx, value, span) {
+  check(ctx, span);
+  return value;
+}
+function cleaning(ctx) {
+  return ctx.scope === undefined ? ctx : { ...ctx, scope: { parent: ctx.scope, grace: true } };
+}
+// Resolves with true when the scope of `ctx` is cancelled, else with
+// false at `until`.
+function wait(ctx, until) {
+  return new Promise(resolve => {
+    const groups = [];
+    let timer;
+    const wake = () => {
+      clearTimeout(timer);
+      const now = clock(), limit = ctx.scope === undefined ? Infinity : limitOf(ctx.scope);
+      if (now >= limit || now >= until) {
+        for (const s of groups) s.waiters.delete(wake);
+        resolve(now >= limit);
+      } else timer = setTimeout(wake, Math.max(1, Math.ceil(Math.min(until, limit) - now)));
+    };
+    for (let s = ctx.scope; s !== undefined; s = s.parent)
+      if (s.waiters !== undefined) { s.waiters.add(wake); groups.push(s); }
+    wake();
+  });
+}
+function stop(scope) {
+  if (scope.end !== undefined) return;
+  scope.end = clock();
+  for (const wake of [...scope.waiters]) wake();
+}
+// A prepared task: a function with its evaluated arguments, or a group,
+// `Task.timeout` or `Task.all` (see `job` in lower.rs).
+async function runJob(ctx, [fn, args], span) {
+  check(ctx, span);
+  return resumed(ctx, await fn(ctx, ...args), span);
+}
+// `Task.timeout(ms, task)`: Ok(value) or Err("timeout") when the task did
+// not finish in time. Only the deadline of this scope becomes an Err.
+async function timeout(ctx, ms, job, span) {
+  if (ms < 0n) return variant("Err", ["negative timeout"], span);
+  const end = clock() + Number(ms);
+  let value, error;
+  try { value = await runJob({ ...ctx, scope: { parent: ctx.scope, end } }, job, span); }
+  catch (e) {
+    if (e?.code !== "SHK-R009") throw e;
+    error = e;
+  }
+  check(ctx, span);
+  if (clock() >= end) return variant("Err", ["timeout"], span);
+  if (error !== undefined) throw error;
+  return variant("Ok", [value], span);
+}
 // Jobs receive snapshots of all arguments. Buffer their Console output so
-// that completion order cannot reorder observable writes.
-async function join(ctx, jobs, span) {
+// that completion order cannot reorder observable writes. A failure stops
+// the other tasks of a join; the first task to finish stops the others of
+// a select, whose value is `(index, value)`.
+async function join(ctx, jobs, span, select = false) {
   const workers = jobs.length * ctx.workers;
   if (workers > 32) fail(span, "SHK-R005", "join worker limit exceeded");
+  const scope = { parent: ctx.scope, end: undefined, waiters: new Set() };
+  let first = -1;
   // Output streams in argument order (ADR 0166): the first unfinished task
   // writes through, later ones buffer until every task before them settles.
   const buffers = jobs.map(() => ""), done = jobs.map(() => false);
@@ -135,23 +229,38 @@ async function join(ctx, jobs, span) {
       try { echo(ctx, text, false, span); } catch (e) { written = e; }
     }
   };
-  const settle = i => {
+  const settle = (i, failed) => {
+    if (first < 0) first = i;
+    if (select || failed) stop(scope);
     done[i] = true;
     while (head < jobs.length && done[head]) {
       head++;
       if (head < jobs.length) { pass(buffers[head]); buffers[head] = ""; }
     }
   };
-  const settled = await Promise.allSettled(jobs.map(([fn, args], i) => {
+  const settled = await Promise.allSettled(jobs.map((job, i) => {
     const emit = text => { if (i === head) pass(text); else buffers[i] += text; };
-    return (async () => fn({ ...ctx, workers, emit }, ...args))().then(
-      value => { settle(i); return value; },
-      error => { settle(i); throw error; });
+    return runJob({ ...ctx, workers, emit, scope }, job, span).then(
+      value => { settle(i, false); return value; },
+      error => { settle(i, true); throw error; });
   }));
   if (written !== undefined) throw written;
-  const failure = settled.find(task => task.status === "rejected");
-  if (failure) throw failure.reason;
+  let failure;
+  settled.forEach((task, i) => {
+    if (task.status !== "rejected") return;
+    // A losing task stopped by the winner is no failure.
+    if (select && i !== first && task.reason?.code === "SHK-R009") return;
+    // A sibling observing cancellation must never hide the cause.
+    if (failure === undefined || failure?.code === "SHK-R009") failure = task.reason;
+  });
+  if (failure !== undefined) throw failure;
+  check(ctx, span);
+  if (select) return variant("@tuple", [BigInt(first), settled[first].value], span);
   return array(settled.map(task => task.value), span);
+}
+// `Task.zip`: a join whose results form a tuple (ADR 0166).
+async function zip(ctx, jobs, span) {
+  return variant("@tuple", [...await join(ctx, jobs, span)], span);
 }
 // `Task.all` (ADR 0170): groups of at most `limit` jobs, one after another.
 // `worker` makes the `[function, arguments]` job of an item just before
@@ -161,6 +270,7 @@ async function taskAll(ctx, items, limit, worker, span) {
   if (!(width >= 1 && width <= 32)) fail(span, "SHK-R005", "Task.all limit must be 1..32");
   const values = [];
   for (let start = 0; start < items.length; start += width) {
+    check(ctx, span);
     const jobs = [];
     for (const item of items.slice(start, start + width)) jobs.push(worker(item));
     values.push(...await join(ctx, jobs, span));
