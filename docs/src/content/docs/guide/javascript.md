@@ -100,7 +100,7 @@ console.log(await energy(Promise.resolve(3n), 4n));
 
 生成コードの中の `Int` の計算は、値が安全な整数の範囲にあるあいだは `number` で行い、範囲を超えると `BigInt` に切り替えます。結果とオーバーフローの検査は他の実行先と同じで、JavaScript との受け渡しでは常に `bigint` です（[ADR 0126](https://github.com/ks250206/shiki-lang/blob/main/specification/0126-javascript-integer-fast-path.md)）。
 
-呼び出しの深さの上限はインタプリタと同じ 10,000、値の入れ子の深さの上限は 1,000 です。`node` の既定のスタックでは単純な再帰でもおよそ 4,000 段で尽き、そのときは実行中の最も内側の関数（値の表示や `==` の途中なら、その式）の位置で `SHK-R005` になります。深い再帰が必要なら `node --stack-size=4000 app.mjs` のようにスタックを大きくします（[ADR 0129](https://github.com/ks250206/shiki-lang/blob/main/specification/0129-javascript-depth-limits.md)）。
+呼び出しの深さの上限（10,000）と値の入れ子の深さの上限（100,000）はインタプリタと同じです。`shiki run --target js` と、ビルドしたモジュールを `node app.mjs` でプログラムとして動かす場合は、256 MiB のスタックを持つワーカースレッドで `main` を動かすので、どちらの上限まで積んでもインタプリタと同じ結果になります。モジュールを `import` して公開関数を呼ぶ場合は呼び出し側のスタックで動くため、`node` の既定のスタックでは単純な再帰でもおよそ 4,000 段で尽きます。そのときは実行中の最も内側の関数（値の表示や `==` の途中なら、その式）の位置で `SHK-R005` になるか、公開関数の呼び出しが `RangeError` で失敗します。深い再帰が必要なら呼び出し側をワーカーで動かすか、`node --stack-size=4000 app.mjs` のようにスタックを大きくします（[ADR 0129](https://github.com/ks250206/shiki-lang/blob/main/specification/0129-javascript-depth-limits.md)、[ADR 0177](https://github.com/ks250206/shiki-lang/blob/main/specification/0177-javascript-program-stack.md)）。
 
 `async fn` の引数には値のほか `Promise` も渡せます。すべての引数が解決されると型と[事前条件](../contracts/)を検査して計算を始めます。戻り値は `Promise` です。引数の拒否や契約違反も拒否として伝わるので `try` と `await` で処理します。`Task.join` の結果は呼び出した順に並びます。
 

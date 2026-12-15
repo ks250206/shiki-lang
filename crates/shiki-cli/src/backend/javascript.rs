@@ -175,6 +175,21 @@ fn vlq(out: &mut String, delta: i64) {
     }
 }
 
+/// `shiki run --target js` runs `program.mjs` in a worker with the stack
+/// of `PROGRAM_STACK_MB` in runtime.mjs, where the interpreter's 10,000
+/// calls and 100,000 levels of values fit (ADR 0177). The program writes
+/// to the inherited descriptors directly, and neither thread opens
+/// `process.stdout` or `process.stderr`: Node would make a pipe
+/// non-blocking, and a large synchronous write would then fail with EAGAIN.
+const RUNNER: &str = r#"import { Worker } from "node:worker_threads";
+import { writeFileSync } from "node:fs";
+const worker = new Worker(new URL("./program.mjs", import.meta.url), {
+  argv: process.argv.slice(2), stdout: true, stderr: true,
+  resourceLimits: { stackSizeMb: 256 } });
+worker.on("error", e => { writeFileSync(2, String(e?.stack ?? e) + "\n"); process.exitCode = 1; });
+worker.on("exit", code => { process.exitCode ||= code; });
+"#;
+
 fn run(module: &Module, policy: Option<&str>, args: &[String]) -> Fallible<()> {
     let main = module
         .main
@@ -189,13 +204,15 @@ fn run(module: &Module, policy: Option<&str>, args: &[String]) -> Fallible<()> {
 import {{ writeFileSync }} from "node:fs";
 writeOutput = text => writeFileSync(1, text);
 writeError = text => writeFileSync(2, text);
-try {{ {main} }} catch (e) {{ console.error(overflow(e).message); process.exitCode = 1; }}
+try {{ {main} }} catch (e) {{ writeError(overflow(e).message + "\n"); process.exitCode = 1; }}
 "#,
         module.code
     );
     fs::write(&path, program).map_err(io)?;
+    let runner = dir.path().join("run.mjs");
+    fs::write(&runner, RUNNER).map_err(io)?;
     let mut node = Command::new("node");
-    node.arg(path);
+    node.arg(runner);
     if let Some(path) = policy {
         node.args(["--policy", path]);
     }
@@ -307,7 +324,7 @@ pub fn compile(
                 .collect();
             let shifted = json!(shifted);
             module.code.push_str(&format!(
-                "const $sources = {table};\nconst $shifted = {shifted};\nif (import.meta.main) {{ try {{ {main} }} catch (e) {{ reportFailure(e, $sources, $shifted); }} }}\n"
+                "const $sources = {table};\nconst $shifted = {shifted};\nif (import.meta.main) await asProgram(import.meta.url, async () => {{ try {{ {main} }} catch (e) {{ reportFailure(e, $sources, $shifted); }} }});\n"
             ));
         }
         output.map_or_else(|| input.with_extension("js"), Into::into)

@@ -79,6 +79,57 @@ fn built_module_forgets_dropped_channels() {
     assert_eq!(success(out), expected);
 }
 
+/// A built module run as a program by plain `node` runs `main` on a stack
+/// that holds the interpreter's depth limits, and reports the limit as
+/// `shiki run` does (#221, ADR 0177).
+#[test]
+fn built_module_runs_with_the_interpreter_depth_limits() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::copy(
+        root.join("crates/shiki-cli/tests/fixtures/depth-limits.shiki"),
+        dir.join("depth.shiki"),
+    )
+    .unwrap();
+    let expected = cli(dir, &["run", "depth.shiki"]);
+    assert_eq!(expected.status.code(), Some(1));
+    success(cli(
+        dir,
+        &["build", "depth.shiki", "--target", "js", "-o", "depth.mjs"],
+    ));
+    let out = Command::new("node")
+        .current_dir(dir)
+        .arg("depth.mjs")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.stdout, expected.stdout);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&expected.stderr)
+    );
+    // The worker writes to the descriptors itself: a failed write is the
+    // SHK-R006 of `shiki run`, not an exception of Node's stream.
+    let full = Command::new("node")
+        .current_dir(dir)
+        .arg("depth.mjs")
+        .stdout(
+            fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(full.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&full.stderr);
+    assert!(
+        stderr.starts_with("depth.shiki:") && stderr.contains("error[SHK-R006]"),
+        "{stderr}"
+    );
+}
+
 /// Updates of a `let mut` collection are in place once the local owns it,
 /// so loops that grow or overwrite it take linear time on Node.js too.
 #[test]
@@ -505,6 +556,12 @@ fn compare_execution_and_trap_spans() {
     );
     // Mutex, Semaphore and Atomic (ADR 0176).
     compare(&root, "crates/shiki-cli/tests/fixtures/locks.shiki", true);
+    // The interpreter's call and value depth limits (#221, ADR 0177).
+    compare(
+        &root,
+        "crates/shiki-cli/tests/fixtures/depth-limits.shiki",
+        false,
+    );
     let temp = tempdir().unwrap();
     let dir = temp.path();
     fs::write(
@@ -873,12 +930,13 @@ fn main() effects { Console } {
 fn closure_capture_depth_matches_the_interpreter_at_construction() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
-    // A capture-free closure plus 999 snapshots reaches the inclusive limit.
-    // A parameter that shadows the deep value must not capture it.
+    // A capture-free closure plus 99,999 snapshots reaches the inclusive
+    // limit of 100,000 (ADR 0117, ADR 0177). A parameter that shadows the
+    // deep value must not capture it.
     for expression in ["fn() { old() }", "fn() { fn() { old() } }", "[old]"] {
         let source = r#"fn main() effects { Console } {
   let mut f = fn() { 0 }
-  for _ in 0..<999 {
+  for _ in 0..<99999 {
     let old = f
     f = fn() { old() }
   }
@@ -896,18 +954,17 @@ fn closure_capture_depth_matches_the_interpreter_at_construction() {
                 &["run", "capture.shiki", "--target", target, "--format=json"],
             )
         };
-        // JavaScript limits value depth to 1,000; the interpreter allows
-        // 100,000 (ADR 0117, ADR 0129).
         let interpreter = run("interpreter");
-        assert_eq!(interpreter.stdout, b"42\nafter\n", "{expression}");
         let actual = run("js");
+        assert_eq!(actual.stdout, interpreter.stdout, "{expression}");
+        assert_eq!(actual.stderr, interpreter.stderr, "{expression}");
+        assert_eq!(actual.stdout, b"42\n", "{expression}");
         let diagnostic: Value = serde_json::from_slice(&actual.stderr).unwrap();
         assert_eq!(diagnostic["code"], "SHK-R005");
         assert_eq!(
             diagnostic["span"]["startByte"],
             source.rfind(expression).unwrap()
         );
-        assert_eq!(actual.stdout, b"42\n", "{expression}");
     }
 }
 
@@ -1144,7 +1201,7 @@ fn lazy_iterators_retain_the_depth_of_their_source() {
   let s: Set[Int] = Set.new()
   let range = 0..<2
   {seed}
-  for _ in 0..<998 {{
+  for _ in 0..<99998 {{
     let old = f
     f = fn() {{ old() }}
   }}
@@ -1161,11 +1218,11 @@ fn lazy_iterators_retain_the_depth_of_their_source() {
                 &["run", "iter.shiki", "--target", target, "--format=json"],
             )
         };
-        // JavaScript limits value depth to 1,000; the interpreter allows
-        // 100,000 (ADR 0117, ADR 0129).
+        // Both stop at the value depth limit of 100,000 (ADR 0177).
         let interpreter = run("interpreter");
-        assert_eq!(interpreter.stdout, b"before\nafter\n", "{source}");
         let actual = run("js");
+        assert_eq!(actual.stdout, interpreter.stdout, "{source}");
+        assert_eq!(actual.stderr, interpreter.stderr, "{source}");
         assert_eq!(actual.stdout, b"before\n", "{source} {actual:?}");
         let diagnostic: Value = serde_json::from_slice(&actual.stderr).unwrap();
         assert_eq!(diagnostic["code"], "SHK-R005");
@@ -1181,9 +1238,7 @@ fn lazy_iterators_retain_the_depth_of_their_source() {
 fn depth_checks_follow_evaluation_order_and_report_closure_call_sites() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
-    // `outcome` is JavaScript's trap; the interpreter's value depth limit
-    // exceeds JavaScript's 1,000 (ADR 0129), so it may get further
-    // (`reached`).
+    // `outcome` is JavaScript's trap and `reached` the interpreter's.
     let compare = |src: &str, outcome: Option<&str>, reached: Option<&str>| {
         fs::write(dir.join("limits.shiki"), src).unwrap();
         let run = |target| {
@@ -1239,9 +1294,11 @@ fn depth_checks_follow_evaluation_order_and_report_closure_call_sites() {
         None,
         Some("SHK-R007"),
     );
+    // The value depth limit is the interpreter's (ADR 0177): 999 nested
+    // iterators fail as in the interpreter, not by depth.
     compare(
         "fn main(){let mut xs=0..<2\nfor _ in 0..<999 {xs=xs.take(1)}\nlet v=xs.take(-1)}",
-        Some("SHK-R005"),
+        None,
         Some("SHK-R007"),
     );
     for terminal in ["last()", "reduce(fn(a: fn()->Int,b: fn()->Int){b})"] {

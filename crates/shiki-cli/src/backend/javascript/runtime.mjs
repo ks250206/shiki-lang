@@ -12,11 +12,38 @@ function reportFailure(e, sources, shifted = []) {
   // A moved copy of source text (ADR 0161) reports where the text is.
   const moved = shifted.find(([f, lo, hi]) => f === file && lo <= start && start <= hi);
   if (moved) start = start - moved[1] + moved[3];
-  const line = locate(sources, file, start, e.span) + e.message.slice(e.span.length) + "\n";
-  if (globalThis.process?.stderr) {
-    globalThis.process.stderr.write(line);
-    globalThis.process.exitCode = 1;
-  } else console.error(line.slice(0, -1));
+  writeError(locate(sources, file, start, e.span) + e.message.slice(e.span.length) + "\n");
+  if (globalThis.process) globalThis.process.exitCode = 1;
+}
+// The stack of the thread that runs a program, in MiB: the interpreter's
+// 10,000 calls and 100,000 levels of values fit (ADR 0177). The CLI runner
+// in javascript.rs uses the same size.
+const PROGRAM_STACK_MB = 256;
+// A built module run as a program by Node.js runs `main` in a worker with
+// that stack. The worker writes to the descriptors it shares with the
+// process, synchronously and in order, as `shiki run` does; neither thread
+// opens `process.stdout` or `process.stderr` (see RUNNER in
+// javascript.rs). Its exit code becomes the process's. Other hosts, and
+// threads the program did not start, run `main` on the current thread.
+async function asProgram(url, main) {
+  const node = globalThis.process?.release?.name === "node" && !globalThis.process.versions?.bun && !globalThis.Deno;
+  const threads = node ? await import("node:worker_threads") : undefined;
+  if (threads === undefined || !threads.isMainThread) {
+    if (threads?.workerData?.shikiProgram) {
+      const { writeFileSync } = await import("node:fs");
+      writeOutput = text => writeFileSync(1, text);
+      writeError = text => writeFileSync(2, text);
+    }
+    return main();
+  }
+  const worker = new threads.Worker(new URL(url), {
+    argv: process.argv.slice(2), workerData: { shikiProgram: true }, stdout: true, stderr: true,
+    resourceLimits: { stackSizeMb: PROGRAM_STACK_MB },
+  });
+  await new Promise(resolve => {
+    worker.on("error", e => { process.stderr.write(String(e?.stack ?? e) + "\n"); process.exitCode = 1; });
+    worker.on("exit", code => { process.exitCode ||= code; resolve(); });
+  });
 }
 // A RangeError from an exhausted engine stack becomes SHK-R005, at `span`
 // or else at the innermost active function.
@@ -43,14 +70,14 @@ function locate(sources, file, byte, fallback) {
   for (let k = before(wide, ([at]) => at < lines[row]); k < wide.length && wide[k][0] < byte; k++) extra += wide[k][1];
   return path + ":" + (row + 1) + ":" + (byte - lines[row] - extra + 1);
 }
-// Active calls share the interpreter's limit (ADR 0129). The engine's own
-// stack can run out first; `overflow` then reports SHK-R005 at the
+// Active calls and nested values share the interpreter's limits (ADR 0129,
+// 0177). A program runs on a stack where both fit (`asProgram`); on a
+// smaller one, such as a host that imports a built module, the engine's
+// stack can run out first, and `overflow` then reports SHK-R005 at the
 // innermost active function (`entered`, restored by `leave`) or, inside
-// display and equality, at the expression being evaluated. Values nest at
-// most VALUE_LIMIT deep, which display, equality and hashing reach by
-// recursion within the engine's default stack.
+// display and equality, at the expression being evaluated.
 const CALL_LIMIT = 10000;
-const VALUE_LIMIT = 1000;
+const VALUE_LIMIT = 100000;
 let entered = "0:0:0";
 function enter(parent, span) {
   if (parent.depth >= CALL_LIMIT) fail(span, "SHK-R005", "call depth limit exceeded");
@@ -812,16 +839,33 @@ function hashValue(v) {
 const interned = new Map();
 const internedCleanup = typeof FinalizationRegistry === "function"
   ? new FinalizationRegistry(text => { if (!interned.get(text)?.deref()) interned.delete(text); }) : undefined;
+// The structural key of a value, built in one array like `display`.
 function internKey(v) {
-  if (typeof v === "bigint") return "i" + v + ";";
-  if (typeof v === "boolean") return v ? "t;" : "f;";
-  if (typeof v === "string") return "s" + Array.from(v).length + ":" + v;
-  if (v === undefined) return "u;";
-  if (Array.isArray(v)) return "[" + v.map(internKey).join("") + "]";
-  if (v.tag !== undefined) return "v" + v.tag + "(" + v.fields.map(internKey).join("") + ")";
-  if (v.fields !== undefined)
-    return "r" + v.name + "{" + Object.keys(v.fields).sort(compare).map(k => k + "=" + internKey(v.fields[k])).join("") + "}";
-  return "?";
+  const out = [];
+  keyText(out, v);
+  return out.join("");
+}
+function keyText(out, v) {
+  if (typeof v === "bigint") out.push("i" + v + ";");
+  else if (typeof v === "boolean") out.push(v ? "t;" : "f;");
+  else if (typeof v === "string") out.push("s" + Array.from(v).length + ":" + v);
+  else if (v === undefined) out.push("u;");
+  else if (Array.isArray(v)) {
+    out.push("[");
+    for (const x of v) keyText(out, x);
+    out.push("]");
+  } else if (v.tag !== undefined) {
+    out.push("v" + v.tag + "(");
+    for (const x of v.fields) keyText(out, x);
+    out.push(")");
+  } else if (v.fields !== undefined) {
+    out.push("r" + v.name + "{");
+    for (const k of Object.keys(v.fields).sort(compare)) {
+      out.push(k + "=");
+      keyText(out, v.fields[k]);
+    }
+    out.push("}");
+  } else out.push("?");
 }
 function keyOf(v) {
   // Nominal values and tuples (ADR 0115) are interned by their structure.
@@ -1026,49 +1070,113 @@ function quoted(text, quote) {
 function nested(value, shape) {
   return typeof value === "string" ? quoted(value, shape === "c" ? "'" : '"') : display(value, shape);
 }
+// Display appends its pieces to one array: values may nest 100,000 deep
+// (ADR 0177), and joining each level's text again would take quadratic time.
 function display(value, shape) {
-  if (value === undefined) return "()";
-  if (typeof value === "function") return "<function>";
-  if (value instanceof ShikiCell) return "<Cell>";
-  if (value.handle !== undefined) return "<" + value.handle + ">";
-  if (typeof value === "number") return numberText(value);
-  if (typeof value !== "object") return String(value);
-  if (Array.isArray(value)) return "[" + value.map(x => nested(x, shape?.i)).join(", ") + "]";
-  if (value.enumSet !== undefined) return "EnumSet{" + enumSetItems(value, "").map(x => display(x)).join(", ") + "}";
-  if (value.enumMap !== undefined) return "EnumMap{" + value.variants.map((t, i) => variantName(t) + ": " + nested(value.values[i], shape?.i)).join(", ") + "}";
-  if (value.queue) return value.queue + display(queueItems(value), shape);
-  if (value.soa) return "Soa" + display(soaRows(value), shape);
+  const out = [];
+  showValue(out, value, shape);
+  return out.join("");
+}
+function showNested(out, value, shape) {
+  if (typeof value === "string") out.push(quoted(value, shape === "c" ? "'" : '"'));
+  else showValue(out, value, shape);
+}
+// `each(item, i)` appends one item; items are separated by ", ".
+function showItems(out, items, each) {
+  let i = 0;
+  for (const item of items) {
+    if (i) out.push(", ");
+    each(item, i++);
+  }
+}
+function showValue(out, value, shape) {
+  if (value === undefined) return out.push("()");
+  if (typeof value === "function") return out.push("<function>");
+  if (value instanceof ShikiCell) return out.push("<Cell>");
+  if (value.handle !== undefined) return out.push("<" + value.handle + ">");
+  if (typeof value === "number") return out.push(numberText(value));
+  if (typeof value !== "object") return out.push(String(value));
+  if (Array.isArray(value)) {
+    out.push("[");
+    showItems(out, value, x => showNested(out, x, shape?.i));
+    return out.push("]");
+  }
+  if (value.enumSet !== undefined) {
+    out.push("EnumSet{");
+    showItems(out, enumSetItems(value, ""), x => showValue(out, x));
+    return out.push("}");
+  }
+  if (value.enumMap !== undefined) {
+    out.push("EnumMap{");
+    showItems(out, value.variants, (t, i) => {
+      out.push(variantName(t) + ": ");
+      showNested(out, value.values[i], shape?.i);
+    });
+    return out.push("}");
+  }
+  if (value.queue) {
+    out.push(value.queue);
+    return showValue(out, queueItems(value), shape);
+  }
+  if (value.soa) {
+    out.push("Soa");
+    return showValue(out, soaRows(value), shape);
+  }
   if (value instanceof Map || value instanceof Set) {
     const map = value instanceof Map;
-    return (map ? "Map{" : "Set{") + iterable(value).map(k =>
-      nested(k, map ? shape?.k : shape?.i) + (map ? ": " + nested(value.get(k), shape?.i) : "")).join(", ") + "}";
+    out.push(map ? "Map{" : "Set{");
+    showItems(out, iterable(value), k => {
+      showNested(out, k, map ? shape?.k : shape?.i);
+      if (map) {
+        out.push(": ");
+        showNested(out, value.get(k), shape?.i);
+      }
+    });
+    return out.push("}");
   }
   if (value.unit !== undefined) {
     const x = value.value;
     const exponential = x !== 0 && Number.isFinite(x) && (Math.abs(x) < 1e-6 || Math.abs(x) >= 1e9);
     // A ratio of like quantities (unit One) is a plain number.
-    return (exponential ? x.toExponential().replace("e+", "e") : numberText(x)) + (value.unit === "One" ? "" : " " + value.unit);
+    return out.push((exponential ? x.toExponential().replace("e+", "e") : numberText(x)) + (value.unit === "One" ? "" : " " + value.unit));
   }
-  if (value.dtype) return displayTensor(value);
+  if (value.dtype) return out.push(displayTensor(value));
   if (value.tag) {
     // A struct-like variant shows its hidden payload struct `E@V` as `V { .. }` (ADR 0120).
     const key = value.tag === "@tuple" ? "" : value.tag.split("::").at(-1), name = variantName(key);
-    if (value.fields.length === 1 && value.fields[0]?.name?.split("::").at(-1).includes("@")) return display(value.fields[0], shape?.v?.[key]?.[0]);
+    if (value.fields.length === 1 && value.fields[0]?.name?.split("::").at(-1).includes("@")) return showValue(out, value.fields[0], shape?.v?.[key]?.[0]);
     const fields = shape?.v?.[key || "@tuple"];
-    return name + (value.fields.length ? "(" + value.fields.map((x, j) => nested(x, fields?.[j])).join(", ") + ")" : "");
+    out.push(name);
+    if (!value.fields.length) return;
+    out.push("(");
+    showItems(out, value.fields, (x, j) => showNested(out, x, fields?.[j]));
+    return out.push(")");
   }
   if (value.name) {
     // Exact numbers print as numbers: 12345, 3/4, 12.34.
-    if (exactKind(value)) return value.fields.canonical;
+    if (exactKind(value)) return out.push(value.fields.canonical);
     const name = value.name.split("::").at(-1).split("@").at(-1), keys = Object.keys(value.fields);
     // A newtype shows as its constructor call: `Id(3)` (ADR 0124).
-    if (keys.length === 1 && keys[0] === "@inner") return name + "(" + nested(value.fields["@inner"], shape?.f?.["@inner"]) + ")";
-    if (!keys.length) return name + " {}";
+    if (keys.length === 1 && keys[0] === "@inner") {
+      out.push(name + "(");
+      showNested(out, value.fields["@inner"], shape?.f?.["@inner"]);
+      return out.push(")");
+    }
+    if (!keys.length) return out.push(name + " {}");
     // A tuple struct shows as its constructor call: `P(1, 2)` (#216).
-    if ("0" in value.fields) return name + "(" + keys.map((_, i) => nested(value.fields[i], shape?.f?.[i])).join(", ") + ")";
-    return name + " { " + keys.sort(compare).map(k => k + ": " + nested(value.fields[k], shape?.f?.[k])).join(", ") + " }";
+    if ("0" in value.fields) {
+      out.push(name + "(");
+      showItems(out, keys, (_, i) => showNested(out, value.fields[i], shape?.f?.[i]));
+      return out.push(")");
+    }
+    out.push(name + " { ");
+    showItems(out, keys.sort(compare), k => {
+      out.push(k + ": ");
+      showNested(out, value.fields[k], shape?.f?.[k]);
+    });
+    return out.push(" }");
   }
-  return "<iterator>";
+  out.push("<iterator>");
 }
 
 // The sign of bits denotes signedness. Checked shifts discard shifted-out
