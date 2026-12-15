@@ -65,6 +65,24 @@ trait Measure[T] {
 }
 impl Measure[Array[Int]] for P {}
 impl Measure[String] for P {}
+// Each instance in a bound list constrains its own associated type.
+trait Swap[T] {
+  type Out
+  fn swap(self: Self, x: T) -> Self.Out
+}
+impl Swap[Int] for P {
+  type Out = Int
+  fn swap(self: Self, x: Int) -> Int { x + self.x }
+}
+impl Swap[String] for P {
+  type Out = String
+  fn swap(self: Self, x: String) -> String { x + "!" }
+}
+fn swapped[X: Swap[Int, Out = Int] + Swap[String, Out = String]](x: X) -> (Int, String) {
+  let a: Int = Swap[Int].swap(x, 1)
+  let b: String = Swap[String].swap(x, "s")
+  (a + 1, b + "?")
+}
 // The expected type picks an instance even when the result mentions the
 // receiver's own type arguments.
 trait Tag[T] {
@@ -174,5 +192,5 @@ fn main() effects { Console } {
   println((n.echo[String]("e"), n.twice[Bool](false), tagged, named))
   let loud = Loud { v: 0 }
   let sizes = (Measure[Array[Int]].size(p, [1, 2, 3]), Measure[String].size(p, "hello"))
-  println((loud.echo(3), Echo.echo(loud, 3), sizes))
+  println((loud.echo(3), Echo.echo(loud, 3), sizes, swapped(p)))
 }

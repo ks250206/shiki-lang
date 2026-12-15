@@ -3398,12 +3398,21 @@ impl<'a> Parser<'a> {
     ) -> Fallible<()> {
         let mut positional = 0;
         let mut named = false;
+        let first = equations.len();
         self.list("]", |p| {
             if p.token().kind == Kind::Ident && p.next_text() == "=" {
                 let item = p.name()?;
                 p.expect("=")?;
                 let ty = p.ty()?;
-                if equations
+                // Each instance of a generic trait (ADR 0161), such as
+                // `Conv[Int, Out = Int] + Conv[String, Out = String]`, has
+                // equalities of its own.
+                let seen = if positional > 0 {
+                    &equations[first..]
+                } else {
+                    &equations[..]
+                };
+                if seen
                     .iter()
                     .any(|e| e.param.text == param.text && e.interface.text == bound.text && e.item.text == item.text)
                 {

@@ -9,4 +9,4 @@
 (Some(7), ([true], [7]), (["y"], [7]))
 ("s", (2.5, 2.5), 'c', ("t", (true, true)))
 ("e", (false, false), (1, Wrap { inner: true }), ("s", Wrap { inner: 1 }))
-(6, 3, (3, 5))
+(6, 3, (3, 5), (3, "s!?"))
