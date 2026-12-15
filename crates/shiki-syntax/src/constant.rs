@@ -23,12 +23,63 @@ const MAX_STRING: usize = 1 << 20;
 /// constant, is a copy.
 const MAX_TEXT: usize = 1 << 24;
 
+/// Charges a copy of `value` against [`MAX_ELEMENTS`] and [`MAX_TEXT`].
+/// The walk stops as soon as a limit is passed, so a chain of doubling
+/// constants fails fast instead of growing.
+fn charge_copy(
+    value: &Constant,
+    span: Span,
+    elements: &mut usize,
+    text: &mut usize,
+) -> Fallible<()> {
+    fn walk(value: &Constant, elements: &mut usize, text: &mut usize) -> bool {
+        match value {
+            Constant::Literal(Literal::String(s)) => {
+                *text += s.len();
+                *text <= MAX_TEXT
+            }
+            Constant::Literal(_) => true,
+            Constant::Array(items) => {
+                *elements += items.len();
+                *elements <= MAX_ELEMENTS
+                    && items.iter().all(|(_, item)| walk(item, elements, text))
+            }
+        }
+    }
+    if walk(value, elements, text) {
+        Ok(())
+    } else if *elements > MAX_ELEMENTS {
+        Err(Diagnostic::new(
+            "SHK-C002",
+            span,
+            "array constants hold at most 65536 elements",
+        ))
+    } else {
+        Err(too_much_text(span))
+    }
+}
+
+/// Charges the copy of an imported constant that `pub import a.{NAME}`
+/// makes (ADR 0167) against the budgets of the package, before the copy.
+pub(super) fn charge_reexport(value: &Constant, span: Span) -> Fallible<()> {
+    let Spent {
+        mut elements,
+        mut text,
+        ..
+    } = spent();
+    let charged = charge_copy(value, span, &mut elements, &mut text);
+    spend(|s| (s.elements, s.text) = (elements, text));
+    charged
+}
+
 /// What the constants of the files of one package have spent so far
-/// against [`MAX_TEXT`], [`MAX_USE_ELEMENTS`] and [`MAX_USE_TEXT`]
+/// against [`MAX_ELEMENTS`], [`MAX_TEXT`], [`MAX_USE_ELEMENTS`] and
+/// [`MAX_USE_TEXT`]
 /// (ADR 0168): the files share these budgets, so splitting a program into
 /// many modules does not multiply them.
 #[derive(Clone, Copy, Default)]
 struct Spent {
+    elements: usize,
     text: usize,
     use_elements: usize,
     use_text: usize,
@@ -196,14 +247,14 @@ pub(super) fn evaluate(
         values: vec![None; pending.len()],
         active: vec![],
         imported,
-        elements: 0,
+        elements: spent().elements,
         text: spent().text,
     };
     let result = pending
         .iter()
         .enumerate()
         .try_for_each(|(i, c)| evaluator.constant(i, c.name.span).map(drop));
-    spend(|s| s.text = evaluator.text);
+    spend(|s| (s.elements, s.text) = (evaluator.elements, evaluator.text));
     result?;
     Ok(evaluator.values.into_iter().map(Option::unwrap).collect())
 }
@@ -349,31 +400,8 @@ impl Evaluator<'_> {
     /// The text of the copied Strings counts against [`MAX_TEXT`], so a
     /// long String copied into a chain of arrays fails before it is cloned.
     fn charge(&mut self, value: Constant, span: Span) -> Fallible<Constant> {
-        fn walk(value: &Constant, elements: &mut usize, text: &mut usize) -> bool {
-            match value {
-                Constant::Literal(Literal::String(s)) => {
-                    *text += s.len();
-                    *text <= MAX_TEXT
-                }
-                Constant::Literal(_) => true,
-                Constant::Array(items) => {
-                    *elements += items.len();
-                    *elements <= MAX_ELEMENTS
-                        && items.iter().all(|(_, item)| walk(item, elements, text))
-                }
-            }
-        }
-        if walk(&value, &mut self.elements, &mut self.text) {
-            Ok(value)
-        } else if self.elements > MAX_ELEMENTS {
-            Err(Diagnostic::new(
-                "SHK-C002",
-                span,
-                "array constants hold at most 65536 elements",
-            ))
-        } else {
-            Err(too_much_text(span))
-        }
+        charge_copy(&value, span, &mut self.elements, &mut self.text)?;
+        Ok(value)
     }
 
     /// Charges a String built by a literal or by `+` against [`MAX_TEXT`].

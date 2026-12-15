@@ -852,3 +852,58 @@ fn the_modules_of_a_package_share_the_budgets_of_constants() {
         assert!(parse(module).is_ok());
     }
 }
+
+#[test]
+fn copies_of_patterns_reexports_and_elements_are_bounded() {
+    // A String pattern of a default body is copied into every instance.
+    let mut source = format!(
+        "struct P {{}}\ntrait Bomb[T] {{\n  fn big(self: Self, s: String) -> Int {{\n    match s {{\n      \"{}\" => 1\n      _ => 0\n    }}\n  }}\n}}\n",
+        "x".repeat(1 << 20)
+    );
+    let one = format!("{source}fn main() {{}}\n");
+    for i in 0..70 {
+        source.push_str(&format!("struct X{i} {{}}\nimpl Bomb[X{i}] for P {{}}\n"));
+    }
+    source.push_str("fn main() {}\n");
+    assert!(parse(&one).is_ok());
+    let d = parse(&source).unwrap_err();
+    assert_eq!(d.code, "SHK-C002", "{d:?}");
+    assert!(
+        d.message.contains("instances of generic traits"),
+        "{}",
+        d.message
+    );
+    // `pub import base.{A}` copies A into each re-exporting module.
+    let base = format!(
+        "pub const S: String = \"{}\"\npub const A: Array[String] = [S, S, S, S, S, S, S, S]\n",
+        "x".repeat(1 << 20)
+    );
+    let d = load_package(
+        "import w1\nimport w2\nfn main() {}\n",
+        |_, path| (0, path.into()),
+        |_, name, _| {
+            Ok(if name == "base" {
+                base.clone()
+            } else {
+                "pub import base.{A}\n".into()
+            })
+        },
+    )
+    .unwrap_err();
+    assert_eq!(d.code, "SHK-C002", "{d:?}");
+    assert!(d.message.contains("16 MiB of text"), "{}", d.message);
+    // The elements of array constants count across the modules.
+    let module = format!(
+        "pub const A: Array[Int] = [{}]\n",
+        vec!["1"; 40_000].join(", ")
+    );
+    assert!(parse(&module).is_ok());
+    let d = load_package(
+        "import m1\nimport m2\nfn main() {}\n",
+        |_, path| (0, path.into()),
+        |_, _, _| Ok(module.clone()),
+    )
+    .unwrap_err();
+    assert_eq!(d.code, "SHK-C002", "{d:?}");
+    assert!(d.message.contains("65536 elements"), "{}", d.message);
+}

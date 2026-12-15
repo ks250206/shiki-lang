@@ -428,6 +428,9 @@ impl<F: FnMut(&mut Span)> Respan for F {
 fn respan_pattern(p: &mut Pattern, f: &mut impl Respan) {
     f.span(&mut p.span);
     match &mut p.kind {
+        // A String pattern is copied with its default body, like a String
+        // literal in an expression.
+        PatKind::Lit(l) => f.lit(l),
         PatKind::Bind(n) | PatKind::At(n, _) | PatKind::Variant(n, _) => f.span(&mut n.span),
         PatKind::Struct(n, fields, _) => {
             f.span(&mut n.span);

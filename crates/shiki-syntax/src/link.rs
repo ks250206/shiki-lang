@@ -342,7 +342,7 @@ impl Loader<'_> {
                 let dep = self.dependency(package, import)?;
                 meta.import(&import.alias.text, &self.libraries[&dep]);
                 for name in import.names.iter().filter(|n| n.public) {
-                    meta.reexport(&name.text, &self.libraries[&dep]);
+                    meta.reexport(name, &self.libraries[&dep])?;
                 }
                 aliases.insert(import.alias.text.clone(), dep);
             }

@@ -417,14 +417,18 @@ impl Context {
     /// constant `LIMIT` and the trait `Zero` of `library` as its own, so
     /// that a constant of a chain of re-exports still folds while parsing
     /// and a bound on the trait still takes a witness.
-    pub(super) fn reexport(&mut self, name: &str, library: &Library) {
-        if let Some((true, value)) = library.1.get(name) {
+    /// Each re-export copies the constant, so the copy counts against the
+    /// budgets of the package (ADR 0168).
+    pub(super) fn reexport(&mut self, name: &Name, library: &Library) -> Fallible<()> {
+        if let Some((true, value)) = library.1.get(&name.text) {
+            crate::constant::charge_reexport(value, name.span)?;
             self.reexported_consts
-                .insert(name.to_owned(), (true, value.clone()));
+                .insert(name.text.clone(), (true, value.clone()));
         }
-        if library.2.contains(name) {
-            self.reexported_traits.insert(name.to_owned());
+        if library.2.contains(&name.text) {
+            self.reexported_traits.insert(name.text.clone());
         }
+        Ok(())
     }
 
     /// Whether the module loader resolved this import alias.
