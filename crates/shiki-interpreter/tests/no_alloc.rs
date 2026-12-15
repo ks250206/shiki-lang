@@ -629,4 +629,44 @@ fn main() {{}}
         );
         assert_eq!(at, "get");
     }
+    // A trait-qualified call on a trait object runs the named trait's
+    // method, not the method of the trait the object names.
+    let objects = r#"
+trait A {
+  fn get(self: Self) -> Int
+}
+trait B: A {
+  @no_alloc
+  fn get(self: Self) -> Int
+}
+struct P { n: Int }
+impl A for P {
+  fn get(self: Self) -> Int { self.n }
+}
+impl B for P {
+  @no_alloc
+  fn get(self: Self) -> Int { self.n }
+}
+"#;
+    let src = format!(
+        "{objects}
+@no_alloc
+fn f(x: dyn B) -> Int {{ A.get(x) }}
+fn main() {{}}
+"
+    );
+    let (message, at) = rejected(&src);
+    assert!(message.contains("mark 'A.get' @no_alloc"), "{message}");
+    assert_eq!(at, "get");
+    let src = format!(
+        "{objects}
+@no_alloc
+fn f(x: dyn B) -> Int {{ B.get(x) }}
+fn main() effects {{ Console }} {{
+  let p: dyn B = P {{ n: 5 }}
+  println(f(p))
+}}
+"
+    );
+    assert_eq!(run(&src).unwrap(), "5\n");
 }

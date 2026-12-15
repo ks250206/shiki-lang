@@ -697,12 +697,15 @@ impl Walk<'_, '_> {
                 });
                 Some((format!("the type parameter {}", display_name(param)), found))
             }
-            Some(Ty::Dyn(interface, _)) => Some((
-                format!("the trait object dyn {}", display_name(interface)),
-                self.cx
-                    .trait_method(interface, &name.text)
-                    .map(|m| (interface, m)),
-            )),
+            // `A.get(x)` with `x: dyn B` runs `A.get`, whichever trait
+            // the object names.
+            Some(Ty::Dyn(interface, _)) => {
+                let t = chosen.unwrap_or(interface);
+                Some((
+                    format!("the trait object dyn {}", display_name(interface)),
+                    self.cx.trait_method(t, &name.text).map(|m| (t, m)),
+                ))
+            }
             _ => None,
         };
         if let Some((via, found)) = through {
