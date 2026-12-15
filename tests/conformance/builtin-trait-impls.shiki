@@ -322,6 +322,36 @@ impl Build for Int {
   }
 }
 
+// Names the checker types outside the prelude's table (`slice`, `collect`,
+// `flat_map`, `pad_start`, `pad_end`, `matmul`) are built in only on the
+// receivers that have them; on any other built-in type a trait may use them.
+trait Special {
+  fn slice(self: Self) -> Int
+  fn collect(self: Self) -> Int
+  fn flat_map(self: Self) -> Int
+  fn pad_start(self: Self) -> Int
+  fn pad_end(self: Self) -> Int
+  fn matmul(self: Self) -> Int
+}
+
+impl Special for Int {
+  fn slice(self: Self) -> Int { self + 1 }
+  fn collect(self: Self) -> Int { self + 2 }
+  fn flat_map(self: Self) -> Int { self + 3 }
+  fn pad_start(self: Self) -> Int { self + 4 }
+  fn pad_end(self: Self) -> Int { self + 5 }
+  fn matmul(self: Self) -> Int { self + 6 }
+}
+
+impl[T] Special for Array[T] {
+  fn slice(self: Self) -> Int { 0 }
+  fn collect(self: Self) -> Int { self.len() }
+  fn flat_map(self: Self) -> Int { self.len() * 2 }
+  fn pad_start(self: Self) -> Int { self.len() * 3 }
+  fn pad_end(self: Self) -> Int { self.len() * 4 }
+  fn matmul(self: Self) -> Int { self.len() * 5 }
+}
+
 fn main() effects { Console } {
   println((5.show(), 2.5.show(), true.shout(), "hi".show(), ().show()))
   println(([1, 2, 3].show(), Some(4).show(), Some([true]).shout()))
@@ -358,4 +388,7 @@ fn main() effects { Console } {
   let mut copied = values[0]
   copied = copied.push(2)
   println((values, copied))
+  println((1.slice(), 1.collect(), 1.flat_map(), 1.pad_start(), 1.pad_end(), 1.matmul()))
+  println(([1, 2].collect(), [1, 2].flat_map(), [1, 2].pad_start(), [1, 2].pad_end(), [1, 2].matmul()))
+  println(([1, 2].slice(0, 1), "ab".pad_start(4, "-"), [1, 2].iter().collect()))
 }

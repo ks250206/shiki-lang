@@ -397,7 +397,7 @@ impl Checker<'_> {
             Ty::Resource(_) | Ty::Shared(..) => true,
             _ => {
                 crate::prelude::signature(ty, method, |_| Ty::Unit).is_some()
-                    || matches!(method, "flat_map" | "pad_start" | "pad_end" | "matmul")
+                    || super::builtin_special(ty, method)
             }
         }
     }

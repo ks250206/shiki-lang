@@ -343,18 +343,21 @@ fn located(program: &Program, mut d: Diagnostic) -> Diagnostic {
 /// source trait's method of the same name does not hide (ADR 0174).
 fn builtin_inherent(ty: &Ty, method: &str) -> bool {
     crate::prelude::signature(ty, method, |_| Ty::Unit).is_some()
-        || matches!(
-            method,
-            "to_string"
-                | "into"
-                | "try_into"
-                | "slice"
-                | "collect"
-                | "flat_map"
-                | "pad_start"
-                | "pad_end"
-                | "matmul"
-        )
+        || matches!(method, "to_string" | "into" | "try_into")
+        || builtin_special(ty, method)
+}
+
+/// Built-in methods the checker types outside the prelude's table, on the
+/// receivers that have them. On any other built-in type the name is free
+/// for a source trait's method (ADR 0174).
+pub(crate) fn builtin_special(ty: &Ty, method: &str) -> bool {
+    match method {
+        "slice" => matches!(ty, Ty::Array(_) | Ty::Sized(..) | Ty::String),
+        "collect" | "flat_map" => matches!(ty, Ty::Iterator(_)),
+        "pad_start" | "pad_end" => *ty == Ty::String,
+        "matmul" => matches!(ty, Ty::Sized(..)) || ty.shape().is_some(),
+        _ => false,
+    }
 }
 
 fn hole_error(hole: &Hole) -> Diagnostic {

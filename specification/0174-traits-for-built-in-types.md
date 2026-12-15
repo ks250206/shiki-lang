@@ -63,7 +63,7 @@ Rust と同じく、`impl Trait for Type` は、トレイトか型のどちら�
 
 ### メソッドの解決
 
-- 組み込みの型の値に対する `5.show()` は、そのトレイトのメソッドを呼ぶ。組み込みの型がすでに同じ名前のメソッドを持つ（`"abc".len()`、`[1].is_empty()`、`to_string`・`into` などの標準のメソッドを含む）ときは組み込みのメソッドが優先する。固有のメソッドが優先する [ADR 0160](0160-same-named-trait-methods.md) と同じ規則で、トレイトのメソッドは `Measure.len("abc")`、制約 `T: Measure`、`dyn Measure` から呼ぶ。2 つのトレイトが同じ名前を宣言したときの曖昧さの診断と、期待される型による総称のトレイトの選択も ADR 0160・ADR 0161 と同じである。
+- 組み込みの型の値に対する `5.show()` は、そのトレイトのメソッドを呼ぶ。組み込みの型がすでに同じ名前のメソッドを持つ（`"abc".len()`、`[1].is_empty()`、`to_string`・`into` などの標準のメソッドを含む）ときは組み込みのメソッドが優先する。型検査器が標準の表の外で型を付けるメソッド（`slice`・`collect`・`flat_map`・`pad_start`・`pad_end`・`matmul`）も、それを持つ型（`slice` は `Array`・`String`・`Vector`/`Matrix`、`collect`・`flat_map` は `Iterator`、`pad_start`・`pad_end` は `String`、`matmul` はテンソルと `Vector`/`Matrix`）でだけ優先し、ほかの組み込みの型ではトレイトのメソッドがその名前を使える（`1.slice()`）。固有のメソッドが優先する [ADR 0160](0160-same-named-trait-methods.md) と同じ規則で、トレイトのメソッドは `Measure.len("abc")`、制約 `T: Measure`、`dyn Measure` から呼ぶ。2 つのトレイトが同じ名前を宣言したときの曖昧さの診断と、期待される型による総称のトレイトの選択も ADR 0160・ADR 0161 と同じである。
 - 制約 `T: Show`、`dyn Show`、トレイトの既定の実装の中の `self.show()` は、値の実装を実行時に選ぶ。組み込みの型は、型パラメータの制約、`impl` の制約（`impl[T: Show] Show for Array[T]` の `T`）、`dyn` への変換で、そのトレイトを実装していれば制約を満たす。
 - `self` のない関連関数は `Int.zero()`・`Array.zero()` と型の名前で呼び、`T.zero()` は従来の型記述子（[ADR 0149](0149-trait-associated-functions-and-bound-equalities.md)）で選ぶ。関連型（`type Item = Int`）とメソッド固有の型引数（`1.pick[Bool](true)`）も使える。
 - 自分のトレイトを他のモジュールの型に実装したとき、非公開のトレイトのメソッドは `impl` を書いたモジュールから呼べる。
@@ -100,6 +100,6 @@ JavaScript の実行時は `Int` と固定幅整数をどれも幅のない `Big
 
 ## 試験
 
-- `tests/conformance/builtin-trait-impls.shiki` で、スカラー・固定幅整数・`Unit`・`Array`・`Option`・`Result`・`Map`・`Set`・2 要素と 3 要素のタプル・構造体への実装、値・制約・`dyn`・`Show.show(x)`・既定の実装・親トレイトからの呼び出し、組み込みのメソッドの優先、整数の幅ごとと `Char`・`String` の静的な呼び出し、`Int.zero()` と `T.zero()`（タプルを含む）、総称のトレイト、関連型、メソッドの型引数を、インタープリター、ネイティブ、WASM（`crates/shiki-cli/tests/backends.rs`）と JavaScript（`crates/shiki-cli/tests/javascript.rs`）で照合する。
+- `tests/conformance/builtin-trait-impls.shiki` で、スカラー・固定幅整数・`Unit`・`Array`・`Option`・`Result`・`Map`・`Set`・2 要素と 3 要素のタプル・構造体への実装、値・制約・`dyn`・`Show.show(x)`・既定の実装・親トレイトからの呼び出し、組み込みのメソッドの優先と、それを持たない型でのトレイトのメソッド（`1.slice()`・`[1, 2].collect()`）、整数の幅ごとと `Char`・`String` の静的な呼び出し、`Int.zero()` と `T.zero()`（タプルを含む）、総称のトレイト、関連型、メソッドの型引数を、インタープリター、ネイティブ、WASM（`crates/shiki-cli/tests/backends.rs`）と JavaScript（`crates/shiki-cli/tests/javascript.rs`）で照合する。
 - `crates/shiki-interpreter/tests/builtin_traits.rs` で、他のモジュールの型への実装、孤児規則と固有の `impl`・型引数の数・対象外の型・重なりの診断、区別できない型を制約・`dyn`・`impl` の制約・既定の実装・親トレイトを通して使う場合の診断を確かめる。
 - `tests/compile-fail/` の `orphan_standard_trait.shiki`・`inherent_builtin.shiki`・`builtin_trait_overlap.shiki`・`builtin_trait_indistinct.shiki` が SHK-T007 になることを確かめる。
