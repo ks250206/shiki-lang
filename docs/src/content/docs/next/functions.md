@@ -43,7 +43,7 @@ fn main() effects { Console } {
 
 `empty[Int]().push("5")` は型エラーです。型引数を明示しても、型変換は行いません。`x |> first[Int](y)` のようにパイプでも指定できます。関数を入れた配列 `fs` に対する `fs[i](x)` は、これまでどおり添字 `i` の関数を呼び出します。
 
-呼び出さずに `id[String]` と書くと、型を決めた関数を値として使えます。型引数を 1 つ持つ関数に限ります。メソッドは `b.map[String](f)` のようにメソッドの名前の後に、自身の型引数を 1 つだけ書けます。`impl` の型引数は型の名前の後に書き、`Box[U8].of(200)` や `Pair[String].default()` のように関連関数を呼びます。
+呼び出さずに `id[String]` や `pair[U8, String]` と書くと、型を決めた関数を値として使えます。メソッドは `b.map[String](f)` のようにメソッドの名前の後に、メソッド自身の型引数を書きます。`impl` の型引数は型の名前の後に書き、`Box[U8].of(200)` や `Pair[Int, String].of(1, "a")` のように関連関数を呼びます。
 
 ```shiki
 struct Box[T] { v: T }
@@ -66,7 +66,26 @@ fn main() effects { Console } {
 ("値", Box { v: "200 個" }, [1, 2])
 ```
 
-標準の型のメソッド（`xs.iter().map[String](f)`）には型引数を書けません。クロージャーの引数の型か、束縛の型注釈で決めます（[ADR 0150](https://github.com/ks250206/shiki-lang/blob/main/specification/0150-explicit-type-arguments-and-builder-hints.md)）。
+型引数はすべて書くか、すべて省略します。一部だけ書くこと（`pair[Int](1, "a")`）や、`_` で推論に任せること（`pair[_, String]`）はできず、`pair takes 2 type arguments, found 1` のように数を示す `SHK-T002` になります。角括弧の中がすべて型で、左側が総称の関数・型・メソッドのときだけ型引数です。それ以外の `a[i, j]` は添字で、配列の添字は 1 つの式なので、配列の配列は `a[i][j]` と書きます。
+
+標準の型のメソッドにも、メソッド自身の型引数を書けます。`map` なら変換後の型、`fold` なら畳み込む値の型です。書いた型は検査に使われ、`[1].iter().map[String](fn(x) { x })` は型エラーです。
+
+```shiki
+fn main() effects { Console } {
+  let xs = [1, 2, 3]
+  let words = xs.iter().map[String](fn(x) { x.to_string() }).collect()
+  let total = xs.iter().fold[U8](250, fn(acc, x) { acc.wrapping_add(x.to_u8().unwrap()) })
+  let half = Some(4).map[F64](fn(x) { x.to_f64() / 8.0 })
+  let r: Result[Int, Int] = Err(7)
+  println((words, total, half, r.map_err[String](fn(code) { "code " + code.to_string() })))
+}
+```
+
+```text title="実行結果"
+(["1", "2", "3"], 0, Some(0.5), Err("code 7"))
+```
+
+型引数を省略したときは、これまでどおりクロージャーの引数の型や束縛の型注釈から推論します（[ADR 0150](https://github.com/ks250206/shiki-lang/blob/main/specification/0150-explicit-type-arguments-and-builder-hints.md)、[ADR 0169](https://github.com/ks250206/shiki-lang/blob/main/specification/0169-type-argument-lists-and-standard-methods.md)）。
 
 ## 関数を引数にする
 

@@ -61,9 +61,13 @@ fn main() effects { Console } {
 
 ### `pub import` は見送り、理由を示す
 
+（名前を選ぶ形の `pub import` は [ADR 0167](0167-selective-reexports.md) で採用した。）
+
 選んだ名前の再公開には、モジュールの公開表に「別のモジュールの名前を指す項目」を加え、名前解決、関連関数、列挙子、定数、マクロ、関連関数を持つトレイト（ADR 0149 の型記述子）のすべての経路で辿る必要がある。今回は見送り、`pub import` を「`pub import` (re-exporting imported names) is not supported yet; importers import the original module, or wrap the item in a pub fn or pub type alias」（SHK-P001）とする。型は `pub type Point = geo.Point` の別名で公開できる。
 
 ### 配列の定数は採用しない
+
+（[ADR 0168](0168-array-constants.md) で置き換えた。使う場所ごとに配列を一度だけ作る。）
 
 定数は使う場所でリテラルに置き換わる（[ADR 0099](0099-syntax-completion.md)）。配列を置き換えると、使うたびに新しい配列を作ることになり、`const` が「一度だけ計算した値」に見えることと合わない。共有される配列（使うたびに同じ値）にするには、定数を実行時の値として各バックエンドで初期化する仕組みが要る。関数 `fn levels() -> Array[Int] { [1, 2, 4] }` か `let` で十分に書けるので採用しない。`const XS: Array[Int] = ...` の診断に「for an array, declare a function (`fn xs() -> ... { [...] }`) or a local `let`」を加えた。
 
@@ -78,8 +82,8 @@ Issue #192 の項目の多くは既存の変更で直っていた。残りとし
 ## 見送った項目
 
 - `pub import`（上記）。
-- 2 つ以上の型引数を角括弧の中に並べる式（`pair[Int, String]` を値として使う、`Pair[Int, String].of(...)`）。
-- 標準の型のメソッドの型引数。
+- 2 つ以上の型引数を角括弧の中に並べる式（`pair[Int, String]` を値として使う、`Pair[Int, String].of(...)`）。[ADR 0169](0169-type-argument-lists-and-standard-methods.md) で採用した。
+- 標準の型のメソッドの型引数。ADR 0169 で採用した。
 - 他のモジュールの型を修飾したままの `geo.Box[Int].of(3)`。
 
 ## 検証

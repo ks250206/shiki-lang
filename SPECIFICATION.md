@@ -72,7 +72,9 @@ Shiki は、MoonBit に着想を得た静的型付き・式指向の汎用言語
 ~~~ebnf
 program       = [ module_decl ], { import_decl | declaration | sep } ;
 module_decl   = "module", path, sep ;
-import_decl   = "import", path, ( [ "as", ident ] | ".", "{", ident, { ",", ident }, [ "," ], "}" ), sep ;
+import_decl   = "import", path, ( [ "as", ident ] | ".", name_list ), sep
+              | "pub", "import", path, ".", name_list, sep ;   (* 再公開 *)
+name_list     = "{", ident, { ",", ident }, [ "," ], "}" ;
 path          = ident, { ".", ident } ;
 declaration   = { attribute }, [ "pub" ],
                 ( fn_decl | struct_decl | enum_decl | type_decl
@@ -122,7 +124,8 @@ assignment    = ident, { ".", ( ident | integer_literal ) | "[", expr, "]" },
 expr          = prefix_expr, { infix_op, prefix_expr } ;
 prefix_expr   = { "-" | "!" | "~" | "await" }, postfix_expr ;
 postfix_expr  = primary, { "(" , [ args ], ")" | ".", ident
-                        | "[", expr, "]" | "?" } ;
+                        | "[", expr, "]" | "[", type, { ",", type }, "]"
+                        | "?" } ;   (* 型の並びは総称の関数・型・メソッドの後だけ *)
 primary       = literal | path | tuple | array | struct_literal | block
               | if_expr | match_expr | loop_expr | closure | hole | quantifier
               | "break", [ label ], [ expr ] | "continue", [ label ]
@@ -162,7 +165,7 @@ sep           = ";" | NEWLINE | "," ;
 
 `if let P = v && c` と `while let P = v && c` は、値の後の最初の `&&` 以降を、パターンで束縛した名前が見えるガードとして読む。添字 `xs[lo..<hi]`・`xs[lo..=hi]` は配列と文字列の部分列で、範囲外は実行時エラーになる。`struct P(Int, Int)` のフィールド名は `0`、`1`、…で、`P(1, 2)` が構築、`P(x, y)` がパターンになる。`struct U` はフィールドのない構造体で、`U` が値とパターンになる。関数本体の `const` はそのブロックの終わりまで有効な定数である（[ADR 0140](specification/0140-positional-structs-slices-and-selective-imports.md)）。
 
-EBNF の `prefix_expr` と `infix_op` は precedence parser によって解釈し、`proof_block` 等は別途詳細化する。型引数を明示した呼び出し `f[T](x)` は名前解決と文脈型で添字と区別し、曖昧な場合はエラーにする。同じ規則で、総称関数の値 `id[String]`、利用者の型のメソッドの型引数 `b.map[String](f)`、型引数を付けた型の関連関数 `Box[U8].of(200)` を書ける（[ADR 0150](specification/0150-explicit-type-arguments-and-builder-hints.md)）。必要なら専用構文に改訂する（TBD）。構造体リテラルとブロックの曖昧性は条件式の文脈制限または括弧で解消する。
+EBNF の `prefix_expr` と `infix_op` は precedence parser によって解釈し、`proof_block` 等は別途詳細化する。型引数を明示した呼び出し `f[T](x)` は名前解決と文脈型で添字と区別し、曖昧な場合はエラーにする。同じ規則で、総称関数の値 `id[String]`、利用者の型のメソッドの型引数 `b.map[String](f)`、型引数を付けた型の関連関数 `Box[U8].of(200)` を書ける（[ADR 0150](specification/0150-explicit-type-arguments-and-builder-hints.md)）。型引数はカンマで区切って複数書け（`pair[Int, String](1, "a")`、`let g = pair[Int, String]`、`Pair[Int, String].of(1, "a")`、`p.map2[A, B](f, g)`）、すべて書くかすべて省略する。`_` は型引数に書けない。角括弧の中がすべて型で、左側が総称の関数・型・メソッドのときだけ型引数の並びで、それ以外の `a[i, j]` は添字として 1 つの式を要求する。標準の型のメソッドにもメソッド自身の型引数を書け（`xs.iter().map[String](f)`、`fold[Int](0, f)`、`opt.map[Int](f)`、`res.map_err[String](f)`）、書いた型で検査する（[ADR 0169](specification/0169-type-argument-lists-and-standard-methods.md)）。必要なら専用構文に改訂する（TBD）。構造体リテラルとブロックの曖昧性は条件式の文脈制限または括弧で解消する。
 
 v0.2 開発版で利用できる関数の型パラメータ、クロージャ、配列の添字と組込みメソッドのサブセットは [ADR 0002](specification/0002-typed-map.md) に記載する。複数ファイルの名前解決、公開範囲、メソッド、`[T: Trait]` 制約は [ADR 0003](specification/0003-modules-traits-playground.md) に従う。開発版では `import` を宣言の前にまとめ、単体ファイルの場合は実行の起点となるファイルのディレクトリからパスを解決する。パッケージ単位の解決は第12節による。
 
@@ -211,7 +214,7 @@ if、match、ブロックは式。両分岐の型が一致するか Never から
 
 `if let PAT = EXPR` は値を一度評価して `PAT` と照合する。束縛は成功したブロックでのみ有効。失敗時には `else` を選び、省略時には `Unit` を返す。`while let` は反復ごとに再評価し、不一致で終了する。通常の `match` と同じ移動検査を行い、反復による外側のアフィン値の重複消費は認めない。
 
-`'名前: for ...` のようにループにラベルを付けると、`break '名前` と `continue '名前` は外側のそのループを対象にする（同じ名前なら内側が優先。関数・クロージャー・`defer` の境界は越えない）。`p | q` の or パターンはどの選択肢でも同じ名前を同じ型で束縛する。構造体のパターン `P { x, y: 0, .. }`、整数・文字の範囲のパターン `1..=9`・`'a'..<'z'`、配列のパターン `[first, ..rest]`・`[.., last]`、`名前 @ パターン`、書き換えられる束縛 `mut x` を、`match`・`if let`・`while let`・let-else・`let`・`for` のどこでも使える。網羅性は構造体を唯一の構築子、配列を長さで分けた構築子として調べ、範囲とリテラルだけでは網羅しない（[ADR 0118](specification/0118-patterns.md)）。関数とクロージャーの引数には必ず一致するパターン（`fn f((a, b): (Int, Int))`、`fn(P { x, .. }) { x }`、`mut n: Int`）を書ける（[ADR 0118](specification/0118-patterns.md)）。`let パターン = 値 else { ... }` は一致しなければ発散するブロックを実行し、一致すればパターンの名前をブロックの残りで使える。期待される関数型がある位置のクロージャーは `fn(x) { x + 1 }` のように引数の型を省略できる。`[pub] const 名前: 型 = 式` は `Int`・`F64`・`Bool`・`Char`・`String`・固定幅整数の定数で、コンパイル時に評価し、式とパターンでリテラルに置き換える（[ADR 0099](specification/0099-syntax-completion.md)）。最上位のほか、ブロックの中にも書け、その場合はブロックの終わりまで有効（[ADR 0140](specification/0140-positional-structs-slices-and-selective-imports.md)）。
+`'名前: for ...` のようにループにラベルを付けると、`break '名前` と `continue '名前` は外側のそのループを対象にする（同じ名前なら内側が優先。関数・クロージャー・`defer` の境界は越えない）。`p | q` の or パターンはどの選択肢でも同じ名前を同じ型で束縛する。構造体のパターン `P { x, y: 0, .. }`、整数・文字の範囲のパターン `1..=9`・`'a'..<'z'`、配列のパターン `[first, ..rest]`・`[.., last]`、`名前 @ パターン`、書き換えられる束縛 `mut x` を、`match`・`if let`・`while let`・let-else・`let`・`for` のどこでも使える。網羅性は構造体を唯一の構築子、配列を長さで分けた構築子として調べ、範囲とリテラルだけでは網羅しない（[ADR 0118](specification/0118-patterns.md)）。関数とクロージャーの引数には必ず一致するパターン（`fn f((a, b): (Int, Int))`、`fn(P { x, .. }) { x }`、`mut n: Int`）を書ける（[ADR 0118](specification/0118-patterns.md)）。`let パターン = 値 else { ... }` は一致しなければ発散するブロックを実行し、一致すればパターンの名前をブロックの残りで使える。期待される関数型がある位置のクロージャーは `fn(x) { x + 1 }` のように引数の型を省略できる。`[pub] const 名前: 型 = 式` は `Int`・`F64`・`Bool`・`Char`・`String`・固定幅整数の定数で、コンパイル時に評価し、式とパターンでリテラルに置き換える（[ADR 0099](specification/0099-syntax-completion.md)）。型は、それらを要素とする（入れ子の）配列 `Array[Int]`・`Array[Array[U8]]` でもよく、初期化式は配列リテラルと定数式から成り、要素を 1 つ以上含む。配列の定数は使う場所で配列リテラルになり、どこで使っても同じ値で、代入できない。各バックエンドは使う場所ごとに一度だけ配列を作る。パターンには書けない（[ADR 0168](specification/0168-array-constants.md)）。最上位のほか、ブロックの中にも書け、その場合はブロックの終わりまで有効（[ADR 0140](specification/0140-positional-structs-slices-and-selective-imports.md)）。
 
 `break` は最内のループを抜ける。`break expr` は `loop` だけに使え、`expr` はクリーンアップより前に一度評価する。値のない `break` は `Unit`、脱出しない `loop` は `Never`。選択された関数を静的に検証するとき、`if let` は `match` と同様に扱う。`while let`、`loop`、`**` と下記の追加メソッドは検証対象外で、`unknown` と式の位置を返す。
 
@@ -332,7 +335,7 @@ fn main() effects { Console } {
 - 値の構造的な表示（`println`・`print`・`eprintln`・`to_string()`・`@derive(Display)`・失敗した `assert` の値）では、最上位の `String` と `Char` は中身をそのまま出し、配列・Map・Set・キュー・タプル・構造体・列挙型の中の `String` は `"…"`、`Char` は `'…'` で囲み、`\`・引用符・改行などの制御文字をエスケープする（`println(["a,b", "c"])` は `["a,b", "c"]`、`println(Some('x'))` は `Some('x')`。[ADR 0121](specification/0121-nested-string-display.md)）。
 - `format` の `{}` と `to_string()` は `println` で表示できるすべての値を受け付ける。欄は `{位置:[[埋め文字]揃え][+][#][0][幅][桁区切り][.桁数][種類]}` で、位置は番号か名前（リテラルの書式で変数や定数を指す `{total}`）、幅と桁数は引数から取れる（`{:1$}`、`{:.digits$}`）。種類 `?` は入れ子の表示を最上位で示すデバッグ表示、`g`・`G` は有効数字の表記、桁区切りは `,` と `_`（[ADR 0123](specification/0123-format-every-value.md)）。
 - パッケージはバージョン管理単位、モジュールは名前解決単位、名前空間はドット区切り。ファイルとモジュールの対応は src/foo/bar.shiki → foo.bar を既定にする。循環 import は初期版で禁止。値初期化は依存グラフで決まり、トップレベル副作用は原則禁止。const のみコンパイル時評価。
-- import は明示的。prelude を最小化（基本型、Option/Result、基本トレイト等）。名前衝突は明示修飾または as で解消。グロブ import は限定的または lint。
+- import は明示的。prelude を最小化（基本型、Option/Result、基本トレイト等）。名前衝突は明示修飾または as で解消。グロブ import は限定的または lint。`import パス.{名前, ...}` は選んだ名前を修飾なしで使えるようにし（[ADR 0140](specification/0140-positional-structs-slices-and-selective-imports.md)）、`pub import パス.{名前, ...}` は選んだ `pub` の名前をこのモジュールの公開する名前にもする。再公開した名前は元の宣言と同じ実体（同じ型・同じ関数）で、連鎖とパッケージをまたぐ再公開もでき、言語サーバーと `shiki doc` は元の宣言を示す。モジュール全体・グロブ・`as` の再公開は書けず、宣言や他の import と重なる名前は SHK-N002、非公開の名前は SHK-N004 になる（[ADR 0167](specification/0167-selective-reexports.md)）。
 - コンパイル時評価 `comptime`（0049）は純粋・停止性制限付き。型付き・衛生的マクロは AST と型情報の公式 API を使用し、名前捕捉や arbitrary IO を既定禁止。マクロ展開元の source span を追跡する。文字列置換マクロは採用しない。
 
 ## 5. 実行意味論とメモリ
