@@ -168,6 +168,19 @@ fn describe[C: Container](c: C) -> String {
 
 fn product(c: dyn Container) -> Int { c.fold(1, fn(a, x) { a * x }) }
 
+// A default body passes its type parameter on as an explicit type argument
+// of a method (ADR 0150); each instance gets its own argument.
+struct Helper {}
+impl Helper {
+  fn id[U](self: Helper, x: U) -> U { x }
+}
+trait Keep[T] {
+  fn keep(self: Self, x: T) -> T { Helper {}.id[T](x) }
+  fn boxed(self: Self, x: T) -> Option[T] { Helper {}.id[Option[T]](Some(x)) }
+}
+impl Keep[Int] for P {}
+impl Keep[String] for P {}
+
 fn main() effects { Console } {
   let p = P { x: 1, y: 2 }
   let text: String = p.conv()
@@ -193,4 +206,7 @@ fn main() effects { Console } {
   let loud = Loud { v: 0 }
   let sizes = (Measure[Array[Int]].size(p, [1, 2, 3]), Measure[String].size(p, "hello"))
   println((loud.echo(3), Echo.echo(loud, 3), sizes, swapped(p)))
+  let kept: Int = p.keep(3)
+  let wrapped: Option[String] = p.boxed("w")
+  println((kept, Keep[String].keep(p, "k"), wrapped))
 }

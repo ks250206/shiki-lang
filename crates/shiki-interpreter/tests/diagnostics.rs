@@ -767,6 +767,26 @@ fn messages_name_the_written_construct() {
     );
 }
 
+// A default body copied into a later instance keeps its `i64` suffixes, so
+// the result does not depend on the order of the instances (ADR 0161).
+#[test]
+fn moved_default_bodies_keep_integer_suffixes() {
+    let decl = "trait Z[T] {\n  fn zero(self: Self, x: T) -> Bool { x == 0i64 }\n}\nstruct P {}\n";
+    for impls in [
+        "impl Z[Int] for P {}\nimpl Z[U8] for P {}\n",
+        "impl Z[U8] for P {}\nimpl Z[Int] for P {}\n",
+    ] {
+        let src = format!("{decl}{impls}fn main() {{}}\n");
+        let error = message(&src);
+        assert_eq!(error.0, "SHK-T001", "{impls}");
+        assert!(
+            error.1.contains("expected U8, found Int"),
+            "{impls}: {}",
+            error.1
+        );
+    }
+}
+
 // Generic traits declared in the REPL are expanded like those of a file
 // (ADR 0161).
 #[test]

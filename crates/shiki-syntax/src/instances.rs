@@ -220,7 +220,7 @@ pub fn expand_generic_traits(p: &mut Program) -> Fallible<()> {
             .or_default();
         if *seen > 0 {
             for d in &mut instance.defaults {
-                move_default(d, &mut next, &mut p.shifted);
+                move_default(d, &mut next, &mut p.shifted, &mut p.suffixed);
             }
         }
         *seen += 1;
@@ -234,7 +234,12 @@ pub fn expand_generic_traits(p: &mut Program) -> Fallible<()> {
 /// types and resolved methods by span, and each instance types the same
 /// text differently; [`Program::origin`](crate::Program::origin) maps the
 /// copy back to the source for diagnostics.
-fn move_default(d: &mut Function, next: &mut usize, shifted: &mut Vec<(Span, usize)>) {
+fn move_default(
+    d: &mut Function,
+    next: &mut usize,
+    shifted: &mut Vec<(Span, usize)>,
+    suffixed: &mut Vec<Span>,
+) {
     let (file, lo, hi) = (d.name.span.file, d.name.span.start, d.body.span.end);
     if d.name.span.is_synthetic() || hi < lo {
         return;
@@ -255,6 +260,18 @@ fn move_default(d: &mut Function, next: &mut usize, shifted: &mut Vec<(Span, usi
             s.end = s.end - lo + base;
         }
     };
+    // `0i64` is recognized by its span (ADR 0124); the copy keeps its
+    // suffix.
+    let moved: Vec<Span> = suffixed
+        .iter()
+        .filter(|s| s.file == file && lo <= s.start && s.end <= hi)
+        .map(|s| {
+            let mut s = *s;
+            shift(&mut s);
+            s
+        })
+        .collect();
+    suffixed.extend(moved);
     shift(&mut d.name.span);
     for (n, _) in &mut d.params {
         shift(&mut n.span);
@@ -607,7 +624,14 @@ fn substitute_expr(e: &mut Expr, map: &HashMap<&str, &Type>) {
             substitute_expr(v, map);
             args.iter_mut().for_each(|a| substitute_expr(a, map));
         }
-        Index(x, y) | Binary(_, x, y) => {
+        // `h.id[T](x)` and `id[T]` carry their type argument as an index
+        // expression (ADR 0150).
+        Index(x, y) => {
+            substitute_expr(x, map);
+            substitute_index(y, map);
+            substitute_expr(y, map);
+        }
+        Binary(_, x, y) => {
             substitute_expr(x, map);
             substitute_expr(y, map);
         }
@@ -630,6 +654,43 @@ fn substitute_expr(e: &mut Expr, map: &HashMap<&str, &Type>) {
         | Return(Some(x))
         | Break(_, Some(x)) => substitute_expr(x, map),
         Break(_, None) | Continue(_) | Lit(_) | Var(_) | Return(None) => {}
+    }
+}
+
+/// Replaces a type parameter written as an index (`T` in `h.id[T]`, or in
+/// `h.id[Box[T]]`) with its argument, where the argument can be written
+/// the same way: a named type with at most one argument.
+fn substitute_index(e: &mut Expr, map: &HashMap<&str, &Type>) {
+    match &mut e.kind {
+        ExprKind::Var(n) => {
+            if let Some(t) = map.get(n.text.as_str())
+                && let Some(written) = type_expr(t, e.span)
+            {
+                *e = written;
+            }
+        }
+        ExprKind::Index(base, arg) if matches!(base.kind, ExprKind::Var(_)) => {
+            substitute_index(arg, map);
+        }
+        _ => {}
+    }
+}
+
+fn type_expr(t: &Type, span: Span) -> Option<Expr> {
+    let Type::Named(name, args) = t else {
+        return None;
+    };
+    let base = Expr {
+        span,
+        kind: ExprKind::Var(name.clone()),
+    };
+    match args.as_slice() {
+        [] => Some(base),
+        [arg] => Some(Expr {
+            span,
+            kind: ExprKind::Index(Box::new(base), Box::new(type_expr(arg, span)?)),
+        }),
+        _ => None,
     }
 }
 
