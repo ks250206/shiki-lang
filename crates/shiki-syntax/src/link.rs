@@ -565,6 +565,58 @@ impl Scope<'_> {
         .then_some(qualified)
     }
 
+    /// Whether `text` names a value: a local, or a value its module
+    /// declares. `resolve` accepts an undeclared name unchanged, so it
+    /// cannot tell a type such as `Sum` from a value (#215, #216).
+    fn denotes_value(&self, text: &str) -> bool {
+        if self.locals.iter().any(|l| l == text) || self.local_counts.contains_key(text) {
+            return true;
+        }
+        let qualified = self.qualify(text).unwrap_or_else(|| text.to_owned());
+        match qualified.split_once("::") {
+            Some((alias, raw)) => self
+                .aliases
+                .get(alias)
+                .is_some_and(|path| self.exports[path.as_str()].values.contains_key(raw)),
+            None => self.values.contains_key(qualified.as_str()),
+        }
+    }
+
+    /// A written type in an expression: the `P` of `id[P]` and
+    /// `b.map[P](f)`, or the `Box[Int]` of `Box[Int].of(1)` (ADR 0150).
+    /// Resolves its names as types and returns true, or returns false for
+    /// any other expression, such as `xs[N]` with a constant `N`.
+    fn written_type(&mut self, e: &mut Expr) -> Fallible<bool> {
+        let typed = |s: &Self, n: &Name| {
+            n.text
+                .rsplit("::")
+                .next()
+                .is_some_and(|raw| raw.starts_with(|c: char| c.is_ascii_uppercase()))
+                && !raw_has_member(&n.text)
+                && !s.denotes_value(&n.text)
+        };
+        match &mut e.kind {
+            ExprKind::Var(n) if typed(self, n) => {
+                self.resolve(n, "type")?;
+                Ok(true)
+            }
+            ExprKind::Index(base, arg) => {
+                let ExprKind::Var(n) = &mut base.kind else {
+                    return Ok(false);
+                };
+                if !typed(self, n) {
+                    return Ok(false);
+                }
+                self.resolve(n, "type")?;
+                if !self.written_type(arg)? {
+                    self.expr(arg)?;
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     fn resolve(&self, n: &mut Name, kind: &str) -> Fallible<()> {
         if let Some(qualified) = self.qualify(&n.text) {
             n.text = qualified;
@@ -1130,7 +1182,7 @@ impl Scope<'_> {
                         .next()
                         .unwrap()
                         .starts_with(char::is_uppercase)
-                    && self.resolve(&mut owner.clone(), "value").is_err()
+                    && !self.denotes_value(&owner.text)
                     && self.resolve(&mut owner.clone(), "type").is_ok() =>
             {
                 if let Var(owner) = &mut v.kind {
@@ -1195,7 +1247,16 @@ impl Scope<'_> {
             Construct(_, v, _) | Try(v) | Field(v, _) | Unary(_, v) | Return(Some(v)) => {
                 self.expr(v)?
             }
-            Index(a, b) | Binary(_, a, b) => {
+            // `Box[Int]` in `Box[Int].of(1)`, and the `P` of `id[P]`.
+            Index(a, b) => {
+                if !self.written_type(a)? {
+                    self.expr(a)?;
+                }
+                if !self.written_type(b)? {
+                    self.expr(b)?;
+                }
+            }
+            Binary(_, a, b) => {
                 self.expr(a)?;
                 self.expr(b)?;
             }
@@ -1294,4 +1355,11 @@ fn numbered<T>(items: Vec<T>, span: impl Fn(&T) -> Span) -> Vec<(Name, T)> {
             (name, item)
         })
         .collect()
+}
+
+/// `Shape.Circle` or `Shape@Rect`: a member of a type, not a type.
+fn raw_has_member(text: &str) -> bool {
+    text.rsplit("::")
+        .next()
+        .is_some_and(|raw| raw.contains(['.', '@']))
 }

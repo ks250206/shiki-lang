@@ -6610,14 +6610,17 @@ fn wrapped_arithmetic(op: &str, a: &Ty, b: &Ty, left: &Expr, right: &Expr) -> Fa
 /// The type written as an index, as in `id[String]` or `id[Array[U8]]`
 /// (ADR 0150): a capitalized name with optional nested arguments.
 fn written_type(e: &Expr) -> Option<Type> {
+    // The linker qualifies a type of a module with imports (`@::P`).
+    let typed = |n: &Name| {
+        n.text
+            .rsplit("::")
+            .next()
+            .is_some_and(|raw| raw.starts_with(|c: char| c.is_ascii_uppercase()))
+    };
     match &e.kind {
-        ExprKind::Var(n) if n.text.starts_with(|c: char| c.is_ascii_uppercase()) => {
-            Some(Type::Named(n.clone(), vec![]))
-        }
+        ExprKind::Var(n) if typed(n) => Some(Type::Named(n.clone(), vec![])),
         ExprKind::Index(base, arg) => match &base.kind {
-            ExprKind::Var(n) if n.text.starts_with(|c: char| c.is_ascii_uppercase()) => {
-                Some(Type::Named(n.clone(), vec![written_type(arg)?]))
-            }
+            ExprKind::Var(n) if typed(n) => Some(Type::Named(n.clone(), vec![written_type(arg)?])),
             _ => None,
         },
         _ => None,
