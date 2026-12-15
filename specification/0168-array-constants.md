@@ -30,7 +30,7 @@ fn main() effects { Console } {
 - 定数の型は、従来のスカラーの型（`Int`・`F64`・`Bool`・`Char`・`String`・固定幅整数）に加えて、それらを要素とする配列 `Array[T]` と、入れ子の配列 `Array[Array[T]]` などでよい。タプル・構造体・`Map` などはこれまでどおり「a const has type Int, F64, Bool, Char, String, a fixed-width integer type such as U8, or an Array of them」（SHK-T001）とする。
 - 初期化式は配列リテラルと従来の定数式（リテラル、演算子、`if ... else ...`、他の定数）から成る。関数の呼び出しなどは従来の SHK-C001 で、メッセージに「array literals」を加えた。演算子は配列には使えない（`[1] + [2]` は SHK-T001）。
 - 要素の型は宣言の型で読む。`Array[U8]` の `300` は「300 is out of range for U8」（SHK-T001）、`Array[Int]` の `"a"` は「expected Int, found String」とする。
-- 要素は合わせて 65,536 個まで（入れ子の配列も数える）。超えると SHK-C002 とする。
+- 要素は合わせて 65,536 個まで（入れ子の配列も数える）。別の配列の定数の名前を書くと、その定数の要素を写すので、その要素も数える（`[A, A]` は A の要素を 2 回数える）。超えると SHK-C002 とする。
 - 要素を 1 つも持たない配列（`[]`、`[[]]`）は「array const 'XS' holds no element; an array const needs at least one, so write `[]` where the empty array is used」（SHK-C001）とする。使う場所は配列リテラルになり、要素の型をそこで推論するためである。
 - 配列の定数はパターンに書けない。「array const 'XS' cannot be a pattern; compare in a guard: `xs if xs == XS`」（SHK-P001）とする。
 - 最上位、関数の本体（[ADR 0140](0140-positional-structs-slices-and-selective-imports.md)）、`pub const` と他のモジュールからの参照、`pub import`（[ADR 0167](0167-selective-reexports.md)）は、スカラーの定数と同じである。

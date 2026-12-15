@@ -204,6 +204,9 @@ pub fn expand_generic_traits(p: &mut Program) -> Fallible<()> {
             *instances.entry(template.text.clone()).or_default() += 1;
         }
     }
+    // Only the ranges made before any copy belong to template bodies; a
+    // copy's own ranges are never copied again.
+    let originals = p.synthetic.len();
     let mut next = p
         .synthetic
         .iter()
@@ -227,6 +230,7 @@ pub fn expand_generic_traits(p: &mut Program) -> Fallible<()> {
                     &mut p.suffixed,
                     &mut p.constant_arrays,
                     &mut p.synthetic,
+                    originals,
                 );
             }
         }
@@ -248,6 +252,7 @@ fn move_default(
     suffixed: &mut Vec<Span>,
     constant_arrays: &mut HashSet<Span>,
     synthetic: &mut Vec<(Span, Span)>,
+    originals: usize,
 ) {
     let (file, lo, hi) = (d.name.span.file, d.name.span.start, d.body.span.end);
     if d.name.span.is_synthetic() || hi < lo {
@@ -267,19 +272,24 @@ fn move_default(
     // their own (ADR 0168); the copy's elements get a fresh range, so that
     // each instance types them on its own.
     let mut elements: Vec<(Span, usize)> = vec![];
-    for (range, source) in synthetic.clone() {
-        if range.file == file && source.file == file && lo <= source.start && source.end <= hi {
-            elements.push((range, *next));
-            synthetic.push((
-                Span {
-                    file,
-                    start: *next,
-                    end: *next + range.end - range.start,
-                },
-                source,
-            ));
-            *next += range.end - range.start + 1;
-        }
+    let used: Vec<(Span, Span)> = synthetic[..originals]
+        .iter()
+        .filter(|(range, source)| {
+            range.file == file && source.file == file && lo <= source.start && source.end <= hi
+        })
+        .copied()
+        .collect();
+    for (range, source) in used {
+        elements.push((range, *next));
+        synthetic.push((
+            Span {
+                file,
+                start: *next,
+                end: *next + range.end - range.start,
+            },
+            source,
+        ));
+        *next += range.end - range.start + 1;
     }
     let mut shift = |s: &mut Span| {
         if s.file != file {

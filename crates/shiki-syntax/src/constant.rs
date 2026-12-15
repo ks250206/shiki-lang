@@ -276,6 +276,29 @@ impl Evaluator<'_> {
         Ok(value)
     }
 
+    /// Charges the elements of a referenced array constant against
+    /// [`MAX_ELEMENTS`]: each reference is a copy, so `[A, A]` holds A's
+    /// elements twice. The walk stops as soon as the limit is passed, so a
+    /// chain of doubling constants fails fast instead of growing.
+    fn charge(&mut self, value: Constant, span: Span) -> Fallible<Constant> {
+        fn walk(value: &Constant, elements: &mut usize) -> bool {
+            let Constant::Array(items) = value else {
+                return true;
+            };
+            *elements += items.len();
+            *elements <= MAX_ELEMENTS && items.iter().all(|(_, item)| walk(item, elements))
+        }
+        if walk(&value, &mut self.elements) {
+            Ok(value)
+        } else {
+            Err(Diagnostic::new(
+                "SHK-C002",
+                span,
+                "array constants hold at most 65536 elements",
+            ))
+        }
+    }
+
     fn expr(&mut self, e: &Expr, depth: usize) -> Fallible<Constant> {
         use ExprKind::*;
         use Literal::*;
@@ -313,13 +336,16 @@ impl Evaluator<'_> {
             Var(n) if let Some(Float(x)) = crate::float_limit(&n.text) => Float(x),
             Var(n) if n.text.contains("::") => {
                 return match (self.imported)(n)? {
-                    Some(value) => Ok(value),
+                    Some(value) => self.charge(value, e.span),
                     None => Err(not_constant(n.span, &format!("'{}'", n.text))),
                 };
             }
             Var(n) => {
                 return match self.index.get(n.text.as_str()) {
-                    Some(&i) => self.constant(i, n.span),
+                    Some(&i) => {
+                        let value = self.constant(i, n.span)?;
+                        self.charge(value, e.span)
+                    }
                     None => Err(not_constant(n.span, &format!("'{}'", n.text))),
                 };
             }

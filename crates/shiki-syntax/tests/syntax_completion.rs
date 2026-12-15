@@ -490,6 +490,16 @@ fn metadata_parses_skip_const_evaluation_and_strings_are_bounded() {
     assert_eq!(d.code, "SHK-C002", "{d:?}");
     assert!(d.message.contains("1 MiB"), "{}", d.message);
     assert!(module_info(&source).is_ok());
+    // So does an array constant that doubles by naming the previous one:
+    // each name is a copy of its elements (ADR 0168).
+    let mut source = String::from("const A0: Array[Int] = [1]\n");
+    for i in 1..=24 {
+        let ty = format!("{}Int{}", "Array[".repeat(i + 1), "]".repeat(i + 1));
+        source.push_str(&format!("const A{i}: {ty} = [A{0}, A{0}]\n", i - 1));
+    }
+    let d = parse(&source).unwrap_err();
+    assert_eq!(d.code, "SHK-C002", "{d:?}");
+    assert!(d.message.contains("65536 elements"), "{}", d.message);
 }
 
 #[test]
@@ -711,4 +721,19 @@ fn nested_functions_are_lifted_with_block_scope() {
     let (_, errors) = parse_recovering(source, 0);
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(format_source(source).unwrap(), source);
+}
+
+#[test]
+fn copied_trait_defaults_copy_each_array_constant_range_once() {
+    // Each instance after the first copies the default body and its array
+    // constant's element range (ADR 0161, ADR 0168): one range per copy.
+    let mut source = String::from(
+        "const ONES: Array[Int] = [1, 2]\nstruct P {}\ntrait Fill[T] {\n  fn ones(self: Self) -> Array[T] { ONES }\n}\n",
+    );
+    let widths = ["U8", "U16", "U32", "U64", "I8", "I16", "I32", "I64"];
+    for t in widths {
+        source.push_str(&format!("impl Fill[{t}] for P {{}}\n"));
+    }
+    let p = parse(&source).unwrap();
+    assert_eq!(p.synthetic.len(), widths.len(), "{:?}", p.synthetic);
 }
