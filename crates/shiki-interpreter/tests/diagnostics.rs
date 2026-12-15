@@ -1476,6 +1476,29 @@ fn unsupported_trait_forms_say_what_to_write_instead() {
     }
 }
 
+/// A bound may name two instances of one generic trait (ADR 0161); each
+/// keeps its own type arguments.
+#[test]
+fn a_bound_names_two_instances_of_a_generic_trait() {
+    let conv = "trait Conv[T] { fn conv(self: Self) -> T }\nstruct P { x: Int }\nimpl Conv[String] for P { fn conv(self: Self) -> String { \"s\" } }\nimpl Conv[Int] for P { fn conv(self: Self) -> Int { 1 } }\n";
+    let both = format!(
+        "{conv}fn both[X: Conv[String] + Conv[Int]](x: X) -> (Int, String) {{\n  let a: Int = x.conv()\n  let b: String = x.conv()\n  (a, b)\n}}\nfn main() effects {{ Console }} {{ println(both(P {{ x: 0 }})) }}"
+    );
+    let program = load(&both, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "(1, \"s\")\n");
+    let ambiguous = format!(
+        "{conv}fn g[X: Conv[String] + Conv[Int]](x: X) -> Int {{\n  let v = x.conv()\n  1\n}}\nfn main() {{}}"
+    );
+    let (code, text) = message(&ambiguous);
+    assert_eq!(code, "SHK-T007");
+    assert!(
+        text.contains("Conv[Int] and Conv[String] each declare it; call it as Conv[Int].conv(x) or Conv[String].conv(x)"),
+        "{text}"
+    );
+}
+
 #[test]
 fn explicit_type_arguments_and_deferred_syntax_explain_themselves() {
     let generic = "fn id[T](x: T) -> T { x }\nfn main() effects { Console } { let f = id[String]\n println(f(\"a\")) }";

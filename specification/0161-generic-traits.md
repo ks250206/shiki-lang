@@ -52,7 +52,7 @@ fn main() effects { Console } {
 
 1. 型引数を持つトレイトを `Program::templates` に移す。
 2. `impl Conv[String] for P` の対象のトレイトの名前を具体化の名前 `Conv[String]`（取り込んだモジュールのトレイトは `geo::Conv[geo::P]` のように修飾した名前）に置き換える。
-3. 関数の制約の型引数は、構文解析で `@0 = String` という等式として持ち、展開で制約のトレイトの名前を具体化の名前に置き換える。
+3. 関数の制約の型引数は、構文解析で `@0 = String` という等式として持ち、展開で制約のトレイトの名前を具体化の名前に置き換える。等式は、同じ型パラメータと同じトレイトの制約のうち、その前に書いた最も近いものに属する。そのため `X: Conv[String] + Conv[Int]` の 2 つの制約はそれぞれの型引数を保つ。
 4. 使われた具体化ごとに、メソッドの引数・戻り値と既定の本体の引数・戻り値の `T` を置き換えたトレイトを加える。
 
 型検査器と 4 つのバックエンドは、型引数のないトレイトだけを扱う。具体化に対する呼び出しは、型検査器が ADR 0160 の修飾した名前に書き換える。
@@ -72,4 +72,4 @@ fn main() effects { Console } {
 
 ## 試験
 
-`tests/conformance/generic-traits.shiki` を、インタープリター、ネイティブ、WASM（差分実行）と JavaScript で照合する。取り込みのあるモジュール（名前を修飾する経路）で書いた。`crates/shiki-interpreter/tests/diagnostics.rs` の `unsupported_trait_forms_say_what_to_write_instead` が拒否する形の診断を確かめる。
+`tests/conformance/generic-traits.shiki` を、インタープリター、ネイティブ、WASM（差分実行）と JavaScript で照合する。取り込みのあるモジュール（名前を修飾する経路）で書いた。`crates/shiki-interpreter/tests/diagnostics.rs` の `unsupported_trait_forms_say_what_to_write_instead` が拒否する形の診断を、`a_bound_names_two_instances_of_a_generic_trait` が 1 つの制約に 2 つの具体化を書いた形の実行と曖昧な呼び出しの診断を確かめる。

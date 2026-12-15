@@ -53,6 +53,14 @@ impl Container for Bag {
 
 fn show[X: Conv[String]](x: X) -> String { "<" + x.conv() + ">" }
 
+// Two instances of one generic trait in a bound; the expected type or the
+// trait picks the method.
+fn both[X: Conv[String] + Conv[Int]](x: X) -> (Int, String, Int) {
+  let a: Int = x.conv()
+  let b: String = x.conv()
+  (a, b, Conv[Int].conv(x) + 1)
+}
+
 fn total[X: Conv[Int]](xs: Array[X]) -> Int {
   let mut sum = 0
   for x in xs {
@@ -76,6 +84,7 @@ fn main() effects { Console } {
   let text: String = p.conv()
   let n: Int = p.conv()
   println((text, n, show(p), total([p, P { x: 10, y: 20 }])))
+  println(both(p))
   println((Conv[String].conv(p), Conv[Int].label(p), Conv[String].label(p)))
   println((Celsius { v: 100.0 }.conv(), Celsius { v: -40.0 }.label(), math.pi() > 3.0))
   let built: P = make(7)

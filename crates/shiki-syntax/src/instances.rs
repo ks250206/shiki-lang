@@ -92,31 +92,47 @@ pub fn expand_generic_traits(p: &mut Program) -> Fallible<()> {
         .chain(p.impls.iter_mut().flat_map(|i| i.methods.iter_mut()))
         .chain(p.traits.iter_mut().flat_map(|t| t.defaults.iter_mut()));
     for f in functions {
-        let mut arguments: Vec<(String, String, Span, Vec<Type>)> = vec![];
+        // The bound each equation belongs to: the nearest bound of the same
+        // parameter and trait written before it, so `X: Conv[String] +
+        // Conv[Int]` keeps two instances apart.
+        let owner = |bounds: &[(Name, Name)], e: &Equation| {
+            let same = |(p, b): &(Name, Name)| p.text == e.param.text && b.text == e.interface.text;
+            bounds
+                .iter()
+                .enumerate()
+                .filter(|(_, pb)| same(pb) && pb.1.span.start <= e.item.span.start)
+                .max_by_key(|(_, (_, b))| b.span.start)
+                .or_else(|| bounds.iter().enumerate().find(|(_, pb)| same(pb)))
+                .map(|(i, _)| i)
+        };
+        // Per bound: its span and the type arguments of a generic trait.
+        let mut arguments: Vec<(usize, Span, Vec<Type>)> = vec![];
         let mut rest = vec![];
+        let mut owned: Vec<(usize, usize)> = vec![];
         for e in std::mem::take(&mut f.equations) {
+            let at = owner(&f.bounds, &e);
             let Some(index) = e.item.text.strip_prefix('@') else {
+                if let Some(i) = at {
+                    owned.push((rest.len(), i));
+                }
                 rest.push(e);
                 continue;
             };
             debug_assert!(index.parse::<usize>().is_ok());
-            match arguments
-                .iter_mut()
-                .find(|(param, bound, ..)| *param == e.param.text && *bound == e.interface.text)
-            {
+            let i = at.unwrap_or(usize::MAX);
+            match arguments.iter_mut().find(|(b, ..)| *b == i) {
                 Some((.., args)) => args.push(e.ty),
-                None => arguments.push((
-                    e.param.text.clone(),
-                    e.interface.text.clone(),
-                    e.item.span,
-                    vec![e.ty],
-                )),
+                None => arguments.push((i, e.item.span, vec![e.ty])),
             }
         }
         f.equations = rest;
         let params: HashSet<&str> = f.generics.iter().map(|g| g.name.text.as_str()).collect();
         let mut renamed = vec![];
-        for (param, bound, span, args) in arguments {
+        for (i, span, args) in arguments {
+            let (param, bound) = match f.bounds.get(i) {
+                Some((p, b)) => (p.text.clone(), b.text.clone()),
+                None => unreachable!("a bound argument follows its bound"),
+            };
             let Some(&t) = generic.get(&bound) else {
                 return Err(Diagnostic::new(
                     "SHK-P001",
@@ -142,19 +158,13 @@ pub fn expand_generic_traits(p: &mut Program) -> Fallible<()> {
                     ),
                 ));
             }
-            renamed.push((param, bound, instance(t, &args, span)?));
+            renamed.push((i, instance(t, &args, span)?));
         }
-        for (param, bound, name) in renamed {
-            for (p, b) in &mut f.bounds {
-                if p.text == param && b.text == bound {
-                    b.text.clone_from(&name);
-                }
+        for (i, name) in renamed {
+            for &(e, _) in owned.iter().filter(|(_, b)| *b == i) {
+                f.equations[e].interface.text.clone_from(&name);
             }
-            for e in &mut f.equations {
-                if e.param.text == param && e.interface.text == bound {
-                    e.interface.text.clone_from(&name);
-                }
-            }
+            f.bounds[i].1.text = name;
         }
         if let Some((_, b)) = f.bounds.iter().find(|(_, b)| generic.contains_key(&b.text)) {
             return Err(arity(&p.templates[generic[&b.text]], 0, b.span));
