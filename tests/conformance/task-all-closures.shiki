@@ -1,0 +1,58 @@
+// Task.all accepts a closure literal whose body is one async call: the task
+// for one item. It is applied just before the item's group starts, may
+// capture locals, and its task's effects count for the caller (#222,
+// ADR 0170).
+struct Scale {
+  factor: Int,
+  label: String,
+}
+
+async fn scaled(n: Int, s: Scale, delay: Int) -> (String, Int) effects { Async, Clock, Console } {
+  let _ = await Task.sleep(delay)
+  println(("task", n))
+  (s.label, n * s.factor)
+}
+
+fn tag(n: Int) -> Int effects { Console } {
+  println(("arg", n))
+  n
+}
+
+async fn lookup(table: Array[String], i: Int) -> Result[String, String] effects { Async } {
+  if i < table.len() { Ok(table[i]) } else { Err("missing") }
+}
+
+async fn plus(a: Int, b: Int) -> Int effects { Async } {
+  a + b
+}
+
+async fn apply_all(xs: Array[Int], f: async fn(Int) -> Int effects { Async }) -> Array[Int] effects { Async } {
+  await Task.all(xs, 2, fn(x) { f(x * 10) })
+}
+
+async fn pair[T: Send + Sync](x: T) -> (T, T) effects { Async } {
+  (x, x)
+}
+
+async fn pairs[T: Send + Sync](xs: Array[T]) -> Array[(T, T)] effects { Async } {
+  await Task.all(xs, 3, fn(x: T) { pair(x) })
+}
+
+async fn main() effects { Async, Clock, Console } {
+  let s = Scale { factor: 10, label: "x" }
+  let k = 3
+  // Arguments are evaluated per group, in item order, before it starts.
+  println(await Task.all([1, 2, 3], 2, fn(i: Int) { scaled(tag(i), s, 10 * (3 - i)) }))
+  println(await Task.all([1, 2, 3, 4], 1, fn(i) { plus(i, k) }))
+  let empty: Array[Int] = []
+  println(await Task.all(empty, 4, fn(i: Int) { plus(i, k) }))
+  let table = ["a", "b"]
+  println(await Task.all([0, 1, 2], 2, fn(i: Int) { lookup(table, i) }))
+  println(await apply_all([1, 2, 3], fn_plus_one))
+  println(await pairs(["p", "q"]))
+  println(await Task.all([5, 6], 2, fn_plus_one))
+}
+
+async fn fn_plus_one(n: Int) -> Int effects { Async } {
+  n + 1
+}

@@ -655,6 +655,7 @@ impl Lower<'_> {
                         )
                     }
                 }
+                "Task.all" => self.task_all(args, span),
                 "Task.timeout" => format!(
                     "portable::timeout(({}).integer(),{},{span:?})",
                     self.expr(&args[0]),
@@ -695,6 +696,55 @@ impl Lower<'_> {
             )
         });
         String::new()
+    }
+    /// `Task.all(items, limit, worker)`. A worker closure is lowered like
+    /// a closure value whose call evaluates the arguments of the task its
+    /// body names and returns that task, not yet started (ADR 0170).
+    fn task_all(&mut self, args: &[Expr], span: Span) -> String {
+        let items = self.expr(&args[0]);
+        let limit = self.expr(&args[1]);
+        let worker = match &args[2].kind {
+            ExprKind::Closure(c) => {
+                let ExprKind::Block(_, Some(body)) = &c.body.kind else {
+                    unreachable!("checked worker closure")
+                };
+                let saved = std::mem::take(&mut self.locals);
+                let mut captures = String::new();
+                let mut reads = String::new();
+                let mut names: Vec<_> = self
+                    .checked
+                    .captures
+                    .get(&args[2].span)
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                names.sort();
+                for n in names {
+                    self.locals.insert(n.clone());
+                    let id = local(n);
+                    write!(captures, "({n:?}.into(),{id}.clone()),").unwrap();
+                    write!(reads, "let mut {id}=cap[{n:?}].clone();").unwrap();
+                }
+                let param = self.bind(&c.params[0].0);
+                let mode = std::mem::replace(&mut self.mode, Mode::Sync);
+                let job = self.task(body);
+                self.mode = mode;
+                self.locals = saved;
+                format!(
+                    "{{let cap=Captures::from([{captures}]);move|item:V|{{let cap=&cap;{reads}let mut {param}=item;std::future::ready(prepared((||->Result<portable::Job<'static>,Flow>{{Ok({job})}})()))}}}}"
+                )
+            }
+            ExprKind::Var(n) if self.locals.contains(&n.text) => format!(
+                "{{let V::NamedFn(callback)={}.clone() else{{ unreachable!() }};move|item:V|std::future::ready(Ok(task(&callback,vec![item],d+1)))}}",
+                local(&n.text)
+            ),
+            ExprKind::Var(n) if self.reference(&n.text) => format!(
+                "move|item:V|std::future::ready(Ok(task({:?},vec![item],d+1)))",
+                n.text
+            ),
+            _ => unreachable!("checked Task.all worker"),
+        };
+        format!("portable::all({items},{limit},{worker},{span:?})")
     }
     fn args(&mut self, args: &[Expr]) -> String {
         format!(

@@ -277,6 +277,7 @@ fn compare_execution_and_trap_spans() {
         "lru-generic",
         "invariant-literals",
         "task-zip",
+        "task-all-closures",
         "numeric-review",
         "text-review",
         "sleep-limit",

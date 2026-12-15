@@ -150,6 +150,20 @@ async function join(ctx, jobs, span) {
   if (failure) throw failure.reason;
   return array(settled.map(task => task.value), span);
 }
+// `Task.all` (ADR 0170): groups of at most `limit` jobs, one after another.
+// `worker` makes the `[function, arguments]` job of an item just before
+// its group starts. Results keep the order of the items.
+async function taskAll(ctx, items, limit, worker, span) {
+  const width = Number(limit);
+  if (!(width >= 1 && width <= 32)) fail(span, "SHK-R005", "Task.all limit must be 1..32");
+  const values = [];
+  for (let start = 0; start < items.length; start += width) {
+    const jobs = [];
+    for (const item of items.slice(start, start + width)) jobs.push(worker(item));
+    values.push(...await join(ctx, jobs, span));
+  }
+  return array(values, span);
+}
 
 const depth = Symbol("depth");
 function aggregate(value, parts, span) {

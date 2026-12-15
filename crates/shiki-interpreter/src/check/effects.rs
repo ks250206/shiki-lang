@@ -57,6 +57,8 @@ fn substitute_type(name: &str) -> Ty {
     Ty::pure_fn(params, Box::new(Ty::Result(Box::new(ok), Box::new(Str))))
 }
 
+pub(super) const TASK_ALL_WORKER: &str = "Task.all expects a named async fn or a closure literal whose body is one async call, as in fn(x) { work(x) }";
+
 impl Checker<'_> {
     // Task groups inherit these callbacks, even through an intervening
     // async function. An arbitrary function value can hide local captures.
@@ -146,6 +148,92 @@ impl Checker<'_> {
         }
         self.types.push((arg.span, ty.clone()));
         Ok(ty)
+    }
+
+    /// The worker of `Task.all` written as a closure literal (ADR 0170):
+    /// `fn(x) { work(x, k) }`. Its body is one task expression, as one
+    /// argument of `Task.join` would be, checked in the caller's effect row.
+    /// The closure itself is never a value that holds a pending task: each
+    /// application only evaluates the arguments of the task it names.
+    pub(super) fn worker_closure(
+        &mut self,
+        expr: &Expr,
+        c: &Closure,
+        item: &Ty,
+        handlers: &[&str],
+    ) -> Fallible<Ty> {
+        let [(param, annotation)] = c.params.as_slice() else {
+            return Err(Diagnostic::new(
+                "SHK-T002",
+                expr.span,
+                "Task.all expects a unary async worker",
+            ));
+        };
+        if !c.effects.labels.is_empty() || c.effects.tail.is_some() {
+            return Err(Diagnostic::new(
+                "SHK-E002",
+                expr.span,
+                "a Task.all worker closure has no effects clause: the effects of the task it names count for the caller",
+            ));
+        }
+        let task = match &c.body.kind {
+            ExprKind::Block(statements, Some(task))
+                if statements.is_empty()
+                    && matches!(Self::task_target(task).kind, ExprKind::Call(..)) =>
+            {
+                task
+            }
+            _ => {
+                return Err(Diagnostic::new("SHK-E002", c.body.span, TASK_ALL_WORKER));
+            }
+        };
+        let base = self.locals.len();
+        self.closures.push((expr.span, base));
+        let ty = match annotation {
+            Some(t) => self.globals.ty(t, self.scope),
+            None => {
+                self.inferred_params.insert(param.span);
+                Ok(item.clone())
+            }
+        };
+        let outer_loops = std::mem::take(&mut self.loops);
+        let deferred = std::mem::take(&mut self.deferred);
+        let task_closure = std::mem::replace(&mut self.task_closure, true);
+        let result = ty.and_then(|ty| {
+            self.inf.unify(item, &ty, param.span)?;
+            self.bind(param, ty, false);
+            self.worker(task, handlers)
+        });
+        self.task_closure = task_closure;
+        self.deferred = deferred;
+        self.loops = outer_loops;
+        self.locals.truncate(base);
+        self.closures.pop();
+        let target = Self::task_target(task).span;
+        let result = result.map_err(|e| {
+            if e.code == "SHK-E002"
+                && e.message == "expected a direct async call"
+                && (e.span == task.span || e.span == target)
+            {
+                Diagnostic::new("SHK-E002", e.span, TASK_ALL_WORKER)
+            } else {
+                e
+            }
+        })?;
+        if let Some(t) = &c.result {
+            let declared = self.globals.ty(t, self.scope)?;
+            self.inf.unify(&declared, &result, c.body.span)?;
+        }
+        // The closure may be applied on a worker thread when the whole
+        // `Task.all` is a member of a task group.
+        self.transfer_handler(expr)?;
+        let row = EffectRow {
+            async_callback: true,
+            ..EffectRow::default()
+        };
+        let ty = Ty::Function(vec![item.clone()], Box::new(result.clone()), row);
+        self.types.push((expr.span, ty));
+        Ok(result)
     }
 
     pub(super) fn apply_callback_task(

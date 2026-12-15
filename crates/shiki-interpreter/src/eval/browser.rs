@@ -94,6 +94,69 @@ impl<'a> Vm<'a> {
                         portable::group(jobs, name.text == "Task.select", span)
                     }
                 }
+                "Task.all" => {
+                    let items = self.suspend(&args[0], env).await?;
+                    let limit = self.suspend(&args[1], env).await?;
+                    let worker = self.suspend(&args[2], env).await?;
+                    let (globals, captures, depth) = (self.globals, self.captures, self.depth);
+                    let measures = self.measures.clone();
+                    // Each item's task is made just before its group starts.
+                    // A worker closure evaluates the arguments of the task its
+                    // body names (ADR 0170).
+                    portable::all(
+                        items,
+                        limit,
+                        move |item| {
+                            let worker = worker.clone();
+                            let mut vm = Vm {
+                                globals,
+                                captures,
+                                depth,
+                                expr_depth: 0,
+                                measures: measures.clone(),
+                                cells: None,
+                                widgets: None,
+                                // `Output` has no state: leaking it allocates nothing.
+                                out: Box::leak(Box::new(Output)),
+                                console: vec![],
+                                handlers: vec![],
+                                numeric_cache: std::collections::HashMap::new(),
+                                envs: Vec::new(),
+                                fuel: None,
+                            };
+                            async move {
+                                let job: Job<'a> = match worker {
+                                    Value::NamedFn(name) => {
+                                        let f = globals.functions[&name].function;
+                                        Box::pin(
+                                            async move { vm.invoke_async(f, vec![item]).await },
+                                        )
+                                    }
+                                    Value::Closure(c, captured, _) => {
+                                        let ExprKind::Block(_, Some(task)) = &c.body.kind else {
+                                            unreachable!("checked worker closure")
+                                        };
+                                        let mut env: Env = vec![
+                                            ScopeFrame::shared(captured),
+                                            ScopeFrame::Args(
+                                                Names::Closure(Arc::clone(&c)),
+                                                vec![item],
+                                            ),
+                                        ];
+                                        match vm.prepare(task, &mut env).await {
+                                            Ok(job) => job,
+                                            Err(Exit::Trap(error)) => return Err(error),
+                                            Err(_) => unreachable!("checked worker closure"),
+                                        }
+                                    }
+                                    _ => unreachable!("checked Task.all worker"),
+                                };
+                                Ok(job)
+                            }
+                        },
+                        span,
+                    )
+                }
                 "Task.timeout" => {
                     let ms = self.suspend(&args[0], env).await?.integer();
                     portable::timeout(ms, self.prepare(&args[1], env).await?, span)

@@ -107,6 +107,42 @@ impl Vm<'_> {
         })
     }
 
+    /// The task of one `Task.all` item: a call of the named worker, or the
+    /// task that the body of a worker closure names (ADR 0170). The
+    /// closure's arguments are evaluated here, in the task that runs
+    /// `Task.all`.
+    fn worker_task(&mut self, worker: &Value, item: Value, span: Span) -> Fallible<Task> {
+        match worker {
+            Value::NamedFn(name) => Ok(Task {
+                span,
+                job: Job::Call {
+                    callee: Name {
+                        text: name.clone(),
+                        span,
+                        public: false,
+                    },
+                    args: vec![item],
+                },
+            }),
+            Value::Closure(c, captures, _) => {
+                let ExprKind::Block(_, Some(task)) = &c.body.kind else {
+                    unreachable!("checked worker closure")
+                };
+                let mut env: Env = Vec::with_capacity(2);
+                if !captures.is_empty() {
+                    env.push(ScopeFrame::shared(Arc::clone(captures)));
+                }
+                env.push(ScopeFrame::Args(Names::Closure(Arc::clone(c)), vec![item]));
+                match self.prepare(task, &mut env) {
+                    Ok(task) => Ok(task),
+                    Err(Exit::Trap(error)) => Err(error),
+                    Err(_) => unreachable!("checked worker closure"),
+                }
+            }
+            _ => unreachable!("checked Task.all worker"),
+        }
+    }
+
     fn substitute(&mut self, operation: &str, args: Vec<Value>, span: Span) -> Fallible<Value> {
         let count = (operation == "Random.bytes").then(|| args[0].integer());
         if count.is_some_and(|n| !(0..=65_536).contains(&n)) {
@@ -229,8 +265,7 @@ impl Vm<'_> {
                     })?;
                     return Err(self.control.cli_exit(code, t.span));
                 } else if callee.text == "Task.all" {
-                    let [Value::Array(items, _), limit, Value::NamedFn(worker)] = args.as_slice()
-                    else {
+                    let [Value::Array(items, _), limit, worker] = args.as_slice() else {
                         unreachable!("checked Task.all arguments")
                     };
                     let limit = usize::try_from(limit.integer())
@@ -241,20 +276,12 @@ impl Vm<'_> {
                         })?;
                     let mut output = Vec::with_capacity(items.len());
                     for chunk in items.chunks(limit) {
+                        // A closure worker names the task of each item. It is
+                        // applied just before its chunk starts (ADR 0170).
                         let tasks = chunk
                             .iter()
-                            .map(|item| Task {
-                                span: t.span,
-                                job: Job::Call {
-                                    callee: Name {
-                                        text: worker.clone(),
-                                        span: t.span,
-                                        public: false,
-                                    },
-                                    args: vec![item.clone()],
-                                },
-                            })
-                            .collect();
+                            .map(|item| self.worker_task(worker, item.clone(), t.span))
+                            .collect::<Fallible<_>>()?;
                         let Value::Array(values, _) = self.group(tasks, false, false, t.span)?
                         else {
                             unreachable!()

@@ -502,6 +502,7 @@ fn infer_program<'a>(
                 function: &f.name.text,
                 asynchronous: f.asynchronous,
                 deferred: false,
+                task_closure: false,
                 contract: true,
                 asserting: false,
                 record_invariant: f.name.text.ends_with("@try_from"),
@@ -1407,6 +1408,9 @@ struct Checker<'a> {
     function: &'a str,
     asynchronous: bool,
     deferred: bool,
+    // The body of a `Task.all` worker closure (ADR 0170): it is the task
+    // for one item, so it cannot return, propagate or await.
+    task_closure: bool,
     contract: bool,
     // Quantifiers are ghost: allowed in contracts, loop invariants and
     // assertions, never in record invariants, which validate at run time.
@@ -1490,7 +1494,7 @@ struct Snapshot {
     result: Ty,
     effects: EffectRow,
     loops: Vec<LoopFrame>,
-    flags: [bool; 9],
+    flags: [bool; 10],
     repeat_base: usize,
     lengths: [usize; 14],
 }
@@ -2459,6 +2463,7 @@ impl Checker<'_> {
             flags: [
                 self.asynchronous,
                 self.deferred,
+                self.task_closure,
                 self.contract,
                 self.asserting,
                 self.record_invariant,
@@ -2499,6 +2504,7 @@ impl Checker<'_> {
         [
             self.asynchronous,
             self.deferred,
+            self.task_closure,
             self.contract,
             self.asserting,
             self.record_invariant,
@@ -2889,7 +2895,7 @@ impl Checker<'_> {
             let effect = display_name(effect);
             let fix = if self.contract {
                 "; contracts cannot perform effects".to_owned()
-            } else if !self.closures.is_empty() {
+            } else if !self.closures.is_empty() && !self.task_closure {
                 format!("; declare it on the closure: fn(...) effects {{ {effect} }} {{ ... }}")
             } else {
                 let name = display_name(self.function);
@@ -3048,7 +3054,30 @@ impl Checker<'_> {
         let (effect, params, result) = match n.text.as_str() {
             "Task.all" if group => {
                 arity(n, 3, args.len())?;
-                let Ty::Function(params, result, row) = self.async_argument(&args[2])? else {
+                if let ExprKind::Closure(c) = &args[2].kind {
+                    // A closure literal whose body names the task for one
+                    // item (ADR 0170). Its task performs in this row.
+                    let item = self.inf.fresh();
+                    self.expect(&args[0], &Ty::Array(Box::new(item.clone())))?;
+                    self.expect(&args[1], &Int)?;
+                    let result = self.worker_closure(&args[2], c, &item, handlers)?;
+                    self.transfers.push((args[0].span, item, true));
+                    self.transfers.push((args[2].span, result.clone(), false));
+                    self.inf.copy_required.push((
+                        result.clone(),
+                        n.span,
+                        "Task.all collects reusable results",
+                    ));
+                    return Ok(Ty::Array(Box::new(result)));
+                }
+                let worker = self.async_argument(&args[2]).map_err(|e| {
+                    if e.code == "SHK-E002" && e.span == args[2].span {
+                        Diagnostic::new("SHK-E002", e.span, effects::TASK_ALL_WORKER)
+                    } else {
+                        e
+                    }
+                })?;
+                let Ty::Function(params, result, row) = worker else {
                     unreachable!()
                 };
                 let [item] = params.as_slice() else {
@@ -5099,10 +5128,12 @@ impl Checker<'_> {
         let contract = std::mem::replace(&mut self.contract, false);
         let outer_loops = std::mem::take(&mut self.loops);
         let deferred = std::mem::take(&mut self.deferred);
+        let task_closure = std::mem::take(&mut self.task_closure);
         let outer_effects = std::mem::replace(&mut self.effects, c.effects.clone());
         let outer_async = std::mem::take(&mut self.asynchronous);
         self.expect(&c.body, &expected)?;
         self.asynchronous = outer_async;
+        self.task_closure = task_closure;
         self.effects = outer_effects;
         self.deferred = deferred;
         self.loops = outer_loops;
@@ -6062,6 +6093,13 @@ impl Checker<'_> {
                 Ty::Unit
             }
             Unary(op, v) if op == "await" => {
+                if self.task_closure {
+                    return Err(Diagnostic::new(
+                        "SHK-E002",
+                        span,
+                        "a Task.all worker closure cannot await: Task.all starts the task its body names; await inside the async fn it calls",
+                    ));
+                }
                 if !self.asynchronous {
                     return Err(Diagnostic::new(
                         "SHK-E002",
@@ -6344,6 +6382,13 @@ impl Checker<'_> {
                 } else {
                     result
                 }
+            }
+            Try(_) | Return(_) if self.task_closure => {
+                return Err(Diagnostic::new(
+                    "SHK-T005",
+                    span,
+                    "cannot return or propagate from a Task.all worker closure: its body is the task for one item; handle the error in the async fn it calls",
+                ));
             }
             Try(_) | Return(_) if self.deferred => {
                 return Err(Diagnostic::new(

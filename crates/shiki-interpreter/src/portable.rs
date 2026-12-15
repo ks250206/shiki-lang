@@ -287,6 +287,42 @@ pub fn zip<'a>(jobs: Vec<Job<'a>>, span: Span) -> Job<'a> {
     })
 }
 
+/// `Task.all(items, limit, worker)`: groups of at most `limit` tasks, one
+/// after another, with the results in item order. `worker` makes the task
+/// of one item just before its group starts; for a worker closure that
+/// evaluates the arguments of the task its body names (ADR 0170).
+pub fn all<'a, W, F>(items: Value, limit: Value, mut worker: W, span: Span) -> Job<'a>
+where
+    W: FnMut(Value) -> F + 'a,
+    F: Future<Output = Fallible<Job<'a>>> + 'a,
+{
+    Box::pin(async move {
+        let Value::Array(items, _) = items else {
+            unreachable!("checked Task.all items")
+        };
+        let limit = usize::try_from(limit.integer())
+            .ok()
+            .filter(|n| (1..=32).contains(n))
+            .ok_or_else(|| Diagnostic::new("SHK-R005", span, "Task.all limit must be 1..32"))?;
+        let mut values = Vec::with_capacity(items.len());
+        let mut start = 0;
+        while start < items.len() {
+            check(span)?;
+            let end = items.len().min(start + limit);
+            let mut jobs = Vec::with_capacity(end - start);
+            for i in start..end {
+                jobs.push(worker(items.item(i)).await?);
+            }
+            let Value::Array(results, _) = group(jobs, false, span).await? else {
+                unreachable!("a join returns an array")
+            };
+            values.extend((0..results.len()).map(|i| results.item(i)));
+            start = end;
+        }
+        Value::array(values, span)
+    })
+}
+
 pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
     Box::pin(async move {
         let width = CURRENT.with_borrow(|s| s.width.max(1)) * jobs.len();
