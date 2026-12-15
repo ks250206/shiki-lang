@@ -302,7 +302,9 @@ fn move_default(
             }
         } else if let Some((range, to)) = elements
             .iter()
-            .find(|(range, _)| range.start <= s.start && s.end <= range.end)
+            // Half-open, as `Program::origin` reads them: adjacent ranges
+            // share an end, which belongs to the next one.
+            .find(|(range, _)| range.start <= s.start && s.start < range.end)
         {
             s.start = s.start - range.start + to;
             s.end = s.end - range.start + to;

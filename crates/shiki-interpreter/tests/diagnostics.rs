@@ -1773,3 +1773,19 @@ fn explicit_type_arguments_and_deferred_syntax_explain_themselves() {
         assert!(text.contains(needle), "{src}: {text}");
     }
 }
+
+#[test]
+fn copied_array_constant_elements_keep_their_own_use() {
+    // Two array constants used side by side in a generic trait default:
+    // the U8 copy reports 300 at the use of B, not past the end of the
+    // file (ADR 0168).
+    let source = "const A: Array[Int] = [1]\nconst B: Array[Int] = [300]\nstruct P {}\ntrait Two[T] {\n  fn two(self: Self) -> (Array[T], Array[T]) { (A, B) }\n}\nimpl Two[Int] for P {}\nimpl Two[U8] for P {}\nfn main() {}";
+    let d = diagnose(source);
+    assert_eq!(d.code, "SHK-T001", "{d:?}");
+    assert!(
+        d.message.contains("300 is out of range for U8"),
+        "{}",
+        d.message
+    );
+    assert_eq!(d.span.start, source.find("B) }").unwrap(), "{d:?}");
+}
