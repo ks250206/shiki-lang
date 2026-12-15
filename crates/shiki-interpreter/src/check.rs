@@ -4790,7 +4790,11 @@ impl Checker<'_> {
                                 let Ty::Function(_, result, _) = req.for_receiver(&ty, None) else {
                                     return false;
                                 };
-                                expected.as_ref().is_some_and(|e| *e == *result)
+                                // A bound's equality fixes its projection
+                                // (`Swap[Int, Out = Int]`).
+                                expected
+                                    .as_ref()
+                                    .is_some_and(|e| *e == self.inf.resolve(&result))
                             })
                             .collect();
                         match fitting.as_slice() {

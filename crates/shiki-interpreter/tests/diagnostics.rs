@@ -767,6 +767,29 @@ fn messages_name_the_written_construct() {
     );
 }
 
+// Generic traits declared in the REPL are expanded like those of a file
+// (ADR 0161).
+#[test]
+fn repl_expands_generic_traits() {
+    let mut repl = shiki_interpreter::Session::default();
+    let mut value = |input: &str| {
+        repl.submit(input, false, &mut vec![])
+            .unwrap_or_else(|d| panic!("{input}: {}", d.message))
+    };
+    value("trait Conv[T] { fn conv(self: Self) -> T }");
+    value("struct B { v: Bool }");
+    value("impl Conv[Int] for B { fn conv(self: B) -> Int { if self.v { 1 } else { 0 } } }");
+    value("impl Conv[String] for B { fn conv(self: B) -> String { \"s\" } }");
+    value("let n: Int = B { v: true }.conv()");
+    assert_eq!(value("n + 1").as_deref(), Some("2"));
+    assert_eq!(
+        value("Conv[String].conv(B { v: false })").as_deref(),
+        Some("s")
+    );
+    value("fn f[X: Conv[Int]](x: X) -> Int { x.conv() * 10 }");
+    assert_eq!(value("f(B { v: true })").as_deref(), Some("10"));
+}
+
 // The REPL prints the value of each input instead of rejecting it.
 #[test]
 fn repl_shows_discarded_values() {

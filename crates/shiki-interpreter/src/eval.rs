@@ -2391,6 +2391,9 @@ impl Session {
             }
         }
         program.functions[0].body.kind = ExprKind::Block(statements, None);
+        // The session is assembled from submissions, so generic traits are
+        // expanded here as `parse` does for a file (ADR 0161).
+        expand_generic_traits(&mut program)?;
         let checked = crate::check::check_with_layout(&program, crate::types::ModuleLayout::Repl)?;
         if type_only {
             let ty = tail_span.and_then(|s| checked.type_at(s)).ok_or_else(|| {

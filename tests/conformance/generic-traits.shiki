@@ -80,7 +80,7 @@ impl Swap[String] for P {
 }
 fn swapped[X: Swap[Int, Out = Int] + Swap[String, Out = String]](x: X) -> (Int, String) {
   let a: Int = Swap[Int].swap(x, 1)
-  let b: String = Swap[String].swap(x, "s")
+  let b: String = x.swap("s")
   (a + 1, b + "?")
 }
 // The expected type picks an instance even when the result mentions the
