@@ -224,9 +224,11 @@ impl Checker<'_> {
             let declared = self.globals.ty(t, self.scope)?;
             self.inf.unify(&declared, &result, c.body.span)?;
         }
-        // The closure may be applied on a worker thread when the whole
-        // `Task.all` is a member of a task group.
+        // Captures stay transferable, as for a task handler closure, so
+        // the task that applies the closure is not tied to one thread.
         self.transfer_handler(expr)?;
+        // The async callback convention keeps the closure from being
+        // called synchronously, as for a named worker.
         let row = EffectRow {
             async_callback: true,
             ..EffectRow::default()
