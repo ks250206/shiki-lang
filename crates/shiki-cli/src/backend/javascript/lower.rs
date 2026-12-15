@@ -271,6 +271,19 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         lower.module.code.push_str(&format!("var {names};\n"));
         lower.module.code.push_str(include_str!("codec.mjs"));
     }
+    // The runtime files of ADR 0178-0180 come with their first caller.
+    for (call, file) in [
+        ("\"Toml.", include_str!("formats.mjs")),
+        ("\"Yaml.", include_str!("formats.mjs")),
+        ("calendarOp(", include_str!("calendar.mjs")),
+        ("regexOp(", include_str!("regex.mjs")),
+        ("digestOp(", include_str!("digest.mjs")),
+        ("tensorFactor(", include_str!("linalg.mjs")),
+    ] {
+        if lower.module.code.contains(call) && !lower.module.code.contains(file) {
+            lower.module.code.push_str(file);
+        }
+    }
     // Exact records reach the runtime's operators, so std.exact brings its
     // arithmetic along whether or not a primitive is called.
     if program
@@ -997,6 +1010,10 @@ impl Lower<'_> {
                 | "Csv.decode_options"
                 | "Csv.encode_options"
                 | "Csv.decode_record"
+                | "Toml.encode"
+                | "Toml.decode"
+                | "Yaml.encode"
+                | "Yaml.decode"
         ) {
             return Ok(None);
         }
@@ -2155,7 +2172,8 @@ impl Lower<'_> {
         }
         match n.text.as_str() {
             "Fs.read_text" | "Fs.read_bytes" | "Fs.list" | "Fs.write_text" | "Fs.write_bytes"
-            | "Fs.create_dir" | "Http.get" | "Cli.args" | "Task.sleep" => {
+            | "Fs.replace_text" | "Fs.replace_bytes" | "Fs.create_dir" | "Http.get"
+            | "Cli.args" | "Task.sleep" => {
                 self.host = true;
                 Ok(format!(
                     "hostTask.bind(null, {}, {})",
@@ -2530,6 +2548,12 @@ impl Lower<'_> {
                 | "transpose" | "matmul" | "solve" | "least_squares" | "add_bias" | "relu"
                 | "tanh" | "stop_gradient" => Ok(format!(
                     "scientificMethod({v}, {}, [{args}], {})",
+                    quote(op),
+                    site(span)
+                )),
+                // Dense factorizations of linear.rs (ADR 0180).
+                "inverse" | "determinant" | "lu" | "cholesky" | "eigh" | "svd" => Ok(format!(
+                    "tensorFactor({v}, {}, {})",
                     quote(op),
                     site(span)
                 )),
@@ -3035,6 +3059,17 @@ impl Lower<'_> {
                             format!("emptyQueue({}, [{a}][0], {pos})", quote(name))
                         }
                         "Char.from_int" => format!("charFromInt({a}, {pos})"),
+                        // std.time, std.regex and std.hash primitives in
+                        // their own runtime files (ADR 0178).
+                        _ if name.starts_with("Calendar.") => {
+                            format!("calendarOp({}, [{a}], {pos})", quote(name))
+                        }
+                        _ if name.starts_with("Regex.") => {
+                            format!("regexOp({}, [{a}], {pos})", quote(name))
+                        }
+                        _ if name.starts_with("Hash.") || name.starts_with("Digest.") => {
+                            format!("digestOp({}, [{a}], {pos})", quote(name))
+                        }
                         // The std.exact primitives (ADR 0173).
                         _ if ["BigInt.", "Rational.", "Decimal.", "BigFloat.", "Interval."]
                             .iter()
