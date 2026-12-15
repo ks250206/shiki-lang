@@ -37,6 +37,17 @@ pub(crate) const OPERATOR_TRAITS: &[(&str, &str, &str)] = &[
     ("%", "Rem", "rem"),
 ];
 
+/// Whether a fixed-width integer can satisfy the bound `name` of a free
+/// generic function (ADR 0162): the arithmetic operator traits.
+pub fn fixed_operator(name: &str) -> bool {
+    matches!(name, "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg")
+}
+
+/// Whether a fixed-width integer type is signed (`I8`, not `U8`).
+pub(crate) fn signed(w: Width) -> bool {
+    w.suffix().starts_with('i')
+}
+
 /// The type argument of a generic standard trait inside its requirements.
 pub(crate) const ARGUMENT: &str = "@Arg";
 
@@ -365,6 +376,15 @@ impl Globals<'_> {
     /// The associated type of a built-in implementation: `Int.Output` is
     /// `Int`, `Int.Error` (Parse) is `String`.
     pub(crate) fn builtin_item(&self, owner: &Ty, interface: &str, item: &str) -> Option<Ty> {
+        // A fixed-width integer's operators keep its width (ADR 0162); the
+        // obligation of the bound decides whether it may stand there.
+        if let Ty::Fixed(w) = owner
+            && fixed_operator(interface)
+            && item == "Output"
+            && self.standard(interface)
+        {
+            return (interface != "Neg" || signed(*w)).then(|| owner.clone());
+        }
         if !self.standard(interface) || self.builtin_implements(owner, interface, &[]) != Some(true)
         {
             return None;

@@ -135,6 +135,7 @@ impl Checker<'_> {
             self.reject_stream_value(sig.function, n.span)?;
             self.definitions.insert(n.span, sig.function.name.span);
             let mut ty = sig.instantiate(&mut self.inf, n.span, &[]);
+            self.free_operator_bounds(sig, n.span);
             let Ty::Function(_, _, row) = &mut ty else {
                 unreachable!()
             };

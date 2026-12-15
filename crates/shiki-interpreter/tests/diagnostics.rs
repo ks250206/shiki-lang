@@ -837,12 +837,14 @@ fn literal_and_syntax_messages_name_the_problem() {
             "newtype Id has no field '0'; read the wrapped value with .value()".into()
         )
     );
-    let generic = "fn add[T: Add](a: T, b: T) -> T.Output { a + b }\nfn main() effects { Console } { println(add(1u8, 2u8)) }";
+    // Fixed-width integers satisfy the operator bounds of a generic
+    // function, but an unsigned one has no negation (ADR 0162).
+    let generic = "fn neg[T: Neg](a: T) -> T.Output { -a }\nfn main() effects { Console } { println(neg(1u8)) }";
     assert_eq!(
         message(generic),
         (
             "SHK-T007",
-            "U8 does not implement Add, so Add.Output is undefined; fixed-width integers use arithmetic operators only outside generic functions (ADR 0104)".into()
+            "U8 does not implement Neg, so Neg.Output is undefined; an unsigned integer has no negation (ADR 0162)".into()
         )
     );
     let clock = "fn main() effects { Console, Clock } { println(Clock.monotonic_nanos()) }";
@@ -1310,9 +1312,14 @@ fn bound_equalities_name_the_item_and_the_rule() {
             "Add.Output of M is Int, but a bound requires Add[Output = M]",
         ),
         (
-            format!("{total}fn main() {{\n  let a: U8 = 1\n  let b = total([a], a)\n}}"),
+            "struct Pair[T] { a: T, b: T }\nimpl[T: Add] Pair[T] {\n  fn sum(self: Self) -> T.Output { self.a + self.b }\n}\nfn main() effects { Console } { println(Pair { a: 1u8, b: 2u8 }.sum()) }".into(),
             "SHK-T007",
-            "fixed-width integers use arithmetic operators only outside generic functions",
+            "U8 does not implement Add; a fixed-width integer satisfies an operator bound of a generic function, not of an impl, struct or trait (ADR 0162)",
+        ),
+        (
+            format!("{total}fn main() {{\n  let a: U8 = 1\n  let b = total([a], 2u16)\n}}"),
+            "SHK-T001",
+            "expected U8, found U16",
         ),
         (
             "fn f[T: Add[Int, Output = T]](a: T) -> T { a }\nfn main() {}".into(),
@@ -1456,6 +1463,11 @@ fn unsupported_trait_forms_say_what_to_write_instead() {
             "struct Box[T] { v: T }\nimpl Display for Box[Int] {\n  fn to_string(self: Self) -> String { \"b\" }\n}\nfn main() {}".into(),
             "SHK-T007",
             "a trait is implemented for every instance of a generic type, not for one such as Box[Int]; write impl[T] Display for Box[T]",
+        ),
+        (
+            "trait T1 {\n  fn ap[U](self: Self, u: U) -> U\n}\nfn f(x: dyn T1) -> Int { 1 }\nfn main() {}".into(),
+            "SHK-T007",
+            "trait 'T1' cannot be used as dyn T1: method 'ap' declares its own type parameters",
         ),
     ] {
         let (found, text) = message(&src);

@@ -1,0 +1,63 @@
+// Fixed-width integers satisfy the operator bounds of generic functions
+// (ADR 0162): arithmetic keeps the argument's width and its overflow
+// checks, directly, through a function value, through another generic
+// function, inside closures and in async functions.
+fn total[T: Add[T, Output = T]](xs: Array[T], start: T) -> T {
+  let mut acc = start
+  for x in xs {
+    acc += x
+  }
+  acc
+}
+
+fn twice[T: Add](x: T) -> T.Output { x + x }
+
+fn both[T: Add[Output = T]](a: T, b: T) -> T { total([a, b], a) }
+
+fn flip[T: Neg[Output = T]](x: T) -> T { -x }
+
+fn dot[T: Add[Output = T] + Mul[Output = T]](a: Array[T], b: Array[T], zero: T) -> T {
+  let mut acc = zero
+  for i in 0..<a.len() {
+    acc = acc + a[i] * b[i]
+  }
+  acc
+}
+
+fn split[T: Div[Output = T] + Rem[Output = T] + Sub[Output = T]](a: T, b: T) -> (T, T, T) { (a / b, a % b, a - b) }
+
+fn folded[T: Add[Output = T]](xs: Array[T], z: T) -> T { xs.iter().fold(z, fn(a, x) { a + x }) }
+
+fn largest[T: Ord](xs: Array[T]) -> T {
+  let mut best = xs[0]
+  for x in xs {
+    best = best.max(x)
+  }
+  best
+}
+
+async fn add_all[T: Add[Output = T]](xs: Array[T], z: T) -> T effects { Async } {
+  let mut acc = z
+  for x in xs {
+    acc = acc + x
+  }
+  acc
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let bytes: Array[U8] = [10, 20, 30]
+  println(total(bytes, 0u8))
+  println((twice(100u8), twice(-5i16), both(7u32, 8u32)))
+  println((flip(5i8), flip(-127i8)))
+  println(dot([1u16, 2u16], [3u16, 4u16], 0u16))
+  println((split(17u8, 5u8), split(-7i32, 2i32)))
+  println(folded([1i8, 2i8, 3i8], 4i8))
+  println((total([18446744073709551614u64], 1u64), total([170141183460469231731687303715884105726i128], 1i128)))
+  let f = total
+  println(f([1i32, 2i32], 3i32))
+  println((largest([3u8, 250u8, 7u8]), largest([-3i64, -1i64])))
+  println(await add_all([1u8, 2u8], 3u8))
+  println(await add_all[I16]([1, 2], -3))
+  println((total([1.5, 2.0], 0.5), total([1, 2], 3), total(["a", "b"], "c")))
+  Ok(())
+}

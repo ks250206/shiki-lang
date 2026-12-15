@@ -519,11 +519,13 @@ function builtinHook(ctx, v, op, args, span, shape) {
       if (compare(sortable(a), sortable(b), ctx, span) > 0) fail(span, "SHK-R003", "clamp bounds out of order");
       return compare(sortable(v), sortable(a), ctx, span) < 0 ? a : compare(sortable(v), sortable(b), ctx, span) > 0 ? b : v;
     case "@source": return variant("None", [], span);
+    // Through an operator bound, `shape` is the width of a fixed-width
+    // integer type argument (ADR 0162); other integers are Int.
     case "@add": case "@sub": case "@mul": case "@div": case "@rem": {
       const symbol = { "@add": "+", "@sub": "-", "@mul": "*", "@div": "/", "@rem": "%" }[op.split("#")[0]];
-      return binary(v, symbol, a, typeof v === "bigint" ? -64 : 0, span);
+      return binary(v, symbol, a, typeof v === "bigint" ? shape ?? -64 : 0, span);
     }
-    case "@neg": return negate(v, typeof v === "bigint" ? -64 : 0, span);
+    case "@neg": return negate(v, typeof v === "bigint" ? shape ?? -64 : 0, span);
   }
   fail(span, "SHK-R003", "missing trait method " + op);
 }

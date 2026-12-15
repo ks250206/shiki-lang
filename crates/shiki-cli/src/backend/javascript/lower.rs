@@ -559,6 +559,11 @@ fn element_extras(ty: Option<&Ty>) -> String {
     }
 }
 
+/// The `$shapes` key of the integer width of type parameter `param`.
+fn width_key(param: &str) -> String {
+    format!("{param}#w")
+}
+
 pub(super) fn width(ty: Option<&Ty>) -> i32 {
     match ty {
         Some(Ty::Int) => -64,
@@ -1426,14 +1431,22 @@ impl Lower<'_> {
 
     /// The `$shapes` argument of a call to a generic function: the shape of
     /// each type parameter as this call instantiates it, read from the
-    /// argument types (ADR 0123). `None` when no parameter holds a Char.
-    fn type_shapes(&mut self, callee: &Function, args: &[Expr]) -> Option<String> {
+    /// argument types and the call's `result` type (ADR 0123), and the
+    /// width of a fixed-width integer under an operator bound (ADR 0162).
+    /// `None` when no parameter needs either.
+    fn type_shapes(
+        &mut self,
+        callee: &Function,
+        args: &[Expr],
+        result: Option<&Ty>,
+    ) -> Option<String> {
         if callee.generics.is_empty() {
             return None;
         }
         let checked = self.checked;
         let pairs = (callee.params.iter().zip(args))
-            .filter_map(|((_, declared), arg)| Some((declared, checked.type_at(arg.span)?)));
+            .filter_map(|((_, declared), arg)| Some((declared, checked.type_at(arg.span)?)))
+            .chain(callee.result.as_ref().zip(result));
         self.instantiated_shapes(callee, pairs)
     }
 
@@ -1490,6 +1503,25 @@ impl Lower<'_> {
             {
                 let shape = shapes.build(ty);
                 entries.push(format!("{}: {shape}", quote(name)));
+            }
+            // A fixed-width integer under an operator bound: the generic
+            // body's arithmetic checks overflow at its width (ADR 0162).
+            let operator = callee
+                .bounds
+                .iter()
+                .any(|(p, b)| p.text == *name && shiki_interpreter::fixed_operator(&b.text));
+            match bound.get(name) {
+                Some(ty @ Ty::Fixed(_)) if operator => {
+                    entries.push(format!("{}: {}", quote(&width_key(name)), width(Some(ty))));
+                }
+                Some(Ty::Param(p)) if operator && self.generic.contains(p) => {
+                    entries.push(format!(
+                        "{}: $shapes?.[{}]",
+                        quote(&width_key(name)),
+                        quote(&width_key(p))
+                    ));
+                }
+                _ => {}
             }
         }
         if entries.is_empty() {
@@ -1560,7 +1592,7 @@ impl Lower<'_> {
                     return Err(unsupported(arg.span, "task expression"));
                 };
                 let function = self.task_function(task)?;
-                let values = self.args(inputs)?;
+                let values = self.task_args(task, inputs)?;
                 jobs.push(format!("[{function}, [{values}]]"));
             }
             Ok(format!(
@@ -1570,9 +1602,27 @@ impl Lower<'_> {
             ))
         } else {
             let function = self.task_function(n)?;
-            let values = self.args(args)?;
+            let values = self.task_args(n, args)?;
             Ok(format!("await {function}($ctx, {values})"))
         }
+    }
+
+    /// The arguments of an awaited call: a generic async function also
+    /// receives its `$shapes` (ADR 0123, ADR 0162).
+    fn task_args(&mut self, n: &Name, args: &[Expr]) -> Fallible<String> {
+        let values = self.args(args)?;
+        if self.locals.contains_key(&n.text) {
+            return Ok(values);
+        }
+        let callee = self
+            .functions
+            .get(n.text.as_str())
+            .map(|&i| &self.declarations[i]);
+        Ok(match callee.and_then(|f| self.type_shapes(f, args, None)) {
+            Some(shapes) if values.is_empty() => shapes,
+            Some(shapes) => format!("{values}, {shapes}"),
+            None => values,
+        })
     }
 
     /// `code` with its narrow floats in shortest form for display (see
@@ -1667,10 +1717,18 @@ impl Lower<'_> {
                 self.use_method(&id, span);
                 return Ok(format!("{id}($ctx, {v}, {args})"));
             }
-            let shape = match op {
+            let shape = match op.split('#').next().unwrap_or(op) {
                 "@to_string" => match self.shape(ty) {
                     Some(shape) => format!(", {shape}"),
                     None => String::new(),
+                },
+                // A type parameter that may be a fixed-width integer passes
+                // its width to the arithmetic (ADR 0162).
+                "@add" | "@sub" | "@mul" | "@div" | "@rem" | "@neg" => match ty {
+                    Some(Ty::Param(p)) if self.generic.contains(p) => {
+                        format!(", $shapes?.[{}]", quote(&width_key(p)))
+                    }
+                    _ => String::new(),
                 },
                 _ => String::new(),
             };
@@ -2187,7 +2245,9 @@ impl Lower<'_> {
                     format!("invoke($ctx, {id}, {pos}, {a})")
                 } else if let Some(id) = self.reference(name, n.span) {
                     let callee = self.functions.get(name).map(|&i| &self.declarations[i]);
-                    match callee.and_then(|f| self.type_shapes(f, args)) {
+                    let result = self.checked.type_at(s);
+                    match callee.and_then(|f| self.type_shapes(f, args, result)) {
+                        Some(shapes) if a.is_empty() => format!("{id}($ctx, {shapes})"),
                         Some(shapes) => format!("{id}($ctx, {a}, {shapes})"),
                         None => format!("{id}($ctx, {a})"),
                     }

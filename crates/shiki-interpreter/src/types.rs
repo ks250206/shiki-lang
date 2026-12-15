@@ -10,9 +10,10 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
 };
+pub use traits::fixed_operator;
 pub(crate) use traits::{
     ARGUMENT, Arity, OPERATOR_TRAITS, STANDARD, builtin_conversion, builtin_target, descriptor,
-    hook, trait_arity,
+    hook, signed, trait_arity,
 };
 
 /// A hasher for the source spans and declared names the evaluator looks up
@@ -3201,6 +3202,14 @@ fn object_safety(t: &Trait) -> Option<String> {
         }
         if m.result.as_ref().is_some_and(mentions_self) {
             return Some(format!("method '{}' returns Self", m.name.text));
+        }
+        // As in Rust, a method with type parameters of its own makes a
+        // trait unusable as a trait object (ADR 0162).
+        if !m.generics.is_empty() {
+            return Some(format!(
+                "method '{}' declares its own type parameters",
+                m.name.text
+            ));
         }
     }
     None

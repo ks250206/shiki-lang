@@ -187,6 +187,17 @@ impl Checker<'_> {
         }
     }
 
+    /// Let a fixed-width integer satisfy the operator bounds of a free
+    /// generic function instantiated at `span` (ADR 0162). Bounds of impls,
+    /// structs and traits stay closed to them.
+    pub(super) fn free_operator_bounds(&mut self, sig: &Signature<'_>, span: Span) {
+        for (_, bound) in sig.bounds {
+            if fixed_operator(&bound.text) && self.globals.standard(&bound.text) {
+                self.fixed_operators.insert((span, bound.text.clone()));
+            }
+        }
+    }
+
     fn standard_bound(&self, param: &str, interface: &str) -> bool {
         self.globals.standard(interface)
             && self.bounds.iter().any(|(p, b)| {
@@ -1295,6 +1306,7 @@ impl Checker<'_> {
         };
         let start = self.inf.obligations.len();
         let ty = sig.instantiate(&mut self.inf, callee.span, &explicit);
+        self.free_operator_bounds(sig, callee.span);
         self.stream_obligations(start);
         let Ty::Function(mut params, result, row) = ty else {
             unreachable!("function signature")

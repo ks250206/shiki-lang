@@ -1320,6 +1320,12 @@ fn native_scalars_preserve_checks_spans_order_and_array_copies() {
         ("fn main() { let _ = Int.MAX + 1 }", "SHK-R001"),
         ("fn main() { let _ = -Int.MIN }", "SHK-R001"),
         ("fn main() { let _ = Int.MIN % -1 }", "SHK-R001"),
+        // A generic body checks a fixed-width argument at its own width
+        // (ADR 0162).
+        (
+            "fn add[T: Add[Output = T]](a: T, b: T) -> T { a + b }\nfn main() { let _ = add(200u8, 100u8) }",
+            "SHK-R001",
+        ),
         ("fn main() { let _ = 1 / 0 }", "SHK-R002"),
         ("fn main() { let _ = [1][-1] }", "SHK-R007"),
         (
