@@ -52,7 +52,7 @@ let entered = "0:0:0";
 function enter(parent, span) {
   if (parent.depth >= CALL_LIMIT) fail(span, "SHK-R005", "call depth limit exceeded");
   entered = span;
-  return { parent, depth: parent.depth + 1, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host, span };
+  return { parent, depth: parent.depth + 1, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host, operations: parent.operations, span };
 }
 function leave(parent, result) {
   entered = parent.span ?? "0:0:0";
@@ -89,6 +89,26 @@ function withConsole(ctx, span, body, handler) {
   const result = invoke({ ...ctx, emit, error: emit }, body, span);
   return handler ? result : variant("@tuple", [result, output], span);
 }
+// User effects (ADR 0060, 0154). `ctx.operations` maps each operation to
+// its innermost handler and the handlers outside it; a handler runs without
+// its own entry, so the same operation inside it forwards outward.
+function handleOperation(ctx, op, span, body, handler) {
+  const outer = ctx.operations?.get(op);
+  const operations = new Map(ctx.operations ?? []);
+  operations.set(op, { handler, outer });
+  return invoke({ ...ctx, operations }, body, span);
+}
+function perform(ctx, op, span, args) {
+  const frame = ctx.operations?.get(op);
+  if (!frame) fail(span, "SHK-E001", "unhandled operation " + op);
+  const operations = new Map(ctx.operations);
+  if (frame.outer) operations.set(op, frame.outer);
+  else operations.delete(op);
+  return invoke({ ...ctx, operations }, frame.handler, span, ...args);
+}
+function operation(op, span) {
+  return (ctx, ...args) => perform(ctx, op, span, args);
+}
 let writeError = text => {
   if (typeof process !== "undefined" && process.stderr?.write) process.stderr.write(text);
   else console.error(text.replace(/\n$/, ""));
@@ -121,6 +141,38 @@ function aggregate(value, parts, span) {
   return value;
 }
 function array(values, span) { return aggregate(values, values, span); }
+// `values.reachable(links, roots)`: the values reachable from the roots, in
+// their original order, with the checks and messages of graph.rs.
+function reachable(values, links, roots, span) {
+  const err = message => variant("Err", [message], span);
+  if (values.length !== links.length) return err("expected one adjacency list per value");
+  if (values.length > 65536) return err("graph node limit exceeded");
+  const index = id => id >= 0n && id < BigInt(values.length) ? Number(id) : undefined;
+  const edges = [];
+  let remaining = 262144;
+  for (const row of links) {
+    remaining -= row.length;
+    if (remaining < 0) return err("graph edge limit exceeded");
+    const targets = [];
+    for (const id of row) {
+      const i = index(id);
+      if (i === undefined) return err("graph index out of range");
+      targets.push(i);
+    }
+    edges.push(targets);
+  }
+  if (roots.length > 65536) return err("graph root limit exceeded");
+  const live = new Array(values.length).fill(false), work = [];
+  for (const id of roots) {
+    const i = index(id);
+    if (i === undefined) return err("graph index out of range");
+    if (!live[i]) { live[i] = true; work.push(i); }
+  }
+  while (work.length) {
+    for (const i of edges[work.pop()]) if (!live[i]) { live[i] = true; work.push(i); }
+  }
+  return variant("Ok", [array(values.filter((_, i) => live[i]), span)], span);
+}
 // Raise the depth of `value` after storing `part` in it (see aggregate).
 function deepen(value, part, span) {
   const d = part?.[depth] ?? 0;
@@ -1767,6 +1819,7 @@ function method(ctx, v, op, args, bits, span) {
     }
     case "top_k": case "bottom_k": case "top_k_by_key": case "bottom_k_by_key":
       return bestOf(ctx, v, op, a, b, span);
+    case "reachable": return reachable(v, a, b, span);
     case "dedup": return array(v.filter((x, i) => !i || !equal(v[i - 1], x)), span);
     case "unique": {
       const seen = new Set(), result = [];

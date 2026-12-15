@@ -1173,6 +1173,19 @@ pub(crate) trait Operations: Sized {
         mut args: Vec<Value>,
         span: Span,
     ) -> Result<Value, Self::Error> {
+        // The common Int methods skip the name comparisons of the arms below,
+        // which reach them last (#225).
+        if let Value::Lit(Literal::Int(x)) = base {
+            match op {
+                "abs" | "min" | "max" | "pow" => {
+                    return Ok(crate::basics::integer(x, op, &args, span)?);
+                }
+                "rem_euclid" | "div_euclid" | "signum" => {
+                    return Ok(integer_method(&base, op, &args, span)?);
+                }
+                _ => {}
+            }
+        }
         if crate::hooks::is_hook(op) {
             return crate::hooks::builtin(self, base, op, args, span);
         }

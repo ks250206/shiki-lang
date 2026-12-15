@@ -1,0 +1,59 @@
+// Array.reachable and the std.bytes encoders on every target (#221).
+import std.bytes
+
+fn main() effects { Console } {
+  // Every Shift_JIS pair and Windows-1252 byte, decoded and encoded again.
+  let mut ok = 0
+  let mut failed = 0
+  let mut sum = 0
+  for lead in 0x81..=0xfc {
+    if lead > 0x9f && lead < 0xe0 { continue }
+    for trail in 0x40..=0xfc {
+      if trail == 0x7f { continue }
+      match bytes.from_shift_jis([lead, trail]) {
+        Ok(text) => match bytes.to_shift_jis(text) {
+          Ok(back) => {
+            ok += 1
+            for (i, b) in back.iter().enumerate() { sum = (sum * 31 + b + i) % 1000000007 }
+          }
+          Err(e) => { failed += 1 }
+        },
+        Err(_) => {}
+      }
+    }
+  }
+  println((ok, failed, sum))
+  let mut w = 0
+  for b in 0x80..=0xff {
+    match bytes.from_windows1252([b]) {
+      Ok(text) => match bytes.to_windows1252(text) {
+        Ok(back) => { w = (w * 31 + back[0]) % 1000000007 }
+        Err(e) => println(e)
+      },
+      Err(e) => println(e)
+    }
+  }
+  println(w)
+  println(bytes.to_windows1252("\u{80}"))
+  println(bytes.to_windows1252("€ café"))
+  println(bytes.to_shift_jis("日本語 ｱ ¥ ‾ − \u{80}"))
+  println(bytes.to_shift_jis("\u{e000}"))
+  println(bytes.to_shift_jis("😀"))
+  println(bytes.to_latin1("café"))
+  println(bytes.to_latin1("日本"))
+  println(bytes.base64url([255, 254, 253, 1]))
+  println(bytes.from_base64url("__79AQ"))
+  println(bytes.from_base64url("__79AQ=="))
+  println(bytes.from_base64url("__79AR"))
+  println(bytes.from_base64url("A"))
+  println(bytes.from_base64url("+/"))
+  println(bytes.from_base64url(""))
+  let labels = ["A", "B", "C", "D"]
+  let links = [[1], [0], [3], [2]]
+  println(labels.reachable(links, [1]))
+  println(labels.reachable(links, [3, 0, 0]))
+  println(labels.reachable(links, []))
+  println(labels.reachable(links, [4]))
+  println(labels.reachable([[1]], [0]))
+  println(labels.reachable([[1], [9], [], []], [0]))
+}

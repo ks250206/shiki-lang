@@ -914,8 +914,12 @@ fn infer_program<'a>(
         return Err(d);
     }
     ghost::recursion(program, &definitions)?;
-    globals.ghost_clauses = ghost::clauses(program, &definitions, &types, &globals.enums);
-    globals.lemma_calls = ghost::lemma_calls(program, &definitions);
+    globals.ghost_clauses = ghost::clauses(program, &definitions, &types, &globals.enums)
+        .into_iter()
+        .collect();
+    globals.lemma_calls = ghost::lemma_calls(program, &definitions)
+        .into_iter()
+        .collect();
     // Allocation-free functions (ADR 0106). An editor sees every violation.
     let mut allocations = no_alloc::check(
         program,
@@ -941,18 +945,19 @@ fn infer_program<'a>(
             .get(span)
             .is_some_and(|ty| globals.plain_data(ty, &mut HashSet::new()))
     });
-    globals.moves = moves;
+    globals.moves = moves.into_iter().collect();
+    globals.parameter_names = crate::uniqueness::parameter_names(program);
     globals.cli_commands = cli_commands;
     globals.codecs = codecs;
     globals.enum_layouts = enum_layouts;
     globals.enum_map_slots = enum_map_slots;
-    globals.identities = identities;
+    globals.identities = identities.into_iter().collect();
     globals.literals = literals
         .into_iter()
         .filter_map(|(span, width)| Some((span, width?)))
         .collect();
     globals.rewrites = rewrites;
-    globals.plain_assignments = plain_assignments;
+    globals.plain_assignments = plain_assignments.into_iter().collect();
     redundant_arms.sort_by_key(|s: &Span| (s.file, s.start));
     redundant_arms.dedup();
     globals.redundant_arms = redundant_arms;

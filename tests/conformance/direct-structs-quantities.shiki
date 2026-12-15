@@ -1,0 +1,59 @@
+// Structs with array fields and quantities on the native direct path (ADR 0156).
+struct Board {
+  w: Int,
+  cells: Array[Bool],
+}
+
+struct Particle {
+  x: Quantity[F64, Meter],
+  v: Quantity[F64, MeterPerSecond],
+}
+
+fn count(b: Board, row: Int) -> Int {
+  let mut n = 0
+  for i in 0..<b.w {
+    if b.cells[row * b.w + i] { n += 1 }
+  }
+  n
+}
+
+fn step(p: Particle, dt: Quantity[F64, Second]) -> Particle {
+  Particle { x: p.x + p.v * dt, v: p.v }
+}
+
+fn main() effects { Console } {
+  let mut cells: Array[Bool] = []
+  for i in 0..<12 { cells = cells.push(i % 3 == 0) }
+  let mut b = Board { w: 4, cells: cells }
+  println(count(b, 0))
+  b.cells[1] = true
+  println(count(b, 0))
+  println(b.cells.len())
+  let mut p = Particle { x: Quantity[F64, Meter](0.0), v: Quantity[F64, MeterPerSecond](1.5) }
+  let dt = Quantity[F64, Second](0.25)
+  for _ in 0..<4 { p = step(p, dt) }
+  println(p.x)
+  println(-p.x)
+  println((-p.x).abs())
+  println(p.x * 2.0)
+  println(p.x / Quantity[F64, Meter](3.0))
+  let big = Quantity[F64, Meter](12345678901.0)
+  let small = Quantity[F64, Meter](0.0000001)
+  println(big)
+  println(small)
+  println(big.value())
+  println(Quantity[F64, Meter](16.0).value().sqrt())
+  println(p.x.min(Quantity[F64, Meter](1.0)))
+  println(p.x.max(Quantity[F64, Meter](1.0)))
+  println(p.x.is_finite())
+  println(format("x = {}", p.x))
+  println(p.v)
+  println(p.v * dt * 2.0 / dt)
+  println(p.x < Quantity[F64, Meter](2.0))
+  println(p.x >= Quantity[F64, Meter](2.0))
+  let mut total = Quantity[F64, Meter](0.0)
+  total += p.x
+  total -= Quantity[F64, Meter](0.25)
+  println(total)
+  assert (p.x.value() == 1.5)
+}

@@ -410,7 +410,7 @@ async fn get_data(address: String) -> Result[String, String]
 
 Effect は何をするかを示す静的契約であり権限そのものではない。実行は capability token とホスト policy によって制限する。ファイルは root/path、ネットワークは host/port、プロセスは executable/args 等に限定できる。デフォルト拒否。外部入力は検査し、制約付き型へ変換する。決定論的 seeded RNG は値として扱えば純粋に実装可能。外部 RNG は Random effect。
 
-開発版の多相効果行と同期の Console 操作は [ADR 0050](specification/0050-effects.md)、型付きの独自操作と非同期タスクのハンドラーは [ADR 0060](specification/0060-host-effects.md) に従う。捕捉した操作だけを処理し、残る操作の効果と権限を検査する。継続は値として公開しない。
+開発版の多相効果行と同期の Console 操作は [ADR 0050](specification/0050-effects.md)、型付きの独自操作と非同期タスクのハンドラーは [ADR 0060](specification/0060-host-effects.md) に従う。捕捉した操作だけを処理し、残る操作の効果と権限を検査する。継続は値として公開しない。同期の独自操作はネイティブ・WASM・JavaScript でも実行する（[ADR 0154](specification/0154-user-effects-on-every-backend.md)）。
 
 ### 6.3 非同期・並行性
 

@@ -51,6 +51,6 @@
 
 直接の操作を囲む場合は一致した操作に必要なラベルだけを除く。宣言された非同期関数を囲む場合、すべての操作を置換した `Clock` と `Random` を除く。`Network` と `FileSystem` はその関数がほかの通信やファイル操作も行う可能性があるため残す。例えば `Http.handle` は `Http.request`、`Https.get`、`Tcp.exchange` を処理しない。すべての実際の外部操作に従来の実行時ポリシーを適用する。
 
-独自の操作宣言を含むプログラムの native・Wasm・JavaScript へのコンパイルは対象外とし、バックエンドで診断する。従来の同期 `Console` ハンドラーの仕様は維持する。
+独自の操作宣言を含むプログラムの native・Wasm・JavaScript へのコンパイルは対象外とし、バックエンドで診断する（同期の処理は [ADR 0154](0154-user-effects-on-every-backend.md) で全バックエンドに広げた）。従来の同期 `Console` ハンドラーの仕様は維持する。
 
 [ガイド](../docs/src/content/docs/guide/host-effects.md)、[実行例](../examples/host-effects.shiki)、[検査・実行テスト](../crates/shiki-interpreter/tests/host_effects.rs) を参照。

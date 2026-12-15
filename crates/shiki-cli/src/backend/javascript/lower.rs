@@ -7,9 +7,6 @@ use shiki_syntax::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Module> {
-    if let Some(op) = program.operations.first() {
-        return Err(unsupported(op.name.span, "user effect"));
-    }
     let functions = program
         .functions
         .iter()
@@ -104,6 +101,11 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
             main: None,
         },
         functions,
+        operations: program
+            .operations
+            .iter()
+            .map(|op| op.name.text.as_str())
+            .collect(),
         needed: program
             .functions
             .iter()
@@ -301,6 +303,8 @@ struct Lower<'a> {
     checked: &'a Checked<'a>,
     module: Module,
     functions: HashMap<&'a str, usize>,
+    /// User effect operations by name (ADR 0154).
+    operations: HashSet<&'a str>,
     needed: Vec<bool>,
     pending: Vec<usize>,
     /// The function and span that first referenced each function, so an
@@ -995,7 +999,7 @@ impl Lower<'_> {
             !matches!(
                 s.as_str(),
                 "Async" | "Console" | "FileSystem" | "Network" | "Clock" | "State"
-            )
+            ) && !self.operations.contains(s.as_str())
         }) {
             return Err(unsupported(span, format!("effect {effect}")));
         }
@@ -2052,6 +2056,8 @@ impl Lower<'_> {
             | "bottom_k"
             | "top_k_by_key"
             | "bottom_k_by_key"
+            // Reachability over an adjacency list (#221).
+            | "reachable"
             // collect() into Result/Option (#215).
             | "@sequence" => Ok(format!(
                 "method($ctx, {v}, {}, [{args}], {bits}, {})",
@@ -2091,6 +2097,13 @@ impl Lower<'_> {
             Lit(l) => return literal(l, s),
             // Ghost: only the verifier reads a quantifier (ADR 0073).
             Quantifier(..) => return literal(&Literal::Bool(true), s),
+            // An operation as a function value (ADR 0154).
+            Var(n)
+                if !self.locals.contains_key(&n.text)
+                    && self.operations.contains(n.text.as_str()) =>
+            {
+                format!("operation({}, {pos})", quote(&n.text))
+            }
             Var(n) => {
                 let name = n.text.as_str();
                 let global = !self.locals.contains_key(name);
@@ -2145,6 +2158,14 @@ impl Lower<'_> {
             }
             // A lemma call is a proof step, never run (ADR 0089).
             Call(..) if self.checked.erased_call(e) => "undefined".into(),
+            // A user effect operation (ADR 0154).
+            Call(n, args)
+                if !self.locals.contains_key(&n.text)
+                    && self.operations.contains(n.text.as_str()) =>
+            {
+                let a = self.args(args)?;
+                format!("perform($ctx, {}, {pos}, [{a}])", quote(&n.text))
+            }
             Call(n, args) => {
                 let name = n.text.as_str();
                 let local = self.locals.get(name).cloned().map(|v| self.temp(n.span, v));
@@ -2213,7 +2234,12 @@ impl Lower<'_> {
                         | "Bytes.hex"
                         | "Bytes.from_hex"
                         | "Bytes.base64"
-                        | "Bytes.from_base64" => {
+                        | "Bytes.from_base64"
+                        | "Bytes.base64url"
+                        | "Bytes.from_base64url"
+                        | "Bytes.to_latin1"
+                        | "Bytes.to_windows1252"
+                        | "Bytes.to_shift_jis" => {
                             self.bytes = true;
                             format!("byteMethod({}, {a}, {pos})", quote(name))
                         }
@@ -2364,6 +2390,20 @@ impl Lower<'_> {
                 format!("at({values}, {index}, {})", site(i.span))
             }
             Method(..) if self.int_method(e).is_some() => format!("big({})", self.int(e)?),
+            // `Op.handle(body, handler)` (ADR 0154). A task body needs the
+            // interpreter, like other task expressions.
+            Method(v, n, args)
+                if n.text == "handle"
+                    && let Var(op) = &v.kind
+                    && !self.locals.contains_key(&op.text)
+                    && self.operations.contains(op.text.as_str()) =>
+            {
+                if !matches!(self.checked.type_at(args[0].span), Some(Ty::Function(..))) {
+                    return Err(unsupported(args[0].span, "task expression"));
+                }
+                let a = self.args(args)?;
+                format!("handleOperation($ctx, {}, {pos}, {a})", quote(&op.text))
+            }
             Method(v, n, args) => self.method(v, n, args, s)?,
             Struct(n, fields) | Validated(n, fields) => {
                 if let Some(slots) = self.checked.enum_map_slots(n.span) {
