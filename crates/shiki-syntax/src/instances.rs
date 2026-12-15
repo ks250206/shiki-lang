@@ -547,7 +547,19 @@ fn substitute_expr(e: &mut Expr, map: &HashMap<&str, &Type>) {
         return;
     }
     let sub = |t: &mut Type| *t = substitute(t, map);
-    let callee = |c: &mut Callee| c.type_args.iter_mut().for_each(sub);
+    // `T.default()` is the callee `T@default` (ADR 0119); its owner takes
+    // the argument as `Int@default`, or `Box@of` with the type arguments
+    // of `Box[U8]`.
+    let callee = |c: &mut Callee| {
+        c.type_args.iter_mut().for_each(sub);
+        if let Some((owner, member)) = c.name.text.split_once('@')
+            && let Some(Type::Named(name, args)) = map.get(owner).copied()
+            && (args.is_empty() || c.type_args.is_empty())
+        {
+            c.name.text = format!("{}@{member}", name.text);
+            c.type_args = args.clone();
+        }
+    };
     match &mut e.kind {
         Block(stmts, tail) => {
             for s in stmts {

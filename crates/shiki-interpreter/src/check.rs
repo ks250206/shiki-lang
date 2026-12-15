@@ -2387,6 +2387,16 @@ impl Checker<'_> {
                     self.hint = Some(self.inf.resolve(expected));
                 }
             }
+            // `p.conv[Bool](true)` with explicit type arguments (ADR 0150).
+            ExprKind::Apply(f, _)
+                if let ExprKind::Index(callee, _) = &f.kind
+                    && let ExprKind::Field(_, name) = &callee.kind
+                    && self.globals.qualified.iter().any(|(_, m)| *m == name.text) =>
+            {
+                if self.hint.is_none() {
+                    self.hint = Some(self.inf.resolve(expected));
+                }
+            }
             ExprKind::Block(_, Some(tail)) => self.conversion_target(tail, expected),
             ExprKind::If(_, yes, no) => {
                 self.conversion_target(yes, expected);
@@ -2404,7 +2414,7 @@ impl Checker<'_> {
     }
 
     fn conversion_target(&mut self, expr: &Expr, expected: &Ty) {
-        if let ExprKind::Method(..) = &expr.kind {
+        if let ExprKind::Method(..) | ExprKind::Apply(..) = &expr.kind {
             let saved = self.hint.take();
             self.conversion_hint(expr, expected);
             if let Some(hint) = self.hint.take() {
@@ -5804,7 +5814,9 @@ impl Checker<'_> {
         use ExprKind::*;
         let span = expr.span;
         let hint = match self.hint.take() {
-            None if matches!(expr.kind, Method(..)) => self.conversion_targets.remove(&span),
+            None if matches!(expr.kind, Method(..) | Apply(..)) => {
+                self.conversion_targets.remove(&span)
+            }
             hint => hint,
         };
         let ty = match &expr.kind {

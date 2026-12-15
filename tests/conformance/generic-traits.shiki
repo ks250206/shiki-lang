@@ -193,6 +193,23 @@ fn kept_number(p: P) -> Int {
   }
 }
 
+// `T.default()` in a default body names the instance's type argument; an
+// explicitly generic method is still chosen by the expected result.
+trait Fallback[T] {
+  fn fallback(self: Self) -> T { T.default() }
+}
+impl Fallback[Int] for P {}
+impl Fallback[String] for P {}
+trait Probe[T] {
+  fn probe[U](self: Self, x: U) -> T
+}
+impl Probe[Int] for P {
+  fn probe[U](self: P, x: U) -> Int { 1 }
+}
+impl Probe[String] for P {
+  fn probe[U](self: P, x: U) -> String { "probe" }
+}
+
 fn main() effects { Console } {
   let p = P { x: 1, y: 2 }
   let text: String = p.conv()
@@ -222,4 +239,8 @@ fn main() effects { Console } {
   let wrapped: Option[String] = p.boxed("w")
   println((kept, Keep[String].keep(p, "k"), wrapped))
   println((kept_text(p, false), kept_number(p)))
+  let zero: Int = p.fallback()
+  let empty: String = p.fallback()
+  let probed: String = p.probe[Bool](true)
+  println((zero, empty, probed))
 }
