@@ -206,7 +206,7 @@ pub fn expand_generic_traits(p: &mut Program) -> Fallible<()> {
     }
     // Only the ranges made before any copy belong to template bodies; a
     // copy's own ranges are never copied again.
-    let originals = p.synthetic.len();
+    let originals = Originals::of(p);
     let mut next = p
         .synthetic
         .iter()
@@ -249,7 +249,7 @@ pub fn expand_generic_traits(p: &mut Program) -> Fallible<()> {
                     &mut p.suffixed,
                     &mut p.constant_arrays,
                     &mut p.synthetic,
-                    originals,
+                    &originals,
                 );
             }
         }
@@ -257,6 +257,42 @@ pub fn expand_generic_traits(p: &mut Program) -> Fallible<()> {
         p.traits.push(instance);
     }
     Ok(())
+}
+
+/// The spans that the parser made, before any default body is copied,
+/// each list sorted by file and start: a copy finds the spans inside its
+/// body by binary search, so that many instances of a template whose
+/// program holds many such spans take time in proportion to their copies.
+struct Originals {
+    /// Synthetic ranges with the source each stands for, sorted by source.
+    synthetic: Vec<(Span, Span)>,
+    suffixed: Vec<Span>,
+    constant_arrays: Vec<Span>,
+}
+
+impl Originals {
+    fn of(p: &Program) -> Self {
+        let key = |s: &Span| (s.file, s.start);
+        let mut synthetic = p.synthetic.clone();
+        synthetic.sort_by_key(|(_, source)| key(source));
+        let mut suffixed = p.suffixed.clone();
+        suffixed.sort_by_key(key);
+        let mut constant_arrays: Vec<Span> = p.constant_arrays.iter().copied().collect();
+        constant_arrays.sort_by_key(key);
+        Originals {
+            synthetic,
+            suffixed,
+            constant_arrays,
+        }
+    }
+}
+
+/// The items of `sorted` whose span, given by `span`, starts within
+/// `lo..=hi` of `file` and ends by `hi`.
+fn inside<T>(sorted: &[T], span: impl Fn(&T) -> Span, file: usize, lo: usize, hi: usize) -> &[T] {
+    let from = sorted.partition_point(|t| (span(t).file, span(t).start) < (file, lo));
+    let to = sorted.partition_point(|t| (span(t).file, span(t).start) <= (file, hi));
+    &sorted[from..to.max(from)]
 }
 
 /// Moves the spans of a default body copied into another instance to a
@@ -271,7 +307,7 @@ fn move_default(
     suffixed: &mut Vec<Span>,
     constant_arrays: &mut HashSet<Span>,
     synthetic: &mut Vec<(Span, Span)>,
-    originals: usize,
+    originals: &Originals,
 ) {
     let (file, lo, hi) = (d.name.span.file, d.name.span.start, d.body.span.end);
     if d.name.span.is_synthetic() || hi < lo {
@@ -291,11 +327,9 @@ fn move_default(
     // their own (ADR 0168); the copy's elements get a fresh range, so that
     // each instance types them on its own.
     let mut elements: Vec<(Span, usize)> = vec![];
-    let used: Vec<(Span, Span)> = synthetic[..originals]
+    let used: Vec<(Span, Span)> = inside(&originals.synthetic, |(_, source)| *source, file, lo, hi)
         .iter()
-        .filter(|(range, source)| {
-            range.file == file && source.file == file && lo <= source.start && source.end <= hi
-        })
+        .filter(|(range, source)| range.file == file && source.end <= hi)
         .copied()
         .collect();
     for (range, source) in used {
@@ -310,6 +344,8 @@ fn move_default(
         ));
         *next += range.end - range.start + 1;
     }
+    // Disjoint ranges sorted by start, for a binary search per span.
+    elements.sort_by_key(|(range, _)| range.start);
     let mut shift = |s: &mut Span| {
         if s.file != file {
             return;
@@ -320,10 +356,11 @@ fn move_default(
                 s.end = s.end - lo + base;
             }
         } else if let Some((range, to)) = elements
-            .iter()
+            [..elements.partition_point(|(range, _)| range.start <= s.start)]
+            .last()
             // Half-open, as `Program::origin` reads them: adjacent ranges
             // share an end, which belongs to the next one.
-            .find(|(range, _)| range.start <= s.start && s.start < range.end)
+            .filter(|(range, _)| s.start < range.end)
         {
             s.start = s.start - range.start + to;
             s.end = s.end - range.start + to;
@@ -331,9 +368,9 @@ fn move_default(
     };
     // `0i64` is recognized by its span (ADR 0124); the copy keeps its
     // suffix.
-    let moved: Vec<Span> = suffixed
+    let moved: Vec<Span> = inside(&originals.suffixed, |s| *s, file, lo, hi)
         .iter()
-        .filter(|s| s.file == file && lo <= s.start && s.end <= hi)
+        .filter(|s| s.end <= hi)
         .map(|s| {
             let mut s = *s;
             shift(&mut s);
@@ -343,9 +380,9 @@ fn move_default(
     suffixed.extend(moved);
     // An array constant's use is built once by its span (ADR 0168); so is
     // the copy's.
-    let arrays: Vec<Span> = constant_arrays
+    let arrays: Vec<Span> = inside(&originals.constant_arrays, |s| *s, file, lo, hi)
         .iter()
-        .filter(|s| s.file == file && lo <= s.start && s.end <= hi)
+        .filter(|s| s.end <= hi)
         .map(|s| {
             let mut s = *s;
             shift(&mut s);
