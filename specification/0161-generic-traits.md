@@ -53,7 +53,7 @@ fn main() effects { Console } {
 1. 型引数を持つトレイトを `Program::templates` に移す。
 2. `impl Conv[String] for P` の対象のトレイトの名前を具体化の名前 `Conv[String]`（取り込んだモジュールのトレイトは `geo::Conv[geo::P]` のように修飾した名前）に置き換える。
 3. 関数の制約の型引数は、構文解析で `@0 = String` という等式として持ち、展開で制約のトレイトの名前を具体化の名前に置き換える。等式は、同じ型パラメータと同じトレイトの制約のうち、その前に書いた最も近いものに属する。そのため `X: Conv[String] + Conv[Int]` の 2 つの制約はそれぞれの型引数を保つ。
-4. 使われた具体化ごとに、メソッドの引数・戻り値と既定の本体の引数・戻り値の `T` を置き換えたトレイトを加える。
+4. 使われた具体化ごとに、メソッドの引数・戻り値と、既定の本体の引数・戻り値・本体の中の型（`let x: T` の注釈、クロージャの引数と戻り値、明示した型引数、量化子の型）の `T` を置き換えたトレイトを加える。
 
 型検査器と 4 つのバックエンドは、型引数のないトレイトだけを扱う。具体化に対する呼び出しは、型検査器が ADR 0160 の修飾した名前に書き換える。
 
@@ -64,7 +64,6 @@ fn main() effects { Console } {
 - 構造体と `impl` の制約、親トレイト（`trait B: Conv[Int]`）：「the generic trait Conv can be a bound of a function only」。
 - `dyn Conv[Int]`：「a trait object of a generic trait (dyn Conv[...]) is not supported yet」（SHK-P001）。`dyn` の型の構文に型引数の位置がないためである。
 - 型引数の数の誤り（`impl Conv for P`）：「the generic trait Conv takes 1 type argument(s), found 0; write Conv[T] with types for T」。型引数を持たないトレイトに型引数を書くと「trait Plain has no type parameters」。
-- 既定の本体の中の型注釈に `T` を書くこと。展開は既定の本体の引数と戻り値だけを置き換えるので、本体の中の `let x: T` は未知の型（SHK-N001）になる。引数と戻り値の型から推論させる。
 
 ## 互換性
 

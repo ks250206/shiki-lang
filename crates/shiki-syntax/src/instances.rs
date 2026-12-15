@@ -268,6 +268,15 @@ fn instantiate(template: &Trait, args: &[Type], name: &str) -> Trait {
                 let mut d = d.clone();
                 d.params = params(&d.params);
                 d.result = d.result.as_ref().map(sub);
+                for e in d
+                    .requires
+                    .iter_mut()
+                    .chain(&mut d.ensures)
+                    .chain(&mut d.decreases)
+                {
+                    substitute_expr(e, &map);
+                }
+                substitute_expr(&mut d.body, &map);
                 for (_, b) in &mut d.bounds {
                     if b.text == template.name.text {
                         name.clone_into(&mut b.text);
@@ -296,6 +305,118 @@ fn substitute(t: &Type, map: &HashMap<&str, &Type>) -> Type {
             Type::Tensor(*d, dims.iter().map(|a| substitute(a, map)).collect(), *s)
         }
         _ => t.clone(),
+    }
+}
+
+/// Replaces the trait's type parameters in every type written inside a
+/// default body: annotations, closures, explicit type arguments and
+/// quantifiers.
+fn substitute_expr(e: &mut Expr, map: &HashMap<&str, &Type>) {
+    use ExprKind::*;
+    if map.is_empty() {
+        return;
+    }
+    let sub = |t: &mut Type| *t = substitute(t, map);
+    let callee = |c: &mut Callee| c.type_args.iter_mut().for_each(sub);
+    match &mut e.kind {
+        Block(stmts, tail) => {
+            for s in stmts {
+                match s {
+                    Statement::Bind(_, ty, value) => {
+                        ty.iter_mut().for_each(sub);
+                        substitute_expr(value, map);
+                    }
+                    Statement::Let {
+                        annotation, value, ..
+                    } => {
+                        annotation.iter_mut().for_each(sub);
+                        substitute_expr(value, map);
+                    }
+                    Statement::Assign(_, path, _, value) => {
+                        for step in path {
+                            if let Place::Index(i) = step {
+                                substitute_expr(i, map);
+                            }
+                        }
+                        substitute_expr(value, map);
+                    }
+                    Statement::Assert(value) | Statement::Discard(value) => {
+                        substitute_expr(value, map);
+                    }
+                }
+            }
+            if let Some(t) = tail {
+                substitute_expr(t, map);
+            }
+        }
+        While(c, spec, b) | For(_, c, spec, b) => {
+            for i in spec.invariants.iter_mut().chain(&mut spec.decreases) {
+                substitute_expr(i, map);
+            }
+            substitute_expr(c, map);
+            substitute_expr(b, map);
+        }
+        If(c, y, n) => {
+            substitute_expr(c, map);
+            substitute_expr(y, map);
+            if let Some(n) = n {
+                substitute_expr(n, map);
+            }
+        }
+        Match(v, arms) => {
+            substitute_expr(v, map);
+            for a in arms {
+                if let Some(g) = &mut a.guard {
+                    substitute_expr(g, map);
+                }
+                substitute_expr(&mut a.body, map);
+            }
+        }
+        Struct(c, fields) | Validated(c, fields) | DefaultStruct(c, fields) => {
+            callee(c);
+            for (_, v) in fields {
+                substitute_expr(v, map);
+            }
+        }
+        Update(c, fields, base) => {
+            callee(c);
+            for (_, v) in fields {
+                substitute_expr(v, map);
+            }
+            substitute_expr(base, map);
+        }
+        Call(c, args) => {
+            callee(c);
+            args.iter_mut().for_each(|a| substitute_expr(a, map));
+        }
+        Array(args) => args.iter_mut().for_each(|a| substitute_expr(a, map)),
+        Method(v, _, args) | Apply(v, args) => {
+            substitute_expr(v, map);
+            args.iter_mut().for_each(|a| substitute_expr(a, map));
+        }
+        Index(x, y) | Binary(_, x, y) => {
+            substitute_expr(x, map);
+            substitute_expr(y, map);
+        }
+        Closure(c) => {
+            let c = std::sync::Arc::make_mut(c);
+            for (_, t) in &mut c.params {
+                t.iter_mut().for_each(sub);
+            }
+            c.result.iter_mut().for_each(sub);
+            substitute_expr(&mut c.body, map);
+        }
+        Quantifier(_, _, t, body) => {
+            sub(t);
+            substitute_expr(body, map);
+        }
+        Construct(_, x, _)
+        | Unary(_, x)
+        | Field(x, _)
+        | Try(x)
+        | Return(Some(x))
+        | Break(_, Some(x)) => substitute_expr(x, map),
+        Break(_, None) | Continue(_) | Lit(_) | Var(_) | Return(None) => {}
     }
 }
 

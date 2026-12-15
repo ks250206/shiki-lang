@@ -13,6 +13,28 @@ trait Build[T] {
   fn build(v: T) -> Self
 }
 
+// A default body may write the trait's type parameter in annotations and
+// closures, next to a type parameter of the method itself.
+trait Pick[T] {
+  fn elems(self: Self) -> Array[T]
+  fn first(self: Self) -> Option[T] {
+    let xs: Array[T] = self.elems()
+    let keep = fn(x: T) -> Option[T] { Some(x) }
+    match xs.get(0) {
+      Some(v) => {
+        let w: T = v
+        keep(w)
+      },
+      None => None,
+    }
+  }
+  fn wrap[U](self: Self, x: U) -> (Array[U], Array[T]) {
+    let ys: Array[U] = [x]
+    let zs: Array[T] = self.elems()
+    (ys, zs)
+  }
+}
+
 trait Container {
   fn size(self: Self) -> Int
   fn fold[A](self: Self, init: A, f: fn(A, Int) -> A) -> A
@@ -22,6 +44,14 @@ trait Container {
 struct P { x: Int, y: Int }
 struct Celsius { v: F64 }
 struct Bag { items: Array[Int] }
+
+impl Pick[String] for P {
+  fn elems(self: Self) -> Array[String] { [self.x.to_string(), self.y.to_string()] }
+}
+
+impl Pick[Int] for Bag {
+  fn elems(self: Self) -> Array[Int] { self.items }
+}
 
 impl Conv[String] for P {
   fn conv(self: Self) -> String { "(" + self.x.to_string() + ", " + self.y.to_string() + ")" }
@@ -93,4 +123,5 @@ fn main() effects { Console } {
   println((describe(b), product(b), b.tagged("bag"), Container.fold(b, 0.5, fn(a, x) { a + x.to_f64() })))
   let empty = Bag { items: [] }
   println((describe(empty), product(empty), empty.tagged(true)))
+  println((p.first(), b.first(), empty.first(), p.wrap(1.5), b.wrap('c')))
 }
