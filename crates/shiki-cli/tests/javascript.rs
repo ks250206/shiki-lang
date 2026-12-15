@@ -1665,6 +1665,71 @@ try {
 }
 
 #[test]
+#[ignore = "requires Node.js 24"]
+fn task_deadlines_abort_pending_requests() {
+    // A deadline or a winning sibling ends a pending `Http.get` at once, as
+    // in the interpreter, instead of after the policy's 10 s timeout.
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("get.shiki"),
+        r#"
+async fn fetch(address: String) -> Result[String, String] effects { Async, Network } {
+  await Http.get(address, "/slow")
+}
+async fn quick() -> Result[String, String] effects { Async } {
+  Ok("quick")
+}
+pub async fn timed(address: String) -> String effects { Async, Network } {
+  match await Task.timeout(50, fetch(address)) {
+    Ok(_) => "finished",
+    Err(e) => e,
+  }
+}
+pub async fn raced(address: String) -> Int effects { Async, Network } {
+  let (index, _) = await Task.select(fetch(address), quick())
+  index
+}
+"#,
+    )
+    .unwrap();
+    success(cli(
+        dir,
+        &["build", "get.shiki", "--target", "js", "-o", "get.mjs"],
+    ));
+    node(
+        dir,
+        r#"
+import assert from "node:assert/strict";
+import {createServer} from "node:http";
+import {timed, raced} from "./get.mjs";
+let aborted = 0, seen = 0;
+const server = createServer((req, res) => {
+  seen++;
+  req.on("close", () => { if (!res.writableEnded) aborted++; });
+  setTimeout(() => res.end("late"), 3000).unref();
+});
+await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+try {
+  const addr = "127.0.0.1:" + server.address().port;
+  const options = {network: [addr]};
+  let start = performance.now();
+  assert.equal(await timed(addr, options), "timeout");
+  assert.ok(performance.now() - start < 1500, `timeout took ${performance.now() - start} ms`);
+  start = performance.now();
+  assert.equal(await raced(addr, options), 1n);
+  assert.ok(performance.now() - start < 1500, `select took ${performance.now() - start} ms`);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  // Every request that reached the server was abandoned by the client
+  // (the select may stop the request before it is sent).
+  assert.ok(seen >= 1);
+  assert.equal(aborted, seen);
+} finally { server.closeAllConnections(); server.close(); }
+"#,
+    );
+}
+
+#[test]
 fn unsupported_std_features_point_at_the_programs_call() {
     // Issue #192: the diagnostic names the user's call, not a std file the
     // user cannot open.

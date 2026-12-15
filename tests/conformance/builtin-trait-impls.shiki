@@ -308,6 +308,20 @@ fn sizes[H: Holder[Item = Int]](xs: Array[H]) -> Int {
   sum
 }
 
+// A collection returned by a built-in type's trait method keeps value
+// semantics once stored and copied out again (JS hands it off).
+trait Build {
+  fn build(self: Self) -> Array[Int]
+}
+
+impl Build for Int {
+  fn build(self: Self) -> Array[Int] {
+    let mut xs: Array[Int] = []
+    xs = xs.push(self)
+    xs
+  }
+}
+
 fn main() effects { Console } {
   println((5.show(), 2.5.show(), true.shout(), "hi".show(), ().show()))
   println(([1, 2, 3].show(), Some(4).show(), Some([true]).shout()))
@@ -340,4 +354,8 @@ fn main() effects { Console } {
   println((s, f, Conv[String].conv(8)))
   println((true.greet(), greet_all([true, false])))
   println((1.pick("a"), 1.pick[Bool](true), [1, 2].size(), sizes([[1], [2, 3]])))
+  let values = [1.build()]
+  let mut copied = values[0]
+  copied = copied.push(2)
+  println((values, copied))
 }

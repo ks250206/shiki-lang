@@ -166,23 +166,56 @@ function cleaning(ctx) {
   return ctx.scope === undefined ? ctx : { ...ctx, scope: { parent: ctx.scope, grace: true } };
 }
 // Resolves with true when the scope of `ctx` is cancelled, else with
-// false at `until`.
-function wait(ctx, until) {
-  return new Promise(resolve => {
-    const groups = [];
-    let timer;
-    const wake = () => {
+// false at `until`. `dispose` stops waiting early: it releases the timer
+// and the group registrations, and the promise then never settles.
+function watch(ctx, until) {
+  const groups = [];
+  let timer, wake, finished = false;
+  const dispose = () => {
+    finished = true;
+    clearTimeout(timer);
+    for (const s of groups) s.waiters.delete(wake);
+  };
+  const promise = new Promise(resolve => {
+    wake = () => {
+      if (finished) return;
       clearTimeout(timer);
       const now = clock(), limit = ctx.scope === undefined ? Infinity : limitOf(ctx.scope);
       if (now >= limit || now >= until) {
-        for (const s of groups) s.waiters.delete(wake);
+        dispose();
         resolve(now >= limit);
-      } else timer = setTimeout(wake, Math.max(1, Math.ceil(Math.min(until, limit) - now)));
+      } else {
+        // With no finite deadline only a group's `stop` wakes the wait.
+        const next = Math.min(until, limit);
+        if (next !== Infinity) timer = setTimeout(wake, Math.max(1, Math.ceil(next - now)));
+      }
     };
     for (let s = ctx.scope; s !== undefined; s = s.parent)
       if (s.waiters !== undefined) { s.waiters.add(wake); groups.push(s); }
     wake();
   });
+  return { promise, dispose };
+}
+function wait(ctx, until) {
+  return watch(ctx, until).promise;
+}
+// Runs a host operation that `start(signal)` begins; a cancelled scope
+// aborts it and ends it early with the interpreter's error (ADR 0172).
+async function interruptible(ctx, start) {
+  if (ctx.scope === undefined) return await start(undefined);
+  const controller = new AbortController();
+  const cancel = watch(ctx, Infinity);
+  try {
+    return await Promise.race([
+      start(controller.signal),
+      cancel.promise.then(() => {
+        controller.abort();
+        throw new Error("timeout or cancellation");
+      }),
+    ]);
+  } finally {
+    cancel.dispose();
+  }
 }
 function stop(scope) {
   if (scope.end !== undefined) return;

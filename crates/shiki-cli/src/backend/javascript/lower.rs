@@ -2378,7 +2378,7 @@ impl Lower<'_> {
             && let Some(id) = self.methods.get(&(owner.as_str(), op)).cloned()
         {
             self.use_method(&id, span);
-            return Ok(format!("{id}($ctx, {v}, {args})"));
+            return Ok(self.handed(span, format!("{id}($ctx, {v}, {args})")));
         }
         // Calls through trait bounds and trait objects (ADR 0080) retain the
         // runtime owner. Build the dispatch table in stable order and use

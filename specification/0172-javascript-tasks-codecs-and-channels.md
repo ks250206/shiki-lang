@@ -48,7 +48,7 @@ JavaScript の出力は `Task.join`・`Task.zip`・`Task.all` をイベントル
 
 - 実行文脈に取り消しの範囲（`scope`）の鎖を持たせる。`Task.timeout` は期限 `{ parent, end }`、タスク群（`Task.join`・`Task.zip`・`Task.select`・`Task.all` の組）は `{ parent, end, waiters }` で、失敗したタスクか `Task.select` の最初に終わったタスクが `end` を決めて待っているタスクを起こす。`defer` の後始末は `{ parent, grace: true }` で、外側の範囲に 250 ms の猶予を与える（インタプリタの `begin_cleanup` と同じ）。
 - 範囲の中のタスクは、関数の入口とループの繰り返しで 64 回に 1 回時計を読み、`await` の後はすぐに確かめ、取り消されていれば `SHK-R009: task cancelled` で止まる。非同期関数のループは 256 回に 1 回イベントループに処理を譲り、ほかのタスクの時計とタイマーを進める。範囲の外のコードは時計を読まない。
-- `Task.sleep` とチャネルの待ちは範囲の取り消しで `Err("timeout or cancellation")` になる。`Task.timeout` は自分の期限だけを `Err("timeout")` にする。タスク群の失敗は、取り消しを観測しただけのタスク（`SHK-R009`）より原因のタスクの診断を優先し、`Task.select` で負けたタスクの `SHK-R009` は失敗としない。
+- `Task.sleep`・`Http.get`・チャネルの待ちは範囲の取り消しで `Err("timeout or cancellation")` になる。`Http.get` は取り消しの時点で `fetch` を中断し（`AbortSignal`）、ポリシーの `timeout_ms` まで待たない（インタプリタの `interrupt` と同じ）。`Task.timeout` は自分の期限だけを `Err("timeout")` にする。タスク群の失敗は、取り消しを観測しただけのタスク（`SHK-R009`）より原因のタスクの診断を優先し、`Task.select` で負けたタスクの `SHK-R009` は失敗としない。
 - `Task.select` の値は `(添字, 値)` で、タスクの引数は組を始める前にすべて評価する（[ADR 0170](0170-task-all-worker-closures.md)）。
 
 ### `Json` と `Csv`
