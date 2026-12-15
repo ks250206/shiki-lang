@@ -1605,10 +1605,71 @@ fn explicit_type_arguments_and_deferred_syntax_explain_themselves() {
             "SHK-T001",
             "expected String, found Int",
         ),
+        // Standard methods take their own type parameters (ADR 0169).
         (
-            "fn main() {\n  let s = [1].iter().map[String](fn(x: Int) { x.to_string() }).collect()\n}".into(),
+            "fn main() {\n  let s = [1].iter().map[Int](fn(x: Int) { x.to_string() }).collect()\n}".into(),
+            "SHK-T001",
+            "expected Int, found String",
+        ),
+        (
+            "fn main() {\n  let s = [1].iter().fold[U8](300, fn(a: U8, x: Int) { a })\n}".into(),
+            "SHK-T001",
+            "integer literal 300 is out of range for U8",
+        ),
+        (
+            "fn main() {\n  let s = [1].iter().map[Int, String](fn(x: Int) { x })\n}".into(),
             "SHK-T002",
-            "explicit type arguments are supported on methods declared in an impl of a user type",
+            "method 'map' on Iterator[Int] takes 1 type argument, found 2; write all of them, or none to infer them (U)",
+        ),
+        (
+            "fn main() {\n  let n = [1].len[Int]()\n}".into(),
+            "SHK-T002",
+            "method 'len' on Array[Int] has no type parameters",
+        ),
+        (
+            "fn main() {\n  let s = [1].iter().map[_](fn(x: Int) { x })\n}".into(),
+            "SHK-T002",
+            "`_` cannot stand for a type argument of method 'map'",
+        ),
+        (
+            "fn main() {\n  let a = [[1]]\n  let x = a[0, 0]\n}".into(),
+            "SHK-T002",
+            "an index is a single expression (write `a[i][j]` for an array of arrays)",
+        ),
+        (
+            "fn f(x: Int) -> Int { x }\nfn main() {\n  let g = f[Int, String]\n}".into(),
+            "SHK-T002",
+            "f has no type parameters; remove the type arguments",
+        ),
+        (
+            "fn pair[A, B](a: A, b: B) -> (A, B) { (a, b) }\nfn main() {\n  let p = pair[Int, 1]\n}".into(),
+            "SHK-T002",
+            "pair takes type arguments in brackets, and this is not a type",
+        ),
+        (
+            "fn pair[A, B](a: A, b: B) -> (A, B) { (a, b) }\nfn main() {\n  let p = pair[_, String](1, \"a\")\n}".into(),
+            "SHK-T002",
+            "`_` cannot stand for a type argument of pair; write every type argument, or none to infer them all",
+        ),
+        (
+            "fn pair[A, B](a: A, b: B) -> (A, B) { (a, b) }\nfn main() {\n  let p = pair[Int](1, \"a\")\n}".into(),
+            "SHK-T002",
+            "pair takes 2 type arguments, found 1",
+        ),
+        (
+            "struct P[A, B] { a: A, b: B }\nimpl[A, B] P[A, B] {\n  fn of(a: A, b: B) -> P[A, B] { P { a: a, b: b } }\n}\nfn main() {\n  let p = P[Int].of(1, 2)\n}".into(),
+            "SHK-T002",
+            "P takes 2 type arguments, found 1",
+        ),
+        (
+            "struct P[A, B] { a: A, b: B }\nimpl[A, B] P[A, B] {\n  fn of(a: A, b: B) -> P[A, B] { P { a: a, b: b } }\n}\nfn main() {\n  let p = P[U8, String].of(300, \"a\")\n}".into(),
+            "SHK-T001",
+            "out of range for U8",
+        ),
+        (
+            format!("{boxed}fn main() {{\n  let g = Box.of(1).map[String, Int](fn(x: Int) {{ x.to_string() }})\n}}"),
+            "SHK-T002",
+            "method 'map' takes 1 type argument of its own, found 2",
         ),
         (
             format!("{boxed}fn main() {{\n  let d = Box[U8].of(300)\n}}"),
@@ -1618,7 +1679,7 @@ fn explicit_type_arguments_and_deferred_syntax_explain_themselves() {
         (
             "fn pair[A, B](a: A, b: B) -> (A, B) { (a, b) }\nfn main() {\n  let p = pair[Int]\n}".into(),
             "SHK-T002",
-            "pair takes 2 type arguments",
+            "pair takes 2 type arguments, found 1; write all of them, or none to infer them",
         ),
         (
             "fn main() {\n  let m: Map[U8, String] = Map.new().insert(300, \"a\")\n}".into(),

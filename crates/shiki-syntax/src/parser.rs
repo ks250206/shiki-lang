@@ -4459,12 +4459,38 @@ impl<'a> Parser<'a> {
                 "[" => {
                     let open = self.tokens[self.pos - 1].span.start;
                     let i = self.expr(0, true)?;
-                    self.expect("]")?;
-                    match i.kind {
-                        Binary(op, lo, hi) if op == "..<" || op == "..=" => {
-                            Self::slice(lhs, *lo, *hi, op == "..=", self.span(open))
+                    // `pair[Int, String]` and `Pair[U8, String].of(1, "a")`
+                    // list type arguments (ADR 0169); the checker decides
+                    // whether the left side takes them.
+                    if self.at(",") {
+                        let mut items = vec![i];
+                        while self.eat(",") {
+                            items.push(self.expr(0, true)?);
                         }
-                        kind => Index(Box::new(lhs), Box::new(Expr { kind, ..i })),
+                        self.expect("]")?;
+                        let span = Span {
+                            start: open + 1,
+                            end: self.tokens[self.pos - 1].span.start,
+                            ..lhs.span
+                        };
+                        let name = Name {
+                            public: false,
+                            text: TYPE_LIST.into(),
+                            span,
+                        };
+                        let list = Expr {
+                            span,
+                            kind: Call(name.into(), items),
+                        };
+                        Index(Box::new(lhs), Box::new(list))
+                    } else {
+                        self.expect("]")?;
+                        match i.kind {
+                            Binary(op, lo, hi) if op == "..<" || op == "..=" => {
+                                Self::slice(lhs, *lo, *hi, op == "..=", self.span(open))
+                            }
+                            kind => Index(Box::new(lhs), Box::new(Expr { kind, ..i })),
+                        }
                     }
                 }
                 "(" => Apply(Box::new(lhs), self.list(")", |p| p.expr(0, true))?),

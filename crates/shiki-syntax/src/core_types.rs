@@ -1421,6 +1421,10 @@ impl std::fmt::Display for Numeric {
 
 // Internal constructor shared by tuple expressions, patterns and types.
 pub const TUPLE: &str = "@tuple";
+/// The callee of `[A, B]` after an expression (ADR 0169): a list of type
+/// arguments of a generic function, type or method. It is never a call;
+/// the checker reads it as written types, or rejects it.
+pub const TYPE_LIST: &str = "@type_arguments";
 
 // The linked name of `std.order.Reverse`, both its type and its variant.
 // Ordered keys compare a Reverse value in the opposite direction (ADR 0091).

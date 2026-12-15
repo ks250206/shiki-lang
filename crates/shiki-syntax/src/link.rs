@@ -677,13 +677,30 @@ impl Scope<'_> {
                     return Ok(false);
                 }
                 self.resolve(n, "type")?;
-                if !self.written_type(arg)? {
-                    self.expr(arg)?;
-                }
+                self.written_arguments(arg)?;
                 Ok(true)
             }
             _ => Ok(false),
         }
+    }
+
+    /// The bracket after a written type or generic function: one type,
+    /// or the list of `pair[Int, String]` (ADR 0169). An element that is
+    /// not a written type resolves as an expression, for the checker to
+    /// report.
+    fn written_arguments(&mut self, e: &mut Expr) -> Fallible<()> {
+        if let ExprKind::Call(n, items) = &mut e.kind
+            && n.text == TYPE_LIST
+        {
+            for item in items {
+                if !self.written_type(item)? {
+                    self.expr(item)?;
+                }
+            }
+        } else if !self.written_type(e)? {
+            self.expr(e)?;
+        }
+        Ok(())
     }
 
     fn resolve(&self, n: &mut Name, kind: &str) -> Fallible<()> {
@@ -1327,9 +1344,7 @@ impl Scope<'_> {
                 if !self.written_type(a)? {
                     self.expr(a)?;
                 }
-                if !self.written_type(b)? {
-                    self.expr(b)?;
-                }
+                self.written_arguments(b)?;
             }
             Binary(_, a, b) => {
                 self.expr(a)?;

@@ -491,6 +491,7 @@ fn infer_program<'a>(
                 literals: &mut literals,
                 hint: None,
                 method_type_args: None,
+                builtin_type_args: None,
                 collect_targets: HashMap::new(),
                 conversion_targets: HashMap::new(),
                 tool_args: HashSet::new(),
@@ -1382,8 +1383,12 @@ struct Checker<'a> {
     // integer literal fixed-width. infer() always takes it first.
     hint: Option<Ty>,
     /// The explicit type arguments of the next method call,
-    /// `b.map[String](f)` (ADR 0150).
-    method_type_args: Option<Type>,
+    /// `b.map[String](f)` (ADR 0150, ADR 0169).
+    method_type_args: Option<Vec<Type>>,
+    /// The explicit type arguments of a standard method, by the span of
+    /// its name, for its signature to take as its own type parameters
+    /// (`xs.map[String](f)`, ADR 0169).
+    builtin_type_args: Option<(Span, Vec<Ty>, Ty)>,
     /// The expected Result or Option type of a `collect()` call, by the
     /// span of its name (#215).
     collect_targets: HashMap<Span, Ty>,
@@ -3786,20 +3791,21 @@ impl Checker<'_> {
     fn instantiate_call(&mut self, name: &Callee, sig: &Signature<'_>) -> Fallible<Ty> {
         let count = sig.function.generics.len();
         if !name.type_args.is_empty() && name.type_args.len() != count {
-            return Err(Diagnostic::new(
-                "SHK-T002",
+            return Err(type_argument_count(
+                &display_name(&name.text),
+                count,
+                name.type_args.len(),
                 name.span,
-                format!(
-                    "expected {count} type arguments, found {}",
-                    name.type_args.len()
-                ),
             ));
         }
         let explicit = name
             .type_args
             .iter()
             .zip(&sig.function.generics)
-            .map(|(t, param)| self.globals.argument(t, param.constant, self.scope))
+            .map(|(t, param)| {
+                placeholder(&display_name(&name.text).replace('@', "."), t)?;
+                self.globals.argument(t, param.constant, self.scope)
+            })
             .collect::<Fallible<Vec<_>>>()?;
         let start = self.inf.obligations.len();
         let ty = sig.instantiate(&mut self.inf, name.span, &explicit);
@@ -4468,19 +4474,17 @@ impl Checker<'_> {
             && !self.locals.iter().any(|(n, ..)| *n == f.text)
             && let Some(sig) = self.globals.functions.get(&f.text)
             && !sig.function.generics.is_empty()
-            && let Some(arg) = written_type(index)
+            && (type_list(index).is_some()
+                || written_type(index).is_some()
+                || matches!(&index.kind, Var(t) if t.text == "_"))
         {
+            let owner = display_name(&f.text);
+            let Some(args) = written_types(index) else {
+                return Err(not_written_types(&owner, index));
+            };
             let count = sig.function.generics.len();
-            if count != 1 {
-                return Err(Diagnostic::new(
-                    "SHK-T002",
-                    index.span,
-                    format!(
-                        "{} takes {count} type arguments; to use one instance as a value, annotate the binding with its function type (`let g: fn(...) -> ... = {}`)",
-                        display_name(&f.text),
-                        display_name(&f.text)
-                    ),
-                ));
+            if count != args.len() {
+                return Err(type_argument_count(&owner, count, args.len(), index.span));
             }
             let value = Expr {
                 span: f.span,
@@ -4489,7 +4493,7 @@ impl Checker<'_> {
             let generic = self.expr(&value)?;
             let callee = Callee {
                 name: f.clone(),
-                type_args: vec![arg],
+                type_args: args,
             };
             let instance = self.instantiate_call(&callee, sig)?;
             self.inf.unify(&instance, &generic, index.span)?;
@@ -4512,21 +4516,42 @@ impl Checker<'_> {
         use ExprKind::{Field, Index, Method};
         let span = expr.span;
         if let Index(callee, index) = &f.kind
-            && let Field(receiver, name) = &callee.kind
-            && let Some(arg) = written_type(index)
-            && !self
-                .locals
-                .iter()
-                .any(|(n, ..)| matches!(&arg, Type::Named(t, _) if *n == t.text))
-            // `m.table[Red](x)` indexes an EnumMap by a variant.
-            && self.globals.ty(&arg, self.scope).is_ok()
+            && let Field(_, name) = &callee.kind
+            && (type_list(index).is_some() && written_types(index).is_none()
+                || matches!(&index.kind, ExprKind::Var(n) if n.text == "_"))
         {
-            self.method_type_args = Some(arg);
+            return Err(not_written_types(&format!("method '{}'", name.text), index));
+        }
+        if let Index(callee, index) = &f.kind
+            && let Field(receiver, name) = &callee.kind
+            && let Some(written) = written_types(index)
+            && !self.locals.iter().any(|(n, ..)| {
+                written
+                    .iter()
+                    .any(|arg| matches!(arg, Type::Named(t, _) if *n == t.text))
+            })
+            // `m.table[Red](x)` indexes an EnumMap by a variant.
+            && (type_list(index).is_some() || self.globals.ty(&written[0], self.scope).is_ok())
+        {
+            self.method_type_args = Some(written);
             let site = traits::site(expr);
             self.site = Some((site, span));
             let result = self
                 .method(receiver, name, args, hint)
                 .map_err(|d| self.module_hint(d, expr))?;
+            // A method whose signature took no type parameters from them.
+            if let Some((_, written, receiver)) = self.builtin_type_args.take() {
+                let receiver = self.inf.resolve(&receiver);
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    index.span,
+                    format!(
+                        "method '{}' on {receiver} takes no explicit type arguments ({} written); remove them and annotate the expected type instead",
+                        name.text,
+                        written.len()
+                    ),
+                ));
+            }
             if !self.rewrites.contains_key(&site) {
                 let replacement = Expr {
                     span,
@@ -4551,9 +4576,9 @@ impl Checker<'_> {
         &mut self,
         receiver: &Ty,
         name: &Name,
-        arg: &Type,
+        written: &[Type],
         hint: Option<&Ty>,
-    ) -> Fallible<Vec<Ty>> {
+    ) -> Fallible<Option<Vec<Ty>>> {
         let resolved = self.inf.resolve(receiver);
         let sig = match &resolved {
             Ty::Named(record, _) => {
@@ -4568,39 +4593,55 @@ impl Checker<'_> {
             _ => None,
         };
         let Some(sig) = sig else {
-            return Err(Diagnostic::new(
+            // A standard method takes them as its own type parameters when
+            // its signature is made (ADR 0169).
+            let explicit = written
+                .iter()
+                .map(|t| {
+                    placeholder(&name.text, t)?;
+                    self.globals.argument(t, false, self.scope)
+                })
+                .collect::<Fallible<Vec<_>>>()?;
+            self.builtin_type_args = Some((name.span, explicit, resolved));
+            return Ok(None);
+        };
+        let count = |own: usize| {
+            Diagnostic::new(
                 "SHK-T002",
                 name.span,
-                format!(
-                    "explicit type arguments are supported on methods declared in an impl of a user type; '{}' on {resolved} takes its types from the arguments and the expected type (ADR 0150)",
-                    name.text
-                ),
-            ));
+                if own == 0 {
+                    format!(
+                        "method '{}' has no type parameters of its own; remove the type arguments",
+                        name.text
+                    )
+                } else {
+                    let plural = if own == 1 { "" } else { "s" };
+                    format!(
+                        "method '{}' takes {own} type argument{plural} of its own, found {}; write all of them, or none to infer them (the impl's come from the receiver)",
+                        name.text,
+                        written.len()
+                    )
+                },
+            )
         };
         // An inherited default (ADR 0162) lists the trait method's own
         // parameters apart from the impl's.
         if !sig.own.is_empty() {
-            let [own] = sig.own.as_slice() else {
-                return Err(Diagnostic::new(
-                    "SHK-T002",
-                    name.span,
-                    format!(
-                        "method '{}' has {} type parameters of its own; explicit type arguments are supported on methods with one (ADR 0150)",
-                        name.text,
-                        sig.own.len()
-                    ),
-                ));
-            };
-            let declared = own.trim_end_matches('\'');
-            let constant = sig
-                .function
-                .generics
-                .iter()
-                .any(|g| g.constant && g.text == declared);
-            let explicit = self.globals.argument(arg, constant, self.scope)?;
+            if sig.own.len() != written.len() {
+                return Err(count(sig.own.len()));
+            }
             let mut all: Vec<Ty> = sig.generics.iter().map(|_| self.inf.fresh()).collect();
-            all.push(explicit);
-            return Ok(all);
+            for (own, arg) in sig.own.iter().zip(written) {
+                placeholder(&name.text, arg)?;
+                let declared = own.trim_end_matches('\'');
+                let constant = sig
+                    .function
+                    .generics
+                    .iter()
+                    .any(|g| g.constant && g.text == declared);
+                all.push(self.globals.argument(arg, constant, self.scope)?);
+            }
+            return Ok(Some(all));
         }
         let mut seen = vec![];
         if let Some(first) = sig.params.first() {
@@ -4617,37 +4658,27 @@ impl Checker<'_> {
             .iter()
             .filter(|g| !seen.contains(&g.text))
             .collect();
-        let [param] = own.as_slice() else {
-            return Err(Diagnostic::new(
-                "SHK-T002",
-                name.span,
-                if own.is_empty() {
-                    format!(
-                        "method '{}' has no type parameters of its own; remove the type argument",
-                        name.text
-                    )
-                } else {
-                    format!(
-                        "method '{}' has {} type parameters of its own; explicit type arguments are supported on methods with one (ADR 0150)",
-                        name.text,
-                        own.len()
-                    )
-                },
-            ));
-        };
-        let explicit = self.globals.argument(arg, param.constant, self.scope)?;
-        Ok(sig
-            .function
-            .generics
-            .iter()
-            .map(|g| {
-                if g.text == param.text {
-                    explicit.clone()
-                } else {
-                    self.inf.fresh()
-                }
-            })
-            .collect())
+        if own.len() != written.len() {
+            return Err(count(own.len()));
+        }
+        let mut explicit = HashMap::new();
+        for (param, arg) in own.iter().zip(written) {
+            placeholder(&name.text, arg)?;
+            let ty = self.globals.argument(arg, param.constant, self.scope)?;
+            explicit.insert(param.text.clone(), ty);
+        }
+        Ok(Some(
+            sig.function
+                .generics
+                .iter()
+                .map(|g| {
+                    explicit
+                        .get(&g.text)
+                        .cloned()
+                        .unwrap_or_else(|| self.inf.fresh())
+                })
+                .collect(),
+        ))
     }
 
     fn method(
@@ -4689,7 +4720,7 @@ impl Checker<'_> {
             self.inf.try_unify(expected, &ty);
         }
         let explicit = match explicit {
-            Some(arg) => Some(self.method_type_arguments(&ty, name, &arg, hint)?),
+            Some(written) => self.method_type_arguments(&ty, name, &written, hint)?,
             None => None,
         };
         if let Some(op) = self.handler_operation(base, name) {
@@ -5187,20 +5218,77 @@ impl Checker<'_> {
                 if name.text == "flat_map"
                     && let Ty::Iterator(t) = &ty
                 {
+                    // `flat_map[U](f)` names the element type U (ADR 0169).
+                    let explicit = self
+                        .builtin_type_args
+                        .take_if(|(span, ..)| *span == name.span)
+                        .map(|(_, written, receiver)| (written, receiver));
+                    let element = match explicit {
+                        Some((written, _)) if written.len() == 1 => Some(written[0].clone()),
+                        Some((written, receiver)) => {
+                            let owner = format!("method 'flat_map' on {receiver}");
+                            let mut error =
+                                type_argument_count(&owner, 1, written.len(), name.span);
+                            error.message.push_str(" (U)");
+                            return Err(error);
+                        }
+                        None => None,
+                    };
                     let sequence = self.inf.fresh();
                     let callback = Ty::pure_fn(vec![*t.clone()], Box::new(sequence.clone()));
                     let result =
                         self.apply(name, Ty::pure_fn(vec![callback], Box::new(sequence)), args)?;
                     return match result {
-                        Ty::Array(element) | Ty::Iterator(element) => Ok(Ty::Iterator(element)),
+                        Ty::Array(found) | Ty::Iterator(found) => {
+                            if let Some(u) = element {
+                                self.inf.unify(&u, &found, name.span)?;
+                            }
+                            Ok(Ty::Iterator(found))
+                        }
                         Ty::Never => Ok(Ty::Never),
                         other => Err(invalid(name.span, &name.text, &other)),
                     };
                 }
                 let mut order_key = None;
                 let mut group_key = None;
+                // `xs.map[String](f)` (ADR 0169): the written types are the
+                // method's own type parameters, in the order its signature
+                // introduces them.
+                let explicit = self
+                    .builtin_type_args
+                    .take_if(|(span, ..)| *span == name.span)
+                    .map(|(_, written, _)| written);
+                if let Some(written) = &explicit {
+                    let mut own: Vec<String> = vec![];
+                    let exists = crate::prelude::signature(&ty, &name.text, |param| {
+                        if !own.iter().any(|p| p == param) {
+                            own.push(param.to_owned());
+                        }
+                        Ty::Unit
+                    })
+                    .is_some();
+                    // An unknown method is reported as such below.
+                    if exists && own.len() != written.len() {
+                        let owner = format!("method '{}' on {}", name.text, self.inf.resolve(&ty));
+                        let mut error =
+                            type_argument_count(&owner, own.len(), written.len(), name.span);
+                        if !own.is_empty() {
+                            error.message.push_str(&format!(" ({})", own.join(", ")));
+                        }
+                        return Err(error);
+                    }
+                }
+                let mut seen: Vec<(String, Ty)> = vec![];
                 let signature = crate::prelude::signature(&ty, &name.text, |param| {
-                    let fresh = self.inf.fresh();
+                    let fresh = match (&explicit, seen.iter().find(|(p, _)| p == param)) {
+                        (_, Some((_, ty))) => ty.clone(),
+                        (Some(written), None) => {
+                            let ty = written[seen.len()].clone();
+                            seen.push((param.to_owned(), ty.clone()));
+                            ty
+                        }
+                        (None, None) => self.inf.fresh(),
+                    };
                     if param == "K" {
                         order_key = Some(fresh.clone());
                     } else if param == "G" {
@@ -6017,6 +6105,24 @@ impl Checker<'_> {
                             t.text
                         ),
                     ));
+                }
+                // `a[i, j]`: a list in brackets is only a list of type
+                // arguments (ADR 0169).
+                if let Some(items) = type_list(index) {
+                    let what = match &base.kind {
+                        Var(f)
+                            if !self.locals.iter().any(|(n, ..)| *n == f.text)
+                                && self.globals.functions.contains_key(&f.text) =>
+                        {
+                            let name = display_name(&f.text);
+                            format!("{name} has no type parameters; remove the type arguments")
+                        }
+                        _ => format!(
+                            "a list of {} items in brackets is a list of type arguments, which only a generic function, type or method takes; an index is a single expression (write `a[i][j]` for an array of arrays)",
+                            items.len()
+                        ),
+                    };
+                    return Err(Diagnostic::new("SHK-T002", index.span, what));
                 }
                 let ty = self.expr(base)?;
                 let custom =
@@ -6942,11 +7048,89 @@ fn written_type(e: &Expr) -> Option<Type> {
     match &e.kind {
         ExprKind::Var(n) if typed(n) => Some(Type::Named(n.clone(), vec![])),
         ExprKind::Index(base, arg) => match &base.kind {
-            ExprKind::Var(n) if typed(n) => Some(Type::Named(n.clone(), vec![written_type(arg)?])),
+            ExprKind::Var(n) if typed(n) => Some(Type::Named(n.clone(), written_types(arg)?)),
             _ => None,
         },
         _ => None,
     }
+}
+
+/// The elements of the type-argument list `[A, B]` (ADR 0169), or `None`
+/// for a single bracketed expression.
+fn type_list(e: &Expr) -> Option<&[Expr]> {
+    match &e.kind {
+        ExprKind::Call(n, items) if n.text == TYPE_LIST => Some(items),
+        _ => None,
+    }
+}
+
+/// The types written in a bracket: `String` or `Int, String` (ADR 0169).
+/// `None` when an element is not a written type.
+fn written_types(e: &Expr) -> Option<Vec<Type>> {
+    match type_list(e) {
+        Some(items) => items.iter().map(written_type).collect(),
+        None => written_type(e).map(|t| vec![t]),
+    }
+}
+
+/// Why the bracket after a generic function, type or method holds no list
+/// of types: `_` for a type argument, or an element that is an expression.
+fn not_written_types(owner: &str, e: &Expr) -> Diagnostic {
+    let items = type_list(e).unwrap_or(std::slice::from_ref(e));
+    let bad = items
+        .iter()
+        .find(|item| written_type(item).is_none())
+        .unwrap_or(e);
+    if matches!(&bad.kind, ExprKind::Var(n) if n.text == "_") {
+        return Diagnostic::new(
+            "SHK-T002",
+            bad.span,
+            format!(
+                "`_` cannot stand for a type argument of {owner}; write every type argument, or none to infer them all"
+            ),
+        );
+    }
+    Diagnostic::new(
+        "SHK-T002",
+        bad.span,
+        format!(
+            "{owner} takes type arguments in brackets, and this is not a type; an index is a single expression"
+        ),
+    )
+}
+
+/// `pair[_, String](1, "a")`: Shiki has no placeholder for one type
+/// argument (ADR 0169).
+fn placeholder(owner: &str, ty: &Type) -> Fallible<()> {
+    if let Type::Named(n, args) = ty
+        && n.text == "_"
+        && args.is_empty()
+    {
+        return Err(Diagnostic::new(
+            "SHK-T002",
+            n.span,
+            format!(
+                "`_` cannot stand for a type argument of {owner}; write every type argument, or none to infer them all"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The count error of an explicit type-argument list (ADR 0169).
+fn type_argument_count(owner: &str, expected: usize, found: usize, span: Span) -> Diagnostic {
+    let plural = if expected == 1 { "" } else { "s" };
+    Diagnostic::new(
+        "SHK-T002",
+        span,
+        if expected == 0 {
+            format!("{owner} has no type parameters; remove the type arguments")
+        } else {
+            format!(
+                "{owner} takes {expected} type argument{plural}, found {found}; write all of them, or none to infer them"
+            )
+        },
+    )
 }
 
 /// The bounds of a range pattern (ADR 0118) after constants are replaced:

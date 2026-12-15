@@ -1,0 +1,41 @@
+// Lists of explicit type arguments (ADR 0169): a generic function as a
+// value and in a call, a type before an associated function, a method's
+// own type parameters, and the methods of the standard types.
+struct Pair[A, B] { a: A, b: B }
+
+impl[A, B] Pair[A, B] {
+  fn of(a: A, b: B) -> Pair[A, B] { Pair { a: a, b: b } }
+  fn map2[C, D](self: Self, f: fn(A) -> C, g: fn(B) -> D) -> Pair[C, D] {
+    Pair { a: f(self.a), b: g(self.b) }
+  }
+  fn swap(self: Self) -> Pair[B, A] { Pair { a: self.b, b: self.a } }
+}
+
+fn pair[A, B](a: A, b: B) -> (A, B) { (a, b) }
+
+fn first[T](xs: Array[T]) -> Option[T] { xs.get(0) }
+
+fn apply(f: fn(U8, String) -> (U8, String)) -> (U8, String) { f(200, "x") }
+
+fn main() effects { Console } {
+  let g = pair[U8, String]
+  let h = first[Pair[Int, String]]
+  println((g(250, "a"), pair[I8, Char](-5, 'c'), apply(pair[U8, String]), h([Pair.of(1, "p")])))
+
+  let p = Pair[U8, String].of(200, "b")
+  let q = Pair.of(1, "z").map2[String, Int](fn(x) { x.to_string() }, fn(s) { s.len() })
+  println((p, p.swap(), q, Pair[Int, Bool] { a: 1, b: true }))
+
+  let xs = [1, 2, 3]
+  let words = xs.iter().map[String](fn(x) { x.to_string() }).collect()
+  let total = xs.iter().fold[U8](250, fn(acc, x) { acc.wrapping_add(x.to_u8().unwrap()) })
+  let nested = [[1, 2], [3]].iter().flat_map[Int](fn(ys) { ys }).collect()
+  let tried = xs.iter().try_fold[Int, String](0, fn(acc, x) { if x < 3 { Ok(acc + x) } else { Err("stop at " + x.to_string()) } })
+  println((words, total, nested, tried))
+
+  let o = Some(4).map[F64](fn(x) { x.to_f64() / 8.0 })
+  let r: Result[Int, Int] = Err(7)
+  let e = r.map_err[String](fn(code) { "code " + code.to_string() })
+  let chained = Some(3).and_then[String](fn(x) { if x > 2 { Some("big") } else { None } })
+  println((o, e, chained))
+}
