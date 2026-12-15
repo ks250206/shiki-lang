@@ -1,0 +1,123 @@
+// Mutex, Semaphore and Atomic on the JavaScript target (ADR 0176): locks
+// under Task.timeout, FIFO permits, checked atomics with exact bits, typed
+// mutex state with the limits and ownership graph of channels. Native and
+// WASI builds have none of them, so this program is compared with the
+// interpreter only.
+import std.sync
+
+struct Counter { total: Int }
+
+struct Holder { child: Option[Mutex[Holder]] }
+
+fn increment(c: Counter) -> (Counter, Unit) {
+  (Counter { total: c.total + 1 }, ())
+}
+
+fn hang(c: Counter) -> (Counter, Unit) {
+  while true {}
+  (Counter { total: 0 }, ())
+}
+
+async fn wait() -> Int effects { Async } {
+  while true {}
+  0
+}
+
+async fn done() -> Int effects { Async } {
+  42
+}
+
+async fn change(counter: Atomic) -> Result[Unit, String] effects { Async, Clock } {
+  let old = (await Atomic.load(counter))?
+  (await Task.sleep(4))?
+  assert (await Atomic.compare_exchange(counter, old, old + 1))?
+  Ok(())
+}
+
+async fn work(counter: Atomic, i: Int) -> Int effects { Async } {
+  let _ = await Atomic.fetch_add(counter, i)
+  i * 2
+}
+
+// Waits for the lock its caller holds: no task can make progress.
+async fn again(m: Mutex) -> Result[Int, String] effects { Async } {
+  await Mutex.with(m, done())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let m = (await Mutex.new())?
+  let s = (await Semaphore.new(2))?
+  println(m)
+  println(s)
+  println(await Task.timeout(20, Mutex.with(m, wait())))
+  println(await Task.timeout(500, Mutex.with(m, done())))
+  println(await Task.timeout(20, Task.join(Semaphore.with(s, wait()), Semaphore.with(s, wait()), Semaphore.with(s, wait()))))
+  println(await Task.timeout(500, Semaphore.with(s, done())))
+  println(await Semaphore.new(0))
+  println(await Semaphore.new(1025))
+  let counter = (await Atomic.new(0))?
+  println(counter)
+  println(await Task.join(Mutex.with(m, change(counter)), Mutex.with(m, change(counter)), Mutex.with(m, change(counter))))
+  println(await Atomic.fetch_add(counter, -2))
+  println(await Atomic.fetch_add(counter, Int.MAX))
+  println(await Atomic.load(counter))
+  println(await Atomic.compare_exchange(counter, 0, 99))
+  let low = (await Atomic.new(Int.MIN + 1))?
+  println(await Atomic.fetch_add(low, -1))
+  println(await Atomic.fetch_add(low, -1))
+  let typed: Mutex[Counter] = (await Mutex.new(Counter { total: 1 }))?
+  let step = 4
+  println(await Task.join(Mutex.with(typed, increment), Mutex.with(typed, increment), Mutex.with(typed, fn(c: Counter) { (Counter { total: c.total + step }, ()) })))
+  println(await Task.timeout(12, Mutex.with(typed, hang)))
+  println(await Task.timeout(1000, Mutex.with(typed, fn(c: Counter) { (c, c.total) })))
+  let b: Atomic[Bool] = (await Atomic.new(false))?
+  println(await Atomic.load(b))
+  println(await Atomic.compare_exchange(b, false, true))
+  println(await Atomic.load(b))
+  (await Atomic.store(b, false))?
+  println(await Atomic.compare_exchange(b, true, false))
+  let n: Atomic[F64] = (await Atomic.new[F64](0.0))?
+  println(await Atomic.compare_exchange(n, -0.0, 2.5))
+  (await Atomic.store(n, 3.25))?
+  println(await Atomic.compare_exchange(n, 3.25, 4.75))
+  println(await Atomic.load(n))
+  let nan = 0.0 / 0.0
+  (await Atomic.store(n, nan))?
+  println(await Atomic.compare_exchange(n, nan, 1.0))
+  println(await Atomic.load(n))
+  (await Atomic.store(n, F64.NAN))?
+  println(await Atomic.compare_exchange(n, F64.NAN, 1.5))
+  println(await Atomic.load(n))
+  let count: Atomic = (await Atomic.new[Int](7))?
+  (await Atomic.store(count, 9))?
+  println(await Atomic.fetch_add(count, 2))
+  let cell = (await Mutex.new(Holder { child: None }))?
+  println(await Mutex.with(cell, fn(c: Holder) { (Holder { child: Some(cell) }, ()) }))
+  println(await Mutex.with(cell, fn(c: Holder) { (c, c.child.is_none()) }))
+  let text = (await Mutex.new("prior"))?
+  let big = "x".repeat(65536)
+  println(await Mutex.with(text, fn(v: String) { (big + "!", ()) }))
+  println(await Mutex.with(text, fn(v: String) { (v, v) }))
+  let chars = (await Mutex.new(['a', 'b']))?
+  println(await Mutex.with(chars, fn(v: Array[Char]) { (v.push('c'), v.len()) }))
+  println(await Mutex.with(chars, fn(v: Array[Char]) { (v, v) }))
+  let via = (await sync.mutex(10))?
+  println(await sync.mutex_update(via, fn(v: Int) { (v + 5, v) }))
+  println(await sync.mutex_update(via, fn(v: Int) { (v, v) }))
+  let flag = (await sync.atomic_bool(true))?
+  println(await sync.atomic_cas_bool(flag, true, false))
+  let sem = (await sync.semaphore(3))?
+  println(sem)
+  let a = (await Channel.new[Int](1))?
+  let lock = (await Mutex.new())?
+  let sum = (await Atomic.new(0))?
+  println(await Task.all([1, 2, 3, 4, 5], 2, fn(i: Int) { Mutex.with(lock, work(sum, i)) }))
+  println(await Task.zip(Semaphore.with(sem, work(sum, 10)), Semaphore.with(sem, work(sum, 20))))
+  println(await Atomic.load(sum))
+  println(await Mutex.with(lock, again(lock)))
+  println(await Task.timeout(1000, Mutex.with(lock, done())))
+  let shared = (await Mutex.new[Channel[Int]](a))?
+  (await Channel.send(a, 5))?
+  println(await Mutex.with(shared, fn(c: Channel[Int]) { (c, 1) }))
+  Ok(())
+}

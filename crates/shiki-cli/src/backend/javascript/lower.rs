@@ -2194,9 +2194,6 @@ impl Lower<'_> {
                 let ExprKind::Block(_, Some(body)) = &c.body.kind else {
                     unreachable!("checked worker closure")
                 };
-                let ExprKind::Call(task, inputs) = &body.kind else {
-                    return Err(unsupported(body.span, "task expression"));
-                };
                 let saved = self.locals.clone();
                 self.captures(args[2].span)?;
                 let param = self.bind(&c.params[0].0);
@@ -2204,10 +2201,8 @@ impl Lower<'_> {
                     .line(args[2].span, format!("const {worker} = ({param}) => {{"));
                 self.unbox_params(c.params.iter().map(|(n, t)| (n, t.as_ref())));
                 // The inputs' types give a channel message its shape.
-                let function = self.task_function(task, inputs)?;
-                let values = self.args(inputs)?;
-                self.module
-                    .line(body.span, format!("return [{function}, [{values}]]; }};"));
+                let job = self.job(body)?;
+                self.module.line(body.span, format!("return {job}; }};"));
                 self.locals = saved;
             }
             ExprKind::Var(n) => {
@@ -2223,6 +2218,15 @@ impl Lower<'_> {
             _ => unreachable!("checked Task.all worker"),
         }
         Ok((items, limit, worker))
+    }
+
+    /// The shape of a message or mutex state of type `ty`, by which
+    /// `transferItem` charges a Char as 8 bytes: `0` when it holds none.
+    fn message_shape(&mut self, ty: Option<&Ty>) -> String {
+        match ty {
+            Some(Ty::Char) => "\"c\"".into(),
+            ty => self.shape(ty).unwrap_or_else(|| "0".into()),
+        }
     }
 
     /// The function of a task call to `n`. `args` are the call's
@@ -2259,15 +2263,35 @@ impl Lower<'_> {
                 self.sync = true;
                 let payload = args.get(1).and_then(|a| self.checked.type_at(a.span));
                 let shape = match payload {
-                    _ if n.text != "Channel.send" => None,
-                    Some(Ty::Char) => Some("\"c\"".into()),
-                    ty => self.shape(ty),
+                    _ if n.text != "Channel.send" => "0".into(),
+                    ty => self.message_shape(ty),
                 };
                 Ok(format!(
-                    "channelTask.bind(null, {}, {}, {})",
+                    "channelTask.bind(null, {}, {}, {shape})",
                     quote(&n.text),
                     site(n.span),
-                    shape.as_deref().unwrap_or("0")
+                ))
+            }
+            // Mutex, Semaphore and Atomic (sync.mjs).
+            "Mutex.new"
+            | "Semaphore.new"
+            | "Atomic.new"
+            | "Atomic.load"
+            | "Atomic.store"
+            | "Atomic.fetch_add"
+            | "Atomic.compare_exchange" => {
+                self.sync = true;
+                let shape = match args.first() {
+                    Some(state) if n.text == "Mutex.new" => {
+                        let ty = self.checked.type_at(state.span);
+                        self.message_shape(ty)
+                    }
+                    _ => "0".into(),
+                };
+                Ok(format!(
+                    "lockTask.bind(null, {}, {}, {shape})",
+                    quote(&n.text),
+                    site(n.span),
                 ))
             }
             _ => Err(unsupported(n.span, &n.text)),
@@ -2305,6 +2329,20 @@ impl Lower<'_> {
                 let job = self.job(&args[1])?;
                 Ok(format!("[timeout, [{ms}, {job}, {pos}]]"))
             }
+            // A task under a permit, or the update of a `Mutex[T]`. The
+            // gate and the update are evaluated before the permit is taken.
+            "Mutex.with" | "Semaphore.with" => {
+                self.sync = true;
+                let gate = self.expr(&args[0])?;
+                if let Some(Ty::Shared("Mutex", state)) = self.checked.type_at(args[0].span) {
+                    let shape = self.message_shape(Some(state));
+                    let update = self.expr(&args[1])?;
+                    Ok(format!("[updateCell, [{gate}, {update}, {shape}, {pos}]]"))
+                } else {
+                    let job = self.job(&args[1])?;
+                    Ok(format!("[guarded, [{gate}, {job}, {pos}]]"))
+                }
+            }
             _ => {
                 let function = self.task_function(n, args)?;
                 let values = self.args(args)?;
@@ -2319,6 +2357,7 @@ impl Lower<'_> {
         let direct = matches!(&e.kind, ExprKind::Call(n, _) if !matches!(
             n.text.as_str(),
             "Task.all" | "Task.join" | "Task.zip" | "Task.select" | "Task.timeout"
+                | "Mutex.with" | "Semaphore.with"
         ));
         let call = match &e.kind {
             ExprKind::Call(n, args) if direct => {

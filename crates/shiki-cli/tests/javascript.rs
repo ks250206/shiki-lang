@@ -503,6 +503,8 @@ fn compare_execution_and_trap_spans() {
         "crates/shiki-cli/tests/fixtures/channel-chain.shiki",
         true,
     );
+    // Mutex, Semaphore and Atomic (ADR 0176).
+    compare(&root, "crates/shiki-cli/tests/fixtures/locks.shiki", true);
     let temp = tempdir().unwrap();
     let dir = temp.path();
     fs::write(

@@ -64,7 +64,7 @@ JavaScript の出力は `Task.join`・`Task.zip`・`Task.all` をイベントル
 - 誰も持たなくなったチャネルの関係は、ホストの回収の後に外す（[ADR 0175](0175-javascript-dropped-channels.md)）。
 - 待ちの上限は `Task.sleep` と同じ `max(10000, timeout_ms)` ミリ秒である。
 - 行き詰まりの報告（[ADR 0136](0136-wait-limits-and-deadlock-detection.md)）のため、インタプリタと同じ数え方でタスクを数える。組の最初のタスクは親が、ほかのタスクはワーカーが動かし、自分のタスクを終えて組を待つ親と `Task.timeout` の外でチャネルを待つタスクが、ワーカーの数より多い状態が変化なく 200 ms 続くと、待っているタスクの操作が `Err("deadlock: every task is waiting on a channel or lock")` で終わる。
-- `Mutex`・`Semaphore`・`Atomic` はこの ADR の対象外である。
+- `Mutex`・`Semaphore`・`Atomic` はこの ADR の対象外である（[ADR 0176](0176-javascript-locks-and-atomics.md) で実装した）。
 
 ## 結果
 
