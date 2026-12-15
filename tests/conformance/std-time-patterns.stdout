@@ -1,0 +1,25 @@
+Ok(1709208000123)
+Ok(-1)
+Err("expected YYYY-MM-DDTHH:MM:SS with an optional fraction of 1 to 9 digits and appropriate offset")
+Ok(253402207200999)
+Err("date and time outside the supported range 0000-01-01T00:00:00Z..=9999-12-30T22:00:00.999Z")
+Err("date and time outside the supported range 0000-01-01T00:00:00Z..=9999-12-30T22:00:00.999Z")
+Err("parsed date is not valid: parameter 'day' for `2023-02` is invalid, must be in range `1..=28`")
+Ok(true)
+Ok("2024/07/15 02:31:59.041 +0900 JST Mon Monday Jul July 197 15 02AM am 2024-07-15 02:31:59 02:31 24 %")
+Ok("1720978319 041 .041 .041 -04:00")
+Err("unsupported time pattern directive '%Q'")
+Err("unsupported time pattern directive '%-d'")
+unique 2024-07-15T20:24:59.000Z
+unique 2024-07-15T07:24:00.000Z
+gap
+fold 2024-11-03T05:30:00Z 2024-11-03T06:30:00Z
+unique 2024-07-15T00:00:00.000Z
+unique 2024-07-15T16:24:59.000Z
+error: %Z (zone abbreviation) can only be formatted, not parsed; use %z or %:z
+error: date required to parse datetime: parsed weekday `Tuesday` does not match weekday `Monday` from parsed date
+unique 2024-07-15T12:00:00.123Z
+error: date and time outside the supported range 0000-01-01T00:00:00Z..=9999-12-30T22:00:00.999Z
+error: date and time outside the supported range 0000-01-01T00:00:00Z..=9999-12-30T22:00:00.999Z
+error: date required to parse datetime: a month/day, day-of-year or week date must be present to create a date, but none were found
+error: failed to find time zone `Nowhere/Zone` in time zone database

@@ -161,7 +161,9 @@ fn run() -> Result[Bool, String] {
   assert time.date("1900-02-29").is_err()
   assert time.date("2024-04-31").is_err()
   assert time.parse("2024-01-01T12:30:00").is_err()
-  assert time.parse("2024-01-01T12:30:00.1234Z").is_err()
+  // Issue #220: up to 9 fractional digits, truncated to milliseconds.
+  assert time.parse("2024-01-01T12:30:00.1239Z")?.millis % 1000 == 123
+  assert time.parse("2024-01-01T12:30:00.1234567891Z").is_err()
   assert time.parse("2024-01-01T12:30:60Z").is_err()
   let t = time.parse("1970-01-01T08:59:59.999+09:00")?
   assert t.millis == -1

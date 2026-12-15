@@ -213,7 +213,7 @@ function ownedMethod(ctx, v, op, args, span) {
     for (const item of a === v ? a.slice() : a) { v.push(item); deepen(v, item, span); }
     return v;
   }
-  if (plainArray(v) && (op === "insert" && args.length === 2 || op === "remove_at" || op === "swap"))
+  if (plainArray(v) && (op === "insert" && args.length === 2 || op === "remove_at" || op === "swap" || op === "set"))
     return arrayUpdate(own(v, x => x.slice(), span), op, args, span);
   if (v instanceof Map && (op === "insert" && args.length === 2 || op === "remove")) {
     v = own(v, x => new Map(x), span);
@@ -1373,6 +1373,7 @@ function arrayUpdate(values, op, [a, b], span) {
       values.splice(index(a, length + 1), 0, b);
       return deepen(values, b, span);
     case "remove_at": values.splice(index(a, length), 1); return values;
+    case "set": values[index(a, length)] = b; return deepen(values, b, span);
     case "swap": {
       const i = index(a, length), j = index(b, length);
       [values[i], values[j]] = [values[j], values[i]];
@@ -1395,7 +1396,7 @@ function arrayMethod(ctx, v, op, args, span, some, none) {
   const [a] = args;
   switch (op) {
     case "pop": return v.length ? some(variant("@tuple", [v[v.length - 1], array(v.slice(0, -1), span)], span)) : none();
-    case "insert": case "remove_at": case "swap": case "rotate_left": case "rotate_right":
+    case "insert": case "remove_at": case "swap": case "rotate_left": case "rotate_right": case "set":
       return arrayUpdate(array(v.slice(), span), op, args, span);
     case "fill": return array(v.map(() => a), span);
     case "split_at":
@@ -1406,7 +1407,46 @@ function arrayMethod(ctx, v, op, args, span, some, none) {
         if (compare(sortable(v[i - 1]), sortable(v[i]), ctx, span) > 0) return false;
       return true;
     case "flatten": return array(v.flat(), span);
+    // ADR 0143.
+    case "retain": return array(v.filter(x => invoke(ctx, a, span, x)), span);
+    case "starts_with": case "ends_with": {
+      if (a.length > v.length) return false;
+      const at = op === "starts_with" ? 0 : v.length - a.length;
+      return a.every((x, i) => equal(v[at + i], x));
+    }
+    case "last_index_of": {
+      for (let i = v.length - 1; i >= 0; i--) if (equal(v[i], a)) return some(BigInt(i));
+      return none();
+    }
+    case "chunks_exact": {
+      if (a <= 0n) fail(span, "SHK-R007", "invalid chunks_exact count");
+      const size = a > BigInt(v.length) ? v.length + 1 : Number(a), result = [];
+      for (let i = 0; i + size <= v.length; i += size) result.push(array(v.slice(i, i + size), span));
+      return array(result, span);
+    }
+    case "dedup_by_key": case "unique_by_key": {
+      const keys = v.map(x => invoke(ctx, a, span, x));
+      const kept = op === "dedup_by_key"
+        ? v.filter((x, i) => !i || !equal(keys[i - 1], keys[i]))
+        : uniqueIndices(keys).map(i => v[i]);
+      return array(kept, span);
+    }
+    case "join": return v.map(x => typeof x === "string" ? x : display(x)).join(a);
   }
+}
+// The index of the first occurrence of each distinct value under ==, as
+// operations.rs unique_indices: NaN never repeats and -0 equals 0.
+function uniqueIndices(values) {
+  const seen = new Set(), result = [];
+  values.forEach((x, i) => {
+    if (typeof x === "object") {
+      if (!result.some(j => equal(values[j], x))) result.push(i);
+    } else if (Number.isNaN(x) || !seen.has(x)) {
+      seen.add(x);
+      result.push(i);
+    }
+  });
+  return result;
 }
 // Set algebra (ADR 0115) on interned keys; to_array follows key order.
 function setMethod(v, op, a, span) {
@@ -1574,7 +1614,8 @@ function method(ctx, v, op, args, bits, span) {
     if (op !== "iter") return soaMethod(v, op, a, span, some, none);
     v = array(soaRows(v, span), span);
   }
-  if (plainArray(v) && ["pop", "insert", "remove_at", "swap", "rotate_left", "rotate_right", "fill", "split_at", "is_sorted", "flatten"].includes(op))
+  if (plainArray(v) && ["pop", "insert", "remove_at", "swap", "rotate_left", "rotate_right", "fill", "split_at", "is_sorted", "flatten",
+    "set", "retain", "starts_with", "ends_with", "last_index_of", "chunks_exact", "dedup_by_key", "unique_by_key", "join"].includes(op))
     return arrayMethod(ctx, v, op, args, span, some, none);
   if (v instanceof Set && ["union", "intersection", "difference", "symmetric_difference", "is_subset", "is_superset", "is_disjoint", "to_array"].includes(op))
     return setMethod(v, op, a, span);
@@ -1597,7 +1638,10 @@ function method(ctx, v, op, args, bits, span) {
       case "map": return success ? variant(v.tag, [invoke(ctx, a, span, v.fields[0])], span) : v;
       case "and_then": return success ? invoke(ctx, a, span, v.fields[0]) : v;
       case "filter": return success && !invoke(ctx, a, span, v.fields[0]) ? none() : v;
-      case "or_else": return success ? v : invoke(ctx, a, span);
+      case "or_else": return success ? v : invoke(ctx, a, span, ...v.fields);
+      // ADR 0143.
+      case "or": return success ? v : a;
+      case "iter": return method(ctx, array(success ? [v.fields[0]] : [], span), "iter", [], bits, span);
       case "unwrap_or_else": return success ? v.fields[0] : invoke(ctx, a, span, ...v.fields);
       case "ok": case "err": return (op === "ok") === success ? some(v.fields[0]) : none();
       case "unwrap": case "expect":
@@ -1622,6 +1666,26 @@ function method(ctx, v, op, args, bits, span) {
   if (typeof v === "bigint" || typeof v === "number") {
     if (op === "min") return Number.isNaN(v) || a < v ? a : v;
     if (op === "max") return Number.isNaN(v) || a > v ? a : v;
+  }
+  if (typeof v === "string") {
+    // ADR 0143. Patterns of trim_*_matches are character sets.
+    switch (op) {
+      case "trim_start_matches": case "trim_end_matches": {
+        const chars = Array.from(v), drop = new Set(Array.from(a));
+        let start = 0, end = chars.length;
+        if (op === "trim_start_matches") while (start < end && drop.has(chars[start])) start++;
+        else while (end > start && drop.has(chars[end - 1])) end--;
+        return chars.slice(start, end).join("");
+      }
+      case "count": {
+        if (a === "") return BigInt(Array.from(v).length + 1);
+        let n = 0n;
+        for (let i = v.indexOf(a); i >= 0; i = v.indexOf(a, i + a.length)) n++;
+        return n;
+      }
+      case "rsplit": return array((a === "" ? ["", ...v, ""] : v.split(a)).reverse(), span);
+      case "char_indices": return method(ctx, method(ctx, v, "chars", [], bits, span), "enumerate", [], bits, span);
+    }
   }
   if (op === "find" && typeof v === "string") {
     const pos = v.indexOf(a);
@@ -1750,6 +1814,7 @@ function method(ctx, v, op, args, bits, span) {
       return a < 0n || a >= BigInt(items.length) ? none() : some(items[a]);
     }
     case "contains_key": return v.has(keyOf(a));
+    case "contains_value": for (const x of v.values()) if (equal(x, a)) return true; return false;
     case "contains": return Array.isArray(v) ? v.some(x => equal(x, a)) : v instanceof Set ? v.has(keyOf(a)) : v.includes(a);
     case "index_of": {
       const i = v.findIndex(x => equal(x, a));
@@ -1972,7 +2037,7 @@ function method(ctx, v, op, args, bits, span) {
       if (v.limit !== undefined) pipeline.limit = (v.limit + a - 1n) / a;
       return pipeline;
     }
-    case "map": case "filter": case "take": case "skip": case "enumerate": case "filter_map": case "take_while": case "skip_while": {
+    case "map": case "filter": case "take": case "skip": case "enumerate": case "filter_map": case "take_while": case "skip_while": case "map_while": {
       if (v.stride && (op === "take" || op === "skip")) {
         const level = aggregate({}, [v], span)[depth];
         if (a < 0n) fail(span, "SHK-R007", "invalid " + op + " count");
@@ -1996,6 +2061,11 @@ function method(ctx, v, op, args, bits, span) {
             const item = invoke(ctx, a, span, x);
             if (item.tag === "Some") yield item.fields[0];
           } else if (op === "take_while") { if (!invoke(ctx, a, span, x)) return; yield x; }
+          else if (op === "map_while") {
+            const item = invoke(ctx, a, span, x);
+            if (item.tag !== "Some") return;
+            yield item.fields[0];
+          }
           else if (op === "skip_while") {
             if (skipping && invoke(ctx, a, span, x)) continue;
             skipping = false;
@@ -2044,6 +2114,14 @@ function method(ctx, v, op, args, bits, span) {
       return method(ctx, array(values, span), "iter", [], 0, span);
     }
     case "to_sorted_set": return aggregate(new Set(Array.from(iterable(v, ctx), keyOf)), [], span);
+    case "counts": {
+      const result = new Map();
+      for (const item of iterable(v, ctx)) {
+        const key = keyOf(item);
+        result.set(key, (result.get(key) ?? 0n) + 1n);
+      }
+      return aggregate(result, [], span);
+    }
     case "to_sorted_map": {
       const result = new Map();
       for (const item of iterable(v, ctx)) result.set(keyOf(item.fields[0]), item.fields[1]);

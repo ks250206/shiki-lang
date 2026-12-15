@@ -430,6 +430,8 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
         "Calendar.parse" => (vec![Str], Int),
         "Calendar.format" | "Calendar.format_millis" => (vec![Int, Str], Str),
         "Calendar.resolve" => (vec![Str, Str], Ty::Array(Box::new(Int))),
+        "Calendar.strftime" => (vec![Int, Str, Str], Str),
+        "Calendar.strptime" => (vec![Str, Str, Str], Ty::Array(Box::new(Int))),
         "Calendar.parts" => (
             vec![Int, Str],
             Ty::Named(TUPLE.into(), vec![Int, Int, Int, Int, Int, Int, Int]),

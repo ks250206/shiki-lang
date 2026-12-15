@@ -1,7 +1,11 @@
 module std.url
 
+// A hierarchical URL (scheme://[userinfo@]host[:port]/path) or, with an
+// empty host and a path that does not start with "/", an opaque one such as
+// mailto:a@b.c. A file: URL may have an empty host (file:///etc/hosts).
 pub struct Url {
   pub scheme: String,
+  pub userinfo: Option[String] = None,
   pub host: String,
   pub port: Option[Int],
   pub path: String,
@@ -53,6 +57,10 @@ fn parse_authority(authority: String) -> Result[(String, Option[Int]), String] {
   if authority.is_empty() || authority.contains("@") || authority.contains(" ") {
     return Err("invalid URL authority")
   }
+  parse_host_port(authority)
+}
+
+fn parse_host_port(authority: String) -> Result[(String, Option[Int]), String] {
   if authority.starts_with("[") {
     match authority.split_once("]") {
       None => return Err("unterminated IPv6 host"),
@@ -82,11 +90,56 @@ fn parse_authority(authority: String) -> Result[(String, Option[Int]), String] {
   }
 }
 
+// The scheme of an absolute reference: the text before the first ':' when
+// it comes before any '/', '?' or '#' and is a valid scheme.
+fn scheme_of(raw: String) -> Option[String] {
+  let (head, _) = raw.split_once(":")?
+  if head.contains("/") || head.contains("?") || head.contains("#") || !valid_scheme(head) {
+    return None
+  }
+  Some(head.to_lower())
+}
+
+// RFC 3986 section 5.2.4: "." and ".." segments are removed; empty
+// segments and a final slash are kept.
+fn remove_dot_segments(path: String) -> String {
+  if !path.contains(".") { return path }
+  resolve_path("/", path)
+}
+
+// mailto:a@b.c, urn:isbn:0451450523, tel:+1-201-555-0123.
+fn parse_opaque(scheme: String, rest: String) -> Result[Url, String] {
+  let mut body = rest
+  let mut fragment: Option[String] = None
+  match body.split_once("#") {
+    Some(parts) => {
+      body = parts.0
+      fragment = Some(parts.1)
+    }
+    None => (),
+  }
+  let mut query: Option[String] = None
+  match body.split_once("?") {
+    Some(parts) => {
+      body = parts.0
+      query = Some(parts.1)
+    }
+    None => (),
+  }
+  if body.is_empty() || body.starts_with("/") || body.contains(" ") {
+    return Err("invalid URL path")
+  }
+  Ok(Url { scheme: scheme, host: "", port: None, path: body, query: query, fragment: fragment, .. })
+}
+
 pub fn parse(raw: String) -> Result[Url, String] {
   if raw.byte_len() > 8192 { return Err("URL too large") }
-  let (scheme_raw, after_scheme) = raw.split_once("://").ok_or("expected scheme:// in URL")?
-  let scheme = scheme_raw.to_lower()
-  if !valid_scheme(scheme) { return Err("invalid URL scheme") }
+  let scheme = scheme_of(raw).ok_or("expected scheme: in URL")?
+  let after_colon = raw.substring(scheme.len() + 1, raw.len()).unwrap_or("")
+  let after_scheme = match after_colon.strip_prefix("//") {
+    Some(r) => r,
+    None => return parse_opaque(scheme, after_colon),
+  }
   let mut rest = after_scheme
   let mut fragment: Option[String] = None
   match rest.split_once("#") {
@@ -108,18 +161,39 @@ pub fn parse(raw: String) -> Result[Url, String] {
     Some(parts) => (parts.0, "/" + parts.1),
     None => (rest, "/"),
   }
-  let (host, port) = parse_authority(authority)?
+  let (userinfo, hostport) = match authority.split_once("@") {
+    Some(parts) => {
+      if parts.0.contains(" ") || parts.1.contains("@") { return Err("invalid URL userinfo") }
+      (Some(parts.0), parts.1)
+    }
+    None => (None, authority),
+  }
+  // file:///path has an empty authority; every other scheme needs a host.
+  let (host, port) = if hostport.is_empty() && scheme == "file" && userinfo.is_none() {
+    ("", None)
+  } else {
+    parse_authority(hostport)?
+  }
   Ok(Url {
     scheme: scheme,
+    userinfo: userinfo,
     host: host,
     port: port,
-    path: path,
+    path: remove_dot_segments(path),
     query: query,
     fragment: fragment,
   })
 }
 
+fn is_opaque(u: Url) -> Bool {
+  u.host.is_empty() && !u.path.starts_with("/") && u.scheme != "file"
+}
+
+// The scheme, host and port; userinfo is not part of the origin. Opaque
+// URLs such as mailto:... and file URLs have no tuple origin and give
+// "null", as WHATWG serialises them.
 pub fn origin(u: Url) -> String {
+  if is_opaque(u) || u.scheme == "file" { return "null" }
   let port_part = match u.port {
     Some(p) => ":" + p.to_string(),
     None => "",
@@ -128,7 +202,6 @@ pub fn origin(u: Url) -> String {
 }
 
 pub fn format(u: Url) -> String {
-  let p = if u.path.is_empty() { "/" } else if u.path.starts_with("/") { u.path } else { "/" + u.path }
   let q = match u.query {
     Some(v) => "?" + v,
     None => "",
@@ -137,7 +210,17 @@ pub fn format(u: Url) -> String {
     Some(v) => "#" + v,
     None => "",
   }
-  origin(u) + p + q + f
+  if is_opaque(u) { return u.scheme + ":" + u.path + q + f }
+  let p = if u.path.is_empty() { "/" } else if u.path.starts_with("/") { u.path } else { "/" + u.path }
+  let user = match u.userinfo {
+    Some(v) => v + "@",
+    None => "",
+  }
+  let port_part = match u.port {
+    Some(n) => ":" + n.to_string(),
+    None => "",
+  }
+  u.scheme + "://" + user + u.host + port_part + p + q + f
 }
 
 pub fn query_params(u: Url) -> Result[Array[(String, String)], String] {
@@ -149,14 +232,7 @@ pub fn query_params(u: Url) -> Result[Array[(String, String)], String] {
 
 pub fn with_query(u: Url, fields: Array[(String, String)]) -> Result[Url, String] {
   let q = if fields.is_empty() { None } else { Some(build_query(fields)?) }
-  Ok(Url {
-    scheme: u.scheme,
-    host: u.host,
-    port: u.port,
-    path: u.path,
-    query: q,
-    fragment: u.fragment,
-  })
+  Ok(Url { query: q, ..u })
 }
 
 // A URL can contain empty segments, and a final slash affects how the
@@ -191,23 +267,14 @@ fn resolve_path(base: String, reference: String) -> String {
 pub fn resolve(base: Url, relative: String) -> Result[Url, String] {
   if relative.byte_len() > 8192 { return Err("URL too large") }
   if relative.starts_with("//") { return parse(base.scheme + ":" + relative) }
-  if let Some(sep) = relative.find("://") {
-    if valid_scheme(relative.substring(0, sep).unwrap()) { return parse(relative) }
-  }
+  if scheme_of(relative).is_some() { return parse(relative) }
   if relative.is_empty() {
-    return Ok(Url { scheme: base.scheme, host: base.host, port: base.port,
-      path: base.path, query: base.query, fragment: None })
+    return Ok(Url { fragment: None, ..base })
   }
   if relative.starts_with("#") {
-    return Ok(Url {
-      scheme: base.scheme,
-      host: base.host,
-      port: base.port,
-      path: base.path,
-      query: base.query,
-      fragment: Some(relative.substring(1, relative.len()).unwrap_or("")),
-    })
+    return Ok(Url { fragment: Some(relative.substring(1, relative.len()).unwrap_or("")), ..base })
   }
+  if is_opaque(base) { return Err("cannot resolve a relative reference against an opaque URL") }
   let mut rest = relative
   let mut fragment: Option[String] = None
   match rest.find("#") {
@@ -230,14 +297,7 @@ pub fn resolve(base: Url, relative: String) -> Result[Url, String] {
   } else {
     resolve_path(base.path, rest)
   }
-  Ok(Url {
-    scheme: base.scheme,
-    host: base.host,
-    port: base.port,
-    path: next_path,
-    query: query,
-    fragment: fragment,
-  })
+  Ok(Url { path: next_path, query: query, fragment: fragment, ..base })
 }
 
 impl Url {
