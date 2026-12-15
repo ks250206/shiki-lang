@@ -1,0 +1,18 @@
+// SHK-T007
+trait Show {
+  fn show(self: Self) -> String
+}
+
+impl Show for Char {
+  fn show(self: Self) -> String { "c" }
+}
+
+impl Show for String {
+  fn show(self: Self) -> String { "s" }
+}
+
+fn twice[T: Show](x: T) -> String { x.show() + x.show() }
+
+fn main() effects { Console } {
+  println(twice('a'))
+}

@@ -29,7 +29,7 @@ pub use standard::plot::render_plot_json;
 #[derive(Default)]
 pub struct Policy;
 mod hooks;
-pub use hooks::is_hook;
+pub use hooks::{is_hook, qualified as is_qualified};
 mod operations;
 #[cfg(target_family = "wasm")]
 mod portable;

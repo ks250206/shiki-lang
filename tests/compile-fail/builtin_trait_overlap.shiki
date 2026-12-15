@@ -1,0 +1,12 @@
+// SHK-T007
+trait Show {
+  fn show(self: Self) -> String
+}
+
+impl[T] Show for Array[T] {
+  fn show(self: Self) -> String { "a" }
+}
+
+impl[U] Show for Array[U] {
+  fn show(self: Self) -> String { "b" }
+}

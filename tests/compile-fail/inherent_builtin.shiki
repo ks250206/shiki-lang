@@ -1,0 +1,4 @@
+// SHK-T007
+impl Int {
+  fn double(self: Self) -> Int { self * 2 }
+}

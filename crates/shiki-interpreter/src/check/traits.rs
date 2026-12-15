@@ -1095,6 +1095,15 @@ impl Checker<'_> {
             ));
         }
         let runtime = self.globals.trait_method_name(interface, &member.text);
+        // A default body inherited by a built-in type dispatches on the
+        // value through `Self` (ADR 0174).
+        if let Some((owner, _)) = trait_owner(&resolved)
+            && self.globals.inherits(&owner, &runtime)
+        {
+            self.inf
+                .obligations
+                .push((resolved.clone(), interface.to_owned(), receiver.span));
+        }
         let signature = match &resolved {
             Ty::Named(record, _)
                 if let Some(sig) = self
@@ -1256,7 +1265,16 @@ impl Checker<'_> {
             return Ok(Some(result));
         }
         let function = format!("{}.{}", owner.text, member.text);
-        if self.globals.type_parameters(&owner.text).is_none()
+        // `Int.zero()` and `Array.zero()`: the associated function of a
+        // source trait implemented for a built-in type (ADR 0174).
+        let builtin = self.globals.type_parameters(&owner.text).is_none()
+            && (builtin_target(&owner.text).is_some()
+                || matches!(
+                    owner.text.as_str(),
+                    "Array" | "Option" | "Set" | "Map" | "Result"
+                ))
+            && self.globals.functions.contains_key(&function);
+        if self.globals.type_parameters(&owner.text).is_none() && !builtin
             || !member.text.starts_with(|c: char| c.is_lowercase())
         {
             return Ok(None);

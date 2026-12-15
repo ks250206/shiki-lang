@@ -12,7 +12,7 @@ use std::{
 };
 pub(crate) use traits::{
     ARGUMENT, Arity, OPERATOR_TRAITS, STANDARD, builtin_conversion, builtin_target, descriptor,
-    hook, trait_arity, unsatisfied,
+    hook, indistinct, trait_arity, trait_owner, unsatisfied,
 };
 
 /// A hasher for the source spans and declared names the evaluator looks up
@@ -1380,10 +1380,11 @@ impl<'a> Globals<'a> {
                     continue;
                 }
                 for i in &program.impls {
+                    let owner = g.impl_owner(i);
                     if i.interface.as_ref().is_some_and(|n| n.text == t.name.text)
                         && !g
                             .implemented
-                            .get(&i.target.text)
+                            .get(&owner)
                             .is_some_and(|m| m.contains_key(&parent.text))
                     {
                         return Err(trait_error(
@@ -1391,7 +1392,7 @@ impl<'a> Globals<'a> {
                             format!(
                                 "implementing {} for {} requires an implementation of its supertrait {}",
                                 display_name(&t.name.text),
-                                display_name(&i.target.text),
+                                traits::owner_display(&owner),
                                 display_name(&parent.text)
                             ),
                         ));
@@ -1655,6 +1656,19 @@ impl<'a> Globals<'a> {
         let mut sources: HashMap<(&str, &str), Vec<Option<&str>>> = HashMap::new();
         for i in &program.impls {
             let target = i.target.text.as_str();
+            // A built-in type's own methods are not declared anywhere, so
+            // every method of a source trait implemented for one runs under
+            // its qualified name (ADR 0174): it never meets a built-in method
+            // of the same name at run time.
+            if let Some(n) = &i.interface
+                && !self.standard(&n.text)
+                && !self.owners.contains_key(target)
+                && matches!(traits::builtin_receiver(target, &i.generics), Some(Ok(_)))
+            {
+                for m in declared.get(n.text.as_str()).into_iter().flatten() {
+                    self.qualified.insert((n.text.clone(), m.clone()));
+                }
+            }
             match &i.interface {
                 Some(n) if !self.standard(&n.text) => {
                     for m in declared.get(n.text.as_str()).into_iter().flatten() {
@@ -2255,6 +2269,11 @@ pub fn unknown(name: &Name) -> Diagnostic {
 }
 
 impl Globals<'_> {
+    /// Whether two spans lie in one module.
+    pub fn same_module(&self, a: Span, b: Span) -> bool {
+        self.layout.module(a) == self.layout.module(b)
+    }
+
     pub fn owns(&self, record: &str, site: Span) -> bool {
         self.owners.get(record) == Some(&self.layout.module(site))
     }
@@ -2702,7 +2721,7 @@ impl<'a> Globals<'a> {
                         return false;
                     }
                 }
-                Ty::Named(name, args) => {
+                Ty::Named(name, args) if name != TUPLE => {
                     let Some(imp) = self
                         .implemented
                         .get(name.as_str())
@@ -2727,10 +2746,93 @@ impl<'a> Globals<'a> {
                         return false;
                     }
                 }
-                _ => return false,
+                // A source trait implemented for a built-in type (ADR 0174).
+                _ => {
+                    let Some((owner, args)) = traits::trait_owner(ty) else {
+                        return false;
+                    };
+                    let Some(imp) = self
+                        .implemented
+                        .get(&owner)
+                        .and_then(|traits| traits.get(required))
+                        .copied()
+                    else {
+                        return false;
+                    };
+                    for (param, needed) in &imp.bounds {
+                        let i = imp
+                            .generics
+                            .iter()
+                            .position(|p| p.text == param.text)
+                            .expect("bound references a declared parameter");
+                        pending.push((args[i], &needed.text));
+                    }
+                }
             }
         }
         true
+    }
+
+    /// The first type that meets a bound through dispatch on its value but
+    /// shares its JavaScript representation with another implementer of
+    /// the trait (ADR 0174), as `(type, trait, other owner)`. A call through
+    /// a bound or a trait object picks the implementation from the value,
+    /// which cannot tell `Int` from `U8` or `Char` from `String` there.
+    pub fn indistinct(&self, ty: &Ty, bound: &str) -> Option<(Ty, String, String)> {
+        let mut pending = vec![(ty, bound)];
+        let mut visited = HashSet::new();
+        while let Some((ty, required)) = pending.pop() {
+            if !visited.insert((std::ptr::from_ref(ty), required)) {
+                continue;
+            }
+            let (imp, args) = match ty {
+                Ty::Named(name, args) if name != TUPLE => {
+                    let Some(imp) = self.implemented.get(name).and_then(|t| t.get(required)) else {
+                        continue;
+                    };
+                    (*imp, args.iter().collect())
+                }
+                _ => {
+                    let Some((owner, args)) = traits::trait_owner(ty) else {
+                        continue;
+                    };
+                    let Some(imp) = self.implemented.get(&owner).and_then(|t| t.get(required))
+                    else {
+                        continue;
+                    };
+                    // A trait object or a bound also calls the methods of
+                    // the source supertraits.
+                    if !self.standard(required)
+                        && let Some(family) = traits::runtime_family(&owner)
+                    {
+                        for interface in self.trait_family(required) {
+                            if let Some(other) = self
+                                .implemented
+                                .iter()
+                                .filter(|(o, t)| {
+                                    **o != owner
+                                        && traits::runtime_family(o) == Some(family)
+                                        && t.contains_key(&interface)
+                                })
+                                .map(|(o, _)| o.clone())
+                                .min()
+                            {
+                                return Some((ty.clone(), interface, other));
+                            }
+                        }
+                    }
+                    (*imp, args)
+                }
+            };
+            for (param, needed) in &imp.bounds {
+                if let Some(i) = imp.generics.iter().position(|p| p.text == param.text)
+                    && let Some(arg) = args.get(i)
+                {
+                    pending.push((arg, &needed.text));
+                }
+            }
+        }
+        None
     }
 
     /// A source trait followed by its transitive source supertraits.
@@ -2940,12 +3042,43 @@ impl<'a> Globals<'a> {
                 continue;
             }
             let target = &i.target.text;
+            // The orphan rule (ADR 0174): an impl needs the type or the
+            // trait to be declared in its module. A module's own trait can
+            // be implemented for a built-in type or another module's type.
+            let nominal = self.owners.contains_key(target);
+            let builtin = if nominal {
+                None
+            } else {
+                traits::builtin_receiver(target, &i.generics)
+            };
             if !self.owns(target, i.target.span) {
-                return Err(trait_error(
-                    &i.target,
-                    "impl requires a struct or enum defined in this module",
-                ));
+                self.orphan(i, nominal || builtin.is_some())?;
             }
+            let (owner, receiver) = match builtin {
+                Some(Ok((ty, owner))) => (owner, Some(ty)),
+                Some(Err(expected)) => {
+                    let shown = traits::owner_display(target);
+                    return Err(trait_error(
+                        &i.target,
+                        if expected == 0 {
+                            "a built-in type takes no impl parameters".to_owned()
+                        } else if target == TUPLE {
+                            format!(
+                                "a trait can be implemented for tuples of 2 to {} elements (ADR 0174)",
+                                traits::TUPLE_TARGETS
+                            )
+                        } else {
+                            format!(
+                                "impl must bind all receiver type parameters: {shown} takes {expected}, as in impl[{}] Trait for {shown}[{}]",
+                                ["T", "U"][..expected].join(", "),
+                                ["T", "U"][..expected].join(", ")
+                            )
+                        },
+                    ));
+                }
+                None => (target.clone(), None),
+            };
+            let target = &owner;
             let interface = if let Some(n) = &i.interface {
                 if self.stream_bound(&n.text) {
                     return Err(trait_error(
@@ -2990,10 +3123,11 @@ impl<'a> Globals<'a> {
                 .into_iter()
                 .flat_map(|t| t.methods.keys())
                 .collect::<std::collections::BTreeSet<_>>();
-            if !self.const_slots[target]
-                .iter()
-                .copied()
-                .eq(i.generics.iter().map(|p| p.constant))
+            if receiver.is_none()
+                && !self.const_slots[target]
+                    .iter()
+                    .copied()
+                    .eq(i.generics.iter().map(|p| p.constant))
             {
                 return Err(trait_error(
                     &i.target,
@@ -3030,19 +3164,22 @@ impl<'a> Globals<'a> {
                 self.associated
                     .insert((target.clone(), n.text.clone()), items.clone());
             }
-            let receiver = Ty::Named(
-                target.clone(),
-                i.generics
-                    .iter()
-                    .map(|n| {
-                        if n.constant {
-                            Ty::ConstParam(n.text.clone())
-                        } else {
-                            Ty::Param(n.text.clone())
-                        }
-                    })
-                    .collect(),
-            );
+            let builtin = receiver.is_some();
+            let receiver = receiver.unwrap_or_else(|| {
+                Ty::Named(
+                    target.clone(),
+                    i.generics
+                        .iter()
+                        .map(|n| {
+                            if n.constant {
+                                Ty::ConstParam(n.text.clone())
+                            } else {
+                                Ty::Param(n.text.clone())
+                            }
+                        })
+                        .collect(),
+                )
+            });
             for m in &i.methods {
                 let name = &m.name.text;
                 if let (Some(t), Some(n)) = (interface, &i.interface)
@@ -3167,7 +3304,9 @@ impl<'a> Globals<'a> {
                     Some(n) => self.trait_method_name(&n.text, name),
                     None => name.clone(),
                 };
-                if runtime != *name {
+                // A built-in type's methods are found by their owner
+                // (ADR 0174), which is not the name of its target.
+                if runtime != *name || builtin {
                     self.hooks.insert(
                         std::ptr::from_ref(m) as usize,
                         Hook {

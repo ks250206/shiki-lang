@@ -1297,6 +1297,12 @@ impl Vm<'_> {
             Value::Lit(l) if crate::hooks::is_hook(op) => crate::hooks::literal_owner(l),
             _ => None,
         };
+        // Source traits implemented for built-in types run under qualified
+        // names (ADR 0174), which no built-in method has.
+        let owner = match owner {
+            None if crate::hooks::qualified(op) => crate::hooks::value_owner(&base),
+            owner => owner,
+        };
         if let Some(sig) = owner
             .and_then(|n| self.globals.methods.get(n))
             .and_then(|m| m.get(op))
@@ -2049,6 +2055,7 @@ impl Vm<'_> {
                 let no_dbg = true;
                 if no_dbg
                     && !name.text.starts_with('@')
+                    && !crate::hooks::qualified(&name.text)
                     && let Var(v) = &base.kind
                     && args.iter().all(cannot_assign)
                     && matches!(

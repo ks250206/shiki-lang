@@ -392,6 +392,7 @@ fn producer(n:&str,args:Arc<Captures>,d:usize,sink:Emitter,s:Span)->portable::Jo
 }}
 fn method(v:V,n:&str,mut a:Vec<V>,d:usize,s:Span)->Eval{{
  let owner=match &v{{ V::Record(t,..)=>t.as_str(), V::Variant(t,..)=>match t.as_str(){{ {owners} _=>"" }},V::Lit(l) if hooks::is_hook(n)=>hooks::literal_owner(l).unwrap_or(""),_=>"" }};
+ let owner=if owner.is_empty()&&hooks::qualified(n){{hooks::value_owner(&v).unwrap_or("")}}else{{owner}};
  match (owner,n){{ {methods} _=>Engine(d).builtin(v,n,a,s) }}
 }}
 "#).unwrap();

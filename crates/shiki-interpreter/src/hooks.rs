@@ -545,7 +545,13 @@ fn user<M: Operations>(
             args.push(Value::Lit(Literal::String((*p).into())));
         }
     }
-    vm.apply(&Value::NamedFn(format!("{head}.{member}")), args, span)
+    // A tuple's implementations are keyed by its length (ADR 0174).
+    let owner = if head == TUPLE {
+        format!("{TUPLE}{}", params.len())
+    } else {
+        head.to_owned()
+    };
+    vm.apply(&Value::NamedFn(format!("{owner}.{member}")), args, span)
 }
 
 /// Map and Set keys of nominal types, ordered by [`structural`].
@@ -582,6 +588,35 @@ pub(crate) fn literal_owner(l: &Literal) -> Option<&'static str> {
         Literal::Fixed(x) => fixed_owner(x.width()),
         _ => return None,
     })
+}
+
+/// Whether `op` is a source-trait method under its qualified runtime name
+/// (`show#Show`, ADR 0160), as opposed to a standard-trait hook.
+pub fn qualified(op: &str) -> bool {
+    !op.starts_with('@') && op.contains('#')
+}
+
+/// The runtime owner of a built-in value for source-trait methods
+/// (ADR 0174), matching `trait_owner` in the checker: `Int`, `U8`,
+/// `String`, `Array`, `Map`, `Option`, `@tuple2`.
+pub fn value_owner(v: &Value) -> Option<&'static str> {
+    const TUPLES: [&str; 13] = [
+        "", "", "@tuple2", "@tuple3", "@tuple4", "@tuple5", "@tuple6", "@tuple7", "@tuple8",
+        "@tuple9", "@tuple10", "@tuple11", "@tuple12",
+    ];
+    match v {
+        Value::Lit(l) => literal_owner(l),
+        Value::Array(..) => Some("Array"),
+        Value::Map(..) => Some("Map"),
+        Value::Set(..) => Some("Set"),
+        Value::Variant(tag, xs, _) => match tag.as_str() {
+            "Some" | "None" => Some("Option"),
+            "Ok" | "Err" => Some("Result"),
+            TUPLE => TUPLES.get(xs.len()).copied().filter(|o| !o.is_empty()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn fixed_owner(w: Width) -> &'static str {
