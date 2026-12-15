@@ -130,7 +130,9 @@ pub(crate) fn renames(program: &Program, definitions: &HashMap<Span, Span>) -> H
                 };
                 if total
                     && let ExprKind::Var(v) = &value.kind
-                    && definitions.get(&v.span).is_some_and(|d| declared.contains(d))
+                    && definitions
+                        .get(&v.span)
+                        .is_some_and(|d| declared.contains(d))
                 {
                     out.insert(v.span);
                 }

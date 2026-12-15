@@ -1,0 +1,28 @@
+// std.collections.lru_cache with any hashable key and no upper capacity
+// bound (#220, ADR 0163).
+import std.collections as c
+
+@derive(Eq, Hash)
+struct Key { id: Int, tag: String }
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let mut ints = c.lru_cache[Int, String](2)?
+  ints = ints.put(1, "one").put(2, "two")
+  let (hit, after) = ints.get(1)
+  println((hit, after.put(3, "three").keys()))
+  let mut keyed = c.lru_cache[Key, F64](3)?
+  keyed = keyed.put(Key { id: 1, tag: "a" }, 0.5).put(Key { id: 2, tag: "β" }, 1.5)
+  keyed = keyed.put(Key { id: 1, tag: "a" }, 2.5).remove(Key { id: 9, tag: "z" })
+  println((keyed.len(), keyed.peek(Key { id: 1, tag: "a" }), keyed.keys()))
+  let mut tuples = c.lru_cache[(Int, Char), Array[Int]](1048577)?
+  for i in 0..<2000 {
+    tuples = tuples.put((i % 700, 'k'), [i])
+  }
+  println((tuples.len(), tuples.capacity(), tuples.peek((5, 'k')), tuples.keys()[0]))
+  println(c.lru_cache[String, Int](0))
+  // A copy keeps its entries when the original changes.
+  let before = ints
+  ints = ints.put(4, "four")
+  println((before.keys(), ints.keys()))
+  Ok(())
+}

@@ -1242,9 +1242,22 @@ pub(crate) trait Operations: Sized {
             return crate::hooks::builtin(self, base, op, args, span);
         }
         Ok(match (&base, op) {
-            (Value::Record(_, fields, _), _) => self.apply(&fields[op], args, span)?,
+            // A struct without a field of that name is a gradient input (ADR 0164).
+            (Value::Record(_, fields, _), _) if fields.contains_key(op) => {
+                self.apply(&fields[op], args, span)?
+            }
             (_, "grad" | "value_and_grad" | "hvp" | "second_derivative") => {
                 crate::autodiff::differentiate(self, &base, &args, op, span)?
+            }
+            // Each element goes through the callback as an F64; inside grad
+            // a tracked element records its own operations (ADR 0164).
+            (Value::Data(v), "map") => {
+                let mut out = Vec::with_capacity(v.values.len());
+                for i in 0..v.values.len() {
+                    self.check_cancelled(span)?;
+                    out.push(self.apply(&args[0], vec![v.element(i)], span)?);
+                }
+                v.with_elements(out)
             }
             (Value::Data(v), _) => v.method(op, &args, span)?,
             (Value::Tracked(x, _), "to_fixed" | "to_string") => {

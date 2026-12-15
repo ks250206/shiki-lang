@@ -4,6 +4,7 @@ mod discard;
 pub(crate) mod effects;
 mod elementwise;
 mod ghost;
+mod gradient;
 mod no_alloc;
 mod shared;
 pub(crate) mod streams;
@@ -4694,6 +4695,9 @@ impl Checker<'_> {
                 name.span,
                 "Option.filter requires a reusable payload",
             ));
+        }
+        if let Some(signature) = self.parameter_gradient(&ty, name)? {
+            return self.adopted(signature, hint, |c, ty| c.apply_declared(name, ty, args));
         }
         // A dotted call on a record applies the value stored in the field.
         if let Ty::Named(record, _) = &ty

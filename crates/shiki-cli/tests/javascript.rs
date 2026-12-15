@@ -273,6 +273,8 @@ fn compare_execution_and_trap_spans() {
         "std-api-additions",
         "std-url-forms",
         "tensor-scalar-ops",
+        "tensor-map",
+        "lru-generic",
         "numeric-review",
         "text-review",
         "sleep-limit",

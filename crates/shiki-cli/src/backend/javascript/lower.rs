@@ -1756,6 +1756,15 @@ impl Lower<'_> {
                 }
             });
         }
+        // Differentiating a struct or tuple of parameters (ADR 0164), like
+        // every `grad`, is not available on this target.
+        if let Some(owner @ Ty::Named(..)) = ty
+            && matches!(op, "grad" | "value_and_grad" | "hvp")
+            && (self.checked.display_fields(owner))
+                .is_none_or(|fields| fields.iter().all(|(field, _)| *field != op))
+        {
+            return Err(unsupported(name.span, format!("method '{op}'")));
+        }
         if let Some(Ty::Named(_, _)) = ty {
             // A checked call without a nominal method invokes a function field.
             return Ok(format!(
@@ -1785,6 +1794,8 @@ impl Lower<'_> {
                 ));
             }
             return match op {
+                // Elementwise through the callback, rounded to the dtype (ADR 0164).
+                "map" => Ok(format!("tensorMap($ctx, {v}, {args}, {})", site(span))),
                 "value" | "is_finite" | "abs" | "data" | "shape" | "mean" | "sum" | "to_csv"
                 | "transpose" | "matmul" | "solve" | "least_squares" | "add_bias" | "relu"
                 | "tanh" | "stop_gradient" => Ok(format!(
