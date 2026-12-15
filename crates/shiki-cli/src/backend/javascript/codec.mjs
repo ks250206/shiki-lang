@@ -134,9 +134,12 @@ function fallbackValue(vm, fallback) {
   if (fallback.trait !== undefined) return staticCall(vm.ctx, vm.span, fallback.trait, "@default");
   return share(fallback.fn(vm.ctx));
 }
+// A custom (de)serializer's value is stored inside the decoded data or
+// written out; drop its ownership mark (ADR 0171) so that a later update
+// through a copy never reaches it.
 function customResult(out, result, failure) {
-  if (!result) return out;
-  if (out.tag === "Ok") return out.fields[0];
+  if (!result) return share(out);
+  if (out.tag === "Ok") return share(out.fields[0]);
   return dataError(typeof out.fields[0] === "string" ? out.fields[0] : failure);
 }
 function quantityValue(shape, si) {

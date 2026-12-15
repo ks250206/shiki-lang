@@ -37,6 +37,20 @@ fn keep(b: Bag) -> Array[Bag] { [b, b] }
 
 fn id[T](x: T) -> T { x }
 
+// A custom deserializer's result is stored inside the decoded rows.
+struct Row {
+  @serde(serialize = row_out, deserialize = row_in) xs: Array[Int],
+}
+
+fn row_out(xs: Array[Int]) -> Int { xs[0] }
+fn row_in(n: Int) -> Result[Array[Int], String] {
+  let mut xs: Array[Int] = []
+  xs = xs.push(n)
+  Ok(xs)
+}
+fn json_rows(t: String) -> Result[Array[Row], String] { Json.decode(t) }
+fn csv_rows(t: String) -> Result[Array[Row], String] { Csv.decode(t) }
+
 fn stash(cell: Cell[Bag], b: Bag) -> Bag effects { State } {
   cell.set(b)
   b
@@ -110,5 +124,11 @@ async fn main() -> Result[Unit, String] effects { Async, Console, State } {
   let (hit, touched) = cache.get(2)
   cache = touched.put(9, 81)
   println((hit, kept.keys(), cache.keys(), cache.len()))
+  for rows in [json_rows("[{\"xs\": 1}]")?, csv_rows("xs\n1\n")?] {
+    let Row { xs } = rows[0]
+    let mut copied = xs
+    copied = copied.push(2)
+    println((rows[0].xs, copied))
+  }
   Ok(())
 }
