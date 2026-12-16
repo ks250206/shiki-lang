@@ -310,6 +310,10 @@ impl Library {
         let output = Command::new("cargo")
             .current_dir(staging)
             .args(["rustc", "--frozen", "--release", "--lib"])
+            // Cargo names every artifact it builds, wherever its version
+            // keeps them: since 1.100 dependencies are no longer in
+            // `release/deps`.
+            .arg("--message-format=json-render-diagnostics")
             .args([
                 "--target",
                 self.triple,
@@ -323,52 +327,42 @@ impl Library {
             .arg(format!("{}=/shiki", staging.display()))
             .output()
             .ok()?;
-        let release = build.join(self.triple).join("release");
-        let compiled = |dir: &Path| {
-            fs::read_dir(dir).ok().is_some_and(|files| {
-                files
-                    .flatten()
-                    .any(|f| f.path().extension().is_some_and(|e| e == "rlib"))
-            })
-        };
+        let artifacts = artifacts(&output.stdout);
         if !output.status.success() {
             // A build that compiled no dependency could not resolve them,
             // as before `shiki runtime fetch`: it is tried again next time.
-            if compiled(&release.join("deps")) {
+            if artifacts.iter().any(|(own, _)| !own) {
                 let _ = fs::write(failed, &output.stderr);
             }
             return None;
         }
-        fs::rename(release.join(FILE), staging.join(FILE)).ok()?;
+        let mut library = artifacts
+            .iter()
+            .filter(|(own, path)| *own && path.extension().is_some_and(|e| e == "rlib"));
+        let (Some((_, rlib)), None) = (library.next(), library.next()) else {
+            return None;
+        };
+        fs::rename(rlib, staging.join(FILE)).ok()?;
         let deps = staging.join(DEPS);
         create_private(&deps)?;
         let mut list = String::new();
         // The target's libraries, and the procedural macros of the host
         // that their metadata names.
-        for (dir, kinds) in [
-            (release.join("deps"), &["rlib"][..]),
-            (
-                build.join("release").join("deps"),
-                &["so", "dylib", "dll"][..],
-            ),
-        ] {
-            let Ok(files) = fs::read_dir(&dir) else {
+        for (_, path) in artifacts.iter().filter(|(own, _)| !own) {
+            if !path
+                .extension()
+                .is_some_and(|e| ["rlib", "so", "dylib", "dll"].iter().any(|k| e == *k))
+            {
                 continue;
-            };
-            for file in files.flatten() {
-                let path = file.path();
-                let name = file.file_name().to_string_lossy().into_owned();
-                if !path
-                    .extension()
-                    .is_some_and(|e| kinds.iter().any(|k| e == *k))
-                    || name.starts_with(&format!("lib{CRATE}"))
-                {
-                    continue;
-                }
-                let bytes = fs::read(&path).ok()?;
-                writeln!(list, "{:x} {name}", Sha256::digest(&bytes)).ok()?;
-                fs::rename(&path, deps.join(&name)).ok()?;
             }
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            // Two dependencies never share a file name: Cargo adds a hash.
+            if deps.join(&name).exists() {
+                return None;
+            }
+            let bytes = fs::read(path).ok()?;
+            writeln!(list, "{:x} {name}", Sha256::digest(&bytes)).ok()?;
+            fs::rename(path, deps.join(&name)).ok()?;
         }
         fs::write(staging.join(DEPS_HASH), list).ok()?;
         for leftover in ["Cargo.toml", "Cargo.lock"] {
@@ -413,6 +407,33 @@ impl Library {
 }
 
 /// Create the directory and its missing parents, private to the user.
+/// The files of the libraries a `cargo --message-format=json` build
+/// reported, each with whether it is the runtime library itself. Build
+/// scripts and their outputs are left out.
+fn artifacts(stdout: &[u8]) -> Vec<(bool, PathBuf)> {
+    let mut out = Vec::new();
+    for line in stdout.split(|&b| b == b'\n') {
+        let Ok(message) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
+        if message["reason"] != "compiler-artifact" {
+            continue;
+        }
+        let target = &message["target"];
+        let kinds = target["kind"].as_array().cloned().unwrap_or_default();
+        if kinds.iter().any(|k| k == "custom-build") {
+            continue;
+        }
+        let own = target["name"] == CRATE;
+        for file in message["filenames"].as_array().into_iter().flatten() {
+            if let Some(file) = file.as_str() {
+                out.push((own, PathBuf::from(file)));
+            }
+        }
+    }
+    out
+}
+
 fn create_private(path: &Path) -> Option<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);

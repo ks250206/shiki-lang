@@ -13,10 +13,10 @@ ADR 0220 は、Cargo の機能を使うプログラムを対象外にした。�
 ### ライブラリの内容とビルド
 
 - ライブラリは、ターゲットと、プログラムの Cargo の機能の組（`runtime_features` の整列した一覧）ごとに 1 つ作る。内容は、ADR 0220 のライブラリの内容に、それらの機能の標準モジュールと、`files`・`entropy`・`environment` の実行時を加えたものである（`compress` は `sciformat` も含む）。機能のないライブラリは ADR 0220 と同じである。
-- 機能のあるライブラリは、CLI に同梱した `Cargo.toml` と `Cargo.lock` から、プログラムの `[[bin]]` を `[lib]`（`shiki_runtime`、`runtime.rs`）に置き換えたマニフェストを作り、`[profile.release]` を `opt-level = 2`・`overflow-checks = true`・`panic = "abort"`・`debug = 0` にして、`cargo rustc --frozen --release --lib --target <ターゲット> --features <機能>` でビルドする。依存は 1 つのクレートのビルドと同じく `shiki runtime fetch` で用意したものだけを使い、ネットワークを使わない。
-- ビルドが終わったら、`libshiki_runtime.rlib` と、ターゲットの依存の rlib とホストの手続きマクロのライブラリを `<キー>/deps/`（`0700`）に置き、それぞれの SHA-256 と名前を `<キー>/deps.sha256` に 1 行ずつ書く。プログラムの部分は、照合したライブラリと依存の写しに `--extern shiki_runtime=...` と `-L dependency=...` を付けてコンパイルする。
+- 機能のあるライブラリは、CLI に同梱した `Cargo.toml` と `Cargo.lock` から、プログラムの `[[bin]]` を `[lib]`（`shiki_runtime`、`runtime.rs`）に置き換えたマニフェストを作り、`[profile.release]` を `opt-level = 2`・`overflow-checks = true`・`panic = "abort"`・`debug = 0` にして、`cargo rustc --frozen --release --lib --target <ターゲット> --features <機能>` でビルドする（`--message-format=json-render-diagnostics` を付ける）。依存は 1 つのクレートのビルドと同じく `shiki runtime fetch` で用意したものだけを使い、ネットワークを使わない。
+- ビルドが終わったら、Cargo の `compiler-artifact` メッセージが名指すファイルから、`libshiki_runtime.rlib` と、ターゲットの依存の rlib とホストの手続きマクロのライブラリを取り、依存を `<キー>/deps/`（`0700`）に置き、それぞれの SHA-256 と名前を `<キー>/deps.sha256` に 1 行ずつ書く。プログラムの部分は、照合したライブラリと依存の写しに `--extern shiki_runtime=...` と `-L dependency=...` を付けてコンパイルする。
 - キーは ADR 0220 のキーに、機能の一覧、同梱の `Cargo.toml` と `Cargo.lock`、`cargo -V` の出力、環境変数 `CARGO_HOME`・`CARGO_ENCODED_RUSTFLAGS`・`CARGO_BUILD_RUSTFLAGS` を加えたものである。
-- 依存がまだ用意されていないとき（`shiki runtime fetch` の前）は、Cargo はどの依存もコンパイルせずに失敗する。このときは `<キー>.failed` を書かず、従来どおり 1 つのクレートのビルドに戻って `SHK-B002` を返す。依存をコンパイルした後で失敗したときは、ADR 0220 と同じく `<キー>.failed` を書き、24 時間は再び試みない。
+- 依存がまだ用意されていないとき（`shiki runtime fetch` の前）は、Cargo はどの依存もコンパイルせずに失敗する。このときは `<キー>.failed` を書かず、従来どおり 1 つのクレートのビルドに戻って `SHK-B002` を返す。（依存をコンパイルしたかどうかは `compiler-artifact` メッセージで判断する。Cargo 1.100 から依存は `release/deps` ではなくパッケージごとのディレクトリに置かれるので、置き場所には頼らない。）依存をコンパイルした後で失敗したときは、ADR 0220 と同じく `<キー>.failed` を書き、24 時間は再び試みない。
 - プログラムの部分がライブラリとリンクできなかったときも 1 つのクレートのビルドに戻る。このときは `rustc` のメッセージを `<キー>.unlinked` に残し（ビルドは表示しない）、次にリンクできたときに消す。ライブラリを整理するときは、その記録も消す。原因を調べるための記録で、次のビルドはこれを見ずにリンクを試みる。
 - ロック、一時ディレクトリ、名前の変更による配置、古いライブラリの削除（ほかの版・ツールチェーン・ターゲット・機能の組のライブラリを新しい順に 8 個まで残す）は ADR 0220 と同じである。
 
