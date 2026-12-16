@@ -131,6 +131,72 @@ fn doc_covers_public_types_constants_and_every_package_module() {
     );
 }
 
+/// A file with both `module` and `import` keeps every pub item: linking
+/// prefixes its names (`@::add`, `geo::shapes::Rect`), which is not the
+/// `@` of a hidden payload or an associated function (#249).
+#[test]
+fn doc_keeps_pub_items_of_modules_with_imports() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("probe.shiki"),
+        "module probe\nimport std.time\npub fn add(a: Int, b: Int) -> Int { a + b }\npub struct Pair { pub a: Int, pub b: Int }\npub enum Shape { Rect { w: Int, h: Int }, Dot }\npub const LIMIT: Int = 3\nimpl Pair {\n  pub fn new(a: Int, b: Int) -> Pair { Pair { a: a, b: b } }\n  pub fn sum(self: Pair) -> Int { self.a + self.b }\n}\n",
+    )
+    .unwrap();
+    let res = value(cli(d, &["doc", "probe.shiki", "--format", "json"], 0));
+    let names = |res: &Value, key: &str| -> Vec<String> {
+        res[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        names(&res, "functions"),
+        ["add", "Pair.new", "Pair.sum"],
+        "{res}"
+    );
+    assert_eq!(
+        names(&res, "types"),
+        ["Pair", "Shape", "Shape.Rect"],
+        "{res}"
+    );
+    assert_eq!(names(&res, "constants"), ["LIMIT"], "{res}");
+
+    // A package of several modules that import each other and std.
+    cli(d, &["new", "geo", "--lib"], 0);
+    fs::create_dir_all(d.join("geo/src/shapes")).unwrap();
+    fs::write(
+        d.join("geo/src/lib.shiki"),
+        "import shapes.core\npub fn unit() -> core.Rect { core.Rect { w: 1, h: 1 } }\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("geo/src/shapes/core.shiki"),
+        "module shapes.core\nimport std.text\n/// A rectangle.\npub struct Rect { pub w: Int, pub h: Int }\npub fn area(r: Rect) -> Int { r.w * r.h }\nimpl Rect {\n  pub fn label(self: Rect) -> String { text.to_snake_case(\"RectShape\") }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("geo/src/util.shiki"),
+        "module util\nimport shapes.core\npub fn twice(r: core.Rect) -> Int { core.area(r) * 2 }\nfn hidden() -> Int { 1 }\n",
+    )
+    .unwrap();
+    let res = value(cli(d, &["doc", "geo", "--format", "json"], 0));
+    assert_eq!(
+        names(&res, "functions"),
+        [
+            "lib.unit",
+            "shapes.core.area",
+            "shapes.core.Rect.label",
+            "util.twice"
+        ],
+        "{res}"
+    );
+    assert_eq!(names(&res, "types"), ["shapes.core.Rect"], "{res}");
+    assert_eq!(res["types"][0]["documentation"], "A rectangle.");
+}
+
 #[test]
 fn doc_and_lint_cover_reexported_names() {
     let dir = tempdir().unwrap();
