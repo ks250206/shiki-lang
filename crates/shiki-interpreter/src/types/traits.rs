@@ -1298,8 +1298,19 @@ pub(crate) fn builtin_conversion(from: &Ty, to: &Ty, fallible: bool) -> bool {
             Width::U8 | Width::U16 | Width::U32 | Width::I8 | Width::I16 | Width::I32
         )
     };
+    // Every value of `a` is a value of `b` (ADR 0208).
+    let widens = |a: &Width, b: &Width| {
+        let bits = |w: &Width| w.name()[1..].parse::<u32>().unwrap_or(0);
+        let signed = |w: &Width| w.name().starts_with('I');
+        bits(b) > bits(a) && (signed(b) || !signed(a))
+    };
+    let narrow = |d: &Dtype| matches!(d, Dtype::F16 | Dtype::BF16);
     match (from, to, fallible) {
         (Ty::Fixed(w), Ty::Int | Ty::F64, false) => small(w),
+        (Ty::Fixed(a), Ty::Fixed(b), false) => widens(a, b),
+        (Ty::Int, Ty::Fixed(Width::I128), false) => true,
+        (Ty::Narrow(a), Ty::F64, false) => *a != Dtype::F64,
+        (Ty::Narrow(a), Ty::Narrow(Dtype::F32), false) => narrow(a),
         (Ty::Char, Ty::String, false) => true,
         (Ty::Int, Ty::Fixed(_), true) | (Ty::Fixed(_), Ty::Int, true) => true,
         (Ty::Fixed(a), Ty::Fixed(b), true) => a != b,

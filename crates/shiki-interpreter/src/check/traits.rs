@@ -157,6 +157,12 @@ pub(super) fn rebuild(e: &Expr, replace: &dyn Fn(&Expr) -> Option<Expr>) -> Expr
     Expr { span: e.span, kind }
 }
 
+/// A built-in type that a static call names: also a narrow float, as in
+/// `F32.from(h)` (ADR 0208).
+fn static_target(owner: &str) -> Option<Ty> {
+    builtin_target(owner).or_else(|| Dtype::named(owner).map(Ty::Narrow))
+}
+
 /// What a standard trait made of a method call.
 pub(super) enum Resolved {
     /// Not a standard-trait method: continue with the ordinary lookup.
@@ -854,7 +860,7 @@ impl Checker<'_> {
             let args = params.iter().map(|_| self.inf.fresh()).collect();
             return Ok(Ty::Named(owner.into(), args));
         }
-        builtin_target(owner).ok_or_else(|| {
+        static_target(owner).ok_or_else(|| {
             Diagnostic::new(
                 "SHK-N001",
                 span,
@@ -902,7 +908,7 @@ impl Checker<'_> {
                     .iter()
                     .any(|p| p.text == owner && !p.constant)
                     || self.globals.type_parameters(owner).is_some()
-                    || builtin_target(owner).is_some();
+                    || static_target(owner).is_some();
                 if !is_type && self.globals.variants.contains_key(owner) {
                     // An unqualified unit enum variant calling an inherent
                     // method (`Fast.parse("x")`): fall back to a method call.

@@ -986,3 +986,39 @@ fn main() effects { Console } {
         "EnumSet[C], which does not implement Hash",
     );
 }
+
+#[test]
+fn lossless_widenings_are_builtin_from() {
+    let out = output(
+        r#"
+fn main() effects { Console } {
+  let a: U8 = 200
+  let b: U16 = U16.from(a)
+  let c: I32 = I32.from(b)
+  let e: I128 = I128.from(Int.MIN)
+  let f: I128 = I128.from(U64.MAX)
+  let k: F32 = F32.from(0.5.to_f16())
+  let l: U32 = a.into()
+  println((b, c, e, f, k, l, Int.from(U32.MAX), F64.from(1.5.to_f32())))
+}
+"#,
+    );
+    assert_eq!(
+        out,
+        "(200, 200, -9223372036854775808, 18446744073709551615, 0.5, 200, 4294967295, 1.5)\n"
+    );
+    for (from, to) in [
+        ("U8", "I8"),
+        ("I32", "U64"),
+        ("U64", "Int"),
+        ("F64", "F32"),
+        ("Int", "F64"),
+    ] {
+        let value = if from.starts_with('F') { "1.0" } else { "1" };
+        reject(
+            &format!("fn main() {{\n  let a: {from} = {value}\n  let b: {to} = {to}.from(a)\n}}\n"),
+            "SHK-T007",
+            &format!("{to} does not implement From[{from}]"),
+        );
+    }
+}
