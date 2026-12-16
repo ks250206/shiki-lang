@@ -2845,6 +2845,11 @@ impl Checker<'_> {
             } else if !self.moved.insert(*decl) {
                 Some("value already moved")
             } else {
+                // A deferred body consumes at block exit, even if it assigns
+                // the binding again afterwards.
+                if self.deferred {
+                    self.pending.insert(*decl);
+                }
                 None
             };
             if let Some(reason) = reason {
@@ -7334,8 +7339,11 @@ impl Checker<'_> {
                 // it cannot make a moved binding usable in the statements
                 // before then, while its moves still count from here.
                 let before = self.moved.clone();
+                let reserved = self.pending.clone();
                 self.expect(v, &Ty::Unit)?;
-                self.pending.extend(self.moved.difference(&before).copied());
+                // Every binding the body consumes stays moved from here on.
+                let consumed: Vec<Span> = self.pending.difference(&reserved).copied().collect();
+                self.moved.extend(consumed);
                 self.moved.extend(before);
                 self.deferred = deferred;
                 self.loops = outer_loops;

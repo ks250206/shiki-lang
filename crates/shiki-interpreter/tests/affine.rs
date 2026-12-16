@@ -400,6 +400,8 @@ fn assignments_count_only_where_they_run() {
         // A deferred consume still takes the binding at block exit, even
         // after it is assigned again.
         "let mut t = issue(); defer { let x = spend(t) }; t = issue(); let b = spend(t)",
+        // ... and even if the deferred body assigns it again itself.
+        "let mut t = issue(); defer { let x = spend(t); t = issue() }; let b = spend(t)",
         // A deferred assignment runs only when the block exits.
         "let mut t = issue(); let a = spend(t); defer { t = issue() }; let b = spend(t)",
         // The right operand of a short-circuit may be skipped.
