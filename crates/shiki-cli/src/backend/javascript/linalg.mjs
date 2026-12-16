@@ -285,7 +285,7 @@ function tensorFactor(v, op, span) {
 }
 
 // The dense Linear.* primitives of standard/discrete.rs, with its input
-// checks and messages, on the factorizations above and science.mjs solve.
+// checks and messages, on the factorizations here and science.mjs solve.
 const LINEAR_N = 262144;
 class LinearError extends Error {}
 function linearIndex(x) {
@@ -334,6 +334,14 @@ function linearRun(name, args, span) {
     const parts = out.fields[0].fields.map(t => array(t.data, span));
     return variant("Ok", [variant("@tuple", parts, span)], span);
   }
+  if (name === "Linear.eig") {
+    const n = linearDimension(args[0]);
+    const a = linearValues(args[1], LINEAR_N);
+    if (n * n !== a.length) throw new LinearError("invalid matrix dimensions");
+    const out = linalgEig(a, n, args[2]);
+    if (typeof out === "string") return variant("Err", [out], span);
+    return variant("Ok", [variant("@tuple", out.map(xs => array(xs, span)), span)], span);
+  }
   throw new Error(`unsupported linear algebra primitive ${name}`);
 }
 function linearOp(name, args, span) {
@@ -342,5 +350,497 @@ function linearOp(name, args, span) {
   } catch (e) {
     if (e instanceof LinearError) return variant("Err", [e.message], span);
     throw e;
+  }
+}
+
+// linear.rs eig: balancing, Householder Hessenberg reduction, Francis
+// double-shift QR to real Schur form and Schur back substitution, in the
+// interpreter's order of operations so that the floats agree.
+function linalgCdiv(a, b, c, d) {
+  if (Math.abs(c) >= Math.abs(d)) {
+    const r = d / c, den = c + d * r;
+    return [(a + b * r) / den, (b - a * r) / den];
+  }
+  const r = c / d, den = d + c * r;
+  return [(a * r + b) / den, (b * r - a) / den];
+}
+function linalgDlanv2(a, b, c, d) {
+  if (c === 0) return [1, 0, true];
+  if (b === 0) return [0, 1, true];
+  if (a === d && (b >= 0) !== (c >= 0)) return [1, 0, false];
+  const temp = a - d, p = 0.5 * temp;
+  const bcmax = Math.max(Math.abs(b), Math.abs(c));
+  const bcmis = Math.min(Math.abs(b), Math.abs(c)) * (b >= 0 ? 1 : -1) * (c >= 0 ? 1 : -1);
+  const scale = Math.max(Math.abs(p), bcmax);
+  const z = (p / scale) * p + (bcmax / scale) * bcmis;
+  if (z >= 4 * Number.EPSILON) {
+    const root = Math.sqrt(scale) * Math.sqrt(z);
+    const z1 = p + (p >= 0 ? root : -root);
+    const tau = fmHypot(c, z1);
+    return [z1 / tau, c / tau, true];
+  }
+  const sigma = b + c;
+  const tau = fmHypot(sigma, temp);
+  let cs = Math.sqrt(0.5 * (1 + Math.abs(sigma) / tau));
+  let sn = -(p / (tau * cs)) * (sigma >= 0 ? 1 : -1);
+  const aa = a * cs + b * sn, bb = -a * sn + b * cs;
+  const cc = c * cs + d * sn, dd = -c * sn + d * cs;
+  const b1 = bb * cs + dd * sn, c1 = -aa * sn + cc * cs;
+  if (c1 !== 0 && (b1 === 0 || (b1 > 0) === (c1 > 0))) {
+    let cs2, sn2;
+    if (b1 === 0) [cs2, sn2] = [0, 1];
+    else {
+      const ab = Math.abs(b1), ac = Math.abs(c1), denom = Math.sqrt(ab + ac);
+      [cs2, sn2] = [Math.sqrt(ab) / denom, Math.sqrt(ac) / denom * (b1 >= 0 ? 1 : -1)];
+    }
+    const ncs = cs * cs2 - sn * sn2, nsn = sn * cs2 + cs * sn2;
+    return [ncs, nsn, true];
+  }
+  return [cs, sn, c1 === 0];
+}
+function linalgGivensSchur(h, q, n, lo, hi, cs, sn) {
+  for (let j = lo; j < n; j++) {
+    const x = h[lo * n + j], y = h[hi * n + j];
+    h[lo * n + j] = cs * x + sn * y;
+    h[hi * n + j] = -sn * x + cs * y;
+  }
+  for (let i = 0; i <= hi; i++) {
+    const x = h[i * n + lo], y = h[i * n + hi];
+    h[i * n + lo] = cs * x + sn * y;
+    h[i * n + hi] = -sn * x + cs * y;
+  }
+  if (q) {
+    for (let i = 0; i < n; i++) {
+      const x = q[i * n + lo], y = q[i * n + hi];
+      q[i * n + lo] = cs * x + sn * y;
+      q[i * n + hi] = -sn * x + cs * y;
+    }
+  }
+}
+function linalgEig(values, n, vectors) {
+  if (n === 0 || values.length !== n * n) return "expected a square matrix";
+  if (!values.every(Number.isFinite)) return LINALG_NONFINITE;
+  if (n === 1) return [[values[0]], [0], vectors ? [1] : [], vectors ? [0] : []];
+  const maxAbs = values.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+  if (maxAbs === 0) {
+    return [Array(n).fill(0), Array(n).fill(0), vectors ? linalgIdentity(n) : [], vectors ? Array(n * n).fill(0) : []];
+  }
+  const h = values.map(v => v / maxAbs);
+  const bal = Array(n).fill(1);
+  for (let sweep = 0; sweep < 64; sweep++) {
+    let changed = false;
+    for (let i = 0; i < n; i++) {
+      let c = 0, r = 0;
+      for (let j = 0; j < n; j++) {
+        if (i !== j) {
+          c += Math.abs(h[j * n + i]);
+          r += Math.abs(h[i * n + j]);
+        }
+      }
+      if (c === 0 || r === 0) continue;
+      let g = r * 0.5, f = 1;
+      const s = c + r;
+      while (c < g && f < 2 ** 256 && c < 2 ** 512) { f *= 2; c *= 4; }
+      g = r * 2;
+      while (c >= g && f > 2 ** -256 && c > 2 ** -512) { f *= 0.5; c *= 0.25; }
+      const next = bal[i] * f;
+      if ((c + r) / f < 0.95 * s && Number.isFinite(next) && next > 2 ** -512 && next < 2 ** 512) {
+        changed = true;
+        const inv = 1 / f;
+        bal[i] = next;
+        for (let j = 0; j < n; j++) {
+          if (j !== i) {
+            h[i * n + j] *= inv;
+            h[j * n + i] *= f;
+          }
+        }
+      }
+    }
+    if (!changed) break;
+  }
+  const q = vectors ? linalgIdentity(n) : null;
+  const work = Array(n).fill(0);
+  for (let k = 0; k + 2 < n; k++) {
+    const m = n - k - 1;
+    let colNorm = 0, colMax = 0;
+    for (let i = k + 1; i < n; i++) colMax = Math.max(colMax, Math.abs(h[i * n + k]));
+    if (colMax === 0) continue;
+    for (let i = k + 1; i < n; i++) {
+      const s = h[i * n + k] / colMax;
+      colNorm += s * s;
+    }
+    const sigma = colMax * Math.sqrt(colNorm);
+    if (sigma === 0) continue;
+    const x0 = h[(k + 1) * n + k];
+    const u0 = x0 + (x0 >= 0 ? 1 : -1) * sigma;
+    work[0] = 1;
+    let vSq = 1;
+    for (let i = 1; i < m; i++) {
+      const vi = h[(k + 1 + i) * n + k] / u0;
+      work[i] = vi;
+      vSq += vi * vi;
+    }
+    const beta = 2 / vSq;
+    for (let j = k; j < n; j++) {
+      let acc = 0;
+      for (let i = 0; i < m; i++) acc += work[i] * h[(k + 1 + i) * n + j];
+      const factor = beta * acc;
+      for (let i = 0; i < m; i++) h[(k + 1 + i) * n + j] -= factor * work[i];
+    }
+    for (let i = k + 2; i < n; i++) h[i * n + k] = 0;
+    for (const target of q ? [h, q] : [h]) {
+      for (let i = 0; i < n; i++) {
+        const row = i * n + (k + 1);
+        let acc = 0;
+        for (let j = 0; j < m; j++) acc += target[row + j] * work[j];
+        const factor = beta * acc;
+        for (let j = 0; j < m; j++) target[row + j] -= factor * work[j];
+      }
+    }
+  }
+  const normH = Math.max(h.reduce((a, v) => a + Math.abs(v), 0), 1);
+  let hi = n - 1, sinceDeflate = 0, total = 0;
+  const maxIter = 60 * Math.max(n, 10);
+  while (hi > 0) {
+    let lo = 0;
+    for (let l = hi; l >= 1; l--) {
+      let s = Math.abs(h[(l - 1) * n + (l - 1)]) + Math.abs(h[l * n + l]);
+      if (s === 0) s = normH;
+      if (Math.abs(h[l * n + (l - 1)]) <= Number.EPSILON * s) {
+        h[l * n + (l - 1)] = 0;
+        lo = l;
+        break;
+      }
+    }
+    if (lo === hi) {
+      hi -= 1;
+      sinceDeflate = 0;
+      continue;
+    }
+    if (lo === hi - 1) {
+      const [cs, sn, real] = linalgDlanv2(h[lo * n + lo], h[lo * n + hi], h[hi * n + lo], h[hi * n + hi]);
+      if (sn !== 0 || cs !== 1) linalgGivensSchur(h, q, n, lo, hi, cs, sn);
+      if (real) h[hi * n + lo] = 0;
+      else {
+        const mid = 0.5 * (h[lo * n + lo] + h[hi * n + hi]);
+        h[lo * n + lo] = mid;
+        h[hi * n + hi] = mid;
+      }
+      if (lo === 0) break;
+      hi = lo - 1;
+      sinceDeflate = 0;
+      continue;
+    }
+    total += 1;
+    sinceDeflate += 1;
+    if (total > maxIter) return "QR eigenvalue iteration did not converge";
+    let s, t;
+    if (sinceDeflate % 10 === 0) {
+      const w = Math.abs(h[hi * n + (hi - 1)]) + Math.abs(h[(hi - 1) * n + (hi - 2)]);
+      const [c1, c2] = Math.floor(sinceDeflate / 10) % 2 === 1 ? [0.75, -0.4375] : [0.964, -0.371];
+      const diag = c1 * w + h[hi * n + hi];
+      [s, t] = [2 * diag, diag * diag - c2 * w * w];
+    } else {
+      const a = h[(hi - 1) * n + (hi - 1)], b = h[(hi - 1) * n + hi];
+      const c = h[hi * n + (hi - 1)], d = h[hi * n + hi];
+      [s, t] = [a + d, a * d - b * c];
+    }
+    let m = hi - 2, p, qv, rv;
+    for (;;) {
+      const hmm = h[m * n + m], hm1m = h[(m + 1) * n + m], hmm1 = h[m * n + (m + 1)];
+      const hm1m1 = h[(m + 1) * n + (m + 1)], hm2m1 = h[(m + 2) * n + (m + 1)];
+      p = hmm * (hmm - s) + t + hmm1 * hm1m;
+      qv = hm1m * (hmm + hm1m1 - s);
+      rv = hm1m * hm2m1;
+      const sc = Math.abs(p) + Math.abs(qv) + Math.abs(rv);
+      if (sc !== 0) {
+        p /= sc;
+        qv /= sc;
+        rv /= sc;
+      }
+      if (m === lo) break;
+      const lhs = Math.abs(h[m * n + (m - 1)]) * (Math.abs(qv) + Math.abs(rv));
+      const rhs = Number.EPSILON * Math.abs(p)
+        * (Math.abs(h[(m - 1) * n + (m - 1)]) + Math.abs(hmm) + Math.abs(hm1m1));
+      if (lhs <= rhs) break;
+      m -= 1;
+    }
+    for (let i = m + 2; i <= hi; i++) {
+      h[i * n + (i - 2)] = 0;
+      if (i > m + 2) h[i * n + (i - 3)] = 0;
+    }
+    for (let k = m; k < hi; k++) {
+      const notLast = k !== hi - 1;
+      if (k > m) {
+        p = h[k * n + (k - 1)];
+        qv = h[(k + 1) * n + (k - 1)];
+        rv = notLast ? h[(k + 2) * n + (k - 1)] : 0;
+      }
+      const x = Math.abs(p) + Math.abs(qv) + Math.abs(rv);
+      if (x === 0) continue;
+      p /= x;
+      qv /= x;
+      rv /= x;
+      let sNorm = Math.sqrt(p * p + qv * qv + rv * rv);
+      if (p < 0) sNorm = -sNorm;
+      if (k > m) {
+        h[k * n + (k - 1)] = -sNorm * x;
+        h[(k + 1) * n + (k - 1)] = 0;
+        if (notLast) h[(k + 2) * n + (k - 1)] = 0;
+      } else if (lo !== m) {
+        h[k * n + (k - 1)] = -h[k * n + (k - 1)];
+      }
+      p += sNorm;
+      const vp = p / sNorm, vq = qv / sNorm, vr = rv / sNorm;
+      const qq = qv / p, rr = rv / p;
+      for (let j = k; j < n; j++) {
+        let tv = h[k * n + j] + qq * h[(k + 1) * n + j];
+        if (notLast) {
+          tv += rr * h[(k + 2) * n + j];
+          h[(k + 2) * n + j] -= tv * vr;
+        }
+        h[k * n + j] -= tv * vp;
+        h[(k + 1) * n + j] -= tv * vq;
+      }
+      const rEnd = Math.min(k + 3, hi);
+      for (const [target, rows] of q ? [[h, rEnd + 1], [q, n]] : [[h, rEnd + 1]]) {
+        for (let i = 0; i < rows; i++) {
+          let tv = vp * target[i * n + k] + vq * target[i * n + (k + 1)];
+          if (notLast) {
+            tv += vr * target[i * n + (k + 2)];
+            target[i * n + (k + 2)] -= tv * rr;
+          }
+          target[i * n + k] -= tv;
+          target[i * n + (k + 1)] -= tv * qq;
+        }
+      }
+    }
+  }
+  const valsRe = Array(n).fill(0), valsIm = Array(n).fill(0), pair = Array(n).fill(false);
+  for (let idx = 0; idx < n;) {
+    if (idx + 1 < n && h[(idx + 1) * n + idx] !== 0) {
+      const a = h[idx * n + idx], b = h[idx * n + (idx + 1)];
+      const c = h[(idx + 1) * n + idx], d = h[(idx + 1) * n + (idx + 1)];
+      const mu = 0.5 * (a + d);
+      const disc = 0.25 * (a - d) * (a - d) + b * c;
+      if (disc < 0) {
+        const nu = Math.sqrt(-disc);
+        valsRe[idx] = mu;
+        valsIm[idx] = nu;
+        valsRe[idx + 1] = mu;
+        valsIm[idx + 1] = -nu;
+        pair[idx] = true;
+      } else {
+        const [cs, sn] = linalgDlanv2(a, b, c, d);
+        if (sn !== 0 || cs !== 1) linalgGivensSchur(h, q, n, idx, idx + 1, cs, sn);
+        h[(idx + 1) * n + idx] = 0;
+        valsRe[idx] = h[idx * n + idx];
+        valsIm[idx] = 0;
+        valsRe[idx + 1] = h[(idx + 1) * n + (idx + 1)];
+        valsIm[idx + 1] = 0;
+      }
+      idx += 2;
+    } else {
+      valsRe[idx] = h[idx * n + idx];
+      valsIm[idx] = 0;
+      idx += 1;
+    }
+  }
+  const vecsRe = vectors ? Array(n * n).fill(0) : [];
+  const vecsIm = vectors ? Array(n * n).fill(0) : [];
+  if (vectors) linalgEigVectors(h, q, n, bal, normH, valsRe, valsIm, pair, vecsRe, vecsIm);
+  for (let i = 0; i < n; i++) {
+    valsRe[i] *= maxAbs;
+    valsIm[i] *= maxAbs;
+    if (!Number.isFinite(valsRe[i]) || !Number.isFinite(valsIm[i])) return LINALG_NONFINITE;
+  }
+  const order = Array.from({ length: n }, (_, i) => i);
+  order.sort((i, j) => linalgOrder(fmHypot(valsRe[j], valsIm[j]), fmHypot(valsRe[i], valsIm[i]))
+    || linalgOrder(valsRe[j], valsRe[i]) || linalgOrder(valsIm[j], valsIm[i]));
+  const outRe = order.map(i => valsRe[i]), outIm = order.map(i => valsIm[i]);
+  const outVre = vectors ? order.flatMap(i => vecsRe.slice(i * n, (i + 1) * n)) : [];
+  const outVim = vectors ? order.flatMap(i => vecsIm.slice(i * n, (i + 1) * n)) : [];
+  return [outRe, outIm, outVre, outVim];
+}
+function linalgEigVectors(h, q, n, bal, normH, valsRe, valsIm, pair, vecsRe, vecsIm) {
+  const epsNorm = Math.max(Number.EPSILON * normH, 2.2250738585072014e-308);
+  const eps2 = epsNorm * epsNorm;
+  const yRe = Array(n).fill(0), yIm = Array(n).fill(0);
+  for (let k = 0; k < n;) {
+    if (!pair[k]) {
+      const lam = valsRe[k];
+      yRe.fill(0);
+      yRe[k] = 1;
+      for (let i = k; i > 0;) {
+        i -= 1;
+        if (i > 0 && pair[i - 1]) {
+          const m0 = i - 1, m1 = i;
+          let r0 = 0, r1 = 0;
+          for (let j = m1 + 1; j <= k; j++) {
+            r0 -= h[m0 * n + j] * yRe[j];
+            r1 -= h[m1 * n + j] * yRe[j];
+          }
+          const a00 = h[m0 * n + m0] - lam, a01 = h[m0 * n + m1];
+          const a10 = h[m1 * n + m0], a11 = h[m1 * n + m1] - lam;
+          let det = a00 * a11 - a01 * a10;
+          if (Math.abs(det) < eps2) det = det >= 0 ? eps2 : -eps2;
+          yRe[m0] = (a11 * r0 - a01 * r1) / det;
+          yRe[m1] = (-a10 * r0 + a00 * r1) / det;
+          const mx = Math.max(Math.abs(yRe[m0]), Math.abs(yRe[m1]));
+          if (mx > 1e100) {
+            const inv = 1 / mx;
+            for (let j = m0; j <= k; j++) yRe[j] *= inv;
+          }
+          i = m0;
+        } else {
+          let rhs = 0;
+          for (let j = i + 1; j <= k; j++) rhs -= h[i * n + j] * yRe[j];
+          let denom = h[i * n + i] - lam;
+          if (Math.abs(denom) < epsNorm) denom = epsNorm;
+          yRe[i] = rhs / denom;
+          if (Math.abs(yRe[i]) > 1e100) {
+            const inv = 1 / Math.abs(yRe[i]);
+            for (let j = i; j <= k; j++) yRe[j] *= inv;
+          }
+        }
+      }
+      const base = k * n;
+      for (let r = 0; r < n; r++) {
+        let acc = 0;
+        for (let j = 0; j <= k; j++) acc += q[r * n + j] * yRe[j];
+        vecsRe[base + r] = acc * bal[r];
+      }
+      const vnorm = linalgNorm(vecsRe.slice(base, base + n));
+      if (vnorm > 0) {
+        let bestR = 0, bestA = 0;
+        for (let r = 0; r < n; r++) {
+          const a = Math.abs(vecsRe[base + r]);
+          if (a > bestA) {
+            bestA = a;
+            bestR = r;
+          }
+        }
+        const inv = (vecsRe[base + bestR] < 0 ? -1 : 1) / vnorm;
+        for (let r = 0; r < n; r++) vecsRe[base + r] *= inv;
+      }
+      k += 1;
+      continue;
+    }
+    const mu = valsRe[k], nu = valsIm[k], k1 = k + 1;
+    yRe.fill(0);
+    yIm.fill(0);
+    const b = h[k * n + k1], c = h[k1 * n + k];
+    if (Math.abs(b) >= Math.abs(c)) {
+      yRe[k] = -b;
+      yIm[k] = 0;
+      yRe[k1] = h[k * n + k] - mu;
+      yIm[k1] = -nu;
+    } else {
+      yRe[k] = h[k1 * n + k1] - mu;
+      yIm[k] = -nu;
+      yRe[k1] = -c;
+      yIm[k1] = 0;
+    }
+    for (let i = k; i > 0;) {
+      i -= 1;
+      if (i > 0 && pair[i - 1]) {
+        const m0 = i - 1, m1 = i;
+        let r0Re = 0, r0Im = 0, r1Re = 0, r1Im = 0;
+        for (let j = m1 + 1; j <= k1; j++) {
+          const h0 = h[m0 * n + j], h1 = h[m1 * n + j];
+          r0Re -= h0 * yRe[j];
+          r0Im -= h0 * yIm[j];
+          r1Re -= h1 * yRe[j];
+          r1Im -= h1 * yIm[j];
+        }
+        const a00Re = h[m0 * n + m0] - mu, a00Im = -nu, a01Re = h[m0 * n + m1];
+        const a10Re = h[m1 * n + m0], a11Re = h[m1 * n + m1] - mu, a11Im = -nu;
+        let detRe = a00Re * a11Re - a00Im * a11Im - a01Re * a10Re;
+        let detIm = a00Re * a11Im + a00Im * a11Re;
+        if (Math.abs(detRe) + Math.abs(detIm) < eps2) {
+          detRe = eps2;
+          detIm = 0;
+        }
+        const n0Re = a11Re * r0Re - a11Im * r0Im - a01Re * r1Re;
+        const n0Im = a11Re * r0Im + a11Im * r0Re - a01Re * r1Im;
+        const n1Re = -a10Re * r0Re + (a00Re * r1Re - a00Im * r1Im);
+        const n1Im = -a10Re * r0Im + (a00Re * r1Im + a00Im * r1Re);
+        const [z0Re, z0Im] = linalgCdiv(n0Re, n0Im, detRe, detIm);
+        const [z1Re, z1Im] = linalgCdiv(n1Re, n1Im, detRe, detIm);
+        yRe[m0] = z0Re;
+        yIm[m0] = z0Im;
+        yRe[m1] = z1Re;
+        yIm[m1] = z1Im;
+        const mx = Math.max(Math.abs(z0Re), Math.abs(z0Im), Math.abs(z1Re), Math.abs(z1Im));
+        if (mx > 1e100) {
+          const inv = 1 / mx;
+          for (let j = m0; j <= k1; j++) {
+            yRe[j] *= inv;
+            yIm[j] *= inv;
+          }
+        }
+        i = m0;
+      } else {
+        let rhsRe = 0, rhsIm = 0;
+        for (let j = i + 1; j <= k1; j++) {
+          const hij = h[i * n + j];
+          rhsRe -= hij * yRe[j];
+          rhsIm -= hij * yIm[j];
+        }
+        let dRe = h[i * n + i] - mu;
+        const dIm = -nu;
+        if (Math.abs(dRe) + Math.abs(dIm) < epsNorm) dRe = epsNorm;
+        const [ziRe, ziIm] = linalgCdiv(rhsRe, rhsIm, dRe, dIm);
+        yRe[i] = ziRe;
+        yIm[i] = ziIm;
+        const mx = Math.max(Math.abs(ziRe), Math.abs(ziIm));
+        if (mx > 1e100) {
+          const inv = 1 / mx;
+          for (let j = i; j <= k1; j++) {
+            yRe[j] *= inv;
+            yIm[j] *= inv;
+          }
+        }
+      }
+    }
+    const base0 = k * n, base1 = k1 * n;
+    let maxElem = 0, bestR = 0;
+    for (let r = 0; r < n; r++) {
+      let ar = 0, ai = 0;
+      for (let j = 0; j <= k1; j++) {
+        const qrj = q[r * n + j];
+        ar += qrj * yRe[j];
+        ai += qrj * yIm[j];
+      }
+      ar *= bal[r];
+      ai *= bal[r];
+      vecsRe[base0 + r] = ar;
+      vecsIm[base0 + r] = ai;
+      const mag = fmHypot(ar, ai);
+      if (mag > maxElem) {
+        maxElem = mag;
+        bestR = r;
+      }
+    }
+    if (maxElem > 0) {
+      let sumSq = 0;
+      for (let r = 0; r < n; r++) {
+        const ar = vecsRe[base0 + r] / maxElem, ai = vecsIm[base0 + r] / maxElem;
+        sumSq += ar * ar + ai * ai;
+      }
+      const invNorm = 1 / (maxElem * Math.sqrt(sumSq));
+      const br = vecsRe[base0 + bestR], bi = vecsIm[base0 + bestR];
+      const bmag = fmHypot(br, bi);
+      const pr = (br / bmag) * invNorm, pi = (-bi / bmag) * invNorm;
+      for (let r = 0; r < n; r++) {
+        const ar = vecsRe[base0 + r], ai = vecsIm[base0 + r];
+        const nr = ar * pr - ai * pi, ni = ar * pi + ai * pr;
+        vecsRe[base0 + r] = nr;
+        vecsIm[base0 + r] = ni;
+        vecsRe[base1 + r] = nr;
+        vecsIm[base1 + r] = -ni;
+      }
+    }
+    k += 2;
   }
 }

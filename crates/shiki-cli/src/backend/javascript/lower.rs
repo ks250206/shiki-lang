@@ -3076,7 +3076,7 @@ impl Lower<'_> {
                         _ if name.starts_with("Regex.") => {
                             format!("regexOp({}, [{a}], {pos})", quote(name))
                         }
-                        "Linear.solve" | "Linear.least_squares" | "Linear.svd" => {
+                        "Linear.solve" | "Linear.least_squares" | "Linear.svd" | "Linear.eig" => {
                             format!("linearOp({}, [{a}], {pos})", quote(name))
                         }
                         _ if name.starts_with("Hash.") || name.starts_with("Digest.") => {
