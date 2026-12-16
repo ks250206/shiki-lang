@@ -63,7 +63,7 @@ impl Config {
             match db.prepare_with_flags(sql, PrepFlags::SQLITE_PREPARE_NO_VTAB) {
                 Ok(stmt) => Ok((
                     stmt.parameter_count(),
-                    stmt.column_names().into_iter().map(String::from).collect(),
+                    stmt.column_names().map(String::from).collect(),
                 )),
                 Err(e) => Err(e.to_string()),
             },
