@@ -392,6 +392,28 @@ impl Checked<'_> {
             )
             .unwrap();
         }
+        if !self.globals.codecs.is_empty() {
+            // Named data shapes, each built on first use (ADR 0204).
+            let mut helpers = Vec::new();
+            let named = self.codec_named_source(&mut helpers);
+            for f in helpers {
+                lower.reference(&f);
+            }
+            let mut entries = String::new();
+            for (i, (name, source)) in named.iter().enumerate() {
+                writeln!(out, "fn codec_shape_{i}()->codec::Shape{{{source}}}").unwrap();
+                writeln!(
+                    entries,
+                    "({name:?},(Default::default(),codec_shape_{i} as fn()->codec::Shape)),"
+                )
+                .unwrap();
+            }
+            writeln!(
+                out,
+                "type CodecCell=(std::sync::Arc<std::sync::OnceLock<codec::Shape>>,fn()->codec::Shape);\nfn codec_lookup(name:&str)->Option<codec::ShapeRef>{{static CELLS:std::sync::OnceLock<HashMap<&'static str,CodecCell>>=std::sync::OnceLock::new();let cells=CELLS.get_or_init(||HashMap::from([{entries}]));cells.get(name).map(|(cell,build)|codec::ShapeRef::lazy(name,cell.clone(),*build))}}\nfn codec_ref(name:&str)->codec::ShapeRef{{codec_lookup(name).expect(\"checked data shape\")}}"
+            )
+            .unwrap();
+        }
         while let Some(i) = lower.pending.pop() {
             let f = &self.program.functions[i];
             if f.extern_c {
@@ -1315,6 +1337,19 @@ impl Lower<'_> {
                     schema.collect_functions(&mut helper_fns);
                     for f in helper_fns {
                         self.reference(&f);
+                    }
+                    if matches!(schema, crate::codec::Shape::Witnessed) {
+                        // The last argument names the converted type (ADR 0204).
+                        let run = if crate::standard::is_format(id) {
+                            format!(
+                                "standard::formats::convert(&mut Engine(d),r.get(),{id:?},&a[0],{s:?})?"
+                            )
+                        } else {
+                            format!("r.get().run_args(&mut Engine(d),{id:?},a,{s:?})?")
+                        };
+                        return format!(
+                            "{{let all={args};let (w,a)=all.split_last().unwrap();let V::Lit(Literal::String(w))=w else {{unreachable!()}};let r=codec_lookup(w).ok_or_else(||Diagnostic::new(\"SHK-R008\",{s:?},format!(\"no data shape for {{w}}\")))?;{run}}}"
+                        );
                     }
                     let shape = schema.source();
                     if crate::standard::is_format(id) {

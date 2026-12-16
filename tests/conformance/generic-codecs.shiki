@@ -1,0 +1,118 @@
+// Generic conversions through the Codec bound (ADR 0204), recursive types
+// and Option[Option[T]] fields (ADR 0205), encoding records with an
+// invariant (ADR 0206) and pretty JSON (ADR 0207).
+
+@serde(rename_all = "camelCase")
+struct User {
+  user_name: String,
+  @serde(serialize = level_text, deserialize = level_value) level: Int,
+}
+
+struct Page[T] {
+  items: Array[T],
+  total: Int,
+}
+
+enum Tree {
+  Leaf(Int),
+  Node(Array[Tree]),
+}
+
+struct Comment {
+  text: String,
+  replies: Array[Comment],
+}
+
+struct Patch {
+  name: Option[Option[String]],
+  age: Option[Int],
+}
+
+struct Positive {
+  n: Int,
+  invariant n > 0
+}
+
+fn level_text(n: Int) -> String { n.to_string() }
+
+fn level_value(s: String) -> Result[Int, String] { s.parse[Int]() }
+
+fn decode[T: Codec](s: String) -> Result[T, String] {
+  Json.decode(s)
+}
+
+fn roundtrip[T: Codec](x: T) -> Result[T, String] {
+  let s = Json.encode(x)?
+  decode(s)
+}
+
+fn page[T: Codec](s: String) -> Result[Page[T], String] {
+  decode[Page[T]](s)
+}
+
+fn through_yaml[T: Codec](x: T) -> Result[T, String] {
+  Yaml.decode(Yaml.encode(x)?)
+}
+
+fn through_toml[T: Codec](x: T) -> Result[T, String] {
+  Toml.decode(Toml.encode(x)?)
+}
+
+fn all[T: Codec](xs: Array[String]) -> Array[Result[T, String]] {
+  xs.iter().map(fn(s: String) { decode[T](s) }).collect()
+}
+
+fn apply(f: fn(String) -> Result[User, String]) -> Result[User, String] {
+  f("{\"userName\":\"z\",\"level\":\"7\"}")
+}
+
+fn main() effects { Console } {
+  let u: Result[User, String] = decode("{\"userName\":\"a\",\"level\":\"3\"}")
+  println(u)
+  println(roundtrip([(1, "x"), (2, "y")]))
+  println(roundtrip(Page { items: [Some(1.5), None], total: 2 }))
+  println(page[User]("{\"items\":[{\"userName\":\"b\",\"level\":\"1\"}],\"total\":1}"))
+  println(page[Int]("{\"items\":[1,true],\"total\":2}"))
+  println(through_yaml(Page { items: ["a: b", "- c"], total: 2 }))
+  println(through_toml(Page { items: [1, 2], total: 2 }))
+  let rs: Array[Result[Int, String]] = all(["1", "x", "-3"])
+  println(rs)
+  println(apply(decode))
+
+  let tree = Tree.Node([Tree.Leaf(1), Tree.Node([]), Tree.Node([Tree.Leaf(2)])])
+  let text = Json.encode(tree).unwrap()
+  println(text)
+  let back: Result[Tree, String] = Json.decode(text)
+  println(back)
+  println(roundtrip(tree) == Ok(tree))
+  let thread = Comment { text: "a", replies: [Comment { text: "b", replies: [] }] }
+  println(through_yaml(thread))
+  let mut deep = Tree.Leaf(0)
+  for i in 0..<127 {
+    deep = Tree.Node([deep])
+  }
+  println(Json.encode(deep).is_ok())
+  println(Json.encode(Tree.Node([deep])))
+  let mut nested = ""
+  for i in 0..<200 {
+    nested = nested + "{\"Node\":[["
+  }
+  let bad: Result[Tree, String] = Json.decode(nested)
+  println(bad)
+
+  for s in ["{}", "{\"name\":null}", "{\"name\":\"x\",\"age\":4}"] {
+    let p: Patch = Json.decode(s).unwrap()
+    println((p, Json.encode(p).unwrap(), Yaml.encode(p).unwrap()))
+  }
+  println(Toml.encode(Patch { name: Some(None), age: None }))
+  println(Toml.encode(Patch { name: None, age: Some(1) }))
+  let y: Result[Patch, String] = Yaml.decode("name: ~\n")
+  println(y)
+
+  let p = Positive.try_from(5).unwrap()
+  println(Json.encode(p))
+  println(Json.encode_pretty(Page { items: [User { user_name: "q", level: 2 }], total: 1 }).unwrap())
+  println(Json.encode_pretty(tree).unwrap())
+  let empty: (Array[Int], Map[String, Int], String) = ([], Map.new(), "a,b:[c]\"{")
+  println(Json.encode_pretty(empty).unwrap())
+}

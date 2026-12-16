@@ -917,6 +917,9 @@ pub struct Globals<'a> {
     pub functions: HashMap<String, Signature<'a>, SpanState>,
     pub cli_commands: HashMap<Span, crate::cli::Command>,
     pub codecs: HashMap<Span, crate::codec::Shape>,
+    /// Named data shapes by descriptor: recursive types and the types that
+    /// generic conversions convert (ADR 0204, ADR 0205).
+    pub codec_named: HashMap<String, crate::codec::ShapeRef>,
     // Keep the typed identity even when a traversal yields no elements.
     pub identities: SpanMap<Literal>,
     /// Unsuffixed integer literals typed at a fixed width by their context.
@@ -1477,7 +1480,7 @@ impl<'a> Globals<'a> {
                     "SHK-T007",
                     p.span,
                     format!(
-                        "an async function cannot have a bound on {} that needs its type at run time (Default, Parse or a trait with an associated function) yet; call a synchronous generic helper",
+                        "an async function cannot have a bound on {} that needs its type at run time (Default, Parse, Codec or a trait with an associated function) yet; call a synchronous generic helper",
                         &p.text[1..]
                     ),
                 ));
@@ -2689,6 +2692,15 @@ fn effects_within(implemented: &EffectRow, declared: &EffectRow) -> bool {
         && (implemented.tail.is_none() || implemented.tail == declared.tail)
 }
 
+fn mentions_type_param(ty: &Ty) -> bool {
+    let mut found = false;
+    ty.substitute(&mut |t| {
+        found |= matches!(t, Ty::Param(_));
+        None
+    });
+    found
+}
+
 fn trait_error(n: &Name, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new("SHK-T007", n.span, message)
 }
@@ -2710,6 +2722,17 @@ impl<'a> Globals<'a> {
         let mut visited = HashSet::new();
         while let Some((ty, required)) = pending.pop() {
             if !visited.insert((std::ptr::from_ref(ty), required)) {
+                continue;
+            }
+            // Structural: whatever Json, Toml and Yaml convert, with a
+            // descriptor to name it at run time (ADR 0204).
+            if required == "Codec" && self.standard("Codec") {
+                let mut cx = crate::schema::Schema::new(available, false);
+                if self.codec(ty, false, Span::default(), &mut cx).is_err()
+                    || (traits::descriptor(ty).is_none() && !mentions_type_param(ty))
+                {
+                    return false;
+                }
                 continue;
             }
             if self.stream_bound(required) {

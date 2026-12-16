@@ -110,6 +110,7 @@ fn to_json_value<M: CodecVm>(
     span: Span,
 ) -> Run<serde_json::Value, M::Error> {
     use serde_json::{Map, Number, Value as J};
+    let (shape, _nested) = shape.enter()?;
     Ok(match (shape, value) {
         (Shape::Text, V::Lit(L::String(s))) => {
             charge(bytes, s.len())?;
@@ -486,6 +487,7 @@ fn from_json_value<M: CodecVm>(
 ) -> Run<V, M::Error> {
     use serde_json::Value as J;
     count(remaining)?;
+    let (shape, _nested) = shape.enter()?;
     match shape {
         Shape::Text => match value {
             J::String(s) => Ok(string(s)),
@@ -585,6 +587,11 @@ fn from_json_value<M: CodecVm>(
         } => {
             let wire_val = from_json_value(vm, wire, value, remaining, span)?;
             custom_decode(vm, decode, *decode_result, wire_val, span)
+        }
+        // `null` is the inner `None` of `Option[Option[T]]` (ADR 0205).
+        Shape::Maybe(inner) if matches!(**inner, Shape::Maybe(_)) => {
+            let v = from_json_value(vm, inner, value, remaining, span)?;
+            Ok(variant("Some", vec![v])?)
         }
         Shape::Maybe(inner) => match value {
             J::Null => Ok(variant("None", vec![])?),
@@ -915,6 +922,7 @@ fn from_json_value<M: CodecVm>(
             }
             _ => Err(CodecErr::Data("expected '{'".into())),
         },
+        Shape::Ref(_) | Shape::Witnessed => unreachable!("resolved shape"),
     }
 }
 
@@ -1029,6 +1037,7 @@ fn from_toml_table<M: CodecVm>(
     remaining: &mut usize,
     span: Span,
 ) -> Run<V, M::Error> {
+    let (shape, _nested) = shape.enter()?;
     if let Shape::Maybe(inner) = shape {
         count(remaining)?;
         let v = from_toml_table(vm, inner, table, remaining, span)?;
@@ -1264,6 +1273,7 @@ fn from_toml_value<M: CodecVm>(
         T::Datetime(_) => return Err(CodecErr::Data("TOML: quote dates and times".into())),
         _ => {}
     }
+    let (shape, _nested) = shape.enter()?;
     if let Shape::Maybe(inner) = shape {
         count(remaining)?;
         let v = from_toml_value(vm, inner, value, remaining, span)?;
@@ -1538,7 +1548,9 @@ fn from_toml_value<M: CodecVm>(
         Shape::Record(..) | Shape::Map(_) | Shape::EnumMap(..) => {
             Err(CodecErr::Data("expected '{'".into()))
         }
-        Shape::Maybe(_) | Shape::Custom { .. } => unreachable!(),
+        Shape::Maybe(_) | Shape::Custom { .. } | Shape::Ref(_) | Shape::Witnessed => {
+            unreachable!()
+        }
     }
 }
 
@@ -1553,15 +1565,14 @@ struct YamlSeed<'a>(&'a Shape);
 impl<'de> serde::de::DeserializeSeed<'de> for YamlSeed<'_> {
     type Value = serde_json::Value;
     fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        match self.0 {
+        let shape = self.0.resolved();
+        match shape {
             // Through deserialize_option so that a null still reaches the
             // Shape check, which names what was found.
-            Shape::Text | Shape::Char | Shape::Maybe(_) => {
-                d.deserialize_option(YamlVisitor(self.0))
-            }
+            Shape::Text | Shape::Char | Shape::Maybe(_) => d.deserialize_option(YamlVisitor(shape)),
             Shape::Custom { wire, .. } => YamlSeed(wire).deserialize(d),
             Shape::Array(_) | Shape::Tuple(_) | Shape::Map(_) | Shape::Record(..) => {
-                d.deserialize_any(YamlVisitor(self.0))
+                d.deserialize_any(YamlVisitor(shape))
             }
             _ => serde::Deserialize::deserialize(d),
         }

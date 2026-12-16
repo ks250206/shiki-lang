@@ -49,6 +49,7 @@ function fmtFields(vm, shapes, values, bytes) {
   return shapes.map((s, i) => fmtTree(vm, s, values[i], bytes));
 }
 function fmtTree(vm, shape, value, bytes) {
+  if (shape.k === "ref") return codecNested(shape, s => fmtTree(vm, s, value, bytes));
   shape = prepared(shape);
   switch (shape) {
     case "Text": fmtCharge(bytes, utf8Size(value)); return value;
@@ -276,6 +277,10 @@ function fmtNumberText(n) {
 }
 function jsonValue(vm, shape, value, state) {
   fmtCount(state);
+  if (shape.k === "ref") return codecNested(shape, s => jsonValueBody(vm, s, value, state));
+  return jsonValueBody(vm, shape, value, state);
+}
+function jsonValueBody(vm, shape, value, state) {
   shape = prepared(shape);
   switch (shape) {
     case "Text":
@@ -330,7 +335,8 @@ function jsonValue(vm, shape, value, state) {
       return customResult(shape.decode(vm.ctx, wire), shape.decodeResult, "custom deserialize failed");
     }
     case "maybe":
-      if (value === null) return variant("None", [], vm.span);
+      // `null` is the inner None of Option[Option[T]] (ADR 0205).
+      if (value === null && prepared(shape.t).k !== "maybe") return variant("None", [], vm.span);
       return variant("Some", [jsonValue(vm, shape.t, value, state)], vm.span);
     case "array": {
       if (!Array.isArray(value)) dataError("expected '['");
@@ -422,6 +428,7 @@ function jsonValue(vm, shape, value, state) {
 
 // from_toml_table and from_toml_value.
 function tomlTable(vm, shape, table, state) {
+  if (shape.k === "ref") return codecNested(shape, s => tomlTable(vm, s, table, state));
   shape = prepared(shape);
   if (shape.k === "maybe") {
     fmtCount(state);
@@ -486,6 +493,7 @@ function tomlScalarCheck(x, state) {
 function tomlValue(vm, shape, value, state) {
   if (typeof value === "number" && !Number.isFinite(value)) dataError("TOML: non-finite number");
   if (value instanceof TomlDatetime) dataError("TOML: quote dates and times");
+  if (shape.k === "ref") return codecNested(shape, s => tomlValue(vm, s, value, state));
   shape = prepared(shape);
   if (shape.k === "maybe") {
     fmtCount(state);

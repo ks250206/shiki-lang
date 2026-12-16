@@ -500,6 +500,7 @@ fn compare_execution_and_trap_spans() {
         "json-codec",
         "json-serde",
         "codecs",
+        "generic-codecs",
         "csv",
         "csv-serde",
         "std-toml-codecs",

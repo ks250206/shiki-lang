@@ -175,6 +175,7 @@ fn generate_mode(
         random: false,
         sync: false,
         codecs: 0,
+        codec_table: None,
         shapes: HashMap::new(),
         declarations: &program.functions,
         generic: vec![],
@@ -289,6 +290,12 @@ fn generate_mode(
             .collect::<Vec<_>>()
             .join(", ");
         lower.module.code.push_str(&format!("var {names};\n"));
+        lower.module.code.push_str(
+            lower
+                .codec_table
+                .as_deref()
+                .unwrap_or("function codecNamedShape() {}\n"),
+        );
         lower.module.code.push_str(include_str!("codec.mjs"));
     }
     // The runtime files of ADR 0178-0180 come with their first caller.
@@ -496,6 +503,8 @@ struct Lower<'a> {
     /// The number of data shapes of `Json.*` calls, each kept in a module
     /// variable `$codecN` once first used (ADR 0172).
     codecs: usize,
+    /// `codecNamedShape`, the table of named data shapes (ADR 0204).
+    codec_table: Option<String>,
     /// Display shapes by their JavaScript expression (ADR 0121).
     shapes: HashMap<String, usize>,
     /// Every top-level function, to find the type parameters of a callee.
@@ -1054,6 +1063,7 @@ impl Lower<'_> {
             n.text.as_str(),
             "Json.encode"
                 | "Json.encode_declared"
+                | "Json.encode_pretty"
                 | "Json.decode"
                 | "Json.decode_lenient"
                 | "Csv.encode"
@@ -1075,20 +1085,54 @@ impl Lower<'_> {
         }
         let checked = self.checked;
         let mut missing = None;
-        let Some(shape) = checked.codec_javascript(n.span, &mut |f| {
-            self.reference(f, n.span).unwrap_or_else(|| {
-                missing.get_or_insert_with(|| f.to_owned());
-                "undefined".into()
-            })
-        }) else {
-            return Ok(None);
-        };
+        let witnessed = checked.codec_witnessed(n.span);
+        let mut shapes = vec![];
+        if witnessed {
+            shapes.push(String::new());
+        } else {
+            let Some(shape) = checked.codec_javascript(n.span, &mut |f| {
+                self.reference(f, n.span).unwrap_or_else(|| {
+                    missing.get_or_insert_with(|| f.to_owned());
+                    "undefined".into()
+                })
+            }) else {
+                return Ok(None);
+            };
+            shapes.push(shape);
+        }
+        // Named shapes come with the first conversion (ADR 0204).
+        if self.codec_table.is_none() {
+            let mut cases = String::new();
+            for (name, shape) in checked.codec_named_javascript(&mut |f| {
+                self.reference(f, n.span).unwrap_or_else(|| {
+                    missing.get_or_insert_with(|| f.to_owned());
+                    "undefined".into()
+                })
+            }) {
+                shapes.push(shape.clone());
+                cases.push_str(&format!("    case {}: return {shape};\n", quote(&name)));
+            }
+            self.codec_table = Some(format!(
+                "function codecNamedShape(name) {{\n  switch (name) {{\n{cases}  }}\n}}\n"
+            ));
+        }
         if let Some(f) = missing {
             return Err(unsupported(n.span, format!("codec function '{f}'")));
         }
-        if shape.contains("{trait:") {
+        if shapes.iter().any(|s| s.contains("{trait:")) {
             self.generic_statics = true;
         }
+        if witnessed {
+            // The last argument names the converted type at run time.
+            let (witness, rest) = args.split_last().expect("checked witness");
+            let a = self.args(rest)?;
+            let w = self.expr(witness)?;
+            return Ok(Some(format!(
+                "dataCodec($ctx, codecNamed({w}), {}, [{a}], {pos})",
+                quote(&n.text)
+            )));
+        }
+        let shape = &shapes[0];
         let a = self.args(args)?;
         let i = self.codecs;
         self.codecs += 1;

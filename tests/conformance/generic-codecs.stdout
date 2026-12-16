@@ -1,0 +1,64 @@
+Ok(User { level: 3, user_name: "a" })
+Ok([(1, "x"), (2, "y")])
+Ok(Page { items: [Some(1.5), None], total: 2 })
+Ok(Page { items: [User { level: 1, user_name: "b" }], total: 1 })
+Err("JSON byte 12: items: expected decimal digits")
+Ok(Page { items: ["a: b", "- c"], total: 2 })
+Ok(Page { items: [1, 2], total: 2 })
+[Ok(1), Err("JSON byte 0: expected decimal digits"), Ok(-3)]
+Ok(User { level: 7, user_name: "z" })
+{"Node":[[{"Leaf":[1]},{"Node":[[]]},{"Node":[[{"Leaf":[2]}]]}]]}
+Ok(Node([Leaf(1), Node([]), Node([Leaf(2)])]))
+true
+Ok(Comment { replies: [Comment { replies: [], text: "b" }], text: "a" })
+true
+Err("recursive values nest deeper than 128 levels")
+Err("JSON byte 1280: recursive values nest deeper than 128 levels")
+(Patch { age: None, name: None }, "{\"age\":null}", "age: null\n")
+(Patch { age: None, name: Some(None) }, "{\"age\":null,\"name\":null}", "age: null\nname: null\n")
+(Patch { age: Some(4), name: Some(Some("x")) }, "{\"age\":4,\"name\":\"x\"}", "age: 4\nname: x\n")
+Err("TOML does not support null values; use @serde(skip_if_none)")
+Ok("age = 1\n")
+Ok(Patch { age: None, name: Some(None) })
+Ok("{\"n\":5}")
+{
+  "items": [
+    {
+      "level": "2",
+      "userName": "q"
+    }
+  ],
+  "total": 1
+}
+{
+  "Node": [
+    [
+      {
+        "Leaf": [
+          1
+        ]
+      },
+      {
+        "Node": [
+          []
+        ]
+      },
+      {
+        "Node": [
+          [
+            {
+              "Leaf": [
+                2
+              ]
+            }
+          ]
+        ]
+      }
+    ]
+  ]
+}
+[
+  [],
+  {},
+  "a,b:[c]\"{"
+]

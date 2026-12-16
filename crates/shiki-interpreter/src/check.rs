@@ -455,6 +455,7 @@ fn infer_program<'a>(
     let mut imported_plot = HashSet::new();
     let mut cli_commands = HashMap::new();
     let mut codecs = HashMap::new();
+    let mut codec_named = std::collections::BTreeMap::new();
     let mut enum_layouts = HashMap::new();
     let mut enum_map_slots = HashMap::new();
     let mut identities = HashMap::new();
@@ -524,6 +525,8 @@ fn infer_program<'a>(
                 cli_requests: vec![],
                 runtime: &mut required,
                 codecs: vec![],
+                encodes: HashSet::new(),
+                generic_codecs: vec![],
                 identities: &mut identities,
                 literals: &mut literals,
                 hint: None,
@@ -687,6 +690,7 @@ fn infer_program<'a>(
                     return Err(indistinct(&value, &interface, &other, *span));
                 }
             }
+            let witnessed = checker.witness_codecs()?;
             rewrites.extend(checker.finish_rewrites()?);
             plain_assignments.extend(checker.plain_assignments.drain(..));
             source_calls.extend(checker.source_calls.drain(..));
@@ -894,7 +898,20 @@ fn infer_program<'a>(
             }
             for (span, ty, csv) in checker.codecs {
                 let ty = checker.inf.resolve(&ty);
-                let shape = globals.codec(&ty, csv, span)?;
+                let encode = checker.encodes.contains(&span);
+                if witnessed.contains(&span) {
+                    // Valid for every type the bounded parameters stand for;
+                    // each instantiation gets its own shape (ADR 0204).
+                    let mut cx = crate::schema::Schema::new(&f.bounds, encode);
+                    globals.codec(&ty, csv, span, &mut cx)?;
+                    codecs.insert(span, crate::codec::Shape::Witnessed);
+                    continue;
+                }
+                let mut cx = crate::schema::Schema::new(&[], encode);
+                let shape = globals.codec(&ty, csv, span, &mut cx)?;
+                for (name, named) in cx.named {
+                    codec_named.entry(name).or_insert(named);
+                }
                 if let Some((input, transaction)) = checker.sql_inputs.get(&span) {
                     let input = checker.inf.resolve(input);
                     if !sql_input(&input, *transaction) || !shape.is_table(true) {
@@ -1007,6 +1024,9 @@ fn infer_program<'a>(
     globals.moves = moves.into_iter().collect();
     globals.parameter_names = crate::uniqueness::parameter_names(program);
     globals.cli_commands = cli_commands;
+    globals.rewrites = rewrites;
+    let named = witnessed_codecs(&globals, &codecs, codec_named)?;
+    globals.codec_named = tie_codecs(&mut codecs, named);
     globals.codecs = codecs;
     globals.enum_layouts = enum_layouts;
     globals.enum_map_slots = enum_map_slots;
@@ -1015,7 +1035,6 @@ fn infer_program<'a>(
         .into_iter()
         .filter_map(|(span, width)| Some((span, width?)))
         .collect();
-    globals.rewrites = rewrites;
     globals.plain_assignments = plain_assignments.into_iter().collect();
     redundant_arms.sort_by_key(|s: &Span| (s.file, s.start));
     redundant_arms.dedup();
@@ -1035,6 +1054,314 @@ fn infer_program<'a>(
     checked.verify_default_invariants()?;
     checked.verify_literal_invariants()?;
     Ok(checked)
+}
+
+/// The type a witness descriptor names: the inverse of `descriptor` for the
+/// types a conversion can name.
+fn descriptor_type(globals: &Globals<'_>, desc: &str) -> Option<Ty> {
+    let (head, args) = split_descriptor(desc);
+    let args = args
+        .iter()
+        .map(|a| descriptor_type(globals, a))
+        .collect::<Option<Vec<_>>>()?;
+    let one = |args: &[Ty]| match args {
+        [t] => Some(Box::new(t.clone())),
+        _ => None,
+    };
+    Some(match head {
+        "Int" if args.is_empty() => Ty::Int,
+        "F64" if args.is_empty() => Ty::F64,
+        "Bool" if args.is_empty() => Ty::Bool,
+        "Char" if args.is_empty() => Ty::Char,
+        "String" if args.is_empty() => Ty::String,
+        "Unit" if args.is_empty() => Ty::Unit,
+        "Array" => Ty::Array(one(&args)?),
+        "Option" => Ty::Option(one(&args)?),
+        "Set" => Ty::Set(one(&args)?),
+        "Deque" => Ty::Deque(one(&args)?),
+        "Map" | "Result" => {
+            let [a, b] = args.as_slice() else {
+                return None;
+            };
+            let (a, b) = (Box::new(a.clone()), Box::new(b.clone()));
+            if head == "Map" {
+                Ty::Map(a, b)
+            } else {
+                Ty::Result(a, b)
+            }
+        }
+        "@tuple" => Ty::Named(TUPLE.into(), args),
+        _ if !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()) => {
+            Ty::Nat(head.parse().ok()?)
+        }
+        _ if globals.records.contains_key(head) || globals.enums.contains_key(head) => {
+            Ty::Named(head.into(), args)
+        }
+        _ => return None,
+    })
+}
+
+/// The shape of every type that a generic conversion converts (ADR 0204):
+/// follow the witnesses from each function that takes none through the
+/// generic functions it calls, and build the shape each witnessed call names.
+fn witnessed_codecs(
+    globals: &Globals<'_>,
+    codecs: &HashMap<Span, crate::codec::Shape>,
+    mut named: std::collections::BTreeMap<String, crate::codec::Shape>,
+) -> Fallible<std::collections::BTreeMap<String, crate::codec::Shape>> {
+    use crate::codec::Shape;
+    struct Walk<'g, 'a> {
+        globals: &'g Globals<'a>,
+        codecs: &'g HashMap<Span, Shape>,
+        named: std::collections::BTreeMap<String, Shape>,
+        visited: HashSet<(String, String)>,
+        depth: usize,
+    }
+    const LIMIT: usize = 20_000;
+    impl<'g, 'a> Walk<'g, 'a> {
+        fn function(
+            &mut self,
+            key: &str,
+            witnesses: HashMap<String, String>,
+            span: Span,
+        ) -> Fallible<()> {
+            let Some(sig) = self.globals.functions.get(key) else {
+                return Ok(());
+            };
+            if self.depth >= 64 || self.visited.len() >= LIMIT {
+                return Err(Diagnostic::new(
+                    "SHK-T011",
+                    span,
+                    "generic conversions here instantiate too many types: a generic function that calls itself with a growing type argument cannot convert data (ADR 0204)",
+                ));
+            }
+            if self
+                .visited
+                .insert((key.to_owned(), witness_cache_key(&witnesses)))
+            {
+                self.depth += 1;
+                let result = self.expr(&sig.function.body, &witnesses);
+                self.depth -= 1;
+                result?;
+            }
+            Ok(())
+        }
+
+        fn expr(&mut self, e: &Expr, witnesses: &HashMap<String, String>) -> Fallible<()> {
+            let e = self
+                .globals
+                .rewrites
+                .get(&(std::ptr::from_ref(e) as usize))
+                .unwrap_or(e);
+            if let ExprKind::Call(callee, args) = &e.kind {
+                if let Some(Shape::Witnessed) = self.codecs.get(&callee.span)
+                    && let Some(desc) = args.last().and_then(|a| resolve_witness(a, witnesses))
+                    && !self.named.contains_key(&desc)
+                {
+                    let Some(ty) = descriptor_type(self.globals, &desc) else {
+                        return Err(Diagnostic::new(
+                            "SHK-T011",
+                            callee.span,
+                            format!("cannot convert {desc} here"),
+                        ));
+                    };
+                    let mut cx = crate::schema::Schema::new(&[], false);
+                    let shape = self.globals.codec(&ty, false, callee.span, &mut cx)?;
+                    for (name, inner) in cx.named {
+                        self.named.entry(name).or_insert(inner);
+                    }
+                    self.named.entry(desc).or_insert(shape);
+                }
+                if callee.text == "@static"
+                    && let [ty_arg, hook, ..] = args.as_slice()
+                    && let ExprKind::Lit(Literal::String(hook)) = &hook.kind
+                    && let Some(desc) = resolve_witness(ty_arg, witnesses)
+                {
+                    let (head, type_args) = split_descriptor(&desc);
+                    let key = format!("{head}.{hook}");
+                    if let Some(sig) = self.globals.functions.get(&key) {
+                        let hidden = sig
+                            .function
+                            .params
+                            .iter()
+                            .filter(|(n, _)| n.text.starts_with('@'))
+                            .map(|(n, _)| n.text.clone());
+                        let child = hidden
+                            .zip(type_args)
+                            .map(|(p, a)| (p, a.to_owned()))
+                            .collect();
+                        self.function(&key, child, callee.span)?;
+                    }
+                } else if let Some(sig) = self.globals.functions.get(&callee.text)
+                    && sig
+                        .function
+                        .params
+                        .iter()
+                        .any(|(n, _)| n.text.starts_with('@'))
+                {
+                    let mut child = HashMap::new();
+                    for ((param, _), arg) in sig.function.params.iter().zip(args) {
+                        if param.text.starts_with('@')
+                            && let Some(desc) = resolve_witness(arg, witnesses)
+                        {
+                            child.insert(param.text.clone(), desc);
+                        }
+                    }
+                    self.function(&callee.text, child, callee.span)?;
+                }
+            }
+            for child in expr_children(e) {
+                self.expr(child, witnesses)?;
+            }
+            Ok(())
+        }
+    }
+    if !codecs.values().any(|s| matches!(s, Shape::Witnessed)) {
+        return Ok(named);
+    }
+    let mut walk = Walk {
+        globals,
+        codecs,
+        named: std::mem::take(&mut named),
+        visited: HashSet::new(),
+        depth: 0,
+    };
+    let mut roots: Vec<&Expr> = globals
+        .functions
+        .values()
+        .filter(|sig| {
+            !sig.function
+                .params
+                .iter()
+                .any(|(n, _)| n.text.starts_with('@'))
+        })
+        .map(|sig| &sig.function.body)
+        .collect();
+    roots.extend(
+        globals
+            .methods
+            .values()
+            .flat_map(|m| m.values())
+            .map(|sig| &sig.function.body),
+    );
+    let empty = HashMap::new();
+    for body in roots {
+        walk.expr(body, &empty)?;
+    }
+    Ok(walk.named)
+}
+
+/// The direct subexpressions of `e`, in evaluation order.
+fn expr_children(e: &Expr) -> Vec<&Expr> {
+    use ExprKind::*;
+    let mut out = vec![];
+    match &e.kind {
+        Call(_, args) => out.extend(args),
+        Method(base, _, args) | Apply(base, args) => {
+            out.push(&**base);
+            out.extend(args);
+        }
+        Array(xs) => out.extend(xs),
+        Struct(_, fields) | Validated(_, fields) | DefaultStruct(_, fields) => {
+            out.extend(fields.iter().map(|(_, v)| v));
+        }
+        Update(_, fields, base) => {
+            out.extend(fields.iter().map(|(_, v)| v));
+            out.push(base);
+        }
+        Index(a, b) | Binary(_, a, b) => {
+            out.push(a);
+            out.push(b);
+        }
+        If(c, y, n) => {
+            out.push(c);
+            out.push(y);
+            out.extend(n.as_deref());
+        }
+        While(c, _, body) | For(_, c, _, body) => {
+            out.push(c);
+            out.push(body);
+        }
+        Match(v, arms) => {
+            out.push(v);
+            for arm in arms {
+                out.extend(arm.guard.as_ref());
+                out.push(&arm.body);
+            }
+        }
+        Block(stmts, tail) => {
+            for stmt in stmts {
+                match stmt {
+                    Statement::Assert(v)
+                    | Statement::Bind(_, _, v)
+                    | Statement::Let { value: v, .. }
+                    | Statement::Discard(v) => out.push(v),
+                    Statement::Assign(_, path, _, v) => {
+                        for step in path {
+                            if let Place::Index(i) = step {
+                                out.push(i);
+                            }
+                        }
+                        out.push(v);
+                    }
+                }
+            }
+            out.extend(tail.as_deref());
+        }
+        Closure(c) => out.push(&c.body),
+        Construct(_, x, _)
+        | Unary(_, x)
+        | Field(x, _)
+        | Try(x)
+        | Return(Some(x))
+        | Break(_, Some(x)) => out.push(x),
+        Quantifier(..) | Break(_, None) | Continue(_) | Lit(_) | Var(_) | Return(None) => {}
+    }
+    out
+}
+
+/// Share one cell per named shape among all its references, then fill it.
+fn tie_codecs(
+    codecs: &mut HashMap<Span, crate::codec::Shape>,
+    named: std::collections::BTreeMap<String, crate::codec::Shape>,
+) -> HashMap<String, crate::codec::ShapeRef> {
+    use crate::codec::{Shape, ShapeRef};
+    type Cells = HashMap<String, std::sync::Arc<std::sync::OnceLock<Shape>>>;
+    fn share(shape: &mut Shape, cells: &Cells) {
+        match shape {
+            Shape::Ref(r) => r.share(&cells[&r.name]),
+            Shape::Maybe(t) | Shape::Array(t) | Shape::Map(t) | Shape::EnumMap(_, _, t) => {
+                share(t, cells);
+            }
+            Shape::Custom { wire, .. } => share(wire, cells),
+            Shape::Tuple(ts) => ts.iter_mut().for_each(|t| share(t, cells)),
+            Shape::Record(_, fields, _) => fields.values_mut().for_each(|t| share(t, cells)),
+            Shape::Variants(_, variants, _) => variants
+                .values_mut()
+                .flatten()
+                .for_each(|t| share(t, cells)),
+            _ => {}
+        }
+    }
+    if named.is_empty() {
+        return HashMap::new();
+    }
+    let cells: Cells = named
+        .keys()
+        .map(|k| (k.clone(), Default::default()))
+        .collect();
+    for shape in codecs.values_mut() {
+        share(shape, &cells);
+    }
+    let mut out = HashMap::new();
+    for (name, mut shape) in named {
+        share(&mut shape, &cells);
+        let mut reference = ShapeRef::new(&name);
+        reference.share(&cells[&name]);
+        let _ = reference.cell().set(shape);
+        out.insert(name, reference);
+    }
+    out
 }
 
 /// Split a witness descriptor like `Wrap[A,B]` into `("Wrap", ["A", "B"])`.
@@ -1427,6 +1754,13 @@ struct Checker<'a> {
     runtime: &'a mut std::collections::BTreeSet<&'static str>,
     cli_requests: Vec<(Span, Ty)>,
     codecs: Vec<(Span, Ty, bool)>,
+    /// Conversions that only encode: they accept a record with an
+    /// invariant (ADR 0206).
+    encodes: HashSet<Span>,
+    /// Json, Toml and Yaml calls in a function with a `Codec` bound, as
+    /// (call, data type): each passes the witness of its data type as a
+    /// last argument (ADR 0204).
+    generic_codecs: Vec<(Name, Ty)>,
     identities: &'a mut HashMap<Span, Literal>,
     // The width of every unsuffixed integer literal: None keeps Int, a
     // fixed width comes from the expected type (`let b: U8 = 200`).
@@ -4081,6 +4415,7 @@ impl Checker<'_> {
                 "Json.encode"
                     | "Json.decode"
                     | "Json.encode_declared"
+                    | "Json.encode_pretty"
                     | "Json.decode_lenient"
                     | "Csv.encode"
                     | "Csv.decode"
@@ -4098,7 +4433,10 @@ impl Checker<'_> {
             let encode = name.text.ends_with(".encode")
                 || matches!(
                     name.text.as_str(),
-                    "Csv.encode_with" | "Csv.encode_sorted" | "Json.encode_declared"
+                    "Csv.encode_with"
+                        | "Csv.encode_sorted"
+                        | "Json.encode_declared"
+                        | "Json.encode_pretty"
                 );
             let input = if encode { &data } else { &Ty::String };
             if self.expect(&args[0], input)? == Ty::Never {
@@ -4111,6 +4449,22 @@ impl Checker<'_> {
             }
             self.codecs
                 .push((name.span, data.clone(), name.text.starts_with("Csv.")));
+            if encode {
+                self.encodes.insert(name.span);
+            }
+            if !name.text.starts_with("Csv.")
+                && let Some((site, span)) = here
+                && self.globals.standard("Codec")
+                && self.bounds.iter().any(|(_, b)| b.text == "Codec")
+            {
+                let mut values = self.elaborated_all(args);
+                values.push(self.codec_witness(&name.name, &data));
+                let call = Expr {
+                    span,
+                    kind: ExprKind::Call(name.clone(), values),
+                };
+                self.rewrites.insert(site, call);
+            }
             let result = if encode { Ty::String } else { data };
             return Ok(Ty::Result(Box::new(result), Box::new(Ty::String)));
         }

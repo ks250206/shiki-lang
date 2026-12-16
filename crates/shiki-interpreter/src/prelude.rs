@@ -1511,7 +1511,13 @@ pub fn namespace_members(receiver: &str) -> &'static [&'static str] {
             "records",
             "columns",
         ],
-        "Json" => &["encode", "decode", "encode_declared", "decode_lenient"],
+        "Json" => &[
+            "encode",
+            "decode",
+            "encode_declared",
+            "encode_pretty",
+            "decode_lenient",
+        ],
         "Toml" | "Yaml" => &["encode", "decode"],
         "Cli" => &[
             "args",

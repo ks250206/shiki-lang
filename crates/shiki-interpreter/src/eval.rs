@@ -1850,10 +1850,30 @@ impl Vm<'_> {
         if !self.globals.codecs.is_empty()
             && let Some(schema) = self.globals.codecs.get(&n.span)
         {
+            let globals = self.globals;
+            let (schema, args) = match schema {
+                // A generic conversion: its last argument names the type
+                // (ADR 0204).
+                crate::codec::Shape::Witnessed => {
+                    let Some((Value::Lit(Literal::String(desc)), rest)) = args.split_last() else {
+                        unreachable!("checked witness")
+                    };
+                    let Some(named) = globals.codec_named.get(desc.as_ref()) else {
+                        return Err(Diagnostic::new(
+                            "SHK-R008",
+                            span,
+                            format!("no data shape for {desc}"),
+                        )
+                        .into());
+                    };
+                    (named.get(), rest)
+                }
+                schema => (schema, &args[..]),
+            };
             if crate::standard::is_format(&n.text) {
                 return crate::standard::convert(self, schema, &n.text, &args[0], span);
             }
-            return schema.run_args(self, &n.text, &args, span);
+            return schema.run_args(self, &n.text, args, span);
         }
         // A program function with a plain name: every arm below would call
         // it too, after comparing the name with each builtin (#225).
