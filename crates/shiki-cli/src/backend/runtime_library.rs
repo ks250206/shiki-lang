@@ -117,7 +117,13 @@ impl Library {
         {
             return None;
         }
-        let lock = fs::File::create(self.root.join(format!("{}.lock", self.key))).ok()?;
+        // Opened without truncation, which a lock on Windows would refuse.
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.root.join(format!("{}.lock", self.key)))
+            .ok()?;
         let locked = match lock.try_lock() {
             Ok(()) => true,
             Err(fs::TryLockError::WouldBlock) => return None,
@@ -160,9 +166,13 @@ impl Library {
         }
         fs::remove_file(&source).ok()?;
         let bytes = fs::read(staging.path().join(FILE)).ok()?;
-        let mut hash = fs::File::create(staging.path().join(HASH)).ok()?;
-        writeln!(hash, "{:x}", Sha256::digest(&bytes)).ok()?;
-        hash.sync_all().ok()?;
+        {
+            // Closed before the move: Windows does not move a directory
+            // with an open file.
+            let mut hash = fs::File::create(staging.path().join(HASH)).ok()?;
+            writeln!(hash, "{:x}", Sha256::digest(&bytes)).ok()?;
+            hash.sync_all().ok()?;
+        }
         let staged = staging.keep();
         if fs::rename(&staged, &entry).is_err() {
             let _ = fs::remove_dir_all(&staged);
