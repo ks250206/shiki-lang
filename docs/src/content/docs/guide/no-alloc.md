@@ -43,6 +43,7 @@ fn main() effects { Console } {
 使えるのは次の操作です。
 
 - 整数・浮動小数点数・真偽値・文字のスカラーの演算と、`x.abs()`、`a.max(b)`、`n.to_f64()` のようなスカラーの組み込みメソッド
+- 物理量 `Quantity[F64, U]` の演算・比較・複合代入と、`value()`・`powi(2)` のようなスカラーを返すメソッド（[ADR 0206](https://github.com/ks250206/shiki-lang/blob/main/specification/0206-lossless-widening-and-quantity-no-alloc.md)）。複素数とテンソルは割り当てとみなします
 - 変数、フィールド、配列の要素の読み出し。受け取った文字列や配列をそのまま返したり渡したりすること
 - `if`、`match`、`while`、`loop`、`for i in 0..<n`、`for x in xs`（`xs` は配列）
 - `len`、`is_empty`、`is_some` のような、既存の値を読んでスカラーを返す組み込みメソッド

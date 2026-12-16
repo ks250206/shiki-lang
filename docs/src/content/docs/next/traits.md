@@ -192,6 +192,7 @@ Version { major: 0, minor: 0 }
 | `Default` | `T.default()`。`[T: Default]` の制約で総称関数から使えます |
 | `Parse` | `text.parse[T]()` と `T.parse(text)` |
 | `From[T]`／`TryFrom[T]` | `U.from(x)` と `x.into()`、`U.try_from(x)` と `x.try_into()` |
+| `Codec` | `[T: Codec]` の制約で、総称関数から `Json`・`Toml`・`Yaml` の変換を使う。変換できる型はすべて実装済みで、`@derive` も `impl` も要りません（[データ交換](../../guide/data-exchange/#型引数のまま変換する)） |
 | `Iterator`／`IntoIterator` | `for x in value` と `map`・`filter` などのメソッド |
 | `Add`・`Sub`・`Mul`・`Div`・`Rem`・`Neg`・`Index` | `+ - * / %`、単項 `-`、`v[i]` |
 | `Error` | エラーの説明 `message` と、既定で `None` を返す `source` |
@@ -363,6 +364,8 @@ Err("300 is out of range for U8")
 321
 [40, 30, 20, 10]
 ```
+
+値が変わらない数値の拡大は組み込みの `From` です。`U16.from(u8)`、`I32.from(u16)`、`Int.from(u32)`、`I128.from(n)` のように固定幅の整数をより広い型へ、`F64.from(f32)`・`F32.from(f16)` のように浮動小数点数をより精度の高い型へ変換でき、失敗しません。負の値がありうる変換（`U64.from(i32)`）や桁が落ちる変換（`Int.from(u64)`、`F64.from(n)`）は `try_from` を使います。`to_int()` は従来どおり `Option[Int]` を返します（[ADR 0206](https://github.com/ks250206/shiki-lang/blob/main/specification/0206-lossless-widening-and-quantity-no-alloc.md)）。
 
 `Iterator` の `next` は値と次の状態の組を返します。値は変更できないので、状態の更新を戻り値で表します。`Into` は `From` を実装すると使えるので、`Into` を直接実装することはできません。詳しい規則は [ADR 0104](https://github.com/ks250206/shiki-lang/blob/main/specification/0104-standard-traits-and-derive.md) を参照してください。
 

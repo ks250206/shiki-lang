@@ -279,8 +279,106 @@ struct Reading {
 - **型・列挙型**: `rename_all`（`snake_case`・`camelCase`・`PascalCase`・`kebab-case`・`SCREAMING_SNAKE_CASE`）、`allow_unknown_fields` / `deny_unknown_fields`、列挙型の外部タグ（既定）・内部タグ `tag = "type"`・隣接タグ `tag = "type", content = "value"`・タグなし `untagged`・単位バリアント文字列 `unit = "string"`、およびバリアントの `@serde(rename = "...")`。
 - **物理量 `Quantity`**: `@serde(unit = "km")` のように固定単位を指定すると数値として変換し（次元不一致は `SHK-T010`）、指定しない場合は JSON/TOML/YAML では `{"unit":"m","value":10.0}`、CSV では `"10.0 m"` として次元検証付きで往復します。
 
+## 型引数のまま変換する
+
+`T: Codec` の制約を付けた総称関数は、`T` や `Page[T]` のような型引数を含む型を JSON・TOML・YAML で変換できます。`Codec` は変換できる型すべてが実装しているので、`@derive` や `impl` は要りません（[ADR 0204](https://github.com/ks250206/shiki-lang/blob/main/specification/0204-codec-bound.md)）。
+
+```shiki
+struct Page[T] {
+  items: Array[T],
+  total: Int,
+}
+
+fn decode[T: Codec](text: String) -> Result[T, String] {
+  Json.decode(text)
+}
+
+fn page[T: Codec](text: String) -> Result[Page[T], String] {
+  decode[Page[T]](text)
+}
+
+fn roundtrip[T: Codec](x: T) -> Result[T, String] {
+  Yaml.decode(Yaml.encode(x)?)
+}
+
+fn main() effects { Console } {
+  println(page[Int]("{\"items\":[1,2],\"total\":2}"))
+  println(page[String]("{\"items\":[1],\"total\":1}"))
+  println(roundtrip((1, "a: b")))
+}
+```
+
+```text title="実行結果"
+Ok(Page { items: [1, 2], total: 2 })
+Err("JSON byte 10: items: expected '\"'")
+Ok((1, "a: b"))
+```
+
+- 変換できない型（関数、`Int` をキーにした `Map`、不変条件のある構造体を含む型）を渡すと、呼び出し位置で `SHK-T007`「F does not implement Codec」になります。制約のない型引数を変換すると `SHK-T011` です。
+- 型引数のまま扱えるのは同期の関数の JSON・TOML・YAML です。CSV と非同期関数の中の変換には具体的な型を書きます。
+
+## 木構造と PATCH を変換する
+
+自分自身を含む構造体と列挙型（木構造やコメントのスレッド）も変換できます。構造体のフィールドの `Option[Option[T]]` は、キーがなければ `None`、`null` なら `Some(None)` です。不変条件のある構造体は書き出せます。`Json.encode_pretty` は字下げした JSON を返します（[ADR 0205](https://github.com/ks250206/shiki-lang/blob/main/specification/0205-recursive-and-pretty-data.md)）。
+
+```shiki
+enum Tree {
+  Leaf(Int),
+  Node(Array[Tree]),
+}
+
+struct Patch {
+  name: Option[Option[String]],
+  age: Option[Int],
+}
+
+struct Positive {
+  n: Int,
+  invariant n > 0
+}
+
+fn main() effects { Console } {
+  let tree = Tree.Node([Tree.Leaf(1), Tree.Node([])])
+  println(Json.encode(tree))
+  for text in ["{}", "{\"name\":null}", "{\"name\":\"x\"}"] {
+    let patch: Patch = Json.decode(text).unwrap()
+    println((patch, Json.encode(patch).unwrap()))
+  }
+  println(Json.encode(Positive.try_from(5).unwrap()))
+  println(Json.encode_pretty(tree).unwrap())
+}
+```
+
+```text title="実行結果"
+Ok("{\"Node\":[[{\"Leaf\":[1]},{\"Node\":[[]]}]]}")
+(Patch { age: None, name: None }, "{\"age\":null}")
+(Patch { age: None, name: Some(None) }, "{\"age\":null,\"name\":null}")
+(Patch { age: None, name: Some(Some("x")) }, "{\"age\":null,\"name\":\"x\"}")
+Ok("{\"n\":5}")
+{
+  "Node": [
+    [
+      {
+        "Leaf": [
+          1
+        ]
+      },
+      {
+        "Node": [
+          []
+        ]
+      }
+    ]
+  ]
+}
+```
+
+- 再帰する値の入れ子は 128 段までです。超えると `Err("recursive values nest deeper than 128 levels")` です。
+- `Option[Option[T]]` は構造体のフィールドだけで使えます。書き出しでは `None` のフィールドを省き、`Some(None)` を `null` にします。TOML には `null` がないので `Some(None)` は書き出せません。
+- 不変条件のある構造体は読み込めません。不変条件のない構造体に読み込み、`try_from` を呼びます。
+
 ## 対応範囲
 
 変換部分は Playground、CLI のインタプリタ、ネイティブ、Wasm、JavaScript の各ターゲットで共通です。ファイルを使うサンプル全体は CLI のインタプリタで実行します。`Csv.decode_options` などのオプション付きの変換も同じです。`csv.open` などのファイルの逐次読み込みは、`fs.open_lines` と同じく CLI のインタプリタで実行します。詳細は [ADR 0112](https://github.com/ks250206/shiki-lang/blob/main/specification/0112-unified-serde-attributes.md)、[ADR 0079](https://github.com/ks250206/shiki-lang/blob/main/specification/0079-csv-stream.md)、[ADR 0078](https://github.com/ks250206/shiki-lang/blob/main/specification/0078-json-codec.md) を参照してください。
 
-入出力は各 4 MiB までです。読み込み時は JSON の値や CSV のセル数にも上限があります。具体化済みの型を使ってください。再帰型、二重の `Option`、関数、非 `String` キーの `Map`、`newtype` の直接変換には対応していません（カスタム変換には `@serde(with = ...)` を使用できます）。制約付きの型を作るときは基底型に読み込み、`try_from` を呼びます。
+入出力は各 4 MiB までです。読み込み時は JSON の値や CSV のセル数にも上限があります。型引数は `T: Codec` の制約を通して変換します。関数、非 `String` キーの `Map`、`newtype` の直接変換、フィールド以外の二重の `Option` には対応していません（カスタム変換には `@serde(with = ...)` を使用できます）。不変条件のある型を作るときは基底型に読み込み、`try_from` を呼びます。

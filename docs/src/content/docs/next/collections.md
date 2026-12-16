@@ -45,6 +45,29 @@ Some(2)
 
 配列に `"緑"` と `"赤"` を1つずつ追加してみましょう。先頭の2行が `Some(3)` と `3` に変わります。
 
+## 配列から作る
+
+決まった表や試験のデータは、`Map.from` に組の配列を、`Set.from` に要素の配列を渡して作れます。同じキーが複数あれば後のものが残ります（[ADR 0208](https://github.com/ks250206/shiki-lang/blob/main/specification/0208-map-set-from.md)）。
+
+```shiki
+fn main() effects { Console } {
+  let prices = Map.from([("apple", 3), ("pear", 5), ("apple", 4)])
+  println(prices)
+  let tags = Set.from(["b", "a", "b"])
+  println((tags, tags.contains("a")))
+  let empty: Map[Int, String] = Map.from([])
+  println(empty.len())
+}
+```
+
+```text title="実行結果"
+Map{"apple": 4, "pear": 5}
+(Set{"a", "b"}, true)
+0
+```
+
+`SortedMap.from` と `SortedSet.from` も同じように使えます。
+
 ## 更新前の値を残す
 
 ```shiki
