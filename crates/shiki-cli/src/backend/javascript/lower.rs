@@ -289,7 +289,12 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
     // Zone-aware std.time primitives carry the bundled IANA data.
     if ["strftime", "strptime", "format", "resolve", "parts"]
         .iter()
-        .any(|op| lower.module.code.contains(&format!("calendarOp(\"Calendar.{op}")))
+        .any(|op| {
+            lower
+                .module
+                .code
+                .contains(&format!("calendarOp(\"Calendar.{op}"))
+        })
     {
         lower.module.code.push_str(&super::tzdata::module());
     }
@@ -2180,9 +2185,19 @@ impl Lower<'_> {
             });
         }
         match n.text.as_str() {
-            "Fs.read_text" | "Fs.read_bytes" | "Fs.list" | "Fs.write_text" | "Fs.write_bytes"
-            | "Fs.replace_text" | "Fs.replace_bytes" | "Fs.create_dir" | "Http.get"
-            | "Cli.args" | "Task.sleep" | "Clock.now_millis" | "Clock.monotonic_nanos" => {
+            "Fs.read_text"
+            | "Fs.read_bytes"
+            | "Fs.list"
+            | "Fs.write_text"
+            | "Fs.write_bytes"
+            | "Fs.replace_text"
+            | "Fs.replace_bytes"
+            | "Fs.create_dir"
+            | "Http.get"
+            | "Cli.args"
+            | "Task.sleep"
+            | "Clock.now_millis"
+            | "Clock.monotonic_nanos" => {
                 self.host = true;
                 Ok(format!(
                     "hostTask.bind(null, {}, {})",
@@ -2561,11 +2576,9 @@ impl Lower<'_> {
                     site(span)
                 )),
                 // Dense factorizations of linear.rs (ADR 0180).
-                "inverse" | "determinant" | "lu" | "cholesky" | "eigh" | "svd" => Ok(format!(
-                    "tensorFactor({v}, {}, {})",
-                    quote(op),
-                    site(span)
-                )),
+                "inverse" | "determinant" | "lu" | "cholesky" | "eigh" | "svd" => {
+                    Ok(format!("tensorFactor({v}, {}, {})", quote(op), site(span)))
+                }
                 _ => Err(unsupported(name.span, format!("method '{op}'"))),
             };
         }

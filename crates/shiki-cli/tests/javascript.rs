@@ -2113,8 +2113,14 @@ async fn main() effects { Async, FileSystem, Console } {
     )
     .unwrap();
     for (name, policy) in [
-        ("unified", r#"{"files":{"root":"w","allow":["read","create","modify"]},"file_limit":64}"#),
-        ("modify", r#"{"files":{"root":"w","allow":["read","modify"]},"file_limit":64}"#),
+        (
+            "unified",
+            r#"{"files":{"root":"w","allow":["read","create","modify"]},"file_limit":64}"#,
+        ),
+        (
+            "modify",
+            r#"{"files":{"root":"w","allow":["read","modify"]},"file_limit":64}"#,
+        ),
         ("read", r#"{"files":{"root":"w","allow":["read"]}}"#),
     ] {
         fs::write(dir.join(format!("{name}.json")), policy).unwrap();
@@ -2127,7 +2133,14 @@ async fn main() effects { Async, FileSystem, Console } {
             fs::write(w.join("sub/b.txt"), "b").unwrap();
             let out = success(cli(
                 dir,
-                &["run", "replace.shiki", "--target", target, "--policy", &format!("{name}.json")],
+                &[
+                    "run",
+                    "replace.shiki",
+                    "--target",
+                    target,
+                    "--policy",
+                    &format!("{name}.json"),
+                ],
             ));
             let mut files: Vec<_> = fs::read_dir(&w)
                 .unwrap()
