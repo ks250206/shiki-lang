@@ -2748,6 +2748,243 @@ fn native_file_access_matches_the_interpreter() {
     );
 }
 
+/// Full-runtime programs for the runtime library tests (ADR 0220): an enum
+/// built and walked by recursion, and string methods.
+const LINKED_ADT: &str = "enum Expr { Num(Int), Add(Expr, Expr), Neg(Expr) }
+fn build(d: Int) -> Expr {
+  if d == 0 { Expr.Num(1) } else if d % 3 == 0 { Expr.Neg(build(d - 1)) } else { Expr.Add(build(d - 1), Expr.Num(d)) }
+}
+fn eval(e: Expr) -> Int {
+  match e { Expr.Num(n) => n, Expr.Add(a, b) => eval(a) + eval(b), Expr.Neg(a) => 0 - eval(a) }
+}
+fn main() effects { Console } {
+  println(eval(build(40)))
+}
+";
+const LINKED_STRINGS: &str = "fn main() effects { Console } {
+  let words = \"alpha,beta,gamma\".split(\",\")
+  println((words.len(), words.join(\"-\").to_upper(), \"x\".repeat(3)))
+}
+";
+/// Unbounded recursion, and a deep value walked at the bottom of a deep
+/// recursion (ADR 0117, 0159).
+const LINKED_DEPTH: &str = "enum L { Nil, Cons(Int, L) }
+fn build(n: Int) -> L { if n == 0 { L.Nil } else { L.Cons(n, build(n - 1)) } }
+fn len(l: L) -> Int { match l { L.Nil => 0, L.Cons(_, rest) => 1 + len(rest) } }
+fn down(m: Map[Int, Int], n: Int) -> Int { 1 + down(m, n + 1) }
+fn main() effects { Console } {
+  let l = build(9990)
+  println(len(l))
+  println(l == l)
+  println(format(\"{}\", l).len())
+  println(down(Map.new(), 0))
+}
+";
+
+/// The library entry of a cache directory, `runtime-v1/<key>`.
+fn library_entries(cache: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = fs::read_dir(cache.join("runtime-v1")) else {
+        return Vec::new();
+    };
+    entries
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+fn with_cache(cache: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .env("SHIKI_BUILD_CACHE", cache)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// A full-runtime program links the optimized runtime library: it is built
+/// once into the build cache and reused, used only while its hash matches
+/// and its directories are private, and never needed. Every build prints
+/// the same output as the single-crate build (ADR 0220). Builds are
+/// reproducible, so equal bytes tell which way a program was built.
+#[cfg(unix)]
+#[test]
+#[ignore = "requires rustc and builds the runtime library (run in CI)"]
+fn native_programs_link_the_cached_runtime_library() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let write = |name: &str, source: &str| {
+        let path = dir.path().join(name);
+        fs::write(&path, source).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let adt = write("adt.shiki", LINKED_ADT);
+    let strings = write("strings.shiki", LINKED_STRINGS);
+    let build = |cache: &Path, source: &str, out: &str| {
+        let out = dir.path().join(out);
+        let result = with_cache(
+            cache,
+            &[
+                "build",
+                source,
+                "--target",
+                "native",
+                "-o",
+                out.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let run = Command::new(&out).output().unwrap();
+        assert!(run.status.success(), "{run:?}");
+        (fs::read(&out).unwrap(), run.stdout)
+    };
+    let (single, expected) = build(Path::new("off"), &adt, "single");
+    let reference = cli(&["run", &adt, "--target", "interpreter"]);
+    assert_eq!(expected, reference.stdout);
+
+    // The first build builds the library, the next ones reuse it.
+    let (linked, output) = build(&cache, &adt, "linked");
+    assert_eq!(output, expected);
+    assert_ne!(linked, single, "the program did not link the library");
+    let [entry] = library_entries(&cache).try_into().unwrap();
+    let root = cache.join("runtime-v1");
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&root), mode(&entry)), (0o700, 0o700));
+    let library = entry.join("libshiki_runtime.rlib");
+    let original = fs::read(&library).unwrap();
+    let digest = format!("{:x}\n", Sha256::digest(&original));
+    assert_eq!(fs::read_to_string(entry.join("sha256")).unwrap(), digest);
+    let built = fs::metadata(&library).unwrap().modified().unwrap();
+    let (_, output) = build(&cache, &strings, "strings");
+    let reference = cli(&["run", &strings, "--target", "interpreter"]);
+    assert_eq!(output, reference.stdout);
+    assert_eq!(build(&cache, &adt, "again").0, linked);
+    assert_eq!(fs::metadata(&library).unwrap().modified().unwrap(), built);
+    assert_eq!(library_entries(&cache).len(), 1);
+
+    // A library whose bytes do not match the recorded hash is never linked.
+    // A recent failed build stops the rebuild, which leaves the single-crate
+    // build; without it the library is rebuilt.
+    let mut bytes = original.clone();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x55;
+    fs::write(&library, &bytes).unwrap();
+    let key = entry.file_name().unwrap().to_str().unwrap().to_owned();
+    let failed = root.join(format!("{key}.failed"));
+    fs::write(&failed, "").unwrap();
+    assert_eq!(
+        build(&cache, &adt, "tampered"),
+        (single.clone(), expected.clone())
+    );
+    fs::remove_file(&failed).unwrap();
+    assert_eq!(
+        build(&cache, &adt, "rebuilt"),
+        (linked.clone(), expected.clone())
+    );
+    assert_eq!(fs::read(&library).unwrap(), original);
+    assert_eq!(fs::read_to_string(entry.join("sha256")).unwrap(), digest);
+
+    // A cache directory that others can write is never used. A library
+    // directory that others can write is replaced.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(
+        build(&cache, &adt, "shared"),
+        (single.clone(), expected.clone())
+    );
+    assert_eq!(mode(&root), 0o777);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&entry, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(
+        build(&cache, &adt, "replaced"),
+        (linked.clone(), expected.clone())
+    );
+    assert_eq!(mode(&entry), 0o700);
+
+    // Depth limits and stack guards trap the same way with the library.
+    let depth = write("depth.shiki", LINKED_DEPTH);
+    let run = |cache: &Path| with_cache(cache, &["run", &depth, "--target", "native"]);
+    let linked = run(&cache);
+    let single = run(Path::new("off"));
+    assert_eq!(linked.status.code(), Some(1));
+    assert_eq!(linked.stdout, single.stdout);
+    assert_eq!(linked.stderr, single.stderr);
+    let stderr = String::from_utf8_lossy(&linked.stderr);
+    assert!(
+        stderr.contains("depth.shiki:4:4: error[SHK-R005]: call depth limit exceeded"),
+        "{stderr}"
+    );
+    let reference = cli(&["run", &depth, "--target", "interpreter"]);
+    assert_eq!(linked.stdout, reference.stdout);
+    assert_eq!(linked.stderr, reference.stderr);
+}
+
+/// Parallel WASM builds on an empty cache all succeed with the same output:
+/// one builds the library while the others build a single crate. The
+/// library then keeps the depth limits of the module (ADR 0153, 0220).
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn parallel_wasm_builds_share_one_runtime_library() {
+    let dir = tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let adt = dir.path().join("adt.shiki");
+    fs::write(&adt, LINKED_ADT).unwrap();
+    let adt = adt.to_str().unwrap();
+    let reference = cli(&["run", adt, "--target", "interpreter"]);
+    let outputs: Vec<Output> = std::thread::scope(|s| {
+        let runs: Vec<_> = (0..4)
+            .map(|_| s.spawn(|| with_cache(&cache, &["run", adt, "--target", "wasm"])))
+            .collect();
+        runs.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    for out in &outputs {
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, reference.stdout);
+    }
+    let [entry] = library_entries(&cache).try_into().unwrap();
+    let library = entry.join("libshiki_runtime.rlib");
+    let built = fs::metadata(&library).unwrap().modified().unwrap();
+    let build = |cache: &Path, out: &str| {
+        let out = dir.path().join(out);
+        let result = with_cache(
+            cache,
+            &[
+                "build",
+                adt,
+                "--target",
+                "wasm",
+                "-o",
+                out.to_str().unwrap(),
+            ],
+        );
+        assert!(result.status.success(), "{result:?}");
+        fs::read(out).unwrap()
+    };
+    assert_ne!(
+        build(&cache, "linked.wasm"),
+        build(Path::new("off"), "single.wasm")
+    );
+    assert_eq!(fs::metadata(&library).unwrap().modified().unwrap(), built);
+
+    let depth = dir.path().join("depth.shiki");
+    fs::write(&depth, LINKED_DEPTH).unwrap();
+    let run =
+        |cache: &Path| with_cache(cache, &["run", depth.to_str().unwrap(), "--target", "wasm"]);
+    let linked = run(&cache);
+    let single = run(Path::new("off"));
+    assert_eq!(linked.status.code(), Some(1));
+    assert_eq!(linked.stdout, single.stdout);
+    assert_eq!(linked.stderr, single.stderr);
+    assert!(
+        String::from_utf8_lossy(&linked.stderr)
+            .contains("error[SHK-R005]: call depth limit exceeded"),
+        "{linked:?}"
+    );
+}
+
 fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir).unwrap() {

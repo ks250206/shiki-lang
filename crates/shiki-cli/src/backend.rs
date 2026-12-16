@@ -1,11 +1,16 @@
 pub mod javascript;
 mod native_cache;
+mod runtime_library;
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use shiki_interpreter::{ABI_VERSION, Checked};
 use shiki_syntax::{Diagnostic, Fallible, Span};
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 fn err(msg: impl Into<String>) -> Diagnostic {
     Diagnostic::new("SHK-B002", Span::default(), msg)
@@ -319,6 +324,43 @@ const RUSTC_FLAGS: [&str; 4] = [
     "-Cstrip=symbols",
 ];
 
+/// The path remapping and the WASM linker arguments of a program build.
+fn link_args(compiler: &mut Command, dir: &Path, target: &str) {
+    compiler
+        .arg("--remap-path-prefix")
+        .arg(format!("{}=/shiki", dir.display()));
+    if target == "wasm" {
+        // The linear-memory stack holds the deepest calls and values the
+        // limits allow (ADR 0153). Unused pages are never touched.
+        compiler.arg(format!("-Clink-arg=-zstack-size={WASM_STACK}"));
+        // The runner rewinds the exhausted stack before it reads the site
+        // of a depth trap (ADR 0153).
+        compiler.arg("-Clink-arg=--export=__stack_pointer");
+    }
+}
+
+/// Compile a full-runtime program's own part without optimization and link
+/// it with the optimized runtime library from the build cache (ADR 0220).
+/// `None` leaves the caller with the single-crate build.
+fn compile_linked(program: &str, dir: &Path, target: &str, suffix: &str) -> Option<PathBuf> {
+    let triple = if target == "wasm" { WASI } else { HOST };
+    let library = runtime_library::Library::new(triple)?.install(dir)?;
+    let source = dir.join("program.rs");
+    let binary = dir.join("program").with_extension(suffix);
+    fs::write(&source, program).ok()?;
+    let mut rustc = Command::new("rustc");
+    rustc
+        .args(RUSTC_FLAGS)
+        .args(["-Copt-level=0", "--target", triple, "--extern"])
+        .arg(format!("{}={}", runtime_library::CRATE, library.display()))
+        .arg(&source)
+        .arg("-o")
+        .arg(&binary);
+    link_args(&mut rustc, dir, target);
+    let result = rustc.output().ok()?;
+    result.status.success().then_some(binary)
+}
+
 fn compile_program(
     code: &str,
     features: &[&str],
@@ -326,7 +368,7 @@ fn compile_program(
     dir: &Path,
     target: &str,
     suffix: &str,
-) -> Fallible<std::path::PathBuf> {
+) -> Fallible<PathBuf> {
     let source = dir.join("program.rs");
     let mut binary = dir.join("program").with_extension(suffix);
     fs::write(&source, code).map_err(io)?;
@@ -368,17 +410,7 @@ fn compile_program(
         }
         cargo
     };
-    compiler
-        .arg("--remap-path-prefix")
-        .arg(format!("{}=/shiki", dir.display()));
-    if target == "wasm" {
-        // The linear-memory stack holds the deepest calls and values the
-        // limits allow (ADR 0153). Unused pages are never touched.
-        compiler.arg(format!("-Clink-arg=-zstack-size={WASM_STACK}"));
-        // The runner rewinds the exhausted stack before it reads the site
-        // of a depth trap (ADR 0153).
-        compiler.arg("-Clink-arg=--export=__stack_pointer");
-    }
+    link_args(&mut compiler, dir, target);
     let result = compiler
         .output()
         .map_err(|e| err(format!("cannot start compiler for {target}: {e}")))?;
@@ -481,11 +513,8 @@ pub fn compile(
     // program fits it, with the same optimization level. A WASM module uses
     // the same direct path (ADR 0155).
     let table = source_table(sources);
-    let (code, optimize) = if target == "wasm" {
-        checked.lower_wasm_located(&table)?
-    } else {
-        checked.lower_native_located(&table)?
-    };
+    let lowered = checked.lower_linked(&table, target == "wasm")?;
+    let (code, optimize) = (lowered.code, lowered.optimize);
     let optimization = if optimize {
         "-Copt-level=2"
     } else {
@@ -524,7 +553,16 @@ pub fn compile(
         output_parent(&path)?
     };
     let dir = tempfile::tempdir().map_err(io)?;
-    let binary = compile_program(&code, &features, optimization, dir.path(), target, suffix)?;
+    // A full-runtime program without Cargo features links the optimized
+    // runtime library when the build cache has or can build one (ADR 0220).
+    let linked = lowered
+        .linked
+        .filter(|_| features.is_empty() && target != "mir")
+        .and_then(|program| compile_linked(&program, dir.path(), target, suffix));
+    let binary = match linked {
+        Some(binary) => binary,
+        None => compile_program(&code, &features, optimization, dir.path(), target, suffix)?,
+    };
     if run || target == "wasm" {
         let mut runner = if target == "wasm" {
             let mut node = Command::new("node");
