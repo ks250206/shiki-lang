@@ -1747,7 +1747,7 @@ fn unsupported_std_features_point_at_the_programs_call() {
     let dir = temp.path();
     fs::write(
         dir.join("main.shiki"),
-        "import std.regex as regex\n\nfn main() effects { Console } {\n  println(regex.find_all(\"a\", \"aa\").is_ok())\n}\n",
+        "import std.uuid as uuid\n\nfn main() effects { Console } {\n  println(uuid.parse(\"a\").is_ok())\n}\n",
     )
     .unwrap();
     let out = cli(
@@ -1765,12 +1765,12 @@ fn unsupported_std_features_point_at_the_programs_call() {
     );
     assert_eq!(
         diag["message"],
-        "unsupported on the js target: Regex.find_all (used by std.regex.find_all)"
+        "unsupported on the js target: Uuid.parse (used by std.uuid.parse)"
     );
     // The same through a standard-library method.
     fs::write(
         dir.join("main.shiki"),
-        "import std.i18n as tr\nimport std.time as time\n\nfn main() effects { Console } {\n  println(tr.locale(\"en\").unwrap().format_datetime(time.parse(\"2024-02-29T03:00:00Z\").unwrap(), \"UTC\"))\n}\n",
+        "import std.uuid as uuid\n\nfn main() effects { Console } {\n  let id = uuid.nil()\n  println(id.to_bytes())\n}\n",
     )
     .unwrap();
     let out = cli(
@@ -1788,7 +1788,7 @@ fn unsupported_std_features_point_at_the_programs_call() {
     assert_eq!(diag["line"], 5, "{diag}");
     assert_eq!(
         diag["message"],
-        "unsupported on the js target: Calendar.format (used by std.i18n.Locale.format_datetime)"
+        "unsupported on the js target: Uuid.bytes (used by std.uuid.UUID.to_bytes)"
     );
 }
 
@@ -2049,10 +2049,10 @@ fn main() effects { Console } {
     fs::write(
         dir.join("deferred_parse.shiki"),
         r#"
-import std.time
+import std.uuid
 fn read[T: Parse](s: String) -> Result[T, T.Error] { T.parse(s) }
 fn main() effects { Console } {
-  let r: Result[time.Timestamp, String] = read("1970-01-01T00:00:00Z")
+  let r: Result[uuid.UUID, String] = read("00000000-0000-0000-0000-000000000000")
   println(r.is_ok())
 }
 "#,
