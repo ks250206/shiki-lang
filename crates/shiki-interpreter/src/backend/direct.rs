@@ -874,6 +874,17 @@ impl Direct<'_> {
             Call(n, a) if n.text == "format" && !self.functions.contains_key("format") => {
                 self.format(a, &at)?
             }
+            // As `basics::static_builtin`: both arguments, then the length.
+            Call(n, a)
+                if n.text == "Array.filled" && !self.functions.contains_key("Array.filled") =>
+            {
+                let limit = crate::basics::LIMIT;
+                format!(
+                    "{{let n={};let x={};let n=usize::try_from(n).ok().filter(|&n|n<={limit}).unwrap_or_else(||trap({at},\"SHK-R007\",\"invalid array length: expected 0..={limit}\"));let a:{rust}=Rc::new(vec![x;n]);a}}",
+                    self.expr(&a[0])?,
+                    self.expr(&a[1])?
+                )
+            }
             Call(n, a)
                 if a.is_empty()
                     && matches!(
@@ -2578,6 +2589,16 @@ fn binary(ty: &Ty, op: &str, a: &str, b: &str, span: Span) -> Option<String> {
     if ty == &Ty::Int {
         if matches!(op, "&" | "|" | "^") {
             return Some(format!("(({a}) {op} ({b}))"));
+        }
+        // A shift count outside 0..64 overflows, as in `Value::binary`.
+        if let Some(shift) = match op {
+            "<<" => Some("checked_shl"),
+            ">>" => Some("checked_shr"),
+            _ => None,
+        } {
+            return Some(format!(
+                "{{let a={a};let b={b};integer(u32::try_from(b).ok().and_then(|n|a.{shift}(n)),{at})}}"
+            ));
         }
         let checked = match op {
             "+" => "checked_add",

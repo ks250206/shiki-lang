@@ -1,7 +1,7 @@
 // `Random.bytes` and `Uuid.v4` of native and WASI programs (ADR 0188).
 // The operating system's entropy (WASI random_get in a WASI module) under
 // the interpreter's grant, limits and messages.
-mod entropy {
+pub mod entropy {
     use crate::value::Value;
     use shiki_syntax::{Literal, Span};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +22,7 @@ mod entropy {
     /// Read `"random": true` from `program --policy FILE [--]`, as the
     /// file grants are read. Without it every draw is denied, as in the
     /// interpreter.
-    pub(super) fn grant() {
+    pub fn grant() {
         let args: Vec<_> = std::env::args_os().skip(1).take(2).collect();
         if args.first().and_then(|a| a.to_str()) != Some("--policy") {
             return;
@@ -72,7 +72,7 @@ mod entropy {
         Ok(value)
     }
 
-    pub(super) fn random(name: &str, args: Vec<Value>, span: Span) -> crate::portable::Job<'static> {
+    pub fn random(name: &str, args: Vec<Value>, span: Span) -> crate::portable::Job<'static> {
         let name = name.to_owned();
         Box::pin(async move {
             crate::portable::check(span)?;

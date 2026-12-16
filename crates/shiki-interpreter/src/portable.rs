@@ -127,6 +127,8 @@ impl Write for Output {
     }
 }
 
+// Inlined into the loops of compiled programs, which check every iteration.
+#[inline]
 pub fn check(span: Span) -> Fallible<()> {
     if CURRENT.with_borrow(|s| s.limit.is_some_and(|end| Instant::now() >= end)) {
         Err(Diagnostic::new("SHK-R009", span, "task cancelled"))

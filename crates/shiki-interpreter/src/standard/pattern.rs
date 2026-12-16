@@ -54,7 +54,7 @@ fn compile_cached(pattern: &str) -> Data<Regex> {
     Ok(regex)
 }
 
-pub(crate) fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
+pub fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
     super::result(run(name, args, span), span)
 }
 

@@ -1,7 +1,7 @@
 // File access of native programs (ADR 0183). `files` is the interpreter's
 // `host/files.rs`, so paths, grants, limits and messages are the same; this
 // module supplies the names it imports from the interpreter's `host`.
-mod host {
+pub mod host {
     use crate::value::Value;
     use shiki_syntax::{Diagnostic, Fallible, Literal, Span};
     use std::{
@@ -111,7 +111,7 @@ mod host {
     /// Read the grants once at startup: `program --policy FILE [--]`, as a
     /// JavaScript module takes them. Without a policy every file operation
     /// is denied, as in the interpreter.
-    pub(super) fn grant() {
+    pub fn grant() {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         let grants = match args.first().and_then(|a| a.to_str()) {
             Some("--policy") => {
@@ -136,7 +136,7 @@ mod host {
     }
 
     /// Remove the temporary entries the program left behind (ADR 0081).
-    pub(super) fn release() {
+    pub fn release() {
         if let Some(temporaries) = TEMPORARIES.get() {
             temporaries.release();
         }
@@ -164,7 +164,7 @@ mod host {
 
     /// `Io.read`, `read_line`, `read_until`, `write`, `flush` and `close`
     /// on the file streams, with the policy's limits (ADR 0183).
-    pub(super) fn io(name: &str, args: Vec<Value>, span: Span) -> crate::portable::Job<'static> {
+    pub fn io(name: &str, args: Vec<Value>, span: Span) -> crate::portable::Job<'static> {
         let name = name.to_owned();
         Box::pin(async move {
             crate::portable::check(span)?;
@@ -177,7 +177,7 @@ mod host {
         })
     }
 
-    pub(super) fn fs(name: &str, args: Vec<Value>, span: Span) -> crate::portable::Job<'static> {
+    pub fn fs(name: &str, args: Vec<Value>, span: Span) -> crate::portable::Job<'static> {
         let name = name.to_owned();
         Box::pin(async move {
             crate::portable::check(span)?;

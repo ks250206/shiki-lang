@@ -1,0 +1,69 @@
+// Scalars, arrays of scalars and loops on the full runtime (ADR 0231):
+// `async fn main` keeps the program off the direct path, and every target
+// prints the same.
+struct Counter {
+  hits: Int,
+}
+
+impl Counter {
+  fn bump(self: Self, by: Int) -> Counter {
+    Counter { hits: self.hits + by }
+  }
+}
+
+fn classify(c: Char) -> Int {
+  match c {
+    'a'..='z' => 1,
+    '0' => 2,
+    _ => 3,
+  }
+}
+
+fn histogram(data: Array[Int], n: Int) -> Array[Int] {
+  let mut counts = Array.filled(n, 0)
+  for b in data {
+    counts[b] += 1
+  }
+  counts
+}
+
+async fn main() effects { Async, Console } {
+  let mut xs = [1, 2, 3, 4]
+  let ys = xs
+  xs[0] = 10
+  xs[1] += 5
+  println(xs)
+  println(ys)
+  let mut seen = 0
+  for x in xs {
+    xs[2] = 100
+    seen += x
+  }
+  println(seen)
+  println(xs)
+  let mut fs = [0.5, 1.5]
+  fs[1] *= 2.0
+  let mut total = 0.0
+  for f in fs {
+    total += f
+  }
+  println((fs, total))
+  let mut bs = [false, true]
+  bs[0] = !bs[1]
+  let mut cs = ['a', 'b']
+  cs[1] = 'z'
+  println((bs, cs))
+  println(histogram([0, 1, 1, 3, 3, 3], 4))
+  let mut s = 0
+  for i in 0..<1000 {
+    s += i * i % 7
+  }
+  println(s)
+  let mut c = Counter { hits: 0 }
+  for i in 1..=3 {
+    c = c.bump(i)
+  }
+  println(c.hits)
+  println(classify('q') + classify('0') * 10 + classify('#') * 100)
+  println((1 << 40) >> 38)
+}

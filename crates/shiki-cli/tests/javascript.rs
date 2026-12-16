@@ -517,6 +517,8 @@ fn compare_execution_and_trap_spans() {
         "user-effects",
         "direct-structs-quantities",
         "direct-methods-collections",
+        "direct-filled-shifts",
+        "full-runtime-scalars",
         "js-std-additions",
         "shared-cells",
         "trait-associated-functions",

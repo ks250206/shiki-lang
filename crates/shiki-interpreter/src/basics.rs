@@ -3,7 +3,7 @@ use crate::operations::{optional, text_arg};
 use crate::value::Value as V;
 use shiki_syntax::{Diagnostic, Fallible, Literal as L, Span};
 
-const LIMIT: usize = 1_048_576;
+pub(crate) const LIMIT: usize = 1_048_576;
 fn invalid(span: Span, msg: &str) -> Diagnostic {
     Diagnostic::new("SHK-R007", span, msg)
 }

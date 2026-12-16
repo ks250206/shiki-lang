@@ -523,6 +523,194 @@ impl Cursor {
     }
 }
 
+// Non-generic entry points of the runtime's operations over `Engine`.
+// A program compiled against the precompiled runtime library (ADR 0220)
+// calls these, so it links the optimized code instead of instantiating
+// the generic operations again in its own unoptimized crate.
+#[inline(never)]
+pub fn builtin(v: V, n: &str, a: Vec<V>, d: usize, s: Span) -> Eval {
+    Engine(d).builtin(v, n, a, s)
+}
+#[inline(never)]
+pub fn static_builtin(name: &str, args: &[V], d: usize, s: Span) -> Option<Eval> {
+    basics::static_builtin(&mut Engine(d), name, args, s)
+}
+#[inline(never)]
+pub fn static_call(args: Vec<V>, d: usize, s: Span) -> Eval {
+    hooks::static_call(&mut Engine(d), args, s)
+}
+#[inline(never)]
+pub fn cell(args: Vec<V>, d: usize, s: Span) -> Eval {
+    hooks::cell(&mut Engine(d), args, s)
+}
+#[inline(never)]
+pub fn queue_push(target: &mut V, op: &str, item: V, d: usize, s: Span) -> Result<(), Flow> {
+    target.queue_push_in_place(&mut Engine(d), op, item, s)
+}
+#[inline(never)]
+pub fn update_part(part: &mut V, op: &str, args: Vec<V>, d: usize, s: Span) -> Result<(), Flow> {
+    part.update_in_place(&mut Engine(d), op, args, s)
+}
+// Scalars that the generated code computes natively (ADR 0231). The checked
+// type of a value says which literal it holds, and the operators have the
+// checks and messages of `Value::binary`.
+#[inline(always)]
+pub fn int_of(v: &V) -> i64 {
+    match v {
+        V::Lit(Literal::Int(x)) => *x,
+        _ => unreachable!("checked Int"),
+    }
+}
+#[inline(always)]
+pub fn float_of(v: &V) -> f64 {
+    match v {
+        V::Lit(Literal::Float(x)) => *x,
+        _ => unreachable!("checked F64"),
+    }
+}
+#[inline(always)]
+pub fn bool_of(v: &V) -> bool {
+    match v {
+        V::Lit(Literal::Bool(x)) => *x,
+        _ => unreachable!("checked Bool"),
+    }
+}
+#[inline(always)]
+pub fn char_of(v: &V) -> char {
+    match v {
+        V::Lit(Literal::Char(x)) => *x,
+        _ => unreachable!("checked Char"),
+    }
+}
+#[cold]
+#[inline(never)]
+pub fn int_overflow(s: Span) -> Diagnostic {
+    Diagnostic::new("SHK-R001", s, "integer overflow")
+}
+#[cold]
+#[inline(never)]
+pub fn division_by_zero(s: Span) -> Diagnostic {
+    Diagnostic::new("SHK-R002", s, "division by zero")
+}
+#[inline(always)]
+pub fn int_add(a: i64, b: i64, s: Span) -> Fallible<i64> {
+    match a.checked_add(b) {
+        Some(x) => Ok(x),
+        None => Err(int_overflow(s)),
+    }
+}
+#[inline(always)]
+pub fn int_sub(a: i64, b: i64, s: Span) -> Fallible<i64> {
+    match a.checked_sub(b) {
+        Some(x) => Ok(x),
+        None => Err(int_overflow(s)),
+    }
+}
+#[inline(always)]
+pub fn int_mul(a: i64, b: i64, s: Span) -> Fallible<i64> {
+    match a.checked_mul(b) {
+        Some(x) => Ok(x),
+        None => Err(int_overflow(s)),
+    }
+}
+#[inline(always)]
+pub fn int_div(a: i64, b: i64, s: Span) -> Fallible<i64> {
+    if b == 0 {
+        return Err(division_by_zero(s));
+    }
+    match a.checked_div(b) {
+        Some(x) => Ok(x),
+        None => Err(int_overflow(s)),
+    }
+}
+#[inline(always)]
+pub fn int_rem(a: i64, b: i64, s: Span) -> Fallible<i64> {
+    if b == 0 {
+        return Err(division_by_zero(s));
+    }
+    match a.checked_rem(b) {
+        Some(x) => Ok(x),
+        None => Err(int_overflow(s)),
+    }
+}
+#[inline]
+pub fn int_pow(a: i64, b: i64, s: Span) -> Fallible<i64> {
+    if b < 0 {
+        return Err(Diagnostic::new("SHK-R007", s, "negative integer exponent"));
+    }
+    checked_int_pow(a, b).ok_or_else(|| int_overflow(s))
+}
+#[inline(always)]
+pub fn int_shl(a: i64, b: i64, s: Span) -> Fallible<i64> {
+    match u32::try_from(b).ok().and_then(|n| a.checked_shl(n)) {
+        Some(x) => Ok(x),
+        None => Err(int_overflow(s)),
+    }
+}
+#[inline(always)]
+pub fn int_shr(a: i64, b: i64, s: Span) -> Fallible<i64> {
+    match u32::try_from(b).ok().and_then(|n| a.checked_shr(n)) {
+        Some(x) => Ok(x),
+        None => Err(int_overflow(s)),
+    }
+}
+/// `xs.len()` of an array or a vector.
+// `xs[i]` of an array of scalars as a Rust scalar, read from a packed
+// array's words without making the element a value first.
+macro_rules! scalar_at {
+    ($name:ident, $t:ty, $of:ident, $word:expr) => {
+        #[inline]
+        pub fn $name(v: &V, i: i64, s: Span) -> Fallible<$t> {
+            let V::Array(xs, _) = v else {
+                return Ok($of(&v.at(i, s)?));
+            };
+            let j = array::offset(i, xs.len(), s)?;
+            Ok(match xs {
+                array::Buffer::Packed(p) => $word(p.data[j]),
+                array::Buffer::Values(x) => $of(&x[j]),
+            })
+        }
+    };
+}
+scalar_at!(int_at, i64, int_of, |w: u64| w as i64);
+scalar_at!(float_at, f64, float_of, f64::from_bits);
+scalar_at!(bool_at, bool, bool_of, |w: u64| w != 0);
+scalar_at!(char_at, char, char_of, |w: u64| char::from_u32(w as u32).expect("packed char"));
+// `xs[i] = x` of an array of scalars, writing a packed array's word in
+// place as `Value::replace_item` does; any other array takes that path.
+macro_rules! scalar_put {
+    ($name:ident, $t:ty, $kind:ident, $word:expr, $lit:ident) => {
+        #[inline]
+        pub fn $name(v: &mut V, i: i64, x: $t, s: Span) -> Fallible<()> {
+            if let V::Array(array::Buffer::Packed(p), _) = v
+                && p.kind == array::Kind::$kind
+            {
+                let j = array::offset(i, p.data.len(), s)?;
+                array::Packed::write(p, j, $word(x));
+                return Ok(());
+            }
+            v.replace_item(i, V::Lit(Literal::$lit(x)), s)
+        }
+    };
+}
+scalar_put!(int_put, i64, Int, |x: i64| x as u64, Int);
+scalar_put!(float_put, f64, Float, f64::to_bits, Float);
+scalar_put!(bool_put, bool, Bool, u64::from, Bool);
+scalar_put!(char_put, char, Char, |c: char| u64::from(c as u32), Char);
+#[inline(always)]
+pub fn array_len(v: &V) -> i64 {
+    match v {
+        V::Array(xs, _) => xs.len() as i64,
+        _ => unreachable!("checked Array"),
+    }
+}
+#[inline(always)]
+pub fn int_neg(a: i64, s: Span) -> Fallible<i64> {
+    match a.checked_neg() {
+        Some(x) => Ok(x),
+        None => Err(int_overflow(s)),
+    }
+}
 pub fn decrease(value: i64, previous: Option<i64>, s: Span) -> Fallible<i64> {
     if value < 0 || previous.is_some_and(|n| value >= n) {
         return Err(Diagnostic::new("SHK-R004", s, "decreases failed"));

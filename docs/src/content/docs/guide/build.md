@@ -51,7 +51,7 @@ Wasm モジュールの呼び出しの深さの上限はインタプリタと同
 
 スカラー、単位付きの量（`Quantity[F64, Meter]` など。温度の目盛りを除く）、平らな配列、タプル、フィールドがこれらの値か別の構造体である構造体、範囲の `for` ループ、精度指定の `format`、配列の一括演算（`add`、`stencil2d` など）、変更しない値だけを捕捉するクロージャーで書かれたプログラムは、値を箱詰めしない速い経路（direct）でネイティブコードになります。クロージャーは `let` で束縛するか、`fn(Int, Int) -> F64` のような関数型の引数に渡す使い方が対象です。名前付き関数も値として渡せます。関数からクロージャーを返す場合や、配列や構造体にクロージャーを入れる場合は完全な実行時の経路になります。
 
-このほか、構造体の `impl` に書いたメソッド（`p.step(dt)`、`P { x: v, ..self }`）と関連関数、範囲・配列・`Map`・`Set` から始まるイテレータの連鎖（`map`・`filter`・`take`・`skip`・`enumerate` などと `collect`・`count`・`sum`・`fold`・`any`・`all`）、`sorted`・`join`・`split`、`Option`・`Result`・`?`・`match`、`return`・`break`・`continue`（ラベル付きを含む）、キーが `Int`・`Bool`・`Char`・`String` の `Map`・`Set`、複合値の `println` も速い経路に入ります。列挙型、ジェネリック関数、契約、ジェネレータと非同期関数、`String` の `len` は対象外です。それ以外の構文が 1 つでもあると、プログラム全体が完全な実行時の経路になります。`--explain` を付けると、どちらになったかと、外れた原因の位置を示します。`--target wasm` も同じ速い経路を使い、`--explain` を付けられます。
+このほか、構造体の `impl` に書いたメソッド（`p.step(dt)`、`P { x: v, ..self }`）と関連関数、範囲・配列・`Map`・`Set` から始まるイテレータの連鎖（`map`・`filter`・`take`・`skip`・`enumerate` などと `collect`・`count`・`sum`・`fold`・`any`・`all`）、`sorted`・`join`・`split`、`Option`・`Result`・`?`・`match`、`return`・`break`・`continue`（ラベル付きを含む）、キーが `Int`・`Bool`・`Char`・`String` の `Map`・`Set`、`Array.filled`、シフト演算子 `<<`・`>>`、複合値の `println` も速い経路に入ります。列挙型、ジェネリック関数、契約、ジェネレータと非同期関数、`String` の `len` は対象外です。それ以外の構文が 1 つでもあると、プログラム全体が完全な実行時の経路になります。`--explain` を付けると、どちらになったかと、外れた原因の位置を示します。`--target wasm` も同じ速い経路を使い、`--explain` を付けられます。
 
 ```sh
 shiki build square.shiki --target native --explain -o square
@@ -97,24 +97,24 @@ copies.shiki:3:12: note[SHK-B005]: xs.push(..) copies 'xs' instead of updating i
 SHIKI_BUILD_CACHE=off shiki build square.shiki --target native -o square
 ```
 
-この再利用は rustc だけで作れる実行ファイルが対象です。`shiki run`、Cargo が必要なプログラム、他言語のバインディング、Wasm、MIR は従来どおりビルドします。
+この再利用は rustc だけで作れる実行ファイルと、Cargo の依存を使い、下のライブラリにリンクした実行ファイルが対象です。`shiki run`、ライブラリにリンクできなかった Cargo の依存を使うプログラム、他言語のバインディング、Wasm、MIR は従来どおりビルドします。
 
 ## 完全な実行時の経路のライブラリ
 
-完全な実行時の経路になるプログラムは、プログラムによらない汎用ランタイムの部分を、最適化した Rust のライブラリ（rlib）として一度だけビルドし、ビルドの記録と同じキャッシュディレクトリの `runtime-v1`（Linux では通常 `~/.cache/shiki/runtime-v1`）に保存します。以後のビルドではプログラムの部分だけをコンパイルしてこのライブラリにリンクするので、ビルドは約 1 秒になり、実行も速くなります。`shiki run` と `shiki build` の `--target native` と `--target wasm` が対象で、出力、実行時エラー、深さの上限は変わりません（[ADR 0220](https://github.com/ks250206/shiki-lang/blob/main/specification/0220-optimized-runtime-library.md)）。
+完全な実行時の経路になるプログラムは、プログラムによらない汎用ランタイムの部分を、最適化した Rust のライブラリ（rlib）として一度だけビルドし、ビルドの記録と同じキャッシュディレクトリの `runtime-v1`（Linux では通常 `~/.cache/shiki/runtime-v1`）に保存します。以後のビルドではプログラムの部分だけを最適化レベル 1 でコンパイルしてこのライブラリにリンクするので、小さなプログラムのビルドは約 1 秒になり、実行も速くなります。`Int`・`F64`・`Bool`・`Char` の局所変数と演算、範囲とスカラーの配列の `for` ループ、スカラーの配列の要素の読み書きは、値を箱詰めせずに計算します。`shiki run` と `shiki build` の `--target native` と `--target wasm` が対象で、出力、実行時エラー、深さの上限は変わりません（[ADR 0220](https://github.com/ks250206/shiki-lang/blob/main/specification/0220-optimized-runtime-library.md)・[ADR 0231](https://github.com/ks250206/shiki-lang/blob/main/specification/0231-full-runtime-scalar-code.md)）。
 
-ライブラリはターゲットごとに 1 つ（約 16 MB）で、最初の 1 回は作るのに 20 秒ほどかかります。Shiki や `rustc` を更新すると作り直します。同時に動くほかのビルドはライブラリを待たず、従来どおりの方法でビルドします。ファイル、OS の乱数（`Random.bytes` など）、環境変数、TOML・YAML・正規表現など Cargo の依存を使うプログラム、`--target mir`、他言語のバインディングは従来どおりビルドします。
+ライブラリは、ターゲットと、プログラムが使う Cargo の依存の組（ファイル、OS の乱数（`Random.bytes` など）、環境変数、TOML・YAML・正規表現など）ごとに 1 つです。Cargo の依存を使わないライブラリは約 16 MB で、最初の 1 回は作るのに 20 秒ほどかかります。Cargo の依存を使うライブラリは `shiki runtime fetch` で用意した依存と一緒に Cargo でビルドし、依存のライブラリも保存します（ファイル・バイナリ・正規表現の組で約 30 秒、約 64 MB）。Shiki や `rustc`・`cargo` を更新すると作り直し、ほかの版や組のライブラリは新しい順に 8 個まで残します。同時に動くほかのビルドはライブラリを待たず、従来どおりの方法でビルドします。`--target mir` と他言語のバインディングは従来どおりビルドします（[ADR 0230](https://github.com/ks250206/shiki-lang/blob/main/specification/0230-runtime-libraries-for-cargo-features.md)）。
 
 キャッシュからコンパイル済みのコードを読み込むのはこのライブラリだけなので、次の場合にだけ使います。
 
 - Unix では、`runtime-v1` とその中のディレクトリを現在のユーザーが所有し、ほかのユーザーが書き込めない（作るときは `0700`）。Windows では `%LOCALAPPDATA%` のユーザーごとの権限に任せます。
-- ライブラリの SHA-256 が、作ったときに保存した値と一致する。ビルドは照合した内容の写しを使います。
+- ライブラリと、Cargo の依存のライブラリの SHA-256 が、作ったときに保存した値と一致する。ビルドは照合した内容の写しを使います。
 
 条件を満たさないときもビルドは失敗せず、従来どおりの方法でビルドします。壊れたライブラリは作り直しますが、ほかのユーザーが書き込める `runtime-v1` には何も書きません。ハッシュは壊れたファイルを見つけるためのもので、同じユーザーとして動くプログラムによる差し替えは防げません。`SHIKI_BUILD_CACHE` に共有のディレクトリを指定しないでください。ライブラリを使わないときは `SHIKI_BUILD_CACHE=off` を指定します。
 
 ## 中間表現を調べる
 
-`shiki build square.shiki --target mir -o square.mir` で、`--target native` が実際にコンパイルするコードの制御フローと値の受け渡しを読めます。プログラムが直接経路に収まれば直接経路のコードを、収まらなければ汎用ランタイムを使うコードを、ネイティブと同じ最適化レベルで出力します。汎用ランタイムを使うコードは、上のライブラリを使わない 1 つのクレートとして出力します。どちらになるかは `shiki build square.shiki --target native --explain` で確かめられます。MIR の表記は Rust のバージョンによって変わります。
+`shiki build square.shiki --target mir -o square.mir` で、`--target native` が実際にコンパイルするコードの制御フローと値の受け渡しを読めます。プログラムが直接経路に収まれば直接経路のコードをネイティブと同じ最適化レベルで出力し、収まらなければ汎用ランタイムを使うコードを、上のライブラリを使わない最適化なしの 1 つのクレートとして出力します。どちらになるかは `shiki build square.shiki --target native --explain` で確かめられます。MIR の表記は Rust のバージョンによって変わります。
 
 ## 画像・日時・TOML・YAML を含むプログラム
 
