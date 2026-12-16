@@ -517,8 +517,10 @@ fn compare_execution_and_trap_spans() {
         "std-time-zones",
         "std-regex-engine",
         "std-regex-json",
-        // Literal braces and error reasons (ADR 0212).
+        // Literal braces and error reasons (ADR 0212) and Task.all worker
+        // patterns (ADR 0213).
         "std-regex-braces",
+        "task-all-patterns",
         "std-hash-digests",
         "tensor-factorizations",
         "std-linalg-dense",

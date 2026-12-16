@@ -166,15 +166,24 @@ impl Vm<'_> {
                 job: Job::Apply(worker.clone(), vec![item]),
             }),
             Value::Closure(c, captures, _) => {
-                let ExprKind::Block(_, Some(task)) = &c.body.kind else {
+                let Some((destructure, task)) = crate::check::worker_body(c) else {
                     unreachable!("checked worker closure")
                 };
-                let mut env: Env = Vec::with_capacity(2);
+                let mut env: Env = Vec::with_capacity(3);
                 if !captures.is_empty() {
                     env.push(ScopeFrame::shared(Arc::clone(captures)));
                 }
                 env.push(ScopeFrame::Args(Names::Closure(Arc::clone(c)), vec![item]));
-                match self.prepare(task, &mut env) {
+                // A pattern parameter binds its names first (ADR 0213).
+                let bound = if destructure.is_empty() {
+                    Ok(())
+                } else {
+                    env.push(ScopeFrame::new());
+                    destructure
+                        .iter()
+                        .try_for_each(|stmt| self.statement(stmt, &mut env))
+                };
+                match bound.and_then(|()| self.prepare(task, &mut env)) {
                     Ok(task) => Ok(task),
                     Err(Exit::Trap(error)) => Err(error),
                     Err(_) => unreachable!("checked worker closure"),

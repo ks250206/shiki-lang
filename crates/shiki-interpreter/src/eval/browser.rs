@@ -212,7 +212,9 @@ impl<'a> Vm<'a> {
                                         )
                                     }
                                     Value::Closure(c, captured, _) => {
-                                        let ExprKind::Block(_, Some(task)) = &c.body.kind else {
+                                        let Some((destructure, task)) =
+                                            crate::check::worker_body(&c)
+                                        else {
                                             unreachable!("checked worker closure")
                                         };
                                         let mut env: Env = vec![
@@ -222,6 +224,21 @@ impl<'a> Vm<'a> {
                                                 vec![item],
                                             ),
                                         ];
+                                        // A pattern parameter binds its
+                                        // names first (ADR 0213).
+                                        if !destructure.is_empty() {
+                                            env.push(ScopeFrame::new());
+                                        }
+                                        for stmt in destructure {
+                                            if let Err(exit) =
+                                                vm.async_statement(stmt, &mut env).await
+                                            {
+                                                let Exit::Trap(error) = exit else {
+                                                    unreachable!("checked worker closure")
+                                                };
+                                                return Err(error);
+                                            }
+                                        }
                                         match vm.prepare(task, &mut env).await {
                                             Ok(job) => job,
                                             Err(Exit::Trap(error)) => return Err(error),

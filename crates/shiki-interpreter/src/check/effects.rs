@@ -186,6 +186,38 @@ impl Checker<'_> {
         Ok(ty)
     }
 
+    /// Bind a worker closure's pattern parameters (ADR 0213): each
+    /// statement is `let pattern = param$i` or `let mut x = x`, which the
+    /// parser wrote, and is checked as in the body of any other closure
+    /// with a pattern parameter (ADR 0118).
+    fn worker_destructure(&mut self, statements: &[Statement]) -> Fallible<()> {
+        for stmt in statements {
+            match stmt {
+                Statement::Bind(pattern, _, value) => {
+                    let ty = self.expr(value)?;
+                    self.bind_pattern(pattern, &ty)?;
+                    coverage::irrefutable(
+                        self.globals,
+                        self.literals,
+                        pattern,
+                        "let pattern must match every value; handle the other cases with let-else (`let pattern = value else { return }`) or match",
+                    )?;
+                }
+                Statement::Let {
+                    mutable,
+                    name,
+                    value,
+                    ..
+                } => {
+                    let ty = self.expr(value)?;
+                    self.bind(name, ty, *mutable);
+                }
+                _ => unreachable!("worker_body accepts only destructuring statements"),
+            }
+        }
+        Ok(())
+    }
+
     /// The worker of `Task.all` written as a closure literal (ADR 0170):
     /// `fn(x) { work(x, k) }`. Its body is one task expression, as one
     /// argument of `Task.join` would be, checked in the caller's effect row.
@@ -212,12 +244,11 @@ impl Checker<'_> {
                 "a Task.all worker closure has no effects clause: the effects of the task it names count for the caller",
             ));
         }
-        let task = match &c.body.kind {
-            ExprKind::Block(statements, Some(task))
-                if statements.is_empty()
-                    && matches!(Self::task_target(task).kind, ExprKind::Call(..)) =>
+        let (destructure, task) = match super::worker_body(c) {
+            Some((statements, task))
+                if matches!(Self::task_target(task).kind, ExprKind::Call(..)) =>
             {
-                task
+                (statements, task)
             }
             _ => {
                 return Err(Diagnostic::new("SHK-E002", c.body.span, TASK_ALL_WORKER));
@@ -238,6 +269,7 @@ impl Checker<'_> {
         let result = ty.and_then(|ty| {
             self.inf.unify(item, &ty, param.span)?;
             self.bind(param, ty, false);
+            self.worker_destructure(destructure)?;
             self.worker(task, handlers)
         });
         self.task_closure = task_closure;

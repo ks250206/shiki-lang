@@ -2312,7 +2312,7 @@ impl Lower<'_> {
                 );
             }
             ExprKind::Closure(c) => {
-                let ExprKind::Block(_, Some(body)) = &c.body.kind else {
+                let Some((destructure, body)) = shiki_interpreter::worker_body(c) else {
                     unreachable!("checked worker closure")
                 };
                 let saved = self.locals.clone();
@@ -2321,6 +2321,10 @@ impl Lower<'_> {
                 self.module
                     .line(args[2].span, format!("const {worker} = ({param}) => {{"));
                 self.unbox_params(c.params.iter().map(|(n, t)| (n, t.as_ref())));
+                // A pattern parameter binds its names first (ADR 0213).
+                for st in destructure {
+                    self.statement(st)?;
+                }
                 // The inputs' types give a channel message its shape.
                 let job = self.job(body)?;
                 self.module.line(body.span, format!("return {job}; }};"));

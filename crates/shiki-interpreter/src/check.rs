@@ -2335,6 +2335,38 @@ pub fn handler_shape(base: &Expr, method: &Name) -> bool {
         && matches!(&base.kind, ExprKind::Var(op) if op.text.starts_with(char::is_uppercase))
 }
 
+/// The body of a `Task.all` worker closure: the statements that destructure
+/// a pattern parameter (`fn((a, b)) { work(a, b) }`, ADR 0213) and the one
+/// expression that names the task. The parser writes a pattern parameter as
+/// `let pattern = param$i` (plus `let mut x = x` for each `mut x`) in front
+/// of the written body, which a program cannot spell itself.
+pub fn worker_body(c: &Closure) -> Option<(&[Statement], &Expr)> {
+    let ExprKind::Block(statements, Some(tail)) = &c.body.kind else {
+        return None;
+    };
+    if statements.is_empty() {
+        return Some((statements, tail));
+    }
+    let destructures = statements.iter().all(|s| match s {
+        Statement::Bind(_, None, value) => {
+            matches!(&value.kind, ExprKind::Var(n) if n.text.starts_with("param$"))
+        }
+        Statement::Let {
+            mutable: true,
+            name,
+            annotation: None,
+            value,
+        } => matches!(&value.kind, ExprKind::Var(n) if n.text == name.text),
+        _ => false,
+    });
+    match &tail.kind {
+        ExprKind::Block(inner, Some(task)) if destructures && inner.is_empty() => {
+            Some((statements, task))
+        }
+        _ => None,
+    }
+}
+
 impl Checker<'_> {
     /// Append a close-name suggestion to an unknown-name diagnostic for `n`.
     /// Other diagnostics pass through unchanged.

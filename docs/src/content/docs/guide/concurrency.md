@@ -151,6 +151,7 @@ async fn main() effects { Async, Console } {
 
 - クロージャーは組ごとに、その組を始める直前に要素の順で呼ばれ、呼び出しの引数を評価します。引数の評価は `Task.all` を待っているタスクで行い、`Task.join` の引数と同じく、タスクの開始前に済みます。
 - 呼び出すタスクの効果は呼び出し元で宣言します。クロージャーに `effects` は書きません。
+- 要素がタプルや構造体なら、ほかのクロージャーと同じく引数にパターンを書けます。`fn((id, size)) { fetch(id, size) }` は各要素を分解してから呼び出しの引数を評価します（[ADR 0213](https://github.com/ks250206/shiki-lang/blob/main/specification/0213-task-all-worker-patterns.md)）。
 - 本体に書けるのは `Task.join` の引数に書けるタスク1つだけです。文を並べる、同期関数を呼ぶ、`await`・`?`・`return` を使うと `SHK-E002` または `SHK-T005` で拒否されます。前処理が必要なら、それも呼び出す `async fn` の中に書きます。
 - 取り込む値はタスク間で移動できる [`Send`](../transfer/) の型に限ります。関数や `Cell` は取り込めません。
 - クロージャーを変数に入れてから渡すことはできません。保留中のタスクを値として持ち歩けないためです（[ADR 0170](https://github.com/ks250206/shiki-lang/blob/main/specification/0170-task-all-worker-closures.md)）。変数に入れて使い回すワーカーや、文を並べるワーカーは、次の節の[非同期クロージャー](#値を取り込む非同期の関数)で書きます。

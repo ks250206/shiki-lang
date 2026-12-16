@@ -125,8 +125,8 @@ Limits and gaps:
 - Fixed by ADR 0212: `std.regex` rejected `{{(.*?)}}` and its error did not
   say why. A `{` that cannot start a counted repetition is now a literal, as in
   RE2, and errors name the parser's reason.
-- A closure passed to `Task.all` cannot destructure a tuple parameter, and the
-  error message does not point at the parameter.
+- Fixed by ADR 0213: a closure passed to `Task.all` could not destructure a
+  tuple parameter (`fn((a, b)) { work(a, b) }`).
 - `--explain` reports copies that do not happen (SHK-B005, for example
   `xs[0] = true` after `let mut xs = Array.filled(n, false)` "shares its value
   with 'n'").

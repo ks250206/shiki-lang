@@ -1036,7 +1036,7 @@ impl Lower<'_> {
         let limit = self.expr(&args[1]);
         let worker = match &args[2].kind {
             ExprKind::Closure(c) if !c.effects.async_callback => {
-                let ExprKind::Block(_, Some(body)) = &c.body.kind else {
+                let Some((destructure, body)) = crate::check::worker_body(c) else {
                     unreachable!("checked worker closure")
                 };
                 let saved = std::mem::take(&mut self.locals);
@@ -1058,11 +1058,13 @@ impl Lower<'_> {
                 }
                 let param = self.bind(&c.params[0].0);
                 let mode = std::mem::replace(&mut self.mode, Mode::Sync);
+                // A pattern parameter binds its names first (ADR 0213).
+                let bindings: String = destructure.iter().map(|s| self.stmt(s)).collect();
                 let job = self.task(body);
                 self.mode = mode;
                 self.locals = saved;
                 format!(
-                    "{{let cap=Captures::from([{captures}]);move|item:V|{{let cap=&cap;{reads}let mut {param}=item;std::future::ready(prepared((||->Result<portable::Job<'static>,Flow>{{Ok({job})}})()))}}}}"
+                    "{{let cap=Captures::from([{captures}]);move|item:V|{{let cap=&cap;{reads}let mut {param}=item;std::future::ready(prepared((||->Result<portable::Job<'static>,Flow>{{{bindings}Ok({job})}})()))}}}}"
                 )
             }
             // An async closure is a worker like a named one (ADR 0199).
