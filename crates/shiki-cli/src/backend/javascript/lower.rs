@@ -285,6 +285,13 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
             lower.module.code.push_str(file);
         }
     }
+    // Zone-aware std.time primitives carry the bundled IANA data.
+    if ["strftime", "strptime", "format", "resolve", "parts"]
+        .iter()
+        .any(|op| lower.module.code.contains(&format!("calendarOp(\"Calendar.{op}")))
+    {
+        lower.module.code.push_str(&super::tzdata::module());
+    }
     // Exact records reach the runtime's operators, so std.exact brings its
     // arithmetic along whether or not a primitive is called.
     if program
@@ -2174,7 +2181,7 @@ impl Lower<'_> {
         match n.text.as_str() {
             "Fs.read_text" | "Fs.read_bytes" | "Fs.list" | "Fs.write_text" | "Fs.write_bytes"
             | "Fs.replace_text" | "Fs.replace_bytes" | "Fs.create_dir" | "Http.get"
-            | "Cli.args" | "Task.sleep" => {
+            | "Cli.args" | "Task.sleep" | "Clock.now_millis" | "Clock.monotonic_nanos" => {
                 self.host = true;
                 Ok(format!(
                     "hostTask.bind(null, {}, {})",

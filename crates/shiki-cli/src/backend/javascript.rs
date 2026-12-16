@@ -2,6 +2,7 @@
 //! import. Source maps are generated at the same time as the executable lines.
 mod bindings;
 mod lower;
+mod tzdata;
 
 use super::{err, io, run_child};
 use serde_json::json;

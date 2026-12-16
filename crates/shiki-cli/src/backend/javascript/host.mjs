@@ -280,6 +280,7 @@ async function replaceFile(host, op, raw, value) {
   }
 }
 
+let hostMonotonicStart;
 async function hostTask(op, span, ctx, ...args) {
   check(ctx, span);
   let value;
@@ -287,6 +288,9 @@ async function hostTask(op, span, ctx, ...args) {
     // A deadline or a winning sibling aborts the request (ADR 0172).
     if (op === "Http.get") value = await interruptible(ctx, signal => httpGet(ctx.host, args[0], args[1], signal));
     else if (op === "Cli.args") value = ctx.host?.args ?? array([], span);
+    else if (op === "Clock.now_millis") value = BigInt(Date.now());
+    // Nanoseconds since the first reading, as the interpreter counts them.
+    else if (op === "Clock.monotonic_nanos") value = BigInt(Math.floor((clock() - (hostMonotonicStart ??= clock())) * 1e6));
     else if (op === "Task.sleep") {
       if (args[0] < 0n) throw new Error("negative duration");
       const limit = Math.max(10000, ctx.host?.timeout_ms ?? 10000);

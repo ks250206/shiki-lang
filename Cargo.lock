@@ -2452,6 +2452,7 @@ name = "shiki-cli"
 version = "1.44.0-dev"
 dependencies = [
  "aws-lc-rs",
+ "jiff-tzdb",
  "lsp-server",
  "pathdiff",
  "semver",
