@@ -26,15 +26,22 @@ pub(crate) fn output_parent(path: &Path) -> Fallible<&Path> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    if parent.is_dir() {
-        Ok(parent)
-    } else {
-        Err(err(format!(
+    if !parent.is_dir() {
+        return Err(err(format!(
             "cannot write {}: directory {} does not exist",
             path.display(),
             parent.display()
-        )))
+        )));
     }
+    // The staged file is renamed over the output, which would replace a
+    // device such as /dev/null, a FIFO or a directory with a regular file.
+    if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
+        return Err(err(format!(
+            "cannot write {}: not a regular file",
+            path.display()
+        )));
+    }
+    Ok(parent)
 }
 
 /// Write failures name the requested output, not the staging file.
