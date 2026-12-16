@@ -1,0 +1,85 @@
+// `Random.bytes` and `Uuid.v4` of native and WASI programs (ADR 0188).
+// The operating system's entropy (WASI random_get in a WASI module) under
+// the interpreter's grant, limits and messages.
+mod entropy {
+    use crate::value::Value;
+    use shiki_syntax::{Literal, Span};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static GRANTED: AtomicBool = AtomicBool::new(false);
+
+    fn granted(path: &str) -> Result<bool, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let policy: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        match policy.get("random") {
+            None => Ok(false),
+            Some(serde_json::Value::Bool(granted)) => Ok(*granted),
+            Some(_) => Err("random: expected a boolean".into()),
+        }
+    }
+
+    /// Read `"random": true` from `program --policy FILE [--]`, as the
+    /// file grants are read. Without it every draw is denied, as in the
+    /// interpreter.
+    pub(super) fn grant() {
+        let args: Vec<_> = std::env::args_os().skip(1).take(2).collect();
+        if args.first().and_then(|a| a.to_str()) != Some("--policy") {
+            return;
+        }
+        let Some(path) = args.get(1).and_then(|p| p.to_str()) else {
+            eprintln!("error: missing policy file");
+            std::process::exit(2)
+        };
+        match granted(path) {
+            Ok(granted) => GRANTED.store(granted, Ordering::Relaxed),
+            Err(e) => {
+                eprintln!("error: invalid policy: {e}");
+                std::process::exit(2)
+            }
+        }
+    }
+
+    fn draw(name: &str, args: &[Value]) -> Result<Value, String> {
+        if !GRANTED.load(Ordering::Relaxed) {
+            return Err(format!("permission denied: {name}"));
+        }
+        if name == "Uuid.v4" {
+            let mut b = [0u8; 16];
+            getrandom::getrandom(&mut b).map_err(|_| "OS entropy unavailable")?;
+            // Version 4 and the RFC 4122 variant, as the uuid crate sets them.
+            b[6] = (b[6] & 0x0f) | 0x40;
+            b[8] = (b[8] & 0x3f) | 0x80;
+            let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+            let text = format!(
+                "{}-{}-{}-{}-{}",
+                &hex[0..8],
+                &hex[8..12],
+                &hex[12..16],
+                &hex[16..20],
+                &hex[20..32]
+            );
+            return Ok(Value::Lit(Literal::String(text.into())));
+        }
+        let count = usize::try_from(args[0].integer())
+            .ok()
+            .filter(|n| *n <= 65_536)
+            .ok_or("expected a random byte count of 0..65536")?;
+        let mut data = vec![0u8; count];
+        getrandom::getrandom(&mut data).map_err(|_| "OS entropy unavailable")?;
+        let value = Value::packed_bytes(&data);
+        data.fill(0);
+        Ok(value)
+    }
+
+    pub(super) fn random(name: &str, args: Vec<Value>, span: Span) -> crate::portable::Job<'static> {
+        let name = name.to_owned();
+        Box::pin(async move {
+            crate::portable::check(span)?;
+            match draw(&name, &args) {
+                Ok(v) => Value::variant("Ok", vec![v], span),
+                Err(e) => Value::variant("Err", vec![Value::Lit(Literal::String(e.into()))], span),
+            }
+        })
+    }
+}

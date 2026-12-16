@@ -983,6 +983,7 @@ dependencies = [
  "ed25519-dalek",
  "encoding_rs",
  "flate2",
+ "getrandom",
  "hex",
  "hkdf",
  "hmac",

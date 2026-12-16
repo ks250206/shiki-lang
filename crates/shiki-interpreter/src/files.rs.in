@@ -68,6 +68,9 @@ mod host {
         modify_root: Option<std::path::PathBuf>,
         files: Option<files::Grant>,
         file_limit: Option<usize>,
+        // Read by the `entropy` module (ADR 0188).
+        #[allow(dead_code)]
+        random: Option<bool>,
     }
 
     struct Grants {

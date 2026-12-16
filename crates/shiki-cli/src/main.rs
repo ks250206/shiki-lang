@@ -710,17 +710,18 @@ fn command() -> ExitCode {
     {
         return usage_error("--explain is only supported by shiki build --target native or wasm");
     }
-    // A native program takes its file grants from the policy (ADR 0183).
+    // A native program takes its file grants from the policy (ADR 0183),
+    // and native and WASI programs their random grant (ADR 0188).
     let first = positional.first().map(String::as_str);
     if policy_file.is_some()
         && !matches!(
             (first, target.as_deref()),
             (Some("run" | "profile"), None | Some("interpreter" | "js"))
-                | (Some("run"), Some("native"))
+                | (Some("run"), Some("native" | "wasm"))
         )
     {
         return usage_error(
-            "--policy is only supported by shiki run and shiki profile on the interpreter and js targets, and by shiki run --target native",
+            "--policy is only supported by shiki run and shiki profile on the interpreter and js targets, and by shiki run --target native or wasm",
         );
     }
     #[cfg(not(target_family = "wasm"))]
@@ -1951,11 +1952,11 @@ fn execute(
         if explain {
             explain_native(&checked, sources, target.unwrap_or("native"), json)?;
         }
-        // The interpreter's checks of the policy, and only the file grants
-        // a native program takes (ADR 0183).
+        // The interpreter's checks of the policy, and only the grants a
+        // native or WASI program takes (ADR 0183, ADR 0188).
         #[cfg(not(target_family = "wasm"))]
         if let Some(p) = policy_file
-            && let Err(e) = backend::native_policy(p)
+            && let Err(e) = backend::native_policy(p, target.unwrap_or("native"))
         {
             let d = Diagnostic::new("SHK-I005", Span::default(), e);
             return Ok(report(p, "", d, json));

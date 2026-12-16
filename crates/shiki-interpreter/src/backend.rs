@@ -261,7 +261,7 @@ impl Checked<'_> {
                 .unwrap();
             }
             for name in &self.runtime {
-                if *name == "files" {
+                if matches!(*name, "files" | "entropy") {
                     continue;
                 }
                 if *name == "cnn" {
@@ -294,6 +294,10 @@ impl Checked<'_> {
             out.push_str("}\n");
         }
         out.push_str(include_str!("compiled.rs.in"));
+        let entropy = self.runtime.contains("entropy");
+        if entropy {
+            out.push_str(include_str!("entropy.rs.in"));
+        }
         let mut funcs = String::new();
         let mut tasks = String::new();
         let mut producers = String::new();
@@ -458,10 +462,18 @@ fn stack_trap(site: Span) -> ! {
         .unwrap();
         // The file grants of `--policy FILE`, and the temporary entries the
         // program leaves, removed when it ends (ADR 0183).
+        // The random grant of the same policy (ADR 0188).
+        let grant = match (files, entropy) {
+            (true, true) => "host::grant();entropy::grant()",
+            (true, false) => "host::grant()",
+            (false, true) => "entropy::grant()",
+            (false, false) => "",
+        };
+        writeln!(out, "fn grant_files(){{{grant}}}").unwrap();
         if files {
-            out.push_str("fn grant_files(){host::grant()}\nfn release_files(){host::release()}\n");
+            out.push_str("fn release_files(){host::release()}\n");
         } else {
-            out.push_str("fn grant_files(){}\nfn release_files(){}\n");
+            out.push_str("fn release_files(){}\n");
         }
         let sig = &self.globals.functions[main];
         if sig.function.asynchronous {
@@ -763,6 +775,18 @@ impl Lower<'_> {
                     && !self.locals.contains(name) =>
                 {
                     format!("hosted({name:?},{},d,{span:?},answered)", self.args(args))
+                }
+                // OS entropy under the policy's grant (ADR 0188). A handler
+                // in scope when the task starts still answers first.
+                "Random.bytes" | "Uuid.v4"
+                    if self.checked.runtime.contains("entropy")
+                        && !self.checked.globals.functions.contains_key(name)
+                        && !self.locals.contains(name) =>
+                {
+                    format!(
+                        "hosted({name:?},{},d,{span:?},entropy::random)",
+                        self.args(args)
+                    )
                 }
                 // File access of native programs (ADR 0183). `Io` streams
                 // over files stay with the interpreter.

@@ -2226,6 +2226,64 @@ fn main() effects { Console } {
     );
 }
 
+/// Random.bytes and Uuid.v4 draw OS entropy on native and WASI programs
+/// under the interpreter's random grant, with its limits and messages
+/// (ADR 0188). The values differ between runs; the fixture prints their
+/// shape.
+#[test]
+#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
+fn native_and_wasm_random_grants_match_the_interpreter() {
+    let program = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/random.shiki");
+    let dir = tempdir().unwrap();
+    let run = |target: &str, policy: Option<&str>| {
+        let mut args = vec!["run", program, "--target", target];
+        let file = dir.path().join("policy.json");
+        if let Some(policy) = policy {
+            fs::write(&file, policy).unwrap();
+            args.extend(["--policy", file.to_str().unwrap()]);
+        }
+        cli(&args)
+    };
+    for policy in [Some(r#"{"random": true}"#), Some("{}"), None] {
+        let reference = run("interpreter", policy);
+        for target in ["native", "wasm"] {
+            let out = run(target, policy);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&reference.stdout),
+                "{target} {policy:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.stderr, reference.stderr, "{target} {policy:?}");
+            assert_eq!(
+                out.status.code(),
+                reference.status.code(),
+                "{target} {policy:?}"
+            );
+        }
+    }
+    let granted = run("native", Some(r#"{"random": true}"#));
+    assert!(granted.status.success());
+    assert!(
+        String::from_utf8_lossy(&granted.stdout)
+            .ends_with("36\nSome('4')\nSome(true)\n4\ntrue\ntrue\n")
+    );
+    // A WASI program takes no file grants, and a grant must be a boolean.
+    let wasm = run("wasm", Some(r#"{"random": true, "read_root": "."}"#));
+    let stderr = String::from_utf8_lossy(&wasm.stderr);
+    assert!(stderr.contains("SHK-I005"), "{stderr}");
+    assert!(
+        stderr.contains("WASM programs take only random, not read_root"),
+        "{stderr}"
+    );
+    let native = run("native", Some(r#"{"random": 1}"#));
+    let stderr = String::from_utf8_lossy(&native.stderr);
+    assert!(
+        !native.status.success() && stderr.contains("SHK-I005"),
+        "{stderr}"
+    );
+}
+
 /// Native programs reach files through the interpreter's file host:
 /// the same policy keys, sandbox checks and error texts (ADR 0183).
 #[test]
