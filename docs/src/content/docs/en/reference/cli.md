@@ -1,0 +1,57 @@
+---
+title: CLI Commands & Diagnostics Reference
+description: Complete command reference, flags, exit codes, JSON diagnostics, environment variables, and SHK-* diagnostic codes.
+---
+
+## Commands Quick Reference
+
+| Command | Description |
+| :--- | :--- |
+| `shiki new NAME [--lib]` / `shiki init [--name NAME]` | Create or initialize a Shiki package |
+| `shiki check [PATH] [--all] [--policy FILE] [--profile strict] [--watch]` | Static type, effect, contract, and SQL policy checking |
+| `shiki run [PATH] [--target interpreter\|native\|wasm\|js\|gpu] [--policy FILE] [--watch] [-- ARGS...]` | Check and execute `main` (including optional GPU tensor execution) |
+| `shiki build PATH --target TARGET [--bindings LANG] [--explain] [-o OUT]` | Build Native, WASI Wasm, JS/TS, Browser, Component, WIT, MIR, or Python/Rust/C# FFI |
+| `shiki test [PATH] [--filter TEXT] [--failed] [-u] [--watch] [--timeout-ms N] [--coverage-lcov FILE] [--junit FILE] [--no-capture]` | Run `@test` functions with snapshots, LCOV coverage, and JUnit XML |
+| `shiki fmt [PATH] [--check] [--stdout]` | Canonical code formatter |
+| `shiki lint [PATH] [--fix]` | Static lint checks (`SHK-W001`–`W009`) and auto-formatting |
+| `shiki doc [PATH] [--format json]` | Generate Markdown/JSON API documentation (`pub` items & associated constants) |
+| `shiki repl` / `shiki lsp` / `shiki mcp` | Interactive REPL, Language Server, and Model Context Protocol server |
+| `shiki notebook FILE [serve \| --html \| --ipynb]` | Reactive notebook execution & export |
+| `shiki prove FILE` / `shiki kernel FILE` / `shiki model JSON` | SMT verification (Z3/cvc5), equality proof kernel, finite-state model checker |
+| `shiki debug FILE --interactive [--break LINE]` | Interactive step debugger |
+| `shiki bench FILE` / `shiki profile FILE` | Latency benchmarking & allocation profiling |
+| `shiki add` / `remove` / `lock` / `update` / `publish` / `mirror` / `sbom` | Dependency, lockfile, registry, and CycloneDX SBOM management |
+| `shiki runtime fetch` | Pre-fetch locked portable runtime dependencies for AOT builds |
+| `shiki doctor [--format json]` | List enabled features and external toolchain availability |
+| `shiki compat [--against FILE]` / `shiki abi` | Edition 2026 compatibility & ABI verification |
+| `shiki explain CODE` | Show detailed explanation and fix guidance for a diagnostic code |
+
+## Diagnostic Code Families
+
+| Code Range | Category |
+| :--- | :--- |
+| `SHK-L001`–`L002` | Lexer errors (unterminated strings/escapes, out-of-range numeric literals) |
+| `SHK-P001` | Parser syntax errors (brackets, separators, unsupported visibility modifiers) |
+| `SHK-N001`–`N005` | Name resolution, duplicate declarations, uppercase variant rule, privacy/`pub(pkg)` violations, notebook cycles |
+| `SHK-T001`–`T015` | Type mismatches, arity, inference annotations, mutability, `?` conversion, trait bounds/coherence, `@serde`, invariants, affine moves, `@no_alloc`, discarded pure values |
+| `SHK-M001`–`M005` | Pattern exhaustiveness, unreachable arms, or-pattern binding consistency, model checks |
+| `SHK-C001`–`C004` | Compile-time `const` and `macro` purity, bounds, arithmetic, and cycles |
+| `SHK-D001`–`D003` | Proof verification (Z3/cvc5 counterexamples, timeouts, unsupported verification constructs) |
+| `SHK-E001`–`E002` | Missing `effects { ... }` declarations and `async`/`await` rules |
+| `SHK-F001`–`F002` | Formatting check differences (`shiki fmt --check`) |
+| `SHK-H001` | Typed holes (`?name`) and candidate type synthesis |
+| `SHK-I001`–`I006` | File/module loading, `shiki.toml` manifest, runtime policy parsing, static SQL policy violations (`check --policy`) |
+| `SHK-K001`–`K003` | Dependent equality proof kernel (`shiki kernel`) and axiom/certificate checks |
+| `SHK-R001`–`R012` | Runtime traps: overflow, div-by-zero, assertions/contracts, call/value depth (`R005`), I/O, index bounds, task cancellation, `Err`/`None` from `main` (`R011`), `panic`/`todo`/`unreachable` (`R012`) |
+| `SHK-B001`–`B005` | Backend unsupported ops, toolchain errors, compat diffs, `--explain` direct-path (`B004`) and copy-elision (`B005`) notes |
+| `SHK-W001`–`W009` | `shiki lint` warnings |
+
+## Exit Codes & Environment Variables
+
+- Exit codes: `0` success, `1` diagnostic/runtime error, `2` CLI usage error.
+- `SHIKI_BACKTRACE=1|always|full|0|never`: control runtime trap backtraces (`run`, `test`, `--watch`, `--format json`).
+- `SHIKI_EXCERPT=1|0`: force-enable or suppress source caret excerpts.
+- `SHIKI_BUILD_CACHE=/abs/path|off`: configure or disable native AOT build caching.
+- `SHIKI_REGISTRY=<url-or-path>`: default package registry when `--registry` is omitted.
+- `SHIKI_CACHE_DIR=/abs/path`: cache directory for Git dependencies and downloaded archives.
+- `SHIKI_LEAN=<path>`: path to the `lean` executable for Lean-assisted proofs.

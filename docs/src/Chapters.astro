@@ -1,9 +1,20 @@
 ---
-const chapters = [
+interface Props {
+  lang?: 'ja' | 'en'
+}
+const { lang = 'ja' } = Astro.props
+const isEn = lang === 'en'
+const prefix = import.meta.env.BASE_URL.replace(/\/?$/, '/') + (isEn ? 'en/' : '')
+
+const chaptersJa = [
+  ['プロジェクトの始め方とツールチェーン', '導入、shiki new、shiki.toml、全サブコマンド、環境変数', 'guide/getting-started', 'M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48 2.83-2.83'],
+  ['実行環境・ターゲット対応表', 'インタプリタ・ネイティブ・WASM・Wasm-GC・JS・ブラウザの対応一覧', 'reference/targets', 'M4 5h16M4 12h16M4 19h16M9 5v14M15 5v14'],
+  ['標準ライブラリ API リファレンス', '全 107 モジュール・29 組み込み型・978 メソッドのシグネチャと実行例', 'reference/std', 'M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20'],
   ['基本文法', '値と型、式、演算子、関数の書き方', 'guide/values', 'M7 6 2 12l5 6m10-12 5 6-5 6M14 3l-4 18'],
   ['文字列と数値', 'Unicode、数値変換、失敗を扱う', 'guide/text', 'M3 5h12M9 5v14M5 19h8M14 19l4-10 4 10M16 16h4'],
   ['データと分岐', '構造体と列挙型、パターンマッチ', 'guide/data', 'M12 3 2 8l10 5 10-5-10-5Zm-10 9 10 5 10-5M2 16l10 5 10-5'],
   ['総称データ型', 'タプルと型引数で観測値を扱う', 'next/generic-data', 'M9 4H6v16h3M15 4h3v16h-3M10 12h4'],
+  ['トレイトとジェネリクス', '関連定数、ブランケット実装、From/TryFrom 境界、dyn Trait', 'next/traits', 'M4 7h16M4 12h10M4 17h14'],
   ['エラーと契約', 'Option、Result、事前条件とテスト', 'guide/errors', 'M12 2 3 6v5q0 7 9 11 9-4 9-11V6l-9-4ZM8 12l3 3 5-6'],
   ['静的検証', '不変条件、停止性、Z3 で反例を探す', 'guide/proof', 'M6 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM8 8h8M8 13l3 3 5-5'],
   ['等式の証明', '証明項の検査、公理、有限状態機械', 'guide/kernel', 'M3 8h18M3 16h18M9 4l-3 16M18 4l-3 16'],
@@ -13,24 +24,45 @@ const chapters = [
   ['開発支援', '型付き Hole、Notebook、MCP、AI', 'guide/assist', 'M4 3h16v18H4zM8 8l3 3-3 3m5 1h3'],
   ['インピーダンス解析', '計測 CSV を編集し、軌跡と周波数特性を見る', 'guide/eis', 'M3 3v17h18M5 16a7 7 0 0 1 14 0M5 14v4M19 14v4'],
   ['科学計算', '物理量の単位、行列積、数値 CSV', 'guide/science', 'M4 3v17h17M7 14l4-5 4 3 6-8M17 4h4v4'],
-  ['パッケージ', 'アプリの作成とローカル依存', 'next/packages', 'M3 7l9-5 9 5v10l-9 5-9-5ZM3 7l9 5 9-5M12 12v10M8 5l9 5'],
+  ['パッケージ', 'アプリの作成とローカル依存、pub(pkg)', 'next/packages', 'M3 7l9-5 9 5v10l-9 5-9-5ZM3 7l9 5 9-5M12 12v10M8 5l9 5'],
   ['配布と再現', 'レジストリ、依存の固定、SBOM', 'guide/distribution', 'M4 11V5h16v6M4 16v3h16v-3M12 9v7m-3-3 3 3 3-3'],
   ['性能と互換性', '実行時間の測定と ABI の照合', 'guide/profile', 'M3 18a10 10 0 1 1 18 0M12 14l5-6M5 12h2M12 5v2M17 12h2'],
   ['開発版 CLI を試す', 'CLI の入手、チェックサムの確認', 'guide/rc', 'M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5'],
   ['互換性と試験結果', 'Edition 2026 の仕様と移行手順', 'reference/compatibility', 'M4 4h16v16H4zM7 12l3 3 7-7'],
   ['コマンドと診断', 'CLI の使い方、エラーコードの一覧', 'reference/cli', 'M3 4h18v16H3zM7 9l3 3-3 3m6 0h4'],
 ]
+
+const chaptersEn = [
+  ['Project Setup & Toolchain', 'Installation, shiki new, shiki.toml, every CLI tool & env vars', 'guide/getting-started', 'M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48 2.83-2.83'],
+  ['Target & Environment Matrix', 'Interpreter, Native, WASM (WASI P1), Wasm-GC, JS/TS, Playground & Browser', 'reference/targets', 'M4 5h16M4 12h16M4 19h16M9 5v14M15 5v14'],
+  ['Standard Library API Reference', 'All 107 std modules, 29 built-in types & 978 methods with live examples', 'reference/std', 'M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20'],
+  ['Values, Types & Functions', 'Primitives, fixed-width ints/floats, expressions, functions & closures', 'guide/values', 'M7 6 2 12l5 6m10-12 5 6-5 6M14 3l-4 18'],
+  ['Data Types & Pattern Matching', 'Structs, defaults, invariants, enums & exhaustive match', 'guide/data', 'M12 3 2 8l10 5 10-5-10-5Zm-10 9 10 5 10-5M2 16l10 5 10-5'],
+  ['Traits, Generics & Blanket Impls', 'Associated constants, From/TryFrom bounds, dyn Trait & generic impls', 'next/traits', 'M9 4H6v16h3M15 4h3v16h-3M10 12h4'],
+  ['Errors, Contracts & Verification', 'Option, Result, requires/ensures, Z3 proofs & stack backtraces', 'guide/errors', 'M12 2 3 6v5q0 7 9 11 9-4 9-11V6l-9-4ZM8 12l3 3 5-6'],
+  ['Effects & Runtime Policies', 'Polymorphic effects, testable handlers & least-privilege policy.json', 'guide/effects', 'M6 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM8 8h8M8 13l3 3 5-5'],
+  ['Async, Concurrency & HTTP', 'async/await, Task combinators, flat routing & fallible middleware', 'guide/async', 'M4 4v16m0-8h7a5 5 0 0 0 5-5V4m-5 8a5 5 0 0 1 5 5v3m-3-13 3-3 3 3m-6 10 3 3 3-3'],
+  ['Scientific Computing & Units', 'Static Quantity units, tensors, autodiff, linear algebra & spectroscopy', 'guide/science', 'M4 3v17h17M7 14l4-5 4 3 6-8M17 4h4v4'],
+  ['Packages & Visibility', 'shiki.toml, path/Git/registry deps, pub(pkg), lockfiles & SBOM', 'next/packages', 'M3 7l9-5 9 5v10l-9 5-9-5ZM3 7l9 5 9-5M12 12v10M8 5l9 5'],
+  ['Build, JS/TS & FFI Interop', 'Native AOT, WASI Wasm, JS/TS, Browser, Component & Python/Rust/C# FFI', 'guide/build', 'M4 11V5h16v6M4 16v3h16v-3M12 9v7m-3-3 3 3 3-3'],
+  ['CLI Commands & Diagnostics', 'Complete CLI options, SHK-* diagnostic codes & JSON output', 'reference/cli', 'M3 4h18v16H3zM7 9l3 3-3 3m6 0h4'],
+  ['Language Status & Roadmap', 'Feature readiness table synced with capabilities.json and shiki doctor', 'reference/status', 'M4 4h16v16H4zM7 12l3 3 7-7'],
+]
+
+const chapters = isEn ? chaptersEn : chaptersJa
 ---
-<section class="chapters not-content" aria-label="トピック別ガイド">
-  <h2>トピックから探す</h2>
+<section class="chapters not-content" aria-label={isEn ? 'Explore by topic' : 'トピック別ガイド'}>
+  <h2>{isEn ? 'Explore by Topic' : 'トピックから探す'}</h2>
   <div class="topics">
-    {chapters.map(([title,description,path,icon])=>(
-      <a href={import.meta.env.BASE_URL + path + '/'}>
-        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.65" aria-hidden="true"><path d={icon}/></svg>
+    {chapters.map(([title, description, path, icon]) => (
+      <a href={prefix + path + '/'}>
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.65" aria-hidden="true"><path d={icon} /></svg>
         <span><strong>{title}</strong><small>{description}</small></span>
         <span aria-hidden="true" class="arrow">→</span>
       </a>
     ))}
   </div>
-  <a class="next" href={import.meta.env.BASE_URL + 'next/collections/'}>Map・Set と for ループを試す →</a>
+  <a class="next" href={prefix + 'reference/std/'}>
+    {isEn ? 'Browse all 107 Standard Library modules →' : '全 107 標準モジュール・29 組み込み型の API リファレンスを見る →'}
+  </a>
 </section>

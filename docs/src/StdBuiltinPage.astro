@@ -1,0 +1,265 @@
+---
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro'
+import {
+  encodePlaygroundCode,
+  highlightCode,
+  highlightSignature,
+} from './shiki-highlight.mjs'
+import { TARGET_COLUMNS, statusLabel, statusSymbol } from './target-support.mjs'
+
+interface Props {
+  builtin: any
+  data: any
+  lang?: 'ja' | 'en'
+}
+
+const { builtin, data, lang = 'ja' } = Astro.props
+const isEn = lang === 'en'
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/')
+const langPrefix = isEn ? 'en/' : ''
+const refRoot = `${base}${langPrefix}reference/std/`
+const catInfo = data.builtinCategories.find((c: any) => c.id === builtin.category)
+const siblings = data.builtins.filter((b: any) => b.category === builtin.category)
+
+function resolveGuideUrl(slug: string) {
+  if (!isEn) return `${base}${slug}/`
+  const docsRoot = join(process.cwd(), 'src', 'content', 'docs', 'en')
+  if (existsSync(join(docsRoot, `${slug}.md`)) || existsSync(join(docsRoot, `${slug}.mdx`))) {
+    return `${base}en/${slug}/`
+  }
+  return `${base}${slug}/`
+}
+
+const otherBuiltins = new Set([...data.builtinNames].filter((n: string) => n !== builtin.name))
+const sigCtx = {
+  baseUrl: base,
+  langPrefix,
+  builtinTypes: otherBuiltins,
+}
+
+const description = isEn ? builtin.descriptionEn : builtin.description
+const catTitle = catInfo ? (isEn ? catInfo.titleEn : catInfo.title) : (isEn ? 'Built-in Types' : '組み込み型')
+
+const L = isEn
+  ? {
+      title: `Built-in Type ${builtin.name}`,
+      stdLib: 'Standard Library',
+      builtinCrumb: 'Built-in Types',
+      backToList: '← Standard Library',
+      targetMatrix: 'Target & Environment Matrix',
+      readGuide: 'Read Usage Guide',
+      noImportBadge: 'Built-in · No import needed',
+      methodsCount: (n: number) => `${n} methods`,
+      guideBtn: 'Read Guide →',
+      targetsHeading: 'Target & Environment Support',
+      targetCol: 'Target',
+      supportCol: 'Support',
+      notesCol: 'Runtime & Notes',
+      examples: 'Code Examples',
+      index: `Method Index (${builtin.entries.length})`,
+      methods: 'Method Reference',
+      copy: 'Copy',
+      copied: 'Copied',
+      tryPlay: 'Try in Playground ↗',
+      output: 'Output',
+      breadcrumbLabel: 'Breadcrumb',
+    }
+  : {
+      title: `組み込み型 ${builtin.name}`,
+      stdLib: '標準ライブラリ',
+      builtinCrumb: '組み込み型',
+      backToList: '← 標準ライブラリ一覧へ',
+      targetMatrix: '実行環境・ターゲット対応表',
+      readGuide: 'ガイドを読む',
+      noImportBadge: 'import 不要・組み込み型',
+      methodsCount: (n: number) => `メソッド ${n} 件`,
+      guideBtn: 'ガイドを読む →',
+      targetsHeading: '対応ターゲット・実行環境',
+      targetCol: 'ターゲット',
+      supportCol: '対応',
+      notesCol: '動作環境・備考',
+      examples: 'コード例',
+      index: `メソッド一覧 (${builtin.entries.length})`,
+      methods: 'メソッド詳細・シグネチャ',
+      copy: 'コピー',
+      copied: 'コピー済み',
+      tryPlay: 'Playground で試す ↗',
+      output: '実行結果',
+      breadcrumbLabel: 'パンくずリスト',
+    }
+
+const headings = [
+  { depth: 2, slug: 'targets', text: L.targetsHeading },
+  ...(builtin.examples.length ? [{ depth: 2, slug: 'examples', text: L.examples }] : []),
+  { depth: 2, slug: 'index', text: L.index },
+  { depth: 2, slug: 'methods', text: L.methods },
+]
+
+const sidebar = [
+  {
+    label: L.stdLib,
+    items: [
+      { label: L.backToList, link: '/reference/std/' },
+      { label: L.targetMatrix, link: '/reference/targets/' },
+      { label: L.readGuide, link: `/${builtin.guide}/` },
+    ],
+  },
+  {
+    label: catTitle,
+    items: siblings.map((s: any) => ({
+      label: s.name,
+      link: `/reference/std/builtin/${s.name}/`,
+    })),
+  },
+]
+---
+<StarlightPage
+  frontmatter={{
+    title: L.title,
+    description,
+  }}
+  headings={headings}
+  sidebar={sidebar}
+>
+  <div class="api-page not-content" data-copied-label={L.copied}>
+    <nav class="api-breadcrumb" aria-label={L.breadcrumbLabel}>
+      <a href={refRoot}>{L.stdLib}</a>
+      <span aria-hidden="true">/</span>
+      <a href={`${refRoot}#methods`}>{L.builtinCrumb}</a>
+      <span aria-hidden="true">/</span>
+      <strong>{builtin.name}</strong>
+    </nav>
+
+    <header class="api-hero">
+      <p class="api-lead">{description}</p>
+      <div class="api-badges">
+        <span class="api-badge api-badge-pure">{L.noImportBadge}</span>
+        <span class="api-badge">{L.methodsCount(builtin.entries.length)}</span>
+        <a class="api-badge api-badge-link" href={resolveGuideUrl(builtin.guide)}>{L.guideBtn}</a>
+      </div>
+    </header>
+
+    <section class="api-section">
+      <h2 id="targets">{L.targetsHeading}</h2>
+      <div class="api-table-wrap">
+        <table class="api-target-table">
+          <thead>
+            <tr>
+              <th>{L.targetCol}</th>
+              <th class="col-center">{L.supportCol}</th>
+              <th>{L.notesCol}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {TARGET_COLUMNS.map(col => {
+              const cell = builtin.targets[col.id]
+              return (
+                <tr>
+                  <td>
+                    <strong>{col.label[lang]}</strong>
+                    {col.flag !== '—' && <code class="target-flag">{col.flag}</code>}
+                  </td>
+                  <td class="col-center">
+                    <span class={`target-pill target-${cell.status}`}>
+                      {statusSymbol(cell.status)} {statusLabel(cell.status, lang)}
+                    </span>
+                  </td>
+                  <td>{cell[lang]}</td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    {builtin.examples.length > 0 && (
+      <section class="api-section">
+        <h2 id="examples">{L.examples}</h2>
+        <div class="api-examples">
+          {builtin.examples.map((ex: any) => (
+            <article class="api-example-card">
+              <div class="api-example-head">
+                <div class="api-example-title">
+                  <strong>{isEn && ex.titleEn ? ex.titleEn : ex.title}</strong>
+                </div>
+                <div class="api-example-actions">
+                  <button type="button" class="api-copy-btn" data-copy={ex.code}>{L.copy}</button>
+                  {ex.runnable && (
+                    <a
+                      class="api-play-btn"
+                      href={`${base}${langPrefix}playground/?code=${encodePlaygroundCode(ex.code)}`}
+                    >
+                      {L.tryPlay}
+                    </a>
+                  )}
+                </div>
+              </div>
+              <pre class="api-code"><code set:html={highlightCode(ex.code)} /></pre>
+              {ex.output != null && (
+                <div class="api-output">
+                  <span class="api-output-label">{L.output}</span>
+                  <pre><code>{ex.output}</code></pre>
+                </div>
+              )}
+            </article>
+          ))}
+        </div>
+      </section>
+    )}
+
+    <section class="api-section">
+      <h2 id="index">{L.index}</h2>
+      <div class="api-index-box">
+        <ul class="api-index-list api-index-cols">
+          {builtin.entries.map((item: any) => (
+            <li>
+              <a href={`#${item.anchor}`}>
+                <span class="api-kind api-kind-fn">fn</span>
+                <span>{item.shortName}</span>
+              </a>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </section>
+
+    <section class="api-section">
+      <h2 id="methods">{L.methods}</h2>
+      <div class="api-fn-list">
+        {builtin.entries.map((item: any) => {
+          const doc = isEn ? item.docEn : item.docJa
+          return (
+            <article class="api-item api-item-card" id={item.anchor}>
+              <div class="api-item-row">
+                <pre class="api-sig api-sig-inline"><code set:html={highlightSignature(item.signature, { ...sigCtx, declName: item.shortName })} /></pre>
+                <div class="api-item-links">
+                  <a href={`#${item.anchor}`} aria-label={item.name}>#</a>
+                </div>
+              </div>
+              {doc && <div class="api-doc"><p>{doc}</p></div>}
+            </article>
+          )
+        })}
+      </div>
+    </section>
+  </div>
+</StarlightPage>
+
+<script>
+  const pageEl = document.querySelector<HTMLElement>('.api-page')
+  const copiedLabel = pageEl?.dataset.copiedLabel || 'Copied'
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('.api-copy-btn')) {
+    btn.addEventListener('click', async () => {
+      const text = btn.dataset.copy || ''
+      try {
+        await navigator.clipboard.writeText(text)
+        const orig = btn.textContent
+        btn.textContent = copiedLabel
+        setTimeout(() => { btn.textContent = orig }, 1400)
+      } catch {}
+    })
+  }
+</script>

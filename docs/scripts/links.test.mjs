@@ -6,7 +6,12 @@ import test from 'node:test'
 test('Pages links, assets and README point inside the built project', () => {
   const base = new URL(process.env.SHIKI_BASE || '/', 'https://ks250206.github.io')
   const pages = readdirSync('dist', {recursive: true}).filter(f => f.endsWith('.html'))
-  assert.ok(pages.includes('index.html') && pages.includes('playground/index.html'))
+  assert.ok(
+    pages.includes('index.html') &&
+    pages.includes('playground/index.html') &&
+    pages.includes('en/index.html') &&
+    pages.includes('en/playground/index.html')
+  )
   function check(link, origin) {
     const url = new URL(link, new URL(origin, base))
     if (url.origin !== base.origin) return
@@ -22,8 +27,8 @@ test('Pages links, assets and README point inside the built project', () => {
   for (const file of pages) {
     const html = readFileSync('dist/' + file, 'utf8')
     for (const [, link] of html.matchAll(/<(?:a|link|script|img)\s[^>]*?\b(?:href|src)="([^"]+)"/g)) {
-      // Starlight emits a canonical 404/ URL for the static error document.
-      if (file === '404.html' && link === base.href + '404/') continue
+      // Starlight emits canonical and alternate 404/ URLs for the static error document.
+      if (file === '404.html' && (link === base.href + '404/' || link === base.href + 'en/404/')) continue
       check(link, file)
     }
   }
@@ -35,7 +40,7 @@ test('Pages links, assets and README point inside the built project', () => {
     }
   }
   for (const name of ['shiki.wasm', 'shiki-lang.vsix', 'pagefind/pagefind.js']) check(name, '')
-  for (const file of pages.filter(p => p.startsWith('reference/std/'))) {
+  for (const file of pages.filter(p => p.startsWith('reference/std/') || p.startsWith('en/reference/std/'))) {
     const html = readFileSync('dist/' + file, 'utf8')
     const seen = new Set()
     for (const [, id] of html.matchAll(/\bid="([^"]+)"/g)) {
@@ -119,4 +124,8 @@ test('guide contains every feature and its status in doctor order', () => {
     features.map(row => row[1]))
   const criteria = JSON.parse(readFileSync('../specification/support.json', 'utf8'))
   for (const [name] of features) assert.ok(html.includes(criteria[name].ja[0]), name)
+  const enHtml = readFileSync('dist/en/reference/status/index.html', 'utf8')
+  assert.deepEqual(Array.from(enHtml.matchAll(/data-status="(\w+)"/g), m => m[1]),
+    features.map(row => row[1]))
+  for (const [name] of features) assert.ok(enHtml.includes(name), name)
 })

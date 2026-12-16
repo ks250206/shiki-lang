@@ -1,0 +1,21 @@
+---
+title: Standard Library
+description: Complete API reference for all 107 std modules and 29 built-in types (978 methods), with category & target filters, structured field/variant tables, verified code examples, and Playground links.
+tableOfContents: false
+---
+
+import StandardLibrary from '../../../../StandardLibrary.astro'
+
+Import standard modules with `import std.<name>`. Built-in types (`Array`, `Iterator`, `String`, `Map`, `Option`, `Result`, `Tensor`, `Int`, `F64`, fixed-width integers, etc.) require no import. Click any module or built-in type to open its dedicated reference page with **target support tables, executable examples, API index, traits, field/variant tables, and method signatures**.
+
+[Built-in Types & Methods](#methods) · [Target & Environment Matrix](../targets/) · [HTTP & Networking](../http/) · [Effects & Policies](../effects/)
+
+<StandardLibrary lang="en" />
+
+## Reading Signatures
+
+- Use aliases for long module names: `import std.numpy as np`.
+- `Self` refers to the implementing type; methods starting with `self: Self` are called with dot syntax (`x.method(...)`), while constructors/associated functions without `self` are called on the type (`Type.try_from(...)`).
+- `…` inside a struct signature indicates private fields; construct the value using the module's factory function or `Type.try_from(...)`.
+- `async fn` requires `await`, and `effects { ... }` declares every observable side effect required by the caller.
+- All runnable code examples are verified against the Shiki interpreter during CI.
