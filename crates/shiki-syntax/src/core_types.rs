@@ -404,7 +404,7 @@ pub enum Literal {
 
 /// The text of a `String` value. Clones share the text, which is copied
 /// only when a shared text is changed, so passing, storing or reading a
-/// string never copies it (ADR 0217). It caches its length in Unicode
+/// string never copies it (ADR 0227). It caches its length in Unicode
 /// scalar values, so `len()` is O(1) after the first call and `get(i)` is
 /// O(1) for ASCII text, and the last char position it located, so a scan
 /// with `get(i)` over a non-ASCII string costs amortized O(1) per step. The

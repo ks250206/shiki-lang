@@ -1,10 +1,10 @@
-# ADR 0215 — インタプリタの木の評価器の 1 演算あたりの費用を減らす
+# ADR 0225 — インタプリタの木の評価器の 1 演算あたりの費用を減らす
 
 採用。対象はインタプリタの木の評価器（数値高速経路の対象外の式を評価する経路）。言語の意味、評価の順、診断コード、エラーの位置、デバッガー・カバレッジ・取り消しの動作は変えない。
 
 ## 背景
 
-数値高速経路（[ADR 0090](0090-fast-closures-and-stencils.md)、[ADR 0214](0214-numeric-path-functions-return-match.md)）の対象外のループ、つまり構造体、列挙型、文字列、再帰を使うループは、式を 1 つずつ評価する木の評価器で実行する。LangArena（`benchmarks/langarena`）の CLBG::Nbody、Template::Parse、Graph、Calculator、Brainfuck::Recursion はこの経路が実行時間の大半を占め、1 演算に 0.3〜1 µs かかっていた。`callgrind` で数えると、式ごとの共通の処理と、値の不要な複製が目立った。
+数値高速経路（[ADR 0090](0090-fast-closures-and-stencils.md)、[ADR 0224](0224-numeric-path-functions-return-match.md)）の対象外のループ、つまり構造体、列挙型、文字列、再帰を使うループは、式を 1 つずつ評価する木の評価器で実行する。LangArena（`benchmarks/langarena`）の CLBG::Nbody、Template::Parse、Graph、Calculator、Brainfuck::Recursion はこの経路が実行時間の大半を占め、1 演算に 0.3〜1 µs かかっていた。`callgrind` で数えると、式ごとの共通の処理と、値の不要な複製が目立った。
 
 - 名前の参照のたびに、組み込みの定数（`F64.PI`、`Int.MAX`）、関数名、単位のバリアントを文字列の比較で探していた。
 - 検査器が書き換えた式（ADR 0104）の表と、数値高速経路の命令列のキャッシュと定数の表を、評価のたびに鍵付きのハッシュ（SipHash）で引いていた。
@@ -24,7 +24,7 @@
 
 ## 結果
 
-LangArena の `test.js` 程度の大きさの入力で、起動から終了までに実行した命令の数（`callgrind`、起動と検査の約 2 億命令を含む）。ADR 0214 の命令列のキャッシュの変更も含む。
+LangArena の `test.js` 程度の大きさの入力で、起動から終了までに実行した命令の数（`callgrind`、起動と検査の約 2 億命令を含む）。ADR 0224 の命令列のキャッシュの変更も含む。
 
 | ベンチマーク | 以前 | 以後 | 比 |
 | --- | ---: | ---: | ---: |

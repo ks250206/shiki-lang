@@ -1,4 +1,4 @@
-// `Json.parse_value`, the reader behind std.serde.parse_json (ADR 0211),
+// `Json.parse_value`, the reader behind std.serde.parse_json (ADR 0221),
 // with the messages and limits of standard/serde.rs. Error positions are
 // UTF-8 byte offsets of the document.
 const JSON_VALUE_BYTES = 16 << 20;

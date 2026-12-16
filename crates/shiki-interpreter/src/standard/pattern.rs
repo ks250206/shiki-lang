@@ -39,7 +39,7 @@ fn compile_cached(pattern: &str) -> Data<Regex> {
         return Ok(found);
     }
     // A `{` that cannot start a counted repetition is a literal, as in RE2
-    // and PCRE (ADR 0212): `{{(.*?)}}` matches `{{name}}`. The pattern is
+    // and PCRE (ADR 0222): `{{(.*?)}}` matches `{{name}}`. The pattern is
     // read as written first, so a pattern the engine accepts keeps its
     // meaning, and a pattern that fails either way reports its own error.
     let regex = match build(pattern) {

@@ -1036,7 +1036,7 @@ fn infer_program<'a>(
     });
     globals.moves = moves.into_iter().collect();
     // A moved field is released by its consumer instead of when the field
-    // is replaced, which only plain data allows (ADR 0218).
+    // is replaced, which only plain data allows (ADR 0228).
     globals.field_moves = field_moves
         .into_iter()
         .filter(|(_, read)| {
@@ -2352,7 +2352,7 @@ pub fn handler_shape(base: &Expr, method: &Name) -> bool {
 }
 
 /// The body of a `Task.all` worker closure: the statements that destructure
-/// a pattern parameter (`fn((a, b)) { work(a, b) }`, ADR 0213) and the one
+/// a pattern parameter (`fn((a, b)) { work(a, b) }`, ADR 0223) and the one
 /// expression that names the task. The parser writes a pattern parameter as
 /// `let pattern = param$i` (plus `let mut x = x` for each `mut x`) in front
 /// of the written body, which a program cannot spell itself.
@@ -4727,7 +4727,7 @@ impl Checker<'_> {
             return self.console_handler(name, args);
         }
         if let Some((params, output)) = crate::standard::signature(&name.text) {
-            // Its result is a type of std.serde (ADR 0211).
+            // Its result is a type of std.serde (ADR 0221).
             if name.text == "Json.parse_value"
                 && !self.globals.enums.contains_key(crate::standard::JSON_VALUE)
             {
@@ -8442,7 +8442,7 @@ fn one_template<'a>(mut traits: impl Iterator<Item = &'a str>) -> bool {
 }
 
 /// The field layouts of struct literals and the tags of variant
-/// constructors (ADR 0219). Names are shared: every literal of a struct and
+/// constructors (ADR 0229). Names are shared: every literal of a struct and
 /// every use of a variant refer to the same text, so building a value
 /// allocates no name and equal tags compare by address.
 #[derive(Default)]

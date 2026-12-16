@@ -482,7 +482,7 @@ fn nested_blocks_in_expressions_keep_evaluation_order() {
 
 #[test]
 fn record_fields_run_on_the_numeric_path() {
-    // ADR 0219: `t.tape[t.pos] = ..` and `t.pos = ..` on a local record
+    // ADR 0229: `t.tape[t.pos] = ..` and `t.pos = ..` on a local record
     // run on the numeric path; a shared record is copied before the first
     // write, and an index out of bounds traps at the same place.
     compare_program(

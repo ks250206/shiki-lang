@@ -842,7 +842,7 @@ pub(crate) fn string_method(
         }
         // The text caches its char count and last position, so ASCII text
         // is sliced in O(1) and a scan in amortized O(1) per call
-        // (ADR 0217).
+        // (ADR 0227).
         "substring" => {
             let range = usize::try_from(args[0].integer())
                 .ok()

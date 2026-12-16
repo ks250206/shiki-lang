@@ -174,7 +174,7 @@ impl Vm<'_> {
                     env.push(ScopeFrame::shared(Arc::clone(captures)));
                 }
                 env.push(ScopeFrame::Args(Names::Closure(Arc::clone(c)), vec![item]));
-                // A pattern parameter binds its names first (ADR 0213).
+                // A pattern parameter binds its names first (ADR 0223).
                 let bound = if destructure.is_empty() {
                     Ok(())
                 } else {

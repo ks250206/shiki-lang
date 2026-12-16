@@ -43,7 +43,7 @@ enum Next {
 /// The bindings live after a point, with their next read. A live binding
 /// whose value is a record or tuple may also have fields that no later read
 /// reaches before they are assigned again or replaced by a struct update
-/// (ADR 0218): reading such a field moves it out of the binding.
+/// (ADR 0228): reading such a field moves it out of the binding.
 #[derive(Clone, Default)]
 struct Live {
     next: HashMap<Binding, Next>,
@@ -52,7 +52,7 @@ struct Live {
     fields: HashMap<Binding, Fields>,
 }
 
-/// Which fields of a live binding are read again (ADR 0218).
+/// Which fields of a live binding are read again (ADR 0228).
 #[derive(Clone, Debug, PartialEq)]
 enum Fields {
     /// Every field except these.
@@ -197,7 +197,7 @@ pub(crate) fn moves(program: &Program, definitions: &HashMap<Span, Span>) -> Has
     all_moves(program, definitions).0
 }
 
-/// The moves of whole bindings, as [`moves`], and of fields (ADR 0218): for
+/// The moves of whole bindings, as [`moves`], and of fields (ADR 0228): for
 /// each `Var` name whose field read `x.f` moves the field out of `x`, the
 /// span of the field read.
 pub(crate) fn all_moves(
@@ -469,7 +469,7 @@ struct Liveness<'a> {
     pinned: HashMap<Binding, (Span, bool)>,
     moves: HashSet<Span>,
     /// Field reads `x.f` that move the field: the span of `x`, then of
-    /// `x.f` (ADR 0218).
+    /// `x.f` (ADR 0228).
     field_moves: HashMap<Span, Span>,
     why: HashMap<Span, Why>,
     loops: Vec<Loop>,
@@ -593,7 +593,7 @@ impl<'a> Liveness<'a> {
 
     /// The read of field `f` of `n` in the expression at `at`. When `n` is
     /// read again but no later read reaches the current value of the field,
-    /// the field moves out of `n`, which keeps its other fields (ADR 0218).
+    /// the field moves out of `n`, which keeps its other fields (ADR 0228).
     /// When `n` is not read again, the read moves `n` as a whole.
     fn read_field(&mut self, at: Span, n: &Name, f: &str, live: &mut Live) {
         let Some(b) = self.local(n) else { return };
@@ -943,7 +943,7 @@ impl<'a> Liveness<'a> {
             }
             // `x.f = v` writes the field after the right-hand side, which
             // cannot read the old value of the field unless it reads it
-            // (ADR 0218). `x.f = x.f.push(..)` updates the field in place
+            // (ADR 0228). `x.f = x.f.push(..)` updates the field in place
             // after its arguments, so it reads the field last.
             Statement::Assign(n, path, op, rhs)
                 if op == "="
@@ -1444,7 +1444,7 @@ impl Report<'_, '_> {
     fn call(&mut self, callee: usize, args: &[&Expr]) {
         for (i, arg) in args.iter().enumerate() {
             // A field passed while its record is read again is shared with
-            // the record unless it moves out of it (ADR 0218).
+            // the record unless it moves out of it (ADR 0228).
             if let ExprKind::Field(base, f) = &arg.kind
                 && let ExprKind::Var(y) = &base.kind
                 && self.pass.local(y).is_some()
@@ -1544,7 +1544,7 @@ impl Report<'_, '_> {
                     }
                 }
             }
-            // A field moved out of its binding (ADR 0218) is not shared.
+            // A field moved out of its binding (ADR 0228) is not shared.
             Field(v, _) if matches!(&v.kind, Var(n) if self.checked.globals.field_moves.contains(&n.span)) => {
                 Flow::default()
             }

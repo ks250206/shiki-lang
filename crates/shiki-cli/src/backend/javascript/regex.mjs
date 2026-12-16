@@ -1288,7 +1288,7 @@ class CompiledRegex {
 const rxCache = new Map();
 // `pattern` with every `{` that cannot start a counted repetition (`{n}`,
 // `{n,}`, `{n,m}`, spaces allowed around the numbers) escaped, as RE2 reads
-// it, or null when there is none (ADR 0212). The braces of `\x{..}`,
+// it, or null when there is none (ADR 0222). The braces of `\x{..}`,
 // `\u{..}`, `\U{..}`, `\p{..}`, `\P{..}` and `\b{start}` belong to the escape.
 function rxLiteralBraces(pattern) {
   const cs = Array.from(pattern);
@@ -1342,7 +1342,7 @@ function rxBuild(pattern) {
     return new CompiledRegex(pattern);
   } catch (e) {
     // A pattern is read as written first; a `{` that cannot start a
-    // counted repetition is then a literal (ADR 0212).
+    // counted repetition is then a literal (ADR 0222).
     const literal = e instanceof RegexError ? rxLiteralBraces(pattern) : null;
     if (literal === null) throw e;
     try {

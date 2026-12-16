@@ -1,4 +1,4 @@
-# ADR 0213 — `Task.all` のワーカーのクロージャーで引数をパターンで分解する
+# ADR 0223 — `Task.all` のワーカーのクロージャーで引数をパターンで分解する
 
 採用。対象は型検査器、インタープリター、ネイティブ AOT と WASM AOT、Playground、JavaScript の出力の `Task.all` のワーカーのクロージャー（[ADR 0170](0170-task-all-worker-closures.md)）。新しい構文、予約語、演算子、prelude の名前は追加しない。
 

@@ -1,4 +1,4 @@
-# ADR 0211 — 標準ライブラリの入力上限を引き上げ、`serde.parse_json` をホストで読む
+# ADR 0221 — 標準ライブラリの入力上限を引き上げ、`serde.parse_json` をホストで読む
 
 採用。対象は `std.serde.parse_json`、`Json`・`Csv` の純粋な変換の上限（[ADR 0016](0016-data-exchange.md)、[ADR 0078](0078-json-codec.md)、[ADR 0079](0079-csv-stream.md)）、`std.bytes` などが 1 回に扱うバイト列の上限、`Array.filled`・`Array.from_fn` の長さ（[ADR 0115](0115-collection-and-numeric-api-additions.md)）。構文、予約語、演算子、prelude の名前、型は変えない。
 

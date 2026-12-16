@@ -1,4 +1,4 @@
-//! The standard library's input limits of ADR 0211: 16 MiB of JSON or CSV
+//! The standard library's input limits of ADR 0221: 16 MiB of JSON or CSV
 //! text with at most 1,048,576 values or cells, 16 MiB per std.bytes call and
 //! arrays of 2^24 elements from `Array.filled` and `Array.from_fn`.
 use shiki_interpreter::check;

@@ -65,7 +65,7 @@ square.shiki:3:3: note[SHK-B004]: native code uses the full runtime because of a
 
 配列や構造体は値なので、更新しても別の変数から見た値は変わりません。処理系は変数を最後に使う箇所で値を移動し、ほかに持ち主がいなければ `push` や `insert`、フィールドへの代入をコピーせずにその場で行います。関数に渡した配列や、ループで更新する構造体のフィールド、文字列の `s += t`、マップの `upsert` と `update` も対象で、JavaScript を含むどのバックエンドでも同じです（[ADR 0127](https://github.com/ks250206/shiki-lang/blob/main/specification/0127-in-place-collection-loops.md)）。注釈は要りません。
 
-構造体の変数をこの後も使う場合でも、読んだフィールドを以降で読まなければ、そのフィールドだけを移動します。`p.xs = grow(p.xs)` のように同じフィールドへ代入し直す場合や、`let mut xs = self.xs` で取り出したあと `S { xs: xs, ..self }` で戻す場合は、配列をコピーせずに更新します（[ADR 0218](https://github.com/ks250206/shiki-lang/blob/main/specification/0218-field-moves.md)）。
+構造体の変数をこの後も使う場合でも、読んだフィールドを以降で読まなければ、そのフィールドだけを移動します。`p.xs = grow(p.xs)` のように同じフィールドへ代入し直す場合や、`let mut xs = self.xs` で取り出したあと `S { xs: xs, ..self }` で戻す場合は、配列をコピーせずに更新します（[ADR 0228](https://github.com/ks250206/shiki-lang/blob/main/specification/0228-field-moves.md)）。
 
 `--explain` は、更新がコピーになる箇所と理由を `SHK-B005` の注記で示します。
 

@@ -75,7 +75,7 @@ the interpreter finished 20 benchmarks within 300 s each on a shared, loaded
 | Distance::Jaro | 64.8 | Distance::NGram | 116.1 |
 
 Json::ParseDom and CSV::Parse stopped at standard library input limits; since
-ADR 0211 they finish in 18.0 s and 54.6 s (native: 33.5 s and 133.2 s).
+ADR 0221 they finish in 18.0 s and 54.6 s (native: 33.5 s and 133.2 s).
 The other 28 took longer than 300 s. Their full-size checksums were confirmed
 by running single iterations at full size or by comparing medium-size inputs
 with the Go implementation.
@@ -101,7 +101,7 @@ Interpreter:
 
 - Comparing or matching unit enum variants is about 10 times slower than
   comparing `Int`: the numeric fast path takes `Int`, `Char` and `Bool` values
-  (ADR 0214) but not enums, so such loops run in the tree-walking evaluator.
+  (ADR 0224) but not enums, so such loops run in the tree-walking evaluator.
 - Structs in hot loops (CLBG::Nbody's planets, the `Pair` queue of Graph::BFS
   and Graph::DFS) and recursion (Brainfuck::Recursion) also keep loops in the
   tree-walking evaluator, which takes 0.3 to 1 µs per operation.
@@ -110,7 +110,7 @@ Interpreter:
 
 Limits and gaps:
 
-- Fixed by ADR 0211: `Array.filled` and `Array.from_fn` stopped at 1,048,576
+- Fixed by ADR 0221: `Array.filled` and `Array.from_fn` stopped at 1,048,576
   elements, `std.bytes.utf8` at 524,288 bytes, `std.serde.parse_json` at
   256 KiB (and took 0.48 s for 193 KB), and `Json`/`Csv` at 4 MiB and 262,144
   values. The limits are now 2^24 elements, 16 MiB per byte array, and 16 MiB
@@ -118,10 +118,10 @@ Limits and gaps:
   (0.03 s for the same 193 KB). The port uses `Array.filled` and one
   `bytes.utf8` call directly. There is still no streaming CSV reader for
   strings; `Csv.records` reads the 7.5 MB of `run.js` at once.
-- Fixed by ADR 0212: `std.regex` rejected `{{(.*?)}}` and its error did not
+- Fixed by ADR 0222: `std.regex` rejected `{{(.*?)}}` and its error did not
   say why. A `{` that cannot start a counted repetition is now a literal, as in
   RE2, and errors name the parser's reason.
-- Fixed by ADR 0213: a closure passed to `Task.all` could not destructure a
+- Fixed by ADR 0223: a closure passed to `Task.all` could not destructure a
   tuple parameter (`fn((a, b)) { work(a, b) }`).
 - `--explain` reports copies that do not happen (SHK-B005, for example
   `xs[0] = true` after `let mut xs = Array.filled(n, false)` "shares its value

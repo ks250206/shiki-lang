@@ -228,7 +228,7 @@ impl<'a> Vm<'a> {
                                             ),
                                         ];
                                         // A pattern parameter binds its
-                                        // names first (ADR 0213).
+                                        // names first (ADR 0223).
                                         if !destructure.is_empty() {
                                             env.push(ScopeFrame::new());
                                         }

@@ -1,4 +1,4 @@
-# ADR 0212 — 正規表現の繰り返しにならない `{` を文字として読み、誤りに理由を付ける
+# ADR 0222 — 正規表現の繰り返しにならない `{` を文字として読み、誤りに理由を付ける
 
 採用。対象は `std.regex` のパターンの読み方と、不正なパターンの `Err` の文言（[ADR 0134](0134-std-unicode-numeric-and-format-fixes.md)、[ADR 0179](0179-javascript-regex-and-hash.md)）。構文、予約語、演算子、prelude の名前、ほかの標準ライブラリは変えない。
 

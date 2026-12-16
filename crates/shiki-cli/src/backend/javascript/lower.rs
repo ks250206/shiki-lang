@@ -2322,7 +2322,7 @@ impl Lower<'_> {
                 self.module
                     .line(args[2].span, format!("const {worker} = ({param}) => {{"));
                 self.unbox_params(c.params.iter().map(|(n, t)| (n, t.as_ref())));
-                // A pattern parameter binds its names first (ADR 0213).
+                // A pattern parameter binds its names first (ADR 0223).
                 for st in destructure {
                     self.statement(st)?;
                 }
@@ -3456,7 +3456,7 @@ impl Lower<'_> {
                             format!("emptyQueue({}, [{a}][0], {pos})", quote(name))
                         }
                         "Char.from_int" => format!("charFromInt({a}, {pos})"),
-                        // The reader of std.serde.parse_json (ADR 0211).
+                        // The reader of std.serde.parse_json (ADR 0221).
                         "Json.parse_value" => format!("serdeParseJson({a}, {pos})"),
                         // std.time, std.regex and std.hash primitives in
                         // their own runtime files (ADR 0178, ADR 0179).

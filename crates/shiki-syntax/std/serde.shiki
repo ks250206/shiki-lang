@@ -71,7 +71,7 @@ pub enum Value {
   Object(Array[(String, Value)]),
 }
 
-// RFC 8259 JSON into a Value (ADR 0211). The reader runs in the host: the
+// RFC 8259 JSON into a Value (ADR 0221). The reader runs in the host: the
 // input is at most 16 MiB with at most 1,048,576 values, like Json.decode,
 // and arrays and objects nest at most 64 levels. Integers that fit Int are
 // Int, other numbers Float; a duplicate object key is an error.

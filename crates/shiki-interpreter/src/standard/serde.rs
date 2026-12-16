@@ -1,4 +1,4 @@
-//! `Json.parse_value`, the reader behind `std.serde.parse_json` (ADR 0211).
+//! `Json.parse_value`, the reader behind `std.serde.parse_json` (ADR 0221).
 //! It builds the module's `Value` enum directly, with the messages of the
 //! former Shiki implementation and the input and value limits of the typed
 //! JSON codec.

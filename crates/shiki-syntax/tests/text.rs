@@ -80,7 +80,7 @@ fn sequential_scan_of_a_long_non_ascii_string_is_linear() {
 
 #[test]
 fn char_slices_match_chars_from_any_cached_position() {
-    // ADR 0217: slices start from the cached position and never change
+    // ADR 0227: slices start from the cached position and never change
     // what the text means.
     for s in ["", "abc", "aé式🍎b", "式a式a式a式a", "🍎x🍎"] {
         let text = Text::from(s);

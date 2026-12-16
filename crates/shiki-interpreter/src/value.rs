@@ -37,7 +37,7 @@ pub enum Value {
     Record(Tag, Arc<Fields>, usize),
 }
 
-/// The tag of a variant or the name of a record (ADR 0219). The tags of
+/// The tag of a variant or the name of a record (ADR 0229). The tags of
 /// the standard variants are static and the others are shared, so neither
 /// building nor copying a value allocates a name.
 #[derive(Clone)]
@@ -209,7 +209,7 @@ impl std::fmt::Debug for Tag {
 /// The fields of a record, in name order. The records a struct literal
 /// builds share its names, so building one allocates only its values, and a
 /// field is found by comparing a few names rather than walking a tree
-/// (ADR 0219). Iteration, equality and ordering follow the names, as they
+/// (ADR 0229). Iteration, equality and ordering follow the names, as they
 /// did for a map keyed by name.
 #[derive(Clone, Default)]
 pub struct Fields {
@@ -361,7 +361,7 @@ impl PartialEq for Fields {
     }
 }
 
-/// Where the fields of a struct literal go (ADR 0219): the record's sorted
+/// Where the fields of a struct literal go (ADR 0229): the record's sorted
 /// field names and, for each field in source order, its slot.
 #[derive(Clone, Debug)]
 pub struct RecordLayout {
@@ -1724,7 +1724,7 @@ impl Value {
     }
 
     /// `p.f` where the read is the last use of the field but not of `p`
-    /// (ADR 0218): a uniquely owned record or tuple gives up the field and
+    /// (ADR 0228): a uniquely owned record or tuple gives up the field and
     /// keeps a placeholder until the field is assigned or replaced; a shared
     /// one keeps it and the value is shared.
     pub fn take_field(&mut self, key: &str) -> Self {
@@ -1788,14 +1788,14 @@ impl Value {
         Self::tagged(tag.into(), args, span)
     }
 
-    /// A struct literal's record from its values in slot order (ADR 0219).
+    /// A struct literal's record from its values in slot order (ADR 0229).
     pub fn record_from(layout: &RecordLayout, values: Vec<Value>, span: Span) -> Fallible<Self> {
         let depth = Self::depth(values.iter(), span)?;
         let fields = Fields::from_parts(layout.names.clone(), values);
         Ok(Self::Record(layout.name.clone(), Arc::new(fields), depth))
     }
 
-    /// A variant with a resolved tag (ADR 0219).
+    /// A variant with a resolved tag (ADR 0229).
     pub fn tagged(tag: Tag, args: Vec<Value>, span: Span) -> Fallible<Self> {
         if args.is_empty() {
             return Ok(Self::Variant(tag, no_fields(), 1));

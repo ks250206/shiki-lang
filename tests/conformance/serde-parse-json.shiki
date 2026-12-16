@@ -1,4 +1,4 @@
-// serde.parse_json reads JSON in the host (ADR 0211) with the values and
+// serde.parse_json reads JSON in the host (ADR 0221) with the values and
 // messages of the earlier Shiki reader: this output is that reader's.
 // All targets run this file, the JavaScript backend included.
 import std.serde

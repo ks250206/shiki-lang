@@ -110,7 +110,7 @@ fn stream_more_than_four_mib_and_raise_the_whole_file_limit_separately() {
 "#,
     );
     assert_eq!(fs::read_to_string(base.join("copy")).unwrap(), contents);
-    // Byte arrays keep their own 16 MiB cap (ADR 0211; 512 KiB before)
+    // Byte arrays keep their own 16 MiB cap (ADR 0221; 512 KiB before)
     // whatever file_limit allows for text.
     fs::write(base.join("big"), vec![b'x'; (16 << 20) + 1]).unwrap();
     run(

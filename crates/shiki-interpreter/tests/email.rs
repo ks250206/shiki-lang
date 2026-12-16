@@ -294,7 +294,7 @@ fn main() {
 }
 
 /// Bytes.* conversions accept at most 16 MiB per call natively (1 MiB on
-/// Wasm; 512 KiB natively before ADR 0211), so message-sized bodies are
+/// Wasm; 512 KiB natively before ADR 0221), so message-sized bodies are
 /// converted in chunks that never split a character. The sizes below pass
 /// several chunks and the old native limit.
 #[test]

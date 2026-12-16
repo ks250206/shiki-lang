@@ -517,8 +517,8 @@ fn compare_execution_and_trap_spans() {
         "std-time-zones",
         "std-regex-engine",
         "std-regex-json",
-        // Literal braces and error reasons (ADR 0212), parse_json in the
-        // host (ADR 0211) and Task.all worker patterns (ADR 0213).
+        // Literal braces and error reasons (ADR 0222), parse_json in the
+        // host (ADR 0221) and Task.all worker patterns (ADR 0223).
         "std-regex-braces",
         "serde-parse-json",
         "task-all-patterns",
@@ -2311,7 +2311,7 @@ fn main() effects { Console } {
     assert_eq!(run("js"), expected);
 }
 
-/// The standard library's limits of ADR 0211 (JSON and CSV text, std.bytes,
+/// The standard library's limits of ADR 0221 (JSON and CSV text, std.bytes,
 /// Array.filled) sit where the interpreter puts them, with the same errors.
 #[test]
 #[ignore = "requires Node.js 24"]

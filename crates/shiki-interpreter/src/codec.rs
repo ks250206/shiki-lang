@@ -10,7 +10,7 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 /// Input and output bytes and decoded values of one JSON or CSV conversion
-/// (ADR 0211; `standard/serde.rs` reads `std.serde.Value` with the same).
+/// (ADR 0221; `standard/serde.rs` reads `std.serde.Value` with the same).
 pub(crate) const MAX_BYTES: usize = 16 << 20;
 pub(crate) const MAX_VALUES: usize = 1 << 20;
 // Ignored values have no schema to bound their nesting (ADR 0078).

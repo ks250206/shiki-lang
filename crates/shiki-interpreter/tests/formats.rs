@@ -1085,7 +1085,7 @@ fn typed_sample_packing_limits_and_columnar_interop() {
   assert err_has(SciFormat.unpack_int([0, 0, 0, 0], "<f4"), "integer dtype")
   // 2^20 elements is the per-call limit.
   assert err_has(zarr.array_v2([1025, 1024], [1, 1], "<f8", zarr.NoCodec), "element limit")
-  // 524,296 bytes passed the 512 KiB byte limit before ADR 0211. Under the
+  // 524,296 bytes passed the 512 KiB byte limit before ADR 0221. Under the
   // 16 MiB limit, 2^20 eight-byte samples (8 MiB) are the most one call packs.
   let xs: Array[F64] = Array.filled(65537, 0.0)
   assert SciFormat.pack(xs, "<f8")?.len() == 524296

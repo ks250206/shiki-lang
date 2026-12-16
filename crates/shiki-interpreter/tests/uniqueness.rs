@@ -629,7 +629,7 @@ fn main() effects { Console } {
 
 #[test]
 fn field_reads_move_fields_that_are_not_read_again() {
-    // ADR 0218: `p.xs = bump(p.xs, i)`, `let mut xs = self.xs; ..;
+    // ADR 0228: `p.xs = bump(p.xs, i)`, `let mut xs = self.xs; ..;
     // S { xs: xs, ..self }` and `if let Some(l) = t.left` copied the whole
     // field on every call because `p`, `self` and `t` were read again.
     // Each loop copied a million-element array 4000 times: about 20 s in a
@@ -756,7 +756,7 @@ fn main() effects { Console } {
 
 #[test]
 fn struct_literals_and_variants_share_their_names() {
-    // ADR 0219: records built from a literal share its field names and
+    // ADR 0229: records built from a literal share its field names and
     // variants their tags; equality, ordering, printing and updates see the
     // same values as before.
     let out = run(r#"
@@ -785,7 +785,7 @@ fn main() effects { Console } {
 
 #[test]
 fn string_slices_take_time_proportional_to_their_length() {
-    // ADR 0217: `substring` and `s[a..<b]` walked the text from its start
+    // ADR 0227: `substring` and `s[a..<b]` walked the text from its start
     // and copied the whole string first: about 20 µs per slice near the end
     // of 1.6M chars. They now start from the cached position.
     let start = Instant::now();
@@ -831,7 +831,7 @@ fn main() effects { Console } {
 
 #[test]
 fn copy_report_names_fields_passed_while_their_record_is_used() {
-    // ADR 0218: a field argument that cannot move is shared with its
+    // ADR 0228: a field argument that cannot move is shared with its
     // record, so the callee's update copies it; one that moves is not.
     let src = "struct H { xs: Array[Int], n: Int }\n\
 fn bump(mut xs: Array[Int], i: Int) -> Array[Int] {\n  xs[i] = xs[i] + 1\n  xs\n}\n\

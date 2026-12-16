@@ -1,6 +1,6 @@
-# ADR 0216 — タスクと期限の中でも数値高速経路を使う
+# ADR 0226 — タスクと期限の中でも数値高速経路を使う
 
-採用。対象はインタプリタの数値高速経路（[ADR 0090](0090-fast-closures-and-stencils.md)、[ADR 0214](0214-numeric-path-functions-return-match.md)）とタスクの取り消し（`Task.all`、`Task.join`、`Task.zip`、`Task.timeout`）。言語の意味、結果、診断コードは変えない。取り消しに気づく時点だけが変わる。
+採用。対象はインタプリタの数値高速経路（[ADR 0090](0090-fast-closures-and-stencils.md)、[ADR 0224](0224-numeric-path-functions-return-match.md)）とタスクの取り消し（`Task.all`、`Task.join`、`Task.zip`、`Task.timeout`）。言語の意味、結果、診断コードは変えない。取り消しに気づく時点だけが変わる。
 
 ```shiki
 async fn spin(n: Int) -> F64 effects { Async } {

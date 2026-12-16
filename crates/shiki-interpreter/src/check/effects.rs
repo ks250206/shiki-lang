@@ -186,7 +186,7 @@ impl Checker<'_> {
         Ok(ty)
     }
 
-    /// Bind a worker closure's pattern parameters (ADR 0213): each
+    /// Bind a worker closure's pattern parameters (ADR 0223): each
     /// statement is `let pattern = param$i` or `let mut x = x`, which the
     /// parser wrote, and is checked as in the body of any other closure
     /// with a pattern parameter (ADR 0118).

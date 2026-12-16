@@ -4,7 +4,7 @@ use crate::value::Value as V;
 use shiki_syntax::{Diagnostic, Fallible, Literal as L, Span};
 
 const LIMIT: usize = 1_048_576;
-/// The longest array `Array.filled` and `Array.from_fn` make (ADR 0211):
+/// The longest array `Array.filled` and `Array.from_fn` make (ADR 0221):
 /// 2^24 elements, the bytes of the largest byte array of the standard
 /// library (`standard::BYTE_LIMIT`).
 pub(crate) const ARRAY_LENGTH: usize = 1 << 24;

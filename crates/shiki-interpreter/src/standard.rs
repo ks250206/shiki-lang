@@ -105,7 +105,7 @@ pub fn runtime(name: &str) -> Option<&'static str> {
         "Bytes" | "Hash" | "Uuid" => "binary",
         "Compress" => "compress",
         "Regex" => "pattern",
-        // The reader of `std.serde.parse_json` (ADR 0211).
+        // The reader of `std.serde.parse_json` (ADR 0221).
         "Json" if member == "parse_value" => "serde",
         "BigInt" | "BigFloat" | "Rational" | "Decimal" | "Interval" => "exact",
         _ => return None,
@@ -121,7 +121,7 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
     let pair = |t: Ty| Ty::Named(TUPLE.into(), vec![t, Int]);
     Some(match name {
         "WebFormat.encode" | "WebFormat.decode" => (vec![Str], Str),
-        // `std.serde.Value`; the checker requires the module (ADR 0211).
+        // `std.serde.Value`; the checker requires the module (ADR 0221).
         "Json.parse_value" => (vec![Str], Ty::Named(JSON_VALUE.into(), vec![])),
         "WebFormat.query" => (
             vec![Str],

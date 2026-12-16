@@ -1066,7 +1066,7 @@ impl Lower<'_> {
                 }
                 let param = self.bind(&c.params[0].0);
                 let mode = std::mem::replace(&mut self.mode, Mode::Sync);
-                // A pattern parameter binds its names first (ADR 0213).
+                // A pattern parameter binds its names first (ADR 0223).
                 let bindings: String = destructure.iter().map(|s| self.stmt(s)).collect();
                 let job = self.task(body);
                 self.mode = mode;

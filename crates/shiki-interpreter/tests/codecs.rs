@@ -174,7 +174,7 @@ fn main() effects { Console } {
 #[test]
 fn pretty_json_stops_at_the_byte_budget_while_indenting() {
     // 126 nested wrappers around 30,000 integers: 170 KB compact, about
-    // 23 MB once indented. The 16 MiB budget (ADR 0211) refuses it during
+    // 23 MB once indented. The 16 MiB budget (ADR 0221) refuses it during
     // indentation.
     let out = run(r#"enum Nest { Leaf(Array[Int]), Wrap(Array[Nest]) }
 fn main() effects { Console } {
@@ -453,7 +453,7 @@ fn lenient_json_skips_only_well_formed_bounded_values() {
             "]".repeat(depth)
         )
     };
-    // 1,048,576 values in all (ADR 0211; 262,144 before).
+    // 1,048,576 values in all (ADR 0221; 262,144 before).
     let many = format!("{{\"a\":1,\"skip\":[{}0]}}", "0,".repeat(1_048_572));
     let too_many = format!("{{\"a\":1,\"skip\":[{}0]}}", "0,".repeat(1_048_573));
     let source = format!(
@@ -461,7 +461,7 @@ fn lenient_json_skips_only_well_formed_bounded_values() {
 struct B {{ inner: A }}
 enum E {{ V(A) }}
 fn lenient(s: String) -> Result[A, String] {{ Json.decode_lenient(s) }}
-// One byte past the 16 MiB input limit (ADR 0211; 4 MiB before).
+// One byte past the 16 MiB input limit (ADR 0221; 4 MiB before).
 fn huge() -> String {{
   let block = "x".repeat(1048576)
   let mut s = "{{\"a\":1,\"skip\":\""
@@ -1396,7 +1396,7 @@ fn main() effects { Console } {
 
 #[test]
 fn serde_json_encode_enforces_cumulative_byte_limit() {
-    // Flattened Map[String, String] exceeding 16 MiB (ADR 0211; 4 MiB
+    // Flattened Map[String, String] exceeding 16 MiB (ADR 0221; 4 MiB
     // before) fails fast with size-limit error.
     let out = run(r#"
 struct Bag {

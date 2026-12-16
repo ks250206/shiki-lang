@@ -42,7 +42,7 @@ pub(super) enum Names {
 
 /// Whether two names are equal. Most names that differ already differ in
 /// their length or first byte, so those are compared before calling
-/// `memcmp` (ADR 0215).
+/// `memcmp` (ADR 0225).
 #[inline(always)]
 fn same_name(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.as_bytes().first() == b.as_bytes().first() && a == b
@@ -1792,7 +1792,7 @@ impl Vm<'_> {
     }
 
     /// Whether this read of `n.f` is the last use of the field of a local
-    /// that is used again, and moves the field (ADR 0218).
+    /// that is used again, and moves the field (ADR 0228).
     #[inline]
     fn field_moves(&self, n: &Name) -> bool {
         !self.globals.field_moves.is_empty() && self.globals.field_moves.contains(&n.span)
@@ -2040,7 +2040,7 @@ impl Vm<'_> {
     /// Run a loop nest as compiled numeric code, unless it is outside the
     /// subset or an observer (fuel, debugger, coverage) needs every step.
     /// Inside a task or under a deadline the code polls for cancellation
-    /// (ADR 0216).
+    /// (ADR 0226).
     #[inline(never)]
     fn compiled(&mut self, expr: &Expr, env: &mut Env) -> Option<Fallible<numeric::Outcome>> {
         if self.fuel.is_some() {
@@ -2091,7 +2091,7 @@ impl Vm<'_> {
     }
 
     /// A compiled loop nest reached a `return`: evaluate its result with the
-    /// locals the compiled code held at that point (ADR 0214).
+    /// locals the compiled code held at that point (ADR 0224).
     #[inline(never)]
     fn returned(
         &mut self,
@@ -2498,7 +2498,7 @@ impl Vm<'_> {
                         .find(|s| s.get(&v.text).is_some())
                         .and_then(|s| s.get_mut(&v.text))
                 {
-                    // The field's last use; the binding is used again (ADR 0218).
+                    // The field's last use; the binding is used again (ADR 0228).
                     val.take_field(&n.text)
                 } else if no_dbg
                     && let Var(v) = &base.kind
@@ -2682,7 +2682,7 @@ impl Vm<'_> {
 
 /// The `return` with this span among the statements that a compiled loop
 /// nest runs, and its value expression. The numeric compiler accepts a
-/// `return` only in these positions (ADR 0214).
+/// `return` only in these positions (ADR 0224).
 fn compiled_return(e: &Expr, span: Span) -> Option<Option<&Expr>> {
     use ExprKind::*;
     match &e.kind {
@@ -2778,7 +2778,7 @@ fn matches_pattern(p: &Pattern, v: &Value, scope: &mut ScopeFrame) -> bool {
 
 /// Bind an irrefutable pattern. Unlike [`matches_pattern`] it takes the
 /// value, so a binding moves it and a record or tuple that no one else
-/// holds gives up its parts instead of copying them (ADR 0215).
+/// holds gives up its parts instead of copying them (ADR 0225).
 fn bind_pattern(p: &Pattern, v: Value, scope: &mut ScopeFrame) {
     match (&p.kind, v) {
         (PatKind::Wild, _) => {}

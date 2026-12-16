@@ -97,7 +97,7 @@ enum Op {
     Branch(usize, bool, usize),
     Jump(usize, Span),
     /// `return` from the function around the loop nest: the evaluator
-    /// evaluates the returned expression of this site (ADR 0214).
+    /// evaluates the returned expression of this site (ADR 0224).
     Return(usize),
 }
 
@@ -139,7 +139,7 @@ fn overflow(span: Span) -> Diagnostic {
 }
 
 /// Called on every 256th backward jump of a compiled loop: inside a task
-/// or under a deadline it traps once the scope is cancelled (ADR 0216).
+/// or under a deadline it traps once the scope is cancelled (ADR 0226).
 pub(super) type Poll<'p> = Option<&'p dyn Fn(Span) -> Fallible<()>>;
 
 /// Runs the code to its end, or to a `return`: then the index of its site.
@@ -328,7 +328,7 @@ enum Source {
     /// environment binding `path[0]`, then each further name in its captures.
     Captured(Vec<String>, String),
     /// A packed column `name.field` of a struct of arrays (ADR 0109), or a
-    /// numeric field of a record (ADR 0219). A writable one is moved out of
+    /// numeric field of a record (ADR 0229). A writable one is moved out of
     /// its owner and put back, like a Local.
     Column(String, bool, String),
     /// The array that a use of an array const evaluates to (ADR 0168),
@@ -369,12 +369,12 @@ fn column<'v>(value: &'v Value, field: &str) -> Option<&'v Value> {
 enum Guard {
     /// A closure value, by the address of its definition (ADR 0090).
     Closure(usize),
-    /// A function value of this named function (ADR 0214).
+    /// A function value of this named function (ADR 0224).
     Named(String),
 }
 
 /// A `return` in the loop nest. The evaluator evaluates its expression with
-/// the locals that are in registers at that point (ADR 0214).
+/// the locals that are in registers at that point (ADR 0224).
 #[derive(Clone)]
 struct ReturnSite {
     span: Span,
@@ -423,7 +423,7 @@ pub(super) enum CacheEntry {
     /// inlined. The same closure usually comes back, so give up after a few.
     Uninlined(u8),
     /// Attempts rejected because of the values the loop saw, such as an
-    /// array of records or an empty array (ADR 0214). Other values may come
+    /// array of records or an empty array (ADR 0224). Other values may come
     /// later, so it is tried again, but after each failure it waits twice
     /// as many entries: a loop in a function called a million times is
     /// compiled about twenty times, not a million.
@@ -450,7 +450,7 @@ struct LoopCtx {
 
 /// An inlined body: its parameters and lets are the locals from `barrier`.
 /// In a closure every other name is one of its captures; a named function
-/// has none (ADR 0214).
+/// has none (ADR 0224).
 struct Inline<'e> {
     path: Vec<String>,
     captures: Option<&'e super::Scope>,
@@ -730,7 +730,7 @@ fn execute_template(
 
 /// What the evaluator lets a compiled loop nest do.
 pub(super) struct Options<'p> {
-    /// Inline calls of named functions (ADR 0214).
+    /// Inline calls of named functions (ADR 0224).
     pub functions: bool,
     pub poll: Poll<'p>,
 }
@@ -983,7 +983,7 @@ impl<'e> Compiler<'e> {
     }
     /// The register of the packed column `base.field` of a struct of
     /// arrays bound in the environment (ADR 0109), or of the numeric field
-    /// `base.field` of a record (ADR 0219).
+    /// `base.field` of a record (ADR 0229).
     fn column(&mut self, base: &'e Name, field: &'e Name) -> Option<Reg> {
         let name = base.text.as_str();
         let barrier = self.inlines.last().map_or(0, |i| i.barrier);
@@ -1020,7 +1020,7 @@ impl<'e> Compiler<'e> {
         Some(reg)
     }
     /// The register of the scalar field `base.field` of a record, for an
-    /// assignment to the field (ADR 0219).
+    /// assignment to the field (ADR 0229).
     fn scalar_field(&mut self, base: &'e Name, field: &'e Name) -> Option<Reg> {
         let (scope, Value::Record(..)) = binding(self.env, &base.text)? else {
             return None;
@@ -1103,7 +1103,7 @@ impl<'e> Compiler<'e> {
         }
     }
     /// A named function whose call can run inlined: a plain synchronous
-    /// body without contracts that run (ADR 0214).
+    /// body without contracts that run (ADR 0224).
     fn function(&self, name: &str) -> Option<&'e shiki_syntax::Function> {
         if !self.functions {
             return None;
@@ -1350,7 +1350,7 @@ impl<'e> Compiler<'e> {
             Statement::Assign(n, path, op, rhs) => {
                 // Nested places use the ordinary evaluator, except an
                 // element of a Soa column (ADR 0109) and a numeric field of
-                // a record or an element of its array field (ADR 0219).
+                // a record or an element of its array field (ADR 0229).
                 let (d, index) = match path.as_slice() {
                     [] => (self.lookup(n)?, None),
                     [Place::Index(e)] => (self.lookup(n)?, Some(e)),
@@ -1556,7 +1556,7 @@ impl<'e> Compiler<'e> {
                 self.inlines.last_mut().unwrap().returns.push(j);
             }
             // From the function around the nest: the evaluator evaluates
-            // the result with the locals of this point (ADR 0214).
+            // the result with the locals of this point (ADR 0224).
             Return(_) if self.inlines.is_empty() => {
                 let locals = self
                     .locals
@@ -2202,7 +2202,7 @@ fn main() effects { Console } {
     #[test]
     fn value_rejections_back_off() {
         // A loop over records is rejected because of the values it sees, so
-        // it is tried again, but less often each time (ADR 0214): a thousand
+        // it is tried again, but less often each time (ADR 0224): a thousand
         // calls compile it about log2(1000) times. Once its values become
         // numbers it compiles.
         let (out, trapped, n) = compiles(
@@ -2234,7 +2234,7 @@ fn main() effects { Console } {
     #[test]
     fn named_functions_in_loops_stop_recompiling() {
         // `f` holds a named function, which is inlined under a guard on the
-        // value (ADR 0214); `g` holds one that cannot be inlined, so that
+        // value (ADR 0224); `g` holds one that cannot be inlined, so that
         // loop is given up on after a few attempts, not recompiled on every
         // call.
         let (out, trapped, n) = compiles(
@@ -2259,7 +2259,7 @@ fn main() effects { Console } {
 
     #[test]
     fn named_function_calls_compile_inline() {
-        // Calls of named functions run inside the compiled loop (ADR 0214):
+        // Calls of named functions run inside the compiled loop (ADR 0224):
         // their parameters are copies, an early `return` ends only the
         // call, and a recursive or contracted function stays a call.
         TEMPLATES.with(|c| c.set(0));
@@ -2370,7 +2370,7 @@ fn main() effects { Console } {
     #[test]
     fn returns_leave_the_compiled_loop() {
         // A `return` in the nest ends the function: the evaluator
-        // evaluates its value with the locals of that point (ADR 0214),
+        // evaluates its value with the locals of that point (ADR 0224),
         // after the arrays went back to their bindings.
         TEMPLATES.with(|c| c.set(0));
         let (out, trapped, n) = compiles(

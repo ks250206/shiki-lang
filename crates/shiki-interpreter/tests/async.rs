@@ -213,7 +213,7 @@ fn task_all_rejects_worker_closures_that_are_not_one_async_call() {
 #[test]
 fn task_all_worker_closures_destructure_pattern_parameters() {
     // A pattern parameter binds before the task's arguments are evaluated,
-    // as in any other closure (ADR 0213).
+    // as in any other closure (ADR 0223).
     let source = r#"struct P { x: Int, y: Int }
 fn log(n: Int) -> Int effects { Console } { println(("arg", n)); n }
 async fn add(a: Int, b: Int) -> Int effects { Async, Console } { println(("task", a)); a + b }
@@ -384,7 +384,7 @@ async fn main() effects { Async, Console } {
 }
 #[test]
 fn compiled_loops_in_tasks_stop_when_cancelled() {
-    // The loops run as compiled code inside tasks and timeouts (ADR 0216):
+    // The loops run as compiled code inside tasks and timeouts (ADR 0226):
     // they see the cancellation, and the cleanup reads the updated counter.
     let p = parse(
         r#"fn step(i: Int) -> Int { if i % 3 == 0 { i >> 1 } else { i + 1 } }

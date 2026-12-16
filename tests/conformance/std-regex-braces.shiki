@@ -1,5 +1,5 @@
 // A `{` that cannot start a counted repetition is a literal, as in RE2
-// (ADR 0212), and an invalid pattern's error names the parser's reason.
+// (ADR 0222), and an invalid pattern's error names the parser's reason.
 // All targets run this file, the JavaScript backend included.
 import std.regex
 

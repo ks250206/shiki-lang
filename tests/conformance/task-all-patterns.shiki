@@ -1,5 +1,5 @@
 // A Task.all worker closure may destructure its parameter like any other
-// closure (ADR 0213). The pattern binds before the task's arguments are
+// closure (ADR 0223). The pattern binds before the task's arguments are
 // evaluated, in the task that runs Task.all.
 struct Point { x: Int, y: Int }
 

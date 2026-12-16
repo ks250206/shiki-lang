@@ -6,7 +6,7 @@
 class TomlDatetime {
   constructor(text) { this.text = text; }
 }
-// formats.rs keeps its own limits, below the JSON codec's (ADR 0211).
+// formats.rs keeps its own limits, below the JSON codec's (ADR 0221).
 const FORMAT_MAX_BYTES = 4 * 1024 * 1024;
 const FORMAT_MAX_VALUES = 262144;
 const fmtKeys = map => [...map.keys()].sort(codeOrder);
