@@ -326,19 +326,31 @@ pub fn path_params(pattern: String, req: Request) -> Result[Option[Array[(String
   }
   let values = req_path.split("/")
   let mut matched = keys.len() == values.len()
+  let mut param_names: Array[String] = []
+  for i in 0..<keys.len() {
+    let key = keys[i]
+    let raw_val = values.get(i).unwrap_or("")
+    if key.contains("{") || key.contains("}") {
+      if !key.starts_with("{") || !key.ends_with("}") || key.byte_len() < 3 { return Err("invalid path parameter") }
+      let name = key.substring(1, key.len() - 1).unwrap_or("")
+      if name.contains("{") || name.contains("}") || name.trim() != name { return Err("invalid path parameter") }
+      if param_names.len() >= 256 { return Err("too many path parameters") }
+      for existing in param_names {
+        if existing == name { return Err("duplicate path parameter") }
+      }
+      param_names = param_names.push(name)
+    } else if !raw_val.contains("%") && key != raw_val {
+      matched = false
+    }
+  }
+  if !matched { return Ok(None) }
   let mut fields: Array[(String, String)] = []
   for i in 0..<keys.len() {
     let key = keys[i]
     let raw_val = values.get(i).unwrap_or("")
     let value = if raw_val.contains("%") { WebFormat.decode(raw_val)? } else { raw_val }
-    if key.contains("{") || key.contains("}") {
-      if !key.starts_with("{") || !key.ends_with("}") || key.byte_len() < 3 { return Err("invalid path parameter") }
+    if key.starts_with("{") && key.ends_with("}") {
       let name = key.substring(1, key.len() - 1).unwrap_or("")
-      if name.contains("{") || name.contains("}") || name.trim() != name { return Err("invalid path parameter") }
-      if fields.len() >= 256 { return Err("too many path parameters") }
-      for field in fields {
-        if field.0 == name { return Err("duplicate path parameter") }
-      }
       if value.is_empty() { matched = false }
       fields = fields.push((name, value))
     } else if key != value {
@@ -409,6 +421,62 @@ pub async fn proceed(req: Request) -> Result[Request, Response] effects { Async 
 
 pub async fn unchanged(req: Request, res: Response) -> Response effects { Async } {
   res
+}
+
+// Flat async routing helpers and fallible middleware (`try_wrap_async`) so
+// `before` / `after` can propagate `Result[_, String]` errors with `?` and
+// multi-route handlers do not need nested fallback closures.
+pub enum Middleware {
+  Continue(Request),
+  Respond(Response),
+}
+
+pub fn path_only(req: Request) -> String {
+  match req.path.split_once("?") {
+    Some(p) => p.0,
+    None => req.path,
+  }
+}
+
+pub fn matches(req: Request, method: String, path: String) -> Bool {
+  req.method == method && path_only(req) == path
+}
+
+pub async fn try_route_async(req: Request, method: String, path: String, handle: async fn(Request) -> Result[Response, String] effects { Async | e }) -> Result[Option[Response], String] effects { Async | e } {
+  if matches(req, method, path) {
+    Ok(Some((await handle(req))?))
+  } else {
+    Ok(None)
+  }
+}
+
+pub async fn try_route_params_async(req: Request, method: String, pattern: String, handle: async fn(Request, Array[(String, String)]) -> Result[Response, String] effects { Async | e }) -> Result[Option[Response], String] effects { Async | e } {
+  if req.method != method {
+    return Ok(None)
+  }
+  match path_params(pattern, req) {
+    Ok(Some(fields)) => Ok(Some((await handle(req, fields))?)),
+    Ok(None) => Ok(None),
+    Err(_) => Ok(Some(empty(400))),
+  }
+}
+
+pub async fn try_wrap_async(req: Request, before: async fn(Request) -> Result[Middleware, String] effects { Async | e }, handle: async fn(Request) -> Result[Response, String] effects { Async | e }, after: async fn(Request, Response) -> Result[Response, String] effects { Async | e }) -> Result[Response, String] effects { Async | e } {
+  match (await before(req))? {
+    Continue(next) => {
+      let res = (await handle(next))?
+      await after(next, res)
+    }
+    Respond(early) => await after(req, early),
+  }
+}
+
+pub async fn pass(req: Request) -> Result[Middleware, String] effects { Async } {
+  Ok(Continue(req))
+}
+
+pub async fn keep(req: Request, res: Response) -> Result[Response, String] effects { Async } {
+  Ok(res)
 }
 
 pub fn html(status: Int, value: String) -> Result[Response, String] {

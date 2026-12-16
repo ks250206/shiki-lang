@@ -19,7 +19,7 @@ impl<'a> TypeScope<'a> {
     pub fn signature(sig: &'a Signature<'_>) -> Self {
         Self {
             params: sig.generics,
-            bounds: sig.bounds,
+            bounds: &sig.bounds,
             items: Some(&sig.items),
         }
     }
@@ -148,7 +148,15 @@ impl Inference {
             p: &Projection,
             owner: &Ty,
         ) -> Fallible<Ty> {
-            let key = (record.to_owned(), p.interface.clone());
+            let slot = match p.interface.split_once('#') {
+                Some((base @ ("From" | "TryFrom"), src))
+                    if super::descriptor(owner).as_deref() == Some(src) =>
+                {
+                    base.to_owned()
+                }
+                _ => p.interface.clone(),
+            };
+            let key = (record.to_owned(), slot);
             let Some(binding) = g.associated.get(&key).and_then(|items| items.get(&p.item)) else {
                 return Err(Diagnostic::new(
                     "SHK-T007",

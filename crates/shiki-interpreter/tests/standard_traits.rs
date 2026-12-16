@@ -459,9 +459,19 @@ fn implementation_and_bound_diagnostics() {
         "missing associated type 'Output'",
     );
     reject(
-        "fn conv[T: From[Int]](x: Int) -> T { T.from(x) }\nfn main() {}\n",
+        "fn conv[T: Index[Int]](x: T) -> Int { 0 }\nfn main() {}\n",
         "SHK-P001",
-        "'From[...]' is not supported as a bound",
+        "'Index[...]' is not supported as a bound",
+    );
+    reject(
+        "fn conv[T: From](x: Int) -> T { T.from(x) }\nfn main() {}\n",
+        "SHK-T007",
+        "a bound on From needs a type argument",
+    );
+    reject(
+        "fn conv[A, B: From[A]](x: A) -> B { B.from(x) }\nfn main() {}\n",
+        "SHK-T007",
+        "a bound on From takes a concrete source type",
     );
     reject(
         "struct P { x: Int }\nfn big[T: Ord](xs: Array[T]) -> Option[T] { xs.iter().max() }\nfn main() { let b = big([P { x: 1 }]) }\n",
@@ -869,15 +879,58 @@ pub fn local_call(s: String) -> Int { Fast.parse(s) }
     check(&linked_variant).unwrap().run(&mut out).unwrap();
     assert_eq!(String::from_utf8(out).unwrap(), "5\n2\n");
 
-    // P1-8: non-operator traits on built-in types are rejected cleanly.
+    // P1-8: non-operator/non-conversion standard traits on built-in types are rejected cleanly.
     reject(
         r#"
 struct Local { x: Int }
-impl From[Local] for Int { fn from(l: Local) -> Int { l.x } }
+impl Display for Int { fn to_string(self: Self) -> String { "x" } }
 fn main() {}
 "#,
         "SHK-T007",
-        "only binary operator traits",
+        "only binary operator and conversion traits",
+    );
+    // From/TryFrom for a built-in type with a non-local argument is still rejected.
+    reject(
+        r#"
+impl From[Int] for String { fn from(x: Int) -> String { x.to_string() } }
+fn main() {}
+"#,
+        "SHK-T007",
+        "needs a trait argument defined in this module",
+    );
+    // From/TryFrom for a built-in target with a local argument is permitted
+    // (covered type parameter) and works with From.from, .into(), TryFrom, and `?`.
+    let from_local_to_builtin = r#"
+enum LocalErr { Bad(Int) }
+impl From[LocalErr] for String {
+  fn from(e: LocalErr) -> String {
+    match e { Bad(n) => "bad " + n.to_string() }
+  }
+}
+impl TryFrom[LocalErr] for Int {
+  type Error = String
+  fn try_from(e: LocalErr) -> Result[Int, String] {
+    match e {
+      Bad(n) if n >= 0 => Ok(n),
+      Bad(_) => Err("negative"),
+    }
+  }
+}
+fn fail_local() -> Result[Int, LocalErr] { Err(Bad(7)) }
+fn propagate_to_string() -> Result[Int, String] { Ok(fail_local()? + 1) }
+fn main() effects { Console } {
+  let e = Bad(5)
+  let s: String = e.into()
+  println(s)
+  println(String.from(Bad(9)))
+  println(Int.try_from(Bad(4)))
+  println(Int.try_from(Bad(-1)))
+  println(propagate_to_string())
+}
+"#;
+    assert_eq!(
+        output(from_local_to_builtin),
+        "bad 5\nbad 9\nOk(4)\nErr(\"negative\")\nErr(\"bad 7\")\n"
     );
 
     // P2-1: tuples of user Ord types work in `.sorted()`, `.min()`, `.max()`.
@@ -1193,5 +1246,411 @@ fn read() -> Result[Int, Bool] { Err(true) }
 fn run() -> Result[Int, AppError] { Ok(read()?) }",
         "SHK-T001",
         "'?' cannot convert the error Bool to AppError: implement From[Bool] for AppError",
+    );
+    // When the orphan rule forbids implementing From[source] for target in
+    // this module (e.g. String -> std.http.Response), `?` should not suggest
+    // an impossible `impl From[...]`.
+    let foreign_err = check(
+        &load(
+            "import std.http\nfn f() -> Result[Int, http.Response] {\n  let n = \"1\".parse[Int]()?\n  Ok(n)\n}\nfn main() {}\n",
+            |_, _| Err(ErrorKind::NotFound.into()),
+        )
+        .unwrap(),
+    )
+    .err()
+    .expect("expected SHK-T001");
+    assert_eq!(foreign_err.code, "SHK-T001");
+    assert!(
+        foreign_err
+            .message
+            .contains("convert it with .map_err(...)"),
+        "{}",
+        foreign_err.message
+    );
+    assert!(
+        !foreign_err.message.contains("implement From["),
+        "should not suggest impossible orphan impl: {}",
+        foreign_err.message
+    );
+
+    // Nested local types inside built-in container arguments (Option[L], Array[L])
+    // satisfy the orphan rule for From / TryFrom on built-in targets.
+    assert_eq!(
+        output(
+            r#"
+struct Tag { name: String }
+impl From[Option[Tag]] for Bool {
+  fn from(x: Option[Tag]) -> Bool { x.is_some() }
+}
+impl From[Array[Tag]] for String {
+  fn from(xs: Array[Tag]) -> String { xs.len().to_string() }
+}
+fn main() effects { Console } {
+  let a: Bool = Some(Tag { name: "x" }).into()
+  let none: Option[Tag] = None
+  let b: Bool = Bool.from(none)
+  let c: String = [Tag { name: "a" }, Tag { name: "b" }].into()
+  println((a, b, c))
+}
+"#
+        ),
+        "(true, false, \"2\")\n"
+    );
+}
+
+#[test]
+fn from_and_try_from_generic_bounds_work_with_try_and_conversions() {
+    let program = r#"
+enum AppErr {
+  Msg(String),
+  Code(Int),
+}
+
+impl From[String] for AppErr {
+  fn from(s: String) -> AppErr { AppErr.Msg(s) }
+}
+
+impl From[Int] for AppErr {
+  fn from(n: Int) -> AppErr { AppErr.Code(n) }
+}
+
+struct Positive { n: Int }
+
+impl TryFrom[Int] for Positive {
+  type Error = String
+  fn try_from(v: Int) -> Result[Positive, String] {
+    if v > 0 { Ok(Positive { n: v }) } else { Err("must be positive") }
+  }
+}
+
+struct Tag { name: String }
+impl From[Tag] for String {
+  fn from(t: Tag) -> String { "tag:" + t.name }
+}
+
+fn parse_int[E: From[String]](s: String) -> Result[Int, E] {
+  let n = s.parse[Int]()?
+  Ok(n)
+}
+
+fn multi_err[E: From[String] + From[Int]](flag: Int) -> Result[Int, E] {
+  if flag == 0 {
+    let n = "bad".parse[Int]()?
+    return Ok(n)
+  }
+  if flag == 1 {
+    return Err(E.from(404))
+  }
+  let f = fn(msg: String) -> E { E.from(msg) }
+  Err(f("closure"))
+}
+
+fn widen_u8[T: From[U8]](x: U8) -> T {
+  T.from(x)
+}
+
+fn narrow_int[T: TryFrom[Int, Error = String]](x: Int) -> Result[T, String] {
+  T.try_from(x)
+}
+
+fn tag_into[T: From[Tag]](t: Tag) -> T {
+  t.into()
+}
+
+async fn parse_async[E: From[String]](s: String) -> Result[Int, E] effects { Async } {
+  let n = s.parse[Int]()?
+  Ok(n)
+}
+
+async fn main() effects { Async, Console } {
+  let a: Result[Int, AppErr] = parse_int("42")
+  let b: Result[Int, AppErr] = parse_int("nope")
+  let c: Result[Int, String] = parse_int("nope")
+  let d: Result[Int, AppErr] = multi_err(0)
+  let e: Result[Int, AppErr] = multi_err(1)
+  let f: Result[Int, AppErr] = multi_err(2)
+  let w1: Int = widen_u8(7u8)
+  let w2: U16 = widen_u8(7u8)
+  let n1: Result[U8, String] = narrow_int(200)
+  let n2: Result[U8, String] = narrow_int(300)
+  let n3: Result[Positive, String] = narrow_int(5)
+  let n4: Result[Positive, String] = narrow_int(-1)
+  let t: String = tag_into(Tag { name: "v1" })
+  let g: Result[Int, AppErr] = await parse_async("99")
+  let h: Result[Int, AppErr] = await parse_async("bad")
+  println((a, b.is_err(), c.is_err(), d.is_err(), e, f, w1, w2, n1, n2.is_err(), n3, n4, t, g, h.is_err()))
+}
+"#;
+    assert_eq!(
+        output(program),
+        "(Ok(42), true, true, true, Err(Code(404)), Err(Msg(\"closure\")), 7, 7, Ok(200), true, Ok(Positive { n: 5 }), Err(\"must be positive\"), \"tag:v1\", Ok(99), true)\n"
+    );
+
+    reject(
+        "fn parse_int[E: From[String]](s: String) -> Result[Int, E] { Ok(s.parse[Int]()?) }\nfn main() { let _: Result[Int, Bool] = parse_int(\"1\") }\n",
+        "SHK-T007",
+        "Bool does not implement From[String]",
+    );
+    reject(
+        "fn dup[E: From[String] + From[String]](s: String) -> E { E.from(s) }\nfn main() {}\n",
+        "SHK-T007",
+        "duplicate trait bound",
+    );
+}
+
+#[test]
+fn associated_constants_work_in_traits_impls_generics_and_modules() {
+    let program = r#"
+trait Bounded {
+  const MIN: Int
+  const MAX: Int
+  fn label(self: Self) -> String
+}
+
+struct Byte { v: Int }
+
+impl Byte {
+  pub const ZERO: Int = 0
+  const STEP: Int = 1
+}
+
+impl Bounded for Byte {
+  const MIN: Int = Self.ZERO
+  const MAX: Int = 255
+  fn label(self: Self) -> String {
+    "Byte(" + self.v.to_string() + "/" + Self.MAX.to_string() + ")"
+  }
+}
+
+impl Bounded for Int {
+  const MIN: Int = -100
+  const MAX: Int = 100
+  fn label(self: Self) -> String { self.to_string() }
+}
+
+fn clamp_for[T: Bounded](x: Int) -> Int {
+  if x < T.MIN { T.MIN } else if x > T.MAX { T.MAX } else { x }
+}
+
+async fn async_max[T: Bounded]() -> Int effects { Async } {
+  T.MAX
+}
+
+async fn main() effects { Async, Console } {
+  let b = Byte { v: 42 }
+  println((Byte.ZERO, Byte.STEP, Byte.MIN, Byte.MAX, b.label()))
+  println((clamp_for[Byte](-5), clamp_for[Byte](300), clamp_for[Int](500)))
+  println((await async_max[Byte](), await async_max[Int]()))
+}
+"#;
+    assert_eq!(
+        output(program),
+        "(0, 1, 0, 255, \"Byte(42/255)\")\n(0, 255, 100)\n(255, 100)\n"
+    );
+
+    // Cross-module inherent & trait associated constants + privacy check.
+    let lib = r#"
+pub trait Bounded {
+  const MAX: Int
+}
+pub struct Byte { pub v: Int }
+impl Byte {
+  pub const ZERO: Int = 0
+  const SECRET: Int = 99
+}
+impl Bounded for Byte {
+  const MAX: Int = 255
+}
+"#;
+    let main = r#"
+import lib
+fn read_max[T: lib.Bounded]() -> Int { T.MAX }
+fn main() effects { Console } {
+  println((lib.Byte.ZERO, lib.Byte.MAX, read_max[lib.Byte]()))
+}
+"#;
+    let linked = load(main, |path, _| {
+        if path == "lib" {
+            Ok(lib.into())
+        } else {
+            Err(ErrorKind::NotFound.into())
+        }
+    })
+    .unwrap();
+    let mut buf = Vec::new();
+    check(&linked).unwrap().run(&mut buf).unwrap();
+    assert_eq!(String::from_utf8(buf).unwrap(), "(0, 255, 255)\n");
+
+    let priv_err = load(
+        "import lib\nfn main() { let _ = lib.Byte.SECRET }\n",
+        |path, _| {
+            if path == "lib" {
+                Ok(lib.into())
+            } else {
+                Err(ErrorKind::NotFound.into())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(priv_err.code, "SHK-N004");
+
+    reject(
+        "trait B { const MAX: Int }\nstruct S {}\nimpl B for S {}\nfn main() {}\n",
+        "SHK-T007",
+        "missing associated constant 'MAX'",
+    );
+    reject(
+        "trait B { const MAX: Int }\nstruct S {}\nimpl B for S { const MAX: String = \"hi\" }\nfn main() {}\n",
+        "SHK-T007",
+        "associated constant 'MAX' must have type Int, not String",
+    );
+    reject(
+        "trait B { const MAX: Int }\nstruct S {}\nimpl B for S { const MAX: Int = 1\n const EXTRA: Int = 2 }\nfn main() {}\n",
+        "SHK-T007",
+        "does not declare associated constant 'EXTRA'",
+    );
+    // Clean diagnostics without internal `@const#` / `@@const#` / `TryFrom#` names.
+    reject(
+        "struct S {}\nimpl S { const Z: Int = 1\n const Z: Int = 2 }\nfn main() {}\n",
+        "SHK-N002",
+        "duplicate name 'S.Z'",
+    );
+    reject(
+        "trait B { const MAX: Int }\nstruct S {}\nimpl B for S { const MAX: Int = { println(\"x\")\n 1 } }\nfn main() {}\n",
+        "SHK-E001",
+        "associated constant MAX cannot perform effects",
+    );
+    reject(
+        "trait Lim { const MAX: Int }\nfn f(x: dyn Lim) {}\nfn main() {}\n",
+        "SHK-T007",
+        "'MAX' is an associated constant",
+    );
+    reject(
+        "fn f[T: TryFrom[Int, Error = String]](x: Int) -> Result[T, String] { T.try_from(x) }\nfn main() { let _: Result[Int, String] = f(1) }\n",
+        "SHK-T007",
+        "Int does not implement TryFrom[Int]",
+    );
+}
+
+#[test]
+fn blanket_trait_impls_work_for_nominal_builtin_generics_and_dyn() {
+    let program = r##"
+trait Show {
+  fn show(self: Self) -> String
+}
+trait Banner {
+  fn banner(self: Self) -> String
+}
+trait DoubleBanner {
+  fn double_banner(self: Self) -> String
+}
+
+impl[T: Show] Banner for T {
+  fn banner(self: Self) -> String {
+    "[" + self.show() + "]"
+  }
+}
+
+impl[T: Banner] DoubleBanner for T {
+  fn double_banner(self: Self) -> String {
+    self.banner() + self.banner()
+  }
+}
+
+struct User { name: String }
+impl Show for User {
+  fn show(self: Self) -> String { self.name }
+}
+impl Show for Int {
+  fn show(self: Self) -> String { "#" + self.to_string() }
+}
+
+fn print_banner[B: Banner](x: B) effects { Console } {
+  println(x.banner())
+}
+
+fn call_blanket_from_bound[T: Show](x: T) -> String {
+  x.banner()
+}
+
+trait Fancy: Banner {
+  fn fancy(self: Self) -> String
+}
+impl Fancy for User {
+  fn fancy(self: Self) -> String { "fancy:" + self.banner() }
+}
+
+fn main() effects { Console } {
+  let u = User { name: "Ada" }
+  println(u.banner())
+  println(42.banner())
+  println(u.double_banner())
+  println(call_blanket_from_bound(u))
+  println(u.fancy())
+  print_banner(u)
+  print_banner(7)
+  let items: Array[dyn Banner] = [u, 99]
+  for item in items {
+    println(item.banner())
+  }
+}
+"##;
+    assert_eq!(
+        output(program),
+        "[Ada]\n[#42]\n[Ada][Ada]\n[Ada]\nfancy:[Ada]\n[Ada]\n[#7]\n[Ada]\n[#99]\n"
+    );
+
+    // Supertrait backed by a blanket impl MUST still check the blanket's bounds.
+    reject(
+        "trait Show { fn show(self: Self) -> String }\ntrait Banner { fn banner(self: Self) -> String }\nimpl[T: Show] Banner for T { fn banner(self: Self) -> String { self.show() } }\ntrait Fancy: Banner { fn fancy(self: Self) -> String }\nstruct Plain {}\nimpl Fancy for Plain { fn fancy(self: Self) -> String { \"x\" } }\nfn main() {}\n",
+        "SHK-T007",
+        "requires an implementation of its supertrait Banner",
+    );
+
+    // Cyclic blanket impls are rejected cleanly.
+    reject(
+        "trait A { fn a(self: Self) -> Int }\ntrait B { fn b(self: Self) -> Int }\nimpl[T: B] A for T { fn a(self: Self) -> Int { self.b() } }\nimpl[T: A] B for T { fn b(self: Self) -> Int { self.a() } }\nfn main() {}\n",
+        "SHK-T007",
+        "cyclic blanket trait implementation",
+    );
+
+    // Type parameter with type arguments in blanket position gives a clear error.
+    reject(
+        "trait Show { fn show(self: Self) -> String }\ntrait Banner { fn banner(self: Self) -> String }\nimpl[T: Show] Banner for T[Int] { fn banner(self: Self) -> String { \"x\" } }\nfn main() {}\n",
+        "SHK-T007",
+        "type parameter 'T' cannot take type arguments",
+    );
+
+    // Unsatisfied blanket bound is rejected cleanly.
+    reject(
+        "trait Show { fn show(self: Self) -> String }\ntrait Banner { fn banner(self: Self) -> String }\nimpl[T: Show] Banner for T { fn banner(self: Self) -> String { self.show() } }\nstruct Plain {}\nfn f[B: Banner](x: B) -> String { x.banner() }\nfn main() { let _ = f(Plain {}) }\n",
+        "SHK-T007",
+        "Plain does not implement Banner",
+    );
+
+    // Overlapping blanket + concrete impl is rejected (both orders).
+    reject(
+        "trait Show { fn show(self: Self) -> String }\ntrait Banner { fn banner(self: Self) -> String }\nstruct S {}\nimpl Banner for S { fn banner(self: Self) -> String { \"s\" } }\nimpl[T: Show] Banner for T { fn banner(self: Self) -> String { self.show() } }\nfn main() {}\n",
+        "SHK-T007",
+        "conflicting trait implementation",
+    );
+    reject(
+        "trait Show { fn show(self: Self) -> String }\ntrait Banner { fn banner(self: Self) -> String }\nstruct S {}\nimpl[T: Show] Banner for T { fn banner(self: Self) -> String { self.show() } }\nimpl Banner for S { fn banner(self: Self) -> String { \"s\" } }\nfn main() {}\n",
+        "SHK-T007",
+        "conflicting trait implementation",
+    );
+
+    // Blanket impl on trait with associated function/constant is rejected.
+    reject(
+        "trait Show { fn show(self: Self) -> String }\ntrait Zero { fn zero() -> Self }\nimpl[T: Show] Zero for T { fn zero() -> Self { T.zero() } }\nfn main() {}\n",
+        "SHK-T007",
+        "a blanket impl cannot implement Zero",
+    );
+
+    // Orphan rule blocks blanket impl of standard or foreign traits.
+    reject(
+        "trait Show { fn show(self: Self) -> String }\nimpl[T: Show] Display for T { fn to_string(self: Self) -> String { self.show() } }\nfn main() {}\n",
+        "SHK-T007",
+        "Display",
     );
 }

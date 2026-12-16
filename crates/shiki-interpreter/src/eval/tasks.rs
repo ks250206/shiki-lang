@@ -296,7 +296,7 @@ impl Vm<'_> {
             },
             Job::Call { callee, args } => {
                 if let Some(sig) = self.globals.functions.get(&callee.text) {
-                    self.invoke(sig.function, args)?
+                    self.invoke_at(sig.function, args, t.span)?
                 } else if self.handlers.iter().any(|(name, _)| *name == callee.text) {
                     self.substitute(&callee.text, args, t.span)?
                 } else if callee.text.starts_with("Db.")
@@ -493,6 +493,7 @@ impl Vm<'_> {
             (self.globals, self.captures, self.policy, self.depth);
         let measures = &self.measures;
         let handlers = &self.handlers;
+        let call_stack = &self.call_stack;
         let error = || Diagnostic::new("SHK-R010", span, "task worker failed");
         let winner = AtomicUsize::new(usize::MAX);
         // Output streams in argument order while the tasks run (ADR 0166).
@@ -516,6 +517,7 @@ impl Vm<'_> {
                 constants: Default::default(),
                 envs: Vec::new(),
                 fuel: None,
+                call_stack: call_stack.clone(),
             };
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm.start(t)))
                 .unwrap_or_else(|_| Err(error()));

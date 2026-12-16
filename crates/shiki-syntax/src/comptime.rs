@@ -17,16 +17,16 @@ pub struct MacroExpansion {
 #[derive(Default)]
 pub(super) struct Context {
     macros: HashMap<String, Template>,
-    imports: HashMap<String, Library>,
+    imports: HashMap<String, (Library, bool)>,
     generated: usize,
     pub expansions: Vec<MacroExpansion>,
-    /// This module's evaluated constants and whether each is public.
-    pub consts: HashMap<String, (bool, Constant)>,
+    /// This module's evaluated constants and their visibility.
+    pub consts: HashMap<String, (Visibility, Constant)>,
     /// This module's traits with associated functions (see [`Library`]).
     pub(super) static_traits: std::collections::HashSet<String>,
     /// Constants and traits with associated functions that this module
     /// re-exports with `pub import` (ADR 0167), under their own names.
-    reexported_consts: HashMap<String, (bool, Constant)>,
+    reexported_consts: HashMap<String, (Visibility, Constant)>,
     reexported_traits: std::collections::HashSet<String>,
 }
 
@@ -35,26 +35,32 @@ pub(super) struct Context {
 #[derive(Clone)]
 pub(super) struct Library(
     Arc<HashMap<String, Template>>,
-    Arc<HashMap<String, (bool, Constant)>>,
+    Arc<HashMap<String, (Visibility, Constant)>>,
     /// Traits whose bounds need a witness: they declare (or inherit) an
     /// associated function such as `fn zero() -> Self` (#215).
     Arc<std::collections::HashSet<String>>,
 );
 
 impl Library {
-    /// Whether the module declares a public constant `name`.
-    pub(super) fn exports_const(&self, name: &str) -> bool {
-        self.1.get(name).is_some_and(|(public, _)| *public)
+    /// Whether the module exports constant `name` to an importer in `same_package`.
+    pub(super) fn exports_const(&self, name: &str, same_package: bool) -> bool {
+        self.1
+            .get(name)
+            .is_some_and(|(vis, _)| vis.visible_to(same_package))
     }
-    /// Whether the module declares a macro `name`, and whether it is
-    /// public (#248).
-    pub(super) fn macro_visibility(&self, name: &str) -> Option<bool> {
-        self.0.get(name).map(|t| t.signature.name.public)
+    /// The visibility of constant `name`, if declared in this module.
+    pub(super) fn const_visibility(&self, name: &str) -> Option<Visibility> {
+        self.1.get(name).map(|(vis, _)| *vis)
+    }
+    /// The visibility of macro `name`, if declared in this module (#248).
+    pub(super) fn macro_visibility(&self, name: &str) -> Option<Visibility> {
+        self.0.get(name).map(|t| t.visibility)
     }
 }
 
 struct Template {
     signature: Arc<Prototype>,
+    visibility: Visibility,
     body: Tree,
     size: usize,
 }
@@ -414,8 +420,9 @@ impl Context {
         )
     }
 
-    pub(super) fn import(&mut self, alias: &str, library: &Library) {
-        self.imports.insert(alias.to_string(), library.clone());
+    pub(super) fn import(&mut self, alias: &str, library: &Library, same_package: bool) {
+        self.imports
+            .insert(alias.to_string(), (library.clone(), same_package));
     }
 
     /// `pub import geo.{LIMIT, Zero}` (ADR 0167): the module exports the
@@ -425,10 +432,10 @@ impl Context {
     /// Each re-export copies the constant, so the copy counts against the
     /// budgets of the package (ADR 0168).
     pub(super) fn reexport(&mut self, name: &Name, library: &Library) -> Fallible<()> {
-        if let Some((true, value)) = library.1.get(&name.text) {
+        if let Some((Visibility::Public, value)) = library.1.get(&name.text) {
             crate::constant::charge_reexport(value, name.span)?;
             self.reexported_consts
-                .insert(name.text.clone(), (true, value.clone()));
+                .insert(name.text.clone(), (Visibility::Public, value.clone()));
         }
         if library.2.contains(&name.text) {
             self.reexported_traits.insert(name.text.clone());
@@ -445,14 +452,14 @@ impl Context {
     /// functions, whose bounds take a witness (#215).
     pub(super) fn imports_static_trait(&self, name: &str) -> bool {
         name.split_once("::")
-            .and_then(|(alias, member)| self.imports.get(alias).map(|l| (l, member)))
+            .and_then(|(alias, member)| self.imports.get(alias).map(|(l, _)| (l, member)))
             .is_some_and(|(library, member)| library.2.contains(member))
     }
 
     /// Whether `alias::NAME` names a constant of an imported module.
     pub fn imports_const(&self, name: &str) -> bool {
         name.split_once("::")
-            .and_then(|(alias, member)| self.imports.get(alias).map(|l| (l, member)))
+            .and_then(|(alias, member)| self.imports.get(alias).map(|(l, _)| (l, member)))
             .is_some_and(|(library, member)| library.1.contains_key(member))
     }
 
@@ -461,15 +468,19 @@ impl Context {
         let Some((alias, member)) = name.text.split_once("::") else {
             return Ok(None);
         };
-        let Some((public, value)) = self.imports.get(alias).and_then(|l| l.1.get(member)) else {
+        let Some((library, same_package)) = self.imports.get(alias) else {
             return Ok(None);
         };
-        if !public {
-            return Err(Diagnostic::new(
-                "SHK-N004",
-                name.span,
-                format!("const '{alias}.{member}' is private; declare it with pub const"),
-            ));
+        let Some((vis, value)) = library.1.get(member) else {
+            return Ok(None);
+        };
+        if !vis.visible_to(*same_package) {
+            let reason = if *vis == Visibility::Package {
+                format!("const '{alias}.{member}' is package-internal (pub(pkg))")
+            } else {
+                format!("const '{alias}.{member}' is private; declare it with pub const")
+            };
+            return Err(Diagnostic::new("SHK-N004", name.span, reason));
         }
         Ok(Some(value.clone()))
     }
@@ -478,7 +489,12 @@ impl Context {
         self.macros.contains_key(name)
     }
 
-    pub fn define(&mut self, signature: Prototype, body: &Expr) -> Fallible<()> {
+    pub fn define(
+        &mut self,
+        signature: Prototype,
+        visibility: Visibility,
+        body: &Expr,
+    ) -> Fallible<()> {
         let name = &signature.name;
         if self.contains(&name.text) {
             return Err(Diagnostic::new("SHK-N002", name.span, "duplicate macro"));
@@ -514,6 +530,7 @@ impl Context {
             name.text.clone(),
             Template {
                 signature: Arc::new(signature),
+                visibility,
                 body,
                 size,
             },
@@ -525,7 +542,7 @@ impl Context {
         let template = if let Some((alias, member)) = name.text.split_once("::") {
             // `%geo.shapes` is the hidden alias of `import geo.shapes.{m}`.
             let shown = alias.strip_prefix('%').unwrap_or(alias);
-            let library = self.imports.get(alias).ok_or_else(|| {
+            let (library, same_pkg) = self.imports.get(alias).ok_or_else(|| {
                 Diagnostic::new(
                     "SHK-I002",
                     name.span,
@@ -539,12 +556,13 @@ impl Context {
                     format!("unknown macro '{shown}.{member}!'"),
                 )
             })?;
-            if !template.signature.name.public {
-                return Err(Diagnostic::new(
-                    "SHK-N004",
-                    name.span,
-                    format!("macro '{shown}.{member}!' is private"),
-                ));
+            if !template.visibility.visible_to(*same_pkg) {
+                let reason = if template.visibility == Visibility::Package {
+                    format!("macro '{shown}.{member}!' is package-internal (pub(pkg))")
+                } else {
+                    format!("macro '{shown}.{member}!' is private")
+                };
+                return Err(Diagnostic::new("SHK-N004", name.span, reason));
             }
             template
         } else {

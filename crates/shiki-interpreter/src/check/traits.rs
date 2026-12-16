@@ -11,6 +11,11 @@ pub(super) fn site(e: &Expr) -> usize {
     std::ptr::from_ref(e) as usize
 }
 
+/// Whether `f` takes at least one hidden `@T` type-witness parameter.
+pub(super) fn has_witness(f: &shiki_syntax::Function) -> bool {
+    f.params.iter().any(|(p, _)| p.text.starts_with('@'))
+}
+
 /// Placeholder prefix of a witness decided at the end of a function.
 const WITNESS: char = '\u{0}';
 /// Starts the placeholder of a conversion's witness (ADR 0204).
@@ -342,7 +347,9 @@ impl Checker<'_> {
     /// [`Checker::witness_codecs`] settles once the type is known.
     pub(super) fn codec_witness(&mut self, callee: &Name, data: &Ty) -> Expr {
         let key = format!("{CODEC_WITNESS}{}", self.generic_codecs.len());
-        self.generic_codecs.push((callee.clone(), data.clone()));
+        let enclosing = self.closures.iter().map(|&(s, _)| s).collect();
+        self.generic_codecs
+            .push((callee.clone(), data.clone(), enclosing));
         string(&key, at_end(callee.span))
     }
 
@@ -356,7 +363,7 @@ impl Checker<'_> {
             return Ok(witnessed);
         }
         let mut settled = HashMap::new();
-        for (i, (callee, data)) in std::mem::take(&mut self.generic_codecs)
+        for (i, (callee, data, enclosing)) in std::mem::take(&mut self.generic_codecs)
             .into_iter()
             .enumerate()
         {
@@ -381,12 +388,13 @@ impl Checker<'_> {
                 string(&descriptor(&ty).unwrap_or_default(), span)
             } else {
                 for p in &params {
-                    if self.lookup(&name(&format!("@{p}"), span))?.is_none() {
+                    let hidden = format!("@{p}");
+                    if self.lookup(&name(&hidden, span))?.is_none() {
                         return Err(Diagnostic::new(
                             "SHK-T007",
                             callee.span,
                             format!(
-                                "{} on {} needs its type at run time, which only a synchronous generic function with the bound {}: Codec receives; move the conversion into one, as in fn decode[{}: Codec](s: String) -> Result[{}, String]",
+                                "{} on {} needs its type at run time, which only a top-level generic function with the bound {}: Codec receives; move the conversion into one, as in fn decode[{}: Codec](s: String) -> Result[{}, String]",
                                 callee.text,
                                 display_name(p),
                                 display_name(p),
@@ -394,6 +402,14 @@ impl Checker<'_> {
                                 display_name(p)
                             ),
                         ));
+                    }
+                    // Forward the witness through every enclosing closure so
+                    // conversions inside sync/async closures can read `@p`.
+                    for &closure_span in &enclosing {
+                        self.captures
+                            .entry(closure_span)
+                            .or_default()
+                            .insert(hidden.clone());
                     }
                 }
                 witnessed.insert(callee.span);
@@ -812,7 +828,36 @@ impl Checker<'_> {
                 format!("{target} does not implement {interface}[{source}]"),
             )
         };
-        let Some(owner) = self.globals.owner_of(target).filter(|_| user(target)) else {
+        if let Ty::Param(p) = target {
+            let src_desc = descriptor(source).ok_or_else(missing)?;
+            let slot = format!("{interface}#{src_desc}");
+            if !self
+                .bounds
+                .iter()
+                .any(|(q, b)| q.text == *p && b.text == slot)
+            {
+                return Err(missing());
+            }
+            let witness = self.described(target, span)?;
+            let error = if fallible {
+                self.inf
+                    .equation(p, &slot, "Error")
+                    .unwrap_or_else(|| Ty::Projection(p.clone(), slot, "Error".into()))
+            } else {
+                Ty::Unit
+            };
+            let replacement = call(
+                "@static",
+                span,
+                vec![
+                    witness,
+                    string(&format!("@{member}#{src_desc}"), at_end(span)),
+                    value,
+                ],
+            );
+            return Ok((replacement, wrap(target.clone(), error)));
+        }
+        let Some(owner) = self.globals.owner_of(target) else {
             return Err(missing());
         };
         let key = if source == target {
@@ -869,12 +914,17 @@ impl Checker<'_> {
         let (converted, _) = self
             .conversion_call(var(&error), &source, &target, false, span)
             .map_err(|_| {
+                let advice = if self.globals.can_implement_from(&source, &target, span) {
+                    format!(
+                        "implement From[{source}] for {target}, or convert it with .map_err(...)"
+                    )
+                } else {
+                    "convert it with .map_err(...)".into()
+                };
                 Diagnostic::new(
                     "SHK-T001",
                     span,
-                    format!(
-                        "'?' cannot convert the error {source} to {target}: implement From[{source}] for {target}, or convert it with .map_err(...)"
-                    ),
+                    format!("'?' cannot convert the error {source} to {target}: {advice}"),
                 )
             })?;
         let pattern = |kind| Pattern { span: at, kind };
@@ -1038,13 +1088,6 @@ impl Checker<'_> {
         }
         if matches!(member, "from" | "try_from") {
             arity(&callee.name, 1, args.len())?;
-            if matches!(ty, Ty::Param(_)) {
-                return Err(Diagnostic::new(
-                    "SHK-T007",
-                    callee.span,
-                    format!("{interface} needs a concrete target type"),
-                ));
-            }
             let source = self.expr(&args[0])?;
             let value = self.elaborated(&args[0]);
             let source = self.inf.resolve(&source);
@@ -1498,15 +1541,157 @@ impl Checker<'_> {
         Ok(Some(result))
     }
 
-    /// A call of a function with static trait bounds: append the witness
-    /// of each bounded type parameter (ADR 0104).
-    pub(super) fn witnessed_call(
+    /// Lower an already-resolved inherent associated constant (`Byte@@const#ZERO`)
+    /// to a zero-argument call.
+    pub(super) fn associated_const_call(
+        &mut self,
+        n: &Name,
+        hint: Option<&Ty>,
+        here: Option<(usize, Span)>,
+    ) -> Fallible<Ty> {
+        let span = here.map_or(n.span, |(_, s)| s);
+        let callee = Callee {
+            name: n.clone(),
+            type_args: vec![],
+        };
+        self.site = here;
+        let result = self.call(&callee, &[], hint)?;
+        if let Some((site, _)) = here
+            && !self.rewrites.contains_key(&site)
+        {
+            self.rewrites.insert(site, call(&n.text, span, vec![]));
+        }
+        Ok(result)
+    }
+
+    /// Resolve `Owner.CONST` parsed as a single `Var` (e.g. `Byte.MAX`, `T.MAX`,
+    /// `Int.LIMIT`, `geo::Byte.MAX`).
+    pub(super) fn associated_const_var(
+        &mut self,
+        n: &Name,
+        hint: Option<&Ty>,
+        here: Option<(usize, Span)>,
+    ) -> Fallible<Option<Ty>> {
+        let Some((owner_text, member_text)) = n.text.rsplit_once('.') else {
+            return Ok(None);
+        };
+        let owner = Name {
+            public: false,
+            text: owner_text.to_owned(),
+            span: n.span,
+        };
+        let member = Name {
+            public: false,
+            text: member_text.to_owned(),
+            span: n.span,
+        };
+        self.associated_const(&owner, &member, hint, here)
+    }
+
+    /// Resolve an associated constant `Owner.NAME` on a type parameter (`T.MAX`),
+    /// an inherent impl (`Byte.ZERO`), or a trait impl (`Byte.MAX`, `Int.LIMIT`).
+    pub(super) fn associated_const(
+        &mut self,
+        owner: &Name,
+        member: &Name,
+        hint: Option<&Ty>,
+        here: Option<(usize, Span)>,
+    ) -> Fallible<Option<Ty>> {
+        if self.locals.iter().any(|(n, ..)| *n == owner.text) {
+            return Ok(None);
+        }
+        let span = here.map_or(member.span, |(_, s)| s);
+        let inherent = format!("{}@@const#{}", owner.text, member.text);
+        if self.globals.functions.contains_key(&inherent) {
+            let n = Name {
+                public: false,
+                text: inherent,
+                span: member.span,
+            };
+            return self.associated_const_call(&n, hint, here).map(Some);
+        }
+        let const_key = format!("@const#{}", member.text);
+        let parameter = self
+            .scope
+            .params
+            .iter()
+            .any(|p| p.text == owner.text && !p.constant);
+        if parameter {
+            let mut found = self
+                .bounds
+                .iter()
+                .filter(|(p, _)| p.text == owner.text)
+                .filter_map(|(_, b)| {
+                    let t = self.globals.traits.get(&b.text)?;
+                    t.methods.get(&const_key).filter(|r| !r.receiver)
+                });
+            let Some(req) = found.next() else {
+                let traits: Vec<String> = self
+                    .globals
+                    .traits
+                    .iter()
+                    .filter(|(_, t)| t.methods.get(&const_key).is_some_and(|r| !r.receiver))
+                    .map(|(n, _)| display_name(n))
+                    .collect();
+                if traits.is_empty() {
+                    return Ok(None);
+                }
+                let mut traits = traits;
+                traits.sort();
+                return Err(Diagnostic::new(
+                    "SHK-T007",
+                    member.span,
+                    format!(
+                        "{}.{} reads an associated constant through the type parameter {}; add the bound {}: {}",
+                        owner.text,
+                        member.text,
+                        owner.text,
+                        owner.text,
+                        traits.join(" or ")
+                    ),
+                ));
+            };
+            if found.next().is_some() {
+                return Err(Diagnostic::new(
+                    "SHK-T007",
+                    member.span,
+                    format!(
+                        "ambiguous associated constant '{}' in trait bounds",
+                        member.text
+                    ),
+                ));
+            }
+            let ty = Ty::Param(owner.text.clone());
+            let signature = self.fresh_method_generics(req, &ty, member.span);
+            let result = self.adopted(signature, hint, |c, sig_ty| {
+                c.apply_declared(member, sig_ty, &[])
+            })?;
+            let values = vec![self.witness(&ty, span)?, string(&const_key, at_end(span))];
+            self.record(here, call("@static", span, values));
+            return Ok(Some(result));
+        }
+        let function = format!("{}.{const_key}", owner.text);
+        if self.globals.functions.contains_key(&function) {
+            let n = Name {
+                public: false,
+                text: function,
+                span: member.span,
+            };
+            return self.associated_const_call(&n, hint, here).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// Instantiate a function with hidden witness parameters, check its
+    /// declared arguments with `apply`, and record the call rewrite that
+    /// appends the type witnesses (ADR 0104).
+    fn apply_witnessed_call(
         &mut self,
         callee: &Callee,
         sig: &Signature<'_>,
         args: &[Expr],
-        hint: Option<&Ty>,
         here: Option<(usize, Span)>,
+        apply: impl FnOnce(&mut Self, Ty) -> Fallible<Ty>,
     ) -> Fallible<Ty> {
         let hidden: Vec<String> = sig
             .function
@@ -1514,13 +1699,6 @@ impl Checker<'_> {
             .iter()
             .filter_map(|(n, _)| n.text.strip_prefix('@').map(str::to_owned))
             .collect();
-        if sig.function.asynchronous {
-            return Err(Diagnostic::new(
-                "SHK-T007",
-                callee.span,
-                "an async function cannot have Default, Parse or Codec bounds yet",
-            ));
-        }
         let count = sig.generics.len();
         if !callee.type_args.is_empty() && callee.type_args.len() != count {
             return Err(Diagnostic::new(
@@ -1550,7 +1728,7 @@ impl Checker<'_> {
         };
         params.truncate(params.len() - hidden.len());
         let ty = Ty::Function(params, result, row);
-        let result = self.adopted(ty, hint, |c, ty| c.apply_declared(&callee.name, ty, args))?;
+        let result = apply(self, ty)?;
         let span = here.map_or(callee.span, |(_, s)| s);
         let mut values = self.elaborated_all(args);
         for g in &hidden {
@@ -1577,6 +1755,37 @@ impl Checker<'_> {
         };
         self.record(here, replacement);
         Ok(result)
+    }
+
+    /// A call of a synchronous function with static trait bounds: append the
+    /// witness of each bounded type parameter (ADR 0104).
+    pub(super) fn witnessed_call(
+        &mut self,
+        callee: &Callee,
+        sig: &Signature<'_>,
+        args: &[Expr],
+        hint: Option<&Ty>,
+        here: Option<(usize, Span)>,
+    ) -> Fallible<Ty> {
+        self.apply_witnessed_call(callee, sig, args, here, |c, ty| {
+            c.adopted(ty, hint, |c, ty| c.apply_declared(&callee.name, ty, args))
+        })
+    }
+
+    /// A direct async call (`await`, `Task.join`, etc.) of an async function
+    /// with static or operator trait bounds: append the witness of each
+    /// bounded type parameter.
+    pub(super) fn witnessed_task_call(
+        &mut self,
+        callee: &Callee,
+        sig: &Signature<'_>,
+        args: &[Expr],
+        handlers: &[&str],
+        here: Option<(usize, Span)>,
+    ) -> Fallible<Ty> {
+        self.apply_witnessed_call(callee, sig, args, here, |c, ty| {
+            c.apply_task(&callee.name, ty, args, handlers)
+        })
     }
 
     /// A function with hidden witnesses used as a value: a closure that

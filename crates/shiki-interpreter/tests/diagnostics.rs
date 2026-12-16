@@ -1347,19 +1347,19 @@ fn trait_associated_functions_explain_their_rules() {
             "SHK-N001",
             "as in N.zero()",
         ),
-        (
-            &format!(
-                "{imp}async fn make[T: Zero](_: Array[T]) -> T effects {{ Async }} {{ T.zero() }}\nfn main() {{}}"
-            ),
-            "SHK-T007",
-            "an async function cannot have a bound",
-        ),
     ] {
         let src = format!("{base}{rest}");
         let (found, text) = message(&src);
         assert_eq!(found, code, "{rest}: {text}");
         assert!(text.contains(needle), "{rest}: {text}");
     }
+    let async_ok = format!(
+        "{base}{imp}async fn make[T: Zero](_: Array[T]) -> T effects {{ Async }} {{ T.zero() }}\nasync fn main() effects {{ Async, Console }} {{\n  let none: Array[N] = []\n  println(await make(none))\n}}"
+    );
+    let program = load(&async_ok, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "N { v: 0 }\n");
     let default = "trait Zero {\n  fn zero() -> Self { 0 }\n}\nfn main() {}";
     let (code, text) = message(default);
     assert_eq!(code, "SHK-T007");

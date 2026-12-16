@@ -222,6 +222,8 @@ fn load_package_in_scope(
         entry.constant_arrays.extend(dep.constant_arrays);
         entry.suffixed.extend(dep.suffixed);
         entry.shadowed.extend(dep.shadowed);
+        entry.package_visible.extend(dep.package_visible);
+        entry.file_packages.extend(dep.file_packages);
     }
     // Every use of a generic trait names its instance (ADR 0161).
     crate::expand_generic_traits(&mut entry)?;
@@ -230,10 +232,11 @@ fn load_package_in_scope(
     Ok(entry)
 }
 
-type Symbols = HashMap<String, bool>;
+type Symbols = HashMap<String, Visibility>;
 
 struct Exports {
     prefix: String,
+    package: usize,
     types: Symbols,
     /// Structs without named fields (#216): `struct P(Int, Int)` with its
     /// field count, `struct U` and `struct E {}` with 0.
@@ -341,7 +344,8 @@ impl Loader<'_> {
             }
             for import in imports {
                 let dep = self.dependency(package, import)?;
-                meta.import(&import.alias.text, &self.libraries[&dep]);
+                let same_package = self.exports[&dep].package == package;
+                meta.import(&import.alias.text, &self.libraries[&dep], same_package);
                 for name in import.names.iter().filter(|n| n.public) {
                     meta.reexport(name, &self.libraries[&dep])?;
                 }
@@ -349,6 +353,7 @@ impl Loader<'_> {
             }
             Ok(())
         })?;
+        p.file_packages.insert(file, package);
         if file == 0 && p.imports.is_empty() {
             return Ok(p);
         }
@@ -377,16 +382,16 @@ impl Loader<'_> {
                 let dep = &aliases[&import.alias.text];
                 let origin = self.exports[dep].reexports.get(&name.text).unwrap_or(dep);
                 let exported = &self.exports[origin];
+                let same_package = exported.package == package;
                 // A macro of the module (#248) is expanded while parsing.
-                let constant = self.libraries[dep].exports_const(&name.text)
-                    || self.libraries[dep].macro_visibility(&name.text) == Some(true);
-                let public = |table: &Symbols| table.get(&name.text).copied();
-                let visible = [public(&exported.types), public(&exported.values)];
-                let private_macro = self.libraries[dep].macro_visibility(&name.text) == Some(false);
-                if name.public
-                    && self.libraries[dep].macro_visibility(&name.text).is_some()
-                    && visible == [None, None]
-                {
+                let const_vis = self.libraries[dep].const_visibility(&name.text);
+                let macro_vis = self.libraries[dep].macro_visibility(&name.text);
+                let constant = self.libraries[dep].exports_const(&name.text, same_package)
+                    || macro_vis.is_some_and(|v| v.visible_to(same_package));
+                let vis_of = |table: &Symbols| table.get(&name.text).copied();
+                let visible = [vis_of(&exported.types), vis_of(&exported.values)];
+                let private_macro = macro_vis.is_some_and(|v| !v.visible_to(same_package));
+                if name.public && macro_vis.is_some() && visible == [None, None] {
                     return Err(Diagnostic::new(
                         "SHK-P001",
                         name.span,
@@ -396,14 +401,42 @@ impl Loader<'_> {
                         ),
                     ));
                 }
-                if !constant
-                    && (private_macro
-                        || visible.contains(&Some(false)) && !visible.contains(&Some(true)))
+                let any_accessible = visible.iter().flatten().any(|v| v.visible_to(same_package));
+                let any_pkg_blocked = visible
+                    .iter()
+                    .flatten()
+                    .any(|v| *v == Visibility::Package && !same_package)
+                    || const_vis == Some(Visibility::Package) && !same_package
+                    || macro_vis == Some(Visibility::Package) && !same_package;
+                let any_blocked = visible
+                    .iter()
+                    .flatten()
+                    .any(|v| !v.visible_to(same_package))
+                    || const_vis.is_some_and(|v| !v.visible_to(same_package));
+                if !constant && (private_macro || any_blocked && !any_accessible) {
+                    let reason = if any_pkg_blocked {
+                        format!(
+                            "'{}.{}' is package-internal (pub(pkg))",
+                            import.path, name.text
+                        )
+                    } else {
+                        format!("'{}.{}' is private", import.path, name.text)
+                    };
+                    return Err(Diagnostic::new("SHK-N004", name.span, reason));
+                }
+                if name.public
+                    && !visible.contains(&Some(Visibility::Public))
+                    && const_vis != Some(Visibility::Public)
+                    && (visible.contains(&Some(Visibility::Package))
+                        || const_vis == Some(Visibility::Package))
                 {
                     return Err(Diagnostic::new(
                         "SHK-N004",
                         name.span,
-                        format!("'{}.{}' is private", import.path, name.text),
+                        format!(
+                            "cannot re-export package-internal '{}.{}' as pub",
+                            import.path, name.text
+                        ),
                     ));
                 }
                 if !constant && visible == [None, None] {
@@ -453,12 +486,22 @@ impl Loader<'_> {
                 ));
             }
         }
-        let symbol = |n: &Name| (n.text.clone(), n.public);
+        let symbol = |n: &Name| {
+            let vis = if n.public {
+                Visibility::Public
+            } else if p.package_visible.contains(&n.span) {
+                Visibility::Package
+            } else {
+                Visibility::Private
+            };
+            (n.text.clone(), vis)
+        };
         let types = p.type_names().map(symbol).collect();
         let values = p.value_names().map(symbol).collect();
         let prefix = qualified_prefix(path);
         let mut scope = Scope {
             prefix,
+            package,
             aliases,
             exports: &self.exports,
             types,
@@ -493,6 +536,7 @@ impl Loader<'_> {
             .collect();
         let public = Exports {
             prefix: scope.prefix,
+            package,
             types: scope.types,
             positional,
             values: scope.values,
@@ -514,6 +558,7 @@ impl Loader<'_> {
 
 struct Scope<'a> {
     prefix: String,
+    package: usize,
     aliases: HashMap<String, String>,
     exports: &'a HashMap<String, Exports>,
     types: Symbols,
@@ -807,13 +852,21 @@ impl Scope<'_> {
         let member = |name: &str, kind: &str| -> Fallible<String> {
             if let Some(path) = path {
                 let exported = &self.exports[path];
+                let same_package = exported.package == self.package;
                 let table = exported.map(kind);
                 match table.get(name) {
-                    Some(true) => Ok(with_prefix(&exported.prefix, name)),
+                    Some(vis) if vis.visible_to(same_package) => {
+                        Ok(with_prefix(&exported.prefix, name))
+                    }
                     None if kind == "value" && name == "parse" && exported.intrinsic_parse => {
                         Ok("Cli.parse".into())
                     }
-                    Some(false) => Err(Diagnostic::new(
+                    Some(Visibility::Package) => Err(Diagnostic::new(
+                        "SHK-N004",
+                        n.span,
+                        format!("'{path}.{name}' is package-internal (pub(pkg))"),
+                    )),
+                    Some(Visibility::Private) | Some(Visibility::Public) => Err(Diagnostic::new(
                         "SHK-N004",
                         n.span,
                         format!("'{path}.{name}' is private"),
@@ -821,7 +874,7 @@ impl Scope<'_> {
                     None => {
                         let visible = table
                             .iter()
-                            .filter(|(_, visible)| **visible)
+                            .filter(|(_, vis)| vis.visible_to(same_package))
                             .map(|(key, _)| key.as_str())
                             .chain(exported.reexports.keys().map(String::as_str));
                         let hint = crate::suggest::closest(name, visible)
@@ -850,6 +903,8 @@ impl Scope<'_> {
             }
         };
         if let Some((owner, tag)) = raw.split_once('.') {
+            // An inherent associated constant (`Byte.ZERO`, hoisted as `Byte@@const#ZERO`).
+            let assoc_const = format!("{owner}@@const#{tag}");
             // A variant that several enums of its module declare is keyed
             // `Enum@Tag` (#183); `geo.Light.Red` names `Light@Red`.
             let scoped = format!("{owner}@{tag}");
@@ -857,12 +912,26 @@ impl Scope<'_> {
                 Some(path) => self.exports[path].values.contains_key(name),
                 None => self.values.contains_key(name),
             };
-            let tag = if !declared(tag) && declared(&scoped) {
-                scoped.as_str()
+            if declared(&assoc_const) {
+                n.text = member(&assoc_const, "value").map_err(|mut d| {
+                    d.message = d.message.replace("@@const#", ".");
+                    d
+                })?;
+            } else if !declared(tag)
+                && !declared(&scoped)
+                && let Ok(resolved_owner) = member(owner, "type")
+            {
+                // Associated constant of a trait implemented for `owner` (`geo.Byte.MAX`),
+                // or a built-in type limit (`Int.MAX`).
+                n.text = format!("{resolved_owner}.{tag}");
             } else {
-                tag
-            };
-            n.text = format!("{}.{}", member(owner, "type")?, member(tag, "value")?);
+                let tag = if !declared(tag) && declared(&scoped) {
+                    scoped.as_str()
+                } else {
+                    tag
+                };
+                n.text = format!("{}.{}", member(owner, "type")?, member(tag, "value")?);
+            }
         } else if path.is_none() {
             if kind == "value" && self.local_counts.contains_key(raw) {
                 return Ok(());
@@ -966,14 +1035,15 @@ impl Scope<'_> {
                         && !member.is_empty()
                     {
                         let exported = self.exported(path, member).1;
+                        let same_package = exported.package == self.package;
                         *resolution = match exported.values.get(member) {
-                            Some(true) => SerdeQuotedResolution::Resolved(with_prefix(
-                                &exported.prefix,
-                                member,
-                            )),
-                            Some(false) => {
-                                SerdeQuotedResolution::Private(format!("{path}.{member}"))
+                            Some(vis) if vis.visible_to(same_package) => {
+                                SerdeQuotedResolution::Resolved(with_prefix(
+                                    &exported.prefix,
+                                    member,
+                                ))
                             }
+                            Some(_) => SerdeQuotedResolution::Private(format!("{path}.{member}")),
                             None => SerdeQuotedResolution::Unresolved,
                         };
                     } else {
@@ -1112,7 +1182,13 @@ impl Scope<'_> {
             }
         }
         for i in &mut p.impls {
-            self.resolve(&mut i.target, "type")?;
+            let blanket = i.interface.is_some()
+                && i.generics.len() == 1
+                && !i.generics[0].constant
+                && i.target.text == i.generics[0].name.text;
+            if !blanket {
+                self.resolve(&mut i.target, "type")?;
+            }
             for ty in &mut i.interface_args {
                 self.ty(ty)?;
             }
@@ -1472,6 +1548,39 @@ impl Scope<'_> {
             }
             Field(v, member) => {
                 if let Var(owner) = &v.kind {
+                    if let Some(qualified) =
+                        self.associated_owner(&owner.text, &format!("@const#{}", member.text))
+                    {
+                        let mut callee = Name {
+                            text: format!("{qualified}@@const#{}", member.text),
+                            span: Span {
+                                end: member.span.end,
+                                ..owner.span
+                            },
+                            public: owner.public,
+                        };
+                        self.resolve(&mut callee, "value").map_err(|mut d| {
+                            d.message = d.message.replace("@@const#", ".");
+                            d
+                        })?;
+                        e.kind = Var(callee);
+                        return Ok(());
+                    }
+                    if !self.locals.contains(&owner.text)
+                        && owner
+                            .text
+                            .rsplit("::")
+                            .next()
+                            .unwrap()
+                            .starts_with(char::is_uppercase)
+                        && !self.denotes_value(&owner.text)
+                        && self.resolve(&mut owner.clone(), "type").is_ok()
+                    {
+                        if let Var(owner) = &mut v.kind {
+                            self.resolve(owner, "type")?;
+                        }
+                        return Ok(());
+                    }
                     let owner = owner.clone();
                     self.note_shadowed(&owner, member);
                 }
