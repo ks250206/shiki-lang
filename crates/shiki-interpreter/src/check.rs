@@ -20,8 +20,8 @@ pub struct Checked<'a> {
     pub(crate) globals: Globals<'a>,
     pub(crate) captures: HashMap<Span, HashSet<String>>,
     pub(crate) program: &'a Program,
-    types: HashMap<Span, Ty>,
-    definitions: HashMap<Span, Span>,
+    types: HashMap<Span, Ty, SpanState>,
+    definitions: HashMap<Span, Span, SpanState>,
     trait_objects: HashSet<Span>,
     /// Indexes of `types` and `definitions` for editor queries, built on
     /// first use (ADR 0213).
@@ -525,11 +525,12 @@ fn infer_program<'a>(
     let mut enum_map_slots = HashMap::new();
     let mut identities = HashMap::new();
     let mut literals = HashMap::new();
-    let mut types = HashMap::with_capacity(program.functions.len() * 24 + 64);
+    let mut types =
+        HashMap::with_capacity_and_hasher(program.functions.len() * 24 + 64, SpanState::default());
     let mut trait_objects = HashSet::new();
     let mut dyn_coercions = HashMap::new();
     let mut captures = HashMap::new();
-    let mut definitions = HashMap::new();
+    let mut definitions = HashMap::default();
     for (span, ty) in globals.operations.values() {
         types.insert(*span, ty.clone());
         definitions.insert(*span, *span);
@@ -1170,7 +1171,7 @@ fn witness_cache_key(witnesses: &HashMap<String, String>) -> String {
 fn check_default_cycles(
     program: &Program,
     globals: &Globals<'_>,
-    types: &HashMap<Span, Ty>,
+    types: &HashMap<Span, Ty, SpanState>,
 ) -> Fallible<()> {
     let mut nodes: Vec<(&str, Span)> = Vec::new();
     for s in &program.structs {
@@ -1198,7 +1199,7 @@ fn check_default_cycles(
     fn walk_static_default<'a>(
         desc: &str,
         globals: &'a Globals<'a>,
-        types: &HashMap<Span, Ty>,
+        types: &HashMap<Span, Ty, SpanState>,
         node_set: &HashSet<&'a str>,
         visited_fns: &mut HashSet<(String, String)>,
         deps: &mut Vec<&'a str>,
@@ -1243,7 +1244,7 @@ fn check_default_cycles(
     fn collect_deps<'a>(
         e: &'a Expr,
         globals: &'a Globals<'a>,
-        types: &HashMap<Span, Ty>,
+        types: &HashMap<Span, Ty, SpanState>,
         node_set: &HashSet<&'a str>,
         witnesses: &HashMap<String, String>,
         visited_fns: &mut HashSet<(String, String)>,
@@ -1607,7 +1608,7 @@ struct Checker<'a> {
     // The variable `Var` whose next lookup only reads a copyable field
     // of it (#255).
     peek: Option<Span>,
-    definitions: &'a mut HashMap<Span, Span>,
+    definitions: &'a mut HashMap<Span, Span, SpanState>,
     locals: Vec<(String, Ty, bool, Span)>,
     inf: Inference,
     types: Vec<(Span, Ty)>,

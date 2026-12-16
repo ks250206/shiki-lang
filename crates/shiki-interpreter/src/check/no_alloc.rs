@@ -47,8 +47,8 @@ struct Context<'a> {
     traits: HashMap<&'a str, &'a Trait>,
     operations: HashSet<Span>,
     globals: &'a Globals<'a>,
-    types: &'a HashMap<Span, Ty>,
-    definitions: &'a HashMap<Span, Span>,
+    types: &'a HashMap<Span, Ty, SpanState>,
+    definitions: &'a HashMap<Span, Span, SpanState>,
     captures: &'a HashMap<Span, HashSet<String>>,
     dyn_coercions: &'a HashMap<Span, (Ty, Ty)>,
     /// Standard-trait elaborations (ADR 0104), by source expression address.
@@ -72,8 +72,8 @@ struct Facts {
 pub(super) fn check(
     program: &Program,
     globals: &Globals<'_>,
-    types: &HashMap<Span, Ty>,
-    definitions: &HashMap<Span, Span>,
+    types: &HashMap<Span, Ty, SpanState>,
+    definitions: &HashMap<Span, Span, SpanState>,
     captures: &HashMap<Span, HashSet<String>>,
     dyn_coercions: &HashMap<Span, (Ty, Ty)>,
     rewrites: &HashMap<usize, Expr>,
