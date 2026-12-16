@@ -78,6 +78,21 @@ impl Repository for Fixed {
   }
 }
 
+// An enum whose only methods are async (ADR 0200, ADR 0211).
+enum Light {
+  Red,
+  Green,
+}
+
+impl Light {
+  async fn wait(self: Self) -> Int effects { Async } {
+    match self {
+      Light.Red => 3,
+      Light.Green => 1,
+    }
+  }
+}
+
 // A trait of this module may give built-in types async methods (ADR 0174).
 trait Describe {
   async fn describe(self: Self) -> String effects { Async }
@@ -126,5 +141,6 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
   for thing in things {
     println(await thing.describe())
   }
+  println(await Light.Red.wait() + await Light.Green.wait())
   Ok(())
 }

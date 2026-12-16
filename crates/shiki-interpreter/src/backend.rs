@@ -317,7 +317,7 @@ impl Checked<'_> {
         let mut methods = String::new();
         let mut task_methods = String::new();
         let mut owners = String::new();
-        // The owners that `methods` names.
+        // The owners that `methods` and `task_methods` name.
         let mut owned: HashSet<&str> = HashSet::new();
         // A program lowers only the functions that its entry reaches: the
         // entry and the generated functions of its own source (`T@try_from`,
@@ -386,6 +386,7 @@ impl Checked<'_> {
                     // built-in type runs under its qualified name (ADR 0174).
                     let (owner, name) =
                         hook.map_or((&imp.target.text, &f.name.text), |h| (&h.owner, &h.name));
+                    owned.insert(owner.as_str());
                     writeln!(
                         task_methods,
                         "({owner:?},{name:?})=>{{a.insert(0,v);Box::pin({id}(a,d+1))}},"
