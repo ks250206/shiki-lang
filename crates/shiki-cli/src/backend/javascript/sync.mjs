@@ -46,7 +46,8 @@ function transferItem(value, shape) {
     } else if (v instanceof ShikiChannel || v instanceof ShikiState) {
       targets.push([v.id, depth]);
       bytes += 8;
-    } else if (v.handle !== undefined) bytes += 8; else if (Array.isArray(v) && !v.soa && v.enumMap === undefined) {
+    } else if (v.handle !== undefined) bytes += 8;
+    else if (Array.isArray(v) && !v.soa && v.enumMap === undefined) {
       if (v.length <= SYNC_LIMIT) push(v, s?.i);
       bytes += v.length;
     } else if (v instanceof Map) {
