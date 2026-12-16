@@ -38,7 +38,7 @@ shiki run examples/portable_async.shiki --target native
 shiki run examples/portable_async.shiki --target wasm
 ```
 
-ネイティブと WASI の生成コード、ブラウザの Playground では、1 つのスレッドがタスクを順に進めます。待機中には別のタスクが進み、Playground はタイマーを待つ間にブラウザに制御を返します。`Task.join`、`Task.zip`、`Task.select`、`Task.all`、`Task.timeout`、`Task.sleep`、`Clock.now_millis`、`Clock.monotonic_nanos`、`Channel` が使えます。`Mutex`・`Semaphore`・`Atomic` も使えます。チャネルの容量と 64 KiB の上限、10 秒の待ちの上限、ロックを来た順に渡すこと、すべてのタスクが待って進めないときの `Err("deadlock: …")` もインタプリタと同じです（[ADR 0181](https://github.com/ks250206/shiki-lang/blob/main/specification/0181-aot-channels.md)、[ADR 0186](https://github.com/ks250206/shiki-lang/blob/main/specification/0186-aot-locks-and-atomics.md)）。中止したタスクの [後始末](../generator/) も、呼び出し元に結果を返す前に実行します。長い同期処理があると、ほかのタスクの開始や中止の検知が遅れることがあります。
+ネイティブと WASI の生成コード、ブラウザの Playground では、1 つのスレッドがタスクを順に進めます。待機中には別のタスクが進み、Playground はタイマーを待つ間にブラウザに制御を返します。`Task.join`、`Task.zip`、`Task.select`、`Task.all`、`Task.timeout`、`Task.sleep`、`Clock.now_millis`、`Clock.monotonic_nanos`、`Channel` が使えます。`Mutex`・`Semaphore`・`Atomic` も使えます。チャネルの容量と 64 KiB の上限、10 秒の待ちの上限、ロックを来た順に渡すこと、すべてのタスクが待って進めないときの `Err("deadlock: …")` もインタプリタと同じです（[ADR 0181](https://github.com/ks250206/shiki-lang/blob/main/specification/0181-aot-channels.md)、[ADR 0186](https://github.com/ks250206/shiki-lang/blob/main/specification/0186-aot-locks-and-atomics.md)）。中止したタスクの [後始末](../generator/) も、呼び出し元に結果を返す前に実行します。値を取り込む[非同期クロージャー](../concurrency/#値を取り込む非同期の関数)と、`impl`・`trait` の[非同期のメソッド](../concurrency/#メソッドを非同期にする)もすべての実行先で使えます。長い同期処理があると、ほかのタスクの開始や中止の検知が遅れることがあります。
 
 ## CLI でデータベースを使う
 
