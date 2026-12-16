@@ -5,6 +5,20 @@ import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import edition from '../../specification/edition-2026.json' with { type: 'json' }
 import { BUILTIN_CATEGORIES, BUILTIN_META, MODULE_EXAMPLES } from './std-examples.mjs'
+import {
+  BUILTIN_CATEGORIES_EN,
+  BUILTIN_DESCRIPTIONS_EN,
+  CATEGORIES_EN,
+  EXAMPLE_TITLES_EN,
+  MODULE_DESCRIPTIONS_EN,
+  builtinMethodDoc,
+  guideTitleEn,
+} from './std-i18n.mjs'
+import {
+  TARGET_COLUMNS,
+  builtinTargetSupport,
+  moduleTargetSupport,
+} from './target-support.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const DOCS_CONTENT_ROOT = [
@@ -176,7 +190,7 @@ const CLI_ONLY_MODULES = new Set([
   'scpi', 'modbus', 'mqtt', 'opcua',
 ])
 
-const HOST_EFFECT_RE = /\b(Async|FileSystem|Network|Process|Database|Environment|Serial|Smtp|Ai|Llm|Random|Clock)\b/
+const HOST_EFFECT_RE = /\b(Async|FileSystem|Network|Process|Database|Environment|Serial|LLM|Random|Clock)\b/
 
 function isPlaygroundRunnable(code) {
   if (!/\bfn\s+main\s*\(/.test(code)) return false
@@ -208,6 +222,17 @@ function extractGuideExamples() {
       const guideSlug = `${sub}/${stem}`
       const titleMatch = text.match(/^title:\s*(.+)$/m)
       const pageTitle = titleMatch ? titleMatch[1].trim().replace(/^['"]|['"]$/g, '') : stem
+      let pageTitleEn = null
+      for (const ext of ['.mdx', '.md']) {
+        const enPath = join(DOCS_CONTENT_ROOT, 'en', `${guideSlug}${ext}`)
+        if (existsSync(enPath)) {
+          const enText = readFileSync(enPath, 'utf8')
+          const em = enText.match(/^title:\s*(.+)$/m)
+          if (em) pageTitleEn = em[1].trim().replace(/^['"]|['"]$/g, '')
+          break
+        }
+      }
+      if (!pageTitleEn) pageTitleEn = guideTitleEn(guideSlug)
 
       for (const m of text.matchAll(fenceRe)) {
         const code = m[1].trimEnd()
@@ -234,10 +259,12 @@ function extractGuideExamples() {
             Math.abs(lineCount - 14)
           list.push({
             title,
+            titleEn: `std.${mod} Example`,
             code,
             output,
             sourceGuide: guideSlug,
             sourceTitle: pageTitle,
+            sourceTitleEn: pageTitleEn,
             runnable: isPlaygroundRunnable(code),
             _score: score,
           })
@@ -248,7 +275,13 @@ function extractGuideExamples() {
 
   for (const [mod, list] of byModule) {
     list.sort((a, b) => b._score - a._score)
-    byModule.set(mod, list.slice(0, 2).map(({ _score, ...rest }) => rest))
+    byModule.set(
+      mod,
+      list.slice(0, 2).map(({ _score, ...rest }, idx) => ({
+        ...rest,
+        titleEn: idx === 0 ? `std.${mod} Example` : `std.${mod} Example ${idx + 1}`,
+      })),
+    )
   }
   return byModule
 }
@@ -286,13 +319,30 @@ export function catalog() {
   const groups = Object.entries(raw).map(([name, mod]) => {
     const slug = name.slice(4)
     if (!descriptions[slug]) throw new Error('Missing guide for ' + name)
+    if (!MODULE_DESCRIPTIONS_EN[slug]) throw new Error('Missing English description for ' + name)
     const [guideRaw, description] = descriptions[slug]
+    const descriptionEn = MODULE_DESCRIPTIONS_EN[slug]
     const guide = guideRaw.includes('/') ? guideRaw : 'guide/' + guideRaw
     const category = MODULE_CATEGORY[slug] || 'core'
-    const usedAnchors = new Set(['_top', 'examples', 'index', 'types', 'functions', 'macros', 'impls'])
+    const usedAnchors = new Set([
+      '_top',
+      'targets',
+      'examples',
+      'index',
+      'traits',
+      'types',
+      'consts',
+      'aliases',
+      'functions',
+      'macros',
+      'impls',
+    ])
 
+    const traits = []
     const types = []
     const typeMap = new Map()
+    const consts = []
+    const aliases = []
     const functions = []
     const macros = []
     const orphanImpls = []
@@ -319,15 +369,33 @@ export function catalog() {
         legacyId,
       }
 
-      if (item.kind === 'struct' || item.kind === 'enum') {
-        const typeObj = { ...enriched, methods: [] }
+      if (item.kind === 'trait') {
+        const traitObj = {
+          ...enriched,
+          methods: (item.methods || []).map(m => ({
+            ...m,
+            anchor: makeUniqueAnchor(usedAnchors, `${item.name}.${m.name}`),
+          })),
+        }
+        traits.push(traitObj)
+        typeMap.set(item.name, traitObj)
+      } else if (item.kind === 'struct' || item.kind === 'enum') {
+        const typeObj = { ...enriched, methods: [], consts: [] }
         types.push(typeObj)
         typeMap.set(item.name, typeObj)
+      } else if (item.kind === 'const') {
+        if (owner && typeMap.has(owner) && typeMap.get(owner).consts) {
+          typeMap.get(owner).consts.push(enriched)
+        } else {
+          consts.push(enriched)
+        }
+      } else if (item.kind === 'type') {
+        aliases.push(enriched)
       } else if (item.kind === 'macro') {
         macros.push(enriched)
       } else if (isMethod && owner) {
         const parent = typeMap.get(owner)
-        if (parent) {
+        if (parent && parent.methods) {
           parent.methods.push(enriched)
         } else {
           orphanImpls.push(enriched)
@@ -346,6 +414,7 @@ export function catalog() {
     if (!examples.length && MODULE_EXAMPLES[slug]) {
       examples = MODULE_EXAMPLES[slug].map(ex => ({
         ...ex,
+        titleEn: ex.titleEn || EXAMPLE_TITLES_EN[ex.title] || `std.${slug} Example`,
         runnable: ex.runnable && isPlaygroundRunnable(ex.code),
       }))
     }
@@ -356,12 +425,17 @@ export function catalog() {
       category,
       guide,
       description,
+      descriptionEn,
+      targets: moduleTargetSupport(slug),
       moduleDoc: mod.doc || '',
       imports: mod.imports || {},
       // std.proof.int lives in std/proof/int.shiki.
       file: slug.replaceAll('.', '/') + '.shiki',
       entries,
+      traits,
       types,
+      consts,
+      aliases,
       orphanImpls,
       functions,
       macros,
@@ -388,7 +462,7 @@ export function catalog() {
       description: `${name} 型の組み込みメソッド一覧です。`,
       examples: [],
     }
-    const usedAnchors = new Set(['_top', 'examples', 'index', 'methods'])
+    const usedAnchors = new Set(['_top', 'targets', 'examples', 'index', 'methods'])
     const entries = rawEntries.map(item => {
       const dotIdx = item.name.lastIndexOf('.')
       const shortName = dotIdx >= 0 ? item.name.slice(dotIdx + 1) : item.name
@@ -400,26 +474,45 @@ export function catalog() {
         receiverHeader,
         anchor,
         legacyId: legacyKey(item.name),
+        docJa: builtinMethodDoc(name, shortName, 'ja'),
+        docEn: builtinMethodDoc(name, shortName, 'en'),
       }
     })
+    if (!BUILTIN_DESCRIPTIONS_EN[name]) throw new Error('Missing English description for built-in ' + name)
     return {
       name,
       category: meta.category,
       guide: meta.guide,
       description: meta.description,
-      examples: meta.examples || [],
+      descriptionEn: BUILTIN_DESCRIPTIONS_EN[name],
+      targets: builtinTargetSupport(name),
+      examples: (meta.examples || []).map(ex => ({
+        ...ex,
+        titleEn: ex.titleEn || EXAMPLE_TITLES_EN[ex.title] || `${name} Example`,
+      })),
       entries,
     }
   })
 
   const builtinNames = new Set(builtins.map(b => b.name))
+  const categories = CATEGORIES.map(cat => ({
+    ...cat,
+    titleEn: CATEGORIES_EN[cat.id]?.title || cat.title,
+    descriptionEn: CATEGORIES_EN[cat.id]?.description || cat.description,
+  }))
+  const builtinCategories = BUILTIN_CATEGORIES.map(cat => ({
+    ...cat,
+    titleEn: BUILTIN_CATEGORIES_EN[cat.id]?.title || cat.title,
+    descriptionEn: BUILTIN_CATEGORIES_EN[cat.id]?.description || cat.description,
+  }))
 
   cached = {
     groups,
     methods: builtins,
     builtins,
-    categories: CATEGORIES,
-    builtinCategories: BUILTIN_CATEGORIES,
+    categories,
+    builtinCategories,
+    targetColumns: TARGET_COLUMNS,
     allModuleTypes,
     builtinNames,
   }

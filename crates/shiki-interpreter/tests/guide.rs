@@ -8,6 +8,7 @@ use std::{fs, path::Path};
 fn verify_page(path: &Path, fence: &str) -> usize {
     let opener_tag = format!("{fence}shiki");
     let output_tag = format!("{fence}text title=\"実行結果\"");
+    let output_tag_en = format!("{fence}text title=\"Output\"");
     let mut modules = std::collections::HashMap::new();
     let doc = fs::read_to_string(path).unwrap();
     let mut lines = doc.lines().enumerate().peekable();
@@ -56,7 +57,10 @@ fn verify_page(path: &Path, fence: &str) -> usize {
             .tests(&mut output)
             .unwrap_or_else(|e| panic!("{location}: {e:?}"));
         while lines.next_if(|(_, s)| s.trim().is_empty()).is_some() {}
-        if lines.next_if(|(_, s)| *s == output_tag).is_some() {
+        if lines
+            .next_if(|(_, s)| *s == output_tag || *s == output_tag_en)
+            .is_some()
+        {
             let mut expected = String::new();
             for (_, s) in lines.by_ref().take_while(|(_, s)| *s != fence) {
                 expected.push_str(s);
@@ -73,13 +77,61 @@ fn verify_page(path: &Path, fence: &str) -> usize {
 fn guide_examples() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/src/content/docs");
     let mut count = 0;
-    for dir in ["guide", "reference", "next"] {
-        for entry in fs::read_dir(root.join(dir)).unwrap() {
-            count += verify_page(&entry.unwrap().path(), "```");
+    for dir in [
+        "guide",
+        "reference",
+        "next",
+        "en/guide",
+        "en/reference",
+        "en/next",
+    ] {
+        let path = root.join(dir);
+        assert!(path.is_dir(), "expected docs directory {}", path.display());
+        for entry in fs::read_dir(path).unwrap() {
+            let entry_path = entry.unwrap().path();
+            if entry_path.is_file() {
+                count += verify_page(&entry_path, "```");
+            }
         }
     }
     assert!(count > 0);
     println!("{count} Shiki examples verified");
+}
+
+#[test]
+fn getting_started_policies_are_valid() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/src/content/docs");
+    let tmp = std::env::temp_dir().join(format!("shiki-guide-policy-{}", std::process::id()));
+    let data_dir = tmp.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let policy_path = tmp.join("policy.json");
+    let mut checked = 0;
+    for rel in ["guide/getting-started.mdx", "en/guide/getting-started.mdx"] {
+        let text = fs::read_to_string(root.join(rel)).unwrap();
+        let mut lines = text.lines();
+        while let Some(line) = lines.next() {
+            if line.trim() == "```json title=\"policy.json\"" {
+                let mut json = String::new();
+                for l in lines.by_ref() {
+                    if l.trim() == "```" {
+                        break;
+                    }
+                    json.push_str(l);
+                    json.push('\n');
+                }
+                let rendered = json.replace(
+                    "/abs/path/to/data",
+                    &data_dir.to_string_lossy().replace('\\', "\\\\"),
+                );
+                fs::write(&policy_path, rendered).unwrap();
+                shiki_interpreter::Policy::load(policy_path.to_str().unwrap())
+                    .unwrap_or_else(|e| panic!("{rel}: invalid policy.json example: {e}"));
+                checked += 1;
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp);
+    assert_eq!(checked, 2, "expected both JA and EN policy.json snippets");
 }
 
 /// Every `~~~shiki` example in SPECIFICATION.md type-checks, and runs when it

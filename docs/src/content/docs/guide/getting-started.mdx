@@ -1,0 +1,301 @@
+---
+title: プロジェクトの始め方とツールチェーン完全ガイド
+description: Shiki のインストール、shiki new によるプロジェクト作成、shiki.toml・依存管理、pub(pkg) 可視性、全 CLI サブコマンド・環境変数、ターゲット別ビルド（インタプリタ / ネイティブ / WASM / JS / ブラウザ / Component / FFI）と実行ポリシーを網羅します。
+---
+
+import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components'
+
+このページでは、Shiki プロジェクトの立ち上げから日々の開発・テスト・静的検証・マルチターゲットビルド・配布までの **ツールチェーン全体** を 1 ページで網羅します。
+
+## 5 分で始めるセットアップ
+
+<Steps>
+
+1. **Shiki CLI をインストールする**
+
+   配布アーカイブを使う場合は [開発版 CLI を試す](../rc/) を参照してください。ソースからビルドする場合は Rust（安定版）・Git・C コンパイラ（Linux は GCC/Clang、macOS は Xcode CLT、Windows は MSVC）を用意して次を実行します。
+
+   ```sh
+   git clone https://github.com/ks250206/shiki-lang.git
+   cd shiki-lang
+   cargo install --locked --path crates/shiki-cli
+   shiki --version
+   ```
+
+2. **外部ツールと対応機能を確認する（`shiki doctor`）**
+
+   ```sh
+   shiki doctor
+   shiki doctor --format json
+   ```
+
+   `shiki doctor` は組み込み機能と、各ターゲットに必要な外部ツールの有無を一覧表示します。
+
+   | ツール / ターゲット | 用途 | 導入例 |
+   | :--- | :--- | :--- |
+   | `rustc` (stable) + リンカー | `--target native` / `--target wasm` / `--bindings rust` | [rustup.rs](https://rustup.rs/) |
+   | `wasm32-wasip1` | `--target wasm`（WASI Preview 1） | `rustup target add wasm32-wasip1` |
+   | `wasm32-unknown-unknown` | `--target browser` / `--target component` | `rustup target add wasm32-unknown-unknown` |
+   | `node` (v24.2+) | `--target js` の実行・WASM 検証 | [nodejs.org](https://nodejs.org/) |
+   | `shiki runtime fetch` | 画像・日時・TOML/YAML・暗号・ファイル対応の AOT ビルド | `shiki runtime fetch`（初回のみネット接続） |
+   | `z3` / `cvc5` | `shiki prove`・`shiki check --profile strict`（契約の静的証明） | `apt install z3` / `brew install z3` |
+
+3. **新しいプロジェクトを作成する**
+
+   アプリケーション（`src/main.shiki`）またはライブラリ（`src/lib.shiki`）を作成します。
+
+   ```sh
+   # アプリケーションを作成
+   shiki new my-app
+
+   # 並列ディレクトリにライブラリを作成する場合
+   shiki new my-lib --lib
+
+   # 既存の空ディレクトリを初期化する場合
+   mkdir existing-app && cd existing-app && shiki init --name existing-app
+   ```
+
+   `cd my-app` でプロジェクトディレクトリへ移動します。生成される標準ディレクトリ構成:
+
+   ```text
+   my-app/
+   ├── shiki.toml        # パッケージマニフェスト・依存定義
+   ├── shiki.lock        # 解決済み依存のロックファイル（shiki lock で生成）
+   └── src/
+       ├── main.shiki    # アプリのエントリポイント（ライブラリは lib.shiki）
+       └── core/
+           └── math.shiki  # サブモジュール（import core.math）
+   ```
+
+4. **検査・実行・テストを回す**
+
+   ```sh
+   shiki check            # 型・エフェクト・契約を静的検査
+   shiki run              # インタプリタで main() を実行
+   shiki test             # @test 関数を実行
+   shiki lint --fix       # 未使用変数・整形を検査して自動整形
+   ```
+
+</Steps>
+
+## `shiki.toml` と依存管理
+
+`shiki.toml` はパッケージ名・バージョン・依存関係を記述するマニフェストです。
+
+```toml title="shiki.toml"
+[package]
+name = "my-app"
+version = "0.1.0"
+edition = "2026"
+license = "MIT"
+
+[dependencies]
+# ローカルパス依存（エイリアスは識別子として有効な名前を使用）
+mylib = { path = "../my-lib" }
+# Git リポジトリ依存（tag / branch / rev / version / subdir に対応）
+utils = { git = "github.com/owner/shiki-utils", tag = "v1.0.0" }
+# ハイフン付きパッケージをレジストリから導入する場合は alias = { package = "...", version = "..." }
+stats_extra = { package = "stats-extra", version = "^0.2" }
+```
+
+依存操作コマンド:
+
+```sh
+shiki add mylib --path ../my-lib
+shiki add utils --git github.com/owner/shiki-utils --tag v1.0.0
+shiki add stats_extra --version '^0.2' --registry ./store
+shiki remove stats_extra
+
+# 再現可能ビルドのためのロック・オフライン実行・SBOM 出力
+shiki lock --registry ./store
+shiki run --locked
+shiki run --offline
+shiki sbom --offline
+```
+
+## モジュール構成と可視性（`pub` / `pub(pkg)` / 非公開）
+
+Shiki のファイルはディレクトリ階層とドット区切りモジュール名が一対一に対応します（`src/core/math.shiki` → `import core.math`）。宣言の公開範囲は 3 段階です。
+
+| 修飾子 | 同一モジュール | 同一パッケージ内の兄弟モジュール | 外部パッケージ |
+| :--- | :---: | :---: | :---: |
+| なし（非公開） | ✅ | ❌ | ❌ |
+| `pub(pkg)` | ✅ | ✅ | ❌ |
+| `pub` | ✅ | ✅ | ✅ |
+
+- `pub(pkg)` は関数・構造体・フィールド・列挙型・トレイト・型エイリアス・定数・エフェクト・マクロ・固有 `impl` メソッドに指定できます（トレイト実装メンバーはトレイトの可視性を継承します）。
+- `pub import sub.{Item}` で公開項目を再エクスポートできます。`pub(pkg)` 項目を `pub import` で外部へ再公開しようとすると `SHK-N004` で拒否されます。
+
+## ツールチェーン完全リファレンス
+
+### 開発・編集・整形・ドキュメント
+
+| コマンド | 役割 |
+| :--- | :--- |
+| `shiki fmt [PATH]` / `--check` / `--stdout` | 標準スタイルへの自動整形・CI 向け差分検査 |
+| `shiki lint [PATH]` / `--fix` | 未使用引数・変数・`import`・不要な `let mut`・到達不能コード・整形差の検査（`SHK-W001`〜`W009`） |
+| `shiki doc [PATH]` / `--format json` | `pub` な型・トレイト・関数・関連定数・契約の API ドキュメント生成 |
+| `shiki repl` | 対話環境（式・定義・型確認） |
+| `shiki lsp` | エディタ向け Language Server（VS Code 拡張 `editors/vscode` 対応） |
+| `shiki notebook [FILE]` / `serve` / `--html` / `--ipynb` | 反応型 Notebook 実行・ローカルブラウザ起動・HTML / Jupyter 書き出し |
+| `shiki mcp` | AI コーディングエージェント向け Model Context Protocol サーバー |
+| `shiki explain SHK-T001` | 診断コードの詳細説明と修正例を表示 |
+
+### 静的検査・テスト・検証・デバッグ
+
+| コマンド | 役割 |
+| :--- | :--- |
+| `shiki check [PATH]` / `--all` / `--watch` | 型・エフェクト・契約の検査（`--all` は独立した全エラーを一括報告） |
+| `shiki check [PATH] --policy policy.json` | `Db.*` 呼び出しを SQL ポリシー定義と静的に照合（`SHK-I006`、`--all` と併用可） |
+| `shiki check [PATH] --profile strict` | 全関数の契約検証と証明書の厳格チェック |
+| `shiki prove [FILE]` | `requires` / `ensures` / `invariant` / `decreases` から VC を生成し Z3 / cvc5 で証明 |
+| `shiki kernel [FILE]` / `shiki model [JSON]` | 依存等式証明カーネルの検査・有限状態機械のモデル検査 |
+| `shiki test [PATH]` | `@test` 関数の実行（`--filter`, `--failed`, `-u`/`--update-snapshots`, `--watch`, `--timeout-ms`, `--coverage-lcov`, `--junit`, `--no-capture`） |
+| `shiki debug [FILE] --interactive --break LINE` | ステップ実行デバッガ |
+| `shiki bench [FILE]` / `shiki profile [FILE]` | ベンチマーク計測・段階別ヒープ割り当てプロファイル |
+| `shiki compat` / `shiki abi` | Edition 2026 互換性検査・WASM/ネイティブ ABI 照合 |
+
+### 主な環境変数
+
+| 環境変数 | 値 | 動作 |
+| :--- | :--- | :--- |
+| `SHIKI_BACKTRACE` | `1` / `always` / `full` / `0` / `never` | 実行時トラップ（`SHK-R*`）のスタックトレース出力を制御（未指定時は端末出力時のみ表示、`shiki run`・`shiki test`・`--format json` 対応） |
+| `SHIKI_EXCERPT` | `1` / `0` | 診断メッセージ下部のソース抜粋とキャレット表示を制御 |
+| `SHIKI_BUILD_CACHE` | 絶対パス / `off` | `--target native` のビルドキャッシュ保存先または無効化 |
+| `SHIKI_REGISTRY` | URL / ローカルパス | `--registry` 省略時に参照する既定のパッケージレジストリ |
+| `SHIKI_CACHE_DIR` | 絶対パス | Git 依存・配布物キャッシュの保存先ディレクトリ |
+| `SHIKI_LEAN` | パス | Lean 連携証明（`shiki prove`）で使用する `lean` 実行ファイルのパス |
+
+## ターゲット別の実行とビルド
+
+Shiki は同一ソースコードを **6 つの実行・配布形態** と **他言語 FFI バインディング** に出力できます。各標準モジュールの対応表は [実行環境・ターゲット対応マトリクス](../../reference/targets/) を参照してください。
+
+<Aside type="note" title="Wasm-GC について">
+  Shiki の WebAssembly 出力は **線形メモリベースの WASI Preview 1（`--target wasm`）** および **Wasm Component Model（`--target component`）**・**ブラウザ向け Wasm（`--target browser`）** です。現時点で **`wasm-gc` ターゲットには対応していません**。
+</Aside>
+
+<Tabs>
+  <TabItem label="インタプリタ（既定）">
+    ```sh
+    shiki run src/main.shiki
+    shiki run src/main.shiki --policy policy.json -- arg1 arg2
+    shiki run --watch src/main.shiki
+    ```
+  </TabItem>
+  <TabItem label="ネイティブ AOT">
+    ```sh
+    # 画像・日時・TOML/YAML・暗号・ファイルを使う場合は初回のみ実行
+    shiki runtime fetch
+
+    shiki run src/main.shiki --target native -- arg1 arg2
+    shiki build src/main.shiki --target native -o dist/my-app
+    shiki build src/main.shiki --target native --explain -o dist/my-app
+    ./dist/my-app --policy policy.json -- arg1 arg2
+    ```
+  </TabItem>
+  <TabItem label="WASM (WASI Preview 1)">
+    ```sh
+    rustup target add wasm32-wasip1
+    shiki run src/main.shiki --target wasm
+    shiki build src/main.shiki --target wasm -o dist/my-app.wasm
+    # Wasmtime で直接実行する場合（8 MiB 以上のスタックを推奨）
+    wasmtime run -W max-wasm-stack=8388608 dist/my-app.wasm
+    ```
+  </TabItem>
+  <TabItem label="JavaScript / TypeScript">
+    ```sh
+    shiki run src/main.shiki --target js
+    shiki build src/main.shiki --target js -o dist/app.mjs
+    # TypeScript 型宣言 (.d.ts) 付き npm パッケージを生成
+    shiki build src/lib.shiki --target js --bindings typescript -o dist/pkg
+    ```
+  </TabItem>
+  <TabItem label="ブラウザ / Wasm Component">
+    ```sh
+    rustup target add wasm32-unknown-unknown
+    shiki build src/lib.shiki --target browser -o dist/web.mjs
+    shiki build src/lib.shiki --target component -o dist/api.component.wasm
+    shiki build src/lib.shiki --target wit -o dist/api.wit
+    ```
+  </TabItem>
+  <TabItem label="Python / Rust / C# FFI & MIR">
+    ```sh
+    shiki build src/lib.shiki --bindings python -o dist/lib.py
+    shiki build src/lib.shiki --bindings rust -o dist/lib.rs
+    shiki build src/lib.shiki --bindings csharp -o dist/lib.cs
+    shiki build src/main.shiki --target mir -o dist/main.mir
+    ```
+  </TabItem>
+</Tabs>
+
+## 実行ポリシー（`policy.json`）の基本
+
+ホスト操作（`FileSystem`・`Network`・`Database`・`Environment`・`Process`・`Random`・`Serial`・`LLM`）は型シグネチャの `effects { ... }` で宣言し、実行時に `--policy policy.json` で最小権限を明示します（未知のフィールドは `SHK-I005` で拒否されます）。
+
+```json title="policy.json"
+{
+  "files": {
+    "root": "/abs/path/to/data",
+    "allow": ["read", "create"],
+    "temp": "tmp"
+  },
+  "environment": ["APP_ENV", "PORT"],
+  "http_clients": [
+    { "address": "127.0.0.1:8080", "allow": ["127.0.0.1/32"] }
+  ],
+  "random": true
+}
+```
+
+## 最初のエンドツーエンド例
+
+型付き物理単位（`Quantity`）・`Result` と `?`・トレイトとブランケット実装・標準ライブラリ（`std.stats`）を組み合わせた完全な Shiki プログラムの例です。
+
+```shiki
+import std.stats
+
+trait Reportable {
+  fn label(self: Self) -> String
+}
+
+trait Framed {
+  fn framed(self: Self) -> String
+}
+
+impl[T: Reportable] Framed for T {
+  fn framed(self: Self) -> String {
+    "[" + self.label() + "]"
+  }
+}
+
+struct Sample {
+  pub name: String,
+  pub voltage: Quantity[F64, Volt],
+  pub current: Quantity[F64, Ampere],
+}
+
+impl Reportable for Sample {
+  fn label(self: Self) -> String {
+    let power: Quantity[F64, Watt] = self.voltage * self.current
+    self.name + "=" + power.to_string()
+  }
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let s = Sample {
+    name: "cell-A",
+    voltage: Quantity[F64, Volt](3.7),
+    current: Quantity[F64, Ampere](2.0),
+  }
+  let readings = [7.2, 7.4, 7.5, 7.3]
+  let avg = stats.mean(readings)?
+  println(s.framed())
+  println("mean=" + avg.to_fixed(2).unwrap_or(""))
+  Ok(())
+}
+```
+
+```text title="実行結果"
+[cell-A=7.4 Watt]
+mean=7.35
+```

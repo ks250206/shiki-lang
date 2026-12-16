@@ -1,0 +1,30 @@
+---
+title: Syntax Quick Reference
+description: Concise grammar and construct reference for Shiki Edition 2026.
+---
+
+## Declarations
+
+| Construct | Syntax |
+| :--- | :--- |
+| Module & Imports | `module a.b`, `import std.http`, `import std.numpy as np`, `import a.b.{X, y}`, `pub import a.b.{X}` |
+| Visibility | *(private)*, `pub(pkg)` (package-internal), `pub` (public) |
+| Functions | `[pub \| pub(pkg)] [@no_alloc] [async] fn name[T: Bound](x: T) -> R effects { ... } { ... }` |
+| Structs & Newtypes | `pub struct Point { pub x: F64 = 0.0, y: F64 }`, `pub newtype Port = Int where self >= 1 && self <= 65535` |
+| Enums | `pub enum Msg { Ping, Data(Array[U8]), Err { code: Int, text: String } }` |
+| Traits & Associated Consts | `pub trait Lim: Base { const MAX: Int; type Item; fn check(self: Self) -> Bool }` |
+| Impls & Blanket Impls | `impl Type { ... }`, `impl Trait for Type { ... }`, `impl[T: Show] Banner for T { ... }` |
+| Constants & Macros | `pub const LIMIT: Int = 1024`, `pub(pkg) macro twice(x: Int) -> Int { x + x }` |
+| Effects & Contracts | `effect Log(msg: String)`, `requires cond`, `ensures cond`, `decreases expr`, `invariant cond` |
+| Tests | `@test fn my_test() { assert 1 + 1 == 2 }` |
+
+## Expressions & Control Flow
+
+- Immutable binding: `let x = 10` · Mutable binding: `let mut x = 10`
+- Branches: `if cond { a } else { b }`, `if let Some(v) = opt { ... }`, `let Some(v) = opt else { return }`
+- Loops: `for i in 0..<n { ... }`, `for x in items { ... }`, `while cond { ... }`, `loop { break value }`
+- Pattern matching: `match expr { Pat if guard => body, A | B => body, _ => body }`
+- Error propagation & async: `expr?`, `await task`, `async fn(x) effects { Async } { ... }`
+- Pipelines & defer: `x |> f() |> g(1)`, `defer cleanup()`
+- Closures: `fn(x: Int) -> Int { x + 1 }`, `fn(x) { x + 1 }`
+- Struct defaults & update: `Config { port: 9000, .. }`, `Config { tls: true, ..base }`

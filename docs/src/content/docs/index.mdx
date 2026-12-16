@@ -8,17 +8,21 @@ hero:
   image:
     html: '<img src="./crane.svg" width="540" height="375" alt="" />'
   actions:
-    - text: なぜ Shiki？
-      link: ./guide/why/
+    - text: はじめる・ツールチェーン
+      link: ./guide/getting-started/
       icon: right-arrow
-    - text: はじめる
-      link: ./guide/start/
+    - text: 標準ライブラリ (107)
+      link: ./reference/std/
       icon: open-book
       variant: secondary
     - text: Playground
       link: ./playground/
       icon: rocket
       variant: secondary
+    - text: English Guide
+      link: ./en/
+      icon: translate
+      variant: minimal
 ---
 import Chapters from '../../Chapters.astro'
 
@@ -35,6 +39,6 @@ import power from '../../../../examples/power.shiki?raw'
   <Code code={power.trimEnd()} lang="shiki" title="power.shiki" />
 </section>
 
-[Notebook で計算を試す](./playground/?example=notebook) · [文法早見表を開く](./reference/syntax/) · [標準ライブラリを引く](./reference/std/)
+[なぜ Shiki？](./guide/why/) · [Notebook で計算を試す](./playground/?example=notebook) · [実行環境・ターゲット対応表](./reference/targets/) · [文法早見表を開く](./reference/syntax/) · [標準ライブラリを引く](./reference/std/)
 
 <Chapters />
