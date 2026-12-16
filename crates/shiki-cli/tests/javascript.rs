@@ -461,6 +461,10 @@ fn compare_execution_and_trap_spans() {
         "invariant-literals",
         "task-zip",
         "task-all-closures",
+        // Async closures, async methods and async routes (ADR 0199–0201).
+        "async-closures",
+        "async-methods",
+        "http-async-routes",
         "numeric-review",
         "text-review",
         "sleep-limit",

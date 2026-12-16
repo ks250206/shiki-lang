@@ -1,0 +1,24 @@
+4
+7
+81
+clamp 7
+Ok(14)
+Err("below 0")
+clamp 100
+Ok(200)
+clamp 1
+clamp 2
+clamp 3
+[Ok(1), Ok(2), Ok(6)]
+clamp 4
+clamp 5
+clamp 6
+[Ok(4), Ok(5), Ok(6)]
+[10, 20, 30]
+left 1
+left 2
+(1, 2)
+left 3
+Ok(3)
+9
+6

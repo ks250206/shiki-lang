@@ -4,7 +4,12 @@ use std::{collections::HashMap, sync::Arc};
 use value::Value as V;
 const UNIT: V = V::Lit(Literal::Unit);
 type Captures = HashMap<String, V>;
-pub struct Closure(fn(&Captures, Vec<V>, usize) -> Fallible<V>);
+/// A closure's code. An async closure (ADR 0199) has only the second part,
+/// which prepares its task; the checker never calls it synchronously.
+pub struct Closure(
+    fn(&Captures, Vec<V>, usize) -> Fallible<V>,
+    Option<fn(Arc<Captures>, Vec<V>, usize) -> portable::Job<'static>>,
+);
 type Eval = Result<V, Flow>;
 enum Flow {
     Return(V),
@@ -385,6 +390,18 @@ fn echo(a: Vec<V>, newline: bool, stderr: bool, d: usize, span: Span) -> Eval {
 fn make_closure(c: Captures, f: Closure, s: Span) -> Fallible<V> {
     let dep = V::depth(c.values(), s)?;
     Ok(V::Closure(Arc::new(f), Arc::new(c), dep))
+}
+fn sync_only(_: &Captures, _: Vec<V>, _: usize) -> Fallible<V> {
+    unreachable!("checked async closure")
+}
+/// The task of an async callback: a named async fn or an async closure
+/// (ADR 0199). It starts when it is awaited or joined.
+fn call_async(callback: &V, a: Vec<V>, d: usize) -> portable::Job<'static> {
+    match callback {
+        V::NamedFn(name) => task(name, a, d),
+        V::Closure(f, cap, _) => (f.1.expect("checked async closure"))(Arc::clone(cap), a, d),
+        _ => unreachable!("checked async callback"),
+    }
 }
 struct Engine(usize);
 impl Operations for Engine {

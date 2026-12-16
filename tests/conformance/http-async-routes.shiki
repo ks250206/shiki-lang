@@ -1,0 +1,63 @@
+// Async routes and middleware of std.http, and a handler that keeps its
+// state in the values an async closure captures (ADR 0201).
+import std.http
+
+struct Config {
+  prefix: String,
+  token: String,
+}
+
+async fn list(req: http.Request) -> Result[http.Response, String] effects { Async, Console } {
+  println("list " + req.path)
+  http.text(200, "notes")
+}
+
+async fn create(req: http.Request) -> Result[http.Response, String] effects { Async } {
+  if req.body.is_empty() {
+    return Err("empty note")
+  }
+  http.text(201, "created")
+}
+
+async fn missing(req: http.Request) -> Result[http.Response, String] effects { Async } {
+  Ok(http.empty(404))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let config = Config { prefix: "/api", token: "secret" }
+  let hits = (await Atomic.new(0))?
+  let writes = async fn(req: http.Request) -> Result[http.Response, String] effects { Async } {
+    await http.route_async(req, "POST", config.prefix + "/notes", create, missing)
+  }
+  let app = async fn(req: http.Request) -> Result[http.Response, String] effects { Async, Console } {
+    let _ = (await Atomic.fetch_add(hits, 1))?
+    await http.route_async(req, "GET", config.prefix + "/notes", list, writes)
+  }
+  let auth = async fn(req: http.Request) -> Result[http.Request, http.Response] effects { Async } {
+    match req.header("authorization") {
+      Some(value) if value == "Bearer " + config.token => Ok(req.with_header("x-user", "admin")),
+      _ => Err(http.empty(401)),
+    }
+  }
+  let stamp = async fn(req: http.Request, res: http.Response) -> http.Response effects { Async } {
+    res.with_header("x-user", req.header("x-user").unwrap_or("none"))
+  }
+  let signed = fn(req: http.Request) -> http.Request { req.with_header("authorization", "Bearer secret") }
+  let requests = [
+    signed(http.get("/api/notes?page=2")),
+    signed(http.post("/api/notes").with_body([1])),
+    signed(http.post("/api/notes")),
+    signed(http.delete("/api/notes")),
+    http.get("/api/notes"),
+  ]
+  for req in requests {
+    match await http.wrap_async(req, auth, app, stamp) {
+      Ok(res) => println((res.status, res.header("x-user"), res.body.len())),
+      Err(reason) => println("failed: " + reason),
+    }
+  }
+  let plain = (await http.wrap_async(http.get("/api/notes"), http.proceed, app, http.unchanged))?
+  println(plain.status)
+  println((await Atomic.load(hits))?)
+  Ok(())
+}

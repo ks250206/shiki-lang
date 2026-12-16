@@ -9,7 +9,7 @@ description: HTTP/1.1 と HTTP/2 のサーバーとクライアントを Shiki �
 
 | 用途 | 利用できる操作 | 制限 |
 | --- | --- | --- |
-| 応答・ルーティング | `std.http` の Request・Response、`route`、`route_params`、`query` と `wrap` | 完全一致と [パス変数](../../guide/http-server/)、順序付きクエリ |
+| 応答・ルーティング | `std.http` の Request・Response、`route`、`route_params`、`query` と `wrap`、非同期の `route_async`・`route_params_async`・`wrap_async` | 完全一致と [パス変数](../../guide/http-server/)、順序付きクエリ。`route_params_async` は JavaScript では使えない |
 | HTTP クライアント | `std.web` の request・https・send、接続再利用、非 2xx の本文も取得 | ヘッダーと本文は既定で各 64 KiB、自動リダイレクトなし |
 | HTTP サーバー | `Http.listen`、`Https.listen`、`web.serve`、`web.serve_async`、`web.serve_concurrent`、`web.accept`、`web.respond`、`Http.close`、`Http.shutdown`、`Http.drain`、[`web.serve_until_signal`](../../guide/system/) | 既定はループバック限定。[`http_clients`](../../guide/concurrency/) で接続元を指定可能。HTTP 本文のストリーミングは未対応 |
 | TLS・HTTP/2 | 証明書検証、TLS 終端、ALPN と多重化、`Http2.connect` | 証明書の自動更新とクライアント証明書は未対応 |

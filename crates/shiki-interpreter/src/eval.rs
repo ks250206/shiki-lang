@@ -1280,6 +1280,29 @@ impl<'a> Operations for Vm<'a> {
     }
 }
 
+impl<'a> Vm<'a> {
+    /// The source method `op` of the runtime owner of `base`.
+    fn user_method(&self, base: &Value, op: &str) -> Option<&'a Function> {
+        let owner = match base {
+            Value::Record(name, ..) => Some(name.as_str()),
+            Value::Variant(tag, ..) => self.globals.variant_owner(tag),
+            // Standard-trait impls for built-in targets (ADR 0104).
+            Value::Lit(l) if crate::hooks::is_hook(op) => crate::hooks::literal_owner(l),
+            _ => None,
+        };
+        // Source traits implemented for built-in types run under qualified
+        // names (ADR 0174), which no built-in method has.
+        let owner = match owner {
+            None if crate::hooks::qualified(op) => crate::hooks::value_owner(base),
+            owner => owner,
+        };
+        owner
+            .and_then(|n| self.globals.methods.get(n))
+            .and_then(|m| m.get(op))
+            .map(|sig| sig.function)
+    }
+}
+
 impl Vm<'_> {
     fn perform(&mut self, operation: &str, args: Vec<Value>, span: Span) -> Eval {
         let Some(index) = self
@@ -1313,25 +1336,9 @@ impl Vm<'_> {
             self.handlers.pop();
             return result;
         }
-        let owner = match &base {
-            Value::Record(name, ..) => Some(name.as_str()),
-            Value::Variant(tag, ..) => self.globals.variant_owner(tag),
-            // Standard-trait impls for built-in targets (ADR 0104).
-            Value::Lit(l) if crate::hooks::is_hook(op) => crate::hooks::literal_owner(l),
-            _ => None,
-        };
-        // Source traits implemented for built-in types run under qualified
-        // names (ADR 0174), which no built-in method has.
-        let owner = match owner {
-            None if crate::hooks::qualified(op) => crate::hooks::value_owner(&base),
-            owner => owner,
-        };
-        if let Some(sig) = owner
-            .and_then(|n| self.globals.methods.get(n))
-            .and_then(|m| m.get(op))
-        {
+        if let Some(f) = self.user_method(&base, op) {
             args.insert(0, base);
-            return Ok(self.invoke(sig.function, args)?);
+            return Ok(self.invoke(f, args)?);
         }
         if !self.globals.identities.is_empty()
             && let Some(identity) = self.globals.identities.get(&name.span)

@@ -105,7 +105,7 @@ shiki run examples/web/client.shiki --policy examples/web/client.json
 
 ## ハンドラーの中でファイルを読む
 
-`web.serve_async` は名前付きの `async fn` を受け取ります。要求ごとにファイルを読み、最新の内容を返す例です。次のコードを `message.shiki` に保存します。
+`web.serve_async` は `async fn` か[非同期クロージャー](#ハンドラーに状態を渡す)を受け取ります。要求ごとにファイルを読み、最新の内容を返す例です。次のコードを `message.shiki` に保存します。
 
 ```shiki title="message.shiki"
 import std.http
@@ -172,7 +172,92 @@ async fn serve() -> Result[Unit, String] effects { Async, Network, Clock } {
 - 外側の `Task.join` や `Task.select` が使うワーカーも合計 32 個の上限に含まれます。外側が 2 並列なら、`limit` が 32 でもサーバー側は最大 16 並列です。ハンドラー内でさらにタスクを並行実行する場合は、その分も見込んで `limit` を小さくしてください。ワーカーの上限を超えると `serve_concurrent` は `Err` を返します。
 - 別のタスクで `Http.close(server)` を実行すると、待受中のタスクと処理中のハンドラーの両方が中止され、`serve_concurrent` は `Err("HTTP server closed")` を返します。
 - 空いたハンドラーが次の要求を受け取ります。失敗の扱いは `serve_async` と同じで、500 を返して待受を続け、件数を指定した場合は最初のエラーを返します。
-- ハンドラーは同時に動くので、共有する状態は `Mutex`・`Channel`・イベントストアで扱います。ハンドラーには名前付きの `async fn` を渡します。
+- ハンドラーは同時に動くので、共有する状態は `Mutex`・`Atomic`・`Channel`・イベントストアで扱います。ハンドラーへの渡し方は次の節で説明します。
+
+## ハンドラーに状態を渡す
+
+設定の値やカウンターをハンドラーで使うときは、ハンドラーを[非同期クロージャー](../concurrency/#値を取り込む非同期の関数)で書きます。クロージャーは作った時点の値を取り込み、`Atomic`・`Mutex`・`Channel` はハンドルを取り込むので、同時に動くハンドラーが同じ状態を共有します。
+
+```shiki
+import std.http
+import std.web
+
+struct Config {
+  greeting: String,
+}
+
+async fn serve(config: Config) -> Result[Unit, String] effects { Async, Network } {
+  let hits = (await Atomic.new(0))?
+  let seen: Mutex[Array[String]] = (await Mutex.new([]))?
+  let handler = async fn(req: http.Request) -> Result[http.Response, String] effects { Async } {
+    let count = (await Atomic.fetch_add(hits, 1))? + 1
+    (await Mutex.with(seen, fn(paths: Array[String]) { (paths.push(req.path), ()) }))?
+    http.text(200, config.greeting + " #" + count.to_string())
+  }
+  let server = (await Http.listen("127.0.0.1:8080"))?
+  await web.serve_concurrent(server, handler, web.ServeOptions { count: 0, limit: 4 })
+}
+```
+
+- 取り込む値はタスク間で移動できる [`Send`](../transfer/) の型に限ります。`Cell` や同期の関数は取り込めず、`SHK-T007` になります。
+- クロージャーの中で使う効果は、`effects { Async, ... }` に書きます。`serve` の側にも同じ効果が必要です。
+- 取り込みは作った時点の値の複製なので、後から `config` を書き換えてもハンドラーには反映されません。変わる値は `Atomic` や `Mutex` に入れます。
+
+## 非同期のルートとミドルウェア
+
+`http.route_async(req, method, path, handle, fallback)` は、`route` と同じ照合で `await handle(req)` か `await fallback(req)` を返します。`http.route_params_async(req, method, pattern, handle, fallback)` はパス変数を渡します。`http.wrap_async(req, before, handle, after)` は、`before` が `Ok(req)` なら `handle` の応答を、`Err(res)` ならその応答を `after` に渡します。何もしない `before` と `after` は `http.proceed` と `http.unchanged` です。
+
+```shiki
+import std.http
+
+struct Config {
+  prefix: String,
+  token: String,
+}
+
+async fn list(req: http.Request) -> Result[http.Response, String] effects { Async, Console } {
+  println("list " + req.path)
+  http.text(200, "notes")
+}
+
+async fn missing(req: http.Request) -> Result[http.Response, String] effects { Async } {
+  Ok(http.empty(404))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let config = Config { prefix: "/api", token: "secret" }
+  let app = async fn(req: http.Request) -> Result[http.Response, String] effects { Async, Console } {
+    await http.route_async(req, "GET", config.prefix + "/notes", list, missing)
+  }
+  let auth = async fn(req: http.Request) -> Result[http.Request, http.Response] effects { Async } {
+    match req.header("authorization") {
+      Some(value) if value == "Bearer " + config.token => Ok(req.with_header("x-user", "admin")),
+      _ => Err(http.empty(401)),
+    }
+  }
+  let stamp = async fn(req: http.Request, res: http.Response) -> http.Response effects { Async } {
+    res.with_header("x-user", req.header("x-user").unwrap_or("none"))
+  }
+  let signed = fn(path: String) -> http.Request { http.get(path).with_header("authorization", "Bearer secret") }
+  for req in [signed("/api/notes?page=2"), signed("/api/other"), http.get("/api/notes")] {
+    let res = (await http.wrap_async(req, auth, app, stamp))?
+    println((res.status, res.header("x-user")))
+  }
+  Ok(())
+}
+```
+
+```text title="実行結果"
+list /api/notes?page=2
+(200, Some("admin"))
+(404, Some("admin"))
+(401, Some("none"))
+```
+
+- ルーターは `route_async` を呼ぶ `async fn` かクロージャーとして書き、`fallback` に次のルートを渡してつなぎます。同期の `route` と違い、ハンドラーを返すのではなく要求を受け取ります。
+- `after` は `before` が返した応答にも適用されます。`handle` が `Err` を返した場合はそのまま `Err` を返します。
+- そのまま `web.serve_async(server, app, 0)` や `web.serve_concurrent` に渡せます。
+- `route_async`・`wrap_async` はインタープリター、ネイティブ、WASI、JavaScript で同じ結果になります。`route_params_async` は `route_params` と同じく JavaScript では使えません（[ADR 0201](https://github.com/ks250206/shiki-lang/blob/main/specification/0201-async-routes-and-handler-state.md)）。
 
 ## パス変数とクエリを受け取る
 

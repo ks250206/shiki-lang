@@ -551,6 +551,8 @@ fn infer_program<'a>(
                 asynchronous: f.asynchronous,
                 deferred: false,
                 task_closure: false,
+                async_method: None,
+                async_method_called: false,
                 contract: true,
                 asserting: false,
                 record_invariant: f.name.text.ends_with("@try_from"),
@@ -1806,6 +1808,11 @@ struct Checker<'a> {
     // The body of a `Task.all` worker closure (ADR 0170): it is the task
     // for one item, so it cannot return, propagate or await.
     task_closure: bool,
+    /// The handlers around a task that is a method call, while the method
+    /// is resolved: an async method (ADR 0200) consumes them, and marks
+    /// `async_method_called`.
+    async_method: Option<Vec<String>>,
+    async_method_called: bool,
     contract: bool,
     // Quantifiers are ghost: allowed in contracts, loop invariants and
     // assertions, never in record invariants, which validate at run time.
@@ -2260,6 +2267,16 @@ fn quantity_power(dim: Dimension, exponent: &Expr) -> Fallible<Ty> {
     };
     let n = i16::try_from(n).map_err(|_| fail())?;
     Ok(Ty::Numeric(Numeric::Quantity(dim.pow(n).ok_or_else(fail)?)))
+}
+
+/// `Op.handle(task, handler)` around a task, as opposed to a call of an
+/// async method (ADR 0200), which is any other method call in a task
+/// position.
+/// Effect operations have uppercase names; a local value does not
+/// normally, and a method named `handle` on one is an ordinary call.
+pub fn handler_shape(base: &Expr, method: &Name) -> bool {
+    method.text == "handle"
+        && matches!(&base.kind, ExprKind::Var(op) if op.text.starts_with(char::is_uppercase))
 }
 
 impl Checker<'_> {
@@ -3025,6 +3042,34 @@ impl Checker<'_> {
     // (`first(circles)`), undo the attempt and use the types the arguments
     // give; the result is then coerced as a whole. Programs without a
     // trait object never speculate.
+    /// Apply the declared signature of a method. An async method (ADR
+    /// 0200) is applied only as a task, whose request is `task`. Kept out
+    /// of `method` so that its frame stays small on deep expressions.
+    #[inline(never)]
+    fn declared_method(
+        &mut self,
+        name: &Name,
+        signature: Ty,
+        hint: Option<&Ty>,
+        args: &[Expr],
+        task: Option<Vec<String>>,
+    ) -> Fallible<Ty> {
+        if task.is_none() && matches!(&signature, Ty::Function(_, _, row) if row.async_callback) {
+            return Err(Diagnostic::new(
+                "SHK-E002",
+                name.span,
+                format!(
+                    "async method '{0}' runs as a task: call it with await, as in await x.{0}(...), or pass the call to Task.join (ADR 0200)",
+                    name.text
+                ),
+            ));
+        }
+        self.async_method = task;
+        let result = self.adopted(signature, hint, |c, ty| c.apply_declared(name, ty, args));
+        self.async_method = None;
+        result
+    }
+
     fn adopted(
         &mut self,
         signature: Ty,
@@ -3549,7 +3594,15 @@ impl Checker<'_> {
             let fix = if self.contract {
                 "; contracts cannot perform effects".to_owned()
             } else if !self.closures.is_empty() && !self.task_closure {
-                format!("; declare it on the closure: fn(...) effects {{ {effect} }} {{ ... }}")
+                // An async closure keeps Async in its clause (ADR 0199).
+                let (keyword, other) = if self.effects.async_callback {
+                    ("async fn", "Async, ")
+                } else {
+                    ("fn", "")
+                };
+                format!(
+                    "; declare it on the closure: {keyword}(...) effects {{ {other}{effect} }} {{ ... }}"
+                )
             } else {
                 let name = display_name(self.function);
                 let name = name.rsplit("::").next().unwrap_or(&name).to_owned();
@@ -3566,10 +3619,10 @@ impl Checker<'_> {
 
     // Classify the task through any number of handlers. This runs before
     // scoped_task checks arity, so malformed wrappers must stay diagnostic.
-    fn task_target(mut expr: &Expr) -> &Expr {
+    pub(crate) fn task_target(mut expr: &Expr) -> &Expr {
         loop {
             let args = match &expr.kind {
-                ExprKind::Method(_, _, args) => args,
+                ExprKind::Method(base, name, args) if handler_shape(base, name) => args,
                 ExprKind::Call(name, args) if effects::substitutions(&name.text).is_some() => args,
                 _ => return expr,
             };
@@ -3603,8 +3656,11 @@ impl Checker<'_> {
             ExprKind::Call(_, args) if guarded => Self::task_target(&args[1]),
             _ => target,
         };
-        let ExprKind::Call(_, args) = &job.kind else {
-            unreachable!("checked task")
+        // An async method (ADR 0200) receives its receiver like an argument.
+        let args: Vec<&Expr> = match &job.kind {
+            ExprKind::Call(_, args) => args.iter().collect(),
+            ExprKind::Method(base, _, args) => std::iter::once(&**base).chain(args).collect(),
+            _ => unreachable!("checked task"),
         };
         for arg in args {
             // Named async callbacks have no captures. Ordinary function
@@ -3632,6 +3688,21 @@ impl Checker<'_> {
         use Ty::{Int, String as Str};
         let expected = || Diagnostic::new("SHK-E002", expr.span, "expected a direct async call");
         if let ExprKind::Method(base, method, args) = &expr.kind {
+            if !handler_shape(base, method) {
+                // A call of an async method (ADR 0200): resolved like any
+                // method call, whose signature then consumes the request.
+                let request = handlers.iter().map(|h| (*h).to_owned()).collect();
+                let outer = std::mem::replace(&mut self.async_method_called, false);
+                self.async_method = Some(request);
+                let result = self.expr(expr);
+                self.async_method = None;
+                let called = std::mem::replace(&mut self.async_method_called, outer);
+                let result = result?;
+                if !called {
+                    return Err(expected());
+                }
+                return Ok(result);
+            }
             let ty = self.expr(base)?;
             let Some(op) = self.handler_operation(base, method) else {
                 return Err(expected());
@@ -3714,7 +3785,9 @@ impl Checker<'_> {
         let (effect, params, result) = match n.text.as_str() {
             "Task.all" if group => {
                 arity(n, 3, args.len())?;
-                if let ExprKind::Closure(c) = &args[2].kind {
+                if let ExprKind::Closure(c) = &args[2].kind
+                    && !c.effects.async_callback
+                {
                     // A closure literal whose body names the task for one
                     // item (ADR 0170). Its task performs in this row.
                     let item = self.inf.fresh();
@@ -3730,7 +3803,16 @@ impl Checker<'_> {
                     ));
                     return Ok(Ty::Array(Box::new(result)));
                 }
-                let worker = self.async_argument(&args[2]).map_err(|e| {
+                // An async closure (ADR 0199) is a worker like a named one.
+                let slot = Ty::Function(
+                    vec![self.inf.fresh()],
+                    Box::new(self.inf.fresh()),
+                    EffectRow {
+                        async_callback: true,
+                        ..EffectRow::default()
+                    },
+                );
+                let worker = self.async_argument(&args[2], &slot).map_err(|e| {
                     if e.code == "SHK-E002" && e.span == args[2].span {
                         Diagnostic::new("SHK-E002", e.span, effects::TASK_ALL_WORKER)
                     } else {
@@ -5300,6 +5382,8 @@ impl Checker<'_> {
         }
         let explicit = self.method_type_args.take();
         let here = self.site.take();
+        // Only the signature of this very method may answer a task request.
+        let task = self.async_method.take();
         if explicit.is_none()
             && let Some(result) = self.trait_static(base, name, args, hint, here)?
         {
@@ -5599,7 +5683,7 @@ impl Checker<'_> {
             },
         };
         if let Some(signature) = method {
-            let result = self.adopted(signature, hint, |c, ty| c.apply_declared(name, ty, args))?;
+            let result = self.declared_method(name, signature, hint, args, task)?;
             if let Some(q) = runtime
                 && let Some((site, span)) = here
             {
@@ -5999,6 +6083,17 @@ impl Checker<'_> {
         self.apply(name, Ty::pure_fn(params, Box::new(result)), args)
     }
 
+    /// A closure literal. An async callback may run on another worker, so
+    /// an async closure captures only transferable values (ADR 0199).
+    #[inline(never)]
+    fn closure_value(&mut self, expr: &Expr, c: &Closure, hint: Option<&Ty>) -> Fallible<Ty> {
+        let ty = self.closure(expr.span, c, hint)?;
+        if c.effects.async_callback {
+            self.transfer_handler(expr)?;
+        }
+        Ok(ty)
+    }
+
     fn closure(&mut self, span: Span, c: &Closure, hint: Option<&Ty>) -> Fallible<Ty> {
         // A closure may forward the enclosing variable, never bind a new one.
         if c.effects.tail.is_some() && c.effects.tail != self.effects.tail {
@@ -6078,7 +6173,8 @@ impl Checker<'_> {
         let deferred = std::mem::take(&mut self.deferred);
         let task_closure = std::mem::take(&mut self.task_closure);
         let outer_effects = std::mem::replace(&mut self.effects, c.effects.clone());
-        let outer_async = std::mem::take(&mut self.asynchronous);
+        // An async closure's body awaits like an async fn's (ADR 0199).
+        let outer_async = std::mem::replace(&mut self.asynchronous, c.effects.async_callback);
         self.expect(&c.body, &expected)?;
         self.asynchronous = outer_async;
         self.task_closure = task_closure;
@@ -6667,7 +6763,7 @@ impl Checker<'_> {
                 self.site = Some((traits::site(expr), span));
                 self.call(name, args, hint.as_ref())?
             }
-            Closure(c) => self.closure(span, c, hint.as_ref())?,
+            Closure(c) => self.closure_value(expr, c, hint.as_ref())?,
             // `b.map[String](f)`: a method call with explicit type
             // arguments (ADR 0150).
             Apply(f, args)

@@ -120,8 +120,15 @@ impl Checker<'_> {
     // A named async function may only enter a callback slot that requires
     // this calling convention. It cannot be stored as a pending task or
     // widened into a synchronous function with the same effect labels.
-    pub(super) fn async_argument(&mut self, arg: &Expr) -> Fallible<Ty> {
+    pub(super) fn async_argument(&mut self, arg: &Expr, param: &Ty) -> Fallible<Ty> {
         let expected = || Diagnostic::new("SHK-E002", arg.span, "expected a named async callback");
+        // An async closure literal (ADR 0199) takes omitted parameter
+        // types from the slot it enters.
+        if let ExprKind::Closure(c) = &arg.kind
+            && c.effects.async_callback
+        {
+            return self.hinted(arg, param);
+        }
         let ExprKind::Var(n) = &arg.kind else {
             return Err(expected());
         };
@@ -253,6 +260,22 @@ impl Checker<'_> {
         self.apply_rows(name, ty, args, false, handlers)
     }
 
+    /// The signature of an async method called as a task (ADR 0200), in
+    /// the handlers that the task request names.
+    #[inline(never)]
+    fn apply_task_method(
+        &mut self,
+        name: &Name,
+        ty: Ty,
+        args: &[Expr],
+        declaration: bool,
+        request: Vec<String>,
+    ) -> Fallible<Ty> {
+        self.async_method_called = true;
+        let handlers: Vec<&str> = request.iter().map(String::as_str).collect();
+        self.apply_rows(name, ty, args, declaration, &handlers)
+    }
+
     fn apply_rows(
         &mut self,
         name: &Name,
@@ -268,6 +291,20 @@ impl Checker<'_> {
                 format!("{ty} is not callable"),
             ));
         };
+        // An async method awaited or joined directly (ADR 0200) runs in
+        // the handlers around its task.
+        if let Some(request) = self.async_method.take()
+            && row.async_callback
+        {
+            row.async_callback = false;
+            return self.apply_task_method(
+                name,
+                Ty::Function(params, result, row),
+                args,
+                declaration,
+                request,
+            );
+        }
         if row.async_callback {
             return Err(Diagnostic::new(
                 "SHK-E002",
@@ -281,7 +318,7 @@ impl Checker<'_> {
         for (arg, param) in args.iter().zip(params) {
             let mut actual = if matches!(&param, Ty::Function(_, _, limit) if limit.async_callback)
             {
-                self.async_argument(arg)?
+                self.async_argument(arg, &param)?
             } else {
                 self.hinted(arg, &param)?
             };

@@ -397,6 +397,10 @@ impl Direct<'_> {
     /// A closure literal: a `move` Rust closure over clones of its captures,
     /// which are immutable in Shiki. The caller supplies the call depth.
     fn closure(&self, e: &Expr, c: &Closure) -> Option<String> {
+        // An async closure (ADR 0199) needs the task runtime.
+        if c.effects.async_callback {
+            return None;
+        }
         let Some(Ty::Function(params, result, _)) = self.checked.type_at(e.span) else {
             return None;
         };
