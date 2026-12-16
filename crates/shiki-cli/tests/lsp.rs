@@ -1754,7 +1754,10 @@ fn variables_that_shadow_module_aliases_and_let_chains_rename_their_uses_only() 
         false,
         vec![
             rename("path.len", "p"),
-            ("textDocument/hover", json!({"position":loc(src,"path.len")})),
+            (
+                "textDocument/hover",
+                json!({"position":loc(src,"path.len")}),
+            ),
             rename("x + y", "first"),
             (
                 "textDocument/references",
@@ -1781,7 +1784,11 @@ fn variables_that_shadow_module_aliases_and_let_chains_rename_their_uses_only() 
         "{}",
         result[1]
     );
-    assert_eq!(result[2]["contents"]["value"], "path: String", "{}", result[2]);
+    assert_eq!(
+        result[2]["contents"]["value"], "path: String",
+        "{}",
+        result[2]
+    );
     assert_eq!(
         starts(&result[3]),
         [loc(src, "x) = a"), loc(src, "x + y")],
