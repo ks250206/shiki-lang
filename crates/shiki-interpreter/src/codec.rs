@@ -118,6 +118,68 @@ pub(crate) enum FormatKind {
     Csv,
 }
 
+/// A named data shape shared by its references: a recursive type
+/// (`Expr` inside `Expr`) or the concrete type a generic `T: Codec`
+/// conversion resolves at run time (ADR 0204). The checker fills every
+/// cell once; a standalone target builds it on first use.
+pub struct ShapeRef {
+    pub name: String,
+    cell: Arc<std::sync::OnceLock<Shape>>,
+    build: Option<fn() -> Shape>,
+}
+
+impl ShapeRef {
+    pub(crate) fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            cell: Arc::default(),
+            build: None,
+        }
+    }
+
+    /// A reference that builds its shape on first use from a generated
+    /// constructor (standalone targets).
+    #[allow(dead_code)]
+    pub fn lazy(name: &str, cell: Arc<std::sync::OnceLock<Shape>>, build: fn() -> Shape) -> Self {
+        Self {
+            name: name.to_owned(),
+            cell,
+            build: Some(build),
+        }
+    }
+
+    pub(crate) fn share(&mut self, cell: &Arc<std::sync::OnceLock<Shape>>) {
+        self.cell = Arc::clone(cell);
+    }
+
+    pub(crate) fn cell(&self) -> &Arc<std::sync::OnceLock<Shape>> {
+        &self.cell
+    }
+
+    pub fn get(&self) -> &Shape {
+        self.cell.get_or_init(|| match self.build {
+            Some(build) => build(),
+            None => unreachable!("checked codec reference {}", self.name),
+        })
+    }
+}
+
+impl Clone for ShapeRef {
+    fn clone(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            cell: Arc::clone(&self.cell),
+            build: self.build,
+        }
+    }
+}
+
+impl std::fmt::Debug for ShapeRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Ref({})", self.name)
+    }
+}
+
 pub enum Shape {
     Int,
     Float,
@@ -143,6 +205,61 @@ pub enum Shape {
     Variants(String, BTreeMap<String, Vec<Self>>, Box<EnumWire>),
     EnumSet(String, Vec<String>),
     EnumMap(String, Vec<String>, Box<Self>),
+    /// The shape of a named type, by reference (ADR 0204).
+    Ref(ShapeRef),
+    /// A conversion inside a generic function: the shape of the type that
+    /// the descriptor in the call's last argument names (ADR 0204). Also
+    /// the shape of a `T: Codec` parameter while the checker validates a
+    /// generic conversion.
+    Witnessed,
+}
+
+/// How deep recursive values may nest in a document (ADR 0205): each
+/// level follows one reference, so untrusted input cannot exhaust the stack.
+pub(crate) const MAX_RECURSION: usize = 128;
+
+thread_local! {
+    static RECURSION: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One level of a recursive value, released when dropped.
+pub(crate) struct Nested(bool);
+
+impl Drop for Nested {
+    fn drop(&mut self) {
+        if self.0 {
+            RECURSION.with(|d| d.set(d.get() - 1));
+        }
+    }
+}
+
+impl Shape {
+    /// The shape itself, following references.
+    pub(crate) fn resolved(&self) -> &Self {
+        match self {
+            Self::Ref(r) => r.get().resolved(),
+            other => other,
+        }
+    }
+
+    /// The shape to convert a value with, counting the nesting of
+    /// recursive values.
+    pub(crate) fn enter(&self) -> Data<(&Self, Nested)> {
+        let Self::Ref(r) = self else {
+            return Ok((self, Nested(false)));
+        };
+        let depth = RECURSION.with(|d| {
+            d.set(d.get() + 1);
+            d.get()
+        });
+        let guard = Nested(true);
+        if depth > MAX_RECURSION {
+            return Err(format!(
+                "recursive values nest deeper than {MAX_RECURSION} levels"
+            ));
+        }
+        Ok((r.get().resolved(), guard))
+    }
 }
 
 /// A default source used when a key/column is absent or skipped (ADR 0078, ADR 0112).
@@ -618,7 +735,7 @@ impl Shape {
         span: Span,
     ) -> Result<V, M::Error> {
         let result: Run<V, M::Error> = match name {
-            "Json.encode" | "Json.encode_declared" => {
+            "Json.encode" | "Json.encode_declared" | "Json.encode_pretty" => {
                 let mut output = String::with_capacity(256);
                 self.write(
                     vm,
@@ -627,7 +744,12 @@ impl Shape {
                     name == "Json.encode_declared",
                     span,
                 )
-                .map(|()| string(output))
+                .and_then(|()| {
+                    if name == "Json.encode_pretty" {
+                        output = pretty_json(&output)?;
+                    }
+                    Ok(string(output))
+                })
             }
             "Json.decode" | "Json.decode_lenient" => match Reader::input(&args[0]) {
                 Ok(mut r) => {
@@ -1119,6 +1241,7 @@ impl<'a> Reader<'a> {
     fn json<M: CodecVm>(&mut self, vm: &mut M, shape: &Shape, span: Span) -> Run<V, M::Error> {
         self.count()?;
         self.space();
+        let (shape, _nested) = shape.enter()?;
         match shape {
             Shape::Text => Ok(string(self.quoted_cow()?.into_owned())),
             Shape::Char => Ok(shape.scalar(&self.quoted_cow()?)?),
@@ -1227,7 +1350,11 @@ impl<'a> Reader<'a> {
                 custom_decode(vm, decode, *decode_result, wire_val, span)
             }
             Shape::Maybe(inner) => {
-                if let Some(rest) = self.rest.strip_prefix("null") {
+                // `null` is the inner `None` of `Option[Option[T]]`; only a
+                // missing key is the outer one (ADR 0205).
+                if !matches!(**inner, Shape::Maybe(_))
+                    && let Some(rest) = self.rest.strip_prefix("null")
+                {
                     self.rest = rest;
                     Ok(variant("None", vec![])?)
                 } else {
@@ -1456,6 +1583,7 @@ impl<'a> Reader<'a> {
                 let layout = crate::value::EnumLayout::new(name.as_str(), variants.clone());
                 Ok(checked(V::enum_map(layout, values, span))?)
             }
+            Shape::Ref(_) | Shape::Witnessed => unreachable!("resolved shape"),
             Shape::Variants(enum_name, tags, ewire) => match &ewire.tagging {
                 EnumTagging::External => {
                     if ewire.unit_as_string && self.rest.as_bytes().first() == Some(&b'"') {
@@ -1676,6 +1804,73 @@ pub(crate) fn collect_flat_keys(
     has_map
 }
 
+/// Indent compact JSON by two spaces per level, one member or element per
+/// line, with `": "` after each key (ADR 0205). Empty objects and arrays
+/// stay `{}` and `[]`.
+/// Indent compact JSON, refusing as soon as the output passes the 4 MiB
+/// budget: deep nesting multiplies the indentation, so the limit is checked
+/// while writing, not after.
+pub(crate) fn pretty_json(compact: &str) -> Data<String> {
+    let bytes = compact.as_bytes();
+    let mut out = String::with_capacity(compact.len().min(MAX_BYTES) * 2);
+    let mut depth = 0usize;
+    let mut i = 0;
+    let newline = |out: &mut String, depth: usize| -> Data<()> {
+        if out.len() + 1 + 2 * depth > MAX_BYTES {
+            return Err("output exceeds 4 MiB".into());
+        }
+        out.push('\n');
+        for _ in 0..depth {
+            out.push_str("  ");
+        }
+        Ok(())
+    };
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                out.push_str(&compact[start..=i]);
+            }
+            open @ (b'{' | b'[') => {
+                let close = if open == b'{' { b'}' } else { b']' };
+                if bytes.get(i + 1) == Some(&close) {
+                    out.push(open as char);
+                    out.push(close as char);
+                    i += 1;
+                } else {
+                    out.push(open as char);
+                    depth += 1;
+                    newline(&mut out, depth)?;
+                }
+            }
+            close @ (b'}' | b']') => {
+                depth -= 1;
+                newline(&mut out, depth)?;
+                out.push(close as char);
+            }
+            b',' => {
+                out.push(',');
+                newline(&mut out, depth)?;
+            }
+            b':' => out.push_str(": "),
+            _ => {
+                let start = i;
+                while i + 1 < bytes.len() && !matches!(bytes[i + 1], b',' | b']' | b'}' | b':') {
+                    i += 1;
+                }
+                out.push_str(&compact[start..=i]);
+            }
+        }
+        i += 1;
+    }
+    limit(&out)?;
+    Ok(out)
+}
+
 fn limit(out: &str) -> Data<()> {
     if out.len() > MAX_BYTES {
         Err("output exceeds 4 MiB".into())
@@ -1878,7 +2073,8 @@ impl Shape {
         declared: bool,
         span: Span,
     ) -> Run<(), M::Error> {
-        match (self, value) {
+        let (shape, _nested) = self.enter()?;
+        match (shape, value) {
             (Self::Text, V::Lit(L::String(s))) => quote(s, out)?,
             (Self::Char, V::Lit(L::Char(c))) => {
                 let mut buf = [0u8; 4];

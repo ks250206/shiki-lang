@@ -34,6 +34,9 @@ impl Checker<'_> {
             }
         }
         self.codecs.push((name.span, schema, table));
+        if op == "Csv.encode_options" {
+            self.encodes.insert(name.span);
+        }
         Ok(Ty::Result(Box::new(result), Box::new(Ty::String)))
     }
 }

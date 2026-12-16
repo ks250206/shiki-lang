@@ -521,9 +521,9 @@ fn checker_messages_name_the_problem_and_the_fix() {
             "unknown name 'C.Blue'; expected one of 'C.Red' or 'C.Green'",
         ),
         (
-            "fn main() { let s = Set.from([1]) }",
+            "fn main() { let s = Deque.from([1]) }",
             "SHK-N001",
-            "no associated function 'from' on Set; expected 'Set.new'",
+            "no associated function 'from' on Deque; expected 'Deque.new'",
         ),
         (
             // `Pair[String].default()` is a call (ADR 0150); the type alone is not a value.
@@ -559,11 +559,6 @@ fn checker_messages_name_the_problem_and_the_fix() {
             "Set[Int] does not support index assignment; insert returns the updated collection: write `s = s.insert(item)`",
         ),
         // #250: encoding advice at Json.encode, decoding advice at decode.
-        (
-            "struct Spec { n: Int, invariant n > 0 }\nfn main() effects { Console } { println(Json.encode(Spec.try_from(1).unwrap())) }",
-            "SHK-T011",
-            "a struct with an invariant cannot be encoded directly; copy its fields into a plain record (or a tuple) and encode that",
-        ),
         (
             "newtype Id = Int\nfn main() effects { Console } { println(Json.encode([Id(1)])) }",
             "SHK-T011",

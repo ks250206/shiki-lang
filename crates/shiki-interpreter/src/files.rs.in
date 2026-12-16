@@ -59,6 +59,9 @@ mod host {
         // Read by the `entropy` module (ADR 0188).
         #[allow(dead_code)]
         random: Option<bool>,
+        // Read by the `environment` module (ADR 0209).
+        #[allow(dead_code)]
+        environment: Option<Vec<String>>,
     }
 
     struct Grants {

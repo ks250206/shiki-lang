@@ -647,6 +647,7 @@ impl Scope<'_> {
                 | "Neg"
                 | "Index"
                 | "Error"
+                | "Codec"
         ) && !self.traits.contains(&n.text)
         {
             return Ok(());

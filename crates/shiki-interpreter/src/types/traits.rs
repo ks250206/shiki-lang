@@ -26,6 +26,7 @@ pub(crate) const STANDARD: &[&str] = &[
     "Neg",
     "Index",
     "Error",
+    "Codec",
 ];
 
 /// The binary operators backed by a standard trait, with its method.
@@ -78,6 +79,10 @@ pub(crate) fn unsatisfied(ty: &Ty, bound: &str, span: Span) -> Diagnostic {
     } else if fixed_operator(ty, interface) {
         format!(
             "{ty} does not implement {shown} here: fixed-width integers satisfy operator-trait bounds only of synchronous top-level generic functions, which receive the type's descriptor (ADR 0163)"
+        )
+    } else if interface == "Codec" {
+        format!(
+            "{ty} does not implement Codec: Json, Toml and Yaml cannot convert it, or a record in it has an invariant (ADR 0204)"
         )
     } else {
         format!("{ty} does not implement {shown}")
@@ -241,6 +246,9 @@ impl Interface {
                     ),
                 ],
             ),
+            // Every type that Json, Toml and Yaml convert implements it
+            // without an impl (ADR 0204).
+            "Codec" => (&[], vec![]),
             _ => return None,
         };
         Some(Self {
@@ -420,6 +428,8 @@ pub(crate) fn descriptor(ty: &Ty) -> Option<String> {
         Ty::Deque(t) => format!("Deque[{}]", descriptor(t)?),
         Ty::Result(a, b) => format!("Result[{},{}]", descriptor(a)?, descriptor(b)?),
         Ty::Map(a, b) => format!("Map[{},{}]", descriptor(a)?, descriptor(b)?),
+        Ty::EnumSet(t) => format!("EnumSet[{}]", descriptor(t)?),
+        Ty::EnumMap(a, b) => format!("EnumMap[{},{}]", descriptor(a)?, descriptor(b)?),
         Ty::Narrow(d) => format!("{d:?}"),
         Ty::Nat(n) => n.to_string(),
         _ => builtin_owner(ty)?,
@@ -758,6 +768,12 @@ impl<'a> Globals<'a> {
     ) -> Fallible<()> {
         let name = n.text.as_str();
         let interface = Interface::standard(name).expect("standard trait");
+        if name == "Codec" {
+            return Err(trait_error(
+                n,
+                "Codec cannot be implemented: every type that Json, Toml and Yaml can convert implements it already (ADR 0204)",
+            ));
+        }
         if matches!(name, "Eq" | "Hash") && !i.derived {
             return Err(trait_error(
                 n,
@@ -1290,8 +1306,19 @@ pub(crate) fn builtin_conversion(from: &Ty, to: &Ty, fallible: bool) -> bool {
             Width::U8 | Width::U16 | Width::U32 | Width::I8 | Width::I16 | Width::I32
         )
     };
+    // Every value of `a` is a value of `b` (ADR 0206).
+    let widens = |a: &Width, b: &Width| {
+        let bits = |w: &Width| w.name()[1..].parse::<u32>().unwrap_or(0);
+        let signed = |w: &Width| w.name().starts_with('I');
+        bits(b) > bits(a) && (signed(b) || !signed(a))
+    };
+    let narrow = |d: &Dtype| matches!(d, Dtype::F16 | Dtype::BF16);
     match (from, to, fallible) {
         (Ty::Fixed(w), Ty::Int | Ty::F64, false) => small(w),
+        (Ty::Fixed(a), Ty::Fixed(b), false) => widens(a, b),
+        (Ty::Int, Ty::Fixed(Width::I128), false) => true,
+        (Ty::Narrow(a), Ty::F64, false) => *a != Dtype::F64,
+        (Ty::Narrow(a), Ty::Narrow(Dtype::F32), false) => narrow(a),
         (Ty::Char, Ty::String, false) => true,
         (Ty::Int, Ty::Fixed(_), true) | (Ty::Fixed(_), Ty::Int, true) => true,
         (Ty::Fixed(a), Ty::Fixed(b), true) => a != b,

@@ -89,7 +89,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
 
 ## 件数が実行時に決まるタスクをまとめて待つ
 
-`Task.join` は書いた数だけタスクを受け取ります。配列の要素ごとに同じ処理を走らせる場合は `await Task.all(items, limit, worker)` を使います。`worker` は引数1個の名前付き `async fn` か、後述のクロージャーで、各要素を一度ずつ受け取ります。`limit` は同時に動かすタスクの上限で、1〜32を指定します。範囲外の値は実行時に `SHK-R005` で停止します。
+`Task.join` は書いた数だけタスクを受け取ります。配列の要素ごとに同じ処理を走らせる場合は `await Task.all(items, limit, worker)` を使います。`worker` は引数1個の名前付き `async fn`、[非同期クロージャー](#値を取り込む非同期の関数)、または後述のクロージャーで、各要素を一度ずつ受け取ります。`limit` は同時に動かすタスクの上限で、1〜32を指定します。範囲外の値は実行時に `SHK-R005` で停止します。
 
 ```shiki
 async fn fetch_size(id: Int) -> Result[Int, String] effects { Async, Clock } {
@@ -153,7 +153,7 @@ async fn main() effects { Async, Console } {
 - 呼び出すタスクの効果は呼び出し元で宣言します。クロージャーに `effects` は書きません。
 - 本体に書けるのは `Task.join` の引数に書けるタスク1つだけです。文を並べる、同期関数を呼ぶ、`await`・`?`・`return` を使うと `SHK-E002` または `SHK-T005` で拒否されます。前処理が必要なら、それも呼び出す `async fn` の中に書きます。
 - 取り込む値はタスク間で移動できる [`Send`](../transfer/) の型に限ります。関数や `Cell` は取り込めません。
-- クロージャーを変数に入れてから渡すことはできません。保留中のタスクを値として持ち歩けないためです（[ADR 0170](https://github.com/ks250206/shiki-lang/blob/main/specification/0170-task-all-worker-closures.md)）。
+- クロージャーを変数に入れてから渡すことはできません。保留中のタスクを値として持ち歩けないためです（[ADR 0170](https://github.com/ks250206/shiki-lang/blob/main/specification/0170-task-all-worker-closures.md)）。変数に入れて使い回すワーカーや、文を並べるワーカーは、次の節の[非同期クロージャー](#値を取り込む非同期の関数)で書きます。
 
 | 使い分け | 操作 |
 | --- | --- |
@@ -162,6 +162,121 @@ async fn main() effects { Async, Console } {
 | 最初に終わった1件だけを使う | `Task.select(f(), g())` |
 
 [コマンドラインツール](../cli-tools/#件数が実行時に決まる処理) でも、ファイルの一覧を処理する例で `Task.all` を使います。
+
+## 値を取り込む非同期の関数
+
+`async fn(引数) -> 結果 effects { Async, ... } { ... }` は非同期クロージャーです。本体には `await`・`?`・`return`・`defer` を書け、外側の変数を取り込めます。`async fn(Int) -> Int effects { Async }` 型の引数、`Task.all` のワーカー、[HTTP サーバーのハンドラー](../http-server/#ハンドラーに状態を渡す)に渡せます。関数の中には名前付きの `async fn` も宣言できます。
+
+```shiki
+async fn twice(f: async fn(Int) -> Int effects { Async }, n: Int) -> Int effects { Async } {
+  let a = await f(n)
+  await f(a)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let mut step = 3
+  let add = async fn(x: Int) -> Int effects { Async } { x + step }
+  step = 1000
+  println(await add(1))
+  println(await twice(add, 1))
+  let calls = (await Atomic.new(0))?
+  let checked = async fn(n: Int) -> Result[Int, String] effects { Async } {
+    let _ = (await Atomic.fetch_add(calls, 1))?
+    if n < 0 {
+      return Err("negative")
+    }
+    Ok(n * 10)
+  }
+  println(await Task.all([1, -2, 3], 2, checked))
+  println(await Task.join(checked(4), checked(5)))
+  println((await Atomic.load(calls))?)
+  println(await countdown(3))
+
+  async fn countdown(n: Int) -> Int effects { Async } {
+    if n == 0 { 0 } else { n + await countdown(n - 1) }
+  }
+  Ok(())
+}
+```
+
+```text title="実行結果"
+4
+7
+[Ok(10), Err("negative"), Ok(30)]
+[Ok(40), Ok(50)]
+5
+6
+```
+
+- 効果の節は必須で、`Async` を含めます。本体で使う効果（`Console` など）もここに書きます。
+- 取り込みは同期のクロージャーと同じく、作った時点の値の複製です。上の `add` は `step` を書き換えた後も `3` を足します。取り込んだ `let mut` の変数には代入できません。
+- 取り込む値はタスク間で移動できる [`Send`](../transfer/) の型に限ります。共有して更新する値は `Atomic`・`Mutex`・`Channel` で取り込みます。
+- 呼び出し `add(1)` はまだ動いていないタスクです。`await` するか、`Task.join` などに直接渡します。変数に入れると `SHK-E002` です。
+- 関数の中の `async fn` は外側の局所変数を取り込みません。宣言より前から呼べ、再帰もできます。
+
+## メソッドを非同期にする
+
+`impl` のメソッドと関連関数、`trait` のメソッドも `async fn` にできます。呼び出しは `await store.find(1)` と書くか、`Task.join` などに直接渡します。
+
+```shiki
+struct Store {
+  items: Array[String],
+}
+
+impl Store {
+  async fn open(items: Array[String]) -> Store effects { Async } {
+    Store { items: items }
+  }
+
+  async fn find(self: Self, id: Int) -> Result[String, String] effects { Async } {
+    match self.items.get(id) {
+      Some(item) => Ok(item),
+      None => Err("missing " + id.to_string()),
+    }
+  }
+}
+
+trait Repository {
+  async fn load(self: Self, id: Int) -> Option[String] effects { Async }
+}
+
+impl Repository for Store {
+  async fn load(self: Self, id: Int) -> Option[String] effects { Async } {
+    self.items.get(id)
+  }
+}
+
+struct Fixed {
+  value: String,
+}
+
+impl Repository for Fixed {
+  async fn load(self: Self, id: Int) -> Option[String] effects { Async } {
+    Some(self.value + id.to_string())
+  }
+}
+
+async fn main() effects { Async, Console } {
+  let store = await Store.open(["a", "b"])
+  println(await Task.join(store.find(1), store.find(5)))
+  let repos: Array[dyn Repository] = [store, Fixed { value: "test" }]
+  for repo in repos {
+    println(await repo.load(0))
+  }
+}
+```
+
+```text title="実行結果"
+[Ok("b"), Err("missing 5")]
+Some("a")
+Some("test0")
+```
+
+- トレイトの実装は、宣言と同じく `async fn` で書きます。宣言より少ない効果を使えます。既定の本体も書け、その中で `await self.load(id)` のように他のメソッドを待てます。
+- 制約 `[R: Repository]` と `dyn Repository` からも呼べます。テストでは固定の値を返す実装に差し替えられます。
+- トレイトには `self` のない `async fn` を宣言できません。固有の `impl` の関連関数にします。
+
+インタープリター、ネイティブ、WASI、Playground、JavaScript で使えます（[ADR 0199](https://github.com/ks250206/shiki-lang/blob/main/specification/0199-async-closures-and-nested-async-functions.md)、[ADR 0200](https://github.com/ks250206/shiki-lang/blob/main/specification/0200-async-methods.md)）。
 
 ## 複数の入力から1つ選ぶ
 

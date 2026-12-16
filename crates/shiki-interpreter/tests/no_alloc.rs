@@ -670,3 +670,38 @@ fn main() effects {{ Console }} {{
     );
     assert_eq!(run(&src).unwrap(), "5\n");
 }
+
+#[test]
+fn quantities_are_scalars_and_complex_values_still_allocate() {
+    let out = run("@no_alloc
+fn joule_heat(current: Quantity[F64, Ampere], r: Quantity[F64, Ohm]) -> Quantity[F64, Watt] {
+  current.powi(2) * r
+}
+
+@no_alloc
+fn total(xs: Array[Quantity[F64, Meter]]) -> Quantity[F64, Meter] {
+  let mut s = Quantity[F64, Meter](0.0)
+  for x in xs { s += x }
+  if s > Quantity[F64, Meter](1.0) { s } else { s * 2.0 }
+}
+
+@no_alloc
+fn speed(d: Quantity[F64, Meter], t: Quantity[F64, Second]) -> F64 { (d / t).value().abs() }
+
+fn main() effects { Console } {
+  println(joule_heat(Quantity[F64, Ampere](2.0), Quantity[F64, Ohm](3.0)))
+  println(total([Quantity[F64, Meter](0.25), Quantity[F64, Meter](0.5)]))
+  println(speed(Quantity[F64, Meter](10.0), Quantity[F64, Second](4.0)))
+}
+")
+    .unwrap();
+    assert_eq!(out, "12 Watt\n1.5 Meter\n2.5\n");
+    let (message, _) = rejected(
+        "@no_alloc\nfn f(d: Quantity[F64, Meter]) -> String { d.to_string() }\nfn main() {}\n",
+    );
+    assert!(message.contains("may allocate"), "{message}");
+    let (message, _) = rejected(
+        "@no_alloc\nfn f(a: Complex[F64], b: Complex[F64]) -> Complex[F64] { a * b }\nfn main() {}\n",
+    );
+    assert!(message.contains("builds a new Complex"), "{message}");
+}

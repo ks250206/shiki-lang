@@ -957,6 +957,35 @@ pub(crate) fn static_builtin<M: crate::operations::Operations>(
             .ok_or_else(|| invalid(span, "invalid array length: expected 0..=1048576"))
     };
     Some(match name {
+        // The later of two equal keys wins (ADR 0208).
+        "Map.from" | "SortedMap.from" => (|| {
+            let V::Array(items, _) = &args[0] else {
+                unreachable!("checked Array argument")
+            };
+            #[allow(clippy::mutable_key_type)] // see `unique`
+            let mut map = std::collections::BTreeMap::new();
+            for item in items.iter() {
+                let V::Variant(_, fields, _) = item else {
+                    unreachable!("checked pair")
+                };
+                map.insert(crate::value::Key::from_value(&fields[0]), fields[1].clone());
+                vm.check_comptime_len(map.len(), span)?;
+            }
+            let depth = V::depth(map.values(), span)?;
+            Ok(V::Map(std::sync::Arc::new(map), depth))
+        })(),
+        "Set.from" | "SortedSet.from" => (|| {
+            let V::Array(items, _) = &args[0] else {
+                unreachable!("checked Array argument")
+            };
+            #[allow(clippy::mutable_key_type)] // see `unique`
+            let mut set = std::collections::BTreeSet::new();
+            for item in items.iter() {
+                set.insert(crate::value::Key::from_value(item));
+                vm.check_comptime_len(set.len(), span)?;
+            }
+            Ok(V::Set(std::sync::Arc::new(set)))
+        })(),
         "Array.filled" => (|| {
             let n = length(args[0].integer())?;
             vm.check_comptime_len(n, span)?;

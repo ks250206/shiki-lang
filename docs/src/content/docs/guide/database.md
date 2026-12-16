@@ -190,3 +190,24 @@ async fn main() effects { Async, Console, Database } {
 Ok([User { id: 7, name: "Ada" }])
 constraint: SQLSTATE 23505
 ```
+
+## ポリシーとの食い違いを検査で見つける
+
+`shiki check app.shiki --policy policy.json` は、データベース名と文名を文字列で書いた `Db.*` の呼び出しをポリシーと照合します。未登録の名前、パラメータの個数の違い、行の構造体のフィールドと結果の列の違いを、実行する前に呼び出しの位置で `SHK-I006` として報告します（[ADR 0210](https://github.com/ks250206/shiki-lang/blob/main/specification/0210-database-policy-check.md)）。
+
+```text
+app.shiki:4:65: error[SHK-I006]: statement 'user_by_id' of database 'app' takes 1 parameter, but the call passes 2
+```
+
+- SQLite のファイルがあれば、文をそのファイルに対して読み取り専用で準備し、結果の列と、`Db.query` と `Db.execute` の使い分けも確かめます。テーブルがなければ `does not prepare: no such table: …` です。
+- PostgreSQL では接続しないので、名前とパラメータの個数だけを確かめます。
+- `Db.handle` に渡した操作はハンドラーが答えるので照合しません。
+
+テーブルの作成や移行（DDL）はポリシーの文にできません。データベースの道具で移行した後に `shiki check --policy` を実行し、プログラムの文がすべて準備できることを確かめます。任意の検索条件は、`None` が `NULL` を束縛することを使って 1 つの文にまとめると、条件の組み合わせごとに文を登録せずに済みます。
+
+```sql
+SELECT id, title FROM tasks
+WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR priority = ?2)
+```
+
+`Db.query("app", "search", (status, priority))` の `status: Option[String]` と `priority: Option[Int]` のうち、`None` の条件は常に真になります。

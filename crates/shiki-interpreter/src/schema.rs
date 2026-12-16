@@ -24,12 +24,9 @@ const NEWTYPE_DECODE: &str = "decode the base value and call the newtype constru
 /// of the schema itself are written for decoding.
 pub(crate) fn encoding_message(message: &str) -> Option<String> {
     match message {
-        INVARIANT_DECODE => Some(
-            "a struct with an invariant cannot be encoded directly; copy its fields into a plain record (or a tuple) and encode that".into(),
-        ),
-        NEWTYPE_DECODE => Some(
-            "a newtype cannot be encoded directly; encode its base value with .value()".into(),
-        ),
+        NEWTYPE_DECODE => {
+            Some("a newtype cannot be encoded directly; encode its base value with .value()".into())
+        }
         _ => None,
     }
 }
@@ -51,9 +48,40 @@ fn count_flat_maps(fields: &BTreeMap<String, Shape>, wire: &Wire) -> usize {
     total
 }
 
+/// What a data shape is built for, and what it found on the way.
+#[derive(Default)]
+pub(crate) struct Schema<'p> {
+    /// The bounds in scope: a parameter bounded by `Codec` stands for the
+    /// shape its witness names at run time (ADR 0204).
+    pub params: &'p [(Name, Name)],
+    /// Only encoded: a record with an invariant holds checked values.
+    pub encode: bool,
+    /// The nominal types being built, outermost first.
+    building: Vec<String>,
+    recursive: BTreeSet<String>,
+    /// Recursive types, by descriptor: their references read these.
+    pub named: BTreeMap<String, Shape>,
+}
+
+impl<'p> Schema<'p> {
+    pub(crate) fn new(params: &'p [(Name, Name)], encode: bool) -> Self {
+        Self {
+            params,
+            encode,
+            ..Self::default()
+        }
+    }
+}
+
 impl Globals<'_> {
-    pub fn codec(&self, ty: &Ty, csv: bool, span: Span) -> Fallible<Shape> {
-        let shape = self.shape(ty, span, 0, &mut 2048)?;
+    pub(crate) fn codec(
+        &self,
+        ty: &Ty,
+        csv: bool,
+        span: Span,
+        cx: &mut Schema<'_>,
+    ) -> Fallible<Shape> {
+        let shape = self.shape(ty, span, 0, &mut 2048, cx)?;
         if csv && !shape.is_csv_table() {
             return Err(Diagnostic::new(
                 "SHK-T011",
@@ -64,13 +92,56 @@ impl Globals<'_> {
         Ok(shape)
     }
 
-    fn shape(&self, ty: &Ty, span: Span, depth: usize, remaining: &mut usize) -> Fallible<Shape> {
+    fn shape(
+        &self,
+        ty: &Ty,
+        span: Span,
+        depth: usize,
+        remaining: &mut usize,
+        cx: &mut Schema<'_>,
+    ) -> Fallible<Shape> {
         let error = |msg: &str| Diagnostic::new("SHK-T011", span, msg);
         if depth >= 24 || *remaining == 0 || !bounded(ty, &mut 2048) {
             return Err(error("recursive or excessively large data schema"));
         }
         *remaining -= 1;
-        let mut child = |t: &Ty| self.shape(t, span, depth + 1, remaining);
+        // A nominal type inside itself refers to its named shape (ADR 0205).
+        let nominal = matches!(ty, Ty::Named(name, _)
+            if name != TUPLE && !self.affine.contains(name)
+                && (self.records.contains_key(name) || self.enums.contains_key(name)));
+        if nominal {
+            let key = crate::types::descriptor(ty).unwrap_or_else(|| ty.to_string());
+            if cx.building.contains(&key) {
+                cx.recursive.insert(key.clone());
+                return Ok(Shape::Ref(crate::codec::ShapeRef::new(&key)));
+            }
+            cx.building.push(key.clone());
+            let built = self.nominal_shape(ty, span, depth, remaining, cx);
+            cx.building.pop();
+            let built = built?;
+            if cx.recursive.remove(&key) {
+                cx.named.entry(key.clone()).or_insert(built);
+                return Ok(Shape::Ref(crate::codec::ShapeRef::new(&key)));
+            }
+            return Ok(built);
+        }
+        self.nominal_shape(ty, span, depth, remaining, cx)
+    }
+
+    fn nominal_shape(
+        &self,
+        ty: &Ty,
+        span: Span,
+        depth: usize,
+        remaining: &mut usize,
+        cx: &mut Schema<'_>,
+    ) -> Fallible<Shape> {
+        let error = |msg: &str| Diagnostic::new("SHK-T011", span, msg);
+        macro_rules! child {
+            ($t:expr) => {
+                self.shape($t, span, depth + 1, remaining, cx)
+            };
+        }
         Ok(match ty {
             Ty::Int => Shape::Int,
             Ty::Bool => Shape::Bool,
@@ -81,8 +152,8 @@ impl Globals<'_> {
                 dim: *dim,
                 unit: None,
             },
-            Ty::Array(t) => Shape::Array(Box::new(child(t)?)),
-            Ty::Map(k, v) if **k == Ty::String => Shape::Map(Box::new(child(v)?)),
+            Ty::Array(t) => Shape::Array(Box::new(child!(t)?)),
+            Ty::Map(k, v) if **k == Ty::String => Shape::Map(Box::new(child!(v)?)),
             Ty::Map(k, _) => {
                 return Err(Diagnostic::new(
                     "SHK-T011",
@@ -90,17 +161,31 @@ impl Globals<'_> {
                     format!("Map serialization requires String keys, found Map[{k}, _]"),
                 ));
             }
-            Ty::Option(t) if !matches!(**t, Ty::Option(_)) => Shape::Maybe(Box::new(child(t)?)),
+            Ty::Option(t) if !matches!(**t, Ty::Option(_)) => Shape::Maybe(Box::new(child!(t)?)),
+            Ty::Option(_) => {
+                return Err(error(
+                    "Option[Option[T]] is supported only as a struct field, where a missing key is None and null is Some(None)",
+                ));
+            }
+            Ty::Param(p)
+                if self.standard("Codec")
+                    && cx
+                        .params
+                        .iter()
+                        .any(|(q, b)| q.text == *p && b.text == "Codec") =>
+            {
+                Shape::Witnessed
+            }
             Ty::EnumSet(e) => {
                 let (name, tags) = self.check_unit_enum(e, "EnumSet", span)?;
                 Shape::EnumSet(name.to_owned(), tags.to_vec())
             }
             Ty::EnumMap(e, v) => {
                 let (name, tags) = self.check_unit_enum(e, "EnumMap", span)?;
-                Shape::EnumMap(name.to_owned(), tags.to_vec(), Box::new(child(v)?))
+                Shape::EnumMap(name.to_owned(), tags.to_vec(), Box::new(child!(v)?))
             }
             Ty::Named(name, args) if name == TUPLE => {
-                Shape::Tuple(args.iter().map(child).collect::<Fallible<_>>()?)
+                Shape::Tuple(args.iter().map(|t| child!(t)).collect::<Fallible<_>>()?)
             }
             Ty::Named(name, _) if self.affine.contains(name) => {
                 return Err(error("affine values cannot be serialized or decoded"));
@@ -112,7 +197,9 @@ impl Globals<'_> {
                 ));
             }
             Ty::Named(name, _) if self.records.contains_key(name) => {
-                if self.guarded(name) {
+                // Encoding reads a checked value; decoding would bypass the
+                // invariant (ADR 0205).
+                if self.guarded(name) && !cx.encode {
                     return Err(error(INVARIANT_DECODE));
                 }
                 let mut wire = self.json_wire.get(name).cloned().unwrap_or_default();
@@ -170,7 +257,7 @@ impl Globals<'_> {
                         {
                             wire.serde_default.insert(key.clone(), Fallback::NoneVal);
                         }
-                        let wire_shape = child(&spec.wire_ty)?;
+                        let wire_shape = child!(&spec.wire_ty)?;
                         fields.insert(
                             key.clone(),
                             Shape::Custom {
@@ -183,7 +270,15 @@ impl Globals<'_> {
                         );
                         continue;
                     }
-                    let mut fshape = child(&concrete)?;
+                    // `Option[Option[T]]` tells a missing key from `null`
+                    // only as a field (ADR 0205).
+                    let mut fshape = match &concrete {
+                        Ty::Option(inner) if matches!(**inner, Ty::Option(_)) => {
+                            wire.skip_if_none.insert(key.clone());
+                            Shape::Maybe(Box::new(child!(inner)?))
+                        }
+                        _ => child!(&concrete)?,
+                    };
                     if let Some(unit) = self.field_units.get(&(name.clone(), key.clone())) {
                         attach_unit(&mut fshape, unit.clone());
                     }
@@ -228,7 +323,7 @@ impl Globals<'_> {
                 for tag in &self.enums[name] {
                     let mut fields = vec![];
                     for field in &self.variants[tag].1 {
-                        fields.push(child(&self.specialize(ty, field))?);
+                        fields.push(child!(&self.specialize(ty, field))?);
                     }
                     variants.insert(tag.clone(), fields);
                 }
@@ -277,6 +372,11 @@ impl Globals<'_> {
                     }
                 }
                 Shape::Variants(name.clone(), variants, Box::new(ewire))
+            }
+            Ty::Param(p) => {
+                return Err(error(&format!(
+                    "unsupported data type {p}; Json, Toml and Yaml convert a type parameter that has the bound {p}: Codec (ADR 0204)"
+                )));
             }
             _ => {
                 return Err(Diagnostic::new(
@@ -531,6 +631,9 @@ impl Shape {
                     value.source()
                 )
             }
+            // The program defines `codec_ref` for its named shapes (ADR 0204).
+            Self::Ref(r) => format!("Ref(codec_ref({:?}))", r.name),
+            Self::Witnessed => unreachable!("a generic conversion site has no fixed shape"),
         };
         format!("codec::Shape::{body}")
     }
@@ -791,6 +894,9 @@ impl Shape {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn javascript(&self, function: &mut dyn FnMut(&str) -> String) -> String {
         match self {
+            // The module registers its named shapes (ADR 0204).
+            Self::Ref(r) => format!("{{k:\"ref\",name:{}}}", js_text(&r.name)),
+            Self::Witnessed => unreachable!("a generic conversion site has no fixed shape"),
             Self::Int => "\"Int\"".into(),
             Self::Float => "\"Float\"".into(),
             Self::Bool => "\"Bool\"".into(),
@@ -915,5 +1021,40 @@ impl crate::Checked<'_> {
         function: &mut dyn FnMut(&str) -> String,
     ) -> Option<String> {
         Some(self.globals.codecs.get(&span)?.javascript(function))
+    }
+
+    /// Whether the conversion at `span` reads its shape from a witness
+    /// (ADR 0204).
+    pub fn codec_witnessed(&self, span: Span) -> bool {
+        matches!(self.globals.codecs.get(&span), Some(Shape::Witnessed))
+    }
+
+    /// The named data shapes as JavaScript literals, by name.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn codec_named_javascript(
+        &self,
+        function: &mut dyn FnMut(&str) -> String,
+    ) -> Vec<(String, String)> {
+        let mut named: Vec<_> = self.globals.codec_named.iter().collect();
+        named.sort_by(|a, b| a.0.cmp(b.0));
+        named
+            .into_iter()
+            .map(|(name, r)| (name.clone(), r.get().javascript(&mut *function)))
+            .collect()
+    }
+
+    /// The named data shapes as Rust constructors, by name, with the
+    /// functions they call.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn codec_named_source(&self, functions: &mut Vec<String>) -> Vec<(String, String)> {
+        let mut named: Vec<_> = self.globals.codec_named.iter().collect();
+        named.sort_by(|a, b| a.0.cmp(b.0));
+        named
+            .into_iter()
+            .map(|(name, r)| {
+                r.get().collect_functions(functions);
+                (name.clone(), r.get().source())
+            })
+            .collect()
     }
 }

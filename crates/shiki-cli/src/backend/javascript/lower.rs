@@ -175,6 +175,7 @@ fn generate_mode(
         random: false,
         sync: false,
         codecs: 0,
+        codec_table: None,
         shapes: HashMap::new(),
         declarations: &program.functions,
         generic: vec![],
@@ -283,12 +284,22 @@ fn generate_mode(
     if lower.sync {
         lower.module.code.push_str(include_str!("sync.mjs"));
     }
-    if lower.codecs > 0 {
+    // A program whose only conversions are generic (ADR 0204) has the
+    // table of named shapes and no shape of its own.
+    if lower.codecs > 0 || lower.codec_table.is_some() {
         let names = (0..lower.codecs)
             .map(|i| format!("$codec{i}"))
             .collect::<Vec<_>>()
             .join(", ");
-        lower.module.code.push_str(&format!("var {names};\n"));
+        if !names.is_empty() {
+            lower.module.code.push_str(&format!("var {names};\n"));
+        }
+        lower.module.code.push_str(
+            lower
+                .codec_table
+                .as_deref()
+                .unwrap_or("function codecNamedShape() {}\n"),
+        );
         lower.module.code.push_str(include_str!("codec.mjs"));
     }
     // The runtime files of ADR 0178-0180 come with their first caller.
@@ -496,6 +507,8 @@ struct Lower<'a> {
     /// The number of data shapes of `Json.*` calls, each kept in a module
     /// variable `$codecN` once first used (ADR 0172).
     codecs: usize,
+    /// `codecNamedShape`, the table of named data shapes (ADR 0204).
+    codec_table: Option<String>,
     /// Display shapes by their JavaScript expression (ADR 0121).
     shapes: HashMap<String, usize>,
     /// Every top-level function, to find the type parameters of a callee.
@@ -1054,6 +1067,7 @@ impl Lower<'_> {
             n.text.as_str(),
             "Json.encode"
                 | "Json.encode_declared"
+                | "Json.encode_pretty"
                 | "Json.decode"
                 | "Json.decode_lenient"
                 | "Csv.encode"
@@ -1075,20 +1089,54 @@ impl Lower<'_> {
         }
         let checked = self.checked;
         let mut missing = None;
-        let Some(shape) = checked.codec_javascript(n.span, &mut |f| {
-            self.reference(f, n.span).unwrap_or_else(|| {
-                missing.get_or_insert_with(|| f.to_owned());
-                "undefined".into()
-            })
-        }) else {
-            return Ok(None);
-        };
+        let witnessed = checked.codec_witnessed(n.span);
+        let mut shapes = vec![];
+        if witnessed {
+            shapes.push(String::new());
+        } else {
+            let Some(shape) = checked.codec_javascript(n.span, &mut |f| {
+                self.reference(f, n.span).unwrap_or_else(|| {
+                    missing.get_or_insert_with(|| f.to_owned());
+                    "undefined".into()
+                })
+            }) else {
+                return Ok(None);
+            };
+            shapes.push(shape);
+        }
+        // Named shapes come with the first conversion (ADR 0204).
+        if self.codec_table.is_none() {
+            let mut cases = String::new();
+            for (name, shape) in checked.codec_named_javascript(&mut |f| {
+                self.reference(f, n.span).unwrap_or_else(|| {
+                    missing.get_or_insert_with(|| f.to_owned());
+                    "undefined".into()
+                })
+            }) {
+                shapes.push(shape.clone());
+                cases.push_str(&format!("    case {}: return {shape};\n", quote(&name)));
+            }
+            self.codec_table = Some(format!(
+                "function codecNamedShape(name) {{\n  switch (name) {{\n{cases}  }}\n}}\n"
+            ));
+        }
         if let Some(f) = missing {
             return Err(unsupported(n.span, format!("codec function '{f}'")));
         }
-        if shape.contains("{trait:") {
+        if shapes.iter().any(|s| s.contains("{trait:")) {
             self.generic_statics = true;
         }
+        if witnessed {
+            // The last argument names the converted type at run time.
+            let (witness, rest) = args.split_last().expect("checked witness");
+            let a = self.args(rest)?;
+            let w = self.expr(witness)?;
+            return Ok(Some(format!(
+                "dataCodec($ctx, codecNamed({w}), {}, [{a}], {pos})",
+                quote(&n.text)
+            )));
+        }
+        let shape = &shapes[0];
         let a = self.args(args)?;
         let i = self.codecs;
         self.codecs += 1;
@@ -2255,6 +2303,14 @@ impl Lower<'_> {
         let limit = self.expr(&args[1])?;
         let worker = self.fresh();
         match &args[2].kind {
+            // An async closure is a worker like a named one (ADR 0199).
+            ExprKind::Closure(c) if c.effects.async_callback => {
+                let function = self.expr(&args[2])?;
+                self.module.line(
+                    args[2].span,
+                    format!("const {worker} = item => [{function}, [item]];"),
+                );
+            }
             ExprKind::Closure(c) => {
                 let ExprKind::Block(_, Some(body)) = &c.body.kind else {
                     unreachable!("checked worker closure")
@@ -2275,9 +2331,11 @@ impl Lower<'_> {
                     id if self.locals.contains_key(&n.text) => id,
                     id => self.generic_value(&n.text, id, args[2].span),
                 };
+                // The function is read now: a local's temporary is cleared
+                // before the task group waits.
                 self.module.line(
                     args[2].span,
-                    format!("const {worker} = item => [{function}, [item]];"),
+                    format!("const {worker} = (f => item => [f, [item]])({function});"),
                 );
             }
             _ => unreachable!("checked Task.all worker"),
@@ -2377,7 +2435,99 @@ impl Lower<'_> {
     /// A prepared task for the runtime: `[function, arguments]`, called with
     /// the context of the task that runs it. Every argument, also of the
     /// tasks of a group, is evaluated here, before any task starts.
+    /// The function and the arguments of a call of an async method
+    /// (ADR 0200), called as `function($ctx, values)`: the method of the
+    /// receiver's static type, or through a bound or a trait object the
+    /// one of its runtime owner. The receiver, then the arguments, are
+    /// evaluated here, before the task starts. Like the arguments of an
+    /// async fn, nothing is handed to the task.
+    fn async_method(&mut self, e: &Expr) -> Fallible<Option<(String, String)>> {
+        let checked = self.checked;
+        let e = checked.rewrite(e).unwrap_or(e);
+        let ExprKind::Method(base, name, args) = &e.kind else {
+            return Ok(None);
+        };
+        if shiki_interpreter::handler_shape(base, name) {
+            return Ok(None);
+        }
+        let ty = match checked.rewrite(base) {
+            Some(replacement) => checked.type_at(replacement.span),
+            None => checked.type_at(base.span),
+        };
+        let op = name.text.as_str();
+        let receiver = self.expr(base)?;
+        let values = self.args(args)?;
+        let values = if values.is_empty() {
+            String::new()
+        } else {
+            format!(", {values}")
+        };
+        if let Some(Ty::Named(owner, _)) = ty
+            && let Some(id) = self.methods.get(&(owner.as_str(), op)).cloned()
+        {
+            self.use_method(&id, e.span);
+            return Ok(Some((id, format!("{receiver}{values}"))));
+        }
+        // A source trait implemented for a built-in type (ADR 0174).
+        if shiki_interpreter::is_qualified(op)
+            && let Some(owner) = ty.and_then(|t| self.checked.trait_owner(t))
+            && let Some(id) = self.methods.get(&(owner.as_str(), op)).cloned()
+        {
+            self.use_method(&id, e.span);
+            return Ok(Some((id, format!("{receiver}{values}"))));
+        }
+        let object = match ty {
+            Some(Ty::Dyn(interface, _)) => Some(self.implementers.get(interface.as_str())),
+            _ => None,
+        };
+        let mut cases = BTreeMap::new();
+        let mut builtin = false;
+        for (&(owner, method), id) in &self.methods {
+            let candidate = object.is_none_or(|owners| owners.is_some_and(|o| o.contains(owner)));
+            if method != op || !candidate {
+                continue;
+            }
+            // A built-in owner is keyed by its JavaScript representation,
+            // as for synchronous trait methods (ADR 0174).
+            if let Some(keys) = builtin_keys(owner) {
+                builtin = true;
+                for key in keys {
+                    cases.insert(key, id.clone());
+                }
+                continue;
+            }
+            cases.insert(format!("record:{owner}"), id.clone());
+            for (&tag, &variant) in &self.variants {
+                if variant == owner {
+                    cases.insert(format!("variant:{tag}"), id.clone());
+                }
+            }
+        }
+        for id in cases.values() {
+            self.use_method(id, e.span);
+        }
+        let fields = cases
+            .iter()
+            .map(|(key, id)| format!("[{}]: {id}", quote(key)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let v = self.fresh();
+        self.module.line(e.span, format!("const {v} = {receiver};"));
+        let key = if builtin {
+            format!("traitKey({v})")
+        } else {
+            format!("{v}.tag ? 'variant:' + {v}.tag : 'record:' + {v}.name")
+        };
+        Ok(Some((
+            format!("({{{fields}}})[{key}]"),
+            format!("{v}{values}"),
+        )))
+    }
+
     fn job(&mut self, e: &Expr) -> Fallible<String> {
+        if let Some((function, values)) = self.async_method(e)? {
+            return Ok(format!("[{function}, [{values}]]"));
+        }
         let ExprKind::Call(n, args) = &e.kind else {
             return Err(unsupported(e.span, "task expression"));
         };
@@ -2435,7 +2585,10 @@ impl Lower<'_> {
             "Task.all" | "Task.join" | "Task.zip" | "Task.select" | "Task.timeout"
                 | "Mutex.with" | "Semaphore.with"
         ));
+        let method = self.async_method(e)?;
+        let direct = direct || method.is_some();
         let call = match &e.kind {
+            _ if let Some((function, values)) = method => format!("{function}($ctx, {values})"),
             ExprKind::Call(n, args) if direct => {
                 let function = self.task_function(n, args)?;
                 let values = self.args(args)?;
@@ -3319,6 +3472,8 @@ impl Lower<'_> {
                         }
                         "Map.new" | "SortedMap.new" => format!("aggregate(new Map(), [], {pos})"),
                         "Set.new" | "SortedSet.new" => format!("aggregate(new Set(), [], {pos})"),
+                        "Map.from" | "SortedMap.from" => format!("mapFromPairs([{a}][0], {pos})"),
+                        "Set.from" | "SortedSet.from" => format!("setFromItems([{a}][0], {pos})"),
                         "EnumSet.empty" | "EnumSet.all" | "EnumSet.single"
                         | "EnumSet.from_array" | "EnumMap.filled" | "EnumMap.from_fn" => {
                             let (enum_name, variants) = self
@@ -3366,11 +3521,16 @@ impl Lower<'_> {
                 let outer_defers = std::mem::replace(&mut self.defers, has_defer(&c.body));
                 // The runtime may store what a closure returns.
                 let outer_hands = std::mem::replace(&mut self.hands, false);
-                let outer_awaits = std::mem::replace(&mut self.awaits, false);
+                // An async closure awaits like an async fn (ADR 0199).
+                let asynchronous = c.effects.async_callback;
+                let outer_awaits = std::mem::replace(&mut self.awaits, asynchronous);
                 let id = self.fresh();
                 let params = self.params(c.params.iter().map(|(n, _)| n));
-                self.module
-                    .line(s, format!("const {id} = aggregate(({params}) => {{"));
+                let prefix = if asynchronous { "async " } else { "" };
+                self.module.line(
+                    s,
+                    format!("const {id} = aggregate({prefix}({params}) => {{"),
+                );
                 self.module
                     .line(s, format!("const $ctx = enter($parent, {pos});"));
                 self.unbox_params(c.params.iter().map(|(n, t)| (n, t.as_ref())));

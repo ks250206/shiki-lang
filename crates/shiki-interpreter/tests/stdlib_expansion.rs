@@ -278,6 +278,9 @@ fn main() {
   assert bytes.i64_from_le(bytes.i64_to_le(9876543210123)) == Ok(9876543210123)
   assert test.approx_eq(bytes.f64_from_be(bytes.f64_to_be(3.141592653589793).unwrap()).unwrap(), 3.141592653589793, 1e-15)
   assert test.approx_eq(bytes.f32_from_le(bytes.f32_to_le(1.5).unwrap()).unwrap(), 1.5, 1e-6)
+  let narrow: Array[U8] = bytes.to_u8([0, 128, 255]).unwrap()
+  assert bytes.from_u8(narrow) == [0, 128, 255]
+  assert bytes.to_u8([256]).is_err()
 
   // std.hash
   assert hash.crc32(bytes.utf8("123456789").unwrap()) == Ok(3421780262)

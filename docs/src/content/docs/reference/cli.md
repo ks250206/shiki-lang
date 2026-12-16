@@ -8,6 +8,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | コマンド | 動作 |
 | --- | --- |
 | `shiki check file.shiki` | 読み込んだファイルの宣言をすべて静的に検査 |
+| `shiki check file.shiki --policy policy.json` | `Db.*` の呼び出しを実行ポリシーのデータベースと文に照合（[ADR 0210](https://github.com/ks250206/shiki-lang/blob/main/specification/0210-database-policy-check.md)） |
 | `shiki check file.shiki --all` | [独立した複数のエラーをまとめて報告](../../guide/tools/#複数の誤りをまとめて調べる) |
 | `shiki run file.shiki` | 検査後に引数なしの `main` を実行 |
 | `shiki run file.shiki --stdin -- ARG...` | [標準入力とプログラム用の引数を渡す](../../guide/files/) |
@@ -121,6 +122,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `SHK-E001` | `effects` 宣言と呼び出し元 |
 | `SHK-E002` | 非同期関数と `await` の使い方 |
 | `SHK-I005` | 実行ポリシーの形式・パス |
+| `SHK-I006` | `shiki check --policy FILE` で、`Db.*` の呼び出しがポリシーと合わない。データベース名・文の名前・パラメーターの個数・結果の列と行の構造体のフィールド |
 | `SHK-R006` | 標準出力・ファイル・ソケット・プロセスの入出力の失敗。メッセージ、パス、権限を確認 |
 | `SHK-R007` | 配列の添字や take の個数 |
 | `SHK-R009` / `SHK-R010` | タスクの中止・ワーカーの起動失敗 |
@@ -158,6 +160,6 @@ shiki doctor --format json
 
 `shiki build` と `shiki plot` の出力（`.js`・`.js.map`・TypeScript のパッケージ・`.wit`・Python のバインディングと共有ライブラリ・図など）は、一時ファイルに書いてから置き換えますが、権限は通常の新しいファイルと同じく umask に従います（umask `022` なら `0644`、実行ファイルと共有ライブラリは `0755`）。
 
-`--policy` のファイルが読めない・不正な場合は、プログラムではなくポリシーのパスを示して `SHK-I005` を報告します。ポリシーで許可されていない操作の `permission denied: …` には、`--stdin` や `--policy FILE` の `files` など、許可に必要な指定を続けて表示します。`--stdin` は interpreter ターゲットの `run` だけ、`--` に続くプログラム引数は interpreter と js ターゲットだけが受け付けます。`--policy` は interpreter と js ターゲットの `run`・`profile` と、`run --target native`・`run --target wasm` が受け付けます。ネイティブではファイルの権限（`files`・`read_root`・`create_root`・`modify_root`・`file_limit`）と乱数の `random` だけを、WASM では `random` だけを読み、ほかのキーがあると `SHK-I005` で止まります（[ADR 0183](https://github.com/ks250206/shiki-lang/blob/main/specification/0183-aot-files-and-task-handlers.md)、[ADR 0188](https://github.com/ks250206/shiki-lang/blob/main/specification/0188-aot-random-bytes-and-uuid.md)）。
+`--policy` のファイルが読めない・不正な場合は、プログラムではなくポリシーのパスを示して `SHK-I005` を報告します。ポリシーで許可されていない操作の `permission denied: …` には、`--stdin` や `--policy FILE` の `files` など、許可に必要な指定を続けて表示します。`--stdin` は interpreter ターゲットの `run` だけ、`--` に続くプログラム引数は interpreter・js・native ターゲットだけが受け付けます。`--policy` は interpreter と js ターゲットの `run`・`profile`、`run --target native`・`run --target wasm`、`check` が受け付けます。ネイティブではファイルの権限（`files`・`read_root`・`create_root`・`modify_root`・`file_limit`）、乱数の `random`、環境変数の `environment` だけを、WASM では `random` だけを読み、ほかのキーがあると `SHK-I005` で止まります（[ADR 0183](https://github.com/ks250206/shiki-lang/blob/main/specification/0183-aot-files-and-task-handlers.md)、[ADR 0188](https://github.com/ks250206/shiki-lang/blob/main/specification/0188-aot-random-bytes-and-uuid.md)、[ADR 0209](https://github.com/ks250206/shiki-lang/blob/main/specification/0209-native-cli-and-environment.md)）。`shiki check --policy FILE` は、データベース名と文の名前を文字列リテラルで書いた `Db.*` の呼び出しをポリシーの `databases` と照合し、合わなければ `SHK-I006` を報告します（[ADR 0210](https://github.com/ks250206/shiki-lang/blob/main/specification/0210-database-policy-check.md)）。
 
 `main` の戻り値の型は `Unit`、`Result[T, E]`、`Option[T]` のいずれかです。`Err(e)` または `None` を返すと、どのターゲット（interpreter・wasm・native・js）でも `SHK-R011` を報告して終了コード `1` になります。`Ok(_)` と `Some(_)` は成功です。それ以外の型（例えば `fn main() -> Int`）は終了コードとしては使わず、検査時に `SHK-T002` で拒否します（[ADR 0114](https://github.com/ks250206/shiki-lang/blob/main/specification/0114-main-result-exit-status.md)）。
