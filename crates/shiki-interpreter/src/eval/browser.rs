@@ -70,11 +70,78 @@ impl<'a> Vm<'a> {
         Ok(value)
     }
 
+    /// The body of an async closure (ADR 0199), run as its task.
+    async fn apply_async(
+        &mut self,
+        c: Arc<Closure>,
+        captured: Arc<std::collections::HashMap<String, Value>>,
+        args: Vec<Value>,
+        span: Span,
+    ) -> Fallible<Value> {
+        portable::check(span)?;
+        if self.depth >= crate::CALL_DEPTH_LIMIT {
+            return Err(Diagnostic::new(
+                "SHK-R005",
+                span,
+                "call depth limit exceeded",
+            ));
+        }
+        self.depth += 1;
+        let mut env: Env = vec![
+            ScopeFrame::shared(captured),
+            ScopeFrame::Args(Names::Closure(Arc::clone(&c)), args),
+        ];
+        match self.suspend(&c.body, &mut env).await {
+            Ok(v) | Err(Exit::Return(v)) => Ok(v),
+            Err(Exit::Trap(e)) => Err(e),
+            _ => unreachable!("checked loop control"),
+        }
+    }
+
     // Evaluate arguments in the caller before making any group member runnable.
     // Each child owns its context, including the recursion and decreases limits.
     fn prepare<'b>(&'b mut self, expr: &'b Expr, env: &'b mut Env) -> Suspended<'b, Job<'a>> {
         Box::pin(async move {
+            // A method under its qualified runtime name (ADR 0160).
+            let globals = self.globals;
+            let expr = match globals.rewrites.get(&(std::ptr::from_ref(expr) as usize)) {
+                Some(replacement) if !globals.rewrites.is_empty() => replacement,
+                _ => expr,
+            };
             let span = expr.span;
+            // A call of an async method (ADR 0201).
+            if let ExprKind::Method(base, method, args) = &expr.kind
+                && !crate::check::handler_shape(base, method)
+            {
+                let receiver = self.suspend(base, env).await?;
+                let mut values = vec![receiver];
+                values.extend(self.arguments(args, env).await?);
+                let f = self
+                    .user_method(&values[0], &method.text)
+                    .expect("checked async method");
+                let (captures, depth) = (self.captures, self.depth);
+                let measures = self.measures.clone();
+                return Ok(Box::pin(async move {
+                    Vm {
+                        globals,
+                        captures,
+                        depth,
+                        expr_depth: 0,
+                        measures,
+                        cells: None,
+                        widgets: None,
+                        out: &mut Output,
+                        console: vec![],
+                        handlers: vec![],
+                        numeric_cache: std::collections::HashMap::new(),
+                        constants: Default::default(),
+                        envs: Vec::new(),
+                        fuel: None,
+                    }
+                    .invoke_async(f, values)
+                    .await
+                }) as Job<'a>);
+            }
             let ExprKind::Call(name, args) = &expr.kind else {
                 return Err(Diagnostic::new(
                     "SHK-B001",
@@ -128,6 +195,13 @@ impl<'a> Vm<'a> {
                             };
                             async move {
                                 let job: Job<'a> = match worker {
+                                    // An async closure is a worker like a
+                                    // named one (ADR 0199).
+                                    Value::Closure(c, captured, _) if c.effects.async_callback => {
+                                        Box::pin(async move {
+                                            vm.apply_async(c, captured, vec![item], span).await
+                                        })
+                                    }
                                     Value::NamedFn(name) => {
                                         let f = globals.functions[&name].function;
                                         Box::pin(
@@ -216,6 +290,35 @@ impl<'a> Vm<'a> {
                     }
                 }
                 _ => {
+                    // A call of an async closure (ADR 0199).
+                    if let Some(Value::Closure(c, captured, _)) =
+                        env.iter().rev().find_map(|scope| scope.get(&name.text))
+                    {
+                        let (c, captured) = (Arc::clone(c), Arc::clone(captured));
+                        let args = self.arguments(args, env).await?;
+                        let (globals, captures, depth) = (self.globals, self.captures, self.depth);
+                        let measures = self.measures.clone();
+                        return Ok(Box::pin(async move {
+                            Vm {
+                                globals,
+                                captures,
+                                depth,
+                                expr_depth: 0,
+                                measures,
+                                cells: None,
+                                widgets: None,
+                                out: &mut Output,
+                                console: vec![],
+                                handlers: vec![],
+                                numeric_cache: std::collections::HashMap::new(),
+                                constants: Default::default(),
+                                envs: Vec::new(),
+                                fuel: None,
+                            }
+                            .apply_async(c, captured, args, span)
+                            .await
+                        }) as Job<'a>);
+                    }
                     let target = match env.iter().rev().find_map(|scope| scope.get(&name.text)) {
                         Some(Value::NamedFn(target)) => target,
                         _ => &name.text,

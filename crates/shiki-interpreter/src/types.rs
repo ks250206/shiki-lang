@@ -2646,6 +2646,14 @@ fn requirement_mismatch(
     (result, declared_result): (&Ty, &Ty),
     (effects, declared_effects): (&EffectRow, &EffectRow),
 ) -> Option<String> {
+    // The calling convention of an async method (ADR 0201).
+    if effects.async_callback != declared_effects.async_callback {
+        return Some(if declared_effects.async_callback {
+            format!("method '{name}' must be an async fn, as the trait declares")
+        } else {
+            format!("method '{name}' must not be async: the trait declares a synchronous fn")
+        });
+    }
     if params != declared_params {
         let list = declared_params
             .iter()

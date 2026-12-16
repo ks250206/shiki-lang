@@ -45,7 +45,7 @@ mod types;
 mod uniqueness;
 pub use uniqueness::{CopyNote, CopyReason};
 
-pub use check::{Checked, Hole, check, diagnostics, inspect};
+pub use check::{Checked, Hole, check, diagnostics, handler_shape, inspect};
 pub use types::{Markers, Ty};
 mod graph;
 mod linear;

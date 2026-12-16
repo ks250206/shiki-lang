@@ -45,10 +45,36 @@ enum Job {
     Guarded(Value, Box<Task>),
     Update(Value, Value),
     Handled(Box<Task>, Vec<(String, Value)>),
+    /// A call of an async closure (ADR 0199).
+    Apply(Value, Vec<Value>),
+    /// A call of an async method (ADR 0201).
+    Method(Value, Name, Vec<Value>),
 }
 
 impl Vm<'_> {
     fn prepare(&mut self, expr: &Expr, env: &mut Env) -> Result<Task, Exit> {
+        // A method under its qualified runtime name (ADR 0160).
+        let globals = self.globals;
+        if !globals.rewrites.is_empty()
+            && let Some(replacement) = globals.rewrites.get(&(std::ptr::from_ref(expr) as usize))
+        {
+            return self.prepare(replacement, env);
+        }
+        if let ExprKind::Method(base, name, args) = &expr.kind
+            && !crate::check::handler_shape(base, name)
+        {
+            // A call of an async method (ADR 0201): the receiver, then the
+            // arguments, are evaluated before the task starts.
+            let receiver = self.expr(base, env)?;
+            let args = args
+                .iter()
+                .map(|e| self.expr(e, env))
+                .collect::<Result<_, _>>()?;
+            return Ok(Task {
+                job: Job::Method(receiver, name.clone(), args),
+                span: expr.span,
+            });
+        }
         if let ExprKind::Method(base, _, args) = &expr.kind {
             let ExprKind::Var(op) = &base.kind else {
                 unreachable!("checked operation")
@@ -88,10 +114,20 @@ impl Vm<'_> {
             }
         } else {
             let mut callee = n.name.clone();
-            if let Some(Value::NamedFn(target)) =
-                env.iter().rev().find_map(|scope| scope.get(&n.text))
-            {
-                callee.text = target.clone();
+            match env.iter().rev().find_map(|scope| scope.get(&n.text)) {
+                Some(Value::NamedFn(target)) => callee.text = target.clone(),
+                Some(closure @ Value::Closure(..)) => {
+                    let closure = closure.clone();
+                    let args = args
+                        .iter()
+                        .map(|e| self.expr(e, env))
+                        .collect::<Result<_, _>>()?;
+                    return Ok(Task {
+                        job: Job::Apply(closure, args),
+                        span: expr.span,
+                    });
+                }
+                _ => {}
             }
             Job::Call {
                 callee,
@@ -123,6 +159,11 @@ impl Vm<'_> {
                     },
                     args: vec![item],
                 },
+            }),
+            // An async closure is a worker like a named one (ADR 0199).
+            Value::Closure(c, ..) if c.effects.async_callback => Ok(Task {
+                span,
+                job: Job::Apply(worker.clone(), vec![item]),
             }),
             Value::Closure(c, captures, _) => {
                 let ExprKind::Block(_, Some(task)) = &c.body.kind else {
@@ -243,6 +284,16 @@ impl Vm<'_> {
                 };
                 crate::host::outcome(result, t.span)?
             }
+            Job::Method(receiver, name, args) => match self.method(receiver, &name, args, t.span) {
+                Ok(value) => value,
+                Err(Exit::Trap(error)) => return Err(error),
+                Err(_) => unreachable!("checked async method"),
+            },
+            Job::Apply(callee, args) => match self.apply(&callee, args, t.span) {
+                Ok(value) => value,
+                Err(Exit::Trap(error)) => return Err(error),
+                Err(_) => unreachable!("checked async closure"),
+            },
             Job::Call { callee, args } => {
                 if let Some(sig) = self.globals.functions.get(&callee.text) {
                     self.invoke(sig.function, args)?

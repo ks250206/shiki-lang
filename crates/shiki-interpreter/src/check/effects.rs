@@ -120,8 +120,15 @@ impl Checker<'_> {
     // A named async function may only enter a callback slot that requires
     // this calling convention. It cannot be stored as a pending task or
     // widened into a synchronous function with the same effect labels.
-    pub(super) fn async_argument(&mut self, arg: &Expr) -> Fallible<Ty> {
+    pub(super) fn async_argument(&mut self, arg: &Expr, param: &Ty) -> Fallible<Ty> {
         let expected = || Diagnostic::new("SHK-E002", arg.span, "expected a named async callback");
+        // An async closure literal (ADR 0199) takes omitted parameter
+        // types from the slot it enters.
+        if let ExprKind::Closure(c) = &arg.kind
+            && c.effects.async_callback
+        {
+            return self.hinted(arg, param);
+        }
         let ExprKind::Var(n) = &arg.kind else {
             return Err(expected());
         };
@@ -268,6 +275,18 @@ impl Checker<'_> {
                 format!("{ty} is not callable"),
             ));
         };
+        // An async method awaited or joined directly (ADR 0201) runs in
+        // the handlers around its task.
+        let requested;
+        let handlers = match self.async_method.take() {
+            Some(request) if row.async_callback => {
+                row.async_callback = false;
+                self.async_method_called = true;
+                requested = request;
+                &requested.iter().map(String::as_str).collect::<Vec<_>>()[..]
+            }
+            _ => handlers,
+        };
         if row.async_callback {
             return Err(Diagnostic::new(
                 "SHK-E002",
@@ -281,7 +300,7 @@ impl Checker<'_> {
         for (arg, param) in args.iter().zip(params) {
             let mut actual = if matches!(&param, Ty::Function(_, _, limit) if limit.async_callback)
             {
-                self.async_argument(arg)?
+                self.async_argument(arg, &param)?
             } else {
                 self.hinted(arg, &param)?
             };

@@ -310,6 +310,7 @@ impl Checked<'_> {
         let mut tasks = String::new();
         let mut producers = String::new();
         let mut methods = String::new();
+        let mut task_methods = String::new();
         let mut owners = String::new();
         let mut lower = Lower {
             checked: self,
@@ -363,7 +364,15 @@ impl Checked<'_> {
                     lower.synchronous.remove(hook.function().as_str());
                     writeln!(funcs, "{:?}=>{id}(a,d),", hook.function()).unwrap();
                 }
-                if hook.is_none_or(|h| h.receiver) {
+                if f.asynchronous && f.effects.async_callback {
+                    // An async method prepares its task (ADR 0201).
+                    writeln!(
+                        task_methods,
+                        "({:?},{:?})=>{{a.insert(0,v);Box::pin({id}(a,d+1))}},",
+                        imp.target.text, f.name.text
+                    )
+                    .unwrap();
+                } else if hook.is_none_or(|h| h.receiver) {
                     let (owner, name) =
                         hook.map_or((&imp.target.text, &f.name.text), |h| (&h.owner, &h.name));
                     writeln!(
@@ -386,11 +395,19 @@ impl Checked<'_> {
                 lower.function(&mut out, &id, f);
                 id
             });
-            writeln!(
-                methods,
-                "({owner:?},{name:?})=>{{a.insert(0,v);Ok({id}(a,d+1)?)}},"
-            )
-            .unwrap();
+            if f.asynchronous {
+                writeln!(
+                    task_methods,
+                    "({owner:?},{name:?})=>{{a.insert(0,v);Box::pin({id}(a,d+1))}},"
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    methods,
+                    "({owner:?},{name:?})=>{{a.insert(0,v);Ok({id}(a,d+1)?)}},"
+                )
+                .unwrap();
+            }
         }
         while let Some(i) = lower.pending.pop() {
             let f = &self.program.functions[i];
@@ -440,6 +457,12 @@ fn method(v:V,n:&str,mut a:Vec<V>,d:usize,s:Span)->Eval{{
  let owner=match &v{{ V::Record(t,..)=>t.as_str(), V::Variant(t,..)=>match t.as_str(){{ {owners} _=>"" }},V::Lit(l) if hooks::is_hook(n)=>hooks::literal_owner(l).unwrap_or(""),_=>"" }};
  let owner=if owner.is_empty()&&hooks::qualified(n){{hooks::value_owner(&v).unwrap_or("")}}else{{owner}};
  match (owner,n){{ {methods} _=>Engine(d).builtin(v,n,a,s) }}
+}}
+#[allow(unused_mut,unused_variables)]
+fn method_task(v:V,n:&str,mut a:Vec<V>,d:usize)->portable::Job<'static>{{
+ let owner=match &v{{ V::Record(t,..)=>t.as_str(), V::Variant(t,..)=>match t.as_str(){{ {owners} _=>"" }},_=>"" }};
+ let owner=if owner.is_empty()&&hooks::qualified(n){{hooks::value_owner(&v).unwrap_or("")}}else{{owner}};
+ match (owner,n){{ {task_methods} _=>unreachable!("checked async method") }}
 }}
 "#).unwrap();
         let Some(main) = main else { return Ok(out) };
@@ -713,7 +736,23 @@ impl Lower<'_> {
     }
 
     fn task(&mut self, e: &Expr) -> String {
+        // A method under its qualified runtime name (ADR 0160).
+        if let Some(replacement) = self.checked.rewrite(e) {
+            return self.task(replacement);
+        }
         let span = e.span;
+        // A call of an async method (ADR 0201): the receiver, then the
+        // arguments, are evaluated before the task starts.
+        if let ExprKind::Method(base, method, args) = &e.kind
+            && !crate::check::handler_shape(base, method)
+        {
+            let receiver = self.expr(base);
+            return format!(
+                "{{let v={receiver};let a={};method_task(v,{:?},a,d)}}",
+                self.args(args),
+                method.text
+            );
+        }
         // `await Op.handle(task, handler)` for a user effect (ADR 0183).
         if let ExprKind::Method(base, method, args) = &e.kind
             && method.text == "handle"
@@ -863,10 +902,11 @@ impl Lower<'_> {
                     }
                 }
                 _ if self.locals.contains(name) => {
-                    // Async parameters hold checked, capture-free named functions.
-                    // Snapshot the binding before evaluating task arguments.
+                    // Async parameters hold named functions or async
+                    // closures (ADR 0199). Snapshot the binding before
+                    // evaluating task arguments.
                     format!(
-                        "{{let V::NamedFn(callback)={}.clone() else{{ unreachable!() }};task(&callback,{},d+1)}}",
+                        "{{let callback={}.clone();call_async(&callback,{},d+1)}}",
                         local(name),
                         self.args(args)
                     )
@@ -902,7 +942,7 @@ impl Lower<'_> {
         let items = self.expr(&args[0]);
         let limit = self.expr(&args[1]);
         let worker = match &args[2].kind {
-            ExprKind::Closure(c) => {
+            ExprKind::Closure(c) if !c.effects.async_callback => {
                 let ExprKind::Block(_, Some(body)) = &c.body.kind else {
                     unreachable!("checked worker closure")
                 };
@@ -932,8 +972,13 @@ impl Lower<'_> {
                     "{{let cap=Captures::from([{captures}]);move|item:V|{{let cap=&cap;{reads}let mut {param}=item;std::future::ready(prepared((||->Result<portable::Job<'static>,Flow>{{Ok({job})}})()))}}}}"
                 )
             }
+            // An async closure is a worker like a named one (ADR 0199).
+            ExprKind::Closure(c) if c.effects.async_callback => format!(
+                "{{let callback={};move|item:V|std::future::ready(Ok(call_async(&callback,vec![item],d+1)))}}",
+                self.expr(&args[2])
+            ),
             ExprKind::Var(n) if self.locals.contains(&n.text) => format!(
-                "{{let V::NamedFn(callback)={}.clone() else{{ unreachable!() }};move|item:V|std::future::ready(Ok(task(&callback,vec![item],d+1)))}}",
+                "{{let callback={}.clone();move|item:V|std::future::ready(Ok(call_async(&callback,vec![item],d+1)))}}",
                 local(&n.text)
             ),
             ExprKind::Var(n) if self.reference(&n.text) => format!(
@@ -1436,12 +1481,21 @@ impl Lower<'_> {
                     write!(reads, "let mut {id}=cap[{n:?}].clone();").unwrap();
                 }
                 let params = self.params(c.params.iter().map(|(n, _)| n));
-                let mode = std::mem::replace(&mut self.mode, Mode::Sync);
+                // An async closure prepares a task like an async fn
+                // (ADR 0199): its body runs when the task starts.
+                let asynchronous = c.effects.async_callback;
+                let body_mode = if asynchronous { Mode::Task } else { Mode::Sync };
+                let mode = std::mem::replace(&mut self.mode, body_mode);
                 let body = self.expr(&c.body);
                 self.mode = mode;
                 self.locals = saved;
+                if asynchronous {
+                    return format!(
+                        "make_closure(Captures::from([{captures}]),Closure(sync_only,Some(|cap:Arc<Captures>,args:Vec<V>,d:usize|->portable::Job<'static>{{Box::pin(async move{{enter(d,{s:?})?;let cap=&*cap;{reads}{params}finish((async{{Ok::<V,Flow>({body})}}).await)}})}})),{s:?})?"
+                    );
+                }
                 format!(
-                    "make_closure(Captures::from([{captures}]),Closure(|cap,args,d|{{{reads}{params}finish((||->Result<V,Flow>{{Ok({body})}})())}}),{s:?})?"
+                    "make_closure(Captures::from([{captures}]),Closure(|cap,args,d|{{{reads}{params}finish((||->Result<V,Flow>{{Ok({body})}})())}},None),{s:?})?"
                 )
             }
             // A use of an array const is built once per thread (ADR 0168);
