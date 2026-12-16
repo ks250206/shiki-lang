@@ -116,25 +116,20 @@ pub fn prepare(cfg: h.Config, r: Cell[Int]) -> CacheSimulation effects { State }
 
 impl h.Bench for CacheSimulation {
   fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
-    // Taking the fields apart keeps the cache unshared, so it is updated in
-    // place; `s.cache = s.cache.put(..)` would copy it on every call.
-    let CacheSimulation { values, cache, hits, misses, result } = self
-    let mut lru = cache
-    let mut hit_count = hits
-    let mut miss_count = misses
+    let mut s = self
     for k in 0..<1000 {
-      let key = "item_" + h.next_int(r, values).to_string()
-      let (c, value) = lru.get(key)
-      lru = c
+      let key = "item_" + h.next_int(r, s.values).to_string()
+      let (c, value) = s.cache.get(key)
+      s.cache = c
       if value.is_some() {
-        hit_count += 1
-        lru = lru.put(key, "updated_" + iteration_id.to_string())
+        s.hits += 1
+        s.cache = s.cache.put(key, "updated_" + iteration_id.to_string())
       } else {
-        miss_count += 1
-        lru = lru.put(key, "new_" + iteration_id.to_string())
+        s.misses += 1
+        s.cache = s.cache.put(key, "new_" + iteration_id.to_string())
       }
     }
-    CacheSimulation { values: values, cache: lru, hits: hit_count, misses: miss_count, result: result }
+    s
   }
 
   fn checksum(self: Self) -> Int {
