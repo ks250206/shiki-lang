@@ -2708,6 +2708,34 @@ impl Checker<'_> {
     // (`first(circles)`), undo the attempt and use the types the arguments
     // give; the result is then coerced as a whole. Programs without a
     // trait object never speculate.
+    /// Apply the declared signature of a method. An async method (ADR
+    /// 0200) is applied only as a task, whose request is `task`. Kept out
+    /// of `method` so that its frame stays small on deep expressions.
+    #[inline(never)]
+    fn declared_method(
+        &mut self,
+        name: &Name,
+        signature: Ty,
+        hint: Option<&Ty>,
+        args: &[Expr],
+        task: Option<Vec<String>>,
+    ) -> Fallible<Ty> {
+        if task.is_none() && matches!(&signature, Ty::Function(_, _, row) if row.async_callback) {
+            return Err(Diagnostic::new(
+                "SHK-E002",
+                name.span,
+                format!(
+                    "async method '{0}' runs as a task: call it with await, as in await x.{0}(...), or pass the call to Task.join (ADR 0200)",
+                    name.text
+                ),
+            ));
+        }
+        self.async_method = task;
+        let result = self.adopted(signature, hint, |c, ty| c.apply_declared(name, ty, args));
+        self.async_method = None;
+        result
+    }
+
     fn adopted(
         &mut self,
         signature: Ty,
@@ -5273,21 +5301,7 @@ impl Checker<'_> {
             },
         };
         if let Some(signature) = method {
-            if task.is_none() && matches!(&signature, Ty::Function(_, _, row) if row.async_callback)
-            {
-                return Err(Diagnostic::new(
-                    "SHK-E002",
-                    name.span,
-                    format!(
-                        "async method '{}' runs as a task: call it with await, as in await x.{}(...), or pass the call to Task.join (ADR 0200)",
-                        name.text, name.text
-                    ),
-                ));
-            }
-            self.async_method = task;
-            let result = self.adopted(signature, hint, |c, ty| c.apply_declared(name, ty, args));
-            self.async_method = None;
-            let result = result?;
+            let result = self.declared_method(name, signature, hint, args, task)?;
             if let Some(q) = runtime
                 && let Some((site, span)) = here
             {
@@ -5685,6 +5699,17 @@ impl Checker<'_> {
             }
         };
         self.apply(name, Ty::pure_fn(params, Box::new(result)), args)
+    }
+
+    /// A closure literal. An async callback may run on another worker, so
+    /// an async closure captures only transferable values (ADR 0199).
+    #[inline(never)]
+    fn closure_value(&mut self, expr: &Expr, c: &Closure, hint: Option<&Ty>) -> Fallible<Ty> {
+        let ty = self.closure(expr.span, c, hint)?;
+        if c.effects.async_callback {
+            self.transfer_handler(expr)?;
+        }
+        Ok(ty)
     }
 
     fn closure(&mut self, span: Span, c: &Closure, hint: Option<&Ty>) -> Fallible<Ty> {
@@ -6356,15 +6381,7 @@ impl Checker<'_> {
                 self.site = Some((traits::site(expr), span));
                 self.call(name, args, hint.as_ref())?
             }
-            Closure(c) => {
-                let ty = self.closure(span, c, hint.as_ref())?;
-                // An async callback may run on another worker, so an async
-                // closure captures only transferable values (ADR 0199).
-                if c.effects.async_callback {
-                    self.transfer_handler(expr)?;
-                }
-                ty
-            }
+            Closure(c) => self.closure_value(expr, c, hint.as_ref())?,
             // `b.map[String](f)`: a method call with explicit type
             // arguments (ADR 0150).
             Apply(f, args)

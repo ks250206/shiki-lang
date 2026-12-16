@@ -260,6 +260,22 @@ impl Checker<'_> {
         self.apply_rows(name, ty, args, false, handlers)
     }
 
+    /// The signature of an async method called as a task (ADR 0200), in
+    /// the handlers that the task request names.
+    #[inline(never)]
+    fn apply_task_method(
+        &mut self,
+        name: &Name,
+        ty: Ty,
+        args: &[Expr],
+        declaration: bool,
+        request: Vec<String>,
+    ) -> Fallible<Ty> {
+        self.async_method_called = true;
+        let handlers: Vec<&str> = request.iter().map(String::as_str).collect();
+        self.apply_rows(name, ty, args, declaration, &handlers)
+    }
+
     fn apply_rows(
         &mut self,
         name: &Name,
@@ -277,16 +293,18 @@ impl Checker<'_> {
         };
         // An async method awaited or joined directly (ADR 0200) runs in
         // the handlers around its task.
-        let requested;
-        let handlers = match self.async_method.take() {
-            Some(request) if row.async_callback => {
-                row.async_callback = false;
-                self.async_method_called = true;
-                requested = request;
-                &requested.iter().map(String::as_str).collect::<Vec<_>>()[..]
-            }
-            _ => handlers,
-        };
+        if let Some(request) = self.async_method.take()
+            && row.async_callback
+        {
+            row.async_callback = false;
+            return self.apply_task_method(
+                name,
+                Ty::Function(params, result, row),
+                args,
+                declaration,
+                request,
+            );
+        }
         if row.async_callback {
             return Err(Diagnostic::new(
                 "SHK-E002",
