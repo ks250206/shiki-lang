@@ -324,6 +324,13 @@ fn repr(ty: &Ty) -> Option<String> {
     }
 }
 
+/// The Rust type of a binding, written out so that `None`, `Ok(..)` and
+/// `Err(..)` need no inference from later uses. Empty for types without a
+/// direct representation, such as closures.
+fn annotation(ty: &Ty) -> String {
+    repr(ty).map_or(String::new(), |rust| format!(":{rust}"))
+}
+
 /// A map key or set element: types whose Rust order is the runtime's.
 fn key_repr(ty: &Ty) -> Option<&'static str> {
     Some(match ty {
@@ -1685,7 +1692,7 @@ impl Direct<'_> {
             Statement::Bind(pattern, _, value) => {
                 let ty = self.checked.type_at(value.span)?;
                 let k = self.fresh();
-                let mut code = format!("let p{k}={};", self.expr(value)?);
+                let mut code = format!("let p{k}{}={};", annotation(ty), self.expr(value)?);
                 self.binds(pattern, ty, &format!("(&p{k})"), &mut code)?;
                 code
             }
@@ -1693,7 +1700,13 @@ impl Direct<'_> {
                 format!("let _={};", self.expr(value)?)
             }
             Statement::Let { name, value, .. } => {
-                let code = format!("let mut {}={};", local(&name.text), self.expr(value)?);
+                let ty = self.checked.type_at(value.span);
+                let code = format!(
+                    "let mut {}{}={};",
+                    local(&name.text),
+                    ty.map_or(String::new(), annotation),
+                    self.expr(value)?
+                );
                 if matches!(self.checked.type_at(value.span), Some(Ty::Function(..))) {
                     // A local closure must not hide a function of the same name.
                     if self.functions.contains_key(name.text.as_str()) {
@@ -1904,7 +1917,11 @@ impl Direct<'_> {
     fn matched(&self, value: &Expr, arms: &[Arm]) -> Option<String> {
         let ty = self.checked.type_at(value.span)?;
         let k = self.fresh();
-        let mut code = format!("('m{k}: {{let s{k}={};", self.expr(value)?);
+        let mut code = format!(
+            "('m{k}: {{let s{k}{}={};",
+            annotation(ty),
+            self.expr(value)?
+        );
         let place = format!("(&s{k})");
         for arm in arms {
             let test = self.test(&arm.pattern, ty, &place)?;
