@@ -382,9 +382,24 @@ fn assignments_count_only_where_they_run() {
         if b { t = issue() } else { return 0 }
         a + spend(t)
     }
-    fn main() effects { Console } { println(go(true)) }";
-    assert_eq!(run(src).unwrap(), "2\n");
+    fn again() -> Int {
+        let mut t = issue()
+        let a = spend(t)
+        loop {
+            t = issue()
+            break
+        }
+        a + spend(t)
+    }
+    fn main() effects { Console } {
+        println(go(true))
+        println(again())
+    }";
+    assert_eq!(run(src).unwrap(), "2\n2\n");
     for body in [
+        // A deferred consume still takes the binding at block exit, even
+        // after it is assigned again.
+        "let mut t = issue(); defer { let x = spend(t) }; t = issue(); let b = spend(t)",
         // A deferred assignment runs only when the block exits.
         "let mut t = issue(); let a = spend(t); defer { t = issue() }; let b = spend(t)",
         // The right operand of a short-circuit may be skipped.

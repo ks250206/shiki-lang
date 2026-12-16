@@ -561,6 +561,7 @@ fn infer_program<'a>(
                 inferred_params: HashSet::new(),
                 in_spec_closure: false,
                 moved: HashSet::new(),
+                pending: HashSet::new(),
                 repeat_base: 0,
                 guard_base: 0,
                 peek: None,
@@ -1432,6 +1433,8 @@ struct LoopFlow {
     entry: HashSet<Span>,
     /// The moved bindings at each `break` that leaves the loop.
     exits: HashSet<Span>,
+    /// Whether any `break` leaves the loop.
+    breaks: bool,
 }
 
 /// How a use of a local reads it (#255).
@@ -1528,6 +1531,9 @@ struct Checker<'a> {
     in_spec_closure: bool,
     // Declaration spans, not names: shadowing creates a new binding.
     moved: HashSet<Span>,
+    // Bindings a deferred body consumes at block exit: assigning them again
+    // does not make them usable, since the cleanup still takes the value.
+    pending: HashSet<Span>,
     repeat_base: usize,
     // Locals declared before the innermost match guard, which a guard
     // cannot consume: a failed guard leaves the value to the next arm.
@@ -2522,6 +2528,7 @@ impl Checker<'_> {
             base,
             entry: self.moved.clone(),
             exits: HashSet::new(),
+            breaks: false,
         }
     }
 
@@ -3293,7 +3300,10 @@ impl Checker<'_> {
                         }
                         // The variable holds a new value, even if the old one
                         // was moved (#255).
-                        if whole && let Some(decl) = self.definitions.get(&name.span) {
+                        if whole
+                            && let Some(decl) = self.definitions.get(&name.span)
+                            && !self.pending.contains(decl)
+                        {
                             let decl = *decl;
                             self.moved.remove(&decl);
                         }
@@ -6851,6 +6861,7 @@ impl Checker<'_> {
                 // before then, while its moves still count from here.
                 let before = self.moved.clone();
                 self.expect(v, &Ty::Unit)?;
+                self.pending.extend(self.moved.difference(&before).copied());
                 self.moved.extend(before);
                 self.deferred = deferred;
                 self.loops = outer_loops;
@@ -7001,6 +7012,7 @@ impl Checker<'_> {
                     }
                     let moved = self.moved.iter().copied();
                     self.loops[target].2.exits.extend(moved);
+                    self.loops[target].2.breaks = true;
                 }
                 Ty::Never
             }
@@ -7298,7 +7310,13 @@ impl Checker<'_> {
         let frame = self.loops.pop();
         self.moved = tested;
         if let Some((.., flow)) = &frame {
-            self.moved.extend(flow.exits.iter().copied());
+            // An unconditional loop ends only at a break, so the states at
+            // its breaks are all that reach the code after it.
+            if spec.form == LoopForm::Loop && flow.breaks {
+                self.moved.clone_from(&flow.exits);
+            } else {
+                self.moved.extend(flow.exits.iter().copied());
+            }
         }
         Ok(match frame.map(|(_, target, _)| target) {
             _ if cond_ty == Ty::Never => Ty::Never,
