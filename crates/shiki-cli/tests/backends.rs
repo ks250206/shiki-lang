@@ -44,7 +44,7 @@ fn standard_library_limits_point_at_the_callers_code() {
     let main = dir.path().join("src/main.shiki");
     fs::write(
         &main,
-        "import std.fs\n\nasync fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {\n  (await fs.replace_text(\"a.txt\", \"x\"))?\n  Ok(())\n}\n",
+        "import std.net\n\nasync fn main() -> Result[Unit, String] effects { Async, Network, Console } {\n  let s = (await net.tcp_connect(\"127.0.0.1:1\"))?\n  Ok(())\n}\n",
     )
     .unwrap();
     let root = dir.path().to_str().unwrap();
@@ -55,7 +55,7 @@ fn standard_library_limits_point_at_the_callers_code() {
         assert_eq!(d["code"], "SHK-B001", "{d}");
         assert_eq!(
             d["message"],
-            "Fs.replace_text requires the native interpreter (used by std.fs.replace_text)",
+            "Tcp.connect requires the native interpreter (used by std.net.tcp_connect)",
             "{d}"
         );
         assert_eq!(d["span"]["file"], main.to_str().unwrap(), "{d}");
