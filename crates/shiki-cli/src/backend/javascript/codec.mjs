@@ -935,7 +935,7 @@ function dataCodec(ctx, shape, op, args, span) {
         value = new JsonReader(text, 0, text.length, CODEC_MAX_VALUES, false, op === "Json.decode_lenient").document(vm, shape);
         break;
       }
-      default: value = csvCodec(vm, shape, op, args);
+      default: value = op[0] === "C" ? csvCodec(vm, shape, op, args) : formatCodec(vm, shape, op, args);
     }
     return variant("Ok", [value], span);
   } catch (e) {

@@ -327,6 +327,91 @@ pub(crate) fn stdout(
     Ok(unit())
 }
 
+/// Reject invalid sizes and delimiters before touching the stream.
+pub(super) fn validate(name: &str, args: &[Value], chunk: usize) -> Result<()> {
+    match name {
+        "Io.read" => {
+            read_cap(&args[1], chunk)?;
+        }
+        "Io.read_until" => {
+            delimiter(&args[1])?;
+            read_size(&args[2], chunk)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `Io` operations on the file streams of `Fs.open_reader`,
+/// `Fs.create_writer` and `Fs.append_writer`. Native programs include
+/// this module up to `impl Policy` and call this function (ADR 0183).
+pub(super) fn file_stream(name: &str, args: &[Value], chunk: usize, limit: usize) -> Result<Value> {
+    let Value::Handle(kind, _) = &args[0] else {
+        unreachable!("checked stream handle")
+    };
+    match *kind {
+        "FileReader" => {
+            let cell = super::sync::handle::<Mutex<Reader>>(&args[0]);
+            let mut reader = cell.try_lock().map_err(|_| BUSY)?;
+            if name == "Io.close" {
+                *reader = Reader::Closed;
+                return Ok(unit());
+            }
+            let file = match &mut *reader {
+                Reader::Closed => return Err(CLOSED.into()),
+                Reader::Eof => return option(None),
+                Reader::Open(file) => file,
+            };
+            // Argument errors leave the stream open; read errors close it.
+            validate(name, args, chunk)?;
+            match read(file, name, args, chunk, limit) {
+                Ok(None) => {
+                    *reader = Reader::Eof;
+                    option(None)
+                }
+                Ok(value) => option(value),
+                Err(error) => {
+                    *reader = Reader::Closed;
+                    Err(error)
+                }
+            }
+        }
+        "FileWriter" => {
+            let cell = super::sync::handle::<Mutex<Writer>>(&args[0]);
+            let mut writer = cell.try_lock().map_err(|_| BUSY)?;
+            match name {
+                "Io.close" => {
+                    if writer.file.is_none() {
+                        return Ok(unit());
+                    }
+                    let result = writer.spill();
+                    writer.close_discarding();
+                    result?;
+                }
+                "Io.write" => {
+                    let bytes = data(&args[1])?;
+                    // A rejected write leaves the writer open.
+                    match writer.fits(bytes.len()) {
+                        Ok(true) => {}
+                        Ok(false) => return Err(writer.exceeded()),
+                        Err(error) => {
+                            writer.close_discarding();
+                            return Err(error);
+                        }
+                    }
+                    writer.buffer.extend_from_slice(&bytes);
+                    if writer.buffer.len() >= CAPACITY {
+                        writer.spill()?;
+                    }
+                }
+                _ => writer.spill()?,
+            }
+            Ok(unit())
+        }
+        _ => unreachable!("checked file stream"),
+    }
+}
+
 impl Policy {
     fn chunk(&self) -> usize {
         self.file_limit.0.min(standard::BYTE_LIMIT)
@@ -354,64 +439,7 @@ impl Policy {
             unreachable!("checked stream handle")
         };
         match *kind {
-            "FileReader" => {
-                let cell = super::sync::handle::<Mutex<Reader>>(&args[0]);
-                let mut reader = cell.try_lock().map_err(|_| BUSY)?;
-                if name == "Io.close" {
-                    *reader = Reader::Closed;
-                    return Ok(unit());
-                }
-                let file = match &mut *reader {
-                    Reader::Closed => return Err(CLOSED.into()),
-                    Reader::Eof => return option(None),
-                    Reader::Open(file) => file,
-                };
-                // Argument errors leave the stream open; read errors close it.
-                validate(name, args, self.chunk())?;
-                match read(file, name, args, self.chunk(), limit) {
-                    Ok(None) => {
-                        *reader = Reader::Eof;
-                        option(None)
-                    }
-                    Ok(value) => option(value),
-                    Err(error) => {
-                        *reader = Reader::Closed;
-                        Err(error)
-                    }
-                }
-            }
-            "FileWriter" => {
-                let cell = super::sync::handle::<Mutex<Writer>>(&args[0]);
-                let mut writer = cell.try_lock().map_err(|_| BUSY)?;
-                match name {
-                    "Io.close" => {
-                        if writer.file.is_none() {
-                            return Ok(unit());
-                        }
-                        let result = writer.spill();
-                        writer.close_discarding();
-                        result?;
-                    }
-                    "Io.write" => {
-                        let bytes = data(&args[1])?;
-                        // A rejected write leaves the writer open.
-                        match writer.fits(bytes.len()) {
-                            Ok(true) => {}
-                            Ok(false) => return Err(writer.exceeded()),
-                            Err(error) => {
-                                writer.close_discarding();
-                                return Err(error);
-                            }
-                        }
-                        writer.buffer.extend_from_slice(&bytes);
-                        if writer.buffer.len() >= CAPACITY {
-                            writer.spill()?;
-                        }
-                    }
-                    _ => writer.spill()?,
-                }
-                Ok(unit())
-            }
+            "FileReader" | "FileWriter" => file_stream(name, args, self.chunk(), limit),
             "ByteBuffer" => {
                 let cell = super::sync::handle::<Mutex<Buffer>>(&args[0]);
                 let mut buffer = cell.try_lock().map_err(|_| BUSY)?;
@@ -486,19 +514,4 @@ impl Policy {
             _ => unreachable!("checked stream handle"),
         }
     }
-}
-
-/// Reject invalid sizes and delimiters before touching the stream.
-pub(super) fn validate(name: &str, args: &[Value], chunk: usize) -> Result<()> {
-    match name {
-        "Io.read" => {
-            read_cap(&args[1], chunk)?;
-        }
-        "Io.read_until" => {
-            delimiter(&args[1])?;
-            read_size(&args[2], chunk)?;
-        }
-        _ => {}
-    }
-    Ok(())
 }

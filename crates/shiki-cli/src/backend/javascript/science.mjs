@@ -113,9 +113,113 @@ function scientificBinary(a, op, b, unit) {
   // Keep the operand order: `1.0 / r` is not `r / 1.0`.
   return { unit: unit ?? v.unit, value: binary(a.value ?? a, op, b.value ?? b) };
 }
+// tensor.rs `compute`: elementwise kernels, a row multiplier for Mul, and
+// row reductions over `width` elements, in the same order of operations.
+// Results are not rounded to the dtype; the caller rounds them.
+const TENSOR_ROWS = new Set(["Sum", "Mean", "Max", "Softmax", "MaxWeight", "SoftmaxGrad"]);
+function tensorKernel(op, a, b, width) {
+  const pair = op === "Add" || op === "Sub" || op === "Mul" || op === "Div" || op === "SoftmaxGrad";
+  if (width === 0 || a.length === 0 || a.length % width !== 0
+    || (pair && b.length !== a.length && !(op === "Mul" && b.length === a.length / width))
+    || (!pair && b.length !== 0))
+    throw new Error("invalid tensor kernel dimensions");
+  const reduces = op === "Sum" || op === "Mean" || op === "Max";
+  const out = new Array(reduces ? a.length / width : a.length);
+  if (pair && op !== "SoftmaxGrad" && a.length === b.length) {
+    for (let i = 0; i < a.length; i++) {
+      const x = a[i], y = b[i];
+      out[i] = op === "Add" ? x + y : op === "Sub" ? x - y : op === "Mul" ? x * y : x / y;
+    }
+    return out;
+  }
+  if (!TENSOR_ROWS.has(op)) {
+    for (let i = 0; i < a.length; i++) {
+      const x = a[i];
+      switch (op) {
+        case "Mul": out[i] = x * b[Math.floor(i / width)]; break;
+        case "Relu": out[i] = x <= 0 ? 0 : x; break;
+        case "Tanh": out[i] = fmTanh(x); break;
+        case "Exp": out[i] = fmExp(x); break;
+        case "Sqrt": out[i] = Math.sqrt(x); break;
+        case "ReluSlope": out[i] = x > 0 ? 1 : 0; break;
+        case "TanhSlope": {
+          const t = fmExp(-2 * Math.abs(x));
+          out[i] = 4 * t / ((1 + t) * (1 + t));
+          break;
+        }
+        case "SqrtSlope": out[i] = 0.5 / x; break;
+        default: throw new Error("invalid tensor kernel");
+      }
+    }
+    return out;
+  }
+  for (let start = 0, row = 0; start < a.length; start += width, row++) {
+    const end = start + width;
+    if (op === "Sum" || op === "Mean") {
+      let sum = -0;
+      for (let i = start; i < end; i++) sum += a[i];
+      out[row] = op === "Mean" ? sum / width : sum;
+    } else if (op === "SoftmaxGrad") {
+      let dot = -0;
+      for (let i = start; i < end; i++) dot += a[i] * b[i];
+      for (let i = start; i < end; i++) out[i] = a[i] * (b[i] - dot);
+    } else {
+      // f64::max(max, x): a NaN element is skipped, and an element equal
+      // to the maximum (-0 after 0) replaces it.
+      let max = -Infinity;
+      for (let i = start; i < end; i++) if (!(max > a[i] || Number.isNaN(a[i]))) max = a[i];
+      if (op === "Max") out[row] = max;
+      else if (op === "MaxWeight") {
+        let n = 0;
+        for (let i = start; i < end; i++) if (a[i] === max) n++;
+        for (let i = start; i < end; i++) out[i] = a[i] === max ? 1 / n : 0;
+      } else {
+        for (let i = start; i < end; i++) out[i] = fmExp(a[i] - max);
+        let sum = -0;
+        for (let i = start; i < end; i++) sum += out[i];
+        for (let i = start; i < end; i++) out[i] /= sum;
+      }
+    }
+  }
+  return out;
+}
+// The kernel methods of science.rs: a whole reduction is an F64, a row
+// reduction a tensor of the leading dimension.
+const TENSOR_KERNELS = { relu: "Relu", tanh: "Tanh", exp: "Exp", sqrt: "Sqrt", softmax: "Softmax",
+  sum: "Sum", row_sum: "Sum", mean: "Mean", row_mean: "Mean", max: "Max", row_max: "Max" };
+function tensorKernelMethod({dtype, shape, data}, op) {
+  const kernel = TENSOR_KERNELS[op], rows = op === "softmax" || op.startsWith("row_");
+  const values = tensorKernel(kernel, data, [], rows ? shape.at(-1) : data.length);
+  if (TENSOR_ROWS.has(kernel) && kernel !== "Softmax")
+    return rows ? tensor(dtype, [shape[0]], values) : values[0];
+  return tensor(dtype, shape, values);
+}
 function tensorMap(ctx, {dtype, shape, data}, f, span) {
   return tensor(dtype, shape, data.map(x => invoke(ctx, f, span, x)));
 }
+// A plain array of a Float64Array's elements, without Array.from's
+// iterator.
+function floatArray(xs) {
+  const out = new Array(xs.length);
+  for (let i = 0; i < xs.length; i++) out[i] = xs[i];
+  return out;
+}
+// science.rs `matmul`: each element sums its products in order of k,
+// starting from +0, so a register accumulator rounds the same way. The
+// operands are Float64Arrays, which keeps the loop monomorphic.
+function matrixProduct(a, b, m, k, n) {
+  const out = new Float64Array(m * n);
+  for (let i = 0; i < m; i++) {
+    const row = i * k, base = i * n;
+    for (let j = 0; j < n; j++) {
+      let sum = 0;
+      for (let t = 0; t < k; t++) sum += a[row + t] * b[t * n + j];
+      out[base + j] = sum;
+    }
+  }
+  return out;
+}
+
 function scientificMethod(v, op, [a], span) {
   if (op === "value") return v.value;
   if (op === "abs") return { unit: v.unit, value: Math.abs(v.value) };
@@ -132,6 +236,8 @@ function scientificMethod(v, op, [a], span) {
     }
     case "relu": return tensor(dtype, shape, data.map(x => x <= 0 ? 0 : x));
     case "tanh": return tensor(dtype, shape, data.map(fmTanh));
+    case "exp": case "sqrt": case "softmax": case "max": case "row_sum": case "row_mean": case "row_max":
+      return tensorKernelMethod(v, op);
     case "add_bias": return tensor(dtype, shape, data.map((x, i) => x + a.data[i % k]));
     case "to_csv": {
       const rows = [];
@@ -144,11 +250,7 @@ function scientificMethod(v, op, [a], span) {
     case "matmul": {
       const n = a.shape[1];
       if (m * n > 1048576) fail(span, "SHK-T009", "expected 1–8 positive dimensions and at most 1048576 elements");
-      const out = Array(m * n).fill(0);
-      for (let i = 0; i < m; i++)
-        for (let t = 0; t < k; t++)
-          for (let j = 0; j < n; j++) out[i * n + j] += data[i * k + t] * a.data[t * n + j];
-      return tensor(dtype, [m, n], out);
+      return tensor(dtype, [m, n], floatArray(matrixProduct(new Float64Array(data), new Float64Array(a.data), m, k, n)));
     }
     case "solve": case "least_squares": return solve(v, a, span);
     default: throw new Error("invalid scientific method");

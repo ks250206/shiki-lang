@@ -1,6 +1,5 @@
 // grad, value_and_grad and hvp over a struct or tuple of parameters
-// (#222, ADR 0165). JavaScript has no grad, so this fixture is compared on
-// the interpreter, native and WASM only.
+// (#222, ADR 0165), on every backend including JavaScript (ADR 0184).
 struct Layer { w: Tensor[F64, 2, 2], b: Tensor[F64, 2] }
 
 struct Model {

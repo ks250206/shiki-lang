@@ -57,6 +57,16 @@ test('CLI in Wasm runs the same programs as the host', async () => {
     [{[main]: source('map')}, '[2, 4, 6]\n[false, true, true]\n45\n'],
     [{[main]: source('modules/main'), [geometry]: source('modules/math/geometry')}, '25\n'],
     [{[main]: 'fn main() effects { Console } { println("式") }'}, '式\n'],
+    // Locks on the Playground's scheduler (ADR 0186).
+    [{[main]: `async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let total: Mutex[Int] = (await Mutex.new(10))?
+  println(await Mutex.with(total, fn(n: Int) { (n + 5, n) }))
+  let gate = (await Semaphore.new(1))?
+  let count = (await Atomic.new(0))?
+  println(await Task.join(Semaphore.with(gate, Atomic.fetch_add(count, 2)), Semaphore.with(gate, Atomic.fetch_add(count, 3))))
+  println(await Atomic.load(count))
+  Ok(())
+}`}, 'Ok(10)\n[Ok(Ok(0)), Ok(Ok(2))]\nOk(5)\n'],
   ]) {
     assert.deepEqual(await execute(module, files, 'run'), {code:0, stdout, stderr:''})
   }

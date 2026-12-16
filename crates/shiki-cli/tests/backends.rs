@@ -52,6 +52,7 @@ fn differential_execution() {
     cases.push(root.join("examples/traits.shiki"));
     cases.push(root.join("examples/type_system.shiki"));
     cases.push(root.join("examples/effects.shiki"));
+    cases.push(root.join("examples/host-effects.shiki"));
     cases.push(root.join("examples/generator.shiki"));
     cases.push(root.join("examples/portable_async.shiki"));
     cases.push(root.join("examples/collections.shiki"));
@@ -82,6 +83,10 @@ fn differential_execution() {
     cases.push(root.join("examples/ghost-functions.shiki"));
     cases.push(root.join("examples/prove-arrays.shiki"));
     cases.push(root.join("examples/induction.shiki"));
+    // Channels on the cooperative scheduler (ADR 0181).
+    cases.push(root.join("crates/shiki-cli/tests/fixtures/channels.shiki"));
+    // Mutex, Semaphore and Atomic on the same scheduler (ADR 0186).
+    cases.push(root.join("crates/shiki-cli/tests/fixtures/locks.shiki"));
     cases.push(fixture.clone());
     for path in &cases {
         let file = path.to_str().unwrap();
@@ -1477,7 +1482,8 @@ fn unsupported_host_task_preserves_the_operation_span() {
 }
 
 /// ADR 0081: compiled targets have no policy, process or signals, so the
-/// system operations fail closed before any toolchain runs.
+/// system operations fail closed before any toolchain runs. WASI modules
+/// also have no file host (ADR 0183).
 #[test]
 fn system_operations_fail_closed_on_compiled_targets() {
     let dir = tempdir().unwrap();
@@ -1502,7 +1508,13 @@ fn system_operations_fail_closed_on_compiled_targets() {
         };
         fs::write(&path, &src).unwrap();
         let op = call.split('(').next().unwrap();
-        for target in ["native", "wasm"] {
+        // Native programs take file grants from `--policy` (ADR 0183).
+        let targets: &[&str] = if op.starts_with("Fs.") {
+            &["wasm"]
+        } else {
+            &["native", "wasm"]
+        };
+        for &target in targets {
             let out = cli(&[
                 "build",
                 path.to_str().unwrap(),
@@ -1705,10 +1717,11 @@ fn portable_codegen_rejects_called_host_functions_and_foreign_stubs() {
 async fn main() effects { Async, Unsafe } { let result = await twice(21) }"#,
             "twice",
         ),
+        // Uuid.v4 and Random.bytes run on native and WASM since ADR 0188;
+        // Http has no host there.
         (
-            r#"import std.uuid
-async fn main() effects { Async, Random } { let result = await uuid.v4() }"#,
-            "Uuid.v4",
+            r#"async fn main() effects { Async, Network } { let result = await Http.get("127.0.0.1:80", "/") }"#,
+            "Http.get",
         ),
     ] {
         fs::write(&path, src).unwrap();
@@ -2212,4 +2225,169 @@ fn main() effects { Console } {
         "{}",
         String::from_utf8_lossy(&native.stderr)
     );
+}
+
+/// Random.bytes and Uuid.v4 draw OS entropy on native and WASI programs
+/// under the interpreter's random grant, with its limits and messages
+/// (ADR 0188). The values differ between runs; the fixture prints their
+/// shape.
+#[test]
+#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
+fn native_and_wasm_random_grants_match_the_interpreter() {
+    let program = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/random.shiki");
+    let dir = tempdir().unwrap();
+    let run = |target: &str, policy: Option<&str>| {
+        let mut args = vec!["run", program, "--target", target];
+        let file = dir.path().join("policy.json");
+        if let Some(policy) = policy {
+            fs::write(&file, policy).unwrap();
+            args.extend(["--policy", file.to_str().unwrap()]);
+        }
+        cli(&args)
+    };
+    for policy in [Some(r#"{"random": true}"#), Some("{}"), None] {
+        let reference = run("interpreter", policy);
+        for target in ["native", "wasm"] {
+            let out = run(target, policy);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&reference.stdout),
+                "{target} {policy:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.stderr, reference.stderr, "{target} {policy:?}");
+            assert_eq!(
+                out.status.code(),
+                reference.status.code(),
+                "{target} {policy:?}"
+            );
+        }
+    }
+    let granted = run("native", Some(r#"{"random": true}"#));
+    assert!(granted.status.success());
+    assert!(
+        String::from_utf8_lossy(&granted.stdout)
+            .ends_with("36\nSome('4')\nSome(true)\n4\ntrue\ntrue\n")
+    );
+    // A WASI program takes no file grants, and a grant must be a boolean.
+    let wasm = run("wasm", Some(r#"{"random": true, "read_root": "."}"#));
+    let stderr = String::from_utf8_lossy(&wasm.stderr);
+    assert!(stderr.contains("SHK-I005"), "{stderr}");
+    assert!(
+        stderr.contains("WASM programs take only random, not read_root"),
+        "{stderr}"
+    );
+    let native = run("native", Some(r#"{"random": 1}"#));
+    let stderr = String::from_utf8_lossy(&native.stderr);
+    assert!(
+        !native.status.success() && stderr.contains("SHK-I005"),
+        "{stderr}"
+    );
+}
+
+/// Native programs reach files through the interpreter's file host:
+/// the same policy keys, sandbox checks and error texts (ADR 0183).
+#[test]
+#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
+fn native_file_access_matches_the_interpreter() {
+    let program = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/files.shiki");
+    // File streams with the Io operations.
+    let streams = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/file-streams.shiki"
+    );
+    let listing = |dir: &Path| {
+        let mut names = Vec::new();
+        for entry in walk(dir) {
+            names.push(entry.strip_prefix(dir).unwrap().display().to_string());
+        }
+        names.sort();
+        names
+    };
+    let run_program = |program: &str, target: &str, policy: &str| {
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join("root")).unwrap();
+        let file = dir.path().join("policy.json");
+        fs::write(&file, policy).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", program, "--target", target, "--policy"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        (out, listing(dir.path()))
+    };
+    let run = |target: &str, policy: &str| run_program(program, target, policy);
+    let unified =
+        r#"{"files": {"root": "root", "allow": ["read", "create", "modify"], "temp": "tmp"}}"#;
+    let limited =
+        r#"{"files": {"root": "root", "allow": ["read", "create", "modify"]}, "file_limit": 4096}"#;
+    for (program, policy) in [
+        (program, unified),
+        (program, r#"{"read_root": "root"}"#),
+        (program, "{}"),
+        (streams, limited),
+        (streams, r#"{"read_root": "root"}"#),
+        (streams, "{}"),
+    ] {
+        let (reference, before) = run_program(program, "interpreter", policy);
+        let (native, after) = run_program(program, "native", policy);
+        assert_eq!(
+            String::from_utf8_lossy(&native.stdout),
+            String::from_utf8_lossy(&reference.stdout),
+            "{program} {policy}: {}",
+            String::from_utf8_lossy(&native.stderr)
+        );
+        assert_eq!(native.stderr, reference.stderr, "{program} {policy}");
+        assert_eq!(
+            native.status.code(),
+            reference.status.code(),
+            "{program} {policy}"
+        );
+        // Temporary entries are removed when the program ends.
+        assert_eq!(after, before, "{program} {policy}");
+    }
+    let (reference, _) = run_program(streams, "interpreter", limited);
+    let text = String::from_utf8_lossy(&reference.stdout);
+    assert!(
+        text.contains("Err(\"file would exceed 4096 bytes\")"),
+        "{text}"
+    );
+    assert!(text.ends_with("Err(\"stop\")\nOk(\"kept\\n\")\n"), "{text}");
+    let (reference, _) = run("interpreter", unified);
+    let text = String::from_utf8_lossy(&reference.stdout);
+    assert!(
+        text.contains("Err(\"cannot modify the granted root\")"),
+        "{text}"
+    );
+
+    // Interpreter-only keys are refused instead of silently ignored.
+    let (out, _) = run("native", r#"{"network": ["127.0.0.1:80"]}"#);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("SHK-I005"), "{stderr}");
+    assert!(stderr.contains("not network"), "{stderr}");
+
+    // WASI programs have no file access.
+    let wasm = cli(&["run", program, "--target", "wasm"]);
+    assert!(!wasm.status.success());
+    let stderr = String::from_utf8_lossy(&wasm.stderr);
+    assert!(
+        stderr.contains(
+            "error[SHK-B001]: Fs.write_text requires the native interpreter or --target native"
+        ),
+        "{stderr}"
+    );
+}
+
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(walk(&path));
+        }
+        found.push(path);
+    }
+    found
 }

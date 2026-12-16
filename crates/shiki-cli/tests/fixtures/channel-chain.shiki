@@ -1,0 +1,60 @@
+// Channels nobody holds any more leave the ownership graph (issue #244,
+// ADR 0175): each loop below sends the next channel into the current one
+// and then drops the current one, so the graph never grows deep. Native
+// and WASI builds have no channels, so this program is compared with the
+// interpreter only.
+import std.sync
+
+enum Link { End, Next(Channel[Link]) }
+
+struct Holder { channel: Channel[Link], label: String }
+
+// The issue's program: the first channel's temporaries must not keep the
+// whole chain reachable.
+async fn relay(n: Int) -> Result[Int, String] effects { Async } {
+  let mut current = (await Channel.new[Link](1))?
+  let mut sent = 0
+  for i in 0..<n {
+    let next = (await Channel.new[Link](1))?
+    let r = await Channel.send(current, Next(next))
+    if r.is_err() {
+      return Err(format("{} {:?}", i, r))
+    }
+    sent = sent + 1
+    current = next
+  }
+  Ok(sent)
+}
+
+// The same through the std.sync wrappers and a record.
+async fn wrapped(n: Int) -> Result[Int, String] effects { Async } {
+  let mut holder = Holder { channel: (await sync.channel[Link](1))?, label: "start" }
+  for i in 0..<n {
+    let next = Holder { channel: (await sync.channel[Link](1))?, label: format("{}", i) }
+    (await sync.send(holder.channel, Next(next.channel)))?
+    holder = next
+  }
+  Ok(holder.label.len())
+}
+
+// A chain the program still holds is as deep as in the interpreter.
+async fn held(n: Int) -> Result[Int, String] effects { Async } {
+  let mut all: Array[Channel[Link]] = [(await Channel.new[Link](1))?]
+  for i in 0..<n {
+    let next = (await Channel.new[Link](1))?
+    let r = await Channel.send(all[all.len() - 1], Next(next))
+    if r.is_err() {
+      return Err(format("{} {:?}", i, r))
+    }
+    all = all.push(next)
+  }
+  Ok(all.len())
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  println(await relay(200))
+  println(await relay(2000))
+  println(await wrapped(300))
+  println(await held(200))
+  Ok(())
+}

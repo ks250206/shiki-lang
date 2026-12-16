@@ -224,7 +224,10 @@ fn standalone_lowering_and_effect_checks_are_explicit() {
     )
     .unwrap();
     let lowered = check(&asynchronous).unwrap().lower().unwrap();
-    assert!(lowered.contains("portable::clock(\"Clock.now_millis\""));
+    // A task handler can answer the operation, so it goes through `hosted`
+    // before reaching the real clock (ADR 0183).
+    assert!(lowered.contains("hosted(\"Clock.now_millis\","));
+    assert!(lowered.contains("portable::clock)"));
     let program = shiki_syntax::parse(
         "async fn main() effects { Async } { let x = await Clock.now_millis() }",
     )

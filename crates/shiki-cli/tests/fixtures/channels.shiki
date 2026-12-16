@@ -1,6 +1,6 @@
-// Channels on the JavaScript target (ADR 0172): queues, close, select,
-// limits, held channels and deadlocks. Native and WASI builds have no
-// channels, so this program is compared with the interpreter only.
+// Channels on the JavaScript target (ADR 0172) and on native and WASI
+// builds (ADR 0181): queues, close, select, limits, held channels and
+// deadlocks, compared with the interpreter.
 enum Link { End, Next(Channel[Link]) }
 
 struct Reading { station: String, mark: Char, values: Array[Int] }

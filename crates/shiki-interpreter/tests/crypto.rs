@@ -202,13 +202,13 @@ fn main() { assert run() == Ok(true) }
 }
 
 #[test]
-fn native_only_crypto_has_clear_standalone_diagnostic() {
+fn standalone_crypto_lowers_with_the_crypto_runtime_feature() {
+    // Native and WASM builds run std.crypto since ADR 0182.
     let src = "import std.crypto as c\nfn main() { assert c.hmac_sha256([1], []).is_ok() }";
     let program = load(src, |_, _| Err(ErrorKind::NotFound.into())).unwrap();
-    assert_eq!(
-        check(&program).unwrap().lower().unwrap_err().code,
-        "SHK-B001"
-    );
+    let checked = check(&program).unwrap();
+    assert_eq!(checked.runtime_features(), ["crypto"]);
+    assert!(checked.lower().unwrap().contains("mod crypto"));
 }
 
 #[test]

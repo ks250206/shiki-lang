@@ -54,6 +54,82 @@ fn package(dir: &Path) -> Value {
     serde_json::from_str(&json).unwrap()
 }
 
+/// A module built with `shiki build` and run by plain `node` forgets the
+/// channels a program dropped, as `shiki run` does (issue #244, ADR 0175).
+#[test]
+fn built_module_forgets_dropped_channels() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let source = root.join("crates/shiki-cli/tests/fixtures/channel-chain.shiki");
+    let source = source.to_str().unwrap();
+    let expected = success(cli(dir, &["run", source]));
+    success(cli(
+        dir,
+        &["build", source, "--target", "js", "-o", "chain.mjs"],
+    ));
+    let js = fs::read_to_string(dir.join("chain.mjs")).unwrap();
+    // The arguments of an awaited call are cleared before it waits.
+    assert!(js.contains("await promised("), "{js}");
+    let out = Command::new("node")
+        .current_dir(dir)
+        .arg("chain.mjs")
+        .output()
+        .unwrap();
+    assert_eq!(success(out), expected);
+}
+
+/// A built module run as a program by plain `node` runs `main` on a stack
+/// that holds the interpreter's depth limits, and reports the limit as
+/// `shiki run` does (#221, ADR 0177).
+#[test]
+fn built_module_runs_with_the_interpreter_depth_limits() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::copy(
+        root.join("crates/shiki-cli/tests/fixtures/depth-limits.shiki"),
+        dir.join("depth.shiki"),
+    )
+    .unwrap();
+    let expected = cli(dir, &["run", "depth.shiki"]);
+    assert_eq!(expected.status.code(), Some(1));
+    success(cli(
+        dir,
+        &["build", "depth.shiki", "--target", "js", "-o", "depth.mjs"],
+    ));
+    let out = Command::new("node")
+        .current_dir(dir)
+        .arg("depth.mjs")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.stdout, expected.stdout);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&expected.stderr)
+    );
+    // The worker writes to the descriptors itself: a failed write is the
+    // SHK-R006 of `shiki run`, not an exception of Node's stream.
+    let full = Command::new("node")
+        .current_dir(dir)
+        .arg("depth.mjs")
+        .stdout(
+            fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(full.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&full.stderr);
+    assert!(
+        stderr.starts_with("depth.shiki:") && stderr.contains("error[SHK-R006]"),
+        "{stderr}"
+    );
+}
+
 /// Updates of a `let mut` collection are in place once the local owns it,
 /// so loops that grow or overwrite it take linear time on Node.js too.
 #[test]
@@ -378,6 +454,9 @@ fn compare_execution_and_trap_spans() {
         "std-url-forms",
         "tensor-scalar-ops",
         "tensor-map",
+        "tensor-scalar-grad",
+        "struct-grad",
+        "autodiff-parity",
         "lru-generic",
         "invariant-literals",
         "task-zip",
@@ -413,6 +492,8 @@ fn compare_execution_and_trap_spans() {
         "generic-traits",
         "builtin-trait-impls",
         "consuming-callbacks",
+        // std.crypto on node:crypto (ADR 0187).
+        "crypto",
         "handed-values",
         "task-cancellation",
         "exact-numbers",
@@ -421,6 +502,16 @@ fn compare_execution_and_trap_spans() {
         "codecs",
         "csv",
         "csv-serde",
+        "std-toml-codecs",
+        "std-yaml-codecs",
+        "std-yaml-text",
+        "std-time-patterns",
+        "std-time-zones",
+        "std-regex-engine",
+        "std-regex-json",
+        "std-hash-digests",
+        "tensor-factorizations",
+        "std-linalg-dense",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -462,15 +553,39 @@ fn compare_execution_and_trap_spans() {
         "current-ramp",
         "concurrency",
         "typed-channels",
+        "autodiff/main",
+        "tensor_grad",
+        "curvature",
+        "neural/main",
+        "classification",
     ] {
         compare(&root, &format!("examples/{fixture}.shiki"), true);
     }
-    // Channels have no native or WASI implementation to share a
-    // conformance fixture with.
+    // Also compared on native and WASI by `backends.rs` (ADR 0181).
     compare(
         &root,
         "crates/shiki-cli/tests/fixtures/channels.shiki",
         true,
+    );
+    // Dropped channels leave the ownership graph (issue #244).
+    compare(
+        &root,
+        "crates/shiki-cli/tests/fixtures/channel-chain.shiki",
+        true,
+    );
+    // Mutex, Semaphore and Atomic (ADR 0176).
+    compare(&root, "crates/shiki-cli/tests/fixtures/locks.shiki", true);
+    // A first monotonic reading of zero or more, as in the interpreter.
+    compare(
+        &root,
+        "crates/shiki-cli/tests/fixtures/monotonic.shiki",
+        true,
+    );
+    // The interpreter's call and value depth limits (#221, ADR 0177).
+    compare(
+        &root,
+        "crates/shiki-cli/tests/fixtures/depth-limits.shiki",
+        false,
     );
     let temp = tempdir().unwrap();
     let dir = temp.path();
@@ -840,12 +955,13 @@ fn main() effects { Console } {
 fn closure_capture_depth_matches_the_interpreter_at_construction() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
-    // A capture-free closure plus 999 snapshots reaches the inclusive limit.
-    // A parameter that shadows the deep value must not capture it.
+    // A capture-free closure plus 99,999 snapshots reaches the inclusive
+    // limit of 100,000 (ADR 0117, ADR 0177). A parameter that shadows the
+    // deep value must not capture it.
     for expression in ["fn() { old() }", "fn() { fn() { old() } }", "[old]"] {
         let source = r#"fn main() effects { Console } {
   let mut f = fn() { 0 }
-  for _ in 0..<999 {
+  for _ in 0..<99999 {
     let old = f
     f = fn() { old() }
   }
@@ -863,18 +979,17 @@ fn closure_capture_depth_matches_the_interpreter_at_construction() {
                 &["run", "capture.shiki", "--target", target, "--format=json"],
             )
         };
-        // JavaScript limits value depth to 1,000; the interpreter allows
-        // 100,000 (ADR 0117, ADR 0129).
         let interpreter = run("interpreter");
-        assert_eq!(interpreter.stdout, b"42\nafter\n", "{expression}");
         let actual = run("js");
+        assert_eq!(actual.stdout, interpreter.stdout, "{expression}");
+        assert_eq!(actual.stderr, interpreter.stderr, "{expression}");
+        assert_eq!(actual.stdout, b"42\n", "{expression}");
         let diagnostic: Value = serde_json::from_slice(&actual.stderr).unwrap();
         assert_eq!(diagnostic["code"], "SHK-R005");
         assert_eq!(
             diagnostic["span"]["startByte"],
             source.rfind(expression).unwrap()
         );
-        assert_eq!(actual.stdout, b"42\n", "{expression}");
     }
 }
 
@@ -1111,7 +1226,7 @@ fn lazy_iterators_retain_the_depth_of_their_source() {
   let s: Set[Int] = Set.new()
   let range = 0..<2
   {seed}
-  for _ in 0..<998 {{
+  for _ in 0..<99998 {{
     let old = f
     f = fn() {{ old() }}
   }}
@@ -1128,11 +1243,11 @@ fn lazy_iterators_retain_the_depth_of_their_source() {
                 &["run", "iter.shiki", "--target", target, "--format=json"],
             )
         };
-        // JavaScript limits value depth to 1,000; the interpreter allows
-        // 100,000 (ADR 0117, ADR 0129).
+        // Both stop at the value depth limit of 100,000 (ADR 0177).
         let interpreter = run("interpreter");
-        assert_eq!(interpreter.stdout, b"before\nafter\n", "{source}");
         let actual = run("js");
+        assert_eq!(actual.stdout, interpreter.stdout, "{source}");
+        assert_eq!(actual.stderr, interpreter.stderr, "{source}");
         assert_eq!(actual.stdout, b"before\n", "{source} {actual:?}");
         let diagnostic: Value = serde_json::from_slice(&actual.stderr).unwrap();
         assert_eq!(diagnostic["code"], "SHK-R005");
@@ -1148,9 +1263,7 @@ fn lazy_iterators_retain_the_depth_of_their_source() {
 fn depth_checks_follow_evaluation_order_and_report_closure_call_sites() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
-    // `outcome` is JavaScript's trap; the interpreter's value depth limit
-    // exceeds JavaScript's 1,000 (ADR 0129), so it may get further
-    // (`reached`).
+    // `outcome` is JavaScript's trap and `reached` the interpreter's.
     let compare = |src: &str, outcome: Option<&str>, reached: Option<&str>| {
         fs::write(dir.join("limits.shiki"), src).unwrap();
         let run = |target| {
@@ -1206,9 +1319,11 @@ fn depth_checks_follow_evaluation_order_and_report_closure_call_sites() {
         None,
         Some("SHK-R007"),
     );
+    // The value depth limit is the interpreter's (ADR 0177): 999 nested
+    // iterators fail as in the interpreter, not by depth.
     compare(
         "fn main(){let mut xs=0..<2\nfor _ in 0..<999 {xs=xs.take(1)}\nlet v=xs.take(-1)}",
-        Some("SHK-R005"),
+        None,
         Some("SHK-R007"),
     );
     for terminal in ["last()", "reduce(fn(a: fn()->Int,b: fn()->Int){b})"] {
@@ -1737,7 +1852,7 @@ fn unsupported_std_features_point_at_the_programs_call() {
     let dir = temp.path();
     fs::write(
         dir.join("main.shiki"),
-        "import std.regex as regex\n\nfn main() effects { Console } {\n  println(regex.find_all(\"a\", \"aa\").is_ok())\n}\n",
+        "import std.uuid as uuid\n\nfn main() effects { Console } {\n  println(uuid.parse(\"a\").is_ok())\n}\n",
     )
     .unwrap();
     let out = cli(
@@ -1755,12 +1870,12 @@ fn unsupported_std_features_point_at_the_programs_call() {
     );
     assert_eq!(
         diag["message"],
-        "unsupported on the js target: Regex.find_all (used by std.regex.find_all)"
+        "unsupported on the js target: Uuid.parse (used by std.uuid.parse)"
     );
     // The same through a standard-library method.
     fs::write(
         dir.join("main.shiki"),
-        "import std.i18n as tr\nimport std.time as time\n\nfn main() effects { Console } {\n  println(tr.locale(\"en\").unwrap().format_datetime(time.parse(\"2024-02-29T03:00:00Z\").unwrap(), \"UTC\"))\n}\n",
+        "import std.uuid as uuid\n\nfn main() effects { Console } {\n  let id = uuid.nil()\n  println(id.to_bytes())\n}\n",
     )
     .unwrap();
     let out = cli(
@@ -1778,7 +1893,7 @@ fn unsupported_std_features_point_at_the_programs_call() {
     assert_eq!(diag["line"], 5, "{diag}");
     assert_eq!(
         diag["message"],
-        "unsupported on the js target: Calendar.format (used by std.i18n.Locale.format_datetime)"
+        "unsupported on the js target: Uuid.bytes (used by std.uuid.UUID.to_bytes)"
     );
 }
 
@@ -2039,10 +2154,10 @@ fn main() effects { Console } {
     fs::write(
         dir.join("deferred_parse.shiki"),
         r#"
-import std.time
+import std.uuid
 fn read[T: Parse](s: String) -> Result[T, T.Error] { T.parse(s) }
 fn main() effects { Console } {
-  let r: Result[time.Timestamp, String] = read("1970-01-01T00:00:00Z")
+  let r: Result[uuid.UUID, String] = read("00000000-0000-0000-0000-000000000000")
   println(r.is_ok())
 }
 "#,
@@ -2068,4 +2183,111 @@ fn main() effects { Console } {
             .contains("not supported on the JavaScript target"),
         "{diag}"
     );
+}
+
+/// `Fs.replace_text` and `Fs.replace_bytes` (ADR 0178) check the grants,
+/// limits and paths as the interpreter does, keep the permissions of the
+/// file they replace and leave no temporary file behind.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires Node.js 24"]
+fn replace_matches_the_interpreter() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("replace.shiki"),
+        r#"
+async fn main() effects { Async, FileSystem, Console } {
+  println(await Fs.replace_text("a.txt", "new あ"))
+  println(await Fs.read_text("a.txt"))
+  println(await Fs.replace_text("a.txt", ""))
+  println(await Fs.replace_text("missing.txt", "x"))
+  println(await Fs.replace_text("sub/b.txt", "deep"))
+  println(await Fs.replace_text("nodir/c.txt", "x"))
+  println(await Fs.replace_text("sub", "x"))
+  println(await Fs.replace_text(".", "x"))
+  println(await Fs.replace_text("../a.txt", "x"))
+  println(await Fs.replace_text("big.txt", "x".repeat(65)))
+  println(await Fs.replace_bytes("bin", [1, 2, 255]))
+  println(await Fs.read_bytes("bin"))
+  println(await Fs.replace_bytes("bad", [256]))
+  println(await Fs.list("."))
+}
+"#,
+    )
+    .unwrap();
+    for (name, policy) in [
+        (
+            "unified",
+            r#"{"files":{"root":"w","allow":["read","create","modify"]},"file_limit":64}"#,
+        ),
+        (
+            "modify",
+            r#"{"files":{"root":"w","allow":["read","modify"]},"file_limit":64}"#,
+        ),
+        ("read", r#"{"files":{"root":"w","allow":["read"]}}"#),
+    ] {
+        fs::write(dir.join(format!("{name}.json")), policy).unwrap();
+        let run = |target: &str| {
+            let w = dir.join("w");
+            let _ = fs::remove_dir_all(&w);
+            fs::create_dir_all(w.join("sub")).unwrap();
+            fs::write(w.join("a.txt"), "old").unwrap();
+            fs::set_permissions(w.join("a.txt"), fs::Permissions::from_mode(0o640)).unwrap();
+            fs::write(w.join("sub/b.txt"), "b").unwrap();
+            let out = success(cli(
+                dir,
+                &[
+                    "run",
+                    "replace.shiki",
+                    "--target",
+                    target,
+                    "--policy",
+                    &format!("{name}.json"),
+                ],
+            ));
+            let mut files: Vec<_> = fs::read_dir(&w)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    let mode = e.metadata().unwrap().permissions().mode() & 0o777;
+                    format!("{} {mode:o}", e.file_name().to_string_lossy())
+                })
+                .collect();
+            files.sort();
+            (out, files, fs::read_to_string(w.join("a.txt")).unwrap())
+        };
+        let expected = run("interpreter");
+        assert_eq!(run("js"), expected, "{name}");
+    }
+}
+
+/// The regex size limit (ADR 0179) sits where the 64-bit interpreter puts
+/// it. The place depends on the pointer width, so the conformance fixture
+/// stays far from it and the exact boundary is checked here.
+#[test]
+#[ignore = "requires Node.js 24"]
+fn regex_size_limit_matches_the_interpreter() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("limit.shiki"),
+        r#"
+import std.regex
+fn main() effects { Console } {
+  for p in ["\\w{20}", "\\w{21}", "a{32761}", "a{32762}", ".{1048}", ".{1049}", "\\pL{24}", "\\pL{25}", "a{1000}{30}", "a{1000}{40}", "(?i)\\w{20}", "[a-z]{3000}"] {
+    println(p + " " + regex.is_match(p, "x").to_string())
+  }
+}
+"#,
+    )
+    .unwrap();
+    let run = |target| success(cli(dir, &["run", "limit.shiki", "--target", target]));
+    let expected = run("interpreter");
+    assert!(
+        expected.contains("\\w{21} Err(\"invalid or oversized regex\")"),
+        "{expected}"
+    );
+    assert_eq!(run("js"), expected);
 }

@@ -606,6 +606,8 @@ pub fn value_owner(v: &Value) -> Option<&'static str> {
     ];
     match v {
         Value::Lit(l) => literal_owner(l),
+        // An F64 that `grad` tracks.
+        Value::Tracked(..) => Some("F64"),
         Value::Array(..) => Some("Array"),
         Value::Map(..) => Some("Map"),
         Value::Set(..) => Some("Set"),

@@ -1,5 +1,4 @@
 // strftime-style text, fractions up to 9 digits and the range limit (ADR 0144).
-// Not in the JavaScript fixture list: std.time is SHK-B001 there.
 import std.time
 
 fn show(r: Result[time.Local, String]) -> String {

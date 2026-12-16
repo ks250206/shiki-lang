@@ -1,7 +1,7 @@
 // Regex positions in Unicode scalar values (issue #202), template and
 // closure replacement (issue #220), serde.Value JSON floats (issue #200)
 // and XML character references with leading zeros or long entity names.
-// std.regex, std.serde and std.xml need the interpreter, native or wasm.
+// All targets run this file, the JavaScript backend included.
 import std.regex
 import std.serde as serde
 import std.xml

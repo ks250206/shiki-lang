@@ -1,0 +1,84 @@
+// The dense Linear primitives behind std.linalg and std.numpy (solve,
+// least squares, SVD, the general eigenproblem) check their inputs and agree on every target.
+import std.linalg
+import std.numpy
+
+fn gen(n: Int, seed: Int, scale: F64) -> Array[F64] {
+  let mut out: Array[F64] = []
+  let mut x = seed
+  for _ in 0..<n * n {
+    x = (x * 1103515245 + 12345) % 2147483648
+    out = out.push(((x / 65536) % 2001 - 1000).to_f64() / 100.0 * scale)
+  }
+  out
+}
+
+fn main() effects { Console } {
+  println(Linear.solve([2, 2], [4.0, 1.0, 2.0, 3.0], [2], [1.0, 2.0]))
+  println(Linear.solve([2, 2], [4.0, 1.0, 2.0, 3.0], [2, 2], [1.0, 2.0, 3.0, 4.0]))
+  println(Linear.solve([2, 2], [1.0, 2.0, 2.0, 4.0], [2], [1.0, 2.0]))
+  println(Linear.solve([3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3], [1.0, 2.0, 3.0]))
+  println(Linear.least_squares([3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3], [1.0, 2.0, 2.0]))
+  println(Linear.least_squares([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2], [1.0, 2.0]))
+  println(Linear.solve([2], [1.0], [1], [1.0]))
+  println(Linear.solve([2, 2, 2], [1.0], [1], [1.0]))
+  println(Linear.solve([-1, 2], [1.0], [1], [1.0]))
+  println(Linear.solve([1, 1], [1.0 / 0.0], [1], [1.0]))
+  println(Linear.solve([1, 1], [1.0e308], [1], [1.0e-308]))
+  println(Linear.solve([1, 1], [1.0e-308], [1], [1.0e308]))
+  println(Linear.solve([2, 2], [0.0, 0.0, 0.0, 0.0], [2], [1.0, 2.0]))
+  println(Linear.solve([2, 2], [1.0, 2.0, 3.0, 4.0], [2, 0], []))
+  println(Linear.solve([0, 0], [], [0], []))
+  println(Linear.svd(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))
+  println(Linear.svd(3, 1, [1.0, -2.0, 2.0]))
+  println(Linear.svd(0, 1, []))
+  println(Linear.svd(2, 2, [1.0]))
+  println(Linear.svd(-1, 2, [1.0]))
+  println(Linear.svd(1, 262145, [1.0]))
+  println(Linear.svd(2, 2, [0.0, 0.0, 0.0, 0.0]))
+  let m = linalg.from_rows([[1.0, 2.0], [3.0, 4.0], [5.0, 6.5]]).unwrap()
+  println(linalg.svd(m).map(fn(f: linalg.SvdFactor) { f.s }))
+  println(linalg.rank(m))
+  println(linalg.cond(m))
+  println(linalg.pinv(m).map(fn(p: linalg.Matrix) { p.to_string() }))
+  println(numpy.least_squares(numpy.array([1.0, 1.0, 1.0, 2.0, 1.0, 3.0], [3, 2]).unwrap(), numpy.array([1.0, 2.0, 2.0], [3]).unwrap()).map(fn(x: numpy.NDArray) { x.to_string() }))
+  let a = numpy.array([3.0, 1.0, 1.0, 2.0], [2, 2]).unwrap()
+  let b = numpy.array([9.0, 8.0], [2]).unwrap()
+  println(numpy.solve(a, b).map(fn(x: numpy.NDArray) { x.to_string() }))
+  eigen()
+}
+
+fn eigen() effects { Console } {
+  for n in [1, 2, 3, 5, 8] {
+    for seed in [1, 2] {
+      for scale in [1.0, 1.0e-200, 1.0e200] {
+        println(Linear.eig(n, gen(n, seed * 31 + n, scale), true).map(fn(t: (Array[F64], Array[F64], Array[F64], Array[F64])) { (t.0.iter().map(fn(x: F64) { x / scale }).collect(), t.1.iter().map(fn(x: F64) { x / scale }).collect(), t.2, t.3) }))
+        println(Linear.eig(n, gen(n, seed * 31 + n, scale), false).map(fn(t: (Array[F64], Array[F64], Array[F64], Array[F64])) { t.2.len() + t.3.len() }))
+      }
+    }
+  }
+  let specials = [
+    [0.0, -1.0, 1.0, 0.0],
+    [1.0, 1.0, 0.0, 1.0],
+    [0.0, 0.0, 0.0, 0.0],
+    [2.0, 0.0, 0.0, 2.0],
+    [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+    [0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+    [1.0, 1.0e10, 1.0e-10, 1.0],
+    [4.0, -2.0, 1.0, 1.0],
+    [1.0, -1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 2.0, -3.0, 0.0, 0.0, 3.0, 2.0],
+    [-0.0, 0.0, 0.0, -0.0],
+  ]
+  for m in specials {
+    let n = if m.len() == 4 { 2 } else { if m.len() == 9 { 3 } else { 4 } }
+    println(Linear.eig(n, m, true))
+  }
+  println(Linear.eig(2, [1.0, 2.0, 3.0], true))
+  println(Linear.eig(0, [], true))
+  println(Linear.eig(-1, [], true))
+  println(Linear.eig(1, [1.0 / 0.0], true))
+  println(Linear.eig(2, [1.0e308, 1.0e308, -1.0e308, 1.0e308], true))
+  let n = 24
+  println(Linear.eig(n, gen(n, 9, 1.0), true).map(fn(t: (Array[F64], Array[F64], Array[F64], Array[F64])) { t.0 }))
+}
