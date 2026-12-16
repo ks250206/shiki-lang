@@ -1,0 +1,54 @@
+// Calendar dates, RFC 3339 parsing and zone-aware formatting, resolution
+// and parsing over the bundled IANA rules agree on every target: DST gaps
+// and folds, half-hour and 45-minute offsets, far-future POSIX rules,
+// unknown zone names and the year 0..9999 range.
+import std.time
+
+fn show(r: Result[time.Local, String]) -> String {
+  match r {
+    Ok(time.Gap) => "gap"
+    Ok(time.Unique(t)) => "unique " + t.millis.to_string()
+    Ok(time.Fold(a, b)) => "fold " + a.millis.to_string() + " " + b.millis.to_string()
+    Err(e) => "error: " + e
+  }
+}
+
+fn main() effects { Console } {
+  let ds = ["2024-02-29", "2023-02-29", "2023-13-01", "2023-00-10", "0000-01-01", "9999-12-31", "2023/01/01", "2023-1-1", "+002023-01", "２０２３-01-01", "1900-02-29", "2000-02-29", "2023-W01-1", "  23-01-01"]
+  for d in ds {
+    println(d + " " + time.date(d).map(fn(x: time.Date) { x.to_string() }).to_string())
+  }
+  let ps = ["2024-02-29T12:00:00Z", "2023-01-01T24:00:00Z", "2023-01-01T23:59:60Z", "2023-01-01T23:59:59+23:59", "2023-01-01T23:59:59+24:00", "2023-01-01T23:59:59-00:00", "2023-01-01t23:59:59z", "2023-01-01T23:59:59.Z", "0000-01-01T00:00:00-01:00", "9999-12-31T00:00:00+02:00", "1969-12-31T23:59:59.999999999Z", "2023-01-01T00:00:00.5+05:30", "2023-01-01T00:00:00", "2023-01-01 00:00:00Z"]
+  for p in ps {
+    println(p + " " + time.parse(p).map(fn(t: time.Timestamp) { t.millis }).to_string())
+  }
+  let zones = ["UTC", "utc", "Asia/Tokyo", "asia/tokyo", "America/New_York", "Europe/Dublin", "Australia/Lord_Howe", "Asia/Kolkata", "Pacific/Chatham", "America/St_Johns", "Africa/Casablanca", "Antarctica/Troll", "EST5EDT", "Etc/GMT+5", "Etc/GMT-14", "Africa/Monrovia", "America/Sao_Paulo", "Europe/London", "Pacific/Kiritimati", "Nowhere/Zone", "", "Asia/Tokyo ", "+09:00", "../etc/passwd"]
+  let stamps = [-62167219200000, -2208988800001, -1, 0, 1710053999999, 1710054000000, 1730613599000, 1730613600000, 1711846799000, 1711846800000, 1721060699041, 4102444800000, 32503680000000, 253402207200999]
+  for z in zones {
+    let mut line = z + ":"
+    for ms in stamps {
+      let t = time.from_millis(ms).unwrap()
+      line = line + " " + t.format_with("%F %T%.3f %z %Z %a %j", z).unwrap_or("-")
+    }
+    println(line)
+    println(time.from_millis(1721060699041).unwrap().format(z))
+    println(time.from_millis(1721060699041).unwrap().format_millis(z))
+  }
+  let locals = ["2024-03-10T02:30:00", "2024-11-03T01:30:00", "2024-03-31T01:30:00", "2024-10-27T01:30:00", "2024-04-07T02:15:00", "2024-07-15T12:00:00.123", "2024-13-01T00:00:00", "9999-12-31T23:59:59", "0000-01-01T00:00:00"]
+  for z in ["America/New_York", "Europe/London", "Australia/Lord_Howe", "Asia/Tokyo", "Unknown/Zone"] {
+    for l in locals {
+      println(z + " " + l + " " + show(time.resolve(l, z)))
+    }
+    println(show(time.date("2024-03-10").unwrap().at_midnight(z)))
+  }
+  println(show(time.date("2024-09-08").unwrap().at_midnight("America/Santiago")))
+  println(show(time.date("2024-04-06").unwrap().at_midnight("America/Santiago")))
+  let t = time.parse("2024-12-31T23:30:00Z").unwrap()
+  for z in ["UTC", "Asia/Tokyo", "America/Los_Angeles"] {
+    println(t.to_date(z).map(fn(d: time.Date) { d.to_string() }))
+    println(t.parts_in_zone(z).map(fn(p: time.DateTimeParts) { (p.year, p.month, p.day, p.hour, p.minute) }))
+  }
+  for (text, pattern, zone) in [("2024-03-10 02:30", "%F %H:%M", "America/New_York"), ("2024-11-03 01:30", "%F %H:%M", "America/New_York"), ("2024-11-03 01:30 -0500", "%F %H:%M %z", "America/New_York"), ("31/12/2099 23:59", "%d/%m/%Y %H:%M", "Europe/Paris"), ("2100-03-28 02:30", "%F %H:%M", "Europe/Paris"), ("Sun 2024-07-14", "%a %F", "UTC"), ("Mon 2024-07-14", "%a %F", "UTC"), ("12:00 AM", "%I:%M %p", "UTC")] {
+    println(text + " " + show(time.parse_with(text, pattern, zone)))
+  }
+}

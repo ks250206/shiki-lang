@@ -1,0 +1,118 @@
+// Typed YAML decoding and encoding (ADR 0144, ADR 0172) agree on every
+// target: scalars, block and flow styles, quoting, tags, anchors, limits.
+struct Pair { name: String, n: Int }
+struct Q { a: Map[String, Int] }
+struct In { x: Int, s: String }
+struct Deep { a: Array[Array[In]], b: Array[Array[Array[Int]]], c: Map[String, Map[String, Array[String]]], d: Array[Map[String, String]], e: Option[In], f: Array[Option[Int]] }
+struct Loose { a: Option[Int] }
+fn main() effects { Console } {
+  typed()
+  documents()
+  numbers()
+  wide()
+  encode_text()
+  limits()
+}
+
+fn typed() effects { Console } {
+  for t in ["name: a\nn: 1\n", "name: a\nn: x\n", "name: [a\nn: 1", "name: a\n  n: 1\n", "{name: a, n: 1, z: 2}", "name: a\nname: b\nn: 1", "&a x", "- 1\n- 2", "", "---\nname: a\nn: 1\n...\n---\nname: b\nn: 2", "name: 'a\nn: 1", "name: \"\\q\"\nn: 1", "name: a\nn: 99999999999999999999\n", "name: a\nn: 1.5\n", "name: a\nn: .inf\n", "\tname: a"] {
+    let r: Result[Pair, String] = Yaml.decode(t)
+    println(r)
+  }
+}
+
+fn documents() effects { Console } {
+  let docs = ["", "---\n", "a: 1\n", "a: b\n  c\n\n  d\n", "a: 'line1\n  line2\n\n  line3'\n", "a: |+\n  lit\n\n\n", "a: |\n\n\n  late\n", "a: |\n  x", "- a\n-\n- c\n", "[a, b, c]", "[a: b, c]", "[]", "{a: b,}", "a: }\n", "\ta: b\n", "a: 'unclosed\n", "a: \"\\ud800\"\n", "a: `x\n", "%FOO bar\n---\na: b\n", "a: &x b\nc: *x\n", "a: !!float 1\n", "a: !foo bar\n", "a: !!seq [x]\n", "a: 1\na: 2\n", ": a\n", "'<<': x\n", "a: 1\n---\n", "--- |\n  x\n", "a: x\n  # c\n  y\n", "key with spaces: v\n", "a: - \n", "a: x:y\n", "a: {x:y}\n", "a: [- x]\n", "a:\n  b\nc: d\n", "a:\n    b: c\n  d: e\n", "a: あい\n名前: 値\n", "a: b\u{feff}\n", "a: b\u{1}\n", "a: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]\n", "k:\n  k:\n    k:\n      k:\n        k:\n          k:\n            k:\n              k:\n                k:\n                  k:\n                    k:\n                      k:\n                        k:\n                          k:\n                            k:\n                              k:\n                                k:\n                                  k:\n                                    k:\n                                      k:\n                                        k:\n                                          k:\n                                            k:\n                                              k:\n                                                k:\n                                                  k:\n                                                    k:\n                                                      k:\n                                                        k:\n                                                          k:\n                                                            k:\n                                                              k:\n                                                                k:\n                                                                  k:\n                                                                    k:\n                                                                      k:\n                                                                        k:\n                                                                          k:\n                                                                            k:\n                                                                              k:\n                                                                                k:\n                                                                                  k:\n                                                                                    k:\n                                                                                      k:\n                                                                                        k:\n                                                                                          k:\n                                                                                            k:\n                                                                                              k:\n                                                                                                k:\n                                                                                                  k:\n", "a: {b\n", "a: >1\n  x\n", "a: |#c\n  x\n", "a: \"a\\\n\n  b\"\n", "a:\n", "a: Null\n", "'x'\n", "a\nb: c\n", "a: b\n- c\n", "a: !x &y z\n", "a: {? b}\n", "a: 'multi\n\n\n  line'\n", "a: x\t\n", "a: b\n...\n---\nc: d\n", "--- !!map\na: b\n"]
+  for t in docs {
+    let r0: Result[Map[String, String], String] = Yaml.decode(t)
+    let r1: Result[Array[String], String] = Yaml.decode(t)
+    let r2: Result[Map[String, Option[String]], String] = Yaml.decode(t)
+    println(r0)
+    println(r2)
+    println(r1.is_ok())
+  }
+}
+
+fn numbers() effects { Console } {
+  let docs = ["- 0\n", "- +1\n", "- -0123\n", "- +0x10\n", "- 0B11\n", "- 1_000\n", "- 0x_1\n", "- 18446744073709551615\n", "- 340282366920938463463374607431768211455\n", "- 1.5\n", "- 5.\n", "- 1e-3\n", "- -1e999\n", "- 1.5_0\n", "- .Inf\n", "- -.nan\n", "- NaN\n", "- True\n", "- yes\n", "- Y\n", "- on\n", "- ~\n", "- nULL\n", "- 0.0.1\n", "- '1'\n", "- !!float 1\n", "- !!bool x\n", "- &a 1\n", "- 0e0\n", "- 1.7976931348623157e308\n", "- -\n", "[1]", "[0123]"]
+  for t in docs {
+    let r0: Result[Array[F64], String] = Yaml.decode(t)
+    let r1: Result[Array[Int], String] = Yaml.decode(t)
+    let r2: Result[Array[Bool], String] = Yaml.decode(t)
+    let r3: Result[Array[String], String] = Yaml.decode(t)
+    println((r0, r1, r2, r3))
+  }
+}
+
+fn wide() effects { Console } {
+  let a: Result[Array[String], String] = Yaml.decode("18446744073709551616")
+  println(a)
+  let b: Result[Array[Array[String]], String] = Yaml.decode("- 18446744073709551616")
+  println(b)
+  let c: Result[Array[Array[String]], String] = Yaml.decode("- a\n- -99999999999999999999")
+  println(c)
+  let d: Result[Map[String, Map[String, String]], String] = Yaml.decode("x:\n  y: '1'\nz: 0x123456789abcdef0123")
+  println(d)
+  let e: Result[Array[Int], String] = Yaml.decode("[1, 18446744073709551616]")
+  println(e)
+  let f: Result[Map[String, Array[Int]], String] = Yaml.decode("k: [18446744073709551615]")
+  println(f)
+  let g: Result[(Int, Array[String]), String] = Yaml.decode("[1, 99999999999999999999]")
+  println(g)
+  let h: Result[Array[Array[String]], String] = Yaml.decode("- [a]\n- {k: 99999999999999999999}")
+  println(h)
+}
+
+fn encode_text() effects { Console } {
+  let long = "word ".repeat(30)
+  let strs = ["", "plain", "a b", "a: b", "a:b", "a #b", "a#b", "#x", "-", ".", "#", "- x", "-x", "?", "? x", "?x", ":x", "x:", "x: ", "'q'", "\"q\"", "[x]", "{x}", "a,b", "a[b]", "&a", "*a", "!a", "|a", ">a", "%a", "@a", "`a", "yes", "No", "ON", "off", "y", "n", "true", "False", "null", "NULL", "~", "1", "-1", "+1", "1.5", "1e5", "0x1F", "0o17", "0b101", "1_000", "1__0", ".", ".inf", "-.INF", ".nan", "nan", "inf", "1:30", "01:30", "1:30.5", "2001-12-14", "2001-12-14t21:59:43.10-05:00", "2001-12-14 21:59:43.10 -5", "<<", "=", "---", "--- x", "...", "---x", " lead", "trail ", "tab\tin", "nl\n", "a\nb", "a\n\nb\n\n", "\n", "\n\n", "  indented\nx", "\nfirst empty", "cr\r\nx", "ctl\u{1}", "del\u{7f}", "nel\u{85}", "ls\u{2028}", "bom\u{feff}", "é", "😀", "\\", "back\\slash", "q\"uote", long, long + "x", "x".repeat(100), "a ".repeat(50) + "b".repeat(90) + " c", "  " + long, long + "\nnext", "a  b ".repeat(20), "1.", "1.2.3", "0.5e", "+.5", "-", "--", "0", "007", "0x", "1e", "1E+5", "12:34:56", "1_2:3"]
+  for s in strs {
+    print(Yaml.encode(s).unwrap())
+    print(Yaml.encode([s]).unwrap())
+    print(Yaml.encode(Map.new().insert(s, s)).unwrap())
+    print(Yaml.encode(Map.new().insert("k", Map.new().insert("j", [s]))).unwrap())
+  }
+  let d = Deep { a: [[In { x: 1, s: "a\nb" }, In { x: 2, s: "" }], []], b: [[[1, 2], []], [[3]]], c: Map.new().insert("m", Map.new().insert("n", ["x", "multi\nline"])).insert("e", Map.new().insert("z", []).remove("z")), d: [Map.new().insert("k", "v").insert("k2", "long\ntext"), Map.new().insert("q", "w").remove("q")], e: Some(In { x: 5, s: "  sp\nx" }), f: [Some(1), None] }
+  print(Yaml.encode(d).unwrap())
+  print(Yaml.encode([d]).unwrap())
+  print(Yaml.encode(Map.new().insert("x", [d])).unwrap())
+  print(Yaml.encode(Map.new().insert("a", 1).remove("a")).unwrap())
+  let empty: Array[Int] = []
+  print(Yaml.encode(empty).unwrap())
+  let none: Option[Int] = None
+  print(Yaml.encode(none).unwrap())
+  print(Yaml.encode([1.0, -0.0, 0.5, 1.0e-5, 1.0e-6, 1.0e15, 1.0e16, 123.456, 5.0e-324, 1.7976931348623157e308]).unwrap())
+  print(Yaml.encode(true).unwrap())
+  print(Yaml.encode(-42).unwrap())
+}
+
+fn limits() effects { Console } {
+  for n in [79, 80, 81] {
+    let arr = "a = " + "[".repeat(n) + "]".repeat(n)
+    let r: Result[Loose, String] = Toml.decode(arr)
+    println(n.to_string() + " " + r.to_string())
+    let tab = "a = " + "{b = ".repeat(n) + "1" + "}".repeat(n)
+    let t: Result[Loose, String] = Toml.decode(tab)
+    println(n.to_string() + " " + t.to_string())
+    let y = "[".repeat(n) + "]".repeat(n)
+    let v: Result[Array[Int], String] = Yaml.decode(y)
+    println(n.to_string() + " " + v.to_string())
+  }
+  for n in [47, 48] {
+    let y = "a: " + "[".repeat(n) + "]".repeat(n)
+    let v: Result[Map[String, Array[Int]], String] = Yaml.decode(y)
+    println(n.to_string() + " " + v.to_string())
+  }
+  let mb = "x".repeat(1048576)
+  let big = mb + mb + mb + mb
+  let r: Result[String, String] = Yaml.decode(big)
+  println(r.map(fn(s: String) -> Int { s.len() }))
+  let r2: Result[String, String] = Yaml.decode(big + "x")
+  println(r2.map(fn(s: String) -> Int { s.len() }))
+  println(Yaml.encode(big).map(fn(s: String) -> Int { s.len() }))
+  println(Toml.encode(Map.new().insert("k", big)).map(fn(s: String) -> Int { s.len() }))
+  let bomb = "a: &a [x, x, x, x, x, x, x, x, x, x]\nb: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\nc: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\nd: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]\ne: [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]\n"
+  let w: Result[Map[String, Array[String]], String] = Yaml.decode(bomb)
+  println(w.is_ok())
+  println(w)
+}

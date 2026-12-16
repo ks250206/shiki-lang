@@ -1,0 +1,99 @@
+// Regex semantics follow the interpreter's engine on every target: empty
+// matches, captures in repetitions, case folding, verbose mode, CRLF mode,
+// Unicode properties, nesting and size limits, templates and byte mode.
+// The sizes stay far from the limit, whose exact place depends on the
+// pointer width of the target (javascript.rs checks it on 64-bit hosts).
+import std.regex
+
+fn caps(p: String, s: String) effects { Console } {
+  println(p + " ~ " + s.to_string() + " => " + regex.captures_all(p, s).to_string() + " " + regex.find_all(p, s).to_string())
+}
+
+fn main() effects { Console } {
+  println(regex.captures("(a){0}", "a"))
+  println(regex.captures("(a){0}(b)", "b"))
+  println(regex.capture("(a){0}", "a", 1))
+  println(regex.capture_named("(?<x>a){0}(b)", "b", "x"))
+  println(regex.replace_expand("(?<x>a){0}(b)", "b", "[$x]"))
+  println(regex.captures("(?:(a)|b)+", "ab"))
+  println(regex.captures("(|a)?", "a"))
+  println(regex.captures("(\\b)*", "a"))
+  println(regex.captures("(a*)*", "b"))
+  println(regex.captures("(a*)?", "b"))
+  println(regex.find_all("a*", "baaa"))
+  println(regex.find_all("", "日本"))
+  println(regex.split("", "日本"))
+  println(regex.find_all("(?i)ſ", "sSſ"))
+  println(regex.find_all("(?i)k", "kKK"))
+  println(regex.find_all("(?i-u)k", "kKK"))
+  println(regex.find_all("\\w+", "héllo wörld_1 ٣"))
+  println(regex.is_match("(?-u:é)", "é"))
+  println(regex.is_match("(?-u:\\xe9)", "é"))
+  println(regex.is_match("(?-u:.)", "é"))
+  for p in ["(|a)+", "(a*)*", "(a|)*", "(a|)+?", "(?:a?)+?", "(?:(a)|b)+", "(a)*?b", "(a?)*", "(a?){2,3}", "(?:(a)|(b))*", "(a*){2}", "(a|ab)(c|bcd)(d*)", "(\\b)*", "(?:x*)*y", "((a)|b)*", "(a|b|)+", "(?U)(a+)(a*)", "(?:(?:(a)|b)c)*"] {
+    for s in ["", "a", "ab", "aab", "abcd", "bab", "aaa"] { caps(p, s) }
+  }
+  for p in ["a(?i)b", "(?i:k)K", "(?i)[a-z]x(?-i)Y", "(?i-u)k", "(?i)[[:^lower:]]", "(?i)\\p{Lu}", "(?i)[^k]", "(?i)ς", "(?i)Σ+", "x(?i)σ", "(?i)é", "(?i)ǅ", "(?i)[k-l]", "a(?i:[a-c&&b-z])", "(?i)[\\w--\\d]", "(?i)\\W", "(?i)ß"] {
+    caps(p, "abAB kK\u{212A} xyY XYY σςΣ Éé ǄǅǆDŽ ßẞ ſsS 1_")
+  }
+  for p in ["(?x) a b # comment\n c", "(?x)[ a b ]", "(?x)a{ 2 }", "a{ 2 }", "a{2 }", "(?x)\\x{ 4 1 }", "(?x)[a - c]", "(?x)a#b\nc", "(?x: a b ) c", "(?x)(?-x: a b)", "(?x)a\\ b", "(?x)\\p{ Greek }", "(?x)[[:alpha:]-]"] {
+    caps(p, "aaabc a bc ab Abc a-c αβ")
+  }
+  for p in ["(?mR)^", "(?mR)$", "(?R).", "(?m)^", "(?m)$", "(?sR).", "(?mR)^.+$", "\\A.", ".\\z", "(?m)\\Ax"] {
+    caps(p, "a\r\nb\rc\n\nd")
+  }
+  let deep = "(".repeat(63) + "a" + ")".repeat(63)
+  let deeper = "(".repeat(64) + "a" + ")".repeat(64)
+  println(regex.is_match(deep, "a"))
+  println(regex.is_match(deeper, "a"))
+  println(regex.is_match("[" + "[".repeat(62) + "a" + "]".repeat(63), "a"))
+  println(regex.is_match("[" + "[".repeat(63) + "a" + "]".repeat(64), "a"))
+  for p in ["\\w{10}", "\\w{100}", "a{16000}", "a{100000}", ".{500}", ".{5000}", "a{4294967295}", "a{4294967296}", "\\b{100000}", "(?:){1000000000}", "\\pL{12}", "\\pL{100}", "a{1000}{15}", "a{1000}{100}"] {
+    println(p + " " + regex.is_match(p, "x").to_string())
+  }
+  println(regex.is_match("a".repeat(1024), "a"))
+  println(regex.is_match("a".repeat(1025), "a"))
+  println(regex.is_match("é".repeat(512), "a"))
+  println(regex.is_match("é".repeat(513), "a"))
+  for p in ["\\p{Greek}", "\\p{sc=Greek}", "\\p{Script_Extensions=Greek}", "\\p{isGreek}", "\\p{L}", "\\p{letter}", "\\p{Lu}", "\\p{gc:Lu}", "\\p{General Category=Lu}", "\\p{Alpha}", "\\p{XID_Start}", "\\p{cf}", "\\p{sc}", "\\p{lc}", "\\p{Script}", "\\p{foo}", "\\P{Any}", "\\p{Any}", "\\p{Assigned}", "\\p{ascii}", "\\p{isc}", "\\pC", "\\p{Greek!=Latin}", "\\p{sc!=Greek}", "\\pZ", "\\p{  l u  }", "\\p{Hira}", "\\p{scx=Hira}", "\\P{ L }", "\\p{Emoji_Presentation}", "\\p{Changes_When_NFKC_Casefolded}", "\\p{Decimal_Number}", "\\p{nd}", "\\p{WSpace}", "\\p{space}", "\\pL{2}"] {
+    caps(p, "aΩ Ab1 ア あ 漢 😀\u{200D}")
+  }
+  println(regex.escape("a.b*c?d+e(f)g[h]i{j}k|l^m$n#o&p-q~r\\s t 日本"))
+  println(regex.escape(""))
+  for t in ["$1x", "${1}x", "$$", "${name}", "${+1}", "$99", "${", "$", "$name", "$0", "${0}", "a$", "$-", "${2}${1}", "$1$2", "${name}${missing}", "$١"] {
+    println(t + " -> " + regex.replace_all_expand("(?<name>\\w)(\\d)?", "a1 b2 c", t).to_string())
+  }
+  println(regex.capture("(a)(b)?", "a", 2))
+  println(regex.capture("(a)(b)?", "a", 3))
+  println(regex.capture("(a)(b)?", "a", -1))
+  println(regex.capture("(a)(b)?", "a", 0))
+  println(regex.capture_named("(?P<x>a)(?<y.z[0]>b)?", "ab", "y.z[0]"))
+  println(regex.capture_named("(?P<x>a)", "ab", "z"))
+  println(regex.capture_named("(?P<x>a)(?P<x>b)", "ab", "x"))
+  println(regex.find_span("日本(語)", "これは日本語です"))
+  println(regex.find_all_spans("\\b\\w+\\b", "Grüße, 世界! x_1"))
+  println(regex.replace("(\\d+)", "a12b34", "[$1]"))
+  println(regex.replace_all("", "日本", "-"))
+  println(regex.replace_expand("(\\d+)", "a12b34", "[$1]"))
+  println(regex.replace_all_with("(\\w)(\\d)?", "a1 b c3", fn(g: Array[Option[String]]) -> String { g.to_string() }))
+  println(regex.split(",", ",a,,b,"))
+  println(regex.split("", ""))
+  println(regex.split("x*", "axbxxc"))
+  println(regex.find("(?i)STRASSE", "straße strasse"))
+  println(regex.find_all("\\bé\\b", "é aé é"))
+  println(regex.find_all("(?-u)\\bé\\b", "é aé é"))
+  println(regex.find_all("(?-u:\\w)+", "aé_b"))
+  println(regex.find_all("[\\p{Greek}--\\p{Lu}]+", "αΒγΔ"))
+  println(regex.find_all("[[:word:]~~[:digit:]]+", "a1b2_"))
+  println(regex.find_all("\\x{1F600}|\\u{263A}|\\U0001F601|\\x41", "A😀☺😁"))
+  println(regex.find_all("[\\x{0}-\\x{7F}--\\w]+", "a+b-c"))
+  println(regex.find_all("\\<\\w+\\>", "one two"))
+  println(regex.find_all("\\b{start}\\w|\\w\\b{end}", "one two"))
+  println(regex.is_match("(?-u:é)", "é"))
+  println(regex.is_match("(?-u:\\x{e9})", "é"))
+  println(regex.is_match("(?-u)[é]", "é"))
+  println(regex.is_match("(?-u)\\W", "é"))
+  println(regex.is_match("(?-u)[^a]", "é"))
+  println(regex.is_match("(?-u)\\pL", "é"))
+  println(regex.find_all("(?-u)(?i)[a-c]+", "aBcK\u{212A}"))
+}

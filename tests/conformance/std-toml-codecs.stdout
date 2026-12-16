@@ -1,0 +1,284 @@
+Ok(Pair { n: 1, name: "a" })
+Err("TOML: string values must be quoted, expected literal string")
+Err("TOML: duplicate key")
+Err("TOML: invalid basic string, expected `\"`")
+Err("name: expected TOML table")
+Err("TOML: quote dates and times")
+Err("TOML: non-finite number")
+Err("TOML: u64 value was too large")
+Err("n: expected signed 64-bit integer")
+Err("TOML: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`")
+Err("name: expected TOML table")
+Err("TOML: unexpected key or value, expected newline, `#`")
+Err("TOML: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`")
+Ok(Pair { n: 31, name: "a" })
+Ok(Pair { n: 1000, name: "a" })
+Err("TOML: `_` may only go between digits, expected nothing")
+Err("TOML: duplicate key")
+Err("TOML: unclosed array, expected `]`")
+Ok(Pair { n: 1, name: "x" })
+Ok(Pair { n: 1, name: "a" })
+Err("unknown field \"x\"")
+Err("unknown field \"x\"")
+Ok(Pair { n: 1, name: "\u{1b}A" })
+Err("TOML: quote dates and times")
+Ok(Doc { a: Some(5), b: Some(1000), c: Some("raw\\n"), d: None, e: None, f: None, g: None })
+Ok(Doc { a: Some(15), b: Some(-0), c: Some("x y"), d: None, e: None, f: None, g: None })
+Ok(Doc { a: Some(3735928559), b: Some(602000000000000000000000), c: None, d: None, e: None, f: None, g: None })
+Err("TOML: radix must be lowercase, expected `0x`")
+Err("TOML: integers with a radix cannot be signed, expected nothing")
+Err("TOML: redundant integer number prefix, expected nothing")
+Err("TOML: integer number overflowed")
+Err("TOML: invalid binary number")
+Err("TOML: invalid octal number")
+Err("TOML: unexpected leading zero, expected nothing")
+Err("TOML: unexpected leading zero, expected nothing")
+Err("TOML: unexpected leading zero, expected nothing")
+Err("TOML: `_` may only go between digits, expected nothing")
+Err("TOML: `_` may only go between digits, expected nothing")
+Err("TOML: `_` may only go between digits, expected nothing")
+Ok(Doc { a: Some(9223372036854775807), b: None, c: None, d: None, e: None, f: None, g: None })
+Ok(Doc { a: Some(-9223372036854775808), b: None, c: None, d: None, e: None, f: None, g: None })
+Err("TOML: invalid type: integer `-9223372036854775809` as i128, expected any valid TOML value")
+Err("TOML: invalid type: integer `18446744073709551616` as i128, expected any valid TOML value")
+Err("TOML: integer number overflowed")
+Err("TOML: invalid type: integer `340282366920938463463374607431768211455` as u128, expected any valid TOML value")
+Err("TOML: floating-point number overflowed")
+Err("TOML: non-finite number")
+Err("TOML: non-finite number")
+Err("TOML: invalid float, expected `inf`")
+Err("TOML: invalid fraction, expected digits")
+Err("TOML: invalid mantissa, expected digits")
+Err("TOML: invalid fraction, expected digits")
+Err("TOML: invalid exponent, expected digits")
+Err("TOML: unexpected leading zero, expected nothing")
+Ok(Doc { a: None, b: Some(50000), c: None, d: None, e: None, f: None, g: None })
+Ok(Doc { a: None, b: Some(1000.01), c: None, d: None, e: None, f: None, g: None })
+Err("TOML: `_` may only go between digits, expected nothing")
+Err("TOML: redundant numeric sign, expected nothing")
+Err("TOML: redundant numeric sign, expected nothing")
+Err("TOML: invalid boolean, expected `true`")
+Err("TOML: invalid boolean, expected `true`")
+Ok(Doc { a: None, b: None, c: None, d: None, e: None, f: None, g: Some(false) })
+Ok(Doc { a: None, b: None, c: Some("a\tb"), d: None, e: None, f: None, g: None })
+Err("TOML: invalid basic string, expected non-double-quote visible characters, `\\`")
+Err("TOML: unexpected key or value, expected newline, `#`")
+Ok(Doc { a: None, b: None, c: Some("é😀"), d: None, e: None, f: None, g: None })
+Err("TOML: invalid value, expected unicode hexadecimal value")
+Err("TOML: too few unicode value digits, expected unicode hexadecimal value")
+Err("TOML: too few unicode value digits, expected unicode hexadecimal value")
+Ok(Doc { a: None, b: None, c: Some("a\""), d: None, e: None, f: None, g: None })
+Ok(Doc { a: None, b: None, c: Some("a'"), d: None, e: None, f: None, g: None })
+Err("TOML: invalid comment character, expected printable characters")
+Ok(Doc { a: None, b: None, c: Some("x"), d: None, e: None, f: None, g: None })
+Err("TOML: carriage return must be followed by newline, expected newline")
+Err("TOML: missing opening quote, expected `'''`")
+Err("TOML: missing opening quote, expected `\"`")
+Ok(Doc { a: None, b: None, c: None, d: Some([1, 2]), e: None, f: None, g: None })
+Err("TOML: extra comma in array, expected value")
+Err("TOML: string values must be quoted, expected literal string")
+Err("TOML: unexpected `=` in array, expected value, `]`")
+Ok(Doc { a: None, b: None, c: None, d: Some([1, 2]), e: None, f: None, g: None })
+Err("d: expected TOML table")
+Err("TOML: missing array opening, expected `[`")
+Err("TOML: missing inline table opening, expected `{`")
+Ok(Doc { a: None, b: None, c: None, d: None, e: Some(Inner { s: "q", x: 1 }), f: None, g: None })
+Err("TOML: extra assignment between key-value pairs, expected `,`")
+Err("TOML: duplicate key")
+Err("TOML: invalid literal string, expected `'`")
+Err("TOML: invalid literal string, expected `'`")
+Err("TOML: extra comma in inline table, expected key")
+Err("TOML: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`")
+Ok(Doc { a: None, b: None, c: None, d: None, e: Some(Inner { s: "a", x: 1 }), f: None, g: None })
+Err("TOML: duplicate key")
+Err("e: unknown field \"e\"")
+Err("TOML: duplicate key")
+Err("TOML: unclosed table, expected `]`")
+Ok(Doc { a: None, b: None, c: None, d: None, e: None, f: Some([Inner { s: "a", x: 1 }, Inner { s: "b", x: 2 }]), g: None })
+Err("TOML: unclosed array table, expected `]`")
+Err("TOML: duplicate key")
+Err("e: x: expected TOML table")
+Ok(Doc { a: None, b: None, c: None, d: None, e: Some(Inner { s: "t", x: 1 }), f: None, g: None })
+Err("e: unknown field \"sub\"")
+Err("a: expected TOML table")
+Err("e: unknown field \"y\"")
+Ok(Doc { a: Some(1), b: None, c: None, d: None, e: None, f: None, g: None })
+Ok(Doc { a: Some(1), b: None, c: None, d: None, e: None, f: None, g: None })
+Err("TOML: keys cannot be multi-line basic strings, expected basic string, literal string")
+Err("TOML: key with no value, expected `=`")
+Err("a: expected TOML table")
+Err("unknown field \"1979-05-27\"")
+Err("TOML: quote dates and times")
+Err("TOML: invalid date, expected month between 01 and 12")
+Err("TOML: invalid date, expected day between 01 and 28")
+Err("TOML: quote dates and times")
+Err("TOML: invalid time, expected a two-digit hour (HH)")
+Err("TOML: invalid offset, expected hours between 00 and 23")
+Err("TOML: quote dates and times")
+Err("TOML: invalid date-time, expected `T` between date and time")
+Err("TOML: invalid time, expected hour between 00 and 23")
+Ok(Doc { a: None, b: None, c: None, d: None, e: None, f: None, g: None })
+Ok(Doc { a: None, b: None, c: None, d: None, e: None, f: None, g: None })
+Ok(Doc { a: Some(1), b: None, c: None, d: None, e: None, f: None, g: None })
+Err("TOML: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`")
+Err("TOML: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`")
+Err("TOML: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`")
+Err("TOML: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`")
+Err("TOML: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`")
+Err("TOML: string values must be quoted, expected literal string")
+Err("TOML: unexpected key or value, expected newline, `#`")
+Err("TOML: invalid key-value pair, expected key")
+Err("a: expected signed 64-bit integer")
+Err("TOML: unexpected key or value, expected newline, `#`")
+b = true
+e = [[1], []]
+emp = []
+f = 1.0
+g = 1500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.0
+h = -0.0
+name = """
+a"b\\c
+d\te'\u007Fé\u0001"""
+o = 5
+q = "it's"
+t = [1, "z"]
+xs = [1, -2]
+
+[inner]
+s = """
+multi
+line"""
+x = 3
+
+[k]
+"" = 1
+-_ = 4
+"a.b" = 3
+"é" = 2
+
+[m]
+c = []
+
+[[m."a b"]]
+s = "p"
+x = 1
+
+[[ys]]
+s = ""
+x = 1
+
+[[ys]]
+s = "'"
+x = 2
+
+----
+true
+Err("unsupported array type")
+Err("unsupported f64 type")
+Ok("x = [0.0000001, 10000000000000000.0, 0.1, 100.0, 1000000000000000.0, 12345678.9, -0.0]\n")
+k = ""
+
+k = "plain"
+
+k = "a b"
+
+k = "a:b/c.d"
+
+k = "it's"
+
+k = 'say "hi"'
+
+k = """both ' and """"
+
+k = "'''"
+
+k = '"""'
+
+k = """
+line1
+line2"""
+
+k = """
+line1
+it's "q""""
+
+k = "tab\there"
+
+k = 'back\slash'
+
+k = "ctl\u0001"
+
+k = """
+cr\r
+lf"""
+
+k = "é ü"
+
+k = "😀"
+
+k = "a b"
+
+k = "''"
+
+k = """
+x
+"""
+
+k = """
+
+"""
+
+k = """
+""\"
+'''"""
+
+k = "a\u007F"
+
+k = '""'
+
+k = '''
+''
+""""'''
+
+k = """
+x'''y
+"""
+
+"" = 1
+
+a = 1
+
+a-b_c = 1
+
+1 = 1
+
+"a b" = 1
+
+"it's" = 1
+
+'q"' = 1
+
+"both'\"" = 1
+
+"é" = 1
+
+"tab\t" = 1
+
+"nl\n" = 1
+
+'back\' = 1
+
+[a.b]
+c = 1
+
+[a.b]
+
+x = [1.0, 0.5, 100000000000000000000.0, 0.00000000000000000001, 123456789012345680000.0, 0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005]
+
+x = [[{ a = 1 }]]
+
+[[x]]
+
+[[x.a]]
+b = 1
+

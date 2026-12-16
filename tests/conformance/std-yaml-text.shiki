@@ -1,5 +1,4 @@
 // YAML reads a plain scalar as text where the type expects String (ADR 0144).
-// Not part of the JavaScript fixture list: Yaml.decode is SHK-B001 there.
 struct Conf {
   name: String,
   code: String,

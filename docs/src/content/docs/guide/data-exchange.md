@@ -281,6 +281,6 @@ struct Reading {
 
 ## 対応範囲
 
-変換部分は Playground、CLI のインタプリタ、ネイティブ、Wasm、JavaScript の各ターゲットで共通です。JavaScript ターゲットは `Toml` と `Yaml` に対応していません。ファイルを使うサンプル全体は CLI のインタプリタで実行します。`Csv.decode_options` などのオプション付きの変換も同じです。`csv.open` などのファイルの逐次読み込みは、`fs.open_lines` と同じく CLI のインタプリタで実行します。詳細は [ADR 0112](https://github.com/ks250206/shiki-lang/blob/main/specification/0112-unified-serde-attributes.md)、[ADR 0079](https://github.com/ks250206/shiki-lang/blob/main/specification/0079-csv-stream.md)、[ADR 0078](https://github.com/ks250206/shiki-lang/blob/main/specification/0078-json-codec.md) を参照してください。
+変換部分は Playground、CLI のインタプリタ、ネイティブ、Wasm、JavaScript の各ターゲットで共通です。ファイルを使うサンプル全体は CLI のインタプリタで実行します。`Csv.decode_options` などのオプション付きの変換も同じです。`csv.open` などのファイルの逐次読み込みは、`fs.open_lines` と同じく CLI のインタプリタで実行します。詳細は [ADR 0112](https://github.com/ks250206/shiki-lang/blob/main/specification/0112-unified-serde-attributes.md)、[ADR 0079](https://github.com/ks250206/shiki-lang/blob/main/specification/0079-csv-stream.md)、[ADR 0078](https://github.com/ks250206/shiki-lang/blob/main/specification/0078-json-codec.md) を参照してください。
 
 入出力は各 4 MiB までです。読み込み時は JSON の値や CSV のセル数にも上限があります。具体化済みの型を使ってください。再帰型、二重の `Option`、関数、非 `String` キーの `Map`、`newtype` の直接変換には対応していません（カスタム変換には `@serde(with = ...)` を使用できます）。制約付きの型を作るときは基底型に読み込み、`try_from` を呼びます。

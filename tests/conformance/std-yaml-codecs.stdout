@@ -1,0 +1,1145 @@
+Ok(Pair { n: 1, name: "a" })
+Err("n: expected decimal digits")
+Err("YAML: error: line 1 column 7: expected string scalar\n --> <input>:1:7\n  |\n1 | name: [a\n  |       ^ expected string scalar\n2 | n: 1\n  |")
+Err("YAML: error: line 2 column 4: mapping values are not allowed in this context\n --> <input>:2:4\n  |\n1 | name: a\n2 |   n: 1\n  |    ^ mapping values are not allowed in this context")
+Err("unknown field \"z\"")
+Err("YAML: error: line 2 column 1: duplicate mapping key: name, set DuplicateKeyPolicy in Options if acceptable\n --> <input>:2:1\n  |\n1 | name: a\n2 | name: b\n  | ^ duplicate mapping key: name, set DuplicateKeyPolicy in Options if acceptable\n3 | n: 1\n  |")
+Err("YAML: error: line 1 column 4: budget breached: Anchors { anchors: 1 }\n --> <input>:1:4\n  |\n1 | &a x\n  |    ^ budget breached: Anchors { anchors: 1 }")
+Err("expected '{'")
+Err("expected '{'")
+Err("YAML: error: line 5 column 1: budget breached: Documents { documents: 2 }\n --> <input>:5:1\n  |\n3 | n: 1\n4 | ...\n5 | ---\n  | ^ budget breached: Documents { documents: 2 }\n6 | name: b\n7 | n: 2\n  |")
+Err("YAML: error: line 1 column 7: unclosed quote\n --> <input>:1:7\n  |\n1 | name: 'a\n  |       ^ unclosed quote\n2 | n: 1\n  |")
+Err("YAML: error: line 1 column 7: while parsing a quoted scalar, found unknown escape character\n --> <input>:1:7\n  |\n1 | name: \"\\q\"\n  |       ^ while parsing a quoted scalar, found unknown escape character\n2 | n: 1\n  |")
+Err("YAML: error: line 2 column 4: JSON number out of range\n --> <input>:2:4\n  |\n1 | name: a\n2 | n: 99999999999999999999\n  |    ^ JSON number out of range")
+Err("n: expected signed 64-bit integer")
+Err("YAML: error: line 2 column 4: non-finite float `.inf` rejected by the configured policy\n --> <input>:2:4\n  |\n1 | name: a\n2 | n: .inf\n  |    ^ non-finite float `.inf` rejected by the configured policy")
+Err("missing field n")
+Err("expected '{'")
+Err("expected '{'")
+false
+Err("expected '{'")
+Err("expected '{'")
+false
+Ok(Map{"a": "1"})
+Ok(Map{"a": Some("1")})
+false
+Ok(Map{"a": "b c\nd"})
+Ok(Map{"a": Some("b c\nd")})
+false
+Ok(Map{"a": "line1 line2\nline3"})
+Ok(Map{"a": Some("line1 line2\nline3")})
+false
+Ok(Map{"a": "lit\n\n\n"})
+Ok(Map{"a": Some("lit\n\n\n")})
+false
+Ok(Map{"a": "\n\nlate\n"})
+Ok(Map{"a": Some("\n\nlate\n")})
+false
+Ok(Map{"a": "x\n"})
+Ok(Map{"a": Some("x\n")})
+false
+Err("expected '{'")
+Err("expected '{'")
+false
+Err("expected '{'")
+Err("expected '{'")
+true
+Err("expected '{'")
+Err("expected '{'")
+false
+Err("expected '{'")
+Err("expected '{'")
+true
+Ok(Map{"a": "b"})
+Ok(Map{"a": Some("b")})
+false
+Err("YAML: error: line 1 column 4: misplaced bracket\n --> <input>:1:4\n  |\n1 | a: }\n  |    ^ misplaced bracket")
+Err("YAML: error: line 1 column 4: misplaced bracket\n --> <input>:1:4\n  |\n1 | a: }\n  |    ^ misplaced bracket")
+false
+Ok(Map{"a": "b"})
+Ok(Map{"a": Some("b")})
+false
+Err("YAML: error: line 1 column 4: unclosed quote\n --> <input>:1:4\n  |\n1 | a: 'unclosed\n  |    ^ unclosed quote")
+Err("YAML: error: line 1 column 4: unclosed quote\n --> <input>:1:4\n  |\n1 | a: 'unclosed\n  |    ^ unclosed quote")
+false
+Err("YAML: error: line 1 column 4: while parsing a quoted scalar, found high surrogate without following low surrogate\n --> <input>:1:4\n  |\n1 | a: \"\\ud800\"\n  |    ^ while parsing a quoted scalar, found high surrogate without following low surrogate")
+Err("YAML: error: line 1 column 4: while parsing a quoted scalar, found high surrogate without following low surrogate\n --> <input>:1:4\n  |\n1 | a: \"\\ud800\"\n  |    ^ while parsing a quoted scalar, found high surrogate without following low surrogate")
+false
+Err("YAML: error: line 1 column 4: unexpected character: ``'\n --> <input>:1:4\n  |\n1 | a: `x\n  |    ^ unexpected character: ``'")
+Err("YAML: error: line 1 column 4: unexpected character: ``'\n --> <input>:1:4\n  |\n1 | a: `x\n  |    ^ unexpected character: ``'")
+false
+Ok(Map{"a": "b"})
+Ok(Map{"a": Some("b")})
+false
+Err("YAML: error: line 1 column 7: budget breached: Anchors { anchors: 1 }\n --> <input>:1:7\n  |\n1 | a: &x b\n  |       ^ budget breached: Anchors { anchors: 1 }\n2 | c: *x\n  |")
+Err("YAML: error: line 1 column 7: budget breached: Anchors { anchors: 1 }\n --> <input>:1:7\n  |\n1 | a: &x b\n  |       ^ budget breached: Anchors { anchors: 1 }\n2 | c: *x\n  |")
+false
+Err("YAML: error: line 1 column 12: cannot deserialize tagged scalar into string\n --> <input>:1:12\n  |\n1 | a: !!float 1\n  |            ^ cannot deserialize tagged scalar into string")
+Err("YAML: error: line 1 column 12: cannot deserialize tagged scalar into string\n --> <input>:1:12\n  |\n1 | a: !!float 1\n  |            ^ cannot deserialize tagged scalar into string")
+false
+Ok(Map{"a": "bar"})
+Ok(Map{"a": Some("bar")})
+false
+Err("YAML: error: line 1 column 10: expected string scalar\n --> <input>:1:10\n  |\n1 | a: !!seq [x]\n  |          ^ expected string scalar")
+Err("YAML: error: line 1 column 10: expected string scalar\n --> <input>:1:10\n  |\n1 | a: !!seq [x]\n  |          ^ expected string scalar")
+false
+Err("YAML: error: line 2 column 1: duplicate mapping key: a, set DuplicateKeyPolicy in Options if acceptable\n --> <input>:2:1\n  |\n1 | a: 1\n2 | a: 2\n  | ^ duplicate mapping key: a, set DuplicateKeyPolicy in Options if acceptable")
+Err("YAML: error: line 2 column 1: duplicate mapping key: a, set DuplicateKeyPolicy in Options if acceptable\n --> <input>:2:1\n  |\n1 | a: 1\n2 | a: 2\n  | ^ duplicate mapping key: a, set DuplicateKeyPolicy in Options if acceptable")
+false
+Err("YAML: error: line 1 column 1: cannot deserialize null into string; use Option<String>\n --> <input>:1:1\n  |\n1 | : a\n  | ^ cannot deserialize null into string; use Option<String>")
+Err("YAML: error: line 1 column 1: cannot deserialize null into string; use Option<String>\n --> <input>:1:1\n  |\n1 | : a\n  | ^ cannot deserialize null into string; use Option<String>")
+false
+Ok(Map{"<<": "x"})
+Ok(Map{"<<": Some("x")})
+false
+Err("YAML: error: line 2 column 1: budget breached: Documents { documents: 2 }\n --> <input>:2:1\n  |\n1 | a: 1\n2 | ---\n  | ^ budget breached: Documents { documents: 2 }")
+Err("YAML: error: line 2 column 1: budget breached: Documents { documents: 2 }\n --> <input>:2:1\n  |\n1 | a: 1\n2 | ---\n  | ^ budget breached: Documents { documents: 2 }")
+false
+Err("expected '{'")
+Err("expected '{'")
+false
+Err("YAML: error: line 3 column 3: while parsing a block mapping, did not find expected key\n --> <input>:3:3\n  |\n1 | a: x\n2 |   # c\n3 |   y\n  |   ^ while parsing a block mapping, did not find expected key")
+Err("YAML: error: line 3 column 3: while parsing a block mapping, did not find expected key\n --> <input>:3:3\n  |\n1 | a: x\n2 |   # c\n3 |   y\n  |   ^ while parsing a block mapping, did not find expected key")
+false
+Ok(Map{"key with spaces": "v"})
+Ok(Map{"key with spaces": Some("v")})
+false
+Err("YAML: error: line 1 column 4: block sequence entries are not allowed in this context\n --> <input>:1:4\n  |\n1 | a: - \n  |    ^ block sequence entries are not allowed in this context")
+Err("YAML: error: line 1 column 4: block sequence entries are not allowed in this context\n --> <input>:1:4\n  |\n1 | a: - \n  |    ^ block sequence entries are not allowed in this context")
+false
+Ok(Map{"a": "x:y"})
+Ok(Map{"a": Some("x:y")})
+false
+Err("YAML: error: line 1 column 4: expected string scalar\n --> <input>:1:4\n  |\n1 | a: {x:y}\n  |    ^ expected string scalar")
+Err("YAML: error: line 1 column 4: expected string scalar\n --> <input>:1:4\n  |\n1 | a: {x:y}\n  |    ^ expected string scalar")
+false
+Err("YAML: error: line 1 column 4: expected string scalar\n --> <input>:1:4\n  |\n1 | a: [- x]\n  |    ^ expected string scalar")
+Err("YAML: error: line 1 column 4: expected string scalar\n --> <input>:1:4\n  |\n1 | a: [- x]\n  |    ^ expected string scalar")
+false
+Ok(Map{"a": "b", "c": "d"})
+Ok(Map{"a": Some("b"), "c": Some("d")})
+false
+Err("YAML: error: line 2 column 5: expected string scalar\n --> <input>:2:5\n  |\n1 | a:\n2 |     b: c\n  |     ^ expected string scalar\n3 |   d: e\n  |")
+Err("YAML: error: line 2 column 5: expected string scalar\n --> <input>:2:5\n  |\n1 | a:\n2 |     b: c\n  |     ^ expected string scalar\n3 |   d: e\n  |")
+false
+Ok(Map{"a": "あい", "名前": "値"})
+Ok(Map{"a": Some("あい"), "名前": Some("値")})
+false
+Ok(Map{"a": "b﻿"})
+Ok(Map{"a": Some("b﻿")})
+false
+Err("YAML: error: line 1 column 4: unexpected character: `\\u{1}'\n --> <input>:1:4\n  |\n1 | a: b \n  |    ^ unexpected character: `\\u{1}'")
+Err("YAML: error: line 1 column 4: unexpected character: `\\u{1}'\n --> <input>:1:4\n  |\n1 | a: b \n  |    ^ unexpected character: `\\u{1}'")
+false
+Err("YAML: error: line 1 column 4: expected string scalar\n --> <input>:1:4\n  |\n1 | a: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18…\n  |    ^ expected string scalar")
+Err("YAML: error: line 1 column 4: expected string scalar\n --> <input>:1:4\n  |\n1 | a: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18…\n  |    ^ expected string scalar")
+false
+Err("YAML: error: line 2 column 3: expected string scalar\n --> <input>:2:3\n  |\n1 | k:\n2 |   k:\n  |   ^ expected string scalar\n3 |     k:\n4 |       k:\n  |")
+Err("YAML: error: line 2 column 3: expected string scalar\n --> <input>:2:3\n  |\n1 | k:\n2 |   k:\n  |   ^ expected string scalar\n3 |     k:\n4 |       k:\n  |")
+false
+Err("YAML: error: line 1 column 4: expected string scalar\n --> <input>:1:4\n  |\n1 | a: {b\n  |    ^ expected string scalar")
+Err("YAML: error: line 1 column 4: expected string scalar\n --> <input>:1:4\n  |\n1 | a: {b\n  |    ^ expected string scalar")
+false
+Ok(Map{"a": " x\n"})
+Ok(Map{"a": Some(" x\n")})
+false
+Err("YAML: error: line 1 column 5: comments must be separated from other tokens by whitespace\n --> <input>:1:5\n  |\n1 | a: |#c\n  |     ^ comments must be separated from other tokens by whitespace\n2 |   x\n  |")
+Err("YAML: error: line 1 column 5: comments must be separated from other tokens by whitespace\n --> <input>:1:5\n  |\n1 | a: |#c\n  |     ^ comments must be separated from other tokens by whitespace\n2 |   x\n  |")
+false
+Ok(Map{"a": "a\nb"})
+Ok(Map{"a": Some("a\nb")})
+false
+Err("a: expected a string, found null; quote the value to keep it as text")
+Ok(Map{"a": None})
+false
+Err("a: expected a string, found null; quote the value to keep it as text")
+Ok(Map{"a": None})
+false
+Err("expected '{'")
+Err("expected '{'")
+false
+Err("YAML: error: line 2 column 2: mapping values are not allowed in this context\n --> <input>:2:2\n  |\n1 | a\n2 | b: c\n  |  ^ mapping values are not allowed in this context")
+Err("YAML: error: line 2 column 2: mapping values are not allowed in this context\n --> <input>:2:2\n  |\n1 | a\n2 | b: c\n  |  ^ mapping values are not allowed in this context")
+false
+Err("YAML: error: line 2 column 3: while parsing a block mapping, did not find expected key\n --> <input>:2:3\n  |\n1 | a: b\n2 | - c\n  |   ^ while parsing a block mapping, did not find expected key")
+Err("YAML: error: line 2 column 3: while parsing a block mapping, did not find expected key\n --> <input>:2:3\n  |\n1 | a: b\n2 | - c\n  |   ^ while parsing a block mapping, did not find expected key")
+false
+Err("YAML: error: line 1 column 10: budget breached: Anchors { anchors: 1 }\n --> <input>:1:10\n  |\n1 | a: !x &y z\n  |          ^ budget breached: Anchors { anchors: 1 }")
+Err("YAML: error: line 1 column 10: budget breached: Anchors { anchors: 1 }\n --> <input>:1:10\n  |\n1 | a: !x &y z\n  |          ^ budget breached: Anchors { anchors: 1 }")
+false
+Err("YAML: error: line 1 column 4: expected string scalar\n --> <input>:1:4\n  |\n1 | a: {? b}\n  |    ^ expected string scalar")
+Err("YAML: error: line 1 column 4: expected string scalar\n --> <input>:1:4\n  |\n1 | a: {? b}\n  |    ^ expected string scalar")
+false
+Ok(Map{"a": "multi\n\nline"})
+Ok(Map{"a": Some("multi\n\nline")})
+false
+Ok(Map{"a": "x"})
+Ok(Map{"a": Some("x")})
+false
+Err("YAML: error: line 3 column 1: budget breached: Documents { documents: 2 }\n --> <input>:3:1\n  |\n1 | a: b\n2 | ...\n3 | ---\n  | ^ budget breached: Documents { documents: 2 }\n4 | c: d\n  |")
+Err("YAML: error: line 3 column 1: budget breached: Documents { documents: 2 }\n --> <input>:3:1\n  |\n1 | a: b\n2 | ...\n3 | ---\n  | ^ budget breached: Documents { documents: 2 }\n4 | c: d\n  |")
+false
+Ok(Map{"a": "b"})
+Ok(Map{"a": Some("b")})
+false
+(Ok([0]), Ok([0]), Err("expected true or false"), Ok(["0"]))
+(Ok([1]), Ok([1]), Err("expected true or false"), Ok(["+1"]))
+(Ok([-123]), Err("expected signed 64-bit integer"), Err("expected true or false"), Ok(["-0123"]))
+(Ok([16]), Ok([16]), Err("expected true or false"), Ok(["+0x10"]))
+(Ok([3]), Ok([3]), Err("expected true or false"), Ok(["0B11"]))
+(Ok([1000]), Ok([1000]), Err("expected true or false"), Ok(["1_000"]))
+(Err("expected decimal digits"), Err("expected decimal digits"), Err("expected true or false"), Ok(["0x_1"]))
+(Ok([18446744073709552000]), Err("expected signed 64-bit integer"), Err("expected true or false"), Ok(["18446744073709551615"]))
+(Err("YAML: error: line 1 column 3: JSON number out of range\n --> <input>:1:3\n  |\n1 | - 340282366920938463463374607431768211455\n  |   ^ JSON number out of range"), Err("YAML: error: line 1 column 3: JSON number out of range\n --> <input>:1:3\n  |\n1 | - 340282366920938463463374607431768211455\n  |   ^ JSON number out of range"), Err("YAML: error: line 1 column 3: JSON number out of range\n --> <input>:1:3\n  |\n1 | - 340282366920938463463374607431768211455\n  |   ^ JSON number out of range"), Ok(["340282366920938463463374607431768211455"]))
+(Ok([1.5]), Err("expected signed 64-bit integer"), Err("expected true or false"), Ok(["1.5"]))
+(Ok([5]), Err("expected signed 64-bit integer"), Err("expected true or false"), Ok(["5."]))
+(Ok([0.001]), Err("expected signed 64-bit integer"), Err("expected true or false"), Ok(["1e-3"]))
+(Err("YAML: error: line 1 column 3: non-finite float `-1e999` rejected by the configured policy\n --> <input>:1:3\n  |\n1 | - -1e999\n  |   ^ non-finite float `-1e999` rejected by the configured policy"), Err("YAML: error: line 1 column 3: non-finite float `-1e999` rejected by the configured policy\n --> <input>:1:3\n  |\n1 | - -1e999\n  |   ^ non-finite float `-1e999` rejected by the configured policy"), Err("YAML: error: line 1 column 3: non-finite float `-1e999` rejected by the configured policy\n --> <input>:1:3\n  |\n1 | - -1e999\n  |   ^ non-finite float `-1e999` rejected by the configured policy"), Ok(["-1e999"]))
+(Err("expected decimal digits"), Err("expected decimal digits"), Err("expected true or false"), Ok(["1.5_0"]))
+(Err("YAML: error: line 1 column 3: non-finite float `.Inf` rejected by the configured policy\n --> <input>:1:3\n  |\n1 | - .Inf\n  |   ^ non-finite float `.Inf` rejected by the configured policy"), Err("YAML: error: line 1 column 3: non-finite float `.Inf` rejected by the configured policy\n --> <input>:1:3\n  |\n1 | - .Inf\n  |   ^ non-finite float `.Inf` rejected by the configured policy"), Err("YAML: error: line 1 column 3: non-finite float `.Inf` rejected by the configured policy\n --> <input>:1:3\n  |\n1 | - .Inf\n  |   ^ non-finite float `.Inf` rejected by the configured policy"), Ok([".Inf"]))
+(Err("expected decimal digits"), Err("expected decimal digits"), Err("expected true or false"), Ok(["-.nan"]))
+(Err("expected decimal digits"), Err("expected decimal digits"), Err("expected true or false"), Ok(["NaN"]))
+(Err("expected decimal digits"), Err("expected decimal digits"), Ok([true]), Ok(["True"]))
+(Err("expected decimal digits"), Err("expected decimal digits"), Ok([true]), Ok(["yes"]))
+(Err("expected decimal digits"), Err("expected decimal digits"), Ok([true]), Ok(["Y"]))
+(Err("expected decimal digits"), Err("expected decimal digits"), Ok([true]), Ok(["on"]))
+(Err("expected decimal digits"), Err("expected decimal digits"), Err("expected true or false"), Err("expected a string, found null; quote the value to keep it as text"))
+(Err("expected decimal digits"), Err("expected decimal digits"), Err("expected true or false"), Ok(["nULL"]))
+(Err("expected decimal digits"), Err("expected decimal digits"), Err("expected true or false"), Ok(["0.0.1"]))
+(Err("expected decimal digits"), Err("expected decimal digits"), Err("expected true or false"), Ok(["1"]))
+(Ok([1]), Err("expected signed 64-bit integer"), Err("expected true or false"), Err("YAML: error: line 1 column 11: cannot deserialize tagged scalar into string\n --> <input>:1:11\n  |\n1 | - !!float 1\n  |           ^ cannot deserialize tagged scalar into string"))
+(Err("YAML: error: line 1 column 10: invalid boolean\n --> <input>:1:10\n  |\n1 | - !!bool x\n  |          ^ invalid boolean"), Err("YAML: error: line 1 column 10: invalid boolean\n --> <input>:1:10\n  |\n1 | - !!bool x\n  |          ^ invalid boolean"), Err("YAML: error: line 1 column 10: invalid boolean\n --> <input>:1:10\n  |\n1 | - !!bool x\n  |          ^ invalid boolean"), Err("YAML: error: line 1 column 10: cannot deserialize tagged scalar into string\n --> <input>:1:10\n  |\n1 | - !!bool x\n  |          ^ cannot deserialize tagged scalar into string"))
+(Err("YAML: error: line 1 column 6: budget breached: Anchors { anchors: 1 }\n --> <input>:1:6\n  |\n1 | - &a 1\n  |      ^ budget breached: Anchors { anchors: 1 }"), Err("YAML: error: line 1 column 6: budget breached: Anchors { anchors: 1 }\n --> <input>:1:6\n  |\n1 | - &a 1\n  |      ^ budget breached: Anchors { anchors: 1 }"), Err("YAML: error: line 1 column 6: budget breached: Anchors { anchors: 1 }\n --> <input>:1:6\n  |\n1 | - &a 1\n  |      ^ budget breached: Anchors { anchors: 1 }"), Err("YAML: error: line 1 column 6: budget breached: Anchors { anchors: 1 }\n --> <input>:1:6\n  |\n1 | - &a 1\n  |      ^ budget breached: Anchors { anchors: 1 }"))
+(Ok([0]), Err("expected signed 64-bit integer"), Err("expected true or false"), Ok(["0e0"]))
+(Ok([179769313486231570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000]), Err("expected signed 64-bit integer"), Err("expected true or false"), Ok(["1.7976931348623157e308"]))
+(Err("expected decimal digits"), Err("expected decimal digits"), Err("expected true or false"), Err("YAML: error: line 1 column 3: expected string scalar\n --> <input>:1:3\n  |\n1 | - -\n  |   ^ expected string scalar"))
+(Ok([1]), Ok([1]), Err("expected true or false"), Ok(["1"]))
+(Ok([123]), Err("expected signed 64-bit integer"), Err("expected true or false"), Ok(["0123"]))
+Err("YAML: invalid type: integer `18446744073709551616` as u128, expected a YAML value")
+Err("YAML: error: line 1 column 3: invalid type: integer `18446744073709551616` as u128, expected a YAML value\n --> <input>:1:3\n  |\n1 | - 18446744073709551616\n  |   ^ invalid type: integer `18446744073709551616` as u128, expected a YAML value")
+Err("YAML: error: line 2 column 3: invalid type: integer `-99999999999999999999` as i128, expected a YAML value\n --> <input>:2:3\n  |\n1 | - a\n2 | - -99999999999999999999\n  |   ^ invalid type: integer `-99999999999999999999` as i128, expected a YAML value")
+Err("YAML: error: line 3 column 1: invalid type: integer `5373003642731685151011` as u128, expected a YAML value\n --> <input>:3:1\n  |\n1 | x:\n2 |   y: '1'\n3 | z: 0x123456789abcdef0123\n  | ^ invalid type: integer `5373003642731685151011` as u128, expected a YAML value")
+Err("YAML: error: line 1 column 5: JSON number out of range\n --> <input>:1:5\n  |\n1 | [1, 18446744073709551616]\n  |     ^ JSON number out of range")
+Err("k: expected signed 64-bit integer")
+Err("YAML: error: line 1 column 5: invalid type: integer `99999999999999999999` as u128, expected a YAML value\n --> <input>:1:5\n  |\n1 | [1, 99999999999999999999]\n  |     ^ invalid type: integer `99999999999999999999` as u128, expected a YAML value")
+Err("YAML: error: line 2 column 7: JSON number out of range\n --> <input>:2:7\n  |\n1 | - [a]\n2 | - {k: 99999999999999999999}\n  |       ^ JSON number out of range")
+""
+- ""
+"": ""
+k:
+  j:
+  - ""
+plain
+- plain
+plain: plain
+k:
+  j:
+  - plain
+a b
+- a b
+a b: a b
+k:
+  j:
+  - a b
+"a: b"
+- "a: b"
+"a: b": "a: b"
+k:
+  j:
+  - "a: b"
+a:b
+- a:b
+"a:b": a:b
+k:
+  j:
+  - a:b
+"a #b"
+- "a #b"
+"a #b": "a #b"
+k:
+  j:
+  - "a #b"
+a#b
+- a#b
+a#b: a#b
+k:
+  j:
+  - a#b
+"#x"
+- "#x"
+"#x": "#x"
+k:
+  j:
+  - "#x"
+'-'
+- '-'
+"-": '-'
+k:
+  j:
+  - '-'
+'.'
+- '.'
+".": '.'
+k:
+  j:
+  - '.'
+'#'
+- '#'
+"#": '#'
+k:
+  j:
+  - '#'
+"- x"
+- "- x"
+"- x": "- x"
+k:
+  j:
+  - "- x"
+-x
+- -x
+-x: -x
+k:
+  j:
+  - -x
+"?"
+- "?"
+"?": "?"
+k:
+  j:
+  - "?"
+"? x"
+- "? x"
+"? x": "? x"
+k:
+  j:
+  - "? x"
+?x
+- ?x
+?x: ?x
+k:
+  j:
+  - ?x
+":x"
+- ":x"
+":x": ":x"
+k:
+  j:
+  - ":x"
+"x:"
+- "x:"
+"x:": "x:"
+k:
+  j:
+  - "x:"
+"x: "
+- "x: "
+"x: ": "x: "
+k:
+  j:
+  - "x: "
+"'q'"
+- "'q'"
+"'q'": "'q'"
+k:
+  j:
+  - "'q'"
+"\"q\""
+- "\"q\""
+"\"q\"": "\"q\""
+k:
+  j:
+  - "\"q\""
+"[x]"
+- "[x]"
+"[x]": "[x]"
+k:
+  j:
+  - "[x]"
+"{x}"
+- "{x}"
+"{x}": "{x}"
+k:
+  j:
+  - "{x}"
+a,b
+- a,b
+"a,b": a,b
+k:
+  j:
+  - a,b
+a[b]
+- a[b]
+"a[b]": a[b]
+k:
+  j:
+  - a[b]
+"&a"
+- "&a"
+"&a": "&a"
+k:
+  j:
+  - "&a"
+"*a"
+- "*a"
+"*a": "*a"
+k:
+  j:
+  - "*a"
+"!a"
+- "!a"
+"!a": "!a"
+k:
+  j:
+  - "!a"
+"|a"
+- "|a"
+"|a": "|a"
+k:
+  j:
+  - "|a"
+">a"
+- ">a"
+">a": ">a"
+k:
+  j:
+  - ">a"
+"%a"
+- "%a"
+"%a": "%a"
+k:
+  j:
+  - "%a"
+"@a"
+- "@a"
+"@a": "@a"
+k:
+  j:
+  - "@a"
+"`a"
+- "`a"
+"`a": "`a"
+k:
+  j:
+  - "`a"
+"yes"
+- "yes"
+"yes": "yes"
+k:
+  j:
+  - "yes"
+"No"
+- "No"
+"No": "No"
+k:
+  j:
+  - "No"
+"ON"
+- "ON"
+"ON": "ON"
+k:
+  j:
+  - "ON"
+"off"
+- "off"
+"off": "off"
+k:
+  j:
+  - "off"
+"y"
+- "y"
+"y": "y"
+k:
+  j:
+  - "y"
+"n"
+- "n"
+"n": "n"
+k:
+  j:
+  - "n"
+"true"
+- "true"
+"true": "true"
+k:
+  j:
+  - "true"
+"False"
+- "False"
+"False": "False"
+k:
+  j:
+  - "False"
+"null"
+- "null"
+"null": "null"
+k:
+  j:
+  - "null"
+"NULL"
+- "NULL"
+"NULL": "NULL"
+k:
+  j:
+  - "NULL"
+"~"
+- "~"
+"~": "~"
+k:
+  j:
+  - "~"
+"1"
+- "1"
+"1": "1"
+k:
+  j:
+  - "1"
+"-1"
+- "-1"
+"-1": "-1"
+k:
+  j:
+  - "-1"
+"+1"
+- "+1"
+"+1": "+1"
+k:
+  j:
+  - "+1"
+"1.5"
+- "1.5"
+"1.5": "1.5"
+k:
+  j:
+  - "1.5"
+"1e5"
+- "1e5"
+"1e5": "1e5"
+k:
+  j:
+  - "1e5"
+"0x1F"
+- "0x1F"
+"0x1F": "0x1F"
+k:
+  j:
+  - "0x1F"
+"0o17"
+- "0o17"
+"0o17": "0o17"
+k:
+  j:
+  - "0o17"
+"0b101"
+- "0b101"
+"0b101": "0b101"
+k:
+  j:
+  - "0b101"
+"1_000"
+- "1_000"
+"1_000": "1_000"
+k:
+  j:
+  - "1_000"
+"1__0"
+- "1__0"
+"1__0": "1__0"
+k:
+  j:
+  - "1__0"
+'.'
+- '.'
+".": '.'
+k:
+  j:
+  - '.'
+".inf"
+- ".inf"
+".inf": ".inf"
+k:
+  j:
+  - ".inf"
+"-.INF"
+- "-.INF"
+"-.INF": "-.INF"
+k:
+  j:
+  - "-.INF"
+".nan"
+- ".nan"
+".nan": ".nan"
+k:
+  j:
+  - ".nan"
+"nan"
+- "nan"
+"nan": "nan"
+k:
+  j:
+  - "nan"
+"inf"
+- "inf"
+"inf": "inf"
+k:
+  j:
+  - "inf"
+"1:30"
+- "1:30"
+"1:30": "1:30"
+k:
+  j:
+  - "1:30"
+01:30
+- 01:30
+"01:30": 01:30
+k:
+  j:
+  - 01:30
+"1:30.5"
+- "1:30.5"
+"1:30.5": "1:30.5"
+k:
+  j:
+  - "1:30.5"
+"2001-12-14"
+- "2001-12-14"
+"2001-12-14": "2001-12-14"
+k:
+  j:
+  - "2001-12-14"
+"2001-12-14t21:59:43.10-05:00"
+- "2001-12-14t21:59:43.10-05:00"
+"2001-12-14t21:59:43.10-05:00": "2001-12-14t21:59:43.10-05:00"
+k:
+  j:
+  - "2001-12-14t21:59:43.10-05:00"
+"2001-12-14 21:59:43.10 -5"
+- "2001-12-14 21:59:43.10 -5"
+"2001-12-14 21:59:43.10 -5": "2001-12-14 21:59:43.10 -5"
+k:
+  j:
+  - "2001-12-14 21:59:43.10 -5"
+"<<"
+- "<<"
+"<<": "<<"
+k:
+  j:
+  - "<<"
+"="
+- "="
+"=": "="
+k:
+  j:
+  - "="
+"---"
+- "---"
+"---": "---"
+k:
+  j:
+  - "---"
+"--- x"
+- "--- x"
+"--- x": "--- x"
+k:
+  j:
+  - "--- x"
+"..."
+- "..."
+"...": "..."
+k:
+  j:
+  - "..."
+---x
+- ---x
+---x: ---x
+k:
+  j:
+  - ---x
+" lead"
+- " lead"
+" lead": " lead"
+k:
+  j:
+  - " lead"
+"trail "
+- "trail "
+"trail ": "trail "
+k:
+  j:
+  - "trail "
+"tab\tin"
+- "tab\tin"
+"tab\tin": "tab\tin"
+k:
+  j:
+  - "tab\tin"
+|
+  nl
+- |
+  nl
+"nl\n": |
+  nl
+k:
+  j:
+  - |
+    nl
+|-
+  a
+  b
+- |-
+  a
+  b
+"a\nb": |-
+  a
+  b
+k:
+  j:
+  - |-
+    a
+    b
+|+
+  a
+
+  b
+
+- |+
+  a
+
+  b
+
+"a\n\nb\n\n": |+
+  a
+
+  b
+
+k:
+  j:
+  - |+
+    a
+
+    b
+
+|+
+
+- |+
+
+"\n": |+
+
+k:
+  j:
+  - |+
+
+|+
+
+
+- |+
+
+
+"\n\n": |+
+
+
+k:
+  j:
+  - |+
+
+
+|2-
+    indented
+  x
+- |2-
+    indented
+  x
+"  indented\nx": |2-
+    indented
+  x
+k:
+  j:
+  - |2-
+      indented
+    x
+|-
+
+  first empty
+- |-
+
+  first empty
+"\nfirst empty": |-
+
+  first empty
+k:
+  j:
+  - |-
+
+    first empty
+"cr\r\nx"
+- "cr\r\nx"
+"cr\r\nx": "cr\r\nx"
+k:
+  j:
+  - "cr\r\nx"
+"ctl\x01"
+- "ctl\x01"
+"ctl\x01": "ctl\x01"
+k:
+  j:
+  - "ctl\x01"
+"del\x7F"
+- "del\x7F"
+"del\x7F": "del\x7F"
+k:
+  j:
+  - "del\x7F"
+"nel\N"
+- "nel\N"
+"nel\N": "nel\N"
+k:
+  j:
+  - "nel\N"
+"ls\L"
+- "ls\L"
+"ls\L": "ls\L"
+k:
+  j:
+  - "ls\L"
+"bom\uFEFF"
+- "bom\uFEFF"
+"bom\uFEFF": "bom\uFEFF"
+k:
+  j:
+  - "bom\uFEFF"
+é
+- é
+é: é
+k:
+  j:
+  - é
+😀
+- 😀
+😀: 😀
+k:
+  j:
+  - 😀
+\
+- \
+\: \
+k:
+  j:
+  - \
+back\slash
+- back\slash
+back\slash: back\slash
+k:
+  j:
+  - back\slash
+q"uote
+- q"uote
+q"uote: q"uote
+k:
+  j:
+  - q"uote
+>-
+  word word word word word word word word word word word word word word word word
+  word word word word word word word word word word word word word word 
+- >-
+  word word word word word word word word word word word word word word word word
+  word word word word word word word word word word word word word word 
+"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word ": >-
+  word word word word word word word word word word word word word word word word
+  word word word word word word word word word word word word word word 
+k:
+  j:
+  - >-
+    word word word word word word word word word word word word word word word word
+    word word word word word word word word word word word word word word 
+>-
+  word word word word word word word word word word word word word word word word
+  word word word word word word word word word word word word word word x
+- >-
+  word word word word word word word word word word word word word word word word
+  word word word word word word word word word word word word word word x
+word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word x: >-
+  word word word word word word word word word word word word word word word word
+  word word word word word word word word word word word word word word x
+k:
+  j:
+  - >-
+    word word word word word word word word word word word word word word word word
+    word word word word word word word word word word word word word word x
+>-
+  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+- >-
+  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: >-
+  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+k:
+  j:
+  - >-
+    xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+>-
+  a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a
+  a a a a a a a a a a
+  bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb c
+- >-
+  a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a
+  a a a a a a a a a a
+  bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb c
+a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb c: >-
+  a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a
+  a a a a a a a a a a
+  bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb c
+k:
+  j:
+  - >-
+    a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a
+    a a a a a a a a a a
+    bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb c
+"  word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word "
+- "  word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word "
+"  word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word ": "  word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word "
+k:
+  j:
+  - "  word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word "
+|-
+  word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word 
+  next
+- |-
+  word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word 
+  next
+"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word \nnext": |-
+  word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word 
+  next
+k:
+  j:
+  - |-
+    word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word 
+    next
+>-
+  a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b
+  a  b a  b a  b a  b 
+- >-
+  a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b
+  a  b a  b a  b a  b 
+"a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b ": >-
+  a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b
+  a  b a  b a  b a  b 
+k:
+  j:
+  - >-
+    a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b a  b
+    a  b a  b a  b a  b 
+"1."
+- "1."
+"1.": "1."
+k:
+  j:
+  - "1."
+"1.2.3"
+- "1.2.3"
+"1.2.3": "1.2.3"
+k:
+  j:
+  - "1.2.3"
+0.5e
+- 0.5e
+0.5e: 0.5e
+k:
+  j:
+  - 0.5e
+"+.5"
+- "+.5"
+"+.5": "+.5"
+k:
+  j:
+  - "+.5"
+'-'
+- '-'
+"-": '-'
+k:
+  j:
+  - '-'
+--
+- --
+--: --
+k:
+  j:
+  - --
+"0"
+- "0"
+"0": "0"
+k:
+  j:
+  - "0"
+"007"
+- "007"
+"007": "007"
+k:
+  j:
+  - "007"
+0x
+- 0x
+0x: 0x
+k:
+  j:
+  - 0x
+1e
+- 1e
+1e: 1e
+k:
+  j:
+  - 1e
+"1E+5"
+- "1E+5"
+"1E+5": "1E+5"
+k:
+  j:
+  - "1E+5"
+"12:34:56"
+- "12:34:56"
+"12:34:56": "12:34:56"
+k:
+  j:
+  - "12:34:56"
+"1_2:3"
+- "1_2:3"
+"1_2:3": "1_2:3"
+k:
+  j:
+  - "1_2:3"
+a:
+- - s: |-
+      a
+      b
+    x: 1
+  - s: ""
+    x: 2
+- []
+b:
+- - - 1
+    - 2
+  - []
+- - - 3
+c:
+  e: {}
+  m:
+    "n":
+    - x
+    - |-
+      multi
+      line
+d:
+- k: v
+  k2: |-
+    long
+    text
+- {}
+e:
+  s: |2-
+      sp
+    x
+  x: 5
+f:
+- 1
+- null
+- a:
+  - - s: |-
+        a
+        b
+      x: 1
+    - s: ""
+      x: 2
+  - []
+  b:
+  - - - 1
+      - 2
+    - []
+  - - - 3
+  c:
+    e: {}
+    m:
+      "n":
+      - x
+      - |-
+        multi
+        line
+  d:
+  - k: v
+    k2: |-
+      long
+      text
+  - {}
+  e:
+    s: |2-
+        sp
+      x
+    x: 5
+  f:
+  - 1
+  - null
+x:
+- a:
+  - - s: |-
+        a
+        b
+      x: 1
+    - s: ""
+      x: 2
+  - []
+  b:
+  - - - 1
+      - 2
+    - []
+  - - - 3
+  c:
+    e: {}
+    m:
+      "n":
+      - x
+      - |-
+        multi
+        line
+  d:
+  - k: v
+    k2: |-
+      long
+      text
+  - {}
+  e:
+    s: |2-
+        sp
+      x
+    x: 5
+  f:
+  - 1
+  - null
+{}
+[]
+null
+- 1.0
+- -0.0
+- 0.5
+- 0.00001
+- 1.0e-6
+- 1000000000000000.0
+- 1.0e+16
+- 123.456
+- 5.0e-324
+- 1.7976931348623157e+308
+true
+-42
+79 Err("a: expected signed 64-bit integer")
+79 Err("a: expected TOML table")
+79 Err("YAML: error: line 1 column 49: recursion limit exceeded\n --> <input>:1:49\n  |\n1 | [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]…\n  |                                                 ^ recursion l")
+80 Err("a: expected signed 64-bit integer")
+80 Err("a: expected TOML table")
+80 Err("YAML: error: line 1 column 49: recursion limit exceeded\n --> <input>:1:49\n  |\n1 | [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]…\n  |                                                 ^ recursion l")
+81 Err("TOML: cannot recurse further; max recursion depth met")
+81 Err("TOML: cannot recurse further; max recursion depth met")
+81 Err("YAML: error: line 1 column 49: recursion limit exceeded\n --> <input>:1:49\n  |\n1 | [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]…\n  |                                                 ^ recursion l")
+47 Err("a: expected decimal digits")
+48 Err("YAML: error: line 1 column 51: budget breached: Depth { depth: 49 }\n --> <input>:1:51\n  |\n1 | a: [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]\n  |                                                   ^ budget breac")
+Ok(4194304)
+Err("input exceeds 4 MiB")
+Err("encoded document exceeds 4 MiB")
+Err("output exceeds 4 MiB")
+false
+Err("YAML: error: line 1 column 7: budget breached: Anchors { anchors: 1 }\n --> <input>:1:7\n  |\n1 | a: &a [x, x, x, x, x, x, x, x, x, x]\n  |       ^ budget breached: Anchors { anchors: 1 }\n2 | b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\n3 | c: &c [*b, *b, *b, *b, ")

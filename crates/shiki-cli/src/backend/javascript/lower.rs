@@ -291,6 +291,33 @@ fn generate_mode(
         lower.module.code.push_str(&format!("var {names};\n"));
         lower.module.code.push_str(include_str!("codec.mjs"));
     }
+    // The runtime files of ADR 0178-0180 come with their first caller.
+    for (call, file) in [
+        ("\"Toml.", include_str!("formats.mjs")),
+        ("\"Yaml.", include_str!("formats.mjs")),
+        ("\"Yaml.", include_str!("yamlread.mjs")),
+        ("calendarOp(", include_str!("calendar.mjs")),
+        ("regexOp(", include_str!("regex.mjs")),
+        ("digestOp(", include_str!("digest.mjs")),
+        ("tensorFactor(", include_str!("linalg.mjs")),
+        ("linearOp(", include_str!("linalg.mjs")),
+    ] {
+        if lower.module.code.contains(call) && !lower.module.code.contains(file) {
+            lower.module.code.push_str(file);
+        }
+    }
+    // Zone-aware std.time primitives carry the bundled IANA data.
+    if ["strftime", "strptime", "format", "resolve", "parts"]
+        .iter()
+        .any(|op| {
+            lower
+                .module
+                .code
+                .contains(&format!("calendarOp(\"Calendar.{op}"))
+        })
+    {
+        lower.module.code.push_str(&super::tzdata::module());
+    }
     // Exact records reach the runtime's operators, so std.exact brings its
     // arithmetic along whether or not a primitive is called.
     if program
@@ -1035,6 +1062,10 @@ impl Lower<'_> {
                 | "Csv.decode_options"
                 | "Csv.encode_options"
                 | "Csv.decode_record"
+                | "Toml.encode"
+                | "Toml.decode"
+                | "Yaml.encode"
+                | "Yaml.decode"
         ) {
             return Ok(None);
         }
@@ -2279,8 +2310,19 @@ impl Lower<'_> {
             });
         }
         match n.text.as_str() {
-            "Fs.read_text" | "Fs.read_bytes" | "Fs.list" | "Fs.write_text" | "Fs.write_bytes"
-            | "Fs.create_dir" | "Http.get" | "Cli.args" | "Task.sleep" => {
+            "Fs.read_text"
+            | "Fs.read_bytes"
+            | "Fs.list"
+            | "Fs.write_text"
+            | "Fs.write_bytes"
+            | "Fs.replace_text"
+            | "Fs.replace_bytes"
+            | "Fs.create_dir"
+            | "Http.get"
+            | "Cli.args"
+            | "Task.sleep"
+            | "Clock.now_millis"
+            | "Clock.monotonic_nanos" => {
                 self.host = true;
                 Ok(format!(
                     "hostTask.bind(null, {}, {})",
@@ -2719,6 +2761,10 @@ impl Lower<'_> {
                     quote(op),
                     site(span)
                 )),
+                // Dense factorizations of linear.rs (ADR 0180).
+                "inverse" | "determinant" | "lu" | "cholesky" | "eigh" | "svd" => {
+                    Ok(format!("tensorFactor({v}, {}, {})", quote(op), site(span)))
+                }
                 _ => Err(unsupported(name.span, format!("method '{op}'"))),
             };
         }
@@ -3221,6 +3267,21 @@ impl Lower<'_> {
                             format!("emptyQueue({}, [{a}][0], {pos})", quote(name))
                         }
                         "Char.from_int" => format!("charFromInt({a}, {pos})"),
+                        // std.time, std.regex and std.hash primitives in
+                        // their own runtime files (ADR 0178, ADR 0179).
+                        _ if name.starts_with("Calendar.") => {
+                            format!("calendarOp({}, [{a}], {pos})", quote(name))
+                        }
+                        _ if name.starts_with("Regex.") => {
+                            format!("regexOp({}, [{a}], {pos})", quote(name))
+                        }
+                        "Linear.solve" | "Linear.least_squares" | "Linear.svd" | "Linear.eig" => {
+                            format!("linearOp({}, [{a}], {pos})", quote(name))
+                        }
+                        _ if name.starts_with("Hash.") || name.starts_with("Digest.") => {
+                            self.bytes = true;
+                            format!("digestOp({}, [{a}], {pos})", quote(name))
+                        }
                         // The std.exact primitives (ADR 0173).
                         _ if ["BigInt.", "Rational.", "Decimal.", "BigFloat.", "Interval."]
                             .iter()

@@ -203,12 +203,12 @@ node read.mjs --policy host.json
 
 | ポリシーのキー | 対象 |
 | --- | --- |
-| `files` | `{"root": "input", "allow": ["read", "create"]}` のように、ファイルを扱うディレクトリと許可。`read` は `Fs.read_text`・`Fs.read_bytes`・`Fs.list`、`create` は `Fs.write_text`・`Fs.write_bytes`・`Fs.create_dir` による新規作成。JS には変更の操作がないので `modify` は効果を持たない |
-| `read_root`、`create_root` | 従来の設定。`files` と同時には指定できない |
+| `files` | `{"root": "input", "allow": ["read", "create", "modify"]}` のように、ファイルを扱うディレクトリと許可。`read` は `Fs.read_text`・`Fs.read_bytes`・`Fs.list`、`create` は `Fs.write_text`・`Fs.write_bytes`・`Fs.create_dir` による新規作成、`modify` は `Fs.replace_text`・`Fs.replace_bytes` による既存ファイルの置き換え。存在しないファイルを置き換えで作るには、同じ `files` で `create` と `modify` の両方が必要 |
+| `read_root`、`create_root`、`modify_root` | 従来の設定。`files` と同時には指定できない |
 | `file_limit` | ファイルの上限バイト数（1〜67,108,864、既定 4,194,304） |
 | `network` | `["127.0.0.1:8080"]` のように、`Http.get` に許可する数値 IP とポートの組の配列 |
 
-CLI のルートはポリシーファイルの位置が基準です。JS では上表のキーだけを受け付けます。ファイル操作は Linux の `/proc/self/fd` を使い、絶対パス、親ディレクトリ、シンボリックリンクの経由、既存ファイルの上書きを拒否します。テキストは `file_limit`、バイト列は `file_limit` と 512 KiB の小さい方が上限です。`Http.get` はホストの `fetch` を使い、リダイレクトをたどりません。応答本文は 64 KiB、待ち時間は 10 秒までです。ブラウザ側の接続制限も適用されます。
+CLI のルートはポリシーファイルの位置が基準です。JS では上表のキーだけを受け付けます。ファイル操作は Linux の `/proc/self/fd` を使い、絶対パス、親ディレクトリ、シンボリックリンクの経由、`Fs.write_*` による既存ファイルの上書きを拒否します。`Fs.replace_*` は同じディレクトリの一時ファイルに書いてから名前を変えるので、失敗しても元のファイルは残り、元のファイルの許可属性を引き継ぎます。テキストは `file_limit`、バイト列は `file_limit` と 512 KiB の小さい方が上限です。`Http.get` はホストの `fetch` を使い、リダイレクトをたどりません。応答本文は 64 KiB、待ち時間は 10 秒までです。ブラウザ側の接続制限も適用されます。
 
 インポートして使うときは、公開非同期関数の最後にその呼び出しに限った許可を渡します。ルートの基準は Node.js の作業ディレクトリです。インポート時にポリシーを読み込むことはありません。
 
@@ -222,7 +222,13 @@ console.log(await read("sample.txt")); // こちらは Err
 
 整数・浮動小数点数・文字列の計算、配列、パターン照合、クロージャ、ループ、契約、`std.bytes`、`std.random`（シードによる再現可能な乱数と `Rng`）、`std.http` のデータ操作、`Console`、`await`、`Task.sleep`、`Task.join`、`Task.zip`、`Task.all`、`Task.select`、`Task.timeout`、`Channel`、`Mutex`・`Semaphore`・`Atomic` が使えます。これらは JavaScript のイベントループ上で動きます。失敗したタスクや `Task.select` で負けたタスク、期限を過ぎたタスクは、インタプリタと同じく関数の入口・ループの繰り返し・`await` の後で止まり、`defer` の後始末を 250 ms 延長して実行します。チャネルの容量と 64 KiB の上限（`Mutex[T]` の値も同じ）、待ちの上限、すべてのタスクが待って進めないときの `Err("deadlock: …")` もインタプリタと同じです。ロックとセマフォは待ったタスクに来た順に渡します。
 
-独自の操作と `Op.handle`（[独自の操作とタスクのハンドラー](../host-effects/)）もインタプリタと同じ結果になります。`Json` と `Csv` の型付きの変換（`std.csv` のオプション、`Csv.columns` と `std.data` の読み込みを含む）、`std.serde`、`std.exact` の多倍長整数・有理数・10 進数・`BigFloat`・区間も、出力・エラーの文言・上限がインタプリタと同じです。`Toml`・`Yaml` の型付きの変換などは未対応で、ビルド時に呼び出し位置の `SHK-B001` になります。
+独自の操作と `Op.handle`（[独自の操作とタスクのハンドラー](../host-effects/)）もインタプリタと同じ結果になります。`Json` と `Csv` の型付きの変換（`std.csv` のオプション、`Csv.columns` と `std.data` の読み込みを含む）、`std.serde`、`std.exact` の多倍長整数・有理数・10 進数・`BigFloat`・区間も、出力・エラーの文言・上限がインタプリタと同じです。`Toml`・`Yaml` の型付きの変換（ADR 0144 の拡張と入れ子・入力・出力の上限を含む）、`std.time`（`strftime` 形式の書式と解析、時間帯の変換、`Clock`）、`std.regex`、`std.hash`、`Fs.replace_text`・`Fs.replace_bytes`、テンソルの `inverse`・`determinant`・`lu`・`cholesky`・`eigh`・`svd`、`std.linalg`・`std.numpy` が使う密行列の `Linear.solve`・`Linear.least_squares`・`Linear.svd`・`Linear.eig` も、出力・エラーの文言・上限がインタプリタと同じです。浮動小数点数の計算はインタプリタと同じ手順で行うので、結果のビットも一致します。
+
+- 時間帯を使う `std.time` の関数を呼ぶプログラムには、インタプリタと同じ版の IANA 時間帯データ（約 280 KB）が出力に含まれます。日付だけを扱うプログラムには含まれません。
+- `std.regex` はインタプリタの正規表現エンジンと同じ意味で動きます。空一致の進め方、繰り返しの中の捕獲、大文字と小文字の同一視、`(?x)`・`(?R)`・`(?-u)` などのフラグ、Unicode のプロパティ、入れ子の深さ 64 と大きさの上限、置換の `$1`・`${name}` の扱いを再現します。JavaScript の正規表現で同じ結果になるパターンはそのまま実行し、意味が異なるパターン（空文字列に一致しうる部分の繰り返しなど）は同梱の NFA で実行します。JavaScript の正規表現の `v` フラグを使うので、Node.js 20 以降か同等のブラウザが必要です。`Age`・`Grapheme_Cluster_Break`・`Sentence_Break`・`Word_Break` と、JavaScript が扱えない一部の真偽値プロパティ（`Other_Alphabetic` など）を使うパターンは、実行時に内部エラーになります。Unicode の版がインタプリタと異なる文字では、プロパティの判定が異なることがあります。
+- `std.hash` の各アルゴリズム（MD5・SHA-1・SHA-2・SHA-3・BLAKE3・XXH64・XXH3-128・SipHash・HMAC・CRC32）と、途中の状態を保存する `Hasher` は、インタプリタと同じ値と状態の形式になります。64 ビットの計算に `BigInt` を使うので、大きな入力ではインタプリタより遅くなります。
+
+複素数（`Complex` を返す `std.linalg.eig` を含む）、疎行列の `Linear.*`（`std.sparse` など）、`std.uuid`・`std.ulid`・`std.nanoid` などは未対応で、ビルド時に呼び出し位置の `SHK-B001` になります。
 
 [自動微分](../autodiff/)（`grad`・`value_and_grad`・`hvp`・`second_derivative`）も使えます。`F64`、`Array[F64]`、テンソル、それらを入れた構造体とタプルを微分でき、F32・F16・BF16 のテンソルの丸め、勾配・ヘッセ行列とベクトルの積の値、`Err` の文言とテープの上限までインタプリタと同じです（[ADR 0184](https://github.com/ks250206/shiki-lang/blob/main/specification/0184-javascript-autodiff.md)）。微分する関数を含むプログラムでは `F64` の演算が実行時ライブラリを通るため、微分しないプログラムより少し遅くなります。複素数と FFT は微分の有無によらず未対応です。
 

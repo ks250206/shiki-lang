@@ -1,0 +1,35 @@
+// Tensor factorizations (determinant, inverse, LU, Cholesky, eigh, SVD) give
+// the same floats on every target, including singular and scaled inputs.
+fn show3(a: Tensor[F64, 3, 3]) effects { Console } {
+  println(a.determinant())
+  println(a.inverse())
+  println(a.lu())
+  println(a.cholesky())
+  println(a.eigh())
+  println(a.svd())
+}
+fn main() effects { Console } {
+  show3(Tensor[F64, 3, 3]([4.0, 1.0, 2.0, 1.0, 3.0, 0.5, 2.0, 0.5, 5.0]))
+  show3(Tensor[F64, 3, 3]([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]))
+  show3(Tensor[F64, 3, 3]([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+  show3(Tensor[F64, 3, 3]([1.0e300, 2.0e300, 0.0, 2.0e300, 1.0e300, 0.0, 0.0, 0.0, 1.0e-300]))
+  show3(Tensor[F64, 3, 3]([2.0, -1.0, 0.0, -1.0, 2.0, -1.0, 0.0, -1.0, 2.0]))
+  show3(Tensor[F64, 3, 3]([1.0, 1.0e-20, 0.0, 1.0e-20, 1.0, 0.0, 0.0, 0.0, -0.0]))
+  let w = Tensor[F64, 2, 3]([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+  println(w.svd())
+  let t = Tensor[F64, 4, 2]([1.0, 2.0, 2.0, 4.0, 3.0, 6.0, 4.0, 8.0])
+  println(t.svd())
+  let f = Tensor[F32, 2, 2]([2.0, 1.0, 1.0, 2.0])
+  println(f.eigh())
+  println(f.lu())
+  println(f.inverse())
+  println(f.determinant())
+  let h = Tensor[F16, 2, 2]([60000.0, 1.0, 1.0, 60000.0])
+  println(h.cholesky())
+  println(h.svd())
+  println(h.inverse())
+  let big = Tensor[F64, 2, 2]([1.0e308, 1.0e308, -1.0e308, 1.0e308])
+  println(big.determinant())
+  println(Tensor[F64, 1, 1]([5.0]).eigh())
+  println(Tensor[F64, 2, 2]([1.0, 2.0, 3.0, 4.0]).eigh())
+}

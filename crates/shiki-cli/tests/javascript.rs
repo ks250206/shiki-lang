@@ -500,6 +500,16 @@ fn compare_execution_and_trap_spans() {
         "codecs",
         "csv",
         "csv-serde",
+        "std-toml-codecs",
+        "std-yaml-codecs",
+        "std-yaml-text",
+        "std-time-patterns",
+        "std-time-zones",
+        "std-regex-engine",
+        "std-regex-json",
+        "std-hash-digests",
+        "tensor-factorizations",
+        "std-linalg-dense",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -1834,7 +1844,7 @@ fn unsupported_std_features_point_at_the_programs_call() {
     let dir = temp.path();
     fs::write(
         dir.join("main.shiki"),
-        "import std.regex as regex\n\nfn main() effects { Console } {\n  println(regex.find_all(\"a\", \"aa\").is_ok())\n}\n",
+        "import std.uuid as uuid\n\nfn main() effects { Console } {\n  println(uuid.parse(\"a\").is_ok())\n}\n",
     )
     .unwrap();
     let out = cli(
@@ -1852,12 +1862,12 @@ fn unsupported_std_features_point_at_the_programs_call() {
     );
     assert_eq!(
         diag["message"],
-        "unsupported on the js target: Regex.find_all (used by std.regex.find_all)"
+        "unsupported on the js target: Uuid.parse (used by std.uuid.parse)"
     );
     // The same through a standard-library method.
     fs::write(
         dir.join("main.shiki"),
-        "import std.i18n as tr\nimport std.time as time\n\nfn main() effects { Console } {\n  println(tr.locale(\"en\").unwrap().format_datetime(time.parse(\"2024-02-29T03:00:00Z\").unwrap(), \"UTC\"))\n}\n",
+        "import std.uuid as uuid\n\nfn main() effects { Console } {\n  let id = uuid.nil()\n  println(id.to_bytes())\n}\n",
     )
     .unwrap();
     let out = cli(
@@ -1875,7 +1885,7 @@ fn unsupported_std_features_point_at_the_programs_call() {
     assert_eq!(diag["line"], 5, "{diag}");
     assert_eq!(
         diag["message"],
-        "unsupported on the js target: Calendar.format (used by std.i18n.Locale.format_datetime)"
+        "unsupported on the js target: Uuid.bytes (used by std.uuid.UUID.to_bytes)"
     );
 }
 
@@ -2136,10 +2146,10 @@ fn main() effects { Console } {
     fs::write(
         dir.join("deferred_parse.shiki"),
         r#"
-import std.time
+import std.uuid
 fn read[T: Parse](s: String) -> Result[T, T.Error] { T.parse(s) }
 fn main() effects { Console } {
-  let r: Result[time.Timestamp, String] = read("1970-01-01T00:00:00Z")
+  let r: Result[uuid.UUID, String] = read("00000000-0000-0000-0000-000000000000")
   println(r.is_ok())
 }
 "#,
@@ -2165,4 +2175,111 @@ fn main() effects { Console } {
             .contains("not supported on the JavaScript target"),
         "{diag}"
     );
+}
+
+/// `Fs.replace_text` and `Fs.replace_bytes` (ADR 0178) check the grants,
+/// limits and paths as the interpreter does, keep the permissions of the
+/// file they replace and leave no temporary file behind.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires Node.js 24"]
+fn replace_matches_the_interpreter() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("replace.shiki"),
+        r#"
+async fn main() effects { Async, FileSystem, Console } {
+  println(await Fs.replace_text("a.txt", "new あ"))
+  println(await Fs.read_text("a.txt"))
+  println(await Fs.replace_text("a.txt", ""))
+  println(await Fs.replace_text("missing.txt", "x"))
+  println(await Fs.replace_text("sub/b.txt", "deep"))
+  println(await Fs.replace_text("nodir/c.txt", "x"))
+  println(await Fs.replace_text("sub", "x"))
+  println(await Fs.replace_text(".", "x"))
+  println(await Fs.replace_text("../a.txt", "x"))
+  println(await Fs.replace_text("big.txt", "x".repeat(65)))
+  println(await Fs.replace_bytes("bin", [1, 2, 255]))
+  println(await Fs.read_bytes("bin"))
+  println(await Fs.replace_bytes("bad", [256]))
+  println(await Fs.list("."))
+}
+"#,
+    )
+    .unwrap();
+    for (name, policy) in [
+        (
+            "unified",
+            r#"{"files":{"root":"w","allow":["read","create","modify"]},"file_limit":64}"#,
+        ),
+        (
+            "modify",
+            r#"{"files":{"root":"w","allow":["read","modify"]},"file_limit":64}"#,
+        ),
+        ("read", r#"{"files":{"root":"w","allow":["read"]}}"#),
+    ] {
+        fs::write(dir.join(format!("{name}.json")), policy).unwrap();
+        let run = |target: &str| {
+            let w = dir.join("w");
+            let _ = fs::remove_dir_all(&w);
+            fs::create_dir_all(w.join("sub")).unwrap();
+            fs::write(w.join("a.txt"), "old").unwrap();
+            fs::set_permissions(w.join("a.txt"), fs::Permissions::from_mode(0o640)).unwrap();
+            fs::write(w.join("sub/b.txt"), "b").unwrap();
+            let out = success(cli(
+                dir,
+                &[
+                    "run",
+                    "replace.shiki",
+                    "--target",
+                    target,
+                    "--policy",
+                    &format!("{name}.json"),
+                ],
+            ));
+            let mut files: Vec<_> = fs::read_dir(&w)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    let mode = e.metadata().unwrap().permissions().mode() & 0o777;
+                    format!("{} {mode:o}", e.file_name().to_string_lossy())
+                })
+                .collect();
+            files.sort();
+            (out, files, fs::read_to_string(w.join("a.txt")).unwrap())
+        };
+        let expected = run("interpreter");
+        assert_eq!(run("js"), expected, "{name}");
+    }
+}
+
+/// The regex size limit (ADR 0179) sits where the 64-bit interpreter puts
+/// it. The place depends on the pointer width, so the conformance fixture
+/// stays far from it and the exact boundary is checked here.
+#[test]
+#[ignore = "requires Node.js 24"]
+fn regex_size_limit_matches_the_interpreter() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("limit.shiki"),
+        r#"
+import std.regex
+fn main() effects { Console } {
+  for p in ["\\w{20}", "\\w{21}", "a{32761}", "a{32762}", ".{1048}", ".{1049}", "\\pL{24}", "\\pL{25}", "a{1000}{30}", "a{1000}{40}", "(?i)\\w{20}", "[a-z]{3000}"] {
+    println(p + " " + regex.is_match(p, "x").to_string())
+  }
+}
+"#,
+    )
+    .unwrap();
+    let run = |target| success(cli(dir, &["run", "limit.shiki", "--target", target]));
+    let expected = run("interpreter");
+    assert!(
+        expected.contains("\\w{21} Err(\"invalid or oversized regex\")"),
+        "{expected}"
+    );
+    assert_eq!(run("js"), expected);
 }
