@@ -1,6 +1,6 @@
 # ADR 0218 — 完全な実行時の経路を速くする方法の調査
 
-調査のみ（今後の課題）。実装は変えない。[ADR 0156](0156-native-direct-structs-and-quantities.md) は、完全な実行時の経路（値を箱詰めする汎用の実行時、生成した Rust で約 640 KB）を最適化なし（`-Copt-level=0`）でコンパイルすると決めた。最適化するとビルドが 8〜13 秒になるためである。[ADR 0217](0217-direct-methods-iterators-and-collections.md) で直接経路を広げた後も、列挙型・ジェネリック関数・ジェネレータなどを使うプログラムはこの経路に残る。ビルドを遅くせずにこの経路を速くする方法を計測した。
+調査。方法 1 は [ADR 0220](0220-optimized-runtime-library.md) で実装した。[ADR 0156](0156-native-direct-structs-and-quantities.md) は、完全な実行時の経路（値を箱詰めする汎用の実行時、生成した Rust で約 640 KB）を最適化なし（`-Copt-level=0`）でコンパイルすると決めた。最適化するとビルドが 8〜13 秒になるためである。[ADR 0217](0217-direct-methods-iterators-and-collections.md) で直接経路を広げた後も、列挙型・ジェネリック関数・ジェネレータなどを使うプログラムはこの経路に残る。ビルドを遅くせずにこの経路を速くする方法を計測した。
 
 ## 調べた方法
 
