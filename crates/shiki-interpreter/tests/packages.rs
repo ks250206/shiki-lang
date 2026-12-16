@@ -167,15 +167,13 @@ fn public_method_can_construct_self_and_use_private_fields() {
 
 #[test]
 fn imports_do_not_hide_name_conflicts() {
-    for decl in [
-        "struct Int {}",
-        "fn println() {}",
-        "struct a {}",
-        "fn f(a: Int) {}",
-    ] {
+    for decl in ["struct Int {}", "fn println() {}", "struct a {}"] {
         let entry = format!("import a\n{decl}");
         assert_eq!(run(&entry, &[("a", "")]).unwrap_err().code, "SHK-N002");
     }
+    // A parameter may shadow a module alias in its own scope (#252).
+    let entry = "import a\nfn f(a: Int) -> Int { a + 1 }\nfn main() effects { Console } { println(f(1)) }";
+    assert_eq!(run(entry, &[("a", "")]).unwrap(), "2\n");
 }
 
 #[test]

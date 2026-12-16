@@ -501,11 +501,12 @@ fn implementation_and_bound_diagnostics() {
 }
 
 #[test]
-fn question_mark_does_not_convert_errors() {
+fn question_mark_converts_errors_only_through_from() {
+    // ADR 0194 replaces ADR 0104's "`?` does not convert": without a From
+    // implementation the error names the missing one.
     reject(
         r#"
 struct E { m: String }
-impl From[String] for E { fn from(m: String) -> E { E { m: m } } }
 fn f() -> Result[Int, E] {
   let n = "1".parse[Int]()?
   Ok(n)
@@ -513,7 +514,7 @@ fn f() -> Result[Int, E] {
 fn main() {}
 "#,
         "SHK-T001",
-        "expected E, found String",
+        "'?' cannot convert the error String to E: implement From[String] for E",
     );
     let explicit = r#"
 struct E { m: String }
