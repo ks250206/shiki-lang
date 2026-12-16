@@ -229,6 +229,14 @@ fn traits() effects { Console } {
   println((1.5.grad(fn(x: F64) -> F64 { x.scaled(3.0) }), 2.0.grad(fn(x: F64) -> F64 { x.scaled(x) })))
 }
 
+// A factorization reads the values without the derivative: an error, not a
+// zero gradient.
+fn factors() effects { Console } {
+  let x = Tensor[F64, 2, 2]([2.0, 0.0, 0.0, 3.0])
+  println(x.grad(fn(t: Tensor[F64, 2, 2]) -> F64 { t.determinant().unwrap_or(0.0) }))
+  println(x.grad(fn(t: Tensor[F64, 2, 2]) -> F64 { t.inverse().map(fn(i: Tensor[F64, 2, 2]) -> F64 { i.sum() }).unwrap_or(0.0) }))
+}
+
 fn main() effects { Console } {
   control()
   tensors()
@@ -237,4 +245,5 @@ fn main() effects { Console } {
   detached()
   limits()
   traits()
+  factors()
 }

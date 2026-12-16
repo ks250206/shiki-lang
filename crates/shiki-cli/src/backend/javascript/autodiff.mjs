@@ -959,6 +959,16 @@ scientificBinary = function (a, op, b, unit) {
   }
   return adPlain.scientificBinary(a, op, b, unit);
 };
+// The dense factorizations (linalg.mjs, only in programs that call them)
+// read the tensor's values without its derivative, so a tracked tensor is
+// unsupported, as in the interpreter's science.rs.
+if (typeof tensorFactor === "function") {
+  const adPlainFactor = tensorFactor;
+  tensorFactor = function (v, op, span) {
+    if (adTape !== null && v.nodes) adUnsupported();
+    return adPlainFactor(v, op, span);
+  };
+}
 scientificMethod = function (v, op, args, span) {
   const [a] = args;
   if (adTape === null || !(v.nodes || a?.nodes || a instanceof AdTracked))

@@ -290,7 +290,11 @@ async function hostTask(op, span, ctx, ...args) {
     else if (op === "Cli.args") value = ctx.host?.args ?? array([], span);
     else if (op === "Clock.now_millis") value = BigInt(Date.now());
     // Nanoseconds since the first reading, as the interpreter counts them.
-    else if (op === "Clock.monotonic_nanos") value = BigInt(Math.floor((clock() - (hostMonotonicStart ??= clock())) * 1e6));
+    else if (op === "Clock.monotonic_nanos") {
+      // The origin is taken before the reading, so the first one is >= 0.
+      hostMonotonicStart ??= clock();
+      value = BigInt(Math.floor((clock() - hostMonotonicStart) * 1e6));
+    }
     else if (op === "Task.sleep") {
       if (args[0] < 0n) throw new Error("negative duration");
       const limit = Math.max(10000, ctx.host?.timeout_ms ?? 10000);

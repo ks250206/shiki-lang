@@ -575,6 +575,12 @@ fn compare_execution_and_trap_spans() {
     );
     // Mutex, Semaphore and Atomic (ADR 0176).
     compare(&root, "crates/shiki-cli/tests/fixtures/locks.shiki", true);
+    // A first monotonic reading of zero or more, as in the interpreter.
+    compare(
+        &root,
+        "crates/shiki-cli/tests/fixtures/monotonic.shiki",
+        true,
+    );
     // The interpreter's call and value depth limits (#221, ADR 0177).
     compare(
         &root,
