@@ -22,8 +22,7 @@ macro_rules! show { ($($t:ty),*) => {$(impl Show for $t {
     fn show(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { Display::fmt(self, f) }
 })*} }
 show!(i64, f64, bool);
-fn quoted(f:&mut std::fmt::Formatter<'_>, text:&str, quote:char)->std::fmt::Result {
-    use std::fmt::Write;
+fn quoted<W:std::fmt::Write+?Sized>(f:&mut W, text:&str, quote:char)->std::fmt::Result {
     f.write_char(quote)?;
     for c in text.chars() {
         match c {
@@ -80,6 +79,13 @@ fn preview<T:Show>(value:&T)->String {
     let _ = std::fmt::write(&mut out, format_args!("{}", Shown(value)));
     if out.cut { out.text.push_str("..."); }
     out.text
+}
+// The first 80 characters of a shown value, then `...` (value::preview).
+fn cut(text:String)->String {
+    match text.char_indices().nth(80) {
+        Some((i,_)) => format!("{}...", &text[..i]),
+        None => text,
+    }
 }
 #[cold]
 fn assertion<T:Show>(op:&str, l:&T, r:&T)->String {
@@ -160,6 +166,11 @@ fn fixed(x:f64,n:usize,mode:u8,at:&str)->String {
         b'E' => format!("{x:.n$E}"),
         _ => format!("{x:.n$}"),
     }
+}
+
+// The order of `sorted` on F64 (operations.rs): NaNs last, -0 before +0.
+fn cmp_f64(x:f64, y:f64)->std::cmp::Ordering {
+    if x.is_nan() || y.is_nan() { x.is_nan().cmp(&y.is_nan()) } else { x.total_cmp(&y) }
 }
 
 // A bulk kernel's length or grid mismatch traps like an index (ADR 0090).

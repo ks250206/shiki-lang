@@ -483,6 +483,7 @@ fn compare_execution_and_trap_spans() {
         "review-regressions",
         "user-effects",
         "direct-structs-quantities",
+        "direct-methods-collections",
         "js-std-additions",
         "shared-cells",
         "trait-associated-functions",

@@ -2,7 +2,7 @@
 //! match anywhere discards the partial unit and selects the full runtime.
 //! Operate only on the checked AST, never on snippets of source or host code.
 use super::*;
-use crate::Ty;
+use crate::{Ty, types::Signature};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -44,12 +44,137 @@ fn printable(ty: &Ty) -> bool {
     matches!(ty, Ty::Int | Ty::F64 | Ty::Bool | Ty::Char | Ty::String)
 }
 
-/// A value of a printable type or a quantity as text, as `println` shows it.
+/// A value of a direct type as text, as `println` shows it.
 fn shown(ty: &Ty, value: &str) -> Option<String> {
     if printable(ty) {
         return Some(format!("{value}.to_string()"));
     }
-    Some(format!("quantity({value},{:?})", unit(ty)?))
+    if let Some(unit) = unit(ty) {
+        return Some(format!("quantity({value},{unit:?})"));
+    }
+    let mut code = format!("{{let v0=&({value});let mut s=String::new();");
+    write_shown(ty, "v0", false, 0, &mut code)?;
+    code.push_str("s}");
+    Some(code)
+}
+
+/// Statements that append the value at the place `v` to the String `s` as
+/// the runtime's Display does (value.rs): tuples, arrays and structs show
+/// their items, with strings and chars inside them quoted (ADR 0121).
+fn write_shown(ty: &Ty, v: &str, nested: bool, depth: usize, code: &mut String) -> Option<()> {
+    match ty {
+        Ty::Int | Ty::F64 | Ty::Bool => {
+            write!(
+                code,
+                "{{use std::fmt::Write;let _=write!(s,\"{{}}\",{v});}}"
+            )
+            .unwrap();
+        }
+        Ty::String if nested => write!(code, "let _=quoted(&mut s,{v},'\"');").unwrap(),
+        Ty::String => write!(code, "s.push_str({v});").unwrap(),
+        Ty::Char if nested => {
+            write!(
+                code,
+                "let _=quoted(&mut s,({v}).encode_utf8(&mut [0;4]),'\\'');"
+            )
+            .unwrap();
+        }
+        Ty::Char => write!(code, "s.push(*{v});").unwrap(),
+        Ty::Unit => code.push_str("s.push_str(\"()\");"),
+        _ if unit(ty).is_some() => {
+            write!(code, "s.push_str(&quantity(*{v},{:?}));", unit(ty)?).unwrap();
+        }
+        Ty::Array(item) | Ty::Sized(item, _) => {
+            repr(ty)?;
+            let x = format!("v{}", depth + 1);
+            write!(
+                code,
+                "s.push('[');for (i,{x}) in ({v}).iter().enumerate(){{if i>0{{s.push_str(\", \");}}"
+            )
+            .unwrap();
+            write_shown(item, &x, true, depth + 1, code)?;
+            code.push_str("}s.push(']');");
+        }
+        Ty::Map(key, value) => {
+            let (x, y) = (format!("v{}", depth + 1), format!("w{}", depth + 1));
+            write!(code, "s.push_str(\"Map{{\");for (i,({x},{y})) in ({v}).iter().enumerate(){{if i>0{{s.push_str(\", \");}}").unwrap();
+            write_shown(key, &x, true, depth + 1, code)?;
+            code.push_str("s.push_str(\": \");");
+            write_shown(value, &y, true, depth + 1, code)?;
+            code.push_str("}s.push('}');");
+        }
+        Ty::Set(key) => {
+            let x = format!("v{}", depth + 1);
+            write!(code, "s.push_str(\"Set{{\");for (i,{x}) in ({v}).iter().enumerate(){{if i>0{{s.push_str(\", \");}}").unwrap();
+            write_shown(key, &x, true, depth + 1, code)?;
+            code.push_str("}s.push('}');");
+        }
+        Ty::Option(item) => {
+            let x = format!("v{}", depth + 1);
+            write!(
+                code,
+                "match {v} {{None=>s.push_str(\"None\"),Some({x})=>{{s.push_str(\"Some(\");"
+            )
+            .unwrap();
+            write_shown(item, &x, true, depth + 1, code)?;
+            code.push_str("s.push(')');}}");
+        }
+        Ty::Result(ok, err) => {
+            let x = format!("v{}", depth + 1);
+            write!(code, "match {v} {{Ok({x})=>{{s.push_str(\"Ok(\");").unwrap();
+            write_shown(ok, &x, true, depth + 1, code)?;
+            write!(code, "s.push(')');}}Err({x})=>{{s.push_str(\"Err(\");").unwrap();
+            write_shown(err, &x, true, depth + 1, code)?;
+            code.push_str("s.push(')');}}");
+        }
+        Ty::Named(name, items) if name == TUPLE => {
+            code.push_str("s.push('(');");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    code.push_str("s.push_str(\", \");");
+                }
+                write_shown(item, &format!("&({v}).{i}"), true, depth + 1, code)?;
+            }
+            code.push_str("s.push(')');");
+        }
+        Ty::Named(name, _) => {
+            // Fields in name order, as the runtime's record map; a tuple
+            // struct shows as its constructor call: `P(1, 2)` (#216).
+            let fields = flat(ty)?;
+            let name = name.rsplit("::").next()?;
+            let name = name.rsplit('@').next()?;
+            let positional = fields.iter().any(|(k, _)| k == "0");
+            let order: Vec<usize> = if positional {
+                (0..fields.len())
+                    .map(|i| fields.iter().position(|(k, _)| *k == i.to_string()))
+                    .collect::<Option<_>>()?
+            } else {
+                (0..fields.len()).collect()
+            };
+            let open = if positional {
+                format!("{name}(")
+            } else {
+                format!("{name} {{ ")
+            };
+            write!(code, "s.push_str({open:?});").unwrap();
+            for (n, &k) in order.iter().enumerate() {
+                if n > 0 {
+                    code.push_str("s.push_str(\", \");");
+                }
+                if !positional {
+                    write!(code, "s.push_str({:?});", format!("{}: ", fields[k].0)).unwrap();
+                }
+                write_shown(&fields[k].1, &format!("&({v}).{k}"), true, depth + 1, code)?;
+            }
+            code.push_str(if positional {
+                "s.push(')');"
+            } else {
+                "s.push_str(\" }\");"
+            });
+        }
+        _ => return None,
+    }
+    Some(())
 }
 
 thread_local! {
@@ -158,10 +283,9 @@ fn columns(ty: &Ty) -> Option<Vec<(String, Ty)>> {
 
 fn repr(ty: &Ty) -> Option<String> {
     match ty {
-        Ty::Array(item) => Some(format!(
-            "Rc<Vec<{}>>",
-            scalar(item).map(String::from).or_else(|| row(item))?
-        )),
+        // Arrays of any direct value, nested arrays and tuples included
+        // (ADR 0217).
+        Ty::Array(item) => Some(format!("Rc<Vec<{}>>", repr(item)?)),
         // A vector is an array of its length (ADR 0107). A matrix is an
         // array of rows, outside the direct subset.
         Ty::Sized(item, dims) if dims.len() == 1 => Some(format!("Rc<Vec<{}>>", scalar(item)?)),
@@ -172,6 +296,19 @@ fn repr(ty: &Ty) -> Option<String> {
                 .collect();
             Some(format!("({},)", columns.join(",")))
         }
+        // Maps and sets of scalar or String keys are ordered by key, as the
+        // runtime's (value.rs, `Key`) (ADR 0217).
+        Ty::Map(key, value) => Some(format!(
+            "Rc<std::collections::BTreeMap<{},{}>>",
+            key_repr(key)?,
+            repr(value)?
+        )),
+        Ty::Set(key) => Some(format!(
+            "Rc<std::collections::BTreeSet<{}>>",
+            key_repr(key)?
+        )),
+        Ty::Option(item) => Some(format!("Option<{}>", repr(item)?)),
+        Ty::Result(ok, err) => Some(format!("Result<{},{}>", repr(ok)?, repr(err)?)),
         Ty::Named(name, _) if name != TUPLE => row(ty),
         // Tuples of direct values are Rust tuples: returning several values
         // (an array and a scalar, say) no longer leaves the direct subset.
@@ -185,6 +322,24 @@ fn repr(ty: &Ty) -> Option<String> {
         }
         _ => Some(scalar(ty)?.into()),
     }
+}
+
+/// The Rust type of a binding, written out so that `None`, `Ok(..)` and
+/// `Err(..)` need no inference from later uses. Empty for types without a
+/// direct representation, such as closures.
+fn annotation(ty: &Ty) -> String {
+    repr(ty).map_or(String::new(), |rust| format!(":{rust}"))
+}
+
+/// A map key or set element: types whose Rust order is the runtime's.
+fn key_repr(ty: &Ty) -> Option<&'static str> {
+    Some(match ty {
+        Ty::Int => "i64",
+        Ty::Bool => "bool",
+        Ty::Char => "char",
+        Ty::String => "String",
+        _ => return None,
+    })
 }
 
 /// A function-typed parameter borrows its closure: it can be called and
@@ -218,9 +373,21 @@ fn location(s: Span) -> String {
 struct Direct<'a> {
     checked: &'a Checked<'a>,
     functions: HashMap<&'a str, usize>,
+    /// The Rust name of every function emitted or queued, by the address
+    /// of its declaration: `f{i}` for program functions, `g{k}` for impl
+    /// methods.
+    emitted: RefCell<HashMap<usize, String>>,
+    /// Functions that lowered code calls but `reachable` did not find:
+    /// associated functions (`P.new()`) and impl methods (`p.step()`),
+    /// emitted after the reachable ones.
+    demanded: RefCell<Vec<(String, &'a Function, &'a Signature<'a>)>>,
     /// Function-typed locals in scope: closures and closure parameters.
     callables: RefCell<Vec<String>>,
     loops: Cell<bool>,
+    /// A counter for the names of generated temporaries.
+    fresh: Cell<usize>,
+    /// The enclosing loops: their Shiki labels and Rust labels.
+    labels: RefCell<Vec<(Option<String>, String)>>,
     /// The first (innermost) construct outside the direct subset, for
     /// `shiki build --explain`.
     reason: RefCell<Option<(Span, String)>>,
@@ -249,26 +416,23 @@ fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool)
     let program = checked.program;
     let _flat = FlatScope::enter(checked);
     // Only functions reachable from the entry are lowered: an imported module
-    // may define others the direct subset cannot express (ADR 0090). A call
-    // to a runtime builtin or a method from an impl block is itself rejected.
+    // may define others the direct subset cannot express (ADR 0090). Impl
+    // methods and associated functions are lowered when a call needs them.
     let direct = Direct {
         checked,
         callables: RefCell::new(vec![]),
         reason: RefCell::new(None),
         loops: Cell::new(false),
+        fresh: Cell::new(0),
+        labels: RefCell::new(vec![]),
         functions: program
             .functions
             .iter()
             .enumerate()
             .map(|(i, f)| (f.name.text.as_str(), i))
             .collect(),
-    };
-    let fail = |direct: &Direct, span: Span, why: &str| {
-        direct
-            .reason
-            .borrow_mut()
-            .take()
-            .unwrap_or((span, why.into()))
+        emitted: RefCell::new(HashMap::new()),
+        demanded: RefCell::new(vec![]),
     };
     let mut code = String::from(include_str!("direct.rs.in"));
     // The bulk Array[F64] kernels are the interpreter's own (ADR 0090).
@@ -276,12 +440,57 @@ fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool)
     writeln!(code, "mod fmath {{\n{}\n}}", include_str!("../fmath.rs")).unwrap();
     let reachable = reachable(checked, &direct.functions, direct.functions[entry]);
     // Ghost fns are never executed (ADR 0074).
-    for (i, f) in program
+    let lowered: Vec<_> = program
         .functions
         .iter()
         .enumerate()
         .filter(|&(i, f)| !f.ghost && reachable[i])
-    {
+        .collect();
+    for &(i, f) in &lowered {
+        direct
+            .emitted
+            .borrow_mut()
+            .insert(std::ptr::from_ref(f) as usize, format!("f{i}"));
+    }
+    for (i, f) in lowered {
+        let sig = &checked.globals.functions[&f.name.text];
+        direct.emit(&mut code, &format!("f{i}"), f, sig)?;
+    }
+    loop {
+        let next = direct.demanded.borrow_mut().pop();
+        let Some((id, f, sig)) = next else { break };
+        direct.emit(&mut code, &id, f, sig)?;
+    }
+    // `Err` or `None` from main is SHK-R011 (ADR 0114).
+    let main = &checked.globals.functions[entry];
+    let at = location(main.function.name.span);
+    let finish = match &main.result {
+        Ty::Result(_, e) => format!(
+            "if let Err(e)=&r{{trap({at},\"SHK-R011\",{})}}",
+            shown(e, "(*e)").ok_or((
+                main.function.name.span,
+                format!("the return type {}", main.result)
+            ))?
+        ),
+        Ty::Option(_) => {
+            format!("if r.is_none(){{trap({at},\"SHK-R011\",\"main returned None\")}}")
+        }
+        _ => String::new(),
+    };
+    writeln!(code, "#[unsafe(no_mangle)] pub extern \"C\" fn shiki_abi_version()->u32{{{}}}\nfn main(){{big_stack(||{{let r=f{}(0);{finish}}})}}",
+        crate::ABI_VERSION, direct.functions[entry]).unwrap();
+    Ok((code, direct.loops.get()))
+}
+
+impl<'a> Direct<'a> {
+    /// One function or method as `fn {id}(d:usize, params..)`.
+    fn emit(
+        &self,
+        code: &mut String,
+        id: &str,
+        f: &Function,
+        sig: &Signature<'_>,
+    ) -> Result<(), (Span, String)> {
         if f.generator || f.asynchronous {
             return Err((f.name.span, "generators and async functions".into()));
         }
@@ -294,9 +503,8 @@ fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool)
                 "contracts (requires, ensures, decreases)".into(),
             ));
         }
-        let sig = &checked.globals.functions[&f.name.text];
-        write!(code, "fn f{i}(d:usize").unwrap();
-        direct.callables.borrow_mut().clear();
+        write!(code, "fn {id}(d:usize").unwrap();
+        self.callables.borrow_mut().clear();
         for ((n, _), ty) in f.params.iter().zip(&sig.params) {
             let id = if n.text == "_" {
                 "_".into()
@@ -307,7 +515,7 @@ fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool)
                 return Err((n.span, format!("a parameter of type {ty}")));
             };
             if matches!(ty, Ty::Function(..)) {
-                direct.callables.borrow_mut().push(n.text.clone());
+                self.callables.borrow_mut().push(n.text.clone());
             }
             // A parameter's last use can move it (ADR 0105).
             let id = if id == "_" { id } else { format!("mut {id}") };
@@ -316,8 +524,12 @@ fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool)
         let Some(result) = repr(&sig.result) else {
             return Err((f.name.span, format!("the return type {}", sig.result)));
         };
-        let Some(body) = direct.expr(&f.body) else {
-            return Err(fail(&direct, f.body.span, "the function body"));
+        let Some(body) = self.expr(&f.body) else {
+            return Err(self
+                .reason
+                .borrow_mut()
+                .take()
+                .unwrap_or((f.body.span, "the function body".into())));
         };
         writeln!(
             code,
@@ -325,10 +537,64 @@ fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool)
             location(f.name.span),
         )
         .unwrap();
+        Ok(())
     }
-    writeln!(code, "#[unsafe(no_mangle)] pub extern \"C\" fn shiki_abi_version()->u32{{{}}}\nfn main(){{big_stack(||{{f{}(0);}})}}",
-        crate::ABI_VERSION, direct.functions[entry]).unwrap();
-    Ok((code, direct.loops.get()))
+
+    /// The Rust name of a function a call needs, queued for emission when
+    /// the reachable functions do not include it.
+    fn callee(
+        &self,
+        f: &'a Function,
+        sig: &'a Signature<'a>,
+        id: impl FnOnce(usize) -> String,
+    ) -> String {
+        let key = std::ptr::from_ref(f) as usize;
+        let mut emitted = self.emitted.borrow_mut();
+        if let Some(id) = emitted.get(&key) {
+            return id.clone();
+        }
+        let id = id(emitted.len());
+        emitted.insert(key, id.clone());
+        self.demanded.borrow_mut().push((id.clone(), f, sig));
+        id
+    }
+
+    /// The Rust name of the program function `name`.
+    fn function(&self, name: &str) -> Option<String> {
+        let &i = self.functions.get(name)?;
+        let f = &self.checked.program.functions[i];
+        if f.ghost {
+            return None;
+        }
+        let sig = self.checked.globals.functions.get(name)?;
+        Some(self.callee(f, sig, |_| format!("f{i}")))
+    }
+
+    /// The Rust name of the impl method `name` of a struct with a direct
+    /// representation: a method of an impl without type parameters, outside
+    /// standard traits (ADR 0104), which takes `self`.
+    fn method(&self, owner: &Ty, name: &str) -> Option<String> {
+        let Ty::Named(owner, args) = owner else {
+            return None;
+        };
+        if !args.is_empty() || owner == TUPLE {
+            return None;
+        }
+        let sig = self.checked.globals.methods.get(owner)?.get(name)?;
+        let f = sig.function;
+        // Inherited trait defaults are declared in the trait, not an impl.
+        let declared =
+            self.checked.program.impls.iter().any(|imp| {
+                imp.generics.is_empty() && imp.methods.iter().any(|m| std::ptr::eq(m, f))
+            });
+        if !declared
+            || self.checked.hook(f).is_some()
+            || f.params.first().is_none_or(|(n, _)| n.text != "self")
+        {
+            return None;
+        }
+        Some(self.callee(f, sig, |k| format!("g{k}")))
+    }
 }
 
 /// Functions the entry can call or name, directly or through other functions.
@@ -420,8 +686,11 @@ impl Direct<'_> {
             };
             write!(code, ",{id}:{}", repr(ty)?).unwrap();
         }
-        let body = self.expr(&c.body)?;
-        write!(code, "|->{} {{ enter(d,at); {} }}}}", repr(result)?, body).unwrap();
+        // A closure body cannot leave an enclosing loop.
+        let labels = self.labels.take();
+        let body = self.expr(&c.body);
+        *self.labels.borrow_mut() = labels;
+        write!(code, "|->{} {{ enter(d,at); {} }}}}", repr(result)?, body?).unwrap();
         Some(code)
     }
 
@@ -430,14 +699,14 @@ impl Direct<'_> {
         let Ty::Function(params, result, _) = ty else {
             return None;
         };
-        let index = self.functions.get(n.text.as_str())?;
+        let index = self.function(&n.text)?;
         let mut code = String::from("(move |d:usize,_:&'static str");
         let mut args = String::new();
         for (i, p) in params.iter().enumerate() {
             write!(code, ",a{i}:{}", repr(p)?).unwrap();
             write!(args, ",a{i}").unwrap();
         }
-        write!(code, "|->{} {{ f{index}(d{args}) }})", repr(result)?).unwrap();
+        write!(code, "|->{} {{ {index}(d{args}) }})", repr(result)?).unwrap();
         Some(code)
     }
 
@@ -462,8 +731,19 @@ impl Direct<'_> {
         use ExprKind::*;
         // Standard-trait elaboration (ADR 0104) needs the full runtime.
         // A struct literal with defaults (ADR 0111) is "a struct value".
-        if !matches!(e.kind, DefaultStruct(..)) && self.checked.rewrite(e).is_some() {
-            return self.miss(e.span, "standard traits");
+        if !matches!(e.kind, DefaultStruct(..))
+            && let Some(rewrite) = self.checked.rewrite(e)
+        {
+            // `P.new(..)` calls the associated function `P@new` (ADR 0119).
+            return match &rewrite.kind {
+                Call(n, _)
+                    if self.functions.contains_key(n.text.as_str())
+                        && !self.is_callable(&n.text) =>
+                {
+                    self.expression(rewrite)
+                }
+                _ => self.miss(e.span, "standard traits"),
+            };
         }
         // A literal of a record with an invariant runs its checked
         // constructor (ADR 0166) through the full runtime.
@@ -484,9 +764,55 @@ impl Direct<'_> {
                 _ => None,
             };
         }
-        let rust = repr(ty)?;
+        // Early exits have type Never; Rust's `!` coerces to any type.
+        match &e.kind {
+            Return(value) => {
+                let value = match value {
+                    Some(v) => self.expr(v)?,
+                    None => "()".into(),
+                };
+                return Some(format!("(return {value})"));
+            }
+            Break(label, value) => {
+                let target = self.target(label.as_ref())?;
+                return Some(match value {
+                    Some(v) => format!("(break {target} {})", self.expr(v)?),
+                    None => format!("(break {target})"),
+                });
+            }
+            Continue(label) => return Some(format!("(continue {})", self.target(label.as_ref())?)),
+            _ => {}
+        }
+        let rust = if *ty == Ty::Never {
+            "()".into()
+        } else {
+            repr(ty)?
+        };
         Some(match &e.kind {
             Lit(Literal::Unit) => "()".into(),
+            // `None`, `Some(x)`, `Ok(x)` and `Err(e)` (ADR 0217).
+            Var(n) if matches!(ty, Ty::Option(_)) && tag(&n.text) == "None" => "None".into(),
+            Call(n, a)
+                if a.len() == 1
+                    && !self.functions.contains_key(n.text.as_str())
+                    && !self.is_callable(&n.text)
+                    && matches!(
+                        (tag(&n.text), ty),
+                        ("Some", Ty::Option(_)) | ("Ok" | "Err", Ty::Result(..))
+                    ) =>
+            {
+                format!("{}({})", tag(&n.text), self.expr(&a[0])?)
+            }
+            Match(value, arms) => self.matched(value, arms)?,
+            // `e?` returns a `None` or an `Err` from the function.
+            Try(value) => {
+                let inner = self.expr(value)?;
+                match self.checked.type_at(value.span)? {
+                    Ty::Option(_) => format!("(match {inner} {{Some(x)=>x,None=>return None}})"),
+                    Ty::Result(..) => format!("(match {inner} {{Ok(x)=>x,Err(e)=>return Err(e)}})"),
+                    _ => return None,
+                }
+            }
             Lit(Literal::Bool(b)) => b.to_string(),
             Lit(Literal::Int(n)) => format!("{n}i64"),
             Lit(Literal::Float(x)) => format!("f64::from_bits({})", x.to_bits()),
@@ -534,7 +860,11 @@ impl Direct<'_> {
                 } else if printable(arg) {
                     format!("emit({}, {}, {at})", self.expr(&a[0])?, n.text == "println")
                 } else {
-                    return None;
+                    format!(
+                        "emit({}, {}, {at})",
+                        shown(arg, &self.expr(&a[0])?)?,
+                        n.text == "println"
+                    )
                 }
             }
             Call(n, a) if n.text == TUPLE => {
@@ -545,13 +875,23 @@ impl Direct<'_> {
                 self.format(a, &at)?
             }
             Call(n, a)
+                if a.is_empty()
+                    && matches!(
+                        n.text.as_str(),
+                        "Map.new" | "SortedMap.new" | "Set.new" | "SortedSet.new"
+                    )
+                    && !self.functions.contains_key(n.text.as_str()) =>
+            {
+                format!("{{let m:{rust}=Default::default();m}}")
+            }
+            Call(n, a)
                 if n.text.starts_with("Soa.") && !self.functions.contains_key(n.text.as_str()) =>
             {
                 // Typed, so an unused empty Soa still has column types.
                 format!("{{let s:{rust}={};s}}", self.soa_new(&n.text, a, ty, &at)?)
             }
             Call(n, a) => {
-                let mut code = format!("f{}(d+1", self.functions.get(n.text.as_str())?);
+                let mut code = format!("{}(d+1", self.function(&n.text)?);
                 for arg in a {
                     write!(code, ",{}", self.argument(arg)?).unwrap();
                 }
@@ -625,7 +965,7 @@ impl Direct<'_> {
                             let Call(helper, _) = &value.kind else {
                                 return None;
                             };
-                            format!("f{}(d+1)", self.functions.get(helper.text.as_str())?)
+                            format!("{}(d+1)", self.function(&helper.text)?)
                         }
                     };
                     write!(code, "let a{k}={value};").unwrap();
@@ -646,51 +986,79 @@ impl Direct<'_> {
                 write!(code, "({},)}}", items.join(",")).unwrap();
                 code
             }
-            While(c, spec, body) if plain(spec) => {
+            // `S { f: v, ..base }`: the fields in source order, then the base.
+            Update(_, fields, base) => {
+                let order = flat(ty)?;
+                let mut code = String::from("{");
+                let mut slots = vec![];
+                for (field, value) in fields {
+                    let k = order.iter().position(|(f, _)| *f == field.text)?;
+                    write!(code, "let a{k}={};", self.expr(value)?).unwrap();
+                    slots.push(k);
+                }
+                write!(code, "let mut b={};", self.expr(base)?).unwrap();
+                for k in slots {
+                    write!(code, "b.{k}=a{k};").unwrap();
+                }
+                code.push_str("b}");
+                code
+            }
+            // Every loop has a Rust label, so `break` inside a match block
+            // still names its loop (ADR 0217). `while let` is a loop around
+            // a match whose other arm breaks.
+            While(c, spec, body) if spec.decreases.is_none() && spec.invariants.is_empty() => {
                 self.loops.set(true);
-                format!(
-                    "{{while ({}){{let _={};}}}}",
-                    self.expr(c)?,
-                    self.expr(body)?
-                )
+                let cond = self.expr(c)?;
+                let (label, body) = self.in_loop(spec, || self.expr(body))?;
+                if spec.form == LoopForm::Loop {
+                    format!("({label}: loop {{let _={body};}})")
+                } else {
+                    format!("{{{label}: while ({cond}){{let _={body};}}}}")
+                }
             }
             For(p, items, spec, body) if plain(spec) => {
                 self.loops.set(true);
-                let name = match &p.kind {
-                    PatKind::Bind(n) if n.text != "_" => format!("mut {}", local(&n.text)),
-                    PatKind::Bind(_) | PatKind::Wild => "_".into(),
-                    _ => return None,
+                // A destructuring pattern binds from each item in turn.
+                let (name, binds) = match &p.kind {
+                    PatKind::Bind(n) if n.text != "_" => {
+                        (format!("mut {}", local(&n.text)), String::new())
+                    }
+                    PatKind::Bind(_) | PatKind::Wild => ("_".into(), String::new()),
+                    _ => {
+                        let item = match self.checked.type_at(items.span)? {
+                            Ty::Iterator(t) | Ty::Array(t) | Ty::Sized(t, _) | Ty::Soa(t) => t,
+                            _ => return None,
+                        };
+                        let mut binds = String::new();
+                        self.binds(p, item, "(&_it)", &mut binds)?;
+                        ("_it".into(), binds)
+                    }
                 };
-                if let Binary(op, a, b) = &items.kind
+                let (head, iter) = if let Binary(op, a, b) = &items.kind
                     && matches!(op.as_str(), "..<" | "..=")
                 {
                     let range = if op == "..<" { ".." } else { "..=" };
-                    format!(
-                        "{{for {name} in ({}){range}({}) {{let _={};}}}}",
-                        self.expr(a)?,
-                        self.expr(b)?,
-                        self.expr(body)?
+                    (
+                        String::new(),
+                        format!("({}){range}({})", self.expr(a)?, self.expr(b)?),
                     )
                 } else if let Some(Ty::Soa(item)) = self.checked.type_at(items.span) {
                     // Rows are reassembled one at a time (ADR 0109).
-                    format!(
-                        "{{let _s={};for _j in 0.._s.0.len() {{let {name}={};let _={};}}}}",
-                        self.expr(items)?,
-                        soa_row(item, "_s", "_j")?,
-                        self.expr(body)?
+                    (
+                        format!("let _s={};", self.expr(items)?),
+                        format!("(0.._s.0.len()).map(|_j|{})", soa_row(item, "_s", "_j")?),
                     )
-                } else if matches!(
-                    self.checked.type_at(items.span),
-                    Some(Ty::Array(_) | Ty::Sized(..))
-                ) {
-                    format!(
-                        "{{let _xs={};for {name} in _xs.iter().cloned() {{let _={};}}}}",
-                        self.expr(items)?,
-                        self.expr(body)?
-                    )
+                } else if let Some(Ty::Iterator(_)) = self.checked.type_at(items.span) {
+                    let pipe = self.pipe(items, &at)?;
+                    (pipe.setup, pipe.iter)
                 } else {
-                    return None;
-                }
+                    (
+                        format!("let _xs={};", self.expr(items)?),
+                        "_xs.iter().cloned()".into(),
+                    )
+                };
+                let (label, body) = self.in_loop(spec, || self.expr(body))?;
+                format!("{{{head}{label}: for {name} in {iter} {{{binds}let _={body};}}}}")
             }
             Unary(op, x) if op == "-" && matches!(ty, Ty::Array(_) | Ty::Sized(..)) => {
                 let negate = match element(ty)? {
@@ -774,6 +1142,18 @@ impl Direct<'_> {
                 };
                 format!("read(&({base}), {}, {})", self.expr(i)?, location(i.span))
             }
+            // A method of an impl block, called like a function with the
+            // receiver first (ADR 0217).
+            Method(a, name, args)
+                if let Some(id) = self.method(self.checked.type_at(a.span)?, &name.text) =>
+            {
+                let mut code = format!("{id}(d+1,{}", self.expr(a)?);
+                for arg in args {
+                    write!(code, ",{}", self.argument(arg)?).unwrap();
+                }
+                code.push(')');
+                code
+            }
             Method(a, name, args)
                 if matches!(self.checked.type_at(a.span), Some(Ty::Sized(..))) =>
             {
@@ -782,7 +1162,46 @@ impl Direct<'_> {
             Method(a, name, args) if args.is_empty() => {
                 let receiver = self.checked.type_at(a.span)?;
                 match (name.text.as_str(), receiver) {
-                    ("collect", Ty::Iterator(_)) => self.collect(a, &rust, &at)?,
+                    ("collect", Ty::Iterator(_)) => self
+                        .collect(a, &rust, &at)
+                        .or_else(|| self.consume(e, &rust, &at))?,
+                    ("count" | "sum" | "product", Ty::Iterator(_)) => {
+                        self.consume(e, &rust, &at)?
+                    }
+                    // operations.rs: Int, Char and Bool sort by value, F64
+                    // with NaNs last, and String by its bytes.
+                    ("sorted", Ty::Array(item)) => {
+                        let sort = match **item {
+                            Ty::Int | Ty::Char | Ty::Bool => "sort_unstable()",
+                            Ty::String => "sort()",
+                            Ty::F64 => "sort_by(|a,b|cmp_f64(*a,*b))",
+                            _ => return None,
+                        };
+                        format!(
+                            "{{let xs={};let mut v=xs.to_vec();v.{sort};let v:{rust}=Rc::new(v);v}}",
+                            self.receiver(a)?
+                        )
+                    }
+                    ("trim" | "trim_start" | "trim_end", Ty::String) => {
+                        format!("({}).{}().to_owned()", self.expr(a)?, name.text)
+                    }
+                    ("is_empty", Ty::String) => format!("({}).is_empty()", self.expr(a)?),
+                    ("is_some" | "is_none", Ty::Option(_))
+                    | ("is_ok" | "is_err", Ty::Result(..)) => {
+                        format!("({}).{}()", self.expr(a)?, name.text)
+                    }
+                    // operations.rs: `called unwrap on None`, or on the
+                    // `Err` shown as println shows it, cut like an assertion
+                    // operand.
+                    ("unwrap", Ty::Option(_)) => format!(
+                        "(match {} {{Some(x)=>x,None=>trap({at},\"SHK-R003\",\"called unwrap on None\")}})",
+                        self.expr(a)?
+                    ),
+                    ("unwrap", Ty::Result(..)) => format!(
+                        "(match {} {{Ok(x)=>x,r=>trap({at},\"SHK-R003\",format_args!(\"called unwrap on {{}}\",cut({})))}})",
+                        self.expr(a)?,
+                        shown(receiver, "r")?
+                    ),
                     ("to_f64", Ty::Int) => format!("(({}) as f64)", self.expr(a)?),
                     ("to_string", Ty::Int | Ty::F64 | Ty::Bool | Ty::Char) => {
                         format!("({}).to_string()", self.expr(a)?)
@@ -832,6 +1251,18 @@ impl Direct<'_> {
                             ),
                         }
                     }
+                    ("len" | "is_empty", Ty::Map(..) | Ty::Set(_)) => {
+                        let base = if let Var(n) = &a.kind {
+                            local(&n.text)
+                        } else {
+                            self.expr(a)?
+                        };
+                        if name.text == "len" {
+                            format!("(({base}).len() as i64)")
+                        } else {
+                            format!("({base}).is_empty()")
+                        }
+                    }
                     ("len", Ty::Array(_)) => {
                         let base = if let Var(n) = &a.kind {
                             local(&n.text)
@@ -871,6 +1302,31 @@ impl Direct<'_> {
                 };
                 write!(code, "bulk_ok({call},{at})}}").unwrap();
                 code
+            }
+            Method(_, name, args) if args.len() == 2 && name.text == "fold" => {
+                self.consume(e, &rust, &at)?
+            }
+            Method(a, name, args)
+                if args.len() == 2 && matches!(self.checked.type_at(a.span), Some(Ty::Map(..))) =>
+            {
+                match name.text.as_str() {
+                    "insert" => self.update(a, args, "insert(x0,x1)")?,
+                    "update" => self.upsert(a, args, &at)?,
+                    "get_or" => format!(
+                        "{{let m={};let k={};let y={};m.get(&k).cloned().unwrap_or(y)}}",
+                        self.lookup(a)?,
+                        self.expr(&args[0])?,
+                        self.expr(&args[1])?
+                    ),
+                    _ => return None,
+                }
+            }
+            Method(a, name, args)
+                if args.len() == 3
+                    && name.text == "upsert"
+                    && matches!(self.checked.type_at(a.span), Some(Ty::Map(..))) =>
+            {
+                self.upsert(a, args, &at)?
             }
             Method(a, name, args) if args.len() == 1 => {
                 let receiver = self.checked.type_at(a.span)?;
@@ -929,6 +1385,63 @@ impl Direct<'_> {
                         self.expr(a)?,
                         self.expr(&args[0])?
                     ),
+                    ("get", Ty::Map(..)) => format!(
+                        "{{let m={};let k={};m.get(&k).cloned()}}",
+                        self.lookup(a)?,
+                        self.expr(&args[0])?
+                    ),
+                    ("contains_key", Ty::Map(..)) | ("contains", Ty::Set(_)) => format!(
+                        "{{let m={};let k={};m.{}(&k)}}",
+                        self.lookup(a)?,
+                        self.expr(&args[0])?,
+                        name.text
+                    ),
+                    ("insert", Ty::Set(_)) => self.update(a, args, "insert(x0)")?,
+                    ("remove", Ty::Map(..) | Ty::Set(_)) => self.update(a, args, "remove(&x0)")?,
+                    ("unwrap_or", Ty::Option(_)) => format!(
+                        "{{let o={};let y={};match o {{Some(x)=>x,None=>y}}}}",
+                        self.expr(a)?,
+                        self.expr(&args[0])?
+                    ),
+                    ("unwrap_or", Ty::Result(..)) => format!(
+                        "{{let o={};let y={};match o {{Ok(x)=>x,Err(_)=>y}}}}",
+                        self.expr(a)?,
+                        self.expr(&args[0])?
+                    ),
+                    ("expect", Ty::Option(_)) => format!(
+                        "{{let o={};let m={};match o {{Some(x)=>x,None=>trap({at},\"SHK-R003\",m)}}}}",
+                        self.expr(a)?,
+                        self.expr(&args[0])?
+                    ),
+                    ("expect", Ty::Result(..)) => format!(
+                        "{{let o={};let m={};match o {{Ok(x)=>x,Err(_)=>trap({at},\"SHK-R003\",m)}}}}",
+                        self.expr(a)?,
+                        self.expr(&args[0])?
+                    ),
+                    ("contains" | "starts_with" | "ends_with", Ty::String) => format!(
+                        "{{let s={};let p={};s.{}(p.as_str())}}",
+                        self.expr(a)?,
+                        self.expr(&args[0])?,
+                        name.text
+                    ),
+                    ("split", Ty::String) => format!(
+                        "{{let s={};let p={};let parts:{rust}=Rc::new(s.split(p.as_str()).map(String::from).collect());parts}}",
+                        self.expr(a)?,
+                        self.expr(&args[0])?
+                    ),
+                    // Strings join as they are, other scalars as println
+                    // shows them (operations.rs).
+                    ("join", Ty::Array(item)) if printable(item) => format!(
+                        "{{let xs={};let sep={};let mut out=String::new();for (i,x) in xs.iter().enumerate(){{if i>0{{out.push_str(&sep);}}{}}}out}}",
+                        self.receiver(a)?,
+                        self.expr(&args[0])?,
+                        if **item == Ty::String {
+                            "out.push_str(x);"
+                        } else {
+                            "out.push_str(&x.to_string());"
+                        }
+                    ),
+                    ("any" | "all" | "for_each", Ty::Iterator(_)) => self.consume(e, &rust, &at)?,
                     ("push", Ty::Soa(item)) => format!(
                         "{{let mut s={};let r={};{}s}}",
                         self.expr(a)?,
@@ -984,7 +1497,7 @@ impl Direct<'_> {
         matches!(&e.kind, ExprKind::Var(n) if self.checked.globals.moves.contains(&n.span))
             && matches!(
                 self.checked.type_at(e.span),
-                Some(Ty::Array(_) | Ty::String)
+                Some(Ty::Array(_) | Ty::String | Ty::Map(..) | Ty::Set(_))
             )
     }
 
@@ -995,6 +1508,64 @@ impl Direct<'_> {
             ExprKind::Var(n) if self.moved(e) => Some(format!("{}.clone()", local(&n.text))),
             _ => self.expr(e),
         }
+    }
+
+    /// A map or set receiver that a query only reads: a variable is
+    /// borrowed, not moved or shared.
+    fn lookup(&self, e: &Expr) -> Option<String> {
+        match &e.kind {
+            ExprKind::Var(n) if !self.moved(e) => Some(format!("&{}", local(&n.text))),
+            _ => self.expr(e),
+        }
+    }
+
+    /// `m.insert(k, v)`, `s.insert(x)` and `remove`: a map or set updated
+    /// in place when uniquely owned, like [`Self::grow`]. `call` names the
+    /// arguments `x0`, `x1`.
+    fn update(&self, receiver: &Expr, args: &[Expr], call: &str) -> Option<String> {
+        let base = self.expr(receiver)?;
+        let mut lets = String::new();
+        for (i, arg) in args.iter().enumerate() {
+            write!(lets, "let x{i}={};", self.expr(arg)?).unwrap();
+        }
+        Some(
+            if crate::uniqueness::late_receiver(receiver, args) && self.moved(receiver) {
+                format!("{{{lets}let mut out={base};Rc::make_mut(&mut out).{call};out}}")
+            } else {
+                format!("{{let mut out={base};{lets}Rc::make_mut(&mut out).{call};out}}")
+            },
+        )
+    }
+
+    /// `m.update(k, f)` and `m.upsert(k, default, f)`: `f` maps the current
+    /// value, the default is inserted as is, and a missing key leaves
+    /// `update` unchanged. Callback traps report the call at `at`, like the
+    /// interpreter. The map is updated in place when uniquely owned.
+    fn upsert(&self, receiver: &Expr, args: &[Expr], at: &str) -> Option<String> {
+        let (key, f) = (&args[0], &args[args.len() - 1]);
+        let default = (args.len() == 3).then(|| &args[1]);
+        let base = self.expr(receiver)?;
+        let mut lets = format!("let x0={};", self.expr(key)?);
+        if let Some(default) = default {
+            write!(lets, "let x1={};", self.expr(default)?).unwrap();
+        }
+        let c = self.callback(&mut lets, f)?;
+        let missing = if default.is_some() {
+            "Some(x1)"
+        } else {
+            "None"
+        };
+        let call = format!(
+            "let v=match out.get(&x0){{Some(v)=>Some({c}(d+1,{at},v.clone())),None=>{missing}}};\
+             if let Some(v)=v{{Rc::make_mut(&mut out).insert(x0,v);}}out}}"
+        );
+        Some(
+            if crate::uniqueness::late_receiver(receiver, args) && self.moved(receiver) {
+                format!("{{{lets}let mut out={base};{call}")
+            } else {
+                format!("{{let mut out={base};{lets}{call}")
+            },
+        )
     }
 
     /// `xs.push(x)` or `xs.concat(ys)`: the receiver's storage is reused
@@ -1120,32 +1691,26 @@ impl Direct<'_> {
 
     fn statement(&self, stmt: &Statement) -> Option<String> {
         Some(match stmt {
-            // `let (a, b) = pair` binds each element; nested or literal
-            // patterns keep the full runtime.
+            // `let (a, b) = pair` and other irrefutable patterns bind the
+            // parts of the value.
             Statement::Bind(pattern, _, value) => {
-                let PatKind::Variant(name, fields) = &pattern.kind else {
-                    return None;
-                };
-                if name.text != TUPLE {
-                    return None;
-                }
-                let names = fields
-                    .iter()
-                    .map(|p| match &p.kind {
-                        PatKind::Bind(n) if n.text != "_" => {
-                            Some(format!("mut {}", local(&n.text)))
-                        }
-                        PatKind::Bind(_) | PatKind::Wild => Some("_".into()),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                format!("let ({},)={};", names.join(","), self.expr(value)?)
+                let ty = self.checked.type_at(value.span)?;
+                let k = self.fresh();
+                let mut code = format!("let p{k}{}={};", annotation(ty), self.expr(value)?);
+                self.binds(pattern, ty, &format!("(&p{k})"), &mut code)?;
+                code
             }
             Statement::Let { name, value, .. } if name.text == "_" => {
                 format!("let _={};", self.expr(value)?)
             }
             Statement::Let { name, value, .. } => {
-                let code = format!("let mut {}={};", local(&name.text), self.expr(value)?);
+                let ty = self.checked.type_at(value.span);
+                let code = format!(
+                    "let mut {}{}={};",
+                    local(&name.text),
+                    ty.map_or(String::new(), annotation),
+                    self.expr(value)?
+                );
                 if matches!(self.checked.type_at(value.span), Some(Ty::Function(..))) {
                     // A local closure must not hide a function of the same name.
                     if self.functions.contains_key(name.text.as_str()) {
@@ -1224,6 +1789,22 @@ impl Direct<'_> {
                                     self.expr(&args[0])?,
                                     soa_push(item, &id, "r")?
                                 ));
+                            }
+                            (
+                                crate::eval::SelfMut::Method(op @ ("insert" | "remove"), args),
+                                Ty::Map(..) | Ty::Set(_),
+                            ) => {
+                                let mut code = String::from("{");
+                                for (i, arg) in args.iter().enumerate() {
+                                    write!(code, "let x{i}={};", self.expr(arg)?).unwrap();
+                                }
+                                let call = match (op, args.len()) {
+                                    ("insert", 2) => "insert(x0,x1)",
+                                    ("insert", _) => "insert(x0)",
+                                    _ => "remove(&x0)",
+                                };
+                                write!(code, "Rc::make_mut(&mut {id}).{call};}}").unwrap();
+                                return Some(code);
                             }
                             (crate::eval::SelfMut::Method("push", args), Ty::Array(_)) => {
                                 return Some(format!(
@@ -1305,6 +1886,439 @@ impl Direct<'_> {
                 )
             }
         })
+    }
+}
+
+impl Direct<'_> {
+    /// Run `f` for the body of a loop with this spec, which `break` and
+    /// `continue` then name by its Rust label.
+    fn in_loop<T>(&self, spec: &LoopSpec, f: impl FnOnce() -> Option<T>) -> Option<(String, T)> {
+        let label = format!("'w{}", self.fresh());
+        self.labels
+            .borrow_mut()
+            .push((spec.label.as_ref().map(|l| l.text.clone()), label.clone()));
+        let result = f();
+        self.labels.borrow_mut().pop();
+        Some((label, result?))
+    }
+
+    /// The Rust label of the loop that `break` or `continue` leaves.
+    fn target(&self, label: Option<&Name>) -> Option<String> {
+        let labels = self.labels.borrow();
+        let found = match label {
+            None => labels.last(),
+            Some(l) => labels
+                .iter()
+                .rev()
+                .find(|(n, _)| n.as_deref() == Some(&l.text)),
+        };
+        Some(found?.1.clone())
+    }
+
+    /// `match`: the arms in order, each tested against the scrutinee in a
+    /// labeled block; bindings clone the matched parts (eval.rs,
+    /// `matches_pattern`).
+    fn matched(&self, value: &Expr, arms: &[Arm]) -> Option<String> {
+        let ty = self.checked.type_at(value.span)?;
+        let k = self.fresh();
+        let mut code = format!(
+            "('m{k}: {{let s{k}{}={};",
+            annotation(ty),
+            self.expr(value)?
+        );
+        let place = format!("(&s{k})");
+        for arm in arms {
+            let test = self.test(&arm.pattern, ty, &place)?;
+            let mut binds = String::new();
+            self.binds(&arm.pattern, ty, &place, &mut binds)?;
+            let depth = self.callables.borrow().len();
+            let arm_code = (|| {
+                let guard = match &arm.guard {
+                    Some(g) => Some(self.expr(g)?),
+                    None => None,
+                };
+                let body = self.expr(&arm.body)?;
+                Some(match guard {
+                    Some(g) => format!("if {test} {{{binds}if {g} {{break 'm{k} {body};}}}}"),
+                    None => format!("if {test} {{{binds}break 'm{k} {body};}}"),
+                })
+            })();
+            self.callables.borrow_mut().truncate(depth);
+            code.push_str(&arm_code?);
+        }
+        code.push_str("unreachable!()})");
+        Some(code)
+    }
+
+    /// Whether the value at `place` (a `&T` expression) matches `p`, without
+    /// binding names.
+    fn test(&self, p: &Pattern, ty: &Ty, place: &str) -> Option<String> {
+        Some(match (&p.kind, ty) {
+            (PatKind::Wild | PatKind::Bind(_), _) | (PatKind::Lit(Literal::Unit), Ty::Unit) => {
+                "true".into()
+            }
+            (PatKind::At(_, inner), _) => self.test(inner, ty, place)?,
+            (PatKind::Lit(Literal::Int(n)), Ty::Int) => format!("(*{place}=={n}i64)"),
+            (PatKind::Lit(Literal::Bool(b)), Ty::Bool) => format!("(*{place}=={b})"),
+            (PatKind::Lit(Literal::Char(c)), Ty::Char) => format!("(*{place}=={c:?})"),
+            (PatKind::Lit(Literal::String(t)), Ty::String) => format!("({place}.as_str()=={t:?})"),
+            (PatKind::Range(..), Ty::Int | Ty::Char) => {
+                let (lo, hi, inclusive) = p.kind.range()?;
+                let bound = |l: &Literal| match l {
+                    Literal::Int(n) => Some(format!("{n}i64")),
+                    Literal::Char(c) => Some(format!("{c:?}")),
+                    _ => None,
+                };
+                let op = if inclusive { "..=" } else { ".." };
+                format!("({}{op}{}).contains({place})", bound(lo)?, bound(hi)?)
+            }
+            // Alternatives that bind no names.
+            (PatKind::Or(alternatives), _) if p.bindings().is_empty() => {
+                let tests = alternatives
+                    .iter()
+                    .map(|a| self.test(a, ty, place))
+                    .collect::<Option<Vec<_>>>()?;
+                format!("({})", tests.join("||"))
+            }
+            (PatKind::Variant(n, items), Ty::Named(name, types))
+                if n.text == TUPLE && name == TUPLE =>
+            {
+                let mut tests = vec!["true".to_owned()];
+                for (i, (p, t)) in items.iter().zip(types).enumerate() {
+                    tests.push(self.test(p, t, &format!("(&({place}).{i})"))?);
+                }
+                format!("({})", tests.join("&&"))
+            }
+            (PatKind::Variant(n, items), Ty::Option(t)) => match (tag(&n.text), items.as_slice()) {
+                ("None", []) => format!("{place}.is_none()"),
+                ("Some", [inner]) => format!(
+                    "({place}.is_some()&&{})",
+                    self.test(inner, t, &format!("{place}.as_ref().unwrap()"))?
+                ),
+                _ => return None,
+            },
+            (PatKind::Variant(n, items), Ty::Result(t, e)) => {
+                match (tag(&n.text), items.as_slice()) {
+                    ("Ok", [inner]) => format!(
+                        "({place}.is_ok()&&{})",
+                        self.test(inner, t, &format!("{place}.as_ref().ok().unwrap()"))?
+                    ),
+                    ("Err", [inner]) => format!(
+                        "({place}.is_err()&&{})",
+                        self.test(inner, e, &format!("{place}.as_ref().err().unwrap()"))?
+                    ),
+                    _ => return None,
+                }
+            }
+            (PatKind::Struct(_, fields, _), Ty::Named(..)) => {
+                let all = flat(ty)?;
+                let mut tests = vec!["true".to_owned()];
+                for (field, p) in fields {
+                    let k = all.iter().position(|(f, _)| *f == field.text)?;
+                    tests.push(self.test(p, &all[k].1, &format!("(&({place}).{k})"))?);
+                }
+                format!("({})", tests.join("&&"))
+            }
+            _ => return None,
+        })
+    }
+
+    /// `let` statements binding the names of `p`, which matches the value at
+    /// `place`, to clones of its parts.
+    fn binds(&self, p: &Pattern, ty: &Ty, place: &str, out: &mut String) -> Option<()> {
+        match (&p.kind, ty) {
+            (PatKind::Bind(n), _) if n.text != "_" => {
+                // Functions are never bound by patterns in the direct subset.
+                if matches!(ty, Ty::Function(..)) || self.is_callable(&n.text) {
+                    return None;
+                }
+                repr(ty)?;
+                write!(out, "let mut {}=({place}).clone();", local(&n.text)).unwrap();
+            }
+            (PatKind::At(n, inner), _) => {
+                self.binds(
+                    &Pattern {
+                        span: p.span,
+                        kind: PatKind::Bind(n.clone()),
+                    },
+                    ty,
+                    place,
+                    out,
+                )?;
+                self.binds(inner, ty, place, out)?;
+            }
+            (PatKind::Or(_), _) if !p.bindings().is_empty() => return None,
+            (PatKind::Variant(n, items), Ty::Named(name, types))
+                if n.text == TUPLE && name == TUPLE =>
+            {
+                for (i, (p, t)) in items.iter().zip(types).enumerate() {
+                    self.binds(p, t, &format!("(&({place}).{i})"), out)?;
+                }
+            }
+            (PatKind::Variant(n, items), Ty::Option(t)) if tag(&n.text) == "Some" => {
+                self.binds(&items[0], t, &format!("{place}.as_ref().unwrap()"), out)?;
+            }
+            (PatKind::Variant(n, items), Ty::Result(t, _)) if tag(&n.text) == "Ok" => {
+                self.binds(
+                    &items[0],
+                    t,
+                    &format!("{place}.as_ref().ok().unwrap()"),
+                    out,
+                )?;
+            }
+            (PatKind::Variant(n, items), Ty::Result(_, e)) if tag(&n.text) == "Err" => {
+                self.binds(
+                    &items[0],
+                    e,
+                    &format!("{place}.as_ref().err().unwrap()"),
+                    out,
+                )?;
+            }
+            (PatKind::Variant(..), _) => {}
+            (PatKind::Struct(_, fields, _), Ty::Named(..)) => {
+                let all = flat(ty)?;
+                for (field, p) in fields {
+                    let k = all.iter().position(|(f, _)| *f == field.text)?;
+                    self.binds(p, &all[k].1, &format!("(&({place}).{k})"), out)?;
+                }
+            }
+            (
+                PatKind::Wild
+                | PatKind::Bind(_)
+                | PatKind::Lit(_)
+                | PatKind::Range(..)
+                | PatKind::Or(_),
+                _,
+            ) => {}
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
+/// An iterator chain as a Rust iterator (ADR 0217). `setup` binds the
+/// receiver, each stage's arguments and callbacks in evaluation order;
+/// `iter` runs the stages lazily over owned items, so callbacks run in the
+/// interpreter's order (operations.rs, `next_item`). `exact` is the item
+/// count as an i128 when no stage calls back or filters (cursor.rs,
+/// `exact_len`).
+struct Pipe {
+    setup: String,
+    iter: String,
+    exact: Option<String>,
+}
+
+impl Direct<'_> {
+    fn fresh(&self) -> usize {
+        let n = self.fresh.get();
+        self.fresh.set(n + 1);
+        n
+    }
+
+    /// A function-valued argument bound in the setup, called as
+    /// `c{k}(d+1,at,..)` like any closure.
+    fn callback(&self, setup: &mut String, f: &Expr) -> Option<String> {
+        let k = self.fresh();
+        let value = self.expr(f)?;
+        let value = if matches!(&f.kind, ExprKind::Var(n) if self.is_callable(&n.text)) {
+            value
+        } else {
+            format!("&({value})")
+        };
+        write!(setup, "let c{k}={value};").unwrap();
+        Some(format!("c{k}"))
+    }
+
+    /// The iterator chain `e` for a consumer at `at`, whose span the
+    /// interpreter reports for traps inside callbacks.
+    fn pipe(&self, e: &Expr, at: &str) -> Option<Pipe> {
+        use ExprKind::*;
+        let item = match self.checked.type_at(e.span)? {
+            Ty::Iterator(item) => item,
+            _ => return None,
+        };
+        repr(item)?;
+        match &e.kind {
+            Binary(op, lo, hi) if matches!(op.as_str(), "..<" | "..=") && **item == Ty::Int => {
+                let k = self.fresh();
+                let setup = format!("let lo{k}={};let hi{k}={};", self.expr(lo)?, self.expr(hi)?);
+                let (iter, len) = if op == "..<" {
+                    (
+                        format!("(lo{k}..hi{k})"),
+                        format!("(hi{k} as i128-lo{k} as i128).max(0)"),
+                    )
+                } else {
+                    (
+                        format!("(lo{k}..=hi{k})"),
+                        format!("(hi{k} as i128-lo{k} as i128+1).max(0)"),
+                    )
+                };
+                Some(Pipe {
+                    setup,
+                    iter,
+                    exact: Some(len),
+                })
+            }
+            // The entries of a map or set in key order (cursor.rs).
+            Method(a, name, args)
+                if args.is_empty()
+                    && matches!(self.checked.type_at(a.span)?, Ty::Map(..) | Ty::Set(_)) =>
+            {
+                let iter = match (name.text.as_str(), self.checked.type_at(a.span)?) {
+                    ("keys", Ty::Map(..)) => "keys().cloned()",
+                    ("values", Ty::Map(..)) => "values().cloned()",
+                    ("entries" | "iter", Ty::Map(..)) => {
+                        "iter().map(|(k,v)|(k.clone(),v.clone(),))"
+                    }
+                    ("iter", Ty::Set(_)) => "iter().cloned()",
+                    _ => return None,
+                };
+                let k = self.fresh();
+                Some(Pipe {
+                    setup: format!("let p{k}={};", self.expr(a)?),
+                    iter: format!("p{k}.{iter}"),
+                    exact: Some(format!("(p{k}.len() as i128)")),
+                })
+            }
+            Method(a, name, args) if args.is_empty() && name.text == "iter" => {
+                if !matches!(self.checked.type_at(a.span)?, Ty::Array(_) | Ty::Sized(..)) {
+                    return None;
+                }
+                let k = self.fresh();
+                Some(Pipe {
+                    setup: format!("let p{k}={};", self.expr(a)?),
+                    iter: format!("p{k}.iter().cloned()"),
+                    exact: Some(format!("(p{k}.len() as i128)")),
+                })
+            }
+            Method(a, name, args) => {
+                let mut pipe = self.pipe(a, at)?;
+                let item_of = |e: &Expr| match self.checked.type_at(e.span) {
+                    Some(Ty::Iterator(t)) => Some(t.as_ref().clone()),
+                    _ => None,
+                };
+                let input = item_of(a)?;
+                let rust = repr(&input)?;
+                let span = location(e.span);
+                match (name.text.as_str(), args.as_slice()) {
+                    ("map", [f]) => {
+                        let c = self.callback(&mut pipe.setup, f)?;
+                        pipe.iter = format!("{}.map(|x:{rust}|{c}(d+1,{at},x))", pipe.iter);
+                        pipe.exact = None;
+                    }
+                    ("filter", [f]) => {
+                        let c = self.callback(&mut pipe.setup, f)?;
+                        pipe.iter =
+                            format!("{}.filter(|x:&{rust}|{c}(d+1,{at},x.clone()))", pipe.iter);
+                        pipe.exact = None;
+                    }
+                    ("take_while" | "skip_while", [f]) => {
+                        let c = self.callback(&mut pipe.setup, f)?;
+                        pipe.iter = format!(
+                            "{}.{}(|x:&{rust}|{c}(d+1,{at},x.clone()))",
+                            pipe.iter, name.text
+                        );
+                        pipe.exact = None;
+                    }
+                    // A negative count traps when the stage is built.
+                    ("take" | "skip", [n]) => {
+                        let k = self.fresh();
+                        write!(
+                            pipe.setup,
+                            "let n{k}={};if n{k}<0{{trap({span},\"SHK-R007\",\"invalid {} count\")}}let n{k}=usize::try_from(n{k}).unwrap_or(usize::MAX);",
+                            self.expr(n)?,
+                            name.text
+                        )
+                        .unwrap();
+                        pipe.iter = format!("{}.{}(n{k})", pipe.iter, name.text);
+                        pipe.exact = pipe.exact.map(|len| {
+                            if name.text == "take" {
+                                format!("({len}).min(n{k} as i128)")
+                            } else {
+                                format!("(({len})-n{k} as i128).max(0)")
+                            }
+                        });
+                    }
+                    ("enumerate", []) => {
+                        pipe.iter = format!("{}.enumerate().map(|(i,x)|(i as i64,x,))", pipe.iter);
+                        pipe.exact = None;
+                    }
+                    _ => return None,
+                }
+                Some(pipe)
+            }
+            _ => None,
+        }
+    }
+
+    /// A method that consumes an iterator chain, or `None` to leave `e` to
+    /// the other rules.
+    fn consume(&self, e: &Expr, rust: &str, at: &str) -> Option<String> {
+        use ExprKind::*;
+        let Method(a, name, args) = &e.kind else {
+            return None;
+        };
+        let Some(Ty::Iterator(item)) = self.checked.type_at(a.span) else {
+            return None;
+        };
+        let pipe = self.pipe(a, at)?;
+        let item = repr(item)?;
+        let ty = self.checked.type_at(e.span)?;
+        let mut code = format!("{{{}", pipe.setup);
+        let iter = &pipe.iter;
+        self.loops.set(true);
+        match (name.text.as_str(), args.as_slice()) {
+            ("collect", []) if matches!(ty, Ty::Array(_)) => {
+                write!(code, "let items:{rust}=Rc::new({iter}.collect::<Vec<_>>());items").unwrap();
+            }
+            ("count", []) => match &pipe.exact {
+                Some(len) => write!(
+                    code,
+                    "i64::try_from({len}).unwrap_or_else(|_|trap({at},\"SHK-R001\",\"iterator count overflow\"))"
+                )
+                .unwrap(),
+                None => write!(
+                    code,
+                    "let mut n=0i64;for _ in {iter}{{n=n.checked_add(1).unwrap_or_else(||trap({at},\"SHK-R001\",\"iterator count overflow\"));}}n"
+                )
+                .unwrap(),
+            },
+            ("sum" | "product", []) => {
+                let op = if name.text == "sum" { "+" } else { "*" };
+                let (identity, step) = match ty {
+                    Ty::Int => (
+                        if op == "+" { "0i64" } else { "1i64" },
+                        binary(&Ty::Int, op, "acc", "x", e.span)?,
+                    ),
+                    Ty::F64 => (if op == "+" { "0.0f64" } else { "1.0f64" }, format!("acc{op}x")),
+                    _ => return None,
+                };
+                write!(code, "let mut acc={identity};for x in {iter}{{acc={step};}}acc").unwrap();
+            }
+            ("fold", [init, f]) => {
+                write!(code, "let mut acc={};", self.expr(init)?).unwrap();
+                let c = self.callback(&mut code, f)?;
+                write!(code, "for x in {iter}{{acc={c}(d+1,{at},acc,x);}}acc").unwrap();
+            }
+            ("any" | "all", [f]) => {
+                let c = self.callback(&mut code, f)?;
+                let stop = if name.text == "any" { "" } else { "!" };
+                write!(
+                    code,
+                    "let mut answer={};for x in {iter}{{answer={c}(d+1,{at},x);if {stop}answer{{break;}}}}answer",
+                    name.text == "all"
+                )
+                .unwrap();
+            }
+            ("for_each", [f]) => {
+                let c = self.callback(&mut code, f)?;
+                write!(code, "for x in {iter}{{{c}(d+1,{at},x);}}").unwrap();
+            }
+            _ => return None,
+        }
+        let _ = item;
+        code.push('}');
+        Some(code)
     }
 }
 
