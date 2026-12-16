@@ -427,6 +427,89 @@ fn derive_diagnostics_are_specific() {
 }
 
 #[test]
+fn derived_traits_of_a_newtype_delegate_to_its_base_type() {
+    // #246: a newtype derives Eq, Hash, Ord, Display and Default from its
+    // base type, so it can be a Map key or Set element and can be sorted.
+    let program = r#"
+@derive(Eq, Hash, Ord, Display, Default)
+newtype UserId = Int
+
+@derive(Eq, Hash, Ord)
+pub newtype Name = String where self.len() > 0
+
+@derive(Eq, Hash)
+newtype Pair = (Int, String)
+
+fn main() effects { Console } {
+  let m: Map[UserId, String] = Map.new().insert(UserId(1), "ada").insert(UserId(7), "bob")
+  println(m.get(UserId(1)))
+  println(m.get(UserId(2)))
+  let s: Set[UserId] = Set.new().insert(UserId(3)).insert(UserId(3)).insert(UserId(1))
+  println(s.len())
+  println([UserId(5), UserId(2), UserId(9)].sorted())
+  println(UserId(2) < UserId(3))
+  println(UserId.default())
+  println(UserId(4).to_string())
+  match Name.try_from("ann") {
+    Ok(n) => println(Set.new().insert(n).contains(Name.try_from("ann").unwrap()))
+    Err(e) => println(e)
+  }
+  println(Set.new().insert(Pair((1, "a"))).contains(Pair((1, "a"))))
+}
+"#;
+    assert_eq!(
+        output(program),
+        "Some(\"ada\")\nNone\n2\n[UserId(2), UserId(5), UserId(9)]\ntrue\nUserId(0)\n\
+         UserId(4)\ntrue\ntrue\n"
+    );
+    // A trait the base type does not have is rejected at the derive.
+    reject(
+        "@derive(Eq, Hash)\nnewtype Score = F64\nfn main() {}\n",
+        "SHK-T007",
+        "cannot derive Hash for Score: its base type is F64",
+    );
+    reject(
+        "@derive(Eq, Ord)\nnewtype Xs = Array[Int]\nfn main() {}\n",
+        "SHK-T007",
+        "cannot derive Ord for Xs: its base type is Array[Int], which does not implement Ord",
+    );
+    reject(
+        "@derive(Default)\nnewtype R = Result[Int, String]\nfn main() {}\n",
+        "SHK-T007",
+        "Result[Int, String] does not implement Default",
+    );
+    reject(
+        "@derive(Hash)\nnewtype Id = Int\nfn main() {}\n",
+        "SHK-T007",
+        "Hash requires Eq; add @derive(Eq) to Id",
+    );
+    // A derived default must satisfy the newtype's predicate.
+    reject(
+        "@derive(Default)\nnewtype Pos = Int where self > 0\nfn main() {}\n",
+        "SHK-T012",
+        "does not satisfy its where predicate",
+    );
+    assert_eq!(
+        output(
+            "@derive(Default)\nnewtype Count = Int where self >= 0\nfn main() effects { Console } { println(Count.default()) }\n"
+        ),
+        "Count(0)\n"
+    );
+    // Eq and Hash stay structural: a newtype derives them rather than
+    // implementing them by hand.
+    reject(
+        "newtype Id = Int\nimpl Eq for Id {}\nfn main() {}\n",
+        "SHK-T007",
+        "add @derive(Eq) to the declaration",
+    );
+    reject(
+        "@derive(Eq)\nfn f() {}\nfn main() {}\n",
+        "SHK-P001",
+        "@derive expects a struct, enum or newtype",
+    );
+}
+
+#[test]
 fn implementation_and_bound_diagnostics() {
     reject(
         "struct P { x: Int }\nimpl Eq for P {}\nfn main() {}\n",

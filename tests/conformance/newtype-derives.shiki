@@ -1,0 +1,46 @@
+// A newtype derives Eq, Hash, Ord, Display and Default from its base
+// type, so it can key a Map, fill a Set and be sorted (#246).
+@derive(Eq, Hash, Ord, Display, Default)
+newtype UserId = Int
+
+@derive(Eq, Hash, Ord)
+newtype Name = String where self.len() > 0
+
+@derive(Eq, Hash, Ord, Default)
+newtype Point = (Int, Int)
+
+fn show[T: Display](value: T) -> String {
+  value.to_string()
+}
+
+fn main() effects { Console } {
+  let empty: Map[UserId, String] = Map.new()
+  let users = empty.insert(UserId(7), "bob").insert(UserId(1), "ada").insert(UserId(7), "bea")
+  println(users.get(UserId(7)))
+  println(users.get(UserId(2)))
+  println(users.len())
+  let seen: Set[UserId] = Set.new().insert(UserId(3)).insert(UserId(3)).insert(UserId(-1))
+  println(seen.len())
+  println(seen.contains(UserId(-1)))
+  println([UserId(5), UserId(-2), UserId(9), UserId(0)].sorted())
+  println(UserId(2) < UserId(3))
+  println(UserId(2).cmp(UserId(2)))
+  println(UserId(9).max(UserId(4)))
+  println(UserId.default())
+  println(show(UserId(42)))
+  let mut names: Array[Name] = []
+  for s in ["żółw", "ann", "", "Zed", "émile"] {
+    match Name.try_from(s) {
+      Ok(n) => { names = names.push(n) }
+      Err(e) => println(e)
+    }
+  }
+  names = names.sorted()
+  println(names)
+  println(Set.new().insert(Name.try_from("ann").unwrap()).contains(Name.try_from("ann").unwrap()))
+  let points = [Point((1, 2)), Point((0, 9)), Point((1, -1))].sorted()
+  println(points)
+  println(Point.default())
+  let counts: Map[Point, Int] = Map.new().insert(Point((0, 0)), 1).insert(Point((0, 0)), 2)
+  println(counts.get(Point((0, 0))))
+}

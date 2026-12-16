@@ -421,6 +421,7 @@ fn compare_execution_and_trap_spans() {
         "codecs",
         "csv",
         "csv-serde",
+        "newtype-derives",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

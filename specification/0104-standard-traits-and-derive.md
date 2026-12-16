@@ -68,7 +68,7 @@ fn main() effects { Console } {
 
 ## `@derive`
 
-`@derive(...)` を `struct` と `enum` の宣言の直前に 1 回以上書ける。`Eq`、`Hash`、`Ord`、`Default`、`Display` を指定でき、それ以外は SHK-T007 「cannot derive 'Clone'; @derive supports Eq, Hash, Ord, Default, Display」。`@` は既に `@test`・`@command` などの宣言の注釈に使っていた記号で、新しい字句は増えない。`shiki fmt` は `@derive(Eq, Hash, Ord)` の形で注釈を保つ。
+`@derive(...)` を `struct` と `enum` の宣言の直前に 1 回以上書ける（`newtype` にも書ける。[ADR 0189](0189-newtype-derive.md)）。`Eq`、`Hash`、`Ord`、`Default`、`Display` を指定でき、それ以外は SHK-T007 「cannot derive 'Clone'; @derive supports Eq, Hash, Ord, Default, Display」。`@` は既に `@test`・`@command` などの宣言の注釈に使っていた記号で、新しい字句は増えない。`shiki fmt` は `@derive(Eq, Hash, Ord)` の形で注釈を保つ。
 
 - `Eq` は構造的な `==` そのものである。`==` は Edition 2026 から全ての値に構造的に定義されているため、`Eq` と `Hash` は手で実装できない（SHK-T007 「Eq is structural and cannot be implemented by hand」）。手書きの `eq` と構造的な `==` が食い違う状態を作らないためである。
 - `Hash` は `Eq` を含み、全フィールドが `Hash` を持つ必要がある。

@@ -23,6 +23,23 @@ fn main() effects { Console } {
 7
 ```
 
+`Map` のキーや `Set` の要素にしたり、並べ替えたりするには、宣言の前に `@derive(Eq, Hash, Ord)` を書きます。比較とハッシュは基底型の `Int` のものを使います。基底型が持たないトレイト（`F64` の `Hash` など）を指定すると `SHK-T007` になります。
+
+```shiki
+@derive(Eq, Hash, Ord)
+newtype DeviceId = Int
+
+fn main() effects { Console } {
+  let names: Map[DeviceId, String] = Map.new().insert(DeviceId(7), "probe")
+  println(names.get(DeviceId(7)))
+  println([DeviceId(9), DeviceId(2)].sorted())
+}
+```
+```text title="実行結果"
+Some("probe")
+[DeviceId(2), DeviceId(9)]
+```
+
 状態にデータが不要なら基底型に `Unit` を使えます。作成時に条件を調べる場合は [`where` と `try_from`](../contracts/) を使います。
 
 ## 測定の前後で型を変える

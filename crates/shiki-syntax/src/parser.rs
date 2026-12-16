@@ -797,10 +797,12 @@ fn declarations(
             if !derives.is_empty()
                 && !(p.at("struct")
                     || p.at("enum")
+                    || p.at("newtype")
                     || (p.at("affine") && matches!(p.next_text(), "struct" | "enum"))
-                    || (p.at("pub") && matches!(p.next_text(), "struct" | "enum" | "affine")))
+                    || (p.at("pub")
+                        && matches!(p.next_text(), "struct" | "enum" | "affine" | "newtype")))
             {
-                return p.error("@derive expects a struct or enum");
+                return p.error("@derive expects a struct, enum or newtype");
             }
             if serde_type.is_some()
                 && !(p.at("struct")
@@ -949,7 +951,22 @@ fn declarations(
                 } else {
                     None
                 };
+                let has_invariant = predicate.is_some();
                 let (record, constructor, getter) = newtype(name, base, predicate);
+                // A derived trait of a newtype delegates to its wrapped value,
+                // the single `@inner` field (#246).
+                if !derives.is_empty() {
+                    impls.extend(derive::impls(
+                        &derives,
+                        &record.name,
+                        &[],
+                        derive::Shape::Record {
+                            fields: &record.fields,
+                            defaults: &Default::default(),
+                            has_invariant,
+                        },
+                    )?);
+                }
                 structs.push(record);
                 functions.push(constructor);
                 impls.push(getter);

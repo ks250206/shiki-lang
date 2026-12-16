@@ -1,0 +1,17 @@
+Some("bea")
+None
+2
+2
+true
+[UserId(-2), UserId(0), UserId(5), UserId(9)]
+true
+0
+UserId(9)
+UserId(0)
+UserId(42)
+Name refinement failed
+[Name("Zed"), Name("ann"), Name("émile"), Name("żółw")]
+true
+[Point((0, 9)), Point((1, -1)), Point((1, 2))]
+Point((0, 0))
+Some(2)
