@@ -1613,10 +1613,17 @@ impl Direct<'_> {
             _ => return None,
         };
         self.loops.set(true);
-        let (lo, hi, body) = (self.expr(lo)?, self.expr(hi)?, self.expr(&c.body)?);
+        let (lo, hi) = (self.expr(lo)?, self.expr(hi)?);
+        // The callback stays a closure: a `return` or `?` in its body leaves
+        // the callback, not the enclosing function, and no loop label of the
+        // enclosing function reaches it.
+        let labels = self.labels.take();
+        let body = self.expr(&c.body);
+        *self.labels.borrow_mut() = labels;
         Some(format!(
-            "{{let mut items=Vec::new();for {} in ({lo}){op}({hi}){{let d=d+1;enter(d,{at});items.push({body});}}let items:{rust}=Rc::new(items);items}}",
-            local(&param.text)
+            "{{let mut items=Vec::new();for {} in ({lo}){op}({hi}){{let d=d+1;enter(d,{at});items.push((||{})());}}let items:{rust}=Rc::new(items);items}}",
+            local(&param.text),
+            body?
         ))
     }
 

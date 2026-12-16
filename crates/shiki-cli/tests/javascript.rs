@@ -560,6 +560,8 @@ fn compare_execution_and_trap_spans() {
         "affine-loops",
         // Sorting, UTF-8 sizes, ranges and indexes on fast paths (ADR 0214).
         "runtime-fast-paths",
+        // Early exits leave the callback, not the enclosing function.
+        "direct-callback-exits",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
