@@ -14,9 +14,9 @@ fn cart() -> Result[Int, String] effects { Lookup } {
 
 async fn receipt() -> Result[(Int, Int), String] effects { Async, Clock } {
   let total = Lookup.handle(cart, fn(key: String) {
-      if key == "count" { Ok(3) } else { Err("missing " + key) }
-    })?
-  Ok((total, (await Clock.now_millis())?))
+    if key == "count" { Ok(3) } else { Err("missing " + key) }
+  })?
+  Ok((total, await Clock.now_millis()?))
 }
 
 async fn main() effects { Async, Console } {

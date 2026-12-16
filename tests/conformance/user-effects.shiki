@@ -41,19 +41,19 @@ fn main() effects { Console } {
   let nested = Log.handle(
     fn() effects { Log } {
       Price.handle(fn() effects { Log, Price } { Log("inner");
-          total()
-        }, fn(item: String) effects { Log } { Log("price " + item);
-          Ok(item.len())
-        })
+        total()
+      }, fn(item: String) effects { Log } { Log("price " + item);
+        Ok(item.len())
+      })
     },
     fn(m: String) effects { Console } { println("outer log: " + m) },
   )
   println(nested)
   // The handler is gone after an early exit from the body.
   let failed = Price.handle(fn() -> Result[Int, String] effects { Price } {
-      let x = Price("x")?;
-      Ok(x + 1)
-    }, fn(item: String) { Err("no " + item) })
+    let x = Price("x")?;
+    Ok(x + 1)
+  }, fn(item: String) { Err("no " + item) })
   println(failed)
   println(Price.handle(total, menu))
 }

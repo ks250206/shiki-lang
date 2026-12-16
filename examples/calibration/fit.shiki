@@ -18,9 +18,9 @@ fn assess(coefficients: Tensor[F64, 2], current: Array[Quantity[F64, Ampere]], v
   let r = Quantity[F64, Ohm](coefficients.data()[0])
   let offset = Quantity[F64, Volt](coefficients.data()[1])
   let errors = (0..<6).map(fn(i: Int) {
-      let prediction = r * current[i] + offset
-      (voltage[i] - prediction).in_milli()
-    }).collect()
+    let prediction = r * current[i] + offset
+    (voltage[i] - prediction).in_milli()
+  }).collect()
   let rms = (errors.iter().fold(0.0, fn(sum: F64, x: F64) { sum + x * x }) / 6.0).sqrt()
   if !rms.is_finite() {
     return Err("non-finite residual")
@@ -40,11 +40,11 @@ pub fn compare(current: Array[Quantity[F64, Ampere]], voltage: Array[Quantity[F6
   let design = Tensor[F64, 6, 2](rows)
   let all = design.least_squares(Tensor[F64, 6](y))?
   Ok(Report {
-      current_ma: current.iter().map(fn(i: Quantity[F64, Ampere]) { i.in_milli() }).collect(),
-      voltage_v: y,
-      endpoints: assess(two, current, voltage)?,
-      fitted: assess(all, current, voltage)?,
-    })
+    current_ma: current.iter().map(fn(i: Quantity[F64, Ampere]) { i.in_milli() }).collect(),
+    voltage_v: y,
+    endpoints: assess(two, current, voltage)?,
+    fitted: assess(all, current, voltage)?,
+  })
 }
 
 pub fn demo(delta_v: F64) -> Result[Report, String] {

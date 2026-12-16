@@ -2,8 +2,8 @@ import std.bytes
 import std.crypto
 
 async fn roundtrip() -> Result[Bool, String] effects { Async, Random } {
-  let key = (await Random.bytes(32))?
-  let nonce = (await Random.bytes(12))?
+  let key = await Random.bytes(32)?
+  let nonce = await Random.bytes(12)?
   let label = bytes.utf8("reading/v1")?
   let message = bytes.utf8("東京 21.5")?
   let sealed = crypto.aes256gcm_seal(key, nonce, label, message)?

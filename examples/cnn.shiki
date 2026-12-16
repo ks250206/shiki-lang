@@ -4,12 +4,12 @@ import std.safetensors as st
 // Vertical vs horizontal strokes at varying positions, plus deterministic noise.
 fn digits(n: Int, first: Int) -> Result[nn.Dataset, String] {
   let pixels = (0..<(n * 64)).map(fn(i: Int) {
-      let sample = first + i / 64
-      let pos = 1 + (sample / 2) % 5
-      let axis = if sample % 2 == 0 { i % 8 } else { (i / 8) % 8 }
-      let noise = ((sample * 43 + (i % 64) * (17 + sample)) % 29).to_f64() / 300.0
-      if axis == pos || axis == pos + 1 { 1.0 - noise } else { noise }
-    }).collect()
+    let sample = first + i / 64
+    let pos = 1 + (sample / 2) % 5
+    let axis = if sample % 2 == 0 { i % 8 } else { (i / 8) % 8 }
+    let noise = ((sample * 43 + (i % 64) * (17 + sample)) % 29).to_f64() / 300.0
+    if axis == pos || axis == pos + 1 { 1.0 - noise } else { noise }
+  }).collect()
   let y = (0..<n).map(fn(i: Int) { (first + i) % 2 }).collect()
   nn.dataset(nn.batch([n, 1, 8, 8], pixels)?, y)
 }
