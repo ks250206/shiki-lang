@@ -1,0 +1,18 @@
+[Ok(Ok(())), Ok(Ok(())), Ok(Ok(())), Ok(Ok(()))]
+Ok([1, 2, 3])
+(Ok(()), Ok(Ok(())))
+Ok([2, 1])
+(Ok(Ok(())), (1, Ok(Ok(()))), Ok(Ok(())))
+Ok([5])
+(Err("timeout"), Ok(Ok(())))
+Ok(Ok(Ok(())))
+6
+true
+Ok(0)
+Err("cyclic resource ownership")
+Ok(())
+Ok(())
+Ok(Some(Leaf))
+resource ownership is too deep
+56
+Err("message exceeds 64 KiB")

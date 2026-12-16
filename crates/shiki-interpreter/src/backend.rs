@@ -195,6 +195,7 @@ impl Checked<'_> {
             ("cursor", include_str!("cursor.rs")),
             ("portable", include_str!("portable.rs")),
             ("ownership", include_str!("ownership.rs")),
+            ("atomic", include_str!("atomic.rs")),
             ("autodiff", include_str!("autodiff.rs")),
             ("basics", include_str!("basics.rs")),
             ("science", include_str!("science.rs")),
@@ -796,6 +797,33 @@ impl Lower<'_> {
                 "Channel.new" | "Channel.send" | "Channel.recv" | "Channel.select"
                 | "Channel.close" => {
                     format!("portable::channel({name:?},{},{span:?})", self.args(args))
+                }
+                // Locks and atomics on the same scheduler (ADR 0186).
+                "Mutex.new"
+                | "Semaphore.new"
+                | "Atomic.new"
+                | "Atomic.load"
+                | "Atomic.store"
+                | "Atomic.fetch_add"
+                | "Atomic.compare_exchange" => {
+                    format!("portable::lock({name:?},{},{span:?})", self.args(args))
+                }
+                // The gate, then the update or the task, are evaluated
+                // before the permit is taken, as in the interpreter.
+                "Mutex.with" | "Semaphore.with" => {
+                    let gate = self.expr(&args[0]);
+                    if let Some(crate::Ty::Shared("Mutex", _)) = self.checked.type_at(args[0].span)
+                    {
+                        let update = self.expr(&args[1]);
+                        format!(
+                            "{{let gate={gate};let update={update};portable::update(gate,move|state|finish(Engine(d).apply(&update,vec![state],{span:?})),{span:?})}}"
+                        )
+                    } else {
+                        let job = self.task(&args[1]);
+                        format!(
+                            "{{let gate={gate};let job={job};portable::guarded(gate,job,{span:?})}}"
+                        )
+                    }
                 }
                 _ if self.locals.contains(name) => {
                     // Async parameters hold checked, capture-free named functions.

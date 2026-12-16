@@ -274,7 +274,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
 Err("deadlock: every task is waiting on a channel or lock")
 ```
 
-チャネル・`Mutex`・`Semaphore` はネイティブ CLI の標準インタプリタで使えます。チャネルは JavaScript の出力でも使え、待ちの上限と `deadlock` の報告もインタプリタと同じです。JavaScript の `Task.sleep` とチャネルの待ちも同じ上限で、`--policy` の `timeout_ms` を読みます。WASM と Playground の `Task.sleep` の上限は 10 秒です。
+チャネル・`Mutex`・`Semaphore` はネイティブ CLI の標準インタプリタで使えます。ネイティブと WASI の生成コード、Playground でも同じ結果と待ちの規則で使えます（[ADR 0186](https://github.com/ks250206/shiki-lang/blob/main/specification/0186-aot-locks-and-atomics.md)）。チャネルは JavaScript の出力でも使え、待ちの上限と `deadlock` の報告もインタプリタと同じです。JavaScript の `Task.sleep` とチャネルの待ちも同じ上限で、`--policy` の `timeout_ms` を読みます。WASM と Playground の `Task.sleep` の上限は 10 秒です。
 
 ## ローカルで1件だけ HTTP に応答する
 

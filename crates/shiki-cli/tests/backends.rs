@@ -85,6 +85,8 @@ fn differential_execution() {
     cases.push(root.join("examples/induction.shiki"));
     // Channels on the cooperative scheduler (ADR 0181).
     cases.push(root.join("crates/shiki-cli/tests/fixtures/channels.shiki"));
+    // Mutex, Semaphore and Atomic on the same scheduler (ADR 0186).
+    cases.push(root.join("crates/shiki-cli/tests/fixtures/locks.shiki"));
     cases.push(fixture.clone());
     for path in &cases {
         let file = path.to_str().unwrap();

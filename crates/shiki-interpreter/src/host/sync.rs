@@ -1,12 +1,11 @@
 //! Cancellation-aware synchronization primitives for the native interpreter.
-mod atomic;
 mod storage;
 use super::{Control, LIMIT, Result, Value, array, int};
-use atomic::{Atomic, bits};
+use crate::atomic::Atomic;
 use shiki_syntax::{Literal, Span, TUPLE};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, atomic::Ordering::SeqCst},
+    sync::{Arc, Mutex},
 };
 pub(crate) use storage::Graph;
 use storage::{Item, Node};
@@ -201,24 +200,13 @@ impl Control {
             "Atomic.new" => Ok(Value::Handle("Atomic", Arc::new(Atomic::new(&a[0])))),
             "Atomic.load" => Ok(handle::<Atomic>(&a[0]).load()),
             "Atomic.store" => {
-                handle::<Atomic>(&a[0]).word.store(bits(&a[1]), SeqCst);
+                handle::<Atomic>(&a[0]).store(&a[1]);
                 Ok(unit)
             }
-            "Atomic.fetch_add" => {
-                let delta = a[1].integer();
-                let prior = handle::<Atomic>(&a[0])
-                    .word
-                    .try_update(SeqCst, SeqCst, |v| v.checked_add(delta))
-                    .map_err(|_| "atomic integer overflow")?;
-                Ok(int(prior))
-            }
-            "Atomic.compare_exchange" => {
-                let changed = handle::<Atomic>(&a[0])
-                    .word
-                    .compare_exchange(bits(&a[1]), bits(&a[2]), SeqCst, SeqCst)
-                    .is_ok();
-                Ok(Value::Lit(Literal::Bool(changed)))
-            }
+            "Atomic.fetch_add" => Ok(int(handle::<Atomic>(&a[0]).fetch_add(a[1].integer())?)),
+            "Atomic.compare_exchange" => Ok(Value::Lit(Literal::Bool(
+                handle::<Atomic>(&a[0]).compare_exchange(&a[1], &a[2]),
+            ))),
             "Mutex.new" if !a.is_empty() => {
                 Ok(Value::Handle("Mutex", Arc::new(Cell::new(self, &a[0])?)))
             }

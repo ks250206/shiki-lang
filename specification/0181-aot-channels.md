@@ -75,7 +75,7 @@ Err("deadlock: every task is waiting on a channel or lock")
 
 ## 対象外とした項目
 
-- **`Mutex`・`Semaphore`・`Atomic`**: ネイティブと WASM では従来どおり `SHK-B001`。`Mutex.with` などはタスクを囲む形で、ロックの待ちとチャネルの待ちをまとめてデッドロックとして数える必要があり、この ADR では扱わない。
+- **`Mutex`・`Semaphore`・`Atomic`**: ネイティブと WASM では従来どおり `SHK-B001`。`Mutex.with` などはタスクを囲む形で、ロックの待ちとチャネルの待ちをまとめてデッドロックとして数える必要があり、この ADR では扱わない。[ADR 0186](0186-aot-locks-and-atomics.md) で対応した。
 - **ポリシーの `timeout_ms`**: ネイティブと WASM の実行には `--policy` がないので、待ちの上限は 10 秒のまま。
 
 ## 互換性
