@@ -195,9 +195,9 @@ fn every_err_or_none_from_main_fails_the_run() {
 #[test]
 fn many_unknown_names_check_in_linear_time() {
     // Each hint searched every declared name, and each report scanned the
-    // file from its start: 2000 such errors took over 4 s in a release
-    // build, 4000 over 20 s, and this input about 30 s in a debug build
-    // (ADR 0212).
+    // file from its start: 2000 such errors took over 4 s and 4000 over
+    // 20 s in a release build (ADR 0212). This input takes about 2 s in a
+    // debug build.
     let n = 1500;
     let mut source = String::new();
     for i in 0..n {
