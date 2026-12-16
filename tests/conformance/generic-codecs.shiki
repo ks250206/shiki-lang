@@ -60,6 +60,10 @@ fn through_toml[T: Codec](x: T) -> Result[T, String] {
   Toml.decode(Toml.encode(x)?)
 }
 
+fn weighted[T: Codec](m: EnumMap[Color, T]) -> Result[EnumMap[Color, T], String] {
+  roundtrip(m)
+}
+
 fn all[T: Codec](xs: Array[String]) -> Array[Result[T, String]] {
   xs.iter().map(fn(s: String) { decode[T](s) }).collect()
 }
@@ -121,4 +125,6 @@ fn main() effects { Console } {
   println(roundtrip(EnumSet.single(Color.Red).insert(Color.Blue)))
   let weights: EnumMap[Color, Int] = EnumMap.filled(0).set(Color.Green, 4)
   println(roundtrip(weights))
+  let names: EnumMap[Color, String] = EnumMap.filled("x").set(Color.Blue, "b")
+  println(weighted(names))
 }

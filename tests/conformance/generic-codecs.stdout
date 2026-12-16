@@ -64,3 +64,4 @@ Ok("{\"n\":5}")
 ]
 Ok(EnumSet{Red, Blue})
 Ok(EnumMap{Red: 0, Green: 4, Blue: 0})
+Ok(EnumMap{Red: "x", Green: "x", Blue: "b"})

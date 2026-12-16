@@ -317,6 +317,8 @@ impl Checker<'_> {
             Ty::Deque(t) => ("Deque", vec![t]),
             Ty::Result(a, b) => ("Result", vec![a, b]),
             Ty::Map(a, b) => ("Map", vec![a, b]),
+            Ty::EnumSet(t) => ("EnumSet", vec![t]),
+            Ty::EnumMap(a, b) => ("EnumMap", vec![a, b]),
             _ => {
                 return Err(Diagnostic::new(
                     "SHK-T003",
