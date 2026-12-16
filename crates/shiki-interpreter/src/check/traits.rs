@@ -158,7 +158,7 @@ pub(super) fn rebuild(e: &Expr, replace: &dyn Fn(&Expr) -> Option<Expr>) -> Expr
 }
 
 /// A built-in type that a static call names: also a narrow float, as in
-/// `F32.from(h)` (ADR 0208).
+/// `F32.from(h)` (ADR 0206).
 fn static_target(owner: &str) -> Option<Ty> {
     builtin_target(owner).or_else(|| Dtype::named(owner).map(Ty::Narrow))
 }

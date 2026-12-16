@@ -1,4 +1,4 @@
-// Lossless widenings are built-in From conversions (ADR 0208).
+// Lossless widenings are built-in From conversions (ADR 0206).
 fn main() effects { Console } {
   let a: U8 = 200
   let b: U16 = U16.from(a)

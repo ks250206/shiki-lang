@@ -1,6 +1,6 @@
-// Generic conversions through the Codec bound (ADR 0204), recursive types
-// and Option[Option[T]] fields (ADR 0205), encoding records with an
-// invariant (ADR 0206) and pretty JSON (ADR 0207).
+// Generic conversions through the Codec bound (ADR 0204); recursive types,
+// Option[Option[T]] fields, encoding records with an invariant and pretty
+// JSON (ADR 0205).
 
 @serde(rename_all = "camelCase")
 struct User {

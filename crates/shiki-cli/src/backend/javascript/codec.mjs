@@ -942,7 +942,7 @@ function codecInput(text) {
   if (text.length > CODEC_MAX_BYTES / 3 && utf8Size(text) > CODEC_MAX_BYTES) dataError("input exceeds 4 MiB");
   return text;
 }
-// codec.rs pretty_json: two spaces per level, `": "` after each key (ADR 0207).
+// codec.rs pretty_json: two spaces per level, `": "` after each key (ADR 0205).
 function prettyJson(compact) {
   let out = "", depth = 0;
   const newline = () => { out += "\n" + "  ".repeat(depth); };

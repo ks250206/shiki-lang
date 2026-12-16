@@ -184,7 +184,7 @@ impl Globals<'_> {
             }
             Ty::Named(name, _) if self.records.contains_key(name) => {
                 // Encoding reads a checked value; decoding would bypass the
-                // invariant (ADR 0206).
+                // invariant (ADR 0205).
                 if self.guarded(name) && !cx.encode {
                     return Err(error(
                         "convert a plain record and use try_from to check its invariant",

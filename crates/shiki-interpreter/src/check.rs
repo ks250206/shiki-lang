@@ -1755,7 +1755,7 @@ struct Checker<'a> {
     cli_requests: Vec<(Span, Ty)>,
     codecs: Vec<(Span, Ty, bool)>,
     /// Conversions that only encode: they accept a record with an
-    /// invariant (ADR 0206).
+    /// invariant (ADR 0205).
     encodes: HashSet<Span>,
     /// Json, Toml and Yaml calls in a function with a `Codec` bound, as
     /// (call, data type): each passes the witness of its data type as a

@@ -12,7 +12,7 @@
 use super::*;
 
 /// Scalar values live in registers or on the stack in every backend. A
-/// physical quantity is one F64 with a compile-time unit (ADR 0209).
+/// physical quantity is one F64 with a compile-time unit (ADR 0206).
 fn scalar(ty: &Ty) -> bool {
     matches!(
         ty,

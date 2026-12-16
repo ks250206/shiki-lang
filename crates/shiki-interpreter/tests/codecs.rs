@@ -151,7 +151,7 @@ Ok(Patch { age: None, name: Some(None) })
     );
 }
 
-// ADR 0206 and ADR 0207: a checked record encodes; pretty JSON.
+// ADR 0205: a checked record encodes; pretty JSON.
 #[test]
 fn invariant_records_encode_and_json_pretty_prints() {
     let out = run(r#"struct Positive { n: Int, invariant n > 0 }

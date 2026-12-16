@@ -1806,7 +1806,7 @@ pub(crate) fn collect_flat_keys(
 }
 
 /// Indent compact JSON by two spaces per level, one member or element per
-/// line, with `": "` after each key (ADR 0207). Empty objects and arrays
+/// line, with `": "` after each key (ADR 0205). Empty objects and arrays
 /// stay `{}` and `[]`.
 pub(crate) fn pretty_json(compact: &str) -> String {
     let bytes = compact.as_bytes();

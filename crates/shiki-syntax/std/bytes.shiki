@@ -320,7 +320,7 @@ pub fn f64_from_le(data: Array[Int]) -> Result[F64, String] {
 }
 
 // Byte arrays move between the Array[Int] of std.bytes, std.fs and HTTP
-// bodies and the Array[U8] of @packet and @bitfield code (ADR 0210).
+// bodies and the Array[U8] of @packet and @bitfield code (ADR 0207).
 pub fn to_u8(data: Array[Int]) -> Result[Array[U8], String] {
   let mut out: Array[U8] = []
   for b in data {

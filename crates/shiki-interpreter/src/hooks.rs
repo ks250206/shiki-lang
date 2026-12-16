@@ -463,7 +463,7 @@ pub(crate) fn static_call<M: Operations>(
         "@from" => match (&rest[0], head) {
             (Value::Lit(Literal::Fixed(x)), "Int") => lit(Literal::Int(x.to_int().unwrap())),
             (Value::Lit(Literal::Fixed(x)), "F64") => lit(Literal::Float(x.to_f64())),
-            // A lossless widening (ADR 0208).
+            // A lossless widening (ADR 0206).
             (Value::Lit(Literal::Fixed(x)), _) if let Some(w) = Width::named(head) => lit(
                 Literal::Fixed(Box::new(x.convert(w).expect("checked widening"))),
             ),

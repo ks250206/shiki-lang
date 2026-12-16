@@ -1298,7 +1298,7 @@ pub(crate) fn builtin_conversion(from: &Ty, to: &Ty, fallible: bool) -> bool {
             Width::U8 | Width::U16 | Width::U32 | Width::I8 | Width::I16 | Width::I32
         )
     };
-    // Every value of `a` is a value of `b` (ADR 0208).
+    // Every value of `a` is a value of `b` (ADR 0206).
     let widens = |a: &Width, b: &Width| {
         let bits = |w: &Width| w.name()[1..].parse::<u32>().unwrap_or(0);
         let signed = |w: &Width| w.name().starts_with('I');
