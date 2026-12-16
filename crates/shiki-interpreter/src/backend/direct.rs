@@ -1314,7 +1314,7 @@ impl Direct<'_> {
                     "update" => self.upsert(a, args, &at)?,
                     "get_or" => format!(
                         "{{let m={};let k={};let y={};m.get(&k).cloned().unwrap_or(y)}}",
-                        self.lookup(a)?,
+                        self.lookup(a, args)?,
                         self.expr(&args[0])?,
                         self.expr(&args[1])?
                     ),
@@ -1387,12 +1387,12 @@ impl Direct<'_> {
                     ),
                     ("get", Ty::Map(..)) => format!(
                         "{{let m={};let k={};m.get(&k).cloned()}}",
-                        self.lookup(a)?,
+                        self.lookup(a, args)?,
                         self.expr(&args[0])?
                     ),
                     ("contains_key", Ty::Map(..)) | ("contains", Ty::Set(_)) => format!(
                         "{{let m={};let k={};m.{}(&k)}}",
-                        self.lookup(a)?,
+                        self.lookup(a, args)?,
                         self.expr(&args[0])?,
                         name.text
                     ),
@@ -1511,9 +1511,14 @@ impl Direct<'_> {
     }
 
     /// A map or set receiver that a query only reads: a variable is
-    /// borrowed, not moved or shared.
-    fn lookup(&self, e: &Expr) -> Option<String> {
+    /// borrowed, not moved or shared. Arguments that may assign it see a
+    /// snapshot taken before them, as the interpreter evaluates the
+    /// receiver first.
+    fn lookup(&self, e: &Expr, args: &[Expr]) -> Option<String> {
         match &e.kind {
+            ExprKind::Var(n) if !crate::uniqueness::late_receiver(e, args) => {
+                Some(format!("{}.clone()", local(&n.text)))
+            }
             ExprKind::Var(n) if !self.moved(e) => Some(format!("&{}", local(&n.text))),
             _ => self.expr(e),
         }
@@ -2227,17 +2232,28 @@ impl Direct<'_> {
                         );
                         pipe.exact = None;
                     }
-                    // A negative count traps when the stage is built.
+                    // A negative count traps when the stage is built. The
+                    // count keeps its full width: on a 32-bit target (WASM)
+                    // a count past usize::MAX is counted down as a u64, as
+                    // the runtime's Stage::Take and Stage::Skip do.
                     ("take" | "skip", [n]) => {
                         let k = self.fresh();
                         write!(
                             pipe.setup,
-                            "let n{k}={};if n{k}<0{{trap({span},\"SHK-R007\",\"invalid {} count\")}}let n{k}=usize::try_from(n{k}).unwrap_or(usize::MAX);",
+                            "let n{k}={};if n{k}<0{{trap({span},\"SHK-R007\",\"invalid {} count\")}}",
                             self.expr(n)?,
                             name.text
                         )
                         .unwrap();
-                        pipe.iter = format!("{}.{}(n{k})", pipe.iter, name.text);
+                        let wide = if name.text == "take" {
+                            "if left==0{None}else{left-=1;it.next()}"
+                        } else {
+                            "while left>0{let s=left.min(usize::MAX as u64) as usize;left-=s as u64;it.nth(s-1)?;}it.next()"
+                        };
+                        pipe.iter = format!(
+                            "{{let mut it={};#[cfg(target_pointer_width=\"64\")]let it=it.{}(n{k} as usize);#[cfg(not(target_pointer_width=\"64\"))]let it={{let mut left=n{k} as u64;std::iter::from_fn(move||{{{wide}}})}};it}}",
+                            pipe.iter, name.text
+                        );
                         pipe.exact = pipe.exact.map(|len| {
                             if name.text == "take" {
                                 format!("({len}).min(n{k} as i128)")

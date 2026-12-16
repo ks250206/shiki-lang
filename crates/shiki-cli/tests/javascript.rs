@@ -562,6 +562,7 @@ fn compare_execution_and_trap_spans() {
         "runtime-fast-paths",
         // Early exits leave the callback, not the enclosing function.
         "direct-callback-exits",
+        "direct-queries-and-counts",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
