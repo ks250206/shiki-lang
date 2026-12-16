@@ -2420,19 +2420,33 @@ impl Lower<'_> {
             self.use_method(&id, e.span);
             return Ok(Some((id, format!("{receiver}{values}"))));
         }
+        // A source trait implemented for a built-in type (ADR 0174).
+        if shiki_interpreter::is_qualified(op)
+            && let Some(owner) = ty.and_then(|t| self.checked.trait_owner(t))
+            && let Some(id) = self.methods.get(&(owner.as_str(), op)).cloned()
+        {
+            self.use_method(&id, e.span);
+            return Ok(Some((id, format!("{receiver}{values}"))));
+        }
         let object = match ty {
             Some(Ty::Dyn(interface, _)) => Some(self.implementers.get(interface.as_str())),
             _ => None,
         };
         let mut cases = BTreeMap::new();
+        let mut builtin = false;
         for (&(owner, method), id) in &self.methods {
             let candidate = object.is_none_or(|owners| owners.is_some_and(|o| o.contains(owner)));
             if method != op || !candidate {
                 continue;
             }
-            // A source trait on a built-in type is not async (ADR 0200).
-            if builtin_keys(owner).is_some() {
-                return Err(unsupported(e.span, "an async method of a built-in type"));
+            // A built-in owner is keyed by its JavaScript representation,
+            // as for synchronous trait methods (ADR 0174).
+            if let Some(keys) = builtin_keys(owner) {
+                builtin = true;
+                for key in keys {
+                    cases.insert(key, id.clone());
+                }
+                continue;
             }
             cases.insert(format!("record:{owner}"), id.clone());
             for (&tag, &variant) in &self.variants {
@@ -2451,8 +2465,13 @@ impl Lower<'_> {
             .join(", ");
         let v = self.fresh();
         self.module.line(e.span, format!("const {v} = {receiver};"));
+        let key = if builtin {
+            format!("traitKey({v})")
+        } else {
+            format!("{v}.tag ? 'variant:' + {v}.tag : 'record:' + {v}.name")
+        };
         Ok(Some((
-            format!("({{{fields}}})[{v}.tag ? 'variant:' + {v}.tag : 'record:' + {v}.name]"),
+            format!("({{{fields}}})[{key}]"),
             format!("{v}{values}"),
         )))
     }

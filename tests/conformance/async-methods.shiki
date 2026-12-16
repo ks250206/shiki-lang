@@ -78,6 +78,27 @@ impl Repository for Fixed {
   }
 }
 
+// A trait of this module may give built-in types async methods (ADR 0174).
+trait Describe {
+  async fn describe(self: Self) -> String effects { Async }
+}
+
+impl Describe for Int {
+  async fn describe(self: Self) -> String effects { Async } {
+    "int " + self.to_string()
+  }
+}
+
+impl Describe for String {
+  async fn describe(self: Self) -> String effects { Async } {
+    "string " + self
+  }
+}
+
+async fn described[D: Describe](d: D) -> String effects { Async } {
+  await d.describe()
+}
+
 async fn through[R: Repository](repo: R, id: Int) -> Option[String] effects { Async, Console } {
   await repo.load(id)
 }
@@ -98,6 +119,12 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
   for repo in repos {
     println(repo.label() + ": " + (await repo.load(0)).unwrap_or("-"))
     println(await repo.load_all([2]))
+  }
+  println(await 7.describe())
+  println(await Task.join(described(8), described("x")))
+  let things: Array[dyn Describe] = [9, "y"]
+  for thing in things {
+    println(await thing.describe())
   }
   Ok(())
 }

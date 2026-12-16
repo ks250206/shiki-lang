@@ -359,17 +359,24 @@ impl Checked<'_> {
                 // A standard-trait method runs under its hook name, and every
                 // one is callable by name for static dispatch (ADR 0104).
                 let hook = self.globals.hooks.get(&(std::ptr::from_ref(f) as usize));
+                let task = f.asynchronous && f.effects.async_callback;
                 if let Some(hook) = hook {
                     // The hook comes first in `call`, so its name keeps the match.
                     lower.synchronous.remove(hook.function().as_str());
-                    writeln!(funcs, "{:?}=>{id}(a,d),", hook.function()).unwrap();
+                    if task {
+                        writeln!(tasks, "{:?}=>Box::pin({id}(a,d)),", hook.function()).unwrap();
+                    } else {
+                        writeln!(funcs, "{:?}=>{id}(a,d),", hook.function()).unwrap();
+                    }
                 }
-                if f.asynchronous && f.effects.async_callback {
-                    // An async method prepares its task (ADR 0200).
+                if task {
+                    // An async method prepares its task (ADR 0200); one of a
+                    // built-in type runs under its qualified name (ADR 0174).
+                    let (owner, name) =
+                        hook.map_or((&imp.target.text, &f.name.text), |h| (&h.owner, &h.name));
                     writeln!(
                         task_methods,
-                        "({:?},{:?})=>{{a.insert(0,v);Box::pin({id}(a,d+1))}},",
-                        imp.target.text, f.name.text
+                        "({owner:?},{name:?})=>{{a.insert(0,v);Box::pin({id}(a,d+1))}},"
                     )
                     .unwrap();
                 } else if hook.is_none_or(|h| h.receiver) {

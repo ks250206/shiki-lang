@@ -20,3 +20,7 @@ fixed: y0
 ["y2"]
 fixed: Z0
 ["Z2"]
+int 7
+["int 8", "string x"]
+int 9
+string y
