@@ -1211,6 +1211,71 @@ fn line_column(source: &str, byte: usize) -> (usize, usize) {
     (row + 1, prefix.chars().count() + 1)
 }
 
+/// The line starts of one source text, computed on the first lookup, for
+/// many positions in it: each lookup is then a binary search rather than a
+/// scan from the start, so reporting every error of a large file stays
+/// linear (ADR 0212). The answers are those of [`line_prefix`].
+pub(crate) struct Lines<'a> {
+    text: &'a str,
+    /// The line starts, and whether every line ends with a line feed (no
+    /// lone carriage return starts a line).
+    starts: std::cell::OnceCell<(Vec<usize>, bool)>,
+}
+
+impl<'a> Lines<'a> {
+    pub(crate) fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            starts: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn starts(&self) -> &[usize] {
+        &self.index().0
+    }
+
+    fn index(&self) -> &(Vec<usize>, bool) {
+        self.starts.get_or_init(|| {
+            let starts: Vec<usize> = line_starts(self.text).collect();
+            let newlines = self.text.bytes().filter(|&b| b == b'\n').count();
+            let plain = newlines + 1 == starts.len();
+            (starts, plain)
+        })
+    }
+
+    pub(crate) fn prefix(&self, byte: usize) -> (usize, &'a str) {
+        let text = self.text;
+        let mut byte = byte.min(text.len());
+        while !text.is_char_boundary(byte) {
+            byte -= 1;
+        }
+        let starts = self.starts();
+        let line = starts.partition_point(|&start| start <= byte) - 1;
+        (line, &text[starts[line]..byte])
+    }
+
+    pub(crate) fn line_column(&self, byte: usize) -> (usize, usize) {
+        let (row, prefix) = self.prefix(byte);
+        (row + 1, prefix.chars().count() + 1)
+    }
+
+    /// The zero-based `row`-th item of `str::lines`.
+    fn row(&self, row: usize) -> Option<&'a str> {
+        let (text, (starts, plain)) = (self.text, self.index());
+        // A lone carriage return starts a line here but not in `str::lines`.
+        if !plain {
+            return text.lines().nth(row);
+        }
+        let start = *starts.get(row)?;
+        if start == text.len() {
+            return None;
+        }
+        let end = starts.get(row + 1).map_or(text.len(), |&next| next - 1);
+        let line = &text[start..end];
+        Some(line.strip_suffix('\r').unwrap_or(line))
+    }
+}
+
 fn diagnostic_json(path: &str, d: &Diagnostic) -> serde_json::Value {
     json!({
         "schemaVersion":DIAGNOSTIC_SCHEMA,"code":d.code,"severity":"error","message":d.message,
@@ -1223,10 +1288,15 @@ fn diagnostic_json(path: &str, d: &Diagnostic) -> serde_json::Value {
 /// `endColumn` of the span in `source`, the same fields a lint warning has
 /// (ADR 0132). A diagnostic without a source position has none.
 fn located_json(path: &str, source: &str, d: &Diagnostic) -> serde_json::Value {
+    located_json_in(path, &Lines::new(source), d)
+}
+
+fn located_json_in(path: &str, lines: &Lines<'_>, d: &Diagnostic) -> serde_json::Value {
+    let source = lines.text;
     let mut value = diagnostic_json(path, d);
     if !(source.is_empty() && d.span == Span::default() || d.span.is_synthetic()) {
-        let (line, column) = line_column(source, d.span.start);
-        let (end_line, end_column) = line_column(source, d.span.end.max(d.span.start));
+        let (line, column) = lines.line_column(d.span.start);
+        let (end_line, end_column) = lines.line_column(d.span.end.max(d.span.start));
         value["line"] = json!(line);
         value["column"] = json!(column);
         value["endLine"] = json!(end_line);
@@ -1254,15 +1324,19 @@ fn excerpts() -> bool {
 /// excerpts are on: the source line and carets under the span (to the end
 /// of the line when the span continues).
 pub(crate) fn excerpt(source: &str, span: Span) -> String {
-    if !excerpts() || span.start > source.len() || span.is_synthetic() {
+    excerpt_in(&Lines::new(source), span)
+}
+
+fn excerpt_in(lines: &Lines<'_>, span: Span) -> String {
+    if !excerpts() || span.start > lines.text.len() || span.is_synthetic() {
         return String::new();
     }
-    let (line, column) = line_column(source, span.start);
-    let Some(text) = source.lines().nth(line - 1) else {
+    let (line, column) = lines.line_column(span.start);
+    let Some(text) = lines.row(line - 1) else {
         return String::new();
     };
     let text = text.trim_end_matches('\r');
-    let (end_line, end_column) = line_column(source, span.end.max(span.start));
+    let (end_line, end_column) = lines.line_column(span.end.max(span.start));
     let width = text.chars().count() + 1;
     let end = if end_line == line { end_column } else { width };
     let carets = end.saturating_sub(column).max(1);
@@ -1387,7 +1461,14 @@ fn standard_caller(
     d
 }
 
-fn report(path: &str, source: &str, mut d: Diagnostic, json: bool) -> ExitCode {
+fn report(path: &str, source: &str, d: Diagnostic, json: bool) -> ExitCode {
+    report_in(path, &Lines::new(source), d, json)
+}
+
+/// [`report`] with the line starts of the source, shared by every
+/// diagnostic in it.
+fn report_in(path: &str, lines: &Lines<'_>, mut d: Diagnostic, json: bool) -> ExitCode {
+    let source = lines.text;
     // A bundled standard module is named as such, not by a path under
     // src/ that does not exist (#250).
     let module = bundled_module(path, source).map(|m| format!("<{m}>"));
@@ -1400,19 +1481,19 @@ fn report(path: &str, source: &str, mut d: Diagnostic, json: bool) -> ExitCode {
         d.message = format!("{}; {hint}", d.message);
     }
     if json {
-        eprintln!("{}", located_json(path, source, &d));
+        eprintln!("{}", located_json_in(path, lines, &d));
     } else if source.is_empty() && d.span == Span::default() || d.span.is_synthetic() {
         // A manifest, lock, policy or directory: no source position. Nor
         // has generated code that no record claims (ADR 0108): a line
         // past the end of the file would point at nothing (#247).
         eprintln!("{path}: error[{}]: {}", d.code, d.message);
     } else {
-        let (line, column) = line_column(source, d.span.start);
+        let (line, column) = lines.line_column(d.span.start);
         eprint!(
             "{path}:{line}:{column}: error[{}]: {}\n{}",
             d.code,
             d.message,
-            excerpt(source, d.span)
+            excerpt_in(lines, d.span)
         );
     }
     ExitCode::FAILURE
@@ -1439,13 +1520,17 @@ fn report_check_errors(
             .filter(|d| !same(d))
             .collect()
     };
+    let lines: Vec<Lines<'_>> = sources.iter().map(|(_, text)| Lines::new(text)).collect();
     first.message = project.user_names(&first.message);
-    let (path, source) = &sources[first.span.file];
-    let status = report(path, source, first, json);
+    let status = report_in(
+        &sources[first.span.file].0,
+        &lines[first.span.file],
+        first,
+        json,
+    );
     for mut d in rest {
         d.message = project.user_names(&d.message);
-        let (path, source) = &sources[d.span.file];
-        let _ = report(path, source, d, json);
+        let _ = report_in(&sources[d.span.file].0, &lines[d.span.file], d, json);
     }
     status
 }

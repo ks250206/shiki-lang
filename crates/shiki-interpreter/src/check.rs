@@ -2018,32 +2018,27 @@ impl Checker<'_> {
     }
 
     fn name_hint(&self, target: &str) -> String {
-        let declared = self
-            .globals
-            .functions
-            .keys()
-            .chain(self.globals.operations.keys())
-            .map(|k| display_name(k));
+        let hints = self.globals.hints();
         if let Some((owner, member)) = target.rsplit_once('.') {
             // `C.inc(c)`: a method is called on a value.
-            if self
-                .globals
-                .methods
-                .iter()
-                .any(|(ty, methods)| display_name(ty) == owner && methods.contains_key(member))
+            if hints
+                .method_owners
+                .get(owner)
+                .into_iter()
+                .flatten()
+                .any(|ty| self.globals.methods[ty].contains_key(member))
             {
                 return format!(
                     "; {member} is a method of {owner}: call it on a value, as value.{member}(...)"
                 );
             }
             // The variants of a source enum, in declaration order.
-            let variants: Vec<String> = self
-                .globals
+            let variants: Vec<String> = hints
                 .enums
-                .iter()
-                .find(|(name, _)| display_name(name) == owner)
-                .map(|(_, tags)| {
-                    tags.iter()
+                .get(owner)
+                .map(|name| {
+                    self.globals.enums[name]
+                        .iter()
                         .map(|t| {
                             // `Light@Red` is the scoped tag of `Light.Red` (#183).
                             let t = t.rsplit("::").next().unwrap_or(t);
@@ -2060,19 +2055,14 @@ impl Checker<'_> {
                 } else {
                     crate::prelude::namespace_members(owner)
                 };
-            let prefix = format!("{owner}.");
-            let mut members: Vec<String> = builtin.iter().map(|m| (*m).to_owned()).collect();
-            members.extend(declared.filter_map(|k| k.strip_prefix(&prefix).map(str::to_owned)));
-            members.extend(
-                self.globals
-                    .variants
-                    .iter()
-                    .filter(|(_, (o, _))| display_name(o) == owner)
-                    .map(|(tag, _)| tag.rsplit('@').next().unwrap_or(tag).to_owned()),
+            let members = builtin.iter().copied().chain(
+                [hints.members.get(owner), hints.variants.get(owner)]
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(String::as_str),
             );
-            if let Some(c) =
-                shiki_syntax::suggest::closest(member, members.iter().map(String::as_str))
-            {
+            if let Some(c) = shiki_syntax::suggest::closest(member, members) {
                 return format!("; did you mean '{owner}.{c}'?");
             }
             if !variants.is_empty() && variants.len() <= 8 {
@@ -2103,17 +2093,18 @@ impl Checker<'_> {
                 "; {target} is a type, not a value; write its type arguments on the binding, as in 'let x: {target}[...] = {target}.default()'"
             );
         }
-        let mut names: Vec<String> = self.locals.iter().map(|(n, ..)| n.clone()).collect();
-        names.extend(declared.filter(|k| !k.contains('.')));
-        names.extend(self.globals.variants.keys().cloned());
         // Internal bindings are never spelled in source.
-        names.retain(|n| n.starts_with(|c: char| c.is_alphabetic() || c == '_'));
-        names.extend(
-            ["print", "println", "eprintln", "format"]
-                .iter()
-                .map(|s| (*s).to_owned()),
-        );
-        shiki_syntax::suggest::did_you_mean(target, names.iter().map(String::as_str))
+        let locals = self
+            .locals
+            .iter()
+            .map(|(n, ..)| n.as_str())
+            .filter(|n| n.starts_with(|c: char| c.is_alphabetic() || c == '_'));
+        let builtins = ["print", "println", "eprintln", "format"];
+        hints
+            .plain
+            .closest(target, locals.chain(builtins))
+            .map(|c| format!("; did you mean '{c}'?"))
+            .unwrap_or_default()
     }
 
     /// The fix for a host task used without `await`.
