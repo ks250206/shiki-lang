@@ -1791,6 +1791,13 @@ impl Vm<'_> {
         !self.globals.moves.is_empty() && self.globals.moves.contains(&n.span)
     }
 
+    /// Whether this read of `n.f` is the last use of the field of a local
+    /// that is used again, and moves the field (ADR 0218).
+    #[inline]
+    fn field_moves(&self, n: &Name) -> bool {
+        !self.globals.field_moves.is_empty() && self.globals.field_moves.contains(&n.span)
+    }
+
     /// Whether `shiki test --coverage-lcov` counts the evaluated expressions.
     fn records_coverage(&self) -> bool {
         #[cfg(not(target_family = "wasm"))]
@@ -1937,15 +1944,13 @@ impl Vm<'_> {
             return Ok(false);
         }
         // The indices are variables or literals, so evaluating them again
-        // on the general path below is unobservable.
+        // on the general path is unobservable. An index out of bounds is
+        // left to that path, which traps before the right-hand side runs.
         let mut steps = Vec::with_capacity(path.len());
         for place in path {
             match place {
                 Place::Field(field) => steps.push(Step::Field(&field.text)),
-                Place::Index(i) => {
-                    steps.push(Step::Index(self.expr(i, env)?.integer(), i.span));
-                    lookup(env, name).check_place(&steps)?;
-                }
+                Place::Index(i) => steps.push(Step::from_index(self.expr(i, env)?, i.span)),
             }
         }
         let supported = lookup(env, name)
@@ -2118,6 +2123,9 @@ impl Vm<'_> {
     fn call(&mut self, n: &Name, local: Option<Value>, args: Vec<Value>, span: Span) -> Eval {
         if let Some(fun) = local {
             return self.apply(&fun, args, span);
+        }
+        if let Some(tag) = self.globals.constructors.get(&n.span) {
+            return Ok(Value::tagged(tag.clone(), args, span)?);
         }
         if !self.globals.operations.is_empty() && self.globals.operations.contains_key(&n.text) {
             return self.perform(&n.text, args, span);
@@ -2304,6 +2312,8 @@ impl Vm<'_> {
                     v
                 } else if let Some(v) = env.iter().rev().find_map(|s| s.get(&n.text)) {
                     v.clone()
+                } else if let Some(tag) = self.globals.constructors.get(&n.span) {
+                    Value::Variant(tag.clone(), crate::value::no_fields(), 1)
                 } else {
                     self.global(n, span)?
                 }
@@ -2433,6 +2443,19 @@ impl Vm<'_> {
                         values[slot] = self.expr(e, env)?;
                     }
                     Value::enum_map(layout, values, span)?
+                } else if let Some(layout) = self.globals.record_layouts.get(&name.span)
+                    && layout.slots.len() == fields.len()
+                {
+                    let mut values = vec![UNIT; layout.slots.len()];
+                    for ((_, e), &slot) in fields.iter().zip(&layout.slots) {
+                        values[slot] = self.expr(e, env)?;
+                    }
+                    let value = Value::record_from(layout, values, span)?;
+                    if matches!(expr.kind, Struct(..)) && self.globals.guarded(&name.text) {
+                        self.checked_record(value, span)?
+                    } else {
+                        value
+                    }
                 } else {
                     let mut values = BTreeMap::new();
                     for (n, e) in fields {
@@ -2466,6 +2489,17 @@ impl Vm<'_> {
                     && let Some(val) = take(env, v)
                 {
                     val.into_field(&n.text)
+                } else if no_dbg
+                    && let Var(v) = &base.kind
+                    && self.field_moves(v)
+                    && let Some(val) = env
+                        .iter_mut()
+                        .rev()
+                        .find(|s| s.get(&v.text).is_some())
+                        .and_then(|s| s.get_mut(&v.text))
+                {
+                    // The field's last use; the binding is used again (ADR 0218).
+                    val.take_field(&n.text)
                 } else if no_dbg
                     && let Var(v) = &base.kind
                     && let Some(val) = env.iter().rev().find_map(|s| s.get(&v.text))

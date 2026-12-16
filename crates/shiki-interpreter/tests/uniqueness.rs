@@ -626,3 +626,223 @@ fn main() effects { Console } {
     let notes = copies(src);
     assert!(notes.iter().all(|(line, ..)| *line >= 10), "{notes:?}");
 }
+
+#[test]
+fn field_reads_move_fields_that_are_not_read_again() {
+    // ADR 0218: `p.xs = bump(p.xs, i)`, `let mut xs = self.xs; ..;
+    // S { xs: xs, ..self }` and `if let Some(l) = t.left` copied the whole
+    // field on every call because `p`, `self` and `t` were read again.
+    // Each loop copied a million-element array 4000 times: about 20 s in a
+    // release build, where the moves take a tenth of a second.
+    let start = Instant::now();
+    let out = run(r#"
+struct Holder { xs: Array[Int], n: Int }
+struct Node { left: Option[Array[Int]], right: Option[Array[Int]], item: Int }
+
+fn bump(mut xs: Array[Int], i: Int) -> Array[Int] {
+  xs[i] = xs[i] + 1
+  xs
+}
+
+impl Holder {
+  fn add(self: Self, i: Int) -> Self {
+    let mut xs = self.xs
+    xs[i] = xs[i] + 2
+    Holder { xs: xs, ..self }
+  }
+
+  fn grow(self: Self) -> Self {
+    let mut h = self
+    h.xs = bump(h.xs, 0)
+    h
+  }
+}
+
+fn total(t: Node) -> Node {
+  let mut item = t.item
+  let left = if let Some(l) = t.left { Some(bump(l, 1)) } else { None }
+  let right = t.right
+  Node { left: left, right: right, item: item + 1 }
+}
+
+fn main() effects { Console } {
+  let mut p = Holder { xs: Array.filled(1000000, 0), n: 1 }
+  for i in 0..<4000 {
+    p.xs = bump(p.xs, i % 10)
+    p = p.add(i % 10)
+    p = p.grow()
+  }
+  let mut t = Node { left: Some(Array.filled(1000000, 0)), right: None, item: 0 }
+  for i in 0..<4000 {
+    t = total(t)
+  }
+  println((p.xs[0], p.xs[9], p.n, t.left.unwrap()[1], t.item))
+}
+"#);
+    assert_eq!(out, "(5200, 1200, 1, 4000, 4000)\n");
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+}
+
+#[test]
+fn moved_fields_leave_other_bindings_and_later_reads_intact() {
+    // A field moves only when no later read reaches it; aliases, later
+    // iterations, branches, defer and postconditions keep their values.
+    let out = run(r#"
+struct P { xs: Array[Int], tag: String, n: Int }
+
+fn split(p: P) -> (Array[Int], String) {
+  let a = p.xs
+  let b = p.tag
+  (a.push(1), b)
+}
+
+fn branch(p: P, flag: Bool) -> Array[Int] {
+  let a = p.xs.push(7)
+  if flag { p.xs.push(2) } else { a }
+}
+
+fn reassign(mut p: P) -> P {
+  let ys = p.xs.push(5)
+  p.xs = ys
+  p
+}
+
+fn rebuild(p: P) -> P {
+  let mut xs = p.xs
+  xs[0] = 9
+  P { xs: xs, ..p }
+}
+
+fn deferred(p: P) -> Int effects { Console } {
+  defer { println(("defer", p.xs)) }
+  let a = p.xs
+  a.push(3).len()
+}
+
+fn checked(p: P) -> Array[Int]
+  ensures result.len() == p.xs.len() + 1
+{
+  let a = p.xs
+  a.push(4)
+}
+
+fn main() effects { Console } {
+  let p = P { xs: [1, 2], tag: "t", n: 3 }
+  let alias = p
+  println(split(alias))
+  println((branch(p, true), branch(p, false)))
+  println((reassign(p).xs, rebuild(p).xs, p.xs))
+  println(deferred(p))
+  println(checked(p))
+  let mut q = P { xs: [0], tag: "q", n: 0 }
+  for i in 0..<3 {
+    let a = q.xs
+    q.n = q.n + a.len()
+  }
+  let pair = ([1], [2])
+  let first = pair.0.push(3)
+  println((q.n, q.xs, first, pair.1, alias.xs, p))
+}
+"#);
+    assert_eq!(
+        out,
+        "([1, 2, 1], \"t\")\n\
+         ([1, 2, 2], [1, 2, 7])\n\
+         ([1, 2, 5], [9, 2], [1, 2])\n\
+         (\"defer\", [1, 2])\n3\n[1, 2, 4]\n\
+         (3, [0], [1, 3], [2], [1, 2], P { n: 3, tag: \"t\", xs: [1, 2] })\n"
+    );
+}
+
+#[test]
+fn struct_literals_and_variants_share_their_names() {
+    // ADR 0219: records built from a literal share its field names and
+    // variants their tags; equality, ordering, printing and updates see the
+    // same values as before.
+    let out = run(r#"
+struct Pt { y: Int, x: Int }
+enum Shape { Dot, Circle(Int), Box(Pt, Pt) }
+
+fn main() effects { Console } {
+  let a = Pt { y: 2, x: 1 }
+  let b = Pt { x: 1, y: 2 }
+  let c = Pt { x: 0, ..b }
+  let shapes = [Shape.Dot, Circle(3), Box(a, c), Shape.Dot]
+  println((a == b, a == c, a, c, shapes))
+  println((shapes[0] == shapes[3], shapes[1] == Circle(3), Some(a) == Some(b)))
+  let mut ps = [a, b, c]
+  ps[1].x = 7
+  println((ps, a.x + b.y))
+}
+"#);
+    assert_eq!(
+        out,
+        "(true, false, Pt { x: 1, y: 2 }, Pt { x: 0, y: 2 }, [Dot, Circle(3), Box(Pt { x: 1, y: 2 }, Pt { x: 0, y: 2 }), Dot])\n\
+         (true, true, true)\n\
+         ([Pt { x: 1, y: 2 }, Pt { x: 7, y: 2 }, Pt { x: 0, y: 2 }], 3)\n"
+    );
+}
+
+#[test]
+fn string_slices_take_time_proportional_to_their_length() {
+    // ADR 0217: `substring` and `s[a..<b]` walked the text from its start
+    // and copied the whole string first: about 20 µs per slice near the end
+    // of 1.6M chars. They now start from the cached position.
+    let start = Instant::now();
+    let out = run(r#"
+fn main() effects { Console } {
+  let mut s = ""
+  for k in 0..<100 { s += "abcdefghij".repeat(2000) }
+  s += "式"
+  let n = s.len()
+  let mut total = 0
+  for i in 0..<200000 {
+    let a = n - 1 - i % 1000
+    total += s.substring(a, a + 1).unwrap().len() + s[a - 3..<a].len()
+  }
+  let tail = s.substring(n - 3, n).unwrap()
+  println((n, total, tail, s[n - 2..<n], s.substring(n, n + 1), s.substring(5, 3)))
+}
+"#);
+    assert_eq!(out, "(2000001, 800000, \"ij式\", \"j式\", None, None)\n");
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+#[test]
+fn element_updates_by_enum_key_take_the_general_path() {
+    // `m[c] = m[c].push(1)` with an enum key panicked on the in-place path.
+    let out = run(r#"
+enum Color { Red, Green }
+
+fn main() effects { Console } {
+  let empty: Array[Int] = []
+  let mut m: EnumMap[Color, Array[Int]] = EnumMap { Red: empty, Green: empty }
+  let c = Color.Green
+  m[c] = m[c].push(1)
+  m[c] = m[c].push(2)
+  let mut adj = [[1], [2, 3]]
+  let k = 1
+  adj[k] = adj[k].push(4)
+  println((m[c], m[Color.Red], adj))
+}
+"#);
+    assert_eq!(out, "([1, 2], [], [[1], [2, 3, 4]])\n");
+}
+
+#[test]
+fn copy_report_names_fields_passed_while_their_record_is_used() {
+    // ADR 0218: a field argument that cannot move is shared with its
+    // record, so the callee's update copies it; one that moves is not.
+    let src = "struct H { xs: Array[Int], n: Int }\n\
+fn bump(mut xs: Array[Int], i: Int) -> Array[Int] {\n  xs[i] = xs[i] + 1\n  xs\n}\n\
+fn main() effects { Console } {\n  let mut p = H { xs: [1, 2], n: 0 }\n  let ys = bump(p.xs, 0)\n\
+  p.xs = bump(p.xs, 1)\n  println((p.xs, ys))\n}\n";
+    assert_eq!(run(src), "([1, 3], [2, 2])\n");
+    let notes = copies(src);
+    let argument: Vec<_> = notes
+        .iter()
+        .filter(|(_, _, kind)| *kind == "argument")
+        .collect();
+    assert_eq!(argument.len(), 1, "{notes:?}");
+    assert_eq!(argument[0].0, 3, "{notes:?}");
+}

@@ -938,6 +938,9 @@ pub struct Globals<'a> {
     /// Reads of a local that are its last use and move the value out of
     /// the binding (ADR 0105).
     pub(crate) moves: SpanSet,
+    /// Field reads `x.f` that move the field out of the local `x`, which is
+    /// read again later, by the span of `x` (ADR 0218).
+    pub(crate) field_moves: SpanSet,
     /// Parameter names of each runtime function by the span of its name, so
     /// a call keeps its arguments by position (#225).
     pub(crate) parameter_names: SpanMap<std::sync::Arc<[String]>>,
@@ -979,6 +982,12 @@ pub struct Globals<'a> {
     pub enum_layouts: HashMap<Span, std::sync::Arc<crate::value::EnumLayout>>,
     /// Source-order variant slot indices for `EnumMap { ... }` literals (ADR 0110).
     pub enum_map_slots: HashMap<Span, Vec<usize>>,
+    /// Field layouts of struct literals by the span of the struct name
+    /// (ADR 0219).
+    pub(crate) record_layouts: SpanMap<crate::value::RecordLayout>,
+    /// The tag of each variant constructor, by the span of its name
+    /// (ADR 0219).
+    pub(crate) constructors: SpanMap<crate::value::Tag>,
     parameters: HashMap<String, Vec<String>>,
     const_slots: HashMap<String, Vec<bool>>,
     aliases: HashMap<String, Ty>,

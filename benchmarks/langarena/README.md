@@ -105,11 +105,8 @@ Interpreter:
 - Structs in hot loops (CLBG::Nbody's planets, the `Pair` queue of Graph::BFS
   and Graph::DFS) and recursion (Brainfuck::Recursion) also keep loops in the
   tree-walking evaluator, which takes 0.3 to 1 µs per operation.
-- Updating an element of an array held in a struct field is about 15 times
-  slower than updating a local array. `p.xs = f(p.xs)` copies the whole array
-  on every call, and `--explain` does not report it.
 - `sort_by` with a comparison function is about 20 times slower than
-  `sort_by_key`. `String.substring` takes time proportional to its start.
+  `sort_by_key`.
 
 Limits and gaps:
 

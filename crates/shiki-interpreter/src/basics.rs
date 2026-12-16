@@ -993,7 +993,8 @@ pub(crate) fn static_builtin<M: crate::operations::Operations>(
         "Array.filled" => (|| {
             let n = length(args[0].integer())?;
             vm.check_comptime_len(n, span)?;
-            // A scalar fills a packed buffer without a value per element.
+            // A scalar fills packed storage directly; any other item is
+            // shared by every element, so the depth is the item's plus one.
             if n > 0
                 && let Some((kind, word)) = crate::array::Kind::scalar(&args[1])
             {
@@ -1002,7 +1003,11 @@ pub(crate) fn static_builtin<M: crate::operations::Operations>(
                     1,
                 ));
             }
-            Ok(V::array(vec![args[1].clone(); n], span)?)
+            if n == 0 {
+                return Ok(V::array(Vec::new(), span)?);
+            }
+            let depth = V::depth(std::iter::once(&args[1]), span)?;
+            Ok(V::Array(vec![args[1].clone(); n].into(), depth))
         })(),
         "Array.from_fn" => (|| {
             let n = length(args[0].integer())?;

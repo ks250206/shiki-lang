@@ -1968,7 +1968,7 @@ fn collect_json_record_entries<M: CodecVm>(
     vm: &mut M,
     fields: &BTreeMap<String, Shape>,
     wire: &Wire,
-    values: &BTreeMap<String, V>,
+    values: &crate::value::Fields,
     declared: bool,
     span: Span,
     seen: &mut BTreeSet<String>,
@@ -2292,7 +2292,7 @@ impl Shape {
                         out.push('{');
                         quote(ewire.key(tag), out)?;
                         out.push(':');
-                        write_fields(vm, &tags[tag], values, out, declared, span)?;
+                        write_fields(vm, &tags[tag.as_str()], values, out, declared, span)?;
                         out.push('}');
                     }
                 }
@@ -2304,7 +2304,7 @@ impl Shape {
                     let mut seen = BTreeSet::from([tag_key.clone()]);
                     let mut entries = vec![(tag_key.clone(), tag_val)];
                     if let Some(payload) = values.first() {
-                        match (&tags[tag][0], payload) {
+                        match (&tags[tag.as_str()][0], payload) {
                             (Shape::Record(_, rec_fields, rec_wire), V::Record(_, rec_vals, _)) => {
                                 collect_json_record_entries(
                                     vm,
@@ -2348,9 +2348,22 @@ impl Shape {
                     if !values.is_empty() {
                         let mut content_buf = String::new();
                         if values.len() == 1 {
-                            tags[tag][0].write(vm, &values[0], &mut content_buf, declared, span)?;
+                            tags[tag.as_str()][0].write(
+                                vm,
+                                &values[0],
+                                &mut content_buf,
+                                declared,
+                                span,
+                            )?;
                         } else {
-                            write_fields(vm, &tags[tag], values, &mut content_buf, declared, span)?;
+                            write_fields(
+                                vm,
+                                &tags[tag.as_str()],
+                                values,
+                                &mut content_buf,
+                                declared,
+                                span,
+                            )?;
                         }
                         entries.push((content_key.clone(), content_buf));
                     }
@@ -2364,9 +2377,9 @@ impl Shape {
                             out.push_str("null");
                         }
                     } else if values.len() == 1 {
-                        tags[tag][0].write(vm, &values[0], out, declared, span)?;
+                        tags[tag.as_str()][0].write(vm, &values[0], out, declared, span)?;
                     } else {
-                        write_fields(vm, &tags[tag], values, out, declared, span)?;
+                        write_fields(vm, &tags[tag.as_str()], values, out, declared, span)?;
                     }
                 }
             },

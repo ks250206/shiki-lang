@@ -460,6 +460,7 @@ fn infer_program<'a>(
     let mut codec_named = std::collections::BTreeMap::new();
     let mut enum_layouts = HashMap::new();
     let mut enum_map_slots = HashMap::new();
+    let mut record_layouts = RecordLayouts::default();
     let mut identities = HashMap::new();
     let mut literals = HashMap::new();
     let mut types = HashMap::with_capacity(program.functions.len() * 24 + 64);
@@ -547,6 +548,7 @@ fn infer_program<'a>(
                 ordered_keys: vec![],
                 enum_sites: vec![],
                 enum_map_slots: &mut enum_map_slots,
+                record_layouts: &mut record_layouts,
                 holes: vec![],
                 effects: f.effects.clone(),
                 function: &f.name.text,
@@ -1017,7 +1019,7 @@ fn infer_program<'a>(
     // Only plain data moves: releasing a resource, closure or iterator at
     // its last use instead of at scope exit would be observable.
     // A move that renames its binding releases nothing early (ADR 0164).
-    let mut moves = crate::uniqueness::moves(program, &definitions);
+    let (mut moves, field_moves) = crate::uniqueness::all_moves(program, &definitions);
     let renames = crate::uniqueness::renames(program, &definitions);
     // `let mut y = x` can overwrite `y` before the block ends, so it moves
     // only data whose release is unobservable; a type parameter counts as
@@ -1033,6 +1035,17 @@ fn infer_program<'a>(
             .is_some_and(|ty| globals.plain_data(ty, &mut HashSet::new())),
     });
     globals.moves = moves.into_iter().collect();
+    // A moved field is released by its consumer instead of when the field
+    // is replaced, which only plain data allows (ADR 0218).
+    globals.field_moves = field_moves
+        .into_iter()
+        .filter(|(_, read)| {
+            types
+                .get(read)
+                .is_some_and(|ty| globals.plain_data(ty, &mut HashSet::new()))
+        })
+        .map(|(var, _)| var)
+        .collect();
     globals.parameter_names = crate::uniqueness::parameter_names(program);
     globals.cli_commands = cli_commands;
     globals.rewrites = rewrites.into_iter().collect();
@@ -1041,6 +1054,8 @@ fn infer_program<'a>(
     globals.codecs = codecs;
     globals.enum_layouts = enum_layouts;
     globals.enum_map_slots = enum_map_slots;
+    globals.record_layouts = record_layouts.sites;
+    globals.constructors = record_layouts.constructors;
     globals.identities = identities.into_iter().collect();
     globals.literals = literals
         .into_iter()
@@ -1845,6 +1860,7 @@ struct Checker<'a> {
     ordered_keys: Vec<(Span, String, Ty)>,
     enum_sites: Vec<(Span, Ty, &'static str)>,
     enum_map_slots: &'a mut HashMap<Span, Vec<usize>>,
+    record_layouts: &'a mut RecordLayouts,
     holes: Vec<Hole>,
     effects: EffectRow,
     // The function or method whose body this is, as written in source.
@@ -5073,6 +5089,7 @@ impl Checker<'_> {
                 .globals
                 .constructor(name, &mut self.inf, args.len())
                 .map_err(|d| self.suggest_name(d, name))?;
+            self.record_layouts.constructor(name);
             // A record variant (ADR 0120) is built with its field names.
             if let [Ty::Named(record, _)] = params.as_slice()
                 && record.rfind('@').is_some_and(|i| i > 0)
@@ -7064,6 +7081,7 @@ impl Checker<'_> {
                         .constructor(n, &mut self.inf, 0)
                         .map_err(|d| self.suggest_name(d, n))?;
                     self.globals.check_constructor(&owner, n.span)?;
+                    self.record_layouts.constructor(n);
                     arity(n, fields.len(), 0)?;
                     owner
                 }
@@ -7431,6 +7449,7 @@ impl Checker<'_> {
                     ));
                 }
                 self.record_obligations(&n.text, &owner, n.span);
+                self.record_layouts.add(n, fields);
                 if diverges {
                     Ty::Never
                 } else {
@@ -8419,5 +8438,80 @@ fn one_template<'a>(mut traits: impl Iterator<Item = &'a str>) -> bool {
     match traits.next().and_then(template) {
         Some(first) => traits.all(|t| template(t) == Some(first)),
         None => false,
+    }
+}
+
+/// The field layouts of struct literals and the tags of variant
+/// constructors (ADR 0219). Names are shared: every literal of a struct and
+/// every use of a variant refer to the same text, so building a value
+/// allocates no name and equal tags compare by address.
+#[derive(Default)]
+struct RecordLayouts {
+    names: HashMap<String, std::sync::Arc<[String]>>,
+    tags: HashMap<String, crate::value::Tag>,
+    sites: SpanMap<crate::value::RecordLayout>,
+    constructors: SpanMap<crate::value::Tag>,
+    /// Spans shared by different literals or constructors, which keep the
+    /// general path.
+    shared: HashSet<Span>,
+}
+
+impl RecordLayouts {
+    fn tag(&mut self, text: &str) -> crate::value::Tag {
+        if let Some(tag) = self.tags.get(text) {
+            return tag.clone();
+        }
+        let tag = crate::value::Tag::from(text);
+        self.tags.insert(text.to_owned(), tag.clone());
+        tag
+    }
+
+    /// The variant constructor named at `n`.
+    fn constructor(&mut self, n: &Name) {
+        if n.span.is_synthetic() || self.shared.contains(&n.span) {
+            return;
+        }
+        let tag = self.tag(tag(&n.text));
+        if let Some(old) = self.constructors.insert(n.span, tag.clone())
+            && old != tag
+        {
+            self.constructors.remove(&n.span);
+            self.shared.insert(n.span);
+        }
+    }
+
+    fn add(&mut self, n: &Callee, fields: &[(Name, Expr)]) {
+        if n.span.is_synthetic() || self.shared.contains(&n.span) {
+            return;
+        }
+        let mut sorted: Vec<&str> = fields.iter().map(|(f, _)| f.text.as_str()).collect();
+        sorted.sort_unstable();
+        let names = self
+            .names
+            .entry(n.text.clone())
+            .or_insert_with(|| sorted.iter().map(|f| (*f).to_owned()).collect());
+        if names.iter().map(String::as_str).ne(sorted.iter().copied()) {
+            return;
+        }
+        let names = names.clone();
+        let slots = fields
+            .iter()
+            .map(|(f, _)| {
+                sorted
+                    .binary_search(&f.text.as_str())
+                    .expect("sorted field")
+            })
+            .collect();
+        let layout = crate::value::RecordLayout {
+            name: self.tag(&n.text),
+            names,
+            slots,
+        };
+        if let Some(old) = self.sites.insert(n.span, layout)
+            && (old.name != self.sites[&n.span].name || old.slots != self.sites[&n.span].slots)
+        {
+            self.sites.remove(&n.span);
+            self.shared.insert(n.span);
+        }
     }
 }

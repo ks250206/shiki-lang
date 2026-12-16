@@ -33,8 +33,336 @@ pub enum Value {
     /// into the callback so that it can be updated in place).
     Cell(Arc<std::sync::Mutex<Option<Value>>>),
     Iterator(Arc<Pipeline>, usize),
-    Variant(String, Arc<[Value]>, usize),
-    Record(String, Arc<BTreeMap<String, Value>>, usize),
+    Variant(Tag, Arc<[Value]>, usize),
+    Record(Tag, Arc<Fields>, usize),
+}
+
+/// The tag of a variant or the name of a record (ADR 0219). The tags of
+/// the standard variants are static and the others are shared, so neither
+/// building nor copying a value allocates a name.
+#[derive(Clone)]
+pub struct Tag(TagText);
+
+#[derive(Clone)]
+enum TagText {
+    Static(&'static str),
+    Shared(Arc<str>),
+}
+
+/// The payload of a variant without one, shared by all of them.
+pub fn no_fields() -> Arc<[Value]> {
+    static EMPTY: std::sync::LazyLock<Arc<[Value]>> = std::sync::LazyLock::new(|| Arc::from([]));
+    EMPTY.clone()
+}
+
+/// Tags that need no allocation.
+const STATIC_TAGS: &[&str] = &[
+    "Some",
+    "None",
+    "Ok",
+    "Err",
+    shiki_syntax::TUPLE,
+    "Less",
+    "Equal",
+    "Greater",
+];
+
+impl Tag {
+    pub const fn from_static(text: &'static str) -> Self {
+        Self(TagText::Static(text))
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match &self.0 {
+            TagText::Static(s) => s,
+            TagText::Shared(s) => s,
+        }
+    }
+}
+
+impl From<&str> for Tag {
+    fn from(text: &str) -> Self {
+        match STATIC_TAGS.iter().find(|t| **t == text) {
+            Some(t) => Self(TagText::Static(t)),
+            None => Self(TagText::Shared(Arc::from(text))),
+        }
+    }
+}
+
+impl From<String> for Tag {
+    fn from(text: String) -> Self {
+        Self::from(text.as_str())
+    }
+}
+
+impl From<&String> for Tag {
+    fn from(text: &String) -> Self {
+        Self::from(text.as_str())
+    }
+}
+
+impl From<Tag> for String {
+    fn from(tag: Tag) -> Self {
+        tag.as_str().to_owned()
+    }
+}
+
+impl std::ops::Deref for Tag {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for Tag {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::borrow::Borrow<str> for Tag {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq for Tag {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (TagText::Shared(a), TagText::Shared(b)) if Arc::ptr_eq(a, b) => true,
+            _ => self.as_str() == other.as_str(),
+        }
+    }
+}
+
+impl Eq for Tag {}
+
+impl PartialEq<str> for Tag {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for Tag {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for Tag {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<Tag> for str {
+    fn eq(&self, other: &Tag) -> bool {
+        self == other.as_str()
+    }
+}
+
+impl PartialEq<Tag> for &str {
+    fn eq(&self, other: &Tag) -> bool {
+        *self == other.as_str()
+    }
+}
+
+impl PartialEq<Tag> for String {
+    fn eq(&self, other: &Tag) -> bool {
+        self == other.as_str()
+    }
+}
+
+impl PartialOrd for Tag {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Tag {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl std::hash::Hash for Tag {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl std::fmt::Display for Tag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::fmt::Debug for Tag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+/// The fields of a record, in name order. The records a struct literal
+/// builds share its names, so building one allocates only its values, and a
+/// field is found by comparing a few names rather than walking a tree
+/// (ADR 0219). Iteration, equality and ordering follow the names, as they
+/// did for a map keyed by name.
+#[derive(Clone, Default)]
+pub struct Fields {
+    names: Arc<[String]>,
+    values: Vec<Value>,
+}
+
+impl Fields {
+    /// Fields from names in ascending order and their values.
+    pub fn from_parts(names: Arc<[String]>, values: Vec<Value>) -> Self {
+        debug_assert!(names.windows(2).all(|w| w[0] < w[1]));
+        debug_assert_eq!(names.len(), values.len());
+        Self { names, values }
+    }
+
+    #[inline]
+    fn position(&self, key: &str) -> Option<usize> {
+        if self.names.len() <= 8 {
+            self.names.iter().position(|n| n == key)
+        } else {
+            self.names.binary_search_by(|n| n.as_str().cmp(key)).ok()
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.position(key).map(|i| &self.values[i])
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
+        self.position(key).map(|i| &mut self.values[i])
+    }
+
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.position(key).is_some()
+    }
+
+    /// Set a field, adding it if the record has no field of that name.
+    pub fn insert(&mut self, key: String, value: Value) -> Option<Value> {
+        if let Some(i) = self.position(&key) {
+            return Some(std::mem::replace(&mut self.values[i], value));
+        }
+        let i = self.names.partition_point(|n| *n < key);
+        let mut names = self.names.to_vec();
+        names.insert(i, key);
+        self.names = names.into();
+        self.values.insert(i, value);
+        None
+    }
+
+    pub fn remove(&mut self, key: &str) -> Option<Value> {
+        let i = self.position(key)?;
+        let mut names = self.names.to_vec();
+        names.remove(i);
+        self.names = names.into();
+        Some(self.values.remove(i))
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub fn names(&self) -> &Arc<[String]> {
+        &self.names
+    }
+
+    pub fn iter(
+        &self,
+    ) -> std::iter::Zip<std::slice::Iter<'_, String>, std::slice::Iter<'_, Value>> {
+        self.names.iter().zip(self.values.iter())
+    }
+
+    pub fn iter_mut(
+        &mut self,
+    ) -> std::iter::Zip<std::slice::Iter<'_, String>, std::slice::IterMut<'_, Value>> {
+        self.names.iter().zip(self.values.iter_mut())
+    }
+
+    pub fn keys(&self) -> std::slice::Iter<'_, String> {
+        self.names.iter()
+    }
+
+    pub fn values(&self) -> std::slice::Iter<'_, Value> {
+        self.values.iter()
+    }
+
+    pub fn values_mut(&mut self) -> std::slice::IterMut<'_, Value> {
+        self.values.iter_mut()
+    }
+
+    pub fn into_values(self) -> std::vec::IntoIter<Value> {
+        self.values.into_iter()
+    }
+}
+
+impl From<BTreeMap<String, Value>> for Fields {
+    fn from(map: BTreeMap<String, Value>) -> Self {
+        let (names, values): (Vec<String>, Vec<Value>) = map.into_iter().unzip();
+        Self {
+            names: names.into(),
+            values,
+        }
+    }
+}
+
+impl FromIterator<(String, Value)> for Fields {
+    fn from_iter<I: IntoIterator<Item = (String, Value)>>(iter: I) -> Self {
+        iter.into_iter().collect::<BTreeMap<_, _>>().into()
+    }
+}
+
+impl IntoIterator for Fields {
+    type Item = (String, Value);
+    type IntoIter = std::iter::Zip<std::vec::IntoIter<String>, std::vec::IntoIter<Value>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.names.iter().cloned().collect::<Vec<_>>().into_iter().zip(self.values)
+    }
+}
+
+impl<'a> IntoIterator for &'a Fields {
+    type Item = (&'a String, &'a Value);
+    type IntoIter = std::iter::Zip<std::slice::Iter<'a, String>, std::slice::Iter<'a, Value>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<K: std::borrow::Borrow<str> + ?Sized> std::ops::Index<&K> for Fields {
+    type Output = Value;
+    fn index(&self, key: &K) -> &Value {
+        self.get(key.borrow()).expect("checked field")
+    }
+}
+
+impl PartialEq for Fields {
+    fn eq(&self, other: &Self) -> bool {
+        (Arc::ptr_eq(&self.names, &other.names) || self.names == other.names)
+            && self.values == other.values
+    }
+}
+
+/// Where the fields of a struct literal go (ADR 0219): the record's sorted
+/// field names and, for each field in source order, its slot.
+#[derive(Clone, Debug)]
+pub struct RecordLayout {
+    pub name: Tag,
+    pub names: Arc<[String]>,
+    pub slots: Box<[usize]>,
 }
 
 /// Declaration-order metadata for a unit-only enum used by `EnumSet` and `EnumMap` (ADR 0110).
@@ -73,7 +401,7 @@ impl EnumLayout {
     }
 
     pub fn variant_value(&self, index: usize) -> Value {
-        Value::Variant(self.variants[index].clone(), Arc::from([]), 1)
+        Value::Variant(self.variants[index].as_str().into(), Arc::from([]), 1)
     }
 }
 
@@ -250,7 +578,7 @@ impl<'a> Step<'a> {
     pub fn from_index(value: Value, span: Span) -> Self {
         match value {
             Value::Lit(Literal::Int(i)) => Self::Index(i, span),
-            Value::Variant(tag, _, _) => Self::EnumKey(tag),
+            Value::Variant(tag, _, _) => Self::EnumKey(tag.into()),
             _ => unreachable!("checked index"),
         }
     }
@@ -469,7 +797,7 @@ pub fn exact_kind(name: &str) -> Option<&'static str> {
 }
 
 /// The canonical encoding of an exact record, or "" for a malformed one.
-pub fn exact_text(fields: &BTreeMap<String, Value>) -> &str {
+pub fn exact_text(fields: &Fields) -> &str {
     match fields.get("canonical") {
         Some(Value::Lit(Literal::String(s))) => s,
         _ => "",
@@ -1026,7 +1354,7 @@ impl Value {
         dst.push_str(&src);
     }
 
-    pub fn queue_push_in_place<M: crate::operations::Operations>(
+    pub(crate) fn queue_push_in_place<M: crate::operations::Operations>(
         &mut self,
         vm: &mut M,
         op: &str,
@@ -1165,7 +1493,7 @@ impl Value {
             }
             (Step::Field(name), Self::Record(_, fields, depth)) => {
                 let fields = Arc::make_mut(fields);
-                let slot = fields.get_mut(*name).expect("checked field");
+                let slot = fields.get_mut(name).expect("checked field");
                 slot.write_place(rest, item, span)?;
                 *depth = Self::depth(fields.values(), span)?;
             }
@@ -1230,7 +1558,7 @@ impl Value {
         match (first, self) {
             (Step::Field(name), Self::Record(_, fields, depth)) => {
                 let fields = Arc::make_mut(fields);
-                let slot = fields.get_mut(*name).expect("checked field");
+                let slot = fields.get_mut(name).expect("checked field");
                 slot.modify_place(rest, span, update)?;
                 *depth = Self::depth(fields.values(), span)?;
             }
@@ -1264,7 +1592,7 @@ impl Value {
         let mut current = self;
         for step in path {
             current = match (step, current) {
-                (Step::Field(name), Self::Record(_, fields, _)) => fields.get(*name)?,
+                (Step::Field(name), Self::Record(_, fields, _)) => fields.get(name)?,
                 (Step::Field(name), Self::Variant(tag, fields, _))
                     if tag == shiki_syntax::TUPLE =>
                 {
@@ -1295,7 +1623,7 @@ impl Value {
 
     /// The consuming builtin `op` on this value's own storage, copied only
     /// if shared (ADR 0105). The value is unchanged when the update fails.
-    pub fn update_in_place<M: crate::operations::Operations>(
+    pub(crate) fn update_in_place<M: crate::operations::Operations>(
         &mut self,
         vm: &mut M,
         op: &str,
@@ -1373,12 +1701,39 @@ impl Value {
     pub fn into_field(self, key: &str) -> Self {
         match self {
             Self::Record(_, mut map, _) => match Arc::get_mut(&mut map) {
-                Some(fields) => fields.remove(key).expect("checked field"),
+                Some(fields) => std::mem::replace(
+                    fields.get_mut(key).expect("checked field"),
+                    Self::Lit(Literal::Unit),
+                ),
                 None => map[key].clone(),
             },
             Self::Variant(tag, mut fields, _) if tag == shiki_syntax::TUPLE => {
                 let i = key.parse::<usize>().unwrap();
                 match Arc::get_mut(&mut fields) {
+                    Some(items) => std::mem::replace(&mut items[i], Self::Lit(Literal::Unit)),
+                    None => fields[i].clone(),
+                }
+            }
+            other => other.field(key),
+        }
+    }
+
+    /// `p.f` where the read is the last use of the field but not of `p`
+    /// (ADR 0218): a uniquely owned record or tuple gives up the field and
+    /// keeps a placeholder until the field is assigned or replaced; a shared
+    /// one keeps it and the value is shared.
+    pub fn take_field(&mut self, key: &str) -> Self {
+        match self {
+            Self::Record(_, map, _) => match Arc::get_mut(map) {
+                Some(fields) => std::mem::replace(
+                    fields.get_mut(key).expect("checked field"),
+                    Self::Lit(Literal::Unit),
+                ),
+                None => map[key].clone(),
+            },
+            Self::Variant(tag, fields, _) if tag == shiki_syntax::TUPLE => {
+                let i = key.parse::<usize>().unwrap();
+                match Arc::get_mut(fields) {
                     Some(items) => std::mem::replace(&mut items[i], Self::Lit(Literal::Unit)),
                     None => fields[i].clone(),
                 }
@@ -1425,13 +1780,28 @@ impl Value {
     }
 
     pub fn variant(tag: &str, args: Vec<Value>, span: Span) -> Fallible<Self> {
+        Self::tagged(tag.into(), args, span)
+    }
+
+    /// A struct literal's record from its values in slot order (ADR 0219).
+    pub fn record_from(layout: &RecordLayout, values: Vec<Value>, span: Span) -> Fallible<Self> {
+        let depth = Self::depth(values.iter(), span)?;
+        let fields = Fields::from_parts(layout.names.clone(), values);
+        Ok(Self::Record(layout.name.clone(), Arc::new(fields), depth))
+    }
+
+    /// A variant with a resolved tag (ADR 0219).
+    pub fn tagged(tag: Tag, args: Vec<Value>, span: Span) -> Fallible<Self> {
+        if args.is_empty() {
+            return Ok(Self::Variant(tag, no_fields(), 1));
+        }
         let depth = Self::depth(args.iter(), span)?;
-        Ok(Self::Variant(tag.into(), args.into(), depth))
+        Ok(Self::Variant(tag, args.into(), depth))
     }
 
     pub fn record(name: &str, fields: BTreeMap<String, Value>, span: Span) -> Fallible<Self> {
         let depth = Self::depth(fields.values(), span)?;
-        Ok(Self::Record(name.into(), fields.into(), depth))
+        Ok(Self::Record(name.into(), Arc::new(fields.into()), depth))
     }
 
     pub fn truth(&self) -> bool {

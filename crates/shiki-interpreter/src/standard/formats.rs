@@ -52,7 +52,7 @@ fn collect_json_map<M: CodecVm>(
     vm: &mut M,
     fields: &BTreeMap<String, Shape>,
     wire: &Wire,
-    values: &BTreeMap<String, V>,
+    values: &crate::value::Fields,
     bytes: &mut usize,
     span: Span,
     map: &mut serde_json::Map<String, serde_json::Value>,
@@ -261,7 +261,7 @@ fn to_json_value<M: CodecVm>(
                 } else {
                     charge(bytes, ext.len() + 2)?;
                     let mut arr = Vec::with_capacity(values.len());
-                    for (s, v) in tags[tag].iter().zip(values.iter()) {
+                    for (s, v) in tags[tag.as_str()].iter().zip(values.iter()) {
                         arr.push(to_json_value(vm, s, v, bytes, span)?);
                     }
                     let mut map = Map::with_capacity(1);
@@ -275,7 +275,7 @@ fn to_json_value<M: CodecVm>(
                 let mut map = Map::new();
                 map.insert(tag_key.clone(), J::String(ext.to_owned()));
                 if let Some(payload) = values.first() {
-                    match (&tags[tag][0], payload) {
+                    match (&tags[tag.as_str()][0], payload) {
                         (Shape::Record(_, rec_fields, rec_wire), V::Record(_, rec_vals, _)) => {
                             collect_json_map(
                                 vm, rec_fields, rec_wire, rec_vals, bytes, span, &mut map,
@@ -312,10 +312,10 @@ fn to_json_value<M: CodecVm>(
                 if !values.is_empty() {
                     charge(bytes, content_key.len() + 2)?;
                     let payload = if values.len() == 1 {
-                        to_json_value(vm, &tags[tag][0], &values[0], bytes, span)?
+                        to_json_value(vm, &tags[tag.as_str()][0], &values[0], bytes, span)?
                     } else {
                         let mut arr = Vec::with_capacity(values.len());
-                        for (s, v) in tags[tag].iter().zip(values.iter()) {
+                        for (s, v) in tags[tag.as_str()].iter().zip(values.iter()) {
                             arr.push(to_json_value(vm, s, v, bytes, span)?);
                         }
                         J::Array(arr)
@@ -335,10 +335,10 @@ fn to_json_value<M: CodecVm>(
                         J::Null
                     }
                 } else if values.len() == 1 {
-                    to_json_value(vm, &tags[tag][0], &values[0], bytes, span)?
+                    to_json_value(vm, &tags[tag.as_str()][0], &values[0], bytes, span)?
                 } else {
                     let mut arr = Vec::with_capacity(values.len());
-                    for (s, v) in tags[tag].iter().zip(values.iter()) {
+                    for (s, v) in tags[tag.as_str()].iter().zip(values.iter()) {
                         arr.push(to_json_value(vm, s, v, bytes, span)?);
                     }
                     J::Array(arr)

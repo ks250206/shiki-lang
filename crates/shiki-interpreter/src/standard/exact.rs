@@ -194,7 +194,7 @@ pub(crate) fn binary(left: V, op: &str, right: V, span: Span) -> Fallible<V> {
         })));
     }
     let fields = BTreeMap::from([("canonical".to_owned(), value)]);
-    Ok(V::Record(name.clone(), Arc::new(fields), *depth))
+    Ok(V::Record(name.clone(), Arc::new(fields.into()), *depth))
 }
 
 /// Compare two values for `assert l OP r`, dispatching `std.exact` ordering

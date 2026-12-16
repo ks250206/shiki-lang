@@ -7,8 +7,15 @@ use std::sync::Arc;
 // Debugging observes individual AST visits, making it a reference evaluator
 // for the same checked program, including side effects and diagnostic spans.
 fn compare(body: &str, expected: &str, trap: Option<(&str, &str)>) {
-    let src = format!("fn main() effects {{ Console }} {{\n{body}\n}}");
-    let program = parse(&src).unwrap();
+    compare_program(
+        &format!("fn main() effects {{ Console }} {{\n{body}\n}}"),
+        expected,
+        trap,
+    );
+}
+
+fn compare_program(src: &str, expected: &str, trap: Option<(&str, &str)>) {
+    let program = parse(src).unwrap();
     let checked = check(&program).unwrap();
     for debug in [false, true] {
         let mut out = vec![];
@@ -470,5 +477,42 @@ fn nested_blocks_in_expressions_keep_evaluation_order() {
     "#,
         "11\n20\n[9, 2]\n100\n9\n",
         None,
+    );
+}
+
+#[test]
+fn record_fields_run_on_the_numeric_path() {
+    // ADR 0219: `t.tape[t.pos] = ..` and `t.pos = ..` on a local record
+    // run on the numeric path; a shared record is copied before the first
+    // write, and an index out of bounds traps at the same place.
+    compare_program(
+        r#"struct T { tape: Array[Int], pos: Int, f: F64, rows: Array[Array[Int]] }
+
+fn main() effects { Console } {
+  let mut t = T { tape: [0, 0, 0, 0], pos: 1, f: 0.5, rows: [[1, 2], [3, 4]] }
+  let snap = t
+  for i in 0..<10 {
+    t.tape[t.pos] = t.tape[t.pos] + i + t.rows[1][0]
+    t.pos = (t.pos + 1) % 4
+    t.f = t.f * 2.0
+  }
+  println(t.tape.to_string() + " " + t.pos.to_string() + " " + t.f.to_string())
+  println(snap.tape.to_string() + " " + snap.pos.to_string() + " " + snap.f.to_string())
+  let g = fn(k: Int) {
+    let mut s = 0
+    for i in 0..<k { s += t.tape[i % 4] + t.pos }
+    s
+  }
+  println(g(8).to_string())
+  let u = t
+  let mut s = 0
+  for i in 0..<4 { s += u.tape[i] * u.pos }
+  println(s.to_string() + " " + t.tape.to_string())
+  let mut v = T { tape: [1], pos: 3, f: 0.0, rows: [] }
+  for i in 0..<2 { v.tape[v.pos] = 1 }
+}
+"#,
+        "[16, 21, 24, 14] 3 512\n[0, 0, 0, 0] 1 0.5\n174\n225 [16, 21, 24, 14]\n",
+        Some(("SHK-R007", "v.pos")),
     );
 }

@@ -40,7 +40,116 @@ enum Next {
     Iteration(Span),
 }
 
-type Live = HashMap<Binding, Next>;
+/// The bindings live after a point, with their next read. A live binding
+/// whose value is a record or tuple may also have fields that no later read
+/// reaches before they are assigned again or replaced by a struct update
+/// (ADR 0218): reading such a field moves it out of the binding.
+#[derive(Clone, Default)]
+struct Live {
+    next: HashMap<Binding, Next>,
+    /// The fields of a binding in `next` whose current value is read
+    /// again. A binding without an entry may have every field read.
+    fields: HashMap<Binding, Fields>,
+}
+
+/// Which fields of a live binding are read again (ADR 0218).
+#[derive(Clone, Debug, PartialEq)]
+enum Fields {
+    /// Every field except these.
+    Except(Vec<String>),
+    /// Only these fields; the binding is not read as a whole.
+    Only(Vec<String>),
+}
+
+impl Fields {
+    fn read(&self, f: &str) -> bool {
+        match self {
+            Self::Except(dead) => !dead.iter().any(|g| g == f),
+            Self::Only(read) => read.iter().any(|g| g == f),
+        }
+    }
+}
+
+impl Live {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, b: &Binding) -> Option<&Next> {
+        self.next.get(b)
+    }
+
+    /// A read of the whole binding at `next`.
+    fn insert(&mut self, b: Binding, next: Next) {
+        self.next.insert(b, next);
+        self.fields.remove(&b);
+    }
+
+    fn remove(&mut self, b: &Binding) {
+        self.next.remove(b);
+        self.fields.remove(b);
+    }
+
+    /// Whether field `f` of the live binding `b` is never read again.
+    fn dead_field(&self, b: Binding, f: &str) -> bool {
+        self.fields.get(&b).is_some_and(|fields| !fields.read(f))
+    }
+
+    /// A read of field `f` of `b` at `next`: every other field stays as it
+    /// was after the read.
+    fn read_field(&mut self, b: Binding, f: &str, next: Next) {
+        if self.next.insert(b, next).is_none() {
+            self.fields.insert(b, Fields::Only(vec![f.to_owned()]));
+            return;
+        }
+        match self.fields.get_mut(&b) {
+            Some(Fields::Except(dead)) => {
+                dead.retain(|g| g != f);
+                if dead.is_empty() {
+                    self.fields.remove(&b);
+                }
+            }
+            Some(Fields::Only(read)) if !read.iter().any(|g| g == f) => read.push(f.to_owned()),
+            _ => {}
+        }
+    }
+
+    /// `b.f = ..` at `next`: the old value of `f` is never read, the other
+    /// fields of `b` stay as they were after the assignment.
+    fn assign_field(&mut self, b: Binding, f: &str, next: Next) {
+        if self.next.insert(b, next).is_none() {
+            self.fields.insert(b, Fields::Only(vec![]));
+            return;
+        }
+        match self.fields.get_mut(&b) {
+            None => {
+                self.fields.insert(b, Fields::Except(vec![f.to_owned()]));
+            }
+            Some(Fields::Except(dead)) if !dead.iter().any(|g| g == f) => dead.push(f.to_owned()),
+            Some(Fields::Only(read)) => read.retain(|g| g != f),
+            _ => {}
+        }
+    }
+}
+
+/// The fields read on either of two paths on which `b` is live.
+fn join_fields(a: Option<Fields>, b: Option<Fields>) -> Option<Fields> {
+    let keep = |dead: Vec<String>, read: &dyn Fn(&str) -> bool| {
+        let dead: Vec<String> = dead.into_iter().filter(|f| !read(f)).collect();
+        (!dead.is_empty()).then_some(Fields::Except(dead))
+    };
+    match (a?, b?) {
+        (Fields::Only(mut x), Fields::Only(y)) => {
+            for f in y {
+                if !x.contains(&f) {
+                    x.push(f);
+                }
+            }
+            Some(Fields::Only(x))
+        }
+        (Fields::Except(x), other) | (other, Fields::Except(x)) => keep(x, &|f| other.read(f)),
+    }
+}
 
 /// Why a read of a local keeps its reference instead of moving it.
 #[derive(Clone, Copy, Debug)]
@@ -85,7 +194,18 @@ pub(crate) fn late_base(base: &Expr, index: &Expr) -> bool {
 
 /// The spans of `Var` names whose read moves the value (ADR 0105).
 pub(crate) fn moves(program: &Program, definitions: &HashMap<Span, Span>) -> HashSet<Span> {
+    all_moves(program, definitions).0
+}
+
+/// The moves of whole bindings, as [`moves`], and of fields (ADR 0218): for
+/// each `Var` name whose field read `x.f` moves the field out of `x`, the
+/// span of the field read.
+pub(crate) fn all_moves(
+    program: &Program,
+    definitions: &HashMap<Span, Span>,
+) -> (HashSet<Span>, HashMap<Span, Span>) {
     let mut out = HashSet::new();
+    let mut fields = HashMap::new();
     for f in runtime_functions(program) {
         // The REPL keeps every binding for later submissions.
         if f.name.text == "@session" {
@@ -95,9 +215,14 @@ pub(crate) fn moves(program: &Program, definitions: &HashMap<Span, Span>) -> Has
         pass.function(f);
         if !pass.poisoned {
             out.extend(pass.moves.into_iter().filter(|s| !s.is_synthetic()));
+            fields.extend(
+                pass.field_moves
+                    .into_iter()
+                    .filter(|(s, _)| !s.is_synthetic()),
+            );
         }
     }
-    out
+    (out, fields)
 }
 
 impl crate::check::Checked<'_> {
@@ -289,10 +414,29 @@ fn contains(outer: Span, inner: Span) -> bool {
     outer.file == inner.file && outer.start <= inner.start && inner.end <= outer.end
 }
 
-fn union(mut a: Live, b: Live) -> Live {
-    for (k, v) in b {
-        a.entry(k).or_insert(v);
+fn union(mut a: Live, mut b: Live) -> Live {
+    // A field is dead after a branch point only if it is dead on every
+    // path on which its binding is live.
+    let mut fields = HashMap::new();
+    for (k, mine) in std::mem::take(&mut a.fields) {
+        let joined = if b.next.contains_key(&k) {
+            join_fields(Some(mine), b.fields.remove(&k))
+        } else {
+            Some(mine)
+        };
+        if let Some(joined) = joined {
+            fields.insert(k, joined);
+        }
     }
+    for (k, theirs) in b.fields {
+        if !a.next.contains_key(&k) {
+            fields.insert(k, theirs);
+        }
+    }
+    for (k, v) in b.next {
+        a.next.entry(k).or_insert(v);
+    }
+    a.fields = fields;
     a
 }
 
@@ -324,6 +468,9 @@ struct Liveness<'a> {
     locals: HashSet<Binding>,
     pinned: HashMap<Binding, (Span, bool)>,
     moves: HashSet<Span>,
+    /// Field reads `x.f` that move the field: the span of `x`, then of
+    /// `x.f` (ADR 0218).
+    field_moves: HashMap<Span, Span>,
     why: HashMap<Span, Why>,
     loops: Vec<Loop>,
     closures: Vec<Span>,
@@ -377,6 +524,7 @@ impl<'a> Liveness<'a> {
             locals,
             pinned,
             moves: HashSet::new(),
+            field_moves: HashMap::new(),
             why: HashMap::new(),
             loops: vec![],
             closures: vec![],
@@ -421,6 +569,7 @@ impl<'a> Liveness<'a> {
         let why = if self.why.contains_key(&n.span) || self.moves.contains(&n.span) {
             // Two nodes share a span: neither may move.
             self.moves.remove(&n.span);
+            self.field_moves.remove(&n.span);
             Some(Why::Ambiguous)
         } else if self.contract > 0 {
             Some(Why::Contract)
@@ -440,6 +589,38 @@ impl<'a> Liveness<'a> {
             }
         }
         live.insert(b, Next::Use(n.span));
+    }
+
+    /// The read of field `f` of `n` in the expression at `at`. When `n` is
+    /// read again but no later read reaches the current value of the field,
+    /// the field moves out of `n`, which keeps its other fields (ADR 0218).
+    /// When `n` is not read again, the read moves `n` as a whole.
+    fn read_field(&mut self, at: Span, n: &Name, f: &str, live: &mut Live) {
+        let Some(b) = self.local(n) else { return };
+        let Some(&next) = live.get(&b) else {
+            // The last read moves `n`, of which only `f` is used.
+            self.read(n, live);
+            live.fields.insert(b, Fields::Only(vec![f.to_owned()]));
+            return;
+        };
+        let why = if self.why.contains_key(&n.span) || self.moves.contains(&n.span) {
+            self.moves.remove(&n.span);
+            self.field_moves.remove(&n.span);
+            Why::Ambiguous
+        } else if self.contract > 0 {
+            Why::Contract
+        } else if let Some(&(at, defer)) = self.pinned.get(&b) {
+            Why::Pinned(at, defer)
+        } else if let Some(c) = self.captured(b) {
+            Why::Captured(c)
+        } else {
+            if live.dead_field(b, f) {
+                self.field_moves.insert(n.span, at);
+            }
+            Why::Live(next)
+        };
+        self.why.insert(n.span, why);
+        live.read_field(b, f, Next::Use(n.span));
     }
 
     /// Bindings declared outside `scope` that `parts` mention: a loop keeps
@@ -505,6 +686,10 @@ impl<'a> Liveness<'a> {
             Lit(_) | Quantifier(..) => live,
             Var(n) => {
                 self.read(n, &mut live);
+                live
+            }
+            Field(v, f) if let Var(n) = &v.kind => {
+                self.read_field(e.span, n, &f.text, &mut live);
                 live
             }
             Construct(_, v, _) | Field(v, _) | Try(v) => self.expr(v, live),
@@ -578,7 +763,27 @@ impl<'a> Liveness<'a> {
                     );
                     self.site(e.span, v, update, false, &live);
                 }
+                // The update replaces the fields it sets, so their current
+                // values are dead before it unless read after it.
+                let before = match &base.kind {
+                    Var(v) => self
+                        .local(v)
+                        .map(|b| (b, live.get(&b).is_some(), live.fields.get(&b).cloned())),
+                    _ => None,
+                };
                 live = self.expr(base, live);
+                if let Some((b, was_live, after)) = before
+                    && live.get(&b).is_some()
+                {
+                    let replaced: Vec<String> = fields
+                        .iter()
+                        .map(|(n, _)| n.text.clone())
+                        .filter(|f| !was_live || after.as_ref().is_some_and(|a| !a.read(f)))
+                        .collect();
+                    if !replaced.is_empty() {
+                        live.fields.insert(b, Fields::Except(replaced));
+                    }
+                }
                 for (_, v) in fields.iter().rev() {
                     live = self.expr(v, live);
                 }
@@ -734,6 +939,21 @@ impl<'a> Liveness<'a> {
                     }
                     self.in_place = Some(rhs.span);
                 }
+                self.expr(rhs, live)
+            }
+            // `x.f = v` writes the field after the right-hand side, which
+            // cannot read the old value of the field unless it reads it
+            // (ADR 0218). `x.f = x.f.push(..)` updates the field in place
+            // after its arguments, so it reads the field last.
+            Statement::Assign(n, path, op, rhs)
+                if op == "="
+                    && let [Place::Field(f)] = path.as_slice()
+                    && let Some(b) = self.local(n)
+                    && crate::eval::place_mutate(n, path, rhs).is_none() =>
+            {
+                let place = format!("{}.{}", n.text, f.text);
+                self.site(n.span, n, format!("{place} = .."), true, &live);
+                live.assign_field(b, &f.text, Next::Use(n.span));
                 self.expr(rhs, live)
             }
             // A compound or place assignment reads and writes the target
@@ -1223,6 +1443,24 @@ impl Report<'_, '_> {
     /// parameter it is passed to.
     fn call(&mut self, callee: usize, args: &[&Expr]) {
         for (i, arg) in args.iter().enumerate() {
+            // A field passed while its record is read again is shared with
+            // the record unless it moves out of it (ADR 0218).
+            if let ExprKind::Field(base, f) = &arg.kind
+                && let ExprKind::Var(y) = &base.kind
+                && self.pass.local(y).is_some()
+                && !self.moved(y.span)
+                && !self.checked.globals.field_moves.contains(&y.span)
+                && let Some(reason) = self.pass.why.get(&y.span).and_then(|w| w.reason())
+            {
+                let fact = Fact::Direct(CopyReason::Argument {
+                    call: arg.span,
+                    arg: format!("{}.{}", y.text, f.text),
+                    task: self.task,
+                    because: Box::new(reason),
+                });
+                self.facts.entry((callee, i)).or_default().push(fact);
+                continue;
+            }
             let ExprKind::Var(y) = &arg.kind else {
                 continue;
             };
@@ -1305,6 +1543,10 @@ impl Report<'_, '_> {
                         ..Flow::default()
                     }
                 }
+            }
+            // A field moved out of its binding (ADR 0218) is not shared.
+            Field(v, _) if matches!(&v.kind, Var(n) if self.checked.globals.field_moves.contains(&n.span)) => {
+                Flow::default()
             }
             Field(v, _) | Try(v) => self.expr(v),
             Construct(_, v, _) => {

@@ -327,8 +327,9 @@ enum Source {
     /// A value captured by an inlined closure: the closure is the
     /// environment binding `path[0]`, then each further name in its captures.
     Captured(Vec<String>, String),
-    /// A packed column `name.field` of a struct of arrays (ADR 0109). A
-    /// writable one is moved out of the Soa and put back, like a Local.
+    /// A packed column `name.field` of a struct of arrays (ADR 0109), or a
+    /// numeric field of a record (ADR 0219). A writable one is moved out of
+    /// its owner and put back, like a Local.
     Column(String, bool, String),
     /// The array that a use of an array const evaluates to (ADR 0168),
     /// built once per evaluator and only read.
@@ -353,10 +354,12 @@ fn binding<'v>(env: &'v Env, name: &str) -> Option<(usize, &'v Value)> {
         .find_map(|(i, s)| s.get(name).map(|v| (i, v)))
 }
 
-/// The column `field` of the struct of arrays `value`.
+/// The column `field` of the struct of arrays `value`, or the field of the
+/// record `value`.
 fn column<'v>(value: &'v Value, field: &str) -> Option<&'v Value> {
     match value {
         Value::Soa(soa, _) => soa.column_ref(field),
+        Value::Record(_, fields, _) => fields.get(field),
         _ => None,
     }
 }
@@ -383,6 +386,16 @@ pub(super) enum Outcome {
     Done,
     /// At the `return` with this span, with the locals in scope there.
     Return(Span, Vec<(String, Value)>),
+}
+
+/// The storage of the column or field `field` of the binding `name` in
+/// `scope`, unshared first so that a snapshot keeps the old value.
+fn column_slot<'v>(env: &'v mut Env, scope: usize, name: &str, field: &str) -> &'v mut Value {
+    match env[scope].get_mut(name) {
+        Some(Value::Soa(soa, _)) => Arc::make_mut(soa).column_slot(field).unwrap(),
+        Some(Value::Record(_, fields, _)) => Arc::make_mut(fields).get_mut(field).unwrap(),
+        _ => unreachable!(),
+    }
 }
 
 #[derive(Clone)]
@@ -520,6 +533,19 @@ fn kind_of(value: &Value) -> Option<Type> {
     }
 }
 
+/// Whether a record field that does not compile now may compile when it
+/// holds another value of its type: an empty or unpacked array, rows that
+/// are not packed yet, or a differentiated scalar.
+fn may_compile(value: &Value) -> bool {
+    match value {
+        Value::Array(Buffer::Values(_), 1) | Value::Tracked(..) => true,
+        Value::Array(Buffer::Values(rows), 2) => {
+            rows.iter().all(|row| matches!(row, Value::Array(..)))
+        }
+        _ => false,
+    }
+}
+
 fn execute_template(
     tmpl: &Template,
     env: &mut Env,
@@ -549,21 +575,27 @@ fn execute_template(
     let mut arrays: Vec<Option<Arc<Packed>>> = vec![None; tmpl.num_arrays];
     let mut rows: Vec<Option<RowsReg>> = vec![None; tmpl.num_rows];
     let mut moved: Vec<(usize, &str, Reg)> = Vec::with_capacity(tmpl.captures.len());
-    let mut columns: Vec<(usize, &str, &str, Reg)> = vec![];
+    // Writable columns and record fields, with a scalar's value on entry.
+    let mut columns: Vec<(usize, &str, &str, Reg, u64)> = vec![];
     for (source, reg) in &tmpl.captures {
         let (value, writable) = match source {
             Source::Column(name, shared, field) => {
-                let (scope, soa) = binding(env, name)?;
+                let (scope, owner) = binding(env, name)?;
                 if matches!(env[scope], super::ScopeFrame::Shared(_)) != *shared {
                     return None;
                 }
-                let value = column(soa, field)?;
+                let value = column(owner, field)?;
                 // Only packed columns: an element store keeps the length.
-                if !matches!(value, Value::Array(Buffer::Packed(_), 1)) {
+                // A record field may also be a scalar, or rows only read.
+                let record = matches!(owner, Value::Record(..));
+                if !matches!(value, Value::Array(Buffer::Packed(_), 1))
+                    && !(record && matches!(reg.ty, Scalar(_) | Rows(_)))
+                {
                     return None;
                 }
-                if !*shared {
-                    columns.push((scope, name.as_str(), field.as_str(), *reg));
+                if !*shared && !matches!(reg.ty, Rows(_)) {
+                    let word = Kind::scalar(value).map_or(0, |(_, w)| w);
+                    columns.push((scope, name.as_str(), field.as_str(), *reg, word));
                 }
                 (value, !*shared)
             }
@@ -627,17 +659,16 @@ fn execute_template(
             arrays[reg.id] = Some(packed);
         }
     }
-    // A writable column leaves its Soa for the loop. The Soa is unshared
-    // first, so a snapshot of it keeps the old column.
-    for &(scope, name, field, reg) in &columns {
-        let Some(Value::Soa(soa, _)) = env[scope].get_mut(name) else {
-            unreachable!()
-        };
-        let slot = Arc::make_mut(soa).column_slot(field).unwrap();
-        let Value::Array(Buffer::Packed(xs), 1) = std::mem::replace(slot, UNIT) else {
-            unreachable!()
-        };
-        arrays[reg.id] = Some(xs);
+    // A writable column leaves its Soa or record for the loop. The owner is
+    // unshared first, so a snapshot of it keeps the old column.
+    for &(scope, name, field, reg, _) in &columns {
+        if let Array(_) = reg.ty {
+            let slot = column_slot(env, scope, name, field);
+            let Value::Array(Buffer::Packed(xs), 1) = std::mem::replace(slot, UNIT) else {
+                unreachable!()
+            };
+            arrays[reg.id] = Some(xs);
+        }
     }
     let result = execute_ops(&tmpl.code, &mut words, &mut arrays, &rows, poll);
     // The locals a `return` sees, before the arrays go back to their bindings.
@@ -665,12 +696,18 @@ fn execute_template(
             Outcome::Return(site.span, locals)
         }
     });
-    for (scope, name, field, reg) in columns {
-        let Some(Value::Soa(soa, _)) = env[scope].get_mut(name) else {
-            unreachable!()
-        };
-        let packed = arrays[reg.id].take().unwrap();
-        *Arc::make_mut(soa).column_slot(field).unwrap() = Value::Array(Buffer::Packed(packed), 1);
+    for (scope, name, field, reg, word) in columns {
+        match reg.ty {
+            Array(_) => {
+                let packed = arrays[reg.id].take().unwrap();
+                *column_slot(env, scope, name, field) = Value::Array(Buffer::Packed(packed), 1);
+            }
+            // A field the loop did not change keeps its record unshared.
+            Scalar(k) if words[reg.id] != word => {
+                *column_slot(env, scope, name, field) = k.value(words[reg.id]);
+            }
+            _ => {}
+        }
     }
     for (scope, name, reg) in moved {
         if let Some(slot) = env[scope].get_mut(name) {
@@ -945,17 +982,18 @@ impl<'e> Compiler<'e> {
         }
     }
     /// The register of the packed column `base.field` of a struct of
-    /// arrays bound in the environment (ADR 0109).
+    /// arrays bound in the environment (ADR 0109), or of the numeric field
+    /// `base.field` of a record (ADR 0219).
     fn column(&mut self, base: &'e Name, field: &'e Name) -> Option<Reg> {
         let name = base.text.as_str();
         let barrier = self.inlines.last().map_or(0, |i| i.barrier);
-        // Fields of numeric locals, captures and structs never compile, so
-        // those loops are rejected for good; only a Soa column's storage
-        // varies between runs.
+        // Fields of numeric locals and captures never compile, so those
+        // loops are rejected for good; only the storage of a Soa column or
+        // record field varies between runs.
         if !self.inlines.is_empty() || self.locals[barrier..].iter().any(|(n, _)| *n == name) {
             return None;
         }
-        let (scope, soa @ Value::Soa(..)) = binding(self.env, name)? else {
+        let (scope, owner @ (Value::Soa(..) | Value::Record(..))) = binding(self.env, name)? else {
             return None;
         };
         let shared = matches!(self.env[scope], super::ScopeFrame::Shared(_));
@@ -963,16 +1001,36 @@ impl<'e> Compiler<'e> {
         if let Some((_, r)) = self.captures.iter().find(|(s, _)| same(s, &source)) {
             return Some(*r);
         }
-        let Some(value @ Value::Array(Buffer::Packed(_), 1)) = column(soa, &field.text) else {
-            return self.type_reject();
+        let record = matches!(owner, Value::Record(..));
+        let ty = match column(owner, &field.text) {
+            Some(value @ Value::Array(Buffer::Packed(_), 1)) => kind_of(value)?,
+            Some(value) if record => match kind_of(value) {
+                Some(ty @ (Scalar(_) | Rows(_))) => ty,
+                _ if may_compile(value) => return self.type_reject(),
+                // A field of another type never compiles.
+                _ => return None,
+            },
+            _ => return self.type_reject(),
         };
-        let ty = kind_of(value)?;
         let reg = self.reg(ty);
-        if shared {
+        if shared && !matches!(ty, Scalar(_)) {
             self.borrowed.push(reg.id);
         }
         self.captures.push((source, reg));
         Some(reg)
+    }
+    /// The register of the scalar field `base.field` of a record, for an
+    /// assignment to the field (ADR 0219).
+    fn scalar_field(&mut self, base: &'e Name, field: &'e Name) -> Option<Reg> {
+        let (scope, Value::Record(..)) = binding(self.env, &base.text)? else {
+            return None;
+        };
+        // A captured record is immutable.
+        if matches!(self.env[scope], super::ScopeFrame::Shared(_)) {
+            return None;
+        }
+        let r = self.column(base, field)?;
+        matches!(r.ty, Scalar(_)).then_some(r)
     }
     fn writable(&mut self, r: Reg) -> Option<()> {
         if matches!(r.ty, Rows(_)) {
@@ -1290,12 +1348,14 @@ impl<'e> Compiler<'e> {
                 self.emit(Op::Push(d.id, item.id));
             }
             Statement::Assign(n, path, op, rhs) => {
-                // Struct fields and nested elements use the ordinary
-                // evaluator, except an element of a Soa column (ADR 0109).
+                // Nested places use the ordinary evaluator, except an
+                // element of a Soa column (ADR 0109) and a numeric field of
+                // a record or an element of its array field (ADR 0219).
                 let (d, index) = match path.as_slice() {
                     [] => (self.lookup(n)?, None),
                     [Place::Index(e)] => (self.lookup(n)?, Some(e)),
                     [Place::Field(f), Place::Index(e)] => (self.column(n, f)?, Some(e)),
+                    [Place::Field(f)] => (self.scalar_field(n, f)?, None),
                     _ => return None,
                 };
                 self.writable(d)?;
