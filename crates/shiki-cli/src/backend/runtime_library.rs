@@ -1,4 +1,5 @@
-//! The optimized runtime library that full-runtime programs link (ADR 0220).
+//! The optimized runtime library that full-runtime programs link (ADR 0220),
+//! one for each set of Cargo features (ADR 0230).
 //!
 //! This is the only compiled code that a build takes from the cache. A
 //! library is used only from a directory chain that the user alone owns and
@@ -9,6 +10,7 @@
 use super::{RUSTC_FLAGS, native_cache};
 use sha2::{Digest, Sha256};
 use std::{
+    fmt::Write as _,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -20,6 +22,10 @@ use std::{
 pub(super) const CRATE: &str = "shiki_runtime";
 const FILE: &str = "libshiki_runtime.rlib";
 const HASH: &str = "sha256";
+/// The dependencies of a library with Cargo features, and the SHA-256 and
+/// name of each, one per line (ADR 0230).
+const DEPS: &str = "deps";
+const DEPS_HASH: &str = "deps.sha256";
 /// The library is optimized like the direct path. Overflow checks stay on,
 /// as in the unoptimized single-crate build.
 const FLAGS: [&str; 2] = ["-Copt-level=2", "-Coverflow-checks=on"];
@@ -31,25 +37,61 @@ const KEEP: usize = 8;
 pub(super) struct Library {
     /// `<cache>/runtime-v1`.
     root: PathBuf,
-    /// The hex key of the source, target and toolchain.
+    /// The hex key of the source, features, target and toolchain.
     key: String,
     source: String,
     triple: &'static str,
+    features: Vec<&'static str>,
+}
+
+/// A build's own copy of a verified library.
+pub(super) struct Installed {
+    pub(super) rlib: PathBuf,
+    /// The directory of its dependencies, for a library with Cargo
+    /// features.
+    pub(super) deps: Option<PathBuf>,
+}
+
+/// The cached files of a library, read and verified.
+struct Verified {
+    rlib: Vec<u8>,
+    deps: Vec<(String, Vec<u8>)>,
 }
 
 impl Library {
-    /// The library for `triple`, or `None` when the build cache is off or
-    /// `rustc` is missing.
-    pub(super) fn new(triple: &'static str) -> Option<Self> {
+    /// The library for `triple` and the program's Cargo `features`, or
+    /// `None` when the build cache is off or `rustc` is missing.
+    pub(super) fn new(triple: &'static str, features: &[&'static str]) -> Option<Self> {
         let root = native_cache::base_directory()?.join("runtime-v1");
-        let source = shiki_interpreter::runtime_library();
+        let source = shiki_interpreter::runtime_library(features);
         let mut digest = Sha256::new();
         native_cache::toolchain(&mut digest, triple)?;
-        for part in [
-            CRATE.as_bytes(),
-            &FLAGS.concat().into_bytes(),
-            source.as_bytes(),
-        ] {
+        let (flags, list) = (FLAGS.concat(), features.join(","));
+        let mut parts: Vec<Vec<u8>> = vec![CRATE.into(), flags.into(), source.clone().into()];
+        // The dependencies come from the embedded manifest and lockfile,
+        // built by this Cargo from the sources of its home.
+        if !features.is_empty() {
+            let cargo = Command::new("cargo").arg("-V").output().ok()?;
+            if !cargo.status.success() {
+                return None;
+            }
+            parts.extend([
+                list.into(),
+                include_bytes!("../../runtime/Cargo.toml").to_vec(),
+                include_bytes!("../../runtime/Cargo.lock").to_vec(),
+                cargo.stdout,
+            ]);
+            for name in [
+                "CARGO_HOME",
+                "CARGO_ENCODED_RUSTFLAGS",
+                "CARGO_BUILD_RUSTFLAGS",
+            ] {
+                if let Some(value) = std::env::var_os(name) {
+                    parts.extend([name.into(), value.as_encoded_bytes().to_vec()]);
+                }
+            }
+        }
+        for part in parts {
             digest.update((part.len() as u64).to_le_bytes());
             digest.update(part);
         }
@@ -59,47 +101,81 @@ impl Library {
             key,
             source,
             triple,
+            features: features.to_vec(),
         })
     }
 
     /// Copy the verified library into `dir`, building it first when the
     /// cache has none. `None` leaves the caller with its single-crate build.
-    pub(super) fn install(&self, dir: &Path) -> Option<PathBuf> {
-        let target = dir.join(FILE);
-        if self.copy(&target) {
-            return Some(target);
+    pub(super) fn install(&self, dir: &Path) -> Option<Installed> {
+        if let Some(installed) = self.copy(dir) {
+            return Some(installed);
         }
         self.build()?;
-        self.copy(&target).then_some(target)
+        self.copy(dir)
     }
 
     fn entry(&self) -> PathBuf {
         self.root.join(&self.key)
     }
 
-    /// Copy the cached library when it is trusted and its bytes match the
-    /// recorded hash. The copy is hashed, so a later change in the cache
-    /// cannot reach the build.
-    fn copy(&self, target: &Path) -> bool {
-        self.verified()
-            .is_some_and(|bytes| fs::write(target, bytes).is_ok())
+    /// Copy the cached library into `dir` when it is trusted and its bytes
+    /// match the recorded hashes. The copy is hashed, so a later change in
+    /// the cache cannot reach the build.
+    fn copy(&self, dir: &Path) -> Option<Installed> {
+        let verified = self.verified()?;
+        let rlib = dir.join(FILE);
+        fs::write(&rlib, verified.rlib).ok()?;
+        if self.features.is_empty() {
+            return Some(Installed { rlib, deps: None });
+        }
+        let deps = dir.join(DEPS);
+        fs::create_dir(&deps).ok()?;
+        for (name, bytes) in verified.deps {
+            fs::write(deps.join(name), bytes).ok()?;
+        }
+        Some(Installed {
+            rlib,
+            deps: Some(deps),
+        })
     }
 
-    /// The bytes of the cached library, when it is trusted and matches its
-    /// recorded hash.
-    fn verified(&self) -> Option<Vec<u8>> {
+    /// The bytes of the cached library and its dependencies, when they are
+    /// trusted and match their recorded hashes.
+    fn verified(&self) -> Option<Verified> {
         let entry = self.entry();
         if !private(&self.root) || !private(&entry) {
             return None;
         }
         let regular = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
-        let (file, hash) = (entry.join(FILE), entry.join(HASH));
-        if !regular(&file) || !regular(&hash) {
+        let read = |file: &Path, expected: &str| {
+            if !regular(file) {
+                return None;
+            }
+            let bytes = fs::read(file).ok()?;
+            (format!("{:x}", Sha256::digest(&bytes)) == expected).then_some(bytes)
+        };
+        let hash = entry.join(HASH);
+        if !regular(&hash) {
             return None;
         }
-        let bytes = fs::read(&file).ok()?;
-        let expected = fs::read_to_string(&hash).ok()?;
-        (format!("{:x}", Sha256::digest(&bytes)) == expected.trim()).then_some(bytes)
+        let rlib = read(&entry.join(FILE), fs::read_to_string(&hash).ok()?.trim())?;
+        let mut deps = Vec::new();
+        if !self.features.is_empty() {
+            let (dir, list) = (entry.join(DEPS), entry.join(DEPS_HASH));
+            if !private(&dir) || !regular(&list) {
+                return None;
+            }
+            for line in fs::read_to_string(&list).ok()?.lines() {
+                let (expected, name) = line.split_once(' ')?;
+                // Plain file names only: nothing outside the directory.
+                if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
+                    return None;
+                }
+                deps.push((name.to_owned(), read(&dir.join(name), expected)?));
+            }
+        }
+        Some(Verified { rlib, deps })
     }
 
     /// Build the library in a private directory of the cache and move it
@@ -148,21 +224,25 @@ impl Library {
         let staging = staging.tempdir_in(&self.root).ok()?;
         let source = staging.path().join("runtime.rs");
         fs::write(&source, &self.source).ok()?;
-        let output = Command::new("rustc")
-            .args(RUSTC_FLAGS)
-            .args(FLAGS)
-            .args(["--crate-type=rlib", "--crate-name", CRATE])
-            .args(["--target", self.triple])
-            .arg("--remap-path-prefix")
-            .arg(format!("{}=/shiki", staging.path().display()))
-            .arg(&source)
-            .arg("--out-dir")
-            .arg(staging.path())
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            let _ = fs::write(&failed, &output.stderr);
-            return None;
+        if self.features.is_empty() {
+            let output = Command::new("rustc")
+                .args(RUSTC_FLAGS)
+                .args(FLAGS)
+                .args(["--crate-type=rlib", "--crate-name", CRATE])
+                .args(["--target", self.triple])
+                .arg("--remap-path-prefix")
+                .arg(format!("{}=/shiki", staging.path().display()))
+                .arg(&source)
+                .arg("--out-dir")
+                .arg(staging.path())
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                let _ = fs::write(&failed, &output.stderr);
+                return None;
+            }
+        } else {
+            self.build_with_cargo(staging.path(), &failed)?;
         }
         fs::remove_file(&source).ok()?;
         let bytes = fs::read(staging.path().join(FILE)).ok()?;
@@ -181,6 +261,103 @@ impl Library {
             self.prune();
         }
         Some(())
+    }
+
+    /// Build a library with Cargo features in `staging` from the embedded
+    /// manifest and lockfile, offline like a program's own Cargo build, and
+    /// keep it with its dependencies and their hashes (ADR 0230).
+    fn build_with_cargo(&self, staging: &Path, failed: &Path) -> Option<()> {
+        let manifest = String::from_utf8_lossy(include_bytes!("../../runtime/Cargo.toml"));
+        let program = "[[bin]]\nname = \"program\"\npath = \"program.rs\"";
+        if !manifest.contains(program) {
+            return None;
+        }
+        let manifest = manifest.replace(
+            program,
+            &format!("[lib]\nname = \"{CRATE}\"\npath = \"runtime.rs\""),
+        );
+        // The profile of the library flags.
+        fs::write(
+            staging.join("Cargo.toml"),
+            format!(
+                "{manifest}\n[profile.release]\nopt-level = 2\noverflow-checks = true\npanic = \"abort\"\ndebug = 0\nincremental = false\n"
+            ),
+        )
+        .ok()?;
+        fs::write(
+            staging.join("Cargo.lock"),
+            include_bytes!("../../runtime/Cargo.lock"),
+        )
+        .ok()?;
+        let build = staging.join("build");
+        let output = Command::new("cargo")
+            .current_dir(staging)
+            .args(["rustc", "--frozen", "--release", "--lib"])
+            .args([
+                "--target",
+                self.triple,
+                "--features",
+                &self.features.join(","),
+            ])
+            .arg("--target-dir")
+            .arg(&build)
+            .arg("--")
+            .arg("--remap-path-prefix")
+            .arg(format!("{}=/shiki", staging.display()))
+            .output()
+            .ok()?;
+        let release = build.join(self.triple).join("release");
+        let compiled = |dir: &Path| {
+            fs::read_dir(dir).ok().is_some_and(|files| {
+                files
+                    .flatten()
+                    .any(|f| f.path().extension().is_some_and(|e| e == "rlib"))
+            })
+        };
+        if !output.status.success() {
+            // A build that compiled no dependency could not resolve them,
+            // as before `shiki runtime fetch`: it is tried again next time.
+            if compiled(&release.join("deps")) {
+                let _ = fs::write(failed, &output.stderr);
+            }
+            return None;
+        }
+        fs::rename(release.join(FILE), staging.join(FILE)).ok()?;
+        let deps = staging.join(DEPS);
+        create_private(&deps)?;
+        let mut list = String::new();
+        // The target's libraries, and the procedural macros of the host
+        // that their metadata names.
+        for (dir, kinds) in [
+            (release.join("deps"), &["rlib"][..]),
+            (
+                build.join("release").join("deps"),
+                &["so", "dylib", "dll"][..],
+            ),
+        ] {
+            let Ok(files) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let path = file.path();
+                let name = file.file_name().to_string_lossy().into_owned();
+                if !path
+                    .extension()
+                    .is_some_and(|e| kinds.iter().any(|k| e == *k))
+                    || name.starts_with(&format!("lib{CRATE}"))
+                {
+                    continue;
+                }
+                let bytes = fs::read(&path).ok()?;
+                writeln!(list, "{:x} {name}", Sha256::digest(&bytes)).ok()?;
+                fs::rename(&path, deps.join(&name)).ok()?;
+            }
+        }
+        fs::write(staging.join(DEPS_HASH), list).ok()?;
+        for leftover in ["Cargo.toml", "Cargo.lock"] {
+            fs::remove_file(staging.join(leftover)).ok()?;
+        }
+        fs::remove_dir_all(&build).ok()
     }
 
     /// Keep the libraries built last, for other toolchains and targets, and

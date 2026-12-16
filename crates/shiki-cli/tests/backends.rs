@@ -604,6 +604,13 @@ fn native_lowering_requires_a_closed_checked_program() {
         )),
         None
     );
+    // `Array.filled` and shifts stay direct (ADR 0231).
+    assert_eq!(
+        explain(include_str!(
+            "../../../tests/conformance/direct-filled-shifts.shiki"
+        )),
+        None
+    );
     // Impl methods, iterator chains, options, results, matches, maps and
     // sets stay direct (ADR 0217), as do three of the lead benchmarks.
     for program in [
@@ -1413,7 +1420,8 @@ fn native_lowering_moves_last_uses_of_plain_data() {
         }"#,
     ));
     assert!(full.contains("std::mem::replace(&mut v7873,UNIT)"));
-    assert!(full.contains("method(v7873.clone(),\"push\""));
+    // A built-in method of an array is called directly (ADR 0231).
+    assert!(full.contains("builtin(v7873.clone(),\"push\""));
     assert!(full.contains("std::mem::replace(&mut v7973,UNIT)"));
     assert!(full.contains(".modify_place(&steps,"));
     let (direct, _) = lower(
@@ -1530,6 +1538,38 @@ fn explain_reports_copies_with_reasons() {
     assert_eq!(copy["copy"]["reason"], "used-later");
     assert_eq!(copy["copy"]["related"]["line"], 4);
     assert_eq!(notes.len(), 2);
+}
+
+/// A reason in another file than the update's names that file (ADR 0232).
+#[test]
+#[ignore = "requires rustc (run in CI)"]
+fn explain_names_the_file_of_a_reason_in_another_file() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("lib")).unwrap();
+    fs::write(
+        dir.path().join("lib/fill.shiki"),
+        "module lib.fill\n\npub fn fill(xs: Array[Int]) -> Array[Int] {\n  let mut ys = xs\n  ys[0] = 1\n  ys\n}\n",
+    )
+    .unwrap();
+    let main = dir.path().join("main.shiki");
+    fs::write(
+        &main,
+        "module main\nimport lib.fill as f\n\nfn main() effects { Console } {\n  let xs = [0, 0]\n  let ys = f.fill(xs)\n  println((xs, ys))\n}\n",
+    )
+    .unwrap();
+    let exe = dir.path().join("main.exe");
+    let (main, exe) = (main.to_str().unwrap(), exe.to_str().unwrap());
+    let out = cli(&["build", main, "--target", "native", "--explain", "-o", exe]);
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let note = stderr.lines().find(|l| l.contains("SHK-B005")).unwrap();
+    assert!(note.contains("fill.shiki:5:3: note[SHK-B005]"), "{stderr}");
+    assert!(
+        note.ends_with(&format!(
+            "the call at {main}:6 passes 'xs', and 'xs' is used again at {main}:7"
+        )),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -2476,11 +2516,13 @@ fn wasm_call_and_value_depth_match_the_interpreter() {
 }
 
 /// A function with many locals takes hundreds of KiB of stack per call in
-/// the native full runtime (opt-level 0), so 9,000 calls overflowed its
-/// 1 GiB stack before the call depth limit. It stops with a located
-/// SHK-R005 instead, and deep values compared, hashed, shown and dropped
-/// at the bottom of a deep recursion still match the interpreter (#234,
-/// ADR 0159).
+/// the native full runtime at opt-level 0, which the single-crate build
+/// still uses, so 9,000 calls overflowed its 1 GiB stack before the call
+/// depth limit. It stops with a located SHK-R005 instead, and deep values
+/// compared, hashed, shown and dropped at the bottom of a deep recursion
+/// still match the interpreter (#234, ADR 0159). The optimized program
+/// part linked with the runtime library takes a few KiB per call and
+/// finishes (ADR 0231).
 #[test]
 #[ignore = "requires rustc (run in CI)"]
 fn native_stack_exhaustion_stops_with_a_located_diagnostic() {
@@ -2499,13 +2541,34 @@ fn native_stack_exhaustion_stops_with_a_located_diagnostic() {
     heavy.push_str("fn main() effects { Console } {\n  println(heavy(9000, 1))\n}\n");
     let path = dir.path().join("heavy.shiki");
     fs::write(&path, &heavy).unwrap();
-    let out = cli(&["run", path.to_str().unwrap(), "--target", "native"]);
+    let native = |cache: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .env("SHIKI_BUILD_CACHE", cache)
+            .args(["run", path.to_str().unwrap(), "--target", "native"])
+            .output()
+            .unwrap()
+    };
+    // The unoptimized single-crate build runs out of stack below the depth
+    // limit and stops at the last call.
+    let out = native(Path::new("off"));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(out.stdout.is_empty());
     assert!(
         stderr.contains("heavy.shiki:1:4: error[SHK-R005]: call depth limit exceeded"),
         "{stderr}"
+    );
+    // A program part linked with the runtime library is optimized and
+    // uses far less stack per call, so it finishes like the interpreter
+    // (ADR 0231).
+    let reference = cli(&["run", path.to_str().unwrap(), "--target", "interpreter"]);
+    assert_eq!(String::from_utf8_lossy(&reference.stdout), "27002\n");
+    let linked = native(&dir.path().join("cache"));
+    assert_eq!(
+        linked.stdout,
+        reference.stdout,
+        "{}",
+        String::from_utf8_lossy(&linked.stderr)
     );
     let deep = "@derive(Eq, Hash)
 enum List { Nil, Cons(Int, List) }
@@ -2938,6 +3001,142 @@ fn native_programs_link_the_cached_runtime_library() {
     let reference = cli(&["run", &depth, "--target", "interpreter"]);
     assert_eq!(linked.stdout, reference.stdout);
     assert_eq!(linked.stderr, reference.stderr);
+}
+
+/// A full-runtime program with Cargo features links the runtime library of
+/// those features, which Cargo builds once with their dependencies. The
+/// cache keeps the dependencies with their hashes, and an unchanged program
+/// skips its build like one without features. A dependency whose bytes
+/// changed is never linked (ADR 0230).
+#[cfg(unix)]
+#[test]
+#[ignore = "requires cached runtime dependencies and rustc"]
+fn native_programs_with_cargo_features_link_their_runtime_library() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    let tools = root.join("tools");
+    let calls = root.join("calls");
+    fs::create_dir(&tools).unwrap();
+    // Count the compilations, not the version probes.
+    for tool in ["rustc", "cargo"] {
+        let wrapper = tools.join(tool);
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexport PATH=\"$ORIGINAL_PATH\"\ncase \"$1\" in\n  -vV|-V) ;;\n  *) echo {tool} >> \"$CALLS\" ;;\nesac\nexec {tool} \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let source = root.join("env.shiki");
+    let program = |n: i64| {
+        fs::write(
+            &source,
+            format!(
+                "async fn main() effects {{ Async, Console, Environment }} {{\n  println(await Env.get(\"SHIKI_LIBRARY_TEST\"))\n  let mut total = 0\n  for i in 0..<{n} {{ total += i }}\n  println(total)\n}}\n"
+            ),
+        )
+        .unwrap();
+    };
+    let build = |cache: &Path, out: &str| {
+        let out = root.join(out);
+        let result = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .env("ORIGINAL_PATH", std::env::var_os("PATH").unwrap())
+            .env("PATH", &tools)
+            .env("CALLS", &calls)
+            .env("SHIKI_BUILD_CACHE", cache)
+            .arg("build")
+            .arg(&source)
+            .args(["--target", "native", "-o"])
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let run = Command::new(&out).output().unwrap();
+        assert!(run.status.success(), "{run:?}");
+        (fs::read(&out).unwrap(), run.stdout)
+    };
+    let count = || {
+        fs::read_to_string(&calls)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    program(10);
+    let (single, expected) = build(Path::new("off"), "single");
+    let reference = cli(&["run", source.to_str().unwrap(), "--target", "interpreter"]);
+    assert_eq!(expected, reference.stdout);
+    assert_eq!(count(), ["cargo"]);
+
+    // Cargo builds the library, and the program's own part links it.
+    let (linked, output) = build(&cache, "linked");
+    assert_eq!(output, expected);
+    assert_ne!(linked, single, "the program did not link the library");
+    assert_eq!(count(), ["cargo", "cargo", "rustc"]);
+    let [entry] = library_entries(&cache).try_into().unwrap();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let deps = entry.join("deps");
+    assert_eq!((mode(&entry), mode(&deps)), (0o700, 0o700));
+    let list = fs::read_to_string(entry.join("deps.sha256")).unwrap();
+    for line in list.lines() {
+        let (hash, name) = line.split_once(' ').unwrap();
+        let bytes = fs::read(deps.join(name)).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), hash);
+    }
+    let dependency = list
+        .lines()
+        .find_map(|l| {
+            l.split_once(' ')
+                .filter(|(_, n)| n.starts_with("libserde_json"))
+        })
+        .map(|(_, name)| deps.join(name))
+        .unwrap();
+
+    // An unchanged program skips its build; a changed one links again.
+    assert_eq!(build(&cache, "linked").0, linked);
+    assert_eq!(count().len(), 3);
+    program(20);
+    let (changed, output) = build(&cache, "changed");
+    let reference = cli(&["run", source.to_str().unwrap(), "--target", "interpreter"]);
+    assert_eq!(output, reference.stdout);
+    assert_ne!(changed, linked);
+    assert_eq!(count().len(), 4);
+
+    // A dependency that does not match its hash is never linked: after a
+    // recent failed build the program builds as one crate, and otherwise
+    // the library is rebuilt.
+    let mut bytes = fs::read(&dependency).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x55;
+    fs::write(&dependency, &bytes).unwrap();
+    let key = entry.file_name().unwrap().to_str().unwrap().to_owned();
+    let failed = cache.join("runtime-v1").join(format!("{key}.failed"));
+    fs::write(&failed, "").unwrap();
+    program(30);
+    let reference = cli(&["run", source.to_str().unwrap(), "--target", "interpreter"]);
+    let (tampered, output) = build(&cache, "tampered");
+    assert_eq!(output, reference.stdout);
+    assert_eq!(count()[4..], ["cargo"]);
+    fs::remove_file(&failed).unwrap();
+    let (rebuilt, output) = build(&cache, "rebuilt");
+    assert_eq!(output, reference.stdout);
+    assert_ne!(rebuilt, tampered);
+    assert_eq!(count()[5..], ["cargo", "rustc"]);
+    let list = fs::read_to_string(entry.join("deps.sha256")).unwrap();
+    for line in list.lines() {
+        let (hash, name) = line.split_once(' ').unwrap();
+        let bytes = fs::read(deps.join(name)).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), hash);
+    }
 }
 
 /// Parallel WASM builds on an empty cache all succeed with the same output:

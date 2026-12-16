@@ -57,7 +57,8 @@ Shiki today many benchmarks take minutes on it (see [Status](#status)).
 ## Status
 
 All 50 benchmarks match the `test.js` checksums in the interpreter and in the
-native build (2026-12-16, about 6 s and 16 s of measured time). With `run.js`,
+native build (2026-12-16, about 5 s and 1.2 s of measured time; the native
+build took 13 s before ADR 0230 and 0231). With `run.js`,
 the interpreter finished 20 benchmarks within 300 s each on a shared, loaded
 4-core machine (seconds of measured time):
 
@@ -87,15 +88,23 @@ approximate.
 
 Native code:
 
-- The direct (optimized) native path is chosen for the whole program. A single
-  construct outside its subset (async functions, `Option` values, enums, `Map`,
-  methods, `Array.filled`, `>>`, `return` inside a loop, and more) moves the
-  program to the full runtime, which is compiled with `-Copt-level=0`
-  (ADR 0156) and runs up to 30 times slower than the interpreter. A loop of
-  10 million integer additions takes 4.6 s there and 0.16 s in the interpreter.
-- `Clock.monotonic_nanos` and file reads are available only to async
-  functions, so any program that times itself or reads its input is on the full
-  runtime.
+- The direct (optimized) native path is chosen for the whole program, and
+  async functions keep a program on the full runtime. `Clock.monotonic_nanos`
+  and file reads are available only to async functions, so any program that
+  times itself or reads its input is on the full runtime.
+- Fixed: the full runtime used to be compiled with `-Copt-level=0` and ran up
+  to 30 times slower than the interpreter (a loop of 10 million integer
+  additions took 1.9 s natively and 0.14 s interpreted). It now links an
+  optimized runtime library also for programs with Cargo features such as
+  file reads (ADR 0230), computes `Int`, `F64`, `Bool` and `Char` values and
+  scalar array elements unboxed, and compiles the program's own part at
+  `-Copt-level=1` (ADR 0231). The loop takes 0.07 s, `test.js` takes about
+  1.2 s natively, and every benchmark that finishes in the interpreter is as
+  fast or faster natively (with one `run.js` iteration, `Compress::BWTDecode`
+  and the 1 ms `Base64::Encode` are equal and the rest are 1.3 to 90 times
+  faster). Building `main.shiki` takes
+  about 38 s the first time, 9 to 10 s after an edit and 0.1 s when nothing
+  changed. `Array.filled`, `<<` and `>>` no longer leave the direct path.
 
 Interpreter:
 
@@ -123,6 +132,9 @@ Limits and gaps:
   RE2, and errors name the parser's reason.
 - Fixed by ADR 0223: a closure passed to `Task.all` could not destructure a
   tuple parameter (`fn((a, b)) { work(a, b) }`).
-- `--explain` reports copies that do not happen (SHK-B005, for example
-  `xs[0] = true` after `let mut xs = Array.filled(n, false)` "shares its value
-  with 'n'").
+- Fixed by ADR 0232: `--explain` reported copies that do not happen (SHK-B005,
+  for example `xs[0] = true` after `let mut xs = Array.filled(n, false)`
+  "shares its value with 'n'") and line numbers of other files without the
+  file. The notes for `main.shiki` dropped from 131 to 20. The two `push` notes
+  in `matmul.shiki` remain false positives: a pushed row may share storage with
+  a row of `a`, but the array being pushed to does not.

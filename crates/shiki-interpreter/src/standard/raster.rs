@@ -153,7 +153,7 @@ fn convolve(image: &RgbImage, kernel: &V) -> Data<RgbImage> {
     Ok(output)
 }
 
-pub(crate) fn call(name: &str, args: &[V], span: Span) -> shiki_syntax::Fallible<V> {
+pub fn call(name: &str, args: &[V], span: Span) -> shiki_syntax::Fallible<V> {
     super::result(run(name, args), span)
 }
 

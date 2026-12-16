@@ -1,7 +1,7 @@
 // `Env.get` and `Env.list` of native programs (ADR 0209): the variables the
 // policy's `environment` names, with the interpreter's checks and messages.
 // The process environment is never enumerated.
-mod environment {
+pub mod environment {
     use crate::value::Value;
     use shiki_syntax::{Literal, Span};
     use std::sync::OnceLock;
@@ -29,7 +29,7 @@ mod environment {
     /// Read `"environment": [...]` from `program --policy FILE [--]`, as
     /// the file grants are read. Without it every read is denied, as in
     /// the interpreter.
-    pub(super) fn grant() {
+    pub fn grant() {
         let args: Vec<_> = std::env::args_os().skip(1).take(2).collect();
         if args.first().and_then(|a| a.to_str()) != Some("--policy") {
             return;
@@ -98,7 +98,7 @@ mod environment {
         built(Value::array(items, span))
     }
 
-    pub(super) fn host(name: &str, args: Vec<Value>, span: Span) -> crate::portable::Job<'static> {
+    pub fn host(name: &str, args: Vec<Value>, span: Span) -> crate::portable::Job<'static> {
         let name = name.to_owned();
         Box::pin(async move {
             crate::portable::check(span)?;

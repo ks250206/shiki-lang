@@ -1720,11 +1720,19 @@ fn explain_copies(
     for note in checked.copy_report(&own) {
         let (path, source) = &sources[note.span.file];
         let line = |s: Span| line_column(&sources[s.file].1, s.start).0;
+        // A position in another file than the update's names that file.
+        let place = |s: Span| {
+            if s.file == note.span.file {
+                format!("line {}", line(s))
+            } else {
+                format!("{}:{}", sources[s.file].0, line(s))
+            }
+        };
         let message = format!(
             "{} copies '{}' instead of updating it in place: {}",
             note.update,
             note.variable,
-            note.reason.describe(&note.variable, &line)
+            note.reason.describe_at(&note.variable, &place)
         );
         if json {
             let related = note.reason.related();

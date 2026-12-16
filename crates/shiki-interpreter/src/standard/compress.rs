@@ -10,7 +10,7 @@ use flate2::{
 use shiki_syntax::{Fallible, Span};
 use std::io::{Read, Write};
 
-pub(crate) fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
+pub fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
     super::result(run(name, args), span)
 }
 

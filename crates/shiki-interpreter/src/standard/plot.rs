@@ -1020,7 +1020,7 @@ fn paper(input: &str) -> Data<String> {
     Ok(encoded)
 }
 
-pub(crate) fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
+pub fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
     let input = text(&args[0]);
     let out = if name == "Plot.paper" {
         paper(input)

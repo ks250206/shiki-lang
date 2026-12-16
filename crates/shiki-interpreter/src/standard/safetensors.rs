@@ -202,7 +202,7 @@ fn save_cnn(architecture: &str, values: &V) -> Data<V> {
     super::array(data)
 }
 
-pub(crate) fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
+pub fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
     let value = match name {
         "Safetensors.save_cnn" => save_cnn(text(&args[0]), &args[1]),
         "Safetensors.load_cnn" => bytes(&args[0]).and_then(|v| load(&v, "parameters", true)),
