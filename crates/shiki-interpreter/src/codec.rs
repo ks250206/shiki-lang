@@ -746,8 +746,7 @@ impl Shape {
                 )
                 .and_then(|()| {
                     if name == "Json.encode_pretty" {
-                        output = pretty_json(&output);
-                        limit(&output)?;
+                        output = pretty_json(&output)?;
                     }
                     Ok(string(output))
                 })
@@ -1808,16 +1807,23 @@ pub(crate) fn collect_flat_keys(
 /// Indent compact JSON by two spaces per level, one member or element per
 /// line, with `": "` after each key (ADR 0205). Empty objects and arrays
 /// stay `{}` and `[]`.
-pub(crate) fn pretty_json(compact: &str) -> String {
+/// Indent compact JSON, refusing as soon as the output passes the 4 MiB
+/// budget: deep nesting multiplies the indentation, so the limit is checked
+/// while writing, not after.
+pub(crate) fn pretty_json(compact: &str) -> Data<String> {
     let bytes = compact.as_bytes();
-    let mut out = String::with_capacity(compact.len() * 2);
+    let mut out = String::with_capacity(compact.len().min(MAX_BYTES) * 2);
     let mut depth = 0usize;
     let mut i = 0;
-    let newline = |out: &mut String, depth: usize| {
+    let newline = |out: &mut String, depth: usize| -> Data<()> {
+        if out.len() + 1 + 2 * depth > MAX_BYTES {
+            return Err("output exceeds 4 MiB".into());
+        }
         out.push('\n');
         for _ in 0..depth {
             out.push_str("  ");
         }
+        Ok(())
     };
     while i < bytes.len() {
         match bytes[i] {
@@ -1838,17 +1844,17 @@ pub(crate) fn pretty_json(compact: &str) -> String {
                 } else {
                     out.push(open as char);
                     depth += 1;
-                    newline(&mut out, depth);
+                    newline(&mut out, depth)?;
                 }
             }
             close @ (b'}' | b']') => {
                 depth -= 1;
-                newline(&mut out, depth);
+                newline(&mut out, depth)?;
                 out.push(close as char);
             }
             b',' => {
                 out.push(',');
-                newline(&mut out, depth);
+                newline(&mut out, depth)?;
             }
             b':' => out.push_str(": "),
             _ => {
@@ -1861,7 +1867,8 @@ pub(crate) fn pretty_json(compact: &str) -> String {
         }
         i += 1;
     }
-    out
+    limit(&out)?;
+    Ok(out)
 }
 
 fn limit(out: &str) -> Data<()> {

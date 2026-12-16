@@ -172,6 +172,21 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn pretty_json_stops_at_the_byte_budget_while_indenting() {
+    // 126 nested wrappers around 30,000 integers: 170 KB compact, about
+    // 15 MB once indented. The budget refuses it during indentation.
+    let out = run(r#"enum Nest { Leaf(Array[Int]), Wrap(Array[Nest]) }
+fn main() effects { Console } {
+  let mut v = Nest.Leaf((0..<30000).collect())
+  for _ in 0..<126 { v = Nest.Wrap([v]) }
+  println(Json.encode(v).unwrap().len())
+  println(Json.encode_pretty(v))
+}"#)
+    .unwrap();
+    assert_eq!(out, "170540\nErr(\"output exceeds 4 MiB\")\n");
+}
+
+#[test]
 fn strict_json_strings_numbers_and_fields() {
     run(r#"struct Row { x: Int, y: Option[String] }
 fn row(s: String) -> Result[Row, String] { Json.decode(s) }

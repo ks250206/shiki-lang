@@ -943,9 +943,15 @@ function codecInput(text) {
   return text;
 }
 // codec.rs pretty_json: two spaces per level, `": "` after each key (ADR 0205).
+// The 4 MiB budget is checked while indenting: the added bytes are ASCII, so
+// the UTF-8 size is the compact text's plus what was added.
 function prettyJson(compact) {
-  let out = "", depth = 0;
-  const newline = () => { out += "\n" + "  ".repeat(depth); };
+  let out = "", depth = 0, size = utf8Size(compact);
+  const newline = () => {
+    size += 1 + 2 * depth;
+    if (size > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+    out += "\n" + "  ".repeat(depth);
+  };
   for (let i = 0; i < compact.length; i++) {
     const c = compact[i];
     if (c === '"') {
@@ -958,13 +964,14 @@ function prettyJson(compact) {
       else { out += c; depth++; newline(); }
     } else if (c === "}" || c === "]") { depth--; newline(); out += c; }
     else if (c === ",") { out += ","; newline(); }
-    else if (c === ":") out += ": ";
+    else if (c === ":") { size += 1; out += ": "; }
     else {
       const start = i;
       while (i + 1 < compact.length && !",]}:".includes(compact[i + 1])) i++;
       out += compact.slice(start, i + 1);
     }
   }
+  if (size > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
   return out;
 }
 // `Json.encode(value)` and the other typed codecs: Ok(value) or Err(message).
@@ -981,7 +988,6 @@ function dataCodec(ctx, shape, op, args, span) {
         value = w.text;
         if (op === "Json.encode_pretty") {
           value = prettyJson(value);
-          if (value.length > CODEC_MAX_BYTES / 3 && utf8Size(value) > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
         }
         break;
       }
