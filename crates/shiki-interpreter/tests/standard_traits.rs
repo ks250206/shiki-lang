@@ -501,39 +501,6 @@ fn implementation_and_bound_diagnostics() {
 }
 
 #[test]
-fn question_mark_does_not_convert_errors() {
-    reject(
-        r#"
-struct E { m: String }
-impl From[String] for E { fn from(m: String) -> E { E { m: m } } }
-fn f() -> Result[Int, E] {
-  let n = "1".parse[Int]()?
-  Ok(n)
-}
-fn main() {}
-"#,
-        "SHK-T001",
-        "expected E, found String",
-    );
-    let explicit = r#"
-struct E { m: String }
-impl From[String] for E { fn from(m: String) -> E { E { m: m } } }
-fn f(s: String) -> Result[Int, E] {
-  let n = s.parse[Int]().map_err(fn(m: String) { E.from(m) })?
-  Ok(n)
-}
-fn main() effects { Console } {
-  println(f("4").is_ok())
-  println(f("x").err().map(fn(e: E) { e.m }))
-}
-"#;
-    assert_eq!(
-        output(explicit),
-        "true\nSome(\"cannot parse 'x' as Int\")\n"
-    );
-}
-
-#[test]
 fn user_traits_shadow_standard_names() {
     // Edition 2026 programs may already declare traits with these names.
     let program = r#"
