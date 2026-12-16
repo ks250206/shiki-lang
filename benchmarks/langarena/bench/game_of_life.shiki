@@ -1,0 +1,93 @@
+module bench.game_of_life
+
+import bench.helper as h
+
+// Cells are stored row by row in one array; a cell refers to its neighbors
+// by their index in that array instead of by pointer.
+struct GridCell { alive: Bool, next_state: Bool, neighbors: Array[Int] }
+
+struct Grid { width: Int, height: Int, cells: Array[GridCell] }
+
+fn new_grid(width: Int, height: Int) -> Grid {
+  let cells = Array.from_fn(width * height, fn(i: Int) { GridCell { alive: false, next_state: false, neighbors: [] } })
+  Grid { width: width, height: height, cells: cells }.link_neighbors()
+}
+
+impl Grid {
+  fn link_neighbors(self: Self) -> Self {
+    let mut g = self
+    for y in 0..<g.height {
+      for x in 0..<g.width {
+        let mut neighbors: Array[Int] = []
+        for dy in -1..=1 {
+          for dx in -1..=1 {
+            if dx == 0 && dy == 0 { continue }
+            let ny = (y + dy + g.height) % g.height
+            let nx = (x + dx + g.width) % g.width
+            neighbors = neighbors.push(ny * g.width + nx)
+          }
+        }
+        g.cells[y * g.width + x].neighbors = neighbors
+      }
+    }
+    g
+  }
+
+  fn next_generation(self: Self) -> Self {
+    // Taking the grid apart leaves `cells` unshared, so it is updated in place.
+    let Grid { width, height, cells } = self
+    let mut cs = cells
+    for i in 0..<cs.len() {
+      let mut alive_neighbors = 0
+      for n in cs[i].neighbors {
+        if cs[n].alive { alive_neighbors += 1 }
+      }
+      if cs[i].alive {
+        cs[i].next_state = alive_neighbors == 2 || alive_neighbors == 3
+      } else {
+        cs[i].next_state = alive_neighbors == 3
+      }
+    }
+    for i in 0..<cs.len() {
+      cs[i].alive = cs[i].next_state
+    }
+    Grid { width: width, height: height, cells: cs }
+  }
+
+  fn count_alive(self: Self) -> Int {
+    let mut count = 0
+    for cell in self.cells {
+      if cell.alive { count += 1 }
+    }
+    count
+  }
+
+  fn compute_hash(self: Self) -> Int {
+    let fnv_offset_basis = 2166136261
+    let fnv_prime = 16777619
+    let mut hash = fnv_offset_basis
+    for cell in self.cells {
+      let alive = if cell.alive { 1 } else { 0 }
+      hash = h.u32((hash ^ alive) * fnv_prime)
+    }
+    hash
+  }
+}
+
+pub struct GameOfLife { grid: Grid }
+
+pub fn prepare(cfg: h.Config, r: Cell[Int]) -> GameOfLife effects { State } {
+  let mut grid = new_grid(cfg.w.unwrap(), cfg.h.unwrap())
+  for i in 0..<grid.cells.len() {
+    if h.next_float(r, 1.0) < 0.1 { grid.cells[i].alive = true }
+  }
+  GameOfLife { grid: grid }
+}
+
+impl h.Bench for GameOfLife {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    GameOfLife { grid: self.grid.next_generation() }
+  }
+
+  fn checksum(self: Self) -> Int { h.u32(self.grid.compute_hash() + self.grid.count_alive()) }
+}

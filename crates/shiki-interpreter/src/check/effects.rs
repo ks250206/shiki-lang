@@ -142,6 +142,35 @@ impl Checker<'_> {
                 .filter(|sig| sig.function.asynchronous && sig.function.effects.tail.is_none())
                 .ok_or_else(expected)?;
             self.reject_stream_value(sig.function, n.span)?;
+            if traits::has_witness(sig.function) {
+                let shown = crate::types::display_name(&n.text);
+                let visible: Vec<&str> = sig
+                    .function
+                    .params
+                    .iter()
+                    .filter(|(p, _)| !p.text.starts_with('@'))
+                    .map(|(p, _)| p.text.as_str())
+                    .collect();
+                let params = visible.join(", ");
+                let mut effs: Vec<&str> = sig
+                    .function
+                    .effects
+                    .labels
+                    .iter()
+                    .map(|e| e.as_str())
+                    .collect();
+                if effs.is_empty() {
+                    effs.push("Async");
+                }
+                let effects = effs.join(", ");
+                return Err(Diagnostic::new(
+                    "SHK-T007",
+                    n.span,
+                    format!(
+                        "'{shown}' has a generic bound that needs its concrete type at each call site and cannot be passed directly as an async callback; wrap the call in an async closure, as in async fn({params}) effects {{ {effects} }} {{ await {shown}({params}) }}"
+                    ),
+                ));
+            }
             self.definitions.insert(n.span, sig.function.name.span);
             let mut ty = sig.instantiate(&mut self.inf, n.span, &[]);
             let Ty::Function(_, _, row) = &mut ty else {

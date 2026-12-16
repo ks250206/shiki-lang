@@ -1,0 +1,79 @@
+module bench.fannkuchredux
+
+import bench.helper as h
+
+pub struct Fannkuchredux { n: Int, result: Int }
+
+pub fn prepare(cfg: h.Config, r: Cell[Int]) -> Fannkuchredux effects { State } {
+  Fannkuchredux { n: cfg.n.unwrap(), result: 0 }
+}
+
+// Returns (checksum, max_flips_count).
+fn fannkuchredux(n: Int) -> (Int, Int) {
+  let mut perm1 = Array.filled(32, 0)
+  for i in 0..<n { perm1[i] = i }
+  let mut perm = Array.filled(32, 0)
+  let mut count = Array.filled(32, 0)
+  let mut max_flips_count = 0
+  let mut perm_count = 0
+  let mut checksum = 0
+  let mut r = n
+
+  while true {
+    while r > 1 {
+      count[r - 1] = r
+      r -= 1
+    }
+
+    for i in 0..<n { perm[i] = perm1[i] }
+    let mut flips_count = 0
+
+    let mut k = perm[0]
+    while k != 0 {
+      let mut i = 0
+      let mut j = k
+      while i < j {
+        let t = perm[i]
+        perm[i] = perm[j]
+        perm[j] = t
+        i += 1
+        j -= 1
+      }
+      flips_count += 1
+      k = perm[0]
+    }
+
+    if flips_count > max_flips_count { max_flips_count = flips_count }
+
+    if perm_count & 1 == 0 {
+      checksum += flips_count
+    } else {
+      checksum -= flips_count
+    }
+
+    while true {
+      if r == n {
+        return (checksum, max_flips_count)
+      }
+
+      let first = perm1[0]
+      for i in 0..<r { perm1[i] = perm1[i + 1] }
+      perm1[r] = first
+
+      count[r] -= 1
+      if count[r] > 0 { break }
+      r += 1
+    }
+    perm_count += 1
+  }
+  (checksum, max_flips_count)
+}
+
+impl h.Bench for Fannkuchredux {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let (a, b) = fannkuchredux(self.n)
+    Fannkuchredux { n: self.n, result: h.u32(self.result + h.u32(a) * 100 + b) }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}

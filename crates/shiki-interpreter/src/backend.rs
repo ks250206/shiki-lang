@@ -427,7 +427,9 @@ impl Checked<'_> {
         let mut tasks = String::new();
         let mut producers = String::new();
         let mut methods = String::new();
+        let mut wild_methods = String::new();
         let mut task_methods = String::new();
+        let mut wild_task_methods = String::new();
         let mut owners = String::new();
         // The owners that `methods` and `task_methods` name.
         let mut owned: HashSet<&str> = HashSet::new();
@@ -498,21 +500,37 @@ impl Checked<'_> {
                     // built-in type runs under its qualified name (ADR 0174).
                     let (owner, name) =
                         hook.map_or((&imp.target.text, &f.name.text), |h| (&h.owner, &h.name));
-                    owned.insert(owner.as_str());
-                    writeln!(
-                        task_methods,
-                        "({owner:?},{name:?})=>{{a.insert(0,v);Box::pin({id}(a,d+1))}},"
-                    )
-                    .unwrap();
+                    if owner == "*" {
+                        writeln!(
+                            wild_task_methods,
+                            "(_,{name:?})=>{{a.insert(0,v);Box::pin({id}(a,d+1))}},"
+                        )
+                        .unwrap();
+                    } else {
+                        owned.insert(owner.as_str());
+                        writeln!(
+                            task_methods,
+                            "({owner:?},{name:?})=>{{a.insert(0,v);Box::pin({id}(a,d+1))}},"
+                        )
+                        .unwrap();
+                    }
                 } else if hook.is_none_or(|h| h.receiver) {
                     let (owner, name) =
                         hook.map_or((&imp.target.text, &f.name.text), |h| (&h.owner, &h.name));
-                    owned.insert(owner.as_str());
-                    writeln!(
-                        methods,
-                        "({owner:?},{name:?})=>{{a.insert(0,v);Ok({id}(a,d+1)?)}},"
-                    )
-                    .unwrap();
+                    if owner == "*" {
+                        writeln!(
+                            wild_methods,
+                            "(_,{name:?})=>{{a.insert(0,v);Ok({id}(a,d+1)?)}},"
+                        )
+                        .unwrap();
+                    } else {
+                        owned.insert(owner.as_str());
+                        writeln!(
+                            methods,
+                            "({owner:?},{name:?})=>{{a.insert(0,v);Ok({id}(a,d+1)?)}},"
+                        )
+                        .unwrap();
+                    }
                 }
                 lower.function(&mut out, &id, f);
             }
@@ -530,9 +548,23 @@ impl Checked<'_> {
                 id
             });
             if f.asynchronous {
+                if owner == "*" {
+                    writeln!(
+                        wild_task_methods,
+                        "(_,{name:?})=>{{a.insert(0,v);Box::pin({id}(a,d+1))}},"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        task_methods,
+                        "({owner:?},{name:?})=>{{a.insert(0,v);Box::pin({id}(a,d+1))}},"
+                    )
+                    .unwrap();
+                }
+            } else if owner == "*" {
                 writeln!(
-                    task_methods,
-                    "({owner:?},{name:?})=>{{a.insert(0,v);Box::pin({id}(a,d+1))}},"
+                    wild_methods,
+                    "(_,{name:?})=>{{a.insert(0,v);Ok({id}(a,d+1)?)}},"
                 )
                 .unwrap();
             } else {
@@ -543,6 +575,8 @@ impl Checked<'_> {
                 .unwrap();
             }
         }
+        methods.push_str(&wild_methods);
+        task_methods.push_str(&wild_task_methods);
         if !self.globals.codecs.is_empty() {
             // Named data shapes, each built on first use (ADR 0204).
             let mut helpers = Vec::new();

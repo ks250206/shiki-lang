@@ -134,6 +134,38 @@ pub fn expand_generic_traits(p: &mut Program) -> Fallible<()> {
                 None => unreachable!("a bound argument follows its bound"),
             };
             let Some(&t) = generic.get(&bound) else {
+                if matches!(bound.as_str(), "From" | "TryFrom") && !declared.contains(&bound) {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(
+                            "SHK-T002",
+                            span,
+                            format!("{bound} takes 1 type argument, found {}", args.len()),
+                        ));
+                    }
+                    if let Some(a) = args.iter().find(|a| mentions(a, &params)) {
+                        return Err(Diagnostic::new(
+                            "SHK-T007",
+                            a.span().unwrap_or(span),
+                            format!(
+                                "a bound on {bound} takes a concrete source type, not a type parameter"
+                            ),
+                        ));
+                    }
+                    for &(e, _) in owned.iter().filter(|(_, b)| *b == i) {
+                        f.equations[e].item.text = format!("@{i}:{}", f.equations[e].item.text);
+                    }
+                    f.equations.push(Equation {
+                        param: f.bounds[i].0.clone(),
+                        interface: f.bounds[i].1.clone(),
+                        item: Name {
+                            public: false,
+                            text: format!("@arg:{i}"),
+                            span,
+                        },
+                        ty: args.into_iter().next().unwrap(),
+                    });
+                    continue;
+                }
                 return Err(Diagnostic::new(
                     "SHK-P001",
                     span,
@@ -141,7 +173,7 @@ pub fn expand_generic_traits(p: &mut Program) -> Fallible<()> {
                         format!("trait {} has no type parameters", shown(&bound))
                     } else {
                         format!(
-                            "'{0}[...]' is not supported as a bound: a bound with type arguments takes only associated-type equalities, as in {1}: Add[Output = {1}], or the type arguments of a generic trait (ADR 0149, ADR 0161)",
+                            "'{0}[...]' is not supported as a bound: a bound with type arguments takes only associated-type equalities, as in {1}: Add[Output = {1}], From[String], TryFrom[Int], or the type arguments of a generic trait (ADR 0149, ADR 0161)",
                             shown(&bound),
                             param
                         )

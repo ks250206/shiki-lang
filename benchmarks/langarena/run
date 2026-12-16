@@ -1,0 +1,14 @@
+#!/bin/sh
+# Build the native runner and measure the benchmarks on the full inputs.
+# Usage: ./run [NAME_FILTER]   (SHIKI=path/to/shiki, TARGET=native|interpreter)
+set -e
+cd "$(dirname "$0")"
+SHIKI=${SHIKI:-../../target/release/shiki}
+TARGET=${TARGET:-native}
+if [ "$TARGET" = interpreter ]; then
+  exec "$SHIKI" run main.shiki --policy policy.json -- run.js "$@"
+fi
+mkdir -p target
+rm -f target/bin_shiki
+"$SHIKI" build main.shiki --target native -o target/bin_shiki
+exec ./target/bin_shiki --policy policy.json -- run.js "$@"

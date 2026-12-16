@@ -36,6 +36,7 @@ impl Checked<'_> {
             constants: Default::default(),
             envs: Vec::new(),
             fuel: None,
+            call_stack: Vec::new(),
         }
         .invoke_async(sig.function, vec![])
         .await?;
@@ -137,6 +138,7 @@ impl<'a> Vm<'a> {
                         constants: Default::default(),
                         envs: Vec::new(),
                         fuel: None,
+                        call_stack: Vec::new(),
                     }
                     .invoke_async(f, values)
                     .await
@@ -192,6 +194,7 @@ impl<'a> Vm<'a> {
                                 constants: Default::default(),
                                 envs: Vec::new(),
                                 fuel: None,
+                                call_stack: Vec::new(),
                             };
                             async move {
                                 let job: Job<'a> = match worker {
@@ -274,6 +277,7 @@ impl<'a> Vm<'a> {
                             constants: Default::default(),
                             envs: Vec::new(),
                             fuel: None,
+                            call_stack: Vec::new(),
                         };
                         portable::update(
                             gate,
@@ -314,6 +318,7 @@ impl<'a> Vm<'a> {
                                 constants: Default::default(),
                                 envs: Vec::new(),
                                 fuel: None,
+                                call_stack: Vec::new(),
                             }
                             .apply_async(c, captured, args, span)
                             .await
@@ -351,6 +356,7 @@ impl<'a> Vm<'a> {
                             constants: Default::default(),
                             envs: Vec::new(),
                             fuel: None,
+                            call_stack: Vec::new(),
                         }
                         .invoke_async(f, args)
                         .await

@@ -997,8 +997,27 @@ function staticCall(ctx, span, desc, member, ...args) {
       return wrap(n, bits) === n ? ok(n) : err(n + " is out of range for " + head);
     }
   }
-  // An associated function of a source trait (#215).
-  if (!member.startsWith("@")) return callStatic(ctx, span, head, params, member, args);
+  if (member.startsWith("@from#")) {
+    const src = member.slice(6);
+    if (desc === src) return args[0];
+    if (src === "Char" && head === "String") return args[0];
+    if ((src in FIXED_BITS && (head === "Int" || head === "F64" || head in FIXED_BITS)) ||
+        (src === "Int" && head === "I128") ||
+        (["F16", "BF16", "F32"].includes(src) && (head === "F64" || head === "F32"))) {
+      return head === "F64" ? Number(args[0]) : args[0];
+    }
+    return callStatic(ctx, span, head, params, member, args);
+  }
+  if (member.startsWith("@try_from#")) {
+    const src = member.slice(10);
+    if (desc !== src && ((src === "Int" && head in FIXED_BITS) || (src in FIXED_BITS && (head === "Int" || head in FIXED_BITS)))) {
+      const n = args[0], bits = head === "Int" ? -64 : FIXED_BITS[head];
+      return wrap(n, bits) === n ? ok(n) : err(n + " is out of range for " + head);
+    }
+    return callStatic(ctx, span, head, params, desc === src ? "@try_from" : member, args);
+  }
+  // An associated function or associated constant of a source trait (#215).
+  if (!member.startsWith("@") || member.startsWith("@const#")) return callStatic(ctx, span, head, params, member, args);
   fail(span, "SHK-R003", "missing static method " + member);
 }
 // Cell[T] (ADR 0148): a shared mutable cell. Stored values are shared, so an

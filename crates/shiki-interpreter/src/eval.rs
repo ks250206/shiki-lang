@@ -480,6 +480,7 @@ impl Checked<'_> {
             constants: Default::default(),
             envs: Vec::new(),
             fuel: None,
+            call_stack: Vec::new(),
         }
         .invoke(sig.function, vec![]);
         // Every task scope has joined. Temporary entries the program did not
@@ -633,6 +634,7 @@ impl Checked<'_> {
             constants: Default::default(),
             envs: Vec::new(),
             fuel: None,
+            call_stack: Vec::new(),
         }
         .invoke(f, args);
         #[cfg(target_family = "wasm")]
@@ -681,6 +683,7 @@ impl Checked<'_> {
             constants: Default::default(),
             envs: Vec::new(),
             fuel: Some(std::cell::Cell::new(INVARIANT_STEP_BUDGET)),
+            call_stack: Vec::new(),
         }
         .invoke(f, args)
     }
@@ -990,9 +993,12 @@ struct Vm<'a> {
     /// Deterministic step & size budget used during compile-time invariant
     /// validation on both native and wasm targets (ADR 0111).
     fuel: Option<std::cell::Cell<u32>>,
+    /// Active call frames `(function, call_site_span)` for runtime trap
+    /// backtraces (`None` marks a closure frame).
+    call_stack: Vec<(Option<&'a Function>, Span)>,
 }
 
-impl Vm<'_> {
+impl<'a> Vm<'a> {
     /// A use of an array const: its elements are literals, so every
     /// evaluation builds the same value, built once (ADR 0168). Kept out
     /// of `expr` so that its frame stays small for deep recursion.
@@ -1024,7 +1030,7 @@ impl Vm<'_> {
             .map(|(p, _)| fields[&p.text].clone())
             .collect();
         drop(value);
-        let result = self.invoke(ctor, args)?;
+        let result = self.invoke_at(ctor, args, span)?;
         crate::operations::invariant_result(result, span)
     }
 
@@ -1037,14 +1043,95 @@ impl Vm<'_> {
         }
     }
 
-    fn invoke(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
+    fn invoke(&mut self, f: &'a Function, args: Vec<Value>) -> Fallible<Value> {
+        self.invoke_at(f, args, Span::default())
+    }
+
+    fn invoke_at(&mut self, f: &'a Function, args: Vec<Value>, call_span: Span) -> Fallible<Value> {
         // A caller can still run deferred code after a callee traps.
         let depth = self.depth;
         let measures = self.measures.len();
-        let result = self.invoke_body(f, args);
+        self.call_stack.push((Some(f), call_span));
+        let result = match self.invoke_body(f, args) {
+            Ok(v) => Ok(v),
+            Err(mut d) => {
+                self.attach_backtrace(&mut d);
+                Err(d)
+            }
+        };
+        self.call_stack.pop();
         self.depth = depth;
         self.measures.truncate(measures);
         result
+    }
+
+    #[cold]
+    fn frame_name(&self, func: Option<&'a Function>) -> String {
+        let Some(f) = func else {
+            return "<closure>".to_owned();
+        };
+        for (owner, methods) in &self.globals.methods {
+            for (key, sig) in methods {
+                if std::ptr::eq(sig.function, f) {
+                    if owner == "*" {
+                        let iface = key.split_once('#').map_or("*", |(_, i)| i);
+                        return format!(
+                            "{}.{}",
+                            crate::types::display_name(iface),
+                            crate::types::display_name(&f.name.text)
+                        );
+                    }
+                    return format!(
+                        "{}.{}",
+                        crate::types::display_name(owner),
+                        crate::types::display_name(&f.name.text)
+                    );
+                }
+            }
+        }
+        let raw = self
+            .globals
+            .functions
+            .iter()
+            .find_map(|(k, sig)| std::ptr::eq(sig.function, f).then_some(k.as_str()))
+            .unwrap_or(f.name.text.as_str());
+        let raw = raw
+            .strip_prefix("@host::")
+            .or_else(|| raw.strip_prefix("@::"))
+            .unwrap_or(raw);
+        if let Some(t) = raw.strip_suffix("@try_from") {
+            return format!("{} (invariant)", crate::types::display_name(t));
+        }
+        if let Some((owner, cname)) = raw.split_once(".@const#") {
+            return format!("{}.{cname}", crate::types::display_name(owner));
+        }
+        if let Some((owner, cname)) = raw.split_once("@@const#") {
+            return format!("{}.{cname}", crate::types::display_name(owner));
+        }
+        if let Some((owner, hook)) = raw.split_once(".@") {
+            let member = hook.split_once('#').map_or(hook, |(m, _)| m);
+            return format!("{}.{member}", crate::types::display_name(owner));
+        }
+        if let Some((owner, member)) = raw.split_once('@')
+            && !owner.is_empty()
+        {
+            return format!("{}.{member}", crate::types::display_name(owner));
+        }
+        crate::types::display_name(raw)
+    }
+
+    #[cold]
+    fn attach_backtrace(&self, d: &mut Diagnostic) {
+        if d.backtrace.is_some() || !d.code.starts_with("SHK-R") || self.call_stack.is_empty() {
+            return;
+        }
+        let mut loc = d.span;
+        for &(func, call_span) in self.call_stack.iter().rev() {
+            if !loc.is_synthetic() {
+                d.push_frame(self.frame_name(func), loc);
+            }
+            loc = call_span;
+        }
     }
 
     fn invoke_body(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
@@ -1273,14 +1360,17 @@ impl<'a> Operations for Vm<'a> {
             Value::NamedFn(name) if self.globals.operations.contains_key(name) => {
                 self.perform(name, args, span)
             }
-            Value::NamedFn(name) => Ok(self.invoke(self.globals.functions[name].function, args)?),
+            Value::NamedFn(name) => {
+                Ok(self.invoke_at(self.globals.functions[name].function, args, span)?)
+            }
             Value::Closure(c, captures, _) => {
                 if self.depth >= crate::CALL_DEPTH_LIMIT {
-                    return Err(
-                        Diagnostic::new("SHK-R005", span, "call depth limit exceeded").into(),
-                    );
+                    let mut d = Diagnostic::new("SHK-R005", span, "call depth limit exceeded");
+                    self.attach_backtrace(&mut d);
+                    return Err(d.into());
                 }
                 self.depth += 1;
+                self.call_stack.push((None, span));
                 // Reuse an environment vector and keep the arguments by
                 // position: a call allocates neither frames nor names.
                 let mut env = self.envs.pop().unwrap_or_default();
@@ -1288,7 +1378,11 @@ impl<'a> Operations for Vm<'a> {
                     env.push(ScopeFrame::shared(Arc::clone(captures)));
                 }
                 env.push(ScopeFrame::Args(Names::Closure(Arc::clone(c)), args));
-                let result = self.expr(&c.body, &mut env);
+                let mut result = self.expr(&c.body, &mut env);
+                if let Err(Exit::Trap(ref mut d)) = result {
+                    self.attach_backtrace(d);
+                }
+                self.call_stack.pop();
                 env.clear();
                 if self.envs.len() < ENV_POOL {
                     self.envs.push(env);
@@ -1323,6 +1417,7 @@ impl<'a> Vm<'a> {
         owner
             .and_then(|n| self.globals.methods.get(n))
             .and_then(|m| m.get(op))
+            .or_else(|| self.globals.methods.get("*").and_then(|m| m.get(op)))
             .map(|sig| sig.function)
     }
 }
@@ -1362,7 +1457,7 @@ impl Vm<'_> {
         }
         if let Some(f) = self.user_method(&base, op) {
             args.insert(0, base);
-            return Ok(self.invoke(f, args)?);
+            return Ok(self.invoke_at(f, args, span)?);
         }
         if !self.globals.identities.is_empty()
             && let Some(identity) = self.globals.identities.get(&name.span)
@@ -1942,7 +2037,7 @@ impl Vm<'_> {
             && !n.text.starts_with('@')
             && let Some(sig) = self.globals.functions.get(&n.text)
         {
-            return Ok(self.invoke(sig.function, args)?);
+            return Ok(self.invoke_at(sig.function, args, span)?);
         }
         if self.fuel.is_some()
             && let Some(member) = n.text.strip_prefix("Random.")
@@ -2050,7 +2145,7 @@ impl Vm<'_> {
             }
             name => {
                 if let Some(sig) = self.globals.functions.get(name) {
-                    self.invoke(sig.function, args)?
+                    self.invoke_at(sig.function, args, span)?
                 } else {
                     Value::variant(tag(name), args, span)?
                 }
@@ -2643,6 +2738,7 @@ impl Session {
             constants: Default::default(),
             envs: Vec::new(),
             fuel: None,
+            call_stack: Vec::new(),
         };
         let new = &stmts[start..];
         let eval = if let (Some(_), Some((Statement::Discard(last), rest))) =

@@ -679,3 +679,177 @@ fn main() effects { Console } {
         "((V { x: 0 }, V { x: 7 }), (W { s: \"\" }, W { s: \"7\" }))\n[W { s: \"0\" }, W { s: \"1\" }, W { s: \"2\" }]\nV { x: 4 }\nV { x: 0 }\n"
     );
 }
+
+#[test]
+fn package_internal_visibility_allows_siblings_and_blocks_external_packages() {
+    let internal = r#"
+pub(pkg) const MAGIC: Int = 42
+
+pub(pkg) trait Tag {
+  fn tag(self: Self) -> String
+}
+
+pub(pkg) struct Token {
+  pub(pkg) value: Int,
+  secret: Int,
+}
+
+impl Token {
+  pub(pkg) fn make(v: Int) -> Token { Token { value: v, secret: v + 1 } }
+  pub(pkg) fn peek(self: Self) -> Int { self.secret }
+}
+
+impl Tag for Token {
+  fn tag(self: Self) -> String { "tok:" + self.value.to_string() }
+}
+
+pub(pkg) enum Mode { Fast, Safe }
+
+pub(pkg) fn helper(n: Int) -> Int { n + MAGIC }
+
+pub(pkg) macro twice(x: Int) -> Int { x + x }
+
+pub(pkg) trait PkgLimit {
+  const PKG_CAP: Int
+}
+
+trait SecretLimit {
+  const SECRET_CAP: Int
+}
+
+pub struct PublicBox {
+  pub label: String,
+  pub(pkg) inner: Int,
+}
+
+impl PublicBox {
+  pub fn new(label: String, inner: Int) -> PublicBox { PublicBox { label, inner } }
+  pub(pkg) fn raw(self: Self) -> Int { self.inner }
+}
+
+impl PkgLimit for PublicBox {
+  const PKG_CAP: Int = 77
+}
+
+impl SecretLimit for PublicBox {
+  const SECRET_CAP: Int = 99
+}
+
+pub fn api(n: Int) -> Int { helper(n) }
+"#;
+    // Same package (package 0): sibling module can use all pub(pkg) items,
+    // fields, methods, traits, enums, and constants, while truly private
+    // fields (`secret`) stay hidden.
+    let sibling_entry = r#"
+import internal
+
+fn show_tag[T: internal.Tag](x: T) -> String { x.tag() }
+
+fn main() effects { Console } {
+  let t = internal.Token.make(10)
+  let b = internal.PublicBox.new("hi", 7)
+  let m = internal.Mode.Fast
+  println((internal.MAGIC, internal.helper(1), t.value, t.peek(), show_tag(t), t.tag(), internal.twice!(5), b.inner, b.raw(), internal.PublicBox.PKG_CAP, m))
+}
+"#;
+    assert_eq!(
+        run(sibling_entry, &[("internal", internal)]).unwrap(),
+        "(42, 43, 10, 11, \"tok:10\", \"tok:10\", 10, 7, 7, 77, Fast)\n"
+    );
+
+    // Private trait associated constant on a public struct stays private to sibling modules.
+    let priv_trait_const = run(
+        "import internal\nfn main() { let _ = internal.PublicBox.SECRET_CAP }\n",
+        &[("internal", internal)],
+    )
+    .unwrap_err();
+    assert_eq!(priv_trait_const.code, "SHK-N004");
+
+    // Private field on a pub(pkg) struct is still private to sibling modules.
+    let priv_field = run(
+        "import internal\nfn main() { let t = internal.Token.make(1)\nlet _ = t.secret }\n",
+        &[("internal", internal)],
+    )
+    .unwrap_err();
+    assert_eq!(priv_field.code, "SHK-N004");
+
+    // Re-exporting a pub(pkg) item as `pub import` is rejected.
+    let bad_reexport = run(
+        "pub import internal.{helper}\nfn main() {}\n",
+        &[("internal", internal)],
+    )
+    .unwrap_err();
+    assert_eq!(bad_reexport.code, "SHK-N004");
+    assert!(
+        bad_reexport
+            .message
+            .contains("cannot re-export package-internal"),
+        "{}",
+        bad_reexport.message
+    );
+
+    // External package (package 0 importing `dep` in package 1):
+    // `dep.api` works, while every `pub(pkg)` item / field / method / const is blocked.
+    let run_cross_pkg = |main_src: &str| -> Result<String, shiki_syntax::Diagnostic> {
+        let program = shiki_syntax::load_package(
+            main_src,
+            |from, path| {
+                if from == 0 && path == "dep" {
+                    (1, "dep".into())
+                } else {
+                    (from, path.into())
+                }
+            },
+            |pkg, path, _| {
+                if pkg == 1 && path == "dep" {
+                    Ok(internal.into())
+                } else {
+                    Err(std::io::ErrorKind::NotFound.into())
+                }
+            },
+        )?;
+        let checked = check(&program)?;
+        let mut out = Vec::new();
+        checked.run(&mut out)?;
+        Ok(String::from_utf8(out).unwrap())
+    };
+
+    assert_eq!(
+        run_cross_pkg("import dep\nfn main() effects { Console } { println(dep.api(8)) }\n")
+            .unwrap(),
+        "50\n"
+    );
+
+    for bad_src in [
+        "import dep\nfn main() { let _ = dep.helper(1) }\n",
+        "import dep.{helper}\nfn main() { let _ = helper(1) }\n",
+        "import dep\nfn main() { let _ = dep.MAGIC }\n",
+        "import dep\nfn main() { let _ = dep.Token.make(1) }\n",
+        "import dep\nfn main() { let b = dep.PublicBox.new(\"x\", 1)\nlet _ = b.inner }\n",
+        "import dep\nfn main() { let b = dep.PublicBox.new(\"x\", 1)\nlet _ = b.raw() }\n",
+        "import dep\nfn main() { let _ = dep.PublicBox.PKG_CAP }\n",
+        "import dep\nfn main() { let _ = dep.PublicBox.SECRET_CAP }\n",
+        "import dep\nfn main() { let _ = dep.twice!(5) }\n",
+        "import dep.{twice}\nfn main() { let _ = twice!(5) }\n",
+    ] {
+        let err = run_cross_pkg(bad_src).unwrap_err();
+        assert_eq!(err.code, "SHK-N004", "{bad_src}: {}", err.message);
+    }
+
+    // Unsupported visibility scope and pub(pkg) on trait-impl members give SHK-P001.
+    let bad_vis = shiki_syntax::parse("pub(super) fn f() {}").unwrap_err();
+    assert_eq!(bad_vis.code, "SHK-P001");
+    assert!(bad_vis.message.contains("pub(pkg)"), "{}", bad_vis.message);
+    let bad_trait_member = shiki_syntax::parse(
+        "trait T { fn f(self: Self) -> Int }\nstruct S {}\nimpl T for S { pub(pkg) fn f(self: Self) -> Int { 1 } }\n",
+    )
+    .unwrap_err();
+    assert_eq!(bad_trait_member.code, "SHK-P001");
+    assert!(
+        bad_trait_member
+            .message
+            .contains("inherits the visibility of its trait"),
+        "{}",
+        bad_trait_member.message
+    );
+}

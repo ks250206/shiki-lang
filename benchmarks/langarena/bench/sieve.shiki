@@ -1,0 +1,41 @@
+module bench.sieve
+
+import bench.helper as h
+
+pub struct Sieve { limit: Int, result: Int }
+
+pub fn prepare(cfg: h.Config, r: Cell[Int]) -> Sieve effects { State } {
+  Sieve { limit: cfg.limit.unwrap(), result: 0 }
+}
+
+impl h.Bench for Sieve {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let lim = self.limit
+    let mut primes = h.filled(lim + 1, 1)
+    primes[0] = 0
+    primes[1] = 0
+    let sqrt_limit = lim.to_f64().sqrt().to_int().unwrap()
+    for p in 2..=sqrt_limit {
+      if primes[p] == 1 {
+        let mut multiple = p * p
+        while multiple <= lim {
+          primes[multiple] = 0
+          multiple += p
+        }
+      }
+    }
+    let mut last_prime = 2
+    let mut count = 1
+    let mut n = 3
+    while n <= lim {
+      if primes[n] == 1 {
+        last_prime = n
+        count += 1
+      }
+      n += 2
+    }
+    Sieve { limit: self.limit, result: h.u32(self.result + last_prime + count) }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}

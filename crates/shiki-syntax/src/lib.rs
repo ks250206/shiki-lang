@@ -138,6 +138,28 @@ pub struct Program {
     /// the module exports `member` (#252): the span of the variable and a
     /// note for a diagnostic about the access.
     pub shadowed: Vec<(Span, String)>,
+    /// Spans of declarations and struct fields marked `pub(pkg)`.
+    pub package_visible: std::collections::HashSet<Span>,
+    /// Package ID that each source file belongs to (0 = entry package).
+    pub file_packages: std::collections::HashMap<usize, usize>,
+}
+
+/// Effective visibility of a declaration across module and package boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Visibility {
+    Private,
+    Package,
+    Public,
+}
+
+impl Visibility {
+    pub(crate) fn visible_to(self, same_package: bool) -> bool {
+        match self {
+            Self::Public => true,
+            Self::Package => same_package,
+            Self::Private => false,
+        }
+    }
 }
 
 /// `const NAME: Type = expr` evaluated at compile time (ADR 0099).

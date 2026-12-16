@@ -736,6 +736,80 @@ fn main() { assert exercise().unwrap_or(false) }
 }
 
 #[test]
+fn flat_async_routes_and_fallible_middleware_work_with_question_mark() {
+    let source = r#"
+import std.http
+
+fn require_token(req: http.Request) -> Result[String, String] {
+  match http.header(req.headers, "x-token") {
+    Some(tok) => Ok(tok),
+    None => Err("missing header"),
+  }
+}
+
+async fn get_health(req: http.Request) -> Result[http.Response, String] effects { Async } {
+  http.text(200, "healthy")
+}
+
+async fn get_item(req: http.Request, params: Array[(String, String)]) -> Result[http.Response, String] effects { Async } {
+  http.text(200, "item:" + params[0].1)
+}
+
+async fn router(req: http.Request) -> Result[http.Response, String] effects { Async } {
+  if let Some(res) = (await http.try_route_async(req, "GET", "/health", get_health))? {
+    return Ok(res)
+  }
+  if let Some(res) = (await http.try_route_params_async(req, "GET", "/items/{id}", get_item))? {
+    return Ok(res)
+  }
+  Ok(http.empty(404))
+}
+
+async fn auth(req: http.Request) -> Result[http.Middleware, String] effects { Async } {
+  if http.matches(req, "GET", "/health") {
+    return Ok(http.Middleware.Continue(req))
+  }
+  let token = require_token(req)?
+  if token != "secret" {
+    return Ok(http.Middleware.Respond(http.text(401, "unauthorized")?))
+  }
+  Ok(http.Middleware.Continue(req))
+}
+
+async fn add_tag(req: http.Request, res: http.Response) -> Result[http.Response, String] effects { Async } {
+  Ok(http.with_header(res, "x-handled", "yes"))
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let r1 = (await http.try_wrap_async(http.request("GET", "/health?v=1"), auth, router, add_tag))?
+  let r2 = await http.try_wrap_async(http.request("GET", "/items/42"), auth, router, add_tag)
+  let r3 = (await http.try_wrap_async(
+    http.with_request_header(http.request("GET", "/items/42"), "x-token", "wrong"),
+    auth, router, add_tag))?
+  let r4 = (await http.try_wrap_async(
+    http.with_request_header(http.request("GET", "/items/42"), "x-token", "secret"),
+    auth, router, add_tag))?
+  let r5 = (await http.try_wrap_async(
+    http.request("GET", "/missing"),
+    http.pass, router, http.keep))?
+  let r6 = (await http.try_wrap_async(
+    http.request("GET", "/other/%zz"),
+    http.pass, router, http.keep))?
+  println((r1.status, http.header(r1.headers, "x-handled")))
+  println(r2)
+  println((r3.status, http.header(r3.headers, "x-handled")))
+  println((r4.status, http.header(r4.headers, "x-handled")))
+  println((r5.status, r6.status))
+  Ok(())
+}
+"#;
+    assert_eq!(
+        run(source, &Policy::default()),
+        "(200, Some(\"yes\"))\nErr(\"missing header\")\n(401, Some(\"yes\"))\n(200, Some(\"yes\"))\n(404, 404)\n"
+    );
+}
+
+#[test]
 fn bounded_form_decoding_preserves_multipart_bytes_and_repeated_fields() {
     run(
         r#"import std.http

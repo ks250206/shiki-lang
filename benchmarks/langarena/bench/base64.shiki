@@ -1,0 +1,45 @@
+module bench.base64
+
+import bench.helper as h
+import std.bytes
+
+pub struct Encode { data: Array[Int], str2: String, result: Int }
+
+pub fn prepare_encode(cfg: h.Config, r: Cell[Int]) -> Encode effects { State } {
+  let n = cfg.size.unwrap()
+  Encode { data: bytes.utf8("a".repeat(n)).unwrap(), str2: "", result: 0 }
+}
+
+impl h.Bench for Encode {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let str2 = bytes.base64(self.data).unwrap()
+    Encode { data: self.data, str2: str2, result: h.u32(self.result + str2.byte_len()) }
+  }
+
+  fn checksum(self: Self) -> Int {
+    let head = bytes.from_utf8(self.data.take(4)).unwrap()
+    h.checksum_str("encode " + head + "... to " + prefix(self.str2, 4) + "...: " + self.result.to_string())
+  }
+}
+
+pub struct Decode { str2: String, data: Array[Int], result: Int }
+
+pub fn prepare_decode(cfg: h.Config, r: Cell[Int]) -> Decode effects { State } {
+  let n = cfg.size.unwrap()
+  let str2 = bytes.base64(bytes.utf8("a".repeat(n)).unwrap()).unwrap()
+  Decode { str2: str2, data: [], result: 0 }
+}
+
+impl h.Bench for Decode {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let data = bytes.from_base64(self.str2).unwrap()
+    Decode { str2: self.str2, data: data, result: h.u32(self.result + data.len()) }
+  }
+
+  fn checksum(self: Self) -> Int {
+    let head = bytes.from_utf8(self.data.take(4)).unwrap()
+    h.checksum_str("decode " + prefix(self.str2, 4) + "... to " + head + "...: " + self.result.to_string())
+  }
+}
+
+fn prefix(s: String, n: Int) -> String { s.substring(0, n.min(s.len())).unwrap() }

@@ -1,0 +1,42 @@
+module bench.words
+
+import bench.helper as h
+
+pub struct Words { text: String, checksum_val: Int }
+
+pub fn prepare(cfg: h.Config, r: Cell[Int]) -> Words effects { State } {
+  let words = cfg.words.unwrap()
+  let word_len = cfg.word_len.unwrap()
+  let chars = "abcdefghijklmnopqrstuvwxyz".chars().collect()
+  let mut buf: Array[Char] = []
+  for i in 0..<words {
+    let length = h.next_int(r, word_len) + h.next_int(r, 3) + 3
+    for j in 0..<length {
+      buf = buf.push(chars[h.next_int(r, chars.len())])
+    }
+    if i < words - 1 { buf = buf.push(' ') }
+  }
+  Words { text: buf.iter().collect_string(), checksum_val: 0 }
+}
+
+impl h.Bench for Words {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let mut frequencies: Map[String, Int] = Map.new()
+    for word in self.text.split_whitespace() {
+      frequencies = frequencies.upsert(word, 1, fn(c: Int) { c + 1 })
+    }
+    let mut max_word = ""
+    let mut max_count = 0
+    for (word, count) in frequencies.entries() {
+      if count > max_count {
+        max_count = count
+        max_word = word
+      }
+    }
+    let freq_size = frequencies.len()
+    let word_checksum = h.checksum_str(max_word)
+    Words { text: self.text, checksum_val: h.u32(self.checksum_val + max_count + word_checksum + freq_size) }
+  }
+
+  fn checksum(self: Self) -> Int { self.checksum_val }
+}

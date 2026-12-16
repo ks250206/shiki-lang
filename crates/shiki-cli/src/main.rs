@@ -1029,8 +1029,7 @@ fn command() -> ExitCode {
                 &tests,
             ) {
                 Err(d) => {
-                    let (path, source) = &sources[d.span.file];
-                    let _ = report(path, source, d, json);
+                    let _ = report_project_diagnostic(&project, &sources, d, json);
                 }
                 // A successful check prints nothing else to show it ran.
                 Ok(code) if *cmd == "check" && !json && code == ExitCode::SUCCESS => {
@@ -1064,12 +1063,23 @@ fn command() -> ExitCode {
         &tests,
     ) {
         Ok(code) => code,
-        Err(mut d) => {
-            d.message = project.user_names(&d.message);
-            let (path, source) = &sources[d.span.file];
-            report(path, source, d, json)
+        Err(d) => report_project_diagnostic(&project, &sources, d, json),
+    }
+}
+
+fn report_project_diagnostic(
+    project: &Project,
+    sources: &[(String, String)],
+    mut d: Diagnostic,
+    json: bool,
+) -> ExitCode {
+    d.message = project.user_names(&d.message);
+    if let Some(bt) = &mut d.backtrace {
+        for frame in &mut bt.frames {
+            frame.function = project.user_names(&frame.function);
         }
     }
+    report_with_sources(sources, d, json)
 }
 
 /// The first output line of `program args`, when it runs successfully.
@@ -1462,13 +1472,129 @@ fn standard_caller(
     d
 }
 
+/// Whether human-readable runtime traps show a call stack backtrace:
+/// `SHIKI_BACKTRACE=1|always|full` or `0|never` decides, otherwise only when
+/// standard error is a terminal, matching [`excerpts`].
+fn backtrace_mode() -> BacktraceMode {
+    static MODE: std::sync::OnceLock<BacktraceMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match env::var("SHIKI_BACKTRACE").as_deref() {
+        Ok("full") => BacktraceMode::Full,
+        Ok("1" | "always") => BacktraceMode::Explicit,
+        Ok("0" | "never") => BacktraceMode::Off,
+        _ => {
+            use std::io::IsTerminal;
+            if io::stderr().is_terminal() {
+                BacktraceMode::Terminal
+            } else {
+                BacktraceMode::Off
+            }
+        }
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BacktraceMode {
+    Off,
+    Terminal,
+    Explicit,
+    Full,
+}
+
 fn report(path: &str, source: &str, d: Diagnostic, json: bool) -> ExitCode {
     report_in(path, &Lines::new(source), d, json)
 }
 
 /// [`report`] with the line starts of the source, shared by every
 /// diagnostic in it.
-fn report_in(path: &str, lines: &Lines<'_>, mut d: Diagnostic, json: bool) -> ExitCode {
+fn report_in(path: &str, lines: &Lines<'_>, d: Diagnostic, json: bool) -> ExitCode {
+    report_inner(path, lines, None, d, json)
+}
+
+fn report_with_sources(sources: &[(String, String)], d: Diagnostic, json: bool) -> ExitCode {
+    let (path, source) = &sources[d.span.file];
+    report_inner(path, &Lines::new(source), Some(sources), d, json)
+}
+
+fn frame_location(
+    path: &str,
+    source: &str,
+    sources: Option<&[(String, String)]>,
+    span: Span,
+) -> (String, usize, usize) {
+    let (fpath, fsource) = sources
+        .and_then(|all| all.get(span.file))
+        .map_or((path, source), |(p, s)| (p.as_str(), s.as_str()));
+    let fmod = bundled_module(fpath, fsource).map(|m| format!("<{m}>"));
+    let display_path = fmod.unwrap_or_else(|| fpath.to_owned());
+    let (line, col) = line_column(fsource, span.start);
+    (display_path, line, col)
+}
+
+pub(crate) fn attach_backtrace_json(
+    value: &mut serde_json::Value,
+    path: &str,
+    source: &str,
+    sources: Option<&[(String, String)]>,
+    d: &Diagnostic,
+) {
+    if matches!(
+        backtrace_mode(),
+        BacktraceMode::Explicit | BacktraceMode::Full
+    ) && let Some(bt) = &d.backtrace
+        && !bt.frames.is_empty()
+    {
+        let frames: Vec<serde_json::Value> = bt
+            .frames
+            .iter()
+            .map(|f| {
+                let (fpath, line, col) = frame_location(path, source, sources, f.span);
+                json!({
+                    "function": f.function,
+                    "file": fpath,
+                    "line": line,
+                    "column": col,
+                })
+            })
+            .collect();
+        value["backtrace"] = json!(frames);
+        if bt.omitted > 0 {
+            value["backtraceOmitted"] = json!(bt.omitted);
+        }
+    }
+}
+
+pub(crate) fn print_backtrace_text(
+    path: &str,
+    source: &str,
+    sources: Option<&[(String, String)]>,
+    d: &Diagnostic,
+) {
+    if let Some(bt) = &d.backtrace {
+        let show_trace = match backtrace_mode() {
+            BacktraceMode::Off => false,
+            BacktraceMode::Full => !bt.frames.is_empty(),
+            BacktraceMode::Terminal | BacktraceMode::Explicit => bt.frames.len() > 1,
+        };
+        if show_trace {
+            eprintln!("stack backtrace:");
+            for (i, frame) in bt.frames.iter().enumerate() {
+                let (fpath, fline, fcol) = frame_location(path, source, sources, frame.span);
+                eprintln!("  {i}: {} at {fpath}:{fline}:{fcol}", frame.function);
+            }
+            if bt.omitted > 0 {
+                eprintln!("  ... {} more frame(s) omitted", bt.omitted);
+            }
+        }
+    }
+}
+
+fn report_inner(
+    path: &str,
+    lines: &Lines<'_>,
+    sources: Option<&[(String, String)]>,
+    mut d: Diagnostic,
+    json: bool,
+) -> ExitCode {
     let source = lines.text;
     // A bundled standard module is named as such, not by a path under
     // src/ that does not exist (#250).
@@ -1482,7 +1608,9 @@ fn report_in(path: &str, lines: &Lines<'_>, mut d: Diagnostic, json: bool) -> Ex
         d.message = format!("{}; {hint}", d.message);
     }
     if json {
-        eprintln!("{}", located_json_in(path, lines, &d));
+        let mut value = located_json_in(path, lines, &d);
+        attach_backtrace_json(&mut value, path, source, sources, &d);
+        eprintln!("{value}");
     } else if source.is_empty() && d.span == Span::default() || d.span.is_synthetic() {
         // A manifest, lock, policy or directory: no source position. Nor
         // has generated code that no record claims (ADR 0108): a line
@@ -1496,6 +1624,7 @@ fn report_in(path: &str, lines: &Lines<'_>, mut d: Diagnostic, json: bool) -> Ex
             d.message,
             excerpt_in(lines, d.span)
         );
+        print_backtrace_text(path, source, sources, &d);
     }
     ExitCode::FAILURE
 }
@@ -2007,7 +2136,43 @@ fn execute(
     let result = load(project, sources);
     if all {
         let mut status = ExitCode::SUCCESS;
-        for mut d in collect_diagnostics(result, sources) {
+        let mut diags = Vec::new();
+        #[cfg(not(target_family = "wasm"))]
+        if cmd == "check"
+            && let Some(p) = policy_file
+        {
+            let policy = match load_policy_for_check(p) {
+                Ok(policy) => Some(policy),
+                Err(d) => {
+                    status = report(p, "", d, json);
+                    None
+                }
+            };
+            // Policy checks require a type-checked program; when parsing or
+            // type checking fails, still report any SHK-I005 policy load error
+            // above alongside the program diagnostics, and skip DB call checks.
+            match result {
+                Ok(program) => match shiki_interpreter::check(&program) {
+                    Ok(checked) => {
+                        if let Some(policy) = policy {
+                            for mut d in policy.check_databases_all(&checked) {
+                                d.span = program.origin(d.span);
+                                diags.push(d);
+                            }
+                        }
+                    }
+                    Err(_) => diags = shiki_interpreter::diagnostics(&program),
+                },
+                Err(d) => diags = collect_diagnostics(Err(d), sources),
+            }
+        } else {
+            diags = collect_diagnostics(result, sources);
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            diags = collect_diagnostics(result, sources);
+        }
+        for mut d in diags {
             d.message = project.user_names(&d.message);
             let (path, source) = &sources[d.span.file];
             status = report(path, source, d, json);
@@ -2019,6 +2184,11 @@ fn execute(
     // reported where the text is.
     let located = |mut d: Diagnostic| {
         d.span = program.origin(d.span);
+        if let Some(bt) = &mut d.backtrace {
+            for frame in &mut bt.frames {
+                frame.span = program.origin(frame.span);
+            }
+        }
         d
     };
     #[cfg(not(target_family = "wasm"))]
@@ -2266,23 +2436,27 @@ fn execute(
         // The program's Db calls against the policy's databases (ADR 0210).
         #[cfg(not(target_family = "wasm"))]
         "check" if let Some(p) = policy_file => {
-            let policy = match shiki_interpreter::Policy::load(p) {
+            let policy = match load_policy_for_check(p) {
                 Ok(policy) => policy,
-                Err(e) => {
-                    let what = if Path::new(p).is_file() {
-                        "invalid policy"
-                    } else {
-                        "cannot read policy"
-                    };
-                    let d = Diagnostic::new("SHK-I005", Span::default(), format!("{what}: {e}"));
-                    return Ok(report(p, "", d, json));
-                }
+                Err(d) => return Ok(report(p, "", d, json)),
             };
             policy.check_databases(&checked).map_err(located)?;
         }
         _ => {}
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn load_policy_for_check(p: &str) -> Fallible<shiki_interpreter::Policy> {
+    shiki_interpreter::Policy::load(p).map_err(|e| {
+        let what = if Path::new(p).is_file() {
+            "invalid policy"
+        } else {
+            "cannot read policy"
+        };
+        Diagnostic::new("SHK-I005", Span::default(), format!("{what}: {e}"))
+    })
 }
 
 #[cfg(not(target_family = "wasm"))]

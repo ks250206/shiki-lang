@@ -583,7 +583,7 @@ fn infer_program<'a>(
                 globals: &globals,
                 result: sig.result.clone(),
                 scope: TypeScope::signature(sig),
-                bounds: sig.bounds,
+                bounds: &sig.bounds,
                 closures: vec![],
                 captures: &mut captures,
                 comparisons: vec![],
@@ -755,7 +755,7 @@ fn infer_program<'a>(
             // Function values can be constrained by a later call or annotation.
             for (ty, bound, span) in &checker.inf.obligations {
                 let ty = checker.inf.resolve(ty);
-                if !globals.implements(&ty, bound, &f.bounds) {
+                if !globals.implements(&ty, bound, &sig.bounds) {
                     return Err(unsatisfied(&ty, bound, *span));
                 }
                 if let Some((value, interface, other)) = globals.indistinct(&ty, bound) {
@@ -822,13 +822,13 @@ fn infer_program<'a>(
             }
             for (span, key) in checker.heap_keys {
                 let key = checker.inf.resolve(&key);
-                if !key.ambiguous() && !globals.ordered(&key, sig.bounds) {
+                if !key.ambiguous() && !globals.ordered(&key, &sig.bounds) {
                     return Err(unordered(span, "a binary heap", &key));
                 }
             }
             for (span, op, key) in checker.ordered_keys {
                 let key = checker.inf.resolve(&key);
-                if !key.ambiguous() && !globals.ordered(&key, sig.bounds) {
+                if !key.ambiguous() && !globals.ordered(&key, &sig.bounds) {
                     return Err(unordered(span, &format!("'{op}'"), &key));
                 }
             }
@@ -841,7 +841,7 @@ fn infer_program<'a>(
                 if sorted {
                     key.check_key(span)?;
                 } else {
-                    globals.check_key(&key, sig.bounds, span)?;
+                    globals.check_key(&key, &sig.bounds, span)?;
                 }
             }
             for (span, key, container) in checker.enum_sites {
@@ -871,7 +871,7 @@ fn infer_program<'a>(
                     ));
                 }
                 if !globals.equatable(&ty, &mut HashSet::new())
-                    && !(globals.standard("Eq") && globals.implements(&ty, "Eq", sig.bounds))
+                    && !(globals.standard("Eq") && globals.implements(&ty, "Eq", &sig.bounds))
                 {
                     return Err(invalid(span, "equality", &ty));
                 }
@@ -1875,7 +1875,7 @@ struct Checker<'a> {
     /// Json, Toml and Yaml calls in a function with a `Codec` bound, as
     /// (call, data type): each passes the witness of its data type as a
     /// last argument (ADR 0204).
-    generic_codecs: Vec<(Name, Ty)>,
+    generic_codecs: Vec<(Name, Ty, Vec<Span>)>,
     identities: &'a mut HashMap<Span, Literal>,
     // The width of every unsuffixed integer literal: None keeps Int, a
     // fixed width comes from the expected type (`let b: U8 = 200`).
@@ -2661,7 +2661,7 @@ impl Checker<'_> {
         };
         if self
             .globals
-            .qualified_members(&owner, &name.text)
+            .qualified_members_for(ty, &owner, &name.text, self.bounds)
             .is_empty()
             || builtin_inherent(ty, &name.text)
         {
@@ -2671,11 +2671,20 @@ impl Checker<'_> {
             return Ok(None);
         };
         let globals = self.globals;
-        let Some(sig) = globals.methods.get(&owner).and_then(|m| m.get(&q)) else {
+        let Some(sig) = globals
+            .methods
+            .get(&owner)
+            .and_then(|m| m.get(&q))
+            .or_else(|| globals.methods.get("*").and_then(|m| m.get(&q)))
+        else {
             return Ok(None);
         };
         self.ghost_reference(name, sig.function, false)?;
-        if !sig.exported && !globals.same_module(sig.function.name.span, name.span) {
+        let visible = match q.split_once('#') {
+            Some((_, interface)) => globals.trait_visible(interface, name.span),
+            None => globals.item_visible(sig.exported, sig.function.name.span, name.span),
+        };
+        if !visible {
             return Err(Diagnostic::new(
                 "SHK-N004",
                 name.span,
@@ -2718,7 +2727,9 @@ impl Checker<'_> {
         };
         let record = record.as_str();
         let arguments = arguments.as_slice();
-        let candidates = self.globals.qualified_members(record, &name.text);
+        let candidates =
+            self.globals
+                .qualified_members_for(receiver, record, &name.text, self.bounds);
         match candidates.as_slice() {
             [] => return Ok(None),
             [(_, q)] => return Ok(Some(q.clone())),
@@ -2733,30 +2744,35 @@ impl Checker<'_> {
                 .filter(|(_, q)| {
                     // The impl's parameters take the receiver's arguments
                     // (`(Int, Box[X])` is `(Int, Box[Bool])` on a Box[Bool]).
-                    self.globals.methods[record].get(q).is_some_and(|sig| {
-                        let impl_args: HashMap<&str, &Ty> = sig
-                            .generics
-                            .iter()
-                            .map(|g| g.text.as_str())
-                            .zip(arguments)
-                            .collect();
-                        let result = sig.result.substitute(&mut |leaf| match leaf {
-                            Ty::Param(n) | Ty::ConstParam(n) => {
-                                impl_args.get(n.as_str()).map(|t| self.inf.resolve(t))
-                            }
-                            _ => None,
-                        });
-                        // The method's own type parameters (`fn conv[U]`)
-                        // take whatever the expected type has there.
-                        let own: Vec<&str> = sig
-                            .generics
-                            .iter()
-                            .skip(arguments.len())
-                            .map(|g| g.text.as_str())
-                            .chain(sig.own.iter().map(String::as_str))
-                            .collect();
-                        self.result_fits(&result, &expected, &own)
-                    })
+                    self.globals
+                        .methods
+                        .get(record)
+                        .and_then(|m| m.get(q))
+                        .or_else(|| self.globals.methods.get("*").and_then(|m| m.get(q)))
+                        .is_some_and(|sig| {
+                            let impl_args: HashMap<&str, &Ty> = sig
+                                .generics
+                                .iter()
+                                .map(|g| g.text.as_str())
+                                .zip(arguments)
+                                .collect();
+                            let result = sig.result.substitute(&mut |leaf| match leaf {
+                                Ty::Param(n) | Ty::ConstParam(n) => {
+                                    impl_args.get(n.as_str()).map(|t| self.inf.resolve(t))
+                                }
+                                _ => None,
+                            });
+                            // The method's own type parameters (`fn conv[U]`)
+                            // take whatever the expected type has there.
+                            let own: Vec<&str> = sig
+                                .generics
+                                .iter()
+                                .skip(arguments.len())
+                                .map(|g| g.text.as_str())
+                                .chain(sig.own.iter().map(String::as_str))
+                                .collect();
+                            self.result_fits(&result, &expected, &own)
+                        })
                 })
                 .collect();
             if let [(_, q)] = fitting.as_slice() {
@@ -3203,9 +3219,10 @@ impl Checker<'_> {
             // its module implements for it (ADR 0174).
             _ if matches!(source, Ty::Named(..) | Ty::Param(_))
                 || !self.globals.standard(name)
-                    && trait_owner(&source).is_some_and(|(owner, _)| {
-                        self.globals.implementations(&owner).any(|t| t == name)
-                    }) =>
+                    && (self.globals.blankets.contains_key(name)
+                        || trait_owner(&source).is_some_and(|(owner, _)| {
+                            self.globals.implementations(&owner).any(|t| t == name)
+                        })) =>
             {
                 self.inf
                     .obligations
@@ -3837,6 +3854,11 @@ impl Checker<'_> {
                 format!(
                     "; declare it on the closure: {keyword}(...) effects {{ {other}{effect} }} {{ ... }}"
                 )
+            } else if self.function.starts_with("@const#") || self.function.contains("@@const#") {
+                format!(
+                    "; associated constant {} cannot perform effects",
+                    display_name(self.function)
+                )
             } else {
                 let name = display_name(self.function);
                 let name = name.rsplit("::").next().unwrap_or(&name).to_owned();
@@ -3972,6 +3994,15 @@ impl Checker<'_> {
                 return Err(expected());
             }
             self.definitions.insert(n.span, sig.function.name.span);
+            if traits::has_witness(sig.function) {
+                return self.witnessed_task_call(
+                    n,
+                    sig,
+                    args,
+                    handlers,
+                    Some((traits::site(expr), expr.span)),
+                );
+            }
             let ty = self.instantiate_call(n, sig)?;
             return self.apply_task(n, ty, args, handlers);
         }
@@ -5043,11 +5074,7 @@ impl Checker<'_> {
             return Ok(if ty == Ty::Never { Ty::Never } else { Ty::Unit });
         }
         if let Some(sig) = sig
-            && sig
-                .function
-                .params
-                .iter()
-                .any(|(p, _)| p.text.starts_with('@'))
+            && traits::has_witness(sig.function)
         {
             self.ghost_reference(name, sig.function, false)?;
             self.definitions.insert(name.span, sig.function.name.span);
@@ -5486,7 +5513,11 @@ impl Checker<'_> {
                     true => Some(name.text.clone()),
                     false => self.qualified_choice(&resolved, name, hint)?,
                 };
-                key.and_then(|k| methods.and_then(|m| m.get(&k)))
+                key.and_then(|k| {
+                    methods
+                        .and_then(|m| m.get(&k))
+                        .or_else(|| self.globals.methods.get("*").and_then(|m| m.get(&k)))
+                })
             }
             // A source trait's method on a built-in type (ADR 0174).
             other if !builtin_inherent(other, &name.text) => {
@@ -5494,9 +5525,12 @@ impl Checker<'_> {
                     trait_owner(other),
                     self.qualified_choice(other, name, hint)?,
                 ) {
-                    (Some((owner, _)), Some(key)) => {
-                        self.globals.methods.get(&owner).and_then(|m| m.get(&key))
-                    }
+                    (Some((owner, _)), Some(key)) => self
+                        .globals
+                        .methods
+                        .get(&owner)
+                        .and_then(|m| m.get(&key))
+                        .or_else(|| self.globals.methods.get("*").and_then(|m| m.get(&key))),
                     _ => None,
                 }
             }
@@ -5759,16 +5793,33 @@ impl Checker<'_> {
                         None => name.text.clone(),
                     },
                 };
-                if let Some(sig) = self.globals.methods.get(record).and_then(|m| m.get(&key)) {
+                if let Some(sig) = self
+                    .globals
+                    .methods
+                    .get(record)
+                    .and_then(|m| m.get(&key))
+                    .or_else(|| self.globals.methods.get("*").and_then(|m| m.get(&key)))
+                {
                     self.ghost_reference(name, sig.function, false)?;
                     // A private method is visible in the module of its type
                     // and in the module of the impl that declares it (a
                     // private trait implemented for another module's type,
-                    // ADR 0174).
-                    if !sig.exported
-                        && !self.globals.owns(record, name.span)
-                        && !self.globals.same_module(sig.function.name.span, name.span)
-                    {
+                    // ADR 0174). A trait method inherits its trait's
+                    // visibility (including `pub(pkg)`).
+                    let visible = match key.split_once('#') {
+                        Some((_, interface)) => {
+                            self.globals.trait_visible(interface, name.span)
+                                || self.globals.owns(record, name.span)
+                        }
+                        None => {
+                            self.globals.item_visible(
+                                sig.exported,
+                                sig.function.name.span,
+                                name.span,
+                            ) || self.globals.owns(record, name.span)
+                        }
+                    };
+                    if !visible {
                         return Err(Diagnostic::new(
                             "SHK-N004",
                             name.span,
@@ -5792,7 +5843,7 @@ impl Checker<'_> {
                 }
             }
             Ty::Param(param) => {
-                let candidates: Vec<(&str, &Requirement)> = self
+                let mut candidates: Vec<(&str, &Requirement)> = self
                     .bounds
                     .iter()
                     .filter(|(p, _)| p.text == *param)
@@ -5802,6 +5853,28 @@ impl Checker<'_> {
                     })
                     .filter(|(_, req)| req.receiver)
                     .collect();
+                // Also resolve methods from blanket impls whose bounds this
+                // type parameter already satisfies (e.g., `fn f[T: Show](x: T)`
+                // calling a blanket `impl[U: Show] Banner for U` method).
+                let mut blanket_names: Vec<&str> =
+                    self.globals.blankets.keys().map(String::as_str).collect();
+                blanket_names.sort_unstable();
+                for trait_name in blanket_names {
+                    if candidates.iter().any(|(t, _)| *t == trait_name) {
+                        continue;
+                    }
+                    if let Some(req) = self
+                        .globals
+                        .traits
+                        .get(trait_name)
+                        .and_then(|t| t.methods.get(&name.text))
+                        && req.receiver
+                        && self.globals.trait_visible(trait_name, name.span)
+                        && self.globals.implements(&ty, trait_name, self.bounds)
+                    {
+                        candidates.push((trait_name, req));
+                    }
+                }
                 let chosen = match candidates.as_slice() {
                     [] => None,
                     [one] => Some(*one),
@@ -6952,6 +7025,11 @@ impl Checker<'_> {
                     self.definitions.insert(n.span, *span);
                     ty.clone()
                 }
+                None if n.text.contains("@@const#")
+                    && self.globals.functions.contains_key(&n.text) =>
+                {
+                    self.associated_const_call(n, hint.as_ref(), Some((traits::site(expr), span)))?
+                }
                 None if self.globals.functions.contains_key(&n.text) => {
                     let sig = &self.globals.functions[&n.text];
                     if !sig.function.asynchronous
@@ -6988,6 +7066,14 @@ impl Checker<'_> {
                 None if matches!(n.text.as_str(), "F64.PI" | "F64.E") => Ty::F64,
                 None if let Some(limit) = shiki_syntax::float_limit(&n.text) => Ty::of(&limit),
                 None if let Some(x) = self.globals.fixed_limit(&n.text) => Ty::Fixed(x.width()),
+                None if let Some(ty) = self.associated_const_var(
+                    n,
+                    hint.as_ref(),
+                    Some((traits::site(expr), span)),
+                )? =>
+                {
+                    ty
+                }
                 None => {
                     let (owner, fields) = self
                         .globals
@@ -7368,19 +7454,30 @@ impl Checker<'_> {
                 }
             }
             Field(base, field) => {
-                if let Var(n) = &base.kind
-                    && self.copyable_field(n, field)
+                if let Var(owner) = &base.kind
+                    && let Some(ty) = self.associated_const(
+                        owner,
+                        field,
+                        hint.as_ref(),
+                        Some((traits::site(expr), span)),
+                    )?
                 {
-                    self.peek = Some(n.span);
+                    ty
+                } else {
+                    if let Var(n) = &base.kind
+                        && self.copyable_field(n, field)
+                    {
+                        self.peek = Some(n.span);
+                    }
+                    let ty = self.expr(base).map_err(|d| self.module_hint(d, expr));
+                    self.peek = None;
+                    let ty = ty?;
+                    let field_ty = self
+                        .field_type(&ty, field)
+                        .map_err(|d| self.module_hint(d, expr))?;
+                    self.field_reference(&ty, field, &field_ty);
+                    field_ty
                 }
-                let ty = self.expr(base).map_err(|d| self.module_hint(d, expr));
-                self.peek = None;
-                let ty = ty?;
-                let field_ty = self
-                    .field_type(&ty, field)
-                    .map_err(|d| self.module_hint(d, expr))?;
-                self.field_reference(&ty, field, &field_ty);
-                field_ty
             }
             Unary(op, v) if op == "yield" => {
                 let Some(expected) = item else {

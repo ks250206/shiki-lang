@@ -503,12 +503,13 @@ pub(super) fn auto_defaults(
 /// function bounded by one of them receives a hidden witness argument per
 /// such type parameter: a type descriptor string, named `@T` after the
 /// parameter, that a static call such as `T.default()` dispatches on.
-pub const STATIC_BOUNDS: &[&str] = &["Default", "Parse", "Codec"];
+pub const STATIC_BOUNDS: &[&str] = &["Default", "Parse", "Codec", "From", "TryFrom"];
 
 /// Standard operator traits. A synchronous generic function bounded by one
 /// of them also receives the witness of the bounded parameter, so that a
 /// fixed-width integer argument keeps its width's overflow rule inside the
-/// generic body (ADR 0163). An async function cannot take a witness.
+/// generic body (ADR 0163). Async functions with only operator bounds stay
+/// witness-free so they can still be passed directly as async callbacks.
 pub const OPERATOR_BOUNDS: &[&str] = &["Add", "Sub", "Mul", "Div", "Rem", "Neg"];
 
 /// The traits of a module whose bounds need a witness: those that declare
