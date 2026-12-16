@@ -512,3 +512,68 @@ fn decrease(value: i64, previous: Option<i64>, s: Span) -> Fallible<i64> {
     }
     Ok(value)
 }
+// Command-line arguments, standard error and the exit status of native
+// programs (ADR 0209). The interpreter's messages and limits.
+mod cli {
+    use super::*;
+
+    /// The status of the first `Cli.exit`. The trap it raises unwinds the
+    /// program, running its `defer` blocks, and `fail` then exits with it.
+    pub(crate) static STATUS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+
+    /// The program's own arguments: those after a leading `--policy FILE`
+    /// and one `--`, as `shiki run --target native FILE -- ARG...` passes them.
+    fn arguments() -> Vec<String> {
+        let mut args: Vec<String> = std::env::args_os()
+            .skip(1)
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        if args.first().is_some_and(|a| a == "--policy") {
+            args.drain(..args.len().min(2));
+        }
+        if args.first().is_some_and(|a| a == "--") {
+            args.remove(0);
+        }
+        args
+    }
+
+    pub(crate) fn host(name: &str, args: Vec<V>, span: Span) -> portable::Job<'static> {
+        let name = name.to_owned();
+        Box::pin(async move {
+            portable::check(span)?;
+            let value = match name.as_str() {
+                "Cli.args" => {
+                    let items = arguments()
+                        .into_iter()
+                        .map(|a| V::Lit(Literal::String(a.into())))
+                        .collect();
+                    V::array(items, span)?
+                }
+                "Cli.stderr" => {
+                    use std::io::Write;
+                    let V::Lit(Literal::String(text)) = &args[0] else {
+                        unreachable!("checked String")
+                    };
+                    if let Err(e) = writeln!(std::io::stderr().lock(), "{text}") {
+                        let message = V::Lit(Literal::String(e.to_string().into()));
+                        return V::variant("Err", vec![message], span);
+                    }
+                    UNIT
+                }
+                "Cli.exit" => {
+                    let code = u8::try_from(args[0].integer()).map_err(|_| {
+                        Diagnostic::new("SHK-R011", span, "exit code must be 0..255")
+                    })?;
+                    STATUS.get_or_init(|| code);
+                    return Err(Diagnostic::new(
+                        "SHK-R011",
+                        span,
+                        format!("CLI requested exit {code}"),
+                    ));
+                }
+                _ => unreachable!("{name} is not a Cli operation"),
+            };
+            V::variant("Ok", vec![value], span)
+        })
+    }
+}

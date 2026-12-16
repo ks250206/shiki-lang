@@ -341,8 +341,8 @@ fn denied_permissions_and_unsupported_run_options_say_what_to_pass() {
     );
     for (args, message) in [
         (
-            vec!["run", file, "--target", "native", "--", "a", "b"],
-            "error: program arguments after -- are only supported by the interpreter and js targets\n",
+            vec!["run", file, "--target", "wasm", "--", "a", "b"],
+            "error: program arguments after -- are only supported by the interpreter, js and native targets\n",
         ),
         (
             vec!["run", file, "--stdin", "--target", "native"],

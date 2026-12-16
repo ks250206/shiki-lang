@@ -269,7 +269,7 @@ impl Checked<'_> {
                 .unwrap();
             }
             for name in &self.runtime {
-                if matches!(*name, "files" | "entropy") {
+                if matches!(*name, "files" | "entropy" | "environment") {
                     continue;
                 }
                 if *name == "cnn" {
@@ -305,6 +305,11 @@ impl Checked<'_> {
         let entropy = self.runtime.contains("entropy");
         if entropy {
             out.push_str(include_str!("entropy.rs.in"));
+        }
+        // The policy's environment variables (ADR 0209).
+        let environment = self.runtime.contains("environment") && !wasm;
+        if environment {
+            out.push_str(include_str!("environment.rs.in"));
         }
         let mut funcs = String::new();
         let mut tasks = String::new();
@@ -469,6 +474,10 @@ fn method(v:V,n:&str,mut a:Vec<V>,d:usize,s:Span)->Eval{{
             r#"
 fn fail(d: Diagnostic) -> ! {
     release_files();
+    // `Cli.exit` unwound the program (ADR 0209).
+    if let Some(code) = cli::STATUS.get() {
+        std::process::exit(i32::from(*code))
+    }
     match shiki_located(d.span.file, d.span.start) {
         Some(at) => eprintln!("{at}: error[{}]: {}", d.code, d.message),
         None => eprintln!(
@@ -493,12 +502,16 @@ fn stack_trap(site: Span) -> ! {
         // The file grants of `--policy FILE`, and the temporary entries the
         // program leaves, removed when it ends (ADR 0183).
         // The random grant of the same policy (ADR 0188).
-        let grant = match (files, entropy) {
-            (true, true) => "host::grant();entropy::grant()",
-            (true, false) => "host::grant()",
-            (false, true) => "entropy::grant()",
-            (false, false) => "",
-        };
+        // The environment grant too (ADR 0209).
+        let grant = [
+            (files, "host::grant();"),
+            (entropy, "entropy::grant();"),
+            (environment, "environment::grant();"),
+        ]
+        .iter()
+        .filter(|(used, _)| *used)
+        .map(|(_, call)| *call)
+        .collect::<String>();
         writeln!(out, "fn grant_files(){{{grant}}}").unwrap();
         if files {
             out.push_str("fn release_files(){host::release()}\n");
@@ -828,6 +841,20 @@ impl Lower<'_> {
                         && !self.locals.contains(name) =>
                 {
                     format!("host::io({name:?},{},{span:?})", self.args(args))
+                }
+                // Arguments, standard error, the exit status and granted
+                // environment variables of native programs (ADR 0209).
+                "Cli.args" | "Cli.stderr" | "Cli.exit" | "Env.get" | "Env.list"
+                    if !self.wasm
+                        && !self.checked.globals.functions.contains_key(name)
+                        && !self.locals.contains(name) =>
+                {
+                    let module = if name.starts_with("Env.") {
+                        "environment"
+                    } else {
+                        "cli"
+                    };
+                    format!("{module}::host({name:?},{},{span:?})", self.args(args))
                 }
                 // File access of native programs (ADR 0183).
                 _ if name.starts_with("Fs.")

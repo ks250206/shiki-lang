@@ -4309,6 +4309,10 @@ impl Checker<'_> {
             if matches!(n.text.as_str(), "Random.bytes" | "Uuid.v4") {
                 self.runtime.insert("entropy");
             }
+            // And read the policy's environment variables (ADR 0209).
+            if matches!(n.text.as_str(), "Env.get" | "Env.list") {
+                self.runtime.insert("environment");
+            }
         }
         self.apply(n, Ty::pure_fn(params, Box::new(fallible(result))), args)
     }

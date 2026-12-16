@@ -516,9 +516,12 @@ fn command() -> ExitCode {
             #[cfg(not(target_family = "wasm"))]
             "--" if positional.first().is_some_and(|cmd| cmd == "run") => {
                 input.args = args.collect();
-                if !matches!(target.as_deref(), None | Some("interpreter" | "js")) {
+                if !matches!(
+                    target.as_deref(),
+                    None | Some("interpreter" | "js" | "native")
+                ) {
                     return usage_error(
-                        "program arguments after -- are only supported by the interpreter and js targets",
+                        "program arguments after -- are only supported by the interpreter, js and native targets",
                     );
                 }
                 break;
@@ -1971,8 +1974,9 @@ fn execute(
             &named,
             json,
             policy_file,
+            &input.args,
         )
-        .map(|_| ExitCode::SUCCESS)
+        .map(ExitCode::from)
         .map_err(located);
         #[cfg(target_family = "wasm")]
         {

@@ -1,0 +1,111 @@
+// `Env.get` and `Env.list` of native programs (ADR 0209): the variables the
+// policy's `environment` names, with the interpreter's checks and messages.
+// The process environment is never enumerated.
+mod environment {
+    use crate::value::Value;
+    use shiki_syntax::{Literal, Span};
+    use std::sync::OnceLock;
+
+    const LIMIT: usize = 65536;
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+
+    fn names(path: &str) -> Result<Vec<String>, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let policy: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        match policy.get("environment") {
+            None => Ok(vec![]),
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .map(|item| match item {
+                    serde_json::Value::String(name) => Ok(name.clone()),
+                    _ => Err("environment: expected an array of strings".into()),
+                })
+                .collect(),
+            Some(_) => Err("environment: expected an array of strings".into()),
+        }
+    }
+
+    /// Read `"environment": [...]` from `program --policy FILE [--]`, as
+    /// the file grants are read. Without it every read is denied, as in
+    /// the interpreter.
+    pub(super) fn grant() {
+        let args: Vec<_> = std::env::args_os().skip(1).take(2).collect();
+        if args.first().and_then(|a| a.to_str()) != Some("--policy") {
+            return;
+        }
+        let Some(path) = args.get(1).and_then(|p| p.to_str()) else {
+            eprintln!("error: missing policy file");
+            std::process::exit(2)
+        };
+        match names(path) {
+            Ok(names) => {
+                let _ = NAMES.set(names);
+            }
+            Err(e) => {
+                eprintln!("error: invalid policy: {e}");
+                std::process::exit(2)
+            }
+        }
+    }
+
+    fn string(s: String) -> Value {
+        Value::Lit(Literal::String(s.into()))
+    }
+
+    // Never include values (even invalid Unicode) in messages.
+    fn read(key: &str) -> Result<Option<String>, String> {
+        if key.is_empty() || key.contains(['=', '\0']) {
+            return Err("invalid environment variable name".into());
+        }
+        match std::env::var(key) {
+            Ok(s) => Ok(Some(s)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(_) => Err("environment value is not UTF-8".into()),
+        }
+    }
+
+    fn call(name: &str, args: &[Value], span: Span) -> Result<Value, String> {
+        let granted = NAMES.get().map_or(&[][..], Vec::as_slice);
+        let built = |r: shiki_syntax::Fallible<Value>| r.map_err(|d| d.message);
+        if name == "Env.get" {
+            let Value::Lit(Literal::String(key)) = &args[0] else {
+                unreachable!("checked String")
+            };
+            if !granted.iter().any(|n| n == &**key) {
+                return Err("permission denied: Env.get".into());
+            }
+            let value = read(key)?;
+            if value.as_ref().is_some_and(|v| v.len() > LIMIT) {
+                return Err("environment value exceeds 64 KiB".into());
+            }
+            let tag = if value.is_some() { "Some" } else { "None" };
+            return built(Value::variant(tag, value.map(string).into_iter().collect(), span));
+        }
+        if granted.is_empty() {
+            return Err("permission denied: Env.list".into());
+        }
+        let mut remaining = LIMIT;
+        let mut items = Vec::new();
+        for key in granted.iter().collect::<std::collections::BTreeSet<_>>() {
+            let Some(value) = read(key)? else { continue };
+            remaining = remaining
+                .checked_sub(key.len() + value.len())
+                .ok_or("environment list exceeds 64 KiB")?;
+            let pair = vec![string(key.clone()), string(value)];
+            items.push(built(Value::variant(shiki_syntax::TUPLE, pair, span))?);
+        }
+        built(Value::array(items, span))
+    }
+
+    pub(super) fn host(name: &str, args: Vec<Value>, span: Span) -> crate::portable::Job<'static> {
+        let name = name.to_owned();
+        Box::pin(async move {
+            crate::portable::check(span)?;
+            match call(&name, &args, span) {
+                Ok(v) => Value::variant("Ok", vec![v], span),
+                Err(e) => Value::variant("Err", vec![string(e)], span),
+            }
+        })
+    }
+}
