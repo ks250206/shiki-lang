@@ -1152,7 +1152,7 @@ fn witnessed_codecs(
                 .insert((key.to_owned(), witness_cache_key(&witnesses)))
             {
                 self.depth += 1;
-                let result = self.expr(&sig.function.body, &witnesses);
+                let result = executable(&sig.function).try_for_each(|e| self.expr(e, &witnesses));
                 self.depth -= 1;
                 result?;
             }
@@ -1247,20 +1247,28 @@ fn witnessed_codecs(
                 .iter()
                 .any(|(n, _)| n.text.starts_with('@'))
         })
-        .map(|sig| &sig.function.body)
+        .flat_map(|sig| executable(&sig.function))
         .collect();
     roots.extend(
         globals
             .methods
             .values()
             .flat_map(|m| m.values())
-            .map(|sig| &sig.function.body),
+            .flat_map(|sig| executable(&sig.function)),
     );
     let empty = HashMap::new();
     for body in roots {
         walk.expr(body, &empty)?;
     }
     Ok(walk.named)
+}
+
+/// The parts of a function that run: its contracts as well as its body.
+fn executable(f: &shiki_syntax::Function) -> impl Iterator<Item = &Expr> {
+    f.requires
+        .iter()
+        .chain(&f.ensures)
+        .chain(std::iter::once(&f.body))
 }
 
 /// The direct subexpressions of `e`, in evaluation order.

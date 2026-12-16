@@ -187,6 +187,20 @@ fn main() effects { Console } {
 }
 
 #[test]
+fn generic_conversions_called_only_from_contracts_have_shapes() {
+    let out = run(r#"fn enc[T: Codec](x: T) -> Bool { Json.encode(x).is_ok() }
+fn double(x: Int) -> Int
+  requires enc(x)
+  ensures enc(result)
+{ x * 2 }
+fn main() effects { Console } {
+  println(double(21))
+}"#)
+    .unwrap();
+    assert_eq!(out, "42\n");
+}
+
+#[test]
 fn strict_json_strings_numbers_and_fields() {
     run(r#"struct Row { x: Int, y: Option[String] }
 fn row(s: String) -> Result[Row, String] { Json.decode(s) }
