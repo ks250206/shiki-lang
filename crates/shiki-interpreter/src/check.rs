@@ -6993,174 +6993,10 @@ impl Checker<'_> {
                 Ty::Never
             }
             For(pattern, items, spec, body) => {
-                if self.ghost {
-                    return Err(Diagnostic::new(
-                        "SHK-T005",
-                        span,
-                        "ghost functions cannot contain loops; use recursion with decreases",
-                    ));
-                }
-                let source = self.expr(items)?;
-                let custom = self.trait_iterable(items, &source)?;
-                let row;
-                let element = match &source {
-                    _ if let Some(element) = &custom => element,
-                    Ty::Sized(t, dims) => {
-                        row = sized_item(*t.clone(), dims.clone());
-                        &row
-                    }
-                    Ty::Array(t)
-                    | Ty::Iterator(t)
-                    | Ty::Deque(t)
-                    | Ty::BinaryHeap(t)
-                    | Ty::Soa(t)
-                    | Ty::Set(t)
-                    | Ty::EnumSet(t)
-                    | Ty::Map(t, _)
-                    | Ty::EnumMap(t, _) => t.as_ref(),
-                    Ty::Never => &Ty::Never,
-                    _ => {
-                        let hint = match &source {
-                            Ty::String => {
-                                "; use .chars() for its characters, .lines() or .split(sep)"
-                            }
-                            Ty::Option(_) => "; use if let Some(x) = ... or match",
-                            Ty::Int => "; use a range such as 0..<n",
-                            _ => "",
-                        };
-                        return Err(Diagnostic::new(
-                            "SHK-T001",
-                            items.span,
-                            format!("cannot iterate over {source}{hint}"),
-                        ));
-                    }
-                };
-                let base = self.locals.len();
-                let previous = std::mem::replace(&mut self.repeat_base, base);
-                let flow = self.loop_flow(base);
-                self.bind_pattern(pattern, element)?;
-                coverage::irrefutable(
-                    self.globals,
-                    self.literals,
-                    pattern,
-                    "for pattern must match every element",
-                )?;
-                self.loop_spec(spec)?;
-                self.loops.push((
-                    spec.label.as_ref().map(|l| l.text.clone()),
-                    LoopTarget::Unit,
-                    flow,
-                ));
-                if self.expect_flow(body, &Ty::Unit, item)? != Ty::Never {
-                    self.iteration_moves(self.loops.len() - 1, span)?;
-                }
-                self.repeat_base = previous;
-                let flow = self.loops.pop().map(|(.., flow)| flow).unwrap_or_default();
-                self.moved = flow.entry;
-                self.moved.extend(flow.exits);
-                self.locals.truncate(base);
-                if source == Ty::Never {
-                    Ty::Never
-                } else {
-                    Ty::Unit
-                }
+                self.for_loop(pattern, items, spec, body, item, span)?
             }
-            While(cond, spec, body) => {
-                if self.ghost {
-                    return Err(Diagnostic::new(
-                        "SHK-T005",
-                        span,
-                        "ghost functions cannot contain loops; use recursion with decreases",
-                    ));
-                }
-                let previous = std::mem::replace(&mut self.repeat_base, self.locals.len());
-                let flow = self.loop_flow(self.locals.len());
-                let cond_ty = self.expect(cond, &Ty::Bool)?;
-                // The loop ends after a test of the condition.
-                let tested = self.moved.clone();
-                self.loop_spec(spec)?;
-                let target = if spec.form == LoopForm::Loop {
-                    LoopTarget::Value(Ty::Never)
-                } else {
-                    LoopTarget::Unit
-                };
-                self.loops
-                    .push((spec.label.as_ref().map(|l| l.text.clone()), target, flow));
-                if self.expect_flow(body, &Ty::Unit, item)? != Ty::Never {
-                    self.iteration_moves(self.loops.len() - 1, span)?;
-                }
-                self.repeat_base = previous;
-                let frame = self.loops.pop();
-                self.moved = tested;
-                if let Some((.., flow)) = &frame {
-                    self.moved.extend(flow.exits.iter().copied());
-                }
-                match frame.map(|(_, target, _)| target) {
-                    _ if cond_ty == Ty::Never => Ty::Never,
-                    Some(LoopTarget::Value(result)) => result,
-                    _ => Ty::Unit,
-                }
-            }
-            Match(value, arms) => {
-                let ty = self.expr(value)?;
-                let mut bodies = Vec::with_capacity(arms.len());
-                let before = self.moved.clone();
-                // The moves of the arms that finish; an arm may assign a
-                // moved variable again (#255).
-                let mut after: Option<HashSet<Span>> = None;
-                for arm in arms {
-                    self.moved.clone_from(&before);
-                    let base = self.locals.len();
-                    self.bind_pattern(&arm.pattern, &ty)?;
-                    if let Some(g) = &arm.guard {
-                        // A failed guard may rebind the same payload in the next arm.
-                        let previous = std::mem::replace(&mut self.guard_base, self.locals.len());
-                        self.expect(g, &Ty::Bool)?;
-                        self.guard_base = previous;
-                    }
-                    self.hint.clone_from(&hint);
-                    let body = self.flow_expr(&arm.body, item)?;
-                    if arm.let_else && body != Ty::Never {
-                        return Err(Diagnostic::new(
-                            "SHK-T005",
-                            arm.body.span,
-                            format!(
-                                "the else block of let-else must diverge, but it can finish with {}; end it with return, break or continue (or a call that returns Never), or use match to supply a value",
-                                self.inf.resolve(&body)
-                            ),
-                        ));
-                    }
-                    if body != Ty::Never {
-                        let moves = std::mem::take(&mut self.moved);
-                        after.get_or_insert_with(HashSet::new).extend(moves);
-                    }
-                    bodies.push((body, arm.body.span));
-                    self.locals.truncate(base);
-                }
-                self.moved = after.unwrap_or(before);
-                // Join after all arms, so an arm that is a trait object
-                // also draws in the arms before it.
-                let result = self.join_all(bodies)?;
-                // An enum without variants has no values: `match v { }`
-                // covers them all and never finishes.
-                let uninhabited = arms.is_empty()
-                    && matches!(self.inf.resolve(&ty), Ty::Named(n, _)
-                        if self.globals.enums.get(&n).is_some_and(Vec::is_empty));
-                if !uninhabited {
-                    coverage::check(
-                        self.globals,
-                        self.literals,
-                        arms,
-                        span,
-                        &mut self.redundant_arms,
-                    )?;
-                }
-                if ty == Ty::Never || uninhabited {
-                    Ty::Never
-                } else {
-                    result
-                }
-            }
+            While(cond, spec, body) => self.while_loop(cond, spec, body, item, span)?,
+            Match(value, arms) => self.match_expr(value, arms, &hint, item, span)?,
             Try(_) | Return(_) if self.task_closure => {
                 return Err(Diagnostic::new(
                     "SHK-T005",
@@ -7175,32 +7011,7 @@ impl Checker<'_> {
                     "cannot return or propagate from defer",
                 ));
             }
-            Try(value) => {
-                let t = self.expr(value)?;
-                match (&t, &self.result.clone()) {
-                    (Ty::Option(inner), Ty::Option(_)) if !self.contract => *inner.clone(),
-                    (Ty::Result(inner, err), Ty::Result(_, outer)) if !self.contract => {
-                        match self.error_conversion(value, err, outer, span)? {
-                            Some(converted) => {
-                                let replacement = Expr {
-                                    span,
-                                    kind: Try(Box::new(converted)),
-                                };
-                                self.rewrites.insert(traits::site(expr), replacement);
-                            }
-                            None => self.inf.unify(outer, err, span)?,
-                        }
-                        *inner.clone()
-                    }
-                    _ => {
-                        return Err(Diagnostic::new(
-                            "SHK-T005",
-                            span,
-                            "'?' requires matching Option or Result types in a function body",
-                        ));
-                    }
-                }
-            }
+            Try(value) => self.try_operator(expr, value, span)?,
             Quantifier(_, name, annotation, body) => {
                 if !(self.contract || self.asserting) || self.record_invariant {
                     return Err(Diagnostic::new(
@@ -7247,6 +7058,241 @@ impl Checker<'_> {
             Some(target) => self.coerce(&target, ty, span),
             None => Ok(ty),
         }
+    }
+
+    /// `for` (kept out of `infer`, whose stack frame each nested
+    /// expression repeats).
+    #[inline(never)]
+    fn for_loop(
+        &mut self,
+        pattern: &Pattern,
+        items: &Expr,
+        spec: &LoopSpec,
+        body: &Expr,
+        item: Option<&Ty>,
+        span: Span,
+    ) -> Fallible<Ty> {
+        Ok({
+            if self.ghost {
+                return Err(Diagnostic::new(
+                    "SHK-T005",
+                    span,
+                    "ghost functions cannot contain loops; use recursion with decreases",
+                ));
+            }
+            let source = self.expr(items)?;
+            let custom = self.trait_iterable(items, &source)?;
+            let row;
+            let element = match &source {
+                _ if let Some(element) = &custom => element,
+                Ty::Sized(t, dims) => {
+                    row = sized_item(*t.clone(), dims.clone());
+                    &row
+                }
+                Ty::Array(t)
+                | Ty::Iterator(t)
+                | Ty::Deque(t)
+                | Ty::BinaryHeap(t)
+                | Ty::Soa(t)
+                | Ty::Set(t)
+                | Ty::EnumSet(t)
+                | Ty::Map(t, _)
+                | Ty::EnumMap(t, _) => t.as_ref(),
+                Ty::Never => &Ty::Never,
+                _ => {
+                    let hint = match &source {
+                        Ty::String => "; use .chars() for its characters, .lines() or .split(sep)",
+                        Ty::Option(_) => "; use if let Some(x) = ... or match",
+                        Ty::Int => "; use a range such as 0..<n",
+                        _ => "",
+                    };
+                    return Err(Diagnostic::new(
+                        "SHK-T001",
+                        items.span,
+                        format!("cannot iterate over {source}{hint}"),
+                    ));
+                }
+            };
+            let base = self.locals.len();
+            let previous = std::mem::replace(&mut self.repeat_base, base);
+            let flow = self.loop_flow(base);
+            self.bind_pattern(pattern, element)?;
+            coverage::irrefutable(
+                self.globals,
+                self.literals,
+                pattern,
+                "for pattern must match every element",
+            )?;
+            self.loop_spec(spec)?;
+            self.loops.push((
+                spec.label.as_ref().map(|l| l.text.clone()),
+                LoopTarget::Unit,
+                flow,
+            ));
+            if self.expect_flow(body, &Ty::Unit, item)? != Ty::Never {
+                self.iteration_moves(self.loops.len() - 1, span)?;
+            }
+            self.repeat_base = previous;
+            let flow = self.loops.pop().map(|(.., flow)| flow).unwrap_or_default();
+            self.moved = flow.entry;
+            self.moved.extend(flow.exits);
+            self.locals.truncate(base);
+            if source == Ty::Never {
+                Ty::Never
+            } else {
+                Ty::Unit
+            }
+        })
+    }
+
+    /// `match` (kept out of `infer`, whose stack frame each nested
+    /// expression repeats).
+    #[inline(never)]
+    fn match_expr(
+        &mut self,
+        value: &Expr,
+        arms: &[Arm],
+        hint: &Option<Ty>,
+        item: Option<&Ty>,
+        span: Span,
+    ) -> Fallible<Ty> {
+        Ok({
+            let ty = self.expr(value)?;
+            let mut bodies = Vec::with_capacity(arms.len());
+            let before = self.moved.clone();
+            // The moves of the arms that finish; an arm may assign a
+            // moved variable again (#255).
+            let mut after: Option<HashSet<Span>> = None;
+            for arm in arms {
+                self.moved.clone_from(&before);
+                let base = self.locals.len();
+                self.bind_pattern(&arm.pattern, &ty)?;
+                if let Some(g) = &arm.guard {
+                    // A failed guard may rebind the same payload in the next arm.
+                    let previous = std::mem::replace(&mut self.guard_base, self.locals.len());
+                    self.expect(g, &Ty::Bool)?;
+                    self.guard_base = previous;
+                }
+                self.hint.clone_from(hint);
+                let body = self.flow_expr(&arm.body, item)?;
+                if arm.let_else && body != Ty::Never {
+                    return Err(Diagnostic::new(
+                        "SHK-T005",
+                        arm.body.span,
+                        format!(
+                            "the else block of let-else must diverge, but it can finish with {}; end it with return, break or continue (or a call that returns Never), or use match to supply a value",
+                            self.inf.resolve(&body)
+                        ),
+                    ));
+                }
+                if body != Ty::Never {
+                    let moves = std::mem::take(&mut self.moved);
+                    after.get_or_insert_with(HashSet::new).extend(moves);
+                }
+                bodies.push((body, arm.body.span));
+                self.locals.truncate(base);
+            }
+            self.moved = after.unwrap_or(before);
+            // Join after all arms, so an arm that is a trait object
+            // also draws in the arms before it.
+            let result = self.join_all(bodies)?;
+            // An enum without variants has no values: `match v { }`
+            // covers them all and never finishes.
+            let uninhabited = arms.is_empty()
+                && matches!(self.inf.resolve(&ty), Ty::Named(n, _)
+                    if self.globals.enums.get(&n).is_some_and(Vec::is_empty));
+            if !uninhabited {
+                coverage::check(
+                    self.globals,
+                    self.literals,
+                    arms,
+                    span,
+                    &mut self.redundant_arms,
+                )?;
+            }
+            if ty == Ty::Never || uninhabited {
+                Ty::Never
+            } else {
+                result
+            }
+        })
+    }
+
+    /// `value?` (kept out of `infer`, whose stack frame each nested
+    /// expression repeats).
+    #[inline(never)]
+    fn try_operator(&mut self, expr: &Expr, value: &Expr, span: Span) -> Fallible<Ty> {
+        let t = self.expr(value)?;
+        Ok(match (&t, &self.result.clone()) {
+            (Ty::Option(inner), Ty::Option(_)) if !self.contract => *inner.clone(),
+            (Ty::Result(inner, err), Ty::Result(_, outer)) if !self.contract => {
+                match self.error_conversion(value, err, outer, span)? {
+                    Some(converted) => {
+                        let replacement = Expr {
+                            span,
+                            kind: ExprKind::Try(Box::new(converted)),
+                        };
+                        self.rewrites.insert(traits::site(expr), replacement);
+                    }
+                    None => self.inf.unify(outer, err, span)?,
+                }
+                *inner.clone()
+            }
+            _ => {
+                return Err(Diagnostic::new(
+                    "SHK-T005",
+                    span,
+                    "'?' requires matching Option or Result types in a function body",
+                ));
+            }
+        })
+    }
+
+    /// `while` and `loop` (kept out of `infer`, whose stack frame each
+    /// nested expression repeats).
+    #[inline(never)]
+    fn while_loop(
+        &mut self,
+        cond: &Expr,
+        spec: &LoopSpec,
+        body: &Expr,
+        item: Option<&Ty>,
+        span: Span,
+    ) -> Fallible<Ty> {
+        if self.ghost {
+            return Err(Diagnostic::new(
+                "SHK-T005",
+                span,
+                "ghost functions cannot contain loops; use recursion with decreases",
+            ));
+        }
+        let previous = std::mem::replace(&mut self.repeat_base, self.locals.len());
+        let flow = self.loop_flow(self.locals.len());
+        let cond_ty = self.expect(cond, &Ty::Bool)?;
+        // The loop ends after a test of the condition.
+        let tested = self.moved.clone();
+        self.loop_spec(spec)?;
+        let target = if spec.form == LoopForm::Loop {
+            LoopTarget::Value(Ty::Never)
+        } else {
+            LoopTarget::Unit
+        };
+        self.loops
+            .push((spec.label.as_ref().map(|l| l.text.clone()), target, flow));
+        if self.expect_flow(body, &Ty::Unit, item)? != Ty::Never {
+            self.iteration_moves(self.loops.len() - 1, span)?;
+        }
+        self.repeat_base = previous;
+        let frame = self.loops.pop();
+        self.moved = tested;
+        if let Some((.., flow)) = &frame {
+            self.moved.extend(flow.exits.iter().copied());
+        }
+        Ok(match frame.map(|(_, target, _)| target) {
+            _ if cond_ty == Ty::Never => Ty::Never,
+            Some(LoopTarget::Value(result)) => result,
+            _ => Ty::Unit,
+        })
     }
 
     fn enum_map_literal(
