@@ -12,7 +12,7 @@ async fn sender(c: Channel[Int], v: Int) -> Result[Unit, String] effects { Async
 }
 
 async fn late(c: Channel[Int], ms: Int, v: Int) -> Result[Unit, String] effects { Async, Clock } {
-  (await Task.sleep(ms))?
+  await Task.sleep(ms)?
   await Channel.send(c, v)
 }
 
@@ -23,9 +23,9 @@ async fn chooser(a: Channel[Int], b: Channel[Int]) -> Result[(Int, Option[Int]),
 async fn relay(input: Channel[Int], out: Channel[Int]) -> Result[Int, String] effects { Async } {
   let mut n = 0
   while true {
-    match (await Channel.recv(input))? {
+    match await Channel.recv(input)? {
       Some(v) => {
-        (await Channel.send(out, v * 2))?
+        await Channel.send(out, v * 2)?
         n = n + 1
       },
       None => break,
@@ -37,7 +37,7 @@ async fn relay(input: Channel[Int], out: Channel[Int]) -> Result[Int, String] ef
 
 async fn feed(out: Channel[Int], n: Int) -> Result[Unit, String] effects { Async } {
   for i in 0..<n {
-    (await Channel.send(out, i))?
+    await Channel.send(out, i)?
   }
   await Channel.close(out)
 }
@@ -45,7 +45,7 @@ async fn feed(out: Channel[Int], n: Int) -> Result[Unit, String] effects { Async
 async fn drain(input: Channel[Int]) -> Result[Int, String] effects { Async } {
   let mut s = 0
   while true {
-    match (await Channel.recv(input))? {
+    match await Channel.recv(input)? {
       Some(v) => { s = s + v },
       None => break,
     }
@@ -71,25 +71,25 @@ async fn bounded(c: Channel[Int]) -> Result[Option[Int], String] effects { Async
 }
 
 async fn late_some(c: Channel[Int], ms: Int, v: Int) -> Result[Option[Int], String] effects { Async, Clock } {
-  (await late(c, ms, v))?
+  await late(c, ms, v)?
   Ok(None)
 }
 
 async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
-  let a = (await Channel.new[Int](1))?
-  let b = (await Channel.new[Int](1))?
+  let a = await Channel.new[Int](1)?
+  let b = await Channel.new[Int](1)?
   // A waiter under a timeout is not a deadlock.
   println(await Task.timeout(30, waiter(a)))
   println(await Task.zip(bounded(a), late(a, 5, 9)))
   // Select across a pipeline.
   println(await Task.zip(chooser(a, b), late(b, 10, 4)))
   // A three-stage pipeline.
-  let p = (await Channel.new[Int](2))?
-  let q = (await Channel.new[Int](3))?
+  let p = await Channel.new[Int](2)?
+  let q = await Channel.new[Int](3)?
   println(await Task.zip(feed(p, 500), relay(p, q), drain(q)))
   // Every task waits: all report the deadlock.
-  let c = (await Channel.new[Int](1))?
-  let d = (await Channel.new[Int](1))?
+  let c = await Channel.new[Int](1)?
+  let d = await Channel.new[Int](1)?
   println(await Task.join(waiter(c), waiter(d)))
   // Senders that fill the queue and then wait.
   (await Channel.send(c, 1))?
@@ -99,7 +99,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
   println(await Task.zip(waiter(d), spin(100000)))
   // Task.all workers on one channel. Equal values keep the output
   // independent of which worker runs first.
-  let e = (await Channel.new[Int](8))?
+  let e = await Channel.new[Int](8)?
   println(await Task.all([7, 7, 7], 2, fn(v) { sender(e, v) }))
   println(await Task.all([1, 2, 3, 4], 3, fn(v) { waiter(e) }))
   // Timeout around a group that deadlocks.
@@ -108,10 +108,10 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
   println(await Task.select(waiter(c), late_some(d, 5, 1)))
   println(await Channel.recv(d))
   // A chain whose older links are released stays shallow.
-  let mut current = (await Channel.new[Link](1))?
+  let mut current = await Channel.new[Link](1)?
   let mut sent = 0
   for i in 0..<200 {
-    let next = (await Channel.new[Link](1))?
+    let next = await Channel.new[Link](1)?
     (await Channel.send(current, Link.Next(next)))?
     sent = sent + 1
     current = next

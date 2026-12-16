@@ -7,7 +7,7 @@ description: ポート名と設定を指定してバイト列を受け取り、�
 
 ```shiki title="examples/serial.shiki"
 async fn receive(port: String) -> Result[Array[Int], String] effects { Async, Serial } {
-  let device = (await Serial.open(port, 115200, 1000))?
+  let device = await Serial.open(port, 115200, 1000)?
   defer {
     let _ = await Serial.close(device)
   }

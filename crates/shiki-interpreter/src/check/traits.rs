@@ -675,6 +675,21 @@ impl Checker<'_> {
         span: Span,
         here: Option<(usize, Span)>,
     ) -> Fallible<Ty> {
+        let (replacement, result) = self.conversion_call(value, source, target, fallible, span)?;
+        self.record(here, replacement);
+        Ok(result)
+    }
+
+    /// The call of the `From`/`TryFrom` implementation that converts
+    /// `value` from `source` to `target`, with its result type.
+    fn conversion_call(
+        &mut self,
+        value: Expr,
+        source: &Ty,
+        target: &Ty,
+        fallible: bool,
+        span: Span,
+    ) -> Fallible<(Expr, Ty)> {
         let interface = if fallible { "TryFrom" } else { "From" };
         let member = if fallible { "try_from" } else { "from" };
         if source.ambiguous() {
@@ -702,8 +717,7 @@ impl Checker<'_> {
                     value,
                 ],
             );
-            self.record(here, replacement);
-            return Ok(wrap(target.clone(), Ty::String));
+            return Ok((replacement, wrap(target.clone(), Ty::String)));
         }
         let missing = || {
             Diagnostic::new(
@@ -741,8 +755,66 @@ impl Checker<'_> {
         let mut args = vec![value];
         args.extend(self.type_witnesses(target, span)?);
         let function = format!("{owner}.{}", hook(member, key.as_deref()));
-        self.record(here, call(&function, span, args));
-        Ok(wrap(target.clone(), error))
+        Ok((call(&function, span, args), wrap(target.clone(), error)))
+    }
+
+    /// `?` on a `Result[T, E1]` in a function that returns `Result[U, E2]`
+    /// converts the error with `From[E1] for E2` (#253): the replacement
+    /// `match value { Err(e) => Err(E2.from(e)), r => r }` of the operand,
+    /// or `None` when the error types may still be the same.
+    pub(super) fn error_conversion(
+        &mut self,
+        value: &Expr,
+        source: &Ty,
+        target: &Ty,
+        span: Span,
+    ) -> Fallible<Option<Expr>> {
+        let (source, target) = (self.inf.resolve(source), self.inf.resolve(target));
+        if source.ambiguous() || target.ambiguous() || source == target {
+            return Ok(None);
+        }
+        let at = at_end(span);
+        let error = name("@error", at);
+        let other = name("@result", at);
+        let var = |n: &Name| Expr {
+            span: at,
+            kind: ExprKind::Var(n.clone()),
+        };
+        let (converted, _) = self
+            .conversion_call(var(&error), &source, &target, false, span)
+            .map_err(|_| {
+                Diagnostic::new(
+                    "SHK-T001",
+                    span,
+                    format!(
+                        "'?' cannot convert the error {source} to {target}: implement From[{source}] for {target}, or convert it with .map_err(...)"
+                    ),
+                )
+            })?;
+        let pattern = |kind| Pattern { span: at, kind };
+        let arms = vec![
+            Arm {
+                implicit: false,
+                let_else: false,
+                pattern: pattern(PatKind::Variant(
+                    name("Err", at),
+                    vec![pattern(PatKind::Bind(error))],
+                )),
+                guard: None,
+                body: call("Err", at, vec![converted]),
+            },
+            Arm {
+                implicit: false,
+                let_else: false,
+                pattern: pattern(PatKind::Bind(other.clone())),
+                guard: None,
+                body: var(&other),
+            },
+        ];
+        Ok(Some(Expr {
+            span: value.span,
+            kind: ExprKind::Match(Box::new(self.elaborated(value)), arms),
+        }))
     }
 
     /// The witnesses that a static impl method of `ty` takes: one per

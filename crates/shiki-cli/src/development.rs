@@ -275,6 +275,12 @@ fn explain(code: &str) -> Option<&'static str> {
 
 // Synthetic newtype functions point at the type name, not a source body,
 // and generated layout code (ADR 0108) has no source text at all.
+/// A declared name without the module prefix that linking adds
+/// (`@::add`, `geo::shapes::Point`).
+fn unqualified(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
 fn source_functions(p: &Program) -> impl Iterator<Item = (Option<Span>, &shiki_syntax::Function)> {
     p.functions
         .iter()
@@ -1116,7 +1122,9 @@ impl Docs {
             }
             // The hidden payload struct `Shape@Rect` of a record variant
             // (ADR 0120) is documented as the variant `Shape.Rect`.
-            if let Some((owner, tag)) = name.text.split_once('@') {
+            // A linked name carries its module prefix (`@::Pair` in an
+            // entry file with imports), which is not a payload marker (#249).
+            if let Some((owner, tag)) = unqualified(&name.text).split_once('@') {
                 if !public_type(owner) {
                     continue;
                 }
@@ -1173,7 +1181,9 @@ impl Docs {
         for (owner, f) in source_functions(p).filter(|(_, f)| !f.test) {
             // An associated function without self is hoisted to a function
             // named `P@make`: it is API as `P.make` when `P` is public.
-            let associated = f.name.text.split_once('@').map(|(owner, _)| owner);
+            let associated = unqualified(&f.name.text)
+                .split_once('@')
+                .map(|(owner, _)| owner);
             // A method is API when it is pub or implements a trait for a
             // public type.
             let public = match owner {

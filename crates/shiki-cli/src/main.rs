@@ -1224,7 +1224,7 @@ fn diagnostic_json(path: &str, d: &Diagnostic) -> serde_json::Value {
 /// (ADR 0132). A diagnostic without a source position has none.
 fn located_json(path: &str, source: &str, d: &Diagnostic) -> serde_json::Value {
     let mut value = diagnostic_json(path, d);
-    if !(source.is_empty() && d.span == Span::default()) {
+    if !(source.is_empty() && d.span == Span::default() || d.span.is_synthetic()) {
         let (line, column) = line_column(source, d.span.start);
         let (end_line, end_column) = line_column(source, d.span.end.max(d.span.start));
         value["line"] = json!(line);
@@ -1298,7 +1298,100 @@ fn permission_hint(message: &str) -> Option<&'static str> {
     })
 }
 
+/// The bundled standard module that `sources[file]` holds, when no file of
+/// that name exists: its path under `src/` names nothing on disk (#250).
+fn bundled_module(path: &str, source: &str) -> Option<&'static str> {
+    if source.is_empty() || Path::new(path).exists() {
+        return None;
+    }
+    shiki_syntax::STANDARD_MODULES
+        .iter()
+        .find(|(_, text)| *text == source)
+        .map(|(name, _)| *name)
+}
+
+/// A backend limit met inside a bundled standard module (SHK-B001) is
+/// reported where the program calls into that module, naming the standard
+/// function that leads there, rather than at a line of the module (#250).
+#[cfg(not(target_family = "wasm"))]
+fn standard_caller(
+    program: &shiki_syntax::Program,
+    sources: &[(String, String)],
+    mut d: Diagnostic,
+) -> Diagnostic {
+    use shiki_syntax::ExprKind;
+    let bundled = |file: usize| {
+        sources
+            .get(file)
+            .is_some_and(|(path, source)| bundled_module(path, source).is_some())
+    };
+    if d.code != "SHK-B001" || d.span.is_synthetic() || !bundled(d.span.file) {
+        return d;
+    }
+    let functions: Vec<&shiki_syntax::Function> = program
+        .functions
+        .iter()
+        .chain(program.impls.iter().flat_map(|i| &i.methods))
+        .collect();
+    let Some(inner) = functions.iter().find(|f| {
+        f.name.span.file == d.span.file
+            && f.body.span.start <= d.span.start
+            && d.span.end <= f.body.span.end
+    }) else {
+        return d;
+    };
+    // The standard functions that reach the limit through direct calls.
+    let mut reached = std::collections::HashSet::from([inner.name.text.as_str()]);
+    loop {
+        let before = reached.len();
+        for f in functions.iter().filter(|f| bundled(f.name.span.file)) {
+            if !reached.contains(f.name.text.as_str())
+                && f.body.any(&mut |e| {
+                    matches!(&e.kind, ExprKind::Call(c, _) if reached.contains(c.name.text.as_str()))
+                })
+            {
+                reached.insert(f.name.text.as_str());
+            }
+        }
+        if reached.len() == before {
+            break;
+        }
+    }
+    // The first call from the program's own code, in source order.
+    let mut site: Option<(Span, String)> = None;
+    for f in functions
+        .iter()
+        .filter(|f| !bundled(f.name.span.file) && !f.name.span.is_synthetic())
+    {
+        f.body.any(&mut |e| match &e.kind {
+            ExprKind::Call(c, _)
+                if reached.contains(c.name.text.as_str()) && !e.span.is_synthetic() =>
+            {
+                if site
+                    .as_ref()
+                    .is_none_or(|(s, _)| (e.span.file, e.span.start) < (s.file, s.start))
+                {
+                    site = Some((e.span, c.name.text.clone()));
+                }
+                true
+            }
+            _ => false,
+        });
+    }
+    let Some((span, callee)) = site else {
+        return d;
+    };
+    // The same wording as the JavaScript target's attribution.
+    d.message = format!("{} (used by {})", d.message, callee.replace("::", "."));
+    d.span = span;
+    d
+}
+
 fn report(path: &str, source: &str, mut d: Diagnostic, json: bool) -> ExitCode {
+    // A bundled standard module is named as such, not by a path under
+    // src/ that does not exist (#250).
+    let module = bundled_module(path, source).map(|m| format!("<{m}>"));
+    let path = module.as_deref().unwrap_or(path);
     // The program's output went to a reader that stopped reading.
     if d.code == "SHK-R006" && broken_pipe(&d.message) {
         return ExitCode::SUCCESS;
@@ -1308,8 +1401,10 @@ fn report(path: &str, source: &str, mut d: Diagnostic, json: bool) -> ExitCode {
     }
     if json {
         eprintln!("{}", located_json(path, source, &d));
-    } else if source.is_empty() && d.span == Span::default() {
-        // A manifest, lock, policy or directory: no source position.
+    } else if source.is_empty() && d.span == Span::default() || d.span.is_synthetic() {
+        // A manifest, lock, policy or directory: no source position. Nor
+        // has generated code that no record claims (ADR 0108): a line
+        // past the end of the file would point at nothing (#247).
         eprintln!("{path}: error[{}]: {}", d.code, d.message);
     } else {
         let (line, column) = line_column(source, d.span.start);
@@ -1931,7 +2026,7 @@ fn execute(
                 name.as_deref(),
             )
             .map(|_| ExitCode::SUCCESS)
-            .map_err(located);
+            .map_err(|d| standard_caller(&program, sources, located(d)));
         }
         #[cfg(not(target_family = "wasm"))]
         if cmd == "build"
@@ -1973,7 +2068,7 @@ fn execute(
             policy_file,
         )
         .map(|_| ExitCode::SUCCESS)
-        .map_err(located);
+        .map_err(|d| standard_caller(&program, sources, located(d)));
         #[cfg(target_family = "wasm")]
         {
             let _ = (bindings, output);

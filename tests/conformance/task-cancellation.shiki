@@ -24,7 +24,7 @@ async fn count(limit: Int) -> Int effects { Async } {
 }
 
 async fn checked(n: Int) -> Result[Int, String] effects { Async, Clock } {
-  (await Task.sleep(1))?
+  await Task.sleep(1)?
   if n < 0 { Err("negative") } else { Ok(n * 2) }
 }
 

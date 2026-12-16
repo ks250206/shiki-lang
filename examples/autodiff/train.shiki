@@ -35,13 +35,13 @@ pub fn fit(rate: F64) -> Result[Run, String] {
   for epoch in 0..=60 {
     let (mse, g) = p.value_and_grad(loss)?
     history = history.push(Step {
-        epoch: epoch,
-        resistance_ohm: p[0] / 0.025,
-        offset_v: p[1] - p[0],
-        mse: mse,
-        slope_gradient: g[0],
-        bias_gradient: g[1],
-      })
+      epoch: epoch,
+      resistance_ohm: p[0] / 0.025,
+      offset_v: p[1] - p[0],
+      mse: mse,
+      slope_gradient: g[0],
+      bias_gradient: g[1],
+    })
     if epoch < 60 {
       p = [p[0] - rate * g[0], p[1] - rate * g[1]]
     }

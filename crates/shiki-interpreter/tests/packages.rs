@@ -167,15 +167,14 @@ fn public_method_can_construct_self_and_use_private_fields() {
 
 #[test]
 fn imports_do_not_hide_name_conflicts() {
-    for decl in [
-        "struct Int {}",
-        "fn println() {}",
-        "struct a {}",
-        "fn f(a: Int) {}",
-    ] {
+    for decl in ["struct Int {}", "fn println() {}", "struct a {}"] {
         let entry = format!("import a\n{decl}");
         assert_eq!(run(&entry, &[("a", "")]).unwrap_err().code, "SHK-N002");
     }
+    // A parameter may shadow a module alias in its own scope (#252).
+    let entry =
+        "import a\nfn f(a: Int) -> Int { a + 1 }\nfn main() effects { Console } { println(f(1)) }";
+    assert_eq!(run(entry, &[("a", "")]).unwrap(), "2\n");
 }
 
 #[test]
@@ -376,6 +375,79 @@ fn selected_names_keep_variants_and_associated_functions() {
         run(entry, &[("geo", geo), ("a.b", other)]).unwrap(),
         "7\n(Rect { w: 5 }, Holder { v: 3 }, [N, S], Pt(1, 2))\n"
     );
+}
+
+/// A struct-like variant and a `pub macro` imported by name (#248) are
+/// used as they are in their own module: `Rect { .. }` and `clamp!(x)`.
+#[test]
+fn selected_record_variants_and_macros() {
+    let geo = "pub enum Shape { Rect { w: Int, h: Int }, Dot, Circle(Int) }
+        pub struct Pair { pub a: Int, pub b: Int }
+        pub macro clamp_u8(x: Int) -> Int {
+          if x < 0 { 0 } else if x > 255 { 255 } else { x }
+        }
+        macro hidden(x: Int) -> Int { x }
+        pub fn area(s: Shape) -> Int { match s { Shape.Rect { w, h } => w * h, _ => 0 } }";
+    let entry = "import geo.{Rect, Dot, Circle, Pair, area, clamp_u8}
+        fn main() effects { Console } {
+          let r = Rect { w: 3, h: clamp_u8!(300) }
+          let shapes = [r, Dot, Circle(2), Rect { h: 1, w: 2 }]
+          for s in shapes {
+            match s {
+              Rect { w, h: 1 } => println(w)
+              Rect { w, .. } => println(area(Rect { w: w, h: 2 }))
+              Circle(n) => println(n)
+              Dot => println(0)
+            }
+          }
+          println((r, Pair { a: 1, b: 2 }))
+          println(comptime { clamp_u8!(-3) })
+        }";
+    assert_eq!(
+        run(entry, &[("geo", geo)]).unwrap(),
+        "6\n0\n2\n2\n(Rect { h: 255, w: 3 }, Pair { a: 1, b: 2 })\n0\n"
+    );
+    for (entry, code, message) in [
+        (
+            "import geo.{hidden}\nfn main() effects { Console } { println(hidden!(1)) }",
+            "SHK-N004",
+            "macro 'geo.hidden!' is private",
+        ),
+        (
+            "import geo.{hidden}\nfn main() {}",
+            "SHK-N004",
+            "'geo.hidden' is private",
+        ),
+        (
+            "import geo.{clamp_u8}\nmacro clamp_u8(x: Int) -> Int { x }\nfn main() {}",
+            "SHK-N002",
+            "'clamp_u8' is imported or declared twice",
+        ),
+        (
+            "pub import geo.{clamp_u8}\nfn main() {}",
+            "SHK-P001",
+            "`pub import` cannot re-export the macro 'clamp_u8'",
+        ),
+        (
+            "import geo.{area}\nfn main() effects { Console } { println(area!(1)) }",
+            "SHK-N001",
+            "unknown macro 'geo.area!'",
+        ),
+        // Without the import, name what is missing (not a bare parse error).
+        (
+            "fn main() effects { Console } { println(geo.clamp_u8!(300)) }",
+            "SHK-N001",
+            "'geo' is not an imported module; add `import geo` to call geo.clamp_u8!(...), or `import geo.{clamp_u8}` to call clamp_u8!(...)",
+        ),
+    ] {
+        let error = run(entry, &[("geo", geo)]).unwrap_err();
+        assert_eq!(error.code, code, "{entry}: {error:?}");
+        assert!(
+            error.message.contains(message),
+            "{entry}: {}",
+            error.message
+        );
+    }
 }
 
 /// `pub import` (ADR 0167): a module re-exports names it selects, and the

@@ -1,5 +1,5 @@
 async fn main() -> Result[Unit, String] effects { Async, Console } {
-  let lines = (await Cli.stdin())?.lines()
+  let lines = await Cli.stdin()?.lines()
   if lines.is_empty() {
     return Err("empty input")
   }

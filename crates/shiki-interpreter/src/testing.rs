@@ -95,8 +95,20 @@ fn list(types: &[Ty]) -> String {
         .join(", ")
 }
 
+/// A test result that reports success or failure (#253): `Unit`, or
+/// `Result[Unit, E]` and `Option[Unit]`, whose `Err(e)` and `None` fail
+/// the test, so a test body can use `?`.
+pub(crate) fn test_result(ty: &Ty) -> bool {
+    match ty {
+        Ty::Unit => true,
+        Ty::Result(ok, _) | Ty::Option(ok) => **ok == Ty::Unit,
+        _ => false,
+    }
+}
+
 /// Check hook and test signatures against their scopes. A plain top-level
-/// `@test` keeps the Edition 2026 parameterless Unit rule and message.
+/// `@test` takes no parameters and returns `Unit`, `Result[Unit, E]` or
+/// `Option[Unit]`.
 pub(crate) fn validate(g: &Globals, program: &Program) -> Fallible<()> {
     let scopes = hooks(program)?;
     for f in &program.functions {
@@ -149,9 +161,19 @@ pub(crate) fn validate(g: &Globals, program: &Program) -> Fallible<()> {
                 if fixture.is_none()
                     && cases.is_none()
                     && !snapshot
-                    && (!sig.params.is_empty() || sig.result != Ty::Unit)
+                    && (!sig.params.is_empty() || !test_result(&sig.result))
                 {
-                    return error("@test requires a parameterless Unit function".into());
+                    // The forms a test may take come first (ADR 0194); the
+                    // rest says which part does not fit and the forms that
+                    // do take parameters (#250).
+                    let detail = if sig.params.is_empty() {
+                        format!("this one returns {}", sig.result)
+                    } else {
+                        "parameters receive case values with @test(cases = [...]) or the fixture of an enclosing @before_each".to_owned()
+                    };
+                    return error(format!(
+                        "@test requires a parameterless function that returns Unit, Result[Unit, E] or Option[Unit]; {detail}"
+                    ));
                 }
                 let mut params = &sig.params[..];
                 if let Some(t) = fixture {
@@ -165,8 +187,8 @@ pub(crate) fn validate(g: &Globals, program: &Program) -> Fallible<()> {
                 if snapshot && sig.result != Ty::String {
                     return error("@test(snapshot) must return the snapshot String".into());
                 }
-                if !snapshot && sig.result != Ty::Unit {
-                    return error("@test must return Unit".into());
+                if !snapshot && !test_result(&sig.result) {
+                    return error("@test must return Unit, Result[Unit, E] or Option[Unit]".into());
                 }
                 let Some(cases) = cases else {
                     if !params.is_empty() {

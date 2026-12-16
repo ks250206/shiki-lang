@@ -115,12 +115,12 @@ async fn message(req: http.Request) -> Result[http.Response, String] effects { A
   if req.method != "GET" || req.path != "/message" {
     return Ok(http.empty(404))
   }
-  let body = (await Fs.read_text("message.txt"))?
+  let body = await Fs.read_text("message.txt")?
   http.text(200, body)
 }
 
 async fn serve() -> Result[Unit, String] effects { Async, Network, FileSystem } {
-  let server = (await Http.listen("127.0.0.1:8080"))?
+  let server = await Http.listen("127.0.0.1:8080")?
   defer { let closed = await Http.close(server) }
   await web.serve_async(server, message, 1)
 }
@@ -155,12 +155,12 @@ import std.http
 import std.web
 
 async fn slow(req: http.Request) -> Result[http.Response, String] effects { Async, Clock } {
-  if req.path == "/slow" { (await Task.sleep(2000))? }
+  if req.path == "/slow" { await Task.sleep(2000)? }
   http.text(200, "done " + req.path)
 }
 
 async fn serve() -> Result[Unit, String] effects { Async, Network, Clock } {
-  let server = (await Http.listen("127.0.0.1:8080"))?
+  let server = await Http.listen("127.0.0.1:8080")?
   let options = web.ServeOptions { count: 0, limit: 4 }
   await web.serve_concurrent(server, slow, options)
 }

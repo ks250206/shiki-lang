@@ -46,6 +46,26 @@ fn main() effects { Console } {
 
 `as geo` はこのファイルで使う別名です。`import math.geometry` とだけ書く場合は、最後の名前を使って `geometry.Point` と `geometry.norm2(p)` と書きます。
 
+関数の引数やローカル変数には、別名と同じ名前を付けられます。その変数が見える範囲では、`path.len()` のような書き方は変数のメソッドやフィールドを指し、範囲の外では別名のままです。
+
+```shiki
+import std.path
+
+fn describe(path: String) -> String { format("{} ({} 文字)", path, path.len()) }
+
+fn main() effects { Console } {
+  println(describe("logs/a.txt"))
+  println(path.join("logs", "b.txt"))
+}
+```
+
+```text title="実行結果"
+logs/a.txt (10 文字)
+logs/b.txt
+```
+
+変数が別名を隠している範囲でモジュールの関数（`path.join` など）を呼ぼうとすると、型の誤りに「the variable 'path' shadows the module alias 'path' of std.path here」と理由が添えられます。変数の名前を変えてください。同じファイルの関数・型・定数の名前は、従来どおり別名と重ねられません。
+
 ## 名前を選んで読み込む
 
 `import パス.{名前, ...}` と書くと、選んだ型、関数、定数、トレイトをモジュール名なしで使えます。列挙型を選ぶと、その列挙子は `Shape.Circle` のように型名から書けます。
@@ -64,7 +84,7 @@ fn main() effects { Console } {
 100
 ```
 
-選んだ型の関連関数（`Holder.new()`）や、名前付きのフィールドを持つ列挙子（`Shape.Rect { w: 5 }`）もそのまま使えます。名前が多いときは波括弧の中で改行でき、最後の名前の後にカンマを置いても構いません。同じモジュールから二度選ぶと、選んだ名前を合わせたものになります。波括弧の中で名前を変えること（`import geo.{Pt as P}`）はできないので、`import geo as g` として `g.Pt` と書きます。`shiki lint` は選んだ名前ごとに使われているかを調べ、使っていない名前だけを `SHK-W005` で報告します。
+選んだ型の関連関数（`Holder.new()`）や、名前付きのフィールドを持つ列挙子（`Shape.Rect { w: 5 }`）もそのまま使えます。列挙子を直接選ぶと（`import geo.{Rect, Dot}`）、同じモジュールの中と同じく `Rect { w: 5 }`・`Dot` と書け、`match` でも `Rect { w, .. }` と分解できます。公開マクロも選べ（`import geo.{clamp}`）、`clamp!(x)` と呼べます。名前が多いときは波括弧の中で改行でき、最後の名前の後にカンマを置いても構いません。同じモジュールから二度選ぶと、選んだ名前を合わせたものになります。波括弧の中で名前を変えること（`import geo.{Pt as P}`）はできないので、`import geo as g` として `g.Pt` と書きます。`shiki lint` は選んだ名前ごとに使われているかを調べ、使っていない名前だけを `SHK-W005` で報告します。
 
 選んだ名前が同じファイルの宣言や別の `import` の名前と重なると `SHK-N002`、公開されていない名前や存在しない名前はそれぞれ `SHK-N004`、`SHK-N001` です。選んだ名前を他のモジュールにも公開するには、次の `pub import` を使います。
 

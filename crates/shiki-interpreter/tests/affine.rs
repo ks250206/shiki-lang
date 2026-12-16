@@ -55,7 +55,7 @@ fn reject_aliasing_even_through_inference_and_repeated_contexts() {
         "for i in 0..<2 { spend(t); }",
         "let f = fn() { spend(t) }",
         "match Some(t) { Some(v) if spend(v) == 0 => (), _ => () }",
-        "let mut alias = t",
+        "let mut alias = t; spend(t);",
         "let it = [t]",
         "let a = copy(t)",
         "let f = copy; let a = f(Some(t))",
@@ -174,7 +174,7 @@ fn generic_affine_containers_move_as_a_whole() {
         "let s = Full(box); let f = fn() { take(s) }",
         "let s = Full(box); let _ = copy(s)",
         "let x = [Full(box)]",
-        "let mut s = Full(box)",
+        "let mut s = Full(box); take(s); take(s);",
         "let vacant = Vacant; println(vacant); take(vacant);",
     ] {
         let src = format!(
@@ -270,12 +270,147 @@ fn struct_updates_move_affine_bases() {
         let src = format!("fn main() {{ {body} }}");
         assert_eq!(run(&src).unwrap_err().code, "SHK-T013", "{body}");
     }
-    // Mutable bindings must hold copyable values, so affine records can never
-    // be assigned field by field.
-    let d = run("fn main() { let mut t = issue(); t.n = 2 }").unwrap_err();
+    // A mutable binding may hold an affine record (#255): a field is
+    // assigned in place, but not after the record was moved.
+    let src = "fn main() effects { Console } { let mut t = issue(); t.n = 2; println(spend(t)) }";
+    assert_eq!(run(src).unwrap(), "2\n");
+    let d = run("fn main() { let mut t = issue(); spend(t); t.n = 2 }").unwrap_err();
     assert_eq!(d.code, "SHK-T013");
-    assert!(
-        d.message.contains("mutable bindings must be copyable"),
-        "{d:?}"
-    );
+    assert!(d.message.contains("value already moved"), "{d:?}");
+}
+
+#[test]
+fn mutable_affine_bindings_are_assigned_again_after_each_move() {
+    // #255: a loop may move a mutable variable declared outside it if
+    // every iteration assigns it again before the next one.
+    let src = "
+    fn bump(t: Ticket) -> Ticket { Ticket { n: t.n + 1, ..t } }
+    fn main() effects { Console } {
+        let mut t = issue()
+        for i in 0..<10001 { t = bump(t) }
+        println(t.n)
+        let mut u = issue()
+        spend(u)
+        u = issue()
+        let mut i = 0
+        while spend(u) < 5 {
+            u = Ticket { n: i, ..issue() }
+            i += 1
+        }
+        u = issue()
+        loop {
+            let n = spend(u)
+            u = Ticket { n: n * 2 }
+            if n > 8 { break }
+        }
+        println(spend(u))
+        let mut w = issue()
+        'outer: for a in 0..<3 {
+            for b in 0..<3 {
+                let n = spend(w)
+                w = Ticket { n: n + b }
+                if b == 1 { continue 'outer }
+            }
+        }
+        println(spend(t) + spend(w))
+    }";
+    assert_eq!(run(src).unwrap(), "10002\n32\n10006\n");
+    for body in [
+        // No assignment on some path before the next iteration.
+        "let mut t = issue(); for i in 0..<2 { spend(t); }",
+        "let mut t = issue(); for i in 0..<2 { if spend(t) > 0 { t = issue() } }",
+        "let mut t = issue(); for i in 0..<2 { spend(t); if i > 0 { continue }; t = issue() }",
+        "let mut t = issue(); while true { spend(t); }",
+        "let mut t = issue(); for a in 0..<2 { for b in 0..<2 { spend(t); }; t = issue() }",
+        "let mut t = issue(); match 1 { 1 => { spend(t); }, _ => { t = issue() } }; spend(t);",
+        // The value is moved after the loop when an iteration breaks after
+        // moving it, or when the condition moved it.
+        "let mut t = issue(); for i in 0..<2 { spend(t); break }; spend(t);",
+        "let mut t = issue(); while spend(t) > 0 { t = issue() }; spend(t);",
+        // Immutable bindings, guards and closures still cannot consume.
+        "let t = issue(); for i in 0..<2 { spend(t); }",
+        "let mut t = issue(); match 1 { _ if spend(t) > 0 => (), _ => () }",
+        "let mut t = issue(); let f = fn() { spend(t) }",
+        "let mut t = issue(); spend(t); spend(t);",
+    ] {
+        let src = format!("fn main() {{ {body} }}");
+        assert_eq!(run(&src).unwrap_err().code, "SHK-T013", "{body}");
+    }
+}
+
+#[test]
+fn copyable_fields_are_read_without_moving_the_record() {
+    // #255: reading a copyable field leaves an affine record in place; a
+    // struct update then moves it exactly once.
+    let src = "
+    affine struct Conn { id: Int, seq: Int, label: String }
+    affine struct Wrapper { t: Ticket, n: Int }
+    fn bump(c: Conn) -> Conn { Conn { seq: c.seq + 1, ..c } }
+    fn main() effects { Console } {
+        let c = bump(bump(Conn { id: 3, seq: 0, label: \"a\" }))
+        println(c.id + c.seq)
+        println(c.label)
+        let w = Wrapper { t: issue(), n: 4 }
+        println(w.n)
+        println(spend(w.t))
+    }";
+    assert_eq!(run(src).unwrap(), "5\na\n4\n1\n");
+    for body in [
+        // A field read after the record moved.
+        "let c = issue(); spend(c); println(c.n)",
+        "let c = issue(); let d = Ticket { n: 1, ..c }; println(c.n)",
+        // An affine field moves the whole record.
+        "let w = Wrapper { t: issue(), n: 1 }; let t = w.t; println(w.n)",
+        "let w = Wrapper { t: issue(), n: 1 }; spend(w.t); spend(w.t);",
+        // A closure still cannot capture the record.
+        "let c = issue(); let f = fn() -> Int { c.n }",
+    ] {
+        let src = format!(
+            "affine struct Wrapper {{ t: Ticket, n: Int }} fn main() effects {{ Console }} {{ {body} }}"
+        );
+        assert_eq!(run(&src).unwrap_err().code, "SHK-T013", "{body}");
+    }
+}
+
+#[test]
+fn assignments_count_only_where_they_run() {
+    // An if whose else diverges keeps the surviving branch's assignment.
+    let src = "
+    fn go(b: Bool) -> Int {
+        let mut t = issue()
+        let a = spend(t)
+        if b { t = issue() } else { return 0 }
+        a + spend(t)
+    }
+    fn again() -> Int {
+        let mut t = issue()
+        let a = spend(t)
+        loop {
+            t = issue()
+            break
+        }
+        a + spend(t)
+    }
+    fn main() effects { Console } {
+        println(go(true))
+        println(again())
+    }";
+    assert_eq!(run(src).unwrap(), "2\n2\n");
+    for body in [
+        // A deferred consume still takes the binding at block exit, even
+        // after it is assigned again.
+        "let mut t = issue(); defer { let x = spend(t) }; t = issue(); let b = spend(t)",
+        // ... and even if the deferred body assigns it again itself.
+        "let mut t = issue(); defer { let x = spend(t); t = issue() }; let b = spend(t)",
+        // A deferred assignment runs only when the block exits.
+        "let mut t = issue(); let a = spend(t); defer { t = issue() }; let b = spend(t)",
+        // The right operand of a short-circuit may be skipped.
+        "let mut t = issue(); let a = spend(t); let ok = false && { t = issue(); true }; let b = spend(t)",
+        "let mut t = issue(); let a = spend(t); let ok = true || { t = issue(); true }; let b = spend(t)",
+    ] {
+        let src = format!("fn main() {{ {body} }}");
+        let d = run(&src).unwrap_err();
+        assert_eq!(d.code, "SHK-T013", "{body}");
+        assert!(d.message.contains("value already moved"), "{body}: {d:?}");
+    }
 }

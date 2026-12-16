@@ -78,7 +78,7 @@ async fn fetch() -> Result[http.Response, String] effects { Async, Network } {
 
 ```shiki
 async fn status() -> Result[Int, String] effects { Async, Network } {
-  let reply = (await Task.timeout(500, Http3.request("sensor.test", "127.0.0.1:4433", "GET", "/status", [], [])))??
+  let reply = await Task.timeout(500, Http3.request("sensor.test", "127.0.0.1:4433", "GET", "/status", [], []))??
   Ok(reply.0)
 }
 ```

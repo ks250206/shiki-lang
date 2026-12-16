@@ -1,0 +1,18 @@
+// SHK-T013
+affine struct Ticket { n: Int }
+
+fn issue() -> Ticket { Ticket { n: 1 } }
+
+fn spend(t: Ticket) -> Int { t.n }
+
+// The right operand of `&&` assigns the ticket again, but `false &&` skips
+// it, so the second spend would use a moved value.
+fn twice() -> Int {
+  let mut t = issue()
+  let a = spend(t)
+  let ok = false && {
+    t = issue()
+    true
+  }
+  a + spend(t)
+}

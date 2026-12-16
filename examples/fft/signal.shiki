@@ -28,8 +28,8 @@ pub fn analyze_window(samples: Array[Quantity[F64, Volt]], rate: Quantity[F64, H
   let input = samples.window(window)?
   let coefficients = input.rfft()?
   let full = (0..<n).map(fn(k: Int) {
-      if k <= n / 2 { coefficients[k] } else { coefficients[n - k].conj() }
-    }).collect()
+    if k <= n / 2 { coefficients[k] } else { coefficients[n - k].conj() }
+  }).collect()
   let back = full.ifft()?
   let zero = Quantity[F64, Volt](0.0)
   let mut error = 0.0
@@ -47,21 +47,21 @@ pub fn analyze_window(samples: Array[Quantity[F64, Volt]], rate: Quantity[F64, H
     _ => 1.0,
   }
   let bins = (0..=(n / 2)).map(fn(k: Int) {
-      let scale = if k == 0 || 2 * k == n { 1.0 } else { 2.0 }
-      let hz = rate * (k.to_f64() / size)
-      let amplitude = (coefficients[k] * (scale / (size * gain))).abs()
-      Bin { frequency_hz: hz.value(), amplitude_v: amplitude.value() }
-    }).collect()
+    let scale = if k == 0 || 2 * k == n { 1.0 } else { 2.0 }
+    let hz = rate * (k.to_f64() / size)
+    let amplitude = (coefficients[k] * (scale / (size * gain))).abs()
+    Bin { frequency_hz: hz.value(), amplitude_v: amplitude.value() }
+  }).collect()
   if !bins.iter().all(fn(b: Bin) { b.amplitude_v.is_finite() }) {
     return Err("non-finite amplitude")
   }
   let volts = fn(x: Quantity[F64, Volt]) { x.value() }
   Ok(Report {
-      input_v: samples.iter().map(volts).collect(),
-      windowed_v: input.iter().map(volts).collect(),
-      bins: bins,
-      max_error_v: error,
-    })
+    input_v: samples.iter().map(volts).collect(),
+    windowed_v: input.iter().map(volts).collect(),
+    bins: bins,
+    max_error_v: error,
+  })
 }
 
 pub fn demo(second_hz: F64, amplitude_v: F64, hann: Bool) -> Result[Report, String] {
@@ -69,9 +69,9 @@ pub fn demo(second_hz: F64, amplitude_v: F64, hann: Bool) -> Result[Report, Stri
     return Err("invalid tone")
   }
   let samples = (0..<128).map(fn(i: Int) {
-      let phase = 6.283185307179586 * i.to_f64() / 128.0
-      Quantity[F64, Volt]((8.0 * phase).sin() + amplitude_v * (second_hz * phase).sin())
-    }).collect()
+    let phase = 6.283185307179586 * i.to_f64() / 128.0
+    Quantity[F64, Volt]((8.0 * phase).sin() + amplitude_v * (second_hz * phase).sin())
+  }).collect()
   analyze(samples, Quantity[F64, Hz](128.0), hann)
 }
 

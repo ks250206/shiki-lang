@@ -1,0 +1,7 @@
+// SHK-T001
+enum AppError { Io(String) }
+
+fn flag() -> Result[Int, Bool] { Err(true) }
+
+// `?` converts errors only through a From implementation.
+fn run() -> Result[Int, AppError] { Ok(flag()?) }

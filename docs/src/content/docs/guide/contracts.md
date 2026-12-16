@@ -33,7 +33,7 @@ fn main() effects { Console } {
 
 ## 実行例をテストにする
 
-`assert` はその行で条件を確認します。`@test` は引数を取らず `Unit` を返す関数に付けます。次のファイルには `main` は不要です。
+`assert` はその行で条件を確認します。`@test` は引数を取らず `Unit` を返す関数に付けます（`?` を使うテストは後述の `Result[Unit, E]` や `Option[Unit]` も返せます）。次のファイルには `main` は不要です。
 
 ```shiki title="arithmetic.shiki"
 fn square(x: Int) -> Int { x * x }
@@ -62,6 +62,38 @@ arithmetic.shiki:10:10: error[SHK-R003]: assertion failed: left == right; left: 
 ```
 
 `assert` の条件が `==`、`!=`、`<`、`<=`、`>`、`>=` の比較なら、診断に左辺と右辺の値を `println` と同じ形式で表示します。長い配列や文字列は各 80 文字で切り、`...` を付けます。比較以外の条件では従来どおり `assertion failed` だけを表示します。この表示はインタプリタ、ネイティブ、Wasm、JavaScript のどの実行先でも同じです。
+
+テストの中で `?` を使うときは、`Result[Unit, E]` か `Option[Unit]` を返します。`Ok(())` と `Some(())` は成功、`Err(e)` と `None` は失敗で、返した値を `SHK-R011` の診断に表示します。非同期のテストやパラメーター化したテストでも同じです。
+
+```shiki title="parse_test.shiki"
+fn parse(s: String) -> Result[Int, String] {
+  match s.to_int() {
+    Some(n) => Ok(n),
+    None => Err("not a number: " + s),
+  }
+}
+
+@test
+fn parses() -> Result[Unit, String] {
+  assert parse("42")? == 42
+  Ok(())
+}
+
+@test
+fn finds_first() -> Option[Unit] {
+  let first = [3, 4].first()?
+  assert first == 3
+  Some(())
+}
+```
+
+`parses` の `"42"` を `"x"` に書き換えると、次のように失敗します。
+
+```text
+test 'parses' failed
+parse_test.shiki:9:4: error[SHK-R011]: the test returned Err("not a number: x")
+1 test(s) passed, 1 failed: parses
+```
 
 `--format json` では、失敗ごとに診断の JSON に `"test"` を加えた行を出力し、最後に要約を 1 行で出力します。要約には成功・失敗・スキップの件数と、テストごとの名前・ファイル・行・結果・所要時間を並べた `"tests"` が入ります。`"failed"` と `"failures"` は失敗があるときだけ出力します。
 

@@ -32,23 +32,23 @@ fn main() effects { Console, State } {
   println((0..<4).fold([7], append))
   // An accumulator read twice in one step is copied, not consumed.
   let snaps = (0..<4).fold([], fn(acc: Array[Array[Int]], i: Int) {
-      acc.push(if acc.is_empty() { [i] } else { acc[acc.len() - 1].push(i) })
-    })
+    acc.push(if acc.is_empty() { [i] } else { acc[acc.len() - 1].push(i) })
+  })
   println(snaps)
   let doubled = [1, 2].iter().fold([0], fn(acc: Array[Int], x: Int) { acc.concat(acc).push(x) })
   println(doubled)
   // Map and Set accumulators, and a match in tail position.
   let words = ["a", "bb", "a", "ccc"]
   let counts = words.iter().fold(Map.new(), fn(m: Map[String, Int], w: String) {
-      m.upsert(w, 1, fn(n: Int) { n + 1 })
-    })
+    m.upsert(w, 1, fn(n: Int) { n + 1 })
+  })
   let set = [3, 1, 3, 2].iter().fold(Set.new(), fn(s: Set[Int], x: Int) { s.insert(x) })
   let some = [Some(1), None, Some(3)].iter().fold([], fn(acc: Array[Int], o: Option[Int]) {
-      match o {
-        Some(v) => acc.push(v),
-        None => acc,
-      }
-    })
+    match o {
+      Some(v) => acc.push(v),
+      None => acc,
+    }
+  })
   println(format("{} {} {}", counts, set, some))
   // Nested accumulators keep their inner arrays separate.
   let row = [0]

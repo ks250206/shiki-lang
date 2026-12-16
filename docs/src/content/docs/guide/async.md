@@ -143,7 +143,7 @@ Err("timeout")
 
 ```shiki
 async fn read_chunk(chunks: TcpChunks) -> Result[Option[Array[Int]], String] effects { Async, Network } {
-  (await Task.timeout(500, Tcp.next(chunks)))?
+  await Task.timeout(500, Tcp.next(chunks))?
 }
 ```
 

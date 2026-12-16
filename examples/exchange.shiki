@@ -4,11 +4,11 @@ struct Output { name: String, power_w: F64 }
 fn report(csv: String) -> Result[String, String] {
   let rows: Array[Input] = Csv.decode(csv)?
   let values = rows.iter().map(fn(row: Input) {
-      let voltage = Quantity[F64, Volt](row.voltage_v)
-      let current = Quantity[F64, Ampere](row.current_a)
-      let power: Quantity[F64, Watt] = voltage * current
-      Output { name: row.name, power_w: power.value() }
-    }).collect()
+    let voltage = Quantity[F64, Volt](row.voltage_v)
+    let current = Quantity[F64, Ampere](row.current_a)
+    let power: Quantity[F64, Watt] = voltage * current
+    Output { name: row.name, power_w: power.value() }
+  }).collect()
   Json.encode(values)
 }
 

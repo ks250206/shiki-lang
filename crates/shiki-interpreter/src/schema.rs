@@ -17,6 +17,23 @@ fn attach_unit(shape: &mut Shape, unit: UnitSpec) {
     }
 }
 
+const INVARIANT_DECODE: &str = "convert a plain record and use try_from to check its invariant";
+const NEWTYPE_DECODE: &str = "decode the base value and call the newtype constructor";
+
+/// The advice of a schema error at an encoding call (#250): the messages
+/// of the schema itself are written for decoding.
+pub(crate) fn encoding_message(message: &str) -> Option<String> {
+    match message {
+        INVARIANT_DECODE => Some(
+            "a struct with an invariant cannot be encoded directly; copy its fields into a plain record (or a tuple) and encode that".into(),
+        ),
+        NEWTYPE_DECODE => Some(
+            "a newtype cannot be encoded directly; encode its base value with .value()".into(),
+        ),
+        _ => None,
+    }
+}
+
 /// The record name of `std.time.Timestamp`, an instant in SQL (ADR 0102).
 pub(crate) const TIMESTAMP: &str = "std::time::Timestamp";
 
@@ -96,9 +113,7 @@ impl Globals<'_> {
             }
             Ty::Named(name, _) if self.records.contains_key(name) => {
                 if self.guarded(name) {
-                    return Err(error(
-                        "convert a plain record and use try_from to check its invariant",
-                    ));
+                    return Err(error(INVARIANT_DECODE));
                 }
                 let mut wire = self.json_wire.get(name).cloned().unwrap_or_default();
                 let mut fields = BTreeMap::new();
@@ -106,9 +121,7 @@ impl Globals<'_> {
                 keys.sort();
                 for key in keys {
                     if key.starts_with('@') {
-                        return Err(error(
-                            "decode the base value and call the newtype constructor",
-                        ));
+                        return Err(error(NEWTYPE_DECODE));
                     }
                     let field = self.field(
                         name,

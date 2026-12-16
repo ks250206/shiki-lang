@@ -553,11 +553,23 @@ impl Checked<'_> {
         if result.is_ok() {
             let mut args: Vec<Value> = fixture.into_iter().collect();
             args.extend(case.args.iter().cloned());
+            let test = &functions[case.index];
             result = self
-                .invoke_test(&functions[case.index], args, out, timeout, options)
-                .map(|value| match value {
-                    Value::Lit(Literal::String(text)) if case.snapshot => Some(text.into_string()),
-                    _ => None,
+                .invoke_test(test, args, out, timeout, options)
+                .and_then(|value| match value {
+                    Value::Lit(Literal::String(text)) if case.snapshot => {
+                        Ok(Some(text.into_string()))
+                    }
+                    // `Err(e)` and `None` fail a test that returns Result or
+                    // Option (#253), like main (ADR 0114).
+                    Value::Variant(ref tag, _, _) if matches!(tag.as_str(), "Err" | "None") => {
+                        Err(Diagnostic::new(
+                            "SHK-R011",
+                            test.name.span,
+                            format!("the test returned {value}"),
+                        ))
+                    }
+                    _ => Ok(None),
                 });
         }
         for (i, fixture) in fixtures.into_iter().enumerate().rev() {
@@ -752,7 +764,15 @@ impl Checked<'_> {
     /// with `invariant` clauses (ADR 0111).
     pub(crate) fn verify_default_invariants(&self) -> Fallible<()> {
         for s in &self.program.structs {
-            if !self.globals.guarded(&s.name.text) || !s.generics.is_empty() {
+            // A refined newtype (`newtype N = Int where ...`) checks its
+            // predicate in the same `@try_from` constructor (#246).
+            let refined = s.fields.len() == 1
+                && s.fields[0].0.text == "@inner"
+                && self
+                    .globals
+                    .functions
+                    .contains_key(&format!("{}@try_from", s.name.text));
+            if !(self.globals.guarded(&s.name.text) || refined) || !s.generics.is_empty() {
                 continue;
             }
             let all_defaulted = !s.fields.is_empty()
@@ -836,13 +856,17 @@ impl Checked<'_> {
             match checked {
                 Value::Variant(tag, _, _) if tag == "Ok" => {}
                 Value::Variant(tag, _, _) if tag == "Err" => {
+                    let name = crate::types::display_name(&s.name.text);
                     return Err(Diagnostic::new(
                         "SHK-T012",
                         s.name.span,
-                        format!(
-                            "default field values for {} violate its invariant",
-                            crate::types::display_name(&s.name.text)
-                        ),
+                        if refined {
+                            format!(
+                                "the derived default of newtype {name} (the default of its base type) does not satisfy its where predicate; implement Default by hand"
+                            )
+                        } else {
+                            format!("default field values for {name} violate its invariant")
+                        },
                     ));
                 }
                 _ => unreachable!("@try_from returns Result"),
