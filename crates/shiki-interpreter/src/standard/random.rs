@@ -516,7 +516,7 @@ fn draw(name: &str, args: &[V]) -> Data<V> {
     V::variant(TUPLE, vec![value, int(rng.0 as i64)], Span::default()).map_err(|d| d.message)
 }
 
-pub(crate) fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
+pub fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
     result(draw(name, args), span)
 }
 

@@ -62,7 +62,7 @@ pub use eval::{CliOutcome, Debugger, FunctionStats};
 #[cfg(not(target_family = "wasm"))]
 mod backend;
 #[cfg(not(target_family = "wasm"))]
-pub use backend::source_table;
+pub use backend::{Lowered, runtime_library, source_table};
 
 pub const ABI_VERSION: u32 = 3;
 

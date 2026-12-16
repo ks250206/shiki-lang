@@ -69,6 +69,195 @@ enum Mode {
     Producer,
 }
 
+/// The runtime modules of a full-runtime program (ADR 0220).
+struct Modules {
+    standard: std::collections::BTreeSet<&'static str>,
+    codec: bool,
+    files: bool,
+    entropy: bool,
+    environment: bool,
+}
+
+/// The program-independent part of a full-runtime program: the runtime
+/// modules, then the small runtime of `compiled.rs.in` (ADR 0220).
+fn runtime_source(modules: &Modules) -> String {
+    let mut out = String::from(
+        "#![allow(unused,unreachable_code,unused_parens,unexpected_cfgs)]\nextern crate self as shiki_syntax;\n",
+    );
+    out.push_str(include_str!("../../shiki-syntax/src/core_types.rs"));
+    for (name, body) in [
+        ("value", include_str!("value.rs")),
+        ("array", include_str!("array.rs")),
+        ("bulk", include_str!("bulk.rs")),
+        ("cursor", include_str!("cursor.rs")),
+        ("portable", include_str!("portable.rs")),
+        ("ownership", include_str!("ownership.rs")),
+        ("atomic", include_str!("atomic.rs")),
+        ("autodiff", include_str!("autodiff.rs")),
+        ("basics", include_str!("basics.rs")),
+        ("science", include_str!("science.rs")),
+        ("tensor", include_str!("tensor.rs")),
+        ("graph", include_str!("graph.rs")),
+        ("linear", include_str!("linear.rs")),
+        ("operations", include_str!("operations.rs")),
+        ("hooks", include_str!("hooks.rs")),
+        ("queue", include_str!("queue.rs")),
+        ("soa", include_str!("soa.rs")),
+        ("fmath", include_str!("fmath.rs")),
+    ] {
+        writeln!(out, "pub mod {name} {{\n{body}\n}}").unwrap();
+    }
+    if modules.codec {
+        writeln!(out, "pub mod codec {{\n{}\n}}", include_str!("codec.rs")).unwrap();
+    }
+    if modules.files {
+        writeln!(
+            out,
+            "mod suggest {{\n{}\n}}\nmod types {{ pub(crate) const FILE_METADATA: &str = {:?}; }}",
+            include_str!("../../shiki-syntax/src/suggest.rs"),
+            crate::types::FILE_METADATA
+        )
+        .unwrap();
+        // The stream types and their operations, without the policy
+        // methods of the interpreter's host.
+        let streams = include_str!("host/io.rs");
+        let streams = streams[..streams.find("\nimpl Policy {").unwrap()].replace(
+            "use super::{Control, Policy, Result, Value, string};",
+            "use super::{Result, Value, string};",
+        );
+        out.push_str(
+            &include_str!("files.rs.in")
+                .replace("include!(\"@FILES@\");", include_str!("host/files.rs"))
+                .replace("include!(\"@IO@\");", &streams),
+        );
+    }
+    if !modules.standard.is_empty() {
+        out.push_str("pub mod standard { mod common {\n");
+        out.push_str(include_str!("standard/common.rs"));
+        out.push_str("} use common::*;\n");
+        if modules.files {
+            out.push_str("pub(crate) use common::{BYTE_LIMIT, array, array_slice, bytes};\npub(crate) use binary::TextEncoding;\n");
+            if !modules.standard.contains("binary") {
+                writeln!(
+                    out,
+                    "pub(crate) mod binary {{\n{}\n}}",
+                    include_str!("standard/binary.rs")
+                )
+                .unwrap();
+            }
+        }
+        if modules.standard.contains("discrete") {
+            writeln!(
+                out,
+                "mod sparse {{\n{}\n}}\nmod evolution {{\n{}\n}}",
+                include_str!("standard/sparse.rs"),
+                include_str!("standard/evolution.rs")
+            )
+            .unwrap();
+        }
+        if modules.standard.contains("sciformat") {
+            writeln!(
+                out,
+                "mod tiff {{\n{}\n}}\nmod parquet {{\n{}\n}}\nmod netcdf {{\n{}\n}}",
+                include_str!("standard/tiff.rs"),
+                include_str!("standard/parquet.rs"),
+                include_str!("standard/netcdf.rs")
+            )
+            .unwrap();
+        }
+        for name in &modules.standard {
+            if matches!(*name, "files" | "entropy" | "environment") {
+                continue;
+            }
+            if *name == "cnn" {
+                writeln!(out, "mod onnx {{\n{}\n}}", include_str!("standard/onnx.rs")).unwrap();
+            }
+            let body = match *name {
+                "cnn" => include_str!("standard/cnn.rs"),
+                "formats" => include_str!("standard/formats.rs"),
+                "calendar" => include_str!("standard/calendar.rs"),
+                "webform" => include_str!("standard/webform.rs"),
+                "plot" => include_str!("standard/plot.rs"),
+                "binary" => include_str!("standard/binary.rs"),
+                "compress" => include_str!("standard/compress.rs"),
+                "pattern" => include_str!("standard/pattern.rs"),
+                "exact" => include_str!("standard/exact.rs"),
+                "raster" => include_str!("standard/raster.rs"),
+                "safetensors" => include_str!("standard/safetensors.rs"),
+                "sciformat" => include_str!("standard/sciformat.rs"),
+                "discrete" => include_str!("standard/discrete.rs"),
+                "eis" => include_str!("standard/eis.rs"),
+                "inference" => include_str!("standard/inference.rs"),
+                "random" => include_str!("standard/random.rs"),
+                "digest" => include_str!("standard/digest.rs"),
+                // RustCrypto in place of the interpreter's aws-lc (ADR 0182).
+                "crypto" => include_str!("standard/crypto_portable.rs"),
+                _ => unreachable!(),
+            };
+            writeln!(out, "pub mod {name} {{\n{body}\n}}").unwrap();
+        }
+        out.push_str("}\n");
+    }
+    out.push_str(include_str!("compiled.rs.in"));
+    if modules.entropy {
+        out.push_str(include_str!("entropy.rs.in"));
+    }
+    // The policy's environment variables (ADR 0209).
+    if modules.environment {
+        out.push_str(include_str!("environment.rs.in"));
+    }
+    out
+}
+
+/// The standard modules of the runtime library: those that need no Cargo
+/// dependency (ADR 0220).
+const LIBRARY: [&str; 7] = [
+    "cnn",
+    "digest",
+    "discrete",
+    "eis",
+    "inference",
+    "random",
+    "webform",
+];
+
+/// The start of a program's own part, which names the runtime library as
+/// `shiki_syntax` like the runtime names itself (ADR 0220).
+const LINKED_HEADER: &str = "#![allow(unused,unreachable_code,unused_parens,unexpected_cfgs)]\nextern crate shiki_runtime as shiki_syntax;\nuse shiki_syntax::*;\n";
+
+/// The program's entry points, which the runtime library calls back.
+const LINKED_ENTRY: &str =
+    "fn link(){shiki_syntax::link(shiki_syntax::Program{call,method,producer,task,fail})}\n";
+
+/// A program as Rust source (ADR 0155, 0220).
+pub struct Lowered {
+    /// The whole program as one crate.
+    pub code: String,
+    /// Whether the crate asks for LLVM optimization: a direct unit with
+    /// loops.
+    pub optimize: bool,
+    /// A full-runtime program's own part, which links the crate of
+    /// [`runtime_library`] named `shiki_runtime` in place of the runtime
+    /// modules that `code` carries.
+    pub linked: Option<String>,
+}
+
+/// The source of the runtime library that full-runtime programs link
+/// (ADR 0220): every runtime module that needs no Cargo dependency, and the
+/// entry points through which it calls back into the program. It is the
+/// same for every program, native and WASM.
+pub fn runtime_library() -> String {
+    let mut out = runtime_source(&Modules {
+        standard: LIBRARY.into_iter().collect(),
+        codec: true,
+        files: false,
+        entropy: false,
+        environment: false,
+    });
+    out.push_str(include_str!("linked.rs.in"));
+    out
+}
+
 impl Checked<'_> {
     /// Only these closed, compiler-selected runtime features need Cargo.
     pub fn runtime_features(&self) -> Vec<&'static str> {
@@ -147,13 +336,37 @@ impl Checked<'_> {
     }
 
     fn lower_target(&self, table: &str, wasm: bool) -> Fallible<(String, bool)> {
+        let lowered = self.lower_linked(table, wasm)?;
+        Ok((lowered.code, lowered.optimize))
+    }
+
+    /// `lower_native_located` or `lower_wasm_located`, with the program's
+    /// own part for the runtime library when the program uses the full
+    /// runtime (ADR 0220).
+    pub fn lower_linked(&self, table: &str, wasm: bool) -> Fallible<Lowered> {
         let name = self.entry()?;
-        let (mut code, optimize) = match direct::lower(self, name) {
-            Some(code) => code,
-            None => (self.lower_program(Some(name), wasm)?, false),
-        };
+        if let Some((mut code, optimize)) = direct::lower(self, name) {
+            locate(&mut code, table, &self.program.shifted);
+            return Ok(Lowered {
+                code,
+                optimize,
+                linked: None,
+            });
+        }
+        let (mut code, runtime) = self.lower_parts(Some(name), wasm)?;
         locate(&mut code, table, &self.program.shifted);
-        Ok((code, optimize))
+        // Only a program whose runtime modules the library holds links it.
+        let linked = self
+            .runtime
+            .iter()
+            .all(|m| LIBRARY.contains(m) || (wasm && *m == "files"))
+            .then(|| format!("{LINKED_HEADER}{}{LINKED_ENTRY}", &code[runtime..]));
+        code.push_str("fn link(){}\n");
+        Ok(Lowered {
+            code,
+            optimize: false,
+            linked,
+        })
     }
 
     /// Why `lower_native` falls back to the full runtime: `None` when the
@@ -182,135 +395,34 @@ impl Checked<'_> {
     }
 
     fn lower_program(&self, main: Option<&str>, wasm: bool) -> Fallible<String> {
-        // File access links the interpreter's file module (ADR 0183).
+        let (mut out, _) = self.lower_parts(main, wasm)?;
+        if main.is_some() {
+            // One crate links its own entry points (ADR 0220).
+            out.push_str("fn link(){}\n");
+        }
+        Ok(out)
+    }
+
+    /// The runtime modules a program carries: the standard modules it uses,
+    /// the codec runtime and file access (ADR 0183).
+    fn runtime_modules(&self, wasm: bool) -> Modules {
         let files = self.runtime.contains("files") && !wasm;
-        let mut out = String::from(
-            "#![allow(unused,unreachable_code,unused_parens,unexpected_cfgs)]\nextern crate self as shiki_syntax;\n",
-        );
-        out.push_str(include_str!("../../shiki-syntax/src/core_types.rs"));
-        for (name, body) in [
-            ("value", include_str!("value.rs")),
-            ("array", include_str!("array.rs")),
-            ("bulk", include_str!("bulk.rs")),
-            ("cursor", include_str!("cursor.rs")),
-            ("portable", include_str!("portable.rs")),
-            ("ownership", include_str!("ownership.rs")),
-            ("atomic", include_str!("atomic.rs")),
-            ("autodiff", include_str!("autodiff.rs")),
-            ("basics", include_str!("basics.rs")),
-            ("science", include_str!("science.rs")),
-            ("tensor", include_str!("tensor.rs")),
-            ("graph", include_str!("graph.rs")),
-            ("linear", include_str!("linear.rs")),
-            ("operations", include_str!("operations.rs")),
-            ("hooks", include_str!("hooks.rs")),
-            ("queue", include_str!("queue.rs")),
-            ("soa", include_str!("soa.rs")),
-            ("fmath", include_str!("fmath.rs")),
-        ] {
-            writeln!(out, "mod {name} {{\n{body}\n}}").unwrap();
+        Modules {
+            standard: self.runtime.iter().copied().collect(),
+            codec: !self.globals.codecs.is_empty() || files,
+            files,
+            entropy: self.runtime.contains("entropy"),
+            environment: self.runtime.contains("environment") && !wasm,
         }
-        if !self.globals.codecs.is_empty() || files {
-            writeln!(out, "mod codec {{\n{}\n}}", include_str!("codec.rs")).unwrap();
-        }
-        if files {
-            writeln!(
-                out,
-                "mod suggest {{\n{}\n}}\nmod types {{ pub(crate) const FILE_METADATA: &str = {:?}; }}",
-                include_str!("../../shiki-syntax/src/suggest.rs"),
-                crate::types::FILE_METADATA
-            )
-            .unwrap();
-            // The stream types and their operations, without the policy
-            // methods of the interpreter's host.
-            let streams = include_str!("host/io.rs");
-            let streams = streams[..streams.find("\nimpl Policy {").unwrap()].replace(
-                "use super::{Control, Policy, Result, Value, string};",
-                "use super::{Result, Value, string};",
-            );
-            out.push_str(
-                &include_str!("files.rs.in")
-                    .replace("include!(\"@FILES@\");", include_str!("host/files.rs"))
-                    .replace("include!(\"@IO@\");", &streams),
-            );
-        }
-        if !self.runtime.is_empty() {
-            out.push_str("mod standard { mod common {\n");
-            out.push_str(include_str!("standard/common.rs"));
-            out.push_str("} use common::*;\n");
-            if files {
-                out.push_str("pub(crate) use common::{BYTE_LIMIT, array, array_slice, bytes};\npub(crate) use binary::TextEncoding;\n");
-                if !self.runtime.contains("binary") {
-                    writeln!(
-                        out,
-                        "pub(crate) mod binary {{\n{}\n}}",
-                        include_str!("standard/binary.rs")
-                    )
-                    .unwrap();
-                }
-            }
-            if self.runtime.contains("discrete") {
-                writeln!(
-                    out,
-                    "mod sparse {{\n{}\n}}\nmod evolution {{\n{}\n}}",
-                    include_str!("standard/sparse.rs"),
-                    include_str!("standard/evolution.rs")
-                )
-                .unwrap();
-            }
-            if self.runtime.contains("sciformat") {
-                writeln!(
-                    out,
-                    "mod tiff {{\n{}\n}}\nmod parquet {{\n{}\n}}\nmod netcdf {{\n{}\n}}",
-                    include_str!("standard/tiff.rs"),
-                    include_str!("standard/parquet.rs"),
-                    include_str!("standard/netcdf.rs")
-                )
-                .unwrap();
-            }
-            for name in &self.runtime {
-                if matches!(*name, "files" | "entropy" | "environment") {
-                    continue;
-                }
-                if *name == "cnn" {
-                    writeln!(out, "mod onnx {{\n{}\n}}", include_str!("standard/onnx.rs")).unwrap();
-                }
-                let body = match *name {
-                    "cnn" => include_str!("standard/cnn.rs"),
-                    "formats" => include_str!("standard/formats.rs"),
-                    "calendar" => include_str!("standard/calendar.rs"),
-                    "webform" => include_str!("standard/webform.rs"),
-                    "plot" => include_str!("standard/plot.rs"),
-                    "binary" => include_str!("standard/binary.rs"),
-                    "compress" => include_str!("standard/compress.rs"),
-                    "pattern" => include_str!("standard/pattern.rs"),
-                    "exact" => include_str!("standard/exact.rs"),
-                    "raster" => include_str!("standard/raster.rs"),
-                    "safetensors" => include_str!("standard/safetensors.rs"),
-                    "sciformat" => include_str!("standard/sciformat.rs"),
-                    "discrete" => include_str!("standard/discrete.rs"),
-                    "eis" => include_str!("standard/eis.rs"),
-                    "inference" => include_str!("standard/inference.rs"),
-                    "random" => include_str!("standard/random.rs"),
-                    "digest" => include_str!("standard/digest.rs"),
-                    // RustCrypto in place of the interpreter's aws-lc (ADR 0182).
-                    "crypto" => include_str!("standard/crypto_portable.rs"),
-                    _ => unreachable!(),
-                };
-                writeln!(out, "pub(crate) mod {name} {{\n{body}\n}}").unwrap();
-            }
-            out.push_str("}\n");
-        }
-        out.push_str(include_str!("compiled.rs.in"));
-        let entropy = self.runtime.contains("entropy");
-        if entropy {
-            out.push_str(include_str!("entropy.rs.in"));
-        }
-        // The policy's environment variables (ADR 0209).
-        let environment = self.runtime.contains("environment") && !wasm;
-        if environment {
-            out.push_str(include_str!("environment.rs.in"));
-        }
+    }
+
+    /// The generated code and the length of its leading runtime part, which
+    /// depends only on the runtime modules (ADR 0220).
+    fn lower_parts(&self, main: Option<&str>, wasm: bool) -> Fallible<(String, usize)> {
+        let modules = self.runtime_modules(wasm);
+        let (files, entropy, environment) = (modules.files, modules.entropy, modules.environment);
+        let mut out = runtime_source(&modules);
+        let runtime = out.len();
         let mut funcs = String::new();
         let mut tasks = String::new();
         let mut producers = String::new();
@@ -533,7 +645,9 @@ fn method_task(v:V,n:&str,mut a:Vec<V>,d:usize)->portable::Job<'static>{{
  match (owner,n){{ {task_methods} _=>unreachable!("checked async method") }}
 }}
 "#).unwrap();
-        let Some(main) = main else { return Ok(out) };
+        let Some(main) = main else {
+            return Ok((out, runtime));
+        };
         out.push_str(
             r#"
 fn fail(d: Diagnostic) -> ! {
@@ -589,13 +703,13 @@ fn stack_trap(site: Span) -> ! {
         if sig.function.asynchronous {
             writeln!(
                 out,
-                "fn main(){{big_stack(shiki_main,stack_trap)}}\nfn shiki_main(){{grant_files();let value=must(portable::block_on(task({main:?},vec![],0)));release_files();"
+                "fn main(){{link();big_stack(shiki_main,stack_trap)}}\nfn shiki_main(){{grant_files();let value=must(portable::block_on(task({main:?},vec![],0)));release_files();"
             )
             .unwrap();
         } else {
             writeln!(
                 out,
-                "fn main(){{big_stack(shiki_main,stack_trap)}}\nfn shiki_main(){{grant_files();let value=dispatch({main:?},vec![],0);release_files();"
+                "fn main(){{link();big_stack(shiki_main,stack_trap)}}\nfn shiki_main(){{grant_files();let value=dispatch({main:?},vec![],0);release_files();"
             )
             .unwrap();
         }
@@ -608,7 +722,7 @@ fn stack_trap(site: Span) -> ! {
             out.push_str("let _=value;");
         }
         out.push_str("}\n");
-        Ok(out)
+        Ok((out, runtime))
     }
 }
 /// Rust source for the table of an executable's sources (ADR 0128): each

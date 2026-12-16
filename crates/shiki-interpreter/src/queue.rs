@@ -268,7 +268,7 @@ pub struct Queue {
 }
 
 impl Queue {
-    pub(crate) fn empty(op: &str, args: &[V], span: Span) -> Fallible<Self> {
+    pub fn empty(op: &str, args: &[V], span: Span) -> Fallible<Self> {
         let mode = match op {
             "Deque.new" | "to_deque" => Mode::Deque,
             "BinaryHeap.min" | "BinaryHeap.min_by_key" | "to_min_heap" | "to_min_heap_by_key" => {
@@ -293,7 +293,7 @@ impl Queue {
             .max(link_depth(&self.heap))
     }
 
-    pub(crate) fn value(self) -> V {
+    pub fn value(self) -> V {
         let depth = self.depth();
         V::Queue(Arc::new(self), depth)
     }

@@ -384,7 +384,7 @@ fn err(message: String, span: Span) -> Result<Value, Diagnostic> {
 
 /// `T.default()`, `T.parse(s)` and the built-in `From`/`TryFrom`
 /// conversions, for the type that `desc` describes.
-pub(crate) fn static_call<M: Operations>(
+pub fn static_call<M: Operations>(
     vm: &mut M,
     mut args: Vec<Value>,
     span: Span,
@@ -588,7 +588,7 @@ impl Ord for Data {
 
 /// The runtime owner of a built-in value, for standard-trait impls whose
 /// target is a built-in type (`impl Mul[Vec2] for F64`).
-pub(crate) fn literal_owner(l: &Literal) -> Option<&'static str> {
+pub fn literal_owner(l: &Literal) -> Option<&'static str> {
     Some(match l {
         Literal::Int(_) => "Int",
         Literal::Float(_) => "F64",
@@ -651,7 +651,7 @@ fn fixed_owner(w: Width) -> &'static str {
 /// The operations of `Cell[T]` (ADR 0148): `@cell(op, cell, args...)`.
 /// `update` moves the payload into its pure callback, so an array or map in
 /// the cell is updated in place when nothing else shares it.
-pub(crate) fn cell<M: Operations>(
+pub fn cell<M: Operations>(
     vm: &mut M,
     mut args: Vec<Value>,
     span: Span,
@@ -714,7 +714,7 @@ pub(crate) fn cell<M: Operations>(
 /// `collect()` into `Result[Array[T], E]` or `Option[Array[T]]` (#215):
 /// the first `Err` or `None` of the collected items, otherwise every payload
 /// in an `Ok` or a `Some` (the tag of the second argument).
-pub(crate) fn iterate(mut args: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
+pub fn iterate(mut args: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
     let state = args.pop().unwrap();
     let depth = Value::depth(std::iter::once(&state), span)?;
     Ok(Value::Iterator(
