@@ -31,6 +31,15 @@ wit-component = "0.245.1"
 wit-bindgen-core = "0.54"
 wit-bindgen-rust = "0.54"
 
+# The RustCrypto crates of the generated program runtime (ADR 0182), so that
+# the audited workspace lockfile pins them (ADR 0030, scripts/audit.py).
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+hmac_crate = { package = "hmac", version = "0.12" }
+hkdf_crate = { package = "hkdf", version = "0.12" }
+pbkdf2_crate = { package = "pbkdf2", version = "0.12", default-features = false, features = ["hmac"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize", "fast"] }
+
 [features]
 http3 = ["shiki-interpreter/http3"]
 webrtc = ["shiki-interpreter/webrtc"]

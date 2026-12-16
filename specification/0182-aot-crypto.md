@@ -46,6 +46,7 @@ Err("AES-GCM authentication failed")
 
 - `std.crypto` を使うプログラムが `--target native` と `--target wasm` でビルドでき、インタープリターと同じ結果になる。従来は `SHK-B001` だった。
 - ランタイムの `Cargo.lock` にクレートが加わる。`shiki runtime fetch` で取得するクレートが増える。
+- ADR 0030 のとおり、ランタイムの依存は監査対象のワークスペースのロックと名前・版・配布元・チェックサムが一致しなければならない（`scripts/audit.py`）。そのため RustCrypto のクレートを `shiki-cli` の開発用の依存にも加え、ランタイムの `Cargo.lock` はワークスペースの `Cargo.lock` から必要な分だけを残して作り直した。`crates/shiki-cli/tests/runtime_crypto.rs` は、これらのクレートとインタープリターの aws-lc が AES-256-GCM・HMAC・HKDF・PBKDF2・Ed25519 で同じ結果を出すことを確かめる。
 - インタープリターの動作は変わらない。`shiki compat --against specification/edition-2026.json` の結果も変わらない。
 
 ## 試験

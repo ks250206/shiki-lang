@@ -56,9 +56,16 @@ impl Atomic {
     /// The prior value, or an error that leaves the word unchanged.
     pub(crate) fn fetch_add(&self, delta: i64) -> Result<i64, &'static str> {
         use std::sync::atomic::Ordering::SeqCst;
-        self.word
-            .fetch_update(SeqCst, SeqCst, |v| v.checked_add(delta))
-            .map_err(|_| "atomic integer overflow")
+        // A compare-and-swap loop: `fetch_update` is deprecated on newer
+        // toolchains and its replacement is missing on older ones.
+        let mut prior = self.word.load(SeqCst);
+        loop {
+            let next = prior.checked_add(delta).ok_or("atomic integer overflow")?;
+            match self.word.compare_exchange_weak(prior, next, SeqCst, SeqCst) {
+                Ok(_) => return Ok(prior),
+                Err(seen) => prior = seen,
+            }
+        }
     }
 
     /// Compare the exact bits, so `0.0` differs from `-0.0` and a NaN

@@ -87,9 +87,8 @@ function cryptoAesGcm(node, seal, args) {
   }
 }
 
-// PKCS #8 and SPKI wrappers of a raw Ed25519 seed and public key (RFC 8410).
+// The PKCS #8 wrapper of a raw Ed25519 seed (RFC 8410).
 const ed25519Private = Uint8Array.of(0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20);
-const ed25519Public = Uint8Array.of(0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00);
 
 function ed25519Key(node, prefix, raw, make) {
   const der = new Uint8Array(prefix.length + raw.length);
@@ -115,6 +114,77 @@ function ed25519Canonical(bytes) {
   const one = bytes[0] === 1 && top === 0 && middle.every(b => b === 0);
   const minusOne = full && bytes[0] === 0xec;
   return !(negative && (one || minusOne));
+}
+
+// Ed25519 verification as aws-lc and ed25519-dalek do it (RFC 8032 without
+// the cofactor): s below the group order, a public key that decodes to a
+// curve point, and the encoding of [s]B - [k]A equal to R byte for byte.
+// OpenSSL's checks for small-order points vary between Node.js releases, so
+// the verification does not go through node:crypto.
+const edP = (1n << 255n) - 19n;
+const edL = (1n << 252n) + 27742317777372353535851937790883648493n;
+const edMod = a => ((a % edP) + edP) % edP;
+function edPow(b, e) {
+  let r = 1n;
+  b = edMod(b);
+  for (; e > 0n; e >>= 1n, b = b * b % edP) if (e & 1n) r = r * b % edP;
+  return r;
+}
+const edInv = a => edPow(a, edP - 2n);
+const edD = edMod(-121665n * edInv(121666n));
+const edI = edPow(2n, (edP - 1n) / 4n);
+function edRecoverX(y, sign) {
+  if (y >= edP) return null;
+  const x2 = edMod((y * y - 1n) * edInv(edD * y * y + 1n));
+  if (x2 === 0n) return sign ? null : 0n;
+  let x = edPow(x2, (edP + 3n) / 8n);
+  if (edMod(x * x - x2) !== 0n) x = x * edI % edP;
+  if (edMod(x * x - x2) !== 0n) return null;
+  if (Number(x & 1n) !== sign) x = edP - x;
+  return x;
+}
+function edAdd([x1, y1, z1, t1], [x2, y2, z2, t2]) {
+  const a = edMod((y1 - x1) * (y2 - x2));
+  const b = edMod((y1 + x1) * (y2 + x2));
+  const c = edMod(2n * t1 * t2 % edP * edD);
+  const d = edMod(2n * z1 * z2);
+  const e = b - a, f = d - c, g = d + c, h = b + a;
+  return [edMod(e * f), edMod(g * h), edMod(f * g), edMod(e * h)];
+}
+function edMul(k, point) {
+  let r = [0n, 1n, 1n, 0n];
+  for (let q = point; k > 0n; k >>= 1n, q = edAdd(q, q)) if (k & 1n) r = edAdd(r, q);
+  return r;
+}
+function edLittle(bytes) {
+  let n = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) n = (n << 8n) | BigInt(bytes[i]);
+  return n;
+}
+function edCompress([x, y, z]) {
+  const zi = edInv(z);
+  let n = edMod(y * zi) | ((edMod(x * zi) & 1n) << 255n);
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i++, n >>= 8n) out[i] = Number(n & 0xffn);
+  return out;
+}
+const edBase = (() => {
+  const y = 4n * edInv(5n) % edP;
+  const x = edRecoverX(y, 0);
+  return [x, y, 1n, x * y % edP];
+})();
+function ed25519Verify(node, publicKey, message, signature) {
+  const s = edLittle(signature.subarray(32));
+  if (s >= edL) return false;
+  const encoded = edLittle(publicKey);
+  const y = encoded & ((1n << 255n) - 1n);
+  const x = edRecoverX(y, Number(encoded >> 255n));
+  if (x === null) return false;
+  const negated = [edMod(-x), y, 1n, edMod(-x * y)];
+  const digest = node.createHash("sha512").update(signature.subarray(0, 32)).update(publicKey).update(message).digest();
+  const k = edLittle(digest) % edL;
+  const r = edCompress(edAdd(edMul(s, edBase), edMul(k, negated)));
+  return r.every((b, i) => b === signature[i]);
 }
 
 function cryptoCompute(node, name, args) {
@@ -163,12 +233,7 @@ function cryptoCompute(node, name, args) {
       const message = cryptoInput(args[1], 0, cryptoLimit);
       const signature = cryptoFixed(args[2], 64);
       if (!ed25519Canonical(publicKey)) return false;
-      try {
-        const key = ed25519Key(node, ed25519Public, publicKey, k => node.createPublicKey(k));
-        return node.verify(null, message, key, signature);
-      } catch {
-        return false;
-      }
+      return ed25519Verify(node, publicKey, message, signature);
     }
     case "Crypto.password_hash":
     case "Crypto.password_verify": {
