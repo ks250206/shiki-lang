@@ -376,10 +376,29 @@ impl Loader<'_> {
                 let dep = &aliases[&import.alias.text];
                 let origin = self.exports[dep].reexports.get(&name.text).unwrap_or(dep);
                 let exported = &self.exports[origin];
-                let constant = self.libraries[dep].exports_const(&name.text);
+                // A macro of the module (#248) is expanded while parsing.
+                let constant = self.libraries[dep].exports_const(&name.text)
+                    || self.libraries[dep].macro_visibility(&name.text) == Some(true);
                 let public = |table: &Symbols| table.get(&name.text).copied();
                 let visible = [public(&exported.types), public(&exported.values)];
-                if !constant && visible.contains(&Some(false)) && !visible.contains(&Some(true)) {
+                let private_macro = self.libraries[dep].macro_visibility(&name.text) == Some(false);
+                if name.public
+                    && self.libraries[dep].macro_visibility(&name.text).is_some()
+                    && visible == [None, None]
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-P001",
+                        name.span,
+                        format!(
+                            "`pub import` cannot re-export the macro '{}'; importers import it from {} itself",
+                            name.text, import.path
+                        ),
+                    ));
+                }
+                if !constant
+                    && (private_macro
+                        || visible.contains(&Some(false)) && !visible.contains(&Some(true)))
+                {
                     return Err(Diagnostic::new(
                         "SHK-N004",
                         name.span,
@@ -629,6 +648,39 @@ impl Scope<'_> {
         }
         let alias = self.selected.get(head)?;
         Some(format!("{alias}::{text}"))
+    }
+
+    /// `Rect { .. }` where `Rect` is a struct-like variant imported by name
+    /// (`import geo.{Rect}`, #248): the variant and its hidden payload
+    /// struct `%geo::Shape@Rect` (ADR 0120), as written in source.
+    fn selected_record_variant(&self, n: &Name) -> Option<(Name, Name)> {
+        if self.selected.is_empty()
+            || n.text.contains(['.', '@', ':'])
+            || self.local_counts.contains_key(&n.text)
+        {
+            return None;
+        }
+        let alias = self.selected.get(&n.text)?;
+        let exported = self.exported(self.aliases.get(alias)?, &n.text).1;
+        // A struct of that name is a struct, not a variant.
+        if exported.types.contains_key(&n.text) || !exported.values.contains_key(&n.text) {
+            return None;
+        }
+        let suffix = format!("@{}", n.text);
+        let mut owners = exported
+            .types
+            .keys()
+            .filter_map(|k| k.strip_suffix(&suffix))
+            .filter(|owner| !owner.is_empty() && !owner.contains('@'));
+        let owner = owners.next()?;
+        if owners.next().is_some() {
+            return None;
+        }
+        let payload = Name {
+            text: format!("{alias}::{owner}{suffix}"),
+            ..n.clone()
+        };
+        Some((n.clone(), payload))
     }
 
     /// The owner of `owner.member(...)` written as `%alias::P` (or a `P`
@@ -1104,6 +1156,20 @@ impl Scope<'_> {
         Ok(())
     }
     fn pattern(&mut self, p: &mut Pattern) -> Fallible<()> {
+        // `Rect { w, .. }` matches a struct-like variant imported by name
+        // (#248), as `Shape.Rect { w, .. }` does.
+        if let PatKind::Struct(n, ..) = &p.kind
+            && let Some((variant, payload)) = self.selected_record_variant(n)
+            && let PatKind::Struct(_, fields, rest) = std::mem::replace(&mut p.kind, PatKind::Wild)
+        {
+            p.kind = PatKind::Variant(
+                variant,
+                vec![Pattern {
+                    kind: PatKind::Struct(payload, fields, rest),
+                    span: p.span,
+                }],
+            );
+        }
         // `geo.P(x, y)` matches a tuple struct of another module (#216).
         if let PatKind::Variant(n, _) = &p.kind
             && self.positional(n).is_some()
@@ -1175,6 +1241,28 @@ impl Scope<'_> {
             Var(n) => self.positional(n).filter(|&count| count == 0),
             _ => None,
         };
+        // `Rect { w: 1, h: 2 }` builds a struct-like variant imported by
+        // name (#248): its payload struct wrapped in the variant.
+        if let Struct(n, _) | DefaultStruct(n, _) = &e.kind
+            && let Some((variant, payload)) = self.selected_record_variant(&n.name)
+        {
+            let mut fields = std::mem::replace(&mut e.kind, Lit(Literal::Unit));
+            let mut type_args = vec![];
+            if let Struct(n, _) | DefaultStruct(n, _) = &mut fields {
+                n.name = payload;
+                type_args = std::mem::take(&mut n.type_args);
+            }
+            e.kind = Call(
+                Callee {
+                    name: variant,
+                    type_args,
+                },
+                vec![Expr {
+                    kind: fields,
+                    span: e.span,
+                }],
+            );
+        }
         if positional.is_some() {
             let kind = std::mem::replace(&mut e.kind, Lit(Literal::Unit));
             e.kind = match kind {

@@ -121,7 +121,7 @@ fn main() effects { Console } {
 7
 ```
 
-リポジトリのルートからは `shiki run examples/imported-macro/main.shiki` で実行できます。`box_size` は `packing` の別名です。マクロには `box_size.round_up!(...)`、同名の公開関数があれば関数には `box_size.round_up(...)` を使います。
+リポジトリのルートからは `shiki run examples/imported-macro/main.shiki` で実行できます。`box_size` は `packing` の別名です。マクロには `box_size.round_up!(...)`、同名の公開関数があれば関数には `box_size.round_up(...)` を使います。`import packing.{round_up}` と名前を選んで読み込むと、`round_up!(37, 8)` と書けます。選んだマクロは `pub import` で再公開できません。`import` を書かずに `packing.round_up!(...)` と書くと、`SHK-N001` で足りない `import` を示します。
 
 `round_up!` の中の `remainder!` は定義元の `packing` で解決されます。呼び出し元に同名のマクロがあっても、使うのは `packing` 内の定義です。`rest` も呼び出し元の変数とは別の束縛です。`remainder!` は非公開なので、直接 `box_size.remainder!(7, 4)` と書くと `SHK-N004` になります。別のモジュールから読み込んだマクロは自動では再公開されません。
 

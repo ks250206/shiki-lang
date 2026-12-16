@@ -421,6 +421,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         tuple_structs,
         unit_structs,
         selected_consts: Default::default(),
+        selected_names: Default::default(),
         local_consts: vec![],
         constant_arrays: Default::default(),
         local_const_scope: vec![],
@@ -705,6 +706,7 @@ fn declarations(
             selected.insert(name.text.clone(), qualified);
         }
     }
+    p.selected_names.clone_from(&selected);
     let mut traits = vec![];
     let mut impls = vec![];
     let mut operations = vec![];
@@ -901,6 +903,13 @@ fn declarations(
             } else if !test && p.eat("macro") {
                 let mut name = p.name()?;
                 name.public = public;
+                if p.selected_names.contains_key(&name.text) {
+                    return Err(Diagnostic::new(
+                        "SHK-N002",
+                        name.span,
+                        format!("'{}' is imported or declared twice", name.text),
+                    ));
+                }
                 if p.inspect {
                     p.macro_names.push(name.clone());
                 }
@@ -2030,6 +2039,10 @@ struct Parser<'a> {
     local_const_scope: Vec<(String, String)>,
     /// Constants imported by name, each with its qualified name (#216).
     selected_consts: std::collections::HashMap<String, String>,
+    /// Every name imported in braces (`import geo.{clamp}`, #216), with the
+    /// hidden alias of its module: `clamp!(x)` expands an imported macro
+    /// (#248).
+    selected_names: std::collections::HashMap<String, String>,
     /// Names of `struct P(Int, Int)` and `struct U` in this file (#216).
     tuple_structs: std::collections::HashSet<String>,
     unit_structs: std::collections::HashSet<String>,
@@ -4447,6 +4460,14 @@ impl<'a> Parser<'a> {
                     type_args = args;
                 }
                 if self.eat("!") {
+                    // `clamp!(x)` after `import geo.{clamp}` expands the
+                    // macro of that module (#248).
+                    if !name.text.contains("::")
+                        && !self.meta.contains(&name.text)
+                        && let Some(qualified) = self.selected_names.get(&name.text)
+                    {
+                        name.text.clone_from(qualified);
+                    }
                     self.expect("(")?;
                     let args = self.list(")", |p| p.expr(0, true))?;
                     if self.inspect && name.text.contains("::") {
@@ -5065,6 +5086,23 @@ impl<'a> Parser<'a> {
             && self.next_text() == "handle"
         {
             return Ok(name);
+        }
+        // `expr.clamp!(x)` without `import expr`: name the missing import
+        // rather than fail at the `!` (#248).
+        if in_expression
+            && !self.aliases.contains(&name.text)
+            && self.nth_text(2) == "!"
+            && self.nth_text(3) == "("
+        {
+            let member = self.next_text();
+            return Err(Diagnostic::new(
+                "SHK-N001",
+                name.span,
+                format!(
+                    "'{0}' is not an imported module; add `import {0}` to call {0}.{member}!(...), or `import {0}.{{{member}}}` to call {member}!(...)",
+                    name.text
+                ),
+            ));
         }
         if !self.aliases.is_empty() && self.aliases.contains(&name.text) && self.eat(".") {
             let member = self.name()?;
