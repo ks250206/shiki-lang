@@ -418,3 +418,124 @@ fn main() effects { Console } {
     check(&user).unwrap().run(&mut out).unwrap();
     assert_eq!(out, b"1\n");
 }
+
+/// `shiki check --policy` (ADR 0210): literal database and statement
+/// names, parameter counts and, against an existing SQLite file, the
+/// result columns and whether a statement returns rows.
+#[test]
+fn check_databases_matches_calls_to_the_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = sqlite(dir.path(), json!({}));
+    let error = |body: &str, policy: &Policy| {
+        let program = program(body);
+        let checked = check(&program).unwrap();
+        policy
+            .check_databases(&checked)
+            .err()
+            .map(|d| (d.code.to_string(), d.message))
+    };
+    let ok = r#"
+async fn main() -> Result[Unit, String] effects { Async, Database } {
+  let notes: Array[Note] = (await Db.query("app", "one", 1))?
+  let all: Array[Note] = (await Db.query("app", "all", ()))?
+  let n = (await Db.execute("app", "bump", (0.5, 1)))?
+  let tx = (await Db.begin("app"))?
+  let n = (await Db.execute_in(tx, "bump", (0.5, 2)))?
+  (await Db.commit(tx))?
+  Ok(())
+}
+"#;
+    // Without the file only names and parameter counts are checked.
+    assert_eq!(error(ok, &policy), None);
+    let cases = [
+        (
+            r#"(await Db.query("ap", "one", 1))?"#,
+            "database 'ap' is not in the policy (it names app)",
+        ),
+        (
+            r#"(await Db.query("app", "list", 1))?"#,
+            "statement 'list' is not approved for database 'app' (it approves add, all, bump, one)",
+        ),
+        (
+            r#"(await Db.query("app", "one", (1, 2)))?"#,
+            "statement 'one' of database 'app' takes 1 parameter, but the call passes 2",
+        ),
+        (
+            r#"(await Db.query_in(tx, "gone", 1))?"#,
+            "statement 'gone' is not approved for any database in the policy",
+        ),
+    ];
+    for (call, message) in cases {
+        let body = format!(
+            "async fn main() -> Result[Unit, String] effects {{ Async, Database }} {{\n  let tx = (await Db.begin(\"app\"))?\n  let rows: Array[Note] = {call}\n  Ok(())\n}}\n"
+        );
+        assert_eq!(
+            error(&body, &policy),
+            Some(("SHK-I006".to_string(), message.to_string())),
+            "{call}"
+        );
+    }
+    // Calls that Db.handle answers are not checked.
+    let mocked = r#"
+fn fake(op: String, database: String, statement: String, params: Array[Option[String]]) -> Result[(Int, Array[String], Array[Array[Option[String]]]), String] {
+  db.affected(1)
+}
+async fn main() effects { Async, Console, Database } {
+  let rows: Result[Array[Note], String] = await Db.handle(Db.query("other", "x", 7), fake)
+  println(rows)
+}
+"#;
+    assert_eq!(error(mocked, &policy), None);
+    // Against the file: columns and rows.
+    seed(dir.path());
+    assert_eq!(error(ok, &policy), None);
+    let short = r#"
+struct Brief { id: Int, body: String }
+async fn main() -> Result[Unit, String] effects { Async, Database } {
+  let rows: Array[Brief] = (await Db.query("app", "one", 1))?
+  Ok(())
+}
+"#;
+    assert_eq!(
+        error(short, &policy).unwrap().1,
+        "column 'at' of statement 'one' is not a field of Brief"
+    );
+    let wide = r#"
+struct Wide { id: Int, body: String, at: Option[time.Timestamp], blob: Array[Int], score: F64, done: Bool, extra: Int }
+async fn main() -> Result[Unit, String] effects { Async, Database } {
+  let rows: Array[Wide] = (await Db.query("app", "all", ()))?
+  Ok(())
+}
+"#;
+    assert_eq!(
+        error(wide, &policy).unwrap().1,
+        "field 'extra' of Wide has no column in statement 'all'"
+    );
+    let kind = r#"
+async fn main() -> Result[Unit, String] effects { Async, Database } {
+  let n = (await Db.execute("app", "all", ()))?
+  Ok(())
+}
+"#;
+    assert_eq!(
+        error(kind, &policy).unwrap().1,
+        "statement 'all' returns rows; use Db.query"
+    );
+    let broken = sqlite(
+        dir.path(),
+        json!({"statements": {"bad": "SELECT ghost FROM missing"}}),
+    );
+    let call = r#"
+async fn main() -> Result[Unit, String] effects { Async, Database } {
+  let rows: Array[Note] = (await Db.query("app", "bad", ()))?
+  Ok(())
+}
+"#;
+    let message = error(call, &broken).unwrap().1;
+    assert!(
+        message.starts_with(
+            "statement 'bad' of database 'app' does not prepare: no such table: missing"
+        ),
+        "{message}"
+    );
+}

@@ -278,7 +278,7 @@ impl Project {
 }
 
 const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --watch] [-- ARG...]
-       shiki check [file.shiki|directory] [--all] [--watch] [--format json]
+       shiki check [file.shiki|directory] [--all] [--watch] [--policy FILE] [--format json]
        shiki <run|test> [file.shiki|directory] [--format json]
        shiki test [file.shiki|directory] [--filter TEXT] [--failed] [-u|--update-snapshots]
                  [--timeout-ms N] [--watch] [--coverage-lcov FILE] [--junit FILE] [--no-capture]
@@ -716,15 +716,17 @@ fn command() -> ExitCode {
     // A native program takes its file grants from the policy (ADR 0183),
     // and native and WASI programs their random grant (ADR 0188).
     let first = positional.first().map(String::as_str);
+    // shiki check takes it to check the Db calls (ADR 0210).
     if policy_file.is_some()
         && !matches!(
             (first, target.as_deref()),
             (Some("run" | "profile"), None | Some("interpreter" | "js"))
                 | (Some("run"), Some("native" | "wasm"))
+                | (Some("check"), None)
         )
     {
         return usage_error(
-            "--policy is only supported by shiki run and shiki profile on the interpreter and js targets, and by shiki run --target native or wasm",
+            "--policy is only supported by shiki check, by shiki run and shiki profile on the interpreter and js targets, and by shiki run --target native or wasm",
         );
     }
     #[cfg(not(target_family = "wasm"))]
@@ -2084,6 +2086,23 @@ fn execute(
             return testing::run(&checked, sources, &project.entry, json, tests, &|name| {
                 project.user_names(name)
             });
+        }
+        // The program's Db calls against the policy's databases (ADR 0210).
+        #[cfg(not(target_family = "wasm"))]
+        "check" if let Some(p) = policy_file => {
+            let policy = match shiki_interpreter::Policy::load(p) {
+                Ok(policy) => policy,
+                Err(e) => {
+                    let what = if Path::new(p).is_file() {
+                        "invalid policy"
+                    } else {
+                        "cannot read policy"
+                    };
+                    let d = Diagnostic::new("SHK-I005", Span::default(), format!("{what}: {e}"));
+                    return Ok(report(p, "", d, json));
+                }
+            };
+            policy.check_databases(&checked).map_err(located)?;
         }
         _ => {}
     }

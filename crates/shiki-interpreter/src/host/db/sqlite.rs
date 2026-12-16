@@ -41,6 +41,36 @@ impl Config {
     }
 }
 
+impl Config {
+    /// The parameter count and column names of an approved statement,
+    /// prepared read-only against the policy's file when it exists, for
+    /// `shiki check --policy` (ADR 0210). `Err` is the reason it does not
+    /// prepare.
+    pub(super) fn describe(
+        &self,
+        sql: &str,
+    ) -> Option<std::result::Result<(usize, Vec<String>), String>> {
+        if !self.path.is_file() {
+            return None;
+        }
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let db = match Connection::open_with_flags(&self.path, flags) {
+            Ok(db) => db,
+            Err(_) => return Some(Err("cannot open approved SQLite database".into())),
+        };
+        Some(
+            match db.prepare_with_flags(sql, PrepFlags::SQLITE_PREPARE_NO_VTAB) {
+                Ok(stmt) => Ok((
+                    stmt.parameter_count(),
+                    stmt.column_names().into_iter().map(String::from).collect(),
+                )),
+                Err(e) => Err(e.to_string()),
+            },
+        )
+    }
+}
+
 impl Driver for Config {
     fn statements(&self) -> &BTreeMap<String, String> {
         &self.statements

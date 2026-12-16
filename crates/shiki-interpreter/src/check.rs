@@ -1252,7 +1252,7 @@ fn witnessed_codecs(
 }
 
 /// The direct subexpressions of `e`, in evaluation order.
-fn expr_children(e: &Expr) -> Vec<&Expr> {
+pub(crate) fn expr_children(e: &Expr) -> Vec<&Expr> {
     use ExprKind::*;
     let mut out = vec![];
     match &e.kind {
