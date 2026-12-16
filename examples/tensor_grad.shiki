@@ -13,7 +13,7 @@ fn main() effects { Console } {
     Err(e) => println(e),
   }
   println([1.0, 2.0, 3.0, 4.0].grad(fn(a: Array[F64]) {
-        let x = Tensor[F32, 2, 2](a)
-        x.matmul(x.transpose()).sum()
-      }))
+    let x = Tensor[F32, 2, 2](a)
+    x.matmul(x.transpose()).sum()
+  }))
 }

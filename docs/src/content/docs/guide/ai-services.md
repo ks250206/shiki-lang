@@ -21,9 +21,9 @@ fn preview(args: Forecast) effects { Console } {
 }
 
 async fn answer() -> Result[Unit, String] effects { Async, Network, LLM, Console } {
-  let stream = (await Ai.stream("Describe rain in one sentence."))?
+  let stream = await Ai.stream("Describe rain in one sentence.")?
   while true {
-    match (await Ai.next(stream))? {
+    match await Ai.next(stream)? {
       Some(part) => print(part),
       None => break,
     }
@@ -104,7 +104,7 @@ shiki run examples/ai-services.shiki --policy examples/ai-services-policy.json
 
 ```shiki
 async fn first() -> Result[Option[String], String] effects { Async, Network, LLM } {
-  let stream = (await Ai.stream("Describe rain."))?
+  let stream = await Ai.stream("Describe rain.")?
   let part = await Ai.next(stream)
   let _ = await Ai.cancel(stream)
   part

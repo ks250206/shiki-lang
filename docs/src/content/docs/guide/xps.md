@@ -15,7 +15,7 @@ description: std.xps で VAMAS や CSV のスペクトルを読み、Shirley・T
 import std.xps
 
 async fn load(path: String) -> Result[Array[xps.Spectrum], String] effects { Async, FileSystem } {
-  let text = (await Fs.read_text(path))?
+  let text = await Fs.read_text(path)?
   xps.from_vamas(text)
 }
 ```

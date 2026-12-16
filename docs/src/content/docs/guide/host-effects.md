@@ -75,7 +75,7 @@ fn main() effects { Console } {
 effect Rate() -> Int
 
 async fn quote() -> Result[Int, String] effects { Async, Rate, Clock } {
-  let day = (await Clock.now_millis())?
+  let day = await Clock.now_millis()?
   Ok(day * Rate())
 }
 
@@ -154,7 +154,7 @@ fn fake(address: String, method: String, path: String, headers: Array[(String, S
 
 async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
   let request = http.request("GET", "/missing")
-  let reply = (await Http.handle_request(web.request("127.0.0.1:80", request), fake))?
+  let reply = await Http.handle_request(web.request("127.0.0.1:80", request), fake)?
   println(reply.status)
   println(http.header_values(reply.headers, "X-Tag"))
   println(reply.body)

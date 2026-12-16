@@ -127,9 +127,9 @@ fn main() effects { Console } {
 
   // Columns move between a Soa and a std.data DataFrame without rows.
   let frame = data.frame([
-      data.Floats(data.series("x", ps.x)),
-      data.Ints(data.series("id", ps.id)),
-    ])
+    data.Floats(data.series("x", ps.x)),
+    data.Ints(data.series("id", ps.id)),
+  ])
   match frame {
     Ok(df) => {
       let loaded = Soa.from_columns(Point { x: df.int_values("id").unwrap(), y: df.int_values("id").unwrap() })

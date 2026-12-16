@@ -144,11 +144,70 @@ fn continues(code: &str, before: &str) -> bool {
     ) && !(code == "*" && before == ".")
 }
 
+/// The parentheses of `(await f())?`, now written `await f()?` (#252):
+/// a `(` in operand position whose contents are `await` and a postfix
+/// chain on one line, closed by a `)` that a `?` follows directly.
+fn redundant_await_parens(tokens: &[Token], source: &str) -> std::collections::HashSet<usize> {
+    let code = |i: usize| tokens[i].kind != Kind::Trivia && tokens[i].kind != Kind::Newline;
+    let mut dropped = std::collections::HashSet::new();
+    let mut previous = "";
+    for (i, token) in tokens.iter().enumerate() {
+        if !code(i) {
+            continue;
+        }
+        let word = token.text(source);
+        let before = std::mem::replace(&mut previous, word);
+        if word != "(" || !unary(before) || label(before) {
+            continue;
+        }
+        let mut rest = (i + 1..tokens.len()).filter(|&j| tokens[j].kind != Kind::Trivia);
+        if rest
+            .next()
+            .is_none_or(|j| tokens[j].text(source) != "await")
+            || rest
+                .clone()
+                .next()
+                .is_none_or(|j| tokens[j].kind != Kind::Ident)
+        {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut close = None;
+        for j in rest {
+            let t = tokens[j];
+            let text = t.text(source);
+            match text {
+                "(" | "[" => depth += 1,
+                ")" | "]" if depth > 0 => depth -= 1,
+                ")" => {
+                    close = Some(j);
+                    break;
+                }
+                _ if depth > 0 => {}
+                "." => {}
+                _ if matches!(t.kind, Kind::Ident | Kind::Int) => {}
+                _ => break,
+            }
+        }
+        let Some(close) = close else { continue };
+        if tokens[close + 1..]
+            .iter()
+            .find(|t| t.kind != Kind::Trivia)
+            .is_some_and(|t| t.text(source) == "?")
+        {
+            dropped.insert(i);
+            dropped.insert(close);
+        }
+    }
+    dropped
+}
+
 /// The same formatter is used by the native CLI, language server and WASI.
 pub fn format_source(source: &str) -> Fallible<String> {
     module_info(source)?;
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let tokens = lex(source)?;
+    let dropped = redundant_await_parens(&tokens, source);
     let mut formatted = String::new();
     let mut prev = "";
     let mut prefix = false;
@@ -166,7 +225,14 @@ pub fn format_source(source: &str) -> Fallible<String> {
     let mut selection = false;
     // The last token was the `@` of a `name @ pattern` binding.
     let mut binding = false;
+    // The indentation level of the current line. A bracket indents its
+    // contents one level past the line that opens it, however many brackets
+    // that line opens (#252).
+    let mut line_indent = 0usize;
     for (index, token) in tokens.iter().enumerate() {
+        if dropped.contains(&index) {
+            continue;
+        }
         let word = token.text(source);
         match token.kind {
             Kind::Eof => break,
@@ -197,9 +263,14 @@ pub fn format_source(source: &str) -> Fallible<String> {
         if word == "}" && stack.len() == 1 {
             record = false;
         }
+        // The level of the line that opened the bracket `word` closes.
+        let mut closed = None;
         if matches!(word, "}" | "]" | ")") {
-            if stack.pop().unwrap_or(false) && word == "}" {
-                breaks = breaks.max(1);
+            if let Some((multiline, inner)) = stack.pop() {
+                if multiline && word == "}" {
+                    breaks = breaks.max(1);
+                }
+                closed = Some(inner - 1);
             }
         } else if prev == "{"
             && (matches!(
@@ -233,7 +304,9 @@ pub fn format_source(source: &str) -> Fallible<String> {
                     ) && !(record && stack.len() == 1 && lead == "invariant"))
                         || continues(code, before),
                 );
-                formatted.push_str(&"  ".repeat(stack.len() + extra));
+                let base = closed.unwrap_or_else(|| stack.last().map_or(0, |&(_, inner)| inner));
+                line_indent = base + extra;
+                formatted.push_str(&"  ".repeat(line_indent));
             } else if comment
                 || (last_comment && !matches!(word, ")" | "]" | "," | ";"))
                 || (!tight
@@ -243,12 +316,12 @@ pub fn format_source(source: &str) -> Fallible<String> {
             }
         }
         if breaks > 0
-            && let Some(open) = stack.last_mut()
+            && let Some((open, _)) = stack.last_mut()
         {
             *open = true;
         }
         if matches!(word, "{" | "(" | "[") {
-            stack.push(false);
+            stack.push((false, line_indent + 1));
         }
         if !comment {
             binding = word == "@"
@@ -274,7 +347,13 @@ pub fn format_source(source: &str) -> Fallible<String> {
     }
     // Fail closed on accidental token fusion, including a new multi-byte operator.
     let result = lex(&formatted)?;
-    if !significant(&tokens, source).eq(significant(&result, &formatted)) {
+    let kept: Vec<Token> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !dropped.contains(i))
+        .map(|(_, t)| *t)
+        .collect();
+    if !significant(&kept, source).eq(significant(&result, &formatted)) {
         return Err(Diagnostic::new(
             "SHK-F001",
             Span::default(),

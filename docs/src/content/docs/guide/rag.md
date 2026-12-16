@@ -103,12 +103,12 @@ async fn ask(question: String, manual: String) -> Result[String, String] effects
   let ids = (0..<texts.len()).map(fn(i: Int) { "chunk-" + i.to_string() }).collect()
 
   // 2. まとめて埋め込み、ベクトルと BM25 の索引を作る
-  let rows = (await Ai.embed_batch(texts))?
+  let rows = await Ai.embed_batch(texts)?
   let dense = vector.hnsw(rows[0].len(), vector.Cosine, vector.hnsw_config(2026))?.add_batch(ids, rows)?
   let keywords = vector.bm25(vector.bm25_options())?.add_batch(ids, texts)?
 
   // 3. 質問を埋め込み、2 つの順位を RRF で統合する
-  let query = (await Ai.embed(question))?
+  let query = await Ai.embed(question)?
   let fused = vector.hybrid_search(dense.search(query, 8)?, keywords.search(question, 8)?, 8)?
   let mut candidates: Array[String] = []
   for hit in fused {
@@ -117,7 +117,7 @@ async fn ask(question: String, manual: String) -> Result[String, String] effects
   }
 
   // 4. 再順位付けで上位 3 件に絞り、根拠として生成に渡す
-  let ranked = (await Ai.rerank(question, candidates))?
+  let ranked = await Ai.rerank(question, candidates)?
   let mut context: Array[String] = []
   for pair in ranked.iter().take(3).collect() { context = context.push(candidates[pair.0]) }
   let prompt = "次の資料だけを根拠に答えてください。\n\n" + context.join("\n---\n") + "\n\n質問: " + question

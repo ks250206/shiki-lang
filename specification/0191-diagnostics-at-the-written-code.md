@@ -16,7 +16,7 @@
 - **標準モジュールの中の SHK-B001**: ネイティブ・WASM・JavaScript のビルドで、組み込みの標準モジュール（同名のファイルがディスクにないもの）の中の SHK-B001 は、利用者のコードから標準モジュールの関数への最初の呼び出し（その関数から直接の呼び出しを辿って原因の位置に届くもの）の位置で報告し、文に「(used by std.fs.replace_text)」を足す。JavaScript ターゲットが既に使っている書き方に合わせる。呼び出しが見つからないときや、ほかの診断が組み込みの標準モジュールを指すときは、パスの代わりに `<std.fs>` と表示する。
 - **`Map` と `Set` への添字の代入**: SHK-T001「Map[String, Int] does not support index assignment; insert returns the updated collection: write `m = m.insert(key, value)`」。`Set` は `s = s.insert(item)`、フィールドの中の `Map` は `h.m = h.m.insert(key, value)` と書いた場所の名前で示す。
 - **符号化の SHK-T011**: `Json.encode` などの符号化の呼び出し（`Csv.encode`、`Csv.encode_with`、`Csv.encode_sorted`、`Json.encode_declared`、`Toml.encode` などの構造化形式の encode）では、`invariant` 付きの構造体に「a struct with an invariant cannot be encoded directly; copy its fields into a plain record (or a tuple) and encode that」、`newtype` に「a newtype cannot be encoded directly; encode its base value with .value()」と案内する。読み込みの案内は変えない。
-- **`@test` の形**: [ADR 0087](0087-test-runner.md) の「@test requires a parameterless Unit function」を先頭に保ち、合わない部分を続ける。戻り値が `Unit` でなければ「; this one returns Result[Unit, String]; report a failure with assert or panic instead of returning it」、引数があれば「; parameters receive case values with @test(cases = [...]) or the fixture of an enclosing @before_each」。
+- **`@test` の形**: [ADR 0194](0194-try-from-conversion-and-result-tests.md) の「@test requires a parameterless function that returns Unit, Result[Unit, E] or Option[Unit]」を先頭に保ち、合わない部分を続ける。引数がなく戻り値の型が合わなければ「; this one returns Int」のように実際の型を、引数があれば「; parameters receive case values with @test(cases = [...]) or the fixture of an enclosing @before_each」を続ける。（当初は ADR 0087 の文面を先頭にしていたが、#253 で `Result[Unit, E]` と `Option[Unit]` を返すテストを認めたため、ADR 0194 の文面に合わせた。）
 
 ## 文書
 

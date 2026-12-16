@@ -18,8 +18,8 @@ impl Token {
 }
 struct Counter { n: Int }
 impl Counter { fn inc(mut self: Self) -> Self { self.n += 1;
-    self
-  }
+  self
+}
 }
 struct Up { n: Int }
 impl Iterator for Up {

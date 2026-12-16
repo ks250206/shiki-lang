@@ -1,0 +1,11 @@
+// SHK-T013
+affine struct Session { seq: Int }
+
+fn close(s: Session) -> Int { s.seq }
+
+// Reading a copyable field does not move the session, but the session
+// cannot be read after it was moved.
+fn last(s: Session) -> Int {
+  let n = close(s)
+  n + s.seq
+}

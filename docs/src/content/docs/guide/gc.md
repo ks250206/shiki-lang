@@ -11,24 +11,24 @@ description: ヒープ内のノードを接続し、ルートを手放した後�
 
 ```shiki
 async fn pair(heap: GcHeap) -> Result[GcRoot, String] effects { Async } {
-  let a = (await Gc.alloc(heap, "A"))?
-  let b = (await Gc.alloc(heap, "B"))?
+  let a = await Gc.alloc(heap, "A")?
+  let b = await Gc.alloc(heap, "B")?
   (await Gc.link(a, b))?
   (await Gc.link(b, a))?
   Ok(a)
 }
 
 async fn main() -> Result[Unit, String] effects { Async, Console } {
-  let heap = (await Gc.heap())?
+  let heap = await Gc.heap()?
   let weak = {
-    let a = (await pair(heap))?
-    println((await Gc.collect(heap))?)
-    let b = (await Gc.child(a, 0))?.ok_or("missing child")?
-    println((await Gc.get(b))?)
+    let a = await pair(heap)?
+    println(await Gc.collect(heap)?)
+    let b = await Gc.child(a, 0)?.ok_or("missing child")?
+    println(await Gc.get(b)?)
     (await Gc.weak(a))?
   }
-  println((await Gc.collect(heap))?)
-  println((await Gc.upgrade(weak))?.is_none())
+  println(await Gc.collect(heap)?)
+  println(await Gc.upgrade(weak)?.is_none())
   Ok(())
 }
 ```
@@ -52,10 +52,10 @@ true
 
 ```shiki
 async fn main() -> Result[Unit, String] effects { Async, Console } {
-  let heap = (await Gc.heap())?
-  let item = (await Gc.alloc(heap, "式"))?
+  let heap = await Gc.heap()?
+  let item = await Gc.alloc(heap, "式")?
   (await Gc.link(item, item))?
-  println((await Gc.stats(heap))?)
+  println(await Gc.stats(heap)?)
   Ok(())
 }
 ```

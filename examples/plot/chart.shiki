@@ -17,9 +17,9 @@ pub fn panels() -> Result[Array[plot.Panel], String] {
   let volts = plot.Axis { label: "電圧", low: 0.0, high: 3.0, intervals: 3 }
   let error = plot.Axis { label: "残差", low: -0.03, high: 0.03, intervals: 6 }
   let top = plot.panel(axis, volts, [
-      plot.line("最小二乗", x, fitted.coordinates()),
-      plot.scatter("測定値", x, measured.coordinates()),
-    ])?
+    plot.line("最小二乗", x, fitted.coordinates()),
+    plot.scatter("測定値", x, measured.coordinates()),
+  ])?
   let bottom = plot.panel(axis, error, [plot.bar("測定 − 推定", x, residual.coordinates())])?
   Ok([top, bottom])
 }

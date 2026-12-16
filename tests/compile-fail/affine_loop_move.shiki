@@ -1,0 +1,15 @@
+// SHK-T013
+affine struct Session { seq: Int }
+
+fn close(s: Session) -> Int { s.seq }
+
+// The loop moves the session in every iteration but never assigns it
+// again, so the second iteration would use a moved value.
+fn drain(initial: Session) -> Int {
+  let mut s = initial
+  let mut total = 0
+  for i in 0..<3 {
+    total += close(s)
+  }
+  total
+}

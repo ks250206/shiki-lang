@@ -553,11 +553,23 @@ impl Checked<'_> {
         if result.is_ok() {
             let mut args: Vec<Value> = fixture.into_iter().collect();
             args.extend(case.args.iter().cloned());
+            let test = &functions[case.index];
             result = self
-                .invoke_test(&functions[case.index], args, out, timeout, options)
-                .map(|value| match value {
-                    Value::Lit(Literal::String(text)) if case.snapshot => Some(text.into_string()),
-                    _ => None,
+                .invoke_test(test, args, out, timeout, options)
+                .and_then(|value| match value {
+                    Value::Lit(Literal::String(text)) if case.snapshot => {
+                        Ok(Some(text.into_string()))
+                    }
+                    // `Err(e)` and `None` fail a test that returns Result or
+                    // Option (#253), like main (ADR 0114).
+                    Value::Variant(ref tag, _, _) if matches!(tag.as_str(), "Err" | "None") => {
+                        Err(Diagnostic::new(
+                            "SHK-R011",
+                            test.name.span,
+                            format!("the test returned {value}"),
+                        ))
+                    }
+                    _ => Ok(None),
                 });
         }
         for (i, fixture) in fixtures.into_iter().enumerate().rev() {

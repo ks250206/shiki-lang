@@ -165,11 +165,11 @@ import std.csv
 struct Reading { @csv("time/s") time: F64, value: Option[F64] }
 
 async fn mean(path: String) -> Result[F64, String] effects { Async, FileSystem } {
-  let reader = (await csv.open(path, csv.options()))?
+  let reader = await csv.open(path, csv.options())?
   let mut sum = 0.0
   let mut count = 0
   loop {
-    match (await csv.next(reader))? {
+    match await csv.next(reader)? {
       Some(cells) => {
         let row: Reading = Csv.decode_record(reader.header, cells, reader.options)?
         sum += row.value.unwrap_or(0.0)

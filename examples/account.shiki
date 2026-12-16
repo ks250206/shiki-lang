@@ -23,24 +23,24 @@ fn save_balance(balance: Int) -> Result[String, String] { Json.encode(balance) }
 fn read_balance(body: String) -> Result[Int, String] { Json.decode(body) }
 
 async fn account() -> Result[Int, String] effects { Async, Database } {
-  let saved = (await eventstore.load("account", read_balance))?
+  let saved = await eventstore.load("account", read_balance)?
   let mut version = saved.map(fn(s: eventstore.Snapshot[Int]) { s.version }).unwrap_or(0)
   let mut balance = saved.map(fn(s: eventstore.Snapshot[Int]) { s.state }).unwrap_or(0)
   loop {
-    let entries = (await eventstore.read("account", version, 64, decode))?
+    let entries = await eventstore.read("account", version, 64, decode)?
     if entries.is_empty() { break }
     balance = eventstore.project(balance, entries, apply)
     version = entries.last().unwrap().version
   }
   if version == 0 {
     let deposit = decide(balance, Deposit(100))?
-    let first = (await eventstore.append("account", version, deposit, encode))?
+    let first = await eventstore.append("account", version, deposit, encode)?
     version = first.version
     balance = apply(balance, first.event)
   }
   if version == 1 {
     let debit = decide(balance, Withdraw(30))?
-    let second = (await eventstore.append("account", version, debit, encode))?
+    let second = await eventstore.append("account", version, debit, encode)?
     version = second.version
     balance = apply(balance, second.event)
   }

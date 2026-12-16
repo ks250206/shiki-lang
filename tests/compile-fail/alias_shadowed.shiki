@@ -1,0 +1,6 @@
+// SHK-T001
+import std.path
+
+// The parameter shadows the module alias, so `path.join` is a method of
+// the String: the diagnostic says the alias is shadowed.
+fn base(path: String) -> String { path.join("a", "b") }

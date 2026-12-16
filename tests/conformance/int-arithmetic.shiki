@@ -63,8 +63,8 @@ fn main() effects { Console } {
   println("")
   let mut n = 0
   println(weigh(n, { n += 5;
-        n
-      }))
+    n
+  }))
   println(weigh(Int.MAX / 100, 7))
   println(ident(n))
   println(ident(n + 1))

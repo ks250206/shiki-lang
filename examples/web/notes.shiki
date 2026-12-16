@@ -9,11 +9,11 @@ fn encode(note: Note) -> Result[String, String] { Json.encode(note) }
 fn decode(text: String) -> Result[Note, String] { Json.decode(text) }
 
 async fn listing() -> Result[http.Response, String] effects { Async, Database } {
-  let keys = (await eventstore.keys("notes", "", 50))?
+  let keys = await eventstore.keys("notes", "", 50)?
   let mut size = 9
   let mut rows: Array[String] = []
   for key in keys {
-    let note = (await eventstore.get("notes", key, decode))?
+    let note = await eventstore.get("notes", key, decode)?
     if let Some(value) = note {
       let row = html.render("<li>{} · {} · {}</li>", [key, value.title, value.score.to_string()])?
       size += row.byte_len()
@@ -33,10 +33,10 @@ async fn route(req: http.Request) -> Result[http.Response, String] effects { Asy
   let fields = http.path_params("/notes/{id}", req)?.ok_or("unknown path")?
   let id = fields[0].1
   if req.method == "DELETE" {
-    let deleted = (await eventstore.remove("notes", id))?
+    let deleted = await eventstore.remove("notes", id)?
     return Ok(http.empty(if deleted { 204 } else { 404 }))
   }
-  let previous = (await eventstore.get("notes", id, decode))?
+  let previous = await eventstore.get("notes", id, decode)?
   if req.method == "GET" {
     if let Some(note) = previous {
       return http.json(200, encode(note)?)
@@ -63,7 +63,7 @@ async fn handle(req: http.Request) -> Result[http.Response, String] effects { As
 }
 
 async fn main() -> Result[Unit, String] effects { Async, Database, Network } {
-  let server = (await Http.listen("127.0.0.1:18081"))?
+  let server = await Http.listen("127.0.0.1:18081")?
   defer {
     let _ = await Http.close(server)
   }

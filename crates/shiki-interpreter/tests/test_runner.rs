@@ -297,19 +297,19 @@ async fn waits() effects { Async, Clock } {
 #[test]
 fn signatures_are_checked_against_their_scope() {
     for (source, message) in [
-        // Edition 2026 wording for a plain test comes first; the rest says
-        // what does not fit (#250).
+        // A plain test may also return Result[Unit, E] or Option[Unit]
+        // (#253); the rest says what does not fit (#250).
         (
             "@test fn a(x: Int) {}",
-            "@test requires a parameterless Unit function; parameters receive case values with @test(cases = [...]) or the fixture of an enclosing @before_each",
+            "@test requires a parameterless function that returns Unit, Result[Unit, E] or Option[Unit]; parameters receive case values with @test(cases = [...]) or the fixture of an enclosing @before_each",
         ),
         (
             "@test fn a() -> Int { 1 }",
-            "@test requires a parameterless Unit function; this one returns Int; report a failure with assert or panic instead of returning it",
+            "@test requires a parameterless function that returns Unit, Result[Unit, E] or Option[Unit]; this one returns Int",
         ),
         (
-            "@test async fn a() -> Result[Unit, String] effects { Async } { Ok(()) }",
-            "@test requires a parameterless Unit function; this one returns Result[Unit, String]; report a failure with assert or panic instead of returning it",
+            "@test fn a() -> Result[Int, String] { Ok(1) }",
+            "@test requires a parameterless function that returns Unit, Result[Unit, E] or Option[Unit]; this one returns Result[Int, String]",
         ),
         (
             "@test(cases = [1]) fn a() {}",
@@ -342,11 +342,11 @@ fn signatures_are_checked_against_their_scope() {
         // A timeout alone keeps the plain rule.
         (
             "@test(timeout_ms = 5) fn a() -> Int { 1 }",
-            "@test requires a parameterless Unit function; this one returns Int; report a failure with assert or panic instead of returning it",
+            "@test requires a parameterless function that returns Unit, Result[Unit, E] or Option[Unit]; this one returns Int",
         ),
         (
             "@test(cases = [1]) fn a(x: Int) -> Int { x }",
-            "@test must return Unit",
+            "@test must return Unit, Result[Unit, E] or Option[Unit]",
         ),
         (
             "@before_each fn s() -> Int { 1 }\n@test fn a(n: Int, x: Int) {}",
@@ -637,5 +637,63 @@ fn snapshot_keys_use_the_name_in_the_source_file() {
     assert_eq!(
         keys(&through_import),
         ["local", "text/counts[0]", "text/counts[1]", "text/shows"]
+    );
+}
+
+#[test]
+fn tests_returning_result_or_option_fail_on_err_and_none() {
+    // #253: a test may return Result[Unit, E] or Option[Unit] and use `?`;
+    // `Err(e)` and `None` fail it with the value shown.
+    let (results, _) = run(
+        r#"
+fn parse(s: String) -> Result[Int, String] {
+  match s.parse[Int]() { Ok(n) => Ok(n), Err(_) => Err("bad number: " + s) }
+}
+
+async fn later(s: String) -> Result[Int, String] effects { Async } { parse(s) }
+
+@test
+fn passes() -> Result[Unit, String] {
+  assert parse("42")? == 42
+  Ok(())
+}
+
+@test
+fn fails() -> Result[Unit, String] {
+  assert parse("x")? == 0
+  Ok(())
+}
+
+@test
+fn missing() -> Option[Unit] {
+  let empty: Array[Int] = []
+  assert empty.first()? == 0
+  Some(())
+}
+
+@test
+async fn waits() -> Result[Unit, String] effects { Async } {
+  assert await later("y")? == 0
+  Ok(())
+}
+
+@test(cases = [1, 2])
+fn cases(n: Int) -> Result[Unit, String] {
+  if n == 2 { Err("two") } else { Ok(()) }
+}
+"#,
+        &TestOptions::default(),
+    );
+    let failure = |text: &str| Err(format!("SHK-R011: the test returned {text}"));
+    assert_eq!(
+        results,
+        [
+            ("passes".into(), Ok(None)),
+            ("fails".into(), failure("Err(\"bad number: x\")")),
+            ("missing".into(), failure("None")),
+            ("waits".into(), failure("Err(\"bad number: y\")")),
+            ("cases[0]".into(), Ok(None)),
+            ("cases[1]".into(), failure("Err(\"two\")")),
+        ]
     );
 }

@@ -179,7 +179,9 @@ impl Checked<'_> {
         let mut refs: Vec<_> = self
             .definitions
             .iter()
-            .filter_map(|(site, target)| (*target == decl && *site != decl).then_some(*site))
+            .filter_map(|(site, target)| {
+                (*target == decl && *site != decl && !site.is_synthetic()).then_some(*site)
+            })
             .collect();
         refs.sort_unstable();
         refs
@@ -560,6 +562,8 @@ fn infer_program<'a>(
                 in_spec_closure: false,
                 moved: HashSet::new(),
                 repeat_base: 0,
+                guard_base: 0,
+                peek: None,
                 locals: Vec::with_capacity(16),
                 inf: Inference::with_equations(sig.equations.clone()),
                 types: Vec::with_capacity(32),
@@ -1413,8 +1417,33 @@ enum LoopTarget {
     Value(Ty),
 }
 
-/// An enclosing loop: its label, if any, and what a `break` to it carries.
-type LoopFrame = (Option<String>, LoopTarget);
+/// An enclosing loop: its label, if any, what a `break` to it carries and
+/// the moves of its iterations.
+type LoopFrame = (Option<String>, LoopTarget, LoopFlow);
+
+/// How a loop moves the mutable variables declared outside it (#255). An
+/// iteration may move one if it assigns it again before the next iteration
+/// starts, so every iteration starts with the moves of the first.
+#[derive(Clone, Default)]
+struct LoopFlow {
+    /// The number of locals declared outside the loop.
+    base: usize,
+    /// The moved bindings when the loop starts.
+    entry: HashSet<Span>,
+    /// The moved bindings at each `break` that leaves the loop.
+    exits: HashSet<Span>,
+}
+
+/// How a use of a local reads it (#255).
+#[derive(Clone, Copy, PartialEq)]
+enum Access {
+    /// Move the value: an affine value then counts as used.
+    Consume,
+    /// Read a copyable part of the value without moving it.
+    Peek,
+    /// Replace the whole value by assignment, without reading it.
+    Replace,
+}
 
 struct Checker<'a> {
     recovery: &'a Recovery,
@@ -1500,6 +1529,12 @@ struct Checker<'a> {
     // Declaration spans, not names: shadowing creates a new binding.
     moved: HashSet<Span>,
     repeat_base: usize,
+    // Locals declared before the innermost match guard, which a guard
+    // cannot consume: a failed guard leaves the value to the next arm.
+    guard_base: usize,
+    // The variable `Var` whose next lookup only reads a copyable field
+    // of it (#255).
+    peek: Option<Span>,
     definitions: &'a mut HashMap<Span, Span>,
     locals: Vec<(String, Ty, bool, Span)>,
     inf: Inference,
@@ -1568,6 +1603,7 @@ struct Snapshot {
     loops: Vec<LoopFrame>,
     flags: [bool; 10],
     repeat_base: usize,
+    guard_base: usize,
     lengths: [usize; 14],
 }
 
@@ -2091,6 +2127,19 @@ impl Checker<'_> {
     /// `std.stats.mean(...)` without an import fails on the root `std`.
     /// Name the module to import when the path starts with one.
     fn module_hint(&self, d: Diagnostic, expr: &Expr) -> Diagnostic {
+        // `path.join(a, b)` where a parameter `path` shadows the module
+        // alias `path` (#252).
+        if let ExprKind::Field(base, member) | ExprKind::Method(base, member, _) = &expr.kind
+            && let ExprKind::Var(n) = &base.kind
+            && let Some(note) = self.globals.shadowed.get(&n.span)
+            && [member.span, n.span, expr.span].contains(&d.span)
+        {
+            let separator = if d.message.ends_with('?') { " " } else { "; " };
+            return Diagnostic {
+                message: format!("{}{separator}{note}", d.message),
+                ..d
+            };
+        }
         let mut path = vec![];
         let mut root = expr;
         while let ExprKind::Field(base, n) | ExprKind::Method(base, n, _) = &root.kind {
@@ -2376,14 +2425,13 @@ impl Checker<'_> {
     }
 
     fn bind(&mut self, name: &Name, ty: Ty, mutable: bool) {
-        if mutable && !self.globals.affine.is_empty() {
-            self.inf.copy_required.push((
-                ty.clone(),
-                name.span,
-                "mutable bindings must be copyable",
-            ));
-        }
+        // A mutable binding may hold an affine value (#255): assigning it
+        // again makes a moved variable usable, and a loop iteration that
+        // moves it must assign it before the next iteration.
         if name.text != "_" {
+            // A binding is a fresh variable. A desugared let chain binds a
+            // name again at its declaration after moving it (#252).
+            self.moved.remove(&name.span);
             self.types.push((name.span, ty.clone()));
             self.definitions.insert(name.span, name.span);
             self.locals
@@ -2400,6 +2448,16 @@ impl Checker<'_> {
             .1
     }
     fn lookup(&mut self, name: &Name) -> Fallible<Option<(Ty, bool)>> {
+        let access = if self.peek == Some(name.span) {
+            self.peek = None;
+            Access::Peek
+        } else {
+            Access::Consume
+        };
+        self.lookup_with(name, access)
+    }
+
+    fn lookup_with(&mut self, name: &Name, access: Access) -> Fallible<Option<(Ty, bool)>> {
         let Some((level, (_, ty, mutable, decl))) = self
             .locals
             .iter()
@@ -2412,13 +2470,22 @@ impl Checker<'_> {
         if name.text != "result" || !self.contract {
             self.definitions.insert(name.span, *decl);
         }
-        if !self.globals.affine.is_empty() && (ty.ambiguous() || self.globals.is_affine(ty)) {
+        if !self.globals.affine.is_empty()
+            && access != Access::Replace
+            && (ty.ambiguous() || self.globals.is_affine(ty))
+        {
             let reason = if self.contract {
                 Some("contracts cannot consume handles")
             } else if self.closures.last().is_some_and(|(_, base)| level < *base) {
                 Some("closures cannot capture handles")
-            } else if level < self.repeat_base {
+            } else if access == Access::Peek {
+                self.moved.contains(decl).then_some("value already moved")
+            } else if level < self.guard_base {
                 Some("a loop or guard cannot consume an outer handle")
+            } else if level < self.repeat_base && !*mutable {
+                Some(
+                    "a loop cannot consume an outer handle; declare it with `let mut` and assign it again in each iteration",
+                )
             } else if !self.moved.insert(*decl) {
                 Some("value already moved")
             } else {
@@ -2447,6 +2514,68 @@ impl Checker<'_> {
 
     fn expect(&mut self, expr: &Expr, expected: &Ty) -> Fallible<Ty> {
         self.expect_flow(expr, expected, None)
+    }
+
+    /// The moves of a loop that starts now, with `base` locals outside it.
+    fn loop_flow(&self, base: usize) -> LoopFlow {
+        LoopFlow {
+            base,
+            entry: self.moved.clone(),
+            exits: HashSet::new(),
+        }
+    }
+
+    /// At the end of an iteration of loop `target` (the end of its body or
+    /// a `continue`): every variable declared outside the loop that this
+    /// iteration moved must have been assigned again, so that the next
+    /// iteration finds it as the first did (#255).
+    fn iteration_moves(&mut self, target: usize, span: Span) -> Fallible<()> {
+        let flow = &self.loops[target].2;
+        let stale: Vec<(String, Ty, Span)> = self.locals[..flow.base]
+            .iter()
+            .filter(|(.., decl)| self.moved.contains(decl) && !flow.entry.contains(decl))
+            .map(|(n, ty, _, decl)| (n.clone(), ty.clone(), *decl))
+            .collect();
+        for (name, ty, _) in stale {
+            let ty = self.inf.resolve(&ty);
+            if self.globals.is_affine(&ty) {
+                return Err(Diagnostic::new(
+                    "SHK-T013",
+                    span,
+                    format!(
+                        "'{name}' is moved in an iteration of this loop but not assigned again before the next one; assign it a new value (`{name} = ...`) after the move, or leave the loop with break"
+                    ),
+                ));
+            }
+            self.inf.copy_required.push((
+                ty,
+                span,
+                "a loop iteration must assign a moved variable again before the next one",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether `n.field` reads a copyable field of an affine struct held by
+    /// the local `n`, which leaves the struct in place (#255).
+    fn copyable_field(&mut self, n: &Name, field: &Name) -> bool {
+        if self.globals.affine.is_empty() || self.contract {
+            return false;
+        }
+        let Some((_, ty, ..)) = self.locals.iter().rev().find(|(l, ..)| *l == n.text) else {
+            return false;
+        };
+        let ty = self.inf.resolve(ty);
+        if !matches!(ty, Ty::Named(..)) || !self.globals.is_affine(&ty) {
+            return false;
+        }
+        match self.field_type(&ty, field) {
+            Ok(field_ty) => {
+                let field_ty = self.inf.resolve(&field_ty);
+                !field_ty.ambiguous() && !self.globals.is_affine(&field_ty)
+            }
+            Err(_) => false,
+        }
     }
 
     fn expect_flow(&mut self, expr: &Expr, expected: &Ty, item: Option<&Ty>) -> Fallible<Ty> {
@@ -2787,6 +2916,7 @@ impl Checker<'_> {
                 self.in_spec_closure,
             ],
             repeat_base: self.repeat_base,
+            guard_base: self.guard_base,
             lengths: [
                 self.closures.len(),
                 self.comparisons.len(),
@@ -2828,6 +2958,8 @@ impl Checker<'_> {
             self.in_spec_closure,
         ] = s.flags;
         self.repeat_base = s.repeat_base;
+        self.guard_base = s.guard_base;
+        self.peek = None;
         let [
             closures,
             comparisons,
@@ -2994,7 +3126,11 @@ impl Checker<'_> {
                             "assignment in contract",
                         ));
                     }
-                    let found = self.lookup(name)?;
+                    // `x = v` replaces the whole value without reading it; a
+                    // projection or compound assignment reads it in place.
+                    let whole = path.is_empty() && op == "=";
+                    let access = if whole { Access::Replace } else { Access::Peek };
+                    let found = self.lookup_with(name, access)?;
                     if found.is_none() && self.globals.consts.contains(&name.text) {
                         return Err(Diagnostic::new(
                             "SHK-T004",
@@ -3154,6 +3290,12 @@ impl Checker<'_> {
                                 Some(result) => _ = result?,
                                 None => return Err(invalid(name.span, op, &ty)),
                             }
+                        }
+                        // The variable holds a new value, even if the old one
+                        // was moved (#255).
+                        if whole && let Some(decl) = self.definitions.get(&name.span) {
+                            let decl = *decl;
+                            self.moved.remove(&decl);
                         }
                         if diverges { Ty::Never } else { actual }
                     }
@@ -5737,9 +5879,9 @@ impl Checker<'_> {
         };
         self.loops
             .iter()
-            .rposition(|(l, _)| l.as_deref() == Some(label.text.as_str()))
+            .rposition(|(l, ..)| l.as_deref() == Some(label.text.as_str()))
             .ok_or_else(|| {
-                let known: Vec<&str> = self.loops.iter().filter_map(|(l, _)| l.as_deref()).collect();
+                let known: Vec<&str> = self.loops.iter().filter_map(|(l, ..)| l.as_deref()).collect();
                 let hint = match shiki_syntax::suggest::closest(&label.text, known.iter().copied()) {
                     Some(close) => format!("; did you mean the label '{close}?"),
                     None if known.is_empty() => format!(
@@ -6665,8 +6807,17 @@ impl Checker<'_> {
                 }
             }
             Field(base, field) => {
-                let ty = self.expr(base).map_err(|d| self.module_hint(d, expr))?;
-                let field_ty = self.field_type(&ty, field)?;
+                if let Var(n) = &base.kind
+                    && self.copyable_field(n, field)
+                {
+                    self.peek = Some(n.span);
+                }
+                let ty = self.expr(base).map_err(|d| self.module_hint(d, expr));
+                self.peek = None;
+                let ty = ty?;
+                let field_ty = self
+                    .field_type(&ty, field)
+                    .map_err(|d| self.module_hint(d, expr))?;
                 self.field_reference(&ty, field, &field_ty);
                 field_ty
             }
@@ -6817,6 +6968,9 @@ impl Checker<'_> {
                     return Err(Diagnostic::new("SHK-T005", span, message));
                 }
                 let target = self.loop_target(label.as_ref())?;
+                if let Continue(_) = &expr.kind {
+                    self.iteration_moves(target, span)?;
+                }
                 if let Break(_, value) = &expr.kind {
                     if matches!(self.loops[target].1, LoopTarget::Unit) && value.is_some() {
                         return Err(Diagnostic::new(
@@ -6833,6 +6987,8 @@ impl Checker<'_> {
                         let joined = self.join(previous.clone(), ty, span)?;
                         self.loops[target].1 = LoopTarget::Value(joined);
                     }
+                    let moved = self.moved.iter().copied();
+                    self.loops[target].2.exits.extend(moved);
                 }
                 Ty::Never
             }
@@ -6881,6 +7037,7 @@ impl Checker<'_> {
                 };
                 let base = self.locals.len();
                 let previous = std::mem::replace(&mut self.repeat_base, base);
+                let flow = self.loop_flow(base);
                 self.bind_pattern(pattern, element)?;
                 coverage::irrefutable(
                     self.globals,
@@ -6892,10 +7049,15 @@ impl Checker<'_> {
                 self.loops.push((
                     spec.label.as_ref().map(|l| l.text.clone()),
                     LoopTarget::Unit,
+                    flow,
                 ));
-                self.expect_flow(body, &Ty::Unit, item)?;
+                if self.expect_flow(body, &Ty::Unit, item)? != Ty::Never {
+                    self.iteration_moves(self.loops.len() - 1, span)?;
+                }
                 self.repeat_base = previous;
-                self.loops.pop();
+                let flow = self.loops.pop().map(|(.., flow)| flow).unwrap_or_default();
+                self.moved = flow.entry;
+                self.moved.extend(flow.exits);
                 self.locals.truncate(base);
                 if source == Ty::Never {
                     Ty::Never
@@ -6912,7 +7074,10 @@ impl Checker<'_> {
                     ));
                 }
                 let previous = std::mem::replace(&mut self.repeat_base, self.locals.len());
+                let flow = self.loop_flow(self.locals.len());
                 let cond_ty = self.expect(cond, &Ty::Bool)?;
+                // The loop ends after a test of the condition.
+                let tested = self.moved.clone();
                 self.loop_spec(spec)?;
                 let target = if spec.form == LoopForm::Loop {
                     LoopTarget::Value(Ty::Never)
@@ -6920,10 +7085,17 @@ impl Checker<'_> {
                     LoopTarget::Unit
                 };
                 self.loops
-                    .push((spec.label.as_ref().map(|l| l.text.clone()), target));
-                self.expect_flow(body, &Ty::Unit, item)?;
+                    .push((spec.label.as_ref().map(|l| l.text.clone()), target, flow));
+                if self.expect_flow(body, &Ty::Unit, item)? != Ty::Never {
+                    self.iteration_moves(self.loops.len() - 1, span)?;
+                }
                 self.repeat_base = previous;
-                match self.loops.pop().map(|(_, target)| target) {
+                let frame = self.loops.pop();
+                self.moved = tested;
+                if let Some((.., flow)) = &frame {
+                    self.moved.extend(flow.exits.iter().copied());
+                }
+                match frame.map(|(_, target, _)| target) {
                     _ if cond_ty == Ty::Never => Ty::Never,
                     Some(LoopTarget::Value(result)) => result,
                     _ => Ty::Unit,
@@ -6933,16 +7105,18 @@ impl Checker<'_> {
                 let ty = self.expr(value)?;
                 let mut bodies = Vec::with_capacity(arms.len());
                 let before = self.moved.clone();
-                let mut after = before.clone();
+                // The moves of the arms that finish; an arm may assign a
+                // moved variable again (#255).
+                let mut after: Option<HashSet<Span>> = None;
                 for arm in arms {
                     self.moved.clone_from(&before);
                     let base = self.locals.len();
                     self.bind_pattern(&arm.pattern, &ty)?;
                     if let Some(g) = &arm.guard {
                         // A failed guard may rebind the same payload in the next arm.
-                        let previous = std::mem::replace(&mut self.repeat_base, self.locals.len());
+                        let previous = std::mem::replace(&mut self.guard_base, self.locals.len());
                         self.expect(g, &Ty::Bool)?;
-                        self.repeat_base = previous;
+                        self.guard_base = previous;
                     }
                     self.hint.clone_from(&hint);
                     let body = self.flow_expr(&arm.body, item)?;
@@ -6957,12 +7131,13 @@ impl Checker<'_> {
                         ));
                     }
                     if body != Ty::Never {
-                        after.extend(self.moved.drain());
+                        let moves = std::mem::take(&mut self.moved);
+                        after.get_or_insert_with(HashSet::new).extend(moves);
                     }
                     bodies.push((body, arm.body.span));
                     self.locals.truncate(base);
                 }
-                self.moved = after;
+                self.moved = after.unwrap_or(before);
                 // Join after all arms, so an arm that is a trait object
                 // also draws in the arms before it.
                 let result = self.join_all(bodies)?;
@@ -7002,10 +7177,19 @@ impl Checker<'_> {
             }
             Try(value) => {
                 let t = self.expr(value)?;
-                match (&t, &self.result) {
+                match (&t, &self.result.clone()) {
                     (Ty::Option(inner), Ty::Option(_)) if !self.contract => *inner.clone(),
                     (Ty::Result(inner, err), Ty::Result(_, outer)) if !self.contract => {
-                        self.inf.unify(outer, err, span)?;
+                        match self.error_conversion(value, err, outer, span)? {
+                            Some(converted) => {
+                                let replacement = Expr {
+                                    span,
+                                    kind: Try(Box::new(converted)),
+                                };
+                                self.rewrites.insert(traits::site(expr), replacement);
+                            }
+                            None => self.inf.unify(outer, err, span)?,
+                        }
                         *inner.clone()
                     }
                     _ => {

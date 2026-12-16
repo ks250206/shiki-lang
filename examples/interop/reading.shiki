@@ -15,9 +15,9 @@ pub fn fallback(value: Option[Int], default_value: Int) -> Int {
 
 pub fn readings(indices: Array[Int], samples: Array[F64]) -> Array[Option[F64]] {
   indices.iter().map(fn(i: Int) {
-      match reading(i, samples) {
-        Ok(value) => Some(value),
-        Err(_) => None,
-      }
-    }).collect()
+    match reading(i, samples) {
+      Ok(value) => Some(value),
+      Err(_) => None,
+    }
+  }).collect()
 }

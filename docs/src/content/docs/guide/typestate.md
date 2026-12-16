@@ -147,11 +147,58 @@ Ok(7)
 
 `Full(box)` で箱を移し、`finish(slot)` で予約を移します。その後に同じ箱や予約をもう一度読むと `SHK-T013` になります。空の `Vacant` でも型全体にこの規則が適用されます。公開された列挙型なら、別のモジュールで `match` によって中身を取り出せます。値を作るのは定義元のモジュールです。
 
+## ループでハンドルを更新する
+
+送信のたびに新しいセッションを返す関数で、多数のメッセージを順に送ってみましょう。ハンドルを `let mut` の変数に置くと、ループの中で関数に渡し、返ってきたハンドルを代入し直せます。
+
+```shiki
+newtype Authed = Unit
+
+affine struct Session[State] { id: Int, seq: Int }
+
+fn login(id: Int) -> Session[Authed] { Session { id: id, seq: 0 } }
+
+fn send(s: Session[Authed], msg: String) -> Result[Session[Authed], String] {
+  if msg == "" {
+    return Err(format("session {} refused message {}", s.id, s.seq))
+  }
+  Ok(Session { seq: s.seq + 1, ..s })
+}
+
+fn send_all(initial: Session[Authed], count: Int) -> Result[Session[Authed], String] {
+  let mut s = initial
+  for i in 0..<count {
+    let next = send(s, i.to_string())?
+    s = next
+  }
+  Ok(s)
+}
+
+fn close(s: Session[Authed]) -> Int { s.seq }
+
+fn main() effects { Console } {
+  match send_all(login(7), 20000) {
+    Ok(s) => println(close(s)),
+    Err(e) => println(e),
+  }
+  println(send(login(8), "").is_err())
+}
+```
+
+```text title="実行結果"
+20000
+true
+```
+
+`send(s, ...)` で `s` は移動済みになり、`s = next` で再び使えるようになります。反復の終わりまでに代入し直さないと、次の反復で移動済みの値を使うことになるため `SHK-T013` です。分岐の片方だけで代入する場合も同じです。`break` で抜ける場合は代入しなくてかまいませんが、ループの後で `s` を使うと `SHK-T013` になります。
+
+`s.id` や `s.seq` のように、複製できる型のフィールドを読んでも値は移動しません。そのため `Session { seq: s.seq + 1, ..s }` は、`s.seq` を読んでから `..s` で値を一度だけ使います。
+
 ## 一度だけ使える範囲
 
-- フィールドの参照や表示も値全体を消費します。タプル、`Option`、`Result` で包んでもこの制限が残ります。
+- 値として読む（引数に渡す、別の変数に束縛する、照合する、表示する）と値全体を消費します。複製できる型のフィールドの参照だけは消費しません。タプル、`Option`、`Result` で包んでもこの制限が残ります。
 - `if` や `match` の別々の分岐で同じハンドルを使えます。後続の処理に進む分岐で一度でも使ったら、合流後には使えません。
-- ループの外のハンドルは繰り返し部分で消費できません。各反復で新しく作ったものは使えます。
-- 可変束縛、配列、通常の構造体や列挙型、総称関数の型引数には複製可能な値が必要です。`affine struct Batch[T] { items: Array[T] }` のように配列を内包する場合も、`T` にハンドルを使えません。クロージャによる捕捉、契約やガードでの消費も検査します。
+- `let mut` でない、ループの外のハンドルは繰り返し部分で消費できません。各反復で新しく作ったものは使えます。`let mut` の変数は、上のように反復ごとに代入し直せば消費できます。
+- 配列、通常の構造体や列挙型、総称関数の型引数には複製可能な値が必要です。`affine struct Batch[T] { items: Array[T] }` のように配列を内包する場合も、`T` にハンドルを使えません。クロージャによる捕捉、契約やガードでの消費も検査します。
 
 値を使わず破棄することはできます。必ず閉じることや、別の接続が同じ装置を指していないことは保証しません。状態遷移を定義するモジュールの実装は別途検査してください。

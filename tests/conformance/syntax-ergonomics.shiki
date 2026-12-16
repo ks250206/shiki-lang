@@ -1,0 +1,83 @@
+// Method chains that continue on the next line, `await f()?`, `yield` in a
+// match arm, let chains and variables that shadow a module alias (#252).
+import std.path
+
+struct Request { method: String, headers: Array[String], body: String }
+
+impl Request {
+  fn with_header(self: Self, header: String) -> Request {
+    Request { headers: self.headers.concat([header]), ..self }
+  }
+
+  fn with_body(self: Self, body: String) -> Request { Request { body: body, ..self } }
+}
+
+fn request(method: String) -> Request { Request { method: method, headers: [], body: "" } }
+
+async fn half(n: Int) -> Result[Int, String] effects { Async } {
+  if n % 2 == 0 { Ok(n / 2) } else { Err(format("{} is odd", n)) }
+}
+
+async fn quarter(n: Int) -> Result[Int, String] effects { Async } {
+  let h = await half(n)?
+  Ok(await half(h)? + await half(2)?)
+}
+
+enum Token { Word(String), Number(Int), Space }
+
+generator fn words(tokens: Array[Token]) -> Iterator[String] {
+  for t in tokens {
+    match t {
+      Word(w) => yield w,
+      Number(n) if n >= 0 => yield n.to_string(),
+      _ => {}
+    }
+  }
+}
+
+fn pair(a: Option[Int], b: Option[String]) -> String {
+  if let Some(x) = a && x > 0 && let Some(y) = b {
+    format("{}{}", y, x)
+  } else if let Some(x) = a {
+    format("only {}", x)
+  } else {
+    "none"
+  }
+}
+
+fn total(items: Array[Option[Int]]) -> Int {
+  let mut i = 0
+  let mut sum = 0
+  while i < items.len() && let Some(v) = items[i] && v >= 0 {
+    sum += v
+    i += 1
+  }
+  sum
+}
+
+fn describe(path: String) -> String {
+  // The parameter shadows the module alias `path`.
+  format("{} has {} bytes", path, path.len())
+}
+
+async fn main() effects { Async, Console } {
+  let req = request("POST")
+    .with_header("content-type: application/json")
+    // A comment between the links of a chain.
+    .with_header("accept: */*")
+    .with_body("{}")
+  println(req.method)
+  println(req
+      .headers
+      .len())
+  println(await quarter(16))
+  println(await quarter(6))
+  println(words([Word("a"), Space, Number(3), Number(-1), Word("b")]).collect())
+  println(pair(Some(2), Some("x")))
+  println(pair(Some(-2), Some("x")))
+  println(pair(None, Some("x")))
+  println(total([Some(1), Some(2), Some(-1), Some(4)]))
+  println(total([Some(5), None, Some(4)]))
+  println(describe("a/b"))
+  println(path.join("dir", "file"))
+}
