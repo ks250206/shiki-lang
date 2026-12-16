@@ -13,20 +13,20 @@ description: 容量付きのチャネルで値を渡し、複数のタスクを�
 
 ```shiki title="examples/concurrency.shiki"
 async fn send(out: Channel) -> Result[Unit, String] effects { Async } {
-  (await Channel.send(out, "A"))?
+  await Channel.send(out, "A")?
   (await Channel.send(out, "B"))?
   await Channel.close(out)
 }
 
 async fn receive(input: Channel) -> Result[Unit, String] effects { Async, Console } {
-  println((await Channel.recv(input))?)
-  println((await Channel.recv(input))?)
-  println((await Channel.recv(input))?)
+  println(await Channel.recv(input)?)
+  println(await Channel.recv(input)?)
+  println(await Channel.recv(input)?)
   Ok(())
 }
 
 async fn main() -> Result[Unit, String] effects { Async, Console } {
-  let queue = (await Channel.new(1))?
+  let queue = await Channel.new(1)?
   let jobs = await Task.join(send(queue), receive(queue))
   jobs[0]?
   jobs[1]
@@ -50,13 +50,13 @@ struct Reading { station: String, value: Int }
 enum Event { Sample(Reading), Stop }
 
 async fn publish(out: Channel[Event]) -> Result[Unit, String] effects { Async } {
-  (await Channel.send(out, Sample(Reading { station: "北", value: 21 })))?
+  await Channel.send(out, Sample(Reading { station: "北", value: 21 }))?
   await Channel.send(out, Stop)
 }
 
 async fn collect(input: Channel[Event]) -> Result[Unit, String] effects { Async, Console } {
   while true {
-    match (await Channel.recv(input))? {
+    match await Channel.recv(input)? {
       Some(Sample(reading)) => {
         println(reading.station)
         println(reading.value)
@@ -69,7 +69,7 @@ async fn collect(input: Channel[Event]) -> Result[Unit, String] effects { Async,
 }
 
 async fn main() -> Result[Unit, String] effects { Async, Console } {
-  let events = (await Channel.new[Event](1))?
+  let events = await Channel.new[Event](1)?
   let jobs = await Task.join(publish(events), collect(events))
   jobs[0]?
   jobs[1]
@@ -93,7 +93,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
 
 ```shiki
 async fn fetch_size(id: Int) -> Result[Int, String] effects { Async, Clock } {
-  (await Task.sleep(5 * (4 - id)))?
+  await Task.sleep(5 * (4 - id))?
   if id == 2 { Err("not found") } else { Ok(id * 100) }
 }
 
@@ -169,8 +169,8 @@ async fn main() effects { Async, Console } {
 
 ```shiki
 async fn main() -> Result[Unit, String] effects { Async, Console } {
-  let a = (await Channel.new(1))?
-  let b = (await Channel.new(1))?
+  let a = await Channel.new(1)?
+  let b = await Channel.new(1)?
   (await Channel.send(b, "ready"))?
   println(await Channel.select([a, b]))
   println(await Task.timeout(10, Channel.recv(a)))
@@ -191,13 +191,13 @@ Err("timeout")
 
 ```shiki
 async fn count(n: Atomic) -> Result[Unit, String] effects { Async } {
-  let _ = (await Atomic.fetch_add(n, 1))?
+  let _ = await Atomic.fetch_add(n, 1)?
   Ok(())
 }
 
 async fn main() -> Result[Unit, String] effects { Async, Console } {
-  let n = (await Atomic.new(0))?
-  let gate = (await Semaphore.new(2))?
+  let n = await Atomic.new(0)?
+  let gate = await Semaphore.new(2)?
   let jobs = await Task.join(
     Semaphore.with(gate, count(n)),
     Semaphore.with(gate, count(n)),
@@ -232,13 +232,13 @@ Ok(3)
 
 ```shiki
 async fn main() -> Result[Unit, String] effects { Async, Console } {
-  let total: Mutex[Int] = (await Mutex.new(10))?
+  let total: Mutex[Int] = await Mutex.new(10)?
   let add = 3
   println(await Mutex.with(total, fn(n: Int) { (n + add, n) }))
   println(await Mutex.with(total, fn(n: Int) { (n, n) }))
-  let ready = (await Atomic.new(false))?
+  let ready = await Atomic.new(false)?
   println(await Atomic.compare_exchange(ready, false, true))
-  let scale: Atomic[F64] = (await Atomic.new(1.0))?
+  let scale: Atomic[F64] = await Atomic.new(1.0)?
   (await Atomic.store(scale, 1.25))?
   println(await Atomic.load(scale))
   Ok(())
@@ -264,7 +264,7 @@ Ok(1.25)
 
 ```shiki
 async fn main() -> Result[Unit, String] effects { Async, Console } {
-  let c = (await Channel.new[Int](1))?
+  let c = await Channel.new[Int](1)?
   println(await Channel.recv(c))
   Ok(())
 }
@@ -353,15 +353,15 @@ shiki run examples/tcp-chunks.shiki --policy client.json
 
 ```shiki title="examples/tcp-chunks.shiki"
 async fn download(addr: String) -> Result[Int, String] effects { Async, Network } {
-  let socket = (await Tcp.connect(addr))?
+  let socket = await Tcp.connect(addr)?
   defer {
     let _ = await Tcp.close(socket)
   }
-  let chunks = (await Tcp.chunks(socket, 1024))?
+  let chunks = await Tcp.chunks(socket, 1024)?
   (await Tcp.send(socket, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))?
   let mut total = 0
   while true {
-    match (await Tcp.next(chunks))? {
+    match await Tcp.next(chunks)? {
       Some(data) => { total += data.len() },
       None => break,
     }

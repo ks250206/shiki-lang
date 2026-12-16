@@ -46,6 +46,26 @@ fn main() effects { Console } {
 
 `as geo` はこのファイルで使う別名です。`import math.geometry` とだけ書く場合は、最後の名前を使って `geometry.Point` と `geometry.norm2(p)` と書きます。
 
+関数の引数やローカル変数には、別名と同じ名前を付けられます。その変数が見える範囲では、`path.len()` のような書き方は変数のメソッドやフィールドを指し、範囲の外では別名のままです。
+
+```shiki
+import std.path
+
+fn describe(path: String) -> String { format("{} ({} 文字)", path, path.len()) }
+
+fn main() effects { Console } {
+  println(describe("logs/a.txt"))
+  println(path.join("logs", "b.txt"))
+}
+```
+
+```text title="実行結果"
+logs/a.txt (10 文字)
+logs/b.txt
+```
+
+変数が別名を隠している範囲でモジュールの関数（`path.join` など）を呼ぼうとすると、型の誤りに「the variable 'path' shadows the module alias 'path' of std.path here」と理由が添えられます。変数の名前を変えてください。同じファイルの関数・型・定数の名前は、従来どおり別名と重ねられません。
+
 ## 名前を選んで読み込む
 
 `import パス.{名前, ...}` と書くと、選んだ型、関数、定数、トレイトをモジュール名なしで使えます。列挙型を選ぶと、その列挙子は `Shape.Circle` のように型名から書けます。

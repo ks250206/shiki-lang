@@ -57,7 +57,7 @@ cat work/output/clean.txt
 
 ```shiki
 async fn copy_lines(src: String, dst: String) -> Result[Unit, String] effects { Async, FileSystem } {
-  let input = (await Fs.read_text(src))?
+  let input = await Fs.read_text(src)?
   await Fs.write_text(dst, input.lines().join("\n"))
 }
 ```
@@ -85,11 +85,11 @@ async fn copy_lines(src: String, dst: String) -> Result[Unit, String] effects { 
 
 ```shiki title="count.shiki"
 async fn count(path: String) -> Result[Int, String] effects { Async, FileSystem, Console } {
-  let rows: FileLines = (await Fs.lines(path, "Latin-1"))?
+  let rows: FileLines = await Fs.lines(path, "Latin-1")?
   defer { let _ = await Fs.close(rows) }
   let mut total = 0
   while true {
-    match (await Fs.next(rows))? {
+    match await Fs.next(rows)? {
       Some(line) => {
         if total == 0 { println(line) }
         total += 1
@@ -140,10 +140,10 @@ shiki run count.shiki --policy access.json
 
 ```shiki title="rotate.shiki"
 async fn rotate() -> Result[Int, String] effects { Async, FileSystem } {
-  if !(await Fs.exists("today.txt"))? { return Err("missing log") }
-  (await Fs.append_text("today.txt", "done\n"))?
-  let info = (await Fs.metadata("today.txt"))?
-  (await Fs.rename("today.txt", "finished.txt"))?
+  if !await Fs.exists("today.txt")? { return Err("missing log") }
+  await Fs.append_text("today.txt", "done\n")?
+  let info = await Fs.metadata("today.txt")?
+  await Fs.rename("today.txt", "finished.txt")?
   Ok(info.size)
 }
 
@@ -184,12 +184,12 @@ async fn save(path: String, text: String, force: Bool) -> Result[Unit, String] e
 import std.io
 
 async fn squares(count: Int) -> Result[Unit, String] effects { Async, FileSystem } {
-  let out = (await Fs.create_writer("squares.csv"))?
+  let out = await Fs.create_writer("squares.csv")?
   defer { let _ = await Io.close(out) }
-  (await io.write_line(out, "n,square"))?
+  await io.write_line(out, "n,square")?
   let mut n = 0
   while n < count {
-    (await io.write_line(out, n.to_string() + "," + (n * n).to_string()))?
+    await io.write_line(out, n.to_string() + "," + (n * n).to_string())?
     n += 1
   }
   await Io.close(out)
@@ -232,7 +232,7 @@ import std.io
 async fn longest[R: Reader](input: R) -> Result[String, String] effects { Async } {
   let mut best = ""
   while true {
-    match (await io.read_line(input))? {
+    match await io.read_line(input)? {
       Some(line) => {
         if line.len() > best.len() { best = line }
       },
@@ -243,7 +243,7 @@ async fn longest[R: Reader](input: R) -> Result[String, String] effects { Async 
 }
 
 async fn demo() -> Result[String, String] effects { Async } {
-  let sample = (await io.from_text("short\r\nthe longest line\nmid"))?
+  let sample = await io.from_text("short\r\nthe longest line\nmid")?
   await longest(sample)
 }
 

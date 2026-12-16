@@ -1736,3 +1736,63 @@ fn array_constants_navigate_and_hover_like_other_constants() {
         .collect();
     assert_eq!(lines, [2, 3], "{}", result[5]);
 }
+
+#[test]
+fn variables_that_shadow_module_aliases_and_let_chains_rename_their_uses_only() {
+    // A parameter may shadow a module alias (#252): rename and hover act on
+    // the parameter inside its scope and leave the alias outside alone.
+    // The hidden uses of a let chain's desugaring are not references.
+    let src = "import std.path\nfn base(path: String) -> Int { path.len() }\nfn pick(a: Option[Int], b: Option[Int]) -> Int {\n  if let Some(x) = a && let Some(y) = b { x + y } else { 0 }\n}\nfn main() {\n  assert path.join(\"a\", \"b\") == \"a/b\"\n  assert base(\"ab\") + pick(Some(1), None) == 2\n}";
+    let rename = |needle: &str, name: &str| {
+        (
+            "textDocument/rename",
+            json!({"position":loc(src,needle),"newName":name}),
+        )
+    };
+    let result = editor_session(
+        src,
+        false,
+        vec![
+            rename("path.len", "p"),
+            ("textDocument/hover", json!({"position":loc(src,"path.len")})),
+            rename("x + y", "first"),
+            (
+                "textDocument/references",
+                json!({"position":loc(src,"y)"),"context":{"includeDeclaration":true}}),
+            ),
+        ],
+    );
+    let starts = |value: &Value| -> Vec<Value> {
+        value["changes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["range"]["start"].clone())
+            .collect()
+    };
+    assert_eq!(
+        starts(&result[1]),
+        [loc(src, "path: String"), loc(src, "path.len")],
+        "{}",
+        result[1]
+    );
+    assert_eq!(result[2]["contents"]["value"], "path: String", "{}", result[2]);
+    assert_eq!(
+        starts(&result[3]),
+        [loc(src, "x) = a"), loc(src, "x + y")],
+        "{}",
+        result[3]
+    );
+    let refs: Vec<_> = result[4]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["range"]["start"].clone())
+        .collect();
+    assert_eq!(refs, [loc(src, "y) = b"), loc(src, "y }")], "{}", result[4]);
+}

@@ -74,7 +74,7 @@ import std.sys
 async fn count_rows(dir: String) -> Result[Int, String] effects { Async, FileSystem } {
   let path = dir + "/rows.csv"
   (await Fs.write_text(path, "a,b\n1,2\n3,4\n"))?
-  let text = (await Fs.read_text(path))?
+  let text = await Fs.read_text(path)?
   Ok(text.lines().len())
 }
 
@@ -105,7 +105,7 @@ Ok(3)
 import std.sys
 
 async fn wait() -> Result[String, String] effects { Async, Process } {
-  (await sys.listen_signals())?
+  await sys.listen_signals()?
   await sys.wait_for_shutdown()
 }
 
@@ -148,7 +148,7 @@ async fn hello(req: http.Request) -> Result[http.Response, String] effects { Asy
 }
 
 async fn serve() -> Result[Option[String], String] effects { Async, Clock, Network, Process } {
-  let server = (await Http.listen("127.0.0.1:8080"))?
+  let server = await Http.listen("127.0.0.1:8080")?
   await web.serve_until_signal(server, hello, web.serve_options(), 5000)
 }
 

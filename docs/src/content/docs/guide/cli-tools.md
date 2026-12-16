@@ -25,12 +25,12 @@ struct Args {
 }
 
 async fn main() -> Result[Unit, String] effects { Async, Console } {
-  let args: Args = (await cli.parse())?
+  let args: Args = await cli.parse()?
   if args.verbose > 0 {
-    (await cli.stderr("level " + args.verbose.to_string()))?
+    await cli.stderr("level " + args.verbose.to_string())?
   }
   if args.times < 1 {
-    (await cli.stderr("回数は 1 以上にしてください"))?
+    await cli.stderr("回数は 1 以上にしてください")?
     await cli.exit(2)
   }
   for i in 0..<args.times {

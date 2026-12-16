@@ -308,7 +308,7 @@ fn main() effects { Console } {
 
 等式は関連型を持つ利用者のトレイトにも書けます（`S: Source[Item = Int]`）。書けるのは関数の制約だけで、右辺の型は制約する型パラメータ自身に限ります。`U8` などの幅を指定した整数も演算子のトレイトを満たし、`total([200u8, 50u8], 5u8)` は `255` になります。総称関数の中の `+` は総称関数の外と同じく、幅を超えると `SHK-R001` で止まります。呼び出し側が型の情報を渡すので、`async fn` の制約や `impl` の制約では幅を指定した整数を使えません（[ADR 0163](https://github.com/ks250206/shiki-lang/blob/main/specification/0163-fixed-width-integers-in-operator-bounds.md)）。
 
-新しい演算子や優先順位は追加できません。`?` はエラーの型を `From` で変換しないので、`.map_err(fn(e: String) { AppError.from(e) })?` のように明示します。
+新しい演算子や優先順位は追加できません。`?` は関数のエラー型への `From` の実装があればエラーを変換します（[エラー型を `From` で変換する](../../guide/errors/#エラー型を-from-で変換する)）。実装がない場合は `.map_err(fn(e: String) { AppError.from(e) })?` のように明示します。
 
 ## 変換、解析、反復
 

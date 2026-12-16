@@ -55,7 +55,29 @@ fn main() effects { Console } {
 [7, 3]
 ```
 
-`generator fn` は純粋な関数です。引数と要素には複製できる型を使います。`yield` は文として書き、`if` や `match` の分岐、`while` や `for` の中にも置けます。代入の右辺、条件式、クロージャ、後始末の中では使えません。
+`generator fn` は純粋な関数です。引数と要素には複製できる型を使います。`yield` は文として書き、`if` や `match` の分岐、`while` や `for` の中にも置けます。`match` の腕では `return` や `break` と同じく、波括弧なしで `Some(x) => yield x,` と書けます。代入の右辺、条件式、クロージャ、後始末の中では使えません。
+
+```shiki
+enum Token { Word(String), Number(Int), Space }
+
+generator fn words(tokens: Array[Token]) -> Iterator[String] {
+  for t in tokens {
+    match t {
+      Word(w) => yield w,
+      Number(n) => yield n.to_string(),
+      Space => {},
+    }
+  }
+}
+
+fn main() effects { Console } {
+  println(words([Word("a"), Space, Number(3), Word("b")]).collect())
+}
+```
+
+```text title="実行結果"
+["a", "3", "b"]
+```
 
 ## ブロックを抜けるときに処理する
 

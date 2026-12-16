@@ -38,7 +38,7 @@ async fn rebuild() -> Result[Int, String] effects { Async, Database } {
   let mut version = 0
   let mut balance = 0
   loop {
-    let page = (await eventstore.read("account", version, 64, decode))?
+    let page = await eventstore.read("account", version, 64, decode)?
     if page.is_empty() { break }
     balance = eventstore.project(balance, page, apply)
     version = page.last().unwrap().version

@@ -22,6 +22,7 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `newtype Ready = Unit` | [名前で区別する型](../../guide/typestate/) |
 | `affine struct Token { id: Int }` | [一度だけ使える値](../../guide/typestate/) |
 | `affine enum Slot[T] { Full(T), Vacant }` | [ハンドルを格納する列挙型](../../guide/typestate/#ハンドルを入れ物ごと渡す) |
+| `let mut s = session`、`s = send(s)?` | [ループでハンドルを更新する](../../guide/typestate/#ループでハンドルを更新する) |
 | `enum Color { Red, Green, Blue }` | 列挙型 |
 | `enum Shape { Rect { w: F64, h: F64 }, Empty }` | [フィールドに名前を付けた列挙子](../../guide/match/#フィールドに名前を付けた列挙子) |
 | `@derive(Eq, Hash, Ord, Default, Display)` | [標準トレイトの実装を生成する](../../next/traits/#標準トレイトと-derive) |
@@ -48,12 +49,14 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `'a'..='e'`、`0u8..<10u8` | 文字と固定幅整数の範囲 |
 | `xs[1..<3]`、`s[0..=2]` | [配列と文字列を範囲で取り出す](../../next/arrays/#範囲で取り出す) |
 | `if let Some(x) = o && x > 0 { ... }` | [パターンに条件を続ける](../../guide/match/#一つのパターンに注目する) |
+| `if let Some(x) = a && let Some(y) = b { ... }` | [複数のパターンを続ける](../../guide/match/#一つのパターンに注目する) |
 | `import math.geometry as geo` | [別ファイルを読み込む](../../next/modules/) |
+| `fn f(path: String) { path.len() }` | [引数や変数でモジュールの別名を隠す](../../next/modules/#別名で読み込む) |
 | `pub fn square(n: Int) -> Int { n * n }` | 関数を公開する |
 | `struct Box[T] { value: T }` | [総称データ型](../../next/generic-data/) |
 | `let (x, y) = (1, true)` | タプルの分解 |
 | `break`、`continue` | ループの終了と次の反復 |
-| `(await Fs.read_text(path))?` | [権限付きファイル操作](../../guide/files/) |
+| `await Fs.read_text(path)?` | [権限付きファイル操作](../../guide/files/)（`(await f())?` と同じ） |
 | `let (v, g) = p.value_and_grad(loss)?` | [値と勾配を一度に求める](../../guide/autodiff/) |
 | `let x = a.least_squares(b)?` | [観測値に最もよく合う係数を求める](../../guide/linear/) |
 | `let bins = samples.fft()?` | [単位を保ったまま周波数に分解する](../../guide/fft/) |
@@ -98,6 +101,8 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `while i < 10 { i += 1 }` | 繰り返す |
 | `if let Some(n) = x { ... }` | 一致したときだけ分岐する |
 | `while let Some(n) = xs.get(i) { ... }` | 一致する間だけ繰り返す |
+| 行頭の `.with_body(b)`、`.len()` | [前の行の式にメソッドの呼び出しやフィールドの参照を続ける](../../guide/expressions/) |
+| `Some(x) => yield x,` | [`match` の腕で値を渡す](../../guide/generator/#途中で列を終える) |
 | `let n = loop { ... break value }` | [ループの終了時に値を返す](../../guide/match/) |
 | `2 ** 3` | べき乗を求める |
 | `~x`、`x.count_ones()` | [ビットを反転する、数える](../../guide/values/#ビットを操作する) |
@@ -127,6 +132,8 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `Result[T, E]` | `Ok(value)` または `Err(error)` |
 | `?name` | [式に必要な型を調べる](../../guide/assist/) |
 | `value?` | [欠損や失敗を呼び出し元に伝える](../../guide/errors/) |
+| `impl From[String] for AppError { ... }` | [`?` でエラー型を変換する](../../guide/errors/#エラー型を-from-で変換する) |
+| `@test fn t() -> Result[Unit, E] { ...? ... }` | [テストの中で `?` を使う](../../guide/contracts/#実行例をテストにする) |
 | `requires x > 0` | 引数の条件を検査する |
 | `ensures result >= 0` | 戻り値の条件を検査する |
 | `assert condition` | 実行中に条件を検査する |
