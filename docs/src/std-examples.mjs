@@ -316,6 +316,29 @@ fn main() effects { Console } {
       },
     ],
   },
+  Cell: {
+    category: 'core',
+    guide: 'guide/effects',
+    description: 'effects { State } で明示的に読み書きを追跡する可変セル。共有状態を安全に管理します。',
+    examples: [
+      {
+        title: 'Cell の作成・読み取り・更新・置換',
+        code: `fn bump(c: Cell[Int]) -> Int effects { State } {
+  c.update(fn(v: Int) { v + 1 })
+  c.get()
+}
+
+fn main() effects { State, Console } {
+  let counter = Cell.new(10)
+  println(bump(counter))
+  let prev = counter.replace(42)
+  println((prev, counter.get()))
+}`,
+        output: `11\n(11, 42)`,
+        runnable: true,
+      },
+    ],
+  },
   Int: {
     category: 'numbers',
     guide: 'guide/values',
@@ -1194,7 +1217,7 @@ async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
       code: `import std.net
 
 async fn main() -> Result[Unit, String] effects { Async, Network, Console } {
-  let addrs = await net.resolve("example.com")?
+  let addrs = (await net.dns_resolve("example.com", 443))?
   println(addrs)
   Ok(())
 }`,
@@ -1295,7 +1318,7 @@ async fn main() -> Result[Unit, String] effects { Async, Process, Console } {
 
 async fn main() -> Result[Unit, String] effects { Async, Process, Console } {
   let bridge = hdf5.Bridge { python: "python3", script: "hdf5_bridge.py" }
-  let sig = await hdf5.read_uniform(bridge, "sensor.h5", "/channel0")?
+  let sig = (await hdf5.read(bridge, "sensor.h5"))?
   println(sig.values.len())
   Ok(())
 }`,
@@ -1331,6 +1354,91 @@ fn main() effects { Console } {
   println(balance)
 }`,
       output: `70`,
+      runnable: true,
+    },
+  ],
+  modbus: [
+    {
+      title: 'Modbus コイルのパック・アンパックとレジスタビット操作・CRC-16',
+      code: `import std.modbus
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let packed = modbus.pack_coils([true, false, true, true, false])
+  let unpacked = modbus.unpack_coils(packed, 5)?
+  let reg = modbus.reg_with_bit(0, 3, true)?
+  let crc = modbus.crc16([1, 3, 0, 0, 0, 2])?
+  println((unpacked, modbus.reg_bit(reg, 3)?, crc))
+  Ok(())
+}`,
+      output: `([true, false, true, true, false], true, 3012)`,
+      runnable: true,
+    },
+  ],
+  mqtt: [
+    {
+      title: 'MQTT トピック検証・ワイルドカード照合・残余長 varint',
+      code: `import std.mqtt
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let m1 = mqtt.topic_matches("sensors/+/temp", "sensors/lab1/temp")?
+  let m2 = mqtt.topic_matches("sensors/#", "sensors/lab1/hum/raw")?
+  let enc = mqtt.encode_remaining_length(321)?
+  let dec = mqtt.decode_remaining_length(enc, 0)?
+  println((m1, m2, enc, dec))
+  Ok(())
+}`,
+      output: `(true, true, [193, 2], (321, 2))`,
+      runnable: true,
+    },
+  ],
+  opcua: [
+    {
+      title: 'OPC UA ステータスコードと NodeId / Variant の構築',
+      code: `import std.opcua
+
+fn main() effects { Console } {
+  let node = opcua.NodeId.StringId(2, "Reactor.Temp")
+  let dv = opcua.DataValue {
+    value: Some(opcua.Variant.Double(373.15)),
+    status: opcua.StatusCode { code: opcua.status_good() },
+    source_timestamp: None,
+    server_timestamp: None,
+  }
+  println((node, dv.status.code, opcua.security_policy_none()))
+}`,
+      output: `(StringId(2, "Reactor.Temp"), 0, "http://opcfoundation.org/UA/SecurityPolicy#None")`,
+      runnable: true,
+    },
+  ],
+  scpi: [
+    {
+      title: 'SCPI 機器応答（*IDN?・電圧・エラー応答）の安全なパース',
+      code: `import std.scpi
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let idn = scpi.parse_identity("Keysight,34461A,MY123456,A.02.17")?
+  let v = scpi.parse_voltage("3.302E+00")?
+  let err = scpi.parse_error("0,\\"No error\\"")?
+  println((idn.manufacturer, idn.model, v, err.code))
+  Ok(())
+}`,
+      output: `("Keysight", "34461A", 3.302 Volt, 0)`,
+      runnable: true,
+    },
+  ],
+  ui: [
+    {
+      title: 'Notebook ウィジェットとリッチ表出力（shiki run では既定値）',
+      code: `import std.ui
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let step = ui.slider("反復回数", 1, 100, 25)
+  let mode = ui.select("手法", ["fast", "exact"], "exact")
+  let md = ui.markdown("# 結果: " + mode)
+  println((step, mode, md.is_ok()))
+  Ok(())
+}`,
+      output: `(25, "exact", true)`,
       runnable: true,
     },
   ],

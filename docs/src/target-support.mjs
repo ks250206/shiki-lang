@@ -1,0 +1,441 @@
+// Target & execution environment support matrix for Shiki's standard library
+// and built-in types. Grounded directly in:
+//   - crates/shiki-interpreter/src/backend.rs (native / wasm / runtime_features / lower_library)
+//   - crates/shiki-interpreter/src/standard.rs (runtime feature mapping & wasm crypto guard)
+//   - crates/shiki-cli/src/backend/javascript/lower.rs (JS / TS backend lowering)
+//   - crates/shiki-cli/src/interop.rs (browser / component / Python / Rust / C# bindings)
+//   - crates/shiki-syntax/std/*.shiki (transitive imports and host/builtin calls)
+
+export const TARGET_COLUMNS = [
+  {
+    id: 'interpreter',
+    label: { ja: 'インタプリタ', en: 'Interpreter' },
+    short: { ja: 'Interp', en: 'Interp' },
+    flag: 'shiki run',
+  },
+  {
+    id: 'native',
+    label: { ja: 'ネイティブ', en: 'Native' },
+    short: { ja: 'Native', en: 'Native' },
+    flag: '--target native',
+  },
+  {
+    id: 'wasm',
+    label: { ja: 'WASM (WASI P1)', en: 'WASM (WASI P1)' },
+    short: { ja: 'WASM', en: 'WASM' },
+    flag: '--target wasm',
+  },
+  {
+    id: 'wasm_gc',
+    label: { ja: 'Wasm-GC', en: 'Wasm-GC' },
+    short: { ja: 'Wasm-GC', en: 'Wasm-GC' },
+    flag: '—',
+  },
+  {
+    id: 'js',
+    label: { ja: 'JS / TS', en: 'JS / TS' },
+    short: { ja: 'JS/TS', en: 'JS/TS' },
+    flag: '--target js',
+  },
+  {
+    id: 'playground',
+    label: { ja: 'Playground', en: 'Playground' },
+    short: { ja: 'Play', en: 'Play' },
+    flag: 'Browser Wasm',
+  },
+  {
+    id: 'browser',
+    label: { ja: 'Browser / Component', en: 'Browser / Component' },
+    short: { ja: 'Lib/Wasm', en: 'Lib/Wasm' },
+    flag: '--target browser|component',
+  },
+]
+
+const WASM_GC_NO = {
+  status: 'no',
+  ja: '未対応（Shiki は線形メモリ WASI Preview 1 / Component Model を対象とします）',
+  en: 'Unsupported (Shiki targets linear-memory WASI Preview 1 & Component Model)',
+}
+
+const NO_CARGO_LIB = (feat) => ({
+  status: 'no',
+  ja: `未対応（ライブラリ出力 --target browser / component / FFI は Cargo ランタイム機能 ${feat} を含むモジュールを拒否します）`,
+  en: `Unsupported (library exports --target browser / component / FFI reject Cargo runtime feature ${feat})`,
+})
+
+function full(ja, en) {
+  return { status: 'full', ja, en }
+}
+function partial(ja, en) {
+  return { status: 'partial', ja, en }
+}
+function no(ja, en) {
+  return { status: 'no', ja, en }
+}
+
+/** Pure Shiki module with zero Cargo runtime features and zero host effects. */
+function purePortable(extra = {}) {
+  return {
+    interpreter: full('完全対応（純粋モジュール）', 'Full support (pure module)'),
+    native: full('完全対応（追加依存なし・直接/ランタイム経路）', 'Full support (no Cargo features needed)'),
+    wasm: full('完全対応（WASI Preview 1・追加依存なし）', 'Full support (WASI Preview 1, no Cargo features)'),
+    wasm_gc: WASM_GC_NO,
+    js: full('完全対応（ESM / TypeScript 型生成対応）', 'Full support (ESM & TypeScript bindings)'),
+    playground: full('完全対応（ブラウザ Playground で実行可能）', 'Full support (runs in browser Playground)'),
+    browser: full('完全対応（--target browser / component / FFI 出力可）', 'Full support (--target browser / component / FFI)'),
+    ...extra,
+  }
+}
+
+/** Bundled pure-Rust builtin (no Cargo feature: Linear/Cnn/Eis/Random/Digest/WebFormat/Ai). */
+function bundledPortable(extra = {}) {
+  return {
+    interpreter: full('完全対応（組み込み純粋 Rust 実装）', 'Full support (bundled pure-Rust runtime)'),
+    native: full('完全対応（shiki runtime fetch 不要）', 'Full support (no shiki runtime fetch required)'),
+    wasm: full('完全対応（WASI Preview 1・shiki runtime fetch 不要）', 'Full support (WASI Preview 1, no runtime fetch)'),
+    wasm_gc: WASM_GC_NO,
+    js: full('完全対応（JS ランタイムに同梱）', 'Full support (bundled in JS runtime)'),
+    playground: full('完全対応（Playground で実行可能）', 'Full support (runs in Playground)'),
+    browser: full('完全対応（--target browser / component / FFI 出力可）', 'Full support (--target browser / component / FFI)'),
+    ...extra,
+  }
+}
+
+/** Module requiring Cargo runtime feature(s) (e.g. binary, pattern, calendar, exact, compress, plot, raster, safetensors). */
+function cargoFeatureModule(feat, extra = {}) {
+  return {
+    interpreter: full('完全対応', 'Full support'),
+    native: full(`完全対応（初回のみ shiki runtime fetch 要: ${feat}）`, `Full support (one-time shiki runtime fetch: ${feat})`),
+    wasm: full(`完全対応（WASI P1・初回のみ shiki runtime fetch 要: ${feat}）`, `Full support (WASI P1; one-time shiki runtime fetch: ${feat})`),
+    wasm_gc: WASM_GC_NO,
+    js: full('完全対応（JS ランタイムモジュールに実装）', 'Full support (implemented in JS runtime)'),
+    playground: full('完全対応（ブラウザ Playground で実行可能）', 'Full support (runs in browser Playground)'),
+    browser: NO_CARGO_LIB(feat),
+    ...extra,
+  }
+}
+
+/** Scientific/data module combining in-memory codecs (Cargo compress/sciformat + files) with file helpers. */
+function sciFormatModule(feat = 'compress, files', extra = {}) {
+  return {
+    interpreter: full('完全対応（メモリ内デコード/エンコード・ファイル入出力は --policy 要）', 'Full support (in-memory codecs; file I/O requires --policy)'),
+    native: full(`完全対応（ファイル入出力は --policy・初回のみ shiki runtime fetch 要: ${feat}）`, `Full support (file I/O needs --policy; shiki runtime fetch: ${feat})`),
+    wasm: partial(`一部対応（メモリ内デコード/エンコードのみ・ファイル I/O は非対応）`, `Partial (in-memory codecs only; host file I/O unavailable in WASI)`),
+    wasm_gc: WASM_GC_NO,
+    js: no('未対応（SciFormat 組み込みは JS ターゲット未実装）', 'Unsupported (SciFormat builtins are not lowered to JS)'),
+    playground: partial('一部対応（メモリ内デコード/エンコードのみ・ホスト FS なし）', 'Partial (in-memory codecs only; no host filesystem)'),
+    browser: NO_CARGO_LIB(feat),
+    ...extra,
+  }
+}
+
+/** Host-effect module backed strictly by the CLI native interpreter + --policy. */
+function cliOnlyModule(reasonJa, reasonEn, extra = {}) {
+  return {
+    interpreter: full(`完全対応（${reasonJa}）`, `Full support (${reasonEn})`),
+    native: no(`未対応（${reasonJa} は CLI インタプリタ専用）`, `Unsupported (${reasonEn} is CLI interpreter only)`),
+    wasm: no('未対応（ホスト I/O・外部接続は WASI 非対応）', 'Unsupported (host I/O & network unavailable in WASI)'),
+    wasm_gc: WASM_GC_NO,
+    js: no('未対応（JS ターゲットでは利用不可）', 'Unsupported on the JS target'),
+    playground: no('未対応（ブラウザ Playground にはホスト権限なし）', 'Unsupported (no host capabilities in Playground)'),
+    browser: no('未対応（ブラウザ/コンポーネントライブラリでは利用不可）', 'Unsupported (unavailable in browser/component exports)'),
+    ...extra,
+  }
+}
+
+/** Industrial protocol module: pure frame codecs + mocks work, real TCP/Serial I/O is CLI-only (uses Cargo binary + files). */
+function protocolModule(proto) {
+  return {
+    interpreter: full(`完全対応（純粋コーデック＋モック、実 TCP/シリアル通信は --policy 要）`, `Full support (pure codecs + mocks; live TCP/Serial requires --policy)`),
+    native: partial(`一部対応（純粋フレーム構築・モックのみ。実 TCP/シリアルは CLI 専用・runtime fetch 要: binary, files）`, `Partial (pure frame codecs & mocks only; live TCP/Serial is CLI-only; needs runtime fetch: binary, files)`),
+    wasm: partial(`一部対応（純粋フレーム構築・モックのみ・runtime fetch 要: binary）`, `Partial (pure frame codecs & mocks only; needs runtime fetch: binary)`),
+    wasm_gc: WASM_GC_NO,
+    js: partial(`一部対応（純粋フレーム構築・モックのみ。実 TCP/シリアル通信は非対応）`, `Partial (pure frame codecs & mocks only; live TCP/Serial unsupported)`),
+    playground: partial(`一部対応（純粋フレーム構築・モックのみ動作）`, `Partial (pure frame codecs & mocks work in Playground)`),
+    browser: NO_CARGO_LIB('binary, files'),
+  }
+}
+
+// Explicit per-module overrides for all 107 stdlib modules.
+// Modules not listed in OVERRIDES fall back to purePortable() ONLY if verified pure.
+const MODULE_OVERRIDES = {
+  // ---- Bundled pure-Rust scientific / PRNG / WebFormat modules (NO Cargo features) ----
+  random: bundledPortable({
+    interpreter: full('完全対応（純粋 PRNG。暗号学的乱数 Random.bytes は別途 entropy 機能・--policy random:true 要）', 'Full support (pure PRNG; cryptographic Random.bytes separately uses entropy feature + policy random:true)'),
+  }),
+  retry: bundledPortable(),
+  stats: bundledPortable(),
+  test: bundledPortable(),
+  uncertain: bundledPortable(),
+  optimize: bundledPortable(),
+  linalg: bundledPortable({
+    js: full('完全対応（Linear.svd / Linear.eig は JS linalg.mjs で実装）', 'Full support (Linear.svd / Linear.eig implemented in JS linalg.mjs)'),
+  }),
+  numpy: bundledPortable({
+    js: full('完全対応（Linear.solve / Linear.least_squares は JS linalg.mjs で実装）', 'Full support (Linear.solve / Linear.least_squares implemented in JS linalg.mjs)'),
+  }),
+  interp: bundledPortable(),
+  polynomial: bundledPortable(),
+  control: bundledPortable(),
+  gp: bundledPortable(),
+  learn: bundledPortable(),
+  sparse: bundledPortable({
+    js: no('未対応（Linear.spmv / tridiagonal / banded / csr / sparse_* は JS 未実装）', 'Unsupported (Linear.spmv / tridiagonal / banded / csr / sparse_* not lowered to JS)'),
+  }),
+  pde: bundledPortable({
+    js: no('未対応（Linear.evolve / laplacian / mean_zero_* は JS 未実装）', 'Unsupported (Linear.evolve / laplacian / mean_zero_* not lowered to JS)'),
+  }),
+  eis: bundledPortable({
+    js: no('未対応（Eis.impedance / Eis.fit は JS 未実装）', 'Unsupported (Eis.impedance / Eis.fit not lowered to JS)'),
+  }),
+  nn: bundledPortable({
+    js: no('未対応（Cnn.* 学習・推論組み込みは JS 未実装）', 'Unsupported (Cnn.* training/forward builtins not lowered to JS)'),
+  }),
+  ml: bundledPortable({
+    js: partial('一部対応（回帰・指標は動作。fit_classifier は Cnn.softmax_fit を使うため JS 未対応）', 'Partial (regression & metrics work; fit_classifier uses Cnn.softmax_fit which is unsupported on JS)'),
+  }),
+  ai: bundledPortable({
+    js: partial('一部対応（quantize_i8 / logits / logits_i8 と純粋ヘルパーは動作。Ai.multi_head は JS 未実装）', 'Partial (quantize_i8 / logits / logits_i8 & pure helpers work; Ai.multi_head unsupported on JS)'),
+  }),
+  url: bundledPortable({
+    js: partial('一部対応（url.parse 等の純粋操作は動作。WebFormat.encode/decode を使うクエリ構築は JS 未実装）', 'Partial (pure URL parsing works; WebFormat.encode/decode query builders unsupported on JS)'),
+  }),
+
+  // ---- Pure modules with special notes ----
+  dsp: purePortable({
+    js: partial('一部対応（フィルタ・窓・畳み込み等は動作。配列の rfft/FFT メソッドは JS 未実装）', 'Partial (filters, windows & convolution work; array rfft/FFT methods unsupported on JS)'),
+  }),
+  sync: purePortable({
+    js: full('完全対応（Channel・Mutex・Semaphore・Atomic すべて単一スレッド JS ランタイムで動作）', 'Full support (Channel, Mutex, Semaphore & Atomic all work on the JS runtime)'),
+  }),
+  db: purePortable({
+    interpreter: full('完全対応（std.db 自体は純粋エラー分類・行検査ヘルパー。Db.* ホスト操作は --policy 要）', 'Full support (std.db itself is pure error/row helpers; Db.* host builtins require --policy)'),
+    native: full('完全対応（純粋ヘルパーは利用可。実 DB 接続の Db.* ホスト操作は CLI インタプリタ専用）', 'Full support (pure helpers work; live Db.* host operations are CLI interpreter only)'),
+    wasm: full('完全対応（純粋ヘルパーは利用可。Db.* ホスト操作は CLI 専用）', 'Full support (pure helpers work; Db.* host operations are CLI-only)'),
+    js: full('完全対応（純粋ヘルパーは利用可。Db.* ホスト操作は CLI 専用）', 'Full support (pure helpers work; Db.* host operations are CLI-only)'),
+    playground: full('完全対応（純粋ヘルパーは利用可。Db.* ホスト操作は CLI 専用）', 'Full support (pure helpers work; Db.* host operations are CLI-only)'),
+    browser: full('完全対応（純粋ヘルパーはライブラリ出力可。Db.* ホスト操作は CLI 専用）', 'Full support (pure helpers exportable; Db.* host operations are CLI-only)'),
+  }),
+
+  // ---- Cargo runtime-feature modules (binary, pattern, calendar, exact, compress, plot, raster, safetensors, entropy) ----
+  bytes: cargoFeatureModule('binary'),
+  hash: cargoFeatureModule('binary'),
+  binary: cargoFeatureModule('binary'),
+  msgpack: cargoFeatureModule('binary'),
+  protobuf: cargoFeatureModule('binary'),
+  cache: cargoFeatureModule('binary'),
+  ui: cargoFeatureModule('binary'),
+  audio: cargoFeatureModule('binary', {
+    js: partial('一部対応（WAV / PCM エンコード・デコードは動作。rfft を使うスペクトル解析は JS 未実装）', 'Partial (WAV/PCM encode & decode work; rfft-based spectral analysis unsupported on JS)'),
+  }),
+  http: cargoFeatureModule('binary', {
+    js: partial('一部対応（Request/Response・ルーティング・JSON 応答は動作。WebFormat 依存の query/form/cookie 解析は JS 未実装）', 'Partial (Request/Response, routing & JSON helpers work; WebFormat-backed query/form/cookie helpers unsupported on JS)'),
+  }),
+  otp: cargoFeatureModule('binary', {
+    js: partial('一部対応（TOTP/HOTP 生成・検証は動作。WebFormat 依存の otpauth URI エンコードは JS 未実装）', 'Partial (TOTP/HOTP generation & verification work; WebFormat-backed URI encoding unsupported on JS)'),
+  }),
+  uuid: cargoFeatureModule('binary', {
+    js: no('未対応（Uuid.* 組み込みは JS ターゲット未実装）', 'Unsupported (Uuid.* builtins are not lowered to JS)'),
+  }),
+  compress: cargoFeatureModule('binary, compress', {
+    js: no('未対応（Compress.* 組み込みは JS ターゲット未実装）', 'Unsupported (Compress.* builtins are not lowered to JS)'),
+  }),
+  archive: cargoFeatureModule('binary, compress', {
+    js: partial('一部対応（非圧縮 tar は動作。tar.gz の Compress.* は JS 未実装）', 'Partial (uncompressed tar works; tar.gz Compress.* builtins unsupported on JS)'),
+  }),
+  regex: cargoFeatureModule('pattern'),
+  exact: cargoFeatureModule('exact'),
+  time: cargoFeatureModule('calendar'),
+  cron: cargoFeatureModule('calendar'),
+  i18n: cargoFeatureModule('calendar'),
+  signal: cargoFeatureModule('calendar'),
+  plot: cargoFeatureModule('plot', {
+    js: no('未対応（Plot.* SVG/PNG/PDF レンダリングは JS ターゲット未実装）', 'Unsupported (Plot.* rendering builtins are not lowered to JS)'),
+  }),
+  xps: cargoFeatureModule('plot', {
+    js: partial('一部対応（ピークフィッティング・バックグラウンド除去は動作。Plot 描画は JS 未実装）', 'Partial (peak fitting & background subtraction work; Plot rendering unsupported on JS)'),
+  }),
+  image: cargoFeatureModule('raster', {
+    js: no('未対応（Raster.* / Cnn.* 組み込みは JS ターゲット未実装）', 'Unsupported (Raster.* / Cnn.* builtins are not lowered to JS)'),
+  }),
+  safetensors: cargoFeatureModule('safetensors', {
+    js: no('未対応（Safetensors.* / Cnn.* 組み込みは JS ターゲット未実装）', 'Unsupported (Safetensors.* / Cnn.* builtins are not lowered to JS)'),
+  }),
+  nanoid: cargoFeatureModule('entropy', {
+    interpreter: full('完全対応（Random.bytes を使う生成は --policy random:true 要）', 'Full support (Random.bytes generation requires policy random:true)'),
+    native: full('完全対応（--policy random:true・初回のみ shiki runtime fetch 要: entropy）', 'Full support (policy random:true; one-time shiki runtime fetch: entropy)'),
+    wasm: full('完全対応（WASI P1・--policy random:true・runtime fetch 要: entropy）', 'Full support (WASI P1; policy random:true; runtime fetch: entropy)'),
+    js: no('未対応（Ident.* / Random.bytes は JS ターゲット未実装）', 'Unsupported (Ident.* / Random.bytes not lowered to JS)'),
+    playground: partial('一部対応（決定論的ヘルパーのみ。OS 乱数生成は非対応）', 'Partial (deterministic helpers only; OS entropy unavailable)'),
+  }),
+  ulid: cargoFeatureModule('entropy', {
+    interpreter: full('完全対応（生成は --policy random:true 要、parse/format は純粋）', 'Full support (generation requires policy random:true; parse/format are pure)'),
+    native: full('完全対応（--policy random:true・初回のみ shiki runtime fetch 要: entropy）', 'Full support (policy random:true; one-time shiki runtime fetch: entropy)'),
+    wasm: full('完全対応（WASI P1・--policy random:true・runtime fetch 要: entropy）', 'Full support (WASI P1; policy random:true; runtime fetch: entropy)'),
+    js: no('未対応（Ident.* / Random.bytes は JS ターゲット未実装）', 'Unsupported (Ident.* / Random.bytes not lowered to JS)'),
+    playground: partial('一部対応（parse / 単調増加生成ヘルパーは動作）', 'Partial (parse & monotonic helpers work)'),
+  }),
+
+  // ---- Crypto family (standard.rs:575-581 rejects wasm/Playground; JS has crypto.mjs!) ----
+  crypto: {
+    interpreter: full('完全対応（Random.bytes を使う鍵・ノンス生成は --policy random:true 要）', 'Full support (key/nonce generation via Random.bytes requires policy random:true)'),
+    native: full('完全対応（初回のみ shiki runtime fetch 要: crypto）', 'Full support (one-time shiki runtime fetch: crypto)'),
+    wasm: no('未対応（WASM ビルドでは std.crypto はネイティブ処理系を要求します）', 'Unsupported (WASM builds reject std.crypto and require native runtime)'),
+    wasm_gc: WASM_GC_NO,
+    js: partial('一部対応（crypto.mjs で暗号プリミティブは動作。Random.bytes は非対応のため呼び出し側で鍵/ノンスを渡す）', 'Partial (crypto primitives work via crypto.mjs; Random.bytes unsupported so pass keys/nonces explicitly)'),
+    playground: no('未対応（ブラウザ WASM ビルドでは std.crypto は利用不可）', 'Unsupported (std.crypto is disabled in the browser WASM build)'),
+    browser: NO_CARGO_LIB('crypto'),
+  },
+  jwt: {
+    interpreter: full('完全対応', 'Full support'),
+    native: full('完全対応（初回のみ shiki runtime fetch 要: binary, crypto）', 'Full support (one-time shiki runtime fetch: binary, crypto)'),
+    wasm: no('未対応（std.crypto 依存のため WASM ビルド非対応）', 'Unsupported (depends on std.crypto, disabled on WASM)'),
+    wasm_gc: WASM_GC_NO,
+    js: full('完全対応（crypto.mjs + bytes.mjs で HS256 署名・検証が動作）', 'Full support (HS256 signing & verification work via crypto.mjs + bytes.mjs)'),
+    playground: no('未対応（std.crypto 依存のためブラウザ WASM ビルド非対応）', 'Unsupported (depends on std.crypto, disabled in Playground WASM)'),
+    browser: NO_CARGO_LIB('binary, crypto'),
+  },
+  session: {
+    interpreter: full('完全対応', 'Full support'),
+    native: full('完全対応（初回のみ shiki runtime fetch 要: binary, crypto）', 'Full support (one-time shiki runtime fetch: binary, crypto)'),
+    wasm: no('未対応（std.crypto 依存のため WASM ビルド非対応）', 'Unsupported (depends on std.crypto, disabled on WASM)'),
+    wasm_gc: WASM_GC_NO,
+    js: full('完全対応（crypto.mjs + bytes.mjs で署名付きセッションが動作）', 'Full support (signed sessions work via crypto.mjs + bytes.mjs)'),
+    playground: no('未対応（std.crypto 依存のためブラウザ WASM ビルド非対応）', 'Unsupported (depends on std.crypto, disabled in Playground WASM)'),
+    browser: NO_CARGO_LIB('binary, crypto'),
+  },
+
+  // ---- CSV & Scientific binary formats (in-memory codecs + host files) ----
+  csv: {
+    interpreter: full('完全対応（メモリ内解析/生成＋ストリーム読み込みは --policy 要）', 'Full support (in-memory CSV + streaming file I/O with --policy)'),
+    native: full('完全対応（ファイル操作は --policy・runtime fetch 要: files）', 'Full support (file helpers need --policy & shiki runtime fetch: files)'),
+    wasm: partial('一部対応（メモリ内 Csv.decode/encode のみ。ファイル I/O は非対応）', 'Partial (in-memory Csv.decode/encode only; file I/O unavailable)'),
+    wasm_gc: WASM_GC_NO,
+    js: partial('一部対応（メモリ内 Csv.decode/encode のみ。Fs.csv / Fs.next_record は JS 未実装）', 'Partial (in-memory Csv.decode/encode only; Fs.csv / Fs.next_record not lowered to JS)'),
+    playground: partial('一部対応（メモリ内 CSV 解析・生成のみ）', 'Partial (in-memory CSV parse & encode only)'),
+    browser: NO_CARGO_LIB('files'),
+  },
+  parquet: sciFormatModule('compress, files'),
+  tiff: sciFormatModule('compress, files'),
+  netcdf: sciFormatModule('compress, files'),
+  zarr: sciFormatModule('binary, compress, files'),
+
+  // ---- Filesystem & Environment ----
+  fs: {
+    interpreter: full('完全対応（--policy の files 権限必須）', 'Full support (requires files grant in --policy)'),
+    native: full('完全対応（--policy 必須・初回のみ shiki runtime fetch 要: files）', 'Full support (requires --policy & one-time shiki runtime fetch: files)'),
+    wasm: no('未対応（WASI モジュールはホスト FS にアクセスしません）', 'Unsupported (WASI builds do not access host filesystem)'),
+    wasm_gc: WASM_GC_NO,
+    js: partial('一部対応（Node.js で Fs.read_text/write_text/list/create_dir 等のみ。Fs.exists/glob 等は未実装）', 'Partial (Node.js basic Fs.read/write/list/create_dir only; Fs.exists/glob unsupported)'),
+    playground: no('未対応（ブラウザ Playground にはホスト FS なし）', 'Unsupported (no host filesystem in Playground)'),
+    browser: NO_CARGO_LIB('files'),
+  },
+  env: {
+    interpreter: full('完全対応（--policy の environment 権限必須）', 'Full support (requires environment grant in --policy)'),
+    native: full('完全対応（--policy 必須・初回のみ shiki runtime fetch 要: environment）', 'Full support (requires --policy & one-time shiki runtime fetch: environment)'),
+    wasm: no('未対応（WASI モジュールはホスト環境変数を読めません）', 'Unsupported (WASI builds cannot read host env vars)'),
+    wasm_gc: WASM_GC_NO,
+    js: no('未対応（effect Environment は JS ターゲット未実装）', 'Unsupported (effect Environment is not lowered to JS)'),
+    playground: no('未対応（ブラウザ Playground に環境変数なし）', 'Unsupported (no host env vars in Playground)'),
+    browser: NO_CARGO_LIB('environment'),
+  },
+
+  // ---- CLI / EventStore / Host-I/O modules ----
+  cli: {
+    interpreter: full('完全対応（型付き引数解析 cli.parse・補完・終了コード）', 'Full support (typed arg parsing cli.parse, completions, exit codes)'),
+    native: partial('一部対応（Cli.args / stderr / exit は対応。cli.parse はインタプリタ専用: ADR 0209）', 'Partial (Cli.args / stderr / exit work; cli.parse is interpreter-only per ADR 0209)'),
+    wasm: no('未対応', 'Unsupported'),
+    wasm_gc: WASM_GC_NO,
+    js: partial('一部対応（Node.js で Cli.args のみ。cli.parse は未実装）', 'Partial (Node.js Cli.args only; cli.parse unsupported)'),
+    playground: no('未対応', 'Unsupported'),
+    browser: no('未対応', 'Unsupported'),
+  },
+  eventstore: {
+    interpreter: full('完全対応（EventStore.* 永続化は --policy 要、project は純粋）', 'Full support (EventStore.* persistence requires --policy; project is pure)'),
+    native: partial('一部対応（純粋投影関数 eventstore.project のみ。EventStore.* 永続化は CLI 専用）', 'Partial (pure eventstore.project works; EventStore.* persistence is CLI-only)'),
+    wasm: partial('一部対応（eventstore.project のみ利用可）', 'Partial (pure eventstore.project only)'),
+    wasm_gc: WASM_GC_NO,
+    js: partial('一部対応（eventstore.project のみ利用可）', 'Partial (pure eventstore.project only)'),
+    playground: partial('一部対応（eventstore.project のみ利用可）', 'Partial (pure eventstore.project only)'),
+    browser: partial('一部対応（eventstore.project のみライブラリ出力可）', 'Partial (pure eventstore.project exportable)'),
+  },
+  sql: cliOnlyModule('SQLite / PostgreSQL (--policy databases)', 'SQLite / PostgreSQL (--policy databases)'),
+  net: cliOnlyModule('DNS / TCP / TLS / WebSocket (--policy network/dns)', 'DNS / TCP / TLS / WebSocket (--policy network/dns)'),
+  process: cliOnlyModule('外部プロセス起動 (--policy spawns)', 'Subprocess spawning (--policy spawns)'),
+  io: cliOnlyModule('ストリーム I/O・標準入出力 (--policy files)', 'Streaming I/O & stdio (--policy files)', {
+    browser: NO_CARGO_LIB('binary, files'),
+  }),
+  sys: cliOnlyModule('システム情報・シグナル・一時ファイル (--policy system/signals/files)', 'System info, signals & temp files (--policy system/signals/files)', {
+    browser: NO_CARGO_LIB('files'),
+  }),
+  web: cliOnlyModule('HTTP/1.1・HTTP/2・HTTP/3 サーバ/クライアント (--policy listen/network)', 'HTTP/1.1, HTTP/2 & HTTP/3 servers/clients (--policy listen/network)', {
+    browser: NO_CARGO_LIB('binary, files'),
+  }),
+  email: {
+    interpreter: full('完全対応（MIME メッセージ構築は純粋、SMTP 送信は --policy smtp 要）', 'Full support (MIME builder is pure; SMTP delivery requires --policy smtp)'),
+    native: partial('一部対応（純粋メッセージ構築のみ。SMTP 送信は CLI 専用・runtime fetch 要: binary）', 'Partial (pure MIME builder only; SMTP delivery is CLI-only; runtime fetch: binary)'),
+    wasm: partial('一部対応（純粋メッセージ構築のみ・runtime fetch 要: binary）', 'Partial (pure MIME builder only; runtime fetch: binary)'),
+    wasm_gc: WASM_GC_NO,
+    js: partial('一部対応（純粋メッセージ構築のみ。SMTP 送信は非対応）', 'Partial (pure MIME builder only; SMTP delivery unsupported)'),
+    playground: partial('一部対応（純粋メッセージ構築のみ動作）', 'Partial (pure MIME builder works)'),
+    browser: NO_CARGO_LIB('binary'),
+  },
+  columnar: cliOnlyModule('Parquet / Arrow / DuckDB 連携 (--policy files/spawns)', 'Parquet / Arrow / DuckDB bridge (--policy files/spawns)', {
+    browser: NO_CARGO_LIB('compress, files'),
+  }),
+  hdf5: cliOnlyModule('HDF5 読み書き (--policy files/spawns)', 'HDF5 read/write (--policy files/spawns)', {
+    browser: NO_CARGO_LIB('calendar, files'),
+  }),
+
+  // ---- Industrial protocols (pure codecs + mocks vs live TCP/Serial) ----
+  modbus: protocolModule('Modbus'),
+  mqtt: protocolModule('MQTT'),
+  opcua: protocolModule('OPC UA'),
+  scpi: protocolModule('SCPI'),
+}
+
+export function moduleTargetSupport(slug) {
+  return MODULE_OVERRIDES[slug] ?? purePortable()
+}
+
+export function builtinTargetSupport(typeName) {
+  if (typeName === 'Tensor') {
+    return {
+      interpreter: full('完全対応（CPU / 自動微分対応）', 'Full support (CPU & autodiff)'),
+      native: full('完全対応（BLAS / LLVM 最適化経路あり）', 'Full support (with optimized numeric kernels)'),
+      wasm: full('完全対応（CPU WASI P1）', 'Full support (CPU WASI P1)'),
+      wasm_gc: WASM_GC_NO,
+      js: partial('一部対応（基本テンソル演算・自動微分に対応。一部線形代数/CNN/FFT 操作は非対応）', 'Partial (core tensor ops & autodiff; some linear/CNN/FFT ops unsupported)'),
+      playground: full('完全対応（ブラウザ CPU Wasm で動作）', 'Full support (runs on browser CPU Wasm)'),
+      browser: full('完全対応（--target browser / component / FFI 出力可）', 'Full support (--target browser / component / FFI)'),
+    }
+  }
+  if (typeName === 'Cell') {
+    return purePortable({
+      interpreter: full('完全対応（State エフェクトで明示追跡）', 'Full support (tracked via State effect)'),
+      native: full('完全対応（State エフェクト）', 'Full support (State effect)'),
+      wasm: full('完全対応（State エフェクト）', 'Full support (State effect)'),
+      js: full('完全対応（State エフェクト）', 'Full support (State effect)'),
+      playground: full('完全対応（State エフェクト）', 'Full support (State effect)'),
+      browser: full('完全対応（State エフェクト・ライブラリ出力可）', 'Full support (State effect; library exportable)'),
+    })
+  }
+  return purePortable()
+}
+
+export function statusSymbol(status) {
+  if (status === 'full') return '✅'
+  if (status === 'partial') return '⚠️'
+  return '❌'
+}
+
+export function statusLabel(status, lang = 'ja') {
+  if (lang === 'en') {
+    if (status === 'full') return 'Supported'
+    if (status === 'partial') return 'Partial'
+    return 'Unsupported'
+  }
+  if (status === 'full') return '対応'
+  if (status === 'partial') return '一部対応'
+  return '未対応'
+}

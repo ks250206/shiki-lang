@@ -99,6 +99,26 @@ fn position(text: &str, byte: usize) -> Value {
     let (line, prefix) = crate::line_prefix(text, byte);
     json!({"line":line,"character":prefix.encode_utf16().count()})
 }
+
+/// The LSP positions of many spans in one text: its line starts are found
+/// once, so a reply with a position per token or diagnostic stays linear
+/// in the size of the text (ADR 0213).
+pub(super) struct Positions<'a>(crate::Lines<'a>);
+
+impl<'a> Positions<'a> {
+    pub(super) fn new(text: &'a str) -> Self {
+        Self(crate::Lines::new(text))
+    }
+
+    pub(super) fn position(&self, byte: usize) -> Value {
+        let (line, prefix) = self.0.prefix(byte);
+        json!({"line":line,"character":prefix.encode_utf16().count()})
+    }
+
+    pub(super) fn range(&self, span: Span) -> Value {
+        json!({"start":self.position(span.start),"end":self.position(span.end)})
+    }
+}
 fn offset(text: &str, position: &Value) -> Option<usize> {
     let line = usize::try_from(position["line"].as_u64()?).ok()?;
     let column = usize::try_from(position["character"].as_u64()?).ok()?;
@@ -114,7 +134,7 @@ fn offset(text: &str, position: &Value) -> Option<usize> {
     (column >= n).then_some(start + row.len())
 }
 fn range(text: &str, span: Span) -> Value {
-    json!({"start":position(text,span.start),"end":position(text,span.end)})
+    Positions::new(text).range(span)
 }
 
 impl Server {
@@ -247,17 +267,19 @@ impl Server {
                 && let Ok(checked) = shiki_interpreter::check(program)
             {
                 let list = messages.entry(uri(path)).or_default();
+                let lines = Positions::new(&files[0].1);
                 for f in crate::development::findings(&files[0].1, program, &checked) {
                     if f.suppressed.is_none() {
-                        list.push(actions::diagnostic(&files[0].1, &f));
+                        list.push(actions::diagnostic(&lines, &f));
                     }
                 }
                 continue;
             }
+            let lines: Vec<Positions> = files.iter().map(|(_, s)| Positions::new(s)).collect();
             for d in crate::collect_diagnostics(result, &files) {
-                let (file, source) = &files[d.span.file];
+                let file = &files[d.span.file].0;
                 let list = messages.entry(file.clone()).or_default();
-                let item = json!({"source":"Shiki","severity":1,"code":d.code,"message":d.message,"range":range(source,d.span)});
+                let item = json!({"source":"Shiki","severity":1,"code":d.code,"message":d.message,"range":lines[d.span.file].range(d.span)});
                 if !list.contains(&item) {
                     list.push(item);
                 }
@@ -422,10 +444,8 @@ impl Server {
             Some(uri(&project.module_file(id, &module)))
         };
         let index = navigate::Index::new(&files, &program, checked.as_ref(), &module_file);
-        let location = |s: Span| {
-            let (path, src) = &files[s.file];
-            json!({"uri":path,"range":range(src,s)})
-        };
+        let lines: Vec<Positions> = files.iter().map(|(_, s)| Positions::new(s)).collect();
+        let location = |s: Span| json!({"uri":files[s.file].0,"range":lines[s.file].range(s)});
         let resolved = index.resolve(0, cursor);
         match method {
             "textDocument/definition" => Some(location(resolved?.1)),

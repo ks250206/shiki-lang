@@ -17,6 +17,16 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
     Ok(generate_mode(program, checked, true)?.0)
 }
 
+/// A function of the program's own source that is lowered whether or not
+/// emitted code names it: `main`, an export, or a generated function
+/// (`T@try_from`, `T@from_bytes`, ...), which has no JavaScript name. Every
+/// other function is lowered only once reached (ADR 0211). Ghost fns are
+/// never executed (ADR 0074).
+fn root(f: &Function) -> bool {
+    let name = f.name.text.strip_prefix("@::").unwrap_or(&f.name.text);
+    !f.ghost && (name == "main" || f.name.public || name.contains('@'))
+}
+
 fn generate_mode(
     program: &Program,
     checked: &Checked<'_>,
@@ -123,10 +133,12 @@ fn generate_mode(
             .iter()
             .map(|op| op.name.text.as_str())
             .collect(),
+        // A function not yet lowered is lowered when emitted code first
+        // names it (ADR 0211).
         needed: program
             .functions
             .iter()
-            .map(|f| f.name.span.file == 0)
+            .map(|f| f.name.span.file == 0 && (f.ghost || root(f)))
             .collect(),
         pending: Vec::new(),
         origin: HashMap::new(),
@@ -184,18 +196,16 @@ fn generate_mode(
     };
     // Imported modules often provide other APIs requiring unrelated host
     // effects. Only lower imported functions referenced by emitted code.
+    // The program's own functions start from its entry and exports.
     for (i, f) in program
         .functions
         .iter()
         .enumerate()
-        // Ghost fns are never executed (ADR 0074).
-        .filter(|(_, f)| f.name.span.file == 0 && !f.ghost)
+        .filter(|(_, f)| f.name.span.file == 0 && root(f))
     {
         let id = format!("f{i}");
         lower.function(f, &id)?;
         let name = f.name.text.strip_prefix("@::").unwrap_or(&f.name.text);
-        // Generated functions (`T@try_from`, `T@from_bytes`, ...) have no
-        // JavaScript name.
         if name == "main" || f.name.public && !name.contains('@') {
             bindings::export(&mut lower.module, checked, f, &id, name)?;
         }
@@ -4009,10 +4019,13 @@ impl Lower<'_> {
                 let id = self.fresh();
                 let values = self.expr(items)?;
                 let saved = self.locals.clone();
+                // Lazy stages report the loop as their call site, as the
+                // interpreter traverses at the span of the `for`.
+                let at = site(s);
                 self.module.line(
                     s,
                     format!(
-                        "let prev{id}; loop{id}: for (const item{id} of iterable({values}, $ctx)) {{"
+                        "let prev{id}; loop{id}: for (const item{id} of iterable({values}, {{ ...$ctx, cursorSite: {at} }})) {{"
                     ),
                 );
                 self.pattern(pat, &format!("item{id}"))?;

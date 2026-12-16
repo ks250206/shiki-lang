@@ -26,6 +26,7 @@
 //! update the target where it is stored after evaluating the rest of the
 //! right-hand side, so no read in it moves.
 use crate::eval::cannot_assign;
+use crate::types::SpanState;
 use shiki_syntax::*;
 use std::collections::{HashMap, HashSet};
 
@@ -193,7 +194,10 @@ pub(crate) fn late_base(base: &Expr, index: &Expr) -> bool {
 }
 
 /// The spans of `Var` names whose read moves the value (ADR 0105).
-pub(crate) fn moves(program: &Program, definitions: &HashMap<Span, Span>) -> HashSet<Span> {
+pub(crate) fn moves(
+    program: &Program,
+    definitions: &HashMap<Span, Span, SpanState>,
+) -> HashSet<Span> {
     all_moves(program, definitions).0
 }
 
@@ -202,7 +206,7 @@ pub(crate) fn moves(program: &Program, definitions: &HashMap<Span, Span>) -> Has
 /// span of the field read.
 pub(crate) fn all_moves(
     program: &Program,
-    definitions: &HashMap<Span, Span>,
+    definitions: &HashMap<Span, Span, SpanState>,
 ) -> (HashSet<Span>, HashMap<Span, Span>) {
     let mut out = HashSet::new();
     let mut fields = HashMap::new();
@@ -249,7 +253,10 @@ impl crate::check::Checked<'_> {
 /// The value is `true` for `let mut y = x`: overwriting `y` releases the
 /// value before the block ends, which the checker accepts only for data
 /// whose release is unobservable.
-pub(crate) fn renames(program: &Program, definitions: &HashMap<Span, Span>) -> HashMap<Span, bool> {
+pub(crate) fn renames(
+    program: &Program,
+    definitions: &HashMap<Span, Span, SpanState>,
+) -> HashMap<Span, bool> {
     let mut out = HashMap::new();
     for f in runtime_functions(program) {
         let params: HashSet<Binding> = f.params.iter().map(|(n, _)| n.span).collect();
@@ -464,7 +471,7 @@ struct Site {
 
 /// Backward liveness over one function and its closures.
 struct Liveness<'a> {
-    definitions: &'a HashMap<Span, Span>,
+    definitions: &'a HashMap<Span, Span, SpanState>,
     locals: HashSet<Binding>,
     pinned: HashMap<Binding, (Span, bool)>,
     moves: HashSet<Span>,
@@ -484,7 +491,7 @@ struct Liveness<'a> {
 }
 
 impl<'a> Liveness<'a> {
-    fn new(definitions: &'a HashMap<Span, Span>, f: &Function, record: bool) -> Self {
+    fn new(definitions: &'a HashMap<Span, Span, SpanState>, f: &Function, record: bool) -> Self {
         let mut locals: HashSet<Binding> = f.params.iter().map(|(n, _)| n.span).collect();
         let mut pinned = HashMap::new();
         for e in f
@@ -1204,7 +1211,7 @@ struct Report<'a, 'c> {
 /// function count for parameter reasons.
 pub(crate) fn report(
     checked: &crate::Checked<'_>,
-    definitions: &HashMap<Span, Span>,
+    definitions: &HashMap<Span, Span, SpanState>,
     include: &dyn Fn(usize) -> bool,
 ) -> Vec<CopyNote> {
     let program = checked.program;

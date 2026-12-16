@@ -130,6 +130,20 @@ pub(crate) fn binary(left: V, op: &str, right: V, span: Span) -> Fallible<V> {
                     .map(|n| V::Lit(Literal::Int(n)))
                     .ok_or_else(|| Diagnostic::new("SHK-R001", span, "integer overflow"));
             }
+            // The checks and messages of `Value::binary`.
+            b"/" | b"%" => {
+                if *b == 0 {
+                    return Err(Diagnostic::new("SHK-R002", span, "division by zero"));
+                }
+                let result = if op == "/" {
+                    a.checked_div(*b)
+                } else {
+                    a.checked_rem(*b)
+                };
+                return result
+                    .map(|n| V::Lit(Literal::Int(n)))
+                    .ok_or_else(|| Diagnostic::new("SHK-R001", span, "integer overflow"));
+            }
             b"<" => return Ok(V::Lit(Literal::Bool(a < b))),
             b"<=" => return Ok(V::Lit(Literal::Bool(a <= b))),
             b">" => return Ok(V::Lit(Literal::Bool(a > b))),

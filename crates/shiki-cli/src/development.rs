@@ -303,9 +303,9 @@ fn source_functions(p: &Program) -> impl Iterator<Item = (Option<Span>, &shiki_s
         })
 }
 
-fn warning(src: &str, span: Span, code: &str, message: String) -> serde_json::Value {
-    let (line, column) = line_column(src, span.start);
-    let (end_line, end_column) = line_column(src, span.end);
+fn warning(lines: &super::Lines<'_>, span: Span, code: &str, message: String) -> serde_json::Value {
+    let (line, column) = lines.line_column(span.start);
+    let (end_line, end_column) = lines.line_column(span.end);
     json!({"code":code,"severity":"warning","line":line,"column":column,
         "endLine":end_line,"endColumn":end_column,
         "span":{"startByte":span.start,"endByte":span.end},"message":message})
@@ -880,8 +880,10 @@ fn lint(
     let path = &project.entry;
     let mut warnings = vec![];
     let mut suppressed = vec![];
+    // Line starts found once for every warning (ADR 0213).
+    let lines = super::Lines::new(src);
     for f in findings(src, p, checked) {
-        let mut record = warning(src, f.span, f.code, f.message);
+        let mut record = warning(&lines, f.span, f.code, f.message);
         if let Some(why) = f.suppressed {
             record["reason"] = json!(why);
             suppressed.push(record)
@@ -917,7 +919,12 @@ fn lint(
             start: 0,
             end: 0,
         };
-        warnings.push(warning(src, all, "SHK-W002", "formatting differs".into()));
+        warnings.push(warning(
+            &lines,
+            all,
+            "SHK-W002",
+            "formatting differs".into(),
+        ));
     }
     if o.json {
         println!(
@@ -937,7 +944,7 @@ fn lint(
             let excerpt = if code == "SHK-W002" {
                 String::new()
             } else {
-                super::excerpt(src, span)
+                super::excerpt_in(&lines, span)
             };
             eprint!(
                 "{}:{}:{}: warning[{code}]: {}\n{excerpt}",

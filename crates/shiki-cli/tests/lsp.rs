@@ -1803,3 +1803,51 @@ fn variables_that_shadow_module_aliases_and_let_chains_rename_their_uses_only() 
         .collect();
     assert_eq!(refs, [loc(src, "y) = b"), loc(src, "y }")], "{}", result[4]);
 }
+
+#[test]
+fn outline_tokens_and_lint_of_a_large_file_stay_linear() {
+    // Each reply used to scan the text from its start per position and all
+    // declarations per token, so a file of this size took minutes in a
+    // debug build (ADR 0213).
+    let n = 600;
+    let mut src = String::new();
+    for i in 0..n {
+        src.push_str(&format!(
+            "struct S{i} {{ a: Int, b: String }}\nenum E{i} {{ A(Int), B(String), C }}\nfn f{i}(s: S{i}, e: E{i}) -> Int {{\n  let unused{i} = 1\n  match e {{\n    E{i}.A(n) => n + s.a,\n    E{i}.B(t) => t.len() + s.b.len(),\n    E{i}.C => 0,\n  }}\n}}\n"
+        ));
+    }
+    src.push_str(
+        "fn main() effects { Console } {\n  println(f0(S0 { a: 1, b: \"x\" }, E0.C))\n}\n",
+    );
+    let start = std::time::Instant::now();
+    let result = editor_session(
+        &src,
+        false,
+        vec![
+            ("textDocument/documentSymbol", json!({})),
+            ("textDocument/semanticTokens/full", json!({})),
+            (
+                "textDocument/codeAction",
+                json!({"range":{"start":{"line":0,"character":0},"end":{"line":10 * n,"character":0}},"context":{"diagnostics":[]}}),
+            ),
+            ("textDocument/hover", json!({"position":loc(&src,"s.a,")})),
+        ],
+    );
+    let elapsed = start.elapsed();
+    // Three symbols per item, plus main.
+    assert_eq!(result[1].as_array().unwrap().len(), 3 * n + 1);
+    let last = &result[1][3 * n - 1];
+    assert_eq!(last["name"], format!("f{}", n - 1));
+    assert_eq!(last["range"]["start"]["line"], 10 * n - 8);
+    // Five integers per token.
+    assert!(result[2]["data"].as_array().unwrap().len() > 5 * 20 * n);
+    let fixes = result[3].as_array().unwrap();
+    assert!(
+        fixes
+            .iter()
+            .any(|a| a["title"] == format!("Prefix 'unused{}' with _", n - 1)),
+        "{fixes:?}"
+    );
+    assert_eq!(result[4]["contents"]["value"], "s: S0");
+    assert!(elapsed.as_secs() < 20, "took {elapsed:?}");
+}

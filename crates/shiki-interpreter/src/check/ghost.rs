@@ -5,7 +5,11 @@ use super::*;
 
 /// Ghost declarations referenced by `e`, resolved through the checker's
 /// definition map so that a local binding with the same name never counts.
-fn references(e: &Expr, ghosts: &HashSet<Span>, definitions: &HashMap<Span, Span>) -> bool {
+fn references(
+    e: &Expr,
+    ghosts: &HashSet<Span>,
+    definitions: &HashMap<Span, Span, SpanState>,
+) -> bool {
     e.any(&mut |node| match &node.kind {
         ExprKind::Call(name, _) => definitions
             .get(&name.span)
@@ -40,8 +44,8 @@ fn runtime(program: &Program) -> impl Iterator<Item = &Function> {
 /// values (ADR 0089). Execution and code generation skip them.
 pub(super) fn clauses(
     program: &Program,
-    definitions: &HashMap<Span, Span>,
-    types: &HashMap<Span, Ty>,
+    definitions: &HashMap<Span, Span, SpanState>,
+    types: &HashMap<Span, Ty, SpanState>,
     enums: &HashMap<String, Vec<String>>,
 ) -> HashSet<Span> {
     let mut erased = HashSet::new();
@@ -91,7 +95,10 @@ pub(super) fn clauses(
 
 /// Spans of lemma calls in runtime bodies (ADR 0089). Each is a proof step
 /// that execution and code generation replace by Unit.
-pub(super) fn lemma_calls(program: &Program, definitions: &HashMap<Span, Span>) -> HashSet<Span> {
+pub(super) fn lemma_calls(
+    program: &Program,
+    definitions: &HashMap<Span, Span, SpanState>,
+) -> HashSet<Span> {
     let lemmas: HashSet<Span> = program
         .functions
         .iter()
@@ -119,7 +126,10 @@ pub(super) fn lemma_calls(program: &Program, definitions: &HashMap<Span, Span>) 
 
 /// A ghost fn on a call cycle must declare a measure, so that its SMT
 /// definition denotes a total function on its precondition.
-pub(super) fn recursion(program: &Program, definitions: &HashMap<Span, Span>) -> Fallible<()> {
+pub(super) fn recursion(
+    program: &Program,
+    definitions: &HashMap<Span, Span, SpanState>,
+) -> Fallible<()> {
     let ghosts: Vec<&Function> = program.functions.iter().filter(|f| f.ghost).collect();
     if ghosts.is_empty() {
         return Ok(());

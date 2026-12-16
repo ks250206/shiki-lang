@@ -815,7 +815,7 @@ fn parts(yes: Vec<Value>, no: Vec<Value>, span: Span) -> Result<Value, Diagnosti
 
 /// Methods of a `String`. `len` and `get` use the counts cached in the
 /// text, so a loop over `0..<s.len()` with `s.get(i)` is linear.
-pub(crate) fn string_method(
+pub fn string_method(
     text: &shiki_syntax::Text,
     op: &str,
     args: &[Value],
@@ -1088,7 +1088,7 @@ impl Console {
 
 /// The record a checked constructor built for a literal or `..` update,
 /// or the trap of its violated invariant (ADR 0166).
-pub(crate) fn invariant_result(result: Value, span: Span) -> Result<Value, Diagnostic> {
+pub fn invariant_result(result: Value, span: Span) -> Result<Value, Diagnostic> {
     match result {
         Value::Variant(tag, fields, _) if tag == "Ok" => Ok(fields[0].clone()),
         Value::Variant(_, fields, _) => Err(Diagnostic::new(
@@ -1103,7 +1103,7 @@ pub(crate) fn invariant_result(result: Value, span: Span) -> Result<Value, Diagn
     }
 }
 
-pub(crate) trait Operations: Sized {
+pub trait Operations: Sized {
     type Error: From<Diagnostic>;
     fn check_cancelled(&self, span: Span) -> Result<(), Self::Error>;
     fn comptime_budget(&self) -> bool {

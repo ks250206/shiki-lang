@@ -1656,13 +1656,24 @@ impl Value {
 
     /// `S { f: v, ..base }` on the evaluated base. A uniquely owned base is
     /// updated in place; a shared one is copied once.
-    pub fn update_record(self, fields: Vec<(String, Value)>, span: Span) -> Fallible<Value> {
+    pub fn update_record<K: AsRef<str>>(
+        self,
+        fields: Vec<(K, Value)>,
+        span: Span,
+    ) -> Fallible<Value> {
         let Self::Record(name, mut map, _) = self else {
             unreachable!("checked record")
         };
+        // The fields are the record's own (checked), so an update replaces
+        // a value in place without allocating its name.
         let entries = Arc::make_mut(&mut map);
         for (field, value) in fields {
-            entries.insert(field, value);
+            match entries.get_mut(field.as_ref()) {
+                Some(slot) => *slot = value,
+                None => {
+                    entries.insert(field.as_ref().to_owned(), value);
+                }
+            }
         }
         let depth = Self::depth(entries.values(), span)?;
         Ok(Self::Record(name, map, depth))

@@ -30,6 +30,51 @@ fn traps_in_both_build_profiles() {
     assert_eq!(run("fn main() { main() }").unwrap_err().code, "SHK-R005");
 }
 
+// The Int fast path of `/` and `%` (ADR 0215) keeps the general rules:
+// truncation toward zero, the sign of the dividend, and the messages of the
+// division and overflow traps.
+#[test]
+fn int_division_fast_path_keeps_the_general_rules() {
+    let source = "fn main() effects { Console } {
+  let (a, b, c) = (-7, 2, Int.MIN)
+  println((a / b, a % b, 7 / -2, 7 % -2, c / 1, c % 1, c / 2, Int.MAX % c, 0 / -5))
+}";
+    assert_eq!(
+        run(source).unwrap(),
+        "(-3, -1, -3, 1, -9223372036854775808, 0, -4611686018427387904, 9223372036854775807, 0)\n"
+    );
+    for (expr, message) in [
+        ("x / 0", "division by zero"),
+        ("x % 0", "division by zero"),
+        ("Int.MIN / -1", "integer overflow"),
+        ("Int.MIN % -1", "integer overflow"),
+    ] {
+        let source = format!("fn main() {{ let x = 5\n let y = {expr} }}");
+        let d = run(&source).unwrap_err();
+        assert_eq!(d.message, message, "{expr}");
+        assert_eq!(&source[d.span.start..d.span.end], expr);
+    }
+}
+
+// `..base` replaces the named fields; a record shared with another binding
+// keeps its values (ADR 0215).
+#[test]
+fn record_updates_leave_shared_records_unchanged() {
+    let source = "struct P { x: Int, y: Int, tag: String }
+fn bump(p: P) -> P { P { x: p.x + 1, ..p } }
+fn main() effects { Console } {
+  let a = P { x: 1, y: 2, tag: \"a\" }
+  let b = P { y: 20, tag: \"b\", ..a }
+  let c = bump(b)
+  let d = bump(bump(c))
+  println((a.x, a.y, a.tag, b.x, b.y, b.tag, c.x, c.y, d.x, d.tag))
+}";
+    assert_eq!(
+        run(source).unwrap(),
+        "(1, 2, \"a\", 1, 20, \"b\", 2, 20, 4, \"b\")\n"
+    );
+}
+
 #[test]
 fn checks_contracts_at_function_boundaries() {
     let source = "fn f(n: Int) -> Int\nrequires n > 0\nensures result > n\n{ n }\n";

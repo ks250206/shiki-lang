@@ -667,7 +667,7 @@ pub(super) fn numeric_format(value: &V, spec: &str, span: Span) -> Fallible<V> {
 
 // Only positional fields and doubled braces. The template is data and
 // cannot name variables or trigger evaluation of guest expressions.
-pub(super) fn format(args: &[V], span: Span) -> Fallible<V> {
+pub fn format(args: &[V], span: Span) -> Fallible<V> {
     let render = || {
         let values = &args[1..];
         let pieces = parse_template(text_arg(args))?;
@@ -887,7 +887,7 @@ pub(super) fn count_limit(n: i64, op: &str, span: Span) -> Fallible<usize> {
 
 /// A Unicode scalar value: negatives, surrogates and values above
 /// U+10FFFF are `None`.
-pub(crate) fn char_from_int(n: i64, span: Span) -> Fallible<V> {
+pub fn char_from_int(n: i64, span: Span) -> Fallible<V> {
     let c = u32::try_from(n).ok().and_then(char::from_u32);
     optional(c.map(|c| V::Lit(L::Char(c))), span)
 }
@@ -948,7 +948,7 @@ pub(super) fn eq_ignore_case(a: &str, b: &str) -> bool {
 /// The static builtins of ADR 0115 (`Array.filled`, `Array.from_fn`,
 /// `Int.parse_radix`, `F64.from_bits`) and the diverging `panic`, `todo`
 /// and `unreachable`, shared by every evaluator. `None` for another name.
-pub(crate) fn static_builtin<M: crate::operations::Operations>(
+pub fn static_builtin<M: crate::operations::Operations>(
     vm: &mut M,
     name: &str,
     args: &[V],

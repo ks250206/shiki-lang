@@ -2,6 +2,7 @@
 use super::navigate::{Index, Item};
 use super::*;
 use shiki_syntax::{Name, RESERVED, Token};
+use std::collections::HashSet;
 
 const TOKEN_TYPES: &[&str] = &[
     "namespace",
@@ -36,7 +37,9 @@ fn token_type(name: &str) -> u32 {
 fn item_end(tokens: &[Token], text: &str, name: Span) -> usize {
     let mut depth = 0usize;
     let mut opened = false;
-    for t in tokens.iter().filter(|t| t.span.start >= name.end) {
+    // The tokens are in source order.
+    let first = tokens.partition_point(|t| t.span.start < name.end);
+    for t in &tokens[first..] {
         match t.text(text) {
             "{" => {
                 opened |= depth == 0;
@@ -105,6 +108,7 @@ impl Server {
     pub(super) fn document_symbols(&self, params: &Value) -> Option<Value> {
         let path = file(params)?;
         let text = &self.docs.get(&path)?.text;
+        let lines = Positions::new(text);
         let program = shiki_syntax::parse(text).ok()?;
         let tokens: Vec<Token> = lex(text)
             .ok()?
@@ -127,8 +131,8 @@ impl Server {
                     start: item_start(text, n),
                     end: end.max(n.end),
                 };
-                let mut value = json!({"name":name,"kind":kind,"range":range(text,full),
-                "selectionRange":range(text,n),"children":children});
+                let mut value = json!({"name":name,"kind":kind,"range":lines.range(full),
+                "selectionRange":lines.range(n),"children":children});
                 if !detail.is_empty() {
                     value["detail"] = json!(detail);
                 }
@@ -143,7 +147,7 @@ impl Server {
             let local = f.name.text.rsplit("::").next().unwrap_or(&f.name.text);
             local.split_once('@').map(|(owner, _)| owner.to_owned())
         };
-        let leaf = |name: &str, kind: u8, n: Span| json!({"name":name,"kind":kind,"range":range(text,n),"selectionRange":range(text,n)});
+        let leaf = |name: &str, kind: u8, n: Span| json!({"name":name,"kind":kind,"range":lines.range(n),"selectionRange":lines.range(n)});
         let mut out = vec![];
         for s in &program.structs {
             let Some(name) = spelled(text, &s.name) else {
@@ -261,8 +265,8 @@ impl Server {
             };
             out.push((
                 start,
-                json!({"name":name,"kind":5,"range":range(text,full),
-                    "selectionRange":range(text,i.target.span),"children":methods}),
+                json!({"name":name,"kind":5,"range":lines.range(full),
+                    "selectionRange":lines.range(i.target.span),"children":methods}),
             ));
         }
         out.sort_by_key(|(start, _)| *start);
@@ -365,6 +369,7 @@ impl Server {
     pub(super) fn semantic_tokens(&self, params: &Value) -> Option<Value> {
         let path = file(params)?;
         let text = &self.docs.get(&path)?.text;
+        let lines = Positions::new(text);
         let tokens = lex(text).ok()?;
         let mut files = vec![];
         let program = self.program(&path, &mut files).ok();
@@ -374,7 +379,7 @@ impl Server {
         let index = program
             .as_ref()
             .map(|p| Index::new(&files, p, checked.as_ref(), &|_, _| None));
-        let params_of: Vec<Span> = program
+        let params_of: HashSet<Span> = program
             .iter()
             .flat_map(|p| {
                 p.functions
@@ -383,6 +388,13 @@ impl Server {
             })
             .flat_map(|f| f.params.iter().map(|(n, _)| n.span))
             .collect();
+        // The names of structs, enums and traits, to tell their uses apart.
+        let mut types: [HashSet<Span>; 3] = Default::default();
+        if let Some(p) = &program {
+            types[0].extend(p.structs.iter().map(|s| s.name.span));
+            types[1].extend(p.enums.iter().map(|e| e.name.span));
+            types[2].extend(p.declared_traits().map(|t| t.name.span));
+        }
         let significant: Vec<Token> = tokens
             .iter()
             .copied()
@@ -398,7 +410,7 @@ impl Server {
                 let lead = body.len() - body.trim_start().len();
                 let body = body.trim();
                 if !body.is_empty() {
-                    let at = position(text, start + lead);
+                    let at = lines.position(start + lead);
                     absolute.push((
                         at["line"].as_u64().unwrap_or(0) as u32,
                         at["character"].as_u64().unwrap_or(0) as u32,
@@ -426,20 +438,19 @@ impl Server {
                         .as_ref()
                         .and_then(|index| index.resolve(0, t.span.start))
                         .map(|(_, decl)| decl);
-                    let item = decl.and_then(|d| {
-                        index
-                            .as_ref()?
-                            .decls
-                            .iter()
-                            .find(|x| x.span == d)
-                            .map(|x| (x.item, x.owner.is_some()))
-                    });
+                    let item = decl
+                        .and_then(|d| index.as_ref()?.decl(d).map(|x| (x.item, x.owner.is_some())));
                     let declaration = u32::from(decl == Some(t.span));
-                    let type_kind = |d: Span| match program.as_ref() {
-                        Some(p) if p.structs.iter().any(|s| s.name.span == d) => "struct",
-                        Some(p) if p.enums.iter().any(|e| e.name.span == d) => "enum",
-                        Some(p) if p.declared_traits().any(|t| t.name.span == d) => "interface",
-                        _ => "type",
+                    let type_kind = |d: Span| {
+                        if types[0].contains(&d) {
+                            "struct"
+                        } else if types[1].contains(&d) {
+                            "enum"
+                        } else if types[2].contains(&d) {
+                            "interface"
+                        } else {
+                            "type"
+                        }
                     };
                     let kind = match item {
                         Some((Item::Type, _)) => decl.map_or("type", type_kind),

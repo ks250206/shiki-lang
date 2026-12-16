@@ -1,0 +1,53 @@
+// A `return` or `?` in a callback leaves the callback, also where the
+// direct path inlines a range mapped and collected (ADR 0217).
+fn parse(n: Int) -> Result[Int, String] {
+  if n == 2 { Err("two") } else { Ok(n * 10) }
+}
+
+fn early() -> Int {
+  let xs = (0..<3).map(fn(x: Int) -> Int { if x == 0 {
+    return 7
+  };
+    x
+  }).collect()
+  xs.len() * 100 + xs[0]
+}
+
+fn tried() -> Int {
+  let rs = (0..<4).map(fn(x: Int) -> Result[Int, String] {
+    let v = parse(x)?;
+    Ok(v + 1)
+  }).collect()
+  rs.len()
+}
+
+fn ignored() -> Int {
+  let ws = (0..=2).map(fn(_: Int) -> Int { 5 }).collect()
+  ws.len()
+}
+
+fn shadowed() -> Int {
+  let vs = (1..<4).map(fn(x: Int) -> Int {
+    let mut y = x;
+    y = y * 2;
+    y
+  }).collect()
+  vs[2]
+}
+
+fn listed() -> Int {
+  let ys = [1, 2, 3].iter().map(fn(x: Int) -> Int { if x == 2 {
+    return 20
+  };
+    x
+  }).collect()
+  ys.len() + ys[1]
+}
+
+fn main() effects { Console } {
+  println(early())
+  println(tried())
+  println(ignored())
+  println(shadowed())
+  println(listed())
+}

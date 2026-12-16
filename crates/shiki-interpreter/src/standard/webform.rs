@@ -294,6 +294,6 @@ fn run(name: &str, a: &[V]) -> Data<V> {
         _ => unreachable!(),
     }
 }
-pub(crate) fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
+pub fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
     super::result(run(name, args), span)
 }

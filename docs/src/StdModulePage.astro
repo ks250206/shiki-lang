@@ -1,0 +1,823 @@
+---
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro'
+import {
+  encodePlaygroundCode,
+  formatDoc,
+  formatTypeDefinition,
+  highlightCode,
+  highlightSignature,
+} from './shiki-highlight.mjs'
+import { TARGET_COLUMNS, statusLabel, statusSymbol } from './target-support.mjs'
+
+interface Props {
+  mod: any
+  data: any
+  lang?: 'ja' | 'en'
+}
+
+const { mod, data, lang = 'ja' } = Astro.props
+const isEn = lang === 'en'
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/')
+const langPrefix = isEn ? 'en/' : ''
+const refRoot = `${base}${langPrefix}reference/std/`
+const sourceBase = `https://github.com/ks250206/shiki-lang/blob/main/crates/shiki-syntax/std/${mod.file}`
+const categoryInfo = data.categories.find((c: any) => c.id === mod.category)
+const siblings = data.groups.filter((g: any) => g.category === mod.category)
+
+function resolveGuideUrl(slug: string) {
+  if (!isEn) return `${base}${slug}/`
+  const docsRoot = join(process.cwd(), 'src', 'content', 'docs', 'en')
+  if (existsSync(join(docsRoot, `${slug}.md`)) || existsSync(join(docsRoot, `${slug}.mdx`))) {
+    return `${base}en/${slug}/`
+  }
+  return `${base}${slug}/`
+}
+
+const localTypes = new Set<string>([
+  ...mod.types.map((t: any) => t.name),
+  ...mod.traits.map((t: any) => t.name),
+])
+const sigCtx = {
+  baseUrl: base,
+  langPrefix,
+  localTypes,
+  imports: mod.imports,
+  allModuleTypes: data.allModuleTypes,
+  builtinTypes: data.builtinNames,
+}
+
+const methodCount =
+  mod.types.reduce((n: number, t: any) => n + t.methods.length, 0) + mod.orphanImpls.length
+const description = isEn ? mod.descriptionEn : mod.description
+const catTitle = categoryInfo ? (isEn ? categoryInfo.titleEn : categoryInfo.title) : (isEn ? 'Related Modules' : '関連モジュール')
+
+const L = isEn
+  ? {
+      stdLib: 'Standard Library',
+      backToList: '← All Modules',
+      readGuide: 'Read Usage Guide',
+      targetMatrix: 'Target & Environment Matrix',
+      targetsHeading: 'Target & Environment Support',
+      targetCol: 'Target',
+      supportCol: 'Support',
+      notesCol: 'Runtime & Notes',
+      examples: 'Quick Start & Code Examples',
+      index: 'API Index',
+      traits: 'Traits',
+      types: 'Types & Methods',
+      consts: 'Constants',
+      aliases: 'Type Aliases',
+      functions: 'Functions',
+      macros: 'Macros',
+      impls: 'Additional Methods',
+      pureBadge: 'Pure · Portable',
+      copy: 'Copy',
+      copied: 'Copied',
+      guideBtn: 'Read Guide →',
+      sourceBtn: 'GitHub Source ↗',
+      deps: 'Dependencies:',
+      tryPlay: 'Try in Playground ↗',
+      output: 'Output',
+      fromGuide: (t: string) => `From guide "${t}" →`,
+      fieldsHeading: 'Fields',
+      fieldName: 'Field',
+      fieldType: 'Type',
+      fieldDefault: 'Default',
+      fieldDesc: 'Description',
+      privateNote: 'Contains private fields — construct via factory functions or `try_from`.',
+      variantsHeading: 'Variants',
+      variantName: 'Variant',
+      variantPayload: 'Payload',
+      variantDesc: 'Description',
+      implements: 'Implements:',
+      implementers: 'Implemented by:',
+      supertraits: 'Supertraits:',
+      assocConstructors: 'Constructors & Associated Functions',
+      instanceMethods: 'Methods',
+      methodsSuffix: 'methods',
+      paramsLabel: 'Parameters',
+      returnsLabel: 'Returns',
+      requiresLabel: 'Requires',
+      ensuresLabel: 'Ensures',
+      decreasesLabel: 'Decreases',
+      implLine: (l: number) => `Source L${l} ↗`,
+      breadcrumbLabel: 'Breadcrumb',
+      targetSummaryLink: 'Full 107-module target matrix →',
+    }
+  : {
+      stdLib: '標準ライブラリ',
+      backToList: '← モジュール一覧に戻る',
+      readGuide: '使い方ガイドを読む',
+      targetMatrix: '実行環境・ターゲット対応表',
+      targetsHeading: '対応ターゲット・実行環境',
+      targetCol: 'ターゲット',
+      supportCol: '対応',
+      notesCol: '動作環境・備考',
+      examples: 'クイックスタート・コード例',
+      index: 'API インデックス',
+      traits: 'トレイト',
+      types: '型・オブジェクトとメソッド',
+      consts: '定数',
+      aliases: '型エイリアス',
+      functions: '関数',
+      macros: 'マクロ',
+      impls: '追加メソッド',
+      pureBadge: '純粋・ポータブル',
+      copy: 'コピー',
+      copied: 'コピー済み',
+      guideBtn: 'ガイドを読む →',
+      sourceBtn: 'GitHub ソース ↗',
+      deps: '参照モジュール:',
+      tryPlay: 'Playground で試す ↗',
+      output: '実行結果',
+      fromGuide: (t: string) => `ガイド「${t}」より →`,
+      fieldsHeading: 'フィールド一覧',
+      fieldName: 'フィールド',
+      fieldType: '型',
+      fieldDefault: '既定値',
+      fieldDesc: '説明',
+      privateNote: '非公開フィールドを含みます。ファクトリ関数または `try_from` で構築してください。',
+      variantsHeading: 'バリアント一覧',
+      variantName: 'バリアント',
+      variantPayload: 'ペイロード',
+      variantDesc: '説明',
+      implements: '実装トレイト:',
+      implementers: '実装している型:',
+      supertraits: 'スーパートレイト:',
+      assocConstructors: 'コンストラクタ・関連関数',
+      instanceMethods: 'インスタンスメソッド',
+      methodsSuffix: 'メソッド',
+      paramsLabel: '引数',
+      returnsLabel: '戻り値',
+      requiresLabel: '事前条件',
+      ensuresLabel: '事後条件',
+      decreasesLabel: '停止尺度',
+      implLine: (l: number) => `実装 L${l} ↗`,
+      breadcrumbLabel: 'パンくずリスト',
+      targetSummaryLink: '全 107 モジュールのターゲット対応マトリクスを見る →',
+    }
+
+const headings = [
+  { depth: 2, slug: 'targets', text: L.targetsHeading },
+  ...(mod.examples.length ? [{ depth: 2, slug: 'examples', text: L.examples }] : []),
+  { depth: 2, slug: 'index', text: L.index },
+  ...(mod.traits.length
+    ? [
+        { depth: 2, slug: 'traits', text: `${L.traits} (${mod.traits.length})` },
+        ...mod.traits.map((t: any) => ({ depth: 3, slug: t.anchor, text: `trait ${t.name}` })),
+      ]
+    : []),
+  ...(mod.types.length
+    ? [
+        { depth: 2, slug: 'types', text: `${L.types} (${mod.types.length})` },
+        ...mod.types.map((t: any) => ({ depth: 3, slug: t.anchor, text: `${t.kind} ${t.name}` })),
+      ]
+    : []),
+  ...(mod.consts.length ? [{ depth: 2, slug: 'consts', text: `${L.consts} (${mod.consts.length})` }] : []),
+  ...(mod.aliases.length ? [{ depth: 2, slug: 'aliases', text: `${L.aliases} (${mod.aliases.length})` }] : []),
+  ...(mod.functions.length
+    ? [{ depth: 2, slug: 'functions', text: `${L.functions} (${mod.functions.length})` }]
+    : []),
+  ...(mod.macros.length
+    ? [{ depth: 2, slug: 'macros', text: `${L.macros} (${mod.macros.length})` }]
+    : []),
+  ...(mod.orphanImpls.length
+    ? [{ depth: 2, slug: 'impls', text: `${L.impls} (${mod.orphanImpls.length})` }]
+    : []),
+]
+
+const sidebar = [
+  {
+    label: L.stdLib,
+    items: [
+      { label: L.backToList, link: '/reference/std/' },
+      { label: L.targetMatrix, link: '/reference/targets/' },
+      { label: L.readGuide, link: `/${mod.guide}/` },
+    ],
+  },
+  {
+    label: catTitle,
+    items: siblings.map((s: any) => ({
+      label: s.name,
+      link: `/reference/std/${s.slug}/`,
+    })),
+  },
+]
+---
+<StarlightPage
+  frontmatter={{
+    title: mod.name,
+    description,
+  }}
+  headings={headings}
+  sidebar={sidebar}
+>
+  <div class="api-page not-content" data-copied-label={L.copied}>
+    <nav class="api-breadcrumb" aria-label={L.breadcrumbLabel}>
+      <a href={refRoot}>{L.stdLib}</a>
+      <span aria-hidden="true">/</span>
+      {categoryInfo && (
+        <>
+          <a href={`${refRoot}#cat-${categoryInfo.id}`}>{catTitle}</a>
+          <span aria-hidden="true">/</span>
+        </>
+      )}
+      <strong>{mod.name}</strong>
+    </nav>
+
+    <header class="api-hero">
+      <p class="api-lead">{description}</p>
+      {mod.moduleDoc && <div class="api-doc" set:html={formatDoc(mod.moduleDoc)} />}
+
+      <div class="api-badges">
+        {mod.effects.length === 0 ? (
+          <span class="api-badge api-badge-pure">{L.pureBadge}</span>
+        ) : (
+          <span class="api-badge api-badge-effect">effects &#123; {mod.effects.join(', ')} &#125;</span>
+        )}
+        {mod.traits.length > 0 && <span class="api-badge">{L.traits} {mod.traits.length}</span>}
+        {mod.types.length > 0 && <span class="api-badge">{isEn ? 'Types' : '型'} {mod.types.length}</span>}
+        {mod.functions.length > 0 && <span class="api-badge">{L.functions} {mod.functions.length}</span>}
+        {methodCount > 0 && <span class="api-badge">{isEn ? 'Methods' : 'メソッド'} {methodCount}</span>}
+        {mod.macros.length > 0 && <span class="api-badge">{L.macros} {mod.macros.length}</span>}
+      </div>
+
+      <div class="api-import-bar">
+        <code><span class="tk-kw">import</span> <span class="tk-mod">{mod.name}</span></code>
+        <button type="button" class="api-copy-btn" data-copy={`import ${mod.name}`}>{L.copy}</button>
+        <div class="api-hero-links">
+          <a href={resolveGuideUrl(mod.guide)}>{L.guideBtn}</a>
+          <a href={sourceBase} target="_blank" rel="noopener">{L.sourceBtn}</a>
+        </div>
+      </div>
+
+      {Object.keys(mod.imports).length > 0 && (
+        <div class="api-deps">
+          <span>{L.deps}</span>
+          {Object.entries(mod.imports).map(([alias, target]) => {
+            const targetStr = String(target)
+            const targetSlug = targetStr.startsWith('std.') ? targetStr.slice(4) : null
+            return targetSlug ? (
+              <a class="api-dep-pill" href={`${refRoot}${targetSlug}/`}>
+                {targetStr}{alias !== targetSlug ? ` as ${alias}` : ''}
+              </a>
+            ) : (
+              <span class="api-dep-pill">{targetStr}</span>
+            )
+          })}
+        </div>
+      )}
+    </header>
+
+    <section class="api-section">
+      <h2 id="targets">{L.targetsHeading}</h2>
+      <div class="api-table-wrap">
+        <table class="api-target-table">
+          <thead>
+            <tr>
+              <th>{L.targetCol}</th>
+              <th class="col-center">{L.supportCol}</th>
+              <th>{L.notesCol}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {TARGET_COLUMNS.map(col => {
+              const cell = mod.targets[col.id]
+              return (
+                <tr>
+                  <td>
+                    <strong>{col.label[lang]}</strong>
+                    {col.flag !== '—' && <code class="target-flag">{col.flag}</code>}
+                  </td>
+                  <td class="col-center">
+                    <span class={`target-pill target-${cell.status}`}>
+                      {statusSymbol(cell.status)} {statusLabel(cell.status, lang)}
+                    </span>
+                  </td>
+                  <td>{cell[lang]}</td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+      <p class="api-table-footnote">
+        <a href={`${base}${langPrefix}reference/targets/`}>{L.targetSummaryLink}</a>
+      </p>
+    </section>
+
+    {mod.examples.length > 0 && (
+      <section class="api-section">
+        <h2 id="examples">{L.examples}</h2>
+        <div class="api-examples">
+          {mod.examples.map((ex: any) => (
+            <article class="api-example-card">
+              <div class="api-example-head">
+                <div class="api-example-title">
+                  <strong>{isEn && ex.titleEn ? ex.titleEn : ex.title}</strong>
+                  {ex.sourceGuide && (
+                    <a class="api-example-src" href={resolveGuideUrl(ex.sourceGuide)}>
+                      {L.fromGuide(isEn && ex.sourceTitleEn ? ex.sourceTitleEn : ex.sourceTitle)}
+                    </a>
+                  )}
+                </div>
+                <div class="api-example-actions">
+                  <button type="button" class="api-copy-btn" data-copy={ex.code}>{L.copy}</button>
+                  {ex.runnable && (
+                    <a
+                      class="api-play-btn"
+                      href={`${base}${langPrefix}playground/?code=${encodePlaygroundCode(ex.code)}`}
+                    >
+                      {L.tryPlay}
+                    </a>
+                  )}
+                </div>
+              </div>
+              <pre class="api-code"><code set:html={highlightCode(ex.code)} /></pre>
+              {ex.output != null && (
+                <div class="api-output">
+                  <span class="api-output-label">{L.output}</span>
+                  <pre><code>{ex.output}</code></pre>
+                </div>
+              )}
+            </article>
+          ))}
+        </div>
+      </section>
+    )}
+
+    <section class="api-section">
+      <h2 id="index">{L.index}</h2>
+      <div class="api-index-box">
+        {mod.traits.length > 0 && (
+          <div class="api-index-group">
+            <div class="api-index-label">{L.traits}</div>
+            <ul class="api-index-list">
+              {mod.traits.map((t: any) => (
+                <li>
+                  <a href={`#${t.anchor}`} class="api-idx-type">
+                    <span class="api-kind api-kind-trait">trait</span>
+                    <span>{t.name}</span>
+                  </a>
+                  {t.methods.length > 0 && (
+                    <ul class="api-index-sub">
+                      {t.methods.map((m: any) => (
+                        <li>
+                          <a href={`#${m.anchor}`}>
+                            <span class="api-idx-fn">{m.name}</span>
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {mod.types.length > 0 && (
+          <div class="api-index-group">
+            <div class="api-index-label">{L.types}</div>
+            <ul class="api-index-list">
+              {mod.types.map((t: any) => (
+                <li>
+                  <a href={`#${t.anchor}`} class="api-idx-type">
+                    <span class={`api-kind api-kind-${t.kind}`}>{t.kind}</span>
+                    <span>{t.name}</span>
+                  </a>
+                  {t.methods.length > 0 && (
+                    <ul class="api-index-sub">
+                      {t.methods.map((m: any) => (
+                        <li>
+                          <a href={`#${m.anchor}`}>
+                            <span class="api-idx-fn">{m.shortName}</span>
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {mod.functions.length > 0 && (
+          <div class="api-index-group">
+            <div class="api-index-label">{L.functions}</div>
+            <ul class="api-index-list api-index-cols">
+              {mod.functions.map((f: any) => (
+                <li>
+                  <a href={`#${f.anchor}`}>
+                    <span class="api-kind api-kind-fn">{f.kind === 'async_fn' ? 'async' : 'fn'}</span>
+                    <span>{f.name}</span>
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {mod.macros.length > 0 && (
+          <div class="api-index-group">
+            <div class="api-index-label">{L.macros}</div>
+            <ul class="api-index-list api-index-cols">
+              {mod.macros.map((m: any) => (
+                <li>
+                  <a href={`#${m.anchor}`}>
+                    <span class="api-kind api-kind-macro">macro</span>
+                    <span>{m.name}</span>
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    </section>
+
+    {mod.traits.length > 0 && (
+      <section class="api-section">
+        <h2 id="traits">{L.traits}</h2>
+        {mod.traits.map((t: any) => (
+          <article class="api-type-card" id={t.anchor}>
+            <div class="api-item-head">
+              <div class="api-item-title">
+                <span class="api-kind api-kind-trait">trait</span>
+                <h3>{t.name}</h3>
+              </div>
+              <div class="api-item-links">
+                <a href={`#${t.anchor}`} aria-label={`${t.name}`}>#</a>
+                <a href={`${sourceBase}#L${t.line}`} target="_blank" rel="noopener">{L.implLine(t.line)}</a>
+              </div>
+            </div>
+            <pre class="api-sig"><code set:html={highlightSignature(t.signature, { ...sigCtx, declName: t.name })} /></pre>
+            {t.doc && <div class="api-doc" set:html={formatDoc(t.doc)} />}
+            {t.supertraits && t.supertraits.length > 0 && (
+              <div class="api-meta-pills">
+                <span>{L.supertraits}</span>
+                {t.supertraits.map((st: string) => <span class="api-dep-pill">{st}</span>)}
+              </div>
+            )}
+            {t.implementers && t.implementers.length > 0 && (
+              <div class="api-meta-pills">
+                <span>{L.implementers}</span>
+                {t.implementers.map((imp: string) => (
+                  <a class="api-dep-pill" href={`#${imp}`}>{imp}</a>
+                ))}
+              </div>
+            )}
+            {t.methods.length > 0 && (
+              <div class="api-impl-block">
+                <div class="api-impl-heading">
+                  <code><span class="tk-kw">trait</span> <span class="tk-type">{t.name}</span></code>
+                  <span>{t.methods.length} {L.methodsSuffix}</span>
+                </div>
+                <div class="api-method-list">
+                  {t.methods.map((m: any) => (
+                    <div class="api-item" id={m.anchor}>
+                      <div class="api-item-row">
+                        <pre class="api-sig api-sig-inline"><code set:html={highlightSignature(m.signature, { ...sigCtx, declName: m.name })} /></pre>
+                        <div class="api-item-links">
+                          {m.effects && m.effects.length > 0 && (
+                            <span class="api-badge api-badge-effect api-badge-sm">{m.effects.join(', ')}</span>
+                          )}
+                          <a href={`#${m.anchor}`} aria-label={m.name}>#</a>
+                          <a href={`${sourceBase}#L${m.line}`} target="_blank" rel="noopener">L{m.line}</a>
+                        </div>
+                      </div>
+                      {m.doc && <div class="api-doc" set:html={formatDoc(m.doc)} />}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </article>
+        ))}
+      </section>
+    )}
+
+    {mod.types.length > 0 && (
+      <section class="api-section">
+        <h2 id="types">{L.types}</h2>
+        {mod.types.map((t: any) => {
+          const staticMethods = t.methods.filter((m: any) => m.isStatic)
+          const instMethods = t.methods.filter((m: any) => !m.isStatic)
+          const hasFieldDefaults = (t.fields || []).some((f: any) => f.default)
+          const hasFieldDocs = (t.fields || []).some((f: any) => f.doc)
+          const hasVariantDocs = (t.variants || []).some((v: any) => v.doc)
+          return (
+            <article class="api-type-card" id={t.anchor}>
+              <div class="api-item-head">
+                <div class="api-item-title">
+                  <span class={`api-kind api-kind-${t.kind}`}>{t.kind}</span>
+                  <h3>{t.name}</h3>
+                  {t.affine && <span class="api-badge api-badge-effect api-badge-sm">affine</span>}
+                </div>
+                <div class="api-item-links">
+                  <a href={`#${t.anchor}`} aria-label={t.name}>#</a>
+                  <a href={`${sourceBase}#L${t.line}`} target="_blank" rel="noopener">{L.implLine(t.line)}</a>
+                </div>
+              </div>
+              <pre class="api-sig"><code set:html={highlightSignature(formatTypeDefinition(t), { ...sigCtx, declName: t.name })} /></pre>
+              {t.doc && <div class="api-doc" set:html={formatDoc(t.doc)} />}
+
+              {t.traits && t.traits.length > 0 && (
+                <div class="api-meta-pills">
+                  <span>{L.implements}</span>
+                  {t.traits.map((tr: string) =>
+                    localTypes.has(tr) ? (
+                      <a class="api-dep-pill" href={`#${tr}`}>{tr}</a>
+                    ) : (
+                      <span class="api-dep-pill">{tr}</span>
+                    ),
+                  )}
+                </div>
+              )}
+
+              {t.fields && t.fields.length > 0 && (
+                <div class="api-member-table-wrap">
+                  <div class="api-sublabel">{L.fieldsHeading}</div>
+                  <table class="api-member-table">
+                    <thead>
+                      <tr>
+                        <th>{L.fieldName}</th>
+                        <th>{L.fieldType}</th>
+                        {hasFieldDefaults && <th>{L.fieldDefault}</th>}
+                        {hasFieldDocs && <th>{L.fieldDesc}</th>}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {t.fields.map((f: any) => (
+                        <tr>
+                          <td><code>{f.name}</code></td>
+                          <td><code set:html={highlightSignature(f.type, sigCtx)} /></td>
+                          {hasFieldDefaults && <td>{f.default ? <code>{f.default}</code> : '—'}</td>}
+                          {hasFieldDocs && <td>{f.doc || '—'}</td>}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {t.hasPrivateFields && <p class="api-private-note" set:html={formatDoc(L.privateNote)} />}
+                </div>
+              )}
+
+              {t.variants && t.variants.length > 0 && (
+                <div class="api-member-table-wrap">
+                  <div class="api-sublabel">{L.variantsHeading}</div>
+                  <table class="api-member-table">
+                    <thead>
+                      <tr>
+                        <th>{L.variantName}</th>
+                        <th>{L.variantPayload}</th>
+                        {hasVariantDocs && <th>{L.variantDesc}</th>}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {t.variants.map((v: any) => (
+                        <tr>
+                          <td><code>{v.name}</code></td>
+                          <td>{v.payload ? <code set:html={highlightSignature(v.payload, sigCtx)} /> : '—'}</td>
+                          {hasVariantDocs && <td>{v.doc || '—'}</td>}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {staticMethods.length > 0 && (
+                <div class="api-impl-block">
+                  <div class="api-impl-heading">
+                    <code><span class="tk-type">{t.name}</span> — {L.assocConstructors}</code>
+                    <span>{staticMethods.length}</span>
+                  </div>
+                  <div class="api-method-list">
+                    {staticMethods.map((m: any) => (
+                      <div class="api-item" id={m.anchor}>
+                        <div class="api-item-row">
+                          <pre class="api-sig api-sig-inline"><code set:html={highlightSignature(m.signature, { ...sigCtx, declName: m.shortName })} /></pre>
+                          <div class="api-item-links">
+                            {m.effects.length > 0 && (
+                              <span class="api-badge api-badge-effect api-badge-sm">{m.effects.join(', ')}</span>
+                            )}
+                            <a href={`#${m.anchor}`} aria-label={m.name}>#</a>
+                            <a href={`${sourceBase}#L${m.line}`} target="_blank" rel="noopener">L{m.line}</a>
+                          </div>
+                        </div>
+                        {(isEn && m.docEn ? m.docEn : m.doc) && (
+                          <div class="api-doc" set:html={formatDoc(isEn && m.docEn ? m.docEn : m.doc)} />
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {instMethods.length > 0 && (
+                <div class="api-impl-block">
+                  <div class="api-impl-heading">
+                    <code><span class="tk-kw">impl</span> <span class="tk-type">{t.name}</span></code>
+                    <span>{instMethods.length} {L.methodsSuffix}</span>
+                  </div>
+                  <div class="api-method-list">
+                    {instMethods.map((m: any) => (
+                      <div class="api-item" id={m.anchor}>
+                        <div class="api-item-row">
+                          <pre class="api-sig api-sig-inline"><code set:html={highlightSignature(m.signature, { ...sigCtx, declName: m.shortName })} /></pre>
+                          <div class="api-item-links">
+                            {m.traitImpl && (
+                              <span class="api-badge api-badge-sm">impl {m.traitImpl}</span>
+                            )}
+                            {m.effects.length > 0 && (
+                              <span class="api-badge api-badge-effect api-badge-sm">{m.effects.join(', ')}</span>
+                            )}
+                            <a href={`#${m.anchor}`} aria-label={m.name}>#</a>
+                            <a href={`${sourceBase}#L${m.line}`} target="_blank" rel="noopener">L{m.line}</a>
+                          </div>
+                        </div>
+                        {m.doc && <div class="api-doc" set:html={formatDoc(m.doc)} />}
+                        {((m.requires && m.requires.length > 0) || (m.ensures && m.ensures.length > 0)) && (
+                          <div class="api-contracts">
+                            {m.requires?.map((r: string) => (
+                              <div class="api-contract-line"><strong>{L.requiresLabel}:</strong> <code>{r}</code></div>
+                            ))}
+                            {m.ensures?.map((e: string) => (
+                              <div class="api-contract-line"><strong>{L.ensuresLabel}:</strong> <code>{e}</code></div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </article>
+          )
+        })}
+      </section>
+    )}
+
+    {mod.consts.length > 0 && (
+      <section class="api-section">
+        <h2 id="consts">{L.consts}</h2>
+        <div class="api-fn-list">
+          {mod.consts.map((c: any) => (
+            <article class="api-item api-item-card" id={c.anchor}>
+              <div class="api-item-row">
+                <pre class="api-sig api-sig-inline"><code set:html={highlightSignature(c.signature, { ...sigCtx, declName: c.name })} /></pre>
+                <div class="api-item-links">
+                  <a href={`#${c.anchor}`} aria-label={c.name}>#</a>
+                  <a href={`${sourceBase}#L${c.line}`} target="_blank" rel="noopener">L{c.line}</a>
+                </div>
+              </div>
+              {c.doc && <div class="api-doc" set:html={formatDoc(c.doc)} />}
+            </article>
+          ))}
+        </div>
+      </section>
+    )}
+
+    {mod.aliases.length > 0 && (
+      <section class="api-section">
+        <h2 id="aliases">{L.aliases}</h2>
+        <div class="api-fn-list">
+          {mod.aliases.map((a: any) => (
+            <article class="api-item api-item-card" id={a.anchor}>
+              <div class="api-item-row">
+                <pre class="api-sig api-sig-inline"><code set:html={highlightSignature(a.signature, { ...sigCtx, declName: a.name })} /></pre>
+                <div class="api-item-links">
+                  <a href={`#${a.anchor}`} aria-label={a.name}>#</a>
+                  <a href={`${sourceBase}#L${a.line}`} target="_blank" rel="noopener">L{a.line}</a>
+                </div>
+              </div>
+              {a.doc && <div class="api-doc" set:html={formatDoc(a.doc)} />}
+            </article>
+          ))}
+        </div>
+      </section>
+    )}
+
+    {mod.functions.length > 0 && (
+      <section class="api-section">
+        <h2 id="functions">{L.functions}</h2>
+        <div class="api-fn-list">
+          {mod.functions.map((f: any) => (
+            <article class="api-item api-item-card" id={f.anchor}>
+              <div class="api-item-row">
+                <pre class="api-sig api-sig-inline"><code set:html={highlightSignature(f.signature, { ...sigCtx, declName: f.name })} /></pre>
+                <div class="api-item-links">
+                  {f.effects.length > 0 && (
+                    <span class="api-badge api-badge-effect api-badge-sm">{f.effects.join(', ')}</span>
+                  )}
+                  <a href={`#${f.anchor}`} aria-label={f.name}>#</a>
+                  <a href={`${sourceBase}#L${f.line}`} target="_blank" rel="noopener">L{f.line}</a>
+                </div>
+              </div>
+              {f.doc && <div class="api-doc" set:html={formatDoc(f.doc)} />}
+              {((f.params && f.params.length > 0) || f.returnType) && (
+                <div class="api-sig-summary">
+                  {f.params && f.params.length > 0 && (
+                    <div class="api-sig-meta">
+                      <span class="api-sig-meta-k">{L.paramsLabel}:</span>
+                      {f.params.map((p: any, idx: number) => (
+                        <>
+                          {idx > 0 && <span class="api-sep">, </span>}
+                          <code>{p.name}</code>
+                          {p.type && (
+                            <>
+                              <span class="api-sep">: </span>
+                              <code set:html={highlightSignature(p.type, sigCtx)} />
+                            </>
+                          )}
+                        </>
+                      ))}
+                    </div>
+                  )}
+                  {f.returnType && (
+                    <div class="api-sig-meta">
+                      <span class="api-sig-meta-k">{L.returnsLabel}:</span>
+                      <code set:html={highlightSignature(f.returnType, sigCtx)} />
+                    </div>
+                  )}
+                </div>
+              )}
+              {((f.requires && f.requires.length > 0) || (f.ensures && f.ensures.length > 0) || f.decreases) && (
+                <div class="api-contracts">
+                  {f.requires?.map((r: string) => (
+                    <div class="api-contract-line"><strong>{L.requiresLabel}:</strong> <code>{r}</code></div>
+                  ))}
+                  {f.ensures?.map((e: string) => (
+                    <div class="api-contract-line"><strong>{L.ensuresLabel}:</strong> <code>{e}</code></div>
+                  ))}
+                  {f.decreases && (
+                    <div class="api-contract-line"><strong>{L.decreasesLabel}:</strong> <code>{f.decreases}</code></div>
+                  )}
+                </div>
+              )}
+            </article>
+          ))}
+        </div>
+      </section>
+    )}
+
+    {mod.macros.length > 0 && (
+      <section class="api-section">
+        <h2 id="macros">{L.macros}</h2>
+        <div class="api-fn-list">
+          {mod.macros.map((m: any) => (
+            <article class="api-item api-item-card" id={m.anchor}>
+              <div class="api-item-row">
+                <pre class="api-sig api-sig-inline"><code set:html={highlightSignature(m.signature, { ...sigCtx, declName: m.name.replace(/!$/, '') })} /></pre>
+                <div class="api-item-links">
+                  <a href={`#${m.anchor}`} aria-label={m.name}>#</a>
+                  <a href={`${sourceBase}#L${m.line}`} target="_blank" rel="noopener">L{m.line}</a>
+                </div>
+              </div>
+              {m.doc && <div class="api-doc" set:html={formatDoc(m.doc)} />}
+            </article>
+          ))}
+        </div>
+      </section>
+    )}
+
+    {mod.orphanImpls.length > 0 && (
+      <section class="api-section">
+        <h2 id="impls">{L.impls}</h2>
+        <div class="api-fn-list">
+          {mod.orphanImpls.map((m: any) => (
+            <article class="api-item api-item-card" id={m.anchor}>
+              <div class="api-item-row">
+                <pre class="api-sig api-sig-inline"><code><span class="tk-kw">impl</span> <span class="tk-type">{m.owner}</span> </code><code set:html={highlightSignature(m.signature, { ...sigCtx, declName: m.shortName })} /></pre>
+                <div class="api-item-links">
+                  {m.effects.length > 0 && (
+                    <span class="api-badge api-badge-effect api-badge-sm">{m.effects.join(', ')}</span>
+                  )}
+                  <a href={`#${m.anchor}`} aria-label={m.name}>#</a>
+                  <a href={`${sourceBase}#L${m.line}`} target="_blank" rel="noopener">L{m.line}</a>
+                </div>
+              </div>
+              {m.doc && <div class="api-doc" set:html={formatDoc(m.doc)} />}
+            </article>
+          ))}
+        </div>
+      </section>
+    )}
+  </div>
+</StarlightPage>
+
+<script>
+  const pageEl = document.querySelector<HTMLElement>('.api-page')
+  const copiedLabel = pageEl?.dataset.copiedLabel || 'Copied'
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('.api-copy-btn')) {
+    btn.addEventListener('click', async () => {
+      const text = btn.dataset.copy || ''
+      try {
+        await navigator.clipboard.writeText(text)
+        const orig = btn.textContent
+        btn.textContent = copiedLabel
+        setTimeout(() => { btn.textContent = orig }, 1400)
+      } catch {}
+    })
+  }
+</script>

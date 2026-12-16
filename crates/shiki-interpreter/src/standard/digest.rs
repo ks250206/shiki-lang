@@ -1872,6 +1872,6 @@ fn compute(name: &str, a: &[V]) -> Data<V> {
     }
 }
 
-pub(crate) fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
+pub fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
     result(compute(name, args), span)
 }

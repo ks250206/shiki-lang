@@ -1970,6 +1970,7 @@ impl Vm<'_> {
         Ok(true)
     }
 
+    #[inline]
     fn consume_fuel(&self, span: Span) -> Result<(), Exit> {
         if let Some(fuel) = &self.fuel {
             let remaining = fuel.get();
@@ -2473,7 +2474,7 @@ impl Vm<'_> {
             Update(_, fields, base) => {
                 let mut values = Vec::with_capacity(fields.len());
                 for (n, e) in fields {
-                    values.push((n.text.clone(), self.expr(e, env)?));
+                    values.push((n.text.as_str(), self.expr(e, env)?));
                 }
                 let value = self.expr(base, env)?.update_record(values, span)?;
                 self.checked_update(value, span)?

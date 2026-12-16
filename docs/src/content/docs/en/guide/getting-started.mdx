@@ -1,0 +1,286 @@
+---
+title: Project Setup & Complete Toolchain Guide
+description: Install Shiki, scaffold apps and libraries with shiki new, configure shiki.toml and dependencies, use pub(pkg) visibility, master every CLI command and environment variable, and build for Interpreter, Native, WASM, JS/TS, Browser, Component, and FFI.
+---
+
+import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components'
+
+This guide walks through installing Shiki, creating a project, managing dependencies and module visibility, using the full developer toolchain, and compiling to every supported target.
+
+## 5-Minute Setup
+
+<Steps>
+
+1. **Install the Shiki CLI**
+
+   Prebuilt development binaries are listed in [Release Candidates](../../../guide/rc/). To build from source, install stable Rust, Git, and a C compiler (GCC/Clang on Linux, Xcode CLT on macOS, MSVC on Windows):
+
+   ```sh
+   git clone https://github.com/ks250206/shiki-lang.git
+   cd shiki-lang
+   cargo install --locked --path crates/shiki-cli
+   shiki --version
+   ```
+
+2. **Check external tools with `shiki doctor`**
+
+   ```sh
+   shiki doctor
+   shiki doctor --format json
+   ```
+
+   | Tool / Target | Required For | Install |
+   | :--- | :--- | :--- |
+   | `rustc` (stable) + linker | `--target native`, `--target wasm`, `--bindings rust` | [rustup.rs](https://rustup.rs/) |
+   | `wasm32-wasip1` | `--target wasm` (WASI Preview 1) | `rustup target add wasm32-wasip1` |
+   | `wasm32-unknown-unknown` | `--target browser`, `--target component` | `rustup target add wasm32-unknown-unknown` |
+   | `node` (v24.2+) | `--target js` execution & Wasm validation | [nodejs.org](https://nodejs.org/) |
+   | `shiki runtime fetch` | Portable AOT crates (images, time, TOML/YAML, crypto, `Fs`) | `shiki runtime fetch` (one-time) |
+   | `z3` / `cvc5` | `shiki prove`, `shiki check --profile strict` | `apt install z3` / `brew install z3` |
+
+3. **Scaffold a project**
+
+   ```sh
+   # Create an executable app (src/main.shiki)
+   shiki new my-app
+
+   # Create a sibling library (src/lib.shiki)
+   shiki new my-lib --lib
+
+   # Or initialize an empty existing directory
+   mkdir existing-app && cd existing-app && shiki init --name existing-app
+   ```
+
+   Enter the app directory with `cd my-app`. Standard layout:
+
+   ```text
+   my-app/
+   ├── shiki.toml        # Package manifest & dependencies
+   ├── shiki.lock        # Locked dependency graph (via `shiki lock`)
+   └── src/
+       ├── main.shiki    # App entry point (`lib.shiki` for libraries)
+       └── core/
+           └── math.shiki  # Submodule (`import core.math`)
+   ```
+
+4. **Check, run, test, and format**
+
+   ```sh
+   shiki check            # Static type, effect & contract check
+   shiki run              # Run main() on the interpreter
+   shiki test             # Run all @test functions
+   shiki lint --fix       # Lint unused items and auto-format
+   ```
+
+</Steps>
+
+## `shiki.toml` & Dependency Management
+
+```toml title="shiki.toml"
+[package]
+name = "my-app"
+version = "0.1.0"
+edition = "2026"
+license = "MIT"
+
+[dependencies]
+# Aliases must be valid Shiki identifiers
+mylib = { path = "../my-lib" }
+utils = { git = "github.com/owner/shiki-utils", tag = "v1.0.0" }
+# Hyphenated registry packages map cleanly via `package`
+stats_extra = { package = "stats-extra", version = "^0.2" }
+```
+
+Dependency commands:
+
+```sh
+shiki add mylib --path ../my-lib
+shiki add utils --git github.com/owner/shiki-utils --tag v1.0.0
+shiki add stats_extra --version '^0.2' --registry ./store
+shiki remove stats_extra
+
+shiki lock --registry ./store
+shiki run --locked
+shiki run --offline
+shiki sbom --offline
+```
+
+## Module Layout & Visibility (`pub` / `pub(pkg)` / private)
+
+File paths map directly to dot-separated module paths (`src/core/math.shiki` → `import core.math`). Three visibility levels control access:
+
+| Modifier | Same module | Sibling modules in same package | External packages |
+| :--- | :---: | :---: | :---: |
+| *(none — private)* | ✅ | ❌ | ❌ |
+| `pub(pkg)` | ✅ | ✅ | ❌ |
+| `pub` | ✅ | ✅ | ✅ |
+
+- `pub(pkg)` works on functions, structs, fields, enums, traits, type aliases, constants, effects, macros, and inherent `impl` methods. Trait-impl members inherit their trait's visibility.
+- Re-export public items with `pub import sub.{Item}`. Attempting to re-export a `pub(pkg)` item via `pub import` is rejected with `SHK-N004`.
+
+## Complete Toolchain Reference
+
+### Authoring, Formatting, Docs & Editor Support
+
+| Command | Purpose |
+| :--- | :--- |
+| `shiki fmt [PATH]` / `--check` / `--stdout` | Canonical formatter & CI check |
+| `shiki lint [PATH]` / `--fix` | Unused params/locals/imports, unnecessary `let mut`, unreachable code, formatting (`SHK-W001`–`W009`) |
+| `shiki doc [PATH]` / `--format json` | Generate Markdown/JSON API docs for `pub` items, associated constants, and contracts |
+| `shiki repl` | Interactive REPL |
+| `shiki lsp` | Language Server Protocol server (pairs with `editors/vscode`) |
+| `shiki notebook [FILE]` / `serve` / `--html` / `--ipynb` | Reactive notebook runner, local browser server, HTML & Jupyter export |
+| `shiki mcp` | Model Context Protocol server for AI coding agents |
+| `shiki explain SHK-T001` | Detailed explanation and fix guide for any diagnostic code |
+
+### Checking, Testing, Verification & Profiling
+
+| Command | Purpose |
+| :--- | :--- |
+| `shiki check [PATH]` / `--all` / `--watch` | Type, effect, and contract check (`--all` collects every independent diagnostic) |
+| `shiki check [PATH] --policy policy.json` | Static SQL policy verification for `Db.*` calls (`SHK-I006`, composable with `--all`) |
+| `shiki check [PATH] --profile strict` | Full-program verification & proof certificate checks |
+| `shiki prove [FILE]` | Discharge `requires`/`ensures`/`invariant`/`decreases` contracts with Z3 / cvc5 |
+| `shiki kernel [FILE]` / `shiki model [JSON]` | Dependent equality proof kernel & finite-state model checker |
+| `shiki test [PATH]` | Run `@test` functions (`--filter`, `--failed`, `-u`/`--update-snapshots`, `--watch`, `--timeout-ms`, `--coverage-lcov`, `--junit`, `--no-capture`) |
+| `shiki debug [FILE] --interactive --break LINE` | Interactive step debugger |
+| `shiki bench [FILE]` / `shiki profile [FILE]` | Benchmarking & per-function heap allocation profiling |
+| `shiki compat` / `shiki abi` | Edition 2026 compatibility check & ABI/hash verification |
+
+### Environment Variables
+
+| Variable | Values | Behavior |
+| :--- | :--- | :--- |
+| `SHIKI_BACKTRACE` | `1` / `always` / `full` / `0` / `never` | Control runtime trap (`SHK-R*`) stack backtraces (defaults to TTY-only; works in `run`, `test`, `--watch`, and `--format json`) |
+| `SHIKI_EXCERPT` | `1` / `0` | Force-enable or disable source caret excerpts under diagnostics |
+| `SHIKI_BUILD_CACHE` | absolute path / `off` | Override or disable `--target native` build cache |
+| `SHIKI_REGISTRY` | URL / local path | Default package registry when `--registry` is omitted |
+| `SHIKI_CACHE_DIR` | absolute path | Cache directory for Git dependencies and downloaded archives |
+| `SHIKI_LEAN` | path | Path to the `lean` executable used by Lean-assisted `shiki prove` |
+
+## Multi-Target Execution & Builds
+
+See the [Target & Environment Support Matrix](../../reference/targets/) for per-module compatibility across all 107 stdlib modules.
+
+<Aside type="note" title="Note on Wasm-GC">
+  Shiki emits **linear-memory WASI Preview 1 (`--target wasm`)**, **Wasm Component Model (`--target component`)**, and **Browser Wasm (`--target browser`)**. **`wasm-gc` is not currently supported.**
+</Aside>
+
+<Tabs>
+  <TabItem label="Interpreter (Default)">
+    ```sh
+    shiki run src/main.shiki
+    shiki run src/main.shiki --policy policy.json -- arg1 arg2
+    shiki run --watch src/main.shiki
+    ```
+  </TabItem>
+  <TabItem label="Native AOT">
+    ```sh
+    shiki runtime fetch
+    shiki run src/main.shiki --target native -- arg1 arg2
+    shiki build src/main.shiki --target native -o dist/my-app
+    shiki build src/main.shiki --target native --explain -o dist/my-app
+    ./dist/my-app --policy policy.json -- arg1 arg2
+    ```
+  </TabItem>
+  <TabItem label="WASM (WASI Preview 1)">
+    ```sh
+    rustup target add wasm32-wasip1
+    shiki run src/main.shiki --target wasm
+    shiki build src/main.shiki --target wasm -o dist/my-app.wasm
+    wasmtime run -W max-wasm-stack=8388608 dist/my-app.wasm
+    ```
+  </TabItem>
+  <TabItem label="JavaScript / TypeScript">
+    ```sh
+    shiki run src/main.shiki --target js
+    shiki build src/main.shiki --target js -o dist/app.mjs
+    shiki build src/lib.shiki --target js --bindings typescript -o dist/pkg
+    ```
+  </TabItem>
+  <TabItem label="Browser / Component">
+    ```sh
+    rustup target add wasm32-unknown-unknown
+    shiki build src/lib.shiki --target browser -o dist/web.mjs
+    shiki build src/lib.shiki --target component -o dist/api.component.wasm
+    shiki build src/lib.shiki --target wit -o dist/api.wit
+    ```
+  </TabItem>
+  <TabItem label="Python / Rust / C# FFI & MIR">
+    ```sh
+    shiki build src/lib.shiki --bindings python -o dist/lib.py
+    shiki build src/lib.shiki --bindings rust -o dist/lib.rs
+    shiki build src/lib.shiki --bindings csharp -o dist/lib.cs
+    shiki build src/main.shiki --target mir -o dist/main.mir
+    ```
+  </TabItem>
+</Tabs>
+
+## Runtime Policies (`policy.json`)
+
+Every host capability (`FileSystem`, `Network`, `Database`, `Environment`, `Process`, `Random`, `Serial`, `LLM`) is declared in `effects { ... }` and granted at runtime with least-privilege rules in `--policy policy.json` (unknown fields are rejected with `SHK-I005`):
+
+```json title="policy.json"
+{
+  "files": {
+    "root": "/abs/path/to/data",
+    "allow": ["read", "create"],
+    "temp": "tmp"
+  },
+  "environment": ["APP_ENV", "PORT"],
+  "http_clients": [
+    { "address": "127.0.0.1:8080", "allow": ["127.0.0.1/32"] }
+  ],
+  "random": true
+}
+```
+
+## First End-to-End Example
+
+```shiki
+import std.stats
+
+trait Reportable {
+  fn label(self: Self) -> String
+}
+
+trait Framed {
+  fn framed(self: Self) -> String
+}
+
+impl[T: Reportable] Framed for T {
+  fn framed(self: Self) -> String {
+    "[" + self.label() + "]"
+  }
+}
+
+struct Sample {
+  pub name: String,
+  pub voltage: Quantity[F64, Volt],
+  pub current: Quantity[F64, Ampere],
+}
+
+impl Reportable for Sample {
+  fn label(self: Self) -> String {
+    let power: Quantity[F64, Watt] = self.voltage * self.current
+    self.name + "=" + power.to_string()
+  }
+}
+
+fn main() -> Result[Unit, String] effects { Console } {
+  let s = Sample {
+    name: "cell-A",
+    voltage: Quantity[F64, Volt](3.7),
+    current: Quantity[F64, Ampere](2.0),
+  }
+  let avg = stats.mean([7.2, 7.4, 7.5, 7.3])?
+  println(s.framed())
+  println("mean=" + avg.to_fixed(2).unwrap_or(""))
+  Ok(())
+}
+```
+
+```text title="Output"
+[cell-A=7.4 Watt]
+mean=7.35
+```

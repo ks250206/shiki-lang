@@ -1,6 +1,127 @@
 ---
 import { readFileSync } from 'node:fs'
+interface Props {
+  lang?: 'ja' | 'en'
+}
+const { lang = 'ja' } = Astro.props
+const isEn = lang === 'en'
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/')
+const langPrefix = isEn ? 'en/' : ''
 const example = (name: string) => readFileSync('../examples/' + name + '.shiki', 'utf8')
+const sampleTitlesEn: Record<string, string> = {
+  modules: 'Modules & distance calculation',
+  notebook: 'Notebook · Cells & recalculation',
+  'notebook-plot': 'Notebook · Histogram',
+  hello: 'Hello, Shiki!',
+  resistance: 'Resistance from voltage & current',
+  power: 'Power from voltage & current',
+  cycles: 'Cyclic graph & reachability',
+  precision: 'Integer limits & BF16 rounding',
+  exact: 'BigInt, Rational, Decimal & Interval',
+  text: 'Safe sum from strings',
+  standard: 'Regex, hashes & UUID',
+  exchange: 'Measurement CSV to JSON',
+  dataframe: 'Grouped table aggregation with nulls',
+  readings: 'Generic data types & tuples',
+  traits: 'Traits & area calculation',
+  'dyn-shapes': 'Heterogeneous shapes with dyn Trait',
+  bigfloat: 'Arbitrary-precision BigFloat & rounding',
+  timeseries: 'Time-series calibration & smoothing',
+  'portable-async': 'Async tasks & timeout',
+  generator: 'Lazy square numbers generator',
+  comptime: 'Compile-time evaluation',
+  effects: 'Capturing Console output',
+  price: 'Custom effect handler for pricing',
+  http: 'HTTP routing & 404 response',
+  sampling: 'Seeded random sampling',
+  type_system: 'Associated types & matrix shapes',
+  map: 'Arrays & iterators',
+  collections: 'Map, Set & color counting',
+  contracts: 'Function contracts',
+  neutrality: 'Charge neutrality & invariants',
+  bounds: 'Array bounds & call contracts',
+  typestate: 'Measurement order & affine handles',
+  iterators: 'Short-circuiting search & try_fold',
+  fft: 'Separating two frequencies with FFT',
+  calibration: 'Estimating resistance via linear fit',
+  autodiff: 'Learning resistance with autodiff',
+  'tensor-grad': 'Differentiating matrix multiplication',
+  neural: '2-layer neural network for XOR',
+  numerics: 'Interpolation, integration, ODE & sparse',
+  battery: 'Battery capacity & energy',
+  ndarray: 'N-D array transpose & slicing',
+  classification: 'Regression & cross-validation',
+  curvature: 'Second derivative & Hessian-vector product',
+  multivariate: 'Multivariate regression & classification',
+  portable: 'Portable images, calendar & codecs',
+  formats: 'Typed TOML & YAML codecs',
+  daylight: 'Date/time & DST boundaries',
+  localization: 'Bilingual measurement reports',
+  images: 'Converting images to tensors',
+  plot: 'Plotting measurement data',
+  verified: 'Loop invariants & termination',
+  complex: 'Unit-checked complex impedance',
+  science: 'Physical units, matmul & CSV',
+  strict: 'Matrix theorem & contracts (check only)',
+  kernel: 'Natural number equality proof',
+  holes: 'Filling typed holes',
+  error: 'Fixing a type error',
+}
+const L = isEn
+  ? {
+      modeGroup: 'Execution mode',
+      program: 'Program',
+      lesson: 'Read the guide for this example ↗',
+      samplesLabel: 'Sample',
+      reset: 'Reset sample',
+      fmt: 'Format',
+      check: 'Check',
+      run: 'Run',
+      stop: 'Stop',
+      bookHelp: 'Each zero-argument function is a cell. Cells using Console require approval after recalculation. Unchanged cells are cached across runs. ',
+      bookGuide: 'Notebook guide',
+      sourceAria: 'Source code',
+      filesAria: 'Files',
+      outputAria: 'Output',
+      outputHeading: 'Output',
+      idle: 'Idle',
+      holePlaceholder: 'Enter replacement expression',
+      holeSubmit: 'Insert & type-check',
+      localNote: 'Code executes locally in your browser via WebAssembly — nothing is uploaded.',
+      runShortcut: ' to run',
+      envSummary: 'Runtime environment & limits',
+      envP1: 'Runs the same Shiki compiler & interpreter in WebAssembly. Checks main.shiki and its local imports. Programs have a 3s timeout and 64 KiB source/output limit; Notebooks have a 10s timeout, 512 KiB total source, and 2 MiB cell output limit (64 MiB Wasm memory). Equality proofs work in browser; LSP and Z3 verification require the local CLI.',
+      envP2: 'Format (Shift + Alt + F) formats the active file. Undo with Ctrl / ⌘ + Z. Press Ctrl + Space for keyword and type completions.',
+      envP3: 'Edits persist while switching samples; reloading the page resets everything.',
+      noscript: 'JavaScript and WebAssembly are required to run the Playground.',
+    }
+  : {
+      modeGroup: '実行形式',
+      program: 'プログラム',
+      lesson: 'この例の解説を読む ↗',
+      samplesLabel: 'サンプル',
+      reset: 'サンプルを元に戻す',
+      fmt: '整形',
+      check: '型検査',
+      run: '実行',
+      stop: '停止',
+      bookHelp: '引数のない関数が 1 つのセルです。Console を使うセルは再計算後にチェックを入れて出力を許可してください。編集後に「再計算」を押すと、変更のない結果は再利用されます。',
+      bookGuide: 'Notebook の使い方',
+      sourceAria: 'ソースコード',
+      filesAria: 'ファイル',
+      outputAria: '出力',
+      outputHeading: '実行結果',
+      idle: '待機中',
+      holePlaceholder: '補う式を入力',
+      holeSubmit: '式を入れて型検査',
+      localNote: 'コードはブラウザ内で処理され、外部に送信されません。',
+      runShortcut: ' で実行',
+      envSummary: '実行環境と制限',
+      envP1: 'CLI と同じ開発版の処理系を WebAssembly で実行します。main.shiki とその依存ファイルを型検査します。プログラムは最長 3 秒、ソースと出力は各 64 KiB までです。Notebook は最長 10 秒、ソースは合計 512 KiB、セルの応答は合計 2 MiB までです。Wasm メモリはどちらも 64 MiB です。自然数の等式の証明を検査できます。LSP と Z3 による検証にはローカルの CLI が必要です。',
+      envP2: '「整形」（Shift + Alt + F）は開いているファイルにだけ適用されます。Ctrl / ⌘ + Z で元に戻せます。Ctrl + Space でキーワードや組み込み型の候補を表示します。',
+      envP3: 'サンプルを切り替えても編集内容は残ります。ページを再読み込みするとすべて初期状態に戻ります。',
+      noscript: '実行には JavaScript と WebAssembly が必要です。',
+    }
 const samples = [
   ['modules', 'モジュールと距離の計算', 'next/modules', {
     'main.shiki': example('modules/main'),
@@ -84,36 +205,36 @@ const samples = [
 ---
 <div class="not-content playground" data-samples={JSON.stringify(samples)}>
   <div class="intro">
-    <div class="modes" role="group" aria-label="実行形式">
-      <button id="program-mode" aria-pressed="true">プログラム</button>
+    <div class="modes" role="group" aria-label={L.modeGroup}>
+      <button id="program-mode" aria-pressed="true">{L.program}</button>
       <button id="book-mode" aria-pressed="false">Notebook</button>
     </div>
-    <a id="lesson" href={import.meta.env.BASE_URL + 'next/modules/'}>この例の解説を読む ↗</a>
+    <a id="lesson" href={`${base}${langPrefix}next/modules/`}>{L.lesson}</a>
   </div>
   <div class="toolbar">
-    <label for="samples">サンプル</label>
-    <select id="samples">{samples.map(([key, title]) => <option value={key}>{title}</option>)}</select>
-    <button id="reset" title="サンプルを元に戻す" aria-label="サンプルを元に戻す">
+    <label for="samples">{L.samplesLabel}</label>
+    <select id="samples">{samples.map(([key, title]) => <option value={key}>{isEn ? (sampleTitlesEn[key] || title) : title}</option>)}</select>
+    <button id="reset" title={L.reset} aria-label={L.reset}>
       <svg viewBox="0 0 24 24"><path d="M3 4v6h6M3.4 10a9 9 0 1 1 2 8"/></svg>
     </button>
     <div class="actions">
-      <button id="fmt" title="Shift + Alt + F"><svg viewBox="0 0 24 24"><path d="M3 5h18M7 10h10M7 15h13M3 20h12"/></svg>整形</button>
-      <button id="check"><svg viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg>型検査</button>
-      <button id="run" title="Ctrl / ⌘ + Enter"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M6 4v16l13-8z"/></svg><span id="run-label">実行</span></button>
-      <button id="stop" hidden><svg viewBox="0 0 24 24"><path fill="currentColor" d="M6 6h12v12H6z"/></svg>停止</button>
+      <button id="fmt" title="Shift + Alt + F"><svg viewBox="0 0 24 24"><path d="M3 5h18M7 10h10M7 15h13M3 20h12"/></svg>{L.fmt}</button>
+      <button id="check"><svg viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg>{L.check}</button>
+      <button id="run" title="Ctrl / ⌘ + Enter"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M6 4v16l13-8z"/></svg><span id="run-label">{L.run}</span></button>
+      <button id="stop" hidden><svg viewBox="0 0 24 24"><path fill="currentColor" d="M6 6h12v12H6z"/></svg>{L.stop}</button>
     </div>
   </div>
-  <p id="book-help" hidden>引数のない関数が 1 つのセルです。Console を使うセルは再計算後にチェックを入れて出力を許可してください。編集後に「再計算」を押すと、変更のない結果は再利用されます。<a href={import.meta.env.BASE_URL + 'guide/notebook/'}>Notebook の使い方</a></p>
+  <p id="book-help" hidden>{L.bookHelp}<a href={`${base}${langPrefix}guide/notebook/`}>{L.bookGuide}</a></p>
   <div class="workspace">
-    <section class="code" aria-label="ソースコード">
-      <div class="bar" id="files" aria-label="ファイル"></div>
+    <section class="code" aria-label={L.sourceAria}>
+      <div class="bar" id="files" aria-label={L.filesAria}></div>
       <div id="editor"></div>
     </section>
-    <section class="output" aria-label="出力">
+    <section class="output" aria-label={L.outputAria}>
       <div class="bar">
         <svg viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9-1h7"/></svg>
-        <strong>実行結果</strong>
-        <span id="status" role="status">待機中</span>
+        <strong>{L.outputHeading}</strong>
+        <span id="status" role="status">{L.idle}</span>
       </div>
       <div id="book-output" aria-live="polite"></div>
       <div id="chart-output"></div>
@@ -121,22 +242,22 @@ const samples = [
       <button id="jump" hidden></button>
       <form id="fill-hole" hidden>
         <label for="replacement" id="expected"></label>
-        <input id="replacement" required placeholder="補う式を入力" autocomplete="off" />
-        <button type="submit">式を入れて型検査</button>
+        <input id="replacement" required placeholder={L.holePlaceholder} autocomplete="off" />
+        <button type="submit">{L.holeSubmit}</button>
       </form>
     </section>
   </div>
   <div class="footnote">
-    <span>コードはブラウザ内で処理され、外部に送信されません。</span>
-    <span><kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Enter</kbd> で実行</span>
+    <span>{L.localNote}</span>
+    <span><kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Enter</kbd>{L.runShortcut}</span>
   </div>
   <details>
-    <summary>実行環境と制限</summary>
-    <p>CLI と同じ開発版の処理系を WebAssembly で実行します。main.shiki とその依存ファイルを型検査します。プログラムは最長 3 秒、ソースと出力は各 64 KiB までです。Notebook は最長 10 秒、ソースは合計 512 KiB、セルの応答は合計 2 MiB までです。Wasm メモリはどちらも 64 MiB です。自然数の等式の証明を検査できます。LSP と Z3 による検証にはローカルの CLI が必要です。</p>
-    <p>「整形」（Shift + Alt + F）は開いているファイルにだけ適用されます。Ctrl / ⌘ + Z で元に戻せます。Ctrl + Space でキーワードや組み込み型の候補を表示します。</p>
-    <p>サンプルを切り替えても編集内容は残ります。ページを再読み込みするとすべて初期状態に戻ります。</p>
+    <summary>{L.envSummary}</summary>
+    <p>{L.envP1}</p>
+    <p>{L.envP2}</p>
+    <p>{L.envP3}</p>
   </details>
-  <noscript>実行には JavaScript と WebAssembly が必要です。</noscript>
+  <noscript>{L.noscript}</noscript>
 </div>
 
 <script>

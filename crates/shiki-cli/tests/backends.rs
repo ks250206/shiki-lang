@@ -604,15 +604,33 @@ fn native_lowering_requires_a_closed_checked_program() {
         )),
         None
     );
+    // Impl methods, iterator chains, options, results, matches, maps and
+    // sets stay direct (ADR 0217), as do three of the lead benchmarks.
+    for program in [
+        include_str!("../../../tests/conformance/direct-methods-collections.shiki"),
+        DIRECT_STRUCT_METHODS,
+        DIRECT_ITERATORS,
+        DIRECT_MAPS,
+    ] {
+        assert_eq!(explain(program), None, "{program}");
+    }
     assert_eq!(
         explain(
             "fn adder(k: F64) -> fn(F64) -> F64 { fn(x: F64) { x + k } }\nfn main() effects { Console } { let f = adder(1.0); println(f(2.0)) }"
         ),
         Some(("adder".into(), "the return type fn(F64) -> F64".into()))
     );
+    // Arrays, tuples, structs, options and maps print on the direct path
+    // (ADR 0217); a Soa does not.
     assert_eq!(
         explain("fn main() effects { Console } { println([1, 2]) }"),
-        Some(("println([1, 2])".into(), "the call to 'println'".into()))
+        None
+    );
+    assert_eq!(
+        explain(
+            "struct P { x: Int }\nfn main() effects { Console } { let s: Soa[P] = Soa.new()\nprintln(s) }"
+        ),
+        Some(("println(s)".into(), "the call to 'println'".into()))
     );
     // Closures named like builtins stay direct and call the closure; the
     // differential test below checks what they print.
@@ -646,20 +664,111 @@ fn native_lowering_requires_a_closed_checked_program() {
         explain(&UNREACHABLE_RUNTIME_ONLY.replace("println(1)", "for x in pair(1) { println(x) }")),
         Some(("pair".into(), "generators and async functions".into()))
     );
+    // Nested arrays are direct values (ADR 0217); enums are not.
     assert_eq!(
         explain(
             "fn first(xs: Array[Array[Int]]) -> Int { xs[0][0] } fn main() { let _ = first([[1]]) }"
         ),
-        Some(("xs".into(), "a parameter of type Array[Array[Int]]".into()))
+        None
+    );
+    assert_eq!(
+        explain("enum E { A, B }\nfn first(e: E) -> Int { 0 } fn main() { let _ = first(E.A) }"),
+        Some(("e".into(), "a parameter of type E".into()))
     );
     for program in [
         "fn positive(n:Int) -> Int requires n>0\n { n } fn main() { let _ = positive(0) }",
-        "fn main() { let a = [[1], [2]]; assert a[1][0] == 2 }",
+        "fn main() { let mut a = [[1], [2]]; a[1][0] = 3; assert a[1][0] == 3 }",
         "fn main() { let mut x = 3; while x > 0 invariant x >= 0\n { x -= 1 } }",
-        "fn main() effects { Console } { println([1,2]) }",
+        "enum E { A, B }\nfn main() effects { Console } { println(E.A) }",
     ] {
         let (fallback, optimize) = source(program);
         assert!(fallback.contains("mod science") && !optimize, "{program}");
+    }
+}
+
+const DIRECT_STRUCT_METHODS: &str = r#"struct P { x: F64, y: F64, vx: F64, vy: F64 }
+impl P {
+  fn step(self: Self, dt: F64) -> P { P { x: self.x + self.vx * dt, y: self.y + self.vy * dt, ..self } }
+  fn energy(self: Self) -> F64 { 0.5 * (self.vx * self.vx + self.vy * self.vy) }
+}
+fn main() effects { Console } {
+  let mut ps: Array[P] = []
+  for i in 0..<100 { ps = ps.push(P { x: i.to_f64(), y: 0.0, vx: 1.0, vy: (i % 7).to_f64() }) }
+  for t in 0..<30 {
+    for i in 0..<ps.len() { ps[i] = ps[i].step(0.01) }
+  }
+  let mut e = 0.0
+  for p in ps { e += p.energy() }
+  println((ps[10].x, e))
+}"#;
+
+const DIRECT_ITERATORS: &str = r#"fn main() effects { Console } {
+  let xs = (0..<1000).collect()
+  let a = xs.iter().map(fn(x) { x * 3 }).filter(fn(x) { x % 2 == 0 }).fold(0, fn(acc, x) { (acc + x) % 1000003 })
+  let b = xs.iter().map(fn(x) { x + 1 }).filter(fn(x) { x % 5 == 0 }).count()
+  let sorted = xs.iter().map(fn(x) { (x * 7919) % 100003 }).collect().sorted()
+  println((a, b, sorted[500]))
+}"#;
+
+const DIRECT_MAPS: &str = r#"fn main() effects { Console } {
+  let mut m: Map[Int, Int] = Map.new()
+  for i in 0..<2000 {
+    m = m.insert(i * 31 % 1009, i)
+  }
+  let mut hits = 0
+  for i in 0..<2000 {
+    match m.get(i) {
+      Some(v) => { hits += v % 3 },
+      None => {}
+    }
+  }
+  let mut s: Set[String] = Set.new()
+  for i in 0..<500 { s = s.insert(format("k{}", i % 200)) }
+  println((m.len(), hits, s.len()))
+}"#;
+
+/// Traps inside impl methods, iterator callbacks, options, results and
+/// map lookups on the direct path have the interpreter's codes, messages
+/// and positions on native and WASM (ADR 0217).
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn direct_path_traps_agree_on_native_and_wasm() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("traps.shiki");
+    let file = file.to_str().unwrap();
+    let head = "struct C { n: Int }\nimpl C {\n  fn down(self: Self, k: Int) -> Int { if k == 0 { 0 } else { 1 + self.down(k - 1) } }\n  fn add(self: Self, k: Int) -> C { C { n: self.n + k, ..self } }\n}\nfn parse(s: String) -> Result[Int, String] { if s == \"1\" { Ok(1) } else { Err(format(\"bad {}\", s)) } }\nfn deep(k: Int) -> Int { if k == 0 { 0 } else { [k].iter().map(fn(x) { deep(x - 1) + 1 }).sum() } }\n";
+    for body in [
+        "println(C { n: 1 }.down(9990))",
+        "println(C { n: 1 }.down(20000))",
+        "println(C { n: Int.MAX }.add(1))",
+        "println(deep(20000))",
+        "println([1, Int.MAX].iter().map(fn(x) { x + 1 }).collect())",
+        "println([Int.MAX, 1].iter().sum())",
+        "println((Int.MIN..=Int.MAX).count())",
+        "let n = 0 - 2\n  println([1, 2].iter().take(n).count())",
+        "let o: Option[Int] = None\n  println(o.unwrap())",
+        "println(parse(\"x\").unwrap())",
+        "println(parse(\"éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\").unwrap())",
+        "println(parse(\"x\").expect(\"no number\"))",
+        "let m: Map[String, Int] = Map.new()\n  println(m.get(\"k\").unwrap())",
+    ] {
+        let source = format!("{head}fn main() effects {{ Console }} {{\n  {body}\n}}\n");
+        let program = shiki_syntax::parse(&source).unwrap();
+        let checked = shiki_interpreter::check(&program).unwrap();
+        assert_eq!(checked.explain_native().unwrap(), None, "{source}");
+        fs::write(file, &source).unwrap();
+        let run = |target| cli(&["run", file, "--target", target, "--format", "json"]);
+        let reference = run("interpreter");
+        for target in ["native", "wasm"] {
+            let out = run(target);
+            assert_eq!(
+                out.status.code(),
+                reference.status.code(),
+                "{target} {source}"
+            );
+            assert_eq!(out.stdout, reference.stdout, "{target} {source}");
+            assert_eq!(out.stderr, reference.stderr, "{target} {source}");
+        }
     }
 }
 
@@ -753,6 +862,117 @@ fn task_groups_stream_output_in_argument_order() {
         assert_eq!(
             seen,
             "start\n(\"q\", \"done\")\n(\"a\", 0)\n(\"a\", 1)\n(\"a\", 2)\n(\"b\", 0)\n(\"b\", 1)\n[1, 3, 2]\n",
+            "{target}"
+        );
+    }
+}
+
+/// Functions that only an operator, a `Display` hook, a codec, a method, a
+/// closure, a function value or a `for` loop reaches, and two that nothing
+/// reaches (ADR 0211).
+const REACHED: &str = r#"struct Money { cents: Int }
+impl Add for Money {
+  type Output = Money
+  fn add(self: Money, other: Money) -> Money { Money { cents: sum_cents(self.cents, other.cents) } }
+}
+impl Display for Money { fn to_string(self: Self) -> String { label(self.cents) } }
+struct Retry { @serde(default = fallback_retries) retries: Int }
+enum Shape { Dot, Square(Int) }
+impl Shape { fn area(self: Self) -> Int { match self { Shape.Dot => 0, Shape.Square(n) => square(n) } } }
+fn sum_cents(a: Int, b: Int) -> Int { a + b }
+fn label(n: Int) -> String { "$" + n.to_string() }
+fn fallback_retries() -> Int { 3 }
+fn square(n: Int) -> Int { n * n }
+fn double(x: Int) -> Int { x * 2 }
+fn closure_only(x: Int) -> Int { x + 100 }
+generator fn upto(n: Int) -> Iterator[Int] {
+  let mut i = 0
+  while i < n {
+    yield i
+    i += 1
+  }
+}
+fn never_called() -> String { "UNREACHED_MARKER" }
+fn never_called_either(n: Int) -> Int { never_called().len() + n }
+fn main() effects { Console } {
+  println(Money { cents: 5 } + Money { cents: 7 })
+  let r: Result[Retry, String] = Json.decode("{}")
+  match r {
+    Ok(v) => println(v.retries),
+    Err(e) => println(e),
+  }
+  println(Shape.Square(4).area())
+  println([1, 2, 3].iter().map(double).collect())
+  let f = fn(x: Int) { closure_only(x) }
+  println(f(1))
+  for i in upto(3) { println(i) }
+}
+"#;
+
+const REACHED_OUTPUT: &str = "$12\n3\n16\n[2, 4, 6]\n101\n0\n1\n2\n";
+
+#[test]
+fn only_reachable_functions_are_lowered() {
+    let program = shiki_syntax::parse(REACHED).unwrap();
+    let checked = shiki_interpreter::check(&program).unwrap();
+    let (native, _) = checked.lower_native().unwrap();
+    let (wasm, _) = checked.lower_wasm_located("").unwrap();
+    for code in [&native, &wasm] {
+        assert!(!code.contains("UNREACHED_MARKER"));
+        assert!(!code.contains("\"never_called"));
+        for name in [
+            "sum_cents",
+            "label",
+            "fallback_retries",
+            "square",
+            "double",
+            "closure_only",
+            "upto",
+        ] {
+            assert!(code.contains(&format!("\"{name}\"")), "{name}");
+        }
+    }
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("reach.shiki");
+    fs::write(&file, REACHED).unwrap();
+    let js = dir.path().join("reach.mjs");
+    let out = cli(&[
+        "build",
+        file.to_str().unwrap(),
+        "--target",
+        "js",
+        "-o",
+        js.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let js = fs::read_to_string(js).unwrap();
+    assert!(!js.contains("UNREACHED_MARKER"));
+    assert!(js.contains("\"$\""));
+    let out = cli(&["run", file.to_str().unwrap()]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), REACHED_OUTPUT);
+    // A function that nothing reaches may use what the target lacks.
+    fs::write(
+        &file,
+        "extern \"C\" fn twice(n: Int) -> Int effects { Unsafe }\nasync fn never() -> Result[Int, String] effects { Async, Unsafe } { await twice(21) }\nfn main() effects { Console } { println(1) }\n",
+    )
+    .unwrap();
+    let out = cli(&["run", file.to_str().unwrap(), "--target", "js"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"1\n");
+}
+
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn reachable_functions_run_on_every_target() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("reach.shiki");
+    fs::write(&file, REACHED).unwrap();
+    for target in ["js", "native", "wasm"] {
+        let out = cli(&["run", file.to_str().unwrap(), "--target", target]);
+        assert!(out.status.success(), "{target} {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            REACHED_OUTPUT,
             "{target}"
         );
     }
@@ -1055,6 +1275,17 @@ fn sorting_helpers_agree_on_every_target() {
     }
 }
 
+/// `source` with a call of a generic function at the end of `main`, which
+/// keeps the program on the full runtime (the direct path has no generic
+/// functions).
+fn on_full_runtime(source: &str) -> String {
+    let end = source.trim_end().rfind('}').unwrap();
+    format!(
+        "{}  println(full_runtime_id(0))\n}}\nfn full_runtime_id[T](x: T) -> T {{ x }}\n",
+        &source[..end]
+    )
+}
+
 const COLLECTIONS: [&str; 4] = [
     include_str!("../../../benchmarks/collections/map_accumulate.shiki"),
     include_str!("../../../benchmarks/collections/map_remove.shiki"),
@@ -1084,7 +1315,30 @@ fn native_map_and_set_self_updates_lower_in_place() {
         ],
         &[".map_insert_in_place(k,v,", ".map_remove_in_place(arg,"],
     ]) {
+        let code = lower(&on_full_runtime(source));
+        for call in calls {
+            assert!(code.contains(call), "{call} in {source}");
+        }
+    }
+    // The direct path updates the map or set (`m` is `v6d`, `s` is `v73`)
+    // through its own reference (ADR 0217).
+    for (source, calls) in COLLECTIONS.iter().zip([
+        &["Rc::make_mut(&mut v6d).insert(x0,x1)"][..],
+        &[
+            "Rc::make_mut(&mut v6d).insert(x0,x1)",
+            "Rc::make_mut(&mut v6d).remove(&x0)",
+        ],
+        &[
+            "Rc::make_mut(&mut v73).insert(x0)",
+            "Rc::make_mut(&mut v73).remove(&x0)",
+        ],
+        &[
+            "Rc::make_mut(&mut v6d).insert(x0,x1)",
+            "Rc::make_mut(&mut v6d).remove(&x0)",
+        ],
+    ]) {
         let code = lower(source);
+        assert!(!code.contains("mod science"), "{source}");
         for call in calls {
             assert!(code.contains(call), "{call} in {source}");
         }
@@ -1146,7 +1400,7 @@ fn native_lowering_moves_last_uses_of_plain_data() {
             .lower_native()
             .unwrap()
     };
-    let (full, _) = lower(
+    let (full, _) = lower(&on_full_runtime(
         r#"struct Bag { items: Array[Int] }
         fn grown(xs: Array[Int]) -> Array[Int] { xs.push(1) }
         fn main() effects { Console } {
@@ -1157,7 +1411,7 @@ fn native_lowering_moves_last_uses_of_plain_data() {
           b.items = b.items.push(3)
           println(b)
         }"#,
-    );
+    ));
     assert!(full.contains("std::mem::replace(&mut v7873,UNIT)"));
     assert!(full.contains("method(v7873.clone(),\"push\""));
     assert!(full.contains("std::mem::replace(&mut v7973,UNIT)"));
@@ -1304,7 +1558,17 @@ fn native_map_and_set_self_updates_match_the_interpreter() {
       println(all.contains(8) && !s.contains(8) && s.contains(7))
       println(s.len() * 100 + all.len())
     }"#;
-    for source in COLLECTIONS.iter().chain([&snapshots]) {
+    let full: Vec<String> = COLLECTIONS
+        .iter()
+        .chain([&snapshots])
+        .map(|s| on_full_runtime(s))
+        .collect();
+    for source in COLLECTIONS
+        .iter()
+        .chain([&snapshots])
+        .copied()
+        .chain(full.iter().map(String::as_str))
+    {
         fs::write(&file, source).unwrap();
         let run = |target| cli(&["run", file.to_str().unwrap(), "--target", target]);
         let reference = run("interpreter");
@@ -2125,22 +2389,40 @@ fn wasm_runner_writes_large_output_and_locates_stack_exhaustion() {
     assert!(wasm.status.success(), "{wasm:?}");
     assert!(wasm.stdout.len() > 1 << 20);
     assert_eq!(wasm.stdout, reference.stdout);
-    // A deep value shown at the bottom of a deep recursion needs more
-    // linear-memory stack than the module has.
-    let deep = dir.path().join("deep.shiki");
-    fs::write(
-        &deep,
-        "enum L { Nil, Cons(Int, L) }\nfn build(n: Int) -> L {\n  let mut l = L.Nil\n  for i in 0..<n { l = L.Cons(i, l) }\n  l\n}\nfn rec(n: Int, l: L) -> Int { if n == 0 { l.to_string().len() } else { rec(n - 1, l) } }\nfn main() effects { Console } {\n  println(rec(9990, build(9990)))\n}\n",
-    )
-    .unwrap();
-    let wasm = run(&deep, "wasm");
-    assert_eq!(wasm.status.code(), Some(1), "{wasm:?}");
-    let stderr = String::from_utf8_lossy(&wasm.stderr);
-    assert!(
-        stderr.contains("deep.shiki:7:4: error[SHK-R005]: call depth limit exceeded"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("SHK-B002"), "{stderr}");
+    // A function with many locals takes more linear-memory stack per call
+    // than 9,000 calls leave, with or without the runtime library: the
+    // program's own part is not optimized (ADR 0220).
+    let mut heavy = String::from("fn heavy(n: Int, k: Int) -> Int {\n  if n == 0 { return k }\n");
+    for i in 0..150 {
+        heavy.push_str(&match i % 3 {
+            0 => format!("  let v{i} = [k, {i}].len() + k * {i}\n"),
+            1 => format!(
+                "  let v{i} = if k > {i} {{ k - {i} }} else {{ match k % 3 {{ 0 => k, _ => {i} }} }}\n"
+            ),
+            _ => format!("  let v{i} = format(\"{{}}\", k + {i}).len()\n"),
+        });
+    }
+    heavy.push_str("  heavy(n - 1, (v0 + v1 + v2 + v149) % 7) + 3\n}\n");
+    heavy.push_str("fn main() effects { Console } {\n  println(heavy(9000, 1))\n}\n");
+    let deep = dir.path().join("heavy.shiki");
+    fs::write(&deep, heavy).unwrap();
+    for cache in [None, Some("off")] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        if let Some(cache) = cache {
+            command.env("SHIKI_BUILD_CACHE", cache);
+        }
+        let wasm = command
+            .args(["run", deep.to_str().unwrap(), "--target", "wasm"])
+            .output()
+            .unwrap();
+        assert_eq!(wasm.status.code(), Some(1), "{wasm:?}");
+        let stderr = String::from_utf8_lossy(&wasm.stderr);
+        assert!(
+            stderr.contains("heavy.shiki:1:4: error[SHK-R005]: call depth limit exceeded"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("SHK-B002"), "{stderr}");
+    }
 }
 
 /// A WASI module has the interpreter's call depth limit (10,000) on both the
@@ -2481,6 +2763,269 @@ fn native_file_access_matches_the_interpreter() {
             "error[SHK-B001]: Fs.write_text requires the native interpreter or --target native"
         ),
         "{stderr}"
+    );
+}
+
+/// Full-runtime programs for the runtime library tests (ADR 0220): an enum
+/// built and walked by recursion, and string methods.
+const LINKED_ADT: &str = "enum Expr { Num(Int), Add(Expr, Expr), Neg(Expr) }
+fn build(d: Int) -> Expr {
+  if d == 0 { Expr.Num(1) } else if d % 3 == 0 { Expr.Neg(build(d - 1)) } else { Expr.Add(build(d - 1), Expr.Num(d)) }
+}
+fn eval(e: Expr) -> Int {
+  match e { Expr.Num(n) => n, Expr.Add(a, b) => eval(a) + eval(b), Expr.Neg(a) => 0 - eval(a) }
+}
+fn main() effects { Console } {
+  println(eval(build(40)))
+}
+";
+const LINKED_STRINGS: &str = "fn main() effects { Console } {
+  let words = \"alpha,beta,gamma\".split(\",\")
+  println((words.len(), words.join(\"-\").to_upper(), \"x\".repeat(3)))
+}
+";
+/// Unbounded recursion, and a deep value walked at the bottom of a deep
+/// recursion (ADR 0117, 0159).
+const LINKED_DEPTH: &str = "enum L { Nil, Cons(Int, L) }
+fn build(n: Int) -> L { if n == 0 { L.Nil } else { L.Cons(n, build(n - 1)) } }
+fn len(l: L) -> Int { match l { L.Nil => 0, L.Cons(_, rest) => 1 + len(rest) } }
+fn down(m: Map[Int, Int], n: Int) -> Int { 1 + down(m, n + 1) }
+fn main() effects { Console } {
+  let l = build(9990)
+  println(len(l))
+  println(l == l)
+  println(format(\"{}\", l).len())
+  println(down(Map.new(), 0))
+}
+";
+
+/// The library entry of a cache directory, `runtime-v1/<key>`.
+fn library_entries(cache: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = fs::read_dir(cache.join("runtime-v1")) else {
+        return Vec::new();
+    };
+    entries
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+fn with_cache(cache: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .env("SHIKI_BUILD_CACHE", cache)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// A full-runtime program links the optimized runtime library: it is built
+/// once into the build cache and reused, used only while its hash matches
+/// and its directories are private, and never needed. Every build prints
+/// the same output as the single-crate build (ADR 0220). Builds are
+/// reproducible, so equal bytes tell which way a program was built.
+#[cfg(unix)]
+#[test]
+#[ignore = "requires rustc and builds the runtime library (run in CI)"]
+fn native_programs_link_the_cached_runtime_library() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let write = |name: &str, source: &str| {
+        let path = dir.path().join(name);
+        fs::write(&path, source).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let adt = write("adt.shiki", LINKED_ADT);
+    let strings = write("strings.shiki", LINKED_STRINGS);
+    let build = |cache: &Path, source: &str, out: &str| {
+        let out = dir.path().join(out);
+        let result = with_cache(
+            cache,
+            &[
+                "build",
+                source,
+                "--target",
+                "native",
+                "-o",
+                out.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let run = Command::new(&out).output().unwrap();
+        assert!(run.status.success(), "{run:?}");
+        (fs::read(&out).unwrap(), run.stdout)
+    };
+    let (single, expected) = build(Path::new("off"), &adt, "single");
+    let reference = cli(&["run", &adt, "--target", "interpreter"]);
+    assert_eq!(expected, reference.stdout);
+
+    // The first build builds the library, the next ones reuse it.
+    let (linked, output) = build(&cache, &adt, "linked");
+    assert_eq!(output, expected);
+    assert_ne!(linked, single, "the program did not link the library");
+    let [entry] = library_entries(&cache).try_into().unwrap();
+    let root = cache.join("runtime-v1");
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&root), mode(&entry)), (0o700, 0o700));
+    let library = entry.join("libshiki_runtime.rlib");
+    let original = fs::read(&library).unwrap();
+    let digest = format!("{:x}\n", Sha256::digest(&original));
+    assert_eq!(fs::read_to_string(entry.join("sha256")).unwrap(), digest);
+    let built = fs::metadata(&library).unwrap().modified().unwrap();
+    let (_, output) = build(&cache, &strings, "strings");
+    let reference = cli(&["run", &strings, "--target", "interpreter"]);
+    assert_eq!(output, reference.stdout);
+    assert_eq!(build(&cache, &adt, "again").0, linked);
+    assert_eq!(fs::metadata(&library).unwrap().modified().unwrap(), built);
+    assert_eq!(library_entries(&cache).len(), 1);
+
+    // A library whose bytes do not match the recorded hash is never linked.
+    // A recent failed build stops the rebuild, which leaves the single-crate
+    // build; without it the library is rebuilt.
+    let mut bytes = original.clone();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x55;
+    fs::write(&library, &bytes).unwrap();
+    let key = entry.file_name().unwrap().to_str().unwrap().to_owned();
+    let failed = root.join(format!("{key}.failed"));
+    fs::write(&failed, "").unwrap();
+    assert_eq!(
+        build(&cache, &adt, "tampered"),
+        (single.clone(), expected.clone())
+    );
+    fs::remove_file(&failed).unwrap();
+    assert_eq!(
+        build(&cache, &adt, "rebuilt"),
+        (linked.clone(), expected.clone())
+    );
+    assert_eq!(fs::read(&library).unwrap(), original);
+    assert_eq!(fs::read_to_string(entry.join("sha256")).unwrap(), digest);
+
+    // A cache directory that others can write is never used. A library
+    // directory that others can write is replaced.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(
+        build(&cache, &adt, "shared"),
+        (single.clone(), expected.clone())
+    );
+    assert_eq!(mode(&root), 0o777);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&entry, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(
+        build(&cache, &adt, "replaced"),
+        (linked.clone(), expected.clone())
+    );
+    assert_eq!(mode(&entry), 0o700);
+
+    // Depth limits and stack guards trap the same way with the library.
+    let depth = write("depth.shiki", LINKED_DEPTH);
+    let run = |cache: &Path| with_cache(cache, &["run", &depth, "--target", "native"]);
+    let linked = run(&cache);
+    let single = run(Path::new("off"));
+    assert_eq!(linked.status.code(), Some(1));
+    assert_eq!(linked.stdout, single.stdout);
+    assert_eq!(linked.stderr, single.stderr);
+    let stderr = String::from_utf8_lossy(&linked.stderr);
+    assert!(
+        stderr.contains("depth.shiki:4:4: error[SHK-R005]: call depth limit exceeded"),
+        "{stderr}"
+    );
+    let reference = cli(&["run", &depth, "--target", "interpreter"]);
+    assert_eq!(linked.stdout, reference.stdout);
+    assert_eq!(linked.stderr, reference.stderr);
+}
+
+/// Parallel WASM builds on an empty cache all succeed with the same output:
+/// one builds the library while the others build a single crate. The
+/// library then keeps the depth limits of the module (ADR 0153, 0220).
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn parallel_wasm_builds_share_one_runtime_library() {
+    let dir = tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let adt = dir.path().join("adt.shiki");
+    fs::write(&adt, LINKED_ADT).unwrap();
+    let adt = adt.to_str().unwrap();
+    let reference = cli(&["run", adt, "--target", "interpreter"]);
+    let outputs: Vec<Output> = std::thread::scope(|s| {
+        let runs: Vec<_> = (0..4)
+            .map(|_| s.spawn(|| with_cache(&cache, &["run", adt, "--target", "wasm"])))
+            .collect();
+        runs.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    for out in &outputs {
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, reference.stdout);
+    }
+    let [entry] = library_entries(&cache).try_into().unwrap();
+    let library = entry.join("libshiki_runtime.rlib");
+    let built = fs::metadata(&library).unwrap().modified().unwrap();
+    let build = |cache: &Path, out: &str| {
+        let out = dir.path().join(out);
+        let result = with_cache(
+            cache,
+            &[
+                "build",
+                adt,
+                "--target",
+                "wasm",
+                "-o",
+                out.to_str().unwrap(),
+            ],
+        );
+        assert!(result.status.success(), "{result:?}");
+        fs::read(out).unwrap()
+    };
+    assert_ne!(
+        build(&cache, "linked.wasm"),
+        build(Path::new("off"), "single.wasm")
+    );
+    assert_eq!(fs::metadata(&library).unwrap().modified().unwrap(), built);
+
+    let depth = dir.path().join("depth.shiki");
+    fs::write(&depth, LINKED_DEPTH).unwrap();
+    let run =
+        |cache: &Path| with_cache(cache, &["run", depth.to_str().unwrap(), "--target", "wasm"]);
+    let linked = run(&cache);
+    let single = run(Path::new("off"));
+    assert_eq!(linked.status.code(), Some(1));
+    assert_eq!(linked.stdout, single.stdout);
+    assert_eq!(linked.stderr, single.stderr);
+    assert!(
+        String::from_utf8_lossy(&linked.stderr)
+            .contains("error[SHK-R005]: call depth limit exceeded"),
+        "{linked:?}"
+    );
+
+    // Showing a deep value at the bottom of a deep recursion runs out of
+    // the module's linear-memory stack in a single crate. The optimized
+    // library takes less stack, so the module prints what the interpreter
+    // prints.
+    let shown = dir.path().join("shown.shiki");
+    fs::write(
+        &shown,
+        "enum L { Nil, Cons(Int, L) }\nfn build(n: Int) -> L {\n  let mut l = L.Nil\n  for i in 0..<n { l = L.Cons(i, l) }\n  l\n}\nfn rec(n: Int, l: L) -> Int { if n == 0 { l.to_string().len() } else { rec(n - 1, l) } }\nfn main() effects { Console } {\n  println(rec(9990, build(9990)))\n}\n",
+    )
+    .unwrap();
+    let run =
+        |cache: &Path| with_cache(cache, &["run", shown.to_str().unwrap(), "--target", "wasm"]);
+    let linked = run(&cache);
+    assert!(linked.status.success(), "{linked:?}");
+    assert_eq!(
+        linked.stdout,
+        cli(&["run", shown.to_str().unwrap(), "--target", "interpreter"]).stdout
+    );
+    let single = run(Path::new("off"));
+    assert_eq!(single.status.code(), Some(1), "{single:?}");
+    assert!(
+        String::from_utf8_lossy(&single.stderr)
+            .contains("shown.shiki:7:4: error[SHK-R005]: call depth limit exceeded"),
+        "{single:?}"
     );
 }
 
