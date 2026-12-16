@@ -1,6 +1,6 @@
 # ADR 0228 — 以降で読まないフィールドの移動
 
-採用。対象は一意性の推論（ADR 0105）とインタープリターのフィールド読み取り、`--explain` のコピーの報告。構文、型、API、出力は変えない。
+採用。対象は一意性の推論（ADR 0105）とインタープリターとネイティブの完全な実行時（ADR 0220）のフィールド読み取り、`--explain` のコピーの報告。構文、型、API、出力は変えない。
 
 ```shiki
 struct Holder { xs: Array[Int], n: Int }
@@ -55,6 +55,11 @@ ADR 0105 は局所変数を最後に読む箇所で値を移動する。フィ�
 - 同じ位置を持つ別の読み取りがある（マクロ展開などで位置を共有する式）。
 - フィールドの型が関数、反復子、セル、リソースを含む（データだけの型に限る）。
 
+ネイティブも同じ情報を使う。
+
+- 完全な実行時：局所変数 `p` が以降も生きるとき、`p.f` は `p` を複製せずに参照から読み、フィールドの移動では `p.take_field("f")` でフィールドを取り出す。`p` の最後の使用は従来どおり `p` ごと移動する。
+- 直接経路（ADR 0217）：構造体は Rust のタプルなので、フィールドの移動は配列・文字列・マップ・集合・`Option`・構造体・タプルのフィールドを `std::mem::take` で取り出す。ADR 0105 の移動も、配列・文字列・マップ・集合に加えて、これらからなる 12 個以下のフィールドの構造体とタプル、`Option` に広げる（`Default` で空の値を残せる型）。`p` の最後の使用である `p.f` は `p` を移動してフィールドを取り出す。移動する受け手のメソッド呼び出しは、ADR 0105 のとおり引数を先に評価する。名前 1 つのパターン（`mut` 引数 `fn f(mut xs: Array[Int])` を含む）は値をそのまま束縛し、複製しない。
+
 `--explain` は、フィールドを呼び出しに渡し、そのフィールドが移動できない（レコードを後で使う）ために呼び出し先の更新がコピーになる場合、`the call at line N passes 'p.xs', and 'p' is used again at line M` の形で報告する。移動したフィールドは共有とみなさない。
 
 ### 検討した代案
@@ -66,10 +71,12 @@ ADR 0105 は局所変数を最後に読む箇所で値を移動する。フィ�
 
 上の例は 6.8 秒から 0.02 秒になった（リリースビルド）。`r2` の再現（`p.xs = bump_arr(p.xs, i)`、100 万要素、2000 回）は 1.86 秒から 0.07 秒、`..self` の再現は 0.34 秒から 0.07 秒になった。
 
+ネイティブでは、上の例（直接経路）が 5.6 秒から 0.002 秒になった。それまでは `mut xs` の引数が呼び出し元の値を複製し、`p = p.add(..)` が構造体を複製していたので、呼び出しのたびに配列をコピーしていた。完全な実行時では、LangArena の Etc::CacheSimulation（`s.cache.get(key)` の後で `s.cache` に代入する LRU キャッシュ）が test.js で 0.142 秒から 0.007 秒になった（インタープリターは 0.026 秒）。
+
 ## 互換性
 
 値の意味と出力は変わらない。移動の有無は実行時間とメモリ使用量だけに影響する。
 
 ## 試験
 
-`crates/shiki-interpreter/tests/uniqueness.rs` の `field_reads_move_fields_that_are_not_read_again`、`moved_fields_leave_other_bindings_and_later_reads_intact`、`copy_report_names_fields_passed_while_their_record_is_used`。
+`crates/shiki-interpreter/tests/uniqueness.rs` の `field_reads_move_fields_that_are_not_read_again`、`moved_fields_leave_other_bindings_and_later_reads_intact`、`copy_report_names_fields_passed_while_their_record_is_used`。`crates/shiki-cli/tests/backends.rs` の `native_lowering_moves_fields_that_are_not_read_again` は生成コードがフィールドを移動し、生きている記録を複製しないことを、`tests/conformance/full-runtime-field-moves.shiki` はすべてのターゲットが同じ値を出すことを確かめる。

@@ -1,0 +1,44 @@
+// Field reads on the full runtime (ADR 0228): `async fn main` keeps the
+// program off the direct path. A read that is its field's last use moves
+// the field while the record lives on; the other reads see their values,
+// and every target prints the same.
+struct Holder { xs: Array[Int], n: Int, tag: String }
+
+fn bump(mut xs: Array[Int], i: Int) -> Array[Int] {
+  xs[i] = xs[i] + 1
+  xs
+}
+
+impl Holder {
+  fn add(self: Self, i: Int) -> Self {
+    let mut xs = self.xs
+    xs[i] = xs[i] + 2
+    Holder { xs: xs, ..self }
+  }
+}
+
+struct Pair { left: Option[Holder], right: Option[Holder] }
+
+async fn main() effects { Async, Console } {
+  let mut p = Holder { xs: Array.filled(8, 0), n: 1, tag: "p" }
+  for i in 0..<20 {
+    p.xs = bump(p.xs, i % 4)
+    p = p.add(i % 3)
+  }
+  let n = p.n
+  let tag = p.tag
+  println((p.xs, n, tag, p.n))
+  // A shared record keeps its field: `q` still reads the old array.
+  let q = p
+  p.xs = bump(p.xs, 0)
+  println((p.xs[0], q.xs[0]))
+  let t = Pair { left: Some(p), right: Some(q) }
+  match t.left {
+    Some(h) => println(h.xs.len()),
+    None => println("none"),
+  }
+  match t.right {
+    Some(h) => println(h.n),
+    None => println("none"),
+  }
+}

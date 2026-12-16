@@ -1395,6 +1395,33 @@ fn native_euclidean_division_uses_the_direct_path() {
     assert!(code.contains("\"SHK-R002\",\"division by zero\""));
 }
 
+/// ADR 0228: the full runtime reads a field of a local that lives on
+/// without cloning the record, and moves the field at its last use.
+/// (`p` is `v70`.)
+#[test]
+fn native_lowering_moves_fields_that_are_not_read_again() {
+    let program = shiki_syntax::parse(&on_full_runtime(
+        r#"struct Holder { xs: Array[Int], n: Int }
+        fn bump(mut xs: Array[Int], i: Int) -> Array[Int] { xs[i] = xs[i] + 1
+          xs }
+        fn main() effects { Console } {
+          let mut p = Holder { xs: [0, 0], n: 1 }
+          p.xs = bump(p.xs, 1)
+          let n = p.n
+          println((p.n, n))
+          println(p)
+        }"#,
+    ))
+    .unwrap();
+    let (full, _) = shiki_interpreter::check(&program)
+        .unwrap()
+        .lower_native()
+        .unwrap();
+    assert!(full.contains("v70.take_field(\"xs\")"), "{full}");
+    assert!(full.contains("v70.field(\"n\")"), "{full}");
+    assert!(!full.contains("field(v70.clone()"), "{full}");
+}
+
 /// ADR 0105: native code moves a local at its last use, so a uniquely
 /// owned value is updated in place; shared and resource-holding values are
 /// still cloned. (`xs` is `v7873`, `ys` is `v7973` and `fs` is `v6673`.)

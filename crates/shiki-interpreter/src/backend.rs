@@ -2716,6 +2716,21 @@ impl Lower<'_> {
                     _ => update,
                 }
             }
+            // A read of a local's field that the local outlives borrows the
+            // record instead of cloning it, and gives up the field when no
+            // later read sees it (ADR 0228), as the interpreter does.
+            Field(v, n)
+                if let Var(x) = &v.kind
+                    && self.locals.contains(&x.text)
+                    && self.native_local(x).is_none()
+                    && !self.checked.globals.moves.contains(&x.span) =>
+            {
+                if self.checked.globals.field_moves.contains(&x.span) {
+                    format!("{}.take_field({:?})", local(&x.text), n.text)
+                } else {
+                    format!("{}.field({:?})", local(&x.text), n.text)
+                }
+            }
             Field(v, n) => format!("field({},{:?})", self.expr(v), n.text),
             Unary(op, x) if op == "yield" => format!("sink.emit({}).await?", self.expr(x)),
             Unary(op, x) if op == "await" => format!("({}).await?", self.task(x)),
