@@ -2457,10 +2457,11 @@ fn wasm_runner_writes_large_output_and_locates_stack_exhaustion() {
     assert!(wasm.stdout.len() > 1 << 20);
     assert_eq!(wasm.stdout, reference.stdout);
     // A function with many locals takes more linear-memory stack per call
-    // than 9,000 calls leave, with or without the runtime library: the
-    // program's own part is not optimized (ADR 0220).
+    // than 9,000 calls leave, with or without the runtime library (ADR 0220,
+    // ADR 0231). 150 locals no longer exhausted the stack once the runtime
+    // changes of ADR 0224 to 0229 made the frames smaller.
     let mut heavy = String::from("fn heavy(n: Int, k: Int) -> Int {\n  if n == 0 { return k }\n");
-    for i in 0..150 {
+    for i in 0..300 {
         heavy.push_str(&match i % 3 {
             0 => format!("  let v{i} = [k, {i}].len() + k * {i}\n"),
             1 => format!(
@@ -2469,7 +2470,7 @@ fn wasm_runner_writes_large_output_and_locates_stack_exhaustion() {
             _ => format!("  let v{i} = format(\"{{}}\", k + {i}).len()\n"),
         });
     }
-    heavy.push_str("  heavy(n - 1, (v0 + v1 + v2 + v149) % 7) + 3\n}\n");
+    heavy.push_str("  heavy(n - 1, (v0 + v1 + v2 + v299) % 7) + 3\n}\n");
     heavy.push_str("fn main() effects { Console } {\n  println(heavy(9000, 1))\n}\n");
     let deep = dir.path().join("heavy.shiki");
     fs::write(&deep, heavy).unwrap();
