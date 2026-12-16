@@ -1387,6 +1387,55 @@ fn depth_checks_follow_evaluation_order_and_report_closure_call_sites() {
     }
 }
 
+// A lazy stage applies its callback where the pipeline is consumed, as
+// the interpreter's cursor does: a call depth trap inside `.map(...)`
+// reports the consuming call or `for` loop, not the stage (ADR 0214).
+#[test]
+#[ignore = "requires Node.js 24"]
+fn lazy_stage_callbacks_report_the_consuming_site() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    for (consumer, site) in [
+        ("it.sum() + 1", "site.shiki:4:5:"),
+        (
+            "it.fold(0, fn(a: Int, b: Int) -> Int { a + b }) + 1",
+            "site.shiki:4:5:",
+        ),
+        (
+            "it.filter(fn(x: Int) -> Bool { x >= 0 }).count() + 1",
+            "site.shiki:4:5:",
+        ),
+        (
+            "it.scan(0, fn(a: Int, b: Int) -> Int { a + b }).count() + 1",
+            "site.shiki:4:5:",
+        ),
+        (
+            "let mut s = 1\n    for x in it {\n      s += x\n    }\n    s",
+            "site.shiki:5:5:",
+        ),
+    ] {
+        for stage in [
+            "map(fn(x: Int) -> Int { f(x) })",
+            "flat_map(fn(x: Int) -> Array[Int] { [f(x)] })",
+        ] {
+            let source = format!(
+                "fn f(k: Int) -> Int {{\n  if k == 0 {{ 0 }} else {{\n    let it = [k - 1].iter().{stage}\n    {consumer}\n  }}\n}}\nfn main() effects {{ Console }} {{\n  println(f(100000))\n}}\n"
+            );
+            fs::write(dir.join("site.shiki"), &source).unwrap();
+            let run = |target| cli(dir, &["run", "site.shiki", "--target", target]);
+            let expected = run("interpreter");
+            let stderr = String::from_utf8_lossy(&expected.stderr);
+            assert!(
+                stderr.contains(&format!("{site} error[SHK-R005]")),
+                "{source}\n{stderr}"
+            );
+            let actual = run("js");
+            assert_eq!(actual.status.code(), expected.status.code(), "{source}");
+            assert_eq!(String::from_utf8_lossy(&actual.stderr), stderr, "{source}");
+        }
+    }
+}
+
 // When node's stack runs out inside display or `==` (ADR 0129), SHK-R005
 // names that expression, not a function that already returned. The
 // interpreter runs both programs; JavaScript may finish too, and must then

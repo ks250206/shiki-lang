@@ -3975,10 +3975,13 @@ impl Lower<'_> {
                 let id = self.fresh();
                 let values = self.expr(items)?;
                 let saved = self.locals.clone();
+                // Lazy stages report the loop as their call site, as the
+                // interpreter traverses at the span of the `for`.
+                let at = site(s);
                 self.module.line(
                     s,
                     format!(
-                        "let prev{id}; loop{id}: for (const item{id} of iterable({values}, $ctx)) {{"
+                        "let prev{id}; loop{id}: for (const item{id} of iterable({values}, {{ ...$ctx, cursorSite: {at} }})) {{"
                     ),
                 );
                 self.pattern(pat, &format!("item{id}"))?;

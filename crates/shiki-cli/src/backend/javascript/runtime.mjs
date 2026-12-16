@@ -2421,7 +2421,8 @@ function method(ctx, v, op, args, bits, span) {
     }}, [v], span);
     case "scan": return aggregate({ limit: v.limit, *iterate(ctx) {
       let acc = a;
-      for (const x of iterable(v, ctx)) { acc = invoke(ctx, b, span, acc, x); yield acc; }
+      const site = ctx.cursorSite ?? span;
+      for (const x of iterable(v, ctx)) { acc = invoke(ctx, b, site, acc, x); yield acc; }
     }}, [v, a, b], span);
     case "unzip": {
       const left = [], right = [];
@@ -2456,8 +2457,8 @@ function method(ctx, v, op, args, bits, span) {
       yield* iterable(a, nested);
     }}, [v, a], span);
     case "flat_map": return aggregate({ *iterate(ctx) {
-      const nested = childCursor(ctx, span);
-      for (const x of iterable(v, nested)) yield* iterable(invoke(ctx, a, span, x), nested);
+      const nested = childCursor(ctx, span), site = ctx.cursorSite ?? span;
+      for (const x of iterable(v, nested)) yield* iterable(invoke(ctx, a, site, x), nested);
     }}, [v, a], span);
     case "step_by": {
       if (v.stride) {
@@ -2492,22 +2493,25 @@ function method(ctx, v, op, args, bits, span) {
         return array(op === "take" ? v.slice(0, n) : v.slice(n), span);
       }
       const pipeline = aggregate({ *iterate(ctx, reverse = false) {
+        // A callback reports the consumer's call site, as Cursor::poll
+        // applies it at the span of the traversal.
         let index = 0n, skipping = true;
+        const site = ctx.cursorSite ?? span;
         if (op === "take" && a === 0n) return;
         for (const x of reverse ? v.backward(ctx) : iterable(v, ctx)) {
-          if (op === "map") yield invoke(ctx, a, span, x);
-          else if (op === "filter") { if (invoke(ctx, a, span, x)) yield x; }
+          if (op === "map") yield invoke(ctx, a, site, x);
+          else if (op === "filter") { if (invoke(ctx, a, site, x)) yield x; }
           else if (op === "filter_map") {
-            const item = invoke(ctx, a, span, x);
+            const item = invoke(ctx, a, site, x);
             if (item.tag === "Some") yield item.fields[0];
-          } else if (op === "take_while") { if (!invoke(ctx, a, span, x)) return; yield x; }
+          } else if (op === "take_while") { if (!invoke(ctx, a, site, x)) return; yield x; }
           else if (op === "map_while") {
-            const item = invoke(ctx, a, span, x);
+            const item = invoke(ctx, a, site, x);
             if (item.tag !== "Some") return;
             yield item.fields[0];
           }
           else if (op === "skip_while") {
-            if (skipping && invoke(ctx, a, span, x)) continue;
+            if (skipping && invoke(ctx, a, site, x)) continue;
             skipping = false;
             yield x;
           } else if (op === "skip") { if (++index > a) yield x; }
