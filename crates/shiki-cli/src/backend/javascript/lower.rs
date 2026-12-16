@@ -3069,7 +3069,7 @@ impl Lower<'_> {
                         }
                         "Char.from_int" => format!("charFromInt({a}, {pos})"),
                         // std.time, std.regex and std.hash primitives in
-                        // their own runtime files (ADR 0178).
+                        // their own runtime files (ADR 0178, ADR 0179).
                         _ if name.starts_with("Calendar.") => {
                             format!("calendarOp({}, [{a}], {pos})", quote(name))
                         }
