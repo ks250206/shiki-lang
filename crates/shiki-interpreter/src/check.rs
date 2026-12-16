@@ -537,6 +537,7 @@ fn infer_program<'a>(
                 sql_inputs: HashMap::new(),
                 db_inputs: vec![],
                 db_tables: HashSet::new(),
+                encodes: HashSet::new(),
                 keys: vec![],
                 heap_keys: vec![],
                 ordered_keys: vec![],
@@ -894,7 +895,9 @@ fn infer_program<'a>(
             }
             for (span, ty, csv) in checker.codecs {
                 let ty = checker.inf.resolve(&ty);
-                let shape = globals.codec(&ty, csv, span)?;
+                let shape = globals
+                    .codec(&ty, csv, span)
+                    .map_err(|d| encoding_advice(d, checker.encodes.contains(&span)))?;
                 if let Some((input, transaction)) = checker.sql_inputs.get(&span) {
                     let input = checker.inf.resolve(input);
                     if !sql_input(&input, *transaction) || !shape.is_table(true) {
@@ -1458,6 +1461,9 @@ struct Checker<'a> {
     // Parameter types of `Db.*` calls and the spans whose rows are decoded (ADR 0102).
     db_inputs: Vec<(Span, Ty)>,
     db_tables: HashSet<Span>,
+    /// The spans of `Json.encode` and the other encoding calls, whose
+    /// schema errors give encoding advice (#250).
+    encodes: HashSet<Span>,
     keys: Vec<(Span, Ty, bool)>,
     heap_keys: Vec<(Span, Ty)>,
     ordered_keys: Vec<(Span, String, Ty)>,
@@ -3031,9 +3037,26 @@ impl Checker<'_> {
                     // order in which their indices are evaluated.
                     let mut diverges = false;
                     let mut ty = ty;
-                    for step in path {
+                    for (k, step) in path.iter().enumerate() {
                         ty = self.inf.resolve(&ty);
                         ty = match step {
+                            // `m["a"] = 1` on a Map or Set names the method
+                            // that makes the updated collection (#250).
+                            Place::Index(_) if matches!(ty, Ty::Map(..) | Ty::Set(_)) => {
+                                let place = written_place(name, &path[..k]);
+                                let fix = if matches!(ty, Ty::Map(..)) {
+                                    format!("{place} = {place}.insert(key, value)")
+                                } else {
+                                    format!("{place} = {place}.insert(item)")
+                                };
+                                return Err(Diagnostic::new(
+                                    "SHK-T001",
+                                    name.span,
+                                    format!(
+                                        "{ty} does not support index assignment; insert returns the updated collection: write `{fix}`"
+                                    ),
+                                ));
+                            }
                             Place::Index(i) => match ty {
                                 // `xs[i] = row` writes one element per column.
                                 Ty::Array(elem) | Ty::Soa(elem) => {
@@ -4088,6 +4111,9 @@ impl Checker<'_> {
                     name.text.as_str(),
                     "Csv.encode_with" | "Csv.encode_sorted" | "Json.encode_declared"
                 );
+            if encode {
+                self.encodes.insert(name.span);
+            }
             let input = if encode { &data } else { &Ty::String };
             if self.expect(&args[0], input)? == Ty::Never {
                 return Ok(Ty::Never);
@@ -7440,6 +7466,19 @@ fn range_bounds(pat: &Pattern) -> Fallible<()> {
 
 /// `h.arr[0]` as the user wrote it, for hints; an index that is not a
 /// literal or a name reads `i`.
+/// A data-schema error (SHK-T011) at an encoding call such as
+/// `Json.encode` advises how to encode the value: the schema messages are
+/// written for decoding (#250).
+fn encoding_advice(mut d: Diagnostic, encode: bool) -> Diagnostic {
+    if !encode || d.code != "SHK-T011" {
+        return d;
+    }
+    if let Some(message) = crate::schema::encoding_message(&d.message) {
+        d.message = message;
+    }
+    d
+}
+
 fn written_place(name: &Name, path: &[Place]) -> String {
     let mut text = name.text.clone();
     for step in path {

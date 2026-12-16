@@ -143,7 +143,7 @@ shiki build examples/interop/reading.shiki --target wit -o reading.wit
 | [厳格な検証](crates/shiki-cli/tests/proof.rs) | `supported` | v1.31 純粋な部分言語の strict・Z3 証明書の再検査・行列の証明・IEEE 754 倍精度 | 反例・軸の置換・証明書の改変を検査 |
 | [開発ツールの拡張](crates/shiki-cli/tests/development.rs) | `supported` | v1.32 lint・API 文書・計測・デバッグ・パーサー検査・診断の解説・依存更新・LSP 拡張 | CLI の出力・ステップ実行・依存の更新とエディター操作を検査 |
 | [テストランナー](crates/shiki-cli/tests/test_runner.rs) | `supported` | 名前による絞り込み、失敗したテストの再実行、@describe のグループと前後処理、リテラルのパラメーター、スナップショット、非同期テストとタイムアウト、監視モード、LCOV カバレッジ、JSON・JUnit 形式の結果 | 前後処理の順序と後始末、ケースごとの失敗、スナップショットの差分と更新、再実行の記録、タイムアウトと出力形式を検査 |
-| [制御構文の拡張](crates/shiki-interpreter/tests/generator.rs) | `supported` | インタプリタ・ネイティブ・WASI・JS の再開可能なジェネレーターと、インタプリタ・ネイティブ・WASI の defer | 再開、短絡、トラップ、中止時の後始末を検査 |
+| [制御構文の拡張](crates/shiki-interpreter/tests/generator.rs) | `supported` | インタプリタ・ネイティブ・WASI・JS の再開可能なジェネレーターとブロック単位の defer | 再開、短絡、トラップ、中止時の後始末を検査 |
 | [メタプログラミング](crates/shiki-interpreter/tests/comptime.rs) | `supported` | 上限付きの整数・真偽値・文字列・配列のコンパイル時計算、モジュール・パッケージから公開できる衛生的な型付きマクロ | 変数の捕捉防止、引数の評価回数、算術と展開の上限を検査 |
 | [汎用の循環参照回収](crates/shiki-interpreter/tests/gc.rs) | `supported` | v1.37 ネイティブの管理ヒープ、循環参照の自動・手動回収、弱参照と FFI 固定 | 到達不能な循環、失効した参照、上限と固定バッファの寿命を検査 |
 | [エフェクトハンドラー](crates/shiki-interpreter/tests/host_effects.rs) | `supported` | 多相エフェクト、Console の捕捉、独自操作の宣言と特定のホスト操作の差し替え | エフェクトの推論、入れ子のハンドラー、出力上限を検査 |

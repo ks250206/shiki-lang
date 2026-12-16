@@ -297,14 +297,19 @@ async fn waits() effects { Async, Clock } {
 #[test]
 fn signatures_are_checked_against_their_scope() {
     for (source, message) in [
-        // Edition 2026 wording for a plain test is unchanged.
+        // Edition 2026 wording for a plain test comes first; the rest says
+        // what does not fit (#250).
         (
             "@test fn a(x: Int) {}",
-            "@test requires a parameterless Unit function",
+            "@test requires a parameterless Unit function; parameters receive case values with @test(cases = [...]) or the fixture of an enclosing @before_each",
         ),
         (
             "@test fn a() -> Int { 1 }",
-            "@test requires a parameterless Unit function",
+            "@test requires a parameterless Unit function; this one returns Int; report a failure with assert or panic instead of returning it",
+        ),
+        (
+            "@test async fn a() -> Result[Unit, String] effects { Async } { Ok(()) }",
+            "@test requires a parameterless Unit function; this one returns Result[Unit, String]; report a failure with assert or panic instead of returning it",
         ),
         (
             "@test(cases = [1]) fn a() {}",
@@ -337,7 +342,7 @@ fn signatures_are_checked_against_their_scope() {
         // A timeout alone keeps the plain rule.
         (
             "@test(timeout_ms = 5) fn a() -> Int { 1 }",
-            "@test requires a parameterless Unit function",
+            "@test requires a parameterless Unit function; this one returns Int; report a failure with assert or panic instead of returning it",
         ),
         (
             "@test(cases = [1]) fn a(x: Int) -> Int { x }",

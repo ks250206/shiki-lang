@@ -151,7 +151,20 @@ pub(crate) fn validate(g: &Globals, program: &Program) -> Fallible<()> {
                     && !snapshot
                     && (!sig.params.is_empty() || sig.result != Ty::Unit)
                 {
-                    return error("@test requires a parameterless Unit function".into());
+                    // The Edition 2026 wording stays first (ADR 0087); the
+                    // rest says which part does not fit and the forms that
+                    // do take parameters (#250).
+                    let detail = if sig.params.is_empty() {
+                        format!(
+                            "this one returns {}; report a failure with assert or panic instead of returning it",
+                            sig.result
+                        )
+                    } else {
+                        "parameters receive case values with @test(cases = [...]) or the fixture of an enclosing @before_each".to_owned()
+                    };
+                    return error(format!(
+                        "@test requires a parameterless Unit function; {detail}"
+                    ));
                 }
                 let mut params = &sig.params[..];
                 if let Some(t) = fixture {
