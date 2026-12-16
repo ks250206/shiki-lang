@@ -29,6 +29,40 @@ fn rejects_unavailable_target_before_invoking_a_toolchain() {
     );
 }
 
+/// A backend limit met inside a bundled standard module is reported at the
+/// program's call into that module, not at `src/std/fs.shiki`, a path that
+/// does not exist (#250).
+#[test]
+fn standard_library_limits_point_at_the_callers_code() {
+    let dir = tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("shiki.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let main = dir.path().join("src/main.shiki");
+    fs::write(
+        &main,
+        "import std.net\n\nasync fn main() -> Result[Unit, String] effects { Async, Network, Console } {\n  let s = (await net.tcp_connect(\"127.0.0.1:1\"))?\n  Ok(())\n}\n",
+    )
+    .unwrap();
+    let root = dir.path().to_str().unwrap();
+    for target in ["native", "wasm"] {
+        let out = cli(&["build", root, "--target", target, "--format", "json"]);
+        assert!(!out.status.success());
+        let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-B001", "{d}");
+        assert_eq!(
+            d["message"],
+            "Tcp.connect requires the native interpreter (used by std.net.tcp_connect)",
+            "{d}"
+        );
+        assert_eq!(d["span"]["file"], main.to_str().unwrap(), "{d}");
+        assert_eq!(d["line"], 4, "{d}");
+    }
+}
+
 #[test]
 #[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
 fn differential_execution() {

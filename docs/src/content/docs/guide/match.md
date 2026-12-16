@@ -194,7 +194,7 @@ fn main() effects { Console } {
 42
 ```
 
-`text` や `n` は一致したブロックの中で使えます。`else` を省略するとき、成功時のブロックの値は `Unit` にします。値の移動には通常の `match` と同じ規則があり、反復の外で作ったアフィン値を `while let` の中で繰り返し消費することはできません。
+`text` や `n` は一致したブロックの中で使えます。`else` を省略するとき、成功時のブロックの値は `Unit` にします。値の移動には通常の `match` と同じ規則があり、反復の外で作ったアフィン値を `while let` の中で消費するには、`let mut` の変数に置いて反復ごとに代入し直します（[ループでハンドルを更新する](../typestate/#ループでハンドルを更新する)）。
 
 `if let` と `while let` の値の後には `&&` で条件を続けられます。条件はパターンが一致したときだけ評価し、パターンで束縛した変数を使えます。
 
@@ -218,6 +218,37 @@ excellent 95
 ```
 
 `if let P = a && b` の `&&` より後は条件として読みます。値そのものを `a && b` にしたいときは `(a && b)` と括弧で囲みます。
+
+`&&` の後に `let` を書くと、もう一つのパターンを続けられます。先頭に真偽値の条件を置いてもかまいません。前の `let` で束縛した変数は、後の条件と本体で使えます。どれかが一致しないか条件が偽になると、残りは評価せずに `else` 側へ進み、`while` では反復を終えます。
+
+```shiki
+fn label(name: Option[String], age: Option[Int]) -> String {
+  if let Some(n) = name && n != "" && let Some(a) = age && a >= 0 {
+    format("{} ({})", n, a)
+  } else {
+    "不明"
+  }
+}
+
+fn main() effects { Console } {
+  println(label(Some("Ada"), Some(36)))
+  println(label(Some("Ada"), None))
+  let rows = [Some(3), Some(4), None, Some(5)]
+  let mut i = 0
+  let mut sum = 0
+  while i < rows.len() && let Some(v) = rows[i] {
+    sum += v
+    i += 1
+  }
+  println(sum)
+}
+```
+
+```text title="実行結果"
+Ada (36)
+不明
+7
+```
 
 ## 終了時の値を受け取る
 

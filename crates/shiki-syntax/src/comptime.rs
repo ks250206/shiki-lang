@@ -46,6 +46,11 @@ impl Library {
     pub(super) fn exports_const(&self, name: &str) -> bool {
         self.1.get(name).is_some_and(|(public, _)| *public)
     }
+    /// Whether the module declares a macro `name`, and whether it is
+    /// public (#248).
+    pub(super) fn macro_visibility(&self, name: &str) -> Option<bool> {
+        self.0.get(name).map(|t| t.signature.name.public)
+    }
 }
 
 struct Template {
@@ -518,6 +523,8 @@ impl Context {
 
     pub fn expand(&mut self, name: Name, args: Vec<Expr>, call: Span) -> Fallible<ExprKind> {
         let template = if let Some((alias, member)) = name.text.split_once("::") {
+            // `%geo.shapes` is the hidden alias of `import geo.shapes.{m}`.
+            let shown = alias.strip_prefix('%').unwrap_or(alias);
             let library = self.imports.get(alias).ok_or_else(|| {
                 Diagnostic::new(
                     "SHK-I002",
@@ -529,14 +536,14 @@ impl Context {
                 Diagnostic::new(
                     "SHK-N001",
                     name.span,
-                    format!("unknown macro '{alias}.{member}!'"),
+                    format!("unknown macro '{shown}.{member}!'"),
                 )
             })?;
             if !template.signature.name.public {
                 return Err(Diagnostic::new(
                     "SHK-N004",
                     name.span,
-                    format!("macro '{alias}.{member}!' is private"),
+                    format!("macro '{shown}.{member}!' is private"),
                 ));
             }
             template

@@ -397,7 +397,9 @@ fn help(
         .iter()
         .zip(params)
         .skip(usize::from(method))
-        .map(|((n, _), ty)| format!("{}: {ty}", n.text))
+        // Generated parameters (ADR 0108) carry a `%` that keeps them apart
+        // from user names; the label shows the plain name.
+        .map(|((n, _), ty)| format!("{}: {ty}", n.text.trim_start_matches('%')))
         .collect();
     let label = format!("{head}({}) -> {ret}{}", labels.join(", "), f.effects);
     let parameters = labels

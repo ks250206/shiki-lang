@@ -31,7 +31,7 @@ None
 
 ## 失敗の理由を残す場合
 
-`Result[T, E]` は成功時の `Ok(T)` と失敗時の `Err(E)` を区別します。`?` で失敗を伝播するときは、内側と外側のエラー型 `E` を一致させます。
+`Result[T, E]` は成功時の `Ok(T)` と失敗時の `Err(E)` を区別します。`?` で失敗を伝播するときは、内側と外側のエラー型 `E` を一致させるか、次の節のように `From` で変換します。
 
 ```shiki title="divide.shiki"
 fn divide(a: Int, b: Int) -> Result[Int, String] {
@@ -56,6 +56,50 @@ fn main() effects { Console } {
 ```text title="実行結果"
 division by zero
 ```
+
+### エラー型を `From` で変換する
+
+関数のエラー型が `?` を付けた値のエラー型と異なるとき、`impl From[内側] for 外側` があれば `?` が `Err` の中身を変換して返します。実装がなければ、`From` を実装するか `.map_err(...)` で変換するよう案内するエラーになります。
+
+```shiki
+enum AppError { Parse(String), Code(Int) }
+
+impl From[String] for AppError {
+  fn from(s: String) -> AppError { Parse(s) }
+}
+
+impl From[Int] for AppError {
+  fn from(n: Int) -> AppError { Code(n) }
+}
+
+fn parse(s: String) -> Result[Int, String] {
+  match s.to_int() {
+    Some(n) => Ok(n),
+    None => Err("not a number: " + s),
+  }
+}
+
+fn check(n: Int) -> Result[Int, Int] { if n < 100 { Ok(n) } else { Err(n) } }
+
+fn run(s: String) -> Result[Int, AppError] {
+  let n = parse(s)?
+  Ok(check(n)? * 2)
+}
+
+fn main() effects { Console } {
+  println(run("21"))
+  println(run("x"))
+  println(run("500"))
+}
+```
+
+```text title="実行結果"
+Ok(42)
+Err(Parse("not a number: x"))
+Err(Code(500))
+```
+
+変換するのは `?` だけです。`return Err(e)` のように値を書くときは、外側のエラー型の値を作ります。
 
 `Option` と `Result` は暗黙変換されません。`None` に失敗理由を付けたいときは `value.ok_or("missing")` と書けます。実行時のゼロ除算や契約違反は `?` では捕捉できません。
 

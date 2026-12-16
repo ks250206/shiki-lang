@@ -203,9 +203,9 @@ import std.netcdf as nc
 import std.zarr
 
 async fn summarize(stack: String, weather: String, grid: String) -> Result[String, String] effects { Async, FileSystem } {
-  let pages = (await tiff.read(stack))?
-  let ds = (await nc.read(weather))?
-  let wind = (await zarr.read_dir(grid))?
+  let pages = await tiff.read(stack)?
+  let ds = await nc.read(weather)?
+  let wind = await zarr.read_dir(grid)?
   Ok(pages.len().to_string() + " frames, " + ds.variable_names().len().to_string() + " variables, " + wind.values.len().to_string() + " cells")
 }
 ```

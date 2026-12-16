@@ -34,7 +34,7 @@ None
 
 ```shiki
 async fn greet(socket: WebSocket) -> Result[Option[String], String] effects { Async, Network } {
-  (await WebSocket.send_text(socket, "Hello"))?
+  await WebSocket.send_text(socket, "Hello")?
   await WebSocket.recv_text(socket)
 }
 ```
@@ -57,9 +57,9 @@ async fn greet(socket: WebSocket) -> Result[Option[String], String] effects { As
 
 ```shiki
 async fn display(socket: WebSocket) -> Result[Unit, String] effects { Async, Network, Console } {
-  let messages = (await WebSocket.messages(socket))?
+  let messages = await WebSocket.messages(socket)?
   while true {
-    match (await WebSocket.next(messages))? {
+    match await WebSocket.next(messages)? {
       Some(frame) => println(frame),
       None => break,
     }
@@ -76,7 +76,7 @@ async fn display(socket: WebSocket) -> Result[Unit, String] effects { Async, Net
 
 ```shiki
 async fn read_reply(socket: WebSocket) -> Result[Option[String], String] effects { Async, Network } {
-  (await Task.timeout(500, WebSocket.recv_text(socket)))?
+  await Task.timeout(500, WebSocket.recv_text(socket))?
 }
 ```
 

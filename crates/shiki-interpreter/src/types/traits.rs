@@ -1067,6 +1067,12 @@ impl<'a> Globals<'a> {
                 if self.implements(&ty, &n.text, &i.bounds) {
                     continue;
                 }
+                // A newtype's derive delegates to its base type (#246).
+                let field = if field == "@inner" {
+                    format!("its base type is {ty}")
+                } else {
+                    format!("'{field}' has type {ty}")
+                };
                 let floating = {
                     let mut found = false;
                     ty.substitute(&mut |t| {
@@ -1077,17 +1083,17 @@ impl<'a> Globals<'a> {
                 };
                 let message = if floating && n.text == "Ord" {
                     format!(
-                        "cannot derive Ord for {}: '{field}' has type {ty}, and F64 has no total order; implement Ord by hand, comparing with F64.total_cmp",
+                        "cannot derive Ord for {}: {field}, and F64 has no total order; implement Ord by hand, comparing with F64.total_cmp",
                         display_name(target),
                     )
                 } else if floating && n.text == "Hash" {
                     format!(
-                        "cannot derive Hash for {}: '{field}' has type {ty}, and F64 has no hash consistent with ==; store an Int or String key (such as a fixed-point value) instead",
+                        "cannot derive Hash for {}: {field}, and F64 has no hash consistent with ==; store an Int or String key (such as a fixed-point value) instead",
                         display_name(target),
                     )
                 } else {
                     format!(
-                        "cannot derive {} for {}: '{field}' has type {ty}, which does not implement {}",
+                        "cannot derive {} for {}: {field}, which does not implement {}",
                         n.text,
                         display_name(target),
                         n.text

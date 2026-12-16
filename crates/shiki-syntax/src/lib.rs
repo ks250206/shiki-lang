@@ -134,6 +134,10 @@ pub struct Program {
     /// The names this module (the entry, after linking) re-exports with
     /// `pub import` (ADR 0167), for documentation and editors.
     pub reexports: Vec<Reexport>,
+    /// `alias.member` where a local variable shadows the module alias and
+    /// the module exports `member` (#252): the span of the variable and a
+    /// note for a diagnostic about the access.
+    pub shadowed: Vec<(Span, String)>,
 }
 
 /// `const NAME: Type = expr` evaluated at compile time (ADR 0099).

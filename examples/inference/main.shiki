@@ -3,7 +3,7 @@ import std.safetensors as st
 import std.hash as hash
 
 async fn main() -> Result[Unit, String] effects { Async, Console, FileSystem } {
-  let weights = (await Fs.read_bytes("tiny.safetensors"))?
+  let weights = await Fs.read_bytes("tiny.safetensors")?
   if hash.sha256(weights)? != "9b1da8b2aa79786b0df733af716211f95a4e90c30d0f264d56cb2dea598810e7" {
     return Err("unexpected model hash")
   }

@@ -520,6 +520,10 @@ fn compare_execution_and_trap_spans() {
         "std-hash-digests",
         "tensor-factorizations",
         "std-linalg-dense",
+        "newtype-derives",
+        "syntax-ergonomics",
+        "error-conversion",
+        "affine-loops",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

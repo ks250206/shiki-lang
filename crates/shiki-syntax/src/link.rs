@@ -221,6 +221,7 @@ fn load_package_in_scope(
         entry.shifted.extend(dep.shifted);
         entry.constant_arrays.extend(dep.constant_arrays);
         entry.suffixed.extend(dep.suffixed);
+        entry.shadowed.extend(dep.shadowed);
     }
     // Every use of a generic trait names its instance (ADR 0161).
     crate::expand_generic_traits(&mut entry)?;
@@ -376,10 +377,29 @@ impl Loader<'_> {
                 let dep = &aliases[&import.alias.text];
                 let origin = self.exports[dep].reexports.get(&name.text).unwrap_or(dep);
                 let exported = &self.exports[origin];
-                let constant = self.libraries[dep].exports_const(&name.text);
+                // A macro of the module (#248) is expanded while parsing.
+                let constant = self.libraries[dep].exports_const(&name.text)
+                    || self.libraries[dep].macro_visibility(&name.text) == Some(true);
                 let public = |table: &Symbols| table.get(&name.text).copied();
                 let visible = [public(&exported.types), public(&exported.values)];
-                if !constant && visible.contains(&Some(false)) && !visible.contains(&Some(true)) {
+                let private_macro = self.libraries[dep].macro_visibility(&name.text) == Some(false);
+                if name.public
+                    && self.libraries[dep].macro_visibility(&name.text).is_some()
+                    && visible == [None, None]
+                {
+                    return Err(Diagnostic::new(
+                        "SHK-P001",
+                        name.span,
+                        format!(
+                            "`pub import` cannot re-export the macro '{}'; importers import it from {} itself",
+                            name.text, import.path
+                        ),
+                    ));
+                }
+                if !constant
+                    && (private_macro
+                        || visible.contains(&Some(false)) && !visible.contains(&Some(true)))
+                {
                     return Err(Diagnostic::new(
                         "SHK-N004",
                         name.span,
@@ -448,8 +468,15 @@ impl Loader<'_> {
             locals: vec![],
             local_counts: HashMap::new(),
             selected,
+            shadowed: vec![],
         };
-        scope.link(&mut p)?;
+        // An error in generated layout code (ADR 0108) is reported at the
+        // record that produced it, never past the end of the file (#247).
+        scope.link(&mut p).map_err(|mut d| {
+            d.span = p.origin(d.span);
+            d
+        })?;
+        p.shadowed.append(&mut scope.shadowed);
         // The concrete return type of cli.parse determines its schema and
         // whether Environment is required. Export the intrinsic only from the
         // bundled source, even inside a package with a nonzero package ID.
@@ -498,6 +525,8 @@ struct Scope<'a> {
     /// Names imported with `import geo.shapes.{Point}` (#216), each with
     /// the hidden alias of its module.
     selected: HashMap<String, String>,
+    /// See [`Program::shadowed`].
+    shadowed: Vec<(Span, String)>,
 }
 
 fn qualified_prefix(path: &str) -> String {
@@ -564,16 +593,30 @@ impl Scope<'_> {
         self.local_counts.clear();
     }
 
+    /// A parameter or local binding, which may shadow a module alias in
+    /// its scope (#252).
     fn bind(&mut self, n: &Name) -> Fallible<()> {
-        if self.aliases.contains_key(&n.text) {
-            return Err(Diagnostic::new(
-                "SHK-N002",
-                n.span,
-                "binding conflicts with import alias",
-            ));
-        }
         self.push_local(n.text.clone());
         Ok(())
+    }
+
+    /// Note `owner.member` where the local `owner` shadows a module alias
+    /// whose module exports `member`, for the checker's diagnostics.
+    fn note_shadowed(&mut self, owner: &Name, member: &Name) {
+        if !self.local_counts.contains_key(&owner.text) {
+            return;
+        }
+        let Some(path) = self.aliases.get(&owner.text) else {
+            return;
+        };
+        let exported = self.exported(path, &member.text).1;
+        if exported.values.contains_key(&member.text) {
+            let note = format!(
+                "the variable '{0}' shadows the module alias '{0}' of {path} here; rename the variable to use {0}.{1} of the module",
+                owner.text, member.text
+            );
+            self.shadowed.push((owner.span, note));
+        }
     }
 
     fn resolve_trait(&self, n: &mut Name) -> Fallible<()> {
@@ -625,6 +668,39 @@ impl Scope<'_> {
         }
         let alias = self.selected.get(head)?;
         Some(format!("{alias}::{text}"))
+    }
+
+    /// `Rect { .. }` where `Rect` is a struct-like variant imported by name
+    /// (`import geo.{Rect}`, #248): the variant and its hidden payload
+    /// struct `%geo::Shape@Rect` (ADR 0120), as written in source.
+    fn selected_record_variant(&self, n: &Name) -> Option<(Name, Name)> {
+        if self.selected.is_empty()
+            || n.text.contains(['.', '@', ':'])
+            || self.local_counts.contains_key(&n.text)
+        {
+            return None;
+        }
+        let alias = self.selected.get(&n.text)?;
+        let exported = self.exported(self.aliases.get(alias)?, &n.text).1;
+        // A struct of that name is a struct, not a variant.
+        if exported.types.contains_key(&n.text) || !exported.values.contains_key(&n.text) {
+            return None;
+        }
+        let suffix = format!("@{}", n.text);
+        let mut owners = exported
+            .types
+            .keys()
+            .filter_map(|k| k.strip_suffix(&suffix))
+            .filter(|owner| !owner.is_empty() && !owner.contains('@'));
+        let owner = owners.next()?;
+        if owners.next().is_some() {
+            return None;
+        }
+        let payload = Name {
+            text: format!("{alias}::{owner}{suffix}"),
+            ..n.clone()
+        };
+        Some((n.clone(), payload))
     }
 
     /// The owner of `owner.member(...)` written as `%alias::P` (or a `P`
@@ -1100,6 +1176,20 @@ impl Scope<'_> {
         Ok(())
     }
     fn pattern(&mut self, p: &mut Pattern) -> Fallible<()> {
+        // `Rect { w, .. }` matches a struct-like variant imported by name
+        // (#248), as `Shape.Rect { w, .. }` does.
+        if let PatKind::Struct(n, ..) = &p.kind
+            && let Some((variant, payload)) = self.selected_record_variant(n)
+            && let PatKind::Struct(_, fields, rest) = std::mem::replace(&mut p.kind, PatKind::Wild)
+        {
+            p.kind = PatKind::Variant(
+                variant,
+                vec![Pattern {
+                    kind: PatKind::Struct(payload, fields, rest),
+                    span: p.span,
+                }],
+            );
+        }
         // `geo.P(x, y)` matches a tuple struct of another module (#216).
         if let PatKind::Variant(n, _) = &p.kind
             && self.positional(n).is_some()
@@ -1171,6 +1261,28 @@ impl Scope<'_> {
             Var(n) => self.positional(n).filter(|&count| count == 0),
             _ => None,
         };
+        // `Rect { w: 1, h: 2 }` builds a struct-like variant imported by
+        // name (#248): its payload struct wrapped in the variant.
+        if let Struct(n, _) | DefaultStruct(n, _) = &e.kind
+            && let Some((variant, payload)) = self.selected_record_variant(&n.name)
+        {
+            let mut fields = std::mem::replace(&mut e.kind, Lit(Literal::Unit));
+            let mut type_args = vec![];
+            if let Struct(n, _) | DefaultStruct(n, _) = &mut fields {
+                n.name = payload;
+                type_args = std::mem::take(&mut n.type_args);
+            }
+            e.kind = Call(
+                Callee {
+                    name: variant,
+                    type_args,
+                },
+                vec![Expr {
+                    kind: fields,
+                    span: e.span,
+                }],
+            );
+        }
         if positional.is_some() {
             let kind = std::mem::replace(&mut e.kind, Lit(Literal::Unit));
             e.kind = match kind {
@@ -1296,7 +1408,17 @@ impl Scope<'_> {
                     self.expr(a)?;
                 }
             }
-            Apply(v, args) | Method(v, _, args) => {
+            Method(v, member, args) => {
+                if let Var(owner) = &v.kind {
+                    let owner = owner.clone();
+                    self.note_shadowed(&owner, member);
+                }
+                self.expr(v)?;
+                for a in args {
+                    self.expr(a)?;
+                }
+            }
+            Apply(v, args) => {
                 self.expr(v)?;
                 for a in args {
                     self.expr(a)?;
@@ -1348,9 +1470,14 @@ impl Scope<'_> {
                 }
                 self.expr(base)?;
             }
-            Construct(_, v, _) | Try(v) | Field(v, _) | Unary(_, v) | Return(Some(v)) => {
+            Field(v, member) => {
+                if let Var(owner) = &v.kind {
+                    let owner = owner.clone();
+                    self.note_shadowed(&owner, member);
+                }
                 self.expr(v)?
             }
+            Construct(_, v, _) | Try(v) | Unary(_, v) | Return(Some(v)) => self.expr(v)?,
             // `Box[Int]` in `Box[Int].of(1)`, and the `P` of `id[P]`.
             Index(a, b) => {
                 if !self.written_type(a)? {

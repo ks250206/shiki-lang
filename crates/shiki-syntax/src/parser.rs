@@ -421,6 +421,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         tuple_structs,
         unit_structs,
         selected_consts: Default::default(),
+        selected_names: Default::default(),
         local_consts: vec![],
         constant_arrays: Default::default(),
         local_const_scope: vec![],
@@ -440,6 +441,9 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         macro_names: vec![],
         self_type: None,
         in_generator: false,
+        await_operand: false,
+        let_value: false,
+        synthetic: 0,
         parens: std::collections::HashSet::new(),
         suffixed: vec![],
         declares_format,
@@ -705,6 +709,7 @@ fn declarations(
             selected.insert(name.text.clone(), qualified);
         }
     }
+    p.selected_names.clone_from(&selected);
     let mut traits = vec![];
     let mut impls = vec![];
     let mut operations = vec![];
@@ -797,10 +802,12 @@ fn declarations(
             if !derives.is_empty()
                 && !(p.at("struct")
                     || p.at("enum")
+                    || p.at("newtype")
                     || (p.at("affine") && matches!(p.next_text(), "struct" | "enum"))
-                    || (p.at("pub") && matches!(p.next_text(), "struct" | "enum" | "affine")))
+                    || (p.at("pub")
+                        && matches!(p.next_text(), "struct" | "enum" | "affine" | "newtype")))
             {
-                return p.error("@derive expects a struct or enum");
+                return p.error("@derive expects a struct, enum or newtype");
             }
             if serde_type.is_some()
                 && !(p.at("struct")
@@ -899,6 +906,13 @@ fn declarations(
             } else if !test && p.eat("macro") {
                 let mut name = p.name()?;
                 name.public = public;
+                if p.selected_names.contains_key(&name.text) {
+                    return Err(Diagnostic::new(
+                        "SHK-N002",
+                        name.span,
+                        format!("'{}' is imported or declared twice", name.text),
+                    ));
+                }
                 if p.inspect {
                     p.macro_names.push(name.clone());
                 }
@@ -949,7 +963,22 @@ fn declarations(
                 } else {
                     None
                 };
+                let has_invariant = predicate.is_some();
                 let (record, constructor, getter) = newtype(name, base, predicate);
+                // A derived trait of a newtype delegates to its wrapped value,
+                // the single `@inner` field (#246).
+                if !derives.is_empty() {
+                    impls.extend(derive::impls(
+                        &derives,
+                        &record.name,
+                        &[],
+                        derive::Shape::Record {
+                            fields: &record.fields,
+                            defaults: &Default::default(),
+                            has_invariant,
+                        },
+                    )?);
+                }
                 structs.push(record);
                 functions.push(constructor);
                 impls.push(getter);
@@ -1815,6 +1844,7 @@ fn declarations(
         suffixed: std::mem::take(&mut p.suffixed),
         reexports: vec![],
         constant_arrays: std::mem::take(&mut p.constant_arrays),
+        shadowed: vec![],
     })
 }
 
@@ -2052,6 +2082,10 @@ struct Parser<'a> {
     local_const_scope: Vec<(String, String)>,
     /// Constants imported by name, each with its qualified name (#216).
     selected_consts: std::collections::HashMap<String, String>,
+    /// Every name imported in braces (`import geo.{clamp}`, #216), with the
+    /// hidden alias of its module: `clamp!(x)` expands an imported macro
+    /// (#248).
+    selected_names: std::collections::HashMap<String, String>,
     /// Names of `struct P(Int, Int)` and `struct U` in this file (#216).
     tuple_structs: std::collections::HashSet<String>,
     unit_structs: std::collections::HashSet<String>,
@@ -2082,6 +2116,14 @@ struct Parser<'a> {
     macro_names: Vec<Name>,
     self_type: Option<(String, Vec<Type>)>,
     in_generator: bool,
+    /// The next `pratt` parses the operand of `await` (#252).
+    await_operand: bool,
+    /// The next expression is the value of `let P = v` in a condition: it
+    /// stops at its first top-level `&&`, so the pattern's bindings are in
+    /// scope in the conditions after it.
+    let_value: bool,
+    /// Synthetic spans handed out for desugared let chains (#252).
+    synthetic: usize,
     /// Spans of parenthesized expressions, so `if let P = (a && b)` keeps
     /// `a && b` as the scrutinee instead of a let chain (#216).
     parens: std::collections::HashSet<(usize, usize)>,
@@ -2271,6 +2313,20 @@ impl<'a> Parser<'a> {
             .filter(|t| t.kind != Kind::Trivia)
             .nth(n - 1)
             .map_or("", |t| t.text(self.source))
+    }
+    /// A line break, then `.name` or `.0` on a later line.
+    fn continuation_ahead(&self) -> bool {
+        if self.token().kind != Kind::Newline {
+            return false;
+        }
+        let mut rest = self.tokens[self.pos..]
+            .iter()
+            .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline));
+        rest.next()
+            .is_some_and(|t| t.kind == Kind::Symbol && t.text(self.source) == ".")
+            && rest
+                .next()
+                .is_some_and(|t| matches!(t.kind, Kind::Ident | Kind::Int))
     }
     fn next_text(&self) -> &'a str {
         self.tokens[self.pos + 1..]
@@ -4149,6 +4205,10 @@ impl<'a> Parser<'a> {
     }
     fn pratt(&mut self, min: u8, allow_struct: bool) -> Fallible<Expr> {
         use ExprKind::*;
+        // Only the operand of this await stops at `?`; nested expressions,
+        // such as call arguments, parse as usual.
+        let stop_at_try = std::mem::take(&mut self.await_operand);
+        let stop_at_and = std::mem::take(&mut self.let_value);
         let start = self.token().span.start;
         let mark = self.mark();
         // `'name: while ...`, `'name: for ...` or `'name: loop ...` (ADR 0099).
@@ -4253,15 +4313,13 @@ impl<'a> Parser<'a> {
             }
             "if" => {
                 let keyword = self.bump().span;
-                let binding = self.let_condition()?;
-                let cond = self.expr(0, false)?;
                 let base = self.locals.len();
-                if let Some(pattern) = &binding {
-                    self.bind_pattern(pattern);
-                }
+                let mut links = self.condition_links()?;
                 let mut yes = self.block()?;
-                if let Some(pattern) = &binding {
-                    yes = self.rebind_body(pattern, yes);
+                for (pattern, _) in links.iter().rev() {
+                    if let Some(pattern) = pattern {
+                        yes = self.rebind_body(pattern, yes);
+                    }
                 }
                 self.locals.truncate(base);
                 let next = self.tokens[self.pos..]
@@ -4280,15 +4338,20 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                if let Some(pattern) = binding {
-                    let fallback = no.map(|expr| *expr).unwrap_or(Expr {
-                        kind: Lit(Literal::Unit),
-                        span: keyword,
-                    });
-                    let (cond, guard) = self.let_chain(cond);
-                    Self::let_match(cond, pattern, guard, yes, fallback)
+                if links.len() > 1 {
+                    self.if_chain(links, yes, no.map(|n| *n), keyword)
                 } else {
-                    If(Box::new(cond), Box::new(yes), no)
+                    match links.pop().expect("a condition") {
+                        (Some(pattern), cond) => {
+                            let fallback = no.map(|expr| *expr).unwrap_or(Expr {
+                                kind: Lit(Literal::Unit),
+                                span: keyword,
+                            });
+                            let (cond, guard) = self.let_chain(cond);
+                            Self::let_match(cond, pattern, guard, yes, fallback)
+                        }
+                        (None, cond) => If(Box::new(cond), Box::new(yes), no),
+                    }
                 }
             }
             "break" => {
@@ -4331,11 +4394,41 @@ impl<'a> Parser<'a> {
             "while" => {
                 let keyword = self.bump().span;
                 let let_span = self.token().span;
-                let binding = self.let_condition()?;
-                let value = self.expr(0, false)?;
+                let base = self.locals.len();
+                let mut links = self.condition_links()?;
+                self.locals.truncate(base);
                 let mut spec = self.loop_spec()?;
                 spec.label = label.take();
-                if let Some(pattern) = binding {
+                if links.len() > 1 {
+                    spec.form = LoopForm::WhileLet;
+                    for (pattern, _) in &links {
+                        if let Some(pattern) = pattern {
+                            self.bind_pattern(pattern);
+                        }
+                    }
+                    let mut body = self.block()?;
+                    for (pattern, _) in links.iter().rev() {
+                        if let Some(pattern) = pattern {
+                            body = self.rebind_body(pattern, body);
+                        }
+                    }
+                    self.locals.truncate(base);
+                    let span = self.span(let_span.start);
+                    let steps = self.chain_steps(links);
+                    let fallback = || Expr {
+                        kind: Break(None, None),
+                        span: let_span,
+                    };
+                    let choice = Self::chain_test(steps, body, &fallback);
+                    While(
+                        Box::new(Expr {
+                            kind: Lit(Literal::Bool(true)),
+                            span: keyword,
+                        }),
+                        spec,
+                        Box::new(Expr { span, ..choice }),
+                    )
+                } else if let Some((Some(pattern), value)) = links.pop_if(|l| l.0.is_some()) {
                     spec.form = LoopForm::WhileLet;
                     let base = self.locals.len();
                     self.bind_pattern(&pattern);
@@ -4358,6 +4451,7 @@ impl<'a> Parser<'a> {
                         Box::new(Expr { kind: choice, span }),
                     )
                 } else {
+                    let (_, value) = links.pop().expect("a condition");
                     While(Box::new(value), spec, Box::new(self.block()?))
                 }
             }
@@ -4375,7 +4469,24 @@ impl<'a> Parser<'a> {
                         None
                     };
                     p.expect("=>")?;
-                    let body = p.expr(0, true)?;
+                    p.nl();
+                    // `Var(name) => yield name,` is `Var(name) => { yield name }`,
+                    // like the statement (#252).
+                    let body = if p.yield_statement() {
+                        let keyword = p.bump();
+                        let value = p.expr(0, true)?;
+                        let span = p.span(keyword.span.start);
+                        let statement = Statement::Discard(Expr {
+                            span,
+                            kind: Unary("yield".into(), Box::new(value)),
+                        });
+                        Expr {
+                            span,
+                            kind: Block(vec![statement], None),
+                        }
+                    } else {
+                        p.expr(0, true)?
+                    };
                     if matches!(p.text(), "=" | "+=" | "-=" | "*=" | "/=" | "%=") {
                         return p.error(
                             "an assignment is a statement, not a match arm value; wrap it in braces: => { x = value }",
@@ -4433,7 +4544,10 @@ impl<'a> Parser<'a> {
             }
             "-" | "!" | "~" | "await" => {
                 let op = self.bump().text(self.source);
-                Unary(op.to_string(), Box::new(self.expr(15, allow_struct)?))
+                self.await_operand = op == "await";
+                let operand = self.expr(15, allow_struct);
+                self.await_operand = false;
+                Unary(op.to_string(), Box::new(operand?))
             }
             "Tensor" | "Quantity" if self.next_text() == "[" => {
                 let (ty, mut scale, offset) = self.numeric_type()?;
@@ -4499,6 +4613,14 @@ impl<'a> Parser<'a> {
                     type_args = args;
                 }
                 if self.eat("!") {
+                    // `clamp!(x)` after `import geo.{clamp}` expands the
+                    // macro of that module (#248).
+                    if !name.text.contains("::")
+                        && !self.meta.contains(&name.text)
+                        && let Some(qualified) = self.selected_names.get(&name.text)
+                    {
+                        name.text.clone_from(qualified);
+                    }
                     self.expect("(")?;
                     let args = self.list(")", |p| p.expr(0, true))?;
                     if self.inspect && name.text.contains("::") {
@@ -4593,9 +4715,26 @@ impl<'a> Parser<'a> {
         let mut comparison = false;
         let mut range = false;
         loop {
+            // A line that starts with `.name` continues the expression as a
+            // method call or field access (#252). No statement can start
+            // with `.`, so this gives meaning only to programs that did not
+            // parse before.
+            if min <= 15 && self.continuation_ahead() {
+                self.nl();
+            }
             let op = self.text();
             let Some(prec) = binding_power(op) else { break };
             if prec < min {
+                break;
+            }
+            // `await f()?` is `(await f())?`: the prefix await takes the
+            // postfix chain up to its first `?` (#252).
+            if op == "?" && stop_at_try {
+                break;
+            }
+            // `&& let` continues the let chain of an if or while (#252), and
+            // a let value ends before the conditions that guard it.
+            if op == "&&" && (stop_at_and || self.let_link_ahead()) {
                 break;
             }
             if prec == 3 && op != "==>" {
@@ -4848,6 +4987,233 @@ impl<'a> Parser<'a> {
         } else {
             Ok(Some(Box::new(self.expr(0, true)?)))
         }
+    }
+
+    /// `&&` followed by `let`, possibly on the next line.
+    fn let_link_ahead(&self) -> bool {
+        self.at("&&")
+            && self.tokens[self.pos + 1..]
+                .iter()
+                .find(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+                .is_some_and(|t| t.text(self.source) == "let")
+    }
+
+    /// The condition of an if or while: `let P = v && c`, a plain
+    /// condition, or several of them joined by `&& let` (#252). Each
+    /// pattern's bindings are visible in the links after it; the caller
+    /// truncates the locals.
+    fn condition_links(&mut self) -> Fallible<Vec<(Option<Pattern>, Expr)>> {
+        let mut links = vec![];
+        loop {
+            let binding = self.let_condition()?;
+            self.let_value = binding.is_some();
+            let mut value = self.expr(0, false)?;
+            self.let_value = false;
+            if let Some(pattern) = &binding {
+                // The guard `let P = v && c` sees the bindings of P, so it
+                // is parsed after they are in scope; let_chain splits it off
+                // again.
+                self.bind_pattern(pattern);
+                while self.at("&&") && !self.let_link_ahead() {
+                    self.bump();
+                    let rhs = self.expr(binding_power("&&").unwrap_or(5) + 1, false)?;
+                    value = Expr {
+                        span: Span {
+                            end: rhs.span.end,
+                            ..value.span
+                        },
+                        kind: ExprKind::Binary("&&".into(), Box::new(value), Box::new(rhs)),
+                    };
+                }
+                if self.at("||") {
+                    return self.error(
+                        "`||` cannot join the conditions of `if let` or `while let`; put the condition in parentheses",
+                    );
+                }
+            }
+            links.push((binding, value));
+            if !self.let_link_ahead() {
+                return Ok(links);
+            }
+            self.bump();
+            self.nl();
+        }
+    }
+
+    /// The links of a let chain as tests in order: a plain condition, or a
+    /// pattern with its matched value and the conditions guarding it.
+    fn chain_steps(&self, links: Vec<(Option<Pattern>, Expr)>) -> Vec<ChainStep> {
+        links
+            .into_iter()
+            .map(|(pattern, value)| match pattern {
+                Some(pattern) => {
+                    let (value, guard) = self.let_chain(value);
+                    ChainStep::Let(Box::new((pattern, value, guard)))
+                }
+                None => ChainStep::Cond(value),
+            })
+            .collect()
+    }
+
+    /// Nested matches and ifs that run `success` when every step of a let
+    /// chain holds, and a fresh `failure` at the first step that fails.
+    fn chain_test(steps: Vec<ChainStep>, success: Expr, failure: &dyn Fn() -> Expr) -> Expr {
+        let mut body = success;
+        for step in steps.into_iter().rev() {
+            body = match step {
+                ChainStep::Cond(cond) => Expr {
+                    span: Span {
+                        end: body.span.end,
+                        ..cond.span
+                    },
+                    kind: ExprKind::If(Box::new(cond), Box::new(body), Some(Box::new(failure()))),
+                },
+                ChainStep::Let(link) => {
+                    let (pattern, value, guard) = *link;
+                    Expr {
+                        span: Span {
+                            end: value.span.end,
+                            ..pattern.span
+                        },
+                        kind: Self::let_match(value, pattern, guard, body, failure()),
+                    }
+                }
+            };
+        }
+        body
+    }
+
+    /// `if let P1 = v1 && let P2 = v2 { yes } else { no }` (#252). Without
+    /// an else block the chain is nested matches. Otherwise the matches
+    /// produce the bindings, `Some((x, y))` or `true`, and one match runs
+    /// `yes` with them or `no`, so `no` appears once. The bindings keep
+    /// their declarations' spans; the hidden uses that move them into the
+    /// payload are synthetic.
+    fn if_chain(
+        &mut self,
+        links: Vec<(Option<Pattern>, Expr)>,
+        yes: Expr,
+        no: Option<Expr>,
+        keyword: Span,
+    ) -> ExprKind {
+        let steps = self.chain_steps(links);
+        let Some(no) = no else {
+            let unit = || Expr {
+                kind: ExprKind::Lit(Literal::Unit),
+                span: keyword,
+            };
+            return Self::chain_test(steps, yes, &unit).kind;
+        };
+        // The innermost binding of each name is the one the body sees.
+        let mut names: Vec<Name> = vec![];
+        for step in &steps {
+            if let ChainStep::Let(link) = step {
+                for n in link.0.bindings() {
+                    names.retain(|m| m.text != n.text);
+                    names.push(n.clone());
+                }
+            }
+        }
+        let file = keyword.file;
+        let mut synthetic = || {
+            self.synthetic += 1;
+            let start = Span::SYNTHETIC + (1 << 30) + self.synthetic;
+            Span {
+                file,
+                start,
+                end: start,
+            }
+        };
+        let flag = |value: bool, span: Span| Expr {
+            kind: ExprKind::Lit(Literal::Bool(value)),
+            span,
+        };
+        if names.is_empty() {
+            let (t, f) = (synthetic(), synthetic());
+            let test = Self::chain_test(steps, flag(true, t), &|| flag(false, f));
+            return ExprKind::If(Box::new(test), Box::new(yes), Some(Box::new(no)));
+        }
+        let uses: Vec<Expr> = names
+            .iter()
+            .map(|n| Expr {
+                kind: ExprKind::Var(Name {
+                    span: synthetic(),
+                    ..n.clone()
+                }),
+                span: synthetic(),
+            })
+            .collect();
+        let binds: Vec<Pattern> = names
+            .iter()
+            .map(|n| Pattern {
+                kind: PatKind::Bind(n.clone()),
+                span: n.span,
+            })
+            .collect();
+        let tuple = |span: Span| Name {
+            text: TUPLE.into(),
+            public: false,
+            span,
+        };
+        let (payload, binding) = if uses.len() == 1 {
+            (
+                uses.into_iter().next().unwrap(),
+                binds.into_iter().next().unwrap(),
+            )
+        } else {
+            let (a, b) = (synthetic(), synthetic());
+            (
+                Expr {
+                    kind: ExprKind::Call(tuple(a).into(), uses),
+                    span: a,
+                },
+                Pattern {
+                    kind: PatKind::Variant(tuple(b), binds),
+                    span: b,
+                },
+            )
+        };
+        let (some, none, some_pattern) = (synthetic(), synthetic(), synthetic());
+        let name = |text: &str, span: Span| Name {
+            text: text.into(),
+            public: false,
+            span,
+        };
+        let success = Expr {
+            kind: ExprKind::Call(name("Some", some).into(), vec![payload]),
+            span: some,
+        };
+        let failure = || Expr {
+            kind: ExprKind::Var(name("None", none)),
+            span: none,
+        };
+        let test = Self::chain_test(steps, success, &failure);
+        let fallback = Pattern {
+            span: no.span,
+            kind: PatKind::Wild,
+        };
+        ExprKind::Match(
+            Box::new(test),
+            vec![
+                Arm {
+                    implicit: false,
+                    let_else: false,
+                    pattern: Pattern {
+                        kind: PatKind::Variant(name("Some", some_pattern), vec![binding]),
+                        span: some_pattern,
+                    },
+                    guard: None,
+                    body: yes,
+                },
+                Arm {
+                    implicit: false,
+                    let_else: false,
+                    pattern: fallback,
+                    guard: None,
+                    body: no,
+                },
+            ],
+        )
     }
 
     fn let_condition(&mut self) -> Fallible<Option<Pattern>> {
@@ -5118,7 +5484,30 @@ impl<'a> Parser<'a> {
         {
             return Ok(name);
         }
-        if !self.aliases.is_empty() && self.aliases.contains(&name.text) && self.eat(".") {
+        // `expr.clamp!(x)` without `import expr`: name the missing import
+        // rather than fail at the `!` (#248).
+        if in_expression
+            && !self.aliases.contains(&name.text)
+            && self.nth_text(2) == "!"
+            && self.nth_text(3) == "("
+        {
+            let member = self.next_text();
+            return Err(Diagnostic::new(
+                "SHK-N001",
+                name.span,
+                format!(
+                    "'{0}' is not an imported module; add `import {0}` to call {0}.{member}!(...), or `import {0}.{{{member}}}` to call {member}!(...)",
+                    name.text
+                ),
+            ));
+        }
+        // A parameter or local variable shadows a module alias in its
+        // scope (#252): `path.len()` then calls a method of the variable.
+        if !self.aliases.is_empty()
+            && self.aliases.contains(&name.text)
+            && !(in_expression && self.locals.contains(&name.text))
+            && self.eat(".")
+        {
             let member = self.name()?;
             name.text.push_str("::");
             name.text.push_str(&member.text);
@@ -5772,6 +6161,12 @@ impl<'a> Parser<'a> {
             kind: ExprKind::Block(lets, Some(Box::new(body))),
         }
     }
+}
+
+/// One link of an if or while let chain (#252).
+enum ChainStep {
+    Cond(Expr),
+    Let(Box<(Pattern, Expr, Option<Expr>)>),
 }
 
 /// Split an assignment target such as `p.items[i].x` into its variable and

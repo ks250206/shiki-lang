@@ -542,6 +542,38 @@ fn checker_messages_name_the_problem_and_the_fix() {
             "SHK-T001",
             "Map[String, Int] does not support indexing; use .get(key)",
         ),
+        // #250: an index assignment names insert, not an array index type.
+        (
+            "fn main() { let mut m: Map[String, Int] = Map.new()\n m[\"a\"] = 1 }",
+            "SHK-T001",
+            "Map[String, Int] does not support index assignment; insert returns the updated collection: write `m = m.insert(key, value)`",
+        ),
+        (
+            "struct H { m: Map[String, Int] }\nfn main() { let mut h = H { m: Map.new() }\n h.m[\"a\"] = 1 }",
+            "SHK-T001",
+            "write `h.m = h.m.insert(key, value)`",
+        ),
+        (
+            "fn main() { let mut s: Set[Int] = Set.new()\n s[1] = true }",
+            "SHK-T001",
+            "Set[Int] does not support index assignment; insert returns the updated collection: write `s = s.insert(item)`",
+        ),
+        // #250: encoding advice at Json.encode, decoding advice at decode.
+        (
+            "newtype Id = Int\nfn main() effects { Console } { println(Json.encode([Id(1)])) }",
+            "SHK-T011",
+            "a newtype cannot be encoded directly; encode its base value with .value()",
+        ),
+        (
+            "struct Spec { n: Int, invariant n > 0 }\nfn main() { let r: Result[Spec, String] = Json.decode(\"{}\") }",
+            "SHK-T011",
+            "convert a plain record and use try_from to check its invariant",
+        ),
+        (
+            "newtype Id = Int\nfn main() { let r: Result[Id, String] = Json.decode(\"1\") }",
+            "SHK-T011",
+            "decode the base value and call the newtype constructor",
+        ),
         (
             "struct K { a: Int }\nfn main() { let ys = [K { a: 1 }].sorted() }",
             "SHK-T001",

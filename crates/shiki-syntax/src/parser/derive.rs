@@ -112,6 +112,8 @@ pub(super) fn impls(
     Ok(out)
 }
 
+/// Generated parameters and locals start with `%`, which no source name
+/// can, so they never collide with a binding or an import alias (#247).
 struct Builder<'a> {
     span: Span,
     target: &'a Name,
@@ -188,18 +190,18 @@ impl Builder<'_> {
     fn then(&self, first: Expr, rest: Expr) -> Expr {
         let decided = self.expr(ExprKind::Binary(
             "!=".into(),
-            Box::new(self.var("c")),
+            Box::new(self.var("%c")),
             Box::new(self.int(0)),
         ));
         let choice = self.expr(ExprKind::If(
             Box::new(decided),
-            Box::new(self.var("c")),
+            Box::new(self.var("%c")),
             Some(Box::new(rest)),
         ));
         self.expr(ExprKind::Block(
             vec![Statement::Let {
                 mutable: false,
-                name: self.name("c"),
+                name: self.name("%c"),
                 annotation: None,
                 value: first,
             }],
@@ -217,7 +219,7 @@ impl Builder<'_> {
             "cmp",
             vec![
                 (self.name("self"), self.receiver()),
-                (self.name("other"), self.receiver()),
+                (self.name("%other"), self.receiver()),
             ],
             self.named_type("Int"),
             body,
@@ -237,7 +239,7 @@ impl Builder<'_> {
         };
         let pairs = fields
             .iter()
-            .map(|(f, _)| (field("self", f), field("other", f)))
+            .map(|(f, _)| (field("self", f), field("%other", f)))
             .collect();
         self.comparison(self.lexicographic(pairs))
     }
@@ -296,45 +298,45 @@ impl Builder<'_> {
             .iter()
             .map(|(v, fields)| {
                 let pairs = (0..fields.len())
-                    .map(|i| (self.var(&format!("l{i}")), self.var(&format!("r{i}"))))
+                    .map(|i| (self.var(&format!("%l{i}")), self.var(&format!("%r{i}"))))
                     .collect();
                 let inner = vec![
                     self.arm(
-                        self.variant_pattern(v, fields.len(), Some("r")),
+                        self.variant_pattern(v, fields.len(), Some("%r")),
                         self.lexicographic(pairs),
                     ),
                     self.arm(self.pattern(PatKind::Wild), self.int(0)),
                 ];
                 self.arm(
-                    self.variant_pattern(v, fields.len(), Some("l")),
-                    self.expr(ExprKind::Match(Box::new(self.var("other")), inner)),
+                    self.variant_pattern(v, fields.len(), Some("%l")),
+                    self.expr(ExprKind::Match(Box::new(self.var("%other")), inner)),
                 )
             })
             .collect();
         let same = self.expr(ExprKind::Match(Box::new(self.var("self")), payloads));
         let differ = self.expr(ExprKind::Binary(
             "!=".into(),
-            Box::new(self.var("i")),
-            Box::new(self.var("j")),
+            Box::new(self.var("%i")),
+            Box::new(self.var("%j")),
         ));
         let body = self.expr(ExprKind::Block(
             vec![
                 Statement::Let {
                     mutable: false,
-                    name: self.name("i"),
+                    name: self.name("%i"),
                     annotation: None,
                     value: index("self"),
                 },
                 Statement::Let {
                     mutable: false,
-                    name: self.name("j"),
+                    name: self.name("%j"),
                     annotation: None,
-                    value: index("other"),
+                    value: index("%other"),
                 },
             ],
             Some(Box::new(self.expr(ExprKind::If(
                 Box::new(differ),
-                Box::new(self.cmp(self.var("i"), self.var("j"))),
+                Box::new(self.cmp(self.var("%i"), self.var("%j"))),
                 Some(Box::new(same)),
             )))),
         ));
