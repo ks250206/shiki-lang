@@ -43,8 +43,6 @@ Shiki today many benchmarks take minutes on it (see [Status](#status)).
 
 - Json::ParseDom parses into `std.serde.Value`, Shiki's untyped JSON value.
   Json::ParseMapping and Json::Generate use the typed `Json` codec.
-- Template::Regex escapes the braces in `\{\{(.*?)\}\}` because `std.regex`
-  rejects the unescaped pattern that RE2 and PCRE accept.
 - Matmul::T4, T8 and T16 split the rows into contiguous blocks and run them with
   `Task.all`. Native builds run tasks on one thread, so they measure the task
   overhead rather than parallel speed-up.
@@ -124,7 +122,9 @@ Limits and gaps:
   while `Json.decode` accepts 4 MiB, and `Csv.records` accepts at most 4 MiB
   with no streaming reader for strings. `run.js` needs 0.9 MB of JSON and
   7.5 MB of CSV.
-- `std.regex` rejects `{{(.*?)}}` and its error does not say why.
+- Fixed by ADR 0212: `std.regex` rejected `{{(.*?)}}` and its error did not
+  say why. A `{` that cannot start a counted repetition is now a literal, as in
+  RE2, and errors name the parser's reason.
 - A closure passed to `Task.all` cannot destructure a tuple parameter, and the
   error message does not point at the parameter.
 - `--explain` reports copies that do not happen (SHK-B005, for example

@@ -1,0 +1,17 @@
+// A `{` that cannot start a counted repetition is a literal, as in RE2
+// (ADR 0212), and an invalid pattern's error names the parser's reason.
+// All targets run this file, the JavaScript backend included.
+import std.regex
+
+fn main() -> Result[Unit, String] effects { Console } {
+  println(regex.find_all("{{(.*?)}}", "<p>{{ A }} {x} {{B}}</p>"))
+  println(regex.replace_all_with("{{(.*?)}}", "Hi {{name}}!", fn(g: Array[Option[String]]) { g[1].unwrap().to_upper() }))
+  for p in ["{", "}", "{}", "a{", "a{x}", "a{,2}", "a{2, }", "x{{2}}", "\\b{", "\\b{2}", "{a}{2}", "a{2}{", "a{2}", "a{ 2 }", "a{2,}", "a{2, 3}", "\\x{41}{2}", "\\p{Greek}{", "[{]{2}"] {
+    println(p + " " + regex.find_all(p, "{}{a}aaa{{2}}{,2}a{2, }AA{\u{3b1}").to_string())
+  }
+  // Errors name the reason. `a{3,2}` fails with its braces escaped too.
+  for p in ["a{3,2}", "(", ")", "*", "[a", "[z-a]", "\\", "\\1", "\\q", "(?<n>a)(?<n>b)", "(?<>a)", "(?z)", "(?ii)", "(?i-)", "(?=a)", "\\x{110000}", "\\x{}", "\\xZZ", "\\p{foo}", "\\p{sc=foo}", "(?-u)\\W", "(?-u)\\pL", "a{4294967296}", "\\w{100}", "\\b{x}", "\\b{start", "(?<1a>x)", "[\\b]"] {
+    println(p + " " + regex.is_match(p, "x").to_string())
+  }
+  Ok(())
+}

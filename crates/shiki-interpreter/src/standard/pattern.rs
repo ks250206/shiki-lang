@@ -38,12 +38,17 @@ fn compile_cached(pattern: &str) -> Data<Regex> {
     }) {
         return Ok(found);
     }
-    let regex = RegexBuilder::new(pattern)
-        .size_limit(1 << 20)
-        .dfa_size_limit(1 << 20)
-        .nest_limit(64)
-        .build()
-        .map_err(|_| "invalid or oversized regex")?;
+    // A `{` that cannot start a counted repetition is a literal, as in RE2
+    // and PCRE (ADR 0212): `{{(.*?)}}` matches `{{name}}`. The pattern is
+    // read as written first, so a pattern the engine accepts keeps its
+    // meaning, and a pattern that fails either way reports its own error.
+    let regex = match build(pattern) {
+        Ok(regex) => regex,
+        Err(error) => match literal_braces(pattern).map(|p| build(&p)) {
+            Some(Ok(regex)) => regex,
+            _ => return Err(error),
+        },
+    };
     REGEX_CACHE.with(|cache| {
         let mut entries = cache.borrow_mut();
         if entries.len() >= CACHE_CAPACITY {
@@ -52,6 +57,111 @@ fn compile_cached(pattern: &str) -> Data<Regex> {
         entries.push((pattern.to_owned(), regex.clone()));
     });
     Ok(regex)
+}
+
+/// The engine's limits: 1 MiB of compiled program and 64 levels of nested
+/// groups and classes. An error names the reason the parser gave.
+fn build(pattern: &str) -> Result<Regex, String> {
+    RegexBuilder::new(pattern)
+        .size_limit(1 << 20)
+        .dfa_size_limit(1 << 20)
+        .nest_limit(64)
+        .build()
+        .map_err(|error| {
+            let reason = match &error {
+                // The syntax error ends with `error: <reason>` after a
+                // picture of the pattern.
+                regex::Error::Syntax(text) => text
+                    .rsplit_once("\nerror: ")
+                    .map_or(text.as_str(), |(_, reason)| reason)
+                    .to_owned(),
+                regex::Error::CompiledTooBig(limit) => {
+                    format!("compiled regex exceeds size limit of {limit} bytes")
+                }
+                other => other.to_string(),
+            };
+            format!("invalid or oversized regex: {reason}")
+        })
+}
+
+/// `pattern` with every `{` that cannot start a counted repetition escaped,
+/// or None when there is none. A counted repetition is `{n}`, `{n,}` or
+/// `{n,m}` (the engine allows spaces around the numbers); the braces of
+/// `\x{..}`, `\u{..}`, `\U{..}`, `\p{..}`, `\P{..}` and `\b{start}` belong to
+/// their escape. `}` is already a literal outside a repetition.
+fn literal_braces(pattern: &str) -> Option<String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut changed = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            let escape = chars.get(i + 1).copied();
+            let mut end = (i + 2).min(chars.len());
+            let braced = match escape {
+                Some('x' | 'u' | 'U' | 'p' | 'P') => chars.get(i + 2) == Some(&'{'),
+                Some('b') => {
+                    chars.get(i + 2) == Some(&'{')
+                        && chars
+                            .get(i + 3)
+                            .is_some_and(|c| c.is_ascii_alphabetic() || *c == '-')
+                }
+                _ => false,
+            };
+            if braced {
+                end = chars[i + 2..]
+                    .iter()
+                    .position(|&c| c == '}')
+                    .map_or(chars.len(), |k| i + 2 + k + 1);
+            }
+            out.extend(&chars[i..end]);
+            i = end;
+            continue;
+        }
+        if c == '{' && !counted_repetition(&chars[i + 1..]) {
+            out.push_str("\\{");
+            changed = true;
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    changed.then_some(out)
+}
+
+/// Whether `rest`, the text after a `{`, closes a counted repetition:
+/// spaces, digits, spaces, then `}`, `,}` or `,` spaces digits spaces `}`.
+fn counted_repetition(rest: &[char]) -> bool {
+    fn number(rest: &[char], mut i: usize) -> Option<usize> {
+        while rest.get(i).is_some_and(|c| c.is_whitespace()) {
+            i += 1;
+        }
+        let digits = i;
+        while rest.get(i).is_some_and(char::is_ascii_digit) {
+            i += 1;
+        }
+        if i == digits {
+            return None;
+        }
+        while rest.get(i).is_some_and(|c| c.is_whitespace()) {
+            i += 1;
+        }
+        Some(i)
+    }
+    let Some(mut i) = number(rest, 0) else {
+        return false;
+    };
+    if rest.get(i) == Some(&',') {
+        i += 1;
+        if rest.get(i) != Some(&'}') {
+            match number(rest, i) {
+                Some(end) => i = end,
+                None => return false,
+            }
+        }
+    }
+    rest.get(i) == Some(&'}')
 }
 
 pub(crate) fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {

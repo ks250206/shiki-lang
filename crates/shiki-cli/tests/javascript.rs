@@ -517,6 +517,8 @@ fn compare_execution_and_trap_spans() {
         "std-time-zones",
         "std-regex-engine",
         "std-regex-json",
+        // Literal braces and error reasons (ADR 0212).
+        "std-regex-braces",
         "std-hash-digests",
         "tensor-factorizations",
         "std-linalg-dense",
@@ -2298,7 +2300,9 @@ fn main() effects { Console } {
     let run = |target| success(cli(dir, &["run", "limit.shiki", "--target", target]));
     let expected = run("interpreter");
     assert!(
-        expected.contains("\\w{21} Err(\"invalid or oversized regex\")"),
+        expected.contains(
+            "\\w{21} Err(\"invalid or oversized regex: compiled regex exceeds size limit of 1048576 bytes\")"
+        ),
         "{expected}"
     );
     assert_eq!(run("js"), expected);

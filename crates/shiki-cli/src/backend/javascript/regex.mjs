@@ -15,7 +15,7 @@ const RX_BOOL_PROPS = "ASCII_Hex_Digit Alphabetic Bidi_Control Bidi_Mirrored Cas
 class RegexError extends Error {}
 class RegexUnsupported extends Error {}
 const RX_BAD = "invalid or oversized regex";
-const rxBad = () => { throw new RegexError(RX_BAD); };
+const rxBad = reason => { throw new RegexError(`${RX_BAD}: ${reason}`); };
 const RX_LIMIT = 16 << 20;
 const RX_MATCHES = 1 << 20;
 const rxChar = cp => String.fromCodePoint(cp);
@@ -127,9 +127,9 @@ class RegexParser {
     let ast;
     if (!top) ast = rxSeq(concat);
     else if (top.alt) ast = rxAltOf([...top.asts, rxSeq(concat)]);
-    else rxBad();
-    if (this.groups.length) rxBad();
-    if (rxDepth(ast) > 64) rxBad();
+    else rxBad("unclosed group");
+    if (this.groups.length) rxBad("unclosed group");
+    if (rxDepth(ast) > 64) rxBad("exceed the maximum number of nested parentheses/brackets (64)");
     return ast;
   }
   pushGroup(concat) {
@@ -151,7 +151,7 @@ class RegexParser {
       alt = top;
       top = this.groups.pop();
     }
-    if (!top || top.alt) rxBad();
+    if (!top || top.alt) rxBad("unopened group");
     this.ws = top.ws;
     this.bump();
     top.group.ast = alt ? rxAltOf([...alt.asts, rxSeq(inner)]) : rxSeq(inner);
@@ -160,7 +160,7 @@ class RegexParser {
   }
   repeatable(concat) {
     const ast = concat.pop();
-    if (!ast || ast.t === "empty" || ast.t === "flags") rxBad();
+    if (!ast || ast.t === "empty" || ast.t === "flags") rxBad("repetition operator missing expression");
     return ast;
   }
   uncounted(concat, op) {
@@ -175,30 +175,28 @@ class RegexParser {
   }
   counted(concat) {
     const ast = this.repeatable(concat);
-    if (!this.bumpAndBumpSpace()) rxBad();
+    const unclosed = "unclosed counted repetition";
+    // The count or why it is not one, reported only once read.
+    const count = n => typeof n === "string" ? rxBad(n) : n;
+    if (!this.bumpAndBumpSpace()) rxBad(unclosed);
     const start = this.decimal();
-    if (this.eof()) rxBad();
+    if (this.eof()) rxBad(unclosed);
     let min, max;
     if (this.is(",")) {
-      if (!this.bumpAndBumpSpace()) rxBad();
-      if (start === null) rxBad();
-      min = start;
+      if (!this.bumpAndBumpSpace()) rxBad(unclosed);
+      min = count(start);
       if (this.is("}")) max = null;
-      else {
-        max = this.decimal();
-        if (max === null) rxBad();
-      }
+      else max = count(this.decimal());
     } else {
-      if (start === null) rxBad();
-      min = max = start;
+      min = max = count(start);
     }
-    if (this.eof() || !this.is("}")) rxBad();
+    if (this.eof() || !this.is("}")) rxBad(unclosed);
     let greedy = true;
     if (this.bumpAndBumpSpace() && this.is("?")) {
       greedy = false;
       this.bump();
     }
-    if (max !== null && min > max) rxBad();
+    if (max !== null && min > max) rxBad("invalid repetition count range, the start must be <= the end");
     concat.push({ t: "rep", min, max, greedy, ast });
   }
   decimal() {
@@ -209,24 +207,25 @@ class RegexParser {
       this.bumpAndBumpSpace();
     }
     while (!this.eof() && rxTest(RX_WHITE, this.c)) this.bumpAndBumpSpace();
-    if (!digits || BigInt(digits) > 0xffffffffn) return null;
+    if (!digits) return "repetition quantifier expects a valid decimal";
+    if (BigInt(digits) > 0xffffffffn) return "decimal literal invalid";
     return Number(digits);
   }
   group() {
     this.bump();
     this.bumpSpace();
-    if (this.bumpIf("?=") || this.bumpIf("?!") || this.bumpIf("?<=") || this.bumpIf("?<!")) rxBad();
+    if (this.bumpIf("?=") || this.bumpIf("?!") || this.bumpIf("?<=") || this.bumpIf("?<!")) rxBad("look-around, including look-ahead and look-behind, is not supported");
     if (this.bumpIf("?P<") || this.bumpIf("?<")) {
       const index = ++this.captures;
       return { t: "group", kind: "cap", index, name: this.captureName() };
     }
     if (this.bumpIf("?")) {
-      if (this.eof()) rxBad();
+      if (this.eof()) rxBad("unclosed group");
       const flags = this.flags();
       const end = rxChar(this.c);
       this.bump();
       if (end === ")") {
-        if (!flags.length) rxBad();
+        if (!flags.length) rxBad("repetition operator missing expression");
         return { t: "flags", flags };
       }
       return { t: "group", kind: "nc", flags };
@@ -234,19 +233,20 @@ class RegexParser {
     return { t: "group", kind: "cap", index: ++this.captures, name: null };
   }
   captureName() {
-    if (this.eof()) rxBad();
+    if (this.eof()) rxBad("unclosed capture group name");
     const start = this.i;
     for (;;) {
       if (this.is(">")) break;
       const c = this.c, first = this.i === start;
       const ok = c === 95 || (first ? rxTest(RX_ALPHA, c) : c === 46 || c === 91 || c === 93 || rxTest(RX_ALNUM, c));
-      if (!ok) rxBad();
+      if (!ok) rxBad("invalid capture group character");
       if (!this.bump()) break;
     }
-    if (this.eof()) rxBad();
+    if (this.eof()) rxBad("unclosed capture group name");
     const name = String.fromCodePoint(...this.p.slice(start, this.i));
     this.bump();
-    if (!name || this.names.has(name)) rxBad();
+    if (!name) rxBad("empty capture group name");
+    if (this.names.has(name)) rxBad("duplicate capture group name");
     this.names.add(name);
     return name;
   }
@@ -257,16 +257,17 @@ class RegexParser {
       const c = rxChar(this.c);
       if (c === "-") {
         lastNegation = true;
-        if (items.includes("-")) rxBad();
+        if (items.includes("-")) rxBad("flag negation operator repeated");
         items.push("-");
       } else {
         lastNegation = false;
-        if (!"imsUuRx".includes(c) || c.length !== 1 || items.includes(c)) rxBad();
+        if (!"imsUuRx".includes(c) || c.length !== 1) rxBad("unrecognized flag");
+        if (items.includes(c)) rxBad("duplicate flag");
         items.push(c);
       }
-      if (!this.bump()) rxBad();
+      if (!this.bump()) rxBad("expected flag but got end of regex");
     }
-    if (lastNegation) rxBad();
+    if (lastNegation) rxBad("dangling flag negation operator");
     return items;
   }
   primitive() {
@@ -279,9 +280,9 @@ class RegexParser {
     return { t: "lit", c: c.codePointAt(0), kind: "verbatim" };
   }
   escape() {
-    if (!this.bump()) rxBad();
+    if (!this.bump()) rxBad("incomplete escape sequence, reached end of pattern prematurely");
     const cp = this.c, c = rxChar(cp);
-    if (rxIsDigit(cp)) rxBad();
+    if (rxIsDigit(cp)) rxBad("backreferences are not supported");
     if (c === "x" || c === "u" || c === "U") return this.hex(c);
     if (c === "p" || c === "P") return this.unicodeClass();
     if ("dswDSW".includes(c) && c.length === 1) {
@@ -305,11 +306,11 @@ class RegexParser {
       }
       return { t: "assert", kind: "word" };
     }
-    rxBad();
+    rxBad("unrecognized escape sequence");
   }
   specialWordBoundary() {
     const start = this.i;
-    if (!this.bumpAndBumpSpace()) rxBad();
+    if (!this.bumpAndBumpSpace()) rxBad("found either the beginning of a special word boundary or a bounded repetition on a \\b with an opening brace, but no closing brace");
     const valid = c => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 45;
     if (!valid(this.c)) {
       this.i = start;
@@ -320,44 +321,44 @@ class RegexParser {
       name += rxChar(this.c);
       this.bumpAndBumpSpace();
     }
-    if (this.eof() || !this.is("}")) rxBad();
+    if (this.eof() || !this.is("}")) rxBad("special word boundary assertion is either unclosed or contains an invalid character");
     this.bump();
     const kind = { start: "wordStart", end: "wordEnd", "start-half": "wordStartHalf", "end-half": "wordEndHalf" }[name];
-    if (!kind) rxBad();
+    if (!kind) rxBad("unrecognized special word boundary assertion, valid choices are: start, end, start-half or end-half");
     return kind;
   }
   hex(c) {
     const digits = c === "x" ? 2 : c === "u" ? 4 : 8;
-    if (!this.bumpAndBumpSpace()) rxBad();
+    if (!this.bumpAndBumpSpace()) rxBad("incomplete escape sequence, reached end of pattern prematurely");
     let hex = "";
     const braced = this.is("{");
     if (braced) {
       while (this.bumpAndBumpSpace() && !this.is("}")) {
-        if (!rxIsHex(this.c)) rxBad();
+        if (!rxIsHex(this.c)) rxBad("invalid hexadecimal digit");
         hex += rxChar(this.c);
       }
-      if (this.eof()) rxBad();
+      if (this.eof()) rxBad("incomplete escape sequence, reached end of pattern prematurely");
       this.bumpAndBumpSpace();
-      if (!hex) rxBad();
+      if (!hex) rxBad("hexadecimal literal empty");
     } else {
       for (let k = 0; k < digits; k++) {
-        if (k > 0 && !this.bumpAndBumpSpace()) rxBad();
-        if (!rxIsHex(this.c)) rxBad();
+        if (k > 0 && !this.bumpAndBumpSpace()) rxBad("incomplete escape sequence, reached end of pattern prematurely");
+        if (!rxIsHex(this.c)) rxBad("invalid hexadecimal digit");
         hex += rxChar(this.c);
       }
       this.bumpAndBumpSpace();
     }
     const value = BigInt("0x" + hex);
-    if (value > 0x10ffffn || (value >= 0xd800n && value <= 0xdfffn)) rxBad();
+    if (value > 0x10ffffn || (value >= 0xd800n && value <= 0xdfffn)) rxBad("hexadecimal literal is not a Unicode scalar value");
     return { t: "lit", c: Number(value), kind: digits === 2 && !braced ? "byte" : "hex" };
   }
   unicodeClass() {
     const negated = this.is("P");
-    if (!this.bumpAndBumpSpace()) rxBad();
+    if (!this.bumpAndBumpSpace()) rxBad("incomplete escape sequence, reached end of pattern prematurely");
     if (this.is("{")) {
       let name = "";
       while (this.bumpAndBumpSpace() && !this.is("}")) name += rxChar(this.c);
-      if (this.eof()) rxBad();
+      if (this.eof()) rxBad("incomplete escape sequence, reached end of pattern prematurely");
       this.bump();
       for (const op of ["!=", ":", "="]) {
         const at = name.indexOf(op);
@@ -368,7 +369,7 @@ class RegexParser {
       return { t: "uclass", negated, name };
     }
     const c = this.c;
-    if (c === 92) rxBad();
+    if (c === 92) rxBad("invalid Unicode character class");
     this.bumpAndBumpSpace();
     return { t: "uclass", negated, name: rxChar(c), one: true };
   }
@@ -376,7 +377,7 @@ class RegexParser {
     let union = [];
     for (;;) {
       this.bumpSpace();
-      if (this.eof()) rxBad();
+      if (this.eof()) rxBad("unclosed character class");
       const c = rxChar(this.c), next = this.peek();
       if (c === "[") {
         if (this.classes.length) {
@@ -411,20 +412,20 @@ class RegexParser {
     return { t: "binop", op: top.op, lhs: top.lhs, rhs };
   }
   classOpen(parent) {
-    if (!this.bumpAndBumpSpace()) rxBad();
+    if (!this.bumpAndBumpSpace()) rxBad("unclosed character class");
     let negated = false;
     if (this.is("^")) {
       negated = true;
-      if (!this.bumpAndBumpSpace()) rxBad();
+      if (!this.bumpAndBumpSpace()) rxBad("unclosed character class");
     }
     const union = [];
     while (this.is("-")) {
       union.push({ t: "lit", c: 45, kind: "verbatim" });
-      if (!this.bumpAndBumpSpace()) rxBad();
+      if (!this.bumpAndBumpSpace()) rxBad("unclosed character class");
     }
     if (!union.length && this.is("]")) {
       union.push({ t: "lit", c: 93, kind: "verbatim" });
-      if (!this.bumpAndBumpSpace()) rxBad();
+      if (!this.bumpAndBumpSpace()) rxBad("unclosed character class");
     }
     this.classes.push({ union: parent, set: { t: "bracket", negated, kind: null } });
     return union;
@@ -438,14 +439,15 @@ class RegexParser {
   classRange() {
     const first = this.classItem();
     this.bumpSpace();
-    if (this.eof()) rxBad();
+    if (this.eof()) rxBad("unclosed character class");
     if (!this.is("-") || this.peekSpace() === 93 || this.peekSpace() === 45) {
-      if (first.t === "dot" || first.t === "assert") rxBad();
+      if (first.t === "dot" || first.t === "assert") rxBad("invalid escape sequence found in character class");
       return first;
     }
-    if (!this.bumpAndBumpSpace()) rxBad();
+    if (!this.bumpAndBumpSpace()) rxBad("unclosed character class");
     const last = this.classItem();
-    if (first.t !== "lit" || last.t !== "lit" || first.c > last.c) rxBad();
+    if (first.t !== "lit" || last.t !== "lit") rxBad("invalid range boundary, must be a literal");
+    if (first.c > last.c) rxBad("invalid character class range, the start must be <= the end");
     return { t: "range", a: first, b: last };
   }
   asciiClass() {
@@ -514,25 +516,25 @@ function rxProperty(node) {
     const norm = rxNormalize(node.name);
     const prop = norm !== "cf" && norm !== "sc" && norm !== "lc" ? names.get(norm) : undefined;
     if (prop !== undefined) {
-      if (prop !== "White_Space" && !bool.has(prop)) rxBad();
+      if (prop !== "White_Space" && !bool.has(prop)) rxBad("Unicode property not found");
       source = `\\p{${prop}}`;
     } else if (gencat(norm)) {
       const value = gencat(norm);
       source = ["Any", "Assigned", "ASCII"].includes(value) ? `\\p{${value}}` : `\\p{General_Category=${value}}`;
     } else if (script.has(norm)) source = `\\p{Script=${script.get(norm)}}`;
-    else rxBad();
+    else rxBad("Unicode property not found");
   } else {
     const prop = names.get(rxNormalize(node.name)), value = rxNormalize(node.value);
     if (prop === "General_Category") {
       const v = gencat(value);
-      if (!v) rxBad();
+      if (!v) rxBad("Unicode property value not found");
       source = ["Any", "Assigned", "ASCII"].includes(v) ? `\\p{${v}}` : `\\p{General_Category=${v}}`;
     } else if (prop === "Script" || prop === "Script_Extensions") {
-      if (!script.has(value)) rxBad();
+      if (!script.has(value)) rxBad("Unicode property value not found");
       source = `\\p{${prop}=${script.get(value)}}`;
     } else if (["Age", "Grapheme_Cluster_Break", "Sentence_Break", "Word_Break"].includes(prop)) {
       throw new RegexUnsupported(`the regex property \\p{${node.name}=${node.value}} is not supported on JavaScript`);
-    } else rxBad();
+    } else rxBad(prop === undefined ? "Unicode property not found" : "Unicode property value not found");
   }
   try {
     new RegExp(source, "v");
@@ -592,19 +594,21 @@ function rxTranslate(ast) {
     switch (item.t) {
       case "lit": case "range": {
         const [a, b] = item.t === "lit" ? [item, item] : [item.a, item.b];
-        if (a.c > 0x7f || b.c > 0x7f) rxBad();
+        // A `\xNN` byte above 0x7F could match invalid UTF-8; another
+        // character is Unicode, which a byte class cannot hold.
+        for (const x of [a, b]) if (x.c > 0x7f) rxBad(x.kind === "byte" ? "pattern can match invalid UTF-8" : "Unicode not allowed here");
         return [[a.c, b.c]];
       }
       case "ascii": {
-        if (item.negated) rxBad();
+        if (item.negated) rxBad("pattern can match invalid UTF-8");
         return f.i ? asciiFold(RX_ASCII_CLASSES[item.name]) : RX_ASCII_CLASSES[item.name];
       }
-      case "uclass": return rxBad();
+      case "uclass": return rxBad("Unicode not allowed here");
       case "perl":
-        if (item.negated) rxBad();
+        if (item.negated) rxBad("pattern can match invalid UTF-8");
         return RX_ASCII_CLASSES[{ d: "digit", s: "space", w: "word" }[item.kind]];
       case "bracket": {
-        if (item.negated) rxBad();
+        if (item.negated) rxBad("pattern can match invalid UTF-8");
         const inner = byteSet(item.kind);
         return f.i ? asciiFold(inner) : inner;
       }
@@ -649,14 +653,14 @@ function rxTranslate(ast) {
         f = rxApplyFlags(f, n.flags);
         return rxNode("empty", 0, 0);
       case "lit": {
-        if (!f.u && n.kind === "byte" && n.c > 0x7f) rxBad();
+        if (!f.u && n.kind === "byte" && n.c > 0x7f) rxBad("pattern can match invalid UTF-8");
         if (f.i && (f.u || (n.c < 128 && /[A-Za-z]/.test(rxChar(n.c))))) {
           return rxNode("lit", 1, 1, { c: n.c, ci: true, uni: f.u });
         }
         return rxNode("lit", 1, 1, { c: n.c, ci: false });
       }
       case "dot":
-        if (!f.u) rxBad();
+        if (!f.u) rxBad("pattern can match invalid UTF-8");
         return rxNode("dot", 1, 1, { any: f.s, crlf: f.R });
       case "assert": {
         const word = f.u ? "U" : "A";
@@ -669,12 +673,12 @@ function rxTranslate(ast) {
       }
       case "perl":
         if (!f.u) {
-          if (n.negated) rxBad();
+          if (n.negated) rxBad("pattern can match invalid UTF-8");
           return cls({ o: "set", r: byteSet(n) });
         }
         return cls(n.negated ? { o: "not", x: { o: "perl", w: n.kind } } : { o: "perl", w: n.kind });
       case "uclass":
-        if (!f.u) rxBad();
+        if (!f.u) rxBad("Unicode not allowed here");
         return cls(foldNegate(rxProperty(n), n.negated));
       case "bracket":
         if (!f.u) return cls({ o: "set", r: byteSet(n) });
@@ -1211,7 +1215,7 @@ function rxPike(program, s, from, anchored, nslots) {
 class CompiledRegex {
   constructor(pattern) {
     const hir = rxTranslate(new RegexParser(pattern).parse());
-    if (rxCost(hir) + 200 > 1 << 20) rxBad();
+    if (rxCost(hir) + 200 > 1 << 20) rxBad("compiled regex exceeds size limit of 1048576 bytes");
     const groups = rxGroups(hir);
     this.groupCount = groups.reduce((n, g) => Math.max(n, g.index), 0) + 1;
     this.names = Array.from({ length: this.groupCount }, () => null);
@@ -1282,12 +1286,78 @@ class CompiledRegex {
   }
 }
 const rxCache = new Map();
+// `pattern` with every `{` that cannot start a counted repetition (`{n}`,
+// `{n,}`, `{n,m}`, spaces allowed around the numbers) escaped, as RE2 reads
+// it, or null when there is none (ADR 0212). The braces of `\x{..}`,
+// `\u{..}`, `\U{..}`, `\p{..}`, `\P{..}` and `\b{start}` belong to the escape.
+function rxLiteralBraces(pattern) {
+  const cs = Array.from(pattern);
+  const white = c => c !== undefined && RX_WHITE.test(c);
+  const digit = c => c !== undefined && c >= "0" && c <= "9";
+  const number = i => {
+    while (white(cs[i])) i++;
+    const from = i;
+    while (digit(cs[i])) i++;
+    if (i === from) return null;
+    while (white(cs[i])) i++;
+    return i;
+  };
+  const counted = i => {
+    let k = number(i);
+    if (k === null) return false;
+    if (cs[k] === ",") {
+      k++;
+      if (cs[k] !== "}") {
+        k = number(k);
+        if (k === null) return false;
+      }
+    }
+    return cs[k] === "}";
+  };
+  let out = "", changed = false;
+  for (let i = 0; i < cs.length;) {
+    const c = cs[i];
+    if (c === "\\") {
+      const e = cs[i + 1];
+      let end = Math.min(i + 2, cs.length);
+      const braced = cs[i + 2] === "{" && ("xuUpP".includes(e ?? "_") || (e === "b" && /^[A-Za-z-]$/.test(cs[i + 3] ?? "")));
+      if (braced) {
+        const close = cs.indexOf("}", i + 2);
+        end = close < 0 ? cs.length : close + 1;
+      }
+      out += cs.slice(i, end).join("");
+      i = end;
+      continue;
+    }
+    if (c === "{" && !counted(i + 1)) {
+      out += "\\{";
+      changed = true;
+    } else out += c;
+    i++;
+  }
+  return changed ? out : null;
+}
+function rxBuild(pattern) {
+  try {
+    return new CompiledRegex(pattern);
+  } catch (e) {
+    // A pattern is read as written first; a `{` that cannot start a
+    // counted repetition is then a literal (ADR 0212).
+    const literal = e instanceof RegexError ? rxLiteralBraces(pattern) : null;
+    if (literal === null) throw e;
+    try {
+      return new CompiledRegex(literal);
+    } catch {
+      throw e;
+    }
+  }
+}
 function rxCompile(pattern) {
   let compiled = rxCache.get(pattern);
   if (compiled) {
     rxCache.delete(pattern);
   } else {
-    compiled = new CompiledRegex(pattern);
+    compiled = rxBuild(pattern);
     if (rxCache.size >= 64) rxCache.delete(rxCache.keys().next().value);
   }
   rxCache.set(pattern, compiled);
