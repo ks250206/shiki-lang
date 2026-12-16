@@ -371,6 +371,14 @@ function aggregate(value, parts, span) {
   return value;
 }
 function array(values, span) { return aggregate(values, values, span); }
+// `Map.from(pairs)` and `Set.from(items)`: the later of two equal keys wins
+// (ADR 0208).
+function mapFromPairs(pairs, span) {
+  const result = new Map();
+  for (const item of pairs) result.set(keyOf(item.fields[0]), item.fields[1]);
+  return aggregate(result, result.values(), span);
+}
+function setFromItems(items, span) { return aggregate(new Set(items.map(keyOf)), [], span); }
 // The uses of array consts, each built on first evaluation (ADR 0168).
 const constantArrays = [];
 // `values.reachable(links, roots)`: the values reachable from the roots, in

@@ -1110,6 +1110,47 @@ fn selected_imports_span_lines_and_parentheses_end_a_let_chain() {
 }
 
 #[test]
+fn async_closures_nested_async_functions_and_async_methods() {
+    let src = "trait Repo {\n  async fn find(self: Self, id: Int) -> Int effects { Async }\n}\n\
+        struct S {}\n\
+        impl S {\n  async fn open() -> S effects { Async } { S {} }\n  async fn get(self: Self) -> Int effects { Async } { 1 }\n}\n\
+        async fn main() effects { Async } {\n  let f = async fn(x: Int) -> Int effects { Async } { x }\n  async fn local() -> Int effects { Async } { 2 }\n}\n";
+    let program = parse(src).unwrap();
+    assert_eq!(program.cst.text(src), src);
+    let repo = &program.traits[0].methods[0];
+    assert!(repo.asynchronous && repo.effects.async_callback);
+    // The associated function is hoisted and called like an async fn; the
+    // method keeps the async calling convention (ADR 0200).
+    let open = program
+        .functions
+        .iter()
+        .find(|f| f.name.text == "S@open")
+        .unwrap();
+    assert!(open.asynchronous && !open.effects.async_callback);
+    let get = &program.impls[0].methods[0];
+    assert!(get.asynchronous && get.effects.async_callback);
+    let local = program
+        .functions
+        .iter()
+        .find(|f| f.name.text == "main$local")
+        .unwrap();
+    assert!(local.asynchronous);
+    let main = program
+        .functions
+        .iter()
+        .find(|f| f.name.text == "main")
+        .unwrap();
+    assert!(main.body.any(&mut |e| matches!(
+        &e.kind,
+        ExprKind::Closure(c) if c.effects.async_callback
+    )));
+    // An async closure is an expression, not the start of a declaration.
+    assert!(parse("fn main() { let g = async fn(x: Int) -> Int { x } }").is_err());
+    let call = "async fn main() effects { Async } {\n  let n = await twice(async fn(x: Int) -> Int effects { Async } { x }, 1)\n}\n";
+    assert_eq!(parse(call).unwrap().cst.text(call), call);
+}
+
+#[test]
 fn leading_dots_continue_expressions_and_await_binds_before_try() {
     // A line that starts with `.name` continues the expression (#252),
     // across comments, in every expression position.

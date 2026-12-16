@@ -269,7 +269,7 @@ impl Checked<'_> {
                 .unwrap();
             }
             for name in &self.runtime {
-                if matches!(*name, "files" | "entropy") {
+                if matches!(*name, "files" | "entropy" | "environment") {
                     continue;
                 }
                 if *name == "cnn" {
@@ -306,10 +306,16 @@ impl Checked<'_> {
         if entropy {
             out.push_str(include_str!("entropy.rs.in"));
         }
+        // The policy's environment variables (ADR 0209).
+        let environment = self.runtime.contains("environment") && !wasm;
+        if environment {
+            out.push_str(include_str!("environment.rs.in"));
+        }
         let mut funcs = String::new();
         let mut tasks = String::new();
         let mut producers = String::new();
         let mut methods = String::new();
+        let mut task_methods = String::new();
         let mut owners = String::new();
         // The owners that `methods` names.
         let mut owned: HashSet<&str> = HashSet::new();
@@ -365,12 +371,27 @@ impl Checked<'_> {
                 // A standard-trait method runs under its hook name, and every
                 // one is callable by name for static dispatch (ADR 0104).
                 let hook = self.globals.hooks.get(&(std::ptr::from_ref(f) as usize));
+                let task = f.asynchronous && f.effects.async_callback;
                 if let Some(hook) = hook {
                     // The hook comes first in `call`, so its name keeps the match.
                     lower.synchronous.remove(hook.function().as_str());
-                    writeln!(funcs, "{:?}=>{id}(a,d),", hook.function()).unwrap();
+                    if task {
+                        writeln!(tasks, "{:?}=>Box::pin({id}(a,d)),", hook.function()).unwrap();
+                    } else {
+                        writeln!(funcs, "{:?}=>{id}(a,d),", hook.function()).unwrap();
+                    }
                 }
-                if hook.is_none_or(|h| h.receiver) {
+                if task {
+                    // An async method prepares its task (ADR 0200); one of a
+                    // built-in type runs under its qualified name (ADR 0174).
+                    let (owner, name) =
+                        hook.map_or((&imp.target.text, &f.name.text), |h| (&h.owner, &h.name));
+                    writeln!(
+                        task_methods,
+                        "({owner:?},{name:?})=>{{a.insert(0,v);Box::pin({id}(a,d+1))}},"
+                    )
+                    .unwrap();
+                } else if hook.is_none_or(|h| h.receiver) {
                     let (owner, name) =
                         hook.map_or((&imp.target.text, &f.name.text), |h| (&h.owner, &h.name));
                     owned.insert(owner.as_str());
@@ -395,9 +416,39 @@ impl Checked<'_> {
                 lower.function(&mut out, &id, f);
                 id
             });
+            if f.asynchronous {
+                writeln!(
+                    task_methods,
+                    "({owner:?},{name:?})=>{{a.insert(0,v);Box::pin({id}(a,d+1))}},"
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    methods,
+                    "({owner:?},{name:?})=>{{a.insert(0,v);Ok({id}(a,d+1)?)}},"
+                )
+                .unwrap();
+            }
+        }
+        if !self.globals.codecs.is_empty() {
+            // Named data shapes, each built on first use (ADR 0204).
+            let mut helpers = Vec::new();
+            let named = self.codec_named_source(&mut helpers);
+            for f in helpers {
+                lower.reference(&f);
+            }
+            let mut entries = String::new();
+            for (i, (name, source)) in named.iter().enumerate() {
+                writeln!(out, "fn codec_shape_{i}()->codec::Shape{{{source}}}").unwrap();
+                writeln!(
+                    entries,
+                    "({name:?},(Default::default(),codec_shape_{i} as fn()->codec::Shape)),"
+                )
+                .unwrap();
+            }
             writeln!(
-                methods,
-                "({owner:?},{name:?})=>{{a.insert(0,v);Ok({id}(a,d+1)?)}},"
+                out,
+                "type CodecCell=(std::sync::Arc<std::sync::OnceLock<codec::Shape>>,fn()->codec::Shape);\nfn codec_lookup(name:&str)->Option<codec::ShapeRef>{{static CELLS:std::sync::OnceLock<HashMap<&'static str,CodecCell>>=std::sync::OnceLock::new();let cells=CELLS.get_or_init(||HashMap::from([{entries}]));cells.get(name).map(|(cell,build)|codec::ShapeRef::lazy(name,cell.clone(),*build))}}\nfn codec_ref(name:&str)->codec::ShapeRef{{codec_lookup(name).expect(\"checked data shape\")}}"
             )
             .unwrap();
         }
@@ -474,12 +525,25 @@ fn method(v:V,n:&str,mut a:Vec<V>,d:usize,s:Span)->Eval{{
  let owner=if owner.is_empty()&&hooks::qualified(n){{hooks::value_owner(&v).unwrap_or("")}}else{{owner}};
  match (owner,n){{ {methods} _=>Engine(d).builtin(v,n,a,s) }}
 }}
+#[allow(unused_mut,unused_variables)]
+fn method_task(v:V,n:&str,mut a:Vec<V>,d:usize)->portable::Job<'static>{{
+ let owner=match &v{{ V::Record(t,..)=>t.as_str(), V::Variant(t,..)=>match t.as_str(){{ {owners} _=>"" }},_=>"" }};
+ let owner=if owner.is_empty()&&hooks::qualified(n){{hooks::value_owner(&v).unwrap_or("")}}else{{owner}};
+ match (owner,n){{ {task_methods} _=>unreachable!("checked async method") }}
+}}
 "#).unwrap();
         let Some(main) = main else { return Ok(out) };
         out.push_str(
             r#"
 fn fail(d: Diagnostic) -> ! {
     release_files();
+    // `Cli.exit` unwound the program (ADR 0209).
+    if let Some(&(site, code)) = cli::STATUS.get()
+        && d.code == "SHK-R011"
+        && d.span == site
+    {
+        std::process::exit(i32::from(code))
+    }
     match shiki_located(d.span.file, d.span.start) {
         Some(at) => eprintln!("{at}: error[{}]: {}", d.code, d.message),
         None => eprintln!(
@@ -504,12 +568,16 @@ fn stack_trap(site: Span) -> ! {
         // The file grants of `--policy FILE`, and the temporary entries the
         // program leaves, removed when it ends (ADR 0183).
         // The random grant of the same policy (ADR 0188).
-        let grant = match (files, entropy) {
-            (true, true) => "host::grant();entropy::grant()",
-            (true, false) => "host::grant()",
-            (false, true) => "entropy::grant()",
-            (false, false) => "",
-        };
+        // The environment grant too (ADR 0209).
+        let grant = [
+            (files, "host::grant();"),
+            (entropy, "entropy::grant();"),
+            (environment, "environment::grant();"),
+        ]
+        .iter()
+        .filter(|(used, _)| *used)
+        .map(|(_, call)| *call)
+        .collect::<String>();
         writeln!(out, "fn grant_files(){{{grant}}}").unwrap();
         if files {
             out.push_str("fn release_files(){host::release()}\n");
@@ -746,7 +814,23 @@ impl Lower<'_> {
     }
 
     fn task(&mut self, e: &Expr) -> String {
+        // A method under its qualified runtime name (ADR 0160).
+        if let Some(replacement) = self.checked.rewrite(e) {
+            return self.task(replacement);
+        }
         let span = e.span;
+        // A call of an async method (ADR 0200): the receiver, then the
+        // arguments, are evaluated before the task starts.
+        if let ExprKind::Method(base, method, args) = &e.kind
+            && !crate::check::handler_shape(base, method)
+        {
+            let receiver = self.expr(base);
+            return format!(
+                "{{let v={receiver};let a={};method_task(v,{:?},a,d)}}",
+                self.args(args),
+                method.text
+            );
+        }
         // `await Op.handle(task, handler)` for a user effect (ADR 0183).
         if let ExprKind::Method(base, method, args) = &e.kind
             && method.text == "handle"
@@ -840,6 +924,20 @@ impl Lower<'_> {
                 {
                     format!("host::io({name:?},{},{span:?})", self.args(args))
                 }
+                // Arguments, standard error, the exit status and granted
+                // environment variables of native programs (ADR 0209).
+                "Cli.args" | "Cli.stderr" | "Cli.exit" | "Env.get" | "Env.list"
+                    if !self.wasm
+                        && !self.checked.globals.functions.contains_key(name)
+                        && !self.locals.contains(name) =>
+                {
+                    let module = if name.starts_with("Env.") {
+                        "environment"
+                    } else {
+                        "cli"
+                    };
+                    format!("{module}::host({name:?},{},{span:?})", self.args(args))
+                }
                 // File access of native programs (ADR 0183).
                 _ if name.starts_with("Fs.")
                     && crate::check::effects::substitutions(name).is_none()
@@ -896,10 +994,11 @@ impl Lower<'_> {
                     }
                 }
                 _ if self.locals.contains(name) => {
-                    // Async parameters hold checked, capture-free named functions.
-                    // Snapshot the binding before evaluating task arguments.
+                    // Async parameters hold named functions or async
+                    // closures (ADR 0199). Snapshot the binding before
+                    // evaluating task arguments.
                     format!(
-                        "{{let V::NamedFn(callback)={}.clone() else{{ unreachable!() }};task(&callback,{},d+1)}}",
+                        "{{let callback={}.clone();call_async(&callback,{},d+1)}}",
                         local(name),
                         self.args(args)
                     )
@@ -935,7 +1034,7 @@ impl Lower<'_> {
         let items = self.expr(&args[0]);
         let limit = self.expr(&args[1]);
         let worker = match &args[2].kind {
-            ExprKind::Closure(c) => {
+            ExprKind::Closure(c) if !c.effects.async_callback => {
                 let ExprKind::Block(_, Some(body)) = &c.body.kind else {
                     unreachable!("checked worker closure")
                 };
@@ -965,8 +1064,13 @@ impl Lower<'_> {
                     "{{let cap=Captures::from([{captures}]);move|item:V|{{let cap=&cap;{reads}let mut {param}=item;std::future::ready(prepared((||->Result<portable::Job<'static>,Flow>{{Ok({job})}})()))}}}}"
                 )
             }
+            // An async closure is a worker like a named one (ADR 0199).
+            ExprKind::Closure(c) if c.effects.async_callback => format!(
+                "{{let callback={};move|item:V|std::future::ready(Ok(call_async(&callback,vec![item],d+1)))}}",
+                self.expr(&args[2])
+            ),
             ExprKind::Var(n) if self.locals.contains(&n.text) => format!(
-                "{{let V::NamedFn(callback)={}.clone() else{{ unreachable!() }};move|item:V|std::future::ready(Ok(task(&callback,vec![item],d+1)))}}",
+                "{{let callback={}.clone();move|item:V|std::future::ready(Ok(call_async(&callback,vec![item],d+1)))}}",
                 local(&n.text)
             ),
             ExprKind::Var(n) if self.reference(&n.text) => format!(
@@ -1349,6 +1453,19 @@ impl Lower<'_> {
                     for f in helper_fns {
                         self.reference(&f);
                     }
+                    if matches!(schema, crate::codec::Shape::Witnessed) {
+                        // The last argument names the converted type (ADR 0204).
+                        let run = if crate::standard::is_format(id) {
+                            format!(
+                                "standard::formats::convert(&mut Engine(d),r.get(),{id:?},&a[0],{s:?})?"
+                            )
+                        } else {
+                            format!("r.get().run_args(&mut Engine(d),{id:?},a,{s:?})?")
+                        };
+                        return format!(
+                            "{{let all={args};let (w,a)=all.split_last().unwrap();let V::Lit(Literal::String(w))=w else {{unreachable!()}};let r=codec_lookup(w).ok_or_else(||Diagnostic::new(\"SHK-R008\",{s:?},format!(\"no data shape for {{w}}\")))?;{run}}}"
+                        );
+                    }
                     let shape = schema.source();
                     if crate::standard::is_format(id) {
                         return format!(
@@ -1384,7 +1501,8 @@ impl Lower<'_> {
                         format!("basics::char_from_int(({args})[0].integer(),{s:?})?")
                     }
                     "Array.filled" | "Array.from_fn" | "Int.parse_radix" | "F64.from_bits"
-                    | "panic" | "todo" | "unreachable"
+                    | "Map.from" | "Set.from" | "SortedMap.from" | "SortedSet.from" | "panic"
+                    | "todo" | "unreachable"
                         if !self.reference(id) =>
                     {
                         format!(
@@ -1469,12 +1587,21 @@ impl Lower<'_> {
                     write!(reads, "let mut {id}=cap[{n:?}].clone();").unwrap();
                 }
                 let params = self.params(c.params.iter().map(|(n, _)| n));
-                let mode = std::mem::replace(&mut self.mode, Mode::Sync);
+                // An async closure prepares a task like an async fn
+                // (ADR 0199): its body runs when the task starts.
+                let asynchronous = c.effects.async_callback;
+                let body_mode = if asynchronous { Mode::Task } else { Mode::Sync };
+                let mode = std::mem::replace(&mut self.mode, body_mode);
                 let body = self.expr(&c.body);
                 self.mode = mode;
                 self.locals = saved;
+                if asynchronous {
+                    return format!(
+                        "make_closure(Captures::from([{captures}]),Closure(sync_only,Some(|cap:Arc<Captures>,args:Vec<V>,d:usize|->portable::Job<'static>{{Box::pin(async move{{enter(d,{s:?})?;let cap=&*cap;{reads}{params}finish((async{{Ok::<V,Flow>({body})}}).await)}})}})),{s:?})?"
+                    );
+                }
                 format!(
-                    "make_closure(Captures::from([{captures}]),Closure(|cap,args,d|{{{reads}{params}finish((||->Result<V,Flow>{{Ok({body})}})())}}),{s:?})?"
+                    "make_closure(Captures::from([{captures}]),Closure(|cap,args,d|{{{reads}{params}finish((||->Result<V,Flow>{{Ok({body})}})())}},None),{s:?})?"
                 )
             }
             // A use of an array const is built once per thread (ADR 0168);

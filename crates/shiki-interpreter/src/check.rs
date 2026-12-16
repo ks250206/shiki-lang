@@ -521,6 +521,7 @@ fn infer_program<'a>(
     let mut imported_plot = HashSet::new();
     let mut cli_commands = HashMap::new();
     let mut codecs = HashMap::new();
+    let mut codec_named = std::collections::BTreeMap::new();
     let mut enum_layouts = HashMap::new();
     let mut enum_map_slots = HashMap::new();
     let mut identities = HashMap::new();
@@ -591,6 +592,8 @@ fn infer_program<'a>(
                 cli_requests: vec![],
                 runtime: &mut required,
                 codecs: vec![],
+                encodes: HashSet::new(),
+                generic_codecs: vec![],
                 identities: &mut identities,
                 literals: &mut literals,
                 hint: None,
@@ -604,7 +607,6 @@ fn infer_program<'a>(
                 sql_inputs: HashMap::new(),
                 db_inputs: vec![],
                 db_tables: HashSet::new(),
-                encodes: HashSet::new(),
                 keys: vec![],
                 heap_keys: vec![],
                 ordered_keys: vec![],
@@ -616,6 +618,8 @@ fn infer_program<'a>(
                 asynchronous: f.asynchronous,
                 deferred: false,
                 task_closure: false,
+                async_method: None,
+                async_method_called: false,
                 contract: true,
                 asserting: false,
                 record_invariant: f.name.text.ends_with("@try_from"),
@@ -758,6 +762,7 @@ fn infer_program<'a>(
                     return Err(indistinct(&value, &interface, &other, *span));
                 }
             }
+            let witnessed = checker.witness_codecs()?;
             rewrites.extend(checker.finish_rewrites()?);
             plain_assignments.extend(checker.plain_assignments.drain(..));
             source_calls.extend(checker.source_calls.drain(..));
@@ -965,9 +970,24 @@ fn infer_program<'a>(
             }
             for (span, ty, csv) in checker.codecs {
                 let ty = checker.inf.resolve(&ty);
+                let encode = checker.encodes.contains(&span);
+                if witnessed.contains(&span) {
+                    // Valid for every type the bounded parameters stand for;
+                    // each instantiation gets its own shape (ADR 0204).
+                    let mut cx = crate::schema::Schema::new(&f.bounds, encode);
+                    globals
+                        .codec(&ty, csv, span, &mut cx)
+                        .map_err(|d| encoding_advice(d, encode))?;
+                    codecs.insert(span, crate::codec::Shape::Witnessed);
+                    continue;
+                }
+                let mut cx = crate::schema::Schema::new(&[], encode);
                 let shape = globals
-                    .codec(&ty, csv, span)
-                    .map_err(|d| encoding_advice(d, checker.encodes.contains(&span)))?;
+                    .codec(&ty, csv, span, &mut cx)
+                    .map_err(|d| encoding_advice(d, encode))?;
+                for (name, named) in cx.named {
+                    codec_named.entry(name).or_insert(named);
+                }
                 if let Some((input, transaction)) = checker.sql_inputs.get(&span) {
                     let input = checker.inf.resolve(input);
                     if !sql_input(&input, *transaction) || !shape.is_table(true) {
@@ -1080,6 +1100,9 @@ fn infer_program<'a>(
     globals.moves = moves.into_iter().collect();
     globals.parameter_names = crate::uniqueness::parameter_names(program);
     globals.cli_commands = cli_commands;
+    globals.rewrites = rewrites;
+    let named = witnessed_codecs(&globals, &codecs, codec_named)?;
+    globals.codec_named = tie_codecs(&mut codecs, named);
     globals.codecs = codecs;
     globals.enum_layouts = enum_layouts;
     globals.enum_map_slots = enum_map_slots;
@@ -1088,7 +1111,6 @@ fn infer_program<'a>(
         .into_iter()
         .filter_map(|(span, width)| Some((span, width?)))
         .collect();
-    globals.rewrites = rewrites;
     globals.plain_assignments = plain_assignments.into_iter().collect();
     redundant_arms.sort_by_key(|s: &Span| (s.file, s.start));
     redundant_arms.dedup();
@@ -1110,6 +1132,323 @@ fn infer_program<'a>(
     checked.verify_default_invariants()?;
     checked.verify_literal_invariants()?;
     Ok(checked)
+}
+
+/// The type a witness descriptor names: the inverse of `descriptor` for the
+/// types a conversion can name.
+fn descriptor_type(globals: &Globals<'_>, desc: &str) -> Option<Ty> {
+    let (head, args) = split_descriptor(desc);
+    let args = args
+        .iter()
+        .map(|a| descriptor_type(globals, a))
+        .collect::<Option<Vec<_>>>()?;
+    let one = |args: &[Ty]| match args {
+        [t] => Some(Box::new(t.clone())),
+        _ => None,
+    };
+    Some(match head {
+        "Int" if args.is_empty() => Ty::Int,
+        "F64" if args.is_empty() => Ty::F64,
+        "Bool" if args.is_empty() => Ty::Bool,
+        "Char" if args.is_empty() => Ty::Char,
+        "String" if args.is_empty() => Ty::String,
+        "Unit" if args.is_empty() => Ty::Unit,
+        "Array" => Ty::Array(one(&args)?),
+        "Option" => Ty::Option(one(&args)?),
+        "Set" => Ty::Set(one(&args)?),
+        "Deque" => Ty::Deque(one(&args)?),
+        "EnumSet" => Ty::EnumSet(one(&args)?),
+        "Map" | "Result" | "EnumMap" => {
+            let [a, b] = args.as_slice() else {
+                return None;
+            };
+            let (a, b) = (Box::new(a.clone()), Box::new(b.clone()));
+            match head {
+                "Map" => Ty::Map(a, b),
+                "EnumMap" => Ty::EnumMap(a, b),
+                _ => Ty::Result(a, b),
+            }
+        }
+        "@tuple" => Ty::Named(TUPLE.into(), args),
+        _ if !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()) => {
+            Ty::Nat(head.parse().ok()?)
+        }
+        _ if globals.records.contains_key(head) || globals.enums.contains_key(head) => {
+            Ty::Named(head.into(), args)
+        }
+        _ => return None,
+    })
+}
+
+/// The shape of every type that a generic conversion converts (ADR 0204):
+/// follow the witnesses from each function that takes none through the
+/// generic functions it calls, and build the shape each witnessed call names.
+fn witnessed_codecs(
+    globals: &Globals<'_>,
+    codecs: &HashMap<Span, crate::codec::Shape>,
+    mut named: std::collections::BTreeMap<String, crate::codec::Shape>,
+) -> Fallible<std::collections::BTreeMap<String, crate::codec::Shape>> {
+    use crate::codec::Shape;
+    struct Walk<'g, 'a> {
+        globals: &'g Globals<'a>,
+        codecs: &'g HashMap<Span, Shape>,
+        named: std::collections::BTreeMap<String, Shape>,
+        visited: HashSet<(String, String)>,
+        depth: usize,
+    }
+    const LIMIT: usize = 20_000;
+    impl<'g, 'a> Walk<'g, 'a> {
+        fn function(
+            &mut self,
+            key: &str,
+            witnesses: HashMap<String, String>,
+            span: Span,
+        ) -> Fallible<()> {
+            let Some(sig) = self.globals.functions.get(key) else {
+                return Ok(());
+            };
+            if self.depth >= 64 || self.visited.len() >= LIMIT {
+                return Err(Diagnostic::new(
+                    "SHK-T011",
+                    span,
+                    "generic conversions here instantiate too many types: a generic function that calls itself with a growing type argument cannot convert data (ADR 0204)",
+                ));
+            }
+            if self
+                .visited
+                .insert((key.to_owned(), witness_cache_key(&witnesses)))
+            {
+                self.depth += 1;
+                let result = executable(sig.function).try_for_each(|e| self.expr(e, &witnesses));
+                self.depth -= 1;
+                result?;
+            }
+            Ok(())
+        }
+
+        fn expr(&mut self, e: &Expr, witnesses: &HashMap<String, String>) -> Fallible<()> {
+            let e = self
+                .globals
+                .rewrites
+                .get(&(std::ptr::from_ref(e) as usize))
+                .unwrap_or(e);
+            if let ExprKind::Call(callee, args) = &e.kind {
+                if let Some(Shape::Witnessed) = self.codecs.get(&callee.span)
+                    && let Some(desc) = args.last().and_then(|a| resolve_witness(a, witnesses))
+                    && !self.named.contains_key(&desc)
+                {
+                    let Some(ty) = descriptor_type(self.globals, &desc) else {
+                        return Err(Diagnostic::new(
+                            "SHK-T011",
+                            callee.span,
+                            format!("cannot convert {desc} here"),
+                        ));
+                    };
+                    let mut cx = crate::schema::Schema::new(&[], false);
+                    let shape = self.globals.codec(&ty, false, callee.span, &mut cx)?;
+                    for (name, inner) in cx.named {
+                        self.named.entry(name).or_insert(inner);
+                    }
+                    self.named.entry(desc).or_insert(shape);
+                }
+                if callee.text == "@static"
+                    && let [ty_arg, hook, ..] = args.as_slice()
+                    && let ExprKind::Lit(Literal::String(hook)) = &hook.kind
+                    && let Some(desc) = resolve_witness(ty_arg, witnesses)
+                {
+                    let (head, type_args) = split_descriptor(&desc);
+                    let key = format!("{head}.{hook}");
+                    if let Some(sig) = self.globals.functions.get(&key) {
+                        let hidden = sig
+                            .function
+                            .params
+                            .iter()
+                            .filter(|(n, _)| n.text.starts_with('@'))
+                            .map(|(n, _)| n.text.clone());
+                        let child = hidden
+                            .zip(type_args)
+                            .map(|(p, a)| (p, a.to_owned()))
+                            .collect();
+                        self.function(&key, child, callee.span)?;
+                    }
+                } else if let Some(sig) = self.globals.functions.get(&callee.text)
+                    && sig
+                        .function
+                        .params
+                        .iter()
+                        .any(|(n, _)| n.text.starts_with('@'))
+                {
+                    let mut child = HashMap::new();
+                    for ((param, _), arg) in sig.function.params.iter().zip(args) {
+                        if param.text.starts_with('@')
+                            && let Some(desc) = resolve_witness(arg, witnesses)
+                        {
+                            child.insert(param.text.clone(), desc);
+                        }
+                    }
+                    self.function(&callee.text, child, callee.span)?;
+                }
+            }
+            for child in expr_children(e) {
+                self.expr(child, witnesses)?;
+            }
+            Ok(())
+        }
+    }
+    if !codecs.values().any(|s| matches!(s, Shape::Witnessed)) {
+        return Ok(named);
+    }
+    let mut walk = Walk {
+        globals,
+        codecs,
+        named: std::mem::take(&mut named),
+        visited: HashSet::new(),
+        depth: 0,
+    };
+    let mut roots: Vec<&Expr> = globals
+        .functions
+        .values()
+        .filter(|sig| {
+            !sig.function
+                .params
+                .iter()
+                .any(|(n, _)| n.text.starts_with('@'))
+        })
+        .flat_map(|sig| executable(sig.function))
+        .collect();
+    roots.extend(
+        globals
+            .methods
+            .values()
+            .flat_map(|m| m.values())
+            .flat_map(|sig| executable(sig.function)),
+    );
+    let empty = HashMap::new();
+    for body in roots {
+        walk.expr(body, &empty)?;
+    }
+    Ok(walk.named)
+}
+
+/// The parts of a function that run: its contracts as well as its body.
+fn executable(f: &shiki_syntax::Function) -> impl Iterator<Item = &Expr> {
+    f.requires
+        .iter()
+        .chain(&f.ensures)
+        .chain(std::iter::once(&f.body))
+}
+
+/// The direct subexpressions of `e`, in evaluation order.
+pub(crate) fn expr_children(e: &Expr) -> Vec<&Expr> {
+    use ExprKind::*;
+    let mut out = vec![];
+    match &e.kind {
+        Call(_, args) => out.extend(args),
+        Method(base, _, args) | Apply(base, args) => {
+            out.push(&**base);
+            out.extend(args);
+        }
+        Array(xs) => out.extend(xs),
+        Struct(_, fields) | Validated(_, fields) | DefaultStruct(_, fields) => {
+            out.extend(fields.iter().map(|(_, v)| v));
+        }
+        Update(_, fields, base) => {
+            out.extend(fields.iter().map(|(_, v)| v));
+            out.push(base);
+        }
+        Index(a, b) | Binary(_, a, b) => {
+            out.push(a);
+            out.push(b);
+        }
+        If(c, y, n) => {
+            out.push(c);
+            out.push(y);
+            out.extend(n.as_deref());
+        }
+        While(c, _, body) | For(_, c, _, body) => {
+            out.push(c);
+            out.push(body);
+        }
+        Match(v, arms) => {
+            out.push(v);
+            for arm in arms {
+                out.extend(arm.guard.as_ref());
+                out.push(&arm.body);
+            }
+        }
+        Block(stmts, tail) => {
+            for stmt in stmts {
+                match stmt {
+                    Statement::Assert(v)
+                    | Statement::Bind(_, _, v)
+                    | Statement::Let { value: v, .. }
+                    | Statement::Discard(v) => out.push(v),
+                    Statement::Assign(_, path, _, v) => {
+                        for step in path {
+                            if let Place::Index(i) = step {
+                                out.push(i);
+                            }
+                        }
+                        out.push(v);
+                    }
+                }
+            }
+            out.extend(tail.as_deref());
+        }
+        Closure(c) => out.push(&c.body),
+        Construct(_, x, _)
+        | Unary(_, x)
+        | Field(x, _)
+        | Try(x)
+        | Return(Some(x))
+        | Break(_, Some(x)) => out.push(x),
+        Quantifier(..) | Break(_, None) | Continue(_) | Lit(_) | Var(_) | Return(None) => {}
+    }
+    out
+}
+
+/// Share one cell per named shape among all its references, then fill it.
+fn tie_codecs(
+    codecs: &mut HashMap<Span, crate::codec::Shape>,
+    named: std::collections::BTreeMap<String, crate::codec::Shape>,
+) -> HashMap<String, crate::codec::ShapeRef> {
+    use crate::codec::{Shape, ShapeRef};
+    type Cells = HashMap<String, std::sync::Arc<std::sync::OnceLock<Shape>>>;
+    fn share(shape: &mut Shape, cells: &Cells) {
+        match shape {
+            Shape::Ref(r) => r.share(&cells[&r.name]),
+            Shape::Maybe(t) | Shape::Array(t) | Shape::Map(t) | Shape::EnumMap(_, _, t) => {
+                share(t, cells);
+            }
+            Shape::Custom { wire, .. } => share(wire, cells),
+            Shape::Tuple(ts) => ts.iter_mut().for_each(|t| share(t, cells)),
+            Shape::Record(_, fields, _) => fields.values_mut().for_each(|t| share(t, cells)),
+            Shape::Variants(_, variants, _) => variants
+                .values_mut()
+                .flatten()
+                .for_each(|t| share(t, cells)),
+            _ => {}
+        }
+    }
+    if named.is_empty() {
+        return HashMap::new();
+    }
+    let cells: Cells = named
+        .keys()
+        .map(|k| (k.clone(), Default::default()))
+        .collect();
+    for shape in codecs.values_mut() {
+        share(shape, &cells);
+    }
+    let mut out = HashMap::new();
+    for (name, mut shape) in named {
+        share(&mut shape, &cells);
+        let mut reference = ShapeRef::new(&name);
+        reference.share(&cells[&name]);
+        let _ = reference.cell().set(shape);
+        out.insert(name, reference);
+    }
+    out
 }
 
 /// Split a witness descriptor like `Wrap[A,B]` into `("Wrap", ["A", "B"])`.
@@ -1529,6 +1868,14 @@ struct Checker<'a> {
     runtime: &'a mut std::collections::BTreeSet<&'static str>,
     cli_requests: Vec<(Span, Ty)>,
     codecs: Vec<(Span, Ty, bool)>,
+    /// Conversions that only encode: they accept a record with an
+    /// invariant (ADR 0205), and their schema errors give encoding
+    /// advice (#250).
+    encodes: HashSet<Span>,
+    /// Json, Toml and Yaml calls in a function with a `Codec` bound, as
+    /// (call, data type): each passes the witness of its data type as a
+    /// last argument (ADR 0204).
+    generic_codecs: Vec<(Name, Ty)>,
     identities: &'a mut HashMap<Span, Literal>,
     // The width of every unsuffixed integer literal: None keeps Int, a
     // fixed width comes from the expected type (`let b: U8 = 200`).
@@ -1560,9 +1907,6 @@ struct Checker<'a> {
     // Parameter types of `Db.*` calls and the spans whose rows are decoded (ADR 0102).
     db_inputs: Vec<(Span, Ty)>,
     db_tables: HashSet<Span>,
-    /// The spans of `Json.encode` and the other encoding calls, whose
-    /// schema errors give encoding advice (#250).
-    encodes: HashSet<Span>,
     keys: Vec<(Span, Ty, bool)>,
     heap_keys: Vec<(Span, Ty)>,
     ordered_keys: Vec<(Span, String, Ty)>,
@@ -1577,6 +1921,11 @@ struct Checker<'a> {
     // The body of a `Task.all` worker closure (ADR 0170): it is the task
     // for one item, so it cannot return, propagate or await.
     task_closure: bool,
+    /// The handlers around a task that is a method call, while the method
+    /// is resolved: an async method (ADR 0200) consumes them, and marks
+    /// `async_method_called`.
+    async_method: Option<Vec<String>>,
+    async_method_called: bool,
     contract: bool,
     // Quantifiers are ghost: allowed in contracts, loop invariants and
     // assertions, never in record invariants, which validate at run time.
@@ -2041,6 +2390,16 @@ fn quantity_power(dim: Dimension, exponent: &Expr) -> Fallible<Ty> {
     };
     let n = i16::try_from(n).map_err(|_| fail())?;
     Ok(Ty::Numeric(Numeric::Quantity(dim.pow(n).ok_or_else(fail)?)))
+}
+
+/// `Op.handle(task, handler)` around a task, as opposed to a call of an
+/// async method (ADR 0200), which is any other method call in a task
+/// position.
+/// Effect operations have uppercase names; a local value does not
+/// normally, and a method named `handle` on one is an ordinary call.
+pub fn handler_shape(base: &Expr, method: &Name) -> bool {
+    method.text == "handle"
+        && matches!(&base.kind, ExprKind::Var(op) if op.text.starts_with(char::is_uppercase))
 }
 
 impl Checker<'_> {
@@ -2896,6 +3255,34 @@ impl Checker<'_> {
     // (`first(circles)`), undo the attempt and use the types the arguments
     // give; the result is then coerced as a whole. Programs without a
     // trait object never speculate.
+    /// Apply the declared signature of a method. An async method (ADR
+    /// 0200) is applied only as a task, whose request is `task`. Kept out
+    /// of `method` so that its frame stays small on deep expressions.
+    #[inline(never)]
+    fn declared_method(
+        &mut self,
+        name: &Name,
+        signature: Ty,
+        hint: Option<&Ty>,
+        args: &[Expr],
+        task: Option<Vec<String>>,
+    ) -> Fallible<Ty> {
+        if task.is_none() && matches!(&signature, Ty::Function(_, _, row) if row.async_callback) {
+            return Err(Diagnostic::new(
+                "SHK-E002",
+                name.span,
+                format!(
+                    "async method '{0}' runs as a task: call it with await, as in await x.{0}(...), or pass the call to Task.join (ADR 0200)",
+                    name.text
+                ),
+            ));
+        }
+        self.async_method = task;
+        let result = self.adopted(signature, hint, |c, ty| c.apply_declared(name, ty, args));
+        self.async_method = None;
+        result
+    }
+
     fn adopted(
         &mut self,
         signature: Ty,
@@ -3441,7 +3828,15 @@ impl Checker<'_> {
             let fix = if self.contract {
                 "; contracts cannot perform effects".to_owned()
             } else if !self.closures.is_empty() && !self.task_closure {
-                format!("; declare it on the closure: fn(...) effects {{ {effect} }} {{ ... }}")
+                // An async closure keeps Async in its clause (ADR 0199).
+                let (keyword, other) = if self.effects.async_callback {
+                    ("async fn", "Async, ")
+                } else {
+                    ("fn", "")
+                };
+                format!(
+                    "; declare it on the closure: {keyword}(...) effects {{ {other}{effect} }} {{ ... }}"
+                )
             } else {
                 let name = display_name(self.function);
                 let name = name.rsplit("::").next().unwrap_or(&name).to_owned();
@@ -3458,10 +3853,10 @@ impl Checker<'_> {
 
     // Classify the task through any number of handlers. This runs before
     // scoped_task checks arity, so malformed wrappers must stay diagnostic.
-    fn task_target(mut expr: &Expr) -> &Expr {
+    pub(crate) fn task_target(mut expr: &Expr) -> &Expr {
         loop {
             let args = match &expr.kind {
-                ExprKind::Method(_, _, args) => args,
+                ExprKind::Method(base, name, args) if handler_shape(base, name) => args,
                 ExprKind::Call(name, args) if effects::substitutions(&name.text).is_some() => args,
                 _ => return expr,
             };
@@ -3495,8 +3890,11 @@ impl Checker<'_> {
             ExprKind::Call(_, args) if guarded => Self::task_target(&args[1]),
             _ => target,
         };
-        let ExprKind::Call(_, args) = &job.kind else {
-            unreachable!("checked task")
+        // An async method (ADR 0200) receives its receiver like an argument.
+        let args: Vec<&Expr> = match &job.kind {
+            ExprKind::Call(_, args) => args.iter().collect(),
+            ExprKind::Method(base, _, args) => std::iter::once(&**base).chain(args).collect(),
+            _ => unreachable!("checked task"),
         };
         for arg in args {
             // Named async callbacks have no captures. Ordinary function
@@ -3524,6 +3922,21 @@ impl Checker<'_> {
         use Ty::{Int, String as Str};
         let expected = || Diagnostic::new("SHK-E002", expr.span, "expected a direct async call");
         if let ExprKind::Method(base, method, args) = &expr.kind {
+            if !handler_shape(base, method) {
+                // A call of an async method (ADR 0200): resolved like any
+                // method call, whose signature then consumes the request.
+                let request = handlers.iter().map(|h| (*h).to_owned()).collect();
+                let outer = std::mem::replace(&mut self.async_method_called, false);
+                self.async_method = Some(request);
+                let result = self.expr(expr);
+                self.async_method = None;
+                let called = std::mem::replace(&mut self.async_method_called, outer);
+                let result = result?;
+                if !called {
+                    return Err(expected());
+                }
+                return Ok(result);
+            }
             let ty = self.expr(base)?;
             let Some(op) = self.handler_operation(base, method) else {
                 return Err(expected());
@@ -3606,7 +4019,9 @@ impl Checker<'_> {
         let (effect, params, result) = match n.text.as_str() {
             "Task.all" if group => {
                 arity(n, 3, args.len())?;
-                if let ExprKind::Closure(c) = &args[2].kind {
+                if let ExprKind::Closure(c) = &args[2].kind
+                    && !c.effects.async_callback
+                {
                     // A closure literal whose body names the task for one
                     // item (ADR 0170). Its task performs in this row.
                     let item = self.inf.fresh();
@@ -3622,7 +4037,16 @@ impl Checker<'_> {
                     ));
                     return Ok(Ty::Array(Box::new(result)));
                 }
-                let worker = self.async_argument(&args[2]).map_err(|e| {
+                // An async closure (ADR 0199) is a worker like a named one.
+                let slot = Ty::Function(
+                    vec![self.inf.fresh()],
+                    Box::new(self.inf.fresh()),
+                    EffectRow {
+                        async_callback: true,
+                        ..EffectRow::default()
+                    },
+                );
+                let worker = self.async_argument(&args[2], &slot).map_err(|e| {
                     if e.code == "SHK-E002" && e.span == args[2].span {
                         Diagnostic::new("SHK-E002", e.span, effects::TASK_ALL_WORKER)
                     } else {
@@ -4201,6 +4625,10 @@ impl Checker<'_> {
             if matches!(n.text.as_str(), "Random.bytes" | "Uuid.v4") {
                 self.runtime.insert("entropy");
             }
+            // And read the policy's environment variables (ADR 0209).
+            if matches!(n.text.as_str(), "Env.get" | "Env.list") {
+                self.runtime.insert("environment");
+            }
         }
         self.apply(n, Ty::pure_fn(params, Box::new(fallible(result))), args)
     }
@@ -4307,6 +4735,7 @@ impl Checker<'_> {
                 "Json.encode"
                     | "Json.decode"
                     | "Json.encode_declared"
+                    | "Json.encode_pretty"
                     | "Json.decode_lenient"
                     | "Csv.encode"
                     | "Csv.decode"
@@ -4324,7 +4753,10 @@ impl Checker<'_> {
             let encode = name.text.ends_with(".encode")
                 || matches!(
                     name.text.as_str(),
-                    "Csv.encode_with" | "Csv.encode_sorted" | "Json.encode_declared"
+                    "Csv.encode_with"
+                        | "Csv.encode_sorted"
+                        | "Json.encode_declared"
+                        | "Json.encode_pretty"
                 );
             if encode {
                 self.encodes.insert(name.span);
@@ -4340,6 +4772,19 @@ impl Checker<'_> {
             }
             self.codecs
                 .push((name.span, data.clone(), name.text.starts_with("Csv.")));
+            if !name.text.starts_with("Csv.")
+                && let Some((site, span)) = here
+                && self.globals.standard("Codec")
+                && self.bounds.iter().any(|(_, b)| b.text == "Codec")
+            {
+                let mut values = self.elaborated_all(args);
+                values.push(self.codec_witness(&name.name, &data));
+                let call = Expr {
+                    span,
+                    kind: ExprKind::Call(name.clone(), values),
+                };
+                self.rewrites.insert(site, call);
+            }
             let result = if encode { Ty::String } else { data };
             return Ok(Ty::Result(Box::new(result), Box::new(Ty::String)));
         }
@@ -4386,6 +4831,30 @@ impl Checker<'_> {
             } else {
                 Ty::Set(Box::new(key))
             });
+        }
+        // `Map.from([(k, v), ...])` and `Set.from([x, ...])`: the later of
+        // two equal keys wins (ADR 0208).
+        if matches!(
+            name.text.as_str(),
+            "Map.from" | "Set.from" | "SortedMap.from" | "SortedSet.from"
+        ) {
+            arity(name, 1, args.len())?;
+            let key = self.inf.fresh();
+            self.keys
+                .push((name.span, key.clone(), name.text.starts_with("Sorted")));
+            let (item, result) = if name.text.ends_with("Map.from") {
+                let value = self.inf.fresh();
+                (
+                    Ty::Named(TUPLE.into(), vec![key.clone(), value.clone()]),
+                    Ty::Map(Box::new(key), Box::new(value)),
+                )
+            } else {
+                (key.clone(), Ty::Set(Box::new(key)))
+            };
+            if self.expect(&args[0], &Ty::Array(Box::new(item)))? == Ty::Never {
+                return Ok(Ty::Never);
+            }
+            return Ok(result);
         }
         if matches!(
             name.text.as_str(),
@@ -5147,6 +5616,8 @@ impl Checker<'_> {
         }
         let explicit = self.method_type_args.take();
         let here = self.site.take();
+        // Only the signature of this very method may answer a task request.
+        let task = self.async_method.take();
         if explicit.is_none()
             && let Some(result) = self.trait_static(base, name, args, hint, here)?
         {
@@ -5446,7 +5917,7 @@ impl Checker<'_> {
             },
         };
         if let Some(signature) = method {
-            let result = self.adopted(signature, hint, |c, ty| c.apply_declared(name, ty, args))?;
+            let result = self.declared_method(name, signature, hint, args, task)?;
             if let Some(q) = runtime
                 && let Some((site, span)) = here
             {
@@ -5846,6 +6317,17 @@ impl Checker<'_> {
         self.apply(name, Ty::pure_fn(params, Box::new(result)), args)
     }
 
+    /// A closure literal. An async callback may run on another worker, so
+    /// an async closure captures only transferable values (ADR 0199).
+    #[inline(never)]
+    fn closure_value(&mut self, expr: &Expr, c: &Closure, hint: Option<&Ty>) -> Fallible<Ty> {
+        let ty = self.closure(expr.span, c, hint)?;
+        if c.effects.async_callback {
+            self.transfer_handler(expr)?;
+        }
+        Ok(ty)
+    }
+
     fn closure(&mut self, span: Span, c: &Closure, hint: Option<&Ty>) -> Fallible<Ty> {
         // A closure may forward the enclosing variable, never bind a new one.
         if c.effects.tail.is_some() && c.effects.tail != self.effects.tail {
@@ -5925,7 +6407,8 @@ impl Checker<'_> {
         let deferred = std::mem::take(&mut self.deferred);
         let task_closure = std::mem::take(&mut self.task_closure);
         let outer_effects = std::mem::replace(&mut self.effects, c.effects.clone());
-        let outer_async = std::mem::take(&mut self.asynchronous);
+        // An async closure's body awaits like an async fn's (ADR 0199).
+        let outer_async = std::mem::replace(&mut self.asynchronous, c.effects.async_callback);
         self.expect(&c.body, &expected)?;
         self.asynchronous = outer_async;
         self.task_closure = task_closure;
@@ -6519,7 +7002,7 @@ impl Checker<'_> {
                 self.site = Some((traits::site(expr), span));
                 self.call(name, args, hint.as_ref())?
             }
-            Closure(c) => self.closure(span, c, hint.as_ref())?,
+            Closure(c) => self.closure_value(expr, c, hint.as_ref())?,
             // `b.map[String](f)`: a method call with explicit type
             // arguments (ADR 0150).
             Apply(f, args)

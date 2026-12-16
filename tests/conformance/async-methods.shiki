@@ -1,0 +1,130 @@
+// Async methods in impls and traits (ADR 0200).
+struct Store {
+  items: Array[String],
+}
+
+impl Store {
+  async fn open(items: Array[String]) -> Store effects { Async } {
+    Store { items: items }
+  }
+
+  async fn find(self: Self, id: Int) -> Result[String, String] effects { Async } {
+    match self.items.get(id) {
+      Some(item) => Ok(item),
+      None => Err("missing " + id.to_string()),
+    }
+  }
+
+  async fn both(self: Self, a: Int, b: Int) -> Result[String, String] effects { Async } {
+    let first = await self.find(a)?
+    let second = await self.find(b)?
+    Ok(first + second)
+  }
+}
+
+struct Cell[T] {
+  value: T,
+}
+
+impl[T] Cell[T] {
+  async fn get(self: Self) -> T effects { Async } {
+    self.value
+  }
+}
+
+trait Repository {
+  async fn load(self: Self, id: Int) -> Option[String] effects { Async, Console }
+  fn label(self: Self) -> String
+
+  // A default body may await the other methods.
+  async fn load_all(self: Self, ids: Array[Int]) -> Array[String] effects { Async, Console } {
+    let mut found: Array[String] = []
+    for id in ids {
+      if let Some(item) = await self.load(id) {
+        found = found.push(item)
+      }
+    }
+    found
+  }
+}
+
+impl Repository for Store {
+  async fn load(self: Self, id: Int) -> Option[String] effects { Async, Console } {
+    println("store load " + id.to_string())
+    self.items.get(id)
+  }
+
+  fn label(self: Self) -> String {
+    "store"
+  }
+}
+
+enum Fixed {
+  Upper(String),
+  Lower(String),
+}
+
+impl Repository for Fixed {
+  // An implementation may perform fewer effects than the trait.
+  async fn load(self: Self, id: Int) -> Option[String] effects { Async } {
+    match self {
+      Fixed.Upper(s) => Some(s.to_upper() + id.to_string()),
+      Fixed.Lower(s) => Some(s.to_lower() + id.to_string()),
+    }
+  }
+
+  fn label(self: Self) -> String {
+    "fixed"
+  }
+}
+
+// A trait of this module may give built-in types async methods (ADR 0174).
+trait Describe {
+  async fn describe(self: Self) -> String effects { Async }
+}
+
+impl Describe for Int {
+  async fn describe(self: Self) -> String effects { Async } {
+    "int " + self.to_string()
+  }
+}
+
+impl Describe for String {
+  async fn describe(self: Self) -> String effects { Async } {
+    "string " + self
+  }
+}
+
+async fn described[D: Describe](d: D) -> String effects { Async } {
+  await d.describe()
+}
+
+async fn through[R: Repository](repo: R, id: Int) -> Option[String] effects { Async, Console } {
+  await repo.load(id)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let store = await Store.open(["a", "b", "c"])
+  println(await store.find(1))
+  println(await store.find(9))
+  println(await store.both(0, 2))
+  println(await Cell { value: 2.5 }.get())
+  println(await Task.join(store.find(2), store.find(0)))
+  println(await Task.zip(Cell { value: 1 }.get(), store.find(1)))
+  println(await Task.timeout(1000, store.find(0)))
+  println(await through(store, 2))
+  println(await through(Fixed.Upper("x"), 1))
+  println(await store.load_all([0, 5, 1]))
+  let repos: Array[dyn Repository] = [store, Fixed.Lower("Y"), Fixed.Upper("z")]
+  for repo in repos {
+    println(repo.label() + ": " + (await repo.load(0)).unwrap_or("-"))
+    println(await repo.load_all([2]))
+  }
+  println(await 7.describe())
+  println(await Task.join(described(8), described("x")))
+  let things: Array[dyn Describe] = [9, "y"]
+  for thing in things {
+    println(await thing.describe())
+  }
+  Ok(())
+}

@@ -203,5 +203,5 @@ SHIKI_MODE=demo shiki run examples/environment.shiki --policy policy.json
 
 ## Web とデータ変換
 
-- [HTTP サーバー](../http-server/) の `http.route_params` はパス変数を受け取り、`http.query` はクエリを順序付きの組に分けます。`web.serve_async` では権限付きの入出力が使えます。
+- [HTTP サーバー](../http-server/) の `http.route_params` はパス変数を受け取り、`http.query` はクエリを順序付きの組に分けます。`web.serve_async` では権限付きの入出力が使えます。`http.route_async`・`http.wrap_async` は非同期のハンドラーを組み合わせます。
 - [型付き変換](../formats/) の `serde.rename` と `serde.with_default` は名前と値の組に対する純粋な変換です。

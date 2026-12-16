@@ -1479,6 +1479,7 @@ class YrRead {
   }
   // YamlSeed: the decoded type guides how plain scalars are read (ADR 0144).
   seed(shape) {
+    if (shape.k === "ref") shape = codecNamed(shape.name);
     shape = prepared(shape);
     if (shape === "Text" || shape === "Char" || shape.k === "maybe") return this.option(shape);
     if (shape.k === "custom") return this.seed(shape.t);

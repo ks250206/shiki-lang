@@ -84,6 +84,8 @@ fn tuple(fields: &[Shape]) -> Json {
 
 pub(super) fn json_schema(shape: &Shape) -> Json {
     match shape {
+        // A recursive type accepts any JSON here; the decoder checks it.
+        Shape::Ref(_) | Shape::Witnessed => json!({}),
         Shape::Int => json!({"type":"integer","minimum":i64::MIN,"maximum":i64::MAX}),
         Shape::Float => json!({"type":"number","minimum":f64::MIN,"maximum":f64::MAX}),
         Shape::Text => json!({"type":"string"}),

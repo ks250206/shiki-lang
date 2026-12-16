@@ -318,3 +318,24 @@ pub fn f64_from_be(data: Array[Int]) -> Result[F64, String] {
 pub fn f64_from_le(data: Array[Int]) -> Result[F64, String] {
   Bytes.f64_from_le(data)
 }
+
+// Byte arrays move between the Array[Int] of std.bytes, std.fs and HTTP
+// bodies and the Array[U8] of @packet and @bitfield code (ADR 0207).
+pub fn to_u8(data: Array[Int]) -> Result[Array[U8], String] {
+  let mut out: Array[U8] = []
+  for b in data {
+    match U8.try_from(b) {
+      Ok(v) => { out = out.push(v) }
+      Err(_) => { return Err("byte outside 0..255") }
+    }
+  }
+  Ok(out)
+}
+
+pub fn from_u8(data: Array[U8]) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for b in data {
+    out = out.push(Int.from(b))
+  }
+  out
+}

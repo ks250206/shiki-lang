@@ -1,0 +1,26 @@
+Ok("b")
+Err("missing 9")
+Ok("ac")
+2.5
+[Ok("c"), Ok("a")]
+(1, Ok("b"))
+Ok(Ok("a"))
+store load 2
+Some("c")
+Some("X1")
+store load 0
+store load 5
+store load 1
+["a", "b"]
+store load 0
+store: a
+store load 2
+["c"]
+fixed: y0
+["y2"]
+fixed: Z0
+["Z2"]
+int 7
+["int 8", "string x"]
+int 9
+string y

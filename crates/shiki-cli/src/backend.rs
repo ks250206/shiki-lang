@@ -163,6 +163,12 @@ pub fn abi(args: &[&str]) -> Fallible<()> {
 // the last possible diagnostic and its continuation lines (a returned Err
 // may contain embedded newlines). Successful exits lose no guest output.
 fn run_child(command: &mut Command, target: &str) -> Fallible<()> {
+    run_program(command, target, false).map(|_| ())
+}
+
+// With `own_status`, a failing exit without a trap diagnostic is the
+// program's own status, as `Cli.exit` sets it (ADR 0209).
+fn run_program(command: &mut Command, target: &str, own_status: bool) -> Fallible<u8> {
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
     let mut child = command
@@ -204,11 +210,14 @@ fn run_child(command: &mut Command, target: &str) -> Fallible<()> {
         output.write_all(&last).map_err(io)?;
     }
     if !status.success() {
+        if own_status && let Some(code) = status.code().and_then(|c| u8::try_from(c).ok()) {
+            return Ok(code);
+        }
         return Err(err(format!(
             "{target} execution or validation failed ({status})"
         )));
     }
-    Ok(())
+    Ok(0)
 }
 
 const RUNNER: &str = r#"
@@ -408,7 +417,8 @@ const RAW_SPANS: &str = "SHIKI_RUNTIME_SPANS";
 
 /// Check a policy for `shiki run --target native` or `wasm`: the
 /// interpreter's own validation, and only the fields of file access
-/// (ADR 0183, native only) and the random grant (ADR 0188).
+/// (ADR 0183, native only), the random grant (ADR 0188) and the environment
+/// variables (ADR 0209, native only).
 pub fn native_policy(path: &str, target: &str) -> Result<(), String> {
     let fields: &[&str] = if target == "wasm" {
         &["random"]
@@ -420,6 +430,7 @@ pub fn native_policy(path: &str, target: &str) -> Result<(), String> {
             "modify_root",
             "file_limit",
             "random",
+            "environment",
         ]
     };
     let what = if Path::new(path).is_file() {
@@ -436,7 +447,7 @@ pub fn native_policy(path: &str, target: &str) -> Result<(), String> {
             "invalid policy: WASM programs take only random, not {key}"
         )),
         Some(key) => Err(format!(
-            "invalid policy: native programs take only files, read_root, create_root, modify_root, file_limit and random, not {key}"
+            "invalid policy: native programs take only files, read_root, create_root, modify_root, file_limit, random and environment, not {key}"
         )),
         None => Ok(()),
     }
@@ -452,7 +463,8 @@ pub fn compile(
     input: &Path,
     json: bool,
     policy: Option<&str>,
-) -> Fallible<()> {
+    args: &[String],
+) -> Fallible<u8> {
     let suffix = match target {
         "native" => std::env::consts::EXE_EXTENSION,
         "wasm" => "wasm",
@@ -504,7 +516,7 @@ pub fn compile(
         } else {
             println!("{}", path.display());
         }
-        return Ok(());
+        return Ok(0);
     }
     let parent = if run {
         Path::new(".")
@@ -529,11 +541,16 @@ pub fn compile(
             command.env(RAW_SPANS, "bytes");
             if let Some(policy) = policy {
                 let path = std::path::absolute(policy).map_err(io)?;
-                command.arg("--policy").arg(path).arg("--");
+                command.arg("--policy").arg(path);
             }
+            // The program's own arguments follow `--` (ADR 0209).
+            command.arg("--").args(args);
             command
         };
-        run_child(&mut runner, target)?;
+        let status = run_program(&mut runner, target, target == "native")?;
+        if status != 0 {
+            return Ok(status);
+        }
     }
     if !run {
         let tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| output_error(&path, e))?;
@@ -557,7 +574,7 @@ pub fn compile(
             println!("{}", path.display());
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 #[test]

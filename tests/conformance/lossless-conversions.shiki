@@ -1,0 +1,21 @@
+// Lossless widenings are built-in From conversions (ADR 0206).
+fn main() effects { Console } {
+  let a: U8 = 200
+  let b: U16 = U16.from(a)
+  let c: I32 = I32.from(b)
+  let d: U64 = U64.from(U32.MAX)
+  let e: I128 = I128.from(Int.MIN)
+  let f: I128 = I128.from(U64.MAX)
+  let g: I16 = I16.from(I8.MIN)
+  println((b, c, d, e, f, g))
+  println((Int.from(a), Int.from(U32.MAX), Int.from(I32.MIN), F64.from(I8.MIN)))
+  let h: F32 = 1.5.to_f32()
+  let i: F64 = F64.from(h)
+  let j: F16 = 0.1.to_f16()
+  let k: F32 = F32.from(j)
+  println((i, k, F64.from(j)))
+  let l: U32 = a.into()
+  println(l)
+  let m: Result[U8, String] = U8.try_from(c)
+  println(m)
+}

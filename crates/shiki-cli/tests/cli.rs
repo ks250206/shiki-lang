@@ -387,8 +387,8 @@ fn denied_permissions_and_unsupported_run_options_say_what_to_pass() {
     );
     for (args, message) in [
         (
-            vec!["run", file, "--target", "native", "--", "a", "b"],
-            "error: program arguments after -- are only supported by the interpreter and js targets\n",
+            vec!["run", file, "--target", "wasm", "--", "a", "b"],
+            "error: program arguments after -- are only supported by the interpreter, js and native targets\n",
         ),
         (
             vec!["run", file, "--stdin", "--target", "native"],
@@ -805,4 +805,33 @@ fn build_errors_name_the_requested_output_not_a_staging_file() {
         assert!(!stderr.contains("nodir/.tmp"), "{stderr}");
     }
     assert!(!missing.exists());
+}
+
+/// `shiki check --policy` checks literal Db calls against the policy's
+/// databases and statements (ADR 0210).
+#[test]
+fn check_with_a_policy_validates_database_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("app.shiki");
+    fs::write(
+        &file,
+        "struct User { id: Int, name: String }\n\nasync fn main() -> Result[Unit, String] effects { Async, Console, Database } {\n  let users: Array[User] = (await Db.query(\"app\", \"user_by_id\", (7, 8)))?\n  println(users)\n  Ok(())\n}\n",
+    )
+    .unwrap();
+    let policy = dir.path().join("policy.json");
+    fs::write(
+        &policy,
+        r#"{"databases": {"app": {"driver": "sqlite", "path": "app.db", "statements": {"user_by_id": "SELECT id, name FROM users WHERE id = ?"}}}}"#,
+    )
+    .unwrap();
+    let (file, policy) = (file.to_str().unwrap(), policy.to_str().unwrap());
+    let out = shiki(&["check", file, "--policy", policy]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("error[SHK-I006]: statement 'user_by_id' of database 'app' takes 1 parameter, but the call passes 2"),
+        "{stderr}"
+    );
+    // Without the policy the program checks as before.
+    assert!(shiki(&["check", file]).status.success());
 }

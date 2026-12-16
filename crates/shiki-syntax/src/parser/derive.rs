@@ -503,7 +503,7 @@ pub(super) fn auto_defaults(
 /// function bounded by one of them receives a hidden witness argument per
 /// such type parameter: a type descriptor string, named `@T` after the
 /// parameter, that a static call such as `T.default()` dispatches on.
-pub const STATIC_BOUNDS: &[&str] = &["Default", "Parse"];
+pub const STATIC_BOUNDS: &[&str] = &["Default", "Parse", "Codec"];
 
 /// Standard operator traits. A synchronous generic function bounded by one
 /// of them also receives the witness of the bounded parameter, so that a

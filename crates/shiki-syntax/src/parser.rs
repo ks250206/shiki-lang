@@ -1408,6 +1408,8 @@ fn declarations(
                     } else {
                         let mark = p.mark();
                         let no_alloc = p.no_alloc_attribute()?;
+                        // `async fn` trait methods (ADR 0200).
+                        let asynchronous = p.eat("async");
                         p.expect("fn")?;
                         let name = p.name()?;
                         // `fn map[U](self: Self, f: fn(Int) -> U) -> U`
@@ -1437,6 +1439,26 @@ fn declarations(
                         }
                         let mut prototype = p.prototype(name)?;
                         prototype.no_alloc = no_alloc;
+                        prototype.asynchronous = asynchronous;
+                        if asynchronous && !prototype.effects.labels.contains("Async") {
+                            return Err(Diagnostic::new(
+                                "SHK-E001",
+                                prototype.name.span,
+                                "async fn requires the Async effect",
+                            ));
+                        }
+                        if asynchronous
+                            && prototype.params.first().is_none_or(|(n, _)| n.text != "self")
+                        {
+                            return Err(Diagnostic::new(
+                                "SHK-P001",
+                                prototype.name.span,
+                                "an async fn in a trait takes self: Self; declare an associated async function in an inherent impl instead (ADR 0200)",
+                            ));
+                        }
+                        // The calling convention is part of the method's
+                        // signature, which implementations must match.
+                        prototype.effects.async_callback = asynchronous;
                         prototype.generics.clone_from(&method_generics);
                         // A body on the same line is a default (ADR 0104).
                         if p.at("{") {
@@ -1452,7 +1474,7 @@ fn declarations(
                                 ghost: false,
                                 lemma: false,
                                 no_alloc,
-                                asynchronous: false,
+                                asynchronous,
                                 extern_c: false,
                                 generator: false,
                                 // Checked once, generically over the
@@ -1657,9 +1679,26 @@ fn declarations(
                     }
                     let no_alloc = p.no_alloc_attribute()?;
                     let public = p.eat("pub");
+                    // `async fn` methods and associated functions (ADR 0200).
+                    let asynchronous = p.eat("async");
                     p.expect("fn")?;
                     let mut method = p.function(false, public)?;
                     method.no_alloc = no_alloc;
+                    method.asynchronous = asynchronous;
+                    if asynchronous && !method.effects.labels.contains("Async") {
+                        return Err(Diagnostic::new(
+                            "SHK-E001",
+                            method.name.span,
+                            "async fn requires the Async effect",
+                        ));
+                    }
+                    // An async method keeps the async calling convention in
+                    // its signature, so only `await` and the task operations
+                    // call it (ADR 0200). A hoisted associated function is
+                    // called like any other async fn.
+                    let receiver = interface.is_some()
+                        || method.params.first().is_some_and(|(n, _)| n.text == "self");
+                    method.effects.async_callback = asynchronous && receiver;
                     // A trait impl's method declares the type parameters of
                     // the trait's method, if any (ADR 0162); the checker
                     // compares them.
@@ -2162,10 +2201,15 @@ impl<'a> Parser<'a> {
     // starters need the following token as well.
     fn declaration_start_at(&self, i: usize) -> bool {
         let text = self.tokens[i].text(self.source);
-        let next = self.tokens[i + 1..]
+        let mut following = self.tokens[i + 1..]
             .iter()
-            .find(|t| t.kind != Kind::Trivia)
-            .map_or("", |t| t.text(self.source));
+            .filter(|t| t.kind != Kind::Trivia)
+            .map(|t| t.text(self.source));
+        let next = following.next().unwrap_or("");
+        // `async fn(` starts an async closure (ADR 0199).
+        if text == "async" && next == "fn" && following.next() == Some("(") {
+            return false;
+        }
         matches!(
             text,
             "@" | "pub"
@@ -3557,6 +3601,7 @@ impl<'a> Parser<'a> {
             result,
             effects,
             no_alloc: false,
+            asynchronous: false,
         })
     }
     fn generic_parameters(&mut self, bounds: &mut Vec<(Name, Name)>) -> Fallible<Vec<TypeParam>> {
@@ -3794,11 +3839,11 @@ impl<'a> Parser<'a> {
 
     /// Whether `fn name` starts a function declared inside a block.
     fn nested_function_ahead(&self) -> bool {
-        self.at("fn")
-            && self.next_text() != "("
-            && self
-                .next_text()
-                .starts_with(|c: char| c == '_' || unicode_ident::is_xid_start(c))
+        let starts_name = |text: &str| {
+            text != "(" && text.starts_with(|c: char| c == '_' || unicode_ident::is_xid_start(c))
+        };
+        (self.at("fn") && starts_name(self.next_text()))
+            || (self.at("async") && self.next_text() == "fn" && starts_name(self.nth_text(2)))
     }
     /// Brings the functions declared directly in the block that starts at
     /// the current token into scope, so they can call each other (ADR 0120).
@@ -3856,6 +3901,8 @@ impl<'a> Parser<'a> {
     /// `fn name(...) { ... }` inside a block: a module function that cannot
     /// capture locals (ADR 0120).
     fn nested_function(&mut self) -> Fallible<()> {
+        // `async fn name(...)` inside a block (ADR 0199).
+        let asynchronous = self.eat("async");
         self.expect("fn")?;
         let lifted = self
             .nested_function_name(self.text())
@@ -3874,6 +3921,14 @@ impl<'a> Parser<'a> {
         self.nested_functions = nested;
         self.in_generator = generator;
         let mut f = parsed?;
+        if asynchronous && !f.effects.labels.contains("Async") {
+            return Err(Diagnostic::new(
+                "SHK-E001",
+                f.name.span,
+                "async fn requires the Async effect",
+            ));
+        }
+        f.asynchronous = asynchronous;
         f.name.text = lifted;
         self.lifted.push(f);
         Ok(())
@@ -4204,7 +4259,13 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Array(self.list("]", |p| p.expr(0, true))?)
             }
-            "fn" => {
+            // `async fn(x: T) -> R effects { Async } { ... }` is an async
+            // closure, called like an async callback (ADR 0199).
+            "fn" | "async"
+                if self.at("fn") || (self.next_text() == "fn" && self.nth_text(2) == "(") =>
+            {
+                let keyword = self.token().span;
+                let asynchronous = self.eat("async");
                 self.bump();
                 self.expect("(")?;
                 // An omitted parameter type is inferred from the expected
@@ -4225,7 +4286,15 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                let effects = self.effect_row(true)?;
+                let mut effects = self.effect_row(true)?;
+                if asynchronous && !effects.labels.contains("Async") {
+                    return Err(Diagnostic::new(
+                        "SHK-E001",
+                        keyword,
+                        "an async closure requires the Async effect, as in async fn(x: Int) -> Int effects { Async } { ... }",
+                    ));
+                }
+                effects.async_callback = asynchronous;
                 let base = self.locals.len();
                 self.locals
                     .extend(params.iter().map(|(n, _)| n.text.clone()));
@@ -5584,6 +5653,7 @@ impl<'a> Parser<'a> {
                     && matches!(
                         (name.text.as_str(), self.next_text()),
                         ("Map" | "Set" | "SortedMap" | "SortedSet" | "Deque", "new")
+                            | ("Map" | "Set" | "SortedMap" | "SortedSet", "from")
                             | ("EnumSet", "empty" | "all" | "single" | "from_array")
                             | ("EnumMap", "from_fn" | "filled")
                             | ("Char", "from_int")
@@ -5617,7 +5687,10 @@ impl<'a> Parser<'a> {
                     && matches!(self.next_text(), "encode" | "decode")
                 || name.text == "Json"
                     && !self.locals.contains(&name.text)
-                    && matches!(self.next_text(), "encode_declared" | "decode_lenient")
+                    && matches!(
+                        self.next_text(),
+                        "encode_declared" | "encode_pretty" | "decode_lenient"
+                    )
                 || matches!(name.text.as_str(), "Io" | "Udp")
                     && !self.locals.contains(&name.text)
                     && self.next_text().starts_with(char::is_lowercase)

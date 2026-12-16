@@ -1,0 +1,23 @@
+// A program whose only conversions are generic (ADR 0204).
+struct Page[T] {
+  items: Array[T],
+  total: Int,
+}
+
+fn decode[T: Codec](text: String) -> Result[T, String] {
+  Json.decode(text)
+}
+
+fn page[T: Codec](text: String) -> Result[Page[T], String] {
+  decode[Page[T]](text)
+}
+
+fn roundtrip[T: Codec](x: T) -> Result[T, String] {
+  Yaml.decode(Yaml.encode(x)?)
+}
+
+fn main() effects { Console } {
+  println(page[Int]("{\"items\":[1,2],\"total\":2}"))
+  println(page[String]("{\"items\":[1],\"total\":1}"))
+  println(roundtrip((1, "a: b")))
+}

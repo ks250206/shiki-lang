@@ -1,0 +1,64 @@
+// Async closures and nested async functions (ADR 0199).
+struct Limits {
+  low: Int,
+  high: Int,
+}
+
+async fn twice(f: async fn(Int) -> Int effects { Async }, n: Int) -> Int effects { Async } {
+  let a = await f(n)
+  await f(a)
+}
+
+async fn checked(f: async fn(Int) -> Result[Int, String] effects { Async, Console }, n: Int) -> Result[Int, String] effects { Async, Console } {
+  let value = await f(n)?
+  Ok(value * 2)
+}
+
+async fn square(n: Int) -> Int effects { Async } {
+  n * n
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let limits = Limits { low: 0, high: 100 }
+  let mut step = 3
+  // Captured by value when the closure is made (ADR 0139).
+  let add = async fn(x: Int) -> Int effects { Async } { x + step }
+  step = 1000
+  println(await add(1))
+  println(await twice(add, 1))
+  println(await twice(async fn(x: Int) -> Int effects { Async } { await square(x) }, 3))
+
+  let counter = await Atomic.new(0)?
+  let clamp = async fn(n: Int) -> Result[Int, String] effects { Async, Console } {
+    let _ = await Atomic.fetch_add(counter, 1)?
+    if n < limits.low {
+      return Err("below " + limits.low.to_string())
+    }
+    let value = if n > limits.high { limits.high } else { n }
+    println("clamp " + value.to_string())
+    Ok(value)
+  }
+  println(await checked(clamp, 7))
+  println(await checked(clamp, -1))
+  println(await checked(clamp, 500))
+
+  // Tasks of closures run under the usual group rules.
+  println(await Task.join(clamp(1), clamp(2), checked(clamp, 3)))
+  println(await Task.all([4, 5, 6], 2, clamp))
+  println(await Task.all([1, 2, 3], 3, async fn(n: Int) -> Int effects { Async } { n * 10 }))
+  let delayed = async fn(n: Int, ms: Int) -> Int effects { Async, Clock, Console } {
+    defer { println("left " + n.to_string()) }
+    let _ = await Task.sleep(ms)
+    n
+  }
+  println(await Task.zip(delayed(1, 20), delayed(2, 1)))
+  println(await Task.timeout(1000, delayed(3, 1)))
+  println(await Atomic.load(counter)?)
+
+  // A nested async fn sees no local of main; it can call itself.
+  println(await countdown(3))
+  async fn countdown(n: Int) -> Int effects { Async } {
+    if n == 0 { 0 } else { n + await countdown(n - 1) }
+  }
+  Ok(())
+}

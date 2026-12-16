@@ -197,6 +197,9 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-I002" | "SHK-I003" => "Check module paths and cycles in the import graph.",
         "SHK-I004" => "Check the project manifest, dependency paths and lock file.",
         "SHK-I005" => "Check policy fields, paths and permitted operations.",
+        "SHK-I006" => {
+            "Check the database and statement names, parameters and row fields against the policy."
+        }
         "SHK-T001" => "Compare the expected and inferred type. A trailing semicolon produces Unit.",
         "SHK-T002" => "Check argument counts and required fields.",
         "SHK-T003" => "Add an explicit type annotation where inference is ambiguous.",

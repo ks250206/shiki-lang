@@ -363,6 +363,54 @@ pub fn route_params(method: String, pattern: String, handle: fn(Request, Array[(
   }
 }
 
+// Async counterparts of route, route_params and wrap (ADR 0201). An async
+// handler is a callback, never a value that a function returns, so these
+// take the request: a router is an async fn or async closure that calls
+// them, and the fallback of one route is the next route.
+pub async fn route_async(req: Request, method: String, path: String, handle: async fn(Request) -> Result[Response, String] effects { Async | e }, fallback: async fn(Request) -> Result[Response, String] effects { Async | e }) -> Result[Response, String] effects { Async | e } {
+  let req_path = match req.path.split_once("?") {
+    Some(p) => p.0,
+    None => req.path,
+  }
+  if req.method == method && req_path == path {
+    await handle(req)
+  } else {
+    await fallback(req)
+  }
+}
+
+pub async fn route_params_async(req: Request, method: String, pattern: String, handle: async fn(Request, Array[(String, String)]) -> Result[Response, String] effects { Async | e }, fallback: async fn(Request) -> Result[Response, String] effects { Async | e }) -> Result[Response, String] effects { Async | e } {
+  if req.method != method {
+    return await fallback(req)
+  }
+  match path_params(pattern, req) {
+    Ok(Some(fields)) => await handle(req, fields),
+    Ok(None) => await fallback(req),
+    Err(_) => Ok(empty(400)),
+  }
+}
+
+// `before` either passes a request on (`Ok`) or answers at once (`Err`);
+// `after` sees every response, including those that `before` gives.
+pub async fn wrap_async(req: Request, before: async fn(Request) -> Result[Request, Response] effects { Async | e }, handle: async fn(Request) -> Result[Response, String] effects { Async | e }, after: async fn(Request, Response) -> Response effects { Async | e }) -> Result[Response, String] effects { Async | e } {
+  match await before(req) {
+    Ok(next) => {
+      let res = (await handle(next))?
+      Ok(await after(next, res))
+    }
+    Err(early) => Ok(await after(req, early)),
+  }
+}
+
+// The `before` and `after` of wrap_async that change nothing.
+pub async fn proceed(req: Request) -> Result[Request, Response] effects { Async } {
+  Ok(req)
+}
+
+pub async fn unchanged(req: Request, res: Response) -> Response effects { Async } {
+  res
+}
+
 pub fn html(status: Int, value: String) -> Result[Response, String] {
   let body = bytes.utf8(value)?
   Ok(Response { status: status, headers: [("content-type", "text/html; charset=utf-8")], body: body })

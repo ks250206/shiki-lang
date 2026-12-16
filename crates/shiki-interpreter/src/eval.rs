@@ -1304,6 +1304,29 @@ impl<'a> Operations for Vm<'a> {
     }
 }
 
+impl<'a> Vm<'a> {
+    /// The source method `op` of the runtime owner of `base`.
+    fn user_method(&self, base: &Value, op: &str) -> Option<&'a Function> {
+        let owner = match base {
+            Value::Record(name, ..) => Some(name.as_str()),
+            Value::Variant(tag, ..) => self.globals.variant_owner(tag),
+            // Standard-trait impls for built-in targets (ADR 0104).
+            Value::Lit(l) if crate::hooks::is_hook(op) => crate::hooks::literal_owner(l),
+            _ => None,
+        };
+        // Source traits implemented for built-in types run under qualified
+        // names (ADR 0174), which no built-in method has.
+        let owner = match owner {
+            None if crate::hooks::qualified(op) => crate::hooks::value_owner(base),
+            owner => owner,
+        };
+        owner
+            .and_then(|n| self.globals.methods.get(n))
+            .and_then(|m| m.get(op))
+            .map(|sig| sig.function)
+    }
+}
+
 impl Vm<'_> {
     fn perform(&mut self, operation: &str, args: Vec<Value>, span: Span) -> Eval {
         let Some(index) = self
@@ -1337,25 +1360,9 @@ impl Vm<'_> {
             self.handlers.pop();
             return result;
         }
-        let owner = match &base {
-            Value::Record(name, ..) => Some(name.as_str()),
-            Value::Variant(tag, ..) => self.globals.variant_owner(tag),
-            // Standard-trait impls for built-in targets (ADR 0104).
-            Value::Lit(l) if crate::hooks::is_hook(op) => crate::hooks::literal_owner(l),
-            _ => None,
-        };
-        // Source traits implemented for built-in types run under qualified
-        // names (ADR 0174), which no built-in method has.
-        let owner = match owner {
-            None if crate::hooks::qualified(op) => crate::hooks::value_owner(&base),
-            owner => owner,
-        };
-        if let Some(sig) = owner
-            .and_then(|n| self.globals.methods.get(n))
-            .and_then(|m| m.get(op))
-        {
+        if let Some(f) = self.user_method(&base, op) {
             args.insert(0, base);
-            return Ok(self.invoke(sig.function, args)?);
+            return Ok(self.invoke(f, args)?);
         }
         if !self.globals.identities.is_empty()
             && let Some(identity) = self.globals.identities.get(&name.span)
@@ -1874,10 +1881,30 @@ impl Vm<'_> {
         if !self.globals.codecs.is_empty()
             && let Some(schema) = self.globals.codecs.get(&n.span)
         {
+            let globals = self.globals;
+            let (schema, args) = match schema {
+                // A generic conversion: its last argument names the type
+                // (ADR 0204).
+                crate::codec::Shape::Witnessed => {
+                    let Some((Value::Lit(Literal::String(desc)), rest)) = args.split_last() else {
+                        unreachable!("checked witness")
+                    };
+                    let Some(named) = globals.codec_named.get(desc.as_ref()) else {
+                        return Err(Diagnostic::new(
+                            "SHK-R008",
+                            span,
+                            format!("no data shape for {desc}"),
+                        )
+                        .into());
+                    };
+                    (named.get(), rest)
+                }
+                schema => (schema, &args[..]),
+            };
             if crate::standard::is_format(&n.text) {
                 return crate::standard::convert(self, schema, &n.text, &args[0], span);
             }
-            return schema.run_args(self, &n.text, &args, span);
+            return schema.run_args(self, &n.text, args, span);
         }
         // A program function with a plain name: every arm below would call
         // it too, after comparing the name with each builtin (#225).

@@ -10,6 +10,7 @@
 mod auth;
 mod postgres;
 mod sqlite;
+mod statics;
 
 use super::{Control, LIMIT, Result, Shape, Value, string, sync::handle, text};
 use serde::Deserialize;

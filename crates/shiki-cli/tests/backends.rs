@@ -1605,8 +1605,8 @@ fn native_scalars_preserve_checks_spans_order_and_array_copies() {
 fn unsupported_host_task_preserves_the_operation_span() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("main.shiki");
-    let src = r#"async fn main() effects { Async, Environment } {
-  let value = await Env.get("UNAVAILABLE")
+    let src = r#"async fn main() effects { Async, Console } {
+  let value = await Cli.read_line()
 }"#;
     fs::write(&path, src).unwrap();
     for target in ["native", "wasm"] {
@@ -1621,8 +1621,8 @@ fn unsupported_host_task_preserves_the_operation_span() {
         assert!(!out.status.success());
         let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
         assert_eq!(d["code"], "SHK-B001");
-        assert_eq!(d["span"]["startByte"], src.find("Env.get").unwrap());
-        assert!(d["message"].as_str().unwrap().contains("Env.get"));
+        assert_eq!(d["span"]["startByte"], src.find("Cli.read_line").unwrap());
+        assert!(d["message"].as_str().unwrap().contains("Cli.read_line"));
     }
 }
 
@@ -2428,6 +2428,76 @@ fn native_and_wasm_random_grants_match_the_interpreter() {
         !native.status.success() && stderr.contains("SHK-I005"),
         "{stderr}"
     );
+}
+
+/// Native programs read their arguments and the policy's environment
+/// variables, write standard error and exit with a status like the
+/// interpreter (ADR 0209).
+#[test]
+#[ignore = "requires cached runtime dependencies and rustc"]
+fn native_cli_and_environment_match_the_interpreter() {
+    let dir = tempdir().unwrap();
+    let program = dir.path().join("cli.shiki");
+    fs::write(
+        &program,
+        r#"async fn work(code: Int) -> Int effects { Async, Console } {
+  defer { println("deferred") }
+  if code >= 0 { await Cli.exit(code) }
+  0
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console, Environment } {
+  let args = (await Cli.args())?
+  println(args)
+  println(await Env.get("SHIKI_CLI_TEST"))
+  println(await Env.get("SHIKI_CLI_ABSENT"))
+  println(await Env.list())
+  println(await Env.get("HOME"))
+  (await Cli.stderr("warning"))?
+  let code = args.get(0).and_then(fn(a: String) { a.parse[Int]().ok() }).unwrap_or(-1)
+  println(await work(code))
+  Ok(())
+}
+"#,
+    )
+    .unwrap();
+    let policy = dir.path().join("policy.json");
+    fs::write(
+        &policy,
+        r#"{"environment": ["SHIKI_CLI_TEST", "SHIKI_CLI_ABSENT"]}"#,
+    )
+    .unwrap();
+    let run = |target: &str, policy: Option<&Path>, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        command
+            .args(["run", program.to_str().unwrap(), "--target", target])
+            .env("SHIKI_CLI_TEST", "value");
+        if let Some(policy) = policy {
+            command.args(["--policy", policy.to_str().unwrap()]);
+        }
+        command.arg("--").args(args).output().unwrap()
+    };
+    for (policy, args) in [
+        (Some(policy.as_path()), &["x", "y z"][..]),
+        (Some(policy.as_path()), &["3", "--policy"][..]),
+        (None, &[][..]),
+        (Some(policy.as_path()), &["300"][..]),
+    ] {
+        let reference = run("interpreter", policy, args);
+        let native = run("native", policy, args);
+        assert_eq!(
+            String::from_utf8_lossy(&native.stdout),
+            String::from_utf8_lossy(&reference.stdout),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&native.stderr)
+        );
+        assert_eq!(native.stderr, reference.stderr, "{args:?}");
+        assert_eq!(native.status.code(), reference.status.code(), "{args:?}");
+    }
+    let out = run("native", Some(&policy), &["3"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "warning\n");
+    assert!(String::from_utf8_lossy(&out.stdout).ends_with("deferred\n"));
 }
 
 /// Native programs reach files through the interpreter's file host:

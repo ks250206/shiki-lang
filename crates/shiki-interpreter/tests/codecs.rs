@@ -16,7 +16,9 @@ fn data_shapes_are_closed_and_cannot_bypass_privacy_or_refinements() {
         "fn f() -> Result[Array[Int], String] { Csv.decode(\"x\") }",
         "struct A { nested: Array[Int] } fn f() -> Result[Array[A], String] { Csv.decode(\"x\") }",
         "newtype Positive = Int where self > 0\nfn f() -> Result[Positive, String] { Json.decode(\"{}\") }",
-        "struct Node { next: Option[Node] } fn f() -> Result[Node, String] { Json.decode(\"{}\") }",
+        "struct P { n: Int, invariant n > 0 } fn f() -> Result[P, String] { Json.decode(\"{}\") }",
+        "fn f() -> Result[Array[Option[Option[Int]]], String] { Json.decode(\"[]\") }",
+        "fn f[T: Codec](s: String) -> Result[Array[T], String] { Csv.decode(s) }",
     ] {
         assert_eq!(run(source).unwrap_err().code, "SHK-T011", "{source}");
     }
@@ -36,6 +38,166 @@ fn data_shapes_are_closed_and_cannot_bypass_privacy_or_refinements() {
             .code,
         "SHK-T003"
     );
+}
+
+// ADR 0204: a `T: Codec` bound converts through the witness of T.
+#[test]
+fn generic_conversions_use_the_codec_bound() {
+    let out = run(r#"struct User { name: String, age: Int }
+struct Page[T] { items: Array[T], total: Int }
+fn decode[T: Codec](s: String) -> Result[T, String] { Json.decode(s) }
+fn roundtrip[T: Codec](x: T) -> Result[T, String] {
+  let s = Json.encode(x)?
+  decode(s)
+}
+fn page[T: Codec](s: String) -> Result[Page[T], String] { decode[Page[T]](s) }
+fn yaml[T: Codec](x: T) -> Result[T, String] { Yaml.decode(Yaml.encode(x)?) }
+fn all[T: Codec](xs: Array[String]) -> Array[Result[T, String]] {
+  xs.iter().map(fn(s: String) { decode[T](s) }).collect()
+}
+fn apply(f: fn(String) -> Result[User, String]) -> Result[User, String] { f("{\"name\":\"z\",\"age\":1}") }
+fn main() effects { Console } {
+  let u: Result[User, String] = decode("{\"name\":\"a\",\"age\":3}")
+  println(u)
+  println(roundtrip([(1, "x")]))
+  println(page[User]("{\"items\":[{\"name\":\"b\",\"age\":1}],\"total\":1}"))
+  println(yaml(Page { items: [1.5], total: 1 }))
+  let rs: Array[Result[Int, String]] = all(["1", "x"])
+  println(rs)
+  println(apply(decode))
+}"#)
+    .unwrap();
+    assert_eq!(
+        out,
+        "Ok(User { age: 3, name: \"a\" })\nOk([(1, \"x\")])\nOk(Page { items: [User { age: 1, name: \"b\" }], total: 1 })\nOk(Page { items: [1.5], total: 1 })\n[Ok(1), Err(\"JSON byte 0: expected decimal digits\")]\nOk(User { age: 1, name: \"z\" })\n"
+    );
+    for (source, message) in [
+        (
+            "fn f[T](s: String) -> Result[T, String] { Json.decode(s) }",
+            "the bound T: Codec",
+        ),
+        (
+            "fn f[T: Codec](x: T) -> String { Json.encode(x).unwrap() }\nfn main() { let m: Map[Int, Int] = Map.new()\nlet s = f(m) }",
+            "does not implement Codec",
+        ),
+        (
+            "struct S[T: Codec] { x: T }\nimpl[T: Codec] S[T] { fn enc(self: Self) -> Result[String, String] { Json.encode(self.x) } }",
+            "only a synchronous generic function",
+        ),
+        (
+            "struct X { a: Int }\nimpl Codec for X {}",
+            "Codec cannot be implemented",
+        ),
+        (
+            "fn f[T: Codec](n: Int, s: String) -> Int { if n > 0 { f[Array[T]](n - 1, s) } else { let r: Result[T, String] = Json.decode(s)\n0 } }\nfn main() effects { Console } { println(f[Int](3, \"1\")) }",
+            "too many types",
+        ),
+    ] {
+        let error = run(source).unwrap_err();
+        assert!(
+            error.message.contains(message),
+            "{source}: {}",
+            error.message
+        );
+    }
+}
+
+// ADR 0205: recursive types and Option[Option[T]] fields.
+#[test]
+fn recursive_types_and_double_options() {
+    let out = run(r#"enum Tree { Leaf(Int), Node(Array[Tree]) }
+struct Node { value: Int, next: Option[Node] }
+struct Patch { name: Option[Option[String]], age: Option[Int] }
+fn main() effects { Console } {
+  let t = Tree.Node([Tree.Leaf(1), Tree.Node([])])
+  let text = Json.encode(t).unwrap()
+  println(text)
+  let back: Result[Tree, String] = Json.decode(text)
+  println(back == Ok(t))
+  let list: Result[Node, String] = Toml.decode("value = 1\n[next]\nvalue = 2\n")
+  println(list)
+  let mut deep = Tree.Leaf(0)
+  for i in 0..<127 { deep = Tree.Node([deep]) }
+  println(Json.encode(deep).is_ok())
+  deep = Tree.Node([deep])
+  println(Json.encode(deep))
+  let mut nested = ""
+  for i in 0..<200 { nested = nested + "{\"Node\":[[" }
+  let bad: Result[Tree, String] = Json.decode(nested)
+  println(bad)
+  for s in ["{}", "{\"name\":null}", "{\"name\":\"x\"}"] {
+    let p: Patch = Json.decode(s).unwrap()
+    println((p, Json.encode(p).unwrap(), Yaml.encode(p).unwrap()))
+  }
+  println(Toml.encode(Patch { name: Some(None), age: None }))
+  let y: Result[Patch, String] = Yaml.decode("name: ~\n")
+  println(y)
+}"#)
+    .unwrap();
+    assert_eq!(
+        out,
+        r#"{"Node":[[{"Leaf":[1]},{"Node":[[]]}]]}
+true
+Ok(Node { next: Some(Node { next: None, value: 2 }), value: 1 })
+true
+Err("recursive values nest deeper than 128 levels")
+Err("JSON byte 1280: recursive values nest deeper than 128 levels")
+(Patch { age: None, name: None }, "{\"age\":null}", "age: null\n")
+(Patch { age: None, name: Some(None) }, "{\"age\":null,\"name\":null}", "age: null\nname: null\n")
+(Patch { age: None, name: Some(Some("x")) }, "{\"age\":null,\"name\":\"x\"}", "age: null\nname: x\n")
+Err("TOML does not support null values; use @serde(skip_if_none)")
+Ok(Patch { age: None, name: Some(None) })
+"#
+    );
+}
+
+// ADR 0205: a checked record encodes; pretty JSON.
+#[test]
+fn invariant_records_encode_and_json_pretty_prints() {
+    let out = run(r#"struct Positive { n: Int, invariant n > 0 }
+struct Wrap { xs: Array[Int], m: Map[String, String], s: String }
+fn main() effects { Console } {
+  let p = Positive.try_from(5).unwrap()
+  println(Json.encode(p))
+  println(Toml.encode(p))
+  println(Json.encode_pretty(Wrap { xs: [], m: Map.new(), s: "a,b:[c]\"{" }).unwrap())
+  println(Json.encode_pretty([[1, 2], []]).unwrap())
+  println(Json.encode_pretty(1).unwrap())
+}"#)
+    .unwrap();
+    assert_eq!(
+        out,
+        "Ok(\"{\\\"n\\\":5}\")\nOk(\"n = 5\\n\")\n{\n  \"m\": {},\n  \"s\": \"a,b:[c]\\\"{\",\n  \"xs\": []\n}\n[\n  [\n    1,\n    2\n  ],\n  []\n]\n1\n"
+    );
+}
+
+#[test]
+fn pretty_json_stops_at_the_byte_budget_while_indenting() {
+    // 126 nested wrappers around 30,000 integers: 170 KB compact, about
+    // 15 MB once indented. The budget refuses it during indentation.
+    let out = run(r#"enum Nest { Leaf(Array[Int]), Wrap(Array[Nest]) }
+fn main() effects { Console } {
+  let mut v = Nest.Leaf((0..<30000).collect())
+  for _ in 0..<126 { v = Nest.Wrap([v]) }
+  println(Json.encode(v).unwrap().len())
+  println(Json.encode_pretty(v))
+}"#)
+    .unwrap();
+    assert_eq!(out, "170540\nErr(\"output exceeds 4 MiB\")\n");
+}
+
+#[test]
+fn generic_conversions_called_only_from_contracts_have_shapes() {
+    let out = run(r#"fn enc[T: Codec](x: T) -> Bool { Json.encode(x).is_ok() }
+fn double(x: Int) -> Int
+  requires enc(x)
+  ensures enc(result)
+{ x * 2 }
+fn main() effects { Console } {
+  println(double(21))
+}"#)
+    .unwrap();
+    assert_eq!(out, "42\n");
 }
 
 #[test]

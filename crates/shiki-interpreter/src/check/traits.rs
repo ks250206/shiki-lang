@@ -13,6 +13,8 @@ pub(super) fn site(e: &Expr) -> usize {
 
 /// Placeholder prefix of a witness decided at the end of a function.
 const WITNESS: char = '\u{0}';
+/// Starts the placeholder of a conversion's witness (ADR 0204).
+const CODEC_WITNESS: char = '\u{1}';
 
 /// The witness of a type parameter that has none of its own, passed to an
 /// operator bound only (ADR 0163). It names no type, so the operator hooks
@@ -155,6 +157,12 @@ pub(super) fn rebuild(e: &Expr, replace: &dyn Fn(&Expr) -> Option<Expr>) -> Expr
     Expr { span: e.span, kind }
 }
 
+/// A built-in type that a static call names: also a narrow float, as in
+/// `F32.from(h)` (ADR 0206).
+fn static_target(owner: &str) -> Option<Ty> {
+    builtin_target(owner).or_else(|| Dtype::named(owner).map(Ty::Narrow))
+}
+
 /// What a standard trait made of a method call.
 pub(super) enum Resolved {
     /// Not a standard-trait method: continue with the ordinary lookup.
@@ -291,7 +299,7 @@ impl Checker<'_> {
                         "SHK-T007",
                         span,
                         format!(
-                            "a static trait call through {} needs a bound on the function (Default, Parse or a trait that declares the associated function)",
+                            "a static trait call through {} needs a bound on the function (Default, Parse, Codec or a trait that declares the associated function)",
                             display_name(p)
                         ),
                     ));
@@ -309,6 +317,8 @@ impl Checker<'_> {
             Ty::Deque(t) => ("Deque", vec![t]),
             Ty::Result(a, b) => ("Result", vec![a, b]),
             Ty::Map(a, b) => ("Map", vec![a, b]),
+            Ty::EnumSet(t) => ("EnumSet", vec![t]),
+            Ty::EnumMap(a, b) => ("EnumMap", vec![a, b]),
             _ => {
                 return Err(Diagnostic::new(
                     "SHK-T003",
@@ -326,6 +336,82 @@ impl Checker<'_> {
             out = concat(out, part);
         }
         Ok(concat(out, string("]", span)))
+    }
+
+    /// A placeholder for the witness of a conversion's data type, which
+    /// [`Checker::witness_codecs`] settles once the type is known.
+    pub(super) fn codec_witness(&mut self, callee: &Name, data: &Ty) -> Expr {
+        let key = format!("{CODEC_WITNESS}{}", self.generic_codecs.len());
+        self.generic_codecs.push((callee.clone(), data.clone()));
+        string(&key, at_end(callee.span))
+    }
+
+    /// Settle the witness each Json, Toml or Yaml conversion in a function
+    /// with a `Codec` bound passes as its last argument (ADR 0204). The
+    /// returned calls convert a type parameter, through the shape their
+    /// witness names at run time; the others ignore the witness.
+    pub(super) fn witness_codecs(&mut self) -> Fallible<HashSet<Span>> {
+        let mut witnessed = HashSet::new();
+        if self.generic_codecs.is_empty() {
+            return Ok(witnessed);
+        }
+        let mut settled = HashMap::new();
+        for (i, (callee, data)) in std::mem::take(&mut self.generic_codecs)
+            .into_iter()
+            .enumerate()
+        {
+            let ty = self.inf.resolve(&data);
+            let span = at_end(callee.span);
+            let mut params = vec![];
+            ty.substitute(&mut |t| {
+                if let Ty::Param(p) = t
+                    && !params.contains(p)
+                {
+                    params.push(p.clone());
+                }
+                None
+            });
+            let codec = |p: &String| {
+                self.bounds
+                    .iter()
+                    .any(|(q, b)| q.text == *p && b.text == "Codec")
+            };
+            // Without the bound the conversion reports the parameter.
+            let witness = if params.is_empty() || !params.iter().all(codec) {
+                string(&descriptor(&ty).unwrap_or_default(), span)
+            } else {
+                for p in &params {
+                    if self.lookup(&name(&format!("@{p}"), span))?.is_none() {
+                        return Err(Diagnostic::new(
+                            "SHK-T007",
+                            callee.span,
+                            format!(
+                                "{} on {} needs its type at run time, which only a synchronous generic function with the bound {}: Codec receives; move the conversion into one, as in fn decode[{}: Codec](s: String) -> Result[{}, String]",
+                                callee.text,
+                                display_name(p),
+                                display_name(p),
+                                display_name(p),
+                                display_name(p)
+                            ),
+                        ));
+                    }
+                }
+                witnessed.insert(callee.span);
+                self.described(&ty, span)?
+            };
+            settled.insert(format!("{CODEC_WITNESS}{i}"), witness);
+        }
+        for v in self.rewrites.values_mut() {
+            *v = rebuild(v, &|x| match &x.kind {
+                ExprKind::Lit(Literal::String(s))
+                    if x.span.start == x.span.end && s.starts_with(CODEC_WITNESS) =>
+                {
+                    settled.get(s.as_ref()).cloned()
+                }
+                _ => None,
+            });
+        }
+        Ok(witnessed)
     }
 
     /// Replace each deferred witness and hand over this function's rewrites.
@@ -848,7 +934,7 @@ impl Checker<'_> {
             let args = params.iter().map(|_| self.inf.fresh()).collect();
             return Ok(Ty::Named(owner.into(), args));
         }
-        builtin_target(owner).ok_or_else(|| {
+        static_target(owner).ok_or_else(|| {
             Diagnostic::new(
                 "SHK-N001",
                 span,
@@ -896,7 +982,7 @@ impl Checker<'_> {
                     .iter()
                     .any(|p| p.text == owner && !p.constant)
                     || self.globals.type_parameters(owner).is_some()
-                    || builtin_target(owner).is_some();
+                    || static_target(owner).is_some();
                 if !is_type && self.globals.variants.contains_key(owner) {
                     // An unqualified unit enum variant calling an inherent
                     // method (`Fast.parse("x")`): fall back to a method call.
@@ -1432,7 +1518,7 @@ impl Checker<'_> {
             return Err(Diagnostic::new(
                 "SHK-T007",
                 callee.span,
-                "an async function cannot have Default or Parse bounds yet",
+                "an async function cannot have Default, Parse or Codec bounds yet",
             ));
         }
         let count = sig.generics.len();

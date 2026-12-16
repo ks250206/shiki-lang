@@ -427,89 +427,6 @@ fn derive_diagnostics_are_specific() {
 }
 
 #[test]
-fn derived_traits_of_a_newtype_delegate_to_its_base_type() {
-    // #246: a newtype derives Eq, Hash, Ord, Display and Default from its
-    // base type, so it can be a Map key or Set element and can be sorted.
-    let program = r#"
-@derive(Eq, Hash, Ord, Display, Default)
-newtype UserId = Int
-
-@derive(Eq, Hash, Ord)
-pub newtype Name = String where self.len() > 0
-
-@derive(Eq, Hash)
-newtype Pair = (Int, String)
-
-fn main() effects { Console } {
-  let m: Map[UserId, String] = Map.new().insert(UserId(1), "ada").insert(UserId(7), "bob")
-  println(m.get(UserId(1)))
-  println(m.get(UserId(2)))
-  let s: Set[UserId] = Set.new().insert(UserId(3)).insert(UserId(3)).insert(UserId(1))
-  println(s.len())
-  println([UserId(5), UserId(2), UserId(9)].sorted())
-  println(UserId(2) < UserId(3))
-  println(UserId.default())
-  println(UserId(4).to_string())
-  match Name.try_from("ann") {
-    Ok(n) => println(Set.new().insert(n).contains(Name.try_from("ann").unwrap()))
-    Err(e) => println(e)
-  }
-  println(Set.new().insert(Pair((1, "a"))).contains(Pair((1, "a"))))
-}
-"#;
-    assert_eq!(
-        output(program),
-        "Some(\"ada\")\nNone\n2\n[UserId(2), UserId(5), UserId(9)]\ntrue\nUserId(0)\n\
-         UserId(4)\ntrue\ntrue\n"
-    );
-    // A trait the base type does not have is rejected at the derive.
-    reject(
-        "@derive(Eq, Hash)\nnewtype Score = F64\nfn main() {}\n",
-        "SHK-T007",
-        "cannot derive Hash for Score: its base type is F64",
-    );
-    reject(
-        "@derive(Eq, Ord)\nnewtype Xs = Array[Int]\nfn main() {}\n",
-        "SHK-T007",
-        "cannot derive Ord for Xs: its base type is Array[Int], which does not implement Ord",
-    );
-    reject(
-        "@derive(Default)\nnewtype R = Result[Int, String]\nfn main() {}\n",
-        "SHK-T007",
-        "Result[Int, String] does not implement Default",
-    );
-    reject(
-        "@derive(Hash)\nnewtype Id = Int\nfn main() {}\n",
-        "SHK-T007",
-        "Hash requires Eq; add @derive(Eq) to Id",
-    );
-    // A derived default must satisfy the newtype's predicate.
-    reject(
-        "@derive(Default)\nnewtype Pos = Int where self > 0\nfn main() {}\n",
-        "SHK-T012",
-        "does not satisfy its where predicate",
-    );
-    assert_eq!(
-        output(
-            "@derive(Default)\nnewtype Count = Int where self >= 0\nfn main() effects { Console } { println(Count.default()) }\n"
-        ),
-        "Count(0)\n"
-    );
-    // Eq and Hash stay structural: a newtype derives them rather than
-    // implementing them by hand.
-    reject(
-        "newtype Id = Int\nimpl Eq for Id {}\nfn main() {}\n",
-        "SHK-T007",
-        "add @derive(Eq) to the declaration",
-    );
-    reject(
-        "@derive(Eq)\nfn f() {}\nfn main() {}\n",
-        "SHK-P001",
-        "@derive expects a struct, enum or newtype",
-    );
-}
-
-#[test]
 fn implementation_and_bound_diagnostics() {
     reject(
         "struct P { x: Int }\nimpl Eq for P {}\nfn main() {}\n",
@@ -580,40 +497,6 @@ fn implementation_and_bound_diagnostics() {
         "struct C { v: F64 }\nfn main() { let x: Int = C { v: 1.0 }.into() }\n",
         "SHK-T007",
         "Int does not implement From[C]",
-    );
-}
-
-#[test]
-fn question_mark_converts_errors_only_through_from() {
-    // ADR 0194 replaces ADR 0104's "`?` does not convert": without a From
-    // implementation the error names the missing one.
-    reject(
-        r#"
-struct E { m: String }
-fn f() -> Result[Int, E] {
-  let n = "1".parse[Int]()?
-  Ok(n)
-}
-fn main() {}
-"#,
-        "SHK-T001",
-        "'?' cannot convert the error String to E: implement From[String] for E",
-    );
-    let explicit = r#"
-struct E { m: String }
-impl From[String] for E { fn from(m: String) -> E { E { m: m } } }
-fn f(s: String) -> Result[Int, E] {
-  let n = s.parse[Int]().map_err(fn(m: String) { E.from(m) })?
-  Ok(n)
-}
-fn main() effects { Console } {
-  println(f("4").is_ok())
-  println(f("x").err().map(fn(e: E) { e.m }))
-}
-"#;
-    assert_eq!(
-        output(explicit),
-        "true\nSome(\"cannot parse 'x' as Int\")\n"
     );
 }
 
@@ -1068,6 +951,196 @@ fn main() effects { Console } {
         "enum C { A }\n@derive(Eq, Hash)\nstruct P { tags: EnumSet[C] }\nfn main() {}",
         "SHK-T007",
         "EnumSet[C], which does not implement Hash",
+    );
+}
+
+#[test]
+fn lossless_widenings_are_builtin_from() {
+    let out = output(
+        r#"
+fn main() effects { Console } {
+  let a: U8 = 200
+  let b: U16 = U16.from(a)
+  let c: I32 = I32.from(b)
+  let e: I128 = I128.from(Int.MIN)
+  let f: I128 = I128.from(U64.MAX)
+  let k: F32 = F32.from(0.5.to_f16())
+  let l: U32 = a.into()
+  println((b, c, e, f, k, l, Int.from(U32.MAX), F64.from(1.5.to_f32())))
+}
+"#,
+    );
+    assert_eq!(
+        out,
+        "(200, 200, -9223372036854775808, 18446744073709551615, 0.5, 200, 4294967295, 1.5)\n"
+    );
+    for (from, to) in [
+        ("U8", "I8"),
+        ("I32", "U64"),
+        ("U64", "Int"),
+        ("F64", "F32"),
+        ("Int", "F64"),
+    ] {
+        let value = if from.starts_with('F') { "1.0" } else { "1" };
+        reject(
+            &format!("fn main() {{\n  let a: {from} = {value}\n  let b: {to} = {to}.from(a)\n}}\n"),
+            "SHK-T007",
+            &format!("{to} does not implement From[{from}]"),
+        );
+    }
+}
+
+#[test]
+fn map_and_set_from_arrays() {
+    let out = output(
+        r#"
+@derive(Eq, Hash)
+struct Id { n: Int }
+
+fn main() effects { Console } {
+  let prices = Map.from([("apple", 3), ("pear", 5), ("apple", 4)])
+  let tags = Set.from(["b", "a", "b"])
+  let ids = Map.from([(Id { n: 2 }, "two"), (Id { n: 1 }, "one")])
+  let empty: Set[Int] = Set.from([])
+  println((prices, tags, ids.get(Id { n: 1 }), empty.len()))
+}
+"#,
+    );
+    assert_eq!(
+        out,
+        "(Map{\"apple\": 4, \"pear\": 5}, Set{\"a\", \"b\"}, Some(\"one\"), 0)\n"
+    );
+    reject(
+        "fn main() { let m = Map.from([(1.5, 1)]) }\n",
+        "SHK-T008",
+        "found F64",
+    );
+    reject(
+        "fn main() { let m = Map.from([1, 2]) }\n",
+        "SHK-T001",
+        "expected (_, _), found Int",
+    );
+    reject(
+        "fn main() { let s = Set.from([1], [2]) }\n",
+        "SHK-T002",
+        "'Set.from' expects 1 argument(s), found 2",
+    );
+}
+
+#[test]
+fn derived_traits_of_a_newtype_delegate_to_its_base_type() {
+    // #246: a newtype derives Eq, Hash, Ord, Display and Default from its
+    // base type, so it can be a Map key or Set element and can be sorted.
+    let program = r#"
+@derive(Eq, Hash, Ord, Display, Default)
+newtype UserId = Int
+
+@derive(Eq, Hash, Ord)
+pub newtype Name = String where self.len() > 0
+
+@derive(Eq, Hash)
+newtype Pair = (Int, String)
+
+fn main() effects { Console } {
+  let m: Map[UserId, String] = Map.new().insert(UserId(1), "ada").insert(UserId(7), "bob")
+  println(m.get(UserId(1)))
+  println(m.get(UserId(2)))
+  let s: Set[UserId] = Set.new().insert(UserId(3)).insert(UserId(3)).insert(UserId(1))
+  println(s.len())
+  println([UserId(5), UserId(2), UserId(9)].sorted())
+  println(UserId(2) < UserId(3))
+  println(UserId.default())
+  println(UserId(4).to_string())
+  match Name.try_from("ann") {
+    Ok(n) => println(Set.new().insert(n).contains(Name.try_from("ann").unwrap()))
+    Err(e) => println(e)
+  }
+  println(Set.new().insert(Pair((1, "a"))).contains(Pair((1, "a"))))
+}
+"#;
+    assert_eq!(
+        output(program),
+        "Some(\"ada\")\nNone\n2\n[UserId(2), UserId(5), UserId(9)]\ntrue\nUserId(0)\n\
+         UserId(4)\ntrue\ntrue\n"
+    );
+    // A trait the base type does not have is rejected at the derive.
+    reject(
+        "@derive(Eq, Hash)\nnewtype Score = F64\nfn main() {}\n",
+        "SHK-T007",
+        "cannot derive Hash for Score: its base type is F64",
+    );
+    reject(
+        "@derive(Eq, Ord)\nnewtype Xs = Array[Int]\nfn main() {}\n",
+        "SHK-T007",
+        "cannot derive Ord for Xs: its base type is Array[Int], which does not implement Ord",
+    );
+    reject(
+        "@derive(Default)\nnewtype R = Result[Int, String]\nfn main() {}\n",
+        "SHK-T007",
+        "Result[Int, String] does not implement Default",
+    );
+    reject(
+        "@derive(Hash)\nnewtype Id = Int\nfn main() {}\n",
+        "SHK-T007",
+        "Hash requires Eq; add @derive(Eq) to Id",
+    );
+    // A derived default must satisfy the newtype's predicate.
+    reject(
+        "@derive(Default)\nnewtype Pos = Int where self > 0\nfn main() {}\n",
+        "SHK-T012",
+        "does not satisfy its where predicate",
+    );
+    assert_eq!(
+        output(
+            "@derive(Default)\nnewtype Count = Int where self >= 0\nfn main() effects { Console } { println(Count.default()) }\n"
+        ),
+        "Count(0)\n"
+    );
+    // Eq and Hash stay structural: a newtype derives them rather than
+    // implementing them by hand.
+    reject(
+        "newtype Id = Int\nimpl Eq for Id {}\nfn main() {}\n",
+        "SHK-T007",
+        "add @derive(Eq) to the declaration",
+    );
+    reject(
+        "@derive(Eq)\nfn f() {}\nfn main() {}\n",
+        "SHK-P001",
+        "@derive expects a struct, enum or newtype",
+    );
+}
+
+#[test]
+fn question_mark_converts_errors_only_through_from() {
+    // ADR 0194 replaces ADR 0104's "`?` does not convert": without a From
+    // implementation the error names the missing one.
+    reject(
+        r#"
+struct E { m: String }
+fn f() -> Result[Int, E] {
+  let n = "1".parse[Int]()?
+  Ok(n)
+}
+fn main() {}
+"#,
+        "SHK-T001",
+        "'?' cannot convert the error String to E: implement From[String] for E",
+    );
+    let explicit = r#"
+struct E { m: String }
+impl From[String] for E { fn from(m: String) -> E { E { m: m } } }
+fn f(s: String) -> Result[Int, E] {
+  let n = s.parse[Int]().map_err(fn(m: String) { E.from(m) })?
+  Ok(n)
+}
+fn main() effects { Console } {
+  println(f("4").is_ok())
+  println(f("x").err().map(fn(e: E) { e.m }))
+}
+"#;
+    assert_eq!(
+        output(explicit),
+        "true\nSome(\"cannot parse 'x' as Int\")\n"
     );
 }
 

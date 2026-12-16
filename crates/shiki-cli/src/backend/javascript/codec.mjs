@@ -8,6 +8,26 @@ class CodecData {
   constructor(message) { this.message = message; }
 }
 function dataError(message) { throw new CodecData(message); }
+// Named shapes (ADR 0204, ADR 0205): recursive types and the types of
+// generic conversions, built on first use from the module's table.
+const CODEC_MAX_RECURSION = 128;
+const codecShapes = new Map();
+let codecDepth = 0;
+function codecNamed(name) {
+  let shape = codecShapes.get(name);
+  if (shape === undefined) {
+    shape = codecNamedShape(name);
+    if (shape === undefined) throw new Error("no data shape for " + name);
+    codecShapes.set(name, shape);
+  }
+  return shape;
+}
+// One level of a recursive value: untrusted input cannot exhaust the stack.
+function codecNested(shape, run) {
+  if (codecDepth >= CODEC_MAX_RECURSION) dataError("recursive values nest deeper than " + CODEC_MAX_RECURSION + " levels");
+  codecDepth++;
+  try { return run(codecNamed(shape.name)); } finally { codecDepth--; }
+}
 // UTF-8 byte order, which is code point order.
 function codeOrder(a, b) {
   const n = Math.min(a.length, b.length);
@@ -221,6 +241,7 @@ function writeEntries(entries, w, declared) {
   w.push("}");
 }
 function writeJson(vm, shape, value, w, declared) {
+  if (shape.k === "ref") return codecNested(shape, s => writeJson(vm, s, value, w, declared));
   shape = prepared(shape);
   switch (shape) {
     case "Text": case "Char": return w.quote(value);
@@ -629,6 +650,10 @@ class JsonReader {
   json(vm, shape) {
     this.count();
     this.space();
+    if (shape.k === "ref") return codecNested(shape, s => this.jsonBody(vm, s));
+    return this.jsonBody(vm, shape);
+  }
+  jsonBody(vm, shape) {
     shape = prepared(shape);
     switch (shape) {
       case "Text": return this.quoted();
@@ -661,7 +686,8 @@ class JsonReader {
         return customResult(shape.decode(vm.ctx, wire), shape.decodeResult, "custom deserialize failed");
       }
       case "maybe":
-        if (this.eat("null")) return variant("None", [], vm.span);
+        // `null` is the inner None of Option[Option[T]] (ADR 0205).
+        if (prepared(shape.t).k !== "maybe" && this.eat("null")) return variant("None", [], vm.span);
         return variant("Some", [this.json(vm, shape.t)], vm.span);
       case "array": {
         this.expect("[");
@@ -916,6 +942,38 @@ function codecInput(text) {
   if (text.length > CODEC_MAX_BYTES / 3 && utf8Size(text) > CODEC_MAX_BYTES) dataError("input exceeds 4 MiB");
   return text;
 }
+// codec.rs pretty_json: two spaces per level, `": "` after each key (ADR 0205).
+// The 4 MiB budget is checked while indenting: the added bytes are ASCII, so
+// the UTF-8 size is the compact text's plus what was added.
+function prettyJson(compact) {
+  let out = "", depth = 0, size = utf8Size(compact);
+  const newline = () => {
+    size += 1 + 2 * depth;
+    if (size > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+    out += "\n" + "  ".repeat(depth);
+  };
+  for (let i = 0; i < compact.length; i++) {
+    const c = compact[i];
+    if (c === '"') {
+      const start = i++;
+      while (compact[i] !== '"') i += compact[i] === "\\" ? 2 : 1;
+      out += compact.slice(start, i + 1);
+    } else if (c === "{" || c === "[") {
+      const close = c === "{" ? "}" : "]";
+      if (compact[i + 1] === close) { out += c + close; i++; }
+      else { out += c; depth++; newline(); }
+    } else if (c === "}" || c === "]") { depth--; newline(); out += c; }
+    else if (c === ",") { out += ","; newline(); }
+    else if (c === ":") { size += 1; out += ": "; }
+    else {
+      const start = i;
+      while (i + 1 < compact.length && !",]}:".includes(compact[i + 1])) i++;
+      out += compact.slice(start, i + 1);
+    }
+  }
+  if (size > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+  return out;
+}
 // `Json.encode(value)` and the other typed codecs: Ok(value) or Err(message).
 function dataCodec(ctx, shape, op, args, span) {
   const vm = { ctx, span };
@@ -923,10 +981,14 @@ function dataCodec(ctx, shape, op, args, span) {
     let value;
     switch (op) {
       case "Json.encode":
-      case "Json.encode_declared": {
+      case "Json.encode_declared":
+      case "Json.encode_pretty": {
         const w = new JsonWriter();
         writeJson(vm, shape, args[0], w, op === "Json.encode_declared");
         value = w.text;
+        if (op === "Json.encode_pretty") {
+          value = prettyJson(value);
+        }
         break;
       }
       case "Json.decode":

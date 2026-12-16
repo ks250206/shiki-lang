@@ -210,6 +210,113 @@ fn task_all_rejects_worker_closures_that_are_not_one_async_call() {
     );
 }
 
+/// The first diagnostic of `source`, as `code: message`.
+fn rejected(source: &str) -> String {
+    let error = match parse(source) {
+        Ok(program) => check(&program).err().expect(source),
+        Err(error) => error,
+    };
+    format!("{}: {}", error.code, error.message)
+}
+
+#[test]
+fn async_closures_capture_transferable_values_and_run_as_tasks() {
+    let p = parse(
+        r#"async fn twice(f: async fn(Int) -> Int effects { Async }, n: Int) -> Int effects { Async } {
+  await f(await f(n))
+}
+async fn main() effects { Async, Clock, Console } {
+  let mut k = 2
+  let add = async fn(x: Int) -> Int effects { Async, Clock } {
+    let _ = await Task.sleep(1)
+    x + k
+  }
+  k = 100
+  println(await add(1))
+  println(await Task.join(add(1), add(2)))
+  let lock: Mutex[Int] = (await Mutex.new(0)).unwrap()
+  let bump = async fn(n: Int) -> Int effects { Async } {
+    (await Mutex.with(lock, fn(v: Int) { (v + n, v + n) })).unwrap()
+  }
+  println(await Task.all([1, 2, 3], 3, bump))
+  println(await twice(async fn(x: Int) -> Int effects { Async } { x * 3 }, 2))
+  println(await nested(4))
+  async fn nested(n: Int) -> Int effects { Async } { if n == 0 { 0 } else { 1 + await nested(n - 1) } }
+}"#,
+    )
+    .unwrap();
+    let mut out = vec![];
+    check(&p).unwrap().run(&mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "3");
+    assert_eq!(lines[1], "[3, 4]");
+    // The tasks of Task.all take the lock in some order; the last sees 6.
+    assert!(lines[2].contains('6'), "{out}");
+    assert_eq!(lines[3..], ["18", "4"]);
+}
+
+#[test]
+fn async_closures_and_methods_reject_unsound_uses() {
+    let method = "struct S {}\nimpl S { async fn f(self: Self) -> Int effects { Async } { 1 } fn g(self: Self) -> Int { 2 } }\n";
+    for (source, expected) in [
+        (
+            "async fn main() effects { Async } { let g = async fn(x: Int) -> Int { x } }".to_owned(),
+            "SHK-E001: an async closure requires the Async effect, as in async fn(x: Int) -> Int effects { Async } { ... }",
+        ),
+        (
+            "async fn main() effects { Async } { let f = fn(x: Int) -> Int { x }\nlet g = async fn(x: Int) -> Int effects { Async } { f(x) }\nlet _ = await g(1) }".to_owned(),
+            "SHK-T007: fn(Int) -> Int does not implement Send",
+        ),
+        (
+            "async fn main() effects { Async } { let g = async fn(x: Int) -> Int effects { Async } { x }\nlet y = g(1) }".to_owned(),
+            "SHK-E002: async callback requires await",
+        ),
+        (
+            "async fn main() effects { Async } { let g = async fn(x: Int) -> Int effects { Async } { let h = fn() -> Int { await g(x) }\nx } }".to_owned(),
+            "SHK-E002: await requires an async fn",
+        ),
+        (
+            "async fn main() effects { Async } { let g = async fn(x: Int) -> Int effects { Async } { println(x)\nx }\nlet _ = await g(1) }".to_owned(),
+            "SHK-E001: call requires the Console effect; declare it on the closure: async fn(...) effects { Async, Console } { ... }",
+        ),
+        (
+            "async fn main() effects { Async } { let mut n = 1\nlet g = async fn(x: Int) -> Int effects { Async } { n = x\nx }\nlet _ = await g(1) }".to_owned(),
+            "SHK-T004: a closure captures 'n' by value when it is created, so it cannot assign to it; return the new value from the closure and assign it outside (`n = f(n)`), use a for loop, or share the value through a Cell (`let n = Cell.new(...)`, effect State)",
+        ),
+        (
+            format!("{method}async fn main() effects {{ Async }} {{ let s = S {{}}\nlet x = s.f() }}"),
+            "SHK-E002: async method 'f' runs as a task: call it with await, as in await x.f(...), or pass the call to Task.join (ADR 0200)",
+        ),
+        (
+            format!("{method}async fn main() effects {{ Async }} {{ let s = S {{}}\nlet x = await s.g() }}"),
+            "SHK-E002: expected a direct async call",
+        ),
+        (
+            "trait T { async fn f(self: Self) -> Int effects { Async } }\nstruct S {}\nimpl T for S { fn f(self: Self) -> Int effects { Async } { 1 } }\nfn main() {}".to_owned(),
+            "SHK-T007: method 'f' must be an async fn, as the trait declares",
+        ),
+        (
+            "trait T { fn f(self: Self) -> Int effects { Async } }\nstruct S {}\nimpl T for S { async fn f(self: Self) -> Int effects { Async } { 1 } }\nfn main() {}".to_owned(),
+            "SHK-T007: method 'f' must not be async: the trait declares a synchronous fn",
+        ),
+        (
+            "trait T { async fn make() -> Int effects { Async } }\nfn main() {}".to_owned(),
+            "SHK-P001: an async fn in a trait takes self: Self; declare an associated async function in an inherent impl instead (ADR 0200)",
+        ),
+        (
+            "fn main() { async fn local() -> Int { 1 } }".to_owned(),
+            "SHK-E001: async fn requires the Async effect",
+        ),
+        (
+            "fn main() { let k = 1\nasync fn local() -> Int effects { Async } { k } }".to_owned(),
+            "SHK-N001: unknown name 'k'; a nested fn does not capture the local variables of main: pass k as a parameter, or use a closure",
+        ),
+    ] {
+        assert_eq!(rejected(&source), expected, "{source}");
+    }
+}
+
 #[test]
 fn trap_interrupts_sibling_and_timeouts_restore_vm() {
     let p = parse(
