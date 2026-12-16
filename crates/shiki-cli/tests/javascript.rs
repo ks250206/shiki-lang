@@ -413,6 +413,8 @@ fn compare_execution_and_trap_spans() {
         "generic-traits",
         "builtin-trait-impls",
         "consuming-callbacks",
+        // std.crypto on node:crypto (ADR 0187).
+        "crypto",
         "handed-values",
         "task-cancellation",
         "exact-numbers",

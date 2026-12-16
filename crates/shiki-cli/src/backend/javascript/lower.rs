@@ -280,6 +280,10 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
     {
         lower.module.code.push_str(include_str!("exact.mjs"));
     }
+    // std.crypto on node:crypto (ADR 0187), for the calls that were kept.
+    if lower.module.code.contains("cryptoOp(") {
+        lower.module.code.push_str(include_str!("crypto.mjs"));
+    }
     Ok(lower.module)
 }
 
@@ -3035,6 +3039,10 @@ impl Lower<'_> {
                             format!("emptyQueue({}, [{a}][0], {pos})", quote(name))
                         }
                         "Char.from_int" => format!("charFromInt({a}, {pos})"),
+                        // std.crypto (crypto.mjs).
+                        _ if name.starts_with("Crypto.") => {
+                            format!("cryptoOp({}, [{a}], {pos})", quote(name))
+                        }
                         // The std.exact primitives (ADR 0173).
                         _ if ["BigInt.", "Rational.", "Decimal.", "BigFloat.", "Interval."]
                             .iter()
