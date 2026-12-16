@@ -216,6 +216,19 @@ fn limits() effects { Console } {
   println(q.grad(fn(v: Array[F64]) { v[3] }))
 }
 
+// A source trait's method on F64 runs on a tracked value (ADR 0174).
+trait Scaled {
+  fn scaled(self: Self, k: F64) -> F64
+}
+
+impl Scaled for F64 {
+  fn scaled(self: Self, k: F64) -> F64 { self * k }
+}
+
+fn traits() effects { Console } {
+  println((1.5.grad(fn(x: F64) -> F64 { x.scaled(3.0) }), 2.0.grad(fn(x: F64) -> F64 { x.scaled(x) })))
+}
+
 fn main() effects { Console } {
   control()
   tensors()
@@ -223,4 +236,5 @@ fn main() effects { Console } {
   kernels()
   detached()
   limits()
+  traits()
 }
