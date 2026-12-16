@@ -193,7 +193,7 @@ function calShape(s, instant) {
     tail = tail.slice(1 + digits);
   }
   if (!instant && tail === "") return;
-  if (instant && (tail === "Z" || (tail.length === 6 && (tail[0] === "+" || tail[0] === "-") && tail[3] === ":"
+  if (instant && (tail === "Z" || (/^[+-][0-9]{2}:[0-9]{2}$/u.test(tail)
     && tail.slice(1, 3) < "24" && tail.slice(4, 6) < "60" && tail !== "-00:00"))) return;
   calFail(CAL_SHAPE);
 }

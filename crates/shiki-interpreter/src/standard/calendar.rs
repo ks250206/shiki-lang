@@ -83,6 +83,8 @@ fn datetime(s: &str, instant: bool) -> Data<()> {
             || (tail.len() == 6
                 && tail.starts_with(['+', '-'])
                 && &tail[3..4] == ":"
+                && tail[1..3].bytes().all(|b| b.is_ascii_digit())
+                && tail[4..6].bytes().all(|b| b.is_ascii_digit())
                 && &tail[1..3] < "24"
                 && &tail[4..6] < "60"
                 && tail != "-00:00"))

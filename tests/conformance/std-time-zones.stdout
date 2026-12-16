@@ -26,6 +26,9 @@
 2023-01-01T00:00:00.5+05:30 Ok(1672511400500)
 2023-01-01T00:00:00 Err("expected YYYY-MM-DDTHH:MM:SS with an optional fraction of 1 to 9 digits and appropriate offset")
 2023-01-01 00:00:00Z Err("expected YYYY-MM-DDTHH:MM:SS with an optional fraction of 1 to 9 digits and appropriate offset")
+2024-01-01T00:00:00+0a:00 Err("expected YYYY-MM-DDTHH:MM:SS with an optional fraction of 1 to 9 digits and appropriate offset")
+2024-01-01T00:00:00+01: 1 Err("expected YYYY-MM-DDTHH:MM:SS with an optional fraction of 1 to 9 digits and appropriate offset")
+2024-01-01T00:00:00+1:000 Err("expected YYYY-MM-DDTHH:MM:SS with an optional fraction of 1 to 9 digits and appropriate offset")
 UTC: 0000-01-01 00:00:00.000 +0000 UTC Sat 001 1899-12-31 23:59:59.999 +0000 UTC Sun 365 1969-12-31 23:59:59.999 +0000 UTC Wed 365 1970-01-01 00:00:00.000 +0000 UTC Thu 001 2024-03-10 06:59:59.999 +0000 UTC Sun 070 2024-03-10 07:00:00.000 +0000 UTC Sun 070 2024-11-03 05:59:59.000 +0000 UTC Sun 308 2024-11-03 06:00:00.000 +0000 UTC Sun 308 2024-03-31 00:59:59.000 +0000 UTC Sun 091 2024-03-31 01:00:00.000 +0000 UTC Sun 091 2024-07-15 16:24:59.041 +0000 UTC Mon 197 2100-01-01 00:00:00.000 +0000 UTC Fri 001 3000-01-01 00:00:00.000 +0000 UTC Wed 001 9999-12-30 22:00:00.999 +0000 UTC Thu 364
 Ok("2024-07-15T16:24:59.041Z")
 Ok("2024-07-15T16:24:59.041Z")
