@@ -284,12 +284,16 @@ fn generate_mode(
     if lower.sync {
         lower.module.code.push_str(include_str!("sync.mjs"));
     }
-    if lower.codecs > 0 {
+    // A program whose only conversions are generic (ADR 0204) has the
+    // table of named shapes and no shape of its own.
+    if lower.codecs > 0 || lower.codec_table.is_some() {
         let names = (0..lower.codecs)
             .map(|i| format!("$codec{i}"))
             .collect::<Vec<_>>()
             .join(", ");
-        lower.module.code.push_str(&format!("var {names};\n"));
+        if !names.is_empty() {
+            lower.module.code.push_str(&format!("var {names};\n"));
+        }
         lower.module.code.push_str(
             lower
                 .codec_table

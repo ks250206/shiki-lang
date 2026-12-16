@@ -501,6 +501,7 @@ fn compare_execution_and_trap_spans() {
         "json-serde",
         "codecs",
         "generic-codecs",
+        "generic-codecs-only",
         "lossless-conversions",
         "map-set-from",
         "csv",
