@@ -604,15 +604,33 @@ fn native_lowering_requires_a_closed_checked_program() {
         )),
         None
     );
+    // Impl methods, iterator chains, options, results, matches, maps and
+    // sets stay direct (ADR 0217), as do three of the lead benchmarks.
+    for program in [
+        include_str!("../../../tests/conformance/direct-methods-collections.shiki"),
+        DIRECT_STRUCT_METHODS,
+        DIRECT_ITERATORS,
+        DIRECT_MAPS,
+    ] {
+        assert_eq!(explain(program), None, "{program}");
+    }
     assert_eq!(
         explain(
             "fn adder(k: F64) -> fn(F64) -> F64 { fn(x: F64) { x + k } }\nfn main() effects { Console } { let f = adder(1.0); println(f(2.0)) }"
         ),
         Some(("adder".into(), "the return type fn(F64) -> F64".into()))
     );
+    // Arrays, tuples, structs, options and maps print on the direct path
+    // (ADR 0217); a Soa does not.
     assert_eq!(
         explain("fn main() effects { Console } { println([1, 2]) }"),
-        Some(("println([1, 2])".into(), "the call to 'println'".into()))
+        None
+    );
+    assert_eq!(
+        explain(
+            "struct P { x: Int }\nfn main() effects { Console } { let s: Soa[P] = Soa.new()\nprintln(s) }"
+        ),
+        Some(("println(s)".into(), "the call to 'println'".into()))
     );
     // Closures named like builtins stay direct and call the closure; the
     // differential test below checks what they print.
@@ -646,20 +664,111 @@ fn native_lowering_requires_a_closed_checked_program() {
         explain(&UNREACHABLE_RUNTIME_ONLY.replace("println(1)", "for x in pair(1) { println(x) }")),
         Some(("pair".into(), "generators and async functions".into()))
     );
+    // Nested arrays are direct values (ADR 0217); enums are not.
     assert_eq!(
         explain(
             "fn first(xs: Array[Array[Int]]) -> Int { xs[0][0] } fn main() { let _ = first([[1]]) }"
         ),
-        Some(("xs".into(), "a parameter of type Array[Array[Int]]".into()))
+        None
+    );
+    assert_eq!(
+        explain("enum E { A, B }\nfn first(e: E) -> Int { 0 } fn main() { let _ = first(E.A) }"),
+        Some(("e".into(), "a parameter of type E".into()))
     );
     for program in [
         "fn positive(n:Int) -> Int requires n>0\n { n } fn main() { let _ = positive(0) }",
-        "fn main() { let a = [[1], [2]]; assert a[1][0] == 2 }",
+        "fn main() { let mut a = [[1], [2]]; a[1][0] = 3; assert a[1][0] == 3 }",
         "fn main() { let mut x = 3; while x > 0 invariant x >= 0\n { x -= 1 } }",
-        "fn main() effects { Console } { println([1,2]) }",
+        "enum E { A, B }\nfn main() effects { Console } { println(E.A) }",
     ] {
         let (fallback, optimize) = source(program);
         assert!(fallback.contains("mod science") && !optimize, "{program}");
+    }
+}
+
+const DIRECT_STRUCT_METHODS: &str = r#"struct P { x: F64, y: F64, vx: F64, vy: F64 }
+impl P {
+  fn step(self: Self, dt: F64) -> P { P { x: self.x + self.vx * dt, y: self.y + self.vy * dt, ..self } }
+  fn energy(self: Self) -> F64 { 0.5 * (self.vx * self.vx + self.vy * self.vy) }
+}
+fn main() effects { Console } {
+  let mut ps: Array[P] = []
+  for i in 0..<100 { ps = ps.push(P { x: i.to_f64(), y: 0.0, vx: 1.0, vy: (i % 7).to_f64() }) }
+  for t in 0..<30 {
+    for i in 0..<ps.len() { ps[i] = ps[i].step(0.01) }
+  }
+  let mut e = 0.0
+  for p in ps { e += p.energy() }
+  println((ps[10].x, e))
+}"#;
+
+const DIRECT_ITERATORS: &str = r#"fn main() effects { Console } {
+  let xs = (0..<1000).collect()
+  let a = xs.iter().map(fn(x) { x * 3 }).filter(fn(x) { x % 2 == 0 }).fold(0, fn(acc, x) { (acc + x) % 1000003 })
+  let b = xs.iter().map(fn(x) { x + 1 }).filter(fn(x) { x % 5 == 0 }).count()
+  let sorted = xs.iter().map(fn(x) { (x * 7919) % 100003 }).collect().sorted()
+  println((a, b, sorted[500]))
+}"#;
+
+const DIRECT_MAPS: &str = r#"fn main() effects { Console } {
+  let mut m: Map[Int, Int] = Map.new()
+  for i in 0..<2000 {
+    m = m.insert(i * 31 % 1009, i)
+  }
+  let mut hits = 0
+  for i in 0..<2000 {
+    match m.get(i) {
+      Some(v) => { hits += v % 3 },
+      None => {}
+    }
+  }
+  let mut s: Set[String] = Set.new()
+  for i in 0..<500 { s = s.insert(format("k{}", i % 200)) }
+  println((m.len(), hits, s.len()))
+}"#;
+
+/// Traps inside impl methods, iterator callbacks, options, results and
+/// map lookups on the direct path have the interpreter's codes, messages
+/// and positions on native and WASM (ADR 0217).
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn direct_path_traps_agree_on_native_and_wasm() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("traps.shiki");
+    let file = file.to_str().unwrap();
+    let head = "struct C { n: Int }\nimpl C {\n  fn down(self: Self, k: Int) -> Int { if k == 0 { 0 } else { 1 + self.down(k - 1) } }\n  fn add(self: Self, k: Int) -> C { C { n: self.n + k, ..self } }\n}\nfn parse(s: String) -> Result[Int, String] { if s == \"1\" { Ok(1) } else { Err(format(\"bad {}\", s)) } }\nfn deep(k: Int) -> Int { if k == 0 { 0 } else { [k].iter().map(fn(x) { deep(x - 1) + 1 }).sum() } }\n";
+    for body in [
+        "println(C { n: 1 }.down(9990))",
+        "println(C { n: 1 }.down(20000))",
+        "println(C { n: Int.MAX }.add(1))",
+        "println(deep(20000))",
+        "println([1, Int.MAX].iter().map(fn(x) { x + 1 }).collect())",
+        "println([Int.MAX, 1].iter().sum())",
+        "println((Int.MIN..=Int.MAX).count())",
+        "let n = 0 - 2\n  println([1, 2].iter().take(n).count())",
+        "let o: Option[Int] = None\n  println(o.unwrap())",
+        "println(parse(\"x\").unwrap())",
+        "println(parse(\"éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\").unwrap())",
+        "println(parse(\"x\").expect(\"no number\"))",
+        "let m: Map[String, Int] = Map.new()\n  println(m.get(\"k\").unwrap())",
+    ] {
+        let source = format!("{head}fn main() effects {{ Console }} {{\n  {body}\n}}\n");
+        let program = shiki_syntax::parse(&source).unwrap();
+        let checked = shiki_interpreter::check(&program).unwrap();
+        assert_eq!(checked.explain_native().unwrap(), None, "{source}");
+        fs::write(file, &source).unwrap();
+        let run = |target| cli(&["run", file, "--target", target, "--format", "json"]);
+        let reference = run("interpreter");
+        for target in ["native", "wasm"] {
+            let out = run(target);
+            assert_eq!(
+                out.status.code(),
+                reference.status.code(),
+                "{target} {source}"
+            );
+            assert_eq!(out.stdout, reference.stdout, "{target} {source}");
+            assert_eq!(out.stderr, reference.stderr, "{target} {source}");
+        }
     }
 }
 
@@ -1055,6 +1164,17 @@ fn sorting_helpers_agree_on_every_target() {
     }
 }
 
+/// `source` with a call of a generic function at the end of `main`, which
+/// keeps the program on the full runtime (the direct path has no generic
+/// functions).
+fn on_full_runtime(source: &str) -> String {
+    let end = source.trim_end().rfind('}').unwrap();
+    format!(
+        "{}  println(full_runtime_id(0))\n}}\nfn full_runtime_id[T](x: T) -> T {{ x }}\n",
+        &source[..end]
+    )
+}
+
 const COLLECTIONS: [&str; 4] = [
     include_str!("../../../benchmarks/collections/map_accumulate.shiki"),
     include_str!("../../../benchmarks/collections/map_remove.shiki"),
@@ -1084,7 +1204,30 @@ fn native_map_and_set_self_updates_lower_in_place() {
         ],
         &[".map_insert_in_place(k,v,", ".map_remove_in_place(arg,"],
     ]) {
+        let code = lower(&on_full_runtime(source));
+        for call in calls {
+            assert!(code.contains(call), "{call} in {source}");
+        }
+    }
+    // The direct path updates the map or set (`m` is `v6d`, `s` is `v73`)
+    // through its own reference (ADR 0217).
+    for (source, calls) in COLLECTIONS.iter().zip([
+        &["Rc::make_mut(&mut v6d).insert(x0,x1)"][..],
+        &[
+            "Rc::make_mut(&mut v6d).insert(x0,x1)",
+            "Rc::make_mut(&mut v6d).remove(&x0)",
+        ],
+        &[
+            "Rc::make_mut(&mut v73).insert(x0)",
+            "Rc::make_mut(&mut v73).remove(&x0)",
+        ],
+        &[
+            "Rc::make_mut(&mut v6d).insert(x0,x1)",
+            "Rc::make_mut(&mut v6d).remove(&x0)",
+        ],
+    ]) {
         let code = lower(source);
+        assert!(!code.contains("mod science"), "{source}");
         for call in calls {
             assert!(code.contains(call), "{call} in {source}");
         }
@@ -1146,7 +1289,7 @@ fn native_lowering_moves_last_uses_of_plain_data() {
             .lower_native()
             .unwrap()
     };
-    let (full, _) = lower(
+    let (full, _) = lower(&on_full_runtime(
         r#"struct Bag { items: Array[Int] }
         fn grown(xs: Array[Int]) -> Array[Int] { xs.push(1) }
         fn main() effects { Console } {
@@ -1157,7 +1300,7 @@ fn native_lowering_moves_last_uses_of_plain_data() {
           b.items = b.items.push(3)
           println(b)
         }"#,
-    );
+    ));
     assert!(full.contains("std::mem::replace(&mut v7873,UNIT)"));
     assert!(full.contains("method(v7873.clone(),\"push\""));
     assert!(full.contains("std::mem::replace(&mut v7973,UNIT)"));
@@ -1304,7 +1447,17 @@ fn native_map_and_set_self_updates_match_the_interpreter() {
       println(all.contains(8) && !s.contains(8) && s.contains(7))
       println(s.len() * 100 + all.len())
     }"#;
-    for source in COLLECTIONS.iter().chain([&snapshots]) {
+    let full: Vec<String> = COLLECTIONS
+        .iter()
+        .chain([&snapshots])
+        .map(|s| on_full_runtime(s))
+        .collect();
+    for source in COLLECTIONS
+        .iter()
+        .chain([&snapshots])
+        .copied()
+        .chain(full.iter().map(String::as_str))
+    {
         fs::write(&file, source).unwrap();
         let run = |target| cli(&["run", file.to_str().unwrap(), "--target", target]);
         let reference = run("interpreter");

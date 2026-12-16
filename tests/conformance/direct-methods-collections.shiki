@@ -1,0 +1,198 @@
+// Impl methods, iterator chains, Option, Result, match, early exits, maps
+// and sets on the native direct path (ADR 0217).
+struct V2 { x: F64, y: F64 }
+struct Cell { name: String, tag: Char, n: Int, items: Array[Int], pos: V2 }
+struct T2(Int, String)
+
+impl V2 {
+  fn zero() -> V2 { V2 { x: 0.0, y: 0.0 } }
+  fn add(self: Self, o: V2) -> V2 { V2 { x: self.x + o.x, y: self.y + o.y } }
+  fn scale(self: Self, k: F64) -> V2 { V2 { y: self.y * k, ..self }.with_x(self.x * k) }
+  fn with_x(self: Self, x: F64) -> V2 { V2 { x: x, ..self } }
+  fn len2(self: Self) -> F64 { self.x * self.x + self.y * self.y }
+}
+
+impl Cell {
+  fn bump(self: Self, k: Int) -> Cell { Cell { n: self.n + k, items: self.items.push(k), ..self } }
+  fn depth(self: Self, n: Int) -> Int { if n == 0 { 0 } else { 1 + self.depth(n - 1) } }
+}
+
+fn twice(x: Int) -> Int { x * 2 }
+
+fn find(xs: Array[Int], k: Int) -> Option[Int] {
+  for i in 0..<xs.len() {
+    if xs[i] == k {
+      return Some(i)
+    }
+  }
+  None
+}
+
+fn parse(s: String) -> Result[Int, String] {
+  match s {
+    "one" => Ok(1),
+    "two" => Ok(2),
+    _ => Err(format("bad: {}", s)),
+  }
+}
+
+fn both(a: String, b: String) -> Result[Int, String] {
+  let x = parse(a)?
+  let y = parse(b)?
+  Ok(x + y)
+}
+
+fn scaled_index(xs: Array[Int]) -> Option[Int] {
+  let i = find(xs, 4)?
+  Some(i * 10)
+}
+
+fn classify(n: Int) -> String {
+  match n {
+    0 => "zero",
+    1 | 2 | 3 => "small",
+    4..=9 => "digit",
+    x if x < 0 => "negative",
+    _ => "big",
+  }
+}
+
+fn methods_and_display() effects { Console } {
+  let a = V2.zero().add(V2 { x: 1.5, y: -2.0 }).scale(2.0)
+  println(a)
+  println((a.len2(), a, "q\"s", 'c', [1, 2], ()))
+  let c = Cell { name: "héllo\n", tag: '\'', n: 1, items: [], pos: a }
+  let c2 = c.bump(5).bump(Int.MAX - 6)
+  println(c2)
+  println(c)
+  println(T2(3, "x"))
+  println([[1.5, -0.0], [], [0.1]])
+  println(["a", "b\t"])
+  println([(1, 'x')])
+  println(format("{} and {}", c2.pos, [true, false]))
+  println((1.0 / 0.0, 0.0 / 0.0, -1e300 * 1e300, 1e-7, 1e21))
+  println(c.depth(100))
+}
+
+fn iterators() effects { Console } {
+  let xs = (0..<10).collect()
+  let e: Array[Int] = []
+  println(xs)
+  println(xs.iter().map(fn(x) { x * x }).filter(fn(x) { x % 2 == 1 }).collect())
+  println(xs.iter().map(twice).fold(100, fn(a, x) { a - x }))
+  println((xs.iter().count(), e.iter().count(), (5..<2).count(), (2..=5).count(), (Int.MIN..<Int.MAX).take(3).count()))
+  println((xs.iter().sum(), [1.5, 2.25].iter().sum(), e.iter().sum(), [2, 3, 4].iter().product()))
+  println((xs.iter().any(fn(x) { x > 8 }), xs.iter().all(fn(x) { x < 9 }), e.iter().all(fn(x) { x < 9 })))
+  println(xs.iter().skip(3).take(4).collect())
+  println(xs.iter().enumerate().map(fn(p) { p.0 * p.1 }).collect())
+  println(xs.iter().take_while(fn(x) { x < 4 }).collect())
+  println(xs.iter().skip_while(fn(x) { x < 7 }).collect())
+  let k = 3
+  println(xs.iter().map(fn(x) { x + k }).filter(fn(x) { x % k == 0 }).count())
+  let mut total = 0
+  for x in xs.iter().filter(fn(x) { x % 3 == 0 }) { total += x }
+  println(total)
+  for (i, x) in xs.iter().enumerate() {
+    if x == 1 { println(i) }
+  }
+  println([3, -1, 2, Int.MIN].sorted())
+  println([2.0, 0.0 / 0.0, -0.0, 0.0, -1.5].sorted())
+  println(["b", "a", "B", "é", ""].sorted())
+  println((['z', 'a'].sorted(), [true, false, true].sorted()))
+  println((["x", "y"].join(", "), [1, 2].join("-")))
+  println("a,b,,c".split(","))
+  println("héllo wörld".split(""))
+  println(("abc".contains("b"), "abc".starts_with("ab"), "abc".ends_with("bc"), "".is_empty(), "  x ".trim()))
+}
+
+fn control() effects { Console } {
+  let xs = [3, 1, 4, 1, 5]
+  println((find(xs, 4), find(xs, 7), scaled_index(xs), scaled_index([1])))
+  println((both("one", "two"), both("one", "three")))
+  println([classify(0), classify(2), classify(7), classify(-3), classify(100)])
+  let mut total = 0
+  let mut i = 0
+  'outer: while i < 10 {
+    i += 1
+    if i % 2 == 0 { continue }
+    for j in 0..<10 {
+      if j > i { continue 'outer }
+      if i * j > 30 { break 'outer }
+      total += j
+    }
+  }
+  println((total, i))
+  let cell = Cell { name: "c", tag: 't', n: 0, items: [2], pos: V2 { x: 3.0, y: -1.0 } }
+  let r = match cell {
+    Cell { n: 1, .. } => "one",
+    Cell { tag: 'x', .. } => "x",
+    Cell { pos, name, .. } if pos.y < 0.0 => format("{} below {}", name, pos.x),
+    _ => "other",
+  }
+  println(r)
+  let (a, (b, c)) = (1, ("s", 'c'))
+  println((a, b, c))
+  if let Some(k) = find(xs, 5) { println(k) } else { println("none") }
+  let opt: Option[String] = None
+  println((opt, Some("q"), opt.unwrap_or("d"), Some(3).is_some(), opt.is_none()))
+  let res: Result[Int, String] = Err("e\"")
+  println((res, res.is_err(), res.unwrap_or(9), res.is_ok()))
+  let mut n = 0
+  let v = loop {
+    n += 1
+    if n * n > 50 { break n }
+  }
+  println(v)
+  let mut stack = [1, 2, 3]
+  let mut sum = 0
+  while let Some(top) = find(stack, 3) {
+    sum += top
+    stack[top] = 0
+  }
+  println(sum)
+  while true {
+    match find(stack, 2) {
+      Some(at) => { stack[at] = 7 },
+      None => { break },
+    }
+  }
+  println(stack)
+}
+
+fn collections() effects { Console } {
+  let mut m: Map[String, Int] = Map.new()
+  m = m.insert("b", 2)
+  m = m.insert("a", 1).insert("é", 5).insert("B", 0)
+  let m2 = m.insert("a", 100)
+  println((m, m2, m.len(), m.is_empty()))
+  println((m.get("a"), m.get("zz"), m.contains_key("b"), m.get_or("q", -1)))
+  println(m.remove("b").remove("nope"))
+  println(m.keys().collect())
+  println(m.values().sum())
+  println(m.entries().filter(fn(e) { e.1 > 0 }).map(fn(e) { e.0 }).collect())
+  let mut s: Set[Char] = Set.new()
+  for c in ['z', 'a', 'q', 'a'] { s = s.insert(c) }
+  println((s, s.contains('q'), s.remove('q'), s.len()))
+  let mut groups: Map[Int, Array[String]] = Map.new()
+  for w in ["x", "yy", "zz", "w"] {
+    let k = if w == "x" || w == "w" { 1 } else { 2 }
+    let cur = groups.get_or(k, [])
+    groups = groups.insert(k, cur.push(w))
+  }
+  println(groups)
+  for (k, v) in groups.entries() { println(format("{} -> {}", k, v)) }
+  let mut counts: Map[String, Int] = Map.new()
+  for w in ["b", "a", "b", "é", "b"] { counts = counts.upsert(w, 1, fn(v: Int) { v + 1 }) }
+  println((counts, counts.update("a", fn(v) { v * 10 }).update("zz", fn(v) { v * 10 })))
+  let bs: Set[Bool] = Set.new().insert(true).insert(false)
+  println(bs)
+  let e: Map[Int, Int] = Map.new()
+  println((e, e.get(1), e.keys().count()))
+}
+
+fn main() effects { Console } {
+  methods_and_display()
+  iterators()
+  control()
+  collections()
+}
