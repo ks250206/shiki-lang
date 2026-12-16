@@ -1,0 +1,15 @@
+---
+import StdModulePage from '../../../../StdModulePage.astro'
+import { catalog } from '../../../../standard-library.mjs'
+
+export function getStaticPaths() {
+  const data = catalog()
+  return data.groups.map(mod => ({
+    params: { module: mod.slug },
+    props: { mod, data },
+  }))
+}
+
+const { mod, data } = Astro.props
+---
+<StdModulePage mod={mod} data={data} lang="en" />

@@ -1,0 +1,61 @@
+---
+title: Target & Environment Support Matrix
+description: Complete compatibility matrix across Interpreter, Native AOT, WASM (WASI Preview 1), Wasm-GC, JavaScript/TypeScript, Browser/Component Model, and Python/Rust/C# FFI for all 107 stdlib modules and 29 built-in types.
+---
+
+import { Aside } from '@astrojs/starlight/components'
+import TargetMatrix from '../../../../TargetMatrix.astro'
+
+Shiki compiles a single codebase to multiple execution environments. This page documents every backend target, OS & runtime requirements, host-effect support, stack/depth limits, and the complete **107-module compatibility matrix**.
+
+## Targets Overview
+
+| Target | CLI Flag | Artifact / Runtime | Supported OS / Host | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **Interpreter (CLI)** | `shiki run` (default) | Direct evaluating VM | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | Full language & every host effect (`FileSystem`, `Network`, `Database`, `Environment`, `Process`, `Random`, `Serial`, `LLM`) |
+| **Native AOT** | `--target native` | Standalone executable | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | Pure & bundled Rust modules (linear algebra, PRNG, etc.) need only `rustc`; Cargo runtime features (`binary`, `pattern`, `calendar`, `exact`, `compress`, `plot`, `raster`, `safetensors`, `crypto`, `files`, `environment`, `entropy`) use `shiki runtime fetch` |
+| **WASM (WASI P1)** | `--target wasm` | Linear-memory `.wasm` | Node.js 24+, Wasmtime, any WASI Preview 1 host | Pure + portable stdlib (except `crypto` family) + `Task`/`Channel`/`Clock`/`Random` (no `Fs`/`Env`/`Network`) |
+| **Wasm-GC** | ❌ Unsupported | — | — | Not currently supported; use linear-memory `--target wasm`, `--target component`, or `--target browser` |
+| **JavaScript / TS** | `--target js` (`--bindings typescript`) | ES Modules (`.mjs` + `.d.ts`) | Node.js 24.2+, Deno, Bun, Browser | Pure compute, `Json`/`Csv`/`Toml`/`Yaml`, `exact`, `regex`, `time`, `hash`, `crypto`, `Channel`/`Mutex`/`Semaphore`/`Atomic`, basic Node.js `Fs`/`Http.get`/`Cli.args` |
+| **Playground** | Browser Wasm Interpreter | In-browser Shiki VM | Modern browsers | Pure compute plus `Plot`, `Image`, `Compress`, `Regex`, `Time`, `Exact` (no host I/O or `std.crypto` family) |
+| **Browser / Component / FFI** | `--target browser` / `component` / `wit`, `--bindings python \| rust \| csharp` | Single-file library exports (`.mjs`, `.component.wasm`, `.py`, `.rs`, `.cs`) | Browsers, Wasm Component hosts, Python / Rust / .NET | Exports standalone pure & bundled-Rust modules (linear algebra, PRNG, stats, JSON) without Cargo runtime features |
+
+<Aside type="caution" title="Call Depth & Stack Limits (SHK-R005)">
+  - **Interpreter / Native / JS (`shiki run --target js`)**: call depth limit **10,000**, value nesting limit **100,000** (1 GiB stack for CLI & native binaries; 256 MiB worker for `shiki run --target js`).
+  - **WASM (`--target wasm`)**: call depth limit **10,000**, value nesting limit **10,000**. When running a built `.wasm` externally, allocate at least 8 MiB of host stack (e.g., `wasmtime run -W max-wasm-stack=8388608`).
+</Aside>
+
+## Host Capabilities & Effects by Target
+
+| Capability / Effect | Interpreter | Native AOT | WASM (WASI P1) | Wasm-GC | JavaScript | Playground | Browser / Component |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Pure compute, all 29 built-in types & autodiff | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ |
+| `Console` (`println` / `print` / `eprintln`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ⚠️ (pure exports) |
+| `Async` / `Task` (`join`, `zip`, `select`, `all`, `timeout`, `sleep`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ⚠️ (sync exports) |
+| `Channel` / `Mutex` / `Semaphore` | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ |
+| `Atomic` | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ |
+| `Json` / `Csv` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ |
+| `Toml` / `Yaml` (`@serde`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ (`formats`) |
+| `Clock` / `Calendar` (`std.time`, `std.cron`) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ (`calendar`) |
+| `Regex` / `Bytes` / `Hash` / `Exact` | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ (Cargo features) |
+| `Crypto` (`std.crypto`, `std.jwt`, `std.session`) | ✅ | ✅ | ❌ | ❌ | ⚠️ (`crypto.mjs`) | ❌ | ❌ (`crypto`) |
+| `Plot` / `Image` / `Compress` / `SciFormat` (in-memory) | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ (Cargo features) |
+| `Random.bytes` (`entropy`) | ✅ (`--policy`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ (`entropy`) |
+| `FileSystem` (`Fs.*`, `std.fs`, file `Io`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ⚠️ (basic Node.js) | ❌ | ❌ |
+| `Environment` (`Env.get` / `Env.list`) | ✅ (`--policy`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Cli.args` / `Cli.stderr` / `Cli.exit` | ✅ | ✅ | ❌ | ❌ | ⚠️ (`Cli.args`) | ❌ | ❌ |
+| `cli.parse` / `Cli.read_line` | ✅ | ❌ (ADR 0209) | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Network` (`Http`, `Https`, `Http2`, `Http3`, `Tcp`, `Dns`, `WebSocket`, SMTP) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ⚠️ (`Http.get` only) | ❌ | ❌ |
+| `Database` (`Sql`, `Db`, `EventStore`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Process` (`std.process`, `Sys`, `Signal`) | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `Serial` / `WebRtc` / `LLM` | ✅ (`--policy`) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+
+## Built-in Types (All 29 Types)
+
+All 29 built-in types (`Array`, `Iterator`, `String`, `Char`, `Map`, `Set`, `Deque`, `BinaryHeap`, `EnumMap`, `EnumSet`, `Option`, `Result`, `Bool`, `Cell`, `Int`, `F64`, `F32`, `F16`, `BF16`, `Tensor`, and fixed-width integers `I8`–`I128`, `U8`–`U128`) and all 978 built-in methods are **supported on every Shiki target except `wasm-gc`** (only specialized CNN/FFT `Tensor` ops are unsupported on JS).
+
+## All 107 Standard Library Modules
+
+Click any module name to open its full English API reference page with types, field tables, method signatures, code examples, and per-target notes.
+
+<TargetMatrix lang="en" />

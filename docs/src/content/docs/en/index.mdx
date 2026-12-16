@@ -1,0 +1,43 @@
+---
+title: Shiki Language Guide
+description: Official English guide and API reference for Shiki — a statically typed general-purpose & scientific programming language with physical units, effects, contracts, and multi-target compilation.
+template: splash
+hero:
+  title: 'Shiki <span>Language Guide</span>'
+  tagline: 'Shiki is a statically typed general-purpose language built for reliable software and scientific computing — featuring static physical units, checked contracts, explicit effects, and 107 standard modules targeting Interpreter, Native, WASI WebAssembly, and JavaScript/TypeScript.'
+  image:
+    html: '<img src="../crane.svg" width="540" height="375" alt="" />'
+  actions:
+    - text: Getting Started & Toolchain
+      link: ./guide/getting-started/
+      icon: right-arrow
+    - text: Standard Library (107)
+      link: ./reference/std/
+      icon: open-book
+      variant: secondary
+    - text: Playground
+      link: ./playground/
+      icon: rocket
+      variant: secondary
+    - text: 日本語版
+      link: ../
+      icon: translate
+      variant: minimal
+---
+import Chapters from '../../../Chapters.astro'
+import { Code } from '@astrojs/starlight/components'
+import power from '../../../../../examples/power.shiki?raw'
+
+<section class="intro">
+  <div>
+    <h2>What happens when you multiply Volts by Amperes?</h2>
+    <p>Multiplying 5 Volts by 2 Amperes yields <strong>10 Watts</strong>. Shiki verifies dimensional analysis at compile time — adding incompatible units is caught before your program ever runs.</p>
+    <p>Try changing <code>*</code> to <code>+</code> in the interactive Playground to see Shiki catch the unit mismatch immediately.</p>
+    <a href="./playground/?example=power">Try the power calculation in Playground →</a>
+  </div>
+  <Code code={power.trimEnd()} lang="shiki" title="power.shiki" />
+</section>
+
+[Target & Environment Matrix](./reference/targets/) · [Syntax Quick Reference](./reference/syntax/) · [Standard Library Reference](./reference/std/)
+
+<Chapters lang="en" />

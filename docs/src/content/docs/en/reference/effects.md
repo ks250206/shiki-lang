@@ -1,0 +1,32 @@
+---
+title: Effects, Capabilities & Policy Reference
+description: Built-in effects, mockable host handlers, and policy.json permission schema.
+---
+
+## Built-in Effects & Policy Grants
+
+| Effect | Host Namespaces | `policy.json` Section |
+| :--- | :--- | :--- |
+| `Console` | `print`, `println`, `eprintln`, `Cli.stderr` | *(always allowed)* |
+| `State` | `Cell.*` | *(always allowed)* |
+| `Async` | `Task.*`, `Channel.*`, `Mutex.*`, `Semaphore.*` | *(always allowed)* |
+| `Clock` | `Clock.now_millis`, `Clock.monotonic_nanos` | *(always allowed)* |
+| `Random` | `Random.bytes`, `Uuid.v4` | *(always allowed)* |
+| `FileSystem` | `Fs.*`, `Io.*` (files) | `"files": { "read": [...], "write": [...] }` |
+| `Environment` | `Env.get`, `Env.list` | `"environment": ["VAR_NAME"]` |
+| `Network` | `Http.*`, `Https.*`, `Http2.*`, `Http3.*`, `Tcp.*`, `Dns.*`, `WebSocket.*`, `Smtp.*` | `"network": { "clients": [...], "servers": [...] }` |
+| `Database` | `Sql.*`, `Db.*`, `EventStore.*` | `"databases": { "app": { "engine": "sqlite", ... } }` |
+| `Process` | `Process.*`, `Sys.*`, `Signal.*` | `"spawns": [...]` |
+| `Serial` | `Serial.*` | `"serial": [...]` |
+| `Ai` / `Llm` | `Ai.*` (remote calls) | `"ai": [...]` |
+
+## Testing with Deterministic Handlers
+
+Host effects can be mocked cleanly in unit tests without touching real OS resources:
+- `Console.capture(...)` / `Console.handle(...)`
+- `Clock.handle(...)`
+- `Random.handle(...)`
+- `Fs.handle_read_bytes(...)`
+- `Http.handle_request(...)`
+- `Db.handle(...)` (with helpers from [`std.db`](../std/db/))
+- User-defined effects: `MyEffect.handle(body, handler)`

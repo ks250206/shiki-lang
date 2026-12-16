@@ -1,0 +1,15 @@
+---
+import StdBuiltinPage from '../../../../../StdBuiltinPage.astro'
+import { catalog } from '../../../../../standard-library.mjs'
+
+export function getStaticPaths() {
+  const data = catalog()
+  return data.builtins.map(builtin => ({
+    params: { type: builtin.name },
+    props: { builtin, data },
+  }))
+}
+
+const { builtin, data } = Astro.props
+---
+<StdBuiltinPage builtin={builtin} data={data} lang="en" />

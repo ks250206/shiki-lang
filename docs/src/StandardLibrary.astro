@@ -1,11 +1,94 @@
 ---
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import { catalog, legacyKey } from './standard-library.mjs'
 import { highlightSignature } from './shiki-highlight.mjs'
 
+interface Props {
+  lang?: 'ja' | 'en'
+}
+
+const { lang = 'ja' } = Astro.props
+const isEn = lang === 'en'
 const data = catalog()
 const { groups, builtins, categories, builtinCategories } = data
-const base = import.meta.env.BASE_URL
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/')
+const langPrefix = isEn ? 'en/' : ''
+const refRoot = `${base}${langPrefix}reference/std/`
 const source = 'https://github.com/ks250206/shiki-lang/blob/main/crates/shiki-syntax/std/'
+
+function resolveGuideUrl(slug: string) {
+  if (!isEn) return `${base}${slug}/`
+  const docsRoot = join(process.cwd(), 'src', 'content', 'docs', 'en')
+  if (existsSync(join(docsRoot, `${slug}.md`)) || existsSync(join(docsRoot, `${slug}.mdx`))) {
+    return `${base}en/${slug}/`
+  }
+  return `${base}${slug}/`
+}
+
+const L = isEn
+  ? {
+      stdMods: 'std modules',
+      pubDecls: 'public declarations',
+      builtinTypes: 'built-in types',
+      builtinMethods: 'built-in methods',
+      searchLabel: 'Search APIs across all modules (press / to focus)',
+      searchPlaceholder: 'e.g. time.parse, Array, image resize, std.exact.BigInt, JSON',
+      catAria: 'Filter by category',
+      targetAria: 'Filter by target environment',
+      all: 'All',
+      allTargets: 'All Targets',
+      targetLabel: 'Target:',
+      relatedAria: 'Related references',
+      httpRef: 'HTTP & Networking Reference →',
+      effectsRef: 'Effects, Policies & Random Reference →',
+      targetsRef: 'Target & Environment Matrix →',
+      stdHeading: 'Standard Modules',
+      methodsHeading: 'Built-in Types & Methods',
+      itemsUnit: 'items',
+      pure: 'Pure',
+      builtin: 'Built-in',
+      openDoc: 'Full API & Examples →',
+      quickList: 'Quick List ▾',
+      fullRef: 'Full Reference & Examples →',
+      guide: 'Guide →',
+      detail: 'Details',
+      impl: 'Source',
+      builtinDetail: (n: string) => `${n} Reference & Examples →`,
+      matchFound: (n: number) => `${n} match(es)`,
+      matchNone: 'No matching standard modules or methods.',
+    }
+  : {
+      stdMods: '標準モジュール',
+      pubDecls: '公開宣言',
+      builtinTypes: '組み込み型',
+      builtinMethods: '組み込みメソッド',
+      searchLabel: 'API を横断検索（/ でフォーカス）',
+      searchPlaceholder: '例　time.parse、Array、画像 resize、std.exact.BigInt、JSON',
+      catAria: 'カテゴリで絞り込む',
+      targetAria: '対応ターゲットで絞り込む',
+      all: 'すべて',
+      allTargets: '全ターゲット',
+      targetLabel: '実行環境:',
+      relatedAria: '関連するリファレンス',
+      httpRef: 'HTTP・ネットワーク リファレンス →',
+      effectsRef: 'エフェクト・権限・乱数 リファレンス →',
+      targetsRef: '実行環境・ターゲット対応表 →',
+      stdHeading: '標準モジュール',
+      methodsHeading: '組み込みメソッド',
+      itemsUnit: '件',
+      pure: '純粋',
+      builtin: '組み込み',
+      openDoc: '詳細・コード例を見る →',
+      quickList: 'クイック一覧 ▾',
+      fullRef: '完全なリファレンス・コード例 →',
+      guide: 'ガイド →',
+      detail: '詳細',
+      impl: '実装',
+      builtinDetail: (n: string) => `${n} の詳細・コード例 →`,
+      matchFound: (n: number) => `${n} 件が一致しました`,
+      matchNone: '該当する標準モジュール・メソッドはありません。',
+    }
 
 const totalStdItems = groups.reduce((n, g) => n + g.entries.length, 0)
 const totalBuiltinItems = builtins.reduce((n, b) => n + b.entries.length, 0)
@@ -13,6 +96,8 @@ const totalBuiltinItems = builtins.reduce((n, b) => n + b.entries.length, 0)
 const modulesByCategory = categories
   .map(cat => ({
     ...cat,
+    titleShown: isEn ? cat.titleEn : cat.title,
+    descShown: isEn ? cat.descriptionEn : cat.description,
     modules: groups.filter(g => g.category === cat.id),
   }))
   .filter(cat => cat.modules.length > 0)
@@ -20,6 +105,8 @@ const modulesByCategory = categories
 const builtinsByCategory = builtinCategories
   .map(cat => ({
     ...cat,
+    titleShown: isEn ? cat.titleEn : cat.title,
+    descShown: isEn ? cat.descriptionEn : cat.description,
     types: builtins.filter(b => b.category === cat.id),
   }))
   .filter(cat => cat.types.length > 0)
@@ -30,96 +117,129 @@ const kindLabel = (kind: string) => {
   return kind || 'fn'
 }
 ---
-<div class="catalog not-content">
+<div
+  class="catalog not-content"
+  data-unit={L.itemsUnit}
+  data-match-tpl={isEn ? '{n} match(es)' : '{n} 件が一致しました'}
+  data-match-none={L.matchNone}
+>
   <div class="catalog-stats">
-    <div class="stat-pill"><strong>{groups.length}</strong> 標準モジュール</div>
-    <div class="stat-pill"><strong>{totalStdItems.toLocaleString('ja-JP')}</strong> 公開宣言</div>
-    <div class="stat-pill"><strong>{builtins.length}</strong> 組み込み型</div>
-    <div class="stat-pill"><strong>{totalBuiltinItems}</strong> 組み込みメソッド</div>
+    <div class="stat-pill"><strong>{groups.length}</strong> {L.stdMods}</div>
+    <div class="stat-pill"><strong>{totalStdItems.toLocaleString(isEn ? 'en-US' : 'ja-JP')}</strong> {L.pubDecls}</div>
+    <div class="stat-pill"><strong>{builtins.length}</strong> {L.builtinTypes}</div>
+    <div class="stat-pill"><strong>{totalBuiltinItems}</strong> {L.builtinMethods}</div>
   </div>
 
   <div class="filters" hidden>
     <div class="search-row">
-      <label for="find-api">API を横断検索（<code>/</code> でフォーカス）</label>
+      <label for="find-api">{L.searchLabel}</label>
       <div class="search-box">
         <input
           type="search"
           id="find-api"
-          placeholder="例　time.parse、Array、画像 resize、std.exact.BigInt、JSON"
+          placeholder={L.searchPlaceholder}
           autocomplete="off"
         />
         <kbd class="search-kbd" aria-hidden="true">/</kbd>
       </div>
     </div>
 
-    <div class="cat-pills" role="tablist" aria-label="カテゴリで絞り込む">
+    <div class="cat-pills" role="tablist" aria-label={L.catAria}>
       <button type="button" class="cat-pill active" data-cat="all" aria-pressed="true">
-        すべて ({groups.length})
+        {L.all} ({groups.length})
       </button>
       {modulesByCategory.map(cat => (
         <button type="button" class="cat-pill" data-cat={cat.id} aria-pressed="false">
-          {cat.title} ({cat.modules.length})
+          {cat.titleShown} ({cat.modules.length})
         </button>
       ))}
     </div>
 
-    <nav class="related-links" aria-label="関連するリファレンス">
-      <a hidden href="../http/" data-terms="http.get https.get http.serve_once http.connect http.listen http.accept http.respond http.send http.request http.protocol http.close http.disconnect https.connect https.listen https.request http2.connect http3.request httpclient httpserver httpexchange dns.resolve tcp.connect tcp.read tcp.write tcp.close tcp.exchange tcp.chunks tcp.next tcp.send tcp.recv websocket.next websocket.messages rpc.call_json rpc.call tls http/2 http/3 websocket.exchange websocket.connect_tls websocket.accept_tls websocket.send_text websocket.send_binary websocket.recv_text websocket.recv_binary websocket.close webrtc.loopback_bytes 通信 ネットワーク サーバー ミドルウェア">HTTP・ネットワーク リファレンス →</a>
-      <a hidden href="../effects/" data-terms="effect async unsafe clock.handle random.handle random.bytes http.handle_request fs.handle_read_bytes serial.open serial.open_with serial.write serial.close serial.read fs.metadata fs.remove fs.append_text fs.rename fs.exists env.list process.spawn wit.call sql.query_params sql.transaction_params console.handle console.capture environment process network console database filesystem llm エフェクト 権限 crypto 暗号 乱数 uuid.v4">エフェクト・権限・乱数 リファレンス →</a>
+    <div class="target-pills" role="tablist" aria-label={L.targetAria}>
+      <span class="target-pills-label">{L.targetLabel}</span>
+      <button type="button" class="cat-pill target-filter active" data-target-filter="all" aria-pressed="true">{L.allTargets}</button>
+      <button type="button" class="cat-pill target-filter" data-target-filter="native" aria-pressed="false">Native</button>
+      <button type="button" class="cat-pill target-filter" data-target-filter="wasm" aria-pressed="false">WASM (WASI P1)</button>
+      <button type="button" class="cat-pill target-filter" data-target-filter="js" aria-pressed="false">JS / TS</button>
+      <button type="button" class="cat-pill target-filter" data-target-filter="playground" aria-pressed="false">Playground</button>
+      <button type="button" class="cat-pill target-filter" data-target-filter="browser" aria-pressed="false">Browser / Component</button>
+    </div>
+
+    <nav class="related-links" aria-label={L.relatedAria}>
+      <a hidden href={`${base}${langPrefix}reference/http/`} data-terms="http.get https.get http.serve_once http.connect http.listen http.accept http.respond http.send http.request http.protocol http.close http.disconnect https.connect https.listen https.request http2.connect http3.request httpclient httpserver httpexchange dns.resolve tcp.connect tcp.read tcp.write tcp.close tcp.exchange tcp.chunks tcp.next tcp.send tcp.recv websocket.next websocket.messages rpc.call_json rpc.call tls http/2 http/3 websocket.exchange websocket.connect_tls websocket.accept_tls websocket.send_text websocket.send_binary websocket.recv_text websocket.recv_binary websocket.close webrtc.loopback_bytes 通信 ネットワーク サーバー ミドルウェア">{L.httpRef}</a>
+      <a hidden href={`${base}${langPrefix}reference/effects/`} data-terms="effect async unsafe clock.handle random.handle random.bytes http.handle_request fs.handle_read_bytes serial.open serial.open_with serial.write serial.close serial.read fs.metadata fs.remove fs.append_text fs.rename fs.exists env.list process.spawn wit.call sql.query_params sql.transaction_params console.handle console.capture environment process network console database filesystem llm エフェクト 権限 crypto 暗号 乱数 uuid.v4">{L.effectsRef}</a>
+      <a href={`${base}${langPrefix}reference/targets/`} class="related-always">{L.targetsRef}</a>
     </nav>
     <div role="status" aria-live="polite"></div>
   </div>
 
   <section id="modules" class="catalog-section">
-    <h2 class="section-heading">標準モジュール<span>{totalStdItems} 件</span></h2>
+    <h2 class="section-heading">{L.stdHeading}<span>{totalStdItems} {L.itemsUnit}</span></h2>
 
     {modulesByCategory.map(cat => (
       <div class="cat-group" id={`cat-${cat.id}`} data-cat-group={cat.id}>
         <div class="cat-header">
-          <h3>{cat.title}</h3>
-          <p>{cat.description}</p>
+          <h3>{cat.titleShown}</h3>
+          <p>{cat.descShown}</p>
         </div>
 
         <div class="card-grid">
           {cat.modules.map(group => {
             const sigCtx = {
               baseUrl: base,
+              langPrefix,
               localTypes: new Set(),
               imports: {},
               builtinTypes: new Set(),
             }
+            const desc = isEn ? group.descriptionEn : group.description
             return (
-              <details class="mod-card" id={legacyKey(group.name)} data-category={group.category}>
+              <details
+                class="mod-card"
+                id={legacyKey(group.name)}
+                data-category={group.category}
+                data-t-native={group.targets.native.status}
+                data-t-wasm={group.targets.wasm.status}
+                data-t-js={group.targets.js.status}
+                data-t-playground={group.targets.playground.status}
+                data-t-browser={group.targets.browser.status}
+              >
                 <summary>
                   <div class="card-top">
-                    <a class="mod-name" href={`${base}reference/std/${group.slug}/`}>
+                    <a class="mod-name" href={`${refRoot}${group.slug}/`}>
                       <strong>{group.name}</strong>
                     </a>
                     <div class="card-meta">
                       {group.effects.length === 0 ? (
-                        <em class="pill-pure">純粋</em>
+                        <em class="pill-pure">{L.pure}</em>
                       ) : (
                         <em class="pill-effect">effects</em>
                       )}
-                      <span>{group.entries.length} 件</span>
+                      <span>{group.entries.length} {L.itemsUnit}</span>
                     </div>
                   </div>
-                  <small>{group.description}</small>
+                  <small>{desc}</small>
+                  <div class="card-targets" aria-label={L.targetAria}>
+                    <span class={`t-chip t-${group.targets.interpreter.status}`} title={group.targets.interpreter[lang]}>CLI</span>
+                    <span class={`t-chip t-${group.targets.native.status}`} title={group.targets.native[lang]}>Native</span>
+                    <span class={`t-chip t-${group.targets.wasm.status}`} title={group.targets.wasm[lang]}>WASM</span>
+                    <span class={`t-chip t-${group.targets.js.status}`} title={group.targets.js[lang]}>JS</span>
+                  </div>
                   <div class="card-foot">
-                    <a class="open-doc" href={`${base}reference/std/${group.slug}/`}>詳細・コード例を見る →</a>
-                    <em class="toggle-hint">クイック一覧 ▾</em>
+                    <a class="open-doc" href={`${refRoot}${group.slug}/`}>{L.openDoc}</a>
+                    <em class="toggle-hint">{L.quickList}</em>
                   </div>
                 </summary>
 
                 <div class="usage">
                   <code>import {group.name}</code>
-                  <a class="usage-primary" href={`${base}reference/std/${group.slug}/`}>完全なリファレンス・コード例 →</a>
-                  <a href={`${base}${group.guide}/`}>ガイド →</a>
+                  <a class="usage-primary" href={`${refRoot}${group.slug}/`}>{L.fullRef}</a>
+                  <a href={resolveGuideUrl(group.guide)}>{L.guide}</a>
                   {Object.entries(group.imports).map(([alias, target]) => {
                     const t = String(target)
                     const slug = t.startsWith('std.') ? t.slice(4) : null
                     return slug ? (
-                      <a href={`${base}reference/std/${slug}/`}>{alias} = {t}</a>
+                      <a href={`${refRoot}${slug}/`}>{alias} = {t}</a>
                     ) : (
                       <a href={'#' + legacyKey(t)}>{alias} = {t}</a>
                     )
@@ -129,7 +249,7 @@ const kindLabel = (kind: string) => {
                 <ul class="entry-list">
                   {group.entries.map(item => (
                     <li id={item.legacyId} data-api={item.fullName}>
-                      <a class="anchor-link" href={`${base}reference/std/${group.slug}/#${item.anchor}`} aria-label={`${item.fullName} の詳細へ`}>
+                      <a class="anchor-link" href={`${refRoot}${group.slug}/#${item.anchor}`} aria-label={item.fullName}>
                         <span class={`api-kind api-kind-${item.kind}`}>{kindLabel(item.kind)}</span>
                       </a>
                       <code class="entry-sig">
@@ -137,8 +257,8 @@ const kindLabel = (kind: string) => {
                         <span set:html={highlightSignature(item.signature, sigCtx)} />
                       </code>
                       <div class="entry-actions">
-                        <a href={`${base}reference/std/${group.slug}/#${item.anchor}`}>詳細</a>
-                        <a href={`${source}${group.file}#L${item.line}`} target="_blank" rel="noopener" aria-label={`${item.fullName} の実装`}>実装</a>
+                        <a href={`${refRoot}${group.slug}/#${item.anchor}`}>{L.detail}</a>
+                        <a href={`${source}${group.file}#L${item.line}`} target="_blank" rel="noopener">{L.impl}</a>
                       </div>
                     </li>
                   ))}
@@ -152,51 +272,52 @@ const kindLabel = (kind: string) => {
   </section>
 
   <section id="methods" class="catalog-section">
-    <h2 class="section-heading">組み込みメソッド<span>{totalBuiltinItems} 件</span></h2>
+    <h2 class="section-heading">{L.methodsHeading}<span>{totalBuiltinItems} {L.itemsUnit}</span></h2>
 
     {builtinsByCategory.map(cat => (
       <div class="cat-group" data-builtin-group={cat.id}>
         <div class="cat-header">
-          <h3>{cat.title}</h3>
-          <p>{cat.description}</p>
+          <h3>{cat.titleShown}</h3>
+          <p>{cat.descShown}</p>
         </div>
 
         <div class="card-grid">
           {cat.types.map(group => {
-            const sigCtx = { baseUrl: base, localTypes: new Set(), imports: {}, builtinTypes: new Set() }
+            const sigCtx = { baseUrl: base, langPrefix, localTypes: new Set(), imports: {}, builtinTypes: new Set() }
+            const desc = isEn ? group.descriptionEn : group.description
             return (
               <details class="mod-card" id={legacyKey(group.name)}>
                 <summary>
                   <div class="card-top">
-                    <a class="mod-name" href={`${base}reference/std/builtin/${group.name}/`}>
+                    <a class="mod-name" href={`${refRoot}builtin/${group.name}/`}>
                       <strong>{group.name}</strong>
                     </a>
                     <div class="card-meta">
-                      <em class="pill-pure">組み込み</em>
-                      <span>{group.entries.length} 件</span>
+                      <em class="pill-pure">{L.builtin}</em>
+                      <span>{group.entries.length} {L.itemsUnit}</span>
                     </div>
                   </div>
-                  <small>{group.description}</small>
+                  <small>{desc}</small>
                   <div class="card-foot">
-                    <a class="open-doc" href={`${base}reference/std/builtin/${group.name}/`}>詳細・コード例を見る →</a>
-                    <em class="toggle-hint">クイック一覧 ▾</em>
+                    <a class="open-doc" href={`${refRoot}builtin/${group.name}/`}>{L.openDoc}</a>
+                    <em class="toggle-hint">{L.quickList}</em>
                   </div>
                 </summary>
 
                 <div class="usage">
-                  <a class="usage-primary" href={`${base}reference/std/builtin/${group.name}/`}>{group.name} の詳細・コード例 →</a>
-                  <a href={`${base}${group.guide}/`}>ガイド →</a>
+                  <a class="usage-primary" href={`${refRoot}builtin/${group.name}/`}>{L.builtinDetail(group.name)}</a>
+                  <a href={resolveGuideUrl(group.guide)}>{L.guide}</a>
                 </div>
 
                 <ul class="entry-list">
                   {group.entries.map(item => (
                     <li id={item.legacyId} data-api={item.name}>
-                      <a class="anchor-link" href={`${base}reference/std/builtin/${group.name}/#${item.anchor}`} aria-label={`${item.name} へのリンク`}>
+                      <a class="anchor-link" href={`${refRoot}builtin/${group.name}/#${item.anchor}`} aria-label={item.name}>
                         <span class="api-kind api-kind-fn">fn</span>
                       </a>
                       <code class="entry-sig" set:html={highlightSignature(item.signature, sigCtx)} />
                       <div class="entry-actions">
-                        <a href={`${base}reference/std/builtin/${group.name}/#${item.anchor}`}>詳細</a>
+                        <a href={`${refRoot}builtin/${group.name}/#${item.anchor}`}>{L.detail}</a>
                       </div>
                     </li>
                   ))}
@@ -211,12 +332,18 @@ const kindLabel = (kind: string) => {
 </div>
 
 <script>
+  const catalogEl = document.querySelector<HTMLElement>('.catalog')!
+  const unit = catalogEl.dataset.unit || 'items'
+  const matchTpl = catalogEl.dataset.matchTpl || '{n}'
+  const matchNone = catalogEl.dataset.matchNone || ''
   const input = document.querySelector<HTMLInputElement>('#find-api')!
   const filters = input.closest<HTMLElement>('.filters')!
   const status = filters.querySelector('[role=status]')!
   const related = filters.querySelectorAll<HTMLElement>('[data-terms]')
-  const catButtons = Array.from(filters.querySelectorAll<HTMLButtonElement>('.cat-pill'))
+  const catButtons = Array.from(filters.querySelectorAll<HTMLButtonElement>('.cat-pill[data-cat]'))
+  const targetButtons = Array.from(filters.querySelectorAll<HTMLButtonElement>('[data-target-filter]'))
   let activeCategory = 'all'
+  let activeTarget = 'all'
 
   // Prevent clicking links inside <summary> from toggling <details>.
   for (const link of document.querySelectorAll<HTMLAnchorElement>('.mod-card > summary a')) {
@@ -263,6 +390,13 @@ const kindLabel = (kind: string) => {
             group.hidden = true
             continue
           }
+          if (activeTarget !== 'all' && cat.category !== null) {
+            const st = group.getAttribute(`data-t-${activeTarget}`)
+            if (st !== 'yes' && st !== 'partial') {
+              group.hidden = true
+              continue
+            }
+          }
           const before = total
           for (const { row, text } of entries) {
             const match = terms.every(t => text.includes(t))
@@ -270,7 +404,7 @@ const kindLabel = (kind: string) => {
             if (match) total++
           }
           const matched = total - before
-          summaryCount.textContent = matched + ' 件'
+          summaryCount.textContent = `${matched} ${unit}`
           group.hidden = matched === 0
           group.open = !group.hidden && searching
           if (!group.hidden) catVisibleCount++
@@ -280,16 +414,16 @@ const kindLabel = (kind: string) => {
       }
 
       const sectionCount = total - sectionStart
-      section.querySelector('.section-heading span')!.textContent = sectionCount + ' 件'
+      section.querySelector('.section-heading span')!.textContent = `${sectionCount} ${unit}`
       section.hidden = sectionCount === 0
     }
 
-    document.querySelector('.catalog')!.classList.toggle('is-searching', searching)
+    catalogEl.classList.toggle('is-searching', searching)
     status.textContent = !searching
       ? ''
       : total
-        ? `${total} 件が一致しました`
-        : '該当する標準モジュール・メソッドはありません。'
+        ? matchTpl.replace('{n}', String(total))
+        : matchNone
   }
 
   function setCategory(cat: string) {
@@ -302,10 +436,25 @@ const kindLabel = (kind: string) => {
     filter()
   }
 
+  function setTarget(t: string) {
+    activeTarget = t
+    for (const btn of targetButtons) {
+      const active = btn.dataset.targetFilter === t
+      btn.classList.toggle('active', active)
+      btn.setAttribute('aria-pressed', String(active))
+    }
+    filter()
+  }
+
   for (const btn of catButtons) {
     btn.addEventListener('click', () => {
       if (input.value) input.value = ''
       setCategory(btn.dataset.cat || 'all')
+    })
+  }
+  for (const btn of targetButtons) {
+    btn.addEventListener('click', () => {
+      setTarget(btn.dataset.targetFilter || 'all')
     })
   }
 
@@ -316,7 +465,8 @@ const kindLabel = (kind: string) => {
     if (!target?.closest('.catalog')) return
     if (input.value) input.value = ''
     if (activeCategory !== 'all') setCategory('all')
-    else filter()
+    if (activeTarget !== 'all') setTarget('all')
+    filter()
     const group = target.closest<HTMLDetailsElement>('details.mod-card')
     if (group) group.open = true
     target.scrollIntoView()

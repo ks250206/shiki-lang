@@ -62,12 +62,14 @@ function inlineDoc(text) {
 export function highlightSignature(sig, ctx = {}) {
   const {
     baseUrl = '/',
+    langPrefix = '',
     localTypes = new Set(),
     imports = {},
     allModuleTypes = null,
     builtinTypes = new Set(),
     declName = '',
   } = ctx
+  const refRoot = `${baseUrl}${langPrefix}reference/std/`
 
   // Tokenize qualified names (alias.Type), identifiers, strings, numbers, arrows, punctuation.
   const tokenRe = /("(?:\\.|[^"\\])*")|([A-Za-z_][A-Za-z0-9_]*\.[A-Z][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*)|(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?[a-zA-Z0-9_]*)|(->|==>|\.\.<|\.\.=|\.\.|::)|([()[\]{},:;…])/g
@@ -89,8 +91,8 @@ export function highlightSignature(sig, ctx = {}) {
         const slug = modPath.slice(4)
         const hasType = !allModuleTypes || allModuleTypes.get(slug)?.has(typeName)
         const href = hasType
-          ? `${baseUrl}reference/std/${slug}/#${typeName}`
-          : `${baseUrl}reference/std/${slug}/`
+          ? `${refRoot}${slug}/#${typeName}`
+          : `${refRoot}${slug}/`
         out += `<span class="tk-mod">${escapeHtml(alias)}</span>.<a class="tk-type tk-link" href="${href}">${escapeHtml(typeName)}</a>`
       } else {
         out += `<span class="tk-mod">${escapeHtml(alias)}</span>.<span class="tk-type">${escapeHtml(typeName)}</span>`
@@ -100,7 +102,7 @@ export function highlightSignature(sig, ctx = {}) {
       if (KEYWORDS.has(ident)) {
         out += `<span class="tk-kw">${escapeHtml(ident)}</span>`
         prevKeyword = ident
-      } else if (!seenDecl && (prevKeyword === 'fn' || prevKeyword === 'struct' || prevKeyword === 'enum' || prevKeyword === 'macro')) {
+      } else if (!seenDecl && (prevKeyword === 'fn' || prevKeyword === 'struct' || prevKeyword === 'enum' || prevKeyword === 'trait' || prevKeyword === 'macro' || prevKeyword === 'type' || prevKeyword === 'const')) {
         const cls = prevKeyword === 'fn' || prevKeyword === 'macro' ? 'tk-fn' : 'tk-type'
         out += `<span class="${cls}">${escapeHtml(ident)}</span>`
         seenDecl = true
@@ -113,7 +115,7 @@ export function highlightSignature(sig, ctx = {}) {
         if (localTypes.has(ident)) {
           out += `<a class="tk-type tk-link" href="#${ident}">${escapeHtml(ident)}</a>`
         } else if (builtinTypes.has(ident)) {
-          out += `<a class="tk-type tk-link" href="${baseUrl}reference/std/builtin/${ident}/">${escapeHtml(ident)}</a>`
+          out += `<a class="tk-type tk-link" href="${refRoot}builtin/${ident}/">${escapeHtml(ident)}</a>`
         } else {
           out += `<span class="tk-type">${escapeHtml(ident)}</span>`
         }

@@ -539,3 +539,55 @@ a.api-dep-pill:hover { border-color: var(--red); color: var(--red); }
   .api-item-row { flex-direction: column; gap: .35rem; }
   .api-hero-links { margin-left: 0; }
 }
+
+/* --- Target support tables, structured fields/variants, contracts & matrix --- */
+.api-kind-trait { background: rgba(168, 85, 247, .16); color: #d8b4fe; }
+:root[data-theme="light"] .api-kind-trait { background: rgba(126, 34, 206, .11); color: #7e22ce; }
+.api-table-wrap { overflow-x: auto; margin: .75rem 0; border: 1px solid var(--line); border-radius: .55rem; background: var(--paper); }
+.api-target-table, .api-member-table { width: 100%; border-collapse: collapse; font-size: .88rem; }
+.api-target-table th, .api-target-table td,
+.api-member-table th, .api-member-table td { padding: .55rem .8rem; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+.api-target-table tr:last-child td, .api-member-table tr:last-child td { border-bottom: 0; }
+.api-target-table th, .api-member-table th { font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); background: rgba(127,127,127,.06); }
+.col-center { text-align: center !important; white-space: nowrap; }
+.target-flag { margin-left: .45rem; font-size: .76rem; color: var(--muted); background: rgba(127,127,127,.12); padding: .1rem .35rem; border-radius: .25rem; }
+.target-pill { display: inline-flex; align-items: center; gap: .25rem; font-size: .78rem; font-weight: 600; padding: .15rem .5rem; border-radius: 999px; }
+.target-yes { background: rgba(34, 197, 94, .14); color: #4ade80; }
+.target-partial { background: rgba(234, 179, 8, .15); color: #facc15; }
+.target-no { background: rgba(239, 68, 68, .12); color: #f87171; }
+:root[data-theme="light"] .target-yes { background: rgba(21, 128, 61, .11); color: #15803d; }
+:root[data-theme="light"] .target-partial { background: rgba(161, 98, 7, .12); color: #a16207; }
+:root[data-theme="light"] .target-no { background: rgba(185, 28, 28, .1); color: #b91c1c; }
+.api-table-footnote { margin: .45rem 0 0; font-size: .85rem; }
+.api-table-footnote a { color: var(--red); text-underline-offset: .2rem; }
+.api-meta-pills { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: .55rem 0; font-size: .82rem; color: var(--muted); }
+.api-member-table-wrap { margin: .85rem 0; }
+.api-sublabel { font-size: .78rem; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin-bottom: .35rem; }
+.api-private-note { font-size: .82rem; color: var(--muted); margin: .4rem 0 0; }
+.api-sig-summary { margin-top: .5rem; padding-top: .45rem; border-top: 1px dashed var(--line); display: flex; flex-direction: column; gap: .25rem; font-size: .83rem; }
+.api-sig-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem; }
+.api-sig-meta-k { font-weight: 600; color: var(--muted); margin-right: .3rem; }
+.api-sep { color: var(--muted); }
+.api-contracts { margin-top: .45rem; padding: .45rem .65rem; border-left: 3px solid var(--red); background: rgba(127,127,127,.06); border-radius: 0 .35rem .35rem 0; font-size: .82rem; }
+.api-contract-line + .api-contract-line { margin-top: .2rem; }
+
+/* Catalog target filter pills & card chips */
+.target-pills { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin-top: .55rem; }
+.target-pills-label { font-size: .8rem; color: var(--muted); font-weight: 600; margin-right: .2rem; }
+.card-targets { display: flex; flex-wrap: wrap; gap: .3rem; margin-top: .45rem; }
+.t-chip { font-size: .7rem; font-weight: 600; padding: .08rem .38rem; border-radius: .25rem; border: 1px solid var(--line); }
+.t-yes { border-color: rgba(34, 197, 94, .4); color: #4ade80; }
+.t-partial { border-color: rgba(234, 179, 8, .45); color: #facc15; }
+.t-no { opacity: .42; color: var(--muted); text-decoration: line-through; }
+:root[data-theme="light"] .t-yes { border-color: rgba(21, 128, 61, .35); color: #15803d; }
+:root[data-theme="light"] .t-partial { border-color: rgba(161, 98, 7, .4); color: #a16207; }
+.related-always { display: inline-block; font-size: .84rem; color: var(--red); text-underline-offset: .2rem; }
+
+/* Master Target Matrix page */
+.target-matrix { margin: 1.25rem 0; }
+.tm-controls { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; margin-bottom: .6rem; }
+.tm-search { padding: .45rem .75rem; border: 1px solid var(--line); border-radius: .45rem; background: var(--paper); color: var(--ink); font-size: .9rem; min-width: 15rem; flex: 1; }
+.tm-pills { display: flex; flex-wrap: wrap; gap: .35rem; }
+.tm-legend { font-size: .82rem; color: var(--muted); margin: 0 0 .6rem; }
+.tm-cat { font-size: .82rem; color: var(--muted); }
+.target-dot { font-size: .92rem; }
