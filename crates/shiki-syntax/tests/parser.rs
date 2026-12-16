@@ -1108,3 +1108,68 @@ fn selected_imports_span_lines_and_parentheses_end_a_let_chain() {
         renamed.message
     );
 }
+
+#[test]
+fn leading_dots_continue_expressions_and_await_binds_before_try() {
+    // A line that starts with `.name` continues the expression (#252),
+    // across comments, in every expression position.
+    let src = "fn f() {\n  let r = a\n    // note\n    .b(1)\n    .c\n  g(x\n      .y)\n  return z\n    .w()\n}\n";
+    assert!(parse(src).is_ok());
+    assert_eq!(format_source(src).unwrap(), src);
+    // A statement still cannot start with `.`, and `..` is not a link.
+    assert!(parse("fn f() {\n  .b()\n}\n").is_err());
+    assert!(parse("fn f() {\n  let x = 1\n  ..2\n}\n").is_err());
+    // `await f()?` is `(await f())?`; `(await f())?` stays valid.
+    let program =
+        parse("async fn f() effects { Async } { let a = await g()?.h\n let b = (await g())? }")
+            .unwrap();
+    let ExprKind::Block(statements, _) = &program.functions[0].body.kind else {
+        panic!("block");
+    };
+    let Statement::Let { value, .. } = &statements[0] else {
+        panic!("let");
+    };
+    let ExprKind::Field(inner, _) = &value.kind else {
+        panic!("field");
+    };
+    let ExprKind::Try(awaited) = &inner.kind else {
+        panic!("try");
+    };
+    assert!(matches!(&awaited.kind, ExprKind::Unary(op, _) if op == "await"));
+}
+
+#[test]
+fn formatter_indents_brackets_by_line_and_drops_parentheses_around_await() {
+    // Several brackets opened on one line indent their contents once (#252).
+    let src = "fn f() {\nlet r = g(P {\nx: 1,\n}, [\n2,\n])\nlet s = h(fn(v) {\nv\n})\n}\n";
+    let formatted = format_source(src).unwrap();
+    assert_eq!(
+        formatted,
+        "fn f() {\n  let r = g(P {\n    x: 1,\n  }, [\n    2,\n  ])\n  let s = h(fn(v) {\n    v\n  })\n}\n"
+    );
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+    // `(await f())?` becomes `await f()?`; other parentheses stay.
+    let src = "async fn f() effects { Async } {\nlet a = (await g(1).h())?\nlet b = (await g(1) + 1)?\nlet c = (await g(1))[0]\nlet d = h((await g(1))?, -(await g(2))?)\n}\n";
+    let formatted = format_source(src).unwrap();
+    assert_eq!(
+        formatted,
+        "async fn f() effects { Async } {\n  let a = await g(1).h()?\n  let b = (await g(1) + 1)?\n  let c = (await g(1))[0]\n  let d = h(await g(1)?, -await g(2)?)\n}\n"
+    );
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+}
+
+#[test]
+fn let_chains_and_yield_arms_parse() {
+    // `if let ... && let ...` and `while let ... && let ...` (#252).
+    for src in [
+        "fn f(a: Option[Int], b: Option[Int]) -> Int { if let Some(x) = a && let Some(y) = b { x + y } else { 0 } }",
+        "fn f(a: Option[Int], b: Option[Int]) -> Int { if let Some(x) = a && x > 0 && let Some(y) = b && y > x { x + y } else if true { 1 } else { 0 } }",
+        "fn f(c: Bool, a: Option[Int]) { if c && let Some(x) = a &&\n  let Some(y) = a { g(x, y) } }",
+        "fn f(a: Option[Int]) { while let Some(x) = a && let Some(y) = a { g(x, y) } }",
+        "generator fn f(a: Array[Option[Int]]) -> Iterator[Int] { for x in a { match x { Some(v) => yield v, None => {} } } }",
+    ] {
+        let program = parse(src).unwrap_or_else(|d| panic!("{src}: {}", d.message));
+        assert_eq!(program.cst.text(src), src);
+    }
+    assert!(parse("fn f(a: Option[Int]) { let x = 1 && let Some(y) = a }").is_err());
+}

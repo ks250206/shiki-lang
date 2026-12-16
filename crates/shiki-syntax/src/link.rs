@@ -221,6 +221,7 @@ fn load_package_in_scope(
         entry.shifted.extend(dep.shifted);
         entry.constant_arrays.extend(dep.constant_arrays);
         entry.suffixed.extend(dep.suffixed);
+        entry.shadowed.extend(dep.shadowed);
     }
     // Every use of a generic trait names its instance (ADR 0161).
     crate::expand_generic_traits(&mut entry)?;
@@ -448,8 +449,10 @@ impl Loader<'_> {
             locals: vec![],
             local_counts: HashMap::new(),
             selected,
+            shadowed: vec![],
         };
         scope.link(&mut p)?;
+        p.shadowed.append(&mut scope.shadowed);
         // The concrete return type of cli.parse determines its schema and
         // whether Environment is required. Export the intrinsic only from the
         // bundled source, even inside a package with a nonzero package ID.
@@ -498,6 +501,8 @@ struct Scope<'a> {
     /// Names imported with `import geo.shapes.{Point}` (#216), each with
     /// the hidden alias of its module.
     selected: HashMap<String, String>,
+    /// See [`Program::shadowed`].
+    shadowed: Vec<(Span, String)>,
 }
 
 fn qualified_prefix(path: &str) -> String {
@@ -564,16 +569,30 @@ impl Scope<'_> {
         self.local_counts.clear();
     }
 
+    /// A parameter or local binding, which may shadow a module alias in
+    /// its scope (#252).
     fn bind(&mut self, n: &Name) -> Fallible<()> {
-        if self.aliases.contains_key(&n.text) {
-            return Err(Diagnostic::new(
-                "SHK-N002",
-                n.span,
-                "binding conflicts with import alias",
-            ));
-        }
         self.push_local(n.text.clone());
         Ok(())
+    }
+
+    /// Note `owner.member` where the local `owner` shadows a module alias
+    /// whose module exports `member`, for the checker's diagnostics.
+    fn note_shadowed(&mut self, owner: &Name, member: &Name) {
+        if !self.local_counts.contains_key(&owner.text) {
+            return;
+        }
+        let Some(path) = self.aliases.get(&owner.text) else {
+            return;
+        };
+        let exported = self.exported(path, &member.text).1;
+        if exported.values.contains_key(&member.text) {
+            let note = format!(
+                "the variable '{0}' shadows the module alias '{0}' of {path} here; rename the variable to use {0}.{1} of the module",
+                owner.text, member.text
+            );
+            self.shadowed.push((owner.span, note));
+        }
     }
 
     fn resolve_trait(&self, n: &mut Name) -> Fallible<()> {
@@ -1295,7 +1314,17 @@ impl Scope<'_> {
                     self.expr(a)?;
                 }
             }
-            Apply(v, args) | Method(v, _, args) => {
+            Method(v, member, args) => {
+                if let Var(owner) = &v.kind {
+                    let owner = owner.clone();
+                    self.note_shadowed(&owner, member);
+                }
+                self.expr(v)?;
+                for a in args {
+                    self.expr(a)?;
+                }
+            }
+            Apply(v, args) => {
                 self.expr(v)?;
                 for a in args {
                     self.expr(a)?;
@@ -1347,9 +1376,14 @@ impl Scope<'_> {
                 }
                 self.expr(base)?;
             }
-            Construct(_, v, _) | Try(v) | Field(v, _) | Unary(_, v) | Return(Some(v)) => {
+            Field(v, member) => {
+                if let Var(owner) = &v.kind {
+                    let owner = owner.clone();
+                    self.note_shadowed(&owner, member);
+                }
                 self.expr(v)?
             }
+            Construct(_, v, _) | Try(v) | Unary(_, v) | Return(Some(v)) => self.expr(v)?,
             // `Box[Int]` in `Box[Int].of(1)`, and the `P` of `id[P]`.
             Index(a, b) => {
                 if !self.written_type(a)? {

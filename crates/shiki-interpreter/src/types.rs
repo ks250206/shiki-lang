@@ -941,6 +941,8 @@ pub struct Globals<'a> {
     pub(crate) suffixed: HashSet<(usize, usize)>,
     /// The array literals that replaced uses of array consts (ADR 0168).
     pub(crate) constant_arrays: HashSet<Span>,
+    /// See [`Program::shadowed`].
+    pub(crate) shadowed: HashMap<Span, String>,
     /// The names of consts, which every use already replaced: an
     /// assignment to one is reported as such.
     pub(crate) consts: HashSet<String>,
@@ -1071,6 +1073,7 @@ impl<'a> Globals<'a> {
             layout,
             suffixed: program.suffixed.iter().map(|s| (s.file, s.end)).collect(),
             constant_arrays: program.constant_arrays.clone(),
+            shadowed: program.shadowed.iter().cloned().collect(),
             consts: program
                 .consts
                 .iter()

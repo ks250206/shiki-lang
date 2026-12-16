@@ -179,7 +179,9 @@ impl Checked<'_> {
         let mut refs: Vec<_> = self
             .definitions
             .iter()
-            .filter_map(|(site, target)| (*target == decl && *site != decl).then_some(*site))
+            .filter_map(|(site, target)| {
+                (*target == decl && *site != decl && !site.is_synthetic()).then_some(*site)
+            })
             .collect();
         refs.sort_unstable();
         refs
@@ -2085,6 +2087,19 @@ impl Checker<'_> {
     /// `std.stats.mean(...)` without an import fails on the root `std`.
     /// Name the module to import when the path starts with one.
     fn module_hint(&self, d: Diagnostic, expr: &Expr) -> Diagnostic {
+        // `path.join(a, b)` where a parameter `path` shadows the module
+        // alias `path` (#252).
+        if let ExprKind::Field(base, member) | ExprKind::Method(base, member, _) = &expr.kind
+            && let ExprKind::Var(n) = &base.kind
+            && let Some(note) = self.globals.shadowed.get(&n.span)
+            && [member.span, n.span, expr.span].contains(&d.span)
+        {
+            let separator = if d.message.ends_with('?') { " " } else { "; " };
+            return Diagnostic {
+                message: format!("{}{separator}{note}", d.message),
+                ..d
+            };
+        }
         let mut path = vec![];
         let mut root = expr;
         while let ExprKind::Field(base, n) | ExprKind::Method(base, n, _) = &root.kind {
