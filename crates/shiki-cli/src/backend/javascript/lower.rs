@@ -280,6 +280,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         ("regexOp(", include_str!("regex.mjs")),
         ("digestOp(", include_str!("digest.mjs")),
         ("tensorFactor(", include_str!("linalg.mjs")),
+        ("linearOp(", include_str!("linalg.mjs")),
     ] {
         if lower.module.code.contains(call) && !lower.module.code.contains(file) {
             lower.module.code.push_str(file);
@@ -3074,6 +3075,9 @@ impl Lower<'_> {
                         }
                         _ if name.starts_with("Regex.") => {
                             format!("regexOp({}, [{a}], {pos})", quote(name))
+                        }
+                        "Linear.solve" | "Linear.least_squares" | "Linear.svd" => {
+                            format!("linearOp({}, [{a}], {pos})", quote(name))
                         }
                         _ if name.starts_with("Hash.") || name.starts_with("Digest.") => {
                             self.bytes = true;

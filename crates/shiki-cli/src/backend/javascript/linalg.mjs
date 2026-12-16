@@ -283,3 +283,64 @@ function tensorFactor(v, op, span) {
   else value = tuple([tensor(dtype, [m, k], result[0]), tensor(dtype, [k], result[1]), tensor(dtype, [k, n], result[2])]);
   return variant("Ok", [value], span);
 }
+
+// The dense Linear.* primitives of standard/discrete.rs, with its input
+// checks and messages, on the factorizations above and science.mjs solve.
+const LINEAR_N = 262144;
+class LinearError extends Error {}
+function linearIndex(x) {
+  if (x < 0n || x > 18446744073709551615n) throw new LinearError("invalid size or index");
+  return Number(x);
+}
+function linearDimension(x) {
+  const n = linearIndex(x);
+  if (n < 1 || n > LINEAR_N) throw new LinearError(`expected 1..${LINEAR_N} rows or columns`);
+  return n;
+}
+function linearIndices(xs, max) {
+  if (xs.length > max) throw new LinearError("linear algebra input limit exceeded");
+  return Array.from(xs, linearIndex);
+}
+function linearValues(xs, max) {
+  if (xs.length > max) throw new LinearError("linear algebra input limit exceeded");
+  return Array.from(xs, x => {
+    if (!Number.isFinite(x)) throw new LinearError("non-finite linear algebra result");
+    return x;
+  });
+}
+function linearRun(name, args, span) {
+  if (name === "Linear.solve" || name === "Linear.least_squares") {
+    const shape = linearIndices(args[0], 2);
+    const rhs = linearIndices(args[2], 2);
+    if (shape.length !== 2) throw new LinearError("expected rank-two coefficient matrix");
+    const [m, n] = shape;
+    const count = rhs.length > 1 ? rhs[1] : 1;
+    const a = linearValues(args[1], LINEAR_N);
+    const b = linearValues(args[3], LINEAR_N);
+    if (n === 0 || count === 0 || m < n || (name === "Linear.solve" && m !== n)
+      || rhs[0] !== m || m * n !== a.length || m * count !== b.length) {
+      throw new LinearError("invalid matrix or right-hand side shape");
+    }
+    const out = solve({ dtype: "F64", shape: [m, n], data: a }, { shape: [m, count], data: b }, span);
+    return out.tag === "Ok" ? variant("Ok", [array(out.fields[0].data, span)], span) : out;
+  }
+  if (name === "Linear.svd") {
+    const m = linearDimension(args[0]);
+    const n = linearDimension(args[1]);
+    const a = linearValues(args[2], LINEAR_N);
+    if (m * n !== a.length) throw new LinearError("invalid matrix dimensions");
+    const out = tensorFactor({ dtype: "F64", shape: [m, n], data: a }, "svd", span);
+    if (out.tag !== "Ok") return out;
+    const parts = out.fields[0].fields.map(t => array(t.data, span));
+    return variant("Ok", [variant("@tuple", parts, span)], span);
+  }
+  throw new Error(`unsupported linear algebra primitive ${name}`);
+}
+function linearOp(name, args, span) {
+  try {
+    return linearRun(name, args, span);
+  } catch (e) {
+    if (e instanceof LinearError) return variant("Err", [e.message], span);
+    throw e;
+  }
+}

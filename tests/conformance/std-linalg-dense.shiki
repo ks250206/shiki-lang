@@ -1,0 +1,38 @@
+// The dense Linear primitives behind std.linalg and std.numpy (solve,
+// least squares, SVD) check their inputs and agree on every target.
+import std.linalg
+import std.numpy
+
+fn main() effects { Console } {
+  println(Linear.solve([2, 2], [4.0, 1.0, 2.0, 3.0], [2], [1.0, 2.0]))
+  println(Linear.solve([2, 2], [4.0, 1.0, 2.0, 3.0], [2, 2], [1.0, 2.0, 3.0, 4.0]))
+  println(Linear.solve([2, 2], [1.0, 2.0, 2.0, 4.0], [2], [1.0, 2.0]))
+  println(Linear.solve([3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3], [1.0, 2.0, 3.0]))
+  println(Linear.least_squares([3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3], [1.0, 2.0, 2.0]))
+  println(Linear.least_squares([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2], [1.0, 2.0]))
+  println(Linear.solve([2], [1.0], [1], [1.0]))
+  println(Linear.solve([2, 2, 2], [1.0], [1], [1.0]))
+  println(Linear.solve([-1, 2], [1.0], [1], [1.0]))
+  println(Linear.solve([1, 1], [1.0 / 0.0], [1], [1.0]))
+  println(Linear.solve([1, 1], [1.0e308], [1], [1.0e-308]))
+  println(Linear.solve([1, 1], [1.0e-308], [1], [1.0e308]))
+  println(Linear.solve([2, 2], [0.0, 0.0, 0.0, 0.0], [2], [1.0, 2.0]))
+  println(Linear.solve([2, 2], [1.0, 2.0, 3.0, 4.0], [2, 0], []))
+  println(Linear.solve([0, 0], [], [0], []))
+  println(Linear.svd(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))
+  println(Linear.svd(3, 1, [1.0, -2.0, 2.0]))
+  println(Linear.svd(0, 1, []))
+  println(Linear.svd(2, 2, [1.0]))
+  println(Linear.svd(-1, 2, [1.0]))
+  println(Linear.svd(1, 262145, [1.0]))
+  println(Linear.svd(2, 2, [0.0, 0.0, 0.0, 0.0]))
+  let m = linalg.from_rows([[1.0, 2.0], [3.0, 4.0], [5.0, 6.5]]).unwrap()
+  println(linalg.svd(m).map(fn(f: linalg.SvdFactor) { f.s }))
+  println(linalg.rank(m))
+  println(linalg.cond(m))
+  println(linalg.pinv(m).map(fn(p: linalg.Matrix) { p.to_string() }))
+  println(numpy.least_squares(numpy.array([1.0, 1.0, 1.0, 2.0, 1.0, 3.0], [3, 2]).unwrap(), numpy.array([1.0, 2.0, 2.0], [3]).unwrap()).map(fn(x: numpy.NDArray) { x.to_string() }))
+  let a = numpy.array([3.0, 1.0, 1.0, 2.0], [2, 2]).unwrap()
+  let b = numpy.array([9.0, 8.0], [2]).unwrap()
+  println(numpy.solve(a, b).map(fn(x: numpy.NDArray) { x.to_string() }))
+}

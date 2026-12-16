@@ -1,0 +1,76 @@
+// Typed TOML decoding and encoding (ADR 0144, ADR 0172) agree on every
+// target: numbers, strings, tables, arrays of tables, dates and errors.
+struct Pair { name: String, n: Int }
+struct Inner { x: Int, s: String }
+struct Doc { a: Option[Int], b: Option[F64], c: Option[String], d: Option[Array[Int]], e: Option[Inner], f: Option[Array[Inner]], g: Option[Bool] }
+struct Item { x: Int, s: String }
+struct Out { name: String, f: F64, g: F64, h: F64, b: Bool, xs: Array[Int], ys: Array[Item], inner: Item, m: Map[String, Array[Item]], e: Array[Array[Int]], o: Option[Int], t: (Int, String), q: String, emp: Array[Item], k: Map[String, Int] }
+fn main() effects { Console } {
+  decode_pairs()
+  decode_docs()
+  encode_values()
+  encode_text()
+}
+
+fn decode_pairs() effects { Console } {
+  for t in ["name = \"a\"\nn = 1\n", "name = a\nn = 1", "name = \"a\"\nn = 1\nn = 2", "name = \"a\nn = 1", "[name]\nn=1", "name = \"a\"\nn = 1979-05-27", "name = \"a\"\nn = nan", "name = \"a\"\nn = 9223372036854775808", "name = \"a\"\nn = 1.5", "name = \"\\q\"\nn=1", "n = 1\nname = { a = 1 }", "name = 'x' n = 1", "=1", "name = \"a\"\nn = 0x1F", "name = \"a\"\nn = +1_000", "name = \"a\"\nn = 1__0", "a.b = 1\na = 2", "name = \"a\"\nn = [1,2", "name = \"\"\"\nx\"\"\"\nn = 1", "name = \"a\"\nn = 1 # c", "x = {a=1,}\n", "x = {\na=1\n}\n", "name = \"\\e\\x41\"\nn=1", "t = 07:32\n"] {
+    let r: Result[Pair, String] = Toml.decode(t)
+    println(r)
+  }
+}
+
+fn decode_docs() effects { Console } {
+  let cases = [
+    "a = 0b101\nb = 1e3\nc = '''\nraw\\n'''",
+    "a = 0o17\nb = -0.0\nc = \"\"\"\\\n   x \\\n  y\"\"\"",
+    "a = 0xDEAD_beef\nb = 6.02e+23",
+    "a = 0XFF", "a = +0x1", "a = 0d12", "a = 0x", "a = 0b102", "a = 0o8",
+    "a = 00", "a = 01", "a = -01", "a = 1_", "a = _1", "a = 1__2", "a = 9_223_372_036_854_775_807",
+    "a = -9223372036854775808", "a = -9223372036854775809", "a = 18446744073709551616", "a = 340282366920938463463374607431768211456",
+    "a = 340282366920938463463374607431768211455",
+    "b = 1e400", "b = -inf", "b = +nan", "b = inf2", "b = 1.", "b = .5", "b = 1.e5", "b = 1e", "b = 01.5", "b = 0.5e05", "b = 1_000.0_1", "b = 1.5_",
+    "b = ++1", "b = -+1", "g = True", "g = tru", "g = false",
+    "c = 'a\tb'", "c = \"a\u{7f}\"", "c = 'it''s'", "c = \"\\u00e9\\U0001F600\"", "c = \"\\uD800\"", "c = \"\\u12\"", "c = \"\\x4\"",
+    "c = \"\"\"a\"\"\"\"", "c = '''a''''", "c = \"a\" # comment \u{1}", "c = \"x\"\r\n", "c = \"x\"\r", "c = abc'''", "c = abc\"",
+    "d = [1, 2,]", "d = [,1]", "d = [1 2]", "d = [1, = 2]", "d = [\n1, # c\n2\n]", "d = [1, {}]", "d = ]", "d = [}",
+    "e = { x = 1, s = 'q' }", "e = { x = 1 s = 'q' }", "e = { x = 1, x = 2 }", "e = { x = }", "e = { x }", "e = {x=1,,}", "e = { = 1}",
+    "e.x = 1\ne.s = 'a'", "[e]\nx = 1\ns = 'a'\n[e]\nx=2", "[e]\nx = 1\ns = 'a'\ne.y = 1", "e = 1\n[e]", "[e\nx=1",
+    "[[f]]\nx = 1\ns = 'a'\n[[f]]\nx = 2\ns = 'b'", "[[f]\nx=1", "f = []\n[[f]]", "[e.x]\n", "[ e ]\nx = 1\ns = \"t\"",
+    "[e]\nx = 1\ns = 'a'\n[e.sub]\nz=1", "a.b.c = 1", "e = { x = 1, s = 'a', y.z = 2 }",
+    "\"a\" = 1", "'a' = 1", "\"\"\"a\"\"\" = 1", "a b = 1", "a.\"b\".c = 2", "1979-05-27 = 1", "a = 1979-05-27T07:32:00Z", "a = 1979-13-01",
+    "a = 1979-02-30", "a = 07:32:00.123", "a = 7:32", "a = 1979-05-27T07:32:00+25:00", "a = 1979-05-27 07:32", "a = 1979-05-27x", "a = 25:00",
+    "", "# only comment", "\u{feff}a = 1", "a = 1\n= 2", "[]", "[[]]", ". = 1", "a. = 1", "a = 1 2", "a = \"x\" \"y\"", "{a = 1}",
+    "a = [[1, 2], [3]]", "a = 1\nb = 'x' c = 2",
+  ]
+  for t in cases {
+    let r: Result[Doc, String] = Toml.decode(t)
+    println(r)
+  }
+}
+
+fn encode_values() effects { Console } {
+  let m = Map.new().insert("a b", [Item { x: 1, s: "p" }]).insert("c", [])
+  let k = Map.new().insert("", 1).insert("é", 2).insert("a.b", 3).insert("-_", 4)
+  let v = Out { name: "a\"b\\c\nd\te'\u{7f}é\u{1}", f: 1.0, g: 1.5e300, h: -0.0, b: true, xs: [1, -2], ys: [Item { x: 1, s: "" }, Item { x: 2, s: "'" }], inner: Item { x: 3, s: "multi\nline" }, m: m, e: [[1], []], o: Some(5), t: (1, "z"), q: "it's", emp: [], k: k }
+  println(Toml.encode(v).unwrap())
+  println("----")
+  let w: Result[Out, String] = Toml.decode(Toml.encode(v).unwrap())
+  println(w.is_ok())
+  println(Toml.encode([1, 2]))
+  println(Toml.encode(1.0e-7))
+  println(Toml.encode(Map.new().insert("x", [1.0e-7, 1.0e16, 0.1, 100.0, 1.0e15, 12345678.9, -0.0])))
+}
+
+fn encode_text() effects { Console } {
+  for x in ["", "plain", "a b", "a:b/c.d", "it's", "say \"hi\"", "both ' and \"", "'''", "\"\"\"", "line1\nline2", "line1\nit's \"q\"", "tab\there", "back\\slash", "ctl\u{1}", "cr\r\nlf", "é ü", "\u{1F600}", "a\u{2028}b", "''", "x\n", "\n", "\"\"\"\n'''", "a\u{7f}", "\"\"", "''\n\"\"\"\"", "x'''y\n"] {
+    println(Toml.encode(Map.new().insert("k", x)).unwrap())
+  }
+  for key in ["", "a", "a-b_c", "1", "a b", "it's", "q\"", "both'\"", "é", "tab\t", "nl\n", "back\\"] {
+    println(Toml.encode(Map.new().insert(key, 1)).unwrap())
+  }
+  println(Toml.encode(Map.new().insert("a", Map.new().insert("b", Map.new().insert("c", 1)))).unwrap())
+  println(Toml.encode(Map.new().insert("a", Map.new().insert("b", Map.new().insert("z", 1).remove("z")))).unwrap())
+  println(Toml.encode(Map.new().insert("x", [1.0, 0.5, 1.0e20, 1.0e-20, 123456789012345680000.0, 5.0e-324])).unwrap())
+  println(Toml.encode(Map.new().insert("x", [[Map.new().insert("a", 1)]])).unwrap())
+  println(Toml.encode(Map.new().insert("x", [Map.new().insert("a", [Map.new().insert("b", 1)])])).unwrap())
+}
