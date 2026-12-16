@@ -1460,8 +1460,8 @@ fn native_scalars_preserve_checks_spans_order_and_array_copies() {
 fn unsupported_host_task_preserves_the_operation_span() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("main.shiki");
-    let src = r#"async fn main() effects { Async, Environment } {
-  let value = await Env.get("UNAVAILABLE")
+    let src = r#"async fn main() effects { Async, Console } {
+  let value = await Cli.read_line()
 }"#;
     fs::write(&path, src).unwrap();
     for target in ["native", "wasm"] {
@@ -1476,8 +1476,8 @@ fn unsupported_host_task_preserves_the_operation_span() {
         assert!(!out.status.success());
         let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
         assert_eq!(d["code"], "SHK-B001");
-        assert_eq!(d["span"]["startByte"], src.find("Env.get").unwrap());
-        assert!(d["message"].as_str().unwrap().contains("Env.get"));
+        assert_eq!(d["span"]["startByte"], src.find("Cli.read_line").unwrap());
+        assert!(d["message"].as_str().unwrap().contains("Cli.read_line"));
     }
 }
 
