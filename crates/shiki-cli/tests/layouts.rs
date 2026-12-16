@@ -204,3 +204,58 @@ pub fn measure(x: Int) -> Int { x + 1 }
     assert!(wit.contains("measure"), "{wit}");
     assert!(!wit.contains('@'), "{wit}");
 }
+
+/// Generated parameters and locals never collide with a source name:
+/// `import std.bytes` next to a packet, and aliases named like the locals
+/// of derived comparisons (#247).
+#[test]
+fn generated_code_is_hygienic_next_to_import_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"import std.bytes
+import std.math as other
+import std.text as c
+
+@bitfield(U8, msb0)
+pub struct Flags {
+  @bits(1) pub ack: Bool,
+  @bits(3) pub kind: U8,
+}
+
+@packet
+pub struct Header {
+  pub magic: U16Be,
+  pub flags: Flags,
+}
+
+@derive(Eq, Ord)
+enum Level { Low(Int), High(Int, Int) }
+
+@derive(Eq, Ord)
+struct Version { major: Int, minor: Int }
+
+fn main() effects { Console } {
+  let flags = Flags.try_from(true, 5u8).unwrap()
+  let header = Header { magic: 0x534Bu16, flags: flags }
+  println(bytes.hex(header.to_bytes()))
+  println(Header.from_bytes(header.to_bytes()).unwrap() == header)
+  println(Header.from_bytes([1]))
+  println(Flags.from_bits(flags.to_bits()).unwrap() == flags)
+  println(flags.with_kind(9u8))
+  println(Level.High(1, 2) < Level.High(1, 3))
+  println(Version { major: 1, minor: 2 } < Version { major: 1, minor: 10 })
+  println(other.pi() > 3.0)
+  println(c.to_snake_case("AbC"))
+}
+"#,
+    )
+    .unwrap();
+    let expected = "Ok(\"534bd0\")\ntrue\nErr(\"Header: expected 3 bytes, got 1\")\ntrue\n\
+                    Err(\"Flags.kind: value does not fit in 3 bits\")\ntrue\ntrue\ntrue\nab_c\n";
+    for target in ["interpreter", "js"] {
+        let (ok, out, err) = shiki(dir.path(), &["run", "main.shiki", "--target", target]);
+        assert!(ok, "{target}: {err}");
+        assert_eq!(out, expected, "{target}");
+    }
+}

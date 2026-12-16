@@ -225,6 +225,14 @@ pub(super) fn resolve(
     Ok(())
 }
 
+/// The parameters and locals of generated code. A user cannot spell a
+/// name that starts with `%`, so they never collide with a binding, a
+/// field or an import alias such as `import std.bytes` (#247). (A leading
+/// `@` would mark a hidden witness parameter.)
+const BYTES: &str = "%bytes";
+const BITS: &str = "%bits";
+const VALUE: &str = "%value";
+
 /// Generated free functions (`T@from_bits`, ...) and methods.
 type Generated = (Vec<Function>, Vec<Function>);
 
@@ -741,7 +749,7 @@ fn bitfield(
     // T.from_bits(bits) -> Result[T, String]
     let mut values = vec![];
     for s in slots {
-        let bits_var = g.var("bits", &backing_ty);
+        let bits_var = g.var(BITS, &backing_ty);
         let value = match s.ty {
             None => {
                 let m = g.fixed(b, 1u128 << s.shift);
@@ -770,7 +778,7 @@ fn bitfield(
     let built = g.record(&name, values, true);
     let mut body = g.ok(built, &me);
     if unused != 0 {
-        let bits_var = g.var("bits", &backing_ty);
+        let bits_var = g.var(BITS, &backing_ty);
         let m = g.fixed(b, unused);
         let masked = g.bin("&", bits_var, m, &backing_ty);
         let zero = g.fixed(b, 0);
@@ -781,7 +789,7 @@ fn bitfield(
     fns.push(g.function(
         format!("{}@from_bits", name.text),
         public,
-        vec![("bits", backing_ty.clone())],
+        vec![(BITS, backing_ty.clone())],
         &result,
         body,
     ));
@@ -794,7 +802,7 @@ fn bitfield(
         let mut values = vec![];
         for other in slots {
             let value = if other.name == s.name {
-                g.var("value", &ty)
+                g.var(VALUE, &ty)
             } else {
                 let this = g.var("self", &me);
                 g.field(&name.text, this, &other.name, &field_ty(other))
@@ -806,7 +814,7 @@ fn bitfield(
         if let Some(w) = s.ty
             && s.width < bits(w)
         {
-            let v = g.var("value", &ty);
+            let v = g.var(VALUE, &ty);
             let max = g.fixed(w, mask(s.width));
             let test = g.bin("<=", v, max, &T::Bool);
             let fail = g.fail(Bitfield::range_message(&name.text, s), &me);
@@ -815,7 +823,7 @@ fn bitfield(
         methods.push(g.function(
             format!("with_{}", s.name),
             public && field_public,
-            vec![("self", me.clone()), ("value", ty)],
+            vec![("self", me.clone()), (VALUE, ty)],
             &result,
             body,
         ));
@@ -826,7 +834,7 @@ fn bitfield(
         // to_bytes(self) -> Array[Int]
         let mut items = vec![];
         for k in 0..len {
-            let bits_var = g.var("bits", &backing_ty);
+            let bits_var = g.var(BITS, &backing_ty);
             let shift = 8 * if big { len - 1 - k } else { k } as u32;
             let shifted = if shift == 0 {
                 bits_var
@@ -845,7 +853,7 @@ fn bitfield(
         let array = g.e(ExprKind::Array(items), &T::Array);
         let this = g.var("self", &me);
         let value = g.method(this, "to_bits", vec![], &me, &backing_ty);
-        let binding = g.name("bits", &backing_ty.tag());
+        let binding = g.name(BITS, &backing_ty.tag());
         let body = g.e(
             ExprKind::Block(
                 vec![Statement::Let {
@@ -892,7 +900,7 @@ fn bitfield(
         fns.push(g.function(
             format!("{}@from_bytes", name.text),
             public,
-            vec![("bytes", T::Array)],
+            vec![(BYTES, T::Array)],
             &result,
             body,
         ));
@@ -912,7 +920,7 @@ fn bitfield(
 
 /// `bytes[k]`
 fn byte_at(g: &mut Gen<'_>, k: usize) -> Expr {
-    let bytes = g.var("bytes", &T::Array);
+    let bytes = g.var(BYTES, &T::Array);
     let index = g.int(k as i64);
     g.e(ExprKind::Index(Box::new(bytes), Box::new(index)), &T::Int)
 }
@@ -942,12 +950,12 @@ fn checked_bytes(g: &mut Gen<'_>, record: &str, len: usize, me: &T, decoded: Exp
         &result,
     );
     // `bytes.len() != len`, with the actual length in the message.
-    let bytes = g.var("bytes", &T::Array);
+    let bytes = g.var(BYTES, &T::Array);
     let actual = g.method(bytes, "len", vec![], &T::Array, &T::Int);
     let expected = g.int(len as i64);
     let wrong = g.bin("!=", actual, expected, &T::Bool);
     let prefix = g.string(format!("{record}: expected {len} bytes, got "));
-    let bytes = g.var("bytes", &T::Array);
+    let bytes = g.var(BYTES, &T::Array);
     let actual = g.method(bytes, "len", vec![], &T::Array, &T::Int);
     let actual = g.method(actual, "to_string", vec![], &T::Int, &T::Str);
     let message = g.bin("+", prefix, actual, &T::Str);
@@ -1222,7 +1230,7 @@ fn packet(
                 packed.expect("eight bytes")
             }
             Slot::Nested(nested, size) => {
-                let bytes = g.var("bytes", &T::Array);
+                let bytes = g.var(BYTES, &T::Array);
                 let lo = g.int(offset as i64);
                 let hi = g.int((offset + size) as i64);
                 let option = T::Option(Box::new(T::Array));
@@ -1249,7 +1257,7 @@ fn packet(
     fns.push(g.function(
         format!("{}@from_bytes", name.text),
         public,
-        vec![("bytes", T::Array)],
+        vec![(BYTES, T::Array)],
         &result,
         body,
     ));

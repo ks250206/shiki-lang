@@ -1220,7 +1220,7 @@ fn diagnostic_json(path: &str, d: &Diagnostic) -> serde_json::Value {
 /// (ADR 0132). A diagnostic without a source position has none.
 fn located_json(path: &str, source: &str, d: &Diagnostic) -> serde_json::Value {
     let mut value = diagnostic_json(path, d);
-    if !(source.is_empty() && d.span == Span::default()) {
+    if !(source.is_empty() && d.span == Span::default() || d.span.is_synthetic()) {
         let (line, column) = line_column(source, d.span.start);
         let (end_line, end_column) = line_column(source, d.span.end.max(d.span.start));
         value["line"] = json!(line);
@@ -1304,8 +1304,10 @@ fn report(path: &str, source: &str, mut d: Diagnostic, json: bool) -> ExitCode {
     }
     if json {
         eprintln!("{}", located_json(path, source, &d));
-    } else if source.is_empty() && d.span == Span::default() {
-        // A manifest, lock, policy or directory: no source position.
+    } else if source.is_empty() && d.span == Span::default() || d.span.is_synthetic() {
+        // A manifest, lock, policy or directory: no source position. Nor
+        // has generated code that no record claims (ADR 0108): a line
+        // past the end of the file would point at nothing (#247).
         eprintln!("{path}: error[{}]: {}", d.code, d.message);
     } else {
         let (line, column) = line_column(source, d.span.start);

@@ -449,7 +449,12 @@ impl Loader<'_> {
             local_counts: HashMap::new(),
             selected,
         };
-        scope.link(&mut p)?;
+        // An error in generated layout code (ADR 0108) is reported at the
+        // record that produced it, never past the end of the file (#247).
+        scope.link(&mut p).map_err(|mut d| {
+            d.span = p.origin(d.span);
+            d
+        })?;
         // The concrete return type of cli.parse determines its schema and
         // whether Environment is required. Export the intrinsic only from the
         // bundled source, even inside a package with a nonzero package ID.
