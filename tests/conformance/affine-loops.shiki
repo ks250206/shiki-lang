@@ -1,0 +1,62 @@
+// A loop updates an affine session through a `let mut` binding, and
+// copyable fields of an affine record are read without moving it (#255).
+newtype Authed = Unit
+
+affine struct Session[State] { id: Int, seq: Int, sent: Int }
+
+fn login(id: Int) -> Session[Authed] { Session { id: id, seq: 0, sent: 0 } }
+
+fn send(s: Session[Authed], msg: String) -> Result[(Session[Authed], Array[Int]), String] {
+  if msg == "bad" {
+    return Err(format("session {} refused message {}", s.id, s.seq))
+  }
+  let frame = [s.id, s.seq, msg.len()]
+  Ok((Session { seq: s.seq + 1, sent: s.sent + msg.len(), ..s }, frame))
+}
+
+fn send_batch(initial: Session[Authed], payloads: Array[String]) -> Result[(Session[Authed], Array[Array[Int]]), String] {
+  let mut s = initial
+  let mut frames = []
+  for msg in payloads {
+    let (next, frame) = send(s, msg)?
+    s = next
+    frames = frames.push(frame)
+  }
+  Ok((s, frames))
+}
+
+fn drain(initial: Session[Authed], limit: Int) -> Session[Authed] {
+  let mut s = initial
+  while s.seq < limit {
+    s = match send(s, "x") {
+      Ok((next, _)) => next,
+      Err(_) => return login(0),
+    }
+  }
+  s
+}
+
+fn close(s: Session[Authed]) -> Int { s.seq }
+
+fn main() effects { Console } {
+  let mut payloads = []
+  for i in 0..<10001 {
+    payloads = payloads.push(i.to_string())
+  }
+  match send_batch(login(7), payloads) {
+    Ok((s, frames)) => {
+      println(frames.len())
+      println(frames[10000])
+      println(s.sent)
+      println(close(s))
+    },
+    Err(e) => println(e),
+  }
+  match send_batch(login(8), ["a", "b", "bad", "c"]) {
+    Ok((s, _)) => println(close(s)),
+    Err(e) => println(e),
+  }
+  let s = drain(login(9), 5)
+  println(s.id + s.seq)
+  println(close(s))
+}
