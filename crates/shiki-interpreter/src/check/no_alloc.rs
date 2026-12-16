@@ -11,7 +11,8 @@
 //! functions none of which allocates locally does not allocate.
 use super::*;
 
-/// Scalar values live in registers or on the stack in every backend.
+/// Scalar values live in registers or on the stack in every backend. A
+/// physical quantity is one F64 with a compile-time unit (ADR 0209).
 fn scalar(ty: &Ty) -> bool {
     matches!(
         ty,
@@ -23,6 +24,7 @@ fn scalar(ty: &Ty) -> bool {
             | Ty::Never
             | Ty::Fixed(_)
             | Ty::Narrow(_)
+            | Ty::Numeric(Numeric::Quantity(_))
     )
 }
 
