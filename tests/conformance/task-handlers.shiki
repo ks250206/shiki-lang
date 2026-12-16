@@ -4,19 +4,19 @@ effect Rate() -> Int
 effect Tag() -> String
 
 async fn quote() -> Result[Int, String] effects { Async, Rate, Clock } {
-  let day = (await Clock.now_millis())?
+  let day = await Clock.now_millis()?
   Ok(day * Rate())
 }
 
 async fn napper(name: String) -> Result[String, String] effects { Async, Clock, Console } {
-  (await Task.sleep(5))?
+  await Task.sleep(5)?
   println("woke " + name)
-  let t = (await Clock.now_millis())?
+  let t = await Clock.now_millis()?
   Ok(name + " at " + t.to_string())
 }
 
 async fn real() -> Result[Bool, String] effects { Async, Clock } {
-  let t = (await Clock.now_millis())?
+  let t = await Clock.now_millis()?
   Ok(t > 1000000)
 }
 
@@ -25,7 +25,7 @@ async fn plain() -> Result[Int, String] effects { Async, Clock } {
 }
 
 async fn scaled(n: Int) -> Result[Int, String] effects { Async, Rate, Clock } {
-  let t = (await Clock.now_millis())?
+  let t = await Clock.now_millis()?
   Ok(n * Rate() + t)
 }
 

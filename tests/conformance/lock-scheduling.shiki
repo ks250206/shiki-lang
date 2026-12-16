@@ -14,12 +14,12 @@ async fn note(log: Channel[Int], id: Int) -> Result[Unit, String] effects { Asyn
 
 // Asks for the lock after `delay` ms, then records `id`.
 async fn queued(m: Mutex, log: Channel[Int], delay: Int, id: Int) -> Result[Result[Unit, String], String] effects { Async, Clock } {
-  (await Task.sleep(delay))?
+  await Task.sleep(delay)?
   await Mutex.with(m, note(log, id))
 }
 
 async fn twice(m: Mutex, log: Channel[Int]) -> Result[Unit, String] effects { Async, Clock } {
-  (await Mutex.with(m, Task.sleep(40)))??
+  await Mutex.with(m, Task.sleep(40))??
   (await Mutex.with(m, note(log, 1)))?
 }
 
@@ -33,12 +33,12 @@ async fn done() -> Result[Unit, String] effects { Async } {
 }
 
 async fn later(m: Mutex, delay: Int) -> Result[Result[Unit, String], String] effects { Async, Clock } {
-  (await Task.sleep(delay))?
+  await Task.sleep(delay)?
   await Mutex.with(m, done())
 }
 
 async fn nap(ms: Int) -> Result[Result[Unit, String], String] effects { Async, Clock } {
-  (await Task.sleep(ms))?
+  await Task.sleep(ms)?
   Ok(Ok(()))
 }
 
@@ -56,8 +56,8 @@ async fn busy(gate: Semaphore, inside: Atomic[Int], most: Atomic[Int]) -> Result
 }
 
 async fn measure(inside: Atomic[Int], most: Atomic[Int]) -> Result[Int, String] effects { Async, Clock } {
-  let now = (await Atomic.fetch_add(inside, 1))? + 1
-  let seen = (await Atomic.load(most))?
+  let now = await Atomic.fetch_add(inside, 1)? + 1
+  let seen = await Atomic.load(most)?
   if now > seen {
     let _ = await Atomic.compare_exchange(most, seen, now)
   }
@@ -69,7 +69,7 @@ async fn measure(inside: Atomic[Int], most: Atomic[Int]) -> Result[Int, String] 
 async fn drain(log: Channel[Int], n: Int) -> Result[Array[Int], String] effects { Async } {
   let mut out = []
   for i in 0..<n {
-    match (await Channel.recv(log))? {
+    match await Channel.recv(log)? {
       Some(v) => { out = out.push(v) },
       None => break,
     }
@@ -78,8 +78,8 @@ async fn drain(log: Channel[Int], n: Int) -> Result[Array[Int], String] effects 
 }
 
 async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
-  let m = (await Mutex.new())?
-  let log = (await Channel.new[Int](16))?
+  let m = await Mutex.new()?
+  let log = await Channel.new[Int](16)?
   // Waiters take the lock in the order they asked, not in argument order.
   println(await Task.join(hold(m, 200), queued(m, log, 120, 3), queued(m, log, 80, 2), queued(m, log, 40, 1)))
   println(await drain(log, 3))
@@ -93,21 +93,21 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
   println(await Task.zip(bounded(m), later(m, 10)))
   println(await Task.timeout(500, Mutex.with(m, done())))
   // Never more tasks inside than permits.
-  let gate = (await Semaphore.new(2))?
-  let inside = (await Atomic.new(0))?
-  let most = (await Atomic.new(0))?
+  let gate = await Semaphore.new(2)?
+  let inside = await Atomic.new(0)?
+  let most = await Atomic.new(0)?
   let counts = await Task.all([1, 2, 3, 4, 5, 6], 6, fn(i: Int) { busy(gate, inside, most) })
   println(counts.len())
-  println((await Atomic.load(most))? <= 2)
+  println(await Atomic.load(most)? <= 2)
   println(await Atomic.load(inside))
   // Mutex state and channels share one ownership graph.
-  let pipe = (await Channel.new[Node](1))?
-  let cell = (await Mutex.new(Node.Pipe(pipe)))?
+  let pipe = await Channel.new[Node](1)?
+  let cell = await Mutex.new(Node.Pipe(pipe))?
   println(await Channel.send(pipe, Node.Lock(cell)))
   println(await Channel.send(pipe, Node.Leaf))
   println(await Mutex.with(cell, fn(n: Node) { (Node.Leaf, ()) }))
   println(await Channel.recv(pipe))
-  let mut chain = (await Mutex.new(Node.Leaf))?
+  let mut chain = await Mutex.new(Node.Leaf)?
   let mut made = 0
   for i in 0..<80 {
     match await Mutex.new(Node.Lock(chain)) {
