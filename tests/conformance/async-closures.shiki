@@ -10,7 +10,7 @@ async fn twice(f: async fn(Int) -> Int effects { Async }, n: Int) -> Int effects
 }
 
 async fn checked(f: async fn(Int) -> Result[Int, String] effects { Async, Console }, n: Int) -> Result[Int, String] effects { Async, Console } {
-  let value = (await f(n))?
+  let value = await f(n)?
   Ok(value * 2)
 }
 
@@ -28,9 +28,9 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
   println(await twice(add, 1))
   println(await twice(async fn(x: Int) -> Int effects { Async } { await square(x) }, 3))
 
-  let counter = (await Atomic.new(0))?
+  let counter = await Atomic.new(0)?
   let clamp = async fn(n: Int) -> Result[Int, String] effects { Async, Console } {
-    let _ = (await Atomic.fetch_add(counter, 1))?
+    let _ = await Atomic.fetch_add(counter, 1)?
     if n < limits.low {
       return Err("below " + limits.low.to_string())
     }
@@ -53,7 +53,7 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
   }
   println(await Task.zip(delayed(1, 20), delayed(2, 1)))
   println(await Task.timeout(1000, delayed(3, 1)))
-  println((await Atomic.load(counter))?)
+  println(await Atomic.load(counter)?)
 
   // A nested async fn sees no local of main; it can call itself.
   println(await countdown(3))

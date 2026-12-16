@@ -16,8 +16,8 @@ impl Store {
   }
 
   async fn both(self: Self, a: Int, b: Int) -> Result[String, String] effects { Async } {
-    let first = (await self.find(a))?
-    let second = (await self.find(b))?
+    let first = await self.find(a)?
+    let second = await self.find(b)?
     Ok(first + second)
   }
 }

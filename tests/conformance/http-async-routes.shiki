@@ -25,12 +25,12 @@ async fn missing(req: http.Request) -> Result[http.Response, String] effects { A
 
 async fn main() -> Result[Unit, String] effects { Async, Console } {
   let config = Config { prefix: "/api", token: "secret" }
-  let hits = (await Atomic.new(0))?
+  let hits = await Atomic.new(0)?
   let writes = async fn(req: http.Request) -> Result[http.Response, String] effects { Async } {
     await http.route_async(req, "POST", config.prefix + "/notes", create, missing)
   }
   let app = async fn(req: http.Request) -> Result[http.Response, String] effects { Async, Console } {
-    let _ = (await Atomic.fetch_add(hits, 1))?
+    let _ = await Atomic.fetch_add(hits, 1)?
     await http.route_async(req, "GET", config.prefix + "/notes", list, writes)
   }
   let auth = async fn(req: http.Request) -> Result[http.Request, http.Response] effects { Async } {
@@ -56,8 +56,8 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
       Err(reason) => println("failed: " + reason),
     }
   }
-  let plain = (await http.wrap_async(http.get("/api/notes"), http.proceed, app, http.unchanged))?
+  let plain = await http.wrap_async(http.get("/api/notes"), http.proceed, app, http.unchanged)?
   println(plain.status)
-  println((await Atomic.load(hits))?)
+  println(await Atomic.load(hits)?)
   Ok(())
 }
