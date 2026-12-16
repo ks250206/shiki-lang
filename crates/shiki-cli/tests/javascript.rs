@@ -502,6 +502,7 @@ fn compare_execution_and_trap_spans() {
         "codecs",
         "generic-codecs",
         "lossless-conversions",
+        "map-set-from",
         "csv",
         "csv-serde",
         "std-toml-codecs",

@@ -1386,7 +1386,8 @@ impl Lower<'_> {
                         format!("basics::char_from_int(({args})[0].integer(),{s:?})?")
                     }
                     "Array.filled" | "Array.from_fn" | "Int.parse_radix" | "F64.from_bits"
-                    | "panic" | "todo" | "unreachable"
+                    | "Map.from" | "Set.from" | "SortedMap.from" | "SortedSet.from" | "panic"
+                    | "todo" | "unreachable"
                         if !self.reference(id) =>
                     {
                         format!(

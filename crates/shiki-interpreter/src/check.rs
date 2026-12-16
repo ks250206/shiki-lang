@@ -4512,6 +4512,30 @@ impl Checker<'_> {
                 Ty::Set(Box::new(key))
             });
         }
+        // `Map.from([(k, v), ...])` and `Set.from([x, ...])`: the later of
+        // two equal keys wins (ADR 0208).
+        if matches!(
+            name.text.as_str(),
+            "Map.from" | "Set.from" | "SortedMap.from" | "SortedSet.from"
+        ) {
+            arity(name, 1, args.len())?;
+            let key = self.inf.fresh();
+            self.keys
+                .push((name.span, key.clone(), name.text.starts_with("Sorted")));
+            let (item, result) = if name.text.ends_with("Map.from") {
+                let value = self.inf.fresh();
+                (
+                    Ty::Named(TUPLE.into(), vec![key.clone(), value.clone()]),
+                    Ty::Map(Box::new(key), Box::new(value)),
+                )
+            } else {
+                (key.clone(), Ty::Set(Box::new(key)))
+            };
+            if self.expect(&args[0], &Ty::Array(Box::new(item)))? == Ty::Never {
+                return Ok(Ty::Never);
+            }
+            return Ok(result);
+        }
         if matches!(
             name.text.as_str(),
             "EnumSet.empty" | "EnumSet.all" | "EnumSet.single" | "EnumSet.from_array"

@@ -1,0 +1,20 @@
+// Map.from and Set.from build collections from arrays; the later of two
+// equal keys wins (ADR 0208).
+@derive(Eq, Hash)
+enum Color { Red, Green }
+
+const PRIMES: Array[Int] = [2, 3, 5, 7]
+
+fn main() effects { Console } {
+  let prices = Map.from([("apple", 3), ("pear", 5), ("apple", 4)])
+  println(prices)
+  println(prices.get("apple"))
+  let tags = Set.from(["b", "a", "b"])
+  println((tags, tags.contains("a")))
+  let empty: Map[Int, String] = Map.from([])
+  println(empty.len())
+  println(Map.from([(1, [1, 2]), (2, [])]))
+  println(Map.from([(Color.Green, 1), (Color.Red, 2)]))
+  println(SortedSet.from(PRIMES).contains(5))
+  println(SortedMap.from([((2, 'b'), true), ((1, 'a'), false)]))
+}

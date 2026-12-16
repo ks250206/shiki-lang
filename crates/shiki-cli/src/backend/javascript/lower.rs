@@ -3363,6 +3363,8 @@ impl Lower<'_> {
                         }
                         "Map.new" | "SortedMap.new" => format!("aggregate(new Map(), [], {pos})"),
                         "Set.new" | "SortedSet.new" => format!("aggregate(new Set(), [], {pos})"),
+                        "Map.from" | "SortedMap.from" => format!("mapFromPairs([{a}][0], {pos})"),
+                        "Set.from" | "SortedSet.from" => format!("setFromItems([{a}][0], {pos})"),
                         "EnumSet.empty" | "EnumSet.all" | "EnumSet.single"
                         | "EnumSet.from_array" | "EnumMap.filled" | "EnumMap.from_fn" => {
                             let (enum_name, variants) = self

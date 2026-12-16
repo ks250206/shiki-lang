@@ -1022,3 +1022,40 @@ fn main() effects { Console } {
         );
     }
 }
+
+#[test]
+fn map_and_set_from_arrays() {
+    let out = output(
+        r#"
+@derive(Eq, Hash)
+struct Id { n: Int }
+
+fn main() effects { Console } {
+  let prices = Map.from([("apple", 3), ("pear", 5), ("apple", 4)])
+  let tags = Set.from(["b", "a", "b"])
+  let ids = Map.from([(Id { n: 2 }, "two"), (Id { n: 1 }, "one")])
+  let empty: Set[Int] = Set.from([])
+  println((prices, tags, ids.get(Id { n: 1 }), empty.len()))
+}
+"#,
+    );
+    assert_eq!(
+        out,
+        "(Map{\"apple\": 4, \"pear\": 5}, Set{\"a\", \"b\"}, Some(\"one\"), 0)\n"
+    );
+    reject(
+        "fn main() { let m = Map.from([(1.5, 1)]) }\n",
+        "SHK-T008",
+        "found F64",
+    );
+    reject(
+        "fn main() { let m = Map.from([1, 2]) }\n",
+        "SHK-T001",
+        "expected (_, _), found Int",
+    );
+    reject(
+        "fn main() { let s = Set.from([1], [2]) }\n",
+        "SHK-T002",
+        "'Set.from' expects 1 argument(s), found 2",
+    );
+}

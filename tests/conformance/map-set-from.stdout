@@ -1,0 +1,8 @@
+Map{"apple": 4, "pear": 5}
+Some(4)
+(Set{"a", "b"}, true)
+0
+Map{1: [1, 2], 2: []}
+Map{Green: 1, Red: 2}
+true
+Map{(1, 'a'): false, (2, 'b'): true}

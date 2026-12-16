@@ -5195,6 +5195,7 @@ impl<'a> Parser<'a> {
                     && matches!(
                         (name.text.as_str(), self.next_text()),
                         ("Map" | "Set" | "SortedMap" | "SortedSet" | "Deque", "new")
+                            | ("Map" | "Set" | "SortedMap" | "SortedSet", "from")
                             | ("EnumSet", "empty" | "all" | "single" | "from_array")
                             | ("EnumMap", "from_fn" | "filled")
                             | ("Char", "from_int")
