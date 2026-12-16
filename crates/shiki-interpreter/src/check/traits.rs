@@ -1549,6 +1549,21 @@ impl Checker<'_> {
         hint: Option<&Ty>,
         here: Option<(usize, Span)>,
     ) -> Fallible<Ty> {
+        if let Some(sig) = self.globals.functions.get(&n.text)
+            && !self
+                .globals
+                .item_visible(sig.exported, sig.function.name.span, n.span)
+        {
+            let shown = n
+                .text
+                .rsplit_once('#')
+                .map_or(n.text.as_str(), |(_, cname)| cname);
+            return Err(Diagnostic::new(
+                "SHK-N004",
+                n.span,
+                format!("associated constant '{shown}' is private"),
+            ));
+        }
         let span = here.map_or(n.span, |(_, s)| s);
         let callee = Callee {
             name: n.clone(),

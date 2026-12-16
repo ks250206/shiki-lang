@@ -709,6 +709,14 @@ pub(pkg) fn helper(n: Int) -> Int { n + MAGIC }
 
 pub(pkg) macro twice(x: Int) -> Int { x + x }
 
+pub(pkg) trait PkgLimit {
+  const PKG_CAP: Int
+}
+
+trait SecretLimit {
+  const SECRET_CAP: Int
+}
+
 pub struct PublicBox {
   pub label: String,
   pub(pkg) inner: Int,
@@ -717,6 +725,14 @@ pub struct PublicBox {
 impl PublicBox {
   pub fn new(label: String, inner: Int) -> PublicBox { PublicBox { label, inner } }
   pub(pkg) fn raw(self: Self) -> Int { self.inner }
+}
+
+impl PkgLimit for PublicBox {
+  const PKG_CAP: Int = 77
+}
+
+impl SecretLimit for PublicBox {
+  const SECRET_CAP: Int = 99
 }
 
 pub fn api(n: Int) -> Int { helper(n) }
@@ -733,13 +749,21 @@ fn main() effects { Console } {
   let t = internal.Token.make(10)
   let b = internal.PublicBox.new("hi", 7)
   let m = internal.Mode.Fast
-  println((internal.MAGIC, internal.helper(1), t.value, t.peek(), show_tag(t), t.tag(), internal.twice!(5), b.inner, b.raw(), m))
+  println((internal.MAGIC, internal.helper(1), t.value, t.peek(), show_tag(t), t.tag(), internal.twice!(5), b.inner, b.raw(), internal.PublicBox.PKG_CAP, m))
 }
 "#;
     assert_eq!(
         run(sibling_entry, &[("internal", internal)]).unwrap(),
-        "(42, 43, 10, 11, \"tok:10\", \"tok:10\", 10, 7, 7, Fast)\n"
+        "(42, 43, 10, 11, \"tok:10\", \"tok:10\", 10, 7, 7, 77, Fast)\n"
     );
+
+    // Private trait associated constant on a public struct stays private to sibling modules.
+    let priv_trait_const = run(
+        "import internal\nfn main() { let _ = internal.PublicBox.SECRET_CAP }\n",
+        &[("internal", internal)],
+    )
+    .unwrap_err();
+    assert_eq!(priv_trait_const.code, "SHK-N004");
 
     // Private field on a pub(pkg) struct is still private to sibling modules.
     let priv_field = run(
@@ -803,6 +827,8 @@ fn main() effects { Console } {
         "import dep\nfn main() { let _ = dep.Token.make(1) }\n",
         "import dep\nfn main() { let b = dep.PublicBox.new(\"x\", 1)\nlet _ = b.inner }\n",
         "import dep\nfn main() { let b = dep.PublicBox.new(\"x\", 1)\nlet _ = b.raw() }\n",
+        "import dep\nfn main() { let _ = dep.PublicBox.PKG_CAP }\n",
+        "import dep\nfn main() { let _ = dep.PublicBox.SECRET_CAP }\n",
         "import dep\nfn main() { let _ = dep.twice!(5) }\n",
         "import dep.{twice}\nfn main() { let _ = twice!(5) }\n",
     ] {
