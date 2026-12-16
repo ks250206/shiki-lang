@@ -3321,6 +3321,13 @@ impl Checker<'_> {
             return Err(expected());
         }
         let fallible = |ty| Ty::Result(Box::new(ty), Box::new(Str));
+        // Native programs link file access only when they use it (ADR 0183).
+        if n.text.starts_with("Fs.")
+            && effects::substitutions(&n.text).is_none()
+            && !self.globals.functions.contains_key(&n.text)
+        {
+            self.runtime.insert("files");
+        }
         if let Some(sig) = self.globals.functions.get(&n.text) {
             if !sig.function.asynchronous {
                 return Err(expected());

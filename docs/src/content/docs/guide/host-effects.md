@@ -65,7 +65,7 @@ fn main() effects { Console } {
 
 `update` が外側の `Lookup` を使うため、`cart` にも `Lookup` が残ります。これを省くと `SHK-E001` です。ハンドラー自身が画面に出力するなら `Console` も必要です。[多相エフェクト](../effects/)の行変数に独自の操作も入れられます。
 
-ここまでの同期の操作とハンドラーは、`--target native`・`wasm`・`js` でもインタプリタと同じ結果になります（[ADR 0154](https://github.com/ks250206/shiki-lang/blob/main/specification/0154-user-effects-on-every-backend.md)）。次の節のタスクを囲むハンドラーとホスト操作の差し替えはインタプリタだけで動き、ほかのターゲットでは `SHK-B001` になります。
+ここまでの同期の操作とハンドラーは、`--target native`・`wasm`・`js` でもインタプリタと同じ結果になります（[ADR 0154](https://github.com/ks250206/shiki-lang/blob/main/specification/0154-user-effects-on-every-backend.md)）。次の節のタスクを囲むハンドラーとホスト操作の差し替えは、インタプリタと `--target native`・`wasm` で同じ結果になります（[ADR 0183](https://github.com/ks250206/shiki-lang/blob/main/specification/0183-aot-files-and-task-handlers.md)）。ネイティブと WASI に実装のない `Uuid.v4`・`Random.bytes`・`Http.get`・`Http.request`（WASI では `Fs` の操作も）は、`Http.handle(Http.get(...), get)` のようにハンドラーが囲むタスクの式に直接書いたときだけ使え、囲まれた非同期関数の中で呼ぶと `SHK-B001` になります。`Db.handle`、`--target js`、Playground では従来どおり `SHK-B001` です。
 
 ## 非同期の処理に決まった値を渡す
 

@@ -52,6 +52,7 @@ fn differential_execution() {
     cases.push(root.join("examples/traits.shiki"));
     cases.push(root.join("examples/type_system.shiki"));
     cases.push(root.join("examples/effects.shiki"));
+    cases.push(root.join("examples/host-effects.shiki"));
     cases.push(root.join("examples/generator.shiki"));
     cases.push(root.join("examples/portable_async.shiki"));
     cases.push(root.join("examples/collections.shiki"));
@@ -1479,7 +1480,8 @@ fn unsupported_host_task_preserves_the_operation_span() {
 }
 
 /// ADR 0081: compiled targets have no policy, process or signals, so the
-/// system operations fail closed before any toolchain runs.
+/// system operations fail closed before any toolchain runs. WASI modules
+/// also have no file host (ADR 0183).
 #[test]
 fn system_operations_fail_closed_on_compiled_targets() {
     let dir = tempdir().unwrap();
@@ -1504,7 +1506,13 @@ fn system_operations_fail_closed_on_compiled_targets() {
         };
         fs::write(&path, &src).unwrap();
         let op = call.split('(').next().unwrap();
-        for target in ["native", "wasm"] {
+        // Native programs take file grants from `--policy` (ADR 0183).
+        let targets: &[&str] = if op.starts_with("Fs.") {
+            &["wasm"]
+        } else {
+            &["native", "wasm"]
+        };
+        for &target in targets {
             let out = cli(&[
                 "build",
                 path.to_str().unwrap(),
@@ -2214,4 +2222,98 @@ fn main() effects { Console } {
         "{}",
         String::from_utf8_lossy(&native.stderr)
     );
+}
+
+/// Native programs reach files through the interpreter's file host:
+/// the same policy keys, sandbox checks and error texts (ADR 0183).
+#[test]
+#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
+fn native_file_access_matches_the_interpreter() {
+    let program = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/files.shiki");
+    let listing = |dir: &Path| {
+        let mut names = Vec::new();
+        for entry in walk(dir) {
+            names.push(entry.strip_prefix(dir).unwrap().display().to_string());
+        }
+        names.sort();
+        names
+    };
+    let run = |target: &str, policy: &str| {
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join("root")).unwrap();
+        let file = dir.path().join("policy.json");
+        fs::write(&file, policy).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .args(["run", program, "--target", target, "--policy"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        (out, listing(dir.path()))
+    };
+    let unified =
+        r#"{"files": {"root": "root", "allow": ["read", "create", "modify"], "temp": "tmp"}}"#;
+    for policy in [unified, r#"{"read_root": "root"}"#, "{}"] {
+        let (reference, before) = run("interpreter", policy);
+        let (native, after) = run("native", policy);
+        assert_eq!(
+            String::from_utf8_lossy(&native.stdout),
+            String::from_utf8_lossy(&reference.stdout),
+            "{policy}: {}",
+            String::from_utf8_lossy(&native.stderr)
+        );
+        assert_eq!(native.stderr, reference.stderr, "{policy}");
+        assert_eq!(native.status.code(), reference.status.code(), "{policy}");
+        // Temporary entries are removed when the program ends.
+        assert_eq!(after, before, "{policy}");
+    }
+    let (reference, _) = run("interpreter", unified);
+    let text = String::from_utf8_lossy(&reference.stdout);
+    assert!(
+        text.contains("Err(\"cannot modify the granted root\")"),
+        "{text}"
+    );
+
+    // Interpreter-only keys are refused instead of silently ignored.
+    let (out, _) = run("native", r#"{"network": ["127.0.0.1:80"]}"#);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("SHK-I005"), "{stderr}");
+    assert!(stderr.contains("not network"), "{stderr}");
+
+    // WASI programs and file streams stay with the interpreter.
+    let dir = tempdir().unwrap();
+    let wasm = cli(&["run", program, "--target", "wasm"]);
+    assert!(!wasm.status.success());
+    let stderr = String::from_utf8_lossy(&wasm.stderr);
+    assert!(
+        stderr.contains(
+            "error[SHK-B001]: Fs.write_text requires the native interpreter or --target native"
+        ),
+        "{stderr}"
+    );
+    let reader = dir.path().join("reader.shiki");
+    fs::write(
+        &reader,
+        "async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {\n  let reader = (await Fs.open_reader(\"a\"))?\n  println(await Io.read_line(reader))\n  Ok(())\n}\n",
+    )
+    .unwrap();
+    let native = cli(&["run", reader.to_str().unwrap(), "--target", "native"]);
+    let stderr = String::from_utf8_lossy(&native.stderr);
+    assert!(
+        stderr.contains("error[SHK-B001]: Fs.open_reader requires the native interpreter"),
+        "{stderr}"
+    );
+}
+
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(walk(&path));
+        }
+        found.push(path);
+    }
+    found
 }

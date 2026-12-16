@@ -402,6 +402,34 @@ fn source_table(sources: &[(String, String)]) -> String {
 /// `shiki run` maps byte offsets itself, for `--format json` as well.
 const RAW_SPANS: &str = "SHIKI_RUNTIME_SPANS";
 
+/// Check a policy for `shiki run --target native`: the interpreter's own
+/// validation, and only the fields of file access (ADR 0183).
+pub fn native_policy(path: &str) -> Result<(), String> {
+    const FIELDS: [&str; 5] = [
+        "files",
+        "read_root",
+        "create_root",
+        "modify_root",
+        "file_limit",
+    ];
+    let what = if Path::new(path).is_file() {
+        "invalid policy"
+    } else {
+        "cannot read policy"
+    };
+    shiki_interpreter::Policy::load(path).map_err(|e| format!("{what}: {e}"))?;
+    let bytes = fs::read(path).map_err(|e| format!("{what}: {e}"))?;
+    let policy: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&bytes).map_err(|e| format!("{what}: {e}"))?;
+    match policy.keys().find(|key| !FIELDS.contains(&key.as_str())) {
+        Some(key) => Err(format!(
+            "invalid policy: native programs take only files, read_root, create_root, modify_root and file_limit, not {key}"
+        )),
+        None => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn compile(
     checked: &Checked<'_>,
     sources: &[(String, String)],
@@ -410,6 +438,7 @@ pub fn compile(
     output: Option<&str>,
     input: &Path,
     json: bool,
+    policy: Option<&str>,
 ) -> Fallible<()> {
     let suffix = match target {
         "native" => std::env::consts::EXE_EXTENSION,
@@ -427,13 +456,21 @@ pub fn compile(
     // program fits it, with the same optimization level. A WASM module uses
     // the same direct path (ADR 0155).
     let table = source_table(sources);
-    let (code, optimize) = checked.lower_native_located(&table)?;
+    let (code, optimize) = if target == "wasm" {
+        checked.lower_wasm_located(&table)?
+    } else {
+        checked.lower_native_located(&table)?
+    };
     let optimization = if optimize {
         "-Copt-level=2"
     } else {
         "-Copt-level=0"
     };
-    let features = checked.runtime_features();
+    let mut features = checked.runtime_features();
+    if target == "wasm" {
+        // WASI modules have no file host (ADR 0183).
+        features.retain(|&f| f != "files");
+    }
     let path = output.map_or_else(|| input.with_extension(suffix), Into::into);
     if !run
         && (path == input
@@ -474,6 +511,10 @@ pub fn compile(
         } else {
             let mut command = Command::new(&binary);
             command.env(RAW_SPANS, "bytes");
+            if let Some(policy) = policy {
+                let path = std::path::absolute(policy).map_err(io)?;
+                command.arg("--policy").arg(path).arg("--");
+            }
             command
         };
         run_child(&mut runner, target)?;

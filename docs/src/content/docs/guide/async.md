@@ -42,7 +42,7 @@ shiki run examples/portable_async.shiki --target wasm
 
 ## CLI でデータベースを使う
 
-次の例は [CLI](../start/) の標準インタプリタで実行します。ファイル、データベース、ネットワークなどの外部アクセスはネイティブと WASI の生成コードや Playground では利用できません。未対応の操作には、呼び出し位置を示す `SHK-B001` が出ます。
+次の例は [CLI](../start/) の標準インタプリタで実行します。データベースやネットワークなどの外部アクセスはネイティブと WASI の生成コードや Playground では利用できません。ファイルはネイティブの生成コードだけで使えます（[ADR 0183](https://github.com/ks250206/shiki-lang/blob/main/specification/0183-aot-files-and-task-handlers.md)）。未対応の操作には、呼び出し位置を示す `SHK-B001` が出ます。
 
 ```shiki title="examples/async.shiki"
 async fn square(n: Int) -> Int effects { Async } {

@@ -1,0 +1,85 @@
+// Handlers that enclose a task (ADR 0183): user effects, Clock.handle and
+// the host substitutions agree on the interpreter, native and WASI builds.
+effect Rate() -> Int
+effect Tag() -> String
+
+async fn quote() -> Result[Int, String] effects { Async, Rate, Clock } {
+  let day = (await Clock.now_millis())?
+  Ok(day * Rate())
+}
+
+async fn napper(name: String) -> Result[String, String] effects { Async, Clock, Console } {
+  (await Task.sleep(5))?
+  println("woke " + name)
+  let t = (await Clock.now_millis())?
+  Ok(name + " at " + t.to_string())
+}
+
+async fn real() -> Result[Bool, String] effects { Async, Clock } {
+  let t = (await Clock.now_millis())?
+  Ok(t > 1000000)
+}
+
+async fn plain() -> Result[Int, String] effects { Async, Clock } {
+  await Clock.now_millis()
+}
+
+async fn scaled(n: Int) -> Result[Int, String] effects { Async, Rate, Clock } {
+  let t = (await Clock.now_millis())?
+  Ok(n * Rate() + t)
+}
+
+async fn stock(name: String) -> Result[String, String] effects { Async, Tag } {
+  Ok(name + Tag())
+}
+
+fn now() -> Result[Int, String] { Ok(4) }
+fn nanos() -> Result[Int, String] { Ok(0) }
+fn sleep(ms: Int) -> Result[Unit, String] { Ok(()) }
+fn later() -> Result[Int, String] { Ok(99) }
+fn broken(ms: Int) -> Result[Unit, String] { Err("no sleep " + ms.to_string()) }
+
+fn get(address: String, path: String) -> Result[String, String] {
+  if path == "/menu" { Ok("tea") } else { Err("not found") }
+}
+
+fn uuid() -> Result[String, String] { Ok("00000000-0000-4000-8000-000000000001") }
+fn bytes(n: Int) -> Result[Array[Int], String] { Ok(Array.filled(n, 7)) }
+fn short(n: Int) -> Result[Array[Int], String] { Ok([1]) }
+
+fn fake(address: String, method: String, path: String, headers: Array[(String, String)], body: Array[Int]) -> Result[(Int, Array[(String, String)], Array[Int]), String] {
+  Ok((404, [("x-tag", method + path)], body))
+}
+
+async fn main() effects { Async, Console, Clock } {
+  let rate = 25
+  let result = await Rate.handle(
+    Clock.handle(Task.join(quote(), quote()), now, nanos, sleep),
+    fn() { rate }
+  )
+  println(result)
+  // A handled task and an unhandled one interleave.
+  println(await Task.zip(Clock.handle(napper("fake"), later, nanos, sleep), real()))
+  println(await Clock.handle(napper("err"), now, nanos, broken))
+  // The innermost handler answers.
+  println(await Clock.handle(Clock.handle(plain(), later, nanos, sleep), now, nanos, sleep))
+  println(await Rate.handle(Clock.handle(Task.all([1, 2, 3], 2, scaled), now, nanos, sleep), fn() { 10 }))
+  println(await Task.timeout(50, Clock.handle(napper("timed"), now, nanos, sleep)))
+  println(await Tag.handle(Task.all(["x", "y"], 1, stock), fn() { "?" }))
+  println(await Tag.handle(Tag.handle(stock("in"), fn() effects { Tag } { Tag() + "+" }), fn() { "out" }))
+
+  // Host operations written inside their handler.
+  println(await Fs.handle_read(Fs.read_text("stock"), fn(path: String) { Ok("3 " + path) }))
+  println(await Fs.handle_read(Fs.read_text("stock"), fn(path: String) { Err("denied") }))
+  println(await Fs.handle_read_bytes(Fs.read_bytes("blob"), fn(path: String) { Ok([1, 300]) }))
+  println(await Fs.handle_read_bytes(Fs.read_bytes("blob"), fn(path: String) { Ok([1, 2]) }))
+  println(await Fs.handle_read(Task.all(["a", "b"], 2, fn(p: String) { Fs.read_text(p) }), fn(path: String) { Ok(path + "!") }))
+  println(await Http.handle(Http.get("127.0.0.1:80", "/menu"), get))
+  println(await Http.handle(Http.get("127.0.0.1:80", "/x"), get))
+  println(await Http.handle_request(Http.request("h:1", "GET", "/p", [("a", "b")], [1, 2]), fake))
+  println(await Random.handle(Uuid.v4(), uuid, bytes))
+  println(await Random.handle(Random.bytes(3), uuid, bytes))
+  println(await Random.handle(Random.bytes(3), uuid, short))
+  println(await Random.handle(Random.bytes(-1), uuid, bytes))
+  println(await Random.handle(Task.join(Random.bytes(2), Random.bytes(0)), uuid, bytes))
+}

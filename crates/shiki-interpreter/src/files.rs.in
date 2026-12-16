@@ -1,0 +1,192 @@
+// File access of native programs (ADR 0183). `files` is the interpreter's
+// `host/files.rs`, so paths, grants, limits and messages are the same; this
+// module supplies the names it imports from the interpreter's `host`.
+mod host {
+    use crate::value::Value;
+    use shiki_syntax::{Diagnostic, Fallible, Literal, Span};
+    use std::{
+        path::Path,
+        sync::{Arc, OnceLock},
+    };
+
+    pub(super) type Error = Box<dyn std::error::Error>;
+    pub(super) type Result<T> = std::result::Result<T, Error>;
+
+    pub(super) fn int(n: i64) -> Value {
+        Value::Lit(Literal::Int(n))
+    }
+    pub(super) fn string(s: String) -> Value {
+        Value::Lit(Literal::String(s.into()))
+    }
+    pub(super) fn text(v: &Value) -> &str {
+        let Value::Lit(Literal::String(s)) = v else {
+            unreachable!("checked string")
+        };
+        s
+    }
+
+    pub(super) mod sync {
+        use super::Value;
+        use std::sync::Arc;
+        pub(crate) fn handle<T: Send + Sync + 'static>(v: &Value) -> Arc<T> {
+            let Value::Handle(_, a) = v else {
+                unreachable!("checked resource")
+            };
+            a.clone().downcast().expect("checked resource type")
+        }
+    }
+
+    // `Io` streams over files stay with the interpreter: lowering rejects
+    // the operations that would create them.
+    pub(super) mod io {
+        use super::Value;
+        use cap_std::fs::File;
+        pub(crate) struct Reader;
+        pub(crate) struct Writer;
+        impl Reader {
+            pub(crate) fn handle(_: File) -> Value {
+                unreachable!("Fs.open_reader is rejected at build time")
+            }
+        }
+        impl Writer {
+            pub(crate) fn handle(_: File, _: bool, _: usize) -> Value {
+                unreachable!("Fs writers are rejected at build time")
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    mod files {
+        include!("@FILES@");
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Policy {
+        read_root: Option<std::path::PathBuf>,
+        create_root: Option<std::path::PathBuf>,
+        modify_root: Option<std::path::PathBuf>,
+        files: Option<files::Grant>,
+        file_limit: Option<usize>,
+    }
+
+    struct Grants {
+        files: files::Files,
+        limit: usize,
+    }
+
+    static GRANTS: OnceLock<Grants> = OnceLock::new();
+    static TEMPORARIES: OnceLock<files::Temporaries> = OnceLock::new();
+
+    fn load(path: &str) -> std::result::Result<Grants, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let policy: Policy = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let limit = match policy.file_limit {
+            None => files::TEXT_LIMIT,
+            Some(n) if (1..=64 * 1024 * 1024).contains(&n) => n,
+            Some(_) => return Err("expected a limit in 1..=67108864".into()),
+        };
+        let base = Path::new(path).parent().unwrap_or(Path::new("."));
+        let files = match &policy.files {
+            Some(grant) => {
+                if policy.read_root.is_some()
+                    || policy.create_root.is_some()
+                    || policy.modify_root.is_some()
+                {
+                    return Err(
+                        "files cannot be combined with read_root, create_root or modify_root"
+                            .into(),
+                    );
+                }
+                files::Files::unified(base, grant)
+            }
+            None => files::Files::open(
+                base,
+                policy.read_root.as_deref(),
+                policy.create_root.as_deref(),
+                policy.modify_root.as_deref(),
+            ),
+        }
+        .map_err(|e| match e.to_string() {
+            e if e.contains("os error") => format!("cannot open file root: {e}"),
+            e => e,
+        })?;
+        Ok(Grants { files, limit })
+    }
+
+    /// Read the grants once at startup: `program --policy FILE [--]`, as a
+    /// JavaScript module takes them. Without a policy every file operation
+    /// is denied, as in the interpreter.
+    pub(super) fn grant() {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let grants = match args.first().and_then(|a| a.to_str()) {
+            Some("--policy") => {
+                let Some(path) = args.get(1).and_then(|p| p.to_str()) else {
+                    eprintln!("error: missing policy file");
+                    std::process::exit(2)
+                };
+                match load(path) {
+                    Ok(grants) => grants,
+                    Err(e) => {
+                        eprintln!("error: invalid policy: {e}");
+                        std::process::exit(2)
+                    }
+                }
+            }
+            _ => Grants {
+                files: files::Files::default(),
+                limit: files::TEXT_LIMIT,
+            },
+        };
+        let _ = GRANTS.set(grants);
+    }
+
+    /// Remove the temporary entries the program left behind (ADR 0081).
+    pub(super) fn release() {
+        if let Some(temporaries) = TEMPORARIES.get() {
+            temporaries.release();
+        }
+    }
+
+    // Name the guest's path in an OS error, as the interpreter does.
+    fn file_error(e: Error, a: &[Value]) -> Error {
+        use std::io::ErrorKind::*;
+        let (Some(io), Some(Value::Lit(Literal::String(path)))) =
+            (e.downcast_ref::<std::io::Error>(), a.first())
+        else {
+            return e;
+        };
+        let what = match io.kind() {
+            NotFound => "file not found",
+            PermissionDenied => "permission denied",
+            AlreadyExists => "file already exists",
+            IsADirectory => "is a directory",
+            NotADirectory => "not a directory",
+            DirectoryNotEmpty => "directory not empty",
+            _ => return format!("{path}: {io}").into(),
+        };
+        format!("{what}: {path}").into()
+    }
+
+    pub(super) fn fs(name: &str, args: Vec<Value>, span: Span) -> crate::portable::Job<'static> {
+        let name = name.to_owned();
+        Box::pin(async move {
+            crate::portable::check(span)?;
+            let grants = GRANTS.get().expect("grants read at startup");
+            let result = match name.as_str() {
+                "Fs.create_temp_dir" | "Fs.create_temp_file" | "Fs.remove_temp" => {
+                    let temporaries = TEMPORARIES.get_or_init(Default::default);
+                    grants.files.temporary(&name, &args, temporaries)
+                }
+                _ => grants
+                    .files
+                    .call(&name, &args, grants.limit)
+                    .map_err(|e| file_error(e, &args)),
+            };
+            match result {
+                Ok(v) => Value::variant("Ok", vec![v], span),
+                Err(e) => Value::variant("Err", vec![string(e.to_string())], span),
+            }
+        })
+    }
+}
