@@ -77,3 +77,43 @@ fn sequential_scan_of_a_long_non_ascii_string_is_linear() {
     // unoptimized.
     assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
 }
+
+#[test]
+fn char_slices_match_chars_from_any_cached_position() {
+    // ADR 0217: slices start from the cached position and never change
+    // what the text means.
+    for s in ["", "abc", "aé式🍎b", "式a式a式a式a", "🍎x🍎"] {
+        let text = Text::from(s);
+        let chars: Vec<char> = s.chars().collect();
+        let n = chars.len();
+        for start in 0..=n + 1 {
+            for end in 0..=n + 1 {
+                // Move the cursor somewhere else between slices.
+                let _ = text.char_at((start * 7 + end) % (n + 1));
+                let expected: Option<String> =
+                    (start <= end && end <= n).then(|| chars[start..end].iter().collect());
+                assert_eq!(
+                    text.char_slice(start, end).map(str::to_owned),
+                    expected,
+                    "{s} {start} {end}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn copies_share_their_storage_until_written() {
+    let original = Text::from("shared text");
+    let copy = original.clone();
+    assert!(copy.shares(&original));
+    let mut written = copy.clone();
+    written.push('!');
+    assert!(!written.shares(&original));
+    assert_eq!(
+        (original.as_str(), written.as_str()),
+        ("shared text", "shared text!")
+    );
+    assert_eq!(Text::new().as_str(), "");
+    assert_eq!(Text::from(String::new()), Text::new());
+}

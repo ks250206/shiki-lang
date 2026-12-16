@@ -402,13 +402,21 @@ pub enum Literal {
     Char(char),
 }
 
-/// The text of a `String` value. It caches its length in Unicode scalar
-/// values, so `len()` is O(1) after the first call and `get(i)` is O(1) for
-/// ASCII text, and the last char position it located, so a scan with
-/// `get(i)` over a non-ASCII string costs amortized O(1) per step. The
-/// caches never change the value: equality, ordering and hashing compare
-/// the text only. Any mutable access clears them.
+/// The text of a `String` value. Clones share the text, which is copied
+/// only when a shared text is changed, so passing, storing or reading a
+/// string never copies it (ADR 0217). It caches its length in Unicode
+/// scalar values, so `len()` is O(1) after the first call and `get(i)` is
+/// O(1) for ASCII text, and the last char position it located, so a scan
+/// with `get(i)` over a non-ASCII string costs amortized O(1) per step. The
+/// caches belong to the shared text, so every clone reuses what one of them
+/// counted. They never change the value: equality, ordering and hashing
+/// compare the text only. Any mutable access clears them.
 pub struct Text {
+    /// `None` for the empty text, which needs no storage.
+    shared: Option<std::sync::Arc<TextStorage>>,
+}
+
+struct TextStorage {
     text: String,
     /// Scalar count + 1, or 0 when not yet counted.
     chars: std::sync::atomic::AtomicUsize,
@@ -417,35 +425,62 @@ pub struct Text {
     cursor: std::sync::atomic::AtomicU64,
 }
 
+impl Clone for TextStorage {
+    fn clone(&self) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        Self {
+            text: self.text.clone(),
+            chars: std::sync::atomic::AtomicUsize::new(self.chars.load(Relaxed)),
+            cursor: std::sync::atomic::AtomicU64::new(self.cursor.load(Relaxed)),
+        }
+    }
+}
+
+static EMPTY: String = String::new();
+
 impl Text {
     pub const fn new() -> Self {
-        Self {
-            text: String::new(),
-            chars: std::sync::atomic::AtomicUsize::new(1),
-            cursor: std::sync::atomic::AtomicU64::new(0),
-        }
+        Self { shared: None }
     }
 
     pub fn as_str(&self) -> &str {
-        &self.text
+        self
     }
 
     pub fn into_string(self) -> String {
-        self.text
+        match self.shared {
+            None => String::new(),
+            Some(shared) => match std::sync::Arc::try_unwrap(shared) {
+                Ok(storage) => storage.text,
+                Err(shared) => shared.text.clone(),
+            },
+        }
+    }
+
+    /// Whether `self` and `other` share their storage, so that neither was
+    /// copied from the other.
+    pub fn shares(&self, other: &Self) -> bool {
+        match (&self.shared, &other.shared) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 
     /// The number of Unicode scalar values, counted once.
     pub fn char_len(&self) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
-        match self.chars.load(Relaxed) {
+        let Some(storage) = &self.shared else {
+            return 0;
+        };
+        match storage.chars.load(Relaxed) {
             0 => {
-                let bytes = self.text.as_bytes();
+                let bytes = storage.text.as_bytes();
                 let n = if bytes.is_ascii() {
                     bytes.len()
                 } else {
                     bytes.iter().filter(|&&b| (b & 0xC0) != 0x80).count()
                 };
-                self.chars.store(n + 1, Relaxed);
+                storage.chars.store(n + 1, Relaxed);
                 n
             }
             n => n - 1,
@@ -454,25 +489,38 @@ impl Text {
 
     /// Whether every character is ASCII, so char and byte offsets agree.
     pub fn is_ascii_text(&self) -> bool {
-        self.char_len() == self.text.len()
+        self.char_len() == self.len()
     }
 
     /// The char at scalar index `i`.
     pub fn char_at(&self, i: usize) -> Option<char> {
+        let byte = self.byte_offset(i)?;
+        self[byte..].chars().next()
+    }
+
+    /// The byte offset of the char at scalar index `i`, or the length of
+    /// the text for `i` equal to the number of chars.
+    pub fn byte_offset(&self, i: usize) -> Option<usize> {
         use std::sync::atomic::Ordering::Relaxed;
         let n = self.char_len();
-        if i >= n {
+        if i > n {
             return None;
         }
-        let bytes = self.text.as_bytes();
-        if n == bytes.len() {
-            return Some(bytes[i] as char);
+        let Some(storage) = &self.shared else {
+            return Some(0);
+        };
+        let bytes = storage.text.as_bytes();
+        if n == bytes.len() || i == 0 {
+            return Some(i);
+        }
+        if i == n {
+            return Some(bytes.len());
         }
         // Walk from the nearest of the start, the cached position and the
         // end, then remember where the char was found.
-        let packed = self.cursor.load(Relaxed);
+        let packed = storage.cursor.load(Relaxed);
         let (mut at, mut byte) = ((packed >> 32) as usize, (packed & 0xFFFF_FFFF) as usize);
-        if at >= n || !self.text.is_char_boundary(byte) {
+        if at >= n || !storage.text.is_char_boundary(byte) {
             (at, byte) = (0, 0);
         }
         if i < at && at - i > i {
@@ -493,10 +541,22 @@ impl Text {
             at -= 1;
         }
         if let (Ok(a), Ok(b)) = (u32::try_from(at), u32::try_from(byte)) {
-            self.cursor
+            storage
+                .cursor
                 .store((u64::from(a) << 32) | u64::from(b), Relaxed);
         }
-        self.text[byte..].chars().next()
+        Some(byte)
+    }
+
+    /// The chars from scalar index `start` up to `end`, if both are within
+    /// the text and `start <= end`. ASCII text is sliced in O(1).
+    pub fn char_slice(&self, start: usize, end: usize) -> Option<&str> {
+        if start > end {
+            return None;
+        }
+        let a = self.byte_offset(start)?;
+        let b = self.byte_offset(end)?;
+        Some(&self[a..b])
     }
 }
 
@@ -517,21 +577,23 @@ impl Default for Text {
 
 impl Clone for Text {
     fn clone(&self) -> Self {
-        use std::sync::atomic::Ordering::Relaxed;
         Self {
-            text: self.text.clone(),
-            chars: std::sync::atomic::AtomicUsize::new(self.chars.load(Relaxed)),
-            cursor: std::sync::atomic::AtomicU64::new(self.cursor.load(Relaxed)),
+            shared: self.shared.clone(),
         }
     }
 }
 
 impl From<String> for Text {
     fn from(text: String) -> Self {
+        if text.capacity() == 0 {
+            return Self::new();
+        }
         Self {
-            text,
-            chars: std::sync::atomic::AtomicUsize::new(0),
-            cursor: std::sync::atomic::AtomicU64::new(0),
+            shared: Some(std::sync::Arc::new(TextStorage {
+                text,
+                chars: std::sync::atomic::AtomicUsize::new(0),
+                cursor: std::sync::atomic::AtomicU64::new(0),
+            })),
         }
     }
 }
@@ -556,40 +618,52 @@ impl From<char> for Text {
 
 impl From<Text> for String {
     fn from(text: Text) -> Self {
-        text.text
+        text.into_string()
     }
 }
 
 impl std::ops::Deref for Text {
     type Target = String;
     fn deref(&self) -> &String {
-        &self.text
+        match &self.shared {
+            Some(storage) => &storage.text,
+            None => &EMPTY,
+        }
     }
 }
 
 impl std::ops::DerefMut for Text {
+    /// The text to change: copied first if another value shares it.
     fn deref_mut(&mut self) -> &mut String {
-        *self.chars.get_mut() = 0;
-        *self.cursor.get_mut() = 0;
-        &mut self.text
+        let shared = self.shared.get_or_insert_with(|| {
+            std::sync::Arc::new(TextStorage {
+                text: String::new(),
+                chars: std::sync::atomic::AtomicUsize::new(0),
+                cursor: std::sync::atomic::AtomicU64::new(0),
+            })
+        });
+        let storage = std::sync::Arc::make_mut(shared);
+        *storage.chars.get_mut() = 0;
+        *storage.cursor.get_mut() = 0;
+        &mut storage.text
     }
 }
 
 impl AsRef<str> for Text {
     fn as_ref(&self) -> &str {
-        &self.text
+        self
     }
 }
 
 impl std::borrow::Borrow<str> for Text {
     fn borrow(&self) -> &str {
-        &self.text
+        self
     }
 }
 
 impl PartialEq for Text {
     fn eq(&self, other: &Self) -> bool {
-        self.text == other.text
+        self.shares(other) || self.as_str() == other.as_str()
     }
 }
 
@@ -597,37 +671,37 @@ impl Eq for Text {}
 
 impl PartialEq<str> for Text {
     fn eq(&self, other: &str) -> bool {
-        self.text == other
+        self.as_str() == other
     }
 }
 
 impl PartialEq<&str> for Text {
     fn eq(&self, other: &&str) -> bool {
-        self.text == *other
+        self.as_str() == *other
     }
 }
 
 impl PartialEq<String> for Text {
     fn eq(&self, other: &String) -> bool {
-        &self.text == other
+        self.as_str() == other
     }
 }
 
 impl PartialEq<Text> for str {
     fn eq(&self, other: &Text) -> bool {
-        self == other.text
+        self == other.as_str()
     }
 }
 
 impl PartialEq<Text> for &str {
     fn eq(&self, other: &Text) -> bool {
-        *self == other.text
+        *self == other.as_str()
     }
 }
 
 impl PartialEq<Text> for String {
     fn eq(&self, other: &Text) -> bool {
-        *self == other.text
+        self == other.as_str()
     }
 }
 
@@ -657,25 +731,25 @@ impl PartialOrd for Text {
 
 impl Ord for Text {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.text.cmp(&other.text)
+        self.as_str().cmp(other.as_str())
     }
 }
 
 impl std::hash::Hash for Text {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.text.hash(state)
+        self.as_str().hash(state)
     }
 }
 
 impl std::fmt::Debug for Text {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&self.text, f)
+        std::fmt::Debug::fmt(self.as_str(), f)
     }
 }
 
 impl std::fmt::Display for Text {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.text, f)
+        std::fmt::Display::fmt(self.as_str(), f)
     }
 }
 

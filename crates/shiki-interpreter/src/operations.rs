@@ -840,6 +840,16 @@ pub(crate) fn string_method(
                 .and_then(|i| text.char_at(i));
             optional(ch.map(|v| Value::Lit(Literal::Char(v))), span)?
         }
+        // The text caches its char count and last position, so ASCII text
+        // is sliced in O(1) and a scan in amortized O(1) per call
+        // (ADR 0217).
+        "substring" => {
+            let range = usize::try_from(args[0].integer())
+                .ok()
+                .zip(usize::try_from(args[1].integer()).ok());
+            let part = range.and_then(|(start, end)| text.char_slice(start, end));
+            optional(part.map(|s| Value::Lit(Literal::String(s.into()))), span)?
+        }
         "lines" => Value::array(
             s.lines()
                 .map(|line| Value::Lit(Literal::String(line.into())))
