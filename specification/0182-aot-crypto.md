@@ -29,7 +29,7 @@ Err("AES-GCM authentication failed")
 
 ## 決定
 
-- 生成コードのランタイムに `standard/crypto_portable.rs` を加え、Cargo の機能 `crypto` で RustCrypto のクレート（`aes-gcm` 0.10、`hmac` 0.12、`hkdf` 0.12、`pbkdf2` 0.12、`ed25519-dalek` 2、`sha2` 0.10、`zeroize`）を使う。いずれも定数時間の実装を持つ純粋な Rust のクレートで、ネイティブと `wasm32-wasip1` の両方でビルドできる。暗号の実装を自前で書くことはしない。
+- 生成コードのランタイムに `standard/crypto_portable.rs` を加え、Cargo の機能 `crypto` で RustCrypto のクレート（`aes-gcm` 0.10、`hmac` 0.12、`hkdf` 0.12、`pbkdf2` 0.12、`ed25519-dalek` 3、`sha2` 0.10、`zeroize`）を使う。`ed25519-dalek` は 3 を使う。2 が依存する `curve25519-dalek` 4.1.3 には RUSTSEC-2026-0620（AVX-512 のバックエンドのスカラー倍算の誤り）があり、修正済みの 5.1 を使うのは 3 だけだからである。いずれも定数時間の実装を持つ純粋な Rust のクレートで、ネイティブと `wasm32-wasip1` の両方でビルドできる。暗号の実装を自前で書くことはしない。
 - 入力の検査と文言はインタープリターの `crypto.rs` と同じ順序・同じ文字列にする。長さの範囲（鍵 32 バイト、nonce 12 バイト、データ 64 KiB、タグ 16 バイト、HKDF の出力 1〜8160 バイト、パスワード 1〜1024 バイト、ソルト 16 バイト）、`byte outside 0..255`、`invalid cryptographic input length`、`AES-GCM authentication failed`、`expected HKDF output length in 1..8160` が同じになる。
 - アルゴリズムはすべて決定的なので、出力のバイト列はインタープリターと同じである（Ed25519 の署名も RFC 8032 の決定的な署名）。
 - **Ed25519 の検証**: aws-lc は、y 座標が p = 2^255 − 19 以上の公開鍵と、x = 0 なのに符号ビットが立った公開鍵（RFC 8032 §5.1.3 の復号の失敗）を拒否するが、`ed25519-dalek` の復号はこれらを受け付ける。検証の前にこの 2 つを拒否し、インタープリターと同じ `Ok(false)` にする。位数の小さい点は aws-lc も受け付けるので、`verify_strict` ではなく通常の `verify` を使う。`s` が L 以上の署名はどちらも拒否する。
