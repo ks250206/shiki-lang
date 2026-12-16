@@ -422,6 +422,7 @@ fn compare_execution_and_trap_spans() {
         "csv",
         "csv-serde",
         "syntax-ergonomics",
+        "error-conversion",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

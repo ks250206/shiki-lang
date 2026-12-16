@@ -1,0 +1,58 @@
+// `?` converts the error of a Result with a From implementation of the
+// function's error type (#253).
+enum AppError { Io(String), Code(Int) }
+
+impl From[String] for AppError {
+  fn from(s: String) -> AppError { Io(s) }
+}
+
+impl From[Int] for AppError {
+  fn from(n: Int) -> AppError { Code(n) }
+}
+
+struct Tagged { tag: String }
+
+impl From[String] for Tagged {
+  fn from(s: String) -> Tagged { Tagged { tag: "tagged " + s } }
+}
+
+fn read(fail: Bool) -> Result[Int, String] { if fail { Err("boom") } else { Ok(1) } }
+
+fn code(fail: Bool) -> Result[Int, Int] { if fail { Err(7) } else { Ok(2) } }
+
+fn same(fail: Bool) -> Result[Int, AppError] { if fail { Err(Code(0)) } else { Ok(3) } }
+
+fn run(a: Bool, b: Bool, c: Bool) -> Result[Int, AppError] {
+  let x = read(a)?
+  let y = code(b)?
+  Ok(x + y + same(c)?)
+}
+
+fn nested(fail: Bool) -> Result[Int, AppError] {
+  let f = fn(x: Bool) -> Result[Int, AppError] { Ok(read(x)? * 10) }
+  f(fail)
+}
+
+fn tagged(fail: Bool) -> Result[Int, Tagged] { Ok(read(fail)? + 1) }
+
+async fn fetch(fail: Bool) -> Result[Int, String] effects { Async } { read(fail) }
+
+async fn total(fail: Bool) -> Result[Int, AppError] effects { Async } {
+  Ok(await fetch(fail)? + await fetch(false)?)
+}
+
+async fn main() effects { Async, Console } {
+  println(run(false, false, false))
+  println(run(true, false, false))
+  println(run(false, true, false))
+  println(run(false, false, true))
+  println(nested(false))
+  println(nested(true))
+  match tagged(true) {
+    Ok(n) => println(n),
+    Err(t) => println(t.tag),
+  }
+  println(tagged(false).is_ok())
+  println(await total(false))
+  println(await total(true))
+}

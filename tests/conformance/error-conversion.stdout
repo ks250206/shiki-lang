@@ -1,0 +1,10 @@
+Ok(6)
+Err(Io("boom"))
+Err(Code(7))
+Err(Code(0))
+Ok(10)
+Err(Io("boom"))
+tagged boom
+true
+Ok(2)
+Err(Io("boom"))

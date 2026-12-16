@@ -6991,10 +6991,19 @@ impl Checker<'_> {
             }
             Try(value) => {
                 let t = self.expr(value)?;
-                match (&t, &self.result) {
+                match (&t, &self.result.clone()) {
                     (Ty::Option(inner), Ty::Option(_)) if !self.contract => *inner.clone(),
                     (Ty::Result(inner, err), Ty::Result(_, outer)) if !self.contract => {
-                        self.inf.unify(outer, err, span)?;
+                        match self.error_conversion(value, err, outer, span)? {
+                            Some(converted) => {
+                                let replacement = Expr {
+                                    span,
+                                    kind: Try(Box::new(converted)),
+                                };
+                                self.rewrites.insert(traits::site(expr), replacement);
+                            }
+                            None => self.inf.unify(outer, err, span)?,
+                        }
                         *inner.clone()
                     }
                     _ => {

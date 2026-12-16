@@ -986,3 +986,55 @@ fn main() effects { Console } {
         "EnumSet[C], which does not implement Hash",
     );
 }
+
+#[test]
+fn try_converts_errors_with_from() {
+    // #253: `?` on Result[T, E1] in a function returning Result[U, E2]
+    // converts the error with From[E1] for E2.
+    let program = r#"
+enum AppError { Io(String), Code(Int) }
+
+impl From[String] for AppError {
+  fn from(s: String) -> AppError { Io(s) }
+}
+
+impl From[Int] for AppError {
+  fn from(n: Int) -> AppError { Code(n) }
+}
+
+fn read(fail: Bool) -> Result[Int, String] { if fail { Err("boom") } else { Ok(1) } }
+fn code(fail: Bool) -> Result[Int, Int] { if fail { Err(7) } else { Ok(2) } }
+fn same(fail: Bool) -> Result[Int, AppError] { if fail { Err(Code(0)) } else { Ok(3) } }
+
+fn run(a: Bool, b: Bool, c: Bool) -> Result[Int, AppError] {
+  let x = read(a)?
+  let y = code(b)?
+  Ok(x + y + same(c)?)
+}
+
+fn nested(fail: Bool) -> Result[Int, AppError] {
+  let f = fn(x: Bool) -> Result[Int, AppError] { Ok(read(x)? * 10) }
+  f(fail)
+}
+
+fn main() effects { Console } {
+  println(run(false, false, false))
+  println(run(true, false, false))
+  println(run(false, true, false))
+  println(run(false, false, true))
+  println(nested(false))
+  println(nested(true))
+}
+"#;
+    assert_eq!(
+        output(program),
+        "Ok(6)\nErr(Io(\"boom\"))\nErr(Code(7))\nErr(Code(0))\nOk(10)\nErr(Io(\"boom\"))\n"
+    );
+    reject(
+        "enum AppError { Io(String) }
+fn read() -> Result[Int, Bool] { Err(true) }
+fn run() -> Result[Int, AppError] { Ok(read()?) }",
+        "SHK-T001",
+        "'?' cannot convert the error Bool to AppError: implement From[Bool] for AppError",
+    );
+}
