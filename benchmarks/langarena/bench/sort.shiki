@@ -1,0 +1,124 @@
+module bench.sort
+
+import bench.helper as h
+
+pub struct SortQuick { data: Array[Int], result: Int }
+
+pub struct SortMerge { data: Array[Int], result: Int }
+
+pub struct SortSelf { data: Array[Int], result: Int }
+
+fn generate(cfg: h.Config, r: Cell[Int]) -> Array[Int] effects { State } {
+  let size = cfg.size.unwrap()
+  let mut data = h.filled(size, 0)
+  for i in 0..<size { data[i] = h.next_int(r, 1000000) }
+  data
+}
+
+pub fn prepare_quick(cfg: h.Config, r: Cell[Int]) -> SortQuick effects { State } {
+  SortQuick { data: generate(cfg, r), result: 0 }
+}
+
+pub fn prepare_merge(cfg: h.Config, r: Cell[Int]) -> SortMerge effects { State } {
+  SortMerge { data: generate(cfg, r), result: 0 }
+}
+
+pub fn prepare_self(cfg: h.Config, r: Cell[Int]) -> SortSelf effects { State } {
+  SortSelf { data: generate(cfg, r), result: 0 }
+}
+
+fn quick_sort(mut arr: Array[Int], low: Int, high: Int) -> Array[Int] {
+  if low >= high {
+    return arr
+  }
+  let pivot = arr[(low + high) / 2]
+  let mut i = low
+  let mut j = high
+  while i <= j {
+    while arr[i] < pivot { i += 1 }
+    while arr[j] > pivot { j -= 1 }
+    if i <= j {
+      let t = arr[i]
+      arr[i] = arr[j]
+      arr[j] = t
+      i += 1
+      j -= 1
+    }
+  }
+  arr = quick_sort(arr, low, j)
+  quick_sort(arr, i, high)
+}
+
+// Both arrays are threaded through the recursion: `arr` is sorted in place
+// and `temp` is the scratch buffer shared by every merge.
+fn merge_sort_helper(arr: Array[Int], temp: Array[Int], left: Int, right: Int) -> (Array[Int], Array[Int]) {
+  if left >= right {
+    return (arr, temp)
+  }
+  let mid = (left + right) / 2
+  let (a1, t1) = merge_sort_helper(arr, temp, left, mid)
+  let (a2, t2) = merge_sort_helper(a1, t1, mid + 1, right)
+  merge(a2, t2, left, mid, right)
+}
+
+fn merge(mut arr: Array[Int], mut temp: Array[Int], left: Int, mid: Int, right: Int) -> (Array[Int], Array[Int]) {
+  for x in left..=right { temp[x] = arr[x] }
+  let mut i = left
+  let mut j = mid + 1
+  let mut k = left
+  while i <= mid && j <= right {
+    if temp[i] <= temp[j] {
+      arr[k] = temp[i]
+      i += 1
+    } else {
+      arr[k] = temp[j]
+      j += 1
+    }
+    k += 1
+  }
+  while i <= mid {
+    arr[k] = temp[i]
+    i += 1
+    k += 1
+  }
+  (arr, temp)
+}
+
+fn merge_sort_inplace(arr: Array[Int]) -> Array[Int] {
+  let n = arr.len()
+  let (sorted, _) = merge_sort_helper(arr, h.filled(n, 0), 0, n - 1)
+  sorted
+}
+
+impl h.Bench for SortQuick {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let mut result = h.u32(self.result + self.data[h.next_int(r, self.data.len())])
+    let arr = quick_sort(self.data, 0, self.data.len() - 1)
+    result = h.u32(result + arr[h.next_int(r, arr.len())])
+    SortQuick { data: self.data, result: result }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}
+
+impl h.Bench for SortMerge {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let mut result = h.u32(self.result + self.data[h.next_int(r, self.data.len())])
+    let arr = merge_sort_inplace(self.data)
+    result = h.u32(result + arr[h.next_int(r, arr.len())])
+    SortMerge { data: self.data, result: result }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}
+
+impl h.Bench for SortSelf {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let mut result = h.u32(self.result + self.data[h.next_int(r, self.data.len())])
+    let arr = self.data.sorted()
+    result = h.u32(result + arr[h.next_int(r, arr.len())])
+    SortSelf { data: self.data, result: result }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}

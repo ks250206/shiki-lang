@@ -1,0 +1,87 @@
+module bench.buffer_hash
+
+import bench.helper as h
+
+// Bytes are kept as Ints in 0..=255 and hash state as uint32 values in Int.
+
+pub struct BufferHashSHA256 { data: Array[Int], result: Int }
+
+pub struct BufferHashCRC32 { data: Array[Int], result: Int }
+
+fn generate(cfg: h.Config, r: Cell[Int]) -> Array[Int] effects { State } {
+  let size = cfg.size.unwrap()
+  let mut data = h.filled(size, 0)
+  for i in 0..<size { data[i] = h.next_int(r, 256) }
+  data
+}
+
+pub fn prepare_sha256(cfg: h.Config, r: Cell[Int]) -> BufferHashSHA256 effects { State } {
+  BufferHashSHA256 { data: generate(cfg, r), result: 0 }
+}
+
+pub fn prepare_crc32(cfg: h.Config, r: Cell[Int]) -> BufferHashCRC32 effects { State } {
+  BufferHashCRC32 { data: generate(cfg, r), result: 0 }
+}
+
+// Change one random byte of the buffer, as both benchmarks do before hashing.
+fn mutate(mut data: Array[Int], r: Cell[Int]) -> Array[Int] effects { State } {
+  let ch = h.next_int(r, 256)
+  data[h.next_int(r, data.len())] = ch
+  data
+}
+
+fn sha256_test(data: Array[Int]) -> Int {
+  let mut hashes = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]
+  for i in 0..<data.len() {
+    let hash_idx = i % 8
+    let mut hash = hashes[hash_idx]
+    hash = h.u32((hash << 5) + hash + data[i])
+    hash = h.u32(hash + (hash << 10)) ^ (hash >> 6)
+    hashes[hash_idx] = hash
+  }
+  let mut result = Array.filled(32, 0)
+  for i in 0..<8 {
+    let hash = hashes[i]
+    result[i * 4] = (hash >> 24) & 0xFF
+    result[i * 4 + 1] = (hash >> 16) & 0xFF
+    result[i * 4 + 2] = (hash >> 8) & 0xFF
+    result[i * 4 + 3] = hash & 0xFF
+  }
+  result[0] | (result[1] << 8) | (result[2] << 16) | (result[3] << 24)
+}
+
+fn crc32_test(data: Array[Int]) -> Int {
+  let mut crc = 0xFFFFFFFF
+  for byte in data {
+    crc = crc ^ byte
+    for j in 0..<8 {
+      if (crc & 1) != 0 { crc = (crc >> 1) ^ 0xEDB88320 } else { crc = crc >> 1 }
+    }
+  }
+  crc ^ 0xFFFFFFFF
+}
+
+impl h.Bench for BufferHashSHA256 {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let BufferHashSHA256 { data, result } = self
+    let data = mutate(data, r)
+    let result = h.u32(result + sha256_test(data))
+    BufferHashSHA256 { data: data, result: result }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}
+
+impl h.Bench for BufferHashCRC32 {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let BufferHashCRC32 { data, result } = self
+    let data = mutate(data, r)
+    let result = h.u32(result + crc32_test(data))
+    BufferHashCRC32 { data: data, result: result }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}

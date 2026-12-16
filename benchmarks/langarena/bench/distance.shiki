@@ -1,0 +1,139 @@
+module bench.distance
+
+import bench.helper as h
+import std.bytes
+
+const N_GRAM_N: Int = 4
+
+struct StringPair { s1: String, s2: String }
+
+fn random_string(len: Int, chars: Array[Int], r: Cell[Int]) -> String effects { State } {
+  let mut sb: Array[Int] = []
+  for j in 0..<len { sb = sb.push(chars[h.next_int(r, 10)]) }
+  bytes.from_utf8(sb).unwrap()
+}
+
+fn generate_pair_strings(n: Int, m: Int, r: Cell[Int]) -> Array[StringPair] effects { State } {
+  let chars = bytes.utf8("abcdefghij").unwrap()
+  let mut pairs: Array[StringPair] = []
+  for i in 0..<n {
+    let len1 = h.next_int(r, m) + 4
+    let len2 = h.next_int(r, m) + 4
+    let s1 = random_string(len1, chars, r)
+    let s2 = random_string(len2, chars, r)
+    pairs = pairs.push(StringPair { s1: s1, s2: s2 })
+  }
+  pairs
+}
+
+pub struct Jaro { count: Int, size: Int, pairs: Array[StringPair], result: Int }
+
+pub struct NGram { count: Int, size: Int, pairs: Array[StringPair], result: Int }
+
+pub fn prepare_jaro(cfg: h.Config, r: Cell[Int]) -> Jaro effects { State } {
+  let count = cfg.count.unwrap()
+  let size = cfg.size.unwrap()
+  Jaro { count: count, size: size, pairs: generate_pair_strings(count, size, r), result: 0 }
+}
+
+pub fn prepare_ngram(cfg: h.Config, r: Cell[Int]) -> NGram effects { State } {
+  let count = cfg.count.unwrap()
+  let size = cfg.size.unwrap()
+  NGram { count: count, size: size, pairs: generate_pair_strings(count, size, r), result: 0 }
+}
+
+fn jaro(s1: String, s2: String) -> F64 {
+  let bytes1 = bytes.utf8(s1).unwrap()
+  let bytes2 = bytes.utf8(s2).unwrap()
+  let len1 = bytes1.len()
+  let len2 = bytes2.len()
+  if len1 == 0 || len2 == 0 {
+    return 0.0
+  }
+  let mut match_dist = len1.max(len2) / 2 - 1
+  if match_dist < 0 { match_dist = 0 }
+  let mut s1_matches = Array.filled(len1, false)
+  let mut s2_matches = Array.filled(len2, false)
+  let mut matches = 0
+  for i in 0..<len1 {
+    let start = 0.max(i - match_dist)
+    let end = (len2 - 1).min(i + match_dist)
+    for j in start..=end {
+      if !s2_matches[j] && bytes1[i] == bytes2[j] {
+        s1_matches[i] = true
+        s2_matches[j] = true
+        matches += 1
+        break
+      }
+    }
+  }
+  if matches == 0 {
+    return 0.0
+  }
+  let mut transpositions = 0
+  let mut k = 0
+  for i in 0..<len1 {
+    if s1_matches[i] {
+      while k < len2 && !s2_matches[k] { k += 1 }
+      if k < len2 {
+        if bytes1[i] != bytes2[k] { transpositions += 1 }
+        k += 1
+      }
+    }
+  }
+  transpositions /= 2
+  let m = matches.to_f64()
+  (m / len1.to_f64() + m / len2.to_f64() + (m - transpositions.to_f64()) / m) / 3.0
+}
+
+fn gram_at(b: Array[Int], i: Int) -> Int {
+  (b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3]
+}
+
+fn ngram(s1: String, s2: String) -> F64 {
+  if s1.byte_len() < N_GRAM_N || s2.byte_len() < N_GRAM_N {
+    return 0.0
+  }
+  let bytes1 = bytes.utf8(s1).unwrap()
+  let bytes2 = bytes.utf8(s2).unwrap()
+  let mut grams1: Map[Int, Int] = Map.new()
+  for i in 0..=bytes1.len() - N_GRAM_N {
+    grams1 = grams1.upsert(gram_at(bytes1, i), 1, fn(c: Int) { c + 1 })
+  }
+  let mut grams2: Map[Int, Int] = Map.new()
+  let mut intersection = 0
+  for i in 0..=bytes2.len() - N_GRAM_N {
+    let gram = gram_at(bytes2, i)
+    let count2 = grams2.get_or(gram, 0) + 1
+    grams2 = grams2.insert(gram, count2)
+    match grams1.get(gram) {
+      Some(count1) => if count2 <= count1 { intersection += 1 },
+      None => {},
+    }
+  }
+  let total = grams1.len() + grams2.len()
+  if total > 0 { intersection.to_f64() / total.to_f64() } else { 0.0 }
+}
+
+// Go's uint32(x * 1000) for a score in [0, 1].
+fn score(x: F64) -> Int { (x * 1000.0).to_int().unwrap() }
+
+impl h.Bench for Jaro {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let mut result = self.result
+    for pair in self.pairs { result = h.u32(result + score(jaro(pair.s1, pair.s2))) }
+    Jaro { count: self.count, size: self.size, pairs: self.pairs, result: result }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}
+
+impl h.Bench for NGram {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let mut result = self.result
+    for pair in self.pairs { result = h.u32(result + score(ngram(pair.s1, pair.s2))) }
+    NGram { count: self.count, size: self.size, pairs: self.pairs, result: result }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}

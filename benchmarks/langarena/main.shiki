@@ -1,0 +1,144 @@
+module main
+
+import bench.helper as h
+import bench.binarytrees
+import bench.brainfuck
+import bench.matmul
+import bench.base64
+import bench.json
+import bench.csv
+import bench.sieve
+import bench.text_raytracer
+import bench.neural_net
+import bench.cache_simulation
+import bench.game_of_life
+import bench.words
+import bench.log_parser
+import bench.template
+import bench.sort
+import bench.graph
+import bench.buffer_hash
+import bench.calculator
+import bench.maze
+import bench.fannkuchredux
+import bench.mandelbrot
+import bench.nbody
+import bench.spectralnorm
+import bench.compress
+import bench.distance
+
+async fn load(path: String) -> Result[Array[h.Config], String] effects { Async, FileSystem } {
+  let text = await Fs.read_text(path)?
+  Json.decode_lenient(text)
+}
+
+async fn measure[B: h.Bench](cfg: h.Config, r: Cell[Int], bench: B) -> Result[(Int, Int), String] effects { Async, Clock, State } {
+  let mut b = bench
+  for i in 0..<h.warmup_iterations(cfg) { b = b.warmup(r, i) }
+  h.reset(r)
+  let start = await Clock.monotonic_nanos()?
+  for i in 0..<cfg.iterations.unwrap() { b = b.run(r, i) }
+  let elapsed = await Clock.monotonic_nanos()? - start
+  Ok((b.checksum(), elapsed))
+}
+
+async fn measure_async[B: h.AsyncBench](cfg: h.Config, r: Cell[Int], bench: B) -> Result[(Int, Int), String] effects { Async, Clock, State } {
+  let mut b = bench
+  for i in 0..<h.warmup_iterations(cfg) { b = await b.run(r, i) }
+  h.reset(r)
+  let start = await Clock.monotonic_nanos()?
+  for i in 0..<cfg.iterations.unwrap() { b = await b.run(r, i) }
+  let elapsed = await Clock.monotonic_nanos()? - start
+  Ok((b.checksum(), elapsed))
+}
+
+async fn dispatch(cfg: h.Config, r: Cell[Int]) -> Option[Result[(Int, Int), String]] effects { Async, Clock, State } {
+  match cfg.name {
+    "Binarytrees::Obj" => Some(await measure(cfg, r, binarytrees.prepare_obj(cfg, r))),
+    "Binarytrees::Arena" => Some(await measure(cfg, r, binarytrees.prepare_arena(cfg, r))),
+    "Brainfuck::Array" => Some(await measure(cfg, r, brainfuck.prepare_array(cfg, r))),
+    "Brainfuck::Recursion" => Some(await measure(cfg, r, brainfuck.prepare_recursion(cfg, r))),
+    "Matmul::Single" => Some(await measure(cfg, r, matmul.prepare_single(cfg, r))),
+    "Matmul::T4" => Some(await measure_async(cfg, r, matmul.prepare_t4(cfg, r))),
+    "Matmul::T8" => Some(await measure_async(cfg, r, matmul.prepare_t8(cfg, r))),
+    "Matmul::T16" => Some(await measure_async(cfg, r, matmul.prepare_t16(cfg, r))),
+    "Base64::Encode" => Some(await measure(cfg, r, base64.prepare_encode(cfg, r))),
+    "Base64::Decode" => Some(await measure(cfg, r, base64.prepare_decode(cfg, r))),
+    "Json::Generate" => Some(await measure(cfg, r, json.prepare_generate(cfg, r))),
+    "Json::ParseDom" => Some(await measure(cfg, r, json.prepare_parse_dom(cfg, r))),
+    "Json::ParseMapping" => Some(await measure(cfg, r, json.prepare_parse_mapping(cfg, r))),
+    "CSV::Parse" => Some(await measure(cfg, r, csv.prepare_parse(cfg, r))),
+    "Etc::Sieve" => Some(await measure(cfg, r, sieve.prepare(cfg, r))),
+    "Etc::TextRaytracer" => Some(await measure(cfg, r, text_raytracer.prepare(cfg, r))),
+    "Etc::NeuralNet" => Some(await measure(cfg, r, neural_net.prepare(cfg, r))),
+    "Etc::CacheSimulation" => Some(await measure(cfg, r, cache_simulation.prepare(cfg, r))),
+    "Etc::GameOfLife" => Some(await measure(cfg, r, game_of_life.prepare(cfg, r))),
+    "Etc::Words" => Some(await measure(cfg, r, words.prepare(cfg, r))),
+    "Etc::LogParser" => Some(await measure(cfg, r, log_parser.prepare(cfg, r))),
+    "Template::Regex" => Some(await measure(cfg, r, template.prepare_regex(cfg, r))),
+    "Template::Parse" => Some(await measure(cfg, r, template.prepare_parse(cfg, r))),
+    "Sort::Quick" => Some(await measure(cfg, r, sort.prepare_quick(cfg, r))),
+    "Sort::Merge" => Some(await measure(cfg, r, sort.prepare_merge(cfg, r))),
+    "Sort::Self" => Some(await measure(cfg, r, sort.prepare_self(cfg, r))),
+    "Graph::BFS" => Some(await measure(cfg, r, graph.prepare_bfs(cfg, r))),
+    "Graph::DFS" => Some(await measure(cfg, r, graph.prepare_dfs(cfg, r))),
+    "Graph::AStar" => Some(await measure(cfg, r, graph.prepare_astar(cfg, r))),
+    "Hash::SHA256" => Some(await measure(cfg, r, buffer_hash.prepare_sha256(cfg, r))),
+    "Hash::CRC32" => Some(await measure(cfg, r, buffer_hash.prepare_crc32(cfg, r))),
+    "Calculator::Ast" => Some(await measure(cfg, r, calculator.prepare_ast(cfg, r))),
+    "Calculator::Interpreter" => Some(await measure(cfg, r, calculator.prepare_interpreter(cfg, r))),
+    "Maze::Generator" => Some(await measure(cfg, r, maze.prepare_generator(cfg, r))),
+    "Maze::BFS" => Some(await measure(cfg, r, maze.prepare_bfs(cfg, r))),
+    "Maze::AStar" => Some(await measure(cfg, r, maze.prepare_astar(cfg, r))),
+    "CLBG::Fannkuchredux" => Some(await measure(cfg, r, fannkuchredux.prepare(cfg, r))),
+    "CLBG::Mandelbrot" => Some(await measure(cfg, r, mandelbrot.prepare(cfg, r))),
+    "CLBG::Nbody" => Some(await measure(cfg, r, nbody.prepare(cfg, r))),
+    "CLBG::Spectralnorm" => Some(await measure(cfg, r, spectralnorm.prepare(cfg, r))),
+    "Compress::BWTEncode" => Some(await measure(cfg, r, compress.prepare_bwt_encode(cfg, r))),
+    "Compress::BWTDecode" => Some(await measure(cfg, r, compress.prepare_bwt_decode(cfg, r))),
+    "Compress::HuffEncode" => Some(await measure(cfg, r, compress.prepare_huff_encode(cfg, r))),
+    "Compress::HuffDecode" => Some(await measure(cfg, r, compress.prepare_huff_decode(cfg, r))),
+    "Compress::ArithEncode" => Some(await measure(cfg, r, compress.prepare_arith_encode(cfg, r))),
+    "Compress::ArithDecode" => Some(await measure(cfg, r, compress.prepare_arith_decode(cfg, r))),
+    "Compress::LZWEncode" => Some(await measure(cfg, r, compress.prepare_lzw_encode(cfg, r))),
+    "Compress::LZWDecode" => Some(await measure(cfg, r, compress.prepare_lzw_decode(cfg, r))),
+    "Distance::Jaro" => Some(await measure(cfg, r, distance.prepare_jaro(cfg, r))),
+    "Distance::NGram" => Some(await measure(cfg, r, distance.prepare_ngram(cfg, r))),
+    _ => None,
+  }
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, FileSystem, State } {
+  let args = await Cli.args()?
+  let path = args.get(0).unwrap_or("run.js")
+  let filter = args.get(1).unwrap_or("").to_lower()
+  let configs = await load(path)?
+  println("start: " + await Clock.now_millis()?.to_string())
+  let r = h.rng()
+  let mut total = 0
+  let mut ok = 0
+  let mut fails = 0
+  for cfg in configs {
+    if filter != "" && !cfg.name.to_lower().contains(filter) { continue }
+    h.reset(r)
+    match await dispatch(cfg, r) {
+      None => println("Warning: Benchmark '" + cfg.name + "' defined in config but not found in code"),
+      Some(res) => {
+        let (sum, nanos) = res?
+        let expected = cfg.checksum.unwrap()
+        let status = if sum == expected {
+          ok += 1
+          "OK "
+        } else {
+          fails += 1
+          "ERR[actual=" + sum.to_string() + ", expected=" + expected.to_string() + "] "
+        }
+        total += nanos
+        println(cfg.name + ": " + status + "in " + (nanos.to_f64() / 1.0e9).to_fixed(3).unwrap() + "s")
+      },
+    }
+  }
+  println("Summary: " + (total.to_f64() / 1.0e9).to_fixed(4).unwrap() + "s, " + (ok + fails).to_string() + ", " + ok.to_string() + ", " + fails.to_string())
+  if fails > 0 { await Cli.exit(1) }
+  Ok(())
+}

@@ -1,0 +1,184 @@
+module bench.brainfuck
+
+import bench.helper as h
+
+const TAPE_SIZE: Int = 30000
+
+// Brainfuck::Array: commands in a flat array with precomputed jump targets.
+
+struct Program { commands: Array[Char], jumps: Array[Int] }
+
+fn new_program(text: String) -> Program {
+  let mut commands: Array[Char] = []
+  for c in text.chars() {
+    match c {
+      '[' | ']' | '<' | '>' | '+' | '-' | ',' | '.' => { commands = commands.push(c) },
+      _ => {},
+    }
+  }
+  let mut jumps = Array.filled(commands.len(), 0)
+  let mut stack: Array[Int] = []
+  for i in 0..<commands.len() {
+    match commands[i] {
+      '[' => { stack = stack.push(i) },
+      ']' => {
+        if let Some((start, rest)) = stack.pop() {
+          stack = rest
+          jumps[start] = i
+          jumps[i] = start
+        }
+      },
+      _ => {},
+    }
+  }
+  Program { commands: commands, jumps: jumps }
+}
+
+// The tape is kept in locals (`tape`, `pos`) rather than a Tape struct with
+// methods: updating an array field through `self` is far slower in Shiki.
+fn run_program(p: Program) -> Int {
+  let mut result = 0
+  let mut tape = Array.filled(TAPE_SIZE, 0)
+  let mut pos = 0
+  let mut pc = 0
+  let cmds = p.commands
+  let jumps = p.jumps
+  while pc < cmds.len() {
+    match cmds[pc] {
+      '+' => { tape[pos] = (tape[pos] + 1) & 255 },
+      '-' => { tape[pos] = (tape[pos] - 1) & 255 },
+      '>' => {
+        pos += 1
+        if pos >= tape.len() { tape = tape.push(0) }
+      },
+      '<' => { if pos > 0 { pos -= 1 } },
+      '[' => {
+        if tape[pos] == 0 {
+          pc = jumps[pc]
+          continue
+        }
+      },
+      ']' => {
+        if tape[pos] != 0 {
+          pc = jumps[pc]
+          continue
+        }
+      },
+      // Only the low 32 bits reach the checksum, so the int64 value is
+      // kept masked instead of wrapping at 64 bits.
+      '.' => { result = h.u32((result << 2) + tape[pos]) },
+      _ => {},
+    }
+    pc += 1
+  }
+  result
+}
+
+// The warmup runs `warmup_program` without touching the result.
+pub struct BrainfuckArray { program_text: String, warmup_text: String, result: Int }
+
+pub fn prepare_array(cfg: h.Config, r: Cell[Int]) -> BrainfuckArray effects { State } {
+  BrainfuckArray {
+    program_text: cfg.program.unwrap(),
+    warmup_text: cfg.warmup_program.unwrap(),
+    result: 0,
+  }
+}
+
+impl h.Bench for BrainfuckArray {
+  fn warmup(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let _ = run_program(new_program(self.warmup_text))
+    self
+  }
+
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let run_result = run_program(new_program(self.program_text))
+    BrainfuckArray { result: h.u32(self.result + run_result), ..self }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}
+
+// Brainfuck::Recursion: a parsed tree of operations run recursively.
+
+enum Op { Inc, Dec, Next, Prev, Print, Loop(Array[Op]) }
+
+fn parse_program(chars: Array[Char], mut pos: Int) -> (Array[Op], Int) {
+  let mut res: Array[Op] = []
+  while pos < chars.len() {
+    let c = chars[pos]
+    pos += 1
+    match c {
+      '+' => { res = res.push(Inc) },
+      '-' => { res = res.push(Dec) },
+      '>' => { res = res.push(Next) },
+      '<' => { res = res.push(Prev) },
+      '.' => { res = res.push(Print) },
+      '[' => {
+        let (loop_ops, next) = parse_program(chars, pos)
+        pos = next
+        res = res.push(Loop(loop_ops))
+      },
+      ']' => return (res, pos),
+      _ => {},
+    }
+  }
+  (res, pos)
+}
+
+// The tape, its position and the printed result, threaded through the
+// recursion by value.
+struct Tape { tape: Array[Int], pos: Int, result: Int }
+
+fn run_ops(ops: Array[Op], t: Tape) -> Tape {
+  let Tape { tape: mut tape, pos: mut pos, result: mut result } = t
+  for i in 0..<ops.len() {
+    match ops[i] {
+      Inc => { tape[pos] = (tape[pos] + 1) & 255 },
+      Dec => { tape[pos] = (tape[pos] - 1) & 255 },
+      Next => {
+        pos += 1
+        if pos >= tape.len() { tape = tape.push(0) }
+      },
+      Prev => { if pos > 0 { pos -= 1 } },
+      Print => { result = h.u32((result << 2) + tape[pos]) },
+      Loop(body) => {
+        while tape[pos] != 0 {
+          let next = run_ops(body, Tape { tape: tape, pos: pos, result: result })
+          tape = next.tape
+          pos = next.pos
+          result = next.result
+        }
+      },
+    }
+  }
+  Tape { tape: tape, pos: pos, result: result }
+}
+
+fn run_text(text: String) -> Int {
+  let (ops, _) = parse_program(text.chars().collect(), 0)
+  run_ops(ops, Tape { tape: Array.filled(TAPE_SIZE, 0), pos: 0, result: 0 }).result
+}
+
+pub struct BrainfuckRecursion { text: String, warmup_text: String, result: Int }
+
+pub fn prepare_recursion(cfg: h.Config, r: Cell[Int]) -> BrainfuckRecursion effects { State } {
+  BrainfuckRecursion {
+    text: cfg.program.unwrap(),
+    warmup_text: cfg.warmup_program.unwrap(),
+    result: 0,
+  }
+}
+
+impl h.Bench for BrainfuckRecursion {
+  fn warmup(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let _ = run_text(self.warmup_text)
+    self
+  }
+
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    BrainfuckRecursion { result: h.u32(self.result + run_text(self.text)), ..self }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}

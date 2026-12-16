@@ -79,7 +79,7 @@ jobs:
           ./target/debug/shiki prove examples/quantifiers.shiki
           ./target/debug/shiki prove examples/prove-arrays.shiki
           ./target/debug/shiki prove examples/neutrality.shiki
-          ./target/debug/shiki fmt --check examples tests/conformance
+          ./target/debug/shiki fmt --check examples tests/conformance benchmarks/langarena
 
   backends:
     needs: scope
@@ -248,6 +248,9 @@ jobs:
       - name: Verify array workloads, timings and allocation budgets
         if: runner.os == 'Linux'
         run: python scripts/bench_arrays.py --check --iterations 3 > array-performance.json
+      - name: Check the LangArena port against its small inputs
+        if: runner.os == 'Linux'
+        run: TARGET=interpreter benchmarks/langarena/test
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always() && runner.os == 'Linux'
         with:

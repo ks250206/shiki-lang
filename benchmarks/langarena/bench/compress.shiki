@@ -1,0 +1,686 @@
+module bench.compress
+
+import bench.helper as h
+import std.bytes
+
+// Compress::* benchmarks: Burrows-Wheeler, Huffman, arithmetic and LZW
+// coding over a repeated "ABRACADABRA". Bytes are Ints in 0..=255.
+
+pub fn generate_test_data(size: Int) -> Array[Int] {
+  let pattern = bytes.utf8("ABRACADABRA").unwrap()
+  let mut data = h.filled(size, 0)
+  for i in 0..<size { data[i] = pattern[i % pattern.len()] }
+  data
+}
+
+// ---- Burrows-Wheeler transform ----
+
+pub struct BWTResult { transformed: Array[Int], original_idx: Int }
+
+fn bwt_transform(input: Array[Int]) -> BWTResult {
+  let n = input.len()
+  if n == 0 {
+    return BWTResult { transformed: [], original_idx: 0 }
+  }
+
+  let mut counts = Array.filled(256, 0)
+  for i in 0..<n { counts[input[i]] += 1 }
+
+  let mut positions = Array.filled(256, 0)
+  let mut total = 0
+  for i in 0..<256 {
+    positions[i] = total
+    total += counts[i]
+    counts[i] = 0
+  }
+
+  let mut sa = h.filled(n, 0)
+  for i in 0..<n {
+    let byte_val = input[i]
+    sa[positions[byte_val] + counts[byte_val]] = i
+    counts[byte_val] += 1
+  }
+
+  if n > 1 {
+    let mut rank = h.filled(n, 0)
+    let mut current_rank = 0
+    let mut prev_char = input[sa[0]]
+    for i in 0..<n {
+      let idx = sa[i]
+      let curr_char = input[idx]
+      if curr_char != prev_char {
+        current_rank += 1
+        prev_char = curr_char
+      }
+      rank[idx] = current_rank
+    }
+
+    let mut k = 1
+    while k < n {
+      let mut pairs = h.filled(n, (0, 0))
+      for i in 0..<n { pairs[i] = (rank[i], rank[(i + k) % n]) }
+
+      // Tuples compare by first, then second, like the reference comparator.
+      sa = sa.sort_by_key(fn(i: Int) { pairs[i] })
+
+      let mut new_rank = h.filled(n, 0)
+      new_rank[sa[0]] = 0
+      for i in 1..<n {
+        let prev_idx = sa[i - 1]
+        let curr_idx = sa[i]
+        if pairs[prev_idx] == pairs[curr_idx] {
+          new_rank[curr_idx] = new_rank[prev_idx]
+        } else {
+          new_rank[curr_idx] = new_rank[prev_idx] + 1
+        }
+      }
+
+      rank = new_rank
+      k *= 2
+    }
+  }
+
+  let mut transformed = h.filled(n, 0)
+  let mut original_idx = 0
+  for i in 0..<n {
+    let suffix = sa[i]
+    if suffix == 0 {
+      transformed[i] = input[n - 1]
+      original_idx = i
+    } else {
+      transformed[i] = input[suffix - 1]
+    }
+  }
+  BWTResult { transformed: transformed, original_idx: original_idx }
+}
+
+fn bwt_inverse(bwt_result: BWTResult) -> Array[Int] {
+  let bwt = bwt_result.transformed
+  let n = bwt.len()
+  if n == 0 {
+    return []
+  }
+
+  let mut counts = Array.filled(256, 0)
+  for b in bwt { counts[b] += 1 }
+
+  let mut positions = Array.filled(256, 0)
+  let mut total = 0
+  for i in 0..<256 {
+    positions[i] = total
+    total += counts[i]
+  }
+
+  let mut next = h.filled(n, 0)
+  let mut temp_counts = Array.filled(256, 0)
+  for i in 0..<n {
+    let byte_idx = bwt[i]
+    next[positions[byte_idx] + temp_counts[byte_idx]] = i
+    temp_counts[byte_idx] += 1
+  }
+
+  let mut result = h.filled(n, 0)
+  let mut idx = bwt_result.original_idx
+  for i in 0..<n {
+    idx = next[idx]
+    result[i] = bwt[idx]
+  }
+  result
+}
+
+pub struct BWTEncode { test_data: Array[Int], bwt_result: BWTResult, result: Int }
+
+pub fn prepare_bwt_encode(cfg: h.Config, r: Cell[Int]) -> BWTEncode effects { State } {
+  BWTEncode {
+    test_data: generate_test_data(cfg.size.unwrap()),
+    bwt_result: BWTResult { transformed: [], original_idx: 0 },
+    result: 0,
+  }
+}
+
+impl h.Bench for BWTEncode {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let res = bwt_transform(self.test_data)
+    let len = res.transformed.len()
+    BWTEncode { bwt_result: res, result: h.u32(self.result + len), ..self }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}
+
+pub struct BWTDecode { test_data: Array[Int], inverted: Array[Int], bwt_result: BWTResult, result: Int }
+
+pub fn prepare_bwt_decode(cfg: h.Config, r: Cell[Int]) -> BWTDecode effects { State } {
+  let encoder = prepare_bwt_encode(cfg, r).run(r, 0)
+  BWTDecode { test_data: encoder.test_data, inverted: [], bwt_result: encoder.bwt_result, result: 0 }
+}
+
+impl h.Bench for BWTDecode {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let inverted = bwt_inverse(self.bwt_result)
+    let len = inverted.len()
+    BWTDecode { inverted: inverted, result: h.u32(self.result + len), ..self }
+  }
+
+  fn checksum(self: Self) -> Int {
+    if self.inverted == self.test_data { h.u32(self.result + 100000) } else { self.result }
+  }
+}
+
+// ---- Huffman coding ----
+
+pub enum HuffmanNode {
+  // frequency, byte
+  Leaf(Int, Int),
+  // frequency, left, right
+  Inner(Int, HuffmanNode, HuffmanNode),
+}
+
+fn frequency(node: HuffmanNode) -> Int {
+  match node {
+    Leaf(f, _) => f,
+    Inner(f, _, _) => f,
+  }
+}
+
+pub struct HuffmanCodes { code_lengths: Array[Int], codes: Array[Int] }
+
+pub struct EncodedResult { data: Array[Int], bit_count: Int, frequencies: Array[Int] }
+
+fn build_huffman_tree(frequencies: Array[Int]) -> HuffmanNode {
+  let mut nodes: Array[HuffmanNode] = []
+  for i in 0..<256 {
+    if frequencies[i] > 0 { nodes = nodes.push(Leaf(frequencies[i], i)) }
+  }
+  nodes = nodes.sort_by_key(frequency)
+
+  if nodes.len() == 1 {
+    let node = nodes[0]
+    return Inner(frequency(node), node, Leaf(0, 0))
+  }
+
+  while nodes.len() > 1 {
+    let left = nodes[0]
+    let right = nodes[1]
+    nodes = nodes.skip(2)
+    let parent = Inner(frequency(left) + frequency(right), left, right)
+    let pos = match nodes.binary_search_by_key(frequency(parent), frequency) {
+      Ok(i) => i,
+      Err(i) => i,
+    }
+    nodes = nodes.insert(pos, parent)
+  }
+  nodes[0]
+}
+
+fn build_huffman_codes(node: HuffmanNode, code: Int, length: Int, codes: HuffmanCodes) -> HuffmanCodes {
+  match node {
+    Leaf(_, byte_val) => {
+      if length > 0 || byte_val != 0 {
+        let mut c = codes
+        c.code_lengths[byte_val] = length
+        c.codes[byte_val] = code
+        c
+      } else {
+        codes
+      }
+    },
+    Inner(_, left, right) => {
+      let c = build_huffman_codes(left, code << 1, length + 1, codes)
+      build_huffman_codes(right, (code << 1) | 1, length + 1, c)
+    },
+  }
+}
+
+fn huffman_encode(data: Array[Int], codes: HuffmanCodes) -> EncodedResult {
+  let mut result: Array[Int] = []
+  let mut current_byte = 0
+  let mut bit_pos = 0
+  let mut total_bits = 0
+
+  for b in data {
+    let code = codes.codes[b]
+    let length = codes.code_lengths[b]
+    if length <= 0 { continue }
+    let mut i = length - 1
+    while i >= 0 {
+      if (code & (1 << i)) != 0 { current_byte = current_byte | (1 << (7 - bit_pos)) }
+      bit_pos += 1
+      total_bits += 1
+      if bit_pos == 8 {
+        result = result.push(current_byte)
+        current_byte = 0
+        bit_pos = 0
+      }
+      i -= 1
+    }
+  }
+  if bit_pos > 0 { result = result.push(current_byte) }
+  EncodedResult { data: result, bit_count: total_bits, frequencies: [] }
+}
+
+pub struct HuffEncode { test_data: Array[Int], encoded: EncodedResult, result: Int }
+
+pub fn prepare_huff_encode(cfg: h.Config, r: Cell[Int]) -> HuffEncode effects { State } {
+  HuffEncode {
+    test_data: generate_test_data(cfg.size.unwrap()),
+    encoded: EncodedResult { data: [], bit_count: 0, frequencies: [] },
+    result: 0,
+  }
+}
+
+impl h.Bench for HuffEncode {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let mut frequencies = Array.filled(256, 0)
+    for b in self.test_data { frequencies[b] += 1 }
+
+    let tree = build_huffman_tree(frequencies)
+    let empty = HuffmanCodes { code_lengths: Array.filled(256, 0), codes: Array.filled(256, 0) }
+    let codes = build_huffman_codes(tree, 0, 0, empty)
+
+    let encoded = EncodedResult { frequencies: frequencies, ..huffman_encode(self.test_data, codes) }
+    let len = encoded.data.len()
+    HuffEncode { encoded: encoded, result: h.u32(self.result + len), ..self }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}
+
+fn huffman_decode(encoded: Array[Int], root: HuffmanNode, bit_count: Int) -> Array[Int] {
+  if encoded.len() == 0 {
+    return []
+  }
+
+  let mut result: Array[Int] = []
+  let mut current_node = root
+  let mut bits_processed = 0
+  let mut byte_index = 0
+
+  while bits_processed < bit_count && byte_index < encoded.len() {
+    let byte_val = encoded[byte_index]
+    byte_index += 1
+
+    let mut bit_pos = 7
+    while bit_pos >= 0 && bits_processed < bit_count {
+      let bit = ((byte_val >> bit_pos) & 1) == 1
+      bits_processed += 1
+
+      current_node = match current_node {
+        Inner(_, left, right) => if bit { right } else { left },
+        // Unreachable: a leaf restarts from the root, which is inner.
+        Leaf(_, _) => current_node,
+      }
+      match current_node {
+        Leaf(_, byte_out) => {
+          result = result.push(byte_out)
+          current_node = root
+        },
+        Inner(_, _, _) => {},
+      }
+      bit_pos -= 1
+    }
+  }
+  result
+}
+
+pub struct HuffDecode { test_data: Array[Int], decoded: Array[Int], encoded: EncodedResult, result: Int }
+
+pub fn prepare_huff_decode(cfg: h.Config, r: Cell[Int]) -> HuffDecode effects { State } {
+  let encoder = prepare_huff_encode(cfg, r).run(r, 0)
+  HuffDecode { test_data: encoder.test_data, decoded: [], encoded: encoder.encoded, result: 0 }
+}
+
+impl h.Bench for HuffDecode {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let tree = build_huffman_tree(self.encoded.frequencies)
+    let decoded = huffman_decode(self.encoded.data, tree, self.encoded.bit_count)
+    let len = decoded.len()
+    HuffDecode { decoded: decoded, result: h.u32(self.result + len), ..self }
+  }
+
+  fn checksum(self: Self) -> Int {
+    if self.decoded == self.test_data { h.u32(self.result + 100000) } else { self.result }
+  }
+}
+
+// ---- Arithmetic coding ----
+
+struct ArithFreqTable { total: Int, low: Array[Int], high: Array[Int] }
+
+fn new_arith_freq_table(frequencies: Array[Int]) -> ArithFreqTable {
+  let mut total = 0
+  for f in frequencies { total += f }
+  let mut low = Array.filled(256, 0)
+  let mut high = Array.filled(256, 0)
+  let mut cum = 0
+  for i in 0..<256 {
+    low[i] = cum
+    cum += frequencies[i]
+    high[i] = cum
+  }
+  ArithFreqTable { total: total, low: low, high: high }
+}
+
+struct BitOutputStream { buffer: Int, bit_pos: Int, bytes: Array[Int], bits_written: Int }
+
+impl BitOutputStream {
+  fn new() -> Self { BitOutputStream { buffer: 0, bit_pos: 0, bytes: [], bits_written: 0 } }
+
+  fn write_bit(self: Self, bit: Int) -> Self {
+    let mut s = self
+    s.buffer = (s.buffer << 1) | (bit & 1)
+    s.bit_pos += 1
+    s.bits_written += 1
+    if s.bit_pos == 8 {
+      s.bytes = s.bytes.push(s.buffer)
+      s.buffer = 0
+      s.bit_pos = 0
+    }
+    s
+  }
+
+  fn flush(self: Self) -> Array[Int] {
+    if self.bit_pos > 0 { self.bytes.push(self.buffer << (8 - self.bit_pos)) } else { self.bytes }
+  }
+}
+
+pub struct ArithEncodedResult { data: Array[Int], bit_count: Int, frequencies: Array[Int] }
+
+fn arith_encode(data: Array[Int]) -> ArithEncodedResult {
+  let mut frequencies = Array.filled(256, 0)
+  for b in data { frequencies[b] += 1 }
+  let freq_table = new_arith_freq_table(frequencies)
+
+  let mut low = 0
+  let mut high = 0xFFFFFFFF
+  let mut pending = 0
+  let mut output = BitOutputStream.new()
+
+  for b in data {
+    let range = high - low + 1
+    high = low + (range * freq_table.high[b] / freq_table.total) - 1
+    low = low + (range * freq_table.low[b] / freq_table.total)
+
+    loop {
+      if high < 0x80000000 {
+        output = output.write_bit(0)
+        for _ in 0..<pending { output = output.write_bit(1) }
+        pending = 0
+      } else if low >= 0x80000000 {
+        output = output.write_bit(1)
+        for _ in 0..<pending { output = output.write_bit(0) }
+        pending = 0
+        low -= 0x80000000
+        high -= 0x80000000
+      } else if low >= 0x40000000 && high < 0xC0000000 {
+        pending += 1
+        low -= 0x40000000
+        high -= 0x40000000
+      } else {
+        break
+      }
+      low = low << 1
+      high = ((high << 1) | 1) & 0xFFFFFFFF
+    }
+  }
+
+  pending += 1
+  if low < 0x40000000 {
+    output = output.write_bit(0)
+    for _ in 0..<pending { output = output.write_bit(1) }
+  } else {
+    output = output.write_bit(1)
+    for _ in 0..<pending { output = output.write_bit(0) }
+  }
+
+  let bit_count = output.bits_written
+  ArithEncodedResult { data: output.flush(), bit_count: bit_count, frequencies: frequencies }
+}
+
+struct BitInputStream { bytes: Array[Int], byte_pos: Int, bit_pos: Int, current_byte: Int }
+
+impl BitInputStream {
+  fn new(bytes: Array[Int]) -> Self {
+    let current = if bytes.len() > 0 { bytes[0] } else { 0 }
+    BitInputStream { bytes: bytes, byte_pos: 0, bit_pos: 0, current_byte: current }
+  }
+
+  // Returns the next bit and the advanced stream.
+  fn read_bit(self: Self) -> (Int, Self) {
+    let mut s = self
+    if s.bit_pos == 8 {
+      s.byte_pos += 1
+      s.bit_pos = 0
+      s.current_byte = if s.byte_pos < s.bytes.len() { s.bytes[s.byte_pos] } else { 0 }
+    }
+    let bit = (s.current_byte >> (7 - s.bit_pos)) & 1
+    s.bit_pos += 1
+    (bit, s)
+  }
+}
+
+fn arith_decode(encoded: ArithEncodedResult) -> Array[Int] {
+  let frequencies = encoded.frequencies
+  let mut total = 0
+  for f in frequencies { total += f }
+  let data_size = total
+
+  let mut low_table = Array.filled(256, 0)
+  let mut high_table = Array.filled(256, 0)
+  let mut cum = 0
+  for i in 0..<256 {
+    low_table[i] = cum
+    cum += frequencies[i]
+    high_table[i] = cum
+  }
+
+  let mut result = h.filled(data_size, 0)
+  let mut input = BitInputStream.new(encoded.data)
+
+  let mut value = 0
+  for _ in 0..<32 {
+    let (bit, next) = input.read_bit()
+    input = next
+    value = (value << 1) | bit
+  }
+
+  let mut low = 0
+  let mut high = 0xFFFFFFFF
+
+  for j in 0..<data_size {
+    let range = high - low + 1
+    let scaled = ((value - low + 1) * total - 1) / range
+
+    // Leftmost match plus one, like Go's slices.BinarySearch.
+    let symbol = match high_table.binary_search(scaled) {
+      Ok(i) => i + 1,
+      Err(i) => i,
+    }
+    result[j] = symbol
+
+    high = low + (range * high_table[symbol] / total) - 1
+    low = low + (range * low_table[symbol] / total)
+
+    loop {
+      if high < 0x80000000 {
+      } else if low >= 0x80000000 {
+        value -= 0x80000000
+        low -= 0x80000000
+        high -= 0x80000000
+      } else if low >= 0x40000000 && high < 0xC0000000 {
+        value -= 0x40000000
+        low -= 0x40000000
+        high -= 0x40000000
+      } else {
+        break
+      }
+      low = low << 1
+      high = (high << 1) | 1
+      let (bit, next) = input.read_bit()
+      input = next
+      value = (value << 1) | bit
+    }
+  }
+  result
+}
+
+pub struct ArithEncode { test_data: Array[Int], encoded: ArithEncodedResult, result: Int }
+
+pub fn prepare_arith_encode(cfg: h.Config, r: Cell[Int]) -> ArithEncode effects { State } {
+  ArithEncode {
+    test_data: generate_test_data(cfg.size.unwrap()),
+    encoded: ArithEncodedResult { data: [], bit_count: 0, frequencies: [] },
+    result: 0,
+  }
+}
+
+impl h.Bench for ArithEncode {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let encoded = arith_encode(self.test_data)
+    let len = encoded.data.len()
+    ArithEncode { encoded: encoded, result: h.u32(self.result + len), ..self }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}
+
+pub struct ArithDecode { test_data: Array[Int], decoded: Array[Int], encoded: ArithEncodedResult, result: Int }
+
+pub fn prepare_arith_decode(cfg: h.Config, r: Cell[Int]) -> ArithDecode effects { State } {
+  let encoder = prepare_arith_encode(cfg, r).run(r, 0)
+  ArithDecode { test_data: encoder.test_data, decoded: [], encoded: encoder.encoded, result: 0 }
+}
+
+impl h.Bench for ArithDecode {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let decoded = arith_decode(self.encoded)
+    let len = decoded.len()
+    ArithDecode { decoded: decoded, result: h.u32(self.result + len), ..self }
+  }
+
+  fn checksum(self: Self) -> Int {
+    if self.decoded == self.test_data { h.u32(self.result + 100000) } else { self.result }
+  }
+}
+
+// ---- LZW ----
+
+pub struct LZWResult { data: Array[Int], dict_size: Int }
+
+// One-character strings for the byte values, so that a String holds bytes
+// like Go's string(byte).
+fn byte_strings() -> Array[String] {
+  Array.from_fn(256, fn(i: Int) { i.to_char().unwrap().to_string() })
+}
+
+fn lzw_encode(input: Array[Int]) -> LZWResult {
+  if input.len() == 0 {
+    return LZWResult { data: [], dict_size: 256 }
+  }
+
+  let chars = byte_strings()
+  let mut dict: Map[String, Int] = Map.new()
+  for i in 0..<256 { dict = dict.insert(chars[i], i) }
+
+  let mut next_code = 256
+  let mut result: Array[Int] = []
+  let mut current = chars[input[0]]
+
+  for i in 1..<input.len() {
+    let next_char = chars[input[i]]
+    let new_str = current + next_char
+    if dict.contains_key(new_str) {
+      current = new_str
+    } else {
+      let code = dict.get(current).unwrap()
+      result = result.push((code >> 8) & 0xFF)
+      result = result.push(code & 0xFF)
+      dict = dict.insert(new_str, next_code)
+      next_code += 1
+      current = next_char
+    }
+  }
+
+  let code = dict.get(current).unwrap()
+  result = result.push((code >> 8) & 0xFF)
+  result = result.push(code & 0xFF)
+  LZWResult { data: result, dict_size: next_code }
+}
+
+fn lzw_decode(encoded: LZWResult) -> Array[Int] {
+  if encoded.data.len() == 0 {
+    return []
+  }
+
+  let mut dict = byte_strings()
+  let data = encoded.data
+  let mut result: Array[Int] = []
+  let mut pos = 0
+
+  let old_code = (data[pos] << 8) | data[pos + 1]
+  pos += 2
+
+  let mut old_str = dict[old_code]
+  for c in old_str.chars() { result = result.push(c.to_int()) }
+
+  let mut next_code = 256
+
+  while pos < data.len() {
+    let new_code = (data[pos] << 8) | data[pos + 1]
+    pos += 2
+
+    let new_str = if new_code < next_code {
+      dict[new_code]
+    } else if new_code == next_code {
+      old_str + old_str.get(0).unwrap().to_string()
+    } else {
+      return []
+    }
+
+    for c in new_str.chars() { result = result.push(c.to_int()) }
+
+    dict = dict.push(old_str + new_str.get(0).unwrap().to_string())
+    next_code += 1
+    old_str = new_str
+  }
+  result
+}
+
+pub struct LZWEncode { test_data: Array[Int], encoded: LZWResult, result: Int }
+
+pub fn prepare_lzw_encode(cfg: h.Config, r: Cell[Int]) -> LZWEncode effects { State } {
+  LZWEncode {
+    test_data: generate_test_data(cfg.size.unwrap()),
+    encoded: LZWResult { data: [], dict_size: 0 },
+    result: 0,
+  }
+}
+
+impl h.Bench for LZWEncode {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let encoded = lzw_encode(self.test_data)
+    let len = encoded.data.len()
+    LZWEncode { encoded: encoded, result: h.u32(self.result + len), ..self }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}
+
+pub struct LZWDecode { test_data: Array[Int], decoded: Array[Int], encoded: LZWResult, result: Int }
+
+pub fn prepare_lzw_decode(cfg: h.Config, r: Cell[Int]) -> LZWDecode effects { State } {
+  let encoder = prepare_lzw_encode(cfg, r).run(r, 0)
+  LZWDecode { test_data: encoder.test_data, decoded: [], encoded: encoder.encoded, result: 0 }
+}
+
+impl h.Bench for LZWDecode {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let decoded = lzw_decode(self.encoded)
+    let len = decoded.len()
+    LZWDecode { decoded: decoded, result: h.u32(self.result + len), ..self }
+  }
+
+  fn checksum(self: Self) -> Int {
+    if self.decoded == self.test_data { h.u32(self.result + 100000) } else { self.result }
+  }
+}

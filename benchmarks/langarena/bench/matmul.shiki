@@ -1,0 +1,123 @@
+module bench.matmul
+
+import bench.helper as h
+
+fn matgen(n: Int) -> Array[Array[F64]] {
+  let tmp = 1.0 / n.to_f64() / n.to_f64()
+  let mut a: Array[Array[F64]] = []
+  for i in 0..<n {
+    let mut row = Array.filled(n, 0.0)
+    for j in 0..<n {
+      row[j] = tmp * (i - j).to_f64() * (i + j).to_f64()
+    }
+    a = a.push(row)
+  }
+  a
+}
+
+fn transpose(b: Array[Array[F64]]) -> Array[Array[F64]] {
+  let n = b.len()
+  let mut b_t: Array[Array[F64]] = []
+  for i in 0..<n {
+    let mut row = Array.filled(n, 0.0)
+    for j in 0..<n {
+      row[j] = b[j][i]
+    }
+    b_t = b_t.push(row)
+  }
+  b_t
+}
+
+fn row_times(ai: Array[F64], b_t: Array[Array[F64]]) -> Array[F64] {
+  let n = b_t.len()
+  let mut ci = Array.filled(n, 0.0)
+  for j in 0..<n {
+    let mut s = 0.0
+    let b_tj = b_t[j]
+    for k in 0..<n {
+      s += ai[k] * b_tj[k]
+    }
+    ci[j] = s
+  }
+  ci
+}
+
+fn matmul_sequential(a: Array[Array[F64]], b: Array[Array[F64]]) -> Array[Array[F64]] {
+  let b_t = transpose(b)
+  let mut c: Array[Array[F64]] = []
+  for i in 0..<a.len() {
+    c = c.push(row_times(a[i], b_t))
+  }
+  c
+}
+
+// One worker's share of the parallel product: the rows of block `w` out of
+// `workers` contiguous blocks.
+async fn rows_times(a: Array[Array[F64]], b_t: Array[Array[F64]], w: Int, workers: Int) -> Array[Array[F64]] effects { Async } {
+  let n = a.len()
+  let mut rows: Array[Array[F64]] = []
+  for i in (w * n / workers)..<((w + 1) * n / workers) {
+    rows = rows.push(row_times(a[i], b_t))
+  }
+  rows
+}
+
+// The reference feeds row indices to `num_threads` goroutines. Here the rows
+// are split into `num_threads` contiguous ranges, run by `Task.all` with at
+// most `num_threads` tasks at once, and the partial results are joined.
+async fn matmul_parallel(a: Array[Array[F64]], b: Array[Array[F64]], num_threads: Int) -> Array[Array[F64]] effects { Async } {
+  let b_t = transpose(b)
+  let workers = (0..<num_threads).collect()
+  let parts = await Task.all(workers, num_threads, fn(w: Int) { rows_times(a, b_t, w, num_threads) })
+  parts.flatten()
+}
+
+pub struct Matmul { n: Int, a: Array[Array[F64]], b: Array[Array[F64]], threads: Int, result: Int }
+
+fn prepare(cfg: h.Config, threads: Int) -> Matmul {
+  let n = cfg.n.unwrap()
+  Matmul { n: n, a: matgen(n), b: matgen(n), threads: threads, result: 0 }
+}
+
+fn add_center(m: Matmul, c: Array[Array[F64]]) -> Matmul {
+  let mid = m.n >> 1
+  Matmul { result: h.u32(m.result + h.checksum_f64(c[mid][mid])), ..m }
+}
+
+pub struct MatmulSingle { m: Matmul }
+
+pub fn prepare_single(cfg: h.Config, r: Cell[Int]) -> MatmulSingle effects { State } {
+  MatmulSingle { m: prepare(cfg, 1) }
+}
+
+impl h.Bench for MatmulSingle {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    MatmulSingle { m: add_center(self.m, matmul_sequential(self.m.a, self.m.b)) }
+  }
+
+  fn checksum(self: Self) -> Int { self.m.result }
+}
+
+// Matmul::T4, T8 and T16 differ only in the number of workers.
+pub struct MatmulThreads { m: Matmul }
+
+pub fn prepare_t4(cfg: h.Config, r: Cell[Int]) -> MatmulThreads effects { State } {
+  MatmulThreads { m: prepare(cfg, 4) }
+}
+
+pub fn prepare_t8(cfg: h.Config, r: Cell[Int]) -> MatmulThreads effects { State } {
+  MatmulThreads { m: prepare(cfg, 8) }
+}
+
+pub fn prepare_t16(cfg: h.Config, r: Cell[Int]) -> MatmulThreads effects { State } {
+  MatmulThreads { m: prepare(cfg, 16) }
+}
+
+impl h.AsyncBench for MatmulThreads {
+  async fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { Async, State } {
+    let c = await matmul_parallel(self.m.a, self.m.b, self.m.threads)
+    MatmulThreads { m: add_center(self.m, c) }
+  }
+
+  fn checksum(self: Self) -> Int { self.m.result }
+}

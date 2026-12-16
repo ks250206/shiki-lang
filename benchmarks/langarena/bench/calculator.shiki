@@ -1,0 +1,275 @@
+module bench.calculator
+
+import bench.helper as h
+
+// Calculator::Ast generates a program of assignments, parses it into an AST
+// with a recursive-descent parser; Calculator::Interpreter evaluates the AST
+// with the variables in a map. Integers wrap like Go's int64.
+
+const EOF: Char = '\0'
+
+enum Node {
+  Number(Int),
+  Variable(String),
+  BinaryOp { op: Char, left: Node, right: Node },
+  Assignment { name: String, expr: Node },
+}
+
+// The parser works on the program as characters (the program is ASCII, so
+// they match Go's bytes). Its position and current character are cells, like
+// the fields of Go's *Parser.
+struct Parser {
+  input: Array[Char],
+  len: Int,
+  pos: Cell[Int],
+  current: Cell[Char],
+}
+
+impl Parser {
+  fn new(text: String) -> Parser effects { State } {
+    let input: Array[Char] = text.chars().collect()
+    let first = if input.len() > 0 { input[0] } else { EOF }
+    Parser { input, len: input.len(), pos: Cell.new(0), current: Cell.new(first) }
+  }
+
+  fn parse(self: Self) -> Array[Node] effects { State } {
+    let mut nodes: Array[Node] = []
+    while self.current.get() != EOF {
+      self.skip_whitespace()
+      if self.current.get() == EOF { break }
+      nodes = nodes.push(self.parse_expression())
+      self.skip_whitespace()
+      while self.current.get() == '\n' {
+        self.advance()
+        self.skip_whitespace()
+      }
+    }
+    nodes
+  }
+
+  fn parse_expression(self: Self) -> Node effects { State } {
+    let mut node = self.parse_term()
+    loop {
+      self.skip_whitespace()
+      let c = self.current.get()
+      if c == '+' || c == '-' {
+        self.advance()
+        let right = self.parse_term()
+        node = Node.BinaryOp { op: c, left: node, right }
+      } else {
+        break
+      }
+    }
+    node
+  }
+
+  fn parse_term(self: Self) -> Node effects { State } {
+    let mut node = self.parse_factor()
+    loop {
+      self.skip_whitespace()
+      let c = self.current.get()
+      if c == '*' || c == '/' || c == '%' {
+        self.advance()
+        let right = self.parse_factor()
+        node = Node.BinaryOp { op: c, left: node, right }
+      } else {
+        break
+      }
+    }
+    node
+  }
+
+  fn parse_factor(self: Self) -> Node effects { State } {
+    self.skip_whitespace()
+    let c = self.current.get()
+    if c.is_ascii_digit() {
+      self.parse_number()
+    } else if c.is_ascii_alphabetic() {
+      self.parse_variable()
+    } else if c == '(' {
+      self.advance()
+      let node = self.parse_expression()
+      self.skip_whitespace()
+      if self.current.get() == ')' { self.advance() }
+      node
+    } else {
+      self.advance()
+      Node.Number(0)
+    }
+  }
+
+  fn parse_number(self: Self) -> Node effects { State } {
+    let start = self.pos.get()
+    while self.current.get().is_ascii_digit() { self.advance() }
+    Node.Number(self.text(start).to_int().unwrap_or(0))
+  }
+
+  fn parse_variable(self: Self) -> Node effects { State } {
+    let start = self.pos.get()
+    while self.current.get().is_ascii_alphanumeric() { self.advance() }
+    let name = self.text(start)
+    self.skip_whitespace()
+    if self.current.get() == '=' {
+      self.advance()
+      let expr = self.parse_expression()
+      return Node.Assignment { name, expr }
+    }
+    Node.Variable(name)
+  }
+
+  // The input from `start` up to the current position.
+  fn text(self: Self, start: Int) -> String effects { State } {
+    self.input[start..<self.pos.get()].iter().collect_string()
+  }
+
+  fn advance(self: Self) effects { State } {
+    let pos = self.pos.get() + 1
+    self.pos.set(pos)
+    self.current.set(if pos >= self.len { EOF } else { self.input[pos] })
+  }
+
+  fn skip_whitespace(self: Self) effects { State } {
+    while is_whitespace(self.current.get()) { self.advance() }
+  }
+}
+
+// Go's set: no form feed, unlike Char.is_ascii_whitespace.
+fn is_whitespace(c: Char) -> Bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+pub struct Ast { n: Int, result: Int, text: String, expressions: Array[Node] }
+
+fn generate_random_program(r: Cell[Int], n: Int) -> String effects { State } {
+  let mut out = "v0 = 1\n"
+  for i in 0..<10 {
+    let v = i + 1
+    out += format("v{} = v{} + {}\n", v, v - 1, v)
+  }
+  for i in 0..<n {
+    let v = i + 10
+    out += format("v{} = v{} + ", v, v - 1)
+    out += match h.next_int(r, 10) {
+      0 => format(
+        "(v{} / 3) * 4 - {} / (3 + (18 - v{})) % v{} + 2 * ((9 - v{}) * (v{} + 7))",
+        v - 1,
+        i,
+        v - 2,
+        v - 3,
+        v - 6,
+        v - 5,
+      ),
+      1 => format("v{} + (v{} + v{}) * v{} - (v{} / v{})", v - 1, v - 2, v - 3, v - 4, v - 5, v - 6),
+      2 => format("(3789 - (((v{})))) + 1", v - 7),
+      3 => format("4/2 * (1-3) + v{}/v{}", v - 9, v - 5),
+      4 => format("1+2+3+4+5+6+v{}", v - 1),
+      5 => format("(99999 / v{})", v - 3),
+      6 => format("0 + 0 - v{}", v - 8),
+      7 => format("((((((((((v{})))))))))) * 2", v - 6),
+      8 => format("{} * (v{}%6)%7", i, v - 1),
+      _ => format("(1)/(0-v{}) + (v{})", v - 5, v - 7),
+    }
+    out += "\n"
+  }
+  out
+}
+
+pub fn prepare_ast(cfg: h.Config, r: Cell[Int]) -> Ast effects { State } {
+  let n = cfg.operations.unwrap()
+  Ast { n, result: 0, text: generate_random_program(r, n), expressions: [] }
+}
+
+impl h.Bench for Ast {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let expressions = Parser.new(self.text).parse()
+    let mut result = h.u32(self.result + expressions.len())
+    if let Some(Node.Assignment { name, .. }) = expressions.last() {
+      result = h.u32(result + h.checksum_str(name))
+    }
+    Ast { result, expressions, ..self }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}
+
+// Go's int64 division: truncates, and MinInt64 / -1 wraps to MinInt64.
+fn go_div(a: Int, b: Int) -> Int { if b == -1 { a.wrapping_neg() } else { a / b } }
+
+fn go_abs(x: Int) -> Int { if x < 0 { x.wrapping_neg() } else { x } }
+
+fn simple_div(a: Int, b: Int) -> Int {
+  if b == 0 {
+    return 0
+  }
+  if (a >= 0 && b > 0) || (a < 0 && b < 0) {
+    go_div(a, b)
+  } else {
+    go_div(go_abs(a), go_abs(b)).wrapping_neg()
+  }
+}
+
+fn simple_mod(a: Int, b: Int) -> Int {
+  if b == 0 {
+    return 0
+  }
+  a.wrapping_sub(simple_div(a, b).wrapping_mul(b))
+}
+
+struct Interpreter { variables: Map[String, Int] }
+
+impl Interpreter {
+  fn new() -> Interpreter { Interpreter { variables: Map.new() } }
+
+  // Returns the interpreter with any assignments applied, and the value.
+  fn evaluate(self: Self, node: Node) -> (Interpreter, Int) {
+    match node {
+      Number(value) => (self, value),
+      Variable(name) => {
+        let value = self.variables.get_or(name, 0)
+        (self, value)
+      },
+      BinaryOp { op, left, right } => {
+        let (i1, l) = self.evaluate(left)
+        let (i2, rv) = i1.evaluate(right)
+        let value = match op {
+          '+' => l.wrapping_add(rv),
+          '-' => l.wrapping_sub(rv),
+          '*' => l.wrapping_mul(rv),
+          '/' => simple_div(l, rv),
+          '%' => simple_mod(l, rv),
+          _ => 0,
+        }
+        (i2, value)
+      },
+      Assignment { name, expr } => {
+        let (i1, value) = self.evaluate(expr)
+        (Interpreter { variables: i1.variables.insert(name, value) }, value)
+      },
+    }
+  }
+
+  fn run(self: Self, expressions: Array[Node]) -> Int {
+    let mut interp = self
+    let mut result = 0
+    for expr in expressions {
+      let (next, value) = interp.evaluate(expr)
+      interp = next
+      result = value
+    }
+    result
+  }
+}
+
+pub struct CalcInterpreter { ast: Array[Node], result: Int }
+
+pub fn prepare_interpreter(cfg: h.Config, r: Cell[Int]) -> CalcInterpreter effects { State } {
+  let ast = prepare_ast(cfg, r).run(r, 0)
+  CalcInterpreter { ast: ast.expressions, result: 0 }
+}
+
+impl h.Bench for CalcInterpreter {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let value = Interpreter.new().run(self.ast)
+    CalcInterpreter { ast: self.ast, result: h.u32(self.result + h.u32(value)) }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}

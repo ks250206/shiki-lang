@@ -1,0 +1,112 @@
+module bench.json
+
+import bench.helper as h
+import std.serde
+
+pub struct Coordinate { x: F64, y: F64, z: F64, name: String, opts: Map[String, (Int, Bool)] }
+
+struct Response { coordinates: Array[Coordinate], info: String }
+
+fn round(val: F64, precision: Int) -> F64 {
+  let ratio = 10.0.pow(precision.to_f64())
+  (val * ratio).round() / ratio
+}
+
+fn make_data(n: Int, r: Cell[Int]) -> Array[Coordinate] effects { State } {
+  let mut data: Array[Coordinate] = []
+  for i in 0..<n {
+    let x = round(h.next_float(r, 1.0), 8)
+    let y = round(h.next_float(r, 1.0), 8)
+    let z = round(h.next_float(r, 1.0), 8)
+    let f = h.next_float(r, 1.0)
+    let k = h.next_int(r, 10000)
+    let opts: Map[String, (Int, Bool)] = Map.new().insert("1", (1, true))
+    data = data.push(Coordinate { x: x, y: y, z: z, name: h.fmt7(f) + " " + k.to_string(), opts: opts })
+  }
+  data
+}
+
+// Keys in declaration order, like Go's encoding/json.
+fn generate(data: Array[Coordinate]) -> String {
+  Json.encode_declared(Response { coordinates: data, info: "some info" }).unwrap()
+}
+
+// The text Json::Generate produces on its first run.
+fn generated_text(cfg: h.Config, r: Cell[Int]) -> String effects { State } {
+  generate(make_data(cfg.coords.unwrap(), r))
+}
+
+fn checksum_xyz(acc: Int, x: F64, y: F64, z: F64) -> Int {
+  h.u32(acc + h.checksum_f64(x) + h.checksum_f64(y) + h.checksum_f64(z))
+}
+
+pub struct Generate { data: Array[Coordinate], text: String, result: Int }
+
+pub fn prepare_generate(cfg: h.Config, r: Cell[Int]) -> Generate effects { State } {
+  Generate { data: make_data(cfg.coords.unwrap(), r), text: "", result: 0 }
+}
+
+impl h.Bench for Generate {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let text = generate(self.data)
+    let result = if text.starts_with("{\"coordinates\":") { h.u32(self.result + 1) } else { self.result }
+    Generate { data: self.data, text: text, result: result }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}
+
+// std.serde.Value is Shiki's untyped JSON document.
+pub struct ParseDom { text: String, result: Int }
+
+pub fn prepare_parse_dom(cfg: h.Config, r: Cell[Int]) -> ParseDom effects { State } {
+  ParseDom { text: generated_text(cfg, r), result: 0 }
+}
+
+impl h.Bench for ParseDom {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let data = serde.parse_json(self.text).unwrap()
+    let coordinates = data.get("coordinates").unwrap().as_array().unwrap()
+    let length = coordinates.len().to_f64()
+    let mut x = 0.0
+    let mut y = 0.0
+    let mut z = 0.0
+    for coord in coordinates {
+      x += coord.get("x").unwrap().as_f64().unwrap()
+      y += coord.get("y").unwrap().as_f64().unwrap()
+      z += coord.get("z").unwrap().as_f64().unwrap()
+    }
+    ParseDom { text: self.text, result: checksum_xyz(self.result, x / length, y / length, z / length) }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}
+
+struct Point { x: F64, y: F64, z: F64 }
+
+struct Coordinates { coordinates: Array[Point] }
+
+pub struct ParseMapping { text: String, result: Int }
+
+pub fn prepare_parse_mapping(cfg: h.Config, r: Cell[Int]) -> ParseMapping effects { State } {
+  ParseMapping { text: generated_text(cfg, r), result: 0 }
+}
+
+impl h.Bench for ParseMapping {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    // Lenient decoding skips the keys the target struct does not declare.
+    let data: Coordinates = Json.decode_lenient(self.text).unwrap()
+    let length = data.coordinates.len().to_f64()
+    let mut x = 0.0
+    let mut y = 0.0
+    let mut z = 0.0
+    for coord in data.coordinates {
+      x += coord.x
+      y += coord.y
+      z += coord.z
+    }
+    ParseMapping { text: self.text, result: checksum_xyz(self.result, x / length, y / length, z / length) }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}

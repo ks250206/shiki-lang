@@ -1,0 +1,69 @@
+module bench.csv
+
+import bench.helper as h
+import std.csv as csvlib
+
+pub struct Parse { data: String, result: Int }
+
+struct Point { x: F64, y: F64, z: F64 }
+
+pub fn prepare_parse(cfg: h.Config, r: Cell[Int]) -> Parse effects { State } {
+  let rows = cfg.rows.unwrap()
+  let mut sb: Array[String] = []
+  for i in 0..<rows {
+    let letter = (65 + i % 26).to_char().unwrap().to_string()
+    let x = h.next_float(r, 1.0)
+    let z = h.next_float(r, 1.0)
+    let y = h.next_float(r, 1.0)
+    // `\\n` is a literal backslash and `n`, as in the reference.
+    sb = sb.push("\"point " + letter + "\\n, \"\"" + (i % 100).to_string() + "\"\"\",")
+    sb = sb.push(x.to_fixed(10).unwrap() + ",")
+    sb = sb.push(",")
+    sb = sb.push(z.to_fixed(10).unwrap() + ",")
+    let flag = if i % 2 == 0 { "true" } else { "false" }
+    sb = sb.push("\"[" + flag + "\\n, " + (i % 100).to_string() + "]\",")
+    sb = sb.push(y.to_fixed(10).unwrap() + "\n")
+  }
+  Parse { data: sb.join(""), result: 0 }
+}
+
+fn parse_float(cell: Option[String]) -> F64 {
+  cell.and_then(fn(s: String) { s.to_f64() }).unwrap_or(0.0)
+}
+
+fn parse_points(csv_data: String) -> Array[Point] {
+  // No header row: every record is data, as with Go's csv.Reader.
+  let records = Csv.records(csv_data, csvlib.options().with_header(false)).unwrap()
+  let mut points: Array[Point] = []
+  for record in records {
+    let x = parse_float(record[1])
+    let z = parse_float(record[3])
+    let y = parse_float(record[5])
+    points = points.push(Point { x: x, y: y, z: z })
+  }
+  points
+}
+
+impl h.Bench for Parse {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let points = parse_points(self.data)
+    if points.is_empty() {
+      return self
+    }
+    let mut x_sum = 0.0
+    let mut y_sum = 0.0
+    let mut z_sum = 0.0
+    for p in points {
+      x_sum += p.x
+      y_sum += p.y
+      z_sum += p.z
+    }
+    let length = points.len().to_f64()
+    let x_avg = x_sum / length
+    let y_avg = y_sum / length
+    let z_avg = z_sum / length
+    Parse { data: self.data, result: h.u32(self.result + h.checksum_f64(x_avg) + h.checksum_f64(y_avg) + h.checksum_f64(z_avg)) }
+  }
+
+  fn checksum(self: Self) -> Int { h.u32(self.result + h.checksum_str(self.data)) }
+}

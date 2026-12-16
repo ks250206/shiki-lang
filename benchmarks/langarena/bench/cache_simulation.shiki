@@ -1,0 +1,147 @@
+module bench.cache_simulation
+
+import bench.helper as h
+
+// The doubly linked list keeps its nodes in an array and links them by
+// index; NIL marks a missing link. The slot of an evicted node is reused
+// for the node added right after the eviction.
+const NIL: Int = -1
+
+struct Node { key: String, value: String, prev: Int, next: Int }
+
+struct LRUCache {
+  capacity: Int,
+  cache: Map[String, Int],
+  nodes: Array[Node],
+  head: Int,
+  tail: Int,
+  size: Int,
+}
+
+fn new_lru_cache(capacity: Int) -> LRUCache {
+  LRUCache { capacity: capacity, cache: Map.new(), nodes: [], head: NIL, tail: NIL, size: 0 }
+}
+
+impl LRUCache {
+  // Returns the updated cache and the value, if the key was present.
+  fn get(self: Self, key: String) -> (Self, Option[String]) {
+    match self.cache.get(key) {
+      Some(n) => {
+        let value = self.nodes[n].value
+        (self.move_to_front(n), Some(value))
+      },
+      None => (self, None),
+    }
+  }
+
+  fn put(self: Self, key: String, value: String) -> Self {
+    let mut c = self
+    match c.cache.get(key) {
+      Some(n) => {
+        c.nodes[n].value = value
+        return c.move_to_front(n)
+      },
+      None => {},
+    }
+    let mut free = NIL
+    if c.size >= c.capacity {
+      let (c2, freed) = c.remove_oldest()
+      c = c2
+      free = freed
+    }
+    let node = Node { key: key, value: value, prev: NIL, next: NIL }
+    let mut n = free
+    if n == NIL {
+      n = c.nodes.len()
+      c.nodes = c.nodes.push(node)
+    } else {
+      c.nodes[n] = node
+    }
+    c.cache = c.cache.insert(key, n)
+    c = c.add_to_front(n)
+    c.size += 1
+    c
+  }
+
+  fn move_to_front(self: Self, n: Int) -> Self {
+    let mut c = self
+    if n == c.head {
+      return c
+    }
+    let prev = c.nodes[n].prev
+    let next = c.nodes[n].next
+    if prev != NIL { c.nodes[prev].next = next }
+    if next != NIL { c.nodes[next].prev = prev }
+    if n == c.tail { c.tail = prev }
+    c.nodes[n].prev = NIL
+    c.nodes[n].next = c.head
+    if c.head != NIL { c.nodes[c.head].prev = n }
+    c.head = n
+    if c.tail == NIL { c.tail = n }
+    c
+  }
+
+  fn add_to_front(self: Self, n: Int) -> Self {
+    let mut c = self
+    c.nodes[n].next = c.head
+    if c.head != NIL { c.nodes[c.head].prev = n }
+    c.head = n
+    if c.tail == NIL { c.tail = n }
+    c
+  }
+
+  // Returns the updated cache and the slot of the removed node (NIL if the
+  // cache was empty).
+  fn remove_oldest(self: Self) -> (Self, Int) {
+    let mut c = self
+    if c.tail == NIL {
+      return (c, NIL)
+    }
+    let oldest = c.tail
+    c.cache = c.cache.remove(c.nodes[oldest].key)
+    let prev = c.nodes[oldest].prev
+    if prev != NIL { c.nodes[prev].next = NIL }
+    c.tail = prev
+    if c.head == oldest { c.head = NIL }
+    c.size -= 1
+    (c, oldest)
+  }
+}
+
+pub struct CacheSimulation { values: Int, cache: LRUCache, hits: Int, misses: Int, result: Int }
+
+pub fn prepare(cfg: h.Config, r: Cell[Int]) -> CacheSimulation effects { State } {
+  CacheSimulation { values: cfg.values.unwrap(), cache: new_lru_cache(cfg.size.unwrap()), hits: 0, misses: 0, result: 5432 }
+}
+
+impl h.Bench for CacheSimulation {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    // Taking the fields apart keeps the cache unshared, so it is updated in
+    // place; `s.cache = s.cache.put(..)` would copy it on every call.
+    let CacheSimulation { values, cache, hits, misses, result } = self
+    let mut lru = cache
+    let mut hit_count = hits
+    let mut miss_count = misses
+    for k in 0..<1000 {
+      let key = "item_" + h.next_int(r, values).to_string()
+      let (c, value) = lru.get(key)
+      lru = c
+      if value.is_some() {
+        hit_count += 1
+        lru = lru.put(key, "updated_" + iteration_id.to_string())
+      } else {
+        miss_count += 1
+        lru = lru.put(key, "new_" + iteration_id.to_string())
+      }
+    }
+    CacheSimulation { values: values, cache: lru, hits: hit_count, misses: miss_count, result: result }
+  }
+
+  fn checksum(self: Self) -> Int {
+    let mut result = self.result
+    result = h.u32((result << 5) + self.hits)
+    result = h.u32((result << 5) + self.misses)
+    result = h.u32((result << 5) + self.cache.size)
+    result
+  }
+}

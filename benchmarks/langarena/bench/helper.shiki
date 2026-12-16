@@ -1,0 +1,124 @@
+module bench.helper
+
+import std.bytes
+
+// Shared pieces of the LangArena harness: the configuration record read from
+// test.js or run.js, the linear congruential generator every benchmark draws
+// from, and the 32-bit checksums. Unsigned 32-bit values are kept in Int and
+// masked with `u32`, which wraps like Go's uint32.
+
+pub struct Config {
+  pub name: String,
+  pub checksum: Option[Int],
+  pub iterations: Option[Int],
+  pub warmup_iterations: Option[Int],
+  pub depth: Option[Int],
+  pub program: Option[String],
+  pub warmup_program: Option[String],
+  pub n: Option[Int],
+  pub size: Option[Int],
+  pub coords: Option[Int],
+  pub rows: Option[Int],
+  pub limit: Option[Int],
+  pub w: Option[Int],
+  pub h: Option[Int],
+  pub values: Option[Int],
+  pub words: Option[Int],
+  pub word_len: Option[Int],
+  pub lines_count: Option[Int],
+  pub count: Option[Int],
+  pub vertices: Option[Int],
+  pub jumps: Option[Int],
+  pub jump_len: Option[Int],
+  pub operations: Option[Int],
+}
+
+pub const MASK32: Int = 0xFFFFFFFF
+const IM: Int = 139968
+const IA: Int = 3877
+const IC: Int = 29573
+pub const SEED: Int = 42
+
+// Wrap an Int to the range of an unsigned 32-bit integer.
+pub fn u32(x: Int) -> Int { x & MASK32 }
+
+// The generator state shared by Prepare, the warmup and the measured runs.
+pub fn rng() -> Cell[Int] effects { State } { Cell.new(SEED) }
+
+pub fn reset(r: Cell[Int]) effects { State } { r.set(SEED) }
+
+pub fn next_int(r: Cell[Int], max: Int) -> Int effects { State } {
+  let v = (r.get() * IA + IC) % IM
+  r.set(v)
+  (v.to_f64() / IM.to_f64() * max.to_f64()).to_int().unwrap()
+}
+
+pub fn next_float(r: Cell[Int], max: F64) -> F64 effects { State } {
+  let v = (r.get() * IA + IC) % IM
+  r.set(v)
+  max * v.to_f64() / IM.to_f64()
+}
+
+// djb2 over the UTF-8 bytes of a string. std.bytes.utf8 takes at most
+// 524,288 bytes, so long strings are hashed in pieces of 131,072 chars.
+pub fn checksum_str(v: String) -> Int {
+  let mut hash = 5381
+  let n = v.len()
+  let mut start = 0
+  while start < n {
+    let end = (start + 131072).min(n)
+    for b in bytes.utf8(v.substring(start, end).unwrap()).unwrap() {
+      hash = ((hash << 5) + hash + b) & MASK32
+    }
+    start = end
+  }
+  hash
+}
+
+// djb2 over bytes stored as Ints in 0..=255.
+pub fn checksum_bytes(v: Array[Int]) -> Int {
+  let mut hash = 5381
+  for i in 0..<v.len() {
+    hash = ((hash << 5) + hash + v[i]) & MASK32
+  }
+  hash
+}
+
+// djb2 over the value printed with seven decimals, like `%.7f`.
+pub fn checksum_f64(v: F64) -> Int { checksum_str(fmt7(v)) }
+
+pub fn fmt7(v: F64) -> String { v.to_fixed(7).unwrap() }
+
+pub fn warmup_iterations(cfg: Config) -> Int {
+  match cfg.warmup_iterations {
+    Some(n) => n,
+    None => {
+      let w = (cfg.iterations.unwrap_or(0).to_f64() * 0.2).to_int().unwrap()
+      if w < 1 { 1 } else { w }
+    },
+  }
+}
+
+// One LangArena benchmark after Prepare. `run` is called for the warmup and
+// then for the measured iterations on the same value, so accumulated
+// checksums include the warmup, as in the reference implementations.
+pub trait Bench {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State }
+  fn checksum(self: Self) -> Int
+
+  // The warmup runs `run` unless a benchmark warms up on other input.
+  fn warmup(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } { self.run(r, iteration_id) }
+}
+
+// `Array.filled` stops at 1,048,576 elements (ADR 0115); larger buffers are
+// collected from a range instead.
+pub fn filled[T](n: Int, v: T) -> Array[T] {
+  if n <= 1048576 { Array.filled(n, v) } else { (0..<n).map(fn(i: Int) { v }).collect() }
+}
+
+// A benchmark whose run awaits tasks, such as the multi-worker matrix
+// products. The harness treats it like `Bench`.
+pub trait AsyncBench {
+  async fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { Async, State }
+  fn checksum(self: Self) -> Int
+}
