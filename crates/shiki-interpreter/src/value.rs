@@ -330,7 +330,12 @@ impl IntoIterator for Fields {
     type Item = (String, Value);
     type IntoIter = std::iter::Zip<std::vec::IntoIter<String>, std::vec::IntoIter<Value>>;
     fn into_iter(self) -> Self::IntoIter {
-        self.names.iter().cloned().collect::<Vec<_>>().into_iter().zip(self.values)
+        self.names
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .zip(self.values)
     }
 }
 
