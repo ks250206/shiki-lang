@@ -7,6 +7,21 @@ use shiki_syntax::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Module> {
+    // A program that differentiates is lowered again with its F64
+    // operators in the runtime, where a tracked value keeps its derivative
+    // (ADR 0184). Other programs keep plain JavaScript arithmetic.
+    let (module, differentiates) = generate_mode(program, checked, false)?;
+    if !differentiates {
+        return Ok(module);
+    }
+    Ok(generate_mode(program, checked, true)?.0)
+}
+
+fn generate_mode(
+    program: &Program,
+    checked: &Checked<'_>,
+    autodiff: bool,
+) -> Fallible<(Module, bool)> {
     let functions = program
         .functions
         .iter()
@@ -163,6 +178,8 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         shapes: HashMap::new(),
         declarations: &program.functions,
         generic: vec![],
+        autodiff,
+        differentiates: false,
     };
     // Imported modules often provide other APIs requiring unrelated host
     // effects. Only lower imported functions referenced by emitted code.
@@ -283,7 +300,11 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
     {
         lower.module.code.push_str(include_str!("exact.mjs"));
     }
-    Ok(lower.module)
+    // Last: it replaces runtime functions, codec.mjs's included.
+    if lower.autodiff {
+        lower.module.code.push_str(include_str!("autodiff.mjs"));
+    }
+    Ok((lower.module, lower.differentiates))
 }
 
 /// Every function and method id with whether it belongs to the standard
@@ -451,6 +472,12 @@ struct Lower<'a> {
     /// The type parameters of the generic function being lowered: their
     /// display shapes arrive in its `$shapes` parameter (ADR 0123).
     generic: Vec<String>,
+    /// Whether F64 operators go through the runtime, where autodiff.mjs
+    /// follows tracked values (ADR 0184).
+    autodiff: bool,
+    /// Whether emitted code differentiates: `generate` then lowers again
+    /// with `autodiff`.
+    differentiates: bool,
 }
 
 /// The static display shape of a type (ADR 0121). Strings and chars are
@@ -1859,7 +1886,10 @@ impl Lower<'_> {
                     && matches!(op, "+=" | "-=" | "*=" | "/=" | "%=")
                     && self.is_float(e)
                     && self.floats.contains(&id);
-                if float {
+                if float && self.autodiff {
+                    let code = format!("{}({old}, {rhs}, {})", tracked(&op[..1]), site(n.span));
+                    rhs = self.temp(n.span, code);
+                } else if float {
                     rhs = self.temp(n.span, format!("{old} {} {rhs}", &op[..1]));
                 } else if op != "=" {
                     let target = self.checked.type_at(n.span);
@@ -2631,14 +2661,24 @@ impl Lower<'_> {
                 }
             });
         }
-        // Differentiating a struct or tuple of parameters (ADR 0165), like
-        // every `grad`, is not available on this target.
-        if let Some(owner @ Ty::Named(..)) = ty
-            && matches!(op, "grad" | "value_and_grad" | "hvp")
-            && (self.checked.display_fields(owner))
-                .is_none_or(|fields| fields.iter().all(|(field, _)| *field != op))
+        // Reverse-mode differentiation runs in autodiff.mjs (ADR 0184): of
+        // an F64, an Array[F64], a tensor, or a struct or tuple of them
+        // (ADR 0165) unless the struct has a function field of that name.
+        if matches!(op, "grad" | "value_and_grad" | "hvp" | "second_derivative")
+            && match ty {
+                Some(owner @ Ty::Named(..)) => (self.checked.display_fields(owner))
+                    .is_none_or(|fields| fields.iter().all(|(field, _)| *field != op)),
+                Some(Ty::F64 | Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..)) => true,
+                Some(Ty::Array(item)) => **item == Ty::F64,
+                _ => false,
+            }
         {
-            return Err(unsupported(name.span, format!("method '{op}'")));
+            self.differentiates = true;
+            return Ok(format!(
+                "differentiate($ctx, {v}, {}, [{args}], {})",
+                quote(op),
+                site(span)
+            ));
         }
         if let Some(Ty::Named(_, _)) = ty {
             // A checked call without a nominal method invokes a function field.
@@ -2673,7 +2713,8 @@ impl Lower<'_> {
                 "map" => Ok(format!("tensorMap($ctx, {v}, {args}, {})", site(span))),
                 "value" | "is_finite" | "abs" | "data" | "shape" | "mean" | "sum" | "to_csv"
                 | "transpose" | "matmul" | "solve" | "least_squares" | "add_bias" | "relu"
-                | "tanh" | "stop_gradient" => Ok(format!(
+                | "tanh" | "stop_gradient" | "exp" | "sqrt" | "softmax" | "max" | "row_sum"
+                | "row_mean" | "row_max" => Ok(format!(
                     "scientificMethod({v}, {}, [{args}], {})",
                     quote(op),
                     site(span)
@@ -3454,12 +3495,12 @@ impl Lower<'_> {
             {
                 let left = self.expr(l)?;
                 let right = self.expr(r)?;
-                let op = match op.as_str() {
-                    "==" => "===",
-                    "!=" => "!==",
-                    op => op,
-                };
-                format!("({left} {op} {right})")
+                match op.as_str() {
+                    op if self.autodiff => format!("{}({left}, {right}, {pos})", tracked(op)),
+                    "==" => format!("({left} === {right})"),
+                    "!=" => format!("({left} !== {right})"),
+                    op => format!("({left} {op} {right})"),
+                }
             }
             Binary(op, l, r) => {
                 let left = self.expr(l)?;
@@ -3812,5 +3853,23 @@ fn builtin_keys(owner: &str) -> Option<Vec<String>> {
             let n = owner.strip_prefix(TUPLE)?.parse::<usize>().ok()?;
             key(&format!("tuple:{n}"))
         }
+    }
+}
+
+/// The autodiff.mjs function for an F64 operator: plain arithmetic on two
+/// numbers, the generic `binary` for a tracked operand (ADR 0184).
+fn tracked(op: &str) -> &'static str {
+    match op {
+        "+" => "adAdd",
+        "-" => "adSub",
+        "*" => "adMul",
+        "/" => "adDiv",
+        "%" => "adRem",
+        "<" => "adLt",
+        "<=" => "adLe",
+        ">" => "adGt",
+        ">=" => "adGe",
+        "==" => "adEq",
+        _ => "adNe",
     }
 }

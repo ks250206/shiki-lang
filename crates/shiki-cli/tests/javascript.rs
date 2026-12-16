@@ -454,6 +454,9 @@ fn compare_execution_and_trap_spans() {
         "std-url-forms",
         "tensor-scalar-ops",
         "tensor-map",
+        "tensor-scalar-grad",
+        "struct-grad",
+        "autodiff-parity",
         "lru-generic",
         "invariant-literals",
         "task-zip",
@@ -538,6 +541,11 @@ fn compare_execution_and_trap_spans() {
         "current-ramp",
         "concurrency",
         "typed-channels",
+        "autodiff/main",
+        "tensor_grad",
+        "curvature",
+        "neural/main",
+        "classification",
     ] {
         compare(&root, &format!("examples/{fixture}.shiki"), true);
     }
