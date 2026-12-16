@@ -575,7 +575,7 @@ a.api-dep-pill:hover { border-color: var(--red); color: var(--red); }
 .target-pills { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin-top: .55rem; }
 .target-pills-label { font-size: .8rem; color: var(--muted); font-weight: 600; margin-right: .2rem; }
 .card-targets { display: flex; flex-wrap: wrap; gap: .3rem; margin-top: .45rem; }
-.t-chip { font-size: .7rem; font-weight: 600; padding: .08rem .38rem; border-radius: .25rem; border: 1px solid var(--line); }
+.t-chip { font-style: normal; font-size: .7rem; font-weight: 600; padding: .08rem .38rem; border-radius: .25rem; border: 1px solid var(--line); }
 .t-yes { border-color: rgba(34, 197, 94, .4); color: #4ade80; }
 .t-partial { border-color: rgba(234, 179, 8, .45); color: #facc15; }
 .t-no { opacity: .42; color: var(--muted); text-decoration: line-through; }
