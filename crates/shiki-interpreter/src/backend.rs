@@ -87,7 +87,14 @@ impl Checked<'_> {
             .filter(|&name| {
                 !matches!(
                     name,
-                    "discrete" | "cnn" | "eis" | "inference" | "random" | "digest" | "webform"
+                    "discrete"
+                        | "cnn"
+                        | "eis"
+                        | "inference"
+                        | "random"
+                        | "digest"
+                        | "webform"
+                        | "serde"
                 )
             })
             .collect();
@@ -293,6 +300,7 @@ impl Checked<'_> {
                     "inference" => include_str!("standard/inference.rs"),
                     "random" => include_str!("standard/random.rs"),
                     "digest" => include_str!("standard/digest.rs"),
+                    "serde" => include_str!("standard/serde.rs"),
                     // RustCrypto in place of the interpreter's aws-lc (ADR 0182).
                     "crypto" => include_str!("standard/crypto_portable.rs"),
                     _ => unreachable!(),

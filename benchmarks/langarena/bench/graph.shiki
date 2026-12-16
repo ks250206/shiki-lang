@@ -19,7 +19,7 @@ fn new_graph(cfg: h.Config, r: Cell[Int]) -> Graph effects { State } {
   let jumps = cfg.jumps.unwrap()
   let jump_len = cfg.jump_len.unwrap()
   let empty: Array[Int] = []
-  let mut adj = h.filled(vertices, empty)
+  let mut adj = Array.filled(vertices, empty)
   for i in 1..<vertices { adj = add_edge(adj, i, i - 1) }
   for v in 0..<vertices {
     let num_jumps = h.next_int(r, jumps)

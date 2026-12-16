@@ -1,8 +1,8 @@
 // Typed data codecs (ADR 0172): codec.rs over the shape literals of
 // schema.rs. A data error becomes Err(message) with the interpreter's
 // text and position; a trap in a custom function propagates.
-const CODEC_MAX_BYTES = 4 * 1024 * 1024;
-const CODEC_MAX_VALUES = 262144;
+const CODEC_MAX_BYTES = 16 << 20;
+const CODEC_MAX_VALUES = 1 << 20;
 const CODEC_MAX_IGNORED_DEPTH = 64;
 class CodecData {
   constructor(message) { this.message = message; }
@@ -172,10 +172,10 @@ class JsonWriter {
   push(piece) {
     this.text += piece;
     this.bytes += utf8Size(piece);
-    if (this.bytes > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+    if (this.bytes > CODEC_MAX_BYTES) dataError("output exceeds 16 MiB");
   }
   quote(text) {
-    if (text.length > CODEC_MAX_BYTES / 3 && utf8Size(text) > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+    if (text.length > CODEC_MAX_BYTES / 3 && utf8Size(text) > CODEC_MAX_BYTES) dataError("output exceeds 16 MiB");
     this.push('"' + text.replace(/["\\\0-\x1f]/gu, c =>
       c === '"' ? '\\"' : c === "\\" ? "\\\\" : c === "\n" ? "\\n" : c === "\r" ? "\\r" : c === "\t" ? "\\t"
         : "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")) + '"');
@@ -197,7 +197,7 @@ function writeFields(vm, shapes, values, w, declared) {
 }
 function chargeBytes(total, add) {
   total.bytes += add;
-  if (total.bytes > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+  if (total.bytes > CODEC_MAX_BYTES) dataError("output exceeds 16 MiB");
 }
 function recordEntries(vm, shape, values, declared, seen, entries, total) {
   for (const field of declaredOrder(shape)) {
@@ -939,17 +939,17 @@ function codecRecord(shape, values, span) {
   return record(shape.name, fields, span);
 }
 function codecInput(text) {
-  if (text.length > CODEC_MAX_BYTES / 3 && utf8Size(text) > CODEC_MAX_BYTES) dataError("input exceeds 4 MiB");
+  if (text.length > CODEC_MAX_BYTES / 3 && utf8Size(text) > CODEC_MAX_BYTES) dataError("input exceeds 16 MiB");
   return text;
 }
 // codec.rs pretty_json: two spaces per level, `": "` after each key (ADR 0205).
-// The 4 MiB budget is checked while indenting: the added bytes are ASCII, so
+// The 16 MiB budget is checked while indenting: the added bytes are ASCII, so
 // the UTF-8 size is the compact text's plus what was added.
 function prettyJson(compact) {
   let out = "", depth = 0, size = utf8Size(compact);
   const newline = () => {
     size += 1 + 2 * depth;
-    if (size > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+    if (size > CODEC_MAX_BYTES) dataError("output exceeds 16 MiB");
     out += "\n" + "  ".repeat(depth);
   };
   for (let i = 0; i < compact.length; i++) {
@@ -971,7 +971,7 @@ function prettyJson(compact) {
       out += compact.slice(start, i + 1);
     }
   }
-  if (size > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+  if (size > CODEC_MAX_BYTES) dataError("output exceeds 16 MiB");
   return out;
 }
 // `Json.encode(value)` and the other typed codecs: Ok(value) or Err(message).
@@ -1535,10 +1535,10 @@ class CsvWriter {
   push(piece) {
     this.text += piece;
     this.bytes += utf8Size(piece);
-    if (this.bytes > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+    if (this.bytes > CODEC_MAX_BYTES) dataError("output exceeds 16 MiB");
   }
   cell(s) {
-    if (s.length > CODEC_MAX_BYTES / 3 && utf8Size(s) > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+    if (s.length > CODEC_MAX_BYTES / 3 && utf8Size(s) > CODEC_MAX_BYTES) dataError("output exceeds 16 MiB");
     if (s === "" || s.startsWith("﻿") || this.special.test(s)) {
       const q = this.quote;
       this.push(q + s.split(q).join(q + q) + q);

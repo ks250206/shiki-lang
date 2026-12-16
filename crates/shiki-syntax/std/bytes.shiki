@@ -64,7 +64,7 @@ pub fn concat(chunks: Array[Array[Int]]) -> Result[Array[Int], String] {
   let mut total = 0
   for chunk in chunks {
     for b in chunk {
-      if total >= 524288 { return Err("byte limit exceeded") }
+      if total >= 16777216 { return Err("byte limit exceeded") }
       if b < 0 || b > 255 { return Err("byte outside 0..255") }
       total += 1
     }

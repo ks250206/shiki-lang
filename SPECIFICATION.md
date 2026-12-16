@@ -579,7 +579,7 @@ DataFrame[Schema]、Series[T]、TimeSeries[T]、Signal[T]。Schema は列名・�
 
 [開発計画](docs/src/content/docs/reference/roadmap.md) に、現在使える機能、学習と推論の段階、分野別の検証例を記す。
 
-`std.text` の単語分割と大文字・小文字は Unicode に従い、`std.regex` の `Match.start`・`end` は Unicode スカラー単位（`byte_start`・`byte_end` は UTF-8 のバイト位置）とする。`std.xml` の数値文字参照、`std.serde` の非有限値と整数値の浮動小数点数、`std.plot` の 1 系列 65,536 点の上限、CSV の末尾の空行、`gamma`・`binomial` などの扱いは [ADR 0134](specification/0134-std-unicode-numeric-and-format-fixes.md) に従う。`std.regex` は回数指定の繰り返しを始めない `{` を RE2 と同じく文字として読み、不正なパターンの `Err` に構文解析器の理由を付ける（[ADR 0212](specification/0212-regex-literal-braces.md)）。
+`std.text` の単語分割と大文字・小文字は Unicode に従い、`std.regex` の `Match.start`・`end` は Unicode スカラー単位（`byte_start`・`byte_end` は UTF-8 のバイト位置）とする。`std.xml` の数値文字参照、`std.serde` の非有限値と整数値の浮動小数点数、`std.plot` の 1 系列 65,536 点の上限、CSV の末尾の空行、`gamma`・`binomial` などの扱いは [ADR 0134](specification/0134-std-unicode-numeric-and-format-fixes.md) に従う。`std.regex` は回数指定の繰り返しを始めない `{` を RE2 と同じく文字として読み、不正なパターンの `Err` に構文解析器の理由を付ける（[ADR 0212](specification/0212-regex-literal-braces.md)）。JSON・CSV の純粋な変換は 16 MiB と 1,048,576 個の値・セル、1 回のバイト列は 16 MiB（Wasm では 1 MiB）まで扱い、`serde.parse_json` はホストで読む（[ADR 0211](specification/0211-larger-standard-library-limits.md)）。
 
 v1.14 開発版の型付き変換、日時、国際化の範囲を [ADR 0027](specification/0027-data-time.md) に記す。CSV の方言（引用符、見出しの有無、BOM、未知の列）を指定する型付き変換と、`FileSystem` 効果によるレコード単位の逐次読み込み（`std.csv`）は [ADR 0079](specification/0079-csv-stream.md) に従う。ファイル・標準入出力・TCP・メモリ上のバッファに共通の組み込みトレイト `Reader` / `Writer`（効果はハンドルの型と総称関数の具体化で決まる）、バッファ付きのファイル書き込み、`{a,b}` を展開し走査中に枝刈りする `fs.glob` は [ADR 0082](specification/0082-io-udp-glob.md) に従う。
 

@@ -187,7 +187,7 @@ break は最も内側のループを直ちに抜け、continue は次の反復�
 
 ## コレクションと数値の追加 API
 
-配列の `insert`、`remove_at`、`swap`、`fill`、`split_at`、`rotate_left`、`rotate_right`、`pop`、`is_sorted`、`flatten`、`Array.filled`、`Array.from_fn`、イテレータの `scan`、`cycle`、`flatten`、`unzip`、`collect_string`、`for_each`、`min_by`、`max_by`、集合演算、辞書の `get_or`、`update`、`upsert`、`merge`、`filter`、`map_values`、整数と浮動小数点数の補助メソッドと定数、`panic`、`todo`、`unreachable`（`SHK-R012`）、`String` と物理量の複合代入、即時に呼び出すコールバックのエフェクトは [ADR 0115](0115-collection-and-numeric-api-additions.md) に従う。
+配列の `insert`、`remove_at`、`swap`、`fill`、`split_at`、`rotate_left`、`rotate_right`、`pop`、`is_sorted`、`flatten`、`Array.filled`、`Array.from_fn`、イテレータの `scan`、`cycle`、`flatten`、`unzip`、`collect_string`、`for_each`、`min_by`、`max_by`、集合演算、辞書の `get_or`、`update`、`upsert`、`merge`、`filter`、`map_values`、整数と浮動小数点数の補助メソッドと定数、`panic`、`todo`、`unreachable`（`SHK-R012`）、`String` と物理量の複合代入、即時に呼び出すコールバックのエフェクトは [ADR 0115](0115-collection-and-numeric-api-additions.md) に従う。ただし `Array.filled` と `Array.from_fn` の長さは 0〜16,777,216 とする（[ADR 0211](0211-larger-standard-library-limits.md)）。
 
 ## フーリエ変換
 

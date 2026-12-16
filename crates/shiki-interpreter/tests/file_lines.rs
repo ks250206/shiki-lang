@@ -106,10 +106,21 @@ fn stream_more_than_four_mib_and_raise_the_whole_file_limit_separately() {
   assert log.len() == 513 * 8193
   (await Fs.write_text("copy", log))?
   assert (await Fs.append_text("copy", "X")).is_err()
-  assert (await Fs.read_bytes("copy")).is_err()
+  assert (await Fs.read_bytes("copy"))?.len() == 513 * 8193
 "#,
     );
     assert_eq!(fs::read_to_string(base.join("copy")).unwrap(), contents);
+    // Byte arrays keep their own 16 MiB cap (ADR 0211; 512 KiB before)
+    // whatever file_limit allows for text.
+    fs::write(base.join("big"), vec![b'x'; (16 << 20) + 1]).unwrap();
+    run(
+        base,
+        json!({"read_root":".","file_limit":32 << 20}),
+        r#"
+  assert (await Fs.read_text("big"))?.byte_len() == 16777217
+  assert (await Fs.read_bytes("big")) == Err("byte limit exceeded")
+"#,
+    );
 }
 
 #[test]

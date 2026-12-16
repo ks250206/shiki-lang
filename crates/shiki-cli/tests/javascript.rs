@@ -517,9 +517,10 @@ fn compare_execution_and_trap_spans() {
         "std-time-zones",
         "std-regex-engine",
         "std-regex-json",
-        // Literal braces and error reasons (ADR 0212) and Task.all worker
-        // patterns (ADR 0213).
+        // Literal braces and error reasons (ADR 0212), parse_json in the
+        // host (ADR 0211) and Task.all worker patterns (ADR 0213).
         "std-regex-braces",
+        "serde-parse-json",
         "task-all-patterns",
         "std-hash-digests",
         "tensor-factorizations",
@@ -2306,6 +2307,58 @@ fn main() effects { Console } {
             "\\w{21} Err(\"invalid or oversized regex: compiled regex exceeds size limit of 1048576 bytes\")"
         ),
         "{expected}"
+    );
+    assert_eq!(run("js"), expected);
+}
+
+/// The standard library's limits of ADR 0211 (JSON and CSV text, std.bytes,
+/// Array.filled) sit where the interpreter puts them, with the same errors.
+#[test]
+#[ignore = "requires Node.js 24"]
+fn standard_limits_match_the_interpreter() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("limits.shiki"),
+        r#"import std.bytes
+import std.csv
+import std.serde
+
+struct A { a: Int }
+
+fn main() effects { Console } {
+  let mut parts: Array[String] = []
+  for i in 0..<20000 { parts = parts.push("{\"id\":" + i.to_string() + ",\"tags\":[1.5,true,null]}") }
+  let doc = "[" + parts.join(",") + "]"
+  println(doc.byte_len())
+  println(serde.get_path(serde.parse_json(doc).unwrap(), "/19999/id"))
+  println(serde.parse_json("[" + "[" + "0,".repeat(524287) + "0]," + "[" + "0,".repeat(524287) + "0]]"))
+  let mut big = "\""
+  for _ in 0..<16 { big = big + "x".repeat(1048576) }
+  println(serde.parse_json(big + "\""))
+  let lenient: Result[A, String] = Json.decode_lenient("{\"a\":1,\"skip\":[" + "0,".repeat(524287) + "0]}")
+  println(lenient)
+  let row = "12345678,abcdefghij,0.123456789,2026-12-16,true\n"
+  let mut block = ""
+  for _ in 0..<1000 { block = block + row }
+  let mut text = "a,b,c,d,e\n"
+  for _ in 0..<120 { text = text + block }
+  println(Csv.records(text, csv.options()).unwrap().len())
+  let mut s = ""
+  for _ in 0..<16 { s = s + "é".repeat(524288) }
+  println(bytes.utf8(s).unwrap().len())
+  println(bytes.utf8(s + "x"))
+  println(Array.filled(16777216, 0).len())
+  println(Array.from_fn(1048577, fn(i: Int) { i })[1048576])
+}
+"#,
+    )
+    .unwrap();
+    let run = |target| success(cli(dir, &["run", "limits.shiki", "--target", target]));
+    let expected = run("interpreter");
+    assert_eq!(
+        expected,
+        "708891\nOk(Some(Int(19999)))\nErr(\"too many values\")\nErr(\"JSON input exceeds 16 MiB\")\nOk(A { a: 1 })\n120001\n16777216\nErr(\"byte limit exceeded\")\n16777216\n1048576\n"
     );
     assert_eq!(run("js"), expected);
 }

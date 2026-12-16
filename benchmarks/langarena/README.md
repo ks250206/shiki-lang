@@ -74,7 +74,8 @@ the interpreter finished 20 benchmarks within 300 s each on a shared, loaded
 | Template::Regex | 50.0 | Compress::LZWEncode | 41.8 |
 | Distance::Jaro | 64.8 | Distance::NGram | 116.1 |
 
-Json::ParseDom and CSV::Parse stop at standard library input limits (below).
+Json::ParseDom and CSV::Parse stopped at standard library input limits; since
+ADR 0211 they finish in 18.0 s and 54.6 s (native: 33.5 s and 133.2 s).
 The other 28 took longer than 300 s. Their full-size checksums were confirmed
 by running single iterations at full size or by comparing medium-size inputs
 with the Go implementation.
@@ -115,13 +116,14 @@ Interpreter:
 
 Limits and gaps:
 
-- `Array.filled` and `Array.from_fn` stop at 1,048,576 elements (ADR 0115);
-  `helper.filled` collects larger arrays from a range.
-- `std.bytes.utf8` accepts at most 524,288 bytes, so `helper.checksum_str`
-  hashes long strings in pieces. `std.serde.parse_json` accepts at most 256 KiB
-  while `Json.decode` accepts 4 MiB, and `Csv.records` accepts at most 4 MiB
-  with no streaming reader for strings. `run.js` needs 0.9 MB of JSON and
-  7.5 MB of CSV.
+- Fixed by ADR 0211: `Array.filled` and `Array.from_fn` stopped at 1,048,576
+  elements, `std.bytes.utf8` at 524,288 bytes, `std.serde.parse_json` at
+  256 KiB (and took 0.48 s for 193 KB), and `Json`/`Csv` at 4 MiB and 262,144
+  values. The limits are now 2^24 elements, 16 MiB per byte array, and 16 MiB
+  with 1,048,576 values for JSON and CSV; `parse_json` reads in the host
+  (0.03 s for the same 193 KB). The port uses `Array.filled` and one
+  `bytes.utf8` call directly. There is still no streaming CSV reader for
+  strings; `Csv.records` reads the 7.5 MB of `run.js` at once.
 - Fixed by ADR 0212: `std.regex` rejected `{{(.*?)}}` and its error did not
   say why. A `{` that cannot start a counted repetition is now a literal, as in
   RE2, and errors name the parser's reason.

@@ -23,10 +23,12 @@ pub(super) fn result(value: Data<V>, span: Span) -> Fallible<V> {
     }
 }
 
+/// Bytes of one byte array that a standard operation reads or returns
+/// (ADR 0211): the subject limit of std.regex, 16 MiB, and 1 MiB on wasm.
 pub(crate) const BYTE_LIMIT: usize = if cfg!(target_family = "wasm") {
-    65_536
+    1 << 20
 } else {
-    524_288
+    16 << 20
 };
 
 pub(crate) fn bytes(v: &V) -> Data<Vec<u8>> {

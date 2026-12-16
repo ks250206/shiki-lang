@@ -98,8 +98,8 @@ pub fn output_len(algorithm: Algorithm) -> Int {
   }
 }
 
-// One-shot digest of up to the per-call byte limit (512 KiB, 64 KiB in the
-// browser interpreter). Use `hasher` for longer inputs.
+// One-shot digest of up to the per-call byte limit (16 MiB, 1 MiB in the
+// browser interpreter and on Wasm). Use `hasher` for longer inputs.
 pub fn digest(algorithm: Algorithm, data: Array[Int]) -> Result[Array[Int], String] {
   Digest.hash(name(algorithm), 0, data)
 }

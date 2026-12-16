@@ -1,5 +1,5 @@
 // Bounded byte arrays for std.bytes, std.http and file operations.
-const byteLimit = 524288;
+const byteLimit = 16 << 20;
 function checkedBytes(input) {
   if (input.length > byteLimit) throw new Error("byte limit exceeded");
   return Uint8Array.from(input, x => {

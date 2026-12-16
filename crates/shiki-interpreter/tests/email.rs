@@ -293,9 +293,10 @@ fn main() {
     );
 }
 
-/// Bytes.* conversions accept at most 512 KiB per call natively (64 KiB on
-/// Wasm), so message-sized bodies are converted in chunks that never split a
-/// character.
+/// Bytes.* conversions accept at most 16 MiB per call natively (1 MiB on
+/// Wasm; 512 KiB natively before ADR 0211), so message-sized bodies are
+/// converted in chunks that never split a character. The sizes below pass
+/// several chunks and the old native limit.
 #[test]
 fn large_bodies_and_single_long_lines_are_converted_in_chunks() {
     verify(
@@ -321,7 +322,7 @@ fn main() {
   assert email.parse_message(wrap("Shift_JIS", sjis)).unwrap().text == Some("ｱ" + "日本語".repeat(12000))
   assert email.decode_charset(sjis, "cp932") == Some("ｱ" + "日本語".repeat(12000))
 
-  // Past the native per-call limit, with line breaks to split after.
+  // Past the old native per-call limit, with line breaks to split after.
   let lines = [177].concat(repeat(nihongo.concat(nihongo).concat([10]), 45000))
   assert lines.len() > 524288
   assert email.parse_message(wrap("shift_jis", lines)).unwrap().text == Some("ｱ" + "日本語日本語\n".repeat(45000))

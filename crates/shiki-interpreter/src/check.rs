@@ -4711,6 +4711,16 @@ impl Checker<'_> {
             return self.console_handler(name, args);
         }
         if let Some((params, output)) = crate::standard::signature(&name.text) {
+            // Its result is a type of std.serde (ADR 0211).
+            if name.text == "Json.parse_value"
+                && !self.globals.enums.contains_key(crate::standard::JSON_VALUE)
+            {
+                return Err(Diagnostic::new(
+                    "SHK-N001",
+                    name.span,
+                    "Json.parse_value returns std.serde.Value; import std.serde and call serde.parse_json",
+                ));
+            }
             self.runtime
                 .insert(crate::standard::runtime(&name.text).unwrap());
             let result = Ty::Result(Box::new(output), Box::new(Ty::String));

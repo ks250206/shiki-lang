@@ -177,53 +177,43 @@ c ~ aaabc a bc ab Abc a-c αβ => Ok([]) Ok([])
 (?x)\p{ Greek } ~ aaabc a bc ab Abc a-c αβ => Ok([[Some("α")], [Some("β")]]) Ok(["α", "β"])
 (?x)[[:alpha:]-] ~ aaabc a bc ab Abc a-c αβ => Ok([[Some("a")], [Some("a")], [Some("a")], [Some("b")], [Some("c")], [Some("a")], [Some("b")], [Some("c")], [Some("a")], [Some("b")], [Some("A")], [Some("b")], [Some("c")], [Some("a")], [Some("-")], [Some("c")]]) Ok(["a", "a", "a", "b", "c", "a", "b", "c", "a", "b", "A", "b", "c", "a", "-", "c"])
 (?mR)^ ~ a
-b
-c
+bc
 
 d => Ok([[Some("")], [Some("")], [Some("")], [Some("")], [Some("")]]) Ok(["", "", "", "", ""])
 (?mR)$ ~ a
-b
-c
+bc
 
 d => Ok([[Some("")], [Some("")], [Some("")], [Some("")], [Some("")]]) Ok(["", "", "", "", ""])
 (?R). ~ a
-b
-c
+bc
 
 d => Ok([[Some("a")], [Some("b")], [Some("c")], [Some("d")]]) Ok(["a", "b", "c", "d"])
 (?m)^ ~ a
-b
-c
+bc
 
 d => Ok([[Some("")], [Some("")], [Some("")], [Some("")]]) Ok(["", "", "", ""])
 (?m)$ ~ a
-b
-c
+bc
 
 d => Ok([[Some("")], [Some("")], [Some("")], [Some("")]]) Ok(["", "", "", ""])
 (?sR). ~ a
-b
-c
+bc
 
 d => Ok([[Some("a")], [Some("\r")], [Some("\n")], [Some("b")], [Some("\r")], [Some("c")], [Some("\n")], [Some("\n")], [Some("d")]]) Ok(["a", "\r", "\n", "b", "\r", "c", "\n", "\n", "d"])
 (?mR)^.+$ ~ a
-b
-c
+bc
 
 d => Ok([[Some("a")], [Some("b")], [Some("c")], [Some("d")]]) Ok(["a", "b", "c", "d"])
 \A. ~ a
-b
-c
+bc
 
 d => Ok([[Some("a")]]) Ok(["a"])
 .\z ~ a
-b
-c
+bc
 
 d => Ok([[Some("d")]]) Ok(["d"])
 (?m)\Ax ~ a
-b
-c
+bc
 
 d => Ok([]) Ok([])
 Ok(true)

@@ -10,7 +10,7 @@ pub struct BufferHashCRC32 { data: Array[Int], result: Int }
 
 fn generate(cfg: h.Config, r: Cell[Int]) -> Array[Int] effects { State } {
   let size = cfg.size.unwrap()
-  let mut data = h.filled(size, 0)
+  let mut data = Array.filled(size, 0)
   for i in 0..<size { data[i] = h.next_int(r, 256) }
   data
 }

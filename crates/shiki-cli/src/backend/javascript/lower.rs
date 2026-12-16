@@ -309,6 +309,7 @@ fn generate_mode(
         ("\"Yaml.", include_str!("yamlread.mjs")),
         ("calendarOp(", include_str!("calendar.mjs")),
         ("regexOp(", include_str!("regex.mjs")),
+        ("serdeParseJson(", include_str!("serde.mjs")),
         ("digestOp(", include_str!("digest.mjs")),
         ("tensorFactor(", include_str!("linalg.mjs")),
         ("linearOp(", include_str!("linalg.mjs")),
@@ -3455,6 +3456,8 @@ impl Lower<'_> {
                             format!("emptyQueue({}, [{a}][0], {pos})", quote(name))
                         }
                         "Char.from_int" => format!("charFromInt({a}, {pos})"),
+                        // The reader of std.serde.parse_json (ADR 0211).
+                        "Json.parse_value" => format!("serdeParseJson({a}, {pos})"),
                         // std.time, std.regex and std.hash primitives in
                         // their own runtime files (ADR 0178, ADR 0179).
                         _ if name.starts_with("Calendar.") => {

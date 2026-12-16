@@ -174,7 +174,7 @@ GPU 対応 CLI なら `shiki run examples/cnn.shiki --target gpu` を試せま�
 
 ### 保存したモデルと外部モデルを読む
 
-`std.safetensors` の `save_cnn` はバイト列を返します。`parameters` が F64 の一次元テンソルで、正規化の移動平均と分散も含みます。メタデータ `shiki.cnn` に版番号 1、入力形状、層の構成を保存します。`load_cnn(bytes, limit)` は形状、重みの個数、有限性を検査します。[ファイルへの保存と読込](../files/)には `Fs.write_bytes` と `Fs.read_bytes` を使います。ファイル上限はヘッダーを含めて CLI・native で 512 KiB、Wasm で 64 KiB です。要素数の引き上げとは独立しています。
+`std.safetensors` の `save_cnn` はバイト列を返します。`parameters` が F64 の一次元テンソルで、正規化の移動平均と分散も含みます。メタデータ `shiki.cnn` に版番号 1、入力形状、層の構成を保存します。`load_cnn(bytes, limit)` は形状、重みの個数、有限性を検査します。[ファイルへの保存と読込](../files/)には `Fs.write_bytes` と `Fs.read_bytes` を使います。ファイル上限はヘッダーを含めて CLI・native で 16 MiB、Wasm で 1 MiB です。要素数の引き上げとは独立しています。
 
 `nn.load_onnx(bytes, limit)?` で読み込んだモデルは `nn.infer_onnx(model, batch)?` で推論できます。対応するのは ONNX IR 3〜10、標準ドメインの opset 13〜21 の単一入出力、直列の一部のモデルです。入出力は FLOAT の 2 次元か NCHW で、可変にできるのはバッチ次元だけです。重みはファイル内の FLOAT 定数です。
 

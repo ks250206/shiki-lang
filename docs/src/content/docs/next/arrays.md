@@ -84,7 +84,7 @@ fn main() effects { Console } {
 - `pop()` は末尾の要素と残りの配列を `Option[(T, Array[T])]` で返し、空なら `None` です。`Deque.pop_back` と同じ形です。
 - `split_at(i)` は先頭の `i` 個と残りに分けます。`i` が長さを超えると `SHK-R007` です。`rotate_left(n)` と `rotate_right(n)` は要素を回転させます。回転数は長さで割った余りを使い、負の数は逆向きです。
 - `fill(x)` は同じ長さですべてが `x` の配列を返します。`is_sorted()` は `sorted()` と同じ順序で昇順に並んでいるかを調べます。`flatten()` は `Array[Array[T]]` を1段つなげます。
-- `Array.filled(n, x)` は `x` を `n` 個並べ、`Array.from_fn(n, f)` は `f(0)` から `f(n - 1)` までを並べます。`n` は 0 から 1,048,576 までで、範囲外は `SHK-R007` です。
+- `Array.filled(n, x)` は `x` を `n` 個並べ、`Array.from_fn(n, f)` は `f(0)` から `f(n - 1)` までを並べます。`n` は 0 から 16,777,216 までで、範囲外は `SHK-R007` です（[ADR 0211](https://github.com/ks250206/shiki-lang/blob/main/specification/0211-larger-standard-library-limits.md)）。
 
 ## 探す、重複を取り除く、区切る
 

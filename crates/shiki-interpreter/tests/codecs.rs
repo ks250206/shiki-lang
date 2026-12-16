@@ -174,7 +174,8 @@ fn main() effects { Console } {
 #[test]
 fn pretty_json_stops_at_the_byte_budget_while_indenting() {
     // 126 nested wrappers around 30,000 integers: 170 KB compact, about
-    // 15 MB once indented. The budget refuses it during indentation.
+    // 23 MB once indented. The 16 MiB budget (ADR 0211) refuses it during
+    // indentation.
     let out = run(r#"enum Nest { Leaf(Array[Int]), Wrap(Array[Nest]) }
 fn main() effects { Console } {
   let mut v = Nest.Leaf((0..<30000).collect())
@@ -183,7 +184,7 @@ fn main() effects { Console } {
   println(Json.encode_pretty(v))
 }"#)
     .unwrap();
-    assert_eq!(out, "170540\nErr(\"output exceeds 4 MiB\")\n");
+    assert_eq!(out, "170540\nErr(\"output exceeds 16 MiB\")\n");
 }
 
 #[test]
@@ -452,22 +453,29 @@ fn lenient_json_skips_only_well_formed_bounded_values() {
             "]".repeat(depth)
         )
     };
-    let many = format!("{{\"a\":1,\"skip\":[{}0]}}", "0,".repeat(262_140));
-    let too_many = format!("{{\"a\":1,\"skip\":[{}0]}}", "0,".repeat(262_141));
-    let huge = format!("{{\"a\":1,\"skip\":\"{}\"}}", "x".repeat(4 * 1024 * 1024));
+    // 1,048,576 values in all (ADR 0211; 262,144 before).
+    let many = format!("{{\"a\":1,\"skip\":[{}0]}}", "0,".repeat(1_048_572));
+    let too_many = format!("{{\"a\":1,\"skip\":[{}0]}}", "0,".repeat(1_048_573));
     let source = format!(
         r#"struct A {{ a: Int }}
 struct B {{ inner: A }}
 enum E {{ V(A) }}
 fn lenient(s: String) -> Result[A, String] {{ Json.decode_lenient(s) }}
+// One byte past the 16 MiB input limit (ADR 0211; 4 MiB before).
+fn huge() -> String {{
+  let block = "x".repeat(1048576)
+  let mut s = "{{\"a\":1,\"skip\":\""
+  for _ in 0..<16 {{ s = s + block }}
+  s + "\"}}"
+}}
 fn main() {{
   assert lenient({ok:?}) == Ok(A {{ a: 1 }})
   assert lenient({deep:?}) == Err("JSON byte 78: skip: ignored value nests too deeply")
   assert lenient({ok_empty:?}) == Ok(A {{ a: 1 }})
   assert lenient({deep_empty:?}) == Err("JSON byte 78: skip: ignored value nests too deeply")
   assert lenient({many:?}) == Ok(A {{ a: 1 }})
-  assert lenient({too_many:?}) == Err("JSON byte 524297: skip: too many values")
-  assert lenient({huge:?}) == Err("input exceeds 4 MiB")
+  assert lenient({too_many:?}) == Err("JSON byte 2097161: skip: too many values")
+  assert lenient(huge()) == Err("input exceeds 16 MiB")
   let strict: Result[A, String] = Json.decode("{{\"a\":1,\"b\":2}}")
   assert strict == Err("JSON byte 10: unknown field \"b\"")
   let nested: Result[B, String] = Json.decode_lenient("{{\"x\":{{}},\"inner\":{{\"y\":[],\"a\":3}}}}")
@@ -1388,7 +1396,8 @@ fn main() effects { Console } {
 
 #[test]
 fn serde_json_encode_enforces_cumulative_byte_limit() {
-    // Flattened Map[String, String] exceeding 4 MiB fails fast with size-limit error.
+    // Flattened Map[String, String] exceeding 16 MiB (ADR 0211; 4 MiB
+    // before) fails fast with size-limit error.
     let out = run(r#"
 struct Bag {
   @serde(flatten)
@@ -1414,7 +1423,7 @@ fn main() effects { Console } {
   let chunk = big_chunk()
   let mut m: Map[String, String] = Map.new()
   let mut i = 0
-  while i < 20 {
+  while i < 70 {
     m = m.insert("k" + i.to_string(), chunk)
     i = i + 1
   }
@@ -1431,8 +1440,8 @@ fn main() effects { Console } {
     .unwrap();
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), 2);
-    assert!(lines[0].contains("4 MiB"), "got: {}", lines[0]);
-    assert!(lines[1].contains("4 MiB"), "got: {}", lines[1]);
+    assert!(lines[0].contains("16 MiB"), "got: {}", lines[0]);
+    assert!(lines[1].contains("16 MiB"), "got: {}", lines[1]);
 }
 
 #[test]

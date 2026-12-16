@@ -23,6 +23,7 @@ mod random;
 mod raster;
 mod safetensors;
 mod sciformat;
+mod serde;
 mod sparse;
 mod tiff;
 mod webform;
@@ -35,6 +36,9 @@ use common::*;
 pub(crate) use common::{BYTE_LIMIT, array, bytes};
 pub(crate) use formats::convert;
 use shiki_syntax::{Fallible, Span, TUPLE};
+
+/// The linked name of `std.serde.Value`, the result of `Json.parse_value`.
+pub const JSON_VALUE: &str = "std::serde::Value";
 
 pub fn is_format(name: &str) -> bool {
     matches!(
@@ -101,6 +105,8 @@ pub fn runtime(name: &str) -> Option<&'static str> {
         "Bytes" | "Hash" | "Uuid" => "binary",
         "Compress" => "compress",
         "Regex" => "pattern",
+        // The reader of `std.serde.parse_json` (ADR 0211).
+        "Json" if member == "parse_value" => "serde",
         "BigInt" | "BigFloat" | "Rational" | "Decimal" | "Interval" => "exact",
         _ => return None,
     })
@@ -115,6 +121,8 @@ pub fn signature(name: &str) -> Option<(Vec<Ty>, Ty)> {
     let pair = |t: Ty| Ty::Named(TUPLE.into(), vec![t, Int]);
     Some(match name {
         "WebFormat.encode" | "WebFormat.decode" => (vec![Str], Str),
+        // `std.serde.Value`; the checker requires the module (ADR 0211).
+        "Json.parse_value" => (vec![Str], Ty::Named(JSON_VALUE.into(), vec![])),
         "WebFormat.query" => (
             vec![Str],
             Array(Box::new(Ty::Named(TUPLE.into(), vec![Str, Str]))),
@@ -595,6 +603,7 @@ pub fn call(name: &str, args: &[V], span: Span) -> Option<Fallible<V>> {
         "sciformat" => sciformat::call(name, args, span),
         "plot" => plot::call(name, args, span),
         "pattern" => pattern::call(name, args, span),
+        "serde" => serde::call(name, args, span),
         "exact" => exact::call(name, args, span),
         _ => unreachable!(),
     })
