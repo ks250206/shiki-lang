@@ -758,6 +758,117 @@ fn task_groups_stream_output_in_argument_order() {
     }
 }
 
+/// Functions that only an operator, a `Display` hook, a codec, a method, a
+/// closure, a function value or a `for` loop reaches, and two that nothing
+/// reaches (ADR 0211).
+const REACHED: &str = r#"struct Money { cents: Int }
+impl Add for Money {
+  type Output = Money
+  fn add(self: Money, other: Money) -> Money { Money { cents: sum_cents(self.cents, other.cents) } }
+}
+impl Display for Money { fn to_string(self: Self) -> String { label(self.cents) } }
+struct Retry { @serde(default = fallback_retries) retries: Int }
+enum Shape { Dot, Square(Int) }
+impl Shape { fn area(self: Self) -> Int { match self { Shape.Dot => 0, Shape.Square(n) => square(n) } } }
+fn sum_cents(a: Int, b: Int) -> Int { a + b }
+fn label(n: Int) -> String { "$" + n.to_string() }
+fn fallback_retries() -> Int { 3 }
+fn square(n: Int) -> Int { n * n }
+fn double(x: Int) -> Int { x * 2 }
+fn closure_only(x: Int) -> Int { x + 100 }
+generator fn upto(n: Int) -> Iterator[Int] {
+  let mut i = 0
+  while i < n {
+    yield i
+    i += 1
+  }
+}
+fn never_called() -> String { "UNREACHED_MARKER" }
+fn never_called_either(n: Int) -> Int { never_called().len() + n }
+fn main() effects { Console } {
+  println(Money { cents: 5 } + Money { cents: 7 })
+  let r: Result[Retry, String] = Json.decode("{}")
+  match r {
+    Ok(v) => println(v.retries),
+    Err(e) => println(e),
+  }
+  println(Shape.Square(4).area())
+  println([1, 2, 3].iter().map(double).collect())
+  let f = fn(x: Int) { closure_only(x) }
+  println(f(1))
+  for i in upto(3) { println(i) }
+}
+"#;
+
+const REACHED_OUTPUT: &str = "$12\n3\n16\n[2, 4, 6]\n101\n0\n1\n2\n";
+
+#[test]
+fn only_reachable_functions_are_lowered() {
+    let program = shiki_syntax::parse(REACHED).unwrap();
+    let checked = shiki_interpreter::check(&program).unwrap();
+    let (native, _) = checked.lower_native().unwrap();
+    let (wasm, _) = checked.lower_wasm_located("").unwrap();
+    for code in [&native, &wasm] {
+        assert!(!code.contains("UNREACHED_MARKER"));
+        assert!(!code.contains("\"never_called"));
+        for name in [
+            "sum_cents",
+            "label",
+            "fallback_retries",
+            "square",
+            "double",
+            "closure_only",
+            "upto",
+        ] {
+            assert!(code.contains(&format!("\"{name}\"")), "{name}");
+        }
+    }
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("reach.shiki");
+    fs::write(&file, REACHED).unwrap();
+    let js = dir.path().join("reach.mjs");
+    let out = cli(&[
+        "build",
+        file.to_str().unwrap(),
+        "--target",
+        "js",
+        "-o",
+        js.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let js = fs::read_to_string(js).unwrap();
+    assert!(!js.contains("UNREACHED_MARKER"));
+    assert!(js.contains("\"$\""));
+    let out = cli(&["run", file.to_str().unwrap()]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), REACHED_OUTPUT);
+    // A function that nothing reaches may use what the target lacks.
+    fs::write(
+        &file,
+        "extern \"C\" fn twice(n: Int) -> Int effects { Unsafe }\nasync fn never() -> Result[Int, String] effects { Async, Unsafe } { await twice(21) }\nfn main() effects { Console } { println(1) }\n",
+    )
+    .unwrap();
+    let out = cli(&["run", file.to_str().unwrap(), "--target", "js"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"1\n");
+}
+
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn reachable_functions_run_on_every_target() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("reach.shiki");
+    fs::write(&file, REACHED).unwrap();
+    for target in ["js", "native", "wasm"] {
+        let out = cli(&["run", file.to_str().unwrap(), "--target", target]);
+        assert!(out.status.success(), "{target} {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            REACHED_OUTPUT,
+            "{target}"
+        );
+    }
+}
+
 /// Array.take/skip agree on the interpreter, both native paths (the direct
 /// subset and the full runtime), WASM and JavaScript, including the trap.
 #[test]

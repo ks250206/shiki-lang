@@ -311,6 +311,18 @@ impl Checked<'_> {
         let mut producers = String::new();
         let mut methods = String::new();
         let mut owners = String::new();
+        // The owners that `methods` names.
+        let mut owned: HashSet<&str> = HashSet::new();
+        // A program lowers only the functions that its entry reaches: the
+        // entry and the generated functions of its own source (`T@try_from`,
+        // ...) are the roots, and any other function is lowered when emitted
+        // code first names it (ADR 0211). A library keeps every function of
+        // its own source. Ghost fns are never executed (ADR 0074).
+        let root = |f: &Function| {
+            f.name.span.file == 0
+                && !f.ghost
+                && main.is_none_or(|main| f.name.text == main || f.name.text.contains('@'))
+        };
         let mut lower = Lower {
             checked: self,
             locals: HashSet::new(),
@@ -323,7 +335,7 @@ impl Checked<'_> {
                 .functions
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| f.name.span.file != 0)
+                .filter(|(_, f)| !root(f) && !(f.name.span.file == 0 && f.ghost))
                 .map(|(i, f)| (f.name.text.as_str(), i))
                 .collect(),
             pending: self
@@ -332,7 +344,7 @@ impl Checked<'_> {
                 .iter()
                 .enumerate()
                 .rev()
-                .filter(|(_, f)| f.name.span.file == 0 && !f.ghost)
+                .filter(|(_, f)| root(f))
                 .map(|(i, _)| i)
                 .collect(),
             unsupported: None,
@@ -347,11 +359,6 @@ impl Checked<'_> {
             wasm,
             answered: Vec::new(),
         };
-        for e in &self.program.enums {
-            for (v, _) in &e.variants {
-                writeln!(owners, "{:?}=>{:?},", v.text, e.name.text).unwrap();
-            }
-        }
         for (i, imp) in self.program.impls.iter().enumerate() {
             for (j, f) in imp.methods.iter().enumerate() {
                 let id = format!("m{i}_{j}");
@@ -366,6 +373,7 @@ impl Checked<'_> {
                 if hook.is_none_or(|h| h.receiver) {
                     let (owner, name) =
                         hook.map_or((&imp.target.text, &f.name.text), |h| (&h.owner, &h.name));
+                    owned.insert(owner.as_str());
                     writeln!(
                         methods,
                         "({owner:?},{name:?})=>{{a.insert(0,v);Ok({id}(a,d+1)?)}},"
@@ -379,6 +387,7 @@ impl Checked<'_> {
         // not define them.
         let mut defaults: HashMap<usize, String> = HashMap::new();
         for (owner, name, f) in &self.globals.inherited {
+            owned.insert(owner.as_str());
             let key = std::ptr::from_ref(*f) as usize;
             let next = defaults.len();
             let id = defaults.entry(key).or_insert_with(|| {
@@ -391,6 +400,15 @@ impl Checked<'_> {
                 "({owner:?},{name:?})=>{{a.insert(0,v);Ok({id}(a,d+1)?)}},"
             )
             .unwrap();
+        }
+        // A codec runs the functions its schema names (`@serde(default =
+        // f)`) by name.
+        for schema in self.globals.codecs.values() {
+            let mut helpers = Vec::new();
+            schema.collect_functions(&mut helpers);
+            for f in helpers {
+                lower.reference(&f);
+            }
         }
         while let Some(i) = lower.pending.pop() {
             let f = &self.program.functions[i];
@@ -419,6 +437,21 @@ impl Checked<'_> {
         }
         if let Some(error) = lower.unsupported {
             return Err(error);
+        }
+        // The owner of a variant only selects one of these methods: the
+        // variants of an enum without any keep the empty owner, which reaches
+        // the same builtin methods (ADR 0211). A tag that `hooks::value_owner`
+        // knows keeps its owner too.
+        for e in &self.program.enums {
+            let builtin = |tag: &str| matches!(tag, "Some" | "None" | "Ok" | "Err" | TUPLE);
+            if !owned.contains(e.name.text.as_str())
+                && !e.variants.iter().any(|(v, _)| builtin(&v.text))
+            {
+                continue;
+            }
+            for (v, _) in &e.variants {
+                writeln!(owners, "{:?}=>{:?},", v.text, e.name.text).unwrap();
+            }
         }
         // An operation used as a function value (ADR 0154).
         for op in &self.program.operations {
