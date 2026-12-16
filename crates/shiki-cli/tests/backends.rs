@@ -1717,10 +1717,11 @@ fn portable_codegen_rejects_called_host_functions_and_foreign_stubs() {
 async fn main() effects { Async, Unsafe } { let result = await twice(21) }"#,
             "twice",
         ),
+        // Uuid.v4 and Random.bytes run on native and WASM since ADR 0188;
+        // Http has no host there.
         (
-            r#"import std.uuid
-async fn main() effects { Async, Random } { let result = await uuid.v4() }"#,
-            "Uuid.v4",
+            r#"async fn main() effects { Async, Network } { let result = await Http.get("127.0.0.1:80", "/") }"#,
+            "Http.get",
         ),
     ] {
         fs::write(&path, src).unwrap();
