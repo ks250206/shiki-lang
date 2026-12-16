@@ -421,6 +421,16 @@ fn compare_execution_and_trap_spans() {
         "codecs",
         "csv",
         "csv-serde",
+        "std-toml-codecs",
+        "std-yaml-codecs",
+        "std-yaml-text",
+        "std-time-patterns",
+        "std-time-zones",
+        "std-regex-engine",
+        "std-regex-json",
+        "std-hash-digests",
+        "tensor-factorizations",
+        "std-linalg-dense",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -2068,4 +2078,69 @@ fn main() effects { Console } {
             .contains("not supported on the JavaScript target"),
         "{diag}"
     );
+}
+
+/// `Fs.replace_text` and `Fs.replace_bytes` (ADR 0178) check the grants,
+/// limits and paths as the interpreter does, keep the permissions of the
+/// file they replace and leave no temporary file behind.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires Node.js 24"]
+fn replace_matches_the_interpreter() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("replace.shiki"),
+        r#"
+async fn main() effects { Async, FileSystem, Console } {
+  println(await Fs.replace_text("a.txt", "new あ"))
+  println(await Fs.read_text("a.txt"))
+  println(await Fs.replace_text("a.txt", ""))
+  println(await Fs.replace_text("missing.txt", "x"))
+  println(await Fs.replace_text("sub/b.txt", "deep"))
+  println(await Fs.replace_text("nodir/c.txt", "x"))
+  println(await Fs.replace_text("sub", "x"))
+  println(await Fs.replace_text(".", "x"))
+  println(await Fs.replace_text("../a.txt", "x"))
+  println(await Fs.replace_text("big.txt", "x".repeat(65)))
+  println(await Fs.replace_bytes("bin", [1, 2, 255]))
+  println(await Fs.read_bytes("bin"))
+  println(await Fs.replace_bytes("bad", [256]))
+  println(await Fs.list("."))
+}
+"#,
+    )
+    .unwrap();
+    for (name, policy) in [
+        ("unified", r#"{"files":{"root":"w","allow":["read","create","modify"]},"file_limit":64}"#),
+        ("modify", r#"{"files":{"root":"w","allow":["read","modify"]},"file_limit":64}"#),
+        ("read", r#"{"files":{"root":"w","allow":["read"]}}"#),
+    ] {
+        fs::write(dir.join(format!("{name}.json")), policy).unwrap();
+        let run = |target: &str| {
+            let w = dir.join("w");
+            let _ = fs::remove_dir_all(&w);
+            fs::create_dir_all(w.join("sub")).unwrap();
+            fs::write(w.join("a.txt"), "old").unwrap();
+            fs::set_permissions(w.join("a.txt"), fs::Permissions::from_mode(0o640)).unwrap();
+            fs::write(w.join("sub/b.txt"), "b").unwrap();
+            let out = success(cli(
+                dir,
+                &["run", "replace.shiki", "--target", target, "--policy", &format!("{name}.json")],
+            ));
+            let mut files: Vec<_> = fs::read_dir(&w)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    let mode = e.metadata().unwrap().permissions().mode() & 0o777;
+                    format!("{} {mode:o}", e.file_name().to_string_lossy())
+                })
+                .collect();
+            files.sort();
+            (out, files, fs::read_to_string(w.join("a.txt")).unwrap())
+        };
+        let expected = run("interpreter");
+        assert_eq!(run("js"), expected, "{name}");
+    }
 }
