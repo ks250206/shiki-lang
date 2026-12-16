@@ -1012,7 +1012,8 @@ pub struct Globals<'a> {
     /// Expressions elaborated by the checker (ADR 0104), keyed by the
     /// address of the source expression they replace. Every backend lowers
     /// the replacement, which uses only existing expression forms.
-    pub rewrites: HashMap<usize, Expr>,
+    /// Looked up for every evaluated expression, so with the fast hasher.
+    pub rewrites: HashMap<usize, Expr, SpanState>,
 }
 
 // Linked symbols carry a module prefix. Diagnostics use the source spelling.

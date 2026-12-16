@@ -383,6 +383,43 @@ async fn main() effects { Async, Console } {
     assert_eq!(out, b"Err(\"timeout\")\n");
 }
 #[test]
+fn compiled_loops_in_tasks_stop_when_cancelled() {
+    // The loops run as compiled code inside tasks and timeouts (ADR 0216):
+    // they see the cancellation, and the cleanup reads the updated counter.
+    let p = parse(
+        r#"fn step(i: Int) -> Int { if i % 3 == 0 { i >> 1 } else { i + 1 } }
+async fn spin(n: Int) -> Int effects { Async, Console } {
+    let mut i = 0
+    let mut s = 0
+    defer { println(i > 1000) }
+    while i < n { s += step(i) % 7
+        i += 1 }
+    s
+}
+async fn busy() -> Int effects { Async } {
+    let mut s = 0
+    for i in 0..<Int.MAX { s = (s + step(i)) % 1000 }
+    s
+}
+async fn fail() -> Int effects { Async } { assert false; 1 }
+async fn main() effects { Async, Console } {
+    println(await Task.all([1000, 2000], 1, spin))
+    println(await Task.timeout(20, spin(Int.MAX)))
+    println(await Task.join(busy(), fail()))
+}"#,
+    )
+    .unwrap();
+    let t = Instant::now();
+    let mut out = vec![];
+    let e = check(&p).unwrap().run(&mut out).unwrap_err();
+    assert_eq!(e.code, "SHK-R003");
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "false\ntrue\n[3001, 5998]\ntrue\nErr(\"timeout\")\n"
+    );
+    assert!(t.elapsed() < Duration::from_secs(10));
+}
+#[test]
 fn bound_sql_and_checked_ffi() {
     use wit_parser::{Resolve, Type, WorldItem};
     let mut resolve = Resolve::default();

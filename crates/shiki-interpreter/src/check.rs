@@ -1035,7 +1035,7 @@ fn infer_program<'a>(
     globals.moves = moves.into_iter().collect();
     globals.parameter_names = crate::uniqueness::parameter_names(program);
     globals.cli_commands = cli_commands;
-    globals.rewrites = rewrites;
+    globals.rewrites = rewrites.into_iter().collect();
     let named = witnessed_codecs(&globals, &codecs, codec_named)?;
     globals.codec_named = tie_codecs(&mut codecs, named);
     globals.codecs = codecs;

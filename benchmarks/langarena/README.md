@@ -99,19 +99,16 @@ Native code:
 
 Interpreter:
 
-- A named function called in a loop is about 30 times slower than the same
-  closure (1.00 s and 0.03 s for a million calls).
-- Code inside a task is about 18 times slower: a 4-million-step loop takes
-  0.07 s when awaited directly and 1.17 s through `Task.all`.
-- `match` on integer or character literals is about 14 times slower than an
-  `if`/`else` chain; comparing unit enum variants is 10 to 14 times slower than
-  comparing `Int`.
+- Comparing or matching unit enum variants is about 10 times slower than
+  comparing `Int`: the numeric fast path takes `Int`, `Char` and `Bool` values
+  (ADR 0214) but not enums, so such loops run in the tree-walking evaluator.
+- Structs in hot loops (CLBG::Nbody's planets, the `Pair` queue of Graph::BFS
+  and Graph::DFS) and recursion (Brainfuck::Recursion) also keep loops in the
+  tree-walking evaluator, which takes 0.3 to 1 µs per operation.
 - Updating an element of an array held in a struct field is about 15 times
   slower than updating a local array. `p.xs = f(p.xs)` copies the whole array
   on every call, and `--explain` does not report it.
-- `<<` and `>>` are missing from the numeric fast paths, `return` inside a
-  loop is about 6 times slower than `break`, `F64.to_int()` takes about 400 ns,
-  and `sort_by` with a comparison function is about 20 times slower than
+- `sort_by` with a comparison function is about 20 times slower than
   `sort_by_key`. `String.substring` takes time proportional to its start.
 
 Limits and gaps:
