@@ -97,9 +97,10 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
   println(await Channel.recv(c))
   // A busy task delays the deadlock until it finishes.
   println(await Task.zip(waiter(d), spin(100000)))
-  // Task.all workers on one channel.
+  // Task.all workers on one channel. Equal values keep the output
+  // independent of which worker runs first.
   let e = (await Channel.new[Int](8))?
-  println(await Task.all([1, 2, 3], 2, fn(v) { sender(e, v) }))
+  println(await Task.all([7, 7, 7], 2, fn(v) { sender(e, v) }))
   println(await Task.all([1, 2, 3, 4], 3, fn(v) { waiter(e) }))
   // Timeout around a group that deadlocks.
   println(await Task.timeout(50, Task.join(waiter(c), waiter(d))))

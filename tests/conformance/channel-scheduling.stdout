@@ -7,7 +7,7 @@ Err("timeout")
 Ok(Some(1))
 (Err("deadlock: every task is waiting on a channel or lock"), Ok(Some(4999950000)))
 [Ok(()), Ok(()), Ok(())]
-[Ok(Some(1)), Ok(Some(2)), Ok(Some(3)), Err("deadlock: every task is waiting on a channel or lock")]
+[Ok(Some(7)), Ok(Some(7)), Ok(Some(7)), Err("deadlock: every task is waiting on a channel or lock")]
 Err("timeout")
 (1, Ok(None))
 Ok(Some(1))

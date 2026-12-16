@@ -106,12 +106,15 @@ impl Graph {
     }
 }
 
-/// The bytes charged to a message and the nodes it holds, each with its
-/// nesting depth. `node` names the graph node of a channel or cell handle.
+/// The bytes charged to a message, and the graph nodes it holds, each with
+/// its nesting depth.
+pub type Measured = (usize, Vec<(usize, usize)>);
+
+/// Measure a message. `node` names the graph node of a channel or cell handle.
 pub fn measure(
     value: &Value,
     node: impl Fn(&(dyn Any + Send + Sync)) -> Option<usize>,
-) -> Result<(usize, Vec<(usize, usize)>), &'static str> {
+) -> Result<Measured, &'static str> {
     let mut bytes = 0;
     let mut targets = Vec::new();
     // Include host-side queue, mutex and Arc frames in the depth budget.
