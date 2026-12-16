@@ -1,0 +1,249 @@
+// Automatic differentiation results, error texts and limits, compared
+// bit for bit between the interpreter, native, WASM and JavaScript
+// (#222, ADR 0184): scalar rules, control flow, closures, arrays,
+// records and tuples, second order, F64/F32/F16/BF16 tensor kernels, and
+// operations that would lose a derivative.
+struct Pt { x: F64, y: F64 }
+
+fn id[T](v: T) -> T { v }
+
+fn rec(x: F64, n: Int) -> F64 { if n == 0 { x } else { rec(x * x.sin() + 1.0, n - 1) } }
+
+fn classify(x: F64) -> F64 {
+  match x {
+    v if v == 0.5 => x * 100.0,
+    _ => x * 2.0,
+  }
+}
+
+struct Net { w1: Tensor[F32, 3, 4], b1: Tensor[F32, 4], w2: Tensor[F32, 4, 2], b2: Tensor[F32, 2] }
+
+fn forward(n: Net, x: Tensor[F32, 5, 3]) -> Tensor[F32, 5, 2] {
+  x.matmul(n.w1).add_bias(n.b1).relu().matmul(n.w2).add_bias(n.b2)
+}
+
+fn loss(n: Net) -> F64 {
+  let x = Tensor[F32, 5, 3]([0.1, 0.2, 0.3, -0.4, 0.5, 0.6, 0.7, -0.8, 0.9, 1.0, 1.1, -1.2, 0.3, 0.2, 0.1])
+  let y = forward(n, x).softmax()
+  let t = Tensor[F32, 5, 2]([1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0])
+  let d = y - t
+  (d * d).mean() + (n.w1 * n.w1).sum() * 0.001
+}
+
+fn half(p: Tensor[F16, 2, 2]) -> F64 {
+  let q = (p.exp() + p.tanh()).sqrt()
+  q.row_sum().sum() + q.row_max().mean() + q.max() + q.transpose().matmul(p).row_mean().sum()
+}
+
+fn brain(p: Tensor[BF16, 2, 2]) -> F64 {
+  (p * 1.5 - 0.25).map(fn(v: F64) { v * v.sin() }).softmax().row_max().sum() + (p * -1.0).sum()
+}
+
+fn dot2(a: Vector[F64, 2], b: Vector[F64, 2]) -> F64 { a.dot(b) }
+fn sum2(a: Vector[F64, 2]) -> F64 { a.sum() }
+fn norm2(a: Vector[F64, 2]) -> F64 { a.norm() }
+fn mv(m: Matrix[F64, 2, 2], v: Vector[F64, 2]) -> F64 { (m.mul_vec(v) * 2.0).sum() }
+
+fn control() effects { Console } {
+  println(0.5.grad(classify))
+  println(0.75.grad(classify))
+  println(1.5.grad(fn(x: F64) { rec(x, 5) }))
+  println(1.5.grad(fn(x: F64) { id(x) * id((x, 2.0)).1 }))
+
+  println(1.5.grad(fn(x: F64) {
+        let mut acc = x
+        let mut i = 0
+        while acc < 100.0 { acc = acc * 1.5 + x;
+          i = i + 1
+        }
+        acc + i.to_f64()
+      }))
+  println(1.5.grad(fn(x: F64) {
+        let f = fn(y: F64) { x * y }
+        let g = fn(y: F64) { f(y) + f(x) }
+        g(2.0) + [1.0, 2.0, 3.0].iter().map(f).fold(0.0, fn(a: F64, b: F64) { a + b })
+      }))
+  println(1.5.grad(fn(x: F64) {
+        let mut total = 0.0
+        total += x
+        total *= x
+        total -= 1.0
+        total /= 2.0
+        total
+      }))
+  println([1.5, -2.0, 3.0].grad(fn(p: Array[F64]) {
+        let mut q = p
+        q[0] = q[1] * q[2]
+        let r = q.push(p[0])
+        let s = r.sorted()
+        let m = match s.iter().max() { Some(v) => v, None => 0.0 }
+        let i = match p.index_of(3.0) { Some(k) => k, None => 0 }
+        m + s[0] + r[3] + (if p.contains(-2.0) { p[i] } else { 0.0 }) + (p * 2.0)[1] + (p + p)[2] + (-p)[0]
+      }))
+  println(Pt { x: 1.0, y: 2.0 }.grad(fn(p: Pt) {
+        let q = Pt { x: p.y, ..p }
+        let o = if q.x > 1.5 { Some(q.y) } else { None }
+        o.unwrap_or(0.0) * q.x + o.map(fn(v: F64) { v * v }).unwrap_or(1.0)
+      }))
+  println((1.0, 2.0).value_and_grad(fn(p: (F64, F64)) {
+        let (a, b) = p
+        let t = (a, b) < (b, a)
+        if t && a == 1.0 && b != 1.0 && a <= b && b >= a { a.min(b) * b.max(a) + a.clamp(0.0, 0.5) } else { 0.0 }
+      }))
+  println(1.25.grad(fn(x: F64) {
+        let s = "{x}";
+        let t = (x, [x]).to_string();
+        x * (s.len() + t.len()).to_f64()
+      }))
+  println(1.25.grad(fn(x: F64) {
+        let n = x.is_nan() || x.is_infinite() || !x.is_finite();
+        if n { 0.0 } else { x * x.total_cmp(1.0).to_f64() + 1.0.total_cmp(x).to_f64() }
+      }))
+  println(1.25.grad(fn(x: F64) { x.to_f32().to_f64() }))
+  println(1.25.grad(fn(x: F64) { x.floor() + x.ceil() + x.round() + x.trunc() + x.signum() + x }))
+  println(1.25.grad(fn(x: F64) { x.cbrt() }))
+  println(1.25.grad(fn(x: F64) { 1.0.copysign(x) }))
+  println(1.25.grad(fn(x: F64) { x.is_sign_negative().to_string().len().to_f64() }))
+  println(1.25.grad(fn(x: F64) { x.to_bits().to_f64() }))
+  println(1.25.grad(fn(x: F64) { x.format("e").unwrap_or("").len().to_f64() }))
+  println(1.25.grad(fn(x: F64) { format("{:.3}", x).len().to_f64() }))
+  println(1.25.grad(fn(x: F64) { format("{:?}", (x, 1)).len().to_f64() + x }))
+  println(1.25.second_derivative(fn(x: F64) { x.powi(-3) + x.powi(4) + 2.0.pow(x) + x.pow(x) + x.atan2(2.0) + x.hypot(x * x) }))
+  println(0.0.second_derivative(fn(x: F64) { x.atan2(0.0) }))
+  println(1.25.grad(fn(x: F64) { x ** 3.0 + x ** 1.0 + x ** 0.0 }))
+  println(1.25.hvp(fn(x: F64) { x.tan() * x.asin() * x.acos().abs() + x.sinh() / x.cosh() + x.log2() * x.log10() }, 2.0))
+  println(0.5.hvp(fn(x: F64) { x.tan() * x.asin() * x.acos() + x.sinh() / x.cosh() + x.log2() * x.log10() + x.atan() }, 2.0))
+}
+
+fn tensors() effects { Console } {
+  let n = Net {
+    w1: Tensor[F32, 3, 4]([0.1, -0.2, 0.3, 0.05, 0.2, 0.1, -0.1, 0.3, -0.3, 0.2, 0.1, -0.05]),
+    b1: Tensor[F32, 4]([0.01, -0.02, 0.03, 0.0]),
+    w2: Tensor[F32, 4, 2]([0.5, -0.5, 0.25, 0.1, -0.3, 0.2, 0.1, 0.4]),
+    b2: Tensor[F32, 2]([0.0, 0.1]),
+  }
+  println(n.value_and_grad(loss))
+  println(n.hvp(loss, n))
+  let p = Tensor[F16, 2, 2]([0.5, 1.25, 0.75, 2.0])
+  println(p.value_and_grad(half))
+  println(p.hvp(half, p))
+  let q = Tensor[BF16, 2, 2]([0.5, -1.25, 0.75, 2.0])
+  println(q.value_and_grad(brain))
+  println(q.hvp(brain, q))
+  let r = Tensor[F64, 2, 3]([0.1, 0.25, 1.0, 0.5, 1.7, 0.75])
+  println(r.grad(fn(v: Tensor[F64, 2, 3]) { v.grad(fn(w: Tensor[F64, 2, 3]) { (w.exp() * v).softmax().row_sum().max() + w.sqrt().mean() }).unwrap_or(v).sum() }))
+  println(r.hvp(fn(v: Tensor[F64, 2, 3]) { (v.exp() / v.sqrt()).softmax().row_mean().sum() + (v / (v + 1.0)).max() }, r))
+  println(r.grad(fn(v: Tensor[F64, 2, 3]) {
+        let d = v.data();
+        d[0] * d[5] + Tensor[F64, 2]([d[1], d[2] * 2.0]).sum()
+      }))
+}
+
+fn vectors() effects { Console } {
+  println([1.0, 2.0].grad(fn(p: Array[F64]) { dot2([p[0], p[1]], [p[1], 3.0]) }))
+  println([1.0, 2.0].grad(fn(p: Array[F64]) { sum2([p[0], p[1]]) }))
+  println([1.0, 2.0].grad(fn(p: Array[F64]) { norm2([p[0], p[1]]) }))
+  println([1.0, 2.0].grad(fn(p: Array[F64]) { mv([[p[0], p[1]], [p[1], 1.0]], [p[0], 1.0]) }))
+}
+
+fn kernels() effects { Console } {
+  let a = Tensor[F64, 2, 3]([0.1, -0.25, 1.0, 0.5, 1.7, -0.75])
+  println(a.exp())
+  println(a.sqrt())
+  println(a.softmax())
+  println(a.max())
+  println(a.row_sum())
+  println(a.row_mean())
+  println(a.row_max())
+  let z = Tensor[F64, 2]([-0.0, 0.0])
+  println((z.max(), Tensor[F64, 2]([0.0, -0.0]).max(), Tensor[F64, 1]([-0.0]).sum()))
+  let n = Tensor[F64, 3]([0.0 / 0.0, 1.0, 2.0])
+  println((n.max(), n.softmax()))
+  let f = Tensor[F32, 2, 2]([0.1, 0.2, 0.3, 0.4])
+  println((f.exp(), f.softmax(), f.row_sum(), f.row_max(), f.sqrt(), f.max(), f.mean()))
+  let h = Tensor[F16, 2, 2]([0.1, 0.2, 0.3, 0.4])
+  println((h.exp(), h.softmax(), h.row_mean(), h.sqrt()))
+  let b = Tensor[BF16, 2, 2]([0.1, 0.2, 0.3, 0.4])
+  println((b.exp(), b.softmax(), b.row_sum(), b.sqrt(), b.sum()))
+}
+
+fn detached() effects { Console } {
+  println(1.0.grad(fn(x: F64) {
+        let a = Tensor[F64, 1, 1]([x]);
+        let z = a.solve(Tensor[F64, 1]([1.0]));
+        x
+      }))
+  println(1.0.grad(fn(x: F64) {
+        let a = Tensor[F64, 1, 1]([x]);
+        let z = a.least_squares(Tensor[F64, 1]([1.0]));
+        x
+      }))
+  println(1.0.grad(fn(x: F64) {
+        let a = Tensor[F64, 1, 1]([x]);
+        let z = a.to_csv();
+        x
+      }))
+
+  println(0.0.grad(fn(x: F64) { x.sqrt() }))
+  println(0.0.grad(fn(x: F64) { x.abs() }))
+  println(0.0.grad(fn(x: F64) { x.ln() }))
+  println(0.0.grad(fn(x: F64) { 1.0 / x }))
+  println(0.0.grad(fn(x: F64) { x % 2.0 }))
+  println(0.0.grad(fn(x: F64) { (-1.0).sqrt() }))
+  println(0.0.grad(fn(x: F64) { x.second_derivative(fn(y: F64) { y }).unwrap_or(0.0) }))
+  println(0.0.grad(fn(x: F64) { x.to_string().to_f64().unwrap_or(0.0) }))
+  println(0.0.grad(fn(x: F64) { x.to_fixed(1).unwrap_or("0").to_f64().unwrap_or(0.0) }))
+  println(0.0.grad(fn(x: F64) { Quantity[F64, Volt](x).value() }))
+  println(0.0.grad(fn(x: F64) { {
+          let a = Json.encode([x]);
+          x
+        }
+      }))
+}
+
+fn limits() effects { Console } {
+  let long = fn(x: F64) {
+    let mut y = x
+    for i in 0..<262143 { y = y + 1.0 }
+    y
+  }
+  println(0.0.grad(long))
+  println(0.0.grad(fn(x: F64) { long(x) * 2.0 }))
+  println(0.0.grad(fn(x: F64) { long(x) * 2.0 + 1.0 }))
+  let p = (0..<65536).map(fn(i: Int) { 0.5 }).collect()
+  println(p.grad(fn(v: Array[F64]) { v[3] }).map(fn(g: Array[F64]) { g.len() }))
+  let q = (0..<65537).map(fn(i: Int) { 0.5 }).collect()
+  println(q.grad(fn(v: Array[F64]) { v[3] }))
+}
+
+// A source trait's method on F64 runs on a tracked value (ADR 0174).
+trait Scaled {
+  fn scaled(self: Self, k: F64) -> F64
+}
+
+impl Scaled for F64 {
+  fn scaled(self: Self, k: F64) -> F64 { self * k }
+}
+
+fn traits() effects { Console } {
+  println((1.5.grad(fn(x: F64) -> F64 { x.scaled(3.0) }), 2.0.grad(fn(x: F64) -> F64 { x.scaled(x) })))
+}
+
+// A factorization reads the values without the derivative: an error, not a
+// zero gradient.
+fn factors() effects { Console } {
+  let x = Tensor[F64, 2, 2]([2.0, 0.0, 0.0, 3.0])
+  println(x.grad(fn(t: Tensor[F64, 2, 2]) -> F64 { t.determinant().unwrap_or(0.0) }))
+  println(x.grad(fn(t: Tensor[F64, 2, 2]) -> F64 { t.inverse().map(fn(i: Tensor[F64, 2, 2]) -> F64 { i.sum() }).unwrap_or(0.0) }))
+}
+
+fn main() effects { Console } {
+  control()
+  tensors()
+  vectors()
+  kernels()
+  detached()
+  limits()
+  traits()
+  factors()
+}

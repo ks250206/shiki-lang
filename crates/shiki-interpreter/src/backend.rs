@@ -55,6 +55,11 @@ struct Lower<'a> {
     /// The index of each synchronous function by name: a call to one names
     /// its Rust function `f{i}` instead of matching the name (ADR 0156).
     synchronous: HashMap<&'a str, usize>,
+    /// A WASI module, which has no file access (ADR 0183).
+    wasm: bool,
+    /// Host operations that an enclosing handler of the task being lowered
+    /// answers, as in `Http.handle(Http.get(..), get)` (ADR 0183).
+    answered: Vec<&'static str>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -82,14 +87,7 @@ impl Checked<'_> {
             .filter(|&name| {
                 !matches!(
                     name,
-                    "discrete"
-                        | "cnn"
-                        | "eis"
-                        | "inference"
-                        | "random"
-                        | "digest"
-                        | "crypto"
-                        | "webform"
+                    "discrete" | "cnn" | "eis" | "inference" | "random" | "digest" | "webform"
                 )
             })
             .collect();
@@ -98,19 +96,7 @@ impl Checked<'_> {
         features
     }
 
-    fn require_portable(&self) -> Fallible<()> {
-        if self.runtime.contains("crypto") {
-            return Err(Diagnostic::new(
-                "SHK-B001",
-                Span::default(),
-                "std.crypto requires the native interpreter",
-            ));
-        }
-        Ok(())
-    }
-
     fn entry(&self) -> Fallible<&str> {
-        self.require_portable()?;
         let main = self
             .globals
             .functions
@@ -151,10 +137,20 @@ impl Checked<'_> {
 
     /// `lower_native` with the source table of [`source_table`] (ADR 0128).
     pub fn lower_native_located(&self, table: &str) -> Fallible<(String, bool)> {
+        self.lower_target(table, false)
+    }
+
+    /// `lower_native_located` for a WASI module, which has no file access
+    /// (ADR 0183).
+    pub fn lower_wasm_located(&self, table: &str) -> Fallible<(String, bool)> {
+        self.lower_target(table, true)
+    }
+
+    fn lower_target(&self, table: &str, wasm: bool) -> Fallible<(String, bool)> {
         let name = self.entry()?;
         let (mut code, optimize) = match direct::lower(self, name) {
             Some(code) => code,
-            None => (self.lower_runtime(Some(name))?, false),
+            None => (self.lower_program(Some(name), wasm)?, false),
         };
         locate(&mut code, table, &self.program.shifted);
         Ok((code, optimize))
@@ -171,7 +167,6 @@ impl Checked<'_> {
     /// Standalone library source, with no command entry or process exits.
     /// The caller supplies a trap boundary and checked foreign adapters.
     pub fn lower_library(&self) -> Fallible<String> {
-        self.require_portable()?;
         if !self.runtime_features().is_empty() {
             return Err(Diagnostic::new(
                 "SHK-B001",
@@ -183,6 +178,12 @@ impl Checked<'_> {
     }
 
     fn lower_runtime(&self, main: Option<&str>) -> Fallible<String> {
+        self.lower_program(main, false)
+    }
+
+    fn lower_program(&self, main: Option<&str>, wasm: bool) -> Fallible<String> {
+        // File access links the interpreter's file module (ADR 0183).
+        let files = self.runtime.contains("files") && !wasm;
         let mut out = String::from(
             "#![allow(unused,unreachable_code,unused_parens,unexpected_cfgs)]\nextern crate self as shiki_syntax;\n",
         );
@@ -193,6 +194,8 @@ impl Checked<'_> {
             ("bulk", include_str!("bulk.rs")),
             ("cursor", include_str!("cursor.rs")),
             ("portable", include_str!("portable.rs")),
+            ("ownership", include_str!("ownership.rs")),
+            ("atomic", include_str!("atomic.rs")),
             ("autodiff", include_str!("autodiff.rs")),
             ("basics", include_str!("basics.rs")),
             ("science", include_str!("science.rs")),
@@ -207,13 +210,45 @@ impl Checked<'_> {
         ] {
             writeln!(out, "mod {name} {{\n{body}\n}}").unwrap();
         }
-        if !self.globals.codecs.is_empty() {
+        if !self.globals.codecs.is_empty() || files {
             writeln!(out, "mod codec {{\n{}\n}}", include_str!("codec.rs")).unwrap();
+        }
+        if files {
+            writeln!(
+                out,
+                "mod suggest {{\n{}\n}}\nmod types {{ pub(crate) const FILE_METADATA: &str = {:?}; }}",
+                include_str!("../../shiki-syntax/src/suggest.rs"),
+                crate::types::FILE_METADATA
+            )
+            .unwrap();
+            // The stream types and their operations, without the policy
+            // methods of the interpreter's host.
+            let streams = include_str!("host/io.rs");
+            let streams = streams[..streams.find("\nimpl Policy {").unwrap()].replace(
+                "use super::{Control, Policy, Result, Value, string};",
+                "use super::{Result, Value, string};",
+            );
+            out.push_str(
+                &include_str!("files.rs.in")
+                    .replace("include!(\"@FILES@\");", include_str!("host/files.rs"))
+                    .replace("include!(\"@IO@\");", &streams),
+            );
         }
         if !self.runtime.is_empty() {
             out.push_str("mod standard { mod common {\n");
             out.push_str(include_str!("standard/common.rs"));
             out.push_str("} use common::*;\n");
+            if files {
+                out.push_str("pub(crate) use common::{BYTE_LIMIT, array, array_slice, bytes};\npub(crate) use binary::TextEncoding;\n");
+                if !self.runtime.contains("binary") {
+                    writeln!(
+                        out,
+                        "pub(crate) mod binary {{\n{}\n}}",
+                        include_str!("standard/binary.rs")
+                    )
+                    .unwrap();
+                }
+            }
             if self.runtime.contains("discrete") {
                 writeln!(
                     out,
@@ -234,6 +269,9 @@ impl Checked<'_> {
                 .unwrap();
             }
             for name in &self.runtime {
+                if matches!(*name, "files" | "entropy") {
+                    continue;
+                }
                 if *name == "cnn" {
                     writeln!(out, "mod onnx {{\n{}\n}}", include_str!("standard/onnx.rs")).unwrap();
                 }
@@ -255,6 +293,8 @@ impl Checked<'_> {
                     "inference" => include_str!("standard/inference.rs"),
                     "random" => include_str!("standard/random.rs"),
                     "digest" => include_str!("standard/digest.rs"),
+                    // RustCrypto in place of the interpreter's aws-lc (ADR 0182).
+                    "crypto" => include_str!("standard/crypto_portable.rs"),
                     _ => unreachable!(),
                 };
                 writeln!(out, "pub(crate) mod {name} {{\n{body}\n}}").unwrap();
@@ -262,6 +302,10 @@ impl Checked<'_> {
             out.push_str("}\n");
         }
         out.push_str(include_str!("compiled.rs.in"));
+        let entropy = self.runtime.contains("entropy");
+        if entropy {
+            out.push_str(include_str!("entropy.rs.in"));
+        }
         let mut funcs = String::new();
         let mut tasks = String::new();
         let mut producers = String::new();
@@ -300,6 +344,8 @@ impl Checked<'_> {
                 .filter(|(_, f)| !f.asynchronous && !f.extern_c && !f.ghost)
                 .map(|(i, f)| (f.name.text.as_str(), i))
                 .collect(),
+            wasm,
+            answered: Vec::new(),
         };
         for e in &self.program.enums {
             for (v, _) in &e.variants {
@@ -400,6 +446,7 @@ fn method(v:V,n:&str,mut a:Vec<V>,d:usize,s:Span)->Eval{{
         out.push_str(
             r#"
 fn fail(d: Diagnostic) -> ! {
+    release_files();
     match shiki_located(d.span.file, d.span.start) {
         Some(at) => eprintln!("{at}: error[{}]: {}", d.code, d.message),
         None => eprintln!(
@@ -421,17 +468,32 @@ fn stack_trap(site: Span) -> ! {
             crate::ABI_VERSION
         )
         .unwrap();
+        // The file grants of `--policy FILE`, and the temporary entries the
+        // program leaves, removed when it ends (ADR 0183).
+        // The random grant of the same policy (ADR 0188).
+        let grant = match (files, entropy) {
+            (true, true) => "host::grant();entropy::grant()",
+            (true, false) => "host::grant()",
+            (false, true) => "entropy::grant()",
+            (false, false) => "",
+        };
+        writeln!(out, "fn grant_files(){{{grant}}}").unwrap();
+        if files {
+            out.push_str("fn release_files(){host::release()}\n");
+        } else {
+            out.push_str("fn release_files(){}\n");
+        }
         let sig = &self.globals.functions[main];
         if sig.function.asynchronous {
             writeln!(
                 out,
-                "fn main(){{big_stack(shiki_main,stack_trap)}}\nfn shiki_main(){{let value=must(portable::block_on(task({main:?},vec![],0)));"
+                "fn main(){{big_stack(shiki_main,stack_trap)}}\nfn shiki_main(){{grant_files();let value=must(portable::block_on(task({main:?},vec![],0)));release_files();"
             )
             .unwrap();
         } else {
             writeln!(
                 out,
-                "fn main(){{big_stack(shiki_main,stack_trap)}}\nfn shiki_main(){{let value=dispatch({main:?},vec![],0);"
+                "fn main(){{big_stack(shiki_main,stack_trap)}}\nfn shiki_main(){{grant_files();let value=dispatch({main:?},vec![],0);release_files();"
             )
             .unwrap();
         }
@@ -652,6 +714,20 @@ impl Lower<'_> {
 
     fn task(&mut self, e: &Expr) -> String {
         let span = e.span;
+        // `await Op.handle(task, handler)` for a user effect (ADR 0183).
+        if let ExprKind::Method(base, method, args) = &e.kind
+            && method.text == "handle"
+            && let ExprKind::Var(op) = &base.kind
+            && !self.locals.contains(&op.text)
+            && self.checked.globals.operations.contains_key(&op.text)
+        {
+            let job = self.task(&args[0]);
+            let callback = self.expr(&args[1]);
+            return format!(
+                "{{let job={job};handled(vec![({:?},{callback})],job)}}",
+                op.text
+            );
+        }
         if let ExprKind::Call(n, args) = &e.kind {
             let name = n.text.as_str();
             return match name {
@@ -676,8 +752,115 @@ impl Lower<'_> {
                     self.expr(&args[0]),
                     self.task(&args[1])
                 ),
-                "Task.sleep" | "Clock.now_millis" | "Clock.monotonic_nanos" => {
-                    format!("portable::clock({name:?},{},{span:?})", self.args(args))
+                "Task.sleep" | "Clock.now_millis" | "Clock.monotonic_nanos" => format!(
+                    "hosted({name:?},{},d,{span:?},portable::clock)",
+                    self.args(args)
+                ),
+                // `Clock.handle(task, now, nanos, sleep)` and the other
+                // handlers that enclose a task (ADR 0183). The task is
+                // prepared before the callbacks are evaluated.
+                _ if !self.checked.globals.functions.contains_key(name)
+                    && !self.locals.contains(name)
+                    && let Some(operations) = crate::check::effects::substitutions(name) =>
+                {
+                    let depth = self.answered.len();
+                    self.answered
+                        .extend(operations.iter().filter(|op| op.contains('.')));
+                    let job = self.task(&args[0]);
+                    self.answered.truncate(depth);
+                    let frames = operations
+                        .iter()
+                        .zip(&args[1..])
+                        .map(|(op, callback)| format!("({op:?},{})", self.expr(callback)))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!("{{let job={job};handled(vec![{frames}],job)}}")
+                }
+                // Inside its handler an operation never reaches the host, so
+                // targets without that host operation can run it (ADR 0183).
+                _ if self.answered.contains(&name)
+                    && !self.checked.globals.functions.contains_key(name)
+                    && !self.locals.contains(name) =>
+                {
+                    format!("hosted({name:?},{},d,{span:?},answered)", self.args(args))
+                }
+                // OS entropy under the policy's grant (ADR 0188). A handler
+                // in scope when the task starts still answers first.
+                "Random.bytes" | "Uuid.v4"
+                    if self.checked.runtime.contains("entropy")
+                        && !self.checked.globals.functions.contains_key(name)
+                        && !self.locals.contains(name) =>
+                {
+                    format!(
+                        "hosted({name:?},{},d,{span:?},entropy::random)",
+                        self.args(args)
+                    )
+                }
+                // `Io` operations on the file streams of native programs.
+                // No other stream exists there (ADR 0183).
+                "Io.read" | "Io.read_line" | "Io.read_until" | "Io.write" | "Io.flush"
+                | "Io.close"
+                    if !self.wasm
+                        && self.checked.runtime.contains("files")
+                        && !self.checked.globals.functions.contains_key(name)
+                        && !self.locals.contains(name) =>
+                {
+                    format!("host::io({name:?},{},{span:?})", self.args(args))
+                }
+                // File access of native programs (ADR 0183).
+                _ if name.starts_with("Fs.")
+                    && crate::check::effects::substitutions(name).is_none()
+                    && !self.checked.globals.functions.contains_key(name)
+                    && !self.locals.contains(name) =>
+                {
+                    if self.wasm {
+                        let target = if self.wasm {
+                            "the native interpreter or --target native"
+                        } else {
+                            "the native interpreter"
+                        };
+                        self.unsupported.get_or_insert_with(|| {
+                            Diagnostic::new("SHK-B001", n.span, format!("{name} requires {target}"))
+                        });
+                        return String::new();
+                    }
+                    if matches!(name, "Fs.read_text" | "Fs.read_bytes") {
+                        format!("hosted({name:?},{},d,{span:?},host::fs)", self.args(args))
+                    } else {
+                        format!("host::fs({name:?},{},{span:?})", self.args(args))
+                    }
+                }
+                // Cooperative channels (ADR 0181).
+                "Channel.new" | "Channel.send" | "Channel.recv" | "Channel.select"
+                | "Channel.close" => {
+                    format!("portable::channel({name:?},{},{span:?})", self.args(args))
+                }
+                // Locks and atomics on the same scheduler (ADR 0186).
+                "Mutex.new"
+                | "Semaphore.new"
+                | "Atomic.new"
+                | "Atomic.load"
+                | "Atomic.store"
+                | "Atomic.fetch_add"
+                | "Atomic.compare_exchange" => {
+                    format!("portable::lock({name:?},{},{span:?})", self.args(args))
+                }
+                // The gate, then the update or the task, are evaluated
+                // before the permit is taken, as in the interpreter.
+                "Mutex.with" | "Semaphore.with" => {
+                    let gate = self.expr(&args[0]);
+                    if let Some(crate::Ty::Shared("Mutex", _)) = self.checked.type_at(args[0].span)
+                    {
+                        let update = self.expr(&args[1]);
+                        format!(
+                            "{{let gate={gate};let update={update};portable::update(gate,move|state|finish(Engine(d).apply(&update,vec![state],{span:?})),{span:?})}}"
+                        )
+                    } else {
+                        let job = self.task(&args[1]);
+                        format!(
+                            "{{let gate={gate};let job={job};portable::guarded(gate,job,{span:?})}}"
+                        )
+                    }
                 }
                 _ if self.locals.contains(name) => {
                     // Async parameters hold checked, capture-free named functions.

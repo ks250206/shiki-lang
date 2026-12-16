@@ -1,5 +1,5 @@
-// Tensor and F64 scalar operators (#222, ADR 0145). The gradient part is
-// not in the JavaScript fixture list: value_and_grad is SHK-B001 there.
+// Tensor and F64 scalar operators (#222, ADR 0145), including their
+// gradient, which JavaScript computes too (ADR 0184).
 fn loss(p: Tensor[F32, 2, 2]) -> F64 {
   let q = p * 3.0 + 1.0
   let r = 2.0 * q - 0.5

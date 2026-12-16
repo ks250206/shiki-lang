@@ -3332,6 +3332,13 @@ impl Checker<'_> {
             return Err(expected());
         }
         let fallible = |ty| Ty::Result(Box::new(ty), Box::new(Str));
+        // Native programs link file access only when they use it (ADR 0183).
+        if n.text.starts_with("Fs.")
+            && effects::substitutions(&n.text).is_none()
+            && !self.globals.functions.contains_key(&n.text)
+        {
+            self.runtime.insert("files");
+        }
         if let Some(sig) = self.globals.functions.get(&n.text) {
             if !sig.function.asynchronous {
                 return Err(expected());
@@ -3974,6 +3981,11 @@ impl Checker<'_> {
                 .is_some_and(|operations| effects::handles(operations, &n.text))
         }) {
             self.require(effect, n.span)?;
+            // Native and WASI programs draw OS entropy only when an
+            // operation can reach the host (ADR 0188).
+            if matches!(n.text.as_str(), "Random.bytes" | "Uuid.v4") {
+                self.runtime.insert("entropy");
+            }
         }
         self.apply(n, Ty::pure_fn(params, Box::new(fallible(result))), args)
     }

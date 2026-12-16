@@ -166,6 +166,55 @@ impl<'a> Vm<'a> {
                 "Task.sleep" | "Clock.now_millis" | "Clock.monotonic_nanos" => {
                     portable::clock(&name.text, self.arguments(args, env).await?, span)
                 }
+                // Cooperative channels (ADR 0181).
+                "Channel.new" | "Channel.send" | "Channel.recv" | "Channel.select"
+                | "Channel.close" => {
+                    portable::channel(&name.text, self.arguments(args, env).await?, span)
+                }
+                // Locks and atomics (ADR 0186).
+                "Mutex.new"
+                | "Semaphore.new"
+                | "Atomic.new"
+                | "Atomic.load"
+                | "Atomic.store"
+                | "Atomic.fetch_add"
+                | "Atomic.compare_exchange" => {
+                    portable::lock(&name.text, self.arguments(args, env).await?, span)
+                }
+                "Mutex.with" | "Semaphore.with" => {
+                    let gate = self.suspend(&args[0], env).await?;
+                    if portable::holds_state(&gate) {
+                        let update = self.suspend(&args[1], env).await?;
+                        let mut vm = Vm {
+                            globals: self.globals,
+                            captures: self.captures,
+                            depth: self.depth,
+                            expr_depth: 0,
+                            measures: self.measures.clone(),
+                            cells: None,
+                            widgets: None,
+                            out: Box::leak(Box::new(Output)),
+                            console: vec![],
+                            handlers: vec![],
+                            numeric_cache: std::collections::HashMap::new(),
+                            constants: Default::default(),
+                            envs: Vec::new(),
+                            fuel: None,
+                        };
+                        portable::update(
+                            gate,
+                            move |state| match vm.apply(&update, vec![state], span) {
+                                Ok(pair) => Ok(pair),
+                                Err(Exit::Trap(error)) => Err(error),
+                                Err(_) => unreachable!("checked mutex update"),
+                            },
+                            span,
+                        )
+                    } else {
+                        let job = self.prepare(&args[1], env).await?;
+                        portable::guarded(gate, job, span)
+                    }
+                }
                 _ => {
                     let target = match env.iter().rev().find_map(|scope| scope.get(&name.text)) {
                         Some(Value::NamedFn(target)) => target,

@@ -295,6 +295,78 @@ fn perform(op: &str, a: Vec<V>, d: usize, span: Span) -> Eval {
     HANDLERS.with_borrow_mut(|frames| frames.insert(i.min(frames.len()), frame));
     result
 }
+// A handler that encloses a task (ADR 0183). Its frames are in scope
+// while the task runs, and taken off before any other task resumes.
+fn handled<'a>(frames: Vec<(&'static str, V)>, job: portable::Job<'a>) -> portable::Job<'a> {
+    struct Scoped<'a>(Vec<(&'static str, V)>, portable::Job<'a>);
+    impl std::future::Future for Scoped<'_> {
+        type Output = Fallible<V>;
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Fallible<V>> {
+            let this = self.get_mut();
+            let base = HANDLERS.with_borrow_mut(|frames| {
+                let base = frames.len();
+                frames.extend(this.0.iter().cloned());
+                base
+            });
+            let result = this.1.as_mut().poll(cx);
+            HANDLERS.with_borrow_mut(|frames| frames.truncate(base));
+            result
+        }
+    }
+    Box::pin(Scoped(frames, job))
+}
+// A host operation that a task handler such as `Clock.handle` can answer.
+// The handler in scope when the task starts decides, as in the interpreter.
+fn hosted(
+    op: &'static str,
+    a: Vec<V>,
+    d: usize,
+    span: Span,
+    real: fn(&str, Vec<V>, Span) -> portable::Job<'static>,
+) -> portable::Job<'static> {
+    Box::pin(async move {
+        if !HANDLERS.with_borrow(|frames| frames.iter().any(|(name, _)| *name == op)) {
+            return real(op, a, span).await;
+        }
+        portable::check(span)?;
+        let count = (op == "Random.bytes").then(|| a[0].integer());
+        if count.is_some_and(|n| !(0..=65_536).contains(&n)) {
+            let message = "expected a random byte count of 0..65536";
+            return V::variant("Err", vec![V::Lit(Literal::String(message.into()))], span);
+        }
+        let value = finish(perform(op, a, d, span))?;
+        // Array[Int] alone cannot enforce the byte contract. These are the
+        // limits of `standard::bytes`.
+        if matches!(op, "Fs.read_bytes" | "Random.bytes")
+            && let V::Variant(tag, fields, _) = &value
+            && tag == "Ok"
+            && let V::Array(xs, _) = &fields[0]
+        {
+            let limit = if cfg!(target_family = "wasm") { 65_536 } else { 524_288 };
+            let message = if xs.len() > limit {
+                Some("byte limit exceeded")
+            } else if xs.iter().any(|x| !(0..=255).contains(&x.integer())) {
+                Some("byte outside 0..255")
+            } else if count.is_some_and(|n| xs.len() != n as usize) {
+                Some("random byte count mismatch")
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                return V::variant("Err", vec![V::Lit(Literal::String(message.into()))], span);
+            }
+        }
+        portable::check(span)?;
+        Ok(value)
+    })
+}
+// The host side of an operation that its enclosing handler always answers.
+fn answered(op: &str, _: Vec<V>, _: Span) -> portable::Job<'static> {
+    unreachable!("{op} outside its handler")
+}
 fn echo(a: Vec<V>, newline: bool, stderr: bool, d: usize, span: Span) -> Eval {
     use std::io::Write;
     if let Some(mut frame) = CONSOLE.with_borrow_mut(|frames| frames.pop()) {

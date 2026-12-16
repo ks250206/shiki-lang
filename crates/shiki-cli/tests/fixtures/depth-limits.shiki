@@ -1,0 +1,54 @@
+// The interpreter's depth limits on the JavaScript target (issue #221, ADR
+// 0177): 10,000 calls and values 100,000 deep, which display, equality and
+// hashing traverse. WASM allows values 10,000 deep, so this program is
+// compared with the interpreter only.
+@derive(Eq, Hash, Ord)
+enum L { Nil, Cons(Int, L) }
+
+fn build(n: Int) -> L {
+  if n == 0 { L.Nil } else { L.Cons(n, build(n - 1)) }
+}
+
+fn sum(l: L) -> Int {
+  match l {
+    L.Nil => 0,
+    L.Cons(v, rest) => v + sum(rest),
+  }
+}
+
+fn count(n: Int) -> Int {
+  if n == 0 { 0 } else { 1 + count(n - 1) }
+}
+
+fn chain(n: Int) -> L {
+  let mut l = L.Nil
+  let mut i = 0
+  while i < n {
+    l = L.Cons(i, l)
+    i += 1
+  }
+  l
+}
+
+fn main() effects { Console } {
+  println(sum(build(600)))
+  println(count(5000))
+  println(count(9000))
+  println(count(9990))
+  println(sum(build(9990)))
+  let l = chain(99990)
+  let m = chain(99990)
+  println(l == m)
+  println(l < chain(99989))
+  println(l.to_string().len())
+  let s: Set[L] = Set.new().insert(l)
+  println(s.contains(m))
+  let mut f = fn() { 0 }
+  for _ in 0..<99990 {
+    let old = f
+    f = fn() { old() }
+  }
+  println("closures")
+  let deep = chain(100001)
+  println("unreachable")
+}

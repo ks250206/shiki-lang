@@ -1,0 +1,127 @@
+// Mutex, Semaphore and Atomic on the cooperative scheduler of native and
+// WASI programs (ADR 0186): a released permit goes to the oldest waiter,
+// cancelled waiters leave the line, permits come back after timeouts, and
+// Mutex[T] state is linked with channels in one ownership graph.
+enum Node { Leaf, Lock(Mutex[Node]), Pipe(Channel[Node]) }
+
+async fn hold(m: Mutex, ms: Int) -> Result[Result[Unit, String], String] effects { Async, Clock } {
+  await Mutex.with(m, Task.sleep(ms))
+}
+
+async fn note(log: Channel[Int], id: Int) -> Result[Unit, String] effects { Async } {
+  await Channel.send(log, id)
+}
+
+// Asks for the lock after `delay` ms, then records `id`.
+async fn queued(m: Mutex, log: Channel[Int], delay: Int, id: Int) -> Result[Result[Unit, String], String] effects { Async, Clock } {
+  (await Task.sleep(delay))?
+  await Mutex.with(m, note(log, id))
+}
+
+async fn twice(m: Mutex, log: Channel[Int]) -> Result[Unit, String] effects { Async, Clock } {
+  (await Mutex.with(m, Task.sleep(40)))??
+  (await Mutex.with(m, note(log, 1)))?
+}
+
+async fn forever() -> Result[Unit, String] effects { Async } {
+  while true {}
+  Ok(())
+}
+
+async fn done() -> Result[Unit, String] effects { Async } {
+  Ok(())
+}
+
+async fn later(m: Mutex, delay: Int) -> Result[Result[Unit, String], String] effects { Async, Clock } {
+  (await Task.sleep(delay))?
+  await Mutex.with(m, done())
+}
+
+async fn nap(ms: Int) -> Result[Result[Unit, String], String] effects { Async, Clock } {
+  (await Task.sleep(ms))?
+  Ok(Ok(()))
+}
+
+async fn race(m: Mutex) -> (Int, Result[Result[Unit, String], String]) effects { Async, Clock } {
+  await Task.select(later(m, 0), nap(20))
+}
+
+async fn bounded(m: Mutex) -> Result[Result[Result[Unit, String], String], String] effects { Async } {
+  await Task.timeout(40, Mutex.with(m, forever()))
+}
+
+async fn busy(gate: Semaphore, inside: Atomic[Int], most: Atomic[Int]) -> Result[Int, String] effects { Async, Clock } {
+  let result = await Semaphore.with(gate, measure(inside, most))
+  result?
+}
+
+async fn measure(inside: Atomic[Int], most: Atomic[Int]) -> Result[Int, String] effects { Async, Clock } {
+  let now = (await Atomic.fetch_add(inside, 1))? + 1
+  let seen = (await Atomic.load(most))?
+  if now > seen {
+    let _ = await Atomic.compare_exchange(most, seen, now)
+  }
+  (await Task.sleep(15))?
+  let _ = await Atomic.fetch_add(inside, -1)
+  Ok(now)
+}
+
+async fn drain(log: Channel[Int], n: Int) -> Result[Array[Int], String] effects { Async } {
+  let mut out = []
+  for i in 0..<n {
+    match (await Channel.recv(log))? {
+      Some(v) => { out = out.push(v) },
+      None => break,
+    }
+  }
+  Ok(out)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let m = (await Mutex.new())?
+  let log = (await Channel.new[Int](16))?
+  // Waiters take the lock in the order they asked, not in argument order.
+  println(await Task.join(hold(m, 200), queued(m, log, 120, 3), queued(m, log, 80, 2), queued(m, log, 40, 1)))
+  println(await drain(log, 3))
+  // A task that releases the lock cannot take it back past a waiter.
+  println(await Task.zip(twice(m, log), queued(m, log, 10, 2)))
+  println(await drain(log, 2))
+  // A waiter cancelled by Task.select leaves the line.
+  println(await Task.zip(hold(m, 80), race(m), queued(m, log, 40, 5)))
+  println(await drain(log, 1))
+  // A timeout releases the permit of the task it ends.
+  println(await Task.zip(bounded(m), later(m, 10)))
+  println(await Task.timeout(500, Mutex.with(m, done())))
+  // Never more tasks inside than permits.
+  let gate = (await Semaphore.new(2))?
+  let inside = (await Atomic.new(0))?
+  let most = (await Atomic.new(0))?
+  let counts = await Task.all([1, 2, 3, 4, 5, 6], 6, fn(i: Int) { busy(gate, inside, most) })
+  println(counts.len())
+  println((await Atomic.load(most))? <= 2)
+  println(await Atomic.load(inside))
+  // Mutex state and channels share one ownership graph.
+  let pipe = (await Channel.new[Node](1))?
+  let cell = (await Mutex.new(Node.Pipe(pipe)))?
+  println(await Channel.send(pipe, Node.Lock(cell)))
+  println(await Channel.send(pipe, Node.Leaf))
+  println(await Mutex.with(cell, fn(n: Node) { (Node.Leaf, ()) }))
+  println(await Channel.recv(pipe))
+  let mut chain = (await Mutex.new(Node.Leaf))?
+  let mut made = 0
+  for i in 0..<80 {
+    match await Mutex.new(Node.Lock(chain)) {
+      Ok(next) => {
+        chain = next
+        made = made + 1
+      },
+      Err(e) => {
+        println(e)
+        break
+      },
+    }
+  }
+  println(made)
+  println(await Mutex.new("x".repeat(65537)))
+  Ok(())
+}

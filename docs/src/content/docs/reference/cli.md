@@ -130,7 +130,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `SHK-R003` / `SHK-R004` | `assert`、事前条件、事後条件、構造体リテラルと更新構文の不変条件 |
 | `SHK-R005` | 呼び出しや値の深さの上限 |
 
-`SHK-R005` の上限は、インタプリタとネイティブでは呼び出しの深さ 10,000・値の入れ子の深さ 100,000、JavaScript では呼び出しの深さ 10,000・値の入れ子の深さ 1,000、WASM（`--target wasm`）では呼び出しの深さ 10,000・値の入れ子の深さ 10,000 です。JavaScript はエンジンのスタックが先に尽きることがあり（`node` の既定ではおよそ 4,000 段）、そのときも実行中の関数か式の位置で `SHK-R005` になります。`shiki run --target wasm` は大きなスタックを持つスレッドでモジュールを動かします。ビルドした WASM モジュールを自分で動かすときは、ホストのスタックを 8 MiB 以上にしてください（[ビルドと配布](../../guide/build/)）。`shiki` コマンドは深い再帰と値のために 1 GiB のスタックを予約したスレッドで動きます。インタプリタは、深い再帰の底で深い値を比較・ハッシュ・表示・解放しても止まりません。ネイティブの生成プログラムも 1 GiB のスタックで動き、局所変数の多い関数を深く再帰してスタックの残りが 128 MiB を切ると、上限より浅いところでも最後に入った関数の定義の位置で `SHK-R005` になります（[ADR 0159](https://github.com/ks250206/shiki-lang/blob/main/specification/0159-stack-headroom-for-values.md)）。
+`SHK-R005` の上限は、インタプリタとネイティブでは呼び出しの深さ 10,000・値の入れ子の深さ 100,000、JavaScript でも呼び出しの深さ 10,000・値の入れ子の深さ 100,000、WASM（`--target wasm`）では呼び出しの深さ 10,000・値の入れ子の深さ 10,000 です。`shiki run --target js` とビルドしたモジュールをプログラムとして動かす `node` は 256 MiB のスタックを持つワーカーで `main` を動かします。モジュールを `import` して呼ぶときはエンジンのスタックが先に尽きることがあり（`node` の既定ではおよそ 4,000 段）、そのときも実行中の関数か式の位置で `SHK-R005` になります。`shiki run --target wasm` は大きなスタックを持つスレッドでモジュールを動かします。ビルドした WASM モジュールを自分で動かすときは、ホストのスタックを 8 MiB 以上にしてください（[ビルドと配布](../../guide/build/)）。`shiki` コマンドは深い再帰と値のために 1 GiB のスタックを予約したスレッドで動きます。インタプリタは、深い再帰の底で深い値を比較・ハッシュ・表示・解放しても止まりません。ネイティブの生成プログラムも 1 GiB のスタックで動き、局所変数の多い関数を深く再帰してスタックの残りが 128 MiB を切ると、上限より浅いところでも最後に入った関数の定義の位置で `SHK-R005` になります（[ADR 0159](https://github.com/ks250206/shiki-lang/blob/main/specification/0159-stack-headroom-for-values.md)）。
 
 `SHK-B001` は未対応のターゲット、`SHK-B002` はツールチェーンの不足やビルド・起動時の失敗を示します。
 
@@ -158,6 +158,6 @@ shiki doctor --format json
 
 `shiki build` と `shiki plot` の出力（`.js`・`.js.map`・TypeScript のパッケージ・`.wit`・Python のバインディングと共有ライブラリ・図など）は、一時ファイルに書いてから置き換えますが、権限は通常の新しいファイルと同じく umask に従います（umask `022` なら `0644`、実行ファイルと共有ライブラリは `0755`）。
 
-`--policy` のファイルが読めない・不正な場合は、プログラムではなくポリシーのパスを示して `SHK-I005` を報告します。ポリシーで許可されていない操作の `permission denied: …` には、`--stdin` や `--policy FILE` の `files` など、許可に必要な指定を続けて表示します。`--stdin` は interpreter ターゲットの `run` だけ、`--` に続くプログラム引数は interpreter と js ターゲットだけが受け付けます。
+`--policy` のファイルが読めない・不正な場合は、プログラムではなくポリシーのパスを示して `SHK-I005` を報告します。ポリシーで許可されていない操作の `permission denied: …` には、`--stdin` や `--policy FILE` の `files` など、許可に必要な指定を続けて表示します。`--stdin` は interpreter ターゲットの `run` だけ、`--` に続くプログラム引数は interpreter と js ターゲットだけが受け付けます。`--policy` は interpreter と js ターゲットの `run`・`profile` と、`run --target native`・`run --target wasm` が受け付けます。ネイティブではファイルの権限（`files`・`read_root`・`create_root`・`modify_root`・`file_limit`）と乱数の `random` だけを、WASM では `random` だけを読み、ほかのキーがあると `SHK-I005` で止まります（[ADR 0183](https://github.com/ks250206/shiki-lang/blob/main/specification/0183-aot-files-and-task-handlers.md)、[ADR 0188](https://github.com/ks250206/shiki-lang/blob/main/specification/0188-aot-random-bytes-and-uuid.md)）。
 
 `main` の戻り値の型は `Unit`、`Result[T, E]`、`Option[T]` のいずれかです。`Err(e)` または `None` を返すと、どのターゲット（interpreter・wasm・native・js）でも `SHK-R011` を報告して終了コード `1` になります。`Ok(_)` と `Some(_)` は成功です。それ以外の型（例えば `fn main() -> Int`）は終了コードとしては使わず、検査時に `SHK-T002` で拒否します（[ADR 0114](https://github.com/ks250206/shiki-lang/blob/main/specification/0114-main-result-exit-status.md)）。

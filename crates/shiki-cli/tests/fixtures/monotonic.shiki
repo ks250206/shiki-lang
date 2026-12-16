@@ -1,0 +1,8 @@
+// The first Clock.monotonic_nanos reading counts from an origin taken before
+// it, so it is never negative, and later readings never go back.
+async fn main() -> Result[Unit, String] effects { Async, Console, Clock } {
+  let first = (await Clock.monotonic_nanos())?
+  let second = (await Clock.monotonic_nanos())?
+  println((first >= 0, second >= first))
+  Ok(())
+}

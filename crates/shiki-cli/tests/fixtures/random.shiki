@@ -1,0 +1,44 @@
+// Random.bytes and Uuid.v4 on native and WASI programs (ADR 0188): the
+// grant, limits and messages of the interpreter, the shape of the values,
+// and handlers that answer inside called functions. Compared with the
+// interpreter by backends.rs with and without the random grant.
+fn uuid() -> Result[String, String] { Ok("00000000-0000-4000-8000-000000000000") }
+
+fn fixed(n: Int) -> Result[Array[Int], String] { Ok(Array.filled(n, 7)) }
+
+fn short(n: Int) -> Result[Array[Int], String] { Ok([1]) }
+
+fn wide(n: Int) -> Result[Array[Int], String] { Ok(Array.filled(n, 256)) }
+
+async fn draw(n: Int) -> Result[Array[Int], String] effects { Async, Random } {
+  await Random.bytes(n)
+}
+
+async fn name() -> Result[String, String] effects { Async, Random } {
+  await Uuid.v4()
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Random, Console } {
+  // Without the grant every draw is denied before its count is checked.
+  println(await Random.bytes(-1))
+  println((await Random.bytes(65536)).map(fn(b: Array[Int]) { b.len() }))
+  println(await Random.bytes(65537))
+  println(await Random.bytes(0))
+  // An enclosing handler answers inside called functions, too.
+  println(await Random.handle(draw(3), uuid, fixed))
+  println(await Random.handle(name(), uuid, fixed))
+  println(await Random.handle(draw(2), uuid, short))
+  println(await Random.handle(draw(2), uuid, wide))
+  println(await Random.handle(draw(70000), uuid, fixed))
+  println(await Random.handle(Task.join(draw(1), draw(2)), uuid, fixed))
+  let u = (await Uuid.v4())?
+  println(u.len())
+  println(u.chars().nth(14))
+  println(u.chars().nth(19).map(fn(c: Char) { "89ab".contains(c.to_string()) }))
+  println(u.chars().filter(fn(c: Char) { c == '-' }).count())
+  let a = (await Random.bytes(64))?
+  let b = (await Random.bytes(64))?
+  println(a != b)
+  println(a.iter().all(fn(x: Int) { x >= 0 && x <= 255 }))
+  Ok(())
+}

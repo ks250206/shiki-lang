@@ -2,11 +2,14 @@
 // with the interpreter's limits, messages and deadlock report (ADR 0136).
 const SYNC_LIMIT = 65536;
 const DEADLOCK = "deadlock: every task is waiting on a channel or lock";
+const SYNC_DEEP = "resource ownership is too deep";
 class SyncError {
   constructor(message) { this.message = message; }
 }
 const syncError = message => { throw new SyncError(message); };
-const sync = { next: 0, generation: 0, parked: new Set(), edges: new Map(), timer: undefined };
+// `edges` holds the channels queued in each channel by its id, and `refs`
+// a weak reference to each channel with edges (ADR 0175).
+const sync = { next: 0, generation: 0, parked: new Set(), edges: new Map(), refs: new Map(), timer: undefined };
 class ShikiChannel {
   constructor(capacity) {
     this.handle = "Channel";
@@ -40,10 +43,11 @@ function transferItem(value, shape) {
     else if (v === undefined || typeof v !== "object") {
       if (typeof v === "function") syncError("value cannot be transferred");
       bytes += 8;
-    } else if (v instanceof ShikiChannel) {
+    } else if (v instanceof ShikiChannel || v instanceof ShikiState) {
       targets.push([v.id, depth]);
       bytes += 8;
-    } else if (Array.isArray(v) && !v.soa && v.enumMap === undefined) {
+    } else if (v.handle !== undefined) bytes += 8;
+    else if (Array.isArray(v) && !v.soa && v.enumMap === undefined) {
       if (v.length <= SYNC_LIMIT) push(v, s?.i);
       bytes += v.length;
     } else if (v instanceof Map) {
@@ -101,7 +105,7 @@ function validateGraph() {
     for (const [target, weight] of links.keys()) {
       const d = degrees.get(target);
       d.height = Math.max(d.height, height + weight);
-      if (d.height > 512) return "resource ownership is too deep";
+      if (d.height > 512) return SYNC_DEEP;
       if (--d.count === 0) ready.push(target);
     }
   }
@@ -120,21 +124,64 @@ function detach(channel, item) {
     if (count === 0) links.delete(key);
     else links.set(key, count);
   }
-  if (!links.size) sync.edges.delete(channel.id);
+  if (!links.size) forgetChannel(channel.id);
 }
+// The interpreter drops the edges of a channel nobody holds any more
+// (storage.rs). Here a collected channel's edges go when the host reports
+// it, and a send that would exceed the depth collects first (ADR 0175).
+function forgetChannel(id) {
+  sync.edges.delete(id);
+  sync.refs.delete(id);
+}
+const syncCollected = typeof FinalizationRegistry === "function" ? new FinalizationRegistry(forgetChannel) : undefined;
+// Link the channels of `item` under `channel`: undefined, or the error
+// when the graph would become cyclic or too deep.
 function attach(channel, item) {
-  if (!item.targets.length) return;
+  if (!item.targets.length) return undefined;
   let links = sync.edges.get(channel.id);
-  if (links === undefined) sync.edges.set(channel.id, links = new Map());
+  if (links === undefined) {
+    sync.edges.set(channel.id, links = new Map());
+    if (typeof WeakRef === "function") sync.refs.set(channel.id, new WeakRef(channel));
+    if (!channel.watched) {
+      channel.watched = true;
+      syncCollected?.register(channel, channel.id);
+    }
+  }
   for (const [target, depth] of item.targets) {
     const key = edgeKey(links, target, depth);
     links.set(key, (links.get(key) ?? 0) + 1);
   }
   const error = validateGraph();
-  if (error !== undefined) {
-    detach(channel, item);
-    syncError(error);
-  }
+  if (error !== undefined) detach(channel, item);
+  return error;
+}
+// The host's garbage collector, if a program may run it: Node's once
+// exposed, Bun's, or a `gc` the host already exposes. Null elsewhere.
+let syncCollector;
+async function hostCollector() {
+  if (syncCollector !== undefined) return syncCollector;
+  syncCollector = null;
+  try {
+    if (typeof globalThis.gc === "function") syncCollector = globalThis.gc;
+    else if (typeof globalThis.Bun?.gc === "function") syncCollector = () => globalThis.Bun.gc(true);
+    else if (globalThis.process?.versions?.node !== undefined) {
+      const v8 = await import("node:v8"), vm = await import("node:vm");
+      v8.setFlagsFromString("--expose-gc");
+      syncCollector = vm.runInNewContext("gc");
+    }
+  } catch { syncCollector = null; }
+  return syncCollector;
+}
+// Collect, then forget every channel that is gone. False when the host
+// cannot collect on request: the limit is reported as it stands.
+async function collectChannels() {
+  const gc = await hostCollector();
+  if (gc === null || typeof WeakRef !== "function") return false;
+  // A new job, so the sender's own references of this job do not count.
+  await new Promise(resolve => setTimeout(resolve, 0));
+  gc();
+  for (const [id, ref] of sync.refs) if (ref.deref() === undefined) forgetChannel(id);
+  return true;
 }
 // Every task is blocked when the waiters on channels outside any
 // Task.timeout and the parents waiting for their groups outnumber the
@@ -208,9 +255,10 @@ async function parked(ctx, until) {
   if (reason === "deadlock") syncError(DEADLOCK);
   if (reason !== "ready") syncError("timeout or cancellation");
 }
+// The wait limit of Task.sleep: `timeout_ms`, at least 10 seconds.
+const waitLimit = ctx => clock() + Math.max(10000, Number(ctx.host?.timeout_ms ?? 10000));
 async function channelOp(ctx, op, shape, args, span) {
-  // The wait limit of Task.sleep: `timeout_ms`, at least 10 seconds.
-  const until = clock() + Math.max(10000, Number(ctx.host?.timeout_ms ?? 10000));
+  const until = waitLimit(ctx);
   switch (op) {
     case "Channel.new": {
       const n = args[0];
@@ -223,10 +271,19 @@ async function channelOp(ctx, op, shape, args, span) {
       return undefined;
     case "Channel.send": {
       const channel = args[0], item = transferItem(share(args[1]), shape);
+      let collected = false;
       for (;;) {
         if (channel.closed) syncError("channel closed");
         if (channel.size < channel.capacity && channel.bytes + item.bytes <= SYNC_LIMIT) {
-          attach(channel, item);
+          const error = attach(channel, item);
+          if (error !== undefined) {
+            // Channels nobody holds any more may still have edges: only
+            // depth can come from them, as a cycle always passes through
+            // the live sender. Collect once, then check again.
+            if (collected || error !== SYNC_DEEP || !(await collectChannels())) syncError(error);
+            collected = true;
+            continue;
+          }
           channel.bytes += item.bytes;
           channel.items.push(item);
           syncProgress();
@@ -266,4 +323,141 @@ async function channelTask(op, span, shape, ctx, ...args) {
     if (e instanceof SyncError) return variant("Err", [e.message], span);
     throw e;
   }
+}
+
+// Mutex, Semaphore and Atomic (host/sync.rs). A gate hands its permits
+// to the waiters in the order they came, as tokio's semaphore does.
+class ShikiGate {
+  constructor(handle, permits) {
+    this.handle = handle;
+    this.permits = permits;
+    this.queue = [];
+  }
+}
+// `Mutex.new(initial)`: a gate of one permit and a state, which is a node
+// of the ownership graph like a channel.
+class ShikiState extends ShikiGate {
+  constructor(state) {
+    super("Mutex", 1);
+    this.id = sync.next++;
+    this.state = state;
+  }
+}
+class ShikiAtomic {
+  constructor(value) {
+    this.handle = "Atomic";
+    this.value = value;
+  }
+}
+async function acquirePermit(ctx, gate, until) {
+  if (gate.permits > 0 && !gate.queue.length) {
+    gate.permits--;
+    return;
+  }
+  const ticket = { granted: false };
+  gate.queue.push(ticket);
+  try {
+    while (!ticket.granted) await parked(ctx, until);
+  } catch (e) {
+    if (ticket.granted) return;
+    gate.queue.splice(gate.queue.indexOf(ticket), 1);
+    throw e;
+  }
+}
+// Releasing a permit is progress (ADR 0136).
+function releasePermit(gate) {
+  const next = gate.queue.shift();
+  if (next !== undefined) next.granted = true;
+  else gate.permits++;
+  syncProgress();
+}
+// Link `item` under `node`, collecting once when the graph would become
+// too deep (ADR 0175).
+async function linkItem(node, item) {
+  let error = attach(node, item);
+  if (error === SYNC_DEEP && await collectChannels()) error = attach(node, item);
+  if (error !== undefined) syncError(error);
+}
+const atomicBits = new Float64Array(1), atomicWord = new BigUint64Array(atomicBits.buffer);
+// Atomic values compare by their bits: 0.0 and -0.0 differ.
+function sameWord(a, b) {
+  if (typeof a !== "number") return a === b;
+  atomicBits[0] = a;
+  const x = atomicWord[0];
+  atomicBits[0] = b;
+  return x === atomicWord[0];
+}
+async function lockOp(ctx, op, shape, args) {
+  switch (op) {
+    case "Atomic.new": return new ShikiAtomic(args[0]);
+    case "Atomic.load": return args[0].value;
+    case "Atomic.store":
+      args[0].value = args[1];
+      return undefined;
+    case "Atomic.fetch_add": {
+      const prior = args[0].value, next = prior + args[1];
+      if (next > 9223372036854775807n || next < -9223372036854775808n) syncError("atomic integer overflow");
+      args[0].value = next;
+      return prior;
+    }
+    case "Atomic.compare_exchange":
+      if (!sameWord(args[0].value, args[1])) return false;
+      args[0].value = args[2];
+      return true;
+    case "Mutex.new": {
+      if (!args.length) return new ShikiGate("Mutex", 1);
+      const item = transferItem(share(args[0]), shape), cell = new ShikiState(item);
+      await linkItem(cell, item);
+      return cell;
+    }
+    case "Semaphore.new": {
+      const n = args[0];
+      if (!(n >= 1n && n <= 1024n)) syncError("expected a capacity of 1..1024");
+      return new ShikiGate("Semaphore", Number(n));
+    }
+  }
+}
+// `await Mutex.new(...)`, `Semaphore.new` and the `Atomic` operations:
+// Ok(value) or Err(message).
+async function lockTask(op, span, shape, ctx, ...args) {
+  check(ctx, span);
+  try { return variant("Ok", [await lockOp(ctx, op, shape, args)], span); }
+  catch (e) {
+    if (e instanceof SyncError) return variant("Err", [e.message], span);
+    throw e;
+  }
+}
+// `Mutex.with(lock, task)` and `Semaphore.with(gate, task)`: Ok(value of
+// the task run under a permit), or Err when no permit came.
+async function guarded(ctx, gate, job, span) {
+  check(ctx, span);
+  try { await acquirePermit(ctx, gate, waitLimit(ctx)); }
+  catch (e) {
+    if (e instanceof SyncError) return variant("Err", [e.message], span);
+    throw e;
+  }
+  try { return variant("Ok", [await runJob(ctx, job, span)], span); }
+  finally { releasePermit(gate); }
+}
+// `Mutex.with(m, update)` on `Mutex[T]`: `update(state)` returns the next
+// state and the result. A trap or an error keeps the prior state.
+async function updateCell(ctx, cell, update, shape, span) {
+  check(ctx, span);
+  try { await acquirePermit(ctx, cell, waitLimit(ctx)); }
+  catch (e) {
+    if (e instanceof SyncError) return variant("Err", [e.message], span);
+    throw e;
+  }
+  try {
+    const [next, result] = invoke(ctx, update, span, cell.state.value).fields;
+    const item = transferItem(share(next), shape);
+    if (ctx.scope !== undefined && clock() >= limitOf(ctx.scope)) syncError("task cancelled");
+    await linkItem(cell, item);
+    detach(cell, cell.state);
+    cell.state = item;
+    return variant("Ok", [result], span);
+  } catch (e) {
+    if (e instanceof SyncError) return variant("Err", [e.message], span);
+    throw e;
+  } finally { releasePermit(cell); }
 }

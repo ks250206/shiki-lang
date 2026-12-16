@@ -7,6 +7,21 @@ use shiki_syntax::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Module> {
+    // A program that differentiates is lowered again with its F64
+    // operators in the runtime, where a tracked value keeps its derivative
+    // (ADR 0184). Other programs keep plain JavaScript arithmetic.
+    let (module, differentiates) = generate_mode(program, checked, false)?;
+    if !differentiates {
+        return Ok(module);
+    }
+    Ok(generate_mode(program, checked, true)?.0)
+}
+
+fn generate_mode(
+    program: &Program,
+    checked: &Checked<'_>,
+    autodiff: bool,
+) -> Fallible<(Module, bool)> {
     let functions = program
         .functions
         .iter()
@@ -99,6 +114,8 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
             exports: vec![],
             export_spans: vec![],
             main: None,
+            blocks: vec![],
+            opened: 0,
         },
         functions,
         operations: program
@@ -140,6 +157,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         borrowed: HashMap::new(),
         program,
         defers: false,
+        temps: vec![],
         awaits: false,
         int_params: program
             .functions
@@ -160,6 +178,8 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         shapes: HashMap::new(),
         declarations: &program.functions,
         generic: vec![],
+        autodiff,
+        differentiates: false,
     };
     // Imported modules often provide other APIs requiring unrelated host
     // effects. Only lower imported functions referenced by emitted code.
@@ -271,6 +291,33 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
         lower.module.code.push_str(&format!("var {names};\n"));
         lower.module.code.push_str(include_str!("codec.mjs"));
     }
+    // The runtime files of ADR 0178-0180 come with their first caller.
+    for (call, file) in [
+        ("\"Toml.", include_str!("formats.mjs")),
+        ("\"Yaml.", include_str!("formats.mjs")),
+        ("\"Yaml.", include_str!("yamlread.mjs")),
+        ("calendarOp(", include_str!("calendar.mjs")),
+        ("regexOp(", include_str!("regex.mjs")),
+        ("digestOp(", include_str!("digest.mjs")),
+        ("tensorFactor(", include_str!("linalg.mjs")),
+        ("linearOp(", include_str!("linalg.mjs")),
+    ] {
+        if lower.module.code.contains(call) && !lower.module.code.contains(file) {
+            lower.module.code.push_str(file);
+        }
+    }
+    // Zone-aware std.time primitives carry the bundled IANA data.
+    if ["strftime", "strptime", "format", "resolve", "parts"]
+        .iter()
+        .any(|op| {
+            lower
+                .module
+                .code
+                .contains(&format!("calendarOp(\"Calendar.{op}"))
+        })
+    {
+        lower.module.code.push_str(&super::tzdata::module());
+    }
     // Exact records reach the runtime's operators, so std.exact brings its
     // arithmetic along whether or not a primitive is called.
     if program
@@ -280,7 +327,15 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
     {
         lower.module.code.push_str(include_str!("exact.mjs"));
     }
-    Ok(lower.module)
+    // std.crypto on node:crypto (ADR 0187), for the calls that were kept.
+    if lower.module.code.contains("cryptoOp(") {
+        lower.module.code.push_str(include_str!("crypto.mjs"));
+    }
+    // Last: it replaces runtime functions, codec.mjs's included.
+    if lower.autodiff {
+        lower.module.code.push_str(include_str!("autodiff.mjs"));
+    }
+    Ok((lower.module, lower.differentiates))
 }
 
 /// Every function and method id with whether it belongs to the standard
@@ -421,6 +476,9 @@ struct Lower<'a> {
     /// Whether the function being lowered has a `defer`, which might read
     /// a local after a trap.
     defers: bool,
+    /// The temporaries of the async body being lowered, with the
+    /// JavaScript block that declares each (see `statement_temps`).
+    temps: Vec<(usize, String)>,
     counter: usize,
     /// The array literals that replaced uses of array consts, and the slot
     /// in `constantArrays` that holds each once built (ADR 0168).
@@ -445,6 +503,12 @@ struct Lower<'a> {
     /// The type parameters of the generic function being lowered: their
     /// display shapes arrive in its `$shapes` parameter (ADR 0123).
     generic: Vec<String>,
+    /// Whether F64 operators go through the runtime, where autodiff.mjs
+    /// follows tracked values (ADR 0184).
+    autodiff: bool,
+    /// Whether emitted code differentiates: `generate` then lowers again
+    /// with `autodiff`.
+    differentiates: bool,
 }
 
 /// The static display shape of a type (ADR 0121). Strings and chars are
@@ -677,6 +741,11 @@ fn mentions(e: &Expr, name: &str) -> usize {
         false
     });
     count
+}
+
+/// Whether `e` has a closure, whose body reads variables when it runs.
+fn has_closure(e: &Expr) -> bool {
+    e.any(&mut |x| matches!(x.kind, ExprKind::Closure(_)))
 }
 
 /// `mentions` for a statement.
@@ -997,6 +1066,10 @@ impl Lower<'_> {
                 | "Csv.decode_options"
                 | "Csv.encode_options"
                 | "Csv.decode_record"
+                | "Toml.encode"
+                | "Toml.decode"
+                | "Yaml.encode"
+                | "Yaml.decode"
         ) {
             return Ok(None);
         }
@@ -1365,12 +1438,12 @@ impl Lower<'_> {
         if let Some((f, l, r)) = self.int_arithmetic(e) {
             let values = self.int_operands(&[l, r])?;
             let (a, b) = (&values[0], &values[1]);
-            return Ok(self.temp(e.span, format!("{f}({a}, {b}, {})", site(e.span))));
+            return Ok(self.plain(e.span, format!("{f}({a}, {b}, {})", site(e.span))));
         }
         if let Some((f, base, args)) = self.int_method(e) {
             let operands: Vec<&Expr> = std::iter::once(base).chain(args).collect();
             let values = self.int_operands(&operands)?.join(", ");
-            return Ok(self.temp(e.span, format!("{f}({values}, {})", site(e.span))));
+            return Ok(self.plain(e.span, format!("{f}({values}, {})", site(e.span))));
         }
         match &e.kind {
             ExprKind::Lit(Literal::Int(n)) if n.unsigned_abs() < (1 << 53) => {
@@ -1385,12 +1458,12 @@ impl Lower<'_> {
             }
             ExprKind::Unary(op, v) if op == "-" && self.is_int(e) && self.is_int(v) => {
                 let a = self.int(v)?;
-                return Ok(self.temp(e.span, format!("ineg({a}, {})", site(e.span))));
+                return Ok(self.plain(e.span, format!("ineg({a}, {})", site(e.span))));
             }
             _ => {}
         }
         let code = self.expr(e)?;
-        Ok(self.temp(e.span, format!("norm({code})")))
+        Ok(self.plain(e.span, format!("norm({code})")))
     }
 
     /// Bind `name` to an unboxed `Int` local holding `value` (ADR 0126).
@@ -1460,8 +1533,87 @@ impl Lower<'_> {
 
     fn temp(&mut self, span: Span, value: impl std::fmt::Display) -> String {
         let id = self.fresh();
+        if self.awaits {
+            // A temporary of an async body may be cleared once its
+            // statement is done (`statement_temps`).
+            self.temps.push((self.module.block(), id.clone()));
+            self.module.line(span, format!("let {id} = {value};"));
+        } else {
+            self.module.line(span, format!("const {id} = {value};"));
+        }
+        id
+    }
+
+    /// A temporary that holds a primitive value, which holds no channel and
+    /// is never cleared (see `statement_temps`).
+    fn plain(&mut self, span: Span, value: impl std::fmt::Display) -> String {
+        let id = self.fresh();
         self.module.line(span, format!("const {id} = {value};"));
         id
+    }
+
+    /// Clear the temporaries that statement `st` declared in the current
+    /// block once it is done (issue #244). A suspended async function keeps
+    /// every variable of its frame, even one that is no longer read, so a
+    /// temporary that held a binding's initial value would keep that value
+    /// reachable until the function returns: a channel and every channel
+    /// queued in it would outlive the binding, unlike in the interpreter,
+    /// and fill the ownership graph (ADR 0175). `mark` is the length of
+    /// `temps` before the statement. Synchronous bodies cannot wait on a
+    /// channel and keep their `const` temporaries.
+    fn statement_temps(&mut self, mark: usize, st: &Statement) {
+        let e = match st {
+            Statement::Bind(_, _, e)
+            | Statement::Let { value: e, .. }
+            | Statement::Assert(e)
+            | Statement::Discard(e) => e,
+            Statement::Assign(_, path, _, e) => {
+                if path
+                    .iter()
+                    .any(|p| matches!(p, Place::Index(i) if has_closure(i)))
+                {
+                    return;
+                }
+                e
+            }
+        };
+        if let Some(clear) = self.released(mark, e) {
+            self.module.line(e.span, format!("{clear};"));
+        }
+    }
+
+    /// `a = b = undefined` for the temporaries declared since `mark` in the
+    /// current block that no binding reads, or None when there are none.
+    /// Kept are all temporaries of code with a closure, whose body reads
+    /// the enclosing variables later; they stay in `temps`, where an
+    /// enclosing statement may clear them.
+    fn released(&mut self, mark: usize, e: &Expr) -> Option<String> {
+        if !self.awaits || self.temps.len() == mark || has_closure(e) {
+            return None;
+        }
+        let block = self.module.block();
+        let mut read = HashSet::new();
+        for code in self.locals.values() {
+            read.extend(
+                code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+                    .filter(|w| w.starts_with('v')),
+            );
+        }
+        let mut kept = vec![];
+        let mut dead = vec![];
+        for (at, id) in self.temps.drain(mark..) {
+            if at != block {
+                // Declared in a block that is closed now.
+                continue;
+            }
+            if read.contains(id.as_str()) {
+                kept.push((at, id));
+            } else {
+                dead.push(id);
+            }
+        }
+        self.temps.extend(kept);
+        (!dead.is_empty()).then(|| format!("{} = undefined", dead.join(" = ")))
     }
 
     fn params<'n>(&mut self, params: impl Iterator<Item = &'n Name>) -> String {
@@ -1489,6 +1641,7 @@ impl Lower<'_> {
         self.linear = !f.generator;
         self.hands = !f.generator && !f.asynchronous;
         self.awaits = f.asynchronous;
+        self.temps.clear();
         if self.hands {
             self.sinks.insert(f.body.span);
         }
@@ -1768,7 +1921,10 @@ impl Lower<'_> {
                     && matches!(op, "+=" | "-=" | "*=" | "/=" | "%=")
                     && self.is_float(e)
                     && self.floats.contains(&id);
-                if float {
+                if float && self.autodiff {
+                    let code = format!("{}({old}, {rhs}, {})", tracked(&op[..1]), site(n.span));
+                    rhs = self.temp(n.span, code);
+                } else if float {
                     rhs = self.temp(n.span, format!("{old} {} {rhs}", &op[..1]));
                 } else if op != "=" {
                     let target = self.checked.type_at(n.span);
@@ -2103,9 +2259,6 @@ impl Lower<'_> {
                 let ExprKind::Block(_, Some(body)) = &c.body.kind else {
                     unreachable!("checked worker closure")
                 };
-                let ExprKind::Call(task, inputs) = &body.kind else {
-                    return Err(unsupported(body.span, "task expression"));
-                };
                 let saved = self.locals.clone();
                 self.captures(args[2].span)?;
                 let param = self.bind(&c.params[0].0);
@@ -2113,10 +2266,8 @@ impl Lower<'_> {
                     .line(args[2].span, format!("const {worker} = ({param}) => {{"));
                 self.unbox_params(c.params.iter().map(|(n, t)| (n, t.as_ref())));
                 // The inputs' types give a channel message its shape.
-                let function = self.task_function(task, inputs)?;
-                let values = self.args(inputs)?;
-                self.module
-                    .line(body.span, format!("return [{function}, [{values}]]; }};"));
+                let job = self.job(body)?;
+                self.module.line(body.span, format!("return {job}; }};"));
                 self.locals = saved;
             }
             ExprKind::Var(n) => {
@@ -2132,6 +2283,15 @@ impl Lower<'_> {
             _ => unreachable!("checked Task.all worker"),
         }
         Ok((items, limit, worker))
+    }
+
+    /// The shape of a message or mutex state of type `ty`, by which
+    /// `transferItem` charges a Char as 8 bytes: `0` when it holds none.
+    fn message_shape(&mut self, ty: Option<&Ty>) -> String {
+        match ty {
+            Some(Ty::Char) => "\"c\"".into(),
+            ty => self.shape(ty).unwrap_or_else(|| "0".into()),
+        }
     }
 
     /// The function of a task call to `n`. `args` are the call's
@@ -2154,8 +2314,19 @@ impl Lower<'_> {
             });
         }
         match n.text.as_str() {
-            "Fs.read_text" | "Fs.read_bytes" | "Fs.list" | "Fs.write_text" | "Fs.write_bytes"
-            | "Fs.create_dir" | "Http.get" | "Cli.args" | "Task.sleep" => {
+            "Fs.read_text"
+            | "Fs.read_bytes"
+            | "Fs.list"
+            | "Fs.write_text"
+            | "Fs.write_bytes"
+            | "Fs.replace_text"
+            | "Fs.replace_bytes"
+            | "Fs.create_dir"
+            | "Http.get"
+            | "Cli.args"
+            | "Task.sleep"
+            | "Clock.now_millis"
+            | "Clock.monotonic_nanos" => {
                 self.host = true;
                 Ok(format!(
                     "hostTask.bind(null, {}, {})",
@@ -2168,15 +2339,35 @@ impl Lower<'_> {
                 self.sync = true;
                 let payload = args.get(1).and_then(|a| self.checked.type_at(a.span));
                 let shape = match payload {
-                    _ if n.text != "Channel.send" => None,
-                    Some(Ty::Char) => Some("\"c\"".into()),
-                    ty => self.shape(ty),
+                    _ if n.text != "Channel.send" => "0".into(),
+                    ty => self.message_shape(ty),
                 };
                 Ok(format!(
-                    "channelTask.bind(null, {}, {}, {})",
+                    "channelTask.bind(null, {}, {}, {shape})",
                     quote(&n.text),
                     site(n.span),
-                    shape.as_deref().unwrap_or("0")
+                ))
+            }
+            // Mutex, Semaphore and Atomic (sync.mjs).
+            "Mutex.new"
+            | "Semaphore.new"
+            | "Atomic.new"
+            | "Atomic.load"
+            | "Atomic.store"
+            | "Atomic.fetch_add"
+            | "Atomic.compare_exchange" => {
+                self.sync = true;
+                let shape = match args.first() {
+                    Some(state) if n.text == "Mutex.new" => {
+                        let ty = self.checked.type_at(state.span);
+                        self.message_shape(ty)
+                    }
+                    _ => "0".into(),
+                };
+                Ok(format!(
+                    "lockTask.bind(null, {}, {}, {shape})",
+                    quote(&n.text),
+                    site(n.span),
                 ))
             }
             _ => Err(unsupported(n.span, &n.text)),
@@ -2214,6 +2405,20 @@ impl Lower<'_> {
                 let job = self.job(&args[1])?;
                 Ok(format!("[timeout, [{ms}, {job}, {pos}]]"))
             }
+            // A task under a permit, or the update of a `Mutex[T]`. The
+            // gate and the update are evaluated before the permit is taken.
+            "Mutex.with" | "Semaphore.with" => {
+                self.sync = true;
+                let gate = self.expr(&args[0])?;
+                if let Some(Ty::Shared("Mutex", state)) = self.checked.type_at(args[0].span) {
+                    let shape = self.message_shape(Some(state));
+                    let update = self.expr(&args[1])?;
+                    Ok(format!("[updateCell, [{gate}, {update}, {shape}, {pos}]]"))
+                } else {
+                    let job = self.job(&args[1])?;
+                    Ok(format!("[guarded, [{gate}, {job}, {pos}]]"))
+                }
+            }
             _ => {
                 let function = self.task_function(n, args)?;
                 let values = self.args(args)?;
@@ -2224,20 +2429,36 @@ impl Lower<'_> {
 
     fn task(&mut self, e: &Expr) -> Fallible<String> {
         let pos = site(e.span);
-        if let ExprKind::Call(n, args) = &e.kind
-            && !matches!(
-                n.text.as_str(),
-                "Task.all" | "Task.join" | "Task.zip" | "Task.select" | "Task.timeout"
-            )
-        {
-            let function = self.task_function(n, args)?;
-            let values = self.args(args)?;
-            return Ok(format!(
-                "resumed($ctx, await {function}($ctx, {values}), {pos})"
-            ));
-        }
-        let job = self.job(e)?;
-        Ok(format!("await runJob($ctx, {job}, {pos})"))
+        let mark = self.temps.len();
+        let direct = matches!(&e.kind, ExprKind::Call(n, _) if !matches!(
+            n.text.as_str(),
+            "Task.all" | "Task.join" | "Task.zip" | "Task.select" | "Task.timeout"
+                | "Mutex.with" | "Semaphore.with"
+        ));
+        let call = match &e.kind {
+            ExprKind::Call(n, args) if direct => {
+                let function = self.task_function(n, args)?;
+                let values = self.args(args)?;
+                format!("{function}($ctx, {values})")
+            }
+            _ => {
+                let job = self.job(e)?;
+                format!("runJob($ctx, {job}, {pos})")
+            }
+        };
+        // The arguments' temporaries are cleared before the function waits:
+        // optimized code saves only the variables it reads later when it
+        // suspends, so a variable written at an earlier, unoptimized wait
+        // would keep its old value as long as the function runs (ADR 0175).
+        let call = match self.released(mark, e) {
+            Some(clear) => format!("promised({call}, {clear})"),
+            None => call,
+        };
+        Ok(if direct {
+            format!("resumed($ctx, await {call}, {pos})")
+        } else {
+            format!("await {call}")
+        })
     }
 
     /// `code` with its narrow floats in shortest form for display (see
@@ -2486,14 +2707,24 @@ impl Lower<'_> {
                 }
             });
         }
-        // Differentiating a struct or tuple of parameters (ADR 0165), like
-        // every `grad`, is not available on this target.
-        if let Some(owner @ Ty::Named(..)) = ty
-            && matches!(op, "grad" | "value_and_grad" | "hvp")
-            && (self.checked.display_fields(owner))
-                .is_none_or(|fields| fields.iter().all(|(field, _)| *field != op))
+        // Reverse-mode differentiation runs in autodiff.mjs (ADR 0184): of
+        // an F64, an Array[F64], a tensor, or a struct or tuple of them
+        // (ADR 0165) unless the struct has a function field of that name.
+        if matches!(op, "grad" | "value_and_grad" | "hvp" | "second_derivative")
+            && match ty {
+                Some(owner @ Ty::Named(..)) => (self.checked.display_fields(owner))
+                    .is_none_or(|fields| fields.iter().all(|(field, _)| *field != op)),
+                Some(Ty::F64 | Ty::Numeric(Numeric::Tensor(..)) | Ty::Shape(..)) => true,
+                Some(Ty::Array(item)) => **item == Ty::F64,
+                _ => false,
+            }
         {
-            return Err(unsupported(name.span, format!("method '{op}'")));
+            self.differentiates = true;
+            return Ok(format!(
+                "differentiate($ctx, {v}, {}, [{args}], {})",
+                quote(op),
+                site(span)
+            ));
         }
         if let Some(Ty::Named(_, _)) = ty {
             // A checked call without a nominal method invokes a function field.
@@ -2528,11 +2759,16 @@ impl Lower<'_> {
                 "map" => Ok(format!("tensorMap($ctx, {v}, {args}, {})", site(span))),
                 "value" | "is_finite" | "abs" | "data" | "shape" | "mean" | "sum" | "to_csv"
                 | "transpose" | "matmul" | "solve" | "least_squares" | "add_bias" | "relu"
-                | "tanh" | "stop_gradient" => Ok(format!(
+                | "tanh" | "stop_gradient" | "exp" | "sqrt" | "softmax" | "max" | "row_sum"
+                | "row_mean" | "row_max" => Ok(format!(
                     "scientificMethod({v}, {}, [{args}], {})",
                     quote(op),
                     site(span)
                 )),
+                // Dense factorizations of linear.rs (ADR 0180).
+                "inverse" | "determinant" | "lu" | "cholesky" | "eigh" | "svd" => {
+                    Ok(format!("tensorFactor({v}, {}, {})", quote(op), site(span)))
+                }
                 _ => Err(unsupported(name.span, format!("method '{op}'"))),
             };
         }
@@ -3035,6 +3271,25 @@ impl Lower<'_> {
                             format!("emptyQueue({}, [{a}][0], {pos})", quote(name))
                         }
                         "Char.from_int" => format!("charFromInt({a}, {pos})"),
+                        // std.time, std.regex and std.hash primitives in
+                        // their own runtime files (ADR 0178, ADR 0179).
+                        _ if name.starts_with("Calendar.") => {
+                            format!("calendarOp({}, [{a}], {pos})", quote(name))
+                        }
+                        _ if name.starts_with("Regex.") => {
+                            format!("regexOp({}, [{a}], {pos})", quote(name))
+                        }
+                        "Linear.solve" | "Linear.least_squares" | "Linear.svd" | "Linear.eig" => {
+                            format!("linearOp({}, [{a}], {pos})", quote(name))
+                        }
+                        _ if name.starts_with("Hash.") || name.starts_with("Digest.") => {
+                            self.bytes = true;
+                            format!("digestOp({}, [{a}], {pos})", quote(name))
+                        }
+                        // std.crypto (crypto.mjs).
+                        _ if name.starts_with("Crypto.") => {
+                            format!("cryptoOp({}, [{a}], {pos})", quote(name))
+                        }
                         // The std.exact primitives (ADR 0173).
                         _ if ["BigInt.", "Rational.", "Decimal.", "BigFloat.", "Interval."]
                             .iter()
@@ -3309,12 +3564,12 @@ impl Lower<'_> {
             {
                 let left = self.expr(l)?;
                 let right = self.expr(r)?;
-                let op = match op.as_str() {
-                    "==" => "===",
-                    "!=" => "!==",
-                    op => op,
-                };
-                format!("({left} {op} {right})")
+                match op.as_str() {
+                    op if self.autodiff => format!("{}({left}, {right}, {pos})", tracked(op)),
+                    "==" => format!("({left} === {right})"),
+                    "!=" => format!("({left} !== {right})"),
+                    op => format!("({left} {op} {right})"),
+                }
             }
             Binary(op, l, r) => {
                 let left = self.expr(l)?;
@@ -3361,7 +3616,9 @@ impl Lower<'_> {
                             .line(body.span, format!("let {trap} = false; try {{"));
                         cleanups.push((body, self.locals.clone(), trap));
                     } else {
+                        let mark = self.temps.len();
                         self.statement(st)?;
+                        self.statement_temps(mark, st);
                     }
                 }
                 if let Some(tail) = tail
@@ -3579,7 +3836,12 @@ impl Lower<'_> {
                 return Ok("undefined".into());
             }
         };
-        Ok(self.temp(s, code))
+        // A primitive holds no channel: it need not be cleared.
+        Ok(if primitive(self.checked.type_at(s)) {
+            self.plain(s, code)
+        } else {
+            self.temp(s, code)
+        })
     }
 
     fn loop_body(&mut self, id: &str, spec: &LoopSpec, body: &Expr) -> Fallible<()> {
@@ -3660,5 +3922,23 @@ fn builtin_keys(owner: &str) -> Option<Vec<String>> {
             let n = owner.strip_prefix(TUPLE)?.parse::<usize>().ok()?;
             key(&format!("tuple:{n}"))
         }
+    }
+}
+
+/// The autodiff.mjs function for an F64 operator: plain arithmetic on two
+/// numbers, the generic `binary` for a tracked operand (ADR 0184).
+fn tracked(op: &str) -> &'static str {
+    match op {
+        "+" => "adAdd",
+        "-" => "adSub",
+        "*" => "adMul",
+        "/" => "adDiv",
+        "%" => "adRem",
+        "<" => "adLt",
+        "<=" => "adLe",
+        ">" => "adGt",
+        ">=" => "adGe",
+        "==" => "adEq",
+        _ => "adNe",
     }
 }

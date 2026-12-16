@@ -12,7 +12,7 @@ async function cliHost() {
     const policy = JSON.parse(utf8(await fs.readFile(file)));
     if (!policy || typeof policy !== "object" || Array.isArray(policy)) throw new TypeError("invalid policy");
     for (const [key, value] of Object.entries(policy)) {
-      if (key === "read_root" || key === "create_root") {
+      if (key === "read_root" || key === "create_root" || key === "modify_root") {
         options[key] = path.resolve(path.dirname(file), value);
       } else if (key === "files") {
         if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError("invalid files policy");
@@ -67,7 +67,7 @@ async function withHost(options, run) {
           host.network.add(origin);
         }
         break;
-      case "read_root": case "create_root":
+      case "read_root": case "create_root": case "modify_root":
         roots.push([key, fromJS("String", value)]);
         break;
       case "files": {
@@ -87,9 +87,9 @@ async function withHost(options, run) {
     }
   }
   if (host.unified && roots.length)
-    throw new TypeError("files cannot be combined with read_root or create_root");
+    throw new TypeError("files cannot be combined with read_root, create_root or modify_root");
   if (host.unified)
-    for (const [name, key] of [["read", "read_root"], ["create", "create_root"]])
+    for (const [name, key] of [["read", "read_root"], ["create", "create_root"], ["modify", "modify_root"]])
       if (host.unified.allow.includes(name)) roots.push([key, host.unified.root]);
   const opened = [];
   try {
@@ -157,6 +157,7 @@ function abortable(timeout, cancel) {
 // Resolve each guest component through a pinned directory descriptor. Never
 // perform a check followed by a second lookup through a mutable ancestor.
 async function fileOp(host, op, raw, value, span) {
+  if (op === "Fs.replace_text" || op === "Fs.replace_bytes") return replaceFile(host, op, raw, value);
   const read = op === "Fs.read_text" || op === "Fs.read_bytes" || op === "Fs.list";
   let dir = read ? host?.read_root : host?.create_root;
   if (!dir) throw new Error("permission denied: " + op);
@@ -213,6 +214,73 @@ async function fileOp(host, op, raw, value, span) {
   }
 }
 
+// Fs.replace_*: write a sibling temporary file and rename it over the
+// target, keeping its permissions (host/files.rs `replace`).
+let replaceSerial = 0;
+async function replaceFile(host, op, raw, value) {
+  const names = raw.split("/");
+  if (!raw || raw[0] === "/" || /[\\:\0]/u.test(raw) || names.includes(".."))
+    throw new Error("expected a relative path inside the granted directory");
+  const text = op === "Fs.replace_text";
+  const bytes = text ? new TextEncoder().encode(value) : checkedBytes(value);
+  let dir = host?.modify_root;
+  if (!dir) throw new Error("permission denied: " + op);
+  const parts = names.filter(x => x && x !== ".");
+  const leaf = parts.pop();
+  if (!leaf) throw new Error("cannot modify the granted root");
+  const limit = text ? host.file_limit : Math.min(host.file_limit, byteLimit);
+  if (bytes.length > limit)
+    throw new Error(!text ? "byte limit exceeded" : limit === 4194304 ? "text exceeds 4 MiB" : "text exceeds " + limit + " bytes");
+  const { fs } = host, c = fs.constants;
+  const base = () => "/proc/self/fd/" + dir.fd;
+  const opened = [];
+  try {
+    let mode, path;
+    try {
+      for (const part of parts) {
+        dir = await fs.open(base() + "/" + part, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW);
+        opened.push(dir);
+      }
+      path = base() + "/" + leaf;
+      const stat = await fs.lstat(path);
+      if (!stat.isFile()) throw new Error("expected a regular file");
+      mode = stat.mode & 0o7777;
+    } catch (e) {
+      // Creating through replace needs both grants on the same root.
+      if (e.code !== "ENOENT") throw e;
+      if (!host.unified?.allow.includes("create")) throw new Error("permission denied: " + op);
+      if (path === undefined) throw e;
+    }
+    let temporary, file;
+    for (let attempt = 0; ; attempt++) {
+      temporary = base() + "/." + leaf + "." + process.pid + "-" + replaceSerial++ + ".shiki-tmp";
+      try {
+        file = await fs.open(temporary, c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_NOFOLLOW, 0o666);
+        break;
+      } catch (e) {
+        if (e.code !== "EEXIST" || attempt >= 16) throw e;
+      }
+    }
+    // Only the file created above is removed on failure.
+    try {
+      try {
+        if (mode !== undefined) await file.chmod(mode);
+        await file.writeFile(bytes);
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      await fs.rename(temporary, path);
+    } catch (e) {
+      await fs.unlink(temporary).catch(() => {});
+      throw e;
+    }
+  } finally {
+    await Promise.all(opened.map(file => file.close()));
+  }
+}
+
+let hostMonotonicStart;
 async function hostTask(op, span, ctx, ...args) {
   check(ctx, span);
   let value;
@@ -220,6 +288,13 @@ async function hostTask(op, span, ctx, ...args) {
     // A deadline or a winning sibling aborts the request (ADR 0172).
     if (op === "Http.get") value = await interruptible(ctx, signal => httpGet(ctx.host, args[0], args[1], signal));
     else if (op === "Cli.args") value = ctx.host?.args ?? array([], span);
+    else if (op === "Clock.now_millis") value = BigInt(Date.now());
+    // Nanoseconds since the first reading, as the interpreter counts them.
+    else if (op === "Clock.monotonic_nanos") {
+      // The origin is taken before the reading, so the first one is >= 0.
+      hostMonotonicStart ??= clock();
+      value = BigInt(Math.floor((clock() - hostMonotonicStart) * 1e6));
+    }
     else if (op === "Task.sleep") {
       if (args[0] < 0n) throw new Error("negative duration");
       const limit = Math.max(10000, ctx.host?.timeout_ms ?? 10000);

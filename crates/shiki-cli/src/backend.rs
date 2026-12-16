@@ -232,7 +232,11 @@ if(process.argv[2]==='run'){
 const {workerData,parentPort}=require('node:worker_threads');
 const {WASI}=require('node:wasi');
 const {writeSync}=require('node:fs');
-const wasi=new WASI({version:'preview1',args:['shiki'],env:{SHIKI_RUNTIME_SPANS:'bytes'},preopens:{},returnOnExit:true});
+// A policy's directory is visible to the module only to read its grant
+// (ADR 0188); WASI programs have no file operations.
+const policy=workerData.policy;
+const path=require('node:path');
+const wasi=new WASI({version:'preview1',args:policy?['shiki','--policy','/policy/'+path.basename(policy),'--']:['shiki'],env:{SHIKI_RUNTIME_SPANS:'bytes'},preopens:policy?{'/policy':path.dirname(policy)}:{},returnOnExit:true});
 const instance=new WebAssembly.Instance(workerData.module,{wasi_snapshot_preview1:wasi.wasiImport});
 if(instance.exports.shiki_abi_version()!==workerData.abi)throw Error('unsupported Shiki ABI');
 let code;
@@ -252,7 +256,7 @@ try{code=wasi.start(instance);}catch(e){
  code=1;
 }
 parentPort.postMessage(code);
-`,{eval:true,workerData:{module:moduleWasm,abi:Number(process.argv[3])},
+`,{eval:true,workerData:{module:moduleWasm,abi:Number(process.argv[3]),policy:process.argv[4]},
   resourceLimits:{stackSizeMb:256},stdout:true,stderr:true});
  // WASI writes to the inherited descriptors directly. Neither thread
  // opens process.stdout or process.stderr: Node would switch a pipe to
@@ -402,6 +406,43 @@ fn source_table(sources: &[(String, String)]) -> String {
 /// `shiki run` maps byte offsets itself, for `--format json` as well.
 const RAW_SPANS: &str = "SHIKI_RUNTIME_SPANS";
 
+/// Check a policy for `shiki run --target native` or `wasm`: the
+/// interpreter's own validation, and only the fields of file access
+/// (ADR 0183, native only) and the random grant (ADR 0188).
+pub fn native_policy(path: &str, target: &str) -> Result<(), String> {
+    let fields: &[&str] = if target == "wasm" {
+        &["random"]
+    } else {
+        &[
+            "files",
+            "read_root",
+            "create_root",
+            "modify_root",
+            "file_limit",
+            "random",
+        ]
+    };
+    let what = if Path::new(path).is_file() {
+        "invalid policy"
+    } else {
+        "cannot read policy"
+    };
+    shiki_interpreter::Policy::load(path).map_err(|e| format!("{what}: {e}"))?;
+    let bytes = fs::read(path).map_err(|e| format!("{what}: {e}"))?;
+    let policy: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&bytes).map_err(|e| format!("{what}: {e}"))?;
+    match policy.keys().find(|key| !fields.contains(&key.as_str())) {
+        Some(key) if target == "wasm" => Err(format!(
+            "invalid policy: WASM programs take only random, not {key}"
+        )),
+        Some(key) => Err(format!(
+            "invalid policy: native programs take only files, read_root, create_root, modify_root, file_limit and random, not {key}"
+        )),
+        None => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn compile(
     checked: &Checked<'_>,
     sources: &[(String, String)],
@@ -410,6 +451,7 @@ pub fn compile(
     output: Option<&str>,
     input: &Path,
     json: bool,
+    policy: Option<&str>,
 ) -> Fallible<()> {
     let suffix = match target {
         "native" => std::env::consts::EXE_EXTENSION,
@@ -427,13 +469,21 @@ pub fn compile(
     // program fits it, with the same optimization level. A WASM module uses
     // the same direct path (ADR 0155).
     let table = source_table(sources);
-    let (code, optimize) = checked.lower_native_located(&table)?;
+    let (code, optimize) = if target == "wasm" {
+        checked.lower_wasm_located(&table)?
+    } else {
+        checked.lower_native_located(&table)?
+    };
     let optimization = if optimize {
         "-Copt-level=2"
     } else {
         "-Copt-level=0"
     };
-    let features = checked.runtime_features();
+    let mut features = checked.runtime_features();
+    if target == "wasm" {
+        // WASI modules have no file host (ADR 0183).
+        features.retain(|&f| f != "files");
+    }
     let path = output.map_or_else(|| input.with_extension(suffix), Into::into);
     if !run
         && (path == input
@@ -470,10 +520,17 @@ pub fn compile(
                 .arg(&binary)
                 .arg(if run { "run" } else { "validate" })
                 .arg(ABI_VERSION.to_string());
+            if let Some(policy) = policy {
+                node.arg(std::path::absolute(policy).map_err(io)?);
+            }
             node
         } else {
             let mut command = Command::new(&binary);
             command.env(RAW_SPANS, "bytes");
+            if let Some(policy) = policy {
+                let path = std::path::absolute(policy).map_err(io)?;
+                command.arg("--policy").arg(path).arg("--");
+            }
             command
         };
         run_child(&mut runner, target)?;
