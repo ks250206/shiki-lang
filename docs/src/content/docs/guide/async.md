@@ -38,11 +38,11 @@ shiki run examples/portable_async.shiki --target native
 shiki run examples/portable_async.shiki --target wasm
 ```
 
-ネイティブと WASI の生成コード、ブラウザの Playground では、1 つのスレッドがタスクを順に進めます。待機中には別のタスクが進み、Playground はタイマーを待つ間にブラウザに制御を返します。`Task.join`、`Task.zip`、`Task.select`、`Task.all`、`Task.timeout`、`Task.sleep`、`Clock.now_millis`、`Clock.monotonic_nanos` が使えます。中止したタスクの [後始末](../generator/) も、呼び出し元に結果を返す前に実行します。長い同期処理があると、ほかのタスクの開始や中止の検知が遅れることがあります。
+ネイティブと WASI の生成コード、ブラウザの Playground では、1 つのスレッドがタスクを順に進めます。待機中には別のタスクが進み、Playground はタイマーを待つ間にブラウザに制御を返します。`Task.join`、`Task.zip`、`Task.select`、`Task.all`、`Task.timeout`、`Task.sleep`、`Clock.now_millis`、`Clock.monotonic_nanos`、`Channel` が使えます。チャネルの容量と 64 KiB の上限、10 秒の待ちの上限、すべてのタスクが待って進めないときの `Err("deadlock: …")` もインタプリタと同じです（[ADR 0181](https://github.com/ks250206/shiki-lang/blob/main/specification/0181-aot-channels.md)）。`Mutex`・`Semaphore`・`Atomic` はインタプリタだけで使えます。中止したタスクの [後始末](../generator/) も、呼び出し元に結果を返す前に実行します。長い同期処理があると、ほかのタスクの開始や中止の検知が遅れることがあります。
 
 ## CLI でデータベースを使う
 
-次の例は [CLI](../start/) の標準インタプリタで実行します。ファイル、データベース、ネットワークなどの外部アクセスはネイティブと WASI の生成コードや Playground では利用できません。未対応の操作には、呼び出し位置を示す `SHK-B001` が出ます。
+次の例は [CLI](../start/) の標準インタプリタで実行します。データベースやネットワークなどの外部アクセスはネイティブと WASI の生成コードや Playground では利用できません。ファイルはネイティブの生成コードだけで使えます（[ADR 0183](https://github.com/ks250206/shiki-lang/blob/main/specification/0183-aot-files-and-task-handlers.md)）。未対応の操作には、呼び出し位置を示す `SHK-B001` が出ます。
 
 ```shiki title="examples/async.shiki"
 async fn square(n: Int) -> Int effects { Async } {

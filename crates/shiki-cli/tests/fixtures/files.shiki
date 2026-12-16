@@ -1,0 +1,52 @@
+// File access on native builds (ADR 0183), compared with the interpreter
+// under several policies by `backends.rs`.
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  println(await Fs.write_text("note.txt", "東京\nline2\r\nlast"))
+  println(await Fs.write_text("note.txt", "again"))
+  println(await Fs.read_text("note.txt"))
+  println(await Fs.exists("note.txt"))
+  println(await Fs.exists("missing.txt"))
+  println(await Fs.read_text("missing.txt"))
+  println(await Fs.read_text("../escape.txt"))
+  println(await Fs.read_text("/etc/passwd"))
+  println(await Fs.create_dir("sub"))
+  println(await Fs.create_dir("sub"))
+  println(await Fs.write_bytes("sub/data.bin", [0, 1, 255]))
+  println(await Fs.read_bytes("sub/data.bin"))
+  println(await Fs.write_bytes("sub/bad.bin", [256]))
+  println(await Fs.list("."))
+  println(await Fs.list("sub"))
+  println(await Fs.append_text("note.txt", "\nmore"))
+  println(await Fs.replace_text("note.txt", "replaced"))
+  println(await Fs.read_text("note.txt"))
+  println(await Fs.replace_bytes("sub/data.bin", [9, 8]))
+  println(await Fs.read_bytes("sub/data.bin"))
+  let meta = (await Fs.metadata("note.txt"))?
+  println((meta.kind, meta.size))
+  println((await Fs.metadata("sub")).map(fn(m: FileMetadata) { m.kind }))
+  println(await Fs.rename("note.txt", "moved.txt"))
+  println(await Fs.read_text("note.txt"))
+  let lines = (await Fs.lines("moved.txt"))?
+  println(await Fs.next(lines))
+  println(await Fs.next(lines))
+  println(await Fs.close(lines))
+  println(await Fs.next(lines))
+  println(await Fs.write_text("rows.csv", "a;b\n\"x;y\";2\n"))
+  let rows = (await Fs.csv("rows.csv", ';', '"'))?
+  println(await Fs.next_record(rows))
+  println(await Fs.next_record(rows))
+  println(await Fs.next_record(rows))
+  println(await Fs.remove("sub/data.bin"))
+  println(await Fs.remove("sub"))
+  println(await Fs.remove("sub"))
+  println(await Fs.remove("."))
+  let t = (await Fs.create_temp_file("job-", ".txt"))?
+  println(t)
+  println(await Fs.write_text(t, "x"))
+  let d = (await Fs.create_temp_dir("dir-"))?
+  println(d)
+  println(await Fs.remove_temp(d))
+  println(await Fs.remove_temp("moved.txt"))
+  println(await Fs.lines("moved.txt", "ebcdic"))
+  Ok(())
+}

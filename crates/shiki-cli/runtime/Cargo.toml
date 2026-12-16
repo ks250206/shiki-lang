@@ -27,6 +27,8 @@ pattern = ["dep:regex"]
 exact = ["dep:num-bigint", "dep:num-rational", "dep:num-traits"]
 raster = ["dep:image"]
 safetensors = ["dep:serde", "dep:serde_json"]
+files = ["binary", "dep:cap-std", "dep:serde", "dep:serde_json"]
+crypto = ["dep:aes-gcm", "dep:hmac", "dep:sha2", "dep:hkdf", "dep:pbkdf2", "dep:ed25519-dalek", "dep:zeroize"]
 
 [dependencies]
 encoding_rs = { version = "0.8", optional = true }
@@ -46,3 +48,23 @@ toml = { version = "1.1", optional = true }
 serde-saphyr = { version = "3", default-features = false, features = ["serialize", "deserialize"], optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"], optional = true }
 jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"], optional = true }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"], optional = true }
+hmac = { version = "0.12", optional = true }
+hkdf = { version = "0.12", optional = true }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize", "fast"], optional = true }
+zeroize = { version = "1", optional = true }
+cap-std = { version = "4.0.3", optional = true }
+
+# The 600,000 PBKDF2 rounds of std.crypto and bulk AES-GCM stay fast in the
+# unoptimized program build (ADR 0182).
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.ghash]
+opt-level = 3
+[profile.dev.package.polyval]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3

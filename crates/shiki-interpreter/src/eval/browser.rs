@@ -166,6 +166,11 @@ impl<'a> Vm<'a> {
                 "Task.sleep" | "Clock.now_millis" | "Clock.monotonic_nanos" => {
                     portable::clock(&name.text, self.arguments(args, env).await?, span)
                 }
+                // Cooperative channels (ADR 0181).
+                "Channel.new" | "Channel.send" | "Channel.recv" | "Channel.select"
+                | "Channel.close" => {
+                    portable::channel(&name.text, self.arguments(args, env).await?, span)
+                }
                 _ => {
                     let target = match env.iter().rev().find_map(|scope| scope.get(&name.text)) {
                         Some(Value::NamedFn(target)) => target,

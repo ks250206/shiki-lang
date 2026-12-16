@@ -116,6 +116,8 @@ shiki run examples/crypto.shiki --policy policy.json
 
 成功すると `Ok(true)` と表示されます。例では 32 バイトの鍵を毎回作り、暗号化は 1 回だけ行います。同じ鍵で複数回暗号化する場合は、鍵ごとに 12 バイトの nonce が重複しないように管理してください。復号するには鍵に加えて、元の nonce、ラベル、タグ付き暗号文が必要です。
 
+`std.crypto` の関数は、`--target native` と `--target wasm` の生成コードでもインタプリタと同じバイト列とエラーを返します（[ADR 0182](https://github.com/ks250206/shiki-lang/blob/main/specification/0182-aot-crypto.md)）。インタプリタは aws-lc を、生成コードは RustCrypto のクレートを使います。生成コードは Cargo で依存クレートを取り込むので、オフラインでビルドする前に `shiki runtime fetch` を実行してください。JavaScript の出力と Playground では `SHK-B001` になります。この例の `Random.bytes` はインタプリタだけで使えます。
+
 ## ハッシュ関数を選ぶ
 
 `std.hash` の `digest(algorithm, data)` は、列挙型 `Algorithm` で選んだ方式のダイジェストをバイト列で返します。`digest_hex` は小文字の 16 進文字列を返します。すべての方式を依存クレートなしの Rust で実装しており、インタプリタ、ネイティブ、WebAssembly で同じバイト列になります。
@@ -214,7 +216,7 @@ Ok(true)
 Ok(false)
 ```
 
-この例は RFC 4231 のテストケース 2 です。CLI のインタプリタでは `std.crypto` の `hmac_sha512` と `hmac_sha512_verify` も使えます。こちらは `hmac_sha256` と同じ暗号ライブラリを使います。
+この例は RFC 4231 のテストケース 2 です。CLI のインタプリタとネイティブ・WASI の生成コードでは `std.crypto` の `hmac_sha512` と `hmac_sha512_verify` も使えます。こちらは `hmac_sha256` と同じ暗号ライブラリを使います。
 
 ## 識別子を作る
 

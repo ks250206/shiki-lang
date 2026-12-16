@@ -1,0 +1,23 @@
+[Ok(100), Ok(100)]
+woke fake
+(Ok("fake at 99"), Ok(true))
+Err("no sleep 5")
+Ok(99)
+[Ok(14), Ok(24), Ok(34)]
+woke timed
+Ok(Ok("timed at 4"))
+[Ok("x?"), Ok("y?")]
+Ok("inout+")
+Ok("3 stock")
+Err("denied")
+Err("byte outside 0..255")
+Ok([1, 2])
+[Ok("a!"), Ok("b!")]
+Ok("tea")
+Err("not found")
+Ok((404, [("x-tag", "GET/p")], [1, 2]))
+Ok("00000000-0000-4000-8000-000000000001")
+Ok([7, 7, 7])
+Err("random byte count mismatch")
+Err("expected a random byte count of 0..65536")
+[Ok([7, 7]), Ok([])]

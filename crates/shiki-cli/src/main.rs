@@ -710,14 +710,17 @@ fn command() -> ExitCode {
     {
         return usage_error("--explain is only supported by shiki build --target native or wasm");
     }
+    // A native program takes its file grants from the policy (ADR 0183).
+    let first = positional.first().map(String::as_str);
     if policy_file.is_some()
-        && (positional
-            .first()
-            .is_none_or(|c| c != "run" && c != "profile")
-            || !matches!(target.as_deref(), None | Some("interpreter" | "js")))
+        && !matches!(
+            (first, target.as_deref()),
+            (Some("run" | "profile"), None | Some("interpreter" | "js"))
+                | (Some("run"), Some("native"))
+        )
     {
         return usage_error(
-            "--policy is only supported by shiki run and shiki profile on the interpreter and js targets",
+            "--policy is only supported by shiki run and shiki profile on the interpreter and js targets, and by shiki run --target native",
         );
     }
     #[cfg(not(target_family = "wasm"))]
@@ -1948,6 +1951,15 @@ fn execute(
         if explain {
             explain_native(&checked, sources, target.unwrap_or("native"), json)?;
         }
+        // The interpreter's checks of the policy, and only the file grants
+        // a native program takes (ADR 0183).
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(p) = policy_file
+            && let Err(e) = backend::native_policy(p)
+        {
+            let d = Diagnostic::new("SHK-I005", Span::default(), e);
+            return Ok(report(p, "", d, json));
+        }
         #[cfg(not(target_family = "wasm"))]
         return backend::compile(
             &checked,
@@ -1957,6 +1969,7 @@ fn execute(
             output,
             &named,
             json,
+            policy_file,
         )
         .map(|_| ExitCode::SUCCESS)
         .map_err(located);
