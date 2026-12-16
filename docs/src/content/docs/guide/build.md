@@ -81,7 +81,7 @@ fn main() effects { Console } {
 copies.shiki:3:12: note[SHK-B005]: xs.push(..) copies 'xs' instead of updating it in place: 'xs' is used again at line 4
 ```
 
-理由には、後でまた使う（`used-later`）、ループの次の反復で使う（`next-iteration`）、別の変数と共有している（`shared`）、呼び出し元がまだ使う引数（`argument`）、`for` が古い値を走査中（`iterated`）、クロージャーの捕捉、`defer`、事後条件などがあります。`--format json` では各行が診断の JSON で、`copy` フィールドに変数、更新、理由、関係する位置が入ります。コピーしても結果は同じなので、注記は性能を調べるときだけ気にすれば十分です。詳しい規則は [ADR 0105](https://github.com/ks250206/shiki-lang/blob/main/specification/0105-uniqueness-inference.md) にあります。
+理由には、後でまた使う（`used-later`）、ループの次の反復で使う（`next-iteration`）、別の変数と共有している（`shared`）、呼び出し元がまだ使う引数（`argument`）、`for` が古い値を走査中（`iterated`）、クロージャーの捕捉、`defer`、事後条件などがあります。`--format json` では各行が診断の JSON で、`copy` フィールドに変数、更新、理由、関係する位置が入ります。理由の位置が更新と別のファイルにあるときは、`line 29` ではなく `src/helper.shiki:29` のようにパス付きで示します。`Int`・`F64`・`Bool`・`String` やペイロードのない列挙型のように、更新でその場で書き換える部分を持たない値は、ほかの変数と共有しないので理由になりません（[ADR 0232](https://github.com/ks250206/shiki-lang/blob/main/specification/0232-explain-copies-without-storage.md)）。コピーしても結果は同じなので、注記は性能を調べるときだけ気にすれば十分です。詳しい規則は [ADR 0105](https://github.com/ks250206/shiki-lang/blob/main/specification/0105-uniqueness-inference.md) にあります。
 
 [実行時間の測定と ABI](../profile/) では、ビルド時の情報を JSON に保存して照合する方法を紹介します。
 

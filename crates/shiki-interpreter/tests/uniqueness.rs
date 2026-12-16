@@ -434,6 +434,191 @@ fn copy_report_describes_the_holder() {
     assert_eq!(line(notes[0].reason.related()), 4);
 }
 
+/// A scalar or string cannot hold an array's or a record's storage, so
+/// reading one from a collection, or passing one to a constructor, never
+/// makes an update copy (ADR 0232). Values that do hold storage still do.
+#[test]
+fn copy_report_ignores_values_without_storage() {
+    let src = r###"struct Node { t: F64 }
+struct Net { ns: Array[Node] }
+
+fn filled(n: Int) -> Int {
+  let mut xs = Array.filled(n, false)
+  xs[0] = true
+  xs.len() + n
+}
+
+fn element() -> Int {
+  let mut arr = [1, 2, 3]
+  let p = arr[0]
+  arr[1] = p
+  arr.len() + p
+}
+
+fn prefix(n: Int) -> Int {
+  let mut counts = Array.filled(n, 1)
+  let mut positions = Array.filled(n, 0)
+  let mut total = 0
+  for i in 0..<n {
+    positions[i] = total
+    total += counts[i]
+  }
+  counts[0] = total
+  positions.len() + counts.len() + total
+}
+
+fn field() -> F64 {
+  let mut nn = Net { ns: [Node { t: 1.0 }] }
+  let mut tmp = 0.0
+  for n in 0..<1 {
+    tmp = nn.ns[n].t
+    nn.ns[n].t += 1.0
+  }
+  tmp + nn.ns[0].t
+}
+
+fn label(names: Array[String]) -> Int {
+  let mut xs = names
+  let first = xs[0]
+  xs[0] = "x"
+  first.len() + xs.len()
+}
+
+fn status(n: Int) -> Int {
+  let mut xs = [Some(n)]
+  let o = xs[0]
+  xs[0] = None
+  o.unwrap_or(0) + xs.len()
+}
+
+struct Pair { vertex: Int, distance: Int }
+
+fn queue() -> Int {
+  let mut queue = [Pair { vertex: 0, distance: 0 }]
+  let current = queue[0]
+  queue = queue.push(Pair { vertex: 1, distance: current.distance + 1 })
+  queue[0] = Pair { vertex: 2, distance: 2 }
+  current.distance + queue.len()
+}
+
+fn chars(cs: Array[Char]) -> (Array[Array[Int]], Int) {
+  ([[cs.len()]], 0)
+}
+
+fn nested(cs: Array[Char], depth: Int) -> Array[Array[Int]] {
+  let mut res: Array[Array[Int]] = []
+  if depth > 0 {
+    let inner = nested(cs, depth - 1)
+    res = res.concat(inner)
+  }
+  res = res.push([cs.len()])
+  res
+}
+
+fn kinds() -> Int {
+  let cs = ['a', 'b']
+  let mut res: Array[Array[Int]] = []
+  let (inner, n) = chars(cs)
+  res = res.push([n])
+  res.len() + nested(cs, 2).len() + cs.len() + inner.len()
+}
+
+fn element_field() -> Int {
+  let mut queue = [Pair { vertex: 0, distance: 0 }]
+  let current = queue[0]
+  queue[0].distance = 5
+  current.distance + queue[0].distance
+}
+
+fn rows() -> Int {
+  let mut grid = [[1, 2], [3]]
+  let row = grid[0]
+  grid[0][1] = 5
+  row.len() + grid.len()
+}
+
+fn alias(n: Int) -> Int {
+  let mut xs = Array.filled(n, 0)
+  let ys = xs
+  xs[0] = 1
+  ys.len() + xs.len()
+}
+
+fn main() effects { Console } {
+  println((filled(2), element(), prefix(3), field(), label(["a"]), status(1), rows(), alias(2)))
+  println((queue(), kinds(), element_field()))
+}
+"###;
+    assert_eq!(
+        copies(src),
+        [
+            (88, "queue[_].distance = ..".into(), "shared"),
+            (95, "grid[_][_] = ..".into(), "shared"),
+            (102, "xs[_] = ..".into(), "shared"),
+        ]
+    );
+    assert_eq!(run(src), "(4, 4, 9, 3, 2, 2, 4, 4)\n(2, 7, 5)\n");
+}
+
+/// A loop over one part of a value keeps only that part, so an update of
+/// another part writes in place; an update of the iterated part copies it
+/// (ADR 0232).
+#[test]
+fn copy_report_keeps_updates_beside_an_iterated_part_in_place() {
+    let src = r###"struct Syn { w: F64 }
+struct Neu { ins: Array[Int] }
+struct Net { neurons: Array[Neu], syns: Array[Syn] }
+
+fn main() effects { Console } {
+  let mut nn = Net { neurons: [Neu { ins: [0, 1] }], syns: [Syn { w: 1.0 }, Syn { w: 2.0 }] }
+  for s in nn.neurons[0].ins {
+    nn.syns[s].w += 1.0
+  }
+  for n in nn.neurons {
+    nn.neurons[0].ins[0] = n.ins.len()
+  }
+  println((nn.syns[1].w, nn.neurons[0].ins))
+}
+"###;
+    assert_eq!(
+        copies(src),
+        [(11, "nn.neurons[_].ins[_] = ..".into(), "iterated")]
+    );
+    assert_eq!(run(src), "(3, [2, 1])\n");
+}
+
+/// An argument of an awaited call is passed by a plain call: only the
+/// awaited call starts a task (ADR 0232).
+#[test]
+fn copy_report_starts_a_task_only_at_the_awaited_call() {
+    let src = r###"fn fill(xs: Array[Int]) -> Array[Int] {
+  let mut ys = xs
+  ys[0] = 1
+  ys
+}
+
+async fn total(xs: Array[Int]) -> Int effects { Async } {
+  xs.len()
+}
+
+async fn main() effects { Async, Console } {
+  let xs = [0, 0]
+  let n = await total(fill(xs))
+  let m = await total(xs)
+  println((n, m, xs))
+}
+"###;
+    assert_eq!(copies(src), [(3, "ys[_] = ..".into(), "argument")]);
+    let program = parse(src).unwrap();
+    let checked = check(&program).unwrap();
+    let notes = checked.copy_report(&|_| true);
+    let line = |s: shiki_syntax::Span| src[..s.start].matches('\n').count() + 1;
+    assert_eq!(
+        notes[0].reason.describe(&notes[0].variable, &line),
+        "the call at line 13 passes 'xs', and 'xs' is used again at line 14"
+    );
+}
+
 #[test]
 fn last_uses_of_unique_values_are_not_reported() {
     let src = r#"

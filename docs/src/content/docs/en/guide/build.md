@@ -43,7 +43,7 @@ shiki build app.shiki --target native --explain -o app
 ```
 
 - `SHK-B004`: shows why a program took the full runtime path instead of the direct path.
-- `SHK-B005`: shows where a collection/struct update had to copy instead of mutating in place (with exact reason: `used-later`, `shared`, `argument`, `iterated`, etc.).
+- `SHK-B005`: shows where a collection/struct update had to copy instead of mutating in place (with exact reason: `used-later`, `shared`, `argument`, `iterated`, etc.). A reason in another file than the update is shown with its path, such as `src/helper.shiki:29`. Values with nothing an update writes in place, such as `Int`, `F64`, `Bool`, `String` and enums without payloads, share no storage and are never a reason ([ADR 0232](https://github.com/ks250206/shiki-lang/blob/main/specification/0232-explain-copies-without-storage.md)).
 
 ## Native Build Cache
 

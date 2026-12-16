@@ -321,6 +321,12 @@ struct Site {
     update: String,
     /// A place assignment never moves its target.
     place: bool,
+    /// The steps of an assigned place, and how many of the first ones
+    /// lead to values the update changes in place rather than replaces:
+    /// `p.items[_] = ..` replaces an element of `p.items`, which it
+    /// changes, as it changes `p` (ADR 0232).
+    path: Vec<Option<String>>,
+    changed: usize,
     /// Bindings live after the update, with their next read.
     after: Live,
 }
@@ -497,6 +503,8 @@ impl<'a> Liveness<'a> {
                 variable: read.text.clone(),
                 update,
                 place,
+                path: vec![],
+                changed: 0,
                 after: after.clone(),
             });
         }
@@ -759,6 +767,23 @@ impl<'a> Liveness<'a> {
                         }
                     }
                     self.site(n.span, n, format!("{place} {op} .."), true, &live);
+                    if let Some(site) = self.sites.last_mut()
+                        && site.span == n.span
+                    {
+                        site.path = path
+                            .iter()
+                            .map(|step| match step {
+                                Place::Field(f) => Some(f.text.clone()),
+                                Place::Index(_) => None,
+                            })
+                            .collect();
+                        // `x.f = x.f.push(v)` also changes the last place.
+                        site.changed = if crate::eval::place_mutate(n, path, rhs).is_some() {
+                            path.len()
+                        } else {
+                            path.len() - 1
+                        };
+                    }
                 }
                 if let Some(b) = b {
                     live.insert(b, Next::Use(n.span));
@@ -861,34 +886,41 @@ impl CopyReason {
 
     /// Why `variable` keeps another reference, given each span's line.
     pub fn describe(&self, variable: &str, line: &dyn Fn(Span) -> usize) -> String {
+        self.describe_at(variable, &|s| format!("line {}", line(s)))
+    }
+
+    /// Why `variable` keeps another reference, given where each span is,
+    /// such as `line 4`, or `main.shiki:4` in another file than the
+    /// update's.
+    pub fn describe_at(&self, variable: &str, place: &dyn Fn(Span) -> String) -> String {
         match self {
-            Self::UsedLater(s) => format!("'{variable}' is used again at line {}", line(*s)),
+            Self::UsedLater(s) => format!("'{variable}' is used again at {}", place(*s)),
             Self::NextIteration(s) => format!(
-                "the next iteration of the loop uses '{variable}' again (line {})",
-                line(*s)
+                "the next iteration of the loop uses '{variable}' again ({})",
+                place(*s)
             ),
             Self::Deferred(s) => {
-                format!("the defer block at line {} reads '{variable}'", line(*s))
+                format!("the defer block at {} reads '{variable}'", place(*s))
             }
             Self::Postcondition(s) => {
-                format!("the postcondition at line {} reads '{variable}'", line(*s))
+                format!("the postcondition at {} reads '{variable}'", place(*s))
             }
             Self::Captured(s) => format!(
-                "'{variable}' is captured by the closure at line {}, and every call shares the captured value",
-                line(*s)
+                "'{variable}' is captured by the closure at {}, and every call shares the captured value",
+                place(*s)
             ),
             Self::Iterated(s) => format!(
-                "the for loop at line {} still iterates over the old value of '{variable}'",
-                line(*s)
+                "the for loop at {} still iterates over the old value of '{variable}'",
+                place(*s)
             ),
             Self::Resource(s) => format!(
-                "'{variable}' (line {}) holds closures, iterators, tasks or host resources, which are released only at the end of its scope",
-                line(*s)
+                "'{variable}' ({}) holds closures, iterators, tasks or host resources, which are released only at the end of its scope",
+                place(*s)
             ),
             Self::Shared { with, at, next } => format!(
-                "'{variable}' shares its value with '{with}' (line {}), which is used again at line {}",
-                line(*at),
-                line(*next)
+                "'{variable}' shares its value with '{with}' ({}), which is used again at {}",
+                place(*at),
+                place(*next)
             ),
             Self::Argument {
                 call,
@@ -896,10 +928,10 @@ impl CopyReason {
                 task,
                 because,
             } => format!(
-                "the {} at line {} passes '{arg}', and {}",
+                "the {} at {} passes '{arg}', and {}",
                 if *task { "task started" } else { "call" },
-                line(*call),
-                because.describe(arg, line)
+                place(*call),
+                because.describe_at(arg, place)
             ),
         }
     }
@@ -947,6 +979,96 @@ impl Flow {
     }
 }
 
+/// Whether a value of type `ty` can contain storage that an update writes
+/// in place: a collection, a record, an enum payload, a closure, an
+/// iterator or a resource. Scalars and strings cannot (ADR 0232).
+fn holds_storage(globals: &crate::types::Globals<'_>, ty: &crate::Ty) -> bool {
+    use crate::Ty;
+    match ty {
+        Ty::Unit
+        | Ty::Never
+        | Ty::Int
+        | Ty::Fixed(_)
+        | Ty::Narrow(_)
+        | Ty::F64
+        | Ty::Bool
+        | Ty::Char
+        | Ty::String
+        | Ty::Nat(_)
+        | Ty::Numeric(_) => false,
+        Ty::Option(t) => holds_storage(globals, t),
+        Ty::Result(t, e) => holds_storage(globals, t) || holds_storage(globals, e),
+        Ty::Named(n, _) => globals.enums.get(n).is_none_or(|tags| {
+            tags.iter()
+                .any(|tag| globals.variants.get(tag).is_none_or(|v| !v.1.is_empty()))
+        }),
+        _ => true,
+    }
+}
+
+/// Add the storage types that a value of type `ty` may contain, itself
+/// included, to `out`. False when it may contain any: a type parameter,
+/// a closure, an iterator or a trait object (ADR 0232).
+fn parts(globals: &crate::types::Globals<'_>, ty: &crate::Ty, out: &mut Vec<crate::Ty>) -> bool {
+    use crate::Ty;
+    if !holds_storage(globals, ty) {
+        return true;
+    }
+    if let Ty::Option(t) = ty {
+        return parts(globals, t, out);
+    }
+    if let Ty::Result(t, e) = ty {
+        return parts(globals, t, out) && parts(globals, e, out);
+    }
+    if out.contains(ty) {
+        return true;
+    }
+    match ty {
+        Ty::Array(t)
+        | Ty::Sized(t, _)
+        | Ty::Set(t)
+        | Ty::Deque(t)
+        | Ty::BinaryHeap(t)
+        | Ty::Soa(t)
+        | Ty::EnumSet(t)
+        | Ty::Shared(_, t) => {
+            out.push(ty.clone());
+            parts(globals, t, out)
+        }
+        Ty::Map(k, v) | Ty::EnumMap(k, v) => {
+            out.push(ty.clone());
+            parts(globals, k, out) && parts(globals, v, out)
+        }
+        Ty::Resource(_) => {
+            out.push(ty.clone());
+            true
+        }
+        Ty::Named(n, args) => {
+            out.push(ty.clone());
+            if !args.iter().all(|t| parts(globals, t, out)) {
+                return false;
+            }
+            if n == TUPLE {
+                return true;
+            }
+            // Field types of a generic type mention its parameters, which
+            // stand for any type.
+            let fields: Vec<&Ty> = if let Some(fields) = globals.records.get(n) {
+                fields.values().collect()
+            } else if let Some(tags) = globals.enums.get(n) {
+                tags.iter()
+                    .filter_map(|tag| globals.variants.get(tag))
+                    .flat_map(|v| &v.1)
+                    .collect()
+            } else {
+                return false;
+            };
+            fields.into_iter().all(|t| parts(globals, t, out))
+        }
+        _ => false,
+    }
+}
+
 /// Methods whose result is part of the receiver.
 const PROJECTIONS: &[&str] = &[
     "get",
@@ -975,12 +1097,16 @@ enum Fact {
 
 struct Report<'a, 'c> {
     checked: &'c crate::Checked<'a>,
+    /// The parameter declarations of every function, by index.
+    params: &'c [Vec<Binding>],
     functions: &'c HashMap<&'c str, usize>,
     pass: Liveness<'c>,
     sites: HashMap<Span, Site>,
     names: HashMap<Binding, String>,
     state: Sources,
-    iterated: Vec<(Binding, Span)>,
+    /// The bindings whose values `for` loops iterate over, with each
+    /// loop and its iterated expression.
+    iterated: Vec<(Binding, Span, Span)>,
     task: bool,
     notes: HashMap<Span, (CopyNote, Option<(usize, usize)>)>,
     facts: HashMap<(usize, usize), Vec<Fact>>,
@@ -1018,6 +1144,10 @@ pub(crate) fn report(
         .enumerate()
         .map(|(i, f)| (f.name.text.as_str(), i))
         .collect();
+    let params: Vec<Vec<Binding>> = all
+        .iter()
+        .map(|f| f.params.iter().map(|(n, _)| n.span).collect())
+        .collect();
     let mut notes = HashMap::new();
     let mut facts: HashMap<(usize, usize), Vec<Fact>> = HashMap::new();
     for (index, f) in all.iter().enumerate() {
@@ -1042,6 +1172,7 @@ pub(crate) fn report(
         });
         let mut r = Report {
             checked,
+            params: &params,
             functions: &functions,
             pass,
             sites,
@@ -1053,7 +1184,9 @@ pub(crate) fn report(
             facts: HashMap::new(),
         };
         for (i, (n, _)) in f.params.iter().enumerate() {
-            r.state.insert(n.span, vec![Source::Param(index, i)]);
+            if r.storage(n.span) {
+                r.state.insert(n.span, vec![Source::Param(index, i)]);
+            }
         }
         r.expr(&f.body);
         for (key, mut list) in r.facts {
@@ -1118,8 +1251,93 @@ impl Report<'_, '_> {
         self.names.get(&b).cloned().unwrap_or_default()
     }
 
+    /// The storage types a value of the binding's type may contain, itself
+    /// included, or `None` for any.
+    fn parts(&self, b: Binding) -> Option<Vec<crate::Ty>> {
+        let ty = self.checked.type_at(b)?;
+        let mut out = vec![];
+        parts(&self.checked.globals, ty, &mut out).then_some(out)
+    }
+
+    /// Whether two bindings' values can share storage: some storage type
+    /// is part of both their types.
+    fn shares(&self, a: Binding, b: Binding) -> bool {
+        match (self.parts(a), self.parts(b)) {
+            (Some(x), Some(y)) => x.iter().any(|t| y.contains(t)),
+            _ => true,
+        }
+    }
+
+    /// The types of the values an update changes in place: the operand,
+    /// and the places on the way to an assigned one. `None` when a step's
+    /// type is unknown.
+    fn written(&self, site: &Site) -> Option<Vec<crate::Ty>> {
+        let globals = &self.checked.globals;
+        let mut ty = self.checked.type_at(site.binding)?.clone();
+        let mut out = vec![ty.clone()];
+        for step in site.path.iter().take(site.changed) {
+            ty = match (step, &ty) {
+                (Some(f), crate::Ty::Named(n, args)) if n == TUPLE => {
+                    args.get(f.parse::<usize>().ok()?)?.clone()
+                }
+                (Some(f), crate::Ty::Named(n, args)) if args.is_empty() => {
+                    globals.records.get(n)?.get(f)?.clone()
+                }
+                (None, crate::Ty::Array(t) | crate::Ty::Sized(t, _) | crate::Ty::Soa(t))
+                | (None, crate::Ty::Map(_, t)) => (**t).clone(),
+                _ => return None,
+            };
+            out.push(ty.clone());
+        }
+        Some(out)
+    }
+
+    /// Whether the value of binding `h` may contain storage of one of the
+    /// written types.
+    fn contains_any(&self, h: Binding, written: Option<&[crate::Ty]>) -> bool {
+        match (self.parts(h), written) {
+            (Some(parts), Some(written)) => written.iter().any(|t| parts.contains(t)),
+            _ => true,
+        }
+    }
+
+    /// Whether the value of expression `e` may contain storage of one of
+    /// the written types.
+    fn holds(&self, e: Span, written: Option<&[crate::Ty]>) -> bool {
+        let mut parts = vec![];
+        match (self.checked.type_at(e), written) {
+            (Some(ty), Some(written)) if self::parts(&self.checked.globals, ty, &mut parts) => {
+                written.iter().any(|t| parts.contains(t))
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether a value of the binding's type can hold storage that an
+    /// update writes in place, and so share it with another binding: a
+    /// scalar, a string or an enum without payloads never does.
+    fn storage(&self, b: Binding) -> bool {
+        self.checked
+            .type_at(b)
+            .is_none_or(|ty| holds_storage(&self.checked.globals, ty))
+    }
+
     /// Record that `holder` now holds (part of) the value described by `flow`.
-    fn bind(&mut self, holder: Binding, flow: Flow, at: Span) {
+    fn bind(&mut self, holder: Binding, mut flow: Flow, at: Span) {
+        if !self.storage(holder) {
+            // Its value cannot contain another binding's storage.
+            for old in flow.moved {
+                self.release(old);
+            }
+            self.state.insert(holder, vec![]);
+            return;
+        }
+        flow.shared
+            .retain(|&b| self.storage(b) && self.shares(holder, b));
+        flow.inherited.retain(|s| match *s {
+            Source::Param(f, p) => self.shares(holder, self.params[f][p]),
+            Source::Holder(b, _) => self.shares(holder, b),
+        });
         let mut sources = flow.inherited;
         for &old in &flow.moved {
             for list in self.state.values_mut() {
@@ -1181,7 +1399,15 @@ impl Report<'_, '_> {
                 }
             }
         }
-        if let Some(&(_, at)) = self.iterated.iter().rev().find(|(b, _)| *b == site.binding) {
+        let written = self.written(&site);
+        // A loop over a part of the value, such as `for s in nn.ids`, keeps
+        // only that part: an update of other parts writes in place.
+        if let Some(&(_, at, _)) = self
+            .iterated
+            .iter()
+            .rev()
+            .find(|(b, _, items)| *b == site.binding && self.holds(*items, written.as_deref()))
+        {
             self.note(&site, CopyReason::Iterated(at), None);
             return;
         }
@@ -1189,6 +1415,7 @@ impl Report<'_, '_> {
         for s in &sources {
             if let Source::Holder(h, at) = *s
                 && let Some(next) = site.after.get(&h)
+                && self.contains_any(h, written.as_deref())
             {
                 let next = match next {
                     Next::Use(s) | Next::Iteration(s) => *s,
@@ -1279,7 +1506,13 @@ impl Report<'_, '_> {
     }
 
     fn expr(&mut self, e: &Expr) -> Flow {
-        stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || self.eval(e))
+        let flow = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || self.eval(e));
+        // A value without storage, such as `xs[i]` of an `Array[Int]` or
+        // `cfg.w.unwrap()`, carries no binding's storage (ADR 0232).
+        match self.checked.type_at(e.span) {
+            Some(ty) if !holds_storage(&self.checked.globals, ty) => Flow::default(),
+            _ => flow,
+        }
     }
 
     fn eval(&mut self, e: &Expr) -> Flow {
@@ -1330,10 +1563,14 @@ impl Report<'_, '_> {
                 Flow::default()
             }
             Call(n, args) => {
+                // Only the awaited call itself starts a task: its arguments
+                // are evaluated before, by the caller.
+                let task = std::mem::replace(&mut self.task, false);
                 let mut flow = Flow::default();
                 for a in args {
                     flow.join(self.expr(a));
                 }
+                self.task = task;
                 if self.pass.local(n).is_none()
                     && let Some(&callee) = self.functions.get(n.text.as_str())
                 {
@@ -1365,6 +1602,7 @@ impl Report<'_, '_> {
                 flow
             }
             Method(base, name, args) => {
+                let task = std::mem::replace(&mut self.task, false);
                 let late = late_receiver(base, args);
                 let mut receiver = if late {
                     Flow::default()
@@ -1378,6 +1616,7 @@ impl Report<'_, '_> {
                 if late {
                     receiver = self.expr(base);
                 }
+                self.task = task;
                 if let Var(v) = &base.kind {
                     self.check(v.span);
                 }
@@ -1482,7 +1721,7 @@ impl Report<'_, '_> {
                 let source = self.expr(items);
                 let pushed = source.shared.len();
                 for &b in &source.shared {
-                    self.iterated.push((b, e.span));
+                    self.iterated.push((b, e.span, items.span));
                 }
                 for _ in 0..2 {
                     let before = self.state.clone();
@@ -1594,11 +1833,13 @@ impl Report<'_, '_> {
                 }
                 let flow = self.expr(rhs);
                 self.check(n.span);
-                if let Some(b) = self.pass.local(n) {
+                if let Some(b) = self.pass.local(n)
+                    && self.storage(b)
+                {
                     // The stored value now also lives inside the target.
                     let mut sources = self.state.remove(&b).unwrap_or_default();
                     for &other in &flow.shared {
-                        if other != b {
+                        if other != b && self.storage(other) && self.shares(b, other) {
                             sources.push(Source::Holder(other, n.span));
                             self.state
                                 .entry(other)

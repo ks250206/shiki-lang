@@ -1532,6 +1532,38 @@ fn explain_reports_copies_with_reasons() {
     assert_eq!(notes.len(), 2);
 }
 
+/// A reason in another file than the update's names that file (ADR 0232).
+#[test]
+#[ignore = "requires rustc (run in CI)"]
+fn explain_names_the_file_of_a_reason_in_another_file() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("lib")).unwrap();
+    fs::write(
+        dir.path().join("lib/fill.shiki"),
+        "module lib.fill\n\npub fn fill(xs: Array[Int]) -> Array[Int] {\n  let mut ys = xs\n  ys[0] = 1\n  ys\n}\n",
+    )
+    .unwrap();
+    let main = dir.path().join("main.shiki");
+    fs::write(
+        &main,
+        "module main\nimport lib.fill as f\n\nfn main() effects { Console } {\n  let xs = [0, 0]\n  let ys = f.fill(xs)\n  println((xs, ys))\n}\n",
+    )
+    .unwrap();
+    let exe = dir.path().join("main.exe");
+    let (main, exe) = (main.to_str().unwrap(), exe.to_str().unwrap());
+    let out = cli(&["build", main, "--target", "native", "--explain", "-o", exe]);
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let note = stderr.lines().find(|l| l.contains("SHK-B005")).unwrap();
+    assert!(note.contains("fill.shiki:5:3: note[SHK-B005]"), "{stderr}");
+    assert!(
+        note.ends_with(&format!(
+            "the call at {main}:6 passes 'xs', and 'xs' is used again at {main}:7"
+        )),
+        "{stderr}"
+    );
+}
+
 #[test]
 #[ignore = "requires rustc (run in CI)"]
 fn native_map_and_set_self_updates_match_the_interpreter() {
