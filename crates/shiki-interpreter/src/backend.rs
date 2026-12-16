@@ -221,9 +221,17 @@ impl Checked<'_> {
                 crate::types::FILE_METADATA
             )
             .unwrap();
+            // The stream types and their operations, without the policy
+            // methods of the interpreter's host.
+            let streams = include_str!("host/io.rs");
+            let streams = streams[..streams.find("\nimpl Policy {").unwrap()].replace(
+                "use super::{Control, Policy, Result, Value, string};",
+                "use super::{Result, Value, string};",
+            );
             out.push_str(
                 &include_str!("files.rs.in")
-                    .replace("include!(\"@FILES@\");", include_str!("host/files.rs")),
+                    .replace("include!(\"@FILES@\");", include_str!("host/files.rs"))
+                    .replace("include!(\"@IO@\");", &streams),
             );
         }
         if !self.runtime.is_empty() {
@@ -231,7 +239,7 @@ impl Checked<'_> {
             out.push_str(include_str!("standard/common.rs"));
             out.push_str("} use common::*;\n");
             if files {
-                out.push_str("pub(crate) use common::{BYTE_LIMIT, array, bytes};\npub(crate) use binary::TextEncoding;\n");
+                out.push_str("pub(crate) use common::{BYTE_LIMIT, array, array_slice, bytes};\npub(crate) use binary::TextEncoding;\n");
                 if !self.runtime.contains("binary") {
                     writeln!(
                         out,
@@ -788,19 +796,24 @@ impl Lower<'_> {
                         self.args(args)
                     )
                 }
-                // File access of native programs (ADR 0183). `Io` streams
-                // over files stay with the interpreter.
+                // `Io` operations on the file streams of native programs.
+                // No other stream exists there (ADR 0183).
+                "Io.read" | "Io.read_line" | "Io.read_until" | "Io.write" | "Io.flush"
+                | "Io.close"
+                    if !self.wasm
+                        && self.checked.runtime.contains("files")
+                        && !self.checked.globals.functions.contains_key(name)
+                        && !self.locals.contains(name) =>
+                {
+                    format!("host::io({name:?},{},{span:?})", self.args(args))
+                }
+                // File access of native programs (ADR 0183).
                 _ if name.starts_with("Fs.")
                     && crate::check::effects::substitutions(name).is_none()
                     && !self.checked.globals.functions.contains_key(name)
                     && !self.locals.contains(name) =>
                 {
-                    if self.wasm
-                        || matches!(
-                            name,
-                            "Fs.open_reader" | "Fs.create_writer" | "Fs.append_writer"
-                        )
-                    {
+                    if self.wasm {
                         let target = if self.wasm {
                             "the native interpreter or --target native"
                         } else {

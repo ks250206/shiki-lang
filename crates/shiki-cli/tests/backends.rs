@@ -2290,6 +2290,11 @@ fn native_and_wasm_random_grants_match_the_interpreter() {
 #[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn native_file_access_matches_the_interpreter() {
     let program = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/files.shiki");
+    // File streams with the Io operations.
+    let streams = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/file-streams.shiki"
+    );
     let listing = |dir: &Path| {
         let mut names = Vec::new();
         for entry in walk(dir) {
@@ -2298,7 +2303,7 @@ fn native_file_access_matches_the_interpreter() {
         names.sort();
         names
     };
-    let run = |target: &str, policy: &str| {
+    let run_program = |program: &str, target: &str, policy: &str| {
         let dir = tempdir().unwrap();
         fs::create_dir(dir.path().join("root")).unwrap();
         let file = dir.path().join("policy.json");
@@ -2311,22 +2316,43 @@ fn native_file_access_matches_the_interpreter() {
             .unwrap();
         (out, listing(dir.path()))
     };
+    let run = |target: &str, policy: &str| run_program(program, target, policy);
     let unified =
         r#"{"files": {"root": "root", "allow": ["read", "create", "modify"], "temp": "tmp"}}"#;
-    for policy in [unified, r#"{"read_root": "root"}"#, "{}"] {
-        let (reference, before) = run("interpreter", policy);
-        let (native, after) = run("native", policy);
+    let limited =
+        r#"{"files": {"root": "root", "allow": ["read", "create", "modify"]}, "file_limit": 4096}"#;
+    for (program, policy) in [
+        (program, unified),
+        (program, r#"{"read_root": "root"}"#),
+        (program, "{}"),
+        (streams, limited),
+        (streams, r#"{"read_root": "root"}"#),
+        (streams, "{}"),
+    ] {
+        let (reference, before) = run_program(program, "interpreter", policy);
+        let (native, after) = run_program(program, "native", policy);
         assert_eq!(
             String::from_utf8_lossy(&native.stdout),
             String::from_utf8_lossy(&reference.stdout),
-            "{policy}: {}",
+            "{program} {policy}: {}",
             String::from_utf8_lossy(&native.stderr)
         );
-        assert_eq!(native.stderr, reference.stderr, "{policy}");
-        assert_eq!(native.status.code(), reference.status.code(), "{policy}");
+        assert_eq!(native.stderr, reference.stderr, "{program} {policy}");
+        assert_eq!(
+            native.status.code(),
+            reference.status.code(),
+            "{program} {policy}"
+        );
         // Temporary entries are removed when the program ends.
-        assert_eq!(after, before, "{policy}");
+        assert_eq!(after, before, "{program} {policy}");
     }
+    let (reference, _) = run_program(streams, "interpreter", limited);
+    let text = String::from_utf8_lossy(&reference.stdout);
+    assert!(
+        text.contains("Err(\"file would exceed 4096 bytes\")"),
+        "{text}"
+    );
+    assert!(text.ends_with("Err(\"stop\")\nOk(\"kept\\n\")\n"), "{text}");
     let (reference, _) = run("interpreter", unified);
     let text = String::from_utf8_lossy(&reference.stdout);
     assert!(
@@ -2341,8 +2367,7 @@ fn native_file_access_matches_the_interpreter() {
     assert!(stderr.contains("SHK-I005"), "{stderr}");
     assert!(stderr.contains("not network"), "{stderr}");
 
-    // WASI programs and file streams stay with the interpreter.
-    let dir = tempdir().unwrap();
+    // WASI programs have no file access.
     let wasm = cli(&["run", program, "--target", "wasm"]);
     assert!(!wasm.status.success());
     let stderr = String::from_utf8_lossy(&wasm.stderr);
@@ -2350,18 +2375,6 @@ fn native_file_access_matches_the_interpreter() {
         stderr.contains(
             "error[SHK-B001]: Fs.write_text requires the native interpreter or --target native"
         ),
-        "{stderr}"
-    );
-    let reader = dir.path().join("reader.shiki");
-    fs::write(
-        &reader,
-        "async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {\n  let reader = (await Fs.open_reader(\"a\"))?\n  println(await Io.read_line(reader))\n  Ok(())\n}\n",
-    )
-    .unwrap();
-    let native = cli(&["run", reader.to_str().unwrap(), "--target", "native"]);
-    let stderr = String::from_utf8_lossy(&native.stderr);
-    assert!(
-        stderr.contains("error[SHK-B001]: Fs.open_reader requires the native interpreter"),
         "{stderr}"
     );
 }
