@@ -6846,7 +6846,12 @@ impl Checker<'_> {
                 }
                 let outer_loops = std::mem::take(&mut self.loops);
                 let deferred = std::mem::replace(&mut self.deferred, true);
+                // The body runs only when the block exits: an assignment in
+                // it cannot make a moved binding usable in the statements
+                // before then, while its moves still count from here.
+                let before = self.moved.clone();
                 self.expect(v, &Ty::Unit)?;
+                self.moved.extend(before);
                 self.deferred = deferred;
                 self.loops = outer_loops;
                 Ty::Unit
@@ -6939,11 +6944,13 @@ impl Checker<'_> {
                 } else {
                     (Ty::Unit, yes.span)
                 };
-                // Only paths reaching the continuation can consume a binding there.
+                // Only paths reaching the continuation decide what is moved
+                // there: a branch that diverges contributes nothing, and the
+                // surviving branch's state stands alone, including bindings
+                // it assigned again.
                 if b == Ty::Never {
-                    self.moved = before;
-                }
-                if a != Ty::Never {
+                    self.moved = if a == Ty::Never { before } else { yes_moves };
+                } else if a != Ty::Never {
                     self.moved.extend(yes_moves);
                 }
                 let result = self.join(a, b, site)?;

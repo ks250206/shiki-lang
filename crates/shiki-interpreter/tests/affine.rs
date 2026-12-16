@@ -371,3 +371,29 @@ fn copyable_fields_are_read_without_moving_the_record() {
         assert_eq!(run(&src).unwrap_err().code, "SHK-T013", "{body}");
     }
 }
+
+#[test]
+fn assignments_count_only_where_they_run() {
+    // An if whose else diverges keeps the surviving branch's assignment.
+    let src = "
+    fn go(b: Bool) -> Int {
+        let mut t = issue()
+        let a = spend(t)
+        if b { t = issue() } else { return 0 }
+        a + spend(t)
+    }
+    fn main() effects { Console } { println(go(true)) }";
+    assert_eq!(run(src).unwrap(), "2\n");
+    for body in [
+        // A deferred assignment runs only when the block exits.
+        "let mut t = issue(); let a = spend(t); defer { t = issue() }; let b = spend(t)",
+        // The right operand of a short-circuit may be skipped.
+        "let mut t = issue(); let a = spend(t); let ok = false && { t = issue(); true }; let b = spend(t)",
+        "let mut t = issue(); let a = spend(t); let ok = true || { t = issue(); true }; let b = spend(t)",
+    ] {
+        let src = format!("fn main() {{ {body} }}");
+        let d = run(&src).unwrap_err();
+        assert_eq!(d.code, "SHK-T013", "{body}");
+        assert!(d.message.contains("value already moved"), "{body}: {d:?}");
+    }
+}
