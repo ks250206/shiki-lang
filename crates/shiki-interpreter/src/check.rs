@@ -1152,7 +1152,7 @@ fn witnessed_codecs(
                 .insert((key.to_owned(), witness_cache_key(&witnesses)))
             {
                 self.depth += 1;
-                let result = executable(&sig.function).try_for_each(|e| self.expr(e, &witnesses));
+                let result = executable(sig.function).try_for_each(|e| self.expr(e, &witnesses));
                 self.depth -= 1;
                 result?;
             }
@@ -1247,14 +1247,14 @@ fn witnessed_codecs(
                 .iter()
                 .any(|(n, _)| n.text.starts_with('@'))
         })
-        .flat_map(|sig| executable(&sig.function))
+        .flat_map(|sig| executable(sig.function))
         .collect();
     roots.extend(
         globals
             .methods
             .values()
             .flat_map(|m| m.values())
-            .flat_map(|sig| executable(&sig.function)),
+            .flat_map(|sig| executable(sig.function)),
     );
     let empty = HashMap::new();
     for body in roots {
