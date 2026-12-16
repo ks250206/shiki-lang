@@ -23,6 +23,70 @@ pub struct Checked<'a> {
     types: HashMap<Span, Ty>,
     definitions: HashMap<Span, Span>,
     trait_objects: HashSet<Span>,
+    /// Indexes of `types` and `definitions` for editor queries, built on
+    /// first use (ADR 0213).
+    sites: std::sync::OnceLock<Sites>,
+    referrers: std::sync::OnceLock<HashMap<Span, Vec<Span>>>,
+}
+
+/// The spans of `types` and of the sites of `definitions`, by file, so the
+/// narrowest one at an offset is found without visiting every span.
+struct Sites {
+    definitions: HashMap<usize, SortedSpans>,
+    types: HashMap<usize, SortedSpans>,
+}
+
+/// Spans of one file sorted by start, with the furthest end reached by
+/// each prefix of them.
+#[derive(Default)]
+struct SortedSpans {
+    spans: Vec<Span>,
+    reach: Vec<usize>,
+}
+
+impl SortedSpans {
+    fn by_file<'s>(spans: impl Iterator<Item = &'s Span>) -> HashMap<usize, SortedSpans> {
+        let mut files = HashMap::<usize, SortedSpans>::new();
+        for s in spans {
+            files.entry(s.file).or_default().spans.push(*s);
+        }
+        for sorted in files.values_mut() {
+            sorted.spans.sort_unstable_by_key(|s| (s.start, s.end));
+            let mut reach = 0;
+            sorted.reach = sorted
+                .spans
+                .iter()
+                .map(|s| {
+                    reach = reach.max(s.end);
+                    reach
+                })
+                .collect();
+        }
+        files
+    }
+
+    /// The narrowest span that contains `offset`. Of spans of equal width,
+    /// the one that starts last.
+    fn narrowest(&self, offset: usize) -> Option<Span> {
+        let mut i = self.spans.partition_point(|s| s.start <= offset);
+        let mut best: Option<Span> = None;
+        while i > 0 {
+            i -= 1;
+            // No span from here back reaches the offset.
+            if self.reach[i] <= offset {
+                break;
+            }
+            let s = self.spans[i];
+            // Every span from here back is at least as wide as the best.
+            if best.is_some_and(|b| offset - s.start >= b.end - b.start) {
+                break;
+            }
+            if offset < s.end && best.is_none_or(|b| s.end - s.start < b.end - b.start) {
+                best = Some(s);
+            }
+        }
+        best
+    }
 }
 
 impl Checked<'_> {
@@ -73,22 +137,18 @@ impl Checked<'_> {
         file: usize,
         offset: usize,
     ) -> Option<(Span, Option<Span>, Option<&Ty>)> {
-        let contains = |s: &&Span| s.file == file && s.start <= offset && offset < s.end;
-        let reference = self
-            .definitions
-            .keys()
-            .filter(contains)
-            .min_by_key(|s| s.end - s.start);
-        let expr = self
-            .types
-            .keys()
-            .filter(contains)
-            .min_by_key(|s| s.end - s.start);
-        let span = *reference.or(expr)?;
+        let sites = self.sites.get_or_init(|| Sites {
+            definitions: SortedSpans::by_file(self.definitions.keys()),
+            types: SortedSpans::by_file(self.types.keys()),
+        });
+        let narrowest = |spans: &HashMap<usize, SortedSpans>| spans.get(&file)?.narrowest(offset);
+        let reference = narrowest(&sites.definitions);
+        let expr = narrowest(&sites.types);
+        let span = reference.or(expr)?;
         let definition = self.definitions.get(&span).copied();
         let ty = definition
             .and_then(|d| self.type_at(d))
-            .or_else(|| expr.and_then(|s| self.type_at(*s)));
+            .or_else(|| expr.and_then(|s| self.type_at(s)));
         Some((span, definition, ty))
     }
 
@@ -176,15 +236,19 @@ impl Checked<'_> {
     }
 
     pub fn references(&self, decl: Span) -> Vec<Span> {
-        let mut refs: Vec<_> = self
-            .definitions
-            .iter()
-            .filter_map(|(site, target)| {
-                (*target == decl && *site != decl && !site.is_synthetic()).then_some(*site)
-            })
-            .collect();
-        refs.sort_unstable();
-        refs
+        let referrers = self.referrers.get_or_init(|| {
+            let mut referrers = HashMap::<Span, Vec<Span>>::new();
+            for (site, target) in &self.definitions {
+                if site != target && !site.is_synthetic() {
+                    referrers.entry(*target).or_default().push(*site);
+                }
+            }
+            for sites in referrers.values_mut() {
+                sites.sort_unstable();
+            }
+            referrers
+        });
+        referrers.get(&decl).cloned().unwrap_or_default()
     }
 
     /// Match arms that earlier integer ranges and literals already cover
@@ -1039,6 +1103,8 @@ fn infer_program<'a>(
         types,
         definitions,
         trait_objects,
+        sites: std::sync::OnceLock::new(),
+        referrers: std::sync::OnceLock::new(),
     };
     checked.verify_default_invariants()?;
     checked.verify_literal_invariants()?;

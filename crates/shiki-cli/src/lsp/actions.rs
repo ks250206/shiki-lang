@@ -11,9 +11,9 @@ fn unnecessary(code: &str) -> bool {
     )
 }
 
-pub(super) fn diagnostic(text: &str, f: &Finding) -> Value {
+pub(super) fn diagnostic(lines: &Positions<'_>, f: &Finding) -> Value {
     let mut value = json!({"source":"Shiki","severity":2,"code":f.code,"message":f.message,
-        "range":range(text,f.span)});
+        "range":lines.range(f.span)});
     if unnecessary(f.code) {
         value["tags"] = json!([1]);
     }
@@ -58,6 +58,7 @@ impl Server {
         let end = offset(text, &params["range"]["end"])?;
         let url = params["textDocument"]["uri"].as_str()?;
         let mut actions = vec![];
+        let lines = Positions::new(text);
         for f in self.lint(&path) {
             if f.fix.is_empty() || f.span.end < start || f.span.start > end {
                 continue;
@@ -65,7 +66,7 @@ impl Server {
             let edits: Vec<Value> = f
                 .fix
                 .iter()
-                .map(|(span, new)| json!({"range":range(text,*span),"newText":new}))
+                .map(|(span, new)| json!({"range":lines.range(*span),"newText":new}))
                 .collect();
             let edit = if self.versioned_edits {
                 json!({"documentChanges":[{"textDocument":{"uri":url,"version":doc.version},"edits":edits}]})
@@ -73,7 +74,7 @@ impl Server {
                 json!({"changes":{(url):edits}})
             };
             actions.push(json!({"title":title(&f, text),"kind":"quickfix",
-                "diagnostics":[diagnostic(text,&f)],"isPreferred":true,"edit":edit}));
+                "diagnostics":[diagnostic(&lines,&f)],"isPreferred":true,"edit":edit}));
         }
         Some(Value::Array(actions))
     }
@@ -96,6 +97,7 @@ impl Server {
         let old: Vec<&str> = text.split_inclusive('\n').collect();
         let formatted: Vec<&str> = new.split_inclusive('\n').collect();
         let mut edits = vec![];
+        let lines = Positions::new(text);
         let mut edit = |a: usize, b: usize, new: String| {
             let start: usize = old[..a].iter().map(|l| l.len()).sum();
             let end: usize = start + old[a..b].iter().map(|l| l.len()).sum::<usize>();
@@ -104,7 +106,7 @@ impl Server {
                 start,
                 end,
             };
-            edits.push(json!({"range":range(text,span),"newText":new}));
+            edits.push(json!({"range":lines.range(span),"newText":new}));
         };
         for (a, b, c, d) in changed_lines(&old, &formatted) {
             // Old lines a..b become new lines c..d. A run that keeps its

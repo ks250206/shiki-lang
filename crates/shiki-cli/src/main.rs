@@ -1323,11 +1323,7 @@ fn excerpts() -> bool {
 /// The lines that follow `file:line:column: severity[CODE]: message` when
 /// excerpts are on: the source line and carets under the span (to the end
 /// of the line when the span continues).
-pub(crate) fn excerpt(source: &str, span: Span) -> String {
-    excerpt_in(&Lines::new(source), span)
-}
-
-fn excerpt_in(lines: &Lines<'_>, span: Span) -> String {
+pub(crate) fn excerpt_in(lines: &Lines<'_>, span: Span) -> String {
     if !excerpts() || span.start > lines.text.len() || span.is_synthetic() {
         return String::new();
     }

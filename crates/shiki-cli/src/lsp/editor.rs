@@ -187,6 +187,7 @@ impl Server {
         let mut new = String::new();
         let mut previous = 0;
         let mut shifts = vec![(0, 0)];
+        let lines = Positions::new(text);
         for site in &sites {
             if site.file != 0 {
                 return Err(format!("'{name}' is used in another file"));
@@ -195,7 +196,7 @@ impl Server {
             new.push_str(replacement);
             previous = site.end;
             shifts.push((previous, new.len()));
-            edits.push(json!({"range":range(text,*site),"newText":replacement}));
+            edits.push(json!({"range":lines.range(*site),"newText":replacement}));
         }
         new.push_str(&text[previous..]);
         let map = |pos| {
@@ -263,10 +264,11 @@ pub(super) fn hints(text: &str, checked: &Checked<'_>, requested: &Value) -> Opt
     let end = offset(text, &requested["end"])?;
     let tokens = tokens(text)?;
     let mut hints = vec![];
+    let lines = Positions::new(text);
     let mut hint = |name: Token| {
         if let Some(ty) = checked.type_at(name.span) {
             hints.push(
-                json!({"kind":1,"position":position(text,name.span.end),"label":format!(": {ty}")}),
+                json!({"kind":1,"position":lines.position(name.span.end),"label":format!(": {ty}")}),
             );
         }
     };
