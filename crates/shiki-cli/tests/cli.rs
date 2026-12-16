@@ -788,4 +788,317 @@ fn check_with_a_policy_validates_database_calls() {
     );
     // Without the policy the program checks as before.
     assert!(shiki(&["check", file]).status.success());
+
+    // `--all --policy` must not silently ignore the policy and must report
+    // every database mismatch (as well as invalid policies).
+    let multi = dir.path().join("multi.shiki");
+    fs::write(
+        &multi,
+        concat!(
+            "struct User { id: Int, name: String }\n",
+            "async fn main() -> Result[Unit, String] effects { Async, Database } {\n",
+            "  let _a: Array[User] = await Db.query(\"app\", \"user_by_id\", (7, 8))?\n",
+            "  let _b: Array[User] = await Db.query(\"app\", \"missing_stmt\", 1)?\n",
+            "  Ok(())\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    let multi_str = multi.to_str().unwrap();
+    let out = shiki(&["check", multi_str, "--all", "--policy", policy]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("takes 1 parameter, but the call passes 2")
+            && stderr.contains("statement 'missing_stmt' is not approved for database 'app'"),
+        "expected both SHK-I006 diagnostics from --all --policy, got:\n{stderr}"
+    );
+    let missing_policy = dir.path().join("nope.json");
+    let out = shiki(&[
+        "check",
+        multi_str,
+        "--all",
+        "--policy",
+        missing_policy.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("error[SHK-I005]"), "{stderr}");
+
+    // `--all --policy --format json` emits every SHK-I006 as a JSON line.
+    let out = shiki(&[
+        "check", multi_str, "--all", "--policy", policy, "--format", "json",
+    ]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<serde_json::Value> = stderr
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{stderr}");
+    assert!(lines.iter().all(|v| v["code"] == "SHK-I006"), "{stderr}");
+
+    // Missing/invalid policy + type error reports both SHK-I005 and the type error.
+    let bad = dir.path().join("bad.shiki");
+    fs::write(&bad, "fn main() { let x: Int = \"oops\" }\n").unwrap();
+    let out = shiki(&[
+        "check",
+        bad.to_str().unwrap(),
+        "--all",
+        "--policy",
+        missing_policy.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("error[SHK-I005]") && stderr.contains("error[SHK-T001]"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn runtime_trap_reports_backtrace_when_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("trace.shiki");
+    fs::write(
+        &file,
+        concat!(
+            "fn boom(x: Int) -> Int {\n",
+            "  100 / x\n",
+            "}\n",
+            "fn middle(n: Int) -> Int {\n",
+            "  let f = fn(k: Int) -> Int { boom(k) }\n",
+            "  f(n)\n",
+            "}\n",
+            "fn main() effects { Console } {\n",
+            "  println(middle(0))\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    let file_str = file.to_str().unwrap();
+
+    // Piped default stays single-line (cross-target compatible).
+    let piped = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .args(["run", file_str])
+        .output()
+        .unwrap();
+    assert!(!piped.status.success());
+    let piped_err = String::from_utf8_lossy(&piped.stderr);
+    assert!(!piped_err.contains("stack backtrace:"), "{piped_err}");
+
+    // SHIKI_BACKTRACE=1 emits frames from innermost trap to main.
+    let traced = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .env("SHIKI_BACKTRACE", "1")
+        .args(["run", file_str])
+        .output()
+        .unwrap();
+    assert!(!traced.status.success());
+    let traced_err = String::from_utf8_lossy(&traced.stderr);
+    assert!(
+        traced_err.contains("stack backtrace:\n")
+            && traced_err.contains("0: boom at ")
+            && traced_err.contains("1: <closure> at ")
+            && traced_err.contains("2: middle at ")
+            && traced_err.contains("3: main at "),
+        "{traced_err}"
+    );
+
+    // JSON mode with SHIKI_BACKTRACE=1 includes structured backtrace frames.
+    let traced_json = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .env("SHIKI_BACKTRACE", "1")
+        .args(["run", file_str, "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(!traced_json.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&traced_json.stderr).unwrap();
+    assert_eq!(v["code"], "SHK-R002");
+    let frames = v["backtrace"].as_array().expect("backtrace array");
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames[0]["function"], "boom");
+    assert_eq!(frames[1]["function"], "<closure>");
+    assert_eq!(frames[2]["function"], "middle");
+    assert_eq!(frames[3]["function"], "main");
+
+    // Deep recursion caps the backtrace and reports omitted frame count.
+    let rec = dir.path().join("rec.shiki");
+    fs::write(
+        &rec,
+        "fn rec(n: Int) -> Int { rec(n + 1) }\nfn main() { let _ = rec(0) }\n",
+    )
+    .unwrap();
+    let rec_out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .env("SHIKI_BACKTRACE", "1")
+        .args(["run", rec.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!rec_out.status.success());
+    let rec_err = String::from_utf8_lossy(&rec_out.stderr);
+    assert!(
+        rec_err.contains("error[SHK-R005]") && rec_err.contains("more frame(s) omitted"),
+        "{rec_err}"
+    );
+
+    // Method & associated-const frames keep their owner name (`Sq.area`, `Sq.MAX`).
+    let method_file = dir.path().join("methods.shiki");
+    fs::write(
+        &method_file,
+        concat!(
+            "trait Lim { const MAX: Int }\n",
+            "struct Sq { side: Int }\n",
+            "impl Lim for Sq { const MAX: Int = 1 / 0 }\n",
+            "impl Sq { fn area(self: Self) -> Int { Sq.MAX } }\n",
+            "fn main() effects { Console } { println(Sq { side: 2 }.area()) }\n",
+        ),
+    )
+    .unwrap();
+    let method_out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .env("SHIKI_BACKTRACE", "1")
+        .args(["run", method_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!method_out.status.success());
+    let method_err = String::from_utf8_lossy(&method_out.stderr);
+    assert!(
+        method_err.contains("0: Sq.MAX at ")
+            && method_err.contains("1: Sq.area at ")
+            && method_err.contains("2: main at "),
+        "{method_err}"
+    );
+
+    // Dependency package frames keep their dependency alias + module + function name.
+    let dep_root = dir.path().join("dep");
+    fs::create_dir_all(dep_root.join("src")).unwrap();
+    fs::write(
+        dep_root.join("shiki.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dep_root.join("src/inner.shiki"),
+        "pub fn boom(n: Int) -> Int { 1 / n }\n",
+    )
+    .unwrap();
+    fs::write(
+        dep_root.join("src/lib.shiki"),
+        "import inner\npub fn run_it(n: Int) -> Int { inner.boom(n) }\n",
+    )
+    .unwrap();
+    let app_root = dir.path().join("app");
+    fs::create_dir_all(app_root.join("src")).unwrap();
+    fs::write(
+        app_root.join("shiki.toml"),
+        format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep = {{ path = \"{}\" }}\n",
+            dep_root.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app_root.join("src/main.shiki"),
+        "import dep\nfn main() effects { Console } { println(dep.run_it(0)) }\n",
+    )
+    .unwrap();
+    let dep_out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .env("SHIKI_BACKTRACE", "1")
+        .args(["run", app_root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!dep_out.status.success());
+    let dep_err = String::from_utf8_lossy(&dep_out.stderr);
+    assert!(
+        dep_err.contains("0: dep.inner.boom at ")
+            && dep_err.contains("1: dep.run_it at ")
+            && dep_err.contains("2: main at "),
+        "{dep_err}"
+    );
+
+    // `shiki test` also prints backtraces when SHIKI_BACKTRACE=1.
+    let test_file = dir.path().join("bt_test.shiki");
+    fs::write(
+        &test_file,
+        "fn helper(n: Int) -> Int { 10 / n }\n@test fn bt() { let _ = helper(0) }\n",
+    )
+    .unwrap();
+    let test_out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .env("SHIKI_BACKTRACE", "1")
+        .args(["test", test_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!test_out.status.success());
+    let test_err = String::from_utf8_lossy(&test_out.stderr);
+    assert!(
+        test_err.contains("stack backtrace:\n") && test_err.contains("0: helper at "),
+        "{test_err}"
+    );
+
+    // `shiki doc` lists associated constants under constants, not functions.
+    let doc_file = dir.path().join("assoc_doc.shiki");
+    fs::write(
+        &doc_file,
+        concat!(
+            "pub trait Lim { const MAX: Int }\n",
+            "pub struct Counter {}\n",
+            "impl Counter { pub const ZERO: Int = 0 }\n",
+            "impl Lim for Counter { const MAX: Int = 100 }\n",
+        ),
+    )
+    .unwrap();
+    let doc_out = shiki(&["doc", doc_file.to_str().unwrap(), "--format", "json"]);
+    assert!(
+        doc_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    let const_names: Vec<&str> = doc_json["constants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        const_names.contains(&"Counter.ZERO") && const_names.contains(&"Counter.MAX"),
+        "{doc_json}"
+    );
+    assert!(
+        doc_json["functions"].as_array().unwrap().is_empty(),
+        "{doc_json}"
+    );
+    let zero_sig = doc_json["constants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Counter.ZERO")
+        .unwrap()["signature"]
+        .as_str()
+        .unwrap();
+    assert_eq!(zero_sig, "pub const ZERO: Int");
+
+    // Blanket impl whose bound trait has no implementers still builds cleanly on JS.
+    let bljs = dir.path().join("bljs.shiki");
+    fs::write(
+        &bljs,
+        concat!(
+            "trait Show2 { fn show2(self: Self) -> String }\n",
+            "trait Banner { fn banner(self: Self) -> String }\n",
+            "impl[T: Show2] Banner for T { fn banner(self: Self) -> String { \"[\" + self.show2() + \"]\" } }\n",
+            "fn main() effects { Console } { println(\"ok\") }\n",
+        ),
+    )
+    .unwrap();
+    let js_out = dir.path().join("bljs.mjs");
+    let js_build = shiki(&[
+        "build",
+        bljs.to_str().unwrap(),
+        "--target",
+        "js",
+        "-o",
+        js_out.to_str().unwrap(),
+    ]);
+    assert!(
+        js_build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&js_build.stderr)
+    );
 }

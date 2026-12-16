@@ -2468,6 +2468,13 @@ impl Lower<'_> {
             self.use_method(&id, e.span);
             return Ok(Some((id, format!("{receiver}{values}"))));
         }
+        // A blanket trait impl covers every matching type with one function.
+        if shiki_interpreter::is_qualified(op)
+            && let Some(id) = self.methods.get(&("*", op)).cloned()
+        {
+            self.use_method(&id, e.span);
+            return Ok(Some((id, format!("{receiver}{values}"))));
+        }
         // A source trait implemented for a built-in type (ADR 0174).
         if shiki_interpreter::is_qualified(op)
             && let Some(owner) = ty.and_then(|t| self.checked.trait_owner(t))
@@ -2525,6 +2532,9 @@ impl Lower<'_> {
     }
 
     fn job(&mut self, e: &Expr) -> Fallible<String> {
+        if let Some(replacement) = self.checked.rewrite(e) {
+            return self.job(replacement);
+        }
         if let Some((function, values)) = self.async_method(e)? {
             return Ok(format!("[{function}, [{values}]]"));
         }
@@ -2578,6 +2588,9 @@ impl Lower<'_> {
     }
 
     fn task(&mut self, e: &Expr) -> Fallible<String> {
+        if let Some(replacement) = self.checked.rewrite(e) {
+            return self.task(replacement);
+        }
         let pos = site(e.span);
         let mark = self.temps.len();
         let direct = matches!(&e.kind, ExprKind::Call(n, _) if !matches!(
@@ -2776,6 +2789,13 @@ impl Lower<'_> {
             self.use_method(&id, span);
             return Ok(self.handed(span, format!("{id}($ctx, {v}, {args})")));
         }
+        // A blanket trait impl covers every matching type with one function.
+        if shiki_interpreter::is_qualified(op)
+            && let Some(id) = self.methods.get(&("*", op)).cloned()
+        {
+            self.use_method(&id, span);
+            return Ok(self.handed(span, format!("{id}($ctx, {v}, {args})")));
+        }
         // Calls through trait bounds and trait objects (ADR 0080) retain the
         // runtime owner. Build the dispatch table in stable order and use
         // compiler-generated IDs.
@@ -2819,9 +2839,16 @@ impl Lower<'_> {
                     }
                 }
             }
-            // Without an implementation no trait object can exist, so an
-            // empty table is never consulted.
-            if !cases.is_empty() || object.is_some() {
+            // Without an implementation no trait object or bounded call can
+            // reach this dispatch at runtime, so an empty table is never
+            // consulted.
+            let source_method = shiki_interpreter::is_qualified(op)
+                || self.program.traits.iter().any(|t| {
+                    t.methods.iter().any(|m| {
+                        m.name.text == op && m.params.first().is_some_and(|(n, _)| n.text == "self")
+                    })
+                });
+            if !cases.is_empty() || object.is_some() || source_method {
                 let fields = cases
                     .iter()
                     .map(|(key, id)| format!("[{}]: {id}", quote(key)))

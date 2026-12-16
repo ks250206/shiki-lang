@@ -341,6 +341,7 @@ fn print_failure(case: &TestCase, failure: &Failure, sources: &[(String, String)
     let (path, source) = &sources[d.span.file];
     if json {
         let mut value = super::located_json(path, source, d);
+        super::attach_backtrace_json(&mut value, path, source, Some(sources), d);
         value["test"] = json!(case.name);
         if let Some(i) = case.case {
             value["case"] = json!(i);
@@ -358,6 +359,7 @@ fn print_failure(case: &TestCase, failure: &Failure, sources: &[(String, String)
     }
     let (line, column) = super::line_column(source, d.span.start);
     eprintln!("{path}:{line}:{column}: error[{}]: {}", d.code, d.message);
+    super::print_backtrace_text(path, source, Some(sources), d);
     for line in &failure.diff {
         if line.is_empty() {
             eprintln!();

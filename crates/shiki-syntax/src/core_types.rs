@@ -17,11 +17,30 @@ impl Span {
     }
 }
 
+/// A single call frame captured when a runtime trap unwinds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackFrame {
+    pub function: String,
+    pub span: Span,
+}
+
+/// Boxed backtrace stored on a runtime trap diagnostic so `Fallible<T>` stays
+/// compact on deeply recursive parser and evaluator stacks.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Backtrace {
+    pub frames: Vec<StackFrame>,
+    pub omitted: usize,
+}
+
+/// Maximum number of stack frames stored on a runtime trap diagnostic.
+pub const MAX_BACKTRACE_FRAMES: usize = 32;
+
 #[derive(Debug)]
 pub struct Diagnostic {
     pub code: &'static str,
     pub span: Span,
     pub message: String,
+    pub backtrace: Option<Box<Backtrace>>,
 }
 impl Diagnostic {
     pub fn new(code: &'static str, span: Span, message: impl Into<String>) -> Self {
@@ -29,6 +48,19 @@ impl Diagnostic {
             code,
             span,
             message: message.into(),
+            backtrace: None,
+        }
+    }
+
+    pub fn push_frame(&mut self, function: impl Into<String>, span: Span) {
+        let bt = self.backtrace.get_or_insert_with(Default::default);
+        if bt.frames.len() < MAX_BACKTRACE_FRAMES {
+            bt.frames.push(StackFrame {
+                function: function.into(),
+                span,
+            });
+        } else {
+            bt.omitted += 1;
         }
     }
 }

@@ -12,6 +12,16 @@ const OPERATIONS: [&str; 4] = ["Db.query", "Db.execute", "Db.query_in", "Db.exec
 impl Policy {
     /// Check the program's database calls against this policy (ADR 0210).
     pub fn check_databases(&self, checked: &Checked<'_>) -> Fallible<()> {
+        match self.check_databases_all(checked).into_iter().next() {
+            Some(d) => Err(d),
+            None => Ok(()),
+        }
+    }
+
+    /// Check every database call in the program against this policy,
+    /// returning all `SHK-I006` diagnostics in source order (used by
+    /// `shiki check --all --policy`).
+    pub fn check_databases_all(&self, checked: &Checked<'_>) -> Vec<Diagnostic> {
         let globals = &checked.globals;
         let mut bodies: Vec<&Expr> = globals
             .functions
@@ -31,10 +41,13 @@ impl Policy {
         }
         calls.sort_by_key(|e| (e.span.file, e.span.start));
         calls.dedup_by_key(|e| e.span);
+        let mut errors = Vec::new();
         for call in calls {
-            self.check_call(checked, call)?;
+            if let Err(d) = self.check_call(checked, call) {
+                errors.push(d);
+            }
         }
-        Ok(())
+        errors
     }
 
     fn check_call(&self, checked: &Checked<'_>, call: &Expr) -> Fallible<()> {

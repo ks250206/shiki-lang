@@ -53,7 +53,7 @@ Ok((1, "a: b"))
 - 検査器は、型引数を持たない関数とメソッドから総称関数の呼び出しを辿り、変換されうる具体的な型をすべて列挙して、記述子ごとに形を作る。実行時は記述子で形の表を引く。表は名前付きの形（[ADR 0205](0205-recursive-and-pretty-data.md) の再帰型と共有する）として、インタープリター・ネイティブ・WASM は Rust の `codec.rs` に、JavaScript は `codecNamedShape` に置く。どの実行先も同じ形で変換するので、出力と誤りの文言は同じである。
 - 総称関数を関数値として渡す場合（`apply(decode)`）や、総称関数の中のクロージャー（`fn(s: String) { decode[T](s) }`）も同じ記述子を使う。
 - 自分自身を大きくなる型引数で呼ぶ総称関数（`f[T]` が `f[Array[T]]` を呼ぶ）は具体的な型が無限になる。形の大きさの上限（`recursive or excessively large data schema`）か、辿る深さの上限 64（`generic conversions here instantiate too many types: a generic function that calls itself with a growing type argument cannot convert data (ADR 0204)`）のどちらか先に達した方の `SHK-T011` で止める。
-- 非同期関数は隠れた引数を受け取らないので、非同期の総称関数の中の変換は従来どおり拒否する（「only a synchronous generic function with the bound T: Codec receives」）。
+- `async fn` の総称関数も同様に `T: Codec` で型記述子を受け取り、本体および内部のクロージャーから変換できる。メソッド固有の型引数や `impl` の型引数は隠れた引数を受け取らないため、従来どおり拒否する（「only a top-level generic function with the bound T: Codec receives」）。
 
 ## 互換性
 

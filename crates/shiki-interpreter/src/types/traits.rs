@@ -44,8 +44,8 @@ pub(crate) const OPERATOR_TRAITS: &[(&str, &str, &str)] = &[
 pub(crate) const WITNESSED: &str = "@witnessed:";
 
 /// Prefix of an operator-trait obligation of an async function, which takes
-/// no witness (ADR 0149): it differs from a plain bound only in its
-/// diagnostic for a fixed-width integer.
+/// no witness for operator bounds (ADR 0163): it differs from a plain bound
+/// only in its diagnostic for a fixed-width integer.
 pub(crate) const ASYNC_BOUND: &str = "@async:";
 
 /// The trait of an obligation, without its witness prefix.
@@ -256,6 +256,8 @@ impl Interface {
             standard: true,
             items: items.iter().map(|s| (*s).to_owned()).collect(),
             public: true,
+            pkg_visible: false,
+            span: Span::default(),
             module: 0,
             methods: methods
                 .into_iter()
@@ -547,17 +549,25 @@ impl Globals<'_> {
     /// its operators (ADR 0163): `Default`, `Parse`, or a source trait that
     /// may declare an associated function itself or through a supertrait.
     pub(crate) fn static_bound(&self, bound: &str) -> bool {
-        match self.traits.get(bound) {
-            Some(t) if t.standard => shiki_syntax::STATIC_BOUNDS.contains(&bound),
+        let base = bound.split_once('#').map_or(bound, |(b, _)| b);
+        match self.traits.get(base) {
+            Some(t) if t.standard => shiki_syntax::STATIC_BOUNDS.contains(&base),
             Some(t) => {
                 t.methods.values().any(|m| !m.receiver)
-                    || self.supertraits.get(bound).is_some_and(|s| !s.is_empty())
+                    || self.supertraits.get(base).is_some_and(|s| !s.is_empty())
             }
             None => true,
         }
     }
 
     pub(crate) fn builtin_item(&self, owner: &Ty, interface: &str, item: &str) -> Option<Ty> {
+        if let Some(src_desc) = interface.strip_prefix("TryFrom#")
+            && item == "Error"
+            && self.standard("TryFrom")
+            && builtin_conversion_from_desc(src_desc, owner, true)
+        {
+            return Some(Ty::String);
+        }
         // `U8.Output` is `U8`; whether the bound holds is the obligation's
         // question, which depends on the witness (ADR 0163).
         if item == "Output" && self.standard(interface) && fixed_operator(owner, interface) {
@@ -642,18 +652,44 @@ fn mentions_param(ty: &Ty) -> bool {
 
 impl<'a> Globals<'a> {
     fn mentions_local(&self, ty: &Ty, span: Span) -> bool {
-        let mut found = false;
-        ty.substitute(&mut |t| {
-            if let Ty::Named(n, _) = t {
-                found |= self.owns(n, span);
+        match ty {
+            Ty::Named(n, args) => {
+                (n != TUPLE && self.owns(n, span))
+                    || args.iter().any(|a| self.mentions_local(a, span))
             }
-            None
-        });
-        // substitute() does not visit nominal types themselves.
-        if let Ty::Named(n, args) = ty {
-            found |= self.owns(n, span) || args.iter().any(|a| self.mentions_local(a, span));
+            Ty::Array(t)
+            | Ty::Option(t)
+            | Ty::Set(t)
+            | Ty::EnumSet(t)
+            | Ty::Deque(t)
+            | Ty::BinaryHeap(t)
+            | Ty::Soa(t)
+            | Ty::Iterator(t)
+            | Ty::Shared(_, t) => self.mentions_local(t, span),
+            Ty::Map(k, v) | Ty::EnumMap(k, v) | Ty::Result(k, v) => {
+                self.mentions_local(k, span) || self.mentions_local(v, span)
+            }
+            Ty::Sized(t, dims) => {
+                self.mentions_local(t, span) || dims.iter().any(|d| self.mentions_local(d, span))
+            }
+            Ty::Function(params, ret, _) => {
+                params.iter().any(|p| self.mentions_local(p, span))
+                    || self.mentions_local(ret, span)
+            }
+            _ => false,
         }
-        found
+    }
+
+    /// Whether the module containing `span` is permitted by the orphan rule
+    /// to write `impl From[source] for target`.
+    pub(crate) fn can_implement_from(&self, source: &Ty, target: &Ty, span: Span) -> bool {
+        if descriptor(source).is_none() || mentions_param(source) {
+            return false;
+        }
+        match target {
+            Ty::Named(n, _) if n != TUPLE => self.owns(n, span),
+            _ => builtin_owner(target).is_some() && self.mentions_local(source, span),
+        }
     }
 
     /// The key of an impl's target in the method and implementation tables:
@@ -876,11 +912,14 @@ impl<'a> Globals<'a> {
                 })?)
             };
         if builtin.is_some() {
-            if !matches!(name, "Add" | "Sub" | "Mul" | "Div" | "Rem") {
+            if !matches!(
+                name,
+                "Add" | "Sub" | "Mul" | "Div" | "Rem" | "From" | "TryFrom"
+            ) {
                 return Err(trait_error(
                     &i.target,
                     format!(
-                        "only binary operator traits (Add, Sub, Mul, Div, Rem) can be implemented for the built-in type {}, with a type of this module as the argument; {name} is a standard trait, so declare a trait in this module and implement that instead (orphan rule, ADR 0174)",
+                        "only binary operator and conversion traits (Add, Sub, Mul, Div, Rem, From, TryFrom) can be implemented for the built-in type {}, with a type of this module as the argument; {name} is a standard trait, so declare a trait in this module and implement that instead (orphan rule, ADR 0174)",
                         display_name(target)
                     ),
                 ));
@@ -889,7 +928,7 @@ impl<'a> Globals<'a> {
                 return Err(trait_error(
                     &i.target,
                     format!(
-                        "an impl for the built-in type {} needs a trait argument defined in this module, as in impl Mul[Vec2] for F64",
+                        "an impl for the built-in type {} needs a trait argument defined in this module, as in impl Mul[Vec2] for F64 or impl From[MyError] for String",
                         display_name(target)
                     ),
                 ));
@@ -1324,6 +1363,18 @@ pub(crate) fn builtin_conversion(from: &Ty, to: &Ty, fallible: bool) -> bool {
         (Ty::Fixed(a), Ty::Fixed(b), true) => a != b,
         _ => false,
     }
+}
+
+/// Like [`builtin_conversion`], but takes the descriptor of the source type.
+pub(crate) fn builtin_conversion_from_desc(src_desc: &str, to: &Ty, fallible: bool) -> bool {
+    let from = match src_desc {
+        "Int" => Ty::Int,
+        "Char" => Ty::Char,
+        _ if let Some(w) = Width::named(src_desc) => Ty::Fixed(w),
+        _ if let Some(d) = Dtype::named(src_desc) => Ty::Narrow(d),
+        _ => return false,
+    };
+    builtin_conversion(&from, to, fallible)
 }
 
 impl Globals<'_> {

@@ -436,6 +436,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         aliases: Default::default(),
         contextual_records,
         meta: Default::default(),
+        package_visible: Default::default(),
         inspect: recover,
         deferred: false,
         macro_names: vec![],
@@ -827,8 +828,8 @@ fn declarations(
             // `@no_alloc` precedes `pub fn` or `fn` (ADR 0106).
             let no_alloc = p.no_alloc_attribute()?;
             let (test, testing) = p.test_attributes(&[])?;
-            let public = p.eat("pub");
-            if public && p.at("import") {
+            let (public, pkg) = p.visibility()?;
+            if (public || pkg) && p.at("import") {
                 return p.error("imports must come before other declarations");
             }
             // `ghost` and `lemma` are reserved in Edition 2026, so no existing
@@ -870,6 +871,9 @@ fn declarations(
                         "async fn requires the Async effect",
                     ));
                 }
+                if pkg {
+                    p.package_visible.insert(f.name.span);
+                }
                 functions.push(f);
                 p.finish(mark, "Function")?;
             } else if !test && p.eat("extern") {
@@ -878,12 +882,18 @@ fn declarations(
                 p.expect("fn")?;
                 let mut name = p.name()?;
                 name.public = public;
+                if pkg {
+                    p.package_visible.insert(name.span);
+                }
                 let declaration = p.prototype(name)?;
                 functions.push(c_import(declaration)?);
                 p.finish(mark, "CImport")?;
             } else if !test && p.eat("effect") {
                 let mut name = p.name()?;
                 name.public = public;
+                if pkg {
+                    p.package_visible.insert(name.span);
+                }
                 if !name.text.starts_with(char::is_uppercase)
                     || EFFECTS.contains(&name.text.as_str())
                 {
@@ -906,6 +916,9 @@ fn declarations(
             } else if !test && p.eat("macro") {
                 let mut name = p.name()?;
                 name.public = public;
+                if pkg {
+                    p.package_visible.insert(name.span);
+                }
                 if p.selected_names.contains_key(&name.text) {
                     return Err(Diagnostic::new(
                         "SHK-N002",
@@ -922,16 +935,26 @@ fn declarations(
                     .extend(signature.params.iter().map(|(n, _)| n.text.clone()));
                 let body = p.block()?;
                 p.locals.truncate(base);
+                let visibility = if public {
+                    crate::Visibility::Public
+                } else if pkg {
+                    crate::Visibility::Package
+                } else {
+                    crate::Visibility::Private
+                };
                 if !p.deferred {
-                    p.meta.define(signature, &body)?;
+                    p.meta.define(signature, visibility, &body)?;
                 }
                 p.finish(mark, "Macro")?;
-            } else if !test && !public && (p.at("theorem") || p.at("axiom")) {
+            } else if !test && !public && !pkg && (p.at("theorem") || p.at("axiom")) {
                 proofs.push(p.theorem()?);
                 p.finish(mark, "Theorem")?;
             } else if !test && p.eat("type") {
                 let mut name = p.name()?;
                 name.public = public;
+                if pkg {
+                    p.package_visible.insert(name.span);
+                }
                 let generics = p.type_parameters()?;
                 p.expect("=")?;
                 let target = p.ty()?;
@@ -965,6 +988,13 @@ fn declarations(
                 };
                 let has_invariant = predicate.is_some();
                 let (record, constructor, getter) = newtype(name, base, predicate);
+                if pkg {
+                    p.package_visible.insert(record.name.span);
+                    p.package_visible.insert(constructor.name.span);
+                    for m in &getter.methods {
+                        p.package_visible.insert(m.name.span);
+                    }
+                }
                 // A derived trait of a newtype delegates to its wrapped value,
                 // the single `@inner` field (#246).
                 if !derives.is_empty() {
@@ -988,6 +1018,9 @@ fn declarations(
                 p.expect("struct")?;
                 let mut name = p.name()?;
                 name.public = public;
+                if pkg {
+                    p.package_visible.insert(name.span);
+                }
                 let mut struct_bounds = vec![];
                 let generics = p.generic_parameters(&mut struct_bounds)?;
                 // `struct P(Int, Int)` names its fields `0`, `1`, ... and
@@ -1028,6 +1061,9 @@ fn declarations(
                             // struct name do not include its fields.
                             span: ty.span().unwrap_or(name.span),
                         };
+                        if pkg {
+                            p.package_visible.insert(field.span);
+                        }
                         fields.push((field, ty.clone()));
                         field_bits.push(None);
                     }
@@ -1037,7 +1073,7 @@ fn declarations(
                         help: p.documentation(),
                         ..Default::default()
                     };
-                    let mut public = p.eat("pub");
+                    let (mut public, mut field_pkg) = p.visibility()?;
                     let mut annotated = false;
                     let mut alias = None;
                     let mut json: Option<JsonAttrs> = None;
@@ -1120,7 +1156,9 @@ fn declarations(
                                 });
                             }
                         }
-                        public = public || p.eat("pub");
+                        let (p2, k2) = p.visibility()?;
+                        public = public || p2;
+                        field_pkg = field_pkg || k2;
                     }
                     let (mut field, ty) = p.parameter()?;
                     // A bitfield is built only by its checked conversions
@@ -1156,6 +1194,9 @@ fn declarations(
                         serde_fields.insert(field.text.clone(), attrs);
                     }
                     field.public = public;
+                    if field_pkg {
+                        p.package_visible.insert(field.span);
+                    }
                     fields.push((field, ty));
                     field_bits.push(bits);
                     if !p.separators() && !p.at("}") {
@@ -1243,6 +1284,9 @@ fn declarations(
                 p.expect("enum")?;
                 let mut name = p.name()?;
                 name.public = public;
+                if pkg {
+                    p.package_visible.insert(name.span);
+                }
                 let generics = p.type_parameters()?;
                 p.open_block()?;
                 let owner = name.clone();
@@ -1264,6 +1308,9 @@ fn declarations(
                     }
                     let mut name = p.name()?;
                     name.public = public;
+                    if pkg {
+                        p.package_visible.insert(name.span);
+                    }
                     let tag = name.text.clone();
                     // A name shared with another enum of this file is keyed
                     // `Enum@Tag` (#183); values display only the tag.
@@ -1283,6 +1330,9 @@ fn declarations(
                         let fields = p.members(|p| {
                             let mut field = p.name()?;
                             field.public = public;
+                            if pkg {
+                                p.package_visible.insert(field.span);
+                            }
                             p.expect(":")?;
                             Ok((field, p.ty()?))
                         })?;
@@ -1352,6 +1402,9 @@ fn declarations(
             } else if !test && !ghost && p.eat("const") {
                 let mut name = p.name()?;
                 name.public = public;
+                if pkg {
+                    p.package_visible.insert(name.span);
+                }
                 if !name.text.starts_with(char::is_uppercase) {
                     return Err(Diagnostic::new(
                         "SHK-P001",
@@ -1371,6 +1424,9 @@ fn declarations(
             } else if !test && p.eat("trait") {
                 let mut name = p.name()?;
                 name.public = public;
+                if pkg {
+                    p.package_visible.insert(name.span);
+                }
                 let interface = name.clone();
                 // `trait Conv[T]` (ADR 0161). Its parameters take no bounds.
                 let mut trait_bounds = vec![];
@@ -1405,6 +1461,24 @@ fn declarations(
                 p.trait_members(|p| {
                     if p.eat("type") {
                         associated.push(p.name()?);
+                    } else if p.eat("const") {
+                        let mark = p.mark();
+                        let cname = p.name()?;
+                        p.const_colon(&cname)?;
+                        let ty = p.ty()?;
+                        methods.push(Prototype {
+                            name: Name {
+                                text: format!("@const#{}", cname.text),
+                                ..cname
+                            },
+                            no_alloc: false,
+                            asynchronous: false,
+                            generics: vec![],
+                            params: vec![],
+                            result: Some(ty),
+                            effects: EffectRow::default(),
+                        });
+                        p.finish(mark, "AssociatedConst")?;
                     } else {
                         let mark = p.mark();
                         let no_alloc = p.no_alloc_attribute()?;
@@ -1525,7 +1599,7 @@ fn declarations(
                     defaults,
                 });
                 p.finish(mark, "Trait")?;
-            } else if !test && !public && p.eat("impl") {
+            } else if !test && !public && !pkg && p.eat("impl") {
                 let mut bounds = vec![];
                 let generics = p.generic_parameters(&mut bounds)?;
                 let first = p.path()?;
@@ -1598,11 +1672,28 @@ fn declarations(
                     }
                     (None, vec![], first, arguments)
                 };
-                if !generics
-                    .iter()
-                    .map(|n| &n.text)
-                    .eq(arguments.iter().map(|n| &n.text))
+                let blanket = interface.is_some()
+                    && generics.len() == 1
+                    && !generics[0].constant
+                    && arguments.is_empty()
+                    && target.text == generics[0].name.text;
+                if !blanket
+                    && !generics
+                        .iter()
+                        .map(|n| &n.text)
+                        .eq(arguments.iter().map(|n| &n.text))
                 {
+                    if generics.iter().any(|g| g.name.text == target.text) && !arguments.is_empty()
+                    {
+                        return Err(Diagnostic::new(
+                            "SHK-T007",
+                            target.span,
+                            format!(
+                                "type parameter '{}' cannot take type arguments",
+                                target.text
+                            ),
+                        ));
+                    }
                     // `impl Display for Box[Int]` (#215): a trait impl
                     // covers every instance of its target.
                     if let Some(interface) = &interface
@@ -1660,7 +1751,11 @@ fn declarations(
                 }
                 p.self_type = Some((
                     target.text.clone(),
-                    specialized.clone().unwrap_or_else(|| param_types(&generics)),
+                    if blanket {
+                        vec![]
+                    } else {
+                        specialized.clone().unwrap_or_else(|| param_types(&generics))
+                    },
                 ));
                 p.open_block()?;
                 let mut methods = vec![];
@@ -1678,11 +1773,74 @@ fn declarations(
                         continue;
                     }
                     let no_alloc = p.no_alloc_attribute()?;
-                    let public = p.eat("pub");
+                    let (public, member_pkg) = p.visibility()?;
+                    if member_pkg && interface.is_some() {
+                        return p.error(
+                            "a trait implementation member inherits the visibility of its trait; remove pub(pkg)",
+                        );
+                    }
+                    if !no_alloc && p.eat("const") {
+                        let mut cname = p.name()?;
+                        cname.public = public;
+                        if member_pkg {
+                            p.package_visible.insert(cname.span);
+                        }
+                        p.const_colon(&cname)?;
+                        let ty = p.ty()?;
+                        p.expect("=")?;
+                        let body = p.expr(0, true)?;
+                        let inherited = if specialized.is_some() {
+                            &[][..]
+                        } else {
+                            &generics[..]
+                        };
+                        let method = Function {
+                            name: Name {
+                                text: if interface.is_some() {
+                                    format!("@const#{}", cname.text)
+                                } else {
+                                    format!("{}@@const#{}", target.text, cname.text)
+                                },
+                                ..cname
+                            },
+                            test: false,
+                            testing: None,
+                            ghost: false,
+                            lemma: false,
+                            no_alloc: false,
+                            asynchronous: false,
+                            extern_c: false,
+                            generator: false,
+                            generics: inherited.to_vec(),
+                            equations: vec![],
+                            bounds: bounds.clone(),
+                            params: vec![],
+                            result: Some(ty),
+                            effects: EffectRow::default(),
+                            requires: vec![],
+                            ensures: vec![],
+                            decreases: None,
+                            body,
+                        };
+                        if interface.is_none() {
+                            p.hoisted.insert(method.name.text.clone());
+                            functions.push(method);
+                        } else {
+                            methods.push(method);
+                        }
+                        p.finish(mark, "AssociatedConst")?;
+                        if !p.separators() && !p.at("}") {
+                            return p.error("expected separator after associated constant");
+                        }
+                        continue;
+                    }
                     // `async fn` methods and associated functions (ADR 0200).
                     let asynchronous = p.eat("async");
                     p.expect("fn")?;
                     let mut method = p.function(false, public)?;
+                    if member_pkg {
+                        p.package_visible.insert(method.name.span);
+                    }
                     method.no_alloc = no_alloc;
                     method.asynchronous = asynchronous;
                     if asynchronous && !method.effects.labels.contains("Async") {
@@ -1845,6 +2003,8 @@ fn declarations(
         reexports: vec![],
         constant_arrays: std::mem::take(&mut p.constant_arrays),
         shadowed: vec![],
+        package_visible: std::mem::take(&mut p.package_visible),
+        file_packages: Default::default(),
     })
 }
 
@@ -1950,9 +2110,16 @@ fn resolve_constants(
             ));
         }
         table.insert(c.name.text.clone(), value.clone());
+        let vis = if c.name.public {
+            Visibility::Public
+        } else if p.package_visible.contains(&c.name.span) {
+            Visibility::Package
+        } else {
+            Visibility::Private
+        };
         p.meta
             .consts
-            .insert(c.name.text.clone(), (c.name.public, value.clone()));
+            .insert(c.name.text.clone(), (vis, value.clone()));
         consts.push(Const {
             name: c.name,
             ty: c.ty,
@@ -2111,6 +2278,7 @@ struct Parser<'a> {
     aliases: std::collections::HashSet<String>,
     contextual_records: std::collections::HashSet<&'a str>,
     meta: comptime::Context,
+    package_visible: std::collections::HashSet<Span>,
     inspect: bool,
     deferred: bool,
     macro_names: Vec<Name>,
@@ -2455,6 +2623,29 @@ impl<'a> Parser<'a> {
         }
         self.bump();
         true
+    }
+    /// Parse an optional `pub` or `pub(pkg)` visibility modifier.
+    /// Returns `(public, package_visible)`.
+    fn visibility(&mut self) -> Fallible<(bool, bool)> {
+        if !self.eat("pub") {
+            return Ok((false, false));
+        }
+        if self.eat("(") {
+            let scope = self.name()?;
+            if scope.text != "pkg" {
+                return Err(Diagnostic::new(
+                    "SHK-P001",
+                    scope.span,
+                    format!(
+                        "unsupported visibility 'pub({})'; use 'pub(pkg)' for package-internal visibility",
+                        scope.text
+                    ),
+                ));
+            }
+            self.expect(")")?;
+            return Ok((false, true));
+        }
+        Ok((true, false))
     }
     fn expect(&mut self, s: &str) -> Fallible<()> {
         if self.eat(s) {

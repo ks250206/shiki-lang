@@ -1206,6 +1206,26 @@ impl Docs {
             if !public {
                 continue;
             }
+            let name = &src[f.name.span.start..f.name.span.end];
+            let name = qualify(&match (owner, associated) {
+                (Some(target), _) => format!("{}.{name}", &src[target.start..target.end]),
+                (None, Some(owner)) => format!("{owner}.{name}"),
+                (None, None) => name.to_owned(),
+            });
+            let comments = doc_comment(src, f.name.span);
+            if f.name.text.starts_with("@const#") || f.name.text.contains("@@const#") {
+                let header = src[f.name.span.start..f.body.span.start].trim_end();
+                let header = header.strip_suffix('=').unwrap_or(header).trim_end();
+                let signature =
+                    format!("{}const {header}", if f.name.public { "pub " } else { "" });
+                self.markdown.push(section(&name, &comments, &signature));
+                self.constants.push(json!({
+                    "name": name,
+                    "signature": signature,
+                    "documentation": comments,
+                }));
+                continue;
+            }
             let body = &src[f.name.span.start..f.body.span.start];
             let signature = format!(
                 "{}{}{}{}fn {}",
@@ -1221,15 +1241,8 @@ impl Docs {
                 if f.asynchronous { "async " } else { "" },
                 body.trim_end()
             );
-            let name = &src[f.name.span.start..f.name.span.end];
-            let name = qualify(&match (owner, associated) {
-                (Some(target), _) => format!("{}.{name}", &src[target.start..target.end]),
-                (None, Some(owner)) => format!("{owner}.{name}"),
-                (None, None) => name.to_owned(),
-            });
             let expr = |e: &shiki_syntax::Expr| src[e.span.start..e.span.end].to_string();
             let ty = checked.type_at(f.name.span).map(ToString::to_string);
-            let comments = doc_comment(src, f.name.span);
             self.markdown.push(format!(
                 "{}Status  `typed`\n",
                 section(&name, &comments, &signature)

@@ -705,7 +705,7 @@ pub struct Signature<'a> {
     /// The type parameters and bounds instantiated at a call: the
     /// function's own, or the impl's for an inherited default method.
     pub generics: &'a [TypeParam],
-    pub bounds: &'a [(Name, Name)],
+    pub bounds: Vec<(Name, Name)>,
     /// `T: Add[T, Output = T]` (ADR 0149): the parameter, trait, item and
     /// the type the item equals.
     pub equations: Vec<(String, String, String, Ty)>,
@@ -798,7 +798,7 @@ impl Signature<'_> {
                 "generic function arguments must be copyable",
             ));
         }
-        for (param, bound) in self.bounds {
+        for (param, bound) in &self.bounds {
             // An operator bound of a function that takes the parameter's
             // witness admits fixed-width integers (ADR 0163).
             let operator = shiki_syntax::OPERATOR_BOUNDS.contains(&bound.text.as_str());
@@ -907,12 +907,18 @@ pub struct Globals<'a> {
     pub copy_slots: HashMap<String, HashSet<usize>>,
     pub methods: HashMap<String, HashMap<String, Signature<'a>>>,
     pub traits: HashMap<String, Interface>,
+    /// Spans of declarations and fields marked `pub(pkg)`.
+    pub package_visible: HashSet<Span>,
+    /// Package ID of each source file (0 = entry package).
+    pub file_packages: HashMap<usize, usize>,
     /// Every declared trait, with the reason it cannot be a trait object
     /// (`None` when it can). Known before any type is lowered (ADR 0080).
     dyn_traits: HashMap<String, Option<String>>,
     /// The declared supertraits of each source trait (ADR 0119).
     supertraits: HashMap<String, Vec<String>>,
     implemented: HashMap<String, HashMap<String, &'a Impl>>,
+    /// Blanket trait implementations (`impl[T: Show] Banner for T`), keyed by trait name.
+    pub blankets: HashMap<String, &'a Impl>,
     pub operations: HashMap<String, (Span, Ty)>,
     pub functions: HashMap<String, Signature<'a>, SpanState>,
     pub cli_commands: HashMap<Span, crate::cli::Command>,
@@ -1023,6 +1029,15 @@ pub fn qualified_method(interface: &str, method: &str) -> String {
 pub fn display_name(name: &str) -> String {
     let name = name.strip_prefix("@host::").unwrap_or(name);
     let name = name.strip_prefix("@::").unwrap_or(name);
+    if let Some((owner, cname)) = name.split_once("@@const#") {
+        return format!("{}.{cname}", display_name(owner));
+    }
+    if let Some(cname) = name.strip_prefix("@const#") {
+        return cname.to_owned();
+    }
+    if let Some((base @ ("From" | "TryFrom"), arg)) = name.split_once('#') {
+        return format!("{base}[{}]", display_name(arg));
+    }
     // `Light.Light@Red` names a variant scoped to its enum (#183).
     if let Some((owner, member)) = name.rsplit_once('.')
         && let Some((scope, tag)) = member.split_once('@')
@@ -1268,6 +1283,8 @@ impl<'a> Globals<'a> {
                     .collect(),
             );
         }
+        g.package_visible = program.package_visible.clone();
+        g.file_packages = program.file_packages.clone();
         g.affine.extend(
             program
                 .structs
@@ -1404,13 +1421,12 @@ impl<'a> Globals<'a> {
                     continue;
                 }
                 for i in &program.impls {
-                    let owner = g.impl_owner(i);
-                    if i.interface.as_ref().is_some_and(|n| n.text == t.name.text)
-                        && !g
-                            .implemented
-                            .get(&owner)
-                            .is_some_and(|m| m.contains_key(&parent.text))
-                    {
+                    if !i.interface.as_ref().is_some_and(|n| n.text == t.name.text) {
+                        continue;
+                    }
+                    let target_ty = g.impl_receiver(i);
+                    if !g.implements(&target_ty, &parent.text, &i.bounds) {
+                        let owner = g.impl_owner(i);
                         return Err(trait_error(
                             i.interface.as_ref().unwrap(),
                             format!(
@@ -1475,18 +1491,6 @@ impl<'a> Globals<'a> {
                         "invalid or shadowed type parameter",
                     ));
                 }
-            }
-            if f.asynchronous
-                && let Some((p, _)) = f.params.iter().find(|(p, _)| p.text.starts_with('@'))
-            {
-                return Err(Diagnostic::new(
-                    "SHK-T007",
-                    p.span,
-                    format!(
-                        "an async function cannot have a bound on {} that needs its type at run time (Default, Parse, Codec or a trait with an associated function) yet; call a synchronous generic helper",
-                        &p.text[1..]
-                    ),
-                ));
             }
             let signature = g.signature(f, f.name.public, HashMap::new())?;
             // Only these results tell success from failure (ADR 0114).
@@ -1605,6 +1609,38 @@ impl<'a> Globals<'a> {
             bounds: &f.bounds,
             items: Some(&items),
         };
+        let mut resolved_bounds = f.bounds.clone();
+        let mut arg_slots: HashMap<usize, String> = HashMap::new();
+        for e in &f.equations {
+            if let Some(idx_str) = e.item.text.strip_prefix("@arg:")
+                && let Ok(idx) = idx_str.parse::<usize>()
+            {
+                let src_ty = self.ty(&e.ty, scope)?;
+                let Some(desc) = descriptor(&src_ty) else {
+                    return Err(trait_error(
+                        &e.item,
+                        format!(
+                            "cannot use {src_ty} as the source type of a {} bound",
+                            e.interface.text
+                        ),
+                    ));
+                };
+                let slot = format!("{}#{desc}", e.interface.text);
+                resolved_bounds[idx].1.text = slot.clone();
+                arg_slots.insert(idx, slot);
+            }
+        }
+        let mut seen_bounds = HashSet::new();
+        for (param, bound) in &resolved_bounds {
+            if !seen_bounds.insert((param.text.as_str(), bound.text.as_str())) {
+                return Err(trait_error(bound, "duplicate trait bound"));
+            }
+        }
+        let scope = TypeScope {
+            params: &f.generics,
+            bounds: &resolved_bounds,
+            items: Some(&items),
+        };
         let mut seen = HashSet::new();
         let mut params = vec![];
         for (n, t) in &f.params {
@@ -1619,24 +1655,38 @@ impl<'a> Globals<'a> {
             .unwrap_or(Ty::Unit);
         let mut equations = vec![];
         for e in &f.equations {
+            if e.item.text.starts_with("@arg:") {
+                continue;
+            }
+            let (interface_name, item_name) = if let Some(rest) = e.item.text.strip_prefix('@')
+                && let Some((idx_str, real_item)) = rest.split_once(':')
+                && let Ok(idx) = idx_str.parse::<usize>()
+                && let Some(slot) = arg_slots.get(&idx)
+            {
+                (slot.clone(), real_item.to_owned())
+            } else {
+                (e.interface.text.clone(), e.item.text.clone())
+            };
+            let base_trait = interface_name
+                .split_once('#')
+                .map_or(interface_name.as_str(), |(b, _)| b);
             if !self
                 .traits
-                .get(&e.interface.text)
-                .is_some_and(|t| t.items.contains(&e.item.text))
+                .get(base_trait)
+                .is_some_and(|t| t.items.contains(&item_name))
             {
                 return Err(trait_error(
                     &e.item,
                     format!(
-                        "{} has no associated type {}",
-                        display_name(&e.interface.text),
-                        e.item.text
+                        "{} has no associated type {item_name}",
+                        display_name(base_trait),
                     ),
                 ));
             }
             equations.push((
                 e.param.text.clone(),
-                e.interface.text.clone(),
-                e.item.text.clone(),
+                interface_name,
+                item_name,
                 self.ty(&e.ty, scope)?,
             ));
         }
@@ -1647,7 +1697,7 @@ impl<'a> Globals<'a> {
             params,
             result,
             generics: &f.generics,
-            bounds: &f.bounds,
+            bounds: resolved_bounds,
             equations,
             own: vec![],
         })
@@ -1686,8 +1736,9 @@ impl<'a> Globals<'a> {
             // of the same name at run time.
             if let Some(n) = &i.interface
                 && !self.standard(&n.text)
-                && !self.owners.contains_key(target)
-                && matches!(traits::builtin_receiver(target, &i.generics), Some(Ok(_)))
+                && (is_blanket(i)
+                    || (!self.owners.contains_key(target)
+                        && matches!(traits::builtin_receiver(target, &i.generics), Some(Ok(_)))))
             {
                 for m in declared.get(n.text.as_str()).into_iter().flatten() {
                     self.qualified.insert((n.text.clone(), m.clone()));
@@ -1748,6 +1799,30 @@ impl<'a> Globals<'a> {
             .filter(|t| self.qualified.contains(&((*t).clone(), method.to_owned())))
             .map(|t| (t.clone(), qualified_method(t, method)))
             .collect();
+        found.sort();
+        found
+    }
+
+    /// Like [`Self::qualified_members`], also including blanket trait
+    /// implementations (`impl[T: ...] Trait for T`) satisfied by `ty`.
+    pub fn qualified_members_for(
+        &self,
+        ty: &Ty,
+        target: &str,
+        method: &str,
+        available: &[(Name, Name)],
+    ) -> Vec<(String, String)> {
+        let mut found = self.qualified_members(target, method);
+        for trait_name in self.blankets.keys() {
+            if self
+                .qualified
+                .contains(&(trait_name.clone(), method.to_owned()))
+                && self.implements(ty, trait_name, available)
+                && !found.iter().any(|(t, _)| t == trait_name)
+            {
+                found.push((trait_name.clone(), qualified_method(trait_name, method)));
+            }
+        }
         found.sort();
         found
     }
@@ -2298,25 +2373,53 @@ impl Globals<'_> {
         self.layout.module(a) == self.layout.module(b)
     }
 
+    /// Whether two spans belong to the same package.
+    pub fn same_package(&self, a: Span, b: Span) -> bool {
+        let pa = self.file_packages.get(&a.file).copied().unwrap_or(0);
+        let pb = self.file_packages.get(&b.file).copied().unwrap_or(0);
+        pa == pb
+    }
+
+    /// Whether an item declared at `def` (with `public`) is visible from `site`.
+    pub fn item_visible(&self, public: bool, def: Span, site: Span) -> bool {
+        public
+            || self.same_module(def, site)
+            || (self.package_visible.contains(&def) && self.same_package(def, site))
+    }
+
     pub fn owns(&self, record: &str, site: Span) -> bool {
         self.owners.get(record) == Some(&self.layout.module(site))
     }
 
     /// Whether the methods of a trait may be called at `site`: the trait is
-    /// public or declared in the calling module.
+    /// public, declared in the calling module, or `pub(pkg)` in the same package.
     pub fn trait_visible(&self, name: &str, site: Span) -> bool {
-        self.traits
-            .get(name)
-            .is_some_and(|t| t.public || t.module == self.layout.module(site))
+        self.traits.get(name).is_some_and(|t| {
+            t.public
+                || t.module == self.layout.module(site)
+                || (t.pkg_visible && self.same_package(t.span, site))
+        })
     }
 
-    /// A private field read or written outside its defining module.
+    /// A private field read or written outside its defining module (or package for `pub(pkg)`).
     pub fn private_field(&self, record: &str, field: &str, site: Span) -> bool {
-        !self.owns(record, site)
-            && self
-                .private_fields
-                .get(record)
-                .is_some_and(|fields| fields.contains(field))
+        if self.owns(record, site) {
+            return false;
+        }
+        if !self
+            .private_fields
+            .get(record)
+            .is_some_and(|fields| fields.contains(field))
+        {
+            return false;
+        }
+        if let Some(def) = self.field_declaration(record, field)
+            && self.package_visible.contains(&def)
+            && self.same_package(def, site)
+        {
+            return false;
+        }
+        true
     }
 
     pub fn field_declarations(&self) -> impl Iterator<Item = Span> + '_ {
@@ -2529,6 +2632,8 @@ pub struct Interface {
     pub standard: bool,
     items: HashSet<String>,
     public: bool,
+    pkg_visible: bool,
+    span: Span,
     /// The module that declares the trait; a private trait's methods are
     /// callable only there, also through a trait object (ADR 0080).
     module: usize,
@@ -2712,6 +2817,13 @@ fn mentions_type_param(ty: &Ty) -> bool {
     found
 }
 
+fn is_blanket(i: &Impl) -> bool {
+    i.interface.is_some()
+        && i.generics.len() == 1
+        && !i.generics[0].constant
+        && i.target.text == i.generics[0].name.text
+}
+
 fn trait_error(n: &Name, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new("SHK-T007", n.span, message)
 }
@@ -2758,6 +2870,55 @@ impl<'a> Globals<'a> {
                 }
                 continue;
             }
+            if let Some((interface @ ("From" | "TryFrom"), src_desc)) = required.split_once('#')
+                && self.standard(interface)
+            {
+                if let Ty::Param(param) = ty {
+                    if !available
+                        .iter()
+                        .any(|(p, b)| p.text == *param && b.text == required)
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+                let fallible = interface == "TryFrom";
+                if !fallible && descriptor(ty).as_deref() == Some(src_desc) {
+                    continue;
+                }
+                if traits::builtin_conversion_from_desc(src_desc, ty, fallible) {
+                    continue;
+                }
+                let Some(owner) = self.owner_of(ty) else {
+                    return false;
+                };
+                let slot = if descriptor(ty).as_deref() == Some(src_desc) {
+                    interface
+                } else {
+                    required
+                };
+                let Some(imp) = self
+                    .implemented
+                    .get(&owner)
+                    .and_then(|traits| traits.get(slot))
+                    .copied()
+                else {
+                    return false;
+                };
+                if let Ty::Named(name, args) = ty
+                    && name != TUPLE
+                {
+                    for (param, needed) in &imp.bounds {
+                        let i = imp
+                            .generics
+                            .iter()
+                            .position(|p| p.text == param.text)
+                            .expect("bound references a declared parameter");
+                        pending.push((&args[i], &needed.text));
+                    }
+                }
+                continue;
+            }
             if let Some(decided) = self.standard_implements(ty, required, available) {
                 if !decided {
                     return false;
@@ -2766,10 +2927,15 @@ impl<'a> Globals<'a> {
             }
             match ty {
                 Ty::Param(param) => {
-                    if !available
-                        .iter()
-                        .any(|(p, b)| p.text == *param && b.text == required)
-                    {
+                    if !available.iter().any(|(p, b)| {
+                        p.text == *param && self.trait_family(&b.text).iter().any(|t| t == required)
+                    }) {
+                        if let Some(imp) = self.blankets.get(required) {
+                            for (_, needed) in &imp.bounds {
+                                pending.push((ty, &needed.text));
+                            }
+                            continue;
+                        }
                         return false;
                     }
                 }
@@ -2780,6 +2946,12 @@ impl<'a> Globals<'a> {
                         .and_then(|traits| traits.get(required))
                         .copied()
                     else {
+                        if let Some(imp) = self.blankets.get(required) {
+                            for (_, needed) in &imp.bounds {
+                                pending.push((ty, &needed.text));
+                            }
+                            continue;
+                        }
                         return false;
                     };
                     for (param, needed) in &imp.bounds {
@@ -2795,29 +2967,38 @@ impl<'a> Globals<'a> {
                 // a bound such as `S: Shape` (ADR 0080).
                 Ty::Dyn(name, _) => {
                     if !self.trait_family(name).iter().any(|t| t == required) {
+                        if let Some(imp) = self.blankets.get(required) {
+                            for (_, needed) in &imp.bounds {
+                                pending.push((ty, &needed.text));
+                            }
+                            continue;
+                        }
                         return false;
                     }
                 }
                 // A source trait implemented for a built-in type (ADR 0174).
                 _ => {
-                    let Some((owner, args)) = traits::trait_owner(ty) else {
+                    if let Some((owner, args)) = traits::trait_owner(ty)
+                        && let Some(imp) = self
+                            .implemented
+                            .get(&owner)
+                            .and_then(|traits| traits.get(required))
+                            .copied()
+                    {
+                        for (param, needed) in &imp.bounds {
+                            let i = imp
+                                .generics
+                                .iter()
+                                .position(|p| p.text == param.text)
+                                .expect("bound references a declared parameter");
+                            pending.push((args[i], &needed.text));
+                        }
+                    } else if let Some(imp) = self.blankets.get(required) {
+                        for (_, needed) in &imp.bounds {
+                            pending.push((ty, &needed.text));
+                        }
+                    } else {
                         return false;
-                    };
-                    let Some(imp) = self
-                        .implemented
-                        .get(&owner)
-                        .and_then(|traits| traits.get(required))
-                        .copied()
-                    else {
-                        return false;
-                    };
-                    for (param, needed) in &imp.bounds {
-                        let i = imp
-                            .generics
-                            .iter()
-                            .position(|p| p.text == param.text)
-                            .expect("bound references a declared parameter");
-                        pending.push((args[i], &needed.text));
                     }
                 }
             }
@@ -2835,6 +3016,12 @@ impl<'a> Globals<'a> {
         let mut visited = HashSet::new();
         while let Some((ty, required)) = pending.pop() {
             if !visited.insert((std::ptr::from_ref(ty), required)) {
+                continue;
+            }
+            if let Some(imp) = self.blankets.get(required) {
+                for (_, needed) in &imp.bounds {
+                    pending.push((ty, &needed.text));
+                }
                 continue;
             }
             let (imp, args) = match ty {
@@ -2911,6 +3098,8 @@ impl<'a> Globals<'a> {
                     intrinsic: true,
                     standard: false,
                     public: true,
+                    pkg_visible: false,
+                    span: Span::default(),
                     module: 0,
                     items: HashSet::new(),
                     methods: HashMap::new(),
@@ -3022,20 +3211,44 @@ impl<'a> Globals<'a> {
                     standard: false,
                     items,
                     public: t.name.public,
+                    pkg_visible: self.package_visible.contains(&t.name.span),
+                    span: t.name.span,
                     module: self.layout.module(t.name.span),
                     methods,
                 },
             );
         }
         self.qualify_shared_names(program);
-        for constraints in program
-            .functions
-            .iter()
-            .map(|f| &f.bounds)
-            .chain(program.impls.iter().map(|i| &i.bounds))
-        {
+        for f in &program.functions {
             let mut bounds = HashSet::new();
-            for (parameter, bound) in constraints {
+            for (idx, (parameter, bound)) in f.bounds.iter().enumerate() {
+                if !self.traits.contains_key(&bound.text) {
+                    return Err(unknown(bound));
+                }
+                let has_arg = f
+                    .equations
+                    .iter()
+                    .any(|e| e.item.text == format!("@arg:{idx}"));
+                if self.standard(&bound.text)
+                    && trait_arity(&bound.text) == traits::Arity::Required
+                    && !has_arg
+                {
+                    return Err(trait_error(
+                        bound,
+                        format!(
+                            "a bound on {} needs a type argument, as in {}: {}[String]",
+                            bound.text, parameter.text, bound.text
+                        ),
+                    ));
+                }
+                if !has_arg && !bounds.insert((&parameter.text, &bound.text)) {
+                    return Err(trait_error(bound, "duplicate trait bound"));
+                }
+            }
+        }
+        for i in &program.impls {
+            let mut bounds = HashSet::new();
+            for (parameter, bound) in &i.bounds {
                 if !self.traits.contains_key(&bound.text) {
                     return Err(unknown(bound));
                 }
@@ -3044,7 +3257,7 @@ impl<'a> Globals<'a> {
                     return Err(trait_error(
                         bound,
                         format!(
-                            "a bound on {} needs a type argument, which bounds do not take yet (ADR 0104)",
+                            "a bound on {} needs a type argument, which impl bounds do not take yet (ADR 0104)",
                             bound.text
                         ),
                     ));
@@ -3070,6 +3283,7 @@ impl<'a> Globals<'a> {
             }
             if let Some(n) = &i.interface
                 && self.standard(&n.text)
+                && !is_blanket(i)
             {
                 // A refined type already answers `T.try_from` with its
                 // checked constructor (ADR 0031); a second meaning would
@@ -3094,41 +3308,80 @@ impl<'a> Globals<'a> {
                 continue;
             }
             let target = &i.target.text;
-            // The orphan rule (ADR 0174): an impl needs the type or the
-            // trait to be declared in its module. A module's own trait can
-            // be implemented for a built-in type or another module's type.
-            let nominal = self.owners.contains_key(target);
-            let builtin = if nominal {
-                None
-            } else {
-                traits::builtin_receiver(target, &i.generics)
-            };
-            if !self.owns(target, i.target.span) {
-                self.orphan(i, nominal || builtin.is_some())?;
-            }
-            let (owner, receiver) = match builtin {
-                Some(Ok((ty, owner))) => (owner, Some(ty)),
-                Some(Err(expected)) => {
-                    let shown = traits::owner_display(target);
+            let blanket = is_blanket(i);
+            let (owner, receiver) = if blanket {
+                let n = i.interface.as_ref().expect("blanket impl has trait");
+                let Some(t) = self.traits.get(&n.text) else {
+                    return Err(unknown(n));
+                };
+                if !t.source() || t.module != self.layout.module(i.target.span) {
                     return Err(trait_error(
-                        &i.target,
-                        if expected == 0 {
-                            "a built-in type takes no impl parameters".to_owned()
-                        } else if target == TUPLE {
-                            format!(
-                                "a trait can be implemented for tuples of 2 to {} elements (ADR 0174)",
-                                traits::TUPLE_TARGETS
-                            )
-                        } else {
-                            format!(
-                                "impl must bind all receiver type parameters: {shown} takes {expected}, as in impl[{}] Trait for {shown}[{}]",
-                                ["T", "U"][..expected].join(", "),
-                                ["T", "U"][..expected].join(", ")
-                            )
-                        },
+                        n,
+                        format!(
+                            "a blanket impl requires a trait declared in this module (orphan rule): {} is not declared here",
+                            display_name(&n.text)
+                        ),
                     ));
                 }
-                None => (target.clone(), None),
+                if t.methods.values().any(|m| !m.receiver) {
+                    return Err(trait_error(
+                        n,
+                        format!(
+                            "a blanket impl cannot implement {} because it declares an associated function or constant",
+                            display_name(&n.text)
+                        ),
+                    ));
+                }
+                if self.blankets.contains_key(&n.text)
+                    || self.implemented.values().any(|m| m.contains_key(&n.text))
+                {
+                    return Err(trait_error(
+                        n,
+                        format!(
+                            "conflicting trait implementation of {}: a blanket impl cannot overlap with another implementation",
+                            display_name(&n.text)
+                        ),
+                    ));
+                }
+                self.blankets.insert(n.text.clone(), i);
+                ("*".to_owned(), Some(Ty::Param(target.clone())))
+            } else {
+                // The orphan rule (ADR 0174): an impl needs the type or the
+                // trait to be declared in its module. A module's own trait can
+                // be implemented for a built-in type or another module's type.
+                let nominal = self.owners.contains_key(target);
+                let builtin = if nominal {
+                    None
+                } else {
+                    traits::builtin_receiver(target, &i.generics)
+                };
+                if !self.owns(target, i.target.span) {
+                    self.orphan(i, nominal || builtin.is_some())?;
+                }
+                match builtin {
+                    Some(Ok((ty, owner))) => (owner, Some(ty)),
+                    Some(Err(expected)) => {
+                        let shown = traits::owner_display(target);
+                        return Err(trait_error(
+                            &i.target,
+                            if expected == 0 {
+                                "a built-in type takes no impl parameters".to_owned()
+                            } else if target == TUPLE {
+                                format!(
+                                    "a trait can be implemented for tuples of 2 to {} elements (ADR 0174)",
+                                    traits::TUPLE_TARGETS
+                                )
+                            } else {
+                                format!(
+                                    "impl must bind all receiver type parameters: {shown} takes {expected}, as in impl[{}] Trait for {shown}[{}]",
+                                    ["T", "U"][..expected].join(", "),
+                                    ["T", "U"][..expected].join(", ")
+                                )
+                            },
+                        ));
+                    }
+                    None => (target.clone(), None),
+                }
             };
             let target = &owner;
             let interface = if let Some(n) = &i.interface {
@@ -3158,6 +3411,15 @@ impl<'a> Globals<'a> {
                     }
                     _ => unknown(n),
                 })?;
+                if !blanket && self.blankets.contains_key(&n.text) {
+                    return Err(trait_error(
+                        n,
+                        format!(
+                            "conflicting trait implementation of {}: already covered by a blanket impl",
+                            display_name(&n.text)
+                        ),
+                    ));
+                }
                 if self
                     .implemented
                     .entry(target.clone())
@@ -3237,19 +3499,28 @@ impl<'a> Globals<'a> {
                 if let (Some(t), Some(n)) = (interface, &i.interface)
                     && !t.methods.contains_key(name)
                 {
-                    return Err(trait_error(
-                        &m.name,
+                    let message = if let Some(cname) = name.strip_prefix("@const#") {
+                        format!(
+                            "trait {} does not declare associated constant '{cname}'",
+                            display_name(&n.text)
+                        )
+                    } else {
                         format!(
                             "method '{name}' is not declared in trait {}",
                             display_name(&n.text)
-                        ),
-                    ));
+                        )
+                    };
+                    return Err(trait_error(&m.name, message));
                 }
+                let pkg_trait = interface.is_some_and(|t| t.pkg_visible);
                 let sig = self.signature(
                     m,
                     interface.map_or(m.name.public, |t| t.public),
                     items.clone(),
                 )?;
+                if pkg_trait {
+                    self.package_visible.insert(m.name.span);
+                }
                 // An associated function of a source trait (#215) runs as
                 // the function `Target.name`, like a static standard hook.
                 if let Some(t) = interface
@@ -3274,6 +3545,14 @@ impl<'a> Globals<'a> {
                         (&sig.result, &result),
                         (&m.effects, &row),
                     ) {
+                        let message = if let Some(cname) = name.strip_prefix("@const#") {
+                            format!(
+                                "associated constant '{cname}' must have type {result}, not {}",
+                                sig.result
+                            )
+                        } else {
+                            message
+                        };
                         return Err(trait_error(&m.name, message));
                     }
                     required.remove(name);
@@ -3296,20 +3575,37 @@ impl<'a> Globals<'a> {
                             .map(|t| display_name(t))
                             .collect::<Vec<_>>();
                         owners.sort();
+                        let shown_member = name.strip_prefix("@const#").unwrap_or(name);
+                        let kind = if name.starts_with("@const#") {
+                            "associated constant"
+                        } else {
+                            "associated function"
+                        };
                         let message = if owners.len() > 1 {
                             format!(
-                                "{} cannot implement both {} because each declares the associated function '{name}'; it is called by type and name only, as in {}.{name}(...), so rename one of them (ADR 0160)",
+                                "{} cannot implement both {} because each declares the {kind} '{shown_member}'; rename one of them (ADR 0160)",
                                 display_name(target),
                                 owners.join(" and "),
-                                display_name(target)
                             )
                         } else {
-                            format!("duplicate member '{name}'")
+                            format!("duplicate member '{shown_member}'")
                         };
                         return Err(trait_error(&m.name, message));
                     }
                     self.hooks.insert(std::ptr::from_ref(m) as usize, hook);
                     continue;
+                }
+                if let Some(cname) = name.strip_prefix("@const#") {
+                    let trait_name = i
+                        .interface
+                        .as_ref()
+                        .map_or_else(|| target.clone(), |n| display_name(&n.text));
+                    return Err(trait_error(
+                        &m.name,
+                        format!(
+                            "trait {trait_name} does not declare associated constant '{cname}'"
+                        ),
+                    ));
                 }
                 // `impl Point[F64]` (#215): the receiver is one concrete
                 // instance of the target, and the hidden `%S` parameters
@@ -3418,6 +3714,7 @@ impl<'a> Globals<'a> {
                     else {
                         unreachable!("method signature")
                     };
+                    let pkg_trait = t.pkg_visible;
                     let sig = Signature {
                         items: items.clone(),
                         function: d,
@@ -3425,10 +3722,13 @@ impl<'a> Globals<'a> {
                         params: std::iter::once(receiver.clone()).chain(params).collect(),
                         result: *result,
                         generics: &i.generics,
-                        bounds: &i.bounds,
+                        bounds: i.bounds.clone(),
                         equations: vec![],
                         own,
                     };
+                    if pkg_trait {
+                        self.package_visible.insert(d.name.span);
+                    }
                     let runtime = self.trait_method_name(&n.text, &d.name.text);
                     if self
                         .methods
@@ -3446,10 +3746,61 @@ impl<'a> Globals<'a> {
                 }
             }
             if let Some(name) = required.first() {
-                return Err(trait_error(&i.target, format!("missing method '{name}'")));
+                let message = if let Some(cname) = name.strip_prefix("@const#") {
+                    format!("missing associated constant '{cname}'")
+                } else {
+                    format!("missing method '{name}'")
+                };
+                return Err(trait_error(&i.target, message));
+            }
+        }
+        // Reject cyclic blanket impl chains (`impl[T: B] A for T` + `impl[T: A] B for T`)
+        // so `implements` cannot trivially satisfy a cycle via `visited`.
+        for (start, imp) in &self.blankets {
+            let mut stack: Vec<&str> = imp.bounds.iter().map(|(_, b)| b.text.as_str()).collect();
+            let mut seen = HashSet::new();
+            while let Some(cur) = stack.pop() {
+                if cur == start.as_str() {
+                    return Err(trait_error(
+                        imp.interface.as_ref().unwrap(),
+                        format!(
+                            "cyclic blanket trait implementation involving {}",
+                            display_name(start)
+                        ),
+                    ));
+                }
+                if seen.insert(cur)
+                    && let Some(next) = self.blankets.get(cur)
+                {
+                    stack.extend(next.bounds.iter().map(|(_, b)| b.text.as_str()));
+                }
             }
         }
         self.check_derived(program)
+    }
+
+    fn impl_receiver(&self, i: &Impl) -> Ty {
+        if is_blanket(i) {
+            return Ty::Param(i.target.text.clone());
+        }
+        if !self.owners.contains_key(&i.target.text)
+            && let Some(Ok((ty, _))) = traits::builtin_receiver(&i.target.text, &i.generics)
+        {
+            return ty;
+        }
+        Ty::Named(
+            i.target.text.clone(),
+            i.generics
+                .iter()
+                .map(|n| {
+                    if n.constant {
+                        Ty::ConstParam(n.text.clone())
+                    } else {
+                        Ty::Param(n.text.clone())
+                    }
+                })
+                .collect(),
+        )
     }
 }
 
@@ -3463,6 +3814,9 @@ fn object_safety(t: &Trait) -> Option<String> {
     }
     for m in &t.methods {
         if m.params.first().is_none_or(|(n, _)| n.text != "self") {
+            if let Some(cname) = m.name.text.strip_prefix("@const#") {
+                return Some(format!("'{cname}' is an associated constant"));
+            }
             return Some(format!(
                 "'{}' is an associated function without self",
                 m.name.text

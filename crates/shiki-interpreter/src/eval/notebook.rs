@@ -681,6 +681,7 @@ impl Notebook {
                     constants: Default::default(),
                     envs: Vec::new(),
                     fuel: None,
+                    call_stack: Vec::new(),
                     out: &mut out,
                     #[cfg(not(target_family = "wasm"))]
                     control: crate::host::Control {

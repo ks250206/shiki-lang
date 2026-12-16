@@ -460,49 +460,82 @@ pub(crate) fn static_call<M: Operations>(
                 None => err(format!("cannot parse '{s}' as {head}"), span)?,
             }
         }
-        "@from" => match (&rest[0], head) {
-            (Value::Lit(Literal::Fixed(x)), "Int") => lit(Literal::Int(x.to_int().unwrap())),
-            (Value::Lit(Literal::Fixed(x)), "F64") => lit(Literal::Float(x.to_f64())),
-            // A lossless widening (ADR 0206).
-            (Value::Lit(Literal::Fixed(x)), _) if let Some(w) = Width::named(head) => lit(
-                Literal::Fixed(Box::new(x.convert(w).expect("checked widening"))),
-            ),
-            (Value::Lit(Literal::Int(n)), _) if let Some(w) = Width::named(head) => lit(
-                Literal::Fixed(Box::new(w.from_int(*n).expect("checked widening"))),
-            ),
-            (Value::Lit(Literal::Narrow(_, x)), "F64") => lit(Literal::Float(*x)),
-            (Value::Lit(Literal::Narrow(_, x)), _) if let Some(dt) = Dtype::named(head) => {
-                lit(Literal::Narrow(dt, *x))
-            }
-            (Value::Lit(Literal::Char(c)), "String") => lit(Literal::String(c.to_string().into())),
-            _ => unreachable!("checked conversion"),
-        },
+        "@from" => builtin_from(&rest[0], head).expect("checked conversion"),
         "@try_from" => {
-            let (shown, converted) = match (&rest[0], head) {
-                (Value::Lit(Literal::Int(n)), _) => (
-                    n.to_string(),
-                    Width::named(head)
-                        .and_then(|w| w.from_int(*n))
-                        .map(|x| lit(Literal::Fixed(Box::new(x)))),
-                ),
-                (Value::Lit(Literal::Fixed(x)), "Int") => {
-                    (x.to_string(), x.to_int().map(|n| lit(Literal::Int(n))))
-                }
-                (Value::Lit(Literal::Fixed(x)), _) => (
-                    x.to_string(),
-                    Width::named(head)
-                        .and_then(|w| w.parse(&x.to_string(), 10))
-                        .map(|x| lit(Literal::Fixed(Box::new(x)))),
-                ),
-                _ => unreachable!("checked conversion"),
-            };
+            let (shown, converted) = builtin_try_from(&rest[0], head).expect("checked conversion");
             match converted {
                 Some(v) => ok(v, span)?,
                 None => err(format!("{shown} is out of range for {head}"), span)?,
             }
         }
+        _ if let Some(src) = member.strip_prefix("@from#") => {
+            if desc == src {
+                rest.into_iter().next().unwrap()
+            } else if let Some(v) = builtin_from(&rest[0], head) {
+                v
+            } else {
+                user(vm, head, &params, &member, rest, span)?
+            }
+        }
+        _ if let Some(src) = member.strip_prefix("@try_from#") => {
+            if desc != src
+                && (head == "Int" || Width::named(head).is_some())
+                && let Some((shown, converted)) = builtin_try_from(&rest[0], head)
+            {
+                match converted {
+                    Some(v) => ok(v, span)?,
+                    None => err(format!("{shown} is out of range for {head}"), span)?,
+                }
+            } else if desc == src {
+                user(vm, head, &params, "@try_from", rest, span)?
+            } else {
+                user(vm, head, &params, &member, rest, span)?
+            }
+        }
         // An associated function of a source trait (#215).
         _ => user(vm, head, &params, &member, rest, span)?,
+    })
+}
+
+fn builtin_from(val: &Value, head: &str) -> Option<Value> {
+    let lit = Value::Lit;
+    Some(match (val, head) {
+        (Value::Lit(Literal::Fixed(x)), "Int") => lit(Literal::Int(x.to_int()?)),
+        (Value::Lit(Literal::Fixed(x)), "F64") => lit(Literal::Float(x.to_f64())),
+        (Value::Lit(Literal::Fixed(x)), _) if let Some(w) = Width::named(head) => {
+            lit(Literal::Fixed(Box::new(x.convert(w)?)))
+        }
+        (Value::Lit(Literal::Int(n)), _) if let Some(w) = Width::named(head) => {
+            lit(Literal::Fixed(Box::new(w.from_int(*n)?)))
+        }
+        (Value::Lit(Literal::Narrow(_, x)), "F64") => lit(Literal::Float(*x)),
+        (Value::Lit(Literal::Narrow(_, x)), _) if let Some(dt) = Dtype::named(head) => {
+            lit(Literal::Narrow(dt, *x))
+        }
+        (Value::Lit(Literal::Char(c)), "String") => lit(Literal::String(c.to_string().into())),
+        _ => return None,
+    })
+}
+
+fn builtin_try_from(val: &Value, head: &str) -> Option<(String, Option<Value>)> {
+    let lit = Value::Lit;
+    Some(match (val, head) {
+        (Value::Lit(Literal::Int(n)), _) if Width::named(head).is_some() => (
+            n.to_string(),
+            Width::named(head)
+                .and_then(|w| w.from_int(*n))
+                .map(|x| lit(Literal::Fixed(Box::new(x)))),
+        ),
+        (Value::Lit(Literal::Fixed(x)), "Int") => {
+            (x.to_string(), x.to_int().map(|n| lit(Literal::Int(n))))
+        }
+        (Value::Lit(Literal::Fixed(x)), _) if Width::named(head).is_some() => (
+            x.to_string(),
+            Width::named(head)
+                .and_then(|w| w.parse(&x.to_string(), 10))
+                .map(|x| lit(Literal::Fixed(Box::new(x)))),
+        ),
+        _ => return None,
     })
 }
 

@@ -82,7 +82,7 @@ fn main() effects { Console } {
         ),
         (
             "struct S[T: Codec] { x: T }\nimpl[T: Codec] S[T] { fn enc(self: Self) -> Result[String, String] { Json.encode(self.x) } }",
-            "only a synchronous generic function",
+            "only a top-level generic function",
         ),
         (
             "struct X { a: Int }\nimpl Codec for X {}",
@@ -1657,6 +1657,94 @@ fn main() effects { Console } {
         err.message.contains(
             "unsupported data type U64; declare the field as Int and convert with to_int()"
         ),
+        "{}",
+        err.message
+    );
+}
+
+#[test]
+fn async_generic_functions_support_codec_default_parse_and_operator_bounds() {
+    let program = r#"
+struct Item { id: Int, name: String }
+
+async fn decode_async[T: Codec](raw: String) -> Result[T, String] effects { Async } {
+  Json.decode(raw)
+}
+
+async fn roundtrip_async[T: Codec](x: T) -> Result[T, String] effects { Async } {
+  let encoded = Json.encode(x)?
+  await decode_async[T](encoded)
+}
+
+async fn default_async[T: Default]() -> T effects { Async } {
+  T.default()
+}
+
+async fn parse_async[T: Parse[Error = String]](s: String) -> Result[T, String] effects { Async } {
+  s.parse[T]()
+}
+
+async fn add_async[T: Add[Output = T]](a: T, b: T) -> T effects { Async } {
+  a + b
+}
+
+async fn double_async[T: Add[Output = T]](x: T) -> T effects { Async } {
+  x + x
+}
+
+fn encode_in_sync_closure[T: Codec](xs: Array[T]) -> Array[Result[String, String]] {
+  xs.iter().map(fn(x: T) { Json.encode(x) }).collect()
+}
+
+async fn encode_in_async_closure[T: Codec + Send + Sync](xs: Array[T]) -> Array[Result[String, String]] effects { Async } {
+  await Task.all(xs, 2, async fn(x) effects { Async } { Json.encode(x) })
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let one: Item = await decode_async("{\"id\":1,\"name\":\"a\"}")?
+  let two = await roundtrip_async(Item { id: 2, name: "b" })?
+  let joined = await Task.join(
+    decode_async[Item]("{\"id\":3,\"name\":\"c\"}"),
+    decode_async[Item]("{\"id\":4,\"name\":\"d\"}")
+  )
+  let mapped = await Task.all(
+    ["{\"id\":5,\"name\":\"e\"}", "{\"id\":6,\"name\":\"f\"}"],
+    2,
+    fn(s) { decode_async[Item](s) }
+  )
+  let zero: Int = await default_async()
+  let parsed: Int = await parse_async("42")?
+  let sum = await add_async(10, 32)
+  let doubled = await Task.all([1, 2], 2, double_async)
+  let sync_enc = encode_in_sync_closure([1, 2])
+  let async_enc = await encode_in_async_closure([Item { id: 7, name: "g" }])
+  println((one.id, two.name, joined[0]?.id, joined[1]?.name, mapped[0]?.id, mapped[1]?.name, zero, parsed, sum, doubled, sync_enc, async_enc))
+  Ok(())
+}
+"#;
+    assert_eq!(
+        run(program).unwrap(),
+        "(1, \"b\", 3, \"d\", 5, \"f\", 0, 42, 42, [2, 4], [Ok(\"1\"), Ok(\"2\")], [Ok(\"{\\\"id\\\":7,\\\"name\\\":\\\"g\\\"}\")])\n"
+    );
+
+    // Passing a witnessed async function directly as a bare callback (without
+    // wrapping in a closure) is rejected cleanly with SHK-T007, and the hint
+    // reflects the function's actual parameters and effects.
+    let err = run(r#"
+struct Item { id: Int }
+async fn decode_async[T: Codec](raw: String) -> Result[T, String] effects { Async, Console } {
+  println(raw)
+  Json.decode(raw)
+}
+async fn main() effects { Async, Console } {
+  let _xs: Array[Result[Item, String]] = await Task.all(["{\"id\":1}"], 1, decode_async)
+}
+"#)
+    .unwrap_err();
+    assert_eq!(err.code, "SHK-T007");
+    assert!(
+        err.message
+            .contains("async fn(raw) effects { Async, Console } { await decode_async(raw) }"),
         "{}",
         err.message
     );
