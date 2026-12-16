@@ -63,4 +63,5 @@ LangArena の `main.shiki`（`files`・`binary`・`pattern`）の `shiki build -
 ## 試験
 
 - `crates/shiki-cli/tests/backends.rs` の `native_programs_with_cargo_features_link_their_runtime_library`（Unix、`shiki runtime fetch` の依存と `rustc` が要るので `#[ignore]`、CI の `backends` で実行）は、環境変数を使うプログラムで次を確かめる。最初のビルドで Cargo がライブラリを作り、プログラムの部分が `rustc` でリンクすること。出力がインタプリタと 1 つのクレートのビルドと一致すること。`deps` が `0700` で、`deps.sha256` の値が各ファイルの SHA-256 と一致すること。変更のないビルドがコンパイラを呼ばず、変更したプログラムはライブラリを作り直さずにリンクすること。依存の内容を書き換えると、失敗の記録があれば 1 つのクレートでビルドし、なければライブラリを作り直すこと。
+- `crates/shiki-interpreter/tests/runtime_library.rs` の `generated_code_can_reach_the_standard_entry_points_of_the_runtime_library` は、すべての依存を含むライブラリで、生成したコードが呼ぶ標準モジュールの入口（`call`、`std.exact` の `binary` と `compare`、`std.formats` の `convert`）が `pub` であることを確かめる。プログラムの部分は別のクレートからこれらを呼ぶので、`pub(crate)` の入口はリンクを失敗させ、ビルドは知らせずに最適化しない 1 つのクレートに戻る。`std.serde` の `call` と `std.exact` の `compare` がこの状態で、`std.serde.parse_json` を使う LangArena は test.js で 6.2 秒かかった（直した後は 1.4 秒）。
 - `missing_dependencies_give_an_offline_diagnostic` は、依存のない `CARGO_HOME` で従来どおり `SHK-B002` を返すことを確かめる（キーが `CARGO_HOME` を含むので、ほかの `CARGO_HOME` で作ったライブラリは使わない）。

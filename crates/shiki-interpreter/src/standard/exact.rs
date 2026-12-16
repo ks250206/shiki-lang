@@ -213,7 +213,7 @@ pub fn binary(left: V, op: &str, right: V, span: Span) -> Fallible<V> {
 
 /// Compare two values for `assert l OP r`, dispatching `std.exact` ordering
 /// without dropping the operands needed for an assertion diff (ADR 0086).
-pub(crate) fn compare(left: &V, op: &str, right: &V, span: Span) -> Fallible<bool> {
+pub fn compare(left: &V, op: &str, right: &V, span: Span) -> Fallible<bool> {
     if let (V::Record(name, a, _), V::Record(_, b, _)) = (left, right)
         && let Some(kind) = exact_kind(name).filter(|k| *k != "BigFloat")
         && !matches!(op, "==" | "!=")

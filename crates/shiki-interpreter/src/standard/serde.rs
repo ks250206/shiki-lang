@@ -12,7 +12,7 @@ pub(crate) const MAX_VALUES: usize = 1 << 20;
 /// Arrays and objects nest at most this deep below the top-level value.
 const MAX_DEPTH: usize = 64;
 
-pub(crate) fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
+pub fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
     debug_assert_eq!(name, "Json.parse_value");
     super::result(parse(text(&args[0])), span)
 }
