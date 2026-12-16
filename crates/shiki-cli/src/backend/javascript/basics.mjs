@@ -1,8 +1,22 @@
 // The Rust scalar/text runtime limits each newly produced string to 1 MiB.
 const textLimit = 1048576;
-function textSize(s) { return new TextEncoder().encode(s).length; }
+// The UTF-8 length of s, as TextEncoder would encode it (a lone surrogate
+// becomes U+FFFD, three bytes), without allocating the encoding.
+function textSize(s) {
+  const n = s.length;
+  let size = n;
+  for (let i = 0; i < n; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) continue;
+    if (c < 0x800) size += 1;
+    else if (c <= 0xdbff && c >= 0xd800 && i + 1 < n && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) { size += 2; i++; }
+    else size += 2;
+  }
+  return size;
+}
 function checkedText(s, span) {
-  if (s.length > textLimit || textSize(s) > textLimit)
+  // A UTF-16 code unit takes at most three UTF-8 bytes.
+  if (s.length > textLimit / 3 && (s.length > textLimit || textSize(s) > textLimit))
     fail(span, "SHK-R007", "invalid string count or output exceeds 1 MiB");
   return s;
 }
@@ -93,6 +107,12 @@ function groupedText(s, separator, size) {
 // `[[fill]align][+][#][0][width][,|_][.precision][type]`, as basics::FormatSpec;
 // width and precision may be `N$`, taken from argument N (ADR 0123).
 function formatField(value, spec, args = []) {
+  // `{}`: the display text, as the general path below produces it.
+  if (spec === "") {
+    const s = value?.shaped !== undefined ? display(value.shaped, value.shape)
+      : display(value?.narrow !== undefined ? shown(value.narrow, value.dtype) : value);
+    return s.length > textLimit / 3 && textSize(s) > textLimit ? null : s;
+  }
   const parts = /^(?:(.)?([<>^]))?(\+)?(#)?(0)?(?:([0-9]+)(\$)?)?([,_])?(?:\.([0-9]+)(\$)?)?([eEfxXbogG?])?$/su.exec(spec);
   if (!parts) return null;
   let [, fill = " ", align, plus, alternate, zero, width = "", widthArg, group, precision, precisionArg, mode] = parts;
@@ -151,7 +171,10 @@ function formatField(value, spec, args = []) {
 }
 function formatValues([template, ...args], span) {
   const invalid = () => fail(span, "SHK-R007", "invalid format, argument count or output length");
-  let result = "", next = 0, offset = 0;
+  // `size` bounds the UTF-8 length of the result by three bytes a code
+  // unit, and is exact once that bound passes the limit, so a long text
+  // is measured at most once.
+  let result = "", next = 0, size = 0, exact = false;
   const used = args.map(() => false);
   for (const match of template.matchAll(/\{\{|\}\}|\{([0-9]*)(?::([^{}]*))?\}|[{}]|[^{}]+/gu)) {
     const token = match[0];
@@ -170,8 +193,12 @@ function formatValues([template, ...args], span) {
       part = formatField(args[index], match[2] ?? "", args);
       if (part === null) invalid();
     }
-    offset += textSize(part);
-    if (offset > textLimit) invalid();
+    if (exact) size += textSize(part);
+    else if ((size += part.length * 3) > textLimit) {
+      size = textSize(result) + textSize(part);
+      exact = true;
+    }
+    if (size > textLimit) invalid();
     result += part;
   }
   if (used.includes(false)) invalid();

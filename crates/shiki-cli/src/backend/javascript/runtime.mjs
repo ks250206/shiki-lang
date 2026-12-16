@@ -113,7 +113,7 @@ function withConsole(ctx, span, body, handler) {
   const emit = handler
     ? (text, from, site) => invoke({ ...from, emit: ctx.emit, error: ctx.error }, handler, site, text)
     : (text, from, site) => {
-        bytes += new TextEncoder().encode(text).length;
+        bytes += textSize(text);
         if (bytes > 65536) fail(site, "SHK-R006", "Console.capture exceeds 64 KiB");
         output += text;
       };
@@ -548,7 +548,7 @@ function replaceOwned(values, index, value, span) {
   if (!plainArray(values)) return replace(values, index, value, span);
   at(values, index, span);
   values = own(values, x => x.slice(), span);
-  values[index] = value;
+  values[slot(values, index)] = value;
   return deepen(values, value, span);
 }
 function assignPlaceOwned(value, path, item, span) {
@@ -556,7 +556,7 @@ function assignPlaceOwned(value, path, item, span) {
   const [[index, site], rest] = [path[0], path.slice(1)];
   const inner = assignPlace(at(value, index, site), rest, item, span);
   value = own(value, x => x.slice(), span);
-  value[index] = inner;
+  value[slot(value, index)] = inner;
   return deepen(value, inner, span);
 }
 function record(name, fields, span) {
@@ -607,12 +607,18 @@ function enumMapFromFn(ctx, name, variants, fn, span) {
   const values = variants.map(tag => invoke(ctx, fn, span, variant(tag, [], span)));
   return enumMap(name, variants, values, span);
 }
+// The array position of an Int index (a BigInt, or a number in emitted
+// arithmetic, ADR 0126), or -1 when it is out of bounds.
+function slot(values, index) {
+  const i = typeof index === "number" ? index : index >= 0n && index < 4294967296n ? Number(index) : -1;
+  return i >= 0 && i < values.length ? i : -1;
+}
 function at(values, index, span) {
   if (values.enumMap !== undefined) return values.values[values.variants.indexOf(index.tag)];
   if (values.soa) return soaRow(values, soaBounds(values, index, span), span);
-  if (index < 0n || index >= BigInt(values.length))
-    fail(span, "SHK-R007", "index " + index + " out of bounds for length " + values.length);
-  return values[index];
+  const i = slot(values, index);
+  if (i < 0) fail(span, "SHK-R007", "index " + index + " out of bounds for length " + values.length);
+  return values[i];
 }
 function replace(values, index, value, span) {
   if (values.enumMap !== undefined) {
@@ -624,7 +630,7 @@ function replace(values, index, value, span) {
   if (values.soa) return soaSetRow(values, index, value, span);
   at(values, index, span);
   const copy = values.slice();
-  copy[index] = value;
+  copy[slot(values, index)] = value;
   return array(copy, span);
 }
 // Ordered keys (ADR 0091): sortable() turns a tuple into an array of its
@@ -659,7 +665,7 @@ function assignPlace(value, path, item, span) {
   }
   const inner = assignPlace(at(value, step[0], step[1]), rest, item, span);
   const copy = value.slice();
-  copy[step[0]] = inner;
+  copy[slot(value, step[0])] = inner;
   return array(copy, span);
 }
 function updateRecord(base, fields, span) { return record(base.name, { ...base.fields, ...fields }, span); }
@@ -679,14 +685,47 @@ function compare(a, b, ctx = hookRoot, span = "0:0:0") {
     return a.length - b.length;
   }
   if (a instanceof Descending) return compare(b.key, a.key, ctx, span);
-  if (typeof a === "string") {
-    const left = Array.from(a), right = Array.from(b);
-    for (let i = 0; i < Math.min(left.length, right.length); i++) {
-      if (left[i] !== right[i]) return left[i].codePointAt(0) - right[i].codePointAt(0);
-    }
-    return left.length - right.length;
-  }
+  // Callers use only the sign of the result.
+  if (typeof a === "string") return textOrder(a, b);
   return a < b ? -1 : a > b ? 1 : 0;
+}
+// Orders of compare(sortable(x), sortable(y)) for arrays of one scalar
+// type, with the same signs and without allocating keys: Ints as BigInts,
+// strings by code point, F64 by its total order (-0 before +0, every NaN
+// last and equal to the others).
+function intOrder(x, y) { return x < y ? -1 : x > y ? 1 : 0; }
+function floatOrder(x, y) {
+  if (x < y) return -1;
+  if (x > y) return 1;
+  if (x === y) return x !== 0 || Object.is(x, y) ? 0 : Object.is(x, -0) ? -1 : 1;
+  const nx = x !== x, ny = y !== y;
+  return nx === ny ? 0 : nx ? 1 : -1;
+}
+// UTF-16 order is code point order except where a surrogate meets a unit
+// of U+E000..U+FFFF; move the surrogates above those units.
+function textOrder(x, y) {
+  const n = Math.min(x.length, y.length);
+  for (let i = 0; i < n; i++) {
+    let a = x.charCodeAt(i), b = y.charCodeAt(i);
+    if (a === b) continue;
+    if (a >= 0xd800 && b >= 0xd800) {
+      a = a >= 0xe000 ? a - 0x800 : a + 0x2000;
+      b = b >= 0xe000 ? b - 0x800 : b + 0x2000;
+    }
+    return a < b ? -1 : 1;
+  }
+  return x.length < y.length ? -1 : x.length > y.length ? 1 : 0;
+}
+// `v.sorted()`: a sorted copy, with the fast orders above when every
+// element is a plain Int, F64 or String (Char).
+function sortedCopy(ctx, v, span) {
+  const copy = v.slice(), kind = typeof copy[0];
+  if (kind === "bigint" || kind === "number" || kind === "string") {
+    let i = 1;
+    while (i < copy.length && typeof copy[i] === kind) i++;
+    if (i === copy.length) return copy.sort(kind === "bigint" ? intOrder : kind === "number" ? floatOrder : textOrder);
+  }
+  return copy.sort((x, y) => compare(sortable(x), sortable(y), ctx, span));
 }
 function equal(a, b) {
   if (typeof a !== "object") return a === b;
@@ -1282,7 +1321,11 @@ function integer(a, op, b, bits) {
 // leave the safe range.
 const SAFE_INT = Number.MAX_SAFE_INTEGER;
 function norm(x) {
-  return typeof x === "bigint" && x >= -9007199254740991n && x <= 9007199254740991n ? Number(x) : x;
+  if (typeof x !== "bigint") return x;
+  // Rounding is monotonic and 2^53 - 1 is exact, so the rounded value is
+  // safe exactly when x is.
+  const n = Number(x);
+  return n >= -SAFE_INT && n <= SAFE_INT ? n : x;
 }
 function big(x) { return typeof x === "number" ? BigInt(x) : x; }
 function islow(a, op, b, span) { return norm(binary(big(a), op, big(b), -64, span)); }
@@ -1352,9 +1395,25 @@ function stride(start, end, step) {
   const limit = end > start ? (end - start + step - 1n) / step : 0n;
   return {
     [depth]: 1, limit, stride: true, start, end, step,
-    *[Symbol.iterator]() { for (let i = start; i < end; i += step) yield i; },
+    [Symbol.iterator]() { return new StrideCursor(start, end, step); },
     *backward() { for (let k = limit; k > 0n;) yield start + --k * step; }
   };
+}
+// The forward iterator of a stride: a plain object, cheaper to resume than
+// a generator, with the same values.
+class StrideCursor {
+  constructor(next, end, step) { this.at = next; this.end = end; this.step = step; }
+  [Symbol.iterator]() { return this; }
+  next() {
+    const i = this.at;
+    if (i < this.end) { this.at = i + this.step; return { value: i, done: false }; }
+    return { value: undefined, done: true };
+  }
+}
+function strideItems(v) {
+  const items = [];
+  for (let i = v.start; i < v.end; i += v.step) items.push(i);
+  return items;
 }
 // The kind of a std.exact record (ADR 0173), whose operators are exact.
 function exactKind(value) {
@@ -2204,7 +2263,7 @@ function method(ctx, v, op, args, bits, span) {
     case "is_permutation_of": return permutationOf(v, a);
     case "starts_with": return v.startsWith(a);
     case "ends_with": return v.endsWith(a);
-    case "byte_len": return BigInt(new TextEncoder().encode(v).length);
+    case "byte_len": return BigInt(textSize(v));
     case "trim": return v.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
     case "trim_start": return v.replace(/^\p{White_Space}+/u, "");
     case "trim_end": return v.replace(/\p{White_Space}+$/u, "");
@@ -2299,7 +2358,7 @@ function method(ctx, v, op, args, bits, span) {
         result.push(array(v.slice(i, i + size), span));
       return array(result, span);
     }
-    case "sorted": return array(v.slice().sort((x, y) => compare(sortable(x), sortable(y), ctx, span)), span);
+    case "sorted": return array(sortedCopy(ctx, v, span), span);
     case "push": return array([...v, a], span);
     case "slice": return a < 0n || a > b || b > BigInt(v.length) ? none() :
       some(array(v.slice(Number(a), Number(b)), span));
@@ -2362,7 +2421,8 @@ function method(ctx, v, op, args, bits, span) {
     }}, [v], span);
     case "scan": return aggregate({ limit: v.limit, *iterate(ctx) {
       let acc = a;
-      for (const x of iterable(v, ctx)) { acc = invoke(ctx, b, span, acc, x); yield acc; }
+      const site = ctx.cursorSite ?? span;
+      for (const x of iterable(v, ctx)) { acc = invoke(ctx, b, site, acc, x); yield acc; }
     }}, [v, a, b], span);
     case "unzip": {
       const left = [], right = [];
@@ -2397,8 +2457,8 @@ function method(ctx, v, op, args, bits, span) {
       yield* iterable(a, nested);
     }}, [v, a], span);
     case "flat_map": return aggregate({ *iterate(ctx) {
-      const nested = childCursor(ctx, span);
-      for (const x of iterable(v, nested)) yield* iterable(invoke(ctx, a, span, x), nested);
+      const nested = childCursor(ctx, span), site = ctx.cursorSite ?? span;
+      for (const x of iterable(v, nested)) yield* iterable(invoke(ctx, a, site, x), nested);
     }}, [v, a], span);
     case "step_by": {
       if (v.stride) {
@@ -2433,22 +2493,25 @@ function method(ctx, v, op, args, bits, span) {
         return array(op === "take" ? v.slice(0, n) : v.slice(n), span);
       }
       const pipeline = aggregate({ *iterate(ctx, reverse = false) {
+        // A callback reports the consumer's call site, as Cursor::poll
+        // applies it at the span of the traversal.
         let index = 0n, skipping = true;
+        const site = ctx.cursorSite ?? span;
         if (op === "take" && a === 0n) return;
         for (const x of reverse ? v.backward(ctx) : iterable(v, ctx)) {
-          if (op === "map") yield invoke(ctx, a, span, x);
-          else if (op === "filter") { if (invoke(ctx, a, span, x)) yield x; }
+          if (op === "map") yield invoke(ctx, a, site, x);
+          else if (op === "filter") { if (invoke(ctx, a, site, x)) yield x; }
           else if (op === "filter_map") {
-            const item = invoke(ctx, a, span, x);
+            const item = invoke(ctx, a, site, x);
             if (item.tag === "Some") yield item.fields[0];
-          } else if (op === "take_while") { if (!invoke(ctx, a, span, x)) return; yield x; }
+          } else if (op === "take_while") { if (!invoke(ctx, a, site, x)) return; yield x; }
           else if (op === "map_while") {
-            const item = invoke(ctx, a, span, x);
+            const item = invoke(ctx, a, site, x);
             if (item.tag !== "Some") return;
             yield item.fields[0];
           }
           else if (op === "skip_while") {
-            if (skipping && invoke(ctx, a, span, x)) continue;
+            if (skipping && invoke(ctx, a, site, x)) continue;
             skipping = false;
             yield x;
           } else if (op === "skip") { if (++index > a) yield x; }
@@ -2514,7 +2577,7 @@ function method(ctx, v, op, args, bits, span) {
       for (const item of iterable(v, ctx)) result = queuePush(ctx, result, item, false, span);
       return result;
     }
-    case "collect": return array([...iterable(v, ctx)], span);
+    case "collect": return array(v.stride ? strideItems(v) : [...iterable(v, ctx)], span);
     // collect() into Result/Option (#215): stops at the first Err or None.
     case "@sequence": {
       const payloads = [];
