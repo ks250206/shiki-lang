@@ -2157,3 +2157,32 @@ async fn main() effects { Async, FileSystem, Console } {
         assert_eq!(run("js"), expected, "{name}");
     }
 }
+
+/// The regex size limit (ADR 0179) sits where the 64-bit interpreter puts
+/// it. The place depends on the pointer width, so the conformance fixture
+/// stays far from it and the exact boundary is checked here.
+#[test]
+#[ignore = "requires Node.js 24"]
+fn regex_size_limit_matches_the_interpreter() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("limit.shiki"),
+        r#"
+import std.regex
+fn main() effects { Console } {
+  for p in ["\\w{20}", "\\w{21}", "a{32761}", "a{32762}", ".{1048}", ".{1049}", "\\pL{24}", "\\pL{25}", "a{1000}{30}", "a{1000}{40}", "(?i)\\w{20}", "[a-z]{3000}"] {
+    println(p + " " + regex.is_match(p, "x").to_string())
+  }
+}
+"#,
+    )
+    .unwrap();
+    let run = |target| success(cli(dir, &["run", "limit.shiki", "--target", target]));
+    let expected = run("interpreter");
+    assert!(
+        expected.contains("\\w{21} Err(\"invalid or oversized regex\")"),
+        "{expected}"
+    );
+    assert_eq!(run("js"), expected);
+}
