@@ -275,6 +275,7 @@ pub(super) fn generate(program: &Program, checked: &Checked<'_>) -> Fallible<Mod
     for (call, file) in [
         ("\"Toml.", include_str!("formats.mjs")),
         ("\"Yaml.", include_str!("formats.mjs")),
+        ("\"Yaml.", include_str!("yamlread.mjs")),
         ("calendarOp(", include_str!("calendar.mjs")),
         ("regexOp(", include_str!("regex.mjs")),
         ("digestOp(", include_str!("digest.mjs")),
