@@ -2389,22 +2389,40 @@ fn wasm_runner_writes_large_output_and_locates_stack_exhaustion() {
     assert!(wasm.status.success(), "{wasm:?}");
     assert!(wasm.stdout.len() > 1 << 20);
     assert_eq!(wasm.stdout, reference.stdout);
-    // A deep value shown at the bottom of a deep recursion needs more
-    // linear-memory stack than the module has.
-    let deep = dir.path().join("deep.shiki");
-    fs::write(
-        &deep,
-        "enum L { Nil, Cons(Int, L) }\nfn build(n: Int) -> L {\n  let mut l = L.Nil\n  for i in 0..<n { l = L.Cons(i, l) }\n  l\n}\nfn rec(n: Int, l: L) -> Int { if n == 0 { l.to_string().len() } else { rec(n - 1, l) } }\nfn main() effects { Console } {\n  println(rec(9990, build(9990)))\n}\n",
-    )
-    .unwrap();
-    let wasm = run(&deep, "wasm");
-    assert_eq!(wasm.status.code(), Some(1), "{wasm:?}");
-    let stderr = String::from_utf8_lossy(&wasm.stderr);
-    assert!(
-        stderr.contains("deep.shiki:7:4: error[SHK-R005]: call depth limit exceeded"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("SHK-B002"), "{stderr}");
+    // A function with many locals takes more linear-memory stack per call
+    // than 9,000 calls leave, with or without the runtime library: the
+    // program's own part is not optimized (ADR 0220).
+    let mut heavy = String::from("fn heavy(n: Int, k: Int) -> Int {\n  if n == 0 { return k }\n");
+    for i in 0..150 {
+        heavy.push_str(&match i % 3 {
+            0 => format!("  let v{i} = [k, {i}].len() + k * {i}\n"),
+            1 => format!(
+                "  let v{i} = if k > {i} {{ k - {i} }} else {{ match k % 3 {{ 0 => k, _ => {i} }} }}\n"
+            ),
+            _ => format!("  let v{i} = format(\"{{}}\", k + {i}).len()\n"),
+        });
+    }
+    heavy.push_str("  heavy(n - 1, (v0 + v1 + v2 + v149) % 7) + 3\n}\n");
+    heavy.push_str("fn main() effects { Console } {\n  println(heavy(9000, 1))\n}\n");
+    let deep = dir.path().join("heavy.shiki");
+    fs::write(&deep, heavy).unwrap();
+    for cache in [None, Some("off")] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        if let Some(cache) = cache {
+            command.env("SHIKI_BUILD_CACHE", cache);
+        }
+        let wasm = command
+            .args(["run", deep.to_str().unwrap(), "--target", "wasm"])
+            .output()
+            .unwrap();
+        assert_eq!(wasm.status.code(), Some(1), "{wasm:?}");
+        let stderr = String::from_utf8_lossy(&wasm.stderr);
+        assert!(
+            stderr.contains("heavy.shiki:1:4: error[SHK-R005]: call depth limit exceeded"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("SHK-B002"), "{stderr}");
+    }
 }
 
 /// A WASI module has the interpreter's call depth limit (10,000) on both the
@@ -2982,6 +3000,32 @@ fn parallel_wasm_builds_share_one_runtime_library() {
         String::from_utf8_lossy(&linked.stderr)
             .contains("error[SHK-R005]: call depth limit exceeded"),
         "{linked:?}"
+    );
+
+    // Showing a deep value at the bottom of a deep recursion runs out of
+    // the module's linear-memory stack in a single crate. The optimized
+    // library takes less stack, so the module prints what the interpreter
+    // prints.
+    let shown = dir.path().join("shown.shiki");
+    fs::write(
+        &shown,
+        "enum L { Nil, Cons(Int, L) }\nfn build(n: Int) -> L {\n  let mut l = L.Nil\n  for i in 0..<n { l = L.Cons(i, l) }\n  l\n}\nfn rec(n: Int, l: L) -> Int { if n == 0 { l.to_string().len() } else { rec(n - 1, l) } }\nfn main() effects { Console } {\n  println(rec(9990, build(9990)))\n}\n",
+    )
+    .unwrap();
+    let run =
+        |cache: &Path| with_cache(cache, &["run", shown.to_str().unwrap(), "--target", "wasm"]);
+    let linked = run(&cache);
+    assert!(linked.status.success(), "{linked:?}");
+    assert_eq!(
+        linked.stdout,
+        cli(&["run", shown.to_str().unwrap(), "--target", "interpreter"]).stdout
+    );
+    let single = run(Path::new("off"));
+    assert_eq!(single.status.code(), Some(1), "{single:?}");
+    assert!(
+        String::from_utf8_lossy(&single.stderr)
+            .contains("shown.shiki:7:4: error[SHK-R005]: call depth limit exceeded"),
+        "{single:?}"
     );
 }
 
