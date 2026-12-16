@@ -2891,6 +2891,25 @@ fn main() effects { Console } {
 ";
 
 /// The library entry of a cache directory, `runtime-v1/<key>`.
+/// The failure records of the runtime libraries in `cache`: a library that
+/// did not build (`.failed`) and a program that did not link (`.unlinked`).
+fn library_failures(cache: &Path) -> String {
+    let Ok(entries) = fs::read_dir(cache.join("runtime-v1")) else {
+        return "no runtime-v1 directory".into();
+    };
+    let mut out = String::new();
+    for path in entries.map(|e| e.unwrap().path()) {
+        if path
+            .extension()
+            .is_some_and(|e| e == "failed" || e == "unlinked")
+        {
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            out.push_str(&format!("== {}\n{text}\n", path.display()));
+        }
+    }
+    out
+}
+
 fn library_entries(cache: &Path) -> Vec<std::path::PathBuf> {
     let Ok(entries) = fs::read_dir(cache.join("runtime-v1")) else {
         return Vec::new();
@@ -2958,7 +2977,11 @@ fn native_programs_link_the_cached_runtime_library() {
     // The first build builds the library, the next ones reuse it.
     let (linked, output) = build(&cache, &adt, "linked");
     assert_eq!(output, expected);
-    assert_ne!(linked, single, "the program did not link the library");
+    assert!(
+        linked != single,
+        "the program did not link the library:\n{}",
+        library_failures(&cache)
+    );
     let [entry] = library_entries(&cache).try_into().unwrap();
     let root = cache.join("runtime-v1");
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
@@ -3108,7 +3131,12 @@ fn native_programs_with_cargo_features_link_their_runtime_library() {
     // Cargo builds the library, and the program's own part links it.
     let (linked, output) = build(&cache, "linked");
     assert_eq!(output, expected);
-    assert_ne!(linked, single, "the program did not link the library");
+    assert!(
+        linked != single,
+        "the program did not link the library (compilations {:?}):\n{}",
+        count(),
+        library_failures(&cache)
+    );
     assert_eq!(count(), ["cargo", "cargo", "rustc"]);
     let [entry] = library_entries(&cache).try_into().unwrap();
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;

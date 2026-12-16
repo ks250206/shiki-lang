@@ -26,6 +26,8 @@ const HASH: &str = "sha256";
 /// name of each, one per line (ADR 0230).
 const DEPS: &str = "deps";
 const DEPS_HASH: &str = "deps.sha256";
+/// The extension of the record of a program that did not link.
+const UNLINKED: &str = "unlinked";
 /// The library is optimized like the direct path. Overflow checks stay on,
 /// as in the unoptimized single-crate build.
 const FLAGS: [&str; 2] = ["-Copt-level=2", "-Coverflow-checks=on"];
@@ -117,6 +119,21 @@ impl Library {
 
     fn entry(&self) -> PathBuf {
         self.root.join(&self.key)
+    }
+
+    /// Keep the compiler's messages when a program's own part did not link
+    /// with this library, which leaves the build on its single crate, and
+    /// drop them once a program links. The build never shows them.
+    pub(super) fn unlinked(&self, messages: Option<&[u8]>) {
+        let record = self.root.join(format!("{}.{UNLINKED}", self.key));
+        match messages {
+            Some(messages) => {
+                let _ = fs::write(record, messages);
+            }
+            None => {
+                let _ = fs::remove_file(record);
+            }
+        }
     }
 
     /// Copy the cached library into `dir` when it is trusted and its bytes
@@ -390,6 +407,7 @@ impl Library {
         for (_, path) in built.into_iter().skip(KEEP) {
             let _ = fs::remove_dir_all(&path);
             let _ = fs::remove_file(path.with_extension("lock"));
+            let _ = fs::remove_file(path.with_extension(UNLINKED));
         }
     }
 }

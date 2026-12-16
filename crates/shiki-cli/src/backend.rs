@@ -363,7 +363,8 @@ fn compile_linked(
     suffix: &str,
 ) -> Option<PathBuf> {
     let triple = if target == "wasm" { WASI } else { HOST };
-    let library = runtime_library::Library::new(triple, features)?.install(dir)?;
+    let cached = runtime_library::Library::new(triple, features)?;
+    let library = cached.install(dir)?;
     let source = dir.join("program.rs");
     let binary = dir.join("program").with_extension(suffix);
     fs::write(&source, program).ok()?;
@@ -384,7 +385,9 @@ fn compile_linked(
     rustc.arg(&source).arg("-o").arg(&binary);
     link_args(&mut rustc, dir, target);
     let result = rustc.output().ok()?;
-    result.status.success().then_some(binary)
+    let linked = result.status.success();
+    cached.unlinked((!linked).then_some(&result.stderr[..]));
+    linked.then_some(binary)
 }
 
 fn compile_program(
