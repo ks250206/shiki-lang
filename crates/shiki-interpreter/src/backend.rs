@@ -475,8 +475,11 @@ fn method(v:V,n:&str,mut a:Vec<V>,d:usize,s:Span)->Eval{{
 fn fail(d: Diagnostic) -> ! {
     release_files();
     // `Cli.exit` unwound the program (ADR 0209).
-    if let Some(code) = cli::STATUS.get() {
-        std::process::exit(i32::from(*code))
+    if let Some(&(site, code)) = cli::STATUS.get()
+        && d.code == "SHK-R011"
+        && d.span == site
+    {
+        std::process::exit(i32::from(code))
     }
     match shiki_located(d.span.file, d.span.start) {
         Some(at) => eprintln!("{at}: error[{}]: {}", d.code, d.message),

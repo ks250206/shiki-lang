@@ -517,9 +517,11 @@ fn decrease(value: i64, previous: Option<i64>, s: Span) -> Fallible<i64> {
 mod cli {
     use super::*;
 
-    /// The status of the first `Cli.exit`. The trap it raises unwinds the
-    /// program, running its `defer` blocks, and `fail` then exits with it.
-    pub(crate) static STATUS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    /// The site and status of the first `Cli.exit`. The trap it raises
+    /// unwinds the program, running its `defer` blocks, and `fail` then
+    /// exits with the status when that trap ends the program, as the
+    /// interpreter's `run_cli` does.
+    pub(crate) static STATUS: std::sync::OnceLock<(Span, u8)> = std::sync::OnceLock::new();
 
     /// The program's own arguments: those after a leading `--policy FILE`
     /// and one `--`, as `shiki run --target native FILE -- ARG...` passes them.
@@ -564,7 +566,7 @@ mod cli {
                     let code = u8::try_from(args[0].integer()).map_err(|_| {
                         Diagnostic::new("SHK-R011", span, "exit code must be 0..255")
                     })?;
-                    STATUS.get_or_init(|| code);
+                    STATUS.get_or_init(|| (span, code));
                     return Err(Diagnostic::new(
                         "SHK-R011",
                         span,
