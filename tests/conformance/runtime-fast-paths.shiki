@@ -1,0 +1,47 @@
+// Values that the runtimes' fast paths handle: sorted scalars, ordered
+// strings, UTF-8 sizes, Int ranges and indexes, and Int arithmetic at the
+// edges of the safe and 64-bit ranges.
+fn main() effects { Console } {
+  // F64 sorts by its total order: -0 before +0 and every NaN last.
+  let fs = [3.0, -0.0, 0.0, F64.NAN, -1.5, F64.INFINITY, 0.0 - F64.INFINITY, -0.0, 0.0 - F64.NAN, 2.0]
+  println(fs.sorted())
+  println([1.0].sorted())
+  let is = [5, -3, Int.MAX, Int.MIN, 0, 5, 1, 9007199254740993, -9007199254740993]
+  println(is.sorted())
+  let none: Array[Int] = []
+  println(none.sorted())
+  // Strings order by code point, not by UTF-16 unit.
+  let ss = ["b", "a", "", "ab", "\u{FF5E}", "\u{1F600}", "\u{E000}", "é", "aa", "\u{10000}"]
+  println(ss.sorted())
+  println(("\u{1F600}" < "\u{FF5E}", "\u{E000}" < "\u{10000}", "ab" < "abc", "b" > "abc"))
+  println(['z', '\u{1F600}', '\u{FFFF}', 'a'].sorted())
+  println([(2, "b"), (1, "\u{1F600}"), (1, "\u{FFFF}")].sorted())
+  println(ss.iter().map(fn(s: String) -> Int { s.byte_len() }).collect())
+  println(format("{}|{:>6}|{}|{:?}", "h\u{E9}llo\u{1F600}", "\u{E9}", 3.5, "\u{1F600}"))
+  // Int ranges, empty and negative ones and the 64-bit edges included.
+  println((0..<0).collect())
+  println((5..<2).collect())
+  println((-3..=2).collect())
+  println((-10..<10).step_by(3).collect())
+  println((0..<10).skip(4).take(3).collect())
+  println((Int.MAX - 2..=Int.MAX).collect())
+  println((Int.MIN..<Int.MIN + 3).collect())
+  println((0..<5).rev().collect())
+  println((0..<1000000).count())
+  let r = 1..<6
+  let mut t = 0
+  for x in r {
+    t += x
+  }
+  println(t)
+  // Indexes from a counter and from a stored Int.
+  let xs = [10, 20, 30]
+  let mut ys = xs
+  ys[2] = 7
+  let i = 1
+  println((xs, ys, xs[i], ys[i + 1]))
+  // Int arithmetic across the safe-integer and 64-bit edges.
+  let big = 9007199254740991
+  println((big + 1, big + 2, 0 - big - 2, Int.MAX - 1 + 1, Int.MIN + 1 - 1, 4611686018427387904 * -2))
+  println((Int.MAX / -1, Int.MIN % 7, -7 / 2, -7 % 2, Int.MAX < Int.MIN, Int.MIN <= Int.MIN))
+}

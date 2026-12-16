@@ -231,6 +231,39 @@ fn consuming_callbacks_grow_in_linear_time() {
     assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
 }
 
+// `format` bounds its output by three bytes a UTF-16 unit and measures the
+// UTF-8 size only past that bound, so growing a text through `format` is
+// linear; measuring every argument took seconds here (ADR 0214).
+#[test]
+#[ignore = "requires Node.js 24"]
+fn format_grows_a_text_in_linear_time() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("grow.shiki"),
+        "fn main() effects { Console } {
+  let mut s = \"\"
+  for i in 0..<12000 {
+    s = format(\"{}{}\", s, \"abcdefghi\\u{E9}\")
+  }
+  println((s.len(), s.byte_len()))
+}
+",
+    )
+    .unwrap();
+    success(cli(
+        dir,
+        &["build", "grow.shiki", "--target", "js", "-o", "grow.mjs"],
+    ));
+    let start = std::time::Instant::now();
+    let out = Command::new("node")
+        .arg(dir.join("grow.mjs"))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "(120000, 132000)\n");
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
 #[test]
 #[ignore = "requires Node.js 24"]
 fn handed_records_update_in_place() {
@@ -524,6 +557,8 @@ fn compare_execution_and_trap_spans() {
         "syntax-ergonomics",
         "error-conversion",
         "affine-loops",
+        // Sorting, UTF-8 sizes, ranges and indexes on fast paths (ADR 0214).
+        "runtime-fast-paths",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
