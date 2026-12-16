@@ -1,0 +1,28 @@
+// Map queries whose arguments assign the receiver read the value from
+// before the arguments, and take and skip counts keep their full width
+// on 32-bit targets (ADR 0217).
+fn main() effects { Console } {
+  let mut m: Map[Int, Int] = Map.new()
+  m = m.insert(1, 10)
+  println(m.get({ m = m.insert(1, 20);
+    1
+  }))
+  println(m.get(1))
+  println(m.contains_key({ m = m.remove(1);
+    1
+  }))
+  println(m.contains_key(1))
+  m = m.insert(2, 5)
+  println(m.get_or({ m = m.insert(2, 7);
+    2
+  }, 0))
+  println(m.get_or(2, 0))
+  let xs = (0..<10).map(fn(x: Int) -> Int { 100 / (9 - x) }).take(9).collect()
+  println(xs)
+  println((0..<10).skip(3).take(4).collect())
+  println((0..<10).skip(20).count())
+  println((0..<10).take(20).count())
+  println((0..<5000000000).take(5000000000).count())
+  println((0..<5000000000).skip(5000000000).count())
+  println((0..<10).skip(5000000000).count())
+}

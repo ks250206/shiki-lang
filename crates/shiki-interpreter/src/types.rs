@@ -1013,6 +1013,96 @@ pub struct Globals<'a> {
     /// address of the source expression they replace. Every backend lowers
     /// the replacement, which uses only existing expression forms.
     pub rewrites: HashMap<usize, Expr>,
+    /// The names that close-name hints search, built on the first unknown
+    /// name after collection (ADR 0212).
+    hints: std::sync::OnceLock<Hints>,
+}
+
+/// The candidates of close-name hints, indexed once per program so that a
+/// hint costs time in the names it can offer rather than in every declared
+/// name (ADR 0212). Display names are those of [`display_name`].
+pub(crate) struct Hints {
+    /// Display names of functions and operations without a dot, and every
+    /// variant key, that a source name can spell.
+    pub plain: shiki_syntax::suggest::Names,
+    /// For each `owner.` prefix of the display name of a function or an
+    /// operation, the rest of the name.
+    pub members: HashMap<String, Vec<String>>,
+    /// The keys of `Globals::methods` by display name.
+    pub method_owners: HashMap<String, Vec<String>>,
+    /// The key of the enum that a display name finds first.
+    pub enums: HashMap<String, String>,
+    /// Variant tags (after `@`) by the display name of their enum.
+    pub variants: HashMap<String, Vec<String>>,
+    /// Display names of the enums that declare a scoped variant, by tag.
+    pub scoped: HashMap<String, Vec<String>>,
+}
+
+impl Globals<'_> {
+    pub(crate) fn hints(&self) -> &Hints {
+        self.hints.get_or_init(|| {
+            let declared: Vec<String> = self
+                .functions
+                .keys()
+                .chain(self.operations.keys())
+                .map(|k| display_name(k))
+                .collect();
+            let mut members = HashMap::<String, Vec<String>>::new();
+            for name in &declared {
+                for (i, _) in name.match_indices('.') {
+                    members
+                        .entry(name[..i].to_owned())
+                        .or_default()
+                        .push(name[i + 1..].to_owned());
+                }
+            }
+            let mut method_owners = HashMap::<String, Vec<String>>::new();
+            for ty in self.methods.keys() {
+                method_owners
+                    .entry(display_name(ty))
+                    .or_default()
+                    .push(ty.clone());
+            }
+            // The first match in the map's own order, as a search finds it.
+            let mut enums = HashMap::new();
+            for name in self.enums.keys() {
+                enums
+                    .entry(display_name(name))
+                    .or_insert_with(|| name.clone());
+            }
+            let mut variants = HashMap::<String, Vec<String>>::new();
+            let mut scoped = HashMap::<String, Vec<String>>::new();
+            for (key, (owner, _)) in &self.variants {
+                let shown = display_name(owner);
+                if let Some((scope, tag)) = key.rsplit("::").next().and_then(|k| k.split_once('@'))
+                    && !scope.is_empty()
+                {
+                    scoped
+                        .entry(tag.to_owned())
+                        .or_default()
+                        .push(shown.clone());
+                }
+                variants
+                    .entry(shown)
+                    .or_default()
+                    .push(key.rsplit('@').next().unwrap_or(key).to_owned());
+            }
+            // Internal bindings are never spelled in source.
+            let plain = declared
+                .into_iter()
+                .filter(|k| !k.contains('.'))
+                .chain(self.variants.keys().cloned())
+                .filter(|n| n.starts_with(|c: char| c.is_alphabetic() || c == '_'));
+            Hints {
+                plain: shiki_syntax::suggest::Names::new(plain),
+                members,
+                method_owners,
+                enums,
+                variants,
+                scoped,
+            }
+        })
+    }
 }
 
 // Linked symbols carry a module prefix. Diagnostics use the source spelling.
@@ -1898,20 +1988,7 @@ impl<'a> Globals<'a> {
             return None;
         }
         let local = name.text.rsplit("::").next().unwrap_or(&name.text);
-        let mut owners: Vec<String> = self
-            .variants
-            .iter()
-            .filter(|(key, _)| {
-                key.rsplit("::")
-                    .next()
-                    .and_then(|k| k.split_once('@'))
-                    .is_some_and(|(owner, t)| !owner.is_empty() && t == local)
-            })
-            .map(|(_, (owner, _))| display_name(owner))
-            .collect();
-        if owners.is_empty() {
-            return None;
-        }
+        let mut owners = self.hints().scoped.get(local)?.clone();
         owners.sort();
         let spellings: Vec<String> = owners.iter().map(|o| format!("{o}.{local}")).collect();
         Some(Diagnostic::new(

@@ -1711,8 +1711,24 @@ impl Vm<'_> {
         Ok(())
     }
 
+    /// Cancellation, coverage and the debugger at an expression. Most runs
+    /// have none of them, so the check stays inline in `expr`.
     #[cfg(not(target_family = "wasm"))]
+    #[inline(always)]
     fn visit(&self, expr: &Expr, env: &Env) -> Result<(), Exit> {
+        if self.control.deadlines.is_empty()
+            && self.control.groups.is_empty()
+            && self.control.coverage.is_none()
+            && self.control.debugger.is_none()
+        {
+            return Ok(());
+        }
+        self.visit_slow(expr, env)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[inline(never)]
+    fn visit_slow(&self, expr: &Expr, env: &Env) -> Result<(), Exit> {
         if !self.control.deadlines.is_empty() || !self.control.groups.is_empty() {
             self.check_cancelled(expr.span)?;
         }
@@ -1927,6 +1943,20 @@ impl Vm<'_> {
         Ok(true)
     }
 
+    /// Whether a loop may run on the numeric fast path: nothing observes
+    /// its individual expressions.
+    fn fast_numeric(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        return self.fuel.is_none()
+            && self.control.debugger.is_none()
+            && self.control.coverage.is_none()
+            && self.control.deadlines.is_empty()
+            && self.control.groups.is_empty();
+        #[cfg(target_family = "wasm")]
+        self.fuel.is_none()
+    }
+
+    #[inline]
     fn consume_fuel(&self, span: Span) -> Result<(), Exit> {
         if let Some(fuel) = &self.fuel {
             let remaining = fuel.get();
@@ -2133,16 +2163,8 @@ impl Vm<'_> {
             return self.eval(replacement, env);
         }
         let span = expr.span;
-        #[cfg(not(target_family = "wasm"))]
-        let fast_numeric = self.fuel.is_none()
-            && self.control.debugger.is_none()
-            && self.control.coverage.is_none()
-            && self.control.deadlines.is_empty()
-            && self.control.groups.is_empty();
-        #[cfg(target_family = "wasm")]
-        let fast_numeric = self.fuel.is_none();
         if matches!(expr.kind, For(..) | While(..))
-            && fast_numeric
+            && self.fast_numeric()
             && let Some(result) = numeric::run(
                 expr,
                 env,
@@ -2326,7 +2348,7 @@ impl Vm<'_> {
             Update(_, fields, base) => {
                 let mut values = Vec::with_capacity(fields.len());
                 for (n, e) in fields {
-                    values.push((n.text.clone(), self.expr(e, env)?));
+                    values.push((n.text.as_str(), self.expr(e, env)?));
                 }
                 let value = self.expr(base, env)?.update_record(values, span)?;
                 self.checked_update(value, span)?

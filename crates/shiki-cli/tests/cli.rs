@@ -193,6 +193,52 @@ fn every_err_or_none_from_main_fails_the_run() {
 }
 
 #[test]
+fn many_unknown_names_check_in_linear_time() {
+    // Each hint searched every declared name, and each report scanned the
+    // file from its start: 2000 such errors took over 4 s and 4000 over
+    // 20 s in a release build (ADR 0212). This input takes about 2 s in a
+    // debug build.
+    let n = 1500;
+    let mut source = String::new();
+    for i in 0..n {
+        source.push_str(&format!(
+            "enum E{i} {{ Red, Green }}\nfn f{i}(count: Int) -> Int {{\n  let c = E{i}.Gren\n  cuont + {i}\n}}\n"
+        ));
+    }
+    source.push_str("fn main() {}\n");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("many.shiki");
+    fs::write(&path, source).unwrap();
+    let started = std::time::Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .args(["check", path.to_str().unwrap()])
+        .env("SHIKI_EXCERPT", "1")
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let last = 5 * (n - 1) + 1;
+    for expected in [
+        format!(
+            "many.shiki:{}:11: error[SHK-N001]: unknown name 'E{}.Gren'; did you mean 'E{}.Green'?\n",
+            last + 2,
+            n - 1,
+            n - 1
+        ),
+        format!(
+            "many.shiki:{}:3: error[SHK-N001]: unknown name 'cuont'; did you mean 'count'?\n",
+            last + 3
+        ),
+        format!("{} |   cuont + {}\n", last + 3, n - 1),
+    ] {
+        assert!(stderr.contains(&expected), "{expected}");
+    }
+    assert_eq!(stderr.matches("error[").count(), 2 * n);
+    assert!(elapsed.as_secs() < 15, "{elapsed:?}");
+}
+
+#[test]
 fn test_reports_every_failure_and_a_summary() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("t.shiki");

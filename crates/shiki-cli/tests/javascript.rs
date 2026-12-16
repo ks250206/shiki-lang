@@ -231,6 +231,39 @@ fn consuming_callbacks_grow_in_linear_time() {
     assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
 }
 
+// `format` bounds its output by three bytes a UTF-16 unit and measures the
+// UTF-8 size only past that bound, so growing a text through `format` is
+// linear; measuring every argument took seconds here (ADR 0214).
+#[test]
+#[ignore = "requires Node.js 24"]
+fn format_grows_a_text_in_linear_time() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("grow.shiki"),
+        "fn main() effects { Console } {
+  let mut s = \"\"
+  for i in 0..<12000 {
+    s = format(\"{}{}\", s, \"abcdefghi\\u{E9}\")
+  }
+  println((s.len(), s.byte_len()))
+}
+",
+    )
+    .unwrap();
+    success(cli(
+        dir,
+        &["build", "grow.shiki", "--target", "js", "-o", "grow.mjs"],
+    ));
+    let start = std::time::Instant::now();
+    let out = Command::new("node")
+        .arg(dir.join("grow.mjs"))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "(120000, 132000)\n");
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
 #[test]
 #[ignore = "requires Node.js 24"]
 fn handed_records_update_in_place() {
@@ -483,6 +516,7 @@ fn compare_execution_and_trap_spans() {
         "review-regressions",
         "user-effects",
         "direct-structs-quantities",
+        "direct-methods-collections",
         "js-std-additions",
         "shared-cells",
         "trait-associated-functions",
@@ -524,6 +558,11 @@ fn compare_execution_and_trap_spans() {
         "syntax-ergonomics",
         "error-conversion",
         "affine-loops",
+        // Sorting, UTF-8 sizes, ranges and indexes on fast paths (ADR 0214).
+        "runtime-fast-paths",
+        // Early exits leave the callback, not the enclosing function.
+        "direct-callback-exits",
+        "direct-queries-and-counts",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
@@ -1349,6 +1388,55 @@ fn depth_checks_follow_evaluation_order_and_report_closure_call_sites() {
 }"#
         .replace("TERMINAL", terminal);
         compare(&src, None, None);
+    }
+}
+
+// A lazy stage applies its callback where the pipeline is consumed, as
+// the interpreter's cursor does: a call depth trap inside `.map(...)`
+// reports the consuming call or `for` loop, not the stage (ADR 0214).
+#[test]
+#[ignore = "requires Node.js 24"]
+fn lazy_stage_callbacks_report_the_consuming_site() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    for (consumer, site) in [
+        ("it.sum() + 1", "site.shiki:4:5:"),
+        (
+            "it.fold(0, fn(a: Int, b: Int) -> Int { a + b }) + 1",
+            "site.shiki:4:5:",
+        ),
+        (
+            "it.filter(fn(x: Int) -> Bool { x >= 0 }).count() + 1",
+            "site.shiki:4:5:",
+        ),
+        (
+            "it.scan(0, fn(a: Int, b: Int) -> Int { a + b }).count() + 1",
+            "site.shiki:4:5:",
+        ),
+        (
+            "let mut s = 1\n    for x in it {\n      s += x\n    }\n    s",
+            "site.shiki:5:5:",
+        ),
+    ] {
+        for stage in [
+            "map(fn(x: Int) -> Int { f(x) })",
+            "flat_map(fn(x: Int) -> Array[Int] { [f(x)] })",
+        ] {
+            let source = format!(
+                "fn f(k: Int) -> Int {{\n  if k == 0 {{ 0 }} else {{\n    let it = [k - 1].iter().{stage}\n    {consumer}\n  }}\n}}\nfn main() effects {{ Console }} {{\n  println(f(100000))\n}}\n"
+            );
+            fs::write(dir.join("site.shiki"), &source).unwrap();
+            let run = |target| cli(dir, &["run", "site.shiki", "--target", target]);
+            let expected = run("interpreter");
+            let stderr = String::from_utf8_lossy(&expected.stderr);
+            assert!(
+                stderr.contains(&format!("{site} error[SHK-R005]")),
+                "{source}\n{stderr}"
+            );
+            let actual = run("js");
+            assert_eq!(actual.status.code(), expected.status.code(), "{source}");
+            assert_eq!(String::from_utf8_lossy(&actual.stderr), stderr, "{source}");
+        }
     }
 }
 

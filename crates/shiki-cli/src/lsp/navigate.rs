@@ -7,6 +7,7 @@
 use super::*;
 use shiki_interpreter::Checked;
 use shiki_syntax::{Name, Token};
+use std::collections::HashMap;
 
 /// What a declaration declares.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,11 @@ pub(super) struct Index<'a> {
     /// the file of the module each comes from.
     reexports: Vec<Vec<(String, Option<usize>)>>,
     tokens: Vec<Vec<Token>>,
+    /// The first declaration at each span, and the declarations by
+    /// spelling in declaration order, so a lookup per token stays cheap in a
+    /// large file (ADR 0213).
+    by_span: HashMap<Span, usize>,
+    by_word: HashMap<&'a str, Vec<usize>>,
 }
 
 fn spelling(files: &Sources, span: Span) -> Option<&str> {
@@ -197,6 +203,14 @@ impl<'a> Index<'a> {
             aliases.push(own);
             reexports.push(public);
         }
+        let mut by_span = HashMap::new();
+        let mut by_word = HashMap::<&str, Vec<usize>>::new();
+        for (i, d) in decls.iter().enumerate() {
+            by_span.entry(d.span).or_insert(i);
+            if let Some(word) = spelling(files, d.span) {
+                by_word.entry(word).or_default().push(i);
+            }
+        }
         Self {
             files,
             program,
@@ -205,11 +219,19 @@ impl<'a> Index<'a> {
             aliases,
             reexports,
             tokens,
+            by_span,
+            by_word,
         }
     }
 
-    fn decl(&self, span: Span) -> Option<&Decl> {
-        self.decls.iter().find(|d| d.span == span)
+    pub(super) fn decl(&self, span: Span) -> Option<&Decl> {
+        self.by_span.get(&span).map(|&i| &self.decls[i])
+    }
+
+    /// The declarations spelled `word`, in declaration order.
+    fn spelled(&self, word: &str) -> impl Iterator<Item = &Decl> {
+        let found = self.by_word.get(word).map_or(&[][..], Vec::as_slice);
+        found.iter().map(|&i| &self.decls[i])
     }
 
     fn text(&self, file: usize) -> &str {
@@ -219,9 +241,8 @@ impl<'a> Index<'a> {
     /// The declarations of `item` kinds spelled `word`, this file's first.
     fn named(&self, file: usize, word: &str, items: &[Item]) -> Vec<&Decl> {
         let mut found: Vec<&Decl> = self
-            .decls
-            .iter()
-            .filter(|d| items.contains(&d.item) && spelling(self.files, d.span) == Some(word))
+            .spelled(word)
+            .filter(|d| items.contains(&d.item))
             .collect();
         found.sort_by_key(|d| d.span.file != file);
         found
@@ -287,12 +308,10 @@ impl<'a> Index<'a> {
         let owner = spelling(self.files, declared)?;
         // Two modules can declare types of one spelling: a member declared
         // in the resolved type's own file comes first.
-        self.decls
-            .iter()
+        self.spelled(word)
             .filter(|d| {
                 matches!(d.item, Item::Variant | Item::Function)
                     && d.owner.as_deref() == Some(owner)
-                    && spelling(self.files, d.span) == Some(word)
             })
             .min_by_key(|d| d.span.file != declared.file)
             .map(|d| d.span)
@@ -342,9 +361,14 @@ impl<'a> Index<'a> {
     /// The token of `file` at `cursor` and the declaration it names.
     pub fn resolve(&self, file: usize, cursor: usize) -> Option<(Span, Span)> {
         let tokens = &self.tokens[file];
-        let at = tokens
-            .iter()
-            .position(|t| t.kind == Kind::Ident && t.span.start <= cursor && cursor < t.span.end)?;
+        // The tokens are in source order: skip those that end before the
+        // cursor (ADR 0213).
+        let from = tokens.partition_point(|t| t.span.end <= cursor);
+        let at = from
+            + tokens[from..]
+                .iter()
+                .take_while(|t| t.span.start <= cursor)
+                .position(|t| t.kind == Kind::Ident && cursor < t.span.end)?;
         let decl = self.resolve_token(file, at)?;
         Some((tokens[at].span, decl))
     }

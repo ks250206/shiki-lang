@@ -1,0 +1,32 @@
+// The runtime library calls back into the program that links it through
+// these entry points (ADR 0220). The program's `main` registers them before
+// it runs anything else.
+pub struct Program {
+    pub call: fn(&str, Vec<V>, usize) -> Fallible<V>,
+    pub method: fn(V, &str, Vec<V>, usize, Span) -> Eval,
+    pub producer: fn(&str, Arc<Captures>, usize, Emitter, Span) -> portable::Job<'static>,
+    pub task: fn(&str, Vec<V>, usize) -> portable::Job<'static>,
+    pub fail: fn(Diagnostic) -> !,
+}
+static PROGRAM: std::sync::OnceLock<Program> = std::sync::OnceLock::new();
+pub fn link(program: Program) {
+    let _ = PROGRAM.set(program);
+}
+fn program() -> &'static Program {
+    PROGRAM.get().expect("linked program")
+}
+pub fn call(n: &str, a: Vec<V>, d: usize) -> Fallible<V> {
+    (program().call)(n, a, d)
+}
+pub fn method(v: V, n: &str, a: Vec<V>, d: usize, s: Span) -> Eval {
+    (program().method)(v, n, a, d, s)
+}
+pub fn producer(n: &str, args: Arc<Captures>, d: usize, sink: Emitter, s: Span) -> portable::Job<'static> {
+    (program().producer)(n, args, d, sink, s)
+}
+pub fn task(n: &str, a: Vec<V>, d: usize) -> portable::Job<'static> {
+    (program().task)(n, a, d)
+}
+pub fn fail(d: Diagnostic) -> ! {
+    (program().fail)(d)
+}

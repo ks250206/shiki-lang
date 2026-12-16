@@ -20,9 +20,73 @@ pub struct Checked<'a> {
     pub(crate) globals: Globals<'a>,
     pub(crate) captures: HashMap<Span, HashSet<String>>,
     pub(crate) program: &'a Program,
-    types: HashMap<Span, Ty>,
-    definitions: HashMap<Span, Span>,
+    types: HashMap<Span, Ty, SpanState>,
+    definitions: HashMap<Span, Span, SpanState>,
     trait_objects: HashSet<Span>,
+    /// Indexes of `types` and `definitions` for editor queries, built on
+    /// first use (ADR 0213).
+    sites: std::sync::OnceLock<Sites>,
+    referrers: std::sync::OnceLock<HashMap<Span, Vec<Span>>>,
+}
+
+/// The spans of `types` and of the sites of `definitions`, by file, so the
+/// narrowest one at an offset is found without visiting every span.
+struct Sites {
+    definitions: HashMap<usize, SortedSpans>,
+    types: HashMap<usize, SortedSpans>,
+}
+
+/// Spans of one file sorted by start, with the furthest end reached by
+/// each prefix of them.
+#[derive(Default)]
+struct SortedSpans {
+    spans: Vec<Span>,
+    reach: Vec<usize>,
+}
+
+impl SortedSpans {
+    fn by_file<'s>(spans: impl Iterator<Item = &'s Span>) -> HashMap<usize, SortedSpans> {
+        let mut files = HashMap::<usize, SortedSpans>::new();
+        for s in spans {
+            files.entry(s.file).or_default().spans.push(*s);
+        }
+        for sorted in files.values_mut() {
+            sorted.spans.sort_unstable_by_key(|s| (s.start, s.end));
+            let mut reach = 0;
+            sorted.reach = sorted
+                .spans
+                .iter()
+                .map(|s| {
+                    reach = reach.max(s.end);
+                    reach
+                })
+                .collect();
+        }
+        files
+    }
+
+    /// The narrowest span that contains `offset`. Of spans of equal width,
+    /// the one that starts last.
+    fn narrowest(&self, offset: usize) -> Option<Span> {
+        let mut i = self.spans.partition_point(|s| s.start <= offset);
+        let mut best: Option<Span> = None;
+        while i > 0 {
+            i -= 1;
+            // No span from here back reaches the offset.
+            if self.reach[i] <= offset {
+                break;
+            }
+            let s = self.spans[i];
+            // Every span from here back is at least as wide as the best.
+            if best.is_some_and(|b| offset - s.start >= b.end - b.start) {
+                break;
+            }
+            if offset < s.end && best.is_none_or(|b| s.end - s.start < b.end - b.start) {
+                best = Some(s);
+            }
+        }
+        best
+    }
 }
 
 impl Checked<'_> {
@@ -73,22 +137,18 @@ impl Checked<'_> {
         file: usize,
         offset: usize,
     ) -> Option<(Span, Option<Span>, Option<&Ty>)> {
-        let contains = |s: &&Span| s.file == file && s.start <= offset && offset < s.end;
-        let reference = self
-            .definitions
-            .keys()
-            .filter(contains)
-            .min_by_key(|s| s.end - s.start);
-        let expr = self
-            .types
-            .keys()
-            .filter(contains)
-            .min_by_key(|s| s.end - s.start);
-        let span = *reference.or(expr)?;
+        let sites = self.sites.get_or_init(|| Sites {
+            definitions: SortedSpans::by_file(self.definitions.keys()),
+            types: SortedSpans::by_file(self.types.keys()),
+        });
+        let narrowest = |spans: &HashMap<usize, SortedSpans>| spans.get(&file)?.narrowest(offset);
+        let reference = narrowest(&sites.definitions);
+        let expr = narrowest(&sites.types);
+        let span = reference.or(expr)?;
         let definition = self.definitions.get(&span).copied();
         let ty = definition
             .and_then(|d| self.type_at(d))
-            .or_else(|| expr.and_then(|s| self.type_at(*s)));
+            .or_else(|| expr.and_then(|s| self.type_at(s)));
         Some((span, definition, ty))
     }
 
@@ -176,15 +236,19 @@ impl Checked<'_> {
     }
 
     pub fn references(&self, decl: Span) -> Vec<Span> {
-        let mut refs: Vec<_> = self
-            .definitions
-            .iter()
-            .filter_map(|(site, target)| {
-                (*target == decl && *site != decl && !site.is_synthetic()).then_some(*site)
-            })
-            .collect();
-        refs.sort_unstable();
-        refs
+        let referrers = self.referrers.get_or_init(|| {
+            let mut referrers = HashMap::<Span, Vec<Span>>::new();
+            for (site, target) in &self.definitions {
+                if site != target && !site.is_synthetic() {
+                    referrers.entry(*target).or_default().push(*site);
+                }
+            }
+            for sites in referrers.values_mut() {
+                sites.sort_unstable();
+            }
+            referrers
+        });
+        referrers.get(&decl).cloned().unwrap_or_default()
     }
 
     /// Match arms that earlier integer ranges and literals already cover
@@ -462,11 +526,12 @@ fn infer_program<'a>(
     let mut enum_map_slots = HashMap::new();
     let mut identities = HashMap::new();
     let mut literals = HashMap::new();
-    let mut types = HashMap::with_capacity(program.functions.len() * 24 + 64);
+    let mut types =
+        HashMap::with_capacity_and_hasher(program.functions.len() * 24 + 64, SpanState::default());
     let mut trait_objects = HashSet::new();
     let mut dyn_coercions = HashMap::new();
     let mut captures = HashMap::new();
-    let mut definitions = HashMap::new();
+    let mut definitions = HashMap::default();
     for (span, ty) in globals.operations.values() {
         types.insert(*span, ty.clone());
         definitions.insert(*span, *span);
@@ -1061,6 +1126,8 @@ fn infer_program<'a>(
         types,
         definitions,
         trait_objects,
+        sites: std::sync::OnceLock::new(),
+        referrers: std::sync::OnceLock::new(),
     };
     checked.verify_default_invariants()?;
     checked.verify_literal_invariants()?;
@@ -1443,7 +1510,7 @@ fn witness_cache_key(witnesses: &HashMap<String, String>) -> String {
 fn check_default_cycles(
     program: &Program,
     globals: &Globals<'_>,
-    types: &HashMap<Span, Ty>,
+    types: &HashMap<Span, Ty, SpanState>,
 ) -> Fallible<()> {
     let mut nodes: Vec<(&str, Span)> = Vec::new();
     for s in &program.structs {
@@ -1471,7 +1538,7 @@ fn check_default_cycles(
     fn walk_static_default<'a>(
         desc: &str,
         globals: &'a Globals<'a>,
-        types: &HashMap<Span, Ty>,
+        types: &HashMap<Span, Ty, SpanState>,
         node_set: &HashSet<&'a str>,
         visited_fns: &mut HashSet<(String, String)>,
         deps: &mut Vec<&'a str>,
@@ -1516,7 +1583,7 @@ fn check_default_cycles(
     fn collect_deps<'a>(
         e: &'a Expr,
         globals: &'a Globals<'a>,
-        types: &HashMap<Span, Ty>,
+        types: &HashMap<Span, Ty, SpanState>,
         node_set: &HashSet<&'a str>,
         witnesses: &HashMap<String, String>,
         visited_fns: &mut HashSet<(String, String)>,
@@ -1890,7 +1957,7 @@ struct Checker<'a> {
     // The variable `Var` whose next lookup only reads a copyable field
     // of it (#255).
     peek: Option<Span>,
-    definitions: &'a mut HashMap<Span, Span>,
+    definitions: &'a mut HashMap<Span, Span, SpanState>,
     locals: Vec<(String, Ty, bool, Span)>,
     inf: Inference,
     types: Vec<(Span, Ty)>,
@@ -2377,32 +2444,27 @@ impl Checker<'_> {
     }
 
     fn name_hint(&self, target: &str) -> String {
-        let declared = self
-            .globals
-            .functions
-            .keys()
-            .chain(self.globals.operations.keys())
-            .map(|k| display_name(k));
+        let hints = self.globals.hints();
         if let Some((owner, member)) = target.rsplit_once('.') {
             // `C.inc(c)`: a method is called on a value.
-            if self
-                .globals
-                .methods
-                .iter()
-                .any(|(ty, methods)| display_name(ty) == owner && methods.contains_key(member))
+            if hints
+                .method_owners
+                .get(owner)
+                .into_iter()
+                .flatten()
+                .any(|ty| self.globals.methods[ty].contains_key(member))
             {
                 return format!(
                     "; {member} is a method of {owner}: call it on a value, as value.{member}(...)"
                 );
             }
             // The variants of a source enum, in declaration order.
-            let variants: Vec<String> = self
-                .globals
+            let variants: Vec<String> = hints
                 .enums
-                .iter()
-                .find(|(name, _)| display_name(name) == owner)
-                .map(|(_, tags)| {
-                    tags.iter()
+                .get(owner)
+                .map(|name| {
+                    self.globals.enums[name]
+                        .iter()
                         .map(|t| {
                             // `Light@Red` is the scoped tag of `Light.Red` (#183).
                             let t = t.rsplit("::").next().unwrap_or(t);
@@ -2419,19 +2481,14 @@ impl Checker<'_> {
                 } else {
                     crate::prelude::namespace_members(owner)
                 };
-            let prefix = format!("{owner}.");
-            let mut members: Vec<String> = builtin.iter().map(|m| (*m).to_owned()).collect();
-            members.extend(declared.filter_map(|k| k.strip_prefix(&prefix).map(str::to_owned)));
-            members.extend(
-                self.globals
-                    .variants
-                    .iter()
-                    .filter(|(_, (o, _))| display_name(o) == owner)
-                    .map(|(tag, _)| tag.rsplit('@').next().unwrap_or(tag).to_owned()),
+            let members = builtin.iter().copied().chain(
+                [hints.members.get(owner), hints.variants.get(owner)]
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(String::as_str),
             );
-            if let Some(c) =
-                shiki_syntax::suggest::closest(member, members.iter().map(String::as_str))
-            {
+            if let Some(c) = shiki_syntax::suggest::closest(member, members) {
                 return format!("; did you mean '{owner}.{c}'?");
             }
             if !variants.is_empty() && variants.len() <= 8 {
@@ -2462,17 +2519,18 @@ impl Checker<'_> {
                 "; {target} is a type, not a value; write its type arguments on the binding, as in 'let x: {target}[...] = {target}.default()'"
             );
         }
-        let mut names: Vec<String> = self.locals.iter().map(|(n, ..)| n.clone()).collect();
-        names.extend(declared.filter(|k| !k.contains('.')));
-        names.extend(self.globals.variants.keys().cloned());
         // Internal bindings are never spelled in source.
-        names.retain(|n| n.starts_with(|c: char| c.is_alphabetic() || c == '_'));
-        names.extend(
-            ["print", "println", "eprintln", "format"]
-                .iter()
-                .map(|s| (*s).to_owned()),
-        );
-        shiki_syntax::suggest::did_you_mean(target, names.iter().map(String::as_str))
+        let locals = self
+            .locals
+            .iter()
+            .map(|(n, ..)| n.as_str())
+            .filter(|n| n.starts_with(|c: char| c.is_alphabetic() || c == '_'));
+        let builtins = ["print", "println", "eprintln", "format"];
+        hints
+            .plain
+            .closest(target, locals.chain(builtins))
+            .map(|c| format!("; did you mean '{c}'?"))
+            .unwrap_or_default()
     }
 
     /// The fix for a host task used without `await`.

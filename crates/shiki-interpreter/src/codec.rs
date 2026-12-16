@@ -16,7 +16,7 @@ const MAX_IGNORED_DEPTH: usize = 64;
 type Data<T> = Result<T, String>;
 
 /// Execution hook for `@serde(default)`, `@serde(default = fn)`, and `@serde(with / serialize / deserialize)`.
-pub(crate) trait CodecVm {
+pub trait CodecVm {
     type Error: From<Diagnostic>;
     fn invoke(&mut self, name: &str, args: Vec<V>, span: Span) -> Result<V, Self::Error>;
     fn default_value(&mut self, desc: &str, span: Span) -> Result<V, Self::Error>;
@@ -727,7 +727,7 @@ fn is_none_value(v: &V) -> bool {
 }
 
 impl Shape {
-    pub(crate) fn run_args<M: CodecVm>(
+    pub fn run_args<M: CodecVm>(
         &self,
         vm: &mut M,
         name: &str,

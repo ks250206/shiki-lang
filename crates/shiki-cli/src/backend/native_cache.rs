@@ -14,7 +14,9 @@ pub(super) struct Record {
     path: PathBuf,
 }
 
-fn directory() -> Option<PathBuf> {
+/// The build cache directory: `SHIKI_BUILD_CACHE`, or `shiki` in the user's
+/// cache directory. A relative value such as "off" disables caching.
+pub(super) fn base_directory() -> Option<PathBuf> {
     let base = match env::var_os("SHIKI_BUILD_CACHE") {
         Some(value) => PathBuf::from(value), // "off" and other relative paths disable caching
         None => env::var_os(if cfg!(windows) {
@@ -27,49 +29,61 @@ fn directory() -> Option<PathBuf> {
         .or_else(|| env::home_dir().map(|p| p.join(".cache")))?
         .join("shiki"),
     };
-    base.is_absolute().then(|| base.join("native-v1"))
+    base.is_absolute().then_some(base)
+}
+
+/// Hash the toolchain a build uses: the Shiki version and ABI, the target,
+/// the common `rustc` flags, `rustc -vV` and the environment that can
+/// change what `rustc` produces.
+pub(super) fn toolchain(digest: &mut Sha256, target: &str) -> Option<()> {
+    let version = Command::new("rustc").arg("-vV").output().ok()?;
+    if !version.status.success() {
+        return None;
+    }
+    let mut add = |bytes: &[u8]| {
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
+    };
+    add(env!("CARGO_PKG_VERSION").as_bytes());
+    add(&ABI_VERSION.to_le_bytes());
+    add(target.as_bytes());
+    for arg in RUSTC_FLAGS {
+        add(arg.as_bytes());
+    }
+    add(&version.stdout);
+    for name in [
+        "PATH",
+        "RUSTUP_TOOLCHAIN",
+        "RUSTUP_HOME",
+        "RUSTFLAGS",
+        "RUSTC_BOOTSTRAP",
+        "SDKROOT",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "LIB",
+        "LIBRARY_PATH",
+        "LD_LIBRARY_PATH",
+        "GCC_EXEC_PREFIX",
+        "COMPILER_PATH",
+        "SOURCE_DATE_EPOCH",
+    ] {
+        if let Some(value) = env::var_os(name) {
+            add(name.as_bytes());
+            add(value.as_encoded_bytes());
+        }
+    }
+    Some(())
 }
 
 impl Record {
     pub(super) fn new(source: &str, optimization: &str) -> Option<Self> {
-        let dir = directory()?;
-        let version = Command::new("rustc").arg("-vV").output().ok()?;
-        if !version.status.success() {
-            return None;
-        }
+        let dir = base_directory()?.join("native-v1");
         let mut digest = Sha256::new();
+        toolchain(&mut digest, HOST)?;
         let mut add = |bytes: &[u8]| {
             digest.update((bytes.len() as u64).to_le_bytes());
             digest.update(bytes);
         };
-        add(env!("CARGO_PKG_VERSION").as_bytes());
-        add(&ABI_VERSION.to_le_bytes());
-        add(HOST.as_bytes());
-        for arg in RUSTC_FLAGS {
-            add(arg.as_bytes());
-        }
         add(optimization.as_bytes());
-        add(&version.stdout);
-        for name in [
-            "PATH",
-            "RUSTUP_TOOLCHAIN",
-            "RUSTUP_HOME",
-            "RUSTFLAGS",
-            "RUSTC_BOOTSTRAP",
-            "SDKROOT",
-            "MACOSX_DEPLOYMENT_TARGET",
-            "LIB",
-            "LIBRARY_PATH",
-            "LD_LIBRARY_PATH",
-            "GCC_EXEC_PREFIX",
-            "COMPILER_PATH",
-            "SOURCE_DATE_EPOCH",
-        ] {
-            if let Some(value) = env::var_os(name) {
-                add(name.as_bytes());
-                add(value.as_encoded_bytes());
-            }
-        }
         // All Shiki modules and the selected standalone runtime have already
         // been lowered, including constants, spans and imported function bodies.
         add(source.as_bytes());

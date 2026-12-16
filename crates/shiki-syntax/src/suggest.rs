@@ -7,9 +7,20 @@
 pub fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    let mut previous: Vec<usize> = (0..=b.len()).collect();
-    let mut before = vec![0; b.len() + 1];
-    let mut current = vec![0; b.len() + 1];
+    let mut rows = vec![0; 3 * (b.len() + 1)];
+    osa(&a, &b, &mut rows)
+}
+
+/// [`edit_distance`] over characters, with three rows of `b.len() + 1`
+/// cells as scratch space.
+fn osa(a: &[char], b: &[char], rows: &mut [usize]) -> usize {
+    let width = b.len() + 1;
+    let (before, rest) = rows.split_at_mut(width);
+    let (previous, current) = rest.split_at_mut(width);
+    let (mut before, mut previous, mut current) = (before, previous, &mut current[..width]);
+    for (j, cell) in previous.iter_mut().enumerate() {
+        *cell = j;
+    }
     for i in 1..=a.len() {
         current[0] = i;
         for j in 1..=b.len() {
@@ -35,39 +46,178 @@ fn word_prefix(a: &str, b: &str) -> bool {
     short.chars().count() >= 3 && long.starts_with(short)
 }
 
+/// Longest name, in characters, that is compared at all.
+const LONGEST: usize = 128;
+
+/// A target name prepared for [`Target::rank`]: its characters and
+/// lowercase form, computed once for every candidate.
+struct Target<'t> {
+    text: &'t str,
+    chars: Vec<char>,
+    lower: String,
+    limit: usize,
+}
+
+/// How close a candidate is: a smaller rank is closer.
+type Rank = (usize, usize);
+
+impl<'t> Target<'t> {
+    fn new(text: &'t str) -> Option<Self> {
+        let chars: Vec<char> = text.chars().collect();
+        if chars.is_empty() || chars.len() > LONGEST {
+            return None;
+        }
+        Some(Self {
+            text,
+            limit: (chars.len() / 3).max(1),
+            lower: text.to_lowercase(),
+            chars,
+        })
+    }
+
+    /// The rank of a candidate close enough to be offered. Candidates equal
+    /// to the target are ignored.
+    fn rank(&self, c: &str, scratch: &mut Scratch) -> Option<Rank> {
+        if c == self.text || c.is_empty() {
+            return None;
+        }
+        let cand_len = c.chars().count();
+        if cand_len > LONGEST {
+            return None;
+        }
+        // An ASCII name has an ASCII lowercase form of the same length.
+        let same_lowercase = if c.is_ascii() {
+            c.len() == self.lower.len()
+                && c.bytes()
+                    .zip(self.lower.bytes())
+                    .all(|(x, y)| x.to_ascii_lowercase() == y)
+        } else {
+            c.to_lowercase() == self.lower
+        };
+        if same_lowercase {
+            return Some((0, 0));
+        }
+        let target_len = self.chars.len();
+        if target_len.abs_diff(cand_len) <= self.limit {
+            scratch.chars.clear();
+            scratch.chars.extend(c.chars());
+            scratch.rows.clear();
+            scratch.rows.resize(3 * (cand_len + 1), 0);
+            let distance = osa(&self.chars, &scratch.chars, &mut scratch.rows);
+            if distance <= self.limit && distance < cand_len {
+                return Some((0, distance));
+            }
+        }
+        if word_prefix(self.text, c) {
+            return Some((1, target_len.abs_diff(cand_len)));
+        }
+        None
+    }
+}
+
+/// Buffers reused across the candidates of one search.
+#[derive(Default)]
+struct Scratch {
+    chars: Vec<char>,
+    rows: Vec<usize>,
+}
+
 /// The closest candidate to `target`, if any is close enough. Candidates
 /// equal to the target are ignored.
 pub fn closest<'a>(target: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-    let target_len = target.chars().count();
-    if target_len == 0 || target_len > 128 {
-        return None;
-    }
-    let limit = (target_len / 3).max(1);
-    let lower = target.to_lowercase();
+    let target = Target::new(target)?;
+    let mut scratch = Scratch::default();
+    best(&target, candidates, &mut scratch).map(|(_, c)| c)
+}
+
+fn best<'a>(
+    target: &Target<'_>,
+    candidates: impl IntoIterator<Item = &'a str>,
+    scratch: &mut Scratch,
+) -> Option<(Rank, &'a str)> {
     candidates
         .into_iter()
-        .filter(|c| *c != target && !c.is_empty())
-        .filter_map(|c| {
-            let cand_len = c.chars().count();
-            if cand_len > 128 {
-                return None;
-            }
-            if c.to_lowercase() == lower {
-                return Some(((0, 0), c));
-            }
-            if target_len.abs_diff(cand_len) <= limit {
-                let distance = edit_distance(target, c);
-                if distance <= limit && distance < cand_len {
-                    return Some(((0, distance), c));
-                }
-            }
-            if word_prefix(target, c) {
-                return Some(((1, target_len.abs_diff(cand_len)), c));
-            }
-            None
-        })
+        .filter_map(|c| Some((target.rank(c, scratch)?, c)))
         .min()
-        .map(|(_, c)| c)
+}
+
+/// A large, fixed set of candidate names, indexed so that a search ranks
+/// only the names that can be close: those with the target's lowercase
+/// form, those within the edit limit in length, and those in a word-prefix
+/// relation with it. [`Names::closest`] gives the same answer as
+/// [`closest`] over the same names, in time that does not grow with the
+/// names of other lengths.
+#[derive(Default)]
+pub struct Names {
+    /// Every name, sorted and without duplicates.
+    sorted: Vec<String>,
+    /// Indices into `sorted` by length in characters.
+    by_length: Vec<Vec<usize>>,
+    /// Indices into `sorted` by lowercase form.
+    by_lowercase: std::collections::HashMap<String, Vec<usize>>,
+}
+
+impl Names {
+    pub fn new(names: impl IntoIterator<Item = String>) -> Self {
+        let mut sorted: Vec<String> = names
+            .into_iter()
+            .filter(|n| !n.is_empty() && n.chars().count() <= LONGEST)
+            .collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut by_length: Vec<Vec<usize>> = vec![];
+        let mut by_lowercase = std::collections::HashMap::<String, Vec<usize>>::new();
+        for (i, n) in sorted.iter().enumerate() {
+            let len = n.chars().count();
+            if by_length.len() <= len {
+                by_length.resize_with(len + 1, Vec::new);
+            }
+            by_length[len].push(i);
+            by_lowercase.entry(n.to_lowercase()).or_default().push(i);
+        }
+        Self {
+            sorted,
+            by_length,
+            by_lowercase,
+        }
+    }
+
+    /// The closest name to `target` among these names and `extra`, as
+    /// [`closest`] over both would choose it.
+    pub fn closest<'a>(
+        &'a self,
+        target: &str,
+        extra: impl IntoIterator<Item = &'a str>,
+    ) -> Option<&'a str> {
+        let target = Target::new(target)?;
+        let mut scratch = Scratch::default();
+        let sorted = &self.sorted;
+        let name = |i: &usize| sorted[*i].as_str();
+        let same_lowercase = self.by_lowercase.get(&target.lower).into_iter().flatten();
+        let length = target.chars.len();
+        let lengths = length.saturating_sub(target.limit)..=length + target.limit;
+        let similar_length = self.by_length.iter().enumerate();
+        let similar_length = similar_length
+            .filter(move |(len, _)| lengths.contains(len))
+            .flat_map(|(_, names)| names);
+        // Names that the target starts with, and names that start with it.
+        let text = target.text;
+        let prefixes = text
+            .char_indices()
+            .skip(1)
+            .filter_map(|(i, _)| sorted.binary_search_by(|n| n.as_str().cmp(&text[..i])).ok());
+        let from = sorted.partition_point(|n| n.as_str() < text);
+        let extensions = sorted[from..]
+            .iter()
+            .take_while(|n| n.starts_with(text))
+            .map(String::as_str);
+        let indexed = same_lowercase
+            .chain(similar_length)
+            .map(name)
+            .chain(prefixes.map(|i| sorted[i].as_str()))
+            .chain(extensions);
+        best(&target, indexed.chain(extra), &mut scratch).map(|(_, c)| c)
+    }
 }
 
 /// `"; did you mean 'x'?"` for the closest candidate, or an empty string.
@@ -123,6 +273,81 @@ mod tests {
         assert_eq!(closest("x", ["y", "z"]), None);
         assert_eq!(closest("foo", ["foo"]), None);
         assert_eq!(closest("Foo", ["foo"]), Some("foo"));
+    }
+
+    #[test]
+    fn indexed_names_choose_as_a_scan_does() {
+        let names = [
+            "count",
+            "Count",
+            "COUNT",
+            "cuont",
+            "compute",
+            "comp",
+            "now",
+            "now_millis",
+            "std",
+            "std_dev",
+            "a",
+            "ab",
+            "abc",
+            "abcd",
+            "x1",
+            "f0",
+            "f12",
+            "f123",
+            "length",
+            "lenght",
+            "left",
+            "日本",
+            "日本語",
+            "Straße",
+            "STRASSE",
+            "ΣΑΣ",
+            "σας",
+            "İx",
+            "i̇x",
+            "_private",
+            "Light@Red",
+            "Red",
+            "red",
+            "rde",
+        ];
+        let index = Names::new(names.iter().map(|n| (*n).to_owned()));
+        let targets = names.iter().copied().chain([
+            "",
+            "c",
+            "co",
+            "cou",
+            "coutn",
+            "compte",
+            "no",
+            "now_m",
+            "std_d",
+            "日",
+            "日本語語",
+            "strasse",
+            "σας",
+            "ix",
+            "lengthy",
+            "Rde",
+            "_privat",
+            "f1",
+            "f1234",
+            "zzz",
+        ]);
+        for target in targets {
+            for extra in [&[][..], &["cnt", "counter"], &["count"]] {
+                let all = names.iter().chain(extra).copied();
+                assert_eq!(
+                    index.closest(target, extra.iter().copied()),
+                    closest(target, all),
+                    "{target:?} {extra:?}"
+                );
+            }
+        }
+        let long = "y".repeat(LONGEST + 1);
+        assert_eq!(Names::new([long.clone()]).closest(&long[1..], []), None);
     }
 
     #[test]
