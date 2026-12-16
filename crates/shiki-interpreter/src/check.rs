@@ -3043,19 +3043,7 @@ impl Checker<'_> {
                             // `m["a"] = 1` on a Map or Set names the method
                             // that makes the updated collection (#250).
                             Place::Index(_) if matches!(ty, Ty::Map(..) | Ty::Set(_)) => {
-                                let place = written_place(name, &path[..k]);
-                                let fix = if matches!(ty, Ty::Map(..)) {
-                                    format!("{place} = {place}.insert(key, value)")
-                                } else {
-                                    format!("{place} = {place}.insert(item)")
-                                };
-                                return Err(Diagnostic::new(
-                                    "SHK-T001",
-                                    name.span,
-                                    format!(
-                                        "{ty} does not support index assignment; insert returns the updated collection: write `{fix}`"
-                                    ),
-                                ));
+                                return Err(collection_index_assignment(name, &path[..k], &ty));
                             }
                             Place::Index(i) => match ty {
                                 // `xs[i] = row` writes one element per column.
@@ -7464,8 +7452,6 @@ fn range_bounds(pat: &Pattern) -> Fallible<()> {
     Ok(())
 }
 
-/// `h.arr[0]` as the user wrote it, for hints; an index that is not a
-/// literal or a name reads `i`.
 /// A data-schema error (SHK-T011) at an encoding call such as
 /// `Json.encode` advises how to encode the value: the schema messages are
 /// written for decoding (#250).
@@ -7479,6 +7465,29 @@ fn encoding_advice(mut d: Diagnostic, encode: bool) -> Diagnostic {
     d
 }
 
+/// `m["a"] = 1` on a Map or Set: name the method that makes the updated
+/// collection (#250). Kept out of line so the recursive statement checker
+/// keeps its stack frame small.
+#[cold]
+#[inline(never)]
+fn collection_index_assignment(name: &Name, path: &[Place], ty: &Ty) -> Diagnostic {
+    let place = written_place(name, path);
+    let fix = if matches!(ty, Ty::Map(..)) {
+        format!("{place} = {place}.insert(key, value)")
+    } else {
+        format!("{place} = {place}.insert(item)")
+    };
+    Diagnostic::new(
+        "SHK-T001",
+        name.span,
+        format!(
+            "{ty} does not support index assignment; insert returns the updated collection: write `{fix}`"
+        ),
+    )
+}
+
+/// `h.arr[0]` as the user wrote it, for hints; an index that is not a
+/// literal or a name reads `i`.
 fn written_place(name: &Name, path: &[Place]) -> String {
     let mut text = name.text.clone();
     for step in path {
