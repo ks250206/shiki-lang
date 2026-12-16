@@ -3076,6 +3076,7 @@ impl Lower<'_> {
                             format!("regexOp({}, [{a}], {pos})", quote(name))
                         }
                         _ if name.starts_with("Hash.") || name.starts_with("Digest.") => {
+                            self.bytes = true;
                             format!("digestOp({}, [{a}], {pos})", quote(name))
                         }
                         // The std.exact primitives (ADR 0173).
