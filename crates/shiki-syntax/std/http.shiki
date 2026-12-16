@@ -363,7 +363,7 @@ pub fn route_params(method: String, pattern: String, handle: fn(Request, Array[(
   }
 }
 
-// Async counterparts of route, route_params and wrap (ADR 0202). An async
+// Async counterparts of route, route_params and wrap (ADR 0201). An async
 // handler is a callback, never a value that a function returns, so these
 // take the request: a router is an async fn or async closure that calls
 // them, and the fallback of one route is the next route.

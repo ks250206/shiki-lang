@@ -404,7 +404,7 @@ pub struct Prototype {
     /// object stay allocation-free (ADR 0106).
     pub no_alloc: bool,
     /// `async fn` in a trait: every implementation is an async method,
-    /// called with `await` (ADR 0201).
+    /// called with `await` (ADR 0200).
     pub asynchronous: bool,
 }
 

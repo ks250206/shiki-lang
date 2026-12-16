@@ -109,7 +109,7 @@ impl<'a> Vm<'a> {
                 _ => expr,
             };
             let span = expr.span;
-            // A call of an async method (ADR 0201).
+            // A call of an async method (ADR 0200).
             if let ExprKind::Method(base, method, args) = &expr.kind
                 && !crate::check::handler_shape(base, method)
             {

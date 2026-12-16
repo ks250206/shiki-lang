@@ -1379,7 +1379,7 @@ fn declarations(
                     } else {
                         let mark = p.mark();
                         let no_alloc = p.no_alloc_attribute()?;
-                        // `async fn` trait methods (ADR 0201).
+                        // `async fn` trait methods (ADR 0200).
                         let asynchronous = p.eat("async");
                         p.expect("fn")?;
                         let name = p.name()?;
@@ -1424,7 +1424,7 @@ fn declarations(
                             return Err(Diagnostic::new(
                                 "SHK-P001",
                                 prototype.name.span,
-                                "an async fn in a trait takes self: Self; declare an associated async function in an inherent impl instead (ADR 0201)",
+                                "an async fn in a trait takes self: Self; declare an associated async function in an inherent impl instead (ADR 0200)",
                             ));
                         }
                         // The calling convention is part of the method's
@@ -1650,7 +1650,7 @@ fn declarations(
                     }
                     let no_alloc = p.no_alloc_attribute()?;
                     let public = p.eat("pub");
-                    // `async fn` methods and associated functions (ADR 0201).
+                    // `async fn` methods and associated functions (ADR 0200).
                     let asynchronous = p.eat("async");
                     p.expect("fn")?;
                     let mut method = p.function(false, public)?;
@@ -1665,7 +1665,7 @@ fn declarations(
                     }
                     // An async method keeps the async calling convention in
                     // its signature, so only `await` and the task operations
-                    // call it (ADR 0201). A hoisted associated function is
+                    // call it (ADR 0200). A hoisted associated function is
                     // called like any other async fn.
                     let receiver = interface.is_some()
                         || method.params.first().is_some_and(|(n, _)| n.text == "self");

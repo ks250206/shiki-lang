@@ -654,6 +654,59 @@ async fn main() effects { Async, Clock, Console } {
 }
 
 #[test]
+fn async_closure_handlers_keep_shared_state_in_their_captures() {
+    let addr = address();
+    let policy = serde_json::from_value(grants(&addr)).unwrap();
+    let src = r#"
+import std.http
+import std.web
+
+struct Config { greeting: String }
+
+async fn show(req: http.Request, params: Array[(String, String)]) -> Result[http.Response, String] effects { Async } {
+  http.text(200, "item " + params[0].1)
+}
+async fn missing(req: http.Request) -> Result[http.Response, String] effects { Async } {
+  Ok(http.empty(404))
+}
+async fn get(path: String) -> Result[Unit, String] effects { Async, Network, Console } {
+  println(path + " " + (await web.request("ADDR", http.request("GET", path)))?.status.to_string())
+  Ok(())
+}
+async fn main() -> Result[Unit, String] effects { Async, Console, Network } {
+  let config = Config { greeting: "hello" }
+  let hits = (await Atomic.new(0))?
+  let seen: Mutex[Array[String]] = (await Mutex.new([]))?
+  let items = async fn(req: http.Request) -> Result[http.Response, String] effects { Async } {
+    await http.route_params_async(req, "GET", "/items/{id}", show, missing)
+  }
+  let handler = async fn(req: http.Request) -> Result[http.Response, String] effects { Async } {
+    let _ = (await Atomic.fetch_add(hits, 1))?
+    (await Mutex.with(seen, fn(paths: Array[String]) { (paths.push(req.path), ()) }))?
+    if req.path == "/" { http.text(200, config.greeting) } else { await items(req) }
+  }
+  let server = (await Http.listen("ADDR"))?
+  let served = await Task.join(
+    web.serve_concurrent(server, handler, web.ServeOptions { count: 4, limit: 2 }),
+    get("/"), get("/items/7"), get("/items/%zz"), get("/other"))
+  (await Http.close(server))?
+  println(served)
+  println((await Atomic.load(hits))?)
+  println((await Mutex.with(seen, fn(paths: Array[String]) { (paths, paths.sorted()) }))?)
+  Ok(())
+}
+"#
+    .replace("ADDR", &addr);
+    // Task output appears in argument order (ADR 0166).
+    assert_eq!(
+        run(&src, &policy),
+        "/ 200\n/items/7 200\n/items/%zz 400\n/other 404\n\
+         [Ok(()), Ok(()), Ok(()), Ok(()), Ok(())]\n4\n\
+         [\"/\", \"/items/%zz\", \"/items/7\", \"/other\"]\n"
+    );
+}
+
+#[test]
 fn parameter_routes_and_queries_preserve_order_and_decoding_boundaries() {
     let source = r#"
 import std.http

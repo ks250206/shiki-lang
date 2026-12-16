@@ -1475,7 +1475,7 @@ struct Checker<'a> {
     // for one item, so it cannot return, propagate or await.
     task_closure: bool,
     /// The handlers around a task that is a method call, while the method
-    /// is resolved: an async method (ADR 0201) consumes them, and marks
+    /// is resolved: an async method (ADR 0200) consumes them, and marks
     /// `async_method_called`.
     async_method: Option<Vec<String>>,
     async_method_called: bool,
@@ -1936,7 +1936,7 @@ fn quantity_power(dim: Dimension, exponent: &Expr) -> Fallible<Ty> {
 }
 
 /// `Op.handle(task, handler)` around a task, as opposed to a call of an
-/// async method (ADR 0201), which is any other method call in a task
+/// async method (ADR 0200), which is any other method call in a task
 /// position.
 /// Effect operations have uppercase names; a local value does not
 /// normally, and a method named `handle` on one is an ordinary call.
@@ -3294,7 +3294,7 @@ impl Checker<'_> {
             ExprKind::Call(_, args) if guarded => Self::task_target(&args[1]),
             _ => target,
         };
-        // An async method (ADR 0201) receives its receiver like an argument.
+        // An async method (ADR 0200) receives its receiver like an argument.
         let args: Vec<&Expr> = match &job.kind {
             ExprKind::Call(_, args) => args.iter().collect(),
             ExprKind::Method(base, _, args) => std::iter::once(&**base).chain(args).collect(),
@@ -3327,7 +3327,7 @@ impl Checker<'_> {
         let expected = || Diagnostic::new("SHK-E002", expr.span, "expected a direct async call");
         if let ExprKind::Method(base, method, args) = &expr.kind {
             if !handler_shape(base, method) {
-                // A call of an async method (ADR 0201): resolved like any
+                // A call of an async method (ADR 0200): resolved like any
                 // method call, whose signature then consumes the request.
                 let request = handlers.iter().map(|h| (*h).to_owned()).collect();
                 let outer = std::mem::replace(&mut self.async_method_called, false);
@@ -5279,7 +5279,7 @@ impl Checker<'_> {
                     "SHK-E002",
                     name.span,
                     format!(
-                        "async method '{}' runs as a task: call it with await, as in await x.{}(...), or pass the call to Task.join (ADR 0201)",
+                        "async method '{}' runs as a task: call it with await, as in await x.{}(...), or pass the call to Task.join (ADR 0200)",
                         name.text, name.text
                     ),
                 ));

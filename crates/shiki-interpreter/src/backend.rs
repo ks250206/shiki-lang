@@ -365,7 +365,7 @@ impl Checked<'_> {
                     writeln!(funcs, "{:?}=>{id}(a,d),", hook.function()).unwrap();
                 }
                 if f.asynchronous && f.effects.async_callback {
-                    // An async method prepares its task (ADR 0201).
+                    // An async method prepares its task (ADR 0200).
                     writeln!(
                         task_methods,
                         "({:?},{:?})=>{{a.insert(0,v);Box::pin({id}(a,d+1))}},",
@@ -741,7 +741,7 @@ impl Lower<'_> {
             return self.task(replacement);
         }
         let span = e.span;
-        // A call of an async method (ADR 0201): the receiver, then the
+        // A call of an async method (ADR 0200): the receiver, then the
         // arguments, are evaluated before the task starts.
         if let ExprKind::Method(base, method, args) = &e.kind
             && !crate::check::handler_shape(base, method)

@@ -275,7 +275,7 @@ impl Checker<'_> {
                 format!("{ty} is not callable"),
             ));
         };
-        // An async method awaited or joined directly (ADR 0201) runs in
+        // An async method awaited or joined directly (ADR 0200) runs in
         // the handlers around its task.
         let requested;
         let handlers = match self.async_method.take() {

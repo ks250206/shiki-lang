@@ -1,0 +1,9 @@
+list /api/notes?page=2
+(200, Some("admin"), 5)
+(201, Some("admin"), 7)
+failed: empty note
+(404, Some("admin"), 0)
+(401, Some("none"), 0)
+list /api/notes
+200
+5

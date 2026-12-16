@@ -47,7 +47,7 @@ enum Job {
     Handled(Box<Task>, Vec<(String, Value)>),
     /// A call of an async closure (ADR 0199).
     Apply(Value, Vec<Value>),
-    /// A call of an async method (ADR 0201).
+    /// A call of an async method (ADR 0200).
     Method(Value, Name, Vec<Value>),
 }
 
@@ -63,7 +63,7 @@ impl Vm<'_> {
         if let ExprKind::Method(base, name, args) = &expr.kind
             && !crate::check::handler_shape(base, name)
         {
-            // A call of an async method (ADR 0201): the receiver, then the
+            // A call of an async method (ADR 0200): the receiver, then the
             // arguments, are evaluated before the task starts.
             let receiver = self.expr(base, env)?;
             let args = args

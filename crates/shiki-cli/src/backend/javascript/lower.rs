@@ -2283,9 +2283,11 @@ impl Lower<'_> {
                     id if self.locals.contains_key(&n.text) => id,
                     id => self.generic_value(&n.text, id, args[2].span),
                 };
+                // The function is read now: a local's temporary is cleared
+                // before the task group waits.
                 self.module.line(
                     args[2].span,
-                    format!("const {worker} = item => [{function}, [item]];"),
+                    format!("const {worker} = (f => item => [f, [item]])({function});"),
                 );
             }
             _ => unreachable!("checked Task.all worker"),
@@ -2386,7 +2388,7 @@ impl Lower<'_> {
     /// the context of the task that runs it. Every argument, also of the
     /// tasks of a group, is evaluated here, before any task starts.
     /// The function and the arguments of a call of an async method
-    /// (ADR 0201), called as `function($ctx, values)`: the method of the
+    /// (ADR 0200), called as `function($ctx, values)`: the method of the
     /// receiver's static type, or through a bound or a trait object the
     /// one of its runtime owner. The receiver, then the arguments, are
     /// evaluated here, before the task starts. Like the arguments of an
@@ -2428,7 +2430,7 @@ impl Lower<'_> {
             if method != op || !candidate {
                 continue;
             }
-            // A source trait on a built-in type is not async (ADR 0201).
+            // A source trait on a built-in type is not async (ADR 0200).
             if builtin_keys(owner).is_some() {
                 return Err(unsupported(e.span, "an async method of a built-in type"));
             }
