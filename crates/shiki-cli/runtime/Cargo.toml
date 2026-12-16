@@ -28,6 +28,7 @@ exact = ["dep:num-bigint", "dep:num-rational", "dep:num-traits"]
 raster = ["dep:image"]
 safetensors = ["dep:serde", "dep:serde_json"]
 files = ["binary", "dep:cap-std", "dep:serde", "dep:serde_json"]
+entropy = ["dep:getrandom", "dep:serde_json"]
 crypto = ["dep:aes-gcm", "dep:hmac", "dep:sha2", "dep:hkdf", "dep:pbkdf2", "dep:ed25519-dalek", "dep:zeroize"]
 
 [dependencies]
@@ -55,6 +56,7 @@ pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], opti
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize", "fast"], optional = true }
 zeroize = { version = "1", optional = true }
 cap-std = { version = "4.0.3", optional = true }
+getrandom = { version = "0.2", optional = true }
 
 # The 600,000 PBKDF2 rounds of std.crypto and bulk AES-GCM stay fast in the
 # unoptimized program build (ADR 0182).

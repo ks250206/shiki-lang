@@ -226,6 +226,7 @@ console.log(await read("sample.txt")); // こちらは Err
 
 - 時間帯を使う `std.time` の関数を呼ぶプログラムには、インタプリタと同じ版の IANA 時間帯データ（約 280 KB）が出力に含まれます。日付だけを扱うプログラムには含まれません。
 - `std.regex` はインタプリタの正規表現エンジンと同じ意味で動きます。空一致の進め方、繰り返しの中の捕獲、大文字と小文字の同一視、`(?x)`・`(?R)`・`(?-u)` などのフラグ、Unicode のプロパティ、入れ子の深さ 64 と大きさの上限、置換の `$1`・`${name}` の扱いを再現します。JavaScript の正規表現で同じ結果になるパターンはそのまま実行し、意味が異なるパターン（空文字列に一致しうる部分の繰り返しなど）は同梱の NFA で実行します。JavaScript の正規表現の `v` フラグを使うので、Node.js 20 以降か同等のブラウザが必要です。`Age`・`Grapheme_Cluster_Break`・`Sentence_Break`・`Word_Break` と、JavaScript が扱えない一部の真偽値プロパティ（`Other_Alphabetic` など）を使うパターンは、実行時に内部エラーになります。Unicode の版がインタプリタと異なる文字では、プロパティの判定が異なることがあります。
+- `std.crypto`（ハッシュ、HMAC、HKDF、PBKDF2、AES-GCM、Ed25519）は Node.js の `node:crypto` で実行し、結果・エラーの文言・上限がインタプリタとバイト単位で一致します（[ADR 0187](https://github.com/ks250206/shiki-lang/blob/main/specification/0187-javascript-crypto.md)）。ブラウザでは実行時に `SHK-B001` になります。
 - `std.hash` の各アルゴリズム（MD5・SHA-1・SHA-2・SHA-3・BLAKE3・XXH64・XXH3-128・SipHash・HMAC・CRC32）と、途中の状態を保存する `Hasher` は、インタプリタと同じ値と状態の形式になります。64 ビットの計算に `BigInt` を使うので、大きな入力ではインタプリタより遅くなります。
 
 複素数（`Complex` を返す `std.linalg.eig` を含む）、疎行列の `Linear.*`（`std.sparse` など）、`std.uuid`・`std.ulid`・`std.nanoid` などは未対応で、ビルド時に呼び出し位置の `SHK-B001` になります。

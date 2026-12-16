@@ -36,8 +36,8 @@ thread_local! {
     static WAITING: Cell<usize> = const { Cell::new(0) };
     static WAIT_LIMIT: Cell<Option<Instant>> = const { Cell::new(None) };
     // The progress count of the last poll in which every task waited on a
-    // channel and nothing could wake one, and the same count as the
-    // waiters read it during the next poll.
+    // channel or lock and nothing could wake one, and the same count during
+    // the next poll, in which the waits counted then report the deadlock.
     static STALLED: Cell<Option<u64>> = const { Cell::new(None) };
     static DEADLOCK: Cell<Option<u64>> = const { Cell::new(None) };
     static OWNERS: RefCell<crate::ownership::Graph> = RefCell::default();
@@ -485,7 +485,9 @@ struct Item {
 impl Item {
     fn new(value: &Value) -> Result<Self, String> {
         let (bytes, targets) = crate::ownership::measure(value, |data| {
-            data.downcast_ref::<Channel>().map(|c| c.node.0)
+            data.downcast_ref::<Channel>()
+                .map(|c| c.node.0)
+                .or_else(|| data.downcast_ref::<StateCell>().map(|c| c.node.0))
         })?;
         Ok(Self {
             value: value.clone(),
@@ -557,11 +559,20 @@ fn channel_of(v: &Value) -> Arc<Channel> {
 /// deadlock once no task can make progress.
 async fn wait_for<T>(mut attempt: impl FnMut() -> Result<Option<T>, String>) -> Result<T, String> {
     let limit = Instant::now() + CHANNEL_WAIT;
+    // Whether this wait was counted as blocked in the previous poll.
+    let mut blocked = false;
     poll_fn(|_| {
         let now = Instant::now();
         let deadline = CURRENT.with_borrow(|s| s.limit);
         if now >= limit || deadline.is_some_and(|end| now >= end) {
             return Poll::Ready(Err("timeout or cancellation".into()));
+        }
+        // Every wait that was blocked when no task could progress reports
+        // the deadlock, even if a task that reported it earlier in this
+        // poll released what it waits for: the interpreter's waiters all
+        // see the deadlock at once (ADR 0186).
+        if std::mem::take(&mut blocked) && DEADLOCK.get().is_some() {
+            return Poll::Ready(Err(DEADLOCKED.into()));
         }
         match attempt() {
             Err(e) => return Poll::Ready(Err(e)),
@@ -575,10 +586,8 @@ async fn wait_for<T>(mut attempt: impl FnMut() -> Result<Option<T>, String>) -> 
             // A wait under Task.timeout resumes when its timer fires, so it
             // never counts as blocked.
             Some(end) => wake_at(end.min(limit)),
-            None if DEADLOCK.get() == Some(PROGRESS.get()) => {
-                return Poll::Ready(Err(DEADLOCKED.into()));
-            }
             None => {
+                blocked = true;
                 WAITING.set(WAITING.get() + 1);
                 WAIT_LIMIT.set(Some(WAIT_LIMIT.get().map_or(limit, |l| l.min(limit))));
             }
@@ -674,6 +683,249 @@ pub fn channel(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
             }
             _ => unreachable!("checked channel operation"),
         };
+        match result {
+            Ok(value) => outcome(Ok(value), span),
+            Err(message) => outcome(Err(&message), span),
+        }
+    })
+}
+
+fn progress() {
+    PROGRESS.set(PROGRESS.get() + 1);
+}
+
+// Locks of AOT programs (ADR 0186). A gate holds the free permits of a
+// `Mutex` or `Semaphore` and the tickets of its waiters. Like the
+// interpreter's Tokio semaphore, a free permit goes to the oldest waiter,
+// and a task that is not yet waiting cannot overtake one.
+struct Gate(Mutex<Permits>);
+
+struct Permits {
+    free: usize,
+    waiters: VecDeque<u64>,
+    next: u64,
+}
+
+impl Gate {
+    fn new(permits: usize) -> Self {
+        Self(Mutex::new(Permits {
+            free: permits,
+            waiters: VecDeque::new(),
+            next: 0,
+        }))
+    }
+
+    fn permits(&self) -> std::sync::MutexGuard<'_, Permits> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// A held permit. Releasing it, even when its task fails or is
+/// cancelled, is progress: a waiter may take it next (ADR 0136).
+struct Permit(Arc<Gate>);
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.permits().free += 1;
+        progress();
+    }
+}
+
+/// A waiter's place in line, given up when its wait ends early.
+struct Ticket(Arc<Gate>, Option<u64>);
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let Some(id) = self.1 else { return };
+        let mut permits = self.0.permits();
+        let first = permits.waiters.front() == Some(&id);
+        permits.waiters.retain(|&w| w != id);
+        // The next waiter may now take a free permit.
+        if first && permits.free > 0 && !permits.waiters.is_empty() {
+            progress();
+        }
+    }
+}
+
+async fn acquire(gate: Arc<Gate>) -> Result<Permit, String> {
+    let id = {
+        let mut permits = gate.permits();
+        if permits.waiters.is_empty() && permits.free > 0 {
+            permits.free -= 1;
+            drop(permits);
+            return Ok(Permit(gate));
+        }
+        let id = permits.next;
+        permits.next += 1;
+        permits.waiters.push_back(id);
+        id
+    };
+    let mut ticket = Ticket(gate.clone(), Some(id));
+    wait_for(|| {
+        let mut permits = gate.permits();
+        if permits.waiters.front() == Some(&id) && permits.free > 0 {
+            permits.free -= 1;
+            permits.waiters.pop_front();
+            Ok(Some(()))
+        } else {
+            Ok(None)
+        }
+    })
+    .await?;
+    ticket.1 = None;
+    Ok(Permit(gate))
+}
+
+/// The state of a `Mutex[T]`, charged and linked like a channel message.
+struct StateCell {
+    node: Node,
+    gate: Arc<Gate>,
+    state: Mutex<Item>,
+}
+
+impl StateCell {
+    fn new(value: &Value) -> Result<Self, String> {
+        let state = Item::new(value)?;
+        let node = Node::new();
+        OWNERS.with_borrow_mut(|graph| graph.attach(node.0, &state.targets))?;
+        Ok(Self {
+            node,
+            gate: Arc::new(Gate::new(1)),
+            state: Mutex::new(state),
+        })
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, Item> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Replace the state, or keep it when the next state is rejected.
+    fn commit(&self, value: &Value, span: Span) -> Result<(), String> {
+        let item = Item::new(value)?;
+        if check(span).is_err() {
+            return Err("task cancelled".into());
+        }
+        OWNERS.with_borrow_mut(|graph| graph.attach(self.node.0, &item.targets))?;
+        let old = std::mem::replace(&mut *self.state(), item);
+        OWNERS.with_borrow_mut(|graph| graph.detach(self.node.0, &old.targets));
+        Ok(())
+    }
+}
+
+fn gate_of(v: &Value) -> Arc<Gate> {
+    let Value::Handle(_, data) = v else {
+        unreachable!("checked lock")
+    };
+    match data.clone().downcast::<StateCell>() {
+        Ok(cell) => cell.gate.clone(),
+        Err(data) => data.downcast().expect("checked lock"),
+    }
+}
+
+fn atomic_of(v: &Value) -> Arc<crate::atomic::Atomic> {
+    let Value::Handle(_, data) = v else {
+        unreachable!("checked atomic")
+    };
+    data.clone().downcast().expect("checked atomic")
+}
+
+/// Whether `v` is a `Mutex[T]`, whose `Mutex.with` takes an update
+/// function instead of a task.
+pub fn holds_state(v: &Value) -> bool {
+    matches!(v, Value::Handle(_, data) if data.is::<StateCell>())
+}
+
+/// `Mutex.new`, `Semaphore.new` and the `Atomic` operations with the
+/// interpreter's results and messages (ADR 0186).
+pub fn lock(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
+    let name = name.to_owned();
+    Box::pin(async move {
+        check(span)?;
+        let result: Result<Value, String> = match name.as_str() {
+            "Mutex.new" if !args.is_empty() => {
+                StateCell::new(&args[0]).map(|cell| Value::Handle("Mutex", Arc::new(cell)))
+            }
+            "Mutex.new" => Ok(Value::Handle("Mutex", Arc::new(Gate::new(1)))),
+            "Semaphore.new" => match args[0].integer() {
+                n @ 1..=1024 => Ok(Value::Handle("Semaphore", Arc::new(Gate::new(n as usize)))),
+                _ => Err("expected a capacity of 1..1024".into()),
+            },
+            "Atomic.new" => Ok(Value::Handle(
+                "Atomic",
+                Arc::new(crate::atomic::Atomic::new(&args[0])),
+            )),
+            "Atomic.load" => Ok(atomic_of(&args[0]).load()),
+            "Atomic.store" => {
+                atomic_of(&args[0]).store(&args[1]);
+                Ok(Value::Lit(Literal::Unit))
+            }
+            "Atomic.fetch_add" => atomic_of(&args[0])
+                .fetch_add(args[1].integer())
+                .map(|prior| Value::Lit(Literal::Int(prior)))
+                .map_err(String::from),
+            "Atomic.compare_exchange" => Ok(Value::Lit(Literal::Bool(
+                atomic_of(&args[0]).compare_exchange(&args[1], &args[2]),
+            ))),
+            _ => unreachable!("checked lock operation"),
+        };
+        match result {
+            Ok(value) => outcome(Ok(value), span),
+            Err(message) => outcome(Err(&message), span),
+        }
+    })
+}
+
+/// `Mutex.with(lock, task)` and `Semaphore.with(gate, task)`: run `job`
+/// under a permit, released when it ends in any way. `Ok(value)`, or the
+/// error of a wait that did not get a permit.
+pub fn guarded<'a>(gate: Value, job: Job<'a>, span: Span) -> Job<'a> {
+    Box::pin(async move {
+        check(span)?;
+        let result = match acquire(gate_of(&gate)).await {
+            Ok(permit) => {
+                let value = job.await;
+                drop(permit);
+                Ok(value?)
+            }
+            Err(message) => Err(message),
+        };
+        // As in the interpreter, a task whose scope was cancelled meanwhile
+        // ends with the cancellation.
+        check(span)?;
+        match result {
+            Ok(value) => outcome(Ok(value), span),
+            Err(message) => outcome(Err(&message), span),
+        }
+    })
+}
+
+/// `Mutex.with(m, update)` of a `Mutex[T]`: under its permit, `update`
+/// maps the state to the pair of the next state and the result. A trap
+/// in `update` or a rejected next state keeps the prior state.
+pub fn update<'a>(
+    gate: Value,
+    update: impl FnOnce(Value) -> Fallible<Value> + 'a,
+    span: Span,
+) -> Job<'a> {
+    Box::pin(async move {
+        check(span)?;
+        let Value::Handle(_, data) = &gate else {
+            unreachable!("checked mutex")
+        };
+        let cell: Arc<StateCell> = data.clone().downcast().expect("checked mutex state");
+        let result = match acquire(cell.gate.clone()).await {
+            Ok(_permit) => {
+                let state = cell.state().value.clone();
+                let Value::Variant(_, pair, _) = update(state)? else {
+                    unreachable!("checked mutex update")
+                };
+                cell.commit(&pair[0], span).map(|()| pair[1].clone())
+            }
+            Err(message) => Err(message),
+        };
+        check(span)?;
         match result {
             Ok(value) => outcome(Ok(value), span),
             Err(message) => outcome(Err(&message), span),

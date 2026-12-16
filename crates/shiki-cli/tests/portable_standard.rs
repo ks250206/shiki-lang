@@ -1245,6 +1245,10 @@ fn streams_and_udp_report_a_clear_error_outside_the_interpreter() {
             &["run", "main.shiki", "--target", "wasm", "--format=json"],
             &["build", "main.shiki", "--target", "js", "--format=json"],
         ] {
+            // Native builds run file streams (ADR 0183).
+            if op == "Fs.create_writer" && args[3] == "native" {
+                continue;
+            }
             let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
                 .current_dir(dir.path())
                 .args(args)

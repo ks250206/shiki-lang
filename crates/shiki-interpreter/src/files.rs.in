@@ -36,23 +36,11 @@ mod host {
         }
     }
 
-    // `Io` streams over files stay with the interpreter: lowering rejects
-    // the operations that would create them.
+    // `Io` streams over files: the interpreter's `host/io.rs` up to its
+    // policy methods, with `file_stream` for the operations on them.
+    #[allow(dead_code)]
     pub(super) mod io {
-        use super::Value;
-        use cap_std::fs::File;
-        pub(crate) struct Reader;
-        pub(crate) struct Writer;
-        impl Reader {
-            pub(crate) fn handle(_: File) -> Value {
-                unreachable!("Fs.open_reader is rejected at build time")
-            }
-        }
-        impl Writer {
-            pub(crate) fn handle(_: File, _: bool, _: usize) -> Value {
-                unreachable!("Fs writers are rejected at build time")
-            }
-        }
+        include!("@IO@");
     }
 
     #[allow(dead_code)]
@@ -68,6 +56,9 @@ mod host {
         modify_root: Option<std::path::PathBuf>,
         files: Option<files::Grant>,
         file_limit: Option<usize>,
+        // Read by the `entropy` module (ADR 0188).
+        #[allow(dead_code)]
+        random: Option<bool>,
     }
 
     struct Grants {
@@ -166,6 +157,21 @@ mod host {
             _ => return format!("{path}: {io}").into(),
         };
         format!("{what}: {path}").into()
+    }
+
+    /// `Io.read`, `read_line`, `read_until`, `write`, `flush` and `close`
+    /// on the file streams, with the policy's limits (ADR 0183).
+    pub(super) fn io(name: &str, args: Vec<Value>, span: Span) -> crate::portable::Job<'static> {
+        let name = name.to_owned();
+        Box::pin(async move {
+            crate::portable::check(span)?;
+            let grants = GRANTS.get().expect("grants read at startup");
+            let chunk = grants.limit.min(crate::standard::BYTE_LIMIT);
+            match io::file_stream(&name, &args, chunk, grants.limit) {
+                Ok(v) => Value::variant("Ok", vec![v], span),
+                Err(e) => Value::variant("Err", vec![string(e.to_string())], span),
+            }
+        })
     }
 
     pub(super) fn fs(name: &str, args: Vec<Value>, span: Span) -> crate::portable::Job<'static> {

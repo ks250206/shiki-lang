@@ -85,6 +85,8 @@ fn differential_execution() {
     cases.push(root.join("examples/induction.shiki"));
     // Channels on the cooperative scheduler (ADR 0181).
     cases.push(root.join("crates/shiki-cli/tests/fixtures/channels.shiki"));
+    // Mutex, Semaphore and Atomic on the same scheduler (ADR 0186).
+    cases.push(root.join("crates/shiki-cli/tests/fixtures/locks.shiki"));
     cases.push(fixture.clone());
     for path in &cases {
         let file = path.to_str().unwrap();
@@ -1715,10 +1717,11 @@ fn portable_codegen_rejects_called_host_functions_and_foreign_stubs() {
 async fn main() effects { Async, Unsafe } { let result = await twice(21) }"#,
             "twice",
         ),
+        // Uuid.v4 and Random.bytes run on native and WASM since ADR 0188;
+        // Http has no host there.
         (
-            r#"import std.uuid
-async fn main() effects { Async, Random } { let result = await uuid.v4() }"#,
-            "Uuid.v4",
+            r#"async fn main() effects { Async, Network } { let result = await Http.get("127.0.0.1:80", "/") }"#,
+            "Http.get",
         ),
     ] {
         fs::write(&path, src).unwrap();
@@ -2224,12 +2227,75 @@ fn main() effects { Console } {
     );
 }
 
+/// Random.bytes and Uuid.v4 draw OS entropy on native and WASI programs
+/// under the interpreter's random grant, with its limits and messages
+/// (ADR 0188). The values differ between runs; the fixture prints their
+/// shape.
+#[test]
+#[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
+fn native_and_wasm_random_grants_match_the_interpreter() {
+    let program = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/random.shiki");
+    let dir = tempdir().unwrap();
+    let run = |target: &str, policy: Option<&str>| {
+        let mut args = vec!["run", program, "--target", target];
+        let file = dir.path().join("policy.json");
+        if let Some(policy) = policy {
+            fs::write(&file, policy).unwrap();
+            args.extend(["--policy", file.to_str().unwrap()]);
+        }
+        cli(&args)
+    };
+    for policy in [Some(r#"{"random": true}"#), Some("{}"), None] {
+        let reference = run("interpreter", policy);
+        for target in ["native", "wasm"] {
+            let out = run(target, policy);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&reference.stdout),
+                "{target} {policy:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.stderr, reference.stderr, "{target} {policy:?}");
+            assert_eq!(
+                out.status.code(),
+                reference.status.code(),
+                "{target} {policy:?}"
+            );
+        }
+    }
+    let granted = run("native", Some(r#"{"random": true}"#));
+    assert!(granted.status.success());
+    assert!(
+        String::from_utf8_lossy(&granted.stdout)
+            .ends_with("36\nSome('4')\nSome(true)\n4\ntrue\ntrue\n")
+    );
+    // A WASI program takes no file grants, and a grant must be a boolean.
+    let wasm = run("wasm", Some(r#"{"random": true, "read_root": "."}"#));
+    let stderr = String::from_utf8_lossy(&wasm.stderr);
+    assert!(stderr.contains("SHK-I005"), "{stderr}");
+    assert!(
+        stderr.contains("WASM programs take only random, not read_root"),
+        "{stderr}"
+    );
+    let native = run("native", Some(r#"{"random": 1}"#));
+    let stderr = String::from_utf8_lossy(&native.stderr);
+    assert!(
+        !native.status.success() && stderr.contains("SHK-I005"),
+        "{stderr}"
+    );
+}
+
 /// Native programs reach files through the interpreter's file host:
 /// the same policy keys, sandbox checks and error texts (ADR 0183).
 #[test]
 #[ignore = "requires cached runtime dependencies, rustc, wasm32-wasip1 and Node.js"]
 fn native_file_access_matches_the_interpreter() {
     let program = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/files.shiki");
+    // File streams with the Io operations.
+    let streams = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/file-streams.shiki"
+    );
     let listing = |dir: &Path| {
         let mut names = Vec::new();
         for entry in walk(dir) {
@@ -2238,7 +2304,7 @@ fn native_file_access_matches_the_interpreter() {
         names.sort();
         names
     };
-    let run = |target: &str, policy: &str| {
+    let run_program = |program: &str, target: &str, policy: &str| {
         let dir = tempdir().unwrap();
         fs::create_dir(dir.path().join("root")).unwrap();
         let file = dir.path().join("policy.json");
@@ -2251,22 +2317,43 @@ fn native_file_access_matches_the_interpreter() {
             .unwrap();
         (out, listing(dir.path()))
     };
+    let run = |target: &str, policy: &str| run_program(program, target, policy);
     let unified =
         r#"{"files": {"root": "root", "allow": ["read", "create", "modify"], "temp": "tmp"}}"#;
-    for policy in [unified, r#"{"read_root": "root"}"#, "{}"] {
-        let (reference, before) = run("interpreter", policy);
-        let (native, after) = run("native", policy);
+    let limited =
+        r#"{"files": {"root": "root", "allow": ["read", "create", "modify"]}, "file_limit": 4096}"#;
+    for (program, policy) in [
+        (program, unified),
+        (program, r#"{"read_root": "root"}"#),
+        (program, "{}"),
+        (streams, limited),
+        (streams, r#"{"read_root": "root"}"#),
+        (streams, "{}"),
+    ] {
+        let (reference, before) = run_program(program, "interpreter", policy);
+        let (native, after) = run_program(program, "native", policy);
         assert_eq!(
             String::from_utf8_lossy(&native.stdout),
             String::from_utf8_lossy(&reference.stdout),
-            "{policy}: {}",
+            "{program} {policy}: {}",
             String::from_utf8_lossy(&native.stderr)
         );
-        assert_eq!(native.stderr, reference.stderr, "{policy}");
-        assert_eq!(native.status.code(), reference.status.code(), "{policy}");
+        assert_eq!(native.stderr, reference.stderr, "{program} {policy}");
+        assert_eq!(
+            native.status.code(),
+            reference.status.code(),
+            "{program} {policy}"
+        );
         // Temporary entries are removed when the program ends.
-        assert_eq!(after, before, "{policy}");
+        assert_eq!(after, before, "{program} {policy}");
     }
+    let (reference, _) = run_program(streams, "interpreter", limited);
+    let text = String::from_utf8_lossy(&reference.stdout);
+    assert!(
+        text.contains("Err(\"file would exceed 4096 bytes\")"),
+        "{text}"
+    );
+    assert!(text.ends_with("Err(\"stop\")\nOk(\"kept\\n\")\n"), "{text}");
     let (reference, _) = run("interpreter", unified);
     let text = String::from_utf8_lossy(&reference.stdout);
     assert!(
@@ -2281,8 +2368,7 @@ fn native_file_access_matches_the_interpreter() {
     assert!(stderr.contains("SHK-I005"), "{stderr}");
     assert!(stderr.contains("not network"), "{stderr}");
 
-    // WASI programs and file streams stay with the interpreter.
-    let dir = tempdir().unwrap();
+    // WASI programs have no file access.
     let wasm = cli(&["run", program, "--target", "wasm"]);
     assert!(!wasm.status.success());
     let stderr = String::from_utf8_lossy(&wasm.stderr);
@@ -2290,18 +2376,6 @@ fn native_file_access_matches_the_interpreter() {
         stderr.contains(
             "error[SHK-B001]: Fs.write_text requires the native interpreter or --target native"
         ),
-        "{stderr}"
-    );
-    let reader = dir.path().join("reader.shiki");
-    fs::write(
-        &reader,
-        "async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {\n  let reader = (await Fs.open_reader(\"a\"))?\n  println(await Io.read_line(reader))\n  Ok(())\n}\n",
-    )
-    .unwrap();
-    let native = cli(&["run", reader.to_str().unwrap(), "--target", "native"]);
-    let stderr = String::from_utf8_lossy(&native.stderr);
-    assert!(
-        stderr.contains("error[SHK-B001]: Fs.open_reader requires the native interpreter"),
         "{stderr}"
     );
 }

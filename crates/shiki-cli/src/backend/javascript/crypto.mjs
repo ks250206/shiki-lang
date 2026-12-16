@@ -1,0 +1,202 @@
+// std.crypto on node:crypto (ADR 0187). The algorithms are Node's OpenSSL
+// implementations; the input checks, limits and messages follow the
+// interpreter's crypto.rs, so every target returns the same bytes and the
+// same errors. The calls are synchronous like the interpreter's, so hosts
+// without node:crypto (browsers) stop with SHK-B001 at the first call.
+const cryptoLimit = 65536;
+const cryptoTagLength = 16;
+const cryptoRounds = 600000;
+let cryptoNode;
+class CryptoFailure extends Error {}
+
+function cryptoHost(span) {
+  cryptoNode ??= globalThis.process?.getBuiltinModule?.("node:crypto") ?? null;
+  if (!cryptoNode) fail(span, "SHK-B001", "std.crypto requires node:crypto");
+  return cryptoNode;
+}
+
+// A byte array whose length is in min..=max, checked like crypto.rs: the
+// length first, then each byte.
+function cryptoInput(value, min, max) {
+  if (value.length < min || value.length > max) throw new CryptoFailure("invalid cryptographic input length");
+  const out = new Uint8Array(value.length);
+  let i = 0;
+  for (const x of value) {
+    if (x < 0n || x > 255n) throw new CryptoFailure("byte outside 0..255");
+    out[i++] = Number(x);
+  }
+  return out;
+}
+
+function cryptoFixed(value, length) {
+  return cryptoInput(value, length, length);
+}
+
+// Compare without an early exit, as the interpreter's verifiers do.
+function cryptoSame(node, a, b) {
+  return a.length === b.length && node.timingSafeEqual(a, b);
+}
+
+function cryptoHmac(node, hash, key, message) {
+  return new Uint8Array(node.createHmac(hash, key).update(message).digest());
+}
+
+// RFC 5869 from HMAC-SHA-256. Node's hkdfSync rejects an info longer than
+// 1024 bytes, which the interpreter accepts up to 64 KiB.
+function cryptoHkdf(node, ikm, salt, info, length) {
+  const prk = cryptoHmac(node, "sha256", salt.length ? salt : new Uint8Array(32), ikm);
+  const out = new Uint8Array(length);
+  let block = new Uint8Array(0);
+  for (let offset = 0, i = 1; offset < length; i++) {
+    const mac = node.createHmac("sha256", prk);
+    mac.update(block);
+    mac.update(info);
+    mac.update(Uint8Array.of(i));
+    block = new Uint8Array(mac.digest());
+    out.set(block.subarray(0, Math.min(32, length - offset)), offset);
+    offset += 32;
+  }
+  prk.fill(0);
+  block.fill(0);
+  return out;
+}
+
+function cryptoAesGcm(node, seal, args) {
+  const key = cryptoFixed(args[0], 32);
+  const nonce = cryptoFixed(args[1], 12);
+  const aad = cryptoInput(args[2], 0, cryptoLimit);
+  try {
+    if (seal) {
+      const data = cryptoInput(args[3], 0, cryptoLimit - cryptoTagLength);
+      const cipher = node.createCipheriv("aes-256-gcm", key, nonce, { authTagLength: cryptoTagLength });
+      cipher.setAAD(aad);
+      const out = Buffer.concat([cipher.update(data), cipher.final(), cipher.getAuthTag()]);
+      return out;
+    }
+    const data = cryptoInput(args[3], cryptoTagLength, cryptoLimit);
+    const decipher = node.createDecipheriv("aes-256-gcm", key, nonce, { authTagLength: cryptoTagLength });
+    decipher.setAAD(aad);
+    decipher.setAuthTag(data.subarray(data.length - cryptoTagLength));
+    try {
+      return Buffer.concat([decipher.update(data.subarray(0, data.length - cryptoTagLength)), decipher.final()]);
+    } catch {
+      throw new CryptoFailure("AES-GCM authentication failed");
+    }
+  } finally {
+    key.fill(0);
+  }
+}
+
+// PKCS #8 and SPKI wrappers of a raw Ed25519 seed and public key (RFC 8410).
+const ed25519Private = Uint8Array.of(0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20);
+const ed25519Public = Uint8Array.of(0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00);
+
+function ed25519Key(node, prefix, raw, make) {
+  const der = new Uint8Array(prefix.length + raw.length);
+  der.set(prefix);
+  der.set(raw, prefix.length);
+  try {
+    return make({ key: Buffer.from(der.buffer), format: "der", type: prefix === ed25519Private ? "pkcs8" : "spki" });
+  } finally {
+    der.fill(0);
+  }
+}
+
+// Whether an Ed25519 public key is a canonical point encoding. The
+// interpreter rejects a y coordinate of p = 2^255 - 19 or more and an x of 0
+// with the sign bit set (RFC 8032, section 5.1.3), as crypto_portable.rs
+// does for the AOT targets.
+function ed25519Canonical(bytes) {
+  const negative = (bytes[31] & 0x80) !== 0;
+  const top = bytes[31] & 0x7f;
+  const middle = bytes.subarray(1, 31);
+  const full = top === 0x7f && middle.every(b => b === 0xff);
+  if (full && bytes[0] >= 0xed) return false;
+  const one = bytes[0] === 1 && top === 0 && middle.every(b => b === 0);
+  const minusOne = full && bytes[0] === 0xec;
+  return !(negative && (one || minusOne));
+}
+
+function cryptoCompute(node, name, args) {
+  switch (name) {
+    case "Crypto.hmac_sha256":
+    case "Crypto.hmac_sha256_verify":
+    case "Crypto.hmac_sha512":
+    case "Crypto.hmac_sha512_verify": {
+      const wide = name.startsWith("Crypto.hmac_sha512");
+      const key = cryptoInput(args[0], 1, cryptoLimit);
+      const message = cryptoInput(args[1], 0, cryptoLimit);
+      const hash = wide ? "sha512" : "sha256";
+      if (!name.endsWith("_verify")) return cryptoHmac(node, hash, key, message);
+      const tag = cryptoFixed(args[2], wide ? 64 : 32);
+      return cryptoSame(node, cryptoHmac(node, hash, key, message), tag);
+    }
+    case "Crypto.hkdf_sha256": {
+      const ikm = cryptoInput(args[0], 1, cryptoLimit);
+      const salt = cryptoInput(args[1], 0, cryptoLimit);
+      const info = cryptoInput(args[2], 0, cryptoLimit);
+      const length = args[3];
+      if (length < 1n || length > 8160n) throw new CryptoFailure("expected HKDF output length in 1..8160");
+      return cryptoHkdf(node, ikm, salt, info, Number(length));
+    }
+    case "Crypto.aes256gcm_seal":
+      return cryptoAesGcm(node, true, args);
+    case "Crypto.aes256gcm_open":
+      return cryptoAesGcm(node, false, args);
+    case "Crypto.ed25519_public":
+    case "Crypto.ed25519_sign": {
+      const seed = cryptoFixed(args[0], 32);
+      try {
+        const key = ed25519Key(node, ed25519Private, seed, k => node.createPrivateKey(k));
+        if (name === "Crypto.ed25519_public") {
+          const spki = new Uint8Array(node.createPublicKey(key).export({ format: "der", type: "spki" }));
+          return spki.subarray(spki.length - 32);
+        }
+        const message = cryptoInput(args[1], 0, cryptoLimit);
+        return new Uint8Array(node.sign(null, message, key));
+      } finally {
+        seed.fill(0);
+      }
+    }
+    case "Crypto.ed25519_verify": {
+      const publicKey = cryptoFixed(args[0], 32);
+      const message = cryptoInput(args[1], 0, cryptoLimit);
+      const signature = cryptoFixed(args[2], 64);
+      if (!ed25519Canonical(publicKey)) return false;
+      try {
+        const key = ed25519Key(node, ed25519Public, publicKey, k => node.createPublicKey(k));
+        return node.verify(null, message, key, signature);
+      } catch {
+        return false;
+      }
+    }
+    case "Crypto.password_hash":
+    case "Crypto.password_verify": {
+      const password = cryptoInput(args[0], 1, 1024);
+      const salt = cryptoFixed(args[1], 16);
+      const digest = name === "Crypto.password_verify" ? cryptoFixed(args[2], 32) : null;
+      const out = new Uint8Array(node.pbkdf2Sync(password, salt, cryptoRounds, 32, "sha256"));
+      password.fill(0);
+      if (!digest) return out;
+      const valid = cryptoSame(node, out, digest);
+      out.fill(0);
+      return valid;
+    }
+  }
+  throw new TypeError("unknown crypto operation " + name);
+}
+
+function cryptoOp(name, args, span) {
+  const node = cryptoHost(span);
+  let result;
+  try {
+    result = cryptoCompute(node, name, args);
+  } catch (e) {
+    if (e instanceof CryptoFailure) return variant("Err", [e.message], span);
+    throw e;
+  }
+  if (typeof result === "boolean") return variant("Ok", [result], span);
+  const value = array(Array.from(result, BigInt), span);
+  result.fill(0);
+  return variant("Ok", [value], span);
+}

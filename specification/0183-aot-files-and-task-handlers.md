@@ -40,9 +40,10 @@ Ok("tea")
 
 ネイティブのプログラムは、インタープリターのファイル操作のコード（`host/files.rs`、cap-std）をそのまま取り込む。パスの検査、シンボリックリンクで外へ出る経路の拒否、エラーの文言（`file not found: x.txt`、`expected a relative path inside the granted directory`、`cannot modify the granted root` など）、行と CSV のストリーム、`replace_text` の置き換え、一時ファイルと終了時の削除は、インタープリターと同じコードで動く。
 
-- 対象は `Fs.open_reader`・`Fs.create_writer`・`Fs.append_writer` 以外の `Fs` の操作。この 3 つは `Io` のストリームを返し、ストリームはインタープリターだけにあるので、従来どおり `SHK-B001: Fs.open_reader requires the native interpreter` になる。
+- 対象は `Fs` のすべての操作。`Fs.open_reader`・`Fs.create_writer`・`Fs.append_writer` が返す `Io` のストリームも、インタープリターの `host/io.rs` のストリームの型と、それに対する `Io.read`・`Io.read_line`・`Io.read_until`・`Io.write`・`Io.flush`・`Io.close`（`file_stream`）をそのまま取り込む。バッファーの大きさ、`file_limit` による書き込みの上限（`file would exceed … bytes`）、行の上限、別名が 1 つの位置を共有すること、読み込みの失敗でストリームが閉じること、閉じた後の `stream closed`、最後の別名が消えたときの書き出しはインタープリターと同じである。ネイティブのプログラムにはほかのストリーム（`Io.buffer`・`Io.stdin` など、TCP）がないので、`Io` の操作はファイルのストリームだけを扱う。それらの作成は従来どおり `SHK-B001` である。
+  - 当初はストリームを対象外としていたが、Issue #221 の続きで加えた。インタープリターの `io_op` からファイルのストリームの部分を `file_stream` として切り出し、両方が同じコードを使う。
 - 権限は実行時に渡す。`shiki run --target native --policy FILE` と、ビルドした実行ファイルの `program --policy FILE --` が同じ書式を読む。ルートはポリシーのファイルからの相対パスである。
-- ネイティブが読むキーは `files`・`read_root`・`create_root`・`modify_root`・`file_limit` だけ。ほかのキー（`network`・`timeout_ms` など）があると、`shiki run` は実行前に `SHK-I005: invalid policy: native programs take only files, read_root, create_root, modify_root and file_limit, not timeout_ms` で止まる。黙って無視すると、インタープリターで有効だった制限が外れたように見えるからである。値の誤り（ルートがない、`files` と `read_root` の併用、`file_limit` の範囲外）はインタープリターと同じ `SHK-I005` になる。
+- ネイティブが読むキーは `files`・`read_root`・`create_root`・`modify_root`・`file_limit` だけ（[ADR 0188](0188-aot-random-bytes-and-uuid.md) で `random` を加えた）。ほかのキー（`network`・`timeout_ms` など）があると、`shiki run` は実行前に `SHK-I005: invalid policy: native programs take only files, read_root, create_root, modify_root, file_limit and random, not timeout_ms` で止まる。黙って無視すると、インタープリターで有効だった制限が外れたように見えるからである。値の誤り（ルートがない、`files` と `read_root` の併用、`file_limit` の範囲外）はインタープリターと同じ `SHK-I005` になる。
 - ポリシーがなければ、インタープリターと同じくすべてのファイル操作が `SHK-R011: permission denied: Fs.read_text` で止まる。
 - 実行ファイルに直接渡したポリシーが読めない場合は `error: invalid policy: …` を出して終了コード 2 で終わる。
 - ファイル操作を使うプログラムは、cap-std などを Cargo の機能 `files` でリンクするので、ほかの機能と同じく `shiki runtime fetch` が必要になる。使わないプログラムの生成コードと依存は変わらない。
@@ -70,7 +71,7 @@ WASM では `Fs` の操作を従来どおり `SHK-B001: Fs.read_text requires th
 
 `Uuid.v4`・`Random.bytes`・`Http.get`・`Http.request` はネイティブと WASM に実装がなく、WASM では `Fs` の操作もない。これらは、ハンドラーが囲むタスクの式の中に直接書いた場合（`Task.join` などの引数と `Task.all` のワーカーのクロージャを含む）にだけ受け付ける。その位置では必ずハンドラーが答え、ホストに届かないからである。
 
-ハンドラーが囲む非同期関数の中で呼ぶ場合は、呼び出し位置の `SHK-B001` のままにする。ハンドラーがあるかどうかは実行時に決まり、ビルド時の `SHK-B001` を実行時のエラーに変えるのは別の設計判断になるからである。`Db.handle` も同じで、`Db.*` の操作がネイティブと WASM にないので `SHK-B001` のままである。
+ハンドラーが囲む非同期関数の中で呼ぶ場合は、呼び出し位置の `SHK-B001` のままにする。ハンドラーがあるかどうかは実行時に決まり、ビルド時の `SHK-B001` を実行時のエラーに変えるのは別の設計判断になるからである。`Db.handle` も同じで、`Db.*` の操作がネイティブと WASM にないので `SHK-B001` のままである。`Uuid.v4` と `Random.bytes` は [ADR 0188](0188-aot-random-bytes-and-uuid.md) でネイティブと WASM に実装し、ハンドラーが囲む非同期関数の中でも差し替わる。
 
 JavaScript と Playground は変えない（タスクを囲むハンドラーは従来どおり `SHK-B001`）。
 

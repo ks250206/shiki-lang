@@ -3970,6 +3970,11 @@ impl Checker<'_> {
                 .is_some_and(|operations| effects::handles(operations, &n.text))
         }) {
             self.require(effect, n.span)?;
+            // Native and WASI programs draw OS entropy only when an
+            // operation can reach the host (ADR 0188).
+            if matches!(n.text.as_str(), "Random.bytes" | "Uuid.v4") {
+                self.runtime.insert("entropy");
+            }
         }
         self.apply(n, Ty::pure_fn(params, Box::new(fallible(result))), args)
     }

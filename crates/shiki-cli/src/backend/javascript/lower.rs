@@ -327,6 +327,10 @@ fn generate_mode(
     {
         lower.module.code.push_str(include_str!("exact.mjs"));
     }
+    // std.crypto on node:crypto (ADR 0187), for the calls that were kept.
+    if lower.module.code.contains("cryptoOp(") {
+        lower.module.code.push_str(include_str!("crypto.mjs"));
+    }
     // Last: it replaces runtime functions, codec.mjs's included.
     if lower.autodiff {
         lower.module.code.push_str(include_str!("autodiff.mjs"));
@@ -3281,6 +3285,10 @@ impl Lower<'_> {
                         _ if name.starts_with("Hash.") || name.starts_with("Digest.") => {
                             self.bytes = true;
                             format!("digestOp({}, [{a}], {pos})", quote(name))
+                        }
+                        // std.crypto (crypto.mjs).
+                        _ if name.starts_with("Crypto.") => {
+                            format!("cryptoOp({}, [{a}], {pos})", quote(name))
                         }
                         // The std.exact primitives (ADR 0173).
                         _ if ["BigInt.", "Rational.", "Decimal.", "BigFloat.", "Interval."]

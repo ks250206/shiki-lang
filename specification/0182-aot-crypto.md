@@ -39,8 +39,8 @@ Err("AES-GCM authentication failed")
 
 ## 対象外とした項目
 
-- **JavaScript と Playground**: 従来どおり `SHK-B001`。JavaScript の Web Crypto API は非同期で、同期の関数である `std.crypto` にそのまま当てはまらない。
-- **`Random.bytes`**: OS の乱数はポリシーの許可が要るホスト操作で、ネイティブと WASM には許可を渡す方法がないので、従来どおり `SHK-B001`。鍵や nonce は引数で渡す。
+- **JavaScript と Playground**: 従来どおり `SHK-B001`。JavaScript の Web Crypto API は非同期で、同期の関数である `std.crypto` にそのまま当てはまらない。 JavaScript は [ADR 0187](0187-javascript-crypto.md) で Node.js の `node:crypto` を使って対応した。
+- **`Random.bytes`**: OS の乱数はポリシーの許可が要るホスト操作で、ネイティブと WASM には許可を渡す方法がないので、従来どおり `SHK-B001`。鍵や nonce は引数で渡す。[ADR 0188](0188-aot-random-bytes-and-uuid.md) でポリシーの `random` による許可とともに対応した。
 
 ## 互換性
 

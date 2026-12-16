@@ -1,8 +1,7 @@
 // Mutex, Semaphore and Atomic on the JavaScript target (ADR 0176): locks
 // under Task.timeout, FIFO permits, checked atomics with exact bits, typed
 // mutex state with the limits and ownership graph of channels. Native and
-// WASI builds have none of them, so this program is compared with the
-// interpreter only.
+// WASI builds run them too (ADR 0186).
 import std.sync
 
 struct Counter { total: Int }
