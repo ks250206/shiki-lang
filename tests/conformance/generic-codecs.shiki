@@ -28,6 +28,8 @@ struct Patch {
   age: Option[Int],
 }
 
+enum Color { Red, Green, Blue }
+
 struct Positive {
   n: Int,
   invariant n > 0
@@ -115,4 +117,8 @@ fn main() effects { Console } {
   println(Json.encode_pretty(tree).unwrap())
   let empty: (Array[Int], Map[String, Int], String) = ([], Map.new(), "a,b:[c]\"{")
   println(Json.encode_pretty(empty).unwrap())
+  // Enum collections are data too.
+  println(roundtrip(EnumSet.single(Color.Red).insert(Color.Blue)))
+  let weights: EnumMap[Color, Int] = EnumMap.filled(0).set(Color.Green, 4)
+  println(roundtrip(weights))
 }

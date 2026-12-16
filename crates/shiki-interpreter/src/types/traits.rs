@@ -428,6 +428,8 @@ pub(crate) fn descriptor(ty: &Ty) -> Option<String> {
         Ty::Deque(t) => format!("Deque[{}]", descriptor(t)?),
         Ty::Result(a, b) => format!("Result[{},{}]", descriptor(a)?, descriptor(b)?),
         Ty::Map(a, b) => format!("Map[{},{}]", descriptor(a)?, descriptor(b)?),
+        Ty::EnumSet(t) => format!("EnumSet[{}]", descriptor(t)?),
+        Ty::EnumMap(a, b) => format!("EnumMap[{},{}]", descriptor(a)?, descriptor(b)?),
         Ty::Narrow(d) => format!("{d:?}"),
         Ty::Nat(n) => n.to_string(),
         _ => builtin_owner(ty)?,

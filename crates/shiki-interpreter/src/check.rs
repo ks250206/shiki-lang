@@ -1090,15 +1090,16 @@ fn descriptor_type(globals: &Globals<'_>, desc: &str) -> Option<Ty> {
         "Option" => Ty::Option(one(&args)?),
         "Set" => Ty::Set(one(&args)?),
         "Deque" => Ty::Deque(one(&args)?),
-        "Map" | "Result" => {
+        "EnumSet" => Ty::EnumSet(one(&args)?),
+        "Map" | "Result" | "EnumMap" => {
             let [a, b] = args.as_slice() else {
                 return None;
             };
             let (a, b) = (Box::new(a.clone()), Box::new(b.clone()));
-            if head == "Map" {
-                Ty::Map(a, b)
-            } else {
-                Ty::Result(a, b)
+            match head {
+                "Map" => Ty::Map(a, b),
+                "EnumMap" => Ty::EnumMap(a, b),
+                _ => Ty::Result(a, b),
             }
         }
         "@tuple" => Ty::Named(TUPLE.into(), args),
