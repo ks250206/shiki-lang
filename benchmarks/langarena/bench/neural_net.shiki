@@ -1,0 +1,183 @@
+module bench.neural_net
+
+import bench.helper as h
+
+// Neurons and synapses refer to each other through indices into the
+// network's arrays instead of pointers.
+struct Synapse { weight: F64, prev_weight: F64, source: Int, dest: Int }
+
+struct Neuron {
+  synapses_in: Array[Int],
+  synapses_out: Array[Int],
+  threshold: F64,
+  prev_threshold: F64,
+  error: F64,
+  output: F64,
+}
+
+const LEARNING_RATE: F64 = 1.0
+const MOMENTUM: F64 = 0.3
+
+fn new_synapse(r: Cell[Int], source: Int, dest: Int) -> Synapse effects { State } {
+  let val = h.next_float(r, 1.0) * 2.0 - 1.0
+  Synapse { weight: val, prev_weight: val, source: source, dest: dest }
+}
+
+fn new_neuron(r: Cell[Int]) -> Neuron effects { State } {
+  let val = h.next_float(r, 1.0) * 2.0 - 1.0
+  Neuron { synapses_in: [], synapses_out: [], threshold: val, prev_threshold: val, error: 0.0, output: 0.0 }
+}
+
+fn derivative(n: Neuron) -> F64 { n.output * (1.0 - n.output) }
+
+struct NeuralNetwork {
+  neurons: Array[Neuron],
+  input_layer: Array[Int],
+  hidden_layer: Array[Int],
+  output_layer: Array[Int],
+  synapses: Array[Synapse],
+}
+
+fn new_network(r: Cell[Int], inputs: Int, hidden: Int, outputs: Int) -> NeuralNetwork effects { State } {
+  let mut nn = NeuralNetwork { neurons: [], input_layer: [], hidden_layer: [], output_layer: [], synapses: [] }
+  for i in 0..<inputs {
+    nn.input_layer = nn.input_layer.push(nn.neurons.len())
+    nn.neurons = nn.neurons.push(new_neuron(r))
+  }
+  for i in 0..<hidden {
+    nn.hidden_layer = nn.hidden_layer.push(nn.neurons.len())
+    nn.neurons = nn.neurons.push(new_neuron(r))
+  }
+  for i in 0..<outputs {
+    nn.output_layer = nn.output_layer.push(nn.neurons.len())
+    nn.neurons = nn.neurons.push(new_neuron(r))
+  }
+  nn = connect(nn, r, nn.input_layer, nn.hidden_layer)
+  connect(nn, r, nn.hidden_layer, nn.output_layer)
+}
+
+fn connect(net: NeuralNetwork, r: Cell[Int], sources: Array[Int], dests: Array[Int]) -> NeuralNetwork effects { State } {
+  let mut nn = net
+  for source in sources {
+    for dest in dests {
+      let s = nn.synapses.len()
+      nn.synapses = nn.synapses.push(new_synapse(r, source, dest))
+      nn.neurons[source].synapses_out = nn.neurons[source].synapses_out.push(s)
+      nn.neurons[dest].synapses_in = nn.neurons[dest].synapses_in.push(s)
+    }
+  }
+  nn
+}
+
+impl NeuralNetwork {
+  fn calculate_output(self: Self, n: Int) -> Self {
+    let mut nn = self
+    let mut activation = 0.0
+    for s in nn.neurons[n].synapses_in {
+      activation += nn.synapses[s].weight * nn.neurons[nn.synapses[s].source].output
+    }
+    activation -= nn.neurons[n].threshold
+    nn.neurons[n].output = 1.0 / (1.0 + (-activation).exp())
+    nn
+  }
+
+  fn output_train(self: Self, n: Int, rate: F64, target: F64) -> Self {
+    let mut nn = self
+    nn.neurons[n].error = (target - nn.neurons[n].output) * derivative(nn.neurons[n])
+    nn.update_weights(n, rate)
+  }
+
+  fn hidden_train(self: Self, n: Int, rate: F64) -> Self {
+    let mut nn = self
+    let mut sum = 0.0
+    for s in nn.neurons[n].synapses_out {
+      sum += nn.synapses[s].prev_weight * nn.neurons[nn.synapses[s].dest].error
+    }
+    nn.neurons[n].error = sum * derivative(nn.neurons[n])
+    nn.update_weights(n, rate)
+  }
+
+  fn update_weights(self: Self, n: Int, rate: F64) -> Self {
+    let mut nn = self
+    let err = nn.neurons[n].error
+    for s in nn.neurons[n].synapses_in {
+      let syn = nn.synapses[s]
+      let temp_weight = syn.weight
+      nn.synapses[s].weight += (rate * LEARNING_RATE * err * nn.neurons[syn.source].output) + (MOMENTUM * (syn.weight - syn.prev_weight))
+      nn.synapses[s].prev_weight = temp_weight
+    }
+    let temp_threshold = nn.neurons[n].threshold
+    nn.neurons[n].threshold += (rate * LEARNING_RATE * err * -1.0) + (MOMENTUM * (nn.neurons[n].threshold - nn.neurons[n].prev_threshold))
+    nn.neurons[n].prev_threshold = temp_threshold
+    nn
+  }
+
+  fn train(self: Self, inputs: Array[F64], targets: Array[F64]) -> Self {
+    let mut nn = self.feed_forward(inputs)
+    for i in 0..<nn.output_layer.len() {
+      nn = nn.output_train(nn.output_layer[i], 0.3, targets[i])
+    }
+    for n in nn.hidden_layer {
+      nn = nn.hidden_train(n, 0.3)
+    }
+    nn
+  }
+
+  fn feed_forward(self: Self, inputs: Array[F64]) -> Self {
+    let mut nn = self
+    for i in 0..<nn.input_layer.len() {
+      nn.neurons[nn.input_layer[i]].output = inputs[i]
+    }
+    for n in nn.hidden_layer {
+      nn = nn.calculate_output(n)
+    }
+    for n in nn.output_layer {
+      nn = nn.calculate_output(n)
+    }
+    nn
+  }
+
+  fn current_outputs(self: Self) -> Array[F64] {
+    self.output_layer.iter().map(fn(n: Int) { self.neurons[n].output }).collect()
+  }
+}
+
+pub struct NeuralNet { xor_net: NeuralNetwork }
+
+pub fn prepare(cfg: h.Config, r: Cell[Int]) -> NeuralNet effects { State } {
+  NeuralNet { xor_net: new_network(r, 2, 10, 1) }
+}
+
+impl h.Bench for NeuralNet {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let input00 = [0.0, 0.0]
+    let input01 = [0.0, 1.0]
+    let input10 = [1.0, 0.0]
+    let input11 = [1.0, 1.0]
+    let target0 = [0.0]
+    let target1 = [1.0]
+    let mut nn = self.xor_net
+    for i in 0..<1000 {
+      nn = nn.train(input00, target0)
+      nn = nn.train(input10, target1)
+      nn = nn.train(input01, target1)
+      nn = nn.train(input11, target0)
+    }
+    NeuralNet { xor_net: nn }
+  }
+
+  fn checksum(self: Self) -> Int {
+    let mut nn = self.xor_net.feed_forward([0.0, 0.0])
+    let outputs1 = nn.current_outputs()
+    nn = nn.feed_forward([0.0, 1.0])
+    let outputs2 = nn.current_outputs()
+    nn = nn.feed_forward([1.0, 0.0])
+    let outputs3 = nn.current_outputs()
+    nn = nn.feed_forward([1.0, 1.0])
+    let outputs4 = nn.current_outputs()
+    let all_outputs = outputs1.concat(outputs2).concat(outputs3).concat(outputs4)
+    let mut sum = 0.0
+    for v in all_outputs { sum += v }
+    h.checksum_f64(sum)
+  }
+}

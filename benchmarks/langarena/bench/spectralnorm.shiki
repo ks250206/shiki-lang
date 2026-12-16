@@ -1,0 +1,60 @@
+module bench.spectralnorm
+
+import bench.helper as h
+
+pub struct Spectralnorm { size: Int, u: Array[F64], v: Array[F64] }
+
+pub fn prepare(cfg: h.Config, r: Cell[Int]) -> Spectralnorm effects { State } {
+  let size = cfg.size.unwrap()
+  Spectralnorm { size: size, u: Array.filled(size, 1.0), v: Array.filled(size, 1.0) }
+}
+
+fn eval_a(i: Int, j: Int) -> F64 {
+  1.0 / (((i + j) * (i + j + 1)).to_f64() / 2.0 + i.to_f64() + 1.0)
+}
+
+fn eval_a_times_u(u: Array[F64]) -> Array[F64] {
+  let n = u.len()
+  let mut v = Array.filled(n, 0.0)
+  for i in 0..<n {
+    let mut sum = 0.0
+    for j in 0..<n {
+      sum += eval_a(i, j) * u[j]
+    }
+    v[i] = sum
+  }
+  v
+}
+
+fn eval_at_times_u(u: Array[F64]) -> Array[F64] {
+  let n = u.len()
+  let mut v = Array.filled(n, 0.0)
+  for i in 0..<n {
+    let mut sum = 0.0
+    for j in 0..<n {
+      sum += eval_a(j, i) * u[j]
+    }
+    v[i] = sum
+  }
+  v
+}
+
+fn eval_ata_times_u(u: Array[F64]) -> Array[F64] { eval_at_times_u(eval_a_times_u(u)) }
+
+impl h.Bench for Spectralnorm {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let v = eval_ata_times_u(self.u)
+    let u = eval_ata_times_u(v)
+    Spectralnorm { size: self.size, u: u, v: v }
+  }
+
+  fn checksum(self: Self) -> Int {
+    let mut v_bv = 0.0
+    let mut vv = 0.0
+    for i in 0..<self.size {
+      v_bv += self.u[i] * self.v[i]
+      vv += self.v[i] * self.v[i]
+    }
+    h.checksum_f64((v_bv / vv).sqrt())
+  }
+}

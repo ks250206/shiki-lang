@@ -1,0 +1,81 @@
+module bench.binarytrees
+
+import bench.helper as h
+
+struct TreeNodeObj { left: Option[TreeNodeObj], right: Option[TreeNodeObj], item: Int }
+
+fn new_tree_node_obj(item: Int, depth: Int) -> TreeNodeObj {
+  if depth > 0 {
+    let shift = 1 << (depth - 1)
+    TreeNodeObj {
+      left: Some(new_tree_node_obj(item - shift, depth - 1)),
+      right: Some(new_tree_node_obj(item + shift, depth - 1)),
+      item: item,
+    }
+  } else {
+    TreeNodeObj { left: None, right: None, item: item }
+  }
+}
+
+fn sum_obj(t: TreeNodeObj) -> Int {
+  let mut total = h.u32(t.item + 1)
+  if let Some(l) = t.left { total = h.u32(total + sum_obj(l)) }
+  if let Some(r) = t.right { total = h.u32(total + sum_obj(r)) }
+  total
+}
+
+pub struct BinarytreesObj { n: Int, result: Int }
+
+pub fn prepare_obj(cfg: h.Config, r: Cell[Int]) -> BinarytreesObj effects { State } {
+  BinarytreesObj { n: cfg.depth.unwrap(), result: 0 }
+}
+
+impl h.Bench for BinarytreesObj {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let root = new_tree_node_obj(0, self.n)
+    BinarytreesObj { n: self.n, result: h.u32(self.result + sum_obj(root)) }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}
+
+struct TreeNodeArena { item: Int, left: Int, right: Int }
+
+// The arena is threaded through the recursion: each call takes the node
+// array and returns it with the subtree appended, plus the subtree's index.
+fn build_arena(mut nodes: Array[TreeNodeArena], item: Int, depth: Int) -> (Array[TreeNodeArena], Int) {
+  let idx = nodes.len()
+  nodes = nodes.push(TreeNodeArena { item: item, left: -1, right: -1 })
+  if depth > 0 {
+    let shift = 1 << (depth - 1)
+    let (with_left, left_idx) = build_arena(nodes, item - shift, depth - 1)
+    let (with_right, right_idx) = build_arena(with_left, item + shift, depth - 1)
+    nodes = with_right
+    nodes[idx] = TreeNodeArena { item: item, left: left_idx, right: right_idx }
+  }
+  (nodes, idx)
+}
+
+fn sum_arena(nodes: Array[TreeNodeArena], idx: Int) -> Int {
+  let node = nodes[idx]
+  let mut total = h.u32(node.item + 1)
+  if node.left >= 0 { total = h.u32(total + sum_arena(nodes, node.left)) }
+  if node.right >= 0 { total = h.u32(total + sum_arena(nodes, node.right)) }
+  total
+}
+
+pub struct BinarytreesArena { n: Int, result: Int }
+
+pub fn prepare_arena(cfg: h.Config, r: Cell[Int]) -> BinarytreesArena effects { State } {
+  BinarytreesArena { n: cfg.depth.unwrap(), result: 0 }
+}
+
+impl h.Bench for BinarytreesArena {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let (nodes, root_idx) = build_arena([], 0, self.n)
+    let total = sum_arena(nodes, root_idx)
+    BinarytreesArena { n: self.n, result: h.u32(self.result + total) }
+  }
+
+  fn checksum(self: Self) -> Int { self.result }
+}

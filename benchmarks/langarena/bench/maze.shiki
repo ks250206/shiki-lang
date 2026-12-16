@@ -1,0 +1,291 @@
+module bench.maze
+
+import bench.helper as h
+
+// Maze::Generator digs a maze from randomly ordered neighbor lists;
+// Maze::BFS and Maze::AStar find the path from the start to the finish.
+// Cells are numbered y * width + x; Go's cell pointers become these indices.
+
+enum CellKind { Wall, Space, Start, Finish, Border, Path }
+
+impl CellKind {
+  fn is_walkable(self: Self) -> Bool {
+    match self {
+      Space | Start | Finish => true,
+      _ => false,
+    }
+  }
+
+  // The kind's number in Go's iota order.
+  fn value(self: Self) -> Int {
+    match self {
+      Wall => 0,
+      Space => 1,
+      Start => 2,
+      Finish => 3,
+      Border => 4,
+      Path => 5,
+    }
+  }
+}
+
+struct Maze {
+  width: Int,
+  height: Int,
+  kinds: Array[CellKind],
+  neighbors: Array[Array[Int]],
+  start: Int,
+  finish: Int,
+}
+
+fn new_maze(w: Int, ht: Int) -> Maze {
+  let width = if w < 5 { 5 } else { w }
+  let height = if ht < 5 { 5 } else { ht }
+  let size = width * height
+  let none: Array[Int] = []
+  let start = width + 1
+  let finish = (height - 2) * width + width - 2
+  let mut kinds = h.filled(size, CellKind.Wall)
+  kinds[start] = CellKind.Start
+  kinds[finish] = CellKind.Finish
+  Maze { width, height, kinds, neighbors: h.filled(size, none), start, finish }
+}
+
+impl Maze {
+  fn update_neighbors(self: Self, r: Cell[Int]) -> Maze effects { State } {
+    let mut m = self
+    let w = m.width
+    for y in 0..<m.height {
+      for x in 0..<w {
+        let i = y * w + x
+        if x > 0 && y > 0 && x < w - 1 && y < m.height - 1 {
+          let mut ns = [i - w, i + w, i + 1, i - 1]
+          for t in 0..<4 {
+            let a = h.next_int(r, 4)
+            let b = h.next_int(r, 4)
+            if a != b { ns = ns.swap(a, b) }
+          }
+          m.neighbors[i] = ns
+        } else {
+          m.kinds[i] = CellKind.Border
+        }
+      }
+    }
+    m
+  }
+
+  fn reset(self: Self) -> Maze {
+    let mut m = self
+    for i in 0..<m.kinds.len() {
+      if m.kinds[i] == CellKind.Space { m.kinds[i] = CellKind.Wall }
+    }
+    m.kinds[m.start] = CellKind.Start
+    m.kinds[m.finish] = CellKind.Finish
+    m
+  }
+
+  fn walkable_neighbors(self: Self, cell: Int) -> Int {
+    let mut walkable = 0
+    for n in self.neighbors[cell] {
+      if self.kinds[n].is_walkable() { walkable += 1 }
+    }
+    walkable
+  }
+
+  fn dig(self: Self, start_cell: Int) -> Maze {
+    let mut m = self
+    let mut stack = [start_cell]
+    while let Some((cell, rest)) = stack.pop() {
+      stack = rest
+      if m.walkable_neighbors(cell) != 1 { continue }
+      m.kinds[cell] = CellKind.Space
+      for n in m.neighbors[cell] {
+        if m.kinds[n] == CellKind.Wall { stack = stack.push(n) }
+      }
+    }
+    m
+  }
+
+  fn ensure_open_finish(self: Self, cell: Int) -> Maze {
+    let mut m = self
+    m.kinds[cell] = CellKind.Space
+    if m.walkable_neighbors(cell) > 1 {
+      return m
+    }
+    for n in m.neighbors[cell] {
+      if m.kinds[n] == CellKind.Wall { m = m.ensure_open_finish(n) }
+    }
+    m
+  }
+
+  fn generate(self: Self) -> Maze {
+    let mut m = self
+    for n in m.neighbors[m.start] {
+      if m.kinds[n] == CellKind.Wall { m = m.dig(n) }
+    }
+    for n in m.neighbors[m.finish] {
+      if m.kinds[n] == CellKind.Wall { m = m.ensure_open_finish(n) }
+    }
+    m
+  }
+
+  fn middle_cell(self: Self) -> CellKind {
+    self.kinds[self.height / 2 * self.width + self.width / 2]
+  }
+
+  fn checksum(self: Self) -> Int {
+    let mut hasher = 2166136261
+    let prime = 16777619
+    for y in 0..<self.height {
+      for x in 0..<self.width {
+        if self.kinds[y * self.width + x] == CellKind.Space {
+          hasher = h.u32((hasher ^ h.u32(x * y)) * prime)
+        }
+      }
+    }
+    hasher
+  }
+
+  // x * y of the middle cell of a path, or 0 for no path.
+  fn mid_cell_checksum(self: Self, path: Array[Int]) -> Int {
+    if path.is_empty() {
+      return 0
+    }
+    let cell = path[path.len() / 2]
+    h.u32(cell % self.width * (cell / self.width))
+  }
+}
+
+fn prepare_maze(cfg: h.Config, r: Cell[Int]) -> Maze effects { State } {
+  new_maze(cfg.w.unwrap(), cfg.h.unwrap()).update_neighbors(r)
+}
+
+pub struct Generator { maze: Maze, result: Int }
+
+pub fn prepare_generator(cfg: h.Config, r: Cell[Int]) -> Generator effects { State } {
+  Generator { maze: prepare_maze(cfg, r), result: 0 }
+}
+
+impl h.Bench for Generator {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let maze = self.maze.reset().generate()
+    let result = h.u32(self.result + maze.middle_cell().value())
+    Generator { maze, result }
+  }
+
+  fn checksum(self: Self) -> Int { h.u32(self.result + self.maze.checksum()) }
+}
+
+struct PathNode { cell: Int, parent: Int }
+
+// The cells from `start` to `target`; empty (Go's nil) when unreachable.
+fn bfs(maze: Maze, start: Int, target: Int) -> Array[Int] {
+  if start == target {
+    return [start]
+  }
+  let mut visited = h.filled(maze.width * maze.height, false)
+  let mut queue = [0]
+  let mut head = 0
+  let mut path_nodes = [PathNode { cell: start, parent: -1 }]
+  visited[start] = true
+  while head < queue.len() {
+    let path_id = queue[head]
+    head += 1
+    for neighbor in maze.neighbors[path_nodes[path_id].cell] {
+      if neighbor == target {
+        let mut result = [target]
+        let mut cur = path_id
+        while cur >= 0 {
+          result = result.push(path_nodes[cur].cell)
+          cur = path_nodes[cur].parent
+        }
+        return result.reverse()
+      }
+      if maze.kinds[neighbor].is_walkable() && !visited[neighbor] {
+        visited[neighbor] = true
+        path_nodes = path_nodes.push(PathNode { cell: neighbor, parent: path_id })
+        queue = queue.push(path_nodes.len() - 1)
+      }
+    }
+  }
+  []
+}
+
+pub struct Bfs { maze: Maze, result: Int, path: Array[Int] }
+
+pub fn prepare_bfs(cfg: h.Config, r: Cell[Int]) -> Bfs effects { State } {
+  Bfs { maze: prepare_maze(cfg, r).generate(), result: 0, path: [] }
+}
+
+impl h.Bench for Bfs {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let path = bfs(self.maze, self.maze.start, self.maze.finish)
+    Bfs { result: h.u32(self.result + path.len()), path, ..self }
+  }
+
+  fn checksum(self: Self) -> Int { h.u32(self.result + self.maze.mid_cell_checksum(self.path)) }
+}
+
+struct AStarItem { priority: Int, vertex: Int }
+
+fn heuristic(maze: Maze, a: Int, b: Int) -> Int {
+  (a % maze.width - b % maze.width).abs() + (a / maze.width - b / maze.width).abs()
+}
+
+fn astar(maze: Maze, start: Int, target: Int) -> Array[Int] {
+  if start == target {
+    return [start]
+  }
+  let size = maze.width * maze.height
+  let mut came_from = h.filled(size, -1)
+  let mut g_score = h.filled(size, Int.MAX)
+  let mut best_f = h.filled(size, Int.MAX)
+  let mut open_set: BinaryHeap[AStarItem] = BinaryHeap.min_by_key(fn(item: AStarItem) { item.priority })
+  g_score[start] = 0
+  let f_start = heuristic(maze, start, target)
+  open_set = open_set.push(AStarItem { priority: f_start, vertex: start })
+  best_f[start] = f_start
+  while let Some((item, rest)) = open_set.pop() {
+    open_set = rest
+    let current = item.vertex
+    if current == target {
+      let mut result: Array[Int] = []
+      let mut cur = current
+      while cur != -1 {
+        result = result.push(cur)
+        cur = came_from[cur]
+      }
+      return result.reverse()
+    }
+    let current_g = g_score[current]
+    for neighbor in maze.neighbors[current] {
+      if !maze.kinds[neighbor].is_walkable() { continue }
+      let tentative_g = current_g + 1
+      if tentative_g < g_score[neighbor] {
+        came_from[neighbor] = current
+        g_score[neighbor] = tentative_g
+        let f_new = tentative_g + heuristic(maze, neighbor, target)
+        if f_new < best_f[neighbor] {
+          best_f[neighbor] = f_new
+          open_set = open_set.push(AStarItem { priority: f_new, vertex: neighbor })
+        }
+      }
+    }
+  }
+  []
+}
+
+pub struct AStar { maze: Maze, result: Int, path: Array[Int] }
+
+pub fn prepare_astar(cfg: h.Config, r: Cell[Int]) -> AStar effects { State } {
+  AStar { maze: prepare_maze(cfg, r).generate(), result: 0, path: [] }
+}
+
+impl h.Bench for AStar {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let path = astar(self.maze, self.maze.start, self.maze.finish)
+    AStar { result: h.u32(self.result + path.len()), path, ..self }
+  }
+
+  fn checksum(self: Self) -> Int { h.u32(self.result + self.maze.mid_cell_checksum(self.path)) }
+}

@@ -1,0 +1,83 @@
+module bench.log_parser
+
+import bench.helper as h
+import std.regex
+
+// Shiki compiles a pattern on first use and caches it, so the patterns are
+// kept as strings.
+pub struct Pattern { name: String, re: String }
+
+pub struct LogParser { log: String, patterns: Array[Pattern], checksum_val: Int }
+
+const METHODS: Array[String] = ["GET", "POST", "PUT", "DELETE"]
+const PATHS: Array[String] = ["/index.html", "/api/users", "/admin", "/images/logo.png", "/etc/passwd", "/wp-admin/setup.php"]
+const STATUSES: Array[Int] = [200, 201, 301, 302, 400, 401, 403, 404, 500, 502, 503]
+const AGENTS: Array[String] = ["Mozilla/5.0", "Googlebot/2.1", "curl/7.68.0", "scanner/2.0"]
+const USERS: Array[String] = ["john", "jane", "alex", "sarah", "mike", "anna", "david", "elena"]
+const DOMAINS: Array[String] = ["example.com", "gmail.com", "yahoo.com", "hotmail.com", "company.org", "mail.ru"]
+
+fn compile_patterns() -> Array[Pattern] {
+  [
+    Pattern { name: "errors", re: r" [5][0-9]{2} | [4][0-9]{2} " },
+    Pattern { name: "bots", re: r"(?i)bot|crawler|scanner|spider|indexing|crawl|robot|spider" },
+    Pattern { name: "suspicious", re: r"(?i)etc/passwd|wp-admin|\.\./" },
+    Pattern { name: "ips", re: r"\d+\.\d+\.\d+\.35" },
+    Pattern { name: "api_calls", re: r#"/api/[^ " ]+"# },
+    Pattern { name: "post_requests", re: r"POST [^ ]* HTTP" },
+    Pattern { name: "auth_attempts", re: r"(?i)/login|/signin" },
+    Pattern { name: "methods", re: r"(?i)get|post|put" },
+    Pattern { name: "emails", re: r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}" },
+    Pattern { name: "passwords", re: r#"password=[^&\s"]+"# },
+    Pattern { name: "tokens", re: r#"token=[^&\s"]+|api[_-]?key=[^&\s"]+"# },
+    Pattern { name: "sessions", re: r#"session[_-]?id=[^&\s"]+"# },
+    Pattern { name: "peak_hours", re: r"\[\d+/\w+/\d+:1[3-7]:\d+:\d+ [+\-]\d+\]" },
+  ]
+}
+
+pub fn prepare(cfg: h.Config, r: Cell[Int]) -> LogParser effects { State } {
+  let lines_count = cfg.lines_count.unwrap()
+  let ips = (0..<255).map(fn(i: Int) { "192.168.1." + (i + 1).to_string() }).collect()
+  let mut parts: Array[String] = []
+  for i in 0..<lines_count {
+    parts = parts.push(generate_log_line(ips, i))
+  }
+  LogParser { log: parts.join(""), patterns: compile_patterns(), checksum_val: 0 }
+}
+
+fn generate_log_line(ips: Array[String], i: Int) -> String {
+  let mut b: Array[String] = []
+  b = b.push(ips[i % ips.len()])
+  b = b.push(" - - [" + (i % 31).to_string() + "/Oct/2023:" + (i % 60).to_string() + ":55:36 +0000] \"")
+  b = b.push(METHODS[i % METHODS.len()])
+  b = b.push(" ")
+  if i % 3 == 0 {
+    b = b.push("/login?email=" + USERS[i % USERS.len()] + (i % 100).to_string() + "@" + DOMAINS[i % DOMAINS.len()] + "&password=secret" + (i % 10000).to_string())
+  } else if i % 5 == 0 {
+    b = b.push("/api/data?token=")
+    for j in 0..<(i % 3) + 1 {
+      b = b.push("abcdef123456")
+    }
+  } else if i % 7 == 0 {
+    b = b.push("/user/profile?session_id=sess_" + (i * 12345).to_string_radix(16))
+  } else {
+    b = b.push(PATHS[i % PATHS.len()])
+  }
+  b = b.push(" HTTP/1.1\" " + STATUSES[i % STATUSES.len()].to_string() + " 2326 \"http://" + DOMAINS[i % DOMAINS.len()] + "\" \"" + AGENTS[i % AGENTS.len()] + "\"\n")
+  b.join("")
+}
+
+impl h.Bench for LogParser {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let mut matches: Map[String, Int] = Map.new()
+    for pattern in self.patterns {
+      matches = matches.insert(pattern.name, regex.find_all_spans(pattern.re, self.log).unwrap().len())
+    }
+    let mut total = 0
+    for count in matches.values() {
+      total += count
+    }
+    LogParser { log: self.log, patterns: self.patterns, checksum_val: h.u32(self.checksum_val + total) }
+  }
+
+  fn checksum(self: Self) -> Int { self.checksum_val }
+}

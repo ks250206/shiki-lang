@@ -1,0 +1,118 @@
+module bench.template
+
+import bench.helper as h
+import std.bytes
+import std.regex
+
+const FIRST_NAMES: Array[String] = ["John", "Jane", "Bob", "Alice", "Charlie", "Diana", "Sarah", "Mike"]
+const LAST_NAMES: Array[String] = ["Smith", "Johnson", "Brown", "Taylor", "Wilson", "Davis", "Miller", "Jones"]
+const CITIES: Array[String] = ["New York", "Los Angeles", "Chicago", "Houston", "Phoenix", "San Francisco"]
+const LOREM: String = "Lorem {ipsum} dolor {sit} amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore {et} dolore magna aliqua. "
+
+// Go's `{{(.*?)}}`: Shiki's regex syntax needs the braces escaped.
+const PATTERN: String = r"\{\{(.*?)\}\}"
+
+struct Base { text: String, vars: Map[String, String] }
+
+fn prepare_base(cfg: h.Config) -> Base {
+  let count = cfg.count.unwrap()
+  let mut vars: Map[String, String] = Map.new()
+  let mut buf: Array[String] = []
+  buf = buf.push("<html><body>")
+  buf = buf.push("<h1>{{TITLE}}</h1>")
+  vars = vars.insert("TITLE", "Template title")
+  buf = buf.push("<p>")
+  buf = buf.push(LOREM)
+  buf = buf.push("</p>")
+  buf = buf.push("<table>")
+  for i in 0..<count {
+    if i % 3 == 0 { buf = buf.push("<!-- {comment} -->") }
+    buf = buf.push("<tr>")
+    buf = buf.push("<td>{{ FIRST_NAME" + i.to_string() + " }}</td>")
+    buf = buf.push("<td>{{LAST_NAME" + i.to_string() + "}}</td>")
+    buf = buf.push("<td>{{  CITY" + i.to_string() + "  }}</td>")
+    vars = vars.insert("FIRST_NAME" + i.to_string(), FIRST_NAMES[i % FIRST_NAMES.len()])
+    vars = vars.insert("LAST_NAME" + i.to_string(), LAST_NAMES[i % LAST_NAMES.len()])
+    vars = vars.insert("CITY" + i.to_string(), CITIES[i % CITIES.len()])
+    buf = buf.push("<td>{balance: " + (i % 100).to_string() + "}</td>")
+    buf = buf.push("</tr>\n")
+  }
+  buf = buf.push("</table>")
+  buf = buf.push("</body></html>")
+  Base { text: buf.join(""), vars: vars }
+}
+
+pub struct TemplateRegex { base: Base, rendered: String, checksum_val: Int }
+
+pub fn prepare_regex(cfg: h.Config, r: Cell[Int]) -> TemplateRegex effects { State } {
+  TemplateRegex { base: prepare_base(cfg), rendered: "", checksum_val: 0 }
+}
+
+impl h.Bench for TemplateRegex {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let vars = self.base.vars
+    let rendered = regex.replace_all_with(PATTERN, self.base.text, fn(groups: Array[Option[String]]) {
+      vars.get_or(groups[1].unwrap().trim(), "")
+    }).unwrap()
+    TemplateRegex { base: self.base, rendered: rendered, checksum_val: h.u32(self.checksum_val + rendered.byte_len()) }
+  }
+
+  fn checksum(self: Self) -> Int { h.u32(self.checksum_val + checksum_text(self.rendered)) }
+}
+
+pub struct TemplateParse { base: Base, rendered: String, checksum_val: Int }
+
+pub fn prepare_parse(cfg: h.Config, r: Cell[Int]) -> TemplateParse effects { State } {
+  TemplateParse { base: prepare_base(cfg), rendered: "", checksum_val: 0 }
+}
+
+impl h.Bench for TemplateParse {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    // The template is ASCII, so character i is byte i.
+    let text = self.base.text
+    let cs = text.chars().collect()
+    let text_len = cs.len()
+    let vars = self.base.vars
+    let mut rendered = ""
+    let mut i = 0
+    while i < text_len {
+      if i + 1 < text_len && cs[i] == '{' && cs[i + 1] == '{' {
+        let mut j = i + 2
+        while j + 1 < text_len {
+          if cs[j] == '}' && cs[j + 1] == '}' { break }
+          j += 1
+        }
+        if j + 1 < text_len {
+          let key = text.substring(i + 2, j).unwrap().trim()
+          match vars.get(key) {
+            Some(val) => { rendered += val },
+            None => {},
+          }
+          i = j + 2
+          continue
+        }
+      }
+      rendered += cs[i].to_string()
+      i += 1
+    }
+    TemplateParse { base: self.base, rendered: rendered, checksum_val: h.u32(self.checksum_val + rendered.byte_len()) }
+  }
+
+  fn checksum(self: Self) -> Int { h.u32(self.checksum_val + checksum_text(self.rendered)) }
+}
+
+// djb2 like h.checksum_str, but in pieces: std.bytes.utf8 rejects strings
+// longer than 524,288 bytes.
+fn checksum_text(s: String) -> Int {
+  let mut hash = 5381
+  let n = s.len()
+  let mut start = 0
+  while start < n {
+    let end = (start + 131072).min(n)
+    for b in bytes.utf8(s.substring(start, end).unwrap()).unwrap() {
+      hash = ((hash << 5) + hash + b) & h.MASK32
+    }
+    start = end
+  }
+  hash
+}

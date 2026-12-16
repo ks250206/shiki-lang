@@ -1,0 +1,64 @@
+module bench.mandelbrot
+
+import bench.helper as h
+import std.bytes
+
+const ITER: Int = 50
+const LIMIT: F64 = 2.0
+
+// `result` is the output buffer; like the reference it keeps growing across
+// iterations and the checksum covers all of it.
+pub struct Mandelbrot { w: Int, h: Int, result: Array[Int] }
+
+pub fn prepare(cfg: h.Config, r: Cell[Int]) -> Mandelbrot effects { State } {
+  Mandelbrot { w: cfg.w.unwrap(), h: cfg.h.unwrap(), result: [] }
+}
+
+impl h.Bench for Mandelbrot {
+  fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let w = self.w
+    let ht = self.h
+    let mut out = self.result.extend(bytes.utf8("P4\n" + w.to_string() + " " + ht.to_string() + "\n").unwrap())
+
+    let mut bit_num = 0
+    let mut byte_acc = 0
+
+    for y in 0..<ht {
+      let ci = 2.0 * y.to_f64() / ht.to_f64() - 1.0
+      for x in 0..<w {
+        let mut zr = 0.0
+        let mut zi = 0.0
+        let mut tr = 0.0
+        let mut ti = 0.0
+        let cr = 2.0 * x.to_f64() / w.to_f64() - 1.5
+
+        let mut i = 0
+        while i < ITER && tr + ti <= LIMIT * LIMIT {
+          zi = 2.0 * zr * zi + ci
+          zr = tr - ti + cr
+          tr = zr * zr
+          ti = zi * zi
+          i += 1
+        }
+
+        byte_acc = (byte_acc << 1) & 255
+        if tr + ti <= LIMIT * LIMIT { byte_acc = byte_acc | 1 }
+        bit_num += 1
+
+        if bit_num == 8 {
+          out = out.push(byte_acc)
+          byte_acc = 0
+          bit_num = 0
+        } else if x == w - 1 {
+          byte_acc = (byte_acc << (8 - w % 8)) & 255
+          out = out.push(byte_acc)
+          byte_acc = 0
+          bit_num = 0
+        }
+      }
+    }
+    Mandelbrot { w: w, h: ht, result: out }
+  }
+
+  fn checksum(self: Self) -> Int { h.checksum_bytes(self.result) }
+}
