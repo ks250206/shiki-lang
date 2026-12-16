@@ -1,7 +1,6 @@
 module bench.csv
 
 import bench.helper as h
-import std.bytes
 import std.csv as csvlib
 
 pub struct Parse { data: String, result: Int }
@@ -66,21 +65,5 @@ impl h.Bench for Parse {
     Parse { data: self.data, result: h.u32(self.result + h.checksum_f64(x_avg) + h.checksum_f64(y_avg) + h.checksum_f64(z_avg)) }
   }
 
-  fn checksum(self: Self) -> Int { h.u32(self.result + checksum_text(self.data)) }
-}
-
-// djb2 like h.checksum_str, but in pieces: std.bytes.utf8 rejects strings
-// longer than 524,288 bytes.
-fn checksum_text(s: String) -> Int {
-  let mut hash = 5381
-  let n = s.len()
-  let mut start = 0
-  while start < n {
-    let end = (start + 131072).min(n)
-    for b in bytes.utf8(s.substring(start, end).unwrap()).unwrap() {
-      hash = ((hash << 5) + hash + b) & h.MASK32
-    }
-    start = end
-  }
-  hash
+  fn checksum(self: Self) -> Int { h.u32(self.result + h.checksum_str(self.data)) }
 }

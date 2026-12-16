@@ -60,11 +60,8 @@ fn bwt_transform(input: Array[Int]) -> BWTResult {
       let mut pairs = h.filled(n, (0, 0))
       for i in 0..<n { pairs[i] = (rank[i], rank[(i + k) % n]) }
 
-      sa = sa.sort_by(fn(a: Int, b: Int) {
-        let pa = pairs[a]
-        let pb = pairs[b]
-        if pa.0 != pb.0 { pa.0 - pb.0 } else { pa.1 - pb.1 }
-      })
+      // Tuples compare by first, then second, like the reference comparator.
+      sa = sa.sort_by_key(fn(i: Int) { pairs[i] })
 
       let mut new_rank = h.filled(n, 0)
       new_rank[sa[0]] = 0

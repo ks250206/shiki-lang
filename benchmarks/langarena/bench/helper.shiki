@@ -59,8 +59,21 @@ pub fn next_float(r: Cell[Int], max: F64) -> F64 effects { State } {
   max * v.to_f64() / IM.to_f64()
 }
 
-// djb2 over the UTF-8 bytes of a string.
-pub fn checksum_str(v: String) -> Int { checksum_bytes(bytes.utf8(v).unwrap()) }
+// djb2 over the UTF-8 bytes of a string. std.bytes.utf8 takes at most
+// 524,288 bytes, so long strings are hashed in pieces of 131,072 chars.
+pub fn checksum_str(v: String) -> Int {
+  let mut hash = 5381
+  let n = v.len()
+  let mut start = 0
+  while start < n {
+    let end = (start + 131072).min(n)
+    for b in bytes.utf8(v.substring(start, end).unwrap()).unwrap() {
+      hash = ((hash << 5) + hash + b) & MASK32
+    }
+    start = end
+  }
+  hash
+}
 
 // djb2 over bytes stored as Ints in 0..=255.
 pub fn checksum_bytes(v: Array[Int]) -> Int {
@@ -92,6 +105,9 @@ pub fn warmup_iterations(cfg: Config) -> Int {
 pub trait Bench {
   fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State }
   fn checksum(self: Self) -> Int
+
+  // The warmup runs `run` unless a benchmark warms up on other input.
+  fn warmup(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } { self.run(r, iteration_id) }
 }
 
 // `Array.filled` stops at 1,048,576 elements (ADR 0115); larger buffers are

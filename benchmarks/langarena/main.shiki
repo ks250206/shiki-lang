@@ -34,7 +34,7 @@ async fn load(path: String) -> Result[Array[h.Config], String] effects { Async, 
 
 async fn measure[B: h.Bench](cfg: h.Config, r: Cell[Int], bench: B) -> Result[(Int, Int), String] effects { Async, Clock, State } {
   let mut b = bench
-  for i in 0..<h.warmup_iterations(cfg) { b = b.run(r, i) }
+  for i in 0..<h.warmup_iterations(cfg) { b = b.warmup(r, i) }
   h.reset(r)
   let start = await Clock.monotonic_nanos()?
   for i in 0..<cfg.iterations.unwrap() { b = b.run(r, i) }

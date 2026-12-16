@@ -74,26 +74,24 @@ fn run_program(p: Program) -> Int {
   result
 }
 
-// Warmup in the reference runs `warmup_program` without touching the
-// result. The harness calls `run` for the warmup too, so the first
-// `warmup_left` calls run that program instead.
-pub struct BrainfuckArray { program_text: String, warmup_text: String, warmup_left: Int, result: Int }
+// The warmup runs `warmup_program` without touching the result.
+pub struct BrainfuckArray { program_text: String, warmup_text: String, result: Int }
 
 pub fn prepare_array(cfg: h.Config, r: Cell[Int]) -> BrainfuckArray effects { State } {
   BrainfuckArray {
     program_text: cfg.program.unwrap(),
     warmup_text: cfg.warmup_program.unwrap(),
-    warmup_left: h.warmup_iterations(cfg),
     result: 0,
   }
 }
 
 impl h.Bench for BrainfuckArray {
+  fn warmup(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let _ = run_program(new_program(self.warmup_text))
+    self
+  }
+
   fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
-    if self.warmup_left > 0 {
-      let _ = run_program(new_program(self.warmup_text))
-      return BrainfuckArray { warmup_left: self.warmup_left - 1, ..self }
-    }
     let run_result = run_program(new_program(self.program_text))
     BrainfuckArray { result: h.u32(self.result + run_result), ..self }
   }
@@ -162,23 +160,23 @@ fn run_text(text: String) -> Int {
   run_ops(ops, Tape { tape: Array.filled(TAPE_SIZE, 0), pos: 0, result: 0 }).result
 }
 
-pub struct BrainfuckRecursion { text: String, warmup_text: String, warmup_left: Int, result: Int }
+pub struct BrainfuckRecursion { text: String, warmup_text: String, result: Int }
 
 pub fn prepare_recursion(cfg: h.Config, r: Cell[Int]) -> BrainfuckRecursion effects { State } {
   BrainfuckRecursion {
     text: cfg.program.unwrap(),
     warmup_text: cfg.warmup_program.unwrap(),
-    warmup_left: h.warmup_iterations(cfg),
     result: 0,
   }
 }
 
 impl h.Bench for BrainfuckRecursion {
+  fn warmup(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
+    let _ = run_text(self.warmup_text)
+    self
+  }
+
   fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
-    if self.warmup_left > 0 {
-      let _ = run_text(self.warmup_text)
-      return BrainfuckRecursion { warmup_left: self.warmup_left - 1, ..self }
-    }
     BrainfuckRecursion { result: h.u32(self.result + run_text(self.text)), ..self }
   }
 
