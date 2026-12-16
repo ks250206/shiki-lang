@@ -442,6 +442,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         self_type: None,
         in_generator: false,
         await_operand: false,
+        let_value: false,
         synthetic: 0,
         parens: std::collections::HashSet::new(),
         suffixed: vec![],
@@ -2078,6 +2079,10 @@ struct Parser<'a> {
     in_generator: bool,
     /// The next `pratt` parses the operand of `await` (#252).
     await_operand: bool,
+    /// The next expression is the value of `let P = v` in a condition: it
+    /// stops at its first top-level `&&`, so the pattern's bindings are in
+    /// scope in the conditions after it.
+    let_value: bool,
     /// Synthetic spans handed out for desugared let chains (#252).
     synthetic: usize,
     /// Spans of parenthesized expressions, so `if let P = (a && b)` keeps
@@ -4148,6 +4153,7 @@ impl<'a> Parser<'a> {
         // Only the operand of this await stops at `?`; nested expressions,
         // such as call arguments, parse as usual.
         let stop_at_try = std::mem::take(&mut self.await_operand);
+        let stop_at_and = std::mem::take(&mut self.let_value);
         let start = self.token().span.start;
         let mark = self.mark();
         // `'name: while ...`, `'name: for ...` or `'name: loop ...` (ADR 0099).
@@ -4657,8 +4663,9 @@ impl<'a> Parser<'a> {
             if op == "?" && stop_at_try {
                 break;
             }
-            // `&& let` continues the let chain of an if or while (#252).
-            if op == "&&" && self.let_link_ahead() {
+            // `&& let` continues the let chain of an if or while (#252), and
+            // a let value ends before the conditions that guard it.
+            if op == "&&" && (stop_at_and || self.let_link_ahead()) {
                 break;
             }
             if prec == 3 && op != "==>" {
@@ -4930,9 +4937,30 @@ impl<'a> Parser<'a> {
         let mut links = vec![];
         loop {
             let binding = self.let_condition()?;
-            let value = self.expr(0, false)?;
+            self.let_value = binding.is_some();
+            let mut value = self.expr(0, false)?;
+            self.let_value = false;
             if let Some(pattern) = &binding {
+                // The guard `let P = v && c` sees the bindings of P, so it
+                // is parsed after they are in scope; let_chain splits it off
+                // again.
                 self.bind_pattern(pattern);
+                while self.at("&&") && !self.let_link_ahead() {
+                    self.bump();
+                    let rhs = self.expr(binding_power("&&").unwrap_or(5) + 1, false)?;
+                    value = Expr {
+                        span: Span {
+                            end: rhs.span.end,
+                            ..value.span
+                        },
+                        kind: ExprKind::Binary("&&".into(), Box::new(value), Box::new(rhs)),
+                    };
+                }
+                if self.at("||") {
+                    return self.error(
+                        "`||` cannot join the conditions of `if let` or `while let`; put the condition in parentheses",
+                    );
+                }
             }
             links.push((binding, value));
             if !self.let_link_ahead() {

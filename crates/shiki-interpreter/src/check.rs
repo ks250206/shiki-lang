@@ -6131,7 +6131,12 @@ impl Checker<'_> {
         // A short-circuit can skip the right operand, never the left one.
         if matches!(op, "&&" | "||") {
             let lhs = self.expect(left, &Ty::Bool)?;
+            // A binding the right operand moves or assigns again stays as the
+            // left operand left it when the right side is skipped: a value
+            // moved on either path counts as moved afterwards.
+            let skipped = self.moved.clone();
             self.expect(right, &Ty::Bool)?;
+            self.moved.extend(skipped);
             return Ok(lhs);
         }
         let here = self.site.take();

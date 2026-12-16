@@ -55,6 +55,11 @@ fn total(items: Array[Option[Int]]) -> Int {
   sum
 }
 
+fn named(name: Option[String]) -> String {
+  // The guard sees the binding `path`, which shadows the module alias.
+  if let Some(path) = name && path.len() > 1 && path != "xx" { path } else { "short" }
+}
+
 fn describe(path: String) -> String {
   // The parameter shadows the module alias `path`.
   format("{} has {} bytes", path, path.len())
@@ -79,5 +84,7 @@ async fn main() effects { Async, Console } {
   println(total([Some(1), Some(2), Some(-1), Some(4)]))
   println(total([Some(5), None, Some(4)]))
   println(describe("a/b"))
+  println(named(Some("abc")))
+  println(named(Some("a")))
   println(path.join("dir", "file"))
 }
