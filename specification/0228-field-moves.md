@@ -58,7 +58,7 @@ ADR 0105 は局所変数を最後に読む箇所で値を移動する。フィ�
 ネイティブも同じ情報を使う。
 
 - 完全な実行時：局所変数 `p` が以降も生きるとき、`p.f` は `p` を複製せずに参照から読み、フィールドの移動では `p.take_field("f")` でフィールドを取り出す。`p` の最後の使用は従来どおり `p` ごと移動する。
-- 直接経路（ADR 0217）：構造体は Rust のタプルなので、フィールドの移動は配列・文字列・マップ・集合・`Option`・構造体・タプルのフィールドを `std::mem::take` で取り出す。ADR 0105 の移動も、配列・文字列・マップ・集合に加えて、これらからなる 12 個以下のフィールドの構造体とタプル、`Option` に広げる（`Default` で空の値を残せる型）。`p` の最後の使用である `p.f` は `p` を移動してフィールドを取り出す。移動する受け手のメソッド呼び出しは、ADR 0105 のとおり引数を先に評価する。名前 1 つのパターン（`mut` 引数 `fn f(mut xs: Array[Int])` を含む）は値をそのまま束縛し、複製しない。
+- 直接経路（ADR 0217）：構造体は Rust のタプルなので、フィールドの移動は配列・文字列・マップ・集合・`Option`・構造体・タプルのフィールドを `std::mem::take` で取り出す。ADR 0105 の移動も、配列・文字列・マップ・集合に加えて、これらからなる 12 個以下のフィールドの構造体とタプル、`Option` に広げる（`Default` で空の値を残せる型）。`p` の最後の使用である `p.f` は `p` を移動してフィールドを取り出す。移動する受け手のメソッド呼び出しは、ADR 0105 のとおり引数を先に評価する。名前 1 つのパターン（`mut` 引数 `fn f(mut xs: Array[Int])` を含む）は値をそのまま束縛し、複製しない。`p.f = p.f.push(x)` など ADR 0105 がその場で更新する形（配列の `push`・`concat`・`extend`、マップと集合の `insert`・`remove`）は、インタープリターと完全な実行時と同じく、引数を評価してからフィールドをその場で更新する。フィールドは共有されているときだけコピーする。
 
 `--explain` は、フィールドを呼び出しに渡し、そのフィールドが移動できない（レコードを後で使う）ために呼び出し先の更新がコピーになる場合、`the call at line N passes 'p.xs', and 'p' is used again at line M` の形で報告する。移動したフィールドは共有とみなさない。
 
@@ -71,7 +71,7 @@ ADR 0105 は局所変数を最後に読む箇所で値を移動する。フィ�
 
 上の例は 6.8 秒から 0.02 秒になった（リリースビルド）。`r2` の再現（`p.xs = bump_arr(p.xs, i)`、100 万要素、2000 回）は 1.86 秒から 0.07 秒、`..self` の再現は 0.34 秒から 0.07 秒になった。
 
-ネイティブでは、上の例（直接経路）が 5.6 秒から 0.002 秒になった。それまでは `mut xs` の引数が呼び出し元の値を複製し、`p = p.add(..)` が構造体を複製していたので、呼び出しのたびに配列をコピーしていた。完全な実行時では、LangArena の Etc::CacheSimulation（`s.cache.get(key)` の後で `s.cache` に代入する LRU キャッシュ）が test.js で 0.142 秒から 0.007 秒になった（インタープリターは 0.026 秒）。
+ネイティブでは、上の例（直接経路）が 5.6 秒から 0.002 秒になった。それまでは `mut xs` の引数が呼び出し元の値を複製し、`p = p.add(..)` が構造体を複製していたので、呼び出しのたびに配列をコピーしていた。直接経路でのフィールドのその場の更新は、`b.items = b.items.push(i)` を 10 万回繰り返す例で 4.0 秒から 0.003 秒になった（インタープリターは 0.044 秒）。それまでは右辺でフィールドを複製したので、更新のたびに配列全体をコピーしていた。完全な実行時では、LangArena の Etc::CacheSimulation（`s.cache.get(key)` の後で `s.cache` に代入する LRU キャッシュ）が test.js で 0.142 秒から 0.007 秒になった（インタープリターは 0.026 秒）。
 
 ## 互換性
 
@@ -79,4 +79,4 @@ ADR 0105 は局所変数を最後に読む箇所で値を移動する。フィ�
 
 ## 試験
 
-`crates/shiki-interpreter/tests/uniqueness.rs` の `field_reads_move_fields_that_are_not_read_again`、`moved_fields_leave_other_bindings_and_later_reads_intact`、`copy_report_names_fields_passed_while_their_record_is_used`。`crates/shiki-cli/tests/backends.rs` の `native_lowering_moves_fields_that_are_not_read_again` は生成コードがフィールドを移動し、生きている記録を複製しないことを、`tests/conformance/full-runtime-field-moves.shiki` はすべてのターゲットが同じ値を出すことを確かめる。
+`crates/shiki-interpreter/tests/uniqueness.rs` の `field_reads_move_fields_that_are_not_read_again`、`moved_fields_leave_other_bindings_and_later_reads_intact`、`copy_report_names_fields_passed_while_their_record_is_used`。`crates/shiki-cli/tests/backends.rs` の `native_lowering_moves_fields_that_are_not_read_again` は生成コードがフィールドを移動し、生きている記録を複製しないことを、`native_direct_path_updates_struct_fields_in_place` は直接経路がフィールドをその場で更新することを、`tests/conformance/full-runtime-field-moves.shiki` と `tests/conformance/direct-field-updates.shiki` はすべてのターゲットが同じ値を出すことを確かめる。

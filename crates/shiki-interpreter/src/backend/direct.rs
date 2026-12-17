@@ -2595,6 +2595,12 @@ impl Direct<'_> {
                     self.expr(rhs)?
                 )
             }
+            (Ty::Named(..), [Place::Field(_)])
+                if op == "="
+                    && let Some(code) = self.mutate_field(n, path, rhs) =>
+            {
+                code
+            }
             // `p.f = v` on a flat struct.
             (Ty::Named(..), [Place::Field(f)]) => {
                 let k = slot(owner, &f.text)?;
@@ -2610,6 +2616,33 @@ impl Direct<'_> {
             }
             _ => return None,
         })
+    }
+
+    /// `p.f = p.f.push(x)` and the other updates of `crate::eval::place_mutate`
+    /// on a field of a flat struct: the arguments, then the field updated
+    /// where it is stored, copied only if shared, as `Vm::mutate_place` does
+    /// (ADR 0105). Reading the field into a temporary would share it, so
+    /// every update would copy the whole field.
+    fn mutate_field(&self, n: &Name, path: &[Place], rhs: &Expr) -> Option<String> {
+        let [Place::Field(f)] = path else {
+            return None;
+        };
+        let (method, args) = crate::eval::place_mutate(n, path, rhs)?;
+        let k = slot(self.checked.type_at(n.span)?, &f.text)?;
+        let call = match (method, self.checked.type_at(rhs.span)?, args.len()) {
+            ("push", Ty::Array(_), 1) => "push(x0)",
+            ("concat" | "extend", Ty::Array(_), 1) => "extend_from_slice(&x0)",
+            ("insert", Ty::Map(..), 2) => "insert(x0,x1)",
+            ("insert", Ty::Set(_), 1) => "insert(x0)",
+            ("remove", Ty::Map(..) | Ty::Set(_), 1) => "remove(&x0)",
+            _ => return None,
+        };
+        let mut code = String::from("{");
+        for (i, arg) in args.iter().enumerate() {
+            write!(code, "let x{i}={};", self.expr(arg)?).unwrap();
+        }
+        write!(code, "Rc::make_mut(&mut {}.{k}).{call};}}", local(&n.text)).unwrap();
+        Some(code)
     }
 }
 

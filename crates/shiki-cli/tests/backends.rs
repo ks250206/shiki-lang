@@ -611,6 +611,13 @@ fn native_lowering_requires_a_closed_checked_program() {
         )),
         None
     );
+    // In-place updates of struct fields stay direct (ADR 0228).
+    assert_eq!(
+        explain(include_str!(
+            "../../../tests/conformance/direct-field-updates.shiki"
+        )),
+        None
+    );
     // Impl methods, iterator chains, options, results, matches, maps and
     // sets stay direct (ADR 0217), as do three of the lead benchmarks.
     for program in [
@@ -1430,6 +1437,27 @@ fn native_euclidean_division_uses_the_direct_path() {
     assert!(code.contains(".checked_rem_euclid(y)"));
     assert!(code.contains(".checked_div_euclid(y)"));
     assert!(code.contains("\"SHK-R002\",\"division by zero\""));
+}
+
+/// ADR 0228: on the direct path, `p.f = p.f.push(x)` evaluates the
+/// argument, then updates the field where it is stored instead of reading
+/// it into a temporary, which would share it and copy it on every update.
+#[test]
+fn native_direct_path_updates_struct_fields_in_place() {
+    let program = shiki_syntax::parse(
+        "struct Bag { items: Array[Int], seen: Set[Int], n: Int }\n\
+         fn main() effects { Console } {\n  let mut b = Bag { items: [], seen: Set.new(), n: 0 }\n  \
+         for i in 0..<9 { b.items = b.items.push(i)\n b.seen = b.seen.insert(i)\n b.n += 1 }\n  \
+         println((b.items.len(), b.seen.len(), b.n))\n}",
+    )
+    .unwrap();
+    let (code, _) = shiki_interpreter::check(&program)
+        .unwrap()
+        .lower_native()
+        .unwrap();
+    assert!(code.contains(".0).push(x0);"), "{code}");
+    assert!(code.contains(".1).insert(x0);"), "{code}");
+    assert!(!code.contains(".0.clone());"), "{code}");
 }
 
 /// ADR 0228: the full runtime reads a field of a local that lives on

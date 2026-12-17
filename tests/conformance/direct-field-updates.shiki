@@ -1,0 +1,23 @@
+// `p.f = p.f.push(x)` and the other in-place updates of a struct field on
+// the direct path (ADR 0228): the arguments first, then the field updated
+// where it is stored, and copied when the struct is shared.
+struct Bag { items: Array[Int], seen: Set[Int], idx: Map[Int, Int], n: Int }
+
+fn main() effects { Console } {
+  let mut b = Bag { items: [], seen: Set.new(), idx: Map.new(), n: 0 }
+  for i in 0..<2000 {
+    b.items = b.items.push(b.items.len() + i)
+    b.items = b.items.concat([b.n])
+    b.seen = b.seen.insert(i % 7)
+    b.idx = b.idx.insert(i % 11, i)
+    b.n = b.n + 1
+  }
+  b.seen = b.seen.remove(3)
+  b.idx = b.idx.remove(4)
+  let keep = b
+  b.items = b.items.push(-1)
+  b.items = b.items.concat(b.items)
+  println((keep.items.len(), b.items.len(), b.seen.len(), b.idx.len()))
+  println((b.items[3], keep.items[keep.items.len() - 1], b.items[b.items.len() - 1]))
+  println(b.seen)
+}

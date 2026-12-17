@@ -518,6 +518,7 @@ fn compare_execution_and_trap_spans() {
         "direct-structs-quantities",
         "direct-methods-collections",
         "direct-filled-shifts",
+        "direct-field-updates",
         "full-runtime-scalars",
         "js-std-additions",
         "shared-cells",
