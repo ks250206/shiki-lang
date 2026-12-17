@@ -128,6 +128,121 @@ pub extern "C" fn shiki_depth_site(i: u32) -> u32 {
 pub fn field(v: V, k: &str) -> V {
     v.into_field(k)
 }
+// A read of a place of a local, `x.f[i].g`, borrows each step instead of
+// copying the containers on the way (ADR 0233).
+#[inline]
+pub fn field_ref<'a>(v: &'a V, k: &str) -> &'a V {
+    match v {
+        V::Record(_, fields, _) => &fields[k],
+        V::Variant(tag, items, _) if tag == shiki_syntax::TUPLE => {
+            &items[k.parse::<usize>().expect("checked tuple field")]
+        }
+        _ => unreachable!("checked field"),
+    }
+}
+// A field of a record that the program's struct literal built is at its
+// slot in the literal's names; any other record of the type is searched by
+// name (ADR 0233).
+#[inline]
+pub fn field_in<'a>(v: &'a V, names: &Arc<[String]>, slot: usize, k: &str) -> &'a V {
+    let V::Record(_, fields, _) = v else {
+        unreachable!("checked record")
+    };
+    if Arc::ptr_eq(fields.names(), names) {
+        fields.values().as_slice().get(slot).expect("checked slot")
+    } else {
+        &fields[k]
+    }
+}
+#[inline]
+pub fn tuple_ref(v: &V, i: usize) -> &V {
+    let V::Variant(_, items, _) = v else {
+        unreachable!("checked tuple")
+    };
+    &items[i]
+}
+// An element that a further step projects is a record, a tuple or an
+// array, which a packed array never holds.
+#[inline]
+pub fn item_ref(v: &V, i: i64, s: Span) -> Fallible<&V> {
+    let V::Array(xs, _) = v else {
+        unreachable!("checked array")
+    };
+    let j = array::offset(i, xs.len(), s)?;
+    match xs {
+        array::Buffer::Values(items) => Ok(&items[j]),
+        array::Buffer::Packed(_) => unreachable!("checked array of values"),
+    }
+}
+// `let mut x = x` rebinding a pattern's `mut x` (ADR 0118) as a Rust
+// scalar: the pattern bound a value, or a counted loop a scalar (ADR 0233).
+pub trait Rebind<T> {
+    fn rebind(&self) -> T;
+}
+macro_rules! rebind {
+    ($t:ty, $of:ident) => {
+        impl Rebind<$t> for $t {
+            #[inline(always)]
+            fn rebind(&self) -> $t {
+                *self
+            }
+        }
+        impl Rebind<$t> for V {
+            #[inline(always)]
+            fn rebind(&self) -> $t {
+                $of(self)
+            }
+        }
+    };
+}
+rebind!(i64, int_of);
+rebind!(f64, float_of);
+rebind!(bool, bool_of);
+rebind!(char, char_of);
+// The mutable references of an assignment to a place of a local copy a
+// container only if another value shares it, as `assign_place` does
+// (ADR 0233).
+#[inline]
+pub fn field_ref_mut<'a>(v: &'a mut V, k: &str) -> &'a mut V {
+    let V::Record(_, fields, _) = v else {
+        unreachable!("checked record")
+    };
+    Arc::make_mut(fields).get_mut(k).expect("checked field")
+}
+#[inline]
+pub fn field_in_mut<'a>(v: &'a mut V, names: &Arc<[String]>, slot: usize, k: &str) -> &'a mut V {
+    let V::Record(_, fields, _) = v else {
+        unreachable!("checked record")
+    };
+    let fields = Arc::make_mut(fields);
+    if Arc::ptr_eq(fields.names(), names) {
+        fields.values_mut().into_slice().get_mut(slot).expect("checked slot")
+    } else {
+        fields.get_mut(k).expect("checked field")
+    }
+}
+#[inline]
+pub fn tuple_ref_mut(v: &mut V, i: usize) -> &mut V {
+    let V::Variant(_, items, _) = v else {
+        unreachable!("checked tuple")
+    };
+    &mut Arc::make_mut(items)[i]
+}
+#[inline]
+pub fn item_ref_mut(v: &mut V, i: i64, s: Span) -> Fallible<&mut V> {
+    let V::Array(xs, _) = v else {
+        unreachable!("checked array")
+    };
+    let j = array::offset(i, xs.len(), s)?;
+    match xs {
+        array::Buffer::Values(items) => Ok(&mut Arc::make_mut(items)[j]),
+        array::Buffer::Packed(_) => unreachable!("checked array of values"),
+    }
+}
+#[inline]
+pub fn variant_is(v: &V, tag: &value::Tag) -> bool {
+    matches!(v, V::Variant(t, _, _) if t == tag)
+}
 pub fn variant(v: &V, n: &str) -> bool {
     matches!(v,V::Variant(t,_,_) if t==n)
 }
@@ -659,7 +774,7 @@ pub fn int_shr(a: i64, b: i64, s: Span) -> Fallible<i64> {
 // array's words without making the element a value first.
 macro_rules! scalar_at {
     ($name:ident, $t:ty, $of:ident, $word:expr) => {
-        #[inline]
+        #[inline(always)]
         pub fn $name(v: &V, i: i64, s: Span) -> Fallible<$t> {
             let V::Array(xs, _) = v else {
                 return Ok($of(&v.at(i, s)?));
@@ -680,7 +795,7 @@ scalar_at!(char_at, char, char_of, |w: u64| char::from_u32(w as u32).expect("pac
 // place as `Value::replace_item` does; any other array takes that path.
 macro_rules! scalar_put {
     ($name:ident, $t:ty, $kind:ident, $word:expr, $lit:ident) => {
-        #[inline]
+        #[inline(always)]
         pub fn $name(v: &mut V, i: i64, x: $t, s: Span) -> Fallible<()> {
             if let V::Array(array::Buffer::Packed(p), _) = v
                 && p.kind == array::Kind::$kind

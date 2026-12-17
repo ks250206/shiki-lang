@@ -779,6 +779,43 @@ fn direct_path_traps_agree_on_native_and_wasm() {
     }
 }
 
+// A write or read of a place of a local on the full runtime checks each
+// index as it is evaluated, before the right-hand side, and reports the
+// same error as the interpreter (ADR 0233).
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn full_runtime_place_traps_agree_with_the_interpreter() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("places.shiki");
+    let file = file.to_str().unwrap();
+    let head = "struct P { xs: Array[Int], n: Int, f: F64 }\nstruct W { ps: Array[P] }\nfn loud(i: Int) -> Int effects { Console } { println(\"index \" + i.to_string()); i }\n";
+    for body in [
+        "w.ps[3].xs[loud(0)] = 5",
+        "w.ps[0].xs[loud(5)] += loud(1)",
+        "w.ps[loud(0)].xs[loud(1)] -= 1\n  println(w.ps[0].xs)\n  w.ps[0].n += Int.MAX",
+        "w.ps[0].f /= 0.0\n  println(w.ps[0].f)\n  println(w.ps[0].xs[loud(2)])",
+        "let n = w.ps[0].n\n  println(w.ps[n].n)",
+    ] {
+        let source = format!(
+            "{head}async fn main() effects {{ Async, Console }} {{\n  let mut w = W {{ ps: [P {{ xs: [1, 2], n: 1, f: 1.5 }}] }}\n  {body}\n}}\n"
+        );
+        fs::write(file, &source).unwrap();
+        let run = |target| cli(&["run", file, "--target", target, "--format", "json"]);
+        let reference = run("interpreter");
+        assert!(!reference.status.success(), "{source}");
+        for target in ["native", "wasm"] {
+            let out = run(target);
+            assert_eq!(
+                out.status.code(),
+                reference.status.code(),
+                "{target} {source}"
+            );
+            assert_eq!(out.stdout, reference.stdout, "{target} {source}");
+            assert_eq!(out.stderr, reference.stderr, "{target} {source}");
+        }
+    }
+}
+
 const SHADOWED_PRINT: &str = r#"fn main() effects { Console } {
   let println = fn(x: Int) { }
   println(42)
@@ -1418,8 +1455,56 @@ fn native_lowering_moves_fields_that_are_not_read_again() {
         .lower_native()
         .unwrap();
     assert!(full.contains("v70.take_field(\"xs\")"), "{full}");
-    assert!(full.contains("v70.field(\"n\")"), "{full}");
+    // The field is borrowed at its slot in the literal's names (ADR 0233).
+    assert!(
+        full.contains("{let r=&v70;int_of(field_in(r,&REC0.names,0,\"n\"))}"),
+        "{full}"
+    );
     assert!(!full.contains("field(v70.clone()"), "{full}");
+}
+
+/// ADR 0233: struct literals and variants share their names, places of a
+/// local are read through borrows and scalar places written in place, and
+/// a `mut` pattern binding of an `Int` is a Rust integer.
+#[test]
+fn native_lowering_shares_record_layouts_and_writes_scalar_places() {
+    let program = shiki_syntax::parse(&on_full_runtime(
+        r#"struct P { x: F64, n: Int }
+        struct W { ps: Array[P] }
+        enum Shape { Dot, Circle(F64) }
+        fn area(s: Shape) -> F64 { match s { Dot => 0.0, Circle(r) => r * r } }
+        fn main() effects { Console } {
+          let mut w = W { ps: [P { n: 1, x: 2.0 }] }
+          w.ps[0].x += 1.5
+          w.ps[0].n = 3
+          println(w.ps[0].x.sqrt())
+          let P { x: _, n: mut n } = w.ps[0]
+          n += 1
+          println(n)
+          println(area(Circle(w.ps[0].x)))
+        }"#,
+    ))
+    .unwrap();
+    let (full, _) = shiki_interpreter::check(&program)
+        .unwrap()
+        .lower_native()
+        .unwrap();
+    // One layout per struct and one static per tag, shared by every use.
+    assert!(full.contains("static REC1:"), "{full}");
+    assert!(!full.contains("static REC2:"), "{full}");
+    assert!(full.contains("static TAG1:"), "{full}");
+    assert!(!full.contains("static TAG2:"), "{full}");
+    assert!(full.contains("V::record_from(&REC"), "{full}");
+    assert!(full.contains("variant_is(&"), "{full}");
+    assert!(full.contains("V::tagged(TAG"), "{full}");
+    // Scalar places: indices checked in order, then a write in place.
+    assert!(full.contains("r.array_bounds(i0,"), "{full}");
+    assert!(full.contains("field_in_mut(r,&REC"), "{full}");
+    assert!(full.contains("item_ref_mut(r,i0,"), "{full}");
+    assert!(!full.contains("v77.assign_place"), "{full}");
+    // A borrowed read and a native method of the `F64` it reads.
+    assert!(full.contains("f64::sqrt({let r=&"), "{full}");
+    assert!(full.contains("Rebind::<i64>::rebind(&"), "{full}");
 }
 
 /// ADR 0105: native code moves a local at its last use, so a uniquely
