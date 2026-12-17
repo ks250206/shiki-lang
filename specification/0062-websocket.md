@@ -48,5 +48,6 @@
 [WebSocket のテスト](../crates/shiki-interpreter/tests/websocket.rs) はループバック上の平文・TLS 両端、証明書名の不一致、権限とパス、メッセージの種類とサイズ、Ping、別名の中止、接続数と解放を確認する。従来の `exchange` は [非同期処理のテスト](../crates/shiki-interpreter/tests/async.rs) で確認する。
 
 ```sh
-cargo test --locked -p shiki-interpreter --test websocket --test async --test concurrency --test guide
+cargo test --locked -p shiki-interpreter --test suite concurrency::
+cargo test --locked -p shiki-interpreter --test websocket --test async --test guide
 ```

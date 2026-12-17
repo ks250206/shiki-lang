@@ -370,9 +370,11 @@ fn compile_program(
     suffix: &str,
 ) -> Fallible<PathBuf> {
     let source = dir.join("program.rs");
-    let mut binary = dir.join("program").with_extension(suffix);
+    let binary = dir.join("program").with_extension(suffix);
     fs::write(&source, code).map_err(io)?;
     let triple = if target == "wasm" { WASI } else { HOST };
+    let mut cargo_cache = None;
+    let mut built = binary.clone();
     let mut compiler = if features.is_empty() {
         let mut rustc = Command::new("rustc");
         rustc
@@ -386,7 +388,11 @@ fn compile_program(
         rustc
     } else {
         let mut cargo = runtime_project(dir)?;
-        let build = dir.join("build");
+        cargo_cache = runtime_library::CargoCache::acquire(triple);
+        let build = cargo_cache.as_ref().map_or_else(
+            || dir.join("build"),
+            runtime_library::CargoCache::target_dir,
+        );
         cargo
             .args([
                 "rustc",
@@ -402,11 +408,17 @@ fn compile_program(
         if target == "mir" {
             cargo.arg(format!("--emit=mir={}", binary.display()));
         } else {
-            binary = build
+            built = build
                 .join(triple)
                 .join("debug")
                 .join("program")
                 .with_extension(suffix);
+            // Remove any prior output from the shared target dir so Cargo
+            // never treats a previous program's binary as Fresh (dependencies
+            // in `deps/` remain cached).
+            if cargo_cache.is_some() {
+                let _ = fs::remove_file(&built);
+            }
         }
         cargo
     };
@@ -425,7 +437,14 @@ fn compile_program(
             "compilation failed for {target}{hint}: {detail}"
         )));
     }
-    Ok(binary)
+    if let Some(cache) = cargo_cache {
+        if target != "mir" {
+            fs::copy(&built, &binary).map_err(io)?;
+        }
+        cache.prune();
+        return Ok(binary);
+    }
+    Ok(built)
 }
 
 /// The source table an executable embeds so that its runtime errors read

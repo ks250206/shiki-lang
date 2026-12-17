@@ -33,5 +33,6 @@ SQLite の許可フックでは主データベースの通常のテーブルに�
 [データベース試験](../crates/shiki-interpreter/tests/database.rs) は別の接続からの永続化確認、許可の分離、型エラー、不正な文と引数、後続の制約違反、遅延外部キーによるコミット失敗、列の不一致、量の上限、ロック中の期限と兄弟タスクからの中止を検査する。
 
 ```sh
-cargo test --locked -p shiki-interpreter --test database --test async --test guide
+cargo test --locked -p shiki-interpreter --test suite database::
+cargo test --locked -p shiki-interpreter --test async --test guide
 ```

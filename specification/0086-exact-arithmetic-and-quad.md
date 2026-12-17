@@ -73,6 +73,7 @@
 [試験](../crates/shiki-interpreter/tests/exact_arithmetic.rs)は演算子とメソッドの一致、切り捨て除算と剰余の符号、表示、変換、トラップと型エラー、冪の上限、Python の `pow` との照合、63 ビットの素数と半素数、強擬素数、閉じた形のある積分（Si(100)、√π、π、端点特異点、折れ点）と失敗の経路を確かめる。[3 環境の一致](../crates/shiki-cli/tests/portable_standard.rs)はインタプリタ、native、WASI の出力をバイト単位で比べる。
 
 ```sh
-cargo test --locked -p shiki-interpreter --test exact_arithmetic --test bigfloat --test stdlib_expansion --test guide
+cargo test --locked -p shiki-interpreter --test suite -- exact_arithmetic:: bigfloat:: stdlib_expansion::
+cargo test --locked -p shiki-interpreter --test guide
 cargo test --locked -p shiki-cli --test portable_standard -- --ignored
 ```

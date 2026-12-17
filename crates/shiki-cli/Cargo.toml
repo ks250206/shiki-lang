@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
 
 [dependencies]
 shiki-syntax.workspace = true
@@ -48,3 +49,67 @@ ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"
 http3 = ["shiki-interpreter/http3"]
 webrtc = ["shiki-interpreter/webrtc"]
 gpu = ["shiki-interpreter/gpu"]
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
+
+[[test]]
+name = "backends"
+path = "tests/backends.rs"
+
+[[test]]
+name = "csharp"
+path = "tests/csharp.rs"
+
+[[test]]
+name = "data_science"
+path = "tests/data_science.rs"
+
+[[test]]
+name = "distribution"
+path = "tests/distribution.rs"
+
+[[test]]
+name = "enum_collections"
+path = "tests/enum_collections.rs"
+
+[[test]]
+name = "hdf5"
+path = "tests/hdf5.rs"
+
+[[test]]
+name = "interop"
+path = "tests/interop.rs"
+
+[[test]]
+name = "javascript"
+path = "tests/javascript.rs"
+
+[[test]]
+name = "lsp"
+path = "tests/lsp.rs"
+
+[[test]]
+name = "plot"
+path = "tests/plot.rs"
+
+[[test]]
+name = "portable_standard"
+path = "tests/portable_standard.rs"
+
+[[test]]
+name = "proof"
+path = "tests/proof.rs"
+
+[[test]]
+name = "proof_terms"
+path = "tests/proof_terms.rs"
+
+[[test]]
+name = "science"
+path = "tests/science.rs"
+
+[[test]]
+name = "webrtc"
+path = "tests/webrtc.rs"

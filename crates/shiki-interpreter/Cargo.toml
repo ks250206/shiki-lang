@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
 
 [dependencies]
 shiki-syntax.workspace = true
@@ -63,3 +64,39 @@ wasmparser = { version = "0.245.1", default-features = false, features = ["std",
 [dev-dependencies]
 rcgen = {version="0.14", default-features=false, features=["aws_lc_rs"]}
 tempfile = "3"
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
+
+[[test]]
+name = "async"
+path = "tests/async.rs"
+
+[[test]]
+name = "cnn"
+path = "tests/cnn.rs"
+
+[[test]]
+name = "file_replace"
+path = "tests/file_replace.rs"
+
+[[test]]
+name = "gpu_inference"
+path = "tests/gpu_inference.rs"
+
+[[test]]
+name = "guide"
+path = "tests/guide.rs"
+
+[[test]]
+name = "http3"
+path = "tests/http3.rs"
+
+[[test]]
+name = "pde"
+path = "tests/pde.rs"
+
+[[test]]
+name = "websocket"
+path = "tests/websocket.rs"

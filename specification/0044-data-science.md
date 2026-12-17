@@ -57,7 +57,7 @@
 ## 検証
 
 ```sh
-cargo test --locked -p shiki-interpreter --test data_science
+cargo test --locked -p shiki-interpreter --test suite data_science::
 cargo test --locked -p shiki-cli --test data_science
 cargo test --locked -p shiki-cli --test portable_standard portable_data_frame -- --ignored
 SHIKI_PYTHON="$PWD/.venv/bin/python" cargo test --locked -p shiki-cli --test data_science columnar_round_trip -- --ignored

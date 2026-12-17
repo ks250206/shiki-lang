@@ -1,0 +1,86 @@
+//! Consolidated integration test binary (autotests = false in Cargo.toml).
+//! Keeps every test file at its original path while avoiding per-file linking.
+
+#[path = "assist.rs"]
+mod assist;
+#[path = "cli.rs"]
+mod cli;
+#[path = "cli_tools.rs"]
+mod cli_tools;
+#[path = "cli_usage.rs"]
+mod cli_usage;
+#[path = "compatibility.rs"]
+mod compatibility;
+#[path = "development.rs"]
+mod development;
+#[path = "eis.rs"]
+mod eis;
+#[path = "eventstore.rs"]
+mod eventstore;
+#[path = "files.rs"]
+mod files;
+#[path = "git_dependencies.rs"]
+mod git_dependencies;
+#[path = "images.rs"]
+mod images;
+#[path = "kernel.rs"]
+mod kernel;
+#[path = "layouts.rs"]
+mod layouts;
+#[path = "local_packages.rs"]
+mod local_packages;
+#[path = "neural.rs"]
+mod neural;
+#[path = "notebook.rs"]
+mod notebook;
+#[path = "runtime_crypto.rs"]
+mod runtime_crypto;
+#[path = "test_runner.rs"]
+mod test_runner;
+#[path = "tooling.rs"]
+mod tooling;
+#[path = "wit_bindings.rs"]
+mod wit_bindings;
+
+#[test]
+fn every_test_file_is_registered() {
+    let mut registered = std::collections::BTreeSet::new();
+    for line in include_str!("suite.rs").lines() {
+        if let Some(rest) = line.trim().strip_prefix("#[path = \"")
+            && let Some(stem) = rest.strip_suffix(".rs\"]")
+            && !stem.contains('/')
+        {
+            registered.insert(stem.to_owned());
+        }
+    }
+    let mut in_test = false;
+    for line in include_str!("../Cargo.toml").lines() {
+        let trimmed = line.trim();
+        if trimmed == "[[test]]" {
+            in_test = true;
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_test = false;
+            continue;
+        }
+        if in_test
+            && let Some(rest) = trimmed.strip_prefix("path = \"tests/")
+            && let Some(stem) = rest.strip_suffix(".rs\"")
+        {
+            registered.insert(stem.to_owned());
+        }
+    }
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut actual = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "rs") {
+            actual.insert(path.file_stem().unwrap().to_str().unwrap().to_owned());
+        }
+    }
+    assert_eq!(
+        actual, registered,
+        "tests/*.rs must match tests/suite.rs #[path] modules and Cargo.toml [[test]] entries"
+    );
+}
