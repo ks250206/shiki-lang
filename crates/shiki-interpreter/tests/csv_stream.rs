@@ -300,3 +300,122 @@ fn stray_unquoted_quotes_and_invalid_decimal_options_fail_immediately() {
 "#,
     );
 }
+
+/// Run `instructions` in a pure function of the program (ADR 0241).
+fn run_text(instructions: &str) {
+    let source = format!(
+        r#"{PRELUDE}
+fn all(text: String, opts: csv.Options) -> Result[(Array[String], Array[Array[Option[String]]]), String] {{
+  let mut reader = csv.open_text(text, opts)?
+  let header = reader.header
+  let mut out: Array[Array[Option[String]]] = []
+  loop {{
+    match csv.next_text(reader)? {{
+      Some((cells, next)) => {{
+        out = out.push(cells)
+        reader = next
+      }},
+      None => return Ok((header, out)),
+    }}
+  }}
+}}
+fn read() -> Result[Unit, String] {{
+  {instructions}
+  Ok(())
+}}
+fn main() effects {{ Console }} {{
+  println(read())
+}}"#
+    );
+    let program = load(&source, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "Ok(())\n");
+}
+
+#[test]
+fn text_records_match_the_pure_parser() {
+    run_text(
+        r#"
+  let text = "\u{feff}name,value\r\n\"a,\"\"b\"\"\",1\n\"two\r\nlines\nhere\",\r\n\"\",\"\"\n\nlast,\u{feff}\n\n\r\n"
+  let pure = Csv.records(text, csv.options())?
+  let bare = all(text, csv.options().with_header(false))?
+  assert bare == ([], pure)
+  let (header, rows) = all(text, csv.options())?
+  assert header == ["name", "value"]
+  assert Some(rows) == pure.slice(1, pure.len())
+  assert rows.len() == 5
+  assert rows[3] == [None]
+  assert rows[4] == [Some("last"), Some("\u{feff}")]
+  let unicode = "é;ü\n😀;\"x\ny\"\nz"
+  assert all(unicode, csv.options().with_delimiter(';').with_header(false))? == ([], Csv.records(unicode, csv.options().with_delimiter(';'))?)
+  assert Csv.record_at(unicode, 4, csv.options().with_delimiter(';'))? == Some(([Some("😀"), Some("x\ny")], 12))
+  assert Csv.record_at(unicode, 12, csv.options())? == Some(([Some("z")], 13))
+  assert Csv.record_at(unicode, 13, csv.options())? == None
+  assert Csv.record_at(unicode, 14, csv.options()) == Err("CSV position out of range")
+  assert Csv.record_at(unicode, -1, csv.options()) == Err("CSV position out of range")
+  let typed = csv.open_text("value,name\n1,a\n,b\n", csv.options())?
+  let mut names = ""
+  let mut reader = typed
+  loop {
+    match csv.next_text(reader)? {
+      Some((cells, next)) => {
+        let row: Row = Csv.decode_record(next.header, cells, next.options)?
+        names = names + row.name + row.value.unwrap_or(0).to_string()
+        reader = next
+      },
+      None => break,
+    }
+  }
+  assert names == "a1b0"
+"#,
+    );
+}
+
+#[test]
+fn text_records_name_their_errors_and_check_options() {
+    run_text(
+        r#"
+  assert error_of(all("a,b\n1,2\n\"open", csv.options())) == "CSV record 3: unexpected end of input"
+  assert error_of(all("a,b\n\"x\"y,2", csv.options())) == "CSV record 2: unexpected quote or data after closing quote"
+  assert error_of(all("a\r1", csv.options())) == "CSV record 1: expected LF after CR"
+  assert error_of(all(",".repeat(65536), csv.options().with_header(false))) == "CSV record 1: too many columns"
+  assert all(",".repeat(65535), csv.options().with_header(false))?.1[0].len() == 65536
+  assert error_of(all("", csv.options())) == "missing CSV header"
+  assert error_of(all("\n\n", csv.options())) == "missing CSV header"
+  assert error_of(all("a,a\n", csv.options())) == "CSV headers must be nonempty and unique"
+  assert all("", csv.options().with_header(false))? == ([], [])
+  assert error_of(all("a", csv.options().with_decimal('x'))) == "invalid CSV delimiter or decimal separator"
+  assert error_of(all("a", csv.options().with_quote('.'))) == "CSV quote must differ from the decimal separator"
+  assert error_of(all("a", csv.options().with_quote('a'))) == "CSV quote must be ASCII punctuation"
+  assert error_of(all("a", csv.options().with_header(false).with_delimiter('"'))) == "CSV quote must differ from the delimiter"
+"#,
+    );
+}
+
+#[test]
+fn text_records_read_strings_beyond_the_pure_limit() {
+    // `Csv.records` holds every cell and stops at 16 MiB of input; the text
+    // reader holds one record (ADR 0241).
+    run_text(
+        r#"
+  let block = ("x".repeat(1023) + "\n").repeat(1024)
+  let mut text = "name\n"
+  for _ in 0..<17 { text += block }
+  assert error_of(Csv.records(text, csv.options())) == "input exceeds 16 MiB"
+  let mut reader = csv.open_text(text, csv.options())?
+  let mut count = 0
+  loop {
+    match csv.next_text(reader)? {
+      Some((cells, next)) => {
+        assert cells == [Some("x".repeat(1023))]
+        count += 1
+        reader = next
+      },
+      None => break,
+    }
+  }
+  assert count == 17 * 1024
+"#,
+    );
+}

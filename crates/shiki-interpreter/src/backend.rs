@@ -2251,7 +2251,7 @@ impl Lower<'_> {
                     )
                 }
                 _ if self.reference(name) => {
-                    format!("task({name:?},{},d+1)", self.args(args))
+                    format!("task({name:?},{},d+1)", self.call_args(span, args))
                 }
                 _ => {
                     self.unsupported.get_or_insert_with(|| {
@@ -2338,6 +2338,39 @@ impl Lower<'_> {
                 .collect::<Vec<_>>()
                 .join(",")
         )
+    }
+    /// `args` for the call at `call`, read in `arguments`' order.
+    fn call_args(&mut self, call: Span, args: &[Expr]) -> String {
+        let (lets, items) = self.arguments(call, args);
+        if lets.is_empty() {
+            format!("vec![{}]", items.join(","))
+        } else {
+            format!("{{{lets}vec![{}]}}", items.join(","))
+        }
+    }
+    /// The code of each argument of the call at `call`. Where the analysis
+    /// reads plain variable arguments after the others and one of them
+    /// moves, the other arguments are evaluated first into `late{i}`
+    /// bindings of `lets`, and the variables are read after them
+    /// (ADR 0240).
+    fn arguments(&mut self, call: Span, args: &[Expr]) -> (String, Vec<String>) {
+        let late =
+            self.checked.globals.late_calls.contains(&call) && args.iter().any(|a| self.moved(a));
+        if !late {
+            return (String::new(), args.iter().map(|a| self.expr(a)).collect());
+        }
+        let mut lets = String::new();
+        let mut items = vec![String::new(); args.len()];
+        for i in crate::uniqueness::argument_order(args) {
+            let code = self.expr(&args[i]);
+            items[i] = if matches!(args[i].kind, ExprKind::Var(_)) {
+                code
+            } else {
+                write!(lets, "let late{i}={code};").unwrap();
+                format!("late{i}")
+            };
+        }
+        (lets, items)
     }
     fn opt(&mut self, e: Option<&Expr>) -> String {
         e.map_or_else(|| "UNIT".into(), |e| self.expr(e))
@@ -2921,8 +2954,14 @@ impl Lower<'_> {
                 }
             }
             Call(n, a) => {
-                let items: Vec<String> = a.iter().map(|x| self.expr(x)).collect();
-                let args = format!("vec![{}]", items.join(","));
+                // A moved variable argument is read after the others
+                // (ADR 0240): `lets` binds those first.
+                let (lets, items) = self.arguments(s, a);
+                let args = if lets.is_empty() {
+                    format!("vec![{}]", items.join(","))
+                } else {
+                    format!("{{{lets}vec![{}]}}", items.join(","))
+                };
                 let id = n.text.as_str();
                 if let Some(schema) = self.checked.globals.codecs.get(&n.span) {
                     let mut helper_fns = Vec::new();
@@ -3026,7 +3065,11 @@ impl Lower<'_> {
                     _ if self.reference(id) => match self.synchronous.get(id) {
                         Some(i) => {
                             let items: String = items.iter().map(|x| format!("{x},")).collect();
-                            format!("f{i}_p({items}d+1)?")
+                            if lets.is_empty() {
+                                format!("f{i}_p({items}d+1)?")
+                            } else {
+                                format!("{{{lets}f{i}_p({items}d+1)?}}")
+                            }
                         }
                         None => format!("call({id:?},{args},d+1)?"),
                     },

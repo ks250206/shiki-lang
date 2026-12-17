@@ -1509,6 +1509,7 @@ pub fn namespace_members(receiver: &str) -> &'static [&'static str] {
             "decode_options",
             "decode_record",
             "records",
+            "record_at",
             "columns",
         ],
         "Json" => &[

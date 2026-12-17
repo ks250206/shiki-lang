@@ -134,8 +134,9 @@ Limits and gaps:
   values. The limits are now 2^24 elements, 16 MiB per byte array, and 16 MiB
   with 1,048,576 values for JSON and CSV; `parse_json` reads in the host
   (0.03 s for the same 193 KB). The port uses `Array.filled` and one
-  `bytes.utf8` call directly. There is still no streaming CSV reader for
-  strings; `Csv.records` reads the 7.5 MB of `run.js` at once.
+  `bytes.utf8` call directly. `Csv.records` reads the 7.5 MB of `run.js` at
+  once, as Go's `ReadAll` does; ADR 0241 added `csv.open_text` and
+  `csv.next_text`, which read a string one record at a time.
 - Fixed by ADR 0222: `std.regex` rejected `{{(.*?)}}` and its error did not
   say why. A `{` that cannot start a counted repetition is now a literal, as in
   RE2, and errors name the parser's reason.
@@ -144,6 +145,18 @@ Limits and gaps:
 - Fixed by ADR 0232: `--explain` reported copies that do not happen (SHK-B005,
   for example `xs[0] = true` after `let mut xs = Array.filled(n, false)`
   "shares its value with 'n'") and line numbers of other files without the
-  file. The notes for `main.shiki` dropped from 131 to 20. The two `push` notes
-  in `matmul.shiki` remain false positives: a pushed row may share storage with
-  a row of `a`, but the array being pushed to does not.
+  file. The notes for `main.shiki` dropped from 131 to 20.
+- Fixed by ADR 0239: the two `push` notes in `matmul.shiki` were false
+  positives (a pushed row may share storage with a row of `a`, but the array
+  being pushed to does not), as were four scalar field updates of
+  `BitInputStream` in `compress.shiki` and three `Cell.set` calls in
+  `helper.shiki`. A note now needs the shared part to be one the update
+  writes. The notes dropped from 31 to 22.
+- Fixed by ADR 0240: `nn = connect(nn, r, nn.input_layer, nn.hidden_layer)`
+  copied the network because `nn` was read before the later arguments. A call
+  of a program function now reads plain variable arguments after the others,
+  so `nn` moves into the call; the notes dropped to 19. `connect` runs only
+  while the network is built, so `Etc::NeuralNet` takes the same time. One
+  note in `sort.shiki` (line 65) remains a false positive: `let (a2, t2) =
+  merge_sort_helper(a1, t1, ..)` assumes each element of the result may share
+  every argument.

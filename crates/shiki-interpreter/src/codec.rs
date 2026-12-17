@@ -2769,6 +2769,50 @@ impl Dialect {
     }
 }
 
+/// `Csv.record_at`: the record of `text` that starts at the Unicode scalar
+/// position `at`, with the position after its line end, or `None` when only
+/// blank lines follow, as in `Csv.records`. A leading BOM is skipped at
+/// position 0. The text has no size limit, since only one record is read;
+/// errors carry no record number, which `std.csv.next_text` adds (ADR 0241).
+fn record_at(text: &shiki_syntax::Text, at: &V, dialect: Dialect) -> Data<V> {
+    let V::Lit(L::Int(at)) = at else {
+        unreachable!("checked CSV position")
+    };
+    let start = usize::try_from(*at)
+        .ok()
+        .and_then(|at| text.byte_offset(at))
+        .ok_or("CSV position out of range")?;
+    let mut reader = Reader {
+        rest: &text[start..],
+        remaining: usize::MAX,
+        require_all: false,
+        lenient: false,
+    };
+    if start == 0 {
+        reader.eat('\u{feff}');
+    }
+    if !reader.more_records() {
+        return variant("None", vec![]);
+    }
+    let mut cells = Vec::new();
+    reader.record_into(
+        dialect.delimiter,
+        dialect.quote,
+        None,
+        RECORD_CELLS,
+        &mut cells,
+    )?;
+    let read = &text[start..text.len() - reader.rest.len()];
+    let chars = if text.is_ascii_text() {
+        read.len()
+    } else {
+        read.bytes().filter(|&b| (b & 0xC0) != 0x80).count()
+    };
+    let next = V::Lit(L::Int(*at + chars as i64));
+    let record = variant(TUPLE, vec![cells_value(&mut cells)?, next])?;
+    variant("Some", vec![record])
+}
+
 // An unquoted empty cell is absent (None); every other cell is present.
 fn cells_value(cells: &mut Vec<(Cow<'_, str>, bool)>) -> Data<V> {
     let mut values = Vec::with_capacity(cells.len());
@@ -3153,6 +3197,13 @@ impl Shape {
             "Csv.records" => {
                 let options = Options::read(&args[1])?;
                 return Ok(Reader::input(&args[0])?.records(options.dialect)?);
+            }
+            "Csv.record_at" => {
+                let options = Options::read(&args[2])?;
+                let V::Lit(L::String(text)) = &args[0] else {
+                    unreachable!("checked CSV text")
+                };
+                return Ok(record_at(text, &args[1], options.dialect)?);
             }
             "Csv.encode_options" => {
                 let options = Options::read(&args[1])?;

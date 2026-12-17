@@ -129,12 +129,11 @@ impl Vm<'_> {
                 }
                 _ => {}
             }
+            // A moved variable argument is read after the others (ADR 0240).
+            let late = self.late_arguments(expr.span, args);
             Job::Call {
                 callee,
-                args: args
-                    .iter()
-                    .map(|e| self.expr(e, env))
-                    .collect::<Result<_, _>>()?,
+                args: crate::uniqueness::evaluate_arguments(args, late, |e| self.expr(e, env))?,
             }
         };
         Ok(Task {

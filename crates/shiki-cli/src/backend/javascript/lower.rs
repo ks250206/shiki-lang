@@ -1088,6 +1088,7 @@ impl Lower<'_> {
                 | "Csv.decode_with"
                 | "Csv.columns"
                 | "Csv.records"
+                | "Csv.record_at"
                 | "Csv.decode_options"
                 | "Csv.encode_options"
                 | "Csv.decode_record"
@@ -1382,14 +1383,21 @@ impl Lower<'_> {
 
     /// The arguments of a direct call of `id`, its receiver first for a
     /// method: each one is handed to a parameter, and one that the callee
-    /// only borrows is lent instead (ADR 0171).
+    /// only borrows is lent instead (ADR 0171). An earlier plain variable
+    /// argument may be its binding's last use, read after the others
+    /// (ADR 0240), and hand its marks on whole, so it also stops a lend.
     fn hand_args(&mut self, id: &str, args: &[&Expr]) {
         let lent = self.borrowed_of(id);
         for (i, arg) in args.iter().enumerate() {
             self.sinks.insert(arg.span);
             if lent.get(i).copied().unwrap_or(false) {
-                let later: Vec<Expr> = args[i + 1..].iter().map(|&a| a.clone()).collect();
-                self.lend(arg, &later);
+                let others: Vec<Expr> = args
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, a)| *j > i || (*j < i && matches!(a.kind, ExprKind::Var(_))))
+                    .map(|(_, &a)| a.clone())
+                    .collect();
+                self.lend(arg, &others);
             }
         }
     }

@@ -43,7 +43,8 @@ shiki build app.shiki --target native --explain -o app
 ```
 
 - `SHK-B004`: shows why a program took the full runtime path instead of the direct path.
-- `SHK-B005`: shows where a collection/struct update had to copy instead of mutating in place (with exact reason: `used-later`, `shared`, `argument`, `iterated`, etc.). A reason in another file than the update is shown with its path, such as `src/helper.shiki:29`. Values with nothing an update writes in place, such as `Int`, `F64`, `Bool`, `String` and enums without payloads, share no storage and are never a reason ([ADR 0232](https://github.com/ks250206/shiki-lang/blob/main/specification/0232-explain-copies-without-storage.md)).
+- `SHK-B005`: shows where a collection/struct update had to copy instead of mutating in place (with exact reason: `used-later`, `shared`, `argument`, `iterated`, etc.). A reason in another file than the update is shown with its path, such as `src/helper.shiki:29`. Values with nothing an update writes in place, such as `Int`, `F64`, `Bool`, `String` and enums without payloads, share no storage and are never a reason ([ADR 0232](https://github.com/ks250206/shiki-lang/blob/main/specification/0232-explain-copies-without-storage.md)). A shared value is a reason only when the update writes the shared part: `c = c.push(a[i])` writes only the outer array of `c`, so a row it shares with `a` is not copied ([ADR 0239](https://github.com/ks250206/shiki-lang/blob/main/specification/0239-explain-copies-by-written-type.md)).
+- A call of a function of the program reads its plain variable arguments after the others. In `nn = connect(nn, nn.ins, k)` the call is the last use of `nn`, so `nn` moves into `connect` and its updates there do not copy ([ADR 0240](https://github.com/ks250206/shiki-lang/blob/main/specification/0240-late-variable-arguments.md)). Reading a variable has no effect, so the order does not change the result.
 
 ## Native Build Cache
 

@@ -920,6 +920,26 @@ impl Direct<'_> {
                 // Typed, so an unused empty Soa still has column types.
                 format!("{{let s:{rust}={};s}}", self.soa_new(&n.text, a, ty, &at)?)
             }
+            // A moved variable argument is read after the others where the
+            // analysis assumed so (ADR 0240).
+            Call(n, a)
+                if self.checked.globals.late_calls.contains(&e.span)
+                    && a.iter().any(|x| self.moved(x)) =>
+            {
+                let k = self.fresh();
+                let mut code = String::from("{");
+                let mut call = format!("{}(d+1", self.function(&n.text)?);
+                for (i, arg) in a.iter().enumerate() {
+                    if matches!(arg.kind, Var(_)) {
+                        write!(call, ",{}", self.argument(arg)?).unwrap();
+                    } else {
+                        write!(code, "let q{k}_{i}={};", self.argument(arg)?).unwrap();
+                        write!(call, ",q{k}_{i}").unwrap();
+                    }
+                }
+                write!(code, "{call})}}").unwrap();
+                code
+            }
             Call(n, a) => {
                 let mut code = format!("{}(d+1", self.function(&n.text)?);
                 for arg in a {

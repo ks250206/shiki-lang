@@ -1,0 +1,64 @@
+// Plain variable arguments read after the others (ADR 0240) on the full
+// runtime (`async fn main`), in a task's arguments and next to a borrowed
+// parameter on JavaScript (ADR 0171).
+struct Net { syn: Array[Int], ins: Array[Int] }
+
+fn connect(net: Net, sources: Array[Int], k: Int) -> Net {
+  let mut nn = net
+  for s in sources {
+    nn.syn = nn.syn.push(s * 10 + k)
+  }
+  nn
+}
+
+async fn grow(net: Net, sources: Array[Int]) -> Net effects { Async } {
+  let mut nn = net
+  for s in sources {
+    nn.syn = nn.syn.push(s)
+  }
+  nn
+}
+
+struct S { ys: Array[Int] }
+
+enum Shape { Dot, Box(Int, Array[Int], Int) }
+
+// Reads `ys` only: a borrowed parameter on JavaScript, which must not see
+// the update of the record passed before it.
+fn update_and_read(net: S, ys: Array[Int]) -> Int {
+  let S { ys: inner } = net
+  let mut zs = inner
+  zs[0] = 99
+  ys.get(0).unwrap_or(0) + zs[0]
+}
+
+fn count(r: Cell[Int], xs: Array[Int], n: Int) -> Int effects { State } {
+  r.set(r.get() + xs.len() + n)
+  r.get()
+}
+
+async fn main() effects { Async, Console, State } {
+  let mut nn = Net { syn: [], ins: [1, 2] }
+  for i in 0..<3 {
+    nn = connect(nn, nn.ins, i)
+  }
+  nn = await grow(nn, nn.ins)
+  println(nn.syn)
+
+  let xs = [1, 2, 3]
+  println(xs.get(5).or(Some(xs.len())))
+
+  let mut b = [1, 2]
+  b[1] = 3
+  let k = S { ys: b }
+  println(update_and_read(k, k.ys))
+
+  let r = Cell.new(0)
+  let ws = [4]
+  println(count(r, ws, ws.len()))
+
+  // A variant's arguments are read in source order.
+  let k = 3
+  let t3 = [2]
+  println(Shape.Box(k, t3, k + 1))
+}

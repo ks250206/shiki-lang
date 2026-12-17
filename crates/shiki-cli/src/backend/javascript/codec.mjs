@@ -1423,6 +1423,37 @@ class CsvReader {
     return array(out, span);
   }
 }
+// Csv.record_at (ADR 0241): the record of `text` that starts at the Unicode
+// scalar position `at`, and the position after it, as codec.rs `record_at`.
+// The cursor keeps the UTF-16 offset of the position the last call returned,
+// so reading a text record by record is linear.
+let csvTextCursor = { text: undefined, scalar: 0, unit: 0 };
+function csvRecordAt(text, at, options, span) {
+  at = Number(at);
+  if (!(at >= 0)) dataError("CSV position out of range");
+  let { scalar, unit } = csvTextCursor;
+  if (csvTextCursor.text !== text || scalar > at) [scalar, unit] = [0, 0];
+  for (; scalar < at && unit < text.length; scalar++) {
+    const c = text.charCodeAt(unit);
+    unit += c >= 0xd800 && c < 0xdc00 && unit + 1 < text.length ? 2 : 1;
+  }
+  if (scalar < at) dataError("CSV position out of range");
+  const reader = new CsvReader(text);
+  reader.at = unit;
+  reader.remaining = Infinity;
+  if (unit === 0) reader.eat("\ufeff");
+  if (!reader.more()) return variant("None", [], span);
+  const cells = [];
+  reader.record(options.delimiter, options.quote, undefined, CSV_RECORD_CELLS, cells);
+  let next = at;
+  for (let i = unit; i < reader.at; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0xdc00 || c > 0xdfff) next++;
+  }
+  csvTextCursor = { text, scalar: next, unit: reader.at };
+  const record = array(cells.map(([value, quoted]) => csvOption(value, quoted, span)), span);
+  return variant("Some", [variant("@tuple", [record, BigInt(next)], span)], span);
+}
 function csvPrefixed(e, prefix) {
   if (e instanceof CodecData) e.message = prefix + e.message;
   return e;
@@ -1636,6 +1667,7 @@ function csvCodec(vm, shape, op, args) {
       const options = csvOptions(args[1]);
       return new CsvReader(codecInput(args[0])).records(options, vm.span);
     }
+    case "Csv.record_at": return csvRecordAt(args[0], args[1], csvOptions(args[2]), vm.span);
     case "Csv.encode_options": {
       const options = csvOptions(args[1]);
       const w = new CsvWriter(options.delimiter, options.quote);

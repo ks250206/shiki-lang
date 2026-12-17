@@ -619,6 +619,136 @@ async fn main() effects { Async, Console } {
     );
 }
 
+/// A value shares with another binding only storage of the types it may
+/// contain, and an update copies only the storage it writes: pushing a row
+/// of `a` onto `c` makes the rows shared, not `c` (ADR 0239). The same
+/// holds for values that reach a parameter, and a `Cell` is written where
+/// it is shared without a copy.
+#[test]
+fn copy_report_counts_only_the_storage_an_update_writes() {
+    let src = r###"struct Stream { bytes: Array[Int], pos: Int }
+struct Encoded { data: Array[Int], size: Int }
+
+fn row_times(ai: Array[F64], b: Array[Array[F64]]) -> Array[F64] {
+  let mut ci = Array.filled(b.len(), 0.0)
+  for j in 0..<b.len() {
+    ci[j] = ai[j] * b[j][0]
+  }
+  ci
+}
+
+fn product(a: Array[Array[F64]], b: Array[Array[F64]]) -> Array[Array[F64]] {
+  let mut c: Array[Array[F64]] = []
+  for i in 0..<a.len() {
+    c = c.push(row_times(a[i], b))
+  }
+  c
+}
+
+fn rows(a: Array[Array[F64]]) -> Array[Array[F64]] {
+  let mut c: Array[Array[F64]] = []
+  for i in 0..<a.len() {
+    c = c.push(a[i])
+  }
+  c[0][0] = 9.0
+  c
+}
+
+impl Stream {
+  fn advance(self: Self) -> Self {
+    let mut s = self
+    s.pos += 1
+    s
+  }
+
+  fn poke(self: Self) -> Self {
+    let mut s = self
+    s.bytes[0] = 7
+    s
+  }
+}
+
+fn decode(e: Encoded) -> (Int, Int) {
+  let mut input = Stream { bytes: e.data, pos: 0 }
+  for _ in 0..<3 {
+    input = input.advance()
+  }
+  let fresh = Stream { bytes: e.data, pos: 0 }
+  let poked = fresh.poke()
+  (input.pos, poked.bytes[0])
+}
+
+fn tick(r: Cell[Int]) -> Int effects { State } {
+  r.set(r.get() + 1)
+  r.get()
+}
+
+fn main() effects { Console, State } {
+  let a = [[1.0, 2.0], [3.0, 4.0]]
+  println((product(a, a), rows(a), a))
+  let e = Encoded { data: [1, 2], size: 2 }
+  println((decode(e), e))
+  let r = Cell.new(0)
+  println(tick(r))
+}
+"###;
+    assert_eq!(
+        copies(src),
+        [
+            (25, "c[_][_] = ..".into(), "argument"),
+            (38, "s.bytes[_] = ..".into(), "argument"),
+        ]
+    );
+    assert_eq!(
+        run(src),
+        "([[1, 6], [3, 12]], [[9, 2], [3, 4]], [[1, 2], [3, 4]])\n((3, 7), Encoded { data: [1, 2], size: 2 })\n1\n"
+    );
+}
+
+#[test]
+fn variable_arguments_are_read_after_the_other_arguments() {
+    // `nn = connect(nn, nn.ins, k)` copied the network before ADR 0240:
+    // `nn` was read before `nn.ins`, so it was not at its last use.
+    let src = r#"struct Net { syn: Array[Int], ins: Array[Int] }
+
+fn connect(net: Net, sources: Array[Int], k: Int) -> Net {
+  let mut nn = net
+  for s in sources {
+    nn.syn = nn.syn.push(s * 10 + k)
+  }
+  nn
+}
+
+fn grow(xs: Array[Int], n: Int) -> Array[Int] {
+  let mut out = xs
+  out[0] = n
+  out
+}
+
+fn main() effects { Console } {
+  let mut nn = Net { syn: [], ins: [1, 2] }
+  for k in 0..<3 {
+    nn = connect(nn, nn.ins, k)
+  }
+  let xs = [1, 2, 3]
+  let ys = grow(xs, xs.len())
+  let zs = [4, 5]
+  let both = (grow(zs, zs.len()), zs)
+  println((nn, ys, both))
+  // A tuple reads its elements in order: `n` moves in `n + 1`.
+  let n = 3
+  let tail = [1]
+  println((n, tail, n + 1))
+}
+"#;
+    assert_eq!(copies(src), [(13, "out[_] = ..".into(), "argument")]);
+    assert_eq!(
+        run(src),
+        "(Net { ins: [1, 2], syn: [10, 20, 11, 21, 12, 22] }, [3, 2, 3], ([2, 5], [4, 5]))\n\
+         (3, [1], 4)\n"
+    );
+}
+
 #[test]
 fn last_uses_of_unique_values_are_not_reported() {
     let src = r#"

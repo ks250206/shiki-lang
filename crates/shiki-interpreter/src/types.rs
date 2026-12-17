@@ -941,6 +941,9 @@ pub struct Globals<'a> {
     /// Field reads `x.f` that move the field out of the local `x`, which is
     /// read again later, by the span of `x` (ADR 0228).
     pub(crate) field_moves: SpanSet,
+    /// Calls of the program's functions whose plain variable arguments are
+    /// read after the others when one of them moves (ADR 0240).
+    pub(crate) late_calls: SpanSet,
     /// Parameter names of each runtime function by the span of its name, so
     /// a call keeps its arguments by position (#225).
     pub(crate) parameter_names: SpanMap<std::sync::Arc<[String]>>,
