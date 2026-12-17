@@ -4801,13 +4801,13 @@ impl Lower<'_> {
                     write!(place, ".f{slot}").unwrap();
                     cur_ty = spec[slot].1.clone();
                 }
+                let op = self.checked.globals.assignment_op(n, op);
                 if op == "=" {
                     return format!("{place}={};", self.native_val(rhs, &cur_ty));
                 }
                 let NativeTy::Scalar(ty) = cur_ty else {
                     unreachable!("checked compound assign on scalar")
                 };
-                let op = self.checked.globals.assignment_op(n, op);
                 let op = op.strip_suffix('=').unwrap_or(op);
                 if self.scalar(rhs) == Some(ty)
                     && let Some(next) = scalar_op(ty, op, "old", "rhs", n.span)
