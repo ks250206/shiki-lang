@@ -38,6 +38,7 @@
 [ガイド](../docs/src/content/docs/guide/standard.md)のコードと結果をガイド試験で照合する。[インタプリタ試験](../crates/shiki-interpreter/tests/standard.rs)は SHA-2 と UUIDv7 の既知の値、異常入力、負の中間値、非正規化数、型の混同と権限の不備を検査する。[CLI 試験](../crates/shiki-cli/tests/portable_standard.rs)は環境変数の許可と未設定を区別し、純粋な計算を 3 ターゲットで照合する。
 
 ```sh
-cargo test --locked -p shiki-interpreter --test standard --test guide
+cargo test --locked -p shiki-interpreter --test suite standard::
+cargo test --locked -p shiki-interpreter --test guide
 cargo test --locked -p shiki-cli --test portable_standard -- --include-ignored
 ```

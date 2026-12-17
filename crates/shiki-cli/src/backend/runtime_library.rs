@@ -1,13 +1,21 @@
-//! The optimized runtime library that full-runtime programs link (ADR 0220),
-//! one for each set of Cargo features (ADR 0230).
+//! Cached compiled artifacts for AOT builds (ADR 0220):
 //!
-//! This is the only compiled code that a build takes from the cache. A
-//! library is used only from a directory chain that the user alone owns and
-//! can write, and only while its bytes match the SHA-256 recorded when it
-//! was built; the build then links its own copy of those bytes. Any other
-//! state, a missing toolchain or a failed build leaves the caller with its
-//! single-crate build: the cache never fails a build.
-use super::{RUSTC_FLAGS, native_cache};
+//! - `runtime-v1`: the optimized `shiki_runtime` library that full-runtime
+//!   programs link, one for each set of Cargo features (ADR 0230). It is used
+//!   only from a directory chain that the user alone owns and can write, and
+//!   only while its bytes, and those of its dependencies' libraries, match the
+//!   SHA-256 recorded when it was built; the build links its own copy.
+//! - `cargo-v1`: a shared Cargo `--target-dir` for the dependency-backed
+//!   builds that link no library (the direct path, `--target mir`, or before a
+//!   library can be used), so third-party crates are compiled once per
+//!   toolchain/target/lockfile.
+//!   It is used only under a `0700` user-owned directory chain and an exclusive
+//!   lock, and the finished binary is copied to the caller's private directory
+//!   before the lock is released.
+//!
+//! Any untrusted state, missing toolchain or cache error leaves the caller with
+//! an isolated build: the cache never fails a build.
+use super::{ABI_VERSION, RUSTC_FLAGS, native_cache};
 use sha2::{Digest, Sha256};
 use std::{
     fmt::Write as _,
@@ -35,6 +43,8 @@ const FLAGS: [&str; 2] = ["-Copt-level=2", "-Coverflow-checks=on"];
 const RETRY: Duration = Duration::from_secs(24 * 60 * 60);
 /// The libraries kept for other Shiki versions, toolchains and targets.
 const KEEP: usize = 8;
+/// Shared Cargo dependency caches kept across toolchains and targets.
+const KEEP_CARGO: usize = 4;
 
 pub(super) struct Library {
     /// `<cache>/runtime-v1`.
@@ -404,6 +414,171 @@ impl Library {
             let _ = fs::remove_file(path.with_extension(UNLINKED));
         }
     }
+}
+
+/// Shared Cargo `--target-dir` for dependency-backed runtime builds, reusing
+/// compiled third-party crates across invocations while copying each finished
+/// binary into the caller's private temp directory under an exclusive lock.
+/// Falls back to `None` whenever caching is disabled, untrusted, or lockless.
+pub(super) struct CargoCache {
+    root: PathBuf,
+    entry: PathBuf,
+    _lock: fs::File,
+}
+
+impl CargoCache {
+    pub(super) fn acquire(triple: &'static str) -> Option<Self> {
+        let root = native_cache::base_directory()?.join("cargo-v1");
+        let mut digest = Sha256::new();
+        cargo_toolchain(&mut digest, triple)?;
+        for part in [
+            b"cargo-v1".as_slice(),
+            include_bytes!("../../runtime/Cargo.toml"),
+            include_bytes!("../../runtime/Cargo.lock"),
+        ] {
+            digest.update((part.len() as u64).to_le_bytes());
+            digest.update(part);
+        }
+        // Keep the directory name compact (96 bits of SHA-256) so deeply nested
+        // Cargo build paths stay well below Windows MAX_PATH.
+        let full = format!("{:x}", digest.finalize());
+        let key = &full[..24];
+        create_private(&root)?;
+        if !private(&root) {
+            return None;
+        }
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join(format!("{key}.lock")))
+            .ok()?;
+        // Wait for any concurrent Cargo build on this key; without locks we
+        // fall back to an isolated target-dir so parallel builds never collide.
+        lock.lock().ok()?;
+        let entry = root.join(key);
+        let target_dir = entry.join("target");
+        // When `root` is private, repair any existing entry that lost privacy
+        // (e.g., relaxed permissions or a stray symlink/file).
+        if let Ok(info) = fs::symlink_metadata(&entry)
+            && (!private(&entry)
+                || (fs::symlink_metadata(&target_dir).is_ok() && !private(&target_dir)))
+        {
+            if info.is_dir() {
+                fs::remove_dir_all(&entry).ok()?;
+            } else {
+                fs::remove_file(&entry).ok()?;
+            }
+        }
+        create_private(&entry)?;
+        if !private(&entry) {
+            return None;
+        }
+        create_private(&target_dir)?;
+        if !private(&target_dir) {
+            return None;
+        }
+        // Record last-use time so `prune` evicts the least-recently-used entry.
+        let _ = fs::write(entry.join(".used"), b"");
+        Some(Self {
+            root,
+            entry,
+            _lock: lock,
+        })
+    }
+
+    pub(super) fn target_dir(&self) -> PathBuf {
+        self.entry.join("target")
+    }
+
+    pub(super) fn prune(&self) {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return;
+        };
+        let now = SystemTime::now();
+        let mut built = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path == self.entry {
+                continue;
+            }
+            let Ok(info) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if info.is_dir() {
+                let last_used = fs::symlink_metadata(path.join(".used"))
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .or_else(|| info.modified().ok())
+                    .unwrap_or(now);
+                built.push((last_used, path));
+            }
+        }
+        built.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        for (_, path) in built.into_iter().skip(KEEP_CARGO.saturating_sub(1)) {
+            let lock_path = path.with_extension("lock");
+            let Ok(lock) = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock_path)
+            else {
+                continue;
+            };
+            if lock.try_lock().is_err() {
+                continue;
+            }
+            // Hold `lock` across deletion, and leave the tiny `.lock` file in
+            // place so concurrent waiters never lock an unlinked inode.
+            let _ = fs::remove_dir_all(&path);
+            drop(lock);
+        }
+    }
+}
+
+/// Hash the toolchain and compiler-affecting environment for `cargo-v1`.
+/// Deliberately omits `PATH` (Cargo fingerprints compiler/linker inputs itself)
+/// so differing terminal vs. IDE `PATH` values do not churn large target dirs.
+fn cargo_toolchain(digest: &mut Sha256, target: &str) -> Option<()> {
+    let version = Command::new("rustc").arg("-vV").output().ok()?;
+    if !version.status.success() {
+        return None;
+    }
+    let mut add = |bytes: &[u8]| {
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
+    };
+    add(env!("CARGO_PKG_VERSION").as_bytes());
+    add(&ABI_VERSION.to_le_bytes());
+    add(target.as_bytes());
+    for arg in RUSTC_FLAGS {
+        add(arg.as_bytes());
+    }
+    add(&version.stdout);
+    for name in [
+        "RUSTUP_TOOLCHAIN",
+        "RUSTUP_HOME",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "RUSTC_BOOTSTRAP",
+        "CC",
+        "CXX",
+        "AR",
+        "SDKROOT",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "LIB",
+        "LIBRARY_PATH",
+        "LD_LIBRARY_PATH",
+        "GCC_EXEC_PREFIX",
+        "COMPILER_PATH",
+        "SOURCE_DATE_EPOCH",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            add(name.as_bytes());
+            add(value.as_encoded_bytes());
+        }
+    }
+    Some(())
 }
 
 /// Create the directory and its missing parents, private to the user.

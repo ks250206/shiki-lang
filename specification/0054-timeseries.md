@@ -43,6 +43,7 @@ Python は OS の利用者権限で動く。Shiki のファイル権限やサイ
 [時系列試験](../crates/shiki-interpreter/tests/timeseries.rs) は時差を含む時刻、整列、欠損、校正、平滑化、単位・周期の不一致、非有限値とオーバーフローを検査する。[CLI 試験](../crates/shiki-cli/tests/hdf5.rs) はコマンドの許可、実ファイルの往復、h5py で独立に作ったファイルの取り込み、不正な形式と上書きの拒否を確認する。後者はガイドの仮想環境を使う。
 
 ```sh
-cargo test --locked -p shiki-interpreter --test timeseries --test guide
+cargo test --locked -p shiki-interpreter --test suite timeseries::
+cargo test --locked -p shiki-interpreter --test guide
 SHIKI_PYTHON="$PWD/.venv/bin/python" cargo test --locked -p shiki-cli --test hdf5 -- --include-ignored
 ```

@@ -159,6 +159,6 @@ Ok([User { id: 7, name: Ada }])
 - 単体試験: MD5（RFC 1321）、HMAC（RFC 4231）、PBKDF2（RFC 7914）、SCRAM（RFC 7677）、時刻の解析と表記、テキストセルの変換、文の承認。
 
 ```sh
-cargo test --locked -p shiki-interpreter --test db --test postgres --test database
+cargo test --locked -p shiki-interpreter --test suite -- db:: postgres:: database::
 cargo test --locked -p shiki-interpreter --lib host::db
 ```
