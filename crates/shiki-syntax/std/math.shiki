@@ -16,6 +16,7 @@ pub fn rad_to_deg(rad: F64) -> F64 {
 }
 
 pub fn clamp(x: F64, low: F64, high: F64) -> Result[F64, String] {
+  if x.is_nan() || low.is_nan() || high.is_nan() { return Err("clamp requires non-NaN arguments") }
   if low > high { return Err("clamp bounds out of order") }
   if x < low { Ok(low) } else if x > high { Ok(high) } else { Ok(x) }
 }
@@ -43,7 +44,7 @@ pub fn is_close(a: F64, b: F64, rel_tol: F64, abs_tol: F64) -> Result[Bool, Stri
 }
 
 pub fn cbrt(x: F64) -> F64 {
-  if x == 0.0 { return 0.0 }
+  if x == 0.0 || !x.is_finite() { return x }
   let sign = if x < 0.0 { -1.0 } else { 1.0 }
   let a = x.abs()
   let mut y = a.pow(1.0 / 3.0)
@@ -65,7 +66,8 @@ pub fn expm1(x: F64) -> Result[F64, String] {
 }
 
 pub fn ln_1p(x: F64) -> Result[F64, String] {
-  if x <= -1.0 { return Err("ln_1p domain error") }
+  if !(x > -1.0) { return Err("ln_1p domain error") }
+  if !x.is_finite() { return Ok(x) }
   if x.abs() < 1e-5 {
     let x2 = x * x
     return Ok(x - 0.5 * x2 + (x2 * x) / 3.0 - (x2 * x2) / 4.0)
@@ -90,7 +92,8 @@ pub fn asinh(x: F64) -> F64 {
 }
 
 pub fn acosh(x: F64) -> Result[F64, String] {
-  if x < 1.0 { return Err("acosh domain error") }
+  if !(x >= 1.0) { return Err("acosh domain error") }
+  if !x.is_finite() { return Ok(x) }
   if x > 1e8 {
     return Ok(x.ln() + ln2())
   }
@@ -98,7 +101,7 @@ pub fn acosh(x: F64) -> Result[F64, String] {
 }
 
 pub fn atanh(x: F64) -> Result[F64, String] {
-  if x <= -1.0 || x >= 1.0 { return Err("atanh domain error") }
+  if !(x > -1.0 && x < 1.0) { return Err("atanh domain error") }
   if x.abs() < 1e-4 {
     let x2 = x * x
     return Ok(x + (x * x2) / 3.0 + (x * x2 * x2) / 5.0)
@@ -161,6 +164,7 @@ fn is_pole(x: F64) -> Bool { x <= 0.0 && x == x.floor() }
 pub fn lgamma(x: F64) -> Result[F64, String] {
   if x.is_nan() { return Err("lgamma of NaN") }
   if is_pole(x) { return Err("lgamma pole at a non-positive integer") }
+  if !x.is_finite() { return Ok(x) }
   if x == 1.0 || x == 2.0 { return Ok(0.0) }
   if x < 0.5 {
     // Reflection formula: Gamma(x) * Gamma(1-x) = pi / sin(pi*x)
@@ -239,19 +243,48 @@ pub fn beta(a: F64, b: F64) -> Result[F64, String] {
   Ok(lb.exp())
 }
 
-// Error function via Abramowitz & Stegun 7.1.26 (max error ~1.5e-7).
+// Maclaurin series for erf(a) with 0 <= a < 2 (exact at 0, ~1e-15 accuracy).
+fn erf_series(a: F64) -> F64 {
+  let mut term = a
+  let mut total = a
+  let a2 = a * a
+  for k in 1..<50 {
+    term = -term * a2 / k.to_f64()
+    let add = term / (2 * k + 1).to_f64()
+    total += add
+    if add.abs() <= 1e-17 * total.abs() { break }
+  }
+  total * 1.1283791670955126
+}
+
+// Laplace continued fraction for erfc(a) with a >= 2 (no 1 - erf cancellation).
+fn erfc_cf(a: F64) -> F64 {
+  if a > 27.3 { return 0.0 }
+  let mut f = 0.0
+  let mut k = 60
+  while k >= 1 {
+    f = (0.5 * k.to_f64()) / (a + f)
+    k -= 1
+  }
+  (-(a * a)).exp() / (1.772453850905516 * (a + f))
+}
+
 pub fn erf(x: F64) -> F64 {
+  if x.is_nan() || x == 0.0 { return x }
   let sign = if x < 0.0 { -1.0 } else { 1.0 }
   let a = x.abs()
-  if a > 26.0 { return sign }
-  let t = 1.0 / (1.0 + 0.3275911 * a)
-  let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t
-  let y = 1.0 - poly * (-(a * a)).exp()
+  if a >= 26.0 || !a.is_finite() { return sign }
+  let y = if a < 2.0 { erf_series(a) } else { 1.0 - erfc_cf(a) }
   sign * y
 }
 
 pub fn erfc(x: F64) -> F64 {
-  1.0 - erf(x)
+  if x.is_nan() { return x }
+  if x == 0.0 { return 1.0 }
+  let a = x.abs()
+  if !a.is_finite() { return if x > 0.0 { 0.0 } else { 2.0 } }
+  let c = if a < 2.0 { 1.0 - erf_series(a) } else { erfc_cf(a) }
+  if x < 0.0 { 2.0 - c } else { c }
 }
 
 // Regularized lower incomplete gamma P(a, x) for a > 0, x >= 0.

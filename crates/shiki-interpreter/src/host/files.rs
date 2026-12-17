@@ -574,6 +574,9 @@ impl Files {
     fn replace(&self, name: &str, path: &Path, contents: &[u8], limit: usize) -> Result<()> {
         let denied = || -> Error { format!("permission denied: {name}").into() };
         let modify = self.modify.as_ref().ok_or_else(denied)?;
+        if path.to_str().is_some_and(|s| s.ends_with('/')) {
+            return Err(format!("is a directory: {}", path.display()).into());
+        }
         let file_name = path
             .file_name()
             .ok_or("cannot modify the granted root")?

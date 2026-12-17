@@ -1120,11 +1120,12 @@ pub fn decrease(value: i64, previous: Option<i64>, s: Span) -> Fallible<i64> {
 pub mod cli {
     use super::*;
 
-    /// The site and status of the first `Cli.exit`. The trap it raises
-    /// unwinds the program, running its `defer` blocks, and `fail` then
-    /// exits with the status when that trap ends the program, as the
-    /// interpreter's `run_cli` does.
-    pub static STATUS: std::sync::OnceLock<(Span, u8)> = std::sync::OnceLock::new();
+    /// Recorded `Cli.exit` call sites. Keyed by span so a discarded `Cli.exit`
+    /// inside a cancelled task's `defer` cannot poison a later `Cli.exit` in
+    /// `main`, and the exit code is always parsed from the unwinding diagnostic
+    /// so an invalid-code error at the same helper site is never misread (#314).
+    pub static STATUS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<Span>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
     /// The program's own arguments: those after a leading `--policy FILE`
     /// and one `--`, as `shiki run --target native FILE -- ARG...` passes them.
@@ -1169,7 +1170,10 @@ pub mod cli {
                     let code = u8::try_from(args[0].integer()).map_err(|_| {
                         Diagnostic::new("SHK-R011", span, "exit code must be 0..255")
                     })?;
-                    STATUS.get_or_init(|| (span, code));
+                    STATUS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(span);
                     return Err(Diagnostic::new(
                         "SHK-R011",
                         span,

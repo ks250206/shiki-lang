@@ -196,6 +196,12 @@ fn run(module: &Module, policy: Option<&str>, args: &[String]) -> Fallible<()> {
         .main
         .as_deref()
         .ok_or_else(|| Diagnostic::new("SHK-N001", Span::default(), "missing main function"))?;
+    // Validate the policy file up front so missing or malformed policies fail
+    // with SHK-I005 even when the program uses no host effects (#318).
+    if let Some(path) = policy {
+        shiki_interpreter::Policy::load(path)
+            .map_err(|e| Diagnostic::new("SHK-I005", Span::default(), e))?;
+    }
     let dir = tempfile::tempdir().map_err(io)?;
     let path = dir.path().join("program.mjs");
     // Use a synchronous writer in the temporary CLI runner. A stream's

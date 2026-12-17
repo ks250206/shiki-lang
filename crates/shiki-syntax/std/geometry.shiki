@@ -80,9 +80,15 @@ impl Vec2 {
   }
 
   pub fn normalize(self: Self) -> Result[Self, String] {
-    let n = self.norm()
-    if n == 0.0 { return Err("cannot normalize zero vector") }
-    Ok(self.scale(1.0 / n))
+    if !self.x.is_finite() || !self.y.is_finite() {
+      return Err("cannot normalize non-finite vector")
+    }
+    let scale = self.x.abs().max(self.y.abs())
+    if scale == 0.0 { return Err("cannot normalize zero vector") }
+    let sx = self.x / scale
+    let sy = self.y / scale
+    let sn = (sx * sx + sy * sy).sqrt()
+    Ok(Vec2 { x: sx / sn, y: sy / sn })
   }
 
   pub fn rotate(self: Self, radians: F64) -> Self {
@@ -122,7 +128,13 @@ impl Vec3 {
   }
 
   pub fn norm(self: Self) -> F64 {
-    self.norm_sq().sqrt()
+    if self.x.is_nan() || self.y.is_nan() || self.z.is_nan() { return 0.0 / 0.0 }
+    let scale = self.x.abs().max(self.y.abs()).max(self.z.abs())
+    if scale == 0.0 || !scale.is_finite() { return scale }
+    let sx = self.x / scale
+    let sy = self.y / scale
+    let sz = self.z / scale
+    scale * (sx * sx + sy * sy + sz * sz).sqrt()
   }
 
   pub fn distance(self: Self, other: Self) -> F64 {
@@ -130,9 +142,16 @@ impl Vec3 {
   }
 
   pub fn normalize(self: Self) -> Result[Self, String] {
-    let n = self.norm()
-    if n == 0.0 { return Err("cannot normalize zero vector") }
-    Ok(self.scale(1.0 / n))
+    if !self.x.is_finite() || !self.y.is_finite() || !self.z.is_finite() {
+      return Err("cannot normalize non-finite vector")
+    }
+    let scale = self.x.abs().max(self.y.abs()).max(self.z.abs())
+    if scale == 0.0 { return Err("cannot normalize zero vector") }
+    let sx = self.x / scale
+    let sy = self.y / scale
+    let sz = self.z / scale
+    let sn = (sx * sx + sy * sy + sz * sz).sqrt()
+    Ok(Vec3 { x: sx / sn, y: sy / sn, z: sz / sn })
   }
 }
 
@@ -145,13 +164,28 @@ pub fn quaternion_from_axis_angle(axis: Vec3, radians: F64) -> Result[Quaternion
 
 impl Quaternion {
   pub fn norm(self: Self) -> F64 {
-    (self.w * self.w + self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
+    if self.w.is_nan() || self.x.is_nan() || self.y.is_nan() || self.z.is_nan() { return 0.0 / 0.0 }
+    let scale = self.w.abs().max(self.x.abs()).max(self.y.abs()).max(self.z.abs())
+    if scale == 0.0 || !scale.is_finite() { return scale }
+    let sw = self.w / scale
+    let sx = self.x / scale
+    let sy = self.y / scale
+    let sz = self.z / scale
+    scale * (sw * sw + sx * sx + sy * sy + sz * sz).sqrt()
   }
 
   pub fn normalize(self: Self) -> Result[Self, String] {
-    let n = self.norm()
-    if n == 0.0 { return Err("cannot normalize zero quaternion") }
-    Ok(Quaternion { w: self.w / n, x: self.x / n, y: self.y / n, z: self.z / n })
+    if !self.w.is_finite() || !self.x.is_finite() || !self.y.is_finite() || !self.z.is_finite() {
+      return Err("cannot normalize non-finite quaternion")
+    }
+    let scale = self.w.abs().max(self.x.abs()).max(self.y.abs()).max(self.z.abs())
+    if scale == 0.0 { return Err("cannot normalize zero quaternion") }
+    let sw = self.w / scale
+    let sx = self.x / scale
+    let sy = self.y / scale
+    let sz = self.z / scale
+    let sn = (sw * sw + sx * sx + sy * sy + sz * sz).sqrt()
+    Ok(Quaternion { w: sw / sn, x: sx / sn, y: sy / sn, z: sz / sn })
   }
 
   pub fn conjugate(self: Self) -> Self {

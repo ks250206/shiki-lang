@@ -68,7 +68,7 @@ pub struct TokenBucket {
   refill_per_sec: F64,
   tokens: F64,
   last_ms: Int,
-  invariant capacity > 0.0 && refill_per_sec >= 0.0 && tokens >= 0.0 && tokens <= capacity
+  invariant capacity.is_finite() && capacity > 0.0 && refill_per_sec.is_finite() && refill_per_sec >= 0.0 && tokens.is_finite() && tokens >= 0.0 && tokens <= capacity
 }
 
 pub fn token_bucket(capacity: F64, refill_per_sec: F64, now_ms: Int) -> Result[TokenBucket, String] {
@@ -77,13 +77,13 @@ pub fn token_bucket(capacity: F64, refill_per_sec: F64, now_ms: Int) -> Result[T
 
 impl TokenBucket {
   pub fn available(self: Self, now_ms: Int) -> F64 {
-    let elapsed_ms = if now_ms > self.last_ms { now_ms - self.last_ms } else { 0 }
-    let refilled = self.tokens + (elapsed_ms.to_f64() / 1000.0) * self.refill_per_sec
+    let elapsed_ms = if now_ms > self.last_ms { now_ms.to_f64() - self.last_ms.to_f64() } else { 0.0 }
+    let refilled = self.tokens + (elapsed_ms / 1000.0) * self.refill_per_sec
     if refilled > self.capacity { self.capacity } else { refilled }
   }
 
   pub fn allow(self: Self, cost: F64, now_ms: Int) -> Result[(Bool, Self), String] {
-    if cost < 0.0 { return Err("token cost must be non-negative") }
+    if !cost.is_finite() || cost < 0.0 { return Err("token cost must be finite and non-negative") }
     let avail = self.available(now_ms)
     let next_time = if now_ms > self.last_ms { now_ms } else { self.last_ms }
     if avail >= cost {

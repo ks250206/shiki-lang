@@ -394,7 +394,7 @@ fn derive_diagnostics_are_specific() {
     reject(
         "@derive(Eq, Ord)\nstruct P { x: F64 }\nfn main() {}\n",
         "SHK-T007",
-        "comparing with F64.total_cmp",
+        "comparing with `a.total_cmp(b)`",
     );
     reject(
         "@derive(Eq, Hash)\nstruct P { x: F64 }\nfn main() {}\n",

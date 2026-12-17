@@ -59,11 +59,12 @@ pub struct SimplexSolution {
 // --- 1D Root finding ---
 
 pub fn bisect(f: fn(F64) -> F64, a: F64, b: F64, opts: RootOptions) -> Result[RootResult, String] {
-  if a >= b { return Err("expected bracket a < b") }
+  if !a.is_finite() || !b.is_finite() || !(a < b) { return Err("expected bracket a < b") }
   let mut lo = a
   let mut hi = b
   let mut flo = f(lo)
   let fhi = f(hi)
+  if !flo.is_finite() || !fhi.is_finite() { return Err("objective returned non-finite value") }
   if flo == 0.0 { return RootResult.try_from(lo, flo, 0) }
   if fhi == 0.0 { return RootResult.try_from(hi, fhi, 0) }
   if (flo > 0.0 && fhi > 0.0) || (flo < 0.0 && fhi < 0.0) {
@@ -72,6 +73,7 @@ pub fn bisect(f: fn(F64) -> F64, a: F64, b: F64, opts: RootOptions) -> Result[Ro
   for iter in 1..=opts.max_iter {
     let mid = 0.5 * (lo + hi)
     let fmid = f(mid)
+    if !fmid.is_finite() { return Err("objective returned non-finite value") }
     if fmid == 0.0 || 0.5 * (hi - lo) <= opts.tol {
       return RootResult.try_from(mid, fmid, iter)
     }
@@ -88,11 +90,12 @@ pub fn bisect(f: fn(F64) -> F64, a: F64, b: F64, opts: RootOptions) -> Result[Ro
 
 // Brent's method combining bisection, secant, and inverse quadratic interpolation.
 pub fn brent(f: fn(F64) -> F64, a0: F64, b0: F64, opts: RootOptions) -> Result[RootResult, String] {
-  if a0 >= b0 { return Err("expected bracket a < b") }
+  if !a0.is_finite() || !b0.is_finite() || !(a0 < b0) { return Err("expected bracket a < b") }
   let mut a = a0
   let mut b = b0
   let mut fa = f(a)
   let mut fb = f(b)
+  if !fa.is_finite() || !fb.is_finite() { return Err("objective returned non-finite value") }
   if fa == 0.0 { return RootResult.try_from(a, fa, 0) }
   if fb == 0.0 { return RootResult.try_from(b, fb, 0) }
   if (fa > 0.0 && fb > 0.0) || (fa < 0.0 && fb < 0.0) {
@@ -161,6 +164,7 @@ pub fn brent(f: fn(F64) -> F64, a0: F64, b0: F64, opts: RootOptions) -> Result[R
       b -= tol1
     }
     fb = f(b)
+    if !fb.is_finite() { return Err("objective returned non-finite value") }
   }
   Err("brent did not converge")
 }
@@ -377,7 +381,9 @@ pub fn differential_evolution(f: fn(Array[F64]) -> F64, lower: Array[F64], upper
     return Err("bounds must be nonempty equal-length arrays up to 32 dimensions")
   }
   for j in 0..<d {
-    if lower[j] >= upper[j] { return Err("expected lower[j] < upper[j]") }
+    if !lower[j].is_finite() || !upper[j].is_finite() || !(lower[j] < upper[j]) {
+      return Err("expected finite lower[j] < upper[j]")
+    }
   }
   let np = opts.population
   let init_u = random.uniform(opts.seed, np * d)?
@@ -440,9 +446,15 @@ pub fn simplex(c: Array[F64], a_ub: Array[Array[F64]], b_ub: Array[F64]) -> Resu
   if n == 0 || m == 0 || a_ub.len() != m {
     return Err("invalid linear program dimensions")
   }
+  for j in 0..<n {
+    if !c[j].is_finite() { return Err("simplex requires finite objective coefficients") }
+  }
   for i in 0..<m {
     if a_ub[i].len() != n { return Err("constraint row length mismatch") }
-    if b_ub[i] < 0.0 { return Err("simplex requires non-negative RHS b >= 0") }
+    for j in 0..<n {
+      if !a_ub[i][j].is_finite() { return Err("simplex requires finite constraint coefficients") }
+    }
+    if !b_ub[i].is_finite() || b_ub[i] < 0.0 { return Err("simplex requires finite non-negative RHS b >= 0") }
   }
   let cols = n + m + 1
   let mut tab: Array[F64] = []

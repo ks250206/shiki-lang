@@ -1229,3 +1229,26 @@ fn formatter_handles_implies_unit_structs_raw_slice_await_and_bitor() {
     let raw_and_ops = "async fn g() -> Int effects { Async } {\n  1\n}\n\nasync fn f(a: Int, b: Int) -> Int effects { Async } {\n  let s = r#\"hello\"#[0..<2]\n  let _ = s\n  let x = await (g())\n  let y = a |\n    b\n  x + y\n}\n";
     assert_eq!(format_source(raw_and_ops).unwrap(), raw_and_ops);
 }
+
+#[test]
+fn formatter_multiline_binary_minus_and_or_pattern_mut_consistency_303_400() {
+    // #400: binary subtraction across lines inside parentheses keeps spaces around `-`
+    let bin_sub = "fn f(a: Int, b: Int) -> Int {\n  (a\n    - b)\n}\n";
+    assert_eq!(format_source(bin_sub).unwrap(), bin_sub);
+    // Unary minus after comma or at start of block stays unary
+    let unary_cases = "fn g(a: Int, b: Int) -> (Int, Int) {\n  let _ = (\n    a,\n    -b,\n  )\n  -a\n  (a, -b)\n}\n";
+    assert_eq!(format_source(unary_cases).unwrap(), unary_cases);
+
+    // #303: OR patterns with mismatched `mut` bindings are rejected with SHK-M004
+    for bad in [
+        "fn f(p: (Int, Int)) -> Int { match p { (mut x, 1) | (1, x) => x, _ => 0 } }",
+        "fn f(p: (Int, Int)) -> Int { match p { (x, 1) | (1, mut x) => x, _ => 0 } }",
+    ] {
+        assert_eq!(parse(bad).unwrap_err().code, "SHK-M004", "{bad}");
+    }
+    // Matching mutability across alternatives parses cleanly
+    assert!(
+        parse("fn f(p: (Int, Int)) -> Int { match p { (mut x, 1) | (1, mut x) => { x += 1; x }, _ => 0 } }")
+            .is_ok()
+    );
+}

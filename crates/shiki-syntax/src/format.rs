@@ -295,7 +295,7 @@ pub fn format_source(source: &str) -> Fallible<String> {
         // The level of the line that opened the bracket `word` closes.
         let mut closed = None;
         if matches!(word, "}" | "]" | ")") {
-            if let Some((multiline, inner)) = stack.pop() {
+            if let Some((_, multiline, inner)) = stack.pop() {
                 if multiline && word == "}" {
                     breaks = breaks.max(1);
                 }
@@ -333,7 +333,7 @@ pub fn format_source(source: &str) -> Fallible<String> {
                     ) && !(record && stack.len() == 1 && lead == "invariant"))
                         || continues(code, before),
                 );
-                let base = closed.unwrap_or_else(|| stack.last().map_or(0, |&(_, inner)| inner));
+                let base = closed.unwrap_or_else(|| stack.last().map_or(0, |&(.., inner)| inner));
                 line_indent = base + extra;
                 formatted.push_str(&"  ".repeat(line_indent));
             } else if comment
@@ -345,12 +345,12 @@ pub fn format_source(source: &str) -> Fallible<String> {
             }
         }
         if breaks > 0
-            && let Some((open, _)) = stack.last_mut()
+            && let Some((_, open, _)) = stack.last_mut()
         {
             *open = true;
         }
         if matches!(word, "{" | "(" | "[") {
-            stack.push((false, line_indent + 1));
+            stack.push((word, false, line_indent + 1));
         }
         if !comment {
             binding = word == "@"
@@ -361,8 +361,9 @@ pub fn format_source(source: &str) -> Fallible<String> {
                     .last()
                     .is_some_and(unicode_ident::is_xid_continue);
             after_statement = word == ";";
+            let in_group = stack.last().is_some_and(|&(delim, ..)| delim != "{");
             prefix = matches!(word, "!" | "~")
-                || (matches!(word, "-" | "?") && (unary(code) || breaks > 0));
+                || (matches!(word, "-" | "?") && (unary(code) || (breaks > 0 && !in_group)));
             before = code;
             code = word;
         }

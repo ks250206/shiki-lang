@@ -22,6 +22,7 @@ fn binding(f: &Export<'_>, ty: &Ty, result: bool) -> Fallible<Binding> {
     }
     let (public, rust, wire, release) = match ty {
         Ty::Unit if result => ("void", "u8", "byte", None),
+        Ty::Unit => ("Unit", "u8", "byte", None),
         Ty::Int => ("long", "i64", "long", None),
         Ty::F64 => ("double", "f64", "double", None),
         Ty::Narrow(Dtype::F32) => ("float", "f32", "float", None),
@@ -90,6 +91,11 @@ fn export(
             write!(native, "a{i}: {rust}, ").unwrap();
             write!(delegate, "{wire} a{i}, ").unwrap();
             match t {
+                Ty::Unit => {
+                    codecs.require_prelude();
+                    write!(invoke, "(byte)0, ").unwrap();
+                    writeln!(decode, "let _ = a{i}; let a{i} = ();").unwrap();
+                }
                 Ty::Bool => {
                     write!(invoke, "a{i} ? (byte)1 : (byte)0, ").unwrap();
                     writeln!(decode, "let a{i} = match a{i} {{ 0 => false, 1 => true, _ => return Err(\"invalid Bool\".into()) }};").unwrap();

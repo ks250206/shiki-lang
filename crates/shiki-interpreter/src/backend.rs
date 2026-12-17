@@ -1046,9 +1046,15 @@ fn method_task(v:V,n:&str,mut a:Vec<V>,d:usize)->portable::Job<'static>{{
 fn fail(d: Diagnostic) -> ! {
     release_files();
     // `Cli.exit` unwound the program (ADR 0209).
-    if let Some(&(site, code)) = cli::STATUS.get()
-        && d.code == "SHK-R011"
-        && d.span == site
+    if d.code == "SHK-R011"
+        && cli::STATUS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&d.span)
+        && let Some(code) = d
+            .message
+            .strip_prefix("CLI requested exit ")
+            .and_then(|s| s.parse::<u8>().ok())
     {
         std::process::exit(i32::from(code))
     }
@@ -1900,8 +1906,14 @@ impl Lower<'_> {
     ) -> HashMap<Span, NativeTy> {
         let mut candidates = HashMap::new();
         let mut captured = HashSet::new();
-        let collect_pat = |p: &Pattern, out: &mut HashMap<Span, NativeTy>| {
-            fn walk_pat(this: &Lower<'_>, p: &Pattern, out: &mut HashMap<Span, NativeTy>) {
+        let mut or_bindings = HashSet::new();
+        let mut collect_pat = |p: &Pattern, out: &mut HashMap<Span, NativeTy>| {
+            fn walk_pat(
+                this: &Lower<'_>,
+                p: &Pattern,
+                out: &mut HashMap<Span, NativeTy>,
+                or_bindings: &mut HashSet<Span>,
+            ) {
                 match &p.kind {
                     PatKind::Bind(n) => {
                         if let Some(ty) = this.native_ty_at(n.span) {
@@ -1912,28 +1924,36 @@ impl Lower<'_> {
                         if let Some(ty) = this.native_ty_at(n.span) {
                             out.insert(n.span, ty);
                         }
-                        walk_pat(this, inner, out);
+                        walk_pat(this, inner, out, or_bindings);
                     }
                     PatKind::Variant(_, ps) => {
                         for sub in ps {
-                            walk_pat(this, sub, out);
+                            walk_pat(this, sub, out, or_bindings);
                         }
                     }
                     PatKind::Struct(_, fields, _) => {
                         for (_, sub) in fields {
-                            walk_pat(this, sub, out);
+                            walk_pat(this, sub, out, or_bindings);
                         }
                     }
                     PatKind::Slice(prefix, rest, suffix) => {
                         for sub in prefix.iter().chain(suffix).chain(rest.as_deref()) {
-                            walk_pat(this, sub, out);
+                            walk_pat(this, sub, out, or_bindings);
                         }
                     }
-                    // Skip `Or` alternatives so all branches produce uniform tuple types.
-                    PatKind::Or(_) | PatKind::Wild | PatKind::Lit(_) | PatKind::Range(..) => {}
+                    // Skip `Or` alternatives so all branches produce uniform tuple types,
+                    // and record their binding spans so desugared `mut` rebinds stay boxed too.
+                    PatKind::Or(alts) => {
+                        for alt in alts {
+                            for n in alt.bindings() {
+                                or_bindings.insert(n.span);
+                            }
+                        }
+                    }
+                    PatKind::Wild | PatKind::Lit(_) | PatKind::Range(..) => {}
                 }
             }
-            walk_pat(self, p, out);
+            walk_pat(self, p, out, &mut or_bindings);
         };
         for n in params {
             if let Some(ty) = self.native_ty_at(n.span) {
@@ -2002,7 +2022,11 @@ impl Lower<'_> {
             }
             false
         });
-        candidates.retain(|span, _| self.nodes.get(span) == Some(&1) && !captured.contains(span));
+        candidates.retain(|span, _| {
+            self.nodes.get(span) == Some(&1)
+                && !captured.contains(span)
+                && !or_bindings.contains(span)
+        });
         candidates
     }
 

@@ -698,8 +698,8 @@ function adLeaves(v, visit) {
 function adRebuild(v, span, replace) {
   if (v?.tag === "@tuple") return variant("@tuple", v.fields.map(item => adRebuild(item, span, replace)), span);
   if (v?.name !== undefined && v.fields !== undefined) {
-    const out = {};
-    for (const key in v.fields) out[key] = undefined;
+    const out = Object.create(null);
+    for (const key of Object.keys(v.fields)) out[key] = undefined;
     for (const key of adFieldNames(v.fields)) out[key] = adRebuild(v.fields[key], span, replace);
     return record(v.name, out, span);
   }
@@ -843,8 +843,11 @@ function adEncodable(v, found) {
     return items.some((x, i) => x !== v[i]) ? Object.assign(items, { [depth]: v[depth] }) : v;
   }
   if (v.fields !== undefined && typeof v.fields === "object") {
-    const fields = Array.isArray(v.fields) ? v.fields.map(x => adEncodable(x, found)) : {};
-    if (!Array.isArray(v.fields)) for (const key in v.fields) fields[key] = adEncodable(v.fields[key], found);
+    const fields = Array.isArray(v.fields)
+      ? v.fields.map(x => adEncodable(x, found))
+      : Object.create(null);
+    if (!Array.isArray(v.fields))
+      for (const key of Object.keys(v.fields)) fields[key] = adEncodable(v.fields[key], found);
     return { ...v, fields };
   }
   return v;

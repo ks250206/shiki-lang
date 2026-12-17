@@ -1117,21 +1117,27 @@ impl<'a> Globals<'a> {
                     format!("'{field}' has type {ty}")
                 };
                 let floating = {
-                    let mut found = false;
+                    let mut found = None;
                     ty.substitute(&mut |t| {
-                        found |= matches!(t, Ty::F64 | Ty::Narrow(_));
+                        if found.is_none() && matches!(t, Ty::F64 | Ty::Narrow(_)) {
+                            found = Some(t.to_string());
+                        }
                         None
                     });
                     found
                 };
-                let message = if floating && n.text == "Ord" {
+                let message = if let Some(fl) = &floating
+                    && n.text == "Ord"
+                {
                     format!(
-                        "cannot derive Ord for {}: {field}, and F64 has no total order; implement Ord by hand, comparing with F64.total_cmp",
+                        "cannot derive Ord for {}: {field}, and {fl} has no total order; implement Ord by hand, comparing with `a.total_cmp(b)`",
                         display_name(target),
                     )
-                } else if floating && n.text == "Hash" {
+                } else if let Some(fl) = &floating
+                    && n.text == "Hash"
+                {
                     format!(
-                        "cannot derive Hash for {}: {field}, and F64 has no hash consistent with ==; store an Int or String key (such as a fixed-point value) instead",
+                        "cannot derive Hash for {}: {field}, and {fl} has no hash consistent with ==; store an Int or String key (such as a fixed-point value) instead",
                         display_name(target),
                     )
                 } else {
