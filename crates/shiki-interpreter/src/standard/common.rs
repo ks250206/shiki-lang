@@ -18,8 +18,8 @@ pub(super) fn int(n: i64) -> V {
 
 pub(super) fn result(value: Data<V>, span: Span) -> Fallible<V> {
     match value {
-        Ok(v) => V::variant("Ok", vec![v], span),
-        Err(e) => V::variant("Err", vec![string(e)], span),
+        Ok(v) => V::wrap("Ok", v, span),
+        Err(e) => V::wrap("Err", string(e), span),
     }
 }
 

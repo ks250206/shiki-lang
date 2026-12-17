@@ -9,10 +9,82 @@ use std::{
 };
 
 const UNIT: Value = Value::Lit(Literal::Unit);
+
+/// The lookups and updates of a map: `get`, `get_or`, `contains_key`,
+/// `insert`, `remove`, `update` and `upsert`. An update changes the map in
+/// place unless another value shares it (ADR 0105), and `upsert` finds
+/// the key once.
+fn map_access<M: Operations>(
+    vm: &mut M,
+    base: Value,
+    op: &str,
+    mut args: Vec<Value>,
+    span: Span,
+) -> Result<Value, M::Error> {
+    let Value::Map(m, _) = &base else {
+        unreachable!("checked map")
+    };
+    Ok(match op {
+        "get" => match m.get(&Key::into_key(args.pop().unwrap())) {
+            Some(v) => Value::wrap("Some", v.clone(), span)?,
+            None => Value::none(),
+        },
+        "get_or" => {
+            let default = args.pop().unwrap();
+            m.get(&Key::into_key(args.pop().unwrap()))
+                .cloned()
+                .unwrap_or(default)
+        }
+        "contains_key" => {
+            let key = Key::into_key(args.pop().unwrap());
+            Value::Lit(Literal::Bool(m.contains_key(&key)))
+        }
+        "insert" => {
+            let mut out = base;
+            let val = args.pop().unwrap();
+            let key = args.pop().unwrap();
+            out.map_insert_in_place(key, val, span)?;
+            out
+        }
+        "remove" => {
+            let mut out = base;
+            out.map_remove_in_place(args.pop().unwrap(), span)?;
+            out
+        }
+        _ => {
+            let f = args.pop().unwrap();
+            let default = (op == "upsert").then(|| args.pop().unwrap());
+            let key = Key::into_key(args.pop().unwrap());
+            let mut out = base;
+            let Value::Map(map, depth) = &mut out else {
+                unreachable!("checked map")
+            };
+            // `update` of a missing key returns the map unchanged, and
+            // still shared.
+            if default.is_none() && !map.contains_key(&key) {
+                return Ok(out);
+            }
+            let value = match Arc::make_mut(map).entry(key) {
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    let value = vm.apply(&f, vec![slot.get().clone()], span)?;
+                    *depth = (*depth).max(Value::depth(std::iter::once(&value), span)?);
+                    slot.insert(value);
+                    return Ok(out);
+                }
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(default.expect("upsert of a missing key"))
+                }
+            };
+            *depth = (*depth).max(Value::depth(std::iter::once(&*value), span)?);
+            out
+        }
+    })
+}
+
 pub(super) fn optional(value: Option<Value>, span: Span) -> Result<Value, Diagnostic> {
     match value {
-        Some(v) => Value::variant("Some", vec![v], span),
-        None => Value::variant("None", vec![], span),
+        Some(v) => Value::wrap("Some", v, span),
+        None => Ok(Value::none()),
     }
 }
 
@@ -1278,6 +1350,25 @@ pub trait Operations: Sized {
         if crate::hooks::is_hook(op) {
             return crate::hooks::builtin(self, base, op, args, span);
         }
+        // So do map lookups and updates, the string methods and the text of
+        // a character or an integer, which collection and text loops call on
+        // every step.
+        match (&base, op) {
+            (
+                Value::Map(..),
+                "get" | "get_or" | "contains_key" | "insert" | "remove" | "update" | "upsert",
+            ) => return map_access(self, base, op, args, span),
+            (Value::Lit(Literal::String(s)), _) => {
+                return Ok(string_method(s, op, &args, span)?);
+            }
+            (Value::Lit(Literal::Char(c)), "to_string") => {
+                return Ok(Value::Lit(Literal::String((*c).into())));
+            }
+            (Value::Lit(Literal::Int(n)), "to_string") => {
+                return Ok(Value::Lit(Literal::String(n.to_string().into())));
+            }
+            _ => {}
+        }
         Ok(match (&base, op) {
             // A struct without a field of that name is a gradient input (ADR 0165).
             (Value::Record(_, fields, _), _) if fields.contains_key(op) => {
@@ -2252,26 +2343,6 @@ pub trait Operations: Sized {
                 }))
             }
             (Value::Set(a), "to_array") => Value::array(a.iter().map(Key::value).collect(), span)?,
-            (Value::Map(m, _), "get_or") => {
-                let default = args.pop().unwrap();
-                m.get(&Key::into_key(args.pop().unwrap()))
-                    .cloned()
-                    .unwrap_or(default)
-            }
-            (Value::Map(m, _), "update" | "upsert") => {
-                let f = args.pop().unwrap();
-                let default = (op == "upsert").then(|| args.pop().unwrap());
-                let key = args.pop().unwrap();
-                let current = m.get(&Key::from_value(&key)).cloned();
-                let value = match (current, default) {
-                    (Some(v), _) => self.apply(&f, vec![v], span)?,
-                    (None, Some(d)) => d,
-                    (None, None) => return Ok(base),
-                };
-                let mut out = base;
-                out.map_insert_in_place(key, value, span)?;
-                out
-            }
             (Value::Map(..), "merge") => {
                 let Value::Map(other, other_depth) = args.pop().unwrap() else {
                     unreachable!("checked map")
@@ -2304,29 +2375,6 @@ pub trait Operations: Sized {
             }
             (Value::Map(m, _), "contains_value") => {
                 Value::Lit(Literal::Bool(m.values().any(|v| v == &args[0])))
-            }
-            (Value::Map(m, _), "contains_key") => {
-                let key = Key::into_key(args.pop().unwrap());
-                Value::Lit(Literal::Bool(m.contains_key(&key)))
-            }
-            (Value::Map(m, _), "get") => {
-                let key = Key::into_key(args.pop().unwrap());
-                match m.get(&key) {
-                    Some(v) => Value::variant("Some", vec![v.clone()], span)?,
-                    None => Value::variant("None", vec![], span)?,
-                }
-            }
-            (Value::Map(..), "insert" | "remove") => {
-                let mut out = base;
-                if op == "insert" {
-                    let val = args.pop().unwrap();
-                    let key = args.pop().unwrap();
-                    out.map_insert_in_place(key, val, span)?;
-                } else {
-                    let key = args.pop().unwrap();
-                    out.map_remove_in_place(key, span)?;
-                }
-                out
             }
             (Value::Set(s), "contains") => {
                 let key = Key::into_key(args.pop().unwrap());

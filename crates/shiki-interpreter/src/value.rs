@@ -591,7 +591,7 @@ impl<'a> Step<'a> {
 
 // Only types with total equality are accepted by Ty::check_key. A value
 // of a nominal type implementing Hash (ADR 0104) is a structural key.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Key {
     Int(i64),
     Fixed(Box<shiki_syntax::Fixed>),
@@ -601,7 +601,93 @@ pub enum Key {
     Data(Box<crate::hooks::Data>),
 }
 
+/// Keys of different kinds order by kind, in declaration order, and keys
+/// of one kind by value. Every lookup in a `Map` or `Set` compares its key
+/// with a dozen or more stored keys, so two strings or two integers are
+/// compared inline, and strings without a `memcmp` call.
+impl Ord for Key {
+    #[inline(always)]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::String(a), Self::String(b)) => compare_bytes(a.as_bytes(), b.as_bytes()),
+            (Self::Int(a), Self::Int(b)) => a.cmp(b),
+            _ => self.cmp_other(other),
+        }
+    }
+}
+
+impl PartialOrd for Key {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The order of `str`: bytes compared lexicographically, then lengths.
+/// Short strings, which keys usually are, are compared eight and four
+/// bytes at a time as big-endian words.
+#[inline(always)]
+fn compare_bytes(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    #[inline(never)]
+    fn long(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+        a.cmp(b)
+    }
+    let n = a.len().min(b.len());
+    if n > 64 {
+        return long(a, b);
+    }
+    let (mut x, mut y) = (&a[..n], &b[..n]);
+    while let (Some((p, rest_x)), Some((q, rest_y))) =
+        (x.split_first_chunk::<8>(), y.split_first_chunk::<8>())
+    {
+        let (p, q) = (u64::from_be_bytes(*p), u64::from_be_bytes(*q));
+        if p != q {
+            return p.cmp(&q);
+        }
+        (x, y) = (rest_x, rest_y);
+    }
+    if let (Some((p, rest_x)), Some((q, rest_y))) =
+        (x.split_first_chunk::<4>(), y.split_first_chunk::<4>())
+    {
+        let (p, q) = (u32::from_be_bytes(*p), u32::from_be_bytes(*q));
+        if p != q {
+            return p.cmp(&q);
+        }
+        (x, y) = (rest_x, rest_y);
+    }
+    for (p, q) in x.iter().zip(y) {
+        if p != q {
+            return p.cmp(q);
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
 impl Key {
+    /// [`Ord::cmp`] of the keys that are not both strings or both integers.
+    #[inline(never)]
+    fn cmp_other(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Fixed(a), Self::Fixed(b)) => a.cmp(b),
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+            (Self::Char(a), Self::Char(b)) => a.cmp(b),
+            (Self::Data(a), Self::Data(b)) => a.cmp(b),
+            _ => self.kind().cmp(&other.kind()),
+        }
+    }
+
+    /// The position of the key's kind in the order of keys.
+    fn kind(&self) -> u8 {
+        match self {
+            Self::Int(_) => 0,
+            Self::Fixed(_) => 1,
+            Self::Bool(_) => 2,
+            Self::Char(_) => 3,
+            Self::String(_) => 4,
+            Self::Data(_) => 5,
+        }
+    }
+
     pub fn from_value(value: &Value) -> Self {
         match value {
             Value::Lit(Literal::Int(n)) => Self::Int(*n),
@@ -1807,6 +1893,23 @@ impl Value {
         let depth = Self::depth(values.iter(), span)?;
         let fields = Fields::from_parts(layout.names.clone(), values);
         Ok(Self::Record(layout.name.clone(), Arc::new(fields), depth))
+    }
+
+    /// `Some(value)`, `Ok(value)` or another variant of one value with a
+    /// static tag, in one allocation: the results of map lookups, string
+    /// slices and decoders are built this way.
+    pub fn wrap(tag: &'static str, value: Value, span: Span) -> Fallible<Self> {
+        let depth = Self::depth(std::iter::once(&value), span)?;
+        Ok(Self::Variant(
+            Tag::from_static(tag),
+            Arc::new([value]),
+            depth,
+        ))
+    }
+
+    /// `None`, without allocating.
+    pub fn none() -> Self {
+        Self::Variant(Tag::from_static("None"), no_fields(), 1)
     }
 
     /// A variant with a resolved tag (ADR 0229).

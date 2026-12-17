@@ -329,3 +329,66 @@ fn main() {
 "#,
     );
 }
+
+#[test]
+fn map_key_order_lookups_and_updates_edge_cases() {
+    verify(
+        r#"
+fn main() {
+  // String keys compare word by word: shared prefixes that end before,
+  // at and after 4, 8 and 64 bytes, prefixes of other keys, the empty
+  // key and multi-byte characters keep the order of `String`.
+  let long = "k".repeat(70)
+  let keys = ["", "a", "ab", "abc", "abcd", "abcde", "abcdefg", "abcdefgh", "abcdefghi",
+    "abcdefgh0", "abcdefgg", "abcdefghijklmnop", "abcdefghijklmnoq", "abcdefghijklmnopq",
+    "z", "é", "日本", "日", "Z", "abcdefgh\u{0}", long, long + "a", long + "\u{0}", "k" + long]
+  let mut m: Map[String, Int] = Map.new()
+  let mut s: Set[String] = Set.new()
+  for i in 0..<keys.len() {
+    m = m.insert(keys[i], i)
+    s = s.insert(keys[i])
+  }
+  let sorted = keys.sorted()
+  assert m.keys().collect() == sorted
+  assert s.to_array() == sorted
+  for i in 0..<keys.len() {
+    assert m.get(keys[i]) == Some(i)
+    assert m.contains_key(keys[i])
+  }
+  assert m.get("abcdefgh1").is_none() && !m.contains_key(long + "b")
+  assert m.get_or("missing", -1) == -1
+
+  // Integer keys, negative ones included, keep their numeric order.
+  let mut ints: Map[Int, String] = Map.new()
+  for k in [3, -1, 0, -9223372036854775807, 9223372036854775807, 42] {
+    ints = ints.insert(k, k.to_string())
+  }
+  assert ints.keys().collect() == [-9223372036854775807, -1, 0, 3, 42, 9223372036854775807]
+  assert ints.get(-1) == Some("-1")
+
+  // `upsert` finds the key once; `update` of a missing key keeps the map.
+  let before = m
+  let mut counts: Map[String, Int] = Map.new()
+  for w in "b a b c b a".split(" ") {
+    counts = counts.upsert(w, 1, fn(c: Int) { c + 1 })
+  }
+  assert counts.entries().collect() == [("a", 2), ("b", 3), ("c", 1)]
+  counts = counts.update("a", fn(c: Int) { c * 10 })
+  counts = counts.update("zz", fn(c: Int) { c * 10 })
+  assert counts.entries().collect() == [("a", 20), ("b", 3), ("c", 1)]
+  let snapshot = counts
+  counts = counts.upsert("b", 0, fn(c: Int) { c - 1 }).remove("c")
+  assert snapshot.get("b") == Some(3) && snapshot.contains_key("c")
+  assert counts.entries().collect() == [("a", 20), ("b", 2)]
+  assert before == m && before.len() == keys.len()
+  let nested: Map[String, Array[Int]] = Map.new().upsert("x", [1], fn(xs: Array[Int]) { xs })
+  assert nested.update("x", fn(xs: Array[Int]) { xs.push(2) }).get("x") == Some([1, 2])
+
+  // The text of characters, integers and strings.
+  assert 'é'.to_string() == "é" && 'a'.to_string() + 'b'.to_string() == "ab"
+  assert (-12).to_string() == "-12" && 0.to_string() == "0"
+  assert "日本".to_string() == "日本"
+}
+"#,
+    );
+}
