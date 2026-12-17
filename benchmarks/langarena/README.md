@@ -25,7 +25,7 @@ does not match. The runner reads the configuration through `policy.json`, which
 allows reading this directory only.
 
 `run.js` is sized for about a second per benchmark in compiled languages. In
-Shiki today many benchmarks take minutes on it (see [Status](#status)).
+Shiki many benchmarks take tens of seconds on it (see [Status](#status)).
 
 ## Layout
 
@@ -57,29 +57,70 @@ Shiki today many benchmarks take minutes on it (see [Status](#status)).
 ## Status
 
 All 50 benchmarks match the `test.js` checksums in the interpreter and in the
-native build (2026-12-16, about 5 s and 0.5 s of measured time; the native
-build took 13 s before ADR 0230 and 0231 and 1.2 s before ADR 0233). With `run.js`,
-the interpreter finished 20 benchmarks within 300 s each on a shared, loaded
-4-core machine (seconds of measured time):
+native build (2026-12-17: about 2.3 s and 0.5 s of measured time, against 5 s
+and 13 s before the fixes listed under [Findings](#findings)).
 
-| Benchmark | s | Benchmark | s |
-| --- | ---: | --- | ---: |
-| Base64::Encode | 6.3 | Sort::Quick | 162.7 |
-| Base64::Decode | 2.4 | Sort::Merge | 146.3 |
-| Json::Generate | 3.2 | Sort::Self | 1.2 |
-| Json::ParseMapping | 7.0 | Graph::AStar | 158.5 |
-| Etc::Sieve | 236.0 | Calculator::Interpreter | 171.1 |
-| Etc::CacheSimulation | 79.9 | CLBG::Mandelbrot | 211.5 |
-| Etc::Words | 39.0 | Compress::BWTEncode | 172.0 |
-| Etc::LogParser | 6.7 | Compress::BWTDecode | 30.5 |
-| Template::Regex | 50.0 | Compress::LZWEncode | 41.8 |
-| Distance::Jaro | 64.8 | Distance::NGram | 116.1 |
+With `run.js`, each benchmark ran on its own with a 300 s limit on a 4-core
+machine. The native build finished all 50 with matching checksums (1,768 s of
+measured time in total, at most 148 s). For the interpreter, the table
+estimates the measured time as one iteration times the iteration count: 47
+benchmarks stay within 300 s. Brainfuck::Recursion takes more than 300 s for
+its single iteration, Compress::LZWDecode about 475 s and Etc::TextRaytracer
+about 300 s. Before these fixes the interpreter finished 20 benchmarks within
+the limit. Seconds of measured time:
 
-Json::ParseDom and CSV::Parse stopped at standard library input limits; since
-ADR 0221 they finish in 18.0 s and 54.6 s (native: 33.5 s and 133.2 s).
-The other 28 took longer than 300 s. Their full-size checksums were confirmed
-by running single iterations at full size or by comparing medium-size inputs
-with the Go implementation.
+| Benchmark | Interpreter | Native |
+| --- | ---: | ---: |
+| Binarytrees::Obj | 262.3 | 55.1 |
+| Binarytrees::Arena | 299.3 | 37.4 |
+| Brainfuck::Array | 45.4 | 23.5 |
+| Brainfuck::Recursion | > 300 | 105.3 |
+| Matmul::Single | 120.8 | 47.5 |
+| Matmul::T4 | 30.3 | 48.5 |
+| Matmul::T8 | 30.0 | 47.8 |
+| Matmul::T16 | 30.4 | 48.3 |
+| Base64::Encode | 5.0 | 3.4 |
+| Base64::Decode | 8.0 | 2.2 |
+| Json::Generate | 1.7 | 1.1 |
+| Json::ParseDom | 18.9 | 11.4 |
+| Json::ParseMapping | 4.1 | 4.1 |
+| CSV::Parse | 54.0 | 31.9 |
+| Etc::Sieve | 67.8 | 76.1 |
+| Etc::TextRaytracer | 301.6 | 142.5 |
+| Etc::NeuralNet | 202.3 | 62.1 |
+| Etc::CacheSimulation | 50.0 | 20.2 |
+| Etc::GameOfLife | 148.0 | 53.5 |
+| Etc::Words | 28.4 | 19.0 |
+| Etc::LogParser | 3.6 | 2.2 |
+| Template::Regex | 39.1 | 37.9 |
+| Template::Parse | 178.8 | 23.7 |
+| Sort::Quick | 52.8 | 9.1 |
+| Sort::Merge | 114.5 | 22.3 |
+| Sort::Self | 0.4 | 0.4 |
+| Graph::BFS | 25.0 | 14.1 |
+| Graph::DFS | 127.3 | 38.7 |
+| Graph::AStar | 99.0 | 44.1 |
+| Hash::SHA256 | 68.4 | 100.1 |
+| Hash::CRC32 | 25.8 | 2.9 |
+| Calculator::Ast | 250.9 | 32.6 |
+| Calculator::Interpreter | 120.2 | 18.9 |
+| Maze::Generator | 172.0 | 37.8 |
+| Maze::BFS | 83.9 | 17.4 |
+| Maze::AStar | 108.4 | 26.0 |
+| CLBG::Fannkuchredux | 22.4 | 18.1 |
+| CLBG::Mandelbrot | 15.8 | 2.9 |
+| CLBG::Nbody | 180.0 | 91.2 |
+| CLBG::Spectralnorm | 26.1 | 25.5 |
+| Compress::BWTEncode | 55.5 | 31.0 |
+| Compress::BWTDecode | 16.2 | 14.3 |
+| Compress::HuffEncode | 29.0 | 9.9 |
+| Compress::HuffDecode | 130.2 | 101.4 |
+| Compress::ArithEncode | 80.5 | 11.2 |
+| Compress::ArithDecode | 132.7 | 19.9 |
+| Compress::LZWEncode | 17.3 | 6.1 |
+| Compress::LZWDecode | 475.2 | 148.2 |
+| Distance::Jaro | 17.9 | 8.6 |
+| Distance::NGram | 49.5 | 10.6 |
 
 ## Findings
 
@@ -98,11 +139,13 @@ Native code:
   optimized runtime library also for programs with Cargo features such as
   file reads (ADR 0230), computes `Int`, `F64`, `Bool` and `Char` values and
   scalar array elements unboxed, and compiles the program's own part at
-  `-Copt-level=1` (ADR 0231). The loop takes 0.07 s, `test.js` takes about
-  1.2 s natively, and every benchmark that finishes in the interpreter is as
-  fast or faster natively (with one `run.js` iteration, `Compress::BWTDecode`
-  and the 1 ms `Base64::Encode` are equal and the rest are 1.3 to 90 times
-  faster). Building `main.shiki` takes
+  `-Copt-level=1` (ADR 0231). The loop takes 0.07 s and `test.js` takes about
+  0.5 s natively, where no benchmark is slower than in the interpreter. With
+  `run.js`, a few are slower natively since ADR 0236 sped up the interpreter:
+  Hash::SHA256 (0.086 s against 0.057 s per iteration, mostly entering and
+  leaving a small function), Etc::Sieve and Json::ParseMapping (within 25%),
+  and Matmul::T4, T8 and T16, whose tasks run on one thread natively
+  (ADR 0181) and in parallel in the interpreter. Building `main.shiki` takes
   about 38 s the first time, 9 to 10 s after an edit and 0.1 s when nothing
   changed. `Array.filled`, `<<` and `>>` no longer leave the direct path.
 - Fixed: with `run.js`, Etc::TextRaytracer and Etc::NeuralNet took longer
@@ -125,10 +168,10 @@ Interpreter:
   methods. One `run.js` iteration takes 0.007 s instead of 0.039 s for
   CLBG::Nbody, 0.094 s instead of 0.48 s for Etc::NeuralNet, 2.3 s instead of
   11.9 s for Etc::TextRaytracer, 0.28 s instead of 2.4 s for
-  Compress::HuffDecode and 0.42 s instead of 3.9 s for Graph::BFS (the
-  Status table above predates this).
+  Compress::HuffDecode and 0.42 s instead of 3.9 s for Graph::BFS.
 - Recursive calls (Brainfuck::Recursion, Binarytrees, Calculator::Ast) still
-  run in the tree-walking evaluator, at about 2 µs per call.
+  run in the tree-walking evaluator, at about 2 µs per call, as does the
+  string-heavy Compress::LZWDecode.
 - `sort_by` with a comparison function is about 20 times slower than
   `sort_by_key`, and `chars().map(..)` with a closure is slow: the library
   calls the closure through the evaluator for each element.
