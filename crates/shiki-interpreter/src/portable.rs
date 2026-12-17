@@ -9,7 +9,10 @@ use std::{
     future::{Future, poll_fn},
     io::{self, Write},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     task::{Context, Poll, Waker},
     time::{Duration, Instant, SystemTime},
 };
@@ -20,6 +23,7 @@ pub type Job<'a> = Pin<Box<dyn Future<Output = Fallible<Value>> + 'a>>;
 struct State {
     limit: Option<Instant>,
     cleaning: bool,
+    cooperative: bool,
     width: usize,
     ticks: u32,
     output: Option<Vec<u8>>,
@@ -32,6 +36,7 @@ thread_local! {
         RefCell::new(State {
             limit: None,
             cleaning: false,
+            cooperative: false,
             width: 0,
             ticks: 0,
             output: None,
@@ -39,6 +44,8 @@ thread_local! {
         })
     };
     static WAKE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static HAS_LIMIT: Cell<bool> = const { Cell::new(false) };
+    static CANCEL_CHAIN: RefCell<Vec<Arc<AtomicBool>>> = const { RefCell::new(Vec::new()) };
     static BROWSER: Cell<bool> = const { Cell::new(false) };
     // Channel bookkeeping of one poll of the root (ADR 0181): completed
     // channel operations, the tasks waiting on a channel with no deadline,
@@ -138,10 +145,50 @@ impl Write for Output {
     }
 }
 
+/// Count of currently cancelled parallel worker groups; zero in the common case.
+static PARALLEL_CANCEL: AtomicUsize = AtomicUsize::new(0);
+
+/// Stack size and per-thread stack-guard initializer registered by `big_stack`
+/// in native AOT binaries so parallel workers share the main thread's stack
+/// budget and depth guard (#269).
+static WORKER_STACK_SIZE: AtomicUsize = AtomicUsize::new(16 << 20);
+static WORKER_STACK_INIT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+#[allow(dead_code, reason = "called by generated native AOT runtime")]
+pub fn register_worker_stack(size: usize, init: fn()) {
+    WORKER_STACK_SIZE.store(size, Ordering::Relaxed);
+    let _ = WORKER_STACK_INIT.set(init);
+}
+
+/// Whether any parallel worker group is currently cancelling.
+#[inline(always)]
+#[allow(dead_code, reason = "called by generated native AOT loops")]
+pub fn parallel_cancelled() -> bool {
+    PARALLEL_CANCEL.load(Ordering::Relaxed) != 0
+}
+
+/// Whether the current task has an active deadline or cancellation timeout.
+#[inline(always)]
+pub fn has_limit() -> bool {
+    HAS_LIMIT.get() || PARALLEL_CANCEL.load(Ordering::Relaxed) != 0
+}
+
 // Inlined into the loops of compiled programs, which check every iteration.
-#[inline]
+#[inline(always)]
 pub fn check(span: Span) -> Fallible<()> {
-    if CURRENT.with_borrow(|s| s.limit.is_some_and(|end| Instant::now() >= end)) {
+    if !HAS_LIMIT.get() && PARALLEL_CANCEL.load(Ordering::Relaxed) == 0 {
+        return Ok(());
+    }
+    check_slow(span)
+}
+
+#[cold]
+#[inline(never)]
+fn check_slow(span: Span) -> Fallible<()> {
+    let timed_out = CURRENT.with_borrow(|s| s.limit.is_some_and(|end| Instant::now() >= end));
+    let cancelled =
+        CANCEL_CHAIN.with_borrow(|chain| chain.iter().any(|c| c.load(Ordering::Relaxed)));
+    if timed_out || cancelled {
         Err(Diagnostic::new("SHK-R009", span, "task cancelled"))
     } else {
         Ok(())
@@ -296,12 +343,14 @@ pub fn timeout<'a>(ms: i64, mut job: Job<'a>, span: Span) -> Job<'a> {
                     inner_limit = inner_limit.map(|l| l.min(cap));
                 }
                 (s.limit, s.cleaning) = (inner_limit, cleaning);
+                HAS_LIMIT.set(s.limit.is_some());
                 outer
             });
             let result = job.as_mut().poll(cx);
             CURRENT.with_borrow_mut(|s| {
                 (inner_limit, cleaning) = (s.limit, s.cleaning);
                 (s.limit, s.cleaning) = outer;
+                HAS_LIMIT.set(s.limit.is_some());
             });
             result
         })
@@ -368,6 +417,310 @@ where
     })
 }
 
+/// Run a batch of pure synchronous task invocations in parallel across OS
+/// threads on native targets, preserving worker limits, cancellation, and
+/// deterministic argument-order output and errors (#269).
+fn run_parallel_batch(
+    batch: Vec<(fn(Vec<Value>, usize) -> Fallible<Value>, Vec<Value>, usize)>,
+    allow_threads: bool,
+    span: Span,
+) -> Fallible<Vec<Value>> {
+    let width = CURRENT.with_borrow(|s| s.width.max(1)) * batch.len();
+    if width > 32 {
+        return Err(Diagnostic::new(
+            "SHK-R005",
+            span,
+            "join worker limit exceeded",
+        ));
+    }
+    if batch.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (limit, measures) = CURRENT.with_borrow(|s| (s.limit, s.measures.clone()));
+    let parent_chain = CANCEL_CHAIN.with_borrow(|c| c.clone());
+    let run_one = |f: fn(Vec<Value>, usize) -> Fallible<Value>,
+                   args: Vec<Value>,
+                   d: usize,
+                   cancel: &Arc<AtomicBool>,
+                   parent_chain: &[Arc<AtomicBool>],
+                   measures: Vec<(&'static str, i64)>|
+     -> (Fallible<Value>, Vec<u8>) {
+        let mut state = State {
+            width,
+            limit,
+            output: Some(Vec::new()),
+            measures,
+            ..State::default()
+        };
+        let mut chain = Vec::with_capacity(parent_chain.len() + 1);
+        chain.extend(parent_chain.iter().cloned());
+        chain.push(cancel.clone());
+        let prev_chain = CANCEL_CHAIN.with_borrow_mut(|c| std::mem::replace(c, chain));
+        CURRENT.with_borrow_mut(|s| {
+            std::mem::swap(s, &mut state);
+            HAS_LIMIT.set(s.limit.is_some());
+        });
+        let res = if parent_chain.iter().any(|p| p.load(Ordering::Relaxed))
+            || cancel.load(Ordering::Relaxed)
+        {
+            Err(Diagnostic::new("SHK-R009", span, "task cancelled"))
+        } else {
+            f(args, d)
+        };
+        CURRENT.with_borrow_mut(|s| {
+            std::mem::swap(s, &mut state);
+            HAS_LIMIT.set(s.limit.is_some());
+        });
+        CANCEL_CHAIN.with_borrow_mut(|c| *c = prev_chain);
+        if let Err(ref e) = res
+            && e.code != "SHK-R009"
+            && !cancel.swap(true, Ordering::Relaxed)
+        {
+            PARALLEL_CANCEL.fetch_add(1, Ordering::Relaxed);
+        }
+        (res, state.output.unwrap_or_default())
+    };
+
+    struct CancelGuard(Arc<AtomicBool>);
+    impl Drop for CancelGuard {
+        fn drop(&mut self) {
+            if self.0.load(Ordering::Relaxed) {
+                PARALLEL_CANCEL.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _guard = CancelGuard(cancel.clone());
+
+    #[cfg(not(target_family = "wasm"))]
+    let outcomes: Vec<(Fallible<Value>, Vec<u8>)> = if allow_threads && batch.len() > 1 {
+        let stack_size = WORKER_STACK_SIZE.load(Ordering::Relaxed);
+        let mut iter = batch.into_iter();
+        let first = iter.next().unwrap();
+        let rest: Vec<_> = iter.collect();
+        std::thread::scope(|scope| {
+            enum Slot<'s> {
+                Spawned(std::thread::ScopedJoinHandle<'s, (Fallible<Value>, Vec<u8>)>),
+                Deferred(
+                    fn(Vec<Value>, usize) -> Fallible<Value>,
+                    Arc<Mutex<Option<Vec<Value>>>>,
+                    usize,
+                ),
+            }
+            let mut slots = Vec::with_capacity(rest.len());
+            for (f, args, d) in rest {
+                let c = cancel.clone();
+                let pc = parent_chain.clone();
+                let m = measures.clone();
+                let payload = Arc::new(Mutex::new(Some(args)));
+                let worker_payload = payload.clone();
+                match std::thread::Builder::new()
+                    .stack_size(stack_size)
+                    .spawn_scoped(scope, move || {
+                        if let Some(init) = WORKER_STACK_INIT.get() {
+                            init();
+                        }
+                        let args = worker_payload.lock().unwrap().take().unwrap();
+                        run_one(f, args, d, &c, &pc, m)
+                    }) {
+                    Ok(handle) => slots.push(Slot::Spawned(handle)),
+                    Err(_) => slots.push(Slot::Deferred(f, payload, d)),
+                }
+            }
+            let mut results = Vec::with_capacity(slots.len() + 1);
+            results.push(run_one(
+                first.0,
+                first.1,
+                first.2,
+                &cancel,
+                &parent_chain,
+                measures.clone(),
+            ));
+            for slot in slots {
+                match slot {
+                    Slot::Spawned(handle) => match handle.join() {
+                        Ok(out) => results.push(out),
+                        Err(payload) => std::panic::resume_unwind(payload),
+                    },
+                    Slot::Deferred(f, payload, d) => {
+                        let args = payload.lock().unwrap().take().unwrap();
+                        results.push(run_one(
+                            f,
+                            args,
+                            d,
+                            &cancel,
+                            &parent_chain,
+                            measures.clone(),
+                        ));
+                    }
+                }
+            }
+            results
+        })
+    } else {
+        let mut results = Vec::with_capacity(batch.len());
+        for (f, args, d) in batch {
+            if cancel.load(Ordering::Relaxed) {
+                results.push((
+                    Err(Diagnostic::new("SHK-R009", span, "task cancelled")),
+                    Vec::new(),
+                ));
+            } else {
+                results.push(run_one(
+                    f,
+                    args,
+                    d,
+                    &cancel,
+                    &parent_chain,
+                    measures.clone(),
+                ));
+            }
+        }
+        results
+    };
+
+    #[cfg(target_family = "wasm")]
+    let outcomes: Vec<(Fallible<Value>, Vec<u8>)> = {
+        let _ = allow_threads;
+        let mut results = Vec::with_capacity(batch.len());
+        for (f, args, d) in batch {
+            if cancel.load(Ordering::Relaxed) {
+                results.push((
+                    Err(Diagnostic::new("SHK-R009", span, "task cancelled")),
+                    Vec::new(),
+                ));
+            } else {
+                results.push(run_one(
+                    f,
+                    args,
+                    d,
+                    &cancel,
+                    &parent_chain,
+                    measures.clone(),
+                ));
+            }
+        }
+        results
+    };
+
+    let mut written = Ok(());
+    let mut values = Vec::with_capacity(outcomes.len());
+    let mut error: Option<Diagnostic> = None;
+    for (result, bytes) in outcomes {
+        if written.is_ok() && !bytes.is_empty() {
+            written = Output.write_all(&bytes);
+        }
+        match result {
+            Ok(v) => values.push(v),
+            Err(e) if error.as_ref().is_none_or(|d| d.code == "SHK-R009") => error = Some(e),
+            Err(_) => {}
+        }
+    }
+    written.map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
+    if let Some(e) = error {
+        return Err(e);
+    }
+    check(span)?;
+    Ok(values)
+}
+
+/// Parallel `Task.all` for pure synchronous worker functions (#269).
+/// Falls back to cooperative `all` when running inside a single-threaded
+/// cooperative `group` (`Task.select` / mixed `Task.join`) so siblings still
+/// make progress and observe cancellation.
+#[allow(
+    dead_code,
+    clippy::too_many_arguments,
+    reason = "called by generated native AOT code"
+)]
+pub fn all_parallel<'a, P>(
+    items: Value,
+    limit: Value,
+    mut prepare: P,
+    func: fn(Vec<Value>, usize) -> Fallible<Value>,
+    async_func: fn(Vec<Value>, usize) -> Job<'static>,
+    d: usize,
+    allow_threads: bool,
+    span: Span,
+) -> Job<'a>
+where
+    P: FnMut(Value) -> Fallible<Vec<Value>> + 'a,
+{
+    Box::pin(async move {
+        if CURRENT.with_borrow(|s| s.cooperative) {
+            return all(
+                items,
+                limit,
+                move |item| std::future::ready(prepare(item).map(|args| async_func(args, d))),
+                span,
+            )
+            .await;
+        }
+        let Value::Array(items, _) = items else {
+            unreachable!("checked Task.all items")
+        };
+        let limit = usize::try_from(limit.integer())
+            .ok()
+            .filter(|n| (1..=32).contains(n))
+            .ok_or_else(|| Diagnostic::new("SHK-R005", span, "Task.all limit must be 1..32"))?;
+        let mut values = Vec::with_capacity(items.len());
+        let mut start = 0;
+        while start < items.len() {
+            check(span)?;
+            let end = items.len().min(start + limit);
+            let mut batch = Vec::with_capacity(end - start);
+            for i in start..end {
+                batch.push((func, prepare(items.item(i))?, d));
+            }
+            values.extend(run_parallel_batch(batch, allow_threads, span)?);
+            start = end;
+        }
+        Value::array(values, span)
+    })
+}
+
+/// Parallel `Task.join` / `Task.zip` for pure synchronous task calls (#269).
+#[allow(
+    dead_code,
+    clippy::type_complexity,
+    reason = "called by generated native AOT code"
+)]
+pub fn group_parallel<'a>(
+    tasks: Vec<(
+        fn(Vec<Value>, usize) -> Fallible<Value>,
+        fn(Vec<Value>, usize) -> Job<'static>,
+        Vec<Value>,
+        usize,
+    )>,
+    tuple: bool,
+    allow_threads: bool,
+    span: Span,
+) -> Job<'a> {
+    Box::pin(async move {
+        if CURRENT.with_borrow(|s| s.cooperative) {
+            let jobs: Vec<Job<'a>> = tasks
+                .into_iter()
+                .map(|(_, af, args, d)| af(args, d))
+                .collect();
+            return if tuple {
+                zip(jobs, span).await
+            } else {
+                group(jobs, false, span).await
+            };
+        }
+        let sync_tasks = tasks
+            .into_iter()
+            .map(|(f, _, args, d)| (f, args, d))
+            .collect();
+        let values = run_parallel_batch(sync_tasks, allow_threads, span)?;
+        if tuple {
+            Value::variant(TUPLE, values, span)
+        } else {
+            Value::array(values, span)
+        }
+    })
+}
+
 pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
     Box::pin(async move {
         let width = CURRENT.with_borrow(|s| s.width.max(1)) * jobs.len();
@@ -382,6 +735,7 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
             .into_iter()
             .map(|job| {
                 let state = State {
+                    cooperative: true,
                     width,
                     output: Some(Vec::new()),
                     measures: CURRENT.with_borrow(|s| s.measures.clone()),
@@ -414,9 +768,15 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
                         n
                     }
                 });
-                CURRENT.with_borrow_mut(|s| std::mem::swap(s, state));
+                CURRENT.with_borrow_mut(|s| {
+                    std::mem::swap(s, state);
+                    HAS_LIMIT.set(s.limit.is_some());
+                });
                 let result = job.as_mut().poll(cx);
-                CURRENT.with_borrow_mut(|s| std::mem::swap(s, state));
+                CURRENT.with_borrow_mut(|s| {
+                    std::mem::swap(s, state);
+                    HAS_LIMIT.set(s.limit.is_some());
+                });
                 if let Poll::Ready(result) = result {
                     first.get_or_insert(i);
                     if (select || result.is_err()) && cancel.is_none() {

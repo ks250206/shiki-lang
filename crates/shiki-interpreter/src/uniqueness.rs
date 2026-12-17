@@ -1323,13 +1323,15 @@ type Sources = HashMap<Binding, Vec<Source>>;
 
 /// The bindings whose values an expression's result may contain, each with
 /// the storage types the result may share with it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Flow {
     /// Read without moving: the result shares with these bindings.
     shared: Vec<(Binding, Limit)>,
     /// Moved in: the result takes over these bindings' sources.
     moved: Vec<(Binding, Limit)>,
     inherited: Vec<Source>,
+    /// Per-element flow when this expression builds or returns a tuple (#271).
+    tuple: Option<Vec<Flow>>,
 }
 
 impl Flow {
@@ -1337,6 +1339,36 @@ impl Flow {
         self.shared.extend(other.shared);
         self.moved.extend(other.moved);
         self.inherited.extend(other.inherited);
+        self.tuple = None;
+    }
+
+    /// Join flows from alternative control-flow branches, preserving per-element
+    /// tuple flow when both branches produce tuples of the same arity.
+    fn join_branch(&mut self, other: Flow) {
+        let tuple = match (self.tuple.take(), other.tuple) {
+            (Some(mut a), Some(b)) if a.len() == b.len() => {
+                for (x, y) in a.iter_mut().zip(b) {
+                    x.join_branch(y);
+                }
+                Some(a)
+            }
+            _ => None,
+        };
+        self.shared.extend(other.shared);
+        self.moved.extend(other.moved);
+        self.inherited.extend(other.inherited);
+        self.tuple = tuple;
+    }
+
+    fn from_tuple(elems: Vec<Flow>) -> Self {
+        let mut out = Flow::default();
+        for elem in &elems {
+            out.shared.extend(elem.shared.clone());
+            out.moved.extend(elem.moved.clone());
+            out.inherited.extend(elem.inherited.clone());
+        }
+        out.tuple = Some(elems);
+        out
     }
 
     /// The flow of a value that can contain only storage of these types.
@@ -1352,12 +1384,541 @@ impl Flow {
             .map(|s| s.restricted(to))
             .filter(|s| some_storage(s.limit()))
             .collect();
+        if let Some(elems) = &mut self.tuple {
+            for elem in elems {
+                elem.restrict(to);
+            }
+        }
     }
 
     /// The bindings read without moving.
     fn bindings(&self) -> impl Iterator<Item = Binding> + '_ {
         self.shared.iter().map(|(b, _)| *b)
     }
+}
+
+/// For a function returning a tuple of arity `k`, `summaries[fn_idx]` is
+/// `Some(elems)` where `elems[i]` lists the parameter indices whose storage may
+/// reach element `i` of the returned tuple (#271).
+type TupleSummaries = Vec<Option<Vec<Vec<usize>>>>;
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct ParamFlow {
+    all: Vec<usize>,
+    elems: Option<Vec<Vec<usize>>>,
+}
+
+impl ParamFlow {
+    fn single(p: usize) -> Self {
+        Self {
+            all: vec![p],
+            elems: None,
+        }
+    }
+
+    fn merge_slice(dst: &mut Vec<usize>, src: &[usize]) {
+        let mut added = false;
+        for &p in src {
+            if !dst.contains(&p) {
+                dst.push(p);
+                added = true;
+            }
+        }
+        if added {
+            dst.sort_unstable();
+        }
+    }
+
+    fn join(&mut self, other: &ParamFlow) {
+        Self::merge_slice(&mut self.all, &other.all);
+        self.elems = None;
+    }
+
+    fn join_branch(&mut self, other: &ParamFlow) {
+        let elems = match (&mut self.elems, &other.elems) {
+            (Some(a), Some(b)) if a.len() == b.len() => {
+                for (x, y) in a.iter_mut().zip(b) {
+                    Self::merge_slice(x, y);
+                }
+                Some(a.clone())
+            }
+            _ => None,
+        };
+        Self::merge_slice(&mut self.all, &other.all);
+        self.elems = elems;
+    }
+
+    fn from_elems(elems: Vec<Vec<usize>>) -> Self {
+        let mut all = Vec::new();
+        for elem in &elems {
+            Self::merge_slice(&mut all, elem);
+        }
+        Self {
+            all,
+            elems: Some(elems),
+        }
+    }
+}
+
+fn tuple_arity(f: &Function) -> Option<usize> {
+    match &f.result {
+        Some(Type::Named(n, args)) if n.text == TUPLE && args.len() >= 2 => Some(args.len()),
+        _ => None,
+    }
+}
+
+fn resolve_method_index(checked: &crate::Checked<'_>, base: &Expr, name: &Name) -> Option<usize> {
+    let owner = checked.trait_owner(checked.type_at(base.span)?)?;
+    let owner = owner.as_str();
+    let program = checked.program;
+    let globals = &checked.globals;
+    let methods = globals.methods.get(owner)?;
+    let sig = match methods.get(&name.text) {
+        Some(sig) => sig,
+        None => match globals.qualified_members(owner, &name.text).as_slice() {
+            [(_, runtime)] => methods.get(runtime)?,
+            _ => return None,
+        },
+    };
+    let mut index = program.functions.len();
+    for imp in &program.impls {
+        for m in &imp.methods {
+            if std::ptr::eq(m, sig.function) {
+                return Some(index);
+            }
+            index += 1;
+        }
+    }
+    None
+}
+
+fn compute_tuple_summaries(
+    checked: &crate::Checked<'_>,
+    definitions: &HashMap<Span, Span, SpanState>,
+    all: &[&Function],
+    derived: &[bool],
+    functions: &HashMap<&str, usize>,
+) -> TupleSummaries {
+    let arities: Vec<Option<usize>> = all
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            if f.ghost || f.extern_c || f.name.text == "@session" || derived[i] || generated(f) {
+                None
+            } else {
+                tuple_arity(f)
+            }
+        })
+        .collect();
+    let mut summaries: TupleSummaries = arities
+        .iter()
+        .map(|a| a.map(|k| vec![Vec::new(); k]))
+        .collect();
+    struct Walk<'a, 'c> {
+        checked: &'c crate::Checked<'a>,
+        definitions: &'c HashMap<Span, Span, SpanState>,
+        functions: &'c HashMap<&'c str, usize>,
+        summaries: &'c TupleSummaries,
+        env: HashMap<Binding, ParamFlow>,
+        returns: Vec<ParamFlow>,
+    }
+    impl Walk<'_, '_> {
+        fn local(&self, n: &Name) -> Option<Binding> {
+            self.definitions
+                .get(&n.span)
+                .copied()
+                .filter(|b| self.env.contains_key(b))
+        }
+        fn apply_callee(&self, callee: usize, args: &[ParamFlow]) -> ParamFlow {
+            if let Some(summary) = self.summaries.get(callee).and_then(|s| s.as_ref()) {
+                let elems = summary
+                    .iter()
+                    .map(|ps| {
+                        let mut out = Vec::new();
+                        for &p in ps {
+                            if let Some(arg) = args.get(p) {
+                                ParamFlow::merge_slice(&mut out, &arg.all);
+                            }
+                        }
+                        out
+                    })
+                    .collect();
+                ParamFlow::from_elems(elems)
+            } else {
+                let mut out = ParamFlow::default();
+                for arg in args {
+                    out.join(arg);
+                }
+                out
+            }
+        }
+        fn bind_pat(&mut self, p: &Pattern, flow: &ParamFlow) {
+            if let PatKind::Variant(tag, pats) = &p.kind
+                && tag.text == TUPLE
+                && let Some(elems) = &flow.elems
+                && elems.len() == pats.len()
+            {
+                for (sub, elem) in pats.iter().zip(elems) {
+                    let sub_flow = ParamFlow {
+                        all: elem.clone(),
+                        elems: None,
+                    };
+                    self.bind_pat(sub, &sub_flow);
+                }
+                return;
+            }
+            for d in decls(p) {
+                self.env.insert(
+                    d,
+                    ParamFlow {
+                        all: flow.all.clone(),
+                        elems: None,
+                    },
+                );
+            }
+        }
+        fn merge_env(&mut self, other: HashMap<Binding, ParamFlow>) {
+            for (b, pf) in other {
+                self.env
+                    .entry(b)
+                    .and_modify(|cur| cur.join_branch(&pf))
+                    .or_insert(pf);
+            }
+        }
+        fn expr(&mut self, e: &Expr) -> ParamFlow {
+            let flow = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || self.eval(e));
+            if let Some(ty) = self.checked.type_at(e.span)
+                && !holds_storage(&self.checked.globals, ty)
+            {
+                return ParamFlow::default();
+            }
+            flow
+        }
+        fn eval(&mut self, e: &Expr) -> ParamFlow {
+            use ExprKind::*;
+            match &e.kind {
+                Lit(_) | Quantifier(..) | Continue(_) => ParamFlow::default(),
+                Var(n) => self
+                    .local(n)
+                    .and_then(|b| self.env.get(&b))
+                    .cloned()
+                    .unwrap_or_default(),
+                Field(v, f) => {
+                    let base = self.expr(v);
+                    if let Some(elems) = &base.elems
+                        && let Ok(idx) = f.text.parse::<usize>()
+                        && let Some(elem) = elems.get(idx)
+                    {
+                        ParamFlow {
+                            all: elem.clone(),
+                            elems: None,
+                        }
+                    } else {
+                        ParamFlow {
+                            all: base.all,
+                            elems: None,
+                        }
+                    }
+                }
+                Try(v) => self.expr(v),
+                Construct(_, v, _) => {
+                    self.expr(v);
+                    ParamFlow::default()
+                }
+                Unary(op, _) if op == "defer" => ParamFlow::default(),
+                Unary(op, v) if op == "await" => self.expr(v),
+                Unary(_, v) => {
+                    self.expr(v);
+                    ParamFlow::default()
+                }
+                Call(n, args) => {
+                    let arg_flows: Vec<ParamFlow> = args.iter().map(|a| self.expr(a)).collect();
+                    if n.text == TUPLE {
+                        return ParamFlow::from_elems(
+                            arg_flows.into_iter().map(|f| f.all).collect(),
+                        );
+                    }
+                    if matches!(n.text.as_str(), "print" | "println" | "eprintln" | "format") {
+                        return ParamFlow::default();
+                    }
+                    if let Some(b) = self.local(n) {
+                        let mut out = self.env.get(&b).cloned().unwrap_or_default();
+                        out.elems = None;
+                        for af in &arg_flows {
+                            out.join(af);
+                        }
+                        return out;
+                    }
+                    if let Some(&callee) = self.functions.get(n.text.as_str()) {
+                        return self.apply_callee(callee, &arg_flows);
+                    }
+                    let mut out = ParamFlow::default();
+                    for af in &arg_flows {
+                        out.join(af);
+                    }
+                    out
+                }
+                Apply(f, args) => {
+                    let mut out = self.expr(f);
+                    for a in args {
+                        let af = self.expr(a);
+                        out.join(&af);
+                    }
+                    out
+                }
+                Array(items) => {
+                    let mut out = ParamFlow::default();
+                    for a in items {
+                        let af = self.expr(a);
+                        out.join(&af);
+                    }
+                    out
+                }
+                Index(base, i) => {
+                    let b = self.expr(base);
+                    self.expr(i);
+                    ParamFlow {
+                        all: b.all,
+                        elems: None,
+                    }
+                }
+                Method(base, name, args) => {
+                    let recv = self.expr(base);
+                    let arg_flows: Vec<ParamFlow> = args.iter().map(|a| self.expr(a)).collect();
+                    if let Some(callee) = resolve_method_index(self.checked, base, name) {
+                        let mut all_args = Vec::with_capacity(arg_flows.len() + 1);
+                        all_args.push(recv);
+                        all_args.extend(arg_flows);
+                        return self.apply_callee(callee, &all_args);
+                    }
+                    let op = name.text.as_str();
+                    if CONSUMING.contains(&op) {
+                        let mut out = ParamFlow {
+                            all: recv.all,
+                            elems: None,
+                        };
+                        for af in &arg_flows {
+                            out.join(af);
+                        }
+                        out
+                    } else if PROJECTIONS.contains(&op) {
+                        ParamFlow {
+                            all: recv.all,
+                            elems: None,
+                        }
+                    } else {
+                        ParamFlow::default()
+                    }
+                }
+                Struct(_, fields) | Validated(_, fields) | DefaultStruct(_, fields) => {
+                    let mut out = ParamFlow::default();
+                    for (_, v) in fields {
+                        let vf = self.expr(v);
+                        out.join(&vf);
+                    }
+                    out
+                }
+                Update(_, fields, base) => {
+                    let mut out = ParamFlow::default();
+                    for (_, v) in fields {
+                        let vf = self.expr(v);
+                        out.join(&vf);
+                    }
+                    let bf = self.expr(base);
+                    out.join(&bf);
+                    out
+                }
+                Binary(_, l, r) => {
+                    self.expr(l);
+                    self.expr(r);
+                    ParamFlow::default()
+                }
+                Block(stmts, tail) => {
+                    for s in stmts {
+                        self.statement(s);
+                    }
+                    tail.as_deref().map(|t| self.expr(t)).unwrap_or_default()
+                }
+                If(c, yes, no) => {
+                    self.expr(c);
+                    let before = self.env.clone();
+                    let mut out = self.expr(yes);
+                    let after = std::mem::replace(&mut self.env, before);
+                    if let Some(no) = no {
+                        let nf = self.expr(no);
+                        out.join_branch(&nf);
+                    }
+                    self.merge_env(after);
+                    out
+                }
+                Match(v, arms) => {
+                    let scrutinee = self.expr(v);
+                    let before = self.env.clone();
+                    let mut out: Option<ParamFlow> = None;
+                    let mut merged: HashMap<Binding, ParamFlow> = HashMap::new();
+                    for arm in arms {
+                        self.env = before.clone();
+                        self.bind_pat(&arm.pattern, &scrutinee);
+                        if let Some(g) = &arm.guard {
+                            self.expr(g);
+                        }
+                        let af = self.expr(&arm.body);
+                        match &mut out {
+                            Some(cur) => cur.join_branch(&af),
+                            None => out = Some(af),
+                        }
+                        for (b, pf) in std::mem::take(&mut self.env) {
+                            merged
+                                .entry(b)
+                                .and_modify(|cur| cur.join_branch(&pf))
+                                .or_insert(pf);
+                        }
+                    }
+                    self.env = merged;
+                    out.unwrap_or_default()
+                }
+                While(c, _, body) => {
+                    loop {
+                        let before = self.env.clone();
+                        self.expr(c);
+                        self.expr(body);
+                        self.merge_env(before.clone());
+                        if self.env == before {
+                            break;
+                        }
+                    }
+                    ParamFlow::default()
+                }
+                For(p, items, _, body) => {
+                    let src = self.expr(items);
+                    loop {
+                        let before = self.env.clone();
+                        self.bind_pat(p, &src);
+                        self.expr(body);
+                        self.merge_env(before.clone());
+                        if self.env == before {
+                            break;
+                        }
+                    }
+                    ParamFlow::default()
+                }
+                Return(x) => {
+                    if let Some(x) = x {
+                        let f = self.expr(x);
+                        self.returns.push(f);
+                    }
+                    ParamFlow::default()
+                }
+                Break(_, x) => {
+                    if let Some(x) = x {
+                        self.expr(x);
+                    }
+                    ParamFlow::default()
+                }
+                Closure(c) => {
+                    let mut captured = ParamFlow::default();
+                    c.body.any(&mut |node| {
+                        if let Var(v) = &node.kind
+                            && let Some(b) = self.local(v)
+                            && let Some(pf) = self.env.get(&b)
+                        {
+                            captured.join(pf);
+                        }
+                        false
+                    });
+                    captured
+                }
+            }
+        }
+        fn statement(&mut self, s: &Statement) {
+            match s {
+                Statement::Let { name, value, .. } => {
+                    let flow = self.expr(value);
+                    if name.text != "_" {
+                        self.env.insert(name.span, flow);
+                    }
+                }
+                Statement::Bind(p, _, value) => {
+                    let flow = self.expr(value);
+                    self.bind_pat(p, &flow);
+                }
+                Statement::Assign(n, path, op, rhs) if path.is_empty() && op == "=" => {
+                    let flow = self.expr(rhs);
+                    if let Some(b) = self.local(n) {
+                        self.env.insert(b, flow);
+                    }
+                }
+                Statement::Assign(n, path, _, rhs) => {
+                    for step in path {
+                        if let Place::Index(i) = step {
+                            self.expr(i);
+                        }
+                    }
+                    let flow = self.expr(rhs);
+                    if let Some(b) = self.local(n) {
+                        self.env
+                            .entry(b)
+                            .and_modify(|cur| cur.join(&flow))
+                            .or_insert(ParamFlow {
+                                all: flow.all,
+                                elems: None,
+                            });
+                    }
+                }
+                Statement::Assert(_) => {}
+                Statement::Discard(e) => {
+                    self.expr(e);
+                }
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for (index, f) in all.iter().enumerate() {
+            let Some(k) = arities[index] else {
+                continue;
+            };
+            let mut env = HashMap::new();
+            for (p, (n, _)) in f.params.iter().enumerate() {
+                env.insert(n.span, ParamFlow::single(p));
+            }
+            let mut walk = Walk {
+                checked,
+                definitions,
+                functions,
+                summaries: &summaries,
+                env,
+                returns: Vec::new(),
+            };
+            let tail = walk.expr(&f.body);
+            walk.returns.push(tail);
+            let mut next = summaries[index].clone().unwrap();
+            for ret in walk.returns {
+                if let Some(elems) = ret.elems
+                    && elems.len() == k
+                {
+                    for (dst, src) in next.iter_mut().zip(elems) {
+                        ParamFlow::merge_slice(dst, &src);
+                    }
+                } else {
+                    for dst in &mut next {
+                        ParamFlow::merge_slice(dst, &ret.all);
+                    }
+                }
+            }
+            for dst in &mut next {
+                dst.sort_unstable();
+            }
+            if summaries[index].as_ref() != Some(&next) {
+                summaries[index] = Some(next);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    summaries
 }
 
 /// Whether a value of type `ty` can contain storage that an update writes
@@ -1501,6 +2062,7 @@ struct Report<'a, 'c> {
     /// The parameter declarations of every function, by index.
     params: &'c [Vec<Binding>],
     functions: &'c HashMap<&'c str, usize>,
+    summaries: &'c TupleSummaries,
     pass: Liveness<'c>,
     sites: HashMap<Span, Site>,
     names: HashMap<Binding, String>,
@@ -1549,6 +2111,7 @@ pub(crate) fn report(
         .iter()
         .map(|f| f.params.iter().map(|(n, _)| n.span).collect())
         .collect();
+    let summaries = compute_tuple_summaries(checked, definitions, &all, &derived, &functions);
     let mut notes = HashMap::new();
     let mut facts: HashMap<(usize, usize), Vec<Fact>> = HashMap::new();
     let callees = function_names(program);
@@ -1576,6 +2139,7 @@ pub(crate) fn report(
             checked,
             params: &params,
             functions: &functions,
+            summaries: &summaries,
             pass,
             sites,
             names,
@@ -2024,7 +2588,20 @@ impl Report<'_, '_> {
             Field(v, _) if matches!(&v.kind, Var(n) if self.checked.globals.field_moves.contains(&n.span)) => {
                 Flow::default()
             }
-            Field(v, _) | Try(v) => self.expr(v),
+            Field(v, f) => {
+                let flow = self.expr(v);
+                if let Some(elems) = flow.tuple
+                    && let Ok(idx) = f.text.parse::<usize>()
+                    && let Some(elem) = elems.into_iter().nth(idx)
+                {
+                    return elem;
+                }
+                Flow {
+                    tuple: None,
+                    ..flow
+                }
+            }
+            Try(v) => self.expr(v),
             Construct(_, v, _) => {
                 self.expr(v);
                 Flow::default()
@@ -2044,19 +2621,42 @@ impl Report<'_, '_> {
                 // Only the awaited call itself starts a task: its arguments
                 // are evaluated before, by the caller.
                 let task = std::mem::replace(&mut self.task, false);
-                let mut flow = Flow::default();
-                for a in args {
-                    flow.join(self.expr(a));
-                }
+                let arg_flows: Vec<Flow> = args.iter().map(|a| self.expr(a)).collect();
                 self.task = task;
+                if n.text == TUPLE {
+                    return Flow::from_tuple(arg_flows);
+                }
+                let mut resolved_callee = None;
                 if self.pass.local(n).is_none()
                     && let Some(&callee) = self.functions.get(n.text.as_str())
                 {
                     let args: Vec<&Expr> = args.iter().collect();
                     self.call(callee, &args);
+                    resolved_callee = Some(callee);
                 }
                 if matches!(n.text.as_str(), "print" | "println" | "eprintln" | "format") {
                     return Flow::default();
+                }
+                if let Some(callee) = resolved_callee
+                    && let Some(summary) = self.summaries.get(callee).and_then(|s| s.as_ref())
+                {
+                    let elems = summary
+                        .iter()
+                        .map(|ps| {
+                            let mut f = Flow::default();
+                            for &p in ps {
+                                if let Some(af) = arg_flows.get(p) {
+                                    f.join(af.clone());
+                                }
+                            }
+                            f
+                        })
+                        .collect();
+                    return Flow::from_tuple(elems);
+                }
+                let mut flow = Flow::default();
+                for af in arg_flows {
+                    flow.join(af);
                 }
                 flow
             }
@@ -2087,10 +2687,7 @@ impl Report<'_, '_> {
                 } else {
                     self.expr(base)
                 };
-                let mut values = Flow::default();
-                for a in args {
-                    values.join(self.expr(a));
-                }
+                let arg_flows: Vec<Flow> = args.iter().map(|a| self.expr(a)).collect();
                 if late {
                     receiver = self.expr(base);
                 }
@@ -2102,11 +2699,35 @@ impl Report<'_, '_> {
                     let mut all = vec![&**base];
                     all.extend(args.iter());
                     self.call(callee, &all);
-                    receiver.join(values);
+                    if let Some(summary) = self.summaries.get(callee).and_then(|s| s.as_ref()) {
+                        let mut all_flows = Vec::with_capacity(arg_flows.len() + 1);
+                        all_flows.push(receiver);
+                        all_flows.extend(arg_flows);
+                        let elems = summary
+                            .iter()
+                            .map(|ps| {
+                                let mut f = Flow::default();
+                                for &p in ps {
+                                    if let Some(af) = all_flows.get(p) {
+                                        f.join(af.clone());
+                                    }
+                                }
+                                f
+                            })
+                            .collect();
+                        return Flow::from_tuple(elems);
+                    }
+                    for af in arg_flows {
+                        receiver.join(af);
+                    }
                     return receiver;
                 }
                 let op = name.text.as_str();
                 if CONSUMING.contains(&op) {
+                    let mut values = Flow::default();
+                    for af in arg_flows {
+                        values.join(af);
+                    }
                     values
                 } else if PROJECTIONS.contains(&op) {
                     receiver
@@ -2149,7 +2770,7 @@ impl Report<'_, '_> {
                 let mut flow = self.expr(yes);
                 let after = std::mem::replace(&mut self.state, before);
                 if let Some(no) = no {
-                    flow.join(self.expr(no));
+                    flow.join_branch(self.expr(no));
                 }
                 self.merge(after);
                 flow
@@ -2157,22 +2778,35 @@ impl Report<'_, '_> {
             Match(v, arms) => {
                 let scrutinee = self.expr(v);
                 let before = self.state.clone();
-                let mut flow = Flow::default();
+                let mut flow: Option<Flow> = None;
                 let mut merged = Sources::new();
                 for arm in arms {
                     self.state = before.clone();
-                    for d in decls(&arm.pattern) {
-                        let part = Flow {
-                            shared: scrutinee.shared.clone(),
-                            moved: vec![],
-                            inherited: scrutinee.inherited.clone(),
-                        };
-                        self.bind(d, part, arm.pattern.span);
-                    }
+                    let arm_scrutinee = Flow {
+                        shared: scrutinee.shared.clone(),
+                        moved: vec![],
+                        inherited: scrutinee.inherited.clone(),
+                        tuple: scrutinee.tuple.as_ref().map(|elems| {
+                            elems
+                                .iter()
+                                .map(|e| Flow {
+                                    shared: e.shared.clone(),
+                                    moved: vec![],
+                                    inherited: e.inherited.clone(),
+                                    tuple: None,
+                                })
+                                .collect()
+                        }),
+                    };
+                    self.bind_pattern(&arm.pattern, arm_scrutinee, arm.pattern.span);
                     if let Some(g) = &arm.guard {
                         self.expr(g);
                     }
-                    flow.join(self.expr(&arm.body));
+                    let arm_flow = self.expr(&arm.body);
+                    match &mut flow {
+                        Some(cur) => cur.join_branch(arm_flow),
+                        None => flow = Some(arm_flow),
+                    }
                     let state = std::mem::take(&mut self.state);
                     for (b, list) in state {
                         let entry = merged.entry(b).or_default();
@@ -2184,7 +2818,7 @@ impl Report<'_, '_> {
                     }
                 }
                 self.state = merged;
-                flow
+                flow.unwrap_or_default()
             }
             While(c, _, body) => {
                 for _ in 0..2 {
@@ -2208,6 +2842,7 @@ impl Report<'_, '_> {
                             shared: source.shared.clone(),
                             moved: vec![],
                             inherited: source.inherited.clone(),
+                            tuple: None,
                         };
                         self.bind(d, part, p.span);
                     }
@@ -2249,32 +2884,29 @@ impl Report<'_, '_> {
     /// The impl method a method call resolves to, as an index after the
     /// free functions.
     fn method(&self, base: &Expr, name: &Name) -> Option<usize> {
-        // A built-in receiver's source-trait methods (ADR 0174).
-        let owner = self.checked.trait_owner(self.checked.type_at(base.span)?)?;
-        let owner = owner.as_str();
-        let program = self.checked.program;
-        // The method the checker resolved: an inherent or plainly named
-        // trait method, else the one trait method qualified by its trait
-        // (ADR 0160).
-        let globals = &self.checked.globals;
-        let methods = globals.methods.get(owner)?;
-        let sig = match methods.get(&name.text) {
-            Some(sig) => sig,
-            None => match globals.qualified_members(owner, &name.text).as_slice() {
-                [(_, runtime)] => methods.get(runtime)?,
-                _ => return None,
-            },
-        };
-        let mut index = program.functions.len();
-        for imp in &program.impls {
-            for m in &imp.methods {
-                if std::ptr::eq(m, sig.function) {
-                    return Some(index);
-                }
-                index += 1;
+        resolve_method_index(self.checked, base, name)
+    }
+
+    fn bind_pattern(&mut self, p: &Pattern, flow: Flow, at: Span) {
+        if let PatKind::Variant(tag, pats) = &p.kind
+            && tag.text == TUPLE
+            && let Some(elems) = flow.tuple
+            && elems.len() == pats.len()
+        {
+            for (sub, elem) in pats.iter().zip(elems) {
+                self.bind_pattern(sub, elem, at);
             }
+            return;
         }
-        None
+        for d in decls(p) {
+            let part = Flow {
+                shared: flow.shared.clone(),
+                moved: flow.moved.clone(),
+                inherited: flow.inherited.clone(),
+                tuple: None,
+            };
+            self.bind(d, part, at);
+        }
     }
 
     fn statement(&mut self, s: &Statement) {
@@ -2287,14 +2919,7 @@ impl Report<'_, '_> {
             }
             Statement::Bind(p, _, value) => {
                 let flow = self.expr(value);
-                for d in decls(p) {
-                    let part = Flow {
-                        shared: flow.shared.clone(),
-                        moved: flow.moved.clone(),
-                        inherited: flow.inherited.clone(),
-                    };
-                    self.bind(d, part, p.span);
-                }
+                self.bind_pattern(p, flow, p.span);
             }
             Statement::Assign(n, path, op, rhs) if path.is_empty() && op == "=" => {
                 let flow = self.expr(rhs);

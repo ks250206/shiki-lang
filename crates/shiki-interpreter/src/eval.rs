@@ -1067,17 +1067,159 @@ impl<'a> Vm<'a> {
         self.invoke_at(f, args, Span::default())
     }
 
-    fn invoke_at(&mut self, f: &'a Function, args: Vec<Value>, call_span: Span) -> Fallible<Value> {
+    #[inline(never)]
+    fn try_invoke_compiled(
+        &mut self,
+        f: &'a Function,
+        args: &mut Vec<Value>,
+    ) -> Option<Fallible<Value>> {
+        if self.fuel.is_some()
+            || self.cells.is_some()
+            || self.widgets.is_some()
+            || self.depth >= crate::CALL_DEPTH_LIMIT
+        {
+            return None;
+        }
+        let mut extra_frames = Vec::new();
+        let fast = {
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let control = &self.control;
+                if control.debugger.is_some()
+                    || control.coverage.is_some()
+                    || control.profile.is_some()
+                {
+                    return None;
+                }
+                let cancel = |s| {
+                    if control.cancelled() {
+                        Err(Diagnostic::new("SHK-R009", s, "task cancelled"))
+                    } else {
+                        Ok(())
+                    }
+                };
+                let poll: numeric::Poll = (!control.deadlines.is_empty()
+                    || !control.groups.is_empty())
+                .then_some(&cancel);
+                numeric::invoke_compiled(
+                    f,
+                    args,
+                    self.globals,
+                    &mut self.constants,
+                    &mut self.numeric_cache,
+                    self.depth,
+                    poll,
+                    &mut extra_frames,
+                )
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                numeric::invoke_compiled(
+                    f,
+                    args,
+                    self.globals,
+                    &mut self.constants,
+                    &mut self.numeric_cache,
+                    self.depth,
+                    None,
+                    &mut extra_frames,
+                )
+            }
+        }?;
+        Some(match fast {
+            Ok(v) => Ok(v),
+            Err(mut d) => {
+                if extra_frames.is_empty() {
+                    self.attach_backtrace(&mut d);
+                } else if d.backtrace.is_none() && d.code.starts_with("SHK-R") {
+                    let mut loc = d.span;
+                    for (name, call_span) in extra_frames.into_iter().rev() {
+                        if !loc.is_synthetic() {
+                            d.push_frame(name, loc);
+                        }
+                        loc = call_span;
+                    }
+                    for &(func, call_span) in self.call_stack.iter().rev() {
+                        if !loc.is_synthetic() {
+                            d.push_frame(self.frame_name(func), loc);
+                        }
+                        loc = call_span;
+                    }
+                }
+                Err(d)
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn try_apply_compiled(&mut self, fun: &Value, args: &[Value]) -> Option<Fallible<Value>> {
+        if self.fuel.is_some()
+            || self.cells.is_some()
+            || self.widgets.is_some()
+            || self.depth >= crate::CALL_DEPTH_LIMIT
+            || !matches!(fun, Value::Closure(..))
+        {
+            return None;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let control = &self.control;
+            if control.debugger.is_some() || control.coverage.is_some() || control.profile.is_some()
+            {
+                return None;
+            }
+            let cancel = |s| {
+                if control.cancelled() {
+                    Err(Diagnostic::new("SHK-R009", s, "task cancelled"))
+                } else {
+                    Ok(())
+                }
+            };
+            let poll: numeric::Poll =
+                (!control.deadlines.is_empty() || !control.groups.is_empty()).then_some(&cancel);
+            numeric::apply_compiled(
+                fun,
+                args,
+                self.globals,
+                &mut self.constants,
+                &mut self.numeric_cache,
+                self.depth,
+                poll,
+            )
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            numeric::apply_compiled(
+                fun,
+                args,
+                self.globals,
+                &mut self.constants,
+                &mut self.numeric_cache,
+                self.depth,
+                None,
+            )
+        }
+    }
+
+    fn invoke_at(
+        &mut self,
+        f: &'a Function,
+        mut args: Vec<Value>,
+        call_span: Span,
+    ) -> Fallible<Value> {
         // A caller can still run deferred code after a callee traps.
         let depth = self.depth;
         let measures = self.measures.len();
         self.call_stack.push((Some(f), call_span));
-        let result = match self.invoke_body(f, args) {
-            Ok(v) => Ok(v),
-            Err(mut d) => {
-                self.attach_backtrace(&mut d);
-                Err(d)
-            }
+        let result = match self.try_invoke_compiled(f, &mut args) {
+            Some(r) => r,
+            None => match self.invoke_body(f, args) {
+                Ok(v) => Ok(v),
+                Err(mut d) => {
+                    self.attach_backtrace(&mut d);
+                    Err(d)
+                }
+            },
         };
         self.call_stack.pop();
         self.depth = depth;
@@ -1375,7 +1517,81 @@ impl<'a> Operations for Vm<'a> {
         Ok(crate::standard::exact::binary(left, op, right, span)?)
     }
 
+    fn sort_by_fast(
+        &mut self,
+        xs: &crate::array::Buffer,
+        cmp: &Value,
+        span: Span,
+    ) -> Result<Option<Value>, Exit> {
+        if self.fuel.is_some() || self.cells.is_some() || self.widgets.is_some() {
+            return Ok(None);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        let outcome = {
+            let control = &self.control;
+            if control.debugger.is_some() || control.coverage.is_some() || control.profile.is_some()
+            {
+                return Ok(None);
+            }
+            let cancel = |s| {
+                if control.cancelled() {
+                    Err(Diagnostic::new("SHK-R009", s, "task cancelled"))
+                } else {
+                    Ok(())
+                }
+            };
+            let poll: numeric::Poll =
+                (!control.deadlines.is_empty() || !control.groups.is_empty()).then_some(&cancel);
+            numeric::sort_by_compiled(
+                xs,
+                cmp,
+                self.globals,
+                &mut self.constants,
+                &mut self.numeric_cache,
+                self.depth,
+                poll,
+                span,
+            )
+        };
+        #[cfg(target_family = "wasm")]
+        let outcome = numeric::sort_by_compiled(
+            xs,
+            cmp,
+            self.globals,
+            &mut self.constants,
+            &mut self.numeric_cache,
+            self.depth,
+            None,
+            span,
+        );
+        match outcome {
+            Some(Ok(v)) => Ok(Some(v)),
+            Some(Err(mut d)) => {
+                let callee = match cmp {
+                    Value::NamedFn(name) => self.globals.functions.get(name).map(|s| s.function),
+                    _ => None,
+                };
+                self.call_stack.push((callee, span));
+                self.attach_backtrace(&mut d);
+                self.call_stack.pop();
+                Err(d.into())
+            }
+            None => Ok(None),
+        }
+    }
+
     fn apply(&mut self, fun: &Value, args: Vec<Value>, span: Span) -> Eval {
+        if let Some(res) = self.try_apply_compiled(fun, &args) {
+            return match res {
+                Ok(v) => Ok(v),
+                Err(mut d) => {
+                    self.call_stack.push((None, span));
+                    self.attach_backtrace(&mut d);
+                    self.call_stack.pop();
+                    Err(d.into())
+                }
+            };
+        }
         match fun {
             Value::NamedFn(name) if self.globals.operations.contains_key(name) => {
                 self.perform(name, args, span)

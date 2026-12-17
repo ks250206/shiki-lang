@@ -44,7 +44,7 @@ pub fn finish(r: Eval) -> Fallible<V> {
 }
 // The task that a `Task.all` worker closure names (ADR 0170). Its body
 // cannot return or leave a loop, so only a trap ends it early.
-pub fn prepared(r: Result<portable::Job<'static>, Flow>) -> Fallible<portable::Job<'static>> {
+pub fn prepared<T>(r: Result<T, Flow>) -> Fallible<T> {
     match r {
         Ok(job) => Ok(job),
         Err(Flow::Trap(d)) => Err(d),
@@ -91,22 +91,37 @@ pub fn assertion(op: &str, l: V, r: V, s: Span) -> Fallible<()> {
     let ok = l.compare(op, &r, s)?;
     assertion_check(op, ok, &l, &r, s)
 }
+#[cold]
+#[inline(never)]
+fn depth_exceeded(s: Span) -> Diagnostic {
+    Diagnostic::new("SHK-R005", s, "call depth limit exceeded")
+}
+const CALL_LIMIT: usize = if cfg!(all(target_family = "wasm", not(target_os = "wasi"))) {
+    512
+} else {
+    10_000
+};
 // The interpreter's CALL_DEPTH_LIMIT (ADR 0117). A WASI module has the
 // same limit; a component keeps the smaller one of its fixed stack (ADR 0153).
+#[inline(always)]
 pub fn enter(d: usize, s: Span) -> Fallible<()> {
-    if d >= if cfg!(all(target_family = "wasm", not(target_os = "wasi"))) {
-        512
-    } else {
-        10_000
-    } || stack_low()
-    {
-        return Err(Diagnostic::new("SHK-R005", s, "call depth limit exceeded"));
+    if d >= CALL_LIMIT || ((d & 15) == 0 && stack_low()) {
+        return Err(depth_exceeded(s));
     }
     #[cfg(target_os = "wasi")]
     entered(s);
     #[cfg(not(target_family = "wasm"))]
     STACK.with(|stack| stack.site.set(s));
     portable::check(s)
+}
+// Pure leaf functions with no loops, calls or value allocations cannot exhaust
+// the stack before CALL_LIMIT or hang past a deadline.
+#[inline(always)]
+pub fn enter_leaf(d: usize, s: Span) -> Fallible<()> {
+    if d >= CALL_LIMIT {
+        return Err(depth_exceeded(s));
+    }
+    Ok(())
 }
 // The definition of the function entered last, for a host that runs out of
 // stack before the limit (ADR 0153). `shiki_depth_site` reads it after the
@@ -199,6 +214,25 @@ rebind!(i64, int_of);
 rebind!(f64, float_of);
 rebind!(bool, bool_of);
 rebind!(char, char_of);
+impl<T: Copy> Rebind<Option<T>> for Option<T> {
+    #[inline(always)]
+    fn rebind(&self) -> Option<T> {
+        *self
+    }
+}
+impl<T> Rebind<Option<T>> for V
+where
+    V: Rebind<T>,
+{
+    #[inline(always)]
+    fn rebind(&self) -> Option<T> {
+        if variant(self, "Some") {
+            Some(<V as Rebind<T>>::rebind(part(self, 0)))
+        } else {
+            None
+        }
+    }
+}
 // The mutable references of an assignment to a place of a local copy a
 // container only if another value shares it, as `assign_place` does
 // (ADR 0233).
@@ -344,18 +378,22 @@ pub fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
     }
     f()
 }
+fn init_stack_floors() {
+    // Stacks grow down on every host target.
+    let end = stack_position().saturating_sub(STACK_SIZE);
+    STACK.with(|stack| {
+        stack.calls.set(end + STACK_RESERVE);
+        stack.walks.set(end + STACK_LAST);
+    });
+}
 pub fn big_stack(main: fn(), trap: fn(Span) -> !) {
     if cfg!(target_family = "wasm") {
         return main();
     }
     let _ = STACK_TRAP.set(trap);
+    portable::register_worker_stack(STACK_SIZE, init_stack_floors);
     let thread = std::thread::Builder::new().stack_size(STACK_SIZE).spawn(move || {
-        // Stacks grow down on every host target.
-        let end = stack_position().saturating_sub(STACK_SIZE);
-        STACK.with(|stack| {
-            stack.calls.set(end + STACK_RESERVE);
-            stack.walks.set(end + STACK_LAST);
-        });
+        init_stack_floors();
         main()
     });
     if let Err(panic) = thread.expect("main thread").join() {
@@ -383,6 +421,9 @@ pub fn with_console(args: Vec<V>, d: usize, span: Span) -> Eval {
 }
 thread_local! {
     static HANDLERS: std::cell::RefCell<Vec<(&'static str, V)>> = const { std::cell::RefCell::new(vec![]) };
+}
+pub fn has_tls_handlers() -> bool {
+    CONSOLE.with_borrow(|c| !c.is_empty()) || HANDLERS.with_borrow(|h| !h.is_empty())
 }
 // `Op.handle(body, handler)` (ADR 0060, 0154): the handler is in scope while
 // the body runs, and removed however the body ends.
@@ -699,6 +740,11 @@ pub fn char_of(v: &V) -> char {
 }
 #[cold]
 #[inline(never)]
+pub fn unwrap_none(s: Span) -> Diagnostic {
+    Diagnostic::new("SHK-R003", s, "called unwrap on None")
+}
+#[cold]
+#[inline(never)]
 pub fn int_overflow(s: Span) -> Diagnostic {
     Diagnostic::new("SHK-R001", s, "integer overflow")
 }
@@ -812,6 +858,207 @@ scalar_put!(int_put, i64, Int, |x: i64| x as u64, Int);
 scalar_put!(float_put, f64, Float, f64::to_bits, Float);
 scalar_put!(bool_put, bool, Bool, u64::from, Bool);
 scalar_put!(char_put, char, Char, |c: char| u64::from(c as u32), Char);
+macro_rules! scalar_push {
+    ($name:ident, $t:ty, $kind:ident, $word:expr, $lit:ident) => {
+        #[inline(always)]
+        pub fn $name(v: &mut V, x: $t, s: Span) -> Fallible<()> {
+            if let V::Array(array::Buffer::Packed(p), _) = v
+                && p.kind == array::Kind::$kind
+            {
+                Arc::make_mut(p).push_word($word(x));
+                return Ok(());
+            }
+            v.grow_in_place("push", V::Lit(Literal::$lit(x)), s)
+        }
+    };
+}
+scalar_push!(int_push, i64, Int, |x: i64| x as u64, Int);
+scalar_push!(float_push, f64, Float, f64::to_bits, Float);
+scalar_push!(bool_push, bool, Bool, u64::from, Bool);
+scalar_push!(char_push, char, Char, |c: char| u64::from(c as u32), Char);
+#[inline(always)]
+pub fn array_check_bounds(v: &V, i: i64, s: Span) -> Fallible<()> {
+    if let V::Array(xs, _) = v {
+        array::offset(i, xs.len(), s)?;
+        return Ok(());
+    }
+    v.check_index(&V::Lit(Literal::Int(i)), s)
+}
+/// Borrowed read-only view of a local scalar array hoisted outside a loop.
+pub enum SliceRef<'a> {
+    Packed(&'a [u64]),
+    Other(&'a V),
+}
+impl<'a> SliceRef<'a> {
+    #[inline(always)]
+    pub fn new(v: &'a V, kind: array::Kind) -> Self {
+        if let V::Array(array::Buffer::Packed(p), _) = v
+            && p.kind == kind
+        {
+            Self::Packed(&p.data)
+        } else {
+            Self::Other(v)
+        }
+    }
+    #[inline(always)]
+    pub fn len(&self) -> i64 {
+        match self {
+            Self::Packed(s) => s.len() as i64,
+            Self::Other(v) => array_len(v),
+        }
+    }
+    #[inline(always)]
+    pub fn int_at(&self, i: i64, s: Span) -> Fallible<i64> {
+        match self {
+            Self::Packed(xs) => Ok(xs[array::offset(i, xs.len(), s)?] as i64),
+            Self::Other(v) => int_at(v, i, s),
+        }
+    }
+    #[inline(always)]
+    pub fn float_at(&self, i: i64, s: Span) -> Fallible<f64> {
+        match self {
+            Self::Packed(xs) => Ok(f64::from_bits(xs[array::offset(i, xs.len(), s)?])),
+            Self::Other(v) => float_at(v, i, s),
+        }
+    }
+    #[inline(always)]
+    pub fn bool_at(&self, i: i64, s: Span) -> Fallible<bool> {
+        match self {
+            Self::Packed(xs) => Ok(xs[array::offset(i, xs.len(), s)?] != 0),
+            Self::Other(v) => bool_at(v, i, s),
+        }
+    }
+    #[inline(always)]
+    pub fn char_at(&self, i: i64, s: Span) -> Fallible<char> {
+        match self {
+            Self::Packed(xs) => Ok(char::from_u32(xs[array::offset(i, xs.len(), s)?] as u32).expect("packed char")),
+            Self::Other(v) => char_at(v, i, s),
+        }
+    }
+}
+/// Borrowed mutable view of a local scalar array hoisted outside a loop
+/// (runs `Arc::make_mut` once before the loop instead of on every store).
+pub enum SliceMut<'a> {
+    Packed(&'a mut [u64]),
+    Other(&'a mut V),
+}
+impl<'a> SliceMut<'a> {
+    #[inline(always)]
+    pub fn new(v: &'a mut V, kind: array::Kind) -> Self {
+        let ok = matches!(v, V::Array(array::Buffer::Packed(p), _) if p.kind == kind);
+        if ok {
+            let V::Array(array::Buffer::Packed(p), _) = v else {
+                unreachable!()
+            };
+            Self::Packed(array::Packed::words_mut(p))
+        } else {
+            Self::Other(v)
+        }
+    }
+    #[inline(always)]
+    pub fn len(&self) -> i64 {
+        match self {
+            Self::Packed(s) => s.len() as i64,
+            Self::Other(v) => array_len(v),
+        }
+    }
+    #[inline(always)]
+    pub fn check_bounds(&self, i: i64, s: Span) -> Fallible<()> {
+        match self {
+            Self::Packed(xs) => {
+                array::offset(i, xs.len(), s)?;
+                Ok(())
+            }
+            Self::Other(v) => array_check_bounds(v, i, s),
+        }
+    }
+    #[inline(always)]
+    pub fn int_at(&self, i: i64, s: Span) -> Fallible<i64> {
+        match self {
+            Self::Packed(xs) => Ok(xs[array::offset(i, xs.len(), s)?] as i64),
+            Self::Other(v) => int_at(v, i, s),
+        }
+    }
+    #[inline(always)]
+    pub fn float_at(&self, i: i64, s: Span) -> Fallible<f64> {
+        match self {
+            Self::Packed(xs) => Ok(f64::from_bits(xs[array::offset(i, xs.len(), s)?])),
+            Self::Other(v) => float_at(v, i, s),
+        }
+    }
+    #[inline(always)]
+    pub fn bool_at(&self, i: i64, s: Span) -> Fallible<bool> {
+        match self {
+            Self::Packed(xs) => Ok(xs[array::offset(i, xs.len(), s)?] != 0),
+            Self::Other(v) => bool_at(v, i, s),
+        }
+    }
+    #[inline(always)]
+    pub fn char_at(&self, i: i64, s: Span) -> Fallible<char> {
+        match self {
+            Self::Packed(xs) => Ok(char::from_u32(xs[array::offset(i, xs.len(), s)?] as u32).expect("packed char")),
+            Self::Other(v) => char_at(v, i, s),
+        }
+    }
+    #[inline(always)]
+    pub fn int_put(&mut self, i: i64, x: i64, s: Span) -> Fallible<()> {
+        match self {
+            Self::Packed(xs) => {
+                let j = array::offset(i, xs.len(), s)?;
+                xs[j] = x as u64;
+                Ok(())
+            }
+            Self::Other(v) => int_put(v, i, x, s),
+        }
+    }
+    #[inline(always)]
+    pub fn float_put(&mut self, i: i64, x: f64, s: Span) -> Fallible<()> {
+        match self {
+            Self::Packed(xs) => {
+                let j = array::offset(i, xs.len(), s)?;
+                xs[j] = x.to_bits();
+                Ok(())
+            }
+            Self::Other(v) => float_put(v, i, x, s),
+        }
+    }
+    #[inline(always)]
+    pub fn bool_put(&mut self, i: i64, x: bool, s: Span) -> Fallible<()> {
+        match self {
+            Self::Packed(xs) => {
+                let j = array::offset(i, xs.len(), s)?;
+                xs[j] = u64::from(x);
+                Ok(())
+            }
+            Self::Other(v) => bool_put(v, i, x, s),
+        }
+    }
+    #[inline(always)]
+    pub fn char_put(&mut self, i: i64, x: char, s: Span) -> Fallible<()> {
+        match self {
+            Self::Packed(xs) => {
+                let j = array::offset(i, xs.len(), s)?;
+                xs[j] = u64::from(x as u32);
+                Ok(())
+            }
+            Self::Other(v) => char_put(v, i, x, s),
+        }
+    }
+}
+#[inline(always)]
+pub fn str_len(v: &V) -> i64 {
+    match v {
+        V::Lit(Literal::String(t)) => t.char_len() as i64,
+        _ => unreachable!("checked String"),
+    }
+}
+#[inline(always)]
+pub fn str_byte_len(v: &V) -> i64 {
+    match v {
+        V::Lit(Literal::String(t)) => t.len() as i64,
+        _ => unreachable!("checked String"),
+    }
+}
 #[inline(always)]
 pub fn array_len(v: &V) -> i64 {
     match v {
@@ -898,4 +1145,53 @@ pub mod cli {
             V::variant("Ok", vec![value], span)
         })
     }
+}
+/// Typed `Array[Scalar].sort_by` avoiding per-comparison boxing and `Vec<V>` allocation (#270).
+#[inline]
+pub fn sort_by_packed<F>(v: V, kind: array::Kind, mut cmp: F, s: Span) -> Fallible<V>
+where
+    F: FnMut(u64, u64) -> Fallible<i64>,
+{
+    let V::Array(xs, _) = v else {
+        unreachable!("checked array")
+    };
+    if let array::Buffer::Packed(p) = &xs
+        && p.kind == kind
+    {
+        let slice = &p.data;
+        let order = operations::sort_indices(slice.len(), |a, b| cmp(slice[a], slice[b]))?;
+        let mut out = Vec::with_capacity(order.len());
+        for i in order {
+            out.push(slice[i]);
+        }
+        return Ok(V::Array(array::Buffer::packed(kind, out), 1));
+    }
+    let mut words = Vec::with_capacity(xs.len());
+    for i in 0..xs.len() {
+        words.push(array::Kind::scalar(&xs.item(i)).expect("checked scalar").1);
+    }
+    let order = operations::sort_indices(words.len(), |a, b| cmp(words[a], words[b]))?;
+    let mut out = Vec::with_capacity(order.len());
+    for i in order {
+        out.push(words[i]);
+    }
+    let _ = s;
+    Ok(V::Array(array::Buffer::packed(kind, out), 1))
+}
+/// Direct `Array[T].sort_by` for inline closures without per-comparison `Vec<V>` allocation (#270).
+#[inline]
+pub fn sort_by_values<F>(v: V, mut cmp: F, s: Span) -> Fallible<V>
+where
+    F: FnMut(&V, &V) -> Fallible<i64>,
+{
+    let V::Array(xs, _) = v else {
+        unreachable!("checked array")
+    };
+    let items: &[V] = &xs;
+    let order = operations::sort_indices(items.len(), |a, b| cmp(&items[a], &items[b]))?;
+    let mut out = Vec::with_capacity(order.len());
+    for i in order {
+        out.push(items[i].clone());
+    }
+    V::array(out, s)
 }

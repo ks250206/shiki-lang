@@ -78,6 +78,15 @@ impl Packed {
         }
         self.data.push(word);
     }
+
+    #[inline]
+    pub fn words_mut(xs: &mut Arc<Self>) -> &mut [u64] {
+        let values = Arc::make_mut(xs);
+        if values.view.get().is_some() {
+            values.view.take();
+        }
+        &mut values.data
+    }
 }
 
 #[derive(Clone)]
@@ -393,15 +402,23 @@ impl Deref for Buffer {
     }
 }
 
-#[inline]
+#[cold]
+#[inline(never)]
+fn out_of_bounds(i: i64, len: usize, span: Span) -> Diagnostic {
+    Diagnostic::new(
+        "SHK-R007",
+        span,
+        format!("index {i} out of bounds for length {len}"),
+    )
+}
+
+#[inline(always)]
 pub fn offset(i: i64, len: usize, span: Span) -> Fallible<usize> {
-    usize::try_from(i).ok().filter(|&j| j < len).ok_or_else(|| {
-        Diagnostic::new(
-            "SHK-R007",
-            span,
-            format!("index {i} out of bounds for length {len}"),
-        )
-    })
+    if (i as u64) < (len as u64) {
+        Ok(i as usize)
+    } else {
+        Err(out_of_bounds(i, len, span))
+    }
 }
 
 #[cfg(test)]

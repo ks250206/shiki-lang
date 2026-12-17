@@ -552,12 +552,64 @@ function replaceOwned(values, index, value, span) {
   return deepen(values, value, span);
 }
 function assignPlaceOwned(value, path, item, span) {
-  if (path.length === 0 || typeof path[0] === "string" || !plainArray(value)) return assignPlace(value, path, item, span);
+  if (path.length === 0) return item;
+  if (value.soa) return assignPlace(value, path, item, span);
+  if (typeof path[0] === "string") {
+    const [step, rest] = [path[0], path.slice(1)];
+    if (value.tag !== undefined) {
+      const idx = Number(step);
+      const inner = assignPlaceOwned(value.fields[idx], rest, item, span);
+      if (value[OWNED]) {
+        value.fields[idx] = inner;
+        return deepen(value, inner, span);
+      }
+      const fields = value.fields.slice();
+      fields[idx] = inner;
+      const fresh = variant(value.tag, fields, span);
+      fresh[OWNED] = true;
+      return fresh;
+    }
+    const inner = assignPlaceOwned(value.fields[step], rest, item, span);
+    if (value[OWNED]) {
+      value.fields[step] = inner;
+      return deepen(value, inner, span);
+    }
+    const fresh = record(value.name, { ...value.fields, [step]: inner }, span);
+    fresh[OWNED] = true;
+    return fresh;
+  }
+  if (!plainArray(value)) return assignPlace(value, path, item, span);
   const [[index, site], rest] = [path[0], path.slice(1)];
   const inner = assignPlace(at(value, index, site), rest, item, span);
   value = own(value, x => x.slice(), span);
   value[slot(value, index)] = inner;
   return deepen(value, inner, span);
+}
+function ownedPlaceMethod(ctx, value, path, op, args, span) {
+  if (path.length === 0) return ownedMethod(ctx, value, op, args, span);
+  if (value.soa) return assignPlace(value, path, method(ctx, readPlace(value, path), op, args, 0, span), span);
+  const [step, rest] = [path[0], path.slice(1)];
+  if (value.tag !== undefined) {
+    const idx = Number(step);
+    const updated = ownedPlaceMethod(ctx, value.fields[idx], rest, op, args, span);
+    if (value[OWNED]) {
+      value.fields[idx] = updated;
+      return deepen(value, updated, span);
+    }
+    const fields = value.fields.slice();
+    fields[idx] = updated;
+    const fresh = variant(value.tag, fields, span);
+    fresh[OWNED] = true;
+    return fresh;
+  }
+  const updated = ownedPlaceMethod(ctx, value.fields[step], rest, op, args, span);
+  if (value[OWNED]) {
+    value.fields[step] = updated;
+    return deepen(value, updated, span);
+  }
+  const fresh = record(value.name, { ...value.fields, [step]: updated }, span);
+  fresh[OWNED] = true;
+  return fresh;
 }
 function record(name, fields, span) {
   const parts = Object.values(fields);

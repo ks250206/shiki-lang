@@ -645,7 +645,7 @@ fn sort_by<E>(
     Ok(order.into_iter().map(|i| xs[i].clone()).collect())
 }
 
-fn sort_indices<E>(
+pub fn sort_indices<E>(
     len: usize,
     mut compare: impl FnMut(usize, usize) -> Result<i64, E>,
 ) -> Result<Vec<usize>, E> {
@@ -1113,6 +1113,16 @@ pub trait Operations: Sized {
         Ok(())
     }
     fn apply(&mut self, fun: &Value, args: Vec<Value>, span: Span) -> Result<Value, Self::Error>;
+    /// Optional fast path for `Array.sort_by` (e.g. compiled comparator in the
+    /// interpreter, #270).
+    fn sort_by_fast(
+        &mut self,
+        _xs: &Buffer,
+        _cmp: &Value,
+        _span: Span,
+    ) -> Result<Option<Value>, Self::Error> {
+        Ok(None)
+    }
     /// A method call with dynamic dispatch, as `base.name(args)` (ADR 0104).
     fn call_method(
         &mut self,
@@ -1851,11 +1861,15 @@ pub trait Operations: Sized {
                 }
             }
             (Value::Array(xs, _), "sort_by") => {
-                let items = sort_by(xs, |a, b| {
-                    self.apply(&args[0], vec![a.clone(), b.clone()], span)
-                        .map(|n| n.integer())
-                })?;
-                Value::array(items, span)?
+                if let Some(sorted) = self.sort_by_fast(xs, &args[0], span)? {
+                    sorted
+                } else {
+                    let items = sort_by(xs, |a, b| {
+                        self.apply(&args[0], vec![a.clone(), b.clone()], span)
+                            .map(|n| n.integer())
+                    })?;
+                    Value::array(items, span)?
+                }
             }
             (Value::Array(xs, _), "contains" | "index_of") => {
                 let pos = match xs {

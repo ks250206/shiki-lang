@@ -516,3 +516,174 @@ fn main() effects { Console } {
         Some(("SHK-R007", "v.pos")),
     );
 }
+
+#[test]
+fn self_recursive_functions_and_string_loops_match_reference() {
+    // Issue #268: self-recursive compiled frames preserve value semantics
+    // (including mut array/struct rebinds and shared snapshots), UTF-8 string
+    // ops match the reference evaluator, and depth limits / traps match.
+    compare_program(
+        r#"struct Node { item: Int, left: Int, right: Int }
+struct Tape { tape: Array[Int], pos: Int }
+
+fn build(mut nodes: Array[Node], item: Int, depth: Int) -> (Array[Node], Int) {
+  let idx = nodes.len()
+  nodes = nodes.push(Node { item: item, left: -1, right: -1 })
+  if depth > 0 {
+    let (n1, l) = build(nodes, item * 2 + 1, depth - 1)
+    let (n2, r) = build(n1, item * 2 + 2, depth - 1)
+    nodes = n2
+    nodes[idx] = Node { item: item, left: l, right: r }
+  }
+  (nodes, idx)
+}
+
+fn step_tape(t: Tape, n: Int) -> Tape {
+  let Tape { tape: mut tape, pos: mut pos } = t
+  if n == 0 {
+    return Tape { tape: tape, pos: pos }
+  }
+  tape[pos] = tape[pos] + n
+  pos = (pos + 1) % tape.len()
+  step_tape(Tape { tape: tape, pos: pos }, n - 1)
+}
+
+fn mutate_copy(mut xs: Array[Int], n: Int) -> Array[Int] {
+  if n <= 0 {
+    return xs
+  }
+  xs[n % xs.len()] = xs[n % xs.len()] + n
+  mutate_copy(xs, n - 1)
+}
+
+fn main() effects { Console } {
+  let (nodes, root) = build([], 0, 3)
+  println(nodes.len().to_string() + " " + root.to_string() + " " + nodes[root].left.to_string())
+
+  let orig = [1, 2, 3]
+  let updated = mutate_copy(orig, 5)
+  println(orig.to_string() + " " + updated.to_string())
+
+  let t0 = Tape { tape: [0, 0, 0], pos: 0 }
+  let t1 = step_tape(t0, 6)
+  println(t0.tape.to_string() + " " + t1.tape.to_string() + " " + t1.pos.to_string())
+
+  let s = "abあ🙂z"
+  let mut rebuilt = ""
+  let mut codes = 0
+  for c in s.chars() {
+    rebuilt = rebuilt + c.to_string()
+    codes += c.to_int()
+  }
+  println(rebuilt + " " + s.len().to_string() + " " + s.byte_len().to_string() + " " + codes.to_string())
+  println(s.get(2).unwrap().to_string() + " " + s.get(3).unwrap().to_string())
+}
+"#,
+        "15 0 1\n[1, 2, 3] [4, 7, 10]\n[0, 0, 0] [9, 7, 5] 0\nabあ🙂z 5 10 141249\nあ 🙂\n",
+        None,
+    );
+
+    // String.get(oob).unwrap() traps with the same code and span.
+    compare_program(
+        r#"fn main() effects { Console } {
+  let s = "abc"
+  let mut c = 'a'
+  for i in 0..<5 {
+    c = s.get(i).unwrap()
+  }
+  println(c)
+}
+"#,
+        "",
+        Some(("SHK-R003", "s.get(i).unwrap()")),
+    );
+
+    // Self-recursive call depth limit traps with SHK-R005 at the function name.
+    compare_program(
+        r#"fn dive(n: Int) -> Int {
+  if n == 0 { 0 } else { 1 + dive(n - 1) }
+}
+fn main() effects { Console } {
+  println(dive(12000))
+}
+"#,
+        "",
+        Some(("SHK-R005", "dive")),
+    );
+}
+
+#[test]
+fn sort_by_compiled_fast_path_matches_reference_and_traps() {
+    // Issue #270: compiled comparator fast path for packed scalars and values
+    // preserves tie-breaking stability, captures, and trap diagnostics.
+    compare_program(
+        r#"struct Item { k: Int, id: Int }
+
+fn cmp_desc(a: Int, b: Int) -> Int { b - a }
+
+fn main() effects { Console } {
+  let bias = 3
+  let xs = [5, 1, 4, 2, 3, 2]
+  println(xs.sort_by(cmp_desc))
+  println(xs.sort_by(fn(a: Int, b: Int) { (a + bias) % 4 - (b + bias) % 4 }))
+  let items = [
+    Item { k: 2, id: 1 },
+    Item { k: 1, id: 2 },
+    Item { k: 2, id: 3 },
+    Item { k: 1, id: 4 },
+  ]
+  let sorted = items.sort_by(fn(a: Item, b: Item) { a.k - b.k })
+  for it in sorted {
+    println(it.k.to_string() + ":" + it.id.to_string())
+  }
+}
+"#,
+        "[5, 4, 3, 2, 2, 1]\n[5, 1, 2, 2, 3, 4]\n1:2\n1:4\n2:1\n2:3\n",
+        None,
+    );
+
+    compare_program(
+        r#"fn main() effects { Console } {
+  let xs = [2, 0, 1]
+  println(xs.sort_by(fn(a: Int, b: Int) { 10 / a - 10 / b }))
+}
+"#,
+        "",
+        Some(("SHK-R002", "10 / b")),
+    );
+}
+
+#[test]
+fn inlined_callee_traps_keep_exact_backtrace_frames() {
+    // Issue #268: traps inside a callee inlined into a compiled `FnTemplate`
+    // (including non-scalar Array arguments and recursive callers) must match
+    // the exact backtrace frames produced by the debug reference evaluator.
+    let src = r#"fn pick(xs: Array[Int], i: Int) -> Int {
+  xs[i]
+}
+
+fn outer(xs: Array[Int], i: Int) -> Int {
+  pick(xs, i) + 1
+}
+
+fn main() effects { Console } {
+  println(outer([1, 2], 9))
+}
+"#;
+    let program = parse(src).unwrap();
+    let checked = check(&program).unwrap();
+    let mut fast_out = vec![];
+    let fast_err = checked.run(&mut fast_out).unwrap_err();
+    let mut dbg_out = vec![];
+    let dbg_err = checked
+        .debug(&mut dbg_out, Arc::new(|_, _, _| true))
+        .unwrap_err();
+    assert_eq!(fast_err.code, dbg_err.code);
+    assert_eq!(fast_err.span, dbg_err.span);
+    assert_eq!(fast_err.backtrace, dbg_err.backtrace);
+    let frames = &fast_err.backtrace.as_ref().expect("backtrace").frames;
+    assert_eq!(frames.len(), 3, "{frames:?}");
+    assert_eq!(frames[0].function, "pick");
+    assert_eq!(frames[1].function, "outer");
+    assert_eq!(frames[2].function, "main");
+}

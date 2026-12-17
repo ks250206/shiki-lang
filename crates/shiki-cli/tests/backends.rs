@@ -3539,3 +3539,263 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
     }
     found
 }
+
+#[test]
+#[ignore = "requires rustc (run in CI)"]
+fn native_copy_structs_parallel_tasks_and_sort_by_match_interpreter() {
+    let dir = tempdir().unwrap();
+
+    // 1. Unboxed Copy structs, Option<Copy>, Array[CopyStruct] in-place writes,
+    //    borrowing match, and native sort_by (#269, #270).
+    let structs_and_sort = dir.path().join("structs_sort.shiki");
+    fs::write(
+        &structs_and_sort,
+        r#"struct Vec3 { x: F64, y: F64, z: F64 }
+struct Body { pos: Vec3, mass: F64 }
+enum Tag { A(Int), B(Vec3) }
+
+fn add_v(a: Vec3, b: Vec3) -> Vec3 {
+  Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+fn find_positive(v: Vec3) -> Option[Vec3] {
+  if v.x > 0.0 { Some(v) } else { None }
+}
+
+fn main() effects { Console } {
+  let mut bodies = [
+    Body { pos: Vec3 { x: 1.0, y: 2.0, z: 3.0 }, mass: 4.0 },
+    Body { pos: Vec3 { x: -1.0, y: 0.5, z: 2.0 }, mass: 2.0 },
+  ]
+  let snap = bodies
+  for i in 0..<bodies.len() {
+    let mut b = bodies[i]
+    b.pos = add_v(b.pos, Vec3 { x: 2.0, y: -1.0, z: 0.5 })
+    b.mass += 1.0
+    bodies[i] = b
+  }
+  for i in 0..<bodies.len() {
+    let opt = find_positive(bodies[i].pos)
+    match opt {
+      Some(v) => println("pos:" + v.x.to_string() + "," + v.y.to_string() + "," + bodies[i].mass.to_string()),
+      None => println("none"),
+    }
+  }
+  println("snap:" + snap[0].pos.x.to_string() + "," + snap[0].mass.to_string())
+
+  let tags = [Tag.A(10), Tag.B(Vec3 { x: 3.0, y: 4.0, z: 5.0 })]
+  for i in 0..<tags.len() {
+    match tags[i] {
+      Tag.A(n) => println("A:" + n.to_string()),
+      Tag.B(v) => println("B:" + v.x.to_string() + "," + v.z.to_string()),
+    }
+  }
+
+  let bias = 3
+  let xs = [5, 1, 4, 2, 3, 2]
+  println(xs.sort_by(fn(a: Int, b: Int) { (a + bias) % 4 - (b + bias) % 4 }))
+  let bs = bodies.sort_by(fn(a: Body, b: Body) { (a.mass - b.mass).to_int().unwrap() })
+  println(bs[0].mass.to_string() + "," + bs[1].mass.to_string())
+}
+"#,
+    )
+    .unwrap();
+
+    // 2. Multi-threaded Task.all / Task.join / Task.zip: deterministic result
+    //    and stdout ordering, error propagation, and SHK-R005 worker limit (#269).
+    let parallel = dir.path().join("parallel.shiki");
+    fs::write(
+        &parallel,
+        r#"async fn work(id: Int) -> Int effects { Async, Console } {
+  let mut acc = 0
+  for i in 0..<2000 {
+    acc += (i + id) % 17
+  }
+  println("worker:" + id.to_string())
+  acc + id
+}
+
+async fn main() effects { Async, Console } {
+  let xs = await Task.all([0, 1, 2, 3], 4, work)
+  println(xs)
+  let pair = await Task.join(work(10), work(20))
+  println(pair)
+  let (c, d) = await Task.zip(work(30), work(40))
+  println(c.to_string() + "," + d.to_string())
+}
+"#,
+    )
+    .unwrap();
+
+    // 3. Trap parity for sort_by comparator and parallel task failure.
+    let sort_trap = dir.path().join("sort_trap.shiki");
+    fs::write(
+        &sort_trap,
+        "fn main() effects { Console } {\n  let xs = [2, 0, 1]\n  println(xs.sort_by(fn(a: Int, b: Int) { 10 / a - 10 / b }))\n}\n",
+    )
+    .unwrap();
+
+    let par_trap = dir.path().join("par_trap.shiki");
+    fs::write(
+        &par_trap,
+        r#"async fn fail_at(id: Int) -> Int effects { Async, Console } {
+  println("before:" + id.to_string())
+  if id == 1 {
+    return 10 / 0
+  }
+  id
+}
+async fn main() effects { Async, Console } {
+  let _ = await Task.all([0, 1, 2], 3, fail_at)
+}
+"#,
+    )
+    .unwrap();
+
+    for path in [&structs_and_sort, &parallel] {
+        let interp = cli(&["run", path.to_str().unwrap()]);
+        assert!(
+            interp.status.success(),
+            "{}",
+            String::from_utf8_lossy(&interp.stderr)
+        );
+        let native = cli(&["run", path.to_str().unwrap(), "--target", "native"]);
+        assert!(
+            native.status.success(),
+            "{}",
+            String::from_utf8_lossy(&native.stderr)
+        );
+        assert_eq!(native.stdout, interp.stdout, "{}", path.display());
+    }
+
+    for path in [&sort_trap, &par_trap] {
+        let interp = cli(&["run", path.to_str().unwrap(), "--format", "json"]);
+        let native = cli(&[
+            "run",
+            path.to_str().unwrap(),
+            "--target",
+            "native",
+            "--format",
+            "json",
+        ]);
+        assert!(!interp.status.success());
+        assert!(!native.status.success());
+        let id: serde_json::Value = serde_json::from_slice(&interp.stderr).unwrap();
+        let nd: serde_json::Value = serde_json::from_slice(&native.stderr).unwrap();
+        assert_eq!(nd["code"], id["code"], "{}", path.display());
+        assert_eq!(nd["line"], id["line"], "{}", path.display());
+        assert_eq!(nd["column"], id["column"], "{}", path.display());
+        if *path == sort_trap {
+            assert_eq!(native.stdout, interp.stdout, "{}", path.display());
+        } else {
+            assert!(
+                native.stdout.starts_with(b"before:0\nbefore:1\n"),
+                "{}",
+                String::from_utf8_lossy(&native.stdout)
+            );
+        }
+    }
+
+    // 4. Parallel cancellation, deep worker recursion, Task.select cooperative
+    //    yield, and nested Task.all cancellation propagation (#269).
+    let par_cancel = dir.path().join("par_cancel.shiki");
+    fs::write(
+        &par_cancel,
+        r#"async fn spin(x: Int) -> Int effects { Async } {
+  let mut n = x
+  while n > 0 { n = n + 1 - 1 }
+  n
+}
+async fn boom(x: Int) -> Int effects { Async } { 1 / x }
+async fn main() effects { Async } {
+  let _ = await Task.join(spin(1), boom(0))
+}
+"#,
+    )
+    .unwrap();
+
+    let par_deep = dir.path().join("par_deep.shiki");
+    fs::write(
+        &par_deep,
+        r#"fn dive(n: Int) -> Int {
+  if n == 0 { 0 } else { 1 + dive(n - 1) }
+}
+async fn go(n: Int) -> Int effects { Async } { dive(n) }
+async fn main() effects { Async, Console } {
+  println(await Task.join(go(10), go(4000)))
+}
+"#,
+    )
+    .unwrap();
+
+    let par_select = dir.path().join("par_select.shiki");
+    fs::write(
+        &par_select,
+        r#"async fn spin(x: Int) -> Int effects { Async } {
+  let mut n = x
+  while n > 0 { n = n + 1 - 1 }
+  n
+}
+async fn quick(x: Int) -> Int effects { Async } { x + 1 }
+async fn main() effects { Async, Console } {
+  println(await Task.select(spin(1), quick(41)))
+}
+"#,
+    )
+    .unwrap();
+
+    let par_nested_cancel = dir.path().join("par_nested_cancel.shiki");
+    fs::write(
+        &par_nested_cancel,
+        r#"async fn spin_one(x: Int) -> Int effects { Async } {
+  let mut n = x
+  while n > 0 { n = n + 1 - 1 }
+  n
+}
+async fn outer_spin(x: Int) -> Int effects { Async } {
+  let xs = await Task.all([x, x], 2, spin_one)
+  xs[0]
+}
+async fn boom(x: Int) -> Int effects { Async } { 1 / x }
+async fn main() effects { Async } {
+  let _ = await Task.join(outer_spin(1), boom(0))
+}
+"#,
+    )
+    .unwrap();
+
+    for path in [&par_deep, &par_select] {
+        let interp = cli(&["run", path.to_str().unwrap()]);
+        assert!(
+            interp.status.success(),
+            "{}",
+            String::from_utf8_lossy(&interp.stderr)
+        );
+        let native = cli(&["run", path.to_str().unwrap(), "--target", "native"]);
+        assert!(
+            native.status.success(),
+            "{}",
+            String::from_utf8_lossy(&native.stderr)
+        );
+        assert_eq!(native.stdout, interp.stdout, "{}", path.display());
+    }
+
+    for path in [&par_cancel, &par_nested_cancel] {
+        let interp = cli(&["run", path.to_str().unwrap(), "--format", "json"]);
+        let native = cli(&[
+            "run",
+            path.to_str().unwrap(),
+            "--target",
+            "native",
+            "--format",
+            "json",
+        ]);
+        assert!(!interp.status.success());
+        assert!(!native.status.success());
+        let id: serde_json::Value = serde_json::from_slice(&interp.stderr).unwrap();
+        let nd: serde_json::Value = serde_json::from_slice(&native.stderr).unwrap();
+        assert_eq!(nd["code"], id["code"], "{}", path.display());
+        assert_eq!(nd["line"], id["line"], "{}", path.display());
+        assert_eq!(nd["column"], id["column"], "{}", path.display());
+    }
+}

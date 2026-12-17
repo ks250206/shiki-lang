@@ -7030,7 +7030,7 @@ impl Checker<'_> {
     // Only statement positions have a resumable continuation. Operands,
     // guards, initializers, contracts and nested closures use expr() above.
     fn flow_expr(&mut self, expr: &Expr, item: Option<&Ty>) -> Fallible<Ty> {
-        stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || self.infer(expr, item))
+        stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || self.infer(expr, item))
     }
 
     fn infer(&mut self, expr: &Expr, item: Option<&Ty>) -> Fallible<Ty> {
