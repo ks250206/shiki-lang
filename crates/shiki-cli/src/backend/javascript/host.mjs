@@ -72,9 +72,15 @@ async function withHost(options, run) {
         break;
       case "files": {
         // ADR 0068: one root shared by every allowed operation.
+        // Accept optional `temp` so policies shared with interpreter/native work (#324).
         if (!value || typeof value !== "object" || Array.isArray(value) ||
-            Object.keys(value).some(k => k !== "root" && k !== "allow"))
-          throw new TypeError("expected files: { root, allow }");
+            Object.keys(value).some(k => k !== "root" && k !== "allow" && k !== "temp"))
+          throw new TypeError("expected files: { root, allow, temp? }");
+        if (value.temp !== undefined && value.temp !== null) {
+          const temp = fromJS("String", value.temp);
+          if (!temp || temp[0] === "/" || /[\\:\0]/u.test(temp) || temp.split("/").includes(".."))
+            throw new TypeError("expected files.temp to be a relative path inside the granted directory");
+        }
         const allow = fromJS(["array", "String"], value.allow);
         if (!allow.length) throw new TypeError("files.allow must name at least one permission");
         if (new Set(allow).size !== allow.length) throw new TypeError("duplicate file permission");
@@ -164,9 +170,13 @@ async function fileOp(host, op, raw, value, span) {
   const names = raw.split("/");
   if (!raw || raw[0] === "/" || /[\\:\0]/u.test(raw) || names.includes(".."))
     throw new Error("expected a relative path inside the granted directory");
+  const trailingSlash = raw.endsWith("/");
+  if (trailingSlash && !read && op !== "Fs.create_dir")
+    throw new Error("is a directory: " + raw);
   const parts = names.filter(x => x && x !== ".");
   const leaf = op === "Fs.list" ? undefined : parts.pop();
-  if (!leaf && op !== "Fs.list") throw new Error("expected a regular file");
+  if (!leaf && op !== "Fs.list")
+    throw new Error(op === "Fs.create_dir" ? "file already exists: " + raw : "expected a regular file");
   const { fs } = host, c = fs.constants;
   const base = () => "/proc/self/fd/" + dir.fd;
   const opened = [];
@@ -190,6 +200,10 @@ async function fileOp(host, op, raw, value, span) {
     const tooLarge = () => new Error(!text ? "byte limit exceeded" :
       limit === 4194304 ? "text exceeds 4 MiB" : "text exceeds " + limit + " bytes");
     if (read) {
+      if (trailingSlash) {
+        const stat = await fs.lstat(path);
+        throw new Error(stat.isDirectory() ? "expected a regular file" : "not a directory: " + raw);
+      }
       const file = await fs.open(path, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK);
       opened.push(file);
       const stat = await file.stat();
@@ -221,6 +235,7 @@ async function replaceFile(host, op, raw, value) {
   const names = raw.split("/");
   if (!raw || raw[0] === "/" || /[\\:\0]/u.test(raw) || names.includes(".."))
     throw new Error("expected a relative path inside the granted directory");
+  if (raw.endsWith("/")) throw new Error("is a directory: " + raw);
   const text = op === "Fs.replace_text";
   const bytes = text ? new TextEncoder().encode(value) : checkedBytes(value);
   let dir = host?.modify_root;

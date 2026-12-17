@@ -123,7 +123,11 @@ fn run(args: &[&str]) -> Result<()> {
         ["notebook", "--stdio"] => serve(false)?,
         ["notebook", "serve", rest @ ..] => crate::notebook::serve::command(rest)?,
         ["notebook", file, flags @ ..] => export(file, flags)?,
-        ["inspect", file] | ["inspect", file, "--format", "json"] => {
+        ["inspect", file]
+        | ["inspect", file, "--format", "json"]
+        | ["inspect", file, "--format=json"]
+        | ["inspect", "--format", "json", file]
+        | ["inspect", "--format=json", file] => {
             println!("{}", snapshot(file)?.describe())
         }
         ["patch", file, change] => {

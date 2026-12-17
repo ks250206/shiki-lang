@@ -31,7 +31,7 @@ pub fn default_welch_options(segment_len: Int) -> Result[WelchOptions, String] {
 
 // 2nd-order Butterworth low-pass filter (Audio EQ Cookbook / bilinear transform).
 pub fn butterworth_lowpass(cutoff_hz: F64, sample_rate_hz: F64) -> Result[Biquad, String] {
-  if sample_rate_hz <= 0.0 || cutoff_hz <= 0.0 || cutoff_hz >= 0.5 * sample_rate_hz {
+  if !(sample_rate_hz > 0.0 && sample_rate_hz.is_finite()) || !(cutoff_hz > 0.0 && cutoff_hz < 0.5 * sample_rate_hz) {
     return Err("cutoff_hz must be in (0, sample_rate_hz / 2)")
   }
   let w0 = math.tau() * cutoff_hz / sample_rate_hz
@@ -48,7 +48,7 @@ pub fn butterworth_lowpass(cutoff_hz: F64, sample_rate_hz: F64) -> Result[Biquad
 }
 
 pub fn butterworth_highpass(cutoff_hz: F64, sample_rate_hz: F64) -> Result[Biquad, String] {
-  if sample_rate_hz <= 0.0 || cutoff_hz <= 0.0 || cutoff_hz >= 0.5 * sample_rate_hz {
+  if !(sample_rate_hz > 0.0 && sample_rate_hz.is_finite()) || !(cutoff_hz > 0.0 && cutoff_hz < 0.5 * sample_rate_hz) {
     return Err("cutoff_hz must be in (0, sample_rate_hz / 2)")
   }
   let w0 = math.tau() * cutoff_hz / sample_rate_hz
@@ -65,7 +65,7 @@ pub fn butterworth_highpass(cutoff_hz: F64, sample_rate_hz: F64) -> Result[Biqua
 }
 
 pub fn butterworth_bandpass(center_hz: F64, sample_rate_hz: F64, q: F64) -> Result[Biquad, String] {
-  if sample_rate_hz <= 0.0 || center_hz <= 0.0 || center_hz >= 0.5 * sample_rate_hz || q <= 0.0 {
+  if !(sample_rate_hz > 0.0 && sample_rate_hz.is_finite()) || !(center_hz > 0.0 && center_hz < 0.5 * sample_rate_hz) || !(q > 0.0 && q.is_finite()) {
     return Err("invalid bandpass parameters")
   }
   let w0 = math.tau() * center_hz / sample_rate_hz
@@ -251,7 +251,7 @@ pub fn blackman_window(n: Int) -> Result[Array[F64], String] {
 
 // Welch's averaged periodogram power spectral density using Hann windows and rfft.
 pub fn welch_psd(signal: Array[F64], sample_rate_hz: F64, opts: WelchOptions) -> Result[Spectrum, String] {
-  if sample_rate_hz <= 0.0 { return Err("sample_rate_hz must be positive") }
+  if !(sample_rate_hz > 0.0 && sample_rate_hz.is_finite()) { return Err("sample_rate_hz must be positive and finite") }
   let seg = opts.segment_len
   let n = signal.len()
   if n < seg { return Err("signal shorter than segment_len") }

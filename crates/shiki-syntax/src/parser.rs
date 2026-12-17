@@ -5984,6 +5984,51 @@ impl<'a> Parser<'a> {
             self.nl();
             alternatives.push(self.nested(Self::single_pattern)?);
         }
+        if !self.mutable_bindings.is_empty() {
+            fn collect_mut(
+                p: &Pattern,
+                marked: &std::collections::HashSet<Span>,
+                out: &mut std::collections::BTreeMap<String, (bool, Span)>,
+            ) {
+                match &p.kind {
+                    PatKind::Bind(n) => {
+                        out.insert(n.text.clone(), (marked.contains(&n.span), n.span));
+                    }
+                    PatKind::At(n, inner) => {
+                        out.insert(n.text.clone(), (marked.contains(&n.span), n.span));
+                        collect_mut(inner, marked, out);
+                    }
+                    PatKind::Or(alts) => {
+                        if let Some(first) = alts.first() {
+                            collect_mut(first, marked, out);
+                        }
+                    }
+                    _ => p
+                        .children()
+                        .into_iter()
+                        .for_each(|c| collect_mut(c, marked, out)),
+                }
+            }
+            let mut first_map = std::collections::BTreeMap::new();
+            collect_mut(&alternatives[0], &self.mutable_bindings, &mut first_map);
+            for alt in &alternatives[1..] {
+                let mut alt_map = std::collections::BTreeMap::new();
+                collect_mut(alt, &self.mutable_bindings, &mut alt_map);
+                for (name, &(first_mut, _)) in &first_map {
+                    if let Some(&(alt_mut, span)) = alt_map.get(name)
+                        && first_mut != alt_mut
+                    {
+                        return Err(Diagnostic::new(
+                            "SHK-M004",
+                            span,
+                            format!(
+                                "variable '{name}' must have the same mutability in every alternative of an or-pattern"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
         self.finish(mark, "OrPattern")?;
         Ok(Pattern {
             kind: PatKind::Or(alternatives),

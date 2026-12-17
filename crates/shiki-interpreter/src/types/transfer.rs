@@ -30,6 +30,20 @@ impl Globals<'_> {
     }
 
     pub(crate) fn transfer(&self, ty: &Ty, required: &str, bounds: &[(Name, Name)]) -> bool {
+        self.transfer_with(ty, required, bounds, false)
+    }
+
+    pub(crate) fn transfer_task(&self, ty: &Ty, required: &str, bounds: &[(Name, Name)]) -> bool {
+        self.transfer_with(ty, required, bounds, true)
+    }
+
+    fn transfer_with(
+        &self,
+        ty: &Ty,
+        required: &str,
+        bounds: &[(Name, Name)],
+        allow_async_callback: bool,
+    ) -> bool {
         let mut definitions = HashSet::new();
         // In a field template the formal parameters are covered by the
         // arguments checked at the application site. In the caller they
@@ -40,8 +54,9 @@ impl Globals<'_> {
                 // An async callback is a named function, which captures
                 // nothing, or an async closure, whose captures are checked
                 // to be transferable where it is written (ADR 0199). Either
-                // may be handed to a task (for example a server's handler).
-                Ty::Function(_, _, row) if row.async_callback => {}
+                // may be handed to a task (for example a server's handler),
+                // but closures cannot be stored in Mutex/Channel/Cell (#316).
+                Ty::Function(_, _, row) if allow_async_callback && row.async_callback => {}
                 Ty::Var(_)
                 | Ty::Deque(_)
                 | Ty::BinaryHeap(_)

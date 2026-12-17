@@ -135,19 +135,28 @@ fn declaration(module: &mut String, adt: &Adt, class: &str) -> Fallible<()> {
 }
 
 #[derive(Default)]
-pub(super) struct Codecs(Vec<Ty>);
+pub(super) struct Codecs {
+    types: Vec<Ty>,
+    prelude: bool,
+}
 
 impl Codecs {
+    /// Emit `composite.cs.in` (which defines `public readonly record struct Unit;`)
+    /// even when no composite wire codecs are needed (#428).
+    pub(super) fn require_prelude(&mut self) {
+        self.prelude = true;
+    }
+
     pub(super) fn id(&mut self, ty: &Ty) -> usize {
-        if let Some(i) = self.0.iter().position(|t| t == ty) {
+        if let Some(i) = self.types.iter().position(|t| t == ty) {
             return i;
         }
-        self.0.push(ty.clone());
-        self.0.len() - 1
+        self.types.push(ty.clone());
+        self.types.len() - 1
     }
 
     pub(super) fn emit(&mut self, module: &mut String, defs: &[Adt], class: &str) -> Fallible<()> {
-        if self.0.is_empty() {
+        if self.types.is_empty() && !self.prelude {
             return Ok(());
         }
         module.push_str(include_str!("composite.cs.in"));
@@ -155,8 +164,8 @@ impl Codecs {
             declaration(module, adt, class)?;
         }
         let mut i = 0;
-        while i < self.0.len() {
-            let ty = self.0[i].clone();
+        while i < self.types.len() {
+            let ty = self.types[i].clone();
             let name = managed(&ty);
             let (write, read) = self.codec(&ty, defs);
             writeln!(

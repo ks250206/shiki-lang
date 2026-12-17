@@ -132,7 +132,8 @@ impl<const D: usize, const M: usize> TryFrom<usize> for Bound<D, M> {
 
 #[derive(Clone, Default)]
 pub(super) struct Control {
-    pub cli_status: Arc<OnceLock<(Span, Option<u8>)>>,
+    /// Spans that emitted `SHK-R011` (`true` = `Cli.exit`, `false` = `Cli.parse` usage).
+    pub cli_status: Arc<std::sync::Mutex<std::collections::HashMap<Span, bool>>>,
     pub host_timeout: Option<Duration>,
     pub profile: Option<crate::eval::Profile>,
     pub debugger: Option<crate::eval::Debugger>,

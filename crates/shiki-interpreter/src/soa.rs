@@ -45,6 +45,14 @@ impl Soa {
         self.len == 0
     }
 
+    pub(crate) fn columns(&self) -> impl Iterator<Item = &Value> {
+        self.columns.values()
+    }
+
+    pub(crate) fn column_count(&self) -> usize {
+        self.columns.len()
+    }
+
     /// `Soa.new()`, `Soa.with_capacity(n)`, `Soa.from_array(rows)` and
     /// `Soa.from_columns(S { f: column, .. })`.
     pub fn construct(op: &str, args: &[Value], span: Span) -> Fallible<Value> {

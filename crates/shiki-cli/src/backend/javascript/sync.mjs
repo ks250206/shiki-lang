@@ -63,6 +63,11 @@ function transferItem(value, shape) {
       if (v.values.length > SYNC_LIMIT) syncError("message exceeds 64 KiB");
       push(v.values, s?.i);
       bytes += v.values.length * 8 + 8;
+    } else if (v.soa === true) {
+      if (v.len > SYNC_LIMIT) syncError("message exceeds 64 KiB");
+      const keys = Object.keys(v.fields).sort(codeOrderText);
+      for (const k of keys) pending.push([v.fields[k], depth + 1, { i: s?.i?.f?.[k] }]);
+      bytes += Math.max(keys.length, 1) * 8;
     } else if (v.unit !== undefined) bytes += 8;
     // A tensor: eight bytes per element, as storage.rs charges `Data`.
     else if (v.dtype !== undefined && v.data !== undefined) bytes += v.data.length * 8;

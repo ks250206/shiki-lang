@@ -217,9 +217,17 @@ impl Matrix {
   }
 }
 
+fn all_finite(xs: Array[F64]) -> Bool {
+  for x in xs {
+    if !x.is_finite() { return false }
+  }
+  true
+}
+
 // Partial-pivoting LU factorization (P * A = L * U).
 pub fn lu(a: Matrix) -> Result[LuFactor, String] {
   if a.rows != a.cols { return Err("LU requires a square matrix") }
+  if !all_finite(a.data) { return Err("matrix contains non-finite value") }
   let n = a.rows
   let mut u = a.data
   // Singularity is judged relative to the matrix scale, so the result does
@@ -295,6 +303,7 @@ pub fn lu_solve(f: LuFactor, b: Array[F64]) -> Result[Array[F64], String] {
     if p < 0 || p >= n { return Err("LU pivot out of range") }
   }
   if b.len() != n { return Err("RHS length mismatch") }
+  if !all_finite(b) { return Err("RHS contains non-finite value") }
   let ld = f.l.data
   let ud = f.u.data
   let mut y: Array[F64] = []
@@ -618,6 +627,8 @@ pub fn qr(a: Matrix) -> Result[QrFactor, String] {
 
 pub fn least_squares(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
   if a.rows != b.len() { return Err("RHS length mismatch") }
+  if !all_finite(a.data) { return Err("matrix contains non-finite value") }
+  if !all_finite(b) { return Err("RHS contains non-finite value") }
   let f = qr(a)?
   let m = a.rows
   let n = a.cols
@@ -655,7 +666,8 @@ pub fn least_squares(a: Matrix, b: Array[F64]) -> Result[Array[F64], String] {
 // Eigenvalues are returned in descending order with matching eigenvector columns.
 pub fn jacobi_eigen(a: Matrix, max_iter: Int, tol: F64) -> Result[Eigen, String] {
   if a.rows != a.cols { return Err("jacobi_eigen requires a square matrix") }
-  if max_iter < 1 || tol <= 0.0 { return Err("invalid Jacobi parameters") }
+  if max_iter < 1 || !(tol > 0.0 && tol.is_finite()) { return Err("invalid Jacobi parameters") }
+  if !all_finite(a.data) { return Err("matrix contains non-finite value") }
   let n = a.rows
   let ad = a.data
   for i in 0..<n {
@@ -785,7 +797,7 @@ pub fn jacobi_eigen(a: Matrix, max_iter: Int, tol: F64) -> Result[Eigen, String]
     }
   }
   // Running out of iterations is an error, not a finished decomposition.
-  if !converged && off_diagonal_max(d, n) > tol {
+  if !converged && !(off_diagonal_max(d, n) <= tol) {
     return Err("jacobi_eigen did not converge within max_iter")
   }
   let mut vals: Array[F64] = []

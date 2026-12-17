@@ -122,7 +122,13 @@ pub fn quantile(xs: Array[F64], q: F64) -> Result[F64, String] {
     return Ok(s[s.len() - 1])
   }
   let t = pos - lo.to_f64()
-  Ok(s[lo] + t * (s[lo + 1] - s[lo]))
+  let a = s[lo]
+  let b = s[lo + 1]
+  if (a < 0.0) != (b < 0.0) {
+    Ok((1.0 - t) * a + t * b)
+  } else {
+    Ok(a + t * (b - a))
+  }
 }
 
 pub fn median(xs: Array[F64]) -> Result[F64, String] {
@@ -280,6 +286,8 @@ pub fn gamma_inc(a: F64, x: F64) -> Result[F64, String] {
 // Standard normal cumulative distribution Φ(z).
 pub fn normal_cdf(z: F64) -> Result[F64, String] {
   let x = finite(z, "argument")?
+  if x > 40.0 { return Ok(1.0) }
+  if x < -40.0 { return Ok(0.0) }
   // Φ(z) = P(1/2, z²/2)/2 + 1/2 for z ≥ 0, and symmetric below zero.
   let half = 0.5 * gamma_inc(0.5, 0.5 * x * x)?
   Ok(if x >= 0.0 { 0.5 + half } else { 0.5 - half })
@@ -1571,7 +1579,7 @@ pub fn uniform_dist(low: F64, high: F64) -> Result[Uniform, String] {
 
 impl Distribution for Uniform {
   pub fn mean(self: Self) -> Result[F64, String] {
-    finite(self.low + 0.5 * (self.high - self.low), "mean")
+    finite(0.5 * self.low + 0.5 * self.high, "mean")
   }
 
   pub fn variance(self: Self) -> Result[F64, String] {
@@ -1599,7 +1607,12 @@ impl ContinuousDistribution for Uniform {
     let xv = finite(x, "x")?
     if xv <= self.low { return Ok(0.0) }
     if xv >= self.high { return Ok(1.0) }
-    Ok((xv - self.low) / (self.high - self.low))
+    let span = self.high - self.low
+    if span.is_finite() {
+      Ok((xv - self.low) / span)
+    } else {
+      Ok((0.5 * xv - 0.5 * self.low) / (0.5 * self.high - 0.5 * self.low))
+    }
   }
 
   pub fn ppf(self: Self, p: F64) -> Result[F64, String] {
@@ -1608,7 +1621,12 @@ impl ContinuousDistribution for Uniform {
     }
     if p == 0.0 { return Ok(self.low) }
     if p == 1.0 { return Ok(self.high) }
-    finite(self.low + p * (self.high - self.low), "ppf")
+    let v = if (self.low < 0.0) != (self.high < 0.0) {
+      (1.0 - p) * self.low + p * self.high
+    } else {
+      self.low + p * (self.high - self.low)
+    }
+    finite(v, "ppf")
   }
 
   pub fn sample(self: Self, rng: random.Rng) -> Result[(F64, random.Rng), String] {

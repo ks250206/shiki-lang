@@ -35,6 +35,8 @@ mod neural;
 mod notebook;
 #[path = "quick_wins_batch1.rs"]
 mod quick_wins_batch1;
+#[path = "quick_wins_batch2.rs"]
+mod quick_wins_batch2;
 #[path = "runtime_crypto.rs"]
 mod runtime_crypto;
 #[path = "test_runner.rs"]

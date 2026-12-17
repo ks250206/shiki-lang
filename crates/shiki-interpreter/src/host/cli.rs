@@ -268,7 +268,10 @@ impl super::io::Fill for Stdin<'_> {
 
 impl Control {
     pub(crate) fn cli_exit(&self, code: u8, span: Span) -> Diagnostic {
-        self.cli_status.get_or_init(|| (span, Some(code)));
+        self.cli_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(span, true);
         Diagnostic::new("SHK-R011", span, format!("CLI requested exit {code}"))
     }
 }
@@ -284,7 +287,11 @@ impl Policy {
         let display = |code: u8, message: &str, out: &mut dyn Write| -> Fallible<Value> {
             if code != 0 {
                 // Leave rendering to the caller, including its structured diagnostic mode.
-                control.cli_status.get_or_init(|| (span, None));
+                control
+                    .cli_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(span, false);
                 return Err(Diagnostic::new("SHK-R011", span, message));
             }
             out.write_all(message.as_bytes())

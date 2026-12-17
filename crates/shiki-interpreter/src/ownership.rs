@@ -165,6 +165,13 @@ pub fn measure(
                 pending.extend(map.values.iter().map(|value| (value, depth + 1)));
                 map.values.len() * 8 + 8
             }
+            Value::Soa(soa, _) => {
+                if soa.len() > LIMIT {
+                    return Err("message exceeds 64 KiB");
+                }
+                pending.extend(soa.columns().map(|col| (col, depth + 1)));
+                soa.column_count().max(1) * 8
+            }
             _ => return Err("value cannot be transferred"),
         };
         if bytes > LIMIT {

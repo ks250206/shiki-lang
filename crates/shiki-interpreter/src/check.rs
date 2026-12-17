@@ -804,7 +804,7 @@ fn infer_program<'a>(
                     .into_iter()
                     .take(if shared { 2 } else { 1 })
                 {
-                    if !globals.transfer(&ty, marker, &f.bounds) {
+                    if !globals.transfer_task(&ty, marker, &f.bounds) {
                         return Err(Diagnostic::new(
                             "SHK-T007",
                             span,
@@ -3977,6 +3977,11 @@ impl Checker<'_> {
                 format!(
                     "; associated constant {} cannot perform effects",
                     display_name(self.function)
+                )
+            } else if let Some((owner, field)) = self.function.split_once("@default$") {
+                format!(
+                    "; default value for field '{field}' of {} cannot perform effects",
+                    display_name(owner)
                 )
             } else {
                 let name = display_name(self.function);
@@ -8002,11 +8007,10 @@ impl Checker<'_> {
             // Join after all arms, so an arm that is a trait object
             // also draws in the arms before it.
             let result = self.join_all(bodies)?;
-            // An enum without variants has no values: `match v { }`
+            // An uninhabited type (`Never`, an empty enum, or a product/sum
+            // containing only uninhabited values) has no values: `match v { }`
             // covers them all and never finishes.
-            let uninhabited = arms.is_empty()
-                && matches!(self.inf.resolve(&ty), Ty::Named(n, _)
-                    if self.globals.enums.get(&n).is_some_and(Vec::is_empty));
+            let uninhabited = arms.is_empty() && self.is_uninhabited(&ty, &mut HashSet::new());
             if !uninhabited {
                 coverage::check(
                     self.globals,
@@ -8022,6 +8026,48 @@ impl Checker<'_> {
                 result
             }
         })
+    }
+
+    fn is_uninhabited(&mut self, ty: &Ty, visited: &mut HashSet<String>) -> bool {
+        match self.inf.resolve(ty) {
+            Ty::Never => true,
+            Ty::Result(ok, err) => {
+                self.is_uninhabited(&ok, visited) && self.is_uninhabited(&err, visited)
+            }
+            Ty::Named(n, args) if n == TUPLE => {
+                args.iter().any(|a| self.is_uninhabited(a, visited))
+            }
+            Ty::Named(n, args) => {
+                if self.globals.enums.get(&n).is_some_and(Vec::is_empty) {
+                    return true;
+                }
+                if !visited.insert(n.clone()) {
+                    return false;
+                }
+                let result = if let Some(fields) = self.globals.records.get(&n) {
+                    fields.values().any(|f| {
+                        let specialized = self
+                            .globals
+                            .specialize(&Ty::Named(n.clone(), args.clone()), f);
+                        self.is_uninhabited(&specialized, visited)
+                    })
+                } else if let Some(tags) = self.globals.enums.get(&n) {
+                    tags.iter().all(|tag| {
+                        self.globals.variants[tag].1.iter().any(|f| {
+                            let specialized = self
+                                .globals
+                                .specialize(&Ty::Named(n.clone(), args.clone()), f);
+                            self.is_uninhabited(&specialized, visited)
+                        })
+                    })
+                } else {
+                    false
+                };
+                visited.remove(&n);
+                result
+            }
+            _ => false,
+        }
     }
 
     /// `value?` (kept out of `infer`, whose stack frame each nested

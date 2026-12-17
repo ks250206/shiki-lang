@@ -134,6 +134,17 @@ pub(super) fn check(
             });
         }
     }
+    for t in &program.traits {
+        for d in &t.defaults {
+            let idx = units.len();
+            method_by_span.insert(d.name.span, idx);
+            units.push(Unit {
+                function: d,
+                shown: format!("{}.{}", display_name(&t.name.text), d.name.text),
+                interface: None,
+            });
+        }
+    }
     let cx = Context {
         fn_by_span,
         method_by_span,

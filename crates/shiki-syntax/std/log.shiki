@@ -55,19 +55,23 @@ fn escape_value(text: String) -> String {
   quoted.substring(1, quoted.len() - 1).unwrap()
 }
 
+fn escape_line(text: String) -> String {
+  text.replace("\r", "\\r").replace("\n", "\\n")
+}
+
 pub fn format_text(rec: Record) -> String {
   let mut line = "[" + level_name(rec.level) + "]"
   if !rec.target.is_empty() {
-    line = line + " " + rec.target + ":"
+    line = line + " " + escape_line(rec.target) + ":"
   }
-  line = line + " " + rec.message
+  line = line + " " + escape_line(rec.message)
   for pair in rec.fields {
-    let val = if pair.1.contains(" ") || pair.1.contains("\"") || pair.1.contains("\n") {
+    let val = if pair.1.contains(" ") || pair.1.contains("\"") || pair.1.contains("\n") || pair.1.contains("\r") || pair.1.contains("\t") {
       "\"" + escape_value(pair.1) + "\""
     } else {
       pair.1
     }
-    line = line + " " + pair.0 + "=" + val
+    line = line + " " + escape_line(pair.0) + "=" + val
   }
   line
 }
@@ -79,8 +83,19 @@ pub fn format_json(rec: Record) -> String {
     "\"message\":\"" + escape_value(rec.message) + "\"",
   ]
   if !rec.fields.is_empty() {
-    let mut kv: Array[String] = []
+    let mut seen: Map[String, Int] = Map.new()
+    let mut dedup: Array[(String, String)] = []
     for pair in rec.fields {
+      match seen.get(pair.0) {
+        Some(idx) => { dedup[idx] = pair }
+        None => {
+          seen = seen.insert(pair.0, dedup.len())
+          dedup = dedup.push(pair)
+        }
+      }
+    }
+    let mut kv: Array[String] = []
+    for pair in dedup {
       kv = kv.push("\"" + escape_value(pair.0) + "\":\"" + escape_value(pair.1) + "\"")
     }
     parts = parts.push("\"fields\":{" + kv.join(",") + "}")

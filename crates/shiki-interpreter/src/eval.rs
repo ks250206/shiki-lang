@@ -390,15 +390,27 @@ impl Checked<'_> {
         let status = control.cli_status.clone();
         match self.run_main(out, policy, control) {
             Ok(()) => Ok(CliOutcome::Exit(0)),
-            Err(error) => match status.get() {
-                Some(&(site, code)) if error.code == "SHK-R011" && site == error.span => {
-                    Ok(match code {
-                        Some(code) => CliOutcome::Exit(code),
-                        None => CliOutcome::Usage(error),
-                    })
+            Err(error) => {
+                let recorded = status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&error.span)
+                    .copied();
+                match recorded {
+                    Some(true) if error.code == "SHK-R011" => {
+                        match error
+                            .message
+                            .strip_prefix("CLI requested exit ")
+                            .and_then(|s| s.parse::<u8>().ok())
+                        {
+                            Some(code) => Ok(CliOutcome::Exit(code)),
+                            None => Err(error),
+                        }
+                    }
+                    Some(false) if error.code == "SHK-R011" => Ok(CliOutcome::Usage(error)),
+                    _ => Err(error),
                 }
-                _ => Err(error),
-            },
+            }
         }
     }
 
