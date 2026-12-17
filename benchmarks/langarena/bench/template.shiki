@@ -8,8 +8,7 @@ const LAST_NAMES: Array[String] = ["Smith", "Johnson", "Brown", "Taylor", "Wilso
 const CITIES: Array[String] = ["New York", "Los Angeles", "Chicago", "Houston", "Phoenix", "San Francisco"]
 const LOREM: String = "Lorem {ipsum} dolor {sit} amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore {et} dolore magna aliqua. "
 
-// Go's `{{(.*?)}}`: Shiki's regex syntax needs the braces escaped.
-const PATTERN: String = r"\{\{(.*?)\}\}"
+const PATTERN: String = "{{(.*?)}}"
 
 struct Base { text: String, vars: Map[String, String] }
 

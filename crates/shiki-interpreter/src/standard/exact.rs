@@ -15,7 +15,7 @@ const LIMIT: usize = 4096;
 const LIMIT_BITS: u64 = 13_607;
 const MAX_SCALE: i64 = 1024;
 
-pub(crate) fn call(name: &str, a: &[V], span: Span) -> Fallible<V> {
+pub fn call(name: &str, a: &[V], span: Span) -> Fallible<V> {
     let (kind, op) = name.split_once('.').unwrap();
     let value = match kind {
         "BigInt" => integer_op(op, a),
@@ -108,7 +108,7 @@ fn gcd(mut x: BigInt, mut y: BigInt) -> BigInt {
 /// Evaluate a binary operator. `std.exact` records take exact arithmetic
 /// and ordering here; every other operand keeps the scalar rules. Division
 /// by zero traps with SHK-R002, a result over the size cap with SHK-R001.
-pub(crate) fn binary(left: V, op: &str, right: V, span: Span) -> Fallible<V> {
+pub fn binary(left: V, op: &str, right: V, span: Span) -> Fallible<V> {
     // Hot scalar fast path for plain Int/F64 arithmetic & comparisons.
     match (&left, &right) {
         (V::Lit(Literal::Int(a)), V::Lit(Literal::Int(b))) => match op.as_bytes() {
@@ -208,12 +208,12 @@ pub(crate) fn binary(left: V, op: &str, right: V, span: Span) -> Fallible<V> {
         })));
     }
     let fields = BTreeMap::from([("canonical".to_owned(), value)]);
-    Ok(V::Record(name.clone(), Arc::new(fields), *depth))
+    Ok(V::Record(name.clone(), Arc::new(fields.into()), *depth))
 }
 
 /// Compare two values for `assert l OP r`, dispatching `std.exact` ordering
 /// without dropping the operands needed for an assertion diff (ADR 0086).
-pub(crate) fn compare(left: &V, op: &str, right: &V, span: Span) -> Fallible<bool> {
+pub fn compare(left: &V, op: &str, right: &V, span: Span) -> Fallible<bool> {
     if let (V::Record(name, a, _), V::Record(_, b, _)) = (left, right)
         && let Some(kind) = exact_kind(name).filter(|k| *k != "BigFloat")
         && !matches!(op, "==" | "!=")

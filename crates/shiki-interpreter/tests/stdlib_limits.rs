@@ -1,0 +1,138 @@
+//! The standard library's input limits of ADR 0221: 16 MiB of JSON or CSV
+//! text with at most 1,048,576 values or cells, 16 MiB per std.bytes call and
+//! arrays of 2^24 elements from `Array.filled` and `Array.from_fn`.
+use shiki_interpreter::check;
+use shiki_syntax::{Fallible, load};
+use std::io::ErrorKind;
+
+fn run(source: &str) -> Fallible<String> {
+    let program = load(source, |_, _| Err(ErrorKind::NotFound.into()))?;
+    let mut output = vec![];
+    check(&program)?.run(&mut output)?;
+    Ok(String::from_utf8(output).unwrap())
+}
+
+#[test]
+fn parse_json_reads_documents_as_large_as_the_typed_codec() {
+    let out = run(r#"
+import std.serde
+
+// A list of `n` objects, about 50 bytes each.
+fn document(n: Int) -> String {
+  let mut parts: Array[String] = []
+  for i in 0..<n {
+    parts = parts.push("{\"id\":" + i.to_string() + ",\"name\":\"item\",\"tags\":[1.5,true,null]}")
+  }
+  "[" + parts.join(",") + "]"
+}
+
+fn main() effects { Console } {
+  // 1.5 MB: past the old 256 KiB limit of the Shiki reader.
+  let text = document(30000)
+  println(text.byte_len() > 1000000)
+  let v = serde.parse_json(text).unwrap()
+  println(serde.get_path(v, "/29999/id"))
+  println(serde.get_path(v, "/7/tags"))
+  // The values of a document count against the codec's limit.
+  let many = "[" + "0,".repeat(524287) + "0]"
+  println(serde.parse_json(many).is_ok())
+  println(serde.parse_json("[" + "[" + "0,".repeat(524287) + "0]," + "[" + "0,".repeat(524287) + "0]]"))
+  let mut huge = "\""
+  for _ in 0..<16 { huge = huge + "x".repeat(1048576) }
+  println(serde.parse_json(huge + "\""))
+  // A value is the same as one built from the constructors.
+  println(serde.parse_json("{\"a\":[1,2.5,\"s\",null,false],\"b\":{}}") == Ok(serde.Object([("a", serde.List([serde.Int(1), serde.Float(2.5), serde.Text("s"), serde.Null, serde.Bool(false)])), ("b", serde.Object([]))])))
+}
+"#)
+    .unwrap();
+    assert_eq!(
+        out,
+        "true\nOk(Some(Int(29999)))\nOk(Some(List([Float(1.5), Bool(true), Null])))\ntrue\nErr(\"too many values\")\nErr(\"JSON input exceeds 16 MiB\")\ntrue\n"
+    );
+}
+
+#[test]
+fn json_parse_value_needs_the_serde_module() {
+    let program = load("fn main() { let _ = Json.parse_value(\"1\") }", |_, _| {
+        Err(ErrorKind::NotFound.into())
+    })
+    .unwrap();
+    let error = check(&program).err().unwrap();
+    assert_eq!(error.code, "SHK-N001");
+    assert!(
+        error.message.contains("import std.serde"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn csv_records_reads_more_than_four_mebibytes() {
+    let out = run(r#"
+import std.csv
+
+fn main() effects { Console } {
+  // 120,000 rows of 48 bytes: 5.76 MB and 600,000 cells.
+  let row = "12345678,abcdefghij,0.123456789,2026-12-16,true\n"
+  let mut text = "a,b,c,d,e\n"
+  let mut block = ""
+  for _ in 0..<1000 { block = block + row }
+  for _ in 0..<120 { text = text + block }
+  println(text.byte_len())
+  let rows = Csv.records(text, csv.options()).unwrap()
+  println(rows.len())
+  println(rows[120000])
+}
+"#)
+    .unwrap();
+    assert_eq!(
+        out,
+        "5760010\n120001\n[Some(\"12345678\"), Some(\"abcdefghij\"), Some(\"0.123456789\"), Some(\"2026-12-16\"), Some(\"true\")]\n"
+    );
+}
+
+#[test]
+fn bytes_take_sixteen_mebibytes_per_call() {
+    let out = run(r#"
+import std.bytes
+
+fn main() effects { Console } {
+  let mut text = ""
+  for _ in 0..<16 { text = text + "é".repeat(524288) }
+  let b = bytes.utf8(text).unwrap()
+  println(b.len())
+  println(bytes.from_utf8(b).unwrap() == text)
+  println(bytes.utf8(text + "x"))
+}
+"#)
+    .unwrap();
+    assert_eq!(out, "16777216\ntrue\nErr(\"byte limit exceeded\")\n");
+}
+
+#[test]
+fn array_constructors_reach_two_to_the_twenty_fourth_elements() {
+    let out = run(r#"
+fn main() effects { Console } {
+  let xs = Array.filled(16777216, false)
+  println(xs.len())
+  let mut ys = Array.filled(2000000, 0)
+  ys[1999999] = 7
+  println((ys[0], ys[1999999]))
+  println(Array.from_fn(1048577, fn(i: Int) { i })[1048576])
+}
+"#)
+    .unwrap();
+    assert_eq!(out, "16777216\n(0, 7)\n1048576\n");
+    for call in [
+        "Array.filled(16777217, 0)",
+        "Array.from_fn(16777217, fn(i: Int) { i })",
+        "Array.filled(-1, 0)",
+    ] {
+        let error = run(&format!("fn main() {{ let _ = {call} }}")).unwrap_err();
+        assert_eq!(error.code, "SHK-R007", "{call}");
+        assert_eq!(
+            error.message, "invalid array length: expected 0..=16777216",
+            "{call}"
+        );
+    }
+}

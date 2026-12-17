@@ -94,7 +94,7 @@ fn datetime(s: &str, instant: bool) -> Data<()> {
     Err(bad())
 }
 
-pub(crate) fn call(name: &str, args: &[V], span: Span) -> shiki_syntax::Fallible<V> {
+pub fn call(name: &str, args: &[V], span: Span) -> shiki_syntax::Fallible<V> {
     super::result(run(name, args, span), span)
 }
 

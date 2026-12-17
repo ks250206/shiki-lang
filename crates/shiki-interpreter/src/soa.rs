@@ -84,7 +84,7 @@ impl Soa {
                 unreachable!("checked struct row")
             };
             if len == 0 {
-                name = row_name;
+                name = row_name.to_string();
                 for key in fields.keys() {
                     columns.insert(key.clone(), Vec::with_capacity(hint));
                 }
@@ -133,10 +133,10 @@ impl Soa {
             }
         }
         Ok(Self {
-            name: name.clone(),
+            name: name.to_string(),
             len: len.map_or(0, |(_, n)| n),
             capacity: 0,
-            columns: (**fields).clone(),
+            columns: fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         })
     }
 
@@ -189,7 +189,7 @@ impl Soa {
         let Value::Record(name, fields, _) = row else {
             unreachable!("checked struct row")
         };
-        self.name = name.clone();
+        self.name = name.to_string();
         self.columns = fields.keys().map(|k| (k.clone(), empty_column())).collect();
     }
 

@@ -273,11 +273,11 @@ function trimMatches(s, set) {
 // properties used by Rust's char methods.
 // Static builtins (ADR 0115).
 function arrayFilled(n, value, span) {
-  if (n < 0n || n > 1048576n) fail(span, "SHK-R007", "invalid array length: expected 0..=1048576");
+  if (n < 0n || n > 16777216n) fail(span, "SHK-R007", "invalid array length: expected 0..=16777216");
   return array(Array.from({ length: Number(n) }, () => value), span);
 }
 function arrayFromFn(ctx, n, f, span) {
-  if (n < 0n || n > 1048576n) fail(span, "SHK-R007", "invalid array length: expected 0..=1048576");
+  if (n < 0n || n > 16777216n) fail(span, "SHK-R007", "invalid array length: expected 0..=16777216");
   const items = [];
   for (let i = 0n; i < n; i++) items.push(invoke(ctx, f, span, i));
   return array(items, span);

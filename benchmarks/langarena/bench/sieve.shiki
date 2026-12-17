@@ -11,7 +11,7 @@ pub fn prepare(cfg: h.Config, r: Cell[Int]) -> Sieve effects { State } {
 impl h.Bench for Sieve {
   fn run(self: Self, r: Cell[Int], iteration_id: Int) -> Self effects { State } {
     let lim = self.limit
-    let mut primes = h.filled(lim + 1, 1)
+    let mut primes = Array.filled(lim + 1, 1)
     primes[0] = 0
     primes[1] = 0
     let sqrt_limit = lim.to_f64().sqrt().to_int().unwrap()

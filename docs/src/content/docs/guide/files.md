@@ -128,7 +128,7 @@ shiki run count.shiki --policy access.json
 
 引用符の中に改行を含む CSV を 1 レコードずつ読むには `std.csv` の `csv.open` を使います。権限とレコードごとの上限は `Fs.lines` と同じです（[CSV を 1 行ずつ読む](../data-exchange/)）。
 
-`Fs.lines` では、改行を除く各行の変換前のバイト数に上限を適用します。各行が短ければ、既定の設定でも 4 MiB を超えるファイルを処理できます。`Fs.read_bytes` と `Fs.write_bytes` の上限は `file_limit` と 512 KiB の小さい方です。設定を変えても、ディレクトリへのアクセス許可や CSV などの形式ごとの制限は変わりません。
+`Fs.lines` では、改行を除く各行の変換前のバイト数に上限を適用します。各行が短ければ、既定の設定でも 4 MiB を超えるファイルを処理できます。`Fs.read_bytes` と `Fs.write_bytes` の上限は `file_limit` と 16 MiB（WASM では 1 MiB）の小さい方です。設定を変えても、ディレクトリへのアクセス許可や CSV などの形式ごとの制限は変わりません。
 
 ## 既存のファイルを変更する
 
@@ -258,7 +258,7 @@ Ok("the longest line")
 
 `longest` 自体は `Async` だけを宣言します。必要な権限は、具体的なハンドルを渡す呼び出し側が宣言します。`longest((await Fs.open_reader("log.txt"))?)` を呼ぶ関数は `FileSystem` を、`longest((await Io.stdin())?)` を呼ぶ関数は `Console` を宣言しないと `SHK-E001` になります。
 
-- `Io.read(r, n)` は最大 `n` バイトを `Option[Array[Int]]` で返します。終端は `None` です。`n` がハンドルの上限（TCP は `receive_limit`、それ以外は `file_limit` と 512 KiB の小さい方）を超える場合は、上限まで読みます。
+- `Io.read(r, n)` は最大 `n` バイトを `Option[Array[Int]]` で返します。終端は `None` です。`n` がハンドルの上限（TCP は `receive_limit`、それ以外は `file_limit` と 16 MiB の小さい方）を超える場合は、上限まで読みます。
 - `Io.read_until(r, byte, limit)` は区切りのバイトまでを返し、`limit` バイト以内に区切りがなければ `Err` を返します。`Io.read_line(r)` は LF または CRLF を除いた 1 行です。読み取りに失敗したハンドルは閉じられます。
 - `Io.write(w, data)` は文字列またはバイト列を書きます。`std.io` には `read_to_end`、`read_lines`、`write_line`、`write_lines`、`copy` があり、いずれも件数やバイト数の上限を引数に取ります。
 - `Stdin` は `Cli.read_line` と読み取り位置を共有し、`Stdout` は `println` と同じ出力先に順序どおりに書きます。`ByteBuffer` は先入れ先出しで、空のときの読み取りは待たずに `None` を返します。

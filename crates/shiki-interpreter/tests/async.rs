@@ -210,6 +210,55 @@ fn task_all_rejects_worker_closures_that_are_not_one_async_call() {
     );
 }
 
+#[test]
+fn task_all_worker_closures_destructure_pattern_parameters() {
+    // A pattern parameter binds before the task's arguments are evaluated,
+    // as in any other closure (ADR 0223).
+    let source = r#"struct P { x: Int, y: Int }
+fn log(n: Int) -> Int effects { Console } { println(("arg", n)); n }
+async fn add(a: Int, b: Int) -> Int effects { Async, Console } { println(("task", a)); a + b }
+async fn main() effects { Async, Console } {
+    let k = 10
+    println(await Task.all([(1, 2), (3, 4)], 1, fn((a, b)) { add(log(a * k), b) }))
+    println(await Task.all([("s", (5, 6))], 1, fn((_, (mut a, b)): (String, (Int, Int))) { add(a, b) }))
+    println(await Task.all([P { x: 7, y: 8 }], 1, fn(P { x, .. }) { add(x, k) }))
+}"#;
+    let mut out = vec![];
+    check(&parse(source).unwrap())
+        .unwrap()
+        .run(&mut out)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "(\"arg\", 10)\n(\"task\", 10)\n(\"arg\", 30)\n(\"task\", 30)\n[12, 34]\n(\"task\", 5)\n[11]\n(\"task\", 7)\n[17]\n"
+    );
+    for (worker, expected) in [
+        (
+            "fn(Some(x)) { w(x) }",
+            "SHK-M001: let pattern must match every value; handle the other cases with let-else (`let pattern = value else { return }`) or match",
+        ),
+        (
+            "fn((a, b)) { let c = a\n w(c) }",
+            "SHK-E002: Task.all expects a named async fn or a closure literal whose body is one async call, as in fn(x) { work(x) }",
+        ),
+        ("fn((a, b, c)) { w(a) }", "SHK-T001"),
+    ] {
+        let items = if worker.contains("Some") {
+            "[Some(1)]"
+        } else {
+            "[(1, 2)]"
+        };
+        let source = format!(
+            "async fn w(n: Int) -> Int effects {{ Async }} {{ n }}\n\
+             async fn main() effects {{ Async, Console }} {{\n\
+             println(await Task.all({items}, 1, {worker}))\n}}"
+        );
+        let error = check(&parse(&source).unwrap()).err().expect(worker);
+        let got = format!("{}: {}", error.code, error.message);
+        assert!(got.starts_with(expected), "{worker}: {got}");
+    }
+}
+
 /// The first diagnostic of `source`, as `code: message`.
 fn rejected(source: &str) -> String {
     let error = match parse(source) {
@@ -332,6 +381,43 @@ async fn main() effects { Async, Console } {
     let e = check(&p).unwrap().run(&mut out).unwrap_err();
     assert_eq!(e.code, "SHK-R003");
     assert_eq!(out, b"Err(\"timeout\")\n");
+}
+#[test]
+fn compiled_loops_in_tasks_stop_when_cancelled() {
+    // The loops run as compiled code inside tasks and timeouts (ADR 0226):
+    // they see the cancellation, and the cleanup reads the updated counter.
+    let p = parse(
+        r#"fn step(i: Int) -> Int { if i % 3 == 0 { i >> 1 } else { i + 1 } }
+async fn spin(n: Int) -> Int effects { Async, Console } {
+    let mut i = 0
+    let mut s = 0
+    defer { println(i > 1000) }
+    while i < n { s += step(i) % 7
+        i += 1 }
+    s
+}
+async fn busy() -> Int effects { Async } {
+    let mut s = 0
+    for i in 0..<Int.MAX { s = (s + step(i)) % 1000 }
+    s
+}
+async fn fail() -> Int effects { Async } { assert false; 1 }
+async fn main() effects { Async, Console } {
+    println(await Task.all([1000, 2000], 1, spin))
+    println(await Task.timeout(20, spin(Int.MAX)))
+    println(await Task.join(busy(), fail()))
+}"#,
+    )
+    .unwrap();
+    let t = Instant::now();
+    let mut out = vec![];
+    let e = check(&p).unwrap().run(&mut out).unwrap_err();
+    assert_eq!(e.code, "SHK-R003");
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "false\ntrue\n[3001, 5998]\ntrue\nErr(\"timeout\")\n"
+    );
+    assert!(t.elapsed() < Duration::from_secs(10));
 }
 #[test]
 fn bound_sql_and_checked_ffi() {

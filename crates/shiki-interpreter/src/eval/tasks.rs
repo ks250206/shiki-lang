@@ -129,12 +129,11 @@ impl Vm<'_> {
                 }
                 _ => {}
             }
+            // A moved variable argument is read after the others (ADR 0240).
+            let late = self.late_arguments(expr.span, args);
             Job::Call {
                 callee,
-                args: args
-                    .iter()
-                    .map(|e| self.expr(e, env))
-                    .collect::<Result<_, _>>()?,
+                args: crate::uniqueness::evaluate_arguments(args, late, |e| self.expr(e, env))?,
             }
         };
         Ok(Task {
@@ -166,15 +165,24 @@ impl Vm<'_> {
                 job: Job::Apply(worker.clone(), vec![item]),
             }),
             Value::Closure(c, captures, _) => {
-                let ExprKind::Block(_, Some(task)) = &c.body.kind else {
+                let Some((destructure, task)) = crate::check::worker_body(c) else {
                     unreachable!("checked worker closure")
                 };
-                let mut env: Env = Vec::with_capacity(2);
+                let mut env: Env = Vec::with_capacity(3);
                 if !captures.is_empty() {
                     env.push(ScopeFrame::shared(Arc::clone(captures)));
                 }
                 env.push(ScopeFrame::Args(Names::Closure(Arc::clone(c)), vec![item]));
-                match self.prepare(task, &mut env) {
+                // A pattern parameter binds its names first (ADR 0223).
+                let bound = if destructure.is_empty() {
+                    Ok(())
+                } else {
+                    env.push(ScopeFrame::new());
+                    destructure
+                        .iter()
+                        .try_for_each(|stmt| self.statement(stmt, &mut env))
+                };
+                match bound.and_then(|()| self.prepare(task, &mut env)) {
                     Ok(task) => Ok(task),
                     Err(Exit::Trap(error)) => Err(error),
                     Err(_) => unreachable!("checked worker closure"),
@@ -513,8 +521,9 @@ impl Vm<'_> {
                 cells: None,
                 widgets: None,
                 out,
-                numeric_cache: std::collections::HashMap::new(),
+                numeric_cache: Default::default(),
                 constants: Default::default(),
+                resolved: Default::default(),
                 envs: Vec::new(),
                 fuel: None,
                 call_stack: call_stack.clone(),

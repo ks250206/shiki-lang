@@ -6,10 +6,13 @@
 class TomlDatetime {
   constructor(text) { this.text = text; }
 }
+// formats.rs keeps its own limits, below the JSON codec's (ADR 0221).
+const FORMAT_MAX_BYTES = 4 * 1024 * 1024;
+const FORMAT_MAX_VALUES = 262144;
 const fmtKeys = map => [...map.keys()].sort(codeOrder);
 function fmtCharge(bytes, add) {
   bytes.n += add;
-  if (bytes.n > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+  if (bytes.n > FORMAT_MAX_BYTES) dataError("output exceeds 4 MiB");
 }
 function fmtCount(state) {
   if (state.remaining === 0) dataError("too many values");
@@ -607,8 +610,8 @@ function formatCodec(vm, shape, op, args) {
   const yaml = op[0] === "Y";
   if (op.endsWith(".decode")) {
     const text = args[0];
-    if (text.length > CODEC_MAX_BYTES / 3 && utf8Size(text) > CODEC_MAX_BYTES) dataError("input exceeds 4 MiB");
-    const state = { remaining: CODEC_MAX_VALUES };
+    if (text.length > FORMAT_MAX_BYTES / 3 && utf8Size(text) > FORMAT_MAX_BYTES) dataError("input exceeds 4 MiB");
+    const state = { remaining: FORMAT_MAX_VALUES };
     if (yaml) return jsonValue(vm, shape, yamlDocument(text, shape), state);
     const doc = tomlParse(text);
     // Non-finite numbers and dates are rejected before the shape check.
@@ -624,7 +627,7 @@ function formatCodec(vm, shape, op, args) {
   }
   const tree = fmtTree(vm, shape, args[0], { n: 0 });
   const out = yaml ? yamlWrite(tree) : tomlWrite(tomlFromTree(tree));
-  if (out.length > CODEC_MAX_BYTES / 3 && utf8Size(out) > CODEC_MAX_BYTES) dataError("encoded document exceeds 4 MiB");
+  if (out.length > FORMAT_MAX_BYTES / 3 && utf8Size(out) > FORMAT_MAX_BYTES) dataError("encoded document exceeds 4 MiB");
   return out;
 }
 

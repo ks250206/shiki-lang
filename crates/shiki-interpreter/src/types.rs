@@ -938,6 +938,12 @@ pub struct Globals<'a> {
     /// Reads of a local that are its last use and move the value out of
     /// the binding (ADR 0105).
     pub(crate) moves: SpanSet,
+    /// Field reads `x.f` that move the field out of the local `x`, which is
+    /// read again later, by the span of `x` (ADR 0228).
+    pub(crate) field_moves: SpanSet,
+    /// Calls of the program's functions whose plain variable arguments are
+    /// read after the others when one of them moves (ADR 0240).
+    pub(crate) late_calls: SpanSet,
     /// Parameter names of each runtime function by the span of its name, so
     /// a call keeps its arguments by position (#225).
     pub(crate) parameter_names: SpanMap<std::sync::Arc<[String]>>,
@@ -979,6 +985,12 @@ pub struct Globals<'a> {
     pub enum_layouts: HashMap<Span, std::sync::Arc<crate::value::EnumLayout>>,
     /// Source-order variant slot indices for `EnumMap { ... }` literals (ADR 0110).
     pub enum_map_slots: HashMap<Span, Vec<usize>>,
+    /// Field layouts of struct literals by the span of the struct name
+    /// (ADR 0229).
+    pub(crate) record_layouts: SpanMap<crate::value::RecordLayout>,
+    /// The tag of each variant constructor, by the span of its name
+    /// (ADR 0229).
+    pub(crate) constructors: SpanMap<crate::value::Tag>,
     parameters: HashMap<String, Vec<String>>,
     const_slots: HashMap<String, Vec<bool>>,
     aliases: HashMap<String, Ty>,
@@ -1012,7 +1024,8 @@ pub struct Globals<'a> {
     /// Expressions elaborated by the checker (ADR 0104), keyed by the
     /// address of the source expression they replace. Every backend lowers
     /// the replacement, which uses only existing expression forms.
-    pub rewrites: HashMap<usize, Expr>,
+    /// Looked up for every evaluated expression, so with the fast hasher.
+    pub rewrites: HashMap<usize, Expr, SpanState>,
     /// The names that close-name hints search, built on the first unknown
     /// name after collection (ADR 0212).
     hints: std::sync::OnceLock<Hints>,
@@ -1978,6 +1991,14 @@ impl<'a> Globals<'a> {
     }
     pub fn variant_owner(&self, tag: &str) -> Option<&str> {
         self.variants.get(tag).map(|v| v.0.as_str())
+    }
+
+    /// Whether values of the type `name` (a struct, an enum, or a built-in
+    /// owner such as `Int` or `Array`, ADR 0174) may stand in a trait object
+    /// (ADR 0080), which needs an implementation of the trait: then an array
+    /// may mix them with values of other types.
+    pub(crate) fn may_be_object(&self, name: &str) -> bool {
+        !self.blankets.is_empty() || self.implemented.get(name).is_some_and(|t| !t.is_empty())
     }
 
     /// `SHK-N001` for an unqualified variant name that several enums of

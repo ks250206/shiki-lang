@@ -114,6 +114,8 @@ mod quantifiers;
 mod queues;
 #[path = "random.rs"]
 mod random;
+#[path = "runtime_library.rs"]
+mod runtime_library;
 #[path = "semantics.rs"]
 mod semantics;
 #[path = "signal_analysis.rs"]
@@ -142,6 +144,8 @@ mod stdlib_expansion;
 mod stdlib_gp;
 #[path = "stdlib_learn.rs"]
 mod stdlib_learn;
+#[path = "stdlib_limits.rs"]
+mod stdlib_limits;
 #[path = "stdlib_perf_regression.rs"]
 mod stdlib_perf_regression;
 #[path = "stdlib_tier2.rs"]

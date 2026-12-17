@@ -1,0 +1,17 @@
+// A Task.all worker closure may destructure its parameter like any other
+// closure (ADR 0223). The pattern binds before the task's arguments are
+// evaluated, in the task that runs Task.all.
+struct Point { x: Int, y: Int }
+
+async fn add(a: Int, b: Int) -> Int effects { Async } { a + b }
+
+async fn label(name: String, n: Int) -> String effects { Async } { name + "=" + n.to_string() }
+
+async fn main() effects { Async, Console } {
+  let scale = 10
+  println(await Task.all([(1, 2), (3, 4), (5, 6)], 2, fn((a, b)) { add(a * scale, b) }))
+  println(await Task.all([(1, 2)], 1, fn((a, b): (Int, Int)) { add(a, b) }))
+  println(await Task.all([("x", (1, 2)), ("y", (3, 4))], 2, fn((name, (n, _))) { label(name, n) }))
+  println(await Task.all([Point { x: 1, y: 2 }, Point { x: 3, y: 4 }], 2, fn(Point { x, y }) { add(x, y) }))
+  println(await Task.all([], 2, fn((a, b): (Int, Int)) { add(a, b) }))
+}

@@ -40,6 +40,14 @@ pub(super) enum Names {
     Function(Arc<[String]>),
 }
 
+/// Whether two names are equal. Most names that differ already differ in
+/// their length or first byte, so those are compared before calling
+/// `memcmp` (ADR 0225).
+#[inline(always)]
+fn same_name(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.as_bytes().first() == b.as_bytes().first() && a == b
+}
+
 impl Names {
     #[inline]
     fn get(&self, i: usize) -> Option<&str> {
@@ -104,13 +112,17 @@ impl ScopeFrame {
     /// one, as inserting the arguments in order would.
     #[inline]
     fn arg(c: &Names, key: &str) -> Option<usize> {
-        (0..c.len()).rev().find(|&i| c.get(i) == Some(key))
+        (0..c.len())
+            .rev()
+            .find(|&i| c.get(i).is_some_and(|n| same_name(n, key)))
     }
 
     #[inline]
     pub(super) fn get(&self, key: &str) -> Option<&Value> {
         match self {
-            Self::Small(v) => v.iter().find_map(|(k, val)| (k == key).then_some(val)),
+            Self::Small(v) => v
+                .iter()
+                .find_map(|(k, val)| same_name(k, key).then_some(val)),
             Self::Large(m) => m.get(key),
             Self::Shared(m) => m.get(key),
             Self::Args(c, v) => Self::arg(c, key).and_then(|i| v.get(i)),
@@ -130,7 +142,9 @@ impl ScopeFrame {
     #[inline]
     pub(super) fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
         match self {
-            Self::Small(v) => v.iter_mut().find_map(|(k, val)| (k == key).then_some(val)),
+            Self::Small(v) => v
+                .iter_mut()
+                .find_map(|(k, val)| same_name(k, key).then_some(val)),
             Self::Large(m) => m.get_mut(key),
             Self::Shared(_) => None,
             Self::Args(c, v) => Self::arg(c, key).and_then(|i| v.get_mut(i)),
@@ -153,7 +167,7 @@ impl ScopeFrame {
         match self {
             Self::Small(v) => {
                 for (k, slot) in v.iter_mut() {
-                    if k == &key {
+                    if same_name(k, &key) {
                         *slot = value;
                         return;
                     }
@@ -476,8 +490,9 @@ impl Checked<'_> {
             console: vec![],
             handlers: vec![],
             measures: vec![],
-            numeric_cache: HashMap::new(),
+            numeric_cache: Default::default(),
             constants: Default::default(),
+            resolved: Default::default(),
             envs: Vec::new(),
             fuel: None,
             call_stack: Vec::new(),
@@ -630,8 +645,9 @@ impl Checked<'_> {
             console: vec![],
             handlers: vec![],
             measures: vec![],
-            numeric_cache: HashMap::new(),
+            numeric_cache: Default::default(),
             constants: Default::default(),
+            resolved: Default::default(),
             envs: Vec::new(),
             fuel: None,
             call_stack: Vec::new(),
@@ -679,8 +695,9 @@ impl Checked<'_> {
             console: vec![],
             handlers: vec![],
             measures: vec![],
-            numeric_cache: HashMap::new(),
+            numeric_cache: Default::default(),
             constants: Default::default(),
+            resolved: Default::default(),
             envs: Vec::new(),
             fuel: Some(std::cell::Cell::new(INVARIANT_STEP_BUDGET)),
             call_stack: Vec::new(),
@@ -988,7 +1005,10 @@ struct Vm<'a> {
     numeric_cache: numeric::Cache,
     /// The array literal of each use of an array const, built once
     /// (ADR 0168).
-    constants: HashMap<Span, Value>,
+    constants: crate::types::SpanMap<Value>,
+    /// The value of each use of a name that no local binds (`Kind.Unit`,
+    /// `F64.PI`, a function).
+    resolved: crate::types::SpanMap<Value>,
     envs: Vec<Env>,
     /// Deterministic step & size budget used during compile-time invariant
     /// validation on both native and wasm targets (ADR 0111).
@@ -1569,7 +1589,7 @@ impl Vm<'_> {
         match stmt {
             Statement::Bind(p, _, value) => {
                 let v = self.expr(value, env)?;
-                assert!(matches_pattern(p, &v, env.last_mut().unwrap()));
+                bind_pattern(p, v, env.last_mut().unwrap());
             }
             Statement::Let { name, value, .. } => {
                 let v = self.expr(value, env)?;
@@ -1711,24 +1731,26 @@ impl Vm<'_> {
         Ok(())
     }
 
-    /// Cancellation, coverage and the debugger at an expression. Most runs
-    /// have none of them, so the check stays inline in `expr`.
+    /// The per-expression hooks: cancellation, coverage and the debugger.
+    /// Most runs have none, so that test stays inline in `expr`.
     #[cfg(not(target_family = "wasm"))]
     #[inline(always)]
     fn visit(&self, expr: &Expr, env: &Env) -> Result<(), Exit> {
-        if self.control.deadlines.is_empty()
-            && self.control.groups.is_empty()
-            && self.control.coverage.is_none()
-            && self.control.debugger.is_none()
+        let control = &self.control;
+        if control.deadlines.is_empty()
+            && control.groups.is_empty()
+            && control.coverage.is_none()
+            && control.debugger.is_none()
         {
             return Ok(());
         }
-        self.visit_slow(expr, env)
+        self.hooks(expr, env)
     }
 
     #[cfg(not(target_family = "wasm"))]
+    #[cold]
     #[inline(never)]
-    fn visit_slow(&self, expr: &Expr, env: &Env) -> Result<(), Exit> {
+    fn hooks(&self, expr: &Expr, env: &Env) -> Result<(), Exit> {
         if !self.control.deadlines.is_empty() || !self.control.groups.is_empty() {
             self.check_cancelled(expr.span)?;
         }
@@ -1767,6 +1789,25 @@ impl Vm<'_> {
             return false;
         }
         !self.globals.moves.is_empty() && self.globals.moves.contains(&n.span)
+    }
+
+    /// Whether the arguments of the call at `call` are read in
+    /// `uniqueness::argument_order`: plain variables after the others,
+    /// where the analysis assumed so and one of them moves (ADR 0240).
+    fn late_arguments(&self, call: Span, args: &[Expr]) -> bool {
+        args.len() > 1
+            && !self.globals.late_calls.is_empty()
+            && self.globals.late_calls.contains(&call)
+            && args
+                .iter()
+                .any(|a| matches!(&a.kind, ExprKind::Var(v) if self.moves(v)))
+    }
+
+    /// Whether this read of `n.f` is the last use of the field of a local
+    /// that is used again, and moves the field (ADR 0228).
+    #[inline]
+    fn field_moves(&self, n: &Name) -> bool {
+        !self.globals.field_moves.is_empty() && self.globals.field_moves.contains(&n.span)
     }
 
     /// Whether `shiki test --coverage-lcov` counts the evaluated expressions.
@@ -1915,15 +1956,13 @@ impl Vm<'_> {
             return Ok(false);
         }
         // The indices are variables or literals, so evaluating them again
-        // on the general path below is unobservable.
+        // on the general path is unobservable. An index out of bounds is
+        // left to that path, which traps before the right-hand side runs.
         let mut steps = Vec::with_capacity(path.len());
         for place in path {
             match place {
                 Place::Field(field) => steps.push(Step::Field(&field.text)),
-                Place::Index(i) => {
-                    steps.push(Step::Index(self.expr(i, env)?.integer(), i.span));
-                    lookup(env, name).check_place(&steps)?;
-                }
+                Place::Index(i) => steps.push(Step::from_index(self.expr(i, env)?, i.span)),
             }
         }
         let supported = lookup(env, name)
@@ -1941,19 +1980,6 @@ impl Vm<'_> {
             part.update_in_place(self, op, values, span)
         })?;
         Ok(true)
-    }
-
-    /// Whether a loop may run on the numeric fast path: nothing observes
-    /// its individual expressions.
-    fn fast_numeric(&self) -> bool {
-        #[cfg(not(target_family = "wasm"))]
-        return self.fuel.is_none()
-            && self.control.debugger.is_none()
-            && self.control.coverage.is_none()
-            && self.control.deadlines.is_empty()
-            && self.control.groups.is_empty();
-        #[cfg(target_family = "wasm")]
-        self.fuel.is_none()
     }
 
     #[inline]
@@ -1996,9 +2022,123 @@ impl Vm<'_> {
         res
     }
 
+    /// A name no local binds: a constant of a built-in type, a function or
+    /// a unit variant. It names the same value at every evaluation, so it
+    /// is resolved once per use.
+    #[inline(never)]
+    fn global(&mut self, n: &Name, span: Span) -> Fallible<Value> {
+        if let Some(value) = self.resolved.get(&span) {
+            return Ok(value.clone());
+        }
+        let value = match n.text.as_str() {
+            "F64.PI" => Value::Lit(Literal::Float(std::f64::consts::PI)),
+            "F64.E" => Value::Lit(Literal::Float(std::f64::consts::E)),
+            "Int.MIN" | "I64.MIN" => Value::Lit(Literal::Int(i64::MIN)),
+            "Int.MAX" | "I64.MAX" => Value::Lit(Literal::Int(i64::MAX)),
+            id if let Some(limit) = shiki_syntax::float_limit(id) => Value::Lit(limit),
+            id if let Some(x) = self.globals.fixed_limit(id) => {
+                Value::Lit(Literal::Fixed(Box::new(x)))
+            }
+            name if self.globals.functions.contains_key(name)
+                || self.globals.operations.contains_key(name) =>
+            {
+                Value::NamedFn(name.to_owned())
+            }
+            _ => Value::variant(tag(&n.text), vec![], span)?,
+        };
+        self.resolved.insert(span, value.clone());
+        Ok(value)
+    }
+
+    /// Run a loop nest as compiled numeric code, unless it is outside the
+    /// subset or an observer (fuel, debugger, coverage) needs every step.
+    /// Inside a task or under a deadline the code polls for cancellation
+    /// (ADR 0226).
+    #[inline(never)]
+    fn compiled(&mut self, expr: &Expr, env: &mut Env) -> Option<Fallible<numeric::Outcome>> {
+        if self.fuel.is_some() {
+            return None;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let control = &self.control;
+            if control.debugger.is_some() || control.coverage.is_some() {
+                return None;
+            }
+            let cancel = |span| {
+                if control.cancelled() {
+                    Err(Diagnostic::new("SHK-R009", span, "task cancelled"))
+                } else {
+                    Ok(())
+                }
+            };
+            let poll: numeric::Poll =
+                (!control.deadlines.is_empty() || !control.groups.is_empty()).then_some(&cancel);
+            // A profile counts the calls of named functions, and a notebook
+            // can answer them from its cells.
+            let functions =
+                self.cells.is_none() && self.widgets.is_none() && control.profile.is_none();
+            numeric::run(
+                expr,
+                env,
+                self.globals,
+                &mut self.constants,
+                &mut self.numeric_cache,
+                self.depth,
+                numeric::Options { functions, poll },
+            )
+        }
+        #[cfg(target_family = "wasm")]
+        numeric::run(
+            expr,
+            env,
+            self.globals,
+            &mut self.constants,
+            &mut self.numeric_cache,
+            self.depth,
+            numeric::Options {
+                functions: self.cells.is_none() && self.widgets.is_none(),
+                poll: None,
+            },
+        )
+    }
+
+    /// A compiled loop nest reached a `return`: evaluate its result with the
+    /// locals the compiled code held at that point (ADR 0224).
+    #[inline(never)]
+    fn returned(
+        &mut self,
+        nest: &Expr,
+        site: Span,
+        locals: Vec<(String, Value)>,
+        env: &mut Env,
+    ) -> Eval {
+        let Some(value) = compiled_return(nest, site) else {
+            unreachable!("compiled return site")
+        };
+        let result = match value {
+            Some(value) => {
+                let base = env.len();
+                let mut frame = ScopeFrame::with_capacity(locals.len());
+                for (name, v) in locals {
+                    frame.insert(name, v);
+                }
+                env.push(frame);
+                let result = self.expr(value, env);
+                env.truncate(base);
+                result?
+            }
+            None => UNIT,
+        };
+        Err(Exit::Return(result))
+    }
+
     fn call(&mut self, n: &Name, local: Option<Value>, args: Vec<Value>, span: Span) -> Eval {
         if let Some(fun) = local {
             return self.apply(&fun, args, span);
+        }
+        if let Some(tag) = self.globals.constructors.get(&n.span) {
+            return Ok(Value::tagged(tag.clone(), args, span)?);
         }
         if !self.globals.operations.is_empty() && self.globals.operations.contains_key(&n.text) {
             return self.perform(&n.text, args, span);
@@ -2164,18 +2304,12 @@ impl Vm<'_> {
         }
         let span = expr.span;
         if matches!(expr.kind, For(..) | While(..))
-            && self.fast_numeric()
-            && let Some(result) = numeric::run(
-                expr,
-                env,
-                &self.globals.literals,
-                (&self.globals.constant_arrays, &mut self.constants),
-                &mut self.numeric_cache,
-                self.depth,
-            )
+            && let Some(result) = self.compiled(expr, env)
         {
-            result?;
-            return Ok(UNIT);
+            return match result? {
+                numeric::Outcome::Done => Ok(UNIT),
+                numeric::Outcome::Return(site, locals) => self.returned(expr, site, locals, env),
+            };
         }
         Ok(match &expr.kind {
             Construct(ty, v, csv) => {
@@ -2191,23 +2325,10 @@ impl Vm<'_> {
                     v
                 } else if let Some(v) = env.iter().rev().find_map(|s| s.get(&n.text)) {
                     v.clone()
+                } else if let Some(tag) = self.globals.constructors.get(&n.span) {
+                    Value::Variant(tag.clone(), crate::value::no_fields(), 1)
                 } else {
-                    match n.text.as_str() {
-                        "F64.PI" => Value::Lit(Literal::Float(std::f64::consts::PI)),
-                        "F64.E" => Value::Lit(Literal::Float(std::f64::consts::E)),
-                        "Int.MIN" | "I64.MIN" => Value::Lit(Literal::Int(i64::MIN)),
-                        "Int.MAX" | "I64.MAX" => Value::Lit(Literal::Int(i64::MAX)),
-                        id if let Some(limit) = shiki_syntax::float_limit(id) => Value::Lit(limit),
-                        id if let Some(x) = self.globals.fixed_limit(id) => {
-                            Value::Lit(Literal::Fixed(Box::new(x)))
-                        }
-                        name if self.globals.functions.contains_key(name)
-                            || self.globals.operations.contains_key(name) =>
-                        {
-                            Value::NamedFn(name.to_owned())
-                        }
-                        _ => Value::variant(tag(&n.text), vec![], span)?,
-                    }
+                    self.global(n, span)?
                 }
             }
             Array(items) if self.globals.constant_arrays.contains(&span) => {
@@ -2228,14 +2349,18 @@ impl Vm<'_> {
                 if no_dbg
                     && let Var(n) = &base.kind
                     && cannot_assign(i)
-                    && env.iter().rev().any(|s| s.get(&n.text).is_some())
                 {
+                    // The index cannot rebind the name, so the container is
+                    // looked up once, after it.
                     let idx = self.expr(i, env)?;
-                    if self.moves(n) {
-                        take(env, n).unwrap().into_index(&idx, i.span)?
-                    } else {
-                        let container = env.iter().rev().find_map(|s| s.get(&n.text)).unwrap();
+                    if self.moves(n)
+                        && let Some(container) = take(env, n)
+                    {
+                        container.into_index(&idx, i.span)?
+                    } else if let Some(container) = env.iter().rev().find_map(|s| s.get(&n.text)) {
                         container.index(&idx, i.span)?
+                    } else {
+                        self.expr(base, env)?.into_index(&idx, i.span)?
                     }
                 } else {
                     let container = self.expr(base, env)?;
@@ -2317,10 +2442,11 @@ impl Vm<'_> {
                     .rev()
                     .find_map(|scope| scope.get(&n.text))
                     .cloned();
-                let args = args
-                    .iter()
-                    .map(|arg| self.expr(arg, env))
-                    .collect::<Result<Vec<_>, _>>()?;
+                // A moved variable argument is read after the others
+                // (ADR 0240).
+                let late = self.late_arguments(span, args);
+                let args =
+                    crate::uniqueness::evaluate_arguments(args, late, |arg| self.expr(arg, env))?;
                 self.call(n, local, args, span)?
             }
             Struct(name, fields) | Validated(name, fields) => {
@@ -2331,6 +2457,19 @@ impl Vm<'_> {
                         values[slot] = self.expr(e, env)?;
                     }
                     Value::enum_map(layout, values, span)?
+                } else if let Some(layout) = self.globals.record_layouts.get(&name.span)
+                    && layout.slots.len() == fields.len()
+                {
+                    let mut values = vec![UNIT; layout.slots.len()];
+                    for ((_, e), &slot) in fields.iter().zip(&layout.slots) {
+                        values[slot] = self.expr(e, env)?;
+                    }
+                    let value = Value::record_from(layout, values, span)?;
+                    if matches!(expr.kind, Struct(..)) && self.globals.guarded(&name.text) {
+                        self.checked_record(value, span)?
+                    } else {
+                        value
+                    }
                 } else {
                     let mut values = BTreeMap::new();
                     for (n, e) in fields {
@@ -2364,6 +2503,17 @@ impl Vm<'_> {
                     && let Some(val) = take(env, v)
                 {
                     val.into_field(&n.text)
+                } else if no_dbg
+                    && let Var(v) = &base.kind
+                    && self.field_moves(v)
+                    && let Some(val) = env
+                        .iter_mut()
+                        .rev()
+                        .find(|s| s.get(&v.text).is_some())
+                        .and_then(|s| s.get_mut(&v.text))
+                {
+                    // The field's last use; the binding is used again (ADR 0228).
+                    val.take_field(&n.text)
                 } else if no_dbg
                     && let Var(v) = &base.kind
                     && let Some(val) = env.iter().rev().find_map(|s| s.get(&v.text))
@@ -2544,6 +2694,28 @@ impl Vm<'_> {
     }
 }
 
+/// The `return` with this span among the statements that a compiled loop
+/// nest runs, and its value expression. The numeric compiler accepts a
+/// `return` only in these positions (ADR 0224).
+fn compiled_return(e: &Expr, span: Span) -> Option<Option<&Expr>> {
+    use ExprKind::*;
+    match &e.kind {
+        Return(value) if e.span == span => Some(value.as_deref()),
+        Block(stmts, tail) => stmts
+            .iter()
+            .find_map(|s| match s {
+                Statement::Discard(e) => compiled_return(e, span),
+                _ => None,
+            })
+            .or_else(|| tail.as_deref().and_then(|t| compiled_return(t, span))),
+        If(_, yes, no) => compiled_return(yes, span)
+            .or_else(|| no.as_deref().and_then(|n| compiled_return(n, span))),
+        For(_, _, _, body) | While(_, _, body) => compiled_return(body, span),
+        Match(_, arms) => arms.iter().find_map(|a| compiled_return(&a.body, span)),
+        _ => None,
+    }
+}
+
 /// Move a local out of the innermost binding of its name (ADR 0105).
 fn take(env: &mut Env, name: &Name) -> Option<Value> {
     env.iter_mut().rev().find_map(|s| s.take(&name.text))
@@ -2567,6 +2739,8 @@ fn matches_pattern(p: &Pattern, v: &Value, scope: &mut ScopeFrame) -> bool {
         (PatKind::Lit(Literal::Int(n)), Value::Lit(Literal::Fixed(f))) => {
             f.width().from_int(*n).as_ref() == Some(&**f)
         }
+        // Compared in place: cloning the literal would copy a string pattern.
+        (PatKind::Lit(l), Value::Lit(x)) => l == x,
         (PatKind::Lit(l), _) => &Value::Lit(l.clone()) == v,
         (PatKind::Variant(n, patterns), Value::Variant(name, values, _)) => {
             tag(&n.text) == name
@@ -2613,6 +2787,40 @@ fn matches_pattern(p: &Pattern, v: &Value, scope: &mut ScopeFrame) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+/// Bind an irrefutable pattern. Unlike [`matches_pattern`] it takes the
+/// value, so a binding moves it and a record or tuple that no one else
+/// holds gives up its parts instead of copying them (ADR 0225).
+fn bind_pattern(p: &Pattern, v: Value, scope: &mut ScopeFrame) {
+    match (&p.kind, v) {
+        (PatKind::Wild, _) => {}
+        (PatKind::Bind(n), v) => scope.insert(n.text.clone(), v),
+        (PatKind::Struct(_, fields, _), Value::Record(name, mut values, depth)) => {
+            let Some(parts) = Arc::get_mut(&mut values) else {
+                let v = Value::Record(name, values, depth);
+                assert!(matches_pattern(p, &v, scope));
+                return;
+            };
+            for (field, p) in fields {
+                let part = parts.get_mut(&field.text).expect("checked field");
+                bind_pattern(p, std::mem::replace(part, UNIT), scope);
+            }
+        }
+        (PatKind::Variant(n, patterns), Value::Variant(name, mut values, depth))
+            if tag(&n.text) == name && patterns.len() == values.len() =>
+        {
+            let Some(parts) = Arc::get_mut(&mut values) else {
+                let v = Value::Variant(name, values, depth);
+                assert!(matches_pattern(p, &v, scope));
+                return;
+            };
+            for (p, part) in patterns.iter().zip(parts.iter_mut()) {
+                bind_pattern(p, std::mem::replace(part, UNIT), scope);
+            }
+        }
+        (_, v) => assert!(matches_pattern(p, &v, scope)),
     }
 }
 
@@ -2734,8 +2942,9 @@ impl Session {
             console: vec![],
             handlers: vec![],
             measures: vec![],
-            numeric_cache: HashMap::new(),
+            numeric_cache: Default::default(),
             constants: Default::default(),
+            resolved: Default::default(),
             envs: Vec::new(),
             fuel: None,
             call_stack: Vec::new(),

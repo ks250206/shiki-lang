@@ -1085,9 +1085,12 @@ fn typed_sample_packing_limits_and_columnar_interop() {
   assert err_has(SciFormat.unpack_int([0, 0, 0, 0], "<f4"), "integer dtype")
   // 2^20 elements is the per-call limit.
   assert err_has(zarr.array_v2([1025, 1024], [1, 1], "<f8", zarr.NoCodec), "element limit")
-  let mut xs: Array[F64] = []
-  for i in 0..<65537 { xs = xs.push(0.0) }
-  assert err_has(SciFormat.pack(xs, "<f8"), "byte limit")
+  // 524,296 bytes passed the 512 KiB byte limit before ADR 0221. Under the
+  // 16 MiB limit, 2^20 eight-byte samples (8 MiB) are the most one call packs.
+  let xs: Array[F64] = Array.filled(65537, 0.0)
+  assert SciFormat.pack(xs, "<f8")?.len() == 524296
+  assert SciFormat.pack(Array.filled(1048576, 0.0), "<f8")?.len() == 8388608
+  assert err_has(SciFormat.pack(Array.filled(1048577, 0.0), "<f8"), "element limit")
 
   let df = data.frame([data.Strings(data.series("s", ["a", "b"])), data.Floats(data.series("x", [1.0, 2.0]))])?
   assert data.to_csv(columnar.from_parquet(columnar.to_parquet(df)?)?)? == data.to_csv(df)?

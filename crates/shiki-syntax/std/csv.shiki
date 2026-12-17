@@ -2,7 +2,8 @@ module std.csv
 
 // CSV dialect and column mapping (ADR 0079). Pass these options to the
 // typed codecs `Csv.decode_options`, `Csv.encode_options`,
-// `Csv.decode_record` and `Csv.records`, or to `open` for a file stream.
+// `Csv.decode_record` and `Csv.records`, to `open` for a file stream, or to
+// `open_text` for a string read one record at a time (ADR 0241).
 //
 // - `delimiter` and `decimal` follow std.data.CsvOptions: the decimal mark
 //   is '.' or ',' and differs from the delimiter.
@@ -122,6 +123,51 @@ pub async fn next(reader: Reader) -> Result[Option[Array[Option[String]]], Strin
 // Release the file. Later reads return Err. Errors and EOF close it too.
 pub async fn close(reader: Reader) -> Result[Unit, String] effects { Async, FileSystem } {
   await Fs.close_records(reader.records)
+}
+
+// A string read one record at a time (ADR 0241): the counterpart of
+// `Reader` for text already in memory. Only the current record's cells are
+// held, so the text has no size limit, unlike `Csv.records`. `header` is
+// empty when the options have no header row.
+pub struct TextReader {
+  text: String,
+  at: Int,
+  index: Int,
+  pub header: Array[String],
+  pub options: Options,
+}
+
+// Read the header row of `text`, if any. A leading UTF-8 BOM is skipped.
+pub fn open_text(text: String, opts: Options) -> Result[TextReader, String] {
+  // Check the options as each read does, before any record has a number.
+  let _ = Csv.record_at("", 0, opts)?
+  let reader = TextReader { text: text, at: 0, index: 0, header: [], options: opts }
+  if !opts.header {
+    return Ok(reader)
+  }
+  match next_text(reader)? {
+    Some((cells, rest)) => {
+      let names = header_names(cells)?
+      Ok(TextReader { text: rest.text, at: rest.at, index: rest.index, header: names, options: rest.options })
+    }
+    None => Err("missing CSV header"),
+  }
+}
+
+// The cells of the next record and the reader after it, or None at the end
+// of the text. Blank lines at the end are not records, as in `Csv.records`.
+// An unquoted empty cell is None and a quoted one is Some(""). Errors name
+// the record, counting the header as record 1.
+pub fn next_text(reader: TextReader) -> Result[Option[(Array[Option[String]], TextReader)], String] {
+  let index = reader.index + 1
+  match Csv.record_at(reader.text, reader.at, reader.options) {
+    Ok(Some((cells, at))) => {
+      let next = TextReader { text: reader.text, at: at, index: index, header: reader.header, options: reader.options }
+      Ok(Some((cells, next)))
+    }
+    Ok(None) => Ok(None),
+    Err(e) => Err("CSV record " + index.to_string() + ": " + e),
+  }
 }
 
 // Every record after the header, rejecting files with more than `limit`.

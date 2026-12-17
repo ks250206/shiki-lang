@@ -32,8 +32,9 @@ impl Checked<'_> {
             console: vec![],
             handlers: vec![],
             measures: vec![],
-            numeric_cache: std::collections::HashMap::new(),
+            numeric_cache: Default::default(),
             constants: Default::default(),
+            resolved: Default::default(),
             envs: Vec::new(),
             fuel: None,
             call_stack: Vec::new(),
@@ -134,8 +135,9 @@ impl<'a> Vm<'a> {
                         out: &mut Output,
                         console: vec![],
                         handlers: vec![],
-                        numeric_cache: std::collections::HashMap::new(),
+                        numeric_cache: Default::default(),
                         constants: Default::default(),
+                        resolved: Default::default(),
                         envs: Vec::new(),
                         fuel: None,
                         call_stack: Vec::new(),
@@ -190,8 +192,9 @@ impl<'a> Vm<'a> {
                                 out: Box::leak(Box::new(Output)),
                                 console: vec![],
                                 handlers: vec![],
-                                numeric_cache: std::collections::HashMap::new(),
+                                numeric_cache: Default::default(),
                                 constants: Default::default(),
+                                resolved: Default::default(),
                                 envs: Vec::new(),
                                 fuel: None,
                                 call_stack: Vec::new(),
@@ -212,7 +215,9 @@ impl<'a> Vm<'a> {
                                         )
                                     }
                                     Value::Closure(c, captured, _) => {
-                                        let ExprKind::Block(_, Some(task)) = &c.body.kind else {
+                                        let Some((destructure, task)) =
+                                            crate::check::worker_body(&c)
+                                        else {
                                             unreachable!("checked worker closure")
                                         };
                                         let mut env: Env = vec![
@@ -222,6 +227,21 @@ impl<'a> Vm<'a> {
                                                 vec![item],
                                             ),
                                         ];
+                                        // A pattern parameter binds its
+                                        // names first (ADR 0223).
+                                        if !destructure.is_empty() {
+                                            env.push(ScopeFrame::new());
+                                        }
+                                        for stmt in destructure {
+                                            if let Err(exit) =
+                                                vm.async_statement(stmt, &mut env).await
+                                            {
+                                                let Exit::Trap(error) = exit else {
+                                                    unreachable!("checked worker closure")
+                                                };
+                                                return Err(error);
+                                            }
+                                        }
                                         match vm.prepare(task, &mut env).await {
                                             Ok(job) => job,
                                             Err(Exit::Trap(error)) => return Err(error),
@@ -273,8 +293,9 @@ impl<'a> Vm<'a> {
                             out: Box::leak(Box::new(Output)),
                             console: vec![],
                             handlers: vec![],
-                            numeric_cache: std::collections::HashMap::new(),
+                            numeric_cache: Default::default(),
                             constants: Default::default(),
+                            resolved: Default::default(),
                             envs: Vec::new(),
                             fuel: None,
                             call_stack: Vec::new(),
@@ -314,8 +335,9 @@ impl<'a> Vm<'a> {
                                 out: &mut Output,
                                 console: vec![],
                                 handlers: vec![],
-                                numeric_cache: std::collections::HashMap::new(),
+                                numeric_cache: Default::default(),
                                 constants: Default::default(),
+                                resolved: Default::default(),
                                 envs: Vec::new(),
                                 fuel: None,
                                 call_stack: Vec::new(),
@@ -337,7 +359,7 @@ impl<'a> Vm<'a> {
                         .into());
                     };
                     let f = sig.function;
-                    let args = self.arguments(args, env).await?;
+                    let args = self.call_arguments(span, args, env).await?;
                     let (globals, captures, depth) = (self.globals, self.captures, self.depth);
                     let measures = self.measures.clone();
                     Box::pin(async move {
@@ -352,8 +374,9 @@ impl<'a> Vm<'a> {
                             out: &mut Output,
                             console: vec![],
                             handlers: vec![],
-                            numeric_cache: std::collections::HashMap::new(),
+                            numeric_cache: Default::default(),
                             constants: Default::default(),
+                            resolved: Default::default(),
                             envs: Vec::new(),
                             fuel: None,
                             call_stack: Vec::new(),
@@ -365,6 +388,25 @@ impl<'a> Vm<'a> {
             };
             Ok(job)
         })
+    }
+
+    /// The arguments of the call at `call`: a moved variable argument is
+    /// read after the others where the analysis assumed so, as in
+    /// `Vm::eval` (ADR 0240).
+    async fn call_arguments(
+        &mut self,
+        call: Span,
+        args: &[Expr],
+        env: &mut Env,
+    ) -> Result<Vec<Value>, Exit> {
+        if !self.late_arguments(call, args) {
+            return self.arguments(args, env).await;
+        }
+        let mut values: Vec<Option<Value>> = args.iter().map(|_| None).collect();
+        for i in crate::uniqueness::argument_order(args) {
+            values[i] = Some(self.suspend(&args[i], env).await?);
+        }
+        Ok(values.into_iter().flatten().collect())
     }
 
     async fn arguments(&mut self, args: &[Expr], env: &mut Env) -> Result<Vec<Value>, Exit> {
@@ -610,7 +652,7 @@ impl<'a> Vm<'a> {
                 Call(..) if self.globals.erased_call(expr) => UNIT,
                 Call(name, args) => {
                     let local = env.iter().rev().find_map(|s| s.get(&name.text)).cloned();
-                    let args = self.arguments(args, env).await?;
+                    let args = self.call_arguments(span, args, env).await?;
                     self.call(name, local, args, span)?
                 }
                 Apply(f, args) => {

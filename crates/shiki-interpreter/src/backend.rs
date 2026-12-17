@@ -8,6 +8,88 @@ use std::{
     fmt::Write,
 };
 
+/// How many nodes have each span: expressions, and binders of a name
+/// (parameters, `let`s and the patterns of `let`, `for`, `match` and
+/// closures), in every function, method and default body of `program`
+/// (ADR 0231).
+///
+/// `let mut x = x`, which rebinds a pattern's `mut x` (ADR 0118) with the
+/// binder's span, is the binder's own node: the variable keeps one type
+/// (ADR 0233).
+fn nodes(program: &Program) -> HashMap<Span, usize> {
+    let mut count: HashMap<Span, usize> = HashMap::new();
+    // The rebinding reads still to visit, by span.
+    let mut rebinds: HashMap<Span, usize> = HashMap::new();
+    let functions = program
+        .functions
+        .iter()
+        .chain(program.impls.iter().flat_map(|i| &i.methods))
+        .chain(program.traits.iter().flat_map(|t| &t.defaults));
+    for f in functions {
+        for (n, _) in &f.params {
+            *count.entry(n.span).or_default() += 1;
+        }
+        let clauses = f.requires.iter().chain(&f.ensures).chain(&f.decreases);
+        for e in clauses.chain([&f.body]) {
+            e.any(&mut |e| {
+                if matches!(e.kind, ExprKind::Var(_))
+                    && let Some(pending) = rebinds.get_mut(&e.span)
+                    && *pending > 0
+                {
+                    *pending -= 1;
+                    return false;
+                }
+                *count.entry(e.span).or_default() += 1;
+                let mut names = vec![];
+                match &e.kind {
+                    ExprKind::Block(stmts, _) => {
+                        for st in stmts {
+                            match st {
+                                Statement::Let { name, value, .. } if rebinding(name, value) => {
+                                    *rebinds.entry(name.span).or_default() += 1;
+                                }
+                                Statement::Let { name, .. } => names.push(name),
+                                Statement::Bind(p, ..) => names.extend(p.bindings()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    ExprKind::For(p, ..) => names.extend(p.bindings()),
+                    ExprKind::Match(_, arms) => {
+                        for arm in arms {
+                            names.extend(arm.pattern.bindings());
+                        }
+                    }
+                    ExprKind::Closure(c) => names.extend(c.params.iter().map(|(n, _)| n)),
+                    _ => {}
+                }
+                for n in names {
+                    *count.entry(n.span).or_default() += 1;
+                }
+                false
+            });
+        }
+    }
+    count
+}
+
+/// Whether the runtime keeps the tag `text` as a constant.
+fn static_tag(text: &str) -> bool {
+    matches!(
+        text,
+        "Some" | "None" | "Ok" | "Err" | "Less" | "Equal" | "Greater" | TUPLE
+    )
+}
+
+/// Whether `let name = value` is `let mut x = x` rebinding a pattern's
+/// `mut x` at the binder's span (ADR 0118).
+fn rebinding(name: &Name, value: &Expr) -> bool {
+    value.span == name.span && matches!(&value.kind, ExprKind::Var(v) if v.text == name.text)
+}
+
+/// The iteration counter of a loop's cancellation check (`checkpoint`).
+const LOOP_TICKS: &str = "let mut _ticks=0u32;";
+
 /// `stop(body)` for a loop, or `stop_at(body, label)` for a labeled one.
 fn stop_call(body: &str, label: Option<&str>) -> String {
     match label {
@@ -60,6 +142,125 @@ struct Lower<'a> {
     /// Host operations that an enclosing handler of the task being lowered
     /// answers, as in `Http.handle(Http.get(..), get)` (ADR 0183).
     answered: Vec<&'static str>,
+    /// Whether `F64` values are always plain floats, so that the generated
+    /// code computes them natively: no gradient can track them (ADR 0231).
+    floats: bool,
+    /// The function that `method` runs for a receiver type and a method
+    /// name, `None` where that arm is not a plain method (ADR 0231).
+    statics: HashMap<(String, String), Option<String>>,
+    /// Every method name that `method` matches before the built-ins.
+    method_names: HashSet<String>,
+    /// The declarations of the function being lowered whose values it
+    /// holds in Rust scalar variables (ADR 0231).
+    natives: HashMap<Span, Scalar>,
+    /// How many expressions and binders of the whole program have each
+    /// span. Generated functions share spans, and with them the types the
+    /// checker records, so only a span of one node has a reliable type.
+    nodes: HashMap<Span, usize>,
+    /// The layouts that struct literals build records with, by record name
+    /// and sorted field names: `REC{i}` in the generated code (ADR 0233).
+    layouts: HashMap<(String, Vec<String>), usize>,
+    /// The tags that variant constructors use: `TAG{i}` (ADR 0233).
+    tags: HashMap<String, usize>,
+}
+
+/// A type whose values the generated code can hold as Rust scalars inside
+/// an expression (ADR 0231).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Scalar {
+    Int,
+    Float,
+    Bool,
+    Char,
+}
+
+impl Scalar {
+    /// The function that reads the scalar of a value of this type.
+    fn read(self) -> &'static str {
+        match self {
+            Self::Int => "int_of",
+            Self::Float => "float_of",
+            Self::Bool => "bool_of",
+            Self::Char => "char_of",
+        }
+    }
+    /// The function that reads an element of an array of this type.
+    fn element(self) -> &'static str {
+        match self {
+            Self::Int => "int_at",
+            Self::Float => "float_at",
+            Self::Bool => "bool_at",
+            Self::Char => "char_at",
+        }
+    }
+    /// The function that writes an element of an array of this type.
+    fn put(self) -> &'static str {
+        match self {
+            Self::Int => "int_put",
+            Self::Float => "float_put",
+            Self::Bool => "bool_put",
+            Self::Char => "char_put",
+        }
+    }
+    /// The Rust type of a scalar.
+    fn rust(self) -> &'static str {
+        match self {
+            Self::Int => "i64",
+            Self::Float => "f64",
+            Self::Bool => "bool",
+            Self::Char => "char",
+        }
+    }
+    /// The value of a scalar.
+    fn wrap(self, code: &str) -> String {
+        let kind = match self {
+            Self::Int => "Int",
+            Self::Float => "Float",
+            Self::Bool => "Bool",
+            Self::Char => "Char",
+        };
+        format!("V::Lit(Literal::{kind}({code}))")
+    }
+}
+
+/// One step of a place that a read borrows (ADR 0233).
+enum PlaceRead<'e> {
+    /// A field and the record (or tuple) type that has it.
+    Field(String, &'e str),
+    Index(&'e Expr),
+}
+
+/// A step of an assignment target whose types are known (ADR 0233): a
+/// field and the record or tuple type that has it, or the `k`th index.
+enum PlaceWrite<'e> {
+    Field(String, &'e str),
+    Index(usize, &'e Expr),
+}
+
+/// `a op b` on two scalars of type `ty` with the runtime's checks, or
+/// `None` for an operator the runtime implements otherwise.
+fn scalar_op(ty: Scalar, op: &str, a: &str, b: &str, s: Span) -> Option<String> {
+    Some(match (ty, op) {
+        (Scalar::Int, "&" | "|" | "^") | (Scalar::Float, "+" | "-" | "*" | "/" | "%") => {
+            format!("({{let a={a};let b={b};a{op}b}})")
+        }
+        (Scalar::Float, "**") => format!("fmath::pow({a},{b})"),
+        (Scalar::Int, _) => {
+            let f = match op {
+                "+" => "int_add",
+                "-" => "int_sub",
+                "*" => "int_mul",
+                "/" => "int_div",
+                "%" => "int_rem",
+                "**" => "int_pow",
+                "<<" => "int_shl",
+                ">>" => "int_shr",
+                _ => return None,
+            };
+            format!("{f}({a},{b},{s:?})?")
+        }
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -109,6 +310,11 @@ fn runtime_source(modules: &Modules) -> String {
     }
     if modules.codec {
         writeln!(out, "pub mod codec {{\n{}\n}}", include_str!("codec.rs")).unwrap();
+        // Non-generic entries, as those of compiled.rs.in (ADR 0231).
+        out.push_str("#[inline(never)] pub fn codec_run(shape:&codec::Shape,name:&str,args:&[V],d:usize,s:Span)->Eval{shape.run_args(&mut Engine(d),name,args,s)}\n");
+        if modules.standard.contains("formats") {
+            out.push_str("#[inline(never)] pub fn format_convert(shape:&codec::Shape,name:&str,input:&V,d:usize,s:Span)->Eval{standard::formats::convert(&mut Engine(d),shape,name,input,s)}\n");
+        }
     }
     if modules.files {
         writeln!(
@@ -190,6 +396,7 @@ fn runtime_source(modules: &Modules) -> String {
                 "inference" => include_str!("standard/inference.rs"),
                 "random" => include_str!("standard/random.rs"),
                 "digest" => include_str!("standard/digest.rs"),
+                "serde" => include_str!("standard/serde.rs"),
                 // RustCrypto in place of the interpreter's aws-lc (ADR 0182).
                 "crypto" => include_str!("standard/crypto_portable.rs"),
                 _ => unreachable!(),
@@ -211,13 +418,14 @@ fn runtime_source(modules: &Modules) -> String {
 
 /// The standard modules of the runtime library: those that need no Cargo
 /// dependency (ADR 0220).
-const LIBRARY: [&str; 7] = [
+const LIBRARY: [&str; 8] = [
     "cnn",
     "digest",
     "discrete",
     "eis",
     "inference",
     "random",
+    "serde",
     "webform",
 ];
 
@@ -243,22 +451,56 @@ pub struct Lowered {
 }
 
 /// The source of the runtime library that full-runtime programs link
-/// (ADR 0220): every runtime module that needs no Cargo dependency, and the
-/// entry points through which it calls back into the program. It is the
-/// same for every program, native and WASM.
-pub fn runtime_library() -> String {
+/// (ADR 0220): every runtime module that needs no Cargo dependency, those
+/// of the Cargo `features` (ADR 0230), and the entry points through which
+/// it calls back into the program. Programs with the same features link
+/// the same library, native and WASM.
+pub fn runtime_library(features: &[&'static str]) -> String {
+    let mut standard: std::collections::BTreeSet<&'static str> = LIBRARY.into_iter().collect();
+    for &feature in features {
+        standard.insert(feature);
+        // The scientific formats need only the compression dependency.
+        if feature == "compress" {
+            standard.insert("sciformat");
+        }
+    }
     let mut out = runtime_source(&Modules {
-        standard: LIBRARY.into_iter().collect(),
+        standard,
         codec: true,
-        files: false,
-        entropy: false,
-        environment: false,
+        files: features.contains(&"files"),
+        entropy: features.contains(&"entropy"),
+        environment: features.contains(&"environment"),
     });
     out.push_str(include_str!("linked.rs.in"));
     out
 }
 
 impl Checked<'_> {
+    /// Whether any code takes a gradient. Inside its callback an `F64` can
+    /// be a tracked value (ADR 0165), which the generated code must not
+    /// read as a plain float (ADR 0231).
+    fn uses_gradients(&self) -> bool {
+        let found = |e: &Expr| {
+            e.any(&mut |x: &Expr| {
+                matches!(&x.kind, ExprKind::Method(_, n, _)
+                    if matches!(n.text.as_str(), "grad" | "value_and_grad" | "hvp" | "second_derivative"))
+            })
+        };
+        self.program
+            .functions
+            .iter()
+            .chain(self.program.impls.iter().flat_map(|i| &i.methods))
+            .chain(self.globals.inherited.iter().map(|(_, _, f)| *f))
+            .any(|f| {
+                f.requires
+                    .iter()
+                    .chain(&f.ensures)
+                    .chain(&f.decreases)
+                    .chain([&f.body])
+                    .any(found)
+            })
+    }
+
     /// Only these closed, compiler-selected runtime features need Cargo.
     pub fn runtime_features(&self) -> Vec<&'static str> {
         // Only modules with external standalone dependencies need Cargo features.
@@ -276,7 +518,14 @@ impl Checked<'_> {
             .filter(|&name| {
                 !matches!(
                     name,
-                    "discrete" | "cnn" | "eis" | "inference" | "random" | "digest" | "webform"
+                    "discrete"
+                        | "cnn"
+                        | "eis"
+                        | "inference"
+                        | "random"
+                        | "digest"
+                        | "webform"
+                        | "serde"
                 )
             })
             .collect();
@@ -355,12 +604,9 @@ impl Checked<'_> {
         }
         let (mut code, runtime) = self.lower_parts(Some(name), wasm)?;
         locate(&mut code, table, &self.program.shifted);
-        // Only a program whose runtime modules the library holds links it.
-        let linked = self
-            .runtime
-            .iter()
-            .all(|m| LIBRARY.contains(m) || (wasm && *m == "files"))
-            .then(|| format!("{LINKED_HEADER}{}{LINKED_ENTRY}", &code[runtime..]));
+        // The library of the program's Cargo features holds every runtime
+        // module the program uses (ADR 0230).
+        let linked = Some(format!("{LINKED_HEADER}{}{LINKED_ENTRY}", &code[runtime..]));
         code.push_str("fn link(){}\n");
         Ok(Lowered {
             code,
@@ -446,6 +692,8 @@ impl Checked<'_> {
         let mut lower = Lower {
             checked: self,
             locals: HashSet::new(),
+            natives: HashMap::new(),
+            nodes: nodes(self.program),
             mode: Mode::Sync,
             // Imported modules may also expose privileged async operations.
             // Only queue helpers referenced by emitted code. Removing from
@@ -478,7 +726,13 @@ impl Checked<'_> {
                 .collect(),
             wasm,
             answered: Vec::new(),
+            floats: !self.uses_gradients(),
+            statics: HashMap::new(),
+            method_names: HashSet::new(),
+            layouts: HashMap::new(),
+            tags: HashMap::new(),
         };
+        lower.dispatch_table();
         for (i, imp) in self.program.impls.iter().enumerate() {
             for (j, f) in imp.methods.iter().enumerate() {
                 let id = format!("m{i}_{j}");
@@ -532,7 +786,7 @@ impl Checked<'_> {
                         .unwrap();
                     }
                 }
-                lower.function(&mut out, &id, f);
+                lower.unit(&mut out, &id, f, None);
             }
         }
         // Default method bodies of traits, shared by every impl that does
@@ -544,7 +798,7 @@ impl Checked<'_> {
             let next = defaults.len();
             let id = defaults.entry(key).or_insert_with(|| {
                 let id = format!("t{next}");
-                lower.function(&mut out, &id, f);
+                lower.unit(&mut out, &id, f, None);
                 id
             });
             if f.asynchronous {
@@ -629,9 +883,9 @@ impl Checked<'_> {
                     f.name.text
                 )
                 .unwrap();
-                lower.producer(&mut out, i, f);
             }
-            lower.function(&mut out, &format!("f{i}"), f);
+            let producer = f.generator.then_some(i);
+            lower.unit(&mut out, &format!("f{i}"), f, producer);
         }
         if let Some(error) = lower.unsupported {
             return Err(error);
@@ -651,6 +905,9 @@ impl Checked<'_> {
                 writeln!(owners, "{:?}=>{:?},", v.text, e.name.text).unwrap();
             }
         }
+        // The record layouts and variant tags that the program builds values
+        // with, each allocated once (ADR 0233).
+        lower.shared_names(&mut out);
         // An operation used as a function value (ADR 0154).
         for op in &self.program.operations {
             writeln!(
@@ -670,7 +927,7 @@ fn producer(n:&str,args:Arc<Captures>,d:usize,sink:Emitter,s:Span)->portable::Jo
 fn method(v:V,n:&str,mut a:Vec<V>,d:usize,s:Span)->Eval{{
  let owner=match &v{{ V::Record(t,..)=>t.as_str(), V::Variant(t,..)=>match t.as_str(){{ {owners} _=>"" }},V::Lit(l) if hooks::is_hook(n)=>hooks::literal_owner(l).unwrap_or(""),_=>"" }};
  let owner=if owner.is_empty()&&hooks::qualified(n){{hooks::value_owner(&v).unwrap_or("")}}else{{owner}};
- match (owner,n){{ {methods} _=>Engine(d).builtin(v,n,a,s) }}
+ match (owner,n){{ {methods} _=>builtin(v,n,a,d,s) }}
 }}
 #[allow(unused_mut,unused_variables)]
 fn method_task(v:V,n:&str,mut a:Vec<V>,d:usize)->portable::Job<'static>{{
@@ -823,6 +1080,732 @@ fn shiki_located(file: usize, byte: usize) -> Option<String> {
 }
 
 impl Lower<'_> {
+    /// The arms of the generated `method`, in its order: which function
+    /// each receiver type and method name selects, so that a call on a
+    /// receiver of a known type runs it directly, and the names that leave
+    /// a call to the built-in methods (ADR 0231).
+    fn dispatch_table(&mut self) {
+        let checked = self.checked;
+        let arm = |this: &mut Self, owner: &str, name: &str, id: Option<String>| {
+            this.method_names.insert(name.to_owned());
+            this.statics
+                .entry((owner.to_owned(), name.to_owned()))
+                .or_insert(id);
+        };
+        for (i, imp) in checked.program.impls.iter().enumerate() {
+            for (j, f) in imp.methods.iter().enumerate() {
+                let hook = checked.globals.hooks.get(&(std::ptr::from_ref(f) as usize));
+                if f.asynchronous && f.effects.async_callback || !hook.is_none_or(|h| h.receiver) {
+                    continue;
+                }
+                let (owner, name) =
+                    hook.map_or((&imp.target.text, &f.name.text), |h| (&h.owner, &h.name));
+                let id = (hook.is_none() && !f.asynchronous).then(|| format!("m{i}_{j}"));
+                arm(self, owner, name, id);
+            }
+        }
+        let mut defaults: HashMap<usize, usize> = HashMap::new();
+        for (owner, name, f) in &checked.globals.inherited {
+            let next = defaults.len();
+            let k = *defaults
+                .entry(std::ptr::from_ref(*f) as usize)
+                .or_insert(next);
+            if !f.asynchronous {
+                arm(self, owner, name, Some(format!("t{k}")));
+            }
+        }
+    }
+
+    /// Whether method `name` of `e` is a built-in one because `e` is a
+    /// collection, such as an array or a map: the generated `method`
+    /// selects a user method for a collection only under a trait's
+    /// qualified name (ADR 0174) or from a blanket impl.
+    fn collection(&self, e: &Expr, name: &str) -> bool {
+        use crate::Ty::*;
+        !crate::hooks::qualified(name)
+            && !self
+                .statics
+                .contains_key(&("*".to_owned(), name.to_owned()))
+            && self.nodes.get(&e.span) == Some(&1)
+            && matches!(
+                self.checked.type_at(e.span),
+                Some(
+                    Array(_)
+                        | Sized(..)
+                        | Map(..)
+                        | Set(_)
+                        | Deque(_)
+                        | BinaryHeap(_)
+                        | EnumSet(_)
+                        | EnumMap(..)
+                )
+            )
+    }
+
+    /// The scalar type of `e`, if the generated code may compute it as a
+    /// Rust scalar (ADR 0231).
+    fn scalar(&self, e: &Expr) -> Option<Scalar> {
+        if self.checked.rewrite(e).is_some() {
+            return None;
+        }
+        self.scalar_at(e.span)
+    }
+
+    /// The scalar type recorded at `span`, for an expression or a
+    /// declaration.
+    fn scalar_at(&self, span: Span) -> Option<Scalar> {
+        if self.nodes.get(&span) != Some(&1) {
+            return None;
+        }
+        self.ty_scalar(self.checked.type_at(span)?)
+    }
+
+    /// The scalar of the type `ty`, if values of it may be Rust scalars.
+    fn ty_scalar(&self, ty: &crate::Ty) -> Option<Scalar> {
+        match ty {
+            crate::Ty::Int => Some(Scalar::Int),
+            crate::Ty::F64 if self.floats => Some(Scalar::Float),
+            crate::Ty::Bool => Some(Scalar::Bool),
+            crate::Ty::Char => Some(Scalar::Char),
+            _ => None,
+        }
+    }
+
+    /// The scalar element type of the array of type `ty`.
+    fn element_scalar(&self, ty: &crate::Ty) -> Option<Scalar> {
+        let crate::Ty::Array(t) = ty else {
+            return None;
+        };
+        self.ty_scalar(t)
+    }
+
+    /// The scalar element type of the array a `for` loop walks, when the
+    /// loop may walk it by index (ADR 0231).
+    fn walked(&self, items: &Expr, spec: &LoopSpec) -> Option<Scalar> {
+        if !spec.invariants.is_empty()
+            || spec.decreases.is_some()
+            || self.checked.rewrite(items).is_some()
+            || self.nodes.get(&items.span) != Some(&1)
+        {
+            return None;
+        }
+        self.element_scalar(self.checked.type_at(items.span)?)
+    }
+
+    /// The scalar element type of the array that the local `n` holds, for
+    /// an element assignment `n[i] = ..` (ADR 0231).
+    fn local_elements(&self, n: &Name) -> Option<Scalar> {
+        if !self.locals.contains(&n.text) || self.native_local(n).is_some() {
+            return None;
+        }
+        let declared = self.checked.definition(n.span)?;
+        if self.nodes.get(&declared) != Some(&1) {
+            return None;
+        }
+        self.element_scalar(self.checked.type_at(declared)?)
+    }
+
+    /// The scalar type of the Rust variable that holds the local `n`
+    /// reads or assigns, if it holds a Rust scalar instead of a value.
+    fn native_local(&self, n: &Name) -> Option<Scalar> {
+        if self.natives.is_empty() {
+            return None;
+        }
+        self.natives.get(&self.checked.definition(n.span)?).copied()
+    }
+
+    /// The `for` loops that count over a range of Ints natively.
+    fn counted<'e>(
+        &self,
+        items: &'e Expr,
+        spec: &LoopSpec,
+    ) -> Option<(&'e str, &'e Expr, &'e Expr)> {
+        if !spec.invariants.is_empty() || spec.decreases.is_some() {
+            return None;
+        }
+        let ExprKind::Binary(op, lo, hi) = &items.kind else {
+            return None;
+        };
+        (matches!(op.as_str(), "..<" | "..=")
+            && self.checked.rewrite(items).is_none()
+            && self.scalar(lo) == Some(Scalar::Int)
+            && self.scalar(hi) == Some(Scalar::Int))
+        .then_some((op.as_str(), &**lo, &**hi))
+    }
+
+    /// The declarations of a function body, and of its parameters, that
+    /// the generated code may hold as Rust scalars: a `let`, a parameter
+    /// or the variable of a counted `for` loop of a scalar type, bound
+    /// nowhere else and used by no closure, which captures values
+    /// (ADR 0231).
+    fn native_locals<'n>(
+        &self,
+        params: impl Iterator<Item = &'n Name>,
+        body: &Expr,
+    ) -> HashMap<Span, Scalar> {
+        let mut candidates = HashMap::new();
+        let mut captured = HashSet::new();
+        for n in params {
+            if let Some(ty) = self.scalar_at(n.span) {
+                candidates.insert(n.span, ty);
+            }
+        }
+        let checked = self.checked;
+        body.any(&mut |e| {
+            match &e.kind {
+                ExprKind::Block(stmts, _) => {
+                    for st in stmts {
+                        if let Statement::Let { name, .. } = st
+                            && let Some(ty) = self.scalar_at(name.span)
+                        {
+                            candidates.insert(name.span, ty);
+                        }
+                    }
+                }
+                ExprKind::For(p, items, spec, _) => {
+                    if let PatKind::Bind(n) = &p.kind {
+                        if self.counted(items, spec).is_some() {
+                            candidates.insert(n.span, Scalar::Int);
+                        } else if let Some(ty) = self.walked(items, spec)
+                            && self.scalar_at(n.span) == Some(ty)
+                        {
+                            candidates.insert(n.span, ty);
+                        }
+                    }
+                }
+                ExprKind::Closure(c) => {
+                    c.body.any(&mut |x| {
+                        match &x.kind {
+                            ExprKind::Var(n) => captured.extend(checked.definition(n.span)),
+                            ExprKind::Block(stmts, _) => {
+                                for st in stmts {
+                                    if let Statement::Assign(n, ..) = st {
+                                        captured.extend(checked.definition(n.span));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        false
+                    });
+                }
+                _ => {}
+            }
+            false
+        });
+        candidates.retain(|span, _| self.nodes.get(span) == Some(&1) && !captured.contains(span));
+        candidates
+    }
+
+    /// Rust code computing `e`, of scalar type `ty`, as a Rust scalar.
+    fn native(&mut self, e: &Expr, ty: Scalar) -> String {
+        match self.native_step(e, ty) {
+            Some(code) => code,
+            None => match &e.kind {
+                ExprKind::Var(n) if self.native_local(n).is_some() => local(&n.text),
+                // A local is read in place.
+                ExprKind::Var(n) if self.locals.contains(&n.text) => {
+                    format!("{}(&{})", ty.read(), local(&n.text))
+                }
+                _ => format!("{}(&({}))", ty.read(), self.expr(e)),
+            },
+        }
+    }
+
+    /// `native` for the expressions whose operation itself runs natively:
+    /// literals, operators, conversions and element reads of a local array.
+    /// `None`, having lowered nothing, for any other expression.
+    fn native_step(&mut self, e: &Expr, ty: Scalar) -> Option<String> {
+        use ExprKind::*;
+        if self.checked.rewrite(e).is_some() {
+            return None;
+        }
+        let s = e.span;
+        match &e.kind {
+            Lit(l) => Some(match (self.checked.globals.literal(l, s), ty) {
+                (Literal::Int(n), Scalar::Int) => format!("({n}i64)"),
+                (Literal::Float(x), Scalar::Float) => format!("f64::from_bits({})", x.to_bits()),
+                (Literal::Bool(b), Scalar::Bool) => b.to_string(),
+                (Literal::Char(c), Scalar::Char) => format!("{c:?}"),
+                _ => return None,
+            }),
+            Unary(op, x) if self.scalar(x) == Some(ty) => match (op.as_str(), ty) {
+                ("-", Scalar::Int) => Some(format!("int_neg({},{s:?})?", self.native(x, ty))),
+                ("-", Scalar::Float) | ("!", Scalar::Bool) | ("~", Scalar::Int) => {
+                    let rust = if op == "-" { "-" } else { "!" };
+                    Some(format!("({rust}{})", self.native(x, ty)))
+                }
+                _ => None,
+            },
+            Binary(op, l, r) if matches!(op.as_str(), "&&" | "||") => {
+                if ty != Scalar::Bool
+                    || self.scalar(l) != Some(Scalar::Bool)
+                    || self.scalar(r) != Some(Scalar::Bool)
+                {
+                    return None;
+                }
+                Some(format!(
+                    "({}{op}{})",
+                    self.native(l, ty),
+                    self.native(r, ty)
+                ))
+            }
+            Binary(op, l, r) => {
+                let operand = self.scalar(l)?;
+                if self.scalar(r) != Some(operand) {
+                    return None;
+                }
+                if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
+                    // Bool has equality only.
+                    if ty != Scalar::Bool
+                        || operand == Scalar::Bool && !matches!(op.as_str(), "==" | "!=")
+                    {
+                        return None;
+                    }
+                    let (a, b) = (self.native(l, operand), self.native(r, operand));
+                    return Some(format!("({{let a={a};let b={b};a{op}b}})"));
+                }
+                if operand != ty {
+                    return None;
+                }
+                scalar_op(ty, op, "a", "b", s)?;
+                let (a, b) = (self.native(l, ty), self.native(r, ty));
+                scalar_op(ty, op, &a, &b, s)
+            }
+            // `xs.len()` of a local array reads its length in place.
+            Method(x, n, args)
+                if args.is_empty()
+                    && n.text == "len"
+                    && ty == Scalar::Int
+                    && let Var(v) = &x.kind
+                    && self.locals.contains(&v.text)
+                    && self.native_local(v).is_none()
+                    && !self.moved(x)
+                    && self.nodes.get(&x.span) == Some(&1)
+                    && matches!(
+                        self.checked.type_at(x.span),
+                        Some(crate::Ty::Array(_) | crate::Ty::Sized(..))
+                    )
+                    && !self.checked.globals.identities.contains_key(&n.span) =>
+            {
+                Some(format!("array_len(&{})", local(&v.text)))
+            }
+            Method(x, n, args)
+                if args.is_empty()
+                    && n.text == "to_f64"
+                    && ty == Scalar::Float
+                    && self.scalar(x) == Some(Scalar::Int)
+                    && !self.checked.globals.identities.contains_key(&n.span) =>
+            {
+                Some(format!("({} as f64)", self.native(x, Scalar::Int)))
+            }
+            // `xs[i]` on a local array reads the element without sharing
+            // the array; an index that cannot assign leaves it unchanged.
+            Index(a, i)
+                if let Var(n) = &a.kind
+                    && self.locals.contains(&n.text)
+                    && !self.moved(a)
+                    && self.nodes.get(&a.span) == Some(&1)
+                    && matches!(self.checked.type_at(a.span), Some(crate::Ty::Array(_)))
+                    && self.scalar(i) == Some(Scalar::Int)
+                    && crate::eval::cannot_assign(i) =>
+            {
+                let index = self.native(i, Scalar::Int);
+                Some(format!(
+                    "{}(&{},{index},{:?})?",
+                    ty.element(),
+                    local(&n.text),
+                    i.span
+                ))
+            }
+            // A deeper place of a local is read through borrows (ADR 0233).
+            Field(..) | Index(..) => self.borrowed_read(e, Some(ty)),
+            // An F64 method without arguments that no user method shadows,
+            // with the runtime's functions (`autodiff::function`,
+            // `basics::number`) (ADR 0233).
+            Method(x, n, args)
+                if args.is_empty()
+                    && ty == Scalar::Float
+                    && self.scalar(x) == Some(Scalar::Float)
+                    && !self.method_names.contains(&n.text)
+                    && !self.checked.globals.identities.contains_key(&n.span) =>
+            {
+                let f = match n.text.as_str() {
+                    "sqrt" | "abs" | "floor" | "ceil" | "round" | "trunc" | "signum" => {
+                        format!("f64::{}", n.text)
+                    }
+                    "exp" | "sin" | "cos" | "tanh" | "cbrt" | "exp2" => {
+                        format!("fmath::{}", n.text)
+                    }
+                    "ln" => "fmath::log".into(),
+                    "log2" | "log10" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" => {
+                        format!("fmath::{}", n.text)
+                    }
+                    _ => return None,
+                };
+                Some(format!("{f}({})", self.native(x, Scalar::Float)))
+            }
+            _ => None,
+        }
+    }
+
+    /// `x.f[i].g`: the local `x` and the steps of a read of one of its
+    /// places, through fields of records and tuples and elements of arrays,
+    /// that the generated code may borrow (ADR 0233). No index may assign
+    /// or give up `x` or one of its fields, which the borrow keeps.
+    fn place_read<'e>(&self, e: &'e Expr) -> Option<(&'e Name, Vec<PlaceRead<'e>>)> {
+        let checked = self.checked;
+        let mut steps = vec![];
+        let mut at = e;
+        let root = loop {
+            if checked.rewrite(at).is_some() {
+                return None;
+            }
+            match &at.kind {
+                ExprKind::Field(base, n) => {
+                    if self.nodes.get(&base.span) != Some(&1) {
+                        return None;
+                    }
+                    let owner = match checked.type_at(base.span)? {
+                        crate::Ty::Named(name, _)
+                            if name == TUPLE || checked.globals.records.contains_key(name) =>
+                        {
+                            name.clone()
+                        }
+                        _ => return None,
+                    };
+                    steps.push(PlaceRead::Field(owner, &n.text));
+                    at = base;
+                }
+                ExprKind::Index(base, i) => {
+                    if self.nodes.get(&base.span) != Some(&1)
+                        || !matches!(checked.type_at(base.span), Some(crate::Ty::Array(_)))
+                        || self.scalar(i) != Some(Scalar::Int)
+                        || !crate::eval::cannot_assign(i)
+                    {
+                        return None;
+                    }
+                    steps.push(PlaceRead::Index(i));
+                    at = base;
+                }
+                ExprKind::Var(n)
+                    if self.locals.contains(&n.text) && self.native_local(n).is_none() =>
+                {
+                    break n;
+                }
+                _ => return None,
+            }
+        };
+        steps.reverse();
+        let globals = &checked.globals;
+        for step in &steps {
+            if let PlaceRead::Index(i) = step
+                && i.any(&mut |x| {
+                    matches!(&x.kind, ExprKind::Var(m) if m.text == root.text
+                        && (globals.moves.contains(&m.span) || globals.field_moves.contains(&m.span)))
+                })
+            {
+                return None;
+            }
+        }
+        Some((root, steps))
+    }
+
+    /// A read of a place of a local that borrows each step (see
+    /// [`Self::place_read`]): a Rust scalar of type `scalar`, or a copy of
+    /// the value when `scalar` is `None`. Indices are evaluated and checked
+    /// in order, as the general path does. A read that moves the local
+    /// (ADR 0105) releases it after the read; one that would give up a
+    /// non-scalar value keeps the general path.
+    fn borrowed_read(&mut self, e: &Expr, scalar: Option<Scalar>) -> Option<String> {
+        let (root, steps) = self.place_read(e)?;
+        let globals = &self.checked.globals;
+        let moved = globals.moves.contains(&root.span);
+        if scalar.is_none() && (moved || globals.field_moves.contains(&root.span)) {
+            return None;
+        }
+        let (last, init) = steps.split_last()?;
+        let id = local(&root.text);
+        let mut code = format!("{{let r=&{id};");
+        for step in init {
+            match step {
+                PlaceRead::Field(owner, f) => {
+                    let field = self.field_of(owner, f);
+                    write!(code, "let r={field};").unwrap();
+                }
+                PlaceRead::Index(i) => {
+                    let index = self.native(i, Scalar::Int);
+                    write!(code, "let r=item_ref(r,{index},{:?})?;", i.span).unwrap();
+                }
+            }
+        }
+        let value = match (last, scalar) {
+            (PlaceRead::Field(owner, f), Some(ty)) => {
+                format!("{}({})", ty.read(), self.field_of(owner, f))
+            }
+            (PlaceRead::Field(owner, f), None) => format!("{}.clone()", self.field_of(owner, f)),
+            (PlaceRead::Index(i), Some(ty)) => {
+                let index = self.native(i, Scalar::Int);
+                format!("{}(r,{index},{:?})?", ty.element(), i.span)
+            }
+            (PlaceRead::Index(i), None) => {
+                let index = self.native(i, Scalar::Int);
+                format!("r.at({index},{:?})?", i.span)
+            }
+        };
+        if moved {
+            write!(code, "let x={value};{id}=UNIT;x}}").unwrap();
+        } else {
+            write!(code, "{value}}}").unwrap();
+        }
+        Some(code)
+    }
+
+    /// A reference to the field `f` of the record or tuple of type
+    /// `owner` that `r` refers to. A record built with the layout of the
+    /// program's struct literals has the field at a known slot (ADR 0233).
+    fn field_of(&mut self, owner: &str, f: &str) -> String {
+        self.field_access(owner, f, "", "r")
+    }
+
+    /// [`Self::field_of`] for a write: `suffix` is `_mut` for a mutable
+    /// reference, which copies the record first if it is shared.
+    fn field_access(&mut self, owner: &str, f: &str, suffix: &str, r: &str) -> String {
+        if owner == TUPLE
+            && let Ok(slot) = f.parse::<usize>()
+        {
+            return format!("tuple_ref{suffix}({r},{slot})");
+        }
+        let Some(fields) = self.checked.globals.records.get(owner) else {
+            return format!("field_ref{suffix}({r},{f:?})");
+        };
+        let mut names: Vec<&str> = fields.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        let Ok(slot) = names.binary_search(&f) else {
+            return format!("field_ref{suffix}({r},{f:?})");
+        };
+        let layout = self.layout(owner, &names);
+        format!("field_in{suffix}({r},&{layout}.names,{slot},{f:?})")
+    }
+
+    /// The steps of the assignment target `x.f[i].g` and the scalar type of
+    /// the place, when the place holds a scalar of a local whose type is
+    /// known (ADR 0233).
+    fn scalar_place<'e>(
+        &self,
+        n: &Name,
+        path: &'e [Place],
+    ) -> Option<(Vec<PlaceWrite<'e>>, Scalar)> {
+        if !self.locals.contains(&n.text) || self.native_local(n).is_some() {
+            return None;
+        }
+        let declared = self.checked.definition(n.span)?;
+        if self.nodes.get(&declared) != Some(&1) {
+            return None;
+        }
+        let globals = &self.checked.globals;
+        let mut ty = self.checked.type_at(declared)?.clone();
+        let mut steps = vec![];
+        for place in path {
+            match place {
+                Place::Field(f) => {
+                    let crate::Ty::Named(owner, args) = &ty else {
+                        return None;
+                    };
+                    let next = if owner == TUPLE {
+                        args.get(f.text.parse::<usize>().ok()?)?.clone()
+                    } else {
+                        globals.specialize(&ty, globals.records.get(owner)?.get(&f.text)?)
+                    };
+                    steps.push(PlaceWrite::Field(owner.clone(), &f.text));
+                    ty = next;
+                }
+                Place::Index(i) => {
+                    let crate::Ty::Array(item) = ty else {
+                        return None;
+                    };
+                    if self.scalar(i) != Some(Scalar::Int) {
+                        return None;
+                    }
+                    let k = steps
+                        .iter()
+                        .filter(|s| matches!(s, PlaceWrite::Index(..)))
+                        .count();
+                    steps.push(PlaceWrite::Index(k, i));
+                    ty = *item;
+                }
+            }
+        }
+        Some((steps, self.ty_scalar(&ty)?))
+    }
+
+    /// `x.f[i].g op= v` on a place that holds a scalar: the indices are
+    /// evaluated and checked in order, then the old value is read through
+    /// borrows, the RHS computed natively, and the place written through
+    /// mutable references that copy only shared containers, as
+    /// `assign_place` does. A scalar replaces a scalar, so no container
+    /// changes depth (ADR 0233).
+    fn scalar_place_write(
+        &mut self,
+        n: &Name,
+        path: &[Place],
+        op: &str,
+        rhs: &Expr,
+    ) -> Option<String> {
+        let (steps, ty) = self.scalar_place(n, path)?;
+        let op = self.checked.globals.assignment_op(n, op);
+        if self.scalar(rhs) != Some(ty) {
+            return None;
+        }
+        let combined = if op == "=" {
+            None
+        } else {
+            Some(scalar_op(ty, &op[..op.len() - 1], "old", "rhs", n.span)?)
+        };
+        let id = local(&n.text);
+        let mut body = String::from("{");
+        for (at, step) in steps.iter().enumerate() {
+            if let PlaceWrite::Index(k, i) = step {
+                let index = self.native(i, Scalar::Int);
+                let walk = self.walk(&id, &steps[..at], "");
+                write!(
+                    body,
+                    "let i{k}:i64={index};{{{walk}r.array_bounds(i{k},{:?})?;}}",
+                    i.span
+                )
+                .unwrap();
+            }
+        }
+        let (last, init) = steps.split_last()?;
+        if let Some(combined) = combined {
+            let walk = self.walk(&id, init, "");
+            let old = match last {
+                PlaceWrite::Field(owner, f) => {
+                    format!("{}({})", ty.read(), self.field_of(owner, f))
+                }
+                PlaceWrite::Index(k, i) => format!("{}(r,i{k},{:?})?", ty.element(), i.span),
+            };
+            write!(body, "let old:{}={{{walk}{old}}};", ty.rust()).unwrap();
+            write!(body, "let rhs:{}={};", ty.rust(), self.native(rhs, ty)).unwrap();
+            write!(body, "let rhs:{}={combined};", ty.rust()).unwrap();
+        } else {
+            write!(body, "let rhs:{}={};", ty.rust(), self.native(rhs, ty)).unwrap();
+        }
+        let walk = self.walk(&id, init, "_mut");
+        let write = match last {
+            PlaceWrite::Field(owner, f) => format!(
+                "*{}={};",
+                self.field_access(owner, f, "_mut", "r"),
+                ty.wrap("rhs")
+            ),
+            PlaceWrite::Index(k, i) => format!("{}(r,i{k},rhs,{:?})?;", ty.put(), i.span),
+        };
+        write!(body, "{{{walk}{write}}}}}").unwrap();
+        Some(body)
+    }
+
+    /// `let r=…;` statements that reach the end of `steps` from the local
+    /// `id`, with shared references or, with `suffix` `_mut`, mutable ones.
+    fn walk(&mut self, id: &str, steps: &[PlaceWrite], suffix: &str) -> String {
+        let mut code = if suffix.is_empty() {
+            format!("let r=&{id};")
+        } else {
+            format!("let r=&mut {id};")
+        };
+        for step in steps {
+            match step {
+                PlaceWrite::Field(owner, f) => {
+                    let field = self.field_access(owner, f, suffix, "r");
+                    write!(code, "let r={field};").unwrap();
+                }
+                PlaceWrite::Index(k, i) => {
+                    write!(code, "let r=item_ref{suffix}(r,i{k},{:?})?;", i.span).unwrap();
+                }
+            }
+        }
+        code
+    }
+
+    /// A literal, range or `_` pattern of a scalar as a Rust pattern.
+    fn scalar_pattern(&self, p: &Pattern, ty: Scalar) -> Option<String> {
+        Some(match &p.kind {
+            PatKind::Wild => "_".into(),
+            PatKind::Lit(l) => match (self.checked.globals.literal(l, p.span), ty) {
+                (Literal::Int(n), Scalar::Int) => format!("{n}i64"),
+                (Literal::Char(c), Scalar::Char) => format!("{c:?}"),
+                (Literal::Bool(b), Scalar::Bool) => b.to_string(),
+                _ => return None,
+            },
+            PatKind::Or(alternatives) => alternatives
+                .iter()
+                .map(|a| self.scalar_pattern(a, ty))
+                .collect::<Option<Vec<_>>>()?
+                .join("|"),
+            PatKind::Range(lo, hi, inclusive) if ty != Scalar::Bool => format!(
+                "{}{}{}",
+                self.scalar_pattern(lo, ty)?,
+                if *inclusive { "..=" } else { ".." },
+                self.scalar_pattern(hi, ty)?
+            ),
+            _ => return None,
+        })
+    }
+
+    /// `match` on an Int, Char or Bool whose arms test literals and ranges,
+    /// or bind the value without a guard, as a Rust `match` on the scalar
+    /// (ADR 0231). `None` for any other match.
+    fn scalar_match(&mut self, v: &Expr, arms: &[Arm]) -> Option<String> {
+        let ty = self.scalar(v).filter(|&t| t != Scalar::Float)?;
+        let patterns = arms
+            .iter()
+            .map(|arm| match &arm.pattern.kind {
+                PatKind::Bind(_) if arm.guard.is_none() => Some(None),
+                _ => self.scalar_pattern(&arm.pattern, ty).map(Some),
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let mut code = format!(
+            "{{let item:{}={};match item{{",
+            ty.rust(),
+            self.native(v, ty)
+        );
+        for (arm, pattern) in arms.iter().zip(patterns) {
+            let saved = self.locals.clone();
+            match (pattern, &arm.pattern.kind) {
+                (Some(pattern), _) => {
+                    let guard = arm
+                        .guard
+                        .as_ref()
+                        .map(|g| format!(" if {}", self.condition(g)))
+                        .unwrap_or_default();
+                    write!(code, "{pattern}{guard}=>{{{}}}", self.expr(&arm.body)).unwrap();
+                }
+                (None, PatKind::Bind(n)) => {
+                    let id = self.bind(n);
+                    write!(
+                        code,
+                        "_=>{{let mut {id}={};{}}}",
+                        ty.wrap("item"),
+                        self.expr(&arm.body)
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            self.locals = saved;
+        }
+        code.push_str("#[allow(unreachable_patterns)]_=>unreachable!()}}");
+        Some(code)
+    }
+
+    /// A condition as a Rust `bool`.
+    fn condition(&mut self, e: &Expr) -> String {
+        if self.scalar(e) == Some(Scalar::Bool) {
+            self.native(e, Scalar::Bool)
+        } else {
+            format!("({}).truth()", self.expr(e))
+        }
+    }
+
     /// One binary operation. Only a program that uses `std.exact` carries
     /// its runtime, so only it dispatches exact records (ADR 0086).
     fn binary(&self, l: &str, op: &str, r: &str, s: Span) -> String {
@@ -848,7 +1831,17 @@ impl Lower<'_> {
         if params.len() != 0 {
             writeln!(s, "let mut _args=args.into_iter();").unwrap();
             for n in params {
-                writeln!(s, "let mut {}=_args.next().unwrap();", self.bind(n)).unwrap();
+                let id = self.bind(n);
+                match self.natives.get(&n.span) {
+                    Some(ty) => writeln!(
+                        s,
+                        "let mut {id}:{}={}(&_args.next().unwrap());",
+                        ty.rust(),
+                        ty.read()
+                    ),
+                    None => writeln!(s, "let mut {id}=_args.next().unwrap();"),
+                }
+                .unwrap();
             }
         }
         s
@@ -862,10 +1855,23 @@ impl Lower<'_> {
         }
     }
 
+    /// A function, and the producer of a generator, in a module of its own:
+    /// rustc puts the items of one module in one codegen unit, so a large
+    /// program's functions are optimized in parallel (ADR 0231).
+    fn unit(&mut self, out: &mut String, id: &str, f: &Function, producer: Option<usize>) {
+        writeln!(out, "mod unit_{id}{{use super::*;").unwrap();
+        if let Some(i) = producer {
+            self.producer(out, i, f);
+        }
+        self.function(out, id, f);
+        writeln!(out, "}}use unit_{id}::*;").unwrap();
+    }
+
     fn producer(&mut self, out: &mut String, i: usize, f: &Function) {
         self.mode = Mode::Producer;
         self.locals.clear();
-        writeln!(out, "async fn gen{i}(args:Arc<Captures>,d:usize,sink:Emitter,s:Span)->Fallible<V>{{enter(d,s)?;").unwrap();
+        self.natives = self.native_locals(std::iter::empty(), &f.body);
+        writeln!(out, "pub(crate) async fn gen{i}(args:Arc<Captures>,d:usize,sink:Emitter,s:Span)->Fallible<V>{{enter(d,s)?;").unwrap();
         for (n, _) in &f.params {
             writeln!(out, "let mut {}=args[{:?}].clone();", self.bind(n), n.text).unwrap();
         }
@@ -875,19 +1881,52 @@ impl Lower<'_> {
 
     fn function(&mut self, out: &mut String, id: &str, f: &Function) {
         self.locals.clear();
+        // A generator captures its parameters as values.
+        self.natives = if f.generator {
+            HashMap::new()
+        } else {
+            self.native_locals(f.params.iter().map(|(n, _)| n), &f.body)
+        };
         self.mode = if f.asynchronous {
             Mode::Task
         } else {
             Mode::Sync
         };
-        let prefix = if f.asynchronous { "async " } else { "" };
-        writeln!(
-            out,
-            "{prefix}fn {id}(args:Vec<V>,d:usize)->Fallible<V>{{enter(d,{:?})?;{}",
-            f.name.span,
-            self.params(f.params.iter().map(|(n, _)| n))
-        )
-        .unwrap();
+        if f.asynchronous {
+            writeln!(
+                out,
+                "pub(crate) async fn {id}(args:Vec<V>,d:usize)->Fallible<V>{{enter(d,{:?})?;{}",
+                f.name.span,
+                self.params(f.params.iter().map(|(n, _)| n))
+            )
+            .unwrap();
+        } else {
+            // A direct call passes the arguments in place to `{id}_p`; a
+            // call by name unpacks its vector (ADR 0231).
+            let count = f.params.len();
+            let unpack = "_args.next().unwrap(),".repeat(count);
+            writeln!(
+                out,
+                "pub(crate) fn {id}(args:Vec<V>,d:usize)->Fallible<V>{{let mut _args=args.into_iter();{id}_p({unpack}d)}}"
+            )
+            .unwrap();
+            let params: String = (0..count).map(|k| format!("p{k}:V,")).collect();
+            let mut binds = String::new();
+            for (k, (n, _)) in f.params.iter().enumerate() {
+                let id = self.bind(n);
+                match self.natives.get(&n.span) {
+                    Some(ty) => write!(binds, "let mut {id}:{}={}(&p{k});", ty.rust(), ty.read()),
+                    None => write!(binds, "let mut {id}=p{k};"),
+                }
+                .unwrap();
+            }
+            writeln!(
+                out,
+                "pub(crate) fn {id}_p({params}d:usize)->Fallible<V>{{enter(d,{:?})?;{binds}",
+                f.name.span,
+            )
+            .unwrap();
+        }
         for e in &f.requires {
             self.contract(out, e, "precondition")
         }
@@ -953,6 +1992,65 @@ impl Lower<'_> {
         format!(
             "{{let r={value};operations::invariant_result(call({ctor:?},vec![{args}],d+1)?,{s:?})?}}"
         )
+    }
+
+    /// The function that `method` runs for the method `name` of `v`, when
+    /// the type of `v` selects a plain method (ADR 0231).
+    fn static_method(&self, v: &Expr, name: &str) -> Option<String> {
+        match self.checked.type_at(v.span) {
+            Some(crate::Ty::Named(owner, _)) if owner != TUPLE => self
+                .statics
+                .get(&(owner.clone(), name.to_owned()))
+                .cloned()
+                .flatten(),
+            _ => None,
+        }
+    }
+
+    /// The static layout of the records named `record` with these sorted
+    /// field names (ADR 0233).
+    fn layout(&mut self, record: &str, names: &[&str]) -> String {
+        let key = (
+            record.to_owned(),
+            names.iter().map(|n| (*n).to_owned()).collect(),
+        );
+        let next = self.layouts.len();
+        format!("REC{}", self.layouts.entry(key).or_insert(next))
+    }
+
+    /// A variant's tag: a constant for the standard ones, otherwise a
+    /// static shared by every use, so that building a variant allocates no
+    /// name (ADR 0233).
+    fn tag(&mut self, text: &str) -> String {
+        if static_tag(text) {
+            return format!("value::Tag::from_static({text:?})");
+        }
+        let next = self.tags.len();
+        let id = *self.tags.entry(text.to_owned()).or_insert(next);
+        format!("TAG{id}.clone()")
+    }
+
+    /// The statics of [`Self::layout`] and [`Self::tag`].
+    fn shared_names(&self, out: &mut String) {
+        let mut layouts: Vec<_> = self.layouts.iter().collect();
+        layouts.sort_by_key(|(_, i)| **i);
+        for ((record, names), i) in layouts {
+            let names: String = names.iter().map(|n| format!("{n:?}.into(),")).collect();
+            writeln!(
+                out,
+                "static REC{i}:std::sync::LazyLock<value::RecordLayout>=std::sync::LazyLock::new(||value::RecordLayout{{name:{record:?}.into(),names:Arc::from(vec![{names}]),slots:Box::new([])}});"
+            )
+            .unwrap();
+        }
+        let mut tags: Vec<_> = self.tags.iter().collect();
+        tags.sort_by_key(|(_, i)| **i);
+        for (text, i) in tags {
+            writeln!(
+                out,
+                "static TAG{i}:std::sync::LazyLock<value::Tag>=std::sync::LazyLock::new(||value::Tag::from({text:?}));"
+            )
+            .unwrap();
+        }
     }
 
     fn reference(&mut self, name: &str) -> bool {
@@ -1153,7 +2251,7 @@ impl Lower<'_> {
                     )
                 }
                 _ if self.reference(name) => {
-                    format!("task({name:?},{},d+1)", self.args(args))
+                    format!("task({name:?},{},d+1)", self.call_args(span, args))
                 }
                 _ => {
                     self.unsupported.get_or_insert_with(|| {
@@ -1184,7 +2282,7 @@ impl Lower<'_> {
         let limit = self.expr(&args[1]);
         let worker = match &args[2].kind {
             ExprKind::Closure(c) if !c.effects.async_callback => {
-                let ExprKind::Block(_, Some(body)) = &c.body.kind else {
+                let Some((destructure, body)) = crate::check::worker_body(c) else {
                     unreachable!("checked worker closure")
                 };
                 let saved = std::mem::take(&mut self.locals);
@@ -1206,11 +2304,13 @@ impl Lower<'_> {
                 }
                 let param = self.bind(&c.params[0].0);
                 let mode = std::mem::replace(&mut self.mode, Mode::Sync);
+                // A pattern parameter binds its names first (ADR 0223).
+                let bindings: String = destructure.iter().map(|s| self.stmt(s)).collect();
                 let job = self.task(body);
                 self.mode = mode;
                 self.locals = saved;
                 format!(
-                    "{{let cap=Captures::from([{captures}]);move|item:V|{{let cap=&cap;{reads}let mut {param}=item;std::future::ready(prepared((||->Result<portable::Job<'static>,Flow>{{Ok({job})}})()))}}}}"
+                    "{{let cap=Captures::from([{captures}]);move|item:V|{{let cap=&cap;{reads}let mut {param}=item;std::future::ready(prepared((||->Result<portable::Job<'static>,Flow>{{{bindings}Ok({job})}})()))}}}}"
                 )
             }
             // An async closure is a worker like a named one (ADR 0199).
@@ -1239,6 +2339,39 @@ impl Lower<'_> {
                 .join(",")
         )
     }
+    /// `args` for the call at `call`, read in `arguments`' order.
+    fn call_args(&mut self, call: Span, args: &[Expr]) -> String {
+        let (lets, items) = self.arguments(call, args);
+        if lets.is_empty() {
+            format!("vec![{}]", items.join(","))
+        } else {
+            format!("{{{lets}vec![{}]}}", items.join(","))
+        }
+    }
+    /// The code of each argument of the call at `call`. Where the analysis
+    /// reads plain variable arguments after the others and one of them
+    /// moves, the other arguments are evaluated first into `late{i}`
+    /// bindings of `lets`, and the variables are read after them
+    /// (ADR 0240).
+    fn arguments(&mut self, call: Span, args: &[Expr]) -> (String, Vec<String>) {
+        let late =
+            self.checked.globals.late_calls.contains(&call) && args.iter().any(|a| self.moved(a));
+        if !late {
+            return (String::new(), args.iter().map(|a| self.expr(a)).collect());
+        }
+        let mut lets = String::new();
+        let mut items = vec![String::new(); args.len()];
+        for i in crate::uniqueness::argument_order(args) {
+            let code = self.expr(&args[i]);
+            items[i] = if matches!(args[i].kind, ExprKind::Var(_)) {
+                code
+            } else {
+                write!(lets, "let late{i}={code};").unwrap();
+                format!("late{i}")
+            };
+        }
+        (lets, items)
+    }
     fn opt(&mut self, e: Option<&Expr>) -> String {
         e.map_or_else(|| "UNIT".into(), |e| self.expr(e))
     }
@@ -1251,7 +2384,16 @@ impl Lower<'_> {
             }
             PatKind::Lit(l) => format!("*{v}=={}", lit(&self.checked.globals.literal(l, p.span))),
             PatKind::Variant(n, ps) => {
-                let mut check = format!("variant({v},{:?})", tag(&n.text));
+                let text = tag(&n.text);
+                let mut check = if static_tag(text) {
+                    format!("variant({v},{text:?})")
+                } else {
+                    // The program's variants share the tag's name, which
+                    // compares by address (ADR 0233).
+                    let shared = self.tag(text);
+                    let shared = shared.strip_suffix(".clone()").unwrap_or(&shared);
+                    format!("variant_is({v},&{shared})")
+                };
                 for (i, sub) in ps.iter().enumerate() {
                     let cond = self.pattern(sub, &format!("part({v},{i})"), bindings);
                     write!(check, "&&({cond})").unwrap();
@@ -1278,10 +2420,15 @@ impl Lower<'_> {
                 }
                 checks.join("||")
             }
-            PatKind::Struct(_, fields, _) => {
+            PatKind::Struct(record, fields, _) => {
                 let mut check = String::from("true");
                 for (name, sub) in fields {
-                    let cond = self.pattern(sub, &format!("member({v},{:?})", name.text), bindings);
+                    let field = if self.checked.globals.records.contains_key(&record.text) {
+                        self.field_access(&record.text, &name.text, "", v)
+                    } else {
+                        format!("member({v},{:?})", name.text)
+                    };
+                    let cond = self.pattern(sub, &field, bindings);
                     write!(check, "&&({cond})").unwrap();
                 }
                 check
@@ -1332,10 +2479,19 @@ impl Lower<'_> {
                 format!("let unpacked={rhs};{bindings}drop(unpacked);")
             }
             Statement::Let { name, value, .. } => {
+                if let Some(&ty) = self.natives.get(&name.span) {
+                    // The pattern bound a value, or a counted loop a scalar.
+                    let rhs = if rebinding(name, value) {
+                        format!("Rebind::<{}>::rebind(&{})", ty.rust(), local(&name.text))
+                    } else {
+                        self.native(value, ty)
+                    };
+                    return format!("let mut {}:{}={rhs};", self.bind(name), ty.rust());
+                }
                 let rhs = self.expr(value);
                 format!("let mut {}={rhs};", self.bind(name))
             }
-            Statement::Discard(e) => format!("let _={};", self.expr(e)),
+            Statement::Discard(e) => self.effect(e),
             Statement::Assert(e) if self.checked.globals.ghost_clause(e) => String::new(),
             Statement::Assert(Expr {
                 kind: ExprKind::Binary(op, l, r),
@@ -1360,6 +2516,33 @@ impl Lower<'_> {
                 self.expr(e),
                 e.span
             ),
+            // A local held as a Rust scalar (ADR 0231). A compound
+            // assignment reads the old value before the right-hand side.
+            Statement::Assign(n, path, op, rhs)
+                if path.is_empty()
+                    && let Some(ty) = self.native_local(n) =>
+            {
+                let id = local(&n.text);
+                if op == "=" {
+                    return format!("{id}={};", self.native(rhs, ty));
+                }
+                let op = self.checked.globals.assignment_op(n, op);
+                let op = op.strip_suffix('=').unwrap_or(op);
+                if self.scalar(rhs) == Some(ty)
+                    && let Some(next) = scalar_op(ty, op, "old", "rhs", n.span)
+                {
+                    return format!(
+                        "{{let old={id};let rhs={};{id}={next};}}",
+                        self.native(rhs, ty)
+                    );
+                }
+                let general = self.binary(&ty.wrap("old"), op, "rhs", n.span);
+                format!(
+                    "{{let old={id};let rhs={};{id}={}(&{general});}}",
+                    self.expr(rhs),
+                    ty.read()
+                )
+            }
             Statement::Assign(n, path, op, rhs)
                 if op == "="
                     && path.is_empty()
@@ -1388,7 +2571,7 @@ impl Lower<'_> {
                         let arg = self.expr(&args[0]);
                         match method {
                             "push" => format!(
-                                "{{let arg={arg};match &{id}{{V::Array(..)=>{{{id}.grow_in_place(\"push\",arg,{:?})?;}},V::Queue(..)=>{{{id}.queue_push_in_place(&mut Engine(d),\"push\",arg,{:?})?;}},V::Soa(..)=>{{{id}.soa_push_in_place(arg,{:?})?;}},_=>{{{id}=method({id}.clone(),\"push\",vec![arg],d,{:?})?;}}}}}}",
+                                "{{let arg={arg};match &{id}{{V::Array(..)=>{{{id}.grow_in_place(\"push\",arg,{:?})?;}},V::Queue(..)=>{{queue_push(&mut {id},\"push\",arg,d,{:?})?;}},V::Soa(..)=>{{{id}.soa_push_in_place(arg,{:?})?;}},_=>{{{id}=method({id}.clone(),\"push\",vec![arg],d,{:?})?;}}}}}}",
                                 rhs.span, rhs.span, rhs.span, rhs.span
                             ),
                             "concat" | "extend" => format!(
@@ -1396,7 +2579,7 @@ impl Lower<'_> {
                                 rhs.span, rhs.span
                             ),
                             "push_front" | "push_back" => format!(
-                                "{{let arg={arg};if matches!({id},V::Queue(..)){{{id}.queue_push_in_place(&mut Engine(d),{method:?},arg,{:?})?;}}else{{{id}=method({id}.clone(),{method:?},vec![arg],d,{:?})?;}}}}",
+                                "{{let arg={arg};if matches!({id},V::Queue(..)){{queue_push(&mut {id},{method:?},arg,d,{:?})?;}}else{{{id}=method({id}.clone(),{method:?},vec![arg],d,{:?})?;}}}}",
                                 rhs.span, rhs.span
                             ),
                             "insert" => format!(
@@ -1411,6 +2594,35 @@ impl Lower<'_> {
                         }
                     }
                 }
+            }
+            // `x += e` on a scalar local computes natively, reading the old
+            // value first as the general path does (ADR 0231).
+            Statement::Assign(n, path, op, rhs)
+                if path.is_empty()
+                    && op != "="
+                    && self.locals.contains(&n.text)
+                    && let Some(ty) = self.scalar(rhs)
+                    && let Some(op) =
+                        self.checked.globals.assignment_op(n, op).strip_suffix('=')
+                    && match self
+                        .checked
+                        .definition(n.span)
+                        .and_then(|d| self.checked.type_at(d))
+                    {
+                        Some(crate::Ty::Int) => ty == Scalar::Int,
+                        Some(crate::Ty::F64) => ty == Scalar::Float,
+                        _ => false,
+                    }
+                    && scalar_op(ty, op, "old", "rhs", n.span).is_some() =>
+            {
+                let id = local(&n.text);
+                let next = scalar_op(ty, op, "old", "rhs", n.span).unwrap();
+                format!(
+                    "{{let old={}(&{id});let rhs={};{id}={};}}",
+                    ty.read(),
+                    self.native(rhs, ty),
+                    ty.wrap(&next)
+                )
             }
             // `s += t` appends to the local's own string (ADR 0127), as
             // `Vm::statement` does.
@@ -1445,11 +2657,45 @@ impl Lower<'_> {
                 let span = rhs.span;
                 write!(
                     body,
-                    "if {id}.part(&steps).is_some_and(|p|p.updates_in_place({method:?},{})){{let args=vec![{values}];{id}.modify_place(&steps,{span:?},|part:&mut V|part.update_in_place(&mut Engine(d),{method:?},args,{span:?}))?;}}else{{let rhs={general};{id}.assign_place(&steps,rhs,{:?})?;}}}}",
+                    "if {id}.part(&steps).is_some_and(|p|p.updates_in_place({method:?},{})){{let args=vec![{values}];{id}.modify_place(&steps,{span:?},|part:&mut V|update_part(part,{method:?},args,d,{span:?}))?;}}else{{let rhs={general};{id}.assign_place(&steps,rhs,{:?})?;}}}}",
                     args.len(),
                     n.span
                 )
                 .unwrap();
+                body
+            }
+            // `xs[i] = e` and `xs[i] += e` on a local array of scalars write
+            // the element natively, in the order of the general case below:
+            // the index, its check or the old element, the right-hand side,
+            // the operation and the write (ADR 0231).
+            Statement::Assign(n, path, op, rhs)
+                if let Some(Some(i)) = Place::element(path)
+                    && let Some(ty) = self.local_elements(n)
+                    && self.scalar(rhs) == Some(ty)
+                    && self.scalar(i) == Some(Scalar::Int)
+                    && let op = self.checked.globals.assignment_op(n, op)
+                    && (op == "="
+                        || scalar_op(ty, &op[..op.len() - 1], "old", "rhs", n.span).is_some()) =>
+            {
+                let id = local(&n.text);
+                let index = self.native(i, Scalar::Int);
+                let mut body = format!("{{let idx:i64={index};");
+                if op == "=" {
+                    write!(
+                        body,
+                        "{id}.check_index(&V::Lit(Literal::Int(idx)),{:?})?;",
+                        i.span
+                    )
+                    .unwrap();
+                } else {
+                    write!(body, "let old={}(&{id},idx,{:?})?;", ty.element(), i.span).unwrap();
+                }
+                write!(body, "let rhs:{}={};", ty.rust(), self.native(rhs, ty)).unwrap();
+                if op != "=" {
+                    let value = scalar_op(ty, &op[..op.len() - 1], "old", "rhs", n.span).unwrap();
+                    write!(body, "let rhs:{}={value};", ty.rust()).unwrap();
+                }
+                write!(body, "{}(&mut {id},idx,rhs,{:?})?;}}", ty.put(), i.span).unwrap();
                 body
             }
             Statement::Assign(n, path, op, rhs) if let Some(index) = Place::element(path) => {
@@ -1494,6 +2740,11 @@ impl Lower<'_> {
             }
             // Same order as the interpreter: each index is checked when it
             // is evaluated, then the old value, the RHS and the write.
+            Statement::Assign(n, path, op, rhs)
+                if let Some(code) = self.scalar_place_write(n, path, op, rhs) =>
+            {
+                code
+            }
             Statement::Assign(n, path, op, rhs) => {
                 let op = self.checked.globals.assignment_op(n, op);
                 let id = local(&n.text);
@@ -1531,12 +2782,80 @@ impl Lower<'_> {
         }
         body
     }
+    /// The cancellation check of a loop iteration. Every iteration checks
+    /// the task's deadline, which the runtime inlines; in a task, every
+    /// 16th iteration instead reaches the scheduler's checkpoint, which
+    /// also lets other tasks run (ADR 0231). The loop declares `_ticks`
+    /// with `LOOP_TICKS`.
     fn checkpoint(&self, span: Span) -> String {
         if self.mode == Mode::Task {
-            format!("portable::checkpoint({span:?}).await?;")
+            format!(
+                "_ticks=_ticks.wrapping_add(1);if _ticks&15==0{{portable::checkpoint({span:?}).await?;}}else{{portable::check({span:?})?;}}"
+            )
         } else {
             format!("portable::check({span:?})?;")
         }
+    }
+
+    /// One iteration of a loop running `b`, lowered as `body`. Only a body
+    /// with a `break` or `continue` needs a region to catch it; any other
+    /// exit, an error or a `return`, leaves the loop as it leaves the
+    /// region (ADR 0231).
+    fn iteration(&self, body: &str, b: &Expr, label: Option<&str>) -> String {
+        if b.any(&mut |e| matches!(e.kind, ExprKind::Break(..) | ExprKind::Continue(_))) {
+            let stop = stop_call(&self.region(body), label);
+            format!("if {stop}?{{break;}}")
+        } else {
+            format!("let _={body};")
+        }
+    }
+
+    /// The body of a loop iteration. Without a `break` or `continue` the
+    /// loop drops its value, so it is lowered for its effects (see
+    /// [`Self::effect`]); otherwise a region catches the jumps and needs
+    /// the value.
+    fn loop_body(&mut self, b: &Expr) -> String {
+        if b.any(&mut |e| matches!(e.kind, ExprKind::Break(..) | ExprKind::Continue(_))) {
+            self.expr(b)
+        } else {
+            format!("{{{}}}", self.effect(b))
+        }
+    }
+
+    /// `e` evaluated only for its effects, as Rust statements: a block or
+    /// `if` whose value is dropped builds no unit value to drop each time
+    /// it runs (ADR 0233).
+    fn effect(&mut self, e: &Expr) -> String {
+        use ExprKind::*;
+        if self.checked.rewrite(e).is_none() {
+            match &e.kind {
+                Block(stmts, tail)
+                    if !stmts.iter().any(|st| {
+                        matches!(st, Statement::Discard(Expr { kind: Unary(op, _), .. }) if op == "defer")
+                    }) =>
+                {
+                    let saved = self.locals.clone();
+                    let mut code = String::from("{\n");
+                    for st in stmts {
+                        writeln!(code, "{}", self.stmt(st)).unwrap();
+                    }
+                    if let Some(tail) = tail {
+                        code.push_str(&self.effect(tail));
+                    }
+                    code.push('}');
+                    self.locals = saved;
+                    return code;
+                }
+                If(c, y, n) => {
+                    let c = self.condition(c);
+                    let y = self.effect(y);
+                    let n = n.as_deref().map(|n| self.effect(n)).unwrap_or_default();
+                    return format!("if {c}{{{y}}}else{{{n}}}");
+                }
+                _ => {}
+            }
+        }
+        format!("let _={};", self.expr(e))
     }
 
     fn expr(&mut self, e: &Expr) -> String {
@@ -1555,6 +2874,23 @@ impl Lower<'_> {
             return self.expr(replacement);
         }
         let s = e.span;
+        // Scalar operators and element reads compute Rust scalars, without
+        // the runtime's dispatch on the operator and its operands (ADR 0231).
+        if matches!(
+            e.kind,
+            Binary(..) | Unary(..) | Index(..) | Method(..) | Field(..)
+        ) && let Some(ty) = self.scalar(e)
+            && let Some(code) = self.native_step(e, ty)
+        {
+            return ty.wrap(&code);
+        }
+        // A deeper place of a local is copied out through borrows, without
+        // sharing the containers on the way (ADR 0233).
+        if matches!(e.kind, Index(..) | Field(..))
+            && let Some(code) = self.borrowed_read(e, None)
+        {
+            return code;
+        }
         match &e.kind {
             Construct(spec, v, csv) => {
                 let target = match spec {
@@ -1569,6 +2905,7 @@ impl Lower<'_> {
             Lit(l) => lit(&self.checked.globals.literal(l, s)),
             // Ghost: only the verifier reads a quantifier (ADR 0073).
             Quantifier(..) => lit(&Literal::Bool(true)),
+            Var(n) if let Some(ty) = self.native_local(n) => ty.wrap(&local(&n.text)),
             // The last use of a local moves its value (ADR 0105).
             Var(n)
                 if self.locals.contains(&n.text)
@@ -1589,12 +2926,42 @@ impl Lower<'_> {
                 id if self.reference(id) || self.checked.globals.operations.contains_key(id) => {
                     format!("V::NamedFn({id:?}.into())")
                 }
-                id => format!("V::variant({:?},vec![],{s:?})?", tag(id)),
+                id => format!("V::tagged({},vec![],{s:?})?", self.tag(tag(id))),
             },
             // A lemma call is a proof step, never run (ADR 0089).
             Call(..) if self.checked.globals.erased_call(e) => lit(&Literal::Unit),
+            // `c.get()`, `c.set(v)` and `Cell.new(v)` (ADR 0148) without the
+            // generic intrinsic's vector and operation name (ADR 0233).
+            Call(n, a)
+                if n.text == "@cell"
+                    && let Some(Expr {
+                        kind: Lit(Literal::String(op)),
+                        ..
+                    }) = a.first()
+                    && matches!((op.as_str(), a.len()), ("get", 2) | ("set", 3) | ("new", 2)) =>
+            {
+                let operands: Vec<String> = a[1..].iter().map(|x| self.expr(x)).collect();
+                match op.as_str() {
+                    "get" => format!("{{let c={};hooks::cell_get(&c,{s:?})?}}", operands[0]),
+                    "set" => format!(
+                        "{{let c={};let v={};hooks::cell_set(&c,v);UNIT}}",
+                        operands[0], operands[1]
+                    ),
+                    _ => format!(
+                        "V::Cell(Arc::new(std::sync::Mutex::new(Some({}))))",
+                        operands[0]
+                    ),
+                }
+            }
             Call(n, a) => {
-                let args = self.args(a);
+                // A moved variable argument is read after the others
+                // (ADR 0240): `lets` binds those first.
+                let (lets, items) = self.arguments(s, a);
+                let args = if lets.is_empty() {
+                    format!("vec![{}]", items.join(","))
+                } else {
+                    format!("{{{lets}vec![{}]}}", items.join(","))
+                };
                 let id = n.text.as_str();
                 if let Some(schema) = self.checked.globals.codecs.get(&n.span) {
                     let mut helper_fns = Vec::new();
@@ -1605,11 +2972,9 @@ impl Lower<'_> {
                     if matches!(schema, crate::codec::Shape::Witnessed) {
                         // The last argument names the converted type (ADR 0204).
                         let run = if crate::standard::is_format(id) {
-                            format!(
-                                "standard::formats::convert(&mut Engine(d),r.get(),{id:?},&a[0],{s:?})?"
-                            )
+                            format!("format_convert(r.get(),{id:?},&a[0],d,{s:?})?")
                         } else {
-                            format!("r.get().run_args(&mut Engine(d),{id:?},a,{s:?})?")
+                            format!("codec_run(r.get(),{id:?},a,d,{s:?})?")
                         };
                         return format!(
                             "{{let all={args};let (w,a)=all.split_last().unwrap();let V::Lit(Literal::String(w))=w else {{unreachable!()}};let r=codec_lookup(w).ok_or_else(||Diagnostic::new(\"SHK-R008\",{s:?},format!(\"no data shape for {{w}}\")))?;{run}}}"
@@ -1617,11 +2982,9 @@ impl Lower<'_> {
                     }
                     let shape = schema.source();
                     if crate::standard::is_format(id) {
-                        return format!(
-                            "standard::formats::convert(&mut Engine(d),&{shape},{id:?},&{args}[0],{s:?})?"
-                        );
+                        return format!("format_convert(&{shape},{id:?},&{args}[0],d,{s:?})?");
                     }
-                    return format!("({shape}).run_args(&mut Engine(d),{id:?},&{args},{s:?})?");
+                    return format!("codec_run(&({shape}),{id:?},&{args},d,{s:?})?");
                 }
                 match id {
                     _ if self.locals.contains(id) => {
@@ -1637,8 +3000,8 @@ impl Lower<'_> {
                     "Console.capture" | "Console.handle" => {
                         format!("with_console({args},d,{s:?})?")
                     }
-                    "@static" => format!("hooks::static_call(&mut Engine(d),{args},{s:?})?"),
-                    "@cell" => format!("hooks::cell(&mut Engine(d),{args},{s:?})?"),
+                    "@static" => format!("static_call({args},d,{s:?})?"),
+                    "@cell" => format!("cell({args},d,{s:?})?"),
                     "@iterate" => format!("hooks::iterate({args},{s:?})?"),
                     "print" | "println" => {
                         format!("echo({args},{},false,d,{s:?})?", id == "println")
@@ -1654,9 +3017,7 @@ impl Lower<'_> {
                     | "todo" | "unreachable"
                         if !self.reference(id) =>
                     {
-                        format!(
-                            "basics::static_builtin(&mut Engine(d),{id:?},&{args},{s:?}).unwrap()?"
-                        )
+                        format!("static_builtin({id:?},&{args},d,{s:?}).unwrap()?")
                     }
                     "Map.new" | "SortedMap.new" => "V::Map(Default::default(),1)".into(),
                     "Set.new" | "SortedSet.new" => "V::Set(Default::default())".into(),
@@ -1700,8 +3061,16 @@ impl Lower<'_> {
                     | "BinaryHeap.max_by_key" => {
                         format!("queue::Queue::empty({id:?},&{args},{s:?})?.value()")
                     }
+                    // A synchronous function takes its arguments in place.
                     _ if self.reference(id) => match self.synchronous.get(id) {
-                        Some(i) => format!("f{i}({args},d+1)?"),
+                        Some(i) => {
+                            let items: String = items.iter().map(|x| format!("{x},")).collect();
+                            if lets.is_empty() {
+                                format!("f{i}_p({items}d+1)?")
+                            } else {
+                                format!("{{{lets}f{i}_p({items}d+1)?}}")
+                            }
+                        }
                         None => format!("call({id:?},{args},d+1)?"),
                     },
                     "Soa.new" | "Soa.with_capacity" | "Soa.from_array" | "Soa.from_columns" => {
@@ -1709,7 +3078,7 @@ impl Lower<'_> {
                     }
                     "format" => format!("basics::format(&{args},{s:?})?"),
                     "eprintln" => format!("echo({args},true,true,d,{s:?})?"),
-                    _ => format!("V::variant({:?},{args},{s:?})?", tag(id)),
+                    _ => format!("V::tagged({},{args},{s:?})?", self.tag(tag(id))),
                 }
             }
             Apply(f, a) => format!(
@@ -1802,9 +3171,32 @@ impl Lower<'_> {
                     && self.moved(v)
                     && !self.checked.globals.identities.contains_key(&n.span) =>
             {
+                // A known method runs its function directly, as below
+                // (ADR 0233).
+                if !n.text.starts_with('@')
+                    && let Some(id) = self.static_method(v, &n.text)
+                {
+                    let mut code = String::from("{");
+                    for (k, arg) in a.iter().enumerate() {
+                        write!(code, "let a{k}={};", self.expr(arg)).unwrap();
+                    }
+                    write!(code, "{id}_p({}", self.expr(v)).unwrap();
+                    for k in 0..a.len() {
+                        write!(code, ",a{k}").unwrap();
+                    }
+                    code.push_str(",d+1)?}");
+                    return code;
+                }
                 let args = self.args(a);
+                let call = if !n.text.starts_with('@')
+                    && (!self.method_names.contains(&n.text) || self.collection(v, &n.text))
+                {
+                    "builtin"
+                } else {
+                    "method"
+                };
                 format!(
-                    "{{let args={args};method({},{:?},args,d,{s:?})?}}",
+                    "{{let args={args};{call}({},{:?},args,d,{s:?})?}}",
                     self.expr(v),
                     n.text
                 )
@@ -1817,6 +3209,36 @@ impl Lower<'_> {
                     && self.checked.globals.operations.contains_key(&op.text) =>
             {
                 format!("handle_op({:?},{},d,{s:?})?", op.text, self.args(a))
+            }
+            // A method of a known receiver type runs its function directly,
+            // and a name no user method has goes to the built-ins without
+            // the program's match (ADR 0231).
+            Method(v, n, a)
+                if !self.checked.globals.identities.contains_key(&n.span)
+                    && !n.text.starts_with('@') =>
+            {
+                if let Some(id) = self.static_method(v, &n.text) {
+                    let mut code = format!("{id}_p({}", self.expr(v));
+                    for arg in a {
+                        write!(code, ",{}", self.expr(arg)).unwrap();
+                    }
+                    code.push_str(",d+1)?");
+                    code
+                } else if !self.method_names.contains(&n.text) || self.collection(v, &n.text) {
+                    format!(
+                        "builtin({},{:?},{},d,{s:?})?",
+                        self.expr(v),
+                        n.text,
+                        self.args(a)
+                    )
+                } else {
+                    format!(
+                        "method({},{:?},{},d,{s:?})?",
+                        self.expr(v),
+                        n.text,
+                        self.args(a)
+                    )
+                }
             }
             Method(v, n, a) => format!(
                 "method({},{:?},{},d,{s:?})?",
@@ -1840,12 +3262,19 @@ impl Lower<'_> {
                     write!(code, "V::enum_map(layout,values,{s:?})?}}").unwrap();
                     code
                 } else {
-                    let fs = fields
-                        .iter()
-                        .map(|(k, v)| format!("({:?}.into(),{})", k.text, self.expr(v)))
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let record = format!("V::record({:?},[{fs}].into(),{s:?})?", n.text);
+                    // The fields are evaluated in source order and stored in
+                    // name order with the record's static layout (ADR 0233).
+                    let mut record = String::from("{");
+                    for (i, (_, v)) in fields.iter().enumerate() {
+                        write!(record, "let a{i}={};", self.expr(v)).unwrap();
+                    }
+                    let mut order: Vec<usize> = (0..fields.len()).collect();
+                    order.sort_by(|&a, &b| fields[a].0.text.cmp(&fields[b].0.text));
+                    let names: Vec<&str> =
+                        order.iter().map(|&i| fields[i].0.text.as_str()).collect();
+                    let values: String = order.iter().map(|i| format!("a{i},")).collect();
+                    let layout = self.layout(&n.text, &names);
+                    write!(record, "V::record_from(&{layout},vec![{values}],{s:?})?}}").unwrap();
                     if matches!(e.kind, Struct(..)) && self.checked.globals.guarded(&n.text) {
                         self.checked_record(&n.text, &record, s)
                     } else {
@@ -1855,13 +3284,14 @@ impl Lower<'_> {
             }
             DefaultStruct(..) => unreachable!("elaborated by checker"),
             Update(_, fields, base) => {
+                // The names are the record's own, so they need no copies.
                 let fs = fields
                     .iter()
-                    .map(|(k, v)| format!("({:?}.into(),{})", k.text, self.expr(v)))
+                    .map(|(k, v)| format!("({:?},{})", k.text, self.expr(v)))
                     .collect::<Vec<_>>()
                     .join(",");
                 let update = format!(
-                    "{{let fields:Vec<(String,V)>=vec![{fs}];({}).update_record(fields,{s:?})?}}",
+                    "{{let fields:Vec<(&str,V)>=vec![{fs}];({}).update_record(fields,{s:?})?}}",
                     self.expr(base)
                 );
                 match self.checked.type_at(e.span) {
@@ -1870,6 +3300,21 @@ impl Lower<'_> {
                         self.checked_record(&record, &update, s)
                     }
                     _ => update,
+                }
+            }
+            // A read of a local's field that the local outlives borrows the
+            // record instead of cloning it, and gives up the field when no
+            // later read sees it (ADR 0228), as the interpreter does.
+            Field(v, n)
+                if let Var(x) = &v.kind
+                    && self.locals.contains(&x.text)
+                    && self.native_local(x).is_none()
+                    && !self.checked.globals.moves.contains(&x.span) =>
+            {
+                if self.checked.globals.field_moves.contains(&x.span) {
+                    format!("{}.take_field({:?})", local(&x.text), n.text)
+                } else {
+                    format!("{}.field({:?})", local(&x.text), n.text)
                 }
             }
             Field(v, n) => format!("field({},{:?})", self.expr(v), n.text),
@@ -1915,8 +3360,8 @@ impl Lower<'_> {
                 code
             }
             If(c, y, n) => format!(
-                "if ({}).truth(){{{}}}else{{{}}}",
-                self.expr(c),
+                "if {}{{{}}}else{{{}}}",
+                self.condition(c),
                 self.expr(y),
                 self.opt(n.as_deref())
             ),
@@ -1944,22 +3389,92 @@ impl Lower<'_> {
                     before = format!("let old=decrease(({mval}).integer(),None,{:?})?;", m.span);
                     after = format!("decrease(({mval}).integer(),Some(old),{:?})?;", m.span);
                 }
-                let condition = self.expr(c);
-                let body = self.expr(b);
-                let body = self.region(&body);
+                let condition = self.condition(c);
+                let raw = if spec.form == LoopForm::Loop {
+                    self.expr(b)
+                } else {
+                    self.loop_body(b)
+                };
                 let check = self.checkpoint(s);
                 let labeled = spec.label.as_ref().map(|l| format!("{:?}", l.text));
                 if spec.form == LoopForm::Loop {
+                    let body = self.region(&raw);
                     let own = labeled.map_or_else(String::new, |l| {
                         format!("Err(Flow::BreakTo({l},value))=>break value,Err(Flow::ContinueTo({l}))=>{{}},")
                     });
                     return format!(
-                        "{{{inv}loop{{{check}{before}match {body}{{Err(Flow::Break(value))=>break value,{own}Ok(_)|Err(Flow::Continue)=>{{}},Err(e)=>return Err(e)}}{inv}{after}}}}}"
+                        "{{{inv}{LOOP_TICKS}loop{{{check}{before}match {body}{{Err(Flow::Break(value))=>break value,{own}Ok(_)|Err(Flow::Continue)=>{{}},Err(e)=>return Err(e)}}{inv}{after}}}}}"
                     );
                 }
-                let stop = stop_call(&body, labeled.as_deref());
+                let step = self.iteration(&raw, b, labeled.as_deref());
                 format!(
-                    "{{{inv}while ({condition}).truth(){{{check}{before}if {stop}?{{break;}}{inv}{after}}} UNIT}}"
+                    "{{{inv}{LOOP_TICKS}while {condition}{{{check}{before}{step}{inv}{after}}} UNIT}}"
+                )
+            }
+            // A range of Ints counts natively instead of through a cursor
+            // over its pipeline (ADR 0231).
+            For(p, items, spec, b)
+                if spec.invariants.is_empty()
+                    && spec.decreases.is_none()
+                    && let Binary(op, lo, hi) = &items.kind
+                    && matches!(op.as_str(), "..<" | "..=")
+                    && self.checked.rewrite(items).is_none()
+                    && self.scalar(lo) == Some(Scalar::Int)
+                    && self.scalar(hi) == Some(Scalar::Int) =>
+            {
+                let range = if op == "..<" { ".." } else { "..=" };
+                let (lo, hi) = (self.native(lo, Scalar::Int), self.native(hi, Scalar::Int));
+                let saved = self.locals.clone();
+                let bind = match &p.kind {
+                    PatKind::Bind(n) if self.natives.contains_key(&n.span) => {
+                        format!("let mut {}:i64=_i;", self.bind(n))
+                    }
+                    PatKind::Bind(n) => {
+                        format!("let mut {}=V::Lit(Literal::Int(_i));", self.bind(n))
+                    }
+                    _ => {
+                        let mut bind = String::from("let item=V::Lit(Literal::Int(_i));");
+                        self.pattern(p, "&item", &mut bind);
+                        bind.push_str("drop(item);");
+                        bind
+                    }
+                };
+                let body = self.loop_body(b);
+                self.locals = saved;
+                let check = self.checkpoint(s);
+                let labeled = spec.label.as_ref().map(|l| format!("{:?}", l.text));
+                let step = self.iteration(&body, b, labeled.as_deref());
+                format!(
+                    "{{let lo={lo};let hi={hi};{LOOP_TICKS}for _i in lo{range}hi{{{check}{bind}{step}}}UNIT}}"
+                )
+            }
+            // An array of scalars is walked by index, reading each element
+            // natively from the array the loop holds (ADR 0231).
+            For(p, items, spec, b) if let Some(ty) = self.walked(items, spec) => {
+                let items = self.expr(items);
+                let saved = self.locals.clone();
+                let element = format!("{}(&_arr,_j,{s:?})?", ty.element());
+                let bind = match &p.kind {
+                    PatKind::Bind(n) if self.natives.contains_key(&n.span) => {
+                        format!("let mut {}:{}={element};", self.bind(n), ty.rust())
+                    }
+                    PatKind::Bind(n) => {
+                        format!("let mut {}={};", self.bind(n), ty.wrap(&element))
+                    }
+                    _ => {
+                        let mut bind = format!("let item={};", ty.wrap(&element));
+                        self.pattern(p, "&item", &mut bind);
+                        bind.push_str("drop(item);");
+                        bind
+                    }
+                };
+                let body = self.loop_body(b);
+                self.locals = saved;
+                let check = self.checkpoint(s);
+                let labeled = spec.label.as_ref().map(|l| format!("{:?}", l.text));
+                let step = self.iteration(&body, b, labeled.as_deref());
+                format!(
+                    "{{let _arr={items};let _len=array_len(&_arr);{LOOP_TICKS}for _j in 0.._len{{{check}{bind}{step}}}UNIT}}"
                 )
             }
             For(p, items, spec, b) => {
@@ -1980,17 +3495,17 @@ impl Lower<'_> {
                     )
                     .unwrap();
                 }
-                let body = self.expr(b);
-                let body = self.region(&body);
+                let body = self.loop_body(b);
                 self.locals = saved;
                 let check = self.checkpoint(s);
                 let labeled = spec.label.as_ref().map(|l| format!("{:?}", l.text));
-                let stop = stop_call(&body, labeled.as_deref());
-                let run=self.region(&format!("{{let mut prev:Option<i64>=None;while let Some(item)=cursor.next()?{{{check}{bind}if {stop}?{{break;}}}}UNIT}}"));
+                let step = self.iteration(&body, b, labeled.as_deref());
+                let run=self.region(&format!("{{let mut prev:Option<i64>=None;{LOOP_TICKS}while let Some(item)=cursor.next()?{{{check}{bind}{step}}}UNIT}}"));
                 format!(
                     "{{let (p,_)=({items}).pipeline();let mut cursor=Cursor::new(&p,d,{s:?});let pending={run}; cleaned(pending,cursor.close())?}}"
                 )
             }
+            Match(v, arms) if let Some(code) = self.scalar_match(v, arms) => code,
             Match(v, arms) => {
                 let mut body = format!("'choice:{{let item={};", self.expr(v));
                 for arm in arms {

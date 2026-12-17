@@ -22,7 +22,7 @@ pub(crate) const DECODED_LIMIT: usize = if cfg!(target_family = "wasm") {
     8_388_608
 };
 
-pub(crate) fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
+pub fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
     result(run(name, args), span)
 }
 

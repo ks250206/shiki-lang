@@ -9,8 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
-const MAX_BYTES: usize = 4 * 1024 * 1024;
-const MAX_VALUES: usize = 262144;
+/// Input and output bytes and decoded values of one JSON or CSV conversion
+/// (ADR 0221; `standard/serde.rs` reads `std.serde.Value` with the same).
+pub(crate) const MAX_BYTES: usize = 16 << 20;
+pub(crate) const MAX_VALUES: usize = 1 << 20;
 // Ignored values have no schema to bound their nesting (ADR 0078).
 const MAX_IGNORED_DEPTH: usize = 64;
 type Data<T> = Result<T, String>;
@@ -821,7 +823,7 @@ impl<'a> Reader<'a> {
             unreachable!("checked text input")
         };
         if text.len() > MAX_BYTES {
-            return Err("input exceeds 4 MiB".into());
+            return Err("input exceeds 16 MiB".into());
         }
         Ok(Self {
             rest: text,
@@ -1807,7 +1809,7 @@ pub(crate) fn collect_flat_keys(
 /// Indent compact JSON by two spaces per level, one member or element per
 /// line, with `": "` after each key (ADR 0205). Empty objects and arrays
 /// stay `{}` and `[]`.
-/// Indent compact JSON, refusing as soon as the output passes the 4 MiB
+/// Indent compact JSON, refusing as soon as the output passes the 16 MiB
 /// budget: deep nesting multiplies the indentation, so the limit is checked
 /// while writing, not after.
 pub(crate) fn pretty_json(compact: &str) -> Data<String> {
@@ -1817,7 +1819,7 @@ pub(crate) fn pretty_json(compact: &str) -> Data<String> {
     let mut i = 0;
     let newline = |out: &mut String, depth: usize| -> Data<()> {
         if out.len() + 1 + 2 * depth > MAX_BYTES {
-            return Err("output exceeds 4 MiB".into());
+            return Err("output exceeds 16 MiB".into());
         }
         out.push('\n');
         for _ in 0..depth {
@@ -1873,7 +1875,7 @@ pub(crate) fn pretty_json(compact: &str) -> Data<String> {
 
 fn limit(out: &str) -> Data<()> {
     if out.len() > MAX_BYTES {
-        Err("output exceeds 4 MiB".into())
+        Err("output exceeds 16 MiB".into())
     } else {
         Ok(())
     }
@@ -1882,7 +1884,7 @@ fn limit(out: &str) -> Data<()> {
 fn charge_bytes(total: &mut usize, add: usize) -> Data<()> {
     *total = total.saturating_add(add);
     if *total > MAX_BYTES {
-        Err("output exceeds 4 MiB".into())
+        Err("output exceeds 16 MiB".into())
     } else {
         Ok(())
     }
@@ -1890,7 +1892,7 @@ fn charge_bytes(total: &mut usize, add: usize) -> Data<()> {
 
 fn quote(text: &str, out: &mut String) -> Data<()> {
     if text.len() > MAX_BYTES {
-        return Err("output exceeds 4 MiB".into());
+        return Err("output exceeds 16 MiB".into());
     }
     out.push('"');
     let bytes = text.as_bytes();
@@ -1966,7 +1968,7 @@ fn collect_json_record_entries<M: CodecVm>(
     vm: &mut M,
     fields: &BTreeMap<String, Shape>,
     wire: &Wire,
-    values: &BTreeMap<String, V>,
+    values: &crate::value::Fields,
     declared: bool,
     span: Span,
     seen: &mut BTreeSet<String>,
@@ -2290,7 +2292,7 @@ impl Shape {
                         out.push('{');
                         quote(ewire.key(tag), out)?;
                         out.push(':');
-                        write_fields(vm, &tags[tag], values, out, declared, span)?;
+                        write_fields(vm, &tags[tag.as_str()], values, out, declared, span)?;
                         out.push('}');
                     }
                 }
@@ -2302,7 +2304,7 @@ impl Shape {
                     let mut seen = BTreeSet::from([tag_key.clone()]);
                     let mut entries = vec![(tag_key.clone(), tag_val)];
                     if let Some(payload) = values.first() {
-                        match (&tags[tag][0], payload) {
+                        match (&tags[tag.as_str()][0], payload) {
                             (Shape::Record(_, rec_fields, rec_wire), V::Record(_, rec_vals, _)) => {
                                 collect_json_record_entries(
                                     vm,
@@ -2346,9 +2348,22 @@ impl Shape {
                     if !values.is_empty() {
                         let mut content_buf = String::new();
                         if values.len() == 1 {
-                            tags[tag][0].write(vm, &values[0], &mut content_buf, declared, span)?;
+                            tags[tag.as_str()][0].write(
+                                vm,
+                                &values[0],
+                                &mut content_buf,
+                                declared,
+                                span,
+                            )?;
                         } else {
-                            write_fields(vm, &tags[tag], values, &mut content_buf, declared, span)?;
+                            write_fields(
+                                vm,
+                                &tags[tag.as_str()],
+                                values,
+                                &mut content_buf,
+                                declared,
+                                span,
+                            )?;
                         }
                         entries.push((content_key.clone(), content_buf));
                     }
@@ -2362,9 +2377,9 @@ impl Shape {
                             out.push_str("null");
                         }
                     } else if values.len() == 1 {
-                        tags[tag][0].write(vm, &values[0], out, declared, span)?;
+                        tags[tag.as_str()][0].write(vm, &values[0], out, declared, span)?;
                     } else {
-                        write_fields(vm, &tags[tag], values, out, declared, span)?;
+                        write_fields(vm, &tags[tag.as_str()], values, out, declared, span)?;
                     }
                 }
             },
@@ -2660,7 +2675,7 @@ impl<'a> Reader<'a> {
 
 fn cell(s: &str, out: &mut String, delimiter: char, quote: u8) -> Data<()> {
     if s.len() > MAX_BYTES {
-        return Err("output exceeds 4 MiB".into());
+        return Err("output exceeds 16 MiB".into());
     }
     let needs_quote = if s.is_empty() || s.starts_with('\u{feff}') {
         true
@@ -2752,6 +2767,50 @@ impl Dialect {
         }
         cells_value(&mut cells)
     }
+}
+
+/// `Csv.record_at`: the record of `text` that starts at the Unicode scalar
+/// position `at`, with the position after its line end, or `None` when only
+/// blank lines follow, as in `Csv.records`. A leading BOM is skipped at
+/// position 0. The text has no size limit, since only one record is read;
+/// errors carry no record number, which `std.csv.next_text` adds (ADR 0241).
+fn record_at(text: &shiki_syntax::Text, at: &V, dialect: Dialect) -> Data<V> {
+    let V::Lit(L::Int(at)) = at else {
+        unreachable!("checked CSV position")
+    };
+    let start = usize::try_from(*at)
+        .ok()
+        .and_then(|at| text.byte_offset(at))
+        .ok_or("CSV position out of range")?;
+    let mut reader = Reader {
+        rest: &text[start..],
+        remaining: usize::MAX,
+        require_all: false,
+        lenient: false,
+    };
+    if start == 0 {
+        reader.eat('\u{feff}');
+    }
+    if !reader.more_records() {
+        return variant("None", vec![]);
+    }
+    let mut cells = Vec::new();
+    reader.record_into(
+        dialect.delimiter,
+        dialect.quote,
+        None,
+        RECORD_CELLS,
+        &mut cells,
+    )?;
+    let read = &text[start..text.len() - reader.rest.len()];
+    let chars = if text.is_ascii_text() {
+        read.len()
+    } else {
+        read.bytes().filter(|&b| (b & 0xC0) != 0x80).count()
+    };
+    let next = V::Lit(L::Int(*at + chars as i64));
+    let record = variant(TUPLE, vec![cells_value(&mut cells)?, next])?;
+    variant("Some", vec![record])
 }
 
 // An unquoted empty cell is absent (None); every other cell is present.
@@ -3138,6 +3197,13 @@ impl Shape {
             "Csv.records" => {
                 let options = Options::read(&args[1])?;
                 return Ok(Reader::input(&args[0])?.records(options.dialect)?);
+            }
+            "Csv.record_at" => {
+                let options = Options::read(&args[2])?;
+                let V::Lit(L::String(text)) = &args[0] else {
+                    unreachable!("checked CSV text")
+                };
+                return Ok(record_at(text, &args[1], options.dialect)?);
             }
             "Csv.encode_options" => {
                 let options = Options::read(&args[1])?;

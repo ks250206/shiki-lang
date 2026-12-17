@@ -269,6 +269,25 @@ fn row(ty: &Ty) -> Option<String> {
     Some(format!("({},)", items.join(",")))
 }
 
+/// Whether the Rust value of `ty` is data with a `Default` to leave in its
+/// place when it moves (ADR 0105, ADR 0228): arrays, strings, maps, sets and
+/// options, and structs and tuples of at most 12 such values or scalars.
+fn takes(ty: &Ty) -> bool {
+    match ty {
+        Ty::Array(_) | Ty::Sized(..) | Ty::Soa(_) | Ty::String | Ty::Map(..) | Ty::Set(_) => {
+            repr(ty).is_some()
+        }
+        Ty::Option(item) => repr(item).is_some(),
+        Ty::Named(name, items) if name == TUPLE => {
+            items.len() <= 12 && items.iter().all(|t| scalar(t).is_some() || takes(t))
+        }
+        Ty::Named(..) => flat(ty).is_some_and(|fields| {
+            fields.len() <= 12 && fields.iter().all(|(_, t)| scalar(t).is_some() || takes(t))
+        }),
+        _ => false,
+    }
+}
+
 /// Whether a struct field of this type has a direct representation. Function
 /// values stay out: Rust closures have no common type to store.
 fn stored(ty: &Ty) -> bool {
@@ -874,6 +893,17 @@ impl Direct<'_> {
             Call(n, a) if n.text == "format" && !self.functions.contains_key("format") => {
                 self.format(a, &at)?
             }
+            // As `basics::static_builtin`: both arguments, then the length.
+            Call(n, a)
+                if n.text == "Array.filled" && !self.functions.contains_key("Array.filled") =>
+            {
+                let limit = crate::basics::ARRAY_LENGTH;
+                format!(
+                    "{{let n={};let x={};let n=usize::try_from(n).ok().filter(|&n|n<={limit}).unwrap_or_else(||trap({at},\"SHK-R007\",\"invalid array length: expected 0..={limit}\"));let a:{rust}=Rc::new(vec![x;n]);a}}",
+                    self.expr(&a[0])?,
+                    self.expr(&a[1])?
+                )
+            }
             Call(n, a)
                 if a.is_empty()
                     && matches!(
@@ -889,6 +919,26 @@ impl Direct<'_> {
             {
                 // Typed, so an unused empty Soa still has column types.
                 format!("{{let s:{rust}={};s}}", self.soa_new(&n.text, a, ty, &at)?)
+            }
+            // A moved variable argument is read after the others where the
+            // analysis assumed so (ADR 0240).
+            Call(n, a)
+                if self.checked.globals.late_calls.contains(&e.span)
+                    && a.iter().any(|x| self.moved(x)) =>
+            {
+                let k = self.fresh();
+                let mut code = String::from("{");
+                let mut call = format!("{}(d+1", self.function(&n.text)?);
+                for (i, arg) in a.iter().enumerate() {
+                    if matches!(arg.kind, Var(_)) {
+                        write!(call, ",{}", self.argument(arg)?).unwrap();
+                    } else {
+                        write!(code, "let q{k}_{i}={};", self.argument(arg)?).unwrap();
+                        write!(call, ",q{k}_{i}").unwrap();
+                    }
+                }
+                write!(code, "{call})}}").unwrap();
+                code
             }
             Call(n, a) => {
                 let mut code = format!("{}(d+1", self.function(&n.text)?);
@@ -932,10 +982,27 @@ impl Direct<'_> {
                     && name == TUPLE
                 {
                     let idx: usize = n.text.parse().ok()?;
+                    // The last use of the tuple gives up the element.
+                    if self.moved(base) {
+                        return Some(format!("({}.{idx})", self.expr(base)?));
+                    }
                     format!("(({}).{idx}.clone())", self.expr(base)?)
                 } else {
                     // A field of a flat struct, or a column of a Soa (ADR 0109).
                     let idx = slot(owner, &n.text)?;
+                    // The last use of the struct gives up the field, and the
+                    // last read of a field whose struct lives on moves it out
+                    // (ADR 0228).
+                    if matches!(owner, Ty::Named(..)) && self.moved(base) {
+                        return Some(format!("({}.{idx})", self.expr(base)?));
+                    }
+                    if let Var(v) = &base.kind
+                        && matches!(owner, Ty::Named(..))
+                        && self.checked.globals.field_moves.contains(&v.span)
+                        && self.checked.type_at(e.span).is_some_and(takes)
+                    {
+                        return Some(format!("std::mem::take(&mut {}.{idx})", local(&v.text)));
+                    }
                     let base = if let Var(v) = &base.kind {
                         local(&v.text)
                     } else {
@@ -1147,6 +1214,20 @@ impl Direct<'_> {
             Method(a, name, args)
                 if let Some(id) = self.method(self.checked.type_at(a.span)?, &name.text) =>
             {
+                // A moved receiver is read after its arguments (ADR 0105).
+                if crate::uniqueness::late_receiver(a, args) && self.moved(a) {
+                    let k = self.fresh();
+                    let mut code = String::from("{");
+                    for (i, arg) in args.iter().enumerate() {
+                        write!(code, "let q{k}_{i}={};", self.argument(arg)?).unwrap();
+                    }
+                    write!(code, "{id}(d+1,{}", self.expr(a)?).unwrap();
+                    for i in 0..args.len() {
+                        write!(code, ",q{k}_{i}").unwrap();
+                    }
+                    code.push_str(")}");
+                    return Some(code);
+                }
                 let mut code = format!("{id}(d+1,{}", self.expr(a)?);
                 for arg in args {
                     write!(code, ",{}", self.argument(arg)?).unwrap();
@@ -1491,14 +1572,12 @@ impl Direct<'_> {
         })
     }
 
-    /// Whether `e` reads an array or string local at its last use, which
-    /// moves the value (ADR 0105).
+    /// Whether `e` reads a local at its last use, which moves the value
+    /// (ADR 0105): an array, string, map, set, option, struct or tuple, as
+    /// [`takes`] allows. A scalar is copied.
     fn moved(&self, e: &Expr) -> bool {
         matches!(&e.kind, ExprKind::Var(n) if self.checked.globals.moves.contains(&n.span))
-            && matches!(
-                self.checked.type_at(e.span),
-                Some(Ty::Array(_) | Ty::String | Ty::Map(..) | Ty::Set(_))
-            )
+            && self.checked.type_at(e.span).is_some_and(takes)
     }
 
     /// A receiver evaluated before its arguments. Its last use follows
@@ -1705,6 +1784,30 @@ impl Direct<'_> {
         Some(match stmt {
             // `let (a, b) = pair` and other irrefutable patterns bind the
             // parts of the value.
+            // A single name binds the value itself: a `mut` parameter
+            // keeps its caller's storage (ADR 0105).
+            Statement::Bind(
+                Pattern {
+                    kind: PatKind::Bind(n),
+                    ..
+                },
+                _,
+                value,
+            ) if n.text != "_"
+                && self
+                    .checked
+                    .type_at(value.span)
+                    .is_some_and(|ty| !matches!(ty, Ty::Function(..)) && repr(ty).is_some())
+                && !self.is_callable(&n.text) =>
+            {
+                let ty = self.checked.type_at(value.span)?;
+                format!(
+                    "let mut {}{}={};",
+                    local(&n.text),
+                    annotation(ty),
+                    self.expr(value)?
+                )
+            }
             Statement::Bind(pattern, _, value) => {
                 let ty = self.checked.type_at(value.span)?;
                 let k = self.fresh();
@@ -2492,6 +2595,12 @@ impl Direct<'_> {
                     self.expr(rhs)?
                 )
             }
+            (Ty::Named(..), [Place::Field(_)])
+                if op == "="
+                    && let Some(code) = self.mutate_field(n, path, rhs) =>
+            {
+                code
+            }
             // `p.f = v` on a flat struct.
             (Ty::Named(..), [Place::Field(f)]) => {
                 let k = slot(owner, &f.text)?;
@@ -2507,6 +2616,33 @@ impl Direct<'_> {
             }
             _ => return None,
         })
+    }
+
+    /// `p.f = p.f.push(x)` and the other updates of `crate::eval::place_mutate`
+    /// on a field of a flat struct: the arguments, then the field updated
+    /// where it is stored, copied only if shared, as `Vm::mutate_place` does
+    /// (ADR 0105). Reading the field into a temporary would share it, so
+    /// every update would copy the whole field.
+    fn mutate_field(&self, n: &Name, path: &[Place], rhs: &Expr) -> Option<String> {
+        let [Place::Field(f)] = path else {
+            return None;
+        };
+        let (method, args) = crate::eval::place_mutate(n, path, rhs)?;
+        let k = slot(self.checked.type_at(n.span)?, &f.text)?;
+        let call = match (method, self.checked.type_at(rhs.span)?, args.len()) {
+            ("push", Ty::Array(_), 1) => "push(x0)",
+            ("concat" | "extend", Ty::Array(_), 1) => "extend_from_slice(&x0)",
+            ("insert", Ty::Map(..), 2) => "insert(x0,x1)",
+            ("insert", Ty::Set(_), 1) => "insert(x0)",
+            ("remove", Ty::Map(..) | Ty::Set(_), 1) => "remove(&x0)",
+            _ => return None,
+        };
+        let mut code = String::from("{");
+        for (i, arg) in args.iter().enumerate() {
+            write!(code, "let x{i}={};", self.expr(arg)?).unwrap();
+        }
+        write!(code, "Rc::make_mut(&mut {}.{k}).{call};}}", local(&n.text)).unwrap();
+        Some(code)
     }
 }
 
@@ -2578,6 +2714,16 @@ fn binary(ty: &Ty, op: &str, a: &str, b: &str, span: Span) -> Option<String> {
     if ty == &Ty::Int {
         if matches!(op, "&" | "|" | "^") {
             return Some(format!("(({a}) {op} ({b}))"));
+        }
+        // A shift count outside 0..64 overflows, as in `Value::binary`.
+        if let Some(shift) = match op {
+            "<<" => Some("checked_shl"),
+            ">>" => Some("checked_shr"),
+            _ => None,
+        } {
+            return Some(format!(
+                "{{let a={a};let b={b};integer(u32::try_from(b).ok().and_then(|n|a.{shift}(n)),{at})}}"
+            ));
         }
         let checked = match op {
             "+" => "checked_add",

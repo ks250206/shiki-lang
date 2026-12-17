@@ -45,10 +45,10 @@ fn new_maze(w: Int, ht: Int) -> Maze {
   let none: Array[Int] = []
   let start = width + 1
   let finish = (height - 2) * width + width - 2
-  let mut kinds = h.filled(size, CellKind.Wall)
+  let mut kinds = Array.filled(size, CellKind.Wall)
   kinds[start] = CellKind.Start
   kinds[finish] = CellKind.Finish
-  Maze { width, height, kinds, neighbors: h.filled(size, none), start, finish }
+  Maze { width, height, kinds, neighbors: Array.filled(size, none), start, finish }
 }
 
 impl Maze {
@@ -183,7 +183,7 @@ fn bfs(maze: Maze, start: Int, target: Int) -> Array[Int] {
   if start == target {
     return [start]
   }
-  let mut visited = h.filled(maze.width * maze.height, false)
+  let mut visited = Array.filled(maze.width * maze.height, false)
   let mut queue = [0]
   let mut head = 0
   let mut path_nodes = [PathNode { cell: start, parent: -1 }]
@@ -237,9 +237,9 @@ fn astar(maze: Maze, start: Int, target: Int) -> Array[Int] {
     return [start]
   }
   let size = maze.width * maze.height
-  let mut came_from = h.filled(size, -1)
-  let mut g_score = h.filled(size, Int.MAX)
-  let mut best_f = h.filled(size, Int.MAX)
+  let mut came_from = Array.filled(size, -1)
+  let mut g_score = Array.filled(size, Int.MAX)
+  let mut best_f = Array.filled(size, Int.MAX)
   let mut open_set: BinaryHeap[AStarItem] = BinaryHeap.min_by_key(fn(item: AStarItem) { item.priority })
   g_score[start] = 0
   let f_start = heuristic(maze, start, target)

@@ -90,7 +90,7 @@ echo '{"files":{"root":".","allow":["read","create"]}}' > images-policy.json
 
 | 実行環境 | 画素数の上限 | バイト列の上限 |
 | --- | ---: | ---: |
-| CLI インタプリタ・native | 65,536 | 512 KiB |
-| Playground・Wasm | 4,096 | 64 KiB |
+| CLI インタプリタ・native | 65,536 | 16 MiB |
+| Playground・Wasm | 4,096 | 1 MiB |
 
 各辺は 1〜4096 です。Playground ではメモリ上の画像で試せます。メモリ上の画像処理は [単体の native・Wasm](../build/) にも対応します。ファイルを読み書きする非同期の例には CLI のインタプリタを使います。

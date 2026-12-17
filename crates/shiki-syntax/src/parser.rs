@@ -5873,6 +5873,7 @@ impl<'a> Parser<'a> {
                             | "decode_options"
                             | "decode_record"
                             | "records"
+                            | "record_at"
                     )
                 || matches!(name.text.as_str(), "Csv" | "Json" | "Toml" | "Yaml")
                     && matches!(self.next_text(), "encode" | "decode")
@@ -5880,7 +5881,7 @@ impl<'a> Parser<'a> {
                     && !self.locals.contains(&name.text)
                     && matches!(
                         self.next_text(),
-                        "encode_declared" | "encode_pretty" | "decode_lenient"
+                        "encode_declared" | "encode_pretty" | "decode_lenient" | "parse_value"
                     )
                 || matches!(name.text.as_str(), "Io" | "Udp")
                     && !self.locals.contains(&name.text)

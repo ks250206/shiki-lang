@@ -10,7 +10,7 @@ pub struct SortSelf { data: Array[Int], result: Int }
 
 fn generate(cfg: h.Config, r: Cell[Int]) -> Array[Int] effects { State } {
   let size = cfg.size.unwrap()
-  let mut data = h.filled(size, 0)
+  let mut data = Array.filled(size, 0)
   for i in 0..<size { data[i] = h.next_int(r, 1000000) }
   data
 }
@@ -86,7 +86,7 @@ fn merge(mut arr: Array[Int], mut temp: Array[Int], left: Int, mid: Int, right: 
 
 fn merge_sort_inplace(arr: Array[Int]) -> Array[Int] {
   let n = arr.len()
-  let (sorted, _) = merge_sort_helper(arr, h.filled(n, 0), 0, n - 1)
+  let (sorted, _) = merge_sort_helper(arr, Array.filled(n, 0), 0, n - 1)
   sorted
 }
 

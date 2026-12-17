@@ -1,0 +1,62 @@
+// A string read one CSV record at a time (ADR 0241): `csv.open_text` reads
+// the header and `csv.next_text` returns each record's cells with the
+// reader after it, as `Csv.records` reads them all at once.
+import std.csv as csv
+
+struct Row { name: String, qty: Int, note: Option[String] }
+
+fn all(text: String, opts: csv.Options) -> Result[(Array[String], Array[Array[Option[String]]]), String] {
+  let mut reader = csv.open_text(text, opts)?
+  let header = reader.header
+  let mut out: Array[Array[Option[String]]] = []
+  loop {
+    match csv.next_text(reader)? {
+      Some((cells, next)) => {
+        out = out.push(cells)
+        reader = next
+      }
+      None => return Ok((header, out)),
+    }
+  }
+}
+
+fn rows(text: String) -> Result[Array[Row], String] {
+  let mut reader = csv.open_text(text, csv.options())?
+  let mut out: Array[Row] = []
+  loop {
+    match csv.next_text(reader)? {
+      Some((cells, next)) => {
+        let row: Row = Csv.decode_record(next.header, cells, next.options)?
+        out = out.push(row)
+        reader = next
+      }
+      None => return Ok(out),
+    }
+  }
+}
+
+fn main() effects { Console } {
+  let text = "\u{feff}name,qty,note\r\nα,1,\r\n\"b,\"\"c\"\"\",2,\"\"\r\nd,3,\"multi\nline\"\n\n\n"
+  println(rows(text))
+  let bare = all(text, csv.options().with_header(false))
+  println(bare)
+  println(bare.map(fn(pair: (Array[String], Array[Array[Option[String]]])) { Ok(pair.1) == Csv.records(text, csv.options()) }))
+  println(all("a\tb\n1\t\n\n2\t3", csv.tsv()))
+
+  // Positions count Unicode scalars, as in every String operation.
+  let unicode = "é;ü\n😀;\"x\ny\"\nz"
+  println(Csv.record_at(unicode, 4, csv.options().with_delimiter(';')))
+  println(Csv.record_at(unicode, 12, csv.options()))
+  println(Csv.record_at(unicode, 13, csv.options()))
+  println(Csv.record_at(unicode, 14, csv.options()))
+
+  // Errors name the record, counting the header as record 1.
+  println(all("a,b\n1,2\n\"open", csv.options()))
+  println(all("x,y\n1,2,\"3\"4", csv.options()))
+  println(all("", csv.options()))
+  println(all("a,a\n1,2", csv.options()))
+  println(all("", csv.options().with_header(false)))
+  println(all("a", csv.options().with_decimal(';')))
+  println(all("a", csv.options().with_quote('a')))
+  println(rows("name,qty,note\nok,1,\nbad,x,\n"))
+}

@@ -5,7 +5,7 @@
 //! first; the built-in behaviour below answers every other value.
 use crate::operations::{Operations, optional, order};
 use crate::value::Value;
-use shiki_syntax::{Diagnostic, Dtype, Literal, Span, TUPLE, Width};
+use shiki_syntax::{Diagnostic, Dtype, Fallible, Literal, Span, TUPLE, Width};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -716,15 +716,10 @@ pub fn cell<M: Operations>(
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(v);
     };
     match op.as_str() {
-        "get" => {
-            let guard = slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok(guard.clone().ok_or_else(emptied)?)
-        }
+        "get" => Ok(cell_get(&args[1], span)?),
         "set" => {
             let v = args.pop().expect("checked Cell.set");
-            put(&slot, v);
+            cell_set(&args[1], v);
             Ok(UNIT)
         }
         "replace" => {
@@ -742,6 +737,34 @@ pub fn cell<M: Operations>(
         }
         _ => unreachable!("checked Cell operation"),
     }
+}
+
+/// `c.get()` on a cell (ADR 0148), which native code also calls without
+/// the generic intrinsic (ADR 0233).
+pub fn cell_get(cell: &Value, span: Span) -> Fallible<Value> {
+    let Value::Cell(slot) = cell else {
+        unreachable!("checked Cell receiver")
+    };
+    let guard = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.clone().ok_or_else(|| {
+        Diagnostic::new(
+            "SHK-R003",
+            span,
+            "the Cell lost its value when an earlier update callback failed",
+        )
+    })
+}
+
+/// `c.set(v)` on a cell, as [`cell_get`].
+pub fn cell_set(cell: &Value, v: Value) {
+    let Value::Cell(slot) = cell else {
+        unreachable!("checked Cell receiver")
+    };
+    *slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(v);
 }
 
 /// `collect()` into `Result[Array[T], E]` or `Option[Array[T]]` (#215):

@@ -26,7 +26,18 @@ struct State {
     measures: Vec<(&'static str, i64)>,
 }
 thread_local! {
-    static CURRENT: RefCell<State> = RefCell::new(State::default());
+    // Constant-initialized: every loop iteration of a compiled program
+    // reads the limit (ADR 0233).
+    static CURRENT: RefCell<State> = const {
+        RefCell::new(State {
+            limit: None,
+            cleaning: false,
+            width: 0,
+            ticks: 0,
+            output: None,
+            measures: Vec::new(),
+        })
+    };
     static WAKE: Cell<Option<Instant>> = const { Cell::new(None) };
     static BROWSER: Cell<bool> = const { Cell::new(false) };
     // Channel bookkeeping of one poll of the root (ADR 0181): completed
@@ -127,6 +138,8 @@ impl Write for Output {
     }
 }
 
+// Inlined into the loops of compiled programs, which check every iteration.
+#[inline]
 pub fn check(span: Span) -> Fallible<()> {
     if CURRENT.with_borrow(|s| s.limit.is_some_and(|end| Instant::now() >= end)) {
         Err(Diagnostic::new("SHK-R009", span, "task cancelled"))

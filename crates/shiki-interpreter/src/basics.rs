@@ -4,6 +4,10 @@ use crate::value::Value as V;
 use shiki_syntax::{Diagnostic, Fallible, Literal as L, Span};
 
 const LIMIT: usize = 1_048_576;
+/// The longest array `Array.filled` and `Array.from_fn` make (ADR 0221):
+/// 2^24 elements, the bytes of the largest byte array of the standard
+/// library (`standard::BYTE_LIMIT`).
+pub(crate) const ARRAY_LENGTH: usize = 1 << 24;
 fn invalid(span: Span, msg: &str) -> Diagnostic {
     Diagnostic::new("SHK-R007", span, msg)
 }
@@ -953,8 +957,8 @@ pub fn static_builtin<M: crate::operations::Operations>(
     let length = |n: i64| {
         usize::try_from(n)
             .ok()
-            .filter(|&n| n <= LIMIT)
-            .ok_or_else(|| invalid(span, "invalid array length: expected 0..=1048576"))
+            .filter(|&n| n <= ARRAY_LENGTH)
+            .ok_or_else(|| invalid(span, "invalid array length: expected 0..=16777216"))
     };
     Some(match name {
         // The later of two equal keys wins (ADR 0208).
@@ -989,7 +993,21 @@ pub fn static_builtin<M: crate::operations::Operations>(
         "Array.filled" => (|| {
             let n = length(args[0].integer())?;
             vm.check_comptime_len(n, span)?;
-            Ok(V::array(vec![args[1].clone(); n], span)?)
+            // A scalar fills packed storage directly; any other item is
+            // shared by every element, so the depth is the item's plus one.
+            if n > 0
+                && let Some((kind, word)) = crate::array::Kind::scalar(&args[1])
+            {
+                return Ok(V::Array(
+                    crate::array::Buffer::packed(kind, vec![word; n]),
+                    1,
+                ));
+            }
+            if n == 0 {
+                return Ok(V::array(Vec::new(), span)?);
+            }
+            let depth = V::depth(std::iter::once(&args[1]), span)?;
+            Ok(V::Array(vec![args[1].clone(); n].into(), depth))
         })(),
         "Array.from_fn" => (|| {
             let n = length(args[0].integer())?;

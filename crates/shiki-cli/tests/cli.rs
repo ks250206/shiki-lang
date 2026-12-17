@@ -807,6 +807,47 @@ fn build_errors_name_the_requested_output_not_a_staging_file() {
     assert!(!missing.exists());
 }
 
+/// A build renames its staged output over the requested path, so it never
+/// writes to a path that is not a regular file: `-o /dev/null` used to
+/// replace the device with a file.
+#[cfg(unix)]
+#[test]
+fn build_never_replaces_an_output_that_is_not_a_regular_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("pipe.js");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let folder = dir.path().join("folder.js");
+    fs::create_dir(&folder).unwrap();
+    for output in [&fifo, &folder] {
+        let result = shiki(&[
+            "build",
+            "examples/hello.shiki",
+            "--target",
+            "js",
+            "-o",
+            output.to_str().unwrap(),
+        ]);
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "cannot write {}: not a regular file",
+                output.display()
+            )),
+            "{stderr}"
+        );
+    }
+    use std::os::unix::fs::FileTypeExt;
+    assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+    assert!(folder.is_dir());
+}
+
 /// `shiki check --policy` checks literal Db calls against the policy's
 /// databases and statements (ADR 0210).
 #[test]

@@ -26,15 +26,22 @@ pub(crate) fn output_parent(path: &Path) -> Fallible<&Path> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    if parent.is_dir() {
-        Ok(parent)
-    } else {
-        Err(err(format!(
+    if !parent.is_dir() {
+        return Err(err(format!(
             "cannot write {}: directory {} does not exist",
             path.display(),
             parent.display()
-        )))
+        )));
     }
+    // The staged file is renamed over the output, which would replace a
+    // device such as /dev/null, a FIFO or a directory with a regular file.
+    if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
+        return Err(err(format!(
+            "cannot write {}: not a regular file",
+            path.display()
+        )));
+    }
+    Ok(parent)
 }
 
 /// Write failures name the requested output, not the staging file.
@@ -314,6 +321,11 @@ pub fn fetch_runtime() -> Fallible<()> {
     Ok(())
 }
 
+/// The optimization of a program's own part that links the runtime
+/// library. Level 1 keeps the scalar loops of ADR 0231 out of the
+/// interpreter's range at a fraction of the cost of level 2 (ADR 0231).
+const LINKED_LEVEL: &str = "-Copt-level=1";
+
 /// Bytes of the linear-memory stack of a WASI module (ADR 0153).
 const WASM_STACK: usize = 32 << 20;
 
@@ -339,26 +351,43 @@ fn link_args(compiler: &mut Command, dir: &Path, target: &str) {
     }
 }
 
-/// Compile a full-runtime program's own part without optimization and link
-/// it with the optimized runtime library from the build cache (ADR 0220).
-/// `None` leaves the caller with the single-crate build.
-fn compile_linked(program: &str, dir: &Path, target: &str, suffix: &str) -> Option<PathBuf> {
+/// Compile a full-runtime program's own part and link it with the
+/// optimized runtime library of its Cargo `features` from the build cache
+/// (ADR 0220, ADR 0230). `None` leaves the caller with the single-crate
+/// build.
+fn compile_linked(
+    program: &str,
+    features: &[&'static str],
+    dir: &Path,
+    target: &str,
+    suffix: &str,
+) -> Option<PathBuf> {
     let triple = if target == "wasm" { WASI } else { HOST };
-    let library = runtime_library::Library::new(triple)?.install(dir)?;
+    let cached = runtime_library::Library::new(triple, features)?;
+    let library = cached.install(dir)?;
     let source = dir.join("program.rs");
     let binary = dir.join("program").with_extension(suffix);
     fs::write(&source, program).ok()?;
     let mut rustc = Command::new("rustc");
     rustc
         .args(RUSTC_FLAGS)
-        .args(["-Copt-level=0", "--target", triple, "--extern"])
-        .arg(format!("{}={}", runtime_library::CRATE, library.display()))
-        .arg(&source)
-        .arg("-o")
-        .arg(&binary);
+        .args([LINKED_LEVEL, "--target", triple, "--extern"])
+        .arg(format!(
+            "{}={}",
+            runtime_library::CRATE,
+            library.rlib.display()
+        ));
+    if let Some(deps) = &library.deps {
+        rustc
+            .arg("-L")
+            .arg(format!("dependency={}", deps.display()));
+    }
+    rustc.arg(&source).arg("-o").arg(&binary);
     link_args(&mut rustc, dir, target);
     let result = rustc.output().ok()?;
-    result.status.success().then_some(binary)
+    let linked = result.status.success();
+    cached.unlinked((!linked).then_some(&result.stderr[..]));
+    linked.then_some(binary)
 }
 
 fn compile_program(
@@ -552,9 +581,12 @@ pub fn compile(
     {
         return Err(err("refusing to overwrite source or symlink"));
     }
-    // Never bypass an offline Cargo build, WASI validation, or a fresh run.
-    let cache = if !run && target == "native" && features.is_empty() {
-        native_cache::Record::new(&code, optimization)
+    // Never bypass WASI validation or a fresh run. A program with Cargo
+    // features whose last build linked its runtime library may skip the
+    // build like any other (ADR 0230).
+    let links = lowered.linked.is_some() && target != "mir";
+    let cache = if !run && target == "native" && (features.is_empty() || links) {
+        native_cache::Record::new(&code, if links { LINKED_LEVEL } else { optimization })
     } else {
         None
     };
@@ -572,15 +604,21 @@ pub fn compile(
         output_parent(&path)?
     };
     let dir = tempfile::tempdir().map_err(io)?;
-    // A full-runtime program without Cargo features links the optimized
-    // runtime library when the build cache has or can build one (ADR 0220).
+    // A full-runtime program links the optimized runtime library of its
+    // Cargo features when the build cache has or can build one (ADR 0220,
+    // ADR 0230).
     let linked = lowered
         .linked
-        .filter(|_| features.is_empty() && target != "mir")
-        .and_then(|program| compile_linked(&program, dir.path(), target, suffix));
-    let binary = match linked {
-        Some(binary) => binary,
-        None => compile_program(&code, &features, optimization, dir.path(), target, suffix)?,
+        .filter(|_| target != "mir")
+        .and_then(|program| compile_linked(&program, &features, dir.path(), target, suffix));
+    // Only a program that linked its library keeps a record: a later build
+    // that can link the library does not reuse a single-crate build.
+    let (binary, cache) = match linked {
+        Some(binary) => (binary, cache),
+        None => (
+            compile_program(&code, &features, optimization, dir.path(), target, suffix)?,
+            cache.filter(|_| !links),
+        ),
     };
     if run || target == "wasm" {
         let mut runner = if target == "wasm" {

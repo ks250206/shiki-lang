@@ -37,7 +37,7 @@ fn hex_value(b: Int) -> Int {
   -1
 }
 
-// Each Bytes.* call accepts at most 64 KiB on Wasm (512 KiB natively), so
+// Each Bytes.* call accepts at most 1 MiB on Wasm (16 MiB natively), so
 // every conversion that can see message-sized data goes through the chunked
 // helpers below.
 fn chunk_limit() -> Int { 60000 }

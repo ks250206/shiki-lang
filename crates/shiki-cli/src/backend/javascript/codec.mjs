@@ -1,8 +1,8 @@
 // Typed data codecs (ADR 0172): codec.rs over the shape literals of
 // schema.rs. A data error becomes Err(message) with the interpreter's
 // text and position; a trap in a custom function propagates.
-const CODEC_MAX_BYTES = 4 * 1024 * 1024;
-const CODEC_MAX_VALUES = 262144;
+const CODEC_MAX_BYTES = 16 << 20;
+const CODEC_MAX_VALUES = 1 << 20;
 const CODEC_MAX_IGNORED_DEPTH = 64;
 class CodecData {
   constructor(message) { this.message = message; }
@@ -172,10 +172,10 @@ class JsonWriter {
   push(piece) {
     this.text += piece;
     this.bytes += utf8Size(piece);
-    if (this.bytes > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+    if (this.bytes > CODEC_MAX_BYTES) dataError("output exceeds 16 MiB");
   }
   quote(text) {
-    if (text.length > CODEC_MAX_BYTES / 3 && utf8Size(text) > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+    if (text.length > CODEC_MAX_BYTES / 3 && utf8Size(text) > CODEC_MAX_BYTES) dataError("output exceeds 16 MiB");
     this.push('"' + text.replace(/["\\\0-\x1f]/gu, c =>
       c === '"' ? '\\"' : c === "\\" ? "\\\\" : c === "\n" ? "\\n" : c === "\r" ? "\\r" : c === "\t" ? "\\t"
         : "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")) + '"');
@@ -197,7 +197,7 @@ function writeFields(vm, shapes, values, w, declared) {
 }
 function chargeBytes(total, add) {
   total.bytes += add;
-  if (total.bytes > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+  if (total.bytes > CODEC_MAX_BYTES) dataError("output exceeds 16 MiB");
 }
 function recordEntries(vm, shape, values, declared, seen, entries, total) {
   for (const field of declaredOrder(shape)) {
@@ -939,17 +939,17 @@ function codecRecord(shape, values, span) {
   return record(shape.name, fields, span);
 }
 function codecInput(text) {
-  if (text.length > CODEC_MAX_BYTES / 3 && utf8Size(text) > CODEC_MAX_BYTES) dataError("input exceeds 4 MiB");
+  if (text.length > CODEC_MAX_BYTES / 3 && utf8Size(text) > CODEC_MAX_BYTES) dataError("input exceeds 16 MiB");
   return text;
 }
 // codec.rs pretty_json: two spaces per level, `": "` after each key (ADR 0205).
-// The 4 MiB budget is checked while indenting: the added bytes are ASCII, so
+// The 16 MiB budget is checked while indenting: the added bytes are ASCII, so
 // the UTF-8 size is the compact text's plus what was added.
 function prettyJson(compact) {
   let out = "", depth = 0, size = utf8Size(compact);
   const newline = () => {
     size += 1 + 2 * depth;
-    if (size > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+    if (size > CODEC_MAX_BYTES) dataError("output exceeds 16 MiB");
     out += "\n" + "  ".repeat(depth);
   };
   for (let i = 0; i < compact.length; i++) {
@@ -971,7 +971,7 @@ function prettyJson(compact) {
       out += compact.slice(start, i + 1);
     }
   }
-  if (size > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+  if (size > CODEC_MAX_BYTES) dataError("output exceeds 16 MiB");
   return out;
 }
 // `Json.encode(value)` and the other typed codecs: Ok(value) or Err(message).
@@ -1423,6 +1423,37 @@ class CsvReader {
     return array(out, span);
   }
 }
+// Csv.record_at (ADR 0241): the record of `text` that starts at the Unicode
+// scalar position `at`, and the position after it, as codec.rs `record_at`.
+// The cursor keeps the UTF-16 offset of the position the last call returned,
+// so reading a text record by record is linear.
+let csvTextCursor = { text: undefined, scalar: 0, unit: 0 };
+function csvRecordAt(text, at, options, span) {
+  at = Number(at);
+  if (!(at >= 0)) dataError("CSV position out of range");
+  let { scalar, unit } = csvTextCursor;
+  if (csvTextCursor.text !== text || scalar > at) [scalar, unit] = [0, 0];
+  for (; scalar < at && unit < text.length; scalar++) {
+    const c = text.charCodeAt(unit);
+    unit += c >= 0xd800 && c < 0xdc00 && unit + 1 < text.length ? 2 : 1;
+  }
+  if (scalar < at) dataError("CSV position out of range");
+  const reader = new CsvReader(text);
+  reader.at = unit;
+  reader.remaining = Infinity;
+  if (unit === 0) reader.eat("\ufeff");
+  if (!reader.more()) return variant("None", [], span);
+  const cells = [];
+  reader.record(options.delimiter, options.quote, undefined, CSV_RECORD_CELLS, cells);
+  let next = at;
+  for (let i = unit; i < reader.at; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0xdc00 || c > 0xdfff) next++;
+  }
+  csvTextCursor = { text, scalar: next, unit: reader.at };
+  const record = array(cells.map(([value, quoted]) => csvOption(value, quoted, span)), span);
+  return variant("Some", [variant("@tuple", [record, BigInt(next)], span)], span);
+}
 function csvPrefixed(e, prefix) {
   if (e instanceof CodecData) e.message = prefix + e.message;
   return e;
@@ -1535,10 +1566,10 @@ class CsvWriter {
   push(piece) {
     this.text += piece;
     this.bytes += utf8Size(piece);
-    if (this.bytes > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+    if (this.bytes > CODEC_MAX_BYTES) dataError("output exceeds 16 MiB");
   }
   cell(s) {
-    if (s.length > CODEC_MAX_BYTES / 3 && utf8Size(s) > CODEC_MAX_BYTES) dataError("output exceeds 4 MiB");
+    if (s.length > CODEC_MAX_BYTES / 3 && utf8Size(s) > CODEC_MAX_BYTES) dataError("output exceeds 16 MiB");
     if (s === "" || s.startsWith("﻿") || this.special.test(s)) {
       const q = this.quote;
       this.push(q + s.split(q).join(q + q) + q);
@@ -1636,6 +1667,7 @@ function csvCodec(vm, shape, op, args) {
       const options = csvOptions(args[1]);
       return new CsvReader(codecInput(args[0])).records(options, vm.span);
     }
+    case "Csv.record_at": return csvRecordAt(args[0], args[1], csvOptions(args[2]), vm.span);
     case "Csv.encode_options": {
       const options = csvOptions(args[1]);
       const w = new CsvWriter(options.delimiter, options.quote);
