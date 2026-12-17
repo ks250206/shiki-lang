@@ -66,7 +66,7 @@ fn main() effects { Console } {
 [0, 0, 0]
 ```
 
-インタプリタは通常の `Array[F64]` と `Array[Int]` を 1 要素 8 バイトの連続した領域に保持します。自動微分の追跡中の要素には、計算の履歴も保持できる表現を使います。汎用の処理で値の一覧が必要になると、読み取り用の一覧を追加で作る場合があります。数値だけのループでは、変数の位置と演算を先に決めて反復中に再利用します。ループの中のクロージャーや名前付き関数の呼び出しは呼び出し側に展開し、`return`、整数・文字のリテラルの `match`、`<<`・`>>` も同じ経路で実行します。タスクや `Task.timeout` の中でも同じで、キャンセルは反復 256 回ごとに確かめます。ブレークポイントやカバレッジを記録する場合は、各式を順に評価します（[ADR 0224](https://github.com/ks250206/shiki-lang/blob/main/specification/0224-numeric-path-functions-return-match.md)、[ADR 0226](https://github.com/ks250206/shiki-lang/blob/main/specification/0226-numeric-path-in-tasks.md)）。
+インタプリタは通常の `Array[F64]` と `Array[Int]` を 1 要素 8 バイトの連続した領域に保持します。自動微分の追跡中の要素には、計算の履歴も保持できる表現を使います。汎用の処理で値の一覧が必要になると、読み取り用の一覧を追加で作る場合があります。数値だけのループでは、変数の位置と演算を先に決めて反復中に再利用します。ループの中のクロージャーや名前付き関数、構造体と列挙子のメソッドの呼び出しは呼び出し側に展開し、`return`、整数・文字のリテラルの `match`、`<<`・`>>` も同じ経路で実行します。型引数のない構造体と列挙型の値、`Option`、タプル、これらの配列も、フィールドの読み書き、構築、`==`、`match` と分解を含めて同じ経路で扱います。タスクや `Task.timeout` の中でも同じで、キャンセルは反復 256 回ごとに確かめます。ブレークポイントやカバレッジを記録する場合は、各式を順に評価します（[ADR 0224](https://github.com/ks250206/shiki-lang/blob/main/specification/0224-numeric-path-functions-return-match.md)、[ADR 0226](https://github.com/ks250206/shiki-lang/blob/main/specification/0226-numeric-path-in-tasks.md)、[ADR 0236](https://github.com/ks250206/shiki-lang/blob/main/specification/0236-numeric-path-values.md)）。
 
 ## クロージャーと一括演算のステンシルを比較する
 

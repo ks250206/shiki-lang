@@ -21,8 +21,74 @@ enum Type {
     /// A read-only `Array[Array[k]]` whose rows are indexed in place, so
     /// `a[i][k]` neither copies the row nor leaves the compiled loop.
     Rows(Kind),
+    /// A whole value of the shape with this index: a record, an enum
+    /// variant, an option, a tuple or an array of such values (ADR 0236).
+    Val(u32),
 }
-use Type::{Array, EmptyArray, Rows, Scalar};
+use Type::{Array, EmptyArray, Rows, Scalar, Val};
+
+/// The structure of a value register (ADR 0236). Records and enums are
+/// nominal: their fields and payloads have the types the program declares.
+#[derive(Clone, PartialEq)]
+enum Shape {
+    /// The payload of `None`, whose type no value tells.
+    Never,
+    /// A record of a struct, by its tag.
+    Record(String),
+    /// A variant of an enum, by the enum's name.
+    Enum(String),
+    Option(Type),
+    Tuple(Vec<Type>),
+    /// An array of values of a value type.
+    List(Type),
+}
+
+/// The shape of `None`'s payload.
+const NEVER: u32 = 0;
+
+/// A register as an operation that converts values names it: its kind
+/// for a scalar or packed array, so that a value can be put into it.
+#[derive(Clone, Copy)]
+enum Slot {
+    Word(Kind, u32),
+    Packed(Kind, u32),
+    Val(u32),
+}
+
+/// A step of a place in a value register (ADR 0236).
+#[derive(Clone, Copy)]
+enum PStep {
+    /// A field, by its index in the template's fields.
+    Field(u32),
+    /// An element, by the word register of its index.
+    Index(u32, Span),
+}
+
+/// A record or variant that an operation builds.
+#[derive(Clone)]
+enum Make {
+    Record(crate::value::RecordLayout, Vec<(Slot, bool)>),
+    Variant(crate::value::Tag, Vec<(Slot, bool)>),
+}
+
+/// A field, with the slot it has in records of its struct.
+#[derive(Clone)]
+struct FieldRef {
+    name: String,
+    slot: usize,
+    /// The names of the struct's records built by struct literals: a
+    /// record with these names has the field at `slot`.
+    names: Option<Arc<[String]>>,
+}
+
+/// The names and places that operations on value registers refer to.
+#[derive(Clone, Default)]
+struct Tables {
+    fields: Vec<FieldRef>,
+    places: Vec<Vec<PStep>>,
+    makes: Vec<Make>,
+    tags: Vec<String>,
+}
 
 #[derive(Clone, Copy)]
 struct Reg {
@@ -99,6 +165,45 @@ enum Op {
     /// `return` from the function around the loop nest: the evaluator
     /// evaluates the returned expression of this site (ADR 0224).
     Return(usize),
+    // Value registers (ADR 0236). A `bool` operand moves the value out of
+    // a temporary register instead of copying it.
+    CopyV(u32, u32),
+    TakeV(u32, u32),
+    ReleaseV(u32),
+    /// The length of an array value.
+    LenV(u32, u32),
+    /// Element `i` of an array value, bounds checked.
+    LoadV(Slot, u32, u32, Span),
+    /// Register `d` = field `f` of element `w[i]` of array register `s`,
+    /// borrowing the element: `xs[i].f` (ADR 0236).
+    LoadField(Slot, u32, u32, u32, Span),
+    CheckV(u32, u32, Span),
+    StoreV(u32, u32, Slot, bool, Span),
+    PushV(u32, Slot, bool, Span),
+    /// A field: copied, moved out of a moved record (`into_field`) or
+    /// taken at its last use (`take_field`, ADR 0228).
+    Field(Slot, u32, u32, Access),
+    /// A scalar field of a record replaced by a scalar: the record's depth
+    /// stays the same.
+    SetField(u32, u32, Slot),
+    /// Check the indices of the first steps of a place.
+    CheckPlace(u32, u32, u32),
+    ReadPlace(Slot, u32, u32),
+    WritePlace(u32, u32, Slot, bool, Span),
+    PushPlace(u32, u32, Slot, bool, Span),
+    Make(u32, u32, Span),
+    /// Whether a variant has the tag with this index.
+    TagIs(u32, u32, u32),
+    /// Part `k` of a variant's payload.
+    Payload(Slot, u32, u32),
+    EqV(u32, u32, u32, bool, Span),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Access {
+    Copy,
+    Into,
+    Take,
 }
 
 #[derive(Default)]
@@ -106,6 +211,7 @@ struct Frame {
     words: Vec<u64>,
     arrays: Vec<Option<Arc<Packed>>>,
     rows: Vec<Kind>,
+    vals: Vec<Value>,
     code: Vec<Op>,
 }
 
@@ -142,21 +248,395 @@ fn overflow(span: Span) -> Diagnostic {
 /// or under a deadline it traps once the scope is cancelled (ADR 0226).
 pub(super) type Poll<'p> = Option<&'p dyn Fn(Span) -> Fallible<()>>;
 
+/// An empty array value, as the evaluator stores one.
+fn empty_array() -> Value {
+    Value::Array(Buffer::Values(Arc::new(Vec::new())), 1)
+}
+
+/// The value in a register: moved out of a value register if `take`.
+#[inline]
+fn get(w: &[u64], a: &[Option<Arc<Packed>>], v: &mut [Value], s: Slot, take: bool) -> Value {
+    match s {
+        Slot::Word(k, i) => k.value(w[i as usize]),
+        Slot::Packed(_, i) => match &a[i as usize] {
+            Some(xs) if !xs.data.is_empty() => Value::Array(Buffer::Packed(Arc::clone(xs)), 1),
+            _ => empty_array(),
+        },
+        Slot::Val(i) if take => std::mem::replace(&mut v[i as usize], UNIT),
+        Slot::Val(i) => v[i as usize].clone(),
+    }
+}
+
+/// Put a value of the register's declared type into it.
+#[inline]
+fn put(w: &mut [u64], a: &mut [Option<Arc<Packed>>], v: &mut [Value], d: Slot, value: Value) {
+    match d {
+        Slot::Word(_, i) => w[i as usize] = Kind::scalar(&value).expect("typed scalar").1,
+        Slot::Packed(k, i) => a[i as usize] = Some(packed(value, k)),
+        Slot::Val(i) => v[i as usize] = value,
+    }
+}
+
+/// An array of scalars of `kind` as a packed array.
+fn packed(value: Value, kind: Kind) -> Arc<Packed> {
+    match value {
+        Value::Array(Buffer::Packed(xs), _) => xs,
+        Value::Array(Buffer::Values(vs), _) => {
+            let mut packed = Packed::empty(kind);
+            for v in vs.iter() {
+                packed.push_word(Kind::scalar(v).expect("typed scalar").1);
+            }
+            Arc::new(packed)
+        }
+        _ => unreachable!("typed array"),
+    }
+}
+
+/// Field `f` of a record, or part `f.slot` of a tuple.
+#[inline]
+fn field_of<'v>(value: &'v Value, f: &FieldRef) -> &'v Value {
+    match value {
+        Value::Record(_, fields, _) => field_of_fields(fields, f),
+        Value::Variant(_, items, _) => &items[f.slot],
+        _ => unreachable!("typed record"),
+    }
+}
+
+/// Whether a record with these names has field `f` at `f.slot`.
+#[inline]
+fn at_slot(names: &Arc<[String]>, f: &FieldRef) -> bool {
+    f.names.as_ref().is_some_and(|ns| Arc::ptr_eq(ns, names))
+        || names.get(f.slot).is_some_and(|n| *n == f.name)
+}
+
+fn field_of_fields<'v>(fields: &'v crate::value::Fields, f: &FieldRef) -> &'v Value {
+    if at_slot(fields.names(), f) {
+        &fields.values().as_slice()[f.slot]
+    } else {
+        fields.get(&f.name).expect("typed field")
+    }
+}
+
+fn field_mut<'v>(fields: &'v mut crate::value::Fields, f: &FieldRef) -> &'v mut Value {
+    if at_slot(fields.names(), f) {
+        &mut fields.values_mut().into_slice()[f.slot]
+    } else {
+        fields.get_mut(&f.name).expect("typed field")
+    }
+}
+
+/// The part of `value` at `place`, checking each index as
+/// `Value::check_place` does; `None` where only its walk applies (a struct
+/// of arrays).
+fn reach_at<'v>(
+    value: &'v Value,
+    place: &[PStep],
+    t: &Tables,
+    w: &[u64],
+) -> Fallible<Option<&'v Value>> {
+    let mut current = value;
+    for step in place {
+        current = match (*step, current) {
+            (PStep::Field(f), Value::Record(..) | Value::Variant(..)) => {
+                field_of(current, &t.fields[f as usize])
+            }
+            (PStep::Index(i, span), Value::Array(Buffer::Values(xs), _)) => {
+                &xs[offset(w[i as usize] as i64, xs.len(), span)?]
+            }
+            _ => return Ok(None),
+        };
+    }
+    Ok(Some(current))
+}
+
+/// `Value::write_place` with fields found by their slots: each container on
+/// the way is copied only if it is shared, and keeps its depth.
+fn write_at(
+    value: &mut Value,
+    place: &[PStep],
+    t: &Tables,
+    w: &[u64],
+    item: Value,
+    span: Span,
+) -> Fallible<()> {
+    let Some((first, rest)) = place.split_first() else {
+        *value = item;
+        return Ok(());
+    };
+    match (*first, value) {
+        (PStep::Field(f), Value::Record(_, fields, depth)) => {
+            let fields = Arc::make_mut(fields);
+            write_at(
+                field_mut(fields, &t.fields[f as usize]),
+                rest,
+                t,
+                w,
+                item,
+                span,
+            )?;
+            *depth = Value::depth(fields.values(), span)?;
+        }
+        (PStep::Index(i, at), this @ Value::Array(..)) if rest.is_empty() => {
+            this.replace_item(w[i as usize] as i64, item, at)?;
+        }
+        (PStep::Index(i, at), Value::Array(Buffer::Values(xs), depth)) => {
+            let j = offset(w[i as usize] as i64, xs.len(), at)?;
+            let xs = Arc::make_mut(xs);
+            let before = xs[j].shallow_depth();
+            write_at(&mut xs[j], rest, t, w, item, span)?;
+            let after = xs[j].shallow_depth();
+            if after >= *depth {
+                *depth = after + 1;
+            } else if after < before && before + 1 == *depth {
+                *depth = Value::depth(xs.iter(), span)?;
+            }
+        }
+        (_, value) => value.write_place(&steps(place, t, w)[..place.len()], item, span)?,
+    }
+    Ok(())
+}
+
+/// The most steps of a compiled place.
+const PLACE_STEPS: usize = 4;
+
+/// Whether evaluating `e` cannot assign a variable: it has no blocks, calls
+/// or control flow.
+fn pure(e: &Expr) -> bool {
+    use ExprKind::*;
+    match &e.kind {
+        Lit(_) | Var(_) => true,
+        Unary(op, x) => matches!(op.as_str(), "-" | "!") && pure(x),
+        Binary(_, x, y) | Index(x, y) => pure(x) && pure(y),
+        Field(x, _) => pure(x),
+        _ => false,
+    }
+}
+
+/// The steps of a place, with the indices in their registers now.
+fn steps<'t>(place: &[PStep], t: &'t Tables, w: &[u64]) -> [crate::value::Step<'t>; PLACE_STEPS] {
+    std::array::from_fn(|k| match place.get(k) {
+        Some(PStep::Field(f)) => crate::value::Step::Field(&t.fields[*f as usize].name),
+        Some(PStep::Index(i, span)) => crate::value::Step::Index(w[*i as usize] as i64, *span),
+        None => crate::value::Step::Field(""),
+    })
+}
+
+fn array_len(value: &Value) -> usize {
+    match value {
+        Value::Array(xs, _) => xs.len(),
+        _ => unreachable!("typed array"),
+    }
+}
+
+/// The instructions on value registers, out of line so that the loop over
+/// scalar instructions keeps its registers (ADR 0236).
+#[inline(never)]
+fn value_op(
+    op: &Op,
+    w: &mut [u64],
+    a: &mut [Option<Arc<Packed>>],
+    v: &mut [Value],
+    t: &Tables,
+) -> Fallible<()> {
+    use Op::*;
+    match *op {
+        CopyV(d, s) => v[d as usize] = v[s as usize].clone(),
+        TakeV(d, s) => v[d as usize] = std::mem::replace(&mut v[s as usize], UNIT),
+        ReleaseV(d) => v[d as usize] = UNIT,
+        LenV(d, s) => w[d as usize] = array_len(&v[s as usize]) as u64,
+        LoadV(d, s, i, span) => {
+            let Value::Array(xs, _) = &v[s as usize] else {
+                unreachable!("typed array")
+            };
+            let item = xs.item(offset(w[i as usize] as i64, xs.len(), span)?);
+            put(w, a, v, d, item);
+        }
+        CheckV(s, i, span) => {
+            offset(w[i as usize] as i64, array_len(&v[s as usize]), span)?;
+        }
+        StoreV(d, i, s, take, span) => {
+            let item = get(w, a, v, s, take);
+            v[d as usize].replace_item(w[i as usize] as i64, item, span)?;
+        }
+        PushV(d, s, take, span) => {
+            let item = get(w, a, v, s, take);
+            v[d as usize].grow_in_place("push", item, span)?;
+        }
+        LoadField(d, s, i, f, span) => {
+            let Value::Array(xs, _) = &v[s as usize] else {
+                unreachable!("typed array")
+            };
+            let j = offset(w[i as usize] as i64, xs.len(), span)?;
+            let item = match xs {
+                Buffer::Values(items) => field_of(&items[j], &t.fields[f as usize]).clone(),
+                Buffer::Packed(_) => unreachable!("typed record"),
+            };
+            put(w, a, v, d, item);
+        }
+        Field(d, s, f, access) => {
+            let field = &t.fields[f as usize];
+            // `Value::into_field` with the field found by its slot.
+            let item = match access {
+                Access::Copy => field_of(&v[s as usize], field).clone(),
+                Access::Into => match std::mem::replace(&mut v[s as usize], UNIT) {
+                    Value::Record(_, mut fields, _) => match Arc::get_mut(&mut fields) {
+                        Some(fields) => std::mem::replace(field_mut(fields, field), UNIT),
+                        None => field_of_fields(&fields, field).clone(),
+                    },
+                    tuple => field_of(&tuple, field).clone(),
+                },
+                // `Value::take_field`, likewise.
+                Access::Take => match &mut v[s as usize] {
+                    Value::Record(_, fields, _) => match Arc::get_mut(fields) {
+                        Some(fields) => std::mem::replace(field_mut(fields, field), UNIT),
+                        None => field_of_fields(fields, field).clone(),
+                    },
+                    tuple => tuple.take_field(&field.name),
+                },
+            };
+            put(w, a, v, d, item);
+        }
+        SetField(root, f, s) => {
+            let item = get(w, a, v, s, false);
+            let Value::Record(_, fields, _) = &mut v[root as usize] else {
+                unreachable!("typed record")
+            };
+            *field_mut(Arc::make_mut(fields), &t.fields[f as usize]) = item;
+        }
+        CheckPlace(root, place, n) => {
+            let place = &t.places[place as usize][..n as usize];
+            let root = &v[root as usize];
+            let done = match place.split_last() {
+                Some((&PStep::Index(i, span), prefix)) => match reach_at(root, prefix, t, w)? {
+                    Some(container) => {
+                        container.array_bounds(w[i as usize] as i64, span)?;
+                        true
+                    }
+                    None => false,
+                },
+                _ => true,
+            };
+            if !done {
+                root.check_place(&steps(place, t, w)[..place.len()])?;
+            }
+        }
+        ReadPlace(d, root, place) => {
+            let place = &t.places[place as usize];
+            let root = &v[root as usize];
+            let item = match place.split_last() {
+                Some((last, prefix)) => match (last, reach_at(root, prefix, t, w)?) {
+                    (
+                        &PStep::Field(f),
+                        Some(container @ (Value::Record(..) | Value::Variant(..))),
+                    ) => Some(field_of(container, &t.fields[f as usize]).clone()),
+                    (&PStep::Index(i, span), Some(container @ Value::Array(..))) => {
+                        Some(container.at(w[i as usize] as i64, span)?)
+                    }
+                    _ => None,
+                },
+                None => Some(root.clone()),
+            };
+            let item = match item {
+                Some(item) => item,
+                None => root.read_place(&steps(place, t, w)[..place.len()])?,
+            };
+            put(w, a, v, d, item);
+        }
+        WritePlace(root, place, s, take, span) => {
+            let item = get(w, a, v, s, take);
+            let place = &t.places[place as usize];
+            // `Value::assign_place`, with fields found by their slots.
+            if item.shallow_depth() + place.len() > crate::value::VALUE_DEPTH_LIMIT {
+                return Err(Diagnostic::new(
+                    "SHK-R005",
+                    span,
+                    "value depth limit exceeded",
+                ));
+            }
+            write_at(&mut v[root as usize], place, t, w, item, span)?;
+        }
+        PushPlace(root, place, s, take, span) => {
+            let item = get(w, a, v, s, take);
+            let place = &t.places[place as usize];
+            let path = steps(place, t, w);
+            v[root as usize].modify_place(&path[..place.len()], span, |part| {
+                part.grow_in_place("push", item, span)
+            })?;
+        }
+        Make(d, m, span) => {
+            let value = match &t.makes[m as usize] {
+                self::Make::Record(layout, args) => {
+                    let mut values = vec![UNIT; args.len()];
+                    for (&(s, take), &slot) in args.iter().zip(layout.slots.iter()) {
+                        values[slot] = get(w, a, v, s, take);
+                    }
+                    Value::record_from(layout, values, span)?
+                }
+                self::Make::Variant(tag, args) => {
+                    let values = args
+                        .iter()
+                        .map(|&(s, take)| get(w, a, v, s, take))
+                        .collect();
+                    Value::tagged(tag.clone(), values, span)?
+                }
+            };
+            v[d as usize] = value;
+        }
+        TagIs(d, s, tag) => {
+            let Value::Variant(actual, ..) = &v[s as usize] else {
+                unreachable!("typed variant")
+            };
+            w[d as usize] = u64::from(actual.as_str() == t.tags[tag as usize]);
+        }
+        Payload(d, s, k) => {
+            let Value::Variant(_, items, _) = &v[s as usize] else {
+                unreachable!("typed variant")
+            };
+            let item = items[k as usize].clone();
+            put(w, a, v, d, item);
+        }
+        EqV(d, x, y, negate, span) => {
+            let equal = match (&v[x as usize], &v[y as usize]) {
+                (Value::Variant(p, ps, _), Value::Variant(q, qs, _))
+                    if ps.is_empty() && qs.is_empty() =>
+                {
+                    p == q
+                }
+                (left, right) => {
+                    crate::standard::exact::binary(left.clone(), "==", right.clone(), span)?.truth()
+                }
+            };
+            w[d as usize] = u64::from(equal != negate);
+        }
+        _ => unreachable!("value instruction"),
+    }
+    Ok(())
+}
+
 /// Runs the code to its end, or to a `return`: then the index of its site.
+#[allow(clippy::too_many_arguments)]
 fn execute_ops(
     code: &[Op],
     w: &mut [u64],
     a: &mut [Option<Arc<Packed>>],
     rows: &[Option<RowsReg>],
+    v: &mut [Value],
+    t: &Tables,
     poll: Poll,
 ) -> Fallible<Option<usize>> {
     use Op::*;
     let mut pc = 0;
     let mut ticks: u8 = 0;
     while pc < code.len() {
-        let op = code[pc];
+        // Read the fields in place: copying the whole instruction first
+        // costs more than most instructions do.
+        let op = &code[pc];
         pc += 1;
-        match op {
+        match *op {
+            CopyV(..) | TakeV(..) | ReleaseV(..) | LenV(..) | LoadV(..) | LoadField(..)
+            | CheckV(..) | StoreV(..) | PushV(..) | Field(..) | SetField(..) | CheckPlace(..)
+            | ReadPlace(..) | WritePlace(..) | PushPlace(..) | Make(..) | TagIs(..)
+            | Payload(..) | EqV(..) => value_op(op, w, a, v, t)?,
             Copy(d, s) => w[d] = w[s],
             Alias(d, s) => a[d] = a[s].clone(),
             Release(d) => a[d] = None,
@@ -364,6 +844,13 @@ fn column<'v>(value: &'v Value, field: &str) -> Option<&'v Value> {
     }
 }
 
+fn owner_tag(owner: &Value) -> &str {
+    match owner {
+        Value::Record(tag, ..) => tag.as_str(),
+        _ => "",
+    }
+}
+
 /// What an inlined call found under its name, checked before each run.
 #[derive(Clone, PartialEq)]
 enum Guard {
@@ -412,6 +899,51 @@ pub(super) struct Template {
     returns: Vec<ReturnSite>,
     /// Nesting of inlined calls: the evaluator's depth limit still applies.
     calls: usize,
+    /// The initial value registers: constants, otherwise unit.
+    init_vals: Vec<Value>,
+    shapes: Vec<Shape>,
+    tables: Tables,
+}
+
+/// Whether `value` has the register type `ty`: a capture is checked on
+/// each entry, a field or payload only by its declared type (ADR 0236).
+fn fits(value: &Value, ty: Type, shapes: &[Shape], globals: &Globals) -> bool {
+    match ty {
+        Scalar(k) => Kind::scalar(value).is_some_and(|(actual, _)| actual == k),
+        Array(k) => match value {
+            Value::Array(Buffer::Packed(xs), 1) => xs.kind == k,
+            Value::Array(Buffer::Values(vs), _) => vs.is_empty(),
+            _ => false,
+        },
+        EmptyArray | Rows(_) => false,
+        Val(id) => match (&shapes[id as usize], value) {
+            (Shape::Record(name), Value::Record(tag, ..)) => tag.as_str() == name,
+            (Shape::Enum(name), Value::Variant(tag, ..)) => {
+                globals.variant_owner(tag.as_str()) == Some(name.as_str())
+            }
+            (Shape::Option(t), Value::Variant(tag, items, _))
+                if globals.variant_owner(tag.as_str()).is_none() =>
+            {
+                match (tag.as_str(), &items[..]) {
+                    ("None", []) => true,
+                    ("Some", [item]) => fits(item, *t, shapes, globals),
+                    _ => false,
+                }
+            }
+            (Shape::Tuple(ts), Value::Variant(tag, items, _)) => {
+                tag.as_str() == shiki_syntax::TUPLE
+                    && items.len() == ts.len()
+                    && items
+                        .iter()
+                        .zip(ts)
+                        .all(|(item, t)| fits(item, *t, shapes, globals))
+            }
+            (Shape::List(t), Value::Array(Buffer::Values(vs), _)) => {
+                vs.first().is_none_or(|x| fits(x, *t, shapes, globals))
+            }
+            _ => false,
+        },
+    }
 }
 
 pub(super) enum CacheEntry {
@@ -462,17 +994,20 @@ struct Inline<'e> {
     returns: Vec<usize>,
     /// The loop snapshots live when the body started.
     snapshots: usize,
+    /// The address of the named function, to refuse recursion.
+    function: Option<usize>,
 }
 
 /// The body that a call inlines.
 enum Callee<'e> {
     Closure(Vec<String>, &'e shiki_syntax::Closure, &'e super::Scope),
-    /// A named function, and the path of the function value that named it.
-    Function(Option<Vec<String>>, &'e shiki_syntax::Function),
+    /// A named function or method, and the path of the function value
+    /// that named it.
+    Function(Option<Vec<String>>, &'e crate::types::Signature<'e>),
 }
 
-// Closures inlined within one another: deeper calls use the evaluator.
-const INLINE_DEPTH: usize = 4;
+// Calls inlined within one another: deeper calls use the evaluator.
+const INLINE_DEPTH: usize = 8;
 
 struct Compiler<'e> {
     env: &'e Env,
@@ -490,17 +1025,32 @@ struct Compiler<'e> {
     guards: Vec<(Vec<String>, Guard)>,
     unbound: Vec<String>,
     returns: Vec<ReturnSite>,
-    /// The array registers of `for x in xs` snapshots in scope.
-    snapshots: Vec<usize>,
+    /// The array and value registers of `for x in xs` snapshots in scope.
+    snapshots: Vec<Reg>,
     inlines: Vec<Inline<'e>>,
     calls: usize,
-    // Array registers that only alias immutable values and are never written.
-    borrowed: Vec<usize>,
+    // Array and value registers that only alias immutable values and are
+    // never written, by whether they are value registers and their index.
+    borrowed: Vec<(bool, usize)>,
     loops: Vec<LoopCtx>,
     frame: Frame,
     dynamic_reject: bool,
     // Set when inlining a closure call failed (ADR 0090).
     uninlined: bool,
+    /// The shapes of value registers, `Never` first (ADR 0236).
+    shapes: Vec<Shape>,
+    tables: Tables,
+    /// Value registers that hold the result of an expression and nothing
+    /// else, so that it can be moved instead of copied.
+    temps: Vec<usize>,
+    /// Records captured whole rather than by their fields.
+    whole: Vec<String>,
+    /// Records found read both ways: compiled again, captured whole.
+    conflicts: Vec<String>,
+    /// Value registers of variables read as operands that an operation
+    /// reads only after the later operands: a later last use of the
+    /// variable copies it instead of moving it out from under them.
+    pending: Vec<usize>,
 }
 
 fn closure<'v>(env: &'v Env, path: &[String]) -> Option<&'v Value> {
@@ -549,11 +1099,16 @@ fn may_compile(value: &Value) -> bool {
 fn execute_template(
     tmpl: &Template,
     env: &mut Env,
+    globals: &Globals,
     depth: usize,
     poll: Poll,
 ) -> Option<Fallible<Outcome>> {
     // A call at the evaluator's depth limit must trap as it would there.
     if depth + tmpl.calls > MAX_DEPTH {
+        return None;
+    }
+    // Differentiated scalars in records keep their tape in the evaluator.
+    if !tmpl.init_vals.is_empty() && crate::autodiff::active() {
         return None;
     }
     for (path, guard) in &tmpl.guards {
@@ -574,6 +1129,7 @@ fn execute_template(
     let mut words = tmpl.init_words.clone();
     let mut arrays: Vec<Option<Arc<Packed>>> = vec![None; tmpl.num_arrays];
     let mut rows: Vec<Option<RowsReg>> = vec![None; tmpl.num_rows];
+    let mut vals = tmpl.init_vals.clone();
     let mut moved: Vec<(usize, &str, Reg)> = Vec::with_capacity(tmpl.captures.len());
     // Writable columns and record fields, with a scalar's value on entry.
     let mut columns: Vec<(usize, &str, &str, Reg, u64)> = vec![];
@@ -586,10 +1142,11 @@ fn execute_template(
                 }
                 let value = column(owner, field)?;
                 // Only packed columns: an element store keeps the length.
-                // A record field may also be a scalar, or rows only read.
+                // A record field may also be a scalar, a value or rows
+                // only read.
                 let record = matches!(owner, Value::Record(..));
                 if !matches!(value, Value::Array(Buffer::Packed(_), 1))
-                    && !(record && matches!(reg.ty, Scalar(_) | Rows(_)))
+                    && !(record && matches!(reg.ty, Scalar(_) | Rows(_) | Val(_)))
                 {
                     return None;
                 }
@@ -622,6 +1179,16 @@ fn execute_template(
             }
             Source::Constant(_, value) => (value, false),
         };
+        if let Val(_) = reg.ty {
+            if !fits(value, reg.ty, &tmpl.shapes, globals) {
+                return None;
+            }
+            // A writable value is moved in below, an immutable one shared.
+            if !writable {
+                vals[reg.id] = value.clone();
+            }
+            continue;
+        }
         let ty = kind_of(value)?;
         match (reg.ty, ty) {
             (Array(k), Array(actual)) if k == actual => {
@@ -649,28 +1216,50 @@ fn execute_template(
     // Move (don't clone) writable arrays into registers: a uniquely held
     // array must stay unique. Restore every binding on errors too, for outer defers.
     for &(scope, name, reg) in &moved {
-        if let Array(k) = reg.ty {
-            let value = env[scope].get_mut(name).unwrap();
-            let packed = match std::mem::replace(value, UNIT) {
-                Value::Array(Buffer::Packed(xs), 1) => xs,
-                Value::Array(Buffer::Values(vs), 1) if vs.is_empty() => Arc::new(Packed::empty(k)),
-                _ => unreachable!(),
-            };
-            arrays[reg.id] = Some(packed);
+        match reg.ty {
+            Array(k) => {
+                let value = env[scope].get_mut(name).unwrap();
+                let packed = match std::mem::replace(value, UNIT) {
+                    Value::Array(Buffer::Packed(xs), 1) => xs,
+                    Value::Array(Buffer::Values(vs), 1) if vs.is_empty() => {
+                        Arc::new(Packed::empty(k))
+                    }
+                    _ => unreachable!(),
+                };
+                arrays[reg.id] = Some(packed);
+            }
+            Val(_) => {
+                vals[reg.id] = std::mem::replace(env[scope].get_mut(name).unwrap(), UNIT);
+            }
+            _ => {}
         }
     }
     // A writable column leaves its Soa or record for the loop. The owner is
     // unshared first, so a snapshot of it keeps the old column.
     for &(scope, name, field, reg, _) in &columns {
-        if let Array(_) = reg.ty {
-            let slot = column_slot(env, scope, name, field);
-            let Value::Array(Buffer::Packed(xs), 1) = std::mem::replace(slot, UNIT) else {
-                unreachable!()
-            };
-            arrays[reg.id] = Some(xs);
+        match reg.ty {
+            Array(_) => {
+                let slot = column_slot(env, scope, name, field);
+                let Value::Array(Buffer::Packed(xs), 1) = std::mem::replace(slot, UNIT) else {
+                    unreachable!()
+                };
+                arrays[reg.id] = Some(xs);
+            }
+            Val(_) => {
+                vals[reg.id] = std::mem::replace(column_slot(env, scope, name, field), UNIT);
+            }
+            _ => {}
         }
     }
-    let result = execute_ops(&tmpl.code, &mut words, &mut arrays, &rows, poll);
+    let result = execute_ops(
+        &tmpl.code,
+        &mut words,
+        &mut arrays,
+        &rows,
+        &mut vals,
+        &tmpl.tables,
+        poll,
+    );
     // The locals a `return` sees, before the arrays go back to their bindings.
     let result = result.map(|exit| match exit {
         None => Outcome::Done,
@@ -688,6 +1277,7 @@ fn execute_template(
                             }
                             _ => Value::Array(Buffer::Values(Arc::new(Vec::new())), 1),
                         },
+                        Val(_) => vals[reg.id].clone(),
                         EmptyArray | Rows(_) => unreachable!("checked local register"),
                     };
                     (name.clone(), value)
@@ -701,6 +1291,9 @@ fn execute_template(
             Array(_) => {
                 let packed = arrays[reg.id].take().unwrap();
                 *column_slot(env, scope, name, field) = Value::Array(Buffer::Packed(packed), 1);
+            }
+            Val(_) => {
+                *column_slot(env, scope, name, field) = std::mem::replace(&mut vals[reg.id], UNIT);
             }
             // A field the loop did not change keeps its record unshared.
             Scalar(k) if words[reg.id] != word => {
@@ -722,6 +1315,7 @@ fn execute_template(
                 }
                 EmptyArray | Rows(_) => {}
                 Scalar(k) => *slot = k.value(words[reg.id]),
+                Val(_) => *slot = std::mem::replace(&mut vals[reg.id], UNIT),
             }
         }
     }
@@ -751,7 +1345,7 @@ pub(super) fn run(
             CacheEntry::Reject => return None,
             CacheEntry::Compiled(tmpls, failures) => {
                 for tmpl in tmpls.iter() {
-                    if let Some(res) = execute_template(tmpl, env, depth, poll) {
+                    if let Some(res) = execute_template(tmpl, env, globals, depth, poll) {
                         return Some(res);
                     }
                 }
@@ -771,75 +1365,46 @@ pub(super) fn run(
     }
     #[cfg(test)]
     tests::COMPILES.with(|c| c.set(c.get() + 1));
-    let mut compiler = Compiler {
-        env,
-        globals,
-        literals: &globals.literals,
-        constant_arrays: &globals.constant_arrays,
-        constants,
-        functions: options.functions,
-        locals: vec![],
-        captures: vec![],
-        guards: vec![],
-        unbound: vec![],
-        returns: vec![],
-        snapshots: vec![],
-        inlines: vec![],
-        calls: 0,
-        borrowed: vec![],
-        loops: vec![],
-        frame: Frame::default(),
-        dynamic_reject: false,
-        uninlined: false,
-    };
-    if compiler.statement_expr(expr).is_none() {
-        let (tries, failures) = match cache.get_mut(&key) {
-            Some(CacheEntry::Compiled(_, failures)) => {
-                *failures = failures.saturating_add(1);
-                return None;
-            }
-            Some(CacheEntry::Reject) => return None,
-            Some(CacheEntry::Uninlined(n)) => (*n + 1, 0),
-            Some(CacheEntry::Backoff { failures, .. }) => (1, *failures),
-            None => (1, 0),
-        };
-        if !compiler.dynamic_reject || (compiler.uninlined && tries >= INLINE_RETRIES) {
-            cache.insert(key, CacheEntry::Reject);
-        } else if compiler.uninlined {
-            cache.insert(key, CacheEntry::Uninlined(tries));
-        } else {
-            // The first retry is at the next entry, then after 1, 3, 7, ...
-            let failures = failures.saturating_add(1);
-            let wait = (1u32 << (failures - 1).min(24)) - 1;
-            cache.insert(key, CacheEntry::Backoff { failures, wait });
-        }
-        return None;
+    let functions = options.functions;
+    let mut attempt = compile(expr, env, globals, constants, functions, vec![]);
+    // A record read whole and also by its fields is captured whole.
+    if let Err(failure) = &mut attempt
+        && !failure.conflicts.is_empty()
+    {
+        let whole = std::mem::take(&mut failure.conflicts);
+        attempt = compile(expr, env, globals, constants, functions, whole);
     }
+    let tmpl = match attempt {
+        Ok(tmpl) => tmpl,
+        Err(failure) => {
+            let (tries, failures) = match cache.get_mut(&key) {
+                Some(CacheEntry::Compiled(_, failures)) => {
+                    *failures = failures.saturating_add(1);
+                    return None;
+                }
+                Some(CacheEntry::Reject) => return None,
+                Some(CacheEntry::Uninlined(n)) => (*n + 1, 0),
+                Some(CacheEntry::Backoff { failures, .. }) => (1, *failures),
+                None => (1, 0),
+            };
+            if !failure.dynamic || (failure.uninlined && tries >= INLINE_RETRIES) {
+                cache.insert(key, CacheEntry::Reject);
+            } else if failure.uninlined {
+                cache.insert(key, CacheEntry::Uninlined(tries));
+            } else {
+                // The first retry is at the next entry, then after 1, 3, 7, ...
+                let failures = failures.saturating_add(1);
+                let wait = (1u32 << (failures - 1).min(24)) - 1;
+                cache.insert(key, CacheEntry::Backoff { failures, wait });
+            }
+            return None;
+        }
+    };
     #[cfg(test)]
     tests::TEMPLATES.with(|c| c.set(c.get() + 1));
-    let Compiler {
-        captures,
-        guards,
-        unbound,
-        returns,
-        calls,
-        frame,
-        ..
-    } = compiler;
-    let tmpl = Template {
-        code: frame.code,
-        init_words: frame.words,
-        num_arrays: frame.arrays.len(),
-        num_rows: frame.rows.len(),
-        captures,
-        guards,
-        unbound,
-        returns,
-        calls,
-    };
     // A fresh template fails only at the call depth limit. Keep the first
     // one for shallower calls, but never evict a working one for it.
-    let result = execute_template(&tmpl, env, depth, poll);
+    let result = execute_template(&tmpl, env, globals, depth, poll);
     match cache.get_mut(&key) {
         Some(CacheEntry::Compiled(tmpls, _)) => {
             if result.is_some() {
@@ -856,12 +1421,125 @@ pub(super) fn run(
     result
 }
 
+/// Why a loop nest did not compile.
+struct Failure {
+    dynamic: bool,
+    uninlined: bool,
+    conflicts: Vec<String>,
+}
+
+fn compile(
+    expr: &Expr,
+    env: &Env,
+    globals: &Globals,
+    constants: &mut crate::types::SpanMap<Value>,
+    functions: bool,
+    whole: Vec<String>,
+) -> Result<Template, Failure> {
+    let mut compiler = Compiler {
+        env,
+        globals,
+        literals: &globals.literals,
+        constant_arrays: &globals.constant_arrays,
+        constants,
+        functions,
+        locals: vec![],
+        captures: vec![],
+        guards: vec![],
+        unbound: vec![],
+        returns: vec![],
+        snapshots: vec![],
+        inlines: vec![],
+        calls: 0,
+        borrowed: vec![],
+        loops: vec![],
+        frame: Frame::default(),
+        dynamic_reject: false,
+        uninlined: false,
+        shapes: vec![Shape::Never],
+        tables: Tables::default(),
+        temps: vec![],
+        whole,
+        conflicts: vec![],
+        pending: vec![],
+    };
+    if compiler.statement_expr(expr).is_none() {
+        return Err(Failure {
+            dynamic: compiler.dynamic_reject,
+            uninlined: compiler.uninlined,
+            conflicts: compiler.conflicts,
+        });
+    }
+    let Compiler {
+        captures,
+        guards,
+        unbound,
+        returns,
+        calls,
+        frame,
+        shapes,
+        tables,
+        ..
+    } = compiler;
+    Ok(Template {
+        code: frame.code,
+        init_words: frame.words,
+        num_arrays: frame.arrays.len(),
+        num_rows: frame.rows.len(),
+        captures,
+        guards,
+        unbound,
+        returns,
+        calls,
+        init_vals: frame.vals,
+        shapes,
+        tables,
+    })
+}
+
 impl<'e> Compiler<'e> {
     fn emit(&mut self, op: Op) {
         self.frame.code.push(op);
     }
     fn pc(&self) -> usize {
         self.frame.code.len()
+    }
+    /// `xs[i].f` where `r` holds `xs[i]` just loaded: read the field of the
+    /// element in place instead.
+    fn load_field(&mut self, r: Reg, field: &str) -> Option<Option<Reg>> {
+        if !self.temp(r) {
+            return None;
+        }
+        let n = self.pc();
+        let at = match self.frame.code.as_slice() {
+            [.., Op::LoadV(Slot::Val(t), ..)] if *t as usize == r.id => n - 1,
+            [.., Op::LoadV(Slot::Val(t), s, ..), Op::ReleaseV(x)]
+                if *t as usize == r.id && x == s =>
+            {
+                n - 2
+            }
+            _ => return None,
+        };
+        if (at + 1..=n).any(|k| self.targeted(k)) {
+            return None;
+        }
+        let Op::LoadV(_, s, i, span) = self.frame.code[at] else {
+            unreachable!("matched load")
+        };
+        Some((|| {
+            let (ty, f) = self.field_step(r.ty, field)?;
+            let d = self.fresh(ty);
+            let slot = self.slot(d)?;
+            self.frame.code[at] = Op::LoadField(slot, s, i, f, span);
+            Some(d)
+        })())
+    }
+    /// Whether a branch or jump goes to `at`.
+    fn targeted(&self, at: usize) -> bool {
+        self.frame.code.iter().any(|op| match *op {
+            Op::Branch(_, _, target) | Op::Jump(target, _) => target == at,
+            _ => false,
+        })
     }
     fn patch(&mut self, at: usize) {
         let end = self.pc();
@@ -890,6 +1568,10 @@ impl<'e> Compiler<'e> {
                 self.frame.rows.push(k);
                 self.frame.rows.len() - 1
             }
+            Val(_) => {
+                self.frame.vals.push(UNIT);
+                self.frame.vals.len() - 1
+            }
         };
         Reg { ty, id }
     }
@@ -898,44 +1580,275 @@ impl<'e> Compiler<'e> {
         self.frame.words[r.id] = word;
         r
     }
+    /// The value type of a shape (ADR 0236).
+    fn shape(&mut self, shape: Shape) -> Type {
+        let id = match self.shapes.iter().position(|s| *s == shape) {
+            Some(id) => id,
+            None => {
+                self.shapes.push(shape);
+                self.shapes.len() - 1
+            }
+        };
+        Val(id as u32)
+    }
+    fn is_option(&self, ty: Type) -> bool {
+        matches!(ty, Val(id) if matches!(self.shapes[id as usize], Shape::Option(_)))
+    }
+    /// The type that holds values of both types: `None` is an option of
+    /// any payload.
+    fn join(&self, a: Type, b: Type) -> Option<Type> {
+        let none =
+            |t: Type| matches!(t, Val(id) if self.shapes[id as usize] == Shape::Option(Val(NEVER)));
+        if a == b || (none(b) && self.is_option(a)) {
+            Some(a)
+        } else if none(a) && self.is_option(b) {
+            Some(b)
+        } else {
+            None
+        }
+    }
+    fn slot(&mut self, r: Reg) -> Option<Slot> {
+        Some(match r.ty {
+            Scalar(k) => Slot::Word(k, r.id as u32),
+            Array(k) => Slot::Packed(k, r.id as u32),
+            Val(_) => Slot::Val(r.id as u32),
+            EmptyArray | Rows(_) => return self.type_reject(),
+        })
+    }
+    /// Whether a value register holds only the result of an expression,
+    /// which can be moved instead of copied.
+    fn temp(&self, r: Reg) -> bool {
+        matches!(r.ty, Val(_)) && self.temps.contains(&r.id)
+    }
+    /// A register for the result of an operation.
+    fn fresh(&mut self, ty: Type) -> Reg {
+        let r = self.reg(ty);
+        if let Val(_) = ty {
+            self.temps.push(r.id);
+        }
+        r
+    }
+    fn bind_local(&mut self, (name, r): (&'e str, Reg)) {
+        if let Val(_) = r.ty {
+            self.temps.retain(|&t| t != r.id);
+        }
+        self.locals.push((name, r));
+    }
+    /// Note an operand read before later ones (see `pending`).
+    fn hold(&mut self, r: Reg) {
+        if let Val(_) = r.ty
+            && !self.temp(r)
+        {
+            self.pending.push(r.id);
+        }
+    }
+    fn is_pending(&self, r: Reg) -> bool {
+        matches!(r.ty, Val(_)) && self.pending.contains(&r.id)
+    }
+    /// Drop a temporary value once read, so that what it shared is unique
+    /// again, as when the evaluator drops it.
+    fn done(&mut self, r: Reg) {
+        if self.temp(r) {
+            self.emit(Op::ReleaseV(r.id as u32));
+        }
+    }
+    /// End a local or snapshot.
+    fn release(&mut self, r: Reg) {
+        match r.ty {
+            Array(_) => self.emit(Op::Release(r.id)),
+            Val(_) => self.emit(Op::ReleaseV(r.id as u32)),
+            _ => {}
+        }
+    }
+    fn borrow(&mut self, r: Reg) {
+        self.borrowed.push((matches!(r.ty, Val(_)), r.id));
+    }
+    fn is_borrowed(&self, r: Reg) -> bool {
+        self.borrowed.contains(&(matches!(r.ty, Val(_)), r.id))
+    }
+    fn moves(&self, n: &Name) -> bool {
+        let moves = &self.globals.moves;
+        !moves.is_empty() && moves.contains(&n.span)
+    }
+    fn field_moves(&self, n: &Name) -> bool {
+        let moves = &self.globals.field_moves;
+        !moves.is_empty() && moves.contains(&n.span)
+    }
+    /// The register type of a declared type (ADR 0236).
+    fn ty_type(&mut self, ty: &crate::types::Ty) -> Option<Type> {
+        use crate::types::Ty;
+        let globals = self.globals;
+        Some(match ty {
+            Ty::Int => Scalar(Int),
+            Ty::F64 => Scalar(Float),
+            Ty::Bool => Scalar(Bool),
+            Ty::Char => Scalar(Kind::Char),
+            Ty::Array(inner) => match self.ty_type(inner)? {
+                Scalar(k) => Array(k),
+                t @ Val(_) => self.shape(Shape::List(t)),
+                _ => return None,
+            },
+            Ty::Option(inner) => {
+                let t = self.ty_type(inner)?;
+                self.shape(Shape::Option(t))
+            }
+            Ty::Named(n, items) if n == shiki_syntax::TUPLE => {
+                let ts = items
+                    .iter()
+                    .map(|t| self.ty_type(t))
+                    .collect::<Option<Vec<_>>>()?;
+                self.shape(Shape::Tuple(ts))
+            }
+            Ty::Named(n, args) if args.is_empty() && globals.records.contains_key(n) => {
+                self.shape(Shape::Record(n.clone()))
+            }
+            Ty::Named(n, args) if args.is_empty() && globals.enums.contains_key(n) => {
+                self.shape(Shape::Enum(n.clone()))
+            }
+            _ => return None,
+        })
+    }
+    /// The register type of a value the loop finds in the environment.
+    fn type_of(&mut self, value: &Value) -> Option<Type> {
+        if let Some(ty) = kind_of(value) {
+            return Some(ty);
+        }
+        let globals = self.globals;
+        Some(match value {
+            Value::Record(tag, ..) if globals.records.contains_key(tag.as_str()) => {
+                self.shape(Shape::Record(tag.as_str().to_owned()))
+            }
+            Value::Variant(tag, items, _) => {
+                if let Some(owner) = globals.variant_owner(tag.as_str()) {
+                    self.shape(Shape::Enum(owner.to_owned()))
+                } else if tag.as_str() == shiki_syntax::TUPLE {
+                    let ts = items
+                        .iter()
+                        .map(|x| self.part_type(x))
+                        .collect::<Option<Vec<_>>>()?;
+                    self.shape(Shape::Tuple(ts))
+                } else if tag.as_str() == "Some" && items.len() == 1 {
+                    let t = self.part_type(&items[0])?;
+                    self.shape(Shape::Option(t))
+                } else {
+                    return None;
+                }
+            }
+            Value::Array(Buffer::Values(vs), _) => match self.part_type(vs.first()?)? {
+                t @ Val(_) => self.shape(Shape::List(t)),
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+    fn part_type(&mut self, value: &Value) -> Option<Type> {
+        match self.type_of(value)? {
+            t @ (Scalar(_) | Array(_) | Val(_)) => Some(t),
+            _ => None,
+        }
+    }
+    /// The type of field `field` of records of the struct `record`.
+    fn field_type(&mut self, record: &str, field: &str) -> Option<Type> {
+        let ty = self.globals.records.get(record)?.get(field)?;
+        self.ty_type(ty)
+    }
+    /// A unit variant named where no binding has its name: a constant.
+    fn unit_variant(&mut self, name: &'e Name) -> Option<Reg> {
+        let tag = self.globals.constructors.get(&name.span)?;
+        let ty = match self.globals.variant_owner(tag.as_str()) {
+            Some(owner) => self.shape(Shape::Enum(owner.to_owned())),
+            None if tag.as_str() == "None" => self.shape(Shape::Option(Val(NEVER))),
+            None => return None,
+        };
+        let value = Value::Variant(tag.clone(), crate::value::no_fields(), 1);
+        self.unbind(&name.text);
+        let r = self.reg(ty);
+        self.frame.vals[r.id] = value;
+        self.borrow(r);
+        Some(r)
+    }
+    /// A name that must stay unbound in the environment for the template
+    /// to run, as it means a program item here.
+    fn unbind(&mut self, text: &str) {
+        if self.inlines.is_empty() && !self.unbound.iter().any(|n| n == text) {
+            self.unbound.push(text.to_owned());
+        }
+    }
+    /// Whether a name is bound where it is used: a local, a capture of an
+    /// inlined closure, or a binding of the environment.
+    fn bound(&self, text: &str) -> bool {
+        let barrier = self.inlines.last().map_or(0, |i| i.barrier);
+        if self.locals[barrier..].iter().any(|(n, _)| *n == text) {
+            return true;
+        }
+        match self.inlines.last() {
+            Some(inline) => inline.captures.is_some_and(|c| c.get(text).is_some()),
+            None => binding(self.env, text).is_some(),
+        }
+    }
+    /// Whether `base.f` reads a column or field of a binding of the
+    /// environment in place (ADR 0109, ADR 0229).
+    fn columnar(&self, name: &str) -> bool {
+        self.inlines.is_empty()
+            && !self.locals.iter().any(|(n, _)| *n == name)
+            && !self.whole.iter().any(|n| n == name)
+            && !self
+                .captures
+                .iter()
+                .any(|(s, _)| matches!(s, Source::Local(x, _) if x == name))
+            && matches!(
+                binding(self.env, name),
+                Some((_, Value::Soa(..) | Value::Record(..)))
+            )
+    }
     fn lookup(&mut self, name: &'e Name) -> Option<Reg> {
-        let name = name.text.as_str();
+        let text = name.text.as_str();
         let barrier = self.inlines.last().map_or(0, |i| i.barrier);
         if let Some((_, r)) = self.locals[barrier..]
             .iter()
             .rev()
-            .find(|(n, _)| *n == name)
+            .find(|(n, _)| *n == text)
         {
             return Some(*r);
         }
         // Inside an inlined closure every other name is one of its
         // captures; a named function has only its locals.
-        let (source, value, shared) = if let Some(inline) = self.inlines.last() {
-            let source = Source::Captured(inline.path.clone(), name.to_owned());
-            (source, inline.captures?.get(name)?, true)
-        } else {
-            let (scope, value) = self
-                .env
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(i, s)| s.get(name).map(|v| (i, v)))?;
-            let shared = matches!(self.env[scope], super::ScopeFrame::Shared(_));
-            (Source::Local(name.to_owned(), shared), value, shared)
+        let found = match self.inlines.last() {
+            Some(inline) => inline.captures.and_then(|c| c.get(text)).map(|value| {
+                let source = Source::Captured(inline.path.clone(), text.to_owned());
+                (source, value, true)
+            }),
+            None => binding(self.env, text).map(|(scope, value)| {
+                let shared = matches!(self.env[scope], super::ScopeFrame::Shared(_));
+                (Source::Local(text.to_owned(), shared), value, shared)
+            }),
+        };
+        let Some((source, value, shared)) = found else {
+            return self.unit_variant(name);
         };
         if let Some((_, r)) = self.captures.iter().find(|(s, _)| same(s, &source)) {
             return Some(*r);
         }
-        let Some(ty) = kind_of(value) else {
+        // A record read whole is not also read by its fields in place.
+        if matches!(value, Value::Record(..))
+            && self
+                .captures
+                .iter()
+                .any(|(s, _)| matches!(s, Source::Column(x, ..) if x == text))
+        {
+            self.conflicts.push(text.to_owned());
+            return None;
+        }
+        let Some(ty) = self.type_of(value) else {
             return self.type_reject();
         };
         let reg = match ty {
             Scalar(k) => self.constant(k, Kind::scalar(value)?.1),
             _ => self.reg(ty),
         };
-        // An immutable array is aliased and must never be written.
+        // An immutable array or value is shared and must never be written.
         if shared && !matches!(ty, Scalar(_)) {
-            self.borrowed.push(reg.id);
+            self.borrow(reg);
         }
         self.captures.push((source, reg));
         Some(reg)
@@ -961,7 +1874,7 @@ impl<'e> Compiler<'e> {
             return None;
         }
         let reg = self.reg(ty);
-        self.borrowed.push(reg.id);
+        self.borrow(reg);
         self.captures.push((Source::Constant(e.span, value), reg));
         Some(reg)
     }
@@ -1006,15 +1919,20 @@ impl<'e> Compiler<'e> {
             Some(value @ Value::Array(Buffer::Packed(_), 1)) => kind_of(value)?,
             Some(value) if record => match kind_of(value) {
                 Some(ty @ (Scalar(_) | Rows(_))) => ty,
-                _ if may_compile(value) => return self.type_reject(),
-                // A field of another type never compiles.
-                _ => return None,
+                // A record, variant or array of them (ADR 0236).
+                _ => match self.field_type(owner_tag(owner), &field.text) {
+                    Some(ty @ Val(_)) if fits(value, ty, &self.shapes, self.globals) => ty,
+                    Some(Val(_)) => return self.type_reject(),
+                    _ if may_compile(value) => return self.type_reject(),
+                    // A field of another type never compiles.
+                    _ => return None,
+                },
             },
             _ => return self.type_reject(),
         };
         let reg = self.reg(ty);
         if shared && !matches!(ty, Scalar(_)) {
-            self.borrowed.push(reg.id);
+            self.borrow(reg);
         }
         self.captures.push((source, reg));
         Some(reg)
@@ -1036,7 +1954,7 @@ impl<'e> Compiler<'e> {
         if matches!(r.ty, Rows(_)) {
             return None;
         }
-        if !matches!(r.ty, Scalar(_)) && self.borrowed.contains(&r.id) {
+        if !matches!(r.ty, Scalar(_)) && self.is_borrowed(r) {
             return self.type_reject();
         }
         Some(())
@@ -1104,42 +2022,71 @@ impl<'e> Compiler<'e> {
     }
     /// A named function whose call can run inlined: a plain synchronous
     /// body without contracts that run (ADR 0224).
-    fn function(&self, name: &str) -> Option<&'e shiki_syntax::Function> {
-        if !self.functions {
-            return None;
-        }
+    fn function(&self, name: &str) -> Option<&'e crate::types::Signature<'e>> {
         let globals = self.globals;
-        let f = globals.functions.get(name)?.function;
+        let sig = globals.functions.get(name)?;
+        self.inlinable(sig.function).then_some(sig)
+    }
+    fn inlinable(&self, f: &shiki_syntax::Function) -> bool {
+        let globals = self.globals;
         let ghost = |e: &Expr| globals.ghost_clause(e);
-        (!f.asynchronous
+        self.functions
+            && !f.asynchronous
             && !f.extern_c
             && !f.generator
             && !f.ghost
             && f.requires.iter().all(ghost)
             && f.ensures.iter().all(ghost)
-            && f.decreases.as_ref().is_none_or(ghost))
-        .then_some(f)
+            && f.decreases.as_ref().is_none_or(ghost)
+    }
+    /// The source method `op` of values of `owner`, as `Vm::user_method`
+    /// finds it, if its call can run inlined (ADR 0236).
+    fn method_sig(&self, owner: &str, op: &str) -> Option<&'e crate::types::Signature<'e>> {
+        let methods = &self.globals.methods;
+        let sig = methods
+            .get(owner)
+            .and_then(|m| m.get(op))
+            .or_else(|| methods.get("*").and_then(|m| m.get(op)))?;
+        self.inlinable(sig.function).then_some(sig)
     }
     /// Inline a call. Arguments are evaluated in order in the caller's
     /// scope; the body sees only its parameters and a closure's captures.
     fn inline(&mut self, name: &'e Name, args: &'e [Expr]) -> Option<Reg> {
         let callee = self.callee(name)?;
-        let (params, body): (Vec<&'e str>, &'e Expr) = match &callee {
+        let mark = self.pending.len();
+        let mut regs = Vec::with_capacity(args.len());
+        for arg in args {
+            let r = self.expr(arg)?;
+            self.hold(r);
+            regs.push(r);
+        }
+        self.pending.truncate(mark);
+        self.inline_body(callee, regs)
+    }
+    fn inline_body(&mut self, callee: Callee<'e>, regs: Vec<Reg>) -> Option<Reg> {
+        let (params, body, sig): (Vec<&'e str>, &'e Expr, _) = match &callee {
             Callee::Closure(_, c, _) => (
                 c.params.iter().map(|(p, _)| p.text.as_str()).collect(),
                 &c.body,
+                None,
             ),
-            Callee::Function(_, f) => (
-                f.params.iter().map(|(p, _)| p.text.as_str()).collect(),
-                &f.body,
+            Callee::Function(_, sig) => (
+                sig.function
+                    .params
+                    .iter()
+                    .map(|(p, _)| p.text.as_str())
+                    .collect(),
+                &sig.function.body,
+                Some(*sig),
             ),
         };
-        if params.len() != args.len() {
+        if params.len() != regs.len() {
             return None;
         }
-        let mut regs = Vec::with_capacity(args.len());
-        for arg in args {
-            regs.push(self.expr(arg)?);
+        // A recursive call would be inlined forever.
+        let function = sig.map(|s| std::ptr::from_ref(s.function) as usize);
+        if function.is_some() && self.inlines.iter().any(|i| i.function == function) {
+            return None;
         }
         let (path, captures, closure) = match callee {
             Callee::Closure(path, c, captures) => {
@@ -1150,9 +2097,9 @@ impl<'e> Compiler<'e> {
                 }
                 (path, Some(captures), true)
             }
-            Callee::Function(path, f) => {
+            Callee::Function(path, sig) => {
                 if let Some(path) = &path {
-                    let guard = (path.clone(), Guard::Named(f.name.text.clone()));
+                    let guard = (path.clone(), Guard::Named(sig.function.name.text.clone()));
                     if !self.guards.contains(&guard) {
                         self.guards.push(guard);
                     }
@@ -1161,19 +2108,39 @@ impl<'e> Compiler<'e> {
             }
         };
         // Parameters are immutable (a `mut` one is rebound in the body), so
-        // they share the argument registers.
+        // scalars share the argument registers. A value parameter owns its
+        // value, as the body may move it: a copy unless the argument is a
+        // temporary (ADR 0236).
         let barrier = self.locals.len();
+        let mut owned = vec![];
         for (p, r) in params.into_iter().zip(regs) {
-            self.locals.push((p, r));
+            let r = if matches!(r.ty, Val(_)) && !self.temp(r) {
+                let d = self.reg(r.ty);
+                self.emit(Op::CopyV(d.id as u32, r.id as u32));
+                d
+            } else {
+                r
+            };
+            if let Val(_) = r.ty {
+                owned.push(r);
+            }
+            self.bind_local((p, r));
         }
+        // A declared value result has its register from the start, so that
+        // a `return None` has the type of the option.
+        let result = match sig.and_then(|s| self.ty_type(&s.result)) {
+            Some(ty @ Val(_)) => Some(self.fresh(ty)),
+            _ => None,
+        };
         self.inlines.push(Inline {
             path,
             captures,
             barrier,
             body: self.locals.len(),
-            result: None,
+            result,
             returns: vec![],
             snapshots: self.snapshots.len(),
+            function,
         });
         self.calls = self.calls.max(self.inlines.len());
         let loops = std::mem::take(&mut self.loops);
@@ -1183,7 +2150,7 @@ impl<'e> Compiler<'e> {
         // A `return` in the body writes the result register and jumps to
         // the end, where the tail's value joins it.
         let result = match (value, inline.result) {
-            (Some(r), Some(d)) => self.assign(d, r).map(|()| d),
+            (Some(r), Some(d)) => self.assign_move(d, r).map(|()| d),
             (value, None) => value,
             (None, Some(_)) => None,
         };
@@ -1196,7 +2163,13 @@ impl<'e> Compiler<'e> {
             self.uninlined = true;
         }
         self.locals.truncate(barrier);
-        result
+        let result = result?;
+        for r in owned {
+            if r.id != result.id || !matches!(result.ty, Val(_)) {
+                self.release(r);
+            }
+        }
+        Some(result)
     }
     /// The body of an inlined closure. Its statements may assign only the
     /// closure's own locals, so they run in order like a function body.
@@ -1223,13 +2196,11 @@ impl<'e> Compiler<'e> {
         } else {
             self.value(tail)?
         };
-        let d = self.reg(r.ty);
-        self.assign(d, r)?;
+        let d = self.fresh(r.ty);
+        self.assign_move(d, r)?;
         while self.locals.len() > depth {
             let (_, r) = self.locals.pop().unwrap();
-            if matches!(r.ty, Type::Array(_)) {
-                self.emit(Op::Release(r.id));
-            }
+            self.release(r);
         }
         Some(d)
     }
@@ -1238,12 +2209,22 @@ impl<'e> Compiler<'e> {
         None
     }
     fn assign(&mut self, d: Reg, s: Reg) -> Option<()> {
-        if d.ty != s.ty || d.ty == EmptyArray {
+        self.copy(d, s, false)
+    }
+    /// An assignment that moves a temporary value instead of copying it.
+    fn assign_move(&mut self, d: Reg, s: Reg) -> Option<()> {
+        self.copy(d, s, true)
+    }
+    fn copy(&mut self, d: Reg, s: Reg, moves: bool) -> Option<()> {
+        if d.ty == EmptyArray || self.join(d.ty, s.ty) != Some(d.ty) {
             return self.type_reject();
         }
         self.emit(match d.ty {
             Scalar(_) => Op::Copy(d.id, s.id),
             Array(_) => Op::Alias(d.id, s.id),
+            Val(_) if d.id == s.id => return Some(()),
+            Val(_) if moves && self.temp(s) => Op::TakeV(d.id as u32, s.id as u32),
+            Val(_) => Op::CopyV(d.id as u32, s.id as u32),
             // Rows are read in place through their binding only.
             Rows(_) => return None,
             EmptyArray => unreachable!(),
@@ -1252,6 +2233,10 @@ impl<'e> Compiler<'e> {
     }
     fn snapshot(&mut self, e: &'e Expr) -> Option<Reg> {
         let s = self.expr(e)?;
+        // A temporary value is owned already.
+        if self.temp(s) {
+            return Some(s);
+        }
         let d = self.reg(s.ty);
         self.assign(d, s)?;
         Some(d)
@@ -1259,6 +2244,15 @@ impl<'e> Compiler<'e> {
     fn load(&mut self, a: Reg, i: Reg, span: Span) -> Option<Reg> {
         if i.ty != Scalar(Int) {
             return self.type_reject();
+        }
+        if let Val(id) = a.ty {
+            let Shape::List(t) = self.shapes[id as usize] else {
+                return self.type_reject();
+            };
+            let d = self.fresh(t);
+            let slot = self.slot(d)?;
+            self.emit(Op::LoadV(slot, a.id as u32, i.id as u32, span));
+            return Some(d);
         }
         if let Rows(k) = a.ty {
             let d = self.reg(Array(k));
@@ -1286,31 +2280,44 @@ impl<'e> Compiler<'e> {
     fn release_since(&mut self, depth: usize) {
         for i in (depth..self.locals.len()).rev() {
             let r = self.locals[i].1;
-            if matches!(r.ty, Type::Array(_)) {
-                self.frame.code.push(Op::Release(r.id));
-            }
+            self.release(r);
         }
     }
     fn statement(&mut self, stmt: &'e Statement) -> Option<()> {
         match stmt {
             Statement::Let { name, value, .. } => {
                 if name.text == "_" {
-                    self.expr(value)?;
+                    let r = self.expr(value)?;
+                    self.done(r);
                 } else {
                     let r = self.snapshot(value)?;
-                    self.locals.push((&name.text, r));
+                    self.bind_local((&name.text, r));
                 }
             }
             // A plain pattern, such as the binding of a `mut` parameter.
             Statement::Bind(pattern, _, value) => match &pattern.kind {
                 PatKind::Bind(name) => {
                     let r = self.snapshot(value)?;
-                    self.locals.push((&name.text, r));
+                    self.bind_local((&name.text, r));
                 }
                 PatKind::Wild => {
-                    self.expr(value)?;
+                    let r = self.expr(value)?;
+                    self.done(r);
                 }
-                _ => return None,
+                // A tuple or record taken apart: its parts are copied, then
+                // the whole is dropped (ADR 0225, ADR 0236).
+                _ => {
+                    let r = self.expr(value)?;
+                    if !matches!(r.ty, Val(_)) {
+                        return self.type_reject();
+                    }
+                    let mut next = vec![];
+                    self.val_pattern(pattern, r, &mut next)?;
+                    if !next.is_empty() {
+                        return None;
+                    }
+                    self.done(r);
+                }
             },
             Statement::Assign(n, path, op, rhs)
                 if op == "="
@@ -1323,6 +2330,18 @@ impl<'e> Compiler<'e> {
                 let d = self.lookup(n)?;
                 self.writable(d)?;
                 let item = self.expr(&args[0])?;
+                if let Val(id) = d.ty {
+                    let Shape::List(t) = self.shapes[id as usize] else {
+                        return self.type_reject();
+                    };
+                    if self.join(t, item.ty) != Some(t) {
+                        return self.type_reject();
+                    }
+                    let slot = self.slot(item)?;
+                    let take = self.temp(item);
+                    self.emit(Op::PushV(d.id as u32, slot, take, rhs.span));
+                    return Some(());
+                }
                 let Scalar(item_k) = item.ty else {
                     return self.type_reject();
                 };
@@ -1348,6 +2367,9 @@ impl<'e> Compiler<'e> {
                 self.emit(Op::Push(d.id, item.id));
             }
             Statement::Assign(n, path, op, rhs) => {
+                if let Some((root, rest)) = self.place_root(n, path)? {
+                    return self.assign_value(root, rest, n, op, rhs);
+                }
                 // Nested places use the ordinary evaluator, except an
                 // element of a Soa column (ADR 0109) and a numeric field of
                 // a record or an element of its array field (ADR 0229).
@@ -1385,11 +2407,515 @@ impl<'e> Compiler<'e> {
         }
         Some(())
     }
+    /// The value register an assignment to `n` with `path` writes, and
+    /// the rest of the path in it, when `n` or the field it starts with
+    /// holds a value (ADR 0236).
+    #[allow(clippy::type_complexity)]
+    fn place_root(&mut self, n: &'e Name, path: &'e [Place]) -> Option<Option<(Reg, &'e [Place])>> {
+        let text = n.text.as_str();
+        let barrier = self.inlines.last().map_or(0, |i| i.barrier);
+        if let Some((_, r)) = self.locals[barrier..]
+            .iter()
+            .rev()
+            .find(|(x, _)| *x == text)
+        {
+            return Some(matches!(r.ty, Val(_)).then_some((*r, path)));
+        }
+        if self.columnar(text) {
+            let (Some((_, owner @ Value::Record(..))), [Place::Field(f), rest @ ..]) =
+                (binding(self.env, text), path)
+            else {
+                return Some(None);
+            };
+            if !matches!(self.field_type(owner_tag(owner), &f.text), Some(Val(_))) {
+                return Some(None);
+            }
+            let c = self.column(n, f)?;
+            return Some(Some((c, rest)));
+        }
+        let r = self.lookup(n)?;
+        Some(matches!(r.ty, Val(_)).then_some((r, path)))
+    }
+    /// The type of field `field` of values of type `ty` and the index of
+    /// its name in the table.
+    fn field_step(&mut self, ty: Type, field: &str) -> Option<(Type, u32)> {
+        let Val(id) = ty else {
+            return self.type_reject();
+        };
+        let (ty, slot, names) = match self.shapes[id as usize].clone() {
+            Shape::Record(record) => {
+                let fields = self.globals.records.get(&record)?;
+                let slot = fields.keys().filter(|k| k.as_str() < field).count();
+                let names = self
+                    .globals
+                    .record_layouts
+                    .values()
+                    .find(|l| l.name.as_str() == record)
+                    .map(|l| Arc::clone(&l.names));
+                (self.field_type(&record, field)?, slot, names)
+            }
+            Shape::Tuple(ts) => {
+                let k: usize = field.parse().ok()?;
+                (*ts.get(k)?, k, None)
+            }
+            _ => return None,
+        };
+        let fields = &mut self.tables.fields;
+        let same = |f: &FieldRef| {
+            f.name == field
+                && f.slot == slot
+                && match (&f.names, &names) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (a, b) => a.is_none() && b.is_none(),
+                }
+        };
+        let index = match fields.iter().position(same) {
+            Some(index) => index,
+            None => {
+                fields.push(FieldRef {
+                    name: field.to_owned(),
+                    slot,
+                    names,
+                });
+                fields.len() - 1
+            }
+        };
+        Some((ty, index as u32))
+    }
+    fn field(&mut self, base: Reg, field: &str, access: Access) -> Option<Reg> {
+        let (ty, f) = self.field_step(base.ty, field)?;
+        let d = self.fresh(ty);
+        let slot = self.slot(d)?;
+        self.emit(Op::Field(slot, base.id as u32, f, access));
+        Some(d)
+    }
+    /// An assignment to a value register or a place in it, in the
+    /// evaluator's order: each index is checked once evaluated, then the
+    /// old value is read, then the right-hand side runs (ADR 0236).
+    fn assign_value(
+        &mut self,
+        root: Reg,
+        path: &'e [Place],
+        n: &'e Name,
+        op: &str,
+        rhs: &'e Expr,
+    ) -> Option<()> {
+        self.writable(root)?;
+        let op = self.globals.assignment_op(n, op);
+        if path.is_empty() {
+            if op != "=" {
+                return None;
+            }
+            let r = self.expr(rhs)?;
+            return self.assign_move(root, r);
+        }
+        if path.len() > PLACE_STEPS {
+            return None;
+        }
+        // `x.f = x.f.push(v)` updates the array in place (ADR 0105).
+        let update = if op == "=" {
+            super::place_mutate(n, path, rhs)
+        } else {
+            None
+        };
+        if let [Place::Index(e)] = path
+            && op == "="
+            && update.is_none()
+        {
+            let Val(id) = root.ty else {
+                return self.type_reject();
+            };
+            let Shape::List(t) = self.shapes[id as usize] else {
+                return self.type_reject();
+            };
+            let i = self.expr(e)?;
+            if i.ty != Scalar(Int) {
+                return self.type_reject();
+            }
+            self.emit(Op::CheckV(root.id as u32, i.id as u32, e.span));
+            let r = self.expr(rhs)?;
+            if self.join(t, r.ty) != Some(t) {
+                return self.type_reject();
+            }
+            let slot = self.slot(r)?;
+            let take = self.temp(r);
+            self.emit(Op::StoreV(root.id as u32, i.id as u32, slot, take, e.span));
+            return Some(());
+        }
+        // A scalar field of a record: read and written in place.
+        if let [Place::Field(f)] = path
+            && update.is_none()
+            && let Val(id) = root.ty
+            && let Shape::Record(_) = self.shapes[id as usize]
+        {
+            let (ty, f) = self.field_step(root.ty, &f.text)?;
+            if let Scalar(_) = ty {
+                let old = if op == "=" {
+                    None
+                } else {
+                    let d = self.reg(ty);
+                    let slot = self.slot(d)?;
+                    self.emit(Op::Field(slot, root.id as u32, f, Access::Copy));
+                    Some(d)
+                };
+                let r = self.expr(rhs)?;
+                let value = match old {
+                    Some(old) => self.binary(&op[..1], old, r, n.span)?,
+                    None => r,
+                };
+                if value.ty != ty {
+                    return self.type_reject();
+                }
+                let slot = self.slot(value)?;
+                self.emit(Op::SetField(root.id as u32, f, slot));
+                return Some(());
+            }
+        }
+        let place = self.tables.places.len();
+        self.tables.places.push(vec![]);
+        let mut ty = root.ty;
+        for step in path {
+            match step {
+                Place::Field(f) => {
+                    let (t, f) = self.field_step(ty, &f.text)?;
+                    self.tables.places[place].push(PStep::Field(f));
+                    ty = t;
+                }
+                Place::Index(e) => {
+                    let element = match ty {
+                        Array(k) => Scalar(k),
+                        Val(id) => match self.shapes[id as usize] {
+                            Shape::List(t) => t,
+                            _ => return self.type_reject(),
+                        },
+                        _ => return self.type_reject(),
+                    };
+                    let i = self.expr(e)?;
+                    if i.ty != Scalar(Int) {
+                        return self.type_reject();
+                    }
+                    let steps = &mut self.tables.places[place];
+                    steps.push(PStep::Index(i.id as u32, e.span));
+                    let len = steps.len() as u32;
+                    self.emit(Op::CheckPlace(root.id as u32, place as u32, len));
+                    ty = element;
+                }
+            }
+        }
+        let place = place as u32;
+        if let Some((update, args)) = update {
+            let ("push", [arg]) = (update, args) else {
+                return None;
+            };
+            let item = self.expr(arg)?;
+            let fits = match ty {
+                Array(k) => item.ty == Scalar(k),
+                Val(id) => match self.shapes[id as usize] {
+                    Shape::List(t) => self.join(t, item.ty) == Some(t),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !fits {
+                return self.type_reject();
+            }
+            let slot = self.slot(item)?;
+            let take = self.temp(item);
+            self.emit(Op::PushPlace(root.id as u32, place, slot, take, rhs.span));
+            return Some(());
+        }
+        let old = if op == "=" {
+            None
+        } else {
+            let Scalar(_) = ty else {
+                return self.type_reject();
+            };
+            let d = self.reg(ty);
+            let slot = self.slot(d)?;
+            self.emit(Op::ReadPlace(slot, root.id as u32, place));
+            Some(d)
+        };
+        let r = self.expr(rhs)?;
+        let value = match old {
+            Some(old) => self.binary(&op[..1], old, r, n.span)?,
+            None => r,
+        };
+        if self.join(ty, value.ty) != Some(ty) {
+            return self.type_reject();
+        }
+        let slot = self.slot(value)?;
+        let take = self.temp(value);
+        self.emit(Op::WritePlace(root.id as u32, place, slot, take, n.span));
+        Some(())
+    }
+    /// The tests and bindings of a pattern on a register: each test that
+    /// fails jumps to one of `next`, to be patched to the next arm. Parts
+    /// of a value are copied into registers as `matches_pattern` copies
+    /// them (ADR 0236).
+    fn val_pattern(
+        &mut self,
+        p: &'e shiki_syntax::Pattern,
+        r: Reg,
+        next: &mut Vec<usize>,
+    ) -> Option<()> {
+        let Val(id) = r.ty else {
+            if let PatKind::Wild = p.kind {
+                return Some(());
+            }
+            if let (PatKind::Bind(n), Array(_)) = (&p.kind, r.ty) {
+                let d = self.reg(r.ty);
+                self.assign(d, r)?;
+                self.bind_local((&n.text, d));
+                return Some(());
+            }
+            let Scalar(kind) = r.ty else {
+                return self.type_reject();
+            };
+            if let Some(test) = self.pattern(p, r, kind)? {
+                next.push(self.pc());
+                self.emit(Op::Branch(test.id, false, 0));
+            }
+            return Some(());
+        };
+        match &p.kind {
+            PatKind::Wild => {}
+            PatKind::Bind(n) => {
+                if n.text != "_" {
+                    let d = self.reg(r.ty);
+                    self.assign(d, r)?;
+                    self.bind_local((&n.text, d));
+                }
+            }
+            PatKind::At(n, inner) => {
+                self.val_pattern(inner, r, next)?;
+                let d = self.reg(r.ty);
+                self.assign(d, r)?;
+                self.bind_local((&n.text, d));
+            }
+            PatKind::Variant(name, parts) => {
+                let tag = crate::types::tag(&name.text);
+                let globals = self.globals;
+                let types: Vec<Option<&crate::types::Ty>> = match self.shapes[id as usize].clone() {
+                    Shape::Tuple(ts) => {
+                        if tag != shiki_syntax::TUPLE || parts.len() != ts.len() {
+                            return None;
+                        }
+                        for (k, (part, t)) in parts.iter().zip(ts).enumerate() {
+                            self.part(part, t, r, k, next)?;
+                        }
+                        return Some(());
+                    }
+                    Shape::Enum(owner) => {
+                        let (actual, payload) = globals.variants.get(tag)?;
+                        if *actual != owner || payload.len() != parts.len() {
+                            return None;
+                        }
+                        payload.iter().map(Some).collect()
+                    }
+                    Shape::Option(t) => {
+                        if globals.variant_owner(tag).is_some() {
+                            return None;
+                        }
+                        match (tag, parts.len()) {
+                            ("Some", 1) => {
+                                self.test_tag(r, tag, next);
+                                return self.part(&parts[0], t, r, 0, next);
+                            }
+                            ("None", 0) => vec![],
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                };
+                self.test_tag(r, tag, next);
+                for (k, (part, ty)) in parts.iter().zip(types).enumerate() {
+                    if matches!(&part.kind, PatKind::Wild) {
+                        continue;
+                    }
+                    let t = self.ty_type(ty?)?;
+                    self.part(part, t, r, k, next)?;
+                }
+            }
+            PatKind::Struct(_, fields, _) => {
+                for (name, part) in fields {
+                    if matches!(part.kind, PatKind::Wild) {
+                        continue;
+                    }
+                    let d = self.field(r, &name.text, Access::Copy)?;
+                    self.temps.retain(|&t| t != d.id);
+                    self.val_pattern(part, d, next)?;
+                }
+            }
+            // Alternatives that bind nothing: the first that matches.
+            PatKind::Or(alternatives) => {
+                if alternatives.iter().any(|a| !a.bindings().is_empty()) {
+                    return None;
+                }
+                let mut matched = vec![];
+                let (last, rest) = alternatives.split_last()?;
+                for alternative in rest {
+                    let mut fail = vec![];
+                    self.val_pattern(alternative, r, &mut fail)?;
+                    matched.push(self.pc());
+                    self.emit(Op::Jump(0, p.span));
+                    for at in fail {
+                        self.patch(at);
+                    }
+                }
+                self.val_pattern(last, r, next)?;
+                for at in matched {
+                    self.patch(at);
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+    fn test_tag(&mut self, r: Reg, tag: &str, next: &mut Vec<usize>) {
+        let tags = &mut self.tables.tags;
+        let index = match tags.iter().position(|t| t == tag) {
+            Some(index) => index,
+            None => {
+                tags.push(tag.to_owned());
+                tags.len() - 1
+            }
+        };
+        let test = self.reg(Scalar(Bool));
+        self.emit(Op::TagIs(test.id as u32, r.id as u32, index as u32));
+        next.push(self.pc());
+        self.emit(Op::Branch(test.id, false, 0));
+    }
+    /// Part `k` of a variant or tuple in `r`, of type `ty`, matched by `p`.
+    fn part(
+        &mut self,
+        p: &'e shiki_syntax::Pattern,
+        ty: Type,
+        r: Reg,
+        k: usize,
+        next: &mut Vec<usize>,
+    ) -> Option<()> {
+        match &p.kind {
+            PatKind::Wild => Some(()),
+            PatKind::Bind(n) if n.text == "_" => Some(()),
+            PatKind::Bind(n) => {
+                let d = self.reg(ty);
+                let slot = self.slot(d)?;
+                self.emit(Op::Payload(slot, r.id as u32, k as u32));
+                self.bind_local((&n.text, d));
+                Some(())
+            }
+            _ => {
+                let d = self.reg(ty);
+                let slot = self.slot(d)?;
+                self.emit(Op::Payload(slot, r.id as u32, k as u32));
+                self.val_pattern(p, d, next)
+            }
+        }
+    }
     fn statement_expr(&mut self, e: &'e Expr) -> Option<()> {
         if self.rewritten(e) {
             return None;
         }
         stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || self.control(e))
+    }
+    /// `p.f[i].g`: a chain of fields and elements of a local value, read
+    /// without copying the values on the way (ADR 0236). Each index is
+    /// evaluated, then checked, in the evaluator's order. `None` where the
+    /// chain does not qualify: the root is moved, not a value, or an index
+    /// could change it.
+    fn path_read(&mut self, e: &'e Expr) -> Option<Option<Reg>> {
+        use ExprKind::*;
+        enum Link<'e> {
+            Field(&'e str),
+            Index(&'e Expr),
+        }
+        let mut links = vec![];
+        let mut at = e;
+        let name = loop {
+            if self.rewritten(at) {
+                return None;
+            }
+            match &at.kind {
+                Field(base, f) => {
+                    links.push(Link::Field(&f.text));
+                    at = base;
+                }
+                Index(xs, i) if pure(i) => {
+                    links.push(Link::Index(i));
+                    at = xs;
+                }
+                Var(n) => break n,
+                _ => return None,
+            }
+        };
+        if links.len() < 2
+            || links.len() > PLACE_STEPS
+            || self.columnar(&name.text)
+            || self.moves(name)
+            || self.field_moves(name)
+        {
+            return None;
+        }
+        links.reverse();
+        let root = self.lookup(name)?;
+        // The types first: nothing is emitted for a chain that does not
+        // qualify.
+        let mut ty = root.ty;
+        let mut fields = vec![];
+        for link in &links {
+            let Val(id) = ty else {
+                return None;
+            };
+            ty = match link {
+                Link::Field(f) => {
+                    let (t, f) = self.field_step(ty, f)?;
+                    fields.push(f);
+                    t
+                }
+                Link::Index(_) => match self.shapes[id as usize] {
+                    Shape::List(t) => t,
+                    _ => return None,
+                },
+            };
+        }
+        let mark = self.pending.len();
+        self.hold(root);
+        let place = self.tables.places.len();
+        self.tables.places.push(vec![]);
+        let mut fields = fields.into_iter();
+        for (k, link) in links.iter().enumerate() {
+            let step = match link {
+                Link::Field(_) => PStep::Field(fields.next()?),
+                Link::Index(e) => {
+                    let Some(i) = self.expr(e) else {
+                        return Some(None);
+                    };
+                    if i.ty != Scalar(Int) {
+                        return Some(self.type_reject());
+                    }
+                    PStep::Index(i.id as u32, e.span)
+                }
+            };
+            let steps = &mut self.tables.places[place];
+            steps.push(step);
+            let len = steps.len() as u32;
+            // An index is checked before the next one is evaluated, unless
+            // evaluating those cannot trap.
+            if matches!(step, PStep::Index(..))
+                && links[k + 1..]
+                    .iter()
+                    .any(|l| matches!(l, Link::Index(e) if !matches!(e.kind, Var(_) | Lit(_))))
+            {
+                self.emit(Op::CheckPlace(root.id as u32, place as u32, len));
+            }
+        }
+        self.pending.truncate(mark);
+        let d = self.fresh(ty);
+        let Some(slot) = self.slot(d) else {
+            return Some(None);
+        };
+        self.emit(Op::ReadPlace(slot, root.id as u32, place as u32));
+        Some(Some(d))
     }
     /// The checker replaced this expression (ADR 0104): only the
     /// evaluator runs the replacement.
@@ -1502,8 +3028,9 @@ impl<'e> Compiler<'e> {
                     self.patch_to(c, cont_target);
                 }
             }
+            // `loop` in statement position is `while true` (ADR 0236).
             While(c, s, body)
-                if s.form == LoopForm::Ordinary
+                if matches!(s.form, LoopForm::Ordinary | LoopForm::Loop)
                     && s.invariants.is_empty()
                     && s.decreases.is_none() =>
             {
@@ -1539,17 +3066,18 @@ impl<'e> Compiler<'e> {
                 let d = match inline.result {
                     Some(d) => d,
                     None => {
-                        let d = self.reg(r.ty);
+                        let d = self.fresh(r.ty);
                         self.inlines.last_mut().unwrap().result = Some(d);
                         d
                     }
                 };
-                self.assign(d, r)?;
+                self.assign_move(d, r)?;
                 let inline = self.inlines.last().unwrap();
                 let snapshots = inline.snapshots;
                 self.release_since(inline.body);
                 for i in snapshots..self.snapshots.len() {
-                    self.frame.code.push(Op::Release(self.snapshots[i]));
+                    let r = self.snapshots[i];
+                    self.release(r);
                 }
                 let j = self.pc();
                 self.emit(Op::Jump(0, e.span));
@@ -1578,9 +3106,7 @@ impl<'e> Compiler<'e> {
         // an expired snapshot could force an unnecessary copy next time.
         while self.locals.len() > depth {
             let (_, r) = self.locals.pop().unwrap();
-            if matches!(r.ty, Type::Array(_)) {
-                self.emit(Op::Release(r.id));
-            }
+            self.release(r);
         }
         Some(())
     }
@@ -1600,7 +3126,7 @@ impl<'e> Compiler<'e> {
             Array(_) => {
                 let d = self.reg(xs.ty);
                 self.emit(Op::Alias(d.id, xs.id));
-                self.snapshots.push(d.id);
+                self.snapshots.push(d);
                 let len = self.reg(Scalar(Int));
                 self.emit(Op::Len(len.id, d.id));
                 (d, len)
@@ -1609,6 +3135,21 @@ impl<'e> Compiler<'e> {
                 let len = self.reg(Scalar(Int));
                 self.emit(Op::RowsLen(len.id, xs.id));
                 (xs, len)
+            }
+            // The array value as the loop started (ADR 0236).
+            Val(id) if matches!(self.shapes[id as usize], Shape::List(_)) => {
+                let d = if self.temp(xs) {
+                    self.temps.retain(|&t| t != xs.id);
+                    xs
+                } else {
+                    let d = self.reg(xs.ty);
+                    self.assign(d, xs)?;
+                    d
+                };
+                self.snapshots.push(d);
+                let len = self.reg(Scalar(Int));
+                self.emit(Op::LenV(len.id as u32, d.id as u32));
+                (d, len)
             }
             _ => return self.type_reject(),
         };
@@ -1622,9 +3163,16 @@ impl<'e> Compiler<'e> {
         let item = self.load(snapshot, counter, items.span)?;
         let depth = self.locals.len();
         match &p.kind {
-            PatKind::Bind(n) => self.locals.push((&n.text, item)),
+            PatKind::Bind(n) => self.bind_local((&n.text, item)),
             PatKind::Wild => {}
-            _ => return None,
+            // A tuple or record taken apart (ADR 0236).
+            _ => {
+                let mut next = vec![];
+                self.val_pattern(p, item, &mut next)?;
+                if !next.is_empty() {
+                    return None;
+                }
+            }
         }
         self.loops.push(LoopCtx {
             label: label.map(|l| l.text.clone()),
@@ -1647,12 +3195,10 @@ impl<'e> Compiler<'e> {
         }
         // The loop variable and the snapshot end with the loop.
         self.locals.truncate(depth);
-        if matches!(item.ty, Array(_)) {
-            self.emit(Op::Release(item.id));
-        }
-        if matches!(snapshot.ty, Array(_)) {
+        self.release(item);
+        if matches!(snapshot.ty, Array(_) | Val(_)) {
             self.snapshots.pop();
-            self.emit(Op::Release(snapshot.id));
+            self.release(snapshot);
         }
         Some(())
     }
@@ -1665,17 +3211,14 @@ impl<'e> Compiler<'e> {
         arms: &'e [shiki_syntax::Arm],
         mut result: Option<&mut Option<Reg>>,
     ) -> Option<()> {
-        let Scalar(kind) = scrutinee.ty else {
+        if !matches!(scrutinee.ty, Scalar(_) | Val(_)) {
             return self.type_reject();
-        };
+        }
         let mut ends = vec![];
         for arm in arms {
             let depth = self.locals.len();
             let mut next = vec![];
-            if let Some(test) = self.pattern(&arm.pattern, scrutinee, kind)? {
-                next.push(self.pc());
-                self.emit(Op::Branch(test.id, false, 0));
-            }
+            self.val_pattern(&arm.pattern, scrutinee, &mut next)?;
             if let Some(guard) = &arm.guard {
                 next.push(self.condition(guard)?);
             }
@@ -1683,8 +3226,16 @@ impl<'e> Compiler<'e> {
                 None => self.statement_expr(&arm.body)?,
                 Some(slot) => {
                     let r = self.expr(&arm.body)?;
-                    let d = *slot.get_or_insert_with(|| self.reg(r.ty));
-                    self.assign(d, r)?;
+                    let d = match slot {
+                        Some(d) => {
+                            // `None` in an earlier arm takes the type of a
+                            // later option.
+                            d.ty = self.join(d.ty, r.ty).unwrap_or(d.ty);
+                            *d
+                        }
+                        None => *slot.insert(self.fresh(r.ty)),
+                    };
+                    self.assign_move(d, r)?;
                 }
             }
             self.locals.truncate(depth);
@@ -1697,6 +3248,7 @@ impl<'e> Compiler<'e> {
         for at in ends {
             self.patch(at);
         }
+        self.done(scrutinee);
         Some(())
     }
     /// The test of a pattern on a scalar of `kind`: `None` when it always
@@ -1811,26 +3363,97 @@ impl<'e> Compiler<'e> {
                 let (k, w) = Kind::scalar(&Value::Lit(l.clone()))?;
                 Some(self.constant(k, w))
             }
-            Var(n) => self.lookup(n),
+            Var(n) => {
+                let r = self.lookup(n)?;
+                // The last use of a local moves its value (ADR 0105).
+                if let Val(_) = r.ty
+                    && self.moves(n)
+                    && !self.is_borrowed(r)
+                    && !self.is_pending(r)
+                {
+                    let d = self.fresh(r.ty);
+                    self.emit(Op::TakeV(d.id as u32, r.id as u32));
+                    return Some(d);
+                }
+                Some(r)
+            }
             Array(_) if self.constant_arrays.contains(&e.span) => self.constant_array(e),
-            Field(base, field) if let Var(n) = &base.kind => self.column(n, field),
-            Call(n, args) => self.inline(n, args),
+            Field(base, field) => {
+                if let Some(r) = self.path_read(e) {
+                    return r;
+                }
+                if let Var(n) = &base.kind
+                    && self.columnar(&n.text)
+                {
+                    return self.column(n, field);
+                }
+                // As the evaluator reads `p.f`: moving the record at its
+                // last use, or the field at the field's (ADR 0228).
+                let (b, access) = match &base.kind {
+                    Var(n) => {
+                        let r = self.lookup(n)?;
+                        let access =
+                            if !matches!(r.ty, Val(_)) || self.is_borrowed(r) || self.is_pending(r)
+                            {
+                                Access::Copy
+                            } else if self.moves(n) {
+                                Access::Into
+                            } else if self.field_moves(n) {
+                                Access::Take
+                            } else {
+                                Access::Copy
+                            };
+                        (r, access)
+                    }
+                    _ => {
+                        let r = self.expr(base)?;
+                        // `xs[i].f` reads the field of the element in place.
+                        if let Some(d) = self.load_field(r, &field.text) {
+                            return d;
+                        }
+                        (
+                            r,
+                            if self.temp(r) {
+                                Access::Into
+                            } else {
+                                Access::Copy
+                            },
+                        )
+                    }
+                };
+                self.field(b, &field.text, access)
+            }
+            Call(n, args) => match self.constructor(n) {
+                Some(tag) => self.make_variant(tag, args, e.span),
+                None => self.inline(n, args),
+            },
+            Struct(name, fields) => self.make_record(name, fields, e.span),
             Block(stmts, Some(tail)) => self.block(stmts, tail, true),
             Index(xs, index) => {
+                if let Some(r) = self.path_read(e) {
+                    return r;
+                }
+                let mark = self.pending.len();
                 let a = self.expr(xs)?;
+                self.hold(a);
                 let i = self.expr(index)?;
-                self.load(a, i, index.span)
+                let d = self.load(a, i, index.span)?;
+                self.pending.truncate(mark);
+                self.done(a);
+                Some(d)
             }
             If(c, yes, Some(no)) => {
                 let branch = self.condition(c)?;
                 let a = self.expr(yes)?;
-                let d = self.reg(a.ty);
-                self.assign(d, a)?;
+                let mut d = self.fresh(a.ty);
+                self.assign_move(d, a)?;
                 let j = self.pc();
                 self.emit(Op::Jump(0, e.span));
                 self.patch(branch);
                 let b = self.expr(no)?;
-                self.assign(d, b)?;
+                // `None` in one branch takes the type of the other's option.
+                d.ty = self.join(d.ty, b.ty).unwrap_or(d.ty);
+                self.assign_move(d, b)?;
                 self.patch(j);
                 Some(d)
             }
@@ -1847,8 +3470,11 @@ impl<'e> Compiler<'e> {
                 Some(d)
             }
             Binary(op, x, y) => {
+                let mark = self.pending.len();
                 let l = self.expr(x)?;
+                self.hold(l);
                 let r = self.expr(y)?;
+                self.pending.truncate(mark);
                 self.binary(op, l, r, e.span)
             }
             Match(value, arms) => {
@@ -1874,91 +3500,7 @@ impl<'e> Compiler<'e> {
                 self.emit(Op::F64ToInt(d.id, y.id, e.span));
                 Some(d)
             }
-            Method(x, n, args) if args.is_empty() => {
-                let x = self.expr(x)?;
-                match (x.ty, n.text.as_str()) {
-                    (Type::Array(_) | Type::EmptyArray, "len") => {
-                        let d = self.reg(Scalar(Int));
-                        self.emit(Op::Len(d.id, x.id));
-                        Some(d)
-                    }
-                    (Rows(_), "len") => {
-                        let d = self.reg(Scalar(Int));
-                        self.emit(Op::RowsLen(d.id, x.id));
-                        Some(d)
-                    }
-                    (Scalar(Int), "to_f64") => {
-                        let d = self.reg(Scalar(Float));
-                        self.emit(Op::IntToF64(d.id, x.id));
-                        Some(d)
-                    }
-                    // A Char's word is its code point.
-                    (Scalar(Kind::Char), "to_int") => {
-                        let d = self.reg(Scalar(Int));
-                        self.emit(Op::Copy(d.id, x.id));
-                        Some(d)
-                    }
-                    (Scalar(Int), "abs") => {
-                        let d = self.reg(Scalar(Int));
-                        self.emit(Op::AbsI64(d.id, x.id, e.span));
-                        Some(d)
-                    }
-                    (Scalar(Float), "abs") => self.un_f64(x, Op::AbsF64),
-                    (Scalar(Float), "sqrt") => self.un_f64(x, Op::SqrtF64),
-                    (Scalar(Float), "sin") => self.un_f64(x, Op::SinF64),
-                    (Scalar(Float), "cos") => self.un_f64(x, Op::CosF64),
-                    (Scalar(Float), "exp") => self.un_f64(x, Op::ExpF64),
-                    (Scalar(Float), "ln") => self.un_f64(x, Op::LnF64),
-                    (Scalar(Float), "tanh") => self.un_f64(x, Op::TanhF64),
-                    (Scalar(Float), "floor") => self.un_f64(x, Op::FloorF64),
-                    (Scalar(Float), "ceil") => self.un_f64(x, Op::CeilF64),
-                    (Scalar(Float), "round") => self.un_f64(x, Op::RoundF64),
-                    (Scalar(Float), "trunc") => self.un_f64(x, Op::TruncF64),
-                    (Scalar(Float), "is_finite") => {
-                        let d = self.reg(Scalar(Bool));
-                        self.emit(Op::IsFiniteF64(d.id, x.id));
-                        Some(d)
-                    }
-                    _ => {
-                        if !self.captures.is_empty() {
-                            self.dynamic_reject = true;
-                        }
-                        None
-                    }
-                }
-            }
-            Method(x, n, args) if args.len() == 1 => {
-                let x = self.expr(x)?;
-                let y = self.expr(&args[0])?;
-                match (x.ty, y.ty, n.text.as_str()) {
-                    (Scalar(Float), Scalar(Float), "min") => {
-                        let d = self.reg(Scalar(Float));
-                        self.emit(Op::MinF64(d.id, x.id, y.id));
-                        Some(d)
-                    }
-                    (Scalar(Float), Scalar(Float), "max") => {
-                        let d = self.reg(Scalar(Float));
-                        self.emit(Op::MaxF64(d.id, x.id, y.id));
-                        Some(d)
-                    }
-                    (Scalar(Int), Scalar(Int), "rem_euclid" | "div_euclid" | "min" | "max") => {
-                        let d = self.reg(Scalar(Int));
-                        self.emit(match n.text.as_str() {
-                            "rem_euclid" => Op::RemEuclidI64(d.id, x.id, y.id, e.span),
-                            "div_euclid" => Op::DivEuclidI64(d.id, x.id, y.id, e.span),
-                            "min" => Op::MinI64(d.id, x.id, y.id),
-                            _ => Op::MaxI64(d.id, x.id, y.id),
-                        });
-                        Some(d)
-                    }
-                    _ => {
-                        if !self.captures.is_empty() {
-                            self.dynamic_reject = true;
-                        }
-                        None
-                    }
-                }
-            }
+            Method(x, n, args) => self.method(e, x, n, args),
             Unary(op, x) => {
                 let x = self.expr(x)?;
                 match (x.ty, op.as_str()) {
@@ -1982,12 +3524,254 @@ impl<'e> Compiler<'e> {
             _ => None,
         }
     }
+    /// A method call: a source method of a value inlined with the
+    /// receiver as `self` (ADR 0236), or a built-in one of a scalar or
+    /// array. The receiver is evaluated first, except at its last use when
+    /// the arguments come first, as in the evaluator (ADR 0105).
+    fn method(&mut self, e: &'e Expr, x: &'e Expr, n: &'e Name, args: &'e [Expr]) -> Option<Reg> {
+        let late = matches!(&x.kind, ExprKind::Var(v) if self.moves(v))
+            && crate::uniqueness::late_receiver(x, args);
+        let mark = self.pending.len();
+        let mut regs = Vec::with_capacity(args.len() + 1);
+        if !late {
+            let r = self.expr(x)?;
+            self.hold(r);
+            regs.push(r);
+        }
+        for arg in args {
+            let r = self.expr(arg)?;
+            self.hold(r);
+            regs.push(r);
+        }
+        if late {
+            regs.insert(0, self.expr(x)?);
+        }
+        self.pending.truncate(mark);
+        let receiver = regs[0];
+        if let Val(id) = receiver.ty {
+            if n.text.starts_with('@') || crate::hooks::qualified(&n.text) {
+                return None;
+            }
+            match self.shapes[id as usize].clone() {
+                Shape::Record(owner) | Shape::Enum(owner) => {
+                    let sig = self.method_sig(&owner, &n.text)?;
+                    if self.inlines.len() >= INLINE_DEPTH {
+                        self.uninlined = true;
+                        return self.type_reject();
+                    }
+                    return self.inline_body(Callee::Function(None, sig), regs);
+                }
+                Shape::List(_)
+                    if args.is_empty() && matches!(n.text.as_str(), "len" | "is_empty") =>
+                {
+                    let len = self.reg(Scalar(Int));
+                    self.emit(Op::LenV(len.id as u32, receiver.id as u32));
+                    self.done(receiver);
+                    if n.text == "len" {
+                        return Some(len);
+                    }
+                    let zero = self.constant(Int, 0);
+                    return self.binary("==", len, zero, e.span);
+                }
+                _ => {
+                    if !self.captures.is_empty() {
+                        self.dynamic_reject = true;
+                    }
+                    return None;
+                }
+            }
+        }
+        match regs[..] {
+            [x] => self.unary_method(e, x, n),
+            [x, y] => self.binary_method(e, x, y, n),
+            _ => {
+                if !self.captures.is_empty() {
+                    self.dynamic_reject = true;
+                }
+                None
+            }
+        }
+    }
+    fn unary_method(&mut self, e: &'e Expr, x: Reg, n: &'e Name) -> Option<Reg> {
+        match (x.ty, n.text.as_str()) {
+            (Type::Array(_) | Type::EmptyArray, "len") => {
+                let d = self.reg(Scalar(Int));
+                self.emit(Op::Len(d.id, x.id));
+                Some(d)
+            }
+            (Rows(_), "len") => {
+                let d = self.reg(Scalar(Int));
+                self.emit(Op::RowsLen(d.id, x.id));
+                Some(d)
+            }
+            (Scalar(Int), "to_f64") => {
+                let d = self.reg(Scalar(Float));
+                self.emit(Op::IntToF64(d.id, x.id));
+                Some(d)
+            }
+            // A Char's word is its code point.
+            (Scalar(Kind::Char), "to_int") => {
+                let d = self.reg(Scalar(Int));
+                self.emit(Op::Copy(d.id, x.id));
+                Some(d)
+            }
+            (Scalar(Int), "abs") => {
+                let d = self.reg(Scalar(Int));
+                self.emit(Op::AbsI64(d.id, x.id, e.span));
+                Some(d)
+            }
+            (Scalar(Float), "abs") => self.un_f64(x, Op::AbsF64),
+            (Scalar(Float), "sqrt") => self.un_f64(x, Op::SqrtF64),
+            (Scalar(Float), "sin") => self.un_f64(x, Op::SinF64),
+            (Scalar(Float), "cos") => self.un_f64(x, Op::CosF64),
+            (Scalar(Float), "exp") => self.un_f64(x, Op::ExpF64),
+            (Scalar(Float), "ln") => self.un_f64(x, Op::LnF64),
+            (Scalar(Float), "tanh") => self.un_f64(x, Op::TanhF64),
+            (Scalar(Float), "floor") => self.un_f64(x, Op::FloorF64),
+            (Scalar(Float), "ceil") => self.un_f64(x, Op::CeilF64),
+            (Scalar(Float), "round") => self.un_f64(x, Op::RoundF64),
+            (Scalar(Float), "trunc") => self.un_f64(x, Op::TruncF64),
+            (Scalar(Float), "is_finite") => {
+                let d = self.reg(Scalar(Bool));
+                self.emit(Op::IsFiniteF64(d.id, x.id));
+                Some(d)
+            }
+            _ => {
+                if !self.captures.is_empty() {
+                    self.dynamic_reject = true;
+                }
+                None
+            }
+        }
+    }
+    fn binary_method(&mut self, e: &'e Expr, x: Reg, y: Reg, n: &'e Name) -> Option<Reg> {
+        match (x.ty, y.ty, n.text.as_str()) {
+            (Scalar(Float), Scalar(Float), "min") => {
+                let d = self.reg(Scalar(Float));
+                self.emit(Op::MinF64(d.id, x.id, y.id));
+                Some(d)
+            }
+            (Scalar(Float), Scalar(Float), "max") => {
+                let d = self.reg(Scalar(Float));
+                self.emit(Op::MaxF64(d.id, x.id, y.id));
+                Some(d)
+            }
+            (Scalar(Int), Scalar(Int), "rem_euclid" | "div_euclid" | "min" | "max") => {
+                let d = self.reg(Scalar(Int));
+                self.emit(match n.text.as_str() {
+                    "rem_euclid" => Op::RemEuclidI64(d.id, x.id, y.id, e.span),
+                    "div_euclid" => Op::DivEuclidI64(d.id, x.id, y.id, e.span),
+                    "min" => Op::MinI64(d.id, x.id, y.id),
+                    _ => Op::MaxI64(d.id, x.id, y.id),
+                });
+                Some(d)
+            }
+            _ => {
+                if !self.captures.is_empty() {
+                    self.dynamic_reject = true;
+                }
+                None
+            }
+        }
+    }
+    /// The tag a call constructs, unless a binding of its name comes first.
+    fn constructor(&mut self, n: &'e Name) -> Option<crate::value::Tag> {
+        if n.text == shiki_syntax::TUPLE {
+            return Some(crate::value::Tag::from_static(shiki_syntax::TUPLE));
+        }
+        if self.bound(&n.text) {
+            return None;
+        }
+        let tag = self.globals.constructors.get(&n.span)?.clone();
+        self.unbind(&n.text);
+        Some(tag)
+    }
+    fn make_variant(
+        &mut self,
+        tag: crate::value::Tag,
+        args: &'e [Expr],
+        span: Span,
+    ) -> Option<Reg> {
+        let mark = self.pending.len();
+        let mut regs = Vec::with_capacity(args.len());
+        for arg in args {
+            let r = self.expr(arg)?;
+            self.hold(r);
+            regs.push(r);
+        }
+        self.pending.truncate(mark);
+        let ty = if let Some(owner) = self.globals.variant_owner(tag.as_str()) {
+            self.shape(Shape::Enum(owner.to_owned()))
+        } else if tag.as_str() == shiki_syntax::TUPLE {
+            self.shape(Shape::Tuple(regs.iter().map(|r| r.ty).collect()))
+        } else if let ("Some", [r]) = (tag.as_str(), &regs[..]) {
+            self.shape(Shape::Option(r.ty))
+        } else {
+            return None;
+        };
+        let mut parts = Vec::with_capacity(regs.len());
+        for r in regs {
+            parts.push((self.slot(r)?, self.temp(r)));
+        }
+        self.make(ty, Make::Variant(tag, parts), span)
+    }
+    /// A struct literal with a field layout (ADR 0229) whose struct has no
+    /// invariant to check.
+    fn make_record(
+        &mut self,
+        name: &'e shiki_syntax::Callee,
+        fields: &'e [(Name, Expr)],
+        span: Span,
+    ) -> Option<Reg> {
+        let globals = self.globals;
+        if globals.enum_map_slots.contains_key(&name.span) || globals.guarded(&name.text) {
+            return None;
+        }
+        let layout = globals.record_layouts.get(&name.span)?;
+        if layout.slots.len() != fields.len() || !globals.records.contains_key(layout.name.as_str())
+        {
+            return None;
+        }
+        let mark = self.pending.len();
+        let mut parts = Vec::with_capacity(fields.len());
+        for (_, e) in fields {
+            let r = self.expr(e)?;
+            self.hold(r);
+            parts.push((self.slot(r)?, self.temp(r)));
+        }
+        self.pending.truncate(mark);
+        let ty = self.shape(Shape::Record(layout.name.as_str().to_owned()));
+        self.make(ty, Make::Record(layout.clone(), parts), span)
+    }
+    fn make(&mut self, ty: Type, make: Make, span: Span) -> Option<Reg> {
+        let d = self.fresh(ty);
+        self.tables.makes.push(make);
+        let m = self.tables.makes.len() - 1;
+        self.emit(Op::Make(d.id as u32, m as u32, span));
+        Some(d)
+    }
     fn un_f64(&mut self, x: Reg, ctor: fn(usize, usize) -> Op) -> Option<Reg> {
         let d = self.reg(Scalar(Float));
         self.emit(ctor(d.id, x.id));
         Some(d)
     }
     fn binary(&mut self, op: &str, x: Reg, y: Reg, span: Span) -> Option<Reg> {
+        // Values compare as in the evaluator (ADR 0236).
+        if let (Val(_), Val(_), "==" | "!=") = (x.ty, y.ty, op)
+            && self.join(x.ty, y.ty).is_some()
+        {
+            let d = self.reg(Scalar(Bool));
+            self.emit(Op::EqV(
+                d.id as u32,
+                x.id as u32,
+                y.id as u32,
+                op == "!=",
+                span,
+            ));
+            self.done(x);
+            self.done(y);
+            return Some(d);
+        }
         if x.ty != y.ty {
             return self.type_reject();
         }
@@ -2201,16 +3985,15 @@ fn main() effects { Console } {
 
     #[test]
     fn value_rejections_back_off() {
-        // A loop over records is rejected because of the values it sees, so
+        // A loop over strings is rejected because of the values it sees, so
         // it is tried again, but less often each time (ADR 0224): a thousand
         // calls compile it about log2(1000) times. Once its values become
         // numbers it compiles.
         let (out, trapped, n) = compiles(
             r#"
-struct P { x: Int }
-fn total(ps: Array[P]) -> Int {
+fn total(ps: Array[String]) -> Int {
   let mut s = 0
-  for p in ps { s += p.x }
+  for p in ps { s += p.len() }
   s
 }
 fn sum(xs: Array[Int]) -> Int {
@@ -2220,14 +4003,14 @@ fn sum(xs: Array[Int]) -> Int {
 }
 fn main() effects { Console } {
   let mut t = 0
-  for k in 0..<1000 { t += total([P { x: k }, P { x: 1 }]) }
+  for k in 0..<1000 { t += total([k.to_string(), "a"]) }
   let mut u = 0
   for k in 0..<1000 { u += sum([k, 1]) }
   println((t, u))
 }
 "#,
         );
-        assert_eq!((out.as_str(), trapped), ("(500500, 500500)\n", false));
+        assert_eq!((out.as_str(), trapped), ("(3890, 500500)\n", false));
         assert!(n <= 16, "{n}");
     }
 
@@ -2445,5 +4228,268 @@ fn main() effects {{ Console }} {{
             }
             assert_eq!(TEMPLATES.with(Cell::get), 1, "{body}");
         }
+    }
+
+    #[test]
+    fn values_compile_in_loops() {
+        // Records, enums, options, tuples, arrays of them and their methods
+        // run in the compiled loop (ADR 0236): one template per loop nest,
+        // with the evaluator's results.
+        TEMPLATES.with(|c| c.set(0));
+        let (out, trapped, n) = compiles(
+            r#"
+enum Tree { Leaf(Int), Node(Int, Tree, Tree) }
+enum Kind { Wall, Space, Door }
+struct V { x: F64, y: F64 }
+struct Cell { on: Bool, ns: Array[Int] }
+struct Bits { buf: Int, n: Int, out: Array[Int] }
+impl Kind {
+  fn open(self: Self) -> Bool {
+    match self {
+      Space | Door => true,
+      _ => false,
+    }
+  }
+}
+impl V {
+  fn add(self: Self, o: V) -> V { V { x: self.x + o.x, y: self.y + o.y } }
+  fn dot(self: Self, o: V) -> F64 { self.x * o.x + self.y * o.y }
+  fn unit(self: Self) -> V {
+    let m = self.dot(self).sqrt()
+    if m == 0.0 { V { x: 0.0, y: 0.0 } } else { V { x: self.x / m, y: self.y / m } }
+  }
+}
+impl Bits {
+  fn put(self: Self, b: Int) -> Self {
+    let mut s = self
+    s.buf = s.buf * 2 + b
+    s.n += 1
+    if s.n == 4 {
+      s.out = s.out.push(s.buf)
+      s.buf = 0
+      s.n = 0
+    }
+    s
+  }
+  fn take(self: Self) -> (Int, Self) {
+    let mut s = self
+    let b = s.buf % 2
+    s.buf = s.buf / 2
+    (b, s)
+  }
+}
+fn hit(v: V) -> Option[F64] {
+  if v.x > 1.0 {
+    return None
+  }
+  Some(v.x + v.y)
+}
+fn main() effects { Console } {
+  let root = Node(0, Node(1, Leaf(7), Leaf(8)), Leaf(9))
+  let mut t = root
+  let mut leaves: Array[Int] = []
+  for i in 0..<12 {
+    t = match t {
+      Node(_, l, r) => if i % 3 == 0 { r } else { l },
+      Leaf(_) => t,
+    }
+    match t {
+      Leaf(x) => {
+        leaves = leaves.push(x)
+        t = root
+      },
+      Node(_, _, _) => {},
+    }
+  }
+  let mut ks = Array.filled(9, Kind.Wall)
+  let mut open = 0
+  for i in 0..<ks.len() {
+    if i % 2 == 0 { ks[i] = Kind.Door }
+    if ks[i] != Kind.Wall && ks[i].open() { open += 1 }
+  }
+  let mut acc = V { x: 0.0, y: 0.0 }
+  let mut h = 0.0
+  for i in 0..<8 {
+    acc = acc.add(V { x: i.to_f64(), y: 1.0 }.unit())
+    match hit(V { x: i.to_f64() * 0.25, y: 0.5 }) {
+      Some(d) => { h += d },
+      None => {},
+    }
+  }
+  let mut cs: Array[Cell] = []
+  for i in 0..<6 { cs = cs.push(Cell { on: i % 2 == 0, ns: [(i + 1) % 6, (i + 5) % 6] }) }
+  for g in 0..<2 {
+    for i in 0..<cs.len() {
+      let mut c = 0
+      for k in cs[i].ns { if cs[k].on { c += 1 } }
+      cs[i].on = c == 1
+    }
+  }
+  let mut b = Bits { buf: 0, n: 0, out: [] }
+  let mut q = 0
+  for i in 0..<10 {
+    b = b.put(i % 2)
+    loop {
+      if b.n < 2 { break }
+      b = b.put(1)
+    }
+    let (x, rest) = b.take()
+    b = rest
+    q += x
+  }
+  println((leaves, open, acc.x, h, cs.len(), b.out, q))
+}
+"#,
+        );
+        assert_eq!(
+            (out.as_str(), trapped),
+            (
+                "([9, 7, 9, 7, 9, 7, 9, 7], 5, 6.477283863566539, 5, 6, [7, 7, 7, 7, 7], 0)\n",
+                false
+            )
+        );
+        // The loop that builds `ns` with an array literal stays in the
+        // evaluator.
+        assert_eq!((n, TEMPLATES.with(Cell::get)), (6, 5));
+    }
+
+    #[test]
+    fn value_places_trap_like_the_evaluator() {
+        // An index out of bounds traps before the right-hand side runs, at
+        // the index; an overflowing compound assignment at the variable.
+        for (body, code, message, at) in [
+            (
+                "ps[i].y = t",
+                "SHK-R007",
+                "index 2 out of bounds for length 2",
+                "i].y",
+            ),
+            (
+                "ps[i] = P { x: t, y: i }",
+                "SHK-R007",
+                "index 2 out of bounds for length 2",
+                "i] =",
+            ),
+            (
+                "ps[i % 2].x += 4611686018427387904",
+                "SHK-R001",
+                "integer overflow",
+                "ps[i % 2].x",
+            ),
+            (
+                "ps[i % 2].x = ps[i % 2].x * 3000000000",
+                "SHK-R001",
+                "integer overflow",
+                "ps[i % 2].x * 3",
+            ),
+        ] {
+            TEMPLATES.with(|c| c.set(0));
+            let src = format!(
+                r#"
+struct P {{ x: Int, y: Int }}
+fn main() effects {{ Console }} {{
+  let mut ps = [P {{ x: 1, y: 2 }}, P {{ x: 3, y: 4 }}]
+  let mut t = 0
+  for i in 0..<5 {{
+    t += ps[i % 2].x
+    {body}
+  }}
+  println(t)
+}}
+"#
+            );
+            let (_, error, _) = compiles_or_traps(&src);
+            let error = error.expect(body);
+            assert_eq!(
+                (error.code, error.message.as_ref()),
+                (code, message),
+                "{body}"
+            );
+            assert!(src[error.span.start..].starts_with(at), "{body}");
+            assert_eq!(TEMPLATES.with(Cell::get), 1, "{body}");
+        }
+    }
+
+    #[test]
+    fn value_paths_read_like_the_evaluator() {
+        // `n.cs[n.ix[k]].w` reads in place: the results of the evaluator,
+        // and each index is checked before the next one is evaluated.
+        TEMPLATES.with(|c| c.set(0));
+        let (out, trapped, _) = compiles(
+            r#"
+struct C { ns: Array[Int], w: F64 }
+struct N { cs: Array[C], ix: Array[Int], q: (Int, Array[Int]) }
+fn main() effects { Console } {
+  let mut n = N { cs: [C { ns: [1, 2], w: 0.5 }, C { ns: [3], w: 1.5 }], ix: [1, 0, 1], q: (4, [5, 6]) }
+  let mut t = 0.0
+  let mut s = 0
+  for k in 0..<3 {
+    t += n.cs[n.ix[k]].w
+    s += n.cs[n.ix[k]].ns[0] + n.cs[k % 2].ns.len() + n.q.1[k % 2]
+    n.cs[k % 2].w = n.cs[k % 2].w * 2.0
+  }
+  println((t, s, n.cs[n.ix[2]].ns[n.ix[1]], n.cs[0].w, n.cs[1].w))
+}
+"#,
+        );
+        assert_eq!((out.as_str(), trapped), ("(5.5, 28, 3, 2, 3)\n", false));
+        assert_eq!(TEMPLATES.with(Cell::get), 1);
+        for (start, index, message, at) in [
+            (0, "k - 1", "index -1 out of bounds for length 2", "k - 1]"),
+            (
+                2,
+                "k * 9223372036854775807",
+                "index 2 out of bounds for length 2",
+                "k]",
+            ),
+        ] {
+            let src = format!(
+                r#"
+struct C {{ ns: Array[Int] }}
+fn main() effects {{ Console }} {{
+  let cs = [C {{ ns: [1, 2] }}, C {{ ns: [3, 4] }}]
+  let mut t = 0
+  for k in {start}..<3 {{
+    t += cs[k].ns[{index}]
+  }}
+  println(t)
+}}
+"#
+            );
+            let (_, error, _) = compiles_or_traps(&src);
+            let error = error.expect(index);
+            assert_eq!(
+                (error.code, error.message.as_ref()),
+                ("SHK-R007", message),
+                "{index}"
+            );
+            assert!(src[error.span.start..].starts_with(at), "{index}");
+        }
+    }
+
+    #[test]
+    fn recursive_methods_are_not_inlined() {
+        // A recursive call would be inlined forever: the loop stays with
+        // the evaluator, and is not compiled again.
+        let (out, trapped, n) = compiles(
+            r#"
+enum T { L, N(T) }
+impl T {
+  fn depth(self: Self) -> Int {
+    match self {
+      L => 0,
+      N(c) => 1 + c.depth(),
+    }
+  }
+}
+fn main() effects { Console } {
+  let t = N(N(L))
+  let mut s = 0
+  for i in 0..<100 { s += t.depth() }
+  println(s)
+}
+"#,
+        );
+        assert_eq!((out.as_str(), trapped, n), ("200\n", false, 1));
     }
 }

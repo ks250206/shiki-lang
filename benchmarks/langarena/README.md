@@ -117,14 +117,21 @@ Native code:
 
 Interpreter:
 
-- Comparing or matching unit enum variants is about 10 times slower than
-  comparing `Int`: the numeric fast path takes `Int`, `Char` and `Bool` values
-  (ADR 0224) but not enums, so such loops run in the tree-walking evaluator.
-- Structs in hot loops (CLBG::Nbody's planets, the `Pair` queue of Graph::BFS
-  and Graph::DFS) and recursion (Brainfuck::Recursion) also keep loops in the
-  tree-walking evaluator, which takes 0.3 to 1 µs per operation.
+- Fixed by ADR 0236: comparing or matching unit enum variants was about 10
+  times slower than comparing `Int`, and structs in hot loops (CLBG::Nbody's
+  planets, the `Pair` queue of Graph::BFS and Graph::DFS) kept loops in the
+  tree-walking evaluator at 0.3 to 1 µs per operation. The numeric fast path
+  now also takes structs, enums, options, tuples, arrays of them and their
+  methods. One `run.js` iteration takes 0.007 s instead of 0.039 s for
+  CLBG::Nbody, 0.094 s instead of 0.48 s for Etc::NeuralNet, 2.3 s instead of
+  11.9 s for Etc::TextRaytracer, 0.28 s instead of 2.4 s for
+  Compress::HuffDecode and 0.42 s instead of 3.9 s for Graph::BFS (the
+  Status table above predates this).
+- Recursive calls (Brainfuck::Recursion, Binarytrees, Calculator::Ast) still
+  run in the tree-walking evaluator, at about 2 µs per call.
 - `sort_by` with a comparison function is about 20 times slower than
-  `sort_by_key`.
+  `sort_by_key`, and `chars().map(..)` with a closure is slow: the library
+  calls the closure through the evaluator for each element.
 
 Limits and gaps:
 
