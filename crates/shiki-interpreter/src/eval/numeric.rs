@@ -939,29 +939,52 @@ fn fits(value: &Value, ty: Type, shapes: &[Shape], globals: &Globals) -> bool {
                         .all(|(item, t)| fits(item, *t, shapes, globals))
             }
             (Shape::List(t), Value::Array(Buffer::Values(vs), _)) => {
-                if mixes(*t, shapes, globals) {
-                    vs.iter().all(|x| fits(x, *t, shapes, globals))
-                } else {
-                    vs.first().is_none_or(|x| fits(x, *t, shapes, globals))
-                }
+                elements_fit(vs, *t, shapes, globals)
             }
             _ => false,
         },
     }
 }
 
-/// Whether an array of `ty` may hold values of different types, as an
-/// array of trait objects does: its first element then says nothing of the
-/// others, which are checked one by one (ADR 0080, ADR 0236).
-fn mixes(ty: Type, shapes: &[Shape], globals: &Globals) -> bool {
-    let Val(id) = ty else {
-        return false;
-    };
-    match &shapes[id as usize] {
-        Shape::Record(name) | Shape::Enum(name) => globals.may_be_object(name),
-        Shape::Option(t) | Shape::List(t) => mixes(*t, shapes, globals),
-        Shape::Tuple(ts) => ts.iter().any(|t| mixes(*t, shapes, globals)),
-        Shape::Never => false,
+/// Whether the elements of an array have the register type `ty`. They
+/// share one declared type, so the first element that pins it vouches for
+/// the rest; the elements before it are checked one by one (ADR 0236).
+fn elements_fit(vs: &[Value], ty: Type, shapes: &[Shape], globals: &Globals) -> bool {
+    for x in vs {
+        if !fits(x, ty, shapes, globals) {
+            return false;
+        }
+        if pins(x, ty, shapes, globals) {
+            return true;
+        }
+    }
+    true
+}
+
+/// Whether a value of the register type `ty` shows that every value of its
+/// declared type has that register type. `None` says nothing of what `Some`
+/// holds, an empty array nothing of its elements, and a trait object
+/// nothing of another value of the trait, which may be of another type
+/// (ADR 0080, ADR 0236).
+fn pins(value: &Value, ty: Type, shapes: &[Shape], globals: &Globals) -> bool {
+    match ty {
+        Scalar(_) => true,
+        Array(_) => matches!(value, Value::Array(Buffer::Packed(_), _)),
+        EmptyArray | Rows(_) => false,
+        Val(id) => match (&shapes[id as usize], value) {
+            (Shape::Record(name) | Shape::Enum(name), _) => !globals.may_be_object(name),
+            (Shape::Option(t), Value::Variant(_, items, _)) => {
+                items.first().is_some_and(|x| pins(x, *t, shapes, globals))
+            }
+            (Shape::Tuple(ts), Value::Variant(_, items, _)) => items
+                .iter()
+                .zip(ts)
+                .all(|(x, t)| pins(x, *t, shapes, globals)),
+            (Shape::List(t), Value::Array(Buffer::Values(vs), _)) => {
+                vs.first().is_some_and(|x| pins(x, *t, shapes, globals))
+            }
+            _ => false,
+        },
     }
 }
 
@@ -1754,10 +1777,7 @@ impl<'e> Compiler<'e> {
                 }
             }
             Value::Array(Buffer::Values(vs), _) => match self.part_type(vs.first()?)? {
-                t @ Val(_)
-                    if !mixes(t, &self.shapes, globals)
-                        || vs.iter().all(|x| fits(x, t, &self.shapes, globals)) =>
-                {
+                t @ Val(_) if elements_fit(vs, t, &self.shapes, globals) => {
                     self.shape(Shape::List(t))
                 }
                 _ => return None,
@@ -4018,6 +4038,55 @@ fn main() effects { Console } {
         );
         assert_eq!((out.as_str(), trapped), ("(80, true, [1, 2])\n", false));
         assert!(n <= 4 + super::INLINE_RETRIES as usize, "{n}");
+    }
+
+    #[test]
+    fn leading_nones_do_not_hide_the_payload_type() {
+        // A generic loop compiled for `Option[Int]` elements is not reused
+        // for `[None, Some("x")]`: `None` does not say what `Some` holds, so
+        // the elements are checked until one does (ADR 0236).
+        let (out, trapped, _) = compiles(
+            r#"
+fn count[T](xs: Array[Option[T]]) -> Int {
+  let mut n = 0
+  for x in xs {
+    match x {
+      Some(v) => {
+        let w = v
+        n += 1
+      }
+      None => {}
+    }
+  }
+  n
+}
+fn pairs[T](xs: Array[(Int, Option[T])]) -> Int {
+  let mut n = 0
+  for p in xs {
+    let (k, x) = p
+    match x {
+      Some(v) => {
+        let w = v
+        n += k
+      }
+      None => {}
+    }
+  }
+  n
+}
+fn main() effects { Console } {
+  let a = count([Some(1), None])
+  let b = count([None, Some("x"), Some("y")])
+  let nones: Array[Option[Bool]] = [None, None]
+  let c = count(nones)
+  let d = pairs([(1, Some(2.5))])
+  let e = pairs([(1, None), (2, Some([3]))])
+  println((a, b, c, d, e))
+}
+"#,
+        );
+        assert!(!trapped);
+        assert_eq!(out, "(1, 2, 0, 1, 2)\n");
     }
 
     #[test]
