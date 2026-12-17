@@ -69,6 +69,8 @@ square.shiki:3:3: note[SHK-B004]: native code uses the full runtime because of a
 
 構造体の変数をこの後も使う場合でも、読んだフィールドを以降で読まなければ、そのフィールドだけを移動します。`p.xs = grow(p.xs)` のように同じフィールドへ代入し直す場合や、`let mut xs = self.xs` で取り出したあと `S { xs: xs, ..self }` で戻す場合は、配列をコピーせずに更新します（[ADR 0228](https://github.com/ks250206/shiki-lang/blob/main/specification/0228-field-moves.md)）。
 
+プログラムで定義した関数の呼び出しでは、変数の引数をほかの引数の後に読みます。`nn = connect(nn, nn.ins, k)` のように変数を渡した後の引数でそのフィールドを読んでも、`nn` はこの呼び出しで最後に使われるので移動し、`connect` の中の更新はコピーしません（[ADR 0240](https://github.com/ks250206/shiki-lang/blob/main/specification/0240-late-variable-arguments.md)）。引数を評価する順は変わりますが、変数の読み取りには効果がないので結果は同じです。
+
 `--explain` は、更新がコピーになる箇所と理由を `SHK-B005` の注記で示します。
 
 ```shiki
@@ -83,7 +85,7 @@ fn main() effects { Console } {
 copies.shiki:3:12: note[SHK-B005]: xs.push(..) copies 'xs' instead of updating it in place: 'xs' is used again at line 4
 ```
 
-理由には、後でまた使う（`used-later`）、ループの次の反復で使う（`next-iteration`）、別の変数と共有している（`shared`）、呼び出し元がまだ使う引数（`argument`）、`for` が古い値を走査中（`iterated`）、クロージャーの捕捉、`defer`、事後条件などがあります。`--format json` では各行が診断の JSON で、`copy` フィールドに変数、更新、理由、関係する位置が入ります。理由の位置が更新と別のファイルにあるときは、`line 29` ではなく `src/helper.shiki:29` のようにパス付きで示します。`Int`・`F64`・`Bool`・`String` やペイロードのない列挙型のように、更新でその場で書き換える部分を持たない値は、ほかの変数と共有しないので理由になりません（[ADR 0232](https://github.com/ks250206/shiki-lang/blob/main/specification/0232-explain-copies-without-storage.md)）。コピーしても結果は同じなので、注記は性能を調べるときだけ気にすれば十分です。詳しい規則は [ADR 0105](https://github.com/ks250206/shiki-lang/blob/main/specification/0105-uniqueness-inference.md) にあります。
+理由には、後でまた使う（`used-later`）、ループの次の反復で使う（`next-iteration`）、別の変数と共有している（`shared`）、呼び出し元がまだ使う引数（`argument`）、`for` が古い値を走査中（`iterated`）、クロージャーの捕捉、`defer`、事後条件などがあります。`--format json` では各行が診断の JSON で、`copy` フィールドに変数、更新、理由、関係する位置が入ります。理由の位置が更新と別のファイルにあるときは、`line 29` ではなく `src/helper.shiki:29` のようにパス付きで示します。`Int`・`F64`・`Bool`・`String` やペイロードのない列挙型のように、更新でその場で書き換える部分を持たない値は、ほかの変数と共有しないので理由になりません（[ADR 0232](https://github.com/ks250206/shiki-lang/blob/main/specification/0232-explain-copies-without-storage.md)）。共有していても、更新が書き換える部分を共有していなければ理由になりません。`c = c.push(a[i])` が書き換えるのは `c` の外側の配列だけなので、行を `a` と共有していてもコピーしません（[ADR 0239](https://github.com/ks250206/shiki-lang/blob/main/specification/0239-explain-copies-by-written-type.md)）。コピーしても結果は同じなので、注記は性能を調べるときだけ気にすれば十分です。詳しい規則は [ADR 0105](https://github.com/ks250206/shiki-lang/blob/main/specification/0105-uniqueness-inference.md) にあります。
 
 [実行時間の測定と ABI](../profile/) では、ビルド時の情報を JSON に保存して照合する方法を紹介します。
 

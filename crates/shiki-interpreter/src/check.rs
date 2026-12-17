@@ -1084,7 +1084,11 @@ fn infer_program<'a>(
     // Only plain data moves: releasing a resource, closure or iterator at
     // its last use instead of at scope exit would be observable.
     // A move that renames its binding releases nothing early (ADR 0164).
-    let (mut moves, field_moves) = crate::uniqueness::all_moves(program, &definitions);
+    let crate::uniqueness::Moves {
+        mut moves,
+        fields: field_moves,
+        late_calls,
+    } = crate::uniqueness::all_moves(program, &definitions);
     let renames = crate::uniqueness::renames(program, &definitions);
     // `let mut y = x` can overwrite `y` before the block ends, so it moves
     // only data whose release is unobservable; a type parameter counts as
@@ -1111,6 +1115,7 @@ fn infer_program<'a>(
         })
         .map(|(var, _)| var)
         .collect();
+    globals.late_calls = late_calls.into_iter().collect();
     globals.parameter_names = crate::uniqueness::parameter_names(program);
     globals.cli_commands = cli_commands;
     globals.rewrites = rewrites.into_iter().collect();

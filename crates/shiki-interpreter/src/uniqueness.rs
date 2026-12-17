@@ -22,9 +22,12 @@
 //! whose arguments cannot assign a local reads the receiver *after* the
 //! arguments (see [`late_receiver`]); every evaluator and backend does so
 //! whenever that receiver moves. An index with a plain variable base reads
-//! the base after the index in the same way. `x = x.push(v)` and `s = s + t`
-//! update the target where it is stored after evaluating the rest of the
-//! right-hand side, so no read in it moves.
+//! the base after the index in the same way, and a call of a function of
+//! the program reads its plain variable arguments after the others (see
+//! [`late_arguments`]; the analysis records those calls in
+//! [`Moves::late_calls`]). `x = x.push(v)` and `s = s + t` update the target
+//! where it is stored after evaluating the rest of the right-hand side, so
+//! no read in it moves.
 use crate::eval::cannot_assign;
 use crate::types::SpanState;
 use shiki_syntax::*;
@@ -193,29 +196,91 @@ pub(crate) fn late_base(base: &Expr, index: &Expr) -> bool {
     matches!(base.kind, ExprKind::Var(_)) && cannot_assign(index)
 }
 
+/// Arguments that cannot assign a local, where a plain variable comes
+/// before another kind of argument: a call of a function of the program
+/// reads such plain variables after the other arguments, in order
+/// (ADR 0240). Reading a variable has no effect and no argument can assign
+/// it, so the order is unobservable; it lets `nn = connect(nn, nn.layer)`
+/// move `nn` into the call. The analysis assumes this order only for calls
+/// of the program's functions and records them in [`Moves::late_calls`];
+/// evaluators follow that set, not this test. Reading the arguments of
+/// another call in this order could read a variable after the argument
+/// that moved it: in the tuple `(n, xs, n + 1)` the last use of `n` is in
+/// `n + 1`.
+pub(crate) fn late_arguments(args: &[Expr]) -> bool {
+    let var = |a: &Expr| matches!(a.kind, ExprKind::Var(_));
+    args.iter()
+        .position(var)
+        .is_some_and(|first| args[first..].iter().any(|a| !var(a)))
+        && args.iter().all(cannot_assign)
+}
+
+/// The order in which [`late_arguments`] are evaluated: the other
+/// arguments, then the plain variables, each in source order.
+pub(crate) fn argument_order(args: &[Expr]) -> impl Iterator<Item = usize> + '_ {
+    let var = |i: &usize| matches!(args[*i].kind, ExprKind::Var(_));
+    (0..args.len())
+        .filter(move |i| !var(i))
+        .chain((0..args.len()).filter(move |i| var(i)))
+}
+
+/// Evaluate call arguments with `eval`, in source order or, for `late`
+/// ones, in [`argument_order`], returning the values in source order.
+pub(crate) fn evaluate_arguments<T, E>(
+    args: &[Expr],
+    late: bool,
+    mut eval: impl FnMut(&Expr) -> Result<T, E>,
+) -> Result<Vec<T>, E> {
+    if !late {
+        return args.iter().map(eval).collect();
+    }
+    let mut values: Vec<Option<T>> = args.iter().map(|_| None).collect();
+    for i in argument_order(args) {
+        values[i] = Some(eval(&args[i])?);
+    }
+    Ok(values
+        .into_iter()
+        .map(|v| v.expect("every argument is evaluated"))
+        .collect())
+}
+
 /// The spans of `Var` names whose read moves the value (ADR 0105).
 pub(crate) fn moves(
     program: &Program,
     definitions: &HashMap<Span, Span, SpanState>,
 ) -> HashSet<Span> {
-    all_moves(program, definitions).0
+    all_moves(program, definitions).moves
+}
+
+/// What [`all_moves`] finds.
+pub(crate) struct Moves {
+    /// The spans of `Var` names whose read moves the value.
+    pub(crate) moves: HashSet<Span>,
+    /// Field reads that move the field: the span of `x`, then of `x.f`
+    /// (ADR 0228).
+    pub(crate) fields: HashMap<Span, Span>,
+    /// The spans of calls whose plain variable arguments are read after
+    /// the others (ADR 0240). The moves above assume this order there, so
+    /// every evaluator reads such a call's arguments in [`argument_order`]
+    /// when one of the variables moves; when none does, both orders read
+    /// the same values.
+    pub(crate) late_calls: HashSet<Span>,
 }
 
 /// The moves of whole bindings, as [`moves`], and of fields (ADR 0228): for
 /// each `Var` name whose field read `x.f` moves the field out of `x`, the
 /// span of the field read.
-pub(crate) fn all_moves(
-    program: &Program,
-    definitions: &HashMap<Span, Span, SpanState>,
-) -> (HashSet<Span>, HashMap<Span, Span>) {
+pub(crate) fn all_moves(program: &Program, definitions: &HashMap<Span, Span, SpanState>) -> Moves {
     let mut out = HashSet::new();
     let mut fields = HashMap::new();
+    let mut late_calls = HashSet::new();
+    let functions = function_names(program);
     for f in runtime_functions(program) {
         // The REPL keeps every binding for later submissions.
         if f.name.text == "@session" {
             continue;
         }
-        let mut pass = Liveness::new(definitions, f, false);
+        let mut pass = Liveness::new(definitions, &functions, f, false);
         pass.function(f);
         if !pass.poisoned {
             out.extend(pass.moves.into_iter().filter(|s| !s.is_synthetic()));
@@ -224,9 +289,14 @@ pub(crate) fn all_moves(
                     .into_iter()
                     .filter(|(s, _)| !s.is_synthetic()),
             );
+            late_calls.extend(pass.late_calls.into_iter().filter(|s| !s.is_synthetic()));
         }
     }
-    (out, fields)
+    Moves {
+        moves: out,
+        fields,
+        late_calls,
+    }
 }
 
 impl crate::check::Checked<'_> {
@@ -324,6 +394,16 @@ pub(crate) fn parameter_names(
             let names: Vec<String> = f.params.iter().map(|(n, _)| n.text.clone()).collect();
             (f.name.span, names.into())
         })
+        .collect()
+}
+
+/// The names of the program's functions, whose calls read plain variable
+/// arguments late (ADR 0240).
+fn function_names(program: &Program) -> HashSet<&str> {
+    program
+        .functions
+        .iter()
+        .map(|f| f.name.text.as_str())
         .collect()
 }
 
@@ -478,12 +558,17 @@ struct Site {
 /// Backward liveness over one function and its closures.
 struct Liveness<'a> {
     definitions: &'a HashMap<Span, Span, SpanState>,
+    /// The program's functions (ADR 0240).
+    functions: &'a HashSet<&'a str>,
     locals: HashSet<Binding>,
     pinned: HashMap<Binding, (Span, bool)>,
     moves: HashSet<Span>,
     /// Field reads `x.f` that move the field: the span of `x`, then of
     /// `x.f` (ADR 0228).
     field_moves: HashMap<Span, Span>,
+    /// Calls whose plain variable arguments are read after the others
+    /// (ADR 0240).
+    late_calls: HashSet<Span>,
     why: HashMap<Span, Why>,
     loops: Vec<Loop>,
     closures: Vec<Span>,
@@ -497,7 +582,12 @@ struct Liveness<'a> {
 }
 
 impl<'a> Liveness<'a> {
-    fn new(definitions: &'a HashMap<Span, Span, SpanState>, f: &Function, record: bool) -> Self {
+    fn new(
+        definitions: &'a HashMap<Span, Span, SpanState>,
+        functions: &'a HashSet<&'a str>,
+        f: &Function,
+        record: bool,
+    ) -> Self {
         let mut locals: HashSet<Binding> = f.params.iter().map(|(n, _)| n.span).collect();
         let mut pinned = HashMap::new();
         for e in f
@@ -534,10 +624,12 @@ impl<'a> Liveness<'a> {
         });
         Self {
             definitions,
+            functions,
             locals,
             pinned,
             moves: HashSet::new(),
             field_moves: HashMap::new(),
+            late_calls: HashSet::new(),
             why: HashMap::new(),
             loops: vec![],
             closures: vec![],
@@ -715,8 +807,21 @@ impl<'a> Liveness<'a> {
             // call only keeps more bindings live; a move it marks never runs
             // and leaves the binding in place.
             Call(n, args) => {
-                for a in args.iter().rev() {
-                    live = self.expr(a, live);
+                match self.local(n) {
+                    None if self.functions.contains(n.text.as_str()) && late_arguments(args) => {
+                        // Plain variables are read after the other
+                        // arguments (ADR 0240).
+                        self.late_calls.insert(e.span);
+                        let order: Vec<usize> = argument_order(args).collect();
+                        for &i in order.iter().rev() {
+                            live = self.expr(&args[i], live);
+                        }
+                    }
+                    _ => {
+                        for a in args.iter().rev() {
+                            live = self.expr(a, live);
+                        }
+                    }
                 }
                 if let Some(b) = self.local(n) {
                     live.insert(b, Next::Use(n.span));
@@ -1170,24 +1275,60 @@ impl Why {
     }
 }
 
-/// Another holder of a binding's value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The storage types through which two values may share storage, or
+/// `None` for any (ADR 0239). A row pushed onto `c` from `a[i]` shares only
+/// storage of the row's type with `a`, so an update of `c` itself, which
+/// writes the outer array, does not copy.
+type Limit = Option<Vec<crate::Ty>>;
+
+/// The types both limits allow.
+fn meet(a: &Limit, b: &Limit) -> Limit {
+    match (a, b) {
+        (None, other) | (other, None) => other.clone(),
+        (Some(x), Some(y)) => Some(x.iter().filter(|t| y.contains(t)).cloned().collect()),
+    }
+}
+
+/// Whether a limit allows some storage at all.
+fn some_storage(limit: &Limit) -> bool {
+    limit.as_ref().is_none_or(|types| !types.is_empty())
+}
+
+/// Another holder of a binding's value, and the storage types they may
+/// share (ADR 0239).
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Source {
     /// Shared with this binding since this span.
-    Holder(Binding, Span),
-    /// Still the value passed for parameter `.1` of function `.0`.
-    Param(usize, usize),
+    Holder(Binding, Span, Limit),
+    /// Still (part of) the value passed for parameter `.1` of function `.0`.
+    Param(usize, usize, Limit),
+}
+
+impl Source {
+    fn limit(&self) -> &Limit {
+        match self {
+            Self::Holder(.., limit) | Self::Param(.., limit) => limit,
+        }
+    }
+
+    fn restricted(&self, to: &Limit) -> Self {
+        match self {
+            Self::Holder(b, at, limit) => Self::Holder(*b, *at, meet(limit, to)),
+            Self::Param(f, p, limit) => Self::Param(*f, *p, meet(limit, to)),
+        }
+    }
 }
 
 type Sources = HashMap<Binding, Vec<Source>>;
 
-/// The bindings whose values an expression's result may contain.
+/// The bindings whose values an expression's result may contain, each with
+/// the storage types the result may share with it.
 #[derive(Default)]
 struct Flow {
     /// Read without moving: the result shares with these bindings.
-    shared: Vec<Binding>,
+    shared: Vec<(Binding, Limit)>,
     /// Moved in: the result takes over these bindings' sources.
-    moved: Vec<Binding>,
+    moved: Vec<(Binding, Limit)>,
     inherited: Vec<Source>,
 }
 
@@ -1196,6 +1337,26 @@ impl Flow {
         self.shared.extend(other.shared);
         self.moved.extend(other.moved);
         self.inherited.extend(other.inherited);
+    }
+
+    /// The flow of a value that can contain only storage of these types.
+    fn restrict(&mut self, to: &Limit) {
+        for (_, limit) in self.shared.iter_mut().chain(self.moved.iter_mut()) {
+            *limit = meet(limit, to);
+        }
+        self.shared.retain(|(_, limit)| some_storage(limit));
+        self.moved.retain(|(_, limit)| some_storage(limit));
+        self.inherited = self
+            .inherited
+            .iter()
+            .map(|s| s.restricted(to))
+            .filter(|s| some_storage(s.limit()))
+            .collect();
+    }
+
+    /// The bindings read without moving.
+    fn bindings(&self) -> impl Iterator<Item = Binding> + '_ {
+        self.shared.iter().map(|(b, _)| *b)
     }
 }
 
@@ -1309,10 +1470,30 @@ const PROJECTIONS: &[&str] = &[
     "slice",
 ];
 
-/// A parameter that receives a shared argument, or forwards its own.
+/// A parameter that receives a shared argument, or forwards its own, with
+/// the storage types the argument may share (ADR 0239).
 enum Fact {
-    Direct(CopyReason),
-    Forward(usize, usize, Span, String, bool),
+    Direct(CopyReason, Limit),
+    Forward(usize, usize, Span, String, bool, Limit),
+}
+
+/// A parameter whose value an update writes: the function and parameter,
+/// and the written storage types it may share with the caller's argument.
+type ParamWrite = ((usize, usize), Limit);
+
+/// Whether a parameter's reasons already cover every type of `limit`.
+fn covered(reasons: &[(CopyReason, Limit)], limit: &Limit) -> bool {
+    if reasons.iter().any(|(_, l)| l.is_none()) {
+        return true;
+    }
+    let Some(types) = limit else {
+        return false;
+    };
+    types.iter().all(|t| {
+        reasons
+            .iter()
+            .any(|(_, l)| l.as_ref().is_some_and(|l| l.contains(t)))
+    })
 }
 
 struct Report<'a, 'c> {
@@ -1328,7 +1509,7 @@ struct Report<'a, 'c> {
     /// loop and its iterated expression.
     iterated: Vec<(Binding, Span, Span)>,
     task: bool,
-    notes: HashMap<Span, (CopyNote, Option<(usize, usize)>)>,
+    notes: HashMap<Span, (CopyNote, Vec<ParamWrite>)>,
     facts: HashMap<(usize, usize), Vec<Fact>>,
 }
 
@@ -1370,11 +1551,12 @@ pub(crate) fn report(
         .collect();
     let mut notes = HashMap::new();
     let mut facts: HashMap<(usize, usize), Vec<Fact>> = HashMap::new();
+    let callees = function_names(program);
     for (index, f) in all.iter().enumerate() {
         if f.ghost || f.extern_c || f.name.text == "@session" || derived[index] || generated(f) {
             continue;
         }
-        let mut pass = Liveness::new(definitions, f, true);
+        let mut pass = Liveness::new(definitions, &callees, f, true);
         pass.function(f);
         if pass.poisoned {
             continue;
@@ -1405,7 +1587,8 @@ pub(crate) fn report(
         };
         for (i, (n, _)) in f.params.iter().enumerate() {
             if r.storage(n.span) {
-                r.state.insert(n.span, vec![Source::Param(index, i)]);
+                let limit = r.parts(n.span);
+                r.state.insert(n.span, vec![Source::Param(index, i, limit)]);
             }
         }
         r.expr(&f.body);
@@ -1417,30 +1600,40 @@ pub(crate) fn report(
         }
     }
     // A parameter copies when any caller passes a shared value, directly or
-    // through its own parameter.
-    let mut resolved: HashMap<(usize, usize), CopyReason> = HashMap::new();
+    // through its own parameter, and the shared storage is of a type the
+    // update writes. Each parameter keeps a reason for every type some
+    // caller shares, so the search ends; keys are visited in order so the
+    // reason given does not depend on hashing.
+    let mut keys: Vec<(usize, usize)> = facts.keys().copied().collect();
+    keys.sort_unstable();
+    let mut resolved: HashMap<(usize, usize), Vec<(CopyReason, Limit)>> = HashMap::new();
     loop {
         let mut changed = false;
-        for (key, list) in &facts {
-            if resolved.contains_key(key) {
-                continue;
-            }
-            for fact in list {
-                let found = match fact {
-                    Fact::Direct(reason) => Some(reason.clone()),
-                    Fact::Forward(f, p, call, arg, task) => {
-                        resolved.get(&(*f, *p)).map(|inner| CopyReason::Argument {
-                            call: *call,
-                            arg: arg.clone(),
-                            task: *task,
-                            because: Box::new(inner.clone()),
+        for key in &keys {
+            for fact in &facts[key] {
+                let found: Vec<(CopyReason, Limit)> = match fact {
+                    Fact::Direct(reason, limit) => vec![(reason.clone(), limit.clone())],
+                    Fact::Forward(f, p, call, arg, task, limit) => resolved
+                        .get(&(*f, *p))
+                        .into_iter()
+                        .flatten()
+                        .map(|(inner, l)| {
+                            let reason = CopyReason::Argument {
+                                call: *call,
+                                arg: arg.clone(),
+                                task: *task,
+                                because: Box::new(inner.clone()),
+                            };
+                            (reason, meet(limit, l))
                         })
-                    }
+                        .collect(),
                 };
-                if let Some(reason) = found {
-                    resolved.insert(*key, reason);
-                    changed = true;
-                    break;
+                for (reason, limit) in found {
+                    let entry = resolved.entry(*key).or_default();
+                    if some_storage(&limit) && !covered(entry, &limit) {
+                        entry.push((reason, limit));
+                        changed = true;
+                    }
                 }
             }
         }
@@ -1450,10 +1643,15 @@ pub(crate) fn report(
     }
     let mut out: Vec<CopyNote> = notes
         .into_values()
-        .filter_map(|(mut note, param)| {
-            if let Some(key) = param {
-                note.reason = resolved.get(&key)?.clone();
+        .filter_map(|(mut note, params)| {
+            if params.is_empty() {
+                return Some(note);
             }
+            note.reason = params.iter().find_map(|(key, written)| {
+                resolved.get(key)?.iter().find_map(|(reason, limit)| {
+                    some_storage(&meet(written, limit)).then(|| reason.clone())
+                })
+            })?;
             Some(note)
         })
         .collect();
@@ -1479,13 +1677,11 @@ impl Report<'_, '_> {
         parts(&self.checked.globals, ty, &mut out).then_some(out)
     }
 
-    /// Whether two bindings' values can share storage: some storage type
-    /// is part of both their types.
-    fn shares(&self, a: Binding, b: Binding) -> bool {
-        match (self.parts(a), self.parts(b)) {
-            (Some(x), Some(y)) => x.iter().any(|t| y.contains(t)),
-            _ => true,
-        }
+    /// The storage types of an expression's value, or `None` for any.
+    fn limit_of(&self, e: Span) -> Limit {
+        let ty = self.checked.type_at(e)?;
+        let mut out = vec![];
+        parts(&self.checked.globals, ty, &mut out).then_some(out)
     }
 
     /// The types of the values an update changes in place: the operand,
@@ -1543,45 +1739,59 @@ impl Report<'_, '_> {
     }
 
     /// Record that `holder` now holds (part of) the value described by `flow`.
-    fn bind(&mut self, holder: Binding, mut flow: Flow, at: Span) {
+    fn bind(&mut self, holder: Binding, flow: Flow, at: Span) {
         if !self.storage(holder) {
             // Its value cannot contain another binding's storage.
-            for old in flow.moved {
+            for (old, _) in flow.moved {
                 self.release(old);
             }
             self.state.insert(holder, vec![]);
             return;
         }
-        flow.shared
-            .retain(|&b| self.storage(b) && self.shares(holder, b));
-        flow.inherited.retain(|s| match *s {
-            Source::Param(f, p) => self.shares(holder, self.params[f][p]),
-            Source::Holder(b, _) => self.shares(holder, b),
-        });
-        let mut sources = flow.inherited;
-        for &old in &flow.moved {
+        // Two values share only storage of a type both may contain.
+        let mine = self.parts(holder);
+        let mut sources: Vec<Source> = vec![];
+        for s in flow.inherited {
+            let other = match s {
+                Source::Param(f, p, _) => self.parts(self.params[f][p]),
+                Source::Holder(b, ..) => self.parts(b),
+            };
+            let s = s.restricted(&meet(&mine, &other));
+            if some_storage(s.limit()) {
+                sources.push(s);
+            }
+        }
+        for (old, limit) in flow.moved {
+            let limit = meet(&limit, &mine);
             for list in self.state.values_mut() {
                 for s in list.iter_mut() {
-                    if let Source::Holder(b, _) = s
+                    if let Source::Holder(b, _, l) = s
                         && *b == old
                     {
                         *b = holder;
+                        *l = meet(l, &limit);
                     }
                 }
+                list.retain(|s| some_storage(s.limit()));
             }
             self.state.remove(&old);
         }
-        for &other in &flow.shared {
-            if other == holder {
+        for (other, limit) in flow.shared {
+            if other == holder || !self.storage(other) {
                 continue;
             }
-            sources.push(Source::Holder(other, at));
+            let limit = meet(&meet(&limit, &mine), &self.parts(other));
+            if !some_storage(&limit) {
+                continue;
+            }
+            sources.push(Source::Holder(other, at, limit.clone()));
             let list = self.state.entry(other).or_default();
-            if !list.contains(&Source::Holder(holder, at)) {
-                list.push(Source::Holder(holder, at));
+            let back = Source::Holder(holder, at, limit);
+            if !list.contains(&back) {
+                list.push(back);
             }
         }
-        sources.retain(|s| !matches!(s, Source::Holder(b, _) if *b == holder));
+        sources.retain(|s| !matches!(s, Source::Holder(b, ..) if *b == holder));
         sources.dedup();
         self.state.insert(holder, sources);
     }
@@ -1590,7 +1800,7 @@ impl Report<'_, '_> {
     fn release(&mut self, holder: Binding) {
         self.state.remove(&holder);
         for list in self.state.values_mut() {
-            list.retain(|s| !matches!(s, Source::Holder(b, _) if *b == holder));
+            list.retain(|s| !matches!(s, Source::Holder(b, ..) if *b == holder));
         }
     }
 
@@ -1601,11 +1811,19 @@ impl Report<'_, '_> {
         if self.notes.contains_key(&site.span) {
             return;
         }
+        // `r.set(v)` on a `Cell` or another shared handle writes the shared
+        // state and copies nothing (ADR 0239).
+        if matches!(
+            self.checked.type_at(site.binding),
+            Some(crate::Ty::Shared(..) | crate::Ty::Resource(_))
+        ) {
+            return;
+        }
         if !site.place {
             match self.pass.why.get(&read).copied() {
                 Some(why) => {
                     if let Some(reason) = why.reason() {
-                        self.note(&site, reason, None);
+                        self.note(&site, reason, vec![]);
                     }
                     return;
                 }
@@ -1613,7 +1831,7 @@ impl Report<'_, '_> {
                 None => {
                     // A last use that keeps a resource-holding value.
                     if self.pass.moves.contains(&read) {
-                        self.note(&site, CopyReason::Resource(site.binding), None);
+                        self.note(&site, CopyReason::Resource(site.binding), vec![]);
                     }
                     return;
                 }
@@ -1628,37 +1846,45 @@ impl Report<'_, '_> {
             .rev()
             .find(|(b, _, items)| *b == site.binding && self.holds(*items, written.as_deref()))
         {
-            self.note(&site, CopyReason::Iterated(at), None);
+            self.note(&site, CopyReason::Iterated(at), vec![]);
             return;
         }
         let sources = self.state.get(&site.binding).cloned().unwrap_or_default();
+        // The update copies only storage it writes: pushing onto `c`, whose
+        // rows may be rows of `a`, writes the outer array alone (ADR 0239).
         for s in &sources {
-            if let Source::Holder(h, at) = *s
-                && let Some(next) = site.after.get(&h)
-                && self.contains_any(h, written.as_deref())
+            if let Source::Holder(h, at, limit) = s
+                && let Some(next) = site.after.get(h)
+                && some_storage(&meet(limit, &written))
+                && self.contains_any(*h, written.as_deref())
             {
                 let next = match next {
                     Next::Use(s) | Next::Iteration(s) => *s,
                 };
                 let reason = CopyReason::Shared {
-                    with: self.name(h),
-                    at,
+                    with: self.name(*h),
+                    at: *at,
                     next,
                 };
-                self.note(&site, reason, None);
+                self.note(&site, reason, vec![]);
                 return;
             }
         }
-        for s in sources {
-            if let Source::Param(f, p) = s {
-                // Resolved once every caller has been seen.
-                self.note(&site, CopyReason::UsedLater(site.span), Some((f, p)));
-                return;
-            }
+        // Resolved once every caller has been seen.
+        let params: Vec<ParamWrite> = sources
+            .iter()
+            .filter_map(|s| match s {
+                Source::Param(f, p, limit) => Some(((*f, *p), meet(limit, &written))),
+                Source::Holder(..) => None,
+            })
+            .filter(|(_, limit)| some_storage(limit))
+            .collect();
+        if !params.is_empty() {
+            self.note(&site, CopyReason::UsedLater(site.span), params);
         }
     }
 
-    fn note(&mut self, site: &Site, reason: CopyReason, param: Option<(usize, usize)>) {
+    fn note(&mut self, site: &Site, reason: CopyReason, params: Vec<ParamWrite>) {
         self.notes.insert(
             site.span,
             (
@@ -1668,7 +1894,7 @@ impl Report<'_, '_> {
                     update: site.update.clone(),
                     reason,
                 },
-                param,
+                params,
             ),
         );
     }
@@ -1677,6 +1903,8 @@ impl Report<'_, '_> {
     /// parameter it is passed to.
     fn call(&mut self, callee: usize, args: &[&Expr]) {
         for (i, arg) in args.iter().enumerate() {
+            // The argument shares at most the storage its type may contain.
+            let limit = self.limit_of(arg.span);
             // A field passed while its record is read again is shared with
             // the record unless it moves out of it (ADR 0228).
             if let ExprKind::Field(base, f) = &arg.kind
@@ -1686,12 +1914,13 @@ impl Report<'_, '_> {
                 && !self.checked.globals.field_moves.contains(&y.span)
                 && let Some(reason) = self.pass.why.get(&y.span).and_then(|w| w.reason())
             {
-                let fact = Fact::Direct(CopyReason::Argument {
+                let reason = CopyReason::Argument {
                     call: arg.span,
                     arg: format!("{}.{}", y.text, f.text),
                     task: self.task,
                     because: Box::new(reason),
-                });
+                };
+                let fact = Fact::Direct(reason, limit);
                 self.facts.entry((callee, i)).or_default().push(fact);
                 continue;
             }
@@ -1701,34 +1930,38 @@ impl Report<'_, '_> {
             let Some(b) = self.pass.local(y) else {
                 continue;
             };
-            let fact = match self.pass.why.get(&y.span).and_then(|w| w.reason()) {
-                Some(reason) => Some(Fact::Direct(CopyReason::Argument {
-                    call: arg.span,
-                    arg: y.text.clone(),
-                    task: self.task,
-                    because: Box::new(reason),
-                })),
-                None if self.moved(y.span) => self.state.get(&b).and_then(|list| {
-                    list.iter().find_map(|s| match *s {
-                        Source::Param(f, p) => {
-                            Some(Fact::Forward(f, p, arg.span, y.text.clone(), self.task))
-                        }
+            let argument = |because| CopyReason::Argument {
+                call: arg.span,
+                arg: y.text.clone(),
+                task: self.task,
+                because: Box::new(because),
+            };
+            let facts = match self.pass.why.get(&y.span).and_then(|w| w.reason()) {
+                Some(reason) => vec![Fact::Direct(argument(reason), limit)],
+                // A moved argument forwards what its own parameter shares.
+                None if self.moved(y.span) => self
+                    .state
+                    .get(&b)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| match s {
+                        Source::Param(f, p, l) => Some(Fact::Forward(
+                            *f,
+                            *p,
+                            arg.span,
+                            y.text.clone(),
+                            self.task,
+                            meet(l, &limit),
+                        )),
                         Source::Holder(..) => None,
                     })
-                }),
+                    .collect(),
                 None if self.pass.moves.contains(&y.span) => {
-                    Some(Fact::Direct(CopyReason::Argument {
-                        call: arg.span,
-                        arg: y.text.clone(),
-                        task: self.task,
-                        because: Box::new(CopyReason::Resource(b)),
-                    }))
+                    vec![Fact::Direct(argument(CopyReason::Resource(b)), limit)]
                 }
-                None => None,
+                None => vec![],
             };
-            if let Some(fact) = fact {
-                self.facts.entry((callee, i)).or_default().push(fact);
-            }
+            self.facts.entry((callee, i)).or_default().extend(facts);
         }
     }
 
@@ -1744,13 +1977,16 @@ impl Report<'_, '_> {
     }
 
     fn expr(&mut self, e: &Expr) -> Flow {
-        let flow = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || self.eval(e));
+        let mut flow = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || self.eval(e));
         // A value without storage, such as `xs[i]` of an `Array[Int]` or
-        // `cfg.w.unwrap()`, carries no binding's storage (ADR 0232).
-        match self.checked.type_at(e.span) {
-            Some(ty) if !holds_storage(&self.checked.globals, ty) => Flow::default(),
-            _ => flow,
+        // `cfg.w.unwrap()`, carries no binding's storage (ADR 0232). Any
+        // other value shares only storage of the types it may contain, such
+        // as the rows of `a` for `a[i]` (ADR 0239).
+        let limit = self.limit_of(e.span);
+        if limit.is_some() {
+            flow.restrict(&limit);
         }
+        flow
     }
 
     fn eval(&mut self, e: &Expr) -> Flow {
@@ -1764,16 +2000,16 @@ impl Report<'_, '_> {
                 let sources = self.state.get(&b).cloned().unwrap_or_default();
                 if self.moved(n.span) {
                     Flow {
-                        moved: vec![b],
+                        moved: vec![(b, None)],
                         inherited: sources,
                         ..Flow::default()
                     }
                 } else {
-                    let mut shared = vec![b];
+                    let mut shared = vec![(b, None)];
                     let mut inherited = vec![];
                     for s in sources {
                         match s {
-                            Source::Holder(h, _) => shared.push(h),
+                            Source::Holder(h, _, limit) => shared.push((h, limit)),
                             param @ Source::Param(..) => inherited.push(param),
                         }
                     }
@@ -1962,7 +2198,7 @@ impl Report<'_, '_> {
             For(p, items, _, body) => {
                 let source = self.expr(items);
                 let pushed = source.shared.len();
-                for &b in &source.shared {
+                for b in source.bindings().collect::<Vec<_>>() {
                     self.iterated.push((b, e.span, items.span));
                 }
                 for _ in 0..2 {
@@ -1997,9 +2233,9 @@ impl Report<'_, '_> {
                 each_name(&c.body, &mut |n| {
                     if let Some(b) = self.pass.local(n)
                         && !contains(e.span, b)
-                        && !shared.contains(&b)
+                        && !shared.contains(&(b, None))
                     {
-                        shared.push(b);
+                        shared.push((b, None));
                     }
                 });
                 Flow {
@@ -2080,13 +2316,17 @@ impl Report<'_, '_> {
                 {
                     // The stored value now also lives inside the target.
                     let mut sources = self.state.remove(&b).unwrap_or_default();
-                    for &other in &flow.shared {
-                        if other != b && self.storage(other) && self.shares(b, other) {
-                            sources.push(Source::Holder(other, n.span));
+                    for (other, limit) in flow.shared {
+                        if other == b || !self.storage(other) {
+                            continue;
+                        }
+                        let limit = meet(&meet(&limit, &self.parts(b)), &self.parts(other));
+                        if some_storage(&limit) {
+                            sources.push(Source::Holder(other, n.span, limit.clone()));
                             self.state
                                 .entry(other)
                                 .or_default()
-                                .push(Source::Holder(b, n.span));
+                                .push(Source::Holder(b, n.span, limit));
                         }
                     }
                     self.state.insert(b, sources);

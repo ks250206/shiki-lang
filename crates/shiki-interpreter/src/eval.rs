@@ -1791,6 +1791,18 @@ impl Vm<'_> {
         !self.globals.moves.is_empty() && self.globals.moves.contains(&n.span)
     }
 
+    /// Whether the arguments of the call at `call` are read in
+    /// `uniqueness::argument_order`: plain variables after the others,
+    /// where the analysis assumed so and one of them moves (ADR 0240).
+    fn late_arguments(&self, call: Span, args: &[Expr]) -> bool {
+        args.len() > 1
+            && !self.globals.late_calls.is_empty()
+            && self.globals.late_calls.contains(&call)
+            && args
+                .iter()
+                .any(|a| matches!(&a.kind, ExprKind::Var(v) if self.moves(v)))
+    }
+
     /// Whether this read of `n.f` is the last use of the field of a local
     /// that is used again, and moves the field (ADR 0228).
     #[inline]
@@ -2430,10 +2442,11 @@ impl Vm<'_> {
                     .rev()
                     .find_map(|scope| scope.get(&n.text))
                     .cloned();
-                let args = args
-                    .iter()
-                    .map(|arg| self.expr(arg, env))
-                    .collect::<Result<Vec<_>, _>>()?;
+                // A moved variable argument is read after the others
+                // (ADR 0240).
+                let late = self.late_arguments(span, args);
+                let args =
+                    crate::uniqueness::evaluate_arguments(args, late, |arg| self.expr(arg, env))?;
                 self.call(n, local, args, span)?
             }
             Struct(name, fields) | Validated(name, fields) => {

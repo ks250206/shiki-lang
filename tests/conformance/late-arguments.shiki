@@ -1,0 +1,94 @@
+// A call of a function of the program reads its plain variable arguments
+// after the others (ADR 0240): `nn = connect(nn, nn.ins, ..)` moves `nn`
+// into the call, which then updates it in place. Every target prints the
+// same values, whichever argument is a variable's last use.
+struct Net { syn: Array[Int], ins: Array[Int], outs: Array[Int] }
+struct P(Int, Array[Int], Int)
+
+fn connect(net: Net, sources: Array[Int], k: Int) -> Net {
+  let mut nn = net
+  for s in sources {
+    nn.syn = nn.syn.push(s * 10 + k)
+  }
+  nn
+}
+
+fn order(a: Array[Int], b: Int, c: Array[Int]) -> Int {
+  a.len() * 100 + b * 10 + c.len()
+}
+
+fn pair(a: Array[Int], b: Array[Int]) -> (Array[Int], Array[Int]) {
+  (a, b)
+}
+
+fn scalars(a: Int, b: Int, c: Int) -> Int {
+  a * 100 + b * 10 + c
+}
+
+fn apply(xs: Array[Int], f: fn(Int) -> Int) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for x in xs {
+    out = out.push(f(x))
+  }
+  out
+}
+
+fn first(xs: Array[Int], fallback: Option[Int]) -> Option[Int] {
+  if xs.is_empty() { fallback } else { Some(xs[0]) }
+}
+
+fn lookup(xs: Array[Int], i: Int) -> Option[Int] {
+  let item = first(xs, if i < xs.len() { Some(xs[i]) } else { None })?
+  Some(item + xs.len())
+}
+
+fn id(xs: Array[Int]) -> Array[Int] { xs }
+
+fn poke(a: Array[Int], b: Array[Int]) -> (Array[Int], Array[Int]) {
+  let mut c = a
+  c[0] = 9
+  (c, b)
+}
+
+fn main() effects { Console } {
+  let mut nn = Net { syn: [], ins: [1, 2], outs: [3] }
+  for i in 0..<4 {
+    nn = connect(nn, nn.ins, nn.outs.len() + i)
+  }
+  println(nn.syn)
+
+  // The last use of `xs` is the first argument; the others read it before.
+  let xs = [1, 2, 3]
+  println(order(xs, xs.len(), xs.push(4)))
+
+  // The same variable twice: the second read is the last.
+  let ys = [5]
+  println(pair(ys, ys))
+
+  // Scalars whose last use comes first.
+  let i = 4
+  println(scalars(i, i + 1, i * 2))
+
+  // A closure and a nested call after the variable.
+  let zs = [1, 2]
+  println(apply(zs, fn(x: Int) { x + zs.len() }))
+  println(lookup([7, 8], 1))
+  println(lookup([], 0))
+
+  // Only calls of the program's functions read variables late: in a
+  // tuple, a tuple struct or an array the last use of `n` is in `n + 1`.
+  let n = 3
+  let tail = [1]
+  println((n, tail, n + 1))
+  let m = 3
+  let t2 = [2]
+  println(P(m, t2, m + 1))
+  let w = 4
+  let ws = [w, w + 1]
+  println([w, ws.len(), w + 1])
+
+  // `xs` moves into `poke` after `id(xs)` took a reference: the update
+  // copies it.
+  let xs = [1, 2]
+  println(poke(xs, id(xs)))
+}

@@ -570,6 +570,9 @@ fn compare_execution_and_trap_spans() {
         // Early exits leave the callback, not the enclosing function.
         "direct-callback-exits",
         "direct-queries-and-counts",
+        // Plain variable arguments read after the others (ADR 0240).
+        "late-arguments",
+        "late-arguments-full",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
