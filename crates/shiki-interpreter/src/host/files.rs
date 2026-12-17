@@ -490,11 +490,20 @@ impl Files {
         let modify = self.modify.as_ref().ok_or_else(denied)?;
         let mut state = temporaries.0.lock().unwrap_or_else(|e| e.into_inner());
         if name == "Fs.remove_temp" {
-            let path = relative(text(&args[0]))?;
+            let path: PathBuf = relative(text(&args[0]))?
+                .components()
+                .filter(|c| !matches!(c, Component::CurDir))
+                .collect();
             let index = state
                 .entries
                 .iter()
-                .position(|entry| Path::new(entry) == path)
+                .position(|entry| {
+                    let normalized: PathBuf = Path::new(entry)
+                        .components()
+                        .filter(|c| !matches!(c, Component::CurDir))
+                        .collect();
+                    normalized == path
+                })
                 .ok_or("expected a path returned by Fs.create_temp_dir or Fs.create_temp_file")?;
             remove_entry(modify, &state.entries[index])?;
             state.entries.remove(index);

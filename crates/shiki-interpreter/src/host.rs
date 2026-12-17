@@ -476,6 +476,11 @@ impl Policy {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         let mut policy: Self =
             serde_json::from_slice(&bytes).map_err(|e| with_closest(e.to_string()))?;
+        for var in &policy.environment {
+            if var.is_empty() || var.contains(['=', '\0']) {
+                return Err(format!("invalid environment variable name: '{var}'"));
+            }
+        }
         let base = Path::new(path).parent().unwrap_or(Path::new("."));
         for grant in policy.c_functions.values_mut() {
             grant.resolve(base).map_err(|e| e.to_string())?;

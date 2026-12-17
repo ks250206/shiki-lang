@@ -180,10 +180,30 @@ pub fn get_path(root: Value, pointer: String) -> Result[Option[Value], String] {
   let mut cur = root
   for raw in segments {
     let seg = if raw.contains("~") {
-      if raw.replace("~0", "").replace("~1", "").contains("~") {
-        return Err("invalid JSON Pointer escape")
+      let chars = raw.chars().collect()
+      let mut out = ""
+      let mut i = 0
+      while i < chars.len() {
+        let c = chars[i]
+        if c == '~' {
+          if i + 1 >= chars.len() {
+            return Err("invalid JSON Pointer escape")
+          }
+          let next = chars[i + 1]
+          if next == '0' {
+            out = out + "~"
+          } else if next == '1' {
+            out = out + "/"
+          } else {
+            return Err("invalid JSON Pointer escape")
+          }
+          i += 2
+        } else {
+          out = out + c.to_string()
+          i += 1
+        }
       }
-      raw.replace("~1", "/").replace("~0", "~")
+      out
     } else {
       raw
     }

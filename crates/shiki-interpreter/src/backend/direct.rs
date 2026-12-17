@@ -1819,7 +1819,10 @@ impl Direct<'_> {
                 format!("let _={};", self.expr(value)?)
             }
             Statement::Let { name, value, .. } => {
-                let ty = self.checked.type_at(value.span);
+                let ty = match self.checked.type_at(value.span) {
+                    Some(Ty::Never) | None => self.checked.type_at(name.span),
+                    other => other,
+                };
                 let code = format!(
                     "let mut {}{}={};",
                     local(&name.text),
@@ -1846,7 +1849,13 @@ impl Direct<'_> {
                     kind: ExprKind::Binary(op, l, r),
                     ..
                 },
-            ) if crate::value::is_comparison(op) => {
+            ) if crate::value::is_comparison(op)
+                && !self
+                    .checked
+                    .globals
+                    .rewrites
+                    .contains_key(&(std::ptr::from_ref(e) as usize)) =>
+            {
                 let shown = |ty: &Ty| match ty {
                     Ty::Array(item) => scalar(item).is_some() && unit(item).is_none(),
                     _ => scalar(ty).is_some() && unit(ty).is_none(),

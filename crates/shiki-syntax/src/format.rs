@@ -32,9 +32,10 @@ fn needs_space(prev: &str, current: &str, prefix: bool, binding: bool) -> bool {
         return false;
     }
     if matches!(current, "(" | "[") {
-        // `"text"[1..<3]` slices a string literal (#216).
+        // `"text"[1..<3]` and `r#"text"#[1..<3]` slice a string literal (#216, #409).
         return !matches!(prev, ")" | "]" | "?" | "}")
-            && !(current == "[" && prev.ends_with('"'))
+            && !(current == "["
+                && (prev.ends_with('"') || (prev.starts_with('r') && prev.ends_with('#'))))
             && (matches!(
                 prev,
                 "let"
@@ -45,6 +46,7 @@ fn needs_space(prev: &str, current: &str, prefix: bool, binding: bool) -> bool {
                     | "break"
                     | "return"
                     | "yield"
+                    | "await"
                     | "assert"
                     | "match"
                     | "requires"
@@ -103,6 +105,7 @@ fn unary(prev: &str) -> bool {
                 | "..="
                 | "|>"
                 | "=>"
+                | "==>"
                 | "if"
                 | "while"
                 | "break"
@@ -131,6 +134,7 @@ fn continues(code: &str, before: &str) -> bool {
             | "&&"
             | "||"
             | "&"
+            | "|"
             | "^"
             | "=="
             | "!="
@@ -141,6 +145,7 @@ fn continues(code: &str, before: &str) -> bool {
             | "<<"
             | ">>"
             | "|>"
+            | "==>"
     ) && !(code == "*" && before == ".")
 }
 
@@ -257,8 +262,32 @@ pub fn format_source(source: &str) -> Fallible<String> {
         } else if word == "}" {
             selection = false;
         }
-        if word == "struct" && stack.is_empty() {
+        if stack.is_empty() && !comment && word == "struct" {
             record = true;
+        } else if stack.is_empty()
+            && !comment
+            && matches!(
+                word,
+                "fn" | "async"
+                    | "generator"
+                    | "enum"
+                    | "trait"
+                    | "impl"
+                    | "const"
+                    | "type"
+                    | "newtype"
+                    | "effect"
+                    | "macro"
+                    | "ghost"
+                    | "lemma"
+                    | "theorem"
+                    | "axiom"
+                    | "extern"
+                    | "import"
+                    | "@"
+            )
+        {
+            record = false;
         }
         if word == "}" && stack.len() == 1 {
             record = false;

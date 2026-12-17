@@ -300,13 +300,13 @@ impl Builder<'_> {
                 let pairs = (0..fields.len())
                     .map(|i| (self.var(&format!("%l{i}")), self.var(&format!("%r{i}"))))
                     .collect();
-                let inner = vec![
-                    self.arm(
-                        self.variant_pattern(v, fields.len(), Some("%r")),
-                        self.lexicographic(pairs),
-                    ),
-                    self.arm(self.pattern(PatKind::Wild), self.int(0)),
-                ];
+                let mut inner = vec![self.arm(
+                    self.variant_pattern(v, fields.len(), Some("%r")),
+                    self.lexicographic(pairs),
+                )];
+                if variants.len() > 1 {
+                    inner.push(self.arm(self.pattern(PatKind::Wild), self.int(0)));
+                }
                 self.arm(
                     self.variant_pattern(v, fields.len(), Some("%l")),
                     self.expr(ExprKind::Match(Box::new(self.var("%other")), inner)),
@@ -453,9 +453,9 @@ pub(super) fn auto_defaults(
         {
             continue;
         }
-        let has_invariant = functions
-            .iter()
-            .any(|f| f.name.text == format!("{}@try_from", s.name.text));
+        let has_invariant = functions.iter().any(|f| {
+            f.name.text == format!("{}@try_from", s.name.text) && f.name.span == s.name.span
+        });
         if has_invariant && !s.generics.is_empty() {
             continue;
         }

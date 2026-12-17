@@ -4,12 +4,18 @@ module std.ulid
 // millisecond timestamp followed by 80 random bits, written as 26 Crockford
 // Base32 characters. Text order equals time order. Parsing accepts either
 // case and rejects I, L, O, U and values above 7ZZZZZZZZZZZZZZZZZZZZZZZZZ.
+@derive(Eq, Hash, Ord)
 pub struct ULID {
   text: String,
 }
 
 pub fn parse(text: String) -> Result[ULID, String] {
   Ok(ULID { text: Ident.ulid_encode(Ident.ulid_decode(text)?)? })
+}
+
+impl Parse for ULID {
+  type Error = String
+  fn parse(text: String) -> Result[ULID, String] { parse(text) }
 }
 
 // Canonical uppercase form.

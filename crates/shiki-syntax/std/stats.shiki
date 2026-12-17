@@ -1753,7 +1753,7 @@ impl DiscreteDistribution for Poisson {
 
   pub fn cdf(self: Self, k: Int) -> Result[F64, String] {
     if k < 0 { return Ok(0.0) }
-    gamma_inc_q((k + 1).to_f64(), self.lambda)
+    gamma_inc_q(k.to_f64() + 1.0, self.lambda)
   }
 
   pub fn ppf(self: Self, p: F64) -> Result[Int, String] {

@@ -136,9 +136,9 @@ fn export(
         Ty::Unit => "0u8",
         Ty::Bool => "u8::from(result)",
         Ty::Char => "u32::from(result)",
-        Ty::String => "OwnedBuffer::new(result.into_bytes())",
+        Ty::String => "crate::OwnedBuffer::new(result.into_bytes())",
         t if composite(t) => "wire_encode(&result)?",
-        Ty::Array(_) => "OwnedBuffer::new(result)",
+        Ty::Array(_) => "crate::OwnedBuffer::new(result)",
         _ => "result",
     };
     let symbol = format!("shiki_cs_call_{index}");

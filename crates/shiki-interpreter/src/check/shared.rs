@@ -116,6 +116,7 @@ impl Globals<'_> {
                 ));
             }
             Ty::Shared("Cell", t) => {
+                self.copyable(t, span, "Cell state must be copyable")?;
                 if let Some(reason) = self.cell_payload(t, bounds) {
                     return Err(Diagnostic::new("SHK-T007", span, reason));
                 }

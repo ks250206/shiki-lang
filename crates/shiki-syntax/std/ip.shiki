@@ -90,14 +90,18 @@ fn parse_strict_uint(s: String, max_val: Int, label: String) -> Result[Int, Stri
   Ok(n)
 }
 
-pub fn parse_v4(text: String) -> Result[Ipv4, String] {
-  let parts = text.trim().split(".")
+fn parse_v4_exact(text: String) -> Result[Ipv4, String] {
+  let parts = text.split(".")
   if parts.len() != 4 { return Err("expected 4 octets in IPv4 address") }
   let a = parse_strict_uint(parts[0], 255, "IPv4 octet")?
   let b = parse_strict_uint(parts[1], 255, "IPv4 octet")?
   let c = parse_strict_uint(parts[2], 255, "IPv4 octet")?
   let d = parse_strict_uint(parts[3], 255, "IPv4 octet")?
   Ipv4.try_from(a, b, c, d)
+}
+
+pub fn parse_v4(text: String) -> Result[Ipv4, String] {
+  parse_v4_exact(text.trim())
 }
 
 impl Ipv4 {
@@ -191,7 +195,7 @@ fn parse_hextet_group(raw: String, allow_embedded_v4: Bool) -> Result[Array[Int]
   for i in 0..<parts.len() {
     let part = parts[i]
     if allow_embedded_v4 && i == parts.len() - 1 && part.contains(".") {
-      let v4 = parse_v4(part)?
+      let v4 = parse_v4_exact(part)?
       out = out.push((v4.a << 8) | v4.b)
       out = out.push((v4.c << 8) | v4.d)
     } else {

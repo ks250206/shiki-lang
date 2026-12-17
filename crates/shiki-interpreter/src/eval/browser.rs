@@ -492,10 +492,17 @@ impl<'a> Vm<'a> {
                 lookup(env, name).assign_place(&steps, new, name.span)?;
             }
             Statement::Assert(test) if self.globals.ghost_clause(test) => {}
-            Statement::Assert(Expr {
-                kind: ExprKind::Binary(op, l, r),
-                span,
-            }) if crate::value::is_comparison(op) => {
+            Statement::Assert(
+                test @ Expr {
+                    kind: ExprKind::Binary(op, l, r),
+                    span,
+                },
+            ) if crate::value::is_comparison(op)
+                && !self
+                    .globals
+                    .rewrites
+                    .contains_key(&(std::ptr::from_ref(test) as usize)) =>
+            {
                 portable::check(*span)?;
                 let left = self.suspend(l, env).await?;
                 let right = self.suspend(r, env).await?;

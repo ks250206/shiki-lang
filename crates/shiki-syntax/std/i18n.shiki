@@ -105,8 +105,9 @@ pub fn unit(loc: Locale, value: F64, decimals: Int, symbol: String) -> Result[St
 pub fn currency(loc: Locale, value: F64, code: String) -> Result[String, String] {
   let data = locale_data(loc.tag)?
   let (symbol, digits) = currency_data(code)?
-  let sign = if value < 0.0 { "-" } else { "" }
   let n = number(loc, value.abs(), digits)?
+  let is_zero = n.chars().all(fn(c: Char) { !(c >= '1' && c <= '9') })
+  let sign = if value < 0.0 && !is_zero { "-" } else { "" }
   if data[2] == "after" {
     return Ok(sign + n + "\u{a0}" + symbol)
   }

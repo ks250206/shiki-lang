@@ -727,7 +727,7 @@ impl Checked<'_> {
         }
         let bodies = (self.program.functions.iter())
             .chain(self.program.impls.iter().flat_map(|i| &i.methods))
-            .filter(|f| !f.name.text.ends_with("@try_from"));
+            .filter(|f| !self.globals.is_invariant_ctor(f));
         let mut found = None;
         for f in bodies {
             f.body.any(&mut |e| {
@@ -788,10 +788,7 @@ impl Checked<'_> {
             // predicate in the same `@try_from` constructor (#246).
             let refined = s.fields.len() == 1
                 && s.fields[0].0.text == "@inner"
-                && self
-                    .globals
-                    .functions
-                    .contains_key(&format!("{}@try_from", s.name.text));
+                && self.globals.has_invariant_ctor(&s.name.text);
             if !(self.globals.guarded(&s.name.text) || refined) || !s.generics.is_empty() {
                 continue;
             }
@@ -1923,7 +1920,12 @@ impl Vm<'_> {
                     kind: ExprKind::Binary(op, l, r),
                     span,
                 },
-            ) if crate::value::is_comparison(op) => {
+            ) if crate::value::is_comparison(op)
+                && !self
+                    .globals
+                    .rewrites
+                    .contains_key(&(std::ptr::from_ref(test) as usize)) =>
+            {
                 #[cfg(not(target_family = "wasm"))]
                 self.visit(test, env)?;
                 #[cfg(target_family = "wasm")]

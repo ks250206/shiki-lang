@@ -64,7 +64,7 @@ impl Globals<'_> {
                         child(t, context);
                         child(e, context);
                     }
-                    Ty::Shared("Mutex", t)
+                    Ty::Shared("Mutex" | "Cell", t)
                     | Ty::Map(_, t)
                     | Ty::EnumMap(_, t)
                     | Ty::Deque(t)
@@ -181,7 +181,7 @@ impl Globals<'_> {
                 })
             }
             Ty::Named(_, args) => args.iter().try_for_each(reusable),
-            Ty::Shared("Mutex", t)
+            Ty::Shared("Mutex" | "Cell", t)
             | Ty::Array(t)
             | Ty::Sized(t, _)
             | Ty::Iterator(t)

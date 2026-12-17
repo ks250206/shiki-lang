@@ -672,7 +672,7 @@ impl<'a> Vc<'a> {
     /// for every node, so the sorts come from the call site, never from the
     /// generated nodes. The parameters are bound in the environment.
     pub(super) fn validated(&mut self, callee: &Function, site: Span) -> Result<Option<String>> {
-        if !callee.name.text.ends_with("@try_from") {
+        if !self.checked.is_invariant_ctor(callee) {
             return Ok(None);
         }
         let ExprKind::If(predicate, ok, Some(err)) = &callee.body.kind else {
@@ -724,8 +724,14 @@ impl<'a> Vc<'a> {
         let Ty::Named(name, _) = &self.data[i].ty else {
             return None;
         };
+        if !self.checked.has_invariant_ctor(name) {
+            return None;
+        }
         let ctor = format!("{name}@try_from");
-        self.program.functions.iter().find(|f| f.name.text == ctor)
+        self.program
+            .functions
+            .iter()
+            .find(|f| f.name.text == ctor && self.checked.is_invariant_ctor(f))
     }
 
     /// A literal or `..` update of a record with an invariant runs its

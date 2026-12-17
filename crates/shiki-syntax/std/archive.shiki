@@ -17,7 +17,7 @@ pub struct ExtractOptions {
 }
 
 pub fn default_extract_options() -> ExtractOptions {
-  // Fits within the 64 KiB portable Wasm byte limit including tar headers.
+  // Safe defaults (32 entries, 32 KiB payload) well within the portable Wasm byte limit.
   ExtractOptions.default()
 }
 
@@ -222,7 +222,9 @@ pub fn to_tar_gz(entries: Array[Entry]) -> Result[Array[Int], String] {
 
 pub fn from_tar_gz(data: Array[Int], opts: ExtractOptions) -> Result[Array[Entry], String] {
   // Each entry adds a header block and at most 511 bytes of padding.
-  let raw_limit = (opts.max_total_bytes + opts.max_entries * 1023 + 1024).min(65536)
+  // Cap at 1 MiB to stay within the portable Wasm byte limit; use
+  // `from_tar_gz_limit` for larger raw archives on native targets.
+  let raw_limit = (opts.max_total_bytes + opts.max_entries * 1023 + 1024).min(1048576)
   let tar_bytes = compress.gzip_decompress_limit(data, raw_limit)?
   from_tar(tar_bytes, opts)
 }

@@ -1056,6 +1056,7 @@ pub fn channel(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
             }
             _ => unreachable!("checked channel operation"),
         };
+        check(span)?;
         match result {
             Ok(value) => outcome(Ok(value), span),
             Err(message) => outcome(Err(&message), span),

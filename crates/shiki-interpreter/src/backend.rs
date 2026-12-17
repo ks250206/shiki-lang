@@ -4816,10 +4816,18 @@ impl Lower<'_> {
             }
             Statement::Discard(e) => self.effect(e),
             Statement::Assert(e) if self.checked.globals.ghost_clause(e) => String::new(),
-            Statement::Assert(Expr {
-                kind: ExprKind::Binary(op, l, r),
-                span,
-            }) if crate::value::is_comparison(op) => {
+            Statement::Assert(
+                e @ Expr {
+                    kind: ExprKind::Binary(op, l, r),
+                    span,
+                },
+            ) if crate::value::is_comparison(op)
+                && !self
+                    .checked
+                    .globals
+                    .rewrites
+                    .contains_key(&(std::ptr::from_ref(e) as usize)) =>
+            {
                 if self.checked.runtime.contains("exact") {
                     format!(
                         "{{let l={};let r={};let ok=standard::exact::compare(&l,{op:?},&r,{span:?})?;assertion_check({op:?},ok,&l,&r,{span:?})?;}}",

@@ -149,8 +149,21 @@ impl Tag {
         Err(Diagnostic::new(
             "SHK-T001",
             span,
-            format!("expected {expected:?}, found {self:?}"),
+            format!("expected {}, found {}", expected.display(), self.display()),
         ))
+    }
+
+    fn display(self) -> &'static str {
+        match self {
+            Self::Scalar(Element::Int) => "Int",
+            Self::Scalar(Element::Bool) => "Bool",
+            Self::Scalar(Element::Text) => "String",
+            Self::Array(Some(Element::Int)) => "Array[Int]",
+            Self::Array(Some(Element::Bool)) => "Array[Bool]",
+            Self::Array(Some(Element::Text)) => "Array[String]",
+            Self::Array(None) => "Array[_]",
+            Self::Unit => "Unit",
+        }
     }
 }
 

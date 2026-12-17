@@ -206,8 +206,9 @@ pub fn parse(text: String) -> Result[UnitInfo, String] {
       factors += 1
     }
   }
+  if divide { return Err("trailing '/' in unit: " + text) }
   if offset != 0.0 && factors != 1 { return Err("offset unit must stand alone: " + text) }
-  if !scale.is_finite() || scale == 0.0 { return Err("invalid unit scale: " + text) }
+  if !scale.is_finite() || scale <= 0.0 { return Err("invalid unit scale: " + text) }
   Ok(UnitInfo { text: trimmed, scale: scale, offset: offset, dims: dims, epoch: epoch })
 }
 

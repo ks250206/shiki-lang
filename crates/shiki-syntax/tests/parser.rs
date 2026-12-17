@@ -1214,3 +1214,18 @@ fn let_chains_and_yield_arms_parse() {
     }
     assert!(parse("fn f(a: Option[Int]) { let x = 1 && let Some(y) = a }").is_err());
 }
+
+#[test]
+fn formatter_handles_implies_unit_structs_raw_slice_await_and_bitor() {
+    // #398: `==>` in unary() and continues()
+    let implies = "fn f(a: Bool, b: Bool, x: Int) -> Int\n  requires a ==> !b\n  requires x > 0 ==> -x < 0\n  requires a ==>\n  b\n{\n  x\n}\n";
+    assert_eq!(format_source(implies).unwrap(), implies);
+
+    // #399: unit & tuple structs must not leak `record = true` into following functions
+    let unit_struct = "struct Marker\nstruct Wrap(Int)\n\nfn f(n: Int) -> Int {\n  let mut i = 0\n  while i < n\n    invariant i >= 0\n  {\n    i += 1\n  }\n  i\n}\n";
+    assert_eq!(format_source(unit_struct).unwrap(), unit_struct);
+
+    // #409: raw string slice, `await (expr)`, and `|` continuation indent
+    let raw_and_ops = "async fn g() -> Int effects { Async } {\n  1\n}\n\nasync fn f(a: Int, b: Int) -> Int effects { Async } {\n  let s = r#\"hello\"#[0..<2]\n  let _ = s\n  let x = await (g())\n  let y = a |\n    b\n  x + y\n}\n";
+    assert_eq!(format_source(raw_and_ops).unwrap(), raw_and_ops);
+}

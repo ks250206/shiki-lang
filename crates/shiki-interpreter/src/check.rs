@@ -118,6 +118,23 @@ impl Checked<'_> {
         self.globals.erased_call(call)
     }
 
+    /// True if `record` is a struct guarded by a compiler-generated invariant constructor.
+    pub fn guarded(&self, record: &str) -> bool {
+        self.globals.guarded(record)
+    }
+
+    /// True if `f` is the compiler-generated `@try_from` constructor of a
+    /// guarded struct or refined newtype.
+    pub fn is_invariant_ctor(&self, f: &Function) -> bool {
+        self.globals.is_invariant_ctor(f)
+    }
+
+    /// True if `name` has a compiler-generated `@try_from` invariant or
+    /// refinement constructor.
+    pub fn has_invariant_ctor(&self, name: &str) -> bool {
+        self.globals.has_invariant_ctor(name)
+    }
+
     /// Resolved enum metadata at an `EnumSet` / `EnumMap` construction site (ADR 0110).
     pub fn enum_layout(&self, span: Span) -> Option<(&str, &[String])> {
         self.globals
@@ -624,7 +641,7 @@ fn infer_program<'a>(
                 async_method_called: false,
                 contract: true,
                 asserting: false,
-                record_invariant: f.name.text.ends_with("@try_from"),
+                record_invariant: globals.is_invariant_ctor(f),
                 ghost: f.ghost,
                 proof: false,
                 measure: false,
@@ -710,7 +727,7 @@ fn infer_program<'a>(
             }
             checker.locals.truncate(ensures_base);
             // A ghost body is a specification expression (ADR 0074).
-            checker.contract = f.ghost || f.name.text.ends_with("@try_from");
+            checker.contract = f.ghost || globals.is_invariant_ctor(f);
             checker.proof = f.lemma;
             if f.extern_c {
                 check_c_import(sig)?;

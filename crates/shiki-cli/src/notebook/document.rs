@@ -96,7 +96,15 @@ pub(crate) fn split(source: &str) -> Result<Vec<Segment>, String> {
                 if first_on_line && depth == 0 && previous_markdown_line != Some(line) {
                     starts.push((line, false, true));
                 }
-                let next = token.span.end + usize::from(source[token.span.end..].starts_with('\n'));
+                let tail = &source[token.span.end..];
+                let eol = if tail.starts_with("\r\n") {
+                    2
+                } else if tail.starts_with('\n') || tail.starts_with('\r') {
+                    1
+                } else {
+                    0
+                };
+                let next = token.span.end + eol;
                 previous_markdown_line = Some(next);
                 first_on_line = false;
                 continue;
