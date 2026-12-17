@@ -117,3 +117,64 @@ fn copies_share_their_storage_until_written() {
     assert_eq!(Text::new().as_str(), "");
     assert_eq!(Text::from(String::new()), Text::new());
 }
+
+/// A number that renders its digits on demand and counts the renders.
+struct Digits(u64, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl shiki_syntax::TextSource for Digits {
+    fn render(&self) -> String {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.to_string()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn same_text(&self, other: &dyn shiki_syntax::TextSource) -> Option<bool> {
+        Some(self.0 == other.as_any().downcast_ref::<Digits>()?.0)
+    }
+}
+
+/// ADR 0245: a lazy text renders once, on its first read, and is equal,
+/// ordered and hashed as its text.
+#[test]
+fn lazy_text_renders_once_and_behaves_as_its_text() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering::Relaxed};
+    let renders = Arc::new(AtomicUsize::new(0));
+    let lazy = |n| Text::lazy(Digits(n, renders.clone()));
+    let a = lazy(1234);
+    let b = a.clone();
+    assert!(!a.is_rendered());
+    assert_eq!(a.source_as::<Digits>().map(|d| d.0), Some(1234));
+    // Two sources compare without rendering.
+    assert_eq!(a, lazy(1234));
+    assert_ne!(a, lazy(1235));
+    assert_eq!(renders.load(Relaxed), 0);
+    // The first read renders, for every clone.
+    assert_eq!(a.as_str(), "1234");
+    assert!(b.is_rendered());
+    assert_eq!((b.len(), b.char_len(), b.char_at(1)), (4, 4, Some('2')));
+    assert_eq!(renders.load(Relaxed), 1);
+    // Against a plain text, and as a key, it is its text.
+    assert_eq!(a, Text::from("1234"));
+    assert_eq!(lazy(99).cmp(&Text::from("990")), std::cmp::Ordering::Less);
+    let hash = |t: &Text| {
+        let mut h = DefaultHasher::new();
+        t.hash(&mut h);
+        h.finish()
+    };
+    assert_eq!(hash(&lazy(7)), hash(&Text::from("7")));
+    assert_eq!(format!("{} {:?}", lazy(5), lazy(6)), "5 \"6\"");
+    assert_eq!(lazy(8).into_string(), "8");
+    assert_eq!(String::from(b.clone()), "1234");
+    // A change renders, drops the source and leaves the clone unchanged.
+    let mut c = b.clone();
+    c.push('5');
+    assert_eq!((c.as_str(), b.as_str()), ("12345", "1234"));
+    assert!(c.source().is_none() && b.source().is_some());
+    let mut d = lazy(42);
+    d.push('!');
+    assert_eq!(d.as_str(), "42!");
+    assert!(d.source().is_none());
+    assert!(Text::from("x").is_rendered() && Text::new().source().is_none());
+}

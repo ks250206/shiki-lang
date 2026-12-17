@@ -246,6 +246,15 @@ impl Scalar {
             Self::Char => "char_put",
         }
     }
+    /// The function that writes a field of this type.
+    fn set(self) -> &'static str {
+        match self {
+            Self::Int => "int_set",
+            Self::Float => "float_set",
+            Self::Bool => "bool_set",
+            Self::Char => "char_set",
+        }
+    }
     /// The function that pushes an element onto an array of this type.
     fn push(self) -> &'static str {
         match self {
@@ -1327,7 +1336,7 @@ impl Lower<'_> {
             NativeTy::Scalar(sc) => sc.wrap(expr),
             NativeTy::Struct(_) => format!("({expr}).into_v({span_code})?"),
             NativeTy::Option(inner) => format!(
-                "match {expr}{{Some(_v)=>V::tagged(value::Tag::from_static(\"Some\"),vec![{}],{span_code})?,None=>V::tagged(value::Tag::from_static(\"None\"),vec![],{span_code})?}}",
+                "match {expr}{{Some(_v)=>V::wrap(\"Some\",{},{span_code})?,None=>V::none()}}",
                 self.native_into_v_at(inner, "_v", span_code)
             ),
         }
@@ -2328,12 +2337,12 @@ impl Lower<'_> {
                 let (a, b) = (self.native(l, ty), self.native(r, ty));
                 scalar_op(ty, op, &a, &b, s)
             }
-            // `xs.len()` of a local array reads its length in place (or via
-            // hoisted slice inside a loop).
+            // `xs.len()` and `xs.is_empty()` of a local array read its
+            // length in place (or via hoisted slice inside a loop).
             Method(x, n, args)
                 if args.is_empty()
-                    && n.text == "len"
-                    && ty == Scalar::Int
+                    && ((n.text == "len" && ty == Scalar::Int)
+                        || (n.text == "is_empty" && ty == Scalar::Bool))
                     && let Var(v) = &x.kind
                     && self.locals.contains(&v.text)
                     && self.native_local_ty(v).is_none()
@@ -2345,15 +2354,20 @@ impl Lower<'_> {
                     )
                     && !self.checked.globals.identities.contains_key(&n.span) =>
             {
-                if let Some((sl, _)) = self
+                let len = if let Some((sl, _)) = self
                     .hoisted_reads
                     .get(&v.text)
                     .or_else(|| self.hoisted_muts.get(&v.text))
                 {
-                    Some(format!("{sl}.len()"))
+                    format!("{sl}.len()")
                 } else {
-                    Some(format!("array_len(&{})", local(&v.text)))
-                }
+                    format!("array_len(&{})", local(&v.text))
+                };
+                Some(if n.text == "len" {
+                    len
+                } else {
+                    format!("({len}==0)")
+                })
             }
             // `s.len()` and `s.byte_len()` on a local String.
             Method(x, n, args)
@@ -2528,6 +2542,38 @@ impl Lower<'_> {
                     _ => return None,
                 };
                 Some(format!("{f}({})", self.native(x, Scalar::Float)))
+            }
+            // A Char test without arguments, as `basics::char_method`
+            // computes it.
+            Method(x, n, args)
+                if args.is_empty()
+                    && ty == Scalar::Bool
+                    && self.nodes.get(&x.span) == Some(&1)
+                    && matches!(self.checked.type_at(x.span), Some(crate::Ty::Char))
+                    && !self.method_names.contains(&n.text)
+                    && !self.checked.globals.identities.contains_key(&n.span)
+                    && matches!(
+                        n.text.as_str(),
+                        "is_alphabetic"
+                            | "is_alphanumeric"
+                            | "is_whitespace"
+                            | "is_uppercase"
+                            | "is_lowercase"
+                            | "is_numeric"
+                            | "is_ascii"
+                            | "is_ascii_alphabetic"
+                            | "is_ascii_alphanumeric"
+                            | "is_ascii_digit"
+                            | "is_ascii_whitespace"
+                            | "is_ascii_uppercase"
+                            | "is_ascii_lowercase"
+                            | "is_ascii_hexdigit"
+                            | "is_ascii_control"
+                            | "is_ascii_graphic"
+                            | "is_ascii_punctuation"
+                    ) =>
+            {
+                Some(format!("({}).{}()", self.native(x, Scalar::Char), n.text))
             }
             _ => None,
         }
@@ -2778,9 +2824,9 @@ impl Lower<'_> {
         let walk = self.walk(&id, init, "_mut");
         let write = match last {
             PlaceWrite::Field(owner, f) => format!(
-                "*{}={};",
-                self.field_access(owner, f, "_mut", "r"),
-                ty.wrap("rhs")
+                "{}({},rhs);",
+                ty.set(),
+                self.field_access(owner, f, "_mut", "r")
             ),
             PlaceWrite::Index(k, i) => format!("{}(r,i{k},rhs,{:?})?;", ty.put(), i.span),
         };
@@ -3015,8 +3061,10 @@ impl Lower<'_> {
                     _ => false,
                 })
             };
-            arms.iter()
-                .any(|arm| arm.guard.as_ref().is_some_and(check) || check(&arm.body))
+            // An arm's body runs after its bindings own their values, when
+            // the borrow has ended, so only a guard may not give up or
+            // assign the variable.
+            arms.iter().any(|arm| arm.guard.as_ref().is_some_and(check))
         };
         match &v.kind {
             ExprKind::Var(x)
@@ -3444,6 +3492,16 @@ impl Lower<'_> {
         if let ExprKind::Method(base, method, args) = &e.kind
             && !crate::check::handler_shape(base, method)
         {
+            // A moved variable receiver is read after the arguments
+            // (ADR 0105).
+            if crate::uniqueness::late_receiver(base, args) && self.moved(base) {
+                let args = self.args(args);
+                return format!(
+                    "{{let a={args};let v={};method_task(v,{:?},a,d)}}",
+                    self.expr(base),
+                    method.text
+                );
+            }
             let receiver = self.expr(base);
             return format!(
                 "{{let v={receiver};let a={};method_task(v,{:?},a,d)}}",
@@ -5429,7 +5487,14 @@ impl Lower<'_> {
                     }
                     "format" => format!("basics::format(&{args},{s:?})?"),
                     "eprintln" => format!("echo({args},true,true,d,{s:?})?"),
-                    _ => format!("V::tagged({},{args},{s:?})?", self.tag(tag(id))),
+                    // A variant or a tuple takes one allocation (ADR 0229).
+                    _ => {
+                        let tag = self.tag(tag(id));
+                        format!(
+                            "{{{lets}V::tagged_array({tag},[{}],{s:?})?}}",
+                            items.join(",")
+                        )
+                    }
                 }
             }
             Apply(f, a) => format!(
@@ -5734,10 +5799,28 @@ impl Lower<'_> {
                     && self.native_local_ty(x).is_none()
                     && !self.checked.globals.moves.contains(&x.span) =>
             {
-                if self.checked.globals.field_moves.contains(&x.span) {
-                    format!("{}.take_field({:?})", local(&x.text), n.text)
-                } else {
-                    format!("{}.field({:?})", local(&x.text), n.text)
+                let owner = match self.checked.type_at(v.span) {
+                    Some(crate::Ty::Named(owner, _))
+                        if owner != TUPLE && self.checked.globals.records.contains_key(owner) =>
+                    {
+                        Some(owner.clone())
+                    }
+                    _ => None,
+                };
+                let id = local(&x.text);
+                let moves = self.checked.globals.field_moves.contains(&x.span);
+                match owner {
+                    // A field of a struct literal's record is at its slot
+                    // (ADR 0233).
+                    Some(owner) => {
+                        let access = self.field_access(&owner, &n.text, "", "r");
+                        match access.strip_prefix("field_in(r,") {
+                            Some(rest) if moves => format!("take_field_in(&mut {id},{rest}"),
+                            _ => format!("{{let r=&{id};{access}.clone()}}"),
+                        }
+                    }
+                    None if moves => format!("{id}.take_field({:?})", n.text),
+                    None => format!("{id}.field({:?})", n.text),
                 }
             }
             Field(v, n) if let Some(NativeTy::Struct(sid)) = self.native_ty_of(v) => {

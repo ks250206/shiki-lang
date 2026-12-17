@@ -591,7 +591,7 @@ impl<'a> Step<'a> {
 
 // Only types with total equality are accepted by Ty::check_key. A value
 // of a nominal type implementing Hash (ADR 0104) is a structural key.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Key {
     Int(i64),
     Fixed(Box<shiki_syntax::Fixed>),
@@ -601,7 +601,93 @@ pub enum Key {
     Data(Box<crate::hooks::Data>),
 }
 
+/// Keys of different kinds order by kind, in declaration order, and keys
+/// of one kind by value. Every lookup in a `Map` or `Set` compares its key
+/// with a dozen or more stored keys, so two strings or two integers are
+/// compared inline, and strings without a `memcmp` call.
+impl Ord for Key {
+    #[inline(always)]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::String(a), Self::String(b)) => compare_bytes(a.as_bytes(), b.as_bytes()),
+            (Self::Int(a), Self::Int(b)) => a.cmp(b),
+            _ => self.cmp_other(other),
+        }
+    }
+}
+
+impl PartialOrd for Key {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The order of `str`: bytes compared lexicographically, then lengths.
+/// Short strings, which keys usually are, are compared eight and four
+/// bytes at a time as big-endian words.
+#[inline(always)]
+fn compare_bytes(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    #[inline(never)]
+    fn long(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+        a.cmp(b)
+    }
+    let n = a.len().min(b.len());
+    if n > 64 {
+        return long(a, b);
+    }
+    let (mut x, mut y) = (&a[..n], &b[..n]);
+    while let (Some((p, rest_x)), Some((q, rest_y))) =
+        (x.split_first_chunk::<8>(), y.split_first_chunk::<8>())
+    {
+        let (p, q) = (u64::from_be_bytes(*p), u64::from_be_bytes(*q));
+        if p != q {
+            return p.cmp(&q);
+        }
+        (x, y) = (rest_x, rest_y);
+    }
+    if let (Some((p, rest_x)), Some((q, rest_y))) =
+        (x.split_first_chunk::<4>(), y.split_first_chunk::<4>())
+    {
+        let (p, q) = (u32::from_be_bytes(*p), u32::from_be_bytes(*q));
+        if p != q {
+            return p.cmp(&q);
+        }
+        (x, y) = (rest_x, rest_y);
+    }
+    for (p, q) in x.iter().zip(y) {
+        if p != q {
+            return p.cmp(q);
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
 impl Key {
+    /// [`Ord::cmp`] of the keys that are not both strings or both integers.
+    #[inline(never)]
+    fn cmp_other(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Fixed(a), Self::Fixed(b)) => a.cmp(b),
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+            (Self::Char(a), Self::Char(b)) => a.cmp(b),
+            (Self::Data(a), Self::Data(b)) => a.cmp(b),
+            _ => self.kind().cmp(&other.kind()),
+        }
+    }
+
+    /// The position of the key's kind in the order of keys.
+    fn kind(&self) -> u8 {
+        match self {
+            Self::Int(_) => 0,
+            Self::Fixed(_) => 1,
+            Self::Bool(_) => 2,
+            Self::Char(_) => 3,
+            Self::String(_) => 4,
+            Self::Data(_) => 5,
+        }
+    }
+
     pub fn from_value(value: &Value) -> Self {
         match value {
             Value::Lit(Literal::Int(n)) => Self::Int(*n),
@@ -800,6 +886,9 @@ pub fn exact_kind(name: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// The bytes of the canonical encoding of an exact number (ADR 0245).
+const EXACT_LIMIT: usize = 1 << 20;
 
 /// The canonical encoding of an exact record, or "" for a malformed one.
 pub fn exact_text(fields: &Fields) -> &str {
@@ -1109,6 +1198,7 @@ impl Value {
 
     // Iterative Shiki code can construct arbitrarily deep values. Bound recursive
     // equality, formatting and drop independently of the function call stack.
+    #[inline]
     pub fn depth<'a>(children: impl Iterator<Item = &'a Value>, span: Span) -> Fallible<usize> {
         let depth = 1 + children.map(Self::shallow_depth).max().unwrap_or(0);
         if depth > VALUE_DEPTH_LIMIT {
@@ -1806,6 +1896,33 @@ impl Value {
         Ok(Self::Record(layout.name.clone(), Arc::new(fields), depth))
     }
 
+    /// `Some(value)`, `Ok(value)` or another variant of one value with a
+    /// static tag, in one allocation: the results of map lookups, string
+    /// slices and decoders are built this way.
+    pub fn wrap(tag: &'static str, value: Value, span: Span) -> Fallible<Self> {
+        let depth = Self::depth(std::iter::once(&value), span)?;
+        Ok(Self::Variant(
+            Tag::from_static(tag),
+            Arc::new([value]),
+            depth,
+        ))
+    }
+
+    /// `None`, without allocating.
+    pub fn none() -> Self {
+        Self::Variant(Tag::from_static("None"), no_fields(), 1)
+    }
+
+    /// A variant with a resolved tag and its values in one allocation,
+    /// as the generated code builds variants and tuples (ADR 0229).
+    pub fn tagged_array<const N: usize>(tag: Tag, args: [Value; N], span: Span) -> Fallible<Self> {
+        if N == 0 {
+            return Ok(Self::Variant(tag, no_fields(), 1));
+        }
+        let depth = Self::depth(args.iter(), span)?;
+        Ok(Self::Variant(tag, Arc::new(args), depth))
+    }
+
     /// A variant with a resolved tag (ADR 0229).
     pub fn tagged(tag: Tag, args: Vec<Value>, span: Span) -> Fallible<Self> {
         if args.is_empty() {
@@ -1840,15 +1957,26 @@ impl Value {
             ("-", Self::Lit(Narrow(dt, n))) => Narrow(dt, -n),
             ("-", Self::Record(name, fields, depth)) if exact_kind(&name).is_some() => {
                 let mut fields = (*fields).clone();
-                let text = negate_exact(exact_text(&fields));
-                if text.len() > 4096 {
-                    return Err(Diagnostic::new(
-                        "SHK-R001",
-                        span,
-                        "exact number exceeds 4096 bytes",
-                    ));
-                }
-                fields.insert("canonical".into(), Self::Lit(String(text.into())));
+                // A number kept in binary flips its own sign (ADR 0245).
+                let kept = match fields.get("canonical") {
+                    Some(Self::Lit(String(t))) => t.source().and_then(|s| s.negate()),
+                    _ => None,
+                };
+                let text = match kept {
+                    Some(text) => text.map_err(|m| Diagnostic::new("SHK-R001", span, m))?,
+                    None => {
+                        let text = negate_exact(exact_text(&fields));
+                        if text.len() > EXACT_LIMIT {
+                            return Err(Diagnostic::new(
+                                "SHK-R001",
+                                span,
+                                "exact number exceeds 1048576 bytes",
+                            ));
+                        }
+                        text.into()
+                    }
+                };
+                fields.insert("canonical".into(), Self::Lit(String(text)));
                 return Ok(Self::Record(name, fields.into(), depth));
             }
             ("-", Self::Lit(Float(n))) => Float(-n),

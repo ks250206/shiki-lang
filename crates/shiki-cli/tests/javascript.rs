@@ -795,8 +795,8 @@ async fn failing(ms: Int) -> Int effects { Async, Clock, Console } {
         "exact.bigint(\"1\").unwrap() / exact.bigint(\"0\").unwrap()",
         "exact.bigint(\"5\").unwrap() % exact.bigint(\"0\").unwrap()",
         "exact.ratio(1, 2).unwrap() / exact.ratio(0, 1).unwrap()",
-        "exact.bigint(\"9\".repeat(3000)).unwrap() * exact.bigint(\"9\".repeat(3000)).unwrap()",
-        "-exact.bigint(\"9\".repeat(4096)).unwrap()",
+        "exact.bigint_from_int(9).pow(600000).unwrap() * exact.bigint_from_int(9).pow(600000).unwrap()",
+        "-exact.bigint_from_int(10).pow(1048575).unwrap()",
     ] {
         fs::write(
             dir.join("exact.shiki"),
@@ -807,6 +807,22 @@ async fn failing(ms: Int) -> Int effects { Async, Clock, Console } {
         .unwrap();
         compare(dir, "exact.shiki", false);
     }
+    // Up to the 1 MiB cap the same values print (ADR 0245).
+    fs::write(
+        dir.join("exact.shiki"),
+        r#"import std.exact
+fn main() effects { Console } {
+  let x = exact.bigint("9".repeat(3000)).unwrap()
+  println((x * x).to_string().len())
+  println((-(exact.bigint_from_int(10).pow(1048574).unwrap() * exact.bigint_from_int(-9))).to_string().len())
+  println((exact.bigint_from_int(-97) * exact.bigint_from_int(10).pow(30).unwrap()).abs())
+  println(exact.bigint_from_int(10).pow(40).unwrap() / exact.bigint_from_int(-7))
+  println((exact.ratio(1, 3).unwrap() - exact.ratio(1, 2).unwrap()).abs())
+}
+"#,
+    )
+    .unwrap();
+    compare(dir, "exact.shiki", true);
     fs::write(
         dir.join("stderr.shiki"),
         r#"async fn main() -> Result[Unit, String] effects { Async, Console } {
@@ -2408,7 +2424,8 @@ fn main() effects { Console } {
 }
 
 /// The standard library's limits of ADR 0221 (JSON and CSV text, std.bytes,
-/// Array.filled) sit where the interpreter puts them, with the same errors.
+/// Array.filled) and the input-sized std.data tables of ADR 0246 sit where the
+/// interpreter puts them, with the same errors.
 #[test]
 #[ignore = "requires Node.js 24"]
 fn standard_limits_match_the_interpreter() {
@@ -2440,6 +2457,10 @@ fn main() effects { Console } {
   let mut text = "a,b,c,d,e\n"
   for _ in 0..<120 { text = text + block }
   println(Csv.records(text, csv.options()).unwrap().len())
+  let ones = "1\n".repeat(524288)
+  println(Csv.columns("k\n" + ones + ones + ones, ',').unwrap()[0].1.len())
+  let empty = Csv.columns("a,b\n" + ",\n".repeat(524288) + ",", ',').unwrap()
+  println((empty[1].1.len(), empty[1].1[524288]))
   let mut s = ""
   for _ in 0..<16 { s = s + "é".repeat(524288) }
   println(bytes.utf8(s).unwrap().len())
@@ -2454,7 +2475,7 @@ fn main() effects { Console } {
     let expected = run("interpreter");
     assert_eq!(
         expected,
-        "708891\nOk(Some(Int(19999)))\nErr(\"too many values\")\nErr(\"JSON input exceeds 16 MiB\")\nOk(A { a: 1 })\n120001\n16777216\nErr(\"byte limit exceeded\")\n16777216\n1048576\n"
+        "708891\nOk(Some(Int(19999)))\nErr(\"too many values\")\nErr(\"JSON input exceeds 16 MiB\")\nOk(A { a: 1 })\n120001\n1572864\n(524289, None)\n16777216\nErr(\"byte limit exceeded\")\n16777216\n1048576\n"
     );
     assert_eq!(run("js"), expected);
 }

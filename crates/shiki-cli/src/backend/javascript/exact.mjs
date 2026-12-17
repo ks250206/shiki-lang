@@ -4,8 +4,9 @@
 class ExactRefusal {
   constructor(message) { this.message = message; }
 }
-const EXACT_LIMIT = 4096;
-const EXACT_LIMIT_BITS = 13607n;
+const EXACT_LIMIT = 1048576;
+const EXACT_LIMIT_BITS = 3483295n;
+const EXACT_OVER = "exact number exceeds 1048576 bytes";
 const EXACT_MAX_SCALE = 1024n;
 const FLOAT_INPUT_LIMIT = 16384;
 const FLOAT_MAX_BITS = 4096n;
@@ -13,7 +14,7 @@ const FLOAT_EXP_LIMIT = 8192;
 function refuse(message) { throw new ExactRefusal(message); }
 function exactBounded(s) {
   // UTF-8 needs at most three bytes per UTF-16 unit.
-  if (s.length > EXACT_LIMIT / 3 && textSize(s) > EXACT_LIMIT) refuse("exact number exceeds 4096 bytes");
+  if (s.length > EXACT_LIMIT / 3 && textSize(s) > EXACT_LIMIT) refuse(EXACT_OVER);
   return s;
 }
 function exactEncode(s) { return exactBounded(s); }
@@ -48,7 +49,7 @@ function exactSqrt(n) {
 function exactPower(x, e) {
   if (e < 0n) refuse("negative exponent");
   if (bitLength(x) <= 1) return e === 0n || (x < 0n && e % 2n === 0n) ? 1n : x;
-  if (BigInt(bitLength(x) - 1) * e > EXACT_LIMIT_BITS) refuse("exact number exceeds 4096 bytes");
+  if (BigInt(bitLength(x) - 1) * e > EXACT_LIMIT_BITS) refuse(EXACT_OVER);
   return x ** e;
 }
 function integerOp(op, a) {

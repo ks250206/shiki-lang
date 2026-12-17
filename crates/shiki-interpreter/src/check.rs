@@ -1090,6 +1090,24 @@ fn infer_program<'a>(
         late_calls,
     } = crate::uniqueness::all_moves(program, &definitions);
     let renames = crate::uniqueness::renames(program, &definitions);
+    // A type parameter that only plain data can stand for counts as plain
+    // data in its definition (ADR 0247).
+    let plain_params = plain_parameters(program, &globals);
+    let params_at = |span: &Span| {
+        plain_params
+            .iter()
+            .find(|(body, _)| {
+                body.file == span.file && body.start <= span.start && span.end <= body.end
+            })
+            .map(|(_, names)| names)
+    };
+    let no_params = HashSet::new();
+    let plain = |span: &Span| {
+        types.get(span).is_some_and(|ty| {
+            let params = params_at(span).unwrap_or(&no_params);
+            globals.plain_data_in(ty, &mut HashSet::new(), params)
+        })
+    };
     // `let mut y = x` can overwrite `y` before the block ends, so it moves
     // only data whose release is unobservable; a type parameter counts as
     // data there, as in a definition (`let mut items = items` in a generic
@@ -1099,22 +1117,17 @@ fn infer_program<'a>(
         Some(true) => types.get(span).is_some_and(|ty| {
             globals.plain_data(ty, &mut HashSet::from(["@parameters".to_string()]))
         }),
-        None => types
-            .get(span)
-            .is_some_and(|ty| globals.plain_data(ty, &mut HashSet::new())),
+        None => plain(span),
     });
-    globals.moves = moves.into_iter().collect();
     // A moved field is released by its consumer instead of when the field
     // is replaced, which only plain data allows (ADR 0228).
-    globals.field_moves = field_moves
+    let field_moves: Vec<Span> = field_moves
         .into_iter()
-        .filter(|(_, read)| {
-            types
-                .get(read)
-                .is_some_and(|ty| globals.plain_data(ty, &mut HashSet::new()))
-        })
+        .filter(|(_, read)| plain(read))
         .map(|(var, _)| var)
         .collect();
+    globals.moves = moves.into_iter().collect();
+    globals.field_moves = field_moves.into_iter().collect();
     globals.late_calls = late_calls.into_iter().collect();
     globals.parameter_names = crate::uniqueness::parameter_names(program);
     globals.cli_commands = cli_commands;
@@ -1156,6 +1169,42 @@ fn infer_program<'a>(
 
 /// The type a witness descriptor names: the inverse of `descriptor` for the
 /// types a conversion can name.
+/// The body of each function and method with the type parameters that only
+/// plain data can stand for there (ADR 0247): those bounded by a trait
+/// whose every implementation is plain data. A method's own parameter
+/// hides its impl's parameter of the same name.
+fn plain_parameters<'p>(
+    program: &'p Program,
+    globals: &Globals<'_>,
+) -> Vec<(Span, HashSet<&'p str>)> {
+    let mut out = Vec::new();
+    let mut add = |f: &'p shiki_syntax::Function, outer: &'p [(Name, Name)]| {
+        let names: HashSet<&str> = f
+            .bounds
+            .iter()
+            .chain(
+                outer
+                    .iter()
+                    .filter(|(p, _)| !f.generics.iter().any(|g| g.text == p.text)),
+            )
+            .filter(|(_, bound)| globals.plain_implementations(&bound.text))
+            .map(|(p, _)| p.text.as_str())
+            .collect();
+        if !names.is_empty() {
+            out.push((f.body.span, names));
+        }
+    };
+    for f in &program.functions {
+        add(f, &[]);
+    }
+    for i in &program.impls {
+        for f in &i.methods {
+            add(f, &i.bounds);
+        }
+    }
+    out
+}
+
 fn descriptor_type(globals: &Globals<'_>, desc: &str) -> Option<Ty> {
     let (head, args) = split_descriptor(desc);
     let args = args

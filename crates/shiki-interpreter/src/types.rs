@@ -917,6 +917,10 @@ pub struct Globals<'a> {
     /// The declared supertraits of each source trait (ADR 0119).
     supertraits: HashMap<String, Vec<String>>,
     implemented: HashMap<String, HashMap<String, &'a Impl>>,
+    /// Whether an `Int` of any width, an `F64`, a `Bool` and a `Char` may
+    /// stand in a trait object, found at the first evaluation that asks,
+    /// when every implementation is known (ADR 0080).
+    pub(crate) scalar_objects: std::sync::OnceLock<[bool; 4]>,
     /// Blanket trait implementations (`impl[T: Show] Banner for T`), keyed by trait name.
     pub blankets: HashMap<String, &'a Impl>,
     pub operations: HashMap<String, (Span, Ty)>,
@@ -2625,9 +2629,20 @@ impl Globals<'_> {
     /// handle or release a collector root. A binary heap may own a key
     /// function, and a type parameter may stand for any of these.
     pub(crate) fn plain_data(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
+        self.plain_data_in(ty, seen, &HashSet::new())
+    }
+
+    /// [`Self::plain_data`] where the type parameters `params` stand only
+    /// for plain data (ADR 0247).
+    pub(crate) fn plain_data_in(
+        &self,
+        ty: &Ty,
+        seen: &mut HashSet<String>,
+        params: &HashSet<&str>,
+    ) -> bool {
         match ty {
             // Inside a definition, a parameter is an argument checked below.
-            Ty::Param(_) => !seen.is_empty(),
+            Ty::Param(p) => !seen.is_empty() || params.contains(p.as_str()),
             Ty::Nat(_)
             | Ty::Shape(..)
             | Ty::Numeric(_)
@@ -2646,25 +2661,25 @@ impl Globals<'_> {
             | Ty::Soa(t)
             | Ty::Set(t)
             | Ty::Deque(t)
-            | Ty::Option(t) => self.plain_data(t, seen),
+            | Ty::Option(t) => self.plain_data_in(t, seen, params),
             Ty::Map(k, v) | Ty::EnumMap(k, v) | Ty::Result(k, v) => {
-                self.plain_data(k, seen) && self.plain_data(v, seen)
+                self.plain_data_in(k, seen, params) && self.plain_data_in(v, seen, params)
             }
             Ty::Named(n, args) => {
-                if !args.iter().all(|t| self.plain_data(t, seen)) {
+                if !args.iter().all(|t| self.plain_data_in(t, seen, params)) {
                     return false;
                 }
                 if n == TUPLE || !seen.insert(n.clone()) {
                     return true;
                 }
                 let ok = if let Some(fields) = self.records.get(n) {
-                    fields.values().all(|t| self.plain_data(t, seen))
+                    fields.values().all(|t| self.plain_data_in(t, seen, params))
                 } else if let Some(tags) = self.enums.get(n) {
                     tags.iter().all(|tag| {
                         self.variants[tag]
                             .1
                             .iter()
-                            .all(|t| self.plain_data(t, seen))
+                            .all(|t| self.plain_data_in(t, seen, params))
                     })
                 } else {
                     false
@@ -2682,6 +2697,34 @@ impl Globals<'_> {
             | Ty::Var(_)
             | Ty::Dyn(..) => false,
         }
+    }
+
+    /// Whether only plain data can stand for a type parameter bounded by
+    /// the trait `name` (ADR 0247): a source trait without a blanket
+    /// implementation, implemented only for structs and enums without
+    /// parameters whose values are plain data. A parameter or a trait
+    /// object that meets the bound holds one of those values.
+    pub(crate) fn plain_implementations(&self, name: &str) -> bool {
+        if !self.traits.contains_key(name)
+            || self.standard(name)
+            || self.blankets.contains_key(name)
+        {
+            return false;
+        }
+        let mut found = false;
+        for (owner, table) in &self.implemented {
+            let Some(imp) = table.get(name) else {
+                continue;
+            };
+            if !imp.generics.is_empty()
+                || !(self.records.contains_key(owner) || self.enums.contains_key(owner))
+                || !self.plain_data(&Ty::Named(owner.clone(), vec![]), &mut HashSet::new())
+            {
+                return false;
+            }
+            found = true;
+        }
+        found
     }
 
     pub fn equatable(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {

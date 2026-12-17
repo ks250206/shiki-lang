@@ -2640,20 +2640,17 @@ impl<'a> Reader<'a> {
     // Raw columns for std.data. Preserve original spelling so inference
     // can fall back to text without losing leading zeroes or decimal commas.
     fn columns(&mut self, delimiter: char) -> Data<V> {
-        // The table's own cell budget replaces the general value budget:
-        // at most 64 header names and TABLE_CELLS cells.
-        self.remaining = TABLE_CELLS + 64;
+        // The input bounds the table instead of a fixed cell count (ADR
+        // 0246): every cell but the last one of the input is followed by a
+        // delimiter or a line end, so there is at most one cell per byte.
+        self.remaining = self.rest.len() + 1;
         let names = self.header(delimiter, None)?;
         let width = names.len();
-        let max_rows = TABLE_CELLS / width;
-        let est_rows = (self.rest.len() / (width * 6).max(8)).clamp(16, max_rows);
+        let est_rows = (self.rest.len() / (width * 6).max(8)).max(16);
         let mut columns: Vec<Vec<V>> = (0..width).map(|_| Vec::with_capacity(est_rows)).collect();
         let mut cells = Vec::with_capacity(width);
         while self.more_records() {
             let n = columns[0].len();
-            if n >= TABLE_CELLS / width {
-                return Err("table exceeds 1048576 cells".into());
-            }
             self.row_into(delimiter, Some(width), &mut cells)
                 .map_err(|e| format!("CSV record {}: {e}", n + 2))?;
             for ((value, quoted), column) in cells.drain(..).zip(&mut columns) {
@@ -2711,9 +2708,6 @@ fn cell(s: &str, out: &mut String, delimiter: char, quote: u8) -> Data<()> {
 
 /// Cells per record for `Csv.records`, the option-driven decoders and the
 /// `Fs.csv` stream. Each record is also bounded in bytes by its caller.
-/// Cells std.data reads into one table; matches `MAX_CELLS` in data.shiki
-/// (ADR 0144).
-const TABLE_CELLS: usize = 1 << 20;
 pub(crate) const RECORD_CELLS: usize = 65_536;
 
 /// Separator and quote shared by `std.csv` options and the `Fs.csv` stream.

@@ -1509,7 +1509,10 @@ fn native_lowering_moves_fields_that_are_not_read_again() {
         .unwrap()
         .lower_native()
         .unwrap();
-    assert!(full.contains("v70.take_field(\"xs\")"), "{full}");
+    assert!(
+        full.contains("take_field_in(&mut v70,&REC0.names,1,\"xs\")"),
+        "{full}"
+    );
     // The field is borrowed at its slot in the literal's names (ADR 0233).
     assert!(
         full.contains("{let r=&v70;int_of(field_in(r,&REC0.names,0,\"n\"))}"),
@@ -1551,7 +1554,7 @@ fn native_lowering_shares_record_layouts_and_writes_scalar_places() {
     assert!(!full.contains("static TAG2:"), "{full}");
     assert!(full.contains("V::record_from(&REC"), "{full}");
     assert!(full.contains("variant_is(&"), "{full}");
-    assert!(full.contains("V::tagged(TAG"), "{full}");
+    assert!(full.contains("V::tagged_array(TAG"), "{full}");
     // Scalar places: indices checked in order, then a write in place.
     assert!(full.contains("r.array_bounds(i0,"), "{full}");
     assert!(full.contains("field_in_mut(r,&REC"), "{full}");
@@ -1560,6 +1563,160 @@ fn native_lowering_shares_record_layouts_and_writes_scalar_places() {
     // A borrowed read and a native method of the `F64` it reads.
     assert!(full.contains("f64::sqrt({let r=&"), "{full}");
     assert!(full.contains("Rebind::<i64>::rebind(&"), "{full}");
+}
+
+/// The program of ADR 0247: a type parameter that only plain data can
+/// stand for moves at its last use, and the native code builds variants in
+/// one allocation, borrows a matched local whose arm reassigns it, and
+/// computes Char tests and `is_empty` in place.
+const PLAIN_PARAMETERS: &str = r#"trait Step {
+  fn step(self: Self, i: Int) -> Self
+}
+
+struct Acc { xs: Array[Int], n: Int }
+
+impl Step for Acc {
+  fn step(self: Self, i: Int) -> Self {
+    let mut a = self
+    a.xs[0] = a.xs[0] + i
+    a.n += i
+    a
+  }
+}
+
+trait Hook {
+  fn hook(self: Self, i: Int) -> Self
+}
+
+struct Fun { f: fn(Int) -> Int, n: Int }
+
+impl Hook for Fun {
+  fn hook(self: Self, i: Int) -> Self { Fun { n: (self.f)(self.n + i), ..self } }
+}
+
+fn steps[B: Step](start: B, n: Int) -> B {
+  let mut b = start
+  for i in 0..<n { b = b.step(i) }
+  b
+}
+
+fn hooks[H: Hook](start: H, n: Int) -> H {
+  let mut h = start
+  for i in 0..<n { h = h.hook(i) }
+  h
+}
+
+enum Tree { Leaf(Int), Node(Tree, Tree) }
+
+fn walk(t: Tree, bits: Array[Bool]) -> Int {
+  let mut cur = t
+  let mut out = 0
+  for b in bits {
+    cur = match cur {
+      Node(l, r) => if b { r } else { l },
+      Leaf(_) => cur,
+    }
+    match cur {
+      Leaf(v) => {
+        out = out * 10 + v
+        cur = t
+      },
+      Node(_, _) => {},
+    }
+  }
+  out
+}
+
+struct Tape { cells: Array[Int], pos: Int }
+
+fn run(t: Tape, n: Int) -> Tape {
+  if n == 0 { return t }
+  let Tape { cells: mut cells, pos: mut pos } = t
+  cells[pos] = cells[pos] + n
+  pos = (pos + 1) % cells.len()
+  let next = run(Tape { cells: cells, pos: pos }, n - 1)
+  Tape { cells: next.cells, pos: next.pos }
+}
+
+fn main() effects { Console, State } {
+  let a = Acc { xs: [0], n: 0 }
+  let b = steps(a, 4)
+  let c = steps(b, 2)
+  println((a.xs[0], b.xs[0], b.n, c.xs[0], c.n))
+  let f = hooks(Fun { f: fn(x: Int) { x * 2 }, n: 1 }, 3)
+  println(f.n)
+  let t = Node(Node(Leaf(1), Leaf(2)), Leaf(3))
+  println(walk(t, [false, false, true, false, true, true, false]))
+  let cell = Cell.new('7')
+  let mut digits = 0
+  for ch in "a1b22".chars() {
+    cell.set(ch)
+    if cell.get().is_ascii_digit() { digits += 1 }
+  }
+  println(digits)
+  let mut stack = [(1, 'a'), (2, 'b')]
+  let mut seen = 0
+  while !stack.is_empty() {
+    let (top, rest) = stack.pop().unwrap()
+    stack = rest
+    seen = seen * 10 + top.0
+  }
+  println((seen, stack.is_empty()))
+  let tape = run(Tape { cells: [0, 0, 0], pos: 0 }, 5)
+  println((tape.cells, tape.pos))
+}
+"#;
+
+#[test]
+fn native_lowering_moves_plain_type_parameters_and_builds_variants_once() {
+    let program = shiki_syntax::parse(PLAIN_PARAMETERS).unwrap();
+    let (full, _) = shiki_interpreter::check(&program)
+        .unwrap()
+        .lower_native()
+        .unwrap();
+    // `b` of `steps` moves into the call through its bound; `h` of
+    // `hooks` does not, as a `Fun` holds a function.
+    assert!(
+        full.contains("method(std::mem::replace(&mut v62,UNIT),\"step\""),
+        "{full}"
+    );
+    assert!(full.contains("method(v68.clone(),\"hook\""), "{full}");
+    // A variant with a payload and a tuple take one allocation.
+    assert!(full.contains("V::tagged_array(TAG"), "{full}");
+    assert!(!full.contains("V::tagged(TAG0.clone(),vec![V"), "{full}");
+    // The arms of `walk` reassign `cur`, which the match borrows.
+    assert!(full.contains("let item:&V=&v637572;"), "{full}");
+    // Char tests and `is_empty` run in place, scalar fields are written
+    // without a drop and a moved field is given up at its slot.
+    assert!(full.contains(".is_ascii_digit()"), "{full}");
+    assert!(full.contains("array_len(&v737461636b)==0"), "{full}");
+    assert!(full.contains("int_set(field_in_mut(r,&REC"), "{full}");
+    assert!(full.contains("take_field_in(&mut v6e657874,&REC"), "{full}");
+}
+
+#[test]
+#[ignore = "requires rustc (run in CI)"]
+fn native_plain_type_parameters_and_borrowed_matches_match_interpreter() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("plain_parameters.shiki");
+    fs::write(&path, PLAIN_PARAMETERS).unwrap();
+    let interp = cli(&["run", path.to_str().unwrap()]);
+    assert!(
+        interp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&interp.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&interp.stdout),
+        "(0, 6, 6, 7, 7)\n16\n1323\n3\n(21, true)\n([7, 5, 3], 2)\n"
+    );
+    let native = cli(&["run", path.to_str().unwrap(), "--target", "native"]);
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(native.stdout, interp.stdout);
 }
 
 /// ADR 0105: native code moves a local at its last use, so a uniquely

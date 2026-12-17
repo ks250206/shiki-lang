@@ -411,6 +411,10 @@ pub enum Literal {
 /// caches belong to the shared text, so every clone reuses what one of them
 /// counted. They never change the value: equality, ordering and hashing
 /// compare the text only. Any mutable access clears them.
+///
+/// A text can also stand for a value that renders it on the first read
+/// ([`Text::lazy`], ADR 0245): `std.exact` keeps a `BigInt` in binary and
+/// writes its decimal digits only when something reads them.
 pub struct Text {
     /// `None` for the empty text, which needs no storage.
     shared: Option<std::sync::Arc<TextStorage>>,
@@ -423,15 +427,63 @@ struct TextStorage {
     /// The last located position as `char index << 32 | byte offset`;
     /// both fit in 32 bits, else the text is too long to use it.
     cursor: std::sync::atomic::AtomicU64,
+    /// The value that renders the text, which `text` is empty for. Boxed,
+    /// so an ordinary text pays one pointer for it.
+    lazy: Option<Box<Lazy>>,
+}
+
+struct Lazy {
+    value: Box<dyn TextSource>,
+    text: std::sync::OnceLock<String>,
+}
+
+/// A value that a [`Text`] stands for and renders on its first read
+/// (ADR 0245). Its text must never change.
+pub trait TextSource: std::any::Any + Send + Sync {
+    /// The text the value stands for.
+    fn render(&self) -> String;
+    fn as_any(&self) -> &dyn std::any::Any;
+    /// Whether `other` renders the same text, when that is known without
+    /// rendering either.
+    fn same_text(&self, other: &dyn TextSource) -> Option<bool> {
+        let _ = other;
+        None
+    }
+    /// The text of the value with its sign flipped (unary `-` on a
+    /// `std.exact` number), or the reason it has none. `None` when the
+    /// value cannot say, so the caller works on the text.
+    fn negate(&self) -> Option<Result<Text, &'static str>> {
+        None
+    }
+}
+
+impl TextStorage {
+    fn new(text: String, lazy: Option<Box<Lazy>>) -> Self {
+        Self {
+            text,
+            chars: std::sync::atomic::AtomicUsize::new(0),
+            cursor: std::sync::atomic::AtomicU64::new(0),
+            lazy,
+        }
+    }
+
+    fn text(&self) -> &String {
+        match &self.lazy {
+            None => &self.text,
+            Some(lazy) => lazy.text.get_or_init(|| lazy.value.render()),
+        }
+    }
 }
 
 impl Clone for TextStorage {
+    /// A copy to change, so it holds the rendered text and no source.
     fn clone(&self) -> Self {
         use std::sync::atomic::Ordering::Relaxed;
         Self {
-            text: self.text.clone(),
+            text: self.text().clone(),
             chars: std::sync::atomic::AtomicUsize::new(self.chars.load(Relaxed)),
             cursor: std::sync::atomic::AtomicU64::new(self.cursor.load(Relaxed)),
+            lazy: None,
         }
     }
 }
@@ -451,9 +503,49 @@ impl Text {
         match self.shared {
             None => String::new(),
             Some(shared) => match std::sync::Arc::try_unwrap(shared) {
+                Ok(TextStorage {
+                    lazy: Some(lazy), ..
+                }) => lazy
+                    .text
+                    .into_inner()
+                    .unwrap_or_else(|| lazy.value.render()),
                 Ok(storage) => storage.text,
-                Err(shared) => shared.text.clone(),
+                Err(shared) => shared.text().clone(),
             },
+        }
+    }
+
+    /// The text that `value` renders, rendered on the first read: until
+    /// then only [`Text::source`] reads it (ADR 0245).
+    pub fn lazy(value: impl TextSource) -> Self {
+        Self {
+            shared: Some(std::sync::Arc::new(TextStorage::new(
+                String::new(),
+                Some(Box::new(Lazy {
+                    value: Box::new(value),
+                    text: std::sync::OnceLock::new(),
+                })),
+            ))),
+        }
+    }
+
+    /// The value this text stands for, if it was made by [`Text::lazy`]
+    /// and has not been changed since.
+    pub fn source(&self) -> Option<&dyn TextSource> {
+        Some(&*self.shared.as_ref()?.lazy.as_ref()?.value)
+    }
+
+    /// The value this text stands for, if it is a `T`.
+    pub fn source_as<T: TextSource>(&self) -> Option<&T> {
+        self.source()?.as_any().downcast_ref()
+    }
+
+    /// Whether the text has been written out, as every text not made by
+    /// [`Text::lazy`] is.
+    pub fn is_rendered(&self) -> bool {
+        match self.shared.as_ref().and_then(|s| s.lazy.as_ref()) {
+            Some(lazy) => lazy.text.get().is_some(),
+            None => true,
         }
     }
 
@@ -474,7 +566,7 @@ impl Text {
         };
         match storage.chars.load(Relaxed) {
             0 => {
-                let bytes = storage.text.as_bytes();
+                let bytes = storage.text().as_bytes();
                 let n = if bytes.is_ascii() {
                     bytes.len()
                 } else {
@@ -509,7 +601,8 @@ impl Text {
         let Some(storage) = &self.shared else {
             return Some(0);
         };
-        let bytes = storage.text.as_bytes();
+        let text = storage.text();
+        let bytes = text.as_bytes();
         if n == bytes.len() || i == 0 {
             return Some(i);
         }
@@ -520,7 +613,7 @@ impl Text {
         // end, then remember where the char was found.
         let packed = storage.cursor.load(Relaxed);
         let (mut at, mut byte) = ((packed >> 32) as usize, (packed & 0xFFFF_FFFF) as usize);
-        if at >= n || !storage.text.is_char_boundary(byte) {
+        if at >= n || !text.is_char_boundary(byte) {
             (at, byte) = (0, 0);
         }
         if i < at && at - i > i {
@@ -589,11 +682,7 @@ impl From<String> for Text {
             return Self::new();
         }
         Self {
-            shared: Some(std::sync::Arc::new(TextStorage {
-                text,
-                chars: std::sync::atomic::AtomicUsize::new(0),
-                cursor: std::sync::atomic::AtomicU64::new(0),
-            })),
+            shared: Some(std::sync::Arc::new(TextStorage::new(text, None))),
         }
     }
 }
@@ -626,23 +715,27 @@ impl std::ops::Deref for Text {
     type Target = String;
     fn deref(&self) -> &String {
         match &self.shared {
-            Some(storage) => &storage.text,
+            Some(storage) => storage.text(),
             None => &EMPTY,
         }
     }
 }
 
 impl std::ops::DerefMut for Text {
-    /// The text to change: copied first if another value shares it.
+    /// The text to change: copied first if another value shares it, and
+    /// rendered first if a value stands for it, which it then no longer
+    /// does.
     fn deref_mut(&mut self) -> &mut String {
-        let shared = self.shared.get_or_insert_with(|| {
-            std::sync::Arc::new(TextStorage {
-                text: String::new(),
-                chars: std::sync::atomic::AtomicUsize::new(0),
-                cursor: std::sync::atomic::AtomicU64::new(0),
-            })
-        });
+        let shared = self
+            .shared
+            .get_or_insert_with(|| std::sync::Arc::new(TextStorage::new(String::new(), None)));
         let storage = std::sync::Arc::make_mut(shared);
+        if let Some(lazy) = storage.lazy.take() {
+            storage.text = lazy
+                .text
+                .into_inner()
+                .unwrap_or_else(|| lazy.value.render());
+        }
         *storage.chars.get_mut() = 0;
         *storage.cursor.get_mut() = 0;
         &mut storage.text
@@ -663,7 +756,15 @@ impl std::borrow::Borrow<str> for Text {
 
 impl PartialEq for Text {
     fn eq(&self, other: &Self) -> bool {
-        self.shares(other) || self.as_str() == other.as_str()
+        if self.shares(other) {
+            return true;
+        }
+        if let (Some(a), Some(b)) = (self.source(), other.source())
+            && let Some(same) = a.same_text(b)
+        {
+            return same;
+        }
+        self.as_str() == other.as_str()
     }
 }
 

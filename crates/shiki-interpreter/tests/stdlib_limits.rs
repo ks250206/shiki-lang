@@ -91,6 +91,23 @@ fn main() effects { Console } {
     );
 }
 
+/// ADR 0246: the input size bounds the cells of `Csv.columns`, the reader of
+/// `std.data`, in place of the former 1,048,576-cell table cap.
+#[test]
+fn csv_columns_follow_the_input_size() {
+    let out = run(r#"
+fn main() effects { Console } {
+  let ones = "1\n".repeat(524288)
+  println(Csv.columns("k\n" + ones + ones + ones, ',').unwrap()[0].1.len())
+  // One byte per cell, and the last cell of the input has none.
+  let empty = Csv.columns("a,b\n" + ",\n".repeat(524288) + ",", ',').unwrap()
+  println((empty[1].1.len(), empty[1].1[524288]))
+}
+"#)
+    .unwrap();
+    assert_eq!(out, "1572864\n(524289, None)\n");
+}
+
 #[test]
 fn bytes_take_sixteen_mebibytes_per_call() {
     let out = run(r#"

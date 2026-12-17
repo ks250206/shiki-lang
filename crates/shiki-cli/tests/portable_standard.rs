@@ -137,6 +137,17 @@ fn run() -> Result[Unit, String] effects { Console } {
   println(numeric.quad_error(fn(x: F64) { 1.0 / (1.0 + x * x) }, -inf, inf, 1e-12))
   println(numeric.quad_error(fn(x: F64) { 1.0 / (x * x) }, 1.0, inf, 1e-12))
   println(numeric.quad(fn(x: F64) { 1.0 / x }, -1.0, 1.0, 1e-10))
+  let one = e.bigint_from_int(1)
+  let nines = e.bigint_from_int(10).pow(1048575)? - one
+  let most = nines * e.bigint_from_int(10) + e.bigint_from_int(9)
+  println([most > nines, (-nines).add(one).is_ok(), most.to_int() == None])
+  println(most.add(one))
+  println((-nines).sub(one))
+  let c = a * b
+  let keys: Map[String, Int] = Map.new().insert(c.to_string(), 1)
+  println([c == e.bigint("-11975308534197530853419753085330")?, (-c).abs() == -c, c.abs() == -c, c.to_string().len() == 33])
+  println(keys.get("-11975308534197530853419753085330"))
+  println(c.to_rational().to_decimal(2, e.HalfEven)?.to_rational()?.numerator())
   Ok(())
 }
 
@@ -165,7 +176,7 @@ fn main() effects { Console } { println(run()) }
     );
     assert_eq!(first[1], "[false, true, true, true]");
     assert_eq!(first[2], "265252859812191058636308480000000");
-    assert_eq!(first[4], "Err(\"exact number exceeds 4096 bytes\")");
+    assert_eq!(first[4], "Err(\"exact number exceeds 1048576 bytes\")");
     assert_eq!(first[5], "31622776601 6");
     assert_eq!(first[7], "[5/6, 1/6, 1/6, 3/2, -1/2]");
     assert_eq!(first[9], "[0.30, 0.450, -0.30]");
@@ -175,6 +186,14 @@ fn main() effects { Console } { println(run()) }
     assert_eq!(first[15], "Ok([1000000007, 1000000009])");
     assert_eq!(first[20], "Ok((1, 0))");
     assert_eq!(first[21], "Err(\"quad integrand is not finite at x = 0\")");
+    // At the 1 MiB cap and one byte over it, and results kept in binary
+    // (ADR 0245).
+    assert_eq!(first[22], "[true, true, true]");
+    assert_eq!(first[23], "Err(\"exact number exceeds 1048576 bytes\")");
+    assert_eq!(first[24], first[23]);
+    assert_eq!(first[25], "[true, true, true, true]");
+    assert_eq!(first[26], "Some(1)");
+    assert_eq!(first[27], "-11975308534197530853419753085330");
     assert_eq!(
         outputs[1], outputs[0],
         "native differs from the interpreter"

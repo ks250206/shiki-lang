@@ -15,7 +15,10 @@ fn main() effects { Console } {
   for t in texts {
     println(format("{:?} {} {} {}", t, exact.bigint(t), exact.rational(t), exact.decimal(t)))
   }
-  for t in ["9".repeat(4096), "9".repeat(4097), "-" + "9".repeat(4096), "é".repeat(2049), "1/" + "3".repeat(4095)] {
+  // 1 MiB of text, the longest string a program can build, is accepted
+  // (ADR 0245). Leading zeros keep the parse short.
+  let zeros = "0".repeat(1048573)
+  for t in [zeros + "009", "-" + zeros + "09", "é".repeat(524288), "1/" + zeros + "3"] {
     let sizes = (exact.bigint(t).map(fn(x: exact.BigInt) { x.format().len() }), exact.rational(t).map(fn(x: exact.Rational) { x.format().len() }), exact.decimal(t).map(fn(x: exact.Decimal) { x.format().len() }))
     println(format("{} {}", t.len(), sizes))
   }
@@ -29,11 +32,14 @@ fn main() effects { Console } {
     }
   }
   let digits = fn(r: Result[exact.BigInt, String]) { r.map(fn(x: exact.BigInt) { x.format().len() }) }
-  println(digits(exact.bigint("2").unwrap().pow(13607)))
-  println(digits(exact.bigint("2").unwrap().pow(13608)))
+  // Whether a result is accepted, without writing out its digits.
+  let fits = fn(r: Result[exact.BigInt, String]) { r.map(fn(x: exact.BigInt) { x.to_int() == None }) }
+  let nines = fn(n: Int) { exact.bigint("10").unwrap().pow(n).unwrap().sub(exact.bigint("1").unwrap()).unwrap() }
+  println(fits(exact.bigint("2").unwrap().pow(3483294)))
+  println(fits(exact.bigint("2").unwrap().pow(3483295)))
   println(exact.bigint("-1").unwrap().pow(1000001))
-  println(digits(exact.bigint("9".repeat(2048)).unwrap().mul(exact.bigint("9".repeat(2049)).unwrap())))
-  println(digits(exact.bigint("9".repeat(2048)).unwrap().mul(exact.bigint("9".repeat(2048)).unwrap())))
+  println(fits(nines(524288).mul(nines(524289))))
+  println(fits(nines(524288).mul(nines(524288))))
   println(exact.bigint("9".repeat(4000)).unwrap().isqrt().map(fn(x: exact.BigInt) { x.format().len() }))
   let rats = ["0", "1/3", "-2/7", "22/7"]
   for a in rats {
