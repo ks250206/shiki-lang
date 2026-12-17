@@ -9,6 +9,7 @@ use std::{
 };
 
 const UNIT: Value = Value::Lit(Literal::Unit);
+const TUPLE_TAG: crate::value::Tag = crate::value::Tag::from_static(shiki_syntax::TUPLE);
 
 /// The lookups and updates of a map: `get`, `get_or`, `contains_key`,
 /// `insert`, `remove`, `update` and `upsert`. An update changes the map in
@@ -278,8 +279,8 @@ fn array_update(
         "pop" => {
             let last = xs.remove(len - 1);
             let rest = Value::Array(xs, depth);
-            let pair = Value::variant(shiki_syntax::TUPLE, vec![last, rest], span)?;
-            optional(Some(pair), span)?
+            let pair = Value::tagged_array(TUPLE_TAG, [last, rest], span)?;
+            Value::wrap("Some", pair, span)?
         }
         "insert" => {
             let item = args.pop().unwrap();
@@ -1366,6 +1367,33 @@ pub trait Operations: Sized {
             }
             (Value::Lit(Literal::Int(n)), "to_string") => {
                 return Ok(Value::Lit(Literal::String(n.to_string().into())));
+            }
+            // So do the character methods, the length and the updates of an
+            // array, and the value of `Some` and `Ok`.
+            (Value::Lit(Literal::Char(c)), _) => {
+                return Ok(crate::basics::char_method(*c, op, &args, span)?);
+            }
+            (Value::Array(xs, _), "is_empty") => {
+                return Ok(Value::Lit(Literal::Bool(xs.is_empty())));
+            }
+            (Value::Array(xs, _), "len") => return Ok(Value::Lit(Literal::Int(xs.len() as i64))),
+            (
+                Value::Array(..),
+                "pop" | "insert" | "remove_at" | "swap" | "rotate_left" | "rotate_right" | "set",
+            ) => {
+                let Value::Array(xs, depth) = base else {
+                    unreachable!("checked array")
+                };
+                return Ok(array_update(xs, depth, op, args, span)?);
+            }
+            (Value::Variant(tag, _, _), "unwrap") if matches!(tag.as_str(), "Some" | "Ok") => {
+                let Value::Variant(_, mut fields, _) = base else {
+                    unreachable!("checked variant")
+                };
+                return Ok(match Arc::get_mut(&mut fields) {
+                    Some(fields) => std::mem::replace(&mut fields[0], UNIT),
+                    None => fields[0].clone(),
+                });
             }
             _ => {}
         }

@@ -1112,14 +1112,20 @@ fn pins(value: &Value, ty: Type, shapes: &[Shape], globals: &Globals) -> bool {
 /// Whether a value of the scalar kind `k` may stand in a trait object. The
 /// evaluator keeps integers of every width as one kind.
 fn scalar_object(k: Kind, globals: &Globals) -> bool {
-    match k {
-        Int => {
+    let objects = globals.scalar_objects.get_or_init(|| {
+        [
             globals.may_be_object("Int")
-                || Width::ALL.iter().any(|w| globals.may_be_object(w.name()))
-        }
-        Float => globals.may_be_object("F64"),
-        Bool => globals.may_be_object("Bool"),
-        Kind::Char => globals.may_be_object("Char"),
+                || Width::ALL.iter().any(|w| globals.may_be_object(w.name())),
+            globals.may_be_object("F64"),
+            globals.may_be_object("Bool"),
+            globals.may_be_object("Char"),
+        ]
+    });
+    match k {
+        Int => objects[0],
+        Float => objects[1],
+        Bool => objects[2],
+        Kind::Char => objects[3],
     }
 }
 

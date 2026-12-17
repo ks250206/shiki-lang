@@ -255,6 +255,42 @@ pub fn field_in_mut<'a>(v: &'a mut V, names: &Arc<[String]>, slot: usize, k: &st
         fields.get_mut(k).expect("checked field")
     }
 }
+// A field of a scalar type holds a scalar: write it without the drop of
+// a value (ADR 0233).
+macro_rules! scalar_set {
+    ($name:ident, $t:ty, $kind:ident) => {
+        #[inline(always)]
+        pub fn $name(slot: &mut V, x: $t) {
+            if let V::Lit(Literal::$kind(old)) = slot {
+                *old = x;
+            } else {
+                *slot = V::Lit(Literal::$kind(x));
+            }
+        }
+    };
+}
+scalar_set!(int_set, i64, Int);
+scalar_set!(float_set, f64, Float);
+scalar_set!(bool_set, bool, Bool);
+scalar_set!(char_set, char, Char);
+// The field at `slot` of a record that a struct literal built, given up
+// when the record is not shared; any other record searches by name
+// (ADR 0228, ADR 0233).
+#[inline]
+pub fn take_field_in(v: &mut V, names: &Arc<[String]>, slot: usize, k: &str) -> V {
+    if let V::Record(_, fields, _) = v
+        && Arc::ptr_eq(fields.names(), names)
+    {
+        return match Arc::get_mut(fields) {
+            Some(owned) => std::mem::replace(
+                owned.values_mut().into_slice().get_mut(slot).expect("checked slot"),
+                UNIT,
+            ),
+            None => fields.values().as_slice()[slot].clone(),
+        };
+    }
+    v.take_field(k)
+}
 #[inline]
 pub fn tuple_ref_mut(v: &mut V, i: usize) -> &mut V {
     let V::Variant(_, items, _) = v else {

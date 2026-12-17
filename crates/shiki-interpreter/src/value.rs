@@ -1198,6 +1198,7 @@ impl Value {
 
     // Iterative Shiki code can construct arbitrarily deep values. Bound recursive
     // equality, formatting and drop independently of the function call stack.
+    #[inline]
     pub fn depth<'a>(children: impl Iterator<Item = &'a Value>, span: Span) -> Fallible<usize> {
         let depth = 1 + children.map(Self::shallow_depth).max().unwrap_or(0);
         if depth > VALUE_DEPTH_LIMIT {
@@ -1910,6 +1911,16 @@ impl Value {
     /// `None`, without allocating.
     pub fn none() -> Self {
         Self::Variant(Tag::from_static("None"), no_fields(), 1)
+    }
+
+    /// A variant with a resolved tag and its values in one allocation,
+    /// as the generated code builds variants and tuples (ADR 0229).
+    pub fn tagged_array<const N: usize>(tag: Tag, args: [Value; N], span: Span) -> Fallible<Self> {
+        if N == 0 {
+            return Ok(Self::Variant(tag, no_fields(), 1));
+        }
+        let depth = Self::depth(args.iter(), span)?;
+        Ok(Self::Variant(tag, Arc::new(args), depth))
     }
 
     /// A variant with a resolved tag (ADR 0229).
