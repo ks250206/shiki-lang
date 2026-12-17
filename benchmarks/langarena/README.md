@@ -57,8 +57,8 @@ Shiki today many benchmarks take minutes on it (see [Status](#status)).
 ## Status
 
 All 50 benchmarks match the `test.js` checksums in the interpreter and in the
-native build (2026-12-16, about 5 s and 1.2 s of measured time; the native
-build took 13 s before ADR 0230 and 0231). With `run.js`,
+native build (2026-12-16, about 5 s and 0.5 s of measured time; the native
+build took 13 s before ADR 0230 and 0231 and 1.2 s before ADR 0233). With `run.js`,
 the interpreter finished 20 benchmarks within 300 s each on a shared, loaded
 4-core machine (seconds of measured time):
 
@@ -105,6 +105,15 @@ Native code:
   faster). Building `main.shiki` takes
   about 38 s the first time, 9 to 10 s after an edit and 0.1 s when nothing
   changed. `Array.filled`, `<<` and `>>` no longer leave the direct path.
+- Fixed: with `run.js`, Etc::TextRaytracer and Etc::NeuralNet took longer
+  than 300 s natively and Brainfuck::Recursion about 260 s for its one
+  iteration. Struct literals and variants now share their field names and
+  tags, fields are read at their slot, places of locals are read through
+  borrows and scalar places written in place, and `mut` pattern bindings of
+  scalars are unboxed (ADR 0233). With `run.js` they take 118 s, 55 s and
+  95 s natively; with one iteration, Etc::NeuralNet is 7 times,
+  Etc::TextRaytracer 4 times and Binarytrees, Etc::GameOfLife, Graph::DFS
+  and Calculator::Ast 2 to 4 times faster than before.
 
 Interpreter:
 
