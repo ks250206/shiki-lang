@@ -1228,7 +1228,6 @@ function quantityText(shape, text, decimal) {
   return quantityValue(shape, unitValue(shape, raw, unit));
 }
 // CSV (codec.rs): RFC 4180 records, typed tables and std.csv options.
-const CSV_TABLE_CELLS = 1 << 20;
 const CSV_RECORD_CELLS = 65536;
 const csvEscape = c => c.replace(/[\\\]^-]/gu, "\\$&");
 function csvScalar(shape, text, decimal = ".") {
@@ -1374,14 +1373,15 @@ class CsvReader {
     }
     return cells.map(([name]) => name);
   }
-  // Raw columns for std.data, spelled as written.
+  // Raw columns for std.data, spelled as written. The input bounds the
+  // table (ADR 0246): every cell but the last one of the input is followed
+  // by a delimiter or a line end.
   columns(delimiter, span) {
-    this.remaining = CSV_TABLE_CELLS + 64;
+    this.remaining = this.text.length - this.at + 1;
     const names = this.header(delimiter, undefined);
     const width = names.length, columns = names.map(() => []), cells = [];
     while (this.more()) {
       const n = columns[0].length;
-      if (n >= Math.floor(CSV_TABLE_CELLS / width)) dataError("table exceeds 1048576 cells");
       try { this.record(delimiter, '"', width, width, cells); }
       catch (e) { throw csvPrefixed(e, "CSV record " + (n + 2) + ": "); }
       cells.forEach(([value, quoted], i) => columns[i].push(csvOption(value, quoted, span)));

@@ -84,7 +84,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 
 海は 12 と 18 の平均で `Some(15)` です。山の最後の観測を除くと、残る観測は欠損だけなので平均は `None` です。
 
-- `data.frame` は列名の重複、行数の不一致、必須列の欠損、非有限値を拒否します。上限は 64 列、合計 65,536 セルです。
+- `data.frame` は列名の重複、行数の不一致、必須列の欠損、非有限値を拒否します。列は 64 個までで、行数に決まった上限はありません。
 - `df.schema` に列名、型、欠損の可否が順番に入ります。`data.validate(df, expected)?` で期待するスキーマと比較できます。
 - `data.select(df, ["temp", "station"])?` は指定順に列を取り出します。`data.inner_join(left, right, "station")?` は文字列キーが同じ行をすべて組み合わせ、欠損キーは除外します。新しいコードでは `df.select(["temp", "station"])?`、`df.filter(mask)?`、`df.group_by("station")?.mean("temp")?`、`df.to_json()?` のメソッド形式を推奨します。
 
@@ -112,7 +112,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 
 引用符のない空欄だけが欠損です。`""` は長さ0の文字列です。欠損以外の全行を確認し、整数だけなら `Int`、小数や指数を含む有限の数値なら `F64`、`true` と `false` なら `Bool` と推定します。値がない列や数値と文字列が混ざった列では元の文字列を残します。整数と小数が混在し、絶対値が 2⁵³ を超える整数がある場合も、丸めを避けるため文字列のままにします。
 
-タブ区切りで小数点がカンマの場合は `data.read_csv_with(text, '\t', ',')` を使います。上限は 4 MiB、64列、見出しを除いて合計 1,048,576 セルです。表の作成、結合、集計の結果も同じ 1,048,576 セルまでです。番号の先頭のゼロを残すなど、変換の型を指定したいときは [構造体を使った CSV 読み込み](../data-exchange/) を選べます。`Csv.columns(text, '\t')` なら推定前の各列を `Result[Array[(String, Array[Option[String]])], String]` として受け取れます。
+タブ区切りで小数点がカンマの場合は `data.read_csv_with(text, '\t', ',')` を使います。上限は 16 MiB と 64 列で、セルの数は入力の大きさの範囲に収まります。表の作成、選択、並べ替え、集計の結果は入力より大きくならないので、セルの数に決まった上限はありません。結合の結果は左右の行数の和までで、それより多いときも 1,048,576 セルまでは作れます。超えると `Err("join exceeds 16384 rows")` のように上限の行数を返します（[ADR 0246](https://github.com/ks250206/shiki-lang/blob/main/specification/0246-std-data-size-bounds.md)）。番号の先頭のゼロを残すなど、変換の型を指定したいときは [構造体を使った CSV 読み込み](../data-exchange/) を選べます。`Csv.columns(text, '\t')` なら推定前の各列を `Result[Array[(String, Array[Option[String]])], String]` として受け取れます。
 
 ### 順序を保ちながら集計する
 

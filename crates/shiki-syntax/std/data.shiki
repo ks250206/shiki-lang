@@ -2,9 +2,13 @@ module std.data
 
 import std.text as txt
 
-// Cells in one table, a join result or an aggregate (ADR 0144; 65,536
-// before). Every operation is linear or n log n in the cell count.
-const MAX_CELLS: Int = 1048576
+// Sizes follow the input (ADR 0246; 1,048,576 cells before). A frame holds
+// arrays that already exist, and selections, sorts and aggregates have at
+// most as many rows as their input. A join, whose result can grow with the
+// product of its inputs, returns at most left.rows + right.rows rows, or
+// JOIN_CELLS cells when that allows more. Every operation is linear or
+// n log n in the cell count.
+const JOIN_CELLS: Int = 1048576
 
 pub struct Series[T] {
   pub name: String,
@@ -68,9 +72,6 @@ fn trusted_frame(columns: Array[Column]) -> Result[DataFrame, String] {
     Floats(s) => s.values.len(),
     Bools(s) => s.values.len(),
   }
-  if n > MAX_CELLS / columns.len() {
-    return Err("table exceeds 1048576 cells")
-  }
   let mut names: Set[String] = Set.new()
   let mut fields: Array[Field] = []
   for c in columns {
@@ -104,9 +105,6 @@ pub fn frame(columns: Array[Column]) -> Result[DataFrame, String] {
     Ints(s) => s.values.len(),
     Floats(s) => s.values.len(),
     Bools(s) => s.values.len(),
-  }
-  if n > MAX_CELLS / columns.len() {
-    return Err("table exceeds 1048576 cells")
   }
   let mut names: Set[String] = Set.new()
   let mut fields: Array[Field] = []
@@ -397,6 +395,12 @@ pub fn left_join(left: DataFrame, right: DataFrame, key: String) -> Result[DataF
   join(left, right, key, true)
 }
 
+// A key that repeats on only one side gives at most left.rows + right.rows
+// rows, so joins on a unique key always fit (ADR 0246).
+fn join_rows(left: DataFrame, right: DataFrame, width: Int) -> Int {
+  (left.rows + right.rows).max(JOIN_CELLS / width)
+}
+
 fn join(left: DataFrame, right: DataFrame, key: String, outer: Bool) -> Result[DataFrame, String] {
   let lc = column(left, key)?
   let left_ok = match lc {
@@ -415,6 +419,8 @@ fn join(left: DataFrame, right: DataFrame, key: String, outer: Bool) -> Result[D
   let width = left.schema.len() + right.schema.len() - 1
   let mut li: Array[Int] = []
   let mut ri: Array[Int] = []
+  // Whether every left row gave exactly one result row, in order.
+  let mut aligned = true
   match (lc, rc) {
     (Strings(ls), Strings(rs)) => {
       if width > 64 { return Err("too many joined columns") }
@@ -440,14 +446,14 @@ fn join(left: DataFrame, right: DataFrame, key: String, outer: Bool) -> Result[D
         }
       }
       let mut n = 0
-      let cap = MAX_CELLS / width
+      let cap = join_rows(left, right, width)
       for value in a {
         let matches = match value {
           Some(k) => index.get(k).unwrap_or((-1, 0)).1,
           None => 0,
         }
         n += if matches == 0 && outer { 1 } else { matches }
-        if n > cap { return Err("join exceeds 1048576 cells") }
+        if n > cap { return Err("join exceeds " + cap.to_string() + " rows") }
       }
       for i in 0..<a.len() {
         let before = li.len()
@@ -466,6 +472,7 @@ fn join(left: DataFrame, right: DataFrame, key: String, outer: Bool) -> Result[D
           li = li.push(i)
           ri = ri.push(-1)
         }
+        if li.len() != before + 1 { aligned = false }
       }
     },
     (Ints(ls), Ints(rs)) => {
@@ -492,14 +499,14 @@ fn join(left: DataFrame, right: DataFrame, key: String, outer: Bool) -> Result[D
         }
       }
       let mut n = 0
-      let cap = MAX_CELLS / width
+      let cap = join_rows(left, right, width)
       for value in a {
         let matches = match value {
           Some(k) => index.get(k).unwrap_or((-1, 0)).1,
           None => 0,
         }
         n += if matches == 0 && outer { 1 } else { matches }
-        if n > cap { return Err("join exceeds 1048576 cells") }
+        if n > cap { return Err("join exceeds " + cap.to_string() + " rows") }
       }
       for i in 0..<a.len() {
         let before = li.len()
@@ -518,12 +525,16 @@ fn join(left: DataFrame, right: DataFrame, key: String, outer: Bool) -> Result[D
           li = li.push(i)
           ri = ri.push(-1)
         }
+        if li.len() != before + 1 { aligned = false }
       }
     },
     _ => return Err("join key type mismatch"),
   }
+  // When every left row gave one result row (each key at most once on the
+  // right, and found for an inner join), the left columns are the result's
+  // as they are, without a copy.
   let mut out: Array[Column] = []
-  for c in left.columns { out = out.push(gather(c, li)) }
+  for c in left.columns { out = out.push(if aligned { c } else { gather(c, li) }) }
   for i in 0..<right.schema.len() {
     if right.schema[i].name != key {
       let c = right.columns[i]
@@ -725,7 +736,6 @@ pub fn group_by(df: DataFrame, key: String) -> Result[Groups, String] {
               Some(b) => { buckets = buckets.push(b) },
               None => {
                 let b = first_vals.len()
-                if b >= MAX_CELLS / 2 { return Err("aggregate exceeds 1048576 cells") }
                 index = index.insert(k, b)
                 first_vals = first_vals.push(Some(k))
                 buckets = buckets.push(b)
@@ -750,7 +760,6 @@ pub fn group_by(df: DataFrame, key: String) -> Result[Groups, String] {
               Some(b) => { buckets = buckets.push(b) },
               None => {
                 let b = first_vals.len()
-                if b >= MAX_CELLS / 2 { return Err("aggregate exceeds 1048576 cells") }
                 index = index.insert(k, b)
                 first_vals = first_vals.push(Some(k))
                 buckets = buckets.push(b)
@@ -781,13 +790,21 @@ fn aggregate_label(op: Aggregate) -> String {
   }
 }
 
+// Array.filled stops at 2^24 elements (ADR 0221); a table can have more groups.
+fn zeros(n: Int) -> Array[Int] {
+  if n <= 16777216 { return Array.filled(n, 0) }
+  let mut out = Array.filled(16777216, 0)
+  for _ in 16777216..<n { out = out.push(0) }
+  out
+}
+
 fn aggregate(g: Groups, name: String, op: Aggregate) -> Result[DataFrame, String] {
   frame([g.key, aggregate_column(g, name, op, name)?])
 }
 
 fn count_present[T](g: Groups, s: Series[T], name: String) -> Column {
   if !s.nullable { return row_counts(g, name) }
-  let mut counts = Array.filled(g.size, 0)
+  let mut counts = zeros(g.size)
   let vals = s.values
   let buckets = g.buckets
   for i in 0..<buckets.len() {
@@ -807,7 +824,7 @@ fn aggregate_column(g: Groups, name: String, op: Aggregate, output_name: String)
       if op == Count { return Ok(count_present(g, s, output_name)) }
       let vals = s.values
       if op == Mean {
-        let mut counts = Array.filled(sz, 0)
+        let mut counts = zeros(sz)
         let mut real: Array[Option[F64]] = []
         for _ in 0..<sz { real = real.push(None) }
         for i in 0..<rows {
@@ -853,7 +870,7 @@ fn aggregate_column(g: Groups, name: String, op: Aggregate, output_name: String)
       let mut real: Array[Option[F64]] = []
       for _ in 0..<sz { real = real.push(None) }
       if op == Mean {
-        let mut counts = Array.filled(sz, 0)
+        let mut counts = zeros(sz)
         for i in 0..<rows {
           let j = buckets[i]
           if j < 0 { continue }
@@ -894,7 +911,7 @@ fn aggregate_column(g: Groups, name: String, op: Aggregate, output_name: String)
 
 // Count every row with a present key, including rows with missing measures.
 fn row_counts(g: Groups, name: String) -> Column {
-  let mut counts = Array.filled(g.size, 0)
+  let mut counts = zeros(g.size)
   for j in g.buckets {
     if j >= 0 { counts[j] += 1 }
   }
@@ -1309,10 +1326,6 @@ pub fn div(a: Column, b: Column, name: String) -> Result[Column, String] { arith
 pub fn agg(g: Groups, specs: Array[(String, Aggregate)]) -> Result[DataFrame, String] {
   if specs.is_empty() || specs.len() > 63 {
     return Err("expected 1..63 aggregations")
-  }
-  // Fail before scanning the table once per aggregation.
-  if g.size > MAX_CELLS / (specs.len() + 1) {
-    return Err("aggregate exceeds 1048576 cells")
   }
   let mut columns: Array[Column] = [g.key]
   for spec in specs {

@@ -2424,7 +2424,8 @@ fn main() effects { Console } {
 }
 
 /// The standard library's limits of ADR 0221 (JSON and CSV text, std.bytes,
-/// Array.filled) sit where the interpreter puts them, with the same errors.
+/// Array.filled) and the input-sized std.data tables of ADR 0246 sit where the
+/// interpreter puts them, with the same errors.
 #[test]
 #[ignore = "requires Node.js 24"]
 fn standard_limits_match_the_interpreter() {
@@ -2456,6 +2457,10 @@ fn main() effects { Console } {
   let mut text = "a,b,c,d,e\n"
   for _ in 0..<120 { text = text + block }
   println(Csv.records(text, csv.options()).unwrap().len())
+  let ones = "1\n".repeat(524288)
+  println(Csv.columns("k\n" + ones + ones + ones, ',').unwrap()[0].1.len())
+  let empty = Csv.columns("a,b\n" + ",\n".repeat(524288) + ",", ',').unwrap()
+  println((empty[1].1.len(), empty[1].1[524288]))
   let mut s = ""
   for _ in 0..<16 { s = s + "é".repeat(524288) }
   println(bytes.utf8(s).unwrap().len())
@@ -2470,7 +2475,7 @@ fn main() effects { Console } {
     let expected = run("interpreter");
     assert_eq!(
         expected,
-        "708891\nOk(Some(Int(19999)))\nErr(\"too many values\")\nErr(\"JSON input exceeds 16 MiB\")\nOk(A { a: 1 })\n120001\n16777216\nErr(\"byte limit exceeded\")\n16777216\n1048576\n"
+        "708891\nOk(Some(Int(19999)))\nErr(\"too many values\")\nErr(\"JSON input exceeds 16 MiB\")\nOk(A { a: 1 })\n120001\n1572864\n(524289, None)\n16777216\nErr(\"byte limit exceeded\")\n16777216\n1048576\n"
     );
     assert_eq!(run("js"), expected);
 }

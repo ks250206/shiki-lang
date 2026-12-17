@@ -140,9 +140,9 @@ fn verify() -> Result[Bool, String] {
   assert d.strings(j,"label")?.values == [Some("a"),Some("c"),Some("a"),Some("c")]
   assert d.inner_join(a,a,"key").is_err()
   assert d.inner_join(a,b,"value").is_err()
-  // 1025 * 1025 rows exceed the 1048576-cell budget (issue #220).
+  // 1025 * 1025 rows exceed both 1025 + 1025 rows and 1048576 cells (ADR 0246).
   let many = d.frame([d.Strings(d.series("key",(0..<1025).map(fn(i: Int) { "x" }).collect()))])?
-  assert d.inner_join(many,many,"key").is_err()
+  assert d.inner_join(many,many,"key") == Err("join exceeds 1048576 rows")
   Ok(true)
 }
 fn main() { assert verify().unwrap_or(false) }
@@ -637,6 +637,36 @@ fn main() { assert verify() == Ok(()) }
 "#);
 }
 
+// ADR 0246: frames and aggregates follow their input past the former
+// 1,048,576-cell cap; a join returns at most left + right rows, or 1,048,576
+// cells when that allows more.
+#[test]
+fn data_sizes_follow_the_input() {
+    run(r#"
+import std.data as d
+fn verify() -> Result[Unit, String] {
+  let n = 16385
+  let ones = Array.filled(n, Some(1))
+  let mut columns = [d.Ints(d.nullable("k", (0..<n).map(fn(i: Int) { Some(i) }).collect()))]
+  for i in 1..<64 { columns = columns.push(d.Ints(d.nullable("c" + i.to_string(), ones))) }
+  let wide = d.frame(columns)?
+  assert wide.rows == n && wide.col_count() == 64
+  let specs = (1..<64).map(fn(i: Int) { ("c" + i.to_string(), d.Count) }).collect()
+  let counts = wide.group_by("k")?.agg(specs)?
+  assert counts.rows == n && counts.col_count() == 64
+  assert counts.int_values("c63_count")?[n - 1] == 1
+  let one = d.frame([d.Ints(d.series("c1", [1]))])?
+  let joined = wide.inner_join(one, "c1")?
+  assert joined.rows == n && joined.int_values("k")?[n - 1] == n - 1
+  assert wide.left_join(one, "c1")?.rows == n
+  let pairs = d.frame([d.Ints(d.nullable("c1", Array.filled(200, Some(1))))])?
+  assert wide.head(200)?.inner_join(pairs, "c1") == Err("join exceeds 16384 rows")
+  Ok(())
+}
+fn main() { assert verify() == Ok(()) }
+"#);
+}
+
 #[test]
 fn group_row_counts_include_missing_measures_but_skip_missing_keys() {
     run(r#"
@@ -690,10 +720,7 @@ fn verify() -> Result[Unit, String] {
   assert clash.group_by("v_sum")?.agg([("v", d.Sum)]) == Err("duplicate column: v_sum")
   let big = d.frame([d.Ints(d.series("k", [1, 1])), d.Ints(d.series("v", [9223372036854775807, 1]))])?
   assert big.group_by("k")?.agg([("v", d.Count), ("v", d.Sum)]).is_err()
-  // The cell budget is checked before any aggregation pass.
-  // Issue #220 raised the budget from 65536 to 1048576 cells.
   let many = d.frame([d.Ints(d.series("k", (0..<40000).collect())), d.Ints(d.series("v", (0..<40000).collect()))])?.group_by("k")?
-  assert many.agg((0..<32).map(fn(i: Int) { ("v", d.Sum) }).collect()) == Err("aggregate exceeds 1048576 cells")
   assert many.agg([("v", d.Sum), ("v", d.Mean)])?.rows == 40000
   assert d.Sum != d.Mean
   Ok(())
