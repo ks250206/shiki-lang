@@ -1993,6 +1993,13 @@ impl<'a> Globals<'a> {
         self.variants.get(tag).map(|v| v.0.as_str())
     }
 
+    /// Whether values of the struct or enum `name` may stand in a trait
+    /// object (ADR 0080), which needs an implementation of the trait: then
+    /// an array may mix them with values of other types.
+    pub(crate) fn may_be_object(&self, name: &str) -> bool {
+        !self.blankets.is_empty() || self.implemented.get(name).is_some_and(|t| !t.is_empty())
+    }
+
     /// `SHK-N001` for an unqualified variant name that several enums of
     /// the module declare (#183), naming the qualified spellings. Such a
     /// variant is keyed `Enum@Tag`.

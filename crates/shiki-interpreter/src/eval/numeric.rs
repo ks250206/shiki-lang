@@ -939,10 +939,29 @@ fn fits(value: &Value, ty: Type, shapes: &[Shape], globals: &Globals) -> bool {
                         .all(|(item, t)| fits(item, *t, shapes, globals))
             }
             (Shape::List(t), Value::Array(Buffer::Values(vs), _)) => {
-                vs.first().is_none_or(|x| fits(x, *t, shapes, globals))
+                if mixes(*t, shapes, globals) {
+                    vs.iter().all(|x| fits(x, *t, shapes, globals))
+                } else {
+                    vs.first().is_none_or(|x| fits(x, *t, shapes, globals))
+                }
             }
             _ => false,
         },
+    }
+}
+
+/// Whether an array of `ty` may hold values of different types, as an
+/// array of trait objects does: its first element then says nothing of the
+/// others, which are checked one by one (ADR 0080, ADR 0236).
+fn mixes(ty: Type, shapes: &[Shape], globals: &Globals) -> bool {
+    let Val(id) = ty else {
+        return false;
+    };
+    match &shapes[id as usize] {
+        Shape::Record(name) | Shape::Enum(name) => globals.may_be_object(name),
+        Shape::Option(t) | Shape::List(t) => mixes(*t, shapes, globals),
+        Shape::Tuple(ts) => ts.iter().any(|t| mixes(*t, shapes, globals)),
+        Shape::Never => false,
     }
 }
 
@@ -1735,7 +1754,12 @@ impl<'e> Compiler<'e> {
                 }
             }
             Value::Array(Buffer::Values(vs), _) => match self.part_type(vs.first()?)? {
-                t @ Val(_) => self.shape(Shape::List(t)),
+                t @ Val(_)
+                    if !mixes(t, &self.shapes, globals)
+                        || vs.iter().all(|x| fits(x, t, &self.shapes, globals)) =>
+                {
+                    self.shape(Shape::List(t))
+                }
                 _ => return None,
             },
             _ => return None,
@@ -2051,17 +2075,30 @@ impl<'e> Compiler<'e> {
     }
     /// Inline a call. Arguments are evaluated in order in the caller's
     /// scope; the body sees only its parameters and a closure's captures.
-    fn inline(&mut self, name: &'e Name, args: &'e [Expr]) -> Option<Reg> {
+    fn inline(&mut self, name: &'e Name, args: &'e [Expr], call: Span) -> Option<Reg> {
         let callee = self.callee(name)?;
+        // Plain variable arguments are read after the others where the
+        // analysis assumed so and one of them moves, as the evaluator reads
+        // them (ADR 0240).
+        let late = args.len() > 1
+            && self.globals.late_calls.contains(&call)
+            && args
+                .iter()
+                .any(|a| matches!(&a.kind, ExprKind::Var(v) if self.moves(v)));
+        let order: Vec<usize> = if late {
+            crate::uniqueness::argument_order(args).collect()
+        } else {
+            (0..args.len()).collect()
+        };
         let mark = self.pending.len();
-        let mut regs = Vec::with_capacity(args.len());
-        for arg in args {
-            let r = self.expr(arg)?;
+        let mut regs = vec![None; args.len()];
+        for i in order {
+            let r = self.expr(&args[i])?;
             self.hold(r);
-            regs.push(r);
+            regs[i] = Some(r);
         }
         self.pending.truncate(mark);
-        self.inline_body(callee, regs)
+        self.inline_body(callee, regs.into_iter().collect::<Option<Vec<_>>>()?)
     }
     fn inline_body(&mut self, callee: Callee<'e>, regs: Vec<Reg>) -> Option<Reg> {
         let (params, body, sig): (Vec<&'e str>, &'e Expr, _) = match &callee {
@@ -3425,7 +3462,7 @@ impl<'e> Compiler<'e> {
             }
             Call(n, args) => match self.constructor(n) {
                 Some(tag) => self.make_variant(tag, args, e.span),
-                None => self.inline(n, args),
+                None => self.inline(n, args, e.span),
             },
             Struct(name, fields) => self.make_record(name, fields, e.span),
             Block(stmts, Some(tail)) => self.block(stmts, tail, true),

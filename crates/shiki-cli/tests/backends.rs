@@ -1455,8 +1455,9 @@ fn native_direct_path_updates_struct_fields_in_place() {
         .unwrap()
         .lower_native()
         .unwrap();
+    // The fields are in name order: `items`, `n`, `seen`.
     assert!(code.contains(".0).push(x0);"), "{code}");
-    assert!(code.contains(".1).insert(x0);"), "{code}");
+    assert!(code.contains(".2).insert(x0);"), "{code}");
     assert!(!code.contains(".0.clone());"), "{code}");
 }
 
