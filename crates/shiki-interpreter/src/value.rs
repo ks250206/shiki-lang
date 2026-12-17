@@ -801,6 +801,9 @@ pub fn exact_kind(name: &str) -> Option<&'static str> {
     }
 }
 
+/// The bytes of the canonical encoding of an exact number (ADR 0245).
+const EXACT_LIMIT: usize = 1 << 20;
+
 /// The canonical encoding of an exact record, or "" for a malformed one.
 pub fn exact_text(fields: &Fields) -> &str {
     match fields.get("canonical") {
@@ -1840,15 +1843,26 @@ impl Value {
             ("-", Self::Lit(Narrow(dt, n))) => Narrow(dt, -n),
             ("-", Self::Record(name, fields, depth)) if exact_kind(&name).is_some() => {
                 let mut fields = (*fields).clone();
-                let text = negate_exact(exact_text(&fields));
-                if text.len() > 4096 {
-                    return Err(Diagnostic::new(
-                        "SHK-R001",
-                        span,
-                        "exact number exceeds 4096 bytes",
-                    ));
-                }
-                fields.insert("canonical".into(), Self::Lit(String(text.into())));
+                // A number kept in binary flips its own sign (ADR 0245).
+                let kept = match fields.get("canonical") {
+                    Some(Self::Lit(String(t))) => t.source().and_then(|s| s.negate()),
+                    _ => None,
+                };
+                let text = match kept {
+                    Some(text) => text.map_err(|m| Diagnostic::new("SHK-R001", span, m))?,
+                    None => {
+                        let text = negate_exact(exact_text(&fields));
+                        if text.len() > EXACT_LIMIT {
+                            return Err(Diagnostic::new(
+                                "SHK-R001",
+                                span,
+                                "exact number exceeds 1048576 bytes",
+                            ));
+                        }
+                        text.into()
+                    }
+                };
+                fields.insert("canonical".into(), Self::Lit(String(text)));
                 return Ok(Self::Record(name, fields.into(), depth));
             }
             ("-", Self::Lit(Float(n))) => Float(-n),

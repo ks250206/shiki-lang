@@ -795,8 +795,8 @@ async fn failing(ms: Int) -> Int effects { Async, Clock, Console } {
         "exact.bigint(\"1\").unwrap() / exact.bigint(\"0\").unwrap()",
         "exact.bigint(\"5\").unwrap() % exact.bigint(\"0\").unwrap()",
         "exact.ratio(1, 2).unwrap() / exact.ratio(0, 1).unwrap()",
-        "exact.bigint(\"9\".repeat(3000)).unwrap() * exact.bigint(\"9\".repeat(3000)).unwrap()",
-        "-exact.bigint(\"9\".repeat(4096)).unwrap()",
+        "exact.bigint_from_int(9).pow(600000).unwrap() * exact.bigint_from_int(9).pow(600000).unwrap()",
+        "-exact.bigint_from_int(10).pow(1048575).unwrap()",
     ] {
         fs::write(
             dir.join("exact.shiki"),
@@ -807,6 +807,22 @@ async fn failing(ms: Int) -> Int effects { Async, Clock, Console } {
         .unwrap();
         compare(dir, "exact.shiki", false);
     }
+    // Up to the 1 MiB cap the same values print (ADR 0245).
+    fs::write(
+        dir.join("exact.shiki"),
+        r#"import std.exact
+fn main() effects { Console } {
+  let x = exact.bigint("9".repeat(3000)).unwrap()
+  println((x * x).to_string().len())
+  println((-(exact.bigint_from_int(10).pow(1048574).unwrap() * exact.bigint_from_int(-9))).to_string().len())
+  println((exact.bigint_from_int(-97) * exact.bigint_from_int(10).pow(30).unwrap()).abs())
+  println(exact.bigint_from_int(10).pow(40).unwrap() / exact.bigint_from_int(-7))
+  println((exact.ratio(1, 3).unwrap() - exact.ratio(1, 2).unwrap()).abs())
+}
+"#,
+    )
+    .unwrap();
+    compare(dir, "exact.shiki", true);
     fs::write(
         dir.join("stderr.shiki"),
         r#"async fn main() -> Result[Unit, String] effects { Async, Console } {

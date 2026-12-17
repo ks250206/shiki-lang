@@ -528,7 +528,7 @@ v0.5 開発版は `Quantity[F64, U]`、固定形状の `Tensor[F32, ...]` と `T
 
 ### 8.1 数値計算
 
-整数意味論は第5.3節に従う。F32/F64 は IEEE 754 に準拠する意味論を既定とし、F16/BF16 はハードウェア非対応時に software emulation。BigInt/Nat/Rational の厳密演算、BigFloat の精度と丸めモード、Decimal の scale/rounding を明示。`std.exact` の BigInt・Rational・Decimal は同じ型どうしの四則（Decimal の除算は scale と丸めを明示するメソッドのみ）・比較演算子と数としての表示を持ち、0 除算と 4,096 バイトの上限超過はトラップ。汎用の数式処理は標準の中核に含めない（[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)）。Complex[T]、Interval[T]（外向き丸め）、Uncertain[T]（不確かさと相関の扱いを明示）、統計・乱数 API。NaN/Infinity は明示分類、Hash/Eq/Ord の整合性のため float key には total-order wrapper を要求する案。浮動小数点の証明には bit-precise モデルまたは誤差境界証明を使用。
+整数意味論は第5.3節に従う。F32/F64 は IEEE 754 に準拠する意味論を既定とし、F16/BF16 はハードウェア非対応時に software emulation。BigInt/Nat/Rational の厳密演算、BigFloat の精度と丸めモード、Decimal の scale/rounding を明示。`std.exact` の BigInt・Rational・Decimal は同じ型どうしの四則（Decimal の除算は scale と丸めを明示するメソッドのみ）・比較演算子と数としての表示を持ち、0 除算と 1,048,576 バイトの上限超過はトラップ（[ADR 0245](specification/0245-larger-exact-numbers.md)）。汎用の数式処理は標準の中核に含めない（[ADR 0086](specification/0086-exact-arithmetic-and-quad.md)）。Complex[T]、Interval[T]（外向き丸め）、Uncertain[T]（不確かさと相関の扱いを明示）、統計・乱数 API。NaN/Infinity は明示分類、Hash/Eq/Ord の整合性のため float key には total-order wrapper を要求する案。浮動小数点の証明には bit-precise モデルまたは誤差境界証明を使用。
 
 ### 8.2 物理量・単位
 

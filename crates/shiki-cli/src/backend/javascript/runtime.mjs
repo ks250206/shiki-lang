@@ -1496,7 +1496,7 @@ function negate(value, bits, span) {
     // A sign flip on the canonical text; zero of any scale stays unsigned.
     const text = value.fields.canonical;
     const flipped = text.startsWith("-") ? text.slice(1) : /^[0.]*$/u.test(text.split("/")[0]) ? text : "-" + text;
-    if (flipped.length > 4096) fail(span, "SHK-R001", "exact number exceeds 4096 bytes");
+    if (flipped.length > 1048576) fail(span, "SHK-R001", "exact number exceeds 1048576 bytes");
     return record(value.name, { ...value.fields, canonical: flipped }, span);
   }
   if (value?.dtype || value?.unit !== undefined) return scientificBinary(value, "*", -1);

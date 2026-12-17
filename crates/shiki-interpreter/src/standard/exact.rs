@@ -1,19 +1,152 @@
 //! Shiki's public wrappers keep their canonical encodings private. Validate
 //! even direct primitive calls, and never use binary floats to parse decimals.
 use super::{Data, int, string, text};
-use crate::value::{Value as V, exact_kind, exact_text};
-use num_bigint::BigInt;
+use crate::value::{Fields, Value as V, exact_kind};
+use num_bigint::{BigInt, BigUint};
 use num_rational::BigRational as Ratio;
 use num_traits::{One, Signed, ToPrimitive, Zero};
-use shiki_syntax::{Diagnostic, Fallible, Literal, Span, TUPLE};
-use std::{collections::BTreeMap, sync::Arc};
+use shiki_syntax::{Diagnostic, Fallible, Literal, Span, TUPLE, Text, TextSource};
+use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap, sync::Arc, sync::OnceLock};
 
-const LIMIT: usize = 4096;
-// Every canonical value has at most LIMIT bytes, so at most 4096 decimal
-// digits: below 13_607 bits. A power whose lower bound exceeds this is
-// rejected before any multiplication runs.
-const LIMIT_BITS: u64 = 13_607;
+const LIMIT: usize = 1 << 20;
+const OVER: &str = "exact number exceeds 1048576 bytes";
+// Every canonical value has at most LIMIT bytes, so at most 1,048,576
+// decimal digits, so it is below 2^3,483,295. A power whose lower bound exceeds
+// this is rejected before any multiplication runs.
+const LIMIT_BITS: u64 = 3_483_295;
 const MAX_SCALE: i64 = 1024;
+
+/// A `BigInt` result kept in binary (ADR 0245). Its canonical text is
+/// written only when something reads it, and the next operation takes the
+/// number from here instead of parsing the text.
+struct Integer(BigInt);
+
+impl TextSource for Integer {
+    fn render(&self) -> String {
+        self.0.to_string()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    // The canonical text of an integer is unique.
+    fn same_text(&self, other: &dyn TextSource) -> Option<bool> {
+        Some(self.0 == other.as_any().downcast_ref::<Integer>()?.0)
+    }
+    fn negate(&self) -> Option<Result<Text, &'static str>> {
+        Some(integer_text(-&self.0))
+    }
+}
+
+/// A `Rational` result that is not an integer, kept reduced with a
+/// positive denominator, as its text `n/d` is.
+struct Fraction(Ratio);
+
+impl TextSource for Fraction {
+    fn render(&self) -> String {
+        self.0.to_string()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn same_text(&self, other: &dyn TextSource) -> Option<bool> {
+        let other = &other.as_any().downcast_ref::<Fraction>()?.0;
+        Some(self.0.numer() == other.numer() && self.0.denom() == other.denom())
+    }
+    fn negate(&self) -> Option<Result<Text, &'static str>> {
+        Some(fraction_text(-&self.0))
+    }
+}
+
+/// The text of `x`, rendered on first read, or `Err` when it would exceed
+/// `LIMIT` bytes.
+fn integer_text(x: BigInt) -> Result<Text, &'static str> {
+    if fits(&x) {
+        Ok(Text::lazy(Integer(x)))
+    } else {
+        Err(OVER)
+    }
+}
+
+/// The text of the reduced fraction `x`, as `integer_text`.
+fn fraction_text(x: Ratio) -> Result<Text, &'static str> {
+    if x.is_integer() {
+        return integer_text(x.to_integer());
+    }
+    let (n, d) = (digit_bounds(x.numer()), digit_bounds(x.denom()));
+    let sign = u64::from(x.is_negative());
+    // An undecided length, within two digits of the cap, is written out.
+    let fits = if n.1 + d.1 + 1 + sign <= LIMIT as u64 {
+        true
+    } else if n.0 + d.0 + 1 + sign > LIMIT as u64 {
+        false
+    } else {
+        x.to_string().len() <= LIMIT
+    };
+    if fits {
+        Ok(Text::lazy(Fraction(x)))
+    } else {
+        Err(OVER)
+    }
+}
+
+/// The least and greatest number of decimal digits of `|x|`, from its bit
+/// length: 2^(bits-1) <= |x| < 2^bits, so the floor(log10 |x|) + 1 digits
+/// lie in floor((bits-1) log10 2) + 1 ..= floor(bits log10 2) + 1, which
+/// differ by at most one.
+fn digit_bounds(x: &BigInt) -> (u64, u64) {
+    // log10(2) rounded down and up in units of 10^-12.
+    const LOW: u128 = 301_029_995_663;
+    const HIGH: u128 = 301_029_995_664;
+    const UNIT: u128 = 1_000_000_000_000;
+    let bits = u128::from(x.bits());
+    if bits == 0 {
+        return (1, 1);
+    }
+    let low = (bits - 1) * LOW / UNIT + 1;
+    let high = bits * HIGH / UNIT + 1;
+    (low as u64, high as u64)
+}
+
+/// Whether the decimal text of `x`, sign included, has at most `LIMIT`
+/// bytes, without writing it: only between the digit bounds is `x`
+/// compared with a power of ten.
+fn fits(x: &BigInt) -> bool {
+    let room = LIMIT - usize::from(x.is_negative());
+    let (low, high) = digit_bounds(x);
+    if high <= room as u64 {
+        return true;
+    }
+    if low > room as u64 {
+        return false;
+    }
+    x.magnitude() < ten_power(room)
+}
+
+/// 10^n for n of `LIMIT - 1` and `LIMIT`, computed once.
+fn ten_power(n: usize) -> &'static BigUint {
+    static POWERS: [OnceLock<BigUint>; 2] = [OnceLock::new(), OnceLock::new()];
+    POWERS[LIMIT - n].get_or_init(|| BigUint::from(10u8).pow(n as u32))
+}
+
+fn encode_integer(x: BigInt) -> Data<V> {
+    Ok(V::Lit(Literal::String(integer_text(x)?)))
+}
+
+fn field(v: &V) -> &Text {
+    let V::Lit(Literal::String(s)) = v else {
+        unreachable!()
+    };
+    s
+}
+
+/// The canonical text of an exact record, or "" for a malformed one.
+fn canonical(fields: &Fields) -> &Text {
+    static EMPTY: Text = Text::new();
+    match fields.get("canonical") {
+        Some(V::Lit(Literal::String(s))) => s,
+        _ => &EMPTY,
+    }
+}
 
 pub fn call(name: &str, a: &[V], span: Span) -> Fallible<V> {
     let (kind, op) = name.split_once('.').unwrap();
@@ -28,7 +161,7 @@ pub fn call(name: &str, a: &[V], span: Span) -> Fallible<V> {
 
 fn bounded(s: &str) -> Data<&str> {
     if s.len() > LIMIT {
-        Err("exact number exceeds 4096 bytes".into())
+        Err(OVER.into())
     } else {
         Ok(s)
     }
@@ -50,33 +183,34 @@ fn integer(s: &str) -> Data<BigInt> {
     s.parse().map_err(|_| "invalid integer".into())
 }
 
+/// The integer a text stands for: the kept binary value of an earlier
+/// result, else the parsed text.
+fn integer_of(t: &Text) -> Data<Cow<'_, BigInt>> {
+    match t.source_as::<Integer>() {
+        Some(Integer(x)) => Ok(Cow::Borrowed(x)),
+        None => integer(t).map(Cow::Owned),
+    }
+}
+
 fn integer_op(op: &str, a: &[V]) -> Data<V> {
-    let x = integer(text(&a[0]))?;
+    let x = integer_of(field(&a[0]))?;
     match op {
-        "parse" => return encode(x.to_string()),
+        "parse" => return encode_integer(x.into_owned()),
         "isqrt" if x.is_negative() => return Err("isqrt of a negative number".into()),
-        "isqrt" => return encode(x.sqrt().to_string()),
-        "pow" => return encode(power_bounded(x, a[1].integer())?.to_string()),
+        "isqrt" => return encode_integer(x.sqrt()),
+        "pow" => return encode_integer(power_bounded(&x, a[1].integer())?),
         _ => {}
     }
-    let y = integer(text(&a[1]))?;
-    let z = match op {
-        "compare" => return Ok(int(x.cmp(&y) as i64)),
-        "add" => x + y,
-        "sub" => x - y,
-        "mul" => x * y,
-        "div" | "rem" if y.is_zero() => return Err("division by zero".into()),
-        "div" => x / y,
-        "rem" => x % y,
-        "gcd" => gcd(x, y),
-        _ => unreachable!(),
-    };
-    encode(z.to_string())
+    let y = integer_of(field(&a[1]))?;
+    if op == "gcd" {
+        return encode_integer(gcd(&x, &y));
+    }
+    integer_binary(op, &x, &y)
 }
 
 // Reject an exponent from the bit length of the base before multiplying:
 // `2.pow(100000000)` fails at once with no allocation (ADR 0086).
-fn power_bounded(x: BigInt, e: i64) -> Data<BigInt> {
+fn power_bounded(x: &BigInt, e: i64) -> Data<BigInt> {
     if e < 0 {
         return Err("negative exponent".into());
     }
@@ -85,24 +219,39 @@ fn power_bounded(x: BigInt, e: i64) -> Data<BigInt> {
         return Ok(if e == 0 || x.is_negative() && e % 2 == 0 {
             BigInt::one()
         } else {
-            x
+            x.clone()
         });
     }
     // |x| >= 2, so |x|^e >= 2^((bits-1)*e).
     if (x.bits() - 1).saturating_mul(e as u64) > LIMIT_BITS {
-        return Err("exact number exceeds 4096 bytes".into());
+        return Err(OVER.into());
     }
     Ok(x.pow(e as u32))
 }
 
-// Euclid on magnitudes; inputs are bounded, so the loop is too.
-fn gcd(mut x: BigInt, mut y: BigInt) -> BigInt {
-    while !y.is_zero() {
-        let r = &x % &y;
-        x = y;
-        y = r;
+/// gcd(|x|, |y|) by the binary method: each step removes at least one bit,
+/// where Euclid's quotients of 1 cost a division each. Operands whose
+/// lengths differ by more than a word take one division instead.
+fn gcd(x: &BigInt, y: &BigInt) -> BigInt {
+    let (mut a, mut b) = (x.magnitude().clone(), y.magnitude().clone());
+    if a.is_zero() || b.is_zero() {
+        return BigInt::from(a + b);
     }
-    x.abs()
+    let shift = a.trailing_zeros().unwrap().min(b.trailing_zeros().unwrap());
+    b >>= b.trailing_zeros().unwrap();
+    // b is odd, so dropping the factors of two of a keeps the gcd.
+    while !a.is_zero() {
+        a >>= a.trailing_zeros().unwrap();
+        if a < b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        if a.bits() > b.bits() + 64 {
+            a %= &b;
+        } else {
+            a -= &b;
+        }
+    }
+    BigInt::from(b << shift)
 }
 
 /// Evaluate a binary operator. `std.exact` records take exact arithmetic
@@ -175,8 +324,7 @@ pub fn binary(left: V, op: &str, right: V, span: Span) -> Fallible<V> {
     else {
         return left.binary(op, right, span);
     };
-    let left_s = exact_text(a);
-    let right_s = exact_text(b);
+    let (left_t, right_t) = (canonical(a), canonical(b));
     let method = match op {
         "+" => "add",
         "-" => "sub",
@@ -186,9 +334,10 @@ pub fn binary(left: V, op: &str, right: V, span: Span) -> Fallible<V> {
         _ => "compare",
     };
     let value = match kind {
-        "BigInt" => integer_binary(method, left_s, right_s),
-        "Decimal" => decimal_binary(method, left_s, right_s),
-        _ => rational_binary(method, left_s, right_s),
+        "BigInt" => integer_of(left_t)
+            .and_then(|x| integer_of(right_t).and_then(|y| integer_binary(method, &x, &y))),
+        "Decimal" => decimal_binary(method, left_t, right_t),
+        _ => rational_binary(method, left_t, right_t),
     };
     let value = value.map_err(|message| {
         let code = if message == "division by zero" {
@@ -218,12 +367,12 @@ pub fn compare(left: &V, op: &str, right: &V, span: Span) -> Fallible<bool> {
         && let Some(kind) = exact_kind(name).filter(|k| *k != "BigFloat")
         && !matches!(op, "==" | "!=")
     {
-        let left_s = exact_text(a);
-        let right_s = exact_text(b);
+        let (left_t, right_t) = (canonical(a), canonical(b));
         let value = match kind {
-            "BigInt" => integer_binary("compare", left_s, right_s),
-            "Decimal" => decimal_binary("compare", left_s, right_s),
-            _ => rational_binary("compare", left_s, right_s),
+            "BigInt" => integer_of(left_t)
+                .and_then(|x| integer_of(right_t).and_then(|y| integer_binary("compare", &x, &y))),
+            "Decimal" => decimal_binary("compare", left_t, right_t),
+            _ => rational_binary("compare", left_t, right_t),
         }
         .map_err(|message| Diagnostic::new("SHK-R001", span, message))?;
         let order = value.integer();
@@ -237,37 +386,63 @@ pub fn compare(left: &V, op: &str, right: &V, span: Span) -> Fallible<bool> {
     left.compare(op, right, span)
 }
 
-fn integer_binary(op: &str, left: &str, right: &str) -> Data<V> {
-    let x = integer(left)?;
-    let y = integer(right)?;
+fn integer_binary(op: &str, x: &BigInt, y: &BigInt) -> Data<V> {
     match op {
-        "compare" => Ok(int(x.cmp(&y) as i64)),
-        "add" => encode((x + y).to_string()),
-        "sub" => encode((x - y).to_string()),
-        "mul" => encode((x * y).to_string()),
-        "div" if y.is_zero() => Err("division by zero".into()),
-        "rem" if y.is_zero() => Err("division by zero".into()),
-        "div" => encode((x / y).to_string()),
-        "rem" => encode((x % y).to_string()),
+        "compare" => Ok(int(x.cmp(y) as i64)),
+        "add" => encode_integer(x + y),
+        "sub" => encode_integer(x - y),
+        "mul" => encode_integer(x * y),
+        "div" | "rem" if y.is_zero() => Err("division by zero".into()),
+        "div" | "rem" => encode_integer(divide(op == "div", x, y)),
         _ => unreachable!(),
     }
 }
 
-fn rational_binary(op: &str, left: &str, right: &str) -> Data<V> {
-    let x = rational(left)?;
-    let y = rational(right)?;
-    match op {
-        "compare" => Ok(int(x.cmp(&y) as i64)),
-        "add" => encode((x + y).to_string()),
-        "sub" => encode((x - y).to_string()),
-        "mul" => encode((x * y).to_string()),
-        "div" if y.is_zero() => Err("division by zero".into()),
-        "div" => encode((x / y).to_string()),
-        _ => unreachable!(),
+/// `x / y` (`quotient`) or `x % y`, truncated toward zero like `Int`. A
+/// quotient below 2^61 is estimated from the leading 64 bits of `y` and
+/// corrected, in linear time: num-bigint divides operands over 64 words
+/// recursively even when the quotient is one word.
+fn divide(quotient: bool, x: &BigInt, y: &BigInt) -> BigInt {
+    let (a, b) = (x.magnitude(), y.magnitude());
+    if b.bits() <= 128 || a.bits() > b.bits() + 60 {
+        return if quotient { x / y } else { x % y };
+    }
+    // b = bt·2^s + (below 2^s) with 2^63 <= bt < 2^64 and at < 2^125, so
+    // at / bt is at most one above floor(a / b).
+    let s = b.bits() - 64;
+    let (at, bt) = ((a >> s).to_u128().unwrap(), (b >> s).to_u128().unwrap());
+    let mut q = at / bt;
+    let mut p = b * q;
+    while p > *a {
+        p -= b;
+        q -= 1;
+    }
+    let mut r = a - p;
+    while r >= *b {
+        r -= b;
+        q += 1;
+    }
+    if quotient {
+        BigInt::from_biguint(x.sign() * y.sign(), BigUint::from(q))
+    } else {
+        BigInt::from_biguint(x.sign(), r)
     }
 }
 
-fn decimal_scaled(s: &str) -> Data<(BigInt, u32)> {
+fn rational_binary(op: &str, left: &Text, right: &Text) -> Data<V> {
+    let x = rational_of(left)?;
+    let y = rational_of(right)?;
+    match op {
+        "compare" => Ok(int(ratio_order(&x, &y) as i64)),
+        "div" if y.is_zero() => Err("division by zero".into()),
+        _ => encode_fraction(ratio_arith(op, &x, &y)),
+    }
+}
+
+fn decimal_scaled(s: &Text) -> Data<(BigInt, u32)> {
+    if let Some(Integer(x)) = s.source_as::<Integer>() {
+        return Ok((x.clone(), 0));
+    }
     let (mantissa, n) = decimal_parts(bounded(s)?)?;
     scale(n.into())?;
     Ok((mantissa, n))
@@ -285,7 +460,7 @@ fn align_decimals(mut mx: BigInt, sx: u32, mut my: BigInt, sy: u32) -> (BigInt, 
     }
 }
 
-fn decimal_binary(op: &str, left: &str, right: &str) -> Data<V> {
+fn decimal_binary(op: &str, left: &Text, right: &Text) -> Data<V> {
     let (mx, sx) = decimal_scaled(left)?;
     let (my, sy) = decimal_scaled(right)?;
     match op {
@@ -315,7 +490,57 @@ fn rational(s: &str) -> Data<Ratio> {
     if denominator.is_zero() {
         return Err("zero denominator".into());
     }
-    Ok(Ratio::new(integer(numer)?, denominator))
+    Ok(reduce(integer(numer)?, denominator))
+}
+
+/// `n / d` in lowest terms with a positive denominator, by our `gcd`:
+/// `Ratio`'s own reduction takes one binary step per bit even when one
+/// side is short, as in 1 / (10^1000000 - 1).
+fn reduce(mut n: BigInt, mut d: BigInt) -> Ratio {
+    let g = gcd(&n, &d);
+    if !g.is_one() {
+        n = divide(true, &n, &g);
+        d = divide(true, &d, &g);
+    }
+    if d.is_negative() {
+        n = -n;
+        d = -d;
+    }
+    Ratio::new_raw(n, d)
+}
+
+/// An arithmetic operation on fractions, reduced once at the end.
+fn ratio_arith(op: &str, x: &Ratio, y: &Ratio) -> Ratio {
+    let (a, b, c, d) = (x.numer(), x.denom(), y.numer(), y.denom());
+    match op {
+        "add" => reduce(a * d + c * b, b * d),
+        "sub" => reduce(a * d - c * b, b * d),
+        "mul" => reduce(a * c, b * d),
+        "div" => reduce(a * d, b * c),
+        _ => unreachable!(),
+    }
+}
+
+/// The fraction a text stands for: the kept value of an earlier result,
+/// which is already reduced, else the parsed text.
+fn rational_of(t: &Text) -> Data<Ratio> {
+    if let Some(Fraction(x)) = t.source_as::<Fraction>() {
+        return Ok(x.clone());
+    }
+    match t.source_as::<Integer>() {
+        Some(Integer(x)) => Ok(Ratio::from_integer(x.clone())),
+        None => rational(t),
+    }
+}
+
+fn encode_fraction(x: Ratio) -> Data<V> {
+    Ok(V::Lit(Literal::String(fraction_text(x)?)))
+}
+
+/// The order of two fractions by one cross multiplication. `Ratio`'s own
+/// order expands both as continued fractions, a division per term.
+fn ratio_order(x: &Ratio, y: &Ratio) -> Ordering {
+    (x.numer() * y.denom()).cmp(&(y.numer() * x.denom()))
 }
 
 fn scale(n: i64) -> Data<u32> {
@@ -355,9 +580,9 @@ fn decimal_parts(s: &str) -> Data<(BigInt, u32)> {
     Ok((mantissa, fraction.len() as u32))
 }
 
-fn decimal(s: &str) -> Data<(Ratio, u32)> {
+fn decimal(s: &Text) -> Data<(Ratio, u32)> {
     let (mantissa, n) = decimal_scaled(s)?;
-    Ok((Ratio::new(mantissa, power(n)), n))
+    Ok((reduce(mantissa, power(n)), n))
 }
 
 // Round once, after the exact operation. The remainder has the sign of the
@@ -420,7 +645,7 @@ fn float_input(s: &str) -> Data<Ratio> {
     Ok(if shift >= 0 {
         Ratio::from_integer(n * power(shift as u32))
     } else {
-        Ratio::new(n, power(shift.unsigned_abs()))
+        reduce(n, power(shift.unsigned_abs()))
     })
 }
 
@@ -468,11 +693,11 @@ fn round_float(value: Ratio, bits: i64, mode: &str) -> Data<V> {
 fn decimal_op(op: &str, a: &[V]) -> Data<V> {
     match op {
         "parse" => {
-            let (mx, sx) = decimal_scaled(text(&a[0]))?;
+            let (mx, sx) = decimal_scaled(field(&a[0]))?;
             encode(format_decimal(mx, sx))
         }
         "round" | "to_decimal" => {
-            let (mx, sx) = decimal_scaled(text(&a[0]))?;
+            let (mx, sx) = decimal_scaled(field(&a[0]))?;
             let target = scale(a[1].integer())?;
             let mode = text(&a[2]);
             if !matches!(mode, "toward_zero" | "floor" | "ceil" | "half_even") {
@@ -491,13 +716,13 @@ fn decimal_op(op: &str, a: &[V]) -> Data<V> {
             }
         }
         "to_bigfloat" => {
-            let (x, _) = decimal(text(&a[0]))?;
+            let (x, _) = decimal(field(&a[0]))?;
             round_float(x, a[1].integer(), text(&a[2]))
         }
-        "compare" | "add" | "sub" | "mul" => decimal_binary(op, text(&a[0]), text(&a[1])),
+        "compare" | "add" | "sub" | "mul" => decimal_binary(op, field(&a[0]), field(&a[1])),
         "div" => {
-            let (mut mx, sx) = decimal_scaled(text(&a[0]))?;
-            let (mut my, sy) = decimal_scaled(text(&a[1]))?;
+            let (mut mx, sx) = decimal_scaled(field(&a[0]))?;
+            let (mut my, sy) = decimal_scaled(field(&a[1]))?;
             if my.is_zero() {
                 return Err("division by zero".into());
             }
@@ -524,9 +749,9 @@ fn ratio_op(kind: &str, op: &str, a: &[V]) -> Data<V> {
         return decimal_op(op, a);
     }
     let parse = |value| match kind {
-        "Rational" => rational(text(value)).map(|r| (r, 0)),
+        "Rational" => rational_of(field(value)).map(|r| (r, 0)),
         "BigFloat" => float_input(text(value)).map(|r| (r, 0)),
-        _ => decimal(text(value)),
+        _ => decimal(field(value)),
     };
     let (x, sx) = parse(&a[0])?;
     let (value, n) = match op {
@@ -536,15 +761,15 @@ fn ratio_op(kind: &str, op: &str, a: &[V]) -> Data<V> {
         _ => {
             let (y, sy) = parse(&a[1])?;
             match op {
-                "compare" => return Ok(int(x.cmp(&y) as i64)),
-                "add" => (x + y, sx.max(sy)),
-                "sub" => (x - y, sx.max(sy)),
-                "mul" => (x * y, scale(i64::from(sx + sy))?),
+                "compare" => return Ok(int(ratio_order(&x, &y) as i64)),
+                "add" | "sub" => (ratio_arith(op, &x, &y), sx.max(sy)),
+                "mul" => (ratio_arith(op, &x, &y), scale(i64::from(sx + sy))?),
                 "div" if y.is_zero() => return Err("division by zero".into()),
                 "div" if kind == "Decimal" => {
-                    return quantize(x / y, scale(a[2].integer())?, text(&a[3]));
+                    let q = ratio_arith(op, &x, &y);
+                    return quantize(q, scale(a[2].integer())?, text(&a[3]));
                 }
-                "div" => (x / y, 0),
+                "div" => (ratio_arith(op, &x, &y), 0),
                 _ => unreachable!(),
             }
         }
@@ -552,7 +777,7 @@ fn ratio_op(kind: &str, op: &str, a: &[V]) -> Data<V> {
     match kind {
         "Decimal" => quantize(value, n, "toward_zero"),
         "BigFloat" => round_float(value, a[2].integer(), text(&a[3])),
-        _ => encode(value.to_string()),
+        _ => encode_fraction(value),
     }
 }
 

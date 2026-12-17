@@ -198,12 +198,16 @@ fn run() -> Result[Bool, String] {
 fn main() { assert run().unwrap_or(false) }
 "#,
     );
-    let max = "9".repeat(4096);
+    // 1,048,576 bytes are accepted and one more is not (ADR 0245). Leading
+    // zeros keep the parse short.
+    let max = format!("{}9", "0".repeat((1 << 20) - 1));
     verify(&format!(
         r#"fn main() {{
-      assert BigInt.parse("{max}").is_ok()
+      assert BigInt.parse("{max}") == Ok("9")
       assert BigInt.parse("0{max}").is_err()
-      assert BigInt.add("{max}", "1").is_err()
+      assert BigInt.add("{max}", "1") == Ok("10")
+      assert BigInt.pow("10", 1048575).is_ok()
+      assert BigInt.pow("10", 1048576) == Err("exact number exceeds 1048576 bytes")
     }}"#
     ));
 }

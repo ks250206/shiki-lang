@@ -150,8 +150,8 @@ fn bigint_number_theory_rejects_unbounded_work() {
   let two = e.bigint_from_int(2)
   assert two.pow(100)?.to_string() == "1267650600228229401496703205376"
   assert two.pow(13000)?.to_string().len() == 3914
-  assert two.pow(100000000) == Err("exact number exceeds 4096 bytes")
-  assert two.pow(Int.MAX) == Err("exact number exceeds 4096 bytes")
+  assert two.pow(100000000) == Err("exact number exceeds 1048576 bytes")
+  assert two.pow(Int.MAX) == Err("exact number exceeds 1048576 bytes")
   assert two.pow(-1) == Err("negative exponent")
   assert e.bigint_from_int(0).pow(0)?.to_string() == "1"
   assert e.bigint_from_int(0).pow(Int.MAX)?.to_string() == "0"
@@ -185,13 +185,89 @@ fn exact_operator_failures_trap() {
         "{prelude}  println(e.ratio(1, 2).unwrap() / e.rational_from_int(0))\n}}"
     ));
     assert_eq!(zero.code, "SHK-R002");
-    // Repeated squaring stops at the 4096-byte cap instead of exhausting memory.
+    // Repeated squaring stops at the 1 MiB cap instead of exhausting memory.
     let cap = failure(&format!(
         "{prelude}  let mut x = e.bigint_from_int(3)\n  loop {{ x *= x }}\n}}"
     ));
     assert_eq!(
         (cap.code, cap.message.as_str()),
-        ("SHK-R001", "exact number exceeds 4096 bytes")
+        ("SHK-R001", "exact number exceeds 1048576 bytes")
+    );
+}
+
+/// ADR 0245: the cap is exact at 1,048,576 bytes, sign included, though
+/// results are kept in binary and checked without writing them out.
+#[test]
+fn exact_cap_is_exact_at_one_mebibyte() {
+    verify(
+        r#"
+  let one = e.bigint_from_int(1)
+  let ten = e.bigint_from_int(10)
+  let over = "exact number exceeds 1048576 bytes"
+  let top = ten.pow(1048575)?
+  let nines = top - one
+  let most = nines * ten + e.bigint_from_int(9)
+  assert most > top && most.compare(top)? == 1
+  assert most.add(one) == Err(over)
+  assert ten.pow(1048576) == Err(over)
+  assert (-nines).sub(one) == Err(over)
+  assert (-nines).add(one)?.abs() == nines - one
+  assert top.to_int() == None && (-nines).to_int() == None
+  let r = e.rational_from_int(1).div((ten.pow(1048570)? - one).to_rational())?
+  assert r.mul(e.ratio(1, 100000)?) == Err(over)
+  assert r.mul(e.ratio(-1, 10)?)?.numerator() == -one
+  assert e.decimal("0.5")?.mul(nines.to_decimal()) == Err(over)
+"#,
+    );
+    let prelude = "import std.exact as e\nfn main() effects { Console } {\n";
+    // 1,048,576 digits are at the cap, so the minus sign is one byte over.
+    let negated = failure(&format!(
+        "{prelude}  let x = e.bigint_from_int(10).pow(1048575).unwrap()\n  println(-x)\n}}"
+    ));
+    assert_eq!(
+        (negated.code, negated.message.as_str()),
+        ("SHK-R001", "exact number exceeds 1048576 bytes")
+    );
+}
+
+/// ADR 0245: a result kept in binary reads, compares, hashes and prints as
+/// its canonical text.
+#[test]
+fn kept_values_behave_as_their_text() {
+    let source = r#"import std.exact as e
+fn main() effects { Console } {
+  let a = e.bigint("-123456789012345678901234567890").unwrap()
+  let b = a * e.bigint_from_int(97)
+  let text = "-11975308534197530853419753085330"
+  println(b)
+  println([b.to_string() == text, text == b.format(), b == e.bigint(text).unwrap(), b == a * e.bigint_from_int(97), b != a])
+  println([-b, b.abs(), -(-b), e.bigint_from_int(0) * a])
+  println([b.to_string().len(), b.to_string().substring(0, 4).unwrap().len()])
+  let m: Map[String, Int] = Map.new().insert(b.to_string(), 1).insert(text + "0", 2)
+  println([m.get(text), m.get((b * e.bigint_from_int(10)).to_string()), Some(m.len())])
+  println([(a / e.bigint("1000000000000000000000").unwrap()).to_int(), b.to_int()])
+  let half = e.ratio(1, 2).unwrap() + e.ratio(1, 3).unwrap()
+  println([half, -half, half.abs()])
+  println([half == e.ratio(5, 6).unwrap(), half == -(-half)])
+  println([half.numerator().to_int(), half.denominator().to_int()])
+  println(b.to_rational() / a.to_rational())
+  println([b.to_decimal() + e.decimal("0.25").unwrap(), b.to_decimal()])
+}
+"#;
+    assert_eq!(
+        run(source).unwrap(),
+        "-11975308534197530853419753085330
+[true, true, true, true, true]
+[11975308534197530853419753085330, 11975308534197530853419753085330, -11975308534197530853419753085330, 0]
+[33, 4]
+[Some(1), Some(2), Some(2)]
+[Some(-123456789), None]
+[5/6, -5/6, 5/6]
+[true, true]
+[Some(5), Some(6)]
+97
+[-11975308534197530853419753085329.75, -11975308534197530853419753085330]
+"
     );
 }
 
@@ -421,29 +497,30 @@ async fn main() effects { Async, Console } {
 
 #[test]
 fn review_fixes_negate_cap_and_quad_sum_overflow() {
-    // Negating a 4096-digit positive BigInt would be 4097 bytes and must trap SHK-R001.
+    // Negating a text with as many digits as the cap needs one byte more
+    // and must trap SHK-R001, also when no binary value is kept for it.
     let err = run(r#"
 import std.exact as e
 fn main() {
-  let big = e.bigint("9".repeat(4096)).unwrap()
+  let big = e.bigint_from_int(10).pow(1048575).unwrap().to_rational().numerator()
   let _ = -big
 }
 "#)
     .unwrap_err();
     assert_eq!(err.code, "SHK-R001");
 
-    // Negating a 4095-digit BigInt stays within 4096 bytes and succeeds.
+    // Negating a text one digit shorter stays within the cap and succeeds.
     assert_eq!(
         run(r#"
 import std.exact as e
 fn main() effects { Console } {
-  let big = e.bigint("9".repeat(4095)).unwrap()
+  let big = (e.bigint_from_int(10).pow(1048574).unwrap() * e.bigint_from_int(9)).to_rational().numerator()
   let neg = -big
   println(neg.format().len())
 }
 "#)
         .unwrap(),
-        "4096\n"
+        "1048576\n"
     );
 
     // quad_error must reject non-finite total sums instead of returning Ok((inf, err)).
