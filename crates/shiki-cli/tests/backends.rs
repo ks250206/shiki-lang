@@ -3424,11 +3424,23 @@ fn parallel_wasm_builds_share_one_runtime_library() {
     );
 }
 
+/// Builds that link no runtime library compile the runtime's Cargo
+/// dependencies into the shared `cargo-v1` target directory. The programs
+/// here would link the library of their Cargo features (ADR 0230), so a
+/// `runtime-v1` that other users can write keeps them from using one.
+#[cfg(unix)]
 #[test]
 #[ignore = "requires rustc and fetched runtime dependencies (run in CI)"]
 fn cargo_cache_reuses_dependencies_and_respects_privacy_and_off() {
+    use std::os::unix::fs::PermissionsExt;
+    let without_library = |cache: &Path| {
+        let library = cache.join("runtime-v1");
+        fs::create_dir_all(&library).unwrap();
+        fs::set_permissions(&library, fs::Permissions::from_mode(0o777)).unwrap();
+    };
     let dir = tempdir().unwrap();
     let cache = dir.path().join("cache");
+    without_library(&cache);
     let prog_a = dir.path().join("a.shiki");
     let prog_b = dir.path().join("b.shiki");
     fs::write(
@@ -3468,7 +3480,6 @@ fn cargo_cache_reuses_dependencies_and_respects_privacy_and_off() {
     );
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             fs::metadata(&cargo_root).unwrap().permissions().mode() & 0o777,
             0o700
@@ -3496,8 +3507,8 @@ fn cargo_cache_reuses_dependencies_and_respects_privacy_and_off() {
     // entry under a private cargo-v1 root is repaired to 0700.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let bad = dir.path().join("untrusted");
+        without_library(&bad);
         let bad_root = bad.join("cargo-v1");
         fs::create_dir_all(&bad_root).unwrap();
         fs::set_permissions(&bad_root, fs::Permissions::from_mode(0o777)).unwrap();
