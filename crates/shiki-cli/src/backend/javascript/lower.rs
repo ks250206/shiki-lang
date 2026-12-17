@@ -1088,6 +1088,7 @@ impl Lower<'_> {
                 | "Csv.decode_with"
                 | "Csv.columns"
                 | "Csv.records"
+                | "Csv.record_at"
                 | "Csv.decode_options"
                 | "Csv.encode_options"
                 | "Csv.decode_record"

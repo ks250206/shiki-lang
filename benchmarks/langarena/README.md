@@ -125,8 +125,9 @@ Limits and gaps:
   values. The limits are now 2^24 elements, 16 MiB per byte array, and 16 MiB
   with 1,048,576 values for JSON and CSV; `parse_json` reads in the host
   (0.03 s for the same 193 KB). The port uses `Array.filled` and one
-  `bytes.utf8` call directly. There is still no streaming CSV reader for
-  strings; `Csv.records` reads the 7.5 MB of `run.js` at once.
+  `bytes.utf8` call directly. `Csv.records` reads the 7.5 MB of `run.js` at
+  once, as Go's `ReadAll` does; ADR 0241 added `csv.open_text` and
+  `csv.next_text`, which read a string one record at a time.
 - Fixed by ADR 0222: `std.regex` rejected `{{(.*?)}}` and its error did not
   say why. A `{` that cannot start a counted repetition is now a literal, as in
   RE2, and errors name the parser's reason.

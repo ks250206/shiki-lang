@@ -4818,7 +4818,11 @@ impl Checker<'_> {
         }
         if matches!(
             name.text.as_str(),
-            "Csv.decode_options" | "Csv.encode_options" | "Csv.decode_record" | "Csv.records"
+            "Csv.decode_options"
+                | "Csv.encode_options"
+                | "Csv.decode_record"
+                | "Csv.records"
+                | "Csv.record_at"
         ) {
             return self.csv_options(name, args);
         }

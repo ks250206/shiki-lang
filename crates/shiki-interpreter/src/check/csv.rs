@@ -22,6 +22,18 @@ impl Checker<'_> {
                 data,
                 true,
             ),
+            // One record from a scalar position, and the position after it
+            // (ADR 0241). The schema is unused, as for `Csv.records`.
+            "Csv.record_at" => {
+                let records = Ty::Array(Box::new(cells.clone()));
+                let next = Ty::Named(TUPLE.into(), vec![cells, Ty::Int]);
+                (
+                    vec![text, Ty::Int],
+                    records,
+                    Ty::Option(Box::new(next)),
+                    false,
+                )
+            }
             _ => {
                 let records = Ty::Array(Box::new(cells));
                 (vec![text], records.clone(), records, false)

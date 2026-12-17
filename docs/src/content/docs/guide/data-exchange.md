@@ -201,6 +201,45 @@ shiki run mean.shiki --policy files.json
 - `csv.read_all(path, opts, limit)` は見出し以外の全レコードを、件数の上限付きで返します。
 - 下位の操作 `Fs.csv(path, delimiter, quote)`、`Fs.next_record(stream)`、`Fs.close_records(stream)` も使えます。見出しを含むすべてのレコードを返します。
 
+### 文字列を 1 レコードずつ読む
+
+すでに文字列にある CSV は `csv.open_text(text, opts)` で見出しを読み、`csv.next_text(reader)` で 1 レコードずつ読めます。`csv.next_text` は次のレコードのセルと、そのレコードの後に進んだリーダーを組にして返し、終わりでは `None` を返します。保持するのは今のレコードのセルだけなので、`Csv.records` のように全レコードを配列にせず、16 MiB を超える文字列も読めます（[ADR 0241](https://github.com/ks250206/shiki-lang/blob/main/specification/0241-csv-text-reader.md)）。
+
+```shiki
+import std.csv
+
+struct Item { name: String, qty: Int }
+
+fn total(text: String) -> Result[Int, String] {
+  let mut reader = csv.open_text(text, csv.options())?
+  let mut sum = 0
+  loop {
+    match csv.next_text(reader)? {
+      Some((cells, next)) => {
+        let item: Item = Csv.decode_record(next.header, cells, next.options)?
+        sum += item.qty
+        reader = next
+      }
+      None => return Ok(sum),
+    }
+  }
+}
+
+fn main() effects { Console } {
+  println(total("name,qty\r\n\"bolt, M3\",40\r\nnut,25\r\n"))
+  println(total("name,qty\nbolt,40\n\"nut"))
+}
+```
+
+```text title="実行結果"
+Ok(65)
+Err("CSV record 3: unexpected end of input")
+```
+
+- 区切り、引用符、先頭の BOM、引用符の中の改行、末尾の空行は `Csv.records` と同じに読みます。1 レコードのセルは 65,536 個までです。
+- 構文の誤りは、見出しを 1 番とするレコード番号を付けて返します。ファイルと違い閉じる操作はありません。
+- 下位の操作 `Csv.record_at(text, at, opts)` は、Unicode のスカラー値で数えた位置 `at` から始まるレコードのセルと次の位置を返します。位置が文字列の範囲外なら `Err` です。
+
 ## JSON で構造体を往復する
 
 `Json.encode(value)` は `Result[String, String]` を返します。`Json.decode(text)` は戻り値や変数の型から読み込む形を決めます。失敗の説明は `String` です。
@@ -379,6 +418,6 @@ Ok("{\"n\":5}")
 
 ## 対応範囲
 
-変換部分は Playground、CLI のインタプリタ、ネイティブ、Wasm、JavaScript の各ターゲットで共通です。ファイルを使うサンプル全体は CLI のインタプリタで実行します。`Csv.decode_options` などのオプション付きの変換も同じです。`csv.open` などのファイルの逐次読み込みは、`fs.open_lines` と同じく CLI のインタプリタで実行します。詳細は [ADR 0112](https://github.com/ks250206/shiki-lang/blob/main/specification/0112-unified-serde-attributes.md)、[ADR 0079](https://github.com/ks250206/shiki-lang/blob/main/specification/0079-csv-stream.md)、[ADR 0078](https://github.com/ks250206/shiki-lang/blob/main/specification/0078-json-codec.md) を参照してください。
+変換部分は Playground、CLI のインタプリタ、ネイティブ、Wasm、JavaScript の各ターゲットで共通です。ファイルを使うサンプル全体は CLI のインタプリタで実行します。`Csv.decode_options` などのオプション付きの変換も同じです。`csv.open` などのファイルの逐次読み込みは、`fs.open_lines` と同じく CLI のインタプリタで実行します。文字列を読む `csv.open_text` と `csv.next_text` はすべてのターゲットで使えます。詳細は [ADR 0112](https://github.com/ks250206/shiki-lang/blob/main/specification/0112-unified-serde-attributes.md)、[ADR 0079](https://github.com/ks250206/shiki-lang/blob/main/specification/0079-csv-stream.md)、[ADR 0078](https://github.com/ks250206/shiki-lang/blob/main/specification/0078-json-codec.md) を参照してください。
 
 入出力は各 16 MiB までです。読み込む JSON の値と CSV のセルは、1 回の読み込みでそれぞれ 1,048,576 個までです。型引数は `T: Codec` の制約を通して変換します。関数、非 `String` キーの `Map`、`newtype` の直接変換、フィールド以外の二重の `Option` には対応していません（カスタム変換には `@serde(with = ...)` を使用できます）。不変条件のある型を作るときは基底型に読み込み、`try_from` を呼びます。

@@ -5873,6 +5873,7 @@ impl<'a> Parser<'a> {
                             | "decode_options"
                             | "decode_record"
                             | "records"
+                            | "record_at"
                     )
                 || matches!(name.text.as_str(), "Csv" | "Json" | "Toml" | "Yaml")
                     && matches!(self.next_text(), "encode" | "decode")

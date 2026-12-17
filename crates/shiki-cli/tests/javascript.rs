@@ -573,6 +573,8 @@ fn compare_execution_and_trap_spans() {
         // Plain variable arguments read after the others (ADR 0240).
         "late-arguments",
         "late-arguments-full",
+        // A string read one CSV record at a time (ADR 0241).
+        "csv-text-stream",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
