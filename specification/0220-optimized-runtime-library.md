@@ -12,7 +12,7 @@ ADR 0156 は、完全な実行時の経路を 1 つのクレートとして最�
 
 - 生成する Rust を、実行時の部分（`core_types.rs`、`value`・`operations`・`hooks` などの実行時のモジュール、`compiled.rs.in`）と、プログラムの部分（関数、メソッドとタスクの表、`main`、ソースの表）に分ける。`Checked::lower_linked` は従来の 1 つのクレートのコードと、ライブラリにリンクするプログラムの部分を返す。
 - ライブラリの内容はすべてのプログラムで同じにする。Cargo の依存が要らない標準モジュール（`cnn`・`digest`・`discrete`・`eis`・`inference`・`random`・`webform`）とデータ形式の実行時（`codec`）をすべて含む。プログラムが使うモジュールの組ごとにライブラリを作ると、最初のビルドの回数が組の数だけ増えるためである。ネイティブと WASM でソースは同じで、ターゲットごとに 1 つずつビルドする。
-- 対象は、完全な実行時の経路のうち Cargo の機能を使わないプログラムである。`files`・`entropy`・`environment`・`formats` など Cargo の依存を使うプログラム、`--target mir`、他言語のバインディングは従来どおり 1 つのクレートでビルドする。
+- 対象は、完全な実行時の経路のうち Cargo の機能を使わないプログラムである。`files`・`entropy`・`environment`・`formats` など Cargo の依存を使うプログラム、`--target mir`、他言語のバインディングは `runtime-v1` をリンクせず、従来どおり 1 つのクレートでビルドする。ただし Cargo の依存を使うプログラム（`shiki run` / `shiki build` の native・WASM・MIR）では、依存クレートの再コンパイルを避けるため、後述の共有 Cargo ターゲットディレクトリ（`cargo-v1`）を使う。
 - ライブラリは `shiki_runtime` という名前の rlib で、従来の `rustc` の引数（`--edition=2024 -Cpanic=abort -Cdebuginfo=0 -Cstrip=symbols`）に `-Copt-level=2 -Coverflow-checks=on` を加えてビルドする。桁あふれの検査は最適化なしのビルドと同じく有効にする（実行時間の差は計測の揺れの範囲だった）。プログラムの部分は `-Copt-level=0` で `--extern shiki_runtime=...` を付けてコンパイルする。WASM の引数（スタックの大きさ、`__stack_pointer` の公開）はプログラムのリンクに付ける。
 - 実行時がプログラムを呼び戻す 5 つの関数（`call`・`method`・`producer`・`task`・`fail`）は、ライブラリの `Program` 構造体の関数ポインタにする。プログラムの `main` は最初に `link()` でこれらを登録してから実行を始める。1 つのクレートのビルドでは `link()` は何もしない。ADR 0218 の試作の `extern "Rust"` と `export_name` は、WASM のモジュールが余分な関数を公開し、`unsafe` を使うので採らなかった。
 - プログラムの部分が使う項目は、ソースで `pub` にする。生成するコードのモジュールは `pub mod` で包み、`compiled.rs.in` の項目を `pub` にする。インタプリタと共有するソースでは、生成するコードが名前で呼ぶ項目だけを `pub(crate)` から `pub` に変えた（`Operations`・`CodecVm`・`Shape::run_args`、`basics::{format, static_builtin, char_from_int}`、`hooks::{cell, static_call, literal_owner, iterate}`、`operations::{string_method, invariant_result}`、`Queue::{empty, value}`、`digest`・`random`・`webform` の `call`）。インタプリタではこれらのモジュール自体が非公開なので、公開範囲もビルドも変わらない。`examples/` と `tests/conformance/` のうち完全な実行時の経路になる全プログラムがネイティブと WASM でライブラリにリンクできることを確かめた。万一リンクできないプログラムがあっても、1 つのクレートのビルドに戻る。
@@ -30,11 +30,17 @@ ADR 0156 は、完全な実行時の経路を 1 つのクレートとして最�
 
 ### 信頼の境界
 
-キャッシュからコンパイル済みのコードを読み込むのはこのライブラリだけである。次の条件をすべて満たすときだけ使う。
+キャッシュからコンパイル済みのコードを読み込むのは `runtime-v1` のライブラリと、Cargo 依存を使うビルドの共有ターゲットディレクトリ（`cargo-v1`）である。`runtime-v1` は次の条件をすべて満たすときだけ使う。
 
 1. Unix では、`runtime-v1` と `<キー>` のディレクトリがシンボリックリンクでなく、現在のユーザー（実効 UID）が所有し、グループとその他のユーザーが書き込めない。ディレクトリは `0700` で作る。Windows では `%LOCALAPPDATA%` のユーザーごとの ACL に任せ、所有者は調べない。
 2. `libshiki_runtime.rlib` と `sha256` が通常のファイルで、rlib の内容の SHA-256 が `sha256` の値と一致する。照合は使うたびに行う。
 3. 照合したバイト列をビルドの一時ディレクトリに書き出し、`rustc` にはその写しを渡す。照合の後にキャッシュの中身が変わっても、ビルドには影響しない。
+
+`cargo-v1` は `<キャッシュ>/cargo-v1/<キー>/target` を Cargo の `--target-dir` として再利用し、サードパーティの依存クレート（`image`・`jiff`・`regex`・暗号など）のコンパイル結果を共有する。キーは Shiki の版・ABI・ターゲット・`rustc -vV`・コンパイラに影響する環境変数（`RUSTFLAGS`・`CARGO_ENCODED_RUSTFLAGS`・`CC` など、`PATH` は除く）・同梱の `runtime/Cargo.toml` と `runtime/Cargo.lock` の SHA-256 の先頭 24 桁（96 ビット）である。信頼の境界は次のとおり。
+
+1. Unix では `cargo-v1`・`<キー>`・`target` の各ディレクトリがシンボリックリンクでなく、現在のユーザー所有かつ他ユーザー書き込み不可（`0700` で作成）のときだけ使う。`cargo-v1` 自体が条件を満たさないときはそこに何も書かず一時ディレクトリにフォールバックし、`<キー>` 以下だけが条件を満たさないときは排他ロック下で作り直す。Windows では `%LOCALAPPDATA%` のユーザーごとの ACL に任せる。
+2. `<キー>.lock` の排他ロックを保持したまま、既存の出力バイナリ（`program`）を削除してから `cargo rustc --frozen` を実行し、生成されたバイナリを呼び出し元の一時ディレクトリへコピーしてからロックを解放する。`runtime-v1` と異なり、Cargo が管理する依存 rlib ごとの個別 SHA-256 照合は行わない（信頼は `0700` 所有権検査に基づく）。
+3. 最終利用時刻（`.used`）の新しい順に最大 4 個のターゲットディレクトリを残し、古いものを排他ロック下で削除する（1 件あたり数百 MB になりうる）。`SHIKI_BUILD_CACHE=off` や相対パスでは `cargo-v1` も使わず、毎回一時ディレクトリでビルドする。
 
 条件を満たさないときは、ビルドを失敗させず、1 つのクレートのビルドに戻る。`runtime-v1` が条件を満たさないときは、そこに何も書かない。`runtime-v1` が条件を満たし、`<キー>` の内容やディレクトリが条件を満たさないときは、ロックを取って `<キー>` を消し、ライブラリをビルドし直す。
 

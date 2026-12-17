@@ -29,6 +29,7 @@
 [ガイド](../docs/src/content/docs/guide/bigfloat.md)と[実行例](../examples/bigfloat.shiki)で加算時の情報落ちと表示桁数を確認できる。[単体ビルド試験](../crates/shiki-cli/tests/portable_standard.rs)は 7 分の 1 の計算をインタプリタ、native、WASI で照合する。
 
 ```sh
-cargo test --locked -p shiki-interpreter --test bigfloat --test standard --test guide
+cargo test --locked -p shiki-interpreter --test suite -- bigfloat:: standard::
+cargo test --locked -p shiki-interpreter --test guide
 cargo test --locked -p shiki-cli --test portable_standard -- --include-ignored
 ```

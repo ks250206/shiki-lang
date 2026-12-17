@@ -1,7 +1,6 @@
 //! std.vector: vector math, exact and HNSW indexes, chunking, BM25, rank
 //! fusion and persistence, plus a loopback RAG pipeline over Ai.embed_batch.
-#[path = "support/http.rs"]
-mod http;
+use super::support_http as http;
 
 use serde_json::json;
 use shiki_interpreter::{Policy, check};

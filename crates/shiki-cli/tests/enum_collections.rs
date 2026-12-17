@@ -23,9 +23,9 @@ fn ok_stdout(out: Output, context: &str) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// Differential conformance across interpreter and native (the 4-target
-/// wasm/js matrix lives in `tests/backends.rs` under `#[ignore]`).
+/// Differential conformance across interpreter and native (run in CI `backends`).
 #[test]
+#[ignore = "requires rustc (run in CI backends)"]
 fn enum_set_and_map_match_interpreter_and_native() {
     let mut big_variants = Vec::new();
     for i in 0..70 {
@@ -119,8 +119,9 @@ fn main() effects {{ Console }} {{
     assert_eq!(native, interp, "native vs interpreter mismatch");
 }
 
-/// Differential JSON and TOML codec checks across interpreter and native.
+/// Differential JSON and TOML codec checks across interpreter and native (run in CI `backends`).
 #[test]
+#[ignore = "requires rustc and fetched runtime dependencies (run in CI backends)"]
 fn enum_set_and_map_codecs_match_interpreter_and_native() {
     let source = r#"
 enum Perm { Read, Write, Exec }

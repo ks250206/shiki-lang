@@ -100,10 +100,11 @@ test('published archives and lockfiles match the tested revision', () => {
   }
   const linux = 'x86_64-unknown-linux-gnu'
   const version = read('../capabilities.json').version
+  const prOnly = process.env.GITHUB_EVENT_NAME === 'pull_request'
   for (const target of [linux, 'aarch64-apple-darwin', 'x86_64-pc-windows-msvc']) {
     const stem = 'shiki-' + version + '-' + target
     const path = 'dist/downloads/' + stem
-    if (!revision && !existsSync(path + '.json')) continue
+    if ((!revision || (prOnly && target !== linux)) && !existsSync(path + '.json')) continue
     const info = read(path + '.json')
     if (revision) assert.equal(info.revision, revision)
     if (target === linux) assert.equal(info.cliSha256, report.cliSha256)

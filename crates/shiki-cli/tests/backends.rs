@@ -121,8 +121,16 @@ fn differential_execution() {
     cases.push(root.join("crates/shiki-cli/tests/fixtures/channels.shiki"));
     // Mutex, Semaphore and Atomic on the same scheduler (ADR 0186).
     cases.push(root.join("crates/shiki-cli/tests/fixtures/locks.shiki"));
+    cases.sort();
+    // Put a known Cargo-free full-runtime program first so warm-up populates
+    // `runtime-v1` for both targets before parallel workers fan out, and so
+    // the MIR dispatch check below is deterministic.
+    let warmup = root.join("examples/generator.shiki");
+    if let Some(pos) = cases.iter().position(|p| p == &warmup) {
+        cases.swap(0, pos);
+    }
     cases.push(fixture.clone());
-    for path in &cases {
+    let check_case = |path: &Path| {
         let file = path.to_str().unwrap();
         let run = |target| cli(&["run", file, "--target", target, "--format", "json"]);
         let reference = run("interpreter");
@@ -142,7 +150,25 @@ fn differential_execution() {
                 "{target} {file}"
             );
         }
-    }
+    };
+    check_case(&cases[0]);
+    let next = std::sync::atomic::AtomicUsize::new(1);
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(1, 4);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(path) = cases.get(index) else {
+                        break;
+                    };
+                    check_case(path);
+                }
+            });
+        }
+    });
     for target in ["wasm", "native", "mir"] {
         let output = dir.path().join(target);
         let r = cli(&[
@@ -3027,6 +3053,99 @@ fn parallel_wasm_builds_share_one_runtime_library() {
             .contains("shown.shiki:7:4: error[SHK-R005]: call depth limit exceeded"),
         "{single:?}"
     );
+}
+
+#[test]
+#[ignore = "requires rustc and fetched runtime dependencies (run in CI)"]
+fn cargo_cache_reuses_dependencies_and_respects_privacy_and_off() {
+    let dir = tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let prog_a = dir.path().join("a.shiki");
+    let prog_b = dir.path().join("b.shiki");
+    fs::write(
+        &prog_a,
+        "import std.bytes\nfn main() effects { Console } { println(bytes.hex([1, 2, 255])) }\n",
+    )
+    .unwrap();
+    fs::write(
+        &prog_b,
+        "import std.bytes\nfn main() effects { Console } { println(bytes.hex([16, 32])) }\n",
+    )
+    .unwrap();
+    let run_cached =
+        |c: &Path, p: &Path| with_cache(c, &["run", p.to_str().unwrap(), "--target", "native"]);
+    let a_ref = cli(&["run", prog_a.to_str().unwrap(), "--target", "interpreter"]);
+    let b_ref = cli(&["run", prog_b.to_str().unwrap(), "--target", "interpreter"]);
+    let (a_out, b_out) = std::thread::scope(|s| {
+        let h = s.spawn(|| run_cached(&cache, &prog_a));
+        let b = run_cached(&cache, &prog_b);
+        (h.join().unwrap(), b)
+    });
+    assert!(a_out.status.success(), "{a_out:?}");
+    assert!(b_out.status.success(), "{b_out:?}");
+    assert_eq!(a_out.stdout, a_ref.stdout);
+    assert_eq!(b_out.stdout, b_ref.stdout);
+
+    let cargo_root = cache.join("cargo-v1");
+    let entries: Vec<_> = fs::read_dir(&cargo_root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "expected one shared cargo-v1 entry: {entries:?}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&cargo_root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&entries[0]).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    // Sequential reuse on the same cache never serves a stale previous binary.
+    let a_again = run_cached(&cache, &prog_a);
+    assert!(a_again.status.success(), "{a_again:?}");
+    assert_eq!(a_again.stdout, a_ref.stdout);
+    let b_again = run_cached(&cache, &prog_b);
+    assert!(b_again.status.success(), "{b_again:?}");
+    assert_eq!(b_again.stdout, b_ref.stdout);
+
+    // SHIKI_BUILD_CACHE=off bypasses cargo-v1 cleanly.
+    let off = run_cached(Path::new("off"), &prog_a);
+    assert!(off.status.success(), "{off:?}");
+    assert_eq!(off.stdout, a_ref.stdout);
+
+    // An untrusted (0777) cargo-v1 root is never written to, while a relaxed
+    // entry under a private cargo-v1 root is repaired to 0700.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bad = dir.path().join("untrusted");
+        let bad_root = bad.join("cargo-v1");
+        fs::create_dir_all(&bad_root).unwrap();
+        fs::set_permissions(&bad_root, fs::Permissions::from_mode(0o777)).unwrap();
+        let fallback = run_cached(&bad, &prog_a);
+        assert!(fallback.status.success(), "{fallback:?}");
+        assert_eq!(fallback.stdout, a_ref.stdout);
+        assert_eq!(fs::read_dir(&bad_root).unwrap().count(), 0);
+
+        fs::set_permissions(&entries[0], fs::Permissions::from_mode(0o777)).unwrap();
+        let repaired = run_cached(&cache, &prog_a);
+        assert!(repaired.status.success(), "{repaired:?}");
+        assert_eq!(repaired.stdout, a_ref.stdout);
+        assert_eq!(
+            fs::metadata(&entries[0]).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
 }
 
 fn walk(dir: &Path) -> Vec<std::path::PathBuf> {

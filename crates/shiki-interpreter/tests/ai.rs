@@ -1,5 +1,4 @@
-#[path = "support/http.rs"]
-mod http;
+use super::support_http as http;
 use serde_json::json;
 use shiki_interpreter::{Policy, check};
 use shiki_syntax::parse;

@@ -4,14 +4,22 @@ use shiki_syntax::load;
 use std::io::ErrorKind;
 
 fn verify(source: &str) {
-    let program = load(source, |_, _| Err(ErrorKind::NotFound.into())).unwrap();
-    let mut output = vec![];
-    let policy: Policy = serde_json::from_value(json!({})).unwrap();
-    check(&program)
+    let source = source.to_owned();
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let program = load(&source, |_, _| Err(ErrorKind::NotFound.into())).unwrap();
+            let mut output = vec![];
+            let policy: Policy = serde_json::from_value(json!({})).unwrap();
+            check(&program)
+                .unwrap()
+                .run_with(&mut output, &policy)
+                .unwrap();
+            assert_eq!(String::from_utf8(output).unwrap(), "");
+        })
         .unwrap()
-        .run_with(&mut output, &policy)
+        .join()
         .unwrap();
-    assert_eq!(String::from_utf8(output).unwrap(), "");
 }
 
 #[test]

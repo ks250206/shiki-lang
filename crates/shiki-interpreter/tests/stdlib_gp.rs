@@ -5,11 +5,19 @@ use shiki_syntax::{Fallible, load};
 use std::io::ErrorKind;
 
 fn run(source: &str) -> Fallible<String> {
-    let program = load(source, |_, _| Err(ErrorKind::NotFound.into()))?;
-    let mut output = vec![];
-    let policy: Policy = serde_json::from_value(json!({})).unwrap();
-    check(&program)?.run_with(&mut output, &policy)?;
-    Ok(String::from_utf8(output).unwrap())
+    let source = source.to_owned();
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let program = load(&source, |_, _| Err(ErrorKind::NotFound.into()))?;
+            let mut output = vec![];
+            let policy: Policy = serde_json::from_value(json!({})).unwrap();
+            check(&program)?.run_with(&mut output, &policy)?;
+            Ok(String::from_utf8(output).unwrap())
+        })
+        .unwrap()
+        .join()
+        .unwrap()
 }
 
 fn verify(source: &str) {
