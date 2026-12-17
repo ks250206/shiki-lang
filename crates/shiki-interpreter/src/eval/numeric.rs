@@ -963,28 +963,51 @@ fn elements_fit(vs: &[Value], ty: Type, shapes: &[Shape], globals: &Globals) -> 
 
 /// Whether a value of the register type `ty` shows that every value of its
 /// declared type has that register type. `None` says nothing of what `Some`
-/// holds, an empty array nothing of its elements, and a trait object
-/// nothing of another value of the trait, which may be of another type
-/// (ADR 0080, ADR 0236).
+/// holds and an empty array nothing of its elements. A value whose type
+/// implements a trait may stand in a trait object, which another value of
+/// the trait of another type may stand in too (ADR 0080, ADR 0236).
 fn pins(value: &Value, ty: Type, shapes: &[Shape], globals: &Globals) -> bool {
     match ty {
-        Scalar(_) => true,
-        Array(_) => matches!(value, Value::Array(Buffer::Packed(_), _)),
+        Scalar(k) => !scalar_object(k, globals),
+        Array(k) => {
+            matches!(value, Value::Array(Buffer::Packed(_), _))
+                && !globals.may_be_object("Array")
+                && !scalar_object(k, globals)
+        }
         EmptyArray | Rows(_) => false,
         Val(id) => match (&shapes[id as usize], value) {
             (Shape::Record(name) | Shape::Enum(name), _) => !globals.may_be_object(name),
             (Shape::Option(t), Value::Variant(_, items, _)) => {
-                items.first().is_some_and(|x| pins(x, *t, shapes, globals))
+                !globals.may_be_object("Option")
+                    && items.first().is_some_and(|x| pins(x, *t, shapes, globals))
             }
-            (Shape::Tuple(ts), Value::Variant(_, items, _)) => items
-                .iter()
-                .zip(ts)
-                .all(|(x, t)| pins(x, *t, shapes, globals)),
+            (Shape::Tuple(ts), Value::Variant(_, items, _)) => {
+                !globals.may_be_object(&format!("{}{}", shiki_syntax::TUPLE, ts.len()))
+                    && items
+                        .iter()
+                        .zip(ts)
+                        .all(|(x, t)| pins(x, *t, shapes, globals))
+            }
             (Shape::List(t), Value::Array(Buffer::Values(vs), _)) => {
-                vs.first().is_some_and(|x| pins(x, *t, shapes, globals))
+                !globals.may_be_object("Array")
+                    && vs.first().is_some_and(|x| pins(x, *t, shapes, globals))
             }
             _ => false,
         },
+    }
+}
+
+/// Whether a value of the scalar kind `k` may stand in a trait object. The
+/// evaluator keeps integers of every width as one kind.
+fn scalar_object(k: Kind, globals: &Globals) -> bool {
+    match k {
+        Int => {
+            globals.may_be_object("Int")
+                || Width::ALL.iter().any(|w| globals.may_be_object(w.name()))
+        }
+        Float => globals.may_be_object("F64"),
+        Bool => globals.may_be_object("Bool"),
+        Kind::Char => globals.may_be_object("Char"),
     }
 }
 
@@ -4087,6 +4110,43 @@ fn main() effects { Console } {
         );
         assert!(!trapped);
         assert_eq!(out, "(1, 2, 0, 1, 2)\n");
+    }
+
+    #[test]
+    fn built_in_trait_objects_do_not_pin_the_element_type() {
+        // Scalars, options and tuples that implement a trait may stand in
+        // trait objects of other types in one array, so no element pins the
+        // type of the others (ADR 0080, ADR 0174, ADR 0236).
+        let (out, trapped, _) = compiles(
+            r#"
+trait Show { fn show(self: Self) -> String }
+impl Show for Int { fn show(self: Self) -> String { "i" } }
+impl Show for String { fn show(self: Self) -> String { "s" } }
+impl[T] Show for Option[T] { fn show(self: Self) -> String { "o" } }
+impl[A, B] Show for (A, B) { fn show(self: Self) -> String { "t" } }
+fn count[T](xs: Array[Option[T]]) -> Int {
+  let mut n = 0
+  for x in xs {
+    match x {
+      Some(v) => {
+        let w = v
+        n += 1
+      }
+      None => {}
+    }
+  }
+  n
+}
+fn main() effects { Console } {
+  let a: Array[Option[dyn Show]] = [Some(1), Some("x"), None]
+  let b: Array[Option[dyn Show]] = [Some(Some(1)), Some((1, 2)), Some(Some("y"))]
+  let c: Array[Option[dyn Show]] = [Some((1, 2)), Some(("z", 2))]
+  println((count(a), count(b), count(c)))
+}
+"#,
+        );
+        assert!(!trapped);
+        assert_eq!(out, "(2, 3, 2)\n");
     }
 
     #[test]

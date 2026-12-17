@@ -1993,9 +1993,10 @@ impl<'a> Globals<'a> {
         self.variants.get(tag).map(|v| v.0.as_str())
     }
 
-    /// Whether values of the struct or enum `name` may stand in a trait
-    /// object (ADR 0080), which needs an implementation of the trait: then
-    /// an array may mix them with values of other types.
+    /// Whether values of the type `name` (a struct, an enum, or a built-in
+    /// owner such as `Int` or `Array`, ADR 0174) may stand in a trait object
+    /// (ADR 0080), which needs an implementation of the trait: then an array
+    /// may mix them with values of other types.
     pub(crate) fn may_be_object(&self, name: &str) -> bool {
         !self.blankets.is_empty() || self.implemented.get(name).is_some_and(|t| !t.is_empty())
     }
