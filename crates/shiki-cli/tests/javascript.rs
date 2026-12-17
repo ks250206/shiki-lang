@@ -2458,3 +2458,50 @@ fn main() effects { Console } {
     );
     assert_eq!(run("js"), expected);
 }
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn field_updates_mutate_in_place_and_preserve_shared_copies() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("field_push.shiki"),
+        r#"
+struct Bag { items: Array[Int], n: Int }
+struct Outer { inner: Bag }
+
+fn main() effects { Console } {
+  let mut b = Bag { items: [], n: 0 }
+  for i in 0..<100000 {
+    b.items = b.items.push(i)
+    b.n += 1
+  }
+  let snap_bag = b
+  let snap_items = b.items
+  b.items = b.items.push(999999)
+  b.n += 1
+  let mut o = Outer { inner: Bag { items: [1], n: 1 } }
+  let snap_outer = o
+  o.inner.items = o.inner.items.push(2)
+  o.inner.items = o.inner.items.push(3)
+  println((b.items.len(), b.n, snap_bag.items.len(), snap_bag.n, snap_items.len(), o.inner.items.len(), snap_outer.inner.items.len()))
+}
+"#,
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    let js = success(cli(dir, &["run", "field_push.shiki", "--target", "js"]));
+    let elapsed = start.elapsed();
+    assert_eq!(js, "(100001, 100001, 100000, 100000, 100000, 3, 1)\n");
+    assert!(
+        elapsed.as_secs_f64() < 5.0,
+        "field push took too long ({elapsed:?}), expected linear time"
+    );
+    let direct_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/conformance/direct-field-updates.shiki"
+    );
+    let expected = success(cli(dir, &["run", direct_path, "--target", "interpreter"]));
+    let actual = success(cli(dir, &["run", direct_path, "--target", "js"]));
+    assert_eq!(actual, expected);
+}

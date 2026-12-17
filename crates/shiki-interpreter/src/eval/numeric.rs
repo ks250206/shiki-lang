@@ -33,6 +33,8 @@ use Type::{Array, EmptyArray, Rows, Scalar, Val};
 enum Shape {
     /// The payload of `None`, whose type no value tells.
     Never,
+    /// A `String` value (`Value::Lit(Literal::String(_))`, #268).
+    Str,
     /// A record of a struct, by its tag.
     Record(String),
     /// A variant of an enum, by the enum's name.
@@ -81,6 +83,13 @@ struct FieldRef {
     names: Option<Arc<[String]>>,
 }
 
+/// A self-recursive call site inside a compiled `FnTemplate` (#268).
+#[derive(Clone)]
+struct CallSite {
+    args: Vec<(Slot, bool)>,
+    ret: Slot,
+}
+
 /// The names and places that operations on value registers refer to.
 #[derive(Clone, Default)]
 struct Tables {
@@ -88,6 +97,7 @@ struct Tables {
     places: Vec<Vec<PStep>>,
     makes: Vec<Make>,
     tags: Vec<String>,
+    calls: Vec<CallSite>,
 }
 
 #[derive(Clone, Copy)]
@@ -100,6 +110,7 @@ struct Reg {
 enum Op {
     Copy(usize, usize),
     Alias(usize, usize),
+    TakeArr(usize, usize),
     Release(usize),
     Len(usize, usize),
     Load(usize, usize, usize, Span),
@@ -197,6 +208,15 @@ enum Op {
     /// Part `k` of a variant's payload.
     Payload(Slot, u32, u32),
     EqV(u32, u32, u32, bool, Span),
+    /// String operations (#268).
+    StrAdd(u32, u32, u32),
+    StrGetUnwrap(u32, u32, u32, Span),
+    CharToStr(u32, u32),
+    StrLen(u32, u32, bool),
+    /// `for c in s.chars()`: reads next char at byte offset `off`, jumping to `exit` at end.
+    StrNextChar(u32, u32, u32, usize),
+    /// Self-recursive call inside a compiled `FnTemplate` (#268).
+    CallSelf(u32, Span),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -253,11 +273,15 @@ fn empty_array() -> Value {
     Value::Array(Buffer::Values(Arc::new(Vec::new())), 1)
 }
 
-/// The value in a register: moved out of a value register if `take`.
+/// The value in a register: moved out of a value or array register if `take`.
 #[inline]
-fn get(w: &[u64], a: &[Option<Arc<Packed>>], v: &mut [Value], s: Slot, take: bool) -> Value {
+fn get(w: &[u64], a: &mut [Option<Arc<Packed>>], v: &mut [Value], s: Slot, take: bool) -> Value {
     match s {
         Slot::Word(k, i) => k.value(w[i as usize]),
+        Slot::Packed(_, i) if take => match a[i as usize].take() {
+            Some(xs) if !xs.data.is_empty() => Value::Array(Buffer::Packed(xs), 1),
+            _ => empty_array(),
+        },
         Slot::Packed(_, i) => match &a[i as usize] {
             Some(xs) if !xs.data.is_empty() => Value::Array(Buffer::Packed(Arc::clone(xs)), 1),
             _ => empty_array(),
@@ -602,15 +626,63 @@ fn value_op(
                 {
                     p == q
                 }
+                (Value::Lit(Literal::String(p)), Value::Lit(Literal::String(q))) => p == q,
                 (left, right) => {
                     crate::standard::exact::binary(left.clone(), "==", right.clone(), span)?.truth()
                 }
             };
             w[d as usize] = u64::from(equal != negate);
         }
+        StrAdd(d, x, y) => {
+            let Value::Lit(Literal::String(lx)) = &v[x as usize] else {
+                unreachable!("typed String")
+            };
+            let Value::Lit(Literal::String(ry)) = &v[y as usize] else {
+                unreachable!("typed String")
+            };
+            let mut out = String::with_capacity(lx.len() + ry.len());
+            out.push_str(lx);
+            out.push_str(ry);
+            v[d as usize] = Value::Lit(Literal::String(out.into()));
+        }
+        StrGetUnwrap(d, s, i, span) => {
+            let Value::Lit(Literal::String(text)) = &v[s as usize] else {
+                unreachable!("typed String")
+            };
+            let idx = w[i as usize] as i64;
+            let ch = usize::try_from(idx).ok().and_then(|i| text.char_at(i));
+            let Some(ch) = ch else {
+                return Err(Diagnostic::new(
+                    "SHK-R003",
+                    span,
+                    crate::value::unwrap_failed(&"None"),
+                ));
+            };
+            w[d as usize] = u64::from(u32::from(ch));
+        }
+        CharToStr(d, c) => {
+            let ch = char::from_u32(w[c as usize] as u32).expect("typed char");
+            v[d as usize] = Value::Lit(Literal::String(ch.into()));
+        }
+        StrLen(d, s, bytes_only) => {
+            let Value::Lit(Literal::String(text)) = &v[s as usize] else {
+                unreachable!("typed String")
+            };
+            w[d as usize] = if bytes_only {
+                text.len() as u64
+            } else {
+                text.char_len() as u64
+            };
+        }
         _ => unreachable!("value instruction"),
     }
     Ok(())
+}
+
+enum StepExit {
+    Done,
+    Return(usize),
+    CallSelf(u32, usize, Span),
 }
 
 /// Runs the code to its end, or to a `return`: then the index of its site.
@@ -624,21 +696,59 @@ fn execute_ops(
     t: &Tables,
     poll: Poll,
 ) -> Fallible<Option<usize>> {
+    let mut pc = 0usize;
+    match execute_ops_from(code, &mut pc, w, a, rows, v, t, poll)? {
+        StepExit::Done => Ok(None),
+        StepExit::Return(site) => Ok(Some(site)),
+        StepExit::CallSelf(..) => unreachable!("recursive call requires execute_ops_recursive"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_ops_from(
+    code: &[Op],
+    pc: &mut usize,
+    w: &mut [u64],
+    a: &mut [Option<Arc<Packed>>],
+    rows: &[Option<RowsReg>],
+    v: &mut [Value],
+    t: &Tables,
+    poll: Poll,
+) -> Fallible<StepExit> {
     use Op::*;
-    let mut pc = 0;
     let mut ticks: u8 = 0;
-    while pc < code.len() {
+    while *pc < code.len() {
         // Read the fields in place: copying the whole instruction first
         // costs more than most instructions do.
-        let op = &code[pc];
-        pc += 1;
+        let op = &code[*pc];
+        *pc += 1;
         match *op {
             CopyV(..) | TakeV(..) | ReleaseV(..) | LenV(..) | LoadV(..) | LoadField(..)
             | CheckV(..) | StoreV(..) | PushV(..) | Field(..) | SetField(..) | CheckPlace(..)
             | ReadPlace(..) | WritePlace(..) | PushPlace(..) | Make(..) | TagIs(..)
-            | Payload(..) | EqV(..) => value_op(op, w, a, v, t)?,
+            | Payload(..) | EqV(..) | StrAdd(..) | StrGetUnwrap(..) | CharToStr(..)
+            | StrLen(..) => value_op(op, w, a, v, t)?,
+            StrNextChar(c_reg, off_reg, s_reg, exit) => {
+                let Value::Lit(Literal::String(ref text)) = v[s_reg as usize] else {
+                    unreachable!("typed String")
+                };
+                let off = w[off_reg as usize] as usize;
+                let bytes = text.as_bytes();
+                if off >= bytes.len() {
+                    *pc = exit;
+                } else if bytes[off] < 0x80 {
+                    w[c_reg as usize] = u64::from(bytes[off]);
+                    w[off_reg as usize] = (off + 1) as u64;
+                } else {
+                    let ch = text[off..].chars().next().unwrap();
+                    w[c_reg as usize] = u64::from(u32::from(ch));
+                    w[off_reg as usize] = (off + ch.len_utf8()) as u64;
+                }
+            }
+            CallSelf(site, span) => return Ok(StepExit::CallSelf(site, *pc, span)),
             Copy(d, s) => w[d] = w[s],
             Alias(d, s) => a[d] = a[s].clone(),
+            TakeArr(d, s) => a[d] = a[s].take(),
             Release(d) => a[d] = None,
             Len(d, s) => w[d] = a[s].as_ref().map_or(0, |p| p.data.len()) as u64,
             Load(d, s, i, span) => {
@@ -777,10 +887,10 @@ fn execute_ops(
             RoundF64(d, x) => w[d] = f(w[x]).round().to_bits(),
             TruncF64(d, x) => w[d] = f(w[x]).trunc().to_bits(),
             IsFiniteF64(d, x) => w[d] = u64::from(f(w[x]).is_finite()),
-            Branch(i, b, target) if (w[i] != 0) == b => pc = target,
+            Branch(i, b, target) if (w[i] != 0) == b => *pc = target,
             Branch(..) => {}
             Jump(target, span) => {
-                if target < pc {
+                if target < *pc {
                     ticks = ticks.wrapping_add(1);
                     if ticks == 0 {
                         #[cfg(target_family = "wasm")]
@@ -790,12 +900,12 @@ fn execute_ops(
                         }
                     }
                 }
-                pc = target;
+                *pc = target;
             }
-            Return(site) => return Ok(Some(site)),
+            Return(site) => return Ok(StepExit::Return(site)),
         }
     }
-    Ok(None)
+    Ok(StepExit::Done)
 }
 
 /// Where a template finds a value each time it runs.
@@ -917,6 +1027,7 @@ fn fits(value: &Value, ty: Type, shapes: &[Shape], globals: &Globals) -> bool {
         },
         EmptyArray | Rows(_) => false,
         Val(id) => match (&shapes[id as usize], value) {
+            (Shape::Str, Value::Lit(Literal::String(_))) => true,
             (Shape::Record(name), Value::Record(tag, ..)) => tag.as_str() == name,
             (Shape::Enum(name), Value::Variant(tag, ..)) => {
                 globals.variant_owner(tag.as_str()) == Some(name.as_str())
@@ -976,6 +1087,7 @@ fn pins(value: &Value, ty: Type, shapes: &[Shape], globals: &Globals) -> bool {
         }
         EmptyArray | Rows(_) => false,
         Val(id) => match (&shapes[id as usize], value) {
+            (Shape::Str, _) => !globals.may_be_object("String"),
             (Shape::Record(name) | Shape::Enum(name), _) => !globals.may_be_object(name),
             (Shape::Option(t), Value::Variant(_, items, _)) => {
                 !globals.may_be_object("Option")
@@ -1036,7 +1148,12 @@ const INLINE_RETRIES: u8 = 8;
 /// The evaluator's call depth limit (SHK-R005).
 const MAX_DEPTH: usize = crate::CALL_DEPTH_LIMIT;
 
-pub(super) type Cache = HashMap<(usize, Span), CacheEntry, crate::types::SpanState>;
+#[derive(Default)]
+pub(super) struct Cache {
+    loops: HashMap<(usize, Span), CacheEntry, crate::types::SpanState>,
+    fns: FnCache,
+    scratch: FnScratch,
+}
 
 struct LoopCtx {
     label: Option<String>,
@@ -1074,6 +1191,16 @@ enum Callee<'e> {
 // Calls inlined within one another: deeper calls use the evaluator.
 const INLINE_DEPTH: usize = 8;
 
+/// An inlined call range inside a compiled `FnTemplate`, used only on the cold
+/// error path to reconstruct exact stack backtrace frames (#268).
+#[derive(Clone)]
+struct InlineFrame {
+    start: usize,
+    end: usize,
+    name: String,
+    call_span: Span,
+}
+
 struct Compiler<'e> {
     env: &'e Env,
     globals: &'e Globals<'e>,
@@ -1105,17 +1232,23 @@ struct Compiler<'e> {
     /// The shapes of value registers, `Never` first (ADR 0236).
     shapes: Vec<Shape>,
     tables: Tables,
-    /// Value registers that hold the result of an expression and nothing
-    /// else, so that it can be moved instead of copied.
-    temps: Vec<usize>,
+    /// Array and value registers that hold the result of an expression and
+    /// nothing else, so that it can be moved instead of copied, keyed by
+    /// `(is_val, id)`.
+    temps: Vec<(bool, usize)>,
     /// Records captured whole rather than by their fields.
     whole: Vec<String>,
+    /// When compiling a top-level function as a `FnTemplate`, its pointer,
+    /// parameter types, and return type so self-recursive calls emit `Op::CallSelf` (#268).
+    self_fn: Option<(usize, Vec<Type>, Type)>,
+    /// PC ranges of inlined callees for exact backtrace reconstruction on traps.
+    inline_frames: Vec<InlineFrame>,
     /// Records found read both ways: compiled again, captured whole.
     conflicts: Vec<String>,
-    /// Value registers of variables read as operands that an operation
-    /// reads only after the later operands: a later last use of the
-    /// variable copies it instead of moving it out from under them.
-    pending: Vec<usize>,
+    /// Array and value registers of variables read as operands that an
+    /// operation reads only after the later operands: a later last use of
+    /// the variable copies it instead of moving it out from under them.
+    pending: Vec<(bool, usize)>,
 }
 
 fn closure<'v>(env: &'v Env, path: &[String]) -> Option<&'v Value> {
@@ -1354,8 +1487,10 @@ fn execute_template(
     for (scope, name, field, reg, word) in columns {
         match reg.ty {
             Array(_) => {
-                let packed = arrays[reg.id].take().unwrap();
-                *column_slot(env, scope, name, field) = Value::Array(Buffer::Packed(packed), 1);
+                *column_slot(env, scope, name, field) = match arrays[reg.id].take() {
+                    Some(packed) => Value::Array(Buffer::Packed(packed), 1),
+                    None => UNIT,
+                };
             }
             Val(_) => {
                 *column_slot(env, scope, name, field) = std::mem::replace(&mut vals[reg.id], UNIT);
@@ -1371,11 +1506,12 @@ fn execute_template(
         if let Some(slot) = env[scope].get_mut(name) {
             match reg.ty {
                 Array(_) => {
-                    let packed = arrays[reg.id].take().unwrap();
-                    *slot = if packed.data.is_empty() {
-                        Value::Array(Buffer::Values(Arc::new(Vec::new())), 1)
-                    } else {
-                        Value::Array(Buffer::Packed(packed), 1)
+                    *slot = match arrays[reg.id].take() {
+                        Some(packed) if !packed.data.is_empty() => {
+                            Value::Array(Buffer::Packed(packed), 1)
+                        }
+                        Some(_) => Value::Array(Buffer::Values(Arc::new(Vec::new())), 1),
+                        None => UNIT,
                     };
                 }
                 EmptyArray | Rows(_) => {}
@@ -1405,7 +1541,7 @@ pub(super) fn run(
 ) -> Option<Fallible<Outcome>> {
     let key = (expr as *const Expr as usize, expr.span);
     let poll = options.poll;
-    if let Some(entry) = cache.get_mut(&key) {
+    if let Some(entry) = cache.loops.get_mut(&key) {
         match entry {
             CacheEntry::Reject => return None,
             CacheEntry::Compiled(tmpls, failures) => {
@@ -1442,7 +1578,7 @@ pub(super) fn run(
     let tmpl = match attempt {
         Ok(tmpl) => tmpl,
         Err(failure) => {
-            let (tries, failures) = match cache.get_mut(&key) {
+            let (tries, failures) = match cache.loops.get_mut(&key) {
                 Some(CacheEntry::Compiled(_, failures)) => {
                     *failures = failures.saturating_add(1);
                     return None;
@@ -1453,14 +1589,16 @@ pub(super) fn run(
                 None => (1, 0),
             };
             if !failure.dynamic || (failure.uninlined && tries >= INLINE_RETRIES) {
-                cache.insert(key, CacheEntry::Reject);
+                cache.loops.insert(key, CacheEntry::Reject);
             } else if failure.uninlined {
-                cache.insert(key, CacheEntry::Uninlined(tries));
+                cache.loops.insert(key, CacheEntry::Uninlined(tries));
             } else {
                 // The first retry is at the next entry, then after 1, 3, 7, ...
                 let failures = failures.saturating_add(1);
                 let wait = (1u32 << (failures - 1).min(24)) - 1;
-                cache.insert(key, CacheEntry::Backoff { failures, wait });
+                cache
+                    .loops
+                    .insert(key, CacheEntry::Backoff { failures, wait });
             }
             return None;
         }
@@ -1470,7 +1608,7 @@ pub(super) fn run(
     // A fresh template fails only at the call depth limit. Keep the first
     // one for shallower calls, but never evict a working one for it.
     let result = execute_template(&tmpl, env, globals, depth, poll);
-    match cache.get_mut(&key) {
+    match cache.loops.get_mut(&key) {
         Some(CacheEntry::Compiled(tmpls, _)) => {
             if result.is_some() {
                 if tmpls.len() >= 4 {
@@ -1480,7 +1618,7 @@ pub(super) fn run(
             }
         }
         _ => {
-            cache.insert(key, CacheEntry::Compiled(vec![tmpl], 0));
+            cache.loops.insert(key, CacheEntry::Compiled(vec![tmpl], 0));
         }
     }
     result
@@ -1525,6 +1663,8 @@ fn compile(
         tables: Tables::default(),
         temps: vec![],
         whole,
+        self_fn: None,
+        inline_frames: vec![],
         conflicts: vec![],
         pending: vec![],
     };
@@ -1602,20 +1742,26 @@ impl<'e> Compiler<'e> {
     /// Whether a branch or jump goes to `at`.
     fn targeted(&self, at: usize) -> bool {
         self.frame.code.iter().any(|op| match *op {
-            Op::Branch(_, _, target) | Op::Jump(target, _) => target == at,
+            Op::Branch(_, _, target) | Op::Jump(target, _) | Op::StrNextChar(_, _, _, target) => {
+                target == at
+            }
             _ => false,
         })
     }
     fn patch(&mut self, at: usize) {
         let end = self.pc();
         match &mut self.frame.code[at] {
-            Op::Branch(_, _, target) | Op::Jump(target, _) => *target = end,
+            Op::Branch(_, _, target) | Op::Jump(target, _) | Op::StrNextChar(_, _, _, target) => {
+                *target = end
+            }
             _ => unreachable!(),
         }
     }
     fn patch_to(&mut self, at: usize, target_pc: usize) {
         match &mut self.frame.code[at] {
-            Op::Branch(_, _, target) | Op::Jump(target, _) => *target = target_pc,
+            Op::Branch(_, _, target) | Op::Jump(target, _) | Op::StrNextChar(_, _, _, target) => {
+                *target = target_pc
+            }
             _ => unreachable!(),
         }
     }
@@ -1680,41 +1826,40 @@ impl<'e> Compiler<'e> {
             EmptyArray | Rows(_) => return self.type_reject(),
         })
     }
-    /// Whether a value register holds only the result of an expression,
-    /// which can be moved instead of copied.
+    /// Whether an array or value register holds only the result of an
+    /// expression, which can be moved instead of copied.
     fn temp(&self, r: Reg) -> bool {
-        matches!(r.ty, Val(_)) && self.temps.contains(&r.id)
+        matches!(r.ty, Val(_) | Array(_)) && self.temps.contains(&(matches!(r.ty, Val(_)), r.id))
     }
     /// A register for the result of an operation.
     fn fresh(&mut self, ty: Type) -> Reg {
         let r = self.reg(ty);
-        if let Val(_) = ty {
-            self.temps.push(r.id);
+        if matches!(ty, Val(_) | Array(_)) {
+            self.temps.push((matches!(ty, Val(_)), r.id));
         }
         r
     }
     fn bind_local(&mut self, (name, r): (&'e str, Reg)) {
-        if let Val(_) = r.ty {
-            self.temps.retain(|&t| t != r.id);
+        if matches!(r.ty, Val(_) | Array(_)) {
+            let key = (matches!(r.ty, Val(_)), r.id);
+            self.temps.retain(|&t| t != key);
         }
         self.locals.push((name, r));
     }
     /// Note an operand read before later ones (see `pending`).
     fn hold(&mut self, r: Reg) {
-        if let Val(_) = r.ty
-            && !self.temp(r)
-        {
-            self.pending.push(r.id);
+        if matches!(r.ty, Val(_) | Array(_)) && !self.temp(r) {
+            self.pending.push((matches!(r.ty, Val(_)), r.id));
         }
     }
     fn is_pending(&self, r: Reg) -> bool {
-        matches!(r.ty, Val(_)) && self.pending.contains(&r.id)
+        matches!(r.ty, Val(_) | Array(_)) && self.pending.contains(&(matches!(r.ty, Val(_)), r.id))
     }
-    /// Drop a temporary value once read, so that what it shared is unique
-    /// again, as when the evaluator drops it.
+    /// Drop a temporary value or array once read, so that what it shared is
+    /// unique again, as when the evaluator drops it.
     fn done(&mut self, r: Reg) {
         if self.temp(r) {
-            self.emit(Op::ReleaseV(r.id as u32));
+            self.release(r);
         }
     }
     /// End a local or snapshot.
@@ -1748,6 +1893,7 @@ impl<'e> Compiler<'e> {
             Ty::F64 => Scalar(Float),
             Ty::Bool => Scalar(Bool),
             Ty::Char => Scalar(Kind::Char),
+            Ty::String => self.shape(Shape::Str),
             Ty::Array(inner) => match self.ty_type(inner)? {
                 Scalar(k) => Array(k),
                 t @ Val(_) => self.shape(Shape::List(t)),
@@ -1780,6 +1926,7 @@ impl<'e> Compiler<'e> {
         }
         let globals = self.globals;
         Some(match value {
+            Value::Lit(Literal::String(_)) => self.shape(Shape::Str),
             Value::Record(tag, ..) if globals.records.contains_key(tag.as_str()) => {
                 self.shape(Shape::Record(tag.as_str().to_owned()))
             }
@@ -2057,8 +2204,9 @@ impl<'e> Compiler<'e> {
             // No binding: the call names a program function, as in
             // `Vm::call`, which runs it unless another meaning comes first.
             let globals = self.globals;
-            if text.contains('.')
-                || text.starts_with('@')
+            let base = text.rsplit_once("::").map_or(text, |(_, tail)| tail);
+            if base.contains('.')
+                || base.starts_with('@')
                 || globals.operations.contains_key(text)
                 || globals.codecs.contains_key(&name.span)
             {
@@ -2141,9 +2289,44 @@ impl<'e> Compiler<'e> {
             regs[i] = Some(r);
         }
         self.pending.truncate(mark);
-        self.inline_body(callee, regs.into_iter().collect::<Option<Vec<_>>>()?)
+        let regs = regs.into_iter().collect::<Option<Vec<_>>>()?;
+        // Self-recursive call inside a compiled `FnTemplate`: emit `Op::CallSelf`
+        // instead of rejecting recursion (#268).
+        if let Callee::Function(_, sig) = &callee
+            && let Some((self_id, param_tys, ret_ty)) = self.self_fn.clone()
+            && std::ptr::from_ref(sig.function) as usize == self_id
+            && regs.len() == param_tys.len()
+        {
+            let mut call_args = Vec::with_capacity(regs.len());
+            for (&r, &expected) in regs.iter().zip(&param_tys) {
+                if self.join(expected, r.ty) != Some(expected) {
+                    return self.type_reject();
+                }
+                let take = self.temp(r);
+                call_args.push((self.slot(r)?, take));
+            }
+            let ret = self.fresh(ret_ty);
+            let ret_slot = self.slot(ret)?;
+            let idx = self.tables.calls.len() as u32;
+            self.tables.calls.push(CallSite {
+                args: call_args,
+                ret: ret_slot,
+            });
+            self.emit(Op::CallSelf(idx, call));
+            return Some(ret);
+        }
+        let frame_info = match &callee {
+            Callee::Closure(..) => ("<closure>".to_owned(), call),
+            Callee::Function(_, sig) => (crate::types::display_name(&sig.function.name.text), call),
+        };
+        self.inline_body(callee, regs, Some(frame_info))
     }
-    fn inline_body(&mut self, callee: Callee<'e>, regs: Vec<Reg>) -> Option<Reg> {
+    fn inline_body(
+        &mut self,
+        callee: Callee<'e>,
+        regs: Vec<Reg>,
+        call_frame: Option<(String, Span)>,
+    ) -> Option<Reg> {
         let (params, body, sig): (Vec<&'e str>, &'e Expr, _) = match &callee {
             Callee::Closure(_, c, _) => (
                 c.params.iter().map(|(p, _)| p.text.as_str()).collect(),
@@ -2198,10 +2381,14 @@ impl<'e> Compiler<'e> {
                 let d = self.reg(r.ty);
                 self.emit(Op::CopyV(d.id as u32, r.id as u32));
                 d
+            } else if matches!(r.ty, Array(_)) && !self.temp(r) {
+                let d = self.reg(r.ty);
+                self.emit(Op::Alias(d.id, r.id));
+                d
             } else {
                 r
             };
-            if let Val(_) = r.ty {
+            if matches!(r.ty, Val(_) | Array(_)) {
                 owned.push(r);
             }
             self.bind_local((p, r));
@@ -2222,6 +2409,7 @@ impl<'e> Compiler<'e> {
             snapshots: self.snapshots.len(),
             function,
         });
+        let frame_start = self.pc();
         self.calls = self.calls.max(self.inlines.len());
         let loops = std::mem::take(&mut self.loops);
         let value = self.value(body);
@@ -2237,6 +2425,18 @@ impl<'e> Compiler<'e> {
         for j in inline.returns {
             self.patch(j);
         }
+        let frame_end = self.pc();
+        if let Some((name, call_span)) = call_frame
+            && result.is_some()
+            && frame_start < frame_end
+        {
+            self.inline_frames.push(InlineFrame {
+                start: frame_start,
+                end: frame_end,
+                name,
+                call_span,
+            });
+        }
         // Another closure may be bound to the same name next time.
         if result.is_none() && closure {
             self.dynamic_reject = true;
@@ -2245,7 +2445,10 @@ impl<'e> Compiler<'e> {
         self.locals.truncate(barrier);
         let result = result?;
         for r in owned {
-            if r.id != result.id || !matches!(result.ty, Val(_)) {
+            let same_reg = r.id == result.id
+                && matches!(r.ty, Val(_)) == matches!(result.ty, Val(_))
+                && matches!(r.ty, Array(_)) == matches!(result.ty, Array(_));
+            if !same_reg {
                 self.release(r);
             }
         }
@@ -2301,6 +2504,8 @@ impl<'e> Compiler<'e> {
         }
         self.emit(match d.ty {
             Scalar(_) => Op::Copy(d.id, s.id),
+            Array(_) if d.id == s.id => return Some(()),
+            Array(_) if moves && self.temp(s) => Op::TakeArr(d.id, s.id),
             Array(_) => Op::Alias(d.id, s.id),
             Val(_) if d.id == s.id => return Some(()),
             Val(_) if moves && self.temp(s) => Op::TakeV(d.id as u32, s.id as u32),
@@ -2363,6 +2568,27 @@ impl<'e> Compiler<'e> {
             self.release(r);
         }
     }
+    /// Evaluate `value` for a binding of `name`. When the parser generated a
+    /// `mut` parameter/pattern rebind (`let mut x = x` with identical spans in
+    /// the same block), move the shadowed binding so its `Arc` stays unique.
+    fn bind_value(&mut self, name: &Name, value: &'e Expr) -> Option<Reg> {
+        if value.span == name.span
+            && let ExprKind::Var(v) = &value.kind
+            && v.text == name.text
+        {
+            let s = self.lookup(v)?;
+            if matches!(s.ty, Val(_) | Array(_)) && !self.is_borrowed(s) && !self.is_pending(s) {
+                let d = self.reg(s.ty);
+                self.emit(match s.ty {
+                    Val(_) => Op::TakeV(d.id as u32, s.id as u32),
+                    Array(_) => Op::TakeArr(d.id, s.id),
+                    _ => unreachable!(),
+                });
+                return Some(d);
+            }
+        }
+        self.snapshot(value)
+    }
     fn statement(&mut self, stmt: &'e Statement) -> Option<()> {
         match stmt {
             Statement::Let { name, value, .. } => {
@@ -2370,14 +2596,14 @@ impl<'e> Compiler<'e> {
                     let r = self.expr(value)?;
                     self.done(r);
                 } else {
-                    let r = self.snapshot(value)?;
+                    let r = self.bind_value(name, value)?;
                     self.bind_local((&name.text, r));
                 }
             }
             // A plain pattern, such as the binding of a `mut` parameter.
             Statement::Bind(pattern, _, value) => match &pattern.kind {
                 PatKind::Bind(name) => {
-                    let r = self.snapshot(value)?;
+                    let r = self.bind_value(name, value)?;
                     self.bind_local((&name.text, r));
                 }
                 PatKind::Wild => {
@@ -2479,7 +2705,7 @@ impl<'e> Compiler<'e> {
                     }
                     self.emit(Op::Store(d.id, i.id, value.id));
                 } else {
-                    self.assign(d, value)?;
+                    self.assign_move(d, value)?;
                 }
             }
             Statement::Discard(e) => self.statement_expr(e)?,
@@ -2818,12 +3044,21 @@ impl<'e> Compiler<'e> {
             }
             PatKind::Struct(_, fields, _) => {
                 for (name, part) in fields {
-                    if matches!(part.kind, PatKind::Wild) {
-                        continue;
+                    match &part.kind {
+                        PatKind::Wild => continue,
+                        PatKind::Bind(n) if n.text == "_" => continue,
+                        PatKind::Bind(n) => {
+                            let d = self.field(r, &name.text, Access::Copy)?;
+                            self.bind_local((&n.text, d));
+                        }
+                        _ => {
+                            let d = self.field(r, &name.text, Access::Copy)?;
+                            let key = (matches!(d.ty, Val(_)), d.id);
+                            self.temps.retain(|&t| t != key);
+                            self.val_pattern(part, d, next)?;
+                            self.release(d);
+                        }
                     }
-                    let d = self.field(r, &name.text, Access::Copy)?;
-                    self.temps.retain(|&t| t != d.id);
-                    self.val_pattern(part, d, next)?;
                 }
             }
             // Alternatives that bind nothing: the first that matches.
@@ -3201,11 +3436,88 @@ impl<'e> Compiler<'e> {
         body: &'e Expr,
         span: Span,
     ) -> Option<()> {
+        // `for c in s.chars()` walks a String's UTF-8 directly in registers (#268).
+        if let ExprKind::Method(s_expr, m, m_args) = &items.kind
+            && m.text == "chars"
+            && m_args.is_empty()
+            && !self.rewritten(items)
+            && !self.globals.identities.contains_key(&m.span)
+            && !self
+                .globals
+                .methods
+                .values()
+                .any(|ms| ms.contains_key("chars"))
+            && matches!(&p.kind, PatKind::Bind(_) | PatKind::Wild)
+        {
+            let s_reg = self.expr(s_expr)?;
+            if let Val(id) = s_reg.ty
+                && self.shapes[id as usize] == Shape::Str
+            {
+                let snap = if self.temp(s_reg) {
+                    let key = (matches!(s_reg.ty, Val(_)), s_reg.id);
+                    self.temps.retain(|&t| t != key);
+                    s_reg
+                } else {
+                    let d = self.reg(s_reg.ty);
+                    self.assign(d, s_reg)?;
+                    d
+                };
+                self.snapshots.push(snap);
+                let zero = self.constant(Int, 0);
+                let off = self.reg(Scalar(Int));
+                self.emit(Op::Copy(off.id, zero.id));
+                let ch = self.reg(Scalar(Kind::Char));
+                let start = self.pc();
+                let next_op = self.pc();
+                self.emit(Op::StrNextChar(
+                    ch.id as u32,
+                    off.id as u32,
+                    snap.id as u32,
+                    0,
+                ));
+                let depth = self.locals.len();
+                if let PatKind::Bind(n) = &p.kind {
+                    self.bind_local((&n.text, ch));
+                }
+                self.loops.push(LoopCtx {
+                    label: label.map(|l| l.text.clone()),
+                    local_depth: self.locals.len(),
+                    breaks: vec![],
+                    continues: vec![],
+                });
+                self.statement_expr(body)?;
+                while self.locals.len() > depth {
+                    let (_, r) = self.locals.pop().unwrap();
+                    self.release(r);
+                }
+                self.emit(Op::Jump(start, span));
+                let ctx = self.loops.pop().unwrap();
+                let end_pc = self.pc();
+                self.patch_to(next_op, end_pc);
+                for b in ctx.breaks {
+                    self.patch_to(b, end_pc);
+                }
+                for c_pc in ctx.continues {
+                    self.patch_to(c_pc, start);
+                }
+                self.snapshots.pop();
+                self.release(snap);
+                return Some(());
+            }
+            return self.type_reject();
+        }
         let xs = self.expr(items)?;
         let (snapshot, len) = match xs.ty {
             Array(_) => {
-                let d = self.reg(xs.ty);
-                self.emit(Op::Alias(d.id, xs.id));
+                let d = if self.temp(xs) {
+                    let key = (false, xs.id);
+                    self.temps.retain(|&t| t != key);
+                    xs
+                } else {
+                    let d = self.reg(xs.ty);
+                    self.emit(Op::Alias(d.id, xs.id));
+                    d
+                };
                 self.snapshots.push(d);
                 let len = self.reg(Scalar(Int));
                 self.emit(Op::Len(len.id, d.id));
@@ -3219,7 +3531,8 @@ impl<'e> Compiler<'e> {
             // The array value as the loop started (ADR 0236).
             Val(id) if matches!(self.shapes[id as usize], Shape::List(_)) => {
                 let d = if self.temp(xs) {
-                    self.temps.retain(|&t| t != xs.id);
+                    let key = (true, xs.id);
+                    self.temps.retain(|&t| t != key);
                     xs
                 } else {
                     let d = self.reg(xs.ty);
@@ -3318,7 +3631,10 @@ impl<'e> Compiler<'e> {
                     self.assign_move(d, r)?;
                 }
             }
-            self.locals.truncate(depth);
+            while self.locals.len() > depth {
+                let (_, r) = self.locals.pop().unwrap();
+                self.release(r);
+            }
             ends.push(self.pc());
             self.emit(Op::Jump(0, arm.body.span));
             for at in next {
@@ -3440,19 +3756,30 @@ impl<'e> Compiler<'e> {
                 if self.literals.contains_key(&e.span) {
                     return None;
                 }
+                if let Literal::String(text) = l {
+                    let ty = self.shape(Shape::Str);
+                    let r = self.reg(ty);
+                    self.frame.vals[r.id] = Value::Lit(Literal::String(text.clone()));
+                    self.borrow(r);
+                    return Some(r);
+                }
                 let (k, w) = Kind::scalar(&Value::Lit(l.clone()))?;
                 Some(self.constant(k, w))
             }
             Var(n) => {
                 let r = self.lookup(n)?;
                 // The last use of a local moves its value (ADR 0105).
-                if let Val(_) = r.ty
+                if matches!(r.ty, Val(_) | Type::Array(_))
                     && self.moves(n)
                     && !self.is_borrowed(r)
                     && !self.is_pending(r)
                 {
                     let d = self.fresh(r.ty);
-                    self.emit(Op::TakeV(d.id as u32, r.id as u32));
+                    self.emit(match r.ty {
+                        Val(_) => Op::TakeV(d.id as u32, r.id as u32),
+                        Type::Array(_) => Op::TakeArr(d.id, r.id),
+                        _ => unreachable!(),
+                    });
                     return Some(d);
                 }
                 Some(r)
@@ -3523,7 +3850,34 @@ impl<'e> Compiler<'e> {
                 Some(d)
             }
             If(c, yes, Some(no)) => {
+                let is_ret = |ex: &Expr| match &ex.kind {
+                    Return(_) => true,
+                    Block(stmts, Some(tail)) if stmts.is_empty() => matches!(tail.kind, Return(_)),
+                    _ => false,
+                };
                 let branch = self.condition(c)?;
+                if is_ret(no) {
+                    let a = self.expr(yes)?;
+                    let d = self.fresh(a.ty);
+                    self.assign_move(d, a)?;
+                    let j = self.pc();
+                    self.emit(Op::Jump(0, e.span));
+                    self.patch(branch);
+                    self.control(no)?;
+                    self.patch(j);
+                    return Some(d);
+                }
+                if is_ret(yes) {
+                    self.control(yes)?;
+                    let j = self.pc();
+                    self.emit(Op::Jump(0, e.span));
+                    self.patch(branch);
+                    let b = self.expr(no)?;
+                    let d = self.fresh(b.ty);
+                    self.assign_move(d, b)?;
+                    self.patch(j);
+                    return Some(d);
+                }
                 let a = self.expr(yes)?;
                 let mut d = self.fresh(a.ty);
                 self.assign_move(d, a)?;
@@ -3562,6 +3916,39 @@ impl<'e> Compiler<'e> {
                 let mut result = None;
                 self.arms(scrutinee, arms, Some(&mut result))?;
                 result
+            }
+            // `String.get(i).unwrap()` returns a Char directly (#268).
+            Method(x, n, args)
+                if args.is_empty()
+                    && n.text == "unwrap"
+                    && let Method(y, m, inner) = &x.kind
+                    && m.text == "get"
+                    && inner.len() == 1
+                    && !self.rewritten(x)
+                    && !self.globals.identities.contains_key(&n.span)
+                    && !self.globals.identities.contains_key(&m.span) =>
+            {
+                let mark = self.pending.len();
+                let s = self.expr(y)?;
+                if !matches!(s.ty, Val(id) if self.shapes[id as usize] == Shape::Str) {
+                    self.pending.truncate(mark);
+                    return self.type_reject();
+                }
+                self.hold(s);
+                let idx = self.expr(&inner[0])?;
+                self.pending.truncate(mark);
+                if idx.ty != Scalar(Int) {
+                    return self.type_reject();
+                }
+                let d = self.reg(Scalar(Kind::Char));
+                self.emit(Op::StrGetUnwrap(
+                    d.id as u32,
+                    s.id as u32,
+                    idx.id as u32,
+                    e.span,
+                ));
+                self.done(s);
+                Some(d)
             }
             // `F64.to_int()` is `None` out of the range of Int, where
             // `unwrap` traps.
@@ -3639,7 +4026,26 @@ impl<'e> Compiler<'e> {
                         self.uninlined = true;
                         return self.type_reject();
                     }
-                    return self.inline_body(Callee::Function(None, sig), regs);
+                    let frame_name = format!(
+                        "{}.{}",
+                        crate::types::display_name(&owner),
+                        crate::types::display_name(&sig.function.name.text)
+                    );
+                    return self.inline_body(
+                        Callee::Function(None, sig),
+                        regs,
+                        Some((frame_name, e.span)),
+                    );
+                }
+                Shape::Str if args.is_empty() && matches!(n.text.as_str(), "len" | "byte_len") => {
+                    let len = self.reg(Scalar(Int));
+                    self.emit(Op::StrLen(
+                        len.id as u32,
+                        receiver.id as u32,
+                        n.text == "byte_len",
+                    ));
+                    self.done(receiver);
+                    return Some(len);
                 }
                 Shape::List(_)
                     if args.is_empty() && matches!(n.text.as_str(), "len" | "is_empty") =>
@@ -3677,6 +4083,7 @@ impl<'e> Compiler<'e> {
             (Type::Array(_) | Type::EmptyArray, "len") => {
                 let d = self.reg(Scalar(Int));
                 self.emit(Op::Len(d.id, x.id));
+                self.done(x);
                 Some(d)
             }
             (Rows(_), "len") => {
@@ -3693,6 +4100,12 @@ impl<'e> Compiler<'e> {
             (Scalar(Kind::Char), "to_int") => {
                 let d = self.reg(Scalar(Int));
                 self.emit(Op::Copy(d.id, x.id));
+                Some(d)
+            }
+            (Scalar(Kind::Char), "to_string") => {
+                let ty = self.shape(Shape::Str);
+                let d = self.fresh(ty);
+                self.emit(Op::CharToStr(d.id as u32, x.id as u32));
                 Some(d)
             }
             (Scalar(Int), "abs") => {
@@ -3791,7 +4204,8 @@ impl<'e> Compiler<'e> {
         };
         let mut parts = Vec::with_capacity(regs.len());
         for r in regs {
-            parts.push((self.slot(r)?, self.temp(r)));
+            let take = self.temp(r);
+            parts.push((self.slot(r)?, take));
         }
         self.make(ty, Make::Variant(tag, parts), span)
     }
@@ -3817,7 +4231,8 @@ impl<'e> Compiler<'e> {
         for (_, e) in fields {
             let r = self.expr(e)?;
             self.hold(r);
-            parts.push((self.slot(r)?, self.temp(r)));
+            let take = self.temp(r);
+            parts.push((self.slot(r)?, take));
         }
         self.pending.truncate(mark);
         let ty = self.shape(Shape::Record(layout.name.as_str().to_owned()));
@@ -3836,6 +4251,17 @@ impl<'e> Compiler<'e> {
         Some(d)
     }
     fn binary(&mut self, op: &str, x: Reg, y: Reg, span: Span) -> Option<Reg> {
+        // String concatenation (`s + t`) (#268).
+        if let (Val(lx), Val(ry), "+") = (x.ty, y.ty, op)
+            && self.shapes[lx as usize] == Shape::Str
+            && self.shapes[ry as usize] == Shape::Str
+        {
+            let d = self.fresh(x.ty);
+            self.emit(Op::StrAdd(d.id as u32, x.id as u32, y.id as u32));
+            self.done(x);
+            self.done(y);
+            return Some(d);
+        }
         // Values compare as in the evaluator (ADR 0236).
         if let (Val(_), Val(_), "==" | "!=") = (x.ty, y.ty, op)
             && self.join(x.ty, y.ty).is_some()
@@ -3922,6 +4348,1013 @@ impl<'e> Compiler<'e> {
         self.emit(inst);
         Some(d)
     }
+}
+
+#[derive(Clone)]
+pub(super) struct FnTemplate {
+    code: Vec<Op>,
+    init_words: Vec<u64>,
+    num_arrays: usize,
+    num_rows: usize,
+    init_vals: Vec<Value>,
+    captures: Vec<(Source, Reg)>,
+    guards: Vec<(Vec<String>, Guard)>,
+    params: Vec<Reg>,
+    param_slots: Vec<Slot>,
+    ret: Reg,
+    ret_slot: Slot,
+    calls: usize,
+    recursive: bool,
+    shapes: Vec<Shape>,
+    tables: Tables,
+    mutates_arrays: bool,
+    mutates_vals: bool,
+    inline_frames: Vec<InlineFrame>,
+}
+
+pub(super) enum FnCacheEntry {
+    Reject,
+    Compiled(Vec<FnTemplate>, u8),
+}
+
+pub(super) type FnCache = HashMap<(usize, u8), FnCacheEntry>;
+
+/// Reusable register buffers for fast compiled callable invocations (#270).
+#[derive(Default)]
+pub(super) struct FnScratch {
+    words: Vec<u64>,
+    arrays: Vec<Option<Arc<Packed>>>,
+    rows: Vec<Option<RowsReg>>,
+    vals: Vec<Value>,
+}
+
+fn callee_key(fun: &Value, globals: &Globals, arity: usize) -> Option<(usize, u8)> {
+    let arity = u8::try_from(arity).ok()?;
+    match fun {
+        Value::Closure(c, ..) if !c.effects.async_callback && c.params.len() == arity as usize => {
+            Some((Arc::as_ptr(c) as usize, arity))
+        }
+        Value::NamedFn(name) if !globals.operations.contains_key(name) => {
+            let sig = globals.functions.get(name)?;
+            let f = sig.function;
+            if f.asynchronous
+                || f.generator
+                || f.extern_c
+                || f.ghost
+                || !f.requires.is_empty()
+                || !f.ensures.is_empty()
+                || f.decreases.is_some()
+                || f.params.len() != arity as usize
+            {
+                return None;
+            }
+            Some((std::ptr::from_ref(f) as usize, arity))
+        }
+        _ => None,
+    }
+}
+
+fn lookup_fn_capture<'a>(
+    root: Option<&'a HashMap<String, Value>>,
+    path: &[String],
+    name: &str,
+) -> Option<&'a Value> {
+    let mut caps = root?;
+    for step in path {
+        let Value::Closure(_, next, _) = caps.get(step)? else {
+            return None;
+        };
+        caps = next;
+    }
+    caps.get(name)
+}
+
+fn check_fn_guards(root: Option<&HashMap<String, Value>>, guards: &[(Vec<String>, Guard)]) -> bool {
+    for (path, guard) in guards {
+        if path.is_empty() {
+            continue;
+        }
+        let Some(first) = path.first() else {
+            return false;
+        };
+        let Some(mut cur) = root.and_then(|c| c.get(first)) else {
+            return false;
+        };
+        for step in &path[1..] {
+            let Value::Closure(_, next, _) = cur else {
+                return false;
+            };
+            let Some(v) = next.get(step) else {
+                return false;
+            };
+            cur = v;
+        }
+        match (cur, guard) {
+            (Value::Closure(c, ..), Guard::Closure(id)) if Arc::as_ptr(c) as usize == *id => {}
+            (Value::NamedFn(f), Guard::Named(name)) if f == name => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_fn_value(
+    value: &Value,
+    reg: Reg,
+    shapes: &[Shape],
+    globals: &Globals,
+    words: &mut [u64],
+    arrays: &mut [Option<Arc<Packed>>],
+    rows: &mut [Option<RowsReg>],
+    vals: &mut [Value],
+) -> bool {
+    match reg.ty {
+        Val(_) => {
+            if !fits(value, reg.ty, shapes, globals) {
+                return false;
+            }
+            vals[reg.id] = value.clone();
+            true
+        }
+        Scalar(k) => match Kind::scalar(value) {
+            Some((actual, w)) if actual == k => {
+                words[reg.id] = w;
+                true
+            }
+            _ => false,
+        },
+        Array(k) => match value {
+            Value::Array(Buffer::Packed(xs), 1) if xs.kind == k => {
+                arrays[reg.id] = Some(Arc::clone(xs));
+                true
+            }
+            Value::Array(Buffer::Values(vs), _) if vs.is_empty() => {
+                arrays[reg.id] = Some(Arc::new(Packed::empty(k)));
+                true
+            }
+            _ => false,
+        },
+        EmptyArray => matches!(value, Value::Array(Buffer::Values(vs), _) if vs.is_empty()),
+        Rows(k) => match value {
+            Value::Array(Buffer::Values(xs), 2) if matches!(kind_of(value), Some(Rows(ak)) if ak == k) =>
+            {
+                rows[reg.id] = Some((Arc::clone(xs), k));
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
+fn load_fn_captures(
+    tmpl: &FnTemplate,
+    root: Option<&HashMap<String, Value>>,
+    globals: &Globals,
+    words: &mut [u64],
+    arrays: &mut [Option<Arc<Packed>>],
+    rows: &mut [Option<RowsReg>],
+    vals: &mut [Value],
+) -> bool {
+    if !check_fn_guards(root, &tmpl.guards) {
+        return false;
+    }
+    for (source, reg) in &tmpl.captures {
+        let value = match source {
+            Source::Captured(path, name) => match lookup_fn_capture(root, path, name) {
+                Some(v) => v,
+                None => return false,
+            },
+            Source::Constant(_, value) => value,
+            Source::Local(..) | Source::Column(..) => return false,
+        };
+        if !store_fn_value(
+            value,
+            *reg,
+            &tmpl.shapes,
+            globals,
+            words,
+            arrays,
+            rows,
+            vals,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_fn_result(
+    reg: Reg,
+    words: &[u64],
+    arrays: &[Option<Arc<Packed>>],
+    vals: &[Value],
+) -> Value {
+    match reg.ty {
+        Scalar(k) => k.value(words[reg.id]),
+        Array(_) => match &arrays[reg.id] {
+            Some(xs) if !xs.data.is_empty() => Value::Array(Buffer::Packed(Arc::clone(xs)), 1),
+            _ => Value::Array(Buffer::Values(Arc::new(Vec::new())), 1),
+        },
+        EmptyArray => Value::Array(Buffer::Values(Arc::new(Vec::new())), 1),
+        Val(_) => vals[reg.id].clone(),
+        Rows(_) => unreachable!("checked callable result"),
+    }
+}
+
+fn compile_callable(
+    fun: &Value,
+    sample_args: &[Value],
+    globals: &Globals,
+    constants: &mut crate::types::SpanMap<Value>,
+) -> Result<FnTemplate, bool> {
+    stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || {
+        compile_callable_inner(fun, sample_args, globals, constants)
+    })
+}
+
+fn compile_callable_inner(
+    fun: &Value,
+    sample_args: &[Value],
+    globals: &Globals,
+    constants: &mut crate::types::SpanMap<Value>,
+) -> Result<FnTemplate, bool> {
+    if crate::autodiff::active() {
+        return Err(true);
+    }
+    let (callee, sig_opt) = match fun {
+        Value::Closure(c, caps, _)
+            if !c.effects.async_callback && c.params.len() == sample_args.len() =>
+        {
+            (Callee::Closure(vec![], c, caps), None)
+        }
+        Value::NamedFn(name) if !globals.operations.contains_key(name) => {
+            let Some(sig) = globals.functions.get(name) else {
+                return Err(false);
+            };
+            let f = sig.function;
+            if f.asynchronous
+                || f.generator
+                || f.extern_c
+                || f.ghost
+                || !f.requires.is_empty()
+                || !f.ensures.is_empty()
+                || f.decreases.is_some()
+                || f.params.len() != sample_args.len()
+            {
+                return Err(false);
+            }
+            (Callee::Function(None, sig), Some(sig))
+        }
+        _ => return Err(false),
+    };
+    let empty_env: Env = Vec::new();
+    let mut compiler = Compiler {
+        env: &empty_env,
+        globals,
+        literals: &globals.literals,
+        constant_arrays: &globals.constant_arrays,
+        constants,
+        functions: true,
+        locals: vec![],
+        captures: vec![],
+        guards: vec![],
+        unbound: vec![],
+        returns: vec![],
+        snapshots: vec![],
+        inlines: vec![],
+        calls: 0,
+        borrowed: vec![],
+        loops: vec![],
+        frame: Frame::default(),
+        dynamic_reject: false,
+        uninlined: false,
+        shapes: vec![Shape::Never],
+        tables: Tables::default(),
+        temps: vec![],
+        whole: vec![],
+        self_fn: None,
+        inline_frames: vec![],
+        conflicts: vec![],
+        pending: vec![],
+    };
+    let mut params = Vec::with_capacity(sample_args.len());
+    for (idx, arg) in sample_args.iter().enumerate() {
+        let declared = sig_opt
+            .and_then(|s| s.params.get(idx))
+            .and_then(|t| compiler.ty_type(t));
+        let ty = match declared {
+            Some(ty) if fits(arg, ty, &compiler.shapes, globals) => ty,
+            _ => match compiler.type_of(arg) {
+                Some(ty) => ty,
+                None => return Err(true),
+            },
+        };
+        if matches!(ty, EmptyArray | Rows(_)) {
+            return Err(true);
+        }
+        params.push(compiler.fresh(ty));
+    }
+    if let Some(sig) = sig_opt
+        && let Some(ret_ty) = compiler.ty_type(&sig.result)
+        && !matches!(ret_ty, EmptyArray | Rows(_))
+    {
+        let param_tys: Vec<Type> = params.iter().map(|r| r.ty).collect();
+        compiler.self_fn = Some((std::ptr::from_ref(sig.function) as usize, param_tys, ret_ty));
+    }
+    let Some(ret) = compiler.inline_body(callee, params.clone(), None) else {
+        return Err(compiler.dynamic_reject);
+    };
+    if !compiler.returns.is_empty()
+        || !compiler.unbound.is_empty()
+        || matches!(ret.ty, Rows(_))
+        || compiler
+            .captures
+            .iter()
+            .any(|(s, _)| !matches!(s, Source::Captured(..) | Source::Constant(..)))
+    {
+        return Err(false);
+    }
+    let Some(param_slots) = params
+        .iter()
+        .map(|&r| compiler.slot(r))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Err(false);
+    };
+    let Some(ret_slot) = compiler.slot(ret) else {
+        return Err(false);
+    };
+    let recursive = !compiler.tables.calls.is_empty();
+    let mutates_arrays = recursive
+        || compiler.frame.code.iter().any(|op| {
+            matches!(
+                op,
+                Op::Store(..)
+                    | Op::Push(..)
+                    | Op::Alias(..)
+                    | Op::TakeArr(..)
+                    | Op::Release(..)
+                    | Op::Row(..)
+            )
+        });
+    let mutates_vals = recursive
+        || compiler.frame.code.iter().any(|op| {
+            matches!(
+                op,
+                Op::CopyV(..)
+                    | Op::TakeV(..)
+                    | Op::ReleaseV(..)
+                    | Op::LoadV(Slot::Val(_), ..)
+                    | Op::LoadField(Slot::Val(_), ..)
+                    | Op::StoreV(..)
+                    | Op::PushV(..)
+                    | Op::Field(Slot::Val(_), ..)
+                    | Op::SetField(..)
+                    | Op::ReadPlace(Slot::Val(_), ..)
+                    | Op::WritePlace(..)
+                    | Op::PushPlace(..)
+                    | Op::Make(..)
+                    | Op::Payload(Slot::Val(_), ..)
+                    | Op::StrAdd(..)
+                    | Op::CharToStr(..)
+            )
+        });
+    Ok(FnTemplate {
+        code: compiler.frame.code,
+        init_words: compiler.frame.words,
+        num_arrays: compiler.frame.arrays.len(),
+        num_rows: compiler.frame.rows.len(),
+        init_vals: compiler.frame.vals,
+        captures: compiler.captures,
+        guards: compiler.guards,
+        params,
+        param_slots,
+        ret,
+        ret_slot,
+        calls: compiler.calls,
+        recursive,
+        shapes: compiler.shapes,
+        tables: compiler.tables,
+        mutates_arrays,
+        mutates_vals,
+        inline_frames: compiler.inline_frames,
+    })
+}
+
+fn find_or_compile_fn<'c>(
+    fun: &Value,
+    sample_args: &[Value],
+    globals: &Globals,
+    constants: &mut crate::types::SpanMap<Value>,
+    cache: &'c mut FnCache,
+    depth: usize,
+) -> Option<&'c FnTemplate> {
+    let key = callee_key(fun, globals, sample_args.len())?;
+    let root_caps = match fun {
+        Value::Closure(_, caps, _) => Some(caps.as_ref()),
+        _ => None,
+    };
+    let matches_tmpl = |tmpl: &FnTemplate| -> bool {
+        if depth + 1 + tmpl.calls > MAX_DEPTH {
+            return false;
+        }
+        if !tmpl.init_vals.is_empty() && crate::autodiff::active() {
+            return false;
+        }
+        if !check_fn_guards(root_caps, &tmpl.guards) {
+            return false;
+        }
+        tmpl.params
+            .iter()
+            .zip(sample_args)
+            .all(|(reg, arg)| fits(arg, reg.ty, &tmpl.shapes, globals))
+    };
+    if let Some(entry) = cache.get(&key) {
+        match entry {
+            FnCacheEntry::Reject => return None,
+            FnCacheEntry::Compiled(tmpls, failures) => {
+                if let Some(pos) = tmpls.iter().position(matches_tmpl) {
+                    return match cache.get(&key) {
+                        Some(FnCacheEntry::Compiled(tmpls, _)) => Some(&tmpls[pos]),
+                        _ => unreachable!(),
+                    };
+                }
+                if *failures >= 4
+                    || tmpls.len() >= 4
+                    || tmpls.iter().all(|t| depth + 1 + t.calls > MAX_DEPTH)
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    match compile_callable(fun, sample_args, globals, constants) {
+        Ok(tmpl) => {
+            let ok = matches_tmpl(&tmpl);
+            let entry = cache
+                .entry(key)
+                .or_insert_with(|| FnCacheEntry::Compiled(Vec::new(), 0));
+            let FnCacheEntry::Compiled(tmpls, _) = entry else {
+                return None;
+            };
+            if ok {
+                tmpls.push(tmpl);
+                tmpls.last()
+            } else {
+                None
+            }
+        }
+        Err(dynamic) => {
+            match cache.get_mut(&key) {
+                Some(FnCacheEntry::Compiled(_, failures)) => {
+                    *failures = failures.saturating_add(1);
+                }
+                _ if !dynamic => {
+                    cache.insert(key, FnCacheEntry::Reject);
+                }
+                _ => {
+                    cache.insert(key, FnCacheEntry::Compiled(Vec::new(), 1));
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Fast compiled `Array.sort_by` in the interpreter (#270): compiles the
+/// comparator once into register ops and runs directly on packed words or
+/// borrowed array values without `Env` or `Vec<Value>` allocation per compare.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sort_by_compiled(
+    xs: &Buffer,
+    cmp: &Value,
+    globals: &Globals,
+    constants: &mut crate::types::SpanMap<Value>,
+    cache: &mut Cache,
+    depth: usize,
+    poll: Poll,
+    span: Span,
+) -> Option<Fallible<Value>> {
+    if crate::autodiff::active() || xs.len() <= 1 {
+        return None;
+    }
+    let cache = &mut cache.fns;
+    let root_caps = match cmp {
+        Value::Closure(_, caps, _) => Some(caps.as_ref()),
+        _ => None,
+    };
+    match xs {
+        Buffer::Packed(p) => {
+            let sample = p.kind.value(p.data[0]);
+            let sample_args = [sample.clone(), sample];
+            let tmpl = find_or_compile_fn(cmp, &sample_args, globals, constants, cache, depth)?;
+            if tmpl.recursive
+                || tmpl.params.len() != 2
+                || tmpl.params[0].ty != Scalar(p.kind)
+                || tmpl.params[1].ty != Scalar(p.kind)
+                || tmpl.ret.ty != Scalar(Int)
+            {
+                return None;
+            }
+            let mut base_words = tmpl.init_words.clone();
+            let mut base_arrays: Vec<Option<Arc<Packed>>> = vec![None; tmpl.num_arrays];
+            let mut rows: Vec<Option<RowsReg>> = vec![None; tmpl.num_rows];
+            let mut base_vals = tmpl.init_vals.clone();
+            if !load_fn_captures(
+                tmpl,
+                root_caps,
+                globals,
+                &mut base_words,
+                &mut base_arrays,
+                &mut rows,
+                &mut base_vals,
+            ) {
+                return None;
+            }
+            let mut words = base_words.clone();
+            let mut arrays = base_arrays.clone();
+            let mut vals = base_vals.clone();
+            let p0 = tmpl.params[0].id;
+            let p1 = tmpl.params[1].id;
+            let ret_id = tmpl.ret.id;
+            let slice = &p.data;
+            let order = match crate::operations::sort_indices(slice.len(), |a, b| {
+                words.copy_from_slice(&base_words);
+                words[p0] = slice[a];
+                words[p1] = slice[b];
+                if tmpl.mutates_arrays {
+                    arrays.clone_from(&base_arrays);
+                }
+                if tmpl.mutates_vals {
+                    vals.clone_from(&base_vals);
+                }
+                execute_ops(
+                    &tmpl.code,
+                    &mut words,
+                    &mut arrays,
+                    &rows,
+                    &mut vals,
+                    &tmpl.tables,
+                    poll,
+                )?;
+                Ok(words[ret_id] as i64)
+            }) {
+                Ok(order) => order,
+                Err(_) if tmpl.calls > 1 => return None,
+                Err(err) => return Some(Err(err)),
+            };
+            let mut out = Vec::with_capacity(order.len());
+            for i in order {
+                out.push(slice[i]);
+            }
+            Some(Ok(Value::Array(Buffer::packed(p.kind, out), 1)))
+        }
+        Buffer::Values(vs) => {
+            let sample_args = [vs[0].clone(), vs[0].clone()];
+            let tmpl = find_or_compile_fn(cmp, &sample_args, globals, constants, cache, depth)?;
+            if tmpl.recursive
+                || tmpl.params.len() != 2
+                || tmpl.params[0].ty != tmpl.params[1].ty
+                || tmpl.ret.ty != Scalar(Int)
+                || !elements_fit(vs, tmpl.params[0].ty, &tmpl.shapes, globals)
+            {
+                return None;
+            }
+            let mut base_words = tmpl.init_words.clone();
+            let mut base_arrays: Vec<Option<Arc<Packed>>> = vec![None; tmpl.num_arrays];
+            let mut rows: Vec<Option<RowsReg>> = vec![None; tmpl.num_rows];
+            let mut base_vals = tmpl.init_vals.clone();
+            if !load_fn_captures(
+                tmpl,
+                root_caps,
+                globals,
+                &mut base_words,
+                &mut base_arrays,
+                &mut rows,
+                &mut base_vals,
+            ) {
+                return None;
+            }
+            let mut words = base_words.clone();
+            let mut arrays = base_arrays.clone();
+            let mut vals = base_vals.clone();
+            let p0 = tmpl.params[0];
+            let p1 = tmpl.params[1];
+            let ret_id = tmpl.ret.id;
+            let order = match crate::operations::sort_indices(vs.len(), |a, b| {
+                words.copy_from_slice(&base_words);
+                if tmpl.mutates_arrays {
+                    arrays.clone_from(&base_arrays);
+                }
+                if tmpl.mutates_vals {
+                    vals.clone_from(&base_vals);
+                }
+                let ok0 = store_fn_value(
+                    &vs[a],
+                    p0,
+                    &tmpl.shapes,
+                    globals,
+                    &mut words,
+                    &mut arrays,
+                    &mut rows,
+                    &mut vals,
+                );
+                let ok1 = store_fn_value(
+                    &vs[b],
+                    p1,
+                    &tmpl.shapes,
+                    globals,
+                    &mut words,
+                    &mut arrays,
+                    &mut rows,
+                    &mut vals,
+                );
+                debug_assert!(ok0 && ok1);
+                execute_ops(
+                    &tmpl.code,
+                    &mut words,
+                    &mut arrays,
+                    &rows,
+                    &mut vals,
+                    &tmpl.tables,
+                    poll,
+                )?;
+                Ok(words[ret_id] as i64)
+            }) {
+                Ok(order) => order,
+                Err(_) if tmpl.calls > 1 => return None,
+                Err(err) => return Some(Err(err)),
+            };
+            let out: Vec<Value> = order.into_iter().map(|i| vs[i].clone()).collect();
+            Some(Value::array(out, span))
+        }
+    }
+}
+
+/// Append inlined callee frames enclosing `fault_pc` (outermost to innermost)
+/// onto `extra_frames` for exact stack backtraces on traps (#268).
+fn push_inline_frames(tmpl: &FnTemplate, fault_pc: usize, extra_frames: &mut Vec<(String, Span)>) {
+    // Inner calls finish first and are pushed earlier, so reverse iteration
+    // yields outermost-to-innermost order matching `Vm::call_stack`.
+    for frame in tmpl.inline_frames.iter().rev() {
+        if frame.start <= fault_pc && fault_pc < frame.end {
+            extra_frames.push((frame.name.clone(), frame.call_span));
+        }
+    }
+}
+
+/// Execute a self-recursive compiled `FnTemplate` using an explicit pooled
+/// register-frame stack (`Op::CallSelf`), avoiding Rust stack growth, `Env`
+/// allocation, and AST tree-walking (#268).
+#[allow(clippy::too_many_arguments)]
+fn execute_ops_recursive(
+    tmpl: &FnTemplate,
+    base_words: &[u64],
+    base_arrays: &[Option<Arc<Packed>>],
+    rows: &[Option<RowsReg>],
+    base_vals: &[Value],
+    mut words: Vec<u64>,
+    mut arrays: Vec<Option<Arc<Packed>>>,
+    mut vals: Vec<Value>,
+    depth: usize,
+    fn_name: &str,
+    fn_span: Span,
+    poll: Poll,
+    extra_frames: &mut Vec<(String, Span)>,
+) -> Fallible<Value> {
+    struct SavedFrame {
+        pc: usize,
+        ret: Slot,
+        call_pc: usize,
+        call_span: Span,
+        words: Vec<u64>,
+        arrays: Vec<Option<Arc<Packed>>>,
+        vals: Vec<Value>,
+    }
+    type FrameBuffers = (Vec<u64>, Vec<Option<Arc<Packed>>>, Vec<Value>);
+    let mut stack: Vec<SavedFrame> = Vec::with_capacity(32);
+    let mut pool: Vec<FrameBuffers> = Vec::with_capacity(32);
+    let mut arg_buf: Vec<Value> = Vec::with_capacity(tmpl.param_slots.len());
+    let mut pc = 0usize;
+    let mut cur_depth = depth + 1;
+    let mut call_polls = 0u8;
+    let push_stack_frames = |stack: &[SavedFrame], out: &mut Vec<(String, Span)>| {
+        for saved in stack {
+            push_inline_frames(tmpl, saved.call_pc, out);
+            out.push((fn_name.to_owned(), saved.call_span));
+        }
+    };
+    loop {
+        let step = match execute_ops_from(
+            &tmpl.code,
+            &mut pc,
+            &mut words,
+            &mut arrays,
+            rows,
+            &mut vals,
+            &tmpl.tables,
+            poll,
+        ) {
+            Ok(step) => step,
+            Err(err) => {
+                push_stack_frames(&stack, extra_frames);
+                push_inline_frames(tmpl, pc.saturating_sub(1), extra_frames);
+                return Err(err);
+            }
+        };
+        match step {
+            StepExit::Done => {
+                let result = get(&words, &mut arrays, &mut vals, tmpl.ret_slot, true);
+                let Some(caller) = stack.pop() else {
+                    return Ok(result);
+                };
+                arrays.clear();
+                vals.clear();
+                if pool.len() < 64 {
+                    pool.push((words, arrays, vals));
+                }
+                words = caller.words;
+                arrays = caller.arrays;
+                vals = caller.vals;
+                put(&mut words, &mut arrays, &mut vals, caller.ret, result);
+                pc = caller.pc;
+                cur_depth -= 1;
+            }
+            StepExit::CallSelf(site_idx, resume_pc, span) => {
+                let call_pc = resume_pc.saturating_sub(1);
+                call_polls = call_polls.wrapping_add(1);
+                if call_polls == 0
+                    && let Some(check) = poll
+                    && let Err(err) = check(span)
+                {
+                    push_stack_frames(&stack, extra_frames);
+                    push_inline_frames(tmpl, call_pc, extra_frames);
+                    return Err(err);
+                }
+                if cur_depth + tmpl.calls.saturating_sub(1) >= MAX_DEPTH {
+                    push_stack_frames(&stack, extra_frames);
+                    push_inline_frames(tmpl, call_pc, extra_frames);
+                    extra_frames.push((fn_name.to_owned(), span));
+                    return Err(Diagnostic::new(
+                        "SHK-R005",
+                        fn_span,
+                        "call depth limit exceeded",
+                    ));
+                }
+                let site = &tmpl.tables.calls[site_idx as usize];
+                arg_buf.clear();
+                for &(slot, take) in &site.args {
+                    arg_buf.push(get(&words, &mut arrays, &mut vals, slot, take));
+                }
+                let (mut next_w, mut next_a, mut next_v) = pool.pop().unwrap_or_else(|| {
+                    (
+                        Vec::with_capacity(base_words.len()),
+                        Vec::with_capacity(base_arrays.len()),
+                        Vec::with_capacity(base_vals.len()),
+                    )
+                });
+                next_w.clear();
+                next_w.extend_from_slice(base_words);
+                next_a.clear();
+                next_a.extend(base_arrays.iter().cloned());
+                next_v.clear();
+                next_v.extend(base_vals.iter().cloned());
+                for (val, &dst) in arg_buf.drain(..).zip(&tmpl.param_slots) {
+                    put(&mut next_w, &mut next_a, &mut next_v, dst, val);
+                }
+                stack.push(SavedFrame {
+                    pc: resume_pc,
+                    ret: site.ret,
+                    call_pc,
+                    call_span: span,
+                    words,
+                    arrays,
+                    vals,
+                });
+                words = next_w;
+                arrays = next_a;
+                vals = next_v;
+                pc = 0;
+                cur_depth += 1;
+            }
+            StepExit::Return(_) => unreachable!("FnTemplate lowers returns to jumps"),
+        }
+    }
+}
+
+/// Fast compiled invocation of a synchronous top-level function (including
+/// self-recursive functions via `Op::CallSelf`) for `Vm::invoke_at` (#268).
+/// Moves `args` into the compiled frame only when a template matches.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn invoke_compiled(
+    f: &shiki_syntax::Function,
+    args: &mut Vec<Value>,
+    globals: &Globals,
+    constants: &mut crate::types::SpanMap<Value>,
+    cache: &mut Cache,
+    depth: usize,
+    poll: Poll,
+    extra_frames: &mut Vec<(String, Span)>,
+) -> Option<Fallible<Value>> {
+    if crate::autodiff::active()
+        || f.asynchronous
+        || f.generator
+        || f.extern_c
+        || f.ghost
+        || !f.requires.is_empty()
+        || !f.ensures.is_empty()
+        || f.decreases.is_some()
+        || f.name.text == "main"
+        || f.name.text.ends_with("::main")
+        || f.params.len() != args.len()
+        || !globals.functions.contains_key(&f.name.text)
+    {
+        return None;
+    }
+    let key = (
+        std::ptr::from_ref(f) as usize,
+        u8::try_from(args.len()).ok()?,
+    );
+    if matches!(cache.fns.get(&key), Some(FnCacheEntry::Reject)) {
+        return None;
+    }
+    let fun = Value::NamedFn(f.name.text.clone());
+    let tmpl = find_or_compile_fn(&fun, args, globals, constants, &mut cache.fns, depth)?;
+    if tmpl.recursive {
+        let mut base_words = tmpl.init_words.clone();
+        let mut base_arrays: Vec<Option<Arc<Packed>>> = vec![None; tmpl.num_arrays];
+        let mut rows: Vec<Option<RowsReg>> = vec![None; tmpl.num_rows];
+        let mut base_vals = tmpl.init_vals.clone();
+        if !load_fn_captures(
+            tmpl,
+            None,
+            globals,
+            &mut base_words,
+            &mut base_arrays,
+            &mut rows,
+            &mut base_vals,
+        ) {
+            return None;
+        }
+        let mut words = base_words.clone();
+        let mut arrays = base_arrays.clone();
+        let mut vals = base_vals.clone();
+        for (arg, &dst) in args.drain(..).zip(&tmpl.param_slots) {
+            put(&mut words, &mut arrays, &mut vals, dst, arg);
+        }
+        let display_name = crate::types::display_name(&f.name.text);
+        return Some(execute_ops_recursive(
+            tmpl,
+            &base_words,
+            &base_arrays,
+            &rows,
+            &base_vals,
+            words,
+            arrays,
+            vals,
+            depth,
+            &display_name,
+            f.name.span,
+            poll,
+            extra_frames,
+        ));
+    }
+    let scratch = &mut cache.scratch;
+    scratch.words.clear();
+    scratch.words.extend_from_slice(&tmpl.init_words);
+    scratch.arrays.clear();
+    scratch.arrays.resize(tmpl.num_arrays, None);
+    scratch.rows.clear();
+    scratch.rows.resize(tmpl.num_rows, None);
+    scratch.vals.clear();
+    scratch.vals.extend_from_slice(&tmpl.init_vals);
+    if !load_fn_captures(
+        tmpl,
+        None,
+        globals,
+        &mut scratch.words,
+        &mut scratch.arrays,
+        &mut scratch.rows,
+        &mut scratch.vals,
+    ) {
+        return None;
+    }
+    for (arg, &dst) in args.drain(..).zip(&tmpl.param_slots) {
+        put(
+            &mut scratch.words,
+            &mut scratch.arrays,
+            &mut scratch.vals,
+            dst,
+            arg,
+        );
+    }
+    let mut pc = 0usize;
+    let res = execute_ops_from(
+        &tmpl.code,
+        &mut pc,
+        &mut scratch.words,
+        &mut scratch.arrays,
+        &scratch.rows,
+        &mut scratch.vals,
+        &tmpl.tables,
+        poll,
+    );
+    let out = match res {
+        Ok(_) => Ok(get(
+            &scratch.words,
+            &mut scratch.arrays,
+            &mut scratch.vals,
+            tmpl.ret_slot,
+            true,
+        )),
+        Err(err) => {
+            push_inline_frames(tmpl, pc.saturating_sub(1), extra_frames);
+            Err(err)
+        }
+    };
+    scratch.arrays.clear();
+    scratch.rows.clear();
+    scratch.vals.clear();
+    Some(out)
+}
+
+/// Fast compiled invocation of a closure or pure function for `Vm::apply`
+/// (speeds up `chars().map(..)`, `sort_by_key`, `filter`, `retain`, etc., #270).
+pub(super) fn apply_compiled(
+    fun: &Value,
+    args: &[Value],
+    globals: &Globals,
+    constants: &mut crate::types::SpanMap<Value>,
+    cache: &mut Cache,
+    depth: usize,
+    poll: Poll,
+) -> Option<Fallible<Value>> {
+    if crate::autodiff::active() {
+        return None;
+    }
+    let tmpl = find_or_compile_fn(fun, args, globals, constants, &mut cache.fns, depth)?;
+    if tmpl.recursive {
+        return None;
+    }
+    let scratch = &mut cache.scratch;
+    let root_caps = match fun {
+        Value::Closure(_, caps, _) => Some(caps.as_ref()),
+        _ => None,
+    };
+    scratch.words.clear();
+    scratch.words.extend_from_slice(&tmpl.init_words);
+    scratch.arrays.clear();
+    scratch.arrays.resize(tmpl.num_arrays, None);
+    scratch.rows.clear();
+    scratch.rows.resize(tmpl.num_rows, None);
+    scratch.vals.clear();
+    scratch.vals.extend_from_slice(&tmpl.init_vals);
+    if !load_fn_captures(
+        tmpl,
+        root_caps,
+        globals,
+        &mut scratch.words,
+        &mut scratch.arrays,
+        &mut scratch.rows,
+        &mut scratch.vals,
+    ) {
+        return None;
+    }
+    for (arg, &reg) in args.iter().zip(&tmpl.params) {
+        if !store_fn_value(
+            arg,
+            reg,
+            &tmpl.shapes,
+            globals,
+            &mut scratch.words,
+            &mut scratch.arrays,
+            &mut scratch.rows,
+            &mut scratch.vals,
+        ) {
+            return None;
+        }
+    }
+    let res = execute_ops(
+        &tmpl.code,
+        &mut scratch.words,
+        &mut scratch.arrays,
+        &scratch.rows,
+        &mut scratch.vals,
+        &tmpl.tables,
+        poll,
+    );
+    if res.is_err() && tmpl.calls > 1 {
+        scratch.arrays.clear();
+        scratch.rows.clear();
+        scratch.vals.clear();
+        return None;
+    }
+    let out = res.map(|_| read_fn_result(tmpl.ret, &scratch.words, &scratch.arrays, &scratch.vals));
+    scratch.arrays.clear();
+    scratch.rows.clear();
+    scratch.vals.clear();
+    Some(out)
 }
 
 #[cfg(test)]
@@ -4333,7 +5766,8 @@ fn search(xs: Array[Int], t: Int) -> (Int, Array[Int]) {
   }
   (-1, seen)
 }
-fn nested(n: Int) -> Int {
+fn nested(n: Int) -> Int effects { Console } {
+  if false { println(0) }
   let mut k = 0
   while true {
     for j in 0..<n {

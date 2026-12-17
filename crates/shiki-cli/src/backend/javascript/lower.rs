@@ -1230,6 +1230,57 @@ impl Lower<'_> {
         ok.then_some((method.text.as_str(), args.as_slice()))
     }
 
+    /// `x.f = x.f.push(e)` (and nested field chains) on a `let mut` local,
+    /// which `ownedPlaceMethod` performs in place without sharing the field
+    /// when the local owns its container and field (#272).
+    fn place_update<'e>(
+        &self,
+        n: &Name,
+        path: &'e [Place],
+        e: &'e Expr,
+    ) -> Option<(Vec<&'e str>, &'e str, &'e [Expr])> {
+        if path.is_empty() {
+            return None;
+        }
+        let ExprKind::Method(base, method, args) = &e.kind else {
+            return None;
+        };
+        if self.checked.rewrite(e).is_some()
+            || !self.owned.contains(self.locals.get(&n.text)?)
+            || args.iter().any(|a| mentions(a, &n.text) > 0)
+        {
+            return None;
+        }
+        let mut fields = Vec::with_capacity(path.len());
+        for step in path {
+            let Place::Field(f) = step else {
+                return None;
+            };
+            fields.push(f.text.as_str());
+        }
+        let mut cur = base.as_ref();
+        for &expected in fields.iter().rev() {
+            if self.checked.rewrite(cur).is_some() {
+                return None;
+            }
+            let ExprKind::Field(parent, f) = &cur.kind else {
+                return None;
+            };
+            if f.text != expected || matches!(self.checked.type_at(parent.span), Some(Ty::Soa(_))) {
+                return None;
+            }
+            cur = parent;
+        }
+        let ExprKind::Var(v) = &cur.kind else {
+            return None;
+        };
+        if v.text != n.text {
+            return None;
+        }
+        let ok = in_place(self.checked.type_at(base.span)?, &method.text, args.len());
+        ok.then_some((fields, method.text.as_str(), args.as_slice()))
+    }
+
     /// Registers `callback`, the function argument of a builtin `fold` or
     /// of `Cell.update`, as a consumer of its first parameter when it is a
     /// closure literal whose every use of that parameter is in tail
@@ -1932,6 +1983,23 @@ impl Lower<'_> {
                     n.span,
                     format!(
                         "{id} = ownedMethod($ctx, {id}, {}, [{args}], {});",
+                        quote(method),
+                        site(e.span)
+                    ),
+                );
+            }
+            Statement::Assign(n, path, op, e)
+                if op == "="
+                    && let Some((fields, method, args)) = self.place_update(n, path, e) =>
+            {
+                let id = self.locals[&n.text].clone();
+                let args = self.args(args)?;
+                let steps: Vec<String> = fields.into_iter().map(quote).collect();
+                self.module.line(
+                    n.span,
+                    format!(
+                        "{id} = ownedPlaceMethod($ctx, {id}, [{}], {}, [{args}], {});",
+                        steps.join(", "),
                         quote(method),
                         site(e.span)
                     ),

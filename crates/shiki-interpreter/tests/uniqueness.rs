@@ -1161,3 +1161,87 @@ fn main() effects { Console } {\n  let mut p = H { xs: [1, 2], n: 0 }\n  let ys 
     assert_eq!(argument.len(), 1, "{notes:?}");
     assert_eq!(argument[0].0, 3, "{notes:?}");
 }
+
+#[test]
+fn copy_report_tracks_tuple_return_elements_separately() {
+    // Issue #271: a recursive function returning `(arr, scratch)` must not
+    // taint the fresh `scratch` element with a shared `arr` argument.
+    let src = r#"
+fn step(mut arr: Array[Int], mut scratch: Array[Int], d: Int) -> (Array[Int], Array[Int]) {
+  if d == 0 {
+    return (arr, scratch)
+  }
+  let (a1, s1) = step(arr, scratch, d - 1)
+  let (a2, s2) = step(a1, s1, d - 1)
+  merge_two(a2, s2)
+}
+
+fn merge_two(mut arr: Array[Int], mut scratch: Array[Int]) -> (Array[Int], Array[Int]) {
+  scratch[0] = arr[0]
+  arr[0] = scratch[0] + 1
+  (arr, scratch)
+}
+
+fn main() effects { Console } {
+  let data = [1, 2]
+  let (sorted, _) = step(data, Array.filled(2, 0), 1)
+  println((data, sorted))
+}
+"#;
+    assert_eq!(run(src), "([1, 2], [2, 2])\n");
+    let notes = copies(src);
+    // `arr[0] = ...` (line 13) copies because `data` is read again on line 20;
+    // `scratch[0] = ...` (line 12) does NOT copy because `scratch` is freshly created.
+    assert!(
+        notes.iter().all(|(line, _, _)| *line != 12),
+        "false positive on fresh scratch tuple element: {notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|(line, _, kind)| *line == 13 && *kind == "argument"),
+        "expected true positive on shared arr element: {notes:?}"
+    );
+
+    // Same shared argument returned in both tuple elements keeps both elements shared.
+    let same_src = r#"
+fn dup(xs: Array[Int]) -> (Array[Int], Array[Int]) { (xs, xs) }
+
+fn main() effects { Console } {
+  let a = [1, 2]
+  let (mut b, mut c) = dup(a)
+  b[0] = 9
+  c[0] = 8
+  println((a, b, c))
+}
+"#;
+    assert_eq!(run(same_src), "([1, 2], [9, 2], [8, 2])\n");
+    let same_notes = copies(same_src);
+    assert_eq!(
+        same_notes.len(),
+        2,
+        "expected copy notes on both tuple elements sharing `a`: {same_notes:?}"
+    );
+
+    // Storage reached through a closure captured inside a tuple-returning
+    // function is still reported as shared (ADR 0242).
+    let closure_src = r#"
+fn via_closure(p: Array[Int]) -> (Array[Int], Int) {
+  let f = fn() -> Array[Int] { p }
+  (f(), 0)
+}
+
+fn main() effects { Console } {
+  let a = [1, 2]
+  let (b, _) = via_closure(a)
+  let mut c = b
+  c[0] = 9
+  println((a, c))
+}
+"#;
+    assert_eq!(run(closure_src), "([1, 2], [9, 2])\n");
+    assert!(
+        !copies(closure_src).is_empty(),
+        "expected copy note when closure captures parameter into tuple return"
+    );
+}

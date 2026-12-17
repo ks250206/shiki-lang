@@ -322,9 +322,10 @@ pub fn fetch_runtime() -> Fallible<()> {
 }
 
 /// The optimization of a program's own part that links the runtime
-/// library. Level 1 keeps the scalar loops of ADR 0231 out of the
-/// interpreter's range at a fraction of the cost of level 2 (ADR 0231).
-const LINKED_LEVEL: &str = "-Copt-level=1";
+/// library. Level 2 enables LLVM loop unswitching, constant-shift/div
+/// folding, bounds-check hoisting, and auto-vectorization over hoisted
+/// scalar slices and inlined `{id}_n` helpers (#269).
+const LINKED_LEVEL: &str = "-Copt-level=2";
 
 /// Bytes of the linear-memory stack of a WASI module (ADR 0153).
 const WASM_STACK: usize = 32 << 20;
