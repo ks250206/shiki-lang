@@ -33,6 +33,8 @@ mod local_packages;
 mod neural;
 #[path = "notebook.rs"]
 mod notebook;
+#[path = "quick_wins_batch1.rs"]
+mod quick_wins_batch1;
 #[path = "runtime_crypto.rs"]
 mod runtime_crypto;
 #[path = "test_runner.rs"]

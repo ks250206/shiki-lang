@@ -18,7 +18,6 @@ impl Checker<'_> {
             || e.span.is_synthetic()
             || self.ghost
             || self.proof
-            || e.any(&mut |e| controls(e) || traps(e))
         {
             return;
         }
@@ -28,6 +27,50 @@ impl Checker<'_> {
                 .find(|(s, _)| *s == span)
                 .map(|(_, t)| self.inf.resolve(t))
         };
+        let method_info = if let ExprKind::Method(receiver, method, _) = &e.kind {
+            let receiver_ty = type_at(receiver.span);
+            let declared = match &receiver_ty {
+                // A field holding a function is called like a method.
+                Some(Ty::Named(record, _)) => {
+                    self.globals
+                        .methods
+                        .get(record)
+                        .is_some_and(|m| m.contains_key(&method.text))
+                        || self
+                            .globals
+                            .records
+                            .get(record)
+                            .is_some_and(|f| f.contains_key(&method.text))
+                }
+                Some(Ty::Param(_) | Ty::Dyn(..)) | None => true,
+                _ => false,
+            } || receiver_ty.as_ref().is_some_and(|rty| {
+                self.globals.traits.iter().any(|(name, t)| {
+                    !STANDARD.contains(&name.as_str())
+                        && t.methods.contains_key(&method.text)
+                        && self.globals.implements(rty, name, self.bounds)
+                })
+            });
+            Some((receiver_ty, declared))
+        } else {
+            None
+        };
+        let same_type_pure_method = match (&e.kind, &method_info) {
+            (ExprKind::Method(_, method, _), Some((receiver_ty, false))) => {
+                !matches!(
+                    method.text.as_str(),
+                    "unwrap" | "expect" | "unwrap_err" | "expect_err"
+                ) && receiver_ty.as_ref() == Some(&ty)
+            }
+            _ => false,
+        };
+        if same_type_pure_method {
+            if e.any(&mut diverges_or_assigns) {
+                return;
+            }
+        } else if e.any(&mut |e| controls(e) || traps(e)) {
+            return;
+        }
         let message = match &e.kind {
             ExprKind::Call(name, _)
                 if local(&name.text).is_some()
@@ -38,25 +81,9 @@ impl Checker<'_> {
             }
             ExprKind::Apply(..) => return,
             ExprKind::Method(receiver, method, _) => {
-                let receiver_ty = type_at(receiver.span);
-                let declared = match &receiver_ty {
-                    // A field holding a function is called like a method.
-                    Some(Ty::Named(record, _)) => {
-                        self.globals
-                            .methods
-                            .get(record)
-                            .is_some_and(|m| m.contains_key(&method.text))
-                            || self
-                                .globals
-                                .records
-                                .get(record)
-                                .is_some_and(|f| f.contains_key(&method.text))
-                    }
-                    Some(Ty::Param(_) | Ty::Dyn(..)) | None => true,
-                    _ => false,
-                } || self.globals.traits.iter().any(|(name, t)| {
-                    !STANDARD.contains(&name.as_str()) && t.methods.contains_key(&method.text)
-                });
+                let Some((receiver_ty, declared)) = method_info else {
+                    unreachable!("method_info populated for ExprKind::Method");
+                };
                 if declared {
                     return;
                 }
@@ -90,12 +117,11 @@ impl Checker<'_> {
     }
 }
 
-/// Control flow and updates of local bindings make a statement useful even
-/// when its value is discarded.
-fn controls(e: &Expr) -> bool {
+/// Control flow other than `?` (which still returns normally on `Ok`/`Some`)
+/// and local updates inside an argument of a discarded value-returning method.
+fn diverges_or_assigns(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Try(_)
-        | ExprKind::Return(_)
+        ExprKind::Return(_)
         | ExprKind::Break(..)
         | ExprKind::Continue(_)
         | ExprKind::While(..)
@@ -106,6 +132,12 @@ fn controls(e: &Expr) -> bool {
             .any(|s| matches!(s, Statement::Assign(..) | Statement::Assert(_))),
         _ => false,
     }
+}
+
+/// Control flow and updates of local bindings make a statement useful even
+/// when its value is discarded.
+fn controls(e: &Expr) -> bool {
+    matches!(e.kind, ExprKind::Try(_)) || diverges_or_assigns(e)
 }
 
 /// Operations that stop the program on a bad value: a statement such as

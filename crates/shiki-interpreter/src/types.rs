@@ -1008,6 +1008,9 @@ pub struct Globals<'a> {
     field_spans: HashMap<String, HashMap<String, Span>>,
     /// Records guarded by a `@try_from` invariant (excluding scalar newtypes).
     guarded_records: HashSet<String>,
+    /// Struct and refined-newtype names mapped to their declaration span when
+    /// the parser synthesized a `{name}@try_from` constructor for them.
+    checked_constructors: HashMap<String, Span>,
     /// Every struct, known before any field type is lowered, so `Soa[T]`
     /// can reject non-struct rows anywhere (ADR 0109).
     struct_names: HashSet<String>,
@@ -1619,16 +1622,26 @@ impl<'a> Globals<'a> {
             }
             g.functions.insert(f.name.text.clone(), signature);
         }
+        g.checked_constructors = program
+            .structs
+            .iter()
+            .filter_map(|s| {
+                let key = format!("{}@try_from", s.name.text);
+                g.functions
+                    .get(&key)
+                    .is_some_and(|sig| sig.function.name.span == s.name.span)
+                    .then(|| (s.name.text.clone(), s.name.span))
+            })
+            .collect();
         g.guarded_records = g
-            .functions
+            .checked_constructors
             .keys()
-            .filter_map(|k| k.strip_suffix("@try_from"))
-            .filter(|record| {
+            .filter(|name| {
                 g.records
-                    .get(*record)
+                    .get(name.as_str())
                     .is_some_and(|fields| !fields.contains_key("@inner"))
             })
-            .map(str::to_owned)
+            .cloned()
             .collect();
         g.collect_serde(program)?;
         g.constructible(program)?;
@@ -1970,6 +1983,21 @@ impl<'a> Globals<'a> {
         // Scalar newtypes already reject literals through the inaccessible
         // @inner field. Keep their existing missing-field diagnostic.
         self.guarded_records.contains(record)
+    }
+
+    /// True if `f` is the compiler-generated `@try_from` constructor of a
+    /// guarded struct or refined newtype (as opposed to a user `impl T { fn try_from }`).
+    pub fn is_invariant_ctor(&self, f: &Function) -> bool {
+        f.name
+            .text
+            .strip_suffix("@try_from")
+            .is_some_and(|record| self.checked_constructors.get(record) == Some(&f.name.span))
+    }
+
+    /// True if `name` has a compiler-generated `@try_from` invariant or
+    /// refinement constructor.
+    pub fn has_invariant_ctor(&self, name: &str) -> bool {
+        self.checked_constructors.contains_key(name)
     }
     /// A literal as checked: an unsuffixed integer that the context typed
     /// at a fixed width (`let b: U8 = 200`) becomes a value of that width.
@@ -3431,10 +3459,13 @@ impl<'a> Globals<'a> {
                 // depend on the spelling of the call.
                 let target = &i.target.text;
                 if n.text == "TryFrom"
-                    && program
-                        .functions
-                        .iter()
-                        .any(|f| f.name.text.strip_suffix("@try_from") == Some(target.as_str()))
+                    && program.structs.iter().any(|s| {
+                        s.name.text == *target
+                            && program.functions.iter().any(|f| {
+                                f.name.text.strip_suffix("@try_from") == Some(target.as_str())
+                                    && f.name.span == s.name.span
+                            })
+                    })
                 {
                     return Err(trait_error(
                         n,

@@ -573,7 +573,7 @@ fn selected(
 ) -> bool {
     // A ghost fn is defined in SMT only after its own proof (ADR 0074). A
     // lemma call must establish the lemma's preconditions (ADR 0089).
-    !synthesized(f)
+    !synthesized(f, checked)
         && (strict
             || f.ghost
             || !f.requires.is_empty()
@@ -587,9 +587,9 @@ fn selected(
 /// record with an invariant or a newtype, and the layout conversions. They have no contracts, and every
 /// call is translated at its call site, where the predicate's checks are
 /// obligations of the caller (ADR 0092).
-fn synthesized(f: &shiki_syntax::Function) -> bool {
+fn synthesized(f: &shiki_syntax::Function, checked: &shiki_interpreter::Checked<'_>) -> bool {
     use shiki_syntax::ExprKind;
-    f.name.text.ends_with("@try_from")
+    checked.is_invariant_ctor(f)
         // The conversions of `@bitfield` and `@packet` records (ADR 0108):
         // generated with no source text, so their names are synthetic.
         || f.name.span.is_synthetic()

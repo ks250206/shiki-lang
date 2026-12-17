@@ -365,7 +365,11 @@ fn diff_with_dep(node: Node, v: String, depth: Int) -> Result[(Node, Bool), Stri
       }
       if op == "^" {
         if !dep_w {
-          // Constant exponent rule (handles x^-1, x^n without introducing ln(u)).
+          // Constant exponent rule (handles x^0, x^-1, x^n without introducing ln(u)).
+          match w {
+            Num(c) if c == 0.0 => return Ok((Num(0.0), false)),
+            _ => {}
+          }
           let exp_minus_1 = simplify_node(node_bin("-", w, Num(1.0)), 0)
           return Ok((node_bin("*", node_bin("*", w, node_bin("^", u, exp_minus_1)), du), true))
         }

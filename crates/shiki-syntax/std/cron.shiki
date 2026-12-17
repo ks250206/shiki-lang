@@ -64,6 +64,7 @@ fn parse_field(field: String, min_v: Int, max_v: Int, size: Int, is_dow: Bool) -
       let idx = if is_dow && v == 7 { 0 } else { v }
       flags[idx] = true
       any = true
+      if hi - v < step { break }
       v += step
     }
   }

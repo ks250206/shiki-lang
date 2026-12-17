@@ -79,14 +79,15 @@ fn rust_type(t: &Ty) -> String {
 fn exports<'a>(program: &'a Program, checked: &'a Checked<'_>) -> Fallible<Vec<Export<'a>>> {
     let mut exports = Vec::new();
     for f in &program.functions {
-        // A public invariant/newtype also contributes a synthetic constructor.
-        // It runs during lifting and must never become a second public export.
+        // A public invariant/newtype or `impl` associated function uses `@` in
+        // its lowered name and is not a top-level FFI export.
+        let name = f.name.text.strip_prefix("@::").unwrap_or(&f.name.text);
         if !f.name.public
             || f.name.span.file != 0
             || f.name.span.is_synthetic()
             || f.test
             || f.ghost
-            || f.name.text.ends_with("@try_from")
+            || name.contains('@')
             || program.structs.iter().any(|s| s.name.span == f.name.span)
         {
             continue;
@@ -97,7 +98,6 @@ fn exports<'a>(program: &'a Program, checked: &'a Checked<'_>) -> Fallible<Vec<E
                 "missing checked function signature",
             ));
         };
-        let name = f.name.text.strip_prefix("@::").unwrap_or(&f.name.text);
         let export = Export {
             function: f,
             name,

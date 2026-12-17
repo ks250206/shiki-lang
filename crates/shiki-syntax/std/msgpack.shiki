@@ -261,12 +261,22 @@ pub fn timestamp(seconds: Int, nanos: Int) -> Result[Value, String] {
 pub fn as_timestamp(v: Value) -> Option[(Int, Int)] {
   match v {
     Ext(t, d) if t == -1 => {
-      if d.len() == 4 { return Some((uint_at(d, 0, 4).unwrap_or(0), 0)) }
-      if d.len() == 8 {
-        let w = uint_at(d, 0, 8).unwrap_or(0)
-        return Some((w & 17179869183, (w >> 34) & 1073741823))
+      if d.len() == 4 {
+        let secs = match uint_at(d, 0, 4) { Ok(n) => n, Err(_) => return None }
+        return Some((secs, 0))
       }
-      if d.len() == 12 { return Some((uint_at(d, 4, 8).unwrap_or(0), uint_at(d, 0, 4).unwrap_or(0))) }
+      if d.len() == 8 {
+        let w = match uint_at(d, 0, 8) { Ok(n) => n, Err(_) => return None }
+        let nanos = (w >> 34) & 1073741823
+        if nanos > 999999999 { return None }
+        return Some((w & 17179869183, nanos))
+      }
+      if d.len() == 12 {
+        let nanos = match uint_at(d, 0, 4) { Ok(n) => n, Err(_) => return None }
+        if nanos > 999999999 { return None }
+        let secs = match uint_at(d, 4, 8) { Ok(n) => n, Err(_) => return None }
+        return Some((secs, nanos))
+      }
       None
     }
     _ => None,

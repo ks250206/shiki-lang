@@ -57,8 +57,8 @@ fn runtime_error(stderr: &str) -> Option<Diagnostic> {
         .split_once(": error[")?;
     let (code, msg) = rest.split_once("]: ")?;
     let code = [
-        "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004", "SHK-R005", "SHK-R006", "SHK-R007",
-        "SHK-R008", "SHK-R011", "SHK-R012",
+        "SHK-E001", "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004", "SHK-R005", "SHK-R006",
+        "SHK-R007", "SHK-R008", "SHK-R009", "SHK-R011", "SHK-R012",
     ]
     .into_iter()
     .find(|x| *x == code)?;
@@ -694,4 +694,30 @@ fn abi_three_includes_preceding_development_builds_only() {
     )));
     assert!(!supported_compiler("1.1.0-preview"));
     assert!(!supported_compiler("1.2.0-dev+unknown"));
+}
+
+#[test]
+fn runtime_error_decodes_effect_and_cancellation_codes_278() {
+    let e001 = runtime_error("0:93:104: error[SHK-E001]: unhandled operation Ask\n").unwrap();
+    assert_eq!(e001.code, "SHK-E001");
+    assert_eq!(
+        e001.span,
+        Span {
+            file: 0,
+            start: 93,
+            end: 104
+        }
+    );
+    assert_eq!(e001.message, "unhandled operation Ask");
+
+    let r009 = runtime_error("1:10:20: error[SHK-R009]: task cancelled\n").unwrap();
+    assert_eq!(r009.code, "SHK-R009");
+    assert_eq!(
+        r009.span,
+        Span {
+            file: 1,
+            start: 10,
+            end: 20
+        }
+    );
 }

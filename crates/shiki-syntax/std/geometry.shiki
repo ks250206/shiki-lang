@@ -251,7 +251,17 @@ pub fn segments_intersect(a1: Vec2, a2: Vec2, b1: Vec2, b2: Vec2) -> Bool {
 pub fn convex_hull(points: Array[Vec2]) -> Array[Vec2] {
   let n = points.len()
   if n <= 1 { return points }
-  let sorted = points.sort_by_key(fn(p: Vec2) { p.y + 0.0 }).sort_by_key(fn(p: Vec2) { p.x + 0.0 })
+  let sorted_all = points.sort_by_key(fn(p: Vec2) { p.y + 0.0 }).sort_by_key(fn(p: Vec2) { p.x + 0.0 })
+  let mut sorted: Array[Vec2] = [sorted_all[0]]
+  for i in 1..<sorted_all.len() {
+    let prev = sorted[sorted.len() - 1]
+    let cur = sorted_all[i]
+    if cur.x != prev.x || cur.y != prev.y {
+      sorted = sorted.push(cur)
+    }
+  }
+  let m = sorted.len()
+  if m <= 1 { return sorted }
   let mut lower: Array[Vec2] = []
   let mut lk = 0
   for p in sorted {
@@ -267,7 +277,7 @@ pub fn convex_hull(points: Array[Vec2]) -> Array[Vec2] {
   }
   let mut upper: Array[Vec2] = []
   let mut uk = 0
-  let mut i = n - 1
+  let mut i = m - 1
   while i >= 0 {
     let p = sorted[i]
     while uk >= 2 && orient(upper[uk - 2], upper[uk - 1], p) <= 0.0 {

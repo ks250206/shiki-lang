@@ -112,6 +112,8 @@ mod precision;
 mod quantifiers;
 #[path = "queues.rs"]
 mod queues;
+#[path = "quick_wins_batch1.rs"]
+mod quick_wins_batch1;
 #[path = "random.rs"]
 mod random;
 #[path = "runtime_library.rs"]

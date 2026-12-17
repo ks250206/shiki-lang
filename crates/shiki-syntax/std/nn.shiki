@@ -25,6 +25,7 @@ pub fn dropout(x: Array[F64], probability: F64, training: Option[Int]) -> Result
   match training {
     None => Ok(x),
     Some(seed) => {
+      if x.is_empty() { return Ok(x) }
       let r = uniform(seed, x.len())?
       let keep = 1.0 - probability
       let n = x.len()

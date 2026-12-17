@@ -130,7 +130,8 @@ pub fn from_base32(text: String) -> Result[Array[Int], String] {
   if rem == 1 || rem == 3 || rem == 6 {
     return Err("invalid Base32 encoded length")
   }
-  if pad_count > 0 && ((data_len + pad_count) % 8 != 0) {
+  let expected_pad = if rem == 0 { 0 } else { 8 - rem }
+  if pad_count > 0 && pad_count != expected_pad {
     return Err("invalid Base32 padding length")
   }
   if has_bad {

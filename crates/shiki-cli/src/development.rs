@@ -1028,23 +1028,34 @@ fn public_fields(
     }
     let header = src[start..open.min(src.len())].trim_end();
     let multiline = declaration(src, name).contains('\n');
-    // A field runs from `pub` to the separator that ends it.
+    // A field runs from `pub` to the separator that ends it. Use lexer tokens so
+    // escaped strings, raw strings, char literals and comments never confuse delimiters.
+    let tokens = shiki_syntax::lex(src).unwrap_or_default();
     let field = |f: &shiki_syntax::Name| {
         let mut depth = 0usize;
-        let mut quoted = false;
         let mut end = src.len();
-        for (i, c) in src[f.span.end..].char_indices() {
-            match c {
-                '"' => quoted = !quoted,
-                _ if quoted => {}
-                '{' | '(' | '[' => depth += 1,
-                '}' if depth == 0 => {
-                    end = f.span.end + i;
+        let pos = tokens.partition_point(|t| t.span.start < f.span.end);
+        for token in &tokens[pos..] {
+            match token.kind {
+                shiki_syntax::Kind::Newline if depth == 0 => {
+                    end = token.span.start;
                     break;
                 }
-                '}' | ')' | ']' => depth = depth.saturating_sub(1),
-                ',' | '\n' if depth == 0 => {
-                    end = f.span.end + i;
+                shiki_syntax::Kind::Symbol => match token.text(src) {
+                    "{" | "(" | "[" => depth += 1,
+                    "}" if depth == 0 => {
+                        end = token.span.start;
+                        break;
+                    }
+                    "}" | ")" | "]" => depth = depth.saturating_sub(1),
+                    "," if depth == 0 => {
+                        end = token.span.start;
+                        break;
+                    }
+                    _ => {}
+                },
+                shiki_syntax::Kind::Eof => {
+                    end = token.span.start;
                     break;
                 }
                 _ => {}
@@ -1078,10 +1089,12 @@ fn public_fields(
 /// The `///` comment lines directly above the line of `span`, skipping
 /// attribute lines.
 pub(crate) fn doc_comment(src: &str, span: Span) -> String {
-    let mut comments = src[..span.start]
+    let prefix = &src[..span.start];
+    let skip_current = usize::from(!prefix.ends_with('\n') && !prefix.ends_with('\r'));
+    let mut comments = prefix
         .lines()
         .rev()
-        .skip(1)
+        .skip(skip_current)
         .map(str::trim)
         .skip_while(|s| s.starts_with('@'))
         .map_while(|s| s.strip_prefix("///").map(str::trim))

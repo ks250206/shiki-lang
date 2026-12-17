@@ -262,8 +262,23 @@ pub(super) fn check(
 
 impl<'a> Context<'a> {
     fn trait_method(&self, interface: &str, method: &str) -> Option<&'a Prototype> {
-        let t = self.traits.get(interface)?;
-        t.methods.iter().find(|m| m.name.text == method)
+        let mut stack = vec![interface];
+        let mut seen = HashSet::new();
+        while let Some(name) = stack.pop() {
+            if !seen.insert(name) {
+                continue;
+            }
+            let Some(t) = self.traits.get(name) else {
+                continue;
+            };
+            if let Some(m) = t.methods.iter().find(|m| m.name.text == method) {
+                return Some(m);
+            }
+            for parent in &t.supertraits {
+                stack.push(parent.text.as_str());
+            }
+        }
+        None
     }
 
     fn facts(&self, i: usize) -> Facts {
@@ -336,13 +351,43 @@ impl Walk<'_, '_> {
         }
     }
 
+    fn pattern(&mut self, pat: &Pattern) {
+        if self.done() {
+            return;
+        }
+        match &pat.kind {
+            PatKind::Wild | PatKind::Bind(_) | PatKind::Lit(_) | PatKind::Range(..) => {}
+            PatKind::Variant(_, fields) => fields.iter().for_each(|p| self.pattern(p)),
+            PatKind::Struct(_, fields, _) => fields.iter().for_each(|(_, p)| self.pattern(p)),
+            PatKind::Or(alts) => alts.iter().for_each(|p| self.pattern(p)),
+            PatKind::At(_, inner) => self.pattern(inner),
+            PatKind::Slice(before, rest, after) => {
+                before.iter().for_each(|p| self.pattern(p));
+                if let Some(r) = rest
+                    && !matches!(r.kind, PatKind::Wild)
+                {
+                    self.fail(
+                        r.span,
+                        "binding a slice rest pattern allocates a new Array".into(),
+                    );
+                    return;
+                }
+                after.iter().for_each(|p| self.pattern(p));
+            }
+        }
+    }
+
     fn statements(&mut self, stmts: &[Statement]) {
         for stmt in stmts {
             if self.done() {
                 return;
             }
             match stmt {
-                Statement::Bind(_, _, value) | Statement::Discard(value) => self.expr(value),
+                Statement::Bind(pattern, _, value) => {
+                    self.expr(value);
+                    self.pattern(pattern);
+                }
+                Statement::Discard(value) => self.expr(value),
                 Statement::Let { value, .. } => self.expr(value),
                 Statement::Assign(name, path, op, value) => {
                     if let Some(place) = path.first() {
@@ -466,14 +511,14 @@ impl Walk<'_, '_> {
             }
             Array(_) => self.fail(e.span, "an array literal allocates a new Array".into()),
             Index(base, index) => {
-                if matches!(self.ty(base.span), Some(Ty::Array(_))) {
+                if matches!(self.ty(base.span), Some(Ty::Array(_) | Ty::Sized(..))) {
                     self.expr(base);
                     self.expr(index);
                 } else {
                     let ty = self.shown(base.span);
                     self.fail(
                         e.span,
-                        format!("indexing {ty} is not known to be allocation-free; only Array elements can be read"),
+                        format!("indexing {ty} is not known to be allocation-free; only Array or Vector elements can be read"),
                     );
                 }
             }
@@ -518,7 +563,7 @@ impl Walk<'_, '_> {
                 self.expr(c);
                 self.expr(body);
             }
-            For(_, iterable, spec, body) => {
+            For(pattern, iterable, spec, body) => {
                 self.spec(spec);
                 match &iterable.kind {
                     Binary(op, lo, hi) if matches!(op.as_str(), "..<" | "..=") => {
@@ -536,11 +581,13 @@ impl Walk<'_, '_> {
                         );
                     }
                 }
+                self.pattern(pattern);
                 self.expr(body);
             }
             Match(scrutinee, arms) => {
                 self.expr(scrutinee);
                 for arm in arms {
+                    self.pattern(&arm.pattern);
                     if let Some(g) = &arm.guard {
                         self.expr(g);
                     }

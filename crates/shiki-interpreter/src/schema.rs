@@ -829,10 +829,7 @@ impl crate::Checked<'_> {
             }
             fields.push((field.text.clone(), ty));
         }
-        let checked = self
-            .globals
-            .functions
-            .contains_key(&format!("{name}@try_from"));
+        let checked = self.globals.has_invariant_ctor(name);
         Some((fields, checked))
     }
 }

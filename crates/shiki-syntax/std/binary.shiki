@@ -35,7 +35,7 @@ impl Reader {
   pub fn is_eof(self: Self) -> Bool { self.offset >= self.data.len() }
 
   pub fn read_bytes(self: Self, n: Int) -> Result[(Array[Int], Self), String] {
-    if n < 0 || self.offset + n > self.data.len() {
+    if n < 0 || n > self.data.len() - self.offset {
       return Err("unexpected end of binary stream")
     }
     let chunk = self.data.slice(self.offset, self.offset + n).ok_or("binary slice out of bounds")?

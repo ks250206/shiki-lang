@@ -1630,6 +1630,9 @@ impl Lower<'_> {
     /// checked constructor on the fields in declaration order (ADR 0166).
     /// Other records are built as they are.
     fn checked_record(&mut self, record: &str, value: String, span: Span, pos: &str) -> String {
+        if !self.checked.guarded(record) {
+            return value;
+        }
         let ctor = format!("{record}@try_from");
         let Some(&i) = self.functions.get(ctor.as_str()) else {
             return value;
@@ -2163,7 +2166,9 @@ impl Lower<'_> {
                     kind: ExprKind::Binary(op, l, r),
                     ..
                 },
-            ) if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") => {
+            ) if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=")
+                && self.checked.rewrite(e).is_none() =>
+            {
                 let (left, right) = (self.fresh(), self.fresh());
                 let value = self.expr(l)?;
                 self.module.line(e.span, format!("const {left} = {value};"));
