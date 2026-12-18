@@ -2278,14 +2278,43 @@ fn main() effects { Console } {
     assert_eq!(js, interp);
 
     // P1-7: deferred generic static hook rolled back on JS fails cleanly with
-    // SHK-B001 instead of an uncaught TypeError.
+    // SHK-R003 instead of an uncaught TypeError; std.uuid now works on JS (#432).
     fs::write(
-        dir.join("deferred_parse.shiki"),
+        dir.join("uuid_parse.shiki"),
         r#"
 import std.uuid
 fn read[T: Parse](s: String) -> Result[T, T.Error] { T.parse(s) }
 fn main() effects { Console } {
   let r: Result[uuid.UUID, String] = read("00000000-0000-0000-0000-000000000000")
+  println(r.is_ok())
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        success(cli(dir, &["run", "uuid_parse.shiki", "--target", "js"])),
+        "true\n"
+    );
+    fs::write(
+        dir.join("svgdoc.shiki"),
+        r#"
+pub struct SvgDoc { text: String }
+impl Parse for SvgDoc {
+  type Error = String
+  fn parse(s: String) -> Result[SvgDoc, String] {
+    Ok(SvgDoc { text: Plot.to_svg(s)? })
+  }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("deferred_parse.shiki"),
+        r#"
+import svgdoc
+fn read[T: Parse](s: String) -> Result[T, T.Error] { T.parse(s) }
+fn main() effects { Console } {
+  let r: Result[svgdoc.SvgDoc, String] = read("")
   println(r.is_ok())
 }
 "#,
