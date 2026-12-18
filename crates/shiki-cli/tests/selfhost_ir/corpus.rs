@@ -1,0 +1,864 @@
+//! The shared Core IR corpus (ADR 0264). Every program of
+//! `crates/shiki-interpreter/tests/ir_verify_dump.rs`, built the same way,
+//! plus cases for the operations and declarations that file does not
+//! reject. Invalid IR is made by editing pub fields.
+use IrTy::{Bool, Int};
+use shiki_interpreter::ir::{
+    core::{self, Callee, Edge, Exit, Op, SwitchCase},
+    *,
+};
+use shiki_syntax::Span;
+
+fn at(start: usize, end: usize) -> Span {
+    Span {
+        file: 2,
+        start,
+        end,
+    }
+}
+fn named(name: &str, span: Span) -> Named {
+    Named {
+        name: name.into(),
+        span,
+    }
+}
+fn field(name: &str, ty: IrTy) -> Field {
+    Field {
+        item: named(name, at(0, 1)),
+        ty,
+    }
+}
+fn signature(name: &str, params: &[(&str, IrTy)], result: IrTy) -> Signature {
+    Signature {
+        module: ModuleId(0),
+        item: named(name, at(0, 6)),
+        params: params
+            .iter()
+            .enumerate()
+            .map(|(i, (n, ty))| Param {
+                item: named(n, at(7 + i, 8 + i)),
+                ty: ty.clone(),
+                local: false,
+            })
+            .collect(),
+        result,
+        effects: Effects::default(),
+    }
+}
+fn edge(target: BlockId, args: Vec<ValueId>) -> Edge {
+    Edge { target, args }
+}
+
+const ID: FnId = FnId(0);
+const PRINT: EffectOpId = EffectOpId(0);
+/// enum E { Some(Int), None }
+const E: AdtId = AdtId(0);
+/// enum Opt[T] { Has(T), Empty }
+const OPT: AdtId = AdtId(1);
+/// struct Point { x: Int, y: Bool }
+const POINT: AdtId = AdtId(2);
+
+/// id(x: Int) -> Int { x }
+fn id() -> core::Function {
+    let mut f = core::Function::new(signature("id", &[("x", Int)], Int));
+    let entry = f.block(at(0, 20), [(at(7, 8), Int)]);
+    f.finish(entry, at(15, 16), Exit::Return(f.param(entry, 0)));
+    f
+}
+
+fn program(rest: Vec<core::Function>) -> Program<core::Function> {
+    let enum_ = |name: &str, params: Vec<Named>, variants: Vec<(&str, Vec<Field>)>| Adt {
+        module: ModuleId(0),
+        item: named(name, at(0, 1)),
+        params,
+        shape: Shape::Enum(
+            variants
+                .into_iter()
+                .map(|(n, fs)| (named(n, at(0, 1)), fs))
+                .collect(),
+        ),
+    };
+    let mut functions = vec![id()];
+    functions.extend(rest);
+    Program {
+        source_file_count: 3,
+        modules: vec![named("main", at(0, 0))],
+        traits: vec![],
+        operations: vec![named("Console.print", at(0, 0))],
+        adts: vec![
+            enum_(
+                "E",
+                vec![],
+                vec![("Some", vec![field("0", Int)]), ("None", vec![])],
+            ),
+            enum_(
+                "Opt",
+                vec![named("T", at(0, 1))],
+                vec![
+                    ("Has", vec![field("0", IrTy::Param(TypeParamId(0)))]),
+                    ("Empty", vec![]),
+                ],
+            ),
+            Adt {
+                module: ModuleId(0),
+                item: named("Point", at(0, 1)),
+                params: vec![],
+                shape: Shape::Record(vec![field("x", Int), field("y", Bool)]),
+            },
+        ],
+        functions,
+    }
+}
+
+/// return id(if cond { let a = a + b; a } else { a })
+fn choose() -> core::Function {
+    let mut f = core::Function::new(signature(
+        "choose",
+        &[("cond", Bool), ("a", Int), ("b", Int)],
+        Int,
+    ));
+    let entry = f.block(
+        at(0, 90),
+        [(at(7, 11), Bool), (at(13, 14), Int), (at(16, 17), Int)],
+    );
+    let yes = f.block(at(50, 70), []);
+    let no = f.block(at(76, 81), []);
+    let join = f.block(at(42, 81), [(at(42, 81), Int)]);
+    let a = f.param(entry, 1);
+    f.finish(
+        entry,
+        at(42, 81),
+        Exit::Branch {
+            condition: f.param(entry, 0),
+            then_: edge(yes, vec![]),
+            else_: edge(no, vec![]),
+        },
+    );
+    let shadow = f.emit(yes, at(59, 64), Int, Op::CheckedAdd(a, f.param(entry, 2)));
+    for (block, value, span) in [(yes, shadow, at(66, 67)), (no, a, at(78, 79))] {
+        f.finish(block, span, Exit::Jump(edge(join, vec![value])));
+    }
+    let result = f.emit(
+        join,
+        at(39, 82),
+        Int,
+        Op::Call {
+            target: Callee::Direct(ID),
+            args: vec![f.param(join, 0)],
+            effects: Effects::default(),
+        },
+    );
+    f.finish(join, at(32, 82), Exit::Return(result));
+    f
+}
+
+/// match e { Some(n) => if flag { n } else { n }, None => 0 } on E or Opt[Int].
+fn matcher(adt: AdtId) -> core::Function {
+    let span = at(0, 20);
+    let ty = if adt == OPT {
+        IrTy::Adt(OPT, vec![Int])
+    } else {
+        IrTy::Adt(adt, vec![])
+    };
+    let mut f = core::Function::new(signature("m", &[("e", ty.clone())], Int));
+    let entry = f.block(span, [(span, ty)]);
+    let some = f.block(span, [(span, Int), (span, Bool)]);
+    let none = f.block(span, []);
+    let flag = f.emit(entry, span, Bool, Op::Literal(Literal::Bool(true)));
+    f.finish(
+        entry,
+        span,
+        Exit::Switch {
+            value: f.param(entry, 0),
+            cases: vec![
+                SwitchCase {
+                    variant: VariantId(0),
+                    edge: edge(some, vec![flag]),
+                },
+                SwitchCase {
+                    variant: VariantId(1),
+                    edge: edge(none, vec![]),
+                },
+            ],
+            default: None,
+        },
+    );
+    f.finish(some, span, Exit::Return(f.param(some, 0)));
+    let zero = f.emit(none, span, Int, Op::Literal(Literal::Int(0)));
+    f.finish(none, span, Exit::Return(zero));
+    f
+}
+
+fn exit_mut(f: &mut core::Function, b: usize) -> &mut Exit {
+    &mut f.blocks[b].terminator.as_mut().unwrap().kind
+}
+
+fn loop_record_effect() -> core::Function {
+    let span = at(0, 9);
+    let point = IrTy::Adt(POINT, vec![]);
+    let mut sig = signature("loop", &[("n", Int)], Int);
+    sig.effects.operations.insert(PRINT);
+    let mut f = core::Function::new(sig);
+    let entry = f.block(span, [(span, Int)]);
+    let header = f.block(span, [(span, Int)]);
+    let body = f.block(span, []);
+    let exit = f.block(span, []);
+    let dead = f.block(span, []);
+    let n = f.param(entry, 0);
+    let yes = f.emit(entry, span, Bool, Op::Literal(Literal::Bool(true)));
+    let rec = f.emit(
+        entry,
+        span,
+        point,
+        Op::Record(vec![(FieldId(1), yes), (FieldId(0), n)]),
+    );
+    f.finish(entry, span, Exit::Jump(edge(header, vec![n])));
+    let i = f.param(header, 0);
+    let flag = f.emit(header, span, Bool, Op::Field(rec, FieldId(1)));
+    f.finish(
+        header,
+        span,
+        Exit::Branch {
+            condition: flag,
+            then_: edge(body, vec![]),
+            else_: edge(exit, vec![]),
+        },
+    );
+    f.emit(body, span, IrTy::Unit, Op::Perform(PRINT, vec![i]));
+    let next = f.emit(body, span, Int, Op::CheckedAdd(i, n));
+    f.finish(body, span, Exit::Jump(edge(header, vec![next])));
+    f.finish(exit, span, Exit::Return(i));
+    // Unreachable, yet structurally sound: uses a value from entry.
+    f.finish(dead, span, Exit::Return(n));
+    f
+}
+
+/// Every op once, with a function type everywhere: printable, not valid.
+fn every_op() -> core::Function {
+    let span = Span {
+        file: 0,
+        start: Span::SYNTHETIC,
+        end: Span::SYNTHETIC,
+    };
+    let mut f = core::Function::new(signature("all", &[], IrTy::Unit));
+    let b = f.block(span, []);
+    let x = f.emit(b, span, Int, Op::Literal(Literal::Int(-3)));
+    let u = f.emit(b, span, IrTy::Unit, Op::Literal(Literal::Unit));
+    let arr = f.emit(b, span, IrTy::Array(Box::new(Int)), Op::Array(vec![x, x]));
+    let row = Effects {
+        operations: [PRINT].into(),
+        tail: Some(RowParamId(1)),
+    };
+    for op in [
+        Op::CheckedDiv(x, x),
+        Op::Call {
+            target: Callee::Closure(u),
+            args: vec![x],
+            effects: row.clone(),
+        },
+        Op::Call {
+            target: Callee::Dyn {
+                receiver: u,
+                method: ID,
+            },
+            args: vec![],
+            effects: Effects::default(),
+        },
+        Op::Perform(PRINT, vec![x]),
+        Op::Record(vec![(FieldId(0), x)]),
+        Op::Field(u, FieldId(1)),
+        Op::Variant(VariantId(0), vec![x]),
+        Op::IsVariant(u, VariantId(1)),
+        Op::Length(arr),
+        Op::Index(arr, x),
+        Op::View {
+            source: arr,
+            start: x,
+            end: x,
+        },
+        Op::Environment(ID, vec![x]),
+        Op::Capture(u, FieldId(0)),
+        Op::Closure(ID, u),
+    ] {
+        f.emit(
+            b,
+            span,
+            IrTy::Function(vec![Int], Box::new(IrTy::Never), row.clone()),
+            op,
+        );
+    }
+    f
+}
+
+/// Names and trap text that need escaping, including a control character.
+fn quoting() -> core::Function {
+    let mut f = core::Function::new(signature("q\"\\\n\u{1}é\u{7f}\u{9f}式", &[], IrTy::Never));
+    let b = f.block(at(0, 1), []);
+    f.finish(
+        b,
+        at(0, 1),
+        Exit::Trap {
+            code: "SHK-R001".into(),
+            message: "tab\there\r\u{0}\u{1b}🍎".into(),
+        },
+    );
+    f
+}
+
+/// Records, fields, variants, arrays, views and closures used correctly.
+fn aggregates() -> core::Function {
+    let span = at(3, 4);
+    let point = IrTy::Adt(POINT, vec![]);
+    let opt = IrTy::Adt(OPT, vec![IrTy::String]);
+    let mut f = core::Function::new(signature(
+        "agg",
+        &[("s", IrTy::String), ("xs", IrTy::Array(Box::new(Int)))],
+        IrTy::StrView,
+    ));
+    let b = f.block(
+        span,
+        [(span, IrTy::String), (span, IrTy::Array(Box::new(Int)))],
+    );
+    let (s, xs) = (f.param(b, 0), f.param(b, 1));
+    let zero = f.emit(b, span, Int, Op::Literal(Literal::Int(0)));
+    let yes = f.emit(b, span, Bool, Op::Literal(Literal::Bool(false)));
+    let p = f.emit(
+        b,
+        span,
+        point,
+        Op::Record(vec![(FieldId(0), zero), (FieldId(1), yes)]),
+    );
+    f.emit(b, span, Int, Op::Field(p, FieldId(0)));
+    let has = f.emit(b, span, opt, Op::Variant(VariantId(0), vec![s]));
+    f.emit(b, span, Bool, Op::IsVariant(has, VariantId(1)));
+    f.emit(b, span, Int, Op::Length(xs));
+    f.emit(b, span, Int, Op::Index(xs, zero));
+    f.emit(
+        b,
+        span,
+        IrTy::Slice(Box::new(Int)),
+        Op::View {
+            source: xs,
+            start: zero,
+            end: zero,
+        },
+    );
+    let env = f.emit(
+        b,
+        span,
+        IrTy::Environment(FnId(2)),
+        Op::Environment(FnId(2), vec![zero]),
+    );
+    f.emit(b, span, Int, Op::Capture(env, FieldId(0)));
+    let closure = f.emit(
+        b,
+        span,
+        IrTy::Function(vec![Int], Box::new(Int), Effects::default()),
+        Op::Closure(FnId(2), env),
+    );
+    f.emit(
+        b,
+        span,
+        Int,
+        Op::Call {
+            target: Callee::Closure(closure),
+            args: vec![zero],
+            effects: Effects::default(),
+        },
+    );
+    let view = f.emit(
+        b,
+        span,
+        IrTy::StrView,
+        Op::View {
+            source: s,
+            start: zero,
+            end: zero,
+        },
+    );
+    f.finish(b, span, Exit::Return(view));
+    f
+}
+
+/// The lifted body of the closure in `aggregates`: (env f2, Int) -> Int.
+fn lifted() -> core::Function {
+    let span = at(5, 6);
+    let mut f = core::Function::new(signature(
+        "lifted",
+        &[("env", IrTy::Environment(FnId(2))), ("y", Int)],
+        Int,
+    ));
+    let b = f.block(span, [(span, IrTy::Environment(FnId(2))), (span, Int)]);
+    let y = f.param(b, 1);
+    f.finish(b, span, Exit::Return(y));
+    f
+}
+
+/// Shape, field and declaration errors in instructions.
+fn bad_aggregates() -> core::Function {
+    let span = at(1, 2);
+    let point = IrTy::Adt(POINT, vec![]);
+    let mut sig = signature("bad", &[("x", Int)], Int);
+    sig.params[0].local = true;
+    let mut f = core::Function::new(sig);
+    let b = f.block(span, [(span, Int)]);
+    let x = f.param(b, 0);
+    let p = f.emit(
+        b,
+        span,
+        point.clone(),
+        Op::Record(vec![(FieldId(0), x), (FieldId(0), x), (FieldId(4), x)]),
+    );
+    f.emit(b, span, Int, Op::Record(vec![(FieldId(0), x)]));
+    f.emit(b, span, Bool, Op::Field(p, FieldId(0)));
+    f.emit(b, span, Int, Op::Field(p, FieldId(7)));
+    f.emit(b, span, Int, Op::Field(x, FieldId(0)));
+    f.emit(b, span, Int, Op::Field(ValueId(60), FieldId(0)));
+    f.emit(
+        b,
+        span,
+        IrTy::Adt(E, vec![]),
+        Op::Variant(VariantId(0), vec![x, x]),
+    );
+    f.emit(
+        b,
+        span,
+        IrTy::Adt(E, vec![]),
+        Op::Variant(VariantId(3), vec![x]),
+    );
+    f.emit(b, span, Int, Op::Variant(VariantId(0), vec![x]));
+    f.emit(b, span, Int, Op::IsVariant(p, VariantId(0)));
+    f.emit(b, span, Int, Op::Array(vec![x]));
+    f.emit(b, span, IrTy::Array(Box::new(Bool)), Op::Array(vec![x]));
+    f.emit(b, span, Bool, Op::Length(x));
+    f.emit(b, span, Int, Op::Index(x, p));
+    f.emit(
+        b,
+        span,
+        IrTy::Slice(Box::new(Int)),
+        Op::View {
+            source: x,
+            start: x,
+            end: x,
+        },
+    );
+    f.emit(
+        b,
+        span,
+        IrTy::Slice(Box::new(Int)),
+        Op::View {
+            source: p,
+            start: x,
+            end: x,
+        },
+    );
+    f.emit(b, span, Int, Op::Environment(FnId(9), vec![x]));
+    f.emit(b, span, Int, Op::Environment(ID, vec![x]));
+    f.emit(b, span, Int, Op::Capture(x, FieldId(0)));
+    f.emit(b, span, Int, Op::Closure(FnId(8), x));
+    f.emit(b, span, Int, Op::Closure(ID, x));
+    f.emit(
+        b,
+        span,
+        Int,
+        Op::Call {
+            target: Callee::Closure(x),
+            args: vec![x],
+            effects: Effects::default(),
+        },
+    );
+    f.emit(
+        b,
+        span,
+        Int,
+        Op::Call {
+            target: Callee::Dyn {
+                receiver: x,
+                method: ID,
+            },
+            args: vec![x],
+            effects: Effects::default(),
+        },
+    );
+    f.emit(
+        b,
+        span,
+        Int,
+        Op::Call {
+            target: Callee::Direct(FnId(5)),
+            args: vec![x],
+            effects: Effects {
+                operations: [PRINT, EffectOpId(4)].into(),
+                tail: Some(RowParamId(0)),
+            },
+        },
+    );
+    f.emit(b, span, IrTy::Unit, Op::Perform(EffectOpId(3), vec![x]));
+    f.emit(
+        b,
+        span,
+        IrTy::Adt(AdtId(7), vec![IrTy::Dyn(TraitId(2), vec![Int])]),
+        Op::Literal(Literal::Unit),
+    );
+    f.emit(
+        b,
+        span,
+        IrTy::Adt(OPT, vec![]),
+        Op::Literal(Literal::Int(i64::MIN)),
+    );
+    f.finish(b, span, Exit::Unreachable);
+    f
+}
+
+/// A callee with a printing row called without listing it.
+fn bad_call_row() -> core::Function {
+    let span = at(2, 3);
+    let mut f = core::Function::new(signature("caller", &[], Int));
+    let b = f.block(span, []);
+    let one = f.emit(b, span, Int, Op::Literal(Literal::Int(1)));
+    let r = f.emit(
+        b,
+        span,
+        Int,
+        Op::Call {
+            target: Callee::Direct(FnId(2)),
+            args: vec![one],
+            effects: Effects::default(),
+        },
+    );
+    f.finish(b, span, Exit::Return(r));
+    f
+}
+
+/// 0 -> {1, 2}, 1 <-> 2: neither loop entry dominates the other.
+fn irreducible() -> core::Function {
+    let span = at(0, 5);
+    let mut f = core::Function::new(signature("f", &[("c", Bool)], Int));
+    let entry = f.block(span, [(span, Bool)]);
+    let left = f.block(span, []);
+    let right = f.block(span, []);
+    let c = f.param(entry, 0);
+    f.finish(
+        entry,
+        span,
+        Exit::Branch {
+            condition: c,
+            then_: edge(left, vec![]),
+            else_: edge(right, vec![]),
+        },
+    );
+    let one = f.emit(left, span, Int, Op::Literal(Literal::Int(1)));
+    f.finish(
+        left,
+        span,
+        Exit::Branch {
+            condition: c,
+            then_: edge(right, vec![]),
+            else_: edge(left, vec![]),
+        },
+    );
+    let two = f.emit(right, span, Int, Op::CheckedAdd(one, one));
+    f.finish(
+        right,
+        span,
+        Exit::Branch {
+            condition: c,
+            then_: edge(left, vec![]),
+            else_: edge(BlockId(1), vec![two]),
+        },
+    );
+    f
+}
+
+fn loop_exit() -> core::Function {
+    // b0 -> b1 (header) -> b2 (body) -> b1, b1 -> b3 (exit) uses body value.
+    let span = at(0, 5);
+    let mut f = core::Function::new(signature("f", &[("c", Bool)], Int));
+    let entry = f.block(span, [(span, Bool)]);
+    let header = f.block(span, []);
+    let body = f.block(span, []);
+    let exit = f.block(span, []);
+    let c = f.param(entry, 0);
+    f.finish(entry, span, Exit::Jump(edge(header, vec![])));
+    f.finish(
+        header,
+        span,
+        Exit::Branch {
+            condition: c,
+            then_: edge(body, vec![]),
+            else_: edge(exit, vec![]),
+        },
+    );
+    let inner = f.emit(body, span, Int, Op::Literal(Literal::Int(1)));
+    f.finish(body, span, Exit::Jump(edge(header, vec![])));
+    f.finish(exit, span, Exit::Return(inner));
+    f
+}
+
+/// Every program of the corpus, by name, in a fixed order.
+pub fn cases() -> Vec<(&'static str, Program<core::Function>)> {
+    let mut out = Vec::new();
+    let mut add = |name, p| out.push((name, p));
+
+    // ---- accepted -------------------------------------------------------
+    add("diamond_checked_add_and_call", program(vec![choose()]));
+    add("switch_on_enum", program(vec![matcher(E)]));
+    add("switch_on_generic_payload", program(vec![matcher(OPT)]));
+    add("golden", program(vec![choose(), matcher(OPT)]));
+    add(
+        "loop_record_effect_and_unreachable_block",
+        program(vec![loop_record_effect()]),
+    );
+    let mut f = matcher(E);
+    let Exit::Switch { cases, default, .. } = exit_mut(&mut f, 0) else {
+        panic!()
+    };
+    let none = cases.pop().unwrap();
+    *default = Some(none.edge);
+    add("switch_default", program(vec![f]));
+    add(
+        "aggregates_views_and_closures",
+        program(vec![aggregates(), lifted()]),
+    );
+    let mut p = program(vec![choose()]);
+    p.source_file_count = 0;
+    p.functions[1].blocks[1].instructions[0].result.span.file = 40;
+    add("no_source_table_accepts_every_file", p);
+
+    // ---- printable, rejected ---------------------------------------------
+    add("every_op_open_block", program(vec![every_op()]));
+    add("quoted_names_and_trap_text", program(vec![quoting()]));
+
+    // ---- rejected ---------------------------------------------------------
+    let mut f = choose();
+    let Op::CheckedAdd(_, rhs) = &mut f.blocks[1].instructions[0].op else {
+        panic!()
+    };
+    *rhs = ValueId(99);
+    let Exit::Jump(e) = exit_mut(&mut f, 2) else {
+        panic!()
+    };
+    e.args = vec![ValueId(77)];
+    add("undefined_values_in_instruction_and_edge", program(vec![f]));
+
+    let span = at(0, 5);
+    let mut f = core::Function::new(signature("f", &[], Int));
+    let b = f.block(span, []);
+    let one = f.emit(b, span, Int, Op::Literal(Literal::Int(1)));
+    let two = f.emit(b, span, Int, Op::CheckedAdd(one, one));
+    f.finish(b, span, Exit::Return(two));
+    f.blocks[b.0].instructions.swap(0, 1);
+    f.blocks[b.0].instructions[1].op = Op::CheckedAdd(one, two);
+    add("use_before_definition_in_same_block", program(vec![f]));
+
+    let mut f = choose();
+    let shadow = f.blocks[1].instructions[0].result.id;
+    f.blocks[3].instructions[0].op = Op::Call {
+        target: Callee::Direct(ID),
+        args: vec![shadow],
+        effects: Effects::default(),
+    };
+    add("sibling_branch_value_leaks_into_join", program(vec![f]));
+    add(
+        "loop_body_value_used_after_exit",
+        program(vec![loop_exit()]),
+    );
+    add("irreducible_loop_entries", program(vec![irreducible()]));
+
+    let mut f = choose();
+    let Exit::Branch { condition, .. } = exit_mut(&mut f, 0) else {
+        panic!()
+    };
+    *condition = ValueId(1);
+    add("branch_condition_must_be_bool", program(vec![f]));
+
+    let mut f = choose();
+    let Exit::Jump(e) = exit_mut(&mut f, 1) else {
+        panic!()
+    };
+    e.args.push(ValueId(1));
+    let Exit::Jump(e) = exit_mut(&mut f, 2) else {
+        panic!()
+    };
+    e.args = vec![ValueId(0)];
+    add(
+        "edge_arity_and_type_against_target_params",
+        program(vec![f]),
+    );
+
+    let mut f = matcher(E);
+    f.blocks[1].params.swap(0, 1);
+    let ids: Vec<_> = f.blocks[1].params.iter().map(|d| d.id).collect();
+    let (a, b) = (ids[0], ids[1]);
+    f.blocks[1].params[0].id = b;
+    f.blocks[1].params[1].id = a;
+    f.blocks[1].terminator.as_mut().unwrap().kind = Exit::Return(a);
+    add("switch_payload_type", program(vec![f]));
+
+    let mut f = matcher(E);
+    let Exit::Switch { cases, .. } = exit_mut(&mut f, 0) else {
+        panic!()
+    };
+    cases[1].variant = VariantId(0);
+    add("switch_duplicate_case_and_exhaustiveness", program(vec![f]));
+
+    let mut f = matcher(E);
+    let Exit::Switch { value, .. } = exit_mut(&mut f, 0) else {
+        panic!()
+    };
+    *value = ValueId(3);
+    add("switch_on_non_enum", program(vec![f]));
+
+    let mut f = matcher(E);
+    let Exit::Switch { cases, .. } = exit_mut(&mut f, 0) else {
+        panic!()
+    };
+    cases[0].variant = VariantId(5);
+    cases[0].edge.target = BlockId(0);
+    cases[1].variant = VariantId(6);
+    cases[1].edge.target = BlockId(9);
+    add(
+        "unknown_switch_variant_still_checks_its_target",
+        program(vec![f]),
+    );
+
+    let mut f = choose();
+    let Op::CheckedAdd(lhs, _) = &mut f.blocks[1].instructions[0].op else {
+        panic!()
+    };
+    *lhs = ValueId(0);
+    let Op::Call { args, .. } = &mut f.blocks[3].instructions[0].op else {
+        panic!()
+    };
+    args.push(ValueId(3));
+    f.blocks[3].instructions[0].result.ty = Bool;
+    *exit_mut(&mut f, 3) = Exit::Return(ValueId(0));
+    add("operand_call_and_return_types", program(vec![f]));
+
+    let mut f = choose();
+    let Op::Call { args, .. } = &mut f.blocks[3].instructions[0].op else {
+        panic!()
+    };
+    args[0] = ValueId(0);
+    add("call_argument_type", program(vec![f]));
+
+    let span = at(0, 5);
+    let mut f = core::Function::new(signature("f", &[], IrTy::Unit));
+    let b = f.block(span, []);
+    let unit = f.emit(b, span, IrTy::Unit, Op::Perform(PRINT, vec![]));
+    f.finish(b, span, Exit::Return(unit));
+    add("effects_must_be_declared", program(vec![f]));
+    add(
+        "callee_row_must_be_listed",
+        program(vec![bad_call_row(), loop_record_effect()]),
+    );
+
+    let mut f = choose();
+    f.blocks[0].params[2].ty = Bool;
+    let Exit::Jump(e) = exit_mut(&mut f, 2) else {
+        panic!()
+    };
+    e.target = BlockId(0);
+    add("entry_signature_and_edges_to_entry", program(vec![f]));
+
+    let mut f = choose();
+    f.blocks[2].terminator = None;
+    f.blocks[3].instructions[0].result.id = ValueId(4);
+    *exit_mut(&mut f, 3) = Exit::Return(ValueId(4));
+    add(
+        "missing_terminator_and_duplicate_definition",
+        program(vec![f]),
+    );
+
+    let mut f = choose();
+    f.blocks[1].instructions[0].result.id = ValueId(40);
+    f.blocks[1].instructions[0].result.span.file = 3;
+    let Exit::Jump(e) = exit_mut(&mut f, 1) else {
+        panic!()
+    };
+    e.args = vec![ValueId(40)];
+    e.target = BlockId(9);
+    f.blocks[3].params[0].ty = IrTy::Param(TypeParamId(0));
+    add("ids_spans_and_open_types", program(vec![f]));
+
+    add(
+        "missing_entry",
+        program(vec![core::Function::new(signature("f", &[], Int))]),
+    );
+    add(
+        "instruction_shapes_fields_and_declarations",
+        program(vec![bad_aggregates()]),
+    );
+
+    let mut bad0 = id();
+    bad0.blocks[0].terminator = None;
+    let mut bad1 = choose();
+    bad1.blocks[0].terminator = None;
+    let mut p = program(vec![bad1, loop_exit()]);
+    p.functions[0] = bad0;
+    add("violations_are_sorted_across_functions", p);
+
+    let mut p = program(vec![]);
+    p.adts[POINT.0].module = ModuleId(99);
+    p.functions[0].signature.module = ModuleId(7);
+    add("declarations_name_known_modules", p);
+
+    let mut p = program(vec![]);
+    p.modules.clear();
+    add("no_modules", p);
+
+    let mut p = program(vec![]);
+    let Shape::Enum(variants) = &mut p.adts[OPT.0].shape else {
+        panic!()
+    };
+    variants[1].1 = vec![
+        field("1", IrTy::Param(TypeParamId(1))),
+        field(
+            "2",
+            IrTy::Function(
+                vec![IrTy::Dyn(TraitId(0), vec![])],
+                Box::new(IrTy::Adt(AdtId(9), vec![])),
+                Effects {
+                    operations: [EffectOpId(5)].into(),
+                    tail: Some(RowParamId(0)),
+                },
+            ),
+        ),
+        field("3", IrTy::Adt(OPT, vec![])),
+        field("4", IrTy::Environment(FnId(3))),
+    ];
+    add("adt_fields_are_scoped_and_closed", p);
+
+    let mut p = program(vec![]);
+    p.modules[0].span.file = 3;
+    p.traits.push(named("Show", at(0, 1)));
+    p.traits[0].span.file = 4;
+    p.operations[0].span.file = 5;
+    let opt = &mut p.adts[OPT.0];
+    opt.item.span.file = 6;
+    opt.params[0].span.file = 7;
+    let Shape::Enum(variants) = &mut opt.shape else {
+        panic!()
+    };
+    variants[0].0.span.file = 8;
+    variants[0].1[0].item.span.file = 9;
+    let Shape::Record(fields) = &mut p.adts[POINT.0].shape else {
+        panic!()
+    };
+    fields[1].item.span.file = 10;
+    let sig = &mut p.functions[0].signature;
+    sig.item.span.file = 11;
+    sig.params[0].item.span.file = 12;
+    add("declaration_spans_are_in_range", p);
+
+    let mut p = program(vec![]);
+    p.traits.push(named("Show", at(0, 1)));
+    p.adts[E.0].params.push(named("U", at(0, 1)));
+    p.functions[0].signature.result = IrTy::Dyn(TraitId(0), vec![IrTy::Slice(Box::new(Int))]);
+    p.functions[0].signature.effects = Effects {
+        operations: [PRINT, EffectOpId(2)].into(),
+        tail: Some(RowParamId(3)),
+    };
+    add("signature_types_and_rows", p);
+    out
+}

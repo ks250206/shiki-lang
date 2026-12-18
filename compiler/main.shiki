@@ -1,19 +1,37 @@
 module main
 
-// The self-hosted compiler driver (ADR 0259). Phase 5.1 has the lexer only:
+// The self-hosted compiler driver (ADR 0259, ADR 0264).
 //
 //   shiki run compiler/main.shiki --stdin < file.shiki
 //
 // prints the token stream of the standard input, one `Kind start end` line
 // per token (byte offsets) with decoded literal values, and then one
-// `! code start end message` line per lexical diagnostic. The parser (#492)
-// and IR (#493) stages extend this driver.
+// `! code start end message` line per lexical diagnostic.
+//
+//   shiki run compiler/main.shiki --stdin -- core < file.core
+//
+// reads a `shiki-core v1` dump (`shiki_interpreter::ir::dump_core`),
+// prints it again, then `--`, then `ok` or one line per Core violation.
+// The parser (#492) extends this driver.
 
 import lexer
+import verify
 
 async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let args = await Cli.args()?
   let source = await Cli.stdin()?
-  for line in lexer.describe(source) {
+  let stage = match args.get(0) {
+    Some(s) => s,
+    None => "lex",
+  }
+  let lines = if stage == "lex" {
+    lexer.describe(source)
+  } else if stage == "core" {
+    verify.describe(source)
+  } else {
+    return Err("unknown stage " + stage + " (expected lex or core)")
+  }
+  for line in lines {
     println(line)
   }
   Ok(())

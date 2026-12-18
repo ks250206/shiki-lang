@@ -231,8 +231,9 @@ fn behavior(b: Behavior) -> &'static str {
     }
 }
 
-/// Types read like the source language, with declarations by index.
-pub(super) fn ty(t: &IrTy) -> String {
+/// Types read like the source language, with declarations by index
+/// (exported as `dump_ty` for violation reports, ADR 0264).
+pub fn ty(t: &IrTy) -> String {
     let list = |ts: &[IrTy]| ts.iter().map(ty).collect::<Vec<_>>().join(", ");
     match t {
         IrTy::Unit => "Unit".into(),

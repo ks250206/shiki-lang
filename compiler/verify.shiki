@@ -1,0 +1,1346 @@
+module verify
+
+// The Core verifier (ADR 0261), a port of
+// `crates/shiki-interpreter/src/ir/verify.rs` (ADR 0264) with the same
+// rules, in the same check order, giving the same violations sorted the
+// same way.
+//
+// Declarations (modules, traits, operations, ADTs) are checked first. Per
+// function, one pass registers every definition, a second checks uses,
+// types, edges and exits. Dominance (Cooper, Harvey and Kennedy) is
+// required only in blocks reachable from entry; every other check covers
+// all blocks. `describe` prints the reprint and the report of a dump, the
+// line format the differential test `crates/shiki-cli/tests/selfhost_ir.rs`
+// compares with the Rust verifier.
+
+import dump
+import ir
+
+// A top-level declaration, ordered as `dump.core` prints them.
+pub enum Declaration {
+  Module(Int),
+  Trait(Int),
+  Operation(Int),
+  Adt(Int),
+}
+
+// `ViolationKind`, with every index as an `Int`.
+pub enum ViolationKind {
+  EntrySignatureMismatch,
+  EdgeToEntry,
+  MissingTerminator,
+  UndefinedValue,
+  MissingEntry,
+  DuplicateDefinition,
+  ValueOutOfRange,
+  DominanceViolation,
+  UnknownBlock(Int),
+  UnknownModule(Int),
+  UnknownFunction(Int),
+  UnknownAdt(Int),
+  UnknownTrait(Int),
+  UnknownEffect(Int),
+  UnknownVariant(Int),
+  UnknownField(Int),
+  SpanOutOfRange,
+  OpenType,
+  UnknownTypeParam(Int),
+  OpenEffectRow,
+  // Expected and found.
+  TypeMismatch(ir.Ty, ir.Ty),
+  ArityMismatch(Int, Int),
+  ShapeMismatch(String, ir.Ty),
+  DuplicateField(Int),
+  MissingField(Int),
+  DuplicateCase(Int),
+  NonExhaustiveSwitch(Int),
+  UndeclaredEffect(Int),
+}
+
+// `function` is None for a top-level declaration (`declaration`); `index`
+// is None for declarations and parameters, the instruction count for the
+// exit.
+pub struct Violation {
+  pub function: Option[Int],
+  pub declaration: Option[Declaration],
+  pub block: Option[Int],
+  pub index: Option[Int],
+  pub value: Option[Int],
+  pub span: ir.Span,
+  pub kind: ViolationKind,
+}
+
+// A violation at the current location: its value and kind.
+struct Report {
+  value: Option[Int],
+  kind: ViolationKind,
+}
+
+fn report(value: Option[Int], kind: ViolationKind) -> Array[Report] {
+  [Report { value, kind }]
+}
+
+// ---- types ----------------------------------------------------------------
+
+fn span_ok(p: ir.Program, s: ir.Span) -> Bool {
+  p.source_file_count == 0 || ir.is_synthetic(s) || s.file < p.source_file_count
+}
+
+// Every declaration a type names must exist. `scope` is the number of type
+// parameters in scope (an ADT field); None means Core, where none may
+// occur.
+fn ty_violations(p: ir.Program, t: ir.Ty, scope: Option[Int]) -> Array[ViolationKind] {
+  match t {
+    ir.Ty.Param(n) => {
+      match scope {
+        None => [ViolationKind.OpenType],
+        Some(count) => if n >= count { [ViolationKind.UnknownTypeParam(n)] } else { [] },
+      }
+    },
+    ir.Ty.Adt(id, args) => {
+      let mut out: Array[ViolationKind] = []
+      match p.adts.get(id) {
+        None => {
+          out = out.push(ViolationKind.UnknownAdt(id))
+        },
+        Some(adt) => {
+          if adt.params.len() != args.len() {
+            out = out.push(ViolationKind.ArityMismatch(adt.params.len(), args.len()))
+          }
+        },
+      }
+      for a in args {
+        out = out.concat(ty_violations(p, a, scope))
+      }
+      out
+    },
+    ir.Ty.Dyn(id, args) => {
+      let mut out: Array[ViolationKind] = []
+      if id >= p.traits.len() {
+        out = out.push(ViolationKind.UnknownTrait(id))
+      }
+      for a in args {
+        out = out.concat(ty_violations(p, a, scope))
+      }
+      out
+    },
+    ir.Ty.Array(e) => ty_violations(p, e, scope),
+    ir.Ty.Slice(e) => ty_violations(p, e, scope),
+    ir.Ty.Function(params, result, r) => {
+      let mut out: Array[ViolationKind] = []
+      for a in params {
+        out = out.concat(ty_violations(p, a, scope))
+      }
+      out = out.concat(ty_violations(p, result, scope))
+      out.concat(effects_violations(p, r))
+    },
+    ir.Ty.Environment(f) => if f >= p.functions.len() { [ViolationKind.UnknownFunction(f)] } else { [] },
+    _ => [],
+  }
+}
+
+// Every operation must be declared and the row closed.
+fn effects_violations(p: ir.Program, r: ir.Effects) -> Array[ViolationKind] {
+  let mut out: Array[ViolationKind] = []
+  for op in r.operations {
+    if op >= p.operations.len() {
+      out = out.push(ViolationKind.UnknownEffect(op))
+    }
+  }
+  if r.tail.is_some() {
+    out = out.push(ViolationKind.OpenEffectRow)
+  }
+  out
+}
+
+// Replace declaration parameters by the instance's arguments.
+fn subst(t: ir.Ty, args: Array[ir.Ty]) -> ir.Ty {
+  match t {
+    ir.Ty.Param(n) => {
+      match args.get(n) {
+        Some(a) => a,
+        None => t,
+      }
+    },
+    ir.Ty.Adt(id, ts) => ir.Ty.Adt(id, all(ts, args)),
+    ir.Ty.Dyn(id, ts) => ir.Ty.Dyn(id, all(ts, args)),
+    ir.Ty.Array(e) => ir.Ty.Array(subst(e, args)),
+    ir.Ty.Slice(e) => ir.Ty.Slice(subst(e, args)),
+    ir.Ty.Function(ps, r, e) => ir.Ty.Function(all(ps, args), subst(r, args), e),
+    _ => t,
+  }
+}
+
+fn all(ts: Array[ir.Ty], args: Array[ir.Ty]) -> Array[ir.Ty] {
+  let mut out: Array[ir.Ty] = []
+  for t in ts {
+    out = out.push(subst(t, args))
+  }
+  out
+}
+
+// ---- declarations ---------------------------------------------------------
+
+fn at_declaration(d: Declaration, s: ir.Span, kind: ViolationKind) -> Violation {
+  Violation { function: None, declaration: Some(d), block: None, index: None, value: None, span: s, kind }
+}
+
+fn span_check(p: ir.Program, d: Declaration, s: ir.Span) -> Array[Violation] {
+  if span_ok(p, s) {
+    []
+  } else {
+    [at_declaration(d, s, ViolationKind.SpanOutOfRange)]
+  }
+}
+
+// Modules, traits, operations and ADTs, in that order.
+fn check_declarations(p: ir.Program) -> Array[Violation] {
+  let mut out: Array[Violation] = []
+  for (i, m) in p.modules.iter().enumerate() {
+    out = out.concat(span_check(p, Declaration.Module(i), m.span))
+  }
+  for (i, t) in p.traits.iter().enumerate() {
+    out = out.concat(span_check(p, Declaration.Trait(i), t.span))
+  }
+  for (i, e) in p.operations.iter().enumerate() {
+    out = out.concat(span_check(p, Declaration.Operation(i), e.span))
+  }
+  for (i, adt) in p.adts.iter().enumerate() {
+    out = out.concat(check_adt(p, Declaration.Adt(i), adt))
+  }
+  out
+}
+
+fn check_adt(p: ir.Program, d: Declaration, adt: ir.Adt) -> Array[Violation] {
+  let mut out = span_check(p, d, adt.item.span)
+  if adt.module_id >= p.modules.len() {
+    out = out.push(at_declaration(d, adt.item.span, ViolationKind.UnknownModule(adt.module_id)))
+  }
+  for param in adt.params {
+    out = out.concat(span_check(p, d, param.span))
+  }
+  // Every variant name first, then every field, as Rust collects them.
+  let mut fields: Array[ir.Field] = []
+  match adt.shape {
+    ir.Shape.Record(fs) => {
+      fields = fs
+    },
+    ir.Shape.Enum(vs) => {
+      for v in vs {
+        out = out.concat(span_check(p, d, v.item.span))
+        fields = fields.concat(v.fields)
+      }
+    },
+  }
+  for f in fields {
+    out = out.concat(span_check(p, d, f.item.span))
+    for kind in ty_violations(p, f.ty, Some(adt.params.len())) {
+      out = out.push(at_declaration(d, f.item.span, kind))
+    }
+  }
+  out
+}
+
+// ---- functions ------------------------------------------------------------
+
+// Where a value is defined. Position 0 is a block parameter, k + 1 the
+// result of instruction k.
+struct Site {
+  block: Int,
+  position: Int,
+}
+
+// One function under check: the definitions of the first pass and the
+// immediate dominator of each block (None when unreachable from entry).
+struct Check {
+  program: ir.Program,
+  id: Int,
+  function: ir.Function,
+  defs: Map[Int, (Site, ir.Ty)],
+  idom: Array[Option[Int]],
+}
+
+fn located(c: Check, block: Option[Int], index: Option[Int], s: ir.Span, reports: Array[Report]) -> Array[Violation] {
+  let mut out: Array[Violation] = []
+  for r in reports {
+    out = out.push(Violation { function: Some(c.id), declaration: None, block, index, value: r.value, span: s, kind: r.kind })
+  }
+  out
+}
+
+fn kinds(ks: Array[ViolationKind]) -> Array[Report] {
+  let mut out: Array[Report] = []
+  for k in ks {
+    out = out.push(Report { value: None, kind: k })
+  }
+  out
+}
+
+// Core types are closed and name only declared items.
+fn closed_ty(c: Check, t: ir.Ty) -> Array[Report] {
+  kinds(ty_violations(c.program, t, None))
+}
+
+fn closed_effects(c: Check, r: ir.Effects) -> Array[Report] {
+  kinds(effects_violations(c.program, r))
+}
+
+fn span_in_range(c: Check, s: ir.Span) -> Array[Report] {
+  if span_ok(c.program, s) {
+    []
+  } else {
+    report(None, ViolationKind.SpanOutOfRange)
+  }
+}
+
+fn check_function(p: ir.Program, id: Int, f: ir.Function) -> Array[Violation] {
+  let sig = f.signature
+  let empty: Map[Int, (Site, ir.Ty)] = Map.new()
+  let mut c = Check { program: p, id, function: f, defs: empty, idom: [] }
+  let mut head = span_in_range(c, sig.item.span)
+  if sig.module_id >= p.modules.len() {
+    head = head.concat(report(None, ViolationKind.UnknownModule(sig.module_id)))
+  }
+  let mut out = located(c, None, None, sig.item.span, head)
+  for param in sig.params {
+    let rs = span_in_range(c, param.item.span).concat(closed_ty(c, param.ty))
+    out = out.concat(located(c, None, None, param.item.span, rs))
+  }
+  let tail = closed_ty(c, sig.result).concat(closed_effects(c, sig.row))
+  out = out.concat(located(c, None, None, sig.item.span, tail))
+  if f.blocks.is_empty() {
+    return out.concat(located(c, None, None, sig.item.span, report(None, ViolationKind.MissingEntry)))
+  }
+  let (defs, registered) = register_definitions(c)
+  c.defs = defs
+  c.idom = dominators(f.blocks)
+  out = out.concat(registered)
+  for (b, block) in f.blocks.iter().enumerate() {
+    out = out.concat(check_block(c, b, block))
+  }
+  out
+}
+
+fn register_definitions(c: Check) -> (Map[Int, (Site, ir.Ty)], Array[Violation]) {
+  let blocks = c.function.blocks
+  let mut count = 0
+  for block in blocks {
+    count += block.params.len() + block.instructions.len()
+  }
+  let mut defs: Map[Int, (Site, ir.Ty)] = Map.new()
+  let mut out: Array[Violation] = []
+  for (b, block) in blocks.iter().enumerate() {
+    let mut all: Array[(Option[Int], ir.Definition)] = []
+    for d in block.params {
+      all = all.push((None, d))
+    }
+    for (i, inst) in block.instructions.iter().enumerate() {
+      all = all.push((Some(i), inst.result))
+    }
+    for (index, def) in all {
+      let mut rs: Array[Report] = []
+      if def.id >= count {
+        rs = rs.concat(report(Some(def.id), ViolationKind.ValueOutOfRange))
+      }
+      let position = match index {
+        None => 0,
+        Some(i) => i + 1,
+      }
+      if defs.get(def.id).is_none() {
+        defs = defs.insert(def.id, (Site { block: b, position }, def.ty))
+      } else {
+        rs = rs.concat(report(Some(def.id), ViolationKind.DuplicateDefinition))
+      }
+      out = out.concat(located(c, Some(b), index, def.span, rs))
+    }
+  }
+  (defs, out)
+}
+
+fn check_block(c: Check, b: Int, block: ir.Block) -> Array[Violation] {
+  let sig = c.function.signature
+  let mut head = span_in_range(c, block.span)
+  if b == 0 {
+    let mut matches = block.params.len() == sig.params.len()
+    if matches {
+      for (i, d) in block.params.iter().enumerate() {
+        if d.ty != sig.params[i].ty {
+          matches = false
+        }
+      }
+    }
+    if !matches {
+      head = head.concat(report(None, ViolationKind.EntrySignatureMismatch))
+    }
+  }
+  let mut out = located(c, Some(b), None, block.span, head)
+  for d in block.params {
+    let rs = span_in_range(c, d.span).concat(closed_ty(c, d.ty))
+    out = out.concat(located(c, Some(b), None, d.span, rs))
+  }
+  for (i, inst) in block.instructions.iter().enumerate() {
+    let r = inst.result
+    let rs = span_in_range(c, r.span).concat(closed_ty(c, r.ty)).concat(check_op(c, b, i + 1, inst.op, r.ty, r.id))
+    out = out.concat(located(c, Some(b), Some(i), r.span, rs))
+  }
+  let end = block.instructions.len()
+  match block.terminator {
+    None => out.concat(located(c, Some(b), Some(end), block.span, report(None, ViolationKind.MissingTerminator))),
+    Some(t) => {
+      let rs = span_in_range(c, t.span).concat(check_exit(c, b, end + 1, t.kind))
+      out.concat(located(c, Some(b), Some(end), t.span, rs))
+    },
+  }
+}
+
+// ---- values ---------------------------------------------------------------
+
+// Check the availability of `v` at `position` of block `b` and give its
+// type when defined.
+fn use_value(c: Check, b: Int, position: Int, v: Int) -> (Option[ir.Ty], Array[Report]) {
+  match c.defs.get(v) {
+    None => (None, report(Some(v), ViolationKind.UndefinedValue)),
+    Some((site, t)) => {
+      let available = if site.block == b {
+        site.position < position
+      } else if c.idom[b].is_none() {
+        // Unreachable users: any definition elsewhere is vacuously
+        // dominating; see ADR 0261.
+        true
+      } else {
+        strictly_dominates(c.idom, site.block, b)
+      }
+      if available {
+        (Some(t), [])
+      } else {
+        (Some(t), report(Some(v), ViolationKind.DominanceViolation))
+      }
+    },
+  }
+}
+
+fn uses(c: Check, b: Int, position: Int, vs: Array[Int]) -> Array[Report] {
+  let mut out: Array[Report] = []
+  for v in vs {
+    let (_, rs) = use_value(c, b, position, v)
+    out = out.concat(rs)
+  }
+  out
+}
+
+fn strictly_dominates(idom: Array[Option[Int]], d: Int, b: Int) -> Bool {
+  let mut b = b
+  loop {
+    match idom[b] {
+      None => return false,
+      Some(parent) => {
+        if parent == b {
+          // Entry.
+          return false
+        }
+        if parent == d {
+          return true
+        }
+        b = parent
+      },
+    }
+  }
+}
+
+// Use and require an exact type.
+fn expect(c: Check, b: Int, position: Int, v: Int, expected: ir.Ty) -> Array[Report] {
+  let (found, rs) = use_value(c, b, position, v)
+  match found {
+    Some(t) => rs.concat(same(Some(v), expected, t)),
+    None => rs,
+  }
+}
+
+fn same(value: Option[Int], expected: ir.Ty, found: ir.Ty) -> Array[Report] {
+  if expected != found {
+    report(value, ViolationKind.TypeMismatch(expected, found))
+  } else {
+    []
+  }
+}
+
+fn arity(value: Option[Int], expected: Int, found: Int) -> Array[Report] {
+  if expected != found {
+    report(value, ViolationKind.ArityMismatch(expected, found))
+  } else {
+    []
+  }
+}
+
+fn shape(value: Option[Int], expected: String, found: ir.Ty) -> Array[Report] {
+  report(value, ViolationKind.ShapeMismatch(expected, found))
+}
+
+// Use every argument, then match the defined ones against `params`.
+fn args_against(c: Check, b: Int, position: Int, args: Array[Int], params: Array[ir.Ty], result: Option[Int]) -> Array[Report] {
+  let mut out: Array[Report] = []
+  let mut found: Array[Option[ir.Ty]] = []
+  for v in args {
+    let (t, rs) = use_value(c, b, position, v)
+    out = out.concat(rs)
+    found = found.push(t)
+  }
+  if params.len() != args.len() {
+    return out.concat(arity(result, params.len(), args.len()))
+  }
+  for (i, v) in args.iter().enumerate() {
+    match found[i] {
+      Some(t) => {
+        out = out.concat(same(Some(v), params[i], t))
+      },
+      None => {},
+    }
+  }
+  out
+}
+
+// ---- declarations seen from a function ------------------------------------
+
+fn function_known(c: Check, f: Int) -> (Bool, Array[Report]) {
+  if f < c.program.functions.len() {
+    (true, [])
+  } else {
+    (false, report(None, ViolationKind.UnknownFunction(f)))
+  }
+}
+
+fn effect_known(c: Check, op: Int) -> (Bool, Array[Report]) {
+  if op < c.program.operations.len() {
+    (true, [])
+  } else {
+    (false, report(None, ViolationKind.UnknownEffect(op)))
+  }
+}
+
+fn declared_by_caller(c: Check, op: Int) -> Array[Report] {
+  if c.function.signature.row.operations.contains(op) {
+    []
+  } else {
+    report(None, ViolationKind.UndeclaredEffect(op))
+  }
+}
+
+// An unknown effect, or a known one the caller's row lacks.
+fn performed(c: Check, op: Int) -> Array[Report] {
+  let (known, rs) = effect_known(c, op)
+  if known {
+    rs.concat(declared_by_caller(c, op))
+  } else {
+    rs
+  }
+}
+
+fn unknown_adt(c: Check, t: ir.Ty) -> Bool {
+  match t {
+    ir.Ty.Adt(id, _) => id >= c.program.adts.len(),
+    _ => false,
+  }
+}
+
+// Instantiated field types of a record ADT.
+fn record_fields(c: Check, value: Option[Int], t: ir.Ty) -> (Option[Array[ir.Ty]], Array[Report]) {
+  match t {
+    ir.Ty.Adt(id, args) => {
+      match c.program.adts.get(id) {
+        Some(adt) => {
+          match adt.shape {
+            ir.Shape.Record(fs) => {
+              if adt.params.len() != args.len() {
+                // Reported by closed_ty.
+                return (None, [])
+              }
+              let mut out: Array[ir.Ty] = []
+              for f in fs {
+                out = out.push(subst(f.ty, args))
+              }
+              return (Some(out), [])
+            },
+            _ => {},
+          }
+        },
+        None => {},
+      }
+    },
+    _ => {},
+  }
+  if unknown_adt(c, t) {
+    (None, [])
+  } else {
+    (None, shape(value, "record", t))
+  }
+}
+
+// Instantiated payload types of every variant of an enum ADT.
+fn enum_variants(c: Check, value: Option[Int], t: ir.Ty) -> (Option[Array[Array[ir.Ty]]], Array[Report]) {
+  match t {
+    ir.Ty.Adt(id, args) => {
+      match c.program.adts.get(id) {
+        Some(adt) => {
+          match adt.shape {
+            ir.Shape.Enum(vs) => {
+              if adt.params.len() != args.len() {
+                return (None, [])
+              }
+              let mut out: Array[Array[ir.Ty]] = []
+              for v in vs {
+                out = out.push(all(field_types(v.fields), args))
+              }
+              return (Some(out), [])
+            },
+            _ => {},
+          }
+        },
+        None => {},
+      }
+    },
+    _ => {},
+  }
+  if unknown_adt(c, t) {
+    (None, [])
+  } else {
+    (None, shape(value, "enum", t))
+  }
+}
+
+fn field_types(fs: Array[ir.Field]) -> Array[ir.Ty] {
+  let mut out: Array[ir.Ty] = []
+  for f in fs {
+    out = out.push(f.ty)
+  }
+  out
+}
+
+// Some(None) when the enum is known but the variant is not.
+fn enum_payload(c: Check, value: Option[Int], t: ir.Ty, variant: Int) -> (Option[Option[Array[ir.Ty]]], Array[Report]) {
+  let (variants, rs) = enum_variants(c, value, t)
+  match variants {
+    None => (None, rs),
+    Some(vs) => {
+      if variant < vs.len() {
+        (Some(Some(vs[variant])), rs)
+      } else {
+        (Some(None), rs.concat(report(value, ViolationKind.UnknownVariant(variant))))
+      }
+    },
+  }
+}
+
+// ---- instructions ---------------------------------------------------------
+
+fn literal_ty(l: ir.Literal) -> ir.Ty {
+  match l {
+    ir.Literal.Unit => ir.Ty.Unit,
+    ir.Literal.Int(_) => ir.Ty.Int,
+    ir.Literal.Bool(_) => ir.Ty.Bool,
+  }
+}
+
+fn is_sequence(t: ir.Ty) -> Bool {
+  match t {
+    ir.Ty.Array(_) => true,
+    ir.Ty.Slice(_) => true,
+    ir.Ty.String => true,
+    ir.Ty.StrView => true,
+    _ => false,
+  }
+}
+
+fn check_op(c: Check, b: Int, position: Int, op: ir.Op, t: ir.Ty, result: Int) -> Array[Report] {
+  let r = Some(result)
+  match op {
+    ir.Op.Literal(l) => same(r, literal_ty(l), t),
+    ir.Op.CheckedAdd(x, y) => expect(c, b, position, x, ir.Ty.Int).concat(expect(c, b, position, y, ir.Ty.Int)).concat(same(r, ir.Ty.Int, t)),
+    ir.Op.CheckedDiv(x, y) => expect(c, b, position, x, ir.Ty.Int).concat(expect(c, b, position, y, ir.Ty.Int)).concat(same(r, ir.Ty.Int, t)),
+    ir.Op.Call(target, args, row) => check_call(c, b, position, target, args, row, t, result),
+    ir.Op.Perform(e, args) => uses(c, b, position, args).concat(performed(c, e)),
+    ir.Op.Record(fields) => check_record(c, b, position, fields, t, result),
+    ir.Op.Field(v, field) => {
+      let (found, rs) = use_value(c, b, position, v)
+      match found {
+        None => rs,
+        Some(ft) => {
+          let (fields, more) = record_fields(c, Some(v), ft)
+          let out = rs.concat(more)
+          match fields {
+            None => out,
+            Some(fs) => {
+              match fs.get(field) {
+                Some(expected) => out.concat(same(r, expected, t)),
+                None => out.concat(report(Some(v), ViolationKind.UnknownField(field))),
+              }
+            },
+          }
+        },
+      }
+    },
+    ir.Op.Variant(variant, args) => {
+      let (payload, rs) = enum_payload(c, r, t, variant)
+      match payload {
+        Some(Some(params)) => rs.concat(args_against(c, b, position, args, params, r)),
+        _ => rs.concat(uses(c, b, position, args)),
+      }
+    },
+    ir.Op.IsVariant(v, variant) => {
+      let (found, rs) = use_value(c, b, position, v)
+      let mut out = rs
+      match found {
+        Some(ft) => {
+          let (_, more) = enum_payload(c, Some(v), ft, variant)
+          out = out.concat(more)
+        },
+        None => {},
+      }
+      out.concat(same(r, ir.Ty.Bool, t))
+    },
+    ir.Op.Array(elements) => {
+      match t {
+        ir.Ty.Array(e) => {
+          let mut out: Array[Report] = []
+          for v in elements {
+            out = out.concat(expect(c, b, position, v, e))
+          }
+          out
+        },
+        _ => shape(r, "array", t).concat(uses(c, b, position, elements)),
+      }
+    },
+    ir.Op.Length(v) => {
+      let (found, rs) = use_value(c, b, position, v)
+      let mut out = rs
+      match found {
+        Some(ft) => {
+          if !is_sequence(ft) {
+            out = out.concat(shape(Some(v), "sequence", ft))
+          }
+        },
+        None => {},
+      }
+      out.concat(same(r, ir.Ty.Int, t))
+    },
+    ir.Op.Index(source, at) => {
+      let (source_ty, rs) = use_value(c, b, position, source)
+      let out = rs.concat(expect(c, b, position, at, ir.Ty.Int))
+      match source_ty {
+        Some(ir.Ty.Array(e)) => out.concat(same(r, e, t)),
+        Some(ir.Ty.Slice(e)) => out.concat(same(r, e, t)),
+        Some(other) => out.concat(shape(Some(source), "array or slice", other)),
+        None => out,
+      }
+    },
+    ir.Op.View(source, start, end) => {
+      let (source_ty, rs) = use_value(c, b, position, source)
+      let out = rs.concat(expect(c, b, position, start, ir.Ty.Int)).concat(expect(c, b, position, end, ir.Ty.Int))
+      match source_ty {
+        Some(ir.Ty.Array(e)) => out.concat(same(r, ir.Ty.Slice(e), t)),
+        Some(ir.Ty.Slice(e)) => out.concat(same(r, ir.Ty.Slice(e), t)),
+        Some(ir.Ty.String) => out.concat(same(r, ir.Ty.StrView, t)),
+        Some(ir.Ty.StrView) => out.concat(same(r, ir.Ty.StrView, t)),
+        Some(other) => out.concat(shape(Some(source), "array, slice or string", other)),
+        None => out,
+      }
+    },
+    ir.Op.Environment(f, captures) => {
+      let out = uses(c, b, position, captures)
+      let (known, rs) = function_known(c, f)
+      if known {
+        out.concat(rs).concat(same(r, ir.Ty.Environment(f), t))
+      } else {
+        out.concat(rs)
+      }
+    },
+    ir.Op.Capture(env, _) => {
+      let (found, rs) = use_value(c, b, position, env)
+      match found {
+        Some(ir.Ty.Environment(_)) => rs,
+        Some(other) => rs.concat(shape(Some(env), "environment", other)),
+        None => rs,
+      }
+    },
+    ir.Op.Closure(f, env) => check_closure(c, b, position, f, env, t, r),
+  }
+}
+
+fn check_closure(c: Check, b: Int, position: Int, f: Int, env: Int, t: ir.Ty, r: Option[Int]) -> Array[Report] {
+  let (env_ty, rs) = use_value(c, b, position, env)
+  let (known, more) = function_known(c, f)
+  let mut out = rs.concat(more)
+  if !known {
+    return out
+  }
+  let expected_env = ir.Ty.Environment(f)
+  match env_ty {
+    Some(found) => {
+      out = out.concat(same(Some(env), expected_env, found))
+    },
+    None => {},
+  }
+  let sig = c.program.functions[f].signature
+  if sig.params.is_empty() {
+    return out.concat(arity(r, 1, 0))
+  }
+  let first = sig.params[0]
+  if first.ty != expected_env {
+    return out.concat(same(r, expected_env, first.ty))
+  }
+  let mut rest: Array[ir.Ty] = []
+  for i in 1..<sig.params.len() {
+    rest = rest.push(sig.params[i].ty)
+  }
+  out.concat(same(r, ir.Ty.Function(rest, sig.result, sig.row), t))
+}
+
+// The parameter types, result type and row of a callee.
+struct Callee {
+  params: Array[ir.Ty],
+  result: ir.Ty,
+  row: ir.Effects,
+}
+
+fn callee_of(sig: ir.Signature, skip: Int) -> Callee {
+  let mut params: Array[ir.Ty] = []
+  for i in skip..<sig.params.len() {
+    params = params.push(sig.params[i].ty)
+  }
+  Callee { params, result: sig.result, row: sig.row }
+}
+
+fn check_call(c: Check, b: Int, position: Int, target: ir.Callee, args: Array[Int], row: ir.Effects, t: ir.Ty, result: Int) -> Array[Report] {
+  let r = Some(result)
+  let mut out = closed_effects(c, row)
+  let mut callee: Option[Callee] = None
+  match target {
+    ir.Callee.Direct(f) => {
+      let (known, rs) = function_known(c, f)
+      out = out.concat(rs)
+      if known {
+        callee = Some(callee_of(c.program.functions[f].signature, 0))
+      }
+    },
+    ir.Callee.Closure(v) => {
+      let (found, rs) = use_value(c, b, position, v)
+      out = out.concat(rs)
+      match found {
+        Some(ir.Ty.Function(params, res, fr)) => {
+          callee = Some(Callee { params, result: res, row: fr })
+        },
+        Some(other) => {
+          out = out.concat(shape(Some(v), "function", other))
+        },
+        None => {},
+      }
+    },
+    ir.Callee.Dyn(receiver, method) => {
+      let (found, rs) = use_value(c, b, position, receiver)
+      out = out.concat(rs)
+      match found {
+        Some(ir.Ty.Dyn(_, _)) => {},
+        Some(other) => {
+          out = out.concat(shape(Some(receiver), "dyn", other))
+        },
+        None => {},
+      }
+      // The method's first parameter is the receiver (ADR 0258).
+      let (known, more) = function_known(c, method)
+      out = out.concat(more)
+      if known {
+        let sig = c.program.functions[method].signature
+        if sig.params.is_empty() {
+          out = out.concat(arity(r, 1, 0))
+        } else {
+          callee = Some(callee_of(sig, 1))
+        }
+      }
+    },
+  }
+  match callee {
+    Some(k) => {
+      out = out.concat(args_against(c, b, position, args, k.params, r)).concat(same(r, k.result, t))
+      for op in k.row.operations {
+        if !row.operations.contains(op) {
+          out = out.concat(report(r, ViolationKind.UndeclaredEffect(op)))
+        }
+      }
+    },
+    None => {
+      out = out.concat(uses(c, b, position, args))
+    },
+  }
+  for op in row.operations {
+    out = out.concat(performed(c, op))
+  }
+  out
+}
+
+fn check_record(c: Check, b: Int, position: Int, fields: Array[(Int, Int)], t: ir.Ty, result: Int) -> Array[Report] {
+  let r = Some(result)
+  let (expected, rs) = record_fields(c, r, t)
+  let mut out = rs
+  let mut seen: Set[Int] = Set.new()
+  for (field, v) in fields {
+    let (found, used) = use_value(c, b, position, v)
+    out = out.concat(used)
+    match expected {
+      None => {},
+      Some(es) => {
+        if seen.contains(field) {
+          out = out.concat(report(Some(v), ViolationKind.DuplicateField(field)))
+        }
+        seen = seen.insert(field)
+        match es.get(field) {
+          None => {
+            out = out.concat(report(Some(v), ViolationKind.UnknownField(field)))
+          },
+          Some(e) => {
+            match found {
+              Some(ft) => {
+                out = out.concat(same(Some(v), e, ft))
+              },
+              None => {},
+            }
+          },
+        }
+      },
+    }
+  }
+  match expected {
+    Some(es) => {
+      for i in 0..<es.len() {
+        if !seen.contains(i) {
+          out = out.concat(report(r, ViolationKind.MissingField(i)))
+        }
+      }
+    },
+    None => {},
+  }
+  out
+}
+
+// ---- exits ----------------------------------------------------------------
+
+fn check_exit(c: Check, b: Int, position: Int, e: ir.Exit) -> Array[Report] {
+  match e {
+    ir.Exit.Return(v) => expect(c, b, position, v, c.function.signature.result),
+    ir.Exit.Jump(target) => check_edge(c, b, position, target, []),
+    ir.Exit.Branch(condition, yes, no) => expect(c, b, position, condition, ir.Ty.Bool).concat(check_edge(c, b, position, yes, [])).concat(check_edge(c, b, position, no, [])),
+    ir.Exit.Switch(value, cases, default) => check_switch(c, b, position, value, cases, default),
+    _ => [],
+  }
+}
+
+fn check_switch(c: Check, b: Int, position: Int, value: Int, cases: Array[ir.SwitchCase], default: Option[ir.Edge]) -> Array[Report] {
+  let (scrutinee, rs) = use_value(c, b, position, value)
+  let mut out = rs
+  let mut variants: Option[Array[Array[ir.Ty]]] = None
+  match scrutinee {
+    Some(st) => {
+      let (vs, more) = enum_variants(c, Some(value), st)
+      out = out.concat(more)
+      variants = vs
+    },
+    None => {},
+  }
+  let mut seen: Set[Int] = Set.new()
+  for case in cases {
+    if seen.contains(case.variant) {
+      out = out.concat(report(Some(value), ViolationKind.DuplicateCase(case.variant)))
+    }
+    seen = seen.insert(case.variant)
+    let mut payload: Option[Array[ir.Ty]] = None
+    match variants {
+      Some(vs) => {
+        match vs.get(case.variant) {
+          Some(p) => {
+            payload = Some(p)
+          },
+          None => {
+            out = out.concat(report(Some(value), ViolationKind.UnknownVariant(case.variant)))
+          },
+        }
+      },
+      None => {},
+    }
+    match payload {
+      Some(p) => {
+        out = out.concat(check_edge(c, b, position, case.edge, p))
+      },
+      // Unknown payload: still check the target and uses, skip arity and
+      // types.
+      None => {
+        let (_, target) = edge_target(c, case.edge)
+        out = out.concat(target).concat(uses(c, b, position, case.edge.args))
+      },
+    }
+  }
+  match default {
+    Some(d) => out.concat(check_edge(c, b, position, d, [])),
+    None => {
+      match variants {
+        Some(vs) => {
+          for i in 0..<vs.len() {
+            if !seen.contains(i) {
+              out = out.concat(report(Some(value), ViolationKind.NonExhaustiveSwitch(i)))
+            }
+          }
+          out
+        },
+        None => out,
+      }
+    },
+  }
+}
+
+// The target block, unless the edge enters entry or leaves the body.
+fn edge_target(c: Check, e: ir.Edge) -> (Option[ir.Block], Array[Report]) {
+  if e.target == 0 {
+    return (None, report(None, ViolationKind.EdgeToEntry))
+  }
+  match c.function.blocks.get(e.target) {
+    Some(block) => (Some(block), []),
+    None => (None, report(None, ViolationKind.UnknownBlock(e.target))),
+  }
+}
+
+// `implicit` types precede the explicit arguments (a switch payload).
+fn check_edge(c: Check, b: Int, position: Int, e: ir.Edge, implicit: Array[ir.Ty]) -> Array[Report] {
+  let (target, rs) = edge_target(c, e)
+  let mut out = rs
+  let block = match target {
+    None => return out.concat(uses(c, b, position, e.args)),
+    Some(block) => block,
+  }
+  let mut incoming: Array[(Option[Int], Option[ir.Ty])] = []
+  for t in implicit {
+    incoming = incoming.push((None, Some(t)))
+  }
+  for v in e.args {
+    let (t, used) = use_value(c, b, position, v)
+    out = out.concat(used)
+    incoming = incoming.push((Some(v), t))
+  }
+  if block.params.len() != incoming.len() {
+    return out.concat(arity(None, block.params.len(), incoming.len()))
+  }
+  for (i, (v, t)) in incoming.iter().enumerate() {
+    match t {
+      Some(found) => {
+        out = out.concat(same(v, block.params[i].ty, found))
+      },
+      None => {},
+    }
+  }
+  out
+}
+
+// ---- dominators -----------------------------------------------------------
+
+// Successor blocks in exit order, including out-of-range targets.
+fn successors(block: ir.Block) -> Array[Int] {
+  match block.terminator {
+    None => [],
+    Some(t) => {
+      match t.kind {
+        ir.Exit.Jump(e) => [e.target],
+        ir.Exit.Branch(_, yes, no) => [yes.target, no.target],
+        ir.Exit.Switch(_, cases, default) => {
+          let mut out: Array[Int] = []
+          for case in cases {
+            out = out.push(case.edge.target)
+          }
+          match default {
+            Some(d) => out.push(d.target),
+            None => out,
+          }
+        },
+        _ => [],
+      }
+    },
+  }
+}
+
+// Cooper, Harvey and Kennedy, "A Simple, Fast Dominance Algorithm". Entry
+// is its own immediate dominator; unreachable blocks get None.
+pub fn dominators(blocks: Array[ir.Block]) -> Array[Option[Int]] {
+  let n = blocks.len()
+  let mut succ: Array[Array[Int]] = []
+  for block in blocks {
+    let mut ss: Array[Int] = []
+    for s in successors(block) {
+      if s < n {
+        ss = ss.push(s)
+      }
+    }
+    succ = succ.push(ss)
+  }
+  // Iterative depth-first postorder from entry.
+  let mut order: Array[Int] = []
+  let mut visited: Array[Bool] = []
+  let mut rank: Array[Int] = []
+  let mut preds: Array[Array[Int]] = []
+  let mut idom: Array[Option[Int]] = []
+  for _ in 0..<n {
+    visited = visited.push(false)
+    rank = rank.push(n)
+    preds = preds.push([])
+    idom = idom.push(None)
+  }
+  let mut stack: Array[(Int, Int)] = [(0, 0)]
+  visited[0] = true
+  while !stack.is_empty() {
+    let top = stack.len() - 1
+    let (node, next) = stack[top]
+    if next < succ[node].len() {
+      let s = succ[node][next]
+      stack[top] = (node, next + 1)
+      if !visited[s] {
+        visited[s] = true
+        stack = stack.push((s, 0))
+      }
+    } else {
+      order = order.push(node)
+      stack = stack.slice(0, top).unwrap()
+    }
+  }
+  for (i, b) in order.iter().enumerate() {
+    rank[b] = i
+  }
+  for b in 0..<n {
+    if visited[b] {
+      for s in succ[b] {
+        preds[s] = preds[s].push(b)
+      }
+    }
+  }
+  idom[0] = Some(0)
+  let mut changed = true
+  while changed {
+    changed = false
+    // Reverse postorder without entry, which comes last in `order`.
+    let mut k = order.len() - 1
+    while k > 0 {
+      k -= 1
+      let b = order[k]
+      let mut new: Option[Int] = None
+      for p in preds[b] {
+        if idom[p].is_some() {
+          new = match new {
+            None => Some(p),
+            Some(cur) => Some(intersect(idom, rank, p, cur)),
+          }
+        }
+      }
+      if new.is_some() && idom[b] != new {
+        idom[b] = new
+        changed = true
+      }
+    }
+  }
+  idom
+}
+
+fn intersect(idom: Array[Option[Int]], rank: Array[Int], a: Int, b: Int) -> Int {
+  let mut a = a
+  let mut b = b
+  while a != b {
+    while rank[a] < rank[b] {
+      a = idom[a].unwrap()
+    }
+    while rank[b] < rank[a] {
+      b = idom[b].unwrap()
+    }
+  }
+  a
+}
+
+// ---- the program ----------------------------------------------------------
+
+fn optional(x: Option[Int]) -> Int {
+  match x {
+    None => -1,
+    Some(n) => n,
+  }
+}
+
+// None before Some, then Module < Trait < Operation < Adt, by index.
+fn declaration_key(d: Option[Declaration]) -> Array[Int] {
+  match d {
+    None => [-1, 0],
+    Some(Declaration.Module(i)) => [0, i],
+    Some(Declaration.Trait(i)) => [1, i],
+    Some(Declaration.Operation(i)) => [2, i],
+    Some(Declaration.Adt(i)) => [3, i],
+  }
+}
+
+// `Violation::sort_key`: (function, declaration, block, index), None
+// before Some.
+fn key(v: Violation) -> Array[Int] {
+  [optional(v.function)].concat(declaration_key(v.declaration)).concat([optional(v.block), optional(v.index)])
+}
+
+fn violation_before(a: Violation, b: Violation) -> Bool {
+  let ka = key(a)
+  let kb = key(b)
+  for i in 0..<ka.len() {
+    if ka[i] != kb[i] {
+      return ka[i] < kb[i]
+    }
+  }
+  false
+}
+
+// A stable insertion sort, as `sort_by_key` keeps check order on ties.
+fn sorted(vs: Array[Violation]) -> Array[Violation] {
+  let mut out: Array[Violation] = []
+  for v in vs {
+    let mut at = out.len()
+    while at > 0 && violation_before(v, out[at - 1]) {
+      at -= 1
+    }
+    out = out.slice(0, at).unwrap().push(v).concat(out.slice(at, out.len()).unwrap())
+  }
+  out
+}
+
+// Certify a whole Core program: the violations sorted by
+// (function, declaration, block, index), ties in check order. Empty means
+// verified.
+pub fn verify(p: ir.Program) -> Array[Violation] {
+  let mut out = check_declarations(p)
+  for (i, f) in p.functions.iter().enumerate() {
+    out = out.concat(check_function(p, i, f))
+  }
+  sorted(out)
+}
+
+// ---- reports --------------------------------------------------------------
+
+fn or_dash(prefix: String, x: Option[Int]) -> String {
+  match x {
+    None => "-",
+    Some(n) => prefix + n.to_string(),
+  }
+}
+
+pub fn kind_text(k: ViolationKind) -> String {
+  match k {
+    ViolationKind.EntrySignatureMismatch => "EntrySignatureMismatch",
+    ViolationKind.EdgeToEntry => "EdgeToEntry",
+    ViolationKind.MissingTerminator => "MissingTerminator",
+    ViolationKind.UndefinedValue => "UndefinedValue",
+    ViolationKind.MissingEntry => "MissingEntry",
+    ViolationKind.DuplicateDefinition => "DuplicateDefinition",
+    ViolationKind.ValueOutOfRange => "ValueOutOfRange",
+    ViolationKind.DominanceViolation => "DominanceViolation",
+    ViolationKind.UnknownBlock(b) => "UnknownBlock(b" + b.to_string() + ")",
+    ViolationKind.UnknownModule(m) => "UnknownModule(m" + m.to_string() + ")",
+    ViolationKind.UnknownFunction(f) => "UnknownFunction(f" + f.to_string() + ")",
+    ViolationKind.UnknownAdt(a) => "UnknownAdt(a" + a.to_string() + ")",
+    ViolationKind.UnknownTrait(t) => "UnknownTrait(tr" + t.to_string() + ")",
+    ViolationKind.UnknownEffect(e) => "UnknownEffect(e" + e.to_string() + ")",
+    ViolationKind.UnknownVariant(v) => "UnknownVariant(#" + v.to_string() + ")",
+    ViolationKind.UnknownField(f) => "UnknownField(." + f.to_string() + ")",
+    ViolationKind.SpanOutOfRange => "SpanOutOfRange",
+    ViolationKind.OpenType => "OpenType",
+    ViolationKind.UnknownTypeParam(p) => "UnknownTypeParam(T" + p.to_string() + ")",
+    ViolationKind.OpenEffectRow => "OpenEffectRow",
+    ViolationKind.TypeMismatch(e, f) => "TypeMismatch(" + dump.ty(e) + ", " + dump.ty(f) + ")",
+    ViolationKind.ArityMismatch(e, f) => "ArityMismatch(" + e.to_string() + ", " + f.to_string() + ")",
+    ViolationKind.ShapeMismatch(e, f) => "ShapeMismatch(" + e + ", " + dump.ty(f) + ")",
+    ViolationKind.DuplicateField(f) => "DuplicateField(." + f.to_string() + ")",
+    ViolationKind.MissingField(f) => "MissingField(." + f.to_string() + ")",
+    ViolationKind.DuplicateCase(v) => "DuplicateCase(#" + v.to_string() + ")",
+    ViolationKind.NonExhaustiveSwitch(v) => "NonExhaustiveSwitch(#" + v.to_string() + ")",
+    ViolationKind.UndeclaredEffect(e) => "UndeclaredEffect(e" + e.to_string() + ")",
+  }
+}
+
+// `function declaration block index value span kind`, `-` when absent.
+pub fn violation_text(v: Violation) -> String {
+  let declaration = match v.declaration {
+    None => "-",
+    Some(Declaration.Module(i)) => "m" + i.to_string(),
+    Some(Declaration.Trait(i)) => "tr" + i.to_string(),
+    Some(Declaration.Operation(i)) => "e" + i.to_string(),
+    Some(Declaration.Adt(i)) => "a" + i.to_string(),
+  }
+  let parts = [or_dash("f", v.function), declaration, or_dash("b", v.block), or_dash("i", v.index), or_dash("v", v.value), dump.span(v.span), kind_text(v.kind)]
+  parts.join(" ")
+}
+
+// `ok`, or one line per violation in order.
+pub fn report_lines(p: ir.Program) -> Array[String] {
+  let vs = verify(p)
+  if vs.is_empty() {
+    return ["ok"]
+  }
+  let mut out: Array[String] = []
+  for v in vs {
+    out = out.push(violation_text(v))
+  }
+  out
+}
+
+// The lines `compiler/main.shiki --stdin -- core` prints for a dump: the
+// reprint, `--` and the report, or `! line N: message` when the text is
+// not a `shiki-core v1` dump.
+pub fn describe(text: String) -> Array[String] {
+  match ir.read(text) {
+    Err(e) => ["! " + e],
+    Ok(p) => {
+      let mut out: Array[String] = []
+      let printed = dump.core(p).split("\n")
+      for i in 0..<printed.len() - 1 {
+        out = out.push(printed[i])
+      }
+      out.push("--").concat(report_lines(p))
+    },
+  }
+}
+
+@test fn dominators_of_diamond_loop_and_irreducible_graphs() {
+  let s = ir.synthetic()
+  let jump = fn(targets: Array[Int]) -> ir.Block {
+    let kind = if targets.is_empty() {
+      ir.Exit.Unreachable
+    } else if targets.len() == 1 {
+      ir.Exit.Jump(ir.Edge { target: targets[0], args: [] })
+    } else {
+      ir.Exit.Branch(0, ir.Edge { target: targets[0], args: [] }, ir.Edge { target: targets[1], args: [] })
+    }
+    ir.Block { span: s, params: [], instructions: [], terminator: Some(ir.Terminator { span: s, kind }) }
+  }
+  // Diamond 0 -> {1, 2} -> 3, a loop 3 <-> 4, 5 unreachable, and an
+  // out-of-range target that must be ignored.
+  let blocks = [jump([1, 2]), jump([3]), jump([3]), jump([4, 9]), jump([3]), jump([3])]
+  assert dominators(blocks) == [Some(0), Some(0), Some(0), Some(0), Some(3), None]
+  // Irreducible: 0 -> {1, 2}, 1 <-> 2.
+  assert dominators([jump([1, 2]), jump([2]), jump([1])]) == [Some(0), Some(0), Some(0)]
+}
+
+@test fn violations_sort_declarations_first_then_functions() {
+  let s = ir.synthetic()
+  let v = fn(f: Option[Int], d: Option[Declaration], b: Option[Int]) -> Violation {
+    Violation { function: f, declaration: d, block: b, index: None, value: None, span: s, kind: ViolationKind.OpenType }
+  }
+  let input = [v(Some(1), None, Some(0)), v(Some(0), None, None), v(None, Some(Declaration.Adt(0)), None), v(None, Some(Declaration.Module(3)), None), v(Some(0), None, Some(2)), v(Some(0), None, None)]
+  let out = sorted(input)
+  assert out[0].declaration == Some(Declaration.Module(3))
+  assert out[1].declaration == Some(Declaration.Adt(0))
+  assert out[2].function == Some(0) && out[2].block == None
+  assert out[4].block == Some(2)
+  assert out[5].function == Some(1)
+}
+
+@test fn rejects_an_undeclared_effect_and_accepts_a_declared_one() {
+  let header = "shiki-core v1 sources 1\nmodule m0 \"main\" @0:0..0\neffect e0 \"Console.print\" @0:0..0\n"
+  let body = "  b0 @0:0..5\n    v0: Unit = perform e0() [effect] @0:0..5\n    return v0 @0:0..5\nend f0\n"
+  let bad = header + "fn f0 m0 \"f\" @0:0..6 -> Unit !{}\n" + body
+  assert report_lines(ir.read(bad).unwrap()) == ["f0 - b0 i0 - @0:0..5 UndeclaredEffect(e0)"]
+  let good = header + "fn f0 m0 \"f\" @0:0..6 -> Unit !{e0}\n" + body
+  assert report_lines(ir.read(good).unwrap()) == ["ok"]
+}
