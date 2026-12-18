@@ -168,6 +168,15 @@ fn normalize_with(globals: &Globals, widths: &Widths, p: &Pattern, legacy: bool)
                 Some(_) => Kind::Ctor(Ctor::SliceRest(prefix.len(), suffix.len()), parts),
             }
         }
+        PatKind::StrPrefix(prefix, rest) => {
+            if prefix.is_empty() {
+                return normalize_with(globals, widths, rest, legacy);
+            }
+            Kind::Ctor(
+                Ctor::Opaque(format!("prefix:{prefix:?}")),
+                vec![normalize_with(globals, widths, rest, legacy)],
+            )
+        }
     };
     Pat { span: p.span, kind }
 }

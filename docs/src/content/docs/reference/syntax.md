@@ -119,7 +119,12 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `xs.iter().map(fn(x) { x * 2 })` | [引数の型を省略したクロージャー](../../guide/functions/#引数の型を省略したクロージャー) |
 | `"""..."""`、`r"C:\dir"`、`r#"a "b""#` | [複数行の文字列と生文字列](../../guide/text/#複数行の文字列と生文字列) |
 | `return x` | 関数から早く戻る |
-| `x \|> f(a)` | `f(x, a)` を呼ぶ |
+| `x \|> f(a)`、`x \|> f(a, _, b)` | `f(x, a)` / `f(a, x, b)` を呼ぶ |
+| `.Variant`、`user?.profile?.name ?? "guest"` | [暗黙ドット・オプショナルチェーン・null 合体](../../guide/expressions/#暗黙ドットオプショナルチェーンnull-合体) |
+| `0 <= i < n`、`c in 'a'..='z'`、`x in xs` | [比較の連鎖と `in` 演算子](../../guide/expressions/#比較の連鎖と-in-演算子) |
+| `s is .Running(_)`、`"Bearer " .. token` | [`is` 式と文字列プレフィックスパターン](../../guide/match/#is-式と文字列プレフィックスパターン) |
+| `errdefer { ... }`、`use x <- f(arg)` | [失敗時クリーンアップと `use` 式](../../guide/errors/#失敗時のみ実行する-errdefer-と-use-式) |
+| `comptime { pure_fn(N) }` | [純粋関数のコンパイル時実行](../../guide/comptime/#純粋なユーザー関数をコンパイル時に呼ぶ) |
 | `Point { x: 1, y: 2 }`、`p.x` | 構造体を作る、フィールドを読む |
 | `p.x = 3`、`s.points[i].y += 1` | [`let mut` の変数のフィールドや要素を書き換える](../../guide/data/#フィールドを書き換える) |
 | `Point { y: 0, ..p }` | [一部のフィールドだけ変えた値を作る](../../guide/data/#一部のフィールドだけ変えた値を作る) |

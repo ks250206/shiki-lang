@@ -40,8 +40,39 @@ positive
 | `[]`、`[x]`、`[first, ..rest]`、`[.., last]` | 長さと要素が一致する配列 |
 | `n @ 1..=9` | 右側に一致した値全体を `n` に束縛する |
 | `mut n` | 任意の値。分岐内で書き換えられる `n` として使える |
+| `.Variant`、`.Variant(x)` | 照合対象の列挙型から型名を省略した列挙子 |
+| `"Bearer " .. token` | 指定した接頭辞で始まる文字列。残りを `token` に束縛する |
 
 浮動小数点のリテラルはパターンに使えません。比較が必要ならガードを使います。
+
+## `is` 式と文字列プレフィックスパターン
+
+`expr is pattern` は値がパターンに一致するかを `Bool` で返します。`"Bearer " .. token` は文字列の先頭一致と残りの切り出しを同時に行います。
+
+```shiki
+enum State { Idle, Running(Int), Done }
+
+fn parse_auth(header: String) -> String {
+  match header {
+    "Bearer " .. token => token,
+    "Basic " .. _ => "basic",
+    _ => "none",
+  }
+}
+
+fn main() effects { Console } {
+  let s = State.Running(3)
+  println(s is .Running(1..=5))
+  println(s is .Idle | .Done)
+  println(parse_auth("Bearer secret-123"))
+}
+```
+
+```text title="実行結果"
+true
+false
+secret-123
+```
 
 ## 構造体・範囲・配列のパターン
 

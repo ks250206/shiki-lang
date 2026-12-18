@@ -3,6 +3,7 @@ mod csv;
 mod discard;
 pub(crate) mod effects;
 mod elementwise;
+mod ergonomics;
 mod ghost;
 mod gradient;
 mod local;
@@ -21,7 +22,7 @@ pub struct Checked<'a> {
     pub(crate) globals: Globals<'a>,
     pub(crate) captures: HashMap<Span, HashSet<String>>,
     pub(crate) program: &'a Program,
-    types: HashMap<Span, Ty, SpanState>,
+    pub(crate) types: HashMap<Span, Ty, SpanState>,
     definitions: HashMap<Span, Span, SpanState>,
     trait_objects: HashSet<Span>,
     /// Indexes of `types` and `definitions` for editor queries, built on
@@ -353,6 +354,11 @@ impl Checked<'_> {
         self.globals.rewrites.get(&(std::ptr::from_ref(e) as usize))
     }
 
+    /// The checker's elaboration of an implicit dot pattern (#447).
+    pub fn pattern_rewrite(&self, p: &Pattern) -> Option<&Pattern> {
+        self.globals.pattern_rewrite(p)
+    }
+
     /// The runtime owner and hook name of a standard-trait impl method, and
     /// whether it takes `self` (ADR 0104).
     pub fn hook(&self, f: &Function) -> Option<(&str, &str, bool)> {
@@ -593,6 +599,8 @@ fn infer_program<'a>(
     // A default method of a source trait is checked once, generically.
     let defaults = globals.defaults.iter().map(|sig| (sig, false));
     let mut rewrites = HashMap::new();
+    let mut pattern_rewrites = HashMap::new();
+    let mut deferred_comptimes = Vec::new();
     let mut plain_assignments = HashSet::new();
     let mut source_calls = HashMap::new();
     let mut redundant_arms = vec![];
@@ -678,6 +686,11 @@ fn infer_program<'a>(
                 dyn_coercions: vec![],
                 erased: false,
                 rewrites: HashMap::new(),
+                pattern_rewrites: HashMap::new(),
+                deferred_comptime: &program.deferred_comptime,
+                deferred_comptime_sites: vec![],
+                in_comptime: false,
+                in_optional_chain: false,
                 plain_assignments: vec![],
                 source_calls: vec![],
                 redundant_arms: vec![],
@@ -801,6 +814,18 @@ fn infer_program<'a>(
             }
             let witnessed = checker.witness_codecs()?;
             rewrites.extend(checker.finish_rewrites()?);
+            pattern_rewrites.extend(checker.pattern_rewrites.drain());
+            for (site, span, ty) in checker.deferred_comptime_sites.drain(..) {
+                let resolved = checker.inf.resolve(&ty);
+                if ty_has_param(&resolved) {
+                    return Err(Diagnostic::new(
+                        "SHK-C001",
+                        span,
+                        "comptime expression cannot depend on generic type parameters",
+                    ));
+                }
+                deferred_comptimes.push((site, span, resolved));
+            }
             plain_assignments.extend(checker.plain_assignments.drain(..));
             source_calls.extend(checker.source_calls.drain(..));
             redundant_arms.append(&mut checker.redundant_arms);
@@ -1194,6 +1219,7 @@ fn infer_program<'a>(
     globals.parameter_names = crate::uniqueness::parameter_names(program);
     globals.cli_commands = cli_commands;
     globals.rewrites = rewrites.into_iter().collect();
+    globals.pattern_rewrites = pattern_rewrites.into_iter().collect();
     let named = witnessed_codecs(&globals, &codecs, codec_named)?;
     globals.codec_named = tie_codecs(&mut codecs, named);
     globals.codecs = codecs;
@@ -1212,7 +1238,7 @@ fn infer_program<'a>(
     redundant_arms.dedup();
     globals.redundant_arms = redundant_arms;
     check_default_cycles(program, &globals, &types)?;
-    let checked = Checked {
+    let mut checked = Checked {
         #[cfg(not(target_family = "wasm"))]
         runtime,
         proofs,
@@ -1227,7 +1253,28 @@ fn infer_program<'a>(
     };
     checked.verify_default_invariants()?;
     checked.verify_literal_invariants()?;
+    if recover.as_deref().is_none_or(|e| e.is_empty()) {
+        checked.evaluate_deferred_comptime(&deferred_comptimes)?;
+    }
     Ok(checked)
+}
+
+fn ty_has_param(ty: &Ty) -> bool {
+    match ty {
+        Ty::Param(_) | Ty::ConstParam(_) | Ty::Projection(..) => true,
+        Ty::Named(_, args) => args.iter().any(ty_has_param),
+        Ty::Array(t)
+        | Ty::Set(t)
+        | Ty::EnumSet(t)
+        | Ty::Option(t)
+        | Ty::Iterator(t)
+        | Ty::Shared(_, t) => ty_has_param(t),
+        Ty::Sized(t, dims) => ty_has_param(t) || dims.iter().any(ty_has_param),
+        Ty::Map(k, v) | Ty::EnumMap(k, v) | Ty::Result(k, v) => ty_has_param(k) || ty_has_param(v),
+        Ty::Function(ps, r, _) => ps.iter().any(ty_has_param) || ty_has_param(r),
+        Ty::Shape(_, dims) => dims.iter().any(ty_has_param),
+        _ => false,
+    }
 }
 
 /// The type a witness descriptor names: the inverse of `descriptor` for the
@@ -2106,6 +2153,16 @@ struct Checker<'a> {
     // Standard-trait elaborations of this body (ADR 0104), by expression
     // address; the expression being inferred; deferred witnesses.
     rewrites: HashMap<usize, Expr>,
+    pattern_rewrites: HashMap<usize, Pattern>,
+    /// Deferred `comptime { ... }` block spans (#450).
+    deferred_comptime: &'a HashSet<Span>,
+    /// Checked deferred `comptime` blocks to evaluate after type checking (#450).
+    deferred_comptime_sites: Vec<(usize, Span, Ty)>,
+    /// True while checking inside a deferred `comptime { ... }` block (#450).
+    in_comptime: bool,
+    /// True while checking the left operand of `??` or an outer `?.` chain
+    /// so `opt?.member` stays optional chaining inside `Option`-returning functions (#447).
+    in_optional_chain: bool,
     /// Compound assignments whose elaborated right-hand side is the whole
     /// new value (`v += w` through a source operator trait, #215).
     plain_assignments: Vec<Span>,
@@ -3536,8 +3593,25 @@ impl Checker<'_> {
         // A function type lets a closure omit its parameter types (ADR 0099).
         let callback = self.callback_target(expected);
         let enum_coll = matches!(self.inf.follow(expected), Ty::EnumSet(_) | Ty::EnumMap(..));
-        self.hint = (erased || callback || enum_coll || self.inf.literal_target_ref(expected))
-            .then(|| self.inf.resolve(expected));
+        let enum_target = self.enum_target(expected);
+        self.hint = (erased
+            || callback
+            || enum_coll
+            || enum_target
+            || self.inf.literal_target_ref(expected))
+        .then(|| self.inf.resolve(expected));
+    }
+
+    /// An enum, Option, Result, or array of them, as expected by implicit dot
+    /// variants (`.Variant`) and optional chaining (`?.`) (#447).
+    fn enum_target(&self, t: &Ty) -> bool {
+        match self.inf.follow(t) {
+            Ty::Option(_) | Ty::Result(..) => true,
+            Ty::Named(n, args) if n == TUPLE => args.iter().any(|a| self.enum_target(a)),
+            Ty::Named(n, _) => self.globals.enums.contains_key(n),
+            Ty::Array(item) => self.enum_target(item),
+            _ => false,
+        }
     }
 
     /// A function type, or an array of them, as expected by a closure or
@@ -3699,7 +3773,7 @@ impl Checker<'_> {
         // are checked at that width.
         if let Some(expected) = hint
             && !expected.mentions_dyn()
-            && self.inf.fixed_payload(expected)
+            && (self.inf.fixed_payload(expected) || self.enum_target(expected))
             && let Ty::Function(_, result, _) = &signature
             && self.inf.try_unify(expected, result)
         {
@@ -5114,6 +5188,9 @@ impl Checker<'_> {
 
     fn call(&mut self, name: &Callee, args: &[Expr], hint: Option<&Ty>) -> Fallible<Ty> {
         let here = self.site.take();
+        if name.name.text.starts_with('.') {
+            return self.implicit_dot_call(name, args, hint, here);
+        }
         let local = self.lookup(name)?;
         let enum_builtin = matches!(
             name.text.as_str(),
@@ -6153,7 +6230,15 @@ impl Checker<'_> {
         {
             return Ok(result);
         }
-        let ty = self.expr(base)?;
+        let (ty, explicit) = if let ExprKind::Try(inner) = &base.kind {
+            self.method_type_args = explicit;
+            match self.optional_method(base, inner, name, args, here)? {
+                Ok(result) => return Ok(result),
+                Err(unwrapped) => (unwrapped, self.method_type_args.take()),
+            }
+        } else {
+            (self.expr(base)?, explicit)
+        };
         // `let m: Map[U8, String] = Map.new().insert(1, "a")`: the fresh
         // receiver takes the expected type before the arguments are
         // checked, so their literals are read at its widths.
@@ -7086,7 +7171,21 @@ impl Checker<'_> {
     #[inline(never)]
     fn closure_value(&mut self, expr: &Expr, c: &Closure, hint: Option<&Ty>) -> Fallible<Ty> {
         let ty = self.closure(expr.span, c, hint)?;
-        if c.effects.async_callback {
+        if let Ty::Function(_, _, ref eff) = ty
+            && eff.async_callback
+        {
+            if c.from_use && !c.effects.async_callback {
+                let mut updated = c.clone();
+                updated.effects = eff.clone();
+                updated.from_use = false;
+                self.rewrites.insert(
+                    std::ptr::from_ref(expr) as usize,
+                    Expr {
+                        span: expr.span,
+                        kind: ExprKind::Closure(std::sync::Arc::new(updated)),
+                    },
+                );
+            }
             self.transfer_handler(expr)?;
         }
         Ok(ty)
@@ -7110,9 +7209,33 @@ impl Checker<'_> {
         // The expected result also reaches a closure with annotated or no
         // parameters, so a closure it returns can omit its own types.
         let omitted = c.params.iter().any(|(_, t)| t.is_none());
-        let context = match hint.map(|t| self.inf.resolve(t)) {
-            Some(Ty::Function(params, result, _)) => Some((params, *result)),
+        let expected_fn = match hint.map(|t| self.inf.resolve(t)) {
+            Some(Ty::Function(params, result, eff)) => Some((params, *result, eff)),
             _ => None,
+        };
+        let context = expected_fn
+            .as_ref()
+            .map(|(params, result, _)| (params.clone(), result.clone()));
+        let effective_effects = if c.from_use {
+            match expected_fn.as_ref().map(|(_, _, eff)| eff) {
+                Some(expected_eff) if expected_eff.tail.is_some() => {
+                    let mut labels = self.effects.labels.clone();
+                    labels.extend(expected_eff.labels.iter().cloned());
+                    EffectRow {
+                        labels,
+                        tail: self.effects.tail.clone(),
+                        async_callback: expected_eff.async_callback,
+                    }
+                }
+                Some(expected_eff) => expected_eff.clone(),
+                None => EffectRow {
+                    labels: self.effects.labels.clone(),
+                    tail: self.effects.tail.clone(),
+                    async_callback: false,
+                },
+            }
+        } else {
+            c.effects.clone()
         };
         if omitted
             && let Some((expected, result)) = &context
@@ -7170,11 +7293,14 @@ impl Checker<'_> {
         let outer_loops = std::mem::take(&mut self.loops);
         let deferred = std::mem::take(&mut self.deferred);
         let task_closure = std::mem::take(&mut self.task_closure);
-        let outer_effects = std::mem::replace(&mut self.effects, c.effects.clone());
+        let in_optional_chain = std::mem::take(&mut self.in_optional_chain);
+        let outer_effects = std::mem::replace(&mut self.effects, effective_effects.clone());
         // An async closure's body awaits like an async fn's (ADR 0199).
-        let outer_async = std::mem::replace(&mut self.asynchronous, c.effects.async_callback);
+        let outer_async =
+            std::mem::replace(&mut self.asynchronous, effective_effects.async_callback);
         self.expect(&c.body, &expected)?;
         self.asynchronous = outer_async;
+        self.in_optional_chain = in_optional_chain;
         self.task_closure = task_closure;
         self.effects = outer_effects;
         self.deferred = deferred;
@@ -7188,7 +7314,7 @@ impl Checker<'_> {
         Ok(Ty::Function(
             params,
             Box::new(self.inf.resolve(&expected)),
-            c.effects.clone(),
+            effective_effects,
         ))
     }
 
@@ -7247,7 +7373,8 @@ impl Checker<'_> {
             }
             PatKind::Lit(l) => self.literal_pattern(l, ty, pat.span),
             PatKind::Variant(n, fields)
-                if fields.len() <= 1
+                if !n.text.starts_with('.')
+                    && fields.len() <= 1
                     && fields.iter().all(|f| {
                         matches!(f.kind, PatKind::Wild | PatKind::Bind(_) | PatKind::Lit(_))
                     }) =>
@@ -7338,6 +7465,9 @@ impl Checker<'_> {
                 self.bind(n, ty.clone(), false);
             }
             PatKind::Lit(l) => self.literal_pattern(l, ty, pat.span)?,
+            PatKind::Variant(n, fields) if n.text.starts_with('.') => {
+                self.implicit_dot_pattern_variant(pat, n, fields, ty, names)?;
+            }
             PatKind::Variant(n, fields) => {
                 let (owner, params) = self.globals.constructor(n, &mut self.inf, fields.len())?;
                 self.inf.unify(ty, &owner, pat.span)?;
@@ -7347,6 +7477,9 @@ impl Checker<'_> {
                 }
             }
             PatKind::Or(alternatives) => self.or_pattern(alternatives, ty, names)?,
+            PatKind::Struct(n, fields, rest) if n.text.starts_with('.') => {
+                self.implicit_dot_pattern_struct(pat, n, fields, *rest, ty, names)?;
+            }
             PatKind::Struct(n, fields, rest) => self.struct_pattern(n, fields, *rest, ty, names)?,
             PatKind::Range(lo, hi, _) => {
                 self.pattern(lo, ty, names)?;
@@ -7372,6 +7505,19 @@ impl Checker<'_> {
                 if let Some(rest) = rest {
                     self.pattern(rest, &self.inf.resolve(&array), names)?;
                 }
+            }
+            PatKind::StrPrefix(_, rest) => {
+                if !self.inf.try_unify(ty, &Ty::String) {
+                    return Err(Diagnostic::new(
+                        "SHK-T001",
+                        pat.span,
+                        format!(
+                            "a string prefix pattern matches a String, but the value is {}",
+                            self.inf.resolve(ty)
+                        ),
+                    ));
+                }
+                self.pattern(rest, &Ty::String, names)?;
             }
             PatKind::At(n, inner) => {
                 unique(names, n)?;
@@ -7456,7 +7602,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn binary(&mut self, op: &str, left: &Expr, right: &Expr) -> Fallible<Ty> {
+    fn binary(&mut self, op: &str, left: &Expr, right: &Expr, hint: Option<&Ty>) -> Fallible<Ty> {
         // A short-circuit can skip the right operand, never the left one.
         if matches!(op, "&&" | "||") {
             let lhs = self.expect(left, &Ty::Bool)?;
@@ -7469,6 +7615,12 @@ impl Checker<'_> {
             return Ok(lhs);
         }
         let here = self.site.take();
+        if op == "??" {
+            return self.nullish_coalesce(left, right, hint, here);
+        }
+        if op == "in" {
+            return self.membership_in(left, right, here);
+        }
         // An array literal operand takes the shape of a vector or matrix on
         // the other side (`v + [1.0, 0.0]`, ADR 0107).
         let literal = |e: &Expr| matches!(e.kind, ExprKind::Array(_));
@@ -7485,7 +7637,11 @@ impl Checker<'_> {
             ExprKind::Unary(op, inner) => op == "-" && unsuffixed(inner),
             _ => unsuffixed(e),
         };
-        let (a, b) = if literal(left) && !literal(right) {
+        let (a, b) = if ergonomics::is_implicit_dot(left) && !ergonomics::is_implicit_dot(right) {
+            let b = self.expr(right)?;
+            self.hint = Some(self.inf.resolve(&b));
+            (self.expr(left)?, b)
+        } else if literal(left) && !literal(right) {
             let b = self.expr(right)?;
             (self.shaped_operand(left, &b)?, b)
         } else if integer(left) && !integer(right) && !literal(right) {
@@ -7496,7 +7652,9 @@ impl Checker<'_> {
             (self.expr(left)?, b)
         } else {
             let a = self.expr(left)?;
-            if integer(right)
+            if ergonomics::is_implicit_dot(right) {
+                self.hint = Some(self.inf.resolve(&a));
+            } else if integer(right)
                 && let fixed @ Ty::Fixed(_) = self.inf.resolve(&a)
             {
                 self.hint = Some(fixed);
@@ -7665,6 +7823,38 @@ impl Checker<'_> {
         stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || self.infer(expr, item))
     }
 
+    /// Type- and purity-check a deferred `comptime { ... }` block (#450).
+    /// Runs with no outer runtime locals, pure `effects {}`, non-async, and no
+    /// outer loop targets, mapping effect/capture/unknown errors to `SHK-C001`.
+    fn check_deferred_comptime(&mut self, expr: &Expr, hint: Option<Ty>) -> Fallible<Ty> {
+        let outer_locals = std::mem::take(&mut self.locals);
+        let outer_effects = std::mem::take(&mut self.effects);
+        let outer_async = std::mem::replace(&mut self.asynchronous, false);
+        let outer_loops = std::mem::take(&mut self.loops);
+        let outer_deferred = std::mem::replace(&mut self.deferred, false);
+        let outer_in_comptime = std::mem::replace(&mut self.in_comptime, true);
+        self.hint = hint;
+        let res = self.infer(expr, None);
+        self.in_comptime = outer_in_comptime;
+        self.deferred = outer_deferred;
+        self.loops = outer_loops;
+        self.asynchronous = outer_async;
+        self.effects = outer_effects;
+        self.locals = outer_locals;
+        let ty = match res {
+            Ok(ty) => ty,
+            Err(mut d) => {
+                if matches!(d.code, "SHK-E001" | "SHK-E002" | "SHK-N001" | "SHK-T004") {
+                    d.code = "SHK-C001";
+                }
+                return Err(d);
+            }
+        };
+        self.deferred_comptime_sites
+            .push((traits::site(expr), expr.span, ty.clone()));
+        Ok(ty)
+    }
+
     fn infer(&mut self, expr: &Expr, item: Option<&Ty>) -> Fallible<Ty> {
         use ExprKind::*;
         let span = expr.span;
@@ -7674,6 +7864,31 @@ impl Checker<'_> {
             }
             hint => hint,
         };
+        if !self.in_comptime
+            && matches!(expr.kind, Block(..))
+            && self.deferred_comptime.contains(&span)
+        {
+            return self.check_deferred_comptime(expr, hint);
+        }
+        if self.in_comptime {
+            match &expr.kind {
+                For(..) | Closure(_) | Return(_) | Try(_) => {
+                    return Err(Diagnostic::new(
+                        "SHK-C001",
+                        span,
+                        "this construct is not allowed directly inside a comptime block; move it into a pure function and call that function from comptime",
+                    ));
+                }
+                Unary(op, _) if matches!(op.as_str(), "await" | "yield" | "defer" | "errdefer") => {
+                    return Err(Diagnostic::new(
+                        "SHK-C001",
+                        span,
+                        format!("'{op}' is not allowed inside a comptime block"),
+                    ));
+                }
+                _ => {}
+            }
+        }
         let ty = match &expr.kind {
             Construct(spec, input, csv) => {
                 let output = Ty::Numeric(spec.clone());
@@ -7711,6 +7926,7 @@ impl Checker<'_> {
             }
             Lit(Literal::Int(n)) => self.integer_literal(*n, span, hint.as_ref())?,
             Lit(l) => Ty::of(l),
+            Var(n) if n.text.starts_with('.') => self.implicit_dot_var(expr, n, hint.as_ref())?,
             Var(n) if n.text.starts_with('?') => {
                 let ty = self.inf.fresh();
                 self.holes.push(Hole {
@@ -8130,6 +8346,9 @@ impl Checker<'_> {
                     self.inf.resolve(&owner)
                 }
             }
+            Struct(n, fields) if n.name.text.starts_with('.') => {
+                self.implicit_dot_struct(expr, n, fields, hint.as_ref())?
+            }
             Struct(n, fields) | Validated(n, fields) => {
                 // Only a checked constructor emits Validated literals.
                 if matches!(expr.kind, Struct(..)) {
@@ -8180,7 +8399,18 @@ impl Checker<'_> {
                 }
             }
             Field(base, field) => {
-                if let Var(owner) = &base.kind
+                if let Try(inner) = &base.kind {
+                    match self.optional_field(expr, base, inner, field)? {
+                        Ok(result_ty) => result_ty,
+                        Err(ty) => {
+                            let field_ty = self
+                                .field_type(&ty, field)
+                                .map_err(|d| self.module_hint(d, expr))?;
+                            self.field_reference(&ty, field, &field_ty);
+                            field_ty
+                        }
+                    }
+                } else if let Var(owner) = &base.kind
                     && let Some(ty) = self.associated_const(
                         owner,
                         field,
@@ -8219,9 +8449,13 @@ impl Checker<'_> {
                     Ty::Unit
                 }
             }
-            Unary(op, v) if op == "defer" => {
+            Unary(op, v) if op == "defer" || op == "errdefer" => {
                 if self.contract {
-                    return Err(Diagnostic::new("SHK-T005", span, "defer in contract"));
+                    return Err(Diagnostic::new(
+                        "SHK-T005",
+                        span,
+                        format!("{op} in contract"),
+                    ));
                 }
                 let outer_loops = std::mem::take(&mut self.loops);
                 let deferred = std::mem::replace(&mut self.deferred, true);
@@ -8301,7 +8535,7 @@ impl Checker<'_> {
             }
             Binary(op, l, r) => {
                 self.site = Some((traits::site(expr), span));
-                self.binary(op, l, r)?
+                self.binary(op, l, r, hint.as_ref())?
             }
             Block(stmts, tail) => {
                 // A macro expansion's tail lies in the template, outside the
@@ -8322,7 +8556,13 @@ impl Checker<'_> {
                 let a = self.flow_expr(yes, item)?;
                 let yes_moves = std::mem::replace(&mut self.moved, before.clone());
                 let (b, site) = if let Some(no) = no {
-                    self.hint.clone_from(&hint);
+                    self.hint = hint.clone().or_else(|| {
+                        let resolved = self.inf.resolve(&a);
+                        (resolved != Ty::Never
+                            && !matches!(resolved, Ty::Var(_))
+                            && ergonomics::is_implicit_dot(no))
+                        .then_some(resolved)
+                    });
                     (self.flow_expr(no, item)?, no.span)
                 } else {
                     (Ty::Unit, yes.span)
@@ -8562,6 +8802,7 @@ impl Checker<'_> {
             // The moves of the arms that finish; an arm may assign a
             // moved variable again (#255).
             let mut after: Option<HashSet<Span>> = None;
+            let mut inferred_hint: Option<Ty> = None;
             for arm in arms {
                 self.moved.clone_from(&before);
                 let base = self.locals.len();
@@ -8572,8 +8813,18 @@ impl Checker<'_> {
                     self.expect(g, &Ty::Bool)?;
                     self.guard_base = previous;
                 }
-                self.hint.clone_from(hint);
+                self.hint = hint.clone().or_else(|| {
+                    ergonomics::is_implicit_dot(&arm.body)
+                        .then(|| inferred_hint.clone())
+                        .flatten()
+                });
                 let body = self.flow_expr(&arm.body, item)?;
+                if inferred_hint.is_none() && body != Ty::Never {
+                    let resolved = self.inf.resolve(&body);
+                    if !matches!(resolved, Ty::Var(_)) {
+                        inferred_hint = Some(resolved);
+                    }
+                }
                 if arm.let_else && body != Ty::Never {
                     return Err(Diagnostic::new(
                         "SHK-T005",
@@ -8600,13 +8851,30 @@ impl Checker<'_> {
             // covers them all and never finishes.
             let uninhabited = arms.is_empty() && self.is_uninhabited(&ty, &mut HashSet::new());
             if !uninhabited {
-                coverage::check(
-                    self.globals,
-                    self.literals,
-                    arms,
-                    span,
-                    &mut self.redundant_arms,
-                )?;
+                if self.pattern_rewrites.is_empty() {
+                    coverage::check(
+                        self.globals,
+                        self.literals,
+                        arms,
+                        span,
+                        &mut self.redundant_arms,
+                    )?;
+                } else {
+                    let elaborated: Vec<Arm> = arms
+                        .iter()
+                        .map(|a| Arm {
+                            pattern: self.elaborated_pattern(&a.pattern),
+                            ..a.clone()
+                        })
+                        .collect();
+                    coverage::check(
+                        self.globals,
+                        self.literals,
+                        &elaborated,
+                        span,
+                        &mut self.redundant_arms,
+                    )?;
+                }
             }
             if ty == Ty::Never || uninhabited {
                 Ty::Never
@@ -8663,6 +8931,31 @@ impl Checker<'_> {
     #[inline(never)]
     fn try_operator(&mut self, expr: &Expr, value: &Expr, span: Span) -> Fallible<Ty> {
         let t = self.expr(value)?;
+        self.try_operator_checked(expr, value, t, span)
+    }
+
+    /// `value?` once `value` has already been type-checked to `t`.
+    pub(super) fn try_operator_checked(
+        &mut self,
+        expr: &Expr,
+        value: &Expr,
+        t: Ty,
+        span: Span,
+    ) -> Fallible<Ty> {
+        if self.task_closure {
+            return Err(Diagnostic::new(
+                "SHK-E002",
+                span,
+                "cannot use '?' inside a Task.all worker closure",
+            ));
+        }
+        if self.deferred {
+            return Err(Diagnostic::new(
+                "SHK-T005",
+                span,
+                "cannot return or propagate from a defer block",
+            ));
+        }
         Ok(match (&t, &self.result.clone()) {
             (Ty::Option(inner), Ty::Option(_)) if !self.contract => *inner.clone(),
             (Ty::Result(inner, err), Ty::Result(_, outer)) if !self.contract => {

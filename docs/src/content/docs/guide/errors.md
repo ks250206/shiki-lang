@@ -211,3 +211,56 @@ example.shiki:15:5: error[SHK-R012]: score out of range: 120
 
 同じ名前の関数を自分で定義した場合は、そちらが呼ばれます。
 
+## 失敗時のみ実行する `errdefer` と `use` 式
+
+`errdefer { ... }` は `defer { ... }` と同じ LIFO 順のクリーンアップスタックを共有しつつ、ブロックが `Err(...)`（`?` による早期脱出・`return Err(...)`・末尾の `Err(...)`）やトラップ・タスクキャンセルで終了したときにだけ実行されます。
+
+```shiki
+fn fail() -> Result[Int, String] { Err("aborted") }
+
+fn run(should_fail: Bool) -> Result[Int, String] effects { Console } {
+  defer { println("always") }
+  errdefer { println("rollback") }
+  if should_fail {
+    let _ = fail()?
+  }
+  Ok(1)
+}
+
+fn main() effects { Console } {
+  println(run(false))
+  println(run(true))
+}
+```
+
+```text title="実行結果"
+always
+Ok(1)
+rollback
+always
+Err("aborted")
+```
+
+コールバックを受け取るスコープ API やエフェクトハンドラは `use` 式でフラットに書けます。`use x <- f(arg)` は同じブロック内の後続文すべてを `f(arg, fn(x) { ... })` に展開します。引数の先頭など途中にクロージャを渡す API では `_` で位置を指定できます（例: `use <- Op.handle(_, handler)`）。
+
+```shiki
+fn with_pair[T, E](a: Int, b: Int, f: fn((Int, Int)) -> T effects { | E }) -> T effects { | E } {
+  f((a, b))
+}
+
+fn main() effects { Console } {
+  let (total, out) = {
+    use <- Console.capture()
+    use (x, y) <- with_pair(10, 32)
+    println("sum")
+    x + y
+  }
+  println((total, out))
+}
+```
+
+```text title="実行結果"
+(42, "sum\n")
+```
+
+

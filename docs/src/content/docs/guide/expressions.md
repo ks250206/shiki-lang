@@ -71,29 +71,88 @@ fn main() effects { Console } {
 
 ## パイプライン
 
-`x |> f` は `f(x)`、`x |> f(a)` は `f(x, a)` と書くのと同じです。左の式は最初に一度だけ評価されます。
+`x |> f` は `f(x)`、`x |> f(a)` は `f(x, a)` と書くのと同じです。第 2 引数以降に渡したいときはプレースホルダ `_` を 1 つ置けます（`x |> f(a, _, b)`）。左の式は最初に一度だけ評価されます。
 
 ```shiki
 fn add(x: Int, y: Int) -> Int { x + y }
+fn sub(x: Int, y: Int) -> Int { x - y }
 fn square(x: Int) -> Int { x * x }
 
 fn main() effects { Console } {
   let result = 3 |> add(2) |> square
+  let diff = 3 |> sub(10, _)
   println(result)
+  println(diff)
 }
 ```
 
 ```text title="実行結果"
 25
+7
+```
+
+## 暗黙ドット・オプショナルチェーン・null 合体
+
+期待型が列挙型・`Option`・`Result` の位置では、型名を省いて `.Variant` と書けます。`Option[T]` に対しては `?.` で入れ子の `Option` を平坦化しながら安全にアクセスでき、`??` で `None` のときだけ右辺を遅延評価できます。
+
+```shiki
+enum Status { Pending, Done(Int) }
+struct Profile { nickname: Option[String] }
+struct User { profile: Option[Profile] }
+
+fn label(s: Status) -> String {
+  if s == .Pending { "waiting" } else { "done" }
+}
+
+fn main() effects { Console } {
+  let s: Status = .Pending
+  let guest = User { profile: None }
+  let alice = User { profile: Some(Profile { nickname: Some("ali") }) }
+  println(label(s))
+  println(guest.profile?.nickname ?? "anonymous")
+  println(alice.profile?.nickname ?? "anonymous")
+}
+```
+
+```text title="実行結果"
+waiting
+anonymous
+ali
+```
+
+## 比較の連鎖と `in` 演算子
+
+`0 <= i < n` や `a == b == c` のように比較演算子を連鎖できます。途中の式は左から右に 1 回だけ評価され、短絡評価されます。
+
+`x in container` は範囲（`0..<10`・`0..=10`・`'a'..='z'`）、`Array`、`Set`、`EnumSet`、`Map`（キー）、`String`（部分文字列）の所属を判定します。
+
+```shiki
+enum Role { Admin, Editor, Guest }
+
+fn main() effects { Console } {
+  let i = 5
+  let role: Role = .Admin
+  println(0 <= i < 10)
+  println('m' in 'a'..='z')
+  println(role in [.Admin, .Editor])
+  println("ell" in "hello")
+}
+```
+
+```text title="実行結果"
+true
+true
+true
+true
 ```
 
 ## 演算子の優先順位
 
-上ほど強く結合します。同じ優先順位の二項演算子は比較、範囲、べき乗、含意を除いて左から結合します。
+上ほど強く結合します。同じ優先順位の二項演算子は比較、範囲、べき乗、null 合体、含意を除いて左から結合します。
 
 | 演算 | 記号 |
 | --- | --- |
-| 呼び出し、フィールド、早期返却 | `()`、`.`、`?` |
+| 呼び出し、フィールド、オプショナルチェーン、早期返却 | `()`、`.`、`?.`、`?` |
 | 単項 | `-`、`!`、`~` |
 | べき乗（右結合） | `**` |
 | 乗除・剰余 | `*`、`/`、`%` |
@@ -102,16 +161,17 @@ fn main() effects { Console } {
 | ビット AND | `&` |
 | ビット XOR | `^` |
 | ビット OR | `\|` |
-| 大小比較 | `<`、`<=`、`>`、`>=` |
-| 等値比較 | `==`、`!=` |
+| 所属判定 | `in` |
+| 大小比較・等値比較（連鎖可）、パターン判定 | `<`、`<=`、`>`、`>=`、`==`、`!=`、`is` |
 | 論理 AND | `&&` |
 | 論理 OR | `\|\|` |
+| null 合体（右結合・遅延評価） | `??` |
 | [整数範囲](../../next/collections/)（開発版）、[含意](../proof/#配列全体の性質を書く)（右結合） | `..<`、`..=`、`==>` |
 | パイプライン | `\|>` |
 
 前置の `await` は後置の呼び出し・フィールド・添字を対象にし、最初の `?` の手前で止まります。`await f()?` は `(await f())?`、`await f().g()?` は `(await f().g())?` と同じです。
 
-代入は文として `=`、`+=`、`-=`、`*=`、`/=`、`%=` を使います。比較は連鎖できません。範囲内かどうかは `0 <= x && x < 10` と書きます。`&&` と `||` は左辺で結果が決まると右辺を評価しません。`a ==> b` は `!a || b` と同じで、`a` が偽なら `b` を評価しません。
+代入は文として `=`、`+=`、`-=`、`*=`、`/=`、`%=` を使います。`0 <= x < 10` のような比較連鎖は途中の式を 1 回だけ評価する短絡 `&&` として動作し、`shiki prove` の契約にも書けます。`&&` と `||` は左辺で結果が決まると右辺を評価しません。`a ==> b` は `!a || b` と同じで、`a` が偽なら `b` を評価しません。
 
 ## べき乗を計算する
 

@@ -1586,7 +1586,15 @@ impl<'a> Vc<'a> {
         if let DefaultStruct(callee, fields) = &e.kind {
             return self.default_record(e.span, callee, fields);
         }
-        if self.checked.rewrite(e).is_some() {
+        if let Some(rewrite) = self.checked.rewrite(e) {
+            let supported_rewrite = matches!(
+                &e.kind,
+                Binary(op, ..) if matches!(op.as_str(), "in" | "??")
+            ) || matches!(&e.kind, Var(n) if n.text.starts_with('.'))
+                || matches!(&e.kind, Call(c, _) if c.name.text.starts_with('.'));
+            if supported_rewrite {
+                return self.expr(rewrite);
+            }
             return Err("standard trait operations are unsupported by the verifier");
         }
         match &e.kind {
@@ -1611,7 +1619,7 @@ impl<'a> Vc<'a> {
                 },
             },
             Block(stmts, tail) => self.block(stmts, tail.as_deref()),
-            Unary(op, _) if matches!(op.as_str(), "yield" | "defer") => {
+            Unary(op, _) if matches!(op.as_str(), "yield" | "defer" | "errdefer") => {
                 Err("unsupported generator or defer statement")
             }
             Unary(op, x) if matches!(op.as_str(), "~" | "-") && self.fixed(x.span).is_some() => {

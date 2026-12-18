@@ -205,7 +205,9 @@ pub(super) fn impure(e: &Expr) -> Option<(Span, &'static str)> {
             ExprKind::Return(_) => Some((node.span, "return")),
             ExprKind::Break(..) | ExprKind::Continue(_) => Some((node.span, "break or continue")),
             ExprKind::Try(_) => Some((node.span, "use '?'")),
-            ExprKind::Unary(op, _) if matches!(op.as_str(), "await" | "defer" | "yield") => {
+            ExprKind::Unary(op, _)
+                if matches!(op.as_str(), "await" | "defer" | "errdefer" | "yield") =>
+            {
                 Some((node.span, "await, defer or yield"))
             }
             _ => None,

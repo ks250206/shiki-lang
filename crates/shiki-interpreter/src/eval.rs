@@ -312,16 +312,28 @@ fn cleaned<T>(result: Result<T, Exit>, cleanup: Result<(), Exit>) -> Result<T, E
     }
 }
 
-fn deferred(stmt: &Statement) -> Option<&Expr> {
+fn deferred(stmt: &Statement) -> Option<(&Expr, bool)> {
     if let Statement::Discard(Expr {
         kind: ExprKind::Unary(op, body),
         ..
     }) = stmt
-        && op == "defer"
+        && matches!(op.as_str(), "defer" | "errdefer")
     {
-        return Some(body);
+        return Some((body, op == "errdefer"));
     }
     None
+}
+
+fn is_err_value(v: &Value) -> bool {
+    matches!(v, Value::Variant(tag, _, _) if tag == "Err")
+}
+
+fn should_run_errdefer(result: &Result<Value, Exit>) -> bool {
+    match result {
+        Ok(v) | Err(Exit::Return(v)) => is_err_value(v),
+        Err(Exit::Trap(_)) => true,
+        Err(Exit::Break(..) | Exit::Continue(_)) => false,
+    }
 }
 
 impl From<Diagnostic> for Exit {
@@ -798,6 +810,459 @@ impl Checked<'_> {
         Ok(())
     }
 
+    /// Evaluate deferred `comptime { ... }` blocks that call pure user functions
+    /// or produce rich compile-time values (#450), and record their materialized
+    /// AST nodes in `self.globals.rewrites` so all backends share the exact
+    /// precomputed constant values without executing them at runtime.
+    pub(crate) fn evaluate_deferred_comptime(
+        &mut self,
+        sites: &[(usize, Span, crate::Ty)],
+    ) -> Fallible<()> {
+        if sites.is_empty() {
+            return Ok(());
+        }
+        // Locate every deferred comptime expression pointer inside `self.program`.
+        let wanted: std::collections::HashSet<usize> = sites.iter().map(|(ptr, ..)| *ptr).collect();
+        let mut exprs: std::collections::HashMap<usize, &Expr> = std::collections::HashMap::new();
+        fn collect<'a>(
+            e: &'a Expr,
+            wanted: &std::collections::HashSet<usize>,
+            out: &mut std::collections::HashMap<usize, &'a Expr>,
+        ) {
+            let ptr = std::ptr::from_ref(e) as usize;
+            if wanted.contains(&ptr) {
+                out.insert(ptr, e);
+            }
+            use ExprKind::*;
+            match &e.kind {
+                Block(stmts, tail) => {
+                    for s in stmts {
+                        match s {
+                            Statement::Let { value, .. }
+                            | Statement::Bind(_, _, value)
+                            | Statement::Assign(_, _, _, value)
+                            | Statement::Discard(value)
+                            | Statement::Assert(value) => {
+                                if let Statement::Assign(_, path, _, _) = s {
+                                    for step in path {
+                                        if let Place::Index(idx) = step {
+                                            collect(idx, wanted, out);
+                                        }
+                                    }
+                                }
+                                collect(value, wanted, out);
+                            }
+                        }
+                    }
+                    if let Some(t) = tail {
+                        collect(t, wanted, out);
+                    }
+                }
+                If(c, y, n) => {
+                    collect(c, wanted, out);
+                    collect(y, wanted, out);
+                    if let Some(n) = n {
+                        collect(n, wanted, out);
+                    }
+                }
+                Match(v, arms) => {
+                    collect(v, wanted, out);
+                    for a in arms {
+                        if let Some(g) = &a.guard {
+                            collect(g, wanted, out);
+                        }
+                        collect(&a.body, wanted, out);
+                    }
+                }
+                While(c, spec, b) => {
+                    collect(c, wanted, out);
+                    for inv in &spec.invariants {
+                        collect(inv, wanted, out);
+                    }
+                    if let Some(dec) = &spec.decreases {
+                        collect(dec, wanted, out);
+                    }
+                    collect(b, wanted, out);
+                }
+                For(_, it, spec, b) => {
+                    collect(it, wanted, out);
+                    for inv in &spec.invariants {
+                        collect(inv, wanted, out);
+                    }
+                    if let Some(dec) = &spec.decreases {
+                        collect(dec, wanted, out);
+                    }
+                    collect(b, wanted, out);
+                }
+                Binary(_, l, r) | Index(l, r) => {
+                    collect(l, wanted, out);
+                    collect(r, wanted, out);
+                }
+                Unary(_, x)
+                | Field(x, _)
+                | Try(x)
+                | Return(Some(x))
+                | Break(_, Some(x))
+                | Construct(_, x, _)
+                | Quantifier(_, _, _, x) => collect(x, wanted, out),
+                Call(_, args) | Array(args) => {
+                    for a in args {
+                        collect(a, wanted, out);
+                    }
+                }
+                Method(x, _, args) | Apply(x, args) => {
+                    collect(x, wanted, out);
+                    for a in args {
+                        collect(a, wanted, out);
+                    }
+                }
+                Closure(c) => collect(&c.body, wanted, out),
+                Struct(_, fs) | Validated(_, fs) | DefaultStruct(_, fs) => {
+                    for (_, v) in fs {
+                        collect(v, wanted, out);
+                    }
+                }
+                Update(_, fs, base) => {
+                    for (_, v) in fs {
+                        collect(v, wanted, out);
+                    }
+                    collect(base, wanted, out);
+                }
+                Lit(_) | Var(_) | Return(None) | Break(_, None) | Continue(_) => {}
+            }
+        }
+        for f in self
+            .program
+            .functions
+            .iter()
+            .chain(self.program.impls.iter().flat_map(|i| &i.methods))
+            .chain(self.program.traits.iter().flat_map(|t| &t.defaults))
+        {
+            for req in &f.requires {
+                collect(req, &wanted, &mut exprs);
+            }
+            for ens in &f.ensures {
+                collect(ens, &wanted, &mut exprs);
+            }
+            if let Some(dec) = &f.decreases {
+                collect(dec, &wanted, &mut exprs);
+            }
+            collect(&f.body, &wanted, &mut exprs);
+        }
+
+        let mut next_offset = self
+            .types
+            .keys()
+            .map(|s| s.end)
+            .max()
+            .unwrap_or(Span::SYNTHETIC)
+            .max(Span::SYNTHETIC)
+            .saturating_add(16);
+
+        let mut new_rewrites: Vec<(usize, Expr)> = Vec::new();
+        let mut new_types: Vec<(Span, crate::Ty)> = Vec::new();
+        let mut new_constructors: Vec<(Span, String)> = Vec::new();
+
+        for (site, span, ty) in sites {
+            let Some(&expr) = exprs.get(site) else {
+                return Err(Diagnostic::new(
+                    "SHK-C001",
+                    *span,
+                    "internal error: deferred comptime expression not found in program",
+                ));
+            };
+            let value = {
+                let mut sink = std::io::sink();
+                let mut vm = Vm {
+                    #[cfg(not(target_family = "wasm"))]
+                    control: crate::host::Control::default(),
+                    globals: &self.globals,
+                    cells: None,
+                    widgets: None,
+                    captures: &self.captures,
+                    out: &mut sink,
+                    #[cfg(not(target_family = "wasm"))]
+                    policy: &crate::Policy::default(),
+                    depth: 0,
+                    expr_depth: 0,
+                    console: vec![],
+                    #[cfg(not(target_family = "wasm"))]
+                    capture_stderr: false,
+                    handlers: vec![],
+                    measures: vec![],
+                    numeric_cache: Default::default(),
+                    constants: Default::default(),
+                    resolved: Default::default(),
+                    envs: Vec::new(),
+                    fuel: Some(std::cell::Cell::new(COMPTIME_STEP_BUDGET)),
+                    call_stack: Vec::new(),
+                };
+                let mut env = vec![ScopeFrame::new()];
+                match vm.expr(expr, &mut env) {
+                    Ok(v) => v,
+                    Err(Exit::Trap(d)) => {
+                        if d.code == "SHK-R009" {
+                            return Err(Diagnostic::new(
+                                "SHK-C002",
+                                *span,
+                                "compile-time size, depth or evaluation limit exceeded",
+                            ));
+                        }
+                        return Err(Diagnostic::new("SHK-C003", d.span, d.message));
+                    }
+                    Err(_) => {
+                        return Err(Diagnostic::new(
+                            "SHK-C001",
+                            *span,
+                            "unexpected control transfer inside comptime block",
+                        ));
+                    }
+                }
+            };
+            if check_comptime_size(&value, *span).is_err() {
+                return Err(Diagnostic::new(
+                    "SHK-C002",
+                    *span,
+                    "compile-time size, depth or evaluation limit exceeded",
+                ));
+            }
+            let materialized = materialize_comptime_value(
+                &value,
+                Some(ty),
+                *span,
+                &self.globals,
+                &mut new_types,
+                &mut new_constructors,
+                &mut next_offset,
+            )?;
+            new_rewrites.push((*site, materialized));
+        }
+
+        for (span, ty) in new_types {
+            self.types.insert(span, ty);
+        }
+        for (span, tag) in new_constructors {
+            self.globals.constructors.insert(span, tag.into());
+        }
+        for (site, expr) in new_rewrites {
+            self.globals.rewrites.insert(site, expr);
+        }
+        Ok(())
+    }
+}
+
+fn materialize_comptime_value(
+    value: &Value,
+    hint_ty: Option<&crate::Ty>,
+    origin: Span,
+    globals: &crate::types::Globals<'_>,
+    new_types: &mut Vec<(Span, crate::Ty)>,
+    new_constructors: &mut Vec<(Span, String)>,
+    next_offset: &mut usize,
+) -> Fallible<Expr> {
+    fn alloc_span(file: usize, next_offset: &mut usize) -> Span {
+        let start = *next_offset;
+        *next_offset += 1;
+        Span {
+            file,
+            start,
+            end: start + 1,
+        }
+    }
+    let span = alloc_span(origin.file, next_offset);
+    match value {
+        Value::Lit(lit) => {
+            match lit {
+                Literal::Float(f) | Literal::Narrow(_, f) if !f.is_finite() => {
+                    return Err(Diagnostic::new(
+                        "SHK-C003",
+                        origin,
+                        "comptime floating-point result must be finite",
+                    ));
+                }
+                _ => {}
+            }
+            new_types.push((span, crate::Ty::of(lit)));
+            Ok(Expr {
+                span,
+                kind: ExprKind::Lit(lit.clone()),
+            })
+        }
+        Value::Array(buf, _) => {
+            if buf.len() > INVARIANT_COLLECTION_LIMIT {
+                return Err(Diagnostic::new(
+                    "SHK-C002",
+                    origin,
+                    "compile-time array exceeds maximum length (1024)",
+                ));
+            }
+            let elem_ty = match hint_ty {
+                Some(crate::Ty::Array(t) | crate::Ty::Sized(t, _)) => Some(t.as_ref()),
+                _ => None,
+            };
+            let mut items = Vec::with_capacity(buf.len());
+            for i in 0..buf.len() {
+                let item = buf.item(i);
+                items.push(materialize_comptime_value(
+                    &item,
+                    elem_ty,
+                    origin,
+                    globals,
+                    new_types,
+                    new_constructors,
+                    next_offset,
+                )?);
+            }
+            if let Some(ty) = hint_ty {
+                new_types.push((span, ty.clone()));
+            }
+            Ok(Expr {
+                span,
+                kind: ExprKind::Array(items),
+            })
+        }
+        Value::Variant(tag, fields, _) => {
+            let tag_str = tag.as_str();
+            let field_tys: Vec<Option<&crate::Ty>> = match (tag_str, hint_ty) {
+                (t, Some(crate::Ty::Named(n, args)))
+                    if t == shiki_syntax::TUPLE && n == shiki_syntax::TUPLE =>
+                {
+                    args.iter().map(Some).collect()
+                }
+                ("Some", Some(crate::Ty::Option(inner))) => vec![Some(inner.as_ref())],
+                ("Ok", Some(crate::Ty::Result(ok, _))) => vec![Some(ok.as_ref())],
+                ("Err", Some(crate::Ty::Result(_, err))) => vec![Some(err.as_ref())],
+                _ => vec![None; fields.len()],
+            };
+            if let Some(ty) = hint_ty {
+                new_types.push((span, ty.clone()));
+            }
+            if tag_str == shiki_syntax::TUPLE {
+                let mut args = Vec::with_capacity(fields.len());
+                for (i, f) in fields.iter().enumerate() {
+                    let fty = field_tys.get(i).copied().flatten();
+                    args.push(materialize_comptime_value(
+                        f,
+                        fty,
+                        origin,
+                        globals,
+                        new_types,
+                        new_constructors,
+                        next_offset,
+                    )?);
+                }
+                let name_span = alloc_span(origin.file, next_offset);
+                return Ok(Expr {
+                    span,
+                    kind: ExprKind::Call(
+                        Name {
+                            text: shiki_syntax::TUPLE.into(),
+                            span: name_span,
+                            public: false,
+                        }
+                        .into(),
+                        args,
+                    ),
+                });
+            }
+            if fields.is_empty() {
+                new_constructors.push((span, tag_str.to_owned()));
+                return Ok(Expr {
+                    span,
+                    kind: ExprKind::Var(Name {
+                        text: tag_str.to_owned(),
+                        span,
+                        public: false,
+                    }),
+                });
+            }
+            let mut args = Vec::with_capacity(fields.len());
+            for (i, f) in fields.iter().enumerate() {
+                let fty = field_tys.get(i).copied().flatten();
+                args.push(materialize_comptime_value(
+                    f,
+                    fty,
+                    origin,
+                    globals,
+                    new_types,
+                    new_constructors,
+                    next_offset,
+                )?);
+            }
+            let name_span = alloc_span(origin.file, next_offset);
+            new_constructors.push((name_span, tag_str.to_owned()));
+            new_constructors.push((span, tag_str.to_owned()));
+            Ok(Expr {
+                span,
+                kind: ExprKind::Call(
+                    Name {
+                        text: tag_str.to_owned(),
+                        span: name_span,
+                        public: false,
+                    }
+                    .into(),
+                    args,
+                ),
+            })
+        }
+        Value::Record(name, fields, _) => {
+            let name_str = name.as_str();
+            let ordered: Vec<String> = globals
+                .record_order
+                .get(name_str)
+                .cloned()
+                .unwrap_or_else(|| fields.keys().cloned().collect());
+            let mut out_fields = Vec::with_capacity(ordered.len());
+            for key in ordered {
+                let Some(val) = fields.get(&key) else {
+                    continue;
+                };
+                let fspan = alloc_span(origin.file, next_offset);
+                let fexpr = materialize_comptime_value(
+                    val,
+                    None,
+                    origin,
+                    globals,
+                    new_types,
+                    new_constructors,
+                    next_offset,
+                )?;
+                out_fields.push((
+                    Name {
+                        text: key,
+                        span: fspan,
+                        public: false,
+                    },
+                    fexpr,
+                ));
+            }
+            let ty = hint_ty
+                .cloned()
+                .unwrap_or_else(|| crate::Ty::Named(name_str.to_owned(), vec![]));
+            new_types.push((span, ty));
+            let name_span = alloc_span(origin.file, next_offset);
+            Ok(Expr {
+                span,
+                kind: ExprKind::Validated(
+                    Name {
+                        text: name_str.to_owned(),
+                        span: name_span,
+                        public: false,
+                    }
+                    .into(),
+                    out_fields,
+                ),
+            })
+        }
+        _ => Err(Diagnostic::new(
+            "SHK-C001",
+            origin,
+            "comptime block produced a value that cannot be materialized at compile time",
+        )),
+    }
+}
+
+impl Checked<'_> {
     /// Compile-time verification of default field values on guarded structs
     /// with `invariant` clauses (ADR 0111).
     pub(crate) fn verify_default_invariants(&self) -> Fallible<()> {
@@ -942,6 +1407,8 @@ const INVARIANT_STEP_BUDGET: u32 = 10_000;
 const INVARIANT_COLLECTION_LIMIT: usize = 4_096;
 const INVARIANT_STRING_LIMIT: usize = 65_536;
 const INVARIANT_BYTES_LIMIT: usize = 262_144;
+const COMPTIME_STEP_BUDGET: u32 = 200_000;
+const COMPTIME_DEPTH_LIMIT: usize = 64;
 
 fn comptime_oom(span: Span) -> Exit {
     Diagnostic::new(
@@ -1339,9 +1806,18 @@ impl<'a> Vm<'a> {
         {
             return Ok(v);
         }
-        if self.depth >= crate::CALL_DEPTH_LIMIT {
+        let depth_limit = if self.fuel.is_some() {
+            COMPTIME_DEPTH_LIMIT
+        } else {
+            crate::CALL_DEPTH_LIMIT
+        };
+        if self.depth >= depth_limit {
             return Err(Diagnostic::new(
-                "SHK-R005",
+                if self.fuel.is_some() {
+                    "SHK-R009"
+                } else {
+                    "SHK-R005"
+                },
                 f.name.span,
                 "call depth limit exceeded",
             ));
@@ -1854,13 +2330,13 @@ impl Vm<'_> {
         let mut stack = Vec::new();
         let mut result = (|| {
             for stmt in stmts {
-                if let Some(body) = deferred(stmt) {
-                    // Registering the cleanup runs the `defer` statement.
+                if let Some((body, on_error_only)) = deferred(stmt) {
+                    // Registering the cleanup runs the `defer`/`errdefer` statement.
                     #[cfg(not(target_family = "wasm"))]
                     if let (Some(probes), Statement::Discard(e)) = (&self.control.coverage, stmt) {
                         probes.hit(e.span);
                     }
-                    stack.push(body);
+                    stack.push((body, on_error_only));
                     // A later declaration may shadow a name used by cleanup.
                     // Assignments to the original binding remain visible.
                     env.push(ScopeFrame::new());
@@ -1872,12 +2348,14 @@ impl Vm<'_> {
         })();
         env.truncate(base + stack.len());
         let mut saved = Vec::new();
-        for body in stack.into_iter().rev() {
+        for (body, on_error_only) in stack.into_iter().rev() {
             let newer = env.pop().unwrap();
             if repl {
                 saved.push(newer);
             }
-            result = cleaned(result, self.cleanup(body, env));
+            if !on_error_only || should_run_errdefer(&result) {
+                result = cleaned(result, self.cleanup(body, env));
+            }
         }
         // A REPL submission commits all bindings, including those after defer.
         for scope in saved.into_iter().rev() {
@@ -1901,7 +2379,7 @@ impl Vm<'_> {
         match stmt {
             Statement::Bind(p, _, value) => {
                 let v = self.expr(value, env)?;
-                bind_pattern(p, v, env.last_mut().unwrap());
+                bind_pattern(self.globals, p, v, env.last_mut().unwrap());
             }
             Statement::Let { name, value, .. } => {
                 let v = self.expr(value, env)?;
@@ -3179,7 +3657,7 @@ impl Vm<'_> {
                     }
                 } else {
                     reusable.clear();
-                    let matched = matches_pattern(pattern, &item, &mut reusable);
+                    let matched = matches_pattern(self.globals, pattern, &item, &mut reusable);
                     debug_assert!(matched, "checked irrefutable pattern");
                     drop(item);
                 }
@@ -3239,7 +3717,7 @@ impl Vm<'_> {
         let mut chosen = None;
         for arm in arms {
             bindings.clear();
-            if !matches_pattern(&arm.pattern, &v, &mut bindings) {
+            if !matches_pattern(self.globals, &arm.pattern, &v, &mut bindings) {
                 continue;
             }
             let pushed = !bindings.is_empty();
@@ -3303,7 +3781,8 @@ fn lookup<'a>(env: &'a mut Env, name: &Name) -> &'a mut Value {
         .expect("resolved assignment")
 }
 
-fn matches_pattern(p: &Pattern, v: &Value, scope: &mut ScopeFrame) -> bool {
+fn matches_pattern(globals: &Globals, p: &Pattern, v: &Value, scope: &mut ScopeFrame) -> bool {
+    let p = globals.pattern_rewrite(p).unwrap_or(p);
     match (&p.kind, v) {
         (PatKind::Wild, _) => true,
         (PatKind::Bind(n), _) => {
@@ -3322,14 +3801,16 @@ fn matches_pattern(p: &Pattern, v: &Value, scope: &mut ScopeFrame) -> bool {
                 && patterns
                     .iter()
                     .zip(values.iter())
-                    .all(|(p, v)| matches_pattern(p, v, scope))
+                    .all(|(p, v)| matches_pattern(globals, p, v, scope))
         }
         // Every alternative binds the same names, so the one that matches
         // overwrites whatever a failed earlier alternative inserted.
-        (PatKind::Or(alternatives), _) => alternatives.iter().any(|p| matches_pattern(p, v, scope)),
+        (PatKind::Or(alternatives), _) => alternatives
+            .iter()
+            .any(|p| matches_pattern(globals, p, v, scope)),
         (PatKind::Struct(_, fields, _), Value::Record(_, values, _)) => fields
             .iter()
-            .all(|(name, p)| matches_pattern(p, &values[&name.text], scope)),
+            .all(|(name, p)| matches_pattern(globals, p, &values[&name.text], scope)),
         (PatKind::Range(..), Value::Lit(value)) => {
             let (lo, hi, inclusive) = p.kind.range().expect("checked range bounds");
             in_range(value, lo, hi, inclusive)
@@ -3341,7 +3822,7 @@ fn matches_pattern(p: &Pattern, v: &Value, scope: &mut ScopeFrame) -> bool {
                 return false;
             }
             let element = |i: usize, p: &Pattern, scope: &mut ScopeFrame| {
-                matches_pattern(p, &items.item(i), scope)
+                matches_pattern(globals, p, &items.item(i), scope)
             };
             prefix.iter().enumerate().all(|(i, p)| element(i, p, scope))
                 && suffix
@@ -3352,11 +3833,21 @@ fn matches_pattern(p: &Pattern, v: &Value, scope: &mut ScopeFrame) -> bool {
                     let middle: Vec<Value> = (prefix.len()..len - suffix.len())
                         .map(|i| items.item(i))
                         .collect();
-                    matches_pattern(r, &Value::Array(middle.into(), *depth), scope)
+                    matches_pattern(globals, r, &Value::Array(middle.into(), *depth), scope)
                 })
         }
+        (PatKind::StrPrefix(prefix, rest), Value::Lit(Literal::String(s))) => {
+            s.strip_prefix(prefix.as_str()).is_some_and(|tail| {
+                matches_pattern(
+                    globals,
+                    rest,
+                    &Value::Lit(Literal::String(tail.into())),
+                    scope,
+                )
+            })
+        }
         (PatKind::At(n, inner), _) => {
-            matches_pattern(inner, v, scope) && {
+            matches_pattern(globals, inner, v, scope) && {
                 scope.insert(n.text.clone(), v.clone());
                 true
             }
@@ -3368,19 +3859,20 @@ fn matches_pattern(p: &Pattern, v: &Value, scope: &mut ScopeFrame) -> bool {
 /// Bind an irrefutable pattern. Unlike [`matches_pattern`] it takes the
 /// value, so a binding moves it and a record or tuple that no one else
 /// holds gives up its parts instead of copying them (ADR 0225).
-fn bind_pattern(p: &Pattern, v: Value, scope: &mut ScopeFrame) {
+fn bind_pattern(globals: &Globals, p: &Pattern, v: Value, scope: &mut ScopeFrame) {
+    let p = globals.pattern_rewrite(p).unwrap_or(p);
     match (&p.kind, v) {
         (PatKind::Wild, _) => {}
         (PatKind::Bind(n), v) => scope.insert(n.text.clone(), v),
         (PatKind::Struct(_, fields, _), Value::Record(name, mut values, depth)) => {
             let Some(parts) = Arc::get_mut(&mut values) else {
                 let v = Value::Record(name, values, depth);
-                assert!(matches_pattern(p, &v, scope));
+                assert!(matches_pattern(globals, p, &v, scope));
                 return;
             };
             for (field, p) in fields {
                 let part = parts.get_mut(&field.text).expect("checked field");
-                bind_pattern(p, std::mem::replace(part, UNIT), scope);
+                bind_pattern(globals, p, std::mem::replace(part, UNIT), scope);
             }
         }
         (PatKind::Variant(n, patterns), Value::Variant(name, mut values, depth))
@@ -3388,14 +3880,14 @@ fn bind_pattern(p: &Pattern, v: Value, scope: &mut ScopeFrame) {
         {
             let Some(parts) = Arc::get_mut(&mut values) else {
                 let v = Value::Variant(name, values, depth);
-                assert!(matches_pattern(p, &v, scope));
+                assert!(matches_pattern(globals, p, &v, scope));
                 return;
             };
             for (p, part) in patterns.iter().zip(parts.iter_mut()) {
-                bind_pattern(p, std::mem::replace(part, UNIT), scope);
+                bind_pattern(globals, p, std::mem::replace(part, UNIT), scope);
             }
         }
-        (_, v) => assert!(matches_pattern(p, &v, scope)),
+        (_, v) => assert!(matches_pattern(globals, p, &v, scope)),
     }
 }
 

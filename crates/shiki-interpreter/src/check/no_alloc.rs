@@ -399,6 +399,16 @@ impl Walk<'_, '_> {
             PatKind::Struct(_, fields, _) => fields.iter().for_each(|(_, p)| self.pattern(p)),
             PatKind::Or(alts) => alts.iter().for_each(|p| self.pattern(p)),
             PatKind::At(_, inner) => self.pattern(inner),
+            PatKind::StrPrefix(_, rest) => {
+                if !matches!(rest.kind, PatKind::Wild) {
+                    self.fail(
+                        rest.span,
+                        "binding a string prefix rest pattern allocates a new String".into(),
+                    );
+                    return;
+                }
+                self.pattern(rest);
+            }
             PatKind::Slice(before, rest, after) => {
                 before.iter().for_each(|p| self.pattern(p));
                 if let Some(r) = rest
@@ -577,7 +587,9 @@ impl Walk<'_, '_> {
             Field(base, _) => self.expr(base),
             Unary(op, operand) => match op.as_str() {
                 "await" => self.fail(e.span, "await suspends into an allocated task".into()),
-                "defer" => self.fail(e.span, "defer allocates its cleanup closure".into()),
+                "defer" | "errdefer" => {
+                    self.fail(e.span, format!("{op} allocates its cleanup closure"))
+                }
                 "yield" => self.fail(e.span, "yield suspends a generator".into()),
                 _ if self.is_scalar(e.span) && self.is_scalar(operand.span) => self.expr(operand),
                 _ => {

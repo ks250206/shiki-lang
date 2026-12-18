@@ -53,3 +53,39 @@ fn main() effects { Console } {
 ```
 
 Run `shiki prove file.shiki` (with Z3 or cvc5 installed) to mathematically prove `requires`/`ensures`/`invariant`/`decreases` contracts before running.
+
+## Optional Chaining (`?.`), Nullish Coalescing (`??`), and `errdefer`
+
+On `Option[T]`, `?.` flattens nested options safely and `??` lazily evaluates its fallback only on `None`. For transactional cleanup, `errdefer { ... }` shares the LIFO stack with `defer { ... }` and runs only when the block exits via `Err(...)` (including `?`), a trap, or async cancellation.
+
+```shiki
+struct Profile { name: Option[String] }
+struct User { profile: Option[Profile] }
+
+fn step(fail: Bool) -> Result[Int, String] effects { Console } {
+  defer { println("always") }
+  errdefer { println("rollback") }
+  if fail { return Err("failed") }
+  Ok(7)
+}
+
+fn main() effects { Console } {
+  let u = User { profile: Some(Profile { name: Some("shiki") }) }
+  let empty = User { profile: None }
+  println(u.profile?.name ?? "guest")
+  println(empty.profile?.name ?? "guest")
+  println(step(false))
+  println(step(true))
+}
+```
+
+```text title="Output"
+shiki
+guest
+always
+Ok(7)
+rollback
+always
+Err("failed")
+```
+

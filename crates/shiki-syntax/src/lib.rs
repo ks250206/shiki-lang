@@ -131,6 +131,10 @@ pub struct Program {
     /// by span. Every backend builds each of them once and shares it, as
     /// the value of the constant.
     pub constant_arrays: std::collections::HashSet<Span>,
+    /// `comptime { ... }` blocks that call pure user functions or produce rich
+    /// types, deferred from syntax-level folding to post-check compile-time
+    /// evaluation (#450).
+    pub deferred_comptime: std::collections::HashSet<Span>,
     /// The names this module (the entry, after linking) re-exports with
     /// `pub import` (ADR 0167), for documentation and editors.
     pub reexports: Vec<Reexport>,
@@ -467,6 +471,8 @@ pub struct Closure {
     pub params: Vec<(Name, Option<Type>)>,
     pub result: Option<Type>,
     pub body: Expr,
+    /// True when synthesized by desugaring a `use pat <- call` expression (#449).
+    pub from_use: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1225,6 +1231,9 @@ pub enum PatKind {
     /// rest, the rest itself (`_` for `..`, a binding of the middle
     /// `Array` for `..rest`) and the elements after it.
     Slice(Vec<Pattern>, Option<Box<Pattern>>, Vec<Pattern>),
+    /// `"Bearer " .. token`: matches a string starting with the literal prefix
+    /// and matches the remaining suffix against the inner pattern (#448).
+    StrPrefix(Text, Box<Pattern>),
     /// `name @ pattern`: binds the whole value when the pattern matches.
     At(Name, Box<Pattern>),
 }
@@ -1257,6 +1266,7 @@ impl Pattern {
                 }
                 PatKind::Struct(_, fields, _) => fields.iter().for_each(|(_, a)| walk(a, out)),
                 PatKind::Slice(..) => p.children().into_iter().for_each(|a| walk(a, out)),
+                PatKind::StrPrefix(_, rest) => walk(rest, out),
                 PatKind::At(n, inner) => {
                     out.push(n);
                     walk(inner, out);
@@ -1282,6 +1292,7 @@ impl Pattern {
                 .chain(rest.as_deref())
                 .chain(suffix.iter())
                 .collect(),
+            PatKind::StrPrefix(_, rest) => vec![rest],
             PatKind::At(_, inner) => vec![inner],
             _ => vec![],
         }
@@ -1298,6 +1309,7 @@ impl Pattern {
                 .chain(rest.as_deref_mut())
                 .chain(suffix.iter_mut())
                 .collect(),
+            PatKind::StrPrefix(_, rest) => vec![rest],
             PatKind::At(_, inner) => vec![inner],
             PatKind::Range(lo, hi, _) => vec![lo, hi],
             PatKind::Wild | PatKind::Bind(_) | PatKind::Lit(_) => vec![],

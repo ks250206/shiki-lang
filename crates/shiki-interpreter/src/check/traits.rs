@@ -26,7 +26,7 @@ const CODEC_WITNESS: char = '\u{1}';
 /// dispatch on the values.
 const OPAQUE: &str = "?";
 
-fn name(text: &str, span: Span) -> Name {
+pub(super) fn name(text: &str, span: Span) -> Name {
     Name {
         public: false,
         text: text.into(),
@@ -95,6 +95,7 @@ pub(super) fn rebuild(e: &Expr, replace: &dyn Fn(&Expr) -> Option<Expr>) -> Expr
             params: c.params.clone(),
             result: c.result.clone(),
             body: sub(&c.body),
+            from_use: c.from_use,
         })),
         Array(xs) => Array(all(xs)),
         Index(a, b) => Index(boxed(a), boxed(b)),
@@ -2038,6 +2039,7 @@ impl Checker<'_> {
             params: names.iter().map(|a| (name(a, span), None)).collect(),
             result: None,
             body: call(&n.text, span, args),
+            from_use: false,
         };
         self.rewrites.insert(
             site,

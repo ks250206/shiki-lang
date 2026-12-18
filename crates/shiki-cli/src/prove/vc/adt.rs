@@ -601,8 +601,8 @@ impl<'a> Vc<'a> {
                     .insert(n.text.clone(), (term.to_string(), sort, false));
                 self.pattern(inner, term, sort, parent)
             }
-            PatKind::Struct(..) | PatKind::Slice(..) => {
-                Err("struct and slice patterns are unsupported by the verifier")
+            PatKind::Struct(..) | PatKind::Slice(..) | PatKind::StrPrefix(..) => {
+                Err("struct, slice, and string prefix patterns are unsupported by the verifier")
             }
         }
     }
@@ -617,7 +617,11 @@ impl<'a> Vc<'a> {
         let mut choices = vec![];
         for arm in arms {
             let mut outer = self.env.clone();
-            let test = self.pattern(&arm.pattern, &value, input, "true")?;
+            let pat = self
+                .checked
+                .pattern_rewrite(&arm.pattern)
+                .unwrap_or(&arm.pattern);
+            let test = self.pattern(pat, &value, input, "true")?;
             let mut take = self.define(format!("(and {pending} {test})"), Sort::Bool);
             if let Some(g) = &arm.guard {
                 let guard = self.branch(g, &take)?;

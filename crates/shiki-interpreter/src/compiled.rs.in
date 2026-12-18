@@ -57,6 +57,13 @@ pub fn cleaned(result: Eval, cleanup: Eval) -> Eval {
         (_, Err(error)) => Err(error),
     }
 }
+pub fn is_error_exit(result: &Eval) -> bool {
+    match result {
+        Ok(v) | Err(Flow::Return(v)) => variant(v, "Err"),
+        Err(Flow::Trap(_)) => true,
+        Err(Flow::Break(_) | Flow::BreakTo(..) | Flow::Continue | Flow::ContinueTo(_)) => false,
+    }
+}
 pub fn stop(result: Eval) -> Result<bool, Flow> {
     match result {
         Ok(_) | Err(Flow::Continue) => Ok(false),
@@ -362,6 +369,15 @@ pub fn middle(v: &V, before: usize, after: usize) -> V {
     };
     let items: Vec<V> = (before..xs.len() - after).map(|i| xs.item(i)).collect();
     V::Array(items.into(), *depth)
+}
+pub fn str_starts_with(v: &V, prefix: &str) -> bool {
+    matches!(v, V::Lit(Literal::String(s)) if s.starts_with(prefix))
+}
+pub fn str_tail(v: &V, prefix_len: usize) -> V {
+    let V::Lit(Literal::String(s)) = v else {
+        unreachable!()
+    };
+    V::Lit(Literal::String(s[prefix_len..].into()))
 }
 /// Run `main` on a thread whose stack holds the deepest calls and values
 /// the limits allow (ADR 0117).

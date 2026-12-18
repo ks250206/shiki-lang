@@ -1967,7 +1967,7 @@ impl Lower<'_> {
                     Try(_) | Break(..) | Continue(_) => {
                         *has_non_return_flow = true;
                     }
-                    Unary(op, _) if op == "defer" => {
+                    Unary(op, _) if matches!(op.as_str(), "defer" | "errdefer") => {
                         *has_non_return_flow = true;
                         *non_leaf = true;
                     }
@@ -2392,6 +2392,7 @@ impl Lower<'_> {
                             walk_pat(this, sub, out, or_bindings);
                         }
                     }
+                    PatKind::StrPrefix(_, rest) => walk_pat(this, rest, out, or_bindings),
                     // Skip `Or` alternatives so all branches produce uniform tuple types,
                     // and record their binding spans so desugared `mut` rebinds stay boxed too.
                     PatKind::Or(alts) => {
@@ -2624,7 +2625,7 @@ impl Lower<'_> {
                     }
                     Block(stmts, Some(tail))
                         if !stmts.iter().any(|st| {
-                            matches!(st, Statement::Discard(Expr { kind: Unary(op, _), .. }) if op == "defer")
+                            matches!(st, Statement::Discard(Expr { kind: Unary(op, _), .. }) if matches!(op.as_str(), "defer" | "errdefer"))
                         }) =>
                     {
                         let saved = self.locals.clone();
@@ -2712,7 +2713,7 @@ impl Lower<'_> {
                 }
                 Block(stmts, Some(tail))
                     if !stmts.iter().any(|st| {
-                        matches!(st, Statement::Discard(Expr { kind: Unary(op, _), .. }) if op == "defer")
+                        matches!(st, Statement::Discard(Expr { kind: Unary(op, _), .. }) if matches!(op.as_str(), "defer" | "errdefer"))
                     }) =>
                 {
                     let saved = self.locals.clone();
@@ -2934,7 +2935,7 @@ impl Lower<'_> {
             // Scalar-typed block (without `defer`) or `if/else` expression.
             Block(stmts, Some(tail))
                 if !stmts.iter().any(|st| {
-                    matches!(st, Statement::Discard(Expr { kind: Unary(op, _), .. }) if op == "defer")
+                    matches!(st, Statement::Discard(Expr { kind: Unary(op, _), .. }) if matches!(op.as_str(), "defer" | "errdefer"))
                 }) =>
             {
                 let saved = self.locals.clone();
@@ -3440,7 +3441,11 @@ impl Lower<'_> {
         }
         let mut parsed = Vec::with_capacity(arms.len());
         for arm in arms {
-            let kind = match &arm.pattern.kind {
+            let pat = self
+                .checked
+                .pattern_rewrite(&arm.pattern)
+                .unwrap_or(&arm.pattern);
+            let kind = match &pat.kind {
                 PatKind::Wild => OptArm::Wild,
                 PatKind::Variant(n, ps) if tag(&n.text) == "None" && ps.is_empty() => OptArm::None,
                 PatKind::Variant(n, ps) if tag(&n.text) == "Some" && ps.len() == 1 => {
@@ -4506,7 +4511,7 @@ impl Lower<'_> {
                                 | ExprKind::Apply(..)
                                 | ExprKind::Call(..)
                                 | ExprKind::Method(..)
-                        ) || matches!(&x.kind, ExprKind::Unary(op, _) if op == "defer")
+                        ) || matches!(&x.kind, ExprKind::Unary(op, _) if matches!(op.as_str(), "defer" | "errdefer"))
                     });
                     let eval_body = if simple_body {
                         format!("Ok({})", self.native(&c.body, Scalar::Int))
@@ -4673,7 +4678,7 @@ impl Lower<'_> {
                 }
                 use ExprKind::*;
                 match &e.kind {
-                    Unary(op, inner) if op == "defer" => {
+                    Unary(op, inner) if matches!(op.as_str(), "defer" | "errdefer") => {
                         *has_defer = true;
                         walk(
                             this,
@@ -5248,6 +5253,7 @@ impl Lower<'_> {
         e.map_or_else(|| "UNIT".into(), |e| self.expr(e))
     }
     fn pattern(&mut self, p: &Pattern, v: &str, bindings: &mut String) -> String {
+        let p = self.checked.pattern_rewrite(p).unwrap_or(p);
         match &p.kind {
             PatKind::Wild => "true".into(),
             PatKind::Bind(n) => {
@@ -5344,6 +5350,13 @@ impl Lower<'_> {
                     let cond = self.pattern(rest, &at, bindings);
                     write!(check, "&&({cond})").unwrap();
                 }
+                check
+            }
+            PatKind::StrPrefix(prefix, rest) => {
+                let mut check = format!("str_starts_with({v},{:?})", prefix.as_str());
+                let at = format!("&str_tail({v},{})", prefix.len());
+                let cond = self.pattern(rest, &at, bindings);
+                write!(check, "&&({cond})").unwrap();
                 check
             }
             PatKind::At(n, inner) => {
@@ -5806,7 +5819,7 @@ impl Lower<'_> {
             match &e.kind {
                 Block(stmts, tail)
                     if !stmts.iter().any(|st| {
-                        matches!(st, Statement::Discard(Expr { kind: Unary(op, _), .. }) if op == "defer")
+                        matches!(st, Statement::Discard(Expr { kind: Unary(op, _), .. }) if matches!(op.as_str(), "defer" | "errdefer"))
                     }) =>
                 {
                     let saved = self.locals.clone();
@@ -6624,7 +6637,7 @@ impl Lower<'_> {
                         kind: Unary(op, body),
                         ..
                     }) = st
-                        && op == "defer"
+                        && matches!(op.as_str(), "defer" | "errdefer")
                     {
                         if outline && pending_slice_start < idx {
                             self.lower_outlined_stmts(&mut code, &stmts[pending_slice_start..idx]);
@@ -6633,7 +6646,7 @@ impl Lower<'_> {
                         // Compile each suffix in a nested lexical region. This
                         // keeps shadowing and mutation visible to the right defer.
                         let cleanup = self.expr(body);
-                        defers.push((code, self.region(&cleanup), body.span));
+                        defers.push((code, self.region(&cleanup), body.span, op == "errdefer"));
                         code = String::from("{\n");
                     } else if !outline {
                         writeln!(code, "{}", self.stmt(st)).unwrap();
@@ -6643,9 +6656,13 @@ impl Lower<'_> {
                     self.lower_outlined_stmts(&mut code, &stmts[pending_slice_start..]);
                 }
                 write!(code, "{}}}", self.opt(tail.as_deref())).unwrap();
-                for (mut prefix, cleanup, span) in defers.into_iter().rev() {
+                for (mut prefix, cleanup, span, on_error_only) in defers.into_iter().rev() {
                     let rest = self.region(&code);
-                    write!(prefix, "let pending={rest};let cleanup={{let _grace=portable::cleanup();match portable::check({span:?}){{Ok(())=>{cleanup},Err(e)=>Err(e.into())}}}};cleaned(pending,cleanup)?}}").unwrap();
+                    if on_error_only {
+                        write!(prefix, "let pending={rest};let cleanup=if is_error_exit(&pending){{let _grace=portable::cleanup();match portable::check({span:?}){{Ok(())=>{cleanup},Err(e)=>Err(e.into())}}}}else{{Ok(UNIT)}};cleaned(pending,cleanup)?}}").unwrap();
+                    } else {
+                        write!(prefix, "let pending={rest};let cleanup={{let _grace=portable::cleanup();match portable::check({span:?}){{Ok(())=>{cleanup},Err(e)=>Err(e.into())}}}};cleaned(pending,cleanup)?}}").unwrap();
+                    }
                     code = prefix;
                 }
                 self.locals = saved;
@@ -7071,7 +7088,9 @@ impl Lower<'_> {
                 return;
             }
             match &sub.kind {
-                ExprKind::Unary(op, _) if matches!(op.as_str(), "await" | "yield" | "defer") => {
+                ExprKind::Unary(op, _)
+                    if matches!(op.as_str(), "await" | "yield" | "defer" | "errdefer") =>
+                {
                     blocked = true;
                 }
                 ExprKind::Return(_) | ExprKind::Break(..) | ExprKind::Continue(_) => {

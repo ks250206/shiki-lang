@@ -22,7 +22,42 @@ fn main() effects { Console } {
 40
 ```
 
-`comptime` には `Int`、`Bool`、`String` と、それらを要素とする 1 次元の配列を使えます。必要な値はブロックの内側で定義してください。外側の変数を読む式、通常の関数呼び出し、入出力は、実行されない分岐に書いても拒否されます。`if` や `&&`、`||` で選ばれない式の算術演算は実行されません。
+`comptime` には `Int`、`F64`、固定幅整数（`U8`〜`U128` など）、`Bool`、`Char`、`String`、配列、タプル、構造体、列挙型（`Option`・`Result` を含む）を使えます。同一モジュールやインポート済みの**純粋関数（`effects {}`）**や同一モジュールの `const` も直接呼び出せます。外側の実行時変数を読む式、エフェクトを持つ関数呼び出し、入出力は、実行されない分岐に書いても `SHK-C001` で拒否されます。`if` や `&&`、`||` で選ばれない式の算術演算は実行されません。
+
+## 純粋なユーザー関数をコンパイル時に呼ぶ
+
+CRC テーブルの生成や設定値の事前検証は、通常の純粋関数（`effects {}`）として書いて `comptime { ... }` から呼び出せます。結果はコンパイル時に 1 度だけ計算されて定数として埋め込まれ、実行時には関数を再び呼び出しません。
+
+```shiki
+const LIMIT: Int = 8
+
+struct Pair { n: Int, sq: Int }
+
+fn build_squares(len: Int) -> Array[Int] {
+  let mut out: Array[Int] = []
+  for i in 0..<len {
+    out = out.push(i * i)
+  }
+  out
+}
+
+fn check_limit(n: Int) -> Bool {
+  0 < n <= 64
+}
+
+fn main() effects { Console } {
+  comptime { assert check_limit(LIMIT) }
+  let table = comptime { build_squares(LIMIT) }
+  let sample = comptime { Pair { n: 5, sq: 5 * 5 } }
+  println(table)
+  println((sample.n, sample.sq))
+}
+```
+
+```text title="実行結果"
+[0, 1, 4, 9, 16, 25, 36, 49]
+(5, 25)
+```
 
 ## 表示名と一覧を先に作る
 

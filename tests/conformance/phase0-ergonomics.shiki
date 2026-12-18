@@ -1,0 +1,129 @@
+const LIMIT: Int = 8
+const POLY: U32 = 0xEDB88320
+
+enum Status {
+  Pending,
+  Running(Int),
+  Done { code: Int },
+}
+
+struct Profile {
+  nickname: Option[String],
+}
+
+struct User {
+  profile: Option[Profile],
+}
+
+struct Entry {
+  index: Int,
+  crc: U32,
+}
+
+effect Trace(msg: String) -> Unit
+
+fn crc_step(n: Int) -> U32 {
+  let mut c: U32 = n.to_u32().unwrap()
+  for _ in 0..<8 {
+    if (c & 1) != 0 {
+      c = (c >> 1) ^ POLY
+    } else {
+      c = c >> 1
+    }
+  }
+  c
+}
+
+fn build_table(len: Int) -> Array[U32] {
+  let mut out: Array[U32] = []
+  for i in 0..<len {
+    out = out.push(crc_step(i))
+  }
+  out
+}
+
+fn make_entry(i: Int) -> Entry {
+  Entry { index: i, crc: crc_step(i) }
+}
+
+fn sub(a: Int, b: Int) -> Int { a - b }
+
+fn status_code(s: Status) -> Int {
+  match s {
+    .Pending => 0,
+    .Running(n) => n,
+    .Done { code } => code,
+  }
+}
+
+fn parse_auth(header: String) -> String {
+  match header {
+    "Bearer " .. tok => tok,
+    "予約:" .. rest => rest,
+    _ => "none",
+  }
+}
+
+fn run_tx(fail_mode: Int) -> Result[Int, String] effects { Console } {
+  defer { println("defer1") }
+  errdefer { println("errdefer1") }
+  defer { println("defer2") }
+  errdefer { println("errdefer2") }
+  if fail_mode == 1 {
+    let bad: Result[Int, String] = Err("try")
+    let _ = bad?
+  }
+  if fail_mode == 2 {
+    return Err("ret")
+  }
+  Ok(42)
+}
+
+fn with_pair[T, E](a: Int, b: Int, f: fn((Int, Int)) -> T effects { | E }) -> T effects { | E } {
+  f((a, b))
+}
+
+fn main() effects { Console, State } {
+  // #447: .Variant, ?., ??, |> _
+  let s1: Status = .Pending
+  let s2: Status = .Done { code: 200 }
+  let alice = User { profile: Some(Profile { nickname: Some("ali") }) }
+  let guest = User { profile: None }
+  let hits = Cell.new(0)
+  let fallback = fn() effects { State } {
+    hits.set(hits.get() + 1)
+    "anon"
+  }
+  println((status_code(s1), status_code(s2), alice.profile?.nickname ?? fallback(), guest.profile?.nickname ?? fallback(), hits.get()))
+  println(3 |> sub(10, _))
+
+  // #448: is, string prefix, chained comparisons, in
+  let c = Cell.new(0)
+  let bump = fn(v: Int) effects { State } {
+    c.set(c.get() + 1)
+    v
+  }
+  let chained = 0 <= bump(5) < 10
+  println((s1 is .Pending, s2 is .Done { code: 200 }, parse_auth("Bearer abc"), parse_auth("予約:東京"), chained, c.get()))
+  println((s1 in [.Pending, .Running(1)], 5 in 0..<10, 'k' in 'a'..='z', "ell" in "hello"))
+
+  // #449: errdefer + use
+  println(run_tx(0))
+  println(run_tx(1))
+  let (sum, cap) = {
+    use <- Console.capture()
+    use(x, y) <- with_pair(10, 32)
+    use <- Trace.handle(_, fn(m: String) effects { Console } { println("t:" + m) })
+    Trace("hi")
+    x + y
+  }
+  println((sum, cap))
+
+  // #450: pure user functions in comptime
+  comptime {
+    assert 0 < LIMIT <= 64
+  }
+  let table = comptime { build_table(LIMIT) }
+  let entry = comptime { make_entry(3) }
+  println((table.len(), table[1], entry.index, entry.crc == table[3]))
+}

@@ -610,8 +610,8 @@ impl<'a> Vm<'a> {
         let mut stack = vec![];
         let mut result = async {
             for stmt in stmts {
-                if let Some(body) = deferred(stmt) {
-                    stack.push((env.len(), body));
+                if let Some((body, on_error_only)) = deferred(stmt) {
+                    stack.push((env.len(), body, on_error_only));
                     env.push(ScopeFrame::new());
                 } else {
                     self.async_statement(stmt, env).await?;
@@ -624,10 +624,12 @@ impl<'a> Vm<'a> {
             }
         }
         .await;
-        for (level, body) in stack.into_iter().rev() {
+        for (level, body, on_error_only) in stack.into_iter().rev() {
             env.truncate(level);
-            let _grace = portable::cleanup();
-            result = cleaned(result, self.suspend(body, env).await.map(|_| ()));
+            if !on_error_only || should_run_errdefer(&result) {
+                let _grace = portable::cleanup();
+                result = cleaned(result, self.suspend(body, env).await.map(|_| ()));
+            }
         }
         env.truncate(base);
         result
