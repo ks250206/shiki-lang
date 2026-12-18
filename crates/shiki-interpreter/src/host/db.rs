@@ -232,7 +232,7 @@ pub(super) fn params(input: &Value) -> Result<Vec<Param>> {
                 Value::Lit(Literal::Int(i)) => Param::Int(*i),
                 Value::Lit(Literal::Bool(b)) => Param::Bool(*b),
                 Value::Lit(Literal::Float(f)) if f.is_finite() => Param::Real(*f),
-                Value::Lit(Literal::String(s)) => Param::Text(String::clone(s)),
+                Value::Lit(Literal::String(s)) => Param::Text(s.as_str().to_owned()),
                 Value::Array(..) => Param::Bytes(crate::standard::bytes(v)?),
                 Value::Record(name, fields, _) if name == TIMESTAMP => {
                     Param::Time(fields["millis"].integer())

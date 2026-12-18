@@ -26,15 +26,132 @@ function exactInteger(s) {
   return BigInt(s);
 }
 const magnitude = x => x < 0n ? -x : x;
-function bitLength(x) { return x === 0n ? 0 : magnitude(x).toString(2).length; }
+function bitLength(x) {
+  x = magnitude(x);
+  if (x === 0n) return 0;
+  // Base-16 conversion avoids allocating a binary string 4x longer on 1 MiB integers.
+  const hex = x.toString(16);
+  const top = parseInt(hex[0], 16);
+  return (hex.length - 1) * 4 + (32 - Math.clz32(top));
+}
 function trailingZeros(x) {
   const bits = magnitude(x).toString(2);
   return bits.length - 1 - bits.lastIndexOf("1");
 }
 const order = (x, y) => x < y ? -1n : x > y ? 1n : 0n;
+const HGCD_THRESHOLD = 4096;
+function matMul(a, b) {
+  return {
+    u0: a.u0 * b.u0 + a.u1 * b.v0,
+    u1: a.u0 * b.u1 + a.u1 * b.v1,
+    v0: a.v0 * b.u0 + a.v1 * b.v0,
+    v1: a.v0 * b.u1 + a.v1 * b.v1,
+    even: a.even === b.even,
+  };
+}
+function matApplyInv(m, a, b) {
+  const c = m.even ? m.v1 * a - m.u1 * b : m.u1 * b - m.v1 * a;
+  const d = m.even ? m.u0 * b - m.v0 * a : m.v0 * a - m.u0 * b;
+  return c >= d && d >= 0n ? [c, d] : null;
+}
+function lehmerStepJs(a, b, limitBits) {
+  const bits = bitLength(a);
+  if (bits <= 52 || bitLength(b) <= limitBits) return null;
+  const shift = BigInt(bits - 52);
+  let u = Number(a >> shift), v = Number(b >> shift);
+  const minV = limitBits > bits - 52 ? 2 ** (limitBits - (bits - 52)) : 0;
+  let a0 = 1, a1 = 0, b0 = 0, b1 = 1;
+  const BOUND = 2 ** 50;
+  for (;;) {
+    const aLo = u + Math.min(a0, a1), aHi = u + Math.max(a0, a1);
+    const bLo = v + Math.min(b0, b1), bHi = v + Math.max(b0, b1);
+    if (bLo <= minV || aLo < 0) break;
+    const qLo = Math.floor(aLo / bHi), qHi = Math.floor(aHi / bLo);
+    if (qLo !== qHi || qLo <= 0) break;
+    const nextU = u - qLo * v;
+    const nextA0 = a0 - qLo * b0, nextA1 = a1 - qLo * b1;
+    if (Math.abs(nextA0) >= BOUND || Math.abs(nextA1) >= BOUND) break;
+    u = v; v = nextU;
+    a0 = b0; b0 = nextA0;
+    a1 = b1; b1 = nextA1;
+  }
+  return a0 === 1 && a1 === 0 && b0 === 0 && b1 === 1 ? null : [a0, a1, b0, b1];
+}
+function hgcdBaseJs(a, b, limitBits) {
+  let u0 = 1n, u1 = 0n, v0 = 0n, v1 = 1n, even = true;
+  while (bitLength(b) > limitBits) {
+    const step = lehmerStepJs(a, b, limitBits);
+    if (step) {
+      const [a0, a1, b0, b1] = step;
+      const na = BigInt(a0) * a + BigInt(a1) * b;
+      const nb = BigInt(b0) * a + BigInt(b1) * b;
+      const l00 = BigInt(Math.abs(b1)), l01 = BigInt(Math.abs(a1));
+      const l10 = BigInt(Math.abs(b0)), l11 = BigInt(Math.abs(a0));
+      const nu0 = u0 * l00 + u1 * l10, nu1 = u0 * l01 + u1 * l11;
+      const nv0 = v0 * l00 + v1 * l10, nv1 = v0 * l01 + v1 * l11;
+      u0 = nu0; u1 = nu1; v0 = nv0; v1 = nv1;
+      even = even === (a0 * b1 - a1 * b0 > 0);
+      a = na; b = nb;
+    } else {
+      const q = a / b, r = a - q * b;
+      const nu0 = u0 * q + u1, nv0 = v0 * q + v1;
+      u1 = u0; u0 = nu0; v1 = v0; v0 = nv0;
+      even = !even;
+      a = b; b = r;
+    }
+  }
+  return { u0, u1, v0, v1, even };
+}
+function hgcdJs(a, b) {
+  const n = bitLength(a), m = n >> 1;
+  if (bitLength(b) <= m) return { u0: 1n, u1: 0n, v0: 0n, v1: 1n, even: true };
+  if (n <= HGCD_THRESHOLD) return hgcdBaseJs(a, b, m);
+  const shift = BigInt(m);
+  let r = hgcdJs(a >> shift, b >> shift);
+  const cd = matApplyInv(r, a, b);
+  if (!cd) return { u0: 1n, u1: 0n, v0: 0n, v1: 1n, even: true };
+  let [c, d] = cd;
+  if (bitLength(d) <= m) return r;
+  const q = c / d, rem = c - q * d;
+  const nu0 = r.u0 * q + r.u1, nv0 = r.v0 * q + r.v1;
+  r = { u0: nu0, u1: r.u0, v0: nv0, v1: r.v0, even: !r.even };
+  c = d; d = rem;
+  if (bitLength(d) <= m) return r;
+  const l = bitLength(c), k = Math.max(0, 2 * m - l);
+  if (k === 0 || l - k >= n || bitLength(d) <= k) return r;
+  const ks = BigInt(k);
+  return matMul(r, hgcdJs(c >> ks, d >> ks));
+}
+// Subquadratic half-GCD + Lehmer GCD matching standard/exact.rs (ADR 0248).
 function exactGcd(x, y) {
-  while (y !== 0n) [x, y] = [y, x % y];
-  return magnitude(x);
+  let a = magnitude(x), b = magnitude(y);
+  if (a === 0n || b === 0n) return a + b;
+  if (a < b) [a, b] = [b, a];
+  while (bitLength(b) > HGCD_THRESHOLD) {
+    if (bitLength(a) > bitLength(b) + 52) {
+      [a, b] = [b, a % b];
+      continue;
+    }
+    const m = hgcdJs(a, b);
+    const next = matApplyInv(m, a, b);
+    if (next && next[0] < a) [a, b] = next;
+    if (b !== 0n) [a, b] = [b, a % b];
+  }
+  while (bitLength(b) > 104) {
+    if (bitLength(a) > bitLength(b) + 52) {
+      [a, b] = [b, a % b];
+      continue;
+    }
+    const step = lehmerStepJs(a, b, 0);
+    if (step) {
+      const [a0, a1, b0, b1] = step;
+      [a, b] = [BigInt(a0) * a + BigInt(a1) * b, BigInt(b0) * a + BigInt(b1) * b];
+    } else {
+      [a, b] = [b, a % b];
+    }
+  }
+  while (b !== 0n) [a, b] = [b, a % b];
+  return a;
 }
 function exactSqrt(n) {
   if (n < 2n) return n;

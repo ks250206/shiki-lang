@@ -1007,3 +1007,173 @@ fn main() {
     assert_eq!(diag.code, "SHK-T003");
     assert_eq!(diag.span.start, 18, "should point at `x`, not `None`");
 }
+
+#[test]
+fn hashed_map_preserves_ordering_semantics_and_short_string_keys() {
+    let source = r#"
+@derive(Eq, Hash)
+struct PairKey {
+  tag: String,
+  id: Int,
+}
+
+fn main() effects { Console } {
+  // 1. Random-order inserts, overwrites, and deletes preserve ascending key order.
+  let mut m: Map[String, Int] = Map.new()
+  let keys = [
+    "zeta",
+    "a",
+    "middle_key_longer_than_22_bytes_for_heap_path",
+    "alpha",
+    "0123456789012345678901",  // exactly 22 bytes (inline boundary)
+    "01234567890123456789012", // 23 bytes (heap boundary)
+    "beta",
+    "式unicode🍎",
+    "",
+  ]
+  for i in 0..<keys.len() {
+    m = m.insert(keys[i], i)
+  }
+  // Overwrite existing key (keeps sorted cache valid) and snapshot before mutation.
+  let sorted_before = m.keys().collect()
+  let snap = m
+  m = m.insert("alpha", 99)
+  assert m.get("alpha") == Some(99)
+  assert snap.get("alpha") == Some(3)
+  assert m.keys().collect() == sorted_before
+
+  // Remove a key and insert a new key (invalidates sorted cache).
+  m = m.remove("beta")
+  m = m.insert("aardvark", 42)
+  let expected_keys = [
+    "",
+    "0123456789012345678901",
+    "01234567890123456789012",
+    "a",
+    "aardvark",
+    "alpha",
+    "middle_key_longer_than_22_bytes_for_heap_path",
+    "zeta",
+    "式unicode🍎",
+  ]
+  assert m.keys().collect() == expected_keys
+  assert m.min_key() == Some("")
+  assert m.max_key() == Some("式unicode🍎")
+  assert m.min() == Some(("", 8))
+  assert m.max() == Some(("式unicode🍎", 7))
+
+  // Range and range_inclusive on ValueMap.
+  let r_excl = m.range("a", "zeta").map(fn(p: (String, Int)) -> String { p.0 }).collect()
+  assert r_excl == ["a", "aardvark", "alpha", "middle_key_longer_than_22_bytes_for_heap_path"]
+  let r_incl = m.range_inclusive("a", "zeta").map(fn(p: (String, Int)) -> String { p.0 }).collect()
+  assert r_incl == ["a", "aardvark", "alpha", "middle_key_longer_than_22_bytes_for_heap_path", "zeta"]
+  assert m.range("zeta", "a").collect().is_empty()
+
+  // Equality & Display are independent of insertion order.
+  let mut rev_m: Map[String, Int] = Map.new()
+  let mut idx = expected_keys.len() - 1
+  while idx >= 0 {
+    let k = expected_keys[idx]
+    rev_m = rev_m.insert(k, m.get_or(k, -1))
+    idx = idx - 1
+  }
+  assert m == rev_m
+  assert m.to_string() == rev_m.to_string()
+
+  // update / upsert / merge / filter / map_values / counts / Map.from.
+  let mut u = Map.from([("b", 2), ("a", 1), ("b", 20)])
+  assert u.get("b") == Some(20)
+  u = u.update("missing", fn(x: Int) -> Int { x + 1 })
+  assert !u.contains_key("missing")
+  u = u.update("a", fn(x: Int) -> Int { x + 10 })
+  u = u.upsert("c", 3, fn(x: Int) -> Int { x * 2 })
+  u = u.upsert("c", 99, fn(x: Int) -> Int { x * 2 })
+  assert u.entries().collect() == [("a", 11), ("b", 20), ("c", 6)]
+  let u2 = u.filter(fn(k: String, v: Int) -> Bool { v >= 10 })
+  assert u2.entries().collect() == [("a", 11), ("b", 20)]
+  let u3 = u2.map_values(fn(v: Int) -> Int { v + 1 })
+  assert u3.entries().collect() == [("a", 12), ("b", 21)]
+  let merged = u3.merge(Map.from([("b", 99), ("d", 4)]))
+  assert merged.entries().collect() == [("a", 12), ("b", 99), ("d", 4)]
+  assert ["b", "a", "b", "c", "a", "b"].iter().counts().entries().collect() == [("a", 2), ("b", 3), ("c", 1)]
+
+  // Nominal struct keys (@derive(Eq, Hash)): structural order compares fields
+  // alphabetically by name (`id` before `tag`), so id=1 < id=2 < id=3.
+  let mut nm: Map[PairKey, Int] = Map.new()
+  nm = nm.insert(PairKey { tag: "b", id: 2 }, 20)
+  nm = nm.insert(PairKey { tag: "a", id: 3 }, 10)
+  nm = nm.insert(PairKey { tag: "a", id: 1 }, 5)
+  assert nm.get(PairKey { tag: "a", id: 1 }) == Some(5)
+  assert nm.values().collect() == [5, 20, 10]
+
+  let mut tm: Map[(Int, String), Int] = Map.new()
+  tm = tm.insert((2, "a"), 2)
+  tm = tm.insert((1, "b"), 1)
+  tm = tm.insert((1, "a"), 0)
+  assert tm.values().collect() == [0, 1, 2]
+
+  // substring(...).unwrap() fast path on inline, boundary, heap, and Unicode strings.
+  let long_s = "abcdefghijklmnopqrstuvwxyz0123456789"
+  assert long_s.substring(0, 22).unwrap() == "abcdefghijklmnopqrstuv"
+  assert long_s.substring(0, 23).unwrap() == "abcdefghijklmnopqrstuvw"
+  assert "aé式🍎b".substring(1, 4).unwrap() == "é式🍎"
+}
+"#;
+    verify(source);
+    // Verify native lowering emits borrowed map lookups and substring_unwrap.
+    let program = load(source, |_, _| Err(ErrorKind::NotFound.into())).unwrap();
+    let lowered = check(&program).unwrap().lower().unwrap();
+    assert!(lowered.contains("map_get("), "expected borrowed map_get");
+    assert!(
+        lowered.contains("map_get_or("),
+        "expected borrowed map_get_or"
+    );
+    assert!(
+        lowered.contains("map_contains_key("),
+        "expected borrowed map_contains_key"
+    );
+    assert!(
+        lowered.contains("substring_unwrap("),
+        "expected substring_unwrap"
+    );
+}
+
+#[test]
+fn ordered_map_mutations_stay_logarithmic_with_min_and_range() {
+    // Regression for Opus P1-B: interleaved insert/remove with min_key/range/keys().take(k)
+    // must remain O(log n + k) via incremental BTreeSet maintenance rather than O(n log n).
+    let start = std::time::Instant::now();
+    verify(
+        r#"
+fn main() {
+  let mut m: Map[Int, Int] = Map.new()
+  for i in 0..<2000 {
+    m = m.insert(i * 3, i)
+  }
+  // Priority-queue pattern: 5,000x (min_key, remove, insert).
+  for i in 0..<5000 {
+    let k = m.min_key().unwrap()
+    m = m.remove(k)
+    m = m.insert(k + 6001, i)
+  }
+  assert m.len() == 2000
+  // Interleaved insert + range(lo, hi) and keys().take(2).
+  for i in 0..<500 {
+    let base = i * 3 + 2
+    m = m.insert(base, i)
+    let window = m.range(base, base + 10).collect()
+    assert window.len() >= 1
+    let first2 = m.keys().take(2).collect()
+    assert first2.len() == 2
+    assert first2[0] < first2[1]
+  }
+  assert m.len() == 2500
+}
+"#,
+    );
+    assert!(
+        start.elapsed().as_secs() < 10,
+        "interleaved ordered Map ops regressed to super-logarithmic: {:?}",
+        start.elapsed()
+    );
+}

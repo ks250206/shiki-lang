@@ -562,3 +562,90 @@ fn main() effects { Console } {
     assert!(lowered.contains("standard::exact::binary(old,"));
     assert!(!lowered.contains("old.binary("));
 }
+
+#[test]
+fn subquadratic_gcd_matches_identities_across_all_tiers() {
+    // Exercises <=128-bit u128 Euclid, 129..=4096-bit Lehmer, and >4096-bit
+    // Half-GCD (ADR 0248, #435) using exact mathematical identities:
+    //   gcd(F(m), F(n)) == F(gcd(m, n))  (Fibonacci worst-case quotients)
+    //   gcd(g * a, g * b) == g * gcd(a, b)
+    //   Rational reduction, parse, add, sub, mul, div with multi-thousand-bit operands.
+    let source = r#"
+import std.exact as e
+
+fn fib(n: Int) -> e.BigInt {
+  let mut a = e.bigint_from_int(0)
+  let mut b = e.bigint_from_int(1)
+  let mut k = n
+  // Fast doubling: O(log n) multiplications.
+  let mut mask = 1
+  while mask * 2 <= k {
+    mask = mask * 2
+  }
+  while mask > 0 {
+    let two = e.bigint_from_int(2)
+    let c = a * (two * b - a)
+    let d = a * a + b * b
+    if (k / mask) % 2 == 1 {
+      a = d
+      b = c + d
+    } else {
+      a = c
+      b = d
+    }
+    mask = mask / 2
+  }
+  a
+}
+
+fn main() effects { Console } {
+  // Zero, negative, and small (<=128-bit) edge cases.
+  let zero = e.bigint_from_int(0)
+  let neg = e.bigint("-123456789012345678901234567890").unwrap()
+  assert zero.gcd(zero).unwrap() == zero
+  assert neg.gcd(zero).unwrap() == neg.abs()
+  assert zero.gcd(neg).unwrap() == neg.abs()
+  assert neg.gcd(neg).unwrap() == neg.abs()
+
+  // Lehmer tier (~1000..3000 bits): F(2000) & F(1500) -> F(500).
+  let f500 = fib(500)
+  let f1500 = fib(1500)
+  let f2000 = fib(2000)
+  assert f2000.gcd(f1500).unwrap() == f500
+  assert (-f2000).gcd(f1500).unwrap() == f500
+
+  // Half-GCD tier (>4096 bits): F(12000) (~8330 bits) & F(9000) (~6248 bits) -> F(3000).
+  let f3000 = fib(3000)
+  let f9000 = fib(9000)
+  let f12000 = fib(12000)
+  assert f12000.gcd(f9000).unwrap() == f3000
+  // Consecutive huge Fibonacci numbers are coprime (all quotients == 1).
+  let f12001 = fib(12001)
+  assert f12001.gcd(f12000).unwrap() == e.bigint_from_int(1)
+
+  // Deep Half-GCD (~30,000 bits) with huge shared factor and unbalanced quotient.
+  let two = e.bigint_from_int(2)
+  let three = e.bigint_from_int(3)
+  let five = e.bigint_from_int(5)
+  let shared = three.pow(6000).unwrap() + e.bigint_from_int(1)
+  let p = two.pow(20000).unwrap() + e.bigint_from_int(1)
+  let q = five.pow(8500).unwrap() + e.bigint_from_int(2)
+  let base_g = p.gcd(q).unwrap()
+  assert (shared * p).gcd(shared * q).unwrap() == shared * base_g
+  // Unbalanced sizes: 30k-bit vs 200-bit.
+  let small = three.pow(120).unwrap() + e.bigint_from_int(7)
+  assert (small * p).gcd(small).unwrap() == small
+
+  // Rational reduction via parse, div, and add in Half-GCD range.
+  let r1 = e.rational((shared * p).to_string() + "/" + (shared * q).to_string()).unwrap()
+  let r2 = (shared * p).to_rational().div((shared * q).to_rational()).unwrap()
+  assert r1 == r2
+  assert r1.numerator() == p.div(base_g).unwrap()
+  assert r1.denominator() == q.div(base_g).unwrap()
+  let sum = r1 + r2
+  assert sum == r1 * e.rational_from_int(2)
+  println("ok")
+}
+"#;
+    assert_eq!(run(source).unwrap(), "ok\n");
+}

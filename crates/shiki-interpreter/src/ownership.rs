@@ -153,8 +153,8 @@ pub fn measure(
                 if items.len() > LIMIT {
                     return Err("message exceeds 64 KiB");
                 }
-                pending.extend(items.values().map(|value| (value, depth + 1)));
-                items.len() + items.keys().map(key_size).sum::<usize>()
+                pending.extend(items.raw_values().map(|value| (value, depth + 1)));
+                items.len() + items.raw_keys().map(key_size).sum::<usize>()
             }
             Value::Set(items) => items.len() + items.iter().map(key_size).sum::<usize>(),
             Value::EnumSet(set) => set.words.len() * 8 + 8,

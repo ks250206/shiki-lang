@@ -78,7 +78,7 @@ fn builtin_default(desc: &str, span: Span) -> Option<V> {
         "Unit" => V::Lit(L::Unit),
         "Array" => V::array(vec![], span).ok()?,
         "Option" => V::variant("None", vec![], span).ok()?,
-        "Map" => V::Map(Arc::new(BTreeMap::new()), 1),
+        "Map" => V::Map(Arc::new(crate::value::ValueMap::new()), 1),
         "Set" => V::Set(Default::default()),
         _ => return None,
     })
@@ -678,9 +678,8 @@ fn string(s: String) -> V {
     V::Lit(L::String(s.into()))
 }
 pub(crate) fn value_map(entries: Vec<(Key, V)>, span: Span) -> Data<V> {
-    #[allow(clippy::mutable_key_type)]
-    let map: BTreeMap<Key, V> = entries.into_iter().collect();
-    let depth = checked(V::depth(map.values(), span))?;
+    let map: crate::value::ValueMap = entries.into_iter().collect();
+    let depth = checked(V::depth(map.raw_values(), span))?;
     Ok(V::Map(Arc::new(map), depth))
 }
 
@@ -769,7 +768,7 @@ pub(crate) fn custom_encode<M: CodecVm>(
     match out {
         V::Variant(tag, fields, _) if tag == "Ok" => Ok(fields[0].clone()),
         V::Variant(tag, fields, _) if tag == "Err" => match &fields[0] {
-            V::Lit(L::String(msg)) => Err(CodecErr::Data(String::clone(msg))),
+            V::Lit(L::String(msg)) => Err(CodecErr::Data(msg.as_str().to_owned())),
             _ => Err(CodecErr::Data("custom serialize failed".into())),
         },
         _ => unreachable!("checked Result from custom serialize"),
@@ -792,7 +791,7 @@ pub(crate) fn custom_decode<M: CodecVm>(
     match out {
         V::Variant(tag, fields, _) if tag == "Ok" => Ok(fields[0].clone()),
         V::Variant(tag, fields, _) if tag == "Err" => match &fields[0] {
-            V::Lit(L::String(msg)) => Err(CodecErr::Data(String::clone(msg))),
+            V::Lit(L::String(msg)) => Err(CodecErr::Data(msg.as_str().to_owned())),
             _ => Err(CodecErr::Data("custom deserialize failed".into())),
         },
         _ => unreachable!("checked Result from custom deserialize"),
@@ -1261,7 +1260,7 @@ impl<'a> Reader<'a> {
                 let v = self
                     .decode_slice(vm, slice, val_shape, span)
                     .map_err(|e| prefix_err(e, &key))?;
-                flat_map_entries.push((Key::String(key), v));
+                flat_map_entries.push((Key::String(key.into()), v));
             } else if let Some(ref owner) = flat_catchall_struct {
                 flat_buckets.get_mut(owner).unwrap().push((key, slice));
             } else if allow_unknown {
@@ -1499,7 +1498,7 @@ impl<'a> Reader<'a> {
                         let v = self
                             .json(vm, val_shape, span)
                             .map_err(|e| prefix_err(e, &key))?;
-                        entries.push((Key::String(key), v));
+                        entries.push((Key::String(key.into()), v));
                         self.space();
                         if self.eat('}') {
                             break;
@@ -1730,7 +1729,7 @@ impl<'a> Reader<'a> {
                                 let v = self
                                     .decode_slice(vm, slice, val_shape, span)
                                     .map_err(|e| prefix_err(e, &k))?;
-                                map.push((Key::String(k), v));
+                                map.push((Key::String(k.into()), v));
                             }
                             value_map(map, span)?
                         }
@@ -2079,7 +2078,7 @@ fn collect_json_record_entries<M: CodecVm>(
                         let Key::String(key) = k else {
                             unreachable!("checked Map[String, V]")
                         };
-                        if !seen.insert(key.clone()) {
+                        if !seen.insert(key.to_string()) {
                             return Err(CodecErr::Data(format!(
                                 "flattened map key {key:?} collides with struct field"
                             )));
@@ -2088,7 +2087,7 @@ fn collect_json_record_entries<M: CodecVm>(
                         let mut buf = String::new();
                         val_shape.write(vm, v, &mut buf, declared, span)?;
                         charge_bytes(total_bytes, buf.len())?;
-                        out.push((key.clone(), buf));
+                        out.push((key.to_string(), buf));
                     }
                 }
                 _ => unreachable!("checked flatten field"),
@@ -2397,7 +2396,7 @@ impl Shape {
                             (Shape::Map(val_shape), V::Map(map_entries, _)) => {
                                 for (k, v) in map_entries.iter() {
                                     let Key::String(key) = k else { unreachable!() };
-                                    if !seen.insert(key.clone()) {
+                                    if !seen.insert(key.to_string()) {
                                         return Err(CodecErr::Data(format!(
                                             "map key {key:?} collides with enum tag {tag_key:?}"
                                         )));
@@ -2406,7 +2405,7 @@ impl Shape {
                                     let mut buf = String::new();
                                     val_shape.write(vm, v, &mut buf, declared, span)?;
                                     charge_bytes(&mut total_bytes, buf.len())?;
-                                    entries.push((key.clone(), buf));
+                                    entries.push((key.to_string(), buf));
                                 }
                             }
                             _ => unreachable!("checked internal enum payload"),
@@ -3372,7 +3371,7 @@ impl Shape {
             names
                 .iter()
                 .map(|name| match name {
-                    V::Lit(L::String(s)) => String::clone(s),
+                    V::Lit(L::String(s)) => s.as_str().to_owned(),
                     _ => unreachable!("checked CSV header"),
                 })
                 .collect::<Vec<_>>()

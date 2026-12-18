@@ -1745,7 +1745,7 @@ fn native_lowering_moves_last_uses_of_plain_data() {
     ));
     assert!(full.contains("std::mem::replace(&mut v7873,UNIT)"));
     // A built-in method of an array is called directly (ADR 0231).
-    assert!(full.contains("builtin(v7873.clone(),\"push\""));
+    assert!(full.contains("builtin1(v7873.clone(),\"push\""));
     assert!(full.contains("std::mem::replace(&mut v7973,UNIT)"));
     assert!(full.contains(".modify_place(&steps,"));
     let (direct, _) = lower(
@@ -3955,4 +3955,63 @@ async fn main() effects { Async } {
         assert_eq!(nd["line"], id["line"], "{}", path.display());
         assert_eq!(nd["column"], id["column"], "{}", path.display());
     }
+}
+
+#[test]
+fn native_substring_unwrap_late_receiver_and_trap_match_interpreter() {
+    let dir = tempfile::tempdir().unwrap();
+    let ok_path = dir.path().join("late_sub.shiki");
+    fs::write(
+        &ok_path,
+        r#"
+fn slen(s: String) -> Int { s.len() }
+fn make() -> String { "abcdef" }
+fn main() effects { Console } {
+  let s = "hello world"
+  println(s.substring(0, slen(s)).unwrap())
+  println(make().substring(1, 5).unwrap())
+}
+"#,
+    )
+    .unwrap();
+    let trap_path = dir.path().join("bad_sub.shiki");
+    fs::write(
+        &trap_path,
+        r#"
+fn main() effects { Console } {
+  let s = "hi"
+  println(s.substring(0, 99).unwrap())
+}
+"#,
+    )
+    .unwrap();
+
+    let interp = cli(&["run", ok_path.to_str().unwrap()]);
+    assert!(interp.status.success());
+    let native = cli(&["run", ok_path.to_str().unwrap(), "--target", "native"]);
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(native.stdout, b"hello world\nbcde\n");
+    assert_eq!(native.stdout, interp.stdout);
+
+    let itrap = cli(&["run", trap_path.to_str().unwrap(), "--format", "json"]);
+    let ntrap = cli(&[
+        "run",
+        trap_path.to_str().unwrap(),
+        "--target",
+        "native",
+        "--format",
+        "json",
+    ]);
+    assert!(!itrap.status.success());
+    assert!(!ntrap.status.success());
+    let id: serde_json::Value = serde_json::from_slice(&itrap.stderr).unwrap();
+    let nd: serde_json::Value = serde_json::from_slice(&ntrap.stderr).unwrap();
+    assert_eq!(nd["code"], "SHK-R003");
+    assert_eq!(nd["code"], id["code"]);
+    assert_eq!(nd["line"], id["line"]);
+    assert_eq!(nd["column"], id["column"]);
 }

@@ -75,14 +75,14 @@ fn collect_json_map<M: CodecVm>(
                         let Key::String(key) = k else {
                             unreachable!("checked Map[String, V]")
                         };
-                        if map.contains_key(key) {
+                        if map.contains_key(key.as_str()) {
                             return Err(CodecErr::Data(format!(
                                 "flattened map key {key:?} collides with struct field"
                             )));
                         }
                         charge(bytes, key.len() + 2)?;
                         let encoded = to_json_value(vm, val_shape, v, bytes, span)?;
-                        map.insert(key.clone(), encoded);
+                        map.insert(key.to_string(), encoded);
                     }
                 }
                 _ => unreachable!("checked flatten field"),
@@ -114,7 +114,7 @@ fn to_json_value<M: CodecVm>(
     Ok(match (&*shape, value) {
         (Shape::Text, V::Lit(L::String(s))) => {
             charge(bytes, s.len())?;
-            J::String(String::clone(s))
+            J::String(s.as_str().to_owned())
         }
         (Shape::Char, V::Lit(L::Char(c))) => {
             charge(bytes, c.len_utf8())?;
@@ -234,7 +234,10 @@ fn to_json_value<M: CodecVm>(
                     unreachable!("checked Map[String, V]")
                 };
                 charge(bytes, key.len() + 2)?;
-                map.insert(key.clone(), to_json_value(vm, val_shape, v, bytes, span)?);
+                map.insert(
+                    key.to_string(),
+                    to_json_value(vm, val_shape, v, bytes, span)?,
+                );
             }
             J::Object(map)
         }
@@ -284,14 +287,14 @@ fn to_json_value<M: CodecVm>(
                         (Shape::Map(val_shape), V::Map(entries, _)) => {
                             for (k, v) in entries.iter() {
                                 let Key::String(key) = k else { unreachable!() };
-                                if map.contains_key(key) {
+                                if map.contains_key(key.as_str()) {
                                     return Err(CodecErr::Data(format!(
                                         "map key {key:?} collides with enum tag {tag_key:?}"
                                     )));
                                 }
                                 charge(bytes, key.len() + 2)?;
                                 map.insert(
-                                    key.clone(),
+                                    key.to_string(),
                                     to_json_value(vm, val_shape, v, bytes, span)?,
                                 );
                             }
@@ -425,7 +428,7 @@ fn from_json_record<M: CodecVm>(
         } else if let Some((_, val_shape)) = flat_map_field {
             let parsed = from_json_value(vm, val_shape, v, remaining, span)
                 .map_err(|e| prefix_err(e, &k))?;
-            flat_map_entries.push((Key::String(k), parsed));
+            flat_map_entries.push((Key::String(k.into()), parsed));
         } else if let Some(ref owner) = flat_catchall_struct {
             flat_buckets.get_mut(owner).unwrap().insert(k, v);
         } else if allow_unknown {
@@ -663,7 +666,7 @@ fn from_json_value<M: CodecVm>(
                 for (k, v) in map {
                     let parsed = from_json_value(vm, val_shape, v, remaining, span)
                         .map_err(|e| prefix_err(e, &k))?;
-                    entries.push((Key::String(k), parsed));
+                    entries.push((Key::String(k.into()), parsed));
                 }
                 Ok(value_map(entries, span)?)
             }
@@ -757,7 +760,7 @@ fn from_json_value<M: CodecVm>(
                         for (k, v) in map {
                             let parsed = from_json_value(vm, val_shape, v, remaining, span)
                                 .map_err(|e| prefix_err(e, &k))?;
-                            entries.push((Key::String(k), parsed));
+                            entries.push((Key::String(k.into()), parsed));
                         }
                         value_map(entries, span)?
                     }
@@ -978,7 +981,7 @@ fn from_toml_record<M: CodecVm>(
         } else if let Some((_, val_shape)) = flat_map_field {
             let parsed = from_toml_value(vm, val_shape, v, remaining, span)
                 .map_err(|e| prefix_err(e, &k))?;
-            flat_map_entries.push((Key::String(k), parsed));
+            flat_map_entries.push((Key::String(k.into()), parsed));
         } else if let Some(ref owner) = flat_catchall_struct {
             flat_buckets.get_mut(owner).unwrap().insert(k, v);
         } else if allow_unknown {
@@ -1086,7 +1089,7 @@ fn from_toml_table<M: CodecVm>(
             for (k, v) in table {
                 let parsed = from_toml_value(vm, val_shape, v, remaining, span)
                     .map_err(|e| prefix_err(e, &k))?;
-                entries.push((Key::String(k), parsed));
+                entries.push((Key::String(k.into()), parsed));
             }
             Ok(value_map(entries, span)?)
         }
@@ -1149,7 +1152,7 @@ fn from_toml_table<M: CodecVm>(
                         for (k, v) in table {
                             let parsed = from_toml_value(vm, val_shape, v, remaining, span)
                                 .map_err(|e| prefix_err(e, &k))?;
-                            entries.push((Key::String(k), parsed));
+                            entries.push((Key::String(k.into()), parsed));
                         }
                         value_map(entries, span)?
                     }
