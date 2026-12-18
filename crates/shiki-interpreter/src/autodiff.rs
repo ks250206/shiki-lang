@@ -27,7 +27,64 @@ enum Op {
     Scalar([Edge; 2]),
     Product(Box<Product>),
     Layer(Box<Layer>),
+    Rfft(Box<Rfft>),
     Nested(Box<Nested>),
+}
+
+struct Rfft {
+    inputs: Vec<usize>,
+    n: usize,
+    bins: usize,
+}
+
+impl Rfft {
+    fn out_count(&self) -> usize {
+        self.bins * 2
+    }
+
+    fn tangent(&self, d: &Direction) -> Result<Vec<f64>, &'static str> {
+        let mut buf: Vec<(f64, f64)> = self.inputs.iter().map(|&i| (d.get(i), 0.0)).collect();
+        science::fft_transform(&mut buf, false);
+        let mut out = Vec::with_capacity(self.bins * 2);
+        for (k, &(re, im)) in buf.iter().take(self.bins).enumerate() {
+            let im = if k == 0 || (self.n.is_multiple_of(2) && k == self.n / 2) {
+                0.0
+            } else {
+                im
+            };
+            if !re.is_finite() || !im.is_finite() {
+                return Err(NONFINITE);
+            }
+            out.push(re);
+            out.push(im);
+        }
+        Ok(out)
+    }
+
+    fn backward(&self, adjoints: &mut [Option<f64>], start: usize) -> Result<(), &'static str> {
+        let out_slice = &adjoints[start..start + self.bins * 2];
+        if out_slice.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        let mut buf = vec![(0.0, 0.0); self.n];
+        for k in 0..self.bins {
+            let re = out_slice[k * 2].unwrap_or(0.0);
+            let im = if k == 0 || (self.n.is_multiple_of(2) && k == self.n / 2) {
+                0.0
+            } else {
+                out_slice[k * 2 + 1].unwrap_or(0.0)
+            };
+            buf[k] = (re, im);
+        }
+        science::fft_transform(&mut buf, true);
+        let scale = self.n as f64;
+        for (j, &node) in self.inputs.iter().enumerate() {
+            if node != CONSTANT {
+                accumulate(adjoints, node, buf[j].0 * scale)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Product {
@@ -361,6 +418,65 @@ pub(super) fn node(v: &V) -> usize {
         V::Tracked(_, i) => *i,
         _ => CONSTANT,
     }
+}
+
+pub(super) fn rfft(inputs: Vec<usize>, values: &[f64]) -> Option<Vec<(f64, f64, usize, usize)>> {
+    let n = values.len();
+    let bins = n / 2 + 1;
+    let mut buf: Vec<(f64, f64)> = values.iter().map(|&x| (x, 0.0)).collect();
+    science::fft_transform(&mut buf, false);
+    if buf.iter().any(|(a, b)| !a.is_finite() || !b.is_finite()) {
+        return None;
+    }
+    buf.truncate(bins);
+    buf[0].1 = 0.0;
+    if n.is_multiple_of(2) {
+        buf[n / 2].1 = 0.0;
+    }
+    let out_count = bins * 2;
+    let start = ACTIVE.with_borrow_mut(|slot| {
+        let tape = slot.as_mut().expect("active derivative");
+        if tape.outputs + out_count > MAX_OPS {
+            tape.error.get_or_insert("gradient tape limit exceeded");
+        }
+        if tape.error.is_some() {
+            return None;
+        }
+        let start = tape.inputs + tape.outputs;
+        let op = Rfft { inputs, n, bins };
+        if let Some(d) = &mut tape.direction {
+            match op.tangent(d) {
+                Ok(t) => {
+                    d.tangent.extend(t);
+                    d.partials.push([0., 0.]);
+                }
+                Err(e) => {
+                    tape.error.get_or_insert(e);
+                    return None;
+                }
+            }
+        }
+        tape.outputs += out_count;
+        tape.ops.push(Op::Rfft(Box::new(op)));
+        Some(start)
+    });
+    let out = buf
+        .into_iter()
+        .enumerate()
+        .map(|(k, (re, im))| match start {
+            Some(base) => {
+                let re_node = base + k * 2;
+                let im_node = if k == 0 || (n.is_multiple_of(2) && k == n / 2) {
+                    CONSTANT
+                } else {
+                    base + k * 2 + 1
+                };
+                (re, im, re_node, im_node)
+            }
+            None => (re, im, CONSTANT, CONSTANT),
+        })
+        .collect();
+    Some(out)
 }
 
 pub(super) fn check_tensor(values: &[f64]) {
@@ -826,6 +942,7 @@ impl Tape {
                 }
                 Op::Product(p) => d.tangent.extend(p.tangent(&d)?),
                 Op::Layer(layer) => d.tangent.extend(layer.tangent(&d)?),
+                Op::Rfft(rfft) => d.tangent.extend(rfft.tangent(&d)?),
                 Op::Nested(_) => return Err(NESTED),
             }
             d.partials.push(slope_change);
@@ -904,6 +1021,15 @@ impl Tape {
                         p.directional_pullback(&mut h[..end], &adjoints[end..next], d)?;
                     }
                     p.backward(&mut adjoints, end)?;
+                    continue;
+                }
+                Op::Rfft(rfft) => {
+                    end -= rfft.out_count();
+                    if let Some(h) = &mut second {
+                        // Rfft is linear: second-order derivative is identical adjoint on `h`.
+                        rfft.backward(h, end)?;
+                    }
+                    rfft.backward(&mut adjoints, end)?;
                     continue;
                 }
                 Op::Scalar(edges) => edges,

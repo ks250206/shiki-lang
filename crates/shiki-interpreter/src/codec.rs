@@ -707,6 +707,9 @@ pub(crate) fn quantity_value(dim: Dimension, si: f64) -> Data<V> {
 pub(crate) fn quantity_si(value: &V) -> Data<f64> {
     match value {
         V::Data(d) => {
+            if d.nodes.is_some() {
+                crate::autodiff::unsupported();
+            }
             let si = d.values[0];
             if !si.is_finite() {
                 return Err("expected finite quantity value".into());

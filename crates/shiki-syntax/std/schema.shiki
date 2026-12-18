@@ -1,12 +1,15 @@
 module std.schema
 
+import std.bytes
+import std.regex
 import std.serde
 
 // Pure JSON Schema validator over std.serde.Value.
 // Supports Draft 2020-12 core keywords: type, const, enum, required, properties,
-// additionalProperties, minProperties, maxProperties, items, minItems, maxItems,
-// uniqueItems, minLength, maxLength, minimum, maximum, exclusiveMinimum,
-// exclusiveMaximum, multipleOf, allOf, anyOf, oneOf, not, and boolean schemas.
+// additionalProperties, minProperties, maxProperties, prefixItems, items, minItems,
+// maxItems, uniqueItems, minLength, maxLength, pattern, minimum, maximum,
+// exclusiveMinimum, exclusiveMaximum, multipleOf, $ref ($defs/definitions),
+// if/then/else, allOf, anyOf, oneOf, not, and boolean schemas.
 // Unsupported assertion/applicator keywords return Err rather than silently passing.
 
 pub struct ValidationError {
@@ -231,21 +234,107 @@ fn has_duplicate_items(items: Array[serde.Value]) -> Result[Bool, String] {
   Ok(false)
 }
 
-fn validate_at(schema: serde.Value, instance: serde.Value, path: String, depth: Int) -> Result[Array[ValidationError], String] {
-  if depth > 32 { return Err("schema nesting depth exceeded (max 32)") }
+fn hex_nibble(b: Int) -> Int {
+  if b >= 48 && b <= 57 { return b - 48 }
+  if b >= 65 && b <= 70 { return b - 55 }
+  if b >= 97 && b <= 102 { return b - 87 }
+  -1
+}
+
+fn percent_decode(s: String) -> Result[String, String] {
+  if !s.contains("%") { return Ok(s) }
+  let raw = bytes.utf8(s)?
+  let n = raw.len()
+  let mut out: Array[Int] = []
+  let mut i = 0
+  while i < n {
+    if raw[i] == 37 {
+      if i + 2 >= n { return Err("invalid percent-encoding in $ref: " + s) }
+      let hi = hex_nibble(raw[i + 1])
+      let lo = hex_nibble(raw[i + 2])
+      if hi < 0 || lo < 0 { return Err("invalid percent-encoding in $ref: " + s) }
+      out = out.push((hi << 4) | lo)
+      i += 3
+    } else {
+      out = out.push(raw[i])
+      i += 1
+    }
+  }
+  bytes.from_utf8(out)
+}
+
+fn unescape_pointer(seg: String) -> String {
+  seg.replace("~1", "/").replace("~0", "~")
+}
+
+fn resolve_ref(root: serde.Value, ref_str: String) -> Result[serde.Value, String] {
+  if ref_str == "#" {
+    return Ok(root)
+  }
+  if !ref_str.starts_with("#/") {
+    return Err("unsupported $ref (only local JSON Pointer fragments starting with '#' are supported): " + ref_str)
+  }
+  let rest = percent_decode(ref_str.substring(2, ref_str.len()).unwrap_or(""))?
+  let mut cur = root
+  for raw_seg in rest.split("/") {
+    let seg = unescape_pointer(raw_seg)
+    match cur {
+      serde.Object(_) => {
+        match serde.get_field(cur, seg) {
+          Some(next) => { cur = next },
+          None => return Err("unresolved $ref: " + ref_str),
+        }
+      }
+      serde.List(xs) => {
+        let idx = seg.to_int().ok_or("unresolved $ref: " + ref_str)?
+        if idx < 0 || idx >= xs.len() {
+          return Err("unresolved $ref: " + ref_str)
+        }
+        cur = xs[idx]
+      }
+      _ => return Err("unresolved $ref: " + ref_str),
+    }
+  }
+  Ok(cur)
+}
+
+fn is_schema_value(v: serde.Value) -> Bool {
+  match v {
+    serde.Bool(_) => true,
+    serde.Object(_) => true,
+    _ => false,
+  }
+}
+
+fn validate_at(
+  root: serde.Value,
+  schema: serde.Value,
+  instance: serde.Value,
+  path: String,
+  inst_depth: Int,
+  ref_hops: Int,
+  is_root: Bool,
+  budget: Int,
+) -> Result[(Array[ValidationError], Int), String] {
+  if budget <= 0 { return Err("schema evaluation budget exceeded") }
+  let mut rem = budget - 1
+  if inst_depth > 128 { return Err("schema nesting depth exceeded (max 128)") }
+  if ref_hops > 32 { return Err("schema $ref or applicator recursion depth exceeded (max 32)") }
   let schema_entries = match schema {
-    serde.Bool(true) => return Ok([]),
-    serde.Bool(false) => return Ok(push_err([], path, "value disallowed by false schema")),
+    serde.Bool(true) => return Ok(([], rem)),
+    serde.Bool(false) => return Ok((push_err([], path, "value disallowed by false schema"), rem)),
     serde.Object(entries) => entries,
     _ => return Err("JSON Schema must be an object or boolean"),
   }
 
-  // Single-pass keyword validation and extraction (avoids 24 linear scans per node).
+  // Single-pass keyword validation and extraction.
+  let mut kw_ref: Option[serde.Value] = None
   let mut kw_type: Option[serde.Value] = None
   let mut kw_const: Option[serde.Value] = None
   let mut kw_enum: Option[serde.Value] = None
   let mut kw_min_length: Option[serde.Value] = None
   let mut kw_max_length: Option[serde.Value] = None
+  let mut kw_pattern: Option[serde.Value] = None
   let mut kw_minimum: Option[serde.Value] = None
   let mut kw_maximum: Option[serde.Value] = None
   let mut kw_excl_min: Option[serde.Value] = None
@@ -254,12 +343,16 @@ fn validate_at(schema: serde.Value, instance: serde.Value, path: String, depth: 
   let mut kw_min_items: Option[serde.Value] = None
   let mut kw_max_items: Option[serde.Value] = None
   let mut kw_unique_items: Option[serde.Value] = None
+  let mut kw_prefix_items: Option[serde.Value] = None
   let mut kw_items: Option[serde.Value] = None
   let mut kw_min_props: Option[serde.Value] = None
   let mut kw_max_props: Option[serde.Value] = None
   let mut kw_required: Option[serde.Value] = None
   let mut kw_properties: Option[serde.Value] = None
   let mut kw_add_props: Option[serde.Value] = None
+  let mut kw_if: Option[serde.Value] = None
+  let mut kw_then: Option[serde.Value] = None
+  let mut kw_else: Option[serde.Value] = None
   let mut kw_all_of: Option[serde.Value] = None
   let mut kw_any_of: Option[serde.Value] = None
   let mut kw_one_of: Option[serde.Value] = None
@@ -269,11 +362,13 @@ fn validate_at(schema: serde.Value, instance: serde.Value, path: String, depth: 
     let k = pair.0
     let v = pair.1
     match k {
+      "$ref" => { if kw_ref.is_none() { kw_ref = Some(v) } },
       "type" => { if kw_type.is_none() { kw_type = Some(v) } },
       "const" => { if kw_const.is_none() { kw_const = Some(v) } },
       "enum" => { if kw_enum.is_none() { kw_enum = Some(v) } },
       "minLength" => { if kw_min_length.is_none() { kw_min_length = Some(v) } },
       "maxLength" => { if kw_max_length.is_none() { kw_max_length = Some(v) } },
+      "pattern" => { if kw_pattern.is_none() { kw_pattern = Some(v) } },
       "minimum" => { if kw_minimum.is_none() { kw_minimum = Some(v) } },
       "maximum" => { if kw_maximum.is_none() { kw_maximum = Some(v) } },
       "exclusiveMinimum" => { if kw_excl_min.is_none() { kw_excl_min = Some(v) } },
@@ -282,17 +377,24 @@ fn validate_at(schema: serde.Value, instance: serde.Value, path: String, depth: 
       "minItems" => { if kw_min_items.is_none() { kw_min_items = Some(v) } },
       "maxItems" => { if kw_max_items.is_none() { kw_max_items = Some(v) } },
       "uniqueItems" => { if kw_unique_items.is_none() { kw_unique_items = Some(v) } },
+      "prefixItems" => { if kw_prefix_items.is_none() { kw_prefix_items = Some(v) } },
       "items" => { if kw_items.is_none() { kw_items = Some(v) } },
       "minProperties" => { if kw_min_props.is_none() { kw_min_props = Some(v) } },
       "maxProperties" => { if kw_max_props.is_none() { kw_max_props = Some(v) } },
       "required" => { if kw_required.is_none() { kw_required = Some(v) } },
       "properties" => { if kw_properties.is_none() { kw_properties = Some(v) } },
       "additionalProperties" => { if kw_add_props.is_none() { kw_add_props = Some(v) } },
+      "if" => { if kw_if.is_none() { kw_if = Some(v) } },
+      "then" => { if kw_then.is_none() { kw_then = Some(v) } },
+      "else" => { if kw_else.is_none() { kw_else = Some(v) } },
       "allOf" => { if kw_all_of.is_none() { kw_all_of = Some(v) } },
       "anyOf" => { if kw_any_of.is_none() { kw_any_of = Some(v) } },
       "oneOf" => { if kw_one_of.is_none() { kw_one_of = Some(v) } },
       "not" => { if kw_not.is_none() { kw_not = Some(v) } },
       _ => {
+        if k == "$id" && !is_root {
+          return Err("unsupported nested $id in subschema")
+        }
         if !is_annotation_keyword(k) {
           return Err("unsupported JSON Schema keyword: " + k)
         }
@@ -301,6 +403,18 @@ fn validate_at(schema: serde.Value, instance: serde.Value, path: String, depth: 
   }
 
   let mut errs: Array[ValidationError] = []
+
+  // $ref (Draft 2020-12: evaluated alongside sibling keywords)
+  match kw_ref {
+    Some(serde.Text(ref_str)) => {
+      let target = resolve_ref(root, ref_str)?
+      let sub = validate_at(root, target, instance, path, inst_depth, ref_hops + 1, ref_str == "#", rem)?
+      rem = sub.1
+      errs = merge_errs(errs, sub.0)
+    }
+    Some(_) => return Err("$ref must be a string"),
+    None => (),
+  }
 
   // type
   match kw_type {
@@ -360,6 +474,11 @@ fn validate_at(schema: serde.Value, instance: serde.Value, path: String, depth: 
   // Validate schema keyword types upfront regardless of instance type (#340).
   match kw_min_length { Some(v) => { let _ = as_nonneg_int(v, "minLength")? }, None => () }
   match kw_max_length { Some(v) => { let _ = as_nonneg_int(v, "maxLength")? }, None => () }
+  match kw_pattern {
+    Some(serde.Text(pat)) => { let _ = regex.is_match(pat, "")? },
+    Some(_) => return Err("pattern must be a string"),
+    None => (),
+  }
   match kw_minimum {
     Some(v) => {
       let n = as_number(v).ok_or("minimum must be a number")?
@@ -402,11 +521,34 @@ fn validate_at(schema: serde.Value, instance: serde.Value, path: String, depth: 
     Some(_) => return Err("uniqueItems must be a boolean"),
     None => (),
   }
+  match kw_prefix_items {
+    Some(serde.List(ps)) => {
+      for p in ps {
+        if !is_schema_value(p) {
+          return Err("prefixItems entries must be JSON Schema objects or booleans")
+        }
+      }
+    }
+    Some(_) => return Err("prefixItems must be an array of JSON Schemas"),
+    None => (),
+  }
   match kw_items {
     Some(serde.Bool(_)) => (),
     Some(serde.Object(_)) => (),
     Some(_) => return Err("items must be a JSON Schema object or boolean"),
     None => (),
+  }
+  match kw_if {
+    Some(v) if !is_schema_value(v) => return Err("if must be a JSON Schema object or boolean"),
+    _ => (),
+  }
+  match kw_then {
+    Some(v) if !is_schema_value(v) => return Err("then must be a JSON Schema object or boolean"),
+    _ => (),
+  }
+  match kw_else {
+    Some(v) if !is_schema_value(v) => return Err("else must be a JSON Schema object or boolean"),
+    _ => (),
   }
   match kw_min_props { Some(v) => { let _ = as_nonneg_int(v, "minProperties")? }, None => () }
   match kw_max_props { Some(v) => { let _ = as_nonneg_int(v, "maxProperties")? }, None => () }
@@ -458,6 +600,14 @@ fn validate_at(schema: serde.Value, instance: serde.Value, path: String, depth: 
           }
           None => (),
         }
+      }
+      match kw_pattern {
+        Some(serde.Text(pat)) => {
+          if !regex.is_match(pat, s)? {
+            errs = push_err(errs, path, "string does not match pattern " + pat)
+          }
+        }
+        _ => (),
       }
     }
     _ => (),
@@ -549,11 +699,25 @@ fn validate_at(schema: serde.Value, instance: serde.Value, path: String, depth: 
         Some(_) => return Err("uniqueItems must be a boolean"),
         None => (),
       }
+      let mut prefix_count = 0
+      match kw_prefix_items {
+        Some(serde.List(prefix_schemas)) => {
+          prefix_count = prefix_schemas.len()
+          let limit = if items.len() < prefix_count { items.len() } else { prefix_count }
+          for i in 0..<limit {
+            let sub = validate_at(root, prefix_schemas[i], items[i], join_path(path, i.to_string()), inst_depth + 1, 0, false, rem)?
+            rem = sub.1
+            errs = merge_errs(errs, sub.0)
+          }
+        }
+        _ => (),
+      }
       match kw_items {
         Some(item_schema) => {
-          for i in 0..<items.len() {
-            let sub = validate_at(item_schema, items[i], join_path(path, i.to_string()), depth + 1)?
-            errs = merge_errs(errs, sub)
+          for i in prefix_count..<items.len() {
+            let sub = validate_at(root, item_schema, items[i], join_path(path, i.to_string()), inst_depth + 1, 0, false, rem)?
+            rem = sub.1
+            errs = merge_errs(errs, sub.0)
           }
         }
         None => (),
@@ -618,8 +782,9 @@ fn validate_at(schema: serde.Value, instance: serde.Value, path: String, depth: 
             let val_opt = if use_map { entry_map.get(pair.0) } else { serde.get_field(instance, pair.0) }
             match val_opt {
               Some(val) => {
-                let sub = validate_at(pair.1, val, join_path(path, pair.0), depth + 1)?
-                errs = merge_errs(errs, sub)
+                let sub = validate_at(root, pair.1, val, join_path(path, pair.0), inst_depth + 1, 0, false, rem)?
+                rem = sub.1
+                errs = merge_errs(errs, sub.0)
               }
               None => (),
             }
@@ -644,8 +809,9 @@ fn validate_at(schema: serde.Value, instance: serde.Value, path: String, depth: 
                 serde.Bool(true) => (),
                 serde.Bool(false) => { errs = push_err(errs, join_path(path, pair.0), "additional property '" + pair.0 + "' is not allowed") },
                 _ => {
-                  let sub = validate_at(add_schema, pair.1, join_path(path, pair.0), depth + 1)?
-                  errs = merge_errs(errs, sub)
+                  let sub = validate_at(root, add_schema, pair.1, join_path(path, pair.0), inst_depth + 1, 0, false, rem)?
+                  rem = sub.1
+                  errs = merge_errs(errs, sub.0)
                 }
               }
             }
@@ -657,12 +823,41 @@ fn validate_at(schema: serde.Value, instance: serde.Value, path: String, depth: 
     _ => (),
   }
 
+  // Conditional applicator: if / then / else (Draft 2020-12)
+  match kw_if {
+    Some(if_schema) => {
+      let cond_res = validate_at(root, if_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
+      rem = cond_res.1
+      if cond_res.0.is_empty() {
+        match kw_then {
+          Some(then_schema) => {
+            let sub = validate_at(root, then_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
+            rem = sub.1
+            errs = merge_errs(errs, sub.0)
+          }
+          None => (),
+        }
+      } else {
+        match kw_else {
+          Some(else_schema) => {
+            let sub = validate_at(root, else_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
+            rem = sub.1
+            errs = merge_errs(errs, sub.0)
+          }
+          None => (),
+        }
+      }
+    }
+    None => (),
+  }
+
   // Combinators: allOf, anyOf, oneOf, not
   match kw_all_of {
     Some(serde.List(subs)) => {
       for sub_schema in subs {
-        let sub = validate_at(sub_schema, instance, path, depth + 1)?
-        errs = merge_errs(errs, sub)
+        let sub = validate_at(root, sub_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
+        rem = sub.1
+        errs = merge_errs(errs, sub.0)
       }
     }
     Some(_) => return Err("allOf must be an array"),
@@ -672,8 +867,9 @@ fn validate_at(schema: serde.Value, instance: serde.Value, path: String, depth: 
     Some(serde.List(subs)) => {
       let mut matched = false
       for sub_schema in subs {
-        let sub = validate_at(sub_schema, instance, path, depth + 1)?
-        if sub.is_empty() { matched = true }
+        let sub = validate_at(root, sub_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
+        rem = sub.1
+        if sub.0.is_empty() { matched = true }
       }
       if !matched {
         errs = push_err(errs, path, "value did not satisfy any schema in anyOf")
@@ -686,8 +882,9 @@ fn validate_at(schema: serde.Value, instance: serde.Value, path: String, depth: 
     Some(serde.List(subs)) => {
       let mut count = 0
       for sub_schema in subs {
-        let sub = validate_at(sub_schema, instance, path, depth + 1)?
-        if sub.is_empty() { count += 1 }
+        let sub = validate_at(root, sub_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
+        rem = sub.1
+        if sub.0.is_empty() { count += 1 }
       }
       if count != 1 {
         errs = push_err(errs, path, "value matched " + count.to_string() + " schemas in oneOf (expected 1)")
@@ -698,19 +895,21 @@ fn validate_at(schema: serde.Value, instance: serde.Value, path: String, depth: 
   }
   match kw_not {
     Some(not_schema) => {
-      let sub = validate_at(not_schema, instance, path, depth + 1)?
-      if sub.is_empty() {
+      let sub = validate_at(root, not_schema, instance, path, inst_depth, ref_hops + 1, false, rem)?
+      rem = sub.1
+      if sub.0.is_empty() {
         errs = push_err(errs, path, "value matched disallowed 'not' schema")
       }
     }
     None => (),
   }
 
-  Ok(errs)
+  Ok((errs, rem))
 }
 
 pub fn validate(schema: serde.Value, instance: serde.Value) -> Result[Array[ValidationError], String] {
-  validate_at(schema, instance, "", 0)
+  let res = validate_at(schema, schema, instance, "", 0, 0, true, 50000)?
+  Ok(res.0)
 }
 
 pub fn is_valid(schema: serde.Value, instance: serde.Value) -> Result[Bool, String] {

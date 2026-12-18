@@ -68,7 +68,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 16044 バイト
 2 ch、4000 フレーム、0.25 秒
 ch0：ピーク 437.5 Hz、RMS 0.341
-ch1：ピーク 3000 Hz、RMS 0.003
+ch1：ピーク 3000 Hz、RMS 0.010
 Err("WAV: missing fmt chunk")
 ```
 

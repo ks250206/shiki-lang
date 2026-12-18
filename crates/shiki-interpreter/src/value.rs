@@ -2405,6 +2405,18 @@ impl Value {
         {
             return d.method("powi", &[other], span);
         }
+        if let (Self::Data(d), Self::Tracked(..)) = (&self, &other)
+            && matches!(d.spec, shiki_syntax::Numeric::Complex(None))
+            && matches!(op, "*" | "/")
+        {
+            return Ok(d.scale_tracked(op, &other));
+        }
+        if let (Self::Tracked(..), Self::Data(d)) = (&self, &other)
+            && matches!(d.spec, shiki_syntax::Numeric::Complex(None))
+            && op == "*"
+        {
+            return Ok(d.scale_tracked(op, &self));
+        }
         if let (Self::Data(d), Self::Tracked(x, _)) | (Self::Tracked(x, _), Self::Data(d)) =
             (&self, &other)
         {

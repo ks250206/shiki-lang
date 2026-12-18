@@ -292,7 +292,14 @@ pub(crate) fn builtin<M: Operations>(
         "@eq" => bool(base == args[0]),
         "@ne" => bool(base != args[0]),
         "@hash" => int(hash(&base)),
-        "@to_string" => Value::Lit(Literal::String(base.to_string().into())),
+        "@to_string" => {
+            if let Value::Data(d) = &base
+                && d.nodes.is_some()
+            {
+                crate::autodiff::unsupported();
+            }
+            Value::Lit(Literal::String(base.to_string().into()))
+        }
         "@min" => {
             let other = args.into_iter().next().unwrap();
             if compare(vm, &other, &base, span)?.is_lt() {

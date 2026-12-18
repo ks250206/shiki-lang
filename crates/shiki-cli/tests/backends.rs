@@ -3845,8 +3845,13 @@ async fn main() effects { Async, Console } {
         if *path == sort_trap {
             assert_eq!(native.stdout, interp.stdout, "{}", path.display());
         } else {
+            // Task 1 traps immediately and cancels sibling tasks; depending on
+            // OS thread scheduling under concurrency=3, task 0 may be cancelled
+            // before printing `before:0`, so buffered output in index order
+            // starts with either `before:0\nbefore:1\n` or `before:1\n`.
             assert!(
-                native.stdout.starts_with(b"before:0\nbefore:1\n"),
+                native.stdout.starts_with(b"before:0\nbefore:1\n")
+                    || native.stdout.starts_with(b"before:1\n"),
                 "{}",
                 String::from_utf8_lossy(&native.stdout)
             );

@@ -260,10 +260,18 @@ pub fn complex(parts: &[V]) -> V {
         },
         _ => None,
     };
+    if unit.is_none() && parts.iter().any(|p| matches!(p, V::Tracked(..))) {
+        return elements(Numeric::Complex(None), parts.iter().cloned());
+    }
     let values = parts
         .iter()
         .map(|part| match part {
-            V::Data(x) => x.values[0],
+            V::Data(x) => {
+                if x.nodes.is_some() {
+                    ad::unsupported();
+                }
+                x.values[0]
+            }
             _ => scalar(part),
         })
         .collect();
@@ -357,6 +365,13 @@ impl Data {
         )
     }
 
+    pub fn scale_tracked(&self, op: &str, k: &V) -> V {
+        elements(
+            self.spec.clone(),
+            (0..self.values.len()).map(|i| ad::binary(op, &self.element(i), k)),
+        )
+    }
+
     fn complex_binary(&self, op: &str, other: &Data, span: Span) -> Fallible<V> {
         let spec = if matches!(op, "+" | "-") {
             self.spec.clone()
@@ -365,6 +380,55 @@ impl Data {
                 .product(op, &other.spec)
                 .ok_or_else(|| error(span, "unit overflow"))?
         };
+        if self.nodes.is_some() || other.nodes.is_some() {
+            if !matches!(spec, Numeric::Complex(None)) {
+                ad::unsupported();
+            } else {
+                let a = self.element(0);
+                let b = if self.values.len() > 1 {
+                    self.element(1)
+                } else {
+                    float(0.0)
+                };
+                let c = other.element(0);
+                let d = if other.values.len() > 1 {
+                    other.element(1)
+                } else {
+                    float(0.0)
+                };
+                let (re, im) = match op {
+                    "+" => (ad::binary("+", &a, &c), ad::binary("+", &b, &d)),
+                    "-" => (ad::binary("-", &a, &c), ad::binary("-", &b, &d)),
+                    "*" if other.values.len() == 1 => {
+                        (ad::binary("*", &a, &c), ad::binary("*", &b, &c))
+                    }
+                    "*" if self.values.len() == 1 => {
+                        (ad::binary("*", &a, &c), ad::binary("*", &a, &d))
+                    }
+                    "*" => (
+                        ad::binary("-", &ad::binary("*", &a, &c), &ad::binary("*", &b, &d)),
+                        ad::binary("+", &ad::binary("*", &a, &d), &ad::binary("*", &b, &c)),
+                    ),
+                    "/" if other.values.len() == 1 => {
+                        (ad::binary("/", &a, &c), ad::binary("/", &b, &c))
+                    }
+                    "/" => {
+                        let den =
+                            ad::binary("+", &ad::binary("*", &c, &c), &ad::binary("*", &d, &d));
+                        let num_re =
+                            ad::binary("+", &ad::binary("*", &a, &c), &ad::binary("*", &b, &d));
+                        let num_im =
+                            ad::binary("-", &ad::binary("*", &b, &c), &ad::binary("*", &a, &d));
+                        (
+                            ad::binary("/", &num_re, &den),
+                            ad::binary("/", &num_im, &den),
+                        )
+                    }
+                    _ => unreachable!(),
+                };
+                return Ok(elements(spec, [re, im].into_iter()));
+            }
+        }
         let [a, c] = [self.values[0], other.values[0]];
         let b = self.values.get(1).copied().unwrap_or(0.);
         let d = other.values.get(1).copied().unwrap_or(0.);
@@ -413,6 +477,27 @@ impl Data {
             )));
         }
         if let Numeric::Complex(unit) = self.spec {
+            if unit.is_none() && self.nodes.is_some() {
+                let re = self.element(0);
+                let im = self.element(1);
+                return Ok(match op {
+                    "real" => re,
+                    "imag" => im,
+                    "abs" => ad::binary("hypot", &re, &im),
+                    "arg" => ad::binary("atan2", &im, &re),
+                    "conj" => {
+                        let neg_im = match &im {
+                            V::Tracked(x, id) => ad::unary(-*x, *id, -1.0),
+                            _ => float(-im.float().unwrap()),
+                        };
+                        elements(self.spec.clone(), [re, neg_im].into_iter())
+                    }
+                    _ => unreachable!(),
+                });
+            }
+            if self.nodes.is_some() {
+                ad::unsupported();
+            }
             let (re, im) = (self.values[0], self.values[1]);
             let part = match op {
                 "real" => re,
@@ -775,6 +860,9 @@ pub(crate) fn window(xs: &crate::array::Buffer, kind: &str, span: Span) -> Falli
                 V::Lit(Literal::Narrow(*dt, dt.round(v * weight)))
             }
             V::Data(d) => {
+                if d.nodes.is_some() {
+                    ad::unsupported();
+                }
                 if !d.values.iter().all(|x| x.is_finite()) {
                     return bad("non-finite window input");
                 }
@@ -796,11 +884,45 @@ pub(crate) fn window(xs: &crate::array::Buffer, kind: &str, span: Span) -> Falli
     V::variant("Ok", vec![V::array(values, span)?], span)
 }
 
+pub(crate) fn fft_transform(xs: &mut [(f64, f64)], inverse: bool) {
+    if xs.len().is_power_of_two() {
+        radix2(xs, inverse);
+    } else {
+        bluestein(xs, inverse);
+    }
+}
+
 pub(crate) fn fourier(xs: &crate::array::Buffer, op: &str, span: Span) -> Fallible<V> {
     let inverse = op == "ifft";
     let bad = |msg: &str| V::variant("Err", vec![text(msg.into())], span);
     if !(1..=65536).contains(&xs.len()) {
         return bad("FFT length must be from 1 to 65536");
+    }
+    if op == "rfft"
+        && matches!(xs, crate::array::Buffer::Values(vs) if vs.iter().any(|v| matches!(v, V::Tracked(..))))
+    {
+        let mut values = Vec::with_capacity(xs.len());
+        let mut nodes = Vec::with_capacity(xs.len());
+        for v in xs.iter() {
+            let x = v.float().expect("checked rfft F64 input");
+            if !x.is_finite() {
+                return bad("non-finite FFT input");
+            }
+            values.push(x);
+            nodes.push(ad::node(v));
+        }
+        let Some(bins) = ad::rfft(nodes, &values) else {
+            return bad("non-finite FFT result");
+        };
+        let output = bins
+            .into_iter()
+            .map(|(re, im, re_id, im_id)| {
+                let ids =
+                    (re_id != ad::CONSTANT || im_id != ad::CONSTANT).then_some(vec![re_id, im_id]);
+                tracked(Numeric::Complex(None), vec![re, im], ids)
+            })
+            .collect();
+        return V::variant("Ok", vec![V::array(output, span)?], span);
     }
     let mut buffer = Vec::with_capacity(xs.len());
     let unit = if let crate::array::Buffer::Packed(p) = xs
@@ -826,7 +948,12 @@ pub(crate) fn fourier(xs: &crate::array::Buffer, op: &str, span: Span) -> Fallib
         };
         for v in xs.iter() {
             let (re, im) = match v {
-                V::Data(d) => (d.values[0], d.values.get(1).copied().unwrap_or(0.0)),
+                V::Data(d) => {
+                    if d.nodes.is_some() {
+                        ad::unsupported();
+                    }
+                    (d.values[0], d.values.get(1).copied().unwrap_or(0.0))
+                }
                 V::Lit(Literal::Narrow(_, v)) => (*v, 0.),
                 _ => (scalar(v), 0.0),
             };

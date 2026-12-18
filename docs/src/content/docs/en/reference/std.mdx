@@ -6,7 +6,7 @@ tableOfContents: false
 
 import StandardLibrary from '../../../../StandardLibrary.astro'
 
-Import standard modules with `import std.<name>`. Built-in types (`Array`, `Iterator`, `String`, `Map`, `Option`, `Result`, `Tensor`, `Int`, `F64`, fixed-width integers, etc.) require no import. Click any module or built-in type to open its dedicated reference page with **target support tables, executable examples, API index, traits, field/variant tables, and method signatures**.
+Import standard modules with `import std.<name>`. Built-in types (`Array`, `Iterator`, `String`, `Map`, `Option`, `Result`, `Tensor`, `Int`, `F64`, fixed-width integers, etc.), **typed codecs (`Json`, `Yaml`, `Toml`, `Csv`)**, and host/concurrency namespaces (`Console`, `Clock`, `Env`, `Random`, `Uuid`, `Task`, `Channel`, `Mutex`) are in the prelude and require no `import` (use `import std.serde` for dynamic `serde.Value` trees and `import std.csv` for low-level CSV helpers). Click any module or built-in type to open its dedicated reference page with **target support tables, executable examples, API index, traits, field/variant tables, and method signatures**.
 
 [Built-in Types & Methods](#methods) · [Target & Environment Matrix](../targets/) · [HTTP & Networking](../http/) · [Effects & Policies](../effects/)
 

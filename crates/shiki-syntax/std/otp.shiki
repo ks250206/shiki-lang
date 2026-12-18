@@ -4,12 +4,13 @@ import std.bytes
 import std.hash
 import std.url
 
-// Portable RFC 4648 Base32, RFC 4226 HOTP, RFC 6238 TOTP (SHA-1 and SHA-256),
+// Portable RFC 4648 Base32, RFC 4226 HOTP, RFC 6238 TOTP (SHA-1, SHA-256 and SHA-512),
 // and otpauth:// URI formatting and parsing.
 
 pub enum Algorithm {
   Sha1,
   Sha256,
+  Sha512,
 }
 
 pub struct TotpOptions {
@@ -249,12 +250,16 @@ fn digest_with(alg: Algorithm, msg: Array[Int]) -> Result[Array[Int], String] {
   match alg {
     Sha1 => sha1_bytes(msg),
     Sha256 => hash.sha256_bytes(msg),
+    Sha512 => hash.sha512_bytes(msg),
   }
 }
 
 fn hmac_bytes(alg: Algorithm, key: Array[Int], msg: Array[Int]) -> Result[Array[Int], String] {
   for b in key { if b < 0 || b > 255 { return Err("key byte outside 0..255") } }
-  let block_size = 64
+  let block_size = match alg {
+    Sha512 => 128,
+    _ => 64,
+  }
   let mut k = if key.len() > block_size { digest_with(alg, key)? } else { key }
   while k.len() < block_size { k = k.push(0) }
   let mut inner: Array[Int] = []
@@ -325,12 +330,14 @@ fn alg_to_str(alg: Algorithm) -> String {
   match alg {
     Sha1 => "SHA1",
     Sha256 => "SHA256",
+    Sha512 => "SHA512",
   }
 }
 
 fn alg_from_str(s: String) -> Result[Algorithm, String] {
   if s == "SHA1" || s == "sha1" { return Ok(Sha1) }
   if s == "SHA256" || s == "sha256" { return Ok(Sha256) }
+  if s == "SHA512" || s == "sha512" { return Ok(Sha512) }
   Err("unsupported OTP algorithm: " + s)
 }
 

@@ -198,7 +198,12 @@ fn singular_gradients_and_unsupported_paths_fail_closed() {
         "x.to_string().to_f64().unwrap_or(0.0)",
         "x.to_fixed(1).unwrap_or(\"0\").to_f64().unwrap_or(0.0)",
         "Quantity[F64, Volt](x).value()",
-        "Complex(x, 1.0).real()",
+        "Complex(x, 0.0).abs()",
+        "[x, 0.0, 0.0, 0.0].rfft().unwrap().ifft().unwrap()[0].real()",
+        "[Complex(x, 0.0), Complex(0.0, 0.0)].ifft().unwrap()[0].real()",
+        "[Complex(x, 1.0)].fft().unwrap()[0].real()",
+        "(Complex(x, 1.0) * Complex(Quantity[F64, Volt](2.0), Quantity[F64, Volt](0.0))).real().value()",
+        "Complex(x, 1.0).to_string().len().to_f64()",
         "{ let z = [x].fft(); x }",
         "{ let a = Json.encode([x]); x }",
     ] {

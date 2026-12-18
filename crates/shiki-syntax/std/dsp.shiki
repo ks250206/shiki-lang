@@ -81,16 +81,16 @@ pub fn butterworth_bandpass(center_hz: F64, sample_rate_hz: F64, q: F64) -> Resu
   })
 }
 
-// Direct Form II transposed biquad filter (subject first for pipe compatibility).
-pub fn filter_iir(signal: Array[F64], bq: Biquad) -> Array[F64] {
+// Direct Form II transposed biquad filter with explicit initial delay state.
+fn filter_iir_zi(signal: Array[F64], bq: Biquad, init_z1: F64, init_z2: F64) -> Array[F64] {
   let b0 = bq.b0
   let b1 = bq.b1
   let b2 = bq.b2
   let a1 = bq.a1
   let a2 = bq.a2
   let n = signal.len()
-  let mut z1 = 0.0
-  let mut z2 = 0.0
+  let mut z1 = init_z1
+  let mut z2 = init_z2
   let mut out: Array[F64] = []
   for i in 0..<n {
     let x = signal[i]
@@ -102,11 +102,52 @@ pub fn filter_iir(signal: Array[F64], bq: Biquad) -> Array[F64] {
   out
 }
 
-// Zero-phase forward-backward IIR filtering.
+// Steady-state initial delay conditions (zi1, zi2) for unit-step input x = 1.
+fn biquad_zi(bq: Biquad) -> (F64, F64) {
+  let denom = 1.0 + bq.a1 + bq.a2
+  if denom.abs() <= 1e-12 {
+    return (0.0, 0.0)
+  }
+  let zi1 = (bq.b1 + bq.b2 - (bq.a1 + bq.a2) * bq.b0) / denom
+  let zi2 = (bq.b2 - bq.a2 * bq.b0) - bq.a2 * zi1
+  (zi1, zi2)
+}
+
+// Direct Form II transposed biquad filter (subject first for pipe compatibility).
+pub fn filter_iir(signal: Array[F64], bq: Biquad) -> Array[F64] {
+  filter_iir_zi(signal, bq, 0.0, 0.0)
+}
+
+// Zero-phase forward-backward IIR filtering with odd-symmetric edge reflection
+// padding and steady-state initial condition estimation (Gustafsson / SciPy style).
 pub fn filtfilt(signal: Array[F64], bq: Biquad) -> Array[F64] {
-  let fwd = filter_iir(signal, bq)
-  let rev = filter_iir(fwd.reverse(), bq)
-  rev.reverse()
+  let n = signal.len()
+  if n == 0 { return [] }
+  let (zi1, zi2) = biquad_zi(bq)
+  if n == 1 {
+    let fwd = filter_iir_zi(signal, bq, zi1 * signal[0], zi2 * signal[0])
+    return filter_iir_zi(fwd, bq, zi1 * fwd[0], zi2 * fwd[0])
+  }
+  let padlen = if n - 1 < 9 { n - 1 } else { 9 }
+  let x0 = signal[0]
+  let xn = signal[n - 1]
+  let mut padded: Array[F64] = []
+  let mut k = padlen
+  while k >= 1 {
+    padded = padded.push(2.0 * x0 - signal[k])
+    k -= 1
+  }
+  for i in 0..<n {
+    padded = padded.push(signal[i])
+  }
+  for j in 1..=padlen {
+    padded = padded.push(2.0 * xn - signal[n - 1 - j])
+  }
+  let fwd = filter_iir_zi(padded, bq, zi1 * padded[0], zi2 * padded[0])
+  let fwd_rev = fwd.reverse()
+  let rev = filter_iir_zi(fwd_rev, bq, zi1 * fwd_rev[0], zi2 * fwd_rev[0])
+  let full = rev.reverse()
+  full.slice(padlen, padlen + n).unwrap()
 }
 
 pub fn convolve(a: Array[F64], b: Array[F64]) -> Result[Array[F64], String] {

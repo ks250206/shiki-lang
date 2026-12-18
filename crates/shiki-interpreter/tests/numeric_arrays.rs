@@ -440,8 +440,8 @@ fn bulk_operations_reject_mismatched_shapes() {
 fn bulk_operations_report_derivatives_and_wide_empty_grids() {
     compare(
         r#"
-        println([2.0].grad(fn(x: Array[F64]) { [1.0, 2.0].scale(x[0])[1] }).is_err())
-        println([2.0].grad(fn(x: Array[F64]) { x.add([1.0])[0] }).is_err())
+        println([2.0].grad(fn(x: Array[F64]) { [1.0, 2.0].scale(x[0])[1] }))
+        println([2.0].grad(fn(x: Array[F64]) { x.add([1.0])[0] }))
         println([3.0].grad(fn(x: Array[F64]) { x[0] * x[0] }))
         let empty: Array[F64] = []
         println(empty.shift2d(Int.MAX, 1, 1, 0.0))
@@ -449,7 +449,7 @@ fn bulk_operations_report_derivatives_and_wide_empty_grids() {
         println(empty.roll2d(Int.MAX, -1, Int.MIN))
         println([1.0, 2.0].roll2d(1, Int.MIN, Int.MAX))
     "#,
-        "true\ntrue\nOk([6])\n[]\n[]\n[]\n[2, 1]\n",
+        "Ok([2])\nOk([1])\nOk([6])\n[]\n[]\n[]\n[2, 1]\n",
         None,
     );
 }

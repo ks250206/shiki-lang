@@ -116,6 +116,21 @@ shiki run examples/crypto.shiki --policy policy.json
 
 成功すると `Ok(true)` と表示されます。例では 32 バイトの鍵を毎回作り、暗号化は 1 回だけ行います。同じ鍵で複数回暗号化する場合は、鍵ごとに 12 バイトの nonce が重複しないように管理してください。復号するには鍵に加えて、元の nonce、ラベル、タグ付き暗号文が必要です。
 
+実務コードでは、4 引数すべてが `Array[Int]` になる `aes256gcm_seal(key, nonce, aad, plaintext)` の引数取り違えを防ぐため、名前付きフィールドの `crypto.AeadKey` と `aes256gcm_seal_with` / `aes256gcm_open_with` を使うことを推奨します。パイプライン `|>` と組み合わせて次のように書けます。
+
+```shiki
+import std.bytes
+import std.crypto
+
+fn seal_demo(key: Array[Int], nonce: Array[Int]) -> Result[Bool, String] {
+  let aead = crypto.AeadKey { key: key, aad: bytes.utf8("reading/v1")? }
+  let message = bytes.utf8("東京 21.5")?
+  let sealed = message |> crypto.aes256gcm_seal_with(aead, nonce)?
+  let opened = sealed |> crypto.aes256gcm_open_with(aead, nonce)?
+  Ok(opened == message)
+}
+```
+
 `std.crypto` の関数は、`--target native` と `--target wasm` の生成コードでもインタプリタと同じバイト列とエラーを返します（[ADR 0182](https://github.com/ks250206/shiki-lang/blob/main/specification/0182-aot-crypto.md)）。インタプリタは aws-lc を、生成コードは RustCrypto のクレートを使います。生成コードは Cargo で依存クレートを取り込むので、オフラインでビルドする前に `shiki runtime fetch` を実行してください。Node.js で動かす JavaScript の出力でも、`node:crypto` を使って同じバイト列とエラーを返します（[ADR 0187](https://github.com/ks250206/shiki-lang/blob/main/specification/0187-javascript-crypto.md)）。`node:crypto` のないブラウザでは最初の呼び出しが `SHK-B001` になり、Playground ではビルド時に `SHK-B001` になります。この例の `Random.bytes` は、ネイティブと WASI の生成コードでも `shiki run --target native` または `--target wasm` に同じ `--policy policy.json` を付けると使えます（[ADR 0188](https://github.com/ks250206/shiki-lang/blob/main/specification/0188-aot-random-bytes-and-uuid.md)）。JavaScript の出力と Playground では使えません。
 
 ## ハッシュ関数を選ぶ
