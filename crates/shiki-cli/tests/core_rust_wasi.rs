@@ -64,6 +64,7 @@ fn main() effects { Console } {
  println(xs)
  println(sum(xs))
  println(Pair { a: 1, b: true })
+ println((1, true))
  println((1, "字"))
  let mut a = [1, 2]
  let v = a.as_slice()
@@ -73,7 +74,7 @@ fn main() effects { Console } {
  println("a式字".view(1, 3).view(0, 1))
 }
 "#,
-        "Cons(3, Cons(4, Nil))\n7\nPair { a: 1, b: true }\n(1, \"字\")\n[1, 2]\n[1, 9, 3]\n式\n",
+        "Cons(3, Cons(4, Nil))\n7\nPair { a: 1, b: true }\n(1, true)\n(1, \"字\")\n[1, 2]\n[1, 9, 3]\n式\n",
         None,
     );
     compare(
@@ -165,6 +166,63 @@ fn explicit_backtrace_matches_core_vm() {
     let vm = trace("interpreter");
     for target in ["native", "wasm"] {
         assert_eq!(vm, trace(target))
+    }
+}
+
+#[test]
+fn function_item_recursion_depth_6000() {
+    compare(
+        "fn rec(n: Int) -> Int { if n == 0 { 0 } else { let f = rec; f(n - 1) } }\nfn main() effects { Console } { println(rec(6000)) }\n",
+        "0\n",
+        None,
+    );
+}
+
+#[test]
+fn function_item_depth_overflow_reports_callee_span() {
+    let src = "fn rec(n: Int) -> Int { let f = rec; f(n + 1) }\nfn main() effects { Console } { println(rec(0)) }\n";
+    compare(src, "", Some(("SHK-R005", "rec")));
+    let vm = run(src, "interpreter", "core", "core");
+    for target in ["native", "wasm"] {
+        assert_eq!(run(src, target, "core", "core"), vm, "{target}");
+    }
+}
+
+#[test]
+fn function_item_backtrace_elides_synthetic_thunk() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = "fn boom(x: Int) -> Int { 1 / x }\nfn main() effects { Console } { let f = boom; println(f(0)) }\n";
+    fs::write(dir.path().join("main.shiki"), src).unwrap();
+    let trace = |target: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(dir.path())
+            .env("SHIKI_BACKTRACE", "full")
+            .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
+            .args([
+                "run",
+                "main.shiki",
+                "--pipeline",
+                "core",
+                "--target",
+                target,
+                "--format=json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{target} {out:?}");
+        let d: Value = serde_json::from_slice(&out.stderr).unwrap();
+        let frames: Vec<&str> = d["backtrace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["function"].as_str().unwrap())
+            .collect();
+        assert_eq!(frames, ["boom", "main"], "{target} {d}");
+        d
+    };
+    let vm = trace("interpreter");
+    for target in ["native", "wasm"] {
+        assert_eq!(vm, trace(target), "{target}");
     }
 }
 

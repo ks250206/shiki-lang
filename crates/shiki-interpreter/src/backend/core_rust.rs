@@ -53,6 +53,38 @@ fn inline(a: &Adt) -> bool {
     }
 }
 
+fn item_target(f: &Function) -> Option<FnId> {
+    if f.lifted != Some(LiftedKind::FunctionItem) {
+        return None;
+    }
+    let [block] = f.blocks.as_slice() else {
+        return None;
+    };
+    let [call] = block.instructions.as_slice() else {
+        return None;
+    };
+    let Op::Call {
+        target: Callee::Direct(id),
+        args,
+        ..
+    } = &call.op
+    else {
+        return None;
+    };
+    let Exit::Return(v) = block.terminator.as_ref()?.kind else {
+        return None;
+    };
+    let words = |t: &IrTy| !matches!(t, IrTy::Dyn(..));
+    (v == call.result.id
+        && words(&call.result.ty)
+        && block.params.iter().all(|p| words(&p.ty))
+        && args
+            .iter()
+            .copied()
+            .eq(block.params.iter().skip(1).map(|p| p.id)))
+    .then_some(*id)
+}
+
 impl Emitter<'_> {
     fn p(&self) -> &Program<Function> {
         self.0.program()
@@ -86,7 +118,7 @@ impl Emitter<'_> {
     }
     fn fun<'a>(&self, args: impl Iterator<Item = &'a IrTy>, r: &IrTy) -> String {
         format!(
-            "Fun<dyn Fn(usize,{}) -> Run<{}>>",
+            "Fun<dyn Fn(usize,&'static str,{}) -> Run<{}>>",
             list(args.map(|x| self.ty(x))),
             self.ty(r)
         )
@@ -157,8 +189,8 @@ impl Emitter<'_> {
         let mut show = String::new();
         let types = |fs: &[Field]| list(fs.iter().map(|x| self.ty(&x.ty)));
         let phantom = format!("std::marker::PhantomData<({ts})>");
+        let derive = if inline(a) { "#[derive(Clone)]" } else { "" };
         let repr = if inline(a) {
-            out.push_str("#[derive(Clone)]");
             format!("A{i}<{ts}>")
         } else {
             format!("Rc<A{i}<{ts}>>")
@@ -207,7 +239,7 @@ impl Emitter<'_> {
                 } else {
                     writeln!(
                         out,
-                        "struct A{i}<{ts}>({phantom_fields}{phantom});",
+                        "{derive}struct A{i}<{ts}>({phantom_fields}{phantom});",
                         phantom_fields = fs
                             .iter()
                             .map(|x| format!("{},", self.ty(&x.ty)))
@@ -218,7 +250,7 @@ impl Emitter<'_> {
                 }
             }
             Shape::Enum(vs) => {
-                write!(out, "enum A{i}<{ts}>{{Marker({phantom}),").unwrap();
+                write!(out, "{derive}enum A{i}<{ts}>{{Marker({phantom}),").unwrap();
                 show.push_str(if inline(a) {
                     "match self{"
                 } else {
@@ -389,11 +421,26 @@ impl Emitter<'_> {
         };
         (s, n)
     }
-    fn adapter(&self, f: FnId, env: String) -> String {
-        let n = self.p().functions[f.0].signature.params.len() - 1;
+    fn adapter(&self, f: FnId, env: String, closure: bool) -> String {
+        let func = &self.p().functions[f.0];
+        let n = func.signature.params.len() - 1;
         let xs = list((0..n).map(|j| format!("x{j}")));
+        if closure && let Some(target) = item_target(func) {
+            return format!("Fun(Rc::new(move |d,_,{xs}|f{}(d,{xs})))", target.0);
+        }
+        let (site, guard) = if closure {
+            (
+                "at",
+                format!(
+                    "if d>={}{{return Err(fault(at,\"SHK-R005\",\"call depth limit exceeded\"))}}",
+                    crate::CALL_DEPTH_LIMIT
+                ),
+            )
+        } else {
+            ("_", String::new())
+        };
         format!(
-            "{{let env={env};Fun(Rc::new(move |d,{xs}|f{}(d,env.clone(),{xs})))}}",
+            "{{let env={env};Fun(Rc::new(move |d,{site},{xs}|{{{guard}f{}(d,env.clone(),{xs})}}))}}",
             f.0
         )
     }
@@ -454,29 +501,17 @@ impl Emitter<'_> {
             Call {
                 target, args: vs, ..
             } => {
-                let callee = match target {
-                    Callee::Direct(f) => format!("f{}", f.0),
-                    Callee::Closure(v) => format!("({}.0)", get(v)),
+                let call = match target {
+                    Callee::Direct(f) => format!("f{}(d+1,{})", f.0, args(vs)),
+                    Callee::Closure(v) => format!("({}.0)(d+1,{at},{})", get(v), args(vs)),
                     Callee::Dyn { receiver, method } => format!(
-                        "({}.{}.0)",
+                        "({}.{}.0)(d+1,{at},{})",
                         get(receiver),
-                        1 + self.p().functions[method.0].declaration.unwrap().1
+                        1 + self.p().functions[method.0].declaration.unwrap().1,
+                        args(vs)
                     ),
                 };
-                let call = format!(
-                    "{callee}(d+1,{}).map_err(|mut e|{{e.next={at};e}})?",
-                    args(vs)
-                );
-                // The VM checks a closure at its application site before
-                // entering the lifted function. Direct calls check on entry.
-                if matches!(target, Callee::Closure(_)) {
-                    format!(
-                        "{{if d+1>={}{{return Err(fault({at},\"SHK-R005\",\"call depth limit exceeded\"))}}{call}}}",
-                        crate::CALL_DEPTH_LIMIT
-                    )
-                } else {
-                    call
-                }
+                format!("{call}.map_err(|mut e|{{e.next={at};e}})?")
             }
             Perform(id, vs) => {
                 let op = CONSOLE
@@ -516,14 +551,14 @@ impl Emitter<'_> {
                 self.variant(types[v], *id, None).0
             ),
             Environment(_, vs) => tuple(vs.iter().map(get)),
-            Closure(f, v) => self.adapter(*f, get(v)),
+            Closure(f, v) => self.adapter(*f, get(v), true),
             MakeDyn { value, methods } => {
                 let IrTy::Dyn(id, _) = ty else { unreachable!() };
                 format!(
                     "D{}(Rc::new({}),{})",
                     id.0,
                     get(value),
-                    list(methods.iter().map(|&f| self.adapter(f, get(value))))
+                    list(methods.iter().map(|&f| self.adapter(f, get(value), false)))
                 )
             }
             Array(vs) => format!("Rc::new(vec![{}])", args(vs)),

@@ -587,6 +587,11 @@ pub fn compile(
             checked.lower_core_rust(&table, target == "wasm")
         })?
     };
+    let mut features = if core.is_some() {
+        Vec::new()
+    } else {
+        checked.runtime_features()
+    };
     let lowered = if let Some(core) = core {
         core
     } else {
@@ -599,7 +604,6 @@ pub fn compile(
     } else {
         "-Copt-level=0"
     };
-    let mut features = checked.runtime_features();
     if target == "wasm" {
         // WASI modules have no file host (ADR 0183).
         features.retain(|&f| f != "files");
