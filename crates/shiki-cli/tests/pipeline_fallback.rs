@@ -1,0 +1,379 @@
+//! `--pipeline auto|core|legacy` and the `SHIKI_PIPELINE_TRACE` route record
+//! (ADR 0262, #459): `core` never falls back silently, and a run forced onto a
+//! legacy backend is visible in the trace even when its output is correct.
+
+use serde_json::Value;
+use std::{fs, path::Path, process::Command};
+use tempfile::tempdir;
+
+const PROGRAM: &str = "fn add_one(x: Int) -> Int {\n  x + 1\n}\nfn main() effects { Console } {\n  println(if add_one(1) == 2 { \"式\" } else { \"no\" })\n}\n";
+
+struct Run {
+    status: i32,
+    stdout: String,
+    stderr: String,
+    trace: Vec<Value>,
+}
+
+fn shiki(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {
+    let source = dir.join("main.shiki");
+    if !source.exists() {
+        fs::write(&source, PROGRAM).unwrap();
+    }
+    let trace = dir.join("trace.jsonl");
+    let _ = fs::remove_file(&trace);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    command
+        .args(args.iter().map(|a| {
+            if *a == "@" {
+                source.to_str().unwrap()
+            } else {
+                a
+            }
+        }))
+        .env("SHIKI_PIPELINE_TRACE", &trace)
+        .env_remove("SHIKI_PIPELINE")
+        .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let out = command.output().unwrap();
+    let trace = fs::read_to_string(&trace)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    Run {
+        status: out.status.code().unwrap(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+        trace,
+    }
+}
+
+fn route(run: &Run) -> (&str, &str, Option<&str>) {
+    assert_eq!(run.trace.len(), 1, "one route record: {:?}", run.trace);
+    let r = &run.trace[0];
+    assert_eq!(r["schemaVersion"], 1);
+    (
+        r["requestedPipeline"].as_str().unwrap(),
+        r["actualRoute"].as_str().unwrap(),
+        r["reason"].as_str(),
+    )
+}
+
+#[test]
+fn auto_and_legacy_record_the_legacy_routes_without_touching_output() {
+    let dir = tempdir().unwrap();
+    let auto = shiki(dir.path(), &["run", "@"], &[]);
+    assert_eq!(
+        (auto.status, auto.stdout.as_str(), auto.stderr.as_str()),
+        (0, "式\n", "")
+    );
+    // The interpreter's Core path is wired (ADR 0263), but println is outside
+    // its subset: auto falls back before the program has printed anything.
+    assert_eq!(
+        route(&auto),
+        ("auto", "legacy_fallback", Some("core_unsupported"))
+    );
+    assert_eq!(auto.trace[0]["target"], "interpreter");
+    assert_eq!(auto.trace[0]["command"], "run");
+
+    let legacy = shiki(dir.path(), &["run", "@", "--pipeline", "legacy"], &[]);
+    assert_eq!(
+        (
+            legacy.status,
+            legacy.stdout.as_str(),
+            legacy.stderr.as_str()
+        ),
+        (0, "式\n", "")
+    );
+    assert_eq!(route(&legacy), ("legacy", "legacy", None));
+}
+
+#[test]
+fn core_refuses_every_target_before_any_side_effect() {
+    let dir = tempdir().unwrap();
+    for target in ["interpreter", "native", "wasm", "js"] {
+        let run = shiki(
+            dir.path(),
+            &[
+                "run",
+                "@",
+                "--target",
+                target,
+                "--pipeline",
+                "core",
+                "--format=json",
+            ],
+            &[],
+        );
+        assert_eq!(run.status, 1, "{target}: {}", run.stderr);
+        assert_eq!(run.stdout, "", "{target} ran the program");
+        let d: Value = serde_json::from_str(&run.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-B001", "{target}: {d}");
+        assert!(d["message"].as_str().unwrap().contains("--pipeline core"));
+        let reason = if target == "interpreter" {
+            "core_unsupported"
+        } else {
+            "core_pipeline_not_wired"
+        };
+        assert_eq!(route(&run), ("core", "unsupported", Some(reason)));
+        assert_eq!(run.trace[0]["target"], target);
+    }
+    // The build command is gated the same way, and writes nothing.
+    let out = dir.path().join("out.mjs");
+    let build = shiki(
+        dir.path(),
+        &[
+            "build",
+            "@",
+            "--target",
+            "js",
+            "--pipeline",
+            "core",
+            "-o",
+            out.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(build.status, 1);
+    assert!(!out.exists());
+    assert_eq!(route(&build).1, "unsupported");
+}
+
+/// The completion criterion's hook: a `core` run deliberately pushed onto the
+/// legacy evaluator produces correct output, so only the trace reveals it.
+#[test]
+fn forced_legacy_fallback_is_recorded_from_the_legacy_branch() {
+    let dir = tempdir().unwrap();
+    let run = shiki(
+        dir.path(),
+        &["run", "@", "--pipeline", "core"],
+        &[("SHIKI_TEST_FORCE_LEGACY_FALLBACK", "1")],
+    );
+    assert_eq!(
+        (run.status, run.stdout.as_str(), run.stderr.as_str()),
+        (0, "式\n", "")
+    );
+    assert_eq!(
+        route(&run),
+        ("core", "legacy_fallback", Some("forced_legacy_fallback"))
+    );
+}
+
+#[test]
+fn flag_wins_over_environment_and_bad_values_are_usage_errors() {
+    let dir = tempdir().unwrap();
+    let run = shiki(
+        dir.path(),
+        &["run", "@", "--pipeline", "legacy"],
+        &[("SHIKI_PIPELINE", "core")],
+    );
+    assert_eq!(run.status, 0);
+    assert_eq!(route(&run).1, "legacy");
+
+    let env = shiki(dir.path(), &["run", "@"], &[("SHIKI_PIPELINE", "core")]);
+    assert_eq!(env.status, 1);
+    assert_eq!(
+        route(&env),
+        ("core", "unsupported", Some("core_unsupported"))
+    );
+
+    for (args, env) in [
+        (&["run", "@", "--pipeline", "fast"][..], &[][..]),
+        (&["run", "@"][..], &[("SHIKI_PIPELINE", "fast")][..]),
+        (&["check", "@", "--pipeline", "core"][..], &[][..]),
+    ] {
+        let run = shiki(dir.path(), args, env);
+        assert_eq!(run.status, 2, "{args:?}: {}", run.stderr);
+        assert!(run.trace.is_empty());
+    }
+    // Commands without a pipeline ignore the variable.
+    let check = shiki(dir.path(), &["check", "@"], &[("SHIKI_PIPELINE", "fast")]);
+    assert_eq!(check.status, 0, "{}", check.stderr);
+}
+
+#[test]
+fn no_trace_file_means_no_side_channel_output() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("main.shiki");
+    fs::write(&source, PROGRAM).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+        .args(["run", source.to_str().unwrap(), "--pipeline", "auto"])
+        .env_remove("SHIKI_PIPELINE_TRACE")
+        .output()
+        .unwrap();
+    assert_eq!(
+        (out.stdout.as_slice(), out.stderr.as_slice()),
+        ("式\n".as_bytes(), &b""[..])
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+/// ADR 0263: a program inside the Core subset. Its overflow is guarded by a
+/// branch: `run` never takes it, `trap` does, and the diagnostic must point
+/// at `a + b` in the BOM + CRLF source exactly as the evaluator's does.
+const CORE: &str = "\u{feff}// 選ばれた分岐の加算だけが溢れる\r\nfn choose(flag: Bool, a: Int, b: Int) -> Int {\r\n  if flag { a + b } else { a }\r\n}\r\nfn main() {\r\n  let r = choose(FLAG, Int.MAX, 1)\r\n}\r\n";
+
+fn core_dir(flag: bool) -> tempfile::TempDir {
+    let dir = tempdir().unwrap();
+    let text = CORE.replace("FLAG", if flag { "true" } else { "false" });
+    fs::write(dir.path().join("main.shiki"), text).unwrap();
+    dir
+}
+
+#[test]
+fn interpreter_core_path_runs_core_programs_once_on_core() {
+    let dir = core_dir(false);
+    for (pipeline, requested, route_name) in [
+        (Some("core"), "core", "core"),
+        (None, "auto", "core"),
+        (Some("legacy"), "legacy", "legacy"),
+    ] {
+        let mut args = vec!["run", "@"];
+        if let Some(p) = pipeline {
+            args.extend(["--pipeline", p]);
+        }
+        let run = shiki(dir.path(), &args, &[]);
+        assert_eq!(
+            (run.status, run.stdout.as_str(), run.stderr.as_str()),
+            (0, "", ""),
+            "{pipeline:?}"
+        );
+        assert_eq!(route(&run), (requested, route_name, None));
+    }
+}
+
+#[test]
+fn branch_selected_overflow_traps_on_core_at_the_original_expression() {
+    let dir = core_dir(true);
+    let text = fs::read_to_string(dir.path().join("main.shiki")).unwrap();
+    let start = text.find("a + b").unwrap();
+    let mut seen = vec![];
+    for pipeline in ["core", "auto", "legacy"] {
+        let run = shiki(
+            dir.path(),
+            &["run", "@", "--pipeline", pipeline, "--format=json"],
+            &[],
+        );
+        assert_eq!((run.status, run.stdout.as_str()), (1, ""), "{pipeline}");
+        let d: Value = serde_json::from_str(&run.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-R001");
+        assert_eq!(d["span"]["startByte"], start);
+        assert_eq!(d["span"]["endByte"], start + "a + b".len());
+        let expected = if pipeline == "legacy" {
+            "legacy"
+        } else {
+            "core"
+        };
+        assert_eq!(route(&run).1, expected, "{pipeline}");
+        seen.push(run.stderr);
+    }
+    assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:?}");
+}
+
+#[test]
+fn core_ir_dump_is_deterministic_and_refuses_what_core_cannot_lower() {
+    let dir = core_dir(true);
+    let out = dir.path().join("main.core");
+    let first = shiki(
+        dir.path(),
+        &[
+            "build",
+            "@",
+            "--target",
+            "core-ir",
+            "-o",
+            out.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!((first.status, first.stderr.as_str()), (0, ""));
+    let stdout = shiki(dir.path(), &["build", "@", "--target", "core-ir"], &[]);
+    assert_eq!(stdout.status, 0);
+    let dump = fs::read_to_string(&out).unwrap();
+    assert_eq!(dump, stdout.stdout);
+    assert!(dump.starts_with("shiki-core v1 sources 1\n"), "{dump}");
+    assert!(dump.contains("checked_add v1, v2 [trap]"), "{dump}");
+    let unsupported = shiki(
+        tempdir().unwrap().path(),
+        &["build", "@", "--target", "core-ir", "--format=json"],
+        &[],
+    );
+    assert_eq!(unsupported.status, 1);
+    let d: Value = serde_json::from_str(&unsupported.stderr).unwrap();
+    assert_eq!(d["code"], "SHK-B001");
+    assert!(d["message"].as_str().unwrap().contains("core-ir"), "{d}");
+}
+
+/// `shiki build --bindings` without `--target` routes to the native library
+/// build, so `core` refuses it as native (not wasm) and writes nothing.
+#[test]
+fn core_refuses_bindings_builds_as_the_native_target() {
+    let dir = tempdir().unwrap();
+    let out = dir.path().join("lib.py");
+    let build = shiki(
+        dir.path(),
+        &[
+            "build",
+            "@",
+            "--bindings",
+            "python",
+            "--pipeline",
+            "core",
+            "--format=json",
+            "-o",
+            out.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(build.status, 1, "{}", build.stderr);
+    assert_eq!(build.stdout, "");
+    assert!(!out.exists());
+    let d: Value = serde_json::from_str(&build.stderr).unwrap();
+    assert_eq!(d["code"], "SHK-B001", "{d}");
+    assert!(d["message"].as_str().unwrap().contains("native"), "{d}");
+    assert_eq!(
+        route(&build),
+        ("core", "unsupported", Some("core_pipeline_not_wired"))
+    );
+    assert_eq!(build.trace[0]["target"], "native");
+    assert_eq!(build.trace[0]["command"], "build");
+}
+
+/// The Core IR dump has no bindings: the pair is refused before anything
+/// is written to `-o`.
+#[test]
+fn core_ir_target_refuses_bindings_without_writing_output() {
+    let dir = core_dir(true);
+    for bindings in ["python", "typescript"] {
+        let out = dir.path().join("main.core");
+        let build = shiki(
+            dir.path(),
+            &[
+                "build",
+                "@",
+                "--target",
+                "core-ir",
+                "--bindings",
+                bindings,
+                "--format=json",
+                "-o",
+                out.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert_eq!(build.status, 1, "{bindings}: {}", build.stderr);
+        assert_eq!(build.stdout, "");
+        assert!(!out.exists(), "{bindings} wrote {}", out.display());
+        let d: Value = serde_json::from_str(&build.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-B001", "{d}");
+        let message = d["message"].as_str().unwrap();
+        assert!(
+            message.contains("core-ir") && message.contains("--bindings"),
+            "{d}"
+        );
+        assert!(build.trace.is_empty(), "{:?}", build.trace);
+    }
+}

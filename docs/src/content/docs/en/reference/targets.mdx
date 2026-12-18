@@ -23,7 +23,37 @@ Shiki compiles a single codebase to multiple execution environments. This page d
 <Aside type="caution" title="Call Depth & Stack Limits (SHK-R005)">
   - **Interpreter / Native / JS (`shiki run --target js`)**: call depth limit **10,000**, value nesting limit **100,000** (1 GiB stack for CLI & native binaries; 256 MiB worker for `shiki run --target js`).
   - **WASM (`--target wasm`)**: call depth limit **10,000**, value nesting limit **10,000**. When running a built `.wasm` externally, allocate at least 8 MiB of host stack (e.g., `wasmtime run -W max-wasm-stack=8388608`).
+  - **Playground / Browser / Component (`wasm32-unknown-unknown`)**: call depth limit **512**, value nesting limit **512** (per the target-specific constants in `crates/shiki-interpreter/src/lib.rs`).
 </Aside>
+
+## Four-Target Differential Conformance
+
+In CI, `scripts/conformance.py` (ADR 0257) compares **`interpreter`**, **`native`**, **`wasm`**, and **`js`** for exact byte-for-byte parity across stdout, exit status, effect ordering, and `--format=json` runtime diagnostics (code, line/column, and UTF-8 `startByte`/`endByte` spans). For JavaScript, it verifies both `shiki run --target js` and built ESM library modules (`shiki build --target js`), confirming that a bare `import` has no side effects while explicitly invoking `await mod.main()` produces identical oracle output and trap spans.
+
+- **Core oracle (286 values × 4 targets)**: checked 64-bit integer arithmetic, UTF-8 character/byte lengths and indexing, and iterator combinators.
+- **BOM, CRLF & multibyte UTF-8**: inputs combining `\ufeff`, `\r\n`, Japanese (`"式"`), and 4-byte emoji (`"🍎"`) on the same line before `SHK-R001` (checked arithmetic overflow) and `SHK-R002` (integer division/remainder by zero), validating effect order and exact UTF-8 byte spans.
+- **Short-circuit evaluation**: `&&`, `||`, `??`, and `if`/`else`, confirming left-to-right effect order, unexecuted traps/side effects in skipped branches (`1 / 0`, `Int.MAX + 1`), and exact RHS byte spans when the right-hand side is evaluated.
+- **Contract violations (`SHK-R004`)**: `requires` and `ensures` failures with caller/callee `defer` and `errdefer` LIFO cleanup order and exact predicate UTF-8 byte spans.
+- **Async task cancellation**: `Task.timeout`, `Channel`-synchronized `Task.select`, and `Task.join` sibling cancellation on traps, validating deterministic argument-ordered output, `errdefer`/`defer` cleanup order, and root trap reporting (`SHK-R002` never masked by internal `SHK-R009`).
+- **Call depth limit (`SHK-R005`)**: recursion just below `CALL_DEPTH_LIMIT = 10,000` (depth 9,990) succeeds across all four targets, while unbounded recursion emits its prior effect and traps with `SHK-R005` at the function identifier's exact UTF-8 byte span.
+
+Locally, run `python3 scripts/conformance.py --cli target/debug/shiki --backends-only` to execute the four-target differential suite standalone.
+
+## Pipeline Selection & Fallback Detection (ADR 0262)
+
+Epic #455 moves each backend onto the shared Core IR one target at a time. So that a run which quietly fell back to the old path is never counted as a success, `shiki run` and `shiki build` can select and record their execution route.
+
+| Option | Behavior | Recorded `actualRoute` |
+| :--- | :--- | :--- |
+| `--pipeline auto` (default) | Uses the Core IR path when it is wired for the target; otherwise runs the legacy backend | `core` or `legacy_fallback` (with a `reason`) |
+| `--pipeline legacy` | Runs the existing evaluator or code generator | `legacy` |
+| `--pipeline core` | Core IR only. When unsupported, exits with `SHK-B001` before any program side effect and never falls back | `core` or `unsupported` |
+
+`SHIKI_PIPELINE=auto|core|legacy` selects the same thing; `--pipeline` takes precedence. With `SHIKI_PIPELINE_TRACE=<path>`, the evaluator or code generator that actually ran appends one JSON line (`target`, `requestedPipeline`, `actualRoute`, `reason`) to that file; stdout, stderr, and `--format=json` diagnostics are unchanged. The interpreter (the default `shiki run` target) has its Core IR path wired ([ADR 0263](https://github.com/ks250206/shiki-lang/blob/main/specification/0263-executing-verified-core-ir-on-phase0-vm.md)). After type checking, and before anything runs, the whole program is lowered to Core IR, verified, and compiled to Phase 0 VM instructions. A program within Unit, Int, Bool, immutable let bindings, if expressions, direct calls (recursion included), return and checked integer addition records `core` first and then runs on the Phase 0 VM alone. A run that stops with `SHK-R001` or `SHK-R005` is therefore still `core`. For any other program, `--pipeline core` exits with `SHK-B001`, naming `core_unsupported`, the unsupported feature and its location. `--pipeline auto` records `legacy_fallback` (`core_unsupported`) and runs the program once on the existing evaluator. Runs with `--policy` stay on the evaluator. Native, WASM and JavaScript are not wired yet, so `--pipeline core` reports `unsupported` (`core_pipeline_not_wired`) there.
+
+`shiki build <file> --target core-ir [-o FILE]` writes the canonical dump (ADR 0261) of the lowered and verified Core IR to the file or stdout without running the program. A program outside the subset, or combined with `--bindings`, exits with `SHK-B001` without writing the `-o` file.
+
+`scripts/conformance.py` reads the record for every run and reports per-target `coreSucceeded`, `autoCore`, `unsupported`, `legacySucceeded`, and `legacyFallback` in `conformance.json` under `oracle.pipelineAccounting`. `coreSucceeded` counts only cases registered in `CORE_CONFORMANCE_CASES` that ran on `core` under `--pipeline core` and matched their expectation; `unsupported` and `legacy_fallback` never count. A registered case that runs on any other route fails even when its output is correct, leaving its minimal `.shiki` input and reproduction details in `--failure-artifacts` (default `target/conformance/fallback-repro`). The negative test that deliberately forces the legacy path with `SHIKI_TEST_FORCE_LEGACY_FALLBACK=1` runs in `scripts/test_conformance_fallback.py` and in CI on every PR. The registered cases (currently two Phase 1b cases on the interpreter) must also take the `core` route under `--pipeline auto` (`autoCore`), match `--pipeline legacy` byte for byte on stdout and stderr, and produce the same `--target core-ir` dump on two runs. The dump is saved as `<case>.core` in `--failure-artifacts`, and its SHA-256 is recorded as `coreCases[].coreIrSha256`.
 
 ## Host Capabilities & Effects by Target
 

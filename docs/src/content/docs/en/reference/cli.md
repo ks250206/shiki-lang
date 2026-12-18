@@ -26,6 +26,32 @@ description: Complete command reference, flags, exit codes, JSON diagnostics, en
 | `shiki compat [--against FILE]` / `shiki abi` | Edition 2026 compatibility & ABI verification |
 | `shiki explain CODE` | Show detailed explanation and fix guidance for a diagnostic code |
 
+## Self-Hosted Lexer
+
+The `compiler/` directory of the repository holds the first stage of the compiler written in Shiki: a lexer ([ADR 0259](https://github.com/ks250206/shiki-lang/blob/main/specification/0259-selfhost-shiki-lexer.md)). It produces the same tokens, UTF-8 byte spans and `SHK-L001`/`SHK-L002` diagnostics as the `shiki_syntax` lexer.
+
+```sh
+shiki run compiler/main.shiki --stdin < examples/hello.shiki
+```
+
+Each token is printed as one `Kind start end` line, with byte offsets. A literal is followed by ` = value | negated value`. Diagnostics come last, as `! code start end message`. `compiler/` passes `shiki check`, `shiki fmt --check` and `shiki test compiler/lexer.shiki`. `cargo test -p shiki-cli --test selfhost_lexer` checks that it matches the Rust lexer. Add `-- --ignored` to also check the native, JavaScript and WASM targets.
+
+### Core IR Dump and Verifier
+
+`compiler/` also holds a Core IR reader, dumper and verifier ([ADR 0264](https://github.com/ks250206/shiki-lang/blob/main/specification/0264-selfhost-core-ir-dump-and-verifier.md)). It reads the `shiki-core v1` text that `shiki_interpreter::ir::dump_core` prints from standard input and prints it again. A `--` line and the verification report follow.
+
+```sh
+shiki run compiler/main.shiki --stdin -- core < program.core
+```
+
+`shiki build <file> --target core-ir` produces that input. It does not run the program; it writes the canonical dump of the lowered and verified Core IR to standard output, or to `-o FILE` ([ADR 0263](https://github.com/ks250206/shiki-lang/blob/main/specification/0263-executing-verified-core-ir-on-phase0-vm.md)). A program outside the Core subset, `--pipeline legacy` and `--bindings` all exit with `SHK-B001` without writing the `-o` file. The output can be piped straight into the Shiki reader:
+
+```sh
+shiki build app.shiki --target core-ir | shiki run compiler/main.shiki --stdin -- core
+```
+
+A program that verifies prints one `ok` line. Otherwise each violation is one `function declaration block instruction value span kind` line, for example `f1 - b3 i0 v5 @2:39..82 TypeMismatch(Int, Bool)`. A missing part is `-`. The order and the kinds are those of `ir::verify`. Text that is not a dump prints `! line N: reason`. `cargo test -p shiki-cli --test selfhost_ir` checks that the dump matches the Rust one byte for byte and that the rejection reasons match on every case of the shared corpus `compiler/ir_corpus.shiki`. Run the same test with `SHIKI_BLESS=1` to regenerate the corpus. `shiki test compiler` checks every corpus case in Shiki alone.
+
 ## Diagnostic Code Families
 
 | Code Range | Category |

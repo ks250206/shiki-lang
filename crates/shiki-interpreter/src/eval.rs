@@ -15,6 +15,7 @@ use std::{
 mod browser;
 mod generator;
 mod numeric;
+pub(crate) use numeric::core_ir::CoreVm;
 
 type Scope = HashMap<String, Value>;
 type Env = Vec<ScopeFrame>;

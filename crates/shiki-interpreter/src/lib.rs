@@ -15,6 +15,8 @@ mod fmath;
 pub mod gc;
 #[cfg(not(target_family = "wasm"))]
 mod host;
+pub mod ir;
+pub use ir::Unsupported;
 pub mod kernel;
 mod schema;
 mod testing;

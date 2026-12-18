@@ -13,6 +13,8 @@ use shiki_syntax::{
 };
 use std::{collections::HashMap, sync::Arc};
 
+pub(crate) mod core_ir;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Type {
     Scalar(Kind),
@@ -222,7 +224,9 @@ enum Op {
     StrLen(u32, u32, bool),
     /// `for c in s.chars()`: reads next char at byte offset `off`, jumping to `exit` at end.
     StrNextChar(u32, u32, u32, usize),
-    /// Self-recursive call inside a compiled `FnTemplate` (#268).
+    /// A call through the running code's call-site table: self-recursive
+    /// inside a compiled `FnTemplate` (#268), or any direct call between
+    /// functions of verified Core IR (`core_ir`, ADR 0263).
     CallSelf(u32, Span),
 }
 

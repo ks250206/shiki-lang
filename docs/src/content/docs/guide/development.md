@@ -67,4 +67,25 @@ shiki fuzz calibrate.shiki --seed 42 --iterations 500 --format json
 
 入力の文字を挿入・削除・置換し、構文エラーから復帰した後も構文木から元の文字列が復元できること、診断の位置が UTF-8 境界に収まることを確認します。変更後のコードは実行しません。構文エラーの件数が `rejected` です。同じ入力とシードで変異を再現できます。
 
+## コンパイラーの中間表現を確かめる
+
+インタプリタ本体へ手を入れる人向けの内部 API です。`shiki-interpreter` の `ir::verify` は
+型付きの Core IR（[ADR 0258](https://github.com/ks250206/shiki-lang/blob/main/specification/0258-two-stage-typed-ir.md)）を
+実行や出力の前に検査し、成功したときだけ `Verified` を返します。
+未定義の値、支配されない使用、ブロック引数と辺の個数・型の不一致、
+分岐条件や戻り値の型、Switch の重複や網羅漏れ、終端の欠落、入口への辺を
+`(関数, ブロック, 命令)` の順に並べた `Violation` の一覧で報告します。
+
+`ir::dump_core` は同じプログラムから毎回同じ文字列を作ります。1 行目は形式の版です。
+
+```text
+  b1 @2:50..70
+    v4: Int = checked_add v1, v2 [trap] @2:59..64
+    jump b3(v4) @2:66..67
+```
+
+`[trap]` は失敗し得る命令、`@2:59..64` はソースファイル 2 のバイト範囲です。
+形式の詳細は [ADR 0261](https://github.com/ks250206/shiki-lang/blob/main/specification/0261-core-ir-verifier-and-deterministic-dump.md) を参照してください。
+CLI からは `shiki build app.shiki --target core-ir` で、Core の範囲に収まるプログラムの同じダンプを実行せずに出力できます（[ADR 0263](https://github.com/ks250206/shiki-lang/blob/main/specification/0263-executing-verified-core-ir-on-phase0-vm.md)）。
+
 エディターから呼び出す機能は [言語サーバー](../lsp/)、依存関係の更新は [パッケージ配布](../distribution/) を参照してください。
