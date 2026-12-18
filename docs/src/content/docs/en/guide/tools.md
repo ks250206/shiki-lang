@@ -13,3 +13,10 @@ description: Set up VS Code, shiki lsp, shiki repl, shiki notebook, shiki mcp, c
 - **Runtime Trap Backtraces**: set `SHIKI_BACKTRACE=1` (or `full`) to include full call stacks (including dependency aliases, methods, associated constants, closures, and async tasks) in `shiki run`, `shiki test`, `--watch`, and `--format json`.
 - **Reactive Notebooks**: `shiki notebook serve analysis.shiki` opens a token-protected local notebook UI; export static HTML with `--html` or Jupyter `.ipynb` with `--ipynb`.
 - **AI Agent Integration**: `shiki mcp` exposes compiler checking, inspection (`shiki inspect`), and typed-hole patching (`shiki patch`) over stdio MCP.
+- **Core IR verifier & dump (contributors)**: inside `shiki-interpreter`, `ir::verify` checks a typed Core IR program ([ADR 0258](https://github.com/ks250206/shiki-lang/blob/main/specification/0258-two-stage-typed-ir.md)) before anything executes it. It returns `Verified` only when every check passes, and otherwise a list of `Violation`s sorted by function, block and instruction. The checks cover undefined or non-dominating uses, mismatched block-argument counts or types, non-`Bool` conditions, wrong return types, duplicate or missing `Switch` cases, open blocks and edges into the entry block. `ir::dump_core` prints the same program as the same byte-identical text every time:
+  ```text
+    b1 @2:50..70
+      v4: Int = checked_add v1, v2 [trap] @2:59..64
+      jump b3(v4) @2:66..67
+  ```
+  `[trap]` marks an instruction that may fail, and `@2:59..64` is a byte range in source file 2. The format is described in [ADR 0261](https://github.com/ks250206/shiki-lang/blob/main/specification/0261-core-ir-verifier-and-deterministic-dump.md).

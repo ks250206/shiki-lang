@@ -1,12 +1,15 @@
 //! Target-independent typed IR (ADR 0258). Construction does not certify
-//! well-formedness. Consumers must verify a complete program before execution.
+//! well-formedness. Consumers must verify a complete program before execution
+//! (ADR 0261: [`verify`] and the canonical text of [`dump_core`]).
 use shiki_syntax::Span;
 use std::collections::BTreeSet;
 
 pub mod core;
+mod dump;
 pub mod hir;
 mod verify;
-pub use verify::{Verified, Violation, ViolationKind};
+pub use dump::{CORE_DUMP_HEADER, dump_core};
+pub use verify::{Verified, Violation, ViolationKind, verify};
 
 /// Pure lowering or eligibility failure, before execution has begun.
 #[derive(Clone, Debug, PartialEq, Eq)]
