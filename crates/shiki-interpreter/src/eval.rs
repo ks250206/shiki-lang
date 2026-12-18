@@ -2861,20 +2861,23 @@ impl Vm<'_> {
                 && !crate::hooks::qualified(&name.text)
                 && let Var(v) = &base.kind
                 && args.iter().all(cannot_assign)
-                && matches!(
-                    env.iter().rev().find_map(|s| s.get(&v.text)),
-                    Some(Value::Lit(Literal::String(_)))
-                )
+                && match env.iter().rev().find_map(|s| s.get(&v.text)) {
+                    Some(Value::Lit(Literal::String(_))) => true,
+                    // A view's methods read it in place too (ADR 0252).
+                    Some(view @ (Value::Slice(..) | Value::StrView(_))) => {
+                        crate::views::handles(view, &name.text)
+                    }
+                    _ => false,
+                }
             {
                 let run_str = |env: &Env, eval_args: &[Value]| -> Eval {
-                    let Some(Value::Lit(Literal::String(s))) =
-                        env.iter().rev().find_map(|s| s.get(&v.text))
-                    else {
-                        unreachable!()
-                    };
-                    Ok(crate::operations::string_method(
-                        s, &name.text, eval_args, span,
-                    )?)
+                    match env.iter().rev().find_map(|s| s.get(&v.text)) {
+                        Some(Value::Lit(Literal::String(s))) => Ok(
+                            crate::operations::string_method(s, &name.text, eval_args, span)?,
+                        ),
+                        Some(view) => Ok(crate::views::method(view, &name.text, eval_args, span)?),
+                        None => unreachable!(),
+                    }
                 };
                 match args {
                     [] => run_str(env, &[])?,

@@ -9,7 +9,7 @@ description: Concise grammar and construct reference for Shiki Edition 2026.
 | :--- | :--- |
 | Module & Imports | `module a.b`, `import std.http`, `import std.numpy as np`, `import a.b.{X, y}`, `pub import a.b.{X}` |
 | Visibility | *(private)*, `pub(pkg)` (package-internal), `pub` (public) |
-| Functions | `[pub \| pub(pkg)] [@no_alloc] [async] fn name[T: Bound](x: T) -> R effects { ... } { ... }` |
+| Functions | `[pub \| pub(pkg)] [@no_alloc] [async] fn name[T: Bound]([local] x: T) -> R effects { ... } { ... }` |
 | Structs & Newtypes | `pub struct Point { pub x: F64 = 0.0, y: F64 }`, `pub newtype Port = Int where self >= 1 && self <= 65535` |
 | Enums | `pub enum Msg { Ping, Data(Array[U8]), Err { code: Int, text: String } }` |
 | Traits & Associated Consts | `pub trait Lim: Base { const MAX: Int; type Item; fn check(self: Self) -> Bool }` |
@@ -21,6 +21,8 @@ description: Concise grammar and construct reference for Shiki Edition 2026.
 ## Expressions & Control Flow
 
 - Immutable binding: `let x = 10` · Mutable binding: `let mut x = 10`
+- Non-escaping bindings: `fn len(local v: StrView) -> Int`, `let local w = v.trim()`, `let local mut rest = w` ([Zero-copy views and `local`](../../guide/local-views/))
+- Zero-copy views: `xs.as_slice()`, `xs.view(1, 3)` (`Slice[T]`), `s.as_view()`, `s.view(0, 5)` (`StrView`)
 - Branches: `if cond { a } else { b }`, `if let Some(v) = opt { ... }`, `let Some(v) = opt else { return }`
 - Loops: `for i in 0..<n { ... }`, `for x in items { ... }`, `while cond { ... }`, `loop { break value }`
 - Pattern matching: `match expr { Pat if guard => body, A | B => body, _ => body }`

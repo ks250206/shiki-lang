@@ -168,6 +168,7 @@ impl Builder<'_> {
             bounds: vec![],
             equations: vec![],
             params,
+            local_params: vec![],
             result: Some(result),
             effects: EffectRow::default(),
             requires: vec![],
@@ -201,6 +202,7 @@ impl Builder<'_> {
         self.expr(ExprKind::Block(
             vec![Statement::Let {
                 mutable: false,
+                local: false,
                 name: self.name("%c"),
                 annotation: None,
                 value: first,
@@ -323,12 +325,14 @@ impl Builder<'_> {
             vec![
                 Statement::Let {
                     mutable: false,
+                    local: false,
                     name: self.name("%i"),
                     annotation: None,
                     value: index("self"),
                 },
                 Statement::Let {
                     mutable: false,
+                    local: false,
                     name: self.name("%j"),
                     annotation: None,
                     value: index("%other"),

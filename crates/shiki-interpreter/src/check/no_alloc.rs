@@ -29,7 +29,34 @@ fn scalar(ty: &Ty) -> bool {
 }
 
 /// Builtin methods that only read an existing collection or wrapper.
-const READS: &[&str] = &["len", "is_empty", "is_some", "is_none", "is_ok", "is_err"];
+const READS: &[&str] = &[
+    "len", "is_empty", "is_some", "is_none", "is_ok", "is_err", "byte_len",
+];
+
+/// Zero-copy views (ADR 0252): making, narrowing or trimming a view shares
+/// the storage it reads, and these searches return a scalar.
+fn view_method(receiver: &Ty, method: &str) -> bool {
+    match receiver {
+        Ty::Array(_) => matches!(method, "as_slice" | "view"),
+        Ty::String => matches!(method, "as_view" | "view"),
+        Ty::Slice(_) => matches!(
+            method,
+            "as_slice" | "view" | "contains" | "starts_with" | "ends_with"
+        ),
+        Ty::StrView => matches!(
+            method,
+            "as_view"
+                | "view"
+                | "trim"
+                | "trim_start"
+                | "trim_end"
+                | "contains"
+                | "starts_with"
+                | "ends_with"
+        ),
+        _ => false,
+    }
+}
 
 /// A reason that an operation allocates, located at its span.
 type Site = (Span, String);
@@ -522,14 +549,17 @@ impl Walk<'_, '_> {
             }
             Array(_) => self.fail(e.span, "an array literal allocates a new Array".into()),
             Index(base, index) => {
-                if matches!(self.ty(base.span), Some(Ty::Array(_) | Ty::Sized(..))) {
+                if matches!(
+                    self.ty(base.span),
+                    Some(Ty::Array(_) | Ty::Sized(..) | Ty::Slice(_) | Ty::StrView)
+                ) {
                     self.expr(base);
                     self.expr(index);
                 } else {
                     let ty = self.shown(base.span);
                     self.fail(
                         e.span,
-                        format!("indexing {ty} is not known to be allocation-free; only Array or Vector elements can be read"),
+                        format!("indexing {ty} is not known to be allocation-free; only Array, Vector, Slice or StrView elements can be read"),
                     );
                 }
             }
@@ -581,14 +611,18 @@ impl Walk<'_, '_> {
                         self.expr(lo);
                         self.expr(hi);
                     }
-                    _ if matches!(self.ty(iterable.span), Some(Ty::Array(_) | Ty::Sized(..))) => {
+                    _ if matches!(
+                        self.ty(iterable.span),
+                        Some(Ty::Array(_) | Ty::Sized(..) | Ty::Slice(_) | Ty::StrView)
+                    ) =>
+                    {
                         self.expr(iterable);
                     }
                     _ => {
                         let ty = self.shown(iterable.span);
                         self.fail(
                             iterable.span,
-                            format!("iterating {ty} allocates an iterator; loop over a range or an Array"),
+                            format!("iterating {ty} allocates an iterator; loop over a range, an Array or a view"),
                         );
                     }
                 }
@@ -812,6 +846,7 @@ impl Walk<'_, '_> {
             Some(_) if name.text == "unwrap_or" => {
                 result_scalar && args.iter().all(|a| self.is_scalar(a.span))
             }
+            Some(t) if view_method(t, &name.text) => true,
             Some(_) => READS.contains(&name.text.as_str()) && args.is_empty() && result_scalar,
             // A namespace such as `F64.max(a, b)`: pure scalar math only.
             None => {
@@ -858,7 +893,14 @@ impl Walk<'_, '_> {
                 return;
             }
             "==" | "!=" | "<" | "<=" | ">" | ">=" => {
-                let plain = |s: Span| self.ty(s).is_some_and(|t| scalar(t) || *t == Ty::String);
+                // Views compare in place (ADR 0252).
+                let plain = |s: Span| {
+                    self.ty(s).is_some_and(|t| match t {
+                        Ty::String | Ty::StrView => true,
+                        Ty::Slice(item) => scalar(item),
+                        t => scalar(t),
+                    })
+                };
                 if !(plain(a.span) && plain(b.span)) {
                     let ty = self.shown(a.span);
                     self.fail(

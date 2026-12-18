@@ -86,7 +86,7 @@ fn_decl       = [ "async" | "ghost" | "lemma" ], "fn", ident, [ generics ],
 generics      = "[", generic, { ",", generic }, "]" ;
 generic       = ident, [ ":", type ] ;
 params        = param, { ",", param }, [ "," ] ;
-param         = ( ident | single_pattern ), ":", type ;
+param         = [ "local" ], ( ident | single_pattern ), ":", type ;   (* local は文脈キーワード *)
 effect_clause = "effects", "{", [ path, { ",", path }, [ "|", ident ] ], "}" ;
 contract      = ( "requires" | "ensures" | "decreases" ), expr, sep
               | "modifies", path, { ",", path }, sep ;
@@ -116,6 +116,7 @@ type          = path, [ "[", type_arg, { ",", type_arg }, "]" ]
 type_arg      = type | const_expr ;
 block         = "{", { statement, sep }, [ expr ], "}" ;
 statement     = "let", [ "mut" ], pattern, [ ":", type ], "=", expr
+              | "let", "local", [ "mut" ], ident, [ ":", type ], "=", expr
               | "let", pattern, "=", expr, "else", block
               | "ghost", "let", ident, "=", expr
               | "assert", expr | fn_decl | const_decl | assignment | expr ;
@@ -197,7 +198,9 @@ v0.2 開発版で利用できる関数の型パラメータ、クロージャ、
 
 `lemma fn` は結果の型を持たない `ghost fn` で、`ensures` に書いた性質を本体（場合分け、`assert`、他の補題の呼び出し、帰納法の仮定としての再帰呼び出し）で証明する。補題は実行時の関数の本体と補題の本体から呼べ、呼び出しは `requires` を示したうえで `ensures` を仮定する証明の 1 歩になる。どのバックエンドでも補題の呼び出しは引数を評価せずに Unit となる。`decreases` には `Int` のほか列挙型の値を書け、再帰呼び出しのたびに構成子の数（同じ型の欄を通じて数える大きさ）が減ることを `shiki prove` が示す。列挙型の尺度は実行時には比べない（[ADR 0089](specification/0089-structural-induction-and-lemmas.md)）。
 
-`@no_alloc` を付けた関数・メソッド・トレイトのメソッドは、正常に戻るどの実行経路でも新しいヒープの値（文字列・配列・Map・Set・構造体・タプル・列挙型の値・クロージャー・関数値・反復子・タスク）を作らないことを型検査器が示す。既存の値の読み出しと受け渡し、スカラーの演算、範囲と配列の `for`、割り当てない関数の呼び出しだけを許し、属性のない呼び出し先は本体から推論する（再帰は最大不動点）。型の制約やトレイトオブジェクトを通した呼び出しはトレイトのメソッドが `@no_alloc` のときだけ許し、その実装にも属性を求める。クロージャーや関数値の呼び出し、ホスト呼び出し、トレイトオブジェクトへの変換は拒否する。トラップの診断を作る割り当ては対象外で、エラーの値を作る経路は検査する。利用者の型の標準トレイトによる演算・比較・添字（[ADR 0104](specification/0104-standard-traits-and-derive.md)）は実装を辿らずに拒否し、`S { .. }` は構造体の構築として拒否する。違反は最初の操作または呼び出しの位置に理由を付けて `SHK-T014` とし、`check`・`run`・`build` で同じに扱う。`no_alloc` は予約語ではない（[ADR 0106](specification/0106-no-alloc.md)）。物理量 `Quantity[F64, U]` はスカラーとして扱い、複素数とテンソルは扱わない（[ADR 0206](specification/0206-lossless-widening-and-quantity-no-alloc.md)）。
+`@no_alloc` を付けた関数・メソッド・トレイトのメソッドは、正常に戻るどの実行経路でも新しいヒープの値（文字列・配列・Map・Set・構造体・タプル・列挙型の値・クロージャー・関数値・反復子・タスク）を作らないことを型検査器が示す。既存の値の読み出しと受け渡し、スカラーの演算、範囲と配列の `for`、割り当てない関数の呼び出しだけを許し、属性のない呼び出し先は本体から推論する（再帰は最大不動点）。型の制約やトレイトオブジェクトを通した呼び出しはトレイトのメソッドが `@no_alloc` のときだけ許し、その実装にも属性を求める。クロージャーや関数値の呼び出し、ホスト呼び出し、トレイトオブジェクトへの変換は拒否する。トラップの診断を作る割り当ては対象外で、エラーの値を作る経路は検査する。利用者の型の標準トレイトによる演算・比較・添字（[ADR 0104](specification/0104-standard-traits-and-derive.md)）は実装を辿らずに拒否し、`S { .. }` は構造体の構築として拒否する。違反は最初の操作または呼び出しの位置に理由を付けて `SHK-T014` とし、`check`・`run`・`build` で同じに扱う。`no_alloc` は予約語ではない（[ADR 0106](specification/0106-no-alloc.md)）。物理量 `Quantity[F64, U]` はスカラーとして扱い、複素数とテンソルは扱わない（[ADR 0206](specification/0206-lossless-widening-and-quantity-no-alloc.md)）。ビュー `Slice[T]`・`StrView` を作る・狭める・切り詰める操作と、ビューの添字・`len`・`for` は割り当てとみなさない（[ADR 0252](specification/0252-local-borrows-and-zero-copy-views.md)）。
+
+引数の `local x: T` と `let local [mut] x = e` は、その値と、そこから借りた値（ビューの部分、捕捉したクロージャー、それらを含む構造体・タプル・列挙型の値）が宣言した関数・ブロックの外へ出ないことを型検査器が示す。戻り値・本体の末尾・`?` のエラー、`local` でない変数・より長く生きる `local` 変数への代入、`local` でない引数・関数値・作用の操作・共有値・`yield` への受け渡し、宣言したブロックの外へ出るブロックの値を `SHK-T016` とする。借用を含みえない型（数値・`String`・それらのコレクション、ビューも関数も含まない構造体）の値は常に外へ出せ、利用者の関数の呼び出しの結果は引数を借りない。トレイトのメソッドの `local` の引数は実装でも `local` にする。`async fn`・`generator fn`・`extern "C" fn` の引数は `local` にできない。検査は流れに依存しない保守的なもので、実行結果を変えない。`local` は予約語ではない（[ADR 0252](specification/0252-local-borrows-and-zero-copy-views.md)）。
 
 `x |> f` は `f(x)`、`x |> f(a, b)` は `f(x, a, b)` に脱糖し、x を一度だけ先に評価する。組込み演算子は型検査され、必要に応じて所定のトレイトへ展開。利用者の型の `+ - * / %`・単項 `-`・読み出しの添字 `v[i]`・大小比較は、標準トレイト `Add`・`Sub`・`Mul`・`Div`・`Rem`・`Neg`・`Index`・`Ord` の実装で定義する（`impl Mul[Vec2] for F64` のように右辺の型と結果の型 `Output` を選べる。[ADR 0104](specification/0104-standard-traits-and-derive.md)）。独自演算子や優先順位の追加は原則禁止。比較の連鎖は括弧と && で明示する。
 
@@ -296,6 +299,8 @@ v0.2 開発版では `Map.new()` と `Set.new()` で空のコレクションを�
 
 Array は長さ可変の値セマンティクスを持つ統一シーケンス。従来の Wave と Array を別々の汎用コンテナとして残さず、連続数値データには Array の特殊化・Tensor・View を用いる。Wave が特定計測器形式・時系列メタデータを指す場合は `TimeSeries[T]` / `Signal[T]` で包む（Wave の原仕様は TBD）。固定長は `Vector[T,N]`。Array の添字は原則境界検査、`get` は Option。Map/Set のキーは Eq + Hash、順序付けは Ord を要求する。HashMap の走査順は契約しない。再現性が必要な場合は OrderedMap/OrderedSet を使用する。Iterator は map/filter/fold/zip/flat_map/take 等の遅延合成、`collect` で実体化。ジェネレータは yield と状態機械で遅延走査を行う（0048）。無限ストリームの collect は利用者が有限性を管理する。
 
+`Slice[T]` と `StrView` は `Array[T]` の要素の範囲と `String` の文字の範囲を表す読み取り専用のビューで、元の記憶域を共有し、作る（`as_slice()`・`as_view()`・`view(lo, hi)`）・狭める・切り詰める・分割する操作は複写しない。位置は配列の要素と文字で数え、探索と分割は `String` の同名のメソッドと同じ結果を返し、部分はすべてビューである。`to_array()`・`to_string()` だけが複写する。表示・`==` は元の型と同じで、`StrView` は `String` と同じ順序を持つ。`Hash`・データ交換・`Send`・`Sync` は持たない。Edition 2026 の prelude の外に置く（[ADR 0252](specification/0252-local-borrows-and-zero-copy-views.md)）。
+
 `Soa[T]` は構造体 `T` の行の並びを、フィールドごとの配列（列）で持つ組み込みの総称型である（Edition 2026 の prelude の外）。`Soa.new()`、`Soa.with_capacity(n)`、`Soa.from_array(rows)`、`Soa.from_columns(T { f: column, … })` で作り、行の `xs[i]`、`get`、`push`、`pop`、`iter`、`to_array`、`==` と、列の `xs.f`（記憶域を共有する `Array[F]`）、`xs.f = column`、`xs.f[i] = v` を持つ。書き込みは変更した列だけを複製し、別名とスナップショットは変わらない。`T` は affine でない具体的な構造体に限り、不変条件を持つ構造体の列は書き換えられない。`std.data` の `DataFrame` とは列のまま受け渡す（[ADR 0109](specification/0109-soa-layout.md)）。
 
 ## 4. 関数・データ・モジュール
@@ -355,7 +360,7 @@ GC を標準採用する。所有権・ライフタイム注釈を通常のプ�
 | let mut | 局所束縛の再代入・値更新（フィールドと要素への代入を含む）。別束縛への波及なし |
 | Cell[T] | 明示的な共有状態、同一性あり。State effect。中身はデータだけで、タスクへ渡せない（[ADR 0148](specification/0148-shared-mutable-cells.md)） |
 | Atomic/Mutex/Channel | 並行処理用の明示的共有 |
-| Slice/View | 寿命を GC で保持する読み取り専用ビューが既定 |
+| Slice/View | 寿命を GC で保持する読み取り専用ビュー `Slice[T]`・`StrView`。`local` で外へ出ないことを示せる（[ADR 0252](specification/0252-local-borrows-and-zero-copy-views.md)） |
 | MutableView | スコープ限定・排他的アクセスを保証するアフィンな借用（後期） |
 | Tensor/Buffer | GC 管理ハンドル＋連続メモリ。CPU/GPU の大領域は専用 allocator |
 | Resource[T] | file/socket/device 等の明示的クローズ、GC finalizer に依存しない |

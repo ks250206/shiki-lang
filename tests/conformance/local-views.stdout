@@ -1,0 +1,35 @@
+(6, 4, false, 140, 210)
+[20, 30, 40, 50]
+(20, 50, None, None, Some(20), Some(50))
+(true, false, Some(2), None)
+([30, 40], true, None, [30, 40])
+([20], [30, 40, 50], 4)
+(true, true, false)
+[40, 60, 80, 100]
+([50, 40, 30, 20], [20, 30, 40, 50], "[20, 30, 40, 50]")
+([], 0, None, true)
+[2, 3]
+(["a", "b\"c"], ['y', 'z'])
+key = value ; héllo wörld
+(25, 27, 29, false)
+('k', 'l', Some('w'), None)
+(true, true, true, true)
+(Some(4), Some(23), None)
+Some(("key = value ", " héllo wörld"))
+Some(("key = value ; héllo", "wörld"))
+("key", "value ; héllo wörld", 3)
+(Some(" = value ; héllo wörld"), Some("key = value ; héllo "), None)
+6
+["key = value ", " héllo wörld"]
+["key", "=", "value", ";", "héllo", "wörld"]
+["one", "two", "three"]
+("; hél", "; hél", None, true)
+4
+['d', 'l', 'r']
+(4, 9)
+(Some(42), None, Some(2.5), None)
+("key", true, true)
+(true, true, true)
+["apple", "fig", "pear"]
+[Token { kind: "word", text: "let" }, Token { kind: "word", text: "x" }, Token { kind: "word", text: "=" }, Token { kind: "number", text: "42" }, Token { kind: "word", text: "in" }, Token { kind: "word", text: "x" }]
+6

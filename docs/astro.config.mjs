@@ -148,7 +148,7 @@ export default defineConfig({
         {
           label: '配布と性能',
           translations: { en: 'Distribution & Performance' },
-          items: ['guide/distribution', 'guide/profile', 'guide/no-alloc'],
+          items: ['guide/distribution', 'guide/profile', 'guide/no-alloc', 'guide/local-views'],
         },
         {
           label: 'リファレンス',

@@ -1,0 +1,100 @@
+// Zero-copy views and `local` bindings (ADR 0252): Slice[T] reads a range
+// of an Array's storage and StrView a range of a String's text, on every
+// target with the same results.
+
+struct Token {
+  kind: String,
+  text: String,
+}
+
+// A `local` parameter borrows its argument for the call.
+fn total(local xs: Slice[Int]) -> Int {
+  let mut sum = 0
+  for x in xs {
+    sum += x
+  }
+  sum
+}
+
+fn count_char(local text: StrView, c: Char) -> Int {
+  let mut n = 0
+  for x in text {
+    if x == c {
+      n += 1
+    }
+  }
+  n
+}
+
+// Tokenizing with views copies only the tokens it keeps.
+fn tokens(source: String) -> Array[Token] {
+  let mut out: Array[Token] = []
+  let local rest = source.as_view()
+  for word in rest.split_whitespace() {
+    let kind = if word.to_int().is_some() { "number" } else { "word" }
+    out = out.push(Token { kind: kind, text: word.to_string() })
+  }
+  out
+}
+
+// A view that is not `local` is an ordinary value.
+fn middle(xs: Array[Int]) -> Slice[Int] {
+  xs.view(1, xs.len() - 1)
+}
+
+fn main() effects { Console } {
+  let data = [10, 20, 30, 40, 50, 60]
+  let local all = data.as_slice()
+  let local mid = data.view(1, 5)
+  println((all.len(), mid.len(), mid.is_empty(), total(mid), total(all)))
+  println(mid)
+  println((mid[0], mid[3], mid.get(4), mid.get(-1), mid.first(), mid.last()))
+  println((mid.contains(30), mid.contains(60), mid.index_of(40), mid.index_of(10)))
+  let local inner = mid.view(1, 3)
+  println((inner, mid[1..<3] == inner, mid.slice(3, 9), inner.as_slice()))
+  let (left, right) = mid.split_at(1)
+  println((left, right, left.len() + right.len()))
+  println((mid.starts_with(data.view(1, 3)), mid.ends_with(data.view(4, 5)), mid.starts_with(all)))
+  println(mid.iter().map(fn(x: Int) -> Int { x * 2 }).collect())
+  println((mid.iter().rev().collect(), mid.to_array(), mid.to_string()))
+  let empty = data.view(3, 3)
+  println((empty, empty.len(), empty.first(), empty == data.view(0, 0)))
+  println(middle([1, 2, 3, 4]))
+  let words = ["a", "b\"c", "d"]
+  let local names = words.view(0, 2)
+  println((names, ['x', 'y', 'z'].view(1, 3)))
+
+  let text = "  key = value ; héllo wörld  "
+  let local v = text.as_view()
+  let local t = v.trim()
+  println(t)
+  println((t.len(), t.byte_len(), v.len(), t.is_empty()))
+  println((t[0], t[17], t.get(20), t.get(100)))
+  println((t.starts_with("key"), t.ends_with('d'), t.contains("ö"), t.contains(t.view(4, 5))))
+  println((t.find('='), t.rfind("l"), t.find("missing")))
+  println(t.split_once(';'))
+  println(t.rsplit_once(" "))
+  match t.split_once("=") {
+    Some((key, rest)) => println((key.trim_end(), rest.trim_start(), key.trim().len())),
+    None => println("no separator"),
+  }
+  println((t.strip_prefix("key"), t.strip_suffix("wörld"), t.strip_prefix("x")))
+  println(t.split(" ").len())
+  println(t.split(";"))
+  println(t.split_whitespace())
+  println("one\ntwo\r\nthree".as_view().lines())
+  println((t.view(12, 17), t[12..<17], t.slice(12, 40), t.view(15, 15).is_empty()))
+  println(t.chars().filter(fn(c: Char) -> Bool { c == 'l' }).count())
+  println(t.chars().rev().take(3).collect())
+  println((count_char(t, 'l'), count_char(v, ' ')))
+  println(("42".as_view().to_int(), " 7".as_view().to_int(), "2.5".as_view().to_f64(), "x".as_view().to_f64()))
+  let s = t.view(0, 3).to_string()
+  println((s, s == "key", t.to_string() == text.trim()))
+  println((t.view(0, 3) == "key".as_view(), "abc".as_view() < "abd".as_view(), "b".as_view() > "abc".as_view()))
+  let mut sorted = "pear apple fig".as_view().split(" ")
+  sorted = sorted.sorted()
+  println(sorted)
+  println(tokens("let x = 42 in x"))
+  let local = 5
+  println(local + 1)
+}

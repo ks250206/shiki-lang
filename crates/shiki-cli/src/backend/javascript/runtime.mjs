@@ -842,6 +842,7 @@ function equal(a, b) {
     return true;
   }
   if (Array.isArray(a)) return a.length === b.length && a.every((x, i) => equal(x, b[i]));
+  if (a instanceof ShikiSlice) return sliceEqual(a, b);
   return a.tag === b.tag && a.name === b.name &&
     Object.keys(a.fields).every(k => equal(a.fields[k], b.fields[k]));
 }
@@ -1261,7 +1262,8 @@ function showValue(out, value, shape) {
   if (value.handle !== undefined) return out.push("<" + value.handle + ">");
   if (typeof value === "number") return out.push(numberText(typeof shape === "string" && shape !== "c" ? dtypeShortest(shape, value) : value));
   if (typeof value !== "object") return out.push(String(value));
-  if (Array.isArray(value)) {
+  // A Slice shows as the array it reads (ADR 0252).
+  if (Array.isArray(value) || value instanceof ShikiSlice) {
     out.push("[");
     showItems(out, value, x => showNested(out, x, shape?.i));
     return out.push("]");

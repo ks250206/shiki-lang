@@ -196,7 +196,7 @@ fn allocating_operations_are_rejected_with_their_reason_and_span() {
         ),
         (
             "fn f(xs: Array[Int]) -> Int {\n  let mut s = 0\n  for x in xs.iter() { s += x }\n  s\n}",
-            "iterating Iterator[Int] allocates an iterator; loop over a range or an Array",
+            "iterating Iterator[Int] allocates an iterator; loop over a range, an Array or a view",
             "xs.iter()",
         ),
         (

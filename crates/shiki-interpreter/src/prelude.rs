@@ -351,6 +351,103 @@ const BULK: [&str; 10] = [
 /// Edition 2026, so these stay out of the compatibility snapshot.
 pub const SOA_METHODS: &[&str] = &["get", "is_empty", "iter", "len", "pop", "push", "to_array"];
 
+/// Methods of the zero-copy views `Slice[T]` and `StrView` and the ones that
+/// make them (ADR 0252). The views are not prelude types of Edition 2026, so
+/// these stay out of the compatibility snapshot.
+pub const VIEW_METHODS: &[&str] = &[
+    "as_slice",
+    "as_view",
+    "byte_len",
+    "chars",
+    "contains",
+    "ends_with",
+    "find",
+    "first",
+    "get",
+    "index_of",
+    "is_empty",
+    "iter",
+    "last",
+    "len",
+    "lines",
+    "rfind",
+    "rsplit_once",
+    "slice",
+    "split",
+    "split_at",
+    "split_once",
+    "split_whitespace",
+    "starts_with",
+    "strip_prefix",
+    "strip_suffix",
+    "to_array",
+    "to_f64",
+    "to_int",
+    "to_string",
+    "trim",
+    "trim_end",
+    "trim_start",
+    "view",
+];
+
+/// `StrView` methods whose argument is a pattern: a `String`, a `StrView` or
+/// a `Char` (ADR 0252). The prelude signature names `String`; the checker
+/// widens it.
+pub const VIEW_PATTERN_METHODS: &[&str] = &[
+    "contains",
+    "ends_with",
+    "find",
+    "rfind",
+    "rsplit_once",
+    "split",
+    "split_once",
+    "starts_with",
+    "strip_prefix",
+    "strip_suffix",
+];
+
+/// Parameter and result types of a view method (ADR 0252): `as_slice` and
+/// `view` on an `Array[T]`, `as_view` and `view` on a `String`, and the
+/// read-only methods of `Slice[T]` and `StrView`.
+fn view_signature(ty: &Ty, name: &str) -> Option<(Vec<Ty>, Ty)> {
+    let tuple = |a: Ty, b: Ty| Ty::Named(shiki_syntax::TUPLE.into(), vec![a, b]);
+    let option = |t: Ty| Ty::Option(Box::new(t));
+    Some(match (ty, name) {
+        (Array(t) | Ty::Slice(t), "as_slice") => (vec![], Ty::Slice(t.clone())),
+        (Array(t) | Ty::Slice(t), "view") => (vec![Int, Int], Ty::Slice(t.clone())),
+        (Ty::String | Ty::StrView, "as_view") => (vec![], Ty::StrView),
+        (Ty::String | Ty::StrView, "view") => (vec![Int, Int], Ty::StrView),
+        (Ty::Slice(_) | Ty::StrView, "len") => (vec![], Int),
+        (Ty::Slice(_) | Ty::StrView, "is_empty") => (vec![], Bool),
+        (Ty::Slice(t), "get") => (vec![Int], option(*t.clone())),
+        (Ty::Slice(t), "first" | "last") => (vec![], option(*t.clone())),
+        (Ty::Slice(_), "slice") => (vec![Int, Int], option(ty.clone())),
+        (Ty::Slice(_), "split_at") => (vec![Int], tuple(ty.clone(), ty.clone())),
+        (Ty::Slice(t), "contains") => (vec![*t.clone()], Bool),
+        (Ty::Slice(t), "index_of") => (vec![*t.clone()], option(Int)),
+        (Ty::Slice(_), "starts_with" | "ends_with") => (vec![ty.clone()], Bool),
+        (Ty::Slice(t), "iter") => (vec![], Iterator(t.clone())),
+        (Ty::Slice(t), "to_array") => (vec![], Array(t.clone())),
+        (Ty::StrView, "byte_len") => (vec![], Int),
+        (Ty::StrView, "get") => (vec![Int], option(Ty::Char)),
+        (Ty::StrView, "slice") => (vec![Int, Int], option(Ty::StrView)),
+        (Ty::StrView, "trim" | "trim_start" | "trim_end") => (vec![], Ty::StrView),
+        (Ty::StrView, "starts_with" | "ends_with" | "contains") => (vec![Ty::String], Bool),
+        (Ty::StrView, "find" | "rfind") => (vec![Ty::String], option(Int)),
+        (Ty::StrView, "strip_prefix" | "strip_suffix") => (vec![Ty::String], option(Ty::StrView)),
+        (Ty::StrView, "split_once" | "rsplit_once") => {
+            (vec![Ty::String], option(tuple(Ty::StrView, Ty::StrView)))
+        }
+        (Ty::StrView, "split") => (vec![Ty::String], Array(Box::new(Ty::StrView))),
+        (Ty::StrView, "split_whitespace" | "lines") => (vec![], Array(Box::new(Ty::StrView))),
+        (Ty::StrView, "chars") => (vec![], Iterator(Box::new(Ty::Char))),
+        (Ty::StrView, "to_string") => (vec![], Ty::String),
+        (Ty::StrView, "to_int") => (vec![], option(Int)),
+        (Ty::StrView, "to_f64") => (vec![], option(Ty::F64)),
+        _ => return None,
+    })
+}
+
 pub fn signatures() -> std::collections::BTreeMap<String, String> {
     let param = |s: &str| Box::new(Ty::Param(s.into()));
     let mut api = std::collections::BTreeMap::new();
@@ -1439,7 +1536,7 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
                 acc,
             )
         }
-        _ => return None,
+        _ => view_signature(ty, name)?,
     };
     Some(Ty::pure_fn(params, Box::new(result)))
 }

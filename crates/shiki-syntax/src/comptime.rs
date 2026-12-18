@@ -265,6 +265,7 @@ impl<'a, 'b> Validator<'a, 'b> {
         match stmt {
             Statement::Let {
                 mutable,
+                local: _,
                 name,
                 annotation,
                 value,
@@ -679,6 +680,7 @@ impl Context {
             .enumerate()
             .map(|(slot, ((param, ty), value))| Statement::Let {
                 mutable: false,
+                local: false,
                 name: fresh(call, slot, param.span),
                 annotation: Some(ty.clone()),
                 value,
@@ -727,6 +729,7 @@ impl Tree {
                         let slot = base + i;
                         Statement::Let {
                             mutable: false,
+                            local: false,
                             name: fresh(call, slot, *span),
                             annotation: None,
                             value: value.emit(call, slot),

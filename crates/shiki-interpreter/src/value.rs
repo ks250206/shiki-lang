@@ -36,6 +36,10 @@ pub enum Value {
     Iterator(Arc<Pipeline>, usize),
     Variant(Tag, Arc<[Value]>, usize),
     Record(Tag, Arc<Fields>, usize),
+    /// `Slice[T]` (ADR 0252): a range of an array's storage, shared.
+    Slice(crate::views::Window, usize),
+    /// `StrView` (ADR 0252): a range of a string's text, shared.
+    StrView(crate::views::TextView),
 }
 
 /// The tag of a variant or the name of a record (ADR 0229). The tags of
@@ -1107,6 +1111,10 @@ pub enum Source {
     Reverse(Arc<Pipeline>),
     Array(crate::array::Buffer),
     Chars(Arc<str>),
+    /// The items of a `Slice[T]` (ADR 0252).
+    Window(crate::views::Window),
+    /// The chars of a `StrView` (ADR 0252).
+    Text(crate::views::TextView),
     Heap(Arc<crate::queue::Queue>),
     Keys(Arc<ValueMap>),
     Values(Arc<ValueMap>),
@@ -1229,6 +1237,8 @@ impl Value {
             (Self::Tracked(a, _), b) | (b, Self::Tracked(a, _)) => b.float() == Some(*a),
             (Self::Data(a), Self::Data(b)) => a == b,
             (Self::Array(a, _), Self::Array(b, _)) => a == b,
+            (Self::Slice(a, _), Self::Slice(b, _)) => a.same(b),
+            (Self::StrView(a), Self::StrView(b)) => a.as_str() == b.as_str(),
             (Self::Map(a, _), Self::Map(b, _)) => a == b,
             (Self::Set(a), Self::Set(b)) => a == b,
             (Self::EnumSet(a), Self::EnumSet(b)) => a == b,
@@ -1315,6 +1325,7 @@ impl fmt::Display for Nested<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
             Value::Lit(Literal::String(s)) => write_quoted(f, s, '"'),
+            Value::StrView(v) => write_quoted(f, v.as_str(), '"'),
             Value::Lit(Literal::Char(c)) => write_quoted(f, c.encode_utf8(&mut [0; 4]), '\''),
             v => v.fmt(f),
         }
@@ -1376,6 +1387,18 @@ impl Value {
                 Char(c) => c.fmt(f),
             },
             Self::Handle(name, _) => write!(f, "<{name}>"),
+            // A view shows as the array or string it reads (ADR 0252).
+            Self::StrView(v) => f.write_str(v.as_str()),
+            Self::Slice(w, _) => {
+                f.write_str("[")?;
+                for (i, v) in w.items().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    Nested(&v).fmt(f)?;
+                }
+                f.write_str("]")
+            }
             Self::Closure(..) | Self::NamedFn(_) => f.write_str("<function>"),
             Self::Cell(_) => f.write_str("<Cell>"),
             Self::Iterator(..) => f.write_str("<iterator>"),
@@ -1551,6 +1574,8 @@ impl Value {
     pub fn shallow_depth(&self) -> usize {
         match self {
             Self::Lit(_) | Self::Tracked(..) | Self::NamedFn(_) | Self::Data(_) => 0,
+            Self::StrView(_) => 0,
+            Self::Slice(_, d) => *d,
             Self::Queue(_, d)
             | Self::Soa(_, d)
             | Self::Array(_, d)
@@ -1783,7 +1808,9 @@ impl Value {
     /// Unified indexing for `Array[T]` (by `Int`), `Soa[T]` (by `Int`), and `EnumMap[E, T]` (by unit enum `E`).
     pub fn index(&self, key: &Value, span: Span) -> Fallible<Value> {
         match self {
-            Self::Array(..) | Self::Soa(..) => self.at(key.integer(), span),
+            Self::Array(..) | Self::Soa(..) | Self::Slice(..) | Self::StrView(_) => {
+                self.at(key.integer(), span)
+            }
             Self::EnumMap(m, _) => Ok(m.get_value(key)),
             _ => unreachable!("checked indexable"),
         }
@@ -1794,7 +1821,7 @@ impl Value {
     pub fn into_index(self, key: &Value, span: Span) -> Fallible<Value> {
         match self {
             Self::Array(..) => self.into_item(key.integer(), span),
-            Self::Soa(..) => self.at(key.integer(), span),
+            Self::Soa(..) | Self::Slice(..) | Self::StrView(_) => self.at(key.integer(), span),
             Self::EnumMap(m, _) => Ok(m.get_value(key)),
             _ => unreachable!("checked indexable"),
         }
@@ -2165,6 +2192,8 @@ impl Value {
             Self::EnumSet(set) => (Source::EnumSet(set.clone()).pipeline(), 1),
             Self::EnumMap(map, d) => (Source::EnumMapKeys(map.clone()).pipeline(), *d),
             Self::Iterator(p, d) => (p.clone(), *d),
+            Self::Slice(w, d) => (Source::Window(w.clone()).pipeline(), *d),
+            Self::StrView(v) => (Source::Text(v.clone()).pipeline(), 1),
             _ => unreachable!("checked iterable"),
         }
     }
@@ -2260,6 +2289,13 @@ impl Value {
         match self {
             Self::Array(xs, _) => Ok(xs.item(crate::array::offset(i, xs.len(), span)?)),
             Self::Soa(soa, _) => soa.at(i, span),
+            Self::Slice(w, _) => Ok(w.item(crate::array::offset(i, w.len(), span)?)),
+            Self::StrView(v) => {
+                let j = crate::array::offset(i, v.len(), span)?;
+                Ok(Self::Lit(Literal::Char(
+                    v.char_at(j).expect("checked char index"),
+                )))
+            }
             _ => unreachable!("checked array"),
         }
     }
@@ -2382,6 +2418,7 @@ impl Value {
             (Lit(Float(a)), Lit(Float(b))) => a.partial_cmp(b),
             (Lit(Char(a)), Lit(Char(b))) => a.partial_cmp(b),
             (Lit(String(a)), Lit(String(b))) => a.partial_cmp(b),
+            (Self::StrView(a), Self::StrView(b)) => a.as_str().partial_cmp(b.as_str()),
             _ => return Ok(self.clone().binary(op, other.clone(), span)?.truth()),
         };
         Ok(order.is_some_and(|o| match op {
@@ -2560,6 +2597,7 @@ fn scalar_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
         (a, b) if a.float().is_some() => a.float().unwrap().partial_cmp(&b.float().unwrap()),
         (Lit(Char(a)), Lit(Char(b))) => a.partial_cmp(b),
         (Lit(String(a)), Lit(String(b))) => a.partial_cmp(b),
+        (Value::StrView(a), Value::StrView(b)) => a.as_str().partial_cmp(b.as_str()),
         (Value::Data(a), Value::Data(b)) => a.values[0].partial_cmp(&b.values[0]),
         (Value::Variant(tag, xs, _), Value::Variant(_, ys, _)) if tag == shiki_syntax::TUPLE => {
             for (x, y) in xs.iter().zip(ys.iter()) {

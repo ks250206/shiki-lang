@@ -52,6 +52,7 @@ mod linear;
 mod science;
 mod tensor;
 mod value;
+mod views;
 pub use eval::{
     CacheStats, Cell, MAX_CELLS, Notebook, NotebookOptions, Session, TestOptions, Widget,
     WidgetInput,

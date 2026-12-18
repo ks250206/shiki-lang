@@ -578,6 +578,7 @@ impl Shapes<'_> {
             | Ty::BinaryHeap(t)
             | Ty::Set(t)
             | Ty::Soa(t)
+            | Ty::Slice(t)
             | Ty::Option(t)
             | Ty::EnumMap(_, t) => self.has_shape(t, seen),
             Ty::Map(k, v) | Ty::Result(k, v) => self.has_shape(k, seen) || self.has_shape(v, seen),
@@ -615,6 +616,7 @@ impl Shapes<'_> {
             | Ty::BinaryHeap(t)
             | Ty::Set(t)
             | Ty::Soa(t)
+            | Ty::Slice(t)
             | Ty::EnumMap(_, t) => format!("{{i:{}}}", self.build(t)),
             Ty::Option(t) => format!("{{v:{{Some:[{}]}}}}", self.build(t)),
             Ty::Result(t, e) => format!("{{v:{{Ok:[{}],Err:[{}]}}}}", self.build(t), self.build(e)),
@@ -690,6 +692,7 @@ fn instantiation(declared: &Type, actual: &Ty, names: &[String], out: &mut HashM
                 | Ty::Deque(t)
                 | Ty::BinaryHeap(t)
                 | Ty::Soa(t)
+                | Ty::Slice(t)
                 | Ty::Iterator(t)
                 | Ty::Option(t) => vec![t],
                 Ty::Map(k, v) | Ty::Result(k, v) | Ty::EnumMap(k, v) => vec![k, v],
@@ -3028,6 +3031,36 @@ impl Lower<'_> {
                 }
             });
         }
+        // Zero-copy views (ADR 0252) run in views.mjs. A StrView is a
+        // string, so its other methods are the String methods.
+        match (ty, op) {
+            (Some(Ty::Slice(_)), _) if op != "to_string" => {
+                return Ok(format!(
+                    "sliceMethod($ctx, {v}, {}, [{args}], {})",
+                    quote(op),
+                    site(span)
+                ));
+            }
+            (Some(Ty::Array(_)), "as_slice" | "view") => {
+                return Ok(format!(
+                    "sliceMethod($ctx, {v}, {}, [{args}], {})",
+                    quote(op),
+                    site(span)
+                ));
+            }
+            (Some(Ty::String | Ty::StrView), "as_view" | "view") | (Some(Ty::StrView), "slice") => {
+                return Ok(format!(
+                    "textView({v}, {}, [{args}], {})",
+                    quote(op),
+                    site(span)
+                ));
+            }
+            _ => {}
+        }
+        let ty = match ty {
+            Some(Ty::StrView) => Some(&Ty::String),
+            _ => ty,
+        };
         // Reverse-mode differentiation runs in autodiff.mjs (ADR 0184): of
         // an F64, an Array[F64], a tensor, or a struct or tuple of them
         // (ADR 0165) unless the struct has a function field of that name.
@@ -3846,7 +3879,12 @@ impl Lower<'_> {
                 } else {
                     self.expr(i)?
                 };
-                format!("at({values}, {index}, {})", site(i.span))
+                match self.checked.type_at(v.span) {
+                    Some(Ty::Slice(_) | Ty::StrView) => {
+                        format!("viewAt({values}, {index}, {})", site(i.span))
+                    }
+                    _ => format!("at({values}, {index}, {})", site(i.span)),
+                }
             }
             Method(..) if self.int_method(e).is_some() => format!("big({})", self.int(e)?),
             // `Op.handle(body, handler)` (ADR 0154). A task body needs the

@@ -33,7 +33,7 @@ description: Complete command reference, flags, exit codes, JSON diagnostics, en
 | `SHK-L001`–`L002` | Lexer errors (unterminated strings/escapes, out-of-range numeric literals) |
 | `SHK-P001` | Parser syntax errors (brackets, separators, unsupported visibility modifiers) |
 | `SHK-N001`–`N005` | Name resolution, duplicate declarations, uppercase variant rule, privacy/`pub(pkg)` violations, notebook cycles |
-| `SHK-T001`–`T015` | Type mismatches, arity, inference annotations, mutability, `?` conversion, trait bounds/coherence, `@serde`, invariants, affine moves, `@no_alloc`, discarded pure values |
+| `SHK-T001`–`T016` | Type mismatches, arity, inference annotations, mutability, `?` conversion, trait bounds/coherence, `@serde`, invariants, affine moves, `@no_alloc`, discarded pure values, `local` values escaping their scope (`T016`) |
 | `SHK-M001`–`M005` | Pattern exhaustiveness, unreachable arms, or-pattern binding consistency, model checks |
 | `SHK-C001`–`C004` | Compile-time `const` and `macro` purity, bounds, arithmetic, and cycles |
 | `SHK-D001`–`D003` | Proof verification (Z3/cvc5 counterexamples, timeouts, unsupported verification constructs) |

@@ -93,6 +93,10 @@ pub enum Ty {
     BinaryHeap(Box<Ty>),
     /// A struct-of-arrays sequence of a struct type (ADR 0109).
     Soa(Box<Ty>),
+    /// `Slice[T]`: a zero-copy view of a range of an `Array[T]` (ADR 0252).
+    Slice(Box<Ty>),
+    /// `StrView`: a zero-copy view of a range of a `String` (ADR 0252).
+    StrView,
     Iterator(Box<Ty>),
     Function(Vec<Ty>, Box<Ty>, EffectRow),
     Option(Box<Ty>),
@@ -154,6 +158,8 @@ impl fmt::Display for Ty {
             Self::Deque(t) => write!(f, "Deque[{t}]"),
             Self::BinaryHeap(t) => write!(f, "BinaryHeap[{t}]"),
             Self::Soa(t) => write!(f, "Soa[{t}]"),
+            Self::Slice(t) => write!(f, "Slice[{t}]"),
+            Self::StrView => f.write_str("StrView"),
             Self::Set(t) => write!(f, "Set[{t}]"),
             Self::Array(t) => write!(f, "Array[{t}]"),
             Self::Sized(t, dims) => {
@@ -287,7 +293,10 @@ impl Ty {
             // Arrays and options of ordered keys sort lexicographically
             // (ADR 0115); `<` keeps its element-wise meaning on arrays.
             Self::Array(t) | Self::Option(t) => t.ordered(),
-            _ => self.numeric() || matches!(self, Self::Char | Self::Bool | Self::String),
+            _ => {
+                self.numeric()
+                    || matches!(self, Self::Char | Self::Bool | Self::String | Self::StrView)
+            }
         }
     }
 
@@ -310,6 +319,7 @@ impl Ty {
             Self::Deque(t) => Self::Deque(Box::new(sub(t))),
             Self::BinaryHeap(t) => Self::BinaryHeap(Box::new(sub(t))),
             Self::Soa(t) => Self::Soa(Box::new(sub(t))),
+            Self::Slice(t) => Self::Slice(Box::new(sub(t))),
             Self::Set(t) => Self::Set(Box::new(sub(t))),
             Self::Array(t) => Self::Array(Box::new(sub(t))),
             Self::Sized(t, dims) => {
@@ -336,6 +346,7 @@ impl Ty {
             Self::Deque(t)
             | Self::BinaryHeap(t)
             | Self::Soa(t)
+            | Self::Slice(t)
             | Self::Set(t)
             | Self::EnumSet(t)
             | Self::Option(t)
@@ -362,6 +373,7 @@ impl Ty {
             Self::Deque(t)
             | Self::BinaryHeap(t)
             | Self::Soa(t)
+            | Self::Slice(t)
             | Self::Set(t)
             | Self::EnumSet(t)
             | Self::Option(t)
@@ -445,6 +457,7 @@ impl Inference {
             | Ty::Deque(a)
             | Ty::BinaryHeap(a)
             | Ty::Soa(a)
+            | Ty::Slice(a)
             | Ty::Set(a)
             | Ty::EnumSet(a)
             | Ty::Array(a)
@@ -473,6 +486,7 @@ impl Inference {
             | (Ty::Deque(x), Ty::Deque(y))
             | (Ty::BinaryHeap(x), Ty::BinaryHeap(y))
             | (Ty::Soa(x), Ty::Soa(y))
+            | (Ty::Slice(x), Ty::Slice(y))
             | (Ty::Set(x), Ty::Set(y))
             | (Ty::EnumSet(x), Ty::EnumSet(y))
             | (Ty::Array(x), Ty::Array(y))
@@ -514,6 +528,7 @@ impl Inference {
             Ty::Deque(a)
             | Ty::BinaryHeap(a)
             | Ty::Soa(a)
+            | Ty::Slice(a)
             | Ty::Set(a)
             | Ty::EnumSet(a)
             | Ty::Option(a)
@@ -614,6 +629,7 @@ impl Inference {
             | (Ty::Deque(a), Ty::Deque(b))
             | (Ty::BinaryHeap(a), Ty::BinaryHeap(b))
             | (Ty::Soa(a), Ty::Soa(b))
+            | (Ty::Slice(a), Ty::Slice(b))
             | (Ty::Set(a), Ty::Set(b))
             | (Ty::EnumSet(a), Ty::EnumSet(b))
             | (Ty::Array(a), Ty::Array(b))
@@ -2166,6 +2182,7 @@ impl<'a> Globals<'a> {
                 Ty::Named(_, args) | Ty::Shape(_, args) => pending.extend(args),
                 Ty::Option(t)
                 | Ty::Array(t)
+                | Ty::Slice(t)
                 | Ty::Iterator(t)
                 | Ty::Deque(t)
                 | Ty::BinaryHeap(t)
@@ -2301,6 +2318,29 @@ impl<'a> Globals<'a> {
                         ));
                     }
                 });
+            }
+            // Zero-copy views (ADR 0252). Not prelude types of Edition 2026:
+            // a declaration of the same name takes precedence.
+            if name == "Slice" {
+                return match args.as_slice() {
+                    [t] => Ok(Ty::Slice(Box::new(resolve(t)?))),
+                    _ => Err(Diagnostic::new(
+                        "SHK-T002",
+                        span,
+                        "Slice expects one element type, as in Slice[Int]",
+                    )),
+                };
+            }
+            if name == "StrView" {
+                return if args.is_empty() {
+                    Ok(Ty::StrView)
+                } else {
+                    Err(Diagnostic::new(
+                        "SHK-T002",
+                        span,
+                        "StrView takes no type arguments",
+                    ))
+                };
             }
             if name == "Cell" {
                 // A shared mutable cell (ADR 0148).
@@ -2703,10 +2743,12 @@ impl Globals<'_> {
             | Ty::Bool
             | Ty::Char
             | Ty::String
+            | Ty::StrView
             | Ty::EnumSet(_) => true,
             Ty::Array(t)
             | Ty::Sized(t, _)
             | Ty::Soa(t)
+            | Ty::Slice(t)
             | Ty::Set(t)
             | Ty::Deque(t)
             | Ty::Option(t) => self.plain_data_in(t, seen, params),
@@ -2787,6 +2829,7 @@ impl Globals<'_> {
             | Ty::Function(..) => false,
             Ty::Deque(t)
             | Ty::Soa(t)
+            | Ty::Slice(t)
             | Ty::Map(_, t)
             | Ty::EnumMap(_, t)
             | Ty::Array(t)

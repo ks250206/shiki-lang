@@ -16,6 +16,7 @@ const RUNTIME: &str = concat!(
     include_str!("javascript/basics.mjs"),
     include_str!("javascript/queue.mjs"),
     include_str!("javascript/soa.mjs"),
+    include_str!("javascript/views.mjs"),
     include_str!("javascript/science.mjs"),
     include_str!("javascript/fmath.mjs")
 );

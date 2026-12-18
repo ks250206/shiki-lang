@@ -423,6 +423,8 @@ pub struct Prototype {
     /// The type parameters of a trait method itself (ADR 0162).
     pub generics: Vec<TypeParam>,
     pub params: Vec<(Name, Type)>,
+    /// The positions of the `local` parameters (ADR 0252), ascending.
+    pub local_params: Vec<usize>,
     pub result: Option<Type>,
     pub effects: EffectRow,
     /// `@no_alloc` on a trait method: every implementation must be a
@@ -970,6 +972,9 @@ pub struct Function {
     /// Associated-type equalities of the bounds (ADR 0149).
     pub equations: Vec<Equation>,
     pub params: Vec<(Name, Type)>,
+    /// The positions of the parameters written `local` (ADR 0252),
+    /// ascending: the body borrows them and must not let them escape.
+    pub local_params: Vec<usize>,
     pub result: Option<Type>,
     pub effects: EffectRow,
     pub requires: Vec<Expr>,
@@ -983,6 +988,18 @@ impl Function {
     pub fn test_role(&self) -> Option<TestRole> {
         self.test
             .then(|| self.testing.as_ref().map_or(TestRole::Test, |t| t.role))
+    }
+
+    /// Whether parameter `index` is written `local` (ADR 0252).
+    pub fn is_local_param(&self, index: usize) -> bool {
+        self.local_params.binary_search(&index).is_ok()
+    }
+}
+
+impl Prototype {
+    /// Whether parameter `index` is written `local` (ADR 0252).
+    pub fn is_local_param(&self, index: usize) -> bool {
+        self.local_params.binary_search(&index).is_ok()
     }
 }
 
@@ -1138,6 +1155,9 @@ pub enum Statement {
     Bind(Pattern, Option<Type>, Expr),
     Let {
         mutable: bool,
+        /// `let local x = v` (ADR 0252): the binding is a non-escaping
+        /// borrow, checked like a `local` parameter.
+        local: bool,
         name: Name,
         annotation: Option<Type>,
         value: Expr,

@@ -313,7 +313,10 @@ impl Server {
                 add("new", 2);
             }
             if methods.is_empty() && !collection {
-                for name in shiki_interpreter::prelude::METHODS {
+                for name in shiki_interpreter::prelude::METHODS
+                    .iter()
+                    .chain(shiki_interpreter::prelude::VIEW_METHODS)
+                {
                     add(name, 2);
                 }
                 for name in [
@@ -373,6 +376,8 @@ impl Server {
                 "await",
                 "let",
                 "mut",
+                // Contextual: `local x: T` and `let local x` (ADR 0252).
+                "local",
                 "if",
                 "else",
                 "while",
@@ -437,6 +442,8 @@ impl Server {
                 "Deque",
                 "BinaryHeap",
                 "Soa",
+                "Slice",
+                "StrView",
                 "Csv",
                 "Json",
                 "Toml",

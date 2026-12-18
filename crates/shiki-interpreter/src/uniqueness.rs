@@ -1936,6 +1936,7 @@ fn holds_storage(globals: &crate::types::Globals<'_>, ty: &crate::Ty) -> bool {
         | Ty::Bool
         | Ty::Char
         | Ty::String
+        | Ty::StrView
         | Ty::Nat(_)
         | Ty::Numeric(_) => false,
         Ty::Option(t) => holds_storage(globals, t),
@@ -1966,6 +1967,14 @@ fn parts(globals: &crate::types::Globals<'_>, ty: &crate::Ty, out: &mut Vec<crat
         return true;
     }
     match ty {
+        // A view shares the storage of the array it views (ADR 0252).
+        Ty::Slice(t) => {
+            let base = Ty::Array(t.clone());
+            if !out.contains(&base) {
+                out.push(base);
+            }
+            parts(globals, t, out)
+        }
         Ty::Array(t)
         | Ty::Sized(t, _)
         | Ty::Set(t)

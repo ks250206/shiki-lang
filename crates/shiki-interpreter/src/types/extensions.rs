@@ -94,6 +94,7 @@ impl Ty {
             | Ty::Deque(t)
             | Ty::BinaryHeap(t)
             | Ty::Soa(t)
+            | Ty::Slice(t)
             | Ty::Set(t)
             | Ty::EnumSet(t) => check(t)?,
             Ty::Result(a, b) | Ty::Map(a, b) | Ty::EnumMap(a, b) => {
@@ -439,6 +440,7 @@ impl Globals<'_> {
                 | Ty::Deque(t)
                 | Ty::BinaryHeap(t)
                 | Ty::Soa(t)
+                | Ty::Slice(t)
                 | Ty::Set(t)
                 | Ty::EnumSet(t) => child(t),
                 Ty::Map(a, b) | Ty::EnumMap(a, b) | Ty::Result(a, b) => child(a) && child(b),

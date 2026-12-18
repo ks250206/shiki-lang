@@ -445,6 +445,7 @@ fn bounded(ty: &Ty, budget: &mut usize) -> bool {
         | Ty::Deque(t)
         | Ty::BinaryHeap(t)
         | Ty::Soa(t)
+        | Ty::Slice(t)
         | Ty::Set(t)
         | Ty::EnumSet(t)
         | Ty::Iterator(t)

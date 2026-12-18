@@ -1222,14 +1222,14 @@ fn review_findings_name_the_user_program() {
         message(slice),
         ("SHK-R003", "slice range out of bounds".into())
     );
-    // Range indexing is built in for Array and String only.
+    // Range indexing is built in for Array, String and views only.
     let map =
         "fn main() effects { Console } {\n  let m = Map.new().insert(1, 2)\n  println(m[1..<3])\n}";
     assert_eq!(
         message(map),
         (
             "SHK-T001",
-            "cannot slice Map[Int, Int] with a range; `x[lo..<hi]` works on Array and String only"
+            "cannot slice Map[Int, Int] with a range; `x[lo..<hi]` works on Array, String, Slice and StrView only"
                 .into()
         )
     );
@@ -1238,7 +1238,7 @@ fn review_findings_name_the_user_program() {
         message(user),
         (
             "SHK-T001",
-            "cannot slice Bag with a range; `x[lo..<hi]` works on Array and String only".into()
+            "cannot slice Bag with a range; `x[lo..<hi]` works on Array, String, Slice and StrView only".into()
         )
     );
     // An untyped bound of a fixed-width range pattern is checked at the

@@ -135,7 +135,7 @@ impl Globals<'_> {
             ));
         }
         Some(format!(
-            "a Cell holds data only; {ty} is or contains a function, iterator, Cell, trait object or host handle"
+            "a Cell holds data only; {ty} is or contains a function, iterator, view, Cell, trait object or host handle"
         ))
     }
 }

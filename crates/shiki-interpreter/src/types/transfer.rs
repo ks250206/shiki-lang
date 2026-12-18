@@ -57,11 +57,15 @@ impl Globals<'_> {
                 // may be handed to a task (for example a server's handler),
                 // but closures cannot be stored in Mutex/Channel/Cell (#316).
                 Ty::Function(_, _, row) if allow_async_callback && row.async_callback => {}
+                // A view (ADR 0252) borrows its base; a task takes an owned
+                // copy (`to_array()`, `to_string()`).
                 Ty::Var(_)
                 | Ty::Deque(_)
                 | Ty::BinaryHeap(_)
                 | Ty::Projection(..)
                 | Ty::Iterator(_)
+                | Ty::Slice(_)
+                | Ty::StrView
                 | Ty::Function(..) => {
                     return false;
                 }

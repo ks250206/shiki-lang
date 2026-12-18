@@ -12,6 +12,8 @@ description: 型、宣言、式、制御フロー、パターンの記法を一�
 | `fn main() effects { Console } { ... }` | 端末に出力するエントリーポイント |
 | `let x = 42` | [型を推論する束縛](../../guide/values/) |
 | `let mut x: Int = 0` | 型を指定し、更新を許す束縛 |
+| `fn len(local v: StrView) -> Int`、`let local w = v.trim()` | [外へ出ないことを検査する引数と束縛](../../guide/local-views/#local-で外へ出ないことを示す) |
+| `xs.view(1, 3)`、`s.as_view()`、`Slice[T]`、`StrView` | [複写しない配列と文字列のビュー](../../guide/local-views/) |
 | `pub const MAX: Int = 4 * 256` | [コンパイル時の定数](../../guide/values/#定数を宣言する) |
 | `const PRIMES: Array[Int] = [2, 3, 5, 7]` | [配列の定数](../../guide/values/#配列の定数) |
 | `struct Point { x: Int, y: Int }` | [構造体](../../guide/data/) |
