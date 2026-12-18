@@ -43,6 +43,8 @@ mod notebook;
 mod phase0_combinators;
 #[path = "phase0_ergonomics.rs"]
 mod phase0_ergonomics;
+#[path = "pipeline_fallback.rs"]
+mod pipeline_fallback;
 #[path = "quick_wins_batch1.rs"]
 mod quick_wins_batch1;
 #[path = "quick_wins_batch2.rs"]

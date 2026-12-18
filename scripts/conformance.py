@@ -10,6 +10,7 @@ import platform
 import random
 import subprocess
 import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,8 +25,9 @@ def require(ok, detail):
         raise RuntimeError(detail)
 
 
-def run(*args, status=0):
-    result = subprocess.run(args, capture_output=True, timeout=90)
+def run(*args, status=0, env=None):
+    full_env = None if env is None else {**os.environ, **env}
+    result = subprocess.run(args, capture_output=True, timeout=90, env=full_env)
     require(result.returncode == status,
             f"{args} returned {result.returncode}, expected {status}\n{result.stderr.decode(errors='replace')}")
     return result
@@ -33,6 +35,247 @@ def run(*args, status=0):
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+# --- Pipeline route accounting and fallback detection (ADR 0262, #459) ---------------------------
+#
+# `shiki run|build --pipeline auto|core|legacy` appends one JSON line per process to the file named
+# by SHIKI_PIPELINE_TRACE, written from inside the branch that actually ran. The harness reads that
+# line for every invocation, so a run that silently fell back to a legacy backend is visible even
+# when its output is byte-for-byte correct.
+
+ROUTES = ["core", "legacy", "legacy_fallback", "unsupported"]
+# Each requested pipeline may only end on these routes. A registered Core case accepts "core" alone.
+ALLOWED_ROUTES = {"auto": {"core", "legacy_fallback"}, "legacy": {"legacy"}, "core": {"core", "unsupported"}}
+FORCE_LEGACY_ENV = "SHIKI_TEST_FORCE_LEGACY_FALLBACK"
+DEFAULT_FAILURE_ARTIFACTS = ROOT / "target" / "conformance" / "fallback-repro"
+
+
+class RouteLedger:
+    """Per-target route counts. Only a registered Core case that ran on "core" and matched its
+    expectation is coreSucceeded; "unsupported" and "legacy_fallback" never are (#455)."""
+
+    BUCKETS = ["coreSucceeded", "autoCore", "unsupported", "legacySucceeded", "legacyFallback"]
+
+    def __init__(self, targets=ALL_TARGETS):
+        self.counts = {t: {**{b: 0 for b in self.BUCKETS}, "runs": 0} for t in targets}
+        self.reasons = {}
+
+    def add(self, target, bucket, reason=None):
+        row = self.counts[target]
+        row[bucket] += 1
+        row["runs"] += 1
+        if reason:
+            per_bucket = self.reasons.setdefault(bucket, {})
+            per_bucket[reason] = per_bucket.get(reason, 0) + 1
+
+    def report(self):
+        for target, row in self.counts.items():
+            require(sum(row[b] for b in self.BUCKETS) == row["runs"], f"route totals on {target}: {row}")
+        totals = {b: sum(row[b] for row in self.counts.values()) for b in [*self.BUCKETS, "runs"]}
+        return {"targets": self.counts, "totals": totals, "reasons": {b: dict(sorted(r.items())) for b, r in sorted(self.reasons.items())}}
+
+
+_trace_serial = 0
+
+
+def run_traced(cli, command, source, target, *extra, pipeline=None, status=None, env=None, trace_dir):
+    """Run `shiki <command> <source> --target <target> [--pipeline P] ...` with a fresh trace file.
+    Returns (CompletedProcess, trace record or None). Checks status only when `status` is given."""
+    global _trace_serial
+    _trace_serial += 1
+    trace_dir.mkdir(parents=True, exist_ok=True)
+    trace = trace_dir / f"route-{_trace_serial}.jsonl"
+    trace.unlink(missing_ok=True)
+    args = [cli, command, source, "--target", target, *extra]
+    if pipeline is not None:
+        args += ["--pipeline", pipeline]
+    full_env = {**os.environ, **(env or {}), "SHIKI_PIPELINE_TRACE": str(trace)}
+    full_env.pop("SHIKI_PIPELINE", None)
+    if FORCE_LEGACY_ENV not in (env or {}):
+        full_env.pop(FORCE_LEGACY_ENV, None)
+    result = subprocess.run(args, capture_output=True, timeout=90, env=full_env)
+    if status is not None:
+        require(result.returncode == status,
+                f"{args} returned {result.returncode}, expected {status}\n"
+                f"{result.stderr.decode(errors='replace')}")
+    lines = trace.read_text(encoding="utf-8").splitlines() if trace.exists() else []
+    trace.unlink(missing_ok=True)
+    require(len(lines) <= 1, f"{args}: expected one route record, got {lines}")
+    record = json.loads(lines[0]) if lines else None
+    if record is not None:
+        require(record["schemaVersion"] == 1 and record["target"] == target and record["command"] == command
+                and record["requestedPipeline"] == (pipeline or "auto") and record["actualRoute"] in ROUTES,
+                f"{args}: malformed route record {record}")
+    return result, record
+
+
+def run_accounted(ledger, cli, command, source, target, *extra, pipeline="auto", status=0, trace_dir):
+    """A differential run on `auto` or `legacy`: the route must be one that pipeline allows."""
+    result, record = run_traced(cli, command, source, target, *extra, pipeline=pipeline, status=status,
+                                trace_dir=trace_dir)
+    require(record is not None, f"{command} {source} on {target}: no route trace recorded")
+    route = record["actualRoute"]
+    require(route in ALLOWED_ROUTES[pipeline], f"{command} on {target} --pipeline {pipeline}: route {record}")
+    if route == "legacy_fallback":
+        require(record["reason"], f"{command} on {target}: legacy_fallback without a reason {record}")
+    bucket = {"core": "autoCore", "legacy": "legacySucceeded", "legacy_fallback": "legacyFallback"}[route]
+    ledger.add(target, bucket, record["reason"])
+    return result
+
+
+@dataclass
+class CoreCase:
+    """A program registered for the Core IR path. `--pipeline core` must run it on "core" and match
+    stdout, exit status and (for traps) diagnostic code and UTF-8 byte span. Keep inputs minimal:
+    a failing case is saved verbatim as its reproduction."""
+    name: str
+    text: str
+    stdout: bytes
+    targets: list = field(default_factory=lambda: list(ALL_TARGETS))
+    status: int = 0
+    code: str = None
+    needle: str = None
+
+
+# Registry for Phase 1b/1c (#463 interpreter; #469/#470/#473/#482 native, wasm, js): add a CoreCase
+# here, with the targets whose Core path is wired, and conformance runs it with --pipeline core.
+CORE_CONFORMANCE_CASES = []
+
+# One program per target that the Core path does not run yet. `--pipeline core` must refuse it before
+# any side effect (no "式probe" on stdout) and record "unsupported". When a target's Core path covers
+# this program, replace it with one using a feature still outside that path.
+CORE_UNSUPPORTED_PROBE = (
+    '\ufefffn main() effects { Console } {\r\n'
+    '  let twice = fn(x: Int) { x * 2 }\r\n'
+    '  println(format("式probe {}", twice(21)))\r\n'
+    '}\r\n'
+)
+
+# A Phase 1b-shaped program (if, checked +, direct call) used by the fallback self-test.
+FALLBACK_SELF_TEST_CASE = CoreCase(
+    name="self-test-if-add-call",
+    text=(
+        '\ufefffn add_one(x: Int) -> Int {\r\n'
+        '  x + 1\r\n'
+        '}\r\n'
+        'fn main() effects { Console } {\r\n'
+        '  println(if add_one(1) == 2 { add_one(40) } else { 0 })\r\n'
+        '}\r\n'
+    ),
+    stdout=b"41\n",
+)
+
+
+class CoreRouteFailure(RuntimeError):
+    """A registered Core case that did not run on "core" or did not match. `fallback` is true when a
+    legacy backend ran it; `repro` is the saved minimal input."""
+
+    def __init__(self, message, *, record, fallback, repro):
+        super().__init__(message)
+        self.record, self.fallback, self.repro = record, fallback, repro
+
+
+def save_reproduction(artifacts, case, target, record, result, problems, env):
+    artifacts.mkdir(parents=True, exist_ok=True)
+    stem = f"{case.name}.{target}"
+    repro = artifacts / f"{stem}.shiki"
+    repro.write_bytes(case.text.encode("utf-8"))
+    hook = {k: v for k, v in (env or {}).items() if k == FORCE_LEGACY_ENV}
+    (artifacts / f"{stem}.json").write_text(json.dumps({
+        "case": case.name, "target": target, "problems": problems, "route": record,
+        "reproduce": " ".join([*(f"{k}={v}" for k, v in hook.items()),
+                               "SHIKI_PIPELINE_TRACE=trace.jsonl", "shiki", "run", repro.name,
+                               "--target", target, "--pipeline", "core", "--format=json"]),
+        "status": result.returncode, "stdout": result.stdout.decode(errors="replace"),
+        "stderr": result.stderr.decode(errors="replace"),
+    }, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return repro
+
+
+def verify_core_case(cli, case, target, work, artifacts, ledger=None, env=None):
+    """Run a registered Core case strictly. Any route other than "core" (a silent fallback onto a
+    legacy backend, or "unsupported") or any output mismatch is a hard failure that saves the input."""
+    source = work / f"core-{case.name}-{target}.shiki"
+    source.write_bytes(case.text.encode("utf-8"))
+    result, record = run_traced(cli, "run", source, target, "--format=json", pipeline="core", env=env,
+                                trace_dir=work / "traces")
+    problems = []
+    route = record["actualRoute"] if record else None
+    if record is None:
+        problems.append("no route trace recorded")
+    elif route != "core":
+        kind = "fallback detected" if route in ("legacy", "legacy_fallback") else "not run on core"
+        problems.append(f"{kind}: actualRoute={route!r} (reason={record['reason']!r}), expected 'core'")
+    if result.returncode != case.status:
+        problems.append(f"exit status {result.returncode} != {case.status}")
+    if result.stdout != case.stdout:
+        problems.append(f"stdout {result.stdout!r} != {case.stdout!r}")
+    if case.code is not None and result.returncode == case.status:
+        try:
+            d = json.loads(result.stderr)
+        except ValueError:
+            d = None
+        start_byte, end_byte = utf8_span(case.text, case.needle)
+        if not d or d.get("code") != case.code or d.get("span") != {
+                "file": str(source), "startByte": start_byte, "endByte": end_byte}:
+            problems.append(f"diagnostic {d} != {case.code} at {start_byte}..{end_byte}")
+    elif case.code is None and result.stderr:
+        problems.append(f"unexpected stderr {result.stderr!r}")
+    if problems:
+        repro = save_reproduction(artifacts, case, target, record, result, problems, env)
+        raise CoreRouteFailure(
+            f"core case {case.name!r} on {target}: {'; '.join(problems)}; minimal input saved to {repro}",
+            record=record, fallback=route in ("legacy", "legacy_fallback"), repro=repro)
+    if ledger is not None:
+        ledger.add(target, "coreSucceeded")
+
+
+def check_core_cases(cli, work, artifacts, ledger, cases=None):
+    cases = CORE_CONFORMANCE_CASES if cases is None else cases
+    for case in cases:
+        for target in case.targets:
+            verify_core_case(cli, case, target, work, artifacts, ledger)
+    return [{"name": c.name, "targets": list(c.targets)} for c in cases]
+
+
+def check_core_unsupported(cli, work, ledger):
+    """Every target must refuse an unwired program under --pipeline core: exit 1, no side effect,
+    SHK-B001, and an "unsupported" route with its reason."""
+    source = work / "core-unsupported-probe.shiki"
+    source.write_bytes(CORE_UNSUPPORTED_PROBE.encode("utf-8"))
+    for target in ALL_TARGETS:
+        result, record = run_traced(cli, "run", source, target, "--format=json", pipeline="core", status=1,
+                                    trace_dir=work / "traces")
+        d = json.loads(result.stderr)
+        require(not result.stdout, f"core probe on {target} ran side effects: {result.stdout!r}")
+        require(d["schemaVersion"] == 1 and d["code"] == "SHK-B001" and "--pipeline core" in d["message"],
+                f"core probe on {target}: {d}")
+        require(record is not None and record["actualRoute"] == "unsupported" and record["reason"],
+                f"core probe on {target}: route {record}")
+        ledger.add(target, "unsupported", record["reason"])
+
+
+def fallback_detection_self_test(cli, work):
+    """Force a Core case onto the legacy backend (as a dispatch bug would) and confirm the harness
+    fails it as a fallback and leaves the minimal input on disk, on every target."""
+    artifacts = work / "self-test-repro"
+    detected = []
+    for target in ALL_TARGETS:
+        try:
+            verify_core_case(cli, FALLBACK_SELF_TEST_CASE, target, work, artifacts,
+                             env={FORCE_LEGACY_ENV: "1"})
+        except CoreRouteFailure as failure:
+            require(failure.fallback and failure.record["actualRoute"] == "legacy_fallback"
+                    and "fallback detected" in str(failure), f"self-test on {target}: {failure}")
+            require(failure.repro.is_file() and failure.repro.stat().st_size > 0
+                    and failure.repro.read_bytes() == FALLBACK_SELF_TEST_CASE.text.encode("utf-8"),
+                    f"self-test on {target}: reproduction {failure.repro} missing or wrong")
+            detected.append(target)
+            continue
+        raise RuntimeError(f"self-test on {target}: forced legacy fallback was not detected")
+    return {"forcedRuns": len(ALL_TARGETS), "detected": len(detected), "targets": detected,
+            "hook": FORCE_LEGACY_ENV}
 
 
 def oracle():
@@ -95,55 +338,76 @@ def utf8_span(text, needle, context=None):
     return start_byte, end_byte
 
 
-def check_js_module_main(cli, source, work, name, expected_stdout, expected_trap=None):
-    """Build a JS ESM artifact and verify bare import is silent while explicit main() matches."""
-    module_path = work / f"{name}.mjs"
-    run(cli, "build", source, "--target", "js", "-o", module_path)
-    module_uri = module_path.resolve().as_uri()
-    bare = run("node", "--input-type=module", "-e", f"await import({module_uri!r});")
-    require(not bare.stdout and not bare.stderr,
-            f"js module {name}: bare import must not execute main ({bare.stdout!r}, {bare.stderr!r})")
-    if expected_trap is None:
-        called = run(
-            "node", "--input-type=module", "-e",
-            f"const mod = await import({module_uri!r}); await mod.main();",
+class JsModuleRunner:
+    """Explicit Node.js ESM runner for `shiki build --target js` artifacts (ADR 0257)."""
+
+    def __init__(self, cli, work, ledger):
+        self.cli, self.work, self.ledger = cli, work, ledger
+        self.bare_imports = self.bare_silent = self.trap_checks = self.main_checks = 0
+
+    def check(self, source, name, text, expected_stdout, expected_trap=None):
+        """Write `text` to `source`, build it as an ESM module, and verify that a bare import is
+        silent while an explicit `main()` reproduces stdout (and the trap's code and byte span)."""
+        source.write_bytes(text.encode("utf-8"))
+        module_path = self.work / f"{name}.mjs"
+        run_accounted(self.ledger, self.cli, "build", source, "js", "-o", module_path,
+                      trace_dir=self.work / "traces")
+        module_uri = json.dumps(module_path.resolve().as_uri())
+        node = ("node", "--no-warnings", "--input-type=module", "-e")
+        bare = run(*node, f"await import({module_uri});")
+        self.bare_imports += 1
+        require(not bare.stdout and not bare.stderr,
+                f"js module {name}: bare import must not execute main ({bare.stdout!r}, {bare.stderr!r})")
+        self.bare_silent += 1
+        if expected_trap is None:
+            called = run(*node, f"const mod = await import({module_uri}); await mod.main();")
+            require(called.stdout == expected_stdout and not called.stderr,
+                    f"js module {name}: explicit main() output mismatch")
+            self.main_checks += 1
+            return digest(called.stdout)
+        code, start_byte, end_byte = expected_trap
+        runner = (
+            f"const mod = await import({module_uri});"
+            "try { await mod.main(); } catch (e) {"
+            "  process.stderr.write(JSON.stringify({ code: e?.code, span: e?.span, message: e?.message }) + '\\n');"
+            "  process.exitCode = 1;"
+            "}"
         )
-        require(called.stdout == expected_stdout and not called.stderr,
-                f"js module {name}: explicit main() output mismatch")
-        return digest(called.stdout)
-    code, start_byte, end_byte = expected_trap
-    runner = (
-        f"const mod = await import({module_uri!r});"
-        "try { await mod.main(); } catch (e) {"
-        "  process.stderr.write(JSON.stringify({ code: e?.code, span: e?.span, message: e?.message }) + '\\n');"
-        "  process.exitCode = 1;"
-        "}"
-    )
-    called = run("node", "--input-type=module", "-e", runner, status=1)
-    require(called.stdout == expected_stdout,
-            f"js module {name}: effect order before trap ({called.stdout!r} != {expected_stdout!r})")
-    info = json.loads(called.stderr)
-    require(info["code"] == code and info["span"] == f"0:{start_byte}:{end_byte}" and info["message"],
-            f"js module {name}: diagnostic mismatch {info}")
-    return info
+        called = run(*node, runner, status=1)
+        require(called.stdout == expected_stdout,
+                f"js module {name}: effect order before trap ({called.stdout!r} != {expected_stdout!r})")
+        lines = [line for line in called.stderr.decode("utf-8").splitlines() if line.strip()]
+        require(len(lines) == 1, f"js module {name}: expected one diagnostic line, got {lines}")
+        info = json.loads(lines[0])
+        require(info["code"] == code and info["span"] == f"0:{start_byte}:{end_byte}" and info["message"],
+                f"js module {name}: diagnostic mismatch {info}")
+        self.trap_checks += 1
+        self.main_checks += 1
+        return info
+
+    def report(self, oracle_sha):
+        return {"oracleSha256": oracle_sha, "bareImports": self.bare_imports,
+                "bareImportSilent": self.bare_imports > 0 and self.bare_silent == self.bare_imports,
+                "mainChecks": self.main_checks, "trapChecks": self.trap_checks}
 
 
-def check_differential_pass(cli, source, name, text, expected_stdout):
+def check_differential_pass(cli, ledger, source, name, text, expected_stdout):
     source.write_bytes(text.encode("utf-8"))
     for target in ALL_TARGETS:
-        out = run(cli, "run", source, "--target", target)
+        out = run_accounted(ledger, cli, "run", source, target, trace_dir=source.parent / "traces")
         require(out.stdout == expected_stdout and not out.stderr,
                 f"{name} on {target}: stdout={out.stdout!r}, stderr={out.stderr!r}")
     return {"name": name, "status": 0, "targets": list(ALL_TARGETS)}
 
 
-def check_differential_trap(cli, source, name, text, needle, code, expected_stdout, context=None):
+def check_differential_trap(cli, ledger, source, name, text, needle, code, expected_stdout, context=None):
     source.write_bytes(text.encode("utf-8"))
     start_byte, end_byte = utf8_span(text, needle, context=context)
     expected_span = {"file": str(source), "startByte": start_byte, "endByte": end_byte}
     ref_diag = None
     for target in ALL_TARGETS:
-        out = run(cli, "run", source, "--target", target, "--format=json", status=1)
+        out = run_accounted(ledger, cli, "run", source, target, "--format=json", status=1,
+                            trace_dir=source.parent / "traces")
         d = json.loads(out.stderr)
         require(out.stdout == expected_stdout,
                 f"{name} on {target}: effect order ({out.stdout!r} != {expected_stdout!r})")
@@ -157,37 +421,42 @@ def check_differential_trap(cli, source, name, text, needle, code, expected_stdo
     return {"name": name, "status": 1, "code": code, "targets": list(ALL_TARGETS)}
 
 
-def check_backends(cli, work):
+def check_backends(cli, work, artifacts=DEFAULT_FAILURE_ARTIFACTS):
+    ledger = RouteLedger()
+    traces = work / "traces"
+    js_modules = JsModuleRunner(cli, work, ledger)
     source = work / "oracle.shiki"
     program, expected = oracle()
     source.write_bytes(program)
     results = {}
     for target in ALL_TARGETS:
-        out = run(cli, "run", source, "--target", target)
-        require(out.stdout == expected and not out.stderr, f"oracle mismatch on {target}")
+        # The default (auto) and the explicit legacy pipeline must both reproduce the oracle.
+        for pipeline in ["auto", "legacy"]:
+            out = run_accounted(ledger, cli, "run", source, target, pipeline=pipeline, trace_dir=traces)
+            require(out.stdout == expected and not out.stderr, f"oracle mismatch on {target} ({pipeline})")
         results[target] = digest(out.stdout)
-    js_oracle_sha = check_js_module_main(cli, source, work, "oracle", expected)
+    js_oracle_sha = js_modules.check(source, "oracle", program.decode("utf-8"), expected)
 
     diff_cases = []
     # 1. BOM, CRLF, same-line Japanese + emoji UTF-8 spans with SHK-R001 and SHK-R002.
     r001_text = '\ufefffn main() effects { Console } {\r\n  println("式🍎"); println(Int.MAX + 1)\r\n}\r\n'
     diff_cases.append(check_differential_trap(
-        cli, source, "bom-crlf-utf8-r001", r001_text, "Int.MAX + 1", "SHK-R001", "式🍎\n".encode("utf-8"),
+        cli, ledger, source, "bom-crlf-utf8-r001", r001_text, "Int.MAX + 1", "SHK-R001", "式🍎\n".encode("utf-8"),
     ))
     r001_start, r001_end = utf8_span(r001_text, "Int.MAX + 1")
-    check_js_module_main(
-        cli, source, work, "bom-crlf-utf8-r001", "式🍎\n".encode("utf-8"),
+    js_modules.check(
+        source, "bom-crlf-utf8-r001", r001_text, "式🍎\n".encode("utf-8"),
         expected_trap=("SHK-R001", r001_start, r001_end),
     )
 
     r002_div_text = '\ufefffn main() effects { Console } {\r\n  println("式")\r\n  println(1 / 0)\r\n}\r\n'
     diff_cases.append(check_differential_trap(
-        cli, source, "bom-crlf-utf8-r002-div", r002_div_text, "1 / 0", "SHK-R002", "式\n".encode("utf-8"),
+        cli, ledger, source, "bom-crlf-utf8-r002-div", r002_div_text, "1 / 0", "SHK-R002", "式\n".encode("utf-8"),
     ))
 
     r002_rem_text = '\ufefffn main() effects { Console } {\r\n  println("式🍎")\r\n  println(1 % 0)\r\n}\r\n'
     diff_cases.append(check_differential_trap(
-        cli, source, "bom-crlf-utf8-r002-rem", r002_rem_text, "1 % 0", "SHK-R002", "式🍎\n".encode("utf-8"),
+        cli, ledger, source, "bom-crlf-utf8-r002-rem", r002_rem_text, "1 % 0", "SHK-R002", "式🍎\n".encode("utf-8"),
     ))
 
     # 2. Short-circuit evaluation (&&, ||, ??, if/else): effect order and skipped traps.
@@ -224,7 +493,7 @@ def check_backends(cli, work):
         "式c1\n7\n式c2\n式c3\n9\n式i1\n式i2\n1\n式i3\n式i4\n2\n"
     ).encode("utf-8")
     diff_cases.append(check_differential_pass(
-        cli, source, "short-circuit-pass", short_circuit_pass_text, short_circuit_pass_stdout,
+        cli, ledger, source, "short-circuit-pass", short_circuit_pass_text, short_circuit_pass_stdout,
     ))
 
     short_circuit_trap_text = (
@@ -237,7 +506,46 @@ def check_backends(cli, work):
         '}\r\n'
     )
     diff_cases.append(check_differential_trap(
-        cli, source, "short-circuit-rhs-trap", short_circuit_trap_text, "1 / 0", "SHK-R002", "式左\n".encode("utf-8"),
+        cli, ledger, source, "short-circuit-rhs-trap", short_circuit_trap_text, "1 / 0", "SHK-R002", "式左\n".encode("utf-8"),
+    ))
+
+    # Each short-circuit operator whose right-hand side is evaluated must trap there, after the
+    # left-hand effect, at the right-hand side's exact UTF-8 byte span.
+    or_rhs_trap_text = (
+        '\ufefffn step(label: String, v: Bool) -> Bool effects { Console } {\r\n'
+        '  println(label)\r\n'
+        '  v\r\n'
+        '}\r\n'
+        'fn main() effects { Console } {\r\n'
+        '  let _ = step("式または", false) || (1 / 0 == 0)\r\n'
+        '}\r\n'
+    )
+    diff_cases.append(check_differential_trap(
+        cli, ledger, source, "short-circuit-or-rhs-trap", or_rhs_trap_text, "1 / 0", "SHK-R002",
+        "式または\n".encode("utf-8"),
+    ))
+
+    coalesce_rhs_trap_text = (
+        '\ufefffn main() effects { Console } {\r\n'
+        '  let none_int: Option[Int] = None\r\n'
+        '  println("式なし")\r\n'
+        '  println(none_int ?? (Int.MAX + 1))\r\n'
+        '}\r\n'
+    )
+    diff_cases.append(check_differential_trap(
+        cli, ledger, source, "short-circuit-coalesce-rhs-trap", coalesce_rhs_trap_text, "(Int.MAX + 1)",
+        "SHK-R001", "式なし\n".encode("utf-8"),
+    ))
+
+    if_then_trap_text = (
+        '\ufefffn main() effects { Console } {\r\n'
+        '  println("式もし")\r\n'
+        '  println(if true { 1 / 0 } else { 0 })\r\n'
+        '}\r\n'
+    )
+    diff_cases.append(check_differential_trap(
+        cli, ledger, source, "short-circuit-if-then-trap", if_then_trap_text, "1 / 0", "SHK-R002",
+        "式もし\n".encode("utf-8"),
     ))
 
     # 3. Contract violations (requires / ensures) with caller/callee defer & errdefer ordering.
@@ -256,7 +564,7 @@ def check_backends(cli, work):
         '}\r\n'
     )
     diff_cases.append(check_differential_trap(
-        cli, source, "contract-requires", contract_requires_text, "x > 0", "SHK-R004",
+        cli, ledger, source, "contract-requires", contract_requires_text, "x > 0", "SHK-R004",
         "式前\ncaller_errdefer\ncaller_defer\n".encode("utf-8"),
     ))
 
@@ -276,7 +584,7 @@ def check_backends(cli, work):
         '}\r\n'
     )
     diff_cases.append(check_differential_trap(
-        cli, source, "contract-ensures", contract_ensures_text, "result > x", "SHK-R004",
+        cli, ledger, source, "contract-ensures", contract_ensures_text, "result > x", "SHK-R004",
         "before:式\nbody:式\ndefer:式\n".encode("utf-8"),
     ))
 
@@ -306,7 +614,7 @@ def check_backends(cli, work):
         '  42\r\n'
         '}\r\n'
         'async fn main() -> Result[Unit, String] effects { Async, Console } {\r\n'
-        '  println(await Task.timeout(30, spin_timeout("式1")))\r\n'
+        '  println(await Task.timeout(250, spin_timeout("式1")))\r\n'
         '  let q = (await Channel.new[Int](1))?\r\n'
         '  println(await Task.select(spin_clean("式2", q), win_after_ready("式3", q)))\r\n'
         '  Ok(())\r\n'
@@ -317,7 +625,7 @@ def check_backends(cli, work):
         'start:式2\nerrdefer:式2\ndefer:式2\ndone:式3\ndefer:式3\n(1, 42)\n'
     ).encode("utf-8")
     diff_cases.append(check_differential_pass(
-        cli, source, "cancellation-timeout-select", cancel_pass_text, cancel_pass_stdout,
+        cli, ledger, source, "cancellation-timeout-select", cancel_pass_text, cancel_pass_stdout,
     ))
 
     cancel_join_trap_text = (
@@ -347,7 +655,7 @@ def check_backends(cli, work):
         "boom:式failer\nerrdefer:failer\ndefer:failer\n"
     ).encode("utf-8")
     diff_cases.append(check_differential_trap(
-        cli, source, "cancellation-join-trap", cancel_join_trap_text, "1 / 0", "SHK-R002",
+        cli, ledger, source, "cancellation-join-trap", cancel_join_trap_text, "1 / 0", "SHK-R002",
         cancel_join_trap_stdout,
     ))
 
@@ -358,11 +666,12 @@ def check_backends(cli, work):
         '  if n == 0 { 0 } else { 1 + count(n - 1) }\r\n'
         '}\r\n'
         'fn main() effects { Console } {\r\n'
+        '  println("式")\r\n'
         '  println(count(9990))\r\n'
         '}\r\n'
     )
     diff_cases.append(check_differential_pass(
-        cli, source, "call-depth-below-limit", depth_ok_text, b"9990\n",
+        cli, ledger, source, "call-depth-below-limit", depth_ok_text, "式\n9990\n".encode("utf-8"),
     ))
 
     depth_trap_text = (
@@ -375,9 +684,23 @@ def check_backends(cli, work):
         '}\r\n'
     )
     diff_cases.append(check_differential_trap(
-        cli, source, "call-depth-r005", depth_trap_text, "dive", "SHK-R005",
+        cli, ledger, source, "call-depth-r005", depth_trap_text, "dive", "SHK-R005",
         "式深\n".encode("utf-8"), context="fn dive(",
     ))
+
+    # 6. Pipeline routes (ADR 0262): registered Core cases must run on "core"; unwired programs must
+    # be refused as "unsupported"; and a forced legacy fallback must be caught with its input saved.
+    core_cases = check_core_cases(cli, work, artifacts, ledger)
+    check_core_unsupported(cli, work, ledger)
+    self_test = fallback_detection_self_test(cli, work)
+    pipeline_accounting = {
+        **ledger.report(),
+        "coreCases": core_cases,
+        "unsupportedProbes": len(ALL_TARGETS),
+        "fallbackDetection": self_test,
+    }
+    require(pipeline_accounting["totals"]["coreSucceeded"]
+            == sum(len(c["targets"]) for c in core_cases), "coreSucceeded must equal registered Core runs")
 
     trapping_cases = sum(1 for c in diff_cases if c["status"] != 0)
     passing_cases = len(diff_cases) - trapping_cases
@@ -389,17 +712,14 @@ def check_backends(cli, work):
         "expectedSha256": digest(expected),
         "observedSha256": results,
         "trapChecks": trapping_cases * len(ALL_TARGETS),
-        "jsModuleRunner": {
-            "oracleSha256": js_oracle_sha,
-            "bareImportSilent": True,
-            "trapChecks": 1,
-        },
+        "jsModuleRunner": js_modules.report(js_oracle_sha),
         "differentialChecks": {
             "passingCases": passing_cases,
             "trappingCases": trapping_cases,
             "totalRuns": len(diff_cases) * len(ALL_TARGETS),
             "cases": diff_cases,
         },
+        "pipelineAccounting": pipeline_accounting,
     }
 
 
@@ -650,11 +970,14 @@ def main():
     parser.add_argument("--development", type=Path)
     parser.add_argument("--backends-only", action="store_true",
                         help="Run only the 4-target differential backend oracle and diagnostic suite.")
+    parser.add_argument("--failure-artifacts", type=Path, default=DEFAULT_FAILURE_ARTIFACTS,
+                        help="Where a failing Core case leaves its minimal .shiki input (ADR 0262).")
     args = parser.parse_args()
     cli = args.cli.resolve()
+    artifacts = args.failure_artifacts.resolve()
     if args.backends_only:
         with tempfile.TemporaryDirectory() as tmp:
-            checks = check_backends(cli, Path(tmp))
+            checks = check_backends(cli, Path(tmp), artifacts)
         print(json.dumps({"schemaVersion": 1, "status": "passed", "oracle": checks}, indent=2, sort_keys=True))
         return
     if args.previous is None or args.development is None:
@@ -664,7 +987,7 @@ def main():
     require(comparison["compatible"] and comparison["edition"] == "2026", comparison)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        checks = check_backends(cli, work)
+        checks = check_backends(cli, work, artifacts)
         text_math = scalar_text(cli, work)
         fft = fourier(cli, work)
         linear = linear_systems(cli, work)

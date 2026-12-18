@@ -16,6 +16,7 @@ mod logic;
 #[cfg(not(target_family = "wasm"))]
 mod lsp;
 mod notebook;
+mod pipeline;
 #[cfg(target_family = "wasm")]
 mod playground;
 #[cfg(not(target_family = "wasm"))]
@@ -296,6 +297,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --w
        shiki build [file.shiki|directory] --target js --bindings typescript -o DIR
        shiki build [file.shiki|directory] [--target native] --bindings python|rust|csharp [-o FILE]
        shiki run [file.shiki|directory] [--target interpreter|wasm|native|gpu|js]
+       shiki <run|build> [file.shiki|directory] --pipeline auto|core|legacy
        shiki science [--seed N] [--target cpu|gpu] [--format json]
        shiki lint [file.shiki|directory] [--fix] [--format json]
        shiki doc [file.shiki|directory] [--format json]
@@ -511,6 +513,7 @@ fn command() -> ExitCode {
     let mut explain = false;
     let mut tests = testing::Options::default();
     let (mut target, mut bindings, mut output) = (None, None, None);
+    let mut pipeline_flag: Option<String> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             #[cfg(not(target_family = "wasm"))]
@@ -645,6 +648,18 @@ fn command() -> ExitCode {
                 };
                 proof.replay = Some(path);
             }
+            "--pipeline" if pipeline_flag.is_none() => match args.next() {
+                Some(value) if pipeline::Requested::VALUES.contains(&value.as_str()) => {
+                    pipeline_flag = Some(value)
+                }
+                value => {
+                    return invalid_value(
+                        "--pipeline",
+                        value.as_deref(),
+                        pipeline::Requested::VALUES,
+                    );
+                }
+            },
             "--target" if target.is_none() => {
                 let Some(t) = args.next() else { return usage() };
                 target = Some(t);
@@ -701,6 +716,17 @@ fn command() -> ExitCode {
             || !matches!(target.as_deref(), None | Some("interpreter")))
     {
         return usage_error("--stdin is only supported by shiki run on the interpreter target");
+    }
+    let routed_command = matches!(
+        positional.first().map(String::as_str),
+        Some("run" | "build")
+    );
+    if pipeline_flag.is_some() && !routed_command {
+        return usage_error("--pipeline is only supported by shiki run and shiki build");
+    }
+    // ADR 0262: the flag wins over SHIKI_PIPELINE; both default to auto.
+    if routed_command && let Err((option, value)) = pipeline::select(pipeline_flag.as_deref()) {
+        return invalid_value(option, Some(&value), pipeline::Requested::VALUES);
     }
     if bindings.is_some() && positional.first().is_none_or(|cmd| cmd != "build") {
         return usage_error("--bindings is only supported by shiki build");
@@ -1891,6 +1917,7 @@ const OPTIONS: &[&str] = &[
     "--emit-certificate",
     "--certificate",
     "--target",
+    "--pipeline",
     "--bindings",
     "--format",
     "--help",
@@ -2289,7 +2316,17 @@ fn execute(
             ));
         }
     }
+    // Before any side effect: --pipeline core refuses what the Core IR path
+    // cannot run yet instead of falling back silently (ADR 0262).
+    if matches!(cmd, "run" | "build") {
+        let routed = target.unwrap_or(if cmd == "run" { "interpreter" } else { "wasm" });
+        if let Err(d) = pipeline::gate(cmd, routed) {
+            let (path, source) = &sources[0];
+            return Ok(report(path, source, d, json));
+        }
+    }
     if cmd == "run" && target == Some("gpu") {
+        pipeline::enter_legacy(cmd, "gpu");
         #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
         {
             shiki_interpreter::gpu::with_device(|_| checked.run(&mut io::stdout().lock()))
@@ -2357,6 +2394,7 @@ fn execute(
         if cmd == "build"
             && (bindings.is_some() || matches!(target, Some("wit" | "component" | "browser")))
         {
+            pipeline::enter_legacy(cmd, target.unwrap_or("native"));
             return interop::build(
                 &program,
                 &checked,
@@ -2407,6 +2445,10 @@ fn execute(
     }
     match cmd {
         "run" | "profile" => {
+            if cmd == "run" {
+                // The legacy tree-walking evaluator (ADR 0262).
+                pipeline::enter_legacy(cmd, "interpreter");
+            }
             #[cfg(not(target_family = "wasm"))]
             let policy = match policy_file {
                 Some(p) => match shiki_interpreter::Policy::load(p) {

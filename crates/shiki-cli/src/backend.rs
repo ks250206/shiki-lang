@@ -547,6 +547,8 @@ pub fn compile(
     policy: Option<&str>,
     args: &[String],
 ) -> Fallible<u8> {
+    // The legacy Rust/WASI lowerer and native code generator (ADR 0262).
+    crate::pipeline::enter_legacy(if run { "run" } else { "build" }, target);
     let suffix = match target {
         "native" => std::env::consts::EXE_EXTENSION,
         "wasm" => "wasm",

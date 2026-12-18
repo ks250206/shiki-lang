@@ -63,14 +63,33 @@ test('published compatibility evidence matches the tested revision', () => {
   assert.equal(report.developmentMigration.previous, 'shiki 1.0.0-dev')
   assert.equal(report.developmentCompatibility.methodsChecked, 46)
   assert.equal(report.oracle.valuesPerTarget, 286)
-  assert.equal(report.oracle.trapChecks, 32)
+  assert.equal(report.oracle.trapChecks, 44)
   assert.deepEqual(report.oracle.targets, ['interpreter', 'native', 'wasm', 'js'])
   assert.equal(report.oracle.jsModuleRunner.oracleSha256, report.oracle.expectedSha256)
   assert.equal(report.oracle.jsModuleRunner.bareImportSilent, true)
   assert.equal(report.oracle.jsModuleRunner.trapChecks, 1)
+  assert.equal(report.oracle.jsModuleRunner.bareImports, 2)
+  assert.equal(report.oracle.jsModuleRunner.mainChecks, 2)
   assert.equal(report.oracle.differentialChecks.passingCases, 3)
-  assert.equal(report.oracle.differentialChecks.trappingCases, 8)
-  assert.equal(report.oracle.differentialChecks.totalRuns, 44)
+  assert.equal(report.oracle.differentialChecks.trappingCases, 11)
+  assert.equal(report.oracle.differentialChecks.totalRuns, 56)
+  // ADR 0262: every run's actual route is accounted per target, and only registered Core cases
+  // that ran on "core" count as coreSucceeded: never "unsupported" or "legacy_fallback".
+  const routes = report.oracle.pipelineAccounting
+  const buckets = ['coreSucceeded', 'autoCore', 'unsupported', 'legacySucceeded', 'legacyFallback']
+  assert.deepEqual(Object.keys(routes.targets).sort(), ['interpreter', 'js', 'native', 'wasm'])
+  for (const [target, row] of Object.entries(routes.targets)) {
+    assert.equal(buckets.reduce((sum, b) => sum + row[b], 0), row.runs, target)
+    assert.equal(row.unsupported, 1, target)
+    assert.equal(row.legacySucceeded, 1, target)
+  }
+  for (const b of [...buckets, 'runs']) {
+    assert.equal(routes.totals[b], Object.values(routes.targets).reduce((sum, row) => sum + row[b], 0), b)
+  }
+  assert.equal(routes.totals.coreSucceeded, routes.coreCases.reduce((sum, c) => sum + c.targets.length, 0))
+  assert.equal(routes.unsupportedProbes, 4)
+  assert.equal(routes.fallbackDetection.forcedRuns, 4)
+  assert.equal(routes.fallbackDetection.detected, 4)
   assert.equal(report.gradients.valuesPerTarget, 84)
   assert.equal(report.gradients.tolerance, 1e-11)
   assert.equal(report.linearSystems.valuesPerTarget, 32)

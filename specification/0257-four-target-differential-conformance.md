@@ -31,19 +31,21 @@ Previously, `scripts/conformance.py::check_backends` only compared three targets
    - **Short-circuit evaluation (`&&`, `||`, `??`, `if`/`else`)**:
      - `short-circuit-pass`: verifies left-to-right effect order and confirms unevaluated right-hand branches containing side effects and traps (`1 / 0`, `Int.MAX + 1`) are never executed.
      - `short-circuit-rhs-trap`: verifies LHS effect output before trapping in an evaluated RHS (`SHK-R002`) with exact RHS UTF-8 byte span.
+     - `short-circuit-or-rhs-trap` (`false || (1 / 0 == 0)`, `SHK-R002`), `short-circuit-coalesce-rhs-trap` (`none_int ?? (Int.MAX + 1)` with `let none_int: Option[Int] = None`, `SHK-R001`; the span covers the parenthesized operand), and `short-circuit-if-then-trap` (`if true { 1 / 0 } else { 0 }`, `SHK-R002`): every short-circuit form traps in its evaluated operand after the preceding effect, at the exact UTF-8 byte span.
    - **Contract violations (`SHK-R004`)**:
      - `contract-requires`: `requires x > 0` fails before body execution while unwinding caller `errdefer` and `defer` in LIFO order, pointing to the predicate's exact UTF-8 byte span.
      - `contract-ensures`: `ensures result > x` runs body effects and callee `defer` (skipping `errdefer` on normal body return) before failing with `SHK-R004` at the exact postcondition byte span.
    - **Async `Task` cancellation**:
-     - `cancellation-timeout-select`: verifies `Task.timeout` and `Channel`-synchronized `Task.select` cancel losing tasks deterministically, running `errdefer` and `defer` in LIFO order on cancelled tasks and only `defer` on winning tasks.
+     - `cancellation-timeout-select`: verifies `Task.timeout` (250 ms, so scheduler or GC jitter on a loaded runner cannot expire it before `start:式1` prints) and `Channel`-synchronized `Task.select` cancel losing tasks deterministically, running `errdefer` and `defer` in LIFO order on cancelled tasks and only `defer` on winning tasks.
      - `cancellation-join-trap`: verifies `Channel`-synchronized `Task.join` sibling cancellation when one sibling traps with `1 / 0`, checking argument-ordered effect output (`waiter` then `failer`), LIFO `errdefer`/`defer` cleanup on both tasks, exit status `1`, and `SHK-R002` reporting (not masked by internal cancellation `SHK-R009`) at the exact UTF-8 byte span.
    - **Call depth limit (`SHK-R005`)**:
      - Follows `CALL_DEPTH_LIMIT = 10_000` in `crates/shiki-interpreter/src/lib.rs` (shared by `interpreter`, `native`, WASI `wasm` per ADR 0153, and `js` worker per ADR 0177; `wasm32-unknown-unknown` browser/component targets retain `512` per ADR 0117).
-     - `call-depth-below-limit`: verifies recursion of depth `9,990` succeeds across all four targets.
+     - `call-depth-below-limit`: prints `"式"` and verifies recursion of depth `9,990` succeeds across all four targets.
      - `call-depth-r005`: verifies unbounded recursion prints its initial `"式深"` side effect and traps with `SHK-R005` at the function identifier's exact UTF-8 byte span across all four targets.
 
 4. **Report schema and local runner ergonomics**:
-   - Extend `conformance.json`'s `oracle` object with `targets`, `observedSha256.js`, `trapChecks` (`32` = 8 trap cases × 4 targets), `jsModuleRunner`, and `differentialChecks` (`passingCases: 3`, `trappingCases: 8`, `totalRuns: 44`), updating `docs/scripts/links.test.mjs` and `docs/src/Conformance.astro` in lockstep.
+   - Extend `conformance.json`'s `oracle` object with `targets`, `observedSha256.js`, `trapChecks` (`44` = 11 trap cases × 4 targets), `jsModuleRunner` (`bareImports`, `bareImportSilent`, `mainChecks`, `trapChecks`, all counted from the runs performed), and `differentialChecks` (`passingCases: 3`, `trappingCases: 11`, `totalRuns: 56`), updating `docs/scripts/links.test.mjs` and `docs/src/Conformance.astro` in lockstep. ADR 0262 adds `pipelineAccounting`.
+   - The JS module runner writes its own source, embeds the module URL with `json.dumps`, runs Node.js with `--no-warnings`, and parses exactly one diagnostic line.
    - Add `--backends-only` to `scripts/conformance.py` so developers and subsequent Phase 1b/1c PRs can run the 4-target differential suite directly without building pinned v0.9/v1.0 migration baselines.
 
 ## Consequences

@@ -289,6 +289,13 @@ pub fn compile(
     json: bool,
     package_name_hint: Option<&str>,
 ) -> Fallible<()> {
+    // The legacy JavaScript lowerer (ADR 0262).
+    let command = if matches!(mode, Mode::Run(..)) {
+        "run"
+    } else {
+        "build"
+    };
+    crate::pipeline::enter_legacy(command, "js");
     let mut module = lower::generate(program, checked)?;
     // `///` comments above an exported function become its JSDoc.
     for (i, span) in module.export_spans.iter().enumerate() {
