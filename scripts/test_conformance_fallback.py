@@ -93,16 +93,16 @@ class FallbackDetection(unittest.TestCase):
         self.assertEqual((row["legacyFallback"], row["legacySucceeded"], row["runs"]), (1, 1, 2))
 
     def test_registered_core_cases_run_on_core_and_match_legacy(self):
-        """ADR 0263: the interpreter's registered Phase 1b cases run on "core" under --pipeline
+        """ADR 0263: registered Core cases run on "core" under --pipeline
         core and auto, match --pipeline legacy byte for byte, and dump Core IR deterministically."""
         self.assertTrue(conformance.CORE_CONFORMANCE_CASES)
         ledger = conformance.RouteLedger()
         report = conformance.check_core_cases(CLI, self.work, self.artifacts, ledger)
-        runs = sum(len(c.targets) for c in conformance.CORE_CONFORMANCE_CASES)
-        row = ledger.report()["targets"]["interpreter"]
-        self.assertEqual((row["coreSucceeded"], row["autoCore"], row["legacySucceeded"]),
-                         (runs, runs, runs))
-        self.assertEqual(row["legacyFallback"] + row["unsupported"], 0)
+        for target, row in ledger.report()["targets"].items():
+            runs = sum(target in c.targets for c in conformance.CORE_CONFORMANCE_CASES)
+            self.assertEqual((row["coreSucceeded"], row["autoCore"], row["legacySucceeded"]),
+                             (runs, runs, runs))
+            self.assertEqual(row["legacyFallback"] + row["unsupported"], 0)
         for case in report:
             dump = (self.artifacts / f"{case['name']}.core").read_bytes()
             self.assertEqual(case["coreIrSha256"], conformance.digest(dump))

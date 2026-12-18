@@ -92,10 +92,12 @@ pub fn requested() -> Requested {
     *REQUESTED.get().unwrap_or(&Requested::Auto)
 }
 
-/// Whether the Core IR path can run `command` on `target`. Only
-/// `run --target interpreter` is wired, decided per program by [`interpreter`].
+/// Whether the Core IR path can run `command` on `target`. Each wired
+/// backend still checks the program with [`select_core`].
 fn core_support(command: &str, target: &str) -> Result<(), &'static str> {
-    if command == "run" && target == "interpreter" {
+    if command == "run" && target == "interpreter"
+        || matches!(command, "run" | "build") && target == "js"
+    {
         Ok(())
     } else {
         Err(CORE_NOT_WIRED)
@@ -140,41 +142,46 @@ pub fn interpreter(
     checked: &shiki_interpreter::Checked<'_>,
     policy: bool,
 ) -> Result<Option<shiki_interpreter::ir::CoreMain>, Diagnostic> {
+    select_core(command, "interpreter", || {
+        // A policy grants effects; Core does not enforce one (it performs only
+        // Console), so leave a policy's validation and use to the evaluator.
+        if policy {
+            Err(shiki_interpreter::Unsupported {
+                span: Span::default(),
+                feature: "policy",
+            })
+        } else {
+            shiki_interpreter::ir::prepare_main(checked)
+        }
+    })
+}
+
+/// Choose the route once, before the backend starts executing or writing.
+pub fn select_core<T>(
+    command: &str,
+    target: &str,
+    prepare: impl FnOnce() -> Result<T, shiki_interpreter::Unsupported>,
+) -> Result<Option<T>, Diagnostic> {
     let requested = requested();
     if requested == Requested::Legacy || requested == Requested::Core && forced_legacy() {
         return Ok(None);
     }
-    // A policy grants effects; Core does not enforce one (it performs only
-    // Console), so leave a policy's validation and use to the evaluator.
-    let prepared = if policy {
-        Err(shiki_interpreter::Unsupported {
-            span: Span::default(),
-            feature: "policy",
-        })
-    } else {
-        shiki_interpreter::ir::prepare_main(checked)
-    };
-    match prepared {
-        Ok(main) => {
-            record(command, "interpreter", "core", None);
-            Ok(Some(main))
+    match prepare() {
+        Ok(prepared) => {
+            record(command, target, "core", None);
+            Ok(Some(prepared))
         }
         Err(_) if requested == Requested::Auto => {
             let _ = FALLBACK.set(CORE_UNSUPPORTED);
             Ok(None)
         }
         Err(u) => {
-            record(
-                command,
-                "interpreter",
-                "unsupported",
-                Some(CORE_UNSUPPORTED),
-            );
+            record(command, target, "unsupported", Some(CORE_UNSUPPORTED));
             Err(Diagnostic::new(
                 "SHK-B001",
                 u.span,
                 format!(
-                    "--pipeline core does not support this program on the interpreter target yet \
+                    "--pipeline core does not support this program on the {target} target yet \
                      ({CORE_UNSUPPORTED}: {}); use --pipeline auto or --pipeline legacy",
                     u.feature
                 ),

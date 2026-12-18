@@ -167,7 +167,7 @@ CORE_CONFORMANCE_CASES = [
             '}\r\n'
         ),
         stdout=b"",
-        targets=["interpreter"],
+        targets=["interpreter", "js"],
     ),
     # The branch that is taken overflows: SHK-R001 at the original `a + b`, by UTF-8 byte offset
     # after a BOM, CRLF line ends and a Japanese comment.
@@ -183,10 +183,25 @@ CORE_CONFORMANCE_CASES = [
             '}\r\n'
         ),
         stdout=b"",
-        targets=["interpreter"],
+        targets=["interpreter", "js"],
         status=1,
         code="SHK-R001",
         needle="a + b",
+    ),
+    CoreCase(
+        name="phase1c-js-order",
+        text=(ROOT / "crates/shiki-cli/tests/fixtures/core-js-order.shiki").read_text(encoding="utf-8"),
+        stdout=b"1\n2\n1\n2\n7\nOk(10)\n8\n7\nErr(0)\n",
+        targets=["interpreter", "js"],
+    ),
+    CoreCase(
+        name="phase1c-js-ensures",
+        text=(ROOT / "crates/shiki-cli/tests/fixtures/core-js-ensures.shiki").read_text(encoding="utf-8"),
+        stdout=b"6\n3\n2\n",
+        targets=["interpreter", "js"],
+        status=1,
+        code="SHK-R004",
+        needle="result > x",
     ),
 ]
 

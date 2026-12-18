@@ -113,7 +113,7 @@ fn core_refuses_every_target_before_any_side_effect() {
         let d: Value = serde_json::from_str(&run.stderr).unwrap();
         assert_eq!(d["code"], "SHK-B001", "{target}: {d}");
         assert!(d["message"].as_str().unwrap().contains("--pipeline core"));
-        let reason = if target == "interpreter" {
+        let reason = if matches!(target, "interpreter" | "js") {
             "core_unsupported"
         } else {
             "core_pipeline_not_wired"

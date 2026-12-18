@@ -121,3 +121,7 @@ path = "tests/science.rs"
 [[test]]
 name = "webrtc"
 path = "tests/webrtc.rs"
+
+[[test]]
+name = "core_js"
+path = "tests/core_js.rs"

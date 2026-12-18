@@ -85,14 +85,17 @@ test('published compatibility evidence matches the tested revision', () => {
     assert.equal(buckets.reduce((sum, b) => sum + row[b], 0), row.runs, target)
     assert.equal(row.unsupported, 1, target)
     assert.equal(row.coreSucceeded, coreRuns(target), target)
-    assert.equal(row.autoCore, coreRuns(target), target)
+    // Ordinary oracle runs and builds can also select Core automatically.
+    const otherAutoCore = { interpreter: 10, js: 11, native: 0, wasm: 0 }
+    assert.equal(row.autoCore, coreRuns(target) + otherAutoCore[target], target)
     assert.equal(row.legacySucceeded, 1 + coreRuns(target), target)
   }
   assert.deepEqual(routes.coreCases.map(c => c.name),
-    ['phase1b-branch-guarded-add', 'phase1b-branch-selected-overflow'])
+    ['phase1b-branch-guarded-add', 'phase1b-branch-selected-overflow',
+      'phase1c-js-order', 'phase1c-js-ensures'])
   assert.ok(routes.targets.interpreter.coreSucceeded > 0)
   for (const c of routes.coreCases) {
-    assert.deepEqual(c.targets, ['interpreter'], c.name)
+    assert.deepEqual(c.targets, ['interpreter', 'js'], c.name)
     assert.match(c.coreIrSha256, /^[0-9a-f]{64}$/, c.name)
   }
   for (const b of [...buckets, 'runs']) {
