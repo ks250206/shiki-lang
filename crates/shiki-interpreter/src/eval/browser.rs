@@ -421,7 +421,12 @@ impl<'a> Vm<'a> {
         match stmt {
             Statement::Bind(p, _, value) => {
                 let v = self.suspend(value, env).await?;
-                assert!(matches_pattern(p, &v, env.last_mut().unwrap()));
+                assert!(matches_pattern(
+                    self.globals,
+                    p,
+                    &v,
+                    env.last_mut().unwrap()
+                ));
             }
             Statement::Let { name, value, .. } => {
                 let v = self.suspend(value, env).await?;
@@ -756,7 +761,7 @@ impl<'a> Vm<'a> {
                     let v = self.suspend(value, env).await?;
                     for arm in arms {
                         let mut bindings = ScopeFrame::new();
-                        if !matches_pattern(&arm.pattern, &v, &mut bindings) {
+                        if !matches_pattern(self.globals, &arm.pattern, &v, &mut bindings) {
                             continue;
                         }
                         env.push(bindings);
@@ -805,7 +810,7 @@ impl<'a> Vm<'a> {
                         while let Some(item) = cursor.next(self)? {
                             portable::checkpoint(span).await?;
                             let mut bindings = ScopeFrame::new();
-                            assert!(matches_pattern(pattern, &item, &mut bindings));
+                            assert!(matches_pattern(self.globals, pattern, &item, &mut bindings));
                             env.push(bindings);
                             self.contract(&spec.invariants, env, "invariant")?;
                             if let Some(m) = &spec.decreases {
