@@ -7,4 +7,6 @@ import Support from '../../../../Support.astro'
 
 This table is generated directly from `capabilities.json` and `specification/support.json` — the exact same data reported by `shiki doctor`.
 
+The experimental [two-stage typed IR (ADR 0258)](https://github.com/ks250206/shiki-lang/blob/main/specification/0258-two-stage-typed-ir.md) defines HIR for checked expressions and Core for explicit evaluation order. Tests construct branches and direct calls in both forms. Existing execution paths are unchanged.
+
 <Support lang="en" />

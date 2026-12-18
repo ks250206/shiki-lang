@@ -100,3 +100,7 @@ path = "tests/pde.rs"
 [[test]]
 name = "websocket"
 path = "tests/websocket.rs"
+
+[[test]]
+name = "ir"
+path = "tests/ir.rs"
