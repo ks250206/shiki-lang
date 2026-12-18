@@ -78,7 +78,7 @@ fn main() effects {{ Console }} {{
 }
 
 #[test]
-fn formatting() {
+fn program_and_formatting_corpus() {
     let mut paths = vec![];
     for folder in ["examples", "tests/conformance", "compiler"] {
         shiki_files(&root().join(folder), &mut paths);
@@ -108,7 +108,8 @@ fn formatting() {
                         r#"println("---492---")
 let program = parser.parse_syntax(s).unwrap()
 let tree = program.cst
-for line in ast.signatures(program) { println(line) }
+for line in ast.describe_program(program) { println(line) }
+
 for n in tree.nodes {
   match n.kind {
     "Type" | "TupleType" | "Pattern" | "OrPattern" | "Primary" | "Expression" | "Block" | "Statement" | "Program" => (),
@@ -131,83 +132,30 @@ match fmt.format_tree(s,tree) {
             .map(|job| job.join().unwrap())
             .collect::<String>()
     });
+    assert_eq!(actual.matches("---492---\n").count(), cases.len());
     let mut parts = actual.split("---492---\n").skip(1);
     let mut failures = vec![];
     for (i, s) in cases.iter().enumerate() {
         let name = paths.get(i);
         let expected = format_source(s).unwrap_or_else(|d| panic!("{name:?} {d:?}"));
         let program = parse_syntax(s).unwrap();
-        assert_eq!(
-            shape(&program),
-            shape(&parse_syntax(&expected).unwrap()),
-            "{name:?}"
-        );
+        assert_eq!(format_source(&expected).unwrap(), expected, "{name:?}");
+        let before = describe_program_without_spans(&program);
+        let after = describe_program_without_spans(&parse_syntax(&expected).unwrap());
+        if before != after {
+            let n = before
+                .lines()
+                .zip(after.lines())
+                .take_while(|(a, b)| a == b)
+                .count();
+            failures.push(format!(
+                "{name:?} AST at {n}: {:?} vs {:?}",
+                before.lines().nth(n),
+                after.lines().nth(n)
+            ));
+        }
         let (decls, got) = parts.next().unwrap().split_once("===source===\n").unwrap();
-        let mut cursor = 0;
-        let mut reference = String::new();
-        let mut ranges = Vec::new();
-        for child in &program.cst.children {
-            match child {
-                shiki_syntax::Element::Token(t) => cursor = t.span.end,
-                shiki_syntax::Element::Node(n) => {
-                    let start = cursor;
-                    cursor += n.text(s).len();
-                    if n.kind == "Function" {
-                        ranges.push(start..cursor);
-                    }
-                }
-            }
-        }
-        for f in &program.functions {
-            if !f.name.text.contains('$')
-                && (!ranges.iter().any(|r| r.contains(&f.name.span.start))
-                    || f.name.text.contains('@'))
-            {
-                continue;
-            }
-            let mut named = |kind: &str, n: &shiki_syntax::Name| {
-                reference.push_str(&format!(
-                    "{kind} {} {} {}\n",
-                    n.text, n.span.start, n.span.end
-                ));
-            };
-            named("fn", &f.name);
-            for g in &f.generics {
-                named(if g.constant { "const" } else { "generic" }, &g.name);
-            }
-            for i in &f.local_params {
-                reference.push_str(&format!("local {i}\n"));
-            }
-            reference.push_str(&format!(
-                "params {} async {}\n",
-                f.params.len(),
-                f.asynchronous
-            ));
-        }
-        for item in program.impls.iter().filter(|i| i.derived) {
-            let interface = item.interface.as_ref().unwrap();
-            reference.push_str(&format!(
-                "derive {} {} {}\n",
-                interface.text, interface.span.start, interface.span.end
-            ));
-            for m in &item.methods {
-                reference.push_str(&format!(
-                    "method {} {} {}\n",
-                    m.name.text, m.name.span.start, m.name.span.end
-                ));
-            }
-        }
-        cursor = 0;
-        for child in &program.cst.children {
-            match child {
-                shiki_syntax::Element::Token(t) => cursor = t.span.end,
-                shiki_syntax::Element::Node(n) => {
-                    let start = cursor;
-                    cursor += n.text(s).len();
-                    reference.push_str(&format!("{} {start} {cursor}\n", n.kind));
-                }
-            }
-        }
+        let reference = describe_program(&program, s) + &top_level_ranges(&program, s);
         if decls != reference {
             let first = decls
                 .lines()
@@ -231,6 +179,442 @@ match fmt.format_tree(s,tree) {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+fn effects(row: &shiki_syntax::EffectRow) -> String {
+    format!(
+        "{}|{}",
+        row.labels.iter().cloned().collect::<Vec<_>>().join(","),
+        row.tail.as_deref().unwrap_or("")
+    )
+}
+fn type_list(types: &[shiki_syntax::Type]) -> String {
+    format!(
+        "[{}]",
+        types.iter().map(type_text).collect::<Vec<_>>().join(",")
+    )
+}
+fn type_text(t: &shiki_syntax::Type) -> String {
+    use shiki_syntax::Type::*;
+    let named = |kind: &str, n: &shiki_syntax::Name| {
+        format!("{kind} {} {} {}", n.text, n.span.start, n.span.end)
+    };
+    match t {
+        Named(n, args) => format!("{}{}", named("type", n), type_list(args)),
+        Projection(n) => named("projection", n),
+        Const(v, s) => format!("nat {v} {} {}", s.start, s.end),
+        Tensor(dtype, dims, s) => format!(
+            "Tensor {dtype:?} Tensor {} {}{}",
+            s.start,
+            s.end,
+            type_list(dims)
+        ),
+        Numeric(n) => n.to_string(),
+        Function(params, result, row) => format!(
+            "fn {}{}->{}!{}",
+            row.async_callback,
+            type_list(params),
+            type_text(result),
+            effects(row)
+        ),
+        Dyn(bounds, _) => format!(
+            "dyn {}",
+            bounds
+                .iter()
+                .map(|n| named("bound", n))
+                .collect::<Vec<_>>()
+                .join("+")
+        ),
+    }
+}
+
+fn theorem_text(t: &shiki_syntax::Theorem) -> String {
+    use shiki_syntax::{Atom, Equality, ProofType};
+    fn sum(terms: &[Atom]) -> String {
+        terms
+            .iter()
+            .map(|term| match term {
+                Atom::Nat(n) => n.to_string(),
+                Atom::Var(n) => n.text.clone(),
+                Atom::Length(n) => format!("{} . len ( )", n.text),
+                Atom::Dimension(n, rows) => {
+                    format!("{} . {} ( )", n.text, if *rows { "rows" } else { "cols" })
+                }
+                Atom::Element(n, i) => format!("{} [ {} ]", n.text, i.text),
+                Atom::Cell(n, i, j) => format!("{} [ {} {} ]", n.text, i.text, j.text),
+            })
+            .collect::<Vec<_>>()
+            .join(" + ")
+    }
+    fn equality(eq: &Equality) -> String {
+        format!("{} == {}", sum(&eq.0), sum(&eq.1))
+    }
+    let mut words = vec![];
+    if !t.binders.is_empty() {
+        words.push("(".to_owned());
+        for (name, ty) in &t.binders {
+            words.push(format!("{} :", name.text));
+            words.push(match ty {
+                ProofType::Nat => "Nat".to_owned(),
+                ProofType::Matrix(r, c) => format!("Matrix [ Nat {} {} ]", sum(r), sum(c)),
+                ProofType::Vector(n) => format!("Vector [ Nat {} ]", sum(n)),
+                ProofType::Fin(n) => format!("Fin [ {} ]", sum(n)),
+                ProofType::Evidence(eq) => equality(eq),
+            });
+        }
+        words.push(")".to_owned());
+    }
+    words.push(format!(": {}", equality(&t.goal)));
+    if let Some(script) = &t.script {
+        words.push("by".to_owned());
+        for tactic in script {
+            words.push(tactic.op.text.clone());
+            if let Some(target) = &tactic.target {
+                words.push(target.text.clone());
+            }
+            if !tactic.args.is_empty() {
+                words.push("(".to_owned());
+                words.extend(tactic.args.iter().map(|a| a.text.clone()));
+                words.push(")".to_owned());
+            }
+        }
+    }
+    words.join(" ")
+}
+
+fn bound_lines(bounds: &[(shiki_syntax::Name, shiki_syntax::Name)]) -> String {
+    let mut out = String::new();
+    for (g, t) in bounds {
+        out.push_str(&format!(
+            "bound {} {} {} trait {} {} {}\n",
+            g.text, g.span.start, g.span.end, t.text, t.span.start, t.span.end
+        ));
+    }
+    out
+}
+
+fn generic_lines(params: &[shiki_syntax::TypeParam]) -> String {
+    let mut out = String::new();
+    for g in params {
+        let kind = if g.constant { "const" } else { "generic" };
+        out.push_str(&format!(
+            "{kind} {} {} {}\n",
+            g.name.text, g.name.span.start, g.name.span.end
+        ));
+    }
+    out
+}
+
+macro_rules! signature {
+    ($f:expr) => {{
+        let f = $f;
+        let mut reference = generic_lines(&f.generics);
+        for (i, (n, ty)) in f.params.iter().enumerate() {
+            reference.push_str(&format!(
+                "param {} {} {} {}\n",
+                n.text,
+                n.span.start,
+                n.span.end,
+                type_text(ty)
+            ));
+            if f.is_local_param(i) {
+                reference.push_str(&format!("local {i}\n"));
+            }
+        }
+        reference.push_str(&format!(
+            "params {} async {} -> {} !{}\n",
+            f.params.len(),
+            f.asynchronous,
+            f.result
+                .as_ref()
+                .map(type_text)
+                .unwrap_or_else(|| "-".into()),
+            effects(&f.effects)
+        ));
+        reference
+    }};
+}
+
+// Rust keeps the interpreted attributes in several different tables. Use
+// the lossless CST for spelling, argument order and spans. Pattern @ is
+// represented by PatKind::At rather than an attribute.
+fn attributes(cst: &shiki_syntax::Cst, source: &str, out: &mut String) {
+    use shiki_syntax::{Element, Kind};
+    fn collect(node: &shiki_syntax::Cst, out: &mut Vec<shiki_syntax::Token>) {
+        for child in &node.children {
+            match child {
+                Element::Node(n) if !matches!(n.kind, "Pattern" | "OrPattern") => collect(n, out),
+                Element::Token(t) if !matches!(t.kind, Kind::Trivia | Kind::Newline) => {
+                    out.push(*t)
+                }
+                _ => (),
+            }
+        }
+    }
+    let mut tokens = vec![];
+    collect(cst, &mut tokens);
+    let mut iter = tokens.into_iter().peekable();
+    while let Some(token) = iter.next() {
+        if token.text(source) != "@" {
+            continue;
+        }
+        let key = iter.next().unwrap();
+        out.push_str(&format!(
+            "attribute {} {} {}\n",
+            key.text(source),
+            key.span.start,
+            key.span.end
+        ));
+        if iter.next_if(|t| t.text(source) == "(").is_none() {
+            continue;
+        }
+        let mut level = 1;
+        for arg in iter.by_ref() {
+            let text = arg.text(source);
+            match text {
+                "(" => level += 1,
+                ")" => level -= 1,
+                "," => continue,
+                _ => (),
+            }
+            if level == 0 {
+                break;
+            }
+            out.push_str(&format!(
+                "argument {} {} {}\n",
+                literal::escape(text),
+                arg.span.start,
+                arg.span.end
+            ));
+        }
+    }
+}
+
+fn describe_program(program: &shiki_syntax::Program, source: &str) -> String {
+    let mut reference = String::new();
+    if let Some(path) = &program.module {
+        reference.push_str(&format!("module {path}\n"));
+    }
+    for (s, origin) in &program.synthetic {
+        reference.push_str(&format!(
+            "synthetic {} {} {} {}\n",
+            s.start, s.end, origin.start, origin.end
+        ));
+    }
+    fn named(reference: &mut String, kind: &str, n: &shiki_syntax::Name) {
+        reference.push_str(&format!(
+            "{kind} {} {} {}\n",
+            n.text, n.span.start, n.span.end
+        ));
+    }
+    attributes(&program.cst, source, &mut reference);
+    for item in &program.imports {
+        named(
+            &mut reference,
+            &format!("import {}", item.path),
+            &item.alias,
+        );
+        for n in &item.names {
+            named(&mut reference, "symbol", n);
+        }
+    }
+    for item in &program.aliases {
+        named(
+            &mut reference,
+            &format!("alias {}", type_text(&item.target)),
+            &item.name,
+        );
+        reference.push_str(&generic_lines(&item.generics));
+    }
+    for item in &program.structs {
+        named(&mut reference, "struct", &item.name);
+        reference.push_str(&generic_lines(&item.generics));
+        reference.push_str(&format!(
+            "struct-flags {} {}\n",
+            item.name.public, item.affine
+        ));
+        reference.push_str(&bound_lines(&item.bounds));
+        if let Some(layout) = &item.bitfield {
+            let endian = match layout.big_endian {
+                Some(true) => "Be",
+                Some(false) => "Le",
+                None => "",
+            };
+            reference.push_str(&format!(
+                "bitfield {:?}{endian} {}\n",
+                layout.backing, layout.msb0
+            ));
+            for slot in &layout.fields {
+                reference.push_str(&format!(
+                    "slot {} {} {}\n",
+                    slot.name, slot.width, slot.shift
+                ));
+            }
+        }
+        for (field, ty) in &item.fields {
+            named(
+                &mut reference,
+                &format!("field {} {}", field.public, type_text(ty)),
+                field,
+            );
+        }
+    }
+    for item in &program.enums {
+        named(&mut reference, "enum", &item.name);
+        reference.push_str(&generic_lines(&item.generics));
+        reference.push_str(&format!("enum-public {}\n", item.name.public));
+        for (v, args) in &item.variants {
+            named(&mut reference, &format!("variant {}", type_list(args)), v);
+        }
+    }
+    for item in &program.traits {
+        named(&mut reference, "trait", &item.name);
+        reference.push_str(&generic_lines(&item.generics));
+        for n in &item.supertraits {
+            named(&mut reference, "super", n);
+        }
+        for n in &item.associated {
+            named(&mut reference, "associated", n);
+        }
+        for m in &item.methods {
+            named(&mut reference, "prototype", &m.name);
+            reference.push_str(&signature!(m));
+        }
+        for m in &item.defaults {
+            named(&mut reference, "default", &m.name);
+            reference.push_str(&signature!(m));
+        }
+    }
+    for item in &program.operations {
+        named(&mut reference, "effect", &item.name);
+        reference.push_str(&signature!(item));
+    }
+    for item in &program.consts {
+        named(
+            &mut reference,
+            &format!("const {}", type_text(&item.ty)),
+            &item.name,
+        );
+    }
+    for item in &program.proofs {
+        named(
+            &mut reference,
+            &format!("proof {}", theorem_text(item)),
+            &item.name,
+        );
+    }
+    for (item, _) in &program.syntax.as_ref().unwrap().macros {
+        named(&mut reference, "macro", &item.name);
+        reference.push_str(&signature!(item));
+    }
+    for f in &program.functions {
+        named(&mut reference, "fn", &f.name);
+        reference.push_str(&signature!(f));
+    }
+    for item in &program.impls {
+        reference.push_str(&generic_lines(&item.generics));
+        named(&mut reference, "impl", &item.target);
+        if let Some(n) = &item.interface {
+            named(
+                &mut reference,
+                if item.derived { "derive" } else { "interface" },
+                n,
+            );
+        }
+        reference.push_str(&format!(
+            "interface-args {}\n",
+            type_list(&item.interface_args)
+        ));
+        reference.push_str(&bound_lines(&item.bounds));
+        for (key, ty) in &item.associated {
+            named(
+                &mut reference,
+                &format!("associated {}", type_text(ty)),
+                key,
+            );
+        }
+        for m in &item.methods {
+            reference.push_str(&format!(
+                "method {} {} {}\n",
+                m.name.text, m.name.span.start, m.name.span.end
+            ));
+            reference.push_str(&signature!(m));
+        }
+    }
+    let syntax = program.syntax.as_ref().unwrap();
+    for f in program
+        .functions
+        .iter()
+        .chain(program.impls.iter().flat_map(|i| &i.methods))
+        .chain(program.traits.iter().flat_map(|t| &t.defaults))
+    {
+        reference.push_str(&format!(
+            "body {} public {} ghost {} generator {} requires {} ensures {} decreases {}\n",
+            f.name.text,
+            f.name.public,
+            f.ghost,
+            f.generator,
+            f.requires.len(),
+            f.ensures.len(),
+            f.decreases.is_some()
+        ));
+        reference.push_str(&bound_lines(&f.bounds));
+        for eq in &f.equations {
+            let (g, t, k) = (&eq.param, &eq.interface, &eq.item);
+            reference.push_str(&format!(
+                "equation {} {} {} trait {} {} {} item {} {} {} {}\n",
+                g.text,
+                g.span.start,
+                g.span.end,
+                t.text,
+                t.span.start,
+                t.span.end,
+                k.text,
+                k.span.start,
+                k.span.end,
+                type_text(&eq.ty)
+            ));
+        }
+        for c in f.requires.iter().chain(&f.ensures).chain(&f.decreases) {
+            expression(c, &mut reference);
+        }
+        expression(&f.body, &mut reference);
+    }
+    let mut hooks = syntax
+        .macro_calls
+        .iter()
+        .map(|s| ("macro-call", s))
+        .chain(syntax.comptime_blocks.iter().map(|s| ("comptime", s)))
+        .collect::<Vec<_>>();
+    hooks.sort_by_key(|(_, s)| s.end);
+    for (kind, s) in hooks {
+        reference.push_str(&format!("{kind} {} {}\n", s.start, s.end));
+    }
+    for (m, e) in &syntax.macros {
+        reference.push_str(&format!("macro-body {}\n", m.name.text));
+        expression(e, &mut reference);
+    }
+    for (n, e) in &syntax.initializers {
+        reference.push_str(&format!("init {}\n", n.text));
+        expression(e, &mut reference);
+    }
+    reference
+}
+
+fn top_level_ranges(program: &shiki_syntax::Program, s: &str) -> String {
+    let mut reference = String::new();
+    let mut cursor = 0;
+    for child in &program.cst.children {
+        match child {
+            shiki_syntax::Element::Token(t) => cursor = t.span.end,
+            shiki_syntax::Element::Node(n) => {
+                let start = cursor;
+                cursor += n.text(s).len();
+                reference.push_str(&format!("{} {start} {cursor}\n", n.kind));
+            }
+        }
+    }
+    reference
+}
+
 fn dump(tree: &shiki_syntax::Cst, pos: &mut usize, out: &mut String) {
     use shiki_syntax::Element;
     let start = *pos;
@@ -249,6 +633,26 @@ fn dump(tree: &shiki_syntax::Cst, pos: &mut usize, out: &mut String) {
 #[test]
 fn syntax_and_recovery() {
     let mut cases = [
+        "fn f(){foo([1,2",
+        "fn f(){if x {let y = foo([1",
+        "fn f(){let x = ; let y = ; 2}\nfn g(){let z = ; 3}",
+        "fn f(x:) {}\nfn g(y:) {}\nfn ok(){}",
+        "fn f(){if x {let y = ; 2} else {let z = ; 3}}",
+        "fn f(){match x {A if => 1, B => 2}}",
+        "fn f(){match x {A 1, B => 2}}",
+        "impl X { fn f(x:) {} }\nfn ok(){}",
+        "trait T { fn f(x:) }\nfn ok(){}",
+        "impl X { bogus }\nfn ok(){}",
+        "trait T { bogus }\nfn ok(){}",
+        "fn f(x: Array[]) {}\nfn ok(){}",
+        "fn f(){let x: Array[Option[]] = y; 1}",
+        "fn f(){let x = fn(a:) {a}; 1}",
+        "fn f(){let Some(,) = x; 1}",
+        "fn f(){match x { Some(,) => 1 }}",
+        "fn f() requires x + {1}",
+        "fn f() ensures",
+        "fn f(){let x = [1, (2",
+        "fn f(){let x = ; 1}\nfn g(){foo([",
         "fn f(){comptime {x}}",
         "fn f(){x+=1; y}",
         "fn f(){a.b[0]=v}",
@@ -349,14 +753,134 @@ match fmt.format_source(s) {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+fn pattern(p: &shiki_syntax::Pattern, out: &mut String) {
+    use shiki_syntax::PatKind::*;
+    let tag = match &p.kind {
+        Wild => "Wild".into(),
+        Bind(n) => format!("Bind {}", n.text),
+        Lit(v) => format!("Lit {}", describe_literal(Ok(v.clone()))),
+        Variant(n, parts) => {
+            for part in parts {
+                pattern(part, out)
+            }
+            format!("Variant {} {}", n.text, parts.len())
+        }
+        Struct(n, fields, rest) => {
+            for (_, part) in fields {
+                pattern(part, out)
+            }
+            format!(
+                "Record {} {rest} [{}]",
+                n.text,
+                fields
+                    .iter()
+                    .map(|(k, _)| k.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        }
+        At(n, part) => {
+            pattern(part, out);
+            format!("At {}", n.text)
+        }
+        Or(parts) => {
+            for part in parts {
+                pattern(part, out)
+            }
+            format!("Or {}", parts.len())
+        }
+        Range(lo, hi, inclusive) => {
+            pattern(lo, out);
+            pattern(hi, out);
+            format!("Range {inclusive}")
+        }
+        Slice(before, mid, after) => {
+            for part in before {
+                pattern(part, out)
+            }
+            if let Some(mid) = mid {
+                pattern(mid, out)
+            }
+            for part in after {
+                pattern(part, out)
+            }
+            format!(
+                "Slice {}",
+                before.len() + usize::from(mid.is_some()) + after.len()
+            )
+        }
+        StrPrefix(text, part) => {
+            pattern(part, out);
+            format!("StrPrefix {}", literal::escape(text))
+        }
+    };
+    out.push_str(&format!("Pat {tag} {} {}\n", p.span.start, p.span.end));
+}
+
+fn statement(stmt: &shiki_syntax::Statement, out: &mut String) {
+    use shiki_syntax::{Place, Statement::*};
+    let tag = match stmt {
+        Let {
+            name,
+            mutable,
+            local,
+            annotation,
+            value,
+        } => {
+            if let Some(ty) = annotation {
+                out.push_str(&format!("annotation {}\n", type_text(ty)))
+            }
+            expression(value, out);
+            format!("Let {} {local} {mutable}", name.text)
+        }
+        Bind(p, annotation, value) => {
+            pattern(p, out);
+            if let Some(ty) = annotation {
+                out.push_str(&format!("annotation {}\n", type_text(ty)))
+            }
+            expression(value, out);
+            "Bind".into()
+        }
+        Assign(n, path, op, value) => {
+            out.push_str(&format!("Var {} {} {}\n", n.text, n.span.start, n.span.end));
+            for place in path {
+                match place {
+                    Place::Index(i) => {
+                        expression(i, out);
+                        out.push_str("place index\n")
+                    }
+                    Place::Field(n) => out.push_str(&format!("place field {}\n", n.text)),
+                }
+            }
+            expression(value, out);
+            format!("Assign {op}")
+        }
+        Assert(v) => {
+            expression(v, out);
+            "Assert".into()
+        }
+        Discard(v) => {
+            expression(v, out);
+            "Discard".into()
+        }
+    };
+    out.push_str(&format!("Stmt {tag}\n"));
+}
+
 fn expression(e: &shiki_syntax::Expr, out: &mut String) {
     use shiki_syntax::ExprKind::*;
     let tag = match &e.kind {
         Var(n) => format!("Var {}", n.text),
+        Lit(shiki_syntax::Literal::Unit) => "Lit unit".into(),
         Lit(v) => format!("Lit {}", describe_literal(Ok(v.clone()))),
-        Block(stmts, Some(tail)) if stmts.is_empty() => {
-            expression(tail, out);
-            "Block".into()
+        Block(stmts, tail) => {
+            for stmt in stmts {
+                statement(stmt, out)
+            }
+            if let Some(t) = tail {
+                expression(t, out)
+            }
+            format!("Block {}", stmts.len() + usize::from(tail.is_some()))
         }
         Binary(op, a, b) => {
             expression(a, out);
@@ -377,31 +901,174 @@ fn expression(e: &shiki_syntax::Expr, out: &mut String) {
             "Try".into()
         }
         Call(n, args) => {
-            for arg in args {
-                expression(arg, out);
+            for t in &n.type_args {
+                out.push_str(&format!("annotation {}\n", type_text(t)))
             }
-            format!("Call {}", n.name.text)
+            for arg in args {
+                expression(arg, out)
+            }
+            format!("Call {} {}", n.text, n.type_args.len() + args.len())
         }
         Method(a, n, args) => {
             expression(a, out);
             for arg in args {
-                expression(arg, out);
+                expression(arg, out)
             }
-            format!("Method {}", n.text)
+            format!("Method {} {}", n.text, 1 + args.len())
         }
         Field(a, n) => {
             expression(a, out);
             format!("Field {}", n.text)
         }
-        _ => panic!("unexpected expression {e:?}"),
+        Apply(a, args) => {
+            expression(a, out);
+            for arg in args {
+                expression(arg, out)
+            }
+            format!("Apply {}", 1 + args.len())
+        }
+        Array(items) => {
+            for item in items {
+                expression(item, out)
+            }
+            format!("Array {}", items.len())
+        }
+        If(c, y, n) => {
+            expression(c, out);
+            expression(y, out);
+            if let Some(n) = n {
+                expression(n, out)
+            }
+            format!("If {}", 2 + usize::from(n.is_some()))
+        }
+        Match(subject, arms) => {
+            expression(subject, out);
+            for arm in arms {
+                pattern(&arm.pattern, out);
+                if let Some(g) = &arm.guard {
+                    expression(g, out)
+                }
+                expression(&arm.body, out)
+            }
+            for arm in arms {
+                out.push_str(&format!(
+                    "arm {} {} {}\n",
+                    arm.guard.is_some(),
+                    arm.implicit,
+                    arm.let_else
+                ));
+            }
+            "Match".into()
+        }
+        While(c, spec, body) | For(_, c, spec, body) => {
+            if let For(p, ..) = &e.kind {
+                pattern(p, out)
+            }
+            expression(c, out);
+            for inv in &spec.invariants {
+                expression(inv, out)
+            }
+            if let Some(m) = &spec.decreases {
+                expression(m, out)
+            }
+            expression(body, out);
+            let kind = if matches!(e.kind, For(..)) {
+                "For"
+            } else {
+                "While"
+            };
+            format!(
+                "{kind} {:?} [{}] {} {}",
+                spec.form,
+                spec.label.as_ref().map_or("", |n| n.text.as_str()),
+                spec.invariants.len(),
+                spec.decreases.is_some()
+            )
+        }
+        Break(label, v) => {
+            if let Some(v) = v {
+                expression(v, out)
+            }
+            label
+                .as_ref()
+                .map_or_else(|| "Break".into(), |n| format!("Break {}", n.text))
+        }
+        Continue(label) => label
+            .as_ref()
+            .map_or_else(|| "Continue".into(), |n| format!("Continue {}", n.text)),
+        Return(v) => {
+            if let Some(v) = v {
+                expression(v, out)
+            }
+            format!("Return {}", usize::from(v.is_some()))
+        }
+        Closure(c) => {
+            for (_, t) in &c.params {
+                if let Some(t) = t {
+                    out.push_str(&format!("annotation {}\n", type_text(t)))
+                }
+            }
+            if let Some(t) = &c.result {
+                out.push_str(&format!("annotation {}\n", type_text(t)))
+            }
+            expression(&c.body, out);
+            for (n, _) in &c.params {
+                out.push_str(&format!(
+                    "closure-param {} {} {}\n",
+                    n.text, n.span.start, n.span.end
+                ));
+            }
+            format!(
+                "Closure {} {} !{}",
+                c.effects.async_callback,
+                c.from_use,
+                effects(&c.effects)
+            )
+        }
+        Struct(n, fields)
+        | Validated(n, fields)
+        | DefaultStruct(n, fields)
+        | Update(n, fields, _) => {
+            for (_, v) in fields {
+                expression(v, out)
+            }
+            if let Update(_, _, base) = &e.kind {
+                expression(base, out)
+            }
+            format!(
+                "Record {} [{}] {}",
+                n.text,
+                fields
+                    .iter()
+                    .map(|(k, _)| k.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                matches!(e.kind, Update(..))
+            )
+        }
+        Construct(ty, v, checked) => {
+            expression(v, out);
+            format!("Construct {ty} {checked}")
+        }
+        Quantifier(all, n, t, v) => {
+            expression(v, out);
+            format!("Quantifier {all} {} {}", n.text, type_text(t))
+        }
     };
     out.push_str(&format!("{tag} {} {}\n", e.span.start, e.span.end));
 }
-
 #[test]
 fn normalized_pratt_ast() {
     let mut sources = vec![];
     for term in [
+        "let x = 1; x + 2",
+        "if ready { a } else { b }",
+        "match x { Some(y) if y > 0 => y, _ => 0 }",
+        "for x in xs { f(x) }",
+        "while x { break }",
+        "fn(x: Int) -> Int { x + 1 }",
+        "[1, 2, 3]",
+        "foo[Int](x)",
         "a+b*c",
         "a-b-c",
         "a**b**c",
@@ -437,25 +1104,39 @@ for line in ast.expressions(parser.parse_syntax(s).unwrap()) { println(line) }"#
     assert!(parts.next().is_none());
 }
 
-// Compare expression traversal order and operators independently of offsets.
-fn shape(program: &shiki_syntax::Program) -> Vec<String> {
-    use shiki_syntax::ExprKind;
-    let mut out = vec![];
-    for f in program
-        .functions
-        .iter()
-        .chain(program.impls.iter().flat_map(|i| &i.methods))
-        .chain(program.traits.iter().flat_map(|t| &t.defaults))
-    {
-        f.body.any(&mut |e| {
-            out.push(match &e.kind {
-                ExprKind::Unary(op, _) => format!("unary {op}"),
-                ExprKind::Binary(op, _, _) => format!("binary {op}"),
-                ExprKind::Block(stmts, tail) => format!("block {} {}", stmts.len(), tail.is_some()),
-                kind => format!("{:?}", std::mem::discriminant(kind)),
-            });
-            false
-        });
+// Compare the entire syntax AST, including default and generated bodies,
+// pre-comptime inputs, attributes, and proofs. CST trivia and source maps
+// deliberately change when formatting. Pretty Debug puts Span fields on
+// separate lines, so replacing them never rewrites string literal contents.
+fn describe_program_without_spans(p: &shiki_syntax::Program) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for section in [
+        &p.module as &dyn std::fmt::Debug,
+        &p.imports,
+        &p.aliases,
+        &p.structs,
+        &p.enums,
+        &p.traits,
+        &p.templates,
+        &p.impls,
+        &p.functions,
+        &p.operations,
+        &p.proofs,
+        &p.consts,
+        &p.syntax,
+    ] {
+        let raw = format!("{section:#?}");
+        let mut lines = raw.lines();
+        while let Some(line) = lines.next() {
+            let line = line.trim_start();
+            writeln!(out, "{line}").unwrap();
+            if line.ends_with("Span {") {
+                for field in ["file: ", "start: ", "end: "] {
+                    assert!(lines.next().unwrap().trim_start().starts_with(field));
+                }
+            }
+        }
     }
     out
 }

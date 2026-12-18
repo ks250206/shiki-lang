@@ -2,6 +2,7 @@ module parser
 
 import ast
 import derive
+import layout
 import ast.{Tree, Node, Span, Name, TypeExpr, TypeKind, Effects, Visibility, Attribute, TypeParam, Param, Prototype, Function, Expr, ExprKind, Syntax, Statement, Pattern, Program}
 import lexer
 import lexer.{Kind, Token, Diagnostic, Lexed}
@@ -13,9 +14,17 @@ struct Input {
   w: Array[String],
   close: Array[Int],
   errors: Array[Diagnostic],
+  payloads: Map[String, String],
+  positional: Set[String],
+  statics: Set[String],
+  aliases: Set[String],
+  shared: Set[String],
   contextual_records: Set[String],
   operation_names: Set[String],
   const_names: Set[String],
+  units: Set[String],
+  owner: String,
+  breaks: Map[Int, Int],
 }
 
 fn error(t: Token, message: String) -> Diagnostic {
@@ -35,10 +44,13 @@ fn prepare(l: Lexed) -> Input {
   let mut stack: Array[Int] = []
   let mut errors = l.diagnostics
   let mut mismatch = false
+  let mut breaks: Map[Int, Int] = Map.new()
   for t in l.tokens {
     if t.kind == Kind.Trivia { continue }
     let n = stack.len()
-    if t.kind == Kind.Newline && n > 0 && w[stack[n - 1]] != "{" { continue }
+    if t.kind == Kind.Newline && n > 0 && w[stack[n - 1]] != "{" { breaks = breaks.insert(ts.len(), t.end)
+      continue
+    }
     let s = if t.kind == Kind.Newline { "\n" } else { lexer.text(l.source, t) }
     let i = ts.len()
     ts = ts.push(t)
@@ -70,12 +82,53 @@ fn prepare(l: Lexed) -> Input {
     }
     errors = errors.push(error(ts[ts.len() - 1], format("unclosed '{}' opened at {}:{}", w[j], line, col)))
   }
+  let mut payloads: Map[String, String] = Map.new()
+  let mut units: Set[String] = Set.new()
+  let mut positional: Set[String] = Set.new()
+  let mut statics: Set[String] = Set.new()
+  let mut aliases: Set[String] = Set.new()
   let mut contextual_records: Set[String] = Set.new()
   let mut operation_names: Set[String] = Set.new()
   let mut const_names: Set[String] = Set.new()
   let mut level = 0
   for i in 0..<w.len() - 1 {
     let word = w[i]
+    if level == 0 && word == "enum" && i + 2 < w.len() {
+      let open = if w[i + 2] == "[" { close[i + 2] + 1 } else { i + 2 }
+      if open < w.len() && w[open] == "{" {
+        let mut j = open + 1
+        while j + 1 < close[open] {
+          if ts[j].kind == Kind.Ident && w[j + 1] == "{" { payloads = payloads.insert(w[j], w[i + 1]) }
+          j = close[j] + 1
+        }
+      }
+    }
+    if level == 0 && word == "struct" && i + 2 < w.len() {
+      let j = if w[i + 2] == "[" { close[i + 2] + 1 } else { i + 2 }
+      if j < w.len() && sep(w[j]) && j == i + 2 { units = units.insert(w[i + 1]) }
+      if j < w.len() && w[j] == "(" { positional = positional.insert(w[i + 1]) }
+    }
+    if level == 0 && word == "impl" {
+      let owner = if w[i + 1] == "[" { close[i + 1] + 1 } else { i + 1 }
+      if owner + 1 < w.len() {
+        let open = if w[owner + 1] == "[" { close[owner + 1] + 1 } else { owner + 1 }
+        if open < w.len() && w[open] == "{" {
+          let mut j = open + 1
+          while j + 3 < close[open] {
+            if w[j] == "fn" {
+              let args = if w[j + 2] == "[" { close[j + 2] + 1 } else { j + 2 }
+              if args + 1 < w.len() && w[args + 1] != "self" { statics = statics.insert(w[owner] + "@" + w[j + 1]) }
+            }
+            j = close[j] + 1
+          }
+        }
+      }
+    }
+    if level == 0 && word == "import" {
+      let mut j = i + 1
+      while j + 2 < w.len() && (w[j + 1] == "." || w[j + 1] == "as") && ts[j + 2].kind == Kind.Ident { j += 2 }
+      if j + 1 < w.len() && w[j + 1] != "." { aliases = aliases.insert(w[j]) }
+    }
     if word == "effect" && ts[i + 1].kind == Kind.Ident { operation_names = operation_names.insert(w[i + 1]) }
     if word == "const" && level == 0 {
       let mut j = i + 1
@@ -93,7 +146,7 @@ fn prepare(l: Lexed) -> Input {
     if opening(word) { level += 1 }
     else if level > 0 && (word == "}" || word == ")" || word == "]") { level -= 1 }
   }
-  Input { ts, w, close, errors, contextual_records, operation_names, const_names }
+  Input { ts, w, close, errors, payloads, positional, statics, aliases, shared: Set.new(), contextual_records, operation_names, const_names, units, owner: "", breaks }
 }
 
 fn node(p: Input, kind: String, a: Int, b: Int) -> Node {
@@ -150,6 +203,11 @@ fn arguments(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
     let r = expr(p, i, b, 1, depth + 1)
     nodes = nodes.concat(r.nodes)
     i = r.pos
+    if i == b && !r.nodes.is_empty() && p.breaks.contains_key(i) {
+      let last = nodes.len() - 1
+      if nodes[last].tag == "Block" && last > 0 { nodes[last - 1] = Node { span_end: p.breaks.get(i).unwrap(), ..nodes[last - 1] } }
+      nodes[last] = Node { span_end: p.breaks.get(i).unwrap(), ..nodes[last] }
+    }
   }
   nodes
 }
@@ -187,6 +245,14 @@ fn pattern(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
   if depth >= 96 || a >= b {
     return nodes
   }
+  if p.w[a] == "(" && p.close[a] == b - 1 && until(p, a + 1, b - 1, [","]) == b - 1 && a + 2 < b {
+    let mut group = pattern(p, a + 1, b - 1, depth + 1)
+    if !group.is_empty() {
+      let last = group.len() - 1
+      group[last] = Node { start: p.ts[a].start, span_end: p.ts[b - 1].end, end: p.ts[b].start, ..group[last] }
+    }
+    return group
+  }
   let mut from = a
   let mut i = a
   while i < b {
@@ -213,6 +279,8 @@ fn pattern(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
         }
         if !record || field > 0 && p.w[field - 1] == ":" {
           nodes = nodes.concat(pattern(p, field, i, depth + 1))
+        } else if field + 1 == i && p.ts[field].kind == Kind.Ident {
+          nodes = nodes.push(tagged(p, "Shorthand", field, i, "Bind"))
         }
       }
       i = stop + 1
@@ -240,8 +308,11 @@ fn arms(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
       i = guard.pos
     }
     if i >= b || p.w[i] != "=>" { break }
-    let body = expr(p, nl(p, i + 1), b, 1, depth + 1)
+    let head = nl(p, i + 1)
+    let yielding = head + 1 < b && p.w[head] == "yield" && p.w[head + 1] != "(" && !sep(p.w[head + 1])
+    let body = expr(p, if yielding { head + 1 } else { head }, b, 1, depth + 1)
     nodes = nodes.concat(body.nodes)
+    if yielding { nodes = nodes.push(tagged(p, "Shorthand", head, body.pos, "ArmYield")) }
     i = body.pos
   }
   nodes
@@ -267,28 +338,78 @@ fn type_nodes(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
 }
 
 fn expr(p: Input, a: Int, b: Int, min: Int, depth: Int) -> Parsed {
+  pratt(p, a, b, min, depth, true)
+}
+
+fn clauses(p: Input, a: Int, b: Int, depth: Int) -> Parsed {
+  let mut nodes: Array[Node] = []
+  let mut i = nl(p, a)
+  while i < b && (p.w[i] == "invariant" || p.w[i] == "decreases") {
+    let clause = pratt(p, nl(p, i + 1), b, 1, depth + 1, false)
+    nodes = nodes.concat(clause.nodes)
+    i = clause.pos
+    while i < b && sep(p.w[i]) { i += 1 }
+  }
+  Parsed { nodes, pos: i }
+}
+
+fn pratt(p: Input, a: Int, b: Int, min: Int, depth: Int, records: Bool) -> Parsed {
   let mut nodes: Array[Node] = []
   if a >= b || depth >= 96 {
     return Parsed { nodes, pos: b }
+  }
+  if p.ts[a].kind == Kind.Label && a + 2 < b && p.w[a + 1] == ":" {
+    let nested = pratt(p, a + 2, b, min, depth + 1, records)
+    if nested.nodes.is_empty() {
+      return nested
+    }
+    let mut labeled = nested.nodes
+    let last = labeled.len() - 1
+    labeled[last] = Node { start: p.ts[a].start, ..labeled[last] }
+    return Parsed { nodes: labeled, pos: nested.pos }
   }
   let w = p.w[a]
   let mut i = a + 1
   let params = if w == "async" && i < b && p.w[i] == "fn" { i + 1 } else { i }
   let mut special = ""
-  if p.contextual_records.contains(w) && i < b && p.w[i] == "{" && nl(p, i + 1) == p.close[i] {
+  if (w == "forall" || w == "exists") && a + 4 < b && p.w[a + 2] == ":" {
+    let split = until(p, a + 3, b, ["::", ":"])
+    if split < b {
+      let body = pratt(p, if p.w[split] == "::" { split + 1 } else { split + 2 }, b, 1, depth + 1, records)
+      nodes = body.nodes
+      i = body.pos
+      special = "Quantifier"
+    }
+  } else if (w == "Quantity" || w == "Tensor") && i < b && p.w[i] == "[" && p.close[i] > i && p.close[i] + 1 < b && (p.w[p.close[i] + 1] == "(" || p.w[p.close[i] + 1] == "." && p.close[i] + 3 < b && p.w[p.close[i] + 2].starts_with("from_")) {
+    let end = p.close[i]
+    let args = if p.w[end + 1] == "." { end + 3 } else { end + 1 }
+    if p.w[args] == "(" && p.close[args] > args && p.close[args] < b {
+      nodes = arguments(p, args + 1, p.close[args], depth)
+      i = p.close[args] + 1
+      special = "Construct"
+    }
+  } else if p.contextual_records.contains(w) && i < b && p.w[i] == "{" && nl(p, i + 1) == p.close[i] {
     special = "Record"
     i = p.close[i] + 1
   } else if (w == "loop" || w == "comptime") && i < b && p.w[i] == "{" && p.close[i] > i {
     nodes = block(p, i, p.close[i], depth + 1).nodes
     special = if w == "loop" { "Loop" } else { "Comptime" }
     i = p.close[i] + 1
+  } else if w == "break" || w == "return" || w == "continue" {
+    if w != "return" && i < b && p.ts[i].kind == Kind.Label { i += 1 }
+    if w != "continue" && i < b && !sep(p.w[i]) && ![")", "]", "}"].contains(p.w[i]) {
+      let rhs = expr(p, i, b, 1, depth + 1)
+      nodes = rhs.nodes
+      i = rhs.pos
+    }
   } else if w == "for" {
-    let split = until(p, i, b, ["in", "{", "\n"])
+    let split = until(p, i, b, ["in", "\n"])
     if split < b && p.w[split] == "in" {
       nodes = pattern(p, i, split, depth + 1)
-      let seq = expr(p, split + 1, b, 1, depth + 1)
-      nodes = nodes.concat(seq.nodes)
-      i = nl(p, seq.pos)
+      let seq = pratt(p, split + 1, b, 1, depth + 1, false)
+      let spec = clauses(p, seq.pos, b, depth)
+      nodes = nodes.concat(seq.nodes).concat(spec.nodes)
+      i = spec.pos
       if i < b && p.w[i] == "{" && p.close[i] > i {
         nodes = nodes.concat(block(p, i, p.close[i], depth + 1).nodes)
         i = p.close[i] + 1
@@ -309,6 +430,8 @@ fn expr(p: Input, a: Int, b: Int, min: Int, depth: Int) -> Parsed {
     if i + 1 < b && p.w[i] == "->" {
       let t = i + 1
       i = p.close[t] + 1
+      if i + 1 < b && p.w[i] == "." { i += 2 }
+      if p.w[t] == "fn" && p.w[i] == "(" && p.close[i] + 2 < b { i = p.close[i] + 3 }
       if p.w[i] == "[" { i = p.close[i] + 1 }
       nodes = nodes.concat(type_nodes(p, t, i, 0))
     }
@@ -319,11 +442,46 @@ fn expr(p: Input, a: Int, b: Int, min: Int, depth: Int) -> Parsed {
       i = p.close[i] + 1
     }
   } else if (w == "match" || w == "if" || w == "while") && i < b {
-    let cond = expr(p, i, b, 1, depth + 1)
-    let open = nl(p, cond.pos)
+    let mut limit = i
+    while limit < b && p.w[limit] != "{" && p.w[limit] != "\n" {
+      if p.w[limit] == "&&" && limit + 1 < b && p.w[limit + 1] == "let" { break }
+      limit = p.close[limit] + 1
+    }
+    let chain = w != "match" && limit + 1 < b && p.w[limit] == "&&" && p.w[limit + 1] == "let"
+    let first_end = if chain { limit } else { b }
+    let binding = w != "match" && p.w[i] == "let"
+    if binding {
+      let eq = until(p, i + 1, b, ["="])
+      if eq < b {
+        nodes = pattern(p, i + 1, eq, depth + 1)
+        i = eq + 1
+      }
+    }
+    let mut cond = pratt(p, i, first_end, if binding { 6 } else { 1 }, depth + 1, false)
+    if binding && cond.pos < first_end && p.w[cond.pos] == "&&" {
+      let guard = pratt(p, cond.pos + 1, first_end, 1, depth + 1, false)
+      cond = Parsed { nodes: cond.nodes.concat(guard.nodes), pos: guard.pos }
+    }
+    if chain {
+      special = if w == "if" { "IfChain" } else { "WhileChain" }
+      while cond.pos + 1 < b && p.w[cond.pos] == "&&" && p.w[cond.pos + 1] == "let" {
+        let start = cond.pos + 2
+        let eq = until(p, start, b, ["="])
+        if eq >= b { break }
+        let pat = pattern(p, start, eq, depth + 1)
+        let val = pratt(p, eq + 1, b, 6, depth + 1, false)
+        cond = Parsed { nodes: cond.nodes.concat(pat).concat(val.nodes), pos: val.pos }
+        if cond.pos + 1 < b && p.w[cond.pos] == "&&" && p.w[cond.pos + 1] != "let" {
+          let guard = pratt(p, cond.pos + 1, b, 6, depth + 1, false)
+          cond = Parsed { nodes: cond.nodes.concat(guard.nodes), pos: guard.pos }
+        }
+      }
+    }
+    let spec = clauses(p, cond.pos, b, depth)
+    let open = spec.pos
     if open < b && p.w[open] == "{" && p.close[open] > open && p.close[open] < b {
       let stop = p.close[open]
-      nodes = cond.nodes
+      nodes = nodes.concat(cond.nodes).concat(spec.nodes)
       if w == "match" { nodes = nodes.concat(arms(p, open + 1, stop, depth + 1)) }
       else { nodes = nodes.concat(block(p, open, stop, depth + 1).nodes) }
       i = stop + 1
@@ -344,17 +502,26 @@ fn expr(p: Input, a: Int, b: Int, min: Int, depth: Int) -> Parsed {
     if w == "{" { nodes = block(p, a, i - 1, depth + 1).nodes }
     else { nodes = arguments(p, a + 1, i - 1, depth) }
   } else if w == "-" && i < b && p.ts[i].kind == Kind.Int && power(p.w[i + 1]) != 15 { i += 1 }
-  else if (w == "-" || w == "!" || w == "~" || w == "await" || w == "return") && i < b {
-    let rhs = expr(p, i, b, if w == "return" { 1 } else { 15 }, depth + 1)
+  else if (w == "-" || w == "!" || w == "~" || w == "await") && i < b {
+    let rhs = expr(p, i, b, 15, depth + 1)
     nodes = rhs.nodes
     i = rhs.pos
   }
-  if i == a + 1 && p.ts[a].kind == Kind.Ident && i < b && !lexer.is_reserved(w) {
+  if w == "." && i < b && p.ts[i].kind == Kind.Ident {
+    i += 1
+    special = if i < b && p.w[i] == "(" { "Call " + p.w[a + 1] } else { "Implicit" }
+  }
+  if (i == a + 1 && p.ts[a].kind == Kind.Ident && !lexer.is_reserved(w) || special == "Implicit") && i < b {
+    let path = qualified(p, a, b)
+    let after = index(p, path.span.end)
+    if after > i && after < b && (records && p.w[after] == "{" || p.w[after] == "!" || p.w[after] == "[" && p.close[after] + 1 < b && p.w[p.close[after] + 1] == "(") { i = after }
+    if records && p.w[i] == "[" && p.close[i] + 1 < b && p.w[p.close[i] + 1] == "{" && w.get(0).unwrap().is_uppercase() { i = p.close[i] + 1 }
     if p.w[i] == "!" && i + 1 < b && p.w[i + 1] == "(" {
       special = "MacroCall"
       i += 1
-    } else if p.w[i] == "[" && p.close[i] > i && p.close[i] + 1 < b && p.w[p.close[i] + 1] == "(" {
+    } else if p.w[i] == "[" && p.close[i] > i && p.close[i] + 1 < b && p.w[p.close[i] + 1] == "(" && (p.ts[i + 1].kind != Kind.Int || until(p, i + 1, p.close[i], [","]) < p.close[i]) {
       let stop = p.close[i]
+      special = "Call " + path.text
       i += 1
       while i < stop {
         let end = until(p, i, stop, [","])
@@ -362,14 +529,15 @@ fn expr(p: Input, a: Int, b: Int, min: Int, depth: Int) -> Parsed {
         i = end + 1
       }
       i = stop + 1
-    } else if p.w[i] == "{" && p.close[i] > i && p.close[i] < b {
+    } else if records && p.w[i] == "{" && p.close[i] > i && p.close[i] < b {
       let stop = p.close[i]
       let first = nl(p, i + 1)
-      if first + 1 < stop && p.w[first + 1] == ":" {
+      if first + 1 < stop && p.w[first + 1] == ":" || p.w[i - 1].get(0).unwrap().is_uppercase() && (first == stop || first + 1 == stop || first < stop && (p.w[first + 1] == "," || p.w[first] == "..")) {
         special = "Record"
         i = first
         while i < stop {
           let end = until(p, i, stop, [",", "\n", ";"])
+          if i + 1 == end && p.ts[i].kind == Kind.Ident { nodes = nodes.push(tagged(p, "Shorthand", i, end, "Var " + p.w[i])) }
           if i + 2 < end && p.w[i + 1] == ":" { nodes = nodes.concat(expr(p, i + 2, end, 1, depth + 1).nodes) }
           else if i + 1 < end && p.w[i] == ".." { nodes = nodes.concat(expr(p, i + 1, end, 1, depth + 1).nodes) }
           i = end + 1
@@ -378,7 +546,7 @@ fn expr(p: Input, a: Int, b: Int, min: Int, depth: Int) -> Parsed {
       }
     }
   }
-  if (i == a + 1 || special == "MacroCall" || p.w[a + 1] == "[") && p.ts[a].kind == Kind.Ident && i < b && p.w[i] == "(" && p.close[i] > i && p.close[i] < b {
+  if (i == a + 1 || special == "MacroCall" || special.starts_with("Call ") || p.w[a + 1] == "[") && (p.ts[a].kind == Kind.Ident || w == ".") && i < b && p.w[i] == "(" && p.close[i] > i && p.close[i] < b {
     nodes = nodes.concat(arguments(p, i + 1, p.close[i], depth))
     i = p.close[i] + 1
   }
@@ -396,6 +564,7 @@ fn expr(p: Input, a: Int, b: Int, min: Int, depth: Int) -> Parsed {
     "while" => "While",
     "if" => "If",
     "true" | "false" => "Lit",
+    "(" if i == a + 2 => "Unit",
     "(" => "",
     "{" => "Block",
     "[" => "Array",
@@ -407,6 +576,11 @@ fn expr(p: Input, a: Int, b: Int, min: Int, depth: Int) -> Parsed {
   while i < b {
     if p.w[i] == "\n" && nl(p, i) < b && p.w[nl(p, i)] == "." { i = nl(p, i) }
     let op = p.w[i]
+    if op == "." && p.breaks.contains_key(i) && !nodes.is_empty() {
+      let last = nodes.len() - 1
+      nodes[last] = Node { span_end: p.breaks.get(i).unwrap(), ..nodes[last] }
+    }
+    if op == "?" && min == 15 && a > 0 && p.w[a - 1] == "await" { break }
     let co = op == "?" && coalesce(p, i, b)
     let prec = if co { 3 } else { power(op) }
     if prec < min { break }
@@ -430,7 +604,14 @@ fn expr(p: Input, a: Int, b: Int, min: Int, depth: Int) -> Parsed {
       i = p.close[i] + 1
     } else if op == "." && i + 1 < b {
       i += 2
-      if i < b && p.w[i] == "(" && p.close[i] > i && p.close[i] < b {
+      if i < b && p.w[i] == "[" && p.close[i] > i && p.close[i] + 1 < b && p.w[p.close[i] + 1] == "(" && ["parse", "into", "try_into"].contains(p.w[i - 1]) {
+        tag = "Intrinsic " + p.w[i - 1]
+        let end = p.close[i]
+        nodes = nodes.concat(type_nodes(p, i + 1, end, 0))
+        i = end + 1
+        nodes = nodes.concat(arguments(p, i + 1, p.close[i], depth))
+        i = p.close[i] + 1
+      } else if i < b && p.w[i] == "(" && p.close[i] > i && p.close[i] < b {
         tag = "Method " + p.w[i - 1]
         nodes = nodes.concat(arguments(p, i + 1, p.close[i], depth))
         i = p.close[i] + 1
@@ -438,8 +619,8 @@ fn expr(p: Input, a: Int, b: Int, min: Int, depth: Int) -> Parsed {
     }
     else if op == "?" && !co { i += 1 }
     else {
-      let right = if op == "**" || op == "==>" || co { prec } else { prec + 1 }
-      let rhs = expr(p, nl(p, if co { i + 2 } else { i + 1 }), b, right, depth + 1)
+      let right = if op == "in" { 3 } else if op == "**" || op == "==>" || co { prec } else { prec + 1 }
+      let rhs = pratt(p, nl(p, if co { i + 2 } else { i + 1 }), b, right, depth + 1, records)
       nodes = nodes.concat(rhs.nodes)
       i = rhs.pos
     }
@@ -457,6 +638,50 @@ fn assignment(w: String) -> Bool {
 
 struct Region { pos: Int, nodes: Array[Node], errors: Array[Diagnostic] }
 
+fn type_issue(p: Input, a: Int, b: Int) -> Option[Diagnostic] {
+  for i in a..<b {
+    if p.w[i] == "[" && p.w[i + 1] == "]" {
+      return Some(error(p.ts[i + 1], "expected type argument"))
+    }
+  }
+  None
+}
+
+fn pattern_issue(p: Input, a: Int, b: Int) -> Option[Diagnostic] {
+  for i in a..<b {
+    if p.w[i] == "(" && p.w[i + 1] == "," {
+      return Some(error(p.ts[i + 1], "expected identifier"))
+    }
+  }
+  None
+}
+
+fn member_issue(p: Input, open: Int, stop: Int) -> Option[Diagnostic] {
+  let mut i = prefix(p, open + 1, stop).next
+  while i < stop {
+    if p.w[i] != "fn" && p.w[i] != "type" {
+      return Some(error(p.ts[i], "expected 'fn'"))
+    }
+    if p.w[i] == "fn" {
+      let params = until(p, i + 1, stop, ["(", "{", "\n"])
+      if p.w[params] != "(" {
+        return Some(error(p.ts[params], "expected '('"))
+      }
+      for j in params + 1..<p.close[params] {
+        if p.w[j] == ":" && (p.w[j + 1] == "," || p.w[j + 1] == ")") {
+          return Some(error(p.ts[j + 1], "expected identifier"))
+        }
+      }
+      let issue = type_issue(p, params + 1, p.close[params])
+      if issue != None {
+        return issue
+      }
+    }
+    i = until(p, i + 1, stop, ["fn", "type"])
+  }
+  None
+}
+
 fn block(p: Input, a: Int, b: Int, depth: Int) -> Region {
   let mut nodes: Array[Node] = []
   let mut errors: Array[Diagnostic] = []
@@ -466,10 +691,30 @@ fn block(p: Input, a: Int, b: Int, depth: Int) -> Region {
       i += 1
       continue
     }
+    let local_fn = if p.w[i] == "async" { i + 1 } else { i }
+    if local_fn + 1 < b && p.w[local_fn] == "fn" && p.ts[local_fn + 1].kind == Kind.Ident {
+      i = until(p, local_fn + 2, b, ["{"])
+      if i < b && p.w[i - 1] == "effects" { i = until(p, p.close[i] + 1, b, ["{"]) }
+      i = p.close[i] + 1
+      continue
+    }
+    if p.w[i] == "const" && i + 2 < b && p.w[i + 2] == ":" {
+      i = until(p, i + 3, b, ["\n", ";"]) + 1
+      continue
+    }
     let start = i
     let mut issue: Option[Diagnostic] = None
     for d in p.errors {
       if d.message == "syntax nesting limit exceeded" && d.start >= p.ts[i].start && d.start < p.ts[p.close[i]].start { issue = Some(d) }
+    }
+    if p.w[i] == "use" {
+      let arrow = until(p, i + 1, b, ["<", "\n", ";"])
+      if arrow + 2 < b && p.w[arrow] == "<" && p.w[arrow + 1] == "-" {
+        let call = expr(p, arrow + 2, b, 1, depth + 1)
+        nodes = nodes.concat(call.nodes).push(tagged(p, "Statement", i, call.pos, "Use"))
+        i = call.pos
+        continue
+      }
     }
     let mark = nodes.len()
     let mut stmt = false
@@ -487,10 +732,11 @@ fn block(p: Input, a: Int, b: Int, depth: Int) -> Region {
       }
       let limit = if colon > binding { colon } else { i }
       if binding < limit && (opening(p.w[binding]) || binding + 1 < limit && p.w[binding] != "local") {
+        if issue == None { issue = pattern_issue(p, binding, limit) }
         nodes = nodes.concat(pattern(p, binding, limit, 0))
       }
       if colon > binding {
-        if i >= colon + 4 && p.w[i - 2] == "[" && p.w[i - 1] == "]" { issue = Some(error(p.ts[i - 1], "expected type argument")) }
+        if issue == None { issue = type_issue(p, colon + 1, i) }
         nodes = nodes.concat(type_nodes(p, colon + 1, i, 0))
       }
       if p.w[i] != "=" && issue == None { issue = Some(error(p.ts[i], "expected '='")) }
@@ -498,7 +744,7 @@ fn block(p: Input, a: Int, b: Int, depth: Int) -> Region {
       if i >= b || sep(p.w[i]) {
         if issue == None { issue = Some(error(p.ts[i], "expected expression")) }
       }
-    } else if p.w[i] == "assert" || p.w[i] == "defer" || p.w[i] == "errdefer" {
+    } else if p.w[i] == "assert" || p.w[i] == "defer" || p.w[i] == "errdefer" || p.w[i] == "yield" && i + 1 < b && !sep(p.w[i + 1]) && p.w[i + 1] != "(" {
       stmt = true
       i += 1
     }
@@ -522,12 +768,31 @@ fn block(p: Input, a: Int, b: Int, depth: Int) -> Region {
       if arm < b {
         let stop = p.close[arm]
         arm += 1
+        let mut pattern_start = true
         while arm < stop {
+          if p.w[arm] == "if" && p.w[arm + 1] == "=>" {
+            issue = Some(error(p.ts[arm + 1], "expected expression"))
+            i = arm + 1
+            break
+          }
+          if pattern_start && arm + 1 < stop && p.ts[arm].kind == Kind.Ident && lexer.is_literal(p.ts[arm + 1].kind) {
+            issue = Some(error(p.ts[arm + 1], "expected '=>'"))
+            i = arm + 1
+            break
+          }
+          if p.w[arm] == "(" {
+            issue = pattern_issue(p, arm, p.close[arm])
+            if issue != None {
+              i = arm
+              break
+            }
+          }
           if p.w[arm] == "=>" && (p.w[arm + 1] == "," || arm + 1 == stop) {
             issue = Some(error(p.ts[arm + 1], "expected expression"))
             i = arm + 1
             break
           }
+          pattern_start = sep(p.w[arm])
           arm = p.close[arm] + 1
         }
       }
@@ -693,6 +958,7 @@ fn inspect_input(l: Lexed, p: Input) -> Tree {
               let t = j + 1
               let mut k = t
               while k < stop && p.w[k] != "," { k = p.close[k] + 1 }
+              if issue == None { issue = type_issue(p, t, k) }
               nodes = nodes.concat(type_nodes(p, t, k, 0))
               j = k
             } else { j = p.close[j] + 1 }
@@ -719,6 +985,12 @@ fn inspect_input(l: Lexed, p: Input) -> Tree {
         if (kind != "Function" && kind != "Theorem") || j == end || declaration(p.w[j]) != "" || modifier(p.w[j]) || p.w[j] == "@" { break }
       }
       if kind == "Function" && (p.w[i] == "requires" || p.w[i] == "ensures" || p.w[i] == "decreases") {
+        if nl(p, i + 1) == end {
+          errors = errors.push(error(p.ts[end], "expected expression"))
+          failed = true
+          i = end
+          break
+        }
         let clause = expr(p, nl(p, i + 1), end, 1, 0)
         nodes = nodes.concat(clause.nodes)
         i = clause.pos
@@ -750,6 +1022,17 @@ fn inspect_input(l: Lexed, p: Input) -> Tree {
       }
       if p.w[i] == "{" && (i == start || p.w[i - 1] != "effects") {
         let stop = p.close[i]
+        if kind == "Trait" || kind == "Impl" {
+          match member_issue(p, i, stop) {
+            Some(d) => {
+              errors = errors.push(d)
+              failed = true
+              i = synchronize(p, stop)
+              break
+            },
+            None => (),
+          }
+        }
         if kind == "Function" && p.w[nl(p, stop + 1)] == "{" {
           i = nl(p, stop + 1)
           continue
@@ -782,7 +1065,9 @@ fn inspect_input(l: Lexed, p: Input) -> Tree {
   for n in nodes {
     match n.issue { Some(d) => { errors = errors.push(d) }, None => () }
   }
-  Tree { input: l, nodes: nodes.push(Node { issue: None, kind: "Program", tag: "", span_end: p.ts[end].start, start: 0, end: p.ts[end].start }), diagnostics: ordered(errors) }
+  let mut concrete: Array[Node] = []
+  for n in nodes { if n.kind != "Shorthand" { concrete = concrete.push(n) } }
+  Tree { input: l, nodes: concrete.push(Node { issue: None, kind: "Program", tag: "", span_end: p.ts[end].start, start: 0, end: p.ts[end].start }), diagnostics: ordered(errors) }
 }
 
 pub fn parse_recovering(source: String) -> Tree { inspect(lexer.lex(source)) }
@@ -863,14 +1148,63 @@ fn types(p: Input, open: Int) -> Array[TypeExpr] {
   out
 }
 
+struct UnitExpr { dimension: String, scale: F64, symbol: String, offset: F64 }
+
+fn unit(p: Input, a: Int, b: Int) -> UnitExpr {
+  let mut i = a
+  let mut left = UnitExpr { dimension: "One", scale: 1.0, symbol: "", offset: 0.0 }
+  while i < b {
+    let op = if i == a { "" } else { p.w[i] }
+    if i != a { i += 1 }
+    if i >= b { break }
+    let w = p.w[i]
+    let mut dim = match w { "Celsius" => "Kelvin", "Hz" => "Hertz", "Hour" => "Second", "Gram" => "Kilogram", "eV" => "Joule", _ => w }
+    let mut scale = match w { "Hour" => 3600.0, "Gram" => 0.001, "eV" => 1.602176634e-19, _ => 1.0 }
+    let mut symbol = match w { "Hour" => "h", "Ampere" => "A", "Gram" => "g", "Meter" => "m", "Siemens" => "S", _ => w }
+    if w == "(" || i + 1 < b && p.w[i + 1] == "[" {
+      let j = if w == "(" { i } else { i + 1 }
+      let inner = unit(p, j + 1, p.close[j])
+      dim = inner.dimension
+      scale = inner.scale * match w { "Milli" => 0.001, "Centi" => 0.01, "Kilo" => 1000.0, _ => 1.0 }
+      symbol = match w { "Milli" => "m", "Centi" => "c", "Kilo" => "k", _ => "" } + inner.symbol
+      i = p.close[j]
+    }
+    i += 1
+    if i + 1 < b && p.w[i] == "^" {
+      if p.w[i + 1] == "2" {
+        scale *= scale
+        symbol += "²"
+        if dim == "Meter" { dim = "SquareMeter" }
+      } else if p.w[i + 1] == "-" && i + 2 < b {
+        if dim == "Second" { dim = "Hertz" }
+        i += 1
+      }
+      i += 2
+    }
+    if op != "" {
+      dim = match left.dimension + op + dim {
+        "SquareMeter/Meter" => "Meter", "Volt/Ampere" => "Ohm", "Siemens/Meter" => "SiemensPerMeter",
+        "Ampere*Second" => "Coulomb", "Coulomb/Kilogram" => "kg^-1 s^1 A^1", "Ampere/SquareMeter" => "m^-2 A^1",
+        _ => left.dimension + op + dim,
+      }
+      scale = if op == "/" { left.scale / scale } else { left.scale * scale }
+      symbol = left.symbol + (if op == "/" { "/" } else if symbol == "h" && left.symbol.ends_with("A") { "" } else { "·" }) + symbol
+    }
+    left = UnitExpr { dimension: dim, scale, symbol, offset: if w == "Celsius" { 273.15 } else { 0.0 } }
+  }
+  left
+}
+
 fn ty(p: Input, a: Int, b: Int) -> TypeExpr {
   let mut i = a
   while i < b && p.w[i] == "\n" { i += 1 }
+  let async_callback = i + 1 < b && p.w[i] == "async" && p.w[i + 1] == "fn"
+  if async_callback { i += 1 }
   let first = name(p, i)
   let kind = if i + 1 < b && p.w[i] == "fn" && p.w[i + 1] == "(" && p.close[i + 1] + 2 < b {
     let start = p.close[i + 1] + 2
     let end = until(p, start, b, ["effects"])
-    TypeKind.Function(types(p, i + 1), ty(p, start, end), row(p, end))
+    TypeKind.Function(types(p, i + 1), ty(p, start, end), row(p, end), async_callback)
   } else if p.w[i] == "(" {
     TypeKind.Tuple(types(p, i))
   } else if p.w[i] == "dyn" {
@@ -880,10 +1214,21 @@ fn ty(p: Input, a: Int, b: Int) -> TypeExpr {
     }
     TypeKind.Dyn(bounds)
   } else if p.ts[i].kind == Kind.Int { TypeKind.Const(first) }
-  else if i + 2 < b && p.w[i + 1] == "." { TypeKind.Projection(first, name(p, i + 2)) }
+  else if i + 2 < b && p.w[i + 1] == "." {
+    if first.text.get(0).unwrap().is_lowercase() {
+      let key = Name { text: first.text + "::" + p.w[i + 2], span: span(p, i, i + 3) }
+      let args: Array[TypeExpr] = if i + 3 < b && p.w[i + 3] == "[" { types(p, i + 3) } else { [] }
+      TypeKind.Named(key, args)
+    } else { TypeKind.Projection(first, name(p, i + 2)) }
+  }
   else {
     let args: Array[TypeExpr] = if i + 1 < b && p.w[i + 1] == "[" { types(p, i + 1) } else { [] }
-    TypeKind.Named(first, args)
+    if first.text == "Quantity" && args.len() == 2 {
+      let start = until(p, i + 2, p.close[i + 1], [","]) + 1
+      let u = unit(p, start, p.close[i + 1])
+      let key = Name { text: u.dimension, span: args[1].span }
+      TypeKind.Named(first, [args[0], TypeExpr { kind: TypeKind.Named(key, []), ..args[1] }])
+    } else { TypeKind.Named(first, args) }
   }
   TypeExpr { span: span(p, i, b), kind }
 }
@@ -899,13 +1244,32 @@ fn generics(p: Input, open: Int) -> Array[TypeParam] {
     let constant = p.w[i] == "const"
     if constant { i += 1 }
     let mut bounds: Array[TypeExpr] = []
+    let mut equations: Array[ast.Equation] = []
     let mut j = i + 2
     while j < end {
       let stop = until(p, j, end, ["+"])
-      bounds = bounds.push(ty(p, j, stop))
+      let interface = ty(p, j, stop)
+      bounds = bounds.push(interface)
+      let bracket = until(p, j, stop, ["["])
+      if bracket < stop {
+        let key = match interface.kind { TypeKind.Named(n, _) => n, _ => name(p, j) }
+        let mut at = bracket + 1
+        let mut ordinal = 0
+        while at < p.close[bracket] {
+          let next = until(p, at, p.close[bracket], [","])
+          if at + 1 < next && p.w[at + 1] == "=" {
+            equations = equations.push(ast.Equation { interface: key, item: name(p, at), ty: ty(p, at + 2, next) })
+          } else if !["Add", "Sub", "Mul", "Div", "Rem"].contains(key.text) {
+            let item = Name { text: "@" + ordinal.to_string(), span: span(p, at, next) }
+            equations = equations.push(ast.Equation { interface: key, item, ty: ty(p, at, next) })
+            ordinal += 1
+          }
+          at = next + 1
+        }
+      }
       j = stop + 1
     }
-    if i < end { out = out.push(TypeParam { name: name(p, i), constant, bounds }) }
+    if i < end { out = out.push(TypeParam { equations, name: name(p, i), constant, bounds }) }
     i = end + 1
   }
   out
@@ -935,8 +1299,9 @@ fn prefix(p: Input, a: Int, b: Int) -> Prefix {
         visibility = Visibility.Package
         i = p.close[i] + 1
       }
-    } else if modifier(p.w[i]) {
+    } else if modifier(p.w[i]) && p.w[i + 1] != ":" {
       if p.w[i] == "async" { asynchronous = true }
+      if p.w[i] == "ghost" || p.w[i] == "lemma" || p.w[i] == "generator" { attrs = attrs.push(Attribute { name: name(p, i), arguments: [] }) }
       i += 1
     } else if sep(p.w[i]) { i += 1 } else { break }
   }
@@ -948,6 +1313,72 @@ fn literal(l: Lexed, p: Input, i: Int) -> Result[lexer.Literal, Diagnostic] {
   lexer.decode(l.source, p.ts[if negative { i + 1 } else { i }], negative)
 }
 
+fn qualified(p: Input, a: Int, b: Int) -> Name {
+  let mut n = name(p, a)
+  if n.text == "." && a + 1 < b {
+    return Name { text: "." + p.w[a + 1], span: span(p, a, a + 2) }
+  }
+  if n.text == "Self" && p.owner != "" { n = Name { text: p.owner, ..n } }
+  let mut i = a + 1
+  if i + 1 < b && p.w[i] == "." && p.aliases.contains(n.text) {
+    n = Name { text: n.text + "::" + p.w[i + 1], span: span(p, a, i + 2) }
+    i += 2
+  }
+  if i + 1 < b && p.w[i] == "." && p.w[i - 1].get(0).unwrap().is_uppercase() && p.ts[i + 1].kind == Kind.Ident {
+    let owner = if p.w[i - 1] == "Self" && p.owner != "" { p.owner } else { p.w[i - 1] }
+    let member = p.w[i + 1]
+    let scoped = owner + "@" + member
+    let label = if p.shared.contains(member) && !n.text.contains("::") { scoped } else { member }
+    let builtin = ["Map", "Set", "SortedMap", "SortedSet", "Deque", "EnumMap", "EnumSet", "Array", "Char", "Int", "F64", "Soa", "BinaryHeap", "Csv", "Json", "Toml", "Yaml", "Io", "Udp", "Task", "Serial", "Tcp", "Http", "WebSocket", "Rpc", "EventStore", "Sql", "Cli", "Fs", "Clock", "Calendar", "Raster", "C", "Wit", "Ai", "Channel", "Gc", "Mutex", "Semaphore", "Atomic", "Cell", "Dns", "Smtp", "Sys", "Signal", "Https", "Http2", "Http3", "Env", "Uuid", "Random", "Crypto", "Bytes", "Compress", "WebFormat", "Hash", "Digest", "Ident", "Regex", "Safetensors", "SciFormat", "Linear", "Cnn", "Eis", "BigInt", "BigFloat", "Decimal", "Rational", "Interval", "Plot", "WebRtc", "Console"].contains(owner)
+    if p.const_names.contains(owner) || member == "zero" && (owner == "Int" || owner == "F64") {
+      return n
+    }
+    let static_call = ["default", "parse", "from", "try_from", "from_bytes", "from_bits", "byte_len"].contains(member) && !["Set", "Map", "SortedMap", "SortedSet"].contains(owner) && !(owner == "F64" && member == "from_bits")
+    if !static_call && !builtin && !member.get(0).unwrap().is_uppercase() && owner != "Self" && !p.statics.contains(scoped) {
+      return n
+    }
+    let delim = if static_call { "@" } else if member.get(0).unwrap().is_uppercase() || builtin { "." } else { "@" }
+    n = Name { text: n.text + delim + label, span: span(p, a, i + 2) }
+  }
+  n
+}
+
+// Field order is semantic for evaluation and for named variant payloads.
+// Positional constructors use the same decimal keys as tuple structs.
+fn field_keys(p: Input, a: Int, b: Int) -> Array[String] {
+  let open = until(p, a, b, ["{", "("])
+  let mut keys: Array[String] = []
+  if open >= b {
+    return keys
+  }
+  let mut i = open + 1
+  while i < p.close[open] {
+    if sep(p.w[i]) { i += 1
+      continue
+    }
+    if p.w[i] != ".." { keys = keys.push(if p.w[open] == "(" { keys.len().to_string() } else { p.w[i] }) }
+    i = until(p, i, p.close[open], [",", ";", "\n"]) + 1
+  }
+  keys
+}
+
+fn loop_spec(p: Input, a: Int, b: Int) -> ast.LoopSpec {
+  let labeled = p.ts[a].kind == Kind.Label
+  let label = if labeled { p.w[a][1..<p.w[a].len()] } else { "" }
+  let start = if labeled { a + 2 } else { a }
+  let mut i = start + 1
+  let mut form = if p.w[start] == "loop" { "Loop" } else { "Ordinary" }
+  let mut measure = false
+  let mut invariants = 0
+  while i < b {
+    if p.w[i] == "let" { form = "WhileLet" }
+    if p.w[i] == "invariant" { invariants += 1 }
+    if p.w[i] == "decreases" { measure = true }
+    i = p.close[i] + 1
+  }
+  ast.LoopSpec { label, form, invariants, measure }
+}
+
 fn syntax(l: Lexed, p: Input, n: Node, a: Int, b: Int) -> Result[Syntax, Diagnostic] {
   let w = p.w[a]
   if n.kind == "Statement" {
@@ -956,12 +1387,13 @@ fn syntax(l: Lexed, p: Input, n: Node, a: Int, b: Int) -> Result[Syntax, Diagnos
       "yield" => Statement.Yield,
       "defer" | "errdefer" => Statement.Defer(w == "errdefer"),
       "let" => {
-        let borrowed = p.w[a + 1] == "local"
+        let borrowed = p.w[a + 1] == "local" && p.w[a + 2] != "=" && p.w[a + 2] != ":"
         let mutable = p.w[a + 1] == "mut"
         let j = if borrowed || mutable { a + 2 } else { a + 1 }
         if j + 1 < b && (p.w[j + 1] == "=" || p.w[j + 1] == ":") { Statement.Let(name(p, j), borrowed, mutable) }
         else { Statement.Bind }
       },
+      "if" | "while" | "for" | "loop" | "match" => Statement.Discard,
       _ => {
         let j = until(p, a, b, ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="])
         if j < b { Statement.Assign(p.w[j]) } else { Statement.Discard }
@@ -969,17 +1401,23 @@ fn syntax(l: Lexed, p: Input, n: Node, a: Int, b: Int) -> Result[Syntax, Diagnos
     }
     return Ok(Syntax.Stmt(k))
   }
+  if n.tag == "Bind" {
+    return Ok(Syntax.Pat(Pattern.Bind(name(p, a))))
+  }
   if n.kind == "Pattern" || n.kind == "OrPattern" {
     let k = if n.kind == "OrPattern" { Pattern.Or }
-    else if w == "_" { Pattern.Wild }
+    else if w == ".." && a + 1 < b { Pattern.Bind(name(p, a + 1)) }
+    else if w == "_" || w == ".." { Pattern.Wild }
+    else if w == "mut" && a + 1 < b { Pattern.Bind(name(p, a + 1)) }
+    else if p.units.contains(w) { Pattern.Record(name(p, a), false, []) }
+    else if p.positional.contains(qualified(p, a, b).text) && p.w[a + 1] == "(" { Pattern.Record(qualified(p, a, b), false, field_keys(p, a, b)) }
     else if w == "(" { Pattern.Tuple }
     else if w == "[" { Pattern.Slice }
     else if p.w[a + 1] == "@" { Pattern.At(name(p, a)) }
     else if lexer.is_literal(p.ts[a].kind) || w == "-" || w == "true" || w == "false" { Pattern.Lit(literal(l, p, a)?) }
-    else if p.w[a + 1] == "{" { Pattern.Record(name(p, a), until(p, a + 2, b, [".."]) < b) }
-    else if w == "." { Pattern.Variant(name(p, a + 1)) }
-    else if p.const_names.contains(w) { Pattern.Constant(name(p, a)) }
-    else if a + 1 < b { Pattern.Variant(name(p, a)) }
+    else if p.w[a + 1] == "{" { Pattern.Record(name(p, a), until(p, a + 2, b, [".."]) < b, field_keys(p, a, b)) }
+    else if w == "." { Pattern.Variant(Name { text: "." + p.w[a + 1], span: span(p, a, a + 2) }) }
+    else if a + 1 < b || w.get(0).unwrap().is_uppercase() { Pattern.Variant(qualified(p, a, b)) }
     else { Pattern.Bind(name(p, a)) }
     return Ok(Syntax.Pat(k))
   }
@@ -989,26 +1427,34 @@ fn syntax(l: Lexed, p: Input, n: Node, a: Int, b: Int) -> Result[Syntax, Diagnos
   let tag = n.tag
   let k = match tag {
     "Lit" if lexer.is_literal(p.ts[a].kind) || w == "-" || w == "true" || w == "false" => ExprKind.Lit(literal(l, p, a)?),
+    _ if tag.starts_with("Var ") && p.units.contains(w) => ExprKind.Record(name(p, a), []),
+    "Var Self" if p.units.contains(p.owner) => ExprKind.Record(qualified(p, a, b), field_keys(p, a, b)),
+    "Var Self" => ExprKind.Var(qualified(p, a, b)),
+    "Implicit" => ExprKind.Var(qualified(p, a, b)),
+    "Unit" => ExprKind.Unit,
     "Try" => ExprKind.Try,
     "Apply" => ExprKind.Apply,
-    "Closure" => ExprKind.Closure,
+    "Closure" => ExprKind.Closure([], Effects { labels: [], tail: None }, false, false),
     "Index" => ExprKind.Index,
     "Match" => ExprKind.Match([]),
     "Return" => ExprKind.Return,
+    "Quantifier" => ExprKind.Quantifier(w == "forall", name(p, a + 1), ty(p, a + 3, until(p, a + 3, b, ["::", ":"]))),
+    "Break" | "Continue" if a + 1 < b && p.ts[a + 1].kind == Kind.Label => ExprKind.LabeledExit(w, p.w[a + 1][1..<p.w[a + 1].len()]),
     "Break" => ExprKind.Break,
     "Continue" => ExprKind.Continue,
-    "While" => ExprKind.While,
-    "Loop" => ExprKind.Loop,
-    "For" => ExprKind.For,
+    "While" => ExprKind.While(loop_spec(p, a, b)),
+    "Loop" => ExprKind.Loop(loop_spec(p, a, b)),
+    "For" => ExprKind.For(loop_spec(p, a, b)),
     "Comptime" => ExprKind.Comptime,
     "If" => ExprKind.If,
     "Array" => ExprKind.Array,
     "Tuple" => ExprKind.Tuple,
-    "MacroCall" => ExprKind.MacroCall(name(p, a)),
-    "Record" => ExprKind.Record(name(p, a)),
+    "MacroCall" => ExprKind.MacroCall(qualified(p, a, b)),
+    "Record" => ExprKind.Record(qualified(p, a, b), field_keys(p, a, b)),
     _ if n.kind == "Block" || tag == "Block" => ExprKind.Block,
+    _ if tag.starts_with("Call ") && p.positional.contains(qualified(p, a, b).text) => ExprKind.Record(qualified(p, a, b), field_keys(p, a, b)),
     _ if tag.starts_with("Call ") && p.operation_names.contains(w) => ExprKind.Perform(name(p, a)),
-    _ if tag.starts_with("Call ") => ExprKind.Call(name(p, a)),
+    _ if tag.starts_with("Call ") => ExprKind.Call(qualified(p, a, b)),
     _ if tag.starts_with("Binary ") => ExprKind.Binary(tag[7..<tag.len()]),
     _ if tag.starts_with("Unary ") => ExprKind.Unary(tag[6..<tag.len()]),
     _ if tag.starts_with("Field ") => ExprKind.Field(name(p, b - 1)),
@@ -1026,19 +1472,555 @@ fn syntax(l: Lexed, p: Input, n: Node, a: Int, b: Int) -> Result[Syntax, Diagnos
   Ok(Syntax.Expr(k))
 }
 
+// A format field and its debug spelling occupy distinct argument positions.
+// Width and precision names share positions with ordinary value fields.
+struct Template { text: String, names: Array[Name] }
+fn format_names(text: String, count: Int, token: Token, source: lexer.Source) -> Template {
+  let mut names: Array[Name] = []
+  let mut keys: Map[String, Int] = Map.new()
+  let mut output = ""
+  let mut i = 0
+  let mut start = 0
+  let mut inside = false
+  let mut spec = false
+  let mut raw = token.first
+  while raw < token.last && source.chars[raw] != '"' { raw += 1 }
+  let multiline = raw + 2 < token.last && source.chars[raw + 1] == '"' && source.chars[raw + 2] == '"'
+  raw += 1
+  while i < text.len() {
+    let c = text.get(i).unwrap()
+    if !inside && c == '{' && text.get(i + 1) == Some('{') {
+      i += 2
+      raw += 2
+      continue
+    }
+    if c == '{' {
+      inside = true
+      spec = false
+    } else if c == '}' { inside = false }
+    else if c == ':' { spec = true }
+    else if inside && (c == '_' || c.is_alphabetic()) {
+      let mut j = i + 1
+      while j < text.len() {
+        let ch = text.get(j).unwrap()
+        if ch != '_' && !ch.is_alphanumeric() { break }
+        j += 1
+      }
+      let end = text.get(j)
+      if spec && end == Some('$') || !spec && (end == Some(':') || end == Some('}')) {
+        let label = text[i..<j]
+        let mut close = j
+        while close < text.len() && text.get(close) != Some('}') { close += 1 }
+        let debug = !spec && text.get(close - 1) == Some('?')
+        let key = if debug { label + "?" } else { label }
+        if !keys.contains_key(key) {
+          keys = keys.insert(key, names.len() + count)
+          let s = if multiline || raw + j - i > token.last { Span { start: token.start, end: token.start + 1 } }
+          else { Span { start: source.offsets[raw], end: source.offsets[raw + j - i] } }
+          names = names.push(Name { text: label, span: s })
+        }
+        output += text[start..<i] + keys.get(key).unwrap().to_string()
+        start = j
+      }
+      raw += j - i
+      i = j
+      continue
+    }
+    if raw < token.last && source.chars[raw] == '\\' { raw += 1 }
+    raw += 1
+    i += 1
+  }
+  Template { text: output + text[start..<text.len()], names }
+}
+
 // Reduce the postorder stream without walking an expression recursively.
 // The stack contains the roots of disjoint, completed subtrees.
+fn generated_span(id: Int) -> Span { Span { start: 3221225472 + id, end: 3221225472 + id } }
+
+struct Link { pat: Int, value: Int, guard: Option[Int] }
+
+// The outer match owns the else branch once. Inner tests return the
+// innermost bindings as an optional tuple, or break out of a while chain.
+fn chain_expr(p: Input, a: Int, n: Node, ids: Array[Int], previous: Array[Expr]) -> Array[Expr] {
+  let mut arena = previous
+  let repeated = n.tag == "WhileChain"
+  let mut steps: Array[Link] = []
+  let mut names: Array[Name] = []
+  let mut j = 0
+  if p.w[a + 1] != "let" {
+    steps = steps.push(Link { pat: -1, value: ids[0], guard: None })
+    j += 1
+  }
+  while j + 2 < ids.len() && match arena[ids[j]].kind { Syntax.Pat(_) => true, _ => false } {
+    let pat = ids[j]
+    let value = ids[j + 1]
+    j += 2
+    let mut guard: Option[Int] = None
+    if p.w[index(p, arena[value].span.end)] == "&&" && !match arena[ids[j]].kind { Syntax.Pat(_) => true, _ => false } {
+      guard = Some(ids[j])
+      j += 1
+    }
+    steps = steps.push(Link { pat, value, guard })
+    let mut pending = [pat]
+    while !pending.is_empty() {
+      let item = arena[pending[0]]
+      pending = item.children.concat(pending[1..<pending.len()])
+      match item.kind {
+        Syntax.Pat(Pattern.Bind(key)) => {
+          names = names.iter().filter(fn(old: Name) { old.text != key.text }).collect().push(key)
+        },
+        _ => (),
+      }
+    }
+  }
+  if j >= ids.len() {
+    return arena
+  }
+  let yes = ids[j]
+  let has_else = !repeated && j + 1 < ids.len()
+  let keyword = name(p, a).span
+  let extent = Span { start: n.start, end: n.span_end }
+  let mut success = yes
+  let mut binding = -1
+  let mut fallback = Expr { span: keyword, kind: Syntax.Expr(ExprKind.Unit), children: [] }
+  if repeated { fallback = Expr { span: name(p, a + 1).span, kind: Syntax.Expr(ExprKind.Break), children: [] } }
+  if has_else && !names.is_empty() {
+    let mut uses: Array[Int] = []
+    let mut binds: Array[Int] = []
+    let mut serial = 0
+    for key in names {
+      uses = uses.push(arena.len())
+      arena = arena.push(Expr { span: generated_span(serial + 2), kind: Syntax.Expr(ExprKind.Var(Name { span: generated_span(serial + 1), ..key })), children: [] })
+      binds = binds.push(arena.len())
+      arena = arena.push(Expr { span: key.span, kind: Syntax.Pat(Pattern.Bind(key)), children: [] })
+      serial += 2
+    }
+    if names.len() > 1 {
+      arena = arena.push(Expr { span: generated_span(serial + 1), kind: Syntax.Expr(ExprKind.Tuple), children: uses })
+      arena = arena.push(Expr { span: generated_span(serial + 2), kind: Syntax.Pat(Pattern.Tuple), children: binds })
+      uses = [arena.len() - 2]
+      binds = [arena.len() - 1]
+      serial += 2
+    }
+    success = arena.len()
+    let key = Name { text: "Some", span: generated_span(serial + 1) }
+    arena = arena.push(Expr { span: key.span, kind: Syntax.Expr(ExprKind.Call(key)), children: uses })
+    let at = generated_span(serial + 2)
+    fallback = Expr { span: at, kind: Syntax.Expr(ExprKind.Var(Name { text: "None", span: at })), children: [] }
+    binding = arena.len()
+    let some = Name { text: "Some", span: generated_span(serial + 3) }
+    arena = arena.push(Expr { span: some.span, kind: Syntax.Pat(Pattern.Variant(some)), children: binds })
+  }
+  let failure = arena.len()
+  arena = arena.push(fallback)
+  let wild = arena.len()
+  arena = arena.push(Expr { span: fallback.span, kind: Syntax.Pat(Pattern.Wild), children: [] })
+  let mut k = steps.len()
+  while k > 0 {
+    k -= 1
+    let step = steps[k]
+    let value = step.value
+    let pat = step.pat
+    if pat < 0 {
+      let at = Span { start: arena[value].span.start, end: arena[success].span.end }
+      arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.If), children: [value, success, failure] })
+    } else {
+      let at = Span { start: arena[pat].span.start, end: arena[value].span.end }
+      let arms = [ast.Arm { pattern: pat, guard: step.guard, body: success, implicit: false, let_else: false }, ast.Arm { pattern: wild, guard: None, body: failure, implicit: true, let_else: false }]
+      let args = match step.guard { Some(g) => [value, pat, g], None => [value, pat] }
+      arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.Match(arms)), children: args.concat([success, wild, failure]) })
+    }
+    success = arena.len() - 1
+  }
+  if repeated {
+    arena[success] = Expr { span: Span { start: fallback.span.start, end: n.span_end }, ..arena[success] }
+    arena = arena.push(Expr { span: keyword, kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Bool(true))), children: [] })
+    arena = arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.While(loop_spec(p, a, index(p, n.end)))), children: [arena.len() - 1, success] })
+  } else if has_else && binding >= 0 {
+    let no = ids[j + 1]
+    let other = arena.len()
+    arena = arena.push(Expr { span: arena[no].span, kind: Syntax.Pat(Pattern.Wild), children: [] })
+    let arms = [ast.Arm { pattern: binding, guard: None, body: yes, implicit: false, let_else: false }, ast.Arm { pattern: other, guard: None, body: no, implicit: false, let_else: false }]
+    arena = arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.Match(arms)), children: [success, binding, yes, other, no] })
+  } else { arena[success] = Expr { span: extent, ..arena[success] } }
+  arena
+}
+
 fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Result[Array[Expr], Diagnostic] {
   let mut arena = previous
   let mut roots: Array[Int] = []
+  let mut shadowed_until: Map[String, Int] = Map.new()
+  let mut local_format = false
   for n in input {
-    if n.start >= n.span_end || n.kind == "Primary" && (n.tag == "" || n.tag == "Block") { continue }
+    if n.start >= n.span_end || n.kind == "Primary" && n.tag == "Block" { continue }
+    if n.kind == "Primary" && n.tag == "" {
+      if !roots.is_empty() {
+        let id = roots[roots.len() - 1]
+        if arena[id].span.start > n.start {
+          arena[id] = Expr { span: Span { start: n.start, end: n.span_end }, ..arena[id] }
+        }
+      }
+      continue
+    }
     let a = index(p, n.start)
     let b = index(p, n.end)
     let mut first = roots.len()
     while first > 0 && arena[roots[first - 1]].span.start >= n.start { first -= 1 }
     let mut children = roots[first..<roots.len()]
+    if (n.tag == "IfChain" || n.tag == "WhileChain") && children.len() >= 3 {
+      arena = chain_expr(p, a, n, children, arena)
+      roots = roots[0..<first].push(arena.len() - 1)
+      continue
+    }
     let mut kind = syntax(l, p, n, a, b)?
+    match kind {
+      Syntax.Pat(Pattern.Bind(key)) if p.aliases.contains(key.text) => {
+        let mut open = a
+        while open > 0 && (p.w[open] != "{" || p.close[open] < a) { open -= 1 }
+        shadowed_until = shadowed_until.insert(key.text, p.close[open])
+      },
+      _ => (),
+    }
+    if n.kind == "Statement" && p.w[a] == "let" && p.w[a + 1] == "format" { local_format = true }
+    if n.kind == "Expression" && (n.tag.starts_with("Method ") || n.tag.starts_with("Field ")) && !children.is_empty() {
+      let receiver = arena[children[0]]
+      let path = qualified(p, a, b)
+      let shadowed = shadowed_until.get(p.w[a]).unwrap_or(0) > a
+      if !shadowed && path.span.end > receiver.span.end {
+        let call = n.tag.starts_with("Method ")
+        kind = Syntax.Expr(if call { ExprKind.Call(path) } else { ExprKind.Var(path) })
+        children = children[1..<children.len()]
+      }
+    }
+    if n.tag.starts_with("Intrinsic ") && children.len() >= 2 {
+      let method = name(p, index(p, arena[children[1]].span.start) - 2)
+      kind = Syntax.Expr(ExprKind.Call(Name { text: "@" + method.text, ..method }))
+      children = [children[1], children[0]].concat(children[2..<children.len()])
+    }
+    if n.tag == "Call format" && !children.is_empty() && !local_format {
+      let id = children[0]
+      let e = arena[id]
+      match e.kind {
+        Syntax.Expr(ExprKind.Lit(lexer.Literal.Text(text))) => {
+          let fields = format_names(text, children.len() - 1, p.ts[index(p, e.span.start)], l.source)
+          arena[id] = Expr { kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Text(fields.text))), ..e }
+          for key in fields.names {
+            children = children.push(arena.len())
+            arena = arena.push(Expr { span: key.span, kind: Syntax.Expr(ExprKind.Var(key)), children: [] })
+          }
+        },
+        _ => (),
+      }
+    }
+    if n.tag == "Closure" && !children.is_empty() {
+      let params = if p.w[a] == "async" { a + 2 } else { a + 1 }
+      let mut i = params + 1
+      let mut names: Array[Name] = []
+      let mut ordinal = 0
+      let mut binds: Array[Int] = []
+      while i < p.close[params] {
+        let end = until(p, i, p.close[params], [","])
+        let stop = until(p, i, end, [":"])
+        if stop > i + 1 {
+          let key = Name { text: "param$" + ordinal.to_string(), span: span(p, i, stop) }
+          names = names.push(key)
+          arena = lower(l, p, pattern(p, i, stop, 0), arena)?
+          let pat = arena.len() - 1
+          arena = arena.push(Expr { span: key.span, kind: Syntax.Expr(ExprKind.Var(key)), children: [] })
+          binds = binds.push(arena.len())
+          arena = arena.push(Expr { span: key.span, kind: Syntax.Stmt(Statement.Bind), children: [pat, pat + 1] })
+        } else { names = names.push(name(p, i)) }
+        ordinal += 1
+        i = end + 1
+      }
+      let effects_at = until(p, p.close[params] + 1, b, ["effects", "{"])
+      kind = Syntax.Expr(ExprKind.Closure(names, row(p, effects_at), p.w[a] == "async", false))
+      let pos = children.len() - 1
+      let tail = children[pos]
+      let extent = Span { start: arena[tail].span.start, end: n.span_end }
+      arena[tail] = Expr { span: extent, ..arena[tail] }
+      if !binds.is_empty() {
+        children[pos] = arena.len()
+        arena = arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.Block), children: binds.push(tail) })
+      }
+    }
+    if ["Binary <", "Binary <=", "Binary >", "Binary >="].contains(n.tag) && children.len() == 2 {
+      let left = arena[children[0]]
+      if match left.kind { Syntax.Expr(ExprKind.Binary(op)) => power(op) == 7, _ => false } && left.children.len() == 2 && p.w[a] != "(" {
+        let mid = left.children[1]
+        let e = arena[mid]
+        let extent = Span { start: n.start, end: n.span_end }
+        let at = Span { start: e.span.start, end: e.span.start }
+        let end = Span { start: e.span.end, end: e.span.end }
+        let key = Name { text: "@cmp0", span: end }
+        let mut prefix: Array[Int] = []
+        let mut second = mid
+        let mut first_use = mid
+        match e.kind {
+          Syntax.Expr(ExprKind.Var(v)) => {
+            first_use = arena.len()
+            arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.Var(Name { span: at, ..v })), children: [] })
+          },
+          Syntax.Expr(ExprKind.Lit(_)) => (),
+          _ => {
+            prefix = [arena.len()]
+            arena = arena.push(Expr { span: end, kind: Syntax.Stmt(Statement.Let(key, false, false)), children: [mid] })
+            first_use = arena.len()
+            arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.Var(Name { span: at, ..key })), children: [] })
+            second = arena.len()
+            arena = arena.push(Expr { span: end, kind: Syntax.Expr(ExprKind.Var(key)), children: [] })
+          },
+        }
+        arena = arena.push(Expr { children: [left.children[0], first_use], ..left })
+        arena = arena.push(Expr { span: extent, kind, children: [second, children[1]] })
+        children = [arena.len() - 2, arena.len() - 1]
+        kind = Syntax.Expr(ExprKind.Binary("&&"))
+        if !prefix.is_empty() {
+          arena = arena.push(Expr { span: extent, kind, children })
+          children = prefix.push(arena.len() - 1)
+          kind = Syntax.Expr(ExprKind.Block)
+        }
+      }
+    }
+    if n.tag == "Binary |>" && children.len() == 2 {
+      let rhs = arena[children[1]]
+      match rhs.kind {
+        Syntax.Expr(ExprKind.Var(n)) => {
+          kind = Syntax.Expr(ExprKind.Call(n))
+          children = [children[0]]
+        },
+        Syntax.Expr(ExprKind.Call(_)) => {
+          kind = rhs.kind
+          let lhs = children[0]
+          children = [lhs].concat(rhs.children)
+          for arg in rhs.children {
+            if !match arena[arg].kind { Syntax.Expr(ExprKind.Var(n)) => n.text == "_", _ => false } { continue }
+            let at = arena[lhs].span.end
+            let key = Name { text: "@pipe", span: Span { start: at, end: at } }
+            let extent = Span { start: n.start, end: n.span_end }
+            arena[arg] = Expr { kind: Syntax.Expr(ExprKind.Var(key)), ..arena[arg] }
+            children = [arena.len(), arena.len() + 1]
+            arena = arena.push(Expr { kind: Syntax.Stmt(Statement.Let(key, false, false)), span: key.span, children: [lhs] })
+            arena = arena.push(Expr { kind, span: extent, children: rhs.children })
+            kind = Syntax.Expr(ExprKind.Block)
+            break
+          }
+        },
+        _ => (),
+      }
+    }
+    if n.kind == "Pattern" && b > a + 2 {
+      let mid = if p.w[a] == "-" { a + 2 } else if p.w[a + 1] == "." { a + 3 } else { a + 1 }
+      if mid + 1 < b && p.w[mid] == ".." && lexer.is_literal(p.ts[a].kind) {
+        match literal(l, p, a)? {
+          lexer.Literal.Text(prefix) => {
+            let key = name(p, mid + 1)
+            let pat = if key.text == "_" { Pattern.Wild } else { Pattern.Bind(key) }
+            arena = arena.push(Expr { span: key.span, kind: Syntax.Pat(pat), children: [] })
+            children = [arena.len() - 1]
+            kind = Syntax.Pat(Pattern.StrPrefix(prefix))
+          },
+          _ => (),
+        }
+      }
+      if (p.w[mid] == "..=" || p.w[mid] == "..<") && mid + 1 < b {
+        let lo = arena.len()
+        for (start, end) in [(a, mid), (mid + 1, b)] {
+          let k = if lexer.is_literal(p.ts[start].kind) || p.w[start] == "-" { Pattern.Lit(literal(l, p, start)?) }
+          else if p.w[start] == "Int" && start + 2 < end { Pattern.Lit(lexer.Literal.Int(if p.w[start + 2] == "MIN" { Int.MIN } else { Int.MAX })) }
+          else if start + 2 < end && p.w[start + 1] == "." {
+            match lexer.fixed_bound(p.w[start], p.w[start + 2]) {
+              Some(v) => Pattern.Lit(v),
+              None => Pattern.Variant(qualified(p, start, end)),
+            }
+          }
+          else { Pattern.Variant(qualified(p, start, end)) }
+          arena = arena.push(Expr { span: span(p, start, end), kind: Syntax.Pat(k), children: [] })
+        }
+        children = [lo, lo + 1]
+        kind = Syntax.Pat(Pattern.Range(p.w[mid] == "..="))
+      }
+    }
+    if n.tag == "Record" || n.kind == "Pattern" {
+      let open = until(p, a, b, ["{"])
+      if open == a + 1 && open < b && p.payloads.contains_key(p.w[a]) && !p.shared.contains(p.w[a]) {
+        let owner = p.payloads.get(p.w[a]).unwrap()
+        let variant = Name { text: owner + "." + p.w[a], span: name(p, a).span }
+        let payload = Name { text: owner + "@" + p.w[a], span: variant.span }
+        let rest = until(p, open + 1, b, [".."]) < b
+        let inner = if n.tag == "Record" { Syntax.Expr(ExprKind.Record(payload, field_keys(p, a, b))) } else { Syntax.Pat(Pattern.Record(payload, rest, field_keys(p, a, b))) }
+        arena = arena.push(Expr { span: Span { start: n.start, end: n.span_end }, kind: inner, children })
+        children = [arena.len() - 1]
+        kind = if n.tag == "Record" { Syntax.Expr(ExprKind.Call(variant)) } else { Syntax.Pat(Pattern.Variant(variant)) }
+      }
+      if open < b && open >= a + 2 && p.w[open - 2] == "." {
+        let rest = until(p, open + 1, b, [".."]) < b
+        if open == a + 2 {
+          let key = Name { text: "." + p.w[a + 1], span: span(p, a, open) }
+          kind = if n.tag == "Record" { Syntax.Expr(ExprKind.Record(key, field_keys(p, a, b))) } else { Syntax.Pat(Pattern.Record(key, rest, field_keys(p, a, b))) }
+        } else if p.w[open - 3].get(0).unwrap().is_uppercase() {
+          let variant = qualified(p, a, open)
+          let payload = Name { text: qualified(p, a, open - 2).text + "@" + p.w[open - 1], span: variant.span }
+          let inner = if n.tag == "Record" { Syntax.Expr(ExprKind.Record(payload, field_keys(p, a, b))) } else { Syntax.Pat(Pattern.Record(payload, rest, field_keys(p, a, b))) }
+          arena = arena.push(Expr { span: Span { start: n.start, end: n.span_end }, kind: inner, children })
+          children = [arena.len() - 1]
+          kind = if n.tag == "Record" { Syntax.Expr(ExprKind.Call(variant)) } else { Syntax.Pat(Pattern.Variant(variant)) }
+        }
+      }
+    }
+    if (n.tag == "Method format_unit" || n.tag == "Method to") && children.len() >= 2 {
+      let start = index(p, arena[children[1]].span.start)
+      if ["Milli", "Centi", "Kilo", "eV", "Hour", "Gram", "Celsius"].contains(p.w[start]) {
+        let stop = until(p, start, b - 1, [","])
+        let u = unit(p, start, stop)
+        let at = span(p, start, stop)
+        let first_arg = arena.len()
+        arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Float(u.scale))), children: [] })
+        arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.Construct("Quantity[F64, " + u.dimension + "]", false)), children: [first_arg] })
+        arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Float(u.offset))), children: [] })
+        let mut args = [children[0], first_arg + 1, first_arg + 2]
+        if n.tag == "Method format_unit" {
+          args = args.push(arena.len()).push(children[children.len() - 1])
+          arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Text(u.symbol))), children: [] })
+        }
+        children = args
+        kind = Syntax.Expr(ExprKind.Method(Name { text: "@" + p.w[start - 2], ..name(p, start - 2) }))
+      }
+    }
+    if n.tag == "Construct" && children.len() == 1 {
+      let end = p.close[a + 1]
+      let method = if p.w[end + 1] == "." { p.w[end + 2] } else { "" }
+      let mut scale = 1.0
+      let mut offset = 0.0
+      let mut args: Array[String] = []
+      if p.w[a] == "Quantity" && a + 4 < end {
+        let u = unit(p, a + 4, end)
+        scale = u.scale
+        offset = u.offset
+        if method == "from_milli" { scale *= 0.001 }
+        if method == "from_kilo" { scale *= 1000.0 }
+        args = ["F64", u.dimension]
+      } else {
+        for part in words(p, a + 2, end) { args = args.push(part.text) }
+      }
+      let extent = Span { start: n.start, end: n.span_end }
+      for (op, factor) in [("*", scale), ("+", offset)] {
+        if op == "*" && factor == 1.0 || op == "+" && factor == 0.0 { continue }
+        arena = arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Float(factor))), children: [] })
+        arena = arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.Binary(op)), children: children.push(arena.len() - 1) })
+        children = [arena.len() - 1]
+      }
+      kind = Syntax.Expr(ExprKind.Construct(p.w[a] + "[" + args.join(", ") + "]", method == "from_csv"))
+    }
+    if n.tag == "Index" && children.len() > 2 {
+      let open = index(p, arena[children[0]].span.end)
+      let extent = Span { start: p.ts[open].end, end: p.ts[b - 1].start }
+      let args = Name { text: "@type_arguments", span: extent }
+      arena = arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.Call(args)), children: children[1..<children.len()] })
+      children = [children[0], arena.len() - 1]
+    }
+    if n.tag == "Index" && children.len() == 2 {
+      let range = arena[children[1]]
+      if range.kind == Syntax.Expr(ExprKind.Binary("..<")) || range.kind == Syntax.Expr(ExprKind.Binary("..=")) {
+        let open = index(p, arena[children[0]].span.end)
+        let mut hi = range.children[1]
+        if range.kind == Syntax.Expr(ExprKind.Binary("..=")) {
+          let extent = arena[hi].span
+          let at = Span { start: extent.end, end: extent.end }
+          arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Int(1))), children: [] })
+          let saturate = Name { text: "saturating_add", span: at }
+          arena = arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.Method(saturate)), children: [hi, arena.len() - 1] })
+          hi = arena.len() - 1
+        }
+        let slice = Name { text: "slice", span: range.span }
+        let close = name(p, b - 1).span
+        arena = arena.push(Expr { span: span(p, open, b), kind: Syntax.Expr(ExprKind.Method(slice)), children: [children[0], range.children[0], hi] })
+        arena = arena.push(Expr { span: close, kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Text("slice range out of bounds"))), children: [] })
+        children = [arena.len() - 2, arena.len() - 1]
+        kind = Syntax.Expr(ExprKind.Method(Name { text: "expect", span: close }))
+      }
+    }
+    if n.tag == "Binary ==>" && children.len() == 2 {
+      let lhs = children[0]
+      children = [arena.len(), children[1]]
+      arena = arena.push(Expr { span: arena[lhs].span, kind: Syntax.Expr(ExprKind.Unary("!")), children: [lhs] })
+      kind = Syntax.Expr(ExprKind.Binary("||"))
+    }
+    if (n.tag == "For" || (n.tag == "If" || n.tag == "While") && p.w[a + 1] == "let") && children.len() >= 3 {
+      let pat = arena[children[0]]
+      let mut binds: Array[Int] = []
+      for j in index(p, pat.span.start)..<index(p, pat.span.end) {
+        if p.w[j] != "mut" { continue }
+        let key = name(p, j + 1)
+        arena = arena.push(Expr { span: key.span, kind: Syntax.Expr(ExprKind.Var(key)), children: [] })
+        binds = binds.push(arena.len())
+        arena = arena.push(Expr { span: key.span, kind: Syntax.Stmt(Statement.Let(key, false, true)), children: [arena.len() - 1] })
+      }
+      if !binds.is_empty() {
+        let pos = if n.tag == "If" { if p.w[index(p, arena[children[1]].span.end)] == "&&" { 3 } else { 2 } } else { children.len() - 1 }
+        let tail = children[pos]
+        children[pos] = arena.len()
+        arena = arena.push(Expr { span: arena[tail].span, kind: Syntax.Expr(ExprKind.Block), children: binds.push(tail) })
+      }
+    }
+    if (n.tag == "If" || n.tag == "While") && p.w[a + 1] == "let" && children.len() >= 3 {
+      let repeated = n.tag == "While"
+      let keyword = name(p, a).span
+      let no_span = if repeated { name(p, a + 1).span } else { keyword }
+      let pat = children[0]
+      let value = children[1]
+      let guarded = p.w[index(p, arena[value].span.end)] == "&&"
+      let offset = if guarded { 3 } else { 2 }
+      let guard = if guarded { Some(children[2]) } else { None }
+      let yes = if repeated { children[children.len() - 1] } else { children[offset] }
+      let no = if repeated || children.len() == offset + 1 { arena.len() } else { children[offset + 1] }
+      if no == arena.len() {
+        let fallback = if repeated { ExprKind.Break } else { ExprKind.Unit }
+        arena = arena.push(Expr { span: no_span, kind: Syntax.Expr(fallback), children: [] })
+      }
+      let wild = arena.len()
+      arena = arena.push(Expr { span: arena[no].span, kind: Syntax.Pat(Pattern.Wild), children: [] })
+      let arms = [
+        ast.Arm { pattern: pat, guard, body: yes, implicit: false, let_else: false },
+        ast.Arm { pattern: wild, guard: None, body: no, implicit: true, let_else: false },
+      ]
+      let choice = Syntax.Expr(ExprKind.Match(arms))
+      let parts = [value, pat].concat(children[2..<offset]).concat([yes, wild, no])
+      if repeated {
+        let extent = Span { start: arena[pat].span.start, end: n.span_end }
+        arena = arena.push(Expr { span: extent, kind: choice, children: parts })
+        arena = arena.push(Expr { span: keyword, kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Bool(true))), children: [] })
+        children = [arena.len() - 1].concat(children[offset..<children.len() - 1]).push(arena.len() - 2)
+      } else {
+        children = parts
+        kind = choice
+      }
+    }
+    if n.tag == "ArmYield" {
+      let extent = Span { start: n.start, end: n.span_end }
+      arena = arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.Unary("yield")), children })
+      arena = arena.push(Expr { span: extent, kind: Syntax.Stmt(Statement.Discard), children: [arena.len() - 1] })
+      children = [arena.len() - 1]
+      kind = Syntax.Expr(ExprKind.Block)
+    }
+    if n.tag == "Loop" {
+      children = [arena.len()].concat(children)
+      arena = arena.push(Expr { span: name(p, if p.ts[a].kind == Kind.Label { a + 2 } else { a }).span, kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Bool(true))), children: [] })
+    }
+    if n.kind == "Statement" && children.len() == 2 && match kind { Syntax.Stmt(Statement.Assign(_)) => true, _ => false } {
+      let mut id = children[0]
+      loop {
+        let step = arena[id]
+        let place = match step.kind {
+          Syntax.Expr(ExprKind.Field(n)) => Syntax.PlaceField(n),
+          Syntax.Expr(ExprKind.Index) => Syntax.PlaceIndex,
+          _ => break,
+        }
+        if step.children.is_empty() { break }
+        arena[id] = Expr { kind: place, ..step }
+        id = step.children[0]
+      }
+    }
     if n.tag == "Match" && n.kind == "Expression" && children.len() == 2 {
       // Inline pattern test. Synthetic alternatives have zero width.
       let at = Span { start: n.span_end, end: n.span_end }
@@ -1064,6 +2046,10 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
         arms = arms.push(ast.Arm { pattern: pat, guard, body: children[j - 1], implicit: false, let_else: false })
       }
       kind = Syntax.Expr(ExprKind.Match(arms))
+    } else if n.kind == "Statement" && children.len() == 1 && (p.w[a] == "defer" || p.w[a] == "errdefer" || p.w[a] == "yield") {
+      arena = arena.push(Expr { span: Span { start: n.start, end: n.span_end }, kind: Syntax.Expr(ExprKind.Unary(p.w[a])), children })
+      children = [arena.len() - 1]
+      kind = Syntax.Stmt(Statement.Discard)
     } else if n.kind == "Statement" && p.w[a] == "let" && children.len() >= 2 {
       let last = children[children.len() - 1]
       let open = index(p, arena[last].span.start)
@@ -1079,11 +2065,59 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
         kind = Syntax.Stmt(Statement.LetElse)
       }
     } else if n.kind == "Block" {
+      let mut expanded: Array[Int] = []
+      for id in children {
+        expanded = expanded.push(id)
+        let binding = arena[id]
+        if binding.kind != Syntax.Stmt(Statement.Bind) || binding.children.is_empty() { continue }
+        let pat = arena[binding.children[0]]
+        for j in index(p, pat.span.start)..<index(p, pat.span.end) {
+          if p.w[j] != "mut" { continue }
+          let n = name(p, j + 1)
+          arena = arena.push(Expr { span: n.span, kind: Syntax.Expr(ExprKind.Var(n)), children: [] })
+          expanded = expanded.push(arena.len())
+          arena = arena.push(Expr { span: n.span, kind: Syntax.Stmt(Statement.Let(n, false, true)), children: [arena.len() - 1] })
+        }
+      }
+      children = expanded
       // Fold from the right so each success arm owns the remaining suffix.
       let mut j = children.len()
       while j > 0 {
         j -= 1
         let item = arena[children[j]]
+        let start = index(p, item.span.start)
+        if p.w[start] == "use" && item.children.len() == 1 && p.w[until(p, start + 1, b, ["<", "\n", ";"])] == "<" {
+          let callee = arena[item.children[0]]
+          let rest = Span { start: item.span.end, end: n.span_end }
+          let extent = Span { start: item.span.start, end: n.span_end }
+          arena = arena.push(Expr { span: rest, kind: Syntax.Expr(ExprKind.Block), children: children[j + 1..<children.len()] })
+          let mut names: Array[Name] = []
+          if p.w[start + 1] != "<" {
+            let tail = arena.len() - 1
+            let stop = until(p, start + 1, b, ["<"])
+            let key = Name { text: "param$0", span: span(p, start + 1, stop) }
+            names = names.push(key)
+            arena = lower(l, p, pattern(p, start + 1, stop, 0), arena)?
+            let pat = arena.len() - 1
+            arena = arena.push(Expr { span: key.span, kind: Syntax.Expr(ExprKind.Var(key)), children: [] })
+            arena = arena.push(Expr { span: key.span, kind: Syntax.Stmt(Statement.Bind), children: [pat, pat + 1] })
+            arena = arena.push(Expr { span: rest, kind: Syntax.Expr(ExprKind.Block), children: [arena.len() - 1, tail] })
+          }
+          let closure = arena.len()
+          arena = arena.push(Expr { span: rest, kind: Syntax.Expr(ExprKind.Closure(names, Effects { labels: [], tail: None }, false, true)), children: [closure - 1] })
+          let mut args = callee.children
+          let mut found = false
+          for k in 0..<args.len() {
+            if match arena[args[k]].kind { Syntax.Expr(ExprKind.Var(key)) => key.text == "_", _ => false } {
+              args[k] = closure
+              found = true
+            }
+          }
+          if !found { args = args.push(closure) }
+          children = children[0..<j].push(arena.len())
+          arena = arena.push(Expr { span: extent, kind: callee.kind, children: args })
+          continue
+        }
         if item.kind != Syntax.Stmt(Statement.LetElse) { continue }
         let pat = item.children[0]
         let value = item.children[1]
@@ -1108,11 +2142,43 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
 
 struct Method { signature: Prototype, implementation: Option[Function], next: Int, arena: Array[Expr] }
 
+fn specialize(t: TypeExpr, target: TypeExpr) -> TypeExpr {
+  match t.kind {
+    TypeKind.Named(n, args) => {
+      if n.text == "Self" {
+        match target.kind {
+          TypeKind.Named(owner, params) => return TypeExpr { kind: TypeKind.Named(Name { text: owner.text, ..n }, params), ..t },
+          _ => (),
+        }
+      }
+      let mut items: Array[TypeExpr] = []
+      for a in args { items = items.push(specialize(a, target)) }
+      TypeExpr { kind: TypeKind.Named(n, items), ..t }
+    },
+    TypeKind.Tuple(args) => {
+      let mut items: Array[TypeExpr] = []
+      for a in args { items = items.push(specialize(a, target)) }
+      TypeExpr { kind: TypeKind.Tuple(items), ..t }
+    },
+    TypeKind.Function(args, result, row_spec, asynchronous) => {
+      let mut items: Array[TypeExpr] = []
+      for a in args { items = items.push(specialize(a, target)) }
+      TypeExpr { kind: TypeKind.Function(items, specialize(result, target), row_spec, asynchronous), ..t }
+    },
+    _ => t,
+  }
+}
+
+fn specialize_type(t: Option[TypeExpr], target: TypeExpr) -> Option[TypeExpr] {
+  match t { Some(v) => Some(specialize(v, target)), None => None }
+}
+
 fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Result[Method, Diagnostic] {
   let mut arena = previous
   let key = head.next + 1
   let params_start = until(p, key + 1, b, ["("])
   let mut params: Array[Param] = []
+  let mut bindings: Array[Int] = []
   let mut i = params_start + 1
   while i < p.close[params_start] {
     let end = until(p, i, p.close[params_start], [","])
@@ -1127,7 +2193,28 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
       arena = lower(l, p, expr(p, eq + 1, end, 1, 0).nodes, arena)?
       default_value = Some(arena.len() - 1)
     }
-    if i < end { params = params.push(Param { name: name(p, i), borrowed, mutable, annotation, default_value }) }
+    if i < end {
+      let mut key = name(p, i)
+      if mutable || i + 1 < colon {
+        let start = if mutable { i - 1 } else { i }
+        let text = if mutable && p.w[i] == "self" { "self" } else { "param$" + params.len().to_string() }
+        key = Name { text, span: span(p, start, colon) }
+        arena = lower(l, p, pattern(p, i, colon, 0), arena)?
+        let pat = arena.len() - 1
+        if mutable { arena[pat] = Expr { span: key.span, ..arena[pat] } }
+        arena = arena.push(Expr { span: key.span, kind: Syntax.Expr(ExprKind.Var(key)), children: [] })
+        bindings = bindings.push(arena.len())
+        arena = arena.push(Expr { span: key.span, kind: Syntax.Stmt(Statement.Bind), children: [pat, pat + 1] })
+        for j in start..<colon {
+          if p.w[j] != "mut" || j + 1 >= colon { continue }
+          let n = name(p, j + 1)
+          arena = arena.push(Expr { span: n.span, kind: Syntax.Expr(ExprKind.Var(n)), children: [] })
+          bindings = bindings.push(arena.len())
+          arena = arena.push(Expr { span: n.span, kind: Syntax.Stmt(Statement.Let(n, false, true)), children: [arena.len() - 1] })
+        }
+      }
+      params = params.push(Param { name: key, borrowed, mutable, annotation, default_value })
+    }
     i = end + 1
   }
   i = p.close[params_start] + 1
@@ -1163,8 +2250,15 @@ fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Re
   let signature = Prototype { name: name(p, key), generics: generics(p, key + 1), params, result, effect_row, bounds, asynchronous: head.asynchronous }
   let mut implementation: Option[Function] = None
   if i < b && p.w[i] == "{" {
-    let body = block(p, i, p.close[i], 0)
-    arena = lower(l, p, body.nodes, arena)?
+    let mut aliases = p.aliases
+    for param in params { aliases = aliases.remove(param.name.text) }
+    let scoped = Input { aliases, ..p }
+    let body = block(scoped, i, p.close[i], 0)
+    arena = lower(l, scoped, body.nodes, arena)?
+    if !bindings.is_empty() {
+      let tail = arena.len() - 1
+      arena = arena.push(Expr { span: arena[tail].span, kind: Syntax.Expr(ExprKind.Block), children: bindings.push(tail) })
+    }
     implementation = Some(Function { signature, visibility: head.visibility, attributes: head.attrs, preconditions, postconditions, measure, body: arena.len() - 1 })
     i = body.pos
   }
@@ -1192,7 +2286,7 @@ fn fields(l: Lexed, p: Input, open: Int, previous: Array[Expr]) -> Result[Fields
     }
     let eq = until(p, i, end, ["="])
     let positional = p.w[open] == "("
-    let key = if positional { Name { text: items.len().to_string(), span: span(p, i, eq) } } else { name(p, i) }
+    let key = if positional { Name { text: items.len().to_string(), span: name(p, i).span } } else { name(p, i) }
     let start = if positional || i + 2 > eq { i } else { i + 2 }
     let mut default_value: Option[Int] = None
     if eq + 1 < end {
@@ -1215,6 +2309,7 @@ fn import_item(p: Input, a: Int, b: Int, visibility: Visibility) -> ast.Import {
       break
     }
     if p.w[i] == "{" {
+      alias = Name { text: "%" + path, ..alias }
       names = words(p, i + 1, p.close[i])
       break
     }
@@ -1227,10 +2322,33 @@ fn import_item(p: Input, a: Int, b: Int, visibility: Visibility) -> ast.Import {
   ast.Import { path, alias, names, visibility }
 }
 
+// A tag shared between enums must carry its owner even on its declaration.
+fn shared_tags(p: Input, nodes: Array[Node]) -> Set[String] {
+  let mut seen: Set[String] = Set.new()
+  let mut shared: Set[String] = Set.new()
+  for n in nodes {
+    if n.kind != "Enum" { continue }
+    let end = index(p, n.end)
+    let open = until(p, index(p, n.start), end, ["{"])
+    let mut i = open + 1
+    while i < p.close[open] {
+      let tag = p.w[i]
+      if p.ts[i].kind == Kind.Ident && tag.get(0).unwrap().is_uppercase() {
+        if seen.contains(tag) { shared = shared.insert(tag) }
+        seen = seen.insert(tag)
+      }
+      i = p.close[i] + 1
+    }
+  }
+  shared
+}
+
 pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] {
   let l = lexer.lex(source)
-  let p = prepare(l)
-  let tree = checked(inspect_input(l, p))?
+  let initial = prepare(l)
+  let tree = checked(inspect_input(l, initial))?
+  let shared = shared_tags(initial, tree.nodes)
+  let p = Input { shared, ..initial }
   let mut module_name: Option[String] = None
   let first = nl(p, 0)
   if p.w[first] == "module" {
@@ -1246,6 +2364,7 @@ pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] {
   let mut traits: Array[ast.Trait] = []
   let mut impls: Array[ast.Impl] = []
   let mut macros: Array[Function] = []
+  let mut attributes: Array[Attribute] = []
   let mut proofs: Array[ast.Theorem] = []
   let mut consts: Array[ast.Const] = []
   let mut arena: Array[Expr] = []
@@ -1256,6 +2375,7 @@ pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] {
     }
     let b = index(p, n.end)
     let h = prefix(p, index(p, n.start), b)
+    for attr in h.attrs { if !["ghost", "lemma", "generator"].contains(attr.name.text) { attributes = attributes.push(attr) } }
     let a = h.next + 1
     if a >= b { continue }
     let key = name(p, a)
@@ -1291,13 +2411,34 @@ pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] {
         let fs = fields(l, p, open, arena)?
         arena = fs.arena
         let mut members = fs.items
+        for field in members { attributes = attributes.concat(field.attributes) }
+        if p.w[open] == "(" {
+          for k in 0..<members.len() { members[k] = ast.Field { visibility, ..members[k] } }
+        }
+        let mut getter: Option[ast.Impl] = None
         if n.kind == "Newtype" && after + 1 < b {
-          let base = ty(p, after + 1, until(p, after + 1, b, ["where"]))
+          let split = until(p, after + 1, b, ["where"])
+          let base = ty(p, after + 1, split)
+          let mut predicate: Option[Int] = None
+          if split + 1 < b {
+            arena = lower(l, p, expr(p, split + 1, b, 1, 0).nodes, arena)?
+            predicate = Some(arena.len() - 1)
+          }
+          let generated = derive.wrapper(arena, key, base, predicate, visibility)
+          arena = generated.arena
+          functions = functions.push(generated.constructor)
+          getter = Some(generated.getter)
           members = [ast.Field { name: Name { text: "@inner", span: key.span }, ty: base, visibility: Visibility.Private, attributes: [], default_value: None }]
         }
         let generated = derive.expand(derive.Generated { impls, arena }, key, params, h.attrs, members, None)?
         impls = generated.impls
         arena = generated.arena
+        match getter { Some(g) => { impls = impls.push(g) }, None => () }
+        for predicate in fs.invariants {
+          let checked = derive.checked_record(arena, key, params, members, predicate, visibility)
+          functions = functions.push(checked.constructor)
+          arena = checked.arena
+        }
         for field in members {
           match field.default_value {
             Some(body) => { functions = functions.push(default_helper(key, params, field, body)) },
@@ -1315,13 +2456,16 @@ pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] {
           i = v.next
           if i >= p.close[open] { break }
           let mut items: Array[ast.Field] = []
+          attributes = attributes.concat(v.attrs)
           let label = name(p, i)
           i += 1
           if p.w[i] == "(" || p.w[i] == "{" {
             let fs = fields(l, p, i, arena)?
             arena = fs.arena
             items = fs.items
+            for field in items { attributes = attributes.concat(field.attributes) }
             if p.w[i] == "{" {
+              for k in 0..<items.len() { items[k] = ast.Field { visibility, ..items[k] } }
               let payload = Name { text: key.text + "@" + label.text, span: label.span }
               let generated = derive.expand(derive.Generated { impls, arena }, payload, params, h.attrs, items, None)?
               impls = generated.impls
@@ -1334,7 +2478,8 @@ pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] {
             }
             i = p.close[i] + 1
           }
-          variants = variants.push(ast.Variant { name: label, fields: items, attributes: v.attrs })
+          let scoped = if shared.contains(label.text) { Name { text: key.text + "@" + label.text, ..label } } else { label }
+          variants = variants.push(ast.Variant { name: scoped, fields: items, attributes: v.attrs })
         }
         let generated = derive.expand(derive.Generated { impls, arena }, key, params, h.attrs, [], Some(variants))?
         impls = generated.impls
@@ -1346,32 +2491,87 @@ pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] {
         let mut methods: Array[Prototype] = []
         let mut bodies: Array[Function] = []
         let mut associated: Array[Name] = []
+        let mut definitions: Array[(Name, TypeExpr)] = []
         let mut i = open + 1
         while i < p.close[open] {
           let member = prefix(p, i, p.close[open])
+          attributes = attributes.concat(member.attrs)
           i = member.next
           if i >= p.close[open] { break }
           if p.w[i] == "fn" {
-            let m = method(l, p, member, p.close[open], arena)?
+            let start = if p.w[a] == "[" { p.close[a] + 1 } else { a }
+            let split = until(p, start, open, ["for"])
+            let owner = if n.kind == "Trait" { "" } else if split < open { p.w[split + 1] } else { p.w[start] }
+            let m = method(l, Input { owner, ..p }, member, p.close[open], arena)?
             arena = m.arena
             methods = methods.push(m.signature)
             match m.implementation { Some(f) => { bodies = bodies.push(f) }, None => () }
             i = m.next
           } else {
-            if p.w[i] == "type" { associated = associated.push(name(p, i + 1)) }
+            if p.w[i] == "type" {
+              associated = associated.push(name(p, i + 1))
+              if i + 3 < p.close[open] && p.w[i + 2] == "=" {
+                let stop = until(p, i + 3, p.close[open], [";", "\n"])
+                definitions = definitions.push((name(p, i + 1), ty(p, i + 3, stop)))
+                i = stop
+                continue
+              }
+            }
             i = p.close[i] + 1
           }
         }
         if n.kind == "Trait" {
           let mut supers: Array[Name] = []
           for j in after..<open { if p.ts[j].kind == Kind.Ident { supers = supers.push(name(p, j)) } }
-          traits = traits.push(ast.Trait { name: key, generics: params, supers, associated, methods, defaults: bodies, visibility })
+          let mut defaults: Array[Function] = []
+          for f in bodies {
+            let s = f.signature
+            let self_param = TypeParam { equations: [], name: Name { text: "Self", span: s.name.span }, constant: false, bounds: [TypeExpr { kind: TypeKind.Named(key, []), span: key.span }] }
+            defaults = defaults.push(Function { signature: Prototype { generics: [self_param].concat(s.generics), ..s }, ..f })
+          }
+          traits = traits.push(ast.Trait { name: key, generics: params, supers, associated, methods, defaults, visibility })
         } else {
           let start = if p.w[a] == "[" { p.close[a] + 1 } else { a }
           let split = until(p, start, open, ["for"])
           let interface = if split < open { Some(ty(p, start, split)) } else { None }
-          let target = ty(p, if split < open { split + 1 } else { start }, open)
-          impls = impls.push(ast.Impl { bounds: [], generics: generics(p, a), target, interface, methods: bodies, derived: false })
+          let mut target = ty(p, if split < open { split + 1 } else { start }, open)
+          let inherited = generics(p, a)
+          let mut declared = inherited
+          match target.kind {
+            TypeKind.Tuple(_) => {
+              let mut actual: Array[TypeExpr] = []
+              for g in inherited { actual = actual.push(TypeExpr { kind: TypeKind.Named(g.name, []), span: g.name.span }) }
+              target = TypeExpr { kind: TypeKind.Named(Name { text: "@tuple", span: target.span }, actual), ..target }
+            },
+            TypeKind.Named(owner, args) if !args.is_empty() => {
+              if inherited.is_empty() && interface == None {
+                for k in 0..<args.len() {
+                  declared = declared.push(TypeParam { equations: [], name: Name { text: "%S" + k.to_string(), span: owner.span }, constant: false, bounds: [] })
+                }
+              } else {
+                let mut actual: Array[TypeExpr] = []
+                for g in inherited { actual = actual.push(TypeExpr { kind: TypeKind.Named(g.name, []), span: g.name.span }) }
+                target = TypeExpr { kind: TypeKind.Named(owner, actual), ..target }
+              }
+            },
+            _ => (),
+          }
+          let mut retained: Array[Function] = []
+          for f in bodies {
+            let sig = f.signature
+            let mut label = sig.name
+            let hoisted = interface == None && (sig.params.is_empty() || sig.params[0].name.text != "self")
+            if hoisted { label = Name { text: p.w[start] + "@" + label.text, ..label } }
+            let mut inputs: Array[Param] = []
+            for arg in sig.params {
+              inputs = inputs.push(Param { annotation: specialize_type(arg.annotation, target), ..arg })
+            }
+            let signature = Prototype { name: label, generics: inherited.concat(sig.generics), result: specialize_type(sig.result, target), params: inputs, ..sig }
+            let m = Function { signature, ..f }
+            if hoisted { functions = functions.push(m) }
+            else { retained = retained.push(m) }
+          }
+          impls = impls.push(ast.Impl { associated: definitions, bounds: [], generics: declared, target, interface, methods: retained, derived: false })
         }
       },
       "Theorem" => {
@@ -1389,8 +2589,57 @@ pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] {
   for item in impls { if !item.derived { owners = owners.concat(item.methods) } }
   let lifted = lift(l, p, owners, arena)?
   arena = lifted.arena
-  functions = witnesses(functions.concat(lifted.items), traits)
-  Ok(Program { cst: tree, module_name, imports, aliases, traits, templates: [], impls, functions, macros, operations, proofs, structs, enums, consts, synthetic: [], arena })
+  consts = consts.concat(lifted.consts)
+  let mut parents: Map[String, Array[Name]] = Map.new()
+  for t in traits { if !t.supers.is_empty() { parents = parents.insert(t.name.text, t.supers) } }
+  let mut records: Map[String, Array[TypeParam]] = Map.new()
+  for r in structs { if r.generics.iter().any(fn(g: TypeParam) { !g.bounds.is_empty() }) { records = records.insert(r.name.text, r.generics) } }
+  for k in 0..<traits.len() {
+    let t = traits[k]
+    traits[k] = ast.Trait { defaults: expand_methods(t.defaults, [], parents), ..t }
+  }
+  for k in 0..<impls.len() {
+    let item = impls[k]
+    let record = match item.target.kind { TypeKind.Named(n, _) => records.get(n.text).unwrap_or([]), _ => [] }
+    let bounds = expanded_bounds(item.generics, item.bounds, record, parents)
+    impls[k] = ast.Impl { bounds, methods: expand_methods(item.methods, record, parents), ..item }
+  }
+  for k in 0..<functions.len() {
+    let f = functions[k]
+    let s = f.signature
+    let owner = s.name.text.split("@")[0]
+    let record = if s.name.text.contains("@") && !s.name.text.contains("@default$") { records.get(owner).unwrap_or([]) } else { [] }
+    let bounds = expanded_bounds(s.generics, s.bounds, record, parents)
+    functions[k] = Function { signature: Prototype { bounds, ..s }, ..f }
+  }
+  functions = witnesses(functions.concat(lifted.items), traits, false)
+  let statics = static_traits(traits)
+  for k in 0..<impls.len() {
+    let item = impls[k]
+    if item.generics.is_empty() && item.interface != None { continue }
+    match item.interface {
+      None => { impls[k] = ast.Impl { methods: witnesses(item.methods, traits, true), ..item } },
+      Some(t) => {
+        let key = match t.kind { TypeKind.Named(n, _) => n.text, _ => "" }
+        if !statics.contains(key) && !["Default", "Parse", "From", "TryFrom"].contains(key) { continue }
+        let mut methods = item.methods
+        for j in 0..<methods.len() {
+          let f = methods[j]
+          let s = f.signature
+          let mut args = s.params
+          if !args.is_empty() && args[0].name.text == "self" { continue }
+          for g in item.generics { if !g.constant { args = args.push(witness(g)) } }
+          methods[j] = Function { signature: Prototype { params: args, ..s }, ..f }
+        }
+        impls[k] = ast.Impl { methods, ..item }
+      },
+    }
+  }
+  let layouts = layout.expand(structs, arena)
+  arena = layouts.arena
+  functions = functions.concat(layouts.functions)
+  impls = layouts.impls.concat(impls)
+  Ok(Program { attributes, bitfields: layouts.bitfields, cst: tree, module_name, imports, aliases, traits, templates: [], impls, functions, macros, operations, proofs, structs, enums, consts, synthetic: layouts.origins, arena })
 }
 
 // Default expressions are evaluated at construction time. A private function
@@ -1434,6 +2683,62 @@ fn inspect_comptime() {
   assert match program.arena[inner.children[0]].kind { Syntax.Expr(ExprKind.MacroCall(n)) => n.text == "m", _ => false }
 }
 
+// Struct bounds are inherited by parameter position. Expand supertraits
+// breadth-first and keep the declaration span of each inherited bound.
+fn expanded_bounds(params: Array[TypeParam], extra: Array[ast.WhereBound], record: Array[TypeParam], parents: Map[String, Array[Name]]) -> Array[ast.WhereBound] {
+  if record.is_empty() && parents.is_empty() {
+    return extra
+  }
+  let mut all: Array[ast.WhereBound] = []
+  for g in params {
+    if !g.constant {
+      for t in g.bounds { all = all.push(ast.WhereBound { param: g.name, bound: t }) }
+    }
+  }
+  let start = all.len()
+  all = all.concat(extra)
+  let mut seen: Set[(String, String)] = Set.new()
+  for pair in all {
+    match pair.bound.kind { TypeKind.Named(n, _) => { seen = seen.insert((pair.param.text, n.text)) }, _ => () }
+  }
+  for j in 0..<record.len() {
+    if j >= params.len() { break }
+    let key = params[j].name
+    for ty in record[j].bounds {
+      match ty.kind {
+        TypeKind.Named(n, _) if !seen.contains((key.text, n.text)) => {
+          seen = seen.insert((key.text, n.text))
+          all = all.push(ast.WhereBound { param: key, bound: ty })
+        },
+        _ => (),
+      }
+    }
+  }
+  let mut j = 0
+  while j < all.len() {
+    let pair = all[j]
+    j += 1
+    let names = match pair.bound.kind { TypeKind.Named(n, _) => parents.get(n.text).unwrap_or([]), _ => [] }
+    for n in names {
+      let key = (pair.param.text, n.text)
+      if seen.contains(key) { continue }
+      seen = seen.insert(key)
+      all = all.push(ast.WhereBound { param: pair.param, bound: TypeExpr { span: n.span, kind: TypeKind.Named(n, []) } })
+    }
+  }
+  all[start..<all.len()]
+}
+
+fn expand_methods(methods: Array[Function], record: Array[TypeParam], parents: Map[String, Array[Name]]) -> Array[Function] {
+  let mut output: Array[Function] = []
+  for f in methods {
+    let s = f.signature
+    let bounds = expanded_bounds(s.generics, s.bounds, record, parents)
+    output = output.push(Function { signature: Prototype { bounds, ..s }, ..f })
+  }
+  output
+}
+
 // A static method has no receiver to carry its type argument at runtime.
 fn static_traits(traits: Array[ast.Trait]) -> Set[String] {
   let mut seen: Set[String] = Set.new()
@@ -1462,7 +2767,7 @@ fn witness(g: TypeParam) -> Param {
   Param { name: key, annotation: Some(ty), borrowed: false, mutable: false, default_value: None }
 }
 
-fn witnesses(fs: Array[Function], traits: Array[ast.Trait]) -> Array[Function] {
+fn witnesses(fs: Array[Function], traits: Array[ast.Trait], inherent: Bool) -> Array[Function] {
   let statics = static_traits(traits)
   let mut declared: Set[String] = Set.new()
   for t in traits { declared = declared.insert(t.name.text) }
@@ -1476,7 +2781,7 @@ fn witnesses(fs: Array[Function], traits: Array[ast.Trait]) -> Array[Function] {
       for item in s.bounds { if item.param.text == g.name.text { bounds = bounds.push(item.bound) } }
       for bound in bounds {
         let key = match bound.kind { TypeKind.Named(n, _) => n.text, _ => "" }
-        let standard = ["Default", "Parse", "Codec", "From", "TryFrom"].contains(key) || !s.asynchronous && ["Add", "Sub", "Mul", "Div", "Rem", "Neg"].contains(key)
+        let standard = ["Default", "Parse", "From", "TryFrom"].contains(key) || !inherent && key == "Codec" || !inherent && !s.asynchronous && ["Add", "Sub", "Mul", "Div", "Rem", "Neg"].contains(key)
         if statics.contains(key) || standard && !declared.contains(key) {
           params = params.push(witness(g))
           break
@@ -1488,20 +2793,31 @@ fn witnesses(fs: Array[Function], traits: Array[ast.Trait]) -> Array[Function] {
   out
 }
 
-struct Lifted { items: Array[Function], arena: Array[Expr] }
+struct Lifted { consts: Array[ast.Const], items: Array[Function], arena: Array[Expr] }
 
 fn source_order(f: Function) -> Int { f.signature.name.span.start }
 
 fn lift(l: Lexed, p: Input, owners: Array[Function], previous: Array[Expr]) -> Result[Lifted, Diagnostic] {
   let mut items: Array[Function] = []
+  let mut consts: Array[ast.Const] = []
   let mut taken: Set[String] = Set.new()
   let mut arena = previous
   for owner in owners.sort_by_key(source_order) {
     let body = arena[owner.body].span
+    let mut locals: Array[(Int, Name)] = []
     let mut i = index(p, body.start) + 1
     let b = index(p, body.end)
     while i + 1 < b {
-      if p.w[i] == "fn" && p.ts[i + 1].kind == Kind.Ident {
+      if p.w[i] == "const" && i + 2 < b && p.w[i + 2] == ":" {
+        let eq = until(p, i + 3, b, ["="])
+        if eq + 1 >= b { break }
+        let init = expr(p, eq + 1, b, 1, 0)
+        arena = lower(l, p, init.nodes, arena)?
+        let key = Name { text: p.w[i + 1] + "%" + consts.len().to_string(), ..name(p, i + 1) }
+        locals = locals.push((i, key))
+        consts = consts.push(ast.Const { name: key, ty: ty(p, i + 3, eq), value: arena.len() - 1, visibility: Visibility.Private })
+        i = init.pos
+      } else if p.w[i] == "fn" && p.ts[i + 1].kind == Kind.Ident {
         let head = Prefix { next: i, visibility: Visibility.Private, attrs: [], asynchronous: p.w[i - 1] == "async" }
         let m = method(l, p, head, b, arena)?
         arena = m.arena
@@ -1517,6 +2833,7 @@ fn lift(l: Lexed, p: Input, owners: Array[Function], previous: Array[Expr]) -> R
             }
             taken = taken.insert(text)
             let key = Name { text, ..s.name }
+            locals = locals.push((i, key))
             items = items.push(Function { signature: Prototype { name: key, ..s }, ..f })
           },
           None => (),
@@ -1524,8 +2841,24 @@ fn lift(l: Lexed, p: Input, owners: Array[Function], previous: Array[Expr]) -> R
         i = m.next
       } else { i += 1 }
     }
+    for (decl, key) in locals {
+      let mut open = decl - 1
+      while open > 0 && (p.w[open] != "{" || p.close[open] < decl) { open -= 1 }
+      let from = p.ts[open].start
+      let end = p.ts[p.close[open]].end
+      for id in 0..<arena.len() {
+        let e = arena[id]
+        if e.span.start < from || e.span.end > end { continue }
+        let kind = match e.kind {
+          Syntax.Expr(ExprKind.Call(n)) if n.text == p.w[decl + 1] || taken.contains(n.text) && p.w[index(p, n.span.start)] == p.w[decl + 1] => ExprKind.Call(Name { text: key.text, ..n }),
+          Syntax.Expr(ExprKind.Var(n)) if n.text == p.w[decl + 1] || taken.contains(n.text) && p.w[index(p, n.span.start)] == p.w[decl + 1] => ExprKind.Var(Name { text: key.text, ..n }),
+          _ => continue,
+        }
+        arena[id] = Expr { kind: Syntax.Expr(kind), ..e }
+      }
+    }
   }
-  Ok(Lifted { items, arena })
+  Ok(Lifted { items, arena, consts })
 }
 
 @test

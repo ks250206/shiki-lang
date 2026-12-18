@@ -99,7 +99,7 @@ shiki run compiler/main.shiki --stdin -- recover < examples/hello.shiki
 shiki run compiler/main.shiki --stdin -- fmt < examples/hello.shiki
 ```
 
-`parse` は構文ノードを子から親の順に出力し、`--` の後にシグネチャ、宣言、型付きの構文ノードを出力します。子の番号は先に出力されたノードを指します。マクロ呼び出しと `comptime` ブロックは未評価のまま保持します。位置は UTF-8 バイト単位の半開区間です。`recover` はエラーノードを残し、末尾に診断を付けます。`fmt` は整形結果または診断を出力します。対応する文法は Rust 版の一部です。正式な検査には通常の CLI を使ってください。`cargo test -p shiki-cli --test selfhost_parser` で両実装を比較できます。
+`parse` は CST を子から親の順に出力し、`--` の後に `ast.describe_program` で正規化した宣言と本体を出力します。式は子が先に並びます。ソース位置は UTF-8 バイト単位の半開区間です。マクロ呼び出し、定数の初期化式、`comptime` ブロックは未評価のまま保持します。`recover` はエラーノードを残し、末尾に診断を付けます。`fmt` は整形結果または診断を出力します。通常の CLI は Rust 版を使います。`cargo test -p shiki-cli --test selfhost_parser` でリポジトリのソースを使って両実装を比較できます。
 
 ### Core IR の dump と verifier
 
