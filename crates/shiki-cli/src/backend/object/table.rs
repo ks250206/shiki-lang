@@ -30,14 +30,18 @@ pub fn table(
         .iter()
         .map(|(_, s)| Lines::new(s))
         .collect::<Vec<_>>();
+    let generated = Lines::new("");
     for (name, span) in frames
         .iter()
         .map(|f| (f.name.as_str(), f.span))
         .chain(sites.iter().map(|&s| ("", s)))
     {
-        let path = &sources[span.file].0;
-        let (l, c) = lines[span.file].line_column(span.start);
-        let (el, ec) = lines[span.file].line_column(span.end);
+        let path = sources
+            .get(span.file)
+            .map_or("<generated>", |s| s.0.as_str());
+        let line = lines.get(span.file).unwrap_or(&generated);
+        let (l, c) = line.line_column(span.start);
+        let (el, ec) = line.line_column(span.end);
         words.extend([
             word(span.file)?,
             word(span.start)?,

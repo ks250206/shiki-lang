@@ -66,11 +66,11 @@ Apple M4 Max、macOS 27.2.1 で小規模例を各 25 回測定しました。CLI
 
 ### Shiki から Core をリンクする
 
-開発者向けの `compiler/main.shiki` の `link` は Core JSON を検証し、ホスト用 Object と C99 ランタイムをリンクします。次は macOS での最小例です。Linux では拡張子を `.so` に変更してください。信頼するチェックアウトと `CC` でのみ実行してください。Python のホストが FFI とリンカーの引数を今回のビルドに限定し、成功時だけ出力を置き換えます。Core のエラーは `SHK-B001`、ABI・リンク・出力先のエラーは `SHK-B002` です。 ([ADR 0292](https://github.com/ks250206/shiki-lang/blob/main/specification/0292-compiler-c-abi-and-shiki-linker-driver.md))
+開発用の例は今回の実行に必要なポリシーを作り、Shiki の `link` を起動します。Shiki が `core.json` を書き、作業ディレクトリだけを `shiki_emit_v1` に渡して C99 ドライバーを実行し、成功時に出力をアトミックに置き換えます。Python は不要です。信頼できるチェックアウト、出力先、コンパイラライブラリ（macOS は `libshiki_compiler.dylib`、Linux は `libshiki_compiler.so`、Windows は `shiki_compiler.dll`）を使ってください。`CC` は単一の実行ファイルで、既定は `cc`、Windows は `clang` です。Windows では出力名を `demo.exe` にします。Core のエラーは `SHK-B001`、ABI・リンク・ファイル操作のエラーは `SHK-B002` です。 ([ADR 0292](https://github.com/ks250206/shiki-lang/blob/main/specification/0292-compiler-c-abi-and-shiki-linker-driver.md))
 
 ```sh
 cargo build -p shiki-cli
-python3 scripts/link_core.py target/debug/shiki target/debug/libshiki_compiler.dylib ./demo < crates/shiki-cli/tests/selfhost_link/minimal.json
+cargo run -p shiki-cli --example link_core -- ./demo < crates/shiki-cli/tests/selfhost_link/minimal.json
 ./demo
 ```
 

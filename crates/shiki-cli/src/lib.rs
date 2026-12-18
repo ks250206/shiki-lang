@@ -19,64 +19,158 @@ struct Input {
     core: ir::Program<ir::core::Function>,
 }
 
-fn emit(input: Input, dir: &Path) -> Result<(), i64> {
+type Failure = (i64, String);
+
+fn write(dir: &Path, name: &str, data: &[u8]) -> Result<(), Failure> {
+    use std::io::Write;
+    fs::File::create_new(dir.join(name))
+        .and_then(|mut f| f.write_all(data))
+        .map_err(|e| (5, format!("{name}: {e}")))
+}
+
+fn emit(dir: &Path) -> Result<(), Failure> {
+    let data = fs::read(dir.join("core.json")).map_err(|e| (5, format!("core.json: {e}")))?;
+    let input: Input = serde_json::from_slice(&data).map_err(|e| (1, e.to_string()))?;
     if !shiki_rt::check_abi(input.abi) {
-        return Err(4);
+        return Err((
+            4,
+            format!(
+                "expected {}, found {}",
+                shiki_rt::SHIKI_RT_ABI_VERSION,
+                input.abi
+            ),
+        ));
     }
     if input.sources.len() != input.core.source_file_count {
-        return Err(2);
+        return Err((2, "sources length differs from source_file_count".into()));
     }
-    let verified = ir::verify(&input.core).map_err(|_| 2)?;
+    let verified = ir::verify(&input.core).map_err(|errors| {
+        let reason = errors.first().map_or_else(
+            || "invalid Core".into(),
+            |v| {
+                format!(
+                    "{:?} at file {} bytes {}..{}",
+                    v.kind, v.span.file, v.span.start, v.span.end
+                )
+            },
+        );
+        (2, reason)
+    })?;
     let bytes = native_codegen::verified_object(&verified, |frames, sites| {
         table::table(&input.sources, frames, sites)
     })
-    .map_err(|_| 3)?;
-    validation::validate(&bytes).map_err(|_| 4)?;
-    for (name, data) in [
-        ("program.o", bytes),
-        (
-            "runtime.c",
-            shiki_rt::c_runtime_source().as_bytes().to_vec(),
-        ),
-    ] {
-        use std::io::Write;
-        fs::File::create_new(dir.join(name))
-            .and_then(|mut f| f.write_all(&data))
-            .map_err(|_| 5)?;
-    }
-    Ok(())
+    .map_err(|e| {
+        let reason = match e {
+            native_codegen::Error::Unsupported(u) => format!("unsupported feature: {}", u.feature),
+            native_codegen::Error::Plan(message) => message.to_owned(),
+            native_codegen::Error::Verification(message) => message,
+            native_codegen::Error::Module(error) => error.to_string(),
+        };
+        (3, reason)
+    })?;
+    validation::validate(&bytes).map_err(|e| (4, e))?;
+    write(dir, "program.o", &bytes)?;
+    write(dir, "runtime.c", shiki_rt::c_runtime_source().as_bytes())
 }
 
-unsafe fn decode(ptr: *const i64, n: usize) -> Result<String, i64> {
-    if ptr.is_null() || n > 65536 {
-        return Err(1);
+unsafe fn decode(ptr: *const i64, n: usize) -> Option<String> {
+    if ptr.is_null() || !ptr.is_aligned() || !(1..4096).contains(&n) {
+        return None;
     }
-    // SAFETY: caller supplies a live, aligned array for the duration of this call.
+    // SAFETY: the caller retains the checked array for this call.
     unsafe { std::slice::from_raw_parts(ptr, n) }
         .iter()
-        .map(|&x| u32::try_from(x).ok().and_then(char::from_u32).ok_or(1))
+        .map(|&x| char::from_u32(u32::try_from(x).ok()?).filter(|&c| c != '\0'))
         .collect()
 }
 
-/// Verify Core and stage the host object and matching C runtime in a fresh directory.
+/// Verify core.json and stage the host object and matching C runtime.
 ///
 /// # Safety
-/// Both arrays must be readable, aligned and immutable for their stated lengths.
-/// The trusted host must own the staging directory and clean it on failure.
+/// For an aligned non-null pointer and 1..4096 scalars, the array must be
+/// readable and immutable throughout the call. The trusted caller owns the
+/// private directory and removes it after success or failure.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn shiki_emit_v1(
-    json: *const i64,
-    n: usize,
-    path: *const i64,
-    m: usize,
-) -> i64 {
-    std::panic::catch_unwind(|| -> Result<(), i64> {
-        // SAFETY: the two input slices satisfy the exported contract.
-        let (text, dir) = unsafe { (decode(json, n)?, decode(path, m)?) };
-        let input = serde_json::from_str(&text).map_err(|_| 1)?;
-        emit(input, Path::new(&dir))
-    })
-    .unwrap_or(Err(6))
-    .err()
-    .unwrap_or(0)
+pub unsafe extern "C" fn shiki_emit_v1(path: *const i64, n: usize) -> i64 {
+    // SAFETY: the caller guarantees the exported slice contract.
+    let Some(path) = (unsafe { decode(path, n) }) else {
+        return 1;
+    };
+    let dir = Path::new(&path);
+    match std::panic::catch_unwind(|| emit(dir))
+        .unwrap_or_else(|_| Err((6, "internal compiler panic".into())))
+    {
+        Ok(()) => 0,
+        Err((status, reason)) => {
+            let _ = write(dir, "error.txt", reason.as_bytes());
+            status
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn rejects_invalid_paths() {
+        let data = [0_i64; 4096];
+        // SAFETY: rejected pointers are checked before constructing a slice.
+        unsafe {
+            assert_eq!(shiki_emit_v1(std::ptr::null(), 1), 1);
+            assert_eq!(shiki_emit_v1(data.as_ptr().byte_add(1), 1), 1);
+            assert_eq!(shiki_emit_v1(data.as_ptr(), data.len()), 1);
+            for value in [-1, 0, 0xd800, 0x110000] {
+                assert_eq!(shiki_emit_v1(&value, 1), 1);
+            }
+        }
+    }
+
+    fn call(dir: &Path) -> i64 {
+        let path = dir
+            .to_str()
+            .unwrap()
+            .chars()
+            .map(|c| c as i64)
+            .collect::<Vec<_>>();
+        // SAFETY: the vector remains live and the test owns the directory.
+        unsafe { shiki_emit_v1(path.as_ptr(), path.len()) }
+    }
+
+    const MINIMAL: &str = include_str!("../tests/selfhost_link/minimal.json");
+
+    #[test]
+    fn reports_invalid_input_and_collisions() {
+        for (input, status, reason) in [("{", 1, "EOF"), (MINIMAL, 5, "program.o")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            fs::write(dir.join("core.json"), input).unwrap();
+            fs::write(dir.join("program.o"), "original").unwrap();
+            assert_eq!(call(dir), status);
+            assert!(
+                fs::read_to_string(dir.join("error.txt"))
+                    .unwrap()
+                    .contains(reason)
+            );
+            assert_eq!(fs::read(dir.join("program.o")).unwrap(), b"original");
+        }
+    }
+
+    #[test]
+    fn frames_without_source_text() {
+        for synthetic in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut v: Value = serde_json::from_str(MINIMAL).unwrap();
+            if synthetic {
+                v["core"]["functions"][0]["signature"]["item"]["span"] =
+                    json!({"file":999999,"start":2147483648u32,"end":2147483648u32});
+            } else {
+                v["sources"] = json!([]);
+                v["core"]["source_file_count"] = json!(0);
+            }
+            fs::write(tmp.path().join("core.json"), v.to_string()).unwrap();
+            assert_eq!(call(tmp.path()), 0);
+        }
+    }
 }

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 const cwd = new URL('../../', import.meta.url)
 const target = 'wasm32-wasip1'
 const metadata = JSON.parse(execFileSync('cargo', ['metadata', '--format-version', '1', '--no-deps'], {cwd}))
-execFileSync('cargo', ['build', '--locked', '--release', '--target', target, '-p', 'shiki-cli'], {
+execFileSync('cargo', ['build', '--locked', '--release', '--target', target, '-p', 'shiki-cli', '--bin', 'shiki'], {
   cwd, stdio: 'inherit',
   env: {
     ...process.env,

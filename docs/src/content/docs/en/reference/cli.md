@@ -53,6 +53,14 @@ shiki build app.shiki --target core-ir | shiki run compiler/main.shiki --stdin -
 
 A program that verifies prints one `ok` line. Otherwise each violation is one `function declaration block instruction value span kind` line, for example `f1 - b3 i0 v5 @2:39..82 TypeMismatch(Int, Bool)`. A missing part is `-`. The order and the kinds are those of `ir::verify`. Text that is not a dump prints `! line N: reason`. `cargo test -p shiki-cli --test selfhost_ir` checks that the dump matches the Rust one byte for byte and that the rejection reasons match on every case of the shared corpus `compiler/ir_corpus.shiki`. Run the same test with `SHIKI_BLESS=1` to regenerate the corpus. `shiki test compiler` checks every corpus case in Shiki alone.
 
+### Linking Core from Shiki
+
+```sh
+shiki run /path/to/compiler/main.shiki --stdin --policy policy.json -- link OUTPUT CC TARGET PREFIX < core.json
+```
+
+Run in the output directory with `files.root` set to that directory and `files.temp` set to `.`. The Shiki driver stages `core.json` and calls `shiki_emit_v1(Array[Int]) -> Int` with the directory as Unicode scalars. Grant the matching trusted library (`libshiki_compiler.dylib`, `libshiki_compiler.so` or `shiki_compiler.dll`), file read/create/modify and the exact linker argv and environment. Use an absolute CC and target `msvc` or `host`. For input above 4 MiB, omit `--stdin`, append a relative JSON path after PREFIX and raise `file_limit` (up to 64 MiB). The [policy example](https://github.com/ks250206/shiki-lang/tree/main/crates/shiki-cli/examples/link_core) accepts that path after OUTPUT.
+
 ## Cranelift JIT
 
 `shiki run --target jit` and `shiki test --target jit` lower the whole checked program to Core IR, verify it, compile it to machine code with Cranelift and only then run it ([ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)). The default `shiki run` and `shiki test` are unchanged. The shared JIT and development object generator supports checked Int arithmetic, scalar comparisons and assertions, records, enums, guarded matches, closures, dynamic calls, arrays, strings, views, contracts, `?`, `defer`, `errdefer` and Console output within Core IR. Plain `@test` functions accept `--timeout-ms`. Exit codes, text and `--format json` diagnostics (code, message, UTF-8 byte span, and the `SHIKI_BACKTRACE` backtrace) and `shiki test` reports match the interpreter.
