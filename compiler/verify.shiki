@@ -24,7 +24,9 @@ pub enum Declaration {
   Adt(Int),
 }
 
-// `ViolationKind`, with every index as an `Int`.
+// `ViolationKind`, with every index as an `Int` holding a `usize` (see
+// `ir.index_text`): indices are compared with `ir.below` and printed with
+// `ir.index_text`, and effect rows are walked in `ir.ascending` order.
 pub enum ViolationKind {
   EntrySignatureMismatch,
   EdgeToEntry,
@@ -83,7 +85,7 @@ fn report(value: Option[Int], kind: ViolationKind) -> Array[Report] {
 // ---- types ----------------------------------------------------------------
 
 fn span_ok(p: ir.Program, s: ir.Span) -> Bool {
-  p.source_file_count == 0 || ir.is_synthetic(s) || s.file < p.source_file_count
+  p.source_file_count == 0 || ir.is_synthetic(s) || ir.below(s.file, p.source_file_count)
 }
 
 // Every declaration a type names must exist. `scope` is the number of type
@@ -94,7 +96,7 @@ fn ty_violations(p: ir.Program, t: ir.Ty, scope: Option[Int]) -> Array[Violation
     ir.Ty.Param(n) => {
       match scope {
         None => [ViolationKind.OpenType],
-        Some(count) => if n >= count { [ViolationKind.UnknownTypeParam(n)] } else { [] },
+        Some(count) => if !ir.below(n, count) { [ViolationKind.UnknownTypeParam(n)] } else { [] },
       }
     },
     ir.Ty.Adt(id, args) => {
@@ -116,7 +118,7 @@ fn ty_violations(p: ir.Program, t: ir.Ty, scope: Option[Int]) -> Array[Violation
     },
     ir.Ty.Dyn(id, args) => {
       let mut out: Array[ViolationKind] = []
-      if id >= p.traits.len() {
+      if !ir.below(id, p.traits.len()) {
         out = out.push(ViolationKind.UnknownTrait(id))
       }
       for a in args {
@@ -134,7 +136,7 @@ fn ty_violations(p: ir.Program, t: ir.Ty, scope: Option[Int]) -> Array[Violation
       out = out.concat(ty_violations(p, result, scope))
       out.concat(effects_violations(p, r))
     },
-    ir.Ty.Environment(f) => if f >= p.functions.len() { [ViolationKind.UnknownFunction(f)] } else { [] },
+    ir.Ty.Environment(f) => if !ir.below(f, p.functions.len()) { [ViolationKind.UnknownFunction(f)] } else { [] },
     _ => [],
   }
 }
@@ -142,8 +144,8 @@ fn ty_violations(p: ir.Program, t: ir.Ty, scope: Option[Int]) -> Array[Violation
 // Every operation must be declared and the row closed.
 fn effects_violations(p: ir.Program, r: ir.Effects) -> Array[ViolationKind] {
   let mut out: Array[ViolationKind] = []
-  for op in r.operations {
-    if op >= p.operations.len() {
+  for op in ir.ascending(r.operations) {
+    if !ir.below(op, p.operations.len()) {
       out = out.push(ViolationKind.UnknownEffect(op))
     }
   }
@@ -213,7 +215,7 @@ fn check_declarations(p: ir.Program) -> Array[Violation] {
 
 fn check_adt(p: ir.Program, d: Declaration, adt: ir.Adt) -> Array[Violation] {
   let mut out = span_check(p, d, adt.item.span)
-  if adt.module_id >= p.modules.len() {
+  if !ir.below(adt.module_id, p.modules.len()) {
     out = out.push(at_declaration(d, adt.item.span, ViolationKind.UnknownModule(adt.module_id)))
   }
   for param in adt.params {
@@ -298,7 +300,7 @@ fn check_function(p: ir.Program, id: Int, f: ir.Function) -> Array[Violation] {
   let empty: Map[Int, (Site, ir.Ty)] = Map.new()
   let mut c = Check { program: p, id, function: f, defs: empty, idom: [] }
   let mut head = span_in_range(c, sig.item.span)
-  if sig.module_id >= p.modules.len() {
+  if !ir.below(sig.module_id, p.modules.len()) {
     head = head.concat(report(None, ViolationKind.UnknownModule(sig.module_id)))
   }
   let mut out = located(c, None, None, sig.item.span, head)
@@ -339,7 +341,7 @@ fn register_definitions(c: Check) -> (Map[Int, (Site, ir.Ty)], Array[Violation])
     }
     for (index, def) in all {
       let mut rs: Array[Report] = []
-      if def.id >= count {
+      if !ir.below(def.id, count) {
         rs = rs.concat(report(Some(def.id), ViolationKind.ValueOutOfRange))
       }
       let position = match index {
@@ -502,7 +504,7 @@ fn args_against(c: Check, b: Int, position: Int, args: Array[Int], params: Array
 // ---- declarations seen from a function ------------------------------------
 
 fn function_known(c: Check, f: Int) -> (Bool, Array[Report]) {
-  if f < c.program.functions.len() {
+  if ir.below(f, c.program.functions.len()) {
     (true, [])
   } else {
     (false, report(None, ViolationKind.UnknownFunction(f)))
@@ -510,7 +512,7 @@ fn function_known(c: Check, f: Int) -> (Bool, Array[Report]) {
 }
 
 fn effect_known(c: Check, op: Int) -> (Bool, Array[Report]) {
-  if op < c.program.operations.len() {
+  if ir.below(op, c.program.operations.len()) {
     (true, [])
   } else {
     (false, report(None, ViolationKind.UnknownEffect(op)))
@@ -537,7 +539,7 @@ fn performed(c: Check, op: Int) -> Array[Report] {
 
 fn unknown_adt(c: Check, t: ir.Ty) -> Bool {
   match t {
-    ir.Ty.Adt(id, _) => id >= c.program.adts.len(),
+    ir.Ty.Adt(id, _) => !ir.below(id, c.program.adts.len()),
     _ => false,
   }
 }
@@ -621,7 +623,7 @@ fn enum_payload(c: Check, value: Option[Int], t: ir.Ty, variant: Int) -> (Option
   match variants {
     None => (None, rs),
     Some(vs) => {
-      if variant < vs.len() {
+      if ir.below(variant, vs.len()) {
         (Some(Some(vs[variant])), rs)
       } else {
         (Some(None), rs.concat(report(value, ViolationKind.UnknownVariant(variant))))
@@ -860,7 +862,7 @@ fn check_call(c: Check, b: Int, position: Int, target: ir.Callee, args: Array[In
   match callee {
     Some(k) => {
       out = out.concat(args_against(c, b, position, args, k.params, r)).concat(same(r, k.result, t))
-      for op in k.row.operations {
+      for op in ir.ascending(k.row.operations) {
         if !row.operations.contains(op) {
           out = out.concat(report(r, ViolationKind.UndeclaredEffect(op)))
         }
@@ -870,7 +872,7 @@ fn check_call(c: Check, b: Int, position: Int, target: ir.Callee, args: Array[In
       out = out.concat(uses(c, b, position, args))
     },
   }
-  for op in row.operations {
+  for op in ir.ascending(row.operations) {
     out = out.concat(performed(c, op))
   }
   out
@@ -1066,11 +1068,14 @@ fn successors(block: ir.Block) -> Array[Int] {
 // is its own immediate dominator; unreachable blocks get None.
 pub fn dominators(blocks: Array[ir.Block]) -> Array[Option[Int]] {
   let n = blocks.len()
+  if n == 0 {
+    return []
+  }
   let mut succ: Array[Array[Int]] = []
   for block in blocks {
     let mut ss: Array[Int] = []
     for s in successors(block) {
-      if s < n {
+      if ir.below(s, n) {
         ss = ss.push(s)
       }
     }
@@ -1222,7 +1227,7 @@ pub fn verify(p: ir.Program) -> Array[Violation] {
 fn or_dash(prefix: String, x: Option[Int]) -> String {
   match x {
     None => "-",
-    Some(n) => prefix + n.to_string(),
+    Some(n) => prefix + ir.index_text(n),
   }
 }
 
@@ -1236,26 +1241,26 @@ pub fn kind_text(k: ViolationKind) -> String {
     ViolationKind.DuplicateDefinition => "DuplicateDefinition",
     ViolationKind.ValueOutOfRange => "ValueOutOfRange",
     ViolationKind.DominanceViolation => "DominanceViolation",
-    ViolationKind.UnknownBlock(b) => "UnknownBlock(b" + b.to_string() + ")",
-    ViolationKind.UnknownModule(m) => "UnknownModule(m" + m.to_string() + ")",
-    ViolationKind.UnknownFunction(f) => "UnknownFunction(f" + f.to_string() + ")",
-    ViolationKind.UnknownAdt(a) => "UnknownAdt(a" + a.to_string() + ")",
-    ViolationKind.UnknownTrait(t) => "UnknownTrait(tr" + t.to_string() + ")",
-    ViolationKind.UnknownEffect(e) => "UnknownEffect(e" + e.to_string() + ")",
-    ViolationKind.UnknownVariant(v) => "UnknownVariant(#" + v.to_string() + ")",
-    ViolationKind.UnknownField(f) => "UnknownField(." + f.to_string() + ")",
+    ViolationKind.UnknownBlock(b) => "UnknownBlock(b" + ir.index_text(b) + ")",
+    ViolationKind.UnknownModule(m) => "UnknownModule(m" + ir.index_text(m) + ")",
+    ViolationKind.UnknownFunction(f) => "UnknownFunction(f" + ir.index_text(f) + ")",
+    ViolationKind.UnknownAdt(a) => "UnknownAdt(a" + ir.index_text(a) + ")",
+    ViolationKind.UnknownTrait(t) => "UnknownTrait(tr" + ir.index_text(t) + ")",
+    ViolationKind.UnknownEffect(e) => "UnknownEffect(e" + ir.index_text(e) + ")",
+    ViolationKind.UnknownVariant(v) => "UnknownVariant(#" + ir.index_text(v) + ")",
+    ViolationKind.UnknownField(f) => "UnknownField(." + ir.index_text(f) + ")",
     ViolationKind.SpanOutOfRange => "SpanOutOfRange",
     ViolationKind.OpenType => "OpenType",
-    ViolationKind.UnknownTypeParam(p) => "UnknownTypeParam(T" + p.to_string() + ")",
+    ViolationKind.UnknownTypeParam(p) => "UnknownTypeParam(T" + ir.index_text(p) + ")",
     ViolationKind.OpenEffectRow => "OpenEffectRow",
     ViolationKind.TypeMismatch(e, f) => "TypeMismatch(" + dump.ty(e) + ", " + dump.ty(f) + ")",
     ViolationKind.ArityMismatch(e, f) => "ArityMismatch(" + e.to_string() + ", " + f.to_string() + ")",
     ViolationKind.ShapeMismatch(e, f) => "ShapeMismatch(" + e + ", " + dump.ty(f) + ")",
-    ViolationKind.DuplicateField(f) => "DuplicateField(." + f.to_string() + ")",
-    ViolationKind.MissingField(f) => "MissingField(." + f.to_string() + ")",
-    ViolationKind.DuplicateCase(v) => "DuplicateCase(#" + v.to_string() + ")",
-    ViolationKind.NonExhaustiveSwitch(v) => "NonExhaustiveSwitch(#" + v.to_string() + ")",
-    ViolationKind.UndeclaredEffect(e) => "UndeclaredEffect(e" + e.to_string() + ")",
+    ViolationKind.DuplicateField(f) => "DuplicateField(." + ir.index_text(f) + ")",
+    ViolationKind.MissingField(f) => "MissingField(." + ir.index_text(f) + ")",
+    ViolationKind.DuplicateCase(v) => "DuplicateCase(#" + ir.index_text(v) + ")",
+    ViolationKind.NonExhaustiveSwitch(v) => "NonExhaustiveSwitch(#" + ir.index_text(v) + ")",
+    ViolationKind.UndeclaredEffect(e) => "UndeclaredEffect(e" + ir.index_text(e) + ")",
   }
 }
 
@@ -1320,6 +1325,9 @@ pub fn describe(text: String) -> Array[String] {
   assert dominators(blocks) == [Some(0), Some(0), Some(0), Some(0), Some(3), None]
   // Irreducible: 0 -> {1, 2}, 1 <-> 2.
   assert dominators([jump([1, 2]), jump([2]), jump([1])]) == [Some(0), Some(0), Some(0)]
+  // A cycle unreachable from entry, and no blocks at all.
+  assert dominators([jump([]), jump([2]), jump([1])]) == [Some(0), None, None]
+  assert dominators([]) == []
 }
 
 @test fn violations_sort_declarations_first_then_functions() {

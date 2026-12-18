@@ -3,7 +3,7 @@ module ir
 // The Core IR of the self-hosted compiler (ADR 0264, Epic #455 Phase 5.1).
 //
 // The types mirror `shiki_interpreter::ir` (ADR 0258) with every index as
-// an `Int`: `Program`, the declarations, `Ty` (`IrTy`), `Effects`,
+// an `Int` (see "indices" below): `Program`, the declarations, `Ty` (`IrTy`), `Effects`,
 // `Signature`, `Block` (`BasicBlock`), `Definition`, `Instruction`, `Op`,
 // `Callee`, `Exit`, `Edge`, `SwitchCase` and `Span`. `read` parses the
 // canonical `shiki-core v1` text of `ir::dump_core` (ADR 0261) back into
@@ -27,7 +27,69 @@ pub fn synthetic() -> Span {
 }
 
 pub fn is_synthetic(span: Span) -> Bool {
-  span.start >= SYNTHETIC
+  !below(span.start, SYNTHETIC)
+}
+
+// ---- indices -----------------------------------------------------------------
+//
+// Rust's indices and span offsets are `usize`, so a 64-bit `ir::dump_core`
+// may print any of 0..=U64.MAX. Each is held as the `Int` with the same 64
+// bits: 0..=Int.MAX as itself, and Int.MAX + 1..=U64.MAX as Int.MIN..=-1.
+// Compare them with `below` and `before` and print them with `index_text`,
+// never with `<` or `to_string`, so the order and the digits stay Rust's.
+
+const TWO_64: I128 = 18446744073709551616i128
+
+// The decimal digits of the unsigned index `n`.
+pub fn index_text(n: Int) -> String {
+  if n >= 0 {
+    n.to_string()
+  } else {
+    (I128.from(n) + TWO_64).to_string()
+  }
+}
+
+// `a < b` as unsigned 64-bit indices.
+pub fn before(a: Int, b: Int) -> Bool {
+  if (a < 0) == (b < 0) {
+    a < b
+  } else {
+    b < 0
+  }
+}
+
+// Whether index `n` is in range of a sequence of `count` elements.
+pub fn below(n: Int, count: Int) -> Bool {
+  before(n, count)
+}
+
+// The members of `s` in increasing unsigned order, as a `BTreeSet<usize>`
+// iterates.
+pub fn ascending(s: Set[Int]) -> Array[Int] {
+  let mut small: Array[Int] = []
+  let mut large: Array[Int] = []
+  for n in s {
+    if n >= 0 {
+      small = small.push(n)
+    } else {
+      large = large.push(n)
+    }
+  }
+  small.concat(large)
+}
+
+// Decimal digits as an unsigned index, or an error past U64.MAX.
+fn unsigned(text: String) -> Result[Int, String] {
+  let mut acc: I128 = 0i128
+  for c in text.chars() {
+    acc = acc * 10i128 + I128.from(c.to_int() - '0'.to_int())
+    if acc >= TWO_64 {
+      return Err("number out of range: " + text)
+    }
+  }
+  let held = if acc > I128.from(Int.MAX) { acc - TWO_64 } else { acc }
+  let n: Result[Int, String] = Int.try_from(held)
+  n.map_err(fn(_) { "number out of range: " + text })
 }
 
 pub struct Named {
@@ -256,7 +318,7 @@ fn digits(cs: Array[Char], from: Int, to: Int) -> Result[Int, String] {
       return Err("expected a number, found " + text)
     }
   }
-  text.to_int().ok_or("number out of range: " + text)
+  unsigned(text)
 }
 
 // `@file:start..end` or `@synthetic` from `cs[at]`, which is `@`. A
@@ -429,7 +491,7 @@ fn word(ts: Array[Tok], i: Int) -> Result[(String, Int), String] {
   }
 }
 
-// The decimal after `prefix` in a word such as `v12` or `tr0`.
+// The unsigned decimal after `prefix` in a word such as `v12` or `tr0`.
 fn index_of(word: String, prefix: String) -> Option[Int] {
   if !word.starts_with(prefix) || word.len() == prefix.len() {
     return None
@@ -442,7 +504,7 @@ fn index_of(word: String, prefix: String) -> Option[Int] {
     }
     n += rest[i].to_string()
   }
-  n.to_int()
+  unsigned(n).ok()
 }
 
 fn indexed(ts: Array[Tok], i: Int, prefix: String) -> Result[(Int, Int), String] {
@@ -455,6 +517,25 @@ fn indexed(ts: Array[Tok], i: Int, prefix: String) -> Result[(Int, Int), String]
     },
     _ => Err("expected " + prefix + "N, found " + describe_tok(ts, i)),
   }
+}
+
+// `prefixN` where N must be `expected`, the item's position: the dump
+// numbers declarations, functions, blocks and their parts in order.
+fn indexed_at(ts: Array[Tok], i: Int, prefix: String, expected: Int) -> Result[Int, String] {
+  let (n, next) = indexed(ts, i, prefix)?
+  if n != expected {
+    return Err("expected " + prefix + expected.to_string() + ", found " + prefix + index_text(n))
+  }
+  Ok(next)
+}
+
+// A bare decimal that must be `expected` (`param 0`, `#1`, `.2`).
+fn number_at(ts: Array[Tok], i: Int, mark: String, expected: Int) -> Result[Int, String] {
+  let (n, next) = number(ts, i)?
+  if n != expected {
+    return Err("expected " + mark + expected.to_string() + ", found " + mark + index_text(n))
+  }
+  Ok(next)
 }
 
 // A bare decimal word (`.0` and `#1` take it after their mark).
@@ -791,7 +872,8 @@ fn line(r: Reader, ts: Array[Tok]) -> Result[Reader, String] {
   let (head, i) = word(ts, 0)?
   if head == "module" || head == "trait" || head == "effect" {
     let prefix = if head == "module" { "m" } else if head == "trait" { "tr" } else { "e" }
-    let (_, i) = indexed(ts, i, prefix)?
+    let count = if head == "module" { r.program.modules.len() } else if head == "trait" { r.program.traits.len() } else { r.program.operations.len() }
+    let i = indexed_at(ts, i, prefix, count)?
     let (item, i) = named(ts, i)?
     done(ts, i)?
     if head == "module" {
@@ -805,7 +887,7 @@ fn line(r: Reader, ts: Array[Tok]) -> Result[Reader, String] {
   }
   if head == "record" || head == "enum" {
     r = close_adt(r)
-    let (_, i) = indexed(ts, i, "a")?
+    let i = indexed_at(ts, i, "a", r.program.adts.len())?
     let (module_id, i) = indexed(ts, i, "m")?
     let mut params: Array[Named] = []
     let mut i = i
@@ -815,7 +897,7 @@ fn line(r: Reader, ts: Array[Tok]) -> Result[Reader, String] {
         if !params.is_empty() {
           i = sym(ts, i, ",")?
         }
-        let (_, j) = indexed(ts, i, "T")?
+        let j = indexed_at(ts, i, "T", params.len())?
         let (p, j) = named(ts, j)?
         params = params.push(p)
         i = j
@@ -831,19 +913,22 @@ fn line(r: Reader, ts: Array[Tok]) -> Result[Reader, String] {
   if head == "variant" || head == "field" {
     let mut adt = r.adt.ok_or(head + " outside an ADT")?
     if head == "variant" {
-      let i = sym(ts, i, "#")?
-      let (_, i) = number(ts, i)?
-      let (item, i) = named(ts, i)?
-      done(ts, i)?
-      match adt.shape {
-        Shape.Enum(vs) => {
-          adt.shape = Shape.Enum(vs.push(Variant { item, fields: [] }))
-        },
+      let vs = match adt.shape {
+        Shape.Enum(vs) => vs,
         Shape.Record(_) => return Err("variant in a record"),
       }
+      let i = sym(ts, i, "#")?
+      let i = number_at(ts, i, "#", vs.len())?
+      let (item, i) = named(ts, i)?
+      done(ts, i)?
+      adt.shape = Shape.Enum(vs.push(Variant { item, fields: [] }))
     } else {
+      let count = match adt.shape {
+        Shape.Record(fs) => fs.len(),
+        Shape.Enum(vs) => if vs.is_empty() { 0 } else { vs[vs.len() - 1].fields.len() },
+      }
       let i = sym(ts, i, ".")?
-      let (_, i) = number(ts, i)?
+      let i = number_at(ts, i, ".", count)?
       let (item, i) = named(ts, i)?
       let i = sym(ts, i, ":")?
       let (t, i) = ty(ts, i)?
@@ -874,7 +959,7 @@ fn line(r: Reader, ts: Array[Tok]) -> Result[Reader, String] {
     if r.function.is_some() {
       return Err("fn inside a function")
     }
-    let (_, i) = indexed(ts, i, "f")?
+    let i = indexed_at(ts, i, "f", r.program.functions.len())?
     let (module_id, i) = indexed(ts, i, "m")?
     let (item, i) = named(ts, i)?
     let i = sym(ts, i, "->")?
@@ -888,7 +973,7 @@ fn line(r: Reader, ts: Array[Tok]) -> Result[Reader, String] {
   let mut f = r.function.ok_or("unexpected " + head + " outside a function")?
   if head == "end" {
     r = close_block(r)
-    let (_, i) = indexed(ts, i, "f")?
+    let i = indexed_at(ts, i, "f", r.program.functions.len())?
     done(ts, i)?
     r.program.functions = r.program.functions.push(r.function.unwrap())
     r.function = None
@@ -898,7 +983,7 @@ fn line(r: Reader, ts: Array[Tok]) -> Result[Reader, String] {
     if !f.blocks.is_empty() || r.block.is_some() {
       return Err("param after the first block")
     }
-    let (_, i) = number(ts, i)?
+    let i = number_at(ts, i, "param ", f.signature.params.len())?
     let (item, i) = named(ts, i)?
     let i = sym(ts, i, ":")?
     let (t, i) = ty(ts, i)?
@@ -911,6 +996,8 @@ fn line(r: Reader, ts: Array[Tok]) -> Result[Reader, String] {
   match index_of(head, "b") {
     Some(_) => {
       r = close_block(r)
+      let expected = r.function.unwrap().blocks.len()
+      let _ = indexed_at(ts, 0, "b", expected)?
       let (at, i) = span(ts, i)?
       done(ts, i)?
       r.block = Some(Block { span: at, params: [], instructions: [], terminator: None })
@@ -951,12 +1038,13 @@ fn line(r: Reader, ts: Array[Tok]) -> Result[Reader, String] {
     },
     None => {},
   }
+  // `open` ends a block that has no exit: nothing more may follow in it.
   if head == "open" {
     done(ts, i)?
     if b.terminator.is_some() {
       return Err("open after the exit")
     }
-    return Ok(r)
+    return Ok(close_block(r))
   }
   if head == "case" || head == "default" {
     let t = b.terminator.ok_or(head + " outside a switch")?
@@ -1000,7 +1088,10 @@ pub fn read(text: String) -> Result[Program, String] {
   if lines.is_empty() || lines[lines.len() - 1] != "" {
     return Err("line " + lines.len().to_string() + ": missing final newline")
   }
-  let header = tokens(lines[0])?
+  let header = match tokens(lines[0]) {
+    Ok(ts) => ts,
+    Err(e) => return Err("line 1: " + e),
+  }
   let ok = header.len() == 4 && is_word(header, 0, "shiki-core") && is_word(header, 1, "v1") && is_word(header, 2, "sources")
   if !ok {
     return Err("line 1: expected `shiki-core v1 sources N`")
@@ -1061,4 +1152,30 @@ pub fn read(text: String) -> Result[Program, String] {
   assert read("shiki-core v1 sources 1\nfn f0 m0 \"f\" @0:0..1 -> Int !{}\n").unwrap_err() == "line 3: missing end"
   let tag = read("shiki-core v1 sources 1\nfn f0 m0 \"f\" @0:0..1 -> Int !{}\n  b0 @0:0..1\n    v0: Int = const 1 [trap] @0:0..1\nend f0\n")
   assert tag.unwrap_err() == "line 4: behavior trap does not match the operation"
+}
+
+@test fn rejects_indices_out_of_position_and_lines_after_open() {
+  let head = "shiki-core v1 sources 1\nmodule m0 \"main\" @0:0..0\n"
+  assert read(head + "module m9 \"x\" @0:0..0\n").unwrap_err() == "line 3: expected m1, found m9"
+  let f = "fn f0 m0 \"f\" @0:0..1 -> Int !{}\n  b0 @0:0..1\n    unreachable @0:0..1\n"
+  assert read(head + f + "end f9\n").unwrap_err() == "line 6: expected f0, found f9"
+  assert read(head + "fn f3 m0 \"f\" @0:0..1 -> Int !{}\n").unwrap_err() == "line 3: expected f0, found f3"
+  assert read(head + "fn f0 m0 \"f\" @0:0..1 -> Int !{}\n  b1 @0:0..1\n").unwrap_err() == "line 4: expected b0, found b1"
+  let open = head + "fn f0 m0 \"f\" @0:0..1 -> Int !{}\n  b0 @0:0..1\n    open\n"
+  assert read(open + "    v0: Int = const 1 [total] @0:0..1\nend f0\n").unwrap_err() == "line 6: unexpected v0 outside a block"
+  assert read(open + "    return v0 @0:0..1\nend f0\n").unwrap_err() == "line 6: unexpected return outside a block"
+  assert read(open + "end f0\n").is_ok()
+  assert read("shiki-core v1 sources \"1\n").unwrap_err() == "line 1: unterminated string"
+}
+
+@test fn holds_every_u64_index() {
+  assert unsigned("18446744073709551615") == Ok(-1)
+  assert unsigned("9223372036854775808") == Ok(Int.MIN)
+  assert unsigned("18446744073709551616").is_err()
+  assert index_text(-1) == "18446744073709551615"
+  assert index_text(Int.MIN) == "9223372036854775808"
+  assert before(Int.MAX, Int.MIN) && before(Int.MIN, -1) && !before(-1, 3) && below(2, 3)
+  assert ascending(Set.new().insert(-1).insert(3).insert(Int.MIN)) == [3, Int.MIN, -1]
+  let p = read("shiki-core v1 sources 18446744073709551615\n").unwrap()
+  assert p.source_file_count == -1
 }

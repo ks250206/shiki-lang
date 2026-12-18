@@ -26,7 +26,10 @@ Core を扱う段階では、同じ IR に対して dump がバイト単位で�
    40 個の Program を作る。対象は `tests/ir_verify_dump.rs` のすべての
    受理例・拒否例と、追加の例である。追加分は既約でないループ、
    集約・ビュー・クロージャの受理例、命令の形・フィールド・宣言の誤り、
-   呼び出し先の効果行、`source_file_count == 0`、signature の型と効果行。
+   呼び出し先の効果行、`source_file_count == 0`、signature の型と効果行、
+   空の配列・空のレコード・ペイロードのない variant、entry から到達できない
+   循環、`i64::MAX` を超える添字（下記）、`ir::lower_checked_to_core` が
+   ソースから変換した Phase 1b のプログラム（`if`・検査付き `+`・直接呼び出し）。
    各 Program について `ir::dump_core` の各行と `ir::verify` の報告を
    `Case { name, core, report }` として Shiki のモジュールに書き出す。
    `SHIKI_BLESS=1 cargo test -p shiki-cli --test selfhost_ir` で再生成し、
@@ -50,9 +53,21 @@ Core を扱う段階では、同じ IR に対して dump がバイト単位で�
      `Variant`、`Ty`（`IrTy`）、`Effects`、`Signature`、`Param`、`Block`、
      `Definition`、`Instruction`、`Op`、`Callee`、`Exit`、`Edge`、
      `SwitchCase`、`Terminator`、`Span`、`Behavior`。添字はすべて `Int`。
+     Rust の添字と Span の位置は `usize` なので、64 ビットの `ir::dump_core` は
+     0 から `U64.MAX` までのどれでも出力しうる。Shiki 側は同じ 64 ビットを
+     持つ `Int` で保持し（`Int.MAX` を超える値は負の `Int` になる）、
+     比較は `ir.below`・`ir.before`、表示は `ir.index_text`、効果行の走査は
+     `ir.ascending`（符号なしの昇順）で行う。こうして範囲外の巨大な添字も
+     読み込みで失敗せず、Rust と同じ `ValueOutOfRange`・`Unknown*`・
+     `SpanOutOfRange` で拒否される。
      `module`・`effects`・`local` は Shiki の予約語・文脈語なので、
      フィールド名は `module_id`・`row`・`is_local` にする。
-     `read(text)` は dump を行と字句に分けて読み、誤りは `line N: 理由` を返す。
+     `read(text)` は dump を行と字句に分けて読み、誤りは `line N: 理由` を返す
+     （1 行目の字句の誤りも `line 1: ` を付ける）。宣言・関数・ブロック・
+     型引数・variant・フィールド・引数の明示的な番号（`m0`、`f1`、`b2`、
+     `#0`、`.1` など）が出現順の位置と一致すること、`end fN` が開いている
+     `fn fN` と一致することを確かめる。`open` はそのブロックを閉じ、
+     同じブロックに続く命令や終端は読み込みの誤りになる。
      behavior の印は命令から求めた値と照合する。
    - `dump.shiki`（`module dump`）: `dump.rs` を 1 関数ずつ移植した `core(p)`。
      制御文字（一般カテゴリ Cc、U+0000–U+001F と U+007F–U+009F）は
@@ -91,7 +106,7 @@ Core を扱う段階では、同じ IR に対して dump がバイト単位で�
 - `cargo test -p shiki-cli --test selfhost_ir`: 4 件。全 40 例で dump と
   報告が一致する。`-- --include-ignored` を付けると native・JavaScript・
   WASM を含む 5 件。
-- `shiki test compiler`: 15 件（lexer 4、ir 4、dump 3、verify 3、ir_corpus 1）。
+- `shiki test compiler`: 17 件（lexer 4、ir 6、dump 3、verify 3、ir_corpus 1）。
 - `shiki fmt --check compiler` と `shiki check compiler/{main,ir,dump,verify}.shiki`。
 - 変異検査: 厳密支配の判定を壊すと、差分テストと `every_case_matches_rust` の
   両方が最初の例で失敗した。

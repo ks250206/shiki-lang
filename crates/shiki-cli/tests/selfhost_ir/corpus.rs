@@ -57,6 +57,8 @@ const E: AdtId = AdtId(0);
 const OPT: AdtId = AdtId(1);
 /// struct Point { x: Int, y: Bool }
 const POINT: AdtId = AdtId(2);
+/// struct Unit {}, added by the cases that need it.
+const UNIT_RECORD: AdtId = AdtId(3);
 
 /// id(x: Int) -> Int { x }
 fn id() -> core::Function {
@@ -596,6 +598,56 @@ fn loop_exit() -> core::Function {
 }
 
 /// Every program of the corpus, by name, in a fixed order.
+/// `[]`, an empty record and the payload-less variants of `E` and `Opt`.
+fn empty_aggregates() -> core::Function {
+    let span = at(0, 3);
+    let mut f = core::Function::new(signature("empty", &[], IrTy::Unit));
+    let b = f.block(span, []);
+    f.emit(b, span, IrTy::Array(Box::new(Int)), Op::Array(vec![]));
+    f.emit(b, span, IrTy::Adt(UNIT_RECORD, vec![]), Op::Record(vec![]));
+    f.emit(
+        b,
+        span,
+        IrTy::Adt(E, vec![]),
+        Op::Variant(VariantId(1), vec![]),
+    );
+    f.emit(
+        b,
+        span,
+        IrTy::Adt(OPT, vec![Int]),
+        Op::Variant(VariantId(1), vec![]),
+    );
+    let unit = f.emit(b, span, IrTy::Unit, Op::Literal(Literal::Unit));
+    f.finish(b, span, Exit::Return(unit));
+    f
+}
+
+/// Entry returns; b1 and b2 jump to each other, unreachable from entry, and
+/// b2 uses a value of b1 (vacuously dominated, ADR 0261).
+fn unreachable_cycle() -> core::Function {
+    let span = at(0, 4);
+    let mut f = core::Function::new(signature("cycle", &[("n", Int)], Int));
+    let entry = f.block(span, [(span, Int)]);
+    let first = f.block(span, [(span, Int)]);
+    let second = f.block(span, [(span, Int)]);
+    f.finish(entry, span, Exit::Return(f.param(entry, 0)));
+    let p = f.param(first, 0);
+    let x = f.emit(first, span, Int, Op::CheckedAdd(p, p));
+    f.finish(first, span, Exit::Jump(edge(second, vec![x])));
+    let q = f.param(second, 0);
+    let y = f.emit(second, span, Int, Op::CheckedAdd(x, q));
+    f.finish(second, span, Exit::Jump(edge(first, vec![y])));
+    f
+}
+
+/// The Phase 1b program, lowered from source by `ir::lower_checked_to_core`.
+fn lowered_choose() -> Program<core::Function> {
+    let source = "fn choose(flag: Bool, a: Int, b: Int) -> Int {\n  if flag { a + b } else { a }\n}\nfn main() {\n  let r = choose(true, Int.MAX, 1)\n}\n";
+    let ast = shiki_syntax::parse(source).unwrap();
+    let checked = shiki_interpreter::check(&ast).unwrap();
+    lower_checked_to_core(&checked).unwrap()
+}
+
 pub fn cases() -> Vec<(&'static str, Program<core::Function>)> {
     let mut out = Vec::new();
     let mut add = |name, p| out.push((name, p));
@@ -620,6 +672,19 @@ pub fn cases() -> Vec<(&'static str, Program<core::Function>)> {
         "aggregates_views_and_closures",
         program(vec![aggregates(), lifted()]),
     );
+    let mut p = program(vec![empty_aggregates()]);
+    p.adts.push(Adt {
+        module: ModuleId(0),
+        item: named("Unit", at(0, 1)),
+        params: vec![],
+        shape: Shape::Record(vec![]),
+    });
+    add("empty_array_record_and_payloadless_variants", p);
+    add(
+        "unreachable_cycle_is_checked_without_dominance",
+        program(vec![unreachable_cycle()]),
+    );
+    add("lowered_from_source", lowered_choose());
     let mut p = program(vec![choose()]);
     p.source_file_count = 0;
     p.functions[1].blocks[1].instructions[0].result.span.file = 40;
@@ -780,6 +845,33 @@ pub fn cases() -> Vec<(&'static str, Program<core::Function>)> {
     e.target = BlockId(9);
     f.blocks[3].params[0].ty = IrTy::Param(TypeParamId(0));
     add("ids_spans_and_open_types", program(vec![f]));
+
+    // Indices past i64::MAX (a 64-bit `usize`): the Shiki port must read,
+    // print, compare and order them as unsigned.
+    let huge = u64::MAX as usize;
+    let half = i64::MAX as usize + 1;
+    let mut f = choose();
+    f.signature.effects.operations = [PRINT, EffectOpId(huge), EffectOpId(half)].into();
+    f.blocks[1].instructions[0].result.id = ValueId(huge);
+    f.blocks[1].instructions[0].result.span.file = huge - 1;
+    let Exit::Jump(e) = exit_mut(&mut f, 1) else {
+        panic!()
+    };
+    e.args = vec![ValueId(huge)];
+    let Exit::Jump(e) = exit_mut(&mut f, 2) else {
+        panic!()
+    };
+    e.target = BlockId(half);
+    let Op::Call { target, .. } = &mut f.blocks[3].instructions[0].op else {
+        panic!()
+    };
+    *target = Callee::Direct(FnId(huge));
+    let mut p = program(vec![f]);
+    let Shape::Record(fields) = &mut p.adts[POINT.0].shape else {
+        panic!()
+    };
+    fields[0].ty = IrTy::Param(TypeParamId(huge));
+    add("u64_indices_past_i64_max", p);
 
     add(
         "missing_entry",

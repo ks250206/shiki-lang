@@ -279,6 +279,22 @@ fn corpus_covers_every_rejection() {
     }
 }
 
+/// Split the driver's output into `(name, body)` at each line that starts
+/// with `# `, so a `# ` inside a quoted name or trap text never splits a case.
+fn cases_of(output: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in output.split_inclusive('\n') {
+        if let Some(name) = line.strip_prefix("# ") {
+            out.push((name.trim_end_matches('\n').to_owned(), String::new()));
+        } else if let Some((_, body)) = out.last_mut() {
+            body.push_str(line);
+        } else {
+            panic!("output before the first case: {line:?}");
+        }
+    }
+    out
+}
+
 /// Run every corpus program through the Shiki port on `target` and
 /// compare the reprint and report with the Rust IR.
 fn check_corpus(target: &str) {
@@ -299,13 +315,13 @@ fn check_corpus(target: &str) {
     )
     .unwrap();
     let actual = shiki_with_stdin(&["run", "main.shiki", "--target", target], dir.path(), None);
-    let mut got = actual.split("# ").skip(1);
+    let mut got = cases_of(&actual).into_iter();
     for (name, dump, report) in reference() {
-        let case = got
+        let (head, body) = got
             .next()
             .unwrap_or_else(|| panic!("{target}: {name}: no output"));
-        let (head, body) = case.split_once('\n').unwrap();
         assert_eq!(head, name, "{target}");
+        let body = body.as_str();
         let want = describe(&dump, &report);
         if body != want {
             let first = want
