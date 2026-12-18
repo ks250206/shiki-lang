@@ -29,7 +29,7 @@ pub use parser::{
     DERIVABLE, EDITION, EFFECTS, OPERATOR_BOUNDS, OPERATORS, RESERVED, STATIC_BOUNDS, parse,
     parse_expression, parse_file, parse_imports, parse_recovering, parse_submission,
 };
-pub use parser::{ModuleInfo, module_info, parse_expression_with_imports};
+pub use parser::{ModuleInfo, module_info, parse_expression_with_imports, parse_syntax};
 
 mod core_types;
 pub mod suggest;

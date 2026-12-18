@@ -36,6 +36,18 @@ shiki run compiler/main.shiki --stdin < examples/hello.shiki
 
 Each token is printed as one `Kind start end` line, with byte offsets. A literal is followed by ` = value | negated value`. Diagnostics come last, as `! code start end message`. `compiler/` passes `shiki check`, `shiki fmt --check` and `shiki test compiler/lexer.shiki`. `cargo test -p shiki-cli --test selfhost_lexer` checks that it matches the Rust lexer. Add `-- --ignored` to also check the native, JavaScript and WASM targets.
 
+### Experimental parser and formatter
+
+The repository driver accepts three additional stages ([ADR 0278](https://github.com/ks250206/shiki-lang/blob/main/specification/0278-self-hosted-shiki-parser-and-formatter.md)). Each reads one source file from standard input.
+
+```sh
+shiki run compiler/main.shiki --stdin -- parse < examples/hello.shiki
+shiki run compiler/main.shiki --stdin -- recover < examples/hello.shiki
+shiki run compiler/main.shiki --stdin -- fmt < examples/hello.shiki
+```
+
+`parse` prints syntax nodes in postorder, then `--` and expression events. Offsets are half-open UTF-8 byte ranges. `recover` keeps error nodes and appends diagnostics. `fmt` writes formatted source or a diagnostic. These stages cover a subset of the Rust grammar. Use the regular CLI for authoritative validation. Run `cargo test -p shiki-cli --test selfhost_parser` to compare the two implementations.
+
 ### Core IR Dump and Verifier
 
 `compiler/` also holds a Core IR reader, dumper and verifier ([ADR 0264](https://github.com/ks250206/shiki-lang/blob/main/specification/0264-selfhost-core-ir-dump-and-verifier.md)). It reads the `shiki-core v1` text that `shiki_interpreter::ir::dump_core` prints from standard input and prints it again. A `--` line and the verification report follow.

@@ -1,0 +1,321 @@
+module format
+
+import lexer
+import lexer.{Kind, Token, Diagnostic}
+import unicode
+import parser
+import ast
+
+fn label(s: String) -> Bool {
+  s.len() > 1 && s.starts_with("'") && !s.ends_with("'")
+}
+
+fn unary(s: String) -> Bool {
+  label(s) || match s {
+    "" | "(" | "[" | "{" | "," | ";" | ":" | "=" | "+" | "-" | "*" | "**" | "/" | "%" | "!" | "~" | "&&" | "||" | "|" | "&" | "^" | "==" | "!=" | "<" | ">" | "<=" | ">=" | "<<" | ">>" | "+=" | "-=" | "*=" | "/=" | "%=" | ".." | "..<" | "..=" | "|>" | "=>" | "==>" | "if" | "while" | "break" | "return" | "yield" | "in" | "match" | "assert" | "requires" | "ensures" | "invariant" | "decreases" => true,
+    _ => false,
+  }
+}
+
+fn continues(s: String, before: String, infix: Bool) -> Bool {
+  if s == "*" && before == "." {
+    return false
+  }
+  match s {
+    "+" | "-" | "*" | "**" | "/" | "%" | "&&" | "||" | "&" | "|" | "^" | "==" | "!=" | "<" | ">" | "<=" | ">=" | "<<" | ">>" | "|>" | "==>" | "in" => true,
+    _ => infix,
+  }
+}
+
+fn xid(s: String) -> Bool {
+  !s.is_empty() && unicode.is_xid_continue(s.get(s.len() - 1).unwrap())
+}
+
+fn string_end(s: String) -> Bool {
+  s.ends_with("\"") || (s.starts_with("r") && s.ends_with("#"))
+}
+
+fn space(p: String, w: String, prefix: Bool, binding: Bool, dots: Bool, infix: Bool) -> Bool {
+  if binding {
+    return true
+  }
+  if prefix || (p == ".." && w != "}" && !dots) || ((w == "." || w == "!") && !unary(p) && !infix) || (p == "{" && w == "}") {
+    return false
+  }
+  match p {
+    "" | "(" | "[" | "." | "@" | "..<" | "..=" => return false,
+    _ => (),
+  }
+  match w {
+    ")" | "]" | "," | ";" | ":" | "?" | "..<" | "..=" => false,
+    "(" | "[" => match p {
+      ")" | "]" | "?" | "}" => false,
+      "let" | "for" | "if" | "while" | "in" | "break" | "return" | "yield" | "await" | "assert" | "match" | "requires" | "ensures" | "invariant" | "decreases" => true,
+      _ => !(w == "[" && string_end(p)) && (infix || label(p) || !xid(p)),
+    },
+    _ => true,
+  }
+}
+
+fn next(ts: Array[Token], from: Int, lines: Bool) -> Int {
+  let mut i = from
+  while ts[i].kind == Kind.Trivia || (lines && ts[i].kind == Kind.Newline) { i += 1 }
+  i
+}
+
+fn header(ts: Array[Token], ws: Array[String], at: Int) -> Bool {
+  let mut i = at
+  let mut depth = 0
+  while i > 0 {
+    i -= 1
+    if ts[i].kind == Kind.Newline && depth == 0 {
+      return false
+    }
+    match ws[i] {
+      ")" | "]" | "}" => { depth += 1 },
+      "(" | "[" | "{" => {
+        if depth == 0 {
+          return false
+        }
+        depth -= 1
+      },
+      ";" | "=>" if depth == 0 => return false,
+      "if" | "while" | "match" | "for" if depth == 0 => return true,
+      _ => (),
+    }
+  }
+  false
+}
+
+fn binary(ts: Array[Token], ws: Array[String], i: Int, end: Int) -> Bool {
+  if ws[i + 1] != "?" || ts[i].end != ts[i + 1].start {
+    return false
+  }
+  let spaced = end < ts[i].start
+  let j = next(ts, i + 2, true)
+  if !spaced && next(ts, i + 2, false) != j {
+    return false
+  }
+  match ts[j].kind {
+    Kind.Ident => match ws[j] {
+      "else" | "as" | "is" | "in" | "where" | "requires" | "ensures" | "invariant" | "decreases" => false,
+      _ => true,
+    },
+    Kind.Int | Kind.Float | Kind.String | Kind.Char => true,
+    Kind.Symbol => match ws[j] {
+      "!" | "~" => true,
+      "(" | "[" => spaced || ts[j].start > ts[i + 1].end,
+      "{" => !header(ts, ws, i),
+      "." => ts[j + 1].kind == Kind.Ident && ts[j + 1].start == ts[j].end && ws[j + 1].get(0).unwrap().is_uppercase(),
+      "-" => spaced || next(ts, j + 1, true) == j + 1,
+      _ => false,
+    },
+    _ => false,
+  }
+}
+
+// Only remove a pair around an await postfix chain followed by '?'.
+fn await_close(ts: Array[Token], ws: Array[String], i: Int) -> Int {
+  let a = next(ts, i + 1, false)
+  if ws[a] != "await" {
+    return -1
+  }
+  let mut j = next(ts, a + 1, false)
+  if ts[j].kind != Kind.Ident {
+    return -1
+  }
+  let mut depth = 0
+  while j < ts.len() - 1 {
+    let w = ws[j]
+    if w == "(" || w == "[" { depth += 1 }
+    else if (w == ")" || w == "]") && depth > 0 { depth -= 1 }
+    else if w == ")" {
+      if ws[next(ts, j + 1, false)] == "?" {
+        return j
+      }
+      return -1
+    } else if depth == 0 && w != "." && ts[j].kind != Kind.Ident && ts[j].kind != Kind.Int {
+      return -1
+    }
+    j = next(ts, j + 1, false)
+  }
+  -1
+}
+
+struct Frame { group: Bool, inner: Int, multiline: Bool }
+
+pub fn format_source(source: String) -> Result[String, Diagnostic] {
+  format_tree(source, parser.parse_syntax(source)?)
+}
+
+// Reuse the inspected token stream when comparing both stages.
+pub fn format_tree(source: String, tree: ast.Tree) -> Result[String, Diagnostic] {
+  if !tree.diagnostics.is_empty() {
+    return Err(tree.diagnostics[0])
+  }
+  let input = if source.starts_with("\u{feff}") { source[1..<source.len()] } else { source }
+  let l = if input == source { tree.input } else { lexer.lex(input) }
+  if !l.diagnostics.is_empty() {
+    return Err(l.diagnostics[0])
+  }
+  let ts = l.tokens
+  let mut ws: Array[String] = []
+  for t in ts { ws = ws.push(lexer.text(l.source, t)) }
+  let mut pieces: Array[String] = []
+  let mut kept: Array[String] = []
+  let mut stack: Array[Frame] = []
+  let mut closes: Array[Int] = []
+  let mut p = ""
+  let mut code = ""
+  let mut before = ""
+  let mut head = ""
+  let mut prefix = false
+  let mut breaks = 0
+  let mut last_comment = false
+  let mut after = false
+  let mut record = false
+  let mut selection = false
+  let mut binding = false
+  let mut coal = 0
+  let mut arrow = 0
+  let mut infix = false
+  let mut indent = 0
+  let mut end = 0
+  let mut previous = ""
+  for i in 0..<ts.len() - 1 {
+    let t = ts[i]
+    let w = ws[i]
+    if t.kind == Kind.Newline {
+      breaks += 1
+      continue
+    }
+    let comment = t.kind == Kind.Trivia
+    if comment && w.trim().is_empty() { continue }
+    if !comment {
+      let prior = previous
+      previous = w
+      if w == "(" && unary(prior) && !label(prior) {
+        let close = await_close(ts, ws, i)
+        if close >= 0 {
+          closes = closes.push(close)
+          continue
+        }
+      }
+      if !closes.is_empty() && closes[closes.len() - 1] == i {
+        closes = closes[0..<closes.len() - 1]
+        continue
+      }
+      if breaks > 0 || pieces.is_empty() || (head == "pub" && w == "import" && p == "pub") { head = w }
+    }
+    kept = kept.push(w)
+    let tight = selection && (p == "{" || w == "}")
+    if w == "{" && p == "." && head == "import" { selection = true }
+    else if w == "}" { selection = false }
+    if stack.is_empty() && !comment {
+      record = match w {
+        "struct" => true,
+        "fn" | "async" | "generator" | "enum" | "trait" | "impl" | "const" | "type" | "newtype" | "effect" | "macro" | "ghost" | "lemma" | "theorem" | "axiom" | "extern" | "import" | "@" => false,
+        _ => record,
+      }
+    }
+    let n = stack.len()
+    if w == "}" && n == 1 { record = false }
+    let mut base = if n == 0 { 0 } else { stack[n - 1].inner }
+    if w == "}" || w == ")" || w == "]" {
+      if n > 0 {
+        if stack[n - 1].multiline && w == "}" && breaks == 0 { breaks = 1 }
+        base -= 1
+        stack = stack[0..<n - 1]
+      }
+    } else if p == "{" && breaks == 0 {
+      let stmt = match w {
+        "let" | "assert" | "while" | "loop" | "for" | "return" | "yield" | "defer" | "errdefer" => true,
+        _ => t.kind == Kind.Label && code != "break" && code != "continue",
+      }
+      if stmt { breaks = 1 }
+    }
+    if after && !comment && w != "}" && breaks == 0 { breaks = 1 }
+    if !pieces.is_empty() {
+      if breaks > 0 {
+        pieces = pieces.push(if breaks > 1 { "\n\n" } else { "\n" })
+        let j = next(ts, i + 1, true)
+        let lead = if comment { ws[j] } else { w }
+        let extra = match lead {
+          "requires" | "ensures" | "decreases" => true,
+          "invariant" => !(record && stack.len() == 1),
+          "." => !(ts[j].kind == Kind.Ident && ws[j].get(0).unwrap().is_uppercase()),
+          _ => false,
+        }
+        indent = base
+        if extra || continues(code, before, infix) || coal == 2 { indent += 1 }
+        for k in 0..<indent { pieces = pieces.push("  ") }
+      } else {
+        let co = w == "?" && coal == 0 && binary(ts, ws, i, end)
+        if co { coal = 1 }
+        let use_start = w == "<" && head == "use" && ws[i + 1] == "-" && ts[i + 1].start == t.end
+        if use_start { arrow = 1 }
+        let punct = w == ")" || w == "]" || w == "," || w == ";"
+        let normal = !tight && !(coal == 1 && p == "?") && !(arrow == 1 && p == "<")
+        if comment || co || use_start || ((last_comment || coal == 2 || arrow == 2) && !punct) || (normal && ((w == "?" && (unary(code) || infix)) || space(p, w, prefix, binding, p == ".." && string_end(before), infix && !last_comment))) {
+          pieces = pieces.push(" ")
+        }
+      }
+    }
+    if breaks > 0 && !stack.is_empty() {
+      let h = stack.len() - 1
+      let f = stack[h]
+      stack = stack[0..<h].push(Frame { group: f.group, inner: f.inner, multiline: true })
+    }
+    if w == "{" || w == "(" || w == "[" { stack = stack.push(Frame { group: w != "{", inner: indent + 1, multiline: false }) }
+    if !comment {
+      binding = w == "@" && breaks == 0 && code != "pub" && xid(code)
+      after = w == ";"
+      let group = !stack.is_empty() && stack[stack.len() - 1].group
+      let closing = arrow == 1 && w == "-" && p == "<"
+      prefix = w == "!" || w == "~" || (!closing && (w == "-" || w == "?") && (unary(code) || infix || coal == 2 || arrow == 2 || (breaks > 0 && !group)))
+      if coal == 1 && w == "?" && p == "?" { coal = 2 }
+      else if coal == 2 { coal = 0 }
+      if closing { arrow = 2 }
+      else if arrow == 2 { arrow = 0 }
+      infix = w == "is" && breaks == 0 && !unary(code) && match code {
+        "." | "let" | "mut" | "fn" | "struct" | "enum" | "const" | "type" | "for" | "pub" => false,
+        _ => true,
+      }
+      before = code
+      code = w
+      end = t.end
+    }
+    pieces = pieces.push(w)
+    last_comment = comment
+    p = w
+    breaks = 0
+  }
+  if pieces.is_empty() {
+    return Ok("")
+  }
+  let result = pieces.join("") + "\n"
+  let check = lexer.lex(result)
+  if !check.diagnostics.is_empty() {
+    return Err(check.diagnostics[0])
+  }
+  let mut actual: Array[String] = []
+  for t in check.tokens {
+    let word = lexer.text(check.source, t)
+    if !word.trim().is_empty() { actual = actual.push(word) }
+  }
+  if actual != kept {
+    return Err(Diagnostic { code: "SHK-F001", start: 0, end: 0, message: "formatting would change tokens" })
+  }
+  if result != source {
+    let parsed = parser.inspect(check)
+    if !parsed.diagnostics.is_empty() {
+      return Err(parsed.diagnostics[0])
+    }
+  }
+  Ok(result)
+}
+
+@test
+fn spacing() {
+  assert format_source("fn f(){1+2}").unwrap() == "fn f() { 1 + 2 }\n"
+}

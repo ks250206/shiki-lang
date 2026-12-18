@@ -89,6 +89,18 @@ shiki run compiler/main.shiki --stdin < examples/hello.shiki
 
 トークンごとに `種類 開始 終了` を 1 行で表示します。位置はバイト単位です。リテラルには ` = 値 | 符号を反転した値` が続きます。診断は最後に `! コード 開始 終了 メッセージ` の形で表示します。`compiler/` は `shiki check`・`shiki fmt --check`・`shiki test compiler/lexer.shiki` で検査できます。Rust の字句解析器との一致は `cargo test -p shiki-cli --test selfhost_lexer` で確かめます。native・JavaScript・WASM でも確かめるには `-- --ignored` を付けます。
 
+### 実験版の構文解析と整形
+
+リポジトリのドライバーは次の3段階にも対応します（[ADR 0278](https://github.com/ks250206/shiki-lang/blob/main/specification/0278-self-hosted-shiki-parser-and-formatter.md)）。いずれも標準入力からソースを1ファイル読みます。
+
+```sh
+shiki run compiler/main.shiki --stdin -- parse < examples/hello.shiki
+shiki run compiler/main.shiki --stdin -- recover < examples/hello.shiki
+shiki run compiler/main.shiki --stdin -- fmt < examples/hello.shiki
+```
+
+`parse` は構文ノードを子から親の順に出力し、`--` の後に式の解析結果を出力します。位置は UTF-8 バイト単位の半開区間です。`recover` はエラーノードを残し、末尾に診断を付けます。`fmt` は整形結果または診断を出力します。対応する文法は Rust 版の一部です。正式な検査には通常の CLI を使ってください。`cargo test -p shiki-cli --test selfhost_parser` で両実装を比較できます。
+
 ### Core IR の dump と verifier
 
 `compiler/` には Core IR の読み込み・dump・verifier もあります（[ADR 0264](https://github.com/ks250206/shiki-lang/blob/main/specification/0264-selfhost-core-ir-dump-and-verifier.md)）。`shiki_interpreter::ir::dump_core` が出力した `shiki-core v1` のテキストを標準入力から読み、同じテキストをもう一度出力します。続けて `--` の行を出し、最後に検査結果を表示します。

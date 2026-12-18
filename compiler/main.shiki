@@ -12,10 +12,13 @@ module main
 //
 // reads a `shiki-core v1` dump (`shiki_interpreter::ir::dump_core`),
 // prints it again, then `--`, then `ok` or one line per Core violation.
-// The parser (#492) extends this driver.
+// ADR 0278: parse, recover and fmt read Shiki source.
 
 import lexer
 import verify
+import ast
+import parser
+import format as fmt
 
 async fn main() -> Result[Unit, String] effects { Async, Console } {
   let args = await Cli.args()?
@@ -24,12 +27,26 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
     Some(s) => s,
     None => "lex",
   }
+  if stage == "fmt" {
+    match fmt.format_source(source) {
+      Ok(output) => print(output),
+      Err(d) => println(ast.diagnostic(d)),
+    }
+    return Ok(())
+  }
   let lines = if stage == "lex" {
     lexer.describe(source)
   } else if stage == "core" {
     verify.describe(source)
+  } else if stage == "recover" {
+    ast.describe(parser.parse_recovering(source))
+  } else if stage == "parse" {
+    match parser.parse_syntax(source) {
+      Ok(tree) => ast.describe(tree).concat(["--"]).concat(ast.expressions(tree)),
+      Err(d) => [ast.diagnostic(d)],
+    }
   } else {
-    return Err("unknown stage " + stage + " (expected lex or core)")
+    return Err("unknown stage " + stage + " (expected lex, core, parse, recover or fmt)")
   }
   for line in lines {
     println(line)

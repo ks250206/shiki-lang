@@ -1,0 +1,43 @@
+module ast
+
+import lexer
+
+// Postorder intervals into the lossless token tape. Children precede their
+// parent and may cover the same interval (e.g. an expression statement).
+pub struct Node {
+  pub kind: String,
+  // The AST excludes trailing trivia. Empty tags mark CST-only wrappers.
+  pub tag: String,
+  pub span_end: Int,
+  pub start: Int,
+  pub end: Int,
+}
+
+pub struct Tree {
+  pub input: lexer.Lexed,
+  pub nodes: Array[Node],
+  pub diagnostics: Array[lexer.Diagnostic],
+}
+
+pub fn diagnostic(d: lexer.Diagnostic) -> String {
+  format("! {} {} {} {}", d.code, d.start, d.end, lexer.escape(d.message))
+}
+
+pub fn describe(tree: Tree) -> Array[String] {
+  let mut lines: Array[String] = []
+  for node in tree.nodes {
+    lines = lines.push(format("{} {} {}", node.kind, node.start, node.end))
+  }
+  for d in tree.diagnostics { lines = lines.push(diagnostic(d)) }
+  lines
+}
+
+// Normalized postorder expression events. Names and operators stay visible
+// even when their byte ranges have the same shape.
+pub fn expressions(tree: Tree) -> Array[String] {
+  let mut lines: Array[String] = []
+  for n in tree.nodes {
+    if !n.tag.is_empty() { lines = lines.push(format("{} {} {}", n.tag, n.start, n.span_end)) }
+  }
+  lines
+}

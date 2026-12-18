@@ -1,0 +1,660 @@
+module parser
+
+import ast.{Tree, Node}
+import lexer
+import lexer.{Kind, Token, Diagnostic, Lexed}
+
+// Significant cursor positions map directly to source bytes. A node ends
+// at the next cursor, so trivia after a bump belongs to the preceding node.
+struct Input {
+  ts: Array[Token],
+  w: Array[String],
+  close: Array[Int],
+  errors: Array[Diagnostic],
+}
+
+fn error(t: Token, message: String) -> Diagnostic {
+  Diagnostic { code: "SHK-P001", start: t.start, end: t.end, message }
+}
+
+fn opening(w: String) -> Bool { w == "(" || w == "[" || w == "{" }
+
+fn closer(w: String) -> String {
+  match w { "(" => ")", "[" => "]", "{" => "}", _ => "" }
+}
+
+fn prepare(l: Lexed) -> Input {
+  let mut ts: Array[Token] = []
+  let mut w: Array[String] = []
+  let mut close: Array[Int] = []
+  let mut stack: Array[Int] = []
+  let mut errors = l.diagnostics
+  let mut mismatch = false
+  for t in l.tokens {
+    if t.kind == Kind.Trivia { continue }
+    let n = stack.len()
+    if t.kind == Kind.Newline && n > 0 && w[stack[n - 1]] != "{" { continue }
+    let s = if t.kind == Kind.Newline { "\n" } else { lexer.text(l.source, t) }
+    let i = ts.len()
+    ts = ts.push(t)
+    w = w.push(s)
+    close = close.push(i)
+    if opening(s) {
+      if n >= 97 && errors.is_empty() { errors = errors.push(error(t, "syntax nesting limit exceeded")) }
+      stack = stack.push(i)
+    } else if s == ")" || s == "]" || s == "}" {
+      if n > 0 && closer(w[stack[n - 1]]) == s {
+        close[stack[n - 1]] = i
+        stack = stack[0..<n - 1]
+      } else {
+        mismatch = true
+        if n > 0 { errors = errors.push(error(t, "expected '" + closer(w[stack[n - 1]]) + "'")) }
+        else { errors = errors.push(error(t, "expected a function, struct, enum, trait, impl or const declaration")) }
+      }
+    }
+  }
+  if !mismatch && !stack.is_empty() {
+    let j = stack[stack.len() - 1]
+    let mut line = 1
+    let mut col = 1
+    for i in 0..<ts[j].first {
+      if l.source.chars[i] == '\n' {
+        line += 1
+        col = 1
+      } else { col += 1 }
+    }
+    errors = errors.push(error(ts[ts.len() - 1], format("unclosed '{}' opened at {}:{}", w[j], line, col)))
+  }
+  Input { ts, w, close, errors }
+}
+
+fn node(p: Input, kind: String, a: Int, b: Int) -> Node {
+  tagged(p, kind, a, b, "")
+}
+
+fn tagged(p: Input, kind: String, a: Int, b: Int, tag: String) -> Node {
+  Node { kind, tag, start: p.ts[a].start, end: p.ts[b].start, span_end: if b > a { p.ts[b - 1].end } else { p.ts[a].start } }
+}
+
+fn power(op: String) -> Int {
+  match op {
+    "." | "?" | "[" | "(" => 15,
+    "**" => 14,
+    "*" | "/" | "%" => 13,
+    "+" | "-" => 12,
+    "<<" | ">>" => 11,
+    "&" => 10,
+    "^" => 9,
+    "|" => 8,
+    "<" | "<=" | ">" | ">=" | "is" | "in" => 7,
+    "==" | "!=" => 6,
+    "&&" => 5,
+    "||" => 4,
+    "..<" | "..=" | "==>" => 3,
+    "|>" => 2,
+    _ => 0,
+  }
+}
+
+fn nl(p: Input, at: Int) -> Int {
+  let mut i = at
+  while p.w[i] == "\n" { i += 1 }
+  i
+}
+
+fn sep(w: String) -> Bool { w == "\n" || w == ";" || w == "," }
+
+struct Parsed { nodes: Array[Node], pos: Int }
+
+// Parse a comma-separated list inside an already matched delimiter.
+fn arguments(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
+  let mut nodes: Array[Node] = []
+  let mut i = a
+  while i < b {
+    if sep(p.w[i]) {
+      i += 1
+      continue
+    }
+    if i + 1 < b && p.w[i + 1] == ":" {
+      i += 2
+      continue
+    }
+    let r = expr(p, i, b, 1, depth + 1)
+    nodes = nodes.concat(r.nodes)
+    i = r.pos
+  }
+  nodes
+}
+
+fn coalesce(p: Input, i: Int, b: Int) -> Bool {
+  if i + 2 >= b || p.w[i + 1] != "?" || p.ts[i].end != p.ts[i + 1].start {
+    return false
+  }
+  let spaced = p.ts[i].start > p.ts[i - 1].end
+  let j = nl(p, i + 2)
+  if j >= b || (!spaced && j != i + 2) {
+    return false
+  }
+  match p.ts[j].kind {
+    Kind.Ident => match p.w[j] {
+      "else" | "as" | "is" | "in" | "where" | "requires" | "ensures" | "invariant" | "decreases" => false,
+      _ => true,
+    },
+    Kind.Int | Kind.Float | Kind.Char | Kind.String => true,
+    Kind.Symbol => match p.w[j] {
+      "!" | "~" | "{" => true,
+      "(" | "[" => spaced || p.ts[j].start > p.ts[i + 1].end,
+      "." => p.ts[j + 1].kind == Kind.Ident && p.ts[j + 1].start == p.ts[j].end && p.w[j + 1].get(0).unwrap().is_uppercase(),
+      "-" => spaced || p.ts[j + 1].start == p.ts[j].end,
+      _ => false,
+    },
+    _ => false,
+  }
+}
+
+// Split only at separators at this depth. Nested tuple, variant and record
+// payloads are parsed recursively before their enclosing pattern.
+fn pattern(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
+  let mut nodes: Array[Node] = []
+  if depth >= 96 || a >= b {
+    return nodes
+  }
+  let mut from = a
+  let mut i = a
+  while i < b {
+    if p.w[i] == "|" {
+      nodes = nodes.push(node(p, "Pattern", from, i))
+      from = nl(p, i + 1)
+      i = from
+    } else if p.w[i] == "@" {
+      nodes = nodes.concat(pattern(p, i + 1, b, depth + 1))
+      i = b
+    } else if opening(p.w[i]) && p.close[i] > i && p.close[i] < b {
+      let stop = p.close[i]
+      let record = p.w[i] == "{"
+      i += 1
+      while i < stop {
+        if sep(p.w[i]) {
+          i += 1
+          continue
+        }
+        let mut field = i
+        while i < stop && !sep(p.w[i]) {
+          if record && p.w[i] == ":" { field = i + 1 }
+          i = p.close[i] + 1
+        }
+        if !record || field > 0 && p.w[field - 1] == ":" {
+          nodes = nodes.concat(pattern(p, field, i, depth + 1))
+        }
+      }
+      i = stop + 1
+    } else { i += 1 }
+  }
+  nodes = nodes.push(node(p, "Pattern", from, b))
+  if from != a { nodes = nodes.push(node(p, "OrPattern", a, b)) }
+  nodes
+}
+
+fn arms(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
+  let mut nodes: Array[Node] = []
+  let mut i = a
+  while i < b {
+    if sep(p.w[i]) {
+      i += 1
+      continue
+    }
+    let start = i
+    while i < b && p.w[i] != "=>" && p.w[i] != "if" { i = p.close[i] + 1 }
+    nodes = nodes.concat(pattern(p, start, i, depth))
+    if i < b && p.w[i] == "if" {
+      let guard = expr(p, i + 1, b, 1, depth + 1)
+      nodes = nodes.concat(guard.nodes)
+      i = guard.pos
+    }
+    if i >= b || p.w[i] != "=>" { break }
+    let body = expr(p, nl(p, i + 1), b, 1, depth + 1)
+    nodes = nodes.concat(body.nodes)
+    i = body.pos
+  }
+  nodes
+}
+
+fn type_nodes(p: Input, a: Int, b: Int, depth: Int) -> Array[Node] {
+  let mut nodes: Array[Node] = []
+  if depth >= 96 || a >= b {
+    return nodes
+  }
+  let tuple = p.w[a] == "("
+  let first = if tuple { a } else { a + 1 }
+  if first < b && (tuple || p.w[first] == "[") && p.close[first] == b - 1 {
+    let mut i = first + 1
+    while i < b - 1 {
+      let start = i
+      while i < b - 1 && p.w[i] != "," { i = p.close[i] + 1 }
+      nodes = nodes.concat(type_nodes(p, start, i, depth + 1))
+      i += 1
+    }
+  }
+  nodes.push(node(p, if tuple { "TupleType" } else { "Type" }, a, b))
+}
+
+fn expr(p: Input, a: Int, b: Int, min: Int, depth: Int) -> Parsed {
+  let mut nodes: Array[Node] = []
+  if a >= b || depth >= 96 {
+    return Parsed { nodes, pos: b }
+  }
+  let w = p.w[a]
+  let mut i = a + 1
+  let params = if w == "async" && i < b && p.w[i] == "fn" { i + 1 } else { i }
+  if (w == "fn" || params > i) && params < b && p.w[params] == "(" && p.close[params] > params {
+    let stop = p.close[params]
+    i = params + 1
+    while i < stop {
+      if p.w[i] == ":" {
+        i += 1
+        let t = i
+        while i < stop && p.w[i] != "," { i = p.close[i] + 1 }
+        nodes = nodes.concat(type_nodes(p, t, i, 0))
+      } else { i = p.close[i] + 1 }
+    }
+    i = stop + 1
+    if i + 1 < b && p.w[i] == "->" {
+      let t = i + 1
+      i = p.close[t] + 1
+      if p.w[i] == "[" { i = p.close[i] + 1 }
+      nodes = nodes.concat(type_nodes(p, t, i, 0))
+    }
+    if i + 1 < b && p.w[i] == "effects" && p.w[i + 1] == "{" { i = p.close[i + 1] + 1 }
+    i = nl(p, i)
+    if i < b && p.w[i] == "{" && p.close[i] > i {
+      nodes = nodes.concat(block(p, i, p.close[i], depth + 1).nodes)
+      i = p.close[i] + 1
+    }
+  } else if (w == "match" || w == "if" || w == "while") && i < b {
+    let cond = expr(p, i, b, 1, depth + 1)
+    let open = nl(p, cond.pos)
+    if open < b && p.w[open] == "{" && p.close[open] > open && p.close[open] < b {
+      let stop = p.close[open]
+      nodes = cond.nodes
+      if w == "match" { nodes = nodes.concat(arms(p, open + 1, stop, depth + 1)) }
+      else { nodes = nodes.concat(block(p, open, stop, depth + 1).nodes) }
+      i = stop + 1
+      if w == "if" && nl(p, i) < b && p.w[nl(p, i)] == "else" {
+        let other = nl(p, nl(p, i) + 1)
+        if other < b && p.w[other] == "{" && p.close[other] > other {
+          nodes = nodes.concat(block(p, other, p.close[other], depth + 1).nodes)
+          i = p.close[other] + 1
+        } else if other < b && p.w[other] == "if" {
+          let branch = expr(p, other, b, 15, depth + 1)
+          nodes = nodes.concat(branch.nodes)
+          i = branch.pos
+        }
+      }
+    }
+  } else if opening(w) && p.close[a] > a && p.close[a] < b {
+    i = p.close[a] + 1
+    if w == "{" { nodes = block(p, a, i - 1, depth + 1).nodes }
+    else { nodes = arguments(p, a + 1, i - 1, depth) }
+  } else if w == "-" && i < b && p.ts[i].kind == Kind.Int && power(p.w[i + 1]) != 15 { i += 1 }
+  else if (w == "-" || w == "!" || w == "~" || w == "await" || w == "return") && i < b {
+    let rhs = expr(p, i, b, if w == "return" { 1 } else { 15 }, depth + 1)
+    nodes = rhs.nodes
+    i = rhs.pos
+  }
+  if i == a + 1 && p.ts[a].kind == Kind.Ident && i < b && p.w[i] == "(" && p.close[i] > i && p.close[i] < b {
+    nodes = arguments(p, i + 1, p.close[i], depth)
+    i = p.close[i] + 1
+  }
+  let tag = match w {
+    "-" if i == a + 2 && p.ts[a + 1].kind == Kind.Int => "Lit",
+    "-" | "!" | "~" | "await" => "Unary " + w,
+    "return" => "Return",
+    "match" => "Match",
+    "fn" | "async" => "Closure",
+    "while" => "While",
+    "if" => "If",
+    "true" | "false" => "Lit",
+    "(" => "",
+    "{" => "Block",
+    "[" => "Array",
+    _ if p.ts[a].kind == Kind.Ident && i > a + 1 => "Call " + w,
+    _ if p.ts[a].kind == Kind.Ident => "Var " + w,
+    _ => "Lit",
+  }
+  nodes = nodes.push(tagged(p, "Primary", a, i, tag))
+  while i < b {
+    if p.w[i] == "\n" && nl(p, i) < b && p.w[nl(p, i)] == "." { i = nl(p, i) }
+    let op = p.w[i]
+    let co = op == "?" && coalesce(p, i, b)
+    let prec = if co { 3 } else { power(op) }
+    if prec < min { break }
+    let mut tag = match op {
+      "?" if co => "Binary ??",
+      "?" => "Try",
+      "(" => "Apply",
+      "[" => "Index",
+      "." => "Field " + p.w[i + 1],
+      _ => "Binary " + op,
+    }
+    if op == "is" {
+      let start = nl(p, i + 1)
+      i = start
+      while i < b && !sep(p.w[i]) && p.w[i] != "&&" && p.w[i] != "||" && p.w[i] != "=>" { i = p.close[i] + 1 }
+      nodes = nodes.concat(pattern(p, start, i, depth + 1))
+      tag = "Match"
+    } else if op == "(" || op == "[" {
+      if p.close[i] <= i || p.close[i] >= b { break }
+      nodes = nodes.concat(arguments(p, i + 1, p.close[i], depth))
+      i = p.close[i] + 1
+    } else if op == "." && i + 1 < b {
+      i += 2
+      if i < b && p.w[i] == "(" && p.close[i] > i && p.close[i] < b {
+        tag = "Method " + p.w[i - 1]
+        nodes = nodes.concat(arguments(p, i + 1, p.close[i], depth))
+        i = p.close[i] + 1
+      }
+    }
+    else if op == "?" && !co { i += 1 }
+    else {
+      let right = if op == "**" || op == "==>" || co { prec } else { prec + 1 }
+      let rhs = expr(p, nl(p, if co { i + 2 } else { i + 1 }), b, right, depth + 1)
+      nodes = nodes.concat(rhs.nodes)
+      i = rhs.pos
+    }
+    nodes = nodes.push(tagged(p, "Expression", a, i, tag))
+  }
+  Parsed { nodes, pos: i }
+}
+
+struct Region { pos: Int, nodes: Array[Node], errors: Array[Diagnostic] }
+
+fn block(p: Input, a: Int, b: Int, depth: Int) -> Region {
+  let mut nodes: Array[Node] = []
+  let mut errors: Array[Diagnostic] = []
+  let mut i = a + 1
+  while i < b && depth < 96 {
+    if sep(p.w[i]) {
+      i += 1
+      continue
+    }
+    let start = i
+    let mut issue: Option[Diagnostic] = None
+    for d in p.errors {
+      if d.message == "syntax nesting limit exceeded" && d.start >= p.ts[i].start && d.start < p.ts[p.close[i]].start { issue = Some(d) }
+    }
+    let mark = nodes.len()
+    let mut stmt = false
+    if p.w[i] == "let" {
+      stmt = true
+      i += 1
+      if p.w[i] == "mut" { i += 1 }
+      if i >= b || p.w[i] == "=" || lexer.is_reserved(p.w[i]) { issue = Some(error(p.ts[i], "expected identifier")) }
+      let binding = i
+      let mut colon = i
+      while i < b && p.w[i] != "=" && !sep(p.w[i]) {
+        if p.w[i] == ":" { colon = i }
+        if p.w[i] == ":" && p.w[i + 1] == "=" { issue = Some(error(p.ts[i + 1], "expected identifier")) }
+        i = p.close[i] + 1
+      }
+      let limit = if colon > binding { colon } else { i }
+      if binding < limit && (opening(p.w[binding]) || binding + 1 < limit && p.w[binding] != "local") {
+        nodes = nodes.concat(pattern(p, binding, limit, 0))
+      }
+      if colon > binding { nodes = nodes.concat(type_nodes(p, colon + 1, i, 0)) }
+      if p.w[i] != "=" && issue == None { issue = Some(error(p.ts[i], "expected '='")) }
+      if i < b && p.w[i] == "=" { i = nl(p, i + 1) }
+      if i >= b || sep(p.w[i]) {
+        if issue == None { issue = Some(error(p.ts[i], "expected expression")) }
+      }
+    } else if p.w[i] == "assert" || p.w[i] == "defer" || p.w[i] == "errdefer" {
+      stmt = true
+      i += 1
+    }
+    if issue == None && i + 1 < b && power(p.w[i + 1]) > 0 && power(p.w[i + 1]) < 15 && p.w[i + 1] != "is" && p.w[i + 1] != "in" {
+      let rhs = nl(p, i + 2)
+      if rhs == b || p.w[rhs] == ";" || p.w[rhs] == "*" {
+        issue = Some(error(p.ts[rhs], "expected expression"))
+        i = rhs
+      }
+    }
+    if issue == None && i < b && p.w[i] == "match" {
+      let mut arm = i + 1
+      while arm < b && p.w[arm] != "{" { arm = p.close[arm] + 1 }
+      if arm < b {
+        let stop = p.close[arm]
+        arm += 1
+        while arm < stop {
+          if p.w[arm] == "=>" && (p.w[arm + 1] == "," || arm + 1 == stop) {
+            issue = Some(error(p.ts[arm + 1], "expected expression"))
+            i = arm + 1
+            break
+          }
+          arm = p.close[arm] + 1
+        }
+      }
+    }
+    if i < b && (p.w[i] == "=" || p.w[i] == "=>" || p.w[i] == "*") && issue == None { issue = Some(error(p.ts[i], "expected expression")) }
+    match issue {
+      Some(d) => {
+        errors = errors.push(d)
+        nodes = nodes[0..<mark]
+        while i < b && p.w[i] != "}" && p.w[i] != ";" && p.w[i] != "\n" && p.w[i] != "let" && p.w[i] != "assert" { i += 1 }
+        if i == start { i += 1 }
+        nodes = nodes.push(node(p, "Error", start, i))
+        if p.w[i] == "}" {
+          return Region { pos: i + 1, nodes: nodes.push(node(p, "Block", a, i + 1)), errors }
+        }
+      },
+      None => {
+        if (p.w[start] == "defer" || p.w[start] == "errdefer") && i < b && p.w[i] == "{" && p.close[i] > i {
+          let deferred = block(p, i, p.close[i], depth + 1)
+          nodes = nodes.concat(deferred.nodes)
+          errors = errors.concat(deferred.errors)
+          i = deferred.pos
+        }
+        while i < b && !sep(p.w[i]) {
+          let r = expr(p, i, b, 1, depth)
+          nodes = nodes.concat(r.nodes)
+          i = r.pos
+        }
+        if stmt || nl(p, i) < b {
+          if !stmt { i = nl(p, i) }
+          nodes = nodes.push(node(p, "Statement", start, i))
+        }
+      },
+    }
+  }
+  Region { pos: b + 1, nodes: nodes.push(node(p, "Block", a, b + 1)), errors }
+}
+
+fn declaration(w: String) -> String {
+  match w {
+    "fn" => "Function",
+    "enum" => "Enum",
+    "struct" => "Struct",
+    "impl" => "Impl",
+    "trait" => "Trait",
+    "const" => "Const",
+    "type" => "TypeAlias",
+    "newtype" => "Newtype",
+    "effect" => "Effect",
+    "import" => "Import",
+    "module" => "Module",
+    "macro" => "Macro",
+    "theorem" | "axiom" => "Theorem",
+    "describe" => "Describe",
+    "extern" => "CImport",
+    _ => "",
+  }
+}
+
+fn modifier(w: String) -> Bool {
+  match w {
+    "pub" | "async" | "lemma" | "ghost" | "generator" | "affine" => true,
+    _ => false,
+  }
+}
+
+fn synchronize(p: Input, start: Int) -> Int {
+  let mut i = start + 1
+  while i < p.ts.len() - 1 && declaration(p.w[i]) == "" && !modifier(p.w[i]) && p.w[i] != "@" { i += 1 }
+  i
+}
+
+fn key(d: Diagnostic) -> Int { d.start }
+fn end_key(d: Diagnostic) -> Int { d.end }
+
+fn ordered(errors: Array[Diagnostic]) -> Array[Diagnostic] {
+  let mut out: Array[Diagnostic] = []
+  for d in errors.sort_by_key(end_key).sort_by_key(key) {
+    if out.is_empty() || out[out.len() - 1].start != d.start || out[out.len() - 1].end != d.end { out = out.push(d) }
+  }
+  out
+}
+
+pub fn inspect(l: Lexed) -> Tree {
+  let p = prepare(l)
+  let mut errors = p.errors
+  let mut nodes: Array[Node] = []
+  let end = p.ts.len() - 1
+  let mut i = 0
+  while i < end {
+    if sep(p.w[i]) {
+      i += 1
+      continue
+    }
+    let start = i
+    while i < end && (p.w[i] == "@" || modifier(p.w[i])) {
+      if p.w[i] == "@" && i + 1 < end {
+        i += 2
+        if p.w[i] == "(" { i = p.close[i] + 1 }
+      } else { i += 1 }
+      i = nl(p, i)
+    }
+    let mark = nodes.len()
+    let kind = declaration(p.w[i])
+    let mut issue: Option[Diagnostic] = None
+    if kind == "" {
+      issue = Some(error(p.ts[i], "expected a function, struct, enum, trait, impl or const declaration"))
+    } else if kind == "Function" {
+      i += 1
+      if p.ts[i].kind != Kind.Ident || lexer.is_reserved(p.w[i]) { issue = Some(error(p.ts[i], "expected identifier")) }
+      else {
+        i += 1
+        if p.w[i] == "[" { i = p.close[i] + 1 }
+        if p.w[i] != "(" { issue = Some(error(p.ts[i], "expected '('")) }
+        else if p.close[i] > i {
+          let stop = p.close[i]
+          let mut j = i + 1
+          if j < stop && p.ts[j].kind == Kind.Ident && (j + 1 == stop || p.w[j + 1] == ",") { issue = Some(error(p.ts[j + 1], "expected ':'")) }
+          while j < stop {
+            if p.w[j] == ":" && (j + 1 == stop || p.w[j + 1] == ",") {
+              issue = Some(error(p.ts[j + 1], "expected identifier"))
+              break
+            }
+            if p.w[j] == ":" && j + 1 < stop {
+              let t = j + 1
+              let mut k = t
+              while k < stop && p.w[k] != "," { k = p.close[k] + 1 }
+              nodes = nodes.concat(type_nodes(p, t, k, 0))
+              j = k
+            } else { j = p.close[j] + 1 }
+          }
+          i = stop + 1
+        }
+      }
+    }
+    match issue {
+      Some(d) => {
+        errors = errors.push(d)
+        nodes = nodes[0..<mark]
+        i = synchronize(p, start)
+        nodes = nodes.push(node(p, "Error", start, i))
+        continue
+      },
+      None => (),
+    }
+    let mut failed = false
+    let mut has_body = false
+    while i < end {
+      if sep(p.w[i]) {
+        let j = nl(p, i)
+        if (kind != "Function" && kind != "Theorem") || j == end || declaration(p.w[j]) != "" || modifier(p.w[j]) || p.w[j] == "@" { break }
+      }
+      if kind == "Function" && (p.w[i] == "requires" || p.w[i] == "ensures" || p.w[i] == "decreases") {
+        let clause = expr(p, nl(p, i + 1), end, 1, 0)
+        nodes = nodes.concat(clause.nodes)
+        i = clause.pos
+        continue
+      }
+      if p.w[i] == "->" && kind == "Function" {
+        let t = nl(p, i + 1)
+        if t == end || p.w[t] == "{" {
+          errors = errors.push(error(p.ts[t], "expected identifier"))
+          i = synchronize(p, start)
+          failed = true
+          break
+        } else {
+          i = p.close[t] + 1
+          if p.w[i] == "[" { i = p.close[i] + 1 }
+          nodes = nodes.concat(type_nodes(p, t, i, 0))
+          continue
+        }
+      }
+      if opening(p.w[i]) && p.close[i] == i {
+        i = end
+        failed = true
+        break
+      }
+      if p.w[i] == "{" && (i == start || p.w[i - 1] != "effects") {
+        let stop = p.close[i]
+        if kind == "Function" && p.w[nl(p, stop + 1)] == "{" {
+          i = nl(p, stop + 1)
+          continue
+        }
+        if kind == "Function" {
+          has_body = true
+          let body = block(p, i, stop, 0)
+          nodes = nodes.concat(body.nodes)
+          errors = errors.concat(body.errors)
+          i = body.pos
+          break
+        }
+        i = stop + 1
+        break
+      }
+      i = p.close[i] + 1
+    }
+    if kind == "Function" && !failed && !has_body {
+      i = nl(p, i)
+      errors = errors.push(error(p.ts[i], "expected '{'"))
+      failed = true
+    }
+    if kind == "Import" {
+      while i < end && sep(p.w[i]) { i += 1 }
+    }
+    if failed { nodes = nodes[0..<mark].push(node(p, "Error", start, i)) }
+    else if kind != "Module" { nodes = nodes.push(node(p, kind, start, i)) }
+  }
+  Tree { input: l, nodes: nodes.push(Node { kind: "Program", tag: "", span_end: p.ts[end].start, start: 0, end: p.ts[end].start }), diagnostics: ordered(errors) }
+}
+
+pub fn parse_recovering(source: String) -> Tree { inspect(lexer.lex(source)) }
+
+pub fn parse_syntax(source: String) -> Result[Tree, Diagnostic] {
+  let tree = parse_recovering(source)
+  if !tree.input.diagnostics.is_empty() {
+    return Err(tree.input.diagnostics[0])
+  }
+  if !tree.diagnostics.is_empty() {
+    return Err(tree.diagnostics[0])
+  }
+  Ok(tree)
+}
+
+@test
+fn precedence() {
+  let tree = parse_syntax("fn f(){a+b*c}").unwrap()
+  assert tree.nodes[3] == Node { kind: "Expression", tag: "Binary *", span_end: 12, start: 9, end: 12 }
+  assert tree.nodes[4] == Node { kind: "Expression", tag: "Binary +", span_end: 12, start: 7, end: 12 }
+}

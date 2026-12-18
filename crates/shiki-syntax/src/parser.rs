@@ -535,6 +535,14 @@ pub fn parse_recovering(source: &str, file: usize) -> (Cst, Vec<Diagnostic>) {
     (tree, diagnostics)
 }
 
+/// Parse in the formatter's inspection mode, retaining the lossless CST.
+/// Imported macros and constants can be unresolved. Never execute this tree.
+pub fn parse_syntax(source: &str) -> Fallible<Program> {
+    let mut p = parser(source, 0, false)?;
+    p.inspect = true;
+    file_body(&mut p)
+}
+
 /// Metadata-only parsing for completion, package manifests and formatting.
 /// Without a resolver these clients can check the syntax of imported calls,
 /// but must never receive an executable AST with unexpanded macros.
