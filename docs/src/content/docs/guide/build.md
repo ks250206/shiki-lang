@@ -47,7 +47,20 @@ Wasm モジュールの呼び出しの深さの上限はインタプリタと同
 
 保存した実行ファイルや Wasm モジュール、`node` で実行した JavaScript モジュールも、実行時エラーを `shiki run` と同じ `square.shiki:3:9: error[SHK-R001]: integer overflow` の形で標準エラーに出し、終了コード `1` で終わります。成果物は位置の表示のために、読み込んだソースファイルのパスと各行の先頭の位置を持ちます（ソースの本文は含みません）。
 
-## ネイティブコードが速い経路に入ったかを確かめる
+## Rust・WASI の出力経路を選ぶ
+
+`run` と `build` の `--target native` と `--target wasm` では、既定の `--pipeline auto` が `main` から到達する関数を検証済み Core IR から Rust に変換します。配列のビューは更新前の値を保持し、契約違反や範囲外アクセスでも `defer` と `errdefer` を逆順に実行します。
+
+```sh
+shiki run square.shiki --target native --pipeline core
+shiki build square.shiki --target wasm --pipeline legacy -o square.wasm
+```
+
+`F64` など未対応の機能があると、`auto` は実行前にプログラム全体を従来の経路に切り替えます。`core` は `SHK-B001` で停止し、成果物を作りません。実行中のエラーで再実行することはありません。`--bindings` と `--target mir` は従来の経路を使います。`SHIKI_PIPELINE_TRACE=route.jsonl` で実際の経路を記録できます。
+
+## 従来の経路での最適化を確認する
+
+以下の `--explain` は従来の出力器の判定を示します。実際にその経路で比較するには `--pipeline legacy` を指定します。
 
 スカラー、単位付きの量（`Quantity[F64, Meter]` など。温度の目盛りを除く）、平らな配列、タプル、フィールドがこれらの値か別の構造体である構造体、範囲の `for` ループ、精度指定の `format`、配列の一括演算（`add`、`stencil2d` など）、変更しない値だけを捕捉するクロージャーで書かれたプログラムは、値を箱詰めしない速い経路（direct）でネイティブコードになります。クロージャーは `let` で束縛するか、`fn(Int, Int) -> F64` のような関数型の引数に渡す使い方が対象です。名前付き関数も値として渡せます。関数からクロージャーを返す場合や、配列や構造体にクロージャーを入れる場合は完全な実行時の経路になります。
 

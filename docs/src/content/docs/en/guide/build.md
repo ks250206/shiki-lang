@@ -34,7 +34,20 @@ Pure core Shiki compiles with `rustc` alone. Programs using portable runtime cra
 shiki runtime fetch
 ```
 
-## Inspecting Direct Path & Copy Elision (`--explain`)
+## Choosing a Rust or WASI pipeline
+
+For `run` and `build` with `--target native` or `--target wasm`, the default `--pipeline auto` generates Rust from verified Core IR for functions reachable from `main`. Views retain the original array across updates. Contract failures and bounds errors run `defer` and `errdefer` in reverse order.
+
+```sh
+shiki run app.shiki --target native --pipeline core
+shiki build app.shiki --target wasm --pipeline legacy -o app.wasm
+```
+
+For unsupported features such as `F64`, `auto` selects the legacy pipeline for the entire program before execution. Strict `core` stops with `SHK-B001` without writing an artifact. Runtime traps never cause a retry. Bindings and MIR still use the legacy pipeline. Set `SHIKI_PIPELINE_TRACE=route.jsonl` to record the actual route.
+
+## Inspecting legacy optimizations (`--explain`)
+
+The following `--explain` output describes the legacy generator. Use `--pipeline legacy` to build with the path it describes.
 
 Native and WASM AOT use an unboxed **direct path** whenever the program stays within scalars, `Quantity`, flat arrays, tuples, value structs, range `for` loops, and non-escaping closures, falling back to the full runtime otherwise. The direct path also covers methods and associated functions in a struct's `impl`, iterator chains over ranges, arrays, `Map` and `Set` (`map`, `filter`, `take`, `enumerate`, ... ending in `collect`, `count`, `sum`, `fold`, `any` or `all`), `Option`, `Result`, `?`, `match`, `return`, `break` and `continue`, `Map`/`Set` keyed by `Int`, `Bool`, `Char` or `String`, `Array.filled`, the shifts `<<` and `>>`, and printing compound values. It also covers enums whose payloads are such values (struct-like variants included): building them, `match`, `==`, printing and `impl` methods; the `Option` and `Result` methods `map`, `map_err`, `and_then`, `ok_or`, `unwrap_or_else` and the like; `String.to_int`, `to_f64` and `lines`; and assertions comparing structs or enums. A function returning `Result[Struct, String]` and propagating errors with `?` stays on the direct path ([ADR 0252](https://github.com/ks250206/shiki-lang/blob/main/specification/0252-direct-enums-and-result-methods.md)). Generic enums, enums that contain themselves, generic functions, contracts, generators, async functions and `String.len` keep the full runtime. Inspect optimization decisions with `--explain`:
 

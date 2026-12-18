@@ -2339,7 +2339,7 @@ fn execute(
             _ if bindings.is_some() => "native",
             _ => "wasm",
         });
-        if let Err(d) = pipeline::gate(cmd, routed) {
+        if let Err(d) = pipeline::gate(cmd, routed, bindings.is_some()) {
             let (path, source) = &sources[0];
             return Ok(report(path, source, d, json));
         }

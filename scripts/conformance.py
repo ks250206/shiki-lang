@@ -167,7 +167,7 @@ CORE_CONFORMANCE_CASES = [
             '}\r\n'
         ),
         stdout=b"",
-        targets=["interpreter"],
+        targets=["interpreter", "native", "wasm"],
     ),
     # The branch that is taken overflows: SHK-R001 at the original `a + b`, by UTF-8 byte offset
     # after a BOM, CRLF line ends and a Japanese comment.
@@ -183,10 +183,25 @@ CORE_CONFORMANCE_CASES = [
             '}\r\n'
         ),
         stdout=b"",
-        targets=["interpreter"],
+        targets=["interpreter", "native", "wasm"],
         status=1,
         code="SHK-R001",
         needle="a + b",
+    ),
+    CoreCase(
+        name="phase1c-dispatch",
+        text=(ROOT / "scripts/core_cases/dispatch.shiki").read_text(encoding="utf-8"),
+        stdout=b"12\n1\nSome(1)\ny\n8\n3\n28\ny\n2\n5\n",
+        targets=["interpreter", "native", "wasm"],
+    ),
+    CoreCase(
+        name="phase1c-cleanup",
+        text=(ROOT / "scripts/core_cases/cleanup.shiki").read_text(encoding="utf-8"),
+        stdout=b"1\n3\n2\n",
+        targets=["interpreter", "native", "wasm"],
+        status=1,
+        code="SHK-R004",
+        needle="x > 0",
     ),
 ]
 

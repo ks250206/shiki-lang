@@ -523,7 +523,7 @@ fn argument(ty: &Ty) -> Option<String> {
     callable(ty).or_else(|| repr(ty))
 }
 
-fn location(s: Span) -> String {
+pub(super) fn location(s: Span) -> String {
     format!("\"{}:{}:{}\"", s.file, s.start, s.end)
 }
 

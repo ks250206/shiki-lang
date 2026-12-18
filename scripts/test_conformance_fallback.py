@@ -98,15 +98,15 @@ class FallbackDetection(unittest.TestCase):
         self.assertTrue(conformance.CORE_CONFORMANCE_CASES)
         ledger = conformance.RouteLedger()
         report = conformance.check_core_cases(CLI, self.work, self.artifacts, ledger)
-        runs = sum(len(c.targets) for c in conformance.CORE_CONFORMANCE_CASES)
-        row = ledger.report()["targets"]["interpreter"]
-        self.assertEqual((row["coreSucceeded"], row["autoCore"], row["legacySucceeded"]),
-                         (runs, runs, runs))
-        self.assertEqual(row["legacyFallback"] + row["unsupported"], 0)
+        for target, row in ledger.report()["targets"].items():
+            runs = sum(target in c.targets for c in conformance.CORE_CONFORMANCE_CASES)
+            self.assertEqual((row["coreSucceeded"], row["autoCore"], row["legacySucceeded"]),
+                             (runs, runs, runs), target)
+            self.assertEqual(row["legacyFallback"] + row["unsupported"], 0, target)
         for case in report:
             dump = (self.artifacts / f"{case['name']}.core").read_bytes()
             self.assertEqual(case["coreIrSha256"], conformance.digest(dump))
-            self.assertIn(b"checked_add", dump)
+            self.assertIn(b"SHK-R004" if case["name"] == "phase1c-cleanup" else b"checked_add", dump)
         trap = next(c for c in conformance.CORE_CONFORMANCE_CASES if c.code)
         self.assertEqual((trap.code, trap.needle), ("SHK-R001", "a + b"))
 

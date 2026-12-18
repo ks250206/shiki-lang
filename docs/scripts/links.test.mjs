@@ -50,18 +50,7 @@ test('Pages links, assets and README point inside the built project', () => {
   }
 })
 
-test('published compatibility evidence matches the tested revision', () => {
-  if (!process.env.GITHUB_SHA && !existsSync('dist/conformance.json')) return
-  const report = JSON.parse(readFileSync('dist/conformance.json', 'utf8'))
-  const capabilities = JSON.parse(readFileSync('../capabilities.json', 'utf8'))
-  const baseline = JSON.parse(readFileSync('../specification/edition-2026.json', 'utf8'))
-  if (process.env.GITHUB_SHA) assert.equal(report.revision, process.env.GITHUB_SHA)
-  assert.equal(report.compiler, 'shiki ' + capabilities.version)
-  assert.equal(report.compatibility.methodsChecked, Object.keys(baseline.methods).length)
-  assert.equal(report.status, 'passed')
-  assert.equal(report.migration.previous, 'shiki 0.9.0-dev')
-  assert.equal(report.developmentMigration.previous, 'shiki 1.0.0-dev')
-  assert.equal(report.developmentCompatibility.methodsChecked, 46)
+function checkBackendOracle(report) {
   assert.equal(report.oracle.valuesPerTarget, 286)
   assert.equal(report.oracle.trapChecks, 44)
   assert.deepEqual(report.oracle.targets, ['interpreter', 'native', 'wasm', 'js'])
@@ -85,14 +74,17 @@ test('published compatibility evidence matches the tested revision', () => {
     assert.equal(buckets.reduce((sum, b) => sum + row[b], 0), row.runs, target)
     assert.equal(row.unsupported, 1, target)
     assert.equal(row.coreSucceeded, coreRuns(target), target)
-    assert.equal(row.autoCore, coreRuns(target), target)
+    // Ten of the fourteen differential programs also run on Core under auto.
+    const differentialCore = target === 'js' ? 0 : 10
+    assert.equal(row.autoCore, coreRuns(target) + differentialCore, target)
     assert.equal(row.legacySucceeded, 1 + coreRuns(target), target)
   }
   assert.deepEqual(routes.coreCases.map(c => c.name),
-    ['phase1b-branch-guarded-add', 'phase1b-branch-selected-overflow'])
+    ['phase1b-branch-guarded-add', 'phase1b-branch-selected-overflow',
+      'phase1c-dispatch', 'phase1c-cleanup'])
   assert.ok(routes.targets.interpreter.coreSucceeded > 0)
   for (const c of routes.coreCases) {
-    assert.deepEqual(c.targets, ['interpreter'], c.name)
+    assert.deepEqual(c.targets, ['interpreter', 'native', 'wasm'], c.name)
     assert.match(c.coreIrSha256, /^[0-9a-f]{64}$/, c.name)
   }
   for (const b of [...buckets, 'runs']) {
@@ -102,15 +94,38 @@ test('published compatibility evidence matches the tested revision', () => {
   assert.equal(routes.unsupportedProbes, 4)
   assert.equal(routes.fallbackDetection.forcedRuns, 4)
   assert.equal(routes.fallbackDetection.detected, 4)
+  for (const target of ['interpreter', 'native', 'wasm', 'js']) {
+    assert.equal(report.oracle.observedSha256[target], report.oracle.expectedSha256)
+  }
+}
+
+if (process.env.SHIKI_BACKEND_REPORT) {
+  test('backend oracle and Core route accounting', () => {
+    const report = JSON.parse(readFileSync(process.env.SHIKI_BACKEND_REPORT, 'utf8'))
+    assert.equal(report.status, 'passed')
+    checkBackendOracle(report)
+  })
+}
+
+test('published compatibility evidence matches the tested revision', () => {
+  if (!process.env.GITHUB_SHA && !existsSync('dist/conformance.json')) return
+  const report = JSON.parse(readFileSync('dist/conformance.json', 'utf8'))
+  const capabilities = JSON.parse(readFileSync('../capabilities.json', 'utf8'))
+  const baseline = JSON.parse(readFileSync('../specification/edition-2026.json', 'utf8'))
+  if (process.env.GITHUB_SHA) assert.equal(report.revision, process.env.GITHUB_SHA)
+  assert.equal(report.compiler, 'shiki ' + capabilities.version)
+  assert.equal(report.compatibility.methodsChecked, Object.keys(baseline.methods).length)
+  assert.equal(report.status, 'passed')
+  assert.equal(report.migration.previous, 'shiki 0.9.0-dev')
+  assert.equal(report.developmentMigration.previous, 'shiki 1.0.0-dev')
+  assert.equal(report.developmentCompatibility.methodsChecked, 46)
+  checkBackendOracle(report)
   assert.equal(report.gradients.valuesPerTarget, 84)
   assert.equal(report.gradients.tolerance, 1e-11)
   assert.equal(report.linearSystems.valuesPerTarget, 32)
   assert.equal(report.linearSystems.tolerance, 1e-11)
   assert.equal(report.fourier.valuesPerTarget, 64)
   assert.equal(report.fourier.tolerance, 1e-10)
-  for (const target of ['interpreter', 'native', 'wasm', 'js']) {
-    assert.equal(report.oracle.observedSha256[target], report.oracle.expectedSha256)
-  }
   for (const target of ['interpreter', 'native', 'wasm']) {
     const grad = report.gradients.maxAbsoluteError[target]
     assert.ok(Number.isFinite(grad) && grad >= 0 && grad <= report.gradients.tolerance)

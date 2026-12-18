@@ -1,5 +1,6 @@
 //! Lower checked Shiki to structured Rust, then use rustc's MIR and LLVM.
 //! Only compiler-generated identifiers and escaped literal tokens enter the output.
+mod core_rust;
 mod direct;
 use crate::{Checked, types::tag};
 use shiki_syntax::*;

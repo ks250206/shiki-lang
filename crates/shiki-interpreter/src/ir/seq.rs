@@ -339,3 +339,136 @@ pub(super) fn local_escapes(
     }
     out
 }
+
+/// Every use of a value by an exit.
+fn exit_uses(kind: &Exit) -> Vec<ValueId> {
+    match kind {
+        Exit::Return(v) => vec![*v],
+        Exit::Jump(e) => e.args.clone(),
+        Exit::Branch {
+            condition,
+            then_,
+            else_,
+        } => std::iter::once(*condition)
+            .chain(then_.args.iter().copied())
+            .chain(else_.args.iter().copied())
+            .collect(),
+        Exit::Switch {
+            value,
+            cases,
+            default,
+        } => std::iter::once(*value)
+            .chain(
+                cases
+                    .iter()
+                    .map(|c| &c.edge)
+                    .chain(default)
+                    .flat_map(|e| e.args.iter().copied()),
+            )
+            .collect(),
+        Exit::Trap { .. } | Exit::Resume | Exit::Unreachable => vec![],
+    }
+}
+
+/// The blocks an exit may continue in.
+fn successors(kind: &Exit) -> Vec<usize> {
+    match kind {
+        Exit::Jump(e) => vec![e.target.0],
+        Exit::Branch { then_, else_, .. } => vec![then_.target.0, else_.target.0],
+        Exit::Switch { cases, default, .. } => cases
+            .iter()
+            .map(|c| &c.edge)
+            .chain(default)
+            .map(|e| e.target.0)
+            .collect(),
+        Exit::Return(_) | Exit::Trap { .. } | Exit::Resume | Exit::Unreachable => vec![],
+    }
+}
+
+/// For each instruction, by block and position, the operands that it uses
+/// for the last time: no later instruction or exit of its block uses them
+/// and they are not live out of the block, so no run of any later code,
+/// on any path or in any later iteration, reads the register again before
+/// it is defined anew. Such a use may move the value out of its register,
+/// so an update reuses storage that nothing else shares (ADR 0268). A
+/// value an instruction uses twice is never moved by it.
+///
+/// A protected block's handler is also a successor of every instruction
+/// of the block, since any of them may trap into it (ADR 0269): a value
+/// live into the handler is live throughout the protected block, so a
+/// `defer`/`errdefer` body still reads it after a trapping update there.
+pub(crate) fn last_uses(f: &core::Function) -> Vec<Vec<Vec<ValueId>>> {
+    use std::collections::BTreeSet;
+    let n = f.blocks.len();
+    // Per block: values used before any definition in it, and definitions.
+    let mut upward: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); n];
+    let mut defs: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); n];
+    let mut succ: Vec<Vec<usize>> = vec![vec![]; n];
+    for (b, block) in f.blocks.iter().enumerate() {
+        defs[b].extend(block.params.iter().map(|d| d.id));
+        for i in &block.instructions {
+            for v in crate::ir::seq::operands(&i.op) {
+                if !defs[b].contains(&v) {
+                    upward[b].insert(v);
+                }
+            }
+            defs[b].insert(i.result.id);
+        }
+        if let Some(t) = &block.terminator {
+            for v in exit_uses(&t.kind) {
+                if !defs[b].contains(&v) {
+                    upward[b].insert(v);
+                }
+            }
+            succ[b] = successors(&t.kind).into_iter().filter(|&s| s < n).collect();
+        }
+        if let Some(h) = block.unwind
+            && h.0 < n
+        {
+            succ[b].push(h.0);
+        }
+    }
+    // Backward liveness to the fixed point; loops are included.
+    let mut live_in = upward.clone();
+    let mut live_out: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..n).rev() {
+            let out: BTreeSet<ValueId> = succ[b]
+                .iter()
+                .flat_map(|&s| live_in[s].iter().copied())
+                .collect();
+            let mut inn = upward[b].clone();
+            inn.extend(out.difference(&defs[b]).copied());
+            if out != live_out[b] || inn != live_in[b] {
+                live_out[b] = out;
+                live_in[b] = inn;
+                changed = true;
+            }
+        }
+    }
+    f.blocks
+        .iter()
+        .enumerate()
+        .map(|(b, block)| {
+            // Walk backwards: a value is last used at its final appearance.
+            // `live_out` includes the handler's live-in values, which stay
+            // live at every instruction of the block, not just at its end.
+            let mut later = live_out[b].clone();
+            later.extend(block.terminator.iter().flat_map(|t| exit_uses(&t.kind)));
+            let mut out = vec![vec![]; block.instructions.len()];
+            for (k, i) in block.instructions.iter().enumerate().rev() {
+                let ops = crate::ir::seq::operands(&i.op);
+                for &v in &ops {
+                    let once = ops.iter().filter(|&&u| u == v).count() == 1;
+                    if once && !later.contains(&v) {
+                        out[k].push(v);
+                    }
+                }
+                later.extend(ops);
+            }
+            out
+        })
+        .collect()
+}

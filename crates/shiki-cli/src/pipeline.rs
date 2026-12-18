@@ -54,10 +54,10 @@ impl Requested {
 }
 
 /// Why the Core IR path did not run: the target has none yet.
-/// #469/#470/#473/#482 (native, wasm, js) replace this per target.
+/// Bindings and MIR still use the legacy generator.
 pub const CORE_NOT_WIRED: &str = "core_pipeline_not_wired";
 /// Why the Core IR path did not run a program on a wired target: lowering,
-/// verification or VM compilation rejected it before execution (ADR 0263).
+/// verification or code generation rejected it before execution.
 pub const CORE_UNSUPPORTED: &str = "core_unsupported";
 /// The reason recorded when the test-only hook pushed a `core` run onto a
 /// legacy backend (see [`FORCE_LEGACY_ENV`]).
@@ -69,7 +69,7 @@ pub const FORCE_LEGACY_ENV: &str = "SHIKI_TEST_FORCE_LEGACY_FALLBACK";
 
 static REQUESTED: OnceLock<Requested> = OnceLock::new();
 static RECORDED: AtomicBool = AtomicBool::new(false);
-/// The reason `auto` falls back on a wired target, set by [`interpreter`].
+/// The reason `auto` falls back on a wired target, set by [`prepare`].
 static FALLBACK: OnceLock<&'static str> = OnceLock::new();
 
 /// Choose the pipeline from the flag, else `SHIKI_PIPELINE`, else `auto`.
@@ -92,10 +92,11 @@ pub fn requested() -> Requested {
     *REQUESTED.get().unwrap_or(&Requested::Auto)
 }
 
-/// Whether the Core IR path can run `command` on `target`. Only
-/// `run --target interpreter` is wired, decided per program by [`interpreter`].
+/// Whether the Core IR path can run `command` on `target`. Program eligibility follows this gate.
 fn core_support(command: &str, target: &str) -> Result<(), &'static str> {
-    if command == "run" && target == "interpreter" {
+    if command == "run" && target == "interpreter"
+        || matches!(command, "run" | "build") && matches!(target, "native" | "wasm")
+    {
         Ok(())
     } else {
         Err(CORE_NOT_WIRED)
@@ -108,11 +109,15 @@ fn forced_legacy() -> bool {
 
 /// Before any side effect of the program: under `core`, refuse a target
 /// whose Core path is not wired, recording `unsupported`.
-pub fn gate(command: &str, target: &str) -> Result<(), Diagnostic> {
+pub fn gate(command: &str, target: &str, bindings: bool) -> Result<(), Diagnostic> {
     if requested() != Requested::Core {
         return Ok(());
     }
-    let Err(reason) = core_support(command, target) else {
+    let Err(reason) = (if bindings {
+        Err(CORE_NOT_WIRED)
+    } else {
+        core_support(command, target)
+    }) else {
         return Ok(());
     };
     if forced_legacy() {
@@ -140,23 +145,32 @@ pub fn interpreter(
     checked: &shiki_interpreter::Checked<'_>,
     policy: bool,
 ) -> Result<Option<shiki_interpreter::ir::CoreMain>, Diagnostic> {
+    prepare(command, "interpreter", || {
+        // A policy grants effects; Core does not enforce one (it performs only
+        // Console), so leave a policy's validation and use to the evaluator.
+        if policy {
+            Err(shiki_interpreter::Unsupported {
+                span: Span::default(),
+                feature: "policy",
+            })
+        } else {
+            shiki_interpreter::ir::prepare_main(checked)
+        }
+    })
+}
+
+pub fn prepare<T>(
+    command: &str,
+    target: &str,
+    lower: impl FnOnce() -> Result<T, shiki_interpreter::Unsupported>,
+) -> Result<Option<T>, Diagnostic> {
     let requested = requested();
     if requested == Requested::Legacy || requested == Requested::Core && forced_legacy() {
         return Ok(None);
     }
-    // A policy grants effects; Core does not enforce one (it performs only
-    // Console), so leave a policy's validation and use to the evaluator.
-    let prepared = if policy {
-        Err(shiki_interpreter::Unsupported {
-            span: Span::default(),
-            feature: "policy",
-        })
-    } else {
-        shiki_interpreter::ir::prepare_main(checked)
-    };
-    match prepared {
+    match lower() {
         Ok(main) => {
-            record(command, "interpreter", "core", None);
+            record(command, target, "core", None);
             Ok(Some(main))
         }
         Err(_) if requested == Requested::Auto => {
@@ -164,17 +178,12 @@ pub fn interpreter(
             Ok(None)
         }
         Err(u) => {
-            record(
-                command,
-                "interpreter",
-                "unsupported",
-                Some(CORE_UNSUPPORTED),
-            );
+            record(command, target, "unsupported", Some(CORE_UNSUPPORTED));
             Err(Diagnostic::new(
                 "SHK-B001",
                 u.span,
                 format!(
-                    "--pipeline core does not support this program on the interpreter target yet \
+                    "--pipeline core does not support this program on the {target} target yet \
                      ({CORE_UNSUPPORTED}: {}); use --pipeline auto or --pipeline legacy",
                     u.feature
                 ),
