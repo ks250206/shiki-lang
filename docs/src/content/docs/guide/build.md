@@ -64,6 +64,16 @@ Apple M4 Max、macOS 27.2.1 で小規模例を各 25 回測定しました。CLI
 
 既定の native と `--target native --release` は従来の Rust/LLVM 経路を使います。`--release` と `--pipeline core` は併用できません。WASI の手順は変わりません。
 
+### Shiki から Core をリンクする
+
+開発者向けの `compiler/main.shiki` の `link` は Core JSON を検証し、ホスト用 Object と C99 ランタイムをリンクします。次は macOS での最小例です。Linux では拡張子を `.so` に変更してください。信頼するチェックアウトと `CC` でのみ実行してください。Python のホストが FFI とリンカーの引数を今回のビルドに限定し、成功時だけ出力を置き換えます。Core のエラーは `SHK-B001`、ABI・リンク・出力先のエラーは `SHK-B002` です。 ([ADR 0292](https://github.com/ks250206/shiki-lang/blob/main/specification/0292-compiler-c-abi-and-shiki-linker-driver.md))
+
+```sh
+cargo build -p shiki-cli
+python3 scripts/link_core.py target/debug/shiki target/debug/libshiki_compiler.dylib ./demo < crates/shiki-cli/tests/selfhost_link/minimal.json
+./demo
+```
+
 ## ネイティブコードが速い経路に入ったかを確かめる
 
 スカラー、単位付きの量（`Quantity[F64, Meter]` など。温度の目盛りを除く）、平らな配列、タプル、フィールドがこれらの値か別の構造体である構造体、範囲の `for` ループ、精度指定の `format`、配列の一括演算（`add`、`stencil2d` など）、変更しない値だけを捕捉するクロージャーで書かれたプログラムは、値を箱詰めしない速い経路（direct）でネイティブコードになります。クロージャーは `let` で束縛するか、`fn(Int, Int) -> F64` のような関数型の引数に渡す使い方が対象です。名前付き関数も値として渡せます。関数からクロージャーを返す場合や、配列や構造体にクロージャーを入れる場合は完全な実行時の経路になります。

@@ -43,6 +43,16 @@ On an Apple M4 Max running macOS 27.2.1, 25 builds per condition of a small exam
 
 Default native builds and `--target native --release` retain the Rust/LLVM path. Combining `--release` with `--pipeline core` is unsupported. WASI builds are unchanged.
 
+### Link Core from Shiki
+
+The developer-only `link` stage of `compiler/main.shiki` verifies Core JSON and links a host object with the C99 runtime. This macOS example uses a minimal program. On Linux, change the library suffix to `.so`. Use only a trusted checkout and `CC`. The Python host grants the FFI signature and exact linker command for this build and replaces the output only on success. Core errors use `SHK-B001`. ABI, linker and output errors use `SHK-B002`. ([ADR 0292](https://github.com/ks250206/shiki-lang/blob/main/specification/0292-compiler-c-abi-and-shiki-linker-driver.md))
+
+```sh
+cargo build -p shiki-cli
+python3 scripts/link_core.py target/debug/shiki target/debug/libshiki_compiler.dylib ./demo < crates/shiki-cli/tests/selfhost_link/minimal.json
+./demo
+```
+
 ## Portable Standard Library Dependencies (`shiki runtime fetch`)
 
 Pure core Shiki compiles with `rustc` alone. Programs using portable runtime crates (images, `std.time`, TOML/YAML, `std.regex`, `std.crypto`, `std.compress`, `std.plot`, `std.parquet`, or native `Fs`/`Env`) fetch locked build dependencies once:

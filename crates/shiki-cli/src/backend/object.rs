@@ -1,61 +1,11 @@
 //! Host-only development linker (ADR 0275).
 use super::*;
-use crate::{Lines, pipeline};
-use shiki_interpreter::native_codegen::{self, Error, Frame};
+use crate::pipeline;
+use shiki_interpreter::native_codegen::{self, Error};
 
+mod table;
 mod validation;
-
-// Native-endian words and byte offsets, no pointer relocations. Store the
-// display and JSON forms so the runtime needs neither source files nor a
-// Unicode/JSON library. Keep this layout in sync with startup.c.
-fn table(sources: &[(String, String)], frames: &[Frame], sites: &[Span]) -> Result<Vec<u8>, Error> {
-    let size_error = || Error::Plan("native source table exceeds 4 GiB");
-    let word = |n: usize| u32::try_from(n).map_err(|_| size_error());
-    let mut words = vec![ABI_VERSION, word(frames.len())?, word(sites.len())?];
-    let base = word((3 + 11 * (frames.len() + sites.len())) * 4)?;
-    let mut strings = Vec::new();
-    let mut string = |s: &str| {
-        let offset = word(strings.len())?
-            .checked_add(base)
-            .ok_or_else(size_error)?;
-        strings.extend_from_slice(s.as_bytes());
-        strings.push(0);
-        Ok::<_, Error>(offset)
-    };
-    let lines = sources
-        .iter()
-        .map(|(_, s)| Lines::new(s))
-        .collect::<Vec<_>>();
-    for (name, span) in frames
-        .iter()
-        .map(|f| (f.name.as_str(), f.span))
-        .chain(sites.iter().map(|&s| ("", s)))
-    {
-        let path = &sources[span.file].0;
-        let (l, c) = lines[span.file].line_column(span.start);
-        let (el, ec) = lines[span.file].line_column(span.end);
-        words.extend([
-            word(span.file)?,
-            word(span.start)?,
-            word(span.end)?,
-            word(l)?,
-            word(c)?,
-            word(el)?,
-            word(ec)?,
-            string(path)?,
-            string(&json!(path).to_string())?,
-            string(name)?,
-            string(&json!(name).to_string())?,
-        ]);
-    }
-    let mut bytes = words
-        .into_iter()
-        .flat_map(u32::to_ne_bytes)
-        .collect::<Vec<_>>();
-    bytes.extend(strings);
-    word(bytes.len())?;
-    Ok(bytes)
-}
+use table::table;
 
 fn driver(command: &mut Command) -> Fallible<()> {
     let result = command

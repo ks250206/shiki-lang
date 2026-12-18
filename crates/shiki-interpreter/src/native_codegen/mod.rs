@@ -267,12 +267,21 @@ pub fn object(
     checked: &crate::Checked<'_>,
     metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
 ) -> Result<Vec<u8>, Error> {
-    use cranelift_codegen::ir::InstBuilder;
-    use cranelift_module::{DataDescription, default_libcall_names};
-    use cranelift_object::{ObjectBuilder, ObjectModule};
     let core = ir::lower_checked_to_core_with(checked, ir::Extensions::NATIVE)
         .map_err(Error::Unsupported)?;
     let verified = ir::verify(&core).map_err(|e| reject(e[0].span, "unverified Core IR"))?;
+    verified_object(&verified, metadata)
+}
+
+/// Emit an already verified Core module, including both ABI markers.
+pub fn verified_object(
+    verified: &ir::Verified<'_>,
+    metadata: impl FnOnce(&[Frame], &[Span]) -> Result<Vec<u8>, Error>,
+) -> Result<Vec<u8>, Error> {
+    let core = verified.program();
+    use cranelift_codegen::ir::InstBuilder;
+    use cranelift_module::{DataDescription, default_libcall_names};
+    use cranelift_object::{ObjectBuilder, ObjectModule};
     let main = ["main", "@::main"]
         .iter()
         .find_map(|name| {
@@ -287,7 +296,7 @@ pub fn object(
     }
     let isa = object_isa().map_err(Error::Verification)?;
     let mut m = ObjectModule::new(ObjectBuilder::new(isa, "shiki", default_libcall_names())?);
-    let generated = generate(&mut m, &verified)?;
+    let generated = generate(&mut m, verified)?;
     let sites = core
         .functions
         .iter()

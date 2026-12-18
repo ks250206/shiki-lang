@@ -131,3 +131,11 @@ path = "tests/webrtc.rs"
 [[test]]
 name = "native_object"
 path = "tests/native_object.rs"
+
+[lib]
+name = "shiki_compiler"
+crate-type = ["cdylib", "rlib"]
+
+[[test]]
+name = "selfhost_link"
+path = "tests/selfhost_link.rs"

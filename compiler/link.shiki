@@ -1,0 +1,57 @@
+module link
+
+import std.process
+
+extern "C" fn shiki_emit_v1(input: Array[Int], directory: Array[Int]) -> Int effects { Unsafe }
+
+fn scalars(text: String) -> Array[Int] {
+  text.chars().map(fn(c: Char) { c.to_int() }).collect()
+}
+
+struct Diagnostic {
+  code: String,
+  message: String,
+}
+
+fn failure(status: Int) -> String {
+  match status {
+    1 => "SHK-B001 invalid Core JSON",
+    2 => "SHK-B001 Core verification failed",
+    3 => "SHK-B001 native object emission failed",
+    4 => "SHK-B002 native ABI mismatch",
+    5 => "SHK-B002 cannot stage native object",
+    _ => "SHK-B002 internal compiler failure",
+  }
+}
+
+async fn invoke(source: String, args: Array[String]) -> Result[Unit, String] effects { Async, Unsafe, Process } {
+  let dir = args.get(1).ok_or("SHK-B002 missing staging directory")?
+  let cc = args.get(2).ok_or("SHK-B002 missing linker")?
+  match await shiki_emit_v1(scalars(source), scalars(dir)) {
+    Err(message) => return Err("SHK-B002 compiler FFI: " + message),
+    Ok(status) => if status != 0 {
+      return Err(failure(status))
+    },
+  }
+  let mut flags = ["-std=c99", "-DSHIKI_EXPECTED_ABI=3", dir + "/program.o", dir + "/runtime.c", "-o", dir + "/program.exe"]
+  if args.get(3) == Some("msvc") {
+    flags = flags.push("-Wl,/STACK:16777216")
+  }
+  match await process.run(process.args(process.command(cc), flags)) {
+    Err(message) => Err("SHK-B002 cannot run " + cc + ": " + message),
+    Ok(output) => if output.code == 0 { Ok(()) } else { Err("SHK-B002 linker exit " + output.code.to_string() + ": " + output.stderr) },
+  }
+}
+
+pub async fn build(source: String, args: Array[String]) -> Result[Unit, String] effects { Async, Unsafe, Process, Console } {
+  match await invoke(source, args) {
+    Ok(()) => Ok(()),
+    Err(message) => {
+      let code = if message.starts_with("SHK-B001") { "SHK-B001" } else { "SHK-B002" }
+      let diagnostic = Json.encode(Diagnostic { code: code, message: message })?
+      (await Cli.stderr(diagnostic + "\n"))?
+      await Cli.exit(1)
+      Ok(())
+    },
+  }
+}

@@ -2,13 +2,13 @@
 //! are the function arguments. All definitions share one function-wide space.
 use super::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiftedKind {
     Lambda,
     FunctionItem,
 }
 
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Function {
     pub signature: Signature,
     pub lifted: Option<core::LiftedKind>,
@@ -28,13 +28,13 @@ pub struct Function {
 
 /// Provenance of a monomorphized function: the HIR function (an index into
 /// the HIR program, not into Core) and its type arguments in parameter order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Instance {
     pub source: FnId,
     pub types: Vec<IrTy>,
 }
 
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct BasicBlock {
     pub span: Span,
     pub params: Vec<Definition>,
@@ -49,21 +49,21 @@ pub struct BasicBlock {
     pub unwind: Option<BlockId>,
 }
 
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Definition {
     pub id: ValueId,
     pub ty: IrTy,
     pub span: Span,
 }
 
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Instruction {
     pub result: Definition,
     pub op: Op,
 }
 
 /// Arguments are transferred simultaneously to the destination parameters.
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Edge {
     pub target: BlockId,
     pub args: Vec<ValueId>,
@@ -71,19 +71,19 @@ pub struct Edge {
 
 /// A match implicitly prepends all payload fields in declaration order
 /// to edge.args. Only the destination parameters name those fields.
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct SwitchCase {
     pub variant: VariantId,
     pub edge: Edge,
 }
 
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Terminator {
     pub span: Span,
     pub kind: Exit,
 }
 
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub enum Exit {
     Return(ValueId),
     Jump(Edge),
@@ -111,7 +111,7 @@ pub enum Exit {
     Resume,
 }
 
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub enum Callee {
     Direct(FnId),
     Closure(ValueId),
@@ -120,7 +120,7 @@ pub enum Callee {
 
 /// Members are declaration indices relative to the aggregate or variant.
 /// Captures use the lifted function's logical environment field order.
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub enum Op {
     Literal(Literal),
     CheckedAdd(ValueId, ValueId),
@@ -188,7 +188,7 @@ pub enum Op {
 }
 
 /// The scalar comparisons of [`Op::Compare`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Compare {
     Eq,
     Ne,
@@ -229,7 +229,7 @@ impl Compare {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrapClass {
     /// Preserve occurrence, order and span, including potential divergence.
     Semantic,
@@ -237,7 +237,7 @@ pub enum TrapClass {
     Resource,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Behavior {
     Total,
     MayTrap(TrapClass),

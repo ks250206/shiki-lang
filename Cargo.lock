@@ -3031,6 +3031,7 @@ version = "1.44.0-dev"
 name = "shiki-syntax"
 version = "1.44.0-dev"
 dependencies = [
+ "serde",
  "serde_json",
  "stacker",
  "unicode-ident",

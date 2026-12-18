@@ -27,7 +27,7 @@ pub use run::{CoreMain, Executable, compile, prepare_main};
 pub use verify::{Declaration, Verified, Violation, ViolationKind, verify};
 
 /// Pure lowering or eligibility failure, before execution has begun.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Unsupported {
     pub span: Span,
     pub feature: &'static str,
@@ -43,7 +43,7 @@ impl std::error::Error for Unsupported {}
 
 macro_rules! indices {
     ($($id:ident),*) => {$(
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $id(pub usize);
     )*};
 }
@@ -65,7 +65,7 @@ indices!(
 
 /// File numbers in spans index the original source table. All other
 /// declaration IDs index the corresponding vector in declaration order.
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Program<F> {
     pub source_file_count: usize,
     pub modules: Vec<Named>,
@@ -75,13 +75,13 @@ pub struct Program<F> {
     pub functions: Vec<F>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Named {
     pub name: String,
     pub span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Adt {
     pub module: ModuleId,
     pub item: Named,
@@ -89,13 +89,13 @@ pub struct Adt {
     pub shape: Shape,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub enum Shape {
     Record(Vec<Field>),
     Enum(Vec<(Named, Vec<Field>)>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Field {
     pub item: Named,
     pub ty: IrTy,
@@ -104,7 +104,7 @@ pub struct Field {
 /// Structural equality after resolution. Parameters are scoped to the
 /// enclosing declaration. Core instances must be closed. The order is
 /// structural too, so instance keys sort the same on every run (ADR 0265).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IrTy {
     Unit,
     Never,
@@ -123,13 +123,15 @@ pub enum IrTy {
 
 /// Concrete capabilities in stable order plus the optional rank-one tail.
 /// An empty row alone proves neither termination nor freedom from traps.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord,
+)]
 pub struct Effects {
     pub operations: BTreeSet<EffectOpId>,
     pub tail: Option<RowParamId>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Param {
     pub item: Named,
     pub ty: IrTy,
@@ -139,7 +141,7 @@ pub struct Param {
 /// Available before body lowering, including for declarations without bodies.
 /// Core entry parameters must match params in count and type, in order.
 /// No edge may target entry, including a self-tail call (use a loop header).
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Signature {
     pub module: ModuleId,
     pub item: Named,
@@ -148,7 +150,7 @@ pub struct Signature {
     pub effects: Effects,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Literal {
     Unit,
     Int(i64),
