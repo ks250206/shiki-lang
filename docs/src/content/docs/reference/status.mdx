@@ -14,6 +14,6 @@ import Support from '../../../Support.astro'
 
 版番号は開発の区切りを示します。§ は[言語仕様書](https://github.com/ks250206/shiki-lang/blob/main/SPECIFICATION.md)の章番号です。設計候補の採用や公開時期は未定です。
 
-実験段階の [2 段階の型付き IR（ADR 0258）](https://github.com/ks250206/shiki-lang/blob/main/specification/0258-two-stage-typed-ir.md) では、検査済みの式を表す HIR と、評価順を明示する Core の型を定めました。分岐と直接呼び出しの構築をテストしています。現在の実行経路は変わりません。
+実験段階の [2 段階の型付き IR（ADR 0258）](https://github.com/ks250206/shiki-lang/blob/main/specification/0258-two-stage-typed-ir.md) では、検査済みの式を表す HIR と、評価順を明示する Core の型を定めました。[基本式の変換（ADR 0260）](https://github.com/ks250206/shiki-lang/blob/main/specification/0260-checked-to-hir-and-core-basic-lowering.md) は Unit・Int・Bool、不変の let、if、直接呼び出し、return、検査付き整数加算に対応します。未対応の構文は実行前に位置付きで報告します。現在の実行経路は変わりません。
 
 <Support />

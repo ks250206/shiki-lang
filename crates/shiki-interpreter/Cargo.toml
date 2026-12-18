@@ -104,3 +104,7 @@ path = "tests/websocket.rs"
 [[test]]
 name = "ir"
 path = "tests/ir.rs"
+
+[[test]]
+name = "ir_lower"
+path = "tests/ir_lower.rs"

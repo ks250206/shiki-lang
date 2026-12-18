@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 
 pub mod core;
 pub mod hir;
+mod lower;
 mod verify;
+pub use lower::{lower_checked_to_core, lower_to_core, lower_to_hir};
 pub use verify::{Verified, Violation, ViolationKind};
 
 /// Pure lowering or eligibility failure, before execution has begun.
@@ -120,7 +122,7 @@ pub struct Param {
 /// Available before body lowering, including for declarations without bodies.
 /// Core entry parameters must match params in count and type, in order.
 /// No edge may target entry, including a self-tail call (use a loop header).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Signature {
     pub module: ModuleId,
     pub item: Named,
