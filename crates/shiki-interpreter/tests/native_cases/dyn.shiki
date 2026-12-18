@@ -1,0 +1,8 @@
+trait Score { fn score(self: Self) -> Int }
+impl Score for Int { fn score(self: Self) -> Int { self * 2 } }
+fn main() effects { Console } {
+  let a = ["abc", "x"]
+  let f = fn(i: Int) -> Int { a[i].len() }
+  let s: dyn Score = f(0)
+  println(s.score())
+}

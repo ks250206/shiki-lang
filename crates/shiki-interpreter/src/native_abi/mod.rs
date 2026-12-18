@@ -188,6 +188,7 @@ pub enum TrapCode {
     Allocation = 7,
     Host = 8,
     Explicit = 9,
+    Contract = 10,
 }
 #[repr(C)]
 pub struct RtSpan {
@@ -226,7 +227,7 @@ pub struct Symbol {
     pub result: Option<Scalar>,
 }
 use Scalar::{Ptr, U32};
-/// Ptr is also the target word type. Except version, argument zero is ctx.
+/// Ptr is also the target word type. Slot helpers use the private ADR 0277 frame.
 pub const SYMBOLS: &[Symbol] = &[
     Symbol {
         name: "shiki_rt_version",
@@ -276,6 +277,31 @@ pub const SYMBOLS: &[Symbol] = &[
     Symbol {
         name: "shiki_rt_host",
         args: &[Ptr, U32, Ptr, Ptr],
+        result: Some(U32),
+    },
+    Symbol {
+        name: "shiki_rt_frame",
+        args: &[Ptr, Ptr, Ptr, Ptr],
+        result: Some(Ptr),
+    },
+    Symbol {
+        name: "shiki_rt_finish",
+        args: &[Ptr, Ptr, Ptr, Ptr, U32],
+        result: None,
+    },
+    Symbol {
+        name: "shiki_rt_word",
+        args: &[Ptr, U32, U32],
+        result: Some(Scalar::I64),
+    },
+    Symbol {
+        name: "shiki_rt_value",
+        args: &[Ptr, Ptr, Ptr, U32],
+        result: Some(U32),
+    },
+    Symbol {
+        name: "shiki_rt_edge",
+        args: &[Ptr, Ptr],
         result: Some(U32),
     },
 ];

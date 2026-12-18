@@ -1,5 +1,7 @@
 # ADR 0275 — Cranelift の Object 出力と開発用リンク
 
+> #475 での拡張と既定切替の判断は [ADR 0277](0277-native-composites-cleanup-and-switchover.md) に記録した。
+
 採用。#455 Phase 2a、#474。ADR 0272 の ABI と ADR 0273 の共通生成器を使う。
 
 ## 選択と境界

@@ -1,0 +1,8 @@
+struct Pair { z: String, a: Array[Int] }
+fn main() effects { Console } {
+ let p = Pair { z: "式", a: [2, 3] }
+ println(p)
+ println((1, "x"))
+ let f = fn(i: Int) -> Int { p.a[i] }
+ println(f(1))
+}

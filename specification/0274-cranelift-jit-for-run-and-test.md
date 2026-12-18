@@ -1,5 +1,7 @@
 # ADR 0274 — `shiki run` と `shiki test` の Cranelift JIT
 
+> #475 での拡張と既定切替の判断は [ADR 0277](0277-native-composites-cleanup-and-switchover.md) に記録した。
+
 採用。#455 Phase 2a の #473。ADR 0273 の共通 CLIF 生成器を CLI に組み込み、
 `shiki run --target jit` と `shiki test --target jit` で明示的に選べるようにする。
 既定の `shiki run` と `shiki test`、`--pipeline auto` の振る舞い、Phase 0 VM の

@@ -34,7 +34,7 @@ pub fn lower_checked_to_core(checked: &Checked<'_>) -> Result<Program<core::Func
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Extensions {
     /// Plain `@test` functions (no attributes, cases, groups or hooks) and
-    /// `assert cond` on a Bool that is not a comparison, lowered to a branch
+    /// `assert cond` on a Bool, lowered to a branch
     /// to an `SHK-R003` "assertion failed" trap at the condition's span.
     pub tests: bool,
 }
@@ -1328,13 +1328,6 @@ impl<'a> Builder<'a, '_> {
                 )
             }
             Assert(e) if self.extensions.tests && !self.checked.ghost_clause(e) => {
-                if matches!(
-                    &e.kind,
-                    ast::ExprKind::Binary(op, _, _) if crate::value::is_comparison(op)
-                ) && self.checked.rewrite(e).is_none()
-                {
-                    return Err(unsupported(e.span, "comparison assert"));
-                }
                 let condition = self.expr(e, scope)?;
                 if condition.ty != IrTy::Bool {
                     return Err(unsupported(e.span, "assert"));

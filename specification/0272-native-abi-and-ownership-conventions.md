@@ -1,5 +1,7 @@
 # ADR 0272 — Native ABI と参照の解放責任
 
+> #475 での拡張と既定切替の判断は [ADR 0277](0277-native-composites-cleanup-and-switchover.md) に記録した。
+
 採用。#455 Phase 2a の #471。実装とシンボル表の正本は
 `crates/shiki-interpreter/src/native_abi/`。ADR 0258 の検証済み
 `ir::Verified` → Native の配置・所有権計画 → Cranelift JIT / Object とする。

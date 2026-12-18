@@ -204,8 +204,8 @@ fn failures_agree_on_code_message_span_and_backtrace() {
 #[test]
 fn unsupported_programs_are_refused_before_anything_runs() {
     let dir = tempdir().unwrap();
-    // The comparison needs Core comparison operations (Phase 1c).
-    let src = "fn noisy() -> Bool { true }\n@test fn first() { assert noisy() }\n@test fn second() { assert 1 + 1 == 2 }\n";
+    // Floating point literals are outside Core.
+    let src = "fn noisy() -> Bool { true }\n@test fn first() { assert noisy() }\n@test fn second() { assert 1.5 == 1.5 }\n";
     fs::write(dir.path().join("cmp.shiki"), src).unwrap();
     for format in [&[][..], &["--format", "json"]] {
         let run = shiki(
@@ -223,9 +223,9 @@ fn unsupported_programs_are_refused_before_anything_runs() {
         );
         if !format.is_empty() {
             let d: Value = serde_json::from_str(run.stderr.trim()).unwrap();
-            let start = src.find("1 + 1 == 2").unwrap();
+            let start = src.find("1.5").unwrap();
             assert_eq!(d["span"]["startByte"], start);
-            assert_eq!(d["span"]["endByte"], start + "1 + 1 == 2".len());
+            assert_eq!(d["span"]["endByte"], start + "1.5".len());
         }
     }
     // The interpreter still runs both tests.
@@ -234,7 +234,7 @@ fn unsupported_programs_are_refused_before_anything_runs() {
 
     fs::write(
         dir.path().join("text.shiki"),
-        "fn main() effects { Console } { println(\"never\") }\n",
+        "fn main() effects { Console } { println(1.5) }\n",
     )
     .unwrap();
     for pipeline in [&[][..], &["--pipeline", "core"], &["--pipeline", "auto"]] {
@@ -513,4 +513,45 @@ fn timings_are_separated() {
     // Only run repeats main; tests run once each.
     assert_eq!(records[1]["iterations"], 0);
     assert!(records[1]["iterationMedianUs"].is_null());
+}
+
+#[test]
+fn comparison_assertions_and_cancellation() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("check.shiki"),"@test fn sum() { assert 1 + 1 == 2 }\n@test fn bad() { let a = [1, 2]\n assert a[0] + a[1] == 4 }").unwrap();
+    for format in [&[][..], &["--format", "json"]] {
+        let result = agree(dir.path(), &[&["test", "check.shiki"][..], format].concat());
+        assert!(
+            result.stderr.contains("left: 3, right: 4"),
+            "{}",
+            result.stderr
+        );
+    }
+    fs::write(
+        dir.path().join("loop.shiki"),
+        "@test fn spins() { let a = [1]\n defer { let v = a[0] }\n loop {} }",
+    )
+    .unwrap();
+    let result = agree(dir.path(), &["test", "loop.shiki", "--timeout-ms", "10"]);
+    assert!(result.stderr.contains("SHK-R009"), "{}", result.stderr);
+}
+
+#[test]
+fn phase_1c_programs_as_tests() {
+    let dir = tempdir().unwrap();
+    let cases =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../shiki-interpreter/tests/native_cases");
+    for case in fs::read_dir(cases).unwrap() {
+        let path = case.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("shiki") {
+            continue;
+        }
+        let source = fs::read_to_string(&path)
+            .unwrap()
+            .replace("fn main()", "@test fn main()");
+        let name = path.file_name().unwrap().to_str().unwrap();
+        fs::write(dir.path().join(name), source).unwrap();
+        agree(dir.path(), &["test", name]);
+        agree(dir.path(), &["test", name, "--format", "json"]);
+    }
 }

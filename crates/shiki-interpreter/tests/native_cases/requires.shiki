@@ -1,0 +1,6 @@
+fn select(a: Array[Int], i: Int) -> Int requires i >= 0 { a[i] }
+fn main() effects { Console } {
+  let a = [42]
+  errdefer { println(a) }
+  println(select(a, -1))
+}

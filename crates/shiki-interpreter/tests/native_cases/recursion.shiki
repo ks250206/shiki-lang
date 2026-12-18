@@ -1,0 +1,4 @@
+fn spin(a: Array[Int]) -> Int { spin(a) }
+fn main() { let first = spin
+  let n = first([1])
+}

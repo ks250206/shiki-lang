@@ -1,0 +1,8 @@
+fn boom() -> Int { Int.MAX + 1 }
+fn main() effects { Console } {
+  let a = ["式"]
+  defer { println(a) }
+  defer { let q = 1 / 0 }
+  let f = boom
+  let n = f()
+}
