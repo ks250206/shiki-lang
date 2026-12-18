@@ -25,6 +25,8 @@ enum Input<P> {
     Chain(Option<Box<Cursor<P>>>, Box<Cursor<P>>),
     // A missing function flattens the items themselves.
     FlatMap(Box<Cursor<P>>, Option<Value>, Option<Box<Cursor<P>>>),
+    // Outer cursor, separator, whether first item was yielded, and stashed next item.
+    Intersperse(Box<Cursor<P>>, Value, bool, Option<Value>),
     // The recipe, the current pass, and whether it produced an item.
     Cycle(Arc<Pipeline>, Box<Cursor<P>>, bool),
     Reverse(Arc<Pipeline>),
@@ -71,6 +73,7 @@ impl<P> Cursor<P> {
             Source::Chain(a, b) => Input::Chain(Some(child(a)), child(b)),
             Source::FlatMap(a, f) => Input::FlatMap(child(a), Some(f.clone()), None),
             Source::Flatten(a) => Input::FlatMap(child(a), None, None),
+            Source::Intersperse(a, sep) => Input::Intersperse(child(a), sep.clone(), false, None),
             Source::Cycle(a) => Input::Cycle(a.clone(), child(a), false),
             Source::Reverse(p) => Input::Reverse(p.clone()),
             Source::Unfold(state) => Input::Unfold(Some(state.clone())),
@@ -186,11 +189,31 @@ impl<P> Cursor<P> {
                 };
                 let inner_items = match function {
                     Some(f) => vm.apply(f, vec![item], span)?,
-                    None => item,
+                    None => match item {
+                        Value::Variant(tag, fields, _) if tag == "Some" || tag == "Ok" => {
+                            return Ok(Some(fields[0].clone()));
+                        }
+                        Value::Variant(tag, _, _) if tag == "None" || tag == "Err" => continue,
+                        other => other,
+                    },
                 };
                 let (p, _) = inner_items.pipeline();
                 *inner = Some(Self::pending(&p, span));
             },
+            Input::Intersperse(outer, sep, started, pending) => {
+                if let Some(item) = pending.take() {
+                    return Ok(Some(item));
+                }
+                let Some(item) = outer.poll(vm, level)? else {
+                    return Ok(None);
+                };
+                if !*started {
+                    *started = true;
+                    return Ok(Some(item));
+                }
+                *pending = Some(item);
+                Ok(Some(sep.clone()))
+            }
             // An empty pass ends the cycle, so an empty input stays empty.
             Input::Cycle(recipe, pass, produced) => loop {
                 if let Some(item) = pass.poll(vm, level)? {
@@ -233,6 +256,7 @@ impl<P> Cursor<P> {
             Input::FlatMap(outer, _, inner) => inner
                 .map_or(Ok(()), |cursor| cursor.close(vm))
                 .and(outer.close(vm)),
+            Input::Intersperse(outer, ..) => outer.close(vm),
             Input::Cycle(_, pass, _) => pass.close(vm),
             _ => Ok(()),
         })
@@ -468,6 +492,13 @@ pub(crate) fn upper_bound(p: &Pipeline) -> Option<u128> {
         }
         Source::Stepped { count, .. } => Some(u128::from(*count)),
         Source::Reverse(before) => upper_bound(before),
+        Source::Intersperse(before, _) => upper_bound(before).and_then(|n| {
+            if n == 0 {
+                Some(0)
+            } else {
+                n.checked_add(n - 1)
+            }
+        }),
         _ => None,
     };
     p.stages.iter().fold(initial, |limit, stage| match stage {
@@ -493,6 +524,10 @@ pub(crate) fn exact_len(p: &Pipeline) -> Option<u128> {
         Source::Inclusive(r) => (i128::from(*r.end()) - i128::from(*r.start()) + 1).max(0) as u128,
         Source::Stepped { count, .. } => u128::from(*count),
         Source::Reverse(before) => exact_len(before)?,
+        Source::Intersperse(before, _) => {
+            let n = exact_len(before)?;
+            if n == 0 { 0 } else { n.checked_add(n - 1)? }
+        }
         Source::Zip(a, b) => exact_len(a)?.min(exact_len(b)?),
         Source::Chain(a, b) => exact_len(a)?.checked_add(exact_len(b)?)?,
         _ => return None,
@@ -511,4 +546,19 @@ pub(crate) fn exact_len(p: &Pipeline) -> Option<u128> {
         }
     }
     Some(len)
+}
+
+/// Whether `Source::Reverse(p)` traverses `p` backwards lazily without
+/// buffering elements.
+pub(crate) fn is_direct_reverse(p: &Pipeline) -> bool {
+    p.stages.is_empty()
+        && matches!(
+            p.source,
+            Source::Array(_)
+                | Source::Chars(_)
+                | Source::Range(_)
+                | Source::Inclusive(_)
+                | Source::Fixed(..)
+                | Source::Stepped { .. }
+        )
 }

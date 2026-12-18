@@ -2328,9 +2328,12 @@ fn eager_callbacks(ty: &Ty, method: &str) -> bool {
                 | "any"
                 | "find"
                 | "position"
+                | "rfind"
+                | "rposition"
                 | "find_map"
                 | "fold"
                 | "try_fold"
+                | "try_for_each"
                 | "reduce"
                 | "for_each"
                 | "min_by_key"
@@ -2364,6 +2367,7 @@ fn eager_callbacks(ty: &Ty, method: &str) -> bool {
                 | "unwrap_or_else"
                 | "map_err"
                 | "map_or"
+                | "map_or_else"
                 | "is_some_and"
                 | "is_ok_and"
                 | "is_err_and"
@@ -3429,7 +3433,9 @@ impl Checker<'_> {
                 };
                 self.collect_hint(inner, &wrapped);
             }
-            ExprKind::Method(_, name, args) if name.text == "collect" && args.is_empty() => {
+            ExprKind::Method(_, name, args)
+                if matches!(name.text.as_str(), "collect" | "try_collect") && args.is_empty() =>
+            {
                 if let Ty::Result(inner, _) | Ty::Option(inner) = &expected
                     && matches!(**inner, Ty::Array(_))
                 {
@@ -3449,7 +3455,11 @@ impl Checker<'_> {
     fn conversion_hint(&mut self, expr: &Expr, expected: &Ty) {
         match &expr.kind {
             ExprKind::Method(_, name, args)
-                if args.is_empty() && matches!(name.text.as_str(), "into" | "try_into")
+                if args.is_empty()
+                    && matches!(
+                        name.text.as_str(),
+                        "into" | "try_into" | "unwrap_or_default" | "transpose"
+                    )
                     || self.globals.qualified.iter().any(|(_, m)| *m == name.text) =>
             {
                 if self.hint.is_none() {
@@ -6208,6 +6218,142 @@ impl Checker<'_> {
             }
             return Ok(expected);
         }
+        // `Iterator[Result[T, E]].try_collect()` and
+        // `Iterator[Option[T]].try_collect()` (#446): reuse `@sequence` with
+        // the wrapper's success tag so empty iterators produce `Ok([])` or
+        // `Some([])`.
+        if name.text == "try_collect"
+            && args.is_empty()
+            && let Ty::Iterator(item) = self.inf.resolve(&ty)
+        {
+            let hinted_collect = self.collect_targets.remove(&name.span);
+            let resolved_item = self.inf.resolve(&item);
+            let target = match resolved_item {
+                Ty::Result(ok, err) => Some(("Ok", Ty::Result(Box::new(Ty::Array(ok)), err))),
+                Ty::Option(ok) => Some(("Some", Ty::Option(Box::new(Ty::Array(ok))))),
+                Ty::Var(_) => match hinted_collect.or_else(|| hint.map(|h| self.inf.resolve(h))) {
+                    Some(Ty::Result(arr, err)) => {
+                        let t = match *arr {
+                            Ty::Array(t) => *t,
+                            other => {
+                                let t = self.inf.fresh();
+                                self.inf.unify(
+                                    &other,
+                                    &Ty::Array(Box::new(t.clone())),
+                                    name.span,
+                                )?;
+                                t
+                            }
+                        };
+                        let expected_item = Ty::Result(Box::new(t.clone()), err.clone());
+                        self.inf.unify(&item, &expected_item, name.span)?;
+                        Some(("Ok", Ty::Result(Box::new(Ty::Array(Box::new(t))), err)))
+                    }
+                    Some(Ty::Option(arr)) => {
+                        let t = match *arr {
+                            Ty::Array(t) => *t,
+                            other => {
+                                let t = self.inf.fresh();
+                                self.inf.unify(
+                                    &other,
+                                    &Ty::Array(Box::new(t.clone())),
+                                    name.span,
+                                )?;
+                                t
+                            }
+                        };
+                        let expected_item = Ty::Option(Box::new(t.clone()));
+                        self.inf.unify(&item, &expected_item, name.span)?;
+                        Some(("Some", Ty::Option(Box::new(Ty::Array(Box::new(t))))))
+                    }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "SHK-T003",
+                            name.span,
+                            "cannot infer element type for 'try_collect'; add a type annotation",
+                        ));
+                    }
+                },
+                _ => None,
+            };
+            if let Some((tag, result)) = target {
+                if let Some((_, written, _)) = self
+                    .builtin_type_args
+                    .take_if(|(span, ..)| *span == name.span)
+                    && !written.is_empty()
+                {
+                    let owner = format!("method 'try_collect' on {}", self.inf.resolve(&ty));
+                    return Err(type_argument_count(&owner, 0, written.len(), name.span));
+                }
+                let span = here.map_or(name.span, |(_, s)| s);
+                let replacement = traits::method(
+                    self.elaborated(base),
+                    "@sequence",
+                    span,
+                    vec![Expr {
+                        span: traits::at_end(span),
+                        kind: ExprKind::Lit(Literal::String(tag.into())),
+                    }],
+                );
+                if let Some((site, _)) = here {
+                    self.rewrites.insert(site, replacement);
+                }
+                return Ok(result);
+            }
+        }
+        // `Option[T].unwrap_or_default()` and `Result[T, E].unwrap_or_default()`
+        // (#446): require `T: Default` and evaluate `T.default()` lazily.
+        if name.text == "unwrap_or_default"
+            && let Some(result) = self.unwrap_or_default(base, &ty, name, args, hint, here)?
+        {
+            return Ok(result);
+        }
+        // `None.transpose()` / `Err(e).transpose()` (#446): unify an unresolved
+        // inner type variable from the expected `Result[Option[T], E]` or
+        // `Option[Result[T, E]]` target before prelude lookup.
+        let ty = if name.text == "transpose"
+            && args.is_empty()
+            && let Some(expected) = hint.map(|h| self.inf.resolve(h))
+        {
+            match (self.inf.resolve(&ty), &expected) {
+                (Ty::Option(inner), Ty::Result(opt_t, err))
+                    if matches!(self.inf.resolve(&inner), Ty::Var(_)) =>
+                {
+                    let t = match self.inf.resolve(opt_t) {
+                        Ty::Option(t) => *t,
+                        other => {
+                            let t = self.inf.fresh();
+                            self.inf.try_unify(&other, &Ty::Option(Box::new(t.clone())));
+                            t
+                        }
+                    };
+                    self.inf
+                        .try_unify(&inner, &Ty::Result(Box::new(t), err.clone()));
+                    self.inf.resolve(&ty)
+                }
+                (Ty::Result(inner, err), Ty::Option(res_t))
+                    if matches!(self.inf.resolve(&inner), Ty::Var(_)) =>
+                {
+                    let t = match self.inf.resolve(res_t) {
+                        Ty::Result(t, res_err) => {
+                            self.inf.try_unify(&err, &res_err);
+                            *t
+                        }
+                        other => {
+                            let t = self.inf.fresh();
+                            self.inf
+                                .try_unify(&other, &Ty::Result(Box::new(t.clone()), err.clone()));
+                            t
+                        }
+                    };
+                    self.inf.try_unify(&inner, &Ty::Option(Box::new(t)));
+                    self.inf.resolve(&ty)
+                }
+                _ => ty,
+            }
+        } else {
+            ty
+        };
         // `s[lo..<hi]` (#216) and `s.slice(lo, hi)` on a String take
         // characters like `substring`, the method every backend lowers.
         if name.text == "slice" && self.inf.resolve(&ty) == Ty::String {

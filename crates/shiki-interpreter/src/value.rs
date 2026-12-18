@@ -1098,8 +1098,10 @@ pub enum Source {
     Zip(Arc<Pipeline>, Arc<Pipeline>),
     Chain(Arc<Pipeline>, Arc<Pipeline>),
     FlatMap(Arc<Pipeline>, Value),
-    /// Each item of an iterator of arrays or iterators (ADR 0115).
+    /// Each item of an iterator of arrays, iterators, options or results.
     Flatten(Arc<Pipeline>),
+    /// A separator inserted between every adjacent pair of items (#446).
+    Intersperse(Arc<Pipeline>, Value),
     /// The items of a finite recipe, repeated without end (ADR 0115).
     Cycle(Arc<Pipeline>),
     Reverse(Arc<Pipeline>),

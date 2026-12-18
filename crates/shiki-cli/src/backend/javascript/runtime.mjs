@@ -2215,13 +2215,23 @@ function method(ctx, v, op, args, bits, span) {
       case "unwrap": case "expect":
         if (!success) fail(span, "SHK-R003", op === "expect" ? a : "called unwrap on " + preview(v));
         return v.fields[0];
-      // Option and Result combinators (ADR 0137).
+      // Option and Result combinators (ADR 0137, #446).
       case "map_or": return success ? invoke(ctx, args[1], span, v.fields[0]) : a;
+      case "map_or_else": return success ? invoke(ctx, args[1], span, v.fields[0]) : invoke(ctx, a, span, ...v.fields);
+      case "and": return success ? a : v;
+      case "transpose":
+        if (v.tag === "None") return variant("Ok", [none()], span);
+        if (v.tag === "Some") {
+          const inner = v.fields[0];
+          return inner.tag === "Ok" ? variant("Ok", [some(inner.fields[0])], span) : inner;
+        }
+        if (v.tag === "Err") return some(v);
+        return v.fields[0].tag === "Some" ? some(variant("Ok", [v.fields[0].fields[0]], span)) : none();
       case "is_some_and": case "is_ok_and": return success && Boolean(invoke(ctx, a, span, v.fields[0]));
       case "is_err_and": return !success && Boolean(invoke(ctx, a, span, v.fields[0]));
       case "ok_or_else": return success ? variant("Ok", v.fields, span) : variant("Err", [invoke(ctx, a, span)], span);
-      case "unwrap_err":
-        if (success) fail(span, "SHK-R003", "called unwrap_err on " + preview(v));
+      case "unwrap_err": case "expect_err":
+        if (success) fail(span, "SHK-R003", op === "expect_err" ? a : "called unwrap_err on " + preview(v));
         return v.fields[0];
       case "xor": {
         const other = a?.tag === "Some";
@@ -2403,8 +2413,34 @@ function method(ctx, v, op, args, bits, span) {
       return i < 0 ? none() : some(variant("@tuple", [v.slice(0, i), v.slice(i + a.length)], span));
     }
     case "rfind": {
-      const i = v.lastIndexOf(a);
-      return i < 0 ? none() : some(BigInt(Array.from(v.slice(0, i)).length));
+      if (typeof v === "string") {
+        const i = v.lastIndexOf(a);
+        return i < 0 ? none() : some(BigInt(Array.from(v.slice(0, i)).length));
+      }
+      const cur = { ...ctx, cursorSite: span };
+      const rev = v.backward ? v.backward(cur) : [...iterable(v, childCursor(cur, span))].reverse();
+      for (const x of rev) if (invoke(ctx, a, span, x)) return some(x);
+      return none();
+    }
+    case "rposition": {
+      const cur = { ...ctx, cursorSite: span };
+      if (v.stride) {
+        let fromBack = 0n;
+        for (const x of v.backward()) {
+          if (invoke(ctx, a, span, x)) {
+            const front = v.limit - 1n - fromBack;
+            if (front > 9223372036854775807n) fail(span, "SHK-R001", "iterator count overflow");
+            return some(front);
+          }
+          fromBack++;
+        }
+        return none();
+      }
+      const items = [...iterable(v, cur)];
+      for (let i = items.length - 1; i >= 0; i--) {
+        if (invoke(ctx, a, span, items[i])) return some(BigInt(i));
+      }
+      return none();
     }
     case "splitn": return array(splitText(v, b, countLimit(a, op, span)), span);
     case "replacen": return replaceText(v, a, b, countLimit(args[2], op, span), span);
@@ -2537,8 +2573,25 @@ function method(ctx, v, op, args, bits, span) {
     };
     case "flatten": return aggregate({ *iterate(ctx) {
       const nested = childCursor(ctx, span);
-      for (const x of iterable(v, nested)) yield* iterable(x, nested);
+      for (const x of iterable(v, nested)) {
+        if (x?.tag === "Some" || x?.tag === "Ok") yield x.fields[0];
+        else if (x?.tag === "None" || x?.tag === "Err") continue;
+        else yield* iterable(x, nested);
+      }
     }}, [v], span);
+    case "intersperse": {
+      const pipe = aggregate({ *iterate(ctx) {
+        const nested = childCursor(ctx, span);
+        let started = false;
+        for (const x of iterable(v, nested)) {
+          if (started) yield a;
+          else started = true;
+          yield x;
+        }
+      }}, [v, a], span);
+      if (v.limit !== undefined) pipe.limit = v.limit === 0n ? 0n : v.limit * 2n - 1n;
+      return pipe;
+    }
     // An empty pass ends the cycle, so an empty input stays empty.
     case "cycle": return aggregate({ *iterate(ctx) {
       const nested = childCursor(ctx, span);
@@ -2715,6 +2768,12 @@ function method(ctx, v, op, args, bits, span) {
       }
       return variant(a, [array(payloads, span)], span);
     }
+    case "try_for_each":
+      for (const x of iterable(v, { ...ctx, cursorSite: span })) {
+        const res = invoke(ctx, a, span, x);
+        if (res.tag === "Err") return res;
+      }
+      return variant("Ok", [undefined], span);
     case "fold": case "try_fold": {
       let acc = a;
       for (const x of iterable(v, ctx)) {

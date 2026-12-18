@@ -3354,10 +3354,11 @@ impl Lower<'_> {
             | "lcm" | "is_power_of_two" | "fract" | "recip" | "to_degrees" | "to_radians"
             | "exp2" | "ln_1p" | "exp_m1" | "asinh" | "acosh" | "atanh" | "log" | "copysign"
             | "mul_add" | "is_sign_negative" | "is_sign_positive"
-            // More collection, text and Option/Result methods (ADR 0143).
+            // More collection, text and Option/Result methods (ADR 0143, #446).
             | "or" | "map_while" | "counts" | "retain" | "last_index_of" | "chunks_exact"
             | "dedup_by_key" | "unique_by_key" | "contains_value" | "char_indices" | "rsplit"
-            | "trim_start_matches" | "trim_end_matches" => Ok(format!(
+            | "trim_start_matches" | "trim_end_matches" | "transpose" | "map_or_else" | "and"
+            | "expect_err" | "try_for_each" | "rposition" | "intersperse" => Ok(format!(
                 "method($ctx, {v}, {}, [{args}], {bits}, {})",
                 quote(op),
                 site(span)

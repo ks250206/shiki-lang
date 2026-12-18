@@ -71,6 +71,13 @@ pub(crate) fn fixed_operator(ty: &Ty, interface: &str) -> bool {
 /// The diagnostic of an obligation that `ty` does not satisfy.
 pub(crate) fn unsatisfied(ty: &Ty, bound: &str, span: Span) -> Diagnostic {
     let interface = bound_trait(bound);
+    if matches!(ty, Ty::Var(_)) && interface == "Default" {
+        return Diagnostic::new(
+            "SHK-T003",
+            span,
+            "cannot infer type for 'Default'; add a type annotation",
+        );
+    }
     let shown = display_name(interface);
     let message = if fixed_operator(ty, interface) && bound.starts_with(ASYNC_BOUND) {
         format!(

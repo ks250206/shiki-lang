@@ -1857,9 +1857,47 @@ pub trait Operations: Sized {
                         let (p, d) = Value::array(items, span)?.pipeline();
                         Value::Iterator(p, d)
                     }
-                    // Option and Result combinators (ADR 0137).
+                    // Option and Result combinators (ADR 0137, #446).
                     "map_or" if success => self.apply(&args[1], vec![fields[0].clone()], span)?,
                     "map_or" => args[0].clone(),
+                    "map_or_else" if success => {
+                        self.apply(&args[1], vec![fields[0].clone()], span)?
+                    }
+                    "map_or_else" => self.apply(&args[0], fields.to_vec(), span)?,
+                    "and" if success => take_arg(args, 0),
+                    "and" => base,
+                    "transpose" => match tag.as_str() {
+                        "None" => Value::variant("Ok", vec![optional(None, span)?], span)?,
+                        "Some" => match &fields[0] {
+                            Value::Variant(inner_tag, inner_fields, _)
+                                if inner_tag.as_str() == "Ok" =>
+                            {
+                                Value::variant(
+                                    "Ok",
+                                    vec![optional(Some(inner_fields[0].clone()), span)?],
+                                    span,
+                                )?
+                            }
+                            _ => fields[0].clone(),
+                        },
+                        "Err" => optional(Some(base), span)?,
+                        "Ok" => match &fields[0] {
+                            Value::Variant(inner_tag, inner_fields, _)
+                                if inner_tag.as_str() == "Some" =>
+                            {
+                                optional(
+                                    Some(Value::variant(
+                                        "Ok",
+                                        vec![inner_fields[0].clone()],
+                                        span,
+                                    )?),
+                                    span,
+                                )?
+                            }
+                            _ => optional(None, span)?,
+                        },
+                        _ => unreachable!("checked transpose receiver"),
+                    },
                     "is_some_and" | "is_ok_and" => Value::Lit(Literal::Bool(
                         success && self.apply(&args[0], vec![fields[0].clone()], span)?.truth(),
                     )),
@@ -1871,13 +1909,17 @@ pub trait Operations: Sized {
                         let error = self.apply(&args[0], vec![], span)?;
                         Value::variant("Err", vec![error], span)?
                     }
-                    "unwrap_err" if !success => fields[0].clone(),
-                    "unwrap_err" => {
-                        let message = format!(
-                            "called unwrap_err on {}",
-                            crate::value::unwrap_failed(&base)
-                                .trim_start_matches("called unwrap on ")
-                        );
+                    "unwrap_err" | "expect_err" if !success => fields[0].clone(),
+                    "unwrap_err" | "expect_err" => {
+                        let message = if op == "expect_err" {
+                            text_arg(args).to_owned()
+                        } else {
+                            format!(
+                                "called unwrap_err on {}",
+                                crate::value::unwrap_failed(&base)
+                                    .trim_start_matches("called unwrap on ")
+                            )
+                        };
                         return Err(Diagnostic::new("SHK-R003", span, message).into());
                     }
                     "xor" => {
@@ -2897,14 +2939,16 @@ pub trait Operations: Sized {
                 }
             }
             // `collect()` into `Result[Array[T], E]` or `Option[Array[T]]`
-            // (#215): stops at the first `Err` or `None`.
+            // (#215) and `try_collect()` (#446): stops at the first `Err` or
+            // `None`.
             (Value::Iterator(p, _), "@sequence") => {
                 let tag = take_arg(args, 0);
                 let mut payloads = vec![];
                 let mut failed = None;
-                self.traverse(p, span, |_, v| match &v {
+                self.traverse(p, span, |vm, v| match &v {
                     Value::Variant(t, fields, _) if t == "Ok" || t == "Some" => {
                         payloads.push(fields[0].clone());
+                        vm.check_comptime_len(payloads.len(), span)?;
                         Ok(false)
                     }
                     _ => {
@@ -2920,6 +2964,78 @@ pub trait Operations: Sized {
                         };
                         Value::variant(tag, vec![Value::array(payloads, span)?], span)?
                     }
+                }
+            }
+            (Value::Iterator(p, _), "rfind") => {
+                let rev = Source::Reverse(p.clone()).pipeline();
+                let mut found = None;
+                self.traverse(&rev, span, |vm, v| {
+                    if vm.apply(&args[0], vec![v.clone()], span)?.truth() {
+                        found = Some(v);
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })?;
+                optional(found, span)?
+            }
+            (Value::Iterator(p, _), "rposition") => {
+                let mut found = None;
+                if let Some(total) = crate::cursor::exact_len(p)
+                    && crate::cursor::is_direct_reverse(p)
+                {
+                    let rev = Source::Reverse(p.clone()).pipeline();
+                    let mut from_back = 0_u128;
+                    self.traverse(&rev, span, |vm, v| {
+                        if vm.apply(&args[0], vec![v], span)?.truth() {
+                            let front = total - 1 - from_back;
+                            let idx = i64::try_from(front).map_err(|_| {
+                                Diagnostic::new("SHK-R001", span, "iterator count overflow")
+                            })?;
+                            found = Some(Value::Lit(Literal::Int(idx)));
+                            return Ok(true);
+                        }
+                        from_back += 1;
+                        Ok(false)
+                    })?;
+                } else {
+                    let mut items = vec![];
+                    self.traverse(p, span, |vm, v| {
+                        items.push(v);
+                        vm.check_comptime_len(items.len(), span)?;
+                        Ok(false)
+                    })?;
+                    for (i, v) in items.into_iter().enumerate().rev() {
+                        if (i & 255) == 0 || self.comptime_budget() {
+                            self.check_cancelled(span)?;
+                        }
+                        if self.apply(&args[0], vec![v], span)?.truth() {
+                            let idx = i64::try_from(i).map_err(|_| {
+                                Diagnostic::new("SHK-R001", span, "iterator count overflow")
+                            })?;
+                            found = Some(Value::Lit(Literal::Int(idx)));
+                            break;
+                        }
+                    }
+                }
+                optional(found, span)?
+            }
+            (Value::Iterator(p, _), "try_for_each") => {
+                let f = take_arg(args, 0);
+                let mut error = None;
+                self.traverse(p, span, |vm, v| {
+                    let result = vm.apply(&f, vec![v], span)?;
+                    let Value::Variant(tag, ..) = &result else {
+                        unreachable!("checked Result")
+                    };
+                    if tag == "Err" {
+                        error = Some(result);
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })?;
+                match error {
+                    Some(err) => err,
+                    None => Value::variant("Ok", vec![UNIT], span)?,
                 }
             }
             (Value::Iterator(p, _), "try_fold") => {
@@ -3006,13 +3122,17 @@ pub trait Operations: Sized {
                 })?;
                 Value::Lit(Literal::String(out.into()))
             }
-            (Value::Iterator(p, _), "zip" | "chain" | "flat_map" | "rev" | "flatten" | "cycle") => {
+            (
+                Value::Iterator(p, _),
+                "zip" | "chain" | "flat_map" | "rev" | "flatten" | "cycle" | "intersperse",
+            ) => {
                 let depth = Value::depth(std::iter::once(&base).chain(args.iter()), span)?;
                 let source = match op {
                     "zip" => Source::Zip(p.clone(), args[0].pipeline().0),
                     "chain" => Source::Chain(p.clone(), args[0].pipeline().0),
                     "flat_map" => Source::FlatMap(p.clone(), take_arg(args, 0)),
                     "flatten" => Source::Flatten(p.clone()),
+                    "intersperse" => Source::Intersperse(p.clone(), take_arg(args, 0)),
                     "cycle" => Source::Cycle(p.clone()),
                     _ => Source::Reverse(p.clone()),
                 };
