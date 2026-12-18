@@ -116,3 +116,27 @@ path = "tests/ir_lower.rs"
 [[test]]
 name = "ir_vm"
 path = "tests/ir_vm.rs"
+
+[[test]]
+name = "ir_mono"
+path = "tests/ir_mono.rs"
+
+[[test]]
+name = "ir_closure"
+path = "tests/ir_closure.rs"
+
+[[test]]
+name = "ir_seq"
+path = "tests/ir_seq.rs"
+
+[[test]]
+name = "ir_match"
+path = "tests/ir_match.rs"
+
+[[test]]
+name = "ir_cleanup"
+path = "tests/ir_cleanup.rs"
+
+[[test]]
+name = "ir_phase1c"
+path = "tests/ir_phase1c.rs"

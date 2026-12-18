@@ -2,11 +2,36 @@
 //! are the function arguments. All definitions share one function-wide space.
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiftedKind {
+    Lambda,
+    FunctionItem,
+}
+
 #[derive(Debug)]
 pub struct Function {
     pub signature: Signature,
+    pub lifted: Option<core::LiftedKind>,
+    /// `Some((trait, slot))` marks the bodiless declaration of that trait's
+    /// `slot`-th method: the only function without blocks, the only target
+    /// of `Callee::Dyn`, and one row of the table `Op::MakeDyn` supplies.
+    /// Its first parameter is the trait object (ADR 0265).
+    pub declaration: Option<(TraitId, usize)>,
     pub blocks: Vec<BasicBlock>,
+    /// The generic template and closed type arguments this specialization
+    /// came from; `None` for functions without type parameters.
+    pub instance: Option<Instance>,
+    /// Field types of this lifted function’s environment, in capture order.
+    pub captures: Vec<IrTy>,
     next_value: usize,
+}
+
+/// Provenance of a monomorphized function: the HIR function (an index into
+/// the HIR program, not into Core) and its type arguments in parameter order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Instance {
+    pub source: FnId,
+    pub types: Vec<IrTy>,
 }
 
 #[derive(Debug)]
@@ -16,6 +41,12 @@ pub struct BasicBlock {
     pub instructions: Vec<Instruction>,
     /// None only during construction. Verification must reject open blocks.
     pub terminator: Option<Terminator>,
+    /// The cleanup handler (ADR 0269, #468). A trap raised by any
+    /// instruction or exit of this block, including inside a callee, enters
+    /// the handler without arguments. The first trap stays in flight, and
+    /// later traps are dropped, until an [`Exit::Resume`] raises it again.
+    /// The handler may use only values available at entry to this block.
+    pub unwind: Option<BlockId>,
 }
 
 #[derive(Debug)]
@@ -67,11 +98,17 @@ pub enum Exit {
         /// No implicit arguments. May be absent only for exhaustive cases.
         default: Option<Edge>,
     },
+    /// Raise a runtime trap at the terminator span, as a contract check
+    /// does (`SHK-R004`, #468). It enters the block's handler, if any.
     Trap {
         code: String,
         message: String,
     },
     Unreachable,
+    /// Raise the trap in flight again: enter this block's handler, or leave
+    /// the function with it. Only blocks reached through a handler may
+    /// resume, and they may not return (ADR 0269, #468).
+    Resume,
 }
 
 #[derive(Debug)]
@@ -88,6 +125,17 @@ pub enum Op {
     Literal(Literal),
     CheckedAdd(ValueId, ValueId),
     CheckedDiv(ValueId, ValueId),
+    /// Int `-`, `*` and `%` with the evaluator's overflow and zero-divisor
+    /// traps (#465).
+    CheckedSub(ValueId, ValueId),
+    CheckedMul(ValueId, ValueId),
+    CheckedRem(ValueId, ValueId),
+    /// Int unary `-`: traps on `Int.MIN` (#465).
+    CheckedNeg(ValueId),
+    /// Ordering on Int; `Eq`/`Ne` on two scalars of one type (#465).
+    Compare(Compare, ValueId, ValueId),
+    /// Bool `!` (#465).
+    Not(ValueId),
     Call {
         target: Callee,
         args: Vec<ValueId>,
@@ -99,16 +147,86 @@ pub enum Op {
     Variant(VariantId, Vec<ValueId>),
     IsVariant(ValueId, VariantId),
     Array(Vec<ValueId>),
+    /// Elements of an array or slice, chars of a string or view.
     Length(ValueId),
     Index(ValueId, ValueId),
+    /// Elements or chars `start..<end` of the source, sharing its storage.
     View {
         source: ValueId,
         start: ValueId,
         end: ValueId,
     },
+    /// A string constant (ADR 0268).
+    Text(String),
+    /// UTF-8 bytes of a string or view.
+    ByteLength(ValueId),
+    /// A logically new array equal to `source` but at `index`. Values are
+    /// never changed in place: an alias of `source` keeps the old elements
+    /// (ADR 0268). A target reuses the storage only when it owns it alone.
+    Update {
+        source: ValueId,
+        index: ValueId,
+        value: ValueId,
+    },
+    /// A logically new array with `value` appended.
+    Push(ValueId, ValueId),
+    /// A new string, the left text followed by the right.
+    Concat(ValueId, ValueId),
+    /// An owned copy of a view: `to_array` of a slice, `to_string` of a
+    /// string view.
+    Own(ValueId),
     Environment(FnId, Vec<ValueId>),
     Capture(ValueId, FieldId),
     Closure(FnId, ValueId),
+    /// Pair a value with the implementation of the result's trait for its
+    /// type: `methods[i]` implements the trait's i-th declaration, in
+    /// declaration (FnId) order. A logical table, not an address.
+    MakeDyn {
+        value: ValueId,
+        methods: Vec<FnId>,
+    },
+}
+
+/// The scalar comparisons of [`Op::Compare`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compare {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Compare {
+    /// The source operator, as `==` or `<=`.
+    pub fn of(op: &str) -> Option<Self> {
+        Some(match op {
+            "==" => Self::Eq,
+            "!=" => Self::Ne,
+            "<" => Self::Lt,
+            "<=" => Self::Le,
+            ">" => Self::Gt,
+            ">=" => Self::Ge,
+            _ => return None,
+        })
+    }
+
+    /// Whether only Int operands are allowed (orderings).
+    pub fn ordering(self) -> bool {
+        !matches!(self, Self::Eq | Self::Ne)
+    }
+
+    pub fn mnemonic(self) -> &'static str {
+        match self {
+            Self::Eq => "eq",
+            Self::Ne => "ne",
+            Self::Lt => "lt",
+            Self::Le => "le",
+            Self::Gt => "gt",
+            Self::Ge => "ge",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,28 +259,80 @@ impl Op {
             Self::Call { .. }
             | Self::CheckedAdd(..)
             | Self::CheckedDiv(..)
+            | Self::CheckedSub(..)
+            | Self::CheckedMul(..)
+            | Self::CheckedRem(..)
+            | Self::CheckedNeg(..)
             | Self::Index(..)
-            | Self::View { .. } => Behavior::MayTrap(TrapClass::Semantic),
+            | Self::View { .. }
+            | Self::Update { .. } => Behavior::MayTrap(TrapClass::Semantic),
             Self::Record(_)
             | Self::Variant(..)
             | Self::Array(_)
+            | Self::Push(..)
+            | Self::Concat(..)
+            | Self::Own(_)
             | Self::Environment(..)
-            | Self::Closure(..) => Behavior::MayTrap(TrapClass::Resource),
+            | Self::Closure(..)
+            | Self::MakeDyn { .. } => Behavior::MayTrap(TrapClass::Resource),
             Self::Literal(_)
+            | Self::Compare(..)
+            | Self::Not(_)
             | Self::Field(..)
             | Self::IsVariant(..)
             | Self::Length(_)
+            | Self::ByteLength(_)
+            | Self::Text(_)
             | Self::Capture(..) => Behavior::Total,
         }
     }
 }
 
 impl Function {
+    /// Elide the synthetic forwarding frame for named function values. Check
+    /// the complete adapter shape, since callers can also construct Core by hand.
+    pub fn item_target(&self) -> Option<FnId> {
+        if self.lifted != Some(LiftedKind::FunctionItem) {
+            return None;
+        }
+        let [block] = self.blocks.as_slice() else {
+            return None;
+        };
+        let [call] = block.instructions.as_slice() else {
+            return None;
+        };
+        let Op::Call {
+            target: Callee::Direct(id),
+            args,
+            ..
+        } = &call.op
+        else {
+            return None;
+        };
+        let Exit::Return(v) = block.terminator.as_ref()?.kind else {
+            return None;
+        };
+        // A trait object argument is two words, which the shortcut cannot see.
+        let words = |t: &IrTy| !matches!(t, IrTy::Dyn(..));
+        (v == call.result.id
+            && words(&call.result.ty)
+            && block.params.iter().all(|p| words(&p.ty))
+            && args
+                .iter()
+                .copied()
+                .eq(block.params.iter().skip(1).map(|p| p.id)))
+        .then_some(*id)
+    }
+
     pub fn new(signature: Signature) -> Self {
         Self {
             signature,
             blocks: Vec::new(),
+            instance: None,
+            declaration: None,
             next_value: 0,
+            lifted: None,
+            captures: vec![],
         }
     }
 
@@ -181,8 +351,14 @@ impl Function {
             params,
             instructions: Vec::new(),
             terminator: None,
+            unwind: None,
         });
         id
+    }
+
+    /// Protect `block` with the cleanup handler `handler` (#468).
+    pub fn set_unwind(&mut self, block: BlockId, handler: Option<BlockId>) {
+        self.blocks[block.0].unwind = handler;
     }
 
     pub fn param(&self, block: BlockId, index: usize) -> ValueId {

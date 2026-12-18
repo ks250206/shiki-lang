@@ -1,0 +1,145 @@
+// Errors travel as values even with panic=abort (WASI). Keep the call
+// sites while unwinding, but use the direct backend's wire format at main.
+struct Fault {
+    at: &'static str,
+    code: &'static str,
+    message: String,
+    next: &'static str,
+    omitted: usize,
+    frames: Vec<(&'static str, &'static str)>,
+}
+type Run<T> = Result<T, Box<Fault>>;
+#[cold]
+fn fault(at: &'static str, code: &'static str, message: impl Display) -> Box<Fault> {
+    Box::new(Fault { at, next: at, omitted: 0, code, message: message.to_string(), frames: vec![] })
+}
+fn check(n: Option<i64>, at: &'static str) -> Run<i64> {
+    n.ok_or_else(|| fault(at, "SHK-R001", "integer overflow"))
+}
+fn idx(i:i64, len:usize, at:&'static str) -> Run<usize> {
+    usize::try_from(i).ok().filter(|&j| j<len).ok_or_else(||
+        fault(at,"SHK-R007",format_args!("index {i} out of bounds for length {len}")))
+}
+fn range(a:i64,b:i64,len:usize,at:&'static str)->Run<(usize,usize)> {
+    if a<0 || b<a || b>len as i64 {
+        return Err(fault(at,"SHK-R007",format_args!("view {a}..<{b} out of bounds for length {len}")))
+    }
+    Ok((a as usize,b as usize))
+}
+#[derive(Clone)]
+struct Slice<T>(Rc<Vec<T>>,usize,usize);
+impl<T> std::ops::Deref for Slice<T> {
+    type Target=[T];
+    fn deref(&self)->&[T]{&self.0[self.1..self.2]}
+}
+impl<T:Show> Show for Slice<T>{
+    fn show(&self,f:&mut std::fmt::Formatter)->std::fmt::Result{
+        f.write_str("[")?;
+        for (i,x) in self.iter().enumerate(){if i>0{f.write_str(", ")?} x.nested(f)?}
+        f.write_str("]")
+    }
+}
+#[derive(Clone)]
+struct Text(Rc<str>,usize,usize);
+impl std::ops::Deref for Text {
+    type Target=str;
+    fn deref(&self)->&str{&self.0[self.1..self.2]}
+}
+impl Show for Text {
+    fn show(&self,f:&mut std::fmt::Formatter)->std::fmt::Result{f.write_str(self)}
+    fn nested(&self,f:&mut std::fmt::Formatter)->std::fmt::Result{quoted(f,self,'"')}
+}
+impl Show for Rc<str> {
+    fn show(&self,f:&mut std::fmt::Formatter)->std::fmt::Result{f.write_str(self)}
+    fn nested(&self,f:&mut std::fmt::Formatter)->std::fmt::Result{quoted(f,self,'"')}
+}
+impl<T:Show> Show for Option<T>{
+    fn show(&self,f:&mut std::fmt::Formatter)->std::fmt::Result{
+        match self{None=>f.write_str("None"),Some(x)=>{f.write_str("Some(")?;x.nested(f)?;f.write_str(")")}}
+    }
+}
+impl<T:Show,E:Show> Show for Result<T,E>{
+    fn show(&self,f:&mut std::fmt::Formatter)->std::fmt::Result{
+        match self{Ok(x)=>{f.write_str("Ok(")?;x.nested(f)?},Err(x)=>{f.write_str("Err(")?;x.nested(f)?}}
+        f.write_str(")")
+    }
+}
+fn console(x:impl Show,op:usize,at:&'static str)->Run<()> {
+    let r=match op {
+        0=>write!(std::io::stdout().lock(),"{}",Shown(&x)),
+        1=>writeln!(std::io::stdout().lock(),"{}",Shown(&x)),
+        _=>writeln!(std::io::stderr().lock(),"{}",Shown(&x)),
+    };
+    r.map_err(|e|fault(at,"SHK-R006",e))
+}
+struct Fun<F:?Sized>(Rc<F>);
+impl<F:?Sized> Clone for Fun<F>{fn clone(&self)->Self{Fun(self.0.clone())}}
+impl<F:?Sized> Show for Fun<F>{
+    fn show(&self,f:&mut std::fmt::Formatter)->std::fmt::Result{f.write_str("<function>")}
+}
+
+impl Fault {
+    fn frame(mut self: Box<Self>, name: &'static str) -> Box<Self> {
+        if self.frames.len() < FRAME_LIMIT {
+            self.frames.push((name,self.next));
+        } else {
+            self.omitted+=1;
+        }
+        self
+    }
+    fn report(self) -> ! {
+        // Extend only the raw position field consumed by the CLI. A
+        // standalone executable still reports its path:line:column.
+        let mut position=self.at.to_owned();
+        if std::env::var_os("SHIKI_RUNTIME_SPANS").is_some() {
+            use std::fmt::Write;
+            write!(position,"|{}",self.omitted).unwrap();
+            for (name,site) in self.frames {
+                write!(position,"|{site}:{name}").unwrap();
+            }
+        }
+        trap(&position,self.code,self.message)
+    }
+}
+
+// ADR 0117 / 0153. Only statically bounded products inspect their fields.
+// Recursive edges and collections carry their depth across clones and views.
+const VALUE_LIMIT: usize = if cfg!(target_os = "wasi") { 10_000 }
+    else if cfg!(target_family = "wasm") { 512 } else { 100_000 };
+trait Depth { fn depth(&self) -> usize; }
+macro_rules! scalar { ($($t:ty),*) => {$(impl Depth for $t {
+    fn depth(&self) -> usize { 0 }
+})*} }
+scalar!(i64, bool, (), Rc<str>, Text);
+impl<T:Depth> Depth for Option<T> {
+    fn depth(&self) -> usize { 1 + self.as_ref().map_or(0, Depth::depth) }
+}
+impl<T:Depth,E:Depth> Depth for Result<T,E> {
+    fn depth(&self) -> usize { 1 + match self { Ok(x) => x.depth(), Err(x) => x.depth() } }
+}
+fn checked_depth(depth:usize, at:&'static str) -> Run<usize> {
+    if depth > VALUE_LIMIT { Err(fault(at,"SHK-R005","value depth limit exceeded")) }
+    else { Ok(depth) }
+}
+fn checked_value<T:Depth>(x:T, at:&'static str) -> Run<T> {
+    checked_depth(x.depth(), at)?;
+    Ok(x)
+}
+#[derive(Clone)]
+struct Cached<T> { data:T, depth:usize }
+impl<T> Depth for Cached<T> { fn depth(&self) -> usize { self.depth } }
+impl<T> std::ops::Deref for Cached<T> {
+    type Target=T;
+    fn deref(&self) -> &T { &self.data }
+}
+impl<T:Show> Show for Cached<T> {
+    fn show(&self,f:&mut std::fmt::Formatter)->std::fmt::Result { self.data.show(f) }
+    fn nested(&self,f:&mut std::fmt::Formatter)->std::fmt::Result { self.data.nested(f) }
+}
+impl<T:Depth+Clone> Cached<Rc<Vec<T>>> {
+    // Like the interpreter, retain the upper bound when replacing an element.
+    fn deepen(&mut self, x:&T, at:&'static str) -> Run<&mut Vec<T>> {
+        self.depth = checked_depth(self.depth.max(1 + x.depth()), at)?;
+        Ok(Rc::make_mut(&mut self.data))
+    }
+}

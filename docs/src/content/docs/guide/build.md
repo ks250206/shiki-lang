@@ -33,6 +33,12 @@ shiki run square.shiki --target js
 
 JavaScript を実行する場合は Node.js 24.2 以降を使います。ライブラリを作る場合は [ES Modules と TypeScript の型宣言](../javascript/) や [ブラウザ向け Wasm と他言語連携](../interop/) を参照してください。
 
+### JavaScript の生成経路
+
+`shiki run square.shiki --target js --pipeline core` で検証済みの Core IR から実行できます。`build` と TypeScript パッケージにも同じ指定が使えます。既定の `auto` はプログラム全体を実行前に判定し、F64 や自動微分など Core 未対応の機能があれば従来の生成器を使います。`core` はその場合、実行やファイル出力の前に `SHK-B001` で停止します。比較には `--pipeline legacy` を使います。
+
+生成した ES モジュールを import するだけでは `main` は動きません。明示的に `main()` を呼ぶか、通常のビルド成果物を Node.js で直接実行します。`.js.map` の列は UTF-16 単位、JSON 診断の範囲は元の UTF-8 バイト位置です。
+
 ## 成果物を保存する
 
 ```sh
@@ -47,7 +53,20 @@ Wasm モジュールの呼び出しの深さの上限はインタプリタと同
 
 保存した実行ファイルや Wasm モジュール、`node` で実行した JavaScript モジュールも、実行時エラーを `shiki run` と同じ `square.shiki:3:9: error[SHK-R001]: integer overflow` の形で標準エラーに出し、終了コード `1` で終わります。成果物は位置の表示のために、読み込んだソースファイルのパスと各行の先頭の位置を持ちます（ソースの本文は含みません）。
 
-## ネイティブコードが速い経路に入ったかを確かめる
+## Rust・WASI の出力経路を選ぶ
+
+`run` と `build` の `--target native` と `--target wasm` では、既定の `--pipeline auto` が `main` から到達する関数を検証済み Core IR から Rust に変換します。配列のビューは更新前の値を保持し、契約違反や範囲外アクセスでも `defer` と `errdefer` を逆順に実行します。
+
+```sh
+shiki run square.shiki --target native --pipeline core
+shiki build square.shiki --target wasm --pipeline legacy -o square.wasm
+```
+
+`F64` など未対応の機能があると、`auto` は実行前にプログラム全体を従来の経路に切り替えます。`core` は `SHK-B001` で停止し、成果物を作りません。実行中のエラーで再実行することはありません。`--bindings` と `--target mir` は従来の経路を使います。`SHIKI_PIPELINE_TRACE=route.jsonl` で実際の経路を記録できます。
+
+## 従来の経路での最適化を確認する
+
+以下の `--explain` は従来の出力器の判定を示します。実際にその経路で比較するには `--pipeline legacy` を指定します。
 
 スカラー、単位付きの量（`Quantity[F64, Meter]` など。温度の目盛りを除く）、平らな配列、タプル、フィールドがこれらの値か別の構造体である構造体、範囲の `for` ループ、精度指定の `format`、配列の一括演算（`add`、`stencil2d` など）、変更しない値だけを捕捉するクロージャーで書かれたプログラムは、値を箱詰めしない速い経路（direct）でネイティブコードになります。クロージャーは `let` で束縛するか、`fn(Int, Int) -> F64` のような関数型の引数に渡す使い方が対象です。名前付き関数も値として渡せます。関数からクロージャーを返す場合や、配列や構造体にクロージャーを入れる場合は完全な実行時の経路になります。
 
@@ -65,7 +84,7 @@ square.shiki:3:3: note[SHK-B004]: native code uses the full runtime because of a
 
 ## 値のコピーが起きる場所を確かめる
 
-配列や構造体は値なので、更新しても別の変数から見た値は変わりません。処理系は変数を最後に使う箇所で値を移動し、ほかに持ち主がいなければ `push` や `insert`、フィールドへの代入をコピーせずにその場で行います。関数に渡した配列や、ループで更新する構造体のフィールド、文字列の `s += t`、マップの `upsert` と `update` も対象で、JavaScript を含むどのバックエンドでも同じです（[ADR 0127](https://github.com/ks250206/shiki-lang/blob/main/specification/0127-in-place-collection-loops.md)）。注釈は要りません。
+配列や構造体は値なので、更新しても別の変数から見た値は変わりません。処理系は変数を最後に使う箇所で値を移動し、ほかに持ち主がいなければ `push` や `insert`、フィールドへの代入をコピーせずにその場で行います。関数に渡した配列や、ループで更新する構造体のフィールド、文字列の `s += t`、マップの `upsert` と `update` も対象で、JavaScript の Core 経路では配列の更新時にコピーを作ります（[ADR 0127](https://github.com/ks250206/shiki-lang/blob/main/specification/0127-in-place-collection-loops.md)）。注釈は要りません。
 
 構造体の変数をこの後も使う場合でも、読んだフィールドを以降で読まなければ、そのフィールドだけを移動します。`p.xs = grow(p.xs)` のように同じフィールドへ代入し直す場合や、`let mut xs = self.xs` で取り出したあと `S { xs: xs, ..self }` で戻す場合は、配列をコピーせずに更新します（[ADR 0228](https://github.com/ks250206/shiki-lang/blob/main/specification/0228-field-moves.md)）。
 

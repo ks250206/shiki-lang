@@ -74,3 +74,31 @@ fn main() effects { Console } {
 :::tip[このガイドの対象]
 このガイドは開発版を対象にしています。手元の CLI の対応範囲は `shiki doctor` と[対応表](../../reference/status/)で、公開ビルドの試験結果は [Edition 2026 の互換性](../../reference/compatibility/) で確認できます。
 :::
+
+## 関数を返す
+
+`fn(Int) -> Int` は、整数を一つ受け取り整数を返す関数の型です。
+次の例では、`make_adder` を呼ぶたびに、そのときの `a` を覚えたクロージャを返します。
+
+```shiki
+fn make_adder(a: Int) -> fn(Int) -> Int {
+  fn(b: Int) -> Int { a + b }
+}
+
+fn main() effects { Console } {
+  let a = 10
+  let first = make_adder(a)
+  let a = 20
+  let second = make_adder(a)
+  println(first(1))
+  println(second(1))
+}
+```
+
+```text title="実行結果"
+11
+21
+```
+
+同じ名前の `a` をもう一度束縛しても、`first` が使う値は 10 のままです。
+`make_adder(10)(1)` と書くと、返された関数をその場で呼び出せます。

@@ -2339,7 +2339,9 @@ fn execute(
             _ if bindings.is_some() => "native",
             _ => "wasm",
         });
-        if let Err(d) = pipeline::gate(cmd, routed) {
+        let legacy_bindings = bindings
+            .is_some_and(|b| !(cmd == "build" && target == Some("js") && b == "typescript"));
+        if let Err(d) = pipeline::gate(cmd, routed, legacy_bindings) {
             let (path, source) = &sources[0];
             return Ok(report(path, source, d, json));
         }

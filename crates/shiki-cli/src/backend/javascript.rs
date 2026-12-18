@@ -1,6 +1,7 @@
 //! ESM artifacts are libraries. Only the explicit CLI runner invokes main on
 //! import. Source maps are generated at the same time as the executable lines.
 mod bindings;
+mod core_js;
 mod lower;
 mod tzdata;
 
@@ -63,6 +64,19 @@ struct Module {
 }
 
 impl Module {
+    fn new() -> Self {
+        Self {
+            code: RUNTIME.to_owned(),
+            positions: vec![],
+            declarations: bindings::TYPES.into(),
+            exports: vec![],
+            export_spans: vec![],
+            main: None,
+            blocks: vec![],
+            opened: 0,
+        }
+    }
+
     fn line(&mut self, span: Span, line: impl AsRef<str>) {
         let line = line.as_ref();
         self.positions.push(span);
@@ -212,7 +226,7 @@ fn run(module: &Module, policy: Option<&str>, args: &[String]) -> Fallible<()> {
 import {{ writeFileSync }} from "node:fs";
 writeOutput = text => writeFileSync(1, text);
 writeError = text => writeFileSync(2, text);
-try {{ {main} }} catch (e) {{ writeError(overflow(e).message + "\n"); process.exitCode = 1; }}
+try {{ {main} }} catch (e) {{ if(e?.frames) writeFileSync(new URL("./frames.json",import.meta.url),JSON.stringify(e.frames)); writeError((overflow(e)?.message ?? String(e)) + "\n"); process.exitCode = 1; }}
 "#,
         module.code
     );
@@ -224,7 +238,20 @@ try {{ {main} }} catch (e) {{ writeError(overflow(e).message + "\n"); process.ex
     if let Some(path) = policy {
         node.args(["--policy", path]);
     }
-    run_child(node.arg("--").args(args), "js")
+    run_child(node.arg("--").args(args), "js").map_err(|mut diagnostic| {
+        // Keep the trap channel independent of user-written stderr.
+        if let Ok(bytes) = fs::read(dir.path().join("frames.json"))
+            && let Ok(frames) = serde_json::from_slice::<Vec<(String, [usize; 3])>>(&bytes)
+        {
+            for (name, [file, start, end]) in frames {
+                let span = Span { file, start, end };
+                if !span.is_synthetic() {
+                    diagnostic.push_frame(name, span);
+                }
+            }
+        }
+        diagnostic
+    })
 }
 
 /// The npm name: the Shiki package's own name when there is a shiki.toml,
@@ -289,14 +316,19 @@ pub fn compile(
     json: bool,
     package_name_hint: Option<&str>,
 ) -> Fallible<()> {
-    // The legacy JavaScript lowerer (ADR 0262).
     let command = if matches!(mode, Mode::Run(..)) {
         "run"
     } else {
         "build"
     };
-    crate::pipeline::enter_legacy(command, "js");
-    let mut module = lower::generate(program, checked)?;
+    let mut module =
+        match crate::pipeline::prepare(command, "js", || core_js::generate(program, checked))? {
+            Some(module) => module?,
+            None => {
+                crate::pipeline::enter_legacy(command, "js");
+                lower::generate(program, checked)?
+            }
+        };
     // `///` comments above an exported function become its JSDoc.
     for (i, span) in module.export_spans.iter().enumerate() {
         let doc = crate::development::doc_comment(&sources[span.file].1, *span);

@@ -1,64 +1,137 @@
-use super::super::core::{Callee, Edge, Exit, Function, Op};
+use super::super::cleanup::Cleanup;
+use super::super::core::{Behavior, Callee, Edge, Exit, Function, Op};
 use super::*;
+use hir::{BinaryOp, UnaryOp};
+use std::collections::BTreeMap;
 
-/// Make control flow and evaluation order explicit for the basic HIR subset.
+/// Make control flow and evaluation order explicit for the basic HIR
+/// subset, monomorphizing from [`super::super::roots`] without traits.
 pub fn lower_to_core(p: &Program<hir::Function>) -> Result<Program<Function>> {
-    if let Some(item) = p
-        .traits
-        .iter()
-        .chain(&p.operations)
-        .chain(p.adts.iter().map(|a| &a.item))
-        .next()
-    {
-        return Err(unsupported(item.span, "declaration"));
+    let traits = hir::Traits::default();
+    super::super::monomorphize(p, &traits, &super::super::roots(p, &traits))
+}
+
+/// What a trait method call becomes once its receiver type is closed.
+pub(in crate::ir) enum Resolved {
+    Direct(FnId),
+    /// A trait object receiver: the Core method declaration.
+    Dyn(FnId),
+}
+
+/// Monomorphization services the body lowering asks for (ADR 0265). Every
+/// returned FnId is a Core index, registered before its body is lowered.
+pub(in crate::ir) trait Resolve {
+    /// The specialization of HIR function `f` at closed `types`.
+    fn instance(&mut self, f: FnId, types: Vec<IrTy>, span: Span) -> Result<FnId>;
+    /// The implementation of method `slot` of `trait_id` for `receiver`.
+    fn method(
+        &mut self,
+        trait_id: TraitId,
+        slot: usize,
+        receiver: &IrTy,
+        span: Span,
+    ) -> Result<Resolved>;
+    /// The method table of `value` as an object of `trait_id`.
+    fn table(&mut self, trait_id: TraitId, value: &IrTy, span: Span) -> Result<Vec<FnId>>;
+    /// The specialization of lifted HIR function `f` created inside an
+    /// instance at `enclosing`: a lambda shares those type arguments, a
+    /// function item has none (ADR 0267).
+    fn lifted(&mut self, f: FnId, enclosing: &[IrTy], span: Span) -> Result<FnId>;
+}
+
+/// Core types are closed: Unit, Int, Bool, the sequences of ADR 0268,
+/// trait objects, environments and function values over them with an
+/// empty effect row, and closed instances of declared ADTs (#465).
+fn basic(t: &IrTy, adts: &[Adt]) -> bool {
+    match t {
+        IrTy::Int
+        | IrTy::Bool
+        | IrTy::Unit
+        | IrTy::String
+        | IrTy::StrView
+        | IrTy::Environment(_) => true,
+        IrTy::Array(t) | IrTy::Slice(t) => basic(t, adts),
+        IrTy::Dyn(_, args) => args.is_empty(),
+        IrTy::Function(ps, r, e) => {
+            ps.iter().all(|t| basic(t, adts)) && basic(r, adts) && *e == Effects::default()
+        }
+        IrTy::Adt(id, args) => {
+            adts.get(id.0).is_some_and(|a| a.params.len() == args.len())
+                && args.iter().all(|t| basic(t, adts))
+        }
+        _ => false,
     }
-    let functions = p
-        .functions
-        .iter()
-        .map(lower_function)
-        .collect::<Result<_>>()?;
-    Ok(Program {
-        source_file_count: p.source_file_count,
-        modules: p.modules.clone(),
-        functions,
-        traits: vec![],
-        operations: vec![],
-        adts: vec![],
-    })
 }
 
-fn basic(t: &IrTy) -> bool {
-    matches!(t, IrTy::Int | IrTy::Bool | IrTy::Unit)
+/// Substitute `args`, and give the function's own environment its Core ID:
+/// only a lifted function's `$env` parameter has an environment type.
+fn close(t: &IrTy, args: &[IrTy], own: FnId) -> IrTy {
+    match super::subst(t, args) {
+        IrTy::Environment(_) => IrTy::Environment(own),
+        other => other,
+    }
 }
 
-fn lower_function(f: &hir::Function) -> Result<Function> {
+/// Lower one HIR function at closed type arguments `args` as Core `own`.
+pub(in crate::ir) fn lower_function<'a>(
+    f: &'a hir::Function,
+    adts: &'a [Adt],
+    own: FnId,
+    args: &'a [IrTy],
+    name: String,
+    resolve: &'a mut dyn Resolve,
+) -> Result<Function> {
     let sig = &f.signature;
-    if let Some(e) = f.requires.iter().chain(&f.ensures).next() {
-        return Err(unsupported(e.span, "contract"));
-    }
-    if !f.type_params.is_empty()
+    if f.type_params.len() != args.len()
         || !f.row_params.is_empty()
-        || !f.obligations.is_empty()
-        || sig.effects != Effects::default()
-        || !basic(&sig.result)
+        || sig.effects.tail.is_some()
         || sig.params.len() != f.params.len()
     {
         return Err(unsupported(sig.item.span, "signature"));
     }
-    for param in &sig.params {
-        if param.local || !basic(&param.ty) {
+    let sub = |t: &IrTy| close(t, args, own);
+    let signature = Signature {
+        module: sig.module,
+        item: Named {
+            name,
+            span: sig.item.span,
+        },
+        params: sig
+            .params
+            .iter()
+            .map(|p| Param {
+                item: p.item.clone(),
+                ty: sub(&p.ty),
+                local: p.local,
+            })
+            .collect(),
+        result: sub(&sig.result),
+        effects: sig.effects.clone(),
+    };
+    if !basic(&signature.result, adts) {
+        return Err(unsupported(sig.item.span, "signature"));
+    }
+    // `local` is checked on the source and again by the verifier on Core
+    // (ADR 0268); it changes no value, so it lowers like any binding.
+    for param in &signature.params {
+        if !basic(&param.ty, adts) {
             return Err(unsupported(param.item.span, "parameter"));
         }
     }
     for (_, l) in f.locals.iter() {
-        if l.local || l.affine || !basic(&l.ty) {
+        if l.affine || !basic(&sub(&l.ty), adts) {
             return Err(unsupported(l.item.span, "local"));
         }
     }
-    let mut out = Function::new(sig.clone());
+    let mut out = Function::new(signature);
+    out.lifted = f.lifted;
     let entry = out.block(
         f.body.span,
-        sig.params.iter().map(|p| (p.item.span, p.ty.clone())),
+        out.signature
+            .params
+            .iter()
+            .map(|p| (p.item.span, p.ty.clone()))
+            .collect::<Vec<_>>(),
     );
     let values = f
         .params
@@ -67,40 +140,150 @@ fn lower_function(f: &hir::Function) -> Result<Function> {
         .map(|(i, id)| (*id, out.param(entry, i)))
         .collect();
     let mut b = Builder {
+        adts,
+        locals: &f.locals,
         out,
         values,
         bound: BTreeSet::new(),
         current: Some(entry),
+        frames: vec![],
+        loops: vec![],
+        handlers: BTreeMap::new(),
+        next_cleanup: 0,
+        cleanup_depth: 0,
+        loop_floor: 0,
+        ensures: &f.ensures,
+        ret: None,
+        result_value: None,
+        params: Values::new(),
+        args,
+        own,
+        resolve,
     };
-    b.bound.extend(b.values.values().copied());
-    if let Some(value) = b.expr(&f.body)? {
-        b.finish(f.body.span, Exit::Return(value));
+    for (i, &id) in f.captures.iter().enumerate() {
+        let local = f
+            .locals
+            .get(id)
+            .ok_or(unsupported(sig.item.span, "capture"))?;
+        if f.params.is_empty() {
+            return Err(unsupported(sig.item.span, "environment"));
+        }
+        let ty = b.ty(&local.ty);
+        let env = b.out.param(entry, 0);
+        b.out.captures.push(ty.clone());
+        let value = b
+            .out
+            .emit(entry, local.item.span, ty, Op::Capture(env, FieldId(i)));
+        b.values.insert(id, value);
     }
+    b.params = b.values.clone();
+    b.bound.extend(b.values.values().copied());
+    // Preconditions run before the body, outside every cleanup scope.
+    for clause in &f.requires {
+        b.contract(clause, "precondition failed")?;
+    }
+    if let Some(value) = b.expr(&f.body)? {
+        b.leave(value, f.body.span);
+    }
+    b.postconditions()?;
     Ok(b.out)
 }
 
-struct Builder {
-    out: Function,
-    values: std::collections::BTreeMap<LocalId, ValueId>,
-    bound: BTreeSet<ValueId>,
+pub(in crate::ir) type Values = BTreeMap<LocalId, ValueId>;
+
+/// A cleanup handler's key: the active cleanup ids and the `let mut` values
+/// they may read (#468).
+pub(in crate::ir) type HandlerKey = (Vec<usize>, Vec<(LocalId, ValueId)>);
+
+pub(in crate::ir) struct Builder<'a> {
+    pub(in crate::ir) adts: &'a [Adt],
+    pub(in crate::ir) locals: &'a hir::Locals,
+    pub(in crate::ir) out: Function,
+    /// The current value of each binding in scope; a `let mut` binding
+    /// takes a new value at each assignment and join (#468).
+    pub(in crate::ir) values: Values,
+    pub(in crate::ir) bound: BTreeSet<ValueId>,
     // None after return. Still visit dead syntax to reject unsupported HIR.
-    current: Option<BlockId>,
+    pub(in crate::ir) current: Option<BlockId>,
+    /// The cleanups registered in each enclosing block, outermost first,
+    /// each in registration order (#468).
+    pub(in crate::ir) frames: Vec<Vec<Cleanup<'a>>>,
+    pub(in crate::ir) loops: Vec<super::super::cleanup::LoopCtx>,
+    /// Cleanup handlers by the cleanups they run and the mutable values
+    /// those see.
+    pub(in crate::ir) handlers: BTreeMap<HandlerKey, BlockId>,
+    pub(in crate::ir) next_cleanup: usize,
+    /// Inside a cleanup body, which no exit may leave.
+    pub(in crate::ir) cleanup_depth: usize,
+    /// The loops that a `break` or `continue` in that body may leave.
+    pub(in crate::ir) loop_floor: usize,
+    pub(in crate::ir) ensures: &'a [Expr],
+    /// The block that checks `ensures` for every return, with the result as
+    /// its parameter.
+    pub(in crate::ir) ret: Option<BlockId>,
+    pub(in crate::ir) result_value: Option<ValueId>,
+    /// The parameters' values, all that `ensures` sees besides `result`.
+    pub(in crate::ir) params: Values,
+    /// The instance's type arguments, substituted into every HIR type.
+    args: &'a [IrTy],
+    /// This function's Core ID, for its own environment type.
+    own: FnId,
+    resolve: &'a mut dyn Resolve,
 }
 
-fn edge(target: BlockId, args: Vec<ValueId>) -> Edge {
+pub(in crate::ir) fn edge(target: BlockId, args: Vec<ValueId>) -> Edge {
     Edge { target, args }
 }
 
-impl Builder {
-    fn finish(&mut self, span: Span, exit: Exit) {
+impl<'a> Builder<'a> {
+    /// A HIR type of this instance, closed.
+    pub(in crate::ir) fn ty(&self, t: &IrTy) -> IrTy {
+        close(t, self.args, self.own)
+    }
+
+    /// Name `value` `id`. A value that already names a binding gets a
+    /// distinct definition without inventing a copy op.
+    pub(in crate::ir) fn define(
+        &mut self,
+        id: LocalId,
+        mut value: ValueId,
+        ty: &IrTy,
+        span: Span,
+        at: Span,
+    ) {
+        if self.bound.contains(&value) {
+            let next = self.out.block(span, [(span, ty.clone())]);
+            self.finish(at, Exit::Jump(edge(next, vec![value])));
+            self.current = Some(next);
+            value = self.out.param(next, 0);
+        }
+        self.bound.insert(value);
+        self.values.insert(id, value);
+    }
+
+    /// Evaluate in order; None once any of them diverges.
+    fn all(&mut self, es: &[&'a Expr]) -> Result<Option<Vec<ValueId>>> {
+        let mut values = Vec::with_capacity(es.len());
+        let mut live = true;
+        for e in es {
+            match self.expr(e)? {
+                Some(v) => values.push(v),
+                None => live = false,
+            }
+        }
+        Ok(live.then_some(values))
+    }
+
+    pub(in crate::ir) fn finish(&mut self, span: Span, exit: Exit) {
         if let Some(block) = self.current.take() {
             self.out.finish(block, span, exit)
         }
     }
 
-    fn expr(&mut self, e: &Expr) -> Result<Option<ValueId>> {
+    pub(in crate::ir) fn expr(&mut self, e: &'a Expr) -> Result<Option<ValueId>> {
         let span = e.span;
-        if (!basic(&e.ty) && e.ty != IrTy::Never) || !e.origins.is_empty() {
+        let ty = self.ty(&e.ty);
+        if !basic(&ty, self.adts) && ty != IrTy::Never {
             return Err(unsupported(span, "expression type"));
         }
         let op = match &e.kind {
@@ -124,79 +307,341 @@ impl Builder {
                 };
                 Op::CheckedAdd(a, b)
             }
+            H::Closure(id, locals) => {
+                if self.current.is_none() {
+                    return Ok(None);
+                }
+                let fields = locals
+                    .iter()
+                    .map(|v| {
+                        self.values
+                            .get(v)
+                            .copied()
+                            .ok_or(unsupported(span, "capture"))
+                    })
+                    .collect::<Result<_>>()?;
+                let id = self.resolve.lifted(*id, self.args, span)?;
+                let Some(env) =
+                    self.emit(span, IrTy::Environment(id), Op::Environment(id, fields))?
+                else {
+                    return Ok(None);
+                };
+                Op::Closure(id, env)
+            }
             H::Call {
-                target: hir::Dispatch::Direct(id),
+                target,
                 types,
                 args,
                 effects,
-            } if types.is_empty() && *effects == Effects::default() => {
+            } if effects.tail.is_none() => {
+                // A closure callee is evaluated before its arguments.
+                let closure = match target {
+                    hir::Dispatch::Closure(c) => Some(self.expr(c)?),
+                    _ => None,
+                };
                 let mut values = Vec::with_capacity(args.len());
                 for a in args {
                     values.extend(self.expr(a)?);
                 }
-                Op::Call {
-                    target: Callee::Direct(*id),
-                    args: values,
-                    effects: Effects::default(),
+                if self.current.is_none() || values.len() != args.len() {
+                    return Ok(None);
+                }
+                if let Some(callee) = closure {
+                    let Some(callee) = callee else {
+                        return Ok(None);
+                    };
+                    if !types.is_empty() || *effects != Effects::default() {
+                        return Err(unsupported(span, "closure call"));
+                    }
+                    let op = Op::Call {
+                        target: Callee::Closure(callee),
+                        args: values,
+                        effects: Effects::default(),
+                    };
+                    return self.emit(span, ty, op);
+                }
+                let (trait_id, slot, receiver) = match target {
+                    hir::Dispatch::Direct(id) => {
+                        let types = types.iter().map(|t| self.ty(t)).collect();
+                        let callee = self.resolve.instance(*id, types, span)?;
+                        let op = Op::Call {
+                            target: Callee::Direct(callee),
+                            args: values,
+                            effects: effects.clone(),
+                        };
+                        return self.emit(span, ty, op);
+                    }
+                    hir::Dispatch::Static { obligation, method } => {
+                        (obligation.trait_id, *method, self.ty(&obligation.receiver))
+                    }
+                    hir::Dispatch::Dyn { trait_id, method } => {
+                        (*trait_id, *method, IrTy::Dyn(*trait_id, vec![]))
+                    }
+                    hir::Dispatch::Closure(_) => unreachable!("lowered above"),
+                };
+                if !types.is_empty() || values.is_empty() || *effects != Effects::default() {
+                    return Err(unsupported(span, "method call"));
+                }
+                match self.resolve.method(trait_id, slot, &receiver, span)? {
+                    Resolved::Direct(callee) => Op::Call {
+                        target: Callee::Direct(callee),
+                        args: values,
+                        effects: Effects::default(),
+                    },
+                    Resolved::Dyn(method) => Op::Call {
+                        target: Callee::Dyn {
+                            receiver: values[0],
+                            method,
+                        },
+                        args: values[1..].to_vec(),
+                        effects: Effects::default(),
+                    },
                 }
             }
+            H::Coerce(x) => {
+                let Some(value) = self.expr(x)? else {
+                    return Ok(None);
+                };
+                let from = self.ty(&x.ty);
+                if from == ty {
+                    return Ok(Some(value));
+                }
+                let IrTy::Dyn(trait_id, _) = ty else {
+                    return Err(unsupported(span, "coercion"));
+                };
+                let methods = self.resolve.table(trait_id, &from, span)?;
+                Op::MakeDyn { value, methods }
+            }
+            H::Text(t) => Op::Text(t.clone()),
+            H::Array(items) => {
+                let es: Vec<_> = items.iter().collect();
+                match self.all(&es)? {
+                    Some(values) => Op::Array(values),
+                    None => return Ok(None),
+                }
+            }
+            H::Seq(op, parts) => return self.seq(e, *op, parts),
+            H::Perform(op, args) => {
+                let es: Vec<_> = args.iter().collect();
+                let Some(values) = self.all(&es)? else {
+                    return Ok(None);
+                };
+                Op::Perform(*op, values)
+            }
+            H::ResultValue => {
+                return match self.result_value {
+                    Some(v) => Ok(self.current.map(|_| v)),
+                    None if self.current.is_none() => Ok(None),
+                    None => Err(unsupported(span, "result")),
+                };
+            }
             H::Return(x) => {
+                if self.cleanup_depth > 0 {
+                    return Err(unsupported(span, "exit from cleanup"));
+                }
                 if let Some(value) = self.expr(x)? {
-                    self.finish(span, Exit::Return(value));
+                    let ty = self.ty(&x.ty);
+                    self.return_value(value, &ty, span)?;
                 }
                 return Ok(None);
             }
-            H::Block(_, ss, tail) => {
-                use hir::StatementKind as S;
-                for s in ss {
-                    match &s.kind {
-                        S::Let(p, x) => {
-                            let hir::PatternKind::Bind(id) = p.kind else {
-                                return Err(unsupported(p.span, "pattern"));
-                            };
-                            if !basic(&p.ty) {
-                                return Err(unsupported(p.span, "pattern type"));
-                            }
-                            let Some(mut value) = self.expr(x)? else {
-                                continue;
-                            };
-                            // A read can alias an existing binding. Give the new
-                            // name a distinct definition without inventing a copy op.
-                            if self.bound.contains(&value) {
-                                let next = self.out.block(p.span, [(p.span, p.ty.clone())]);
-                                self.finish(x.span, Exit::Jump(edge(next, vec![value])));
-                                self.current = Some(next);
-                                value = self.out.param(next, 0);
-                            }
-                            self.bound.insert(value);
-                            self.values.insert(id, value);
-                        }
-                        S::Eval(x) => {
-                            self.expr(x)?;
-                        }
-                        _ => return Err(unsupported(s.span, "defer")),
-                    }
-                }
-                return self.expr(tail);
-            }
+            H::Try(x) => return self.try_(e, x),
+            H::Loop {
+                id,
+                condition,
+                body,
+            } => return self.while_(e, *id, condition.as_deref(), body),
+            H::ForRange {
+                id,
+                binding,
+                start,
+                end,
+                inclusive,
+                body,
+            } => return self.for_(e, *id, *binding, start, end, *inclusive, body),
+            H::Break(id, x) => return self.break_(*id, x, span),
+            H::Continue(id) => return self.continue_(*id, span),
+            H::Block(_, ss, tail) => return self.block(ss, tail),
             H::If {
                 condition,
                 then_,
                 else_,
             } => return self.branch(e, condition, then_, else_),
+            H::Binary(op @ (BinaryOp::And | BinaryOp::Or), a, b) => {
+                return self.short_circuit(*op == BinaryOp::And, e, a, b);
+            }
+            H::Binary(op, a, b) => {
+                let Some([a, b]) = self.all(&[a, b])?.map(|v| [v[0], v[1]]) else {
+                    return Ok(None);
+                };
+                match op {
+                    BinaryOp::Sub => Op::CheckedSub(a, b),
+                    BinaryOp::Mul => Op::CheckedMul(a, b),
+                    BinaryOp::Div => Op::CheckedDiv(a, b),
+                    BinaryOp::Rem => Op::CheckedRem(a, b),
+                    BinaryOp::Compare(c) => Op::Compare(*c, a, b),
+                    BinaryOp::And | BinaryOp::Or => unreachable!("short circuit"),
+                }
+            }
+            H::Unary(op, x) => {
+                let Some(x) = self.expr(x)? else {
+                    return Ok(None);
+                };
+                match op {
+                    UnaryOp::Neg => Op::CheckedNeg(x),
+                    UnaryOp::Not => Op::Not(x),
+                }
+            }
+            H::Record(fields) => {
+                let es: Vec<_> = fields.iter().map(|(_, x)| x).collect();
+                let Some(values) = self.all(&es)? else {
+                    return Ok(None);
+                };
+                Op::Record(fields.iter().map(|(f, _)| *f).zip(values).collect())
+            }
+            H::Field(base, f) => {
+                let Some(base) = self.expr(base)? else {
+                    return Ok(None);
+                };
+                Op::Field(base, *f)
+            }
+            H::Variant(v, args) => {
+                let es: Vec<_> = args.iter().collect();
+                let Some(values) = self.all(&es)? else {
+                    return Ok(None);
+                };
+                Op::Variant(*v, values)
+            }
+            H::Match(scrutinee, arms) => return self.match_(e, scrutinee, arms),
             _ => return Err(unsupported(span, "HIR expression")),
         };
-        Ok(self
-            .current
-            .map(|block| self.out.emit(block, span, e.ty.clone(), op)))
+        self.emit(span, ty, op)
+    }
+
+    /// A sequence operation (ADR 0268). An instruction that can trap takes
+    /// the span of the part that fails: the index of `xs[i]` and of an
+    /// element assignment, the call of `view`.
+    fn seq(&mut self, e: &'a Expr, op: seq::SeqOp, parts: &'a [Expr]) -> Result<Option<ValueId>> {
+        use seq::SeqOp as S;
+        let es: Vec<_> = parts.iter().collect();
+        let Some(v) = self.all(&es)? else {
+            return Ok(None);
+        };
+        if self.current.is_none() {
+            return Ok(None);
+        }
+        let ty = self.ty(&e.ty);
+        let (span, op) = match (op, v.as_slice()) {
+            (S::Length, [x]) => (e.span, Op::Length(*x)),
+            (S::ByteLength, [x]) => (e.span, Op::ByteLength(*x)),
+            (S::Index, [x, i]) => (parts[1].span, Op::Index(*x, *i)),
+            // `as_slice()` and `as_view()`: the whole source.
+            (S::View, [x]) => {
+                let Some(start) = self.emit(e.span, IrTy::Int, Op::Literal(Literal::Int(0)))?
+                else {
+                    return Ok(None);
+                };
+                let Some(end) = self.emit(e.span, IrTy::Int, Op::Length(*x))? else {
+                    return Ok(None);
+                };
+                let view = Op::View {
+                    source: *x,
+                    start,
+                    end,
+                };
+                (e.span, view)
+            }
+            (S::View, [x, start, end]) => (
+                e.span,
+                Op::View {
+                    source: *x,
+                    start: *start,
+                    end: *end,
+                },
+            ),
+            (S::Update, [x, i, value]) => (
+                parts[1].span,
+                Op::Update {
+                    source: *x,
+                    index: *i,
+                    value: *value,
+                },
+            ),
+            (S::Push, [x, item]) => (e.span, Op::Push(*x, *item)),
+            (S::Concat, [x, y]) => (e.span, Op::Concat(*x, *y)),
+            (S::Own, [x]) => (e.span, Op::Own(*x)),
+            _ => return Err(unsupported(e.span, "sequence operands")),
+        };
+        self.emit(span, ty, op)
+    }
+
+    /// Emit `op` in the current block, under the cleanup handler of the
+    /// scopes in effect when it may trap (#468).
+    pub(in crate::ir) fn emit(&mut self, span: Span, ty: IrTy, op: Op) -> Result<Option<ValueId>> {
+        if self.current.is_none() {
+            return Ok(None);
+        }
+        if op.behavior() != Behavior::Total {
+            self.protect(span)?;
+        }
+        Ok(self.current.map(|block| self.out.emit(block, span, ty, op)))
+    }
+
+    /// The statements and tail of a block, then its cleanups when control
+    /// falls out of it (#468).
+    fn block(&mut self, ss: &'a [hir::Statement], tail: &'a Expr) -> Result<Option<ValueId>> {
+        use hir::StatementKind as S;
+        self.frames.push(vec![]);
+        for s in ss {
+            match &s.kind {
+                S::Let(p, x) => {
+                    let pty = self.ty(&p.ty);
+                    if !basic(&pty, self.adts) {
+                        return Err(unsupported(p.span, "pattern type"));
+                    }
+                    let value = self.expr(x)?;
+                    if let hir::PatternKind::Bind(id) = p.kind {
+                        // A read can alias an existing binding.
+                        if let Some(value) = value {
+                            self.define(id, value, &pty, p.span, x.span);
+                        }
+                    } else {
+                        self.destructure(p, value)?;
+                    }
+                }
+                S::Eval(x) => {
+                    self.expr(x)?;
+                }
+                S::Assign(id, x) => {
+                    if !self.locals.get(*id).is_some_and(|l| l.mutable) {
+                        return Err(unsupported(s.span, "assignment target"));
+                    }
+                    if let Some(value) = self.expr(x)? {
+                        let ty = self.local_ty(*id);
+                        self.define(*id, value, &ty, s.span, x.span);
+                    }
+                }
+                S::Defer(x) => self.register(x, false)?,
+                S::ErrDefer(x) => self.register(x, true)?,
+            }
+        }
+        let value = self.expr(tail)?;
+        if let Some(v) = value {
+            let depth = self.frames.len() - 1;
+            let ty = self.ty(&tail.ty);
+            let mode = self.mode_of(v, &ty, depth, tail.span);
+            self.unwind(depth, mode, tail.span)?;
+        }
+        self.frames.pop();
+        Ok(value.filter(|_| self.current.is_some()))
     }
 
     fn branch(
         &mut self,
-        e: &Expr,
-        condition: &Expr,
-        then_: &Expr,
-        else_: &Expr,
+        e: &'a Expr,
+        condition: &'a Expr,
+        then_: &'a Expr,
+        else_: &'a Expr,
     ) -> Result<Option<ValueId>> {
         let Some(condition) = self.expr(condition)? else {
             self.expr(then_)?;
@@ -213,16 +658,136 @@ impl Builder {
                 else_: edge(no, vec![]),
             },
         );
+        let before = self.values.clone();
+        let carried = self.carried(&before);
+        let ty = self.ty(&e.ty);
         let mut join = None;
         for (entry, arm) in [(yes, then_), (no, else_)] {
+            self.values = before.clone();
             self.current = Some(entry);
             if let Some(value) = self.expr(arm)? {
-                let target =
-                    *join.get_or_insert_with(|| self.out.block(e.span, [(e.span, e.ty.clone())]));
-                self.finish(arm.span, Exit::Jump(edge(target, vec![value])));
+                self.reach(&mut join, e.span, arm.span, Some((value, &ty)), &carried);
             }
         }
+        Ok(self.enter(join, before, &carried, true))
+    }
+
+    /// `a && b` (`and`) or `a || b`: `b` runs only when `a` does not decide.
+    fn short_circuit(
+        &mut self,
+        and: bool,
+        e: &'a Expr,
+        a: &'a Expr,
+        b: &'a Expr,
+    ) -> Result<Option<ValueId>> {
+        let Some(left) = self.expr(a)? else {
+            self.expr(b)?;
+            return Ok(None);
+        };
+        let before = self.values.clone();
+        let carried = self.carried(&before);
+        let right = self.out.block(b.span, []);
+        let params = std::iter::once((e.span, IrTy::Bool))
+            .chain(carried.iter().map(|id| (e.span, self.local_ty(*id))))
+            .collect::<Vec<_>>();
+        let join = self.out.block(e.span, params);
+        // The deciding left operand is itself the result.
+        let decided = std::iter::once(left)
+            .chain(carried.iter().map(|id| before[id]))
+            .collect();
+        let (then_, else_) = if and {
+            (edge(right, vec![]), edge(join, decided))
+        } else {
+            (edge(join, decided), edge(right, vec![]))
+        };
+        self.finish(
+            e.span,
+            Exit::Branch {
+                condition: left,
+                then_,
+                else_,
+            },
+        );
+        self.current = Some(right);
+        let mut reached = Some(join);
+        if let Some(value) = self.expr(b)? {
+            self.reach(
+                &mut reached,
+                e.span,
+                b.span,
+                Some((value, &IrTy::Bool)),
+                &carried,
+            );
+        }
+        Ok(self.enter(Some(join), before, &carried, true))
+    }
+
+    /// The closed type of binding `id`.
+    pub(in crate::ir) fn local_ty(&self, id: LocalId) -> IrTy {
+        self.locals.get(id).map_or(IrTy::Unit, |l| self.ty(&l.ty))
+    }
+
+    /// The `let mut` bindings in scope whose values a join must merge.
+    pub(in crate::ir) fn carried(&self, values: &Values) -> Vec<LocalId> {
+        values
+            .keys()
+            .copied()
+            .filter(|id| self.locals.get(*id).is_some_and(|l| l.mutable))
+            .collect()
+    }
+
+    /// Jump from the current block to the join block `join` (made on first
+    /// use) with `value` and the current values of `carried`.
+    pub(in crate::ir) fn reach(
+        &mut self,
+        join: &mut Option<BlockId>,
+        span: Span,
+        at: Span,
+        value: Option<(ValueId, &IrTy)>,
+        carried: &[LocalId],
+    ) {
+        if self.current.is_none() {
+            return;
+        }
+        let args = value
+            .map(|(v, _)| v)
+            .into_iter()
+            .chain(carried.iter().map(|id| self.values[id]))
+            .collect();
+        let target = match *join {
+            Some(j) => j,
+            None => {
+                let params = value
+                    .map(|(_, t)| (span, t.clone()))
+                    .into_iter()
+                    .chain(carried.iter().map(|id| (span, self.local_ty(*id))))
+                    .collect::<Vec<_>>();
+                let j = self.out.block(span, params);
+                *join = Some(j);
+                j
+            }
+        };
+        self.finish(at, Exit::Jump(edge(target, args)));
+    }
+
+    /// Continue in `join` with the values of `before`, `carried` replaced by
+    /// its parameters after the value one when `valued`.
+    pub(in crate::ir) fn enter(
+        &mut self,
+        join: Option<BlockId>,
+        before: Values,
+        carried: &[LocalId],
+        valued: bool,
+    ) -> Option<ValueId> {
+        self.values = before;
         self.current = join;
-        Ok(join.map(|id| self.out.param(id, 0)))
+        let join = join?;
+        let skip = usize::from(valued);
+        for (k, id) in carried.iter().enumerate() {
+            let p = self.out.param(join, k + skip);
+            self.bound.insert(p);
+            self.values.insert(*id, p);
+        }
+        valued.then(|| self.out.param(join, 0))
     }
 }

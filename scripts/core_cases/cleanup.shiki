@@ -1,0 +1,14 @@
+// 契約
+fn positive(x: Int) -> Int effects { Console }
+  requires x > 0
+{
+  defer { println(5) }
+  println(6)
+  x
+}
+fn main() effects { Console } {
+  defer { println(2) }
+  errdefer { println(3) }
+  println(1)
+  println(positive(0))
+}
