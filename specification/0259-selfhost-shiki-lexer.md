@@ -120,3 +120,9 @@ ADRs 0252–0256 left `RESERVED` and `OPERATORS` unchanged from Edition 2026.
   - There is no byte-offset view of a `String`, so offsets are computed
     from `utf8_len`.
   - `match` has no or-patterns for characters, so `if` chains are used.
+- Rust's `Token::identifier` NFC-normalizes non-ASCII identifiers; the
+  dump compares spans, not identifier text, so `compiler/lexer.shiki` does
+  not normalize yet. Normalization is tracked under #514 / #492.
+- Dump fields escape `\`, `|` and every non-printable scalar (diagnostic
+  messages included), so each token or diagnostic stays on one line and
+  ` | ` only ever separates the positive and negated values.

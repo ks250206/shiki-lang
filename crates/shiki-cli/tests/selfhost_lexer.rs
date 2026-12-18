@@ -20,7 +20,7 @@ fn root() -> PathBuf {
 fn escape(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
-        if (' '..='~').contains(&c) && c != '\\' {
+        if (' '..='~').contains(&c) && c != '\\' && c != '|' {
             out.push(c);
         } else {
             out.push_str(&format!("\\u{{{:x}}}", c as u32));
@@ -37,10 +37,14 @@ fn describe_literal(value: Result<Literal, shiki_syntax::Diagnostic>) -> String 
         Ok(Literal::Narrow(dtype, f)) => format!("narrow {dtype:?} {}", f.to_bits()),
         Ok(Literal::String(text)) => format!("string {}", escape(&text)),
         Ok(Literal::Char(c)) => format!("char {}", escape(&c.to_string())),
+        Ok(Literal::Bool(b)) => format!("bool {b}"),
         Ok(other) => panic!("unexpected literal {other:?}"),
         Err(d) => format!(
             "error {} {} {} {}",
-            d.code, d.span.start, d.span.end, d.message
+            d.code,
+            d.span.start,
+            d.span.end,
+            escape(&d.message)
         ),
     }
 }
@@ -66,7 +70,10 @@ fn describe(source: &str) -> Vec<String> {
     for d in diagnostics {
         out.push(format!(
             "! {} {} {} {}",
-            d.code, d.span.start, d.span.end, d.message
+            d.code,
+            d.span.start,
+            d.span.end,
+            escape(&d.message)
         ));
     }
     out
@@ -123,10 +130,33 @@ fn expected(cases: &[(String, String)]) -> String {
 }
 
 fn shiki(args: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_shiki"))
+    shiki_with_stdin(args, None)
+}
+
+fn shiki_with_stdin(args: &[&str], stdin: Option<&str>) -> String {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shiki"))
         .args(args)
-        .output()
+        .current_dir(root())
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    if let Some(text) = stdin {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
         "shiki {args:?} failed:\n{}",
@@ -317,6 +347,11 @@ const ERRORS: &[&str] = &[
     "\"\\u\"",
     "\"\\u{12\"",
     "\"\\u{zz}\"",
+    // Escapes of a newline and of NUL: the message must stay on one line.
+    "\"\"\"\n\\\na\n\"\"\"",
+    "\"\\\0\"",
+    // A ` | ` inside a literal must not look like the dump's delimiter.
+    "\" | \" \"a|b\\q\"",
     "\"\"\"\n  \\q\n  \"\"\"",
     "'' 'ab' '🍎🍎' 'e\u{0301}' '\\q' '\\u{zz}'",
     "\"\\x41\" \"\\a\" \"\\u{FFFF}\" '\\u{0}'",
@@ -417,6 +452,22 @@ fn conformance_programs_match() {
             .any(|(name, _)| name.ends_with("phase0-ergonomics.shiki"))
     );
     check(&cases);
+}
+
+/// The repository's own driver typechecks, the lexer's `@test`s pass, and
+/// `shiki run compiler/main.shiki --stdin` prints the reference dump.
+#[test]
+fn repository_driver_and_unit_tests() {
+    shiki(&["check", "compiler/main.shiki"]);
+    shiki(&["test", "compiler/lexer.shiki"]);
+    let source = std::fs::read_to_string(root().join("examples/hello.shiki")).unwrap();
+    let actual = shiki_with_stdin(&["run", "compiler/main.shiki", "--stdin"], Some(&source));
+    let mut expected = String::new();
+    for line in describe(&source) {
+        expected += &line;
+        expected.push('\n');
+    }
+    assert_eq!(actual, expected);
 }
 
 #[test]

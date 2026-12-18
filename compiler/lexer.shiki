@@ -70,6 +70,8 @@ pub enum Literal {
   Narrow(String, F64),
   Text(String),
   Character(Char),
+  // Any other token kind: whether its text is `true` (`Literal::Bool`).
+  Bool(Bool),
 }
 
 // Words that can never name a binding (`shiki_syntax::RESERVED`, sorted).
@@ -235,7 +237,7 @@ fn starts(cs: Array[Char], i: Int, word: Array[Char]) -> Bool {
   true
 }
 
-// The first index at or after `from` where `word` starts, before `to`.
+// The first index at or after `from` where `word` starts.
 fn find(cs: Array[Char], from: Int, word: Array[Char]) -> Option[Int] {
   let mut i = from
   while i + word.len() <= cs.len() {
@@ -878,12 +880,15 @@ fn decode_number(token: Token, s: String, negative: Bool) -> Result[Literal, Str
 // The value of an `Int`, `Float`, `String` or `Char` token, or its
 // `SHK-L002` diagnostic. `negative` is set for a literal after a unary
 // minus (in patterns and constants), which widens the signed range by one.
+// Any other token decodes as `Bool(text == "true")`, like `lexer.rs`.
 pub fn decode(source: Source, token: Token, negative: Bool) -> Result[Literal, Diagnostic] {
   let s = text(source, token)
-  let result = if token.kind == Kind.Int || token.kind == Kind.Float {
-    decode_number(token, s, negative)
-  } else {
-    decode_text(token, s)
+  let result = match token.kind {
+    Kind.Int => decode_number(token, s, negative),
+    Kind.Float => decode_number(token, s, negative),
+    Kind.String => decode_text(token, s),
+    Kind.Char => decode_text(token, s),
+    _ => Ok(Literal.Bool(s == "true")),
   }
   match result {
     Ok(value) => Ok(value),
@@ -895,13 +900,14 @@ pub fn is_literal(kind: Kind) -> Bool {
   kind == Kind.Int || kind == Kind.Float || kind == Kind.String || kind == Kind.Char
 }
 
-// A stable ASCII spelling of `text`: printable ASCII except `\` as itself,
-// every other scalar value as `\u{hex}`.
+// A stable ASCII spelling of `text`: printable ASCII except `\` and `|`
+// as itself, every other scalar value as `\u{hex}`, so a dump line never
+// holds a newline and its ` | ` delimiter is unambiguous.
 pub fn escape(text: String) -> String {
   let mut out = ""
   for c in text.chars() {
     let n = c.to_int()
-    if n >= 0x20 && n < 0x7f && c != '\\' {
+    if n >= 0x20 && n < 0x7f && c != '\\' && c != '|' {
       out += c.to_string()
     } else {
       out += "\\u{" + n.to_string_radix(16) + "}"
@@ -918,13 +924,14 @@ pub fn describe_literal(value: Literal) -> String {
     Literal.Narrow(name, f) => "narrow " + name + " " + f.to_bits().to_string(),
     Literal.Text(t) => "string " + escape(t),
     Literal.Character(c) => "char " + escape(c.to_string()),
+    Literal.Bool(b) => "bool " + b.to_string(),
   }
 }
 
 fn describe_decoded(source: Source, token: Token, negative: Bool) -> String {
   match decode(source, token, negative) {
     Ok(value) => describe_literal(value),
-    Err(d) => "error " + d.code + " " + d.start.to_string() + " " + d.end.to_string() + " " + d.message,
+    Err(d) => "error " + d.code + " " + d.start.to_string() + " " + d.end.to_string() + " " + escape(d.message),
   }
 }
 
@@ -944,7 +951,7 @@ pub fn describe(text: String) -> Array[String] {
     out = out.push(line)
   }
   for d in lexed.diagnostics {
-    out = out.push(format("! {} {} {} {}", d.code, d.start, d.end, d.message))
+    out = out.push(format("! {} {} {} {}", d.code, d.start, d.end, escape(d.message)))
   }
   out
 }
@@ -992,5 +999,9 @@ pub fn describe(text: String) -> Array[String] {
   assert decode(src, lexed.tokens[5], false).unwrap() == Literal.Character('x')
   assert decode(src, lexed.tokens[7], false).unwrap() == Literal.Text("a🍎")
   assert decode(src, lexed.tokens[11], false).is_err()
+  let words = lex("true false foo")
+  assert decode(words.source, words.tokens[0], false).unwrap() == Literal.Bool(true)
+  assert decode(words.source, words.tokens[2], false).unwrap() == Literal.Bool(false)
+  assert decode(words.source, words.tokens[4], false).unwrap() == Literal.Bool(false)
   assert is_reserved("fn") && !is_reserved("local") && !is_reserved("comptime")
 }
