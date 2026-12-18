@@ -25,7 +25,31 @@ fn unsupported(span: Span, feature: &'static str) -> Unsupported {
 /// Run both lowering stages without executing or verifying the result.
 /// Roots are [`roots`]: every free function without type parameters.
 pub fn lower_checked_to_core(checked: &Checked<'_>) -> Result<Program<core::Function>> {
-    let (hir, traits) = lower_to_hir_with_traits(checked)?;
+    lower_checked_to_core_with(checked, Extensions::default())
+}
+
+/// What lowering accepts beyond the default Core subset that every Core
+/// consumer runs. The default accepts exactly that subset, so the Phase 0 VM
+/// path of `shiki run` is unchanged; the Cranelift JIT (ADR 0274) opts in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Extensions {
+    /// Plain `@test` functions (no attributes, cases, groups or hooks) and
+    /// `assert cond` on a Bool, lowered to a branch
+    /// to an `SHK-R003` "assertion failed" trap at the condition's span.
+    pub tests: bool,
+}
+
+impl Extensions {
+    /// Everything the native Cranelift pipeline lowers beyond the default subset.
+    pub const NATIVE: Self = Self { tests: true };
+}
+
+/// [`lower_checked_to_core`] with [`Extensions`].
+pub fn lower_checked_to_core_with(
+    checked: &Checked<'_>,
+    extensions: Extensions,
+) -> Result<Program<core::Function>> {
+    let (hir, traits) = lower_to_hir_with_traits_and(checked, extensions)?;
     super::monomorphize(&hir, &traits, &super::roots(&hir, &traits))
 }
 
@@ -307,7 +331,15 @@ impl Adts<'_> {
 /// Resolve the entire checked program into the basic HIR subset.
 /// Trait and impl tables are dropped; see [`lower_to_hir_with_traits`].
 pub fn lower_to_hir(checked: &Checked<'_>) -> Result<Program<hir::Function>> {
-    lower_to_hir_with_traits(checked).map(|(p, _)| p)
+    lower_to_hir_with(checked, Extensions::default())
+}
+
+/// [`lower_to_hir`] with [`Extensions`].
+pub fn lower_to_hir_with(
+    checked: &Checked<'_>,
+    extensions: Extensions,
+) -> Result<Program<hir::Function>> {
+    lower_to_hir_with_traits_and(checked, extensions).map(|(p, _)| p)
 }
 
 /// Where a HIR function comes from, for its type parameters and receiver.
@@ -436,12 +468,15 @@ impl Scope<'_, '_> {
     }
 }
 
-fn reject_modifiers(f: &ast::Function) -> Result<()> {
+fn reject_modifiers(f: &ast::Function, allow_plain_tests: bool) -> Result<()> {
     let span = f.name.span;
     if let Some(e) = &f.decreases {
         return Err(unsupported(e.span, "contract"));
     }
-    if f.test
+    // A plain `@test` has no attributes; with them it may have cases,
+    // groups, hooks, a snapshot or a timeout, which only the runner knows.
+    let plain_test = f.test && f.testing.is_none() && f.generics.is_empty() && allow_plain_tests;
+    if f.test && !plain_test
         || f.testing.is_some()
         || f.ghost
         || f.lemma
@@ -495,6 +530,13 @@ fn effects_of(f: &ast::Function, operations: &RefCell<Vec<Named>>) -> Result<Eff
 /// bodies (trait order, then method order).
 pub fn lower_to_hir_with_traits(
     checked: &Checked<'_>,
+) -> Result<(Program<hir::Function>, hir::Traits)> {
+    lower_to_hir_with_traits_and(checked, Extensions::default())
+}
+
+fn lower_to_hir_with_traits_and(
+    checked: &Checked<'_>,
+    extensions: Extensions,
 ) -> Result<(Program<hir::Function>, hir::Traits)> {
     let p = checked.program;
     macro_rules! reject {
@@ -703,7 +745,7 @@ pub fn lower_to_hir_with_traits(
     let mut headers = Vec::with_capacity(origins.len());
     for o in &origins {
         let f = o.function();
-        reject_modifiers(f)?;
+        reject_modifiers(f, matches!(o, Origin::Free(_)) && extensions.tests)?;
         let (type_params, bounds): (Vec<Named>, &[(ast::Name, ast::Name)]) = match o {
             Origin::Free(f) => (
                 f.generics.iter().map(|g| named(&g.name)).collect(),
@@ -778,6 +820,7 @@ pub fn lower_to_hir_with_traits(
         };
         let b = Builder {
             checked,
+            extensions,
             ids: &ids,
             headers: &headers,
             traits: &traits,
@@ -894,6 +937,7 @@ impl Functions {
 
 struct Builder<'a, 'b> {
     checked: &'a Checked<'a>,
+    extensions: Extensions,
     ids: &'a HashMap<Span, FnId>,
     headers: &'a [Header],
     traits: &'a hir::Traits,
@@ -1282,6 +1326,13 @@ impl<'a> Builder<'a, '_> {
                     },
                     S::Let(pat, init),
                 )
+            }
+            Assert(e) if self.extensions.tests && !self.checked.ghost_clause(e) => {
+                let condition = self.expr(e, scope)?;
+                if condition.ty != IrTy::Bool {
+                    return Err(unsupported(e.span, "assert"));
+                }
+                (e.span, S::Assert(condition))
             }
             Assert(e) => return Err(unsupported(e.span, "assert")),
         };

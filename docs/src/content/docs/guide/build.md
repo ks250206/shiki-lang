@@ -53,6 +53,21 @@ Wasm モジュールの呼び出しの深さの上限はインタプリタと同
 
 保存した実行ファイルや Wasm モジュール、`node` で実行した JavaScript モジュールも、実行時エラーを `shiki run` と同じ `square.shiki:3:9: error[SHK-R001]: integer overflow` の形で標準エラーに出し、終了コード `1` で終わります。成果物は位置の表示のために、読み込んだソースファイルのパスと各行の先頭の位置を持ちます（ソースの本文は含みません）。
 
+## Cranelift で開発用の実行ファイルを作る
+
+```sh
+shiki build app.shiki --target native --pipeline core -o app
+shiki build app.shiki --target native --pipeline core -o app.o
+```
+
+JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、スカラーの比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します（[ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)）。範囲外のプログラムは次の節の Core IR から Rust への経路でビルドし、そこでも未対応なら SHK-B001 で停止します。`.o` と `.obj` の出力は Cranelift だけが扱います。`.o` と `.obj` はリンク前のオブジェクトです。診断用のファイルパスを含みます。実行ファイルには `--format=json` を渡せます。
+
+初回は同梱の C99 ランタイムをコンパイルし、次回からそのオブジェクトを再利用します。どちらも rustc と Cargo は不要です。Linux は cc（GCC または Clang）、リンカと libc 開発ファイル、macOS は Xcode Command Line Tools、Windows は clang.exe、MSVC の link.exe、CRT と Windows SDK が必要です。`CC` でドライバ、`SHIKI_CACHE_DIR` でキャッシュの絶対パスを指定できます。
+
+Apple M4 Max、macOS 27.2.1 で小規模例を各 25 回測定しました。CLI 起動からリンク完了までの中央値（p95）は空キャッシュで 99.5 ms（163.0 ms）、再利用時で 64.1 ms（123.3 ms）でした。[ADR 0275](https://github.com/ks250206/shiki-lang/blob/main/specification/0275-cranelift-object-emission-and-dev-linking.md) に再現手順があります。
+
+既定の native と `--target native --release` は従来の Rust/LLVM 経路を使います。`--release` と `--pipeline core` は併用できません。WASI の手順は変わりません。
+
 ## Rust・WASI の出力経路を選ぶ
 
 `run` と `build` の `--target native` と `--target wasm` では、既定の `--pipeline auto` が `main` から到達する関数を検証済み Core IR から Rust に変換します。配列のビューは更新前の値を保持し、契約違反や範囲外アクセスでも `defer` と `errdefer` を逆順に実行します。
@@ -132,12 +147,12 @@ SHIKI_BUILD_CACHE=off shiki build square.shiki --target native -o square
 
 ライブラリをリンクしないビルド（直接経路のプログラム、`--target mir`、ライブラリをまだ使えないとき）のうち Cargo の依存を使うものは、同じキャッシュディレクトリの `cargo-v1`（Linux では通常 `~/.cache/shiki/cargo-v1`）を Cargo の共有ターゲットディレクトリとして再利用し、2 回目以降の依存クレートの再コンパイルを省きます。ターゲットとツールチェーンの組ごとに最大 4 件（1 件あたり数百 MB になりえます）保持します。
 
-キャッシュからコンパイル済みのコードを読み込むのは `runtime-v1` と `cargo-v1` だけなので、次の場合にだけ使います。
+キャッシュからコンパイル済みのコードを読み込むのは `runtime-v1`、`cargo-v1`、および Cranelift 開発ビルドの C99 ランタイムオブジェクトを保存する `dev-rt-v1` だけなので、次の場合にだけ使います。
 
-- Unix では、`runtime-v1`・`cargo-v1` とその中のディレクトリを現在のユーザーが所有し、ほかのユーザーが書き込めない（作るときは `0700`）。Windows では `%LOCALAPPDATA%` のユーザーごとの権限に任せます。
-- `runtime-v1` では、ライブラリと、Cargo の依存のライブラリの SHA-256 が作ったときに保存した値と一致し、ビルドは照合した内容の写しを使います。`cargo-v1` では、排他ロックの下でビルドし、成果物を一時ディレクトリにコピーしてからロックを解放します（依存クレートごとの個別ハッシュ照合は行いません）。
+- Unix では、`runtime-v1`・`cargo-v1`・`dev-rt-v1` とその中のディレクトリを現在のユーザーが所有し、ほかのユーザーが書き込めない（作るときは `0700`）。Windows では `%LOCALAPPDATA%` のユーザーごとの権限に任せます。
+- `runtime-v1` では、ライブラリと、Cargo の依存のライブラリの SHA-256 が作ったときに保存した値と一致し、ビルドは照合した内容の写しを使います。`dev-rt-v1` でも保存した C99 ランタイムオブジェクトの SHA-256 を照合した写しを使います。`cargo-v1` では、排他ロックの下でビルドし、成果物を一時ディレクトリにコピーしてからロックを解放します（依存クレートごとの個別ハッシュ照合は行いません）。
 
-条件を満たさないときもビルドは失敗せず、従来どおり一時ディレクトリでビルドします。壊れた `runtime-v1` のライブラリは作り直しますが、ほかのユーザーが書き込めるキャッシュディレクトリには何も書きません。同じユーザーとして動くプログラムによる差し替えは防げないので、`SHIKI_BUILD_CACHE` に共有のディレクトリを指定しないでください。どちらのキャッシュも使わないときは `SHIKI_BUILD_CACHE=off` を指定します。
+条件を満たさないときもビルドは失敗せず、従来どおり一時ディレクトリでビルドします。壊れた `runtime-v1` や `dev-rt-v1` のエントリは作り直しますが、ほかのユーザーが書き込めるキャッシュディレクトリには何も書きません。同じユーザーとして動くプログラムによる差し替えは防げないので、`SHIKI_BUILD_CACHE` や `SHIKI_CACHE_DIR` に共有のディレクトリを指定しないでください。`runtime-v1` と `cargo-v1` を使わないときは `SHIKI_BUILD_CACHE=off` を指定します。
 
 ## 中間表現を調べる
 
@@ -157,3 +172,9 @@ shiki run examples/portable.shiki --target wasm
 `runtime fetch` は CLI に同梱したロックファイルに従い、ビルド用の依存を Cargo のキャッシュに用意します。取得にはネットワークを使います。ビルド時は `cargo rustc --frozen` で必要な種類の依存だけを一時ディレクトリにコンパイルします。依存がないときは `SHK-B002` を返します。開発版の更新で依存が変わった場合は取得をやり直してください。通常のコア言語のプログラムは従来どおり rustc だけで生成できます。
 
 どの実行先でも `Ok(2026年01月01日 09:00:00+09:00)` と表示されます。生成後の実行に Shiki や Cargo は不要です。Wasm には WASI Preview 1 対応の実行環境が必要です。[ジェネレータと後始末](../generator/) や [非同期関数とタイマー](../async/) もネイティブと WASI の両方で実行できます。ファイルの読み書きは `--target native` で実行でき、権限は `shiki run --target native --policy FILE`、またはビルドした実行ファイルの `./report --policy FILE --` で渡します（[ADR 0183](https://github.com/ks250206/shiki-lang/blob/main/specification/0183-aot-files-and-task-handlers.md)）。ファイルを使うプログラムのビルドには `shiki runtime fetch` で用意した依存が必要です。`Cli.args`・`Cli.stderr`・`Cli.exit` と、ポリシーの `environment` で許可した `Env.get`・`Env.list` も `--target native` で使えます。プログラム引数は `shiki run --target native app.shiki -- a b`、またはビルドした実行ファイルの `./app a b`（ポリシーと一緒なら `./app --policy FILE -- a b`）で渡し、`Cli.exit` の終了コードはそのまま実行ファイルと `shiki run` の終了コードになります（[ADR 0209](https://github.com/ks250206/shiki-lang/blob/main/specification/0209-native-cli-and-environment.md)）。ネットワークなどそのほかの権限を伴う処理は CLI のインタプリタで実行してください。
+
+## 開発中の Native ABI
+
+Cranelift JIT とオブジェクト出力では、検証済み Core IR から Native 専用の段階で値の配置と解放手順を決めます。貸し出した引数は呼び出し元が保持し、所有権を移した引数は呼び出された側が失敗時にも処理します。現行のビルド方法や実行経路は変わりません。[ADR 0272](https://github.com/ks250206/shiki-lang/blob/main/specification/0272-native-abi-and-ownership-conventions.md) の共有と早期失敗の例は、リポジトリのルートで `cargo test -p shiki-interpreter --test native_abi` を実行して確認できます。
+
+[ADR 0273](https://github.com/ks250206/shiki-lang/blob/main/specification/0273-shared-cranelift-clif-generator.md) の共通生成器は、当初の Int・Bool・Unit に加えて複合値を扱う関数も Cranelift の中間表現（CLIF）に変換します。ホスト上で `cargo test -p shiki-interpreter --test native_clif` を実行すると、同じプログラムで JIT の実行結果とエラー位置、オブジェクトのシンボルと再配置を検査できます。`shiki run --target jit` と `shiki test --target jit` はこの生成器でプロセス内にコンパイルして実行します（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)、[コマンドと診断](../../reference/cli/#cranelift-jit)）。`shiki build --target native --pipeline core` は同じ生成器からホスト向けのオブジェクトを出力し、キャッシュされた C99 開発ランタイムとリンクします（[ADR 0275](https://github.com/ks250206/shiki-lang/blob/main/specification/0275-cranelift-object-emission-and-dev-linking.md)、[Cranelift で開発用の実行ファイルを作る](#cranelift-で開発用の実行ファイルを作る)）。Playground の wasm ビルドには Cranelift を含めません。

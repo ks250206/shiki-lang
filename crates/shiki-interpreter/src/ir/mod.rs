@@ -17,7 +17,8 @@ pub mod seq;
 mod verify;
 pub use dump::{CORE_DUMP_HEADER, dump_core, ty as dump_ty};
 pub use lower::{
-    CONSOLE, lower_checked_to_core, lower_to_core, lower_to_hir, lower_to_hir_with_traits,
+    CONSOLE, Extensions, lower_checked_to_core, lower_checked_to_core_with, lower_to_core,
+    lower_to_hir, lower_to_hir_with, lower_to_hir_with_traits,
 };
 pub use mono::{
     MAX_INSTANCES, MAX_TYPE_DEPTH, MAX_TYPE_SIZE, lower_reachable, monomorphize, roots,

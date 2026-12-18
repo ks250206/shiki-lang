@@ -1,0 +1,6 @@
+fn f(x: Array[Int]) -> Int ensures result > 0 { x[0] }
+fn main() effects { Console } {
+  let a = [0]
+  defer { println(a) }
+  println(f(a))
+}

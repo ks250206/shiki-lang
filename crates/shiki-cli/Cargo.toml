@@ -55,6 +55,10 @@ name = "suite"
 path = "tests/suite.rs"
 
 [[test]]
+name = "jit"
+path = "tests/jit.rs"
+
+[[test]]
 name = "selfhost_lexer"
 path = "tests/selfhost_lexer.rs"
 
@@ -129,3 +133,7 @@ path = "tests/core_rust_wasi.rs"
 [[test]]
 name = "core_js"
 path = "tests/core_js.rs"
+
+[[test]]
+name = "native_object"
+path = "tests/native_object.rs"

@@ -14,6 +14,7 @@ Shiki は単一のソースコードから複数の実行環境へ出力でき�
 | :--- | :--- | :--- | :--- | :--- |
 | **インタプリタ (CLI)** | `shiki run`（既定） | 直接評価 VM | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | 全機能・全ホストエフェクト（`FileSystem`, `Network`, `Database`, `Environment`, `Process`, `Random`, `Serial`, `LLM`）に対応 |
 | **ネイティブ AOT** | `--target native` | 独立バイナリ | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | 純粋計算・組み込み純粋 Rust（線形代数・PRNG 等）は `rustc` 単体、Cargo ランタイム機能（`binary`/`pattern`/`calendar`/`exact`/`compress`/`plot`/`raster`/`safetensors`/`crypto`/`files`/`environment`/`entropy`）は `shiki runtime fetch` 利用 |
+| **Cranelift JIT** | `shiki run` / `shiki test` の `--target jit` | プロセス内の機械語 | Linux (`x86_64`), macOS (`arm64`), Windows (`x86_64`) | 複合値、ビュー、クロージャ、Console、属性なしテストを含む Core IR。範囲外は実行前に `SHK-B001`（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)） |
 | **WASM (WASI P1)** | `--target wasm` | 線形メモリ `.wasm` | Node.js 24+, Wasmtime など WASI Preview 1 ホスト | 純粋計算・ポータブル標準モジュール（`crypto` 系除く）・`Task`/`Channel`/`Clock`/`Random` に対応（`Fs`/`Env`/`Network` なし） |
 | **Wasm-GC** | ❌ 未対応 | — | — | 現時点で未実装。WebAssembly 実行には線形メモリの `--target wasm` または `--target component` / `--target browser` を使用 |
 | **JavaScript / TS** | `--target js` (`--bindings typescript`) | ES Modules (`.mjs` + `.d.ts`) | Node.js 24.2+, Deno, Bun, ブラウザ | 計算・`Json`/`Csv`/`Toml`/`Yaml`・`exact`・`regex`・`time`・`hash`・`crypto`・`Channel`/`Mutex`/`Semaphore`/`Atomic`・Node.js 基本 `Fs`/`Http.get`/`Cli.args` に対応 |
@@ -52,6 +53,10 @@ Epic #455 では各バックエンドを共有 Core IR 経路へ順次移行し�
 `SHIKI_PIPELINE=auto|core|legacy` でも指定でき、`--pipeline` が優先されます。`SHIKI_PIPELINE_TRACE=<path>` を設定すると、実際に動いた評価器・コード生成器の入口から 1 行の JSON（`target`、`requestedPipeline`、`actualRoute`、`reason`）がそのファイルへ追記されます。標準出力・標準エラー・`--format=json` の診断は変わりません。
 
 インタプリタは検証済み Core を Phase 0 VM で実行し（ADR 0263）、ネイティブ・WASI のコマンドは到達可能な Core 関数を Rust に変換し（ADR 0270）、JavaScript は検証済み Core から ES モジュール（TypeScript パッケージを含む）を生成します（ADR 0271）。4 ターゲットとも検査付き整数演算、ガード付き match、ジェネリック関数、クロージャー、ビュー、後始末に対応します。選択後に実行時エラーが起きても記録は `core` のままです。`F64` の比較など未対応のプログラムでは理由に `core_unsupported` を記録します。インタプリタでポリシーを指定した場合、auto は従来の評価器を使います。FFI バインディング（`--target js --bindings typescript` 以外の `--bindings`）、Component / Browser / WIT、および MIR は `--pipeline core` で `core_pipeline_not_wired` を返します。
+
+JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、スカラーの比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します。開発用バックエンドは `shiki build --target native --pipeline core` で選びます。範囲外のプログラムは Core IR から Rust への経路（ADR 0270）でビルドします。既定の native ビルドと `--release` は Rust/LLVM のままです。WASI も変わりません（[ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)）。
+
+`--target jit`（ADR 0274）は明示指定の Core IR 経路で、`target: "jit"` として `core` か `unsupported` を記録し、`--pipeline auto` でも旧経路へは戻りません。
 
 `shiki build <file> --target core-ir [-o FILE]` は、変換・検証した Core IR の正規ダンプ（ADR 0261）を、プログラムを実行せずにファイルまたは標準出力へ書き出します。範囲外のプログラムと `--bindings` との組み合わせは `SHK-B001` で終了し、`-o` のファイルは書きません。
 

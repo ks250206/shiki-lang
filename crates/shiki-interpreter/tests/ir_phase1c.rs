@@ -57,80 +57,7 @@ fn both(src: &str) -> (String, Option<Diagnostic>) {
     (printed, core)
 }
 
-const ALL: &str = "trait Score {
-  fn score(self: Self) -> Int
-}
-impl Score for Int { fn score(self: Self) -> Int { self * 2 } }
-
-fn weigh[T: Score](x: T, k: Int) -> Int { x.score() + k }
-
-fn sum(local xs: Slice[Int]) -> Int {
-  let mut i = 0
-  let mut t = 0
-  while i < xs.len() {
-    t = t + xs[i]
-    i = i + 1
-  }
-  t
-}
-
-fn find(xs: Array[Int], want: Int) -> Option[Int] {
-  for i in 0..<xs.len() {
-    if xs[i] == want { return Some(i) }
-  }
-  None
-}
-
-fn step(n: Int) -> Result[Int, Int] {
-  if n > 3 { Err(n) } else { Ok(n * 10) }
-}
-
-fn run(limit: Int) -> Result[Int, Int] effects { Console }
-  ensures match result { Ok(v) => v >= 0, Err(e) => e > 0 }
-{
-  let mut a = [1, 2, 3]
-  let mut b = [7, 8]
-  let mut s = \"x\"
-  let mut t = \"y\"
-  defer { println(a.len()) }
-  errdefer { println(s) }
-  let add = fn(x: Int) -> Int { x + limit }
-  let mut n = 0
-  while n < limit {
-    // Swap two arrays and two strings across the loop backedge.
-    let tmp = a
-    a = b
-    b = tmp
-    let u = s
-    s = t
-    t = u
-    n = n + 1
-  }
-  a[0] = add(a[0])
-  let k = weigh(a[0], n)
-  let got = step(n)?
-  match find(a, 2) {
-    Some(i) if i > 0 => println(i),
-    Some(_) => println(\"first\"),
-    None => println(s + t),
-  }
-  println(find(b, 8))
-  println(t.as_view())
-  println(sum(a.as_slice()))
-  Ok(got + k)
-}
-
-fn main() effects { Console } {
-  match run(2) {
-    Ok(v) => println(v),
-    Err(e) => println(e),
-  }
-  match run(5) {
-    Ok(v) => println(v),
-    Err(e) => println(e),
-  }
-}
-";
+const ALL: &str = include_str!("native_cases/all.shiki");
 
 #[test]
 fn every_phase_1c_feature_in_one_program_matches_the_evaluator() {
@@ -149,21 +76,7 @@ fn every_phase_1c_feature_in_one_program_matches_the_evaluator() {
 /// the array as it was. The later in-place `push` is the last use of the
 /// updated array, which the cleanups' handler there does not read; see
 /// `core_ir`'s liveness tests for a handler that does.
-const TRAPPED_UPDATE: &str = "fn poke(i: Int) -> Int effects { Console } {
-  let mut a = [1, 2, 3]
-  let label = \"a\"
-  defer { println(label) }
-  defer { println(a) }
-  a[i] = 9
-  a = a.push(4)
-  a.len()
-}
-
-fn main() effects { Console } {
-  println(poke(1))
-  println(poke(7))
-}
-";
+const TRAPPED_UPDATE: &str = include_str!("native_cases/trapped_update.shiki");
 
 #[test]
 fn a_cleanup_reads_an_array_after_its_update_traps() {
@@ -178,45 +91,7 @@ fn a_cleanup_reads_an_array_after_its_update_traps() {
 
 /// Block parameters of every value-register type swapped in one parallel
 /// copy across a backedge: arrays, strings, views and ADT values.
-const SWAPS: &str = "struct P { x: Int, y: Int }
-
-fn spin(n: Int) -> Int effects { Console } {
-  let mut a = [1]
-  let mut b = [2, 2]
-  let mut s = \"s\"
-  let mut t = \"tt\"
-  let mut p = P { x: 1, y: 2 }
-  let mut q = P { x: 3, y: 4 }
-  let mut o: Option[Int] = Some(1)
-  let mut r: Option[Int] = None
-  let mut i = 0
-  while i < n {
-    let x = a
-    a = b
-    b = x
-    let y = s
-    s = t
-    t = y
-    let z = p
-    p = q
-    q = z
-    let w = o
-    o = r
-    r = w
-    i = i + 1
-  }
-  println(a)
-  println(s)
-  println(p.x)
-  println(o)
-  a.len() + t.len() + q.y
-}
-
-fn main() effects { Console } {
-  println(spin(3))
-  println(spin(4))
-}
-";
+const SWAPS: &str = include_str!("native_cases/swaps.shiki");
 
 #[test]
 fn value_registers_of_every_type_swap_across_a_backedge() {

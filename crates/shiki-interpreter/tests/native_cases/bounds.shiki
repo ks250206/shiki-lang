@@ -1,0 +1,6 @@
+fn main() effects { Console } {
+  let text = "漢🦀字"
+  let v = text.view(1, 3)
+  defer { println(v) }
+  println(v.view(0, 3))
+}

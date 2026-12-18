@@ -129,6 +129,7 @@ impl Builder<'_, '_> {
         };
         let mut child = Builder {
             checked: self.checked,
+            extensions: self.extensions,
             ids: self.ids,
             headers: self.headers,
             traits: self.traits,

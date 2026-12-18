@@ -113,7 +113,9 @@ fn assigned(e: &Expr, out: &mut BTreeSet<LocalId>) {
                         out.insert(*id);
                         assigned(x, out);
                     }
-                    S::Let(_, x) | S::Eval(x) | S::Defer(x) | S::ErrDefer(x) => assigned(x, out),
+                    S::Let(_, x) | S::Eval(x) | S::Defer(x) | S::ErrDefer(x) | S::Assert(x) => {
+                        assigned(x, out)
+                    }
                 }
             }
             assigned(tail, out);
@@ -623,6 +625,9 @@ impl<'a> Builder<'a> {
         }
         if self.expr(body)?.is_some() {
             let args = self.carried_args(&carried);
+            // Native cancellation polls can trap even in an otherwise
+            // infallible loop body. Attach the handler for the next iteration.
+            self.protect(body.span)?;
             self.finish(body.span, Exit::Jump(edge(header, args)));
         }
         self.leave_loop(header_values)
@@ -780,6 +785,10 @@ impl<'a> Builder<'a> {
         if self.current.is_some() {
             let next = self.next_of(k);
             let args = self.carried_args(&self.loops[k].carried.clone());
+            // The iteration-local cleanups have already run.
+            let inner = self.frames.split_off(self.loops[k].depth);
+            self.protect(span)?;
+            self.frames.extend(inner);
             self.finish(span, Exit::Jump(edge(next, args)));
         }
         Ok(None)

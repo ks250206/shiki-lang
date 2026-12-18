@@ -101,6 +101,25 @@ def build(target):
     return executables[0], dependencies
 
 
+LLVM_EXCEPTION = "Apache-2.0 WITH LLVM-exception"
+LLVM_EXCEPTION_TEXT = """--- LLVM Exceptions to the Apache 2.0 License ----
+
+As an exception, if, as a result of your compiling your source code, portions
+of this Software are embedded into an Object form of such source code, you
+may redistribute such embedded portions in such Object form without complying
+with the conditions of Sections 4(a), 4(b) and 4(d) of the License.
+
+In addition, if you combine or link compiled forms of this Software with
+software that is licensed under the GPLv2 ("Combined Software") and if a
+court of competent jurisdiction determines that the patent provision (Section
+3), the indemnity provision (Section 9) or other Section of the License
+conflicts with the conditions of the GPLv2, you may retroactively and
+prospectively choose to deem waived or otherwise exclude such Section(s) of
+the License, but only in their entirety and only with respect to the Combined
+Software.
+"""
+
+
 def notices(dependencies):
     rust = Path(run("rustc", "--print", "sysroot").strip()) / "share/doc/rust"
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
@@ -118,9 +137,13 @@ def notices(dependencies):
                        if p.is_file() and p.name.upper().startswith(("LICENSE", "NOTICE", "COPYING")))
         if not paths:
             # Some crates declare Apache-2.0 in Cargo.toml but omit the text from the crate.
-            require("Apache-2.0" in dep["license"].replace("/", " OR ").split(" OR "),
-                    f"missing license text for {name}")
-            texts.append(f"{dep['repository']}\nDistributed under Apache-2.0, see Apache-2.0.txt.\n")
+            choices = [c.strip() for c in dep["license"].replace("/", " OR ").split(" OR ")]
+            if "Apache-2.0" in choices:
+                texts.append(f"{dep['repository']}\nDistributed under Apache-2.0, see Apache-2.0.txt.\n")
+            else:
+                require(LLVM_EXCEPTION in choices, f"missing license text for {name}")
+                texts.append(f"{dep['repository']}\nDistributed under {LLVM_EXCEPTION}, "
+                             f"see Apache-2.0.txt and the exception below.\n\n{LLVM_EXCEPTION_TEXT}")
         for path in paths:
             texts.append(path.read_text(encoding="utf-8"))
     require(inventory, "empty dependency list")

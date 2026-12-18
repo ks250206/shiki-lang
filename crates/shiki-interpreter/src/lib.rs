@@ -18,6 +18,9 @@ mod host;
 pub mod ir;
 pub use ir::Unsupported;
 pub mod kernel;
+pub mod native_abi;
+#[cfg(not(target_family = "wasm"))]
+pub mod native_codegen;
 mod schema;
 mod testing;
 #[cfg(not(target_family = "wasm"))]

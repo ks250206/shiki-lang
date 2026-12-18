@@ -32,6 +32,21 @@ shiki build lib.shiki --target component -o comp.component.wasm
 shiki build app.shiki --target mir -o app.mir
 ```
 
+## Build a development executable with Cranelift
+
+```sh
+shiki build app.shiki --target native --pipeline core -o app
+shiki build app.shiki --target native --pipeline core -o app.o
+```
+
+The shared JIT and development object generator supports checked Int arithmetic, scalar comparisons and assertions, records, enums, guarded matches, closures, dynamic calls, arrays, strings, views, contracts, `?`, `defer`, `errdefer` and Console output within Core IR. ([ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)) A program outside that range is built through the Core IR to Rust path below instead, and stops with SHK-B001 only when that path cannot take it either. An `.o` or `.obj` output always needs Cranelift. An output ending in `.o` or `.obj` skips linking. Artifacts contain diagnostic file paths. Pass `--format=json` to the executable for JSON diagnostics.
+
+The first build compiles the bundled C99 runtime. Subsequent builds reuse its object. Neither needs rustc or Cargo. Linux requires cc (GCC or Clang), a linker and libc development files. Install Xcode Command Line Tools on macOS. Windows requires clang.exe, MSVC link.exe, the CRT and Windows SDK. Set `CC` to the driver executable and `SHIKI_CACHE_DIR` to an absolute cache path to override the defaults.
+
+On an Apple M4 Max running macOS 27.2.1, 25 builds per condition of a small example took a median of 99.5 ms (p95 163.0 ms) with an empty runtime cache and 64.1 ms (p95 123.3 ms) with reuse, including CLI startup and linking. See [ADR 0275](https://github.com/ks250206/shiki-lang/blob/main/specification/0275-cranelift-object-emission-and-dev-linking.md) for reproduction steps.
+
+Default native builds and `--target native --release` retain the Rust/LLVM path. Combining `--release` with `--pipeline core` is unsupported. WASI builds are unchanged.
+
 ## Portable Standard Library Dependencies (`shiki runtime fetch`)
 
 Pure core Shiki compiles with `rustc` alone. Programs using portable runtime crates (images, `std.time`, TOML/YAML, `std.regex`, `std.crypto`, `std.compress`, `std.plot`, `std.parquet`, or native `Fs`/`Env`) fetch locked build dependencies once:
@@ -77,7 +92,13 @@ A program on the full runtime path links a runtime library that is compiled once
 - There is one library per target and set of Cargo dependencies the program uses (files, OS randomness, environment variables, TOML, YAML, regular expressions, ...). A library without Cargo dependencies is about 16 MB and takes about 20 seconds to build the first time. Cargo builds a library with dependencies from those of `shiki runtime fetch` and keeps their libraries too (about 30 seconds and 64 MB for files, binary data and regular expressions) ([ADR 0230](https://github.com/ks250206/shiki-lang/blob/main/specification/0230-runtime-libraries-for-cargo-features.md)). Libraries are rebuilt when Shiki, `rustc` or `cargo` changes, and the 8 most recent are kept. Builds running at the same time do not wait for one and build the usual way.
 - A native program that links a library skips an unchanged build like one built by `rustc` alone. `--target mir` and foreign-language bindings build the usual way.
 - Builds that link no library (programs on the direct path, `--target mir`, or before a library can be used) and use Cargo dependencies reuse a shared Cargo target directory under `cargo-v1` in the same cache directory (keeping up to 4 entries, which can be several hundred MB each), so third-party dependencies are compiled once per toolchain and target.
-- `runtime-v1` and `cargo-v1` are the only compiled artifacts read from the cache. On Unix they are used only when their directory chain is owned by the current user and not writable by others (created `0700`); on Windows the per-user permissions of `%LOCALAPPDATA%` apply. `runtime-v1` also verifies the SHA-256 of the library, and that of each Cargo dependency's library, saved when it was built, and links verified copies; `cargo-v1` builds under an exclusive lock and copies the finished binary out before releasing the lock (without per-rlib hashing).
-- When a check fails, the build still succeeds in an isolated temporary directory. The hash detects damaged files; neither cache protects against another process running as the same user. Do not point `SHIKI_BUILD_CACHE` at a shared directory, and set `SHIKI_BUILD_CACHE=off` to disable both caches.
+- `runtime-v1`, `cargo-v1`, and `dev-rt-v1` (which stores the C99 development runtime object for Cranelift builds) are the only compiled artifacts read from the cache. On Unix they are used only when their directory chain is owned by the current user and not writable by others (created `0700`); on Windows the per-user permissions of `%LOCALAPPDATA%` apply. `runtime-v1` also verifies the SHA-256 of the library, and that of each Cargo dependency's library, saved when it was built, and links verified copies; `dev-rt-v1` likewise verifies the saved SHA-256 of `runtime.o` and links a verified copy; `cargo-v1` builds under an exclusive lock and copies the finished binary out before releasing the lock (without per-rlib hashing).
+- When a check fails, the build still succeeds in an isolated temporary directory, and damaged `runtime-v1` or `dev-rt-v1` entries are rebuilt. The hash detects damaged files; none of these caches protects against another process running as the same user. Do not point `SHIKI_BUILD_CACHE` or `SHIKI_CACHE_DIR` at a shared directory, and set `SHIKI_BUILD_CACHE=off` to disable `runtime-v1` and `cargo-v1`.
 
 See the full [Target & Environment Support Matrix](../../reference/targets/) for all 107 standard modules.
+
+## Native ABI under development
+
+The Cranelift JIT and object backends share a Native pass that assigns layouts and cleanup steps after Core IR verification. The caller keeps borrowed arguments alive. The callee takes responsibility for transferred arguments even on failure. Current build commands and execution paths are unchanged. Run `cargo test -p shiki-interpreter --test native_abi` from the repository root to check the sharing and early failure examples in [ADR 0272](https://github.com/ks250206/shiki-lang/blob/main/specification/0272-native-abi-and-ownership-conventions.md).
+
+The shared generator in [ADR 0273](https://github.com/ks250206/shiki-lang/blob/main/specification/0273-shared-cranelift-clif-generator.md) originally translated functions over Int, Bool and Unit to Cranelift IR (CLIF). Run `cargo test -p shiki-interpreter --test native_clif` on the host to check JIT results and error locations alongside object symbols and relocations for the same programs. `shiki run --target jit` and `shiki test --target jit` compile with this generator in-process and run the result ([ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md), [CLI reference](../../reference/cli/#cranelift-jit)). `shiki build --target native --pipeline core` emits a host object with the same generator and links it against the cached C99 development runtime ([ADR 0275](https://github.com/ks250206/shiki-lang/blob/main/specification/0275-cranelift-object-emission-and-dev-linking.md), [Build a development executable with Cranelift](#build-a-development-executable-with-cranelift)). Playground wasm builds exclude Cranelift.
