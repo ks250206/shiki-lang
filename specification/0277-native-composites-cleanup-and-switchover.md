@@ -8,6 +8,9 @@ JIT は `shiki run/test --target jit`、開発用 Object は
 `shiki build --target native --pipeline core` で明示的に選ぶ。
 既定の run はインタプリタ、native の auto と release は Rust/LLVM のままとする。
 WASI の経路も維持する。対応外の明示指定では実行前に SHK-B001 を返す。
+`--pipeline core` の native ビルドで Cranelift が受け付けないプログラムは、
+ADR 0270 の Core IR から Rust への経路へ渡し、そこでも対応外なら SHK-B001 とする。
+`.o` / `.obj` の出力は Cranelift だけが書く。
 
 Phase 1c の検査付き整数演算、スカラー比較、構造体・列挙型、ガード付き match、
 クロージャ、dyn、配列・文字列・ビュー、Console、契約、比較を含む assert、

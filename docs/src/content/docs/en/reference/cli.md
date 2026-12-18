@@ -64,7 +64,7 @@ shiki test app.shiki --target jit --format json
 
 If any construct is outside the subset (F64, tensors, async, OS effects, `@test(...)` and so on), nothing runs, not even the supported tests: the first one is reported as `SHK-B001`, and there is no fallback to the interpreter. `--pipeline legacy`, `--coverage-lcov`, `--watch`, `--policy`, `--stdin`, program arguments after `--` and `shiki build --target jit` are rejected.
 
-Use `shiki build --target native --pipeline core` for this development backend. Default native builds and `--release` keep Rust/LLVM. WASI is unchanged. ([ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md))
+Use `shiki build --target native --pipeline core` for this development backend; a program outside its range is built through the Core IR to Rust path (ADR 0270) instead. Default native builds and `--release` keep Rust/LLVM. WASI is unchanged. ([ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md))
 
 With `SHIKI_JIT_TIMINGS=FILE`, each run appends one JSON line with the time spent loading and type checking (`frontendUs`), lowering and verifying Core IR (`lowerUs`), compiling with Cranelift (`codegenUs`), in the first execution (`executionUs`) and since the process started (`processUs`). With `SHIKI_JIT_ITERATIONS=N`, `run` also calls the same compiled `main` N more times and records the per-iteration median and p95. `python3 -B scripts/bench_jit.py` measures fresh processes and summarizes medians and p95s.
 

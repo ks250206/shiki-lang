@@ -54,7 +54,7 @@ Epic #455 では各バックエンドを共有 Core IR 経路へ順次移行し�
 
 インタプリタは検証済み Core を Phase 0 VM で実行し（ADR 0263）、ネイティブ・WASI のコマンドは到達可能な Core 関数を Rust に変換し（ADR 0270）、JavaScript は検証済み Core から ES モジュール（TypeScript パッケージを含む）を生成します（ADR 0271）。4 ターゲットとも検査付き整数演算、ガード付き match、ジェネリック関数、クロージャー、ビュー、後始末に対応します。選択後に実行時エラーが起きても記録は `core` のままです。`F64` の比較など未対応のプログラムでは理由に `core_unsupported` を記録します。インタプリタでポリシーを指定した場合、auto は従来の評価器を使います。FFI バインディング（`--target js --bindings typescript` 以外の `--bindings`）、Component / Browser / WIT、および MIR は `--pipeline core` で `core_pipeline_not_wired` を返します。
 
-JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、スカラーの比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します。開発用バックエンドは `shiki build --target native --pipeline core` で選びます。既定の native ビルドと `--release` は Rust/LLVM のままです。WASI も変わりません（[ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)）。
+JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、スカラーの比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します。開発用バックエンドは `shiki build --target native --pipeline core` で選びます。範囲外のプログラムは Core IR から Rust への経路（ADR 0270）でビルドします。既定の native ビルドと `--release` は Rust/LLVM のままです。WASI も変わりません（[ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)）。
 
 `--target jit`（ADR 0274）は明示指定の Core IR 経路で、`target: "jit"` として `core` か `unsupported` を記録し、`--pipeline auto` でも旧経路へは戻りません。
 

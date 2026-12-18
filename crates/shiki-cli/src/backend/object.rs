@@ -133,12 +133,15 @@ pub fn build(
     output_name: impl FnOnce() -> Fallible<PathBuf>,
     output: Option<&str>,
     json: bool,
-) -> Fallible<()> {
-    let bytes = native_codegen::object(checked, |frames, sites| table(sources, frames, sites))
-        .map_err(|e| match e {
-            Error::Unsupported(u) => pipeline::native_unsupported(u.span, u.feature),
-            _ => err(format!("native object: {e:?}")),
-        })?;
+) -> Fallible<Result<(), shiki_interpreter::Unsupported>> {
+    // A program Cranelift cannot compile is returned to the caller before
+    // anything is recorded or written, so the Core IR to Rust path can take it.
+    let bytes = match native_codegen::object(checked, |frames, sites| table(sources, frames, sites))
+    {
+        Ok(bytes) => bytes,
+        Err(Error::Unsupported(u)) => return Ok(Err(u)),
+        Err(e) => return Err(err(format!("native object: {e:?}"))),
+    };
     pipeline::enter_object();
     let input = output_name()?;
     let path = output.map_or_else(
@@ -174,7 +177,7 @@ pub fn build(
     } else {
         println!("{}", path.display());
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

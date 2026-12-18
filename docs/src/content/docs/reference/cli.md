@@ -117,7 +117,7 @@ shiki test app.shiki --target jit --format json
 
 範囲外の構文（F64、テンソル、非同期処理、OS 効果、`@test(...)` など）が 1 つでもあれば、どのテストも実行せずに最初の位置を `SHK-B001` で示します。インタプリタへは戻りません。`--pipeline legacy`、`--coverage-lcov`、`--watch`、`--policy`、`--stdin`、`--` 以降の引数、`shiki build --target jit` は使えません。
 
-開発用バックエンドは `shiki build --target native --pipeline core` で選びます。既定の native ビルドと `--release` は Rust/LLVM のままです。WASI も変わりません（[ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)）。
+開発用バックエンドは `shiki build --target native --pipeline core` で選びます。範囲外のプログラムは Core IR から Rust への経路（ADR 0270）でビルドします。既定の native ビルドと `--release` は Rust/LLVM のままです。WASI も変わりません（[ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)）。
 
 `SHIKI_JIT_TIMINGS=FILE` を設定すると、実行ごとに読み込みと型検査（`frontendUs`）、Core IR への変換と検証（`lowerUs`）、Cranelift のコンパイル（`codegenUs`）、1 回目の実行（`executionUs`）、プロセス開始からの時間（`processUs`）を 1 行の JSON で追記します。`SHIKI_JIT_ITERATIONS=N` を加えると、`run` は同じコードで `main` をさらに N 回実行し、1 回あたりの中央値と p95 を記録します。`python3 -B scripts/bench_jit.py` は毎回新しいプロセスで計測し、中央値と p95 をまとめます。
 

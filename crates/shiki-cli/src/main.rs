@@ -2400,11 +2400,26 @@ fn execute(
                     "--release, --explain or policy",
                 ));
             }
-            backend::object::build(&checked, sources, output_name, output, json)
-                .map_err(located)?;
-            return Ok(ExitCode::SUCCESS);
+            // Cranelift first (ADR 0275, ADR 0277); a program it cannot
+            // compile goes on to the Core IR to Rust path below (ADR 0270),
+            // except an object-only output, which only Cranelift writes.
+            match backend::object::build(&checked, sources, output_name, output, json)
+                .map_err(located)?
+            {
+                Ok(()) => return Ok(ExitCode::SUCCESS),
+                Err(u)
+                    if output.is_some_and(|o| {
+                        Path::new(o)
+                            .extension()
+                            .is_some_and(|e| e == "o" || e == "obj")
+                    }) =>
+                {
+                    return Err(pipeline::native_unsupported(u.span, u.feature));
+                }
+                Err(_) => {}
+            }
         }
-                let legacy_bindings = bindings
+        let legacy_bindings = bindings
             .is_some_and(|b| !(cmd == "build" && target == Some("js") && b == "typescript"));
         if let Err(d) = pipeline::gate(cmd, routed, legacy_bindings) {
             let (path, source) = &sources[0];
