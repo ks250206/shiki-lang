@@ -374,6 +374,8 @@ fn js_narrow_array_compound_assign_417() {
     fs::write(
         &src,
         r#"
+struct Boxed { d: Array[Quantity[F64, Meter]] }
+
 fn main() effects { Console } {
   let mut a: Array[F16] = [1.0f16]
   a[0] += 0.0001f16
@@ -390,6 +392,10 @@ fn main() effects { Console } {
   let mut m: Array[Array[F16]] = [[1.0f16]]
   m[0][0] += 0.0001f16
   println(m[0][0].to_f64().to_string())
+
+  let mut bx = Boxed { d: [Quantity[F64, Meter](4.0)] }
+  bx.d *= Quantity[F64, One](5.0)
+  println(bx.d)
 }
 "#,
     )

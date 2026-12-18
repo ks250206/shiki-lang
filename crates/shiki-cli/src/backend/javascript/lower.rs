@@ -2065,18 +2065,17 @@ impl Lower<'_> {
                 } else if float {
                     rhs = self.temp(n.span, format!("canonF64({old} {} {rhs})", &op[..1]));
                 } else if op != "=" {
-                    let root = self.checked.type_at(n.span);
-                    let target = if index.is_some() {
-                        match root {
-                            Some(Ty::Array(item) | Ty::Sized(item, _)) => Some(item.as_ref()),
-                            _ => None,
-                        }
-                    } else {
-                        root
-                    };
-                    let container = matches!(target, Some(Ty::Array(_) | Ty::Sized(..)));
+                    let root = self
+                        .checked
+                        .definition(n.span)
+                        .and_then(|d| self.checked.type_at(d))
+                        .or_else(|| self.checked.type_at(n.span));
+                    let target = self
+                        .place_type(root, path)
+                        .or_else(|| self.checked.type_at(n.span).cloned());
+                    let container = matches!(target.as_ref(), Some(Ty::Array(_) | Ty::Sized(..)));
                     let ty = if container {
-                        target
+                        target.as_ref()
                     } else {
                         self.checked.type_at(e.span)
                     };
@@ -2134,7 +2133,14 @@ impl Lower<'_> {
                     (op != "=").then(|| self.temp(n.span, format!("readPlace({id}, {place})")));
                 let mut rhs = self.expr(e)?;
                 if let Some(old) = old {
-                    let target = self.place_type(self.checked.type_at(n.span), path);
+                    let root = self
+                        .checked
+                        .definition(n.span)
+                        .and_then(|d| self.checked.type_at(d))
+                        .or_else(|| self.checked.type_at(n.span));
+                    let target = self
+                        .place_type(root, path)
+                        .or_else(|| self.checked.type_at(n.span).cloned());
                     let container = matches!(target.as_ref(), Some(Ty::Array(_) | Ty::Sized(..)));
                     let ty = if container {
                         target.as_ref()
@@ -3339,7 +3345,11 @@ impl Lower<'_> {
             match step {
                 Place::Index(_) => {
                     cur = match cur {
-                        Ty::Array(item) | Ty::Sized(item, _) => *item,
+                        Ty::Array(item) | Ty::Soa(item) | Ty::EnumMap(_, item) => *item,
+                        Ty::Sized(item, dims) if dims.len() > 1 => {
+                            Ty::Sized(item, dims[1..].to_vec())
+                        }
+                        Ty::Sized(item, _) => *item,
                         _ => return None,
                     };
                 }
