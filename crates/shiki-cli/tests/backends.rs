@@ -65,7 +65,29 @@ fn standard_library_limits_point_at_the_callers_code() {
 
 #[test]
 #[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
-fn differential_execution() {
+fn differential_execution_0() {
+    differential_execution_shard(0, 4);
+}
+
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn differential_execution_1() {
+    differential_execution_shard(1, 4);
+}
+
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn differential_execution_2() {
+    differential_execution_shard(2, 4);
+}
+
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn differential_execution_3() {
+    differential_execution_shard(3, 4);
+}
+
+fn differential_execution_shard(shard: usize, shards: usize) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = tempdir().unwrap();
     let fixture = dir.path().join("trap.shiki");
@@ -151,8 +173,17 @@ fn differential_execution() {
             );
         }
     };
-    check_case(&cases[0]);
-    let next = std::sync::atomic::AtomicUsize::new(1);
+    if shard == 0 {
+        check_case(&cases[0]);
+    }
+    let slice: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(i, _)| i % shards == shard)
+        .map(|(_, p)| p.clone())
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
     let workers = std::thread::available_parallelism()
         .map_or(2, |n| n.get())
         .clamp(1, 4);
@@ -161,7 +192,7 @@ fn differential_execution() {
             scope.spawn(|| {
                 loop {
                     let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(path) = cases.get(index) else {
+                    let Some(path) = slice.get(index) else {
                         break;
                     };
                     check_case(path);
@@ -169,22 +200,24 @@ fn differential_execution() {
             });
         }
     });
-    for target in ["wasm", "native", "mir"] {
-        let output = dir.path().join(target);
-        let r = cli(&[
-            "build",
-            cases[0].to_str().unwrap(),
-            "--target",
-            target,
-            "-o",
-            output.to_str().unwrap(),
-        ]);
-        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
-        let data = fs::read(&output).unwrap();
-        match target {
-            "wasm" => assert!(data.starts_with(b"\0asm")),
-            "native" => assert!(Command::new(output).output().unwrap().status.success()),
-            _ => assert!(String::from_utf8(data).unwrap().contains("fn dispatch(")),
+    if shard == 0 {
+        for target in ["wasm", "native", "mir"] {
+            let output = dir.path().join(target);
+            let r = cli(&[
+                "build",
+                cases[0].to_str().unwrap(),
+                "--target",
+                target,
+                "-o",
+                output.to_str().unwrap(),
+            ]);
+            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+            let data = fs::read(&output).unwrap();
+            match target {
+                "wasm" => assert!(data.starts_with(b"\0asm")),
+                "native" => assert!(Command::new(output).output().unwrap().status.success()),
+                _ => assert!(String::from_utf8(data).unwrap().contains("fn dispatch(")),
+            }
         }
     }
 }
