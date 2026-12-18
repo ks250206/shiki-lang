@@ -1954,7 +1954,9 @@ impl Value {
             ("-", Self::Lit(Fixed(n))) => {
                 Fixed(Box::new(n.checked_neg().ok_or_else(|| overflow(span))?))
             }
-            ("-", Self::Lit(Narrow(dt, n))) => Narrow(dt, -n),
+            ("-", Self::Lit(Narrow(dt, n))) => {
+                Narrow(dt, f64::from_bits(n.to_bits() ^ (1u64 << 63)))
+            }
             ("-", Self::Record(name, fields, depth)) if exact_kind(&name).is_some() => {
                 let mut fields = (*fields).clone();
                 // A number kept in binary flips its own sign (ADR 0245).
@@ -1979,7 +1981,7 @@ impl Value {
                 fields.insert("canonical".into(), Self::Lit(String(text)));
                 return Ok(Self::Record(name, fields.into(), depth));
             }
-            ("-", Self::Lit(Float(n))) => Float(-n),
+            ("-", Self::Lit(Float(n))) => Float(f64::from_bits(n.to_bits() ^ (1u64 << 63))),
             ("!", Self::Lit(Bool(b))) => Bool(!b),
             ("~", Self::Lit(Int(n))) => Int(!n),
             ("~", Self::Lit(Fixed(n))) => Fixed(Box::new(!*n)),
@@ -2093,7 +2095,13 @@ impl Value {
                     "%" => a % b,
                     _ => unreachable!("checked float operator"),
                 };
-                Narrow(dt, dt.round(result))
+                let rounded = dt.round(result);
+                let rounded = if rounded.is_nan() {
+                    f64::from_bits(0x7ff8_0000_0000_0000)
+                } else {
+                    rounded
+                };
+                Narrow(dt, rounded)
             }
             (Lit(Int(a)), Lit(Int(b))) => {
                 let result = match op {

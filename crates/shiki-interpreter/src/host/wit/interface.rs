@@ -56,10 +56,34 @@ fn ident(name: &str) -> String {
 fn record_name(name: &str) -> String {
     let mut out = String::new();
     for word in name.split('-') {
+        if word.is_empty() {
+            continue;
+        }
         out.push(word.as_bytes()[0].to_ascii_uppercase() as char);
         out.push_str(&word[1..].to_ascii_lowercase());
     }
-    out
+    if crate::PRELUDE_TYPES.contains(&out.as_str())
+        || shiki_syntax::RESERVED.contains(&out.as_str())
+        || matches!(out.as_str(), "Self" | "Wit")
+    {
+        format!("Wit{out}")
+    } else {
+        out
+    }
+}
+
+fn unique_ident(base: String, used: &mut std::collections::HashSet<String>) -> String {
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{base}_{n}");
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        n += 1;
+    }
 }
 
 fn align(size: usize, alignment: usize) -> usize {
@@ -91,16 +115,25 @@ impl Builder<'_> {
         fields: impl Iterator<Item = (&'a str, &'a Type)>,
         depth: usize,
     ) -> Result<(Vec<Field>, (usize, usize))> {
+        let items: Vec<(&'a str, &'a Type)> = fields.collect();
+        let bases: Vec<String> = items.iter().map(|(key, _)| ident(key)).collect();
+        // Reserve every exact sanitized name first so colliding names (e.g. `x`, `X`, `x-2`)
+        // keep the literal `x_2` intact and suffix the collision instead (#430).
+        let mut reserved: std::collections::HashSet<String> = bases.iter().cloned().collect();
+        let mut seen = std::collections::HashSet::new();
         let (mut fields_out, mut size, mut alignment) = (Vec::new(), 0, 1);
-        for (key, ty) in fields {
+        for ((_, ty), base) in items.into_iter().zip(bases) {
             let ty = self.layout(ty, depth + 1)?;
             let offset = align(size, ty.align);
             size = offset + ty.size;
             alignment = alignment.max(ty.align);
-            let name = ident(key);
-            if fields_out.iter().any(|f: &Field| f.name == name) {
-                return Err("colliding WIT field or parameter names".into());
-            }
+            let name = if seen.insert(base.clone()) {
+                base
+            } else {
+                let disambiguated = unique_ident(base, &mut reserved);
+                seen.insert(disambiguated.clone());
+                disambiguated
+            };
             fields_out.push(Field { name, offset, ty });
         }
         Ok((fields_out, (align(size, alignment), alignment)))
@@ -227,8 +260,18 @@ impl Interface {
         for record in self.records.values() {
             out.push_str(record);
         }
-        for f in &self.functions {
-            let name = ident(&f.name);
+        let fn_bases: Vec<String> = self.functions.iter().map(|f| ident(&f.name)).collect();
+        let mut reserved_fns: std::collections::HashSet<String> =
+            fn_bases.iter().cloned().collect();
+        let mut seen_fns = std::collections::HashSet::new();
+        for (f, base) in self.functions.iter().zip(fn_bases) {
+            let name = if seen_fns.insert(base.clone()) {
+                base
+            } else {
+                let disambiguated = unique_ident(base, &mut reserved_fns);
+                seen_fns.insert(disambiguated.clone());
+                disambiguated
+            };
             let params = f
                 .params
                 .iter()

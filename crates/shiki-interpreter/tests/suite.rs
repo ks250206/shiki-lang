@@ -118,6 +118,8 @@ mod quick_wins_batch1;
 mod quick_wins_batch2;
 #[path = "quick_wins_batch3.rs"]
 mod quick_wins_batch3;
+#[path = "quick_wins_batch4.rs"]
+mod quick_wins_batch4;
 #[path = "random.rs"]
 mod random;
 #[path = "runtime_library.rs"]

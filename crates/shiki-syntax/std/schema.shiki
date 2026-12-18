@@ -80,16 +80,26 @@ fn as_number(v: serde.Value) -> Option[F64] {
   }
 }
 
-// Compare two JSON numbers: -1, 0 or 1. Two integers compare exactly, since
-// F64 cannot tell 2^53 from 2^53 + 1.
+// Exact comparison between Int (i64) and F64 without 2^53 rounding loss (#340).
+fn compare_int_float(i: Int, f: F64) -> Int {
+  if f.is_nan() { return 0 }
+  if f < -9223372036854775808.0 { return 1 }
+  if f >= 9223372036854775808.0 { return -1 }
+  let fl = f.floor()
+  let fi = fl.to_int().unwrap()
+  if i < fi { return -1 }
+  if i > fi { return 1 }
+  if f == fl { 0 } else { -1 }
+}
+
+// Compare two JSON numbers: -1, 0 or 1, exact even beyond 2^53 (#340).
 fn compare_numbers(a: serde.Value, b: serde.Value) -> Option[Int] {
   match (a, b) {
     (serde.Int(x), serde.Int(y)) => Some(if x < y { -1 } else if x > y { 1 } else { 0 }),
-    _ => {
-      let x = as_number(a)?
-      let y = as_number(b)?
-      Some(if x < y { -1 } else if x > y { 1 } else { 0 })
-    },
+    (serde.Int(x), serde.Float(y)) => Some(compare_int_float(x, y)),
+    (serde.Float(x), serde.Int(y)) => Some(-compare_int_float(y, x)),
+    (serde.Float(x), serde.Float(y)) => Some(if x < y { -1 } else if x > y { 1 } else { 0 }),
+    _ => None,
   }
 }
 
@@ -107,8 +117,8 @@ fn values_equal(a: serde.Value, b: serde.Value, depth: Int) -> Result[Bool, Stri
     (serde.Bool(x), serde.Bool(y)) => Ok(x == y),
     (serde.Int(x), serde.Int(y)) => Ok(x == y),
     (serde.Float(x), serde.Float(y)) => Ok(x == y),
-    (serde.Int(x), serde.Float(y)) => Ok(x.to_f64() == y),
-    (serde.Float(x), serde.Int(y)) => Ok(x == y.to_f64()),
+    (serde.Int(x), serde.Float(y)) => Ok(!y.is_nan() && compare_int_float(x, y) == 0),
+    (serde.Float(x), serde.Int(y)) => Ok(!x.is_nan() && compare_int_float(y, x) == 0),
     (serde.Text(x), serde.Text(y)) => Ok(x == y),
     (serde.List(xs), serde.List(ys)) => {
       if xs.len() != ys.len() { return Ok(false) }
@@ -344,6 +354,88 @@ fn validate_at(schema: serde.Value, instance: serde.Value, path: String, depth: 
       }
     }
     Some(_) => return Err("enum must be an array"),
+    None => (),
+  }
+
+  // Validate schema keyword types upfront regardless of instance type (#340).
+  match kw_min_length { Some(v) => { let _ = as_nonneg_int(v, "minLength")? }, None => () }
+  match kw_max_length { Some(v) => { let _ = as_nonneg_int(v, "maxLength")? }, None => () }
+  match kw_minimum {
+    Some(v) => {
+      let n = as_number(v).ok_or("minimum must be a number")?
+      if n.is_nan() { return Err("minimum must be a finite number") }
+    }
+    None => (),
+  }
+  match kw_maximum {
+    Some(v) => {
+      let n = as_number(v).ok_or("maximum must be a number")?
+      if n.is_nan() { return Err("maximum must be a finite number") }
+    }
+    None => (),
+  }
+  match kw_excl_min {
+    Some(v) => {
+      let n = as_number(v).ok_or("exclusiveMinimum must be a number")?
+      if n.is_nan() { return Err("exclusiveMinimum must be a finite number") }
+    }
+    None => (),
+  }
+  match kw_excl_max {
+    Some(v) => {
+      let n = as_number(v).ok_or("exclusiveMaximum must be a number")?
+      if n.is_nan() { return Err("exclusiveMaximum must be a finite number") }
+    }
+    None => (),
+  }
+  match kw_multiple_of {
+    Some(v) => {
+      let d = as_number(v).ok_or("multipleOf must be a number")?
+      if !(d > 0.0 && d.is_finite()) { return Err("multipleOf must be a finite positive number") }
+    }
+    None => (),
+  }
+  match kw_min_items { Some(v) => { let _ = as_nonneg_int(v, "minItems")? }, None => () }
+  match kw_max_items { Some(v) => { let _ = as_nonneg_int(v, "maxItems")? }, None => () }
+  match kw_unique_items {
+    Some(serde.Bool(_)) => (),
+    Some(_) => return Err("uniqueItems must be a boolean"),
+    None => (),
+  }
+  match kw_items {
+    Some(serde.Bool(_)) => (),
+    Some(serde.Object(_)) => (),
+    Some(_) => return Err("items must be a JSON Schema object or boolean"),
+    None => (),
+  }
+  match kw_min_props { Some(v) => { let _ = as_nonneg_int(v, "minProperties")? }, None => () }
+  match kw_max_props { Some(v) => { let _ = as_nonneg_int(v, "maxProperties")? }, None => () }
+  match kw_required {
+    Some(serde.List(reqs)) => {
+      for r in reqs {
+        match r { serde.Text(_) => (), _ => return Err("required entries must be strings") }
+      }
+    }
+    Some(_) => return Err("required must be an array of strings"),
+    None => (),
+  }
+  match kw_properties {
+    Some(serde.Object(props)) => {
+      for p in props {
+        match p.1 {
+          serde.Bool(_) => (),
+          serde.Object(_) => (),
+          _ => return Err("properties values must be JSON Schema objects or booleans"),
+        }
+      }
+    }
+    Some(_) => return Err("properties must be an object"),
+    None => (),
+  }
+  match kw_add_props {
+    Some(serde.Bool(_)) => (),
+    Some(serde.Object(_)) => (),
+    Some(_) => return Err("additionalProperties must be a JSON Schema object or boolean"),
     None => (),
   }
 

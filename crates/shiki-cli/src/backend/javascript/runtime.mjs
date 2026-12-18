@@ -1515,6 +1515,12 @@ function partialCompare(a, b) {
   if (Number.isNaN(a) || Number.isNaN(b)) return NaN;
   return compare(a, b);
 }
+// Canonicalize arithmetic NaN to positive quiet NaN (0x7ff8_0000_0000_0000)
+// so runtime F64 operations match the interpreter and native targets (#295).
+function canonF64(x) {
+  return x === x ? x : NaN;
+}
+
 function binary(a, op, b, bits, span, unit, dtype) {
   if (op === "==" || op === "!=") {
     try { return equal(a, b) === (op === "=="); }
@@ -1553,13 +1559,13 @@ function binary(a, op, b, bits, span, unit, dtype) {
     return result;
   }
   switch (op) {
-    case "+": return a + b;
-    case "-": return a - b;
-    case "*": return a * b;
+    case "+": return typeof a === "number" ? canonF64(a + b) : a + b;
+    case "-": return canonF64(a - b);
+    case "*": return canonF64(a * b);
     // The shared pow, as in .pow() and on every other target (ADR 0135).
     case "**": return fmPow(a, b);
-    case "/": return a / b;
-    case "%": return a % b;
+    case "/": return canonF64(a / b);
+    case "%": return canonF64(a % b);
     default: throw new Error("invalid operation");
   }
 }

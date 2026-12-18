@@ -215,14 +215,23 @@ pub fn stencil2d<A: Floats + ?Sized, W: Floats + ?Sized, T>(
     Ok(result)
 }
 
+#[inline(always)]
+fn canon_nan(x: f64) -> f64 {
+    if x.is_nan() {
+        f64::from_bits(0x7ff8_0000_0000_0000)
+    } else {
+        x
+    }
+}
+
 /// The IEEE operation of an elementwise operator `+ - * /` (ADR 0107).
 #[inline(always)]
 pub fn arithmetic(op: &str) -> fn(f64, f64) -> f64 {
     match op {
-        "+" => |x, y| x + y,
-        "-" => |x, y| x - y,
-        "*" => |x, y| x * y,
-        _ => |x, y| x / y,
+        "+" => |x, y| canon_nan(x + y),
+        "-" => |x, y| canon_nan(x - y),
+        "*" => |x, y| canon_nan(x * y),
+        _ => |x, y| canon_nan(x / y),
     }
 }
 

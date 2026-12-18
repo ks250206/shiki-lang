@@ -10,8 +10,8 @@ pub struct CronExpr {
   days: Array[Bool],
   months: Array[Bool],
   weekdays: Array[Bool],
-  // A day field starting with "*" leaves the other day field in charge.
-  // When both are restricted, a day matches either of them (POSIX cron).
+  // A day field of "*" leaves the other day field in charge.
+  // When both are restricted (including "*/n"), a day matches either of them (POSIX cron).
   day_star: Bool,
   weekday_star: Bool,
   invariant minutes.len() == 60 && hours.len() == 24 && days.len() == 32 && months.len() == 13 && weekdays.len() == 7
@@ -53,12 +53,14 @@ fn parse_field(field: String, min_v: Int, max_v: Int, size: Int, is_dow: Bool) -
         None => {
           let v = range_part.to_int().ok_or("invalid cron value")?
           // "5/15" means 5, 20, 35, ... up to the field maximum.
-          (v, if stepped { max_v } else { v })
+          // In day-of-week, 7 is an alias for 0 (Sunday), so "7/1" starts at 0.
+          let start = if is_dow && stepped && v == 7 { 0 } else { v }
+          (start, if stepped { max_v } else { start })
         }
       }
     }
     let max_allowed = if is_dow { 7 } else { max_v }
-    if lo < min_v || hi > max_allowed { return Err("cron value out of range") }
+    if lo < min_v || lo > max_allowed || hi > max_allowed { return Err("cron value out of range") }
     let mut v = lo
     while v <= hi {
       let idx = if is_dow && v == 7 { 0 } else { v }
@@ -91,7 +93,7 @@ pub fn parse(expr: String) -> Result[CronExpr, String] {
   let days = parse_field(fields[2], 1, 31, 32, false)?
   let months = parse_field(fields[3], 1, 12, 13, false)?
   let weekdays = parse_field(fields[4], 0, 6, 7, true)?
-  CronExpr.try_from(minutes, hours, days, months, weekdays, fields[2].starts_with("*"), fields[4].starts_with("*"))
+  CronExpr.try_from(minutes, hours, days, months, weekdays, fields[2] == "*", fields[4] == "*")
 }
 
 impl CronExpr {
@@ -113,8 +115,11 @@ impl CronExpr {
   // Find the earliest matching minute strictly after `ts` within `max_days` (up to 366 days).
   pub fn next_after(self: Self, ts: time.Timestamp, zone: String, max_days: Int) -> Result[Option[time.Timestamp], String] {
     if max_days < 1 || max_days > 366 { return Err("max_days must be in 1..=366") }
-    // Align to the start of the next UTC minute.
-    let base_min = (ts.millis / 60000) + 1
+    // Align to the start of the next UTC minute using floor division so
+    // pre-epoch timestamps (negative millis) do not skip 1970-01-01T00:00:00Z.
+    let mut floor_min = ts.millis / 60000
+    if ts.millis % 60000 < 0 { floor_min -= 1 }
+    let base_min = floor_min + 1
     let limit_minutes = max_days * 1440
     let mut offset = 0
     while offset < limit_minutes {

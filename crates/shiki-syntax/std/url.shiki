@@ -53,8 +53,93 @@ fn valid_scheme(s: String) -> Bool {
   true
 }
 
+fn has_control_char(s: String) -> Bool {
+  for c in s.chars() {
+    let code = c.to_int()
+    if code < 32 || code == 127 { return true }
+  }
+  false
+}
+
+fn has_control_or_space(s: String) -> Bool {
+  for c in s.chars() {
+    let code = c.to_int()
+    if code <= 32 || code == 127 { return true }
+  }
+  false
+}
+
+fn valid_ipv4_tail(s: String) -> Bool {
+  let parts = s.split(".")
+  if parts.len() != 4 { return false }
+  for part in parts {
+    if part.is_empty() || part.len() > 3 { return false }
+    if part.len() > 1 && part.starts_with("0") { return false }
+    for c in part.chars() {
+      if !(c >= '0' && c <= '9') { return false }
+    }
+    match part.to_int() {
+      Some(n) if n >= 0 && n <= 255 => (),
+      _ => return false,
+    }
+  }
+  true
+}
+
+fn valid_ipv6_group(g: String) -> Bool {
+  if g.is_empty() || g.len() > 4 { return false }
+  for c in g.chars() {
+    let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+    if !hex { return false }
+  }
+  true
+}
+
+fn count_ipv6_groups(part: String, allow_ipv4: Bool) -> Option[Int] {
+  if part.is_empty() { return Some(0) }
+  let groups = part.split(":")
+  let mut count = 0
+  for i in 0..<groups.len() {
+    let g = groups[i]
+    if allow_ipv4 && i == groups.len() - 1 && g.contains(".") {
+      if !valid_ipv4_tail(g) { return None }
+      count += 2
+    } else {
+      if !valid_ipv6_group(g) { return None }
+      count += 1
+    }
+  }
+  Some(count)
+}
+
+fn valid_ipv6(addr: String) -> Bool {
+  if addr.is_empty() || addr.len() > 45 { return false }
+  match addr.split_once("::") {
+    Some((left, right)) => {
+      if right.contains("::") { return false }
+      let lc = match count_ipv6_groups(left, false) { Some(n) => n, None => return false }
+      let rc = match count_ipv6_groups(right, true) { Some(n) => n, None => return false }
+      lc + rc < 8
+    }
+    None => match count_ipv6_groups(addr, true) {
+      Some(n) => n == 8,
+      None => false,
+    }
+  }
+}
+
+fn parse_port_str(port_str: String) -> Result[Option[Int], String] {
+  if port_str.is_empty() { return Ok(None) }
+  for c in port_str.chars() {
+    if !(c >= '0' && c <= '9') { return Err("invalid port") }
+  }
+  let p = port_str.to_int().ok_or("invalid port")?
+  if p < 1 || p > 65535 { return Err("port out of range") }
+  Ok(Some(p))
+}
+
 fn parse_authority(authority: String) -> Result[(String, Option[Int]), String] {
-  if authority.is_empty() || authority.contains("@") || authority.contains(" ") {
+  if authority.is_empty() || authority.contains("@") || has_control_or_space(authority) {
     return Err("invalid URL authority")
   }
   parse_host_port(authority)
@@ -65,17 +150,21 @@ fn parse_host_port(authority: String) -> Result[(String, Option[Int]), String] {
     match authority.split_once("]") {
       None => return Err("unterminated IPv6 host"),
       Some(parts) => {
-        let host = parts.0 + "]"
+        let inner = parts.0.substring(1, parts.0.len()).unwrap_or("")
+        if !valid_ipv6(inner) { return Err("invalid IPv6 host") }
+        let host = "[" + inner.to_lower() + "]"
         let tail = parts.1
         if tail.is_empty() {
           return Ok((host, None))
         }
         if !tail.starts_with(":") { return Err("invalid IPv6 port") }
-        let p = tail.substring(1, tail.len()).unwrap_or("").to_int().ok_or("invalid port")?
-        if p < 1 || p > 65535 { return Err("port out of range") }
-        return Ok((host, Some(p)))
+        let p = parse_port_str(tail.substring(1, tail.len()).unwrap_or(""))?
+        return Ok((host, p))
       }
     }
+  }
+  if authority.contains("[") || authority.contains("]") {
+    return Err("invalid URL authority")
   }
   match authority.split_once(":") {
     None => Ok((authority.to_lower(), None)),
@@ -83,9 +172,8 @@ fn parse_host_port(authority: String) -> Result[(String, Option[Int]), String] {
       let host = parts.0.to_lower()
       let port_str = parts.1
       if host.is_empty() || port_str.contains(":") { return Err("invalid URL authority") }
-      let p = port_str.to_int().ok_or("invalid port")?
-      if p < 1 || p > 65535 { return Err("port out of range") }
-      Ok((host, Some(p)))
+      let p = parse_port_str(port_str)?
+      Ok((host, p))
     }
   }
 }
@@ -126,7 +214,7 @@ fn parse_opaque(scheme: String, rest: String) -> Result[Url, String] {
     }
     None => (),
   }
-  if body.is_empty() || body.starts_with("/") || body.contains(" ") {
+  if body.is_empty() || body.starts_with("/") || has_control_or_space(body) {
     return Err("invalid URL path")
   }
   Ok(Url { scheme: scheme, host: "", port: None, path: body, query: query, fragment: fragment, .. })
@@ -134,6 +222,7 @@ fn parse_opaque(scheme: String, rest: String) -> Result[Url, String] {
 
 pub fn parse(raw: String) -> Result[Url, String] {
   if raw.byte_len() > 8192 { return Err("URL too large") }
+  if has_control_char(raw) { return Err("URL contains control character") }
   let scheme = scheme_of(raw).ok_or("expected scheme: in URL")?
   let after_colon = raw.substring(scheme.len() + 1, raw.len()).unwrap_or("")
   let after_scheme = match after_colon.strip_prefix("//") {
@@ -163,7 +252,7 @@ pub fn parse(raw: String) -> Result[Url, String] {
   }
   let (userinfo, hostport) = match authority.split_once("@") {
     Some(parts) => {
-      if parts.0.contains(" ") || parts.1.contains("@") { return Err("invalid URL userinfo") }
+      if has_control_or_space(parts.0) || parts.1.contains("@") { return Err("invalid URL userinfo") }
       (Some(parts.0), parts.1)
     }
     None => (None, authority),
@@ -189,14 +278,21 @@ fn is_opaque(u: Url) -> Bool {
   u.host.is_empty() && !u.path.starts_with("/") && u.scheme != "file"
 }
 
+fn default_port(scheme: String) -> Option[Int] {
+  if scheme == "http" || scheme == "ws" { return Some(80) }
+  if scheme == "https" || scheme == "wss" { return Some(443) }
+  if scheme == "ftp" { return Some(21) }
+  None
+}
+
 // The scheme, host and port; userinfo is not part of the origin. Opaque
 // URLs such as mailto:... and file URLs have no tuple origin and give
-// "null", as WHATWG serialises them.
+// "null", as WHATWG serialises them. Default ports are omitted (#333).
 pub fn origin(u: Url) -> String {
   if is_opaque(u) || u.scheme == "file" { return "null" }
   let port_part = match u.port {
-    Some(p) => ":" + p.to_string(),
-    None => "",
+    Some(p) if default_port(u.scheme) != Some(p) => ":" + p.to_string(),
+    _ => "",
   }
   u.scheme + "://" + u.host + port_part
 }

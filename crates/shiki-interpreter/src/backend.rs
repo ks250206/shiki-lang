@@ -312,8 +312,13 @@ enum PlaceWrite<'e> {
 /// `None` for an operator the runtime implements otherwise.
 fn scalar_op(ty: Scalar, op: &str, a: &str, b: &str, s: Span) -> Option<String> {
     Some(match (ty, op) {
-        (Scalar::Int, "&" | "|" | "^") | (Scalar::Float, "+" | "-" | "*" | "/" | "%") => {
+        (Scalar::Int, "&" | "|" | "^") => {
             format!("({{let a={a};let b={b};a{op}b}})")
+        }
+        (Scalar::Float, "+" | "-" | "*" | "/" | "%") => {
+            format!(
+                "({{let a={a};let b={b};let r=a{op}b;if r.is_nan(){{f64::from_bits(0x7ff8_0000_0000_0000)}}else{{r}}}})"
+            )
         }
         (Scalar::Float, "**") => format!("fmath::pow({a},{b})"),
         (Scalar::Int, _) => {
@@ -2321,9 +2326,12 @@ impl Lower<'_> {
             }),
             Unary(op, x) if self.scalar(x) == Some(ty) => match (op.as_str(), ty) {
                 ("-", Scalar::Int) => Some(format!("int_neg({},{s:?})?", self.native(x, ty))),
-                ("-", Scalar::Float) | ("!", Scalar::Bool) | ("~", Scalar::Int) => {
-                    let rust = if op == "-" { "-" } else { "!" };
-                    Some(format!("({rust}{})", self.native(x, ty)))
+                ("-", Scalar::Float) => Some(format!(
+                    "f64::from_bits(({}).to_bits()^(1u64<<63))",
+                    self.native(x, ty)
+                )),
+                ("!", Scalar::Bool) | ("~", Scalar::Int) => {
+                    Some(format!("(!{})", self.native(x, ty)))
                 }
                 _ => None,
             },

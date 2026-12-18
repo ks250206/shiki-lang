@@ -301,19 +301,29 @@ pub fn binary(left: V, op: &str, right: V, span: Span) -> Fallible<V> {
             b"!=" => return Ok(V::Lit(Literal::Bool(a != b))),
             _ => return left.binary(op, right, span),
         },
-        (V::Lit(Literal::Float(a)), V::Lit(Literal::Float(b))) => match op.as_bytes() {
-            b"+" => return Ok(V::Lit(Literal::Float(a + b))),
-            b"-" => return Ok(V::Lit(Literal::Float(a - b))),
-            b"*" => return Ok(V::Lit(Literal::Float(a * b))),
-            b"/" => return Ok(V::Lit(Literal::Float(a / b))),
-            b"<" => return Ok(V::Lit(Literal::Bool(a < b))),
-            b"<=" => return Ok(V::Lit(Literal::Bool(a <= b))),
-            b">" => return Ok(V::Lit(Literal::Bool(a > b))),
-            b">=" => return Ok(V::Lit(Literal::Bool(a >= b))),
-            b"==" => return Ok(V::Lit(Literal::Bool(a == b))),
-            b"!=" => return Ok(V::Lit(Literal::Bool(a != b))),
-            _ => return left.binary(op, right, span),
-        },
+        (V::Lit(Literal::Float(a)), V::Lit(Literal::Float(b))) => {
+            let canon = |r: f64| {
+                V::Lit(Literal::Float(if r.is_nan() {
+                    f64::from_bits(0x7ff8_0000_0000_0000)
+                } else {
+                    r
+                }))
+            };
+            match op.as_bytes() {
+                b"+" => return Ok(canon(a + b)),
+                b"-" => return Ok(canon(a - b)),
+                b"*" => return Ok(canon(a * b)),
+                b"/" => return Ok(canon(a / b)),
+                b"%" => return Ok(canon(a % b)),
+                b"<" => return Ok(V::Lit(Literal::Bool(a < b))),
+                b"<=" => return Ok(V::Lit(Literal::Bool(a <= b))),
+                b">" => return Ok(V::Lit(Literal::Bool(a > b))),
+                b">=" => return Ok(V::Lit(Literal::Bool(a >= b))),
+                b"==" => return Ok(V::Lit(Literal::Bool(a == b))),
+                b"!=" => return Ok(V::Lit(Literal::Bool(a != b))),
+                _ => return left.binary(op, right, span),
+            }
+        }
         _ => {}
     }
     let (V::Record(name, a, depth), V::Record(_, b, _)) = (&left, &right) else {

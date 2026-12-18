@@ -263,6 +263,11 @@ pub(super) fn binary(op: &str, lhs: &V, rhs: &V) -> V {
         "hypot" => crate::fmath::hypot(a, b),
         _ => unreachable!("checked float operator"),
     };
+    let y = if matches!(op, "+" | "-" | "*" | "/" | "%") && y.is_nan() {
+        f64::from_bits(0x7ff8_0000_0000_0000)
+    } else {
+        y
+    };
     let (ta, tb) = (matches!(lhs, V::Tracked(..)), matches!(rhs, V::Tracked(..)));
     if !ta && !tb {
         return float(y);

@@ -253,8 +253,45 @@ fn eval_tokens(tokens: Array[Token], start: Int, end: Int, ctx: serde.Value, esc
   Ok((out, out_bytes, left))
 }
 
+// Validate block nesting across both taken and untaken branches before evaluation (#359).
+fn validate_tokens(tokens: Array[Token]) -> Result[Unit, String] {
+  let mut stack: Array[String] = []
+  for tok in tokens {
+    match tok {
+      IfStart(_) => { stack = stack.push("if") }
+      ElseTag => {
+        if stack.is_empty() || stack[stack.len() - 1] != "if" {
+          return Err("unexpected {% else %} in template")
+        }
+        stack[stack.len() - 1] = "if_else"
+      }
+      EndIf => {
+        if stack.is_empty() || (stack[stack.len() - 1] != "if" && stack[stack.len() - 1] != "if_else") {
+          return Err("mismatched {% endif %}")
+        }
+        stack = stack.slice(0, stack.len() - 1).unwrap_or([])
+      }
+      ForStart(_, _) => { stack = stack.push("for") }
+      EndFor => {
+        if stack.is_empty() || stack[stack.len() - 1] != "for" {
+          return Err("mismatched {% endfor %}")
+        }
+        stack = stack.slice(0, stack.len() - 1).unwrap_or([])
+      }
+      _ => (),
+    }
+  }
+  if !stack.is_empty() {
+    let top = stack[stack.len() - 1]
+    if top == "for" { return Err("missing {% endfor %} in template") }
+    return Err("missing {% endif %} in template")
+  }
+  Ok(())
+}
+
 fn render(template: String, ctx: serde.Value, escape_html: Bool) -> Result[String, String] {
   let tokens = tokenize(template)?
+  validate_tokens(tokens)?
   let (chunks, _, _) = eval_tokens(tokens, 0, tokens.len(), ctx, escape_html, 0, 100000, Deque.new(), 0)?
   Ok(chunks.iter().collect().join(""))
 }

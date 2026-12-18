@@ -4,6 +4,7 @@ use super::*;
 use shiki_interpreter::Checked;
 use shiki_syntax::{Program, format_source, parse_recovering};
 use std::{
+    collections::HashSet,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -470,7 +471,7 @@ type UnusedImport = (Span, String, Vec<(Span, String)>);
 /// Imports of the entry file whose alias is never used after the imports,
 /// and names of `import a.{X, Y}` that are never used (#216), each with
 /// the edits that remove it.
-fn unused_imports(src: &str) -> Vec<UnusedImport> {
+fn unused_imports(src: &str, program: &Program, checked: &Checked<'_>) -> Vec<UnusedImport> {
     // Linking resolves the imports away, so read them from the source.
     let Ok(parsed) = shiki_syntax::parse(src) else {
         return vec![];
@@ -487,10 +488,106 @@ fn unused_imports(src: &str) -> Vec<UnusedImport> {
     let Ok(tokens) = shiki_syntax::lex(src) else {
         return vec![];
     };
+    // Collect local declaration spans in file 0 and references resolved to file 0
+    // so a same-named local variable or member access does not mask an unused import (#407).
+    let mut local_spans: HashSet<Span> = HashSet::new();
+    for (site, target) in checked.resolved_bindings() {
+        if site.file == 0 && !site.is_synthetic() && target.file == 0 {
+            local_spans.insert(site);
+            local_spans.insert(target);
+        }
+    }
+    let mut record_decl = |n: &shiki_syntax::Name| {
+        if n.span.file == 0 && !n.span.is_synthetic() {
+            local_spans.insert(n.span);
+        }
+    };
+    for s in &program.structs {
+        record_decl(&s.name);
+        for (f, _) in &s.fields {
+            record_decl(f);
+        }
+    }
+    for e in &program.enums {
+        record_decl(&e.name);
+        for (v, _) in &e.variants {
+            record_decl(v);
+        }
+    }
+    for t in program.declared_traits() {
+        record_decl(&t.name);
+    }
+    for a in &program.aliases {
+        record_decl(&a.name);
+    }
+    for c in &program.consts {
+        record_decl(&c.name);
+    }
+    for f in program
+        .functions
+        .iter()
+        .chain(program.impls.iter().flat_map(|i| &i.methods))
+        .filter(|f| f.name.span.file == 0)
+    {
+        record_decl(&f.name);
+        for (n, _) in &f.params {
+            record_decl(n);
+        }
+        f.body.any(&mut |e| {
+            use shiki_syntax::{ExprKind, Statement};
+            match &e.kind {
+                ExprKind::Block(stmts, _) => {
+                    for st in stmts {
+                        match st {
+                            Statement::Let { name, .. } => record_decl(name),
+                            Statement::Bind(pat, ..) => {
+                                for n in pat.bindings() {
+                                    record_decl(n);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ExprKind::Match(_, arms) => {
+                    for arm in arms.iter().filter(|a| !a.implicit) {
+                        for n in arm.pattern.bindings() {
+                            record_decl(n);
+                        }
+                    }
+                }
+                ExprKind::For(pat, ..) => {
+                    for n in pat.bindings() {
+                        record_decl(n);
+                    }
+                }
+                ExprKind::Closure(c) => {
+                    for (n, _) in &c.params {
+                        record_decl(n);
+                    }
+                }
+                _ => {}
+            }
+            false
+        });
+    }
+    let words: Vec<_> = tokens
+        .iter()
+        .filter(|t| {
+            !matches!(
+                t.kind,
+                shiki_syntax::Kind::Trivia | shiki_syntax::Kind::Newline
+            )
+        })
+        .copied()
+        .collect();
     let used = |text: &str| {
-        tokens
-            .iter()
-            .any(|t| t.span.start >= after && t.identifier(src).as_deref() == Some(text))
+        words.iter().enumerate().any(|(idx, t)| {
+            t.span.start >= after
+                && t.identifier(src).as_deref() == Some(text)
+                && !local_spans.contains(&t.span)
+                && idx.checked_sub(1).is_none_or(|p| words[p].text(src) != ".")
+        })
     };
     let mut found = vec![];
     for i in imports {
@@ -959,7 +1056,7 @@ pub(crate) fn findings(src: &str, p: &Program, checked: &Checked<'_>) -> Vec<Fin
             });
         }
     }
-    for (span, message, fix) in unused_imports(src) {
+    for (span, message, fix) in unused_imports(src, p, checked) {
         found.push(Finding {
             anchor: span,
             span,
@@ -1009,6 +1106,39 @@ pub(crate) fn findings(src: &str, p: &Program, checked: &Checked<'_>) -> Vec<Fin
     found
 }
 
+/// Apply non-overlapping `Finding.fix` edits from unsuppressed findings (#405).
+fn apply_lint_fixes(src: &str, list: &[Finding]) -> String {
+    let mut edits: Vec<(Span, &str)> = list
+        .iter()
+        .filter(|f| f.suppressed.is_none())
+        .flat_map(|f| f.fix.iter().map(|(s, rep)| (*s, rep.as_str())))
+        .filter(|(s, _)| s.file == 0 && !s.is_synthetic() && s.start <= s.end && s.end <= src.len())
+        .collect();
+    if edits.is_empty() {
+        return src.to_owned();
+    }
+    edits.sort_by_key(|(s, rep)| (s.start, s.end, *rep));
+    edits.dedup();
+    let mut chosen: Vec<(Span, &str)> = Vec::new();
+    let mut cursor = 0usize;
+    for (s, rep) in edits {
+        if s.start < cursor {
+            continue;
+        }
+        cursor = s.end;
+        chosen.push((s, rep));
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut prev = 0usize;
+    for (s, rep) in chosen {
+        out.push_str(&src[prev..s.start]);
+        out.push_str(rep);
+        prev = s.end;
+    }
+    out.push_str(&src[prev..]);
+    out
+}
+
 fn lint(
     project: &Project,
     src: &str,
@@ -1022,9 +1152,10 @@ fn lint(
     let mut suppressed = vec![];
     // Line starts found once for every warning (ADR 0213).
     let lines = super::Lines::new(src);
-    for f in findings(src, p, checked) {
-        let mut record = warning(&lines, f.span, f.code, f.message);
-        if let Some(why) = f.suppressed {
+    let found = findings(src, p, checked);
+    for f in &found {
+        let mut record = warning(&lines, f.span, f.code, f.message.clone());
+        if let Some(why) = &f.suppressed {
             record["reason"] = json!(why);
             suppressed.push(record)
         } else {
@@ -1032,27 +1163,55 @@ fn lint(
         }
     }
     let formatted = format_source(src)?;
-    let fixed = o.fix && formatted != src;
-    if fixed {
-        // Check the complete replacement with the same package graph before writing.
-        let mut again = vec![(path.display().to_string(), String::new())];
-        let fresh = super::load_source(project, &mut again, formatted)?;
-        let rechecked = shiki_interpreter::check(&fresh)?;
-        if path.is_symlink() || fs::read_to_string(path).as_deref().ok() != Some(src) {
-            return Err(Diagnostic::new(
-                "SHK-I001",
-                Span::default(),
-                "refusing to edit a symlink or changed file",
-            ));
+    if o.fix {
+        // Iterate apply -> re-lint up to 8 passes so overlapping edits (e.g.
+        // multiple unused items in one selected import list) finish in one run (#405).
+        let mut current = src.to_owned();
+        let mut cur_found = found;
+        for _ in 0..8 {
+            let patched = apply_lint_fixes(&current, &cur_found);
+            if patched == current {
+                break;
+            }
+            let Ok(formatted_step) = format_source(&patched) else {
+                break;
+            };
+            let mut check_files = vec![(path.display().to_string(), String::new())];
+            let Ok(fresh) = super::load_source(project, &mut check_files, formatted_step) else {
+                break;
+            };
+            let Ok(rechecked) = shiki_interpreter::check(&fresh) else {
+                break;
+            };
+            current = check_files[0].1.clone();
+            cur_found = findings(&current, &fresh, &rechecked);
         }
-        fs::write(path, &again[0].1)
-            .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?;
-        // Recompute line numbers after formatting.
-        let opts = Options {
-            json: o.json,
-            ..Default::default()
+        let next = if current != src {
+            current
+        } else {
+            formatted.clone()
         };
-        return lint(project, &again[0].1, &fresh, &rechecked, &opts, collect);
+        if next != src {
+            // Check the complete replacement with the same package graph before writing.
+            let mut again = vec![(path.display().to_string(), String::new())];
+            let fresh = super::load_source(project, &mut again, next)?;
+            let rechecked = shiki_interpreter::check(&fresh)?;
+            if path.is_symlink() || fs::read_to_string(path).as_deref().ok() != Some(src) {
+                return Err(Diagnostic::new(
+                    "SHK-I001",
+                    Span::default(),
+                    "refusing to edit a symlink or changed file",
+                ));
+            }
+            fs::write(path, &again[0].1)
+                .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), e.to_string()))?;
+            // Recompute line numbers and warnings after applying fixes and formatting.
+            let opts = Options {
+                json: o.json,
+                ..Default::default()
+            };
+            return lint(project, &again[0].1, &fresh, &rechecked, &opts, collect);
+        }
     } else if formatted != src {
         let all = Span {
             file: 0,
