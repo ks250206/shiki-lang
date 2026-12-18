@@ -46,7 +46,7 @@ shiki run compiler/main.shiki --stdin -- recover < examples/hello.shiki
 shiki run compiler/main.shiki --stdin -- fmt < examples/hello.shiki
 ```
 
-`parse` prints syntax nodes in postorder, then `--` and expression events. Offsets are half-open UTF-8 byte ranges. `recover` keeps error nodes and appends diagnostics. `fmt` writes formatted source or a diagnostic. These stages cover a subset of the Rust grammar. Use the regular CLI for authoritative validation. Run `cargo test -p shiki-cli --test selfhost_parser` to compare the two implementations.
+`parse` prints syntax nodes in postorder, then `--`, signatures, declarations, and typed arena entries. Child indices refer to earlier entries. Macro invocations and `comptime` blocks remain unevaluated. Offsets are half-open UTF-8 byte ranges. `recover` keeps error nodes and appends diagnostics. `fmt` writes formatted source or a diagnostic. These stages cover a subset of the Rust grammar. Use the regular CLI for authoritative validation. Run `cargo test -p shiki-cli --test selfhost_parser` to compare the two implementations.
 
 ### Core IR Dump and Verifier
 

@@ -1,6 +1,8 @@
 module parser
 
-import ast.{Tree, Node}
+import ast
+import derive
+import ast.{Tree, Node, Span, Name, TypeExpr, TypeKind, Effects, Visibility, Attribute, TypeParam, Param, Prototype, Function, Expr, ExprKind, Syntax, Statement, Pattern, Program}
 import lexer
 import lexer.{Kind, Token, Diagnostic, Lexed}
 
@@ -11,6 +13,9 @@ struct Input {
   w: Array[String],
   close: Array[Int],
   errors: Array[Diagnostic],
+  contextual_records: Set[String],
+  operation_names: Set[String],
+  const_names: Set[String],
 }
 
 fn error(t: Token, message: String) -> Diagnostic {
@@ -65,7 +70,30 @@ fn prepare(l: Lexed) -> Input {
     }
     errors = errors.push(error(ts[ts.len() - 1], format("unclosed '{}' opened at {}:{}", w[j], line, col)))
   }
-  Input { ts, w, close, errors }
+  let mut contextual_records: Set[String] = Set.new()
+  let mut operation_names: Set[String] = Set.new()
+  let mut const_names: Set[String] = Set.new()
+  let mut level = 0
+  for i in 0..<w.len() - 1 {
+    let word = w[i]
+    if word == "effect" && ts[i + 1].kind == Kind.Ident { operation_names = operation_names.insert(w[i + 1]) }
+    if word == "const" && level == 0 {
+      let mut j = i + 1
+      while w[j] == "\n" { j += 1 }
+      if ts[j].kind == Kind.Ident { const_names = const_names.insert(w[j]) }
+    }
+    if word == "struct" && ["comptime", "defer", "errdefer", "yield"].contains(w[i + 1]) {
+      let mut j = i + 2
+      while j < w.len() - 1 && w[j] != "{" { j += 1 }
+      let end = close[j]
+      j += 1
+      while j < end && sep(w[j]) { j += 1 }
+      if j == end { contextual_records = contextual_records.insert(w[i + 1]) }
+    }
+    if opening(word) { level += 1 }
+    else if level > 0 && (word == "}" || word == ")" || word == "]") { level -= 1 }
+  }
+  Input { ts, w, close, errors, contextual_records, operation_names, const_names }
 }
 
 fn node(p: Input, kind: String, a: Int, b: Int) -> Node {
@@ -73,7 +101,7 @@ fn node(p: Input, kind: String, a: Int, b: Int) -> Node {
 }
 
 fn tagged(p: Input, kind: String, a: Int, b: Int, tag: String) -> Node {
-  Node { kind, tag, start: p.ts[a].start, end: p.ts[b].start, span_end: if b > a { p.ts[b - 1].end } else { p.ts[a].start } }
+  Node { issue: None, kind, tag, start: p.ts[a].start, end: p.ts[b].start, span_end: if b > a { p.ts[b - 1].end } else { p.ts[a].start } }
 }
 
 fn power(op: String) -> Int {
@@ -246,7 +274,27 @@ fn expr(p: Input, a: Int, b: Int, min: Int, depth: Int) -> Parsed {
   let w = p.w[a]
   let mut i = a + 1
   let params = if w == "async" && i < b && p.w[i] == "fn" { i + 1 } else { i }
-  if (w == "fn" || params > i) && params < b && p.w[params] == "(" && p.close[params] > params {
+  let mut special = ""
+  if p.contextual_records.contains(w) && i < b && p.w[i] == "{" && nl(p, i + 1) == p.close[i] {
+    special = "Record"
+    i = p.close[i] + 1
+  } else if (w == "loop" || w == "comptime") && i < b && p.w[i] == "{" && p.close[i] > i {
+    nodes = block(p, i, p.close[i], depth + 1).nodes
+    special = if w == "loop" { "Loop" } else { "Comptime" }
+    i = p.close[i] + 1
+  } else if w == "for" {
+    let split = until(p, i, b, ["in", "{", "\n"])
+    if split < b && p.w[split] == "in" {
+      nodes = pattern(p, i, split, depth + 1)
+      let seq = expr(p, split + 1, b, 1, depth + 1)
+      nodes = nodes.concat(seq.nodes)
+      i = nl(p, seq.pos)
+      if i < b && p.w[i] == "{" && p.close[i] > i {
+        nodes = nodes.concat(block(p, i, p.close[i], depth + 1).nodes)
+        i = p.close[i] + 1
+      }
+    }
+  } else if (w == "fn" || params > i) && params < b && p.w[params] == "(" && p.close[params] > params {
     let stop = p.close[params]
     i = params + 1
     while i < stop {
@@ -301,11 +349,45 @@ fn expr(p: Input, a: Int, b: Int, min: Int, depth: Int) -> Parsed {
     nodes = rhs.nodes
     i = rhs.pos
   }
-  if i == a + 1 && p.ts[a].kind == Kind.Ident && i < b && p.w[i] == "(" && p.close[i] > i && p.close[i] < b {
-    nodes = arguments(p, i + 1, p.close[i], depth)
+  if i == a + 1 && p.ts[a].kind == Kind.Ident && i < b && !lexer.is_reserved(w) {
+    if p.w[i] == "!" && i + 1 < b && p.w[i + 1] == "(" {
+      special = "MacroCall"
+      i += 1
+    } else if p.w[i] == "[" && p.close[i] > i && p.close[i] + 1 < b && p.w[p.close[i] + 1] == "(" {
+      let stop = p.close[i]
+      i += 1
+      while i < stop {
+        let end = until(p, i, stop, [","])
+        nodes = nodes.concat(type_nodes(p, i, end, depth + 1))
+        i = end + 1
+      }
+      i = stop + 1
+    } else if p.w[i] == "{" && p.close[i] > i && p.close[i] < b {
+      let stop = p.close[i]
+      let first = nl(p, i + 1)
+      if first + 1 < stop && p.w[first + 1] == ":" {
+        special = "Record"
+        i = first
+        while i < stop {
+          let end = until(p, i, stop, [",", "\n", ";"])
+          if i + 2 < end && p.w[i + 1] == ":" { nodes = nodes.concat(expr(p, i + 2, end, 1, depth + 1).nodes) }
+          else if i + 1 < end && p.w[i] == ".." { nodes = nodes.concat(expr(p, i + 1, end, 1, depth + 1).nodes) }
+          i = end + 1
+        }
+        i = stop + 1
+      }
+    }
+  }
+  if (i == a + 1 || special == "MacroCall" || p.w[a + 1] == "[") && p.ts[a].kind == Kind.Ident && i < b && p.w[i] == "(" && p.close[i] > i && p.close[i] < b {
+    nodes = nodes.concat(arguments(p, i + 1, p.close[i], depth))
     i = p.close[i] + 1
   }
   let tag = match w {
+    _ if special != "" => special,
+    "for" => "For",
+    "continue" => "Continue",
+    "break" => "Break",
+    "(" if until(p, a + 1, i - 1, [","]) < i - 1 => "Tuple",
     "-" if i == a + 2 && p.ts[a + 1].kind == Kind.Int => "Lit",
     "-" | "!" | "~" | "await" => "Unary " + w,
     "return" => "Return",
@@ -366,6 +448,13 @@ fn expr(p: Input, a: Int, b: Int, min: Int, depth: Int) -> Parsed {
   Parsed { nodes, pos: i }
 }
 
+fn assignment(w: String) -> Bool {
+  match w {
+    "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => true,
+    _ => false,
+  }
+}
+
 struct Region { pos: Int, nodes: Array[Node], errors: Array[Diagnostic] }
 
 fn block(p: Input, a: Int, b: Int, depth: Int) -> Region {
@@ -400,7 +489,10 @@ fn block(p: Input, a: Int, b: Int, depth: Int) -> Region {
       if binding < limit && (opening(p.w[binding]) || binding + 1 < limit && p.w[binding] != "local") {
         nodes = nodes.concat(pattern(p, binding, limit, 0))
       }
-      if colon > binding { nodes = nodes.concat(type_nodes(p, colon + 1, i, 0)) }
+      if colon > binding {
+        if i >= colon + 4 && p.w[i - 2] == "[" && p.w[i - 1] == "]" { issue = Some(error(p.ts[i - 1], "expected type argument")) }
+        nodes = nodes.concat(type_nodes(p, colon + 1, i, 0))
+      }
       if p.w[i] != "=" && issue == None { issue = Some(error(p.ts[i], "expected '='")) }
       if i < b && p.w[i] == "=" { i = nl(p, i + 1) }
       if i >= b || sep(p.w[i]) {
@@ -415,6 +507,13 @@ fn block(p: Input, a: Int, b: Int, depth: Int) -> Region {
       if rhs == b || p.w[rhs] == ";" || p.w[rhs] == "*" {
         issue = Some(error(p.ts[rhs], "expected expression"))
         i = rhs
+      }
+    }
+    if issue == None && i + 1 < b && p.w[i] == "fn" && p.w[i + 1] == "(" {
+      let end = p.close[i + 1]
+      if end > i + 1 && p.w[end - 1] == ":" {
+        issue = Some(error(p.ts[end], "expected identifier"))
+        i = end
       }
     }
     if issue == None && i < b && p.w[i] == "match" {
@@ -440,7 +539,7 @@ fn block(p: Input, a: Int, b: Int, depth: Int) -> Region {
         nodes = nodes[0..<mark]
         while i < b && p.w[i] != "}" && p.w[i] != ";" && p.w[i] != "\n" && p.w[i] != "let" && p.w[i] != "assert" { i += 1 }
         if i == start { i += 1 }
-        nodes = nodes.push(node(p, "Error", start, i))
+        nodes = nodes.push(Node { issue: Some(d), ..node(p, "Error", start, i) })
         if p.w[i] == "}" {
           return Region { pos: i + 1, nodes: nodes.push(node(p, "Block", a, i + 1)), errors }
         }
@@ -453,6 +552,17 @@ fn block(p: Input, a: Int, b: Int, depth: Int) -> Region {
           i = deferred.pos
         }
         while i < b && !sep(p.w[i]) {
+          if p.w[i] == "else" && i + 1 < b && p.w[i + 1] == "{" && p.close[i + 1] > i + 1 {
+            let fallback = block(p, i + 1, p.close[i + 1], depth + 1)
+            nodes = nodes.concat(fallback.nodes)
+            i = fallback.pos
+            continue
+          }
+          if assignment(p.w[i]) {
+            stmt = true
+            i = nl(p, i + 1)
+            continue
+          }
           let r = expr(p, i, b, 1, depth)
           nodes = nodes.concat(r.nodes)
           i = r.pos
@@ -512,8 +622,34 @@ fn ordered(errors: Array[Diagnostic]) -> Array[Diagnostic] {
   out
 }
 
-pub fn inspect(l: Lexed) -> Tree {
-  let p = prepare(l)
+// Height and bracket depth differ for long left-associative chains.
+const SYNTAX_HEIGHT_LIMIT: Int = 12000
+struct Height { start: Int, value: Int }
+
+fn check_height(p: Input, nodes: Array[Node]) -> Option[Diagnostic] {
+  if nodes.len() <= SYNTAX_HEIGHT_LIMIT {
+    return None
+  }
+  let mut stack: Array[Height] = []
+  for n in nodes {
+    let mut j = stack.len()
+    let mut value = 1
+    while j > 0 && stack[j - 1].start >= n.start {
+      j -= 1
+      if stack[j].value >= value { value = stack[j].value + 1 }
+    }
+    if value > SYNTAX_HEIGHT_LIMIT {
+      return Some(error(p.ts[index(p, n.end)], "syntax tree depth limit exceeded"))
+    }
+    if j < stack.len() { stack = stack[0..<j] }
+    stack = stack.push(Height { start: n.start, value })
+  }
+  None
+}
+
+pub fn inspect(l: Lexed) -> Tree { inspect_input(l, prepare(l)) }
+
+fn inspect_input(l: Lexed, p: Input) -> Tree {
   let mut errors = p.errors
   let mut nodes: Array[Node] = []
   let end = p.ts.len() - 1
@@ -528,7 +664,8 @@ pub fn inspect(l: Lexed) -> Tree {
       if p.w[i] == "@" && i + 1 < end {
         i += 2
         if p.w[i] == "(" { i = p.close[i] + 1 }
-      } else { i += 1 }
+      } else if p.w[i] == "pub" && p.w[i + 1] == "(" { i = p.close[i + 1] + 1 }
+      else { i += 1 }
       i = nl(p, i)
     }
     let mark = nodes.len()
@@ -585,6 +722,11 @@ pub fn inspect(l: Lexed) -> Tree {
         let clause = expr(p, nl(p, i + 1), end, 1, 0)
         nodes = nodes.concat(clause.nodes)
         i = clause.pos
+        if i == end {
+          errors = errors.push(error(p.ts[i], "expected separator after contract"))
+          failed = true
+          break
+        }
         continue
       }
       if p.w[i] == "->" && kind == "Function" {
@@ -636,13 +778,20 @@ pub fn inspect(l: Lexed) -> Tree {
     if failed { nodes = nodes[0..<mark].push(node(p, "Error", start, i)) }
     else if kind != "Module" { nodes = nodes.push(node(p, kind, start, i)) }
   }
-  Tree { input: l, nodes: nodes.push(Node { kind: "Program", tag: "", span_end: p.ts[end].start, start: 0, end: p.ts[end].start }), diagnostics: ordered(errors) }
+  match check_height(p, nodes) { Some(d) => { errors = errors.push(d) }, None => () }
+  for n in nodes {
+    match n.issue { Some(d) => { errors = errors.push(d) }, None => () }
+  }
+  Tree { input: l, nodes: nodes.push(Node { issue: None, kind: "Program", tag: "", span_end: p.ts[end].start, start: 0, end: p.ts[end].start }), diagnostics: ordered(errors) }
 }
 
 pub fn parse_recovering(source: String) -> Tree { inspect(lexer.lex(source)) }
 
-pub fn parse_syntax(source: String) -> Result[Tree, Diagnostic] {
-  let tree = parse_recovering(source)
+pub fn parse_tree(source: String) -> Result[Tree, Diagnostic] {
+  checked(parse_recovering(source))
+}
+
+fn checked(tree: Tree) -> Result[Tree, Diagnostic] {
   if !tree.input.diagnostics.is_empty() {
     return Err(tree.input.diagnostics[0])
   }
@@ -654,7 +803,749 @@ pub fn parse_syntax(source: String) -> Result[Tree, Diagnostic] {
 
 @test
 fn precedence() {
-  let tree = parse_syntax("fn f(){a+b*c}").unwrap()
-  assert tree.nodes[3] == Node { kind: "Expression", tag: "Binary *", span_end: 12, start: 9, end: 12 }
-  assert tree.nodes[4] == Node { kind: "Expression", tag: "Binary +", span_end: 12, start: 7, end: 12 }
+  let tree = parse_tree("fn f(){a+b*c}").unwrap()
+  assert tree.nodes[3] == Node { issue: None, kind: "Expression", tag: "Binary *", span_end: 12, start: 9, end: 12 }
+  assert tree.nodes[4] == Node { issue: None, kind: "Expression", tag: "Binary +", span_end: 12, start: 7, end: 12 }
+}
+
+fn index(p: Input, offset: Int) -> Int {
+  let mut lo = 0
+  let mut hi = p.ts.len() - 1
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if p.ts[mid].start < offset { lo = mid + 1 } else { hi = mid }
+  }
+  lo
+}
+
+fn span(p: Input, a: Int, b: Int) -> Span {
+  Span { start: p.ts[a].start, end: if b > a { p.ts[b - 1].end } else { p.ts[a].start } }
+}
+
+fn name(p: Input, i: Int) -> Name {
+  Name { text: p.w[i], span: span(p, i, i + 1) }
+}
+
+fn words(p: Input, a: Int, b: Int) -> Array[Name] {
+  let mut names: Array[Name] = []
+  for i in a..<b {
+    if p.w[i] != "\n" && p.w[i] != "," { names = names.push(name(p, i)) }
+  }
+  names
+}
+
+fn until(p: Input, a: Int, b: Int, stops: Array[String]) -> Int {
+  let mut i = a
+  while i < b && !stops.contains(p.w[i]) { i = p.close[i] + 1 }
+  i
+}
+
+fn row(p: Input, i: Int) -> Effects {
+  let mut labels: Array[Name] = []
+  let mut tail: Option[Name] = None
+  if p.w[i] == "effects" && p.w[i + 1] == "{" {
+    let end = p.close[i + 1]
+    let bar = until(p, i + 2, end, ["|"])
+    labels = words(p, i + 2, bar)
+    if bar + 1 < end { tail = Some(name(p, bar + 1)) }
+  }
+  Effects { labels, tail }
+}
+
+fn types(p: Input, open: Int) -> Array[TypeExpr] {
+  let mut out: Array[TypeExpr] = []
+  let mut i = open + 1
+  while i < p.close[open] {
+    let end = until(p, i, p.close[open], [","])
+    if i < end { out = out.push(ty(p, i, end)) }
+    i = end + 1
+  }
+  out
+}
+
+fn ty(p: Input, a: Int, b: Int) -> TypeExpr {
+  let mut i = a
+  while i < b && p.w[i] == "\n" { i += 1 }
+  let first = name(p, i)
+  let kind = if i + 1 < b && p.w[i] == "fn" && p.w[i + 1] == "(" && p.close[i + 1] + 2 < b {
+    let start = p.close[i + 1] + 2
+    let end = until(p, start, b, ["effects"])
+    TypeKind.Function(types(p, i + 1), ty(p, start, end), row(p, end))
+  } else if p.w[i] == "(" {
+    TypeKind.Tuple(types(p, i))
+  } else if p.w[i] == "dyn" {
+    let mut bounds: Array[Name] = []
+    for j in i + 1..<b {
+      if p.ts[j].kind == Kind.Ident { bounds = bounds.push(name(p, j)) }
+    }
+    TypeKind.Dyn(bounds)
+  } else if p.ts[i].kind == Kind.Int { TypeKind.Const(first) }
+  else if i + 2 < b && p.w[i + 1] == "." { TypeKind.Projection(first, name(p, i + 2)) }
+  else {
+    let args: Array[TypeExpr] = if i + 1 < b && p.w[i + 1] == "[" { types(p, i + 1) } else { [] }
+    TypeKind.Named(first, args)
+  }
+  TypeExpr { span: span(p, i, b), kind }
+}
+
+fn generics(p: Input, open: Int) -> Array[TypeParam] {
+  let mut out: Array[TypeParam] = []
+  if p.w[open] != "[" {
+    return out
+  }
+  let mut i = open + 1
+  while i < p.close[open] {
+    let end = until(p, i, p.close[open], [","])
+    let constant = p.w[i] == "const"
+    if constant { i += 1 }
+    let mut bounds: Array[TypeExpr] = []
+    let mut j = i + 2
+    while j < end {
+      let stop = until(p, j, end, ["+"])
+      bounds = bounds.push(ty(p, j, stop))
+      j = stop + 1
+    }
+    if i < end { out = out.push(TypeParam { name: name(p, i), constant, bounds }) }
+    i = end + 1
+  }
+  out
+}
+
+struct Prefix { next: Int, attrs: Array[Attribute], visibility: Visibility, asynchronous: Bool }
+
+fn prefix(p: Input, a: Int, b: Int) -> Prefix {
+  let mut i = a
+  let mut attrs: Array[Attribute] = []
+  let mut visibility = Visibility.Private
+  let mut asynchronous = false
+  while i < b {
+    if p.w[i] == "@" && i + 1 < b {
+      let key = name(p, i + 1)
+      i += 2
+      let mut arguments: Array[Name] = []
+      if i < b && p.w[i] == "(" {
+        arguments = words(p, i + 1, p.close[i])
+        i = p.close[i] + 1
+      }
+      attrs = attrs.push(Attribute { name: key, arguments })
+    } else if p.w[i] == "pub" {
+      visibility = Visibility.Public
+      i += 1
+      if i < b && p.w[i] == "(" {
+        visibility = Visibility.Package
+        i = p.close[i] + 1
+      }
+    } else if modifier(p.w[i]) {
+      if p.w[i] == "async" { asynchronous = true }
+      i += 1
+    } else if sep(p.w[i]) { i += 1 } else { break }
+  }
+  Prefix { next: i, attrs, visibility, asynchronous }
+}
+
+fn literal(l: Lexed, p: Input, i: Int) -> Result[lexer.Literal, Diagnostic] {
+  let negative = p.w[i] == "-"
+  lexer.decode(l.source, p.ts[if negative { i + 1 } else { i }], negative)
+}
+
+fn syntax(l: Lexed, p: Input, n: Node, a: Int, b: Int) -> Result[Syntax, Diagnostic] {
+  let w = p.w[a]
+  if n.kind == "Statement" {
+    let k = match w {
+      "assert" => Statement.Assert,
+      "yield" => Statement.Yield,
+      "defer" | "errdefer" => Statement.Defer(w == "errdefer"),
+      "let" => {
+        let borrowed = p.w[a + 1] == "local"
+        let mutable = p.w[a + 1] == "mut"
+        let j = if borrowed || mutable { a + 2 } else { a + 1 }
+        if j + 1 < b && (p.w[j + 1] == "=" || p.w[j + 1] == ":") { Statement.Let(name(p, j), borrowed, mutable) }
+        else { Statement.Bind }
+      },
+      _ => {
+        let j = until(p, a, b, ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="])
+        if j < b { Statement.Assign(p.w[j]) } else { Statement.Discard }
+      },
+    }
+    return Ok(Syntax.Stmt(k))
+  }
+  if n.kind == "Pattern" || n.kind == "OrPattern" {
+    let k = if n.kind == "OrPattern" { Pattern.Or }
+    else if w == "_" { Pattern.Wild }
+    else if w == "(" { Pattern.Tuple }
+    else if w == "[" { Pattern.Slice }
+    else if p.w[a + 1] == "@" { Pattern.At(name(p, a)) }
+    else if lexer.is_literal(p.ts[a].kind) || w == "-" || w == "true" || w == "false" { Pattern.Lit(literal(l, p, a)?) }
+    else if p.w[a + 1] == "{" { Pattern.Record(name(p, a), until(p, a + 2, b, [".."]) < b) }
+    else if w == "." { Pattern.Variant(name(p, a + 1)) }
+    else if p.const_names.contains(w) { Pattern.Constant(name(p, a)) }
+    else if a + 1 < b { Pattern.Variant(name(p, a)) }
+    else { Pattern.Bind(name(p, a)) }
+    return Ok(Syntax.Pat(k))
+  }
+  if n.kind == "Type" || n.kind == "TupleType" {
+    return Ok(Syntax.Annotation(ty(p, a, b)))
+  }
+  let tag = n.tag
+  let k = match tag {
+    "Lit" if lexer.is_literal(p.ts[a].kind) || w == "-" || w == "true" || w == "false" => ExprKind.Lit(literal(l, p, a)?),
+    "Try" => ExprKind.Try,
+    "Apply" => ExprKind.Apply,
+    "Closure" => ExprKind.Closure,
+    "Index" => ExprKind.Index,
+    "Match" => ExprKind.Match([]),
+    "Return" => ExprKind.Return,
+    "Break" => ExprKind.Break,
+    "Continue" => ExprKind.Continue,
+    "While" => ExprKind.While,
+    "Loop" => ExprKind.Loop,
+    "For" => ExprKind.For,
+    "Comptime" => ExprKind.Comptime,
+    "If" => ExprKind.If,
+    "Array" => ExprKind.Array,
+    "Tuple" => ExprKind.Tuple,
+    "MacroCall" => ExprKind.MacroCall(name(p, a)),
+    "Record" => ExprKind.Record(name(p, a)),
+    _ if n.kind == "Block" || tag == "Block" => ExprKind.Block,
+    _ if tag.starts_with("Call ") && p.operation_names.contains(w) => ExprKind.Perform(name(p, a)),
+    _ if tag.starts_with("Call ") => ExprKind.Call(name(p, a)),
+    _ if tag.starts_with("Binary ") => ExprKind.Binary(tag[7..<tag.len()]),
+    _ if tag.starts_with("Unary ") => ExprKind.Unary(tag[6..<tag.len()]),
+    _ if tag.starts_with("Field ") => ExprKind.Field(name(p, b - 1)),
+    _ if tag.starts_with("Method ") => {
+      let mut j = a
+      let mut method = a
+      while j < b {
+        if p.w[j] == "." && j + 1 < b { method = j + 1 }
+        j = p.close[j] + 1
+      }
+      if p.operation_names.contains(w) && p.w[method] == "handle" { ExprKind.Handle(name(p, a)) } else { ExprKind.Method(name(p, method)) }
+    },
+    _ => ExprKind.Var(name(p, a)),
+  }
+  Ok(Syntax.Expr(k))
+}
+
+// Reduce the postorder stream without walking an expression recursively.
+// The stack contains the roots of disjoint, completed subtrees.
+fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Result[Array[Expr], Diagnostic] {
+  let mut arena = previous
+  let mut roots: Array[Int] = []
+  for n in input {
+    if n.start >= n.span_end || n.kind == "Primary" && (n.tag == "" || n.tag == "Block") { continue }
+    let a = index(p, n.start)
+    let b = index(p, n.end)
+    let mut first = roots.len()
+    while first > 0 && arena[roots[first - 1]].span.start >= n.start { first -= 1 }
+    let mut children = roots[first..<roots.len()]
+    let mut kind = syntax(l, p, n, a, b)?
+    if n.tag == "Match" && n.kind == "Expression" && children.len() == 2 {
+      // Inline pattern test. Synthetic alternatives have zero width.
+      let at = Span { start: n.span_end, end: n.span_end }
+      let yes = arena.len()
+      arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Bool(true))), children: [] })
+      arena = arena.push(Expr { span: at, kind: Syntax.Pat(Pattern.Wild), children: [] })
+      arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.Lit(lexer.Literal.Bool(false))), children: [] })
+      let arms = [
+        ast.Arm { pattern: children[1], guard: None, body: yes, implicit: false, let_else: false },
+        ast.Arm { pattern: yes + 1, guard: None, body: yes + 2, implicit: true, let_else: false },
+      ]
+      kind = Syntax.Expr(ExprKind.Match(arms))
+      children = children.concat([yes, yes + 1, yes + 2])
+    } else if n.tag == "Match" {
+      let mut arms: Array[ast.Arm] = []
+      let mut j = 1
+      while j + 1 < children.len() {
+        let pat = children[j]
+        let after = index(p, arena[pat].span.end)
+        let guarded = p.w[after] == "if" && j + 2 < children.len()
+        let guard = if guarded { Some(children[j + 1]) } else { None }
+        j += if guarded { 3 } else { 2 }
+        arms = arms.push(ast.Arm { pattern: pat, guard, body: children[j - 1], implicit: false, let_else: false })
+      }
+      kind = Syntax.Expr(ExprKind.Match(arms))
+    } else if n.kind == "Statement" && p.w[a] == "let" && children.len() >= 2 {
+      let last = children[children.len() - 1]
+      let open = index(p, arena[last].span.start)
+      if open > a && p.w[open] == "{" && p.w[open - 1] == "else" {
+        if children.len() == 2 {
+          let key = name(p, a + 1)
+          let pat = if key.text == "_" { Pattern.Wild } else { Pattern.Variant(key) }
+          children = [arena.len()].concat(children)
+          arena = arena.push(Expr { span: key.span, kind: Syntax.Pat(pat), children: [] })
+        }
+        let fallback = arena[last]
+        arena[last] = Expr { span: Span { start: p.ts[open - 1].start, end: fallback.span.end }, ..fallback }
+        kind = Syntax.Stmt(Statement.LetElse)
+      }
+    } else if n.kind == "Block" {
+      // Fold from the right so each success arm owns the remaining suffix.
+      let mut j = children.len()
+      while j > 0 {
+        j -= 1
+        let item = arena[children[j]]
+        if item.kind != Syntax.Stmt(Statement.LetElse) { continue }
+        let pat = item.children[0]
+        let value = item.children[1]
+        let fallback = item.children[2]
+        let success = arena.len()
+        let rest = Span { start: item.span.end, end: n.span_end }
+        arena = arena.push(Expr { span: rest, kind: Syntax.Expr(ExprKind.Block), children: children[j + 1..<children.len()] })
+        arena = arena.push(Expr { span: arena[fallback].span, kind: Syntax.Pat(Pattern.Wild), children: [] })
+        let arms = [
+          ast.Arm { pattern: pat, guard: None, body: success, implicit: false, let_else: false },
+          ast.Arm { pattern: success + 1, guard: None, body: fallback, implicit: false, let_else: true },
+        ]
+        children = children[0..<j].push(arena.len())
+        arena = arena.push(Expr { span: item.span, kind: Syntax.Expr(ExprKind.Match(arms)), children: [value, pat, success, success + 1, fallback] })
+      }
+    }
+    roots = roots[0..<first].push(arena.len())
+    arena = arena.push(Expr { kind, children, span: Span { start: n.start, end: n.span_end } })
+  }
+  Ok(arena)
+}
+
+struct Method { signature: Prototype, implementation: Option[Function], next: Int, arena: Array[Expr] }
+
+fn method(l: Lexed, p: Input, head: Prefix, b: Int, previous: Array[Expr]) -> Result[Method, Diagnostic] {
+  let mut arena = previous
+  let key = head.next + 1
+  let params_start = until(p, key + 1, b, ["("])
+  let mut params: Array[Param] = []
+  let mut i = params_start + 1
+  while i < p.close[params_start] {
+    let end = until(p, i, p.close[params_start], [","])
+    let borrowed = p.w[i] == "local" && i + 1 < end && p.w[i + 1] != ":"
+    let mutable = p.w[i] == "mut"
+    if borrowed || mutable { i += 1 }
+    let colon = until(p, i, end, [":"])
+    let eq = until(p, i, end, ["="])
+    let annotation = if colon < eq { Some(ty(p, colon + 1, eq)) } else { None }
+    let mut default_value: Option[Int] = None
+    if eq + 1 < end {
+      arena = lower(l, p, expr(p, eq + 1, end, 1, 0).nodes, arena)?
+      default_value = Some(arena.len() - 1)
+    }
+    if i < end { params = params.push(Param { name: name(p, i), borrowed, mutable, annotation, default_value }) }
+    i = end + 1
+  }
+  i = p.close[params_start] + 1
+  let mut result: Option[TypeExpr] = None
+  let mut preconditions: Array[Int] = []
+  let mut postconditions: Array[Int] = []
+  let mut measure: Option[Int] = None
+  let mut bounds: Array[ast.WhereBound] = []
+  let mut effect_row = Effects { labels: [], tail: None }
+  while i < b && p.w[i] != "{" {
+    let w = p.w[i]
+    if w == "->" {
+      let start = nl(p, i + 1)
+      i = until(p, start, b, ["effects", "requires", "ensures", "decreases", "where", "{", "\n", ";"])
+      result = Some(ty(p, start, i))
+    } else if w == "effects" && p.w[i + 1] == "{" {
+      effect_row = row(p, i)
+      i = p.close[i + 1] + 1
+    } else if w == "requires" || w == "ensures" || w == "decreases" {
+      let clause = expr(p, nl(p, i + 1), b, 1, 0)
+      arena = lower(l, p, clause.nodes, arena)?
+      if w == "requires" { preconditions = preconditions.push(arena.len() - 1) }
+      else if w == "ensures" { postconditions = postconditions.push(arena.len() - 1) }
+      else { measure = Some(arena.len() - 1) }
+      i = clause.pos
+    } else if i + 2 < b && p.w[i + 1] == ":" {
+      let stop = until(p, i + 2, b, [",", "{", "\n"])
+      bounds = bounds.push(ast.WhereBound { param: name(p, i), bound: ty(p, i + 2, stop) })
+      i = stop
+    } else if w == "fn" || w == "type" || w == "@" || w == "pub" || w == "async" { break }
+    else { i = p.close[i] + 1 }
+  }
+  let signature = Prototype { name: name(p, key), generics: generics(p, key + 1), params, result, effect_row, bounds, asynchronous: head.asynchronous }
+  let mut implementation: Option[Function] = None
+  if i < b && p.w[i] == "{" {
+    let body = block(p, i, p.close[i], 0)
+    arena = lower(l, p, body.nodes, arena)?
+    implementation = Some(Function { signature, visibility: head.visibility, attributes: head.attrs, preconditions, postconditions, measure, body: arena.len() - 1 })
+    i = body.pos
+  }
+  Ok(Method { signature, implementation, next: i, arena })
+}
+
+struct Fields { invariants: Array[Int], items: Array[ast.Field], arena: Array[Expr] }
+
+fn fields(l: Lexed, p: Input, open: Int, previous: Array[Expr]) -> Result[Fields, Diagnostic] {
+  let mut arena = previous
+  let mut items: Array[ast.Field] = []
+  let mut invariants: Array[Int] = []
+  let stop = p.close[open]
+  let mut i = open + 1
+  while i < stop {
+    let h = prefix(p, i, stop)
+    i = h.next
+    if i >= stop { break }
+    let end = until(p, i, stop, [",", "\n", ";"])
+    if p.w[i] == "invariant" && i + 1 < end {
+      arena = lower(l, p, expr(p, i + 1, end, 1, 0).nodes, arena)?
+      invariants = invariants.push(arena.len() - 1)
+      i = end + 1
+      continue
+    }
+    let eq = until(p, i, end, ["="])
+    let positional = p.w[open] == "("
+    let key = if positional { Name { text: items.len().to_string(), span: span(p, i, eq) } } else { name(p, i) }
+    let start = if positional || i + 2 > eq { i } else { i + 2 }
+    let mut default_value: Option[Int] = None
+    if eq + 1 < end {
+      arena = lower(l, p, expr(p, eq + 1, end, 1, 0).nodes, arena)?
+      default_value = Some(arena.len() - 1)
+    }
+    items = items.push(ast.Field { name: key, ty: ty(p, start, eq), visibility: h.visibility, attributes: h.attrs, default_value })
+    i = end + 1
+  }
+  Ok(Fields { items, arena, invariants })
+}
+
+fn import_item(p: Input, a: Int, b: Int, visibility: Visibility) -> ast.Import {
+  let mut alias = name(p, a)
+  let mut path = ""
+  let mut names: Array[Name] = []
+  for i in a..<b {
+    if p.w[i] == "as" && i + 1 < b {
+      alias = name(p, i + 1)
+      break
+    }
+    if p.w[i] == "{" {
+      names = words(p, i + 1, p.close[i])
+      break
+    }
+    if p.ts[i].kind == Kind.Ident {
+      alias = name(p, i)
+      if !path.is_empty() { path += "." }
+      path += alias.text
+    }
+  }
+  ast.Import { path, alias, names, visibility }
+}
+
+pub fn parse_syntax(source: String) -> Result[Program, Diagnostic] {
+  let l = lexer.lex(source)
+  let p = prepare(l)
+  let tree = checked(inspect_input(l, p))?
+  let mut module_name: Option[String] = None
+  let first = nl(p, 0)
+  if p.w[first] == "module" {
+    let end = until(p, first + 1, p.ts.len() - 1, ["\n", ";"])
+    module_name = Some(import_item(p, first + 1, end, Visibility.Private).path)
+  }
+  let mut imports: Array[ast.Import] = []
+  let mut aliases: Array[ast.TypeAlias] = []
+  let mut functions: Array[Function] = []
+  let mut operations: Array[Prototype] = []
+  let mut structs: Array[ast.Struct] = []
+  let mut enums: Array[ast.Enum] = []
+  let mut traits: Array[ast.Trait] = []
+  let mut impls: Array[ast.Impl] = []
+  let mut macros: Array[Function] = []
+  let mut proofs: Array[ast.Theorem] = []
+  let mut consts: Array[ast.Const] = []
+  let mut arena: Array[Expr] = []
+  for n in tree.nodes {
+    match n.kind {
+      "Function" | "Import" | "Macro" | "Effect" | "TypeAlias" | "Struct" | "Enum" | "Newtype" | "Const" | "Trait" | "Impl" | "Theorem" => (),
+      _ => continue,
+    }
+    let b = index(p, n.end)
+    let h = prefix(p, index(p, n.start), b)
+    let a = h.next + 1
+    if a >= b { continue }
+    let key = name(p, a)
+    let visibility = h.visibility
+    let params = generics(p, a + 1)
+    let after = if p.w[a + 1] == "[" { p.close[a + 1] + 1 } else { a + 1 }
+    match n.kind {
+      "Import" => { imports = imports.push(import_item(p, a, b, visibility)) },
+      "TypeAlias" if after + 1 < b => {
+        aliases = aliases.push(ast.TypeAlias { name: key, generics: params, target: ty(p, after + 1, b), visibility })
+      },
+      "Function" | "Macro" | "Effect" => {
+        let m = method(l, p, h, b, arena)?
+        arena = m.arena
+        if n.kind == "Effect" { operations = operations.push(m.signature) }
+        match m.implementation {
+          Some(f) => {
+            if n.kind == "Macro" { macros = macros.push(f) }
+            else { functions = functions.push(f) }
+          },
+          None => (),
+        }
+      },
+      "Const" => {
+        let eq = until(p, after, b, ["="])
+        if eq + 1 < b {
+          arena = lower(l, p, expr(p, eq + 1, b, 1, 0).nodes, arena)?
+          consts = consts.push(ast.Const { name: key, ty: ty(p, after + 1, eq), value: arena.len() - 1, visibility })
+        }
+      },
+      "Struct" | "Newtype" => {
+        let open = until(p, after, b, ["{", "("])
+        let fs = fields(l, p, open, arena)?
+        arena = fs.arena
+        let mut members = fs.items
+        if n.kind == "Newtype" && after + 1 < b {
+          let base = ty(p, after + 1, until(p, after + 1, b, ["where"]))
+          members = [ast.Field { name: Name { text: "@inner", span: key.span }, ty: base, visibility: Visibility.Private, attributes: [], default_value: None }]
+        }
+        let generated = derive.expand(derive.Generated { impls, arena }, key, params, h.attrs, members, None)?
+        impls = generated.impls
+        arena = generated.arena
+        for field in members {
+          match field.default_value {
+            Some(body) => { functions = functions.push(default_helper(key, params, field, body)) },
+            None => (),
+          }
+        }
+        structs = structs.push(ast.Struct { invariants: fs.invariants, affine: h.next > 0 && p.w[h.next - 1] == "affine", name: key, generics: params, fields: members, attributes: h.attrs, visibility })
+      },
+      "Enum" => {
+        let mut variants: Array[ast.Variant] = []
+        let open = until(p, after, b, ["{"])
+        let mut i = open + 1
+        while i < p.close[open] {
+          let v = prefix(p, i, p.close[open])
+          i = v.next
+          if i >= p.close[open] { break }
+          let mut items: Array[ast.Field] = []
+          let label = name(p, i)
+          i += 1
+          if p.w[i] == "(" || p.w[i] == "{" {
+            let fs = fields(l, p, i, arena)?
+            arena = fs.arena
+            items = fs.items
+            if p.w[i] == "{" {
+              let payload = Name { text: key.text + "@" + label.text, span: label.span }
+              let generated = derive.expand(derive.Generated { impls, arena }, payload, params, h.attrs, items, None)?
+              impls = generated.impls
+              arena = generated.arena
+              structs = structs.push(ast.Struct { name: payload, generics: params, fields: items, attributes: [], visibility, affine: h.next > 0 && p.w[h.next - 1] == "affine", invariants: [] })
+              let mut args: Array[TypeExpr] = []
+              for g in params { args = args.push(TypeExpr { span: g.name.span, kind: TypeKind.Named(g.name, []) }) }
+              let payload_ty = TypeExpr { span: payload.span, kind: TypeKind.Named(payload, args) }
+              items = [ast.Field { name: payload, ty: payload_ty, visibility, attributes: [], default_value: None }]
+            }
+            i = p.close[i] + 1
+          }
+          variants = variants.push(ast.Variant { name: label, fields: items, attributes: v.attrs })
+        }
+        let generated = derive.expand(derive.Generated { impls, arena }, key, params, h.attrs, [], Some(variants))?
+        impls = generated.impls
+        arena = generated.arena
+        enums = enums.push(ast.Enum { name: key, generics: params, variants, attributes: h.attrs, visibility })
+      },
+      "Trait" | "Impl" => {
+        let open = until(p, a, b, ["{"])
+        let mut methods: Array[Prototype] = []
+        let mut bodies: Array[Function] = []
+        let mut associated: Array[Name] = []
+        let mut i = open + 1
+        while i < p.close[open] {
+          let member = prefix(p, i, p.close[open])
+          i = member.next
+          if i >= p.close[open] { break }
+          if p.w[i] == "fn" {
+            let m = method(l, p, member, p.close[open], arena)?
+            arena = m.arena
+            methods = methods.push(m.signature)
+            match m.implementation { Some(f) => { bodies = bodies.push(f) }, None => () }
+            i = m.next
+          } else {
+            if p.w[i] == "type" { associated = associated.push(name(p, i + 1)) }
+            i = p.close[i] + 1
+          }
+        }
+        if n.kind == "Trait" {
+          let mut supers: Array[Name] = []
+          for j in after..<open { if p.ts[j].kind == Kind.Ident { supers = supers.push(name(p, j)) } }
+          traits = traits.push(ast.Trait { name: key, generics: params, supers, associated, methods, defaults: bodies, visibility })
+        } else {
+          let start = if p.w[a] == "[" { p.close[a] + 1 } else { a }
+          let split = until(p, start, open, ["for"])
+          let interface = if split < open { Some(ty(p, start, split)) } else { None }
+          let target = ty(p, if split < open { split + 1 } else { start }, open)
+          impls = impls.push(ast.Impl { bounds: [], generics: generics(p, a), target, interface, methods: bodies, derived: false })
+        }
+      },
+      "Theorem" => {
+        let open = until(p, after, b, ["{"])
+        let tactics: Array[Name] = if open < b { words(p, open + 1, p.close[open]) } else { [] }
+        proofs = proofs.push(ast.Theorem { name: key, proposition: words(p, after, open), tactics })
+      },
+      _ => (),
+    }
+  }
+  let generated = derive.auto_defaults(derive.Generated { arena, impls }, structs, traits)?
+  arena = generated.arena
+  impls = generated.impls
+  let mut owners = functions
+  for item in impls { if !item.derived { owners = owners.concat(item.methods) } }
+  let lifted = lift(l, p, owners, arena)?
+  arena = lifted.arena
+  functions = witnesses(functions.concat(lifted.items), traits)
+  Ok(Program { cst: tree, module_name, imports, aliases, traits, templates: [], impls, functions, macros, operations, proofs, structs, enums, consts, synthetic: [], arena })
+}
+
+// Default expressions are evaluated at construction time. A private function
+// owns the original expression and its zero-width name follows the field.
+fn default_helper(record: Name, params: Array[TypeParam], field: ast.Field, body: Int) -> Function {
+  let at = field.name.span.end
+  let key = Name { text: record.text + "@default$" + field.name.text, span: Span { start: at, end: at } }
+  let signature = Prototype {
+    name: key, generics: params, params: [], result: Some(field.ty),
+    effect_row: Effects { labels: [], tail: None }, bounds: [], asynchronous: false,
+  }
+  Function {
+    signature, visibility: Visibility.Private, attributes: [], preconditions: [],
+    postconditions: [], measure: None, body,
+  }
+}
+
+@test
+fn typed_declarations() {
+  let program = parse_syntax("module demo\nimport foo.bar as b\nstruct R { pub x: Int = 2 }\npub fn f[T](local xs: Array[T]) -> Int requires xs.len() > 0 { 1 }").unwrap()
+  assert program.module_name == Some("demo")
+  assert program.imports[0].alias.text == "b"
+  assert program.functions[0].signature.name.text == "R@default$x"
+  let f = program.functions[1]
+  assert f.signature.generics[0].name.text == "T"
+  assert f.signature.params[0].borrowed
+  assert f.preconditions.len() == 1
+  assert f.visibility == Visibility.Public
+  assert program.arena[f.body].children.len() == 1
+}
+
+@test
+fn inspect_comptime() {
+  let program = parse_syntax("macro m(x: Int) -> Int {x}\nconst N: Int = 1 / 0\nfn f(){comptime {m!(N)}}").unwrap()
+  assert program.macros.len() == 1
+  assert program.consts.len() == 1
+  let body = program.arena[program.functions[0].body]
+  let ct = program.arena[body.children[0]]
+  assert ct.kind == Syntax.Expr(ExprKind.Comptime)
+  let inner = program.arena[ct.children[0]]
+  assert match program.arena[inner.children[0]].kind { Syntax.Expr(ExprKind.MacroCall(n)) => n.text == "m", _ => false }
+}
+
+// A static method has no receiver to carry its type argument at runtime.
+fn static_traits(traits: Array[ast.Trait]) -> Set[String] {
+  let mut seen: Set[String] = Set.new()
+  for t in traits {
+    for m in t.methods {
+      if m.params.is_empty() || m.params[0].name.text != "self" { seen = seen.insert(t.name.text) }
+    }
+  }
+  loop {
+    let before = seen.len()
+    for t in traits {
+      for parent in t.supers {
+        if seen.contains(parent.text) { seen = seen.insert(t.name.text) }
+      }
+    }
+    if seen.len() == before { break }
+  }
+  seen
+}
+
+fn witness(g: TypeParam) -> Param {
+  let s = g.name.span
+  let key = Name { text: "@" + g.name.text, span: s }
+  let text = Name { text: "String", span: s }
+  let ty = TypeExpr { span: s, kind: TypeKind.Named(text, []) }
+  Param { name: key, annotation: Some(ty), borrowed: false, mutable: false, default_value: None }
+}
+
+fn witnesses(fs: Array[Function], traits: Array[ast.Trait]) -> Array[Function] {
+  let statics = static_traits(traits)
+  let mut declared: Set[String] = Set.new()
+  for t in traits { declared = declared.insert(t.name.text) }
+  let mut out: Array[Function] = []
+  for f in fs {
+    let s = f.signature
+    let mut params = s.params
+    for g in s.generics {
+      if g.constant { continue }
+      let mut bounds = g.bounds
+      for item in s.bounds { if item.param.text == g.name.text { bounds = bounds.push(item.bound) } }
+      for bound in bounds {
+        let key = match bound.kind { TypeKind.Named(n, _) => n.text, _ => "" }
+        let standard = ["Default", "Parse", "Codec", "From", "TryFrom"].contains(key) || !s.asynchronous && ["Add", "Sub", "Mul", "Div", "Rem", "Neg"].contains(key)
+        if statics.contains(key) || standard && !declared.contains(key) {
+          params = params.push(witness(g))
+          break
+        }
+      }
+    }
+    out = out.push(Function { signature: Prototype { params, ..s }, ..f })
+  }
+  out
+}
+
+struct Lifted { items: Array[Function], arena: Array[Expr] }
+
+fn source_order(f: Function) -> Int { f.signature.name.span.start }
+
+fn lift(l: Lexed, p: Input, owners: Array[Function], previous: Array[Expr]) -> Result[Lifted, Diagnostic] {
+  let mut items: Array[Function] = []
+  let mut taken: Set[String] = Set.new()
+  let mut arena = previous
+  for owner in owners.sort_by_key(source_order) {
+    let body = arena[owner.body].span
+    let mut i = index(p, body.start) + 1
+    let b = index(p, body.end)
+    while i + 1 < b {
+      if p.w[i] == "fn" && p.ts[i + 1].kind == Kind.Ident {
+        let head = Prefix { next: i, visibility: Visibility.Private, attrs: [], asynchronous: p.w[i - 1] == "async" }
+        let m = method(l, p, head, b, arena)?
+        arena = m.arena
+        match m.implementation {
+          Some(f) => {
+            let s = f.signature
+            let base = owner.signature.name.text + "$" + s.name.text
+            let mut text = base
+            let mut suffix = 1
+            while taken.contains(text) {
+              suffix += 1
+              text = base + "$" + suffix.to_string()
+            }
+            taken = taken.insert(text)
+            let key = Name { text, ..s.name }
+            items = items.push(Function { signature: Prototype { name: key, ..s }, ..f })
+          },
+          None => (),
+        }
+        i = m.next
+      } else { i += 1 }
+    }
+  }
+  Ok(Lifted { items, arena })
+}
+
+@test
+fn derives() {
+  let program = parse_syntax("@derive(Eq, Ord, Default)\nstruct R { x: Int = 1 }\n@derive(Ord)\nenum E { A, B(Int) }").unwrap()
+  assert program.impls.len() == 4
+  assert program.impls[0].methods.is_empty()
+  assert program.impls[1].methods[0].signature.name.text == "cmp"
+  assert program.impls[2].methods[0].signature.name.text == "default"
+  assert program.impls[3].methods[0].signature.params.len() == 2
+}
+
+@test
+fn pattern_sugar() {
+  let program = parse_syntax("fn f(){let Some(x) = a else { return }; x is Some(y)}").unwrap()
+  let body = program.arena[program.functions[0].body]
+  let outer = program.arena[body.children[0]]
+  let arms = match outer.kind { Syntax.Expr(ExprKind.Match(items)) => items, _ => [] }
+  assert arms[1].let_else
+  let rest = program.arena[arms[0].body]
+  let inner = program.arena[rest.children[0]]
+  assert match inner.kind { Syntax.Expr(ExprKind.Match(items)) => items[1].implicit, _ => false }
 }

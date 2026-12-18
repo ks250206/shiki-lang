@@ -5,6 +5,7 @@ import lexer
 // Postorder intervals into the lossless token tape. Children precede their
 // parent and may cover the same interval (e.g. an expression statement).
 pub struct Node {
+  pub issue: Option[lexer.Diagnostic],
   pub kind: String,
   // The AST excludes trailing trivia. Empty tags mark CST-only wrappers.
   pub tag: String,
@@ -23,7 +24,7 @@ pub fn diagnostic(d: lexer.Diagnostic) -> String {
   format("! {} {} {} {}", d.code, d.start, d.end, lexer.escape(d.message))
 }
 
-pub fn describe(tree: Tree) -> Array[String] {
+pub fn describe_tree(tree: Tree) -> Array[String] {
   let mut lines: Array[String] = []
   for node in tree.nodes {
     lines = lines.push(format("{} {} {}", node.kind, node.start, node.end))
@@ -32,12 +33,167 @@ pub fn describe(tree: Tree) -> Array[String] {
   lines
 }
 
-// Normalized postorder expression events. Names and operators stay visible
-// even when their byte ranges have the same shape.
-pub fn expressions(tree: Tree) -> Array[String] {
+// Expression events come from the typed arena, not the CST tags.
+pub fn expressions(program: Program) -> Array[String] {
   let mut lines: Array[String] = []
-  for n in tree.nodes {
-    if !n.tag.is_empty() { lines = lines.push(format("{} {} {}", n.tag, n.start, n.span_end)) }
+  for e in program.arena {
+    let tag = match e.kind {
+      Syntax.Expr(ExprKind.Lit(v)) => "Lit " + lexer.describe_literal(v),
+      Syntax.Expr(ExprKind.Var(n)) => "Var " + n.text,
+      Syntax.Expr(ExprKind.Call(n)) => "Call " + n.text,
+      Syntax.Expr(ExprKind.Field(n)) => "Field " + n.text,
+      Syntax.Expr(ExprKind.Method(n)) => "Method " + n.text,
+      Syntax.Expr(ExprKind.Unary(op)) => "Unary " + op,
+      Syntax.Expr(ExprKind.Binary(op)) => "Binary " + op,
+      Syntax.Expr(ExprKind.Index) => "Index",
+      Syntax.Expr(ExprKind.Try) => "Try",
+      Syntax.Expr(ExprKind.Block) => "Block",
+      _ => format("{}", e.kind),
+    }
+    lines = lines.push(format("{} {} {}", tag, e.span.start, e.span.end))
   }
   lines
+}
+
+// A span is always a half-open byte interval in Program.cst.input.source.
+// Arena references are postorder indices. Children always have smaller indices.
+pub struct Span { pub start: Int, pub end: Int }
+pub struct Name { pub text: String, pub span: Span }
+pub enum Visibility { Private, Package, Public }
+pub struct Attribute { pub name: Name, pub arguments: Array[Name] }
+pub struct TypeParam { pub name: Name, pub constant: Bool, pub bounds: Array[TypeExpr] }
+pub struct WhereBound { pub param: Name, pub bound: TypeExpr }
+pub struct Effects { pub labels: Array[Name], pub tail: Option[Name] }
+pub struct TypeExpr { pub span: Span, pub kind: TypeKind }
+pub enum TypeKind {
+  Named(Name, Array[TypeExpr]),
+  Tuple(Array[TypeExpr]),
+  Function(Array[TypeExpr], TypeExpr, Effects),
+  Dyn(Array[Name]),
+  Const(Name),
+  Projection(Name, Name),
+}
+pub struct Param { pub name: Name, pub borrowed: Bool, pub mutable: Bool, pub annotation: Option[TypeExpr], pub default_value: Option[Int] }
+pub struct Prototype {
+  pub name: Name,
+  pub generics: Array[TypeParam],
+  pub params: Array[Param],
+  pub result: Option[TypeExpr],
+  pub effect_row: Effects,
+  pub bounds: Array[WhereBound],
+  pub asynchronous: Bool,
+}
+pub struct Function {
+  pub signature: Prototype,
+  pub visibility: Visibility,
+  pub attributes: Array[Attribute],
+  pub preconditions: Array[Int],
+  pub postconditions: Array[Int],
+  pub measure: Option[Int],
+  pub body: Int,
+}
+pub struct Import { pub path: String, pub alias: Name, pub names: Array[Name], pub visibility: Visibility }
+pub struct TypeAlias { pub name: Name, pub generics: Array[TypeParam], pub target: TypeExpr, pub visibility: Visibility }
+pub struct Field { pub name: Name, pub ty: TypeExpr, pub visibility: Visibility, pub attributes: Array[Attribute], pub default_value: Option[Int] }
+pub struct Struct { pub invariants: Array[Int], pub affine: Bool, pub name: Name, pub generics: Array[TypeParam], pub fields: Array[Field], pub attributes: Array[Attribute], pub visibility: Visibility }
+pub struct Variant { pub name: Name, pub fields: Array[Field], pub attributes: Array[Attribute] }
+pub struct Enum { pub name: Name, pub generics: Array[TypeParam], pub variants: Array[Variant], pub attributes: Array[Attribute], pub visibility: Visibility }
+pub struct Trait { pub name: Name, pub generics: Array[TypeParam], pub supers: Array[Name], pub associated: Array[Name], pub methods: Array[Prototype], pub defaults: Array[Function], pub visibility: Visibility }
+pub struct Impl { pub bounds: Array[WhereBound], pub generics: Array[TypeParam], pub target: TypeExpr, pub interface: Option[TypeExpr], pub methods: Array[Function], pub derived: Bool }
+pub struct Const { pub name: Name, pub ty: TypeExpr, pub value: Int, pub visibility: Visibility }
+pub struct Theorem { pub name: Name, pub proposition: Array[Name], pub tactics: Array[Name] }
+
+pub enum Pattern {
+  Wild, Constant(Name), Bind(Name), Lit(lexer.Literal), Variant(Name), Record(Name, Bool),
+  Tuple, Slice, Or, At(Name), Range(Bool), StrPrefix(String),
+}
+pub struct Arm { pub pattern: Int, pub guard: Option[Int], pub body: Int, pub implicit: Bool, pub let_else: Bool }
+pub enum Statement { LetElse, Let(Name, Bool, Bool), Bind, Assign(String), Assert, Discard, Defer(Bool), Yield }
+pub enum ExprKind {
+  Lit(lexer.Literal), Var(Name), Unary(String), Binary(String), Call(Name), Apply, Method(Name), Field(Name),
+  Perform(Name), Handle(Name), MacroCall(Name), Index, Try, Array, Tuple, Block, If, Match(Array[Arm]), Closure, Return, Break, Continue, While, For, Loop,
+  Record(Name), Comptime, Quantifier(Bool),
+}
+pub enum Syntax { Expr(ExprKind), Stmt(Statement), Pat(Pattern), Annotation(TypeExpr) }
+pub struct Expr { pub span: Span, pub kind: Syntax, pub children: Array[Int] }
+pub struct Program {
+  pub cst: Tree,
+  pub module_name: Option[String],
+  pub imports: Array[Import],
+  pub aliases: Array[TypeAlias],
+  pub traits: Array[Trait],
+  pub templates: Array[Trait],
+  pub impls: Array[Impl],
+  pub functions: Array[Function],
+  pub macros: Array[Function],
+  pub operations: Array[Prototype],
+  pub proofs: Array[Theorem],
+  pub structs: Array[Struct],
+  pub enums: Array[Enum],
+  pub consts: Array[Const],
+  pub synthetic: Array[(Span, Span)],
+  pub arena: Array[Expr],
+}
+
+fn named(kind: String, n: Name) -> String {
+  format("{} {} {} {}", kind, n.text, n.span.start, n.span.end)
+}
+
+// Source function names, type parameters and local parameter positions.
+// This projection can be compared independently of body desugaring.
+pub fn signatures(program: Program) -> Array[String] {
+  let mut lines: Array[String] = []
+  for f in program.functions {
+    let s = f.signature
+    lines = lines.push(named("fn", s.name))
+    for g in s.generics {
+      lines = lines.push(named(if g.constant { "const" } else { "generic" }, g.name))
+    }
+    let mut i = 0
+    for p in s.params {
+      if p.borrowed { lines = lines.push(format("local {}", i)) }
+      i += 1
+    }
+    lines = lines.push(format("params {} async {}", i, s.asynchronous))
+  }
+  for item in program.impls {
+    if !item.derived { continue }
+    match item.interface {
+      Some(t) => {
+        match t.kind {
+          TypeKind.Named(n, _) => { lines = lines.push(named("derive", n)) },
+          _ => (),
+        }
+      },
+      None => (),
+    }
+    for m in item.methods { lines = lines.push(named("method", m.signature.name)) }
+  }
+  lines
+}
+
+pub fn describe(program: Program) -> Array[String] {
+  let mut out = describe_tree(program.cst).concat(["--"]).concat(signatures(program))
+  out = out.push(format("module {}", program.module_name))
+  for item in program.imports { out = out.push(format("import {}", item)) }
+  for item in program.aliases { out = out.push(format("alias {}", item)) }
+  for item in program.structs { out = out.push(format("struct {}", item)) }
+  for item in program.enums { out = out.push(format("enum {}", item)) }
+  for item in program.traits { out = out.push(format("trait {}", item)) }
+  for item in program.impls { out = out.push(format("impl {}", item)) }
+  for item in program.functions { out = out.push(format("function {}", item)) }
+  for item in program.operations { out = out.push(format("effect {}", item)) }
+  for item in program.macros { out = out.push(format("macro {}", item)) }
+  for item in program.consts { out = out.push(format("const {}", item)) }
+  for item in program.proofs { out = out.push(format("proof {}", item)) }
+  let mut i = 0
+  for e in program.arena {
+    let tag = match e.kind {
+      Syntax.Expr(ExprKind.Lit(value)) => "Lit " + lexer.describe_literal(value),
+      _ => format("{}", e.kind),
+    }
+    out = out.push(format("{} {} {} {} {}", i, tag, e.span.start, e.span.end, e.children))
+    i += 1
+  }
+  out
 }

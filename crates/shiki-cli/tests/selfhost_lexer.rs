@@ -8,7 +8,7 @@
 //! literal values (also negated), and every `SHK-L001`/`SHK-L002`
 //! diagnostic with its code, span and message.
 
-use shiki_syntax::{Kind, Literal, decode_literal, lex_recovering};
+use shiki_syntax::{Kind, decode_literal, lex_recovering};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -16,38 +16,9 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// The ASCII spelling of `lexer.escape`.
-fn escape(text: &str) -> String {
-    let mut out = String::new();
-    for c in text.chars() {
-        if (' '..='~').contains(&c) && c != '\\' && c != '|' {
-            out.push(c);
-        } else {
-            out.push_str(&format!("\\u{{{:x}}}", c as u32));
-        }
-    }
-    out
-}
-
-fn describe_literal(value: Result<Literal, shiki_syntax::Diagnostic>) -> String {
-    match value {
-        Ok(Literal::Int(n)) => format!("int {n}"),
-        Ok(Literal::Fixed(f)) => format!("fixed {} {f}", f.width().name()),
-        Ok(Literal::Float(f)) => format!("float {}", f.to_bits()),
-        Ok(Literal::Narrow(dtype, f)) => format!("narrow {dtype:?} {}", f.to_bits()),
-        Ok(Literal::String(text)) => format!("string {}", escape(&text)),
-        Ok(Literal::Char(c)) => format!("char {}", escape(&c.to_string())),
-        Ok(Literal::Bool(b)) => format!("bool {b}"),
-        Ok(other) => panic!("unexpected literal {other:?}"),
-        Err(d) => format!(
-            "error {} {} {} {}",
-            d.code,
-            d.span.start,
-            d.span.end,
-            escape(&d.message)
-        ),
-    }
-}
+#[path = "selfhost/literal.rs"]
+mod literal;
+use literal::{describe_literal, escape};
 
 /// The dump of `lexer.describe`, built from the reference lexer.
 fn describe(source: &str) -> Vec<String> {

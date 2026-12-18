@@ -145,7 +145,7 @@ fn await_close(ts: Array[Token], ws: Array[String], i: Int) -> Int {
 struct Frame { group: Bool, inner: Int, multiline: Bool }
 
 pub fn format_source(source: String) -> Result[String, Diagnostic] {
-  format_tree(source, parser.parse_syntax(source)?)
+  format_tree(source, parser.parse_tree(source)?)
 }
 
 // Reuse the inspected token stream when comparing both stages.

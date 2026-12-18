@@ -39,10 +39,10 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
   } else if stage == "core" {
     verify.describe(source)
   } else if stage == "recover" {
-    ast.describe(parser.parse_recovering(source))
+    ast.describe_tree(parser.parse_recovering(source))
   } else if stage == "parse" {
     match parser.parse_syntax(source) {
-      Ok(tree) => ast.describe(tree).concat(["--"]).concat(ast.expressions(tree)),
+      Ok(program) => ast.describe(program),
       Err(d) => [ast.diagnostic(d)],
     }
   } else {

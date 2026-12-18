@@ -29,7 +29,9 @@ pub use parser::{
     DERIVABLE, EDITION, EFFECTS, OPERATOR_BOUNDS, OPERATORS, RESERVED, STATIC_BOUNDS, parse,
     parse_expression, parse_file, parse_imports, parse_recovering, parse_submission,
 };
-pub use parser::{ModuleInfo, module_info, parse_expression_with_imports, parse_syntax};
+pub use parser::{
+    ModuleInfo, module_info, parse_expression_with_imports, parse_syntax, parse_syntax_recovering,
+};
 
 mod core_types;
 pub mod suggest;
@@ -96,6 +98,9 @@ impl Drop for Cst {
 
 #[derive(Debug)]
 pub struct Program {
+    /// Unexpanded forms retained only by parse_syntax. Executable programs
+    /// use the evaluated constants and expansion records instead.
+    pub syntax: Option<Box<SyntaxInputs>>,
     pub cst: Cst,
     pub module: Option<String>,
     pub imports: Vec<Import>,
@@ -146,6 +151,14 @@ pub struct Program {
     pub package_visible: std::collections::HashSet<Span>,
     /// Package ID that each source file belongs to (0 = entry package).
     pub file_packages: std::collections::HashMap<usize, usize>,
+}
+
+#[derive(Debug, Default)]
+pub struct SyntaxInputs {
+    pub macros: Vec<(Prototype, Expr)>,
+    pub macro_calls: Vec<Span>,
+    pub initializers: Vec<(Name, Expr)>,
+    pub comptime_blocks: Vec<Span>,
 }
 
 /// Effective visibility of a declaration across module and package boundaries.

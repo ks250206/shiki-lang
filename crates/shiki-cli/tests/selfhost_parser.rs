@@ -1,4 +1,7 @@
 //! Batched differential checks for ADR 0278.
+#[path = "selfhost/literal.rs"]
+mod literal;
+use literal::describe_literal;
 use shiki_syntax::{format_source, parse_syntax};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -103,7 +106,9 @@ fn formatting() {
                     run(
                         chunk,
                         r#"println("---492---")
-let tree = parser.parse_recovering(s)
+let program = parser.parse_syntax(s).unwrap()
+let tree = program.cst
+for line in ast.signatures(program) { println(line) }
 for n in tree.nodes {
   match n.kind {
     "Type" | "TupleType" | "Pattern" | "OrPattern" | "Primary" | "Expression" | "Block" | "Statement" | "Program" => (),
@@ -140,6 +145,59 @@ match fmt.format_tree(s,tree) {
         let (decls, got) = parts.next().unwrap().split_once("===source===\n").unwrap();
         let mut cursor = 0;
         let mut reference = String::new();
+        let mut ranges = Vec::new();
+        for child in &program.cst.children {
+            match child {
+                shiki_syntax::Element::Token(t) => cursor = t.span.end,
+                shiki_syntax::Element::Node(n) => {
+                    let start = cursor;
+                    cursor += n.text(s).len();
+                    if n.kind == "Function" {
+                        ranges.push(start..cursor);
+                    }
+                }
+            }
+        }
+        for f in &program.functions {
+            if !f.name.text.contains('$')
+                && (!ranges.iter().any(|r| r.contains(&f.name.span.start))
+                    || f.name.text.contains('@'))
+            {
+                continue;
+            }
+            let mut named = |kind: &str, n: &shiki_syntax::Name| {
+                reference.push_str(&format!(
+                    "{kind} {} {} {}\n",
+                    n.text, n.span.start, n.span.end
+                ));
+            };
+            named("fn", &f.name);
+            for g in &f.generics {
+                named(if g.constant { "const" } else { "generic" }, &g.name);
+            }
+            for i in &f.local_params {
+                reference.push_str(&format!("local {i}\n"));
+            }
+            reference.push_str(&format!(
+                "params {} async {}\n",
+                f.params.len(),
+                f.asynchronous
+            ));
+        }
+        for item in program.impls.iter().filter(|i| i.derived) {
+            let interface = item.interface.as_ref().unwrap();
+            reference.push_str(&format!(
+                "derive {} {} {}\n",
+                interface.text, interface.span.start, interface.span.end
+            ));
+            for m in &item.methods {
+                reference.push_str(&format!(
+                    "method {} {} {}\n",
+                    m.name.text, m.name.span.start, m.name.span.end
+                ));
+            }
+        }
+        cursor = 0;
         for child in &program.cst.children {
             match child {
                 shiki_syntax::Element::Token(t) => cursor = t.span.end,
@@ -191,6 +249,22 @@ fn dump(tree: &shiki_syntax::Cst, pos: &mut usize, out: &mut String) {
 #[test]
 fn syntax_and_recovery() {
     let mut cases = [
+        "fn f(){comptime {x}}",
+        "fn f(){x+=1; y}",
+        "fn f(){a.b[0]=v}",
+        "fn f(){for x in xs {f(x)}}",
+        "fn f(){loop {break}}",
+        "fn f(){let Some(x)=a else {return};x}",
+        "fn f(){P{x:1,y}}",
+        "fn f(){foo[Int](x)}",
+        "fn f(){if a {let x = ;x} else {b}}",
+        "fn f(){fn(x:) {x}}",
+        "fn f(){if a {let x = ; 2};3}",
+        "fn f(){let x = ((1",
+        "fn f(){if a { f(1",
+        "fn f(){let x: Array[] = a}",
+        "fn f() requires {1}",
+        "fn f(){match x {A => 1, B => }}",
         "fn f(){a+b*c}",
         "fn f(x: Int) -> Int { x ** 2 ** 3 }",
         "fn f(){(a+b)*c}",
@@ -242,7 +316,7 @@ fn syntax_and_recovery() {
         &cases,
         r#"println("---492---")
 let tree = parser.parse_recovering(s)
-for line in ast.describe(tree) { println(line) }
+for line in ast.describe_tree(tree) { println(line) }
 match fmt.format_source(s) {
   Ok(_) => println("ok"),
   Err(d) => println(ast.diagnostic(d)),
@@ -251,7 +325,7 @@ match fmt.format_source(s) {
     let mut failures = vec![];
     assert_eq!(actual.matches("---492---\n").count(), cases.len());
     for (s, got) in cases.iter().zip(actual.split("---492---\n").skip(1)) {
-        let (tree, ds) = shiki_syntax::parse_recovering(s, 0);
+        let (tree, ds) = shiki_syntax::parse_syntax_recovering(s, 0);
         assert_eq!(tree.text(s), *s);
         let mut want = String::new();
         dump(&tree, &mut 0, &mut want);
@@ -279,7 +353,11 @@ fn expression(e: &shiki_syntax::Expr, out: &mut String) {
     use shiki_syntax::ExprKind::*;
     let tag = match &e.kind {
         Var(n) => format!("Var {}", n.text),
-        Lit(_) => "Lit".into(),
+        Lit(v) => format!("Lit {}", describe_literal(Ok(v.clone()))),
+        Block(stmts, Some(tail)) if stmts.is_empty() => {
+            expression(tail, out);
+            "Block".into()
+        }
         Binary(op, a, b) => {
             expression(a, out);
             expression(b, out);
@@ -337,6 +415,8 @@ fn normalized_pratt_ast() {
         "a+b<<c&d^e|f",
         "a<b && c!=d",
         "日本+α*β",
+        "true && false",
+        "f(-42, 17u8, 0.25, 'λ', \"日本\")",
     ] {
         let source = format!("fn f(){{{term}}}");
         sources.push(source.clone());
@@ -350,11 +430,8 @@ for line in ast.expressions(parser.parse_syntax(s).unwrap()) { println(line) }"#
     let mut parts = actual.split("---492---\n").skip(1);
     for source in sources {
         let p = parse_syntax(&source).unwrap();
-        let shiki_syntax::ExprKind::Block(_, Some(tail)) = &p.functions[0].body.kind else {
-            panic!("{source}")
-        };
         let mut expected = String::new();
-        expression(tail, &mut expected);
+        expression(&p.functions[0].body, &mut expected);
         assert_eq!(parts.next(), Some(expected.as_str()), "{source}");
     }
     assert!(parts.next().is_none());
@@ -381,4 +458,20 @@ fn shape(program: &shiki_syntax::Program) -> Vec<String> {
         });
     }
     out
+}
+
+// The production formatter checks local macro resolution via module_info.
+// Inspect mode deliberately accepts an unresolved invocation.
+#[test]
+fn unexpanded_macro() {
+    let source = "fn f(){x!(1)}";
+    let actual = run(
+        &[source.to_owned()],
+        "for line in ast.describe_tree(parser.parse_recovering(s)) { println(line) }",
+    );
+    let (tree, diagnostics) = shiki_syntax::parse_syntax_recovering(source, 0);
+    assert!(diagnostics.is_empty());
+    let mut expected = String::new();
+    dump(&tree, &mut 0, &mut expected);
+    assert_eq!(actual, expected);
 }
