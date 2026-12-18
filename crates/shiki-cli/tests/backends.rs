@@ -4194,3 +4194,149 @@ fn wasm_large_crypto_function_outlining_258() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "0\n");
 }
+
+/// Methods reached only through dynamic dispatch, trait defaults, the
+/// `Ord`, `Display` and `Iterator` hooks, static calls and the standard
+/// library, next to methods nothing calls (#225).
+const METHODS: &str = r#"import std.time
+
+trait Shape {
+  fn area(self: Self) -> Int
+  fn describe(self: Self) -> String { "shape of " + self.area().to_string() }
+}
+struct Sq { n: Int }
+struct Rect { w: Int, h: Int }
+impl Shape for Sq { fn area(self: Self) -> Int { self.n * self.n } }
+impl Shape for Rect {
+  fn area(self: Self) -> Int { self.w * self.h }
+  fn describe(self: Self) -> String { "rect " + self.w.to_string() + "x" + self.h.to_string() }
+}
+
+@derive(Eq)
+struct Version { major: Int, minor: Int }
+impl Ord for Version {
+  fn cmp(self: Self, other: Version) -> Int {
+    if self.major != other.major { self.major.cmp(other.major) } else { self.minor.cmp(other.minor) }
+  }
+}
+impl Display for Version { fn to_string(self: Self) -> String { "v" + self.major.to_string() + "." + self.minor.to_string() } }
+impl Version {
+  fn zero() -> Version { Version { major: 0, minor: 0 } }
+  fn bump(self: Self) -> Version { Version { major: self.major, minor: self.minor + 1 } }
+  fn unused(self: Self) -> String { "UNUSED_METHOD_MARKER" }
+}
+
+struct Countdown { n: Int }
+impl Iterator for Countdown {
+  type Item = Int
+  fn next(self: Countdown) -> Option[(Int, Countdown)] {
+    if self.n <= 0 { None } else { Some((self.n, Countdown { n: self.n - 1 })) }
+  }
+}
+
+fn main() effects { Console } {
+  let shapes: Array[dyn Shape] = [Sq { n: 3 }, Rect { w: 2, h: 5 }]
+  for s in shapes { println(s.describe()) }
+  let vs = [Version { major: 1, minor: 2 }, Version { major: 0, minor: 9 }, Version.zero().bump()]
+  println(vs.sort_by(fn(a: Version, b: Version) { a.cmp(b) }))
+  println(vs[0].max(vs[1]))
+  println(vs[0] == Version { major: 1, minor: 2 })
+  println(Version.zero().to_string())
+  println(Version.zero())
+  let mut total = 0
+  for i in (Countdown { n: 4 }) { total += i }
+  println(total)
+  match time.date("2024-02-28") {
+    Ok(d) => match d.add_days(1) {
+      Ok(next) => println(next.to_string()),
+      Err(e) => println(e),
+    },
+    Err(e) => println(e),
+  }
+}
+"#;
+
+const METHODS_OUTPUT: &str = "shape of 9\nrect 2x5\n[Version { major: 0, minor: 1 }, Version { major: 0, minor: 9 }, Version { major: 1, minor: 2 }]\nv1.2\ntrue\nv0.0\nv0.0\n10\n2024-02-29\n";
+
+/// The `(owner, method)` arms of the generated method dispatch.
+fn dispatched_methods(code: &str) -> Vec<String> {
+    let start = code.find("\nfn method(").expect("method dispatch");
+    let end = start + code[start..].find("\n}\n").unwrap();
+    code[start..end]
+        .split("=>")
+        .filter_map(|arm| {
+            let arm = arm.trim_start_matches([' ', '\n', ',']);
+            let arm = &arm[arm.rfind("(\"")?..];
+            let arm = &arm[..=arm.find(')')?];
+            arm.contains("\",\"").then(|| arm.to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn methods_nothing_calls_are_not_lowered() {
+    let program =
+        shiki_syntax::load(METHODS, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();
+    let checked = shiki_interpreter::check(&program).unwrap();
+    for wasm in [false, true] {
+        let lowered = checked.lower_linked("&[]", wasm).unwrap();
+        let linked = lowered.linked.as_deref().expect("a full-runtime program");
+        for code in [linked, &lowered.code] {
+            assert!(!code.contains("UNUSED_METHOD_MARKER"), "wasm={wasm}");
+            let methods = dispatched_methods(code);
+            for kept in [
+                "(\"@::Version\",\"bump\")",
+                "(\"@::Version\",\"@cmp\")",
+                "(\"@::Version\",\"@to_string\")",
+                "(\"@::Countdown\",\"@next\")",
+                "(\"@::Sq\",\"describe\")",
+                "(\"@::Rect\",\"describe\")",
+                "(\"std::time::Date\",\"add_days\")",
+                "(\"std::time::Date\",\"to_string\")",
+            ] {
+                assert!(
+                    methods.iter().any(|m| m == kept),
+                    "wasm={wasm} {kept} {methods:?}"
+                );
+            }
+            for pruned in [
+                "(\"@::Version\",\"unused\")",
+                "(\"std::time::Date\",\"add_months\")",
+                "(\"std::time::Timestamp\",\"format_with\")",
+            ] {
+                assert!(!methods.iter().any(|m| m == pruned), "wasm={wasm} {pruned}");
+            }
+        }
+    }
+    // A library keeps every method: its caller is not in the program.
+    let library = "struct P { x: Int }\nimpl P { fn unused(self: Self) -> String { \"UNUSED_METHOD_MARKER\" } }\npub fn make(x: Int) -> Int { P { x: x }.x }\n";
+    let program = shiki_syntax::parse(library).unwrap();
+    let checked = shiki_interpreter::check(&program).unwrap();
+    assert!(
+        checked
+            .lower_library()
+            .unwrap()
+            .contains("UNUSED_METHOD_MARKER")
+    );
+}
+
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn lowered_methods_run_on_every_target() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("methods.shiki");
+    fs::write(&file, METHODS).unwrap();
+    for target in ["interpreter", "js", "native", "wasm"] {
+        let mut args = vec!["run", file.to_str().unwrap()];
+        if target != "interpreter" {
+            args.extend(["--target", target]);
+        }
+        let out = cli(&args);
+        assert!(out.status.success(), "{target} {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            METHODS_OUTPUT,
+            "{target}"
+        );
+    }
+}
