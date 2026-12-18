@@ -7,6 +7,6 @@ import Support from '../../../../Support.astro'
 
 This table is generated directly from `capabilities.json` and `specification/support.json` — the exact same data reported by `shiki doctor`.
 
-The experimental [two-stage typed IR (ADR 0258)](https://github.com/ks250206/shiki-lang/blob/main/specification/0258-two-stage-typed-ir.md) defines HIR for checked expressions and Core for explicit evaluation order. Tests construct branches and direct calls in both forms. Existing execution paths are unchanged.
+The experimental [two-stage typed IR (ADR 0258)](https://github.com/ks250206/shiki-lang/blob/main/specification/0258-two-stage-typed-ir.md) defines HIR for checked expressions and Core for explicit evaluation order. [Basic lowering (ADR 0260)](https://github.com/ks250206/shiki-lang/blob/main/specification/0260-checked-to-hir-and-core-basic-lowering.md) supports Unit, Int, Bool, immutable let bindings, if expressions, direct calls, return, and checked integer addition. It reports unsupported constructs with source locations before execution. Existing execution paths are unchanged.
 
 <Support lang="en" />

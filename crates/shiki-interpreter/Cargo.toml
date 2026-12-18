@@ -108,3 +108,7 @@ path = "tests/ir.rs"
 [[test]]
 name = "ir_verify_dump"
 path = "tests/ir_verify_dump.rs"
+
+[[test]]
+name = "ir_lower"
+path = "tests/ir_lower.rs"
