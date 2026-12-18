@@ -638,6 +638,68 @@ enum Mode {
     Producer,
 }
 
+/// An impl method or an inherited trait default of a program, with the
+/// arms through which the generated `call`, `task`, `method` and
+/// `method_task` run it. It is lowered once emitted code can reach it
+/// (#225).
+struct MethodUnit<'f> {
+    /// `m{impl}_{method}` or `t{default}`, the Rust name of its unit.
+    id: String,
+    function: &'f Function,
+    /// The method names, hook names and hook function names that reach it
+    /// when emitted code names them in a string literal.
+    names: Vec<String>,
+    funcs: String,
+    tasks: String,
+    methods: String,
+    wild_methods: String,
+    task_methods: String,
+    wild_task_methods: String,
+    /// The receiver owners that its `method` arms name.
+    owners: Vec<&'f str>,
+    live: bool,
+    lowered: bool,
+}
+
+impl<'f> MethodUnit<'f> {
+    fn new(id: String, function: &'f Function) -> Self {
+        Self {
+            id,
+            function,
+            names: Vec::new(),
+            funcs: String::new(),
+            tasks: String::new(),
+            methods: String::new(),
+            wild_methods: String::new(),
+            task_methods: String::new(),
+            wild_task_methods: String::new(),
+            owners: Vec::new(),
+            live: false,
+            lowered: false,
+        }
+    }
+}
+
+/// Whether generated code names `name` in a string literal, the only way
+/// a method name reaches the generated `method` and `call` (#225).
+fn mentions_name(code: &str, name: &str) -> bool {
+    let quoted = format!("{name:?}");
+    code.contains(quoted.as_str())
+}
+
+/// Whether generated code names the unit `id` (`m1_2`, `t0`) other than as
+/// a prefix of a longer name: a static call of a method (ADR 0231) or of
+/// one of its typed entries (`m1_2_n`).
+fn mentions_id(code: &str, id: &str) -> bool {
+    let bytes = code.as_bytes();
+    code.match_indices(id).any(|(at, _)| {
+        let before = at.checked_sub(1).map(|i| bytes[i]);
+        let after = bytes.get(at + id.len()).copied();
+        !before.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !after.is_some_and(|b| b.is_ascii_digit())
+    })
+}
+
 /// The runtime modules of a full-runtime program (ADR 0220).
 struct Modules {
     standard: std::collections::BTreeSet<&'static str>,
@@ -1041,9 +1103,7 @@ impl Checked<'_> {
         let mut tasks = String::new();
         let mut producers = String::new();
         let mut methods = String::new();
-        let mut wild_methods = String::new();
         let mut task_methods = String::new();
-        let mut wild_task_methods = String::new();
         let mut owners = String::new();
         // The owners that `methods` and `task_methods` name.
         let mut owned: HashSet<&str> = HashSet::new();
@@ -1145,9 +1205,14 @@ impl Checked<'_> {
             }
         }
         lower.coop_sync = compute_coop_sync(self.program, self, &lower.synchronous);
+        // Impl methods and inherited trait defaults are lowered only once
+        // emitted code can reach them (#225), like functions (ADR 0211).
+        // A library keeps every one.
+        let mut candidates: Vec<MethodUnit> = Vec::new();
         for (i, imp) in self.program.impls.iter().enumerate() {
             for (j, f) in imp.methods.iter().enumerate() {
-                let id = format!("m{i}_{j}");
+                let mut unit = MethodUnit::new(format!("m{i}_{j}"), f);
+                let id = &unit.id;
                 // A standard-trait method runs under its hook name, and every
                 // one is callable by name for static dispatch (ADR 0104).
                 let hook = self.globals.hooks.get(&(std::ptr::from_ref(f) as usize));
@@ -1155,93 +1220,112 @@ impl Checked<'_> {
                 if let Some(hook) = hook {
                     // The hook comes first in `call`, so its name keeps the match.
                     if task {
-                        writeln!(tasks, "{:?}=>Box::pin({id}(a,d)),", hook.function()).unwrap();
+                        writeln!(unit.tasks, "{:?}=>Box::pin({id}(a,d)),", hook.function())
+                            .unwrap();
                     } else {
-                        writeln!(funcs, "{:?}=>{id}(a,d),", hook.function()).unwrap();
+                        writeln!(unit.funcs, "{:?}=>{id}(a,d),", hook.function()).unwrap();
                     }
+                    // `call` finds it by this name, and `hooks::user` builds
+                    // the name from the hook's own (ADR 0174).
+                    unit.names.push(hook.function());
+                    unit.names.push(hook.name.clone());
                 }
                 if task {
                     // An async method prepares its task (ADR 0200); one of a
                     // built-in type runs under its qualified name (ADR 0174).
                     let (owner, name) =
                         hook.map_or((&imp.target.text, &f.name.text), |h| (&h.owner, &h.name));
+                    let id = &unit.id;
                     if owner == "*" {
                         writeln!(
-                            wild_task_methods,
+                            unit.wild_task_methods,
                             "(_,{name:?})=>{{a.insert(0,v);Box::pin({id}(a,d+1))}},"
                         )
                         .unwrap();
                     } else {
-                        owned.insert(owner.as_str());
+                        unit.owners.push(owner.as_str());
                         writeln!(
-                            task_methods,
+                            unit.task_methods,
                             "({owner:?},{name:?})=>{{a.insert(0,v);Box::pin({id}(a,d+1))}},"
                         )
                         .unwrap();
                     }
+                    unit.names.push(name.clone());
                 } else if hook.is_none_or(|h| h.receiver) {
                     let (owner, name) =
                         hook.map_or((&imp.target.text, &f.name.text), |h| (&h.owner, &h.name));
+                    let id = &unit.id;
                     if owner == "*" {
                         writeln!(
-                            wild_methods,
+                            unit.wild_methods,
                             "(_,{name:?})=>{{a.insert(0,v);Ok({id}(a,d+1)?)}},"
                         )
                         .unwrap();
                     } else {
-                        owned.insert(owner.as_str());
+                        unit.owners.push(owner.as_str());
                         writeln!(
-                            methods,
+                            unit.methods,
                             "({owner:?},{name:?})=>{{a.insert(0,v);Ok({id}(a,d+1)?)}},"
                         )
                         .unwrap();
                     }
+                    unit.names.push(name.clone());
                 }
-                lower.unit(&mut out, &id, f, None);
+                candidates.push(unit);
             }
         }
         // Default method bodies of traits, shared by every impl that does
         // not define them.
-        let mut defaults: HashMap<usize, String> = HashMap::new();
+        let mut defaults: HashMap<usize, usize> = HashMap::new();
         for (owner, name, f) in &self.globals.inherited {
-            owned.insert(owner.as_str());
             let key = std::ptr::from_ref(*f) as usize;
             let next = defaults.len();
-            let id = defaults.entry(key).or_insert_with(|| {
-                let id = format!("t{next}");
-                lower.unit(&mut out, &id, f, None);
-                id
+            let index = *defaults.entry(key).or_insert_with(|| {
+                candidates.push(MethodUnit::new(format!("t{next}"), f));
+                candidates.len() - 1
             });
+            let unit = &mut candidates[index];
+            unit.owners.push(owner.as_str());
+            let id = &unit.id;
             if f.asynchronous {
                 if owner == "*" {
                     writeln!(
-                        wild_task_methods,
+                        unit.wild_task_methods,
                         "(_,{name:?})=>{{a.insert(0,v);Box::pin({id}(a,d+1))}},"
                     )
                     .unwrap();
                 } else {
                     writeln!(
-                        task_methods,
+                        unit.task_methods,
                         "({owner:?},{name:?})=>{{a.insert(0,v);Box::pin({id}(a,d+1))}},"
                     )
                     .unwrap();
                 }
             } else if owner == "*" {
                 writeln!(
-                    wild_methods,
+                    unit.wild_methods,
                     "(_,{name:?})=>{{a.insert(0,v);Ok({id}(a,d+1)?)}},"
                 )
                 .unwrap();
             } else {
                 writeln!(
-                    methods,
+                    unit.methods,
                     "({owner:?},{name:?})=>{{a.insert(0,v);Ok({id}(a,d+1)?)}},"
                 )
                 .unwrap();
             }
+            unit.names.push(name.clone());
         }
-        methods.push_str(&wild_methods);
-        task_methods.push_str(&wild_task_methods);
+        // The runtime dispatches some hooks by itself (`@cmp` to compare,
+        // `@next` to iterate, `@default` of a tuple's parts): a method under
+        // a hook name that the runtime names stays (#225).
+        for unit in &mut candidates {
+            unit.live = main.is_none()
+                || unit.names.iter().any(|n| {
+                    n.starts_with('@')
+                        && mentions_name(&out[..runtime], n.split('#').next().unwrap_or(n))
+                });
+        }
         if !self.globals.codecs.is_empty() {
             // Named data shapes, each built on first use (ADR 0204).
             let mut helpers = Vec::new();
@@ -1280,31 +1364,76 @@ impl Checked<'_> {
             )
             .unwrap();
         }
-        while let Some(i) = lower.pending.pop() {
-            let f = &self.program.functions[i];
-            if f.extern_c {
-                return Err(Diagnostic::new(
-                    "SHK-B001",
-                    f.name.span,
-                    "extern C requires the native interpreter",
-                ));
+        // Lower what emitted code reaches until nothing new is reached: the
+        // functions it names (ADR 0211), then the methods whose names, hook
+        // names or units it mentions (#225).
+        let mut scanned = runtime;
+        loop {
+            while let Some(i) = lower.pending.pop() {
+                let f = &self.program.functions[i];
+                if f.extern_c {
+                    return Err(Diagnostic::new(
+                        "SHK-B001",
+                        f.name.span,
+                        "extern C requires the native interpreter",
+                    ));
+                }
+                if f.asynchronous {
+                    writeln!(tasks, "{:?}=>Box::pin(f{i}(a,d)),", f.name.text).unwrap();
+                } else {
+                    writeln!(funcs, "{:?}=>f{i}(a,d),", f.name.text).unwrap();
+                }
+                if f.generator {
+                    writeln!(
+                        producers,
+                        "{:?}=>Box::pin(gen{i}(args,d,sink,s)),",
+                        f.name.text
+                    )
+                    .unwrap();
+                }
+                let producer = f.generator.then_some(i);
+                lower.unit(&mut out, &format!("f{i}"), f, producer);
             }
-            if f.asynchronous {
-                writeln!(tasks, "{:?}=>Box::pin(f{i}(a,d)),", f.name.text).unwrap();
-            } else {
-                writeln!(funcs, "{:?}=>f{i}(a,d),", f.name.text).unwrap();
+            let text = &out[scanned..];
+            let mut reached = Vec::new();
+            for (k, unit) in candidates.iter_mut().enumerate() {
+                if !unit.live
+                    && (mentions_id(text, &unit.id)
+                        || unit.names.iter().any(|n| mentions_name(text, n)))
+                {
+                    unit.live = true;
+                }
+                if unit.live && !unit.lowered {
+                    unit.lowered = true;
+                    reached.push(k);
+                }
             }
-            if f.generator {
-                writeln!(
-                    producers,
-                    "{:?}=>Box::pin(gen{i}(args,d,sink,s)),",
-                    f.name.text
-                )
-                .unwrap();
+            scanned = out.len();
+            if reached.is_empty() {
+                break;
             }
-            let producer = f.generator.then_some(i);
-            lower.unit(&mut out, &format!("f{i}"), f, producer);
+            for k in reached {
+                let (id, f) = (candidates[k].id.clone(), candidates[k].function);
+                lower.unit(&mut out, &id, f, None);
+            }
         }
+        // The arms of the methods lowered, in declaration order: specific
+        // owners first, then blanket impls (`*`); hooks come first in `call`.
+        let (mut hook_funcs, mut hook_tasks, mut wild_methods, mut wild_task_methods) =
+            (String::new(), String::new(), String::new(), String::new());
+        for unit in candidates.iter().filter(|u| u.lowered) {
+            hook_funcs.push_str(&unit.funcs);
+            hook_tasks.push_str(&unit.tasks);
+            methods.push_str(&unit.methods);
+            wild_methods.push_str(&unit.wild_methods);
+            task_methods.push_str(&unit.task_methods);
+            wild_task_methods.push_str(&unit.wild_task_methods);
+            owned.extend(unit.owners.iter().copied());
+        }
+        methods.push_str(&wild_methods);
+        task_methods.push_str(&wild_task_methods);
+        funcs.insert_str(0, &hook_funcs);
+        tasks.insert_str(0, &hook_tasks);
         if let Some(error) = lower.unsupported {
             return Err(error);
         }

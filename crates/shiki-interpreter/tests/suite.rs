@@ -24,6 +24,8 @@ mod bigfloat;
 mod bits;
 #[path = "builtin_traits.rs"]
 mod builtin_traits;
+#[path = "call_paths.rs"]
+mod call_paths;
 #[path = "codecs.rs"]
 mod codecs;
 #[path = "comptime.rs"]

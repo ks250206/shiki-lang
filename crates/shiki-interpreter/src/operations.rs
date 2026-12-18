@@ -165,6 +165,22 @@ fn gcd_lcm(op: &str, x: i64, y: i64) -> Option<i64> {
         .and_then(|n| i64::try_from(n).ok())
 }
 
+/// `wrapping_add`, `saturating_add` and the checked arithmetic of an Int.
+fn integer_arithmetic(x: i64, op: &str, args: &[Value], span: Span) -> Result<Value, Diagnostic> {
+    let y = args[0].integer();
+    let result = match op {
+        "wrapping_add" => return Ok(Value::Lit(Literal::Int(x.wrapping_add(y)))),
+        "saturating_add" => return Ok(Value::Lit(Literal::Int(x.saturating_add(y)))),
+        "checked_add" => x.checked_add(y),
+        "checked_sub" => x.checked_sub(y),
+        "checked_mul" => x.checked_mul(y),
+        "checked_div" => x.checked_div(y),
+        "checked_rem" => x.checked_rem(y),
+        _ => unreachable!("checked Int method"),
+    };
+    optional(result.map(|v| Value::Lit(Literal::Int(v))), span)
+}
+
 fn integer_method(base: &Value, op: &str, args: &[Value], span: Span) -> Result<Value, Diagnostic> {
     let int = |n: i64| Value::Lit(Literal::Int(n));
     let fixed = |n: shiki_syntax::Fixed| Value::Lit(Literal::Fixed(Box::new(n)));
@@ -1541,16 +1557,28 @@ pub trait Operations: Sized {
         args: &mut [Value],
         span: Span,
     ) -> Result<Value, Self::Error> {
-        // The common Int methods skip the name comparisons of the arms below,
-        // which reach them last (#225).
+        // The Int methods skip the arms below, which reach them last and
+        // none of which takes an Int with these names first (#225).
         if let Value::Lit(Literal::Int(x)) = base {
             match op {
                 "abs" | "min" | "max" | "pow" => {
                     return Ok(crate::basics::integer(x, op, args, span)?);
                 }
-                "rem_euclid" | "div_euclid" | "signum" => {
+                "rem_euclid" | "div_euclid" | "signum" | "wrapping_sub" | "wrapping_mul"
+                | "saturating_sub" | "saturating_mul" | "wrapping_neg" | "isqrt" | "ilog2"
+                | "ilog10" | "abs_diff" | "gcd" | "lcm" | "is_power_of_two" | "checked_neg"
+                | "checked_abs" | "checked_pow" | "to_string_radix" => {
                     return Ok(integer_method(&base, op, args, span)?);
                 }
+                "wrapping_add" | "saturating_add" | "checked_add" | "checked_sub"
+                | "checked_mul" | "checked_div" | "checked_rem" => {
+                    return Ok(integer_arithmetic(x, op, args, span)?);
+                }
+                "bit" | "count_ones" | "count_zeros" | "leading_zeros" | "rotate_left"
+                | "rotate_right" | "swap_bytes" | "trailing_zeros" | "with_bit" => {
+                    return Ok(bit_method(&base, op, args, span)?);
+                }
+                "to_string" => return Ok(Value::Lit(Literal::String(x.to_string().into()))),
                 _ => {}
             }
         }
@@ -1813,20 +1841,7 @@ pub trait Operations: Sized {
             (Value::Lit(Literal::Int(x)), "abs" | "min" | "max" | "pow") => {
                 crate::basics::integer(*x, op, args, span)?
             }
-            (Value::Lit(Literal::Int(x)), op) => {
-                let y = args[0].integer();
-                let result = match op {
-                    "wrapping_add" => return Ok(Value::Lit(Literal::Int(x.wrapping_add(y)))),
-                    "saturating_add" => return Ok(Value::Lit(Literal::Int(x.saturating_add(y)))),
-                    "checked_add" => x.checked_add(y),
-                    "checked_sub" => x.checked_sub(y),
-                    "checked_mul" => x.checked_mul(y),
-                    "checked_div" => x.checked_div(y),
-                    "checked_rem" => x.checked_rem(y),
-                    _ => unreachable!("checked Int method"),
-                };
-                optional(result.map(|v| Value::Lit(Literal::Int(v))), span)?
-            }
+            (Value::Lit(Literal::Int(x)), op) => integer_arithmetic(*x, op, args, span)?,
             (Value::Lit(Literal::String(s)), op) => string_method(s, op, args, span)?,
             (Value::Lit(Literal::Char(c)), op) => crate::basics::char_method(*c, op, args, span)?,
             (Value::Variant(tag, fields, _), op) => {
