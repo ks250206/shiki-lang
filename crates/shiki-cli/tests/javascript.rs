@@ -570,6 +570,10 @@ fn compare_execution_and_trap_spans() {
         // Early exits leave the callback, not the enclosing function.
         "direct-callback-exits",
         "direct-queries-and-counts",
+        // Enums, Option and Result methods on the native direct path
+        // (ADR 0250).
+        "direct-enums",
+        "direct-results",
         // Plain variable arguments read after the others (ADR 0240).
         "late-arguments",
         "late-arguments-full",

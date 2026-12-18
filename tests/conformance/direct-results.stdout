@@ -1,0 +1,57 @@
+User { age: 30, name: "alice" }
+Ok(User { age: 30, name: "alice" })
+bad line: bob
+Err("bad line: bob")
+bad age: x
+Err("bad age: x")
+User { age: 41, name: "dave" }
+Ok(User { age: 41, name: "dave" })
+Err(Empty)
+true
+empty
+Err(Missing { field: "age" })
+true
+missing age
+Err(BadAge("y"))
+true
+bad age 'y'
+Ok(User { age: 7, name: "gina" })
+false
+gina
+Some(User { age: 9, name: "b" })
+None
+Some(User { age: 9, name: "b" })
+Some(5)
+None
+Ok(3)
+Err("bad line: b")
+Ok(24)
+hal
+Ok(12)
+Some(User { age: 12, name: "hal" })
+None
+true
+false
+12
+Err(["bad", "line:", "x"])
+User { age: 0, name: "bad line: x" }
+Ok(User { age: 1, name: "fallback" })
+bad line: x
+-1
+Some("c")
+Some(User { age: 5, name: "c" })
+None
+true
+Ok(User { age: 5, name: "c" })
+Err("missing 1")
+User { age: 1, name: "d" }
+Some(User { age: 5, name: "c" })
+Some(User { age: 3, name: "a" })
+None
+User { age: 5, name: "c" }
+Some(12)
+None
+Some(7)
+Some(1.5)
+None
+["a", "b", "c"]

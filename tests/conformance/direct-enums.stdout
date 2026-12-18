@@ -1,0 +1,51 @@
+Circle(1.5)
+Rect(2, 3)
+Label { at: (1, 2), text: "hi \"you\"" }
+Empty
+12.75
+Circle(3)
+[Circle(1.5), Rect(2, 3), Label { at: (1, 2), text: "hi \"you\"" }, Empty]
+Num(-3) -> negative
+Num(0) -> zero
+Num(7) -> number
+Word("hello") -> greeting
+Word("ab") -> word
+Sym('+') -> additive
+Sym('\n') -> symbol
+Green
+true
+true
+both red
+go
+blue
+other
+(Red, Red)
+true
+false
+Item { name: "box", shape: Rect(1, 1), tags: ["a", "b"] }
+Rect(2, 2)
+(Some(Word("x")), Blue)
+empty
+hi "you"
+2
+2
+red circle
+Done { code: 3, log: ["finished", "again"] }
+[Idle, Running(0), Running(1), Running(2), Running(3), Done { code: 3, log: ["finished"] }]
+[Running(0), Running(5), Done { code: 1, log: [] }]
+2
+Map{"a": Running(2), "b": Idle}
+done with 3
+1
+9
+Running(2)
+3
+2
+-4
+-0.25
+3
+0
+1
+2
+100
+-1

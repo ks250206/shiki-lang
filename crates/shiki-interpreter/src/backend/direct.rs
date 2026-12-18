@@ -137,6 +137,37 @@ fn write_shown(ty: &Ty, v: &str, nested: bool, depth: usize, code: &mut String) 
             }
             code.push_str("s.push(')');");
         }
+        // A variant shows its name, then its payload items in parentheses;
+        // a struct-like variant shows its hidden payload struct `E@V` as
+        // `V { .. }` (value.rs, ADR 0120).
+        Ty::Named(..) if let Some(sum) = sum(ty) => {
+            write!(code, "match {v} {{").unwrap();
+            for (i, (tag, payload)) in sum.variants.iter().enumerate() {
+                let items: Vec<String> = (0..payload.len())
+                    .map(|j| format!("v{}_{j}", depth + 1))
+                    .collect();
+                write!(code, "{}::V{i}({})=>{{", sum.id, items.join(",")).unwrap();
+                if let [record @ Ty::Named(name, _)] = payload.as_slice()
+                    && name.rsplit("::").next()?.contains('@')
+                {
+                    write_shown(record, &items[0], true, depth + 1, code)?;
+                } else {
+                    write!(code, "s.push_str({:?});", shiki_syntax::variant_name(tag)).unwrap();
+                    if !payload.is_empty() {
+                        code.push_str("s.push('(');");
+                        for (j, (item, x)) in payload.iter().zip(&items).enumerate() {
+                            if j > 0 {
+                                code.push_str("s.push_str(\", \");");
+                            }
+                            write_shown(item, x, true, depth + 1, code)?;
+                        }
+                        code.push_str("s.push(')');");
+                    }
+                }
+                code.push('}');
+            }
+            code.push_str("_=>unreachable!()}");
+        }
         Ty::Named(name, _) => {
             // Fields in name order, as the runtime's record map; a tuple
             // struct shows as its constructor call: `P(1, 2)` (#216).
@@ -184,15 +215,32 @@ thread_local! {
     /// a struct with scalar fields a tuple of one `Rc<Vec<_>>` column per
     /// field (ADR 0109, 0156).
     static FLAT: RefCell<HashMap<String, Vec<(String, Ty)>>> = RefCell::new(HashMap::new());
+    /// The direct enums of the program being lowered: every payload a
+    /// direct value. Each is a Rust enum `Enum{n}` whose variant `V{i}`
+    /// holds the payload of the i-th declared variant as a tuple variant;
+    /// the hidden first variant `Moved` is the `Default` that a moved value
+    /// leaves in its place (ADR 0105), never built, matched or shown.
+    static SUMS: RefCell<HashMap<String, Sum>> = RefCell::new(HashMap::new());
 }
 
-/// Clears [`FLAT`] when lowering ends, also on an early return.
+/// A direct enum: its Rust type and its variants in declaration order, each
+/// with its tag (`Circle`, `Shape@Circle` or `%geo::Circle`) and payload.
+#[derive(Clone)]
+struct Sum {
+    id: String,
+    variants: Variants,
+}
+
+/// The variants of an enum: each tag with its payload types.
+type Variants = Vec<(String, Vec<Ty>)>;
+
+/// Clears [`FLAT`] and [`SUMS`] when lowering ends, also on an early return.
 struct FlatScope;
 
 impl FlatScope {
     fn enter(checked: &Checked<'_>) -> Self {
         let globals = &checked.globals;
-        let candidates: Vec<(String, Vec<(String, Ty)>)> = globals
+        let mut candidates: Vec<(String, Vec<(String, Ty)>)> = globals
             .records
             .iter()
             .filter(|(name, fields)| {
@@ -212,9 +260,32 @@ impl FlatScope {
                 (name.clone(), fields)
             })
             .collect();
-        // Admit a struct once each field is a direct value given the structs
-        // already admitted, so a struct that contains itself never is.
+        // Host and affine enums keep the full runtime. A generic enum is
+        // never admitted: its payloads name its parameters, and its uses
+        // have type arguments.
+        let mut sums: Vec<(String, Variants)> = globals
+            .enums
+            .iter()
+            .filter(|(name, tags)| {
+                !name.starts_with('@') && !globals.affine.contains(*name) && !tags.is_empty()
+            })
+            .filter_map(|(name, tags)| {
+                let variants = tags
+                    .iter()
+                    .map(|tag| Some((tag.clone(), globals.variants.get(tag)?.1.clone())))
+                    .collect::<Option<Vec<_>>>()?;
+                Some((name.clone(), variants))
+            })
+            .collect();
+        // Enums are numbered in name order, so the generated code does not
+        // depend on the order of a hash map.
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        sums.sort_by(|a, b| a.0.cmp(&b.0));
+        // Admit a struct once each field, and an enum once each payload, is
+        // a direct value given the types already admitted, so a type that
+        // contains itself never is: its values could nest without bound.
         FLAT.with(|f| f.borrow_mut().clear());
+        SUMS.with(|s| s.borrow_mut().clear());
         loop {
             let admitted: Vec<_> = candidates
                 .iter()
@@ -224,10 +295,25 @@ impl FlatScope {
                 })
                 .cloned()
                 .collect();
-            if admitted.is_empty() {
+            let enums: Vec<_> = sums
+                .iter()
+                .filter(|(name, variants)| {
+                    SUMS.with(|s| !s.borrow().contains_key(name))
+                        && variants.iter().flat_map(|(_, p)| p).all(stored)
+                })
+                .cloned()
+                .collect();
+            if admitted.is_empty() && enums.is_empty() {
                 break;
             }
             FLAT.with(|f| f.borrow_mut().extend(admitted));
+            SUMS.with(|s| {
+                let mut s = s.borrow_mut();
+                for (name, variants) in enums {
+                    let id = format!("Enum{}", s.len());
+                    s.insert(name, Sum { id, variants });
+                }
+            });
         }
         Self
     }
@@ -236,7 +322,57 @@ impl FlatScope {
 impl Drop for FlatScope {
     fn drop(&mut self) {
         FLAT.with(|f| f.borrow_mut().clear());
+        SUMS.with(|s| s.borrow_mut().clear());
     }
+}
+
+/// The direct enum of an enum type.
+fn sum(ty: &Ty) -> Option<Sum> {
+    let Ty::Named(name, args) = ty else {
+        return None;
+    };
+    if !args.is_empty() {
+        return None;
+    }
+    SUMS.with(|s| s.borrow().get(name).cloned())
+}
+
+/// The direct enum of `ty` and the index of its variant `tag`: the tag of a
+/// constructor or pattern (`Shape.Circle` is `Circle`), which names the
+/// variant whose declared tag shows as the same name.
+fn variant_of(ty: &Ty, tag: &str) -> Option<(Sum, usize)> {
+    let sum = sum(ty)?;
+    let name = shiki_syntax::variant_name(tag);
+    let i = sum
+        .variants
+        .iter()
+        .position(|(t, _)| shiki_syntax::variant_name(t) == name)?;
+    Some((sum, i))
+}
+
+/// The Rust declarations of the direct enums. Each is compared as the
+/// runtime compares variants: by tag, then payload by payload.
+fn sums() -> String {
+    SUMS.with(|s| {
+        let s = s.borrow();
+        let mut sums: Vec<&Sum> = s.values().collect();
+        sums.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut code = String::new();
+        for sum in sums {
+            write!(
+                code,
+                "#[derive(Clone,PartialEq,Default)] enum {} {{#[default] Moved,",
+                sum.id
+            )
+            .unwrap();
+            for (i, (_, payload)) in sum.variants.iter().enumerate() {
+                let items: Vec<String> = payload.iter().filter_map(repr).collect();
+                write!(code, "V{i}({}),", items.join(",")).unwrap();
+            }
+            code.push_str("}\n");
+        }
+        code
+    })
 }
 
 /// The fields of a flat struct type, in tuple order.
@@ -281,6 +417,8 @@ fn takes(ty: &Ty) -> bool {
         Ty::Named(name, items) if name == TUPLE => {
             items.len() <= 12 && items.iter().all(|t| scalar(t).is_some() || takes(t))
         }
+        // A direct enum leaves its hidden `Moved` variant.
+        Ty::Named(..) if sum(ty).is_some() => true,
         Ty::Named(..) => flat(ty).is_some_and(|fields| {
             fields.len() <= 12 && fields.iter().all(|(_, t)| scalar(t).is_some() || takes(t))
         }),
@@ -328,7 +466,7 @@ fn repr(ty: &Ty) -> Option<String> {
         )),
         Ty::Option(item) => Some(format!("Option<{}>", repr(item)?)),
         Ty::Result(ok, err) => Some(format!("Result<{},{}>", repr(ok)?, repr(err)?)),
-        Ty::Named(name, _) if name != TUPLE => row(ty),
+        Ty::Named(name, _) if name != TUPLE => sum(ty).map(|s| s.id).or_else(|| row(ty)),
         // Tuples of direct values are Rust tuples: returning several values
         // (an array and a scalar, say) no longer leaves the direct subset.
         Ty::Named(name, items) if name == TUPLE => {
@@ -454,6 +592,7 @@ fn lower_or_explain(checked: &Checked<'_>, entry: &str) -> Result<(String, bool)
         demanded: RefCell::new(vec![]),
     };
     let mut code = String::from(include_str!("direct.rs.in"));
+    code.push_str(&sums());
     // The bulk Array[F64] kernels are the interpreter's own (ADR 0090).
     writeln!(code, "mod bulk {{\n{}\n}}", include_str!("../bulk.rs")).unwrap();
     writeln!(code, "mod fmath {{\n{}\n}}", include_str!("../fmath.rs")).unwrap();
@@ -822,6 +961,49 @@ impl Direct<'_> {
             {
                 format!("{}({})", tag(&n.text), self.expr(&a[0])?)
             }
+            // A variant of a direct enum: `Shape.Empty` and
+            // `Shape.Rect(w, h)`, whose payload items run in order. A name
+            // the checker did not resolve to one constructor tag (generated
+            // or shared spans, a local named like a variant) keeps the full
+            // runtime.
+            Var(_) | Call(..)
+                if let Some((n, args)) = match &e.kind {
+                    Var(n) => Some((n, &[][..])),
+                    Call(c, a) => Some((&c.name, a.as_slice())),
+                    _ => None,
+                } && sum(ty).is_some()
+                    && !self.is_callable(&n.text)
+                    && !self.functions.contains_key(n.text.as_str())
+                    && (self.checked.constructor_tag(n.span).is_some()
+                        || variant_of(ty, tag(&n.text)).is_some()) =>
+            {
+                let (sum, i) = variant_of(ty, self.checked.constructor_tag(n.span)?)?;
+                let items = match (&sum.variants[i].1[..], args) {
+                    // `Shape.Rect { w: 1.0, h: 2.0 }` builds the hidden
+                    // payload struct `Shape@Rect` (ADR 0120), whose literal
+                    // shares the span, and so the recorded type, of the
+                    // variant.
+                    (
+                        [record @ Ty::Named(name, _)],
+                        [
+                            arg @ Expr {
+                                kind: Struct(payload, fields),
+                                ..
+                            },
+                        ],
+                    ) if payload.text == *name
+                        && self.checked.rewrite(arg).is_none()
+                        && !self.checked.globals.guarded(name) =>
+                    {
+                        vec![self.record(record, fields)?]
+                    }
+                    _ => args
+                        .iter()
+                        .map(|x| self.expr(x))
+                        .collect::<Option<Vec<_>>>()?,
+                };
+                format!("{}::V{i}({})", sum.id, items.join(","))
+            }
             Match(value, arms) => self.matched(value, arms)?,
             // `e?` returns a `None` or an `Err` from the function.
             Try(value) => {
@@ -1041,18 +1223,7 @@ impl Direct<'_> {
                 write!(code, "({},)}}", items.join(",")).unwrap();
                 code
             }
-            Struct(_, fields) => {
-                // Fields run in source order; the tuple is in field order.
-                let order = flat(ty)?;
-                let mut code = String::from("{");
-                for (field, value) in fields {
-                    let k = order.iter().position(|(f, _)| *f == field.text)?;
-                    write!(code, "let a{k}={};", self.expr(value)?).unwrap();
-                }
-                let items: Vec<_> = (0..order.len()).map(|k| format!("a{k}")).collect();
-                write!(code, "({},)}}", items.join(",")).unwrap();
-                code
-            }
+            Struct(_, fields) => self.record(ty, fields)?,
             // `S { f: v, ..base }`: the fields in source order, then the base.
             Update(_, fields, base) => {
                 let order = flat(ty)?;
@@ -1243,6 +1414,14 @@ impl Direct<'_> {
             {
                 self.vector_method(a, &name.text, args, &at)?
             }
+            Method(a, name, args)
+                if matches!(
+                    self.checked.type_at(a.span),
+                    Some(Ty::Option(_) | Ty::Result(..))
+                ) =>
+            {
+                self.combinator(a, &name.text, args, &rust, &at)?
+            }
             Method(a, name, args) if args.is_empty() => {
                 let receiver = self.checked.type_at(a.span)?;
                 match (name.text.as_str(), receiver) {
@@ -1270,21 +1449,15 @@ impl Direct<'_> {
                         format!("({}).{}().to_owned()", self.expr(a)?, name.text)
                     }
                     ("is_empty", Ty::String) => format!("({}).is_empty()", self.expr(a)?),
-                    ("is_some" | "is_none", Ty::Option(_))
-                    | ("is_ok" | "is_err", Ty::Result(..)) => {
-                        format!("({}).{}()", self.expr(a)?, name.text)
-                    }
-                    // operations.rs: `called unwrap on None`, or on the
-                    // `Err` shown as println shows it, cut like an assertion
-                    // operand.
-                    ("unwrap", Ty::Option(_)) => format!(
-                        "(match {} {{Some(x)=>x,None=>trap({at},\"SHK-R003\",\"called unwrap on None\")}})",
+                    // operations.rs, string_method: Rust's own parsers.
+                    ("to_int", Ty::String) => format!("({}).parse::<i64>().ok()", self.expr(a)?),
+                    ("to_f64", Ty::String) => format!(
+                        "({}).parse::<f64>().ok().filter(|x|x.is_finite())",
                         self.expr(a)?
                     ),
-                    ("unwrap", Ty::Result(..)) => format!(
-                        "(match {} {{Ok(x)=>x,r=>trap({at},\"SHK-R003\",format_args!(\"called unwrap on {{}}\",cut({})))}})",
-                        self.expr(a)?,
-                        shown(receiver, "r")?
+                    ("lines", Ty::String) => format!(
+                        "{{let s={};let lines:{rust}=Rc::new(s.lines().map(String::from).collect());lines}}",
+                        self.expr(a)?
                     ),
                     ("to_f64", Ty::Int) => format!("(({}) as f64)", self.expr(a)?),
                     ("to_string", Ty::Int | Ty::F64 | Ty::Bool | Ty::Char) => {
@@ -1482,26 +1655,6 @@ impl Direct<'_> {
                     ),
                     ("insert", Ty::Set(_)) => self.update(a, args, "insert(x0)")?,
                     ("remove", Ty::Map(..) | Ty::Set(_)) => self.update(a, args, "remove(&x0)")?,
-                    ("unwrap_or", Ty::Option(_)) => format!(
-                        "{{let o={};let y={};match o {{Some(x)=>x,None=>y}}}}",
-                        self.expr(a)?,
-                        self.expr(&args[0])?
-                    ),
-                    ("unwrap_or", Ty::Result(..)) => format!(
-                        "{{let o={};let y={};match o {{Ok(x)=>x,Err(_)=>y}}}}",
-                        self.expr(a)?,
-                        self.expr(&args[0])?
-                    ),
-                    ("expect", Ty::Option(_)) => format!(
-                        "{{let o={};let m={};match o {{Some(x)=>x,None=>trap({at},\"SHK-R003\",m)}}}}",
-                        self.expr(a)?,
-                        self.expr(&args[0])?
-                    ),
-                    ("expect", Ty::Result(..)) => format!(
-                        "{{let o={};let m={};match o {{Ok(x)=>x,Err(_)=>trap({at},\"SHK-R003\",m)}}}}",
-                        self.expr(a)?,
-                        self.expr(&args[0])?
-                    ),
                     ("contains" | "starts_with" | "ends_with", Ty::String) => format!(
                         "{{let s={};let p={};s.{}(p.as_str())}}",
                         self.expr(a)?,
@@ -1581,6 +1734,118 @@ impl Direct<'_> {
     fn moved(&self, e: &Expr) -> bool {
         matches!(&e.kind, ExprKind::Var(n) if self.checked.globals.moves.contains(&n.span))
             && self.checked.type_at(e.span).is_some_and(takes)
+    }
+
+    /// A struct literal of the flat struct `ty`: the fields run in source
+    /// order, and the tuple is in field order.
+    fn record(&self, ty: &Ty, fields: &[(Name, Expr)]) -> Option<String> {
+        let order = flat(ty)?;
+        let mut code = String::from("{");
+        for (field, value) in fields {
+            let k = order.iter().position(|(f, _)| *f == field.text)?;
+            write!(code, "let a{k}={};", self.expr(value)?).unwrap();
+        }
+        let items: Vec<_> = (0..order.len()).map(|k| format!("a{k}")).collect();
+        write!(code, "({},)}}", items.join(",")).unwrap();
+        Some(code)
+    }
+
+    /// `let o=..;let x0=..;` for a method call: the receiver, then the
+    /// arguments, as the interpreter evaluates them. A moved receiver whose
+    /// last use follows arguments that cannot assign is read after them,
+    /// as the analysis assumed (ADR 0105). Function arguments are borrowed
+    /// closures, called as `x0(d+1,at,..)`.
+    fn operands(&self, a: &Expr, args: &[Expr]) -> Option<String> {
+        let receiver = format!("let o={};", self.expr(a)?);
+        let late = crate::uniqueness::late_receiver(a, args) && self.moved(a);
+        let mut code = if late {
+            String::new()
+        } else {
+            receiver.clone()
+        };
+        for (i, arg) in args.iter().enumerate() {
+            write!(code, "let x{i}={};", self.argument(arg)?).unwrap();
+        }
+        if late {
+            code.push_str(&receiver);
+        }
+        Some(code)
+    }
+
+    /// The methods of `Option` and `Result` (operations.rs): a callback runs
+    /// at most once, with the call's position for its depth check, as
+    /// `Vm::apply`; a failed `unwrap`, `unwrap_err` or `expect` traps with
+    /// the interpreter's message.
+    fn combinator(
+        &self,
+        a: &Expr,
+        name: &str,
+        args: &[Expr],
+        rust: &str,
+        at: &str,
+    ) -> Option<String> {
+        let receiver = self.checked.type_at(a.span)?;
+        let option = matches!(receiver, Ty::Option(_));
+        // The success and failure arms, and the failure rebuilt.
+        let (yes, no, keep) = if option {
+            ("Some(x)", "None", "None")
+        } else {
+            ("Ok(x)", "Err(e)", "Err(e)")
+        };
+        let success = if option { "Some" } else { "Ok" };
+        // A failure with its payload, if any, for a callback.
+        let failure = if option { "" } else { ",e" };
+        let body = match (name, args.len(), option) {
+            ("is_some" | "is_none", 0, true) | ("is_ok" | "is_err" | "ok" | "err", 0, false) => {
+                format!("o.{name}()")
+            }
+            // `called unwrap on None`, or on the `Err` shown as println
+            // shows it, cut like an assertion operand.
+            ("unwrap", 0, true) => {
+                format!(
+                    "match o {{Some(x)=>x,None=>trap({at},\"SHK-R003\",\"called unwrap on None\")}}"
+                )
+            }
+            ("unwrap", 0, false) => format!(
+                "match o {{Ok(x)=>x,r=>trap({at},\"SHK-R003\",format_args!(\"called unwrap on {{}}\",cut({})))}}",
+                shown(receiver, "r")?
+            ),
+            ("unwrap_err", 0, false) => format!(
+                "match o {{Err(e)=>e,r=>trap({at},\"SHK-R003\",format_args!(\"called unwrap_err on {{}}\",cut({})))}}",
+                shown(receiver, "r")?
+            ),
+            ("unwrap_or", 1, _) => format!("match o {{{yes}=>x,_=>x0}}"),
+            ("expect", 1, _) => format!("match o {{{yes}=>x,_=>trap({at},\"SHK-R003\",x0)}}"),
+            ("ok_or", 1, true) => "match o {Some(x)=>Ok(x),None=>Err(x0)}".into(),
+            ("ok_or_else", 1, true) => {
+                format!("match o {{Some(x)=>Ok(x),None=>Err(x0(d+1,{at}))}}")
+            }
+            ("or", 1, true) => "match o {Some(x)=>Some(x),None=>x0}".into(),
+            ("map", 1, _) => format!("match o {{{yes}=>{success}(x0(d+1,{at},x)),{no}=>{keep}}}"),
+            ("map_err", 1, false) => {
+                format!("match o {{Ok(x)=>Ok(x),Err(e)=>Err(x0(d+1,{at},e))}}")
+            }
+            ("and_then", 1, _) => format!("match o {{{yes}=>x0(d+1,{at},x),{no}=>{keep}}}"),
+            ("filter", 1, true) => format!(
+                "match o {{Some(x)=>if x0(d+1,{at},x.clone()){{Some(x)}}else{{None}},None=>None}}"
+            ),
+            ("unwrap_or_else", 1, _) => {
+                format!("match o {{{yes}=>x,{no}=>x0(d+1,{at}{failure})}}")
+            }
+            ("or_else", 1, _) => {
+                format!("match o {{{yes}=>{success}(x),{no}=>x0(d+1,{at}{failure})}}")
+            }
+            ("is_some_and", 1, true) | ("is_ok_and", 1, false) => {
+                format!("match o {{{yes}=>x0(d+1,{at},x),_=>false}}")
+            }
+            ("is_err_and", 1, false) => format!("match o {{Err(e)=>x0(d+1,{at},e),_=>false}}"),
+            ("map_or", 2, _) => format!("match o {{{yes}=>x1(d+1,{at},x),_=>x0}}"),
+            _ => return None,
+        };
+        Some(format!(
+            "{{{}let r:{rust}={body};r}}",
+            self.operands(a, args)?
+        ))
     }
 
     /// A receiver evaluated before its arguments. Its last use follows
@@ -1859,20 +2124,36 @@ impl Direct<'_> {
                     .rewrites
                     .contains_key(&(std::ptr::from_ref(e) as usize)) =>
             {
-                let shown = |ty: &Ty| match ty {
+                let plain = |ty: &Ty| match ty {
                     Ty::Array(item) => scalar(item).is_some() && unit(item).is_none(),
                     _ => scalar(ty).is_some() && unit(ty).is_none(),
                 };
-                if !shown(self.checked.type_at(l.span)?) {
-                    return self.miss(e.span, "an assertion comparing compound values");
-                }
+                let (lt, rt) = (self.checked.type_at(l.span)?, self.checked.type_at(r.span)?);
                 let test = binary(&Ty::Bool, op, "lhs", "rhs", e.span)?;
-                format!(
-                    "{{let lhs={};let rhs={};if !({test}){{trap({},\"SHK-R003\",assertion({op:?},&lhs,&rhs))}}}}",
-                    self.expr(l)?,
-                    self.expr(r)?,
-                    location(e.span)
-                )
+                let at = location(e.span);
+                if plain(lt) {
+                    format!(
+                        "{{let lhs={};let rhs={};if !({test}){{trap({at},\"SHK-R003\",assertion({op:?},&lhs,&rhs))}}}}",
+                        self.expr(l)?,
+                        self.expr(r)?,
+                    )
+                } else {
+                    // Structs, enums, options and other compound operands
+                    // are equal as the runtime's values are, and show as
+                    // println shows them, cut like any operand.
+                    let quantity = |ty: &Ty| unit(ty).or_else(|| unit(element(ty)?)).is_some();
+                    let (Some(left), Some(right)) = (shown(lt, "lhs"), shown(rt, "rhs")) else {
+                        return self.miss(e.span, "an assertion comparing compound values");
+                    };
+                    if quantity(lt) || quantity(rt) {
+                        return self.miss(e.span, "an assertion comparing compound values");
+                    }
+                    format!(
+                        "{{let lhs={};let rhs={};if !({test}){{trap({at},\"SHK-R003\",format_args!(\"assertion failed: left {op} right; left: {{}}, right: {{}}\",cut({left}),cut({right})))}}}}",
+                        self.expr(l)?,
+                        self.expr(r)?,
+                    )
+                }
             }
             Statement::Assert(e) => format!(
                 "if !({}){{trap({},\"SHK-R003\",\"assertion failed\")}}",
@@ -2099,8 +2380,8 @@ impl Direct<'_> {
                 let op = if inclusive { "..=" } else { ".." };
                 format!("({}{op}{}).contains({place})", bound(lo)?, bound(hi)?)
             }
-            // Alternatives that bind no names.
-            (PatKind::Or(alternatives), _) if p.bindings().is_empty() => {
+            // Alternatives, in order; a test binds no names.
+            (PatKind::Or(alternatives), _) => {
                 let tests = alternatives
                     .iter()
                     .map(|a| self.test(a, ty, place))
@@ -2135,6 +2416,38 @@ impl Direct<'_> {
                         self.test(inner, e, &format!("{place}.as_ref().err().unwrap()"))?
                     ),
                     _ => return None,
+                }
+            }
+            // A variant of a direct enum, then its payload patterns in
+            // order, each against a reference to its item.
+            (PatKind::Variant(n, items), Ty::Named(..))
+                if let Some((sum, i)) = variant_of(ty, tag(&n.text)) =>
+            {
+                let payload = &sum.variants[i].1;
+                if items.len() != payload.len() {
+                    return None;
+                }
+                let k = self.fresh();
+                let mut binders = vec![];
+                let mut tests = vec![];
+                for (j, (p, t)) in items.iter().zip(payload).enumerate() {
+                    let x = format!("q{k}_{j}");
+                    match self.test(p, t, &x)? {
+                        test if test == "true" => binders.push("_".to_owned()),
+                        test => {
+                            binders.push(x);
+                            tests.push(test);
+                        }
+                    }
+                }
+                let variant = format!("{}::V{i}({})", sum.id, binders.join(","));
+                if tests.is_empty() {
+                    format!("matches!({place},{variant})")
+                } else {
+                    format!(
+                        "(match {place} {{{variant}=>{},_=>false}})",
+                        tests.join("&&")
+                    )
                 }
             }
             (PatKind::Struct(_, fields, _), Ty::Named(..)) => {
@@ -2174,7 +2487,25 @@ impl Direct<'_> {
                 )?;
                 self.binds(inner, ty, place, out)?;
             }
-            (PatKind::Or(_), _) if !p.bindings().is_empty() => return None,
+            // Every alternative binds the same names: those of the first
+            // alternative that matches, as eval.rs `matches_pattern`.
+            (PatKind::Or(alternatives), _) if !p.bindings().is_empty() => {
+                let names: Vec<String> = p.bindings().iter().map(|n| local(&n.text)).collect();
+                let mut chain = String::new();
+                for alternative in alternatives {
+                    let test = self.test(alternative, ty, place)?;
+                    let mut binds = String::new();
+                    self.binds(alternative, ty, place, &mut binds)?;
+                    write!(chain, "if {test} {{{binds}({},)}} else ", names.join(",")).unwrap();
+                }
+                let targets: Vec<String> = names.iter().map(|n| format!("mut {n}")).collect();
+                write!(
+                    out,
+                    "let ({},)={chain}{{unreachable!()}};",
+                    targets.join(",")
+                )
+                .unwrap();
+            }
             (PatKind::Variant(n, items), Ty::Named(name, types))
                 if n.text == TUPLE && name == TUPLE =>
             {
@@ -2200,6 +2531,26 @@ impl Direct<'_> {
                     &format!("{place}.as_ref().err().unwrap()"),
                     out,
                 )?;
+            }
+            // Each payload item of the variant that its test matched.
+            (PatKind::Variant(n, items), Ty::Named(..))
+                if let Some((sum, i)) = variant_of(ty, tag(&n.text)) =>
+            {
+                let payload = &sum.variants[i].1;
+                for (j, (p, t)) in items.iter().zip(payload).enumerate() {
+                    if p.bindings().is_empty() {
+                        continue;
+                    }
+                    let binders: Vec<&str> = (0..payload.len())
+                        .map(|m| if m == j { "x" } else { "_" })
+                        .collect();
+                    let item = format!(
+                        "(match {place} {{{}::V{i}({})=>x,_=>unreachable!()}})",
+                        sum.id,
+                        binders.join(",")
+                    );
+                    self.binds(p, t, &item, out)?;
+                }
             }
             (PatKind::Variant(..), _) => {}
             (PatKind::Struct(_, fields, _), Ty::Named(..)) => {
