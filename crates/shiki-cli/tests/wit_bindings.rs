@@ -89,3 +89,44 @@ async fn main() effects { Async, Unsafe, Console } {
         "Ok(north🌙)\n"
     );
 }
+
+#[test]
+fn wit_bindings_round_trips_shiki_build_wit_types_427() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("rt.shiki"),
+        r#"pub enum Status {
+  Good,
+  Bad(Int),
+  Pair(Int, F32),
+}
+
+pub fn check_f32(x: F32) -> Result[Status, String] {
+  if x > 0.0f32 { Ok(Status.Good) } else { Ok(Status.Bad(1)) }
+}
+
+pub fn nested_opt(x: Option[Option[Int]]) -> Option[Option[Int]] {
+  x
+}
+
+pub fn unit_results(flag: Bool) -> Result[Unit, String] {
+  if flag { Ok(()) } else { Err("nope") }
+}
+"#,
+    )
+    .unwrap();
+    success(
+        dir,
+        &["build", "--target", "wit", "-o", "rt.wit", "rt.shiki"],
+    );
+    let generated = success(dir, &["wit-bindings", "rt.wit", "-o", "client.shiki"]);
+    assert!(generated.is_empty());
+    let client = fs::read_to_string(dir.join("client.shiki")).unwrap();
+    assert!(client.contains("pub enum Status"), "{client}");
+    assert!(client.contains("x: F32"), "{client}");
+    assert!(client.contains("Result[Status, String]"), "{client}");
+    assert!(client.contains("Option[Option[Int]]"), "{client}");
+    assert!(client.contains("Result[Unit, String]"), "{client}");
+    success(dir, &["check", "client.shiki"]);
+}

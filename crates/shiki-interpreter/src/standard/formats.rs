@@ -926,7 +926,9 @@ fn from_json_value<M: CodecVm>(
             }
             _ => Err(CodecErr::Data("expected '{'".into())),
         },
-        Shape::Ref(_) | Shape::Witnessed => unreachable!("resolved shape"),
+        Shape::Ref(_) | Shape::Witnessed | Shape::F32 | Shape::Unit | Shape::Result(..) => {
+            unreachable!("resolved shape")
+        }
     }
 }
 
@@ -1554,7 +1556,13 @@ fn from_toml_value<M: CodecVm>(
         Shape::Record(..) | Shape::Map(_) | Shape::EnumMap(..) => {
             Err(CodecErr::Data("expected '{'".into()))
         }
-        Shape::Maybe(_) | Shape::Custom { .. } | Shape::Ref(_) | Shape::Witnessed => {
+        Shape::Maybe(_)
+        | Shape::Custom { .. }
+        | Shape::Ref(_)
+        | Shape::Witnessed
+        | Shape::F32
+        | Shape::Unit
+        | Shape::Result(..) => {
             unreachable!()
         }
     }

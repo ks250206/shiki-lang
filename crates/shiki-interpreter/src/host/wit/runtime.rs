@@ -2,7 +2,7 @@
 //! Lower and lift through the same field offsets, even for flat calls.
 use super::interface::{Function, Kind, Layout};
 use super::{Control, LIMIT, Result, Shape, Value};
-use shiki_syntax::{Literal, Span};
+use shiki_syntax::{Dtype, Literal, Span, TUPLE};
 use std::collections::BTreeMap;
 use wasmi::{
     Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Val,
@@ -74,67 +74,228 @@ impl Guest<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Slot {
-    offset: usize,
-    ty: ValType,
-    boolean: bool,
+fn join_val_type(a: ValType, b: ValType) -> ValType {
+    if a == b {
+        a
+    } else if matches!(
+        (a, b),
+        (ValType::I32, ValType::F32) | (ValType::F32, ValType::I32)
+    ) {
+        ValType::I32
+    } else {
+        ValType::I64
+    }
 }
 
-impl Slot {
-    fn flatten(self, bytes: &[u8]) -> Val {
-        let src = &bytes[self.offset..];
-        match self.ty {
-            ValType::I32 if self.boolean => Val::I32(src[0].into()),
-            ValType::I32 => Val::I32(u32_at(src) as i32),
-            ValType::I64 => Val::I64(i64::from_le_bytes(src[..8].try_into().unwrap())),
-            ValType::F64 => Val::F64(f64::from_le_bytes(src[..8].try_into().unwrap()).into()),
-            _ => unreachable!("checked slot"),
+fn join_case_flat_types<'a>(cases: impl Iterator<Item = Option<&'a Layout>>) -> Vec<ValType> {
+    let mut joined: Vec<ValType> = Vec::new();
+    for layout in cases.flatten() {
+        let mut flat = Vec::new();
+        layout.flat_types(&mut flat);
+        for (i, ty) in flat.into_iter().enumerate() {
+            if let Some(existing) = joined.get_mut(i) {
+                *existing = join_val_type(*existing, ty);
+            } else {
+                joined.push(ty);
+            }
         }
     }
+    joined
+}
 
-    fn unpack(self, val: &Val, data: &mut [u8]) -> Result<()> {
-        let dst = &mut data[self.offset..];
-        match val {
-            Val::I32(v) if self.boolean => {
-                dst[0] = u8::try_from(*v).map_err(|_| "invalid WIT bool")?
-            }
-            Val::I32(v) => dst[..4].copy_from_slice(&v.to_le_bytes()),
-            Val::I64(v) => dst[..8].copy_from_slice(&v.to_le_bytes()),
-            Val::F64(v) => dst[..8].copy_from_slice(&f64::from(*v).to_le_bytes()),
-            _ => unreachable!("checked slot"),
-        }
-        Ok(())
+fn coerce_val(val: Val, target: ValType) -> Val {
+    match (val, target) {
+        (Val::I32(v), ValType::I32) => Val::I32(v),
+        (Val::I64(v), ValType::I64) => Val::I64(v),
+        (Val::F32(v), ValType::F32) => Val::F32(v),
+        (Val::F64(v), ValType::F64) => Val::F64(v),
+        (Val::F32(v), ValType::I32) => Val::I32(f32::from(v).to_bits() as i32),
+        (Val::I32(v), ValType::I64) => Val::I64(i64::from(v as u32)),
+        (Val::F32(v), ValType::I64) => Val::I64(i64::from(f32::from(v).to_bits())),
+        (Val::F64(v), ValType::I64) => Val::I64(f64::from(v).to_bits() as i64),
+        _ => unreachable!("invalid Canonical ABI slot coercion"),
+    }
+}
+
+fn read_disc(bytes: &[u8], disc_size: usize) -> usize {
+    match disc_size {
+        1 => usize::from(bytes[0]),
+        2 => usize::from(u16::from_le_bytes(bytes[..2].try_into().unwrap())),
+        4 => u32_at(bytes) as usize,
+        _ => unreachable!("checked disc_size"),
+    }
+}
+
+fn write_disc(dst: &mut [u8], disc_size: usize, disc: usize) {
+    match disc_size {
+        1 => dst[0] = disc as u8,
+        2 => dst[..2].copy_from_slice(&(disc as u16).to_le_bytes()),
+        4 => dst[..4].copy_from_slice(&(disc as u32).to_le_bytes()),
+        _ => unreachable!("checked disc_size"),
     }
 }
 
 impl Layout {
-    fn slots(&self, offset: usize, out: &mut Vec<Slot>) {
-        let push = |out: &mut Vec<Slot>, offset, ty| {
-            out.push(Slot {
-                offset,
-                ty,
-                boolean: matches!(self.kind, Kind::Bool | Kind::Maybe(_)),
-            })
-        };
+    fn flat_types(&self, out: &mut Vec<ValType>) {
         match &self.kind {
-            Kind::Int => push(out, offset, ValType::I64),
-            Kind::Float => push(out, offset, ValType::F64),
-            Kind::Bool | Kind::Char => push(out, offset, ValType::I32),
+            Kind::Int => out.push(ValType::I64),
+            Kind::Float => out.push(ValType::F64),
+            Kind::F32 => out.push(ValType::F32),
+            Kind::Bool | Kind::Char => out.push(ValType::I32),
             Kind::Text | Kind::List(_) => {
-                push(out, offset, ValType::I32);
-                push(out, offset + 4, ValType::I32);
+                out.push(ValType::I32);
+                out.push(ValType::I32);
             }
             Kind::Maybe(ty) => {
-                push(out, offset, ValType::I32);
-                ty.slots(offset + ty.align, out);
+                out.push(ValType::I32);
+                ty.flat_types(out);
+            }
+            Kind::Tuple(items) => {
+                for (_, ty) in items {
+                    ty.flat_types(out);
+                }
+            }
+            Kind::Result { ok, err, .. } => {
+                out.push(ValType::I32);
+                out.extend(join_case_flat_types(
+                    [ok.as_deref(), err.as_deref()].into_iter(),
+                ));
             }
             Kind::Record(_, fields) => {
                 for field in fields {
-                    field.ty.slots(offset + field.offset, out);
+                    field.ty.flat_types(out);
+                }
+            }
+            Kind::Variant { cases, .. } => {
+                out.push(ValType::I32);
+                out.extend(join_case_flat_types(cases.iter().map(|c| c.ty.as_ref())));
+            }
+        }
+    }
+
+    fn flatten(&self, bytes: &[u8], out: &mut Vec<Val>) {
+        match &self.kind {
+            Kind::Bool => out.push(Val::I32(bytes[0].into())),
+            Kind::Char => out.push(Val::I32(u32_at(bytes) as i32)),
+            Kind::Int => out.push(Val::I64(i64::from_le_bytes(bytes[..8].try_into().unwrap()))),
+            Kind::Float => out.push(Val::F64(
+                f64::from_le_bytes(bytes[..8].try_into().unwrap()).into(),
+            )),
+            Kind::F32 => out.push(Val::F32(
+                f32::from_le_bytes(bytes[..4].try_into().unwrap()).into(),
+            )),
+            Kind::Text | Kind::List(_) => {
+                out.push(Val::I32(u32_at(bytes) as i32));
+                out.push(Val::I32(u32_at(&bytes[4..]) as i32));
+            }
+            Kind::Maybe(ty) => {
+                let disc = bytes[0];
+                out.push(Val::I32(disc.into()));
+                if disc == 1 {
+                    ty.flatten(&bytes[ty.align..], out);
+                } else {
+                    let mut flat = Vec::new();
+                    ty.flat_types(&mut flat);
+                    for vty in flat {
+                        out.push(Val::default(vty));
+                    }
+                }
+            }
+            Kind::Tuple(items) => {
+                for (offset, ty) in items {
+                    ty.flatten(&bytes[*offset..], out);
+                }
+            }
+            Kind::Result {
+                ok,
+                err,
+                payload_offset,
+            } => {
+                let disc = bytes[0];
+                out.push(Val::I32(disc.into()));
+                let joined = join_case_flat_types([ok.as_deref(), err.as_deref()].into_iter());
+                let mut active = Vec::new();
+                if disc == 0 {
+                    if let Some(t) = ok {
+                        t.flatten(&bytes[*payload_offset..], &mut active);
+                    }
+                } else if let Some(t) = err {
+                    t.flatten(&bytes[*payload_offset..], &mut active);
+                }
+                for (i, target) in joined.into_iter().enumerate() {
+                    match active.get(i).cloned() {
+                        Some(v) => out.push(coerce_val(v, target)),
+                        None => out.push(Val::default(target)),
+                    }
+                }
+            }
+            Kind::Record(_, fields) => {
+                for field in fields {
+                    field.ty.flatten(&bytes[field.offset..], out);
+                }
+            }
+            Kind::Variant {
+                disc_size,
+                payload_offset,
+                cases,
+                ..
+            } => {
+                let disc = read_disc(bytes, *disc_size);
+                out.push(Val::I32(disc as i32));
+                let joined = join_case_flat_types(cases.iter().map(|c| c.ty.as_ref()));
+                let mut active = Vec::new();
+                if let Some(Some(t)) = cases.get(disc).map(|c| c.ty.as_ref()) {
+                    t.flatten(&bytes[*payload_offset..], &mut active);
+                }
+                for (i, target) in joined.into_iter().enumerate() {
+                    match active.get(i).cloned() {
+                        Some(v) => out.push(coerce_val(v, target)),
+                        None => out.push(Val::default(target)),
+                    }
                 }
             }
         }
+    }
+
+    fn unpack_single(&self, val: &Val, dst: &mut [u8]) -> Result<()> {
+        match (&self.kind, val) {
+            (Kind::Bool, Val::I32(v)) => {
+                dst[0] = u8::try_from(*v).map_err(|_| "invalid WIT bool")?;
+            }
+            (Kind::Char, Val::I32(v)) => dst[..4].copy_from_slice(&v.to_le_bytes()),
+            (Kind::Int, Val::I64(v)) => dst[..8].copy_from_slice(&v.to_le_bytes()),
+            (Kind::Float, Val::F64(v)) => dst[..8].copy_from_slice(&f64::from(*v).to_le_bytes()),
+            (Kind::F32, Val::F32(v)) => dst[..4].copy_from_slice(&f32::from(*v).to_le_bytes()),
+            (
+                Kind::Result {
+                    ok: None,
+                    err: None,
+                    ..
+                },
+                Val::I32(v),
+            ) => {
+                dst[0] = u8::try_from(*v).map_err(|_| "invalid WIT result")?;
+            }
+            (
+                Kind::Variant {
+                    disc_size, cases, ..
+                },
+                Val::I32(v),
+            ) => {
+                let disc = usize::try_from(*v).map_err(|_| "invalid WIT variant")?;
+                if disc >= cases.len() {
+                    return Err("invalid WIT variant".into());
+                }
+                write_disc(dst, *disc_size, disc);
+            }
+            (Kind::Record(_, fields), val) if fields.len() == 1 => {
+                fields[0]
+                    .ty
+                    .unpack_single(val, &mut dst[fields[0].offset..])?;
+            }
+            _ => unreachable!("checked single-slot WIT output"),
+        }
+        Ok(())
     }
 
     // Shape matching is complete before calling the allocator. All variable
@@ -148,6 +309,13 @@ impl Layout {
             (Kind::Int, Value::Lit(Literal::Int(v))) => dst[..8].copy_from_slice(&v.to_le_bytes()),
             (Kind::Float, Value::Lit(Literal::Float(v))) if v.is_finite() => {
                 dst[..8].copy_from_slice(&v.to_le_bytes())
+            }
+            (Kind::F32, Value::Lit(Literal::Narrow(Dtype::F32, v))) if v.is_finite() => {
+                let f = *v as f32;
+                if !f.is_finite() {
+                    return Err("non-finite WIT float".into());
+                }
+                dst[..4].copy_from_slice(&f.to_le_bytes());
             }
             (Kind::Text, Value::Lit(Literal::String(s))) => {
                 spend(&mut guest.remaining, s.len())?;
@@ -175,9 +343,59 @@ impl Layout {
                     t.lower(&items[0], guest, &mut dst[t.align..])?;
                 }
             }
+            (Kind::Tuple(elems), Value::Variant(tag, items, _))
+                if tag == TUPLE && items.len() == elems.len() =>
+            {
+                for ((offset, ty), item) in elems.iter().zip(items.iter()) {
+                    ty.lower(item, guest, &mut dst[*offset..])?;
+                }
+            }
+            (
+                Kind::Result {
+                    ok,
+                    err,
+                    payload_offset,
+                },
+                Value::Variant(tag, items, _),
+            ) if items.len() == 1 && matches!(tag.as_str(), "Ok" | "Err") => {
+                if tag == "Ok" {
+                    dst[0] = 0;
+                    if let Some(t) = ok {
+                        t.lower(&items[0], guest, &mut dst[*payload_offset..])?;
+                    }
+                } else {
+                    dst[0] = 1;
+                    if let Some(t) = err {
+                        t.lower(&items[0], guest, &mut dst[*payload_offset..])?;
+                    }
+                }
+            }
             (Kind::Record(_, fields), Value::Record(_, values, _)) => {
                 for f in fields {
                     f.ty.lower(&values[&f.name], guest, &mut dst[f.offset..])?;
+                }
+            }
+            (
+                Kind::Variant {
+                    disc_size,
+                    payload_offset,
+                    cases,
+                    ..
+                },
+                Value::Variant(tag, items, _),
+            ) => {
+                let short_tag = crate::codec::short(tag);
+                let (disc, case) = cases
+                    .iter()
+                    .enumerate()
+                    .find(|(_, c)| c.name == short_tag)
+                    .ok_or("invalid WIT variant input")?;
+                write_disc(dst, *disc_size, disc);
+                if let Some(t) = &case.ty {
+                    if items.len() != 1 {
+                        return Err("invalid WIT variant payload".into());
+                    }
+                    t.lower(&items[0], guest, &mut dst[*payload_offset..])?;
                 }
             }
             _ => return Err("invalid WIT input".into()),
@@ -212,6 +430,13 @@ impl Layout {
                 }
                 Value::Lit(Literal::Float(value))
             }
+            (Kind::F32, _) => {
+                let value = f32::from_le_bytes(src[..4].try_into().unwrap());
+                if !value.is_finite() {
+                    return Err("non-finite WIT float".into());
+                }
+                Value::Lit(Literal::Narrow(Dtype::F32, f64::from(value)))
+            }
             (Kind::Text, _) => {
                 let len = u32_at(&src[4..]) as usize;
                 spend(remaining, len)?;
@@ -239,6 +464,39 @@ impl Layout {
                 _ => return Err("invalid WIT option".into()),
             }
             .map_err(|e| e.message)?,
+            (Kind::Tuple(elems), Shape::Tuple(shapes)) => {
+                let values = elems
+                    .iter()
+                    .zip(shapes)
+                    .map(|((offset, ty), s)| ty.lift(s, guest, remaining, &src[*offset..]))
+                    .collect::<Result<Vec<_>>>()?;
+                Value::variant(TUPLE, values, span).map_err(|e| e.message)?
+            }
+            (
+                Kind::Result {
+                    ok,
+                    err,
+                    payload_offset,
+                },
+                Shape::Result(s_ok, s_err),
+            ) => match src[0] {
+                0 => {
+                    let v = match ok {
+                        Some(t) => t.lift(s_ok, guest, remaining, &src[*payload_offset..])?,
+                        None => Value::Lit(Literal::Unit),
+                    };
+                    Value::variant("Ok", vec![v], span)
+                }
+                1 => {
+                    let v = match err {
+                        Some(t) => t.lift(s_err, guest, remaining, &src[*payload_offset..])?,
+                        None => Value::Lit(Literal::Unit),
+                    };
+                    Value::variant("Err", vec![v], span)
+                }
+                _ => return Err("invalid WIT result".into()),
+            }
+            .map_err(|e| e.message)?,
             (Kind::Record(_, fields), Shape::Record(name, members, _)) => {
                 let mut values = BTreeMap::new();
                 for f in fields {
@@ -247,6 +505,26 @@ impl Layout {
                     values.insert(f.name.clone(), v);
                 }
                 Value::record(name, values, span).map_err(|e| e.message)?
+            }
+            (
+                Kind::Variant {
+                    disc_size,
+                    payload_offset,
+                    cases,
+                    ..
+                },
+                Shape::Variants(_, tags, ewire),
+            ) => {
+                let disc = read_disc(src, *disc_size);
+                let case = cases.get(disc).ok_or("invalid WIT variant")?;
+                let vtag = &ewire.order[disc];
+                let values = match &case.ty {
+                    Some(t) => {
+                        vec![t.lift(&tags[vtag][0], guest, remaining, &src[*payload_offset..])?]
+                    }
+                    None => vec![],
+                };
+                Value::variant(vtag, values, span).map_err(|e| e.message)?
             }
             _ => unreachable!("checked WIT shape"),
         };
@@ -284,18 +562,18 @@ pub(super) fn run(
         .ok_or("missing WIT function export")?;
     let mut inputs = Vec::new();
     for p in &f.params {
-        p.ty.slots(p.offset, &mut inputs);
+        p.ty.flat_types(&mut inputs);
     }
     let mut outputs = Vec::new();
     if let Some(ty) = &f.output {
-        ty.slots(0, &mut outputs);
+        ty.flat_types(&mut outputs);
     }
     let sig = function.ty(&store);
-    let expected = |slots: &[Slot], limit: usize| -> Vec<ValType> {
+    let expected = |slots: &[ValType], limit: usize| -> Vec<ValType> {
         if slots.len() > limit {
             vec![ValType::I32]
         } else {
-            slots.iter().map(|s| s.ty).collect()
+            slots.to_vec()
         }
     };
     if sig.params() != expected(&inputs, 16) || sig.results() != expected(&outputs, 1) {
@@ -315,7 +593,11 @@ pub(super) fn run(
     let values = if inputs.len() > 16 {
         vec![Val::I32(guest.alloc(&area, f.area.1)?)]
     } else {
-        inputs.iter().map(|s| s.flatten(&area)).collect()
+        let mut flat = Vec::with_capacity(inputs.len());
+        for p in &f.params {
+            p.ty.flatten(&area[p.offset..], &mut flat);
+        }
+        flat
     };
     let mut results = sig
         .results()
@@ -332,7 +614,7 @@ pub(super) fn run(
             let ptr = results[0].i32().unwrap() as u32;
             guest.read(ptr, ty.size, ty.align)?
         } else {
-            outputs[0].unpack(&results[0], &mut direct)?;
+            ty.unpack_single(&results[0], &mut direct)?;
             &direct
         };
         ty.lift(shape, &guest, &mut remaining, data)?

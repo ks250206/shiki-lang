@@ -241,10 +241,13 @@ impl std::fmt::Debug for ShapeRef {
 pub enum Shape {
     Int,
     Float,
+    F32,
     Bool,
     Char,
     Text,
+    Unit,
     Maybe(Box<Self>),
+    Result(Box<Self>, Box<Self>),
     Array(Box<Self>),
     Map(Box<Self>),
     Tuple(Vec<Self>),
@@ -1659,6 +1662,9 @@ impl<'a> Reader<'a> {
                 }
                 let layout = crate::value::EnumLayout::new(name.as_str(), variants.clone());
                 Ok(checked(V::enum_map(layout, values, span))?)
+            }
+            Shape::F32 | Shape::Unit | Shape::Result(..) => {
+                unreachable!("WIT-only shape in codec")
             }
             Shape::Ref(_) | Shape::Witnessed => unreachable!("resolved shape"),
             Shape::Variants(enum_name, tags, ewire) => match &ewire.tagging {

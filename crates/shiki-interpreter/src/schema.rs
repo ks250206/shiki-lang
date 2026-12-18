@@ -56,6 +56,9 @@ pub(crate) struct Schema<'p> {
     pub params: &'p [(Name, Name)],
     /// Only encoded: a record with an invariant holds checked values.
     pub encode: bool,
+    /// WIT boundary schema: permits WIT-specific shapes (`F32`, `Unit`,
+    /// `Result[T, E]`, nested `Option[Option[T]]`).
+    pub wit: bool,
     /// The nominal types being built, outermost first.
     building: Vec<String>,
     recursive: BTreeSet<String>,
@@ -68,6 +71,15 @@ impl<'p> Schema<'p> {
         Self {
             params,
             encode,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn for_wit(params: &'p [(Name, Name)]) -> Self {
+        Self {
+            params,
+            encode: false,
+            wit: true,
             ..Self::default()
         }
     }
@@ -146,8 +158,10 @@ impl Globals<'_> {
             Ty::Int => Shape::Int,
             Ty::Bool => Shape::Bool,
             Ty::F64 => Shape::Float,
+            Ty::Narrow(shiki_syntax::Dtype::F32) if cx.wit => Shape::F32,
             Ty::Char => Shape::Char,
             Ty::String => Shape::Text,
+            Ty::Unit if cx.wit => Shape::Unit,
             Ty::Numeric(Numeric::Quantity(dim)) => Shape::Quantity {
                 dim: *dim,
                 unit: None,
@@ -161,11 +175,16 @@ impl Globals<'_> {
                     format!("Map serialization requires String keys, found Map[{k}, _]"),
                 ));
             }
-            Ty::Option(t) if !matches!(**t, Ty::Option(_)) => Shape::Maybe(Box::new(child!(t)?)),
+            Ty::Option(t) if cx.wit || !matches!(**t, Ty::Option(_)) => {
+                Shape::Maybe(Box::new(child!(t)?))
+            }
             Ty::Option(_) => {
                 return Err(error(
                     "Option[Option[T]] is supported only as a struct field, where a missing key is None and null is Some(None)",
                 ));
+            }
+            Ty::Result(ok, err) if cx.wit => {
+                Shape::Result(Box::new(child!(ok)?), Box::new(child!(err)?))
             }
             Ty::Param(p)
                 if self.standard("Codec")
@@ -633,6 +652,13 @@ impl Shape {
             }
             // The program defines `codec_ref` for its named shapes (ADR 0204).
             Self::Ref(r) => format!("Ref(codec_ref({:?}))", r.name),
+            Self::F32 => "F32".into(),
+            Self::Unit => "Unit".into(),
+            Self::Result(ok, err) => format!(
+                "Result(Box::new({}),Box::new({}))",
+                ok.source(),
+                err.source()
+            ),
             Self::Witnessed => unreachable!("a generic conversion site has no fixed shape"),
         };
         format!("codec::Shape::{body}")
@@ -1022,6 +1048,9 @@ impl Shape {
                 js_list(variants, |v| js_text(crate::codec::short(v))),
                 value.javascript(function)
             ),
+            Self::F32 | Self::Unit | Self::Result(..) => {
+                unreachable!("WIT-only shape in JavaScript codec")
+            }
         }
     }
 }

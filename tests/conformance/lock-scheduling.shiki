@@ -4,26 +4,46 @@
 // Mutex[T] state is linked with channels in one ownership graph.
 enum Node { Leaf, Lock(Mutex[Node]), Pipe(Channel[Node]) }
 
-async fn hold(m: Mutex, ms: Int) -> Result[Result[Unit, String], String] effects { Async, Clock } {
-  await Mutex.with(m, Task.sleep(ms))
+async fn hold_until(m: Mutex, started: Channel[Int], release: Channel[Int]) -> Result[Result[Unit, String], String] effects { Async, Clock } {
+  await Mutex.with(m, wait_release(started, release))
+}
+
+async fn wait_release(started: Channel[Int], release: Channel[Int]) -> Result[Unit, String] effects { Async, Clock } {
+  await Channel.send(started, 1)?
+  let _ = await Channel.recv(release)?
+  await Task.sleep(50)?
+  Ok(())
 }
 
 async fn note(log: Channel[Int], id: Int) -> Result[Unit, String] effects { Async } {
   await Channel.send(log, id)
 }
 
-// Asks for the lock after `delay` ms, then records `id`.
-async fn queued(m: Mutex, log: Channel[Int], delay: Int, id: Int) -> Result[Result[Unit, String], String] effects { Async, Clock } {
-  await Task.sleep(delay)?
+// Waits for `ready`, settles briefly so the previous waiter is parked on `m`,
+// notifies `next`, and then queues on `m` to record `id`.
+async fn queued_after(
+  m: Mutex,
+  log: Channel[Int],
+  ready: Channel[Int],
+  next: Channel[Int],
+  settle_ms: Int,
+  id: Int,
+) -> Result[Result[Unit, String], String] effects { Async, Clock } {
+  let _ = await Channel.recv(ready)?
+  if settle_ms > 0 {
+    await Task.sleep(settle_ms)?
+  }
+  await Channel.send(next, 1)?
   await Mutex.with(m, note(log, id))
 }
 
-async fn twice(m: Mutex, log: Channel[Int]) -> Result[Unit, String] effects { Async, Clock } {
-  await Mutex.with(m, Task.sleep(40))??
+async fn twice(m: Mutex, log: Channel[Int], started: Channel[Int], queued_ch: Channel[Int]) -> Result[Unit, String] effects { Async, Clock } {
+  await Mutex.with(m, wait_release(started, queued_ch))??
   (await Mutex.with(m, note(log, 1)))?
 }
 
-async fn forever() -> Result[Unit, String] effects { Async } {
+async fn hold_forever(started: Channel[Int]) -> Result[Unit, String] effects { Async } {
+  await Channel.send(started, 1)?
   while true {}
   Ok(())
 }
@@ -32,8 +52,12 @@ async fn done() -> Result[Unit, String] effects { Async } {
   Ok(())
 }
 
-async fn later(m: Mutex, delay: Int) -> Result[Result[Unit, String], String] effects { Async, Clock } {
-  await Task.sleep(delay)?
+async fn later_now(m: Mutex) -> Result[Result[Unit, String], String] effects { Async } {
+  await Mutex.with(m, done())
+}
+
+async fn later_after(m: Mutex, ready: Channel[Int]) -> Result[Result[Unit, String], String] effects { Async } {
+  let _ = await Channel.recv(ready)?
   await Mutex.with(m, done())
 }
 
@@ -42,12 +66,15 @@ async fn nap(ms: Int) -> Result[Result[Unit, String], String] effects { Async, C
   Ok(Ok(()))
 }
 
-async fn race(m: Mutex) -> (Int, Result[Result[Unit, String], String]) effects { Async, Clock } {
-  await Task.select(later(m, 0), nap(20))
+async fn race(m: Mutex, started: Channel[Int], finished: Channel[Int]) -> (Int, Result[Result[Unit, String], String]) effects { Async, Clock } {
+  let _ = await Channel.recv(started)
+  let res = await Task.select(later_now(m), nap(20))
+  let _ = await Channel.send(finished, 1)
+  res
 }
 
-async fn bounded(m: Mutex) -> Result[Result[Result[Unit, String], String], String] effects { Async } {
-  await Task.timeout(40, Mutex.with(m, forever()))
+async fn bounded(m: Mutex, started: Channel[Int]) -> Result[Result[Result[Unit, String], String], String] effects { Async } {
+  await Task.timeout(150, Mutex.with(m, hold_forever(started)))
 }
 
 async fn busy(gate: Semaphore, inside: Atomic[Int], most: Atomic[Int]) -> Result[Int, String] effects { Async, Clock } {
@@ -81,17 +108,32 @@ async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
   let m = await Mutex.new()?
   let log = await Channel.new[Int](16)?
   // Waiters take the lock in the order they asked, not in argument order.
-  println(await Task.join(hold(m, 200), queued(m, log, 120, 3), queued(m, log, 80, 2), queued(m, log, 40, 1)))
+  let c0 = await Channel.new[Int](1)?
+  let c1 = await Channel.new[Int](1)?
+  let c2 = await Channel.new[Int](1)?
+  let c3 = await Channel.new[Int](1)?
+  println(await Task.join(
+    hold_until(m, c0, c3),
+    queued_after(m, log, c2, c3, 50, 3),
+    queued_after(m, log, c1, c2, 50, 2),
+    queued_after(m, log, c0, c1, 0, 1),
+  ))
   println(await drain(log, 3))
   // A task that releases the lock cannot take it back past a waiter.
-  println(await Task.zip(twice(m, log), queued(m, log, 10, 2)))
+  let t0 = await Channel.new[Int](1)?
+  let t1 = await Channel.new[Int](1)?
+  println(await Task.zip(twice(m, log, t0, t1), queued_after(m, log, t0, t1, 0, 2)))
   println(await drain(log, 2))
   // A waiter cancelled by Task.select leaves the line.
-  println(await Task.zip(hold(m, 80), race(m), queued(m, log, 40, 5)))
+  let r0 = await Channel.new[Int](1)?
+  let r1 = await Channel.new[Int](1)?
+  let r2 = await Channel.new[Int](1)?
+  println(await Task.zip(hold_until(m, r0, r2), race(m, r0, r1), queued_after(m, log, r1, r2, 0, 5)))
   println(await drain(log, 1))
   // A timeout releases the permit of the task it ends.
-  println(await Task.zip(bounded(m), later(m, 10)))
-  println(await Task.timeout(500, Mutex.with(m, done())))
+  let b0 = await Channel.new[Int](1)?
+  println(await Task.zip(bounded(m, b0), later_after(m, b0)))
+  println(await Task.timeout(5000, Mutex.with(m, done())))
   // Never more tasks inside than permits.
   let gate = await Semaphore.new(2)?
   let inside = await Atomic.new(0)?

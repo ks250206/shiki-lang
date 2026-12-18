@@ -164,11 +164,162 @@ fn wit_scalar_options_lists_and_unit_use_canonical_signatures() {
 }
 
 #[test]
+fn wit_f32_variant_result_tuple_and_nested_option_round_trip() {
+    let wit = r#"package samples:extended;
+        world service {
+            enum color { red, green, blue }
+            variant status { good, bad(s64), pair(tuple<s64, f32>) }
+            export scale-f32: func(x: f32) -> f32;
+            export next-color: func(c: color) -> color;
+            export inspect-status: func(s: status) -> result<status, string>;
+            export nested-opt: func(v: option<option<s64>>) -> option<option<s64>>;
+            export swap-pair: func(p: tuple<s64, f32>) -> tuple<f32, s64>;
+        }"#;
+    let wat = r#"(module
+        (memory (export "memory") 1)
+        (global $p (mut i32) (i32.const 1024))
+        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+            global.get $p global.get $p i32.const 256 i32.add global.set $p)
+        (func (export "scale-f32") (param f32) (result f32)
+            local.get 0 f32.const 2.0 f32.mul)
+        (func (export "next-color") (param i32) (result i32)
+            local.get 0 i32.const 1 i32.add i32.const 3 i32.rem_u)
+        ;; status flat params: [disc:i32, slot0:i64, slot1:f32] -> returns ptr to result<status, string>
+        ;; layout of status: disc(1), pad(7), payload@8 (size 16: s64@0, f32@8, pad 4) => size 24, align 8
+        ;; layout of result<status, string>: disc(1), pad(7), payload@8 (status:24) => size 32, align 8
+        (func (export "inspect-status") (param i32 i64 f32) (result i32)
+            ;; write Ok (disc 0) with the received status echoed back at offset 8
+            i32.const 0 i32.const 0 i32.store8
+            i32.const 8 local.get 0 i32.store8
+            i32.const 16 local.get 1 i64.store
+            i32.const 24 local.get 2 f32.store
+            i32.const 0)
+        ;; option<option<s64>> flat params: [outer:i32, inner:i32, val:i64] -> ptr to 24-byte layout
+        (func (export "nested-opt") (param i32 i32 i64) (result i32)
+            i32.const 64 local.get 0 i32.store8
+            i32.const 72 local.get 1 i32.store8
+            i32.const 80 local.get 2 i64.store
+            i32.const 64)
+        ;; tuple<s64, f32> flat params: [i64, f32] -> ptr to tuple<f32, s64> (f32@0, s64@8)
+        (func (export "swap-pair") (param i64 f32) (result i32)
+            i32.const 128 local.get 1 f32.store
+            i32.const 136 local.get 0 i64.store
+            i32.const 128)
+    )"#;
+    let names = [
+        "scale-f32",
+        "next-color",
+        "inspect-status",
+        "nested-opt",
+        "swap-pair",
+    ];
+    let src = format!(
+        r#"{}
+        async fn main() effects {{ Async, Console, Unsafe }} {{
+          println(await scale_f32(1.5f32))
+          println(await next_color(Color.Green))
+          println(await inspect_status(Status.Good))
+          println(await inspect_status(Status.Bad(7)))
+          println(await inspect_status(Status.Pair((9, 2.5f32))))
+          println(await nested_opt(None))
+          println(await nested_opt(Some(None)))
+          println(await nested_opt(Some(Some(42))))
+          println(await swap_pair((11, 3.5f32)))
+        }}"#,
+        wit_bindings(wit).unwrap()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(path.join("guest.wit"), wit).unwrap();
+    fs::write(path.join("guest.wat"), wat).unwrap();
+    let grants = json!({"wit_modules":{"samples:extended/service":{
+        "module":path.join("guest.wat"), "interface":path.join("guest.wit"), "exports":names
+    }}});
+    let prog = parse(&src).unwrap();
+    let mut out = vec![];
+    check(&prog)
+        .unwrap()
+        .run_with(&mut out, &serde_json::from_value(grants).unwrap())
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        concat!(
+            "Ok(3)\n",
+            "Ok(Blue)\n",
+            "Ok(Ok(Good))\n",
+            "Ok(Ok(Bad(7)))\n",
+            "Ok(Ok(Pair((9, 2.5))))\n",
+            "Ok(None)\n",
+            "Ok(Some(None))\n",
+            "Ok(Some(Some(42)))\n",
+            "Ok((3.5, 11))\n",
+        )
+    );
+}
+
+#[test]
+fn wit_lifted_variants_preserve_qualified_and_disambiguated_tags() {
+    let wit = r#"package samples:tags;
+        world service {
+            enum color { red, green }
+            enum light { red, amber }
+            export echo-color: func(c: color, l: light) -> color;
+        }"#;
+    let wat = r#"(module
+        (func (export "echo-color") (param i32 i32) (result i32) local.get 0)
+    )"#;
+    let bindings = wit_bindings(wit).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(path.join("guest.wit"), wit).unwrap();
+    fs::write(path.join("guest.wat"), wat).unwrap();
+    let grants = json!({"wit_modules":{"samples:tags/service":{
+        "module":path.join("guest.wat"), "interface":path.join("guest.wit"), "exports":["echo-color"]
+    }}});
+    let policy: Policy = serde_json::from_value(grants).unwrap();
+
+    // Case 1: Inline colliding enums (`Color@Red` vs `Light@Red`).
+    let inline_src = format!(
+        r#"{bindings}
+        async fn main() effects {{ Async, Console, Unsafe }} {{
+          let r = await echo_color(Color.Red, Light.Amber)
+          println(r == Ok(Color.Red))
+          let matched = match r {{
+            Ok(Color.Red) => "red",
+            _ => "other",
+          }}
+          println(matched)
+        }}"#
+    );
+    let mut out = vec![];
+    check(&parse(&inline_src).unwrap())
+        .unwrap()
+        .run_with(&mut out, &policy)
+        .unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "true\nred\n");
+
+    // Case 2: Imported generated bindings module (`api.Color.Red`).
+    let main_src = r#"import api
+        async fn main() effects { Async, Console, Unsafe } {
+          let r = await api.echo_color(api.Color.Red, api.Light.Amber)
+          println(r == Ok(api.Color.Red))
+          let matched = match r {
+            Ok(api.Color.Red) => "red",
+            _ => "other",
+          }
+          println(matched)
+        }"#;
+    let prog = load(main_src, |_, _| Ok(bindings.clone())).unwrap();
+    let mut out2 = vec![];
+    check(&prog).unwrap().run_with(&mut out2, &policy).unwrap();
+    assert_eq!(String::from_utf8(out2).unwrap(), "true\nred\n");
+}
+
+#[test]
 fn wit_rejects_unavailable_profiles() {
     for wit in [
         "package x:y; world w { import anything: func(); export ok: func(); }",
         "package x:y; world w { export big: func() -> u64; }",
-        "package x:y; world w { export nested: func() -> option<option<bool>>; }",
     ] {
         assert!(wit_bindings(wit).is_err());
     }

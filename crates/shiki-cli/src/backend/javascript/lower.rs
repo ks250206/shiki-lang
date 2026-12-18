@@ -193,7 +193,9 @@ fn generate_mode(
         generic: vec![],
         autodiff,
         differentiates: false,
+        coop_sync: HashSet::new(),
     };
+    lower.coop_sync = compute_coop_sync_js(program, checked, &lower.functions);
     // Imported modules often provide other APIs requiring unrelated host
     // effects. Only lower imported functions referenced by emitted code.
     // The program's own functions start from its entry and exports.
@@ -533,6 +535,10 @@ struct Lower<'a> {
     /// Whether emitted code differentiates: `generate` then lowers again
     /// with `autodiff`.
     differentiates: bool,
+    /// Synchronous functions reachable from async tasks that contain a loop
+    /// (directly or transitively), which also emit `async function f{i}$a`
+    /// mirrors so single-threaded JS scheduling never starves (#311).
+    coop_sync: HashSet<usize>,
 }
 
 /// The static display shape of a type (ADR 0121). Strings and chars are
@@ -1746,6 +1752,20 @@ impl Lower<'_> {
     }
 
     fn function(&mut self, f: &Function, id: &str) -> Fallible<()> {
+        self.emit_function(f, id, f.asynchronous)?;
+        if !f.asynchronous
+            && !f.generator
+            && id
+                .strip_prefix('f')
+                .and_then(|s| s.parse::<usize>().ok())
+                .is_some_and(|i| self.coop_sync.contains(&i))
+        {
+            self.emit_function(f, &format!("{id}$a"), true)?;
+        }
+        Ok(())
+    }
+
+    fn emit_function(&mut self, f: &Function, id: &str, asynchronous: bool) -> Fallible<()> {
         let span = f.name.span;
         if let Some(effect) = f.effects.labels.iter().find(|s| {
             !matches!(
@@ -1761,8 +1781,8 @@ impl Lower<'_> {
         // A generator reads its parameters on every traversal, and a task
         // result may be stored by the runtime: their values keep no marks.
         self.linear = !f.generator;
-        self.hands = !f.generator && !f.asynchronous;
-        self.awaits = f.asynchronous;
+        self.hands = !f.generator && !asynchronous;
+        self.awaits = asynchronous;
         self.temps.clear();
         if self.hands {
             self.sinks.insert(f.body.span);
@@ -1779,7 +1799,7 @@ impl Lower<'_> {
         } else {
             format!("{params}, $shapes")
         };
-        let prefix = if f.asynchronous { "async " } else { "" };
+        let prefix = if asynchronous { "async " } else { "" };
         self.module
             .line(span, format!("{prefix}function {id}({signature}) {{"));
         self.module.line(
@@ -1813,7 +1833,7 @@ impl Lower<'_> {
         self.guards(&f.ensures, "postcondition")?;
         // A task's result may be stored by the runtime (`Task.join`): an
         // early `?` or `return` must not hand it a marked value either.
-        let result = if f.asynchronous {
+        let result = if asynchronous {
             "share($result)"
         } else {
             "$result"
@@ -3486,7 +3506,14 @@ impl Lower<'_> {
                 // parameters; a constructor that is handed on hands on its
                 // parts (ADR 0171).
                 let tag = name.rsplit('.').next().unwrap();
+                let coop = local.is_none()
+                    && self.awaits
+                    && self
+                        .functions
+                        .get(name)
+                        .is_some_and(|i| self.coop_sync.contains(i));
                 if local.is_none()
+                    && !coop
                     && let Some(&i) = self.functions.get(name)
                 {
                     let parts: Vec<&Expr> = args.iter().collect();
@@ -3497,6 +3524,7 @@ impl Lower<'_> {
                 {
                     self.sinks.extend(args.iter().map(|a| a.span));
                 }
+                let mark = self.temps.len();
                 let a = if let Some(ints) = direct {
                     self.call_args(args, &ints)?
                 } else if matches!(name, "format" | "print" | "println" | "eprintln") {
@@ -3508,11 +3536,20 @@ impl Lower<'_> {
                     format!("invoke($ctx, {id}, {pos}, {a})")
                 } else if let Some(id) = self.reference(name, n.span) {
                     let callee = self.functions.get(name).map(|&i| &self.declarations[i]);
+                    let target = if coop { format!("{id}$a") } else { id };
                     let call = match callee.and_then(|f| self.type_shapes(f, args)) {
-                        Some(shapes) => format!("{id}($ctx, {a}, {shapes})"),
-                        None => format!("{id}($ctx, {a})"),
+                        Some(shapes) => format!("{target}($ctx, {a}, {shapes})"),
+                        None => format!("{target}($ctx, {a})"),
                     };
-                    self.handed(s, call)
+                    if coop {
+                        let call = match self.released(mark, e) {
+                            Some(clear) => format!("promised({call}, {clear})"),
+                            None => call,
+                        };
+                        format!("resumed($ctx, await {call}, {pos})")
+                    } else {
+                        self.handed(s, call)
+                    }
                 } else if let Some(id) = self.statics.get(name).cloned() {
                     self.use_method(&id, n.span);
                     format!("share({id}($ctx, {a}))")
@@ -4238,4 +4275,139 @@ fn tracked(op: &str) -> &'static str {
         "==" => "adEq",
         _ => "adNe",
     }
+}
+
+fn expr_visit_js(checked: &Checked<'_>, e: &Expr, f: &mut impl FnMut(&Expr)) {
+    let e = checked.rewrite(e).unwrap_or(e);
+    e.any(&mut |sub| {
+        if let Some(r) = checked.rewrite(sub) {
+            expr_visit_js(checked, r, f);
+        }
+        f(sub);
+        false
+    });
+}
+
+fn compute_coop_sync_js(
+    program: &Program,
+    checked: &Checked<'_>,
+    functions: &HashMap<&str, usize>,
+) -> HashSet<usize> {
+    let has_async = program.functions.iter().any(|f| f.asynchronous)
+        || program
+            .impls
+            .iter()
+            .any(|imp| imp.methods.iter().any(|m| m.asynchronous));
+    if !has_async {
+        return HashSet::new();
+    }
+    let n = program.functions.len();
+    let mut callees: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut may_loop: HashSet<usize> = HashSet::new();
+    let mut async_reachable: HashSet<usize> = HashSet::new();
+    let mut worklist: Vec<usize> = Vec::new();
+
+    let scan_calls = |expr: &Expr, out: &mut Vec<usize>, loops: &mut bool| {
+        expr_visit_js(checked, expr, &mut |sub| match &sub.kind {
+            ExprKind::While(..) | ExprKind::For(..) => *loops = true,
+            ExprKind::Call(name, _) => {
+                if let Some(&idx) = functions.get(name.text.as_str()) {
+                    let target = &program.functions[idx];
+                    if !target.asynchronous
+                        && !target.generator
+                        && !target.extern_c
+                        && !target.ghost
+                    {
+                        out.push(idx);
+                    }
+                }
+            }
+            _ => {}
+        });
+    };
+
+    for (i, f) in program.functions.iter().enumerate() {
+        if f.ghost || f.extern_c {
+            continue;
+        }
+        let mut calls = Vec::new();
+        let mut loops = false;
+        for e in f
+            .requires
+            .iter()
+            .chain(f.ensures.iter())
+            .chain(f.decreases.iter())
+            .chain(std::iter::once(&f.body))
+        {
+            scan_calls(e, &mut calls, &mut loops);
+        }
+        if f.asynchronous {
+            for idx in calls {
+                if async_reachable.insert(idx) {
+                    worklist.push(idx);
+                }
+            }
+        } else if !f.generator && functions.get(f.name.text.as_str()) == Some(&i) {
+            if loops {
+                may_loop.insert(i);
+            }
+            callees[i] = calls;
+        }
+        if !f.asynchronous {
+            expr_visit_js(checked, &f.body, &mut |sub| {
+                if let ExprKind::Closure(c) = &sub.kind
+                    && c.effects.async_callback
+                {
+                    let mut c_calls = Vec::new();
+                    let mut dummy = false;
+                    scan_calls(&c.body, &mut c_calls, &mut dummy);
+                    for idx in c_calls {
+                        if async_reachable.insert(idx) {
+                            worklist.push(idx);
+                        }
+                    }
+                }
+            });
+        }
+    }
+    for imp in &program.impls {
+        for m in &imp.methods {
+            if m.asynchronous {
+                let mut calls = Vec::new();
+                let mut dummy = false;
+                scan_calls(&m.body, &mut calls, &mut dummy);
+                for idx in calls {
+                    if async_reachable.insert(idx) {
+                        worklist.push(idx);
+                    }
+                }
+            }
+        }
+    }
+
+    while let Some(i) = worklist.pop() {
+        for &j in &callees[i] {
+            if async_reachable.insert(j) {
+                worklist.push(j);
+            }
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for &i in &async_reachable {
+            if !may_loop.contains(&i) && callees[i].iter().any(|j| may_loop.contains(j)) {
+                may_loop.insert(i);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    async_reachable
+        .into_iter()
+        .filter(|i| may_loop.contains(i))
+        .collect()
 }

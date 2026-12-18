@@ -4015,3 +4015,177 @@ fn main() effects { Console } {
     assert_eq!(nd["line"], id["line"]);
     assert_eq!(nd["column"], id["column"]);
 }
+
+#[test]
+fn js_task_select_does_not_start_losing_branch_275() {
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("select_275.shiki");
+    fs::write(
+        &src,
+        r#"async fn fast_branch() -> String effects { Async, Console } {
+  defer { println("defer_fast") }
+  "fast"
+}
+
+async fn slow_branch() -> String effects { Async, Console, Clock } {
+  defer { println("defer_slow") }
+  println("slow_started")
+  await Task.sleep(500)
+  "slow"
+}
+
+async fn main() effects { Async, Console, Clock } {
+  let (i, w) = await Task.select(fast_branch(), slow_branch())
+  println(i.to_string() + ":" + w)
+}
+"#,
+    )
+    .unwrap();
+    let interp = cli(&["run", src.to_str().unwrap()]);
+    assert!(
+        interp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&interp.stderr)
+    );
+    let interp_out = String::from_utf8_lossy(&interp.stdout);
+    assert!(interp_out.ends_with("0:fast\n"), "{interp_out}");
+
+    let expected = "defer_fast\n0:fast\n";
+    let native = cli(&["run", src.to_str().unwrap(), "--target", "native"]);
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&native.stdout), expected);
+
+    let js = cli(&["run", src.to_str().unwrap(), "--target", "js"]);
+    assert!(
+        js.status.success(),
+        "{}",
+        String::from_utf8_lossy(&js.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&js.stdout), expected);
+}
+
+#[test]
+fn native_and_js_sync_helper_loop_does_not_starve_tasks_311() {
+    let dir = tempdir().unwrap();
+    let select_src = dir.path().join("select_311.shiki");
+    fs::write(
+        &select_src,
+        r#"struct Spinner { id: Int }
+fn forever() -> Int {
+  let mut i = 0
+  while true { i += 1 }
+  i
+}
+fn relay() -> Int { forever() }
+impl Spinner {
+  async fn spin(self: Self) -> Int effects { Async } { forever() }
+}
+async fn spin() -> Int effects { Async } { relay() }
+async fn fast() -> Int effects { Async } { 42 }
+async fn main() effects { Async, Console } {
+  println(await Task.select(spin(), fast()))
+  let s = Spinner { id: 1 }
+  println(await Task.select(s.spin(), fast()))
+}
+"#,
+    )
+    .unwrap();
+    for target in [None, Some("native"), Some("js")] {
+        let out = match target {
+            None => cli(&["run", select_src.to_str().unwrap()]),
+            Some(t) => cli(&["run", select_src.to_str().unwrap(), "--target", t]),
+        };
+        assert!(
+            out.status.success(),
+            "target={target:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "(1, 42)\n(1, 42)\n");
+    }
+
+    let join_fail_src = dir.path().join("join_fail_311.shiki");
+    fs::write(
+        &join_fail_src,
+        r#"fn forever() -> Int {
+  let mut i = 0
+  while true { i += 1 }
+  i
+}
+async fn spin() -> Int effects { Async } { forever() }
+async fn boom() -> Int effects { Async } { 1 / 0 }
+async fn main() effects { Async, Console } {
+  println(await Task.join(spin(), boom()))
+}
+"#,
+    )
+    .unwrap();
+    for target in [None, Some("native"), Some("js")] {
+        let out = match target {
+            None => cli(&["run", join_fail_src.to_str().unwrap(), "--format", "json"]),
+            Some(t) => cli(&[
+                "run",
+                join_fail_src.to_str().unwrap(),
+                "--target",
+                t,
+                "--format",
+                "json",
+            ]),
+        };
+        assert!(!out.status.success(), "target={target:?} should fail");
+        let diag: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(diag["code"], "SHK-R002", "target={target:?}: {diag}");
+    }
+}
+
+#[test]
+fn wasm_outlining_splits_large_blocks_into_bounded_chunks_258() {
+    let mut code = String::from(
+        "fn helper(a: Array[Int], b: Array[Int]) -> Int { a.len() + b.len() }\nasync fn main() effects { Async, Console } {\n  let mut ok = 0\n",
+    );
+    let zeros = format!("[{}]", vec!["0"; 16].join(", "));
+    for i in 0..80 {
+        code.push_str(&format!(
+            "  let v{i} = helper({zeros}, {zeros}.concat({zeros}))\n"
+        ));
+        code.push_str(&format!("  ok += v{i}\n"));
+    }
+    code.push_str("  println(ok)\n}\n");
+    let prog = shiki_syntax::parse(&code).unwrap();
+    let checked = shiki_interpreter::check(&prog).unwrap();
+    let lowered = checked.lower_linked("&[]", true).unwrap();
+    let linked = lowered.linked.as_deref().expect("full runtime wasm path");
+    assert!(linked.contains("fn __outline<"), "missing __outline helper");
+    assert!(
+        linked.matches("__outline(||").count() >= 80,
+        "expected outlined chunks/lets in wasm lowering"
+    );
+}
+
+#[test]
+#[ignore = "requires wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn wasm_large_crypto_function_outlining_258() {
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("crypto_640.shiki");
+    let mut code =
+        String::from("import std.crypto\nfn main() effects { Console } {\n  let mut ok = 0\n");
+    let zeros32 = format!("[{}]", vec!["0"; 32].join(", "));
+    for _ in 0..640 {
+        code.push_str(&format!(
+            "  if crypto.ed25519_verify({zeros32}, [], {zeros32}.concat({zeros32})) {{ ok += 1 }}\n"
+        ));
+    }
+    code.push_str("  println(ok)\n}\n");
+    fs::write(&src, &code).unwrap();
+
+    let out = cli(&["run", src.to_str().unwrap(), "--target", "wasm"]);
+    assert!(
+        out.status.success(),
+        "wasm 640-call crypto failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "0\n");
+}
