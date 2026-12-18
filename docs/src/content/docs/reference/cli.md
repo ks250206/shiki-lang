@@ -79,6 +79,26 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 
 `run` は戻り値を自動表示しません。値を表示するには `println` を呼びます。プログラムの出力は標準出力、診断は標準エラーに送られます。
 
+## Shiki で書いた字句解析器
+
+リポジトリの `compiler/` には、Shiki で書いたコンパイラの最初の段階として字句解析器があります（[ADR 0259](https://github.com/ks250206/shiki-lang/blob/main/specification/0259-selfhost-shiki-lexer.md)）。`shiki_syntax` の字句解析器と同じトークン、UTF-8 のバイト位置、`SHK-L001`・`SHK-L002` の診断を返します。
+
+```sh
+shiki run compiler/main.shiki --stdin < examples/hello.shiki
+```
+
+トークンごとに `種類 開始 終了` を 1 行で表示します。位置はバイト単位です。リテラルには ` = 値 | 符号を反転した値` が続きます。診断は最後に `! コード 開始 終了 メッセージ` の形で表示します。`compiler/` は `shiki check`・`shiki fmt --check`・`shiki test compiler/lexer.shiki` で検査できます。Rust の字句解析器との一致は `cargo test -p shiki-cli --test selfhost_lexer` で確かめます。native・JavaScript・WASM でも確かめるには `-- --ignored` を付けます。
+
+### Core IR の dump と verifier
+
+`compiler/` には Core IR の読み込み・dump・verifier もあります（[ADR 0264](https://github.com/ks250206/shiki-lang/blob/main/specification/0264-selfhost-core-ir-dump-and-verifier.md)）。`shiki_interpreter::ir::dump_core` が出力した `shiki-core v1` のテキストを標準入力から読み、同じテキストをもう一度出力します。続けて `--` の行を出し、最後に検査結果を表示します。
+
+```sh
+shiki run compiler/main.shiki --stdin -- core < program.core
+```
+
+検査に通れば `ok` を 1 行表示します。通らなければ違反ごとに `関数 宣言 ブロック 命令 値 Span 種類` を 1 行で表示します（例: `f1 - b3 i0 v5 @2:39..82 TypeMismatch(Int, Bool)`）。無い要素は `-` です。並び順と種類は `ir::verify` と同じです。入力が dump として読めないときは `! line N: 理由` を表示します。Rust 版との一致は `cargo test -p shiki-cli --test selfhost_ir` で確かめます。このテストは共有コーパス `compiler/ir_corpus.shiki` の全例で、dump がバイト単位で一致すること、拒否の理由が一致することを確かめます。コーパスは `SHIKI_BLESS=1` を付けて同じテストを実行すると再生成されます。`shiki test compiler` はコーパスの全例を Shiki だけで検査します。
+
 ## 診断の読み方
 
 `sample.shiki:3:12: error[SHK-T001]: expected Int, found Bool` は、3行目の12文字目で整数が必要なところに真偽値が渡されたという意味です。別の関数や文に独立した型エラーがあれば、続く行にまとめて表示されます。先頭のエラーから順に修正してからもう一度検査してください。

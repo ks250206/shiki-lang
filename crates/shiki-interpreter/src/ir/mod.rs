@@ -11,7 +11,7 @@ pub mod hir;
 mod lower;
 mod run;
 mod verify;
-pub use dump::{CORE_DUMP_HEADER, dump_core};
+pub use dump::{CORE_DUMP_HEADER, dump_core, ty as dump_ty};
 pub use lower::{lower_checked_to_core, lower_to_core, lower_to_hir};
 pub use run::{CoreMain, Executable, compile, prepare_main};
 pub use verify::{Declaration, Verified, Violation, ViolationKind, verify};

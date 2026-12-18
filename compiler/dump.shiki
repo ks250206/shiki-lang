@@ -1,0 +1,294 @@
+module dump
+
+// The canonical `shiki-core v1` text (ADR 0261), a line-by-line port of
+// `crates/shiki-interpreter/src/ir/dump.rs` (ADR 0264). The output depends
+// only on the program's arrays in index order, so `core` prints a program
+// read by `ir.read` byte for byte as `ir::dump_core` printed it. Unverified
+// programs print too.
+
+import ir
+
+// Format version on the first line (`ir::CORE_DUMP_HEADER`).
+pub const HEADER: String = "shiki-core v1"
+
+// The whole text: one line per item, each ending in LF.
+pub fn core(p: ir.Program) -> String {
+  let mut out = HEADER + " sources " + p.source_file_count.to_string() + "\n"
+  for (i, m) in p.modules.iter().enumerate() {
+    out += "module m" + i.to_string() + " " + named(m) + "\n"
+  }
+  for (i, t) in p.traits.iter().enumerate() {
+    out += "trait tr" + i.to_string() + " " + named(t) + "\n"
+  }
+  for (i, e) in p.operations.iter().enumerate() {
+    out += "effect e" + i.to_string() + " " + named(e) + "\n"
+  }
+  for (i, a) in p.adts.iter().enumerate() {
+    out += adt(i, a)
+  }
+  for (i, f) in p.functions.iter().enumerate() {
+    out += function(i, f)
+  }
+  out
+}
+
+fn fields(indent: String, fs: Array[ir.Field]) -> String {
+  let mut out = ""
+  for (i, f) in fs.iter().enumerate() {
+    out += indent + "field ." + i.to_string() + " " + named(f.item) + ": " + ty(f.ty) + "\n"
+  }
+  out
+}
+
+fn adt(index: Int, a: ir.Adt) -> String {
+  let kind = match a.shape {
+    ir.Shape.Record(_) => "record",
+    ir.Shape.Enum(_) => "enum",
+  }
+  let mut params = ""
+  if !a.params.is_empty() {
+    let mut ps: Array[String] = []
+    for (i, p) in a.params.iter().enumerate() {
+      ps = ps.push("T" + i.to_string() + " " + named(p))
+    }
+    params = " [" + ps.join(", ") + "]"
+  }
+  let mut out = kind + " a" + index.to_string() + " m" + a.module_id.to_string() + params + " " + named(a.item) + "\n"
+  match a.shape {
+    ir.Shape.Record(fs) => {
+      out += fields("  ", fs)
+    },
+    ir.Shape.Enum(vs) => {
+      for (i, v) in vs.iter().enumerate() {
+        out += "  variant #" + i.to_string() + " " + named(v.item) + "\n"
+        out += fields("    ", v.fields)
+      }
+    },
+  }
+  out
+}
+
+fn function(index: Int, f: ir.Function) -> String {
+  let sig = f.signature
+  let mut out = "fn f" + index.to_string() + " m" + sig.module_id.to_string() + " " + named(sig.item) + " -> " + ty(sig.result) + " " + row(sig.row) + "\n"
+  for (i, p) in sig.params.iter().enumerate() {
+    let suffix = if p.is_local { " local" } else { "" }
+    out += "  param " + i.to_string() + " " + named(p.item) + ": " + ty(p.ty) + suffix + "\n"
+  }
+  for (b, block) in f.blocks.iter().enumerate() {
+    out += "  b" + b.to_string() + " " + span(block.span) + "\n"
+    for p in block.params {
+      out += "    v" + p.id.to_string() + ": " + ty(p.ty) + " = param " + span(p.span) + "\n"
+    }
+    for inst in block.instructions {
+      let r = inst.result
+      let tag = ir.behavior_name(ir.behavior(inst.op))
+      out += "    v" + r.id.to_string() + ": " + ty(r.ty) + " = " + op(inst.op) + " [" + tag + "] " + span(r.span) + "\n"
+    }
+    match block.terminator {
+      None => {
+        out += "    open\n"
+      },
+      Some(t) => {
+        out += exit(t.kind, span(t.span))
+      },
+    }
+  }
+  out + "end f" + index.to_string() + "\n"
+}
+
+fn exit(e: ir.Exit, at: String) -> String {
+  match e {
+    ir.Exit.Return(v) => "    return v" + v.to_string() + " " + at + "\n",
+    ir.Exit.Jump(target) => "    jump " + edge(target) + " " + at + "\n",
+    ir.Exit.Branch(c, yes, no) => "    branch v" + c.to_string() + " " + edge(yes) + " " + edge(no) + " " + at + "\n",
+    ir.Exit.Switch(v, cases, default) => {
+      let mut out = "    switch v" + v.to_string() + " " + at + "\n"
+      for c in cases {
+        out += "      case #" + c.variant.to_string() + " " + edge(c.edge) + "\n"
+      }
+      match default {
+        Some(d) => {
+          out += "      default " + edge(d) + "\n"
+        },
+        None => {},
+      }
+      out
+    },
+    ir.Exit.Trap(code, message) => "    trap " + quote(code) + " " + quote(message) + " " + at + "\n",
+    ir.Exit.Unreachable => "    unreachable " + at + "\n",
+  }
+}
+
+fn edge(e: ir.Edge) -> String {
+  "b" + e.target.to_string() + "(" + values(e.args) + ")"
+}
+
+fn values(vs: Array[Int]) -> String {
+  let mut out: Array[String] = []
+  for v in vs {
+    out = out.push("v" + v.to_string())
+  }
+  out.join(", ")
+}
+
+fn v(id: Int) -> String {
+  "v" + id.to_string()
+}
+
+fn op(o: ir.Op) -> String {
+  match o {
+    ir.Op.Literal(ir.Literal.Unit) => "const ()",
+    ir.Op.Literal(ir.Literal.Int(n)) => "const " + n.to_string(),
+    ir.Op.Literal(ir.Literal.Bool(b)) => "const " + b.to_string(),
+    ir.Op.CheckedAdd(a, b) => "checked_add " + v(a) + ", " + v(b),
+    ir.Op.CheckedDiv(a, b) => "checked_div " + v(a) + ", " + v(b),
+    ir.Op.Call(target, args, r) => {
+      let callee = match target {
+        ir.Callee.Direct(f) => "f" + f.to_string(),
+        ir.Callee.Closure(c) => "closure " + v(c),
+        ir.Callee.Dyn(receiver, method) => "dyn " + v(receiver) + ".f" + method.to_string(),
+      }
+      "call " + callee + "(" + values(args) + ") " + row(r)
+    },
+    ir.Op.Perform(e, args) => "perform e" + e.to_string() + "(" + values(args) + ")",
+    ir.Op.Record(fs) => {
+      let mut parts: Array[String] = []
+      for (f, x) in fs {
+        parts = parts.push("." + f.to_string() + " " + v(x))
+      }
+      "record {" + parts.join(", ") + "}"
+    },
+    ir.Op.Field(x, f) => "field " + v(x) + "." + f.to_string(),
+    ir.Op.Variant(variant, args) => "variant #" + variant.to_string() + "(" + values(args) + ")",
+    ir.Op.IsVariant(x, variant) => "is_variant " + v(x) + " #" + variant.to_string(),
+    ir.Op.Array(xs) => "array [" + values(xs) + "]",
+    ir.Op.Length(x) => "length " + v(x),
+    ir.Op.Index(a, i) => "index " + v(a) + ", " + v(i),
+    ir.Op.View(source, start, end) => "view " + v(source) + ", " + v(start) + ", " + v(end),
+    ir.Op.Environment(f, xs) => "environment f" + f.to_string() + "(" + values(xs) + ")",
+    ir.Op.Capture(x, f) => "capture " + v(x) + "." + f.to_string(),
+    ir.Op.Closure(f, env) => "closure f" + f.to_string() + ", " + v(env),
+  }
+}
+
+fn list(ts: Array[ir.Ty]) -> String {
+  let mut out: Array[String] = []
+  for t in ts {
+    out = out.push(ty(t))
+  }
+  out.join(", ")
+}
+
+// Types read like the source language, with declarations by index
+// (`ir::dump_ty`).
+pub fn ty(t: ir.Ty) -> String {
+  match t {
+    ir.Ty.Unit => "Unit",
+    ir.Ty.Never => "Never",
+    ir.Ty.Int => "Int",
+    ir.Ty.Bool => "Bool",
+    ir.Ty.String => "String",
+    ir.Ty.StrView => "StrView",
+    ir.Ty.Param(p) => "T" + p.to_string(),
+    ir.Ty.Adt(id, ts) => {
+      if ts.is_empty() {
+        "a" + id.to_string()
+      } else {
+        "a" + id.to_string() + "[" + list(ts) + "]"
+      }
+    },
+    ir.Ty.Dyn(id, ts) => {
+      if ts.is_empty() {
+        "dyn tr" + id.to_string()
+      } else {
+        "dyn tr" + id.to_string() + "[" + list(ts) + "]"
+      }
+    },
+    ir.Ty.Array(e) => "Array[" + ty(e) + "]",
+    ir.Ty.Slice(e) => "Slice[" + ty(e) + "]",
+    ir.Ty.Function(ps, r, e) => "fn(" + list(ps) + ") -> " + ty(r) + " " + row(e),
+    ir.Ty.Environment(f) => "env f" + f.to_string(),
+  }
+}
+
+// `!{e0, e2}` or `!{e0 | R1}`; the empty closed row is `!{}`.
+pub fn row(e: ir.Effects) -> String {
+  let mut ops: Array[String] = []
+  for op in e.operations {
+    ops = ops.push("e" + op.to_string())
+  }
+  match e.tail {
+    None => "!{" + ops.join(", ") + "}",
+    Some(r) => {
+      if ops.is_empty() {
+        "!{| R" + r.to_string() + "}"
+      } else {
+        "!{" + ops.join(", ") + " | R" + r.to_string() + "}"
+      }
+    },
+  }
+}
+
+fn named(n: ir.Named) -> String {
+  quote(n.name) + " " + span(n.span)
+}
+
+// `@file:start..end`; generated code prints `@synthetic`.
+pub fn span(s: ir.Span) -> String {
+  if ir.is_synthetic(s) {
+    "@synthetic"
+  } else {
+    "@" + s.file.to_string() + ":" + s.start.to_string() + ".." + s.end.to_string()
+  }
+}
+
+// Rust's `char::is_control`: the general category Cc.
+fn is_control(c: Char) -> Bool {
+  let n = c.to_int()
+  n < 0x20 || (n >= 0x7f && n < 0xa0)
+}
+
+// Double quotes with `\\`, `\"`, `\n`, `\r`, `\t` and `\u{X}` (lowercase
+// hexadecimal, no padding) for other control characters; everything else
+// verbatim.
+pub fn quote(s: String) -> String {
+  let mut out = "\""
+  for c in s.chars() {
+    if c == '\\' {
+      out += "\\\\"
+    } else if c == '"' {
+      out += "\\\""
+    } else if c == '\n' {
+      out += "\\n"
+    } else if c == '\r' {
+      out += "\\r"
+    } else if c == '\t' {
+      out += "\\t"
+    } else if is_control(c) {
+      out += "\\u{" + c.to_int().to_string_radix(16) + "}"
+    } else {
+      out += c.to_string()
+    }
+  }
+  out + "\""
+}
+
+@test fn quotes_like_rust() {
+  assert quote("q\"\\\n\u{1}é\u{7f}\u{9f}\u{a0}式") == "\"q\\\"\\\\\\n\\u{1}é\\u{7f}\\u{9f}\u{a0}式\""
+  assert quote("\u{0}\u{1b}") == "\"\\u{0}\\u{1b}\""
+}
+
+@test fn prints_types_rows_and_spans() {
+  let r = ir.Effects { operations: Set.new().insert(2).insert(0), tail: Some(1) }
+  assert ty(ir.Ty.Function([ir.Ty.Adt(1, [ir.Ty.Int]), ir.Ty.Dyn(0, [])], ir.Ty.Never, r)) == "fn(a1[Int], dyn tr0) -> Never !{e0, e2 | R1}"
+  assert row(ir.Effects { operations: Set.new(), tail: Some(3) }) == "!{| R3}"
+  assert row(ir.pure()) == "!{}"
+  assert span(ir.synthetic()) == "@synthetic"
+  assert span(ir.Span { file: 2, start: 0, end: 15 }) == "@2:0..15"
+}
+
+@test fn reprints_what_it_reads() {
+  let text = "shiki-core v1 sources 1\nmodule m0 \"main\" @0:0..0\nenum a0 m0 [T0 \"T\" @0:0..1] \"Opt\" @0:0..1\n  variant #0 \"Has\" @0:0..1\n    field .0 \"0\" @0:0..1: T0\nfn f0 m0 \"f\" @0:0..1 -> Int !{}\n  b0 @synthetic\n    v0: Int = const -3 [total] @synthetic\n    switch v0 @0:0..1\n      case #1 b1(v0)\n      default b2()\n  b1 @0:0..1\n    open\nend f0\n"
+  assert core(ir.read(text).unwrap()) == text
+}
