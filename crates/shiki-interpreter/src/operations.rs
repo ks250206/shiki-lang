@@ -887,6 +887,7 @@ pub(super) fn order(a: &Value, b: &Value) -> Ordering {
         (Value::Lit(Literal::Fixed(x)), Value::Lit(Literal::Fixed(y))) => x.cmp(y),
         (Value::Lit(Literal::Narrow(_, x)), Value::Lit(Literal::Narrow(_, y))) => cmp_f64(*x, *y),
         (Value::Lit(Literal::String(x)), Value::Lit(Literal::String(y))) => x.cmp(y),
+        (Value::StrView(x), Value::StrView(y)) => x.as_str().cmp(y.as_str()),
         (x, y) if x.float().is_some() => cmp_f64(x.float().unwrap(), y.float().unwrap()),
         _ => Key::from_value(a).cmp(&Key::from_value(b)),
     }
@@ -1080,6 +1081,9 @@ pub fn string_method(
     span: Span,
 ) -> Result<Value, Diagnostic> {
     let s: &str = text;
+    if matches!(op, "as_view" | "view") {
+        return crate::views::of_string(text, op, args, span);
+    }
     if let Some(w) = Width::conversion(op) {
         return optional(
             w.parse(s, 10)
@@ -1584,6 +1588,10 @@ pub trait Operations: Sized {
         }
         if crate::hooks::is_hook(op) {
             return crate::hooks::builtin(self, base, op, take_all(args), span);
+        }
+        // The zero-copy views and the methods that make them (ADR 0252).
+        if crate::views::handles(&base, op) {
+            return Ok(crate::views::method(&base, op, args, span)?);
         }
         // So do map lookups and updates, the string methods and the text of
         // a character or an integer, which collection and text loops call on

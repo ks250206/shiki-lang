@@ -51,7 +51,7 @@ Wasm モジュールの呼び出しの深さの上限はインタプリタと同
 
 スカラー、単位付きの量（`Quantity[F64, Meter]` など。温度の目盛りを除く）、平らな配列、タプル、フィールドがこれらの値か別の構造体である構造体、範囲の `for` ループ、精度指定の `format`、配列の一括演算（`add`、`stencil2d` など）、変更しない値だけを捕捉するクロージャーで書かれたプログラムは、値を箱詰めしない速い経路（direct）でネイティブコードになります。クロージャーは `let` で束縛するか、`fn(Int, Int) -> F64` のような関数型の引数に渡す使い方が対象です。名前付き関数も値として渡せます。関数からクロージャーを返す場合や、配列や構造体にクロージャーを入れる場合は完全な実行時の経路になります。
 
-このほか、構造体の `impl` に書いたメソッド（`p.step(dt)`、`P { x: v, ..self }`）と関連関数、範囲・配列・`Map`・`Set` から始まるイテレータの連鎖（`map`・`filter`・`take`・`skip`・`enumerate` などと `collect`・`count`・`sum`・`fold`・`any`・`all`）、`sorted`・`join`・`split`、`Option`・`Result`・`?`・`match`、`return`・`break`・`continue`（ラベル付きを含む）、キーが `Int`・`Bool`・`Char`・`String` の `Map`・`Set`、`Array.filled`、シフト演算子 `<<`・`>>`、複合値の `println` も速い経路に入ります。ペイロードがこれらの値である列挙型（構造体風のヴァリアントを含む）の構築・`match`・`==`・表示・`impl` のメソッド、`Option`・`Result` の `map`・`map_err`・`and_then`・`ok_or`・`unwrap_or_else` などのメソッド、`String` の `to_int`・`to_f64`・`lines`、構造体や列挙型を比べる `assert` も対象です。`Result[構造体, String]` を返して `?` で伝える関数もそのまま速い経路に入ります（[ADR 0250](https://github.com/ks250206/shiki-lang/blob/main/specification/0250-direct-enums-and-result-methods.md)）。ジェネリックな列挙型、自分自身を含む列挙型、ジェネリック関数、契約、ジェネレータと非同期関数、`String` の `len` は対象外です。それ以外の構文が 1 つでもあると、プログラム全体が完全な実行時の経路になります。`--explain` を付けると、どちらになったかと、外れた原因の位置を示します。`--target wasm` も同じ速い経路を使い、`--explain` を付けられます。
+このほか、構造体の `impl` に書いたメソッド（`p.step(dt)`、`P { x: v, ..self }`）と関連関数、範囲・配列・`Map`・`Set` から始まるイテレータの連鎖（`map`・`filter`・`take`・`skip`・`enumerate` などと `collect`・`count`・`sum`・`fold`・`any`・`all`）、`sorted`・`join`・`split`、`Option`・`Result`・`?`・`match`、`return`・`break`・`continue`（ラベル付きを含む）、キーが `Int`・`Bool`・`Char`・`String` の `Map`・`Set`、`Array.filled`、シフト演算子 `<<`・`>>`、複合値の `println` も速い経路に入ります。ペイロードがこれらの値である列挙型（構造体風のヴァリアントを含む）の構築・`match`・`==`・表示・`impl` のメソッド、`Option`・`Result` の `map`・`map_err`・`and_then`・`ok_or`・`unwrap_or_else` などのメソッド、`String` の `to_int`・`to_f64`・`lines`、構造体や列挙型を比べる `assert` も対象です。`Result[構造体, String]` を返して `?` で伝える関数もそのまま速い経路に入ります（[ADR 0252](https://github.com/ks250206/shiki-lang/blob/main/specification/0252-direct-enums-and-result-methods.md)）。ジェネリックな列挙型、自分自身を含む列挙型、ジェネリック関数、契約、ジェネレータと非同期関数、`String` の `len` は対象外です。それ以外の構文が 1 つでもあると、プログラム全体が完全な実行時の経路になります。`--explain` を付けると、どちらになったかと、外れた原因の位置を示します。`--target wasm` も同じ速い経路を使い、`--explain` を付けられます。
 
 ```sh
 shiki build square.shiki --target native --explain -o square
@@ -70,6 +70,8 @@ square.shiki:3:3: note[SHK-B004]: native code uses the full runtime because of a
 構造体の変数をこの後も使う場合でも、読んだフィールドを以降で読まなければ、そのフィールドだけを移動します。`p.xs = grow(p.xs)` のように同じフィールドへ代入し直す場合や、`let mut xs = self.xs` で取り出したあと `S { xs: xs, ..self }` で戻す場合は、配列をコピーせずに更新します（[ADR 0228](https://github.com/ks250206/shiki-lang/blob/main/specification/0228-field-moves.md)）。
 
 プログラムで定義した関数の呼び出しでは、変数の引数をほかの引数の後に読みます。`nn = connect(nn, nn.ins, k)` のように変数を渡した後の引数でそのフィールドを読んでも、`nn` はこの呼び出しで最後に使われるので移動し、`connect` の中の更新はコピーしません（[ADR 0240](https://github.com/ks250206/shiki-lang/blob/main/specification/0240-late-variable-arguments.md)）。引数を評価する順は変わりますが、変数の読み取りには効果がないので結果は同じです。
+
+配列や文字列の一部を読むだけなら、`substring` や `slice` で複写する代わりに、元の記憶域を共有するビュー `Slice[T]`・`StrView` を使えます。`local` を付けた引数や束縛は外へ出ないことを型検査器が確かめ、ネイティブと WASI では局所変数のビューのメソッドと添字を参照カウントを増減せずに実行します（[ゼロコピーのビューと local](../local-views/)）。ビューが生きている間に元の配列を更新すると、その記憶域は共有されているのでコピーになります。
 
 `--explain` は、更新がコピーになる箇所と理由を `SHK-B005` の注記で示します。
 

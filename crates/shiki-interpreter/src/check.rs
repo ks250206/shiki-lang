@@ -5,6 +5,7 @@ pub(crate) mod effects;
 mod elementwise;
 mod ghost;
 mod gradient;
+mod local;
 mod no_alloc;
 mod shared;
 pub(crate) mod streams;
@@ -234,7 +235,11 @@ impl Checked<'_> {
                 }
             }
             _ => {
-                for name in crate::prelude::METHODS {
+                // The view methods (ADR 0252) are outside Edition 2026's table.
+                for name in crate::prelude::METHODS
+                    .iter()
+                    .chain(crate::prelude::VIEW_METHODS)
+                {
                     if let Some(sig) = crate::prelude::signature(ty, name, |n| Ty::Param(n.into()))
                     {
                         out.push(((*name).to_owned(), false, sig.to_string()));
@@ -1122,6 +1127,22 @@ fn infer_program<'a>(
         }
         return Err(first);
     }
+    // Non-escaping `local` bindings (ADR 0252). An editor sees every escape.
+    let mut escapes = local::check(
+        program,
+        &globals,
+        &types,
+        &definitions,
+        &rewrites,
+        &source_calls,
+    )
+    .into_iter();
+    if let Some(first) = escapes.next() {
+        if let Some(errors) = recover {
+            errors.extend(escapes);
+        }
+        return Err(first);
+    }
     // Only plain data moves: releasing a resource, closure or iterator at
     // its last use instead of at scope exit would be observable.
     // A move that renames its binding releases nothing early (ADR 0164).
@@ -1268,6 +1289,8 @@ fn descriptor_type(globals: &Globals<'_>, desc: &str) -> Option<Ty> {
         "Option" => Ty::Option(one(&args)?),
         "Set" => Ty::Set(one(&args)?),
         "Deque" => Ty::Deque(one(&args)?),
+        "Slice" => Ty::Slice(one(&args)?),
+        "StrView" if args.is_empty() => Ty::StrView,
         "EnumSet" => Ty::EnumSet(one(&args)?),
         "Map" | "Result" | "EnumMap" => {
             let [a, b] = args.as_slice() else {
@@ -2547,6 +2570,7 @@ pub fn worker_body(c: &Closure) -> Option<(&[Statement], &Expr)> {
             name,
             annotation: None,
             value,
+            ..
         } => matches!(&value.kind, ExprKind::Var(n) if n.text == name.text),
         _ => false,
     });
@@ -3193,6 +3217,7 @@ impl Checker<'_> {
         let mut methods: Vec<&str> = crate::prelude::METHODS
             .iter()
             .chain(crate::prelude::SOA_METHODS)
+            .chain(crate::prelude::VIEW_METHODS)
             .copied()
             .filter(|m| crate::prelude::signature(ty, m, |_| Ty::Unit).is_some())
             .collect();
@@ -3929,6 +3954,7 @@ impl Checker<'_> {
                     name,
                     annotation,
                     value,
+                    ..
                 } => {
                     // `let None = 5` would hide the constructor from every
                     // later use (ADR 0124).
@@ -6150,13 +6176,19 @@ impl Checker<'_> {
             let resolved = self.inf.resolve(&ty);
             if !matches!(
                 resolved,
-                Ty::Array(_) | Ty::Sized(..) | Ty::String | Ty::Var(_) | Ty::Never
+                Ty::Array(_)
+                    | Ty::Sized(..)
+                    | Ty::String
+                    | Ty::Slice(_)
+                    | Ty::StrView
+                    | Ty::Var(_)
+                    | Ty::Never
             ) {
                 return Err(Diagnostic::new(
                     "SHK-T001",
                     name.span,
                     format!(
-                        "cannot slice {resolved} with a range; `x[lo..<hi]` works on Array and String only"
+                        "cannot slice {resolved} with a range; `x[lo..<hi]` works on Array, String, Slice and StrView only"
                     ),
                 ));
             }
@@ -6720,6 +6752,32 @@ impl Checker<'_> {
                 Ty::String
             });
         }
+        // A `StrView` searches for a `String`, a `StrView` or a `Char`
+        // (ADR 0252).
+        if ty == Ty::StrView
+            && crate::prelude::VIEW_PATTERN_METHODS.contains(&name.text.as_str())
+            && let Some(Ty::Function(_, result, _)) =
+                crate::prelude::signature(&ty, &name.text, |_| Ty::Unit)
+        {
+            arity(name, 1, args.len())?;
+            let pattern = self.expr(&args[0])?;
+            return match self.inf.resolve(&pattern) {
+                Ty::String | Ty::StrView | Ty::Char => Ok(*result),
+                Ty::Never => Ok(Ty::Never),
+                Ty::Var(_) => {
+                    self.inf.unify(&pattern, &Ty::String, args[0].span)?;
+                    Ok(*result)
+                }
+                other => Err(Diagnostic::new(
+                    "SHK-T001",
+                    args[0].span,
+                    format!(
+                        "'{}' on StrView expects a String, StrView or Char pattern, found {other}",
+                        name.text
+                    ),
+                )),
+            };
+        }
         if let Ty::Sized(item, dims) = self.inf.resolve(&ty) {
             return self.sized_method(&ty, &item, &dims, name, args);
         }
@@ -6981,6 +7039,7 @@ impl Checker<'_> {
                         "dedup" | "unique" | "contains" | "index_of" | "is_permutation_of"
                         | "starts_with" | "ends_with" | "last_index_of",
                     )
+                    | (Ty::Slice(t), "contains" | "index_of" | "starts_with" | "ends_with")
                     | (Ty::Map(_, t), "contains_value") => {
                         self.comparisons.push((name.span, *t.clone()));
                     }
@@ -7842,9 +7901,19 @@ impl Checker<'_> {
                         if idx == Ty::Never { Ty::Never } else { *val }
                     }
                     // `xs[i]` of a struct of arrays reassembles the row.
-                    Ty::Array(t) | Ty::Soa(t) => {
+                    // `v[i]` reads an element of a view, and a character of
+                    // a text view (ADR 0252).
+                    Ty::Array(t) | Ty::Soa(t) | Ty::Slice(t) => {
                         let idx = self.expect(index, &Ty::Int)?;
                         if idx == Ty::Never { Ty::Never } else { *t }
+                    }
+                    Ty::StrView => {
+                        let idx = self.expect(index, &Ty::Int)?;
+                        if idx == Ty::Never {
+                            Ty::Never
+                        } else {
+                            Ty::Char
+                        }
                     }
                     Ty::Never => {
                         self.expect(index, &Ty::Int)?;
@@ -8421,10 +8490,13 @@ impl Checker<'_> {
                 | Ty::Deque(t)
                 | Ty::BinaryHeap(t)
                 | Ty::Soa(t)
+                | Ty::Slice(t)
                 | Ty::Set(t)
                 | Ty::EnumSet(t)
                 | Ty::Map(t, _)
                 | Ty::EnumMap(t, _) => t.as_ref(),
+                // A text view yields its characters (ADR 0252).
+                Ty::StrView => &Ty::Char,
                 Ty::Never => &Ty::Never,
                 _ => {
                     let hint = match &source {
@@ -8869,7 +8941,7 @@ fn comparable(ty: &Ty) -> bool {
     match ty {
         Ty::Named(name, args) if name == TUPLE => !args.is_empty() && args.iter().all(comparable),
         Ty::Numeric(Numeric::Quantity(_)) => true,
-        _ => ty.numeric() || matches!(ty, Ty::Bool | Ty::Char | Ty::String),
+        _ => ty.numeric() || matches!(ty, Ty::Bool | Ty::Char | Ty::String | Ty::StrView),
     }
 }
 

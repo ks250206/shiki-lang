@@ -579,6 +579,8 @@ fn compare_execution_and_trap_spans() {
         "late-arguments-full",
         // A string read one CSV record at a time (ADR 0241).
         "csv-text-stream",
+        // Zero-copy views and local bindings (ADR 0252).
+        "local-views",
     ] {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }

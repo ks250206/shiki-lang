@@ -21,6 +21,7 @@ fn has_type_param(ty: &Ty) -> bool {
         | Ty::Option(t)
         | Ty::Deque(t)
         | Ty::BinaryHeap(t)
+        | Ty::Slice(t)
         | Ty::Set(t)
         | Ty::Iterator(t)
         | Ty::Shared(_, t) => has_type_param(t),

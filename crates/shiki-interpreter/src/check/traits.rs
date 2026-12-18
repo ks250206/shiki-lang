@@ -113,11 +113,13 @@ pub(super) fn rebuild(e: &Expr, replace: &dyn Fn(&Expr) -> Option<Expr>) -> Expr
                     Statement::Bind(p, t, v) => Statement::Bind(p.clone(), t.clone(), sub(v)),
                     Statement::Let {
                         mutable,
+                        local,
                         name,
                         annotation,
                         value,
                     } => Statement::Let {
                         mutable: *mutable,
+                        local: *local,
                         name: name.clone(),
                         annotation: annotation.clone(),
                         value: sub(value),

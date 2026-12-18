@@ -426,6 +426,7 @@ impl Gen<'_> {
                 span,
             },
             params,
+            local_params: vec![],
             result: Some(self.syntax(result)),
             body,
             test: false,
@@ -858,6 +859,7 @@ fn bitfield(
             ExprKind::Block(
                 vec![Statement::Let {
                     mutable: false,
+                    local: false,
                     name: binding,
                     annotation: None,
                     value,

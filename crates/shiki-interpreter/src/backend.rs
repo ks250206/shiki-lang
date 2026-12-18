@@ -734,6 +734,7 @@ fn runtime_source(modules: &Modules) -> String {
         ("hooks", include_str!("hooks.rs")),
         ("queue", include_str!("queue.rs")),
         ("soa", include_str!("soa.rs")),
+        ("views", include_str!("views.rs")),
         ("fmath", include_str!("fmath.rs")),
     ] {
         writeln!(out, "pub mod {name} {{\n{body}\n}}").unwrap();
@@ -6160,6 +6161,25 @@ impl Lower<'_> {
                 self.args(items)
             ),
             Array(items) => format!("V::array({},{s:?})?", self.args(items)),
+            // A view local is read in place (ADR 0252): indexing it changes
+            // no reference count, as the interpreter's fast path.
+            Index(a, i)
+                if let Var(x) = &a.kind
+                    && self.locals.contains(&x.text)
+                    && !self.moved(a)
+                    && crate::eval::cannot_assign(i)
+                    && matches!(
+                        self.checked.type_at(a.span),
+                        Some(crate::Ty::Slice(_) | crate::Ty::StrView)
+                    ) =>
+            {
+                format!(
+                    "{{let idx={};{}.index(&idx,{:?})?}}",
+                    self.expr(i),
+                    local(&x.text),
+                    i.span
+                )
+            }
             // A moved variable base is read after its index, as in the
             // interpreter's fast path (ADR 0105).
             Index(a, i) if crate::uniqueness::late_base(a, i) && self.moved(a) => {
@@ -6266,6 +6286,29 @@ impl Lower<'_> {
                 };
                 format!(
                     "{{let args={args};match &{} {{V::Lit(Literal::String(t))=>operations::string_method(t,{:?},&args,{s:?})?,_=>unreachable!()}}}}",
+                    local(&x.text),
+                    n.text
+                )
+            }
+            // A method of a view local reads the view in place (ADR 0252):
+            // no view method runs a callback, so none can change the local.
+            Method(v, n, a)
+                if let Var(x) = &v.kind
+                    && self.locals.contains(&x.text)
+                    && !self.moved(v)
+                    && a.iter().all(crate::eval::cannot_assign)
+                    && crate::views::is_method(&n.text)
+                    && matches!(
+                        self.checked.type_at(v.span),
+                        Some(crate::Ty::Slice(_) | crate::Ty::StrView)
+                    )
+                    && !self.checked.globals.identities.contains_key(&n.span) =>
+            {
+                let args: Vec<String> = a.iter().map(|e| self.expr(e)).collect();
+                format!(
+                    "{{let args:[V;{}]=[{}];views::method(&{},{:?},&args,{s:?})?}}",
+                    args.len(),
+                    args.join(","),
                     local(&x.text),
                     n.text
                 )

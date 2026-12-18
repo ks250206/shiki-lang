@@ -94,6 +94,8 @@ mod lemmas;
 mod linalg_sparse_opt;
 #[path = "linear.rs"]
 mod linear;
+#[path = "local_views.rs"]
+mod local_views;
 #[path = "measurement.rs"]
 mod measurement;
 #[path = "ml_models.rs"]

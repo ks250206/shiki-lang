@@ -437,6 +437,8 @@ pub(crate) fn descriptor(ty: &Ty) -> Option<String> {
         Ty::Deque(t) => format!("Deque[{}]", descriptor(t)?),
         Ty::BinaryHeap(t) => format!("BinaryHeap[{}]", descriptor(t)?),
         Ty::Soa(t) => format!("Soa[{}]", descriptor(t)?),
+        Ty::Slice(t) => format!("Slice[{}]", descriptor(t)?),
+        Ty::StrView => "StrView".into(),
         Ty::Result(a, b) => format!("Result[{},{}]", descriptor(a)?, descriptor(b)?),
         Ty::Map(a, b) => format!("Map[{},{}]", descriptor(a)?, descriptor(b)?),
         Ty::EnumSet(t) => format!("EnumSet[{}]", descriptor(t)?),
@@ -534,6 +536,10 @@ impl Globals<'_> {
                 _ => false,
             },
             Ty::Deque(t) => matches!(required, "Eq" | "Display") && all(&[t]),
+            // Views (ADR 0252) compare and print what they view. They are
+            // not hashed keys and have no Default.
+            Ty::Slice(t) => matches!(required, "Eq" | "Display") && all(&[t]),
+            Ty::StrView => matches!(required, "Eq" | "Ord" | "Display"),
             // Vectors and matrices (ADR 0107), structs of arrays (ADR 0109)
             // and enum-indexed collections (ADR 0110) compare and print
             // structurally, so a derived Eq or Display covers a field of
@@ -673,6 +679,7 @@ impl<'a> Globals<'a> {
             | Ty::Deque(t)
             | Ty::BinaryHeap(t)
             | Ty::Soa(t)
+            | Ty::Slice(t)
             | Ty::Iterator(t)
             | Ty::Shared(_, t) => self.mentions_local(t, span),
             Ty::Map(k, v) | Ty::EnumMap(k, v) | Ty::Result(k, v) => {
@@ -1183,6 +1190,7 @@ impl<'a> Globals<'a> {
                 | Ty::Option(t)
                 | Ty::Deque(t)
                 | Ty::BinaryHeap(t)
+                | Ty::Slice(t)
                 | Ty::Iterator(t)
                 | Ty::Shared(_, t) => visit(g, t, span)?,
                 Ty::Result(a, b) => {

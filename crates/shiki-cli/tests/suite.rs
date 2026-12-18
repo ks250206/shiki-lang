@@ -31,6 +31,8 @@ mod lang_js_dx_batch;
 mod layouts;
 #[path = "local_packages.rs"]
 mod local_packages;
+#[path = "local_views.rs"]
+mod local_views;
 #[path = "native_fastpath.rs"]
 mod native_fastpath;
 #[path = "neural.rs"]

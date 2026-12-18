@@ -249,6 +249,9 @@ fn explain(code: &str) -> Option<&'static str> {
         "SHK-T015" => {
             "Values never change in place: keep the result (`xs = xs.push(x)`), or discard it explicitly with `let _ = ...`."
         }
+        "SHK-T016" => {
+            "A `local` value, or one borrowed from it, escapes its scope. Return or store a copy (`v.to_string()`, `v.to_array()`), declare the receiving parameter `local`, or declare the target `let local mut`."
+        }
         "SHK-M001" | "SHK-M002" => {
             "Check pattern coverage and unreachable alternatives; use let-else for a refutable let."
         }

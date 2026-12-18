@@ -1495,6 +1495,7 @@ fn declarations(
                             asynchronous: false,
                             generics: vec![],
                             params: vec![],
+                            local_params: vec![],
                             result: Some(ty),
                             effects: EffectRow::default(),
                         });
@@ -1596,6 +1597,7 @@ fn declarations(
                                     },
                                 )],
                                 params: prototype.params.clone(),
+                                local_params: prototype.local_params.clone(),
                                 result: prototype.result.clone(),
                                 effects: prototype.effects.clone(),
                                 requires: vec![],
@@ -1835,6 +1837,7 @@ fn declarations(
                             equations: vec![],
                             bounds: bounds.clone(),
                             params: vec![],
+                            local_params: vec![],
                             result: Some(ty),
                             effects: EffectRow::default(),
                             requires: vec![],
@@ -3921,7 +3924,13 @@ impl<'a> Parser<'a> {
     fn prototype(&mut self, name: Name) -> Fallible<Prototype> {
         self.expect("(")?;
         let mut index = 0;
+        let mut local_params = vec![];
         let params = self.list(")", |p| {
+            // `local xs: Slice[Int]` borrows the argument (ADR 0252).
+            if p.local_modifier_ahead(false) {
+                p.bump();
+                local_params.push(index);
+            }
             let name = p.parameter_name(index)?;
             index += 1;
             p.expect(":")?;
@@ -3960,11 +3969,31 @@ impl<'a> Parser<'a> {
             name,
             generics: vec![],
             params,
+            local_params,
             result,
             effects,
             no_alloc: false,
             asynchronous: false,
         })
+    }
+    /// `local` is contextual (ADR 0252): it modifies a parameter or a `let`
+    /// only when a name follows it on the same line (`local xs: T`,
+    /// `let local v = e`), or `mut` in a `let` (`let local mut v = e`).
+    /// Otherwise it stays an ordinary name, as in `let local = 1` or
+    /// `fn f(local: Int)`.
+    fn local_modifier_ahead(&self, allow_mut: bool) -> bool {
+        if self.token().kind != Kind::Ident || !self.at("local") {
+            return false;
+        }
+        let Some(next) = self.tokens[self.pos + 1..]
+            .iter()
+            .find(|t| t.kind != Kind::Trivia)
+        else {
+            return false;
+        };
+        let text = next.text(self.source);
+        next.kind == Kind::Ident
+            && (RESERVED.binary_search(&text).is_err() || (allow_mut && text == "mut"))
     }
     fn generic_parameters(&mut self, bounds: &mut Vec<(Name, Name)>) -> Fallible<Vec<TypeParam>> {
         self.generic_parameters_with(bounds, None)
@@ -4113,6 +4142,7 @@ impl<'a> Parser<'a> {
         let Prototype {
             name,
             params,
+            local_params,
             result,
             effects,
             ..
@@ -4172,6 +4202,7 @@ impl<'a> Parser<'a> {
             bounds,
             equations,
             params,
+            local_params,
             result,
             effects,
             requires,
@@ -4368,8 +4399,14 @@ impl<'a> Parser<'a> {
                 }
                 let stmt = if p.at("let") {
                     let let_span = p.bump().span;
+                    // `let local v = e` (ADR 0252); `let local = 1` names
+                    // a variable `local`.
+                    let local = p.local_modifier_ahead(true);
+                    if local {
+                        p.bump();
+                    }
                     let mutable = p.eat("mut");
-                    let pattern = if !mutable && p.let_pattern_ahead() {
+                    let pattern = if !mutable && !local && p.let_pattern_ahead() {
                         Some(p.pattern()?)
                     } else {
                         None
@@ -4382,6 +4419,11 @@ impl<'a> Parser<'a> {
                     let annotation = if p.eat(":") { Some(p.ty()?) } else { None };
                     p.expect("=")?;
                     let value = p.expr(0, true)?;
+                    if local && p.at("else") {
+                        return p.error(
+                            "`let local` binds a single name; it takes no `else` branch (ADR 0252)",
+                        );
+                    }
                     if p.at("else") {
                         let pattern = p.let_else_pattern(mutable, &annotation, pattern, name)?;
                         let keyword = p.bump().span;
@@ -4416,6 +4458,7 @@ impl<'a> Parser<'a> {
                         p.locals.push(name.text.clone());
                         Statement::Let {
                             mutable,
+                            local,
                             name,
                             annotation,
                             value,
@@ -6680,6 +6723,7 @@ impl<'a> Parser<'a> {
             .filter(|n| texts.contains(&n.text))
             .map(|n| Statement::Let {
                 mutable: true,
+                local: false,
                 name: n.clone(),
                 annotation: None,
                 value: Expr {
@@ -6795,6 +6839,7 @@ fn checked_record(
     Function {
         name,
         params: fields.to_vec(),
+        local_params: vec![],
         result: Some(result),
         body: expr(ExprKind::If(
             Box::new(predicate),
@@ -6854,6 +6899,7 @@ fn default_field_fn(
         bounds: vec![],
         equations: vec![],
         params: vec![],
+        local_params: vec![],
         result: Some(ty.clone()),
         effects: EffectRow::default(),
         requires: vec![],
@@ -6895,6 +6941,7 @@ fn newtype(name: Name, base: Type, predicate: Option<Expr>) -> (Struct, Function
     let make = |method: Name, param: Type, result: Type, body: Expr| Function {
         name: method,
         params: vec![(named("self"), param)],
+        local_params: vec![],
         result: Some(result),
         body,
         test: false,
@@ -7006,6 +7053,7 @@ fn c_import(mut decl: Prototype) -> Fallible<Function> {
         bounds: vec![],
         equations: vec![],
         params: decl.params,
+        local_params: vec![],
         result: Some(Type::Named(
             name("Result"),
             vec![result, Type::Named(name("String"), vec![])],

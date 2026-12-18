@@ -1190,6 +1190,33 @@ fn member_completion_uses_the_receiver_type_and_stops_at_a_line_break() {
 }
 
 #[test]
+fn views_complete_their_methods_and_local_is_a_keyword() {
+    // Zero-copy views (ADR 0252) list the view methods for their receiver.
+    let base = "fn main() {\n  let s = \"a b\"\n  let xs = [1, 2]\n  let v = s.as_view()\n  let w = xs.as_slice()\n  ";
+    let end = |text: &str| json!({"line":text.matches('\n').count(),"character":text.rsplit('\n').next().unwrap().len()});
+    let text = format!("{base}v.");
+    let methods = completion_labels(&text, end(&text));
+    for name in ["split_whitespace", "byte_len", "trim", "view", "to_string"] {
+        assert!(methods.contains(&name.to_owned()), "{name}: {methods:?}");
+    }
+    assert!(!methods.contains(&"to_upper".to_owned()), "{methods:?}");
+    let text = format!("{base}w.");
+    let methods = completion_labels(&text, end(&text));
+    for name in ["view", "split_at", "to_array", "first"] {
+        assert!(methods.contains(&name.to_owned()), "{name}: {methods:?}");
+    }
+    assert!(!methods.contains(&"push".to_owned()), "{methods:?}");
+    let text = format!("{base}xs.");
+    let methods = completion_labels(&text, end(&text));
+    assert!(methods.contains(&"as_slice".to_owned()), "{methods:?}");
+    // `local` and the view types complete where statements and types start.
+    let names = completion_labels(base, end(base));
+    for name in ["local", "Slice", "StrView"] {
+        assert!(names.contains(&name.to_owned()), "{name}: {names:?}");
+    }
+}
+
+#[test]
 fn malformed_messages_and_requests_before_initialize_get_errors_and_the_server_continues() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_shiki"))
         .arg("lsp")

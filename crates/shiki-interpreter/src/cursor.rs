@@ -50,6 +50,8 @@ impl<P> Cursor<P> {
                 source.source,
                 Source::Array(_)
                     | Source::Chars(_)
+                    | Source::Window(_)
+                    | Source::Text(_)
                     | Source::Range(_)
                     | Source::Inclusive(_)
                     | Source::Fixed(..)
@@ -285,6 +287,8 @@ fn owned_items(source: &Source, rev: bool) -> Box<dyn Iterator<Item = Value>> {
     }
     match source.clone() {
         Source::Array(xs) => direction((0..xs.len()).map(move |i| xs.item(i)), rev),
+        Source::Window(w) => direction((w.lo..w.hi).map(move |i| w.buffer.item(i)), rev),
+        Source::Text(v) => crate::views::chars(v, rev),
         Source::Heap(q) => Box::new(q.priority_order()),
         Source::Chars(s) => {
             let (mut start, mut end) = (0, s.len());
@@ -478,6 +482,8 @@ pub(crate) fn upper_bound(p: &Pipeline) -> Option<u128> {
     let initial = match &p.source {
         Source::Heap(q) => Some(q.len() as u128),
         Source::Array(xs) => Some(xs.len() as u128),
+        Source::Window(w) => Some(w.len() as u128),
+        Source::Text(v) => Some(v.len() as u128),
         Source::Keys(m) | Source::Values(m) | Source::Entries(m) | Source::MapRange(m, ..) => {
             Some(m.len() as u128)
         }
@@ -514,6 +520,8 @@ pub(crate) fn exact_len(p: &Pipeline) -> Option<u128> {
     let mut len = match &p.source {
         Source::Heap(q) => q.len() as u128,
         Source::Array(xs) => xs.len() as u128,
+        Source::Window(w) => w.len() as u128,
+        Source::Text(v) => v.len() as u128,
         Source::Keys(m) | Source::Values(m) | Source::Entries(m) => m.len() as u128,
         Source::Set(s) => s.len() as u128,
         Source::EnumSet(s) => s.len() as u128,
