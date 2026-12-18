@@ -20,6 +20,7 @@ test('zoom, pan, reset, legend and two-panel PNG in Chromium', async () => {
     const page = await browser.newPage()
     const renderer = readFileSync('../crates/shiki-cli/src/plot.mjs', 'utf8')
     await page.addScriptTag({type: 'module', content: renderer + '\nwindow.draw = s => renderPlot(document.body, readPlot(s))'})
+    await page.waitForFunction(() => typeof window.draw === 'function')
     await page.evaluate(text => window.draw(text), result.stdout)
     const x = async () => Number(await page.locator('circle').first().getAttribute('cx'))
     const button = name => page.getByRole('button', {name, exact: true})
