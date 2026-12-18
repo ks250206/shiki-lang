@@ -5712,7 +5712,7 @@ impl Lower<'_> {
                     if matches!(schema, crate::codec::Shape::Witnessed) {
                         // The last argument names the converted type (ADR 0204).
                         let run = if crate::standard::is_format(id) {
-                            format!("format_convert(r.get(),{id:?},&a[0],d,{s:?})?")
+                            format!("format_convert(&r.get(),{id:?},&a[0],d,{s:?})?")
                         } else {
                             format!("codec_run(&r.get(),{id:?},a,d,{s:?})?")
                         };
