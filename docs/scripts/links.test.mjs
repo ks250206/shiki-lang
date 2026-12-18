@@ -74,17 +74,18 @@ function checkBackendOracle(report) {
     assert.equal(buckets.reduce((sum, b) => sum + row[b], 0), row.runs, target)
     assert.equal(row.unsupported, 1, target)
     assert.equal(row.coreSucceeded, coreRuns(target), target)
-    // Ten of the fourteen differential programs also run on Core under auto.
-    const differentialCore = target === 'js' ? 0 : 10
-    assert.equal(row.autoCore, coreRuns(target) + differentialCore, target)
+    // Ordinary oracle runs and builds can also select Core automatically.
+    const otherAutoCore = { interpreter: 10, native: 10, wasm: 10, js: 11 }
+    assert.equal(row.autoCore, coreRuns(target) + otherAutoCore[target], target)
     assert.equal(row.legacySucceeded, 1 + coreRuns(target), target)
   }
   assert.deepEqual(routes.coreCases.map(c => c.name),
     ['phase1b-branch-guarded-add', 'phase1b-branch-selected-overflow',
-      'phase1c-dispatch', 'phase1c-cleanup'])
+      'phase1c-dispatch', 'phase1c-cleanup',
+      'phase1c-js-order', 'phase1c-js-ensures'])
   assert.ok(routes.targets.interpreter.coreSucceeded > 0)
   for (const c of routes.coreCases) {
-    assert.deepEqual(c.targets, ['interpreter', 'native', 'wasm'], c.name)
+    assert.deepEqual(c.targets, ['interpreter', 'native', 'wasm', 'js'], c.name)
     assert.match(c.coreIrSha256, /^[0-9a-f]{64}$/, c.name)
   }
   for (const b of [...buckets, 'runs']) {

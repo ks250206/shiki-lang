@@ -1243,7 +1243,9 @@ function display(value, shape) {
   showValue(out, value, shape);
   return out.join("");
 }
+const dynValue = Symbol("dyn");
 function showNested(out, value, shape) {
+  if (value?.[dynValue]) value = value.value;
   if (typeof value === "string") out.push(quoted(value, shape === "c" ? "'" : '"'));
   else showValue(out, value, shape);
 }
@@ -1256,6 +1258,7 @@ function showItems(out, items, each) {
   }
 }
 function showValue(out, value, shape) {
+  if (value?.[dynValue]) value = value.value;
   if (value === undefined) return out.push("()");
   if (typeof value === "function") return out.push("<function>");
   if (value instanceof ShikiCell) return out.push("<Cell>");

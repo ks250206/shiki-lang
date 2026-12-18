@@ -53,8 +53,8 @@ impl Requested {
     }
 }
 
-/// Why the Core IR path did not run: the target has none yet.
-/// Bindings and MIR still use the legacy generator.
+/// Why the Core IR path did not run: the target or mode has none yet.
+/// Non-JS bindings, Component/Browser/WIT and MIR still use the legacy generator.
 pub const CORE_NOT_WIRED: &str = "core_pipeline_not_wired";
 /// Why the Core IR path did not run a program on a wired target: lowering,
 /// verification or code generation rejected it before execution.
@@ -92,10 +92,11 @@ pub fn requested() -> Requested {
     *REQUESTED.get().unwrap_or(&Requested::Auto)
 }
 
-/// Whether the Core IR path can run `command` on `target`. Program eligibility follows this gate.
+/// Whether the Core IR path can run `command` on `target`. Each wired
+/// backend still checks the program with [`prepare`].
 fn core_support(command: &str, target: &str) -> Result<(), &'static str> {
     if command == "run" && target == "interpreter"
-        || matches!(command, "run" | "build") && matches!(target, "native" | "wasm")
+        || matches!(command, "run" | "build") && matches!(target, "native" | "wasm" | "js")
     {
         Ok(())
     } else {
@@ -159,6 +160,7 @@ pub fn interpreter(
     })
 }
 
+/// Choose the route once, before the backend starts executing or writing.
 pub fn prepare<T>(
     command: &str,
     target: &str,
@@ -169,9 +171,9 @@ pub fn prepare<T>(
         return Ok(None);
     }
     match lower() {
-        Ok(main) => {
+        Ok(prepared) => {
             record(command, target, "core", None);
-            Ok(Some(main))
+            Ok(Some(prepared))
         }
         Err(_) if requested == Requested::Auto => {
             let _ = FALLBACK.set(CORE_UNSUPPORTED);

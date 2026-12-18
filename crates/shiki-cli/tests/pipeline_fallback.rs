@@ -113,12 +113,10 @@ fn core_refuses_every_target_before_any_side_effect() {
         let d: Value = serde_json::from_str(&run.stderr).unwrap();
         assert_eq!(d["code"], "SHK-B001", "{target}: {d}");
         assert!(d["message"].as_str().unwrap().contains("--pipeline core"));
-        let reason = if target != "js" {
-            "core_unsupported"
-        } else {
-            "core_pipeline_not_wired"
-        };
-        assert_eq!(route(&run), ("core", "unsupported", Some(reason)));
+        assert_eq!(
+            route(&run),
+            ("core", "unsupported", Some("core_unsupported"))
+        );
         assert_eq!(run.trace[0]["target"], target);
     }
     // The build command is gated the same way, and writes nothing.
@@ -139,7 +137,10 @@ fn core_refuses_every_target_before_any_side_effect() {
     );
     assert_eq!(build.status, 1);
     assert!(!out.exists());
-    assert_eq!(route(&build).1, "unsupported");
+    assert_eq!(
+        route(&build),
+        ("core", "unsupported", Some("core_unsupported"))
+    );
 }
 
 /// The completion criterion's hook: a `core` run deliberately pushed onto the

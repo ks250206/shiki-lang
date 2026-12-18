@@ -167,7 +167,7 @@ CORE_CONFORMANCE_CASES = [
             '}\r\n'
         ),
         stdout=b"",
-        targets=["interpreter", "native", "wasm"],
+        targets=["interpreter", "native", "wasm", "js"],
     ),
     # The branch that is taken overflows: SHK-R001 at the original `a + b`, by UTF-8 byte offset
     # after a BOM, CRLF line ends and a Japanese comment.
@@ -183,7 +183,7 @@ CORE_CONFORMANCE_CASES = [
             '}\r\n'
         ),
         stdout=b"",
-        targets=["interpreter", "native", "wasm"],
+        targets=["interpreter", "native", "wasm", "js"],
         status=1,
         code="SHK-R001",
         needle="a + b",
@@ -192,16 +192,31 @@ CORE_CONFORMANCE_CASES = [
         name="phase1c-dispatch",
         text=(ROOT / "scripts/core_cases/dispatch.shiki").read_text(encoding="utf-8"),
         stdout=b"12\n1\nSome(1)\ny\n8\n3\n28\ny\n2\n5\n",
-        targets=["interpreter", "native", "wasm"],
+        targets=["interpreter", "native", "wasm", "js"],
     ),
     CoreCase(
         name="phase1c-cleanup",
         text=(ROOT / "scripts/core_cases/cleanup.shiki").read_text(encoding="utf-8"),
         stdout=b"1\n3\n2\n",
-        targets=["interpreter", "native", "wasm"],
+        targets=["interpreter", "native", "wasm", "js"],
         status=1,
         code="SHK-R004",
         needle="x > 0",
+    ),
+    CoreCase(
+        name="phase1c-js-order",
+        text=(ROOT / "crates/shiki-cli/tests/fixtures/core-js-order.shiki").read_text(encoding="utf-8"),
+        stdout=b"1\n2\n1\n2\n7\nOk(10)\n8\n7\nErr(0)\n",
+        targets=["interpreter", "native", "wasm", "js"],
+    ),
+    CoreCase(
+        name="phase1c-js-ensures",
+        text=(ROOT / "crates/shiki-cli/tests/fixtures/core-js-ensures.shiki").read_text(encoding="utf-8"),
+        stdout=b"6\n3\n2\n",
+        targets=["interpreter", "native", "wasm", "js"],
+        status=1,
+        code="SHK-R004",
+        needle="result > x",
     ),
 ]
 

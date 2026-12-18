@@ -117,16 +117,7 @@ fn generate_mode(
         .collect();
     let mut lower = Lower {
         checked,
-        module: Module {
-            code: RUNTIME.to_owned(),
-            positions: vec![],
-            declarations: bindings::TYPES.into(),
-            exports: vec![],
-            export_spans: vec![],
-            main: None,
-            blocks: vec![],
-            opened: 0,
-        },
+        module: Module::new(),
         functions,
         operations: program
             .operations

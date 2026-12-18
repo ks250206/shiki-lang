@@ -53,38 +53,6 @@ fn inline(a: &Adt) -> bool {
     }
 }
 
-fn item_target(f: &Function) -> Option<FnId> {
-    if f.lifted != Some(LiftedKind::FunctionItem) {
-        return None;
-    }
-    let [block] = f.blocks.as_slice() else {
-        return None;
-    };
-    let [call] = block.instructions.as_slice() else {
-        return None;
-    };
-    let Op::Call {
-        target: Callee::Direct(id),
-        args,
-        ..
-    } = &call.op
-    else {
-        return None;
-    };
-    let Exit::Return(v) = block.terminator.as_ref()?.kind else {
-        return None;
-    };
-    let words = |t: &IrTy| !matches!(t, IrTy::Dyn(..));
-    (v == call.result.id
-        && words(&call.result.ty)
-        && block.params.iter().all(|p| words(&p.ty))
-        && args
-            .iter()
-            .copied()
-            .eq(block.params.iter().skip(1).map(|p| p.id)))
-    .then_some(*id)
-}
-
 impl Emitter<'_> {
     fn p(&self) -> &Program<Function> {
         self.0.program()
@@ -425,7 +393,7 @@ impl Emitter<'_> {
         let func = &self.p().functions[f.0];
         let n = func.signature.params.len() - 1;
         let xs = list((0..n).map(|j| format!("x{j}")));
-        if closure && let Some(target) = item_target(func) {
+        if closure && let Some(target) = func.item_target() {
             return format!("Fun(Rc::new(move |d,_,{xs}|f{}(d,{xs})))", target.0);
         }
         let (site, guard) = if closure {
