@@ -98,7 +98,8 @@ fn body(arena: Array[Expr], root: Int) -> Array[String] {
         Pattern.Lit(v) => "Lit " + lexer.describe_literal(v),
         Pattern.Range(inclusive) => format("Range {}", inclusive),
         Pattern.Or => "Or" + " " + arity.to_string(),
-        Pattern.Tuple => "Variant @tuple" + " " + arity.to_string(),
+        // `()` is the unit literal pattern.
+        Pattern.Tuple => if arity == 0 { "Lit unit" } else { "Variant @tuple " + arity.to_string() },
         Pattern.Slice(before, rest, after) => format("Slice {} {} {}", before.len(), rest != None, after.len()),
         Pattern.StrPrefix(s) => "StrPrefix " + lexer.escape(s),
       },

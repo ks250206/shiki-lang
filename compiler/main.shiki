@@ -13,12 +13,15 @@ module main
 // reads a `shiki-core v1` dump (`shiki_interpreter::ir::dump_core`),
 // prints it again, then `--`, then `ok` or one line per Core violation.
 // ADR 0278: parse, recover and fmt read Shiki source.
+// ADR 0293: comptime prints the program after macro expansion, `const`
+// evaluation and `comptime` folding, or the first diagnostic.
 
 import lexer
 import verify
 import ast
 import parser
 import format as fmt
+import comptime
 
 async fn main() -> Result[Unit, String] effects { Async, Console } {
   let args = await Cli.args()?
@@ -45,8 +48,17 @@ async fn main() -> Result[Unit, String] effects { Async, Console } {
       Ok(program) => ast.describe(program),
       Err(d) => [ast.diagnostic(d)],
     }
+  } else if stage == "comptime" {
+    let evaluated = match parser.parse_syntax(source) {
+      Ok(program) => comptime.evaluate(program),
+      Err(d) => Err(d),
+    }
+    match evaluated {
+      Ok(e) => comptime.describe(e),
+      Err(d) => [ast.diagnostic(d)],
+    }
   } else {
-    return Err("unknown stage " + stage + " (expected lex, core, parse, recover or fmt)")
+    return Err("unknown stage " + stage + " (expected lex, core, parse, recover, comptime or fmt)")
   }
   for line in lines {
     println(line)

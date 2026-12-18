@@ -101,6 +101,16 @@ shiki run compiler/main.shiki --stdin -- fmt < examples/hello.shiki
 
 `parse` は CST を子から親の順に出力し、`--` の後に `ast.describe_program` で正規化した宣言と本体を出力します。式は子が先に並びます。ソース位置は UTF-8 バイト単位の半開区間です。マクロ呼び出し、定数の初期化式、`comptime` ブロックは未評価のまま保持します。`recover` はエラーノードを残し、末尾に診断を付けます。`fmt` は整形結果または診断を出力します。通常の CLI は Rust 版を使います。`cargo test -p shiki-cli --test selfhost_parser` でリポジトリのソースを使って両実装を比較できます。
 
+### 実験版のコンパイル時評価
+
+`comptime` 段階は `parse` の結果にマクロ展開、`const` の評価、`comptime` ブロックの畳み込みを適用します（[ADR 0293](https://github.com/ks250206/shiki-lang/blob/main/specification/0293-self-hosted-shiki-comptime-evaluation.md)）。
+
+```sh
+shiki run compiler/main.shiki --stdin -- comptime < examples/comptime.shiki
+```
+
+出力は `parse` の `--` 以降と同じ形式です。マクロ呼び出しは `$m` 束縛のブロックに展開され、定数の使用は値に置き換わります。続けて `init 名前` と値、`expansion`、配列定数の使用位置 `array`、型検査の後に評価する `deferred` ブロックを表示します。純粋関数の呼び出しなどがこれにあたります。失敗したときは最初の診断を `! コード 開始 終了 メッセージ` の形で 1 行表示します。上限、メッセージ、位置は Rust の `shiki_syntax::parse_file` と同じです。`cargo test -p shiki-cli --test selfhost_comptime` で、リポジトリと標準モジュールのソース、評価上限、エフェクト、実行時に相当する失敗を両実装で比較できます。
+
 ### Core IR の dump と verifier
 
 `compiler/` には Core IR の読み込み・dump・verifier もあります（[ADR 0264](https://github.com/ks250206/shiki-lang/blob/main/specification/0264-selfhost-core-ir-dump-and-verifier.md)）。`shiki_interpreter::ir::dump_core` が出力した `shiki-core v1` のテキストを標準入力から読み、同じテキストをもう一度出力します。続けて `--` の行を出し、最後に検査結果を表示します。

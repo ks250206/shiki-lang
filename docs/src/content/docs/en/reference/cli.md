@@ -48,6 +48,16 @@ shiki run compiler/main.shiki --stdin -- fmt < examples/hello.shiki
 
 `parse` prints the CST in postorder, then `--` and the normalized program from `ast.describe_program`. Declarations precede bodies. Expressions follow their children. Source spans are half-open UTF-8 byte ranges. Macro calls, constant initializers and `comptime` blocks remain unevaluated. `recover` keeps error nodes and appends diagnostics. `fmt` writes formatted source or a diagnostic. The regular CLI uses the Rust parser. Run `cargo test -p shiki-cli --test selfhost_parser` to compare both implementations across the repository corpus.
 
+### Experimental Compile-Time Evaluation
+
+The `comptime` stage applies macro expansion, `const` evaluation and `comptime` block folding to the result of `parse` ([ADR 0293](https://github.com/ks250206/shiki-lang/blob/main/specification/0293-self-hosted-shiki-comptime-evaluation.md)).
+
+```sh
+shiki run compiler/main.shiki --stdin -- comptime < examples/comptime.shiki
+```
+
+The output uses the format that `parse` prints after `--`. Each macro call becomes a block of `$m` bindings, and each use of a constant becomes its value. Then come `init NAME` lines with the values, `expansion` lines, the uses of array constants (`array`), and the `deferred` blocks that run after type checking, such as calls of pure functions. On failure the stage prints the first diagnostic as a single `! code start end message` line. Limits, messages and spans match `shiki_syntax::parse_file` in Rust. Run `cargo test -p shiki-cli --test selfhost_comptime` to compare both implementations on the repository and standard-module sources, on evaluation limits, on effects and on runtime-like failures.
+
 ### Core IR Dump and Verifier
 
 `compiler/` also holds a Core IR reader, dumper and verifier ([ADR 0264](https://github.com/ks250206/shiki-lang/blob/main/specification/0264-selfhost-core-ir-dump-and-verifier.md)). It reads the `shiki-core v1` text that `shiki_interpreter::ir::dump_core` prints from standard input and prints it again. A `--` line and the verification report follow.
