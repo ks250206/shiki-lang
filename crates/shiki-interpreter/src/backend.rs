@@ -424,6 +424,10 @@ struct Lower<'a> {
     /// workers), which also emit `f{i}_sync` for multi-threaded `Task.all`
     /// and `Task.join`/`Task.zip` (#269).
     pure_async: HashMap<&'a str, usize>,
+    /// Synchronous functions reachable from async tasks that contain (directly
+    /// or transitively) a loop, which also emit cooperative async mirrors
+    /// `f{i}_a` so single-threaded `Task.select`/`Task.join` never starves (#311).
+    coop_sync: HashSet<usize>,
     /// A WASI module, which has no file access (ADR 0183).
     wasm: bool,
     /// Host operations that an enclosing handler of the task being lowered
@@ -1107,6 +1111,7 @@ impl Checked<'_> {
                 })
                 .map(|(i, f)| (f.name.text.as_str(), i))
                 .collect(),
+            coop_sync: HashSet::new(),
             wasm,
             answered: Vec::new(),
             always_answered: compute_always_answered(self.program, self),
@@ -1128,6 +1133,18 @@ impl Checked<'_> {
         lower.dispatch_table();
         lower.prepare_native_structs();
         lower.prepare_native_sigs();
+        // Remove hook-shadowed names before computing `coop_sync`, and compute
+        // `coop_sync` before lowering impl/trait methods so async methods also
+        // call cooperative async mirrors (#311).
+        for imp in &self.program.impls {
+            for f in &imp.methods {
+                if let Some(hook) = self.globals.hooks.get(&(std::ptr::from_ref(f) as usize)) {
+                    lower.synchronous.remove(hook.function().as_str());
+                    lower.pure_async.remove(hook.function().as_str());
+                }
+            }
+        }
+        lower.coop_sync = compute_coop_sync(self.program, self, &lower.synchronous);
         for (i, imp) in self.program.impls.iter().enumerate() {
             for (j, f) in imp.methods.iter().enumerate() {
                 let id = format!("m{i}_{j}");
@@ -1137,8 +1154,6 @@ impl Checked<'_> {
                 let task = f.asynchronous && f.effects.async_callback;
                 if let Some(hook) = hook {
                     // The hook comes first in `call`, so its name keeps the match.
-                    lower.synchronous.remove(hook.function().as_str());
-                    lower.pure_async.remove(hook.function().as_str());
                     if task {
                         writeln!(tasks, "{:?}=>Box::pin({id}(a,d)),", hook.function()).unwrap();
                     } else {
@@ -1257,6 +1272,13 @@ impl Checked<'_> {
             for f in helpers {
                 lower.reference(&f);
             }
+        }
+        if wasm {
+            writeln!(
+                out,
+                "#[inline(never)]\n#[allow(dead_code)]\nfn __outline<T,F:FnOnce()->T>(f:F)->T{{f()}}"
+            )
+            .unwrap();
         }
         while let Some(i) = lower.pending.pop() {
             let f = &self.program.functions[i];
@@ -1741,6 +1763,9 @@ impl Lower<'_> {
         f.body.any(&mut |e| {
             match &e.kind {
                 ExprKind::Block(stmts, _) => {
+                    if self.wasm && should_outline_block(stmts) {
+                        has_non_return_flow = true;
+                    }
                     for st in stmts {
                         match st {
                             Statement::Let { name, .. } => {
@@ -2438,6 +2463,7 @@ impl Lower<'_> {
                             && !self.checked.globals.operations.contains_key(n.text.as_str())
                             && crate::standard::runtime(&n.text).is_none()
                             && let Some(&i) = self.synchronous.get(n.text.as_str())
+                            && !(self.mode == Mode::Task && self.coop_sync.contains(&i))
                             && let Some(sig) = self.native_sigs.get(&format!("f{i}")).cloned()
                             && sig.ret.as_ref() == Some(ty)
                             && sig.params.len() == a.len() =>
@@ -2525,6 +2551,7 @@ impl Lower<'_> {
                         && !self.checked.globals.operations.contains_key(n.text.as_str())
                         && crate::standard::runtime(&n.text).is_none()
                         && let Some(&i) = self.synchronous.get(n.text.as_str())
+                        && !(self.mode == Mode::Task && self.coop_sync.contains(&i))
                         && let Some(sig) = self.native_sigs.get(&format!("f{i}")).cloned()
                         && sig.ret.as_ref() == Some(ty)
                         && sig.params.len() == a.len() =>
@@ -2755,6 +2782,7 @@ impl Lower<'_> {
                     && !self.checked.globals.operations.contains_key(n.text.as_str())
                     && crate::standard::runtime(&n.text).is_none()
                     && let Some(&i) = self.synchronous.get(n.text.as_str())
+                    && !(self.mode == Mode::Task && self.coop_sync.contains(&i))
                     && let Some(sig) = self.native_sigs.get(&format!("f{i}")).cloned()
                     && sig.ret == Some(NativeTy::Scalar(ty))
                     && sig.params.len() == a.len() =>
@@ -3610,6 +3638,7 @@ impl Lower<'_> {
                     None => writeln!(out, "Ok(answer)}}").unwrap(),
                 }
             }
+            self.emit_coop_async_mirror(out, id, f);
             return;
         }
         if f.asynchronous
@@ -3702,6 +3731,73 @@ impl Lower<'_> {
             let body = self.expr(&f.body);
             writeln!(out, "let answer=finish({})?;", self.region(&body)).unwrap();
         }
+        if !f.ensures.is_empty() {
+            self.locals.insert("result".into());
+            writeln!(out, "let {}=answer.clone();", local("result")).unwrap();
+        }
+        for e in &f.ensures {
+            self.contract(out, e, "postcondition")
+        }
+        writeln!(out, "Ok(answer)}}").unwrap();
+        self.emit_coop_async_mirror(out, id, f);
+    }
+
+    fn emit_coop_async_mirror(&mut self, out: &mut String, id: &str, f: &Function) {
+        if f.asynchronous
+            || f.generator
+            || !id
+                .strip_prefix('f')
+                .and_then(|s| s.parse::<usize>().ok())
+                .is_some_and(|i| self.coop_sync.contains(&i))
+        {
+            return;
+        }
+        self.locals.clear();
+        self.hoisted_reads.clear();
+        self.hoisted_muts.clear();
+        self.hoisted_limit = false;
+        self.current_direct_ret = None;
+        self.natives = self.native_locals(f.params.iter().map(|(n, _)| n), &f.body);
+        self.mode = Mode::Task;
+        let count = f.params.len();
+        let params: String = (0..count).map(|k| format!("p{k}:V,")).collect();
+        let mut binds = String::new();
+        for (k, (n, _)) in f.params.iter().enumerate() {
+            let name = self.bind(n);
+            match self.natives.get(&n.span).cloned() {
+                Some(ty) => write!(
+                    binds,
+                    "let mut {name}:{}={};",
+                    self.native_rust(&ty),
+                    self.native_from_v(&ty, &format!("&p{k}"))
+                ),
+                None => write!(binds, "let mut {name}=p{k};"),
+            }
+            .unwrap();
+        }
+        writeln!(
+            out,
+            "pub(crate) async fn {id}_a({params}d:usize)->Fallible<V>{{enter(d,{:?})?;{binds}",
+            f.name.span,
+        )
+        .unwrap();
+        for e in &f.requires {
+            self.contract(out, e, "precondition")
+        }
+        if let Some(m) = &f.decreases
+            && !self.checked.globals.ghost_clause(m)
+        {
+            let value = self.expr(m);
+            writeln!(
+                out,
+                "let _measure=portable::begin({id:?},finish({})?.integer(),{:?})?;",
+                self.region(&value),
+                m.span
+            )
+            .unwrap();
+        }
+        let body = self.expr(&f.body);
+        writeln!(out, "let answer=finish({})?;", self.region(&body)).unwrap();
         if !f.ensures.is_empty() {
             self.locals.insert("result".into());
             writeln!(out, "let {}=answer.clone();", local("result")).unwrap();
@@ -5574,8 +5670,13 @@ impl Lower<'_> {
                 {
                     let saved = self.locals.clone();
                     let mut code = String::from("{\n");
-                    for st in stmts {
-                        writeln!(code, "{}", self.stmt(st)).unwrap();
+                    if self.wasm && self.current_direct_ret.is_none() && should_outline_block(stmts)
+                    {
+                        self.lower_outlined_stmts(&mut code, stmts);
+                    } else {
+                        for st in stmts {
+                            writeln!(code, "{}", self.stmt(st)).unwrap();
+                        }
                     }
                     if let Some(tail) = tail {
                         code.push_str(&self.effect(tail));
@@ -5811,8 +5912,18 @@ impl Lower<'_> {
                         format!("queue::Queue::empty({id:?},&{args},{s:?})?.value()")
                     }
                     // A synchronous function takes its arguments in place (unboxed
-                    // for scalar params via `{id}_n` when available).
+                    // for scalar params via `{id}_n` when available). Inside an async
+                    // task, sync helpers that contain loops use their cooperative
+                    // async mirror `f{i}_a` so single-threaded schedulers never starve (#311).
                     _ if self.reference(id) => match self.synchronous.get(id) {
+                        Some(&i) if self.mode == Mode::Task && self.coop_sync.contains(&i) => {
+                            let items: String = items.iter().map(|x| format!("{x},")).collect();
+                            if lets.is_empty() {
+                                format!("Box::pin(f{i}_a({items}d+1)).await?")
+                            } else {
+                                format!("{{{lets}Box::pin(f{i}_a({items}d+1)).await?}}")
+                            }
+                        }
                         Some(&i) => {
                             let fid = format!("f{i}");
                             if let Some(sig) = self.native_sigs.get(&fid).cloned()
@@ -6318,21 +6429,31 @@ impl Lower<'_> {
                 let saved = self.locals.clone();
                 let mut code = String::from("{\n");
                 let mut defers = Vec::new();
-                for st in stmts {
+                let outline =
+                    self.wasm && self.current_direct_ret.is_none() && should_outline_block(stmts);
+                let mut pending_slice_start = 0usize;
+                for (idx, st) in stmts.iter().enumerate() {
                     if let Statement::Discard(Expr {
                         kind: Unary(op, body),
                         ..
                     }) = st
                         && op == "defer"
                     {
+                        if outline && pending_slice_start < idx {
+                            self.lower_outlined_stmts(&mut code, &stmts[pending_slice_start..idx]);
+                        }
+                        pending_slice_start = idx + 1;
                         // Compile each suffix in a nested lexical region. This
                         // keeps shadowing and mutation visible to the right defer.
                         let cleanup = self.expr(body);
                         defers.push((code, self.region(&cleanup), body.span));
                         code = String::from("{\n");
-                    } else {
+                    } else if !outline {
                         writeln!(code, "{}", self.stmt(st)).unwrap();
                     }
+                }
+                if outline && pending_slice_start < stmts.len() {
+                    self.lower_outlined_stmts(&mut code, &stmts[pending_slice_start..]);
                 }
                 write!(code, "{}}}", self.opt(tail.as_deref())).unwrap();
                 for (mut prefix, cleanup, span) in defers.into_iter().rev() {
@@ -6752,4 +6873,291 @@ impl Lower<'_> {
             }
         }
     }
+
+    /// Returns true if `e` cannot be placed inside a synchronous `#[inline(never)]`
+    /// `__outline` closure (because it contains an `.await`, `yield`, `defer`, or
+    /// non-local jump).
+    fn expr_blocks_outline(&self, e: &Expr) -> bool {
+        let mut blocked = false;
+        expr_visit(self.checked, e, &mut |sub| {
+            if blocked {
+                return;
+            }
+            match &sub.kind {
+                ExprKind::Unary(op, _) if matches!(op.as_str(), "await" | "yield" | "defer") => {
+                    blocked = true;
+                }
+                ExprKind::Return(_) | ExprKind::Break(..) | ExprKind::Continue(_) => {
+                    blocked = true;
+                }
+                ExprKind::While(..) | ExprKind::For(..) if self.mode != Mode::Sync => {
+                    blocked = true;
+                }
+                ExprKind::Call(n, _)
+                    if self.mode == Mode::Task
+                        && self
+                            .synchronous
+                            .get(n.text.as_str())
+                            .is_some_and(|i| self.coop_sync.contains(i)) =>
+                {
+                    blocked = true;
+                }
+                _ => {}
+            }
+        });
+        blocked
+    }
+
+    fn stmt_blocks_outline(&self, st: &Statement) -> bool {
+        match st {
+            Statement::Discard(e) | Statement::Assert(e) => self.expr_blocks_outline(e),
+            Statement::Assign(_, path, _, rhs) => {
+                self.expr_blocks_outline(rhs)
+                    || path.iter().any(|p| match p {
+                        Place::Index(idx) => self.expr_blocks_outline(idx),
+                        Place::Field(_) => false,
+                    })
+            }
+            Statement::Let { .. } | Statement::Bind(..) => true,
+        }
+    }
+
+    /// Lower a large WASI block by outlining statement chunks and complex `let`
+    /// initializers into `#[inline(never)]` closures so no single Wasm function
+    /// exceeds V8's per-function locals or body-size limits (#258).
+    fn lower_outlined_stmts(&mut self, code: &mut String, stmts: &[Statement]) {
+        const CHUNK: usize = 16;
+        let mut chunk: Vec<String> = Vec::new();
+        let flush = |code: &mut String, chunk: &mut Vec<String>| {
+            if chunk.is_empty() {
+                return;
+            }
+            writeln!(
+                code,
+                "__outline(||->Result<(),Flow>{{\n{}\nOk(())}})?;",
+                chunk.join("\n")
+            )
+            .unwrap();
+            chunk.clear();
+        };
+        for st in stmts {
+            match st {
+                Statement::Let { name, value, .. }
+                    if !self.expr_blocks_outline(value) && !rebinding(name, value) =>
+                {
+                    flush(code, &mut chunk);
+                    if let Some(ty) = self.natives.get(&name.span).cloned() {
+                        let rty = self.native_rust(&ty);
+                        let rhs = self.native_val(value, &ty);
+                        writeln!(
+                            code,
+                            "let mut {}:{rty}=__outline(||->Result<{rty},Flow>{{Ok({rhs})}})?;",
+                            self.bind(name)
+                        )
+                        .unwrap();
+                    } else {
+                        let rhs = self.expr(value);
+                        writeln!(
+                            code,
+                            "let mut {}=__outline(||->Result<V,Flow>{{Ok({rhs})}})?;",
+                            self.bind(name)
+                        )
+                        .unwrap();
+                    }
+                }
+                Statement::Bind(p, _, value) if !self.expr_blocks_outline(value) => {
+                    flush(code, &mut chunk);
+                    let rhs = self.expr(value);
+                    let mut bindings = String::new();
+                    self.pattern(p, "&unpacked", &mut bindings);
+                    writeln!(
+                        code,
+                        "let unpacked=__outline(||->Result<V,Flow>{{Ok({rhs})}})?;{bindings}drop(unpacked);"
+                    )
+                    .unwrap();
+                }
+                _ if !self.stmt_blocks_outline(st) => {
+                    chunk.push(self.stmt(st));
+                    if chunk.len() >= CHUNK {
+                        flush(code, &mut chunk);
+                    }
+                }
+                _ => {
+                    flush(code, &mut chunk);
+                    writeln!(code, "{}", self.stmt(st)).unwrap();
+                }
+            }
+        }
+        flush(code, &mut chunk);
+    }
+}
+
+/// Outlining threshold for WASI blocks: triggered when a block has both many
+/// statements and high AST expression weight (> 6,000 nodes), preventing V8's
+/// 50,000 per-function Wasm locals limit (#258) without perturbing small/medium
+/// functions.
+fn should_outline_block(stmts: &[Statement]) -> bool {
+    const MIN_STMTS: usize = 32;
+    const NODE_THRESHOLD: usize = 6_000;
+    if stmts.len() <= MIN_STMTS {
+        return false;
+    }
+    let mut nodes = 0usize;
+    let count_expr = |e: &Expr, nodes: &mut usize| -> bool {
+        e.any(&mut |_| {
+            *nodes += 1;
+            *nodes > NODE_THRESHOLD
+        })
+    };
+    for st in stmts {
+        let exceeded = match st {
+            Statement::Let { value, .. }
+            | Statement::Bind(_, _, value)
+            | Statement::Discard(value)
+            | Statement::Assert(value) => count_expr(value, &mut nodes),
+            Statement::Assign(_, path, _, rhs) => {
+                count_expr(rhs, &mut nodes)
+                    || path.iter().any(|p| match p {
+                        Place::Index(idx) => count_expr(idx, &mut nodes),
+                        Place::Field(_) => false,
+                    })
+            }
+        };
+        if exceeded {
+            return true;
+        }
+    }
+    false
+}
+
+fn expr_visit(checked: &Checked<'_>, e: &Expr, f: &mut impl FnMut(&Expr)) {
+    let e = checked.rewrite(e).unwrap_or(e);
+    e.any(&mut |sub| {
+        if let Some(r) = checked.rewrite(sub) {
+            expr_visit(checked, r, f);
+        }
+        f(sub);
+        false
+    });
+}
+
+/// Synchronous functions reachable from async tasks that contain a loop (directly
+/// or transitively) need a cooperative async mirror `f{i}_a` so single-threaded
+/// `Task.select`/`Task.join` never starves (#311).
+fn compute_coop_sync(
+    program: &Program,
+    checked: &Checked<'_>,
+    synchronous: &HashMap<&str, usize>,
+) -> HashSet<usize> {
+    let has_async = program.functions.iter().any(|f| f.asynchronous)
+        || program
+            .impls
+            .iter()
+            .any(|imp| imp.methods.iter().any(|m| m.asynchronous));
+    if !has_async {
+        return HashSet::new();
+    }
+    let n = program.functions.len();
+    let mut callees: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut may_loop: HashSet<usize> = HashSet::new();
+    let mut async_reachable: HashSet<usize> = HashSet::new();
+    let mut worklist: Vec<usize> = Vec::new();
+
+    let scan_calls = |expr: &Expr, out: &mut Vec<usize>, loops: &mut bool| {
+        expr_visit(checked, expr, &mut |sub| match &sub.kind {
+            ExprKind::While(..) | ExprKind::For(..) => *loops = true,
+            ExprKind::Call(name, _) => {
+                if let Some(&idx) = synchronous.get(name.text.as_str()) {
+                    out.push(idx);
+                }
+            }
+            _ => {}
+        });
+    };
+
+    for (i, f) in program.functions.iter().enumerate() {
+        if f.ghost || f.extern_c {
+            continue;
+        }
+        let mut calls = Vec::new();
+        let mut loops = false;
+        for e in f
+            .requires
+            .iter()
+            .chain(f.ensures.iter())
+            .chain(f.decreases.iter())
+            .chain(std::iter::once(&f.body))
+        {
+            scan_calls(e, &mut calls, &mut loops);
+        }
+        if f.asynchronous {
+            for idx in calls {
+                if async_reachable.insert(idx) {
+                    worklist.push(idx);
+                }
+            }
+        } else if !f.generator && synchronous.get(f.name.text.as_str()) == Some(&i) {
+            if loops {
+                may_loop.insert(i);
+            }
+            callees[i] = calls;
+        }
+        // Also scan async closures inside synchronous functions.
+        if !f.asynchronous {
+            expr_visit(checked, &f.body, &mut |sub| {
+                if let ExprKind::Closure(c) = &sub.kind
+                    && c.effects.async_callback
+                {
+                    let mut c_calls = Vec::new();
+                    let mut dummy = false;
+                    scan_calls(&c.body, &mut c_calls, &mut dummy);
+                    for idx in c_calls {
+                        if async_reachable.insert(idx) {
+                            worklist.push(idx);
+                        }
+                    }
+                }
+            });
+        }
+    }
+    for imp in &program.impls {
+        for m in &imp.methods {
+            if m.asynchronous {
+                let mut calls = Vec::new();
+                let mut dummy = false;
+                scan_calls(&m.body, &mut calls, &mut dummy);
+                for idx in calls {
+                    if async_reachable.insert(idx) {
+                        worklist.push(idx);
+                    }
+                }
+            }
+        }
+    }
+
+    while let Some(i) = worklist.pop() {
+        for &j in &callees[i] {
+            if async_reachable.insert(j) {
+                worklist.push(j);
+            }
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for &i in &async_reachable {
+            if !may_loop.contains(&i) && callees[i].iter().any(|j| may_loop.contains(j)) {
+                may_loop.insert(i);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    async_reachable
+        .into_iter()
+        .filter(|i| may_loop.contains(i))
+        .collect()
 }

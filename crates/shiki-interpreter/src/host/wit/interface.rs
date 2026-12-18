@@ -33,15 +33,34 @@ pub(super) struct Layout {
 }
 
 #[derive(PartialEq)]
+pub(super) struct Case {
+    pub name: String,
+    pub ty: Option<Layout>,
+}
+
+#[derive(PartialEq)]
 pub(super) enum Kind {
     Bool,
     Char,
     Int,
     Float,
+    F32,
     Text,
     List(Box<Layout>),
     Maybe(Box<Layout>),
+    Tuple(Vec<(usize, Layout)>),
+    Result {
+        ok: Option<Box<Layout>>,
+        err: Option<Box<Layout>>,
+        payload_offset: usize,
+    },
     Record(String, Vec<Field>),
+    Variant {
+        name: String,
+        disc_size: usize,
+        payload_offset: usize,
+        cases: Vec<Case>,
+    },
 }
 
 fn ident(name: &str) -> String {
@@ -69,6 +88,43 @@ fn record_name(name: &str) -> String {
         format!("Wit{out}")
     } else {
         out
+    }
+}
+
+fn case_name(name: &str) -> String {
+    let mut out = String::new();
+    for word in name.split('-') {
+        if word.is_empty() {
+            continue;
+        }
+        out.push(word.as_bytes()[0].to_ascii_uppercase() as char);
+        out.push_str(&word[1..].to_ascii_lowercase());
+    }
+    if out.is_empty()
+        || crate::PRELUDE_TYPES.contains(&out.as_str())
+        || shiki_syntax::RESERVED.contains(&out.as_str())
+        || matches!(
+            out.as_str(),
+            "Self" | "Wit" | "Some" | "None" | "Ok" | "Err"
+        )
+    {
+        format!("Case{out}")
+    } else {
+        out
+    }
+}
+
+fn unique_case(base: String, used: &mut std::collections::HashSet<String>) -> String {
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{base}{n}");
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        n += 1;
     }
 }
 
@@ -147,6 +203,7 @@ impl Builder<'_> {
         let (kind, size, alignment) = match ty {
             Type::S64 => (Kind::Int, 8, 8),
             Type::F64 => (Kind::Float, 8, 8),
+            Type::F32 => (Kind::F32, 4, 4),
             Type::Bool => (Kind::Bool, 1, 1),
             Type::Char => (Kind::Char, 4, 4),
             Type::String => (Kind::Text, 8, 4),
@@ -159,12 +216,53 @@ impl Builder<'_> {
                     }
                     TypeDefKind::Option(t) => {
                         let inner = self.layout(t, depth + 1)?;
-                        if matches!(inner.kind, Kind::Maybe(_)) {
-                            return Err("nested WIT options are unsupported".into());
-                        }
                         let align = inner.align;
                         let size = align + inner.size;
                         (Kind::Maybe(Box::new(inner)), size, align)
+                    }
+                    TypeDefKind::Tuple(tuple) if (2..=12).contains(&tuple.types.len()) => {
+                        let mut items = Vec::with_capacity(tuple.types.len());
+                        let (mut size, mut alignment) = (0, 1);
+                        for elem in &tuple.types {
+                            let elem = self.layout(elem, depth + 1)?;
+                            let offset = align(size, elem.align);
+                            size = offset + elem.size;
+                            alignment = alignment.max(elem.align);
+                            items.push((offset, elem));
+                        }
+                        (Kind::Tuple(items), align(size, alignment), alignment)
+                    }
+                    TypeDefKind::Result(r) => {
+                        let ok =
+                            r.ok.as_ref()
+                                .map(|t| self.layout(t, depth + 1))
+                                .transpose()?
+                                .map(Box::new);
+                        let err = r
+                            .err
+                            .as_ref()
+                            .map(|t| self.layout(t, depth + 1))
+                            .transpose()?
+                            .map(Box::new);
+                        let payload_align = ok
+                            .as_ref()
+                            .map_or(1, |t| t.align)
+                            .max(err.as_ref().map_or(1, |t| t.align));
+                        let payload_size = ok
+                            .as_ref()
+                            .map_or(0, |t| t.size)
+                            .max(err.as_ref().map_or(0, |t| t.size));
+                        let payload_offset = align(1, payload_align);
+                        let size = align(payload_offset + payload_size, payload_align);
+                        (
+                            Kind::Result {
+                                ok,
+                                err,
+                                payload_offset,
+                            },
+                            size,
+                            payload_align,
+                        )
                     }
                     TypeDefKind::Record(record) if !record.fields.is_empty() => {
                         let name =
@@ -191,7 +289,55 @@ impl Builder<'_> {
                         }
                         (Kind::Record(name, fields), size, alignment)
                     }
-                    _ => return Err("expected a WIT record, list, option or scalar".into()),
+                    TypeDefKind::Variant(variant) if !variant.cases.is_empty() => {
+                        let name =
+                            record_name(def.name.as_deref().ok_or("expected a named WIT variant")?);
+                        let (cases, disc_size, payload_offset, size, alignment) = self
+                            .variant_layout(
+                                &name,
+                                variant
+                                    .cases
+                                    .iter()
+                                    .map(|c| (c.name.as_str(), c.ty.as_ref())),
+                                depth,
+                            )?;
+                        (
+                            Kind::Variant {
+                                name,
+                                disc_size,
+                                payload_offset,
+                                cases,
+                            },
+                            size,
+                            alignment,
+                        )
+                    }
+                    TypeDefKind::Enum(wit_enum) if !wit_enum.cases.is_empty() => {
+                        let name =
+                            record_name(def.name.as_deref().ok_or("expected a named WIT enum")?);
+                        let (cases, disc_size, payload_offset, size, alignment) = self
+                            .variant_layout(
+                                &name,
+                                wit_enum.cases.iter().map(|c| (c.name.as_str(), None)),
+                                depth,
+                            )?;
+                        (
+                            Kind::Variant {
+                                name,
+                                disc_size,
+                                payload_offset,
+                                cases,
+                            },
+                            size,
+                            alignment,
+                        )
+                    }
+                    _ => {
+                        return Err(
+                            "expected a WIT record, variant, enum, list, option, result, tuple or scalar"
+                                .into(),
+                        );
+                    }
                 }
             }
             _ => return Err(format!("unsupported WIT type {ty:?}").into()),
@@ -201,6 +347,64 @@ impl Builder<'_> {
             size,
             align: alignment,
         })
+    }
+
+    fn variant_layout<'a>(
+        &mut self,
+        name: &str,
+        raw_cases: impl Iterator<Item = (&'a str, Option<&'a Type>)>,
+        depth: usize,
+    ) -> Result<(Vec<Case>, usize, usize, usize, usize)> {
+        let items: Vec<(&'a str, Option<&'a Type>)> = raw_cases.collect();
+        let bases: Vec<String> = items.iter().map(|(key, _)| case_name(key)).collect();
+        let mut reserved: std::collections::HashSet<String> = bases.iter().cloned().collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut cases = Vec::with_capacity(items.len());
+        let (mut payload_size, mut payload_align) = (0usize, 1usize);
+        for ((_, ty), base) in items.into_iter().zip(bases) {
+            let cname = if seen.insert(base.clone()) {
+                base
+            } else {
+                let disambiguated = unique_case(base, &mut reserved);
+                seen.insert(disambiguated.clone());
+                disambiguated
+            };
+            let layout = ty.map(|t| self.layout(t, depth + 1)).transpose()?;
+            if let Some(ref l) = layout {
+                payload_size = payload_size.max(l.size);
+                payload_align = payload_align.max(l.align);
+            }
+            cases.push(Case {
+                name: cname,
+                ty: layout,
+            });
+        }
+        let disc_size = if cases.len() <= 256 {
+            1
+        } else if cases.len() <= 65536 {
+            2
+        } else {
+            4
+        };
+        let overall_align = disc_size.max(payload_align);
+        let payload_offset = align(disc_size, payload_align);
+        let size = align(payload_offset + payload_size, overall_align);
+        let mut declaration = format!("pub enum {name} {{\n");
+        for c in &cases {
+            match &c.ty {
+                Some(ty) => declaration.push_str(&format!("  {}({}),\n", c.name, ty.source())),
+                None => declaration.push_str(&format!("  {},\n", c.name)),
+            }
+        }
+        declaration.push_str("}\n\n");
+        if self
+            .records
+            .insert(name.to_owned(), declaration.clone())
+            .is_some_and(|old| old != declaration)
+        {
+            return Err("colliding WIT type names".into());
+        }
+        Ok((cases, disc_size, payload_offset, size, overall_align))
     }
 }
 
@@ -299,12 +503,26 @@ impl Layout {
         match &self.kind {
             Kind::Int => "Int".into(),
             Kind::Float => "F64".into(),
+            Kind::F32 => "F32".into(),
             Kind::Bool => "Bool".into(),
             Kind::Char => "Char".into(),
             Kind::Text => "String".into(),
             Kind::List(t) => format!("Array[{}]", t.source()),
             Kind::Maybe(t) => format!("Option[{}]", t.source()),
-            Kind::Record(name, _) => name.clone(),
+            Kind::Tuple(items) => format!(
+                "({})",
+                items
+                    .iter()
+                    .map(|(_, t)| t.source())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Kind::Result { ok, err, .. } => format!(
+                "Result[{}, {}]",
+                ok.as_deref().map_or_else(|| "Unit".into(), Layout::source),
+                err.as_deref().map_or_else(|| "Unit".into(), Layout::source),
+            ),
+            Kind::Record(name, _) | Kind::Variant { name, .. } => name.clone(),
         }
     }
 
@@ -312,11 +530,27 @@ impl Layout {
         match (&self.kind, shape) {
             (Kind::Int, Shape::Int)
             | (Kind::Float, Shape::Float)
+            | (Kind::F32, Shape::F32)
             | (Kind::Text, Shape::Text)
             | (Kind::Bool, Shape::Bool)
             | (Kind::Char, Shape::Char) => true,
             (Kind::List(t), Shape::Array(elem)) | (Kind::Maybe(t), Shape::Maybe(elem)) => {
                 t.matches(elem)
+            }
+            (Kind::Tuple(items), Shape::Tuple(elems)) => {
+                items.len() == elems.len()
+                    && items.iter().zip(elems).all(|((_, t), s)| t.matches(s))
+            }
+            (Kind::Result { ok, err, .. }, Shape::Result(s_ok, s_err)) => {
+                let ok_match = match ok {
+                    Some(t) => t.matches(s_ok),
+                    None => matches!(s_ok.as_ref(), Shape::Unit),
+                };
+                let err_match = match err {
+                    Some(t) => t.matches(s_err),
+                    None => matches!(s_err.as_ref(), Shape::Unit),
+                };
+                ok_match && err_match
             }
             (Kind::Record(name, fields), Shape::Record(path, members, _)) => {
                 path.rsplit("::").next() == Some(name.as_str())
@@ -324,6 +558,18 @@ impl Layout {
                     && fields
                         .iter()
                         .all(|f| members.get(&f.name).is_some_and(|ty| f.ty.matches(ty)))
+            }
+            (Kind::Variant { name, cases, .. }, Shape::Variants(path, tags, ewire)) => {
+                path.rsplit("::").next() == Some(name.as_str())
+                    && cases.len() == ewire.order.len()
+                    && cases.iter().zip(&ewire.order).all(|(c, vtag)| {
+                        crate::codec::short(vtag) == c.name
+                            && match (&c.ty, tags.get(vtag).map(Vec::as_slice)) {
+                                (None, Some([])) => true,
+                                (Some(ty), Some([s])) => ty.matches(s),
+                                _ => false,
+                            }
+                    })
             }
             _ => false,
         }

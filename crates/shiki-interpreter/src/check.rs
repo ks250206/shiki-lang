@@ -611,6 +611,7 @@ fn infer_program<'a>(
                 runtime: &mut required,
                 codecs: vec![],
                 encodes: HashSet::new(),
+                wit_calls: HashSet::new(),
                 generic_codecs: vec![],
                 identities: &mut identities,
                 literals: &mut literals,
@@ -990,22 +991,33 @@ fn infer_program<'a>(
             for (span, ty, csv) in checker.codecs {
                 let ty = checker.inf.resolve(&ty);
                 let encode = checker.encodes.contains(&span);
+                let wit = checker.wit_calls.contains(&span);
                 if witnessed.contains(&span) {
                     // Valid for every type the bounded parameters stand for;
                     // each instantiation gets its own shape (ADR 0204).
-                    let mut cx = crate::schema::Schema::new(&f.bounds, encode);
+                    let mut cx = if wit {
+                        crate::schema::Schema::for_wit(&f.bounds)
+                    } else {
+                        crate::schema::Schema::new(&f.bounds, encode)
+                    };
                     globals
                         .codec(&ty, csv, span, &mut cx)
                         .map_err(|d| encoding_advice(d, encode))?;
                     codecs.insert(span, crate::codec::Shape::Witnessed);
                     continue;
                 }
-                let mut cx = crate::schema::Schema::new(&[], encode);
+                let mut cx = if wit {
+                    crate::schema::Schema::for_wit(&[])
+                } else {
+                    crate::schema::Schema::new(&[], encode)
+                };
                 let shape = globals
                     .codec(&ty, csv, span, &mut cx)
                     .map_err(|d| encoding_advice(d, encode))?;
-                for (name, named) in cx.named {
-                    codec_named.entry(name).or_insert(named);
+                if !wit {
+                    for (name, named) in cx.named {
+                        codec_named.entry(name).or_insert(named);
+                    }
                 }
                 if let Some((input, transaction)) = checker.sql_inputs.get(&span) {
                     let input = checker.inf.resolve(input);
@@ -1957,6 +1969,7 @@ struct Checker<'a> {
     /// invariant (ADR 0205), and their schema errors give encoding
     /// advice (#250).
     encodes: HashSet<Span>,
+    wit_calls: HashSet<Span>,
     /// Json, Toml and Yaml calls in a function with a `Codec` bound, as
     /// (call, data type): each passes the witness of its data type as a
     /// last argument (ADR 0204).
@@ -4949,6 +4962,7 @@ impl Checker<'_> {
                     fields.push(result.clone());
                     result
                 };
+                self.wit_calls.insert(n.span);
                 self.codecs
                     .push((n.span, Ty::Named(TUPLE.into(), fields), false));
                 ("Unsafe", params, result)

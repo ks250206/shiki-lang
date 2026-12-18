@@ -322,12 +322,33 @@ async function join(ctx, jobs, span, select = false) {
       threads.progress();
     }
   };
-  const settled = await Promise.allSettled(jobs.map((job, i) => {
+  const tasks = [];
+  for (let i = 0; i < jobs.length; i++) {
     const emit = text => { if (i === head) pass(text); else buffers[i] += text; };
-    return runJob({ ...ctx, workers, emit, scope }, job, span).then(
+    tasks.push(runJob({ ...ctx, workers, emit, scope }, jobs[i], span).then(
       value => { settle(i, false); return value; },
-      error => { settle(i, true); throw error; });
-  }));
+      error => { settle(i, true); throw error; }));
+    if (select && i + 1 < jobs.length) {
+      // Let a branch that settles synchronously or via immediate microtasks win
+      // before starting later branches, matching interpreter/native poll order (#275).
+      for (let hop = 0; hop < 16 && first < 0; hop++) await Promise.resolve();
+      if (first >= 0) {
+        for (let j = i + 1; j < jobs.length; j++) {
+          done[j] = true;
+          pending--;
+          threads.workers--;
+          if (pending === 0 && waiting) {
+            threads.joining--;
+            waiting = false;
+          }
+          threads.progress();
+          tasks.push(Promise.resolve(undefined));
+        }
+        break;
+      }
+    }
+  }
+  const settled = await Promise.allSettled(tasks);
   if (written !== undefined) throw written;
   let failure;
   settled.forEach((task, i) => {
