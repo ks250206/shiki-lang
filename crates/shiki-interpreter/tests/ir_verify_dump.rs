@@ -212,7 +212,7 @@ type Brief = (Option<usize>, Option<usize>, Option<usize>, ViolationKind);
 fn brief(p: &Program<core::Function>) -> Vec<Brief> {
     violations(p)
         .into_iter()
-        .inspect(|v| assert_eq!(v.function, FnId(1)))
+        .inspect(|v| assert_eq!((v.function, v.declaration), (Some(FnId(1)), None)))
         .map(|v| {
             (
                 v.block.map(|b| b.0),
@@ -915,6 +915,160 @@ fn violations_are_sorted_across_functions() {
     let mut sorted = keys.clone();
     sorted.sort();
     assert_eq!(keys, sorted);
-    assert_eq!(keys[0].0, FnId(0));
-    assert!(keys.iter().any(|k| k.0 == FnId(1)));
+    assert_eq!(keys[0].0, Some(FnId(0)));
+    assert!(keys.iter().any(|k| k.0 == Some(FnId(1))));
+}
+
+/// (function, declaration, span.file, kind) of each violation in order.
+fn decl_brief(
+    p: &Program<core::Function>,
+) -> Vec<(Option<FnId>, Option<Declaration>, usize, ViolationKind)> {
+    violations(p)
+        .into_iter()
+        .map(|v| (v.function, v.declaration, v.span.file, v.kind))
+        .collect()
+}
+
+#[test]
+fn declarations_name_known_modules() {
+    let mut p = program(vec![]);
+    p.adts[POINT.0].module = ModuleId(99);
+    p.functions[0].signature.module = ModuleId(7);
+    assert_eq!(
+        decl_brief(&p),
+        [
+            (
+                None,
+                Some(Declaration::Adt(POINT)),
+                2,
+                ViolationKind::UnknownModule(ModuleId(99))
+            ),
+            (Some(ID), None, 2, ViolationKind::UnknownModule(ModuleId(7))),
+        ]
+    );
+    // With no modules at all, every declaration's module is unknown.
+    let mut p = program(vec![]);
+    p.modules.clear();
+    let kinds: Vec<_> = decl_brief(&p).into_iter().map(|v| v.3).collect();
+    assert_eq!(kinds, vec![ViolationKind::UnknownModule(ModuleId(0)); 4]);
+}
+
+#[test]
+fn adt_fields_are_scoped_and_closed() {
+    let mut p = program(vec![]);
+    let Shape::Enum(variants) = &mut p.adts[OPT.0].shape else {
+        panic!()
+    };
+    variants[1].1 = vec![
+        field("1", IrTy::Param(TypeParamId(1))),
+        field(
+            "2",
+            IrTy::Function(
+                vec![IrTy::Dyn(TraitId(0), vec![])],
+                Box::new(IrTy::Adt(AdtId(9), vec![])),
+                Effects {
+                    operations: [EffectOpId(5)].into(),
+                    tail: Some(RowParamId(0)),
+                },
+            ),
+        ),
+        field("3", IrTy::Adt(OPT, vec![])),
+        field("4", IrTy::Environment(FnId(3))),
+    ];
+    let opt = Some(Declaration::Adt(OPT));
+    assert_eq!(
+        decl_brief(&p),
+        [
+            (
+                None,
+                opt,
+                2,
+                ViolationKind::UnknownTypeParam(TypeParamId(1))
+            ),
+            (None, opt, 2, ViolationKind::UnknownTrait(TraitId(0))),
+            (None, opt, 2, ViolationKind::UnknownAdt(AdtId(9))),
+            (None, opt, 2, ViolationKind::UnknownEffect(EffectOpId(5))),
+            (None, opt, 2, ViolationKind::OpenEffectRow),
+            (
+                None,
+                opt,
+                2,
+                ViolationKind::ArityMismatch {
+                    expected: 1,
+                    found: 0
+                }
+            ),
+            (None, opt, 2, ViolationKind::UnknownFunction(FnId(3))),
+        ]
+    );
+}
+
+#[test]
+fn declaration_spans_are_in_range() {
+    let mut p = program(vec![]);
+    p.modules[0].span.file = 3;
+    p.traits.push(named("Show", at(0, 1)));
+    p.traits[0].span.file = 4;
+    p.operations[0].span.file = 5;
+    let opt = &mut p.adts[OPT.0];
+    opt.item.span.file = 6;
+    opt.params[0].span.file = 7;
+    let Shape::Enum(variants) = &mut opt.shape else {
+        panic!()
+    };
+    variants[0].0.span.file = 8;
+    variants[0].1[0].item.span.file = 9;
+    let Shape::Record(fields) = &mut p.adts[POINT.0].shape else {
+        panic!()
+    };
+    fields[1].item.span.file = 10;
+    let sig = &mut p.functions[0].signature;
+    sig.item.span.file = 11;
+    sig.params[0].item.span.file = 12;
+    let out = ViolationKind::SpanOutOfRange;
+    let opt = Some(Declaration::Adt(OPT));
+    assert_eq!(
+        decl_brief(&p),
+        [
+            (None, Some(Declaration::Module(ModuleId(0))), 3, out.clone()),
+            (None, Some(Declaration::Trait(TraitId(0))), 4, out.clone()),
+            (
+                None,
+                Some(Declaration::Operation(EffectOpId(0))),
+                5,
+                out.clone()
+            ),
+            (None, opt, 6, out.clone()),
+            (None, opt, 7, out.clone()),
+            (None, opt, 8, out.clone()),
+            (None, opt, 9, out.clone()),
+            (None, Some(Declaration::Adt(POINT)), 10, out.clone()),
+            (Some(ID), None, 11, out.clone()),
+            (Some(ID), None, 12, out),
+        ]
+    );
+}
+
+#[test]
+fn unknown_switch_variant_still_checks_its_target() {
+    let mut f = matcher(E);
+    let Exit::Switch { cases, .. } = exit_mut(&mut f, 0) else {
+        panic!()
+    };
+    cases[0].variant = VariantId(5);
+    cases[0].edge.target = BlockId(0);
+    cases[1].variant = VariantId(6);
+    cases[1].edge.target = BlockId(9);
+    let kinds: Vec<_> = brief(&program(vec![f])).into_iter().map(|v| v.3).collect();
+    assert_eq!(
+        kinds,
+        [
+            ViolationKind::UnknownVariant(VariantId(5)),
+            ViolationKind::EdgeToEntry,
+            ViolationKind::UnknownVariant(VariantId(6)),
+            ViolationKind::UnknownBlock(BlockId(9)),
+            ViolationKind::NonExhaustiveSwitch(VariantId(0)),
+            ViolationKind::NonExhaustiveSwitch(VariantId(1)),
+        ]
+    );
 }

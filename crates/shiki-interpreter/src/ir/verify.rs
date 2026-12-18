@@ -1,10 +1,11 @@
-//! Core verifier (ADR 0258, ADR 0261). One pass registers every definition,
-//! a second checks uses, types, edges and exits. Dominance is required only
+//! Core verifier (ADR 0258, ADR 0261). Declarations (modules, traits,
+//! operations, ADTs) are checked first. Per function, one pass registers
+//! every definition, a second checks uses, types, edges and exits. Dominance is required only
 //! in blocks reachable from entry; every other check covers all blocks.
 use super::core::{self, BasicBlock, Callee, Edge, Exit, Op};
 use super::{
-    AdtId, BlockId, EffectOpId, Effects, FieldId, FnId, IrTy, Literal, Program, Shape, Span,
-    TraitId, ValueId, VariantId,
+    Adt, AdtId, BlockId, EffectOpId, Effects, FieldId, FnId, IrTy, Literal, ModuleId, Named,
+    Program, Shape, Span, TraitId, TypeParamId, ValueId, VariantId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,12 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug)]
 pub struct Verified<'a>(&'a Program<core::Function>);
 
+/// The field is private to this module: [`verify`] is the only constructor.
 impl<'a> Verified<'a> {
-    /// Only ir::verify constructs this, after all checks succeed.
-    pub(crate) fn new_checked(program: &'a Program<core::Function>) -> Self {
-        Self(program)
-    }
-
     pub fn program(&self) -> &'a Program<core::Function> {
         self.0
     }
@@ -25,7 +22,10 @@ impl<'a> Verified<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Violation {
-    pub function: FnId,
+    /// None for a top-level declaration (see `declaration`).
+    pub function: Option<FnId>,
+    /// The module, trait, operation or ADT at fault when `function` is None.
+    pub declaration: Option<Declaration>,
     pub block: Option<BlockId>,
     /// None for declarations and parameters, instructions.len() for the exit.
     pub instruction_index: Option<usize>,
@@ -35,10 +35,33 @@ pub struct Violation {
 }
 
 impl Violation {
-    /// Stable sort in source traversal order for ties.
-    pub fn sort_key(&self) -> (FnId, Option<BlockId>, Option<usize>) {
-        (self.function, self.block, self.instruction_index)
+    /// Declarations sort before functions (None < Some), in declaration
+    /// order; ties keep check order (the sort is stable).
+    #[allow(clippy::type_complexity)]
+    pub fn sort_key(
+        &self,
+    ) -> (
+        Option<FnId>,
+        Option<Declaration>,
+        Option<BlockId>,
+        Option<usize>,
+    ) {
+        (
+            self.function,
+            self.declaration,
+            self.block,
+            self.instruction_index,
+        )
     }
+}
+
+/// A top-level declaration, ordered as dump_core prints them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Declaration {
+    Module(ModuleId),
+    Trait(TraitId),
+    Operation(EffectOpId),
+    Adt(AdtId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +83,7 @@ pub enum ViolationKind {
     /// in a block that does not strictly dominate the user.
     DominanceViolation,
     UnknownBlock(BlockId),
+    UnknownModule(ModuleId),
     UnknownFunction(FnId),
     UnknownAdt(AdtId),
     UnknownTrait(TraitId),
@@ -70,6 +94,8 @@ pub enum ViolationKind {
     SpanOutOfRange,
     /// A type parameter remains in a Core type.
     OpenType,
+    /// An ADT field names a parameter its declaration does not have.
+    UnknownTypeParam(TypeParamId),
     /// A row tail remains in a Core effect row.
     OpenEffectRow,
     TypeMismatch {
@@ -99,14 +125,162 @@ pub enum ViolationKind {
 /// ties in check order.
 pub fn verify(program: &Program<core::Function>) -> Result<Verified<'_>, Vec<Violation>> {
     let mut out = Vec::new();
+    check_declarations(program, &mut out);
     for (index, function) in program.functions.iter().enumerate() {
         FunctionCheck::new(program, FnId(index), function, &mut out).run();
     }
     if out.is_empty() {
-        Ok(Verified::new_checked(program))
+        Ok(Verified(program))
     } else {
         out.sort_by_key(Violation::sort_key);
         Err(out)
+    }
+}
+
+/// Modules, traits, operations and ADTs, in that order.
+fn check_declarations(program: &Program<core::Function>, out: &mut Vec<Violation>) {
+    let mut report = |declaration, span, kind| {
+        out.push(Violation {
+            function: None,
+            declaration: Some(declaration),
+            block: None,
+            instruction_index: None,
+            value: None,
+            span,
+            kind,
+        });
+    };
+    let mut named = |declaration, item: &Named| {
+        if !span_ok(program, item.span) {
+            report(declaration, item.span, ViolationKind::SpanOutOfRange);
+        }
+    };
+    for (i, m) in program.modules.iter().enumerate() {
+        named(Declaration::Module(ModuleId(i)), m);
+    }
+    for (i, t) in program.traits.iter().enumerate() {
+        named(Declaration::Trait(TraitId(i)), t);
+    }
+    for (i, e) in program.operations.iter().enumerate() {
+        named(Declaration::Operation(EffectOpId(i)), e);
+    }
+    for (i, adt) in program.adts.iter().enumerate() {
+        check_adt(program, Declaration::Adt(AdtId(i)), adt, &mut report);
+    }
+}
+
+fn check_adt(
+    program: &Program<core::Function>,
+    declaration: Declaration,
+    adt: &Adt,
+    report: &mut impl FnMut(Declaration, Span, ViolationKind),
+) {
+    let span = |report: &mut dyn FnMut(Declaration, Span, ViolationKind), s: Span| {
+        if !span_ok(program, s) {
+            report(declaration, s, ViolationKind::SpanOutOfRange);
+        }
+    };
+    span(report, adt.item.span);
+    if adt.module.0 >= program.modules.len() {
+        report(
+            declaration,
+            adt.item.span,
+            ViolationKind::UnknownModule(adt.module),
+        );
+    }
+    for param in &adt.params {
+        span(report, param.span);
+    }
+    let fields: Vec<_> = match &adt.shape {
+        Shape::Record(fields) => fields.iter().collect(),
+        Shape::Enum(variants) => variants
+            .iter()
+            .flat_map(|(variant, fields)| {
+                span(report, variant.span);
+                fields
+            })
+            .collect(),
+    };
+    for field in fields {
+        span(report, field.item.span);
+        let mut kinds = Vec::new();
+        ty_violations(program, &field.ty, Some(adt.params.len()), &mut kinds);
+        for kind in kinds {
+            report(declaration, field.item.span, kind);
+        }
+    }
+}
+
+fn span_ok(program: &Program<core::Function>, span: Span) -> bool {
+    let count = program.source_file_count;
+    count == 0 || span.is_synthetic() || span.file < count
+}
+
+/// Every declaration a type names must exist. `scope` is the number of type
+/// parameters in scope (an ADT field); None means Core, where none may occur.
+fn ty_violations(
+    program: &Program<core::Function>,
+    ty: &IrTy,
+    scope: Option<usize>,
+    out: &mut Vec<ViolationKind>,
+) {
+    match ty {
+        IrTy::Unit | IrTy::Never | IrTy::Int | IrTy::Bool | IrTy::String | IrTy::StrView => {}
+        IrTy::Param(p) => match scope {
+            None => out.push(ViolationKind::OpenType),
+            Some(n) if p.0 >= n => out.push(ViolationKind::UnknownTypeParam(*p)),
+            Some(_) => {}
+        },
+        IrTy::Adt(id, args) => {
+            match program.adts.get(id.0) {
+                None => out.push(ViolationKind::UnknownAdt(*id)),
+                Some(adt) if adt.params.len() != args.len() => {
+                    out.push(ViolationKind::ArityMismatch {
+                        expected: adt.params.len(),
+                        found: args.len(),
+                    })
+                }
+                Some(_) => {}
+            }
+            args.iter()
+                .for_each(|t| ty_violations(program, t, scope, out));
+        }
+        IrTy::Dyn(id, args) => {
+            if id.0 >= program.traits.len() {
+                out.push(ViolationKind::UnknownTrait(*id));
+            }
+            args.iter()
+                .for_each(|t| ty_violations(program, t, scope, out));
+        }
+        IrTy::Array(t) | IrTy::Slice(t) => ty_violations(program, t, scope, out),
+        IrTy::Function(params, result, effects) => {
+            params
+                .iter()
+                .for_each(|t| ty_violations(program, t, scope, out));
+            ty_violations(program, result, scope, out);
+            effects_violations(program, effects, out);
+        }
+        IrTy::Environment(f) => {
+            if f.0 >= program.functions.len() {
+                out.push(ViolationKind::UnknownFunction(*f));
+            }
+        }
+    }
+}
+
+/// Every operation must be declared and the row closed.
+fn effects_violations(
+    program: &Program<core::Function>,
+    effects: &Effects,
+    out: &mut Vec<ViolationKind>,
+) {
+    for &op in &effects.operations {
+        if op.0 >= program.operations.len() {
+            out.push(ViolationKind::UnknownEffect(op));
+        }
+    }
+    if effects.tail.is_some() {
+        out.push(ViolationKind::OpenEffectRow);
     }
 }
 
@@ -154,7 +328,8 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
 
     fn report(&mut self, value: Option<ValueId>, kind: ViolationKind) {
         self.out.push(Violation {
-            function: self.id,
+            function: Some(self.id),
+            declaration: None,
             block: self.block,
             instruction_index: self.index,
             value,
@@ -174,6 +349,9 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
         let sig = &f.signature;
         self.at(None, None, sig.item.span);
         self.span_in_range(sig.item.span);
+        if sig.module.0 >= self.program.modules.len() {
+            self.report(None, ViolationKind::UnknownModule(sig.module));
+        }
         for param in &sig.params {
             self.span = param.item.span;
             self.span_in_range(param.item.span);
@@ -668,8 +846,12 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
                     };
                     match payload {
                         Some(p) => self.check_edge(b, position, &case.edge, &p),
-                        // Unknown payload: still check uses, skip arity.
-                        None => self.edge_uses(b, position, &case.edge),
+                        // Unknown payload: still check the target and uses,
+                        // skip arity and types.
+                        None => {
+                            self.edge_target(&case.edge);
+                            self.edge_uses(b, position, &case.edge);
+                        }
                     }
                 }
                 match default {
@@ -692,6 +874,19 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
         }
     }
 
+    /// The target block, unless the edge enters entry or leaves the body.
+    fn edge_target(&mut self, edge: &Edge) -> Option<&'p BasicBlock> {
+        if edge.target.0 == 0 {
+            self.report(None, ViolationKind::EdgeToEntry);
+            return None;
+        }
+        let target = self.function.blocks.get(edge.target.0);
+        if target.is_none() {
+            self.report(None, ViolationKind::UnknownBlock(edge.target));
+        }
+        target
+    }
+
     fn edge_uses(&mut self, b: usize, position: usize, edge: &Edge) {
         for &v in &edge.args {
             self.use_value(b, position, v);
@@ -700,13 +895,7 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
 
     /// `implicit` types precede the explicit arguments (SwitchCase payload).
     fn check_edge(&mut self, b: usize, position: usize, edge: &Edge, implicit: &[IrTy]) {
-        let blocks = &self.function.blocks;
-        if edge.target.0 == 0 {
-            self.report(None, ViolationKind::EdgeToEntry);
-            return self.edge_uses(b, position, edge);
-        }
-        let Some(target) = blocks.get(edge.target.0) else {
-            self.report(None, ViolationKind::UnknownBlock(edge.target));
+        let Some(target) = self.edge_target(edge) else {
             return self.edge_uses(b, position, edge);
         };
         let found: Vec<_> = edge
@@ -806,48 +995,19 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
 
     /// Core types are closed and name only declared items.
     fn closed_ty(&mut self, ty: &IrTy) {
-        match ty {
-            IrTy::Unit | IrTy::Never | IrTy::Int | IrTy::Bool | IrTy::String | IrTy::StrView => {}
-            IrTy::Param(_) => self.report(None, ViolationKind::OpenType),
-            IrTy::Adt(id, args) => {
-                match self.program.adts.get(id.0) {
-                    None => self.report(None, ViolationKind::UnknownAdt(*id)),
-                    Some(adt) => {
-                        self.arity(None, adt.params.len(), args.len());
-                    }
-                }
-                args.iter().for_each(|t| self.closed_ty(t));
-            }
-            IrTy::Dyn(id, args) => {
-                if id.0 >= self.program.traits.len() {
-                    self.report(None, ViolationKind::UnknownTrait(*id));
-                }
-                args.iter().for_each(|t| self.closed_ty(t));
-            }
-            IrTy::Array(t) | IrTy::Slice(t) => self.closed_ty(t),
-            IrTy::Function(params, result, effects) => {
-                params.iter().for_each(|t| self.closed_ty(t));
-                self.closed_ty(result);
-                self.closed_effects(effects);
-            }
-            IrTy::Environment(f) => {
-                self.function_known(*f);
-            }
-        }
+        let mut kinds = Vec::new();
+        ty_violations(self.program, ty, None, &mut kinds);
+        kinds.into_iter().for_each(|k| self.report(None, k));
     }
 
     fn closed_effects(&mut self, effects: &Effects) {
-        for &op in &effects.operations {
-            self.effect_known(op);
-        }
-        if effects.tail.is_some() {
-            self.report(None, ViolationKind::OpenEffectRow);
-        }
+        let mut kinds = Vec::new();
+        effects_violations(self.program, effects, &mut kinds);
+        kinds.into_iter().for_each(|k| self.report(None, k));
     }
 
     fn span_in_range(&mut self, span: Span) {
-        let count = self.program.source_file_count;
-        if count > 0 && !span.is_synthetic() && span.file >= count {
+        if !span_ok(self.program, span) {
             self.report(None, ViolationKind::SpanOutOfRange);
         }
     }

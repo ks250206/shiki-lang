@@ -9,8 +9,9 @@
 ## verify
 
 `verify(&Program<core::Function>) -> Result<Verified<'_>, Vec<Violation>>`。
-違反が一件もないときだけ `Verified::new_checked` で不変借用を包む。
-関数ごとに二回走査する。
+違反が一件もないときだけ不変借用を `Verified` で包む。`Verified` の
+フィールドは `verify.rs` の外から見えず、`ir::verify` が唯一の構築手段になる。
+まず最上位の宣言を検査し（下記「宣言」）、次に関数ごとに二回走査する。
 
 1. 全ブロックの引数と命令の結果を宣言順に登録する。定義の総数を n とし、
    ValueId は 0..n に収まり（`ValueOutOfRange`）、重複しない（`DuplicateDefinition`、
@@ -18,7 +19,8 @@
    `Function` の非公開カウンタは使わない。
 2. ブロック順、各ブロックでは引数、命令、終端の順に使用・型・辺を検査する。
 
-宣言レベル（block = None）では signature の Span、型、効果行を検査し、
+宣言レベル（block = None）では signature の module 番号（`UnknownModule`）、
+item と各仮引数の Span、型、効果行を検査し、
 ブロックがなければ `MissingEntry` だけを報告して本体の検査を省く。
 
 ### 支配と到達不能ブロック
@@ -69,6 +71,15 @@ Never を他の型の部分型として扱わない（発散後は `Unreachable`
 | Capture | オペランドが `Environment(_)`。結果型は同じ理由で未検査 |
 | Closure | 環境は `Environment(f)`。持ち上げた関数の先頭の仮引数を環境とし、残りの仮引数・結果・行から作った `Function` 型と結果型が一致 |
 
+#### 宣言
+
+関数より先に、module、trait、効果操作、ADT の順に宣言順で検査する。
+module・trait・効果操作は名前の Span。ADT は item の Span、module 番号
+（`UnknownModule`）、型引数・variant・フィールドの Span、各フィールド型を検査する。
+フィールド型は宣言の型引数 `Param(i)`（i < params.len()）だけを開いた型として許し、
+範囲外は `UnknownTypeParam(i)`。それ以外は Core の型と同じ規則（既知の ADT・トレイト・
+効果操作・関数、ADT の型引数の個数、閉じた効果行）に従う。
+
 Dyn、Environment、Capture、Closure の規約は #461 以降で表現が固まった時点で見直す。
 
 ### 終端と辺
@@ -77,15 +88,21 @@ Dyn、Environment、Capture、Closure の規約は #461 以降で表現が固ま
 Branch の条件は Bool。辺は入口を指してはならず（`EdgeToEntry`）、存在するブロックを指し
 （`UnknownBlock`）、宛先の引数と個数・型が順に一致する。
 Switch の対象は enum ADT。case の VariantId は範囲内で重複せず（`DuplicateCase`）、
-宛先には代入後のペイロード型を宣言順に並べ、明示引数をその後に続けて照合する。
+範囲外の case も宛先（`EdgeToEntry`・`UnknownBlock`）と使用は検査し、
+個数・型の照合だけを省く。宛先には代入後のペイロード型を宣言順に並べ、明示引数をその後に続けて照合する。
 default は明示引数だけを渡す。default がない場合は全 variant を網羅し、
 欠けた各 variant を `NonExhaustiveSwitch` で報告する。default と網羅の併用は許す。
 Trap と Unreachable には検査対象のオペランドがない。
 
 ### 報告
 
-各違反は関数、ブロック、命令の添字、関係する ValueId、Span、種類を持つ。
-宣言は (None, None)、ブロック引数と入口の照合は (Some(b), None)、命令は Some(i)、
+各違反は関数（`Option<FnId>`）、宣言（`Option<Declaration>`）、ブロック、命令の添字、
+関係する ValueId、Span、種類を持つ。最上位の宣言の違反は関数が None、宣言が
+`Module(m)`・`Trait(t)`・`Operation(e)`・`Adt(a)` のいずれか。関数内の違反は関数が
+Some、宣言が None。`sort_key` は (関数, 宣言, ブロック, 命令の添字) で、None は Some より
+前に並ぶため、宣言の違反が先に、その中は module・trait・効果操作・ADT の順、
+各種別内は番号順になる。関数内では
+signature は (None, None)、ブロック引数と入口の照合は (Some(b), None)、命令は Some(i)、
 終端は Some(命令数)。Span は検査対象の定義・命令の結果・終端・宣言の位置。
 `source_file_count > 0` のとき、生成位置（ADR 0108）以外の Span.file はそれ未満とする
 （`SpanOutOfRange`）。全違反を集めてから `Violation::sort_key` で安定整列するため、
@@ -121,6 +138,10 @@ end f1
 - 宣言は module、trait（`tr`）、effect（`e`）、ADT（`record`・`enum`、`a`）、関数（`f`）の順。
   ADT の型引数は `T`、行変数は `R`、variant は `#`、フィールドは `.` に添字を付ける。
 - 名前は二重引用符で囲み、`\\`・`\"`・`\n`・`\r`・`\t` と、その他の制御文字を `\u{16進}` にする。
+  制御文字は Unicode の一般カテゴリ Cc（U+0000–U+001F と U+007F–U+009F、Rust の
+  `char::is_control`）。16 進は小文字で 0 埋めしない（U+0001 は `\u{1}`、U+007F は
+  `\u{7f}`）。それ以外（非 ASCII を含む）は UTF-8 のまま出す。
+- 改行は LF（`\n`）のみで CR は出さない。ヘッダーを含む各行、最後の行も LF で終わる。
 - Span は `@file:start..end`、生成位置は `@synthetic`。
 - 型は `Int`、`a1[Int]`、`dyn tr0`、`Array[Int]`、`Slice[Int]`、`StrView`、
   `fn(Int) -> Int !{e0 | R1}`、`env f0`。効果行は常に `!{...}` を付け、空なら `!{}`。

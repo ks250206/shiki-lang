@@ -9,7 +9,7 @@ mod dump;
 pub mod hir;
 mod verify;
 pub use dump::{CORE_DUMP_HEADER, dump_core};
-pub use verify::{Verified, Violation, ViolationKind, verify};
+pub use verify::{Declaration, Verified, Violation, ViolationKind, verify};
 
 /// Pure lowering or eligibility failure, before execution has begun.
 #[derive(Clone, Debug, PartialEq, Eq)]
