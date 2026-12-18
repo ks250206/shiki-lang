@@ -115,7 +115,7 @@ fn compare_enum(input: Array[Expr], s: Span, vs: Array[ast.Variant]) -> Array[Ex
 
 pub struct Generated { pub impls: Array[ast.Impl], pub arena: Array[Expr] }
 
-pub fn expand(input: Generated, key: Name, params: Array[ast.TypeParam], attrs: Array[ast.Attribute], fields: Array[ast.Field], variants: Option[Array[ast.Variant]]) -> Result[Generated, lexer.Diagnostic] {
+pub fn expand(input: Generated, key: Name, params: Array[ast.TypeParam], attrs: Array[ast.Attribute], fields: Array[ast.Field], variants: Option[Array[ast.Variant]], validated: Bool) -> Result[Generated, lexer.Diagnostic] {
   let mut arena = input.arena
   let mut impls = input.impls
   let mut args: Array[TypeExpr] = []
@@ -168,15 +168,15 @@ pub fn expand(input: Generated, key: Name, params: Array[ast.TypeParam], attrs: 
                 children = children.push(arena.len())
                 arena = arena.push(value(s, ExprKind.Call(named(text, s)), ids))
               }
-              arena = arena.push(value(s, ExprKind.Record(key, fields.iter().map(fn(f: ast.Field) { f.name.text }).collect()), children))
+              arena = arena.push(value(s, ExprKind.Record(if validated { ast.RecordKind.Validated } else { ast.RecordKind.Struct }, args, key, fields.iter().map(fn(f: ast.Field) { f.name.text }).collect()), children))
             },
           }
         }
-        let signature = Prototype {
+        let signature = Prototype { attributes: [], no_alloc: false,
           name: named(if order { "cmp" } else { "default" }, s), generics: params, params: inputs,
           result: Some(result), effect_row: ast.Effects { labels: [], tail: None }, bounds, asynchronous: false,
         }
-        methods = methods.push(Function { signature, visibility: ast.Visibility.Private, attributes: [], preconditions: [], postconditions: [], measure: None, body: arena.len() - 1 })
+        methods = methods.push(Function { no_alloc: false, is_lemma: false, extern_c: false, test: false, signature, visibility: ast.Visibility.Private, attributes: [], preconditions: [], postconditions: [], measure: None, body: arena.len() - 1 })
       } else if !["Eq", "Hash", "Display"].contains(interface.text) {
         return Err(lexer.Diagnostic { code: "SHK-T007", start: s.start, end: s.end, message: "cannot derive '" + interface.text + "'; @derive supports Eq, Hash, Ord, Default, Display" })
       }
@@ -212,7 +212,7 @@ pub fn auto_defaults(input: Generated, structs: Array[ast.Struct], traits: Array
     if !found {
       let s = Span { start: r.name.span.end, end: r.name.span.end }
       let attr = ast.Attribute { name: named("derive", s), arguments: [named("Default", s)] }
-      generated = expand(generated, r.name, r.generics, [attr], r.fields, None)?
+      generated = expand(generated, r.name, r.generics, [attr], r.fields, None, !r.invariants.is_empty())?
     }
   }
   Ok(generated)
@@ -221,11 +221,11 @@ pub fn auto_defaults(input: Generated, structs: Array[ast.Struct], traits: Array
 pub struct Wrapper { pub constructor: Function, pub getter: ast.Impl, pub arena: Array[Expr] }
 
 fn unary(key: Name, input: TypeExpr, output: TypeExpr, body: Int, visibility: ast.Visibility) -> Function {
-  let signature = Prototype {
+  let signature = Prototype { attributes: [], no_alloc: false,
     name: key, generics: [], bounds: [], params: [arg(key.span, "self", input)], result: Some(output),
     effect_row: ast.Effects { labels: [], tail: None }, asynchronous: false,
   }
-  Function { signature, visibility, attributes: [], preconditions: [], postconditions: [], measure: None, body }
+  Function { no_alloc: false, is_lemma: false, extern_c: false, test: false, signature, visibility, attributes: [], preconditions: [], postconditions: [], measure: None, body }
 }
 
 // The predicate retains its source span. Generated expressions use the
@@ -234,7 +234,7 @@ pub fn wrapper(previous: Array[Expr], key: Name, base: TypeExpr, predicate: Opti
   let s = key.span
   let receiver = plain(key)
   let mut arena = previous.push(variable(s, "self"))
-  arena = arena.push(value(s, ExprKind.Record(key, ["@inner"]), [arena.len() - 1]))
+  arena = arena.push(value(s, ExprKind.Record(ast.RecordKind.Validated, [], key, ["@inner"]), [arena.len() - 1]))
   let mut ctor = key
   let mut result = receiver
   match predicate {
@@ -278,15 +278,15 @@ pub fn checked_record(previous: Array[Expr], key: Name, generics: Array[ast.Type
     arena = arena.push(variable(f.name.span, f.name.text))
   }
   let record = arena.len()
-  arena = arena.push(value(s, ExprKind.Record(key, fields.iter().map(fn(f: ast.Field) { f.name.text }).collect()), children))
+  arena = arena.push(value(s, ExprKind.Record(ast.RecordKind.Validated, args, key, fields.iter().map(fn(f: ast.Field) { f.name.text }).collect()), children))
   arena = arena.push(value(s, ExprKind.Call(named("Ok", s)), [record]))
   arena = arena.push(value(s, ExprKind.Lit(lexer.Literal.Text(key.text + " invariant failed")), []))
   arena = arena.push(value(s, ExprKind.Call(named("Err", s)), [record + 2]))
   arena = arena.push(value(s, ExprKind.If, [predicate, record + 1, record + 3]))
-  let signature = Prototype {
+  let signature = Prototype { attributes: [], no_alloc: false,
     name: named(key.text + "@try_from", s), generics, bounds, params: inputs, result: Some(result),
     effect_row: ast.Effects { labels: [], tail: None }, asynchronous: false,
   }
-  let constructor = Function { signature, visibility, attributes: [], preconditions: [], postconditions: [], measure: None, body: arena.len() - 1 }
+  let constructor = Function { no_alloc: false, is_lemma: false, extern_c: false, test: false, signature, visibility, attributes: [], preconditions: [], postconditions: [], measure: None, body: arena.len() - 1 }
   Checked { constructor, arena }
 }

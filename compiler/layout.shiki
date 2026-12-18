@@ -73,9 +73,9 @@ impl Gen {
     let g = self.var("self", self.me()).at(tag)
     g.push(ExprKind.Field(name(text, g.pos(tag))), ty, 1)
   }
-  fn record(self: Gen) -> Gen {
+  fn record(self: Gen, form: ast.RecordKind) -> Gen {
     let g = self.at("constructor")
-    g.push(ExprKind.Record(name(g.me(), g.pos("constructor")), g.owner.fields.iter().map(fn(f: ast.Field) { f.name.text }).collect()), g.me(), g.owner.fields.len())
+    g.push(ExprKind.Record(form, [], name(g.me(), g.pos("constructor")), g.owner.fields.iter().map(fn(f: ast.Field) { f.name.text }).collect()), g.me(), g.owner.fields.len())
   }
   fn convert(self: Gen, source: String, target: String) -> Gen {
     if source == target {
@@ -112,8 +112,8 @@ impl Gen {
     }
     g = g.at("type " + result)
     if result == g.result_type() { g = g.at("type " + g.me()) }
-    let signature = ast.Prototype { name: key, generics: [], bounds: [], params, result: Some(g.ty(result)), effect_row: ast.Effects { labels: [], tail: None }, asynchronous: false }
-    let f = Function { signature, visibility, attributes: [], preconditions: [], postconditions: [], measure: None, body: g.stack[0] }
+    let signature = ast.Prototype { attributes: [], no_alloc: false, name: key, generics: [], bounds: [], params, result: Some(g.ty(result)), effect_row: ast.Effects { labels: [], tail: None }, asynchronous: false }
+    let f = Function { no_alloc: false, is_lemma: false, extern_c: false, test: false, signature, visibility, attributes: [], preconditions: [], postconditions: [], measure: None, body: g.stack[0] }
     if !inputs.is_empty() && inputs[0].0 == "self" {
       return Gen { methods: g.methods.push(f), stack: [], ..g }
     }
@@ -243,7 +243,7 @@ fn packet(input: Gen, sizes: Map[String, Int]) -> Option[(Gen, Int)] {
     offset += slot.count
   }
   let result = g.result_type()
-  g = g.record().invoke("Ok", result)
+  g = g.record(ast.RecordKind.Struct).invoke("Ok", result)
   let mut j = flags.len()
   while j > 0 {
     j -= 1
@@ -336,7 +336,7 @@ fn bitfield(input: Gen, attr: ast.Attribute) -> Option[(Gen, Int)] {
       g = g.convert(ty, slot.ty)
     }
   }
-  g = g.record().invoke("Ok", result)
+  g = g.record(ast.RecordKind.Validated).invoke("Ok", result)
   if unused != 0 {
     let body = g.stack
     g = Gen { stack: [], ..g }
@@ -351,7 +351,7 @@ fn bitfield(input: Gen, attr: ast.Attribute) -> Option[(Gen, Int)] {
       if other.key == slot.key { g = g.var("%value", slot.ty) }
       else { g = g.field(other.key, other.ty) }
     }
-    g = g.record().invoke("Ok", result)
+    g = g.record(ast.RecordKind.Validated).invoke("Ok", result)
     if slot.size < width(slot.ty) {
       let yes = g.stack
       g = Gen { stack: [], ..g }

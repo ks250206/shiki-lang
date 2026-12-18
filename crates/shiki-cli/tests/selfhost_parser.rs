@@ -93,6 +93,16 @@ fn program_and_formatting_corpus() {
             "",
             "\u{feff}// 日本語\r\nfn 足す(x:Int)->Int{x+1}\r\n",
             "fn f(){let x=1; x**2+3*4}",
+            "fn f() -> Int { const X: Int = comptime { 2 }; comptime { 1 } + X }",
+            "macro m(x: Int) -> Int {x}\nfn f(){fn g(){m!(1)};g()}",
+            "pub(pkg) fn f() -> Int { 1i64 }",
+            "pub(pkg) struct S { pub(pkg) x: Int }\npub(pkg) type X = Int\npub(pkg) const V: Int = 1",
+            "pub(pkg) trait T { @no_alloc fn f(self: Self) -> Int }",
+            "lemma fn reflexive(x: Int) ensures x == x { }",
+            "pub import geo.{Point}\npub type T = Int\npub trait A {}\npub const K: Int = 1",
+            "extern \"C\" fn f(x: Int) -> Int effects { Unsafe }",
+            "fn f(){\n// ---492---\n// ===source===\n1\n}",
+            "trait X { const Y: Int }\nimpl S { const Y: Int = 1 }",
             "fn f(){match x{Some(y) if y>0=>y,_=>-1,}}",
             "fn f(){r#\"test\"#[0..<2]}",
         ]
@@ -105,24 +115,18 @@ fn program_and_formatting_corpus() {
                 scope.spawn(move || {
                     run(
                         chunk,
-                        r#"println("---492---")
-let program = parser.parse_syntax(s).unwrap()
+                        r#"let program = parser.parse_syntax(s).unwrap()
 let tree = program.cst
-for line in ast.describe_program(program) { println(line) }
-
-for n in tree.nodes {
-  match n.kind {
-    "Type" | "TupleType" | "Pattern" | "OrPattern" | "Primary" | "Expression" | "Block" | "Statement" | "Program" => (),
-    _ => println(format("{} {} {}", n.kind, n.start, n.end)),
-  }
-}
-println("===source===")
+let report = ast.describe_program(program).concat(ast.describe_tree(tree)).join("\n") + "\n"
+println(report.len())
+print(report)
 match fmt.format_tree(s,tree) {
  Ok(output) => {
    if output != s { assert fmt.format_source(output).unwrap() == output }
+   println(output.len())
    print(output)
  },
- Err(d) => println(d),
+ Err(d) => panic(ast.diagnostic(d)),
 }"#,
                     )
                 })
@@ -132,8 +136,17 @@ match fmt.format_tree(s,tree) {
             .map(|job| job.join().unwrap())
             .collect::<String>()
     });
-    assert_eq!(actual.matches("---492---\n").count(), cases.len());
-    let mut parts = actual.split("---492---\n").skip(1);
+    let mut parts = actual.as_str();
+    fn frame<'a>(input: &mut &'a str) -> &'a str {
+        let (len, rest) = input.split_once('\n').unwrap();
+        let count = len.parse::<usize>().unwrap();
+        let mut chars = rest.chars();
+        for _ in 0..count {
+            chars.next().unwrap();
+        }
+        *input = chars.as_str();
+        &rest[..rest.len() - input.len()]
+    }
     let mut failures = vec![];
     for (i, s) in cases.iter().enumerate() {
         let name = paths.get(i);
@@ -154,8 +167,10 @@ match fmt.format_tree(s,tree) {
                 after.lines().nth(n)
             ));
         }
-        let (decls, got) = parts.next().unwrap().split_once("===source===\n").unwrap();
-        let reference = describe_program(&program, s) + &top_level_ranges(&program, s);
+        let decls = frame(&mut parts);
+        let got = frame(&mut parts);
+        let mut reference = describe_program(&program, s);
+        dump(&program.cst, &mut 0, &mut reference);
         if decls != reference {
             let first = decls
                 .lines()
@@ -175,7 +190,7 @@ match fmt.format_tree(s,tree) {
             ));
         }
     }
-    assert_eq!(parts.next(), None);
+    assert!(parts.is_empty());
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -336,7 +351,40 @@ macro_rules! signature {
 // Rust keeps the interpreted attributes in several different tables. Use
 // the lossless CST for spelling, argument order and spans. Pattern @ is
 // represented by PatKind::At rather than an attribute.
-fn attributes(cst: &shiki_syntax::Cst, source: &str, out: &mut String) {
+fn attributes(program: &shiki_syntax::Program, source: &str, out: &mut String) {
+    let cst = &program.cst;
+    let owners = program
+        .structs
+        .iter()
+        .flat_map(|s| std::iter::once(&s.name).chain(s.fields.iter().map(|(n, _)| n)))
+        .chain(
+            program
+                .enums
+                .iter()
+                .flat_map(|e| std::iter::once(&e.name).chain(e.variants.iter().map(|(n, _)| n))),
+        )
+        .chain(
+            program
+                .traits
+                .iter()
+                .flat_map(|t| t.methods.iter().map(|m| &m.name)),
+        )
+        .chain(program.functions.iter().map(|f| &f.name))
+        .chain(
+            program
+                .impls
+                .iter()
+                .flat_map(|i| i.methods.iter().map(|m| &m.name)),
+        )
+        // Synthesized methods can have a derive argument as their span.
+        // Only source declarations and fields can own source attributes.
+        .filter(|n| {
+            source
+                .get(n.span.start..n.span.end)
+                .is_some_and(|spelling| !spelling.is_empty() && n.text.ends_with(spelling))
+        })
+        .map(|n| n.span.start)
+        .collect::<std::collections::BTreeSet<_>>();
     use shiki_syntax::{Element, Kind};
     fn collect(node: &shiki_syntax::Cst, out: &mut Vec<shiki_syntax::Token>) {
         for child in &node.children {
@@ -357,6 +405,11 @@ fn attributes(cst: &shiki_syntax::Cst, source: &str, out: &mut String) {
             continue;
         }
         let key = iter.next().unwrap();
+        let owner = owners
+            .range(key.span.end..)
+            .next()
+            .expect("attribute owner");
+        out.push_str(&format!("owner {owner}\n"));
         out.push_str(&format!(
             "attribute {} {} {}\n",
             key.text(source),
@@ -405,8 +458,15 @@ fn describe_program(program: &shiki_syntax::Program, source: &str) -> String {
             n.text, n.span.start, n.span.end
         ));
     }
-    attributes(&program.cst, source, &mut reference);
+    for span in &program.suffixed {
+        reference.push_str(&format!("i64 {} {}\n", span.start, span.end));
+    }
+    attributes(program, source, &mut reference);
     for item in &program.imports {
+        reference.push_str(&format!(
+            "reexport {}\n",
+            item.names.iter().any(|n| n.public)
+        ));
         named(
             &mut reference,
             &format!("import {}", item.path),
@@ -417,6 +477,11 @@ fn describe_program(program: &shiki_syntax::Program, source: &str) -> String {
         }
     }
     for item in &program.aliases {
+        reference.push_str(&format!(
+            "visibility {} {}\n",
+            item.name.public,
+            program.package_visible.contains(&item.name.span)
+        ));
         named(
             &mut reference,
             &format!("alias {}", type_text(&item.target)),
@@ -425,6 +490,11 @@ fn describe_program(program: &shiki_syntax::Program, source: &str) -> String {
         reference.push_str(&generic_lines(&item.generics));
     }
     for item in &program.structs {
+        reference.push_str(&format!(
+            "visibility {} {}\n",
+            item.name.public,
+            program.package_visible.contains(&item.name.span)
+        ));
         named(&mut reference, "struct", &item.name);
         reference.push_str(&generic_lines(&item.generics));
         reference.push_str(&format!(
@@ -452,12 +522,22 @@ fn describe_program(program: &shiki_syntax::Program, source: &str) -> String {
         for (field, ty) in &item.fields {
             named(
                 &mut reference,
-                &format!("field {} {}", field.public, type_text(ty)),
+                &format!(
+                    "field {} {} {}",
+                    field.public,
+                    program.package_visible.contains(&field.span),
+                    type_text(ty)
+                ),
                 field,
             );
         }
     }
     for item in &program.enums {
+        reference.push_str(&format!(
+            "visibility {} {}\n",
+            item.name.public,
+            program.package_visible.contains(&item.name.span)
+        ));
         named(&mut reference, "enum", &item.name);
         reference.push_str(&generic_lines(&item.generics));
         reference.push_str(&format!("enum-public {}\n", item.name.public));
@@ -466,6 +546,11 @@ fn describe_program(program: &shiki_syntax::Program, source: &str) -> String {
         }
     }
     for item in &program.traits {
+        reference.push_str(&format!(
+            "visibility {} {}\n",
+            item.name.public,
+            program.package_visible.contains(&item.name.span)
+        ));
         named(&mut reference, "trait", &item.name);
         reference.push_str(&generic_lines(&item.generics));
         for n in &item.supertraits {
@@ -475,7 +560,11 @@ fn describe_program(program: &shiki_syntax::Program, source: &str) -> String {
             named(&mut reference, "associated", n);
         }
         for m in &item.methods {
-            named(&mut reference, "prototype", &m.name);
+            named(
+                &mut reference,
+                &format!("prototype {}", m.no_alloc),
+                &m.name,
+            );
             reference.push_str(&signature!(m));
         }
         for m in &item.defaults {
@@ -488,6 +577,11 @@ fn describe_program(program: &shiki_syntax::Program, source: &str) -> String {
         reference.push_str(&signature!(item));
     }
     for item in &program.consts {
+        reference.push_str(&format!(
+            "visibility {} {}\n",
+            item.name.public,
+            program.package_visible.contains(&item.name.span)
+        ));
         named(
             &mut reference,
             &format!("const {}", type_text(&item.ty)),
@@ -547,6 +641,14 @@ fn describe_program(program: &shiki_syntax::Program, source: &str) -> String {
         .chain(program.traits.iter().flat_map(|t| &t.defaults))
     {
         reference.push_str(&format!(
+            "flags {} {} {} {} {}\n",
+            program.package_visible.contains(&f.name.span),
+            f.no_alloc,
+            f.lemma,
+            f.extern_c,
+            f.test
+        ));
+        reference.push_str(&format!(
             "body {} public {} ghost {} generator {} requires {} ensures {} decreases {}\n",
             f.name.text,
             f.name.public,
@@ -599,22 +701,6 @@ fn describe_program(program: &shiki_syntax::Program, source: &str) -> String {
     reference
 }
 
-fn top_level_ranges(program: &shiki_syntax::Program, s: &str) -> String {
-    let mut reference = String::new();
-    let mut cursor = 0;
-    for child in &program.cst.children {
-        match child {
-            shiki_syntax::Element::Token(t) => cursor = t.span.end,
-            shiki_syntax::Element::Node(n) => {
-                let start = cursor;
-                cursor += n.text(s).len();
-                reference.push_str(&format!("{} {start} {cursor}\n", n.kind));
-            }
-        }
-    }
-    reference
-}
-
 fn dump(tree: &shiki_syntax::Cst, pos: &mut usize, out: &mut String) {
     use shiki_syntax::Element;
     let start = *pos;
@@ -633,6 +719,67 @@ fn dump(tree: &shiki_syntax::Cst, pos: &mut usize, out: &mut String) {
 #[test]
 fn syntax_and_recovery() {
     let mut cases = [
+        "fn f(){let x = -9223372036854775809}",
+        "fn f(){let x = 1.0e999}",
+        r#"fn f(){match x { "\q" => 0 }}"#,
+        "fn f(){foo(1,}",
+        "fn f(){let x = (1 + ; let y = ; 2}",
+        "fn f(){let x = foo(1, ; let y = ; 2}",
+        "fn f(){foo(1 ; let y = ; 2}",
+        "fn f(){let x = [}",
+        "fn f(){let x = (}",
+        "fn f(){let x = fn(x) }",
+        "fn f(){fn(x: Int) -> {}}",
+        "fn f(){fn(x y) {x}}",
+        "fn f(){async fn(a: Int) {a}}",
+        "fn f(){for i xs {}}",
+        "fn f(){for i in xs }",
+        "fn f(){a[]}",
+        "fn f(){ (1 2) }",
+        "fn f(){else}",
+        "fn f(){let x = (1}",
+        "fn f(){let x = [1, 2}",
+        "fn f(){if x {} else 1}",
+        "fn f(){1 = 2}",
+        "fn f(){a.}",
+        "fn f(){S {x:}}",
+        "fn f(){match x { A => 1 B => 2 }}",
+        "fn f(){let x: Int foo = 1}",
+        "fn f(x: Int",
+        "fn f[]() {}",
+        "struct S[] {}",
+        "enum E[X: Ord] { X }",
+        "enum E { A B }",
+        "struct S { x: Int y: Int }",
+        "pub import geo",
+        "import a.{}",
+        r#"struct S { @json(rename = "\q") x: Int }"#,
+        "struct 123 {}",
+        "struct S { x: }",
+        "enum E { 123 }",
+        "const X: Int =",
+        "const X = 1",
+        "impl X { fn f() { let x = ; } }",
+        "impl X { fn a() {} garbage fn b() {} }",
+        "fn f(x: Int, y) {}",
+        "fn f() -> Array[] {}",
+        "fn f() { x = ; }",
+        "fn f() { 1 2 }",
+        "fn f() { (1 + ) }",
+        "fn f() { a + b + }",
+        "fn f() { 1 + / 2 }",
+        "fn f() { foo(1, , 2) }",
+        "fn f() { match x { A => 1 + } }",
+        "fn f() { if { 1 } }",
+        "fn f() { \"\\q\" }",
+        "fn f() { \"\\|\" }",
+        "fn f() { let x = foo([1, (2, 3\n}\nfn g() { let y = ; }",
+        "fn f() { let a = ; let b = 1 + / 2; let c = (1 + ); 3 }",
+        "async fn f() {}",
+        "fn f() {}\nimport a",
+        "@doc(\"a\") fn f() {}",
+        "macro id[T](x: T) {x}",
+        "fn f() where T: X {}",
         "fn f(){foo([1,2",
         "fn f(){if x {let y = foo([1",
         "fn f(){let x = ; let y = ; 2}\nfn g(){let z = ; 3}",
@@ -736,14 +883,20 @@ match fmt.format_source(s) {
         for d in ds {
             want.push_str(&format!(
                 "! {} {} {} {}\n",
-                d.code, d.span.start, d.span.end, d.message
+                d.code,
+                d.span.start,
+                d.span.end,
+                literal::escape(&d.message)
             ));
         }
         match format_source(s) {
             Ok(_) => want.push_str("ok\n"),
             Err(d) => want.push_str(&format!(
                 "! {} {} {} {}\n",
-                d.code, d.span.start, d.span.end, d.message
+                d.code,
+                d.span.start,
+                d.span.end,
+                literal::escape(&d.message)
             )),
         }
         if got != want {
@@ -753,17 +906,24 @@ match fmt.format_source(s) {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+fn ident(n: &shiki_syntax::Name) -> String {
+    if n.text == "@tuple" {
+        return n.text.clone();
+    }
+    format!("{} {} {}", n.text, n.span.start, n.span.end)
+}
+
 fn pattern(p: &shiki_syntax::Pattern, out: &mut String) {
     use shiki_syntax::PatKind::*;
     let tag = match &p.kind {
         Wild => "Wild".into(),
-        Bind(n) => format!("Bind {}", n.text),
+        Bind(n) => format!("Bind {}", ident(n)),
         Lit(v) => format!("Lit {}", describe_literal(Ok(v.clone()))),
         Variant(n, parts) => {
             for part in parts {
                 pattern(part, out)
             }
-            format!("Variant {} {}", n.text, parts.len())
+            format!("Variant {} {}", ident(n), parts.len())
         }
         Struct(n, fields, rest) => {
             for (_, part) in fields {
@@ -771,7 +931,7 @@ fn pattern(p: &shiki_syntax::Pattern, out: &mut String) {
             }
             format!(
                 "Record {} {rest} [{}]",
-                n.text,
+                ident(n),
                 fields
                     .iter()
                     .map(|(k, _)| k.text.as_str())
@@ -781,7 +941,7 @@ fn pattern(p: &shiki_syntax::Pattern, out: &mut String) {
         }
         At(n, part) => {
             pattern(part, out);
-            format!("At {}", n.text)
+            format!("At {}", ident(n))
         }
         Or(parts) => {
             for part in parts {
@@ -804,10 +964,7 @@ fn pattern(p: &shiki_syntax::Pattern, out: &mut String) {
             for part in after {
                 pattern(part, out)
             }
-            format!(
-                "Slice {}",
-                before.len() + usize::from(mid.is_some()) + after.len()
-            )
+            format!("Slice {} {} {}", before.len(), mid.is_some(), after.len())
         }
         StrPrefix(text, part) => {
             pattern(part, out);
@@ -831,7 +988,7 @@ fn statement(stmt: &shiki_syntax::Statement, out: &mut String) {
                 out.push_str(&format!("annotation {}\n", type_text(ty)))
             }
             expression(value, out);
-            format!("Let {} {local} {mutable}", name.text)
+            format!("Let {} {local} {mutable}", ident(name))
         }
         Bind(p, annotation, value) => {
             pattern(p, out);
@@ -907,18 +1064,18 @@ fn expression(e: &shiki_syntax::Expr, out: &mut String) {
             for arg in args {
                 expression(arg, out)
             }
-            format!("Call {} {}", n.text, n.type_args.len() + args.len())
+            format!("Call {} {}", ident(n), n.type_args.len() + args.len())
         }
         Method(a, n, args) => {
             expression(a, out);
             for arg in args {
                 expression(arg, out)
             }
-            format!("Method {} {}", n.text, 1 + args.len())
+            format!("Method {} {}", ident(n), 1 + args.len())
         }
         Field(a, n) => {
             expression(a, out);
-            format!("Field {}", n.text)
+            format!("Field {}", ident(n))
         }
         Apply(a, args) => {
             expression(a, out);
@@ -1012,12 +1169,22 @@ fn expression(e: &shiki_syntax::Expr, out: &mut String) {
                 out.push_str(&format!("annotation {}\n", type_text(t)))
             }
             expression(&c.body, out);
-            for (n, _) in &c.params {
+            for (n, ty) in &c.params {
                 out.push_str(&format!(
-                    "closure-param {} {} {}\n",
-                    n.text, n.span.start, n.span.end
+                    "closure-param {} {} {} {}\n",
+                    n.text,
+                    n.span.start,
+                    n.span.end,
+                    ty.as_ref().map(type_text).unwrap_or_else(|| "-".into())
                 ));
             }
+            out.push_str(&format!(
+                "closure-result {}\n",
+                c.result
+                    .as_ref()
+                    .map(type_text)
+                    .unwrap_or_else(|| "-".into())
+            ));
             format!(
                 "Closure {} {} !{}",
                 c.effects.async_callback,
@@ -1036,14 +1203,20 @@ fn expression(e: &shiki_syntax::Expr, out: &mut String) {
                 expression(base, out)
             }
             format!(
-                "Record {} [{}] {}",
-                n.text,
+                "{} {}{} [{}]",
+                match e.kind {
+                    Struct(..) => "Struct",
+                    Validated(..) => "Validated",
+                    DefaultStruct(..) => "DefaultStruct",
+                    _ => "Update",
+                },
+                ident(n),
+                type_list(&n.type_args),
                 fields
                     .iter()
                     .map(|(k, _)| k.text.as_str())
                     .collect::<Vec<_>>()
                     .join(","),
-                matches!(e.kind, Update(..))
             )
         }
         Construct(ty, v, checked) => {
@@ -1061,6 +1234,15 @@ fn expression(e: &shiki_syntax::Expr, out: &mut String) {
 fn normalized_pratt_ast() {
     let mut sources = vec![];
     for term in [
+        "S { x: 1 }",
+        "S { x: 1, .. }",
+        "B[Int] { v: 1 }",
+        "fn(a: Int, b) { a }",
+        "fn(a, b: Int) { a }",
+        "fn(a, b) -> Int { a }",
+        "match s { [a, ..rest, b] => 1, [..a,b,c] => 2, [a,b,c] => 3 }",
+        r#"match s { "a" .. ("b" .. rest) => 1, _ => 0 }"#,
+        r#"format("\u{1f600}{x}")"#,
         "let x = 1; x + 2",
         "if ready { a } else { b }",
         "match x { Some(y) if y > 0 => y, _ => 0 }",

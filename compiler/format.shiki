@@ -319,3 +319,10 @@ pub fn format_tree(source: String, tree: ast.Tree) -> Result[String, Diagnostic]
 fn spacing() {
   assert format_source("fn f(){1+2}").unwrap() == "fn f() { 1 + 2 }\n"
 }
+
+@test
+fn rejects_invalid_literals() {
+  for s in [r#"fn f() { "\q" }"#, r#"fn f() { "\|" }"#, "const N: Int = 9223372036854775808"] {
+    assert match format_source(s) { Err(d) => d.code == "SHK-L002", Ok(_) => false }
+  }
+}
