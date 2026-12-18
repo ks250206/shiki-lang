@@ -433,6 +433,7 @@ impl Walk<'_, '_> {
                 }
                 after.iter().for_each(|p| self.pattern(p, mode));
             }
+            PatKind::StrPrefix(_, rest) => self.pattern(rest, mode),
         }
     }
 

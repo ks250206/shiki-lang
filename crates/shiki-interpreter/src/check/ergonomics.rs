@@ -799,6 +799,7 @@ impl<'a> Checker<'a> {
                     span,
                     kind: ExprKind::Block(
                         vec![shiki_syntax::Statement::Let {
+                            local: false,
                             mutable: false,
                             name: bind,
                             annotation: None,
@@ -888,6 +889,7 @@ impl<'a> Checker<'a> {
                 span,
                 kind: ExprKind::Block(
                     vec![shiki_syntax::Statement::Let {
+                        local: false,
                         mutable: false,
                         name: bind,
                         annotation: None,

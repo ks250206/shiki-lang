@@ -6418,6 +6418,7 @@ impl<'a> Parser<'a> {
                     kind: ExprKind::Var(bind_l.clone()),
                 };
                 stmts.push(Statement::Let {
+                    local: false,
                     mutable: false,
                     name: bind_l,
                     annotation: None,
@@ -6426,6 +6427,7 @@ impl<'a> Parser<'a> {
                 lvar
             };
             stmts.push(Statement::Let {
+                local: false,
                 mutable: false,
                 name: bind_r,
                 annotation: None,
@@ -6510,6 +6512,7 @@ impl<'a> Parser<'a> {
                 };
                 Ok(ExprKind::Block(
                     vec![Statement::Let {
+                        local: false,
                         mutable: false,
                         name: bind,
                         annotation: None,
