@@ -1,0 +1,136 @@
+// `Result[Struct, String]`, `Result[Struct, Enum]` and `Option[Struct]` on
+// the native direct path (ADR 0250): `?`, `match`, the Option and Result
+// methods with callbacks, `String.to_int`, `to_f64` and `lines`, and
+// assertions comparing compound values.
+struct User { name: String, age: Int }
+enum ParseError { Empty, BadAge(String), Missing { field: String } }
+
+fn parse_user(line: String) -> Result[User, String] {
+  let parts = line.split(",")
+  if parts.len() != 2 {
+    return Err(format("bad line: {}", line))
+  }
+  let age = parts[1].trim().to_int().ok_or(format("bad age: {}", parts[1].trim()))?
+  Ok(User { name: parts[0].trim(), age: age })
+}
+
+fn strict(line: String) -> Result[User, ParseError] {
+  if line.is_empty() {
+    return Err(ParseError.Empty)
+  }
+  let parts = line.split(",")
+  if parts.len() < 2 {
+    return Err(ParseError.Missing { field: "age" })
+  }
+  let age = match parts[1].trim().to_int() {
+    Some(n) => n,
+    None => return Err(ParseError.BadAge(parts[1].trim())),
+  }
+  Ok(User { name: parts[0], age: age })
+}
+
+fn find(users: Array[User], name: String) -> Option[User] {
+  for u in users {
+    if u.name == name {
+      return Some(u)
+    }
+  }
+  None
+}
+
+fn oldest(users: Array[User]) -> Option[User] {
+  let mut best: Option[User] = None
+  for u in users {
+    best = match best {
+      Some(b) if b.age >= u.age => Some(b),
+      _ => Some(u),
+    }
+  }
+  best
+}
+
+fn age_of(users: Array[User], name: String) -> Option[Int] {
+  let u = find(users, name)?
+  Some(u.age)
+}
+
+fn total(lines: Array[String]) -> Result[Int, String] {
+  let mut sum = 0
+  for l in lines {
+    let u = parse_user(l)?
+    sum += u.age
+  }
+  Ok(sum)
+}
+
+fn describe(e: ParseError) -> String {
+  match e {
+    ParseError.Empty => "empty",
+    ParseError.BadAge(s) => format("bad age '{}'", s),
+    ParseError.Missing { field } => "missing " + field,
+  }
+}
+
+fn main() effects { Console } {
+  for line in ["alice, 30", "bob", "carol, x", "dave,41"] {
+    match parse_user(line) {
+      Ok(u) => println(u),
+      Err(e) => println(e),
+    }
+    println(parse_user(line))
+  }
+  for line in ["", "eve", "frank, y", "gina, 7"] {
+    let r = strict(line)
+    println(r)
+    println(r.map_err(describe).is_err())
+    match r {
+      Err(e) => println(describe(e)),
+      Ok(u) => println(u.name),
+    }
+  }
+  let users = [User { name: "a", age: 3 }, User { name: "b", age: 9 }, User { name: "c", age: 5 }]
+  println(find(users, "b"))
+  println(find(users, "z"))
+  println(oldest(users))
+  println(age_of(users, "c"))
+  println(age_of(users, "q"))
+  println(total(["a,1", "b,2"]))
+  println(total(["a,1", "b"]))
+  let r = parse_user("hal, 12")
+  println(r.map(fn(u) { u.age * 2 }))
+  println(r.map(fn(u) { u.name }).unwrap_or("nobody"))
+  println(r.and_then(fn(u) { if u.age > 10 { Ok(u.age) } else { Err("young") } }))
+  println(r.ok())
+  println(r.err())
+  println(r.is_ok_and(fn(u) { u.age == 12 }))
+  println(r.is_err_and(fn(e) { !e.is_empty() }))
+  println(r.map_or(0, fn(u) { u.age }))
+  let bad = parse_user("x")
+  println(bad.map_err(fn(e) { e.split(" ") }))
+  println(bad.unwrap_or_else(fn(e) { User { name: e, age: 0 } }))
+  println(bad.or_else(fn(e) { parse_user("fallback, 1") }))
+  println(bad.unwrap_err())
+  println(bad.map_or(-1, fn(u) { u.age }))
+  let o = find(users, "c")
+  println(o.map(fn(u) { u.name }))
+  println(o.filter(fn(u) { u.age > 4 }))
+  println(o.filter(fn(u) { u.age > 40 }))
+  println(o.is_some_and(fn(u) { u.age == 5 }))
+  println(o.ok_or("none"))
+  let n: Option[User] = None
+  println(n.ok_or_else(fn() { format("missing {}", 1) }))
+  println(n.unwrap_or_else(fn() { User { name: "d", age: 1 } }))
+  println(n.or(o))
+  println(n.or_else(fn() { find(users, "a") }))
+  println(n.and_then(fn(u) { Some(u.age) }))
+  println(o.expect("has c"))
+  println("12".to_int())
+  println(" 12".to_int())
+  println("+7".to_int())
+  println("1.5".to_f64())
+  println("inf".to_f64())
+  println("a\nb\r\nc".lines())
+  assert parse_user("ivy, 2") == Ok(User { name: "ivy", age: 2 })
+  assert strict("") != Err(ParseError.BadAge(""))
+  assert (find(users, "a"), 1) == (Some(User { name: "a", age: 3 }), 1)
+}

@@ -704,7 +704,8 @@ fn native_lowering_requires_a_closed_checked_program() {
         explain(&UNREACHABLE_RUNTIME_ONLY.replace("println(1)", "for x in pair(1) { println(x) }")),
         Some(("pair".into(), "generators and async functions".into()))
     );
-    // Nested arrays are direct values (ADR 0217); enums are not.
+    // Nested arrays and enums are direct values (ADR 0217, ADR 0250); an
+    // enum whose values could nest without bound is not.
     assert_eq!(
         explain(
             "fn first(xs: Array[Array[Int]]) -> Int { xs[0][0] } fn main() { let _ = first([[1]]) }"
@@ -713,13 +714,22 @@ fn native_lowering_requires_a_closed_checked_program() {
     );
     assert_eq!(
         explain("enum E { A, B }\nfn first(e: E) -> Int { 0 } fn main() { let _ = first(E.A) }"),
-        Some(("e".into(), "a parameter of type E".into()))
+        None
     );
+    assert_eq!(
+        explain(
+            "enum L { Nil, Cons(Int, Array[L]) }\nfn first(l: L) -> Int { 0 } fn main() { let _ = first(L.Nil) }"
+        ),
+        Some(("l".into(), "a parameter of type L".into()))
+    );
+    let (direct, _) =
+        source("enum E { A, B(String) }\nfn main() effects { Console } { println(E.B(\"x\")) }");
+    assert!(!direct.contains("mod science") && direct.contains("enum Enum0"));
     for program in [
         "fn positive(n:Int) -> Int requires n>0\n { n } fn main() { let _ = positive(0) }",
         "fn main() { let mut a = [[1], [2]]; a[1][0] = 3; assert a[1][0] == 3 }",
         "fn main() { let mut x = 3; while x > 0 invariant x >= 0\n { x -= 1 } }",
-        "enum E { A, B }\nfn main() effects { Console } { println(E.A) }",
+        "enum T[A] { L, N(A) }\nfn main() effects { Console } { let t: T[Int] = T.N(1)\nprintln(t) }",
     ] {
         let (fallback, optimize) = source(program);
         assert!(fallback.contains("mod science") && !optimize, "{program}");
@@ -810,6 +820,111 @@ fn direct_path_traps_agree_on_native_and_wasm() {
             assert_eq!(out.stderr, reference.stderr, "{target} {source}");
         }
     }
+}
+
+/// Programs over `Result[Struct, String]`, `Option[Struct]` and enums stay
+/// on the direct path (#257, ADR 0250), and their failed unwraps, `expect`,
+/// compound assertions, depth limits inside callbacks and impl methods of
+/// enums, overflows in callbacks and `Err` from `main` have the
+/// interpreter's codes, messages and positions on native and WASM.
+#[test]
+#[ignore = "requires rustc, wasm32-wasip1 and Node.js 24 (run in CI)"]
+fn enums_and_results_agree_on_native_and_wasm() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("results.shiki");
+    let file = file.to_str().unwrap();
+    let head = "struct U { name: String, age: Int }\nenum E { A(Int), B { s: String }, C }\nimpl E {\n  fn depth(self: Self, k: Int) -> Int { if k == 0 { 0 } else { 1 + self.depth(k - 1) } }\n}\nfn parse(s: String) -> Result[U, String] { match s.to_int() { Some(n) => Ok(U { name: s, age: n }), None => Err(format(\"bad {}\", s)) } }\nfn deep(k: Int) -> Option[Int] { if k == 0 { Some(0) } else { Some(k).and_then(fn(x) { deep(x - 1) }) } }\n";
+    let long = "a".repeat(100);
+    let main = |body: &str| format!("{head}fn main() effects {{ Console }} {{\n  {body}\n}}\n");
+    let mut sources: Vec<String> = [
+        "println(parse(\"x\").unwrap())",
+        "println(parse(\"1\").unwrap_err())",
+        "println(parse(\"x\").expect(\"need a number\"))",
+        "let o: Option[U] = None\n  println(o.expect(\"no user\"))",
+        "println(E.A(1).depth(9990))",
+        "println(E.A(1).depth(20000))",
+        "println(deep(9000))",
+        "println(deep(20000))",
+        "assert E.A(1) == E.C",
+        &format!("assert parse(\"{long}\") == parse(\"1\")"),
+        "assert Some(E.B { s: \"q\" }) != Some(E.B { s: \"q\" })",
+        "println(Some(Int.MAX).map(fn(x) { x + 1 }))",
+        "let r: Result[Int, E] = Err(E.C)\n  println(r.map_err(fn(e) { e.depth(30000) }))",
+        "let e = E.B { s: \"\\u{7}tab\\t\" }\n  println([e, E.C])\n  assert e == E.C",
+    ]
+    .iter()
+    .map(|body| main(body))
+    .collect();
+    sources.push(format!(
+        "{head}fn main() -> Result[Unit, E] effects {{ Console }} {{\n  println(1)\n  Err(E.B {{ s: \"boom\" }})\n}}\n"
+    ));
+    sources.push(format!(
+        "{head}fn main() -> Option[U] effects {{ Console }} {{\n  let u = parse(\"x\").ok()?\n  Some(u)\n}}\n"
+    ));
+    for source in sources {
+        let program = shiki_syntax::parse(&source).unwrap();
+        let checked = shiki_interpreter::check(&program).unwrap();
+        assert_eq!(checked.explain_native().unwrap(), None, "{source}");
+        fs::write(file, &source).unwrap();
+        let run = |target| cli(&["run", file, "--target", target, "--format", "json"]);
+        let reference = run("interpreter");
+        for target in ["native", "wasm"] {
+            let out = run(target);
+            assert_eq!(
+                out.status.code(),
+                reference.status.code(),
+                "{target} {source}"
+            );
+            assert_eq!(out.stdout, reference.stdout, "{target} {source}");
+            assert_eq!(out.stderr, reference.stderr, "{target} {source}");
+        }
+    }
+}
+
+/// `shiki build --target native --explain` no longer notes the full runtime
+/// for a function that returns `Result[CustomStruct, String]` (#257), as
+/// text and as JSON, and the executable prints what the interpreter does.
+#[test]
+#[ignore = "requires rustc (run in CI)"]
+fn explain_keeps_struct_results_on_the_direct_path() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("entries.shiki");
+    let exe = dir.path().join("entries");
+    let (path, exe) = (file.to_str().unwrap(), exe.to_str().unwrap());
+    fs::write(
+        &file,
+        "struct Entry { key: String, amount: Int }\nenum Kind { Credit, Debit(Int) }\n\nfn parse(line: String) -> Result[Entry, String] {\n  let parts = line.split(\"=\")\n  if parts.len() != 2 {\n    return Err(format(\"expected key=amount, found {}\", line))\n  }\n  let amount = parts[1].trim().to_int().ok_or(\"amount is not a number\")?\n  Ok(Entry { key: parts[0].trim(), amount: amount })\n}\n\nfn kind(e: Entry) -> Kind {\n  if e.amount >= 0 { Kind.Credit } else { Kind.Debit(0 - e.amount) }\n}\n\nfn main() effects { Console } {\n  for line in [\"a = 1\", \"b = -2\", \"c\", \"d = x\"] {\n    match parse(line) {\n      Ok(e) => println((e, kind(e))),\n      Err(message) => println(message),\n    }\n  }\n}\n",
+    )
+    .unwrap();
+    let out = cli(&["build", path, "--target", "native", "--explain", "-o", exe]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "note[SHK-B004]: native code uses the direct path\n"
+    );
+    let reference = cli(&["run", path]);
+    let native = Command::new(exe).output().unwrap();
+    assert_eq!(native.stdout, reference.stdout);
+    assert_eq!(
+        String::from_utf8(native.stdout).unwrap(),
+        "(Entry { amount: 1, key: \"a\" }, Credit)\n(Entry { amount: -2, key: \"b\" }, Debit(2))\nexpected key=amount, found c\namount is not a number\n"
+    );
+    let out = cli(&[
+        "build",
+        path,
+        "--target",
+        "native",
+        "--explain",
+        "--format",
+        "json",
+        "-o",
+        exe,
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let note: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(note["code"], "SHK-B004");
+    assert_eq!(note["message"], "native code uses the direct path");
+    assert!(note.get("span").is_none(), "{note}");
 }
 
 // A write or read of a place of a local on the full runtime checks each

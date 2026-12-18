@@ -1,0 +1,208 @@
+// Enums on the native direct path (ADR 0250): tuple, unit and struct-like
+// variants, variants shared by two enums, payload patterns with guards and
+// alternatives, impl methods, equality, display, enums in structs, arrays,
+// options, maps and tuples, and values moved through loops.
+enum Shape {
+  Circle(F64),
+  Rect(F64, F64),
+  Label { text: String, at: (Int, Int) },
+  Empty,
+}
+
+enum Token { Num(Int), Word(String), Sym(Char) }
+enum Light { Red, Yellow, Green }
+enum Paint { Red, Blue }
+enum State { Idle, Running(Int), Done { code: Int, log: Array[String] } }
+
+struct Item { name: String, shape: Shape, tags: Array[String] }
+struct Machine { name: String, state: State, history: Array[State] }
+
+impl Shape {
+  fn area(self: Self) -> F64 {
+    match self {
+      Shape.Circle(r) => 3.0 * r * r,
+      Shape.Rect(w, h) => w * h,
+      Shape.Label { .. } => 0.0,
+      Shape.Empty => 0.0,
+    }
+  }
+  fn grow(self: Self, k: F64) -> Shape {
+    match self {
+      Shape.Circle(r) => Shape.Circle(r * k),
+      Shape.Rect(w, h) => Shape.Rect(w * k, h * k),
+      other => other,
+    }
+  }
+}
+
+fn classify(t: Token) -> String {
+  match t {
+    Token.Num(n) if n < 0 => "negative",
+    Token.Num(0) => "zero",
+    Token.Num(_) => "number",
+    Token.Word(w) if w.starts_with("he") => "greeting",
+    Token.Word(_) => "word",
+    Token.Sym('+') | Token.Sym('-') => "additive",
+    Token.Sym(_) => "symbol",
+  }
+}
+
+// Alternatives that bind: the first alternative that matches binds, then
+// the guard runs once.
+fn size(s: Shape) -> F64 {
+  match s {
+    Shape.Circle(x) | Shape.Rect(x, _) if x > 1.0 => x,
+    Shape.Rect(_, y) | Shape.Circle(y) => -y,
+    _ => 0.0,
+  }
+}
+
+fn first_num(a: Token, b: Token) -> Int {
+  match (a, b) {
+    (Token.Num(n), _) | (_, Token.Num(n)) => n,
+    (Token.Word(w), Token.Sym(_)) | (Token.Sym(_), Token.Word(w)) => if w.starts_with("a") { 100 } else { 200 },
+    _ => -1,
+  }
+}
+
+fn next(l: Light) -> Light {
+  match l {
+    Light.Red => Light.Green,
+    Light.Green => Light.Yellow,
+    Light.Yellow => Light.Red,
+  }
+}
+
+fn mix(l: Light, p: Paint) -> String {
+  match (l, p) {
+    (Light.Red, Paint.Red) => "both red",
+    (Light.Green, _) => "go",
+    (_, Paint.Blue) => "blue",
+    _ => "other",
+  }
+}
+
+fn step(s: State) -> State {
+  match s {
+    State.Idle => State.Running(0),
+    State.Running(n) if n >= 3 => State.Done { code: n, log: ["finished"] },
+    State.Running(n) => State.Running(n + 1),
+    State.Done { code, log } => State.Done { code: code, log: log.push("again") },
+  }
+}
+
+fn run(m: Machine) -> Machine {
+  let mut m = m
+  let mut i = 0
+  while i < 6 {
+    m.history = m.history.push(m.state)
+    m.state = step(m.state)
+    i += 1
+  }
+  m
+}
+
+fn head(q: Array[State]) -> Option[State] {
+  if q.len() > 0 { Some(q[0]) } else { None }
+}
+
+fn main() effects { Console } {
+  let shapes = [Shape.Circle(1.5), Shape.Rect(2.0, 3.0), Shape.Label { text: "hi \"you\"", at: (1, 2) }, Shape.Empty]
+  let mut total = 0.0
+  for s in shapes {
+    total += s.area()
+    println(s)
+  }
+  println(total)
+  println(Shape.Circle(2.0).grow(1.5))
+  println(shapes)
+  let tokens = [Token.Num(-3), Token.Num(0), Token.Num(7), Token.Word("hello"), Token.Word("ab"), Token.Sym('+'), Token.Sym('\n')]
+  for t in tokens {
+    println(format("{} -> {}", t, classify(t)))
+  }
+  let mut l = Light.Red
+  for _ in 0..<4 { l = next(l) }
+  println(l)
+  println(l == Light.Green)
+  println(l != Light.Yellow)
+  println(mix(Light.Red, Paint.Red))
+  println(mix(Light.Green, Paint.Red))
+  println(mix(Light.Yellow, Paint.Blue))
+  println(mix(Light.Yellow, Paint.Red))
+  println((Light.Red, Paint.Red))
+  println(Shape.Rect(1.0, 2.0) == Shape.Rect(1.0, 2.0))
+  println(Shape.Rect(1.0, 2.0) == Shape.Circle(1.0))
+  let item = Item { name: "box", shape: Shape.Rect(1.0, 1.0), tags: ["a", "b"] }
+  println(item)
+  let bigger = Item { shape: item.shape.grow(2.0), ..item }
+  println(bigger.shape)
+  println((Some(Token.Word("x")), Paint.Blue))
+  let maybe: Option[Shape] = Some(Shape.Empty)
+  match maybe {
+    Some(Shape.Empty) => println("empty"),
+    Some(s) => println(s),
+    None => println("nothing"),
+  }
+  if let Shape.Label { text, at } = shapes[2] {
+    println(text)
+    println(at.1)
+  }
+  let Shape.Rect(w, _) = shapes[1] else {
+    println("no rect")
+    return
+  }
+  println(w)
+  match (Light.Red, Shape.Circle(1.0)) {
+    (Light.Red, Shape.Circle(r)) if r > 0.5 => println("red circle"),
+    _ => println("other"),
+  }
+  assert next(Light.Yellow) == Light.Red
+  assert Shape.Circle(1.0).grow(2.0) == Shape.Circle(2.0)
+  assert Some(Token.Sym('x')) != None
+  let m = run(Machine { name: "m1", state: State.Idle, history: [] })
+  println(m.state)
+  println(m.history)
+  let mut states = [State.Idle, State.Running(5)]
+  states[0] = step(states[0])
+  states = states.push(State.Done { code: 1, log: [] })
+  println(states)
+  let mut table: Map[String, State] = Map.new()
+  table = table.insert("a", State.Running(2))
+  table = table.insert("b", State.Idle)
+  match table.get("a") {
+    Some(State.Running(n)) => println(n),
+    _ => println("?"),
+  }
+  println(table)
+  let mut cur = State.Idle
+  let mut count = 0
+  while count < 10 {
+    cur = step(cur)
+    if let State.Done { code, .. } = cur {
+      println(format("done with {}", code))
+      break
+    }
+    count += 1
+  }
+  for (k, s) in [(1, State.Idle), (2, State.Running(7))] {
+    match s {
+      State.Running(n) => println(k + n),
+      _ => println(k),
+    }
+  }
+  println(Some(State.Running(1)).map(step).unwrap_or(State.Idle))
+  let mut q = [State.Running(1), State.Running(2), State.Idle]
+  let mut sum = 0
+  while let Some(State.Running(n)) = head(q) {
+    sum += n
+    q = q.skip(1)
+  }
+  println(sum)
+  for s in [Shape.Circle(2.0), Shape.Rect(0.5, 4.0), Shape.Circle(0.25), Shape.Rect(3.0, 1.0), Shape.Empty] {
+    println(size(s))
+  }
+  println(first_num(Token.Num(1), Token.Num(2)))
+  println(first_num(Token.Sym('a'), Token.Num(2)))
+  println(first_num(Token.Sym('a'), Token.Word("abc")))
+  println(first_num(Token.Sym('a'), Token.Sym('b')))
+}
