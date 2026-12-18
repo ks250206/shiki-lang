@@ -11,7 +11,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker},
     time::{Duration, Instant, SystemTime},
@@ -267,6 +267,309 @@ fn outcome(value: Result<Value, &str>, span: Span) -> Fallible<Value> {
     }
 }
 
+/// The longest `Task.sleep` duration in milliseconds: `timeout_ms` from
+/// `--policy FILE`, never below the default 10 seconds (#325).
+static SLEEP_LIMIT_MS: AtomicU32 = AtomicU32::new(10_000);
+
+#[cfg(not(target_family = "wasm"))]
+pub fn grant_policy() {
+    let args: Vec<_> = std::env::args_os().skip(1).take(2).collect();
+    if args.first().and_then(|a| a.to_str()) != Some("--policy") {
+        return;
+    }
+    let Some(path) = args.get(1).and_then(|p| p.to_str()) else {
+        eprintln!("error: missing policy file");
+        std::process::exit(2)
+    };
+    match parse_native_policy(path) {
+        Ok(Some(ms)) => SLEEP_LIMIT_MS.store(ms.max(10_000), Ordering::Relaxed),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("error: invalid policy: {e}");
+            std::process::exit(2)
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn parse_native_policy(path: &str) -> Result<Option<u32>, String> {
+    const ALLOWED: &[&str] = &[
+        "files",
+        "read_root",
+        "create_root",
+        "modify_root",
+        "file_limit",
+        "random",
+        "environment",
+        "timeout_ms",
+    ];
+    struct Json<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+    impl<'a> Json<'a> {
+        fn ws(&mut self) {
+            while self
+                .bytes
+                .get(self.pos)
+                .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            {
+                self.pos += 1;
+            }
+        }
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+        fn expect(&mut self, b: u8) -> Result<(), String> {
+            self.ws();
+            if self.peek() == Some(b) {
+                self.pos += 1;
+                Ok(())
+            } else {
+                Err(format!("expected '{}'", b as char))
+            }
+        }
+        fn string(&mut self) -> Result<String, String> {
+            self.expect(b'"')?;
+            let mut out = String::new();
+            while let Some(b) = self.peek() {
+                self.pos += 1;
+                match b {
+                    b'"' => return Ok(out),
+                    b'\\' => {
+                        let esc = self.peek().ok_or("unterminated string escape")?;
+                        self.pos += 1;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{0008}'),
+                            b'f' => out.push('\u{000C}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                let code = self.hex4()?;
+                                if (0xD800..=0xDBFF).contains(&code) {
+                                    if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                        return Err("invalid unicode surrogate".into());
+                                    }
+                                    self.pos += 2;
+                                    let low = self.hex4()?;
+                                    if !(0xDC00..=0xDFFF).contains(&low) {
+                                        return Err("invalid unicode surrogate".into());
+                                    }
+                                    let combined = 0x10000
+                                        + (((u32::from(code) - 0xD800) << 10)
+                                            | (u32::from(low) - 0xDC00));
+                                    out.push(
+                                        char::from_u32(combined).ok_or("invalid unicode escape")?,
+                                    );
+                                } else {
+                                    out.push(
+                                        char::from_u32(u32::from(code))
+                                            .ok_or("invalid unicode escape")?,
+                                    );
+                                }
+                            }
+                            _ => return Err("invalid string escape".into()),
+                        }
+                    }
+                    0x00..=0x1F => return Err("unescaped control character in string".into()),
+                    _ => {
+                        let start = self.pos - 1;
+                        while self
+                            .bytes
+                            .get(self.pos)
+                            .is_some_and(|c| *c >= 0x20 && *c != b'"' && *c != b'\\')
+                        {
+                            self.pos += 1;
+                        }
+                        let s = std::str::from_utf8(&self.bytes[start..self.pos])
+                            .map_err(|_| "invalid UTF-8 in JSON string")?;
+                        out.push_str(s);
+                    }
+                }
+            }
+            Err("unterminated string".into())
+        }
+        fn hex4(&mut self) -> Result<u16, String> {
+            let slice = self
+                .bytes
+                .get(self.pos..self.pos + 4)
+                .ok_or("incomplete unicode escape")?;
+            if !slice.iter().all(u8::is_ascii_hexdigit) {
+                return Err("invalid unicode escape".into());
+            }
+            let s = std::str::from_utf8(slice).map_err(|_| "invalid unicode escape")?;
+            self.pos += 4;
+            u16::from_str_radix(s, 16).map_err(|_| "invalid unicode escape".into())
+        }
+        fn skip_value(&mut self, depth: usize) -> Result<(), String> {
+            if depth > 64 {
+                return Err("policy JSON nested too deeply".into());
+            }
+            self.ws();
+            match self.peek().ok_or("unexpected end of JSON")? {
+                b'"' => {
+                    self.string()?;
+                    Ok(())
+                }
+                b'{' => {
+                    self.pos += 1;
+                    self.ws();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    loop {
+                        self.string()?;
+                        self.expect(b':')?;
+                        self.skip_value(depth + 1)?;
+                        self.ws();
+                        match self.peek() {
+                            Some(b',') => self.pos += 1,
+                            Some(b'}') => {
+                                self.pos += 1;
+                                return Ok(());
+                            }
+                            _ => return Err("expected ',' or '}'".into()),
+                        }
+                    }
+                }
+                b'[' => {
+                    self.pos += 1;
+                    self.ws();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    loop {
+                        self.skip_value(depth + 1)?;
+                        self.ws();
+                        match self.peek() {
+                            Some(b',') => self.pos += 1,
+                            Some(b']') => {
+                                self.pos += 1;
+                                return Ok(());
+                            }
+                            _ => return Err("expected ',' or ']'".into()),
+                        }
+                    }
+                }
+                b't' => self.literal(b"true"),
+                b'f' => self.literal(b"false"),
+                b'n' => self.literal(b"null"),
+                b'-' | b'0'..=b'9' => {
+                    let _ = self.number_slice()?;
+                    Ok(())
+                }
+                _ => Err("unexpected JSON token".into()),
+            }
+        }
+        fn literal(&mut self, lit: &[u8]) -> Result<(), String> {
+            if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+                self.pos += lit.len();
+                Ok(())
+            } else {
+                Err("invalid JSON literal".into())
+            }
+        }
+        fn number_slice(&mut self) -> Result<&'a str, String> {
+            let start = self.pos;
+            if self.peek() == Some(b'-') {
+                self.pos += 1;
+            }
+            match self.peek() {
+                Some(b'0') => self.pos += 1,
+                Some(b'1'..=b'9') => {
+                    while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                        self.pos += 1;
+                    }
+                }
+                _ => return Err("invalid JSON number".into()),
+            }
+            if self.peek() == Some(b'.') {
+                self.pos += 1;
+                if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    return Err("invalid JSON number".into());
+                }
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+                if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    return Err("invalid JSON number".into());
+                }
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            std::str::from_utf8(&self.bytes[start..self.pos])
+                .map_err(|_| "invalid JSON number".into())
+        }
+    }
+
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mut json = Json {
+        bytes: &bytes,
+        pos: 0,
+    };
+    json.expect(b'{')?;
+    json.ws();
+    let mut timeout_ms: Option<u32> = None;
+    let mut seen: Vec<String> = Vec::new();
+    if json.peek() == Some(b'}') {
+        json.pos += 1;
+    } else {
+        loop {
+            let key = json.string()?;
+            if !ALLOWED.contains(&key.as_str()) {
+                return Err(format!("unknown field '{key}'"));
+            }
+            if seen.contains(&key) {
+                return Err(format!("duplicate field '{key}'"));
+            }
+            seen.push(key.clone());
+            json.expect(b':')?;
+            if key == "timeout_ms" {
+                json.ws();
+                let raw = json
+                    .number_slice()
+                    .map_err(|_| "timeout_ms: expected an integer in 1..=600000".to_string())?;
+                let n: u32 = raw
+                    .parse()
+                    .map_err(|_| "timeout_ms: expected a limit in 1..=600000".to_string())?;
+                if !(1..=600_000).contains(&n) {
+                    return Err("timeout_ms: expected a limit in 1..=600000".into());
+                }
+                timeout_ms = Some(n);
+            } else {
+                json.skip_value(0)?;
+            }
+            json.ws();
+            match json.peek() {
+                Some(b',') => json.pos += 1,
+                Some(b'}') => {
+                    json.pos += 1;
+                    break;
+                }
+                _ => return Err("expected ',' or '}'".into()),
+            }
+        }
+    }
+    json.ws();
+    if json.pos != json.bytes.len() {
+        return Err("trailing characters in policy JSON".into());
+    }
+    Ok(timeout_ms)
+}
+
 pub fn clock(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
     let name = name.to_owned();
     Box::pin(async move {
@@ -277,11 +580,17 @@ pub fn clock(name: &str, args: Vec<Value>, span: Span) -> Job<'static> {
                 if ms < 0 {
                     return outcome(Err("negative duration"), span);
                 }
-                if ms > 10_000 {
-                    return outcome(
-                        Err("duration exceeds 10 seconds; raise timeout_ms in the policy"),
-                        span,
-                    );
+                let limit = u64::from(SLEEP_LIMIT_MS.load(Ordering::Relaxed));
+                if (ms as u64) > limit {
+                    let msg = if limit.is_multiple_of(1000) {
+                        format!(
+                            "duration exceeds {} seconds; raise timeout_ms in the policy",
+                            limit / 1000
+                        )
+                    } else {
+                        format!("duration exceeds {limit} ms; raise timeout_ms in the policy")
+                    };
+                    return outcome(Err(&msg), span);
                 }
                 let until = Instant::now() + Duration::from_millis(ms as u64);
                 poll_fn(|_| {
@@ -832,8 +1141,11 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
 
 /// The error of a channel wait that every task can only wait on (ADR 0136).
 const DEADLOCKED: &str = "deadlock: every task is waiting on a channel or lock";
-/// How long a channel operation may wait without a policy (ADR 0136).
-const CHANNEL_WAIT: Duration = Duration::from_secs(10);
+/// How long a channel or lock wait may block: `timeout_ms` from the policy,
+/// never below 10 seconds (ADR 0136, #325).
+fn channel_wait() -> Duration {
+    Duration::from_millis(u64::from(SLEEP_LIMIT_MS.load(Ordering::Relaxed)))
+}
 
 // Channels of AOT programs (ADR 0181). One thread polls every task, so the
 // lock never waits; it only lets a channel live in a `Value::Handle`.
@@ -931,7 +1243,7 @@ fn channel_of(v: &Value) -> Arc<Channel> {
 /// limit end the wait first; a wait outside `Task.timeout` reports a
 /// deadlock once no task can make progress.
 async fn wait_for<T>(mut attempt: impl FnMut() -> Result<Option<T>, String>) -> Result<T, String> {
-    let limit = Instant::now() + CHANNEL_WAIT;
+    let limit = Instant::now() + channel_wait();
     // Whether this wait was counted as blocked in the previous poll.
     let mut blocked = false;
     poll_fn(|_| {

@@ -37,6 +37,8 @@ mod notebook;
 mod quick_wins_batch1;
 #[path = "quick_wins_batch2.rs"]
 mod quick_wins_batch2;
+#[path = "quick_wins_batch3.rs"]
+mod quick_wins_batch3;
 #[path = "runtime_crypto.rs"]
 mod runtime_crypto;
 #[path = "test_runner.rs"]

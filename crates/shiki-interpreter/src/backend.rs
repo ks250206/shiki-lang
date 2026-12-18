@@ -1084,6 +1084,7 @@ fn stack_trap(site: Span) -> ! {
         // The random grant of the same policy (ADR 0188).
         // The environment grant too (ADR 0209).
         let grant = [
+            (!wasm, "portable::grant_policy();"),
             (files, "host::grant();"),
             (entropy, "entropy::grant();"),
             (environment, "environment::grant();"),

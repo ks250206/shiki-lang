@@ -578,20 +578,25 @@ pub fn qr(a: Matrix) -> Result[QrFactor, String] {
   let mut v: Array[F64] = []
   for _ in 0..<m { v = v.push(0.0) }
   for k in 0..<n {
-    let mut norm2 = 0.0
+    let mut max_abs = 0.0
     for i in k..<m {
-      let val = r[i * n + k]
-      norm2 += val * val
+      let a_ik = r[i * n + k].abs()
+      if a_ik > max_abs { max_abs = a_ik }
     }
-    let norm = norm2.sqrt()
-    if norm > 0.0 {
-      let rk = r[k * n + k]
-      let sign = if rk >= 0.0 { 1.0 } else { -1.0 }
-      let u0 = rk + sign * norm
+    if max_abs > 0.0 {
+      let mut norm2 = 0.0
+      for i in k..<m {
+        let s = r[i * n + k] / max_abs
+        norm2 += s * s
+      }
+      let norm_s = norm2.sqrt()
+      let rk_s = r[k * n + k] / max_abs
+      let sign = if rk_s >= 0.0 { 1.0 } else { -1.0 }
+      let u0_s = rk_s + sign * norm_s
       v[k] = 1.0
       let mut vnorm2 = 1.0
       for i in (k + 1)..<m {
-        let vi = r[i * n + k] / u0
+        let vi = (r[i * n + k] / max_abs) / u0_s
         v[i] = vi
         vnorm2 += vi * vi
       }

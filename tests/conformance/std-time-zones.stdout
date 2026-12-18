@@ -17,7 +17,7 @@
 2023-01-01T23:59:60Z Err("expected YYYY-MM-DDTHH:MM:SS with an optional fraction of 1 to 9 digits and appropriate offset")
 2023-01-01T23:59:59+23:59 Ok(1672531259000)
 2023-01-01T23:59:59+24:00 Err("expected YYYY-MM-DDTHH:MM:SS with an optional fraction of 1 to 9 digits and appropriate offset")
-2023-01-01T23:59:59-00:00 Err("expected YYYY-MM-DDTHH:MM:SS with an optional fraction of 1 to 9 digits and appropriate offset")
+2023-01-01T23:59:59-00:00 Ok(1672617599000)
 2023-01-01t23:59:59z Err("expected YYYY-MM-DDTHH:MM:SS with an optional fraction of 1 to 9 digits and appropriate offset")
 2023-01-01T23:59:59.Z Err("expected YYYY-MM-DDTHH:MM:SS with an optional fraction of 1 to 9 digits and appropriate offset")
 0000-01-01T00:00:00-01:00 Ok(-62167215600000)

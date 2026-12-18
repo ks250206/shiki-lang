@@ -370,7 +370,22 @@ pub fn has_cycle(g: Graph) -> Bool {
 
 pub fn connected_components(g: Graph) -> Array[Array[Int]] {
   let n = g.nodes
-  let adj = g.adjacency
+  let mut adj: Array[Array[Int]] = []
+  for u in 0..<n {
+    let mut row: Array[Int] = []
+    for edge in g.adjacency[u] { row = row.push(edge.0) }
+    adj = adj.push(row)
+  }
+  if g.directed {
+    // Weakly connected components: traverse directed edges in both directions
+    // so results are invariant under vertex relabeling (#379).
+    for u in 0..<n {
+      for edge in g.adjacency[u] {
+        let v = edge.0
+        adj[v] = adj[v].push(u)
+      }
+    }
+  }
   let mut visited: Array[Bool] = []
   for _ in 0..<n { visited = visited.push(false) }
   let mut groups: Array[Array[Int]] = []
@@ -382,8 +397,7 @@ pub fn connected_components(g: Graph) -> Array[Array[Int]] {
       while head < comp.len() {
         let u = comp[head]
         head += 1
-        for edge in adj[u] {
-          let v = edge.0
+        for v in adj[u] {
           if !visited[v] {
             visited[v] = true
             comp = comp.push(v)

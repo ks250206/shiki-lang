@@ -307,7 +307,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --w
        shiki new <directory> [--lib] [--name NAME]
        shiki init [directory] [--lib] [--name NAME]
        shiki add <alias> --path <directory>
-       shiki add <alias> --version <requirement> [--registry DIR]
+       shiki add <alias> [--package <NAME>] --version <requirement> [--registry DIR]
        shiki add <alias> --git <url> [--tag TAG | --rev SHA | --branch NAME | --version REQ] [--subdir PATH]
        shiki remove <alias>
        shiki publish [directory] --registry DIR
@@ -541,7 +541,7 @@ fn command() -> ExitCode {
                 opts.registry = Some(PathBuf::from(path));
             }
             #[cfg(not(target_family = "wasm"))]
-            "--version" | "--git" | "--tag" | "--rev" | "--branch" | "--subdir"
+            "--package" | "--version" | "--git" | "--tag" | "--rev" | "--branch" | "--subdir"
                 if positional.first().is_some_and(|cmd| cmd == "add") =>
             {
                 positional.push(arg)
@@ -926,14 +926,26 @@ fn command() -> ExitCode {
                 };
                 Some(package::scaffold(Path::new(dir), init, library, name))
             }
-            ["add", alias, "--path", dir] if !dir.starts_with('-') => {
-                Some(package::edit(alias, Some(Path::new(dir)), None, &opts))
+            ["add", alias, "--path", dir] if !dir.starts_with('-') => Some(package::edit(
+                alias,
+                Some(Path::new(dir)),
+                None,
+                None,
+                &opts,
+            )),
+            ["add", alias, "--version", req] => {
+                Some(package::edit(alias, None, Some(req), None, &opts))
             }
-            ["add", alias, "--version", req] => Some(package::edit(alias, None, Some(req), &opts)),
+            ["add", alias, "--package", pkg, "--version", req]
+            | ["add", alias, "--version", req, "--package", pkg]
+                if !pkg.starts_with('-') =>
+            {
+                Some(package::edit(alias, None, Some(req), Some(pkg), &opts))
+            }
             ["add", alias, rest @ ..] if !alias.starts_with('-') => {
                 parse_add_git(rest).map(|spec| package::add_git(alias, &spec, &opts))
             }
-            ["remove", alias] => Some(package::edit(alias, None, None, &opts)),
+            ["remove", alias] => Some(package::edit(alias, None, None, None, &opts)),
             ["mirror", base, name, version, key] => {
                 Some(package::mirror(base, name, version, key, &opts))
             }
@@ -1871,6 +1883,7 @@ const OPTIONS: &[&str] = &[
     "--version",
     "--lib",
     "--name",
+    "--package",
     "--path",
     "--git",
     "--tag",

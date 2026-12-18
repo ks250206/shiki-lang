@@ -79,15 +79,14 @@ fn datetime(s: &str, instant: bool) -> Data<()> {
         return Ok(());
     }
     if instant
-        && (tail == "Z"
+        && (matches!(tail, "Z" | "z")
             || (tail.len() == 6
                 && tail.starts_with(['+', '-'])
                 && &tail[3..4] == ":"
                 && tail[1..3].bytes().all(|b| b.is_ascii_digit())
                 && tail[4..6].bytes().all(|b| b.is_ascii_digit())
                 && &tail[1..3] < "24"
-                && &tail[4..6] < "60"
-                && tail != "-00:00"))
+                && &tail[4..6] < "60"))
     {
         return Ok(());
     }
@@ -199,7 +198,7 @@ fn run(name: &str, a: &[V], span: Span) -> Data<V> {
             // A valid civil date and time whose instant jiff cannot hold
             // (such as 9999-12-31T23:59:59Z) is a range error, not a syntax
             // error with the library's internal wording.
-            let civil = s.len() - if s.ends_with('Z') { 1 } else { 6 };
+            let civil = s.len() - if s.ends_with(['Z', 'z']) { 1 } else { 6 };
             s[..civil].parse::<DateTime>().map_err(err)?;
             let ts = s.parse::<Timestamp>().map_err(|_| text_out_of_range())?;
             Ok(int(instant_millis(ts)?))
@@ -226,6 +225,7 @@ fn run(name: &str, a: &[V], span: Span) -> Data<V> {
             if s.len() > 1024 {
                 return Err("date and time text longer than 1024 bytes".into());
             }
+            let zone = cached_zone(text(&a[2]))?;
             let tm = jiff::fmt::strtime::parse(pattern, s).map_err(err)?;
             if tm.timestamp().is_some() || tm.offset().is_some() {
                 let ts = tm.to_timestamp().map_err(|e| {
@@ -241,7 +241,7 @@ fn run(name: &str, a: &[V], span: Span) -> Data<V> {
             if !(0..=9999).contains(&dt.year()) {
                 return Err(text_out_of_range());
             }
-            ambiguous_instants(dt, &cached_zone(text(&a[2]))?, span)
+            ambiguous_instants(dt, &zone, span)
         }
         "Calendar.format" | "Calendar.format_millis" => {
             let fixed = name == "Calendar.format_millis";

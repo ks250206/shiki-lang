@@ -99,7 +99,8 @@ pub fn parent(path: String) -> Option[String] {
   if parts.len() <= 1 {
     return Some("")
   }
-  let prefix = parts.slice(0, parts.len() - 1).unwrap_or([]).join("/")
+  let raw_prefix = parts.slice(0, parts.len() - 1).unwrap_or([]).join("/")
+  let prefix = if raw_prefix.is_empty() { "" } else { trim_trailing_slashes(raw_prefix) }
   if prefix.is_empty() && is_absolute(trimmed) {
     Some("/")
   } else {
@@ -150,8 +151,11 @@ pub fn with_file_name(path: String, name: String) -> Result[String, String] {
   if name.is_empty() || name.contains("/") {
     return Err("invalid file name")
   }
+  if file_name(path).is_none() {
+    return Err("path has no file name")
+  }
   match parent(path) {
-    None => Ok(name),
+    None => Err("path has no file name"),
     Some(dir) => Ok(if dir.is_empty() { name } else { join(dir, name) }),
   }
 }
@@ -193,6 +197,9 @@ pub fn relative_to(path: String, base: String) -> Result[String, String] {
   let mut common = 0
   while common < pc.len() && common < bc.len() && pc[common] == bc[common] {
     common += 1
+  }
+  if common < bc.len() && bc[common] == ".." {
+    return Err("cannot compute relative path from base containing '..'")
   }
   let ups = (common..<bc.len()).map(fn(idx: Int) { ".." }).collect()
   let tail = pc.slice(common, pc.len()).unwrap_or([])
@@ -259,6 +266,7 @@ fn match_parts(pats: Array[String], segs: Array[String]) -> Bool {
 }
 
 pub fn matches_glob(pattern: String, path: String) -> Bool {
+  if is_absolute(pattern) != is_absolute(path) { return false }
   let pats = components(pattern)
   let segs = components(normalize(path))
   match_parts(pats, segs)

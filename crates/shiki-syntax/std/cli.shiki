@@ -1,5 +1,7 @@
 module std.cli
 
+import std.text.{display_width, pad_display_end}
+
 pub struct ParsedFlags {
   pub flags: Array[String],
   pub options: Array[(String, String)],
@@ -108,13 +110,14 @@ pub fn format_table(headers: Array[String], rows: Array[Array[String]]) -> Resul
   let cols = headers.len()
   let mut widths: Array[Int] = []
   for h in headers {
-    widths = widths.push(h.len())
+    widths = widths.push(display_width(h))
   }
   for row in rows {
     if row.len() != cols { return Err("row column count does not match headers") }
     for j in 0..<cols {
-      if row[j].len() > widths[j] {
-        widths[j] = row[j].len()
+      let w = display_width(row[j])
+      if w > widths[j] {
+        widths[j] = w
       }
     }
   }
@@ -122,7 +125,7 @@ pub fn format_table(headers: Array[String], rows: Array[Array[String]]) -> Resul
   let mut header_cells: Array[String] = []
   let mut sep_cells: Array[String] = []
   for j in 0..<cols {
-    header_cells = header_cells.push(headers[j].pad_end(widths[j], " "))
+    header_cells = header_cells.push(pad_display_end(headers[j], widths[j], " "))
     sep_cells = sep_cells.push("-".repeat(widths[j]))
   }
   lines = lines.push(header_cells.join(" | "))
@@ -130,7 +133,7 @@ pub fn format_table(headers: Array[String], rows: Array[Array[String]]) -> Resul
   for row in rows {
     let mut cells: Array[String] = []
     for j in 0..<cols {
-      cells = cells.push(row[j].pad_end(widths[j], " "))
+      cells = cells.push(pad_display_end(row[j], widths[j], " "))
     }
     lines = lines.push(cells.join(" | "))
   }

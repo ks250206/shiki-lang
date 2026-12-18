@@ -116,6 +116,8 @@ mod queues;
 mod quick_wins_batch1;
 #[path = "quick_wins_batch2.rs"]
 mod quick_wins_batch2;
+#[path = "quick_wins_batch3.rs"]
+mod quick_wins_batch3;
 #[path = "random.rs"]
 mod random;
 #[path = "runtime_library.rs"]

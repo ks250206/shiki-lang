@@ -512,6 +512,7 @@ pub fn native_policy(path: &str, target: &str) -> Result<(), String> {
             "file_limit",
             "random",
             "environment",
+            "timeout_ms",
         ]
     };
     let what = if Path::new(path).is_file() {
@@ -528,7 +529,7 @@ pub fn native_policy(path: &str, target: &str) -> Result<(), String> {
             "invalid policy: WASM programs take only random, not {key}"
         )),
         Some(key) => Err(format!(
-            "invalid policy: native programs take only files, read_root, create_root, modify_root, file_limit, random and environment, not {key}"
+            "invalid policy: native programs take only files, read_root, create_root, modify_root, file_limit, random, environment and timeout_ms, not {key}"
         )),
         None => Ok(()),
     }

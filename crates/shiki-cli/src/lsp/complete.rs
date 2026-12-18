@@ -34,6 +34,52 @@ fn chain_start(words: &[Token], text: &str, dot: usize) -> Option<usize> {
                 _ => break,
             }
         }
+        if t == "}" {
+            let mut depth = 0i32;
+            loop {
+                match words[i].text(text) {
+                    "}" => depth += 1,
+                    "{" => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    break;
+                }
+                i = i.checked_sub(1)?;
+            }
+            // A struct literal `Type { ... }.`, `mod.Type { ... }.`, or
+            // `Type[Arg] { ... }.` starts at the type receiver before `{`.
+            let Some(mut p) = i.checked_sub(1) else {
+                break;
+            };
+            if words[p].text(text) == "]" {
+                let mut bdepth = 0i32;
+                loop {
+                    match words[p].text(text) {
+                        "]" => bdepth += 1,
+                        "[" => bdepth -= 1,
+                        _ => {}
+                    }
+                    if bdepth == 0 {
+                        break;
+                    }
+                    let Some(prev) = p.checked_sub(1) else {
+                        break;
+                    };
+                    p = prev;
+                }
+                let Some(prev) = p.checked_sub(1) else {
+                    break;
+                };
+                p = prev;
+            }
+            let w = words[p];
+            if w.kind == Kind::Ident && w.text(text).starts_with(|c: char| c.is_ascii_uppercase()) {
+                i = p;
+                continue;
+            }
+            break;
+        }
         if t == "?" {
             i = i.checked_sub(1)?;
             continue;

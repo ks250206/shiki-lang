@@ -503,6 +503,9 @@ pub fn minimize_nd(f: fn(Array[F64]) -> F64, initial: Array[F64], tolerance: F64
       return Err("invalid coordinate")
     }
   }
+  let mut has_prev = false
+  let mut prev_x = x
+  let mut prev_g = x
   for iteration in 0..<(steps + 1) {
     let loss = number(f(x))?
     let g = x.grad(f)?
@@ -524,17 +527,62 @@ pub fn minimize_nd(f: fn(Array[F64]) -> F64, initial: Array[F64], tolerance: F64
     }
     if iteration == steps { break }
     let mut step = 1.0
+    if has_prev {
+      let mut s_scale = 0.0
+      let mut y_scale = 0.0
+      for i in 0..<x.len() {
+        let ds = (x[i] - prev_x[i]).abs()
+        let dy = (g[i] - prev_g[i]).abs()
+        if ds > s_scale { s_scale = ds }
+        if dy > y_scale { y_scale = dy }
+      }
+      if s_scale > 0.0 && y_scale > 0.0 && s_scale.is_finite() && y_scale.is_finite() {
+        let mut ss = 0.0
+        let mut sy = 0.0
+        for i in 0..<x.len() {
+          let ds_s = (x[i] - prev_x[i]) / s_scale
+          let dy_s = (g[i] - prev_g[i]) / y_scale
+          ss += ds_s * ds_s
+          sy += ds_s * dy_s
+        }
+        if sy > 0.0 && ss.is_finite() && sy.is_finite() {
+          let bb = (ss / sy) * (s_scale / y_scale)
+          if bb.is_finite() && bb > 0.0 {
+            step = bb
+          }
+        }
+      }
+    }
     let mut accepted = false
-    for trial in 0..<64 {
+    for _ in 0..<1100 {
       let mut candidate = x
-      for i in 0..<x.len() { candidate[i] = number(x[i] - step * g[i])? }
-      let value = f(candidate)
-      if value.is_finite() && value < loss && value <= loss - 0.0001 * step * scaled * scale * scale {
-        x = candidate
-        accepted = true
-        break
+      let mut ok = true
+      let mut moved = false
+      let alpha = step * scale
+      for i in 0..<x.len() {
+        let next = x[i] - alpha * (g[i] / scale)
+        if !next.is_finite() {
+          ok = false
+          break
+        }
+        if next != x[i] { moved = true }
+        candidate[i] = next
+      }
+      if ok {
+        if !moved { break }
+        let value = f(candidate)
+        let decrease = (0.0001 * alpha) * (scaled * scale)
+        if value.is_finite() && decrease.is_finite() && value < loss && value <= loss - decrease {
+          prev_x = x
+          prev_g = g
+          has_prev = true
+          x = candidate
+          accepted = true
+          break
+        }
       }
       step *= 0.5
+      if step == 0.0 { break }
     }
     if !accepted {
       return Err("line search stalled")
