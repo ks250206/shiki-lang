@@ -4,6 +4,7 @@ use crate::{Lines, pipeline};
 use shiki_interpreter::native_codegen::{self, Error, Frame};
 
 const RUNTIME: &str = include_str!("dev_runtime.c");
+// Workspace-internal C runtime shared with JIT; formalized into `shiki-rt` in #488.
 const VALUES: &str = include_str!("../../../shiki-interpreter/src/native_codegen/values.c");
 
 // Native-endian words and byte offsets, no pointer relocations. Store the
@@ -174,4 +175,121 @@ pub fn build(
         println!("{}", path.display());
     }
     Ok(())
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_runtime_reports_frame_oom_as_b002() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let sources = vec![("式.shiki".into(), "fn main() {}".into())];
+        let frames = vec![Frame {
+            function: shiki_interpreter::ir::FnId(0),
+            name: "main".into(),
+            span: Span {
+                file: 0,
+                start: 3,
+                end: 7,
+            },
+        }];
+        let mut raw = table(&sources, &frames, &[]).unwrap();
+        while !raw.len().is_multiple_of(4) {
+            raw.push(0);
+        }
+        let words = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| format!("{}u", u32::from_ne_bytes(*c)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let stub = dir.join("stub.c");
+        fs::write(
+            &stub,
+            format!(
+                r#"#include <stdint.h>
+#include <stddef.h>
+typedef uint32_t U;
+typedef struct {{ U file, start, end; }} Span;
+typedef struct {{ U code; Span span; const char *message; size_t len; U frame; }} Trap;
+typedef struct {{
+    U depth;
+    const U *cancel;
+    U frame;
+    Trap trap;
+    const void *callbacks;
+    void *user;
+}} Context;
+typedef struct {{
+    int64_t imm;
+    Span span;
+    U dst, n;
+}} Site;
+extern U shiki_rt_enter(Context *, U);
+extern void shiki_rt_leave(Context *, U);
+extern void *shiki_rt_frame(Context *, void *, const Site *, void *, const Site *);
+const U shiki_program_frames[] = {{ {words} }};
+U shiki_abi_version(void) {{ return {ABI_VERSION}u; }}
+U shiki_program_main(Context *ctx, int64_t *out) {{
+    static const Site params = {{ -1, {{ 0, 3, 7 }}, 0, 0 }};
+    U prev = ctx->frame;
+    (void)out;
+    if (shiki_rt_enter(ctx, 0)) return 1;
+    if (!shiki_rt_frame(ctx, NULL, NULL, ctx->user, &params)) {{
+        shiki_rt_leave(ctx, prev);
+        return 1;
+    }}
+    shiki_rt_leave(ctx, prev);
+    return 0;
+}}
+"#
+            ),
+        )
+        .unwrap();
+        let cc = std::env::var_os("CC")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| if cfg!(windows) { "clang" } else { "cc" }.into());
+        let rt = runtime(dir, &cc).unwrap();
+        let exe = dir.join("oom.exe");
+        driver(
+            Command::new(&cc)
+                .arg("-std=c99")
+                .arg(&stub)
+                .arg(&rt)
+                .arg("-o")
+                .arg(&exe),
+        )
+        .unwrap();
+
+        let text = Command::new(&exe)
+            .env("SHIKI_NATIVE_COUNTS", "1")
+            .env("SHIKI_BACKTRACE", "0")
+            .env_remove("SHIKI_DIAGNOSTIC_FORMAT")
+            .output()
+            .unwrap();
+        assert_eq!(text.status.code(), Some(1));
+        assert_eq!(
+            String::from_utf8_lossy(&text.stderr),
+            "alloc_count=0 free_count=0\n式.shiki:1:4: error[SHK-B002]: allocation failed\n"
+        );
+
+        let json_out = Command::new(&exe)
+            .arg("--format=json")
+            .env("SHIKI_NATIVE_COUNTS", "1")
+            .env("SHIKI_BACKTRACE", "full")
+            .output()
+            .unwrap();
+        assert_eq!(json_out.status.code(), Some(1));
+        let stderr = String::from_utf8(json_out.stderr).unwrap();
+        let (counts_line, diag_line) = stderr.split_once('\n').unwrap();
+        assert_eq!(counts_line, "alloc_count=0 free_count=0");
+        let parsed: serde_json::Value = serde_json::from_str(diag_line.trim()).unwrap();
+        assert_eq!(parsed["code"], "SHK-B002");
+        assert_eq!(parsed["message"], "allocation failed");
+        assert_eq!(parsed["span"]["startByte"], 3);
+        assert_eq!(parsed["span"]["endByte"], 7);
+    }
 }

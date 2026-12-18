@@ -299,7 +299,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     let params: Vec<_> = f.blocks[0].params.iter().map(|d| d.id).collect();
     let spec = body.site(f.signature.item.span, 0, size as i64, &params, &[])?;
     let local = body
-        .helper("shiki_rt_frame", &[parent, call, counts, spec])
+        .helper("shiki_rt_frame", &[ctx, parent, call, counts, spec])
         .unwrap();
     let oom = body.b.create_block();
     body.b.ins().brif(local, blocks[0], &[], oom, &[]);

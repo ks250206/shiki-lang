@@ -281,7 +281,7 @@ pub const SYMBOLS: &[Symbol] = &[
     },
     Symbol {
         name: "shiki_rt_frame",
-        args: &[Ptr, Ptr, Ptr, Ptr],
+        args: &[Ptr, Ptr, Ptr, Ptr, Ptr],
         result: Some(Ptr),
     },
     Symbol {

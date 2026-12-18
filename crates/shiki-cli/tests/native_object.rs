@@ -278,6 +278,7 @@ fn phase_1c_diagnostics_and_release_counts() {
             };
             let reference = run("interpreter");
             let mut counts = vec![];
+            let mut stderrs = vec![];
             for target in ["jit", "object"] {
                 let actual = run(target);
                 assert_eq!(
@@ -302,10 +303,12 @@ fn phase_1c_diagnostics_and_release_counts() {
                     reference.stderr,
                     "{path:?} {target} json={json}"
                 );
+                stderrs.push(stderr);
             }
             assert_eq!(counts.len(), 2, "{path:?}");
             assert_eq!(counts[0], counts[1], "{path:?}");
             assert!(counts[0] > 0);
+            assert_eq!(stderrs[0], stderrs[1], "{path:?} json={json}");
         }
     }
 }

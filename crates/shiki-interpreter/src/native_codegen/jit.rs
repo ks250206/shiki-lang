@@ -109,7 +109,6 @@ pub fn compile_verified(verified: &ir::Verified<'_>) -> Result<Jit, Rejection> {
         builder.symbol(*name, address);
     }
     unsafe extern "C" {
-        fn shiki_rt_frame();
         fn shiki_rt_finish();
         fn shiki_rt_word();
         fn shiki_rt_value();
@@ -466,5 +465,80 @@ extern "C" fn shiki_jit_write(ctx: &mut RtContext, bytes: *const u8, len: usize)
         out.extend_from_slice(bytes);
     } else {
         let _ = std::io::stdout().lock().write_all(bytes);
+    }
+}
+
+unsafe extern "C" {
+    fn shiki_rt_frame(
+        ctx: *mut RtContext,
+        parent: *mut (),
+        call: *const (),
+        counts: *mut Counts,
+        params: *const (),
+    ) -> *mut ();
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use crate::native_abi::RtSpan;
+
+    #[repr(C)]
+    struct Site {
+        imm: i64,
+        span: RtSpan,
+        dst: u32,
+        n: u32,
+    }
+
+    #[test]
+    fn frame_oom_reports_b002() {
+        let span = Span {
+            file: 0,
+            start: 3,
+            end: 7,
+        };
+        let frames = [Frame {
+            function: FnId(0),
+            name: "main".into(),
+            span,
+        }];
+        let mut rt = Runtime {
+            frames: &frames,
+            output: None,
+            callers: vec![],
+            error: None,
+            deadline: None,
+            ticks: 0,
+        };
+        let mut ctx: RtContext = unsafe { std::mem::zeroed() };
+        ctx.depth = 1;
+        ctx.frame = 0;
+        ctx.user = std::ptr::from_mut(&mut rt).cast();
+        let mut counts = Counts::default();
+        let params = Site {
+            imm: -1,
+            span: RtSpan {
+                file: 0,
+                start: 3,
+                end: 7,
+            },
+            dst: 0,
+            n: 0,
+        };
+        let ptr = unsafe {
+            shiki_rt_frame(
+                &mut ctx,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut counts,
+                std::ptr::from_ref(&params).cast(),
+            )
+        };
+        assert!(ptr.is_null());
+        let d = rt.error.expect("expected OOM diagnostic");
+        assert_eq!(d.code, "SHK-B002");
+        assert_eq!(d.message, "allocation failed");
+        assert_eq!(d.span, span);
     }
 }

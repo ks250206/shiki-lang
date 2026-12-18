@@ -1,5 +1,6 @@
 // Shared C99 value primitives. CLIF owns control flow and selects the
 // live registers on each edge. No process-global JIT state.
+#include <assert.h>
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -295,14 +296,16 @@ static int show(Sink *file, Slot root) {
   return 1;
 }
 
-Frame *shiki_rt_frame(Frame *parent, const Site *call, Counts *counts,
-                      const Site *params) {
+Frame *shiki_rt_frame(Context *ctx, Frame *parent, const Site *call,
+                      Counts *counts, const Site *params) {
   size_t n = (size_t)params->imm;
-  if (n > (SIZE_MAX - sizeof(Frame)) / sizeof(Slot))
+  Frame *f = n <= (SIZE_MAX - sizeof(Frame)) / sizeof(Slot)
+                 ? calloc(1, sizeof(Frame) + n * sizeof(Slot))
+                 : NULL;
+  if (!f) {
+    report(ctx, params, 7, "allocation failed");
     return NULL;
-  Frame *f = calloc(1, sizeof(Frame) + n * sizeof(Slot));
-  if (!f)
-    return NULL;
+  }
   f->counts = counts;
   f->n = n;
   for (U i = 0; i < params->n; i++) {
@@ -359,6 +362,9 @@ int64_t shiki_rt_word(Frame *f, U id, U method) {
 
 U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   Slot *r = f->slots, *out = &r[s->dst];
+  // Value operations (op < 30) write to an unowned SSA destination slot;
+  // explicit trap operations (op >= 30) pass dst = 0 without touching *out.
+  assert(op >= 30 || !out->owner);
   const char *data = (const char *)(s->ids + s->n);
   Slot zero = {0}, a = s->n ? r[s->ids[0]] : zero,
        b = s->n > 1 ? r[s->ids[1]] : zero, c = s->n > 2 ? r[s->ids[2]] : zero;
