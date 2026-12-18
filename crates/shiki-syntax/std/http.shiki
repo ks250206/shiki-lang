@@ -348,12 +348,12 @@ pub fn path_params(pattern: String, req: Request) -> Result[Option[Array[(String
   for i in 0..<keys.len() {
     let key = keys[i]
     let raw_val = values.get(i).unwrap_or("")
-    let value = if raw_val.contains("%") { WebFormat.decode(raw_val)? } else { raw_val }
     if key.starts_with("{") && key.ends_with("}") {
+      let value = if raw_val.contains("%") { WebFormat.decode(raw_val)? } else { raw_val }
       let name = key.substring(1, key.len() - 1).unwrap_or("")
       if value.is_empty() { matched = false }
       fields = fields.push((name, value))
-    } else if key != value {
+    } else if key != raw_val {
       matched = false
     }
   }
@@ -533,8 +533,13 @@ pub fn cookies(req: Request) -> Result[Array[(String, String)], String] {
   for field in header_values(req.headers, "cookie") {
     size += field.byte_len()
     if size > 8192 { return Err("cookie headers too large") }
-    for part in field.split(";") {
-      let trimmed = part.trim()
+    let parts = field.split(";")
+    for i in 0..<parts.len() {
+      let trimmed = parts[i].trim()
+      // Allow a trailing semicolon (`Cookie: a=1; `), but reject empty interior segments (#343).
+      if trimmed.is_empty() && i == parts.len() - 1 && i > 0 {
+        continue
+      }
       match trimmed.split_once("=") {
         None => return Err("invalid cookie header"),
         Some(pair) => {
@@ -572,6 +577,9 @@ pub fn set_cookie_with(response: Response, name: String, value: String, opts: Co
   }
   if opts.same_site != "Lax" && opts.same_site != "Strict" && opts.same_site != "None" {
     return Err("invalid SameSite attribute")
+  }
+  if opts.same_site == "None" && !opts.secure {
+    return Err("SameSite=None requires Secure")
   }
   let pair = WebFormat.cookie(name, value)?
   let mut header = pair + "; Path=" + opts.path + "; SameSite=" + opts.same_site

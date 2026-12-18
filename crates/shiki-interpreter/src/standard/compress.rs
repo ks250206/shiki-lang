@@ -4,7 +4,7 @@ use super::{BYTE_LIMIT, Data, array, bytes};
 use crate::value::Value as V;
 use flate2::{
     Compression,
-    read::{DeflateDecoder, GzDecoder, ZlibDecoder},
+    read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder},
     write::{DeflateEncoder, GzEncoder, ZlibEncoder},
 };
 use shiki_syntax::{Fallible, Span};
@@ -49,7 +49,12 @@ fn run(name: &str, a: &[V]) -> Data<V> {
         }
         "Compress.gzip_decompress" => {
             let limit = check_limit(a[1].integer())?;
-            bounded_read(GzDecoder::new(input.as_slice()), decomp_hint, limit)?
+            if input.is_empty() {
+                return Err("invalid compressed data".into());
+            }
+            // RFC 1952 multi-member gzip: decodes every concatenated member
+            // and fails on trailing non-gzip garbage bytes (#353).
+            bounded_read(MultiGzDecoder::new(input.as_slice()), decomp_hint, limit)?
         }
         "Compress.zlib_compress" => {
             let mut enc = ZlibEncoder::new(Vec::with_capacity(comp_cap), Compression::default());

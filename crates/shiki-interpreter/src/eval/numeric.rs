@@ -855,11 +855,46 @@ fn execute_ops_from(
                 }
                 w[d] = x as i64 as u64;
             }
-            AddF64(d, x, y) => w[d] = (f(w[x]) + f(w[y])).to_bits(),
-            SubF64(d, x, y) => w[d] = (f(w[x]) - f(w[y])).to_bits(),
-            MulF64(d, x, y) => w[d] = (f(w[x]) * f(w[y])).to_bits(),
-            DivF64(d, x, y) => w[d] = (f(w[x]) / f(w[y])).to_bits(),
-            RemF64(d, x, y) => w[d] = (f(w[x]) % f(w[y])).to_bits(),
+            AddF64(d, x, y) => {
+                let r = f(w[x]) + f(w[y]);
+                w[d] = if r.is_nan() {
+                    0x7ff8_0000_0000_0000
+                } else {
+                    r.to_bits()
+                };
+            }
+            SubF64(d, x, y) => {
+                let r = f(w[x]) - f(w[y]);
+                w[d] = if r.is_nan() {
+                    0x7ff8_0000_0000_0000
+                } else {
+                    r.to_bits()
+                };
+            }
+            MulF64(d, x, y) => {
+                let r = f(w[x]) * f(w[y]);
+                w[d] = if r.is_nan() {
+                    0x7ff8_0000_0000_0000
+                } else {
+                    r.to_bits()
+                };
+            }
+            DivF64(d, x, y) => {
+                let r = f(w[x]) / f(w[y]);
+                w[d] = if r.is_nan() {
+                    0x7ff8_0000_0000_0000
+                } else {
+                    r.to_bits()
+                };
+            }
+            RemF64(d, x, y) => {
+                let r = f(w[x]) % f(w[y]);
+                w[d] = if r.is_nan() {
+                    0x7ff8_0000_0000_0000
+                } else {
+                    r.to_bits()
+                };
+            }
             MinF64(d, x, y) => {
                 let (a, b) = (f(w[x]), f(w[y]));
                 w[d] = (if a.is_nan() || b < a { b } else { a }).to_bits();
@@ -874,7 +909,7 @@ fn execute_ops_from(
             GeF64(d, x, y) => w[d] = u64::from(f(w[x]) >= f(w[y])),
             EqF64(d, x, y) => w[d] = u64::from(f(w[x]) == f(w[y])),
             NeF64(d, x, y) => w[d] = u64::from(f(w[x]) != f(w[y])),
-            NegF64(d, x) => w[d] = (-f(w[x])).to_bits(),
+            NegF64(d, x) => w[d] = w[x] ^ (1u64 << 63),
             AbsF64(d, x) => w[d] = f(w[x]).abs().to_bits(),
             SqrtF64(d, x) => w[d] = f(w[x]).sqrt().to_bits(),
             SinF64(d, x) => w[d] = crate::fmath::sin(f(w[x])).to_bits(),

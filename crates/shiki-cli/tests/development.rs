@@ -21,7 +21,7 @@ fn value(out: Output) -> Value {
 const PROGRAM: &str = "/// Increase by one.\nfn add(x: Int) -> Int\n  requires x < Int.MAX\n  ensures result > x\n{\n  x + 1\n}\n\nfn main() effects { Console } {\n  let n = 41\n  println(add(n))\n}\n";
 
 #[test]
-fn lint_keeps_reasons_and_only_fixes_formatting() {
+fn lint_keeps_reasons_and_applies_fixes() {
     let dir = tempdir().unwrap();
     let d = dir.path();
     // pub: a private function that nothing calls is SHK-W006 (ADR 0132).
@@ -30,17 +30,24 @@ fn lint_keeps_reasons_and_only_fixes_formatting() {
     let warnings = value(cli(d, &args, 1));
     assert_eq!(warnings["diagnostics"][0]["message"], "unused parameter y");
     assert_eq!(warnings["diagnostics"][1]["code"], "SHK-W002");
-    let fixed = value(cli(d, &["lint", "a.shiki", "--fix", "--format=json"], 1));
-    assert_eq!(fixed["diagnostics"].as_array().unwrap().len(), 1);
+    // #405: --fix applies both Finding.fix (SHK-W001) and formatting (SHK-W002).
+    let fixed = value(cli(d, &["lint", "a.shiki", "--fix", "--format=json"], 0));
+    assert_eq!(fixed["diagnostics"].as_array().unwrap().len(), 0);
     let src = fs::read_to_string(d.join("a.shiki")).unwrap();
+    assert!(src.contains("_y: Int"), "{src}");
+    let unfixed = "pub fn f(x: Int, y: Int) -> Int {\n  x\n}\n";
     fs::write(
         d.join("a.shiki"),
-        format!("// shiki-allow SHK-W001 needed for ABI\n{src}"),
+        format!("// shiki-allow SHK-W001 needed for ABI\n{unfixed}"),
     )
     .unwrap();
     let res = value(cli(d, &args, 0));
     assert_eq!(res["suppressed"][0]["reason"], "needed for ABI");
-    fs::write(d.join("a.shiki"), format!("// shiki-allow SHK-W001\n{src}")).unwrap();
+    fs::write(
+        d.join("a.shiki"),
+        format!("// shiki-allow SHK-W001\n{unfixed}"),
+    )
+    .unwrap();
     cli(d, &args, 1);
     fs::write(d.join("a.shiki"), "fn bad()->Int{true}").unwrap();
     cli(d, &["lint", "a.shiki", "--fix"], 1);

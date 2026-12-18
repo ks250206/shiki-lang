@@ -1150,6 +1150,9 @@ impl Direct<'_> {
             Unary(op, x) if op == "-" && ty == &Ty::Int => {
                 format!("integer(({}).checked_neg(), {at})", self.expr(x)?)
             }
+            Unary(op, x) if op == "-" && ty == &Ty::F64 => {
+                format!("f64::from_bits(({}).to_bits()^(1u64<<63))", self.expr(x)?)
+            }
             Unary(op, x) if matches!(op.as_str(), "-" | "!") => {
                 format!("({op}({}))", self.expr(x)?)
             }
@@ -2759,8 +2762,12 @@ fn binary(ty: &Ty, op: &str, a: &str, b: &str, span: Span) -> Option<String> {
     }
     match (ty, op) {
         (Ty::String, "+") => Some(format!("(({a}) + &({b}))")),
-        (Ty::Bool, "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||")
-        | (Ty::F64, "+" | "-" | "*" | "/" | "%") => Some(format!("(({a}) {op} ({b}))")),
+        (Ty::Bool, "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") => {
+            Some(format!("(({a}) {op} ({b}))"))
+        }
+        (Ty::F64, "+" | "-" | "*" | "/" | "%") => Some(format!(
+            "({{let r=({a}) {op} ({b});if r.is_nan(){{f64::from_bits(0x7ff8_0000_0000_0000)}}else{{r}}}})"
+        )),
         _ => None,
     }
 }

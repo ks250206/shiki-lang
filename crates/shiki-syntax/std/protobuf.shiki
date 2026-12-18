@@ -35,6 +35,7 @@ pub struct FieldDef {
 pub struct MessageDef {
   pub name: String,
   pub fields: Array[FieldDef],
+  pub oneofs: Array[(String, Array[Int])] = [],
 }
 
 pub struct EnumDef {
@@ -62,6 +63,9 @@ pub enum Value {
 
 fn max_fields() -> Int { 65536 }
 fn max_number() -> Int { 536870911 }
+fn valid_field_number(n: Int) -> Bool {
+  n >= 1 && n <= max_number() && !(n >= 19000 && n <= 19999)
+}
 
 // ----- varints and zigzag
 
@@ -158,7 +162,12 @@ pub fn encode_fields(fields: Array[Field]) -> Result[Array[Int], String] {
     match f.wire {
       Varint(v) => { out = out.extend(varint_bytes(f.number << 3)).extend(varint_bytes(v)) },
       Fixed64(v) => { out = out.extend(varint_bytes((f.number << 3) | 1)).extend(le(v, 8)) },
-      Len(b) => { out = out.extend(varint_bytes((f.number << 3) | 2)).extend(varint_bytes(b.len())).extend(b) },
+      Len(b) => {
+        for byte in b {
+          if byte < 0 || byte > 255 { return Err("byte outside 0..255") }
+        }
+        out = out.extend(varint_bytes((f.number << 3) | 2)).extend(varint_bytes(b.len())).extend(b)
+      },
       Fixed32(v) => { out = out.extend(varint_bytes((f.number << 3) | 5)).extend(le(v, 4)) },
     }
     if out.len() > 524288 { return Err("protobuf message exceeds 512 KiB") }
@@ -248,7 +257,7 @@ fn packable(k: FieldType) -> Bool {
 
 impl Schema {
   pub fn with_message(self: Self, name: String, fields: Array[FieldDef]) -> Self {
-    Schema { syntax: self.syntax, package: self.package, messages: self.messages.push(MessageDef { name: name, fields: fields }), enums: self.enums }
+    Schema { syntax: self.syntax, package: self.package, messages: self.messages.push(MessageDef { name: name, fields: fields, oneofs: [] }), enums: self.enums }
   }
 
   pub fn with_enum(self: Self, name: String, values: Array[(String, Int)]) -> Self {
@@ -333,17 +342,59 @@ fn unpack(k: FieldType, data: Array[Int], name: String) -> Result[Array[Value], 
   Ok(out)
 }
 
+// Compute oneof winners in a single O(|wire| + |oneof_fields|) pass (#342).
+// Returns (field_number -> group, group -> (winning_field_number, merge_start_idx)).
+fn oneof_winners(def: MessageDef, wire: Array[Field]) -> (Map[Int, String], Map[String, (Int, Int)]) {
+  let mut field_group: Map[Int, String] = Map.new()
+  for pair in def.oneofs {
+    for num in pair.1 {
+      field_group = field_group.insert(num, pair.0)
+    }
+  }
+  let mut winners: Map[String, (Int, Int)] = Map.new()
+  if field_group.is_empty() { return (field_group, winners) }
+  for idx in 0..<wire.len() {
+    let num = wire[idx].number
+    match field_group.get(num) {
+      Some(group) => {
+        let same = match winners.get(group) {
+          Some((prev_num, _)) => prev_num == num,
+          None => false,
+        }
+        if !same {
+          winners = winners.insert(group, (num, idx))
+        }
+      }
+      None => (),
+    }
+  }
+  (field_group, winners)
+}
+
 fn decode_def(s: Schema, def: MessageDef, data: Array[Int], depth: Int) -> Result[Value, String] {
   if depth > 64 { return Err("protobuf nesting limit exceeded") }
   let wire = decode_fields(data)?
+  let (field_group, winners) = oneof_winners(def, wire)
   let mut values: Array[(String, Value)] = []
   for f in def.fields {
+    let mut start_idx = 0
+    match field_group.get(f.number) {
+      Some(group) => match winners.get(group) {
+        Some((winner, since)) => {
+          if winner != f.number { continue }
+          start_idx = since
+        }
+        None => continue,
+      },
+      None => (),
+    }
     let mut items: Array[Value] = []
     // A singular submessage seen several times is merged, which for the wire
     // format equals parsing the concatenation of its payloads.
     let mut merged: Array[Int] = []
     let mut has_message = false
-    for w in wire {
+    for idx in start_idx..<wire.len() {
+      let w = wire[idx]
       if w.number == f.number {
         match (f.kind, w.wire) {
           (TMessage(t), Len(b)) => {
@@ -423,11 +474,27 @@ fn encode_def(s: Schema, def: MessageDef, v: Value, depth: Int) -> Result[Array[
       return Err("unknown field " + g.0 + " in message " + def.name)
     }
   }
+  let mut field_group: Map[Int, String] = Map.new()
+  for pair in def.oneofs {
+    for num in pair.1 {
+      field_group = field_group.insert(num, pair.0)
+    }
+  }
+  let mut seen_oneofs: Set[String] = Set.new()
   let mut out: Array[Field] = []
   for f in def.fields {
     match given.iter().find(fn(g: (String, Value)) { g.0 == f.name }) {
       None => (),
       Some(g) => {
+        match field_group.get(f.number) {
+          Some(group) => {
+            if seen_oneofs.contains(group) {
+              return Err("multiple fields set in oneof " + group)
+            }
+            seen_oneofs = seen_oneofs.insert(group)
+          }
+          None => (),
+        }
         if f.repeated {
           let items = match g.1 {
             VList(xs) => xs,
@@ -497,6 +564,7 @@ fn tokenize(text: String) -> Result[Array[(Int, String)], String] {
     } else if c == '/' && i + 1 < n && cs[i + 1] == '*' {
       i += 2
       while i + 1 < n && !(cs[i] == '*' && cs[i + 1] == '/') { i += 1 }
+      if i + 1 >= n { return Err("unterminated block comment in .proto text") }
       i += 2
     } else if c == '"' || c == '\'' {
       let mut j = i + 1
@@ -622,7 +690,7 @@ fn parse_options(ts: Array[(Int, String)], p: Int) -> Result[(Option[Bool], Int)
 struct Parsed {
   messages: Array[MessageDef],
   enums: Array[EnumDef],
-  raw: Array[(String, String, Int, String, Bool, Option[Bool])],
+  raw: Array[(String, String, Int, String, Bool, Option[Bool], Option[String])],
 }
 
 fn parse_enum(ts: Array[(Int, String)], p: Int, scope: String) -> Result[(EnumDef, Int), String] {
@@ -647,35 +715,40 @@ fn parse_enum(ts: Array[(Int, String)], p: Int, scope: String) -> Result[(EnumDe
   Ok((EnumDef { name: name, values: values }, q + 1))
 }
 
-// raw field: (message, field name, number, type text, repeated, packed option)
+// raw field: (message, field name, number, type text, repeated, packed option, oneof group)
 fn parse_message(ts: Array[(Int, String)], p: Int, scope: String, acc: Parsed, depth: Int) -> Result[(Parsed, Int), String] {
   if depth > 64 { return Err("protobuf message nesting exceeds 64 levels") }
   let name = qualify(scope, tok(ts, p + 1))
   let mut q = expect(ts, p + 2, "{")?
   let mut out = acc
-  out.messages = out.messages.push(MessageDef { name: name, fields: [] })
-  let mut in_oneof = 0
+  out.messages = out.messages.push(MessageDef { name: name, fields: [], oneofs: [] })
+  let mut oneof_name: Option[String] = None
   while q < ts.len() {
     let t = tok(ts, q)
     if t == "}" {
-      if in_oneof > 0 {
-        in_oneof -= 1
+      if oneof_name.is_some() {
+        oneof_name = None
         q += 1
         continue
       }
       return Ok((out, q + 1))
     }
     if t == "message" {
+      if oneof_name.is_some() { return Err("nested message is not allowed in oneof") }
       let (next, after) = parse_message(ts, q, name, out, depth + 1)?
       out = next
       q = after
     } else if t == "enum" {
+      if oneof_name.is_some() { return Err("nested enum is not allowed in oneof") }
       let (e, after) = parse_enum(ts, q, name)?
       out.enums = out.enums.push(e)
       q = after
     } else if t == "oneof" {
+      if oneof_name.is_some() { return Err("nested oneof is not allowed") }
+      let oname = tok(ts, q + 1)
+      if oname.is_empty() || oname == "{" { return Err("expected oneof name") }
       q = expect(ts, q + 2, "{")?
-      in_oneof += 1
+      oneof_name = Some(oname)
     } else if t == "option" || t == "reserved" || t == "extensions" {
       q = skip_statement(ts, q)
     } else if t == "extend" || t == "group" {
@@ -683,6 +756,7 @@ fn parse_message(ts: Array[(Int, String)], p: Int, scope: String, acc: Parsed, d
     } else if t == ";" {
       q += 1
     } else if t == "map" {
+      if oneof_name.is_some() { return Err("map field is not allowed in oneof") }
       q = expect(ts, q + 1, "<")?
       let key = tok(ts, q)
       q = expect(ts, q + 1, ",")?
@@ -691,23 +765,27 @@ fn parse_message(ts: Array[(Int, String)], p: Int, scope: String, acc: Parsed, d
       let field_name = tok(ts, q)
       q = expect(ts, q + 1, "=")?
       let number = parse_number(tok(ts, q))?
+      if !valid_field_number(number) { return Err("invalid field number for " + field_name) }
       let (_, after) = parse_options(ts, q + 1)?
       q = expect(ts, after, ";")?
       let entry = qualify(name, camel(field_name) + "Entry")
-      out.messages = out.messages.push(MessageDef { name: entry, fields: [] })
-      out.raw = out.raw.push((entry, "key", 1, key, false, None)).push((entry, "value", 2, value, false, None))
-      out.raw = out.raw.push((name, field_name, number, entry, true, Some(false)))
+      out.messages = out.messages.push(MessageDef { name: entry, fields: [], oneofs: [] })
+      out.raw = out.raw.push((entry, "key", 1, key, false, None, None)).push((entry, "value", 2, value, false, None, None))
+      out.raw = out.raw.push((name, field_name, number, entry, true, Some(false), None))
     } else {
       let label = if t == "repeated" || t == "optional" || t == "required" { t } else { "" }
+      if oneof_name.is_some() && !label.is_empty() {
+        return Err("field label '" + label + "' is not allowed in oneof")
+      }
       let start = if label.is_empty() { q } else { q + 1 }
       let kind = tok(ts, start)
       let field_name = tok(ts, start + 1)
       let mut r = expect(ts, start + 2, "=")?
       let number = parse_number(tok(ts, r))?
-      if number < 1 || number > max_number() { return Err("invalid field number for " + field_name) }
+      if !valid_field_number(number) { return Err("invalid field number for " + field_name) }
       let (packed, after) = parse_options(ts, r + 1)?
       r = expect(ts, after, ";")?
-      out.raw = out.raw.push((name, field_name, number, kind, label == "repeated", packed))
+      out.raw = out.raw.push((name, field_name, number, kind, label == "repeated", packed, oneof_name))
       q = r
     }
   }
@@ -780,6 +858,8 @@ pub fn parse_proto(text: String) -> Result[Schema, String] {
   let mut messages: Array[MessageDef] = []
   for m in acc.messages {
     let mut fields: Array[FieldDef] = []
+    let mut oneof_map: Map[String, Array[Int]] = Map.new()
+    let mut oneof_order: Array[String] = []
     for r in acc.raw {
       if r.0 == m.name {
         let kind = resolve(m.name, r.3, package, acc.messages, acc.enums)?
@@ -789,9 +869,28 @@ pub fn parse_proto(text: String) -> Result[Schema, String] {
           return Err("duplicate field " + r.1 + " in message " + m.name)
         }
         fields = fields.push(FieldDef { name: r.1, number: r.2, kind: kind, repeated: r.4, packed: packed })
+        match r.6 {
+          Some(group) => {
+            match oneof_map.get(group) {
+              Some(nums) => { oneof_map = oneof_map.insert(group, nums.push(r.2)) },
+              None => {
+                oneof_order = oneof_order.push(group)
+                oneof_map = oneof_map.insert(group, [r.2])
+              },
+            }
+          }
+          None => (),
+        }
       }
     }
-    messages = messages.push(MessageDef { name: m.name, fields: fields })
+    let mut oneofs: Array[(String, Array[Int])] = []
+    for group in oneof_order {
+      match oneof_map.get(group) {
+        Some(nums) => { oneofs = oneofs.push((group, nums)) },
+        None => (),
+      }
+    }
+    messages = messages.push(MessageDef { name: m.name, fields: fields, oneofs: oneofs })
   }
   Ok(Schema { syntax: syntax, package: package, messages: messages, enums: acc.enums })
 }

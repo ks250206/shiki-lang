@@ -59,15 +59,23 @@ fn split_unquoted(s: String, sep: Char) -> Result[Array[String], String] {
 
 fn unquote_param(raw: String) -> Result[String, String] {
   let t = raw.trim()
-  if !t.starts_with("\"") { return Ok(t) }
-  if t.len() < 2 || !t.ends_with("\"") { return Err("unterminated quoted parameter value") }
+  if !t.starts_with("\"") {
+    if !valid_token(t) { return Err("invalid media type parameter value") }
+    return Ok(t)
+  }
   let cs = t.chars().collect()
   let mut out = ""
   let mut i = 1
-  while i < cs.len() - 1 {
+  while i < cs.len() {
     let c = cs[i]
+    if c == '"' {
+      if i == cs.len() - 1 {
+        return Ok(out)
+      }
+      return Err("unexpected characters after closing quote in media type parameter")
+    }
     if c == '\\' {
-      if i + 1 >= cs.len() - 1 { return Err("unterminated escape in quoted parameter") }
+      if i + 1 >= cs.len() { return Err("unterminated escape in quoted parameter") }
       out = out + cs[i + 1].to_string()
       i += 2
     } else {
@@ -75,7 +83,7 @@ fn unquote_param(raw: String) -> Result[String, String] {
       i += 1
     }
   }
-  Ok(out)
+  Err("unterminated quoted parameter value")
 }
 
 fn format_param_value(v: String) -> String {
@@ -190,13 +198,13 @@ pub fn from_path(p: String) -> Option[String] {
   }
 }
 
-// RFC 9110 §12.5.1: a range with media-type parameters is more specific than
-// the bare type, and only matches representations carrying those parameters.
-// "q" is the weight, not a parameter of the range.
+// RFC 9110 §12.5.1: parameters before `q` are media-type parameters; `q` and
+// any subsequent `accept-ext` parameters are excluded from range matching (#351).
 fn range_params(pattern: MediaType) -> Array[(String, String)] {
   let mut out: Array[(String, String)] = []
   for pair in pattern.params {
-    if pair.0 != "q" { out = out.push(pair) }
+    if pair.0 == "q" { break }
+    out = out.push(pair)
   }
   out
 }

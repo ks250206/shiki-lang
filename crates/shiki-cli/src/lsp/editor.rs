@@ -176,6 +176,79 @@ impl Server {
         if !valid_identifier(replacement) {
             return Err(format!("'{replacement}' is not a valid identifier"));
         }
+        let url = params["textDocument"]["uri"]
+            .as_str()
+            .ok_or("expected a file URI")?;
+        if replacement == name {
+            return Ok(if self.versioned_edits {
+                json!({"documentChanges":[{"textDocument":{"uri":url,"version":doc.version},"edits":[]}]})
+            } else {
+                json!({"changes":{(url):[]}})
+            });
+        }
+
+        // Collect struct-literal and struct-pattern shorthand spans (`Point { x }`)
+        // so renaming `x` to `val` expands them to `Point { x: val }` (#411).
+        let mut shorthands = std::collections::HashSet::new();
+        fn collect_pat_shorthands(
+            p: &shiki_syntax::Pattern,
+            out: &mut std::collections::HashSet<Span>,
+        ) {
+            if let shiki_syntax::PatKind::Struct(_, fields, _) = &p.kind {
+                for (field, inner) in fields {
+                    if let shiki_syntax::PatKind::Bind(n) = &inner.kind
+                        && n.span == field.span
+                    {
+                        out.insert(n.span);
+                    }
+                }
+            }
+            for child in p.children() {
+                collect_pat_shorthands(child, out);
+            }
+            if let shiki_syntax::PatKind::Or(alts) = &p.kind {
+                for a in alts {
+                    collect_pat_shorthands(a, out);
+                }
+            }
+        }
+        for f in program
+            .functions
+            .iter()
+            .chain(program.impls.iter().flat_map(|i| &i.methods))
+            .filter(|f| f.name.span.file == 0)
+        {
+            f.body.any(&mut |e| {
+                use shiki_syntax::{ExprKind, Statement};
+                match &e.kind {
+                    ExprKind::Struct(_, fields)
+                    | ExprKind::Validated(_, fields)
+                    | ExprKind::DefaultStruct(_, fields)
+                    | ExprKind::Update(_, fields, _) => {
+                        for (field, val) in fields {
+                            if matches!(&val.kind, ExprKind::Var(n) if n.span == field.span) {
+                                shorthands.insert(val.span);
+                            }
+                        }
+                    }
+                    ExprKind::Block(stmts, _) => {
+                        for st in stmts {
+                            if let Statement::Bind(pat, ..) = st {
+                                collect_pat_shorthands(pat, &mut shorthands);
+                            }
+                        }
+                    }
+                    ExprKind::Match(_, arms) => {
+                        for arm in arms.iter().filter(|a| !a.implicit) {
+                            collect_pat_shorthands(&arm.pattern, &mut shorthands);
+                        }
+                    }
+                    ExprKind::For(pat, ..) => collect_pat_shorthands(pat, &mut shorthands),
+                    _ => {}
+                }
+                false
+            });
+        }
 
         // Map byte endpoints into the new source. Rechecking only the type
         // would miss a capture by an unrelated binding of the very same type.
@@ -187,16 +260,32 @@ impl Server {
         let mut new = String::new();
         let mut previous = 0;
         let mut shifts = vec![(0, 0)];
+        let mut expanded_fields = std::collections::HashSet::new();
         let lines = Positions::new(text);
         for site in &sites {
             if site.file != 0 {
                 return Err(format!("'{name}' is used in another file"));
             }
             new.push_str(text.get(previous..site.start).ok_or_else(nothing)?);
-            new.push_str(replacement);
+            let edit_text = if shorthands.contains(site) {
+                let field_start = new.len();
+                new.push_str(name);
+                expanded_fields.insert(Span {
+                    file: 0,
+                    start: field_start,
+                    end: new.len(),
+                });
+                new.push_str(": ");
+                shifts.push((site.start, new.len()));
+                new.push_str(replacement);
+                format!("{name}: {replacement}")
+            } else {
+                new.push_str(replacement);
+                replacement.to_owned()
+            };
             previous = site.end;
             shifts.push((previous, new.len()));
-            edits.push(json!({"range":lines.range(*site),"newText":replacement}));
+            edits.push(json!({"range":lines.range(*site),"newText":edit_text}));
         }
         new.push_str(&text[previous..]);
         let map = |pos| {
@@ -221,12 +310,14 @@ impl Server {
             .resolved_bindings()
             .map(|(s, d)| (shift(s), shift(d)))
             .collect::<BTreeMap<_, _>>();
-        if original != after.resolved_bindings().collect() {
+        let shifted_decl = shift(decl);
+        let after_bindings: BTreeMap<_, _> = after
+            .resolved_bindings()
+            .filter(|(s, d)| !(expanded_fields.contains(s) && *d != shifted_decl))
+            .collect();
+        if original != after_bindings {
             return Err(conflict());
         }
-        let url = params["textDocument"]["uri"]
-            .as_str()
-            .ok_or("expected a file URI")?;
         Ok(if self.versioned_edits {
             json!({"documentChanges":[{"textDocument":{"uri":url,"version":doc.version},"edits":edits}]})
         } else {

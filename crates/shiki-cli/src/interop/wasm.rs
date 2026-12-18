@@ -32,8 +32,25 @@ fn wit_type(ty: &Ty) -> Option<String> {
     })
 }
 
+/// Sanitize a Shiki snake_case identifier into a valid WIT kebab-case identifier,
+/// collapsing/stripping leading, trailing, or consecutive underscores (#424).
 fn kebab(name: &str) -> String {
-    name.replace('_', "-")
+    let mut out = String::new();
+    for part in name.split('_').filter(|s| !s.is_empty()) {
+        if !out.is_empty() {
+            out.push('-');
+        }
+        out.push_str(&part.to_ascii_lowercase());
+    }
+    if out.is_empty() || out.as_bytes()[0].is_ascii_digit() {
+        if out.is_empty() {
+            "item".into()
+        } else {
+            format!("p-{out}")
+        }
+    } else {
+        out
+    }
 }
 
 // Split every capital, including acronyms, so wit-bindgen's CamelCase
@@ -107,17 +124,39 @@ fn world(api: &[Export<'_>], defs: &[Adt]) -> Fallible<String> {
             wit_type(t).ok_or_else(|| f.invalid(format!("unsupported Wasm boundary type {t}")))
         };
         write!(wit, "  export %{name}: func(").unwrap();
+        // Reserve sanitized explicit parameter names first so wildcard `_`
+        // placeholders never collide with explicit parameters like `arg0` (#424).
+        let mut used_params = std::collections::HashSet::new();
+        let mut param_labels = vec![String::new(); f.params.len()];
+        for i in 0..f.params.len() {
+            let param = &f.function.params[i].0.text;
+            if param != "_" {
+                let base = kebab(param);
+                let mut label = base.clone();
+                let mut n = 2usize;
+                while !used_params.insert(label.clone()) {
+                    label = format!("{base}-{n}");
+                    n += 1;
+                }
+                param_labels[i] = label;
+            }
+        }
+        for (i, slot) in param_labels.iter_mut().enumerate() {
+            if slot.is_empty() {
+                let mut idx = i;
+                let mut label = format!("arg{idx}");
+                while !used_params.insert(label.clone()) {
+                    idx += 1;
+                    label = format!("arg{idx}");
+                }
+                *slot = label;
+            }
+        }
         for (i, t) in f.params.iter().enumerate() {
             if i > 0 {
                 wit.push_str(", ");
             }
-            let param = &f.function.params[i].0.text;
-            let label = if param == "_" {
-                format!("arg{i}")
-            } else {
-                kebab(param)
-            };
-            write!(wit, "%{label}: {}", ty(t)?).unwrap();
+            write!(wit, "%{}: {}", param_labels[i], ty(t)?).unwrap();
         }
         wit.push(')');
         if !matches!(f.result, Ty::Unit) {
@@ -348,4 +387,44 @@ fn browser_schema(resolve: &Resolve, world: WorldId, api: &[Export<'_>]) -> Fall
         }));
     }
     Ok(json!({"types":types,"functions":functions}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shiki_syntax::load;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn world_sanitizes_underscores_and_avoids_param_collisions_424() {
+        let src = r#"
+pub fn foo__bar(_x: Int, _: Int, arg0: Int) -> Int {
+  _x + arg0
+}
+
+pub fn foo_(a_: Int) -> Int {
+  a_
+}
+"#;
+        let program = load(src, |_, _| Err(ErrorKind::NotFound.into())).unwrap();
+        let checked = shiki_interpreter::check(&program).unwrap();
+        let api = super::super::exports(&program, &checked).unwrap();
+        let wit = world(&api, &[]).unwrap();
+        assert!(
+            !wit.contains("--"),
+            "WIT must not contain double hyphens:\n{wit}"
+        );
+        assert!(
+            !wit.contains("(-"),
+            "WIT param must not start with hyphen:\n{wit}"
+        );
+        assert!(
+            !wit.contains("-:"),
+            "WIT ident must not end with hyphen:\n{wit}"
+        );
+        let mut resolve = Resolve::default();
+        resolve
+            .push_str("world.wit", &wit)
+            .unwrap_or_else(|e| panic!("wit-parser rejected generated WIT:\n{wit}\nerror: {e:?}"));
+    }
 }

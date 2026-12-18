@@ -2063,9 +2063,17 @@ impl Lower<'_> {
                     let code = format!("{}({old}, {rhs}, {})", tracked(&op[..1]), site(n.span));
                     rhs = self.temp(n.span, code);
                 } else if float {
-                    rhs = self.temp(n.span, format!("{old} {} {rhs}", &op[..1]));
+                    rhs = self.temp(n.span, format!("canonF64({old} {} {rhs})", &op[..1]));
                 } else if op != "=" {
-                    let target = self.checked.type_at(n.span);
+                    let root = self.checked.type_at(n.span);
+                    let target = if index.is_some() {
+                        match root {
+                            Some(Ty::Array(item) | Ty::Sized(item, _)) => Some(item.as_ref()),
+                            _ => None,
+                        }
+                    } else {
+                        root
+                    };
                     let container = matches!(target, Some(Ty::Array(_) | Ty::Sized(..)));
                     let ty = if container {
                         target
@@ -2126,10 +2134,10 @@ impl Lower<'_> {
                     (op != "=").then(|| self.temp(n.span, format!("readPlace({id}, {place})")));
                 let mut rhs = self.expr(e)?;
                 if let Some(old) = old {
-                    let target = self.checked.type_at(n.span);
-                    let container = matches!(target, Some(Ty::Array(_) | Ty::Sized(..)));
+                    let target = self.place_type(self.checked.type_at(n.span), path);
+                    let container = matches!(target.as_ref(), Some(Ty::Array(_) | Ty::Sized(..)));
                     let ty = if container {
-                        target
+                        target.as_ref()
                     } else {
                         self.checked.type_at(e.span)
                     };
@@ -3325,6 +3333,37 @@ impl Lower<'_> {
         }
     }
 
+    fn place_type(&self, root: Option<&Ty>, path: &[Place]) -> Option<Ty> {
+        let mut cur = root?.clone();
+        for step in path {
+            match step {
+                Place::Index(_) => {
+                    cur = match cur {
+                        Ty::Array(item) | Ty::Sized(item, _) => *item,
+                        _ => return None,
+                    };
+                }
+                Place::Field(field) => {
+                    cur = match &cur {
+                        Ty::Named(name, args) if name == shiki_syntax::TUPLE => {
+                            let idx: usize = field.text.parse().ok()?;
+                            args.get(idx)?.clone()
+                        }
+                        _ => {
+                            self.checked
+                                .binding_record(&cur)?
+                                .0
+                                .into_iter()
+                                .find(|(k, _)| k == &field.text)?
+                                .1
+                        }
+                    };
+                }
+            }
+        }
+        Some(cur)
+    }
+
     fn round(&self, span: Span, code: String) -> String {
         match self.checked.type_at(span) {
             Some(Ty::Narrow(dtype)) => format!("rounded('{dtype:?}', {code})"),
@@ -3851,6 +3890,7 @@ impl Lower<'_> {
                 let right = self.expr(r)?;
                 match op.as_str() {
                     op if self.autodiff => format!("{}({left}, {right}, {pos})", tracked(op)),
+                    "+" | "-" | "*" | "/" | "%" => format!("canonF64({left} {op} {right})"),
                     "==" => format!("({left} === {right})"),
                     "!=" => format!("({left} !== {right})"),
                     op => format!("({left} {op} {right})"),

@@ -39,6 +39,8 @@ mod quick_wins_batch1;
 mod quick_wins_batch2;
 #[path = "quick_wins_batch3.rs"]
 mod quick_wins_batch3;
+#[path = "quick_wins_batch4.rs"]
+mod quick_wins_batch4;
 #[path = "runtime_crypto.rs"]
 mod runtime_crypto;
 #[path = "test_runner.rs"]

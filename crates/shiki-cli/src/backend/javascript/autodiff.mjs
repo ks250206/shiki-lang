@@ -801,11 +801,11 @@ function differentiate(ctx, base, op, args, span) {
 // The runtime functions as they were before this file replaced them.
 // F64 operators of a differentiating program (lower.rs `tracked`): plain
 // JavaScript arithmetic unless an operand is tracked.
-function adAdd(a, b, span) { return typeof a === "number" && typeof b === "number" ? a + b : binary(a, "+", b, 0, span); }
-function adSub(a, b, span) { return typeof a === "number" && typeof b === "number" ? a - b : binary(a, "-", b, 0, span); }
-function adMul(a, b, span) { return typeof a === "number" && typeof b === "number" ? a * b : binary(a, "*", b, 0, span); }
-function adDiv(a, b, span) { return typeof a === "number" && typeof b === "number" ? a / b : binary(a, "/", b, 0, span); }
-function adRem(a, b, span) { return typeof a === "number" && typeof b === "number" ? a % b : binary(a, "%", b, 0, span); }
+function adAdd(a, b, span) { return typeof a === "number" && typeof b === "number" ? canonF64(a + b) : binary(a, "+", b, 0, span); }
+function adSub(a, b, span) { return typeof a === "number" && typeof b === "number" ? canonF64(a - b) : binary(a, "-", b, 0, span); }
+function adMul(a, b, span) { return typeof a === "number" && typeof b === "number" ? canonF64(a * b) : binary(a, "*", b, 0, span); }
+function adDiv(a, b, span) { return typeof a === "number" && typeof b === "number" ? canonF64(a / b) : binary(a, "/", b, 0, span); }
+function adRem(a, b, span) { return typeof a === "number" && typeof b === "number" ? canonF64(a % b) : binary(a, "%", b, 0, span); }
 function adLt(a, b, span) { return typeof a === "number" && typeof b === "number" ? a < b : binary(a, "<", b, 0, span); }
 function adLe(a, b, span) { return typeof a === "number" && typeof b === "number" ? a <= b : binary(a, "<=", b, 0, span); }
 function adGt(a, b, span) { return typeof a === "number" && typeof b === "number" ? a > b : binary(a, ">", b, 0, span); }

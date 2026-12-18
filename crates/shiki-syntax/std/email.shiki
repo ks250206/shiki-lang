@@ -211,6 +211,7 @@ fn valid_ipv4(text: String) -> Bool {
   if parts.len() != 4 { return false }
   for p in parts {
     if p.is_empty() || p.len() > 3 { return false }
+    if p.len() > 1 && p.starts_with("0") { return false }
     for c in utf8(p).unwrap_or([]) {
       if !is_digit(c) { return false }
     }
@@ -220,17 +221,57 @@ fn valid_ipv4(text: String) -> Bool {
   true
 }
 
+fn valid_ipv6_group(g: String) -> Bool {
+  if g.is_empty() || g.len() > 4 { return false }
+  for c in utf8(g).unwrap_or([]) {
+    if hex_value(c) < 0 { return false }
+  }
+  true
+}
+
+fn count_ipv6_side(side: String, allow_ipv4: Bool) -> Option[Int] {
+  if side.is_empty() { return Some(0) }
+  let parts = side.split(":")
+  let n = parts.len()
+  let mut count = 0
+  for i in 0..<n {
+    let p = parts[i]
+    if allow_ipv4 && i == n - 1 && p.contains(".") {
+      if !valid_ipv4(p) { return None }
+      count += 2
+    } else {
+      if !valid_ipv6_group(p) { return None }
+      count += 1
+    }
+  }
+  Some(count)
+}
+
+fn valid_ipv6(addr: String) -> Bool {
+  if addr.is_empty() || addr.contains(":::") { return false }
+  match addr.find("::") {
+    Some(idx) => {
+      let left = addr.substring(0, idx).unwrap_or("")
+      let right = addr.substring(idx + 2, addr.len()).unwrap_or("")
+      if right.contains("::") { return false }
+      let lc = match count_ipv6_side(left, false) { Some(v) => v, None => return false }
+      let rc = match count_ipv6_side(right, true) { Some(v) => v, None => return false }
+      lc + rc < 8
+    }
+    None => match count_ipv6_side(addr, true) {
+      Some(total) => total == 8,
+      None => false,
+    },
+  }
+}
+
 fn valid_domain_literal(text: String) -> Bool {
   if !text.starts_with("[") || !text.ends_with("]") || text.len() < 3 { return false }
   let inner = text.substring(1, text.len() - 1).unwrap_or("")
   if valid_ipv4(inner) { return true }
   if !inner.starts_with("IPv6:") || inner.len() < 7 { return false }
   let rest = inner.substring(5, inner.len()).unwrap_or("")
-  let mut colons = 0
-  for c in utf8(rest).unwrap_or([]) {
-    if c == 58 { colons += 1 } else if !(hex_value(c) >= 0 || c == 46) { return false }
-  }
-  colons >= 2 && colons <= 7
+  valid_ipv6(rest)
 }
 
 fn valid_domain(domain: String) -> Bool {
@@ -665,13 +706,20 @@ pub fn decode_header(value: String) -> String {
     let c = cs[i]
     if c == ' ' || c == '\t' {
       if last_encoded { pending = pending.push(c.to_string()) } else { out = out.push(c.to_string()) }
+      i += 1
+    } else if last_encoded && c == '\r' && i + 2 < n && cs[i + 1] == '\n' && (cs[i + 2] == ' ' || cs[i + 2] == '\t') {
+      pending = pending.push("\r\n").push(cs[i + 2].to_string())
+      i += 3
+    } else if last_encoded && c == '\n' && i + 1 < n && (cs[i + 1] == ' ' || cs[i + 1] == '\t') {
+      pending = pending.push("\n").push(cs[i + 1].to_string())
+      i += 2
     } else {
       out = out.concat(pending)
       pending = []
       last_encoded = false
       out = out.push(c.to_string())
+      i += 1
     }
-    i += 1
   }
   out = out.concat(pending)
   out.join("")
@@ -745,7 +793,13 @@ fn normalize_charset(charset: String) -> String {
 // unknown charset or invalid data.
 pub fn decode_charset(data: Array[Int], charset: String) -> Option[String] {
   let c = normalize_charset(charset)
-  if c == "utf-8" || c == "utf8" || c == "us-ascii" || c == "ascii" || c == "" {
+  if c == "us-ascii" || c == "ascii" {
+    for b in data {
+      if b < 0 || b > 127 { return None }
+    }
+    return decode_chunked(data, 2)
+  }
+  if c == "utf-8" || c == "utf8" || c == "" {
     return decode_chunked(data, 2)
   }
   if c == "iso-8859-1" || c == "latin1" || c == "l1" || c == "iso_8859-1" {
@@ -960,8 +1014,9 @@ fn two(n: Int) -> String { n.to_string().pad_start(2, "0") }
 // so the function stays pure.
 pub fn format_date(unix_seconds: Int, offset_minutes: Int) -> Result[String, String] {
   if offset_minutes < -1439 || offset_minutes > 1439 { return Err("UTC offset out of range") }
-  if unix_seconds < -2208988800 || unix_seconds > 253402300799 { return Err("date out of range (1900..9999)") }
+  if unix_seconds < -2208988800 - 86400 || unix_seconds > 253402300799 + 86400 { return Err("date out of range (1900..9999)") }
   let local = unix_seconds + offset_minutes * 60
+  if local < -2208988800 || local > 253402300799 { return Err("date out of range (1900..9999)") }
   let mut days = local / 86400
   if local % 86400 < 0 { days -= 1 }
   let secs = local - days * 86400
