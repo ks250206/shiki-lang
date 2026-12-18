@@ -10,50 +10,319 @@
 //! a fresh copy of the callee's image on an explicit, pooled stack, so
 //! recursion grows neither the Rust stack nor any shared state.
 //!
-//! Compilation is the eligibility check: anything outside the Phase 1b
-//! subset (Unit, Int, Bool; literals, checked addition, direct calls with
-//! a closed empty effect row; jump, branch and return) is rejected as
+//! Compilation is the eligibility check: anything outside the Phase 1c
+//! subset (Unit, Int, Bool, String, `Array[T]`, `Slice[T]`, `StrView` and
+//! closed instances of declared ADTs; literals, checked Int arithmetic,
+//! comparisons, records, fields and variants, closure environments,
+//! direct, indirect and trait object calls whose effects are at most
+//! `Console`, the sequence operations of ADR 0268; jump, branch, switch,
+//! return, trap, resume and unreachable; ADR 0265–0269) is rejected as
 //! [`Unsupported`] before a single instruction has run.
-use super::{Op, Poll, StepExit, Tables, execute_ops_from};
-use crate::ir::{
-    FnId, IrTy, Literal, Program, Unsupported, Verified,
-    core::{self as c, Callee, Edge, Exit},
+//!
+//! Unit, Int, Bool, environments and function values live in word
+//! registers. Strings, arrays, views and ADT values live in the value
+//! register with the same index, as the evaluator's [`Value`]s, so every
+//! result, trap and printed form is the evaluator's: a struct as a record,
+//! a variant or tuple as a tagged value (ADR 0236, #465). A switch tests
+//! tags in case order and moves the payload into the case block's
+//! parameters on the taken edge only. A sequence instruction is one
+//! [`Op::CoreSeq`] into this module's table. An update or push takes its
+//! source out of the register when that is the source's last use, so the
+//! storage is reused when nothing else shares it, and copied when an alias
+//! does (ADR 0268). A value the block's cleanup handler may read is never
+//! taken there, since any trapping instruction may enter the handler.
+//!
+//! Cleanup handlers (ADR 0269, #468): each protected block's code range
+//! maps to its handler's code. A trap, from an instruction, a `trap` exit
+//! or a callee, is traced where it happens and kept in flight unless one
+//! already is; then the innermost frame whose faulting instruction lies in
+//! a protected range continues at that handler, and frames without one are
+//! popped. `resume` raises the trap in flight again. `Console` writes and
+//! contract traps are host actions of [`Op::Host`].
+//!
+//! A trait object value is two words: the concrete value in its own
+//! register and the index of its method table in a companion register.
+//! `make_dyn` copies the value and fixes the companion in the frame image,
+//! since each site always builds the same table. Block arguments, call
+//! arguments and results move both words. A `Callee::Dyn` site picks its
+//! callee from the receiver's table and passes only the concrete word as
+//! the implementation's receiver.
+use super::{
+    Access, FieldRef, Kind, Make, Op, Poll, Slot, StepExit, Tables, UNIT, Value, execute_ops_from,
+    get, put,
 };
-use shiki_syntax::{Diagnostic, Fallible, Span};
+use crate::ir::{
+    AdtId, FnId, IrTy, Literal, Program, Shape, Unsupported, ValueId, Verified,
+    core::{self as c, Callee, Compare, Edge, Exit},
+};
+use crate::value::{RecordLayout, Tag};
+use shiki_syntax::{Diagnostic, Fallible, Literal as Lit, Span};
+use std::sync::Arc;
 
 /// A whole verified Core program as Phase 0 VM code.
 pub(crate) struct CoreVm {
     functions: Vec<CoreFn>,
-    /// Value instructions are not used; the loop takes the table anyway.
+    /// Interned `make_dyn` method tables: Core function indices per slot.
+    vtables: Vec<Vec<usize>>,
+    /// The records, fields, tags and sequence instructions of every
+    /// function.
     tables: Tables,
 }
 
+/// What an [`Op::Host`] does.
+enum Host {
+    /// `print`/`println`/`eprintln` of the value in register `reg`.
+    Write {
+        stderr: bool,
+        newline: bool,
+        reg: usize,
+        ty: IrTy,
+        span: Span,
+    },
+    Trap {
+        code: &'static str,
+        message: String,
+        span: Span,
+    },
+    Resume,
+}
+
+/// The runtime trap codes a Core `trap` exit may raise.
+const TRAP_CODES: [&str; 6] = [
+    "SHK-R001", "SHK-R002", "SHK-R003", "SHK-R004", "SHK-R005", "SHK-R006",
+];
+
+/// Where `Console` text goes: `(to_stderr, text)`.
+pub(crate) type Output<'o> = &'o mut dyn FnMut(bool, &str) -> std::io::Result<()>;
+
+/// The index in [`crate::ir::CONSOLE`] of operation `op` of `p`.
+fn console(p: &Program<c::Function>, op: crate::ir::EffectOpId) -> Option<usize> {
+    let name = &p.operations.get(op.0)?.name;
+    crate::ir::CONSOLE.iter().position(|c| c == name)
+}
+
+/// Whether the VM can perform every operation of `effects`.
+fn hosted(p: &Program<c::Function>, effects: &crate::ir::Effects) -> bool {
+    effects.tail.is_none()
+        && effects
+            .operations
+            .iter()
+            .all(|op| console(p, *op).is_some())
+}
+
 struct CoreFn {
+    item_target: Option<usize>,
     /// The name a backtrace shows, as the evaluator shows it.
     name: String,
     span: Span,
     code: Vec<Op>,
-    /// The register file at entry: zero, except literal constants.
+    /// The register files at entry: zero and unit, except constants.
     init: Vec<u64>,
+    vinit: Vec<Value>,
     params: Vec<(usize, IrTy)>,
+    /// Parameter registers with a trait object's companion after its value,
+    /// and whether each is a word register.
+    inputs: Vec<(usize, bool)>,
     result: IrTy,
     calls: Vec<Site>,
+    /// The companion register of each trait object definition.
+    pair: Vec<Option<usize>>,
+    /// A trait method declaration: no code, only a table slot.
+    declaration: bool,
+    hosts: Vec<Host>,
+    /// Protected code ranges `start..end` and their handler's first pc.
+    handlers: Vec<(usize, usize, usize)>,
+}
+
+enum Action {
+    Direct(usize),
+    /// The register holding the receiver's table index, and the slot.
+    Dyn {
+        table: usize,
+        slot: usize,
+    },
+    Indirect(usize),
+    Environment(usize),
+    Capture(usize, usize),
 }
 
 struct Site {
-    callee: usize,
-    args: Vec<usize>,
+    action: Action,
+    /// Source registers in the order of the callee's `inputs`, and whether
+    /// each is a word register.
+    args: Vec<(usize, bool)>,
     ret: usize,
+    /// Whether the result is a word.
+    ret_word: bool,
+    ret_pair: Option<usize>,
+}
+
+/// One closure environment field.
+#[derive(Clone)]
+enum Field {
+    Word(u64),
+    Val(Value),
+}
+
+/// One sequence instruction (ADR 0268). Registers are SSA value indices;
+/// `u32` names a value register unless it says word.
+#[derive(Clone)]
+pub(super) enum SeqInst {
+    Array(u32, Vec<Slot>, Span),
+    /// Word `d` = elements or chars of `s`.
+    Length(u32, u32),
+    ByteLength(u32, u32),
+    /// `d` = element word `i` of `s`.
+    Index(Slot, u32, u32, Span),
+    /// `d` = `s.view(w[lo], w[hi])`.
+    View(u32, u32, u32, u32, Span),
+    /// `d` = `s` with element word `i` replaced; `s` moved out if `take`.
+    Update(u32, u32, bool, u32, Slot, Span),
+    Push(u32, u32, bool, Slot, Span),
+    Own(u32, u32, Span),
+}
+
+/// Run a sequence instruction on the evaluator's values, with its traps.
+pub(super) fn seq(
+    inst: &SeqInst,
+    w: &mut [u64],
+    a: &mut [Option<std::sync::Arc<crate::array::Packed>>],
+    v: &mut [Value],
+) -> Fallible<()> {
+    let int = |r: u32, w: &[u64]| Value::Lit(Lit::Int(w[r as usize] as i64));
+    match inst {
+        SeqInst::Array(d, items, span) => {
+            let items = items.iter().map(|&s| get(w, a, v, s, false)).collect();
+            v[*d as usize] = Value::array(items, *span)?;
+        }
+        SeqInst::Length(d, s) => {
+            w[*d as usize] = match &v[*s as usize] {
+                Value::Array(xs, _) => xs.len(),
+                Value::Slice(window, _) => window.len(),
+                Value::Lit(Lit::String(text)) => text.char_len(),
+                Value::StrView(view) => view.len(),
+                _ => unreachable!("typed sequence"),
+            } as u64;
+        }
+        SeqInst::ByteLength(d, s) => {
+            w[*d as usize] = match &v[*s as usize] {
+                Value::Lit(Lit::String(text)) => text.len(),
+                Value::StrView(view) => view.as_str().len(),
+                _ => unreachable!("typed string"),
+            } as u64;
+        }
+        SeqInst::Index(d, s, i, span) => {
+            let item = v[*s as usize].at(w[*i as usize] as i64, *span)?;
+            put(w, a, v, *d, item);
+        }
+        SeqInst::View(d, s, lo, hi, span) => {
+            let args = [int(*lo, w), int(*hi, w)];
+            v[*d as usize] = crate::views::method(&v[*s as usize], "view", &args, *span)?;
+        }
+        SeqInst::Update(d, s, take, i, item, span) => {
+            let item = get(w, a, v, *item, false);
+            // `Value::replace_item` copies storage only when it is shared.
+            let mut array = get(w, a, v, Slot::Val(*s), *take);
+            array.replace_item(w[*i as usize] as i64, item, *span)?;
+            v[*d as usize] = array;
+        }
+        SeqInst::Push(d, s, take, item, span) => {
+            let item = get(w, a, v, *item, false);
+            let mut array = get(w, a, v, Slot::Val(*s), *take);
+            array.grow_in_place("push", item, *span)?;
+            v[*d as usize] = array;
+        }
+        SeqInst::Own(d, s, span) => {
+            let op = match &v[*s as usize] {
+                Value::Slice(..) => "to_array",
+                _ => "to_string",
+            };
+            v[*d as usize] = crate::views::method(&v[*s as usize], op, &[], *span)?;
+        }
+    }
+    Ok(())
 }
 
 fn unsupported(span: Span, feature: &'static str) -> Unsupported {
     Unsupported { span, feature }
 }
 
-fn word_type(ty: &IrTy, span: Span) -> Result<(), Unsupported> {
+/// Where a value of this type lives: `Some(kind)` in a word register,
+/// `None` in a value register.
+fn register(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<Option<Kind>, Unsupported> {
     match ty {
-        IrTy::Unit | IrTy::Int | IrTy::Bool => Ok(()),
+        IrTy::Unit | IrTy::Int | IrTy::Environment(_) => Ok(Some(Kind::Int)),
+        IrTy::Bool => Ok(Some(Kind::Bool)),
+        IrTy::Dyn(_, args) if args.is_empty() => Ok(Some(Kind::Int)),
+        IrTy::Function(ps, r, e) if e.tail.is_none() && e.operations.is_empty() => {
+            for t in ps {
+                register(p, t, span)?;
+            }
+            register(p, r, span)?;
+            Ok(Some(Kind::Int))
+        }
+        IrTy::String | IrTy::StrView => Ok(None),
+        IrTy::Array(t) | IrTy::Slice(t) => element(p, t, span).map(|_| None),
+        IrTy::Adt(id, args) if id.0 < p.adts.len() => {
+            for a in args {
+                stored(p, a, span)?;
+            }
+            Ok(None)
+        }
         _ => Err(unsupported(span, "type")),
+    }
+}
+
+/// Element types are the evaluator's values a register round-trips: Int,
+/// Bool, the sequences themselves and ADT values.
+fn element(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<(), Unsupported> {
+    match ty {
+        IrTy::Int | IrTy::Bool | IrTy::String | IrTy::StrView => Ok(()),
+        IrTy::Array(t) | IrTy::Slice(t) => element(p, t, span),
+        IrTy::Adt(..) => register(p, ty, span).map(|_| ()),
+        _ => Err(unsupported(span, "type")),
+    }
+}
+
+/// Types an ADT field or payload may have: element types and Unit. Words
+/// that are not the evaluator's values (functions, environments and trait
+/// objects) cannot be stored in one.
+fn stored(p: &Program<c::Function>, ty: &IrTy, span: Span) -> Result<(), Unsupported> {
+    match ty {
+        IrTy::Unit => Ok(()),
+        _ => element(p, ty, span),
+    }
+}
+
+/// Whether values of `ty` live in value registers rather than words:
+/// strings, arrays, views and ADT values. Every copy, call argument,
+/// result, capture and parallel-copy temporary of such a value moves the
+/// value register; every other value moves its word.
+fn is_value_reg(ty: &IrTy) -> bool {
+    matches!(
+        ty,
+        IrTy::Adt(..) | IrTy::String | IrTy::Array(_) | IrTy::Slice(_) | IrTy::StrView
+    )
+}
+
+fn is_word(ty: &IrTy) -> bool {
+    !is_value_reg(ty)
+}
+
+fn is_dyn(t: &IrTy) -> bool {
+    matches!(t, IrTy::Dyn(..))
+}
+
+/// The slot of SSA value `v` of type `ty`, already checked by `register`.
+/// A Unit has no word to convert, so value instructions read it from its
+/// own value register, which always holds `()`.
+fn slot(ty: &IrTy, v: ValueId) -> Slot {
+    let i = v.0 as u32;
+    match ty {
+        IrTy::Unit => Slot::Val(i),
+        IrTy::Bool => Slot::Word(Kind::Bool, i),
+        t if is_word(t) => Slot::Word(Kind::Int, i),
+        _ => Slot::Val(i),
     }
 }
 
@@ -65,11 +334,12 @@ fn bits(l: Literal) -> u64 {
     }
 }
 
-fn literal(ty: &IrTy, w: u64) -> Literal {
+/// A word result as the evaluator's value.
+fn word_value(ty: &IrTy, w: u64) -> Value {
     match ty {
-        IrTy::Int => Literal::Int(w as i64),
-        IrTy::Bool => Literal::Bool(w != 0),
-        _ => Literal::Unit,
+        IrTy::Int => Value::Lit(Lit::Int(w as i64)),
+        IrTy::Bool => Value::Lit(Lit::Bool(w != 0)),
+        _ => UNIT,
     }
 }
 
@@ -78,14 +348,18 @@ impl CoreVm {
     /// global state, nothing executed.
     pub(crate) fn compile(verified: &Verified<'_>) -> Result<Self, Unsupported> {
         let p = verified.program();
+        let mut vtables = Vec::new();
+        let mut tables = Tables::default();
+        let mut layouts = Layouts::default();
         let functions = p
             .functions
             .iter()
-            .map(|f| compile_fn(p, f))
+            .map(|f| compile_fn(p, f, &mut vtables, &mut tables, &mut layouts))
             .collect::<Result<_, _>>()?;
         Ok(Self {
             functions,
-            tables: Tables::default(),
+            vtables,
+            tables,
         })
     }
 
@@ -96,15 +370,25 @@ impl CoreVm {
         Some(function.params.iter().map(|(_, t)| t.clone()).collect())
     }
 
-    /// Run `entry` to completion on a fresh frame stack. Re-running gives the
-    /// same result: frames are rebuilt from the images every time.
-    pub(crate) fn call(&self, entry: FnId, args: &[Literal], poll: Poll) -> Fallible<Literal> {
+    /// Run `entry` to completion on a fresh frame stack, with `Console`
+    /// text sent to `out`. Re-running gives the same result: frames are
+    /// rebuilt from the images every time.
+    pub(crate) fn call(
+        &self,
+        entry: FnId,
+        args: &[Literal],
+        poll: Poll,
+        out: Output<'_>,
+    ) -> Fallible<Value> {
         struct Saved {
             func: usize,
             pc: usize,
             ret: usize,
+            ret_word: bool,
+            ret_pair: Option<usize>,
             entered: Span,
             words: Vec<u64>,
+            vals: Vec<Value>,
         }
         let Some(f) = self.functions.get(entry.0) else {
             return Err(Diagnostic::new(
@@ -113,21 +397,38 @@ impl CoreVm {
                 format!("Core call to unknown function f{}", entry.0),
             ));
         };
-        if args.len() != f.params.len() {
+        let literal_ty = |t: &IrTy| matches!(t, IrTy::Unit | IrTy::Int | IrTy::Bool);
+        if args.len() != f.params.len() || !f.params.iter().all(|(_, t)| literal_ty(t)) {
             return Err(Diagnostic::new(
                 "SHK-T001",
                 Span::default(),
                 "Core call arguments do not match the parameters",
             ));
         }
+        if f.declaration || (is_word(&f.result) && !literal_ty(&f.result)) {
+            return Err(Diagnostic::new(
+                "SHK-T001",
+                Span::default(),
+                format!("Core function f{} cannot be called with literals", entry.0),
+            ));
+        }
         let mut words = f.init.clone();
+        let mut vals = f.vinit.clone();
         for ((reg, _), a) in f.params.iter().zip(args) {
             words[*reg] = bits(*a);
         }
+        // A verified environment identifies its code uniquely. Its arena
+        // index is also the closure word, valid until the outer call ends.
+        // Handles below base encode the code ID with a shared empty environment.
+        let base = self.functions.len();
+        let mut remaining_fields = 1 << 20;
+        let mut envs: Vec<(usize, Vec<Field>)> = Vec::new();
         let mut stack: Vec<Saved> = Vec::new();
-        let mut pool: Vec<Vec<u64>> = Vec::new();
+        let mut pool: Vec<(Vec<u64>, Vec<Value>)> = Vec::new();
         let (mut cur, mut pc, mut entered) = (entry.0, 0usize, Span::default());
         let mut call_polls = 0u8;
+        // The trap in flight: the first one raised wins (ADR 0269).
+        let mut pending: Option<Diagnostic> = None;
         // As `Vm::attach_backtrace`: the innermost frame at the fault, each
         // caller at the call that entered the frame inside it.
         let trace = |mut d: Diagnostic,
@@ -151,7 +452,7 @@ impl CoreVm {
             }
             d
         };
-        loop {
+        'run: loop {
             let f = &self.functions[cur];
             let step = execute_ops_from(
                 &f.code,
@@ -159,130 +460,671 @@ impl CoreVm {
                 &mut words,
                 &mut [],
                 &[],
-                &mut [],
+                &mut vals,
                 &self.tables,
                 poll,
             );
-            match step {
-                Err(d) => return Err(trace(d, None, cur, entered, &stack)),
+            // A fault raised by this step, already traced; `None` for `resume`.
+            let fault = match step {
+                Err(d) => Some(trace(d, None, cur, entered, &stack)),
+                Ok(StepExit::Host(action)) => match &f.hosts[action as usize] {
+                    Host::Write {
+                        stderr,
+                        newline,
+                        reg,
+                        ty,
+                        span,
+                    } => {
+                        let value = if is_word(ty) {
+                            word_value(ty, words[*reg])
+                        } else {
+                            vals[*reg].clone()
+                        };
+                        let end = if *newline { "\n" } else { "" };
+                        match out(*stderr, &format!("{value}{end}")) {
+                            Ok(()) => continue,
+                            Err(e) => {
+                                let d = Diagnostic::new("SHK-R006", *span, e.to_string());
+                                Some(trace(d, None, cur, entered, &stack))
+                            }
+                        }
+                    }
+                    Host::Trap {
+                        code,
+                        message,
+                        span,
+                    } => {
+                        let d = Diagnostic::new(code, *span, message.as_str());
+                        Some(trace(d, None, cur, entered, &stack))
+                    }
+                    // The trap in flight is raised again below.
+                    Host::Resume => None,
+                },
                 Ok(StepExit::Return(reg)) => {
+                    let word = is_word(&f.result);
                     let value = words[reg];
-                    let Some(caller) = stack.pop() else {
-                        return Ok(literal(&f.result, value));
+                    let companion = f.pair[reg].map(|c| words[c]);
+                    let moved = if word {
+                        UNIT
+                    } else {
+                        std::mem::replace(&mut vals[reg], UNIT)
                     };
-                    pool.push(std::mem::replace(&mut words, caller.words));
-                    words[caller.ret] = value;
+                    let Some(caller) = stack.pop() else {
+                        return Ok(if word {
+                            word_value(&f.result, value)
+                        } else {
+                            moved
+                        });
+                    };
+                    let callee_words = std::mem::replace(&mut words, caller.words);
+                    let callee_vals = std::mem::replace(&mut vals, caller.vals);
+                    pool.push((callee_words, callee_vals));
+                    if caller.ret_word {
+                        words[caller.ret] = value;
+                    } else {
+                        vals[caller.ret] = moved;
+                    }
+                    if let (Some(dst), Some(w)) = (caller.ret_pair, companion) {
+                        words[dst] = w;
+                    }
                     (cur, pc, entered) = (caller.func, caller.pc, caller.entered);
+                    continue;
                 }
-                Ok(StepExit::CallSelf(site, resume, span)) => {
+                Ok(StepExit::CallSelf(site, resume, span)) => 'call: {
                     let site = &f.calls[site as usize];
-                    let callee = &self.functions[site.callee];
+                    let (target, env) = match site.action {
+                        Action::Environment(id) => {
+                            if site.args.is_empty() {
+                                words[site.ret] = id as u64;
+                                pc = resume;
+                                continue 'run;
+                            }
+                            if envs.len() >= 65536 || site.args.len() > remaining_fields {
+                                let d = Diagnostic::new(
+                                    "SHK-R005",
+                                    span,
+                                    "closure environment limit exceeded",
+                                );
+                                break 'call Some(trace(d, None, cur, entered, &stack));
+                            }
+                            remaining_fields -= site.args.len();
+                            let fields = site
+                                .args
+                                .iter()
+                                .map(|&(r, word)| {
+                                    if word {
+                                        Field::Word(words[r])
+                                    } else {
+                                        Field::Val(vals[r].clone())
+                                    }
+                                })
+                                .collect();
+                            words[site.ret] = (base + envs.len()) as u64;
+                            envs.push((id, fields));
+                            pc = resume;
+                            continue 'run;
+                        }
+                        Action::Capture(src, index) => {
+                            match &envs[words[src] as usize - base].1[index] {
+                                Field::Word(w) => words[site.ret] = *w,
+                                Field::Val(v) => vals[site.ret] = v.clone(),
+                            }
+                            pc = resume;
+                            continue 'run;
+                        }
+                        Action::Direct(id) => (id, None),
+                        Action::Dyn { table, slot } => {
+                            (self.vtables[words[table] as usize][slot], None)
+                        }
+                        Action::Indirect(src) => {
+                            let handle = words[src];
+                            let key = handle as usize;
+                            let id = if key < base { key } else { envs[key - base].0 };
+                            match self.functions[id].item_target {
+                                Some(target) => (target, None),
+                                None => (id, Some(handle)),
+                            }
+                        }
+                    };
+                    let callee = &self.functions[target];
                     call_polls = call_polls.wrapping_add(1);
                     if call_polls == 0
                         && let Some(check) = poll
                         && let Err(d) = check(span)
                     {
-                        return Err(trace(d, None, cur, entered, &stack));
+                        break 'call Some(trace(d, None, cur, entered, &stack));
                     }
                     // As `Vm::invoke_body`: entering a frame while
                     // CALL_DEPTH_LIMIT frames are active traps at the callee.
                     if stack.len() + 1 >= crate::CALL_DEPTH_LIMIT {
+                        // Vm::apply checks depth at the call before pushing a closure.
+                        if env.is_some() {
+                            let d = Diagnostic::new("SHK-R005", span, "call depth limit exceeded");
+                            break 'call Some(trace(d, None, cur, entered, &stack));
+                        }
                         let d =
                             Diagnostic::new("SHK-R005", callee.span, "call depth limit exceeded");
-                        return Err(trace(d, Some((site.callee, span)), cur, entered, &stack));
+                        break 'call Some(trace(d, Some((target, span)), cur, entered, &stack));
                     }
-                    let mut next = pool.pop().unwrap_or_default();
+                    let (mut next, mut next_vals) = pool.pop().unwrap_or_default();
                     next.clear();
                     next.extend_from_slice(&callee.init);
-                    for (&src, (dst, _)) in site.args.iter().zip(&callee.params) {
-                        next[*dst] = words[src];
+                    next_vals.clear();
+                    next_vals.extend_from_slice(&callee.vinit);
+                    // The closure word, if any, is the environment parameter.
+                    let mut inputs = callee.inputs.iter();
+                    if let Some(handle) = env
+                        && let Some(&(dst, _)) = inputs.next()
+                    {
+                        next[dst] = handle;
+                    }
+                    for (&(src, word), &(dst, _)) in site.args.iter().zip(inputs) {
+                        if word {
+                            next[dst] = words[src];
+                        } else {
+                            next_vals[dst] = vals[src].clone();
+                        }
                     }
                     stack.push(Saved {
                         func: cur,
                         pc: resume,
                         ret: site.ret,
+                        ret_word: site.ret_word,
+                        ret_pair: site.ret_pair,
                         entered,
                         words: std::mem::replace(&mut words, next),
+                        vals: std::mem::replace(&mut vals, next_vals),
                     });
-                    (cur, pc, entered) = (site.callee, 0, span);
+                    (cur, pc, entered) = (target, 0, span);
+                    continue 'run;
                 }
                 Ok(StepExit::Done) => unreachable!("verified Core blocks end in exits"),
+            };
+            // A trap is in flight: the first one raised wins. Enter the
+            // innermost handler that covers the faulting instruction,
+            // popping frames without one.
+            if let Some(d) = fault {
+                pending.get_or_insert(d);
+            }
+            loop {
+                let at = pc - 1;
+                if let Some(&(_, _, h)) = self.functions[cur]
+                    .handlers
+                    .iter()
+                    .find(|(start, end, _)| (*start..*end).contains(&at))
+                {
+                    pc = h;
+                    break;
+                }
+                let Some(caller) = stack.pop() else {
+                    return Err(pending.take().expect("trap in flight"));
+                };
+                let callee_words = std::mem::replace(&mut words, caller.words);
+                let callee_vals = std::mem::replace(&mut vals, caller.vals);
+                pool.push((callee_words, callee_vals));
+                (cur, pc, entered) = (caller.func, caller.pc, caller.entered);
             }
         }
     }
 }
 
-fn compile_fn(p: &Program<c::Function>, f: &c::Function) -> Result<CoreFn, Unsupported> {
+/// Elide the synthetic forwarding frame for named function values. Check
+/// the complete adapter shape, since callers can also construct Core by hand.
+fn item_target(f: &c::Function) -> Option<usize> {
+    if f.lifted != Some(c::LiftedKind::FunctionItem) {
+        return None;
+    }
+    let [block] = f.blocks.as_slice() else {
+        return None;
+    };
+    let [call] = block.instructions.as_slice() else {
+        return None;
+    };
+    let c::Op::Call {
+        target: Callee::Direct(id),
+        args,
+        ..
+    } = &call.op
+    else {
+        return None;
+    };
+    let Exit::Return(v) = block.terminator.as_ref()?.kind else {
+        return None;
+    };
+    // A trait object argument is two words, which the shortcut cannot see.
+    let words = |t: &IrTy| !is_dyn(t);
+    (v == call.result.id
+        && words(&call.result.ty)
+        && block.params.iter().all(|p| words(&p.ty))
+        && args
+            .iter()
+            .copied()
+            .eq(block.params.iter().skip(1).map(|p| p.id)))
+    .then_some(id.0)
+}
+
+/// Every use of a value by an exit.
+fn exit_uses(kind: &Exit) -> Vec<ValueId> {
+    match kind {
+        Exit::Return(v) => vec![*v],
+        Exit::Jump(e) => e.args.clone(),
+        Exit::Branch {
+            condition,
+            then_,
+            else_,
+        } => std::iter::once(*condition)
+            .chain(then_.args.iter().copied())
+            .chain(else_.args.iter().copied())
+            .collect(),
+        Exit::Switch {
+            value,
+            cases,
+            default,
+        } => std::iter::once(*value)
+            .chain(
+                cases
+                    .iter()
+                    .map(|c| &c.edge)
+                    .chain(default)
+                    .flat_map(|e| e.args.iter().copied()),
+            )
+            .collect(),
+        Exit::Trap { .. } | Exit::Resume | Exit::Unreachable => vec![],
+    }
+}
+
+/// The blocks an exit may continue in.
+fn successors(kind: &Exit) -> Vec<usize> {
+    match kind {
+        Exit::Jump(e) => vec![e.target.0],
+        Exit::Branch { then_, else_, .. } => vec![then_.target.0, else_.target.0],
+        Exit::Switch { cases, default, .. } => cases
+            .iter()
+            .map(|c| &c.edge)
+            .chain(default)
+            .map(|e| e.target.0)
+            .collect(),
+        Exit::Return(_) | Exit::Trap { .. } | Exit::Resume | Exit::Unreachable => vec![],
+    }
+}
+
+/// For each instruction, by block and position, the operands that it uses
+/// for the last time: no later instruction or exit of its block uses them
+/// and they are not live out of the block, so no run of any later code,
+/// on any path or in any later iteration, reads the register again before
+/// it is defined anew. Such a use may move the value out of its register,
+/// so an update reuses storage that nothing else shares (ADR 0268). A
+/// value an instruction uses twice is never moved by it.
+///
+/// A protected block's handler is also a successor of every instruction
+/// of the block, since any of them may trap into it (ADR 0269): a value
+/// live into the handler is live throughout the protected block, so a
+/// `defer`/`errdefer` body still reads it after a trapping update there.
+fn last_uses(f: &c::Function) -> Vec<Vec<Vec<ValueId>>> {
+    use std::collections::BTreeSet;
+    let n = f.blocks.len();
+    // Per block: values used before any definition in it, and definitions.
+    let mut upward: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); n];
+    let mut defs: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); n];
+    let mut succ: Vec<Vec<usize>> = vec![vec![]; n];
+    for (b, block) in f.blocks.iter().enumerate() {
+        defs[b].extend(block.params.iter().map(|d| d.id));
+        for i in &block.instructions {
+            for v in crate::ir::seq::operands(&i.op) {
+                if !defs[b].contains(&v) {
+                    upward[b].insert(v);
+                }
+            }
+            defs[b].insert(i.result.id);
+        }
+        if let Some(t) = &block.terminator {
+            for v in exit_uses(&t.kind) {
+                if !defs[b].contains(&v) {
+                    upward[b].insert(v);
+                }
+            }
+            succ[b] = successors(&t.kind).into_iter().filter(|&s| s < n).collect();
+        }
+        if let Some(h) = block.unwind
+            && h.0 < n
+        {
+            succ[b].push(h.0);
+        }
+    }
+    // Backward liveness to the fixed point; loops are included.
+    let mut live_in = upward.clone();
+    let mut live_out: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..n).rev() {
+            let out: BTreeSet<ValueId> = succ[b]
+                .iter()
+                .flat_map(|&s| live_in[s].iter().copied())
+                .collect();
+            let mut inn = upward[b].clone();
+            inn.extend(out.difference(&defs[b]).copied());
+            if out != live_out[b] || inn != live_in[b] {
+                live_out[b] = out;
+                live_in[b] = inn;
+                changed = true;
+            }
+        }
+    }
+    f.blocks
+        .iter()
+        .enumerate()
+        .map(|(b, block)| {
+            // Walk backwards: a value is last used at its final appearance.
+            // `live_out` includes the handler's live-in values, which stay
+            // live at every instruction of the block, not just at its end.
+            let mut later = live_out[b].clone();
+            later.extend(block.terminator.iter().flat_map(|t| exit_uses(&t.kind)));
+            let mut out = vec![vec![]; block.instructions.len()];
+            for (k, i) in block.instructions.iter().enumerate().rev() {
+                let ops = crate::ir::seq::operands(&i.op);
+                for &v in &ops {
+                    let once = ops.iter().filter(|&&u| u == v).count() == 1;
+                    if once && !later.contains(&v) {
+                        out[k].push(v);
+                    }
+                }
+                later.extend(ops);
+            }
+            out
+        })
+        .collect()
+}
+
+fn compile_fn(
+    p: &Program<c::Function>,
+    f: &c::Function,
+    vtables: &mut Vec<Vec<usize>>,
+    tables: &mut Tables,
+    layouts: &mut Layouts,
+) -> Result<CoreFn, Unsupported> {
     let sig = &f.signature;
     let span = sig.item.span;
-    if sig.effects.tail.is_some() || !sig.effects.operations.is_empty() {
+    if !hosted(p, &sig.effects) {
         return Err(unsupported(span, "effects"));
     }
-    word_type(&sig.result, span)?;
+    register(p, &sig.result, span)?;
     if f.blocks.is_empty() {
-        return Err(unsupported(span, "function without body"));
+        // Verified: a bodiless function is a trait method declaration.
+        return Ok(CoreFn {
+            item_target: None,
+            name: crate::types::display_name(&sig.item.name),
+            span,
+            code: vec![],
+            init: vec![],
+            vinit: vec![],
+            params: vec![],
+            inputs: vec![],
+            result: sig.result.clone(),
+            calls: vec![],
+            pair: vec![],
+            declaration: true,
+            hosts: vec![],
+            handlers: vec![],
+        });
     }
     let mut registers = 0;
+    let mut objects = vec![];
+    let mut types: Vec<Option<&IrTy>> = Vec::new();
     for b in &f.blocks {
         for d in b
             .params
             .iter()
             .chain(b.instructions.iter().map(|i| &i.result))
         {
-            word_type(&d.ty, d.span)?;
+            register(p, &d.ty, d.span)?;
             registers = registers.max(d.id.0 + 1);
+            if is_dyn(&d.ty) {
+                objects.push(d.id.0);
+            }
+            if types.len() <= d.id.0 {
+                types.resize(d.id.0 + 1, None);
+            }
+            types[d.id.0] = Some(&d.ty);
         }
     }
+    let mut pair = vec![None; registers];
+    for (k, &d) in objects.iter().enumerate() {
+        pair[d] = Some(registers + k);
+    }
+    let ty = |v: ValueId| types[v.0].expect("verified definition");
+    // A value and its companion, each with whether it is a word.
+    let regs =
+        |v: ValueId| std::iter::once((v.0, is_word(ty(v)))).chain(pair[v.0].map(|c| (c, true)));
+    let last = last_uses(f);
     let mut out = FnBuilder {
         code: vec![],
         calls: vec![],
-        scratch: registers,
+        scratch: registers + objects.len(),
         fixups: vec![],
+        zero: None,
+        hosts: vec![],
     };
-    let mut init = vec![0; registers];
+    let mut init = vec![0; out.scratch];
+    let mut vinit = vec![UNIT; out.scratch];
     let mut starts = Vec::with_capacity(f.blocks.len());
-    for b in &f.blocks {
+    for (bi, b) in f.blocks.iter().enumerate() {
         starts.push(out.code.len());
-        for i in &b.instructions {
+        for (k, i) in b.instructions.iter().enumerate() {
             let d = i.result.id.0;
+            let at = i.result.span;
+            let rty = &i.result.ty;
+            let r = |v: ValueId| v.0 as u32;
+            let mut seq = |inst: SeqInst, out: &mut FnBuilder| -> Result<(), Unsupported> {
+                let k = u32::try_from(tables.seqs.len())
+                    .map_err(|_| unsupported(at, "sequence instructions"))?;
+                tables.seqs.push(inst);
+                out.code.push(Op::CoreSeq(k));
+                Ok(())
+            };
+            let take = |v: ValueId| last[bi][k].contains(&v);
             match &i.op {
                 c::Op::Literal(l) => init[d] = bits(*l),
-                c::Op::CheckedAdd(x, y) => out.code.push(Op::AddI64(d, x.0, y.0, i.result.span)),
+                c::Op::Text(t) => vinit[d] = Value::Lit(Lit::String(t.as_str().into())),
+                c::Op::CheckedAdd(x, y) => out.code.push(Op::AddI64(d, x.0, y.0, at)),
+                c::Op::CheckedSub(x, y) => out.code.push(Op::SubI64(d, x.0, y.0, at)),
+                c::Op::CheckedMul(x, y) => out.code.push(Op::MulI64(d, x.0, y.0, at)),
+                c::Op::CheckedDiv(x, y) => out.code.push(Op::DivI64(d, x.0, y.0, at)),
+                c::Op::CheckedRem(x, y) => out.code.push(Op::RemI64(d, x.0, y.0, at)),
+                // `-x` is `0 - x`, as the evaluator's overflow reports it.
+                c::Op::CheckedNeg(x) => {
+                    let zero = out.zero();
+                    out.code.push(Op::SubI64(d, zero, x.0, at));
+                }
+                // Verified: scalar operands, which are words.
+                c::Op::Compare(cmp, x, y) => out.code.push(match cmp {
+                    Compare::Eq => Op::EqU64(d, x.0, y.0),
+                    Compare::Ne => Op::NeU64(d, x.0, y.0),
+                    Compare::Lt => Op::LtI64(d, x.0, y.0),
+                    Compare::Le => Op::LeI64(d, x.0, y.0),
+                    Compare::Gt => Op::GtI64(d, x.0, y.0),
+                    Compare::Ge => Op::GeI64(d, x.0, y.0),
+                }),
+                c::Op::Not(x) => out.code.push(Op::NotBool(d, x.0)),
+                c::Op::Concat(x, y) => out.code.push(Op::StrAdd(d as u32, r(*x), r(*y))),
+                c::Op::Array(items) => seq(
+                    SeqInst::Array(
+                        d as u32,
+                        items.iter().map(|v| slot(ty(*v), *v)).collect(),
+                        at,
+                    ),
+                    &mut out,
+                )?,
+                c::Op::Length(s) => seq(SeqInst::Length(d as u32, r(*s)), &mut out)?,
+                c::Op::ByteLength(s) => seq(SeqInst::ByteLength(d as u32, r(*s)), &mut out)?,
+                c::Op::Index(s, k) => seq(
+                    SeqInst::Index(slot(&i.result.ty, i.result.id), r(*s), r(*k), at),
+                    &mut out,
+                )?,
+                c::Op::View { source, start, end } => seq(
+                    SeqInst::View(d as u32, r(*source), r(*start), r(*end), at),
+                    &mut out,
+                )?,
+                c::Op::Update {
+                    source,
+                    index,
+                    value,
+                } => seq(
+                    SeqInst::Update(
+                        d as u32,
+                        r(*source),
+                        take(*source),
+                        r(*index),
+                        slot(ty(*value), *value),
+                        at,
+                    ),
+                    &mut out,
+                )?,
+                c::Op::Push(source, value) => seq(
+                    SeqInst::Push(
+                        d as u32,
+                        r(*source),
+                        take(*source),
+                        slot(ty(*value), *value),
+                        at,
+                    ),
+                    &mut out,
+                )?,
+                c::Op::Own(s) => seq(SeqInst::Own(d as u32, r(*s), at), &mut out)?,
                 c::Op::Call {
-                    target: Callee::Direct(id),
+                    target,
                     args,
                     effects,
-                } if effects.tail.is_none() && effects.operations.is_empty() => {
-                    if p.functions[id.0].blocks.is_empty() {
-                        return Err(unsupported(i.result.span, "call without body"));
+                } => {
+                    if !hosted(p, effects) {
+                        return Err(unsupported(at, "effectful call"));
                     }
-                    let site = u32::try_from(out.calls.len())
-                        .map_err(|_| unsupported(i.result.span, "call sites"))?;
-                    out.calls.push(Site {
-                        callee: id.0,
-                        args: args.iter().map(|a| a.0).collect(),
-                        ret: d,
-                    });
-                    out.code.push(Op::CallSelf(site, i.result.span));
+                    let (action, receiver) = match target {
+                        // Verified: never a bodiless declaration.
+                        Callee::Direct(id) => (Action::Direct(id.0), None),
+                        Callee::Closure(v) => (Action::Indirect(v.0), None),
+                        Callee::Dyn { receiver, method } => {
+                            // Verified: the target is a trait method declaration.
+                            let (_, slot) = p.functions[method.0]
+                                .declaration
+                                .ok_or(unsupported(at, "dyn method"))?;
+                            let table = pair[receiver.0].ok_or(unsupported(at, "dyn receiver"))?;
+                            (Action::Dyn { table, slot }, Some((receiver.0, true)))
+                        }
+                    };
+                    let args = receiver
+                        .into_iter()
+                        .chain(args.iter().flat_map(|a| regs(*a)))
+                        .collect();
+                    out.site(action, args, d, is_word(&i.result.ty), pair[d], at)?;
                 }
-                c::Op::Call {
-                    target: Callee::Direct(_),
-                    ..
-                } => return Err(unsupported(i.result.span, "effectful call")),
-                c::Op::Call { .. } => return Err(unsupported(i.result.span, "indirect call")),
-                c::Op::CheckedDiv(..) => return Err(unsupported(i.result.span, "division")),
-                c::Op::Perform(..) => return Err(unsupported(i.result.span, "perform")),
-                c::Op::Record(_) | c::Op::Field(..) => {
-                    return Err(unsupported(i.result.span, "record"));
+                c::Op::Environment(g, args) => {
+                    // Environment fields and projections are single registers.
+                    if args.iter().any(|a| pair[a.0].is_some()) {
+                        return Err(unsupported(at, "trait object capture"));
+                    }
+                    let args = args.iter().map(|a| (a.0, is_word(ty(*a)))).collect();
+                    out.site(Action::Environment(g.0), args, d, true, None, at)?
                 }
-                c::Op::Variant(..) | c::Op::IsVariant(..) => {
-                    return Err(unsupported(i.result.span, "variant"));
+                c::Op::Capture(env, index) => {
+                    if pair[d].is_some() {
+                        return Err(unsupported(at, "trait object capture"));
+                    }
+                    let action = Action::Capture(env.0, index.0);
+                    out.site(action, vec![], d, is_word(&i.result.ty), None, at)?
                 }
-                c::Op::Array(_) | c::Op::Length(_) | c::Op::Index(..) | c::Op::View { .. } => {
-                    return Err(unsupported(i.result.span, "array"));
+                c::Op::Closure(_, env) => out.code.push(Op::Copy(d, env.0)),
+                c::Op::Perform(op, args) => match (console(p, *op), args.as_slice()) {
+                    // Functions, environments and trait objects have no
+                    // printed form of their own here.
+                    (Some(k), [v]) if stored(p, ty(*v), at).is_ok() => {
+                        let host = out.host(Host::Write {
+                            stderr: k == 2,
+                            newline: k != 0,
+                            reg: v.0,
+                            ty: ty(*v).clone(),
+                            span: at,
+                        });
+                        out.code.push(Op::Host(host));
+                    }
+                    _ => return Err(unsupported(at, "perform")),
+                },
+                c::Op::Record(fields) => {
+                    let IrTy::Adt(id, _) = rty else {
+                        unreachable!("verified record")
+                    };
+                    let mut args: Vec<_> = fields.iter().collect();
+                    args.sort_by_key(|(f, _)| *f);
+                    let args = args
+                        .into_iter()
+                        .map(|(_, v)| part(p, ty(*v), *v, at))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let r = layouts.record(p, *id);
+                    let make = if r.tuple {
+                        Make::Variant(r.tag, args)
+                    } else {
+                        Make::Record(
+                            RecordLayout {
+                                name: r.tag,
+                                names: r.names,
+                                slots: r.slots,
+                            },
+                            args,
+                        )
+                    };
+                    out.code
+                        .push(Op::Make(d as u32, tables.makes.len() as u32, at));
+                    tables.makes.push(make);
                 }
-                c::Op::Environment(..) | c::Op::Capture(..) | c::Op::Closure(..) => {
-                    return Err(unsupported(i.result.span, "closure"));
+                c::Op::Field(v, field) => {
+                    let IrTy::Adt(id, _) = ty(*v) else {
+                        unreachable!("verified field")
+                    };
+                    let f = layouts.field(p, tables, *id, field.0);
+                    out.code.push(Op::Field(
+                        slot(rty, i.result.id),
+                        v.0 as u32,
+                        f,
+                        Access::Copy,
+                    ));
+                }
+                c::Op::Variant(variant, args) => {
+                    let IrTy::Adt(id, _) = rty else {
+                        unreachable!("verified variant")
+                    };
+                    let (tag, _) = layouts.tag(p, tables, *id, variant.0);
+                    let args = args
+                        .iter()
+                        .map(|v| part(p, ty(*v), *v, at))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    out.code
+                        .push(Op::Make(d as u32, tables.makes.len() as u32, at));
+                    tables.makes.push(Make::Variant(tag, args));
+                }
+                c::Op::IsVariant(v, variant) => {
+                    let IrTy::Adt(id, _) = ty(*v) else {
+                        unreachable!("verified variant test")
+                    };
+                    let (_, tag) = layouts.tag(p, tables, *id, variant.0);
+                    out.code.push(Op::TagIs(d as u32, v.0 as u32, tag));
+                }
+                c::Op::MakeDyn { value, methods } => {
+                    // The concrete value is one word; a sequence object would
+                    // need its value register too.
+                    if !is_word(ty(*value)) {
+                        return Err(unsupported(at, "trait object of a sequence"));
+                    }
+                    let table: Vec<usize> = methods.iter().map(|m| m.0).collect();
+                    let index = match vtables.iter().position(|t| *t == table) {
+                        Some(k) => k,
+                        None => {
+                            vtables.push(table);
+                            vtables.len() - 1
+                        }
+                    };
+                    let companion = pair[d].ok_or(unsupported(at, "dyn"))?;
+                    init[companion] = index as u64;
+                    out.code.push(Op::Copy(d, value.0));
                 }
             }
         }
@@ -292,7 +1134,7 @@ fn compile_fn(p: &Program<c::Function>, f: &c::Function) -> Result<CoreFn, Unsup
             .ok_or(unsupported(b.span, "open block"))?;
         match &t.kind {
             Exit::Return(v) => out.code.push(Op::Return(v.0)),
-            Exit::Jump(e) => out.edge(f, e, t.span),
+            Exit::Jump(e) => out.edge(f, &pair, e, &[], t.span),
             Exit::Branch {
                 condition,
                 then_,
@@ -301,16 +1143,77 @@ fn compile_fn(p: &Program<c::Function>, f: &c::Function) -> Result<CoreFn, Unsup
                 // Fall into the then edge; jump to the else edge's copies.
                 let test = out.code.len();
                 out.code.push(Op::Branch(condition.0, false, usize::MAX));
-                out.edge(f, then_, t.span);
+                out.edge(f, &pair, then_, &[], t.span);
                 let otherwise = out.code.len();
                 out.code[test] = Op::Branch(condition.0, false, otherwise);
-                out.edge(f, else_, t.span);
+                out.edge(f, &pair, else_, &[], t.span);
             }
-            Exit::Switch { .. } => return Err(unsupported(t.span, "switch")),
-            Exit::Trap { .. } => return Err(unsupported(t.span, "trap")),
-            Exit::Unreachable => return Err(unsupported(t.span, "unreachable")),
+            Exit::Switch {
+                value,
+                cases,
+                default,
+            } => {
+                let IrTy::Adt(id, _) = ty(*value) else {
+                    unreachable!("verified switch")
+                };
+                let flag = out.scratch;
+                out.scratch += 1;
+                for (k, case) in cases.iter().enumerate() {
+                    // The last case of an exhaustive switch needs no test.
+                    let tested = default.is_some() || k + 1 < cases.len();
+                    let test = out.code.len();
+                    if tested {
+                        let (_, tag) = layouts.tag(p, tables, *id, case.variant.0);
+                        out.code.push(Op::TagIs(flag as u32, value.0 as u32, tag));
+                        out.code.push(Op::Branch(flag, false, usize::MAX));
+                    }
+                    let fields = match &p.adts[id.0].shape {
+                        Shape::Enum(vs) => vs[case.variant.0].1.len(),
+                        Shape::Record(_) => unreachable!("verified switch"),
+                    };
+                    let payload: Vec<Source> = (0..fields as u32)
+                        .map(|k| Source::Part(*value, k))
+                        .collect();
+                    out.edge(f, &pair, &case.edge, &payload, t.span);
+                    if tested {
+                        let next = out.code.len();
+                        out.code[test + 1] = Op::Branch(flag, false, next);
+                    }
+                }
+                if let Some(e) = default {
+                    out.edge(f, &pair, e, &[], t.span);
+                }
+            }
+            Exit::Trap { code, message } => {
+                let code = TRAP_CODES
+                    .iter()
+                    .find(|c| **c == code.as_str())
+                    .ok_or(unsupported(t.span, "trap code"))?;
+                let host = out.host(Host::Trap {
+                    code,
+                    message: message.clone(),
+                    span: t.span,
+                });
+                out.code.push(Op::Host(host));
+            }
+            Exit::Resume => {
+                let host = out.host(Host::Resume);
+                out.code.push(Op::Host(host));
+            }
+            Exit::Unreachable => out.code.push(Op::Unreachable(t.span)),
         }
     }
+    starts.push(out.code.len());
+    let handlers = f
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(b, block)| {
+            block
+                .unwind
+                .map(|h| (starts[b], starts[b + 1], starts[h.0]))
+        })
+        .collect();
     for (at, block) in std::mem::take(&mut out.fixups) {
         let Op::Jump(_, span) = out.code[at] else {
             unreachable!("jump fixup")
@@ -318,58 +1221,331 @@ fn compile_fn(p: &Program<c::Function>, f: &c::Function) -> Result<CoreFn, Unsup
         out.code[at] = Op::Jump(starts[block], span);
     }
     init.resize(out.scratch, 0);
+    vinit.resize(out.scratch, UNIT);
     let entry = &f.blocks[0];
+    let inputs = entry.params.iter().flat_map(|d| regs(d.id)).collect();
+    pair.resize(out.scratch, None);
     Ok(CoreFn {
+        item_target: item_target(f),
         name: crate::types::display_name(&sig.item.name),
         span,
         code: out.code,
         init,
+        vinit,
         params: entry
             .params
             .iter()
             .map(|d| (d.id.0, d.ty.clone()))
             .collect(),
+        inputs,
         result: sig.result.clone(),
         calls: out.calls,
+        pair,
+        declaration: false,
+        hosts: out.hosts,
+        handlers,
     })
+}
+
+/// A field or payload of an ADT value being built, read from its slot.
+fn part(
+    p: &Program<c::Function>,
+    ty: &IrTy,
+    v: ValueId,
+    span: Span,
+) -> Result<(Slot, bool), Unsupported> {
+    stored(p, ty, span)?;
+    Ok((slot(ty, v), false))
+}
+
+/// Where a parameter of an edge's target gets its value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// A register: a word, or a value register if the flag says so.
+    Reg(usize, bool),
+    /// Part `k` of the payload of the variant value in register `v`.
+    Part(ValueId, u32),
+}
+
+/// The value-table entries of the ADTs met so far, shared by every
+/// function of the program.
+#[derive(Default)]
+struct Layouts {
+    records: std::collections::HashMap<usize, Record>,
+    tags: std::collections::HashMap<(usize, usize), (Tag, u32)>,
+    fields: std::collections::HashMap<(usize, usize), u32>,
+}
+
+/// A record ADT as the evaluator stores it: field names sorted, each
+/// declared field at `slots[k]` of them. A tuple keeps declaration order.
+#[derive(Clone)]
+struct Record {
+    tag: Tag,
+    declared: Vec<String>,
+    names: Arc<[String]>,
+    slots: Box<[usize]>,
+    tuple: bool,
+}
+
+impl Layouts {
+    fn record(&mut self, p: &Program<c::Function>, id: AdtId) -> Record {
+        self.records
+            .entry(id.0)
+            .or_insert_with(|| {
+                let adt = &p.adts[id.0];
+                let declared: Vec<String> = match &adt.shape {
+                    Shape::Record(fields) => fields.iter().map(|f| f.item.name.clone()).collect(),
+                    Shape::Enum(_) => vec![],
+                };
+                let mut sorted = declared.clone();
+                sorted.sort();
+                let slots = declared
+                    .iter()
+                    .map(|n| sorted.binary_search(n).expect("declared field"))
+                    .collect();
+                Record {
+                    tag: Tag::from(adt.item.name.as_str()),
+                    declared,
+                    names: sorted.into(),
+                    slots,
+                    tuple: adt.item.name == shiki_syntax::TUPLE,
+                }
+            })
+            .clone()
+    }
+
+    fn field(&mut self, p: &Program<c::Function>, t: &mut Tables, id: AdtId, f: usize) -> u32 {
+        if let Some(i) = self.fields.get(&(id.0, f)) {
+            return *i;
+        }
+        let r = self.record(p, id);
+        let i = t.fields.len() as u32;
+        t.fields.push(FieldRef {
+            name: r.declared[f].clone(),
+            slot: if r.tuple { f } else { r.slots[f] },
+            names: (!r.tuple).then_some(r.names),
+        });
+        self.fields.insert((id.0, f), i);
+        i
+    }
+
+    /// The tag of variant `v` of enum `id`, and its index in `tags`.
+    fn tag(&mut self, p: &Program<c::Function>, t: &mut Tables, id: AdtId, v: usize) -> (Tag, u32) {
+        self.tags
+            .entry((id.0, v))
+            .or_insert_with(|| {
+                let Shape::Enum(variants) = &p.adts[id.0].shape else {
+                    unreachable!("verified enum")
+                };
+                let name = variants[v].0.name.clone();
+                let i = t.tags.len() as u32;
+                t.tags.push(name.clone());
+                (Tag::from(name), i)
+            })
+            .clone()
+    }
 }
 
 struct FnBuilder {
     code: Vec<Op>,
     calls: Vec<Site>,
-    /// The first register past every SSA value; grows with copy temporaries.
+    /// The first register past every SSA value; grows with copy
+    /// temporaries and switch flags.
     scratch: usize,
     /// Jumps whose target is the start of a block.
     fixups: Vec<(usize, usize)>,
+    /// A word register that always holds zero, for `-x`.
+    zero: Option<usize>,
+    hosts: Vec<Host>,
 }
 
 impl FnBuilder {
-    /// Transfer the arguments to the destination parameters simultaneously,
-    /// through temporaries when a parameter is also a source, then jump.
-    fn edge(&mut self, f: &c::Function, e: &Edge, span: Span) {
+    fn site(
+        &mut self,
+        action: Action,
+        args: Vec<(usize, bool)>,
+        ret: usize,
+        ret_word: bool,
+        ret_pair: Option<usize>,
+        span: Span,
+    ) -> Result<(), Unsupported> {
+        let site = u32::try_from(self.calls.len()).map_err(|_| unsupported(span, "call sites"))?;
+        self.calls.push(Site {
+            action,
+            args,
+            ret,
+            ret_word,
+            ret_pair,
+        });
+        self.code.push(Op::CallSelf(site, span));
+        Ok(())
+    }
+
+    fn host(&mut self, host: Host) -> u32 {
+        self.hosts.push(host);
+        (self.hosts.len() - 1) as u32
+    }
+
+    fn zero(&mut self) -> usize {
+        *self.zero.get_or_insert_with(|| {
+            self.scratch += 1;
+            self.scratch - 1
+        })
+    }
+
+    /// Move `src` into register `d` of a parameter of type `ty` (a word
+    /// register unless `ty` is a value-register type).
+    fn transfer(&mut self, d: usize, ty: &IrTy, src: Source) {
+        match src {
+            Source::Reg(s, true) => self.code.push(Op::Copy(d, s)),
+            Source::Reg(s, false) => self.code.push(Op::CopyV(d as u32, s as u32)),
+            Source::Part(v, k) => {
+                let i = d as u32;
+                let dst = match ty {
+                    IrTy::Bool => Slot::Word(Kind::Bool, i),
+                    t if is_word(t) => Slot::Word(Kind::Int, i),
+                    _ => Slot::Val(i),
+                };
+                self.code.push(Op::Payload(dst, v.0 as u32, k));
+            }
+        }
+    }
+
+    /// Transfer `implicit` and then the edge's arguments to the target's
+    /// parameters simultaneously, through temporaries when a parameter is
+    /// also a source, then jump. Each temporary lives in the same kind of
+    /// register as its parameter: a value register for every type that
+    /// [`is_value_reg`], so two arrays, strings or ADT values swapped across
+    /// a loop backedge go through value-register temporaries.
+    fn edge(
+        &mut self,
+        f: &c::Function,
+        pair: &[Option<usize>],
+        e: &Edge,
+        implicit: &[Source],
+        span: Span,
+    ) {
         let params = &f.blocks[e.target.0].params;
-        let moves: Vec<(usize, usize)> = params
+        // An argument moves the kind of register its parameter has.
+        let sources = implicit
             .iter()
-            .zip(&e.args)
-            .map(|(d, s)| (d.id.0, s.0))
-            .filter(|(d, s)| d != s)
-            .collect();
-        let overlaps = moves.iter().any(|(d, _)| moves.iter().any(|(_, s)| s == d));
+            .map(|s| (*s, None))
+            .chain(e.args.iter().map(|v| (Source::Reg(v.0, true), Some(v.0))));
+        let mut moves: Vec<(usize, Source, IrTy)> = vec![];
+        for (d, (src, from)) in params.iter().zip(sources) {
+            // A Unit carries no state: its word is always zero and its
+            // value register always holds `()`, so it needs no copy.
+            if d.ty == IrTy::Unit {
+                continue;
+            }
+            let src = match src {
+                Source::Reg(s, _) => Source::Reg(s, is_word(&d.ty)),
+                part => part,
+            };
+            if src != Source::Reg(d.id.0, is_word(&d.ty)) {
+                moves.push((d.id.0, src, d.ty.clone()));
+            }
+            // A trait object's companion word moves with it.
+            if let (Some(dc), Some(sc)) = (pair[d.id.0], from.and_then(|s| pair[s]))
+                && dc != sc
+            {
+                moves.push((dc, Source::Reg(sc, true), IrTy::Int));
+            }
+        }
+        let reads = |s: &Source, d: usize, word: bool| match *s {
+            Source::Reg(r, w) => r == d && w == word,
+            // A payload is read from the variant's value register.
+            Source::Part(v, _) => v.0 == d && !word,
+        };
+        let overlaps = moves
+            .iter()
+            .any(|(d, _, t)| moves.iter().any(|(_, s, _)| reads(s, *d, is_word(t))));
         if overlaps {
             let base = self.scratch;
             self.scratch += moves.len();
-            for (k, (_, s)) in moves.iter().enumerate() {
-                self.code.push(Op::Copy(base + k, *s));
+            for (k, (_, s, t)) in moves.iter().enumerate() {
+                self.transfer(base + k, t, *s);
             }
-            for (k, (d, _)) in moves.iter().enumerate() {
-                self.code.push(Op::Copy(*d, base + k));
+            for (k, (d, _, t)) in moves.iter().enumerate() {
+                self.transfer(*d, t, Source::Reg(base + k, is_word(t)));
             }
         } else {
-            for (d, s) in &moves {
-                self.code.push(Op::Copy(*d, *s));
+            for (d, s, t) in &moves {
+                self.transfer(*d, t, *s);
             }
         }
         self.fixups.push((self.code.len(), e.target.0));
         self.code.push(Op::Jump(usize::MAX, span));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether each `Update` and `Push` of the function named `name` takes
+    /// its source out of the register, in instruction order.
+    fn takes(src: &str, name: &str) -> Vec<bool> {
+        let ast = shiki_syntax::parse(src).unwrap();
+        let checked = crate::check(&ast).unwrap();
+        let p = crate::ir::lower_checked_to_core(&checked).unwrap();
+        let f = p
+            .functions
+            .iter()
+            .find(|f| f.signature.item.name == name)
+            .unwrap();
+        let last = last_uses(f);
+        let mut out = vec![];
+        for (b, block) in f.blocks.iter().enumerate() {
+            for (k, i) in block.instructions.iter().enumerate() {
+                if let c::Op::Update { source, .. } | c::Op::Push(source, _) = &i.op {
+                    out.push(last[b][k].contains(source));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn an_element_assignment_reuses_the_target_after_its_bounds_check() {
+        // The bounds check reads `a` before the update in the same block:
+        // the update is still its last use (ADR 0268).
+        let src = "fn set() -> Array[Int] { let mut a = [1, 2, 3]; a[1] = 9; a }
+fn nested() -> Array[Array[Int]] { let mut m = [[1, 2], [3, 4]]; m[1][0] = 7; m }
+fn pushed() -> Array[Int] { let mut a = [1]; a = a.push(2); a = a.push(3); a }
+fn joined(c: Bool) -> Array[Int] { let mut a = [1, 2]; if c { a[0] = 5 } else { () }; a[1] += 40; a }";
+        assert_eq!(takes(src, "set"), vec![true]);
+        // The inner row is an alias of `m`'s element: moved, then copied at
+        // run time because `m` still shares it; `m` itself is reused.
+        assert_eq!(takes(src, "nested"), vec![true, true]);
+        assert_eq!(takes(src, "pushed"), vec![true, true]);
+        assert_eq!(takes(src, "joined"), vec![true, true]);
+    }
+
+    #[test]
+    fn a_later_use_or_a_use_in_another_block_keeps_the_source() {
+        let src = "fn kept() -> Int { let mut a = [1, 2, 3]; let b = a.push(4); a.len() + b.len() }
+fn both() -> Array[Array[Int]] { let a = [1, 2]; [a.push(3), a] }
+fn later(c: Bool) -> Int { let a = [1, 2]; let b = a.push(3); if c { a.len() } else { b.len() } }";
+        assert_eq!(takes(src, "kept"), vec![false]);
+        assert_eq!(takes(src, "both"), vec![false]);
+        assert_eq!(takes(src, "later"), vec![false]);
+        // An update in one arm is the last use of a value defined before the
+        // branch on that path; the other arm still reads it.
+        let src = "fn arm(c: Bool) -> Int { let mut a = [1, 2]; if c { a[0] = 5; a.len() } else { a.len() } }";
+        assert_eq!(takes(src, "arm"), vec![true]);
+    }
+
+    #[test]
+    fn a_value_a_cleanup_handler_reads_is_never_taken_in_its_protected_block() {
+        // A `push` may trap after taking its source; the handler of its
+        // block then prints `a`, so `a` stays in its register (ADR 0269).
+        // Without a cleanup reading it, the push still reuses the storage.
+        let src = "fn kept() -> Int effects { Console } { let mut a = [1]; defer { println(a) }; a = a.push(2); a.len() }
+fn other() -> Int effects { Console } { let mut a = [1]; let b = [0]; defer { println(b) }; a = a.push(2); a.len() }
+fn plain() -> Int { let mut a = [1]; a = a.push(2); a.len() }";
+        assert_eq!(takes(src, "kept"), vec![false]);
+        assert_eq!(takes(src, "other"), vec![true]);
+        assert_eq!(takes(src, "plain"), vec![true]);
     }
 }

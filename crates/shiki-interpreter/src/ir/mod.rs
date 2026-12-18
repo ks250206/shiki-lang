@@ -5,14 +5,23 @@
 use shiki_syntax::Span;
 use std::collections::BTreeSet;
 
+mod cleanup;
 pub mod core;
 mod dump;
 pub mod hir;
 mod lower;
+mod mono;
+mod pattern;
 mod run;
+pub mod seq;
 mod verify;
 pub use dump::{CORE_DUMP_HEADER, dump_core, ty as dump_ty};
-pub use lower::{lower_checked_to_core, lower_to_core, lower_to_hir};
+pub use lower::{
+    CONSOLE, lower_checked_to_core, lower_to_core, lower_to_hir, lower_to_hir_with_traits,
+};
+pub use mono::{
+    MAX_INSTANCES, MAX_TYPE_DEPTH, MAX_TYPE_SIZE, lower_reachable, monomorphize, roots,
+};
 pub use run::{CoreMain, Executable, compile, prepare_main};
 pub use verify::{Declaration, Verified, Violation, ViolationKind, verify};
 
@@ -33,7 +42,7 @@ impl std::error::Error for Unsupported {}
 
 macro_rules! indices {
     ($($id:ident),*) => {$(
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $id(pub usize);
     )*};
 }
@@ -71,7 +80,7 @@ pub struct Named {
     pub span: Span,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Adt {
     pub module: ModuleId,
     pub item: Named,
@@ -79,21 +88,22 @@ pub struct Adt {
     pub shape: Shape,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Shape {
     Record(Vec<Field>),
     Enum(Vec<(Named, Vec<Field>)>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Field {
     pub item: Named,
     pub ty: IrTy,
 }
 
 /// Structural equality after resolution. Parameters are scoped to the
-/// enclosing declaration. Core instances must be closed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// enclosing declaration. Core instances must be closed. The order is
+/// structural too, so instance keys sort the same on every run (ADR 0265).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IrTy {
     Unit,
     Never,
@@ -112,7 +122,7 @@ pub enum IrTy {
 
 /// Concrete capabilities in stable order plus the optional rank-one tail.
 /// An empty row alone proves neither termination nor freedom from traps.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Effects {
     pub operations: BTreeSet<EffectOpId>,
     pub tail: Option<RowParamId>,

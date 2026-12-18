@@ -129,3 +129,59 @@ fn fmt_normalizes_local_modifiers() {
         "fn f(local v: StrView, local: Int) -> Int {\n  let local mut w = v\n  w = w.trim()\n  w.len() + local\n}\n"
     );
 }
+
+/// The Core pipeline (ADR 0268, #467) runs views and `local` borrows: the
+/// same trap as the evaluator, recorded as the `core` route, and the same
+/// SHK-T016 before any pipeline is chosen.
+#[test]
+fn core_pipeline_matches_legacy_on_views_and_lifetimes() {
+    let dir = tempdir().unwrap();
+    let trap = "fn head(local xs: Slice[Int]) -> Int { let local p = xs.view(0, 2); p[0] + p[1] }
+fn cut(local v: StrView, hi: Int) -> Int { v.view(1, hi).byte_len() }
+fn main() {
+  let mut a = [1, 2, 3];
+  let b = a;
+  a[0] = 9;
+  let r = head(b.as_slice()) + cut(\"🍎式ABC\".as_view(), 9)
+}
+";
+    let escape = "fn first(local xs: Slice[Int]) -> Slice[Int] { xs }\nfn main() {}\n";
+    for (name, src) in [("trap.shiki", trap), ("escape.shiki", escape)] {
+        fs::write(dir.path().join(name), src).unwrap();
+        let trace = dir.path().join(format!("{name}.jsonl"));
+        let run = |pipeline: &str| {
+            let _ = fs::remove_file(&trace);
+            let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+                .current_dir(dir.path())
+                .args(["run", name, "--format=json", "--pipeline", pipeline])
+                .env("SHIKI_PIPELINE_TRACE", &trace)
+                .env_remove("SHIKI_PIPELINE")
+                .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
+                .output()
+                .unwrap();
+            let route = fs::read_to_string(&trace).unwrap_or_default();
+            (
+                out.status.code(),
+                String::from_utf8(out.stderr).unwrap(),
+                route,
+            )
+        };
+        let (core_status, core_err, core_route) = run("core");
+        let (legacy_status, legacy_err, _) = run("legacy");
+        assert_eq!(
+            (core_status, &core_err),
+            (legacy_status, &legacy_err),
+            "{name}"
+        );
+        assert_eq!(core_status, Some(1), "{name}");
+        let d: Value = serde_json::from_str(core_err.lines().next().unwrap()).unwrap();
+        if name == "trap.shiki" {
+            assert_eq!(d["code"], "SHK-R007");
+            assert_eq!(d["message"], "view 1..<9 out of bounds for length 5");
+            let route: Value = serde_json::from_str(core_route.lines().next().unwrap()).unwrap();
+            assert_eq!(route["actualRoute"], "core", "{core_route}");
+        } else {
+            assert_eq!(d["code"], "SHK-T016");
+        }
+    }
+}

@@ -144,8 +144,8 @@ pub fn interpreter(
     if requested == Requested::Legacy || requested == Requested::Core && forced_legacy() {
         return Ok(None);
     }
-    // A policy only grants effects, which the Core subset has none of; leave
-    // its validation and use to the evaluator.
+    // A policy grants effects; Core does not enforce one (it performs only
+    // Console), so leave a policy's validation and use to the evaluator.
     let prepared = if policy {
         Err(shiki_interpreter::Unsupported {
             span: Span::default(),

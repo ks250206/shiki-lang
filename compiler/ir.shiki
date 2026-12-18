@@ -196,6 +196,16 @@ pub enum Op {
   Literal(Literal),
   CheckedAdd(Int, Int),
   CheckedDiv(Int, Int),
+  // Int `-`, `*`, `%` and unary `-` with the evaluator's traps (#465).
+  CheckedSub(Int, Int),
+  CheckedMul(Int, Int),
+  CheckedRem(Int, Int),
+  CheckedNeg(Int),
+  // A comparison mnemonic (`eq`, `ne`, `lt`, `le`, `gt`, `ge`) and its
+  // operands (#465).
+  Compare(String, Int, Int),
+  // Bool `!` (#465).
+  Not(Int),
   Call(Callee, Array[Int], Effects),
   Perform(Int, Array[Int]),
   // (field, value) pairs in written order.
@@ -208,9 +218,21 @@ pub enum Op {
   Index(Int, Int),
   // Source, start and end.
   View(Int, Int, Int),
+  // The sequence operations of ADR 0268: a string constant, UTF-8 bytes,
+  // an updated copy (source, index, value), an appended copy, string
+  // concatenation and an owned copy of a view.
+  Text(String),
+  ByteLength(Int),
+  Update(Int, Int, Int),
+  Push(Int, Int),
+  Concat(Int, Int),
+  Own(Int),
   Environment(Int, Array[Int]),
   Capture(Int, Int),
   Closure(Int, Int),
+  // A concrete value and its method table, one function per declaration
+  // of the result's trait in slot order (ADR 0265).
+  MakeDyn(Int, Array[Int]),
 }
 
 pub struct Instruction {
@@ -228,6 +250,8 @@ pub enum Exit {
   // Code and message.
   Trap(String, String),
   Unreachable,
+  // Raise the trap in flight again (ADR 0269, #468).
+  Resume,
 }
 
 pub struct Terminator {
@@ -235,15 +259,36 @@ pub struct Terminator {
   pub kind: Exit,
 }
 
-// `BasicBlock`; `terminator` is None for an open block.
+// `BasicBlock`; `terminator` is None for an open block. `unwind` is the
+// cleanup handler a trap in the block enters (ADR 0269, #468).
 pub struct Block {
   pub span: Span,
   pub params: Array[Definition],
   pub instructions: Array[Instruction],
   pub terminator: Option[Terminator],
+  pub unwind: Option[Int],
 }
 
+pub enum FunctionKind {
+  Plain,
+  Lambda,
+  FunctionItem,
+}
+
+// Provenance of a monomorphized function: the HIR function and its type
+// arguments (ADR 0265).
+pub struct Instance {
+  pub source: Int,
+  pub types: Array[Ty],
+}
+
+// `declaration` is `Some((trait, slot))` for the bodiless declaration of a
+// trait method, the only target of `Callee.Dyn` (ADR 0265).
 pub struct Function {
+  pub kind: FunctionKind,
+  pub instance: Option[Instance],
+  pub declaration: Option[(Int, Int)],
+  pub captures: Array[Ty],
   pub signature: Signature,
   pub blocks: Array[Block],
 }
@@ -279,13 +324,22 @@ pub fn behavior(op: Op) -> Behavior {
     },
     Op.CheckedAdd(_, _) => Behavior.Trap,
     Op.CheckedDiv(_, _) => Behavior.Trap,
+    Op.CheckedSub(_, _) => Behavior.Trap,
+    Op.CheckedMul(_, _) => Behavior.Trap,
+    Op.CheckedRem(_, _) => Behavior.Trap,
+    Op.CheckedNeg(_) => Behavior.Trap,
     Op.Index(_, _) => Behavior.Trap,
     Op.View(_, _, _) => Behavior.Trap,
+    Op.Update(_, _, _) => Behavior.Trap,
     Op.Record(_) => Behavior.Resource,
     Op.Variant(_, _) => Behavior.Resource,
     Op.Array(_) => Behavior.Resource,
+    Op.Push(_, _) => Behavior.Resource,
+    Op.Concat(_, _) => Behavior.Resource,
+    Op.Own(_) => Behavior.Resource,
     Op.Environment(_, _) => Behavior.Resource,
     Op.Closure(_, _) => Behavior.Resource,
+    Op.MakeDyn(_, _) => Behavior.Resource,
     _ => Behavior.Total,
   }
 }
@@ -709,9 +763,38 @@ fn op(ts: Array[Tok], i: Int) -> Result[(Op, Int), String] {
       return Ok((Op.Literal(Literal.Bool(n == "true")), next))
     }
     return Ok((Op.Literal(Literal.Int(n.to_int().ok_or("bad constant " + n)?)), next))
-  } else if w == "checked_add" || w == "checked_div" || w == "index" {
+  } else if w == "checked_add" || w == "checked_div" || w == "checked_sub" || w == "checked_mul" || w == "checked_rem" || w == "index" || w == "push" || w == "concat" {
     let (a, b, i) = two_values(ts, i)?
-    return Ok((if w == "checked_add" { Op.CheckedAdd(a, b) } else if w == "checked_div" { Op.CheckedDiv(a, b) } else { Op.Index(a, b) }, i))
+    let operation = if w == "checked_add" {
+      Op.CheckedAdd(a, b)
+    } else if w == "checked_div" {
+      Op.CheckedDiv(a, b)
+    } else if w == "checked_sub" {
+      Op.CheckedSub(a, b)
+    } else if w == "checked_mul" {
+      Op.CheckedMul(a, b)
+    } else if w == "checked_rem" {
+      Op.CheckedRem(a, b)
+    } else if w == "index" {
+      Op.Index(a, b)
+    } else if w == "push" {
+      Op.Push(a, b)
+    } else {
+      Op.Concat(a, b)
+    }
+    return Ok((operation, i))
+  } else if w == "text" {
+    let (t, i) = text(ts, i)?
+    return Ok((Op.Text(t), i))
+  } else if w == "byte_length" || w == "own" {
+    let (v, i) = indexed(ts, i, "v")?
+    return Ok((if w == "own" { Op.Own(v) } else { Op.ByteLength(v) }, i))
+  } else if is_compare(w) {
+    let (a, b, i) = two_values(ts, i)?
+    return Ok((Op.Compare(w, a, b), i))
+  } else if w == "checked_neg" || w == "not" {
+    let (v, i) = indexed(ts, i, "v")?
+    return Ok((if w == "not" { Op.Not(v) } else { Op.CheckedNeg(v) }, i))
   } else if w == "call" {
     let mut i = i
     let mut target = Callee.Direct(0)
@@ -774,18 +857,41 @@ fn op(ts: Array[Tok], i: Int) -> Result[(Op, Int), String] {
   } else if w == "length" {
     let (v, i) = indexed(ts, i, "v")?
     return Ok((Op.Length(v), i))
-  } else if w == "view" {
+  } else if w == "view" || w == "update" {
     let (source, start, i) = two_values(ts, i)?
     let i = sym(ts, i, ",")?
     let (end, i) = indexed(ts, i, "v")?
-    return Ok((Op.View(source, start, end), i))
+    return Ok((if w == "view" { Op.View(source, start, end) } else { Op.Update(source, start, end) }, i))
   } else if w == "closure" {
     let (f, i) = indexed(ts, i, "f")?
     let i = sym(ts, i, ",")?
     let (env, i) = indexed(ts, i, "v")?
     return Ok((Op.Closure(f, env), i))
+  } else if w == "make_dyn" {
+    let (value, i) = indexed(ts, i, "v")?
+    let mut i = sym(ts, i, "[")?
+    let mut methods: Array[Int] = []
+    while !is_sym(ts, i, "]") {
+      if !methods.is_empty() {
+        i = sym(ts, i, ",")?
+      }
+      let (f, next) = indexed(ts, i, "f")?
+      methods = methods.push(f)
+      i = next
+    }
+    return Ok((Op.MakeDyn(value, methods), i + 1))
   }
   Err("unknown operation " + w)
+}
+
+// The mnemonics of `Compare` (#465).
+pub fn is_compare(w: String) -> Bool {
+  w == "eq" || w == "ne" || w == "lt" || w == "le" || w == "gt" || w == "ge"
+}
+
+// Whether a comparison is an ordering, which takes only Int operands.
+pub fn is_ordering(w: String) -> Bool {
+  w != "eq" && w != "ne"
 }
 
 pub fn behavior_name(b: Behavior) -> String {
@@ -818,6 +924,8 @@ fn exit(ts: Array[Tok], w: String, i: Int) -> Result[(Exit, Int), String] {
     Ok((Exit.Trap(code, message), i))
   } else if w == "unreachable" {
     Ok((Exit.Unreachable, i))
+  } else if w == "resume" {
+    Ok((Exit.Resume, i))
   } else {
     Err("unknown line " + w)
   }
@@ -967,7 +1075,7 @@ fn line(r: Reader, ts: Array[Tok]) -> Result[Reader, String] {
     let (row, i) = row(ts, i)?
     done(ts, i)?
     let signature = Signature { module_id, item, params: [], result, row }
-    r.function = Some(Function { signature, blocks: [] })
+    r.function = Some(Function { signature, kind: FunctionKind.Plain, instance: None, declaration: None, captures: [], blocks: [] })
     return Ok(r)
   }
   let mut f = r.function.ok_or("unexpected " + head + " outside a function")?
@@ -979,7 +1087,57 @@ fn line(r: Reader, ts: Array[Tok]) -> Result[Reader, String] {
     r.function = None
     return Ok(r)
   }
+  if head == "lifted" {
+    if f.kind != FunctionKind.Plain || f.instance.is_some() || f.declaration.is_some() || !f.signature.params.is_empty() || !f.captures.is_empty() || !f.blocks.is_empty() || r.block.is_some() {
+      return Err("unexpected lifted declaration")
+    }
+    if is_word(ts, i, "lambda") {
+      f.kind = FunctionKind.Lambda
+    } else if is_word(ts, i, "item") {
+      f.kind = FunctionKind.FunctionItem
+    } else {
+      return Err("unknown lifted kind")
+    }
+    done(ts, i + 1)?
+    r.function = Some(f)
+    return Ok(r)
+  }
+  if head == "instance" || head == "declares" {
+    if f.instance.is_some() || f.declaration.is_some() || !f.signature.params.is_empty() || !f.captures.is_empty() || !f.blocks.is_empty() || r.block.is_some() {
+      return Err("unexpected " + head + " declaration")
+    }
+    if head == "instance" {
+      let (source, i) = indexed(ts, i, "h")?
+      let i = sym(ts, i, "[")?
+      let (types, i) = ty_list(ts, i, "]")?
+      done(ts, i)?
+      f.instance = Some(Instance { source, types })
+    } else {
+      let (t, i) = indexed(ts, i, "tr")?
+      let i = sym(ts, i, ".")?
+      let (slot, i) = number(ts, i)?
+      done(ts, i)?
+      f.declaration = Some((t, slot))
+    }
+    r.function = Some(f)
+    return Ok(r)
+  }
+  if head == "capture" {
+    if !f.blocks.is_empty() || r.block.is_some() {
+      return Err("capture after the first block")
+    }
+    let i = number_at(ts, i, "capture ", f.captures.len())?
+    let i = sym(ts, i, ":")?
+    let (t, i) = ty(ts, i)?
+    done(ts, i)?
+    f.captures = f.captures.push(t)
+    r.function = Some(f)
+    return Ok(r)
+  }
   if head == "param" {
+    if !f.captures.is_empty() {
+      return Err("param after capture")
+    }
     if !f.blocks.is_empty() || r.block.is_some() {
       return Err("param after the first block")
     }
@@ -999,8 +1157,15 @@ fn line(r: Reader, ts: Array[Tok]) -> Result[Reader, String] {
       let expected = r.function.unwrap().blocks.len()
       let _ = indexed_at(ts, 0, "b", expected)?
       let (at, i) = span(ts, i)?
+      let mut unwind = None
+      let mut i = i
+      if is_word(ts, i, "unwind") {
+        let (h, j) = indexed(ts, i + 1, "b")?
+        unwind = Some(h)
+        i = j
+      }
       done(ts, i)?
-      r.block = Some(Block { span: at, params: [], instructions: [], terminator: None })
+      r.block = Some(Block { span: at, params: [], instructions: [], terminator: None, unwind })
       return Ok(r)
     },
     None => {},
@@ -1161,6 +1326,9 @@ pub fn read(text: String) -> Result[Program, String] {
   assert read(head + f + "end f9\n").unwrap_err() == "line 6: expected f0, found f9"
   assert read(head + "fn f3 m0 \"f\" @0:0..1 -> Int !{}\n").unwrap_err() == "line 3: expected f0, found f3"
   assert read(head + "fn f0 m0 \"f\" @0:0..1 -> Int !{}\n  b1 @0:0..1\n").unwrap_err() == "line 4: expected b0, found b1"
+  let decl = head + "fn f0 m0 \"f\" @0:0..1 -> Int !{}\n"
+  assert read(decl + "  capture 1: Int\nend f0\n").is_err()
+  assert read(decl + "  capture 0: Int\n  capture 0: Bool\nend f0\n").is_err()
   let open = head + "fn f0 m0 \"f\" @0:0..1 -> Int !{}\n  b0 @0:0..1\n    open\n"
   assert read(open + "    v0: Int = const 1 [total] @0:0..1\nend f0\n").unwrap_err() == "line 6: unexpected v0 outside a block"
   assert read(open + "    return v0 @0:0..1\nend f0\n").unwrap_err() == "line 6: unexpected return outside a block"
@@ -1178,4 +1346,18 @@ pub fn read(text: String) -> Result[Program, String] {
   assert ascending(Set.new().insert(-1).insert(3).insert(Int.MIN)) == [3, Int.MIN, -1]
   let p = read("shiki-core v1 sources 18446744073709551615\n").unwrap()
   assert p.source_file_count == -1
+}
+
+@test fn reads_instances_declarations_and_make_dyn() {
+  let head = "shiki-core v1 sources 1\nmodule m0 \"main\" @0:0..0\ntrait tr0 \"Score\" @0:0..0\n"
+  let decl = "fn f0 m0 \"score\" @0:0..1 -> Int !{}\n  declares tr0.0\n  param 0 \"self\" @0:0..1: dyn tr0\nend f0\n"
+  let inst = "fn f1 m0 \"id\" @0:0..1 -> Int !{}\n  instance h3 [Int, dyn tr0]\n  param 0 \"x\" @0:0..1: Int\n  b0 @0:0..1\n    v0: Int = param @0:0..1\n    v1: dyn tr0 = make_dyn v0 [f1, f2] [resource] @0:0..1\n    return v0 @0:0..1\nend f1\n"
+  let p = read(head + decl + inst).unwrap()
+  assert p.functions[0].declaration == Some((0, 0))
+  assert p.functions[0].blocks.is_empty()
+  assert p.functions[1].instance.unwrap().types == [Ty.Int, Ty.Dyn(0, [])]
+  assert p.functions[1].blocks[0].instructions[0].op == Op.MakeDyn(0, [1, 2])
+  let late = "fn f0 m0 \"f\" @0:0..1 -> Int !{}\n  param 0 \"x\" @0:0..1: Int\n"
+  assert read(head + late + "  declares tr0.0\nend f0\n").unwrap_err() == "line 6: unexpected declares declaration"
+  assert read(head + late + "  instance h0 []\nend f0\n").unwrap_err() == "line 6: unexpected instance declaration"
 }

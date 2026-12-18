@@ -200,7 +200,8 @@ CORE_UNSUPPORTED_PROBE = (
     '}\r\n'
 )
 
-# A Phase 1b-shaped program (if, checked +, direct call) used by the fallback self-test.
+# A Phase 1b-shaped program (if, checked +, direct call) used by the fallback self-test; the F64
+# comparison keeps it outside the Core subset, so the interpreter still reports it unsupported.
 FALLBACK_SELF_TEST_CASE = CoreCase(
     name="self-test-if-add-call",
     text=(
@@ -208,7 +209,7 @@ FALLBACK_SELF_TEST_CASE = CoreCase(
         '  x + 1\r\n'
         '}\r\n'
         'fn main() effects { Console } {\r\n'
-        '  println(if add_one(1) == 2 { add_one(40) } else { 0 })\r\n'
+        '  println(if add_one(1) == 2 && 0.5 < 1.0 { add_one(40) } else { 0 })\r\n'
         '}\r\n'
     ),
     stdout=b"41\n",

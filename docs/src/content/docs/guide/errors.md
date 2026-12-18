@@ -263,4 +263,45 @@ fn main() effects { Console } {
 (42, "sum\n")
 ```
 
+## 脱出ごとの後始末の順序と回数
 
+`defer` と `errdefer` は、ブロックごとに登録順の 1 本のスタックを共有します。ブロックを抜けるときは、抜けるブロックのうち内側のものから順に、それぞれのスタックを逆順に実行します。どの後始末も、1 回の脱出につき高々 1 回だけ実行されます。
+
+- ブロックの末尾まで実行して抜けたときは `defer` だけを実行し、`errdefer` はそのブロックの値が `Err(...)` のときだけ実行します。正常に抜けた内側ブロックの `errdefer` は、その後で外側が `Err` を返しても実行されません。
+- `return v` と `?` による早期脱出は、関数内のすべての外側ブロックの後始末を実行します。`errdefer` を実行するのは `v` が `Err(...)` のときで、`?` が `None` を返すときは実行せず、`Err(e)` を返すときは必ず実行します。
+- `break` と `continue` は、抜けるループの内側にあるブロックの `defer` だけを実行します。ループ本体の `defer` は反復ごと（`continue`・`break` を含む）に 1 回、関数直下の `defer` は関数を抜けるときに 1 回です。
+- トラップ（`SHK-R001` のオーバーフローや `SHK-R002` のゼロ除算など）では、有効なすべての `defer` と `errdefer` を登録の逆順に実行してから、呼び出し元へトラップを伝えます。後始末の途中で別のトラップが起きた場合、その後始末だけを打ち切り、残りの後始末を実行したうえで最初のトラップを報告します。トラップの位置とバックトレースは変わりません。
+- `requires` は本体より前に評価し、失敗すると本体の後始末を 1 つも実行せずに `SHK-R004` で止まります。`ensures` は本体の後始末をすべて実行した後に、どの `return`・`?`・末尾の値に対しても `result` を束縛して評価します。
+- 後始末から `return`・`?`・外側のループへの `break`/`continue` で抜けないでください。型検査はこのような後始末を受け付けますが、Core への変換は未対応として拒否します（ADR 0269）。`--pipeline core` ではプログラム全体が拒否され、`--pipeline auto` では従来の評価器で実行されますが、その動作は規定されていません。
+
+```shiki
+fn step(n: Int) -> Result[Int, Int] effects { Console } {
+  defer { println(1) }
+  errdefer { println(2) }
+  for i in 0..<3 {
+    defer { println(10 + i) }
+    if i == n { return Err(i) }
+  }
+  Ok(n)
+}
+
+fn main() effects { Console } {
+  println(match step(1) { Ok(v) => v, Err(e) => 0 - e })
+  println(match step(5) { Ok(v) => v, Err(e) => 0 - e })
+}
+```
+
+```text title="実行結果"
+10
+11
+2
+1
+-1
+10
+11
+12
+1
+5
+```
+
+この例は `Int` だけを出力するので `--pipeline core` でも実行できます。`--pipeline core` は、この規則を脱出ごとに展開した Core IR として実行します（[ADR 0269](https://github.com/ks250206/shiki-lang/blob/main/specification/0269-unified-early-exits-cleanup-and-postconditions.md)）。トラップで実行する後始末は、ブロックごとのハンドラ（`unwind bN`）として明示されます。`shiki build file.shiki --target core-ir` で確認できます。

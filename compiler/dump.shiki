@@ -71,12 +71,37 @@ fn adt(index: Int, a: ir.Adt) -> String {
 fn function(index: Int, f: ir.Function) -> String {
   let sig = f.signature
   let mut out = "fn f" + ir.index_text(index) + " m" + ir.index_text(sig.module_id) + " " + named(sig.item) + " -> " + ty(sig.result) + " " + row(sig.row) + "\n"
+  out += match f.kind {
+    ir.FunctionKind.Plain => "",
+    ir.FunctionKind.Lambda => "  lifted lambda\n",
+    ir.FunctionKind.FunctionItem => "  lifted item\n",
+  }
+  match f.instance {
+    Some(inst) => {
+      out += "  instance h" + ir.index_text(inst.source) + " [" + list(inst.types) + "]\n"
+    },
+    None => {},
+  }
+  match f.declaration {
+    Some((t, slot)) => {
+      out += "  declares tr" + ir.index_text(t) + "." + ir.index_text(slot) + "\n"
+    },
+    None => {},
+  }
   for (i, p) in sig.params.iter().enumerate() {
     let suffix = if p.is_local { " local" } else { "" }
     out += "  param " + ir.index_text(i) + " " + named(p.item) + ": " + ty(p.ty) + suffix + "\n"
   }
+  for (i, t) in f.captures.iter().enumerate() {
+    out += "  capture " + ir.index_text(i) + ": " + ty(t) + "\n"
+  }
   for (b, block) in f.blocks.iter().enumerate() {
-    out += "  b" + ir.index_text(b) + " " + span(block.span) + "\n"
+    // A protected block names its cleanup handler (ADR 0269).
+    let handler = match block.unwind {
+      Some(h) => " unwind b" + ir.index_text(h),
+      None => "",
+    }
+    out += "  b" + ir.index_text(b) + " " + span(block.span) + handler + "\n"
     for p in block.params {
       out += "    v" + ir.index_text(p.id) + ": " + ty(p.ty) + " = param " + span(p.span) + "\n"
     }
@@ -117,6 +142,7 @@ fn exit(e: ir.Exit, at: String) -> String {
     },
     ir.Exit.Trap(code, message) => "    trap " + quote(code) + " " + quote(message) + " " + at + "\n",
     ir.Exit.Unreachable => "    unreachable " + at + "\n",
+    ir.Exit.Resume => "    resume " + at + "\n",
   }
 }
 
@@ -143,6 +169,12 @@ fn op(o: ir.Op) -> String {
     ir.Op.Literal(ir.Literal.Bool(b)) => "const " + b.to_string(),
     ir.Op.CheckedAdd(a, b) => "checked_add " + v(a) + ", " + v(b),
     ir.Op.CheckedDiv(a, b) => "checked_div " + v(a) + ", " + v(b),
+    ir.Op.CheckedSub(a, b) => "checked_sub " + v(a) + ", " + v(b),
+    ir.Op.CheckedMul(a, b) => "checked_mul " + v(a) + ", " + v(b),
+    ir.Op.CheckedRem(a, b) => "checked_rem " + v(a) + ", " + v(b),
+    ir.Op.CheckedNeg(a) => "checked_neg " + v(a),
+    ir.Op.Compare(c, a, b) => c + " " + v(a) + ", " + v(b),
+    ir.Op.Not(a) => "not " + v(a),
     ir.Op.Call(target, args, r) => {
       let callee = match target {
         ir.Callee.Direct(f) => "f" + ir.index_text(f),
@@ -166,9 +198,22 @@ fn op(o: ir.Op) -> String {
     ir.Op.Length(x) => "length " + v(x),
     ir.Op.Index(a, i) => "index " + v(a) + ", " + v(i),
     ir.Op.View(source, start, end) => "view " + v(source) + ", " + v(start) + ", " + v(end),
+    ir.Op.Text(t) => "text " + quote(t),
+    ir.Op.ByteLength(x) => "byte_length " + v(x),
+    ir.Op.Update(source, i, x) => "update " + v(source) + ", " + v(i) + ", " + v(x),
+    ir.Op.Push(a, x) => "push " + v(a) + ", " + v(x),
+    ir.Op.Concat(a, b) => "concat " + v(a) + ", " + v(b),
+    ir.Op.Own(x) => "own " + v(x),
     ir.Op.Environment(f, xs) => "environment f" + ir.index_text(f) + "(" + values(xs) + ")",
     ir.Op.Capture(x, f) => "capture " + v(x) + "." + ir.index_text(f),
     ir.Op.Closure(f, env) => "closure f" + ir.index_text(f) + ", " + v(env),
+    ir.Op.MakeDyn(x, methods) => {
+      let mut fs: Array[String] = []
+      for m in methods {
+        fs = fs.push("f" + ir.index_text(m))
+      }
+      "make_dyn " + v(x) + " [" + fs.join(", ") + "]"
+    },
   }
 }
 

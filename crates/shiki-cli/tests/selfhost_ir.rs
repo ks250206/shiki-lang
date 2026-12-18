@@ -47,11 +47,14 @@ fn kind(k: &ViolationKind) -> String {
         MissingTerminator => "MissingTerminator".into(),
         UndefinedValue => "UndefinedValue".into(),
         MissingEntry => "MissingEntry".into(),
+        InvalidDeclaration => "InvalidDeclaration".into(),
+        DeclarationTarget(f) => format!("DeclarationTarget(f{})", f.0),
         DuplicateDefinition => "DuplicateDefinition".into(),
         ValueOutOfRange => "ValueOutOfRange".into(),
         DominanceViolation => "DominanceViolation".into(),
         UnknownBlock(b) => format!("UnknownBlock(b{})", b.0),
         UnknownModule(m) => format!("UnknownModule(m{})", m.0),
+        InvalidEnvironment(f) => format!("InvalidEnvironment(f{})", f.0),
         UnknownFunction(f) => format!("UnknownFunction(f{})", f.0),
         UnknownAdt(a) => format!("UnknownAdt(a{})", a.0),
         UnknownTrait(t) => format!("UnknownTrait(tr{})", t.0),
@@ -74,6 +77,11 @@ fn kind(k: &ViolationKind) -> String {
         DuplicateCase(v) => format!("DuplicateCase(#{})", v.0),
         NonExhaustiveSwitch(v) => format!("NonExhaustiveSwitch(#{})", v.0),
         UndeclaredEffect(e) => format!("UndeclaredEffect(e{})", e.0),
+        LocalEscape => "LocalEscape".into(),
+        HandlerParams => "HandlerParams".into(),
+        ResumeOutsideHandler => "ResumeOutsideHandler".into(),
+        ReturnInHandler => "ReturnInHandler".into(),
+        UnwindCycle => "UnwindCycle".into(),
         other => panic!("no report spelling for {other:?}"),
     }
 }
@@ -251,6 +259,7 @@ fn corpus_covers_every_rejection() {
         "DominanceViolation",
         "UnknownBlock(",
         "UnknownModule(",
+        "InvalidEnvironment(",
         "UnknownFunction(",
         "UnknownAdt(",
         "UnknownTrait(",
@@ -269,6 +278,7 @@ fn corpus_covers_every_rejection() {
         "DuplicateCase(",
         "NonExhaustiveSwitch(",
         "UndeclaredEffect(",
+        "LocalEscape",
     ] {
         assert!(
             reports
