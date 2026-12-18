@@ -1,5 +1,6 @@
 pub mod javascript;
 mod native_cache;
+pub mod object;
 mod runtime_library;
 
 use serde_json::json;

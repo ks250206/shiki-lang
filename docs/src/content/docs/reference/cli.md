@@ -42,6 +42,7 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 | `shiki build file.shiki --target wasm -o app.wasm` | [Wasm を生成して検証](../../guide/build/) |
 | `shiki build file.shiki --target native --explain` | [ネイティブコードが速い経路に入ったか、更新がコピーになる箇所を表示](../../guide/build/) |
 | `shiki run file.shiki --target native` | ホスト用にコンパイルして実行 |
+| `shiki run file.shiki --target jit` / `shiki test file.shiki --target jit` | [Cranelift でプロセス内にコンパイルして実行](#cranelift-jit)。全体を実行前に判定し、範囲外なら何も実行せずに `SHK-B001` |
 | `shiki test file.shiki` | 検査後に `@test` 付き関数を実行。テストが 1 つも無ければ `no tests found` と表示（終了コード 0） |
 | `shiki test --filter TEXT` / `--failed` | [名前に `TEXT` を含むテスト、前回失敗したテストだけを実行](../../guide/contracts/#テストを選んで実行する) |
 | `shiki test --no-capture` | 成功したテストの出力も表示（既定では失敗したテストの出力だけを表示） |
@@ -104,6 +105,19 @@ shiki build app.shiki --target core-ir | shiki run compiler/main.shiki --stdin -
 ```
 
 検査に通れば `ok` を 1 行表示します。通らなければ違反ごとに `関数 宣言 ブロック 命令 値 Span 種類` を 1 行で表示します（例: `f1 - b3 i0 v5 @2:39..82 TypeMismatch(Int, Bool)`）。無い要素は `-` です。並び順と種類は `ir::verify` と同じです。入力が dump として読めないときは `! line N: 理由` を表示します。Rust 版との一致は `cargo test -p shiki-cli --test selfhost_ir` で確かめます。このテストは共有コーパス `compiler/ir_corpus.shiki` の全例で、dump がバイト単位で一致すること、拒否の理由が一致することを確かめます。コーパスは `SHIKI_BLESS=1` を付けて同じテストを実行すると再生成されます。`shiki test compiler` はコーパスの全例を Shiki だけで検査します。
+
+## Cranelift JIT
+
+`shiki run --target jit` と `shiki test --target jit` は、型検査したプログラム全体を Core IR に変換・検証し、Cranelift で機械語にしてから実行します（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)）。既定の `shiki run`・`shiki test` は変わりません。対象は Int・Bool・Unit の関数、`let`、`if`、`return`、直接呼び出しと再帰、検査付きの `+` と `/`、属性のない `@test` と比較でない `assert` です。終了コード、テキストと `--format json` の診断（コード、メッセージ、UTF-8 バイト範囲、`SHIKI_BACKTRACE` のバックトレース）、`shiki test` の報告はインタプリタと一致します。
+
+```sh
+shiki run app.shiki --target jit
+shiki test app.shiki --target jit --format json
+```
+
+範囲外の構文（文字列、比較、効果、`@test(...)` など）が 1 つでもあれば、どのテストも実行せずに最初の位置を `SHK-B001` で示します。インタプリタへは戻りません。`--pipeline legacy`、`--coverage-lcov`、`--watch`、`--policy`、`--stdin`、`--` 以降の引数、`shiki build --target jit` は使えません。
+
+`SHIKI_JIT_TIMINGS=FILE` を設定すると、実行ごとに読み込みと型検査（`frontendUs`）、Core IR への変換と検証（`lowerUs`）、Cranelift のコンパイル（`codegenUs`）、1 回目の実行（`executionUs`）、プロセス開始からの時間（`processUs`）を 1 行の JSON で追記します。`SHIKI_JIT_ITERATIONS=N` を加えると、`run` は同じコードで `main` をさらに N 回実行し、1 回あたりの中央値と p95 を記録します。`python3 -B scripts/bench_jit.py` は毎回新しいプロセスで計測し、中央値と p95 をまとめます。
 
 ## 診断の読み方
 

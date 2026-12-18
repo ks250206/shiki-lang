@@ -282,6 +282,13 @@ pub struct TestCase {
     pub(crate) levels: Vec<(Option<usize>, Option<usize>)>,
 }
 
+impl TestCase {
+    /// Whether a `@before_each` or `@after_each` runs around this test.
+    pub fn has_hooks(&self) -> bool {
+        self.levels.iter().any(|l| *l != (None, None))
+    }
+}
+
 /// Every test in declaration order, each case expanded in written order.
 pub(crate) fn plan(g: &Globals, program: &Program) -> Fallible<Vec<TestCase>> {
     let scopes = hooks(program)?;

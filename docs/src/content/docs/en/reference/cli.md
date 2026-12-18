@@ -9,9 +9,10 @@ description: Complete command reference, flags, exit codes, JSON diagnostics, en
 | :--- | :--- |
 | `shiki new NAME [--lib]` / `shiki init [--name NAME]` | Create or initialize a Shiki package |
 | `shiki check [PATH] [--all] [--policy FILE] [--profile strict] [--watch]` | Static type, effect, contract, and SQL policy checking |
-| `shiki run [PATH] [--target interpreter\|native\|wasm\|js\|gpu] [--policy FILE] [--watch] [-- ARGS...]` | Check and execute `main` (including optional GPU tensor execution) |
+| `shiki run [PATH] [--target interpreter\|jit\|native\|wasm\|js\|gpu] [--policy FILE] [--watch] [-- ARGS...]` | Check and execute `main` (including optional GPU tensor execution) |
 | `shiki build PATH --target TARGET [--bindings LANG] [--explain] [-o OUT]` | Build Native, WASI Wasm, JS/TS, Browser, Component, WIT, MIR, or Python/Rust/C# FFI |
 | `shiki test [PATH] [--filter TEXT] [--failed] [-u] [--watch] [--timeout-ms N] [--coverage-lcov FILE] [--junit FILE] [--no-capture]` | Run `@test` functions with snapshots, LCOV coverage, and JUnit XML |
+| `shiki run PATH --target jit` / `shiki test [PATH] --target jit` | [Compile in-process with Cranelift and run](#cranelift-jit); the whole program is checked first, and anything unsupported exits with `SHK-B001` before it runs |
 | `shiki fmt [PATH] [--check] [--stdout]` | Canonical code formatter |
 | `shiki lint [PATH] [--fix]` | Static lint checks (`SHK-W001`–`W009`) and auto-formatting |
 | `shiki doc [PATH] [--format json]` | Generate Markdown/JSON API documentation (`pub` items & associated constants) |
@@ -52,6 +53,19 @@ shiki build app.shiki --target core-ir | shiki run compiler/main.shiki --stdin -
 
 A program that verifies prints one `ok` line. Otherwise each violation is one `function declaration block instruction value span kind` line, for example `f1 - b3 i0 v5 @2:39..82 TypeMismatch(Int, Bool)`. A missing part is `-`. The order and the kinds are those of `ir::verify`. Text that is not a dump prints `! line N: reason`. `cargo test -p shiki-cli --test selfhost_ir` checks that the dump matches the Rust one byte for byte and that the rejection reasons match on every case of the shared corpus `compiler/ir_corpus.shiki`. Run the same test with `SHIKI_BLESS=1` to regenerate the corpus. `shiki test compiler` checks every corpus case in Shiki alone.
 
+## Cranelift JIT
+
+`shiki run --target jit` and `shiki test --target jit` lower the whole checked program to Core IR, verify it, compile it to machine code with Cranelift and only then run it ([ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)). The default `shiki run` and `shiki test` are unchanged. The subset is functions over Int, Bool and Unit with `let`, `if`, `return`, direct and recursive calls, checked `+` and `/`, plain `@test` functions and `assert` on a condition that is not a comparison. Exit codes, text and `--format json` diagnostics (code, message, UTF-8 byte span, and the `SHIKI_BACKTRACE` backtrace) and `shiki test` reports match the interpreter.
+
+```sh
+shiki run app.shiki --target jit
+shiki test app.shiki --target jit --format json
+```
+
+If any construct is outside the subset (strings, comparisons, effects, `@test(...)` and so on), nothing runs, not even the supported tests: the first one is reported as `SHK-B001`, and there is no fallback to the interpreter. `--pipeline legacy`, `--coverage-lcov`, `--watch`, `--policy`, `--stdin`, program arguments after `--` and `shiki build --target jit` are rejected.
+
+With `SHIKI_JIT_TIMINGS=FILE`, each run appends one JSON line with the time spent loading and type checking (`frontendUs`), lowering and verifying Core IR (`lowerUs`), compiling with Cranelift (`codegenUs`), in the first execution (`executionUs`) and since the process started (`processUs`). With `SHIKI_JIT_ITERATIONS=N`, `run` also calls the same compiled `main` N more times and records the per-iteration median and p95. `python3 -B scripts/bench_jit.py` measures fresh processes and summarizes medians and p95s.
+
 ## Diagnostic Code Families
 
 | Code Range | Category |
@@ -77,6 +91,7 @@ A program that verifies prints one `ok` line. Otherwise each violation is one `f
 - Exit codes: `0` success, `1` diagnostic/runtime error, `2` CLI usage error.
 - `SHIKI_BACKTRACE=1|always|full|0|never`: control runtime trap backtraces (`run`, `test`, `--watch`, `--format json`).
 - `SHIKI_EXCERPT=1|0`: force-enable or suppress source caret excerpts.
+- `SHIKI_JIT_TIMINGS=<path>` / `SHIKI_JIT_ITERATIONS=N`: append separated frontend, lowering, Cranelift and execution timings of `--target jit` runs, and repeat `main` N times for warm timings.
 - `SHIKI_BUILD_CACHE=/abs/path|off`: configure or disable native AOT build caching.
 - `SHIKI_REGISTRY=<url-or-path>`: default package registry when `--registry` is omitted.
 - `SHIKI_CACHE_DIR=/abs/path`: cache directory for Git dependencies and downloaded archives.

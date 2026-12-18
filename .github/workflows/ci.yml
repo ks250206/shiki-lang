@@ -406,6 +406,9 @@ jobs:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --locked --features gpu
+      - run: cargo test --locked -p shiki-interpreter --test native_clif --test native_jit
+      # shiki run/test --target jit and C99 object dev link on each host ABI (ADR 0274, ADR 0275).
+      - run: cargo test --locked -p shiki-cli --test jit --test native_object
 
   transports:
     needs: scope

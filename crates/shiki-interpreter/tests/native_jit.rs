@@ -1,0 +1,215 @@
+//! The Cranelift JIT runtime of `shiki run/test --target jit` (ADR 0274):
+//! every result and trap (code, span, message, backtrace) equals the
+//! evaluator's, and nothing runs before the whole program compiled.
+#![cfg(not(target_family = "wasm"))]
+
+use shiki_interpreter::{
+    CALL_DEPTH_LIMIT, TestOptions, check,
+    ir::{
+        self, Extensions, Literal,
+        core::{Edge, Exit},
+    },
+    native_codegen::jit::{self, Deadline, Rejection},
+};
+use shiki_syntax::{Diagnostic, Span, parse};
+use std::time::{Duration, Instant};
+
+const CHOOSE: &str = "\u{feff}// 分岐で選ばれた加算だけが溢れる\r\nfn choose(flag: Bool, a: Int, b: Int) -> Int {\r\n  if flag { a + b } else { a }\r\n}\r\n";
+
+fn site(src: &str, s: &str) -> Span {
+    let start = src.find(s).unwrap();
+    Span {
+        file: 0,
+        start,
+        end: start + s.len(),
+    }
+}
+
+fn same(a: &Diagnostic, b: &Diagnostic) {
+    assert_eq!(
+        (a.code, a.span, &a.message, &a.backtrace),
+        (b.code, b.span, &b.message, &b.backtrace)
+    );
+}
+
+/// Every `@test` of `src` on the evaluator and on the JIT, in plan order.
+fn tests(src: &str) -> Vec<(String, Result<(), Diagnostic>)> {
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    let jit = jit::compile(&checked).unwrap_or_else(|e| panic!("{e:?}"));
+    let options = TestOptions::default();
+    checked
+        .test_plan()
+        .unwrap()
+        .iter()
+        .map(|case| {
+            let legacy = checked.run_test_case(case, &mut vec![], &options);
+            let f = jit.function_at(case.span).unwrap();
+            let native = jit.call(f, None).map(|v| assert_eq!(v, Literal::Unit));
+            match (&legacy, &native) {
+                (Ok(None), Ok(())) => {}
+                (Err(a), Err(b)) => same(a, b),
+                _ => panic!("{}: {legacy:?} vs {native:?}", case.name),
+            }
+            (case.name.clone(), native)
+        })
+        .collect()
+}
+
+#[test]
+fn passing_and_failing_tests_match_the_evaluator() {
+    let src = format!(
+        "{CHOOSE}fn flip(b: Bool) -> Bool {{ if b {{ false }} else {{ true }} }}\r\n\
+         fn twice(x: Int) -> Int {{ let y = {{ let x = x + x; x }}; y }}\r\n\
+         @test fn holds() {{ assert flip(false); let r = twice(choose(false, 20, 1)) }}\r\n\
+         @test fn fails() {{ assert flip(true) }}\r\n\
+         @test fn overflows() {{ let r = twice(choose(true, Int.MAX, 1)) }}\r\n\
+         @test fn divides() {{ let q = 7 / 2; let z = 1 / (q + -3) }}\r\n\
+         @test fn negates() {{ let r = Int.MIN / -1 }}\r\n"
+    );
+    let results = tests(&src);
+    let names = results.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>();
+    assert_eq!(names, ["holds", "fails", "overflows", "divides", "negates"]);
+    assert!(results[0].1.is_ok());
+    let error = |i: usize| results[i].1.as_ref().unwrap_err();
+    assert_eq!(
+        (error(1).code, error(1).span, error(1).message.as_str()),
+        ("SHK-R003", site(&src, "flip(true)"), "assertion failed")
+    );
+    assert_eq!(
+        (error(2).code, error(2).span),
+        ("SHK-R001", site(&src, "a + b"))
+    );
+    let frames = &error(2).backtrace.as_ref().unwrap().frames;
+    assert_eq!(
+        frames
+            .iter()
+            .map(|f| f.function.as_str())
+            .collect::<Vec<_>>(),
+        ["choose", "overflows"]
+    );
+    assert_eq!(
+        (error(3).code, error(3).span),
+        ("SHK-R002", site(&src, "1 / (q + -3)"))
+    );
+    assert_eq!(
+        (error(4).code, error(4).span),
+        ("SHK-R001", site(&src, "Int.MIN / -1"))
+    );
+}
+
+#[test]
+fn main_runs_and_traps_like_the_evaluator() {
+    let src = format!("{CHOOSE}fn main() {{ let r = choose(true, Int.MAX, 1) }}\r\n");
+    let ast = parse(&src).unwrap();
+    let checked = check(&ast).unwrap();
+    let legacy = checked.run(&mut vec![]).unwrap_err();
+    let jit = jit::compile(&checked).unwrap();
+    let native = jit.call(jit.function("main").unwrap(), None).unwrap_err();
+    same(&legacy, &native);
+    assert!(jit.clif().contains("sadd_overflow"));
+    let ok =
+        parse("fn add(a: Int, b: Int) -> Int { a + b }\nfn entry() -> Int { add(40, 2) }").unwrap();
+    let checked = check(&ok).unwrap();
+    let jit = jit::compile(&checked).unwrap();
+    // Re-running finalized code repeats nothing: each call has fresh state.
+    for _ in 0..3 {
+        assert_eq!(
+            jit.call(jit.function("entry").unwrap(), None).unwrap(),
+            Literal::Int(42)
+        );
+    }
+    assert_eq!(
+        jit.call(jit.function("add").unwrap(), None)
+            .unwrap_err()
+            .code,
+        "SHK-T001"
+    );
+}
+
+#[test]
+fn call_depth_in_a_test() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let src = "fn spin(x: Int) -> Int { spin(x + 1) }\n@test fn deep() { let r = spin(0) }";
+            let results = tests(src);
+            let d = results[0].1.as_ref().unwrap_err();
+            assert_eq!((d.code, d.span), ("SHK-R005", site(src, "spin")));
+            let bt = d.backtrace.as_ref().unwrap();
+            assert_eq!(bt.frames.len() + bt.omitted, CALL_DEPTH_LIMIT + 1);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn rejected(src: &str) -> (Span, &'static str) {
+    let ast = parse(src).unwrap();
+    match jit::compile(&check(&ast).unwrap()) {
+        Err(Rejection::Unsupported(u)) => (u.span, u.feature),
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("accepted {src}"),
+    }
+}
+
+#[test]
+fn unsupported_programs_are_rejected_whole() {
+    // A comparison needs Core comparison ops (Phase 1c), not a fallback.
+    let src = "@test fn a() { assert true }\n@test fn b() { assert 1 + 1 == 2 }";
+    assert_eq!(rejected(src).0, site(src, "1 + 1 == 2"));
+    let src = "@test fn a() { assert true }\n@test(timeout_ms = 5) fn b() { () }";
+    assert_eq!(rejected(src), (site(src, "b"), "function modifiers"));
+    let src = "fn main() { let s = \"text\" }";
+    assert_eq!(rejected(src), (site(src, "\"text\""), "native scalar"));
+    let src = "fn main() { defer { () }; let r = Int.MAX + 1 }";
+    assert_eq!(rejected(src).1, "native exit");
+    let src = "fn main() { defer { loop {} }; let r = Int.MAX + 1 }";
+    assert_eq!(rejected(src).1, "native unwind");
+    // The Phase 0 VM keeps its subset: tests and assert stay out.
+    for src in ["@test fn t() { () }", "fn main() { assert true }"] {
+        let checked_ast = parse(src).unwrap();
+        let checked = check(&checked_ast).unwrap();
+        assert!(ir::lower_checked_to_core(&checked).is_err(), "{src}");
+        assert!(ir::lower_checked_to_core_with(&checked, Extensions::NATIVE).is_ok());
+        assert!(ir::prepare_main(&checked).is_err(), "{src}");
+    }
+}
+
+/// A cycle polls the runtime on its back edge, so a test deadline stops it.
+#[test]
+fn back_edges_poll_for_the_deadline() {
+    let ast = parse(
+        "fn spin(b: Bool) -> Int { if b { 1 } else { 2 } }\nfn entry() -> Int { spin(true) }",
+    )
+    .unwrap();
+    let checked = check(&ast).unwrap();
+    let mut core = ir::lower_checked_to_core(&checked).unwrap();
+    let spin = &mut core.functions[0];
+    let Exit::Branch { then_, .. } = &spin.blocks[0].terminator.as_ref().unwrap().kind else {
+        panic!()
+    };
+    let yes = then_.target;
+    spin.blocks[yes.0].terminator.as_mut().unwrap().kind = Exit::Jump(Edge {
+        target: yes,
+        args: vec![],
+    });
+    let jit = jit::compile_verified(&ir::verify(&core).unwrap()).unwrap();
+    assert!(jit.clif().matches("call").count() >= 4);
+    let started = Instant::now();
+    let d = jit
+        .call(jit.function("entry").unwrap(), Some(Deadline::after(50)))
+        .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(
+        (d.code, d.message.as_str(), d.span),
+        (
+            "SHK-R009",
+            "test timed out after 50 ms",
+            site(
+                "fn spin(b: Bool) -> Int { if b { 1 } else { 2 } }\nfn entry() -> Int { spin(true) }",
+                "entry"
+            )
+        )
+    );
+}
