@@ -53,29 +53,30 @@ static void put_json_str(const char *s, size_t n) {
     fputc('"', stderr);
 }
 
-static U diagnostic_code(U trap_code) {
+static const char *diagnostic_code(U trap_code) {
     switch (trap_code) {
-    case 1: return 1; // Overflow -> SHK-R001
-    case 2: return 2; // DivideByZero -> SHK-R002
-    case 3: return 7; // Bounds -> SHK-R007
-    case 4: case 5: return 5; // CallDepth -> SHK-R005
-    case 6: return 9; // Cancelled -> SHK-R009
-    case 10: return 4;
-    case 9: return 3; // Explicit -> SHK-R003
-    default: return trap_code;
+    case 1: return "SHK-R001"; // Overflow
+    case 2: return "SHK-R002"; // DivideByZero
+    case 3: return "SHK-R007"; // Bounds
+    case 4: case 5: return "SHK-R005"; // ValueDepth, CallDepth
+    case 6: return "SHK-R009"; // Cancelled
+    case 9: return "SHK-R003"; // Explicit
+    case 10: return "SHK-R004"; // Contract
+    default: return "SHK-B002"; // Allocation (7), Host (8), unknown
     }
 }
 
 // Keep the first diagnostic across cleanup calls. Their own call sites can
 // overwrite callers[], and a bounds message lives only for the duration of trap.
 static struct {
-    U count, frames[LIMIT], code;
+    U count, frames[LIMIT];
+    const char *code;
     const Location *loc;
     char *message;
     size_t len;
 } pending;
 
-static U fail(U count, U id, const Location *loc, U code, const char *msg, size_t len) {
+static U fail(U count, U id, const Location *loc, const char *code, const char *msg, size_t len) {
     if (failed) return 1;
     failed = 1;
     pending.count = count;
@@ -93,19 +94,20 @@ static U fail(U count, U id, const Location *loc, U code, const char *msg, size_
 }
 
 static void emit_failure(void) {
-    U code = pending.code, count = pending.count;
+    U count = pending.count;
+    const char *code = pending.code;
     const Location *loc = pending.loc;
     const char *msg = pending.message ? pending.message : "allocation failed";
     size_t len = pending.message ? pending.len : strlen(msg);
     if (json) {
         fputc('{', stderr);
     } else {
-        fprintf(stderr, "%s:%u:%u: error[SHK-R%03u]: ",
+        fprintf(stderr, "%s:%u:%u: error[%s]: ",
                 str(loc->path), loc->line, loc->column, code);
         fwrite(msg, 1, len, stderr);
         fputc('\n', stderr);
     }
-    if (trace && code != 9 && (json || full || count > 1)) {
+    if (trace && strcmp(code, "SHK-R009") && (json || full || count > 1)) {
         fputs(json ? "\"backtrace\":[" : "stack backtrace:\n", stderr);
         for (U i = 0; i < count && i < LIMIT; ++i) {
             const Location *frame = &table.rows[pending.frames[i]];
@@ -125,7 +127,7 @@ static void emit_failure(void) {
         if (json) fputc(',', stderr);
     }
     if (json) {
-        fprintf(stderr, "\"code\":\"SHK-R%03u\",\"column\":%u,\"endColumn\":%u,\"endLine\":%u,"
+        fprintf(stderr, "\"code\":\"%s\",\"column\":%u,\"endColumn\":%u,\"endLine\":%u,"
                 "\"line\":%u,\"message\":", code, loc->column, loc->end_column, loc->end_line, loc->line);
         put_json_str(msg, len);
         fprintf(stderr, ",\"schemaVersion\":1,\"severity\":\"error\","
@@ -140,7 +142,7 @@ U shiki_rt_enter(Context *ctx, U id) {
     if (shiki_rt_poll(ctx)) return 1;
     if (ctx->depth) callers[ctx->depth - 1] = ctx->frame;
     if (ctx->depth == DEPTH)
-        return fail(DEPTH + 1, id, &table.rows[id], 5, "call depth limit exceeded", 25);
+        return fail(DEPTH + 1, id, &table.rows[id], "SHK-R005", "call depth limit exceeded", 25);
     ++ctx->depth;
     ctx->frame = id;
     return 0;
@@ -148,12 +150,12 @@ U shiki_rt_enter(Context *ctx, U id) {
 
 U shiki_rt_poll(Context *ctx) {
     if (ctx->cancel && *ctx->cancel)
-        return fail(1, entry, &table.rows[entry], 9, "cancelled", 9);
+        return fail(1, entry, &table.rows[entry], "SHK-R009", "cancelled", 9);
     if (timeout_ms && !(++ticks % 1024) &&
         (double)(clock() - started) * 1000 / CLOCKS_PER_SEC >= timeout_ms) {
         char message[80];
         snprintf(message, sizeof message, "test timed out after %u ms", timeout_ms);
-        return fail(1, entry, &table.rows[entry], 9, message, strlen(message));
+        return fail(1, entry, &table.rows[entry], "SHK-R009", message, strlen(message));
     }
     return 0;
 }
@@ -164,8 +166,8 @@ void shiki_rt_leave(Context *ctx, U previous) {
 }
 
 U shiki_rt_trap(Context *ctx, const Trap *t) {
-    for (U i = 0; i < table.sites; ++i) {
-        const Location *loc = &table.rows[table.frames + i];
+    for (U i = 0; i < table.frames + table.sites; ++i) {
+        const Location *loc = &table.rows[i];
         if (loc->span.file == t->span.file && loc->span.start == t->span.start &&
             loc->span.end == t->span.end)
             return fail(ctx->depth, t->frame, loc, diagnostic_code(t->code), t->message, t->len);
@@ -188,7 +190,9 @@ int main(int argc, char **argv) {
     if (shiki_rt_check_abi(found)) found = table.version;
     if (!shiki_rt_check_abi(found)) {
         fprintf(stderr, json
-            ? "{\"code\":\"SHK-B002\",\"message\":\"Shiki runtime ABI mismatch: expected %u, found %u\"}\n"
+            ? "{\"code\":\"SHK-B002\",\"message\":\"Shiki runtime ABI mismatch: expected %u, found %u\","
+              "\"schemaVersion\":1,\"severity\":\"error\","
+              "\"span\":{\"endByte\":0,\"file\":\"\",\"startByte\":0},\"suggestedFixes\":[]}\n"
             : "error[SHK-B002]: Shiki runtime ABI mismatch: expected %u, found %u\n",
             SHIKI_RT_ABI_VERSION, found);
         return 1;
