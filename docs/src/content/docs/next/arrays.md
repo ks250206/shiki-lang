@@ -311,7 +311,7 @@ fn main() effects { Console } {
 | 組を2つに分ける | ― | `unzip()` で `(Array[T], Array[U])` |
 | 逆順・回転 | `reverse()`、`rotate_left(n)`、`rotate_right(n)` | `rev()` |
 | つなげる | `push(x)`、`concat(ys)`、`extend(ys)` | `chain(it)` |
-| 間引く | ― | `step_by(n)` |
+| 間引く・区切る | ― | `step_by(n)`、`intersperse(sep)` |
 | 並べ替え | `sorted()`、`sort_by(f)`、`sort_by_key(f)`、`is_sorted()` | ―（`collect()` してから） |
 | 整列済みの配列を探す | `binary_search(x)`、`binary_search_by_key(k, f)` | ―（`collect()` して並べ替えてから） |
 | 上位・下位 `k` 件 | `top_k(k)`、`bottom_k(k)`、`top_k_by_key(k, f)`、`bottom_k_by_key(k, f)` | 同じ名前（1回の走査で `k` 件だけ保持し、配列を返す） |
@@ -320,10 +320,10 @@ fn main() effects { Console } {
 | 重複を除く | `dedup()`、`unique()`、`dedup_by_key(f)`、`unique_by_key(f)` | ―（`collect()` してから） |
 | 部分配列に区切る | `windows(n)`、`chunks(n)`、`chunks_exact(n)` | ―（`collect()` してから） |
 | 条件で残す | `retain(p)` | `filter(p)`（遅延） |
-| 探す | `contains(x)`、`index_of(x)`、`last_index_of(x)`、`starts_with(ys)`、`ends_with(ys)` | `any`、`all`、`find`、`position`、`find_map` |
+| 探す | `contains(x)`、`index_of(x)`、`last_index_of(x)`、`starts_with(ys)`、`ends_with(ys)` | `any`、`all`、`find`、`position`、`rfind`、`rposition`、`find_map` |
 | 集約する | ―（`iter()` してから） | `sum`、`product`、`min`、`max`、`min_by`、`max_by`、`min_by_key`、`max_by_key`、`fold`、`reduce`、`try_fold` |
-| 要素ごとに処理する | `for x in xs` | `for_each(f)`、`for x in it` |
-| 相手の型へ変える | `iter()` | `collect()`、`to_sorted_set()`、`to_sorted_map()`、`collect_string()` |
+| 要素ごとに処理する | `for x in xs` | `for_each(f)`、`try_for_each(f)`、`for x in it` |
+| 相手の型へ変える | `iter()` | `collect()`、`try_collect()`、`to_sorted_set()`、`to_sorted_map()`、`collect_string()` |
 
 一方にしかないメソッドを呼ぶと、型検査が `SHK-T001` で `.iter()` や `.collect()`、または対応する既存のメソッドを提案します。
 

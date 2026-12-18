@@ -99,6 +99,7 @@ false
 | --- | --- | --- |
 | `first()`、`last()` | 先頭または末尾の要素を包む `Option` | `None` |
 | `find(p)`、`position(p)` | 最初に条件を満たす値または 0 始まりの位置 | `None` |
+| `rfind(p)`、`rposition(p)` | 末尾から探して最初に条件を満たす値または先頭からの 0 始まりの位置 | `None` |
 | `find_map(f)` | `f` が最初に返す `Some` | `None` |
 | `any(p)`、`all(p)` | 一つでも真か、すべて真か | 順に `false`、`true` |
 | `count()` | 要素数 | `0` |
@@ -108,6 +109,8 @@ false
 | `min_by_key(f)`、`max_by_key(f)` | [キーが最小または最大の最初の要素](../generic-data/)を包む `Option` | `None` |
 | `reduce(f)` | 先頭の値から左順に畳み込んだ結果を包む `Option` | `None` |
 | `try_fold(init, f)` | 最後の累積値を包む `Ok` または最初の `Err` | `Ok(init)` |
+| `try_for_each(f)` | 各要素で `f` を呼び、最初の `Err` で停止。すべて成功なら `Ok(())` | `Ok(())` |
+| `try_collect()` | `Option` / `Result` の列を `Option[Array[T]]` / `Result[Array[T], E]` に集約（最初の `None` / `Err` で停止） | `Some([])` / `Ok([])` |
 | `min_by(cmp)`、`max_by(cmp)` | 比較関数 `cmp(a, b)` が負・0・正を返す順序で最小または最大の最初の要素を包む `Option` | `None` |
 | `unzip()` | 組の列を2つの配列に分けた `(Array[T], Array[U])` | `([], [])` |
 | `collect_string()` | `Char` または `String` の要素をつないだ `String` | `""` |
@@ -155,13 +158,14 @@ read 2
 
 - `scan(init, f)` は `fold` の途中経過を順に流す遅延イテレータです。最初の要素は `f(init, x0)` で、`init` 自体は含みません。
 - `cycle()` は入力を最初から何度もたどります。終わらないので `take`、`take_while`、`find` などで止めます。`collect`、`count`、`rev` などを直接呼ぶと終わりません。入力が空なら結果も空です。
-- `flatten()` は `Iterator[Array[T]]` と `Iterator[Iterator[T]]` を1段つなげます。
+- `flatten()` は `Iterator[Array[T]]`、`Iterator[Iterator[T]]`、`Iterator[Option[T]]`（`Some` のみ展開）、`Iterator[Result[T, E]]`（`Ok` のみ展開）を1段つなげます。
+- `intersperse(sep)` は隣り合う要素のあいだに `sep` を挟む遅延イテレータです。要素が 0 個または 1 個のときは `sep` を挟みません。
 - `map_while(f)` は `f` が `Some(y)` を返すあいだ `y` を流し、最初の `None` で終わる遅延イテレータです。`take_while` と `map` を 1 回で行います。
 - `counts()` は要素ごとの出現回数を `Map[T, Int]` にまとめます。要素は `to_sorted_set()` と同じく辞書のキーにできる型です。
 - 集合や辞書へ集めるには `to_sorted_set()` と、組の列からの `to_sorted_map()` を使います。`collect()` は常に配列を返し、代入先の型で集め先が変わることはありません。文字列には `collect_string()` を使います。
 
 ### エフェクトを持つコールバック
 
-`for_each`、`fold`、`try_fold`、`reduce`、`any`、`all`、`find`、`position`、`find_map`、`min_by`、`max_by`、`min_by_key`、`max_by_key`、`partition`、`group_by_key`、`top_k_by_key`、`bottom_k_by_key` は呼び出しの中でコールバックを使い終えるので、`Console` などのエフェクトを持つ関数を渡せます。呼び出し元にはそのエフェクトが必要です（[多相エフェクト](../../guide/effects/)と同じ規則です）。配列の `sort_by`・`sort_by_key`・`binary_search_by_key`、`Option` と `Result` の `map`・`and_then` など、`Map` の `update`・`upsert`・`filter`・`map_values`、`Array.from_fn` も同じです。
+`for_each`、`try_for_each`、`fold`、`try_fold`、`reduce`、`any`、`all`、`find`、`position`、`rfind`、`rposition`、`find_map`、`min_by`、`max_by`、`min_by_key`、`max_by_key`、`partition`、`group_by_key`、`top_k_by_key`、`bottom_k_by_key` は呼び出しの中でコールバックを使い終えるので、`Console` などのエフェクトを持つ関数を渡せます。呼び出し元にはそのエフェクトが必要です（[多相エフェクト](../../guide/effects/)と同じ規則です）。配列の `sort_by`・`sort_by_key`・`binary_search_by_key`、`Option` と `Result` の `map`・`and_then`・`map_or_else` など、`Map` の `update`・`upsert`・`filter`・`map_values`、`Array.from_fn` も同じです。
 
 `map`、`filter`、`scan`、`flat_map` などの遅延アダプタは、作った時点ではなく後で `collect` や `for` が走査したときにコールバックを呼びます。イテレータは値として別の関数へ渡せるので、エフェクトを持つコールバックは受け付けず `SHK-E001` になります。途中で出力したいときは、`for_each` や `fold` に処理をまとめるか、`for` 文の本体で呼び出します。

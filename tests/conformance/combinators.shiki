@@ -1,0 +1,110 @@
+// Option, Result, and Iterator combinators (#446) on every target.
+struct Config {
+  port: Int,
+}
+
+impl Default for Config {
+  fn default() -> Config {
+    Config { port: 8080 }
+  }
+}
+
+fn get_or_def[T: Default](x: Option[T]) -> T {
+  x.unwrap_or_default()
+}
+
+fn parse_opt(s: Option[String]) -> Result[Option[Int], String] {
+  let n = s.map(fn(t: String) { t.to_int().ok_or("bad int") }).transpose()?
+  Ok(n)
+}
+
+fn main() effects { Console, State } {
+  // transpose
+  let o_ok: Option[Result[Int, String]] = Some(Ok(7))
+  let o_err: Option[Result[Int, String]] = Some(Err("boom"))
+  let o_none: Option[Result[Int, String]] = None
+  println((o_ok.transpose(), o_err.transpose(), o_none.transpose()))
+  let r_some: Result[Option[Int], String] = Ok(Some(9))
+  let r_none: Result[Option[Int], String] = Ok(None)
+  let r_err: Result[Option[Int], String] = Err("fail")
+  println((r_some.transpose(), r_none.transpose(), r_err.transpose()))
+  println((parse_opt(Some("42")), parse_opt(None), parse_opt(Some("x"))))
+
+  // map_or_else
+  let some: Option[Int] = Some(5)
+  let none: Option[Int] = None
+  println((
+    some.map_or_else(fn() { 100 }, fn(x: Int) { x * 3 }),
+    none.map_or_else(fn() { 100 }, fn(x: Int) { x * 3 }),
+  ))
+  let ok: Result[Int, String] = Ok(5)
+  let bad: Result[Int, String] = Err("err!")
+  println((
+    ok.map_or_else(fn(e: String) { e.len() }, fn(x: Int) { x * 3 }),
+    bad.map_or_else(fn(e: String) { e.len() }, fn(x: Int) { x * 3 }),
+  ))
+
+  // unwrap_or_default
+  let no_cfg: Option[Config] = None
+  let bad_cfg: Result[Config, String] = Err("missing")
+  println((
+    none.unwrap_or_default(),
+    some.unwrap_or_default(),
+    no_cfg.unwrap_or_default().port,
+    bad_cfg.unwrap_or_default().port,
+    get_or_def(none),
+  ))
+
+  // and, Result.or, expect_err, Result.iter
+  println((
+    some.and(Some("hi")),
+    none.and(Some("hi")),
+    ok.and(Ok("yes")),
+    bad.and(Ok("yes")),
+  ))
+  let other_err: Result[Int, Int] = Err(404)
+  let other_ok: Result[Int, Int] = Ok(11)
+  println((ok.or(other_err), bad.or(other_err), bad.or(other_ok)))
+  println((bad.expect_err("expected err"), ok.iter().collect(), bad.iter().collect()))
+
+  // Iterator[Option/Result].flatten & try_collect
+  let opts: Array[Option[Int]] = [Some(1), None, Some(3)]
+  let ress: Array[Result[Int, String]] = [Ok(10), Err("x"), Ok(30)]
+  println((opts.iter().flatten().collect(), ress.iter().flatten().collect()))
+  let all_ok: Array[Result[Int, String]] = [Ok(1), Ok(2), Ok(3)]
+  let all_some: Array[Option[Int]] = [Some(4), Some(5)]
+  let empty_res: Array[Result[Int, String]] = []
+  let empty_opt: Array[Option[Int]] = []
+  println((
+    all_ok.iter().try_collect(),
+    ress.iter().try_collect(),
+    empty_res.iter().try_collect(),
+    all_some.iter().try_collect(),
+    opts.iter().try_collect(),
+    empty_opt.iter().try_collect(),
+  ))
+
+  // try_for_each, rfind, rposition, intersperse
+  let sum = Cell.new(0)
+  let t1 = [1, 2, 3].iter().try_for_each(fn(x: Int) -> Result[Unit, String] effects { State } {
+    sum.set(sum.get() + x)
+    Ok(())
+  })
+  let t2 = [1, 2, 3, 4].iter().try_for_each(fn(x: Int) -> Result[Unit, Int] {
+    if x == 3 { Err(x) } else { Ok(()) }
+  })
+  println((t1, sum.get(), t2))
+  let nums = [10, 20, 30, 20, 40]
+  println((
+    nums.iter().rfind(fn(x: Int) { x < 35 }),
+    nums.iter().rposition(fn(x: Int) { x == 20 }),
+    nums.iter().filter(fn(x: Int) { x >= 20 }).rposition(fn(x: Int) { x == 20 }),
+  ))
+  let empty_ints: Array[Int] = []
+  println((
+    empty_ints.iter().intersperse(0).collect(),
+    [1].iter().intersperse(0).collect(),
+    [1, 2, 3].iter().intersperse(0).collect(),
+    (0..<5).intersperse(9).count(),
+  ))
+}

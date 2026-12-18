@@ -35,6 +35,8 @@ mod local_packages;
 mod neural;
 #[path = "notebook.rs"]
 mod notebook;
+#[path = "phase0_combinators.rs"]
+mod phase0_combinators;
 #[path = "quick_wins_batch1.rs"]
 mod quick_wins_batch1;
 #[path = "quick_wins_batch2.rs"]

@@ -156,15 +156,17 @@ Err("missing")
 (Some(4), Some((4, "a")), "no")
 ```
 
-- `map_or(default, f)` は成功値に `f` を適用し、欠損や失敗なら `default` を返します。`Option` と `Result` に使えます。
+- `map_or(default, f)` は成功値に `f` を適用し、欠損や失敗なら `default` を返します。`map_or_else(default_fn, f)` は欠損や失敗のときだけ `default_fn` を遅延評価します（`Result` では `err_fn(e)` にエラー値が渡ります）。どちらも `Option` と `Result` に使えます。
+- `transpose()` は `Option[Result[T, E]]` と `Result[Option[T], E]` を相互に変換します。`?` と組み合わせてエラー伝播するときに便利です。
+- `and(other)` は `Some` や `Ok` なら `other` を返し、`None` や `Err` なら元の欠損・失敗をそのまま返します（`other` は常に評価されます。必要なときだけ計算するには `and_then(f)`）。
 - `is_some_and(f)`（`Option`）、`is_ok_and(f)`・`is_err_and(f)`（`Result`）は値があり、かつ `f` が `true` を返すときに `true` です。
 - `ok_or_else(f)` は `ok_or` と同じですが、`None` のときだけ `f()` で失敗理由を作ります。
 - `Option` の `xor(other)` はどちらか一方だけが `Some` ならその値、`zip(other)` は両方が `Some` なら組 `Some((a, b))` を返します。`Option[Option[T]]` の `flatten()` は入れ子を 1 段外します。
-- `Option` の `or(other)` は `Some` ならそのまま、`None` なら `other` を返します（`other` は常に評価されます。必要なときだけ計算するには `or_else(f)`）。`iter()` は値があれば 1 個、なければ 0 個の要素を返すイテレータです。
+- `Option` と `Result` の `or(other)` は成功値ならそのまま、欠損や失敗なら `other` を返します（`other` は常に評価されます。必要なときだけ計算するには `or_else(f)`）。`iter()` は成功値があれば 1 個、なければ 0 個の要素を返すイテレータです。
 - `Result` の `or_else(f)` は `Err(e)` のときだけ `f(e)` を呼び、その `Result` を返します。失敗の型は `f` が返す型に変わります。`Result[Result[T, E], E]` の `flatten()` は入れ子を 1 段外します。
-- `Result` の `unwrap_err()` は失敗理由を取り出します。`Ok` なら `SHK-R003` で停止し、`called unwrap_err on Ok(…)` と成功値を表示します。
+- `Result` の `unwrap_err()` と `expect_err("説明")` は失敗理由を取り出します。`Ok` なら `SHK-R003` で停止し、`unwrap_err` は `called unwrap_err on Ok(…)` と成功値を、`expect_err` は指定した説明を表示します。
 
-`unwrap_or(default)` は常に `default` を評価します。`unwrap_or_else` なら欠損や失敗のときだけ代替値を計算します。`unwrap()` と `expect("説明")` は成功値を取り出します。欠損や失敗があると `SHK-R003` で実行を停止し、`expect` では指定した説明が表示されます。
+`unwrap_or(default)` は常に `default` を評価します。`unwrap_or_else` なら欠損や失敗のときだけ代替値を計算し、`unwrap_or_default()` は型 `T` が `Default` を実装していれば欠損や失敗のときだけ `T.default()` を返します。`unwrap()` と `expect("説明")` は成功値を取り出します。欠損や失敗があると `SHK-R003` で実行を停止し、`expect` では指定した説明が表示されます。
 
 ## 起こらないはずの状態で止める
 

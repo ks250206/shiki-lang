@@ -27,6 +27,8 @@ fn main() effects { Console } {
 (Ok(26), Err("division by zero"))
 ```
 
+Both `Option` and `Result` provide combinators across all targets (interpreter, native, wasm, js): `map`, `and_then`, `and`, `or`, `or_else`, `map_or`, `map_or_else`, `unwrap_or`, `unwrap_or_else`, `unwrap_or_default` (for `T: Default`), `iter`, `unwrap`/`expect`, plus `flatten` and `transpose` on nested shapes (`Option[Option[T]]`, `Result[Result[T, E], E]`, `Option[Result[T, E]]`, `Result[Option[T], E]`). `Option` also provides `filter`, `ok_or`/`ok_or_else`, `xor`, and `zip`; `Result` also provides `map_err`, `ok`/`err`, and `unwrap_err`/`expect_err`. On iterators of `Option`/`Result`, `.flatten()` yields only `Some`/`Ok` values and `.try_collect()` short-circuits on the first `None`/`Err`.
+
 ## Runtime Trap Backtraces (`SHIKI_BACKTRACE`)
 
 Unrecoverable traps (`SHK-R001` overflow, `SHK-R002` division by zero, `SHK-R003` assertion failure, `SHK-R005` recursion depth, `SHK-R012` panic) report their exact source span and — when running in a terminal or with `SHIKI_BACKTRACE=1` — a complete call stack (including dependency aliases, methods, associated constants, closures, and async tasks) in both text and `--format json`.

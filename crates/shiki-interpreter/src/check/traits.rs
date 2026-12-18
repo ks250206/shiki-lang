@@ -1136,6 +1136,110 @@ impl Checker<'_> {
         Ok(Some(result))
     }
 
+    /// `Option[T].unwrap_or_default()` and `Result[T, E].unwrap_or_default()`
+    /// (#446): require `T: Default` and elaborate to a lazy `match` that only
+    /// evaluates `T.default()` on `None` or `Err(_)`.
+    pub(super) fn unwrap_or_default(
+        &mut self,
+        base: &Expr,
+        ty: &Ty,
+        member: &Name,
+        args: &[Expr],
+        hint: Option<&Ty>,
+        here: Option<(usize, Span)>,
+    ) -> Fallible<Option<Ty>> {
+        if !args.is_empty() {
+            return Ok(None);
+        }
+        let resolved = self.inf.resolve(ty);
+        let (is_option, inner_ty) = match resolved {
+            Ty::Option(t) => (true, *t),
+            Ty::Result(t, _) => (false, *t),
+            _ => return Ok(None),
+        };
+        if let Some((_, written, _)) = self
+            .builtin_type_args
+            .take_if(|(span, ..)| *span == member.span)
+            && !written.is_empty()
+        {
+            let owner = format!("method 'unwrap_or_default' on {}", self.inf.resolve(ty));
+            return Err(super::type_argument_count(
+                &owner,
+                0,
+                written.len(),
+                member.span,
+            ));
+        }
+        if let Some(expected) = hint {
+            self.inf.try_unify(&inner_ty, expected);
+        }
+        let inner = self.inf.resolve(&inner_ty);
+        let implemented = match &inner {
+            Ty::Var(_) => self.globals.standard("Default"),
+            Ty::Param(p) => self.standard_bound(p, "Default"),
+            _ => self.globals.head_implements(&inner, "Default", self.bounds),
+        };
+        if !implemented {
+            return Err(Diagnostic::new(
+                "SHK-T007",
+                member.span,
+                format!("{inner} does not implement Default"),
+            ));
+        }
+        self.inf
+            .obligations
+            .push((inner_ty.clone(), "Default".into(), member.span));
+        let span = here.map_or(member.span, |(_, s)| s);
+        let at = at_end(span);
+        let default_call = match &inner {
+            Ty::Named(n, _) if user(&inner) => {
+                let values = self.type_witnesses(&inner, span)?;
+                call(&format!("{n}.@default"), span, values)
+            }
+            _ => call(
+                "@static",
+                span,
+                vec![self.witness(&inner_ty, span)?, string("@default", at)],
+            ),
+        };
+        let pattern = |kind| Pattern { span: at, kind };
+        let value = name("@value", at);
+        let ok_tag = if is_option { "Some" } else { "Ok" };
+        let miss_pat = if is_option {
+            PatKind::Variant(name("None", at), vec![])
+        } else {
+            PatKind::Variant(name("Err", at), vec![pattern(PatKind::Wild)])
+        };
+        let arms = vec![
+            Arm {
+                implicit: false,
+                let_else: false,
+                pattern: pattern(PatKind::Variant(
+                    name(ok_tag, at),
+                    vec![pattern(PatKind::Bind(value.clone()))],
+                )),
+                guard: None,
+                body: Expr {
+                    span: at,
+                    kind: ExprKind::Var(value),
+                },
+            },
+            Arm {
+                implicit: false,
+                let_else: false,
+                pattern: pattern(miss_pat),
+                guard: None,
+                body: default_call,
+            },
+        ];
+        let replacement = Expr {
+            span,
+            kind: ExprKind::Match(Box::new(self.elaborated(base)), arms),
+        };
+        self.record(here, replacement);
+        Ok(Some(self.inf.resolve(&inner_ty)))
+    }
+
     /// `T.zero()` through a bound `T: Zero` whose trait declares the
     /// associated function `fn zero() -> Self`, and `N.zero()` on a type
     /// that implements it (#215). The former dispatches on the witness of

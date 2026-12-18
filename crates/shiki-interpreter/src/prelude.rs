@@ -13,6 +13,7 @@ pub const METHODS: &[&str] = &[
     "add_bias",
     "add_scaled",
     "all",
+    "and",
     "and_then",
     "any",
     "asin",
@@ -72,6 +73,7 @@ pub const METHODS: &[&str] = &[
     "exp2",
     "exp_m1",
     "expect",
+    "expect_err",
     "extend",
     "fft",
     "file_name",
@@ -102,6 +104,7 @@ pub const METHODS: &[&str] = &[
     "index_of",
     "insert",
     "intersection",
+    "intersperse",
     "is_alphabetic",
     "is_alphanumeric",
     "is_ascii",
@@ -158,6 +161,7 @@ pub const METHODS: &[&str] = &[
     "map",
     "map_err",
     "map_or",
+    "map_or_else",
     "map_values",
     "map_while",
     "max",
@@ -212,6 +216,7 @@ pub const METHODS: &[&str] = &[
     "rotate_left",
     "rotate_right",
     "round",
+    "rposition",
     "rsplit",
     "rsplit_once",
     "saturating_add",
@@ -293,6 +298,7 @@ pub const METHODS: &[&str] = &[
     "top_k_by_key",
     "total_cmp",
     "trailing_zeros",
+    "transpose",
     "trim",
     "trim_end",
     "trim_end_matches",
@@ -300,13 +306,16 @@ pub const METHODS: &[&str] = &[
     "trim_start",
     "trim_start_matches",
     "trunc",
+    "try_collect",
     "try_fold",
+    "try_for_each",
     "union",
     "unique",
     "unique_by_key",
     "unwrap",
     "unwrap_err",
     "unwrap_or",
+    "unwrap_or_default",
     "unwrap_or_else",
     "unzip",
     "update",
@@ -482,11 +491,35 @@ pub fn signatures() -> std::collections::BTreeMap<String, String> {
         Array(Box::new(Array(param("T")))),
         Iterator(Box::new(Array(param("T")))),
         Iterator(Box::new(Iterator(param("T")))),
+        Iterator(Box::new(Ty::Option(param("T")))),
+        Iterator(Box::new(Ty::Result(param("T"), param("E")))),
     ];
     for receiver in nested {
         api.insert(
             format!("{receiver}.flatten"),
             signature(&receiver, "flatten", |_| unreachable!())
+                .unwrap()
+                .to_string(),
+        );
+    }
+    for receiver in [
+        Ty::Option(Box::new(Ty::Result(param("T"), param("E")))),
+        Ty::Result(Box::new(Ty::Option(param("T"))), param("E")),
+    ] {
+        api.insert(
+            format!("{receiver}.transpose"),
+            signature(&receiver, "transpose", |_| unreachable!())
+                .unwrap()
+                .to_string(),
+        );
+    }
+    for receiver in [
+        Iterator(Box::new(Ty::Result(param("T"), param("E")))),
+        Iterator(Box::new(Ty::Option(param("T")))),
+    ] {
+        api.insert(
+            format!("{receiver}.try_collect"),
+            signature(&receiver, "try_collect", |_| unreachable!())
                 .unwrap()
                 .to_string(),
         );
@@ -839,7 +872,11 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::Option(t), "flatten") if matches!(**t, Ty::Option(_)) => (vec![], *t.clone()),
         // More Option, Result, Iterator, Array, Map and String methods (ADR 0143).
         (Ty::Option(_), "or") => (vec![ty.clone()], ty.clone()),
-        (Ty::Option(t), "iter") => (vec![], Iterator(t.clone())),
+        (Ty::Option(t) | Ty::Result(t, _), "iter") => (vec![], Iterator(t.clone())),
+        (Ty::Result(t, _), "or") => {
+            let other = Ty::Result(t.clone(), Box::new(fresh("U")));
+            (vec![other.clone()], other)
+        }
         (Ty::Result(t, e), "or_else") => {
             let other = Ty::Result(t.clone(), Box::new(fresh("U")));
             (
@@ -850,6 +887,45 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::Result(t, e), "flatten") if matches!(&**t, Ty::Result(_, inner) if inner == e) => {
             (vec![], *t.clone())
         }
+        // Option and Result combinators (#446).
+        (Ty::Option(t), "transpose") if let Ty::Result(ok, err) = t.as_ref() => (
+            vec![],
+            Ty::Result(Box::new(Ty::Option(ok.clone())), err.clone()),
+        ),
+        (Ty::Result(t, err), "transpose") if let Ty::Option(inner) = t.as_ref() => (
+            vec![],
+            Ty::Option(Box::new(Ty::Result(inner.clone(), err.clone()))),
+        ),
+        (Ty::Option(t), "map_or_else") => {
+            let output = fresh("U");
+            (
+                vec![
+                    Ty::pure_fn(vec![], Box::new(output.clone())),
+                    Ty::pure_fn(vec![*t.clone()], Box::new(output.clone())),
+                ],
+                output,
+            )
+        }
+        (Ty::Result(t, e), "map_or_else") => {
+            let output = fresh("U");
+            (
+                vec![
+                    Ty::pure_fn(vec![*e.clone()], Box::new(output.clone())),
+                    Ty::pure_fn(vec![*t.clone()], Box::new(output.clone())),
+                ],
+                output,
+            )
+        }
+        (Ty::Option(t) | Ty::Result(t, _), "unwrap_or_default") => (vec![], *t.clone()),
+        (Ty::Option(_), "and") => {
+            let other = Ty::Option(Box::new(fresh("U")));
+            (vec![other.clone()], other)
+        }
+        (Ty::Result(_, e), "and") => {
+            let other = Ty::Result(Box::new(fresh("U")), e.clone());
+            (vec![other.clone()], other)
+        }
+        (Ty::Result(_, e), "expect_err") => (vec![Ty::String], *e.clone()),
         (Iterator(t), "map_while") => {
             let u = fresh("U");
             (
@@ -1097,9 +1173,17 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             )
         }
         (Iterator(t), "flatten") => match t.as_ref() {
-            Array(u) | Iterator(u) => (vec![], Iterator(u.clone())),
+            Array(u) | Iterator(u) | Ty::Option(u) | Ty::Result(u, _) => {
+                (vec![], Iterator(u.clone()))
+            }
             _ => return None,
         },
+        (Iterator(t), "try_collect") => match t.as_ref() {
+            Ty::Result(ok, err) => (vec![], Ty::Result(Box::new(Array(ok.clone())), err.clone())),
+            Ty::Option(ok) => (vec![], Ty::Option(Box::new(Array(ok.clone())))),
+            _ => return None,
+        },
+        (Iterator(t), "intersperse") => (vec![*t.clone()], ty.clone()),
         (Iterator(t), "unzip") => {
             let Ty::Named(name, pair) = t.as_ref() else {
                 return None;
@@ -1308,10 +1392,10 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
                 },
             )
         }
-        (Iterator(t), "all" | "any" | "find" | "position") => {
+        (Iterator(t), "all" | "any" | "find" | "position" | "rfind" | "rposition") => {
             let result = match name {
-                "find" => Ty::Option(t.clone()),
-                "position" => Ty::Option(Box::new(Int)),
+                "find" | "rfind" => Ty::Option(t.clone()),
+                "position" | "rposition" => Ty::Option(Box::new(Int)),
                 _ => Bool,
             };
             (vec![Ty::pure_fn(vec![*t.clone()], Box::new(Bool))], result)
@@ -1322,6 +1406,13 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
             vec![Ty::pure_fn(vec![*t.clone(), *t.clone()], t.clone())],
             Ty::Option(t.clone()),
         ),
+        (Iterator(t), "try_for_each") => {
+            let result = Ty::Result(Box::new(Ty::Unit), Box::new(fresh("E")));
+            (
+                vec![Ty::pure_fn(vec![*t.clone()], Box::new(result.clone()))],
+                result,
+            )
+        }
         (Iterator(t), "try_fold") => {
             let acc = fresh("U");
             let result = Ty::Result(Box::new(acc.clone()), Box::new(fresh("E")));
