@@ -111,7 +111,7 @@ fn to_json_value<M: CodecVm>(
 ) -> Run<serde_json::Value, M::Error> {
     use serde_json::{Map, Number, Value as J};
     let (shape, _nested) = shape.enter()?;
-    Ok(match (shape, value) {
+    Ok(match (&*shape, value) {
         (Shape::Text, V::Lit(L::String(s))) => {
             charge(bytes, s.len())?;
             J::String(String::clone(s))
@@ -488,6 +488,7 @@ fn from_json_value<M: CodecVm>(
     use serde_json::Value as J;
     count(remaining)?;
     let (shape, _nested) = shape.enter()?;
+    let shape: &Shape = &shape;
     match shape {
         Shape::Text => match value {
             J::String(s) => Ok(string(s)),
@@ -1038,6 +1039,7 @@ fn from_toml_table<M: CodecVm>(
     span: Span,
 ) -> Run<V, M::Error> {
     let (shape, _nested) = shape.enter()?;
+    let shape: &Shape = &shape;
     if let Shape::Maybe(inner) = shape {
         count(remaining)?;
         let v = from_toml_table(vm, inner, table, remaining, span)?;
@@ -1274,6 +1276,7 @@ fn from_toml_value<M: CodecVm>(
         _ => {}
     }
     let (shape, _nested) = shape.enter()?;
+    let shape: &Shape = &shape;
     if let Shape::Maybe(inner) = shape {
         count(remaining)?;
         let v = from_toml_value(vm, inner, value, remaining, span)?;
@@ -1566,6 +1569,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for YamlSeed<'_> {
     type Value = serde_json::Value;
     fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
         let shape = self.0.resolved();
+        let shape: &Shape = &shape;
         match shape {
             // Through deserialize_option so that a null still reaches the
             // Shape check, which names what was found.

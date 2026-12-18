@@ -87,7 +87,7 @@ fn guest_operations_validate_heaps_indices_and_edges() {
 fn guest_handles_are_opaque_and_effect_checked() {
     for (src, code) in [
         ("fn bad() { let x = await Gc.heap() }", "SHK-E002"),
-        ("fn bad() { let x = Gc.heap() }", "SHK-N001"),
+        ("fn bad() { let x = Gc.heap() }", "SHK-E002"),
         (
             "async fn bad() effects { Async } { let x = await Gc.get(42) }",
             "SHK-T001",

@@ -150,9 +150,9 @@ fn ordered_keys_are_checked_statically() {
             "let _ = [1].iter().binary_search(1)",
             "needs random access to a sorted Array; call .collect() first",
         ),
-        // `<` compares tuples of comparable fields (ADR 0115), never Bool.
+        // `<` compares tuples of comparable fields (ADR 0115), never Set.
         (
-            "let _ = (1, true) < (1, false)",
+            "let _ = (1, Set.new().insert(1)) < (1, Set.new())",
             "operator '<' is not defined",
         ),
     ] {

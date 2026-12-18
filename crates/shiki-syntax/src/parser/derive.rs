@@ -586,6 +586,33 @@ pub(super) fn witnesses(
         }
     }
     for imp in impls {
+        if imp.interface.is_none() {
+            // Inherent generic methods (or methods of a generic impl) with static
+            // or operator bounds also take hidden witness parameters (#294).
+            for m in &mut imp.methods {
+                let mut seen = vec![];
+                for (param, bound) in &m.bounds {
+                    // `Codec` witnesses (ADR 0204) and operator-trait
+                    // fixed-width integer witnesses (ADR 0163) remain
+                    // top-level generic functions only; static trait bounds
+                    // (Default, FromStr, and user static traits) pass a
+                    // witness to inherent methods (#294).
+                    let standard =
+                        bound.text != "Codec" && STATIC_BOUNDS.contains(&bound.text.as_str());
+                    if (standard && !shadowed(&bound.text) || static_trait(&bound.text))
+                        && !seen.contains(&param.text)
+                    {
+                        seen.push(param.text.clone());
+                    }
+                }
+                for g in m.generics.iter().filter(|g| !g.constant) {
+                    if seen.contains(&g.text) {
+                        m.params.push(hidden(&g.name));
+                    }
+                }
+            }
+            continue;
+        }
         // A source trait's associated function (#215) also takes one
         // witness per impl parameter, like `Default.default`.
         let static_standard = imp.interface.as_ref().is_some_and(|i| {

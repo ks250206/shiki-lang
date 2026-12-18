@@ -1072,4 +1072,16 @@ impl crate::Checked<'_> {
             })
             .collect()
     }
+
+    /// Weak references to every named codec cell, for leak tests (#261).
+    #[doc(hidden)]
+    pub fn codec_named_weak(
+        &self,
+    ) -> Vec<std::sync::Weak<std::sync::OnceLock<crate::codec::Shape>>> {
+        self.globals
+            .codec_named
+            .values()
+            .map(crate::codec::ShapeRef::weak)
+            .collect()
+    }
 }

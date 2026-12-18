@@ -14,11 +14,12 @@ function rounded(dtype, x) {
 }
 
 // Dtype::shortest: the shortest decimal that rounds back to x at the
-// width, so that 0.1f32 shows as 0.1 (JavaScript's own shortest form).
+// width, using round-half-to-even (`scientificText`) to match Rust's
+// `Dtype::shortest` (#419).
 function dtypeShortest(dtype, x) {
   if (dtype === "F64" || !Number.isFinite(x) || x === 0) return x;
   for (let n = 0; n < 17; n++) {
-    const y = Number(x.toExponential(n));
+    const y = Number(scientificText(x, n, "e"));
     if (rounded(dtype, y) === x) return y;
   }
   return x;

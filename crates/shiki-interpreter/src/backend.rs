@@ -127,6 +127,289 @@ fn enum_layout_expr(layout: &crate::value::EnumLayout) -> String {
         .join(",");
     format!("value::EnumLayout::new({:?},vec![{variants}])", layout.name)
 }
+fn answered_op_bit(op: &str) -> u8 {
+    match op {
+        "Http.get" => 1 << 0,
+        "Http.request" => 1 << 1,
+        "Fs.read_text" => 1 << 2,
+        "Fs.read_bytes" => 1 << 3,
+        "Random.bytes" => 1 << 4,
+        "Uuid.v4" => 1 << 5,
+        _ => 0,
+    }
+}
+
+fn handler_op_bits(name: &str) -> u8 {
+    crate::check::effects::substitutions(name)
+        .map(|ops| ops.iter().fold(0u8, |acc, op| acc | answered_op_bit(op)))
+        .unwrap_or(0)
+}
+
+/// Compute, for every function and method reachable from `main`, the bitmask of
+/// host operations guaranteed to be enclosed by a matching substitution handler
+/// (`Http.handle`, `Http.handle_request`, `Fs.handle_read`, `Random.handle`,
+/// etc.) on EVERY reachable call path from `main` (#317).
+fn compute_always_answered(program: &Program, checked: &Checked<'_>) -> HashMap<usize, u8> {
+    let mut by_ptr: HashMap<usize, &Function> = HashMap::new();
+    let mut fn_by_name: HashMap<&str, usize> = HashMap::new();
+    let mut methods_by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for f in &program.functions {
+        let p = std::ptr::from_ref(f) as usize;
+        by_ptr.insert(p, f);
+        fn_by_name.insert(f.name.text.as_str(), p);
+    }
+    for imp in &program.impls {
+        for m in &imp.methods {
+            let p = std::ptr::from_ref(m) as usize;
+            by_ptr.insert(p, m);
+            methods_by_name
+                .entry(m.name.text.as_str())
+                .or_default()
+                .push(p);
+            if let Some(hook) = checked.globals.hooks.get(&p) {
+                methods_by_name
+                    .entry(hook.name.as_str())
+                    .or_default()
+                    .push(p);
+            }
+        }
+    }
+    let Some(&entry) = fn_by_name.get("main").or_else(|| fn_by_name.get("@::main")) else {
+        return HashMap::new();
+    };
+    let mut always: HashMap<usize, u8> = HashMap::new();
+    let mut seen: HashSet<(usize, u8)> = HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    seen.insert((entry, 0));
+    queue.push_back((entry, 0));
+
+    fn walk(
+        e: &Expr,
+        mask: u8,
+        checked: &Checked<'_>,
+        fn_by_name: &HashMap<&str, usize>,
+        methods_by_name: &HashMap<&str, Vec<usize>>,
+        seen: &mut HashSet<(usize, u8)>,
+        queue: &mut std::collections::VecDeque<(usize, u8)>,
+    ) {
+        use ExprKind::*;
+        if let Some(replacement) = checked.rewrite(e) {
+            walk(
+                replacement,
+                mask,
+                checked,
+                fn_by_name,
+                methods_by_name,
+                seen,
+                queue,
+            );
+            return;
+        }
+        match &e.kind {
+            Call(n, args) => {
+                let bits = handler_op_bits(&n.text);
+                if bits != 0 && !fn_by_name.contains_key(n.text.as_str()) && !args.is_empty() {
+                    walk(
+                        &args[0],
+                        mask | bits,
+                        checked,
+                        fn_by_name,
+                        methods_by_name,
+                        seen,
+                        queue,
+                    );
+                    for cb in &args[1..] {
+                        walk(cb, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                    }
+                    return;
+                }
+                if let Some(&target) = fn_by_name.get(n.text.as_str())
+                    && seen.insert((target, mask))
+                {
+                    queue.push_back((target, mask));
+                }
+                for a in args {
+                    walk(a, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                }
+            }
+            Method(base, name, args) => {
+                walk(
+                    base,
+                    mask,
+                    checked,
+                    fn_by_name,
+                    methods_by_name,
+                    seen,
+                    queue,
+                );
+                for a in args {
+                    walk(a, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                }
+                if let Some(targets) = methods_by_name.get(name.text.as_str()) {
+                    for &target in targets {
+                        if seen.insert((target, mask)) {
+                            queue.push_back((target, mask));
+                        }
+                    }
+                }
+            }
+            Var(n) => {
+                if let Some(&target) = fn_by_name.get(n.text.as_str())
+                    && seen.insert((target, mask))
+                {
+                    queue.push_back((target, mask));
+                }
+            }
+            Block(stmts, tail) => {
+                for s in stmts {
+                    match s {
+                        Statement::Assert(v)
+                        | Statement::Bind(_, _, v)
+                        | Statement::Let { value: v, .. }
+                        | Statement::Discard(v) => {
+                            walk(v, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                        }
+                        Statement::Assign(_, path, _, v) => {
+                            for step in path {
+                                if let Place::Index(i) = step {
+                                    walk(
+                                        i,
+                                        mask,
+                                        checked,
+                                        fn_by_name,
+                                        methods_by_name,
+                                        seen,
+                                        queue,
+                                    );
+                                }
+                            }
+                            walk(v, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                        }
+                    }
+                }
+                if let Some(t) = tail {
+                    walk(t, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                }
+            }
+            While(c, s, b) | For(_, c, s, b) => {
+                for inv in &s.invariants {
+                    walk(inv, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                }
+                if let Some(dec) = &s.decreases {
+                    walk(dec, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                }
+                walk(c, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                walk(b, mask, checked, fn_by_name, methods_by_name, seen, queue);
+            }
+            If(c, y, n) => {
+                walk(c, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                walk(y, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                if let Some(n) = n {
+                    walk(n, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                }
+            }
+            Match(v, arms) => {
+                walk(v, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        walk(g, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                    }
+                    walk(
+                        &a.body,
+                        mask,
+                        checked,
+                        fn_by_name,
+                        methods_by_name,
+                        seen,
+                        queue,
+                    );
+                }
+            }
+            Struct(_, fields) | Validated(_, fields) | DefaultStruct(_, fields) => {
+                for (_, v) in fields {
+                    walk(v, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                }
+            }
+            Update(_, fields, base) => {
+                for (_, v) in fields {
+                    walk(v, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                }
+                walk(
+                    base,
+                    mask,
+                    checked,
+                    fn_by_name,
+                    methods_by_name,
+                    seen,
+                    queue,
+                );
+            }
+            Array(a) => {
+                for x in a {
+                    walk(x, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                }
+            }
+            Apply(v, a) => {
+                walk(v, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                for x in a {
+                    walk(x, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                }
+            }
+            Index(x, y) | Binary(_, x, y) => {
+                walk(x, mask, checked, fn_by_name, methods_by_name, seen, queue);
+                walk(y, mask, checked, fn_by_name, methods_by_name, seen, queue);
+            }
+            Closure(c) => {
+                walk(
+                    &c.body,
+                    mask,
+                    checked,
+                    fn_by_name,
+                    methods_by_name,
+                    seen,
+                    queue,
+                );
+            }
+            Quantifier(_, _, _, body) => {
+                walk(
+                    body,
+                    mask,
+                    checked,
+                    fn_by_name,
+                    methods_by_name,
+                    seen,
+                    queue,
+                );
+            }
+            Construct(_, x, _)
+            | Unary(_, x)
+            | Field(x, _)
+            | Try(x)
+            | Return(Some(x))
+            | Break(_, Some(x)) => {
+                walk(x, mask, checked, fn_by_name, methods_by_name, seen, queue);
+            }
+            Break(_, None) | Continue(_) | Lit(_) | Return(None) => {}
+        }
+    }
+
+    while let Some((ptr, mask)) = queue.pop_front() {
+        always.entry(ptr).and_modify(|m| *m &= mask).or_insert(mask);
+        if let Some(f) = by_ptr.get(&ptr) {
+            walk(
+                &f.body,
+                mask,
+                checked,
+                &fn_by_name,
+                &methods_by_name,
+                &mut seen,
+                &mut queue,
+            );
+        }
+    }
+    always
+}
+
 struct Lower<'a> {
     checked: &'a Checked<'a>,
     locals: HashSet<String>,
@@ -146,6 +429,11 @@ struct Lower<'a> {
     /// Host operations that an enclosing handler of the task being lowered
     /// answers, as in `Http.handle(Http.get(..), get)` (ADR 0183).
     answered: Vec<&'static str>,
+    /// Bitmask of substitution-handled host operations guaranteed to be active
+    /// on EVERY reachable call path from `main` to each function/method (#317).
+    always_answered: HashMap<usize, u8>,
+    /// Always-answered bitmask of the function currently being lowered (#317).
+    current_always_answered: u8,
     /// Whether `F64` values are always plain floats, so that the generated
     /// code computes them natively: no gradient can track them (ADR 0231).
     floats: bool,
@@ -821,6 +1109,8 @@ impl Checked<'_> {
                 .collect(),
             wasm,
             answered: Vec::new(),
+            always_answered: compute_always_answered(self.program, self),
+            current_always_answered: 0,
             floats: !self.uses_gradients(),
             statics: HashMap::new(),
             method_names: HashSet::new(),
@@ -3219,6 +3509,11 @@ impl Lower<'_> {
     }
 
     fn function(&mut self, out: &mut String, id: &str, f: &Function) {
+        self.current_always_answered = self
+            .always_answered
+            .get(&(std::ptr::from_ref(f) as usize))
+            .copied()
+            .unwrap_or(0);
         self.locals.clear();
         self.hoisted_reads.clear();
         self.hoisted_muts.clear();
@@ -3587,7 +3882,7 @@ impl Lower<'_> {
                             .unwrap();
                         }
                         return format!(
-                            "portable::group_parallel(vec![{entries}],{},!has_tls_handlers(),{span:?})",
+                            "portable::group_parallel(vec![{entries}],{},||!has_tls_handlers(),{span:?})",
                             name == "Task.zip"
                         );
                     }
@@ -3635,14 +3930,6 @@ impl Lower<'_> {
                         .join(",");
                     format!("{{let job={job};handled(vec![{frames}],job)}}")
                 }
-                // Inside its handler an operation never reaches the host, so
-                // targets without that host operation can run it (ADR 0183).
-                _ if self.answered.contains(&name)
-                    && !self.checked.globals.functions.contains_key(name)
-                    && !self.locals.contains(name) =>
-                {
-                    format!("hosted({name:?},{},d,{span:?},answered)", self.args(args))
-                }
                 // OS entropy under the policy's grant (ADR 0188). A handler
                 // in scope when the task starts still answers first.
                 "Random.bytes" | "Uuid.v4"
@@ -3684,24 +3971,39 @@ impl Lower<'_> {
                 _ if name.starts_with("Fs.")
                     && crate::check::effects::substitutions(name).is_none()
                     && !self.checked.globals.functions.contains_key(name)
-                    && !self.locals.contains(name) =>
+                    && !self.locals.contains(name)
+                    && !self.wasm =>
                 {
-                    if self.wasm {
-                        let target = if self.wasm {
-                            "the native interpreter or --target native"
-                        } else {
-                            "the native interpreter"
-                        };
-                        self.unsupported.get_or_insert_with(|| {
-                            Diagnostic::new("SHK-B001", n.span, format!("{name} requires {target}"))
-                        });
-                        return String::new();
-                    }
                     if matches!(name, "Fs.read_text" | "Fs.read_bytes") {
                         format!("hosted({name:?},{},d,{span:?},host::fs)", self.args(args))
                     } else {
                         format!("host::fs({name:?},{},{span:?})", self.args(args))
                     }
+                }
+                // Inside its handler (lexically, or on every reachable call
+                // path from `main` to this helper function, #317) an operation
+                // never reaches the host, so targets without that host
+                // operation can run it (ADR 0183).
+                _ if (self.answered.contains(&name)
+                    || (self.current_always_answered & answered_op_bit(name)) != 0)
+                    && !self.checked.globals.functions.contains_key(name)
+                    && !self.locals.contains(name) =>
+                {
+                    format!("hosted({name:?},{},d,{span:?},answered)", self.args(args))
+                }
+                _ if name.starts_with("Fs.")
+                    && crate::check::effects::substitutions(name).is_none()
+                    && !self.checked.globals.functions.contains_key(name)
+                    && !self.locals.contains(name) =>
+                {
+                    self.unsupported.get_or_insert_with(|| {
+                        Diagnostic::new(
+                            "SHK-B001",
+                            n.span,
+                            format!("{name} requires the native interpreter or --target native"),
+                        )
+                    });
+                    return String::new();
                 }
                 // Cooperative channels (ADR 0181).
                 "Channel.new" | "Channel.send" | "Channel.recv" | "Channel.select"
@@ -3816,7 +4118,7 @@ impl Lower<'_> {
                         "{{let cap=Captures::from([{captures}]);move|item:V|->Fallible<Vec<V>>{{let cap=&cap;{reads}let mut {param}=item;prepared((||->Result<Vec<V>,Flow>{{{bindings}Ok({eval_args})}})())}}}}"
                     );
                     return format!(
-                        "portable::all_parallel({items},{limit},{prepare},f{idx}_sync,|a:Vec<V>,d:usize|Box::pin(f{idx}(a,d)),d+1,!has_tls_handlers(),{span:?})"
+                        "portable::all_parallel({items},{limit},{prepare},f{idx}_sync,|a:Vec<V>,d:usize|Box::pin(f{idx}(a,d)),d+1,||!has_tls_handlers(),{span:?})"
                     );
                 }
                 let job = self.task(body);
@@ -3842,7 +4144,7 @@ impl Lower<'_> {
             {
                 self.reference(&n.text);
                 return format!(
-                    "portable::all_parallel({items},{limit},|item:V|Ok(vec![item]),f{idx}_sync,|a:Vec<V>,d:usize|Box::pin(f{idx}(a,d)),d+1,!has_tls_handlers(),{span:?})"
+                    "portable::all_parallel({items},{limit},|item:V|Ok(vec![item]),f{idx}_sync,|a:Vec<V>,d:usize|Box::pin(f{idx}(a,d)),d+1,||!has_tls_handlers(),{span:?})"
                 );
             }
             ExprKind::Var(n) if self.reference(&n.text) => format!(
@@ -5412,7 +5714,7 @@ impl Lower<'_> {
                         let run = if crate::standard::is_format(id) {
                             format!("format_convert(r.get(),{id:?},&a[0],d,{s:?})?")
                         } else {
-                            format!("codec_run(r.get(),{id:?},a,d,{s:?})?")
+                            format!("codec_run(&r.get(),{id:?},a,d,{s:?})?")
                         };
                         return format!(
                             "{{let all={args};let (w,a)=all.split_last().unwrap();let V::Lit(Literal::String(w))=w else {{unreachable!()}};let r=codec_lookup(w).ok_or_else(||Diagnostic::new(\"SHK-R008\",{s:?},format!(\"no data shape for {{w}}\")))?;{run}}}"

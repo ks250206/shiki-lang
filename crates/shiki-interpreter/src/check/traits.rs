@@ -1803,10 +1803,77 @@ impl Checker<'_> {
         })
     }
 
+    /// An inherent method with static or operator trait bounds (#294):
+    /// instantiate its type parameters, check the call, and append the witness
+    /// of each bounded type parameter.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn witnessed_method(
+        &mut self,
+        base: &Expr,
+        receiver: &Ty,
+        name: &Name,
+        sig: &Signature<'_>,
+        explicit: Option<Vec<Ty>>,
+        args: &[Expr],
+        hint: Option<&Ty>,
+        task: Option<Vec<String>>,
+        runtime: Option<&str>,
+        here: Option<(usize, Span)>,
+    ) -> Fallible<Ty> {
+        let hidden: Vec<String> = sig
+            .function
+            .params
+            .iter()
+            .filter_map(|(p, _)| p.text.strip_prefix('@').map(str::to_owned))
+            .collect();
+        let explicit: Vec<Ty> = match explicit {
+            Some(v) if v.len() == sig.generics.len() => v,
+            _ => sig.generics.iter().map(|_| self.inf.fresh()).collect(),
+        };
+        let start = self.inf.obligations.len();
+        let Ty::Function(mut params, result, row) =
+            sig.instantiate(&mut self.inf, name.span, &explicit)
+        else {
+            unreachable!("method signature")
+        };
+        self.stream_obligations(start);
+        self.inf.unify(&params.remove(0), receiver, base.span)?;
+        params.truncate(params.len() - hidden.len());
+        let out =
+            self.declared_method(name, Ty::Function(params, result, row), hint, args, task)?;
+        let span = here.map_or(name.span, |(_, s)| s);
+        let mut values = self.elaborated_all(args);
+        for g in &hidden {
+            let i = sig
+                .generics
+                .iter()
+                .position(|p| p.text == *g)
+                .expect("witness of a declared parameter");
+            let operators = !sig
+                .bounds
+                .iter()
+                .any(|(p, b)| p.text == *g && self.globals.static_bound(&b.text));
+            values.push(self.witness_of(&explicit[i], span, operators)?);
+        }
+        let replacement = method(
+            self.elaborated(base),
+            runtime.unwrap_or(&name.text),
+            span,
+            values,
+        );
+        self.record(here, replacement);
+        Ok(out)
+    }
+
     /// A function with hidden witnesses used as a value: a closure that
     /// forwards its arguments and appends the witnesses of the type
     /// arguments that the value's uses decide (ADR 0163).
-    pub(super) fn witnessed_value(&mut self, n: &Name, site: usize) -> Fallible<Ty> {
+    pub(super) fn witnessed_value(
+        &mut self,
+        n: &Name,
+        site: usize,
+        explicit: Option<Vec<Ty>>,
+    ) -> Fallible<Ty> {
         let sig = &self.globals.functions[&n.text];
         let hidden: Vec<String> = sig
             .function
@@ -1814,7 +1881,8 @@ impl Checker<'_> {
             .iter()
             .filter_map(|(p, _)| p.text.strip_prefix('@').map(str::to_owned))
             .collect();
-        let explicit: Vec<Ty> = sig.generics.iter().map(|_| self.inf.fresh()).collect();
+        let explicit: Vec<Ty> =
+            explicit.unwrap_or_else(|| sig.generics.iter().map(|_| self.inf.fresh()).collect());
         let generics: Vec<String> = sig.generics.iter().map(|g| g.text.clone()).collect();
         let operators: Vec<bool> = hidden
             .iter()
@@ -1887,16 +1955,26 @@ impl Checker<'_> {
         here: Option<(usize, Span)>,
     ) -> Fallible<Option<Ty>> {
         let (a, b) = (self.inf.resolve(a), self.inf.resolve(b));
-        if !user(&a) && !user(&b) {
+        fn ord_via_trait(ty: &Ty) -> bool {
+            user(ty)
+                || matches!(ty, Ty::Named(n, args) if n == TUPLE && args.iter().any(ord_via_trait))
+        }
+        let tuple_ord = matches!(op, "<" | "<=" | ">" | ">=") && ord_via_trait(&a);
+        if !user(&a) && !user(&b) && !tuple_ord {
             return Ok(None);
         }
         let span = here.map_or(left.span, |(_, s)| s);
         if matches!(op, "<" | "<=" | ">" | ">=") {
-            if !user(&a) || !self.globals.standard("Ord") {
+            if !tuple_ord || !self.globals.standard("Ord") {
                 return Ok(None);
             }
             self.inf.unify(&a, &b, right.span)?;
-            if !self.globals.head_implements(&a, "Ord", self.bounds) {
+            let a = self.inf.resolve(&a);
+            let implements = match &a {
+                Ty::Named(n, _) if n == TUPLE => self.globals.implements(&a, "Ord", self.bounds),
+                _ => self.globals.head_implements(&a, "Ord", self.bounds),
+            };
+            if !implements {
                 return Err(Diagnostic::new(
                     "SHK-T001",
                     left.span,
@@ -2118,7 +2196,7 @@ impl Checker<'_> {
             // does, so a generic function shows a value as its caller would
             // (ADR 0123).
             Ty::Param(_) => self.globals.standard("Display"),
-            Ty::Dyn(t, _) => t == "Display",
+            Ty::Dyn(t, _) => self.globals.has_display_supertrait(t),
             _ => false,
         };
         if custom || always {

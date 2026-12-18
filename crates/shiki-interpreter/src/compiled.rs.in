@@ -560,9 +560,10 @@ pub fn hosted(
         Ok(value)
     })
 }
-// The host side of an operation that its enclosing handler always answers.
-pub fn answered(op: &str, _: Vec<V>, _: Span) -> portable::Job<'static> {
-    unreachable!("{op} outside its handler")
+// The host side of an operation that its enclosing handler answers (#317).
+pub fn answered(op: &str, _: Vec<V>, span: Span) -> portable::Job<'static> {
+    let msg = format!("{op} requires the native interpreter");
+    Box::pin(async move { Err(Diagnostic::new("SHK-B001", span, msg)) })
 }
 pub fn echo(a: Vec<V>, newline: bool, stderr: bool, d: usize, span: Span) -> Eval {
     use std::io::Write;

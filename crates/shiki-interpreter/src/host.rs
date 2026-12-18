@@ -319,17 +319,30 @@ pub(super) struct Cleanup {
 }
 
 impl Control {
-    /// Shield only scopes already active on entry. Nested cleanups share
-    /// this boundary, and deadlines created inside it still interrupt.
-    pub fn begin_cleanup(&mut self) -> bool {
-        if self.cleaning.is_some() || self.deadlines.is_empty() && self.groups.is_empty() {
-            return false;
+    /// Shield scopes already active on entry. Nested cleanups at the same
+    /// scope depth share the existing boundary, while cleanups inside a new
+    /// inner timeout or task group (#313) receive their own boundary and
+    /// restore the outer one via [`Self::end_cleanup`].
+    pub fn begin_cleanup(&mut self) -> Option<Option<Cleanup>> {
+        if self.deadlines.is_empty() && self.groups.is_empty() {
+            return None;
         }
-        self.cleaning = Some(Cleanup {
+        let next = Cleanup {
             outer_groups: self.groups.len(),
             outer_deadlines: self.deadlines.len(),
-        });
-        true
+        };
+        if self.cleaning.as_ref().is_some_and(|c| {
+            c.outer_groups == next.outer_groups && c.outer_deadlines == next.outer_deadlines
+        }) {
+            return None;
+        }
+        Some(self.cleaning.replace(next))
+    }
+
+    pub fn end_cleanup(&mut self, saved: Option<Option<Cleanup>>) {
+        if let Some(prev) = saved {
+            self.cleaning = prev;
+        }
     }
 
     pub fn worker_limit(&self) -> usize {

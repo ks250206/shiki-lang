@@ -935,8 +935,11 @@ fn literal_and_syntax_messages_name_the_problem() {
     );
     let clock = "fn main() effects { Console, Clock } { println(Clock.monotonic_nanos()) }";
     assert_eq!(
-        message(clock).1,
-        "unknown name 'Clock.monotonic_nanos'; Clock.monotonic_nanos is an async host operation: call it as `await Clock.monotonic_nanos(...)` inside an async fn that declares the Async effect"
+        message(clock),
+        (
+            "SHK-E002",
+            "Clock.monotonic_nanos is an async host operation: call it as `await Clock.monotonic_nanos(...)` inside an async fn that declares the Async effect".into()
+        )
     );
     let channel = "async fn main() -> Result[Unit, String] effects { Async } {\n  let c = Channel.new[Int](1)\n  Ok(())\n}";
     assert!(message(channel).1.ends_with("Channel.new is an async host operation: call it as `await Channel.new(...)` inside an async fn that declares the Async effect"));
