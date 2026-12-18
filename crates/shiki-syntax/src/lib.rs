@@ -24,7 +24,7 @@ pub use link::{
     STANDARD_MODULES, load, load_package, load_package_with, standard_module, with_standard_module,
 };
 
-pub use lexer::{Kind, Token, lex};
+pub use lexer::{Kind, Token, decode_literal, lex, lex_recovering};
 pub use parser::{
     DERIVABLE, EDITION, EFFECTS, OPERATOR_BOUNDS, OPERATORS, RESERVED, STATIC_BOUNDS, parse,
     parse_expression, parse_file, parse_imports, parse_recovering, parse_submission,

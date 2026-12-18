@@ -1,0 +1,20 @@
+module main
+
+// The self-hosted compiler driver (ADR 0259). Phase 5.1 has the lexer only:
+//
+//   shiki run compiler/main.shiki --stdin < file.shiki
+//
+// prints the token stream of the standard input, one `Kind start end` line
+// per token (byte offsets) with decoded literal values, and then one
+// `! code start end message` line per lexical diagnostic. The parser (#492)
+// and IR (#493) stages extend this driver.
+
+import lexer
+
+async fn main() -> Result[Unit, String] effects { Async, Console } {
+  let source = await Cli.stdin()?
+  for line in lexer.describe(source) {
+    println(line)
+  }
+  Ok(())
+}

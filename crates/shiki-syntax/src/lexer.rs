@@ -45,6 +45,25 @@ pub fn lex(source: &str) -> Fallible<Vec<Token>> {
     lex_with(source, None)
 }
 
+/// Lex `source` the way the recovering parser does: every `SHK-L001`
+/// diagnostic is collected instead of stopping at the first one, and the
+/// token stream continues after each error. The self-hosted lexer
+/// (`compiler/lexer.shiki`, ADR 0259) is compared against this output.
+pub fn lex_recovering(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
+    let mut diagnostics = Vec::new();
+    let tokens = lex_with(source, Some(&mut diagnostics))
+        .expect("a recovering lexer reports errors through its diagnostics");
+    (tokens, diagnostics)
+}
+
+/// The value of an `Int`, `Float`, `String` or `Char` token, or its
+/// `SHK-L002` diagnostic, exactly as the parser decodes it. `negative`
+/// is set for a literal written after a unary minus (in patterns and
+/// constants), which widens the signed range by one.
+pub fn decode_literal(token: Token, source: &str, negative: bool) -> Fallible<Literal> {
+    literal(token, source, negative)
+}
+
 pub(crate) fn lex_with(
     source: &str,
     diagnostics: Option<&mut Vec<Diagnostic>>,

@@ -26,6 +26,16 @@ description: Complete command reference, flags, exit codes, JSON diagnostics, en
 | `shiki compat [--against FILE]` / `shiki abi` | Edition 2026 compatibility & ABI verification |
 | `shiki explain CODE` | Show detailed explanation and fix guidance for a diagnostic code |
 
+## Self-Hosted Lexer
+
+The `compiler/` directory of the repository holds the first stage of the compiler written in Shiki: a lexer ([ADR 0259](https://github.com/ks250206/shiki-lang/blob/main/specification/0259-selfhost-shiki-lexer.md)). It produces the same tokens, UTF-8 byte spans and `SHK-L001`/`SHK-L002` diagnostics as the `shiki_syntax` lexer.
+
+```sh
+shiki run compiler/main.shiki --stdin < examples/hello.shiki
+```
+
+Each token is printed as one `Kind start end` line, with byte offsets. A literal is followed by ` = value | negated value`. Diagnostics come last, as `! code start end message`. `compiler/` passes `shiki check`, `shiki fmt --check` and `shiki test compiler/lexer.shiki`. `cargo test -p shiki-cli --test selfhost_lexer` checks that it matches the Rust lexer. Add `-- --ignored` to also check the native, JavaScript and WASM targets.
+
 ## Diagnostic Code Families
 
 | Code Range | Category |

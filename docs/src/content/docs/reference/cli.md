@@ -79,6 +79,16 @@ description: CLI の引数、終了コード、JSON 診断とよくあるエラ�
 
 `run` は戻り値を自動表示しません。値を表示するには `println` を呼びます。プログラムの出力は標準出力、診断は標準エラーに送られます。
 
+## Shiki で書いた字句解析器
+
+リポジトリの `compiler/` には、Shiki で書いたコンパイラの最初の段階として字句解析器があります（[ADR 0259](https://github.com/ks250206/shiki-lang/blob/main/specification/0259-selfhost-shiki-lexer.md)）。`shiki_syntax` の字句解析器と同じトークン、UTF-8 のバイト位置、`SHK-L001`・`SHK-L002` の診断を返します。
+
+```sh
+shiki run compiler/main.shiki --stdin < examples/hello.shiki
+```
+
+トークンごとに `種類 開始 終了` を 1 行で表示します。位置はバイト単位です。リテラルには ` = 値 | 符号を反転した値` が続きます。診断は最後に `! コード 開始 終了 メッセージ` の形で表示します。`compiler/` は `shiki check`・`shiki fmt --check`・`shiki test compiler/lexer.shiki` で検査できます。Rust の字句解析器との一致は `cargo test -p shiki-cli --test selfhost_lexer` で確かめます。native・JavaScript・WASM でも確かめるには `-- --ignored` を付けます。
+
 ## 診断の読み方
 
 `sample.shiki:3:12: error[SHK-T001]: expected Int, found Bool` は、3行目の12文字目で整数が必要なところに真偽値が渡されたという意味です。別の関数や文に独立した型エラーがあれば、続く行にまとめて表示されます。先頭のエラーから順に修正してからもう一度検査してください。
