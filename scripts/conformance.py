@@ -15,6 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SEED = 2026
 TARGETS = ["interpreter", "native", "wasm"]
+ALL_TARGETS = [*TARGETS, "js"]
 MIN, MAX = -(2**63), 2**63 - 1
 
 
@@ -81,30 +82,325 @@ def oracle():
     return program.encode(), ("\n".join(expected) + "\n").encode()
 
 
+def utf8_span(text, needle, context=None):
+    if context is not None:
+        require(text.count(context) == 1, f"expected unique span context {context!r}")
+        require(context.count(needle) == 1, f"expected unique span target {needle!r} in {context!r}")
+        start = text.index(context) + context.index(needle)
+    else:
+        require(text.count(needle) == 1, f"expected unique span target {needle!r}")
+        start = text.index(needle)
+    start_byte = len(text[:start].encode("utf-8"))
+    end_byte = start_byte + len(needle.encode("utf-8"))
+    return start_byte, end_byte
+
+
+def check_js_module_main(cli, source, work, name, expected_stdout, expected_trap=None):
+    """Build a JS ESM artifact and verify bare import is silent while explicit main() matches."""
+    module_path = work / f"{name}.mjs"
+    run(cli, "build", source, "--target", "js", "-o", module_path)
+    module_uri = module_path.resolve().as_uri()
+    bare = run("node", "--input-type=module", "-e", f"await import({module_uri!r});")
+    require(not bare.stdout and not bare.stderr,
+            f"js module {name}: bare import must not execute main ({bare.stdout!r}, {bare.stderr!r})")
+    if expected_trap is None:
+        called = run(
+            "node", "--input-type=module", "-e",
+            f"const mod = await import({module_uri!r}); await mod.main();",
+        )
+        require(called.stdout == expected_stdout and not called.stderr,
+                f"js module {name}: explicit main() output mismatch")
+        return digest(called.stdout)
+    code, start_byte, end_byte = expected_trap
+    runner = (
+        f"const mod = await import({module_uri!r});"
+        "try { await mod.main(); } catch (e) {"
+        "  process.stderr.write(JSON.stringify({ code: e?.code, span: e?.span, message: e?.message }) + '\\n');"
+        "  process.exitCode = 1;"
+        "}"
+    )
+    called = run("node", "--input-type=module", "-e", runner, status=1)
+    require(called.stdout == expected_stdout,
+            f"js module {name}: effect order before trap ({called.stdout!r} != {expected_stdout!r})")
+    info = json.loads(called.stderr)
+    require(info["code"] == code and info["span"] == f"0:{start_byte}:{end_byte}" and info["message"],
+            f"js module {name}: diagnostic mismatch {info}")
+    return info
+
+
+def check_differential_pass(cli, source, name, text, expected_stdout):
+    source.write_bytes(text.encode("utf-8"))
+    for target in ALL_TARGETS:
+        out = run(cli, "run", source, "--target", target)
+        require(out.stdout == expected_stdout and not out.stderr,
+                f"{name} on {target}: stdout={out.stdout!r}, stderr={out.stderr!r}")
+    return {"name": name, "status": 0, "targets": list(ALL_TARGETS)}
+
+
+def check_differential_trap(cli, source, name, text, needle, code, expected_stdout, context=None):
+    source.write_bytes(text.encode("utf-8"))
+    start_byte, end_byte = utf8_span(text, needle, context=context)
+    expected_span = {"file": str(source), "startByte": start_byte, "endByte": end_byte}
+    ref_diag = None
+    for target in ALL_TARGETS:
+        out = run(cli, "run", source, "--target", target, "--format=json", status=1)
+        d = json.loads(out.stderr)
+        require(out.stdout == expected_stdout,
+                f"{name} on {target}: effect order ({out.stdout!r} != {expected_stdout!r})")
+        require(d["schemaVersion"] == 1 and d["code"] == code and d["severity"] == "error"
+                and d["suggestedFixes"] == [] and d["message"], f"{name} on {target}: {d}")
+        require(d["span"] == expected_span, f"{name} on {target}: {d} != {expected_span}")
+        if ref_diag is None:
+            ref_diag = d
+        else:
+            require(d == ref_diag, f"{name} on {target}: diagnostic differs from interpreter ({d} != {ref_diag})")
+    return {"name": name, "status": 1, "code": code, "targets": list(ALL_TARGETS)}
+
+
 def check_backends(cli, work):
     source = work / "oracle.shiki"
     program, expected = oracle()
     source.write_bytes(program)
     results = {}
-    for target in TARGETS:
+    for target in ALL_TARGETS:
         out = run(cli, "run", source, "--target", target)
         require(out.stdout == expected and not out.stderr, f"oracle mismatch on {target}")
         results[target] = digest(out.stdout)
+    js_oracle_sha = check_js_module_main(cli, source, work, "oracle", expected)
 
-    for expr, code in [("Int.MAX + 1", "SHK-R001"), ("1 / 0", "SHK-R002")]:
-        prefix = '\ufefffn main() effects { Console } {\r\n  println("式")\r\n  println('
-        source.write_bytes((prefix + expr + ")\r\n}\r\n").encode())
-        for target in TARGETS:
-            out = run(cli, "run", source, "--target", target, "--format=json", status=1)
-            d = json.loads(out.stderr)
-            require(out.stdout == "式\n".encode(), f"{target}: effect order")
-            require(d["schemaVersion"] == 1 and d["code"] == code and d["severity"] == "error"
-                    and d["suggestedFixes"] == [] and d["message"], f"{target}: {d}")
-            require(d["span"] == {"file": str(source), "startByte": len(prefix.encode()),
-                                  "endByte": len((prefix + expr).encode())}, f"{target}: {d}")
-    return {"seed": SEED, "valuesPerTarget": len(expected.splitlines()),
-            "programSha256": digest(program), "expectedSha256": digest(expected),
-            "observedSha256": results, "trapChecks": 2 * len(TARGETS)}
+    diff_cases = []
+    # 1. BOM, CRLF, same-line Japanese + emoji UTF-8 spans with SHK-R001 and SHK-R002.
+    r001_text = '\ufefffn main() effects { Console } {\r\n  println("式🍎"); println(Int.MAX + 1)\r\n}\r\n'
+    diff_cases.append(check_differential_trap(
+        cli, source, "bom-crlf-utf8-r001", r001_text, "Int.MAX + 1", "SHK-R001", "式🍎\n".encode("utf-8"),
+    ))
+    r001_start, r001_end = utf8_span(r001_text, "Int.MAX + 1")
+    check_js_module_main(
+        cli, source, work, "bom-crlf-utf8-r001", "式🍎\n".encode("utf-8"),
+        expected_trap=("SHK-R001", r001_start, r001_end),
+    )
+
+    r002_div_text = '\ufefffn main() effects { Console } {\r\n  println("式")\r\n  println(1 / 0)\r\n}\r\n'
+    diff_cases.append(check_differential_trap(
+        cli, source, "bom-crlf-utf8-r002-div", r002_div_text, "1 / 0", "SHK-R002", "式\n".encode("utf-8"),
+    ))
+
+    r002_rem_text = '\ufefffn main() effects { Console } {\r\n  println("式🍎")\r\n  println(1 % 0)\r\n}\r\n'
+    diff_cases.append(check_differential_trap(
+        cli, source, "bom-crlf-utf8-r002-rem", r002_rem_text, "1 % 0", "SHK-R002", "式🍎\n".encode("utf-8"),
+    ))
+
+    # 2. Short-circuit evaluation (&&, ||, ??, if/else): effect order and skipped traps.
+    short_circuit_pass_text = (
+        '\ufefffn step(label: String, v: Bool) -> Bool effects { Console } {\r\n'
+        '  println(label)\r\n'
+        '  v\r\n'
+        '}\r\n'
+        'fn opt_step(label: String, v: Option[Int]) -> Option[Int] effects { Console } {\r\n'
+        '  println(label)\r\n'
+        '  v\r\n'
+        '}\r\n'
+        'fn trap_bool() -> Bool effects { Console } {\r\n'
+        '  println("boom_bool")\r\n'
+        '  1 / 0 == 0\r\n'
+        '}\r\n'
+        'fn trap_int() -> Int effects { Console } {\r\n'
+        '  println("boom_int")\r\n'
+        '  Int.MAX + 1\r\n'
+        '}\r\n'
+        'fn main() effects { Console } {\r\n'
+        '  println(step("式a1", false) && trap_bool())\r\n'
+        '  println(step("式a2", true) && step("式a3", true))\r\n'
+        '  println(step("式o1", true) || trap_bool())\r\n'
+        '  println(step("式o2", false) || step("式o3", false))\r\n'
+        '  println(opt_step("式c1", Some(7)) ?? trap_int())\r\n'
+        '  println(opt_step("式c2", None) ?? { println("式c3"); 9 })\r\n'
+        '  println(if step("式i1", true) { println("式i2"); 1 } else { trap_int() })\r\n'
+        '  println(if step("式i3", false) { trap_int() } else { println("式i4"); 2 })\r\n'
+        '}\r\n'
+    )
+    short_circuit_pass_stdout = (
+        "式a1\nfalse\n式a2\n式a3\ntrue\n式o1\ntrue\n式o2\n式o3\nfalse\n"
+        "式c1\n7\n式c2\n式c3\n9\n式i1\n式i2\n1\n式i3\n式i4\n2\n"
+    ).encode("utf-8")
+    diff_cases.append(check_differential_pass(
+        cli, source, "short-circuit-pass", short_circuit_pass_text, short_circuit_pass_stdout,
+    ))
+
+    short_circuit_trap_text = (
+        '\ufefffn step(label: String, v: Bool) -> Bool effects { Console } {\r\n'
+        '  println(label)\r\n'
+        '  v\r\n'
+        '}\r\n'
+        'fn main() effects { Console } {\r\n'
+        '  let _ = step("式左", true) && (1 / 0 == 0)\r\n'
+        '}\r\n'
+    )
+    diff_cases.append(check_differential_trap(
+        cli, source, "short-circuit-rhs-trap", short_circuit_trap_text, "1 / 0", "SHK-R002", "式左\n".encode("utf-8"),
+    ))
+
+    # 3. Contract violations (requires / ensures) with caller/callee defer & errdefer ordering.
+    contract_requires_text = (
+        '\ufefffn positive(x: Int) -> Int effects { Console }\r\n'
+        '  requires x > 0\r\n'
+        '{\r\n'
+        '  println("body")\r\n'
+        '  x\r\n'
+        '}\r\n'
+        'fn main() effects { Console } {\r\n'
+        '  defer { println("caller_defer") }\r\n'
+        '  errdefer { println("caller_errdefer") }\r\n'
+        '  println("式前")\r\n'
+        '  println(positive(0))\r\n'
+        '}\r\n'
+    )
+    diff_cases.append(check_differential_trap(
+        cli, source, "contract-requires", contract_requires_text, "x > 0", "SHK-R004",
+        "式前\ncaller_errdefer\ncaller_defer\n".encode("utf-8"),
+    ))
+
+    contract_ensures_text = (
+        '\ufefffn bad(x: Int) -> Int effects { Console }\r\n'
+        '  requires x >= 0\r\n'
+        '  ensures result > x\r\n'
+        '{\r\n'
+        '  defer { println("defer:式") }\r\n'
+        '  errdefer { println("errdefer:式") }\r\n'
+        '  println("body:式")\r\n'
+        '  x\r\n'
+        '}\r\n'
+        'fn main() effects { Console } {\r\n'
+        '  println("before:式")\r\n'
+        '  println(bad(1))\r\n'
+        '}\r\n'
+    )
+    diff_cases.append(check_differential_trap(
+        cli, source, "contract-ensures", contract_ensures_text, "result > x", "SHK-R004",
+        "before:式\nbody:式\ndefer:式\n".encode("utf-8"),
+    ))
+
+    # 4. Async Task cancellation (Task.timeout, Task.select, Task.join sibling cancellation)
+    # with Channel synchronization for deterministic LIFO errdefer/defer effect ordering.
+    cancel_pass_text = (
+        '\ufeffasync fn spin_timeout(label: String) -> Int effects { Async, Console } {\r\n'
+        '  defer { println(format("defer:{}", label)) }\r\n'
+        '  errdefer { println(format("errdefer:{}", label)) }\r\n'
+        '  println(format("start:{}", label))\r\n'
+        '  while true {}\r\n'
+        '  0\r\n'
+        '}\r\n'
+        'async fn spin_clean(label: String, ready: Channel[Int]) -> Int effects { Async, Console } {\r\n'
+        '  defer { println(format("defer:{}", label)) }\r\n'
+        '  errdefer { println(format("errdefer:{}", label)) }\r\n'
+        '  println(format("start:{}", label))\r\n'
+        '  let _ = await Channel.send(ready, 1)\r\n'
+        '  while true {}\r\n'
+        '  0\r\n'
+        '}\r\n'
+        'async fn win_after_ready(label: String, ready: Channel[Int]) -> Int effects { Async, Console } {\r\n'
+        '  defer { println(format("defer:{}", label)) }\r\n'
+        '  errdefer { println(format("errdefer:{}", label)) }\r\n'
+        '  let _ = await Channel.recv(ready)\r\n'
+        '  println(format("done:{}", label))\r\n'
+        '  42\r\n'
+        '}\r\n'
+        'async fn main() -> Result[Unit, String] effects { Async, Console } {\r\n'
+        '  println(await Task.timeout(30, spin_timeout("式1")))\r\n'
+        '  let q = (await Channel.new[Int](1))?\r\n'
+        '  println(await Task.select(spin_clean("式2", q), win_after_ready("式3", q)))\r\n'
+        '  Ok(())\r\n'
+        '}\r\n'
+    )
+    cancel_pass_stdout = (
+        'start:式1\nerrdefer:式1\ndefer:式1\nErr("timeout")\n'
+        'start:式2\nerrdefer:式2\ndefer:式2\ndone:式3\ndefer:式3\n(1, 42)\n'
+    ).encode("utf-8")
+    diff_cases.append(check_differential_pass(
+        cli, source, "cancellation-timeout-select", cancel_pass_text, cancel_pass_stdout,
+    ))
+
+    cancel_join_trap_text = (
+        '\ufeffasync fn waiter(ready: Channel[Int]) -> Int effects { Async, Console } {\r\n'
+        '  defer { println("defer:waiter") }\r\n'
+        '  errdefer { println("errdefer:waiter") }\r\n'
+        '  println("start:式waiter")\r\n'
+        '  let _ = await Channel.send(ready, 1)\r\n'
+        '  while true {}\r\n'
+        '  0\r\n'
+        '}\r\n'
+        'async fn failer(ready: Channel[Int]) -> Int effects { Async, Console } {\r\n'
+        '  defer { println("defer:failer") }\r\n'
+        '  errdefer { println("errdefer:failer") }\r\n'
+        '  let _ = await Channel.recv(ready)\r\n'
+        '  println("boom:式failer")\r\n'
+        '  1 / 0\r\n'
+        '}\r\n'
+        'async fn main() -> Result[Unit, String] effects { Async, Console } {\r\n'
+        '  let q = (await Channel.new[Int](1))?\r\n'
+        '  let _ = await Task.join(waiter(q), failer(q))\r\n'
+        '  Ok(())\r\n'
+        '}\r\n'
+    )
+    cancel_join_trap_stdout = (
+        "start:式waiter\nerrdefer:waiter\ndefer:waiter\n"
+        "boom:式failer\nerrdefer:failer\ndefer:failer\n"
+    ).encode("utf-8")
+    diff_cases.append(check_differential_trap(
+        cli, source, "cancellation-join-trap", cancel_join_trap_text, "1 / 0", "SHK-R002",
+        cancel_join_trap_stdout,
+    ))
+
+    # 5. Call depth limit (SHK-R005): CALL_DEPTH_LIMIT = 10,000 across all 4 CLI targets
+    # (interpreter, native, WASI wasm, and js worker; ADR 0117, 0153, 0177).
+    depth_ok_text = (
+        '\ufefffn count(n: Int) -> Int {\r\n'
+        '  if n == 0 { 0 } else { 1 + count(n - 1) }\r\n'
+        '}\r\n'
+        'fn main() effects { Console } {\r\n'
+        '  println(count(9990))\r\n'
+        '}\r\n'
+    )
+    diff_cases.append(check_differential_pass(
+        cli, source, "call-depth-below-limit", depth_ok_text, b"9990\n",
+    ))
+
+    depth_trap_text = (
+        '\ufefffn dive(n: Int) -> Int effects { Console } {\r\n'
+        '  if n == 0 { println("式深") }\r\n'
+        '  1 + dive(n + 1)\r\n'
+        '}\r\n'
+        'fn main() effects { Console } {\r\n'
+        '  println(dive(0))\r\n'
+        '}\r\n'
+    )
+    diff_cases.append(check_differential_trap(
+        cli, source, "call-depth-r005", depth_trap_text, "dive", "SHK-R005",
+        "式深\n".encode("utf-8"), context="fn dive(",
+    ))
+
+    trapping_cases = sum(1 for c in diff_cases if c["status"] != 0)
+    passing_cases = len(diff_cases) - trapping_cases
+    return {
+        "seed": SEED,
+        "targets": list(ALL_TARGETS),
+        "valuesPerTarget": len(expected.splitlines()),
+        "programSha256": digest(program),
+        "expectedSha256": digest(expected),
+        "observedSha256": results,
+        "trapChecks": trapping_cases * len(ALL_TARGETS),
+        "jsModuleRunner": {
+            "oracleSha256": js_oracle_sha,
+            "bareImportSilent": True,
+            "trapChecks": 1,
+        },
+        "differentialChecks": {
+            "passingCases": passing_cases,
+            "trappingCases": trapping_cases,
+            "totalRuns": len(diff_cases) * len(ALL_TARGETS),
+            "cases": diff_cases,
+        },
+    }
 
 
 def scalar_text(cli, work):
@@ -160,7 +456,7 @@ Some("")
 [Some(" 3.12"), Some("1.0E1"), Some("4.941e-324")]
 inside
 """.encode()
-    targets = [*TARGETS, "js"]
+    targets = ALL_TARGETS
     observed = {}
     for target in targets:
         result = run(cli, "run", source, "--target", target)
@@ -350,10 +646,19 @@ def migrate(cli, previous, work, expected):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", type=Path, required=True)
-    parser.add_argument("--previous", type=Path, required=True)
-    parser.add_argument("--development", type=Path, required=True)
+    parser.add_argument("--previous", type=Path)
+    parser.add_argument("--development", type=Path)
+    parser.add_argument("--backends-only", action="store_true",
+                        help="Run only the 4-target differential backend oracle and diagnostic suite.")
     args = parser.parse_args()
     cli = args.cli.resolve()
+    if args.backends_only:
+        with tempfile.TemporaryDirectory() as tmp:
+            checks = check_backends(cli, Path(tmp))
+        print(json.dumps({"schemaVersion": 1, "status": "passed", "oracle": checks}, indent=2, sort_keys=True))
+        return
+    if args.previous is None or args.development is None:
+        parser.error("--previous and --development are required unless --backends-only is set")
     snapshot = ROOT / "specification/edition-2026.json"
     comparison = json.loads(run(cli, "compat", "--against", snapshot).stdout)
     require(comparison["compatible"] and comparison["edition"] == "2026", comparison)

@@ -23,7 +23,21 @@ Shiki は単一のソースコードから複数の実行環境へ出力でき�
 <Aside type="caution" title="呼び出し深さ・スタック上限（SHK-R005）">
   - **インタプリタ / ネイティブ / JavaScript (`shiki run --target js`)**: 呼び出し深さ上限 **10,000**、値入れ子深さ上限 **100,000**（`shiki` / ネイティブ実行ファイルは 1 GiB スタック、`node` 直接起動は 256 MiB ワーカー）。
   - **WASM (`--target wasm`)**: 呼び出し深さ上限 **10,000**、値入れ子深さ上限 **10,000**。外部ホスト実行時は 8 MiB 以上のスタック（`wasmtime run -W max-wasm-stack=8388608`）を推奨します。
+  - **Playground / Browser / Component (`wasm32-unknown-unknown`)**: 呼び出し深さ上限 **512**、値入れ子深さ上限 **512**（`crates/shiki-interpreter/src/lib.rs` の実行環境別定数に従います）。
 </Aside>
+
+## 4 ターゲット差分適合性試験（Conformance）
+
+CI の `scripts/conformance.py`（ADR 0257）は、**`interpreter`・`native`・`wasm`・`js`** の 4 ターゲットについて、標準出力、終了コード、副作用の実行順序、JSON 診断（`--format=json`）のコード・行/列・UTF-8 バイト範囲（`startByte` / `endByte`）を完全一致で照合しています。JavaScript は `shiki run --target js` に加え、`shiki build --target js` で出力した ESM モジュールについて「素の `import` では `main` が実行されないこと」と「明示的に `await mod.main()` を呼んだ結果と診断スパンが一致すること」も検証します。
+
+- **基本オラクル（286 値 × 4 ターゲット）**: 検査付き 64 ビット整数演算、UTF-8 文字列・Unicode 文字長/バイト長、反復子操作。
+- **BOM・CRLF・マルチバイト UTF-8**: `\ufeff`・`\r\n`・日本語（`"式"`）・4 バイト絵文字（`"🍎"`）を同一行に含む入力で `SHK-R001`（整数オーバーフロー）と `SHK-R002`（ゼロ除算/剰余）の副作用順序と UTF-8 バイト範囲を照合。
+- **短絡評価**: `&&`・`||`・`??`・`if`/`else` で左辺の副作用順を保ち、未評価の右辺にある副作用やトラップ（`1 / 0`・`Int.MAX + 1`）が発生しないこと、および評価された右辺で正確なバイト範囲の診断が出ること。
+- **契約違反（`SHK-R004`）**: `requires` / `ensures` 違反時の呼び出し元・呼び出し先 `defer` / `errdefer` の LIFO 実行順序と述語式の UTF-8 バイト範囲。
+- **非同期キャンセル**: `Task.timeout`、`Channel` 同期付き `Task.select`、兄弟トラップを伴う `Task.join` で、キャンセル時の `errdefer` / `defer` 実行順序、引数順の出力、原因トラップ（`SHK-R002`）が内部キャンセル（`SHK-R009`）で覆い隠されないこと。
+- **呼び出し深さ上限（`SHK-R005`）**: `CALL_DEPTH_LIMIT = 10,000` 未満（深さ 9,990）の正常終了と、上限超過時の直前副作用および関数識別子の UTF-8 バイト範囲。
+
+ローカルでは `python3 scripts/conformance.py --cli target/debug/shiki --backends-only` で 4 ターゲット差分試験のみを単独実行できます。
 
 ## ホスト機能・エフェクト別の対応状況
 

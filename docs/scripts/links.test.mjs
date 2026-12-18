@@ -63,13 +63,23 @@ test('published compatibility evidence matches the tested revision', () => {
   assert.equal(report.developmentMigration.previous, 'shiki 1.0.0-dev')
   assert.equal(report.developmentCompatibility.methodsChecked, 46)
   assert.equal(report.oracle.valuesPerTarget, 286)
-  assert.equal(report.oracle.trapChecks, 6)
+  assert.equal(report.oracle.trapChecks, 32)
+  assert.deepEqual(report.oracle.targets, ['interpreter', 'native', 'wasm', 'js'])
+  assert.equal(report.oracle.jsModuleRunner.oracleSha256, report.oracle.expectedSha256)
+  assert.equal(report.oracle.jsModuleRunner.bareImportSilent, true)
+  assert.equal(report.oracle.jsModuleRunner.trapChecks, 1)
+  assert.equal(report.oracle.differentialChecks.passingCases, 3)
+  assert.equal(report.oracle.differentialChecks.trappingCases, 8)
+  assert.equal(report.oracle.differentialChecks.totalRuns, 44)
   assert.equal(report.gradients.valuesPerTarget, 84)
   assert.equal(report.gradients.tolerance, 1e-11)
   assert.equal(report.linearSystems.valuesPerTarget, 32)
   assert.equal(report.linearSystems.tolerance, 1e-11)
   assert.equal(report.fourier.valuesPerTarget, 64)
   assert.equal(report.fourier.tolerance, 1e-10)
+  for (const target of ['interpreter', 'native', 'wasm', 'js']) {
+    assert.equal(report.oracle.observedSha256[target], report.oracle.expectedSha256)
+  }
   for (const target of ['interpreter', 'native', 'wasm']) {
     const grad = report.gradients.maxAbsoluteError[target]
     assert.ok(Number.isFinite(grad) && grad >= 0 && grad <= report.gradients.tolerance)
@@ -77,7 +87,6 @@ test('published compatibility evidence matches the tested revision', () => {
     assert.ok(Number.isFinite(linear) && linear >= 0 && linear <= report.linearSystems.tolerance)
     const error = report.fourier.maxAbsoluteError[target]
     assert.ok(Number.isFinite(error) && error >= 0 && error <= report.fourier.tolerance)
-    assert.equal(report.oracle.observedSha256[target], report.oracle.expectedSha256)
   }
   const page = readFileSync('dist/reference/compatibility/index.html', 'utf8')
   assert.ok(page.includes('conformance.json'))

@@ -23,7 +23,21 @@ Shiki compiles a single codebase to multiple execution environments. This page d
 <Aside type="caution" title="Call Depth & Stack Limits (SHK-R005)">
   - **Interpreter / Native / JS (`shiki run --target js`)**: call depth limit **10,000**, value nesting limit **100,000** (1 GiB stack for CLI & native binaries; 256 MiB worker for `shiki run --target js`).
   - **WASM (`--target wasm`)**: call depth limit **10,000**, value nesting limit **10,000**. When running a built `.wasm` externally, allocate at least 8 MiB of host stack (e.g., `wasmtime run -W max-wasm-stack=8388608`).
+  - **Playground / Browser / Component (`wasm32-unknown-unknown`)**: call depth limit **512**, value nesting limit **512** (per the target-specific constants in `crates/shiki-interpreter/src/lib.rs`).
 </Aside>
+
+## Four-Target Differential Conformance
+
+In CI, `scripts/conformance.py` (ADR 0257) compares **`interpreter`**, **`native`**, **`wasm`**, and **`js`** for exact byte-for-byte parity across stdout, exit status, effect ordering, and `--format=json` runtime diagnostics (code, line/column, and UTF-8 `startByte`/`endByte` spans). For JavaScript, it verifies both `shiki run --target js` and built ESM library modules (`shiki build --target js`), confirming that a bare `import` has no side effects while explicitly invoking `await mod.main()` produces identical oracle output and trap spans.
+
+- **Core oracle (286 values × 4 targets)**: checked 64-bit integer arithmetic, UTF-8 character/byte lengths and indexing, and iterator combinators.
+- **BOM, CRLF & multibyte UTF-8**: inputs combining `\ufeff`, `\r\n`, Japanese (`"式"`), and 4-byte emoji (`"🍎"`) on the same line before `SHK-R001` (checked arithmetic overflow) and `SHK-R002` (integer division/remainder by zero), validating effect order and exact UTF-8 byte spans.
+- **Short-circuit evaluation**: `&&`, `||`, `??`, and `if`/`else`, confirming left-to-right effect order, unexecuted traps/side effects in skipped branches (`1 / 0`, `Int.MAX + 1`), and exact RHS byte spans when the right-hand side is evaluated.
+- **Contract violations (`SHK-R004`)**: `requires` and `ensures` failures with caller/callee `defer` and `errdefer` LIFO cleanup order and exact predicate UTF-8 byte spans.
+- **Async task cancellation**: `Task.timeout`, `Channel`-synchronized `Task.select`, and `Task.join` sibling cancellation on traps, validating deterministic argument-ordered output, `errdefer`/`defer` cleanup order, and root trap reporting (`SHK-R002` never masked by internal `SHK-R009`).
+- **Call depth limit (`SHK-R005`)**: recursion just below `CALL_DEPTH_LIMIT = 10,000` (depth 9,990) succeeds across all four targets, while unbounded recursion emits its prior effect and traps with `SHK-R005` at the function identifier's exact UTF-8 byte span.
+
+Locally, run `python3 scripts/conformance.py --cli target/debug/shiki --backends-only` to execute the four-target differential suite standalone.
 
 ## Host Capabilities & Effects by Target
 
