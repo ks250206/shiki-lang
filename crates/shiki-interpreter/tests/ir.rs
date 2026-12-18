@@ -1,7 +1,7 @@
 //! Downstream construction through the same public surface available to JS.
 use IrTy::{Bool, Int};
 use shiki_interpreter::ir::{
-    core::{self, Behavior, Callee, Edge, Exit, Op},
+    core::{self, Behavior, Callee, Edge, Exit, Op, SwitchCase, TrapClass},
     hir::{self, Dispatch, Expr, ExprKind as K, Pattern, PatternKind, Statement, StatementKind},
     *,
 };
@@ -24,6 +24,18 @@ fn signature() -> Signature {
     Signature {
         module: ModuleId(0),
         item: named("choose", at(0, 6)),
+        params: [
+            ("cond", at(7, 11), Bool),
+            ("a", at(13, 14), Int),
+            ("b", at(16, 17), Int),
+        ]
+        .into_iter()
+        .map(|(name, span, ty)| Param {
+            item: named(name, span),
+            ty,
+            local: false,
+        })
+        .collect(),
         result: Int,
         effects: Effects::default(),
     }
@@ -191,7 +203,7 @@ fn checked_add_stays_in_then_and_join_feeds_call() {
     assert!(f.blocks[no.0].instructions.is_empty());
     let add = &f.blocks[yes.0].instructions[0];
     assert_eq!(add.result.span, at(59, 64));
-    assert_eq!(add.op.behavior(), Behavior::MayTrap);
+    assert_eq!(add.op.behavior(), Behavior::MayTrap(TrapClass::Semantic));
     for (block, value) in [(yes, shadow), (no, a)] {
         let Exit::Jump(edge) = &f.blocks[block.0].terminator.as_ref().unwrap().kind else {
             panic!()
@@ -201,7 +213,7 @@ fn checked_add_stays_in_then_and_join_feeds_call() {
     }
     let call = &f.blocks[join.0].instructions[0];
     assert!(matches!(&call.op,Op::Call{target:Callee::Direct(ID),args,..} if args==&[merged]));
-    assert_eq!(call.op.behavior(), Behavior::MayTrap);
+    assert_eq!(call.op.behavior(), Behavior::MayTrap(TrapClass::Semantic));
 }
 
 #[test]
@@ -210,6 +222,7 @@ fn portable_schema_guard() {
     assert!(!include_str!("../Cargo.toml").contains("shiki-cli"));
     for source in [
         include_str!("../src/ir/mod.rs"),
+        include_str!("../src/ir/verify.rs"),
         include_str!("../src/ir/core.rs"),
         include_str!("../src/ir/hir.rs"),
     ] {
@@ -233,4 +246,64 @@ fn portable_schema_guard() {
             }
         }
     }
+}
+
+#[test]
+fn exhaustive_switch_binds_payload_before_explicit_arguments() {
+    // enum E { Some(Int), None }
+    let span = at(0, 20);
+    let ty = IrTy::Adt(AdtId(0), vec![]);
+    let mut f = core::Function::new(Signature {
+        params: vec![Param {
+            item: named("e", span),
+            ty: ty.clone(),
+            local: false,
+        }],
+        ..signature()
+    });
+    let entry = f.block(span, [(span, ty)]);
+    let some = f.block(span, [(span, Int), (span, Bool)]);
+    let none = f.block(span, []);
+    let flag = f.emit(entry, span, Bool, Op::Literal(Literal::Bool(true)));
+    f.finish(
+        entry,
+        span,
+        Exit::Switch {
+            value: f.param(entry, 0),
+            cases: vec![
+                SwitchCase {
+                    variant: VariantId(0),
+                    edge: Edge {
+                        target: some,
+                        args: vec![flag],
+                    },
+                },
+                SwitchCase {
+                    variant: VariantId(1),
+                    edge: Edge {
+                        target: none,
+                        args: vec![],
+                    },
+                },
+            ],
+            default: None,
+        },
+    );
+    f.finish(some, span, Exit::Return(f.param(some, 0)));
+    let zero = f.emit(none, span, Int, Op::Literal(Literal::Int(0)));
+    f.finish(none, span, Exit::Return(zero));
+    let Exit::Switch {
+        cases,
+        default: None,
+        ..
+    } = &f.blocks[entry.0].terminator.as_ref().unwrap().kind
+    else {
+        panic!()
+    };
+    let edge = &cases[0].edge;
+    let dest = &f.blocks[edge.target.0];
+    assert_eq!(edge.args, [flag]);
+    assert_eq!(dest.params.len(), 1 + edge.args.len());
+    assert_eq!(dest.params[0].ty, Int);
+    assert!(dest.instructions.is_empty());
 }

@@ -66,8 +66,8 @@ pub struct Local {
 pub struct Expr {
     pub span: Span,
     pub ty: IrTy,
-    /// Origin of a non-escaping borrow, including derived views.
-    pub borrowed_from: Option<LocalId>,
+    /// Sorted, deduplicated union of borrow origins across incoming paths.
+    pub origins: Vec<LocalId>,
     pub kind: ExprKind,
 }
 
@@ -76,7 +76,7 @@ impl Expr {
         Self {
             span,
             ty,
-            borrowed_from: None,
+            origins: Vec::new(),
             kind,
         }
     }

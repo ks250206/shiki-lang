@@ -38,6 +38,14 @@ pub struct Edge {
     pub args: Vec<ValueId>,
 }
 
+/// A match implicitly prepends all payload fields in declaration order
+/// to edge.args. Only the destination parameters name those fields.
+#[derive(Debug)]
+pub struct SwitchCase {
+    pub variant: VariantId,
+    pub edge: Edge,
+}
+
 #[derive(Debug)]
 pub struct Terminator {
     pub span: Span,
@@ -55,8 +63,9 @@ pub enum Exit {
     },
     Switch {
         value: ValueId,
-        cases: Vec<(VariantId, Edge)>,
-        default: Edge,
+        cases: Vec<SwitchCase>,
+        /// No implicit arguments. May be absent only for exhaustive cases.
+        default: Option<Edge>,
     },
     Trap {
         code: String,
@@ -89,7 +98,6 @@ pub enum Op {
     Field(ValueId, FieldId),
     Variant(VariantId, Vec<ValueId>),
     IsVariant(ValueId, VariantId),
-    Payload(ValueId, VariantId, FieldId),
     Array(Vec<ValueId>),
     Length(ValueId),
     Index(ValueId, ValueId),
@@ -104,9 +112,17 @@ pub enum Op {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrapClass {
+    /// Preserve occurrence, order and span, including potential divergence.
+    Semantic,
+    /// Depth limits. May be delayed or eliminated, never speculated.
+    Resource,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Behavior {
     Total,
-    MayTrap,
+    MayTrap(TrapClass),
     /// Ordered even with a dead result. May also trap, suspend or resume.
     Effectful,
 }
@@ -126,18 +142,17 @@ impl Op {
             | Self::CheckedAdd(..)
             | Self::CheckedDiv(..)
             | Self::Index(..)
-            | Self::View { .. }
-            | Self::Payload(..) => Behavior::MayTrap,
-            Self::Literal(_)
-            | Self::Record(_)
-            | Self::Field(..)
+            | Self::View { .. } => Behavior::MayTrap(TrapClass::Semantic),
+            Self::Record(_)
             | Self::Variant(..)
-            | Self::IsVariant(..)
             | Self::Array(_)
-            | Self::Length(_)
             | Self::Environment(..)
-            | Self::Capture(..)
-            | Self::Closure(..) => Behavior::Total,
+            | Self::Closure(..) => Behavior::MayTrap(TrapClass::Resource),
+            Self::Literal(_)
+            | Self::Field(..)
+            | Self::IsVariant(..)
+            | Self::Length(_)
+            | Self::Capture(..) => Behavior::Total,
         }
     }
 }
@@ -217,7 +232,19 @@ mod tests {
                 end: x,
             },
         ] {
-            assert_eq!(checked.behavior(), Behavior::MayTrap);
+            assert_eq!(checked.behavior(), Behavior::MayTrap(TrapClass::Semantic));
+        }
+        for constructor in [
+            Op::Record(vec![]),
+            Op::Variant(VariantId(0), vec![x]),
+            Op::Array(vec![x]),
+            Op::Environment(FnId(0), vec![x]),
+            Op::Closure(FnId(0), x),
+        ] {
+            assert_eq!(
+                constructor.behavior(),
+                Behavior::MayTrap(TrapClass::Resource)
+            );
         }
         for effects in [
             Effects {
@@ -256,6 +283,14 @@ mod tests {
                 name: "id".into(),
                 span,
             },
+            params: vec![Param {
+                item: Named {
+                    name: "x".into(),
+                    span,
+                },
+                ty: IrTy::Int,
+                local: false,
+            }],
             result: IrTy::Int,
             effects: Effects::default(),
         });

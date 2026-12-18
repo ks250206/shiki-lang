@@ -5,6 +5,23 @@ use std::collections::BTreeSet;
 
 pub mod core;
 pub mod hir;
+mod verify;
+pub use verify::{Verified, Violation, ViolationKind};
+
+/// Pure lowering or eligibility failure, before execution has begun.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unsupported {
+    pub span: Span,
+    pub feature: &'static str,
+}
+
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unsupported feature {} at {:?}", self.feature, self.span)
+    }
+}
+
+impl std::error::Error for Unsupported {}
 
 macro_rules! indices {
     ($($id:ident),*) => {$(
@@ -32,6 +49,7 @@ indices!(
 /// declaration IDs index the corresponding vector in declaration order.
 #[derive(Debug)]
 pub struct Program<F> {
+    pub source_file_count: usize,
     pub modules: Vec<Named>,
     pub traits: Vec<Named>,
     pub operations: Vec<Named>,
@@ -39,7 +57,7 @@ pub struct Program<F> {
     pub functions: Vec<F>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Named {
     pub name: String,
     pub span: Span,
@@ -92,10 +110,21 @@ pub struct Effects {
     pub tail: Option<RowParamId>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Param {
+    pub item: Named,
+    pub ty: IrTy,
+    pub local: bool,
+}
+
+/// Available before body lowering, including for declarations without bodies.
+/// Core entry parameters must match params in count and type, in order.
+/// No edge may target entry, including a self-tail call (use a loop header).
 #[derive(Debug)]
 pub struct Signature {
     pub module: ModuleId,
     pub item: Named,
+    pub params: Vec<Param>,
     pub result: IrTy,
     pub effects: Effects,
 }
