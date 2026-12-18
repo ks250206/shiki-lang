@@ -19,4 +19,4 @@ description: Set up VS Code, shiki lsp, shiki repl, shiki notebook, shiki mcp, c
       v4: Int = checked_add v1, v2 [trap] @2:59..64
       jump b3(v4) @2:66..67
   ```
-  `[trap]` marks an instruction that may fail, and `@2:59..64` is a byte range in source file 2. The format is described in [ADR 0261](https://github.com/ks250206/shiki-lang/blob/main/specification/0261-core-ir-verifier-and-deterministic-dump.md).
+  `[trap]` marks an instruction that may fail, and `@2:59..64` is a byte range in source file 2. The format is described in [ADR 0261](https://github.com/ks250206/shiki-lang/blob/main/specification/0261-core-ir-verifier-and-deterministic-dump.md). From the CLI, `shiki build app.shiki --target core-ir` prints the same dump for a program within the Core subset without running it ([ADR 0263](https://github.com/ks250206/shiki-lang/blob/main/specification/0263-executing-verified-core-ir-on-phase0-vm.md)).

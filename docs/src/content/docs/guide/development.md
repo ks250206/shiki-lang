@@ -86,5 +86,6 @@ shiki fuzz calibrate.shiki --seed 42 --iterations 500 --format json
 
 `[trap]` は失敗し得る命令、`@2:59..64` はソースファイル 2 のバイト範囲です。
 形式の詳細は [ADR 0261](https://github.com/ks250206/shiki-lang/blob/main/specification/0261-core-ir-verifier-and-deterministic-dump.md) を参照してください。
+CLI からは `shiki build app.shiki --target core-ir` で、Core の範囲に収まるプログラムの同じダンプを実行せずに出力できます（[ADR 0263](https://github.com/ks250206/shiki-lang/blob/main/specification/0263-executing-verified-core-ir-on-phase0-vm.md)）。
 
 エディターから呼び出す機能は [言語サーバー](../lsp/)、依存関係の更新は [パッケージ配布](../distribution/) を参照してください。

@@ -112,3 +112,7 @@ path = "tests/ir_verify_dump.rs"
 [[test]]
 name = "ir_lower"
 path = "tests/ir_lower.rs"
+
+[[test]]
+name = "ir_vm"
+path = "tests/ir_vm.rs"

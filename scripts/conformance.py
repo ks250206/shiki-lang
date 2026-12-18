@@ -110,13 +110,17 @@ def run_traced(cli, command, source, target, *extra, pipeline=None, status=None,
     return result, record
 
 
-def run_accounted(ledger, cli, command, source, target, *extra, pipeline="auto", status=0, trace_dir):
-    """A differential run on `auto` or `legacy`: the route must be one that pipeline allows."""
+def run_accounted(ledger, cli, command, source, target, *extra, pipeline="auto", status=0, trace_dir,
+                  route_required=None):
+    """A differential run on `auto` or `legacy`: the route must be one that pipeline allows (and be
+    `route_required` when given)."""
     result, record = run_traced(cli, command, source, target, *extra, pipeline=pipeline, status=status,
                                 trace_dir=trace_dir)
     require(record is not None, f"{command} {source} on {target}: no route trace recorded")
     route = record["actualRoute"]
     require(route in ALLOWED_ROUTES[pipeline], f"{command} on {target} --pipeline {pipeline}: route {record}")
+    require(route_required in (None, route),
+            f"{command} {source} on {target} --pipeline {pipeline}: route {record}, expected {route_required!r}")
     if route == "legacy_fallback":
         require(record["reason"], f"{command} on {target}: legacy_fallback without a reason {record}")
     bucket = {"core": "autoCore", "legacy": "legacySucceeded", "legacy_fallback": "legacyFallback"}[route]
@@ -140,7 +144,51 @@ class CoreCase:
 
 # Registry for Phase 1b/1c (#463 interpreter; #469/#470/#473/#482 native, wasm, js): add a CoreCase
 # here, with the targets whose Core path is wired, and conformance runs it with --pipeline core.
-CORE_CONFORMANCE_CASES = []
+# Each registered run is also repeated with --pipeline auto (must stay on "core") and --pipeline
+# legacy (must match byte for byte), and its `shiki build --target core-ir` dump must be
+# deterministic (ADR 0263).
+CORE_CONFORMANCE_CASES = [
+    # The overflowing addition sits in the branch that is not taken; shadowed locals and a
+    # self-recursive direct call run on the Phase 0 VM.
+    CoreCase(
+        name="phase1b-branch-guarded-add",
+        text=(
+            '\ufeff// 選ばれなかった分岐の加算は溢れない\r\n'
+            'fn choose(flag: Bool, a: Int, b: Int) -> Int {\r\n'
+            '  if flag { a + b } else { a }\r\n'
+            '}\r\n'
+            'fn twice(go: Bool, x: Int) -> Int {\r\n'
+            '  if go { twice(false, x + x) } else { x }\r\n'
+            '}\r\n'
+            'fn main() {\r\n'
+            '  let x = choose(false, Int.MAX, 1)\r\n'
+            '  let y = { let x = twice(true, 21); x + x }\r\n'
+            '  let x = y + 1\r\n'
+            '}\r\n'
+        ),
+        stdout=b"",
+        targets=["interpreter"],
+    ),
+    # The branch that is taken overflows: SHK-R001 at the original `a + b`, by UTF-8 byte offset
+    # after a BOM, CRLF line ends and a Japanese comment.
+    CoreCase(
+        name="phase1b-branch-selected-overflow",
+        text=(
+            '\ufeff// 選ばれた分岐の加算だけが SHK-R001 になる\r\n'
+            'fn choose(flag: Bool, a: Int, b: Int) -> Int {\r\n'
+            '  if flag { a + b } else { a }\r\n'
+            '}\r\n'
+            'fn main() {\r\n'
+            '  let r = choose(true, Int.MAX, 1)\r\n'
+            '}\r\n'
+        ),
+        stdout=b"",
+        targets=["interpreter"],
+        status=1,
+        code="SHK-R001",
+        needle="a + b",
+    ),
+]
 
 # One program per target that the Core path does not run yet. `--pipeline core` must refuse it before
 # any side effect (no "式probe" on stdout) and record "unsupported". When a target's Core path covers
@@ -229,14 +277,49 @@ def verify_core_case(cli, case, target, work, artifacts, ledger=None, env=None):
             record=record, fallback=route in ("legacy", "legacy_fallback"), repro=repro)
     if ledger is not None:
         ledger.add(target, "coreSucceeded")
+    return source, result
+
+
+def core_ir_dump(cli, source, work):
+    """`shiki build <source> --target core-ir`, twice: the canonical dump must be identical."""
+    dumps = []
+    for _ in range(2):
+        result = subprocess.run([cli, "build", source, "--target", "core-ir"], capture_output=True,
+                                timeout=90, env={k: v for k, v in os.environ.items()
+                                                 if k not in ("SHIKI_PIPELINE", "SHIKI_PIPELINE_TRACE")})
+        require(result.returncode == 0 and not result.stderr,
+                f"core-ir dump of {source} failed: {result.stderr.decode(errors='replace')}")
+        dumps.append(result.stdout)
+    require(dumps[0] == dumps[1] and dumps[0].startswith(b"shiki-core v1 "),
+            f"core-ir dump of {source} is not deterministic")
+    return dumps[0]
 
 
 def check_core_cases(cli, work, artifacts, ledger, cases=None):
+    """Every registered case on every registered target: strictly on "core"; again on `auto`, which
+    must take the Core path once and match; on `legacy`, which must match byte for byte; and its
+    Core IR dump, saved beside the failure artifacts so a CI failure can be reproduced."""
     cases = CORE_CONFORMANCE_CASES if cases is None else cases
+    report = []
     for case in cases:
+        dump = None
         for target in case.targets:
-            verify_core_case(cli, case, target, work, artifacts, ledger)
-    return [{"name": c.name, "targets": list(c.targets)} for c in cases]
+            source, core = verify_core_case(cli, case, target, work, artifacts, ledger)
+            for pipeline in ["auto", "legacy"]:
+                other = run_accounted(ledger, cli, "run", source, target, "--format=json",
+                                      pipeline=pipeline, status=case.status, trace_dir=work / "traces",
+                                      route_required="core" if pipeline == "auto" else "legacy")
+                require((other.stdout, other.stderr) == (core.stdout, core.stderr),
+                        f"core case {case.name!r} on {target}: --pipeline {pipeline} differs from core: "
+                        f"{other.stdout!r} {other.stderr!r} != {core.stdout!r} {core.stderr!r}")
+            if dump is None:
+                dump = core_ir_dump(cli, source, work)
+        if dump is not None:
+            artifacts.mkdir(parents=True, exist_ok=True)
+            (artifacts / f"{case.name}.core").write_bytes(dump)
+        report.append({"name": case.name, "targets": list(case.targets),
+                       "coreIrSha256": digest(dump) if dump is not None else None})
+    return report
 
 
 def check_core_unsupported(cli, work, ledger):

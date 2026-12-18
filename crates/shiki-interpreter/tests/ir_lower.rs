@@ -13,6 +13,10 @@ fn lower(src: &str) -> (Program<hir::Function>, Program<core::Function>) {
     let checked = check(&ast).unwrap();
     let h = lower_to_hir(&checked).unwrap();
     let c = lower_to_core(&h).unwrap();
+    // Every positive lowering must also certify (ADR 0261) and compile for
+    // the Phase 0 VM (ADR 0263).
+    let verified = verify(&c).expect("lowered Core IR must verify");
+    compile(&verified).expect("lowered Core IR must compile for the Phase 0 VM");
     (h, c)
 }
 

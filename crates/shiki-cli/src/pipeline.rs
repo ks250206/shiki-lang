@@ -5,6 +5,12 @@
 //! the shared Core IR; until a target's Core path is wired, `auto` falls
 //! back to the existing backend and `core` refuses to run at all.
 //!
+//! `shiki run --target interpreter` is wired (ADR 0263, #463): [`interpreter`]
+//! lowers, verifies and compiles the program for the Phase 0 VM before it
+//! runs anything. `core` and `auto` then run it there and only there; a
+//! program outside the Core subset makes `core` refuse and `auto` fall back
+//! to the evaluator, which has not yet started.
+//!
 //! The route that actually ran is recorded from inside the branch that ran
 //! it: every legacy evaluator or lowerer calls [`enter_legacy`] before it
 //! does anything, so a `--pipeline core` run that reached a legacy backend
@@ -47,9 +53,12 @@ impl Requested {
     }
 }
 
-/// Why the Core IR path did not run: no target has it yet. #463 (interpreter)
-/// and #469/#470/#473/#482 (native, wasm, js) replace this per target.
+/// Why the Core IR path did not run: the target has none yet.
+/// #469/#470/#473/#482 (native, wasm, js) replace this per target.
 pub const CORE_NOT_WIRED: &str = "core_pipeline_not_wired";
+/// Why the Core IR path did not run a program on a wired target: lowering,
+/// verification or VM compilation rejected it before execution (ADR 0263).
+pub const CORE_UNSUPPORTED: &str = "core_unsupported";
 /// The reason recorded when the test-only hook pushed a `core` run onto a
 /// legacy backend (see [`FORCE_LEGACY_ENV`]).
 pub const FORCED_REASON: &str = "forced_legacy_fallback";
@@ -60,6 +69,8 @@ pub const FORCE_LEGACY_ENV: &str = "SHIKI_TEST_FORCE_LEGACY_FALLBACK";
 
 static REQUESTED: OnceLock<Requested> = OnceLock::new();
 static RECORDED: AtomicBool = AtomicBool::new(false);
+/// The reason `auto` falls back on a wired target, set by [`interpreter`].
+static FALLBACK: OnceLock<&'static str> = OnceLock::new();
 
 /// Choose the pipeline from the flag, else `SHIKI_PIPELINE`, else `auto`.
 /// Returns the rejected text when either holds an unknown value.
@@ -81,9 +92,14 @@ pub fn requested() -> Requested {
     *REQUESTED.get().unwrap_or(&Requested::Auto)
 }
 
-/// Whether the Core IR path can run `target`. No target is wired yet.
-fn core_support(_target: &str) -> Result<(), &'static str> {
-    Err(CORE_NOT_WIRED)
+/// Whether the Core IR path can run `command` on `target`. Only
+/// `run --target interpreter` is wired, decided per program by [`interpreter`].
+fn core_support(command: &str, target: &str) -> Result<(), &'static str> {
+    if command == "run" && target == "interpreter" {
+        Ok(())
+    } else {
+        Err(CORE_NOT_WIRED)
+    }
 }
 
 fn forced_legacy() -> bool {
@@ -96,7 +112,7 @@ pub fn gate(command: &str, target: &str) -> Result<(), Diagnostic> {
     if requested() != Requested::Core {
         return Ok(());
     }
-    let Err(reason) = core_support(target) else {
+    let Err(reason) = core_support(command, target) else {
         return Ok(());
     };
     if forced_legacy() {
@@ -114,11 +130,67 @@ pub fn gate(command: &str, target: &str) -> Result<(), Diagnostic> {
     ))
 }
 
+/// `shiki run --target interpreter`, after type checking and before any side
+/// effect: the program compiled for the Phase 0 VM when it is to run there.
+/// The route is recorded here, before execution, so a run that traps is
+/// still `core`. `None` means the legacy evaluator runs instead (and records
+/// its own route); an error means `core` refused the program.
+pub fn interpreter(
+    command: &str,
+    checked: &shiki_interpreter::Checked<'_>,
+    policy: bool,
+) -> Result<Option<shiki_interpreter::ir::CoreMain>, Diagnostic> {
+    let requested = requested();
+    if requested == Requested::Legacy || requested == Requested::Core && forced_legacy() {
+        return Ok(None);
+    }
+    // A policy only grants effects, which the Core subset has none of; leave
+    // its validation and use to the evaluator.
+    let prepared = if policy {
+        Err(shiki_interpreter::Unsupported {
+            span: Span::default(),
+            feature: "policy",
+        })
+    } else {
+        shiki_interpreter::ir::prepare_main(checked)
+    };
+    match prepared {
+        Ok(main) => {
+            record(command, "interpreter", "core", None);
+            Ok(Some(main))
+        }
+        Err(_) if requested == Requested::Auto => {
+            let _ = FALLBACK.set(CORE_UNSUPPORTED);
+            Ok(None)
+        }
+        Err(u) => {
+            record(
+                command,
+                "interpreter",
+                "unsupported",
+                Some(CORE_UNSUPPORTED),
+            );
+            Err(Diagnostic::new(
+                "SHK-B001",
+                u.span,
+                format!(
+                    "--pipeline core does not support this program on the interpreter target yet \
+                     ({CORE_UNSUPPORTED}: {}); use --pipeline auto or --pipeline legacy",
+                    u.feature
+                ),
+            ))
+        }
+    }
+}
+
 /// At the entry of every legacy evaluator, code generator or lowerer.
 pub fn enter_legacy(command: &str, target: &str) {
     match requested() {
         Requested::Legacy => record(command, target, "legacy", None),
-        Requested::Auto => record(command, target, "legacy_fallback", Some(CORE_NOT_WIRED)),
+        Requested::Auto => {
+            let reason = FALLBACK.get().copied().unwrap_or(CORE_NOT_WIRED);
+            record(command, target, "legacy_fallback", Some(reason))
+        }
         // Only reachable past the guard: the hook, or a dispatch bug.
         Requested::Core => {
             let reason = if forced_legacy() {

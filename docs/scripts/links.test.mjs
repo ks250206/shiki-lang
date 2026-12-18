@@ -78,10 +78,22 @@ test('published compatibility evidence matches the tested revision', () => {
   const routes = report.oracle.pipelineAccounting
   const buckets = ['coreSucceeded', 'autoCore', 'unsupported', 'legacySucceeded', 'legacyFallback']
   assert.deepEqual(Object.keys(routes.targets).sort(), ['interpreter', 'js', 'native', 'wasm'])
+  // ADR 0263: each registered Core case runs on "core" under --pipeline core and auto, and once
+  // more on --pipeline legacy for the byte-for-byte comparison.
+  const coreRuns = target => routes.coreCases.filter(c => c.targets.includes(target)).length
   for (const [target, row] of Object.entries(routes.targets)) {
     assert.equal(buckets.reduce((sum, b) => sum + row[b], 0), row.runs, target)
     assert.equal(row.unsupported, 1, target)
-    assert.equal(row.legacySucceeded, 1, target)
+    assert.equal(row.coreSucceeded, coreRuns(target), target)
+    assert.equal(row.autoCore, coreRuns(target), target)
+    assert.equal(row.legacySucceeded, 1 + coreRuns(target), target)
+  }
+  assert.deepEqual(routes.coreCases.map(c => c.name),
+    ['phase1b-branch-guarded-add', 'phase1b-branch-selected-overflow'])
+  assert.ok(routes.targets.interpreter.coreSucceeded > 0)
+  for (const c of routes.coreCases) {
+    assert.deepEqual(c.targets, ['interpreter'], c.name)
+    assert.match(c.coreIrSha256, /^[0-9a-f]{64}$/, c.name)
   }
   for (const b of [...buckets, 'runs']) {
     assert.equal(routes.totals[b], Object.values(routes.targets).reduce((sum, row) => sum + row[b], 0), b)

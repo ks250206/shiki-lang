@@ -19,7 +19,8 @@ if (report && (report.status !== 'passed' || report.compatibility?.compatible !=
       <div><dt>異常終了の検査</dt><dd>{report.oracle.trapChecks} 件</dd></div>
     </dl>
     {report.oracle.pipelineAccounting && <p>実行経路の記録では、Core IR 経路で成功した件数が
-      <strong>{report.oracle.pipelineAccounting.totals.coreSucceeded}</strong> 件、旧経路への fallback が
+      <strong>{report.oracle.pipelineAccounting.totals.coreSucceeded}</strong> 件、既定の <code>auto</code> で Core IR 経路を選んだ件数が
+      {report.oracle.pipelineAccounting.totals.autoCore} 件、旧経路への fallback が
       {report.oracle.pipelineAccounting.totals.legacyFallback} 件、明示的な旧経路が
       {report.oracle.pipelineAccounting.totals.legacySucceeded} 件、<code>--pipeline core</code> で未対応と報告した件数が
       {report.oracle.pipelineAccounting.totals.unsupported} 件です。旧経路へ強制的に戻した

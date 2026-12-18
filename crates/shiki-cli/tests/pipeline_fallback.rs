@@ -70,9 +70,11 @@ fn auto_and_legacy_record_the_legacy_routes_without_touching_output() {
         (auto.status, auto.stdout.as_str(), auto.stderr.as_str()),
         (0, "式\n", "")
     );
+    // The interpreter's Core path is wired (ADR 0263), but println is outside
+    // its subset: auto falls back before the program has printed anything.
     assert_eq!(
         route(&auto),
-        ("auto", "legacy_fallback", Some("core_pipeline_not_wired"))
+        ("auto", "legacy_fallback", Some("core_unsupported"))
     );
     assert_eq!(auto.trace[0]["target"], "interpreter");
     assert_eq!(auto.trace[0]["command"], "run");
@@ -111,10 +113,12 @@ fn core_refuses_every_target_before_any_side_effect() {
         let d: Value = serde_json::from_str(&run.stderr).unwrap();
         assert_eq!(d["code"], "SHK-B001", "{target}: {d}");
         assert!(d["message"].as_str().unwrap().contains("--pipeline core"));
-        assert_eq!(
-            route(&run),
-            ("core", "unsupported", Some("core_pipeline_not_wired"))
-        );
+        let reason = if target == "interpreter" {
+            "core_unsupported"
+        } else {
+            "core_pipeline_not_wired"
+        };
+        assert_eq!(route(&run), ("core", "unsupported", Some(reason)));
         assert_eq!(run.trace[0]["target"], target);
     }
     // The build command is gated the same way, and writes nothing.
@@ -173,7 +177,7 @@ fn flag_wins_over_environment_and_bad_values_are_usage_errors() {
     assert_eq!(env.status, 1);
     assert_eq!(
         route(&env),
-        ("core", "unsupported", Some("core_pipeline_not_wired"))
+        ("core", "unsupported", Some("core_unsupported"))
     );
 
     for (args, env) in [
@@ -205,4 +209,100 @@ fn no_trace_file_means_no_side_channel_output() {
         ("式\n".as_bytes(), &b""[..])
     );
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+/// ADR 0263: a program inside the Core subset. Its overflow is guarded by a
+/// branch: `run` never takes it, `trap` does, and the diagnostic must point
+/// at `a + b` in the BOM + CRLF source exactly as the evaluator's does.
+const CORE: &str = "\u{feff}// 選ばれた分岐の加算だけが溢れる\r\nfn choose(flag: Bool, a: Int, b: Int) -> Int {\r\n  if flag { a + b } else { a }\r\n}\r\nfn main() {\r\n  let r = choose(FLAG, Int.MAX, 1)\r\n}\r\n";
+
+fn core_dir(flag: bool) -> tempfile::TempDir {
+    let dir = tempdir().unwrap();
+    let text = CORE.replace("FLAG", if flag { "true" } else { "false" });
+    fs::write(dir.path().join("main.shiki"), text).unwrap();
+    dir
+}
+
+#[test]
+fn interpreter_core_path_runs_core_programs_once_on_core() {
+    let dir = core_dir(false);
+    for (pipeline, requested, route_name) in [
+        (Some("core"), "core", "core"),
+        (None, "auto", "core"),
+        (Some("legacy"), "legacy", "legacy"),
+    ] {
+        let mut args = vec!["run", "@"];
+        if let Some(p) = pipeline {
+            args.extend(["--pipeline", p]);
+        }
+        let run = shiki(dir.path(), &args, &[]);
+        assert_eq!(
+            (run.status, run.stdout.as_str(), run.stderr.as_str()),
+            (0, "", ""),
+            "{pipeline:?}"
+        );
+        assert_eq!(route(&run), (requested, route_name, None));
+    }
+}
+
+#[test]
+fn branch_selected_overflow_traps_on_core_at_the_original_expression() {
+    let dir = core_dir(true);
+    let text = fs::read_to_string(dir.path().join("main.shiki")).unwrap();
+    let start = text.find("a + b").unwrap();
+    let mut seen = vec![];
+    for pipeline in ["core", "auto", "legacy"] {
+        let run = shiki(
+            dir.path(),
+            &["run", "@", "--pipeline", pipeline, "--format=json"],
+            &[],
+        );
+        assert_eq!((run.status, run.stdout.as_str()), (1, ""), "{pipeline}");
+        let d: Value = serde_json::from_str(&run.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-R001");
+        assert_eq!(d["span"]["startByte"], start);
+        assert_eq!(d["span"]["endByte"], start + "a + b".len());
+        let expected = if pipeline == "legacy" {
+            "legacy"
+        } else {
+            "core"
+        };
+        assert_eq!(route(&run).1, expected, "{pipeline}");
+        seen.push(run.stderr);
+    }
+    assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:?}");
+}
+
+#[test]
+fn core_ir_dump_is_deterministic_and_refuses_what_core_cannot_lower() {
+    let dir = core_dir(true);
+    let out = dir.path().join("main.core");
+    let first = shiki(
+        dir.path(),
+        &[
+            "build",
+            "@",
+            "--target",
+            "core-ir",
+            "-o",
+            out.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!((first.status, first.stderr.as_str()), (0, ""));
+    let stdout = shiki(dir.path(), &["build", "@", "--target", "core-ir"], &[]);
+    assert_eq!(stdout.status, 0);
+    let dump = fs::read_to_string(&out).unwrap();
+    assert_eq!(dump, stdout.stdout);
+    assert!(dump.starts_with("shiki-core v1 sources 1\n"), "{dump}");
+    assert!(dump.contains("checked_add v1, v2 [trap]"), "{dump}");
+    let unsupported = shiki(
+        tempdir().unwrap().path(),
+        &["build", "@", "--target", "core-ir", "--format=json"],
+        &[],
+    );
+    assert_eq!(unsupported.status, 1);
+    let d: Value = serde_json::from_str(&unsupported.stderr).unwrap();
+    assert_eq!(d["code"], "SHK-B001");
+    assert!(d["message"].as_str().unwrap().contains("core-ir"), "{d}");
 }

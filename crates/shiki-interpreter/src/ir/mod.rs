@@ -1,6 +1,7 @@
 //! Target-independent typed IR (ADR 0258). Construction does not certify
 //! well-formedness. Consumers must verify a complete program before execution
-//! (ADR 0261: [`verify`] and the canonical text of [`dump_core`]).
+//! (ADR 0261: [`verify`] and the canonical text of [`dump_core`]). Only
+//! verified programs reach the Phase 0 VM ([`compile`], ADR 0263).
 use shiki_syntax::Span;
 use std::collections::BTreeSet;
 
@@ -8,9 +9,11 @@ pub mod core;
 mod dump;
 pub mod hir;
 mod lower;
+mod run;
 mod verify;
 pub use dump::{CORE_DUMP_HEADER, dump_core};
 pub use lower::{lower_checked_to_core, lower_to_core, lower_to_hir};
+pub use run::{CoreMain, Executable, compile, prepare_main};
 pub use verify::{Declaration, Verified, Violation, ViolationKind, verify};
 
 /// Pure lowering or eligibility failure, before execution has begun.

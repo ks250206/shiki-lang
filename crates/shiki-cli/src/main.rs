@@ -290,7 +290,7 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --w
        shiki prove FILE --proof-terms [--certificate FILE] --emit-lean
        shiki <check|prove> FILE --proof-terms --trust kernel|checked|solver
                  [--solver z3|cvc5|z3,cvc5] [--timeout-ms N]
-       shiki build [file.shiki|directory] [--target wasm|native|mir|js|wit|component|browser] [-o FILE]
+       shiki build [file.shiki|directory] [--target wasm|native|mir|js|wit|component|browser|core-ir] [-o FILE]
        shiki build [file.shiki|directory] --target native --explain
        shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]
        shiki wit-bindings FILE.wit [-o FILE.shiki]
@@ -2316,6 +2316,11 @@ fn execute(
             ));
         }
     }
+    // The canonical Core IR of the program (ADR 0261, ADR 0263): the input
+    // the Core pipeline verifies and runs, written without running anything.
+    if cmd == "build" && target == Some("core-ir") {
+        return dump_core_ir(&checked, sources, output, json, located);
+    }
     // Before any side effect: --pipeline core refuses what the Core IR path
     // cannot run yet instead of falling back silently (ADR 0262).
     if matches!(cmd, "run" | "build") {
@@ -2323,6 +2328,19 @@ fn execute(
         if let Err(d) = pipeline::gate(cmd, routed) {
             let (path, source) = &sources[0];
             return Ok(report(path, source, d, json));
+        }
+    }
+    // The interpreter's Core path (ADR 0263): lowered, verified and compiled
+    // for the Phase 0 VM before anything runs, then run there alone. `auto`
+    // reaches the evaluator below only when this rejected the program.
+    if cmd == "run" && matches!(target, None | Some("interpreter")) {
+        match pipeline::interpreter(cmd, &checked, policy_file.is_some()) {
+            Ok(Some(main)) => {
+                main.run().map_err(located)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Ok(None) => {}
+            Err(d) => return Ok(report_with_sources(sources, located(d), json)),
         }
     }
     if cmd == "run" && target == Some("gpu") {
@@ -2554,6 +2572,49 @@ fn execute(
             policy.check_databases(&checked).map_err(located)?;
         }
         _ => {}
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `shiki build --target core-ir [-o FILE]`: `ir::dump_core` of the lowered
+/// and verified program, to the file or standard output.
+fn dump_core_ir(
+    checked: &shiki_interpreter::Checked<'_>,
+    sources: &[(String, String)],
+    output: Option<&str>,
+    json: bool,
+    located: impl Fn(Diagnostic) -> Diagnostic,
+) -> Fallible<ExitCode> {
+    use shiki_interpreter::ir;
+    if pipeline::requested() == pipeline::Requested::Legacy {
+        let d = Diagnostic::new(
+            "SHK-B001",
+            Span::default(),
+            "--target core-ir is the Core pipeline; it cannot use --pipeline legacy",
+        );
+        return Ok(report_with_sources(sources, d, json));
+    }
+    let refuse = |span: Span, why: String| {
+        let d = Diagnostic::new(
+            "SHK-B001",
+            span,
+            format!("--target core-ir cannot lower this program ({why})"),
+        );
+        Ok(report_with_sources(sources, located(d), json))
+    };
+    let core = match ir::lower_checked_to_core(checked) {
+        Ok(core) => core,
+        Err(u) => return refuse(u.span, format!("unsupported {}", u.feature)),
+    };
+    if let Err(violations) = ir::verify(&core) {
+        let v = &violations[0];
+        return refuse(v.span, format!("Core IR does not verify: {:?}", v.kind));
+    }
+    let text = ir::dump_core(&core);
+    match output {
+        Some(path) => fs::write(path, text)
+            .map_err(|e| Diagnostic::new("SHK-I001", Span::default(), format!("{path}: {e}")))?,
+        None => print!("{text}"),
     }
     Ok(ExitCode::SUCCESS)
 }
