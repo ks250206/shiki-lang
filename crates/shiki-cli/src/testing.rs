@@ -168,6 +168,108 @@ pub(crate) fn run(
     options: &Options,
     rename: &dyn Fn(&str) -> String,
 ) -> Fallible<ExitCode> {
+    let mut execution = Duration::ZERO;
+    run_on(
+        checked,
+        Engine::Interpreter,
+        sources,
+        entry,
+        json,
+        options,
+        rename,
+        &mut execution,
+    )
+}
+
+/// `shiki test --target jit` (ADR 0274): the same selection, reports,
+/// exit status and record as [`run`], with every selected test run as
+/// machine code of `jit`. Adds the time spent running tests to `execution`.
+#[cfg(not(target_family = "wasm"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_jit(
+    checked: &Checked<'_>,
+    jit: &shiki_interpreter::native_codegen::jit::Jit,
+    sources: &[(String, String)],
+    entry: &Path,
+    json: bool,
+    options: &Options,
+    rename: &dyn Fn(&str) -> String,
+    execution: &mut Duration,
+) -> Fallible<ExitCode> {
+    run_on(
+        checked,
+        Engine::Jit(jit),
+        sources,
+        entry,
+        json,
+        options,
+        rename,
+        execution,
+    )
+}
+
+/// What runs each test.
+#[derive(Clone, Copy)]
+enum Engine<'a> {
+    Interpreter,
+    #[cfg(not(target_family = "wasm"))]
+    Jit(&'a shiki_interpreter::native_codegen::jit::Jit),
+    #[cfg(target_family = "wasm")]
+    #[allow(dead_code)]
+    Never(std::marker::PhantomData<&'a ()>),
+}
+
+/// The JIT's function for each selected test, or the first test it cannot
+/// run, before any test runs: an unsupported test never counts as passed.
+#[cfg(not(target_family = "wasm"))]
+fn jit_functions(
+    jit: &shiki_interpreter::native_codegen::jit::Jit,
+    plan: &[TestCase],
+    selected: &dyn Fn(&TestCase) -> bool,
+) -> Fallible<Vec<Option<shiki_interpreter::ir::FnId>>> {
+    plan.iter()
+        .map(|case| {
+            if !selected(case) {
+                return Ok(None);
+            }
+            let why = if case.case.is_some() {
+                Some("parameterized cases")
+            } else if case.snapshot {
+                Some("snapshots")
+            } else if case.has_hooks() {
+                Some("hooks")
+            } else {
+                None
+            };
+            match jit.function_at(case.span) {
+                Some(f) if why.is_none() && jit.arity(f) == Some(0) && jit.returns_unit(f) => {
+                    Ok(Some(f))
+                }
+                _ => Err(Diagnostic::new(
+                    "SHK-B001",
+                    case.span,
+                    format!(
+                        "--target jit cannot run test '{}' ({}); nothing was run",
+                        case.name,
+                        why.unwrap_or("test signature")
+                    ),
+                )),
+            }
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_on(
+    checked: &Checked<'_>,
+    engine: Engine<'_>,
+    sources: &[(String, String)],
+    entry: &Path,
+    json: bool,
+    options: &Options,
+    rename: &dyn Fn(&str) -> String,
+    execution: &mut Duration,
+) -> Fallible<ExitCode> {
     let mut plan = checked.test_plan()?;
     // Integration tests in a package's tests/ come from an internal
     // package; name them `tests.file...` as the user wrote the path.
@@ -244,10 +346,20 @@ pub(crate) fn run(
             .as_ref()
             .map(|p| shiki_interpreter::Probes::new(p.iter().map(|(span, _)| *span)));
     }
+    #[cfg(not(target_family = "wasm"))]
+    let natives = match engine {
+        Engine::Jit(jit) => {
+            let functions = jit_functions(jit, &plan, &selected)
+                .inspect_err(|_| crate::pipeline::jit_unsupported("test"))?;
+            crate::pipeline::enter_jit("test");
+            functions
+        }
+        Engine::Interpreter => vec![],
+    };
     let mut snapshots = Snapshots::default();
     let mut outcomes = vec![];
     let stdout = io::stdout();
-    for case in &plan {
+    for (_index, case) in plan.iter().enumerate() {
         if !selected(case) {
             outcomes.push(Outcome { case, ran: None });
             continue;
@@ -256,17 +368,28 @@ pub(crate) fn run(
         let started = Instant::now();
         // Like cargo test, keep the output of a test and show it only when
         // the test fails; --no-capture streams it (ADR 0131).
-        let result = if options.no_capture {
-            let mut lock = stdout.lock();
-            let mut tee = Tee {
-                out: &mut lock,
-                copy: options.junit.as_ref().map(|_| &mut output),
-            };
-            checked.run_test_case(case, &mut tee, &run_options)
-        } else {
-            checked.run_test_case(case, &mut output, &run_options)
+        let result = match engine {
+            #[cfg(not(target_family = "wasm"))]
+            Engine::Jit(jit) => {
+                use shiki_interpreter::native_codegen::jit::Deadline;
+                let timeout = case.timeout_ms.or(run_options.timeout_ms);
+                jit.call(natives[_index].unwrap(), timeout.map(Deadline::after))
+                    .map(|_| None)
+            }
+            #[cfg(target_family = "wasm")]
+            Engine::Never(_) => unreachable!(),
+            Engine::Interpreter if options.no_capture => {
+                let mut lock = stdout.lock();
+                let mut tee = Tee {
+                    out: &mut lock,
+                    copy: options.junit.as_ref().map(|_| &mut output),
+                };
+                checked.run_test_case(case, &mut tee, &run_options)
+            }
+            Engine::Interpreter => checked.run_test_case(case, &mut output, &run_options),
         };
         let duration = started.elapsed();
+        *execution += duration;
         let (snapshot, failure) = match result {
             Ok(Some(text)) => {
                 let path = snapshot_path(&sources[case.span.file].0);

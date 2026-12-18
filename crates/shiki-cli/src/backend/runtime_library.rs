@@ -609,7 +609,7 @@ fn artifacts(stdout: &[u8]) -> Vec<(bool, PathBuf)> {
     out
 }
 
-fn create_private(path: &Path) -> Option<()> {
+pub(super) fn create_private(path: &Path) -> Option<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -619,7 +619,7 @@ fn create_private(path: &Path) -> Option<()> {
 
 /// A directory, not a link, that only the user can write. On Windows the
 /// user's local application data has a per-user ACL.
-fn private(path: &Path) -> bool {
+pub(super) fn private(path: &Path) -> bool {
     let Ok(info) = fs::symlink_metadata(path) else {
         return false;
     };

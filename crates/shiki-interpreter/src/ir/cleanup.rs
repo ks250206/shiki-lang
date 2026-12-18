@@ -113,7 +113,9 @@ fn assigned(e: &Expr, out: &mut BTreeSet<LocalId>) {
                         out.insert(*id);
                         assigned(x, out);
                     }
-                    S::Let(_, x) | S::Eval(x) | S::Defer(x) | S::ErrDefer(x) => assigned(x, out),
+                    S::Let(_, x) | S::Eval(x) | S::Defer(x) | S::ErrDefer(x) | S::Assert(x) => {
+                        assigned(x, out)
+                    }
                 }
             }
             assigned(tail, out);
