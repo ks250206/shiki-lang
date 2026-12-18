@@ -3303,7 +3303,9 @@ fn native_file_access_matches_the_interpreter() {
 }
 
 /// Full-runtime programs for the runtime library tests (ADR 0220): an enum
-/// built and walked by recursion, and string methods.
+/// built and walked by recursion (`format` keeps it on the full-runtime path
+/// now that Verified Core IR compiles recursive ADTs standalone, ADR 0270),
+/// and string methods.
 const LINKED_ADT: &str = "enum Expr { Num(Int), Add(Expr, Expr), Neg(Expr) }
 fn build(d: Int) -> Expr {
   if d == 0 { Expr.Num(1) } else if d % 3 == 0 { Expr.Neg(build(d - 1)) } else { Expr.Add(build(d - 1), Expr.Num(d)) }
@@ -3312,7 +3314,7 @@ fn eval(e: Expr) -> Int {
   match e { Expr.Num(n) => n, Expr.Add(a, b) => eval(a) + eval(b), Expr.Neg(a) => 0 - eval(a) }
 }
 fn main() effects { Console } {
-  println(eval(build(40)))
+  println(format(\"{}\", eval(build(40))))
 }
 ";
 const LINKED_STRINGS: &str = "fn main() effects { Console } {
