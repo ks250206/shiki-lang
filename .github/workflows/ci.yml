@@ -114,7 +114,7 @@ jobs:
           ./target/debug/shiki prove examples/quantifiers.shiki
           ./target/debug/shiki prove examples/prove-arrays.shiki
           ./target/debug/shiki prove examples/neutrality.shiki
-          ./target/debug/shiki fmt --check examples tests/conformance benchmarks/langarena
+          ./target/debug/shiki fmt --check compiler examples tests/conformance benchmarks/langarena
 
   backends:
     needs: scope

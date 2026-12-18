@@ -55,6 +55,10 @@ name = "suite"
 path = "tests/suite.rs"
 
 [[test]]
+name = "selfhost_lexer"
+path = "tests/selfhost_lexer.rs"
+
+[[test]]
 name = "backends"
 path = "tests/backends.rs"
 
