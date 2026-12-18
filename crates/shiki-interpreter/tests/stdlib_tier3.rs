@@ -349,9 +349,13 @@ fn main() {
   assert root_errs.len() == 1
   assert root_errs[0].path == ""
 
-  // Fail closed on unimplemented assertion/applicator keywords ($ref, pattern, if).
-  assert schema.validate_json("{\"$ref\":\"#/$defs/x\",\"$defs\":{\"x\":{\"type\":\"string\"}}}", "42").is_err()
-  assert schema.validate_json("{\"type\":\"string\",\"pattern\":\"^a$\"}", "\"zzz\"").is_err()
+  // Supported Draft 2020-12 keywords ($ref, pattern) validate cleanly; unimplemented keywords still fail closed.
+  assert !schema.validate_json("{\"$ref\":\"#/$defs/x\",\"$defs\":{\"x\":{\"type\":\"string\"}}}", "42").unwrap().is_empty()
+  assert schema.validate_json("{\"$ref\":\"#/$defs/x\",\"$defs\":{\"x\":{\"type\":\"string\"}}}", "\"ok\"").unwrap().is_empty()
+  assert !schema.validate_json("{\"type\":\"string\",\"pattern\":\"^a$\"}", "\"zzz\"").unwrap().is_empty()
+  assert schema.validate_json("{\"type\":\"string\",\"pattern\":\"^a$\"}", "\"a\"").unwrap().is_empty()
+  assert schema.validate_json("{\"dependentRequired\":{\"a\":[\"b\"]}}", "{\"a\":1}").is_err()
+  assert schema.validate_json("{\"unevaluatedProperties\":false}", "{}").is_err()
 
   // multipleOf: exact for Ints, tight ULP tolerance for floats (10000000000.5 fails multipleOf: 1).
   assert schema.validate_json("{\"multipleOf\":1}", "10000000000.5").unwrap().len() == 1

@@ -821,7 +821,73 @@ const AD_PICKS = new Set(["min", "max", "clamp"]);
 const AD_STEPS = new Set(["floor", "ceil", "round", "trunc", "signum"]);
 // Methods that read a tracked F64 without differentiating or detaching it.
 const AD_QUERIES = new Set(["is_nan", "is_infinite", "is_finite", "total_cmp"]);
-const AD_ARRAYS = new Set([...BULK, "fft", "ifft", "rfft", "window"]);
+const AD_ARRAYS = new Set(["fft", "ifft", "rfft", "window"]);
+function adBulk(v, op, args, span) {
+  const [a, b, c, d] = args;
+  const n = v.length, out = new Array(n);
+  switch (op) {
+    case "add": case "sub": case "mul": case "div": {
+      bulkSame(n, a.length, span);
+      const bin = op === "add" ? "+" : op === "sub" ? "-" : op === "mul" ? "*" : "/";
+      for (let i = 0; i < n; i++) out[i] = adBinary(bin, v[i], a[i]);
+      break;
+    }
+    case "scale":
+      for (let i = 0; i < n; i++) out[i] = adBinary("*", v[i], a);
+      break;
+    case "add_scaled": {
+      bulkSame(n, b.length, span);
+      for (let i = 0; i < n; i++) out[i] = adBinary("+", v[i], adBinary("*", a, b[i]));
+      break;
+    }
+    case "select": {
+      bulkSame(a.length, b.length, span);
+      bulkSame(n, a.length, span);
+      for (let i = 0; i < n; i++) out[i] = v[i] ? a[i] : b[i];
+      break;
+    }
+    case "shift": {
+      const k = bulkOffset(a, n);
+      for (let i = 0; i < n; i++) out[i] = i + k >= 0 && i + k < n ? v[i + k] : b;
+      break;
+    }
+    case "shift2d": {
+      const ny = bulkRows(a, n, span), w = n / Math.max(ny, 1), dx = bulkOffset(b, w), dy = bulkOffset(c, ny);
+      for (let y = 0; y < ny; y++) for (let x = 0; x < w; x++) {
+        const r = y + dy, q = x + dx;
+        out[y * w + x] = r >= 0 && r < ny && q >= 0 && q < w ? v[r * w + q] : d;
+      }
+      break;
+    }
+    case "roll2d": {
+      const ny = bulkRows(a, n, span);
+      if (n === 0) break;
+      const w = n / ny;
+      const sx = Number(((b % BigInt(w)) + BigInt(w)) % BigInt(w)), sy = Number(((c % BigInt(ny)) + BigInt(ny)) % BigInt(ny));
+      for (let y = 0; y < ny; y++) for (let x = 0; x < w; x++) out[y * w + x] = v[((y + sy) % ny) * w + (x + sx) % w];
+      break;
+    }
+    case "stencil2d": {
+      const ny = bulkRows(a, n, span);
+      if (b.length !== 9) fail(span, "SHK-R007", "expected 9 stencil weights, got " + b.length);
+      const w = n / Math.max(ny, 1);
+      for (let y = 0; y < ny; y++) for (let x = 0; x < w; x++) {
+        if (x === 0 || y === 0 || x + 1 === w || y + 1 === ny) { out[y * w + x] = c; continue; }
+        let sum;
+        for (let k = 0; k < 9; k++) {
+          const weight = b[k];
+          if (!(weight instanceof AdTracked) && weight === 0) continue;
+          const dy = Math.floor(k / 3) - 1, dx = (k % 3) - 1;
+          const term = adBinary("*", weight, v[(y + dy) * w + x + dx]);
+          sum = sum === undefined ? term : adBinary("+", sum, term);
+        }
+        out[y * w + x] = sum === undefined ? 0 : sum;
+      }
+      break;
+    }
+  }
+  return array(out, span);
+}
 function adTracks(v) {
   if (v instanceof AdTracked) return true;
   return Array.isArray(v) && v.some(adTracks);
@@ -890,7 +956,11 @@ method = function (ctx, v, op, args, bits, span) {
     if (!AD_STEPS.has(op) && !AD_QUERIES.has(op)) adUnsupported();
     return adPlain.method(ctx, adFloat(v), op, args.map(adFloat), bits, span);
   }
-  // Bulk and spectral array methods detach their elements (operations.rs).
+  // Differentiable bulk Array[F64] kernels (#390).
+  if (Array.isArray(v) && BULK.has(op) && (adTracks(v) || args.some(adTracks))) {
+    return adBulk(v, op, args, span);
+  }
+  // Spectral array methods detach their elements on JS (operations.rs).
   if (Array.isArray(v) && AD_ARRAYS.has(op) && (adTracks(v) || args.some(adTracks))) {
     adUnsupported();
     return adPlain.method(ctx, adDetach(v), op, args.map(adDetach), bits, span);

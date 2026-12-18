@@ -228,6 +228,43 @@ Shiki は同一ソースコードを **6 つの実行・配布形態** と **他
   </TabItem>
 </Tabs>
 
+## よく使う構文と組み込み API（クイックリファレンス）
+
+Shiki の実務コードで特に頻出する構文と、`import` なしですぐ使える prelude 組み込み API の要点です。
+
+- **パイプライン演算子 `|>`**: 左辺の値を右辺の第 1 引数に渡します（`x |> f(a)`、`x |> parse()? |> validate()?`、ジェネリック関数は `x |> convert[Int](a)`）。
+- **構造体フィールドのデフォルト値とアップデート構文**: `struct Config { host: String = "127.0.0.1", port: Int = 8080 }` と定義すると、`Config { port: 9000, .. }`（残りはデフォルト）や `Config { host: "0.0.0.0", ..base }`（`base` の残りをコピーした新しい値）が書けます。
+- **`import` 不要の prelude 組み込みコーデック**: 型付き構造体の変換を行う `Json`・`Yaml`・`Toml`・`Csv` は prelude 組み込みのため `import` 不要です（動的 JSON/YAML/TOML 値 `Value` を扱うときだけ `import std.serde`、低レベル CSV 操作は `import std.csv` を使います）。
+- **`await` が必須な非同期ホスト操作**: 以下の操作は `async fn` 内で `await` を付けて呼び出し、対応する `effects { ... }` を宣言します。
+
+| 操作例 | 必要な `effects` | 備考 |
+| --- | --- | --- |
+| `await Uuid.v4()` / `await Random.bytes(n)` | `Async, Random` | `policy.json` に `{"random": true}` |
+| `await Env.get("KEY")` | `Async, Environment` | `policy.json` の `"environment"` で許可 |
+| `await Clock.now_millis()` / `await Task.sleep(ms)` | `Async, Clock` | ポータブル（全ターゲット対応） |
+| `await fs.read_text(path)` (`std.fs`) | `Async, FileSystem` | `policy.json` の `"files"` でルートと権限を許可 |
+| `Console.capture(fn() effects { Console } { ... })` | 同期クロージャ（`effects { Console }`） | 同期ブロックの出力を捕捉し `(T, String)` を返す（`await` 不要） |
+
+```shiki
+struct Service {
+  host: String = "127.0.0.1",
+  port: Int = 8080,
+}
+
+fn add_offset(n: Int, k: Int) -> Int { n + k }
+
+fn main() effects { Console } {
+  let base = Service { port: 9000, .. }
+  let prod = Service { host: "0.0.0.0", ..base }
+  let next_port = prod.port |> add_offset(1)
+  println(Json.encode(Service { port: next_port, ..prod }))
+}
+```
+
+```text title="実行結果"
+Ok("{\"host\":\"0.0.0.0\",\"port\":9001}")
+```
+
 ## 実行ポリシー（`policy.json`）の基本
 
 ホスト操作（`FileSystem`・`Network`・`Database`・`Environment`・`Process`・`Random`・`Serial`・`LLM`）は型シグネチャの `effects { ... }` で宣言し、実行時に `--policy policy.json` で最小権限を明示します（未知のフィールドは `SHK-I005` で拒否されます）。

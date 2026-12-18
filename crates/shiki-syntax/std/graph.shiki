@@ -410,6 +410,230 @@ pub fn connected_components(g: Graph) -> Array[Array[Int]] {
   groups
 }
 
+pub fn weakly_connected_components(g: Graph) -> Array[Array[Int]] {
+  connected_components(g)
+}
+
+// Strongly connected components via iterative Tarjan's algorithm (O(V + E)).
+// Components are emitted in reverse topological order (sink SCCs first);
+// each component's vertices are sorted in ascending order.
+pub fn strongly_connected_components(g: Graph) -> Array[Array[Int]] {
+  let n = g.nodes
+  let adj = g.adjacency
+  let mut disc: Array[Int] = []
+  let mut low: Array[Int] = []
+  let mut on_stack: Array[Bool] = []
+  for _ in 0..<n {
+    disc = disc.push(-1)
+    low = low.push(0)
+    on_stack = on_stack.push(false)
+  }
+  let mut next_index = 0
+  let mut tarjan_stack: Array[Int] = []
+  let mut tarjan_top = 0
+  let mut dfs_node: Array[Int] = []
+  let mut dfs_edge: Array[Int] = []
+  let mut sccs: Array[Array[Int]] = []
+
+  for start in 0..<n {
+    if disc[start] >= 0 { continue }
+    disc[start] = next_index
+    low[start] = next_index
+    next_index += 1
+    if tarjan_top == tarjan_stack.len() {
+      tarjan_stack = tarjan_stack.push(start)
+    } else {
+      tarjan_stack[tarjan_top] = start
+    }
+    tarjan_top += 1
+    on_stack[start] = true
+
+    let mut dfs_top = 0
+    if dfs_top == dfs_node.len() {
+      dfs_node = dfs_node.push(start)
+      dfs_edge = dfs_edge.push(0)
+    } else {
+      dfs_node[dfs_top] = start
+      dfs_edge[dfs_top] = 0
+    }
+    dfs_top += 1
+
+    while dfs_top > 0 {
+      let u = dfs_node[dfs_top - 1]
+      let ei = dfs_edge[dfs_top - 1]
+      let nbrs = adj[u]
+      if ei < nbrs.len() {
+        dfs_edge[dfs_top - 1] = ei + 1
+        let v = nbrs[ei].0
+        if disc[v] < 0 {
+          disc[v] = next_index
+          low[v] = next_index
+          next_index += 1
+          if tarjan_top == tarjan_stack.len() {
+            tarjan_stack = tarjan_stack.push(v)
+          } else {
+            tarjan_stack[tarjan_top] = v
+          }
+          tarjan_top += 1
+          on_stack[v] = true
+          if dfs_top == dfs_node.len() {
+            dfs_node = dfs_node.push(v)
+            dfs_edge = dfs_edge.push(0)
+          } else {
+            dfs_node[dfs_top] = v
+            dfs_edge[dfs_top] = 0
+          }
+          dfs_top += 1
+        } else if on_stack[v] {
+          if disc[v] < low[u] { low[u] = disc[v] }
+        }
+      } else {
+        dfs_top -= 1
+        if low[u] == disc[u] {
+          let mut comp: Array[Int] = []
+          while true {
+            tarjan_top -= 1
+            let w = tarjan_stack[tarjan_top]
+            on_stack[w] = false
+            comp = comp.push(w)
+            if w == u { break }
+          }
+          sccs = sccs.push(comp.sorted())
+        }
+        if dfs_top > 0 {
+          let parent = dfs_node[dfs_top - 1]
+          if low[u] < low[parent] { low[parent] = low[u] }
+        }
+      }
+    }
+  }
+  sccs
+}
+
+// Single-source shortest paths supporting negative edge weights via Bellman-Ford.
+// Returns Err if a negative-weight cycle is reachable from `start`.
+pub fn bellman_ford(g: Graph, start: Int) -> Result[ShortestPaths, String] {
+  let n = g.nodes
+  if start < 0 || start >= n { return Err("graph node index out of bounds") }
+  let adj = g.adjacency
+  let mut dist_val: Array[F64] = []
+  let mut has_dist: Array[Bool] = []
+  let mut pred_id: Array[Int] = []
+  for _ in 0..<n {
+    dist_val = dist_val.push(0.0)
+    has_dist = has_dist.push(false)
+    pred_id = pred_id.push(-1)
+  }
+  has_dist[start] = true
+
+  for _ in 1..<n {
+    let mut updated = false
+    for u in 0..<n {
+      if !has_dist[u] { continue }
+      let du = dist_val[u]
+      for edge in adj[u] {
+        let v = edge.0
+        let cand = du + edge.1
+        if !cand.is_finite() { return Err("non-finite path distance") }
+        if !has_dist[v] || cand < dist_val[v] {
+          has_dist[v] = true
+          dist_val[v] = cand
+          pred_id[v] = u
+          updated = true
+        }
+      }
+    }
+    if !updated { break }
+  }
+
+  for u in 0..<n {
+    if !has_dist[u] { continue }
+    let du = dist_val[u]
+    for edge in adj[u] {
+      let v = edge.0
+      let cand = du + edge.1
+      if !cand.is_finite() { return Err("non-finite path distance") }
+      if !has_dist[v] || cand < dist_val[v] {
+        return Err("graph contains a negative-weight cycle")
+      }
+    }
+  }
+
+  let mut dist: Array[Option[F64]] = []
+  let mut pred: Array[Option[Int]] = []
+  for i in 0..<n {
+    dist = dist.push(if has_dist[i] { Some(dist_val[i]) } else { None })
+    pred = pred.push(if pred_id[i] >= 0 { Some(pred_id[i]) } else { None })
+  }
+  Ok(ShortestPaths { distances: dist, predecessors: pred })
+}
+
+// All-pairs shortest paths via Floyd-Warshall (supports negative weights;
+// returns Err if any negative-weight cycle exists).
+pub fn floyd_warshall(g: Graph) -> Result[Array[Array[Option[F64]]], String] {
+  let n = g.nodes
+  if n > 512 { return Err("floyd_warshall supports at most 512 nodes") }
+  let total = n * n
+  let mut dist: Array[F64] = []
+  let mut has: Array[Bool] = []
+  for _ in 0..<total {
+    dist = dist.push(0.0)
+    has = has.push(false)
+  }
+  for i in 0..<n {
+    has[i * n + i] = true
+  }
+  let adj = g.adjacency
+  for u in 0..<n {
+    for edge in adj[u] {
+      let idx = u * n + edge.0
+      if !has[idx] || edge.1 < dist[idx] {
+        has[idx] = true
+        dist[idx] = edge.1
+      }
+    }
+  }
+  for k in 0..<n {
+    let k_row = k * n
+    for i in 0..<n {
+      let ik = i * n + k
+      if !has[ik] { continue }
+      let dik = dist[ik]
+      let i_row = i * n
+      for j in 0..<n {
+        let kj = k_row + j
+        if !has[kj] { continue }
+        let cand = dik + dist[kj]
+        if !cand.is_finite() { return Err("non-finite path distance") }
+        let ij = i_row + j
+        if !has[ij] || cand < dist[ij] {
+          has[ij] = true
+          dist[ij] = cand
+          if i == j && cand < 0.0 {
+            return Err("graph contains a negative-weight cycle")
+          }
+        }
+      }
+    }
+  }
+  for i in 0..<n {
+    if dist[i * n + i] < 0.0 {
+      return Err("graph contains a negative-weight cycle")
+    }
+  }
+  let mut out: Array[Array[Option[F64]]] = []
+  for i in 0..<n {
+    let mut row: Array[Option[F64]] = []
+    let base = i * n
+    for j in 0..<n {
+      let idx = base + j
+      row = row.push(if has[idx] { Some(dist[idx]) } else { None })
+    }
+    out = out.push(row)
+  }
+  Ok(out)
+}
+
 pub fn mst_kruskal(g: Graph) -> Result[Array[Edge], String] {
   if g.directed { return Err("minimum spanning tree requires an undirected graph") }
   let n = g.nodes
@@ -467,9 +691,13 @@ impl Graph {
   pub fn dfs(self: Self, start: Int) -> Result[Array[Int], String] { dfs(self, start) }
   pub fn shortest_path(self: Self, start: Int, goal: Int) -> Result[Option[Array[Int]], String] { shortest_path(self, start, goal) }
   pub fn dijkstra(self: Self, start: Int) -> Result[ShortestPaths, String] { dijkstra(self, start) }
+  pub fn bellman_ford(self: Self, start: Int) -> Result[ShortestPaths, String] { bellman_ford(self, start) }
+  pub fn floyd_warshall(self: Self) -> Result[Array[Array[Option[F64]]], String] { floyd_warshall(self) }
   pub fn topological_sort(self: Self) -> Result[Array[Int], String] { topological_sort(self) }
   pub fn has_cycle(self: Self) -> Bool { has_cycle(self) }
   pub fn connected_components(self: Self) -> Array[Array[Int]] { connected_components(self) }
+  pub fn weakly_connected_components(self: Self) -> Array[Array[Int]] { weakly_connected_components(self) }
+  pub fn strongly_connected_components(self: Self) -> Array[Array[Int]] { strongly_connected_components(self) }
   pub fn mst_kruskal(self: Self) -> Result[Array[Edge], String] { mst_kruskal(self) }
 }
 

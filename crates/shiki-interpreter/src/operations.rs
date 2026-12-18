@@ -360,12 +360,174 @@ fn array_arg(v: &Value) -> &Buffer {
     xs
 }
 
+fn has_tracked_buf(xs: &Buffer) -> bool {
+    matches!(xs, Buffer::Values(vs) if vs.iter().any(|v| matches!(v, Value::Tracked(..))))
+}
+
+fn bulk_tracked(xs: &Buffer, op: &str, args: &[Value], span: Span) -> Result<Value, Diagnostic> {
+    let bad = |message: String| Diagnostic::new("SHK-R007", span, message);
+    let check_same = |a: usize, b: usize| -> Result<usize, Diagnostic> {
+        if a != b {
+            return Err(bad(format!("array lengths differ: {a} and {b}")));
+        }
+        Ok(a)
+    };
+    let check_rows = |nx: i64, len: usize| -> Result<(usize, usize), Diagnostic> {
+        if nx <= 0 || !len.is_multiple_of(nx as usize) {
+            return Err(bad(format!("invalid grid width {nx} for {len} elements")));
+        }
+        let w = nx as usize;
+        Ok((w, len / w))
+    };
+    let offset = |d: i64, n: usize| -> isize {
+        if d > n as i64 {
+            n as isize
+        } else if d < -(n as i64) {
+            -(n as isize)
+        } else {
+            d as isize
+        }
+    };
+    let n = xs.len();
+    let out: Vec<Value> = match op {
+        "add" | "sub" | "mul" | "div" => {
+            let ys = array_arg(&args[0]);
+            check_same(n, ys.len())?;
+            let bin = match op {
+                "add" => "+",
+                "sub" => "-",
+                "mul" => "*",
+                _ => "/",
+            };
+            (0..n)
+                .map(|i| crate::autodiff::binary(bin, &xs.item(i), &ys.item(i)))
+                .collect()
+        }
+        "scale" => (0..n)
+            .map(|i| crate::autodiff::binary("*", &xs.item(i), &args[0]))
+            .collect(),
+        "add_scaled" => {
+            let ys = array_arg(&args[1]);
+            check_same(n, ys.len())?;
+            (0..n)
+                .map(|i| {
+                    let prod = crate::autodiff::binary("*", &args[0], &ys.item(i));
+                    crate::autodiff::binary("+", &xs.item(i), &prod)
+                })
+                .collect()
+        }
+        "shift" => {
+            let k = offset(args[0].integer(), n);
+            (0..n)
+                .map(|i| {
+                    let j = i as isize + k;
+                    if j >= 0 && (j as usize) < n {
+                        xs.item(j as usize)
+                    } else {
+                        args[1].clone()
+                    }
+                })
+                .collect()
+        }
+        "shift2d" => {
+            let (w, ny) = check_rows(args[0].integer(), n)?;
+            let dx = offset(args[1].integer(), w);
+            let dy = offset(args[2].integer(), ny);
+            let mut res = Vec::with_capacity(n);
+            for y in 0..ny {
+                for x in 0..w {
+                    let r = y as isize + dy;
+                    let q = x as isize + dx;
+                    if r >= 0 && (r as usize) < ny && q >= 0 && (q as usize) < w {
+                        res.push(xs.item(r as usize * w + q as usize));
+                    } else {
+                        res.push(args[3].clone());
+                    }
+                }
+            }
+            res
+        }
+        "roll2d" => {
+            let (w, ny) = check_rows(args[0].integer(), n)?;
+            let mut res = Vec::with_capacity(n);
+            if n > 0 {
+                let sx = args[1].integer().rem_euclid(w as i64) as usize;
+                let sy = args[2].integer().rem_euclid(ny as i64) as usize;
+                for y in 0..ny {
+                    for x in 0..w {
+                        res.push(xs.item(((y + sy) % ny) * w + (x + sx) % w));
+                    }
+                }
+            }
+            res
+        }
+        "stencil2d" => {
+            let (w, ny) = check_rows(args[0].integer(), n)?;
+            let weights = array_arg(&args[1]);
+            if weights.len() != 9 {
+                return Err(bad(format!(
+                    "expected 9 stencil weights, got {}",
+                    weights.len()
+                )));
+            }
+            let wv: Vec<Value> = (0..9).map(|k| weights.item(k)).collect();
+            let mut res = Vec::with_capacity(n);
+            for y in 0..ny {
+                for x in 0..w {
+                    if x == 0 || y == 0 || x + 1 == w || y + 1 == ny {
+                        res.push(args[2].clone());
+                        continue;
+                    }
+                    let mut sum: Option<Value> = None;
+                    for (k, weight) in wv.iter().enumerate() {
+                        if !matches!(weight, Value::Tracked(..)) && weight.float() == Some(0.0) {
+                            continue;
+                        }
+                        let dy = (k / 3) as isize - 1;
+                        let dx = (k % 3) as isize - 1;
+                        let cell =
+                            xs.item((y as isize + dy) as usize * w + (x as isize + dx) as usize);
+                        let term = crate::autodiff::binary("*", weight, &cell);
+                        sum = Some(match sum {
+                            Some(acc) => crate::autodiff::binary("+", &acc, &term),
+                            None => term,
+                        });
+                    }
+                    res.push(sum.unwrap_or(Value::Lit(Literal::Float(0.0))));
+                }
+            }
+            res
+        }
+        _ => {
+            let a = array_arg(&args[0]);
+            let b = array_arg(&args[1]);
+            check_same(a.len(), b.len())?;
+            check_same(n, a.len())?;
+            (0..n)
+                .map(|i| {
+                    if matches!(xs.item(i), Value::Lit(Literal::Bool(true))) {
+                        a.item(i)
+                    } else {
+                        b.item(i)
+                    }
+                })
+                .collect()
+        }
+    };
+    Value::array(out, span)
+}
+
 /// Bulk `Array[F64]` methods and `Array[Bool].select` (ADR 0090).
 fn bulk(xs: &Buffer, op: &str, args: &[Value], span: Span) -> Result<Value, Diagnostic> {
     use crate::bulk as k;
-    // A tracked scalar argument would lose its derivative: report it.
-    if args.iter().any(|v| matches!(v, Value::Tracked(..))) {
-        crate::autodiff::unsupported();
+    let tracked = has_tracked_buf(xs)
+        || args.iter().any(|v| match v {
+            Value::Tracked(..) => true,
+            Value::Array(buf, _) => has_tracked_buf(buf),
+            _ => false,
+        });
+    if tracked {
+        return bulk_tracked(xs, op, args, span);
     }
     let float = |i: usize| args[i].float().expect("checked F64 argument");
     let out = f64::to_bits;

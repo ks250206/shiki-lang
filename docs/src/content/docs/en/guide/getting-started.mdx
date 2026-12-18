@@ -216,6 +216,43 @@ See the [Target & Environment Support Matrix](../../reference/targets/) for per-
   </TabItem>
 </Tabs>
 
+## Everyday Syntax & Built-in Prelude APIs
+
+Key ergonomics and no-import built-ins used throughout Shiki programs:
+
+- **Pipeline operator `|>`**: passes the left-hand value as the first argument (`x |> f(a)`, `x |> parse()? |> validate()?`, or with explicit type arguments `x |> convert[Int](a)`).
+- **Struct field defaults & update syntax**: define defaults directly (`struct Config { host: String = "127.0.0.1", port: Int = 8080 }`), build with defaults (`Config { port: 9000, .. }`), and copy-update immutably (`Config { host: "0.0.0.0", ..base }`).
+- **No-import prelude codecs (`Json`, `Yaml`, `Toml`, `Csv`)**: typed serialization is built into the prelude — do not `import std.json`. Use `import std.serde` only when manipulating dynamic untyped `serde.Value` trees, and `import std.csv` for low-level row/table utilities.
+- **Async host operations (`await` required)**: call inside `async fn` with the corresponding `effects { ... }`:
+
+| Operation | Required `effects` | Notes |
+| --- | --- | --- |
+| `await Uuid.v4()` / `await Random.bytes(n)` | `Async, Random` | Requires `{"random": true}` in `policy.json` |
+| `await Env.get("KEY")` | `Async, Environment` | Allowlist via `"environment"` in `policy.json` |
+| `await Clock.now_millis()` / `await Task.sleep(ms)` | `Async, Clock` | Portable across all targets |
+| `await fs.read_text(path)` (`std.fs`) | `Async, FileSystem` | Allowlist root & ops via `"files"` in `policy.json` |
+| `Console.capture(fn() effects { Console } { ... })` | Sync closure (`effects { Console }`) | Captures synchronous output as `(T, String)` without `await` |
+
+```shiki
+struct Service {
+  host: String = "127.0.0.1",
+  port: Int = 8080,
+}
+
+fn add_offset(n: Int, k: Int) -> Int { n + k }
+
+fn main() effects { Console } {
+  let base = Service { port: 9000, .. }
+  let prod = Service { host: "0.0.0.0", ..base }
+  let next_port = prod.port |> add_offset(1)
+  println(Json.encode(Service { port: next_port, ..prod }))
+}
+```
+
+```text title="Output"
+Ok("{\"host\":\"0.0.0.0\",\"port\":9001}")
+```
+
 ## Runtime Policies (`policy.json`)
 
 Every host capability (`FileSystem`, `Network`, `Database`, `Environment`, `Process`, `Random`, `Serial`, `LLM`) is declared in `effects { ... }` and granted at runtime with least-privilege rules in `--policy policy.json` (unknown fields are rejected with `SHK-I005`):

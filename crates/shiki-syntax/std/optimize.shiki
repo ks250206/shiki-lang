@@ -441,87 +441,254 @@ pub fn differential_evolution(f: fn(Array[F64]) -> F64, lower: Array[F64], upper
   OptResult.try_from(pop[best_idx], vals[best_idx], opts.generations)
 }
 
-// Linear programming via primal simplex:
-// minimize c^T x subject to A x <= b, x >= 0 (with b >= 0).
-pub fn simplex(c: Array[F64], a_ub: Array[Array[F64]], b_ub: Array[F64]) -> Result[SimplexSolution, String] {
-  let n = c.len()
-  let m = b_ub.len()
-  if n == 0 || m == 0 || a_ub.len() != m {
-    return Err("invalid linear program dimensions")
-  }
-  for j in 0..<n {
-    if !c[j].is_finite() { return Err("simplex requires finite objective coefficients") }
-  }
-  for i in 0..<m {
-    if a_ub[i].len() != n { return Err("constraint row length mismatch") }
-    for j in 0..<n {
-      if !a_ub[i][j].is_finite() { return Err("simplex requires finite constraint coefficients") }
+// Internal pivot helper for two-phase simplex.
+fn simplex_pivot(tab: Array[F64], m: Int, cols: Int, leave: Int, enter: Int) -> Array[F64] {
+  let mut t = tab
+  let pbase = leave * cols
+  let pivot = t[pbase + enter]
+  for j in 0..<cols { t[pbase + j] = t[pbase + j] / pivot }
+  t[pbase + enter] = 1.0
+  for i in 0..=m {
+    if i != leave {
+      let rbase = i * cols
+      let factor = t[rbase + enter]
+      if factor != 0.0 {
+        for j in 0..<cols { t[rbase + j] -= factor * t[pbase + j] }
+        t[rbase + enter] = 0.0
+      }
     }
-    if !b_ub[i].is_finite() || b_ub[i] < 0.0 { return Err("simplex requires finite non-negative RHS b >= 0") }
   }
-  let cols = n + m + 1
-  let mut tab: Array[F64] = []
-  let mut basis: Array[Int] = []
-  for i in 0..<m {
-    let row = a_ub[i]
-    for j in 0..<n { tab = tab.push(row[j]) }
-    for j in 0..<m { tab = tab.push(if i == j { 1.0 } else { 0.0 }) }
-    tab = tab.push(b_ub[i])
-    basis = basis.push(n + i)
-  }
-  for j in 0..<n { tab = tab.push(c[j]) }
-  for _ in 0..=m { tab = tab.push(0.0) }
+  t
+}
 
+// Run primal simplex iterations using strict Bland's anti-cycling rule.
+// Returns Ok((tab, basis, iters)) on optimality, or Err on unbounded / iteration limit.
+fn simplex_run_phase(
+  tab_in: Array[F64],
+  basis_in: Array[Int],
+  m: Int,
+  cols: Int,
+  active_vars: Int,
+  max_iter: Int,
+) -> Result[(Array[F64], Array[Int], Int), String] {
+  let mut tab = tab_in
+  let mut basis = basis_in
   let obj_base = m * cols
   let rhs_col = cols - 1
-  let max_iter = 1000
   for iter in 1..=max_iter {
-    // Bland's rule: first entering column with negative reduced cost.
+    // Bland's rule: lowest-index column with strictly negative reduced cost.
     let mut enter = -1
-    for j in 0..<(n + m) {
-      if tab[obj_base + j] < -1e-12 {
+    for j in 0..<active_vars {
+      if tab[obj_base + j] < -1e-10 {
         enter = j
         break
       }
     }
     if enter < 0 {
-      let mut x: Array[F64] = []
-      for _ in 0..<n { x = x.push(0.0) }
-      for i in 0..<m {
-        if basis[i] < n {
-          x[basis[i]] = tab[i * cols + rhs_col]
-        }
-      }
-      return SimplexSolution.try_from(x, -tab[obj_base + rhs_col], iter - 1)
+      return Ok((tab, basis, iter - 1))
     }
+    // Bland's rule: minimum ratio, breaking ties by lowest basic variable index.
     let mut leave = -1
     let mut best_ratio = 0.0
     for i in 0..<m {
       let aij = tab[i * cols + enter]
-      if aij > 1e-12 {
-        let ratio = tab[i * cols + rhs_col] / aij
-        if leave < 0 || ratio < best_ratio - 1e-12 {
+      if aij > 1e-10 {
+        let mut rhs = tab[i * cols + rhs_col]
+        if rhs < 0.0 && rhs > -1e-10 { rhs = 0.0 }
+        let ratio = rhs / aij
+        if leave < 0 || ratio < best_ratio - 1e-12 || ((ratio - best_ratio).abs() <= 1e-12 && basis[i] < basis[leave]) {
           leave = i
           best_ratio = ratio
         }
       }
     }
     if leave < 0 { return Err("linear program is unbounded") }
-    let pbase = leave * cols
-    let pivot = tab[pbase + enter]
-    for j in 0..<cols { tab[pbase + j] = tab[pbase + j] / pivot }
-    for i in 0..=m {
-      if i != leave {
-        let rbase = i * cols
-        let factor = tab[rbase + enter]
-        if factor != 0.0 {
-          for j in 0..<cols { tab[rbase + j] -= factor * tab[pbase + j] }
-        }
-      }
-    }
+    tab = simplex_pivot(tab, m, cols, leave, enter)
     basis[leave] = enter
   }
   Err("simplex iteration limit exceeded")
+}
+
+// Two-phase primal simplex for general linear programs:
+// minimize c^T x subject to A_ub x <= b_ub, A_eq x = b_eq, x >= 0.
+// Supports negative RHS values (b_ub < 0, b_eq < 0), equality constraints,
+// infeasibility detection, and strict Bland's anti-cycling pivot selection (#389).
+pub fn simplex_eq(
+  c: Array[F64],
+  a_ub: Array[Array[F64]],
+  b_ub: Array[F64],
+  a_eq: Array[Array[F64]],
+  b_eq: Array[F64],
+) -> Result[SimplexSolution, String] {
+  let n = c.len()
+  let m_ub = b_ub.len()
+  let m_eq = b_eq.len()
+  let m = m_ub + m_eq
+  if n == 0 || m == 0 || a_ub.len() != m_ub || a_eq.len() != m_eq {
+    return Err("invalid linear program dimensions")
+  }
+  for j in 0..<n {
+    if !c[j].is_finite() { return Err("simplex requires finite objective coefficients") }
+  }
+  for i in 0..<m_ub {
+    if a_ub[i].len() != n { return Err("constraint row length mismatch") }
+    for j in 0..<n {
+      if !a_ub[i][j].is_finite() { return Err("simplex requires finite constraint coefficients") }
+    }
+    if !b_ub[i].is_finite() { return Err("simplex requires finite RHS values") }
+  }
+  for i in 0..<m_eq {
+    if a_eq[i].len() != n { return Err("constraint row length mismatch") }
+    for j in 0..<n {
+      if !a_eq[i][j].is_finite() { return Err("simplex requires finite constraint coefficients") }
+    }
+    if !b_eq[i].is_finite() { return Err("simplex requires finite RHS values") }
+  }
+
+  // Count artificial variables needed for rows with negative b_ub or equality constraints.
+  let mut n_art = m_eq
+  for i in 0..<m_ub {
+    if b_ub[i] < 0.0 { n_art += 1 }
+  }
+
+  let phase2_vars = n + m_ub
+  let total_vars = phase2_vars + n_art
+  let cols = total_vars + 1
+  let rhs_col = cols - 1
+  let obj_base = m * cols
+
+  let mut tab: Array[F64] = []
+  for _ in 0..<((m + 1) * cols) { tab = tab.push(0.0) }
+  let mut basis: Array[Int] = []
+  let mut art_idx = 0
+
+  for i in 0..<m_ub {
+    let rbase = i * cols
+    let row = a_ub[i]
+    if b_ub[i] >= 0.0 {
+      for j in 0..<n { tab[rbase + j] = row[j] }
+      tab[rbase + n + i] = 1.0
+      tab[rbase + rhs_col] = b_ub[i]
+      basis = basis.push(n + i)
+    } else {
+      for j in 0..<n { tab[rbase + j] = -row[j] }
+      tab[rbase + n + i] = -1.0
+      let acol = phase2_vars + art_idx
+      art_idx += 1
+      tab[rbase + acol] = 1.0
+      tab[rbase + rhs_col] = -b_ub[i]
+      basis = basis.push(acol)
+    }
+  }
+  for i in 0..<m_eq {
+    let rbase = (m_ub + i) * cols
+    let row = a_eq[i]
+    let sign = if b_eq[i] < 0.0 { -1.0 } else { 1.0 }
+    for j in 0..<n { tab[rbase + j] = sign * row[j] }
+    let acol = phase2_vars + art_idx
+    art_idx += 1
+    tab[rbase + acol] = 1.0
+    tab[rbase + rhs_col] = sign * b_eq[i]
+    basis = basis.push(acol)
+  }
+
+  let mut max_b = 1.0
+  for i in 0..<m_ub {
+    if b_ub[i].abs() > max_b { max_b = b_ub[i].abs() }
+  }
+  for i in 0..<m_eq {
+    if b_eq[i].abs() > max_b { max_b = b_eq[i].abs() }
+  }
+  let feas_tol = 1e-9 * max_b
+
+  let max_iter = 2000
+  let mut total_iters = 0
+
+  // Phase I: minimize sum of artificial variables to find a basic feasible solution.
+  if n_art > 0 {
+    for k in 0..<n_art {
+      tab[obj_base + phase2_vars + k] = 1.0
+    }
+    for i in 0..<m {
+      if basis[i] >= phase2_vars {
+        let rbase = i * cols
+        for j in 0..<cols { tab[obj_base + j] -= tab[rbase + j] }
+      }
+    }
+    let p1 = simplex_run_phase(tab, basis, m, cols, total_vars, max_iter)?
+    tab = p1.0
+    basis = p1.1
+    total_iters += p1.2
+    let phase1_obj = -tab[obj_base + rhs_col]
+    if phase1_obj > feas_tol {
+      return Err("linear program is infeasible")
+    }
+    // Drive any degenerate artificial variables out of the basis before Phase II.
+    for i in 0..<m {
+      if basis[i] >= phase2_vars {
+        let rbase = i * cols
+        if tab[rbase + rhs_col].abs() > feas_tol {
+          return Err("linear program is infeasible")
+        }
+        tab[rbase + rhs_col] = 0.0
+        let mut pivot_col = -1
+        let mut best_abs = 1e-10
+        for j in 0..<phase2_vars {
+          let a = tab[rbase + j].abs()
+          if a > best_abs {
+            best_abs = a
+            pivot_col = j
+          }
+        }
+        if pivot_col >= 0 {
+          tab = simplex_pivot(tab, m, cols, i, pivot_col)
+          basis[i] = pivot_col
+        }
+      }
+    }
+  }
+
+  // Phase II: restore original objective c^T x and canonicalize with current basis.
+  for j in 0..<cols { tab[obj_base + j] = 0.0 }
+  for j in 0..<n { tab[obj_base + j] = c[j] }
+  for i in 0..<m {
+    let bv = basis[i]
+    if bv < n {
+      let cb = c[bv]
+      if cb != 0.0 {
+        let rbase = i * cols
+        for j in 0..<cols { tab[obj_base + j] -= cb * tab[rbase + j] }
+      }
+    }
+  }
+
+  let rem_iter = if max_iter > total_iters { max_iter - total_iters } else { 1 }
+  let p2 = simplex_run_phase(tab, basis, m, cols, phase2_vars, rem_iter)?
+  tab = p2.0
+  basis = p2.1
+  total_iters += p2.2
+
+  let mut x: Array[F64] = []
+  for _ in 0..<n { x = x.push(0.0) }
+  for i in 0..<m {
+    if basis[i] < n {
+      let mut val = tab[i * cols + rhs_col]
+      if val < -feas_tol {
+        return Err("linear program is infeasible")
+      }
+      if val < 0.0 { val = 0.0 }
+      x[basis[i]] = val
+    }
+  }
+  let mut obj_val = 0.0
+  for j in 0..<n { obj_val += c[j] * x[j] }
+  SimplexSolution.try_from(x, obj_val, total_iters)
+}
+
+// Linear programming via two-phase primal simplex:
+// minimize c^T x subject to A_ub x <= b_ub, x >= 0 (including b_ub < 0).
+pub fn simplex(c: Array[F64], a_ub: Array[Array[F64]], b_ub: Array[F64]) -> Result[SimplexSolution, String] {
+  simplex_eq(c, a_ub, b_ub, [], [])
 }
 
 // --- Bound-constrained L-BFGS-B and Constrained Optimization (ADR 0097) ---
