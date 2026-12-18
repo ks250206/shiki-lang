@@ -193,8 +193,8 @@ function calShape(s, instant) {
     tail = tail.slice(1 + digits);
   }
   if (!instant && tail === "") return;
-  if (instant && (tail === "Z" || (/^[+-][0-9]{2}:[0-9]{2}$/u.test(tail)
-    && tail.slice(1, 3) < "24" && tail.slice(4, 6) < "60" && tail !== "-00:00"))) return;
+  if (instant && (tail === "Z" || tail === "z" || (/^[+-][0-9]{2}:[0-9]{2}$/u.test(tail)
+    && tail.slice(1, 3) < "24" && tail.slice(4, 6) < "60"))) return;
   calFail(CAL_SHAPE);
 }
 // A civil date-time of the validated shape, as naive milliseconds (the
@@ -742,6 +742,7 @@ function calStrptime(text, pattern, zoneName, span) {
   calPattern(pattern, true);
   const input = calEncoder.encode(text);
   if (input.length > 1024) calFail("date and time text longer than 1024 bytes");
+  const zone = calZone(zoneName);
   const tm = {};
   const parser = new CalendarParser(calEncoder.encode(pattern), input, tm);
   try { parser.run(); } catch (e) {
@@ -762,7 +763,7 @@ function calStrptime(text, pattern, zoneName, span) {
   const naive = calBrokenCivil(tm);
   const year = calYearOf(naive);
   if (year < 0 || year > 9999) calFail(CAL_TEXT_RANGE);
-  return calInstants(naive, calZone(zoneName), span);
+  return calInstants(naive, zone, span);
 }
 
 function calendarRun(name, a, span) {
@@ -771,9 +772,10 @@ function calendarRun(name, a, span) {
     case "Calendar.parse": {
       const s = a[0];
       calShape(s, true);
-      const civil = s.length - (s.endsWith("Z") ? 1 : 6);
+      const isZ = s.endsWith("Z") || s.endsWith("z");
+      const civil = s.length - (isZ ? 1 : 6);
       const naive = calCivilOf(s.slice(0, civil));
-      const off = s.endsWith("Z") ? 0 : (s[civil] === "-" ? -1 : 1) * (Number(s.slice(civil + 1, civil + 3)) * 3600 + Number(s.slice(civil + 4)) * 60);
+      const off = isZ ? 0 : (s[civil] === "-" ? -1 : 1) * (Number(s.slice(civil + 1, civil + 3)) * 3600 + Number(s.slice(civil + 4)) * 60);
       return BigInt(calInstant(naive - off * 1000));
     }
     case "Calendar.strftime": {

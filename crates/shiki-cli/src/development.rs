@@ -526,7 +526,7 @@ fn unused_imports(src: &str) -> Vec<UnusedImport> {
             found.push((
                 n.span,
                 format!("unused import {}.{}", i.path, n.text),
-                vec![(selected_name_extent(src, n.span), String::new())],
+                selected_name_edits(src, &tokens, n.span),
             ));
         }
     }
@@ -557,25 +557,84 @@ fn import_line(src: &str, span: Span) -> Vec<(Span, String)> {
     }
 }
 
-/// `X` in `import a.{X, Y}` with the comma that separates it from a
-/// neighbour.
-fn selected_name_extent(src: &str, span: Span) -> Span {
-    let rest = &src[span.end..];
-    let trimmed = rest.trim_start_matches([' ', '\t']);
-    if let Some(after) = trimmed.strip_prefix(',') {
-        let skipped = rest.len() - after.trim_start_matches([' ', '\t']).len();
-        return Span {
-            end: span.end + skipped,
-            ..span
-        };
+/// Edits removing `X` in `import a.{X, Y}` along with the comma separating
+/// it from a neighbour, skipping any comments between the name and comma (#394).
+fn selected_name_edits(
+    src: &str,
+    tokens: &[shiki_syntax::Token],
+    span: Span,
+) -> Vec<(Span, String)> {
+    let trailing_ws = |at: usize| {
+        let rest = &src[at..];
+        at + rest.len() - rest.trim_start_matches([' ', '\t']).len()
+    };
+    if let Some(comma) = tokens
+        .iter()
+        .find(|t| {
+            t.span.start >= span.end
+                && !matches!(
+                    t.kind,
+                    shiki_syntax::Kind::Trivia | shiki_syntax::Kind::Newline
+                )
+        })
+        .filter(|t| t.text(src) == ",")
+    {
+        let end = trailing_ws(comma.span.end);
+        let between = &src[span.end..comma.span.start];
+        if between.bytes().all(|b| matches!(b, b' ' | b'\t')) {
+            return vec![(Span { end, ..span }, String::new())];
+        }
+        return vec![
+            (span, String::new()),
+            (
+                Span {
+                    start: comma.span.start,
+                    end,
+                    ..span
+                },
+                String::new(),
+            ),
+        ];
     }
     // The last name: remove the comma before it.
-    let before = &src[..span.start];
-    let start = before
-        .trim_end_matches([' ', '\t', '\n'])
-        .strip_suffix(',')
-        .map_or(span.start, |b| b.len());
-    Span { start, ..span }
+    if let Some(comma) = tokens
+        .iter()
+        .rev()
+        .find(|t| {
+            t.span.end <= span.start
+                && !matches!(
+                    t.kind,
+                    shiki_syntax::Kind::Trivia | shiki_syntax::Kind::Newline
+                )
+        })
+        .filter(|t| t.text(src) == ",")
+    {
+        let between = &src[comma.span.end..span.start];
+        if between
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            return vec![(
+                Span {
+                    start: comma.span.start,
+                    ..span
+                },
+                String::new(),
+            )];
+        }
+        return vec![
+            (
+                Span {
+                    start: comma.span.start,
+                    end: trailing_ws(comma.span.end),
+                    ..span
+                },
+                String::new(),
+            ),
+            (span, String::new()),
+        ];
+    }
+    vec![(span, String::new())]
 }
 
 /// One lint warning with the span to suppress it at and the edits that
@@ -726,6 +785,7 @@ fn locals(p: &Program, checked: &Checked<'_>, src: &str) -> Vec<Finding> {
     };
     let local = |n: &shiki_syntax::Name| {
         !n.text.starts_with('_')
+            && !n.text.starts_with('$')
             && n.span.file == 0
             && !n.span.is_synthetic()
             && n.span.start < n.span.end

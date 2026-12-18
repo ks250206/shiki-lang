@@ -10,9 +10,22 @@ pub mod environment {
     static NAMES: OnceLock<Vec<String>> = OnceLock::new();
 
     fn names(path: &str) -> Result<Vec<String>, String> {
+        const ALLOWED: &[&str] = &[
+            "files",
+            "read_root",
+            "create_root",
+            "modify_root",
+            "file_limit",
+            "random",
+            "environment",
+            "timeout_ms",
+        ];
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         let policy: serde_json::Map<String, serde_json::Value> =
             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if let Some(key) = policy.keys().find(|k| !ALLOWED.contains(&k.as_str())) {
+            return Err(format!("unknown field '{key}'"));
+        }
         match policy.get("environment") {
             None => Ok(vec![]),
             Some(serde_json::Value::Array(items)) => items

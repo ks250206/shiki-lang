@@ -301,7 +301,25 @@ pub fn display_width(s: String) -> Int {
 pub fn pad_display_end(s: String, target_width: Int, fill: String) -> String {
   let w = display_width(s)
   if w >= target_width || fill.is_empty() { return s }
-  s + fill.repeat(target_width - w)
+  let fw = display_width(fill)
+  if fw <= 0 { return s }
+  let need = target_width - w
+  let full = need / fw
+  let mut out = s + fill.repeat(full)
+  let mut rem = need - full * fw
+  if rem > 0 {
+    for c in fill.chars().collect() {
+      let cw = display_width(c.to_string())
+      if cw <= rem {
+        out = out + c.to_string()
+        rem -= cw
+        if rem == 0 { break }
+      } else {
+        break
+      }
+    }
+  }
+  out
 }
 
 pub fn truncate(s: String, max_chars: Int, suffix: String) -> Result[String, String] {
@@ -436,32 +454,17 @@ pub fn natural_compare(a: String, b: String) -> Int {
       while ni < ac.len() && is_ascii_digit(ac[ni]) { ni += 1 }
       let mut nj = j
       while nj < bc.len() && is_ascii_digit(bc[nj]) { nj += 1 }
-      if ni - i <= 18 && nj - j <= 18 {
-        let mut i0 = i
-        while i0 < ni && ac[i0] == '0' { i0 += 1 }
-        let mut j0 = j
-        while j0 < nj && bc[j0] == '0' { j0 += 1 }
-        let la = ni - i0
-        let lb = nj - j0
-        if la < lb { return -1 }
-        if la > lb { return 1 }
-        for k in 0..<la {
-          if ac[i0 + k] < bc[j0 + k] { return -1 }
-          if ac[i0 + k] > bc[j0 + k] { return 1 }
-        }
-      } else {
-        let sa = a.substring(i, ni).unwrap_or("")
-        let sb = b.substring(j, nj).unwrap_or("")
-        match (sa.to_int(), sb.to_int()) {
-          (Some(va), Some(vb)) => {
-            if va < vb { return -1 }
-            if va > vb { return 1 }
-          }
-          _ => {
-            if sa < sb { return -1 }
-            if sa > sb { return 1 }
-          }
-        }
+      let mut i0 = i
+      while i0 < ni && ac[i0] == '0' { i0 += 1 }
+      let mut j0 = j
+      while j0 < nj && bc[j0] == '0' { j0 += 1 }
+      let la = ni - i0
+      let lb = nj - j0
+      if la < lb { return -1 }
+      if la > lb { return 1 }
+      for k in 0..<la {
+        if ac[i0 + k] < bc[j0 + k] { return -1 }
+        if ac[i0 + k] > bc[j0 + k] { return 1 }
       }
       i = ni
       j = nj

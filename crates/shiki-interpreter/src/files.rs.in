@@ -62,6 +62,9 @@ pub mod host {
         // Read by the `environment` module (ADR 0209).
         #[allow(dead_code)]
         environment: Option<Vec<String>>,
+        // Read by `portable::grant_policy` for `Task.sleep` (#325).
+        #[allow(dead_code)]
+        timeout_ms: Option<usize>,
     }
 
     struct Grants {
@@ -75,6 +78,11 @@ pub mod host {
     fn load(path: &str) -> std::result::Result<Grants, String> {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         let policy: Policy = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if let Some(n) = policy.timeout_ms
+            && !(1..=600_000).contains(&n)
+        {
+            return Err("timeout_ms: expected a limit in 1..=600000".into());
+        }
         let limit = match policy.file_limit {
             None => files::TEXT_LIMIT,
             Some(n) if (1..=64 * 1024 * 1024).contains(&n) => n,

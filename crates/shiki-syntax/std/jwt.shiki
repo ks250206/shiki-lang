@@ -62,13 +62,42 @@ fn encode_claims(c: Claims) -> Result[String, String] {
   match c.exp { Some(v) => { fields = fields.push(("exp", serde.Int(v))) }, None => () }
   match c.iat { Some(v) => { fields = fields.push(("iat", serde.Int(v))) }, None => () }
   match c.nbf { Some(v) => { fields = fields.push(("nbf", serde.Int(v))) }, None => () }
+  let mut extra_aud_seen = false
   for pair in c.extra {
+    if pair.0 == "aud" && c.aud.is_none() && !extra_aud_seen {
+      match pair.1 {
+        serde.List(items) => {
+          for item in items {
+            match item {
+              serde.Text(_) => (),
+              _ => return Err("JWT aud must be a string or array of strings"),
+            }
+          }
+          extra_aud_seen = true
+          fields = fields.push(pair)
+          continue
+        }
+        _ => return Err("reserved JWT claim in extra: aud"),
+      }
+    }
     if ["sub", "iss", "aud", "exp", "iat", "nbf"].contains(pair.0) {
       return Err("reserved JWT claim in extra: " + pair.0)
     }
     fields = fields.push(pair)
   }
   Ok(serde.stringify_json(serde.Object(fields)))
+}
+
+fn parse_numeric_date(v: serde.Value, field: String, round_up: Bool) -> Result[Int, String] {
+  match v {
+    serde.Int(n) => Ok(n),
+    serde.Float(f) => {
+      if !f.is_finite() { return Err("JWT " + field + " must be a finite number") }
+      let rounded = if round_up { f.ceil() } else { f.floor() }
+      rounded.to_int().ok_or("JWT " + field + " out of range")
+    }
+    _ => Err("JWT " + field + " must be a number"),
+  }
 }
 
 fn parse_claims(val: serde.Value) -> Result[Claims, String] {
@@ -91,13 +120,29 @@ fn parse_claims(val: serde.Value) -> Result[Claims, String] {
     } else if k == "iss" {
       match v { serde.Text(s) => { iss = Some(s) }, _ => return Err("JWT iss must be a string") }
     } else if k == "aud" {
-      match v { serde.Text(s) => { aud = Some(s) }, _ => return Err("JWT aud must be a string") }
+      match v {
+        serde.Text(s) => { aud = Some(s) }
+        serde.List(items) => {
+          for item in items {
+            match item {
+              serde.Text(_) => (),
+              _ => return Err("JWT aud must be a string or array of strings"),
+            }
+          }
+          if items.len() == 1 {
+            match items[0] { serde.Text(s) => { aud = Some(s) }, _ => () }
+          } else {
+            extra = extra.push(pair)
+          }
+        }
+        _ => return Err("JWT aud must be a string or array of strings"),
+      }
     } else if k == "exp" {
-      match v { serde.Int(n) => { exp = Some(n) }, _ => return Err("JWT exp must be an integer") }
+      exp = Some(parse_numeric_date(v, "exp", false)?)
     } else if k == "iat" {
-      match v { serde.Int(n) => { iat = Some(n) }, _ => return Err("JWT iat must be an integer") }
+      iat = Some(parse_numeric_date(v, "iat", false)?)
     } else if k == "nbf" {
-      match v { serde.Int(n) => { nbf = Some(n) }, _ => return Err("JWT nbf must be an integer") }
+      nbf = Some(parse_numeric_date(v, "nbf", true)?)
     } else {
       extra = extra.push(pair)
     }
@@ -140,13 +185,44 @@ fn payload_claims(p64: String) -> Result[Claims, String] {
   parse_claims(serde.parse_json(bytes.from_utf8(bytes.from_base64url(p64)?)?)?)
 }
 
+// Overflow-free `now - leeway >= exp` for leeway >= 0 (#338).
+fn is_expired(now: Int, leeway: Int, exp: Int) -> Bool {
+  if now < exp { return false }
+  if exp >= 0 || now < 0 { return now - exp >= leeway }
+  now >= exp + leeway
+}
+
+// Overflow-free `now + leeway < nbf` for leeway >= 0 (#338).
+fn is_not_yet_valid(now: Int, leeway: Int, nbf: Int) -> Bool {
+  if now >= nbf { return false }
+  if now >= 0 || nbf < 0 { return leeway < nbf - now }
+  now + leeway < nbf
+}
+
+fn audience_matches(claims: Claims, want: String) -> Bool {
+  if claims.aud == Some(want) { return true }
+  for pair in claims.extra {
+    if pair.0 == "aud" {
+      match pair.1 {
+        serde.List(items) => {
+          for item in items {
+            if item == serde.Text(want) { return true }
+          }
+        }
+        _ => (),
+      }
+    }
+  }
+  false
+}
+
 fn validate_claims(claims: Claims, opts: VerifyOptions) -> Result[Claims, String] {
   match claims.exp {
-    Some(exp) if opts.now - opts.leeway_secs >= exp => return Err("JWT token expired"),
+    Some(exp) if is_expired(opts.now, opts.leeway_secs, exp) => return Err("JWT token expired"),
     _ => (),
   }
   match claims.nbf {
-    Some(nbf) if opts.now + opts.leeway_secs < nbf => return Err("JWT token not yet valid"),
+    Some(nbf) if is_not_yet_valid(opts.now, opts.leeway_secs, nbf) => return Err("JWT token not yet valid"),
     _ => (),
   }
   match opts.expected_iss {
@@ -157,7 +233,7 @@ fn validate_claims(claims: Claims, opts: VerifyOptions) -> Result[Claims, String
   }
   match opts.expected_aud {
     Some(want) => {
-      if claims.aud != Some(want) { return Err("JWT audience mismatch") }
+      if !audience_matches(claims, want) { return Err("JWT audience mismatch") }
     }
     None => (),
   }

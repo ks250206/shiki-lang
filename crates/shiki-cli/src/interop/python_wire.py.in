@@ -48,7 +48,10 @@ def _count(value):
 def _write(out, t, value):
     kind = t if _b.type(t) is _b.str else t[0]
     if kind in _format:
-        out.write(_struct.pack(_format[kind], _argument(t, value, [])))
+        val = _argument(t, value, [])
+        if kind == "f32":
+            val = _c.c_float(val).value
+        out.write(_struct.pack(_format[kind], val))
     elif kind == "unit" and value is None:
         pass
     elif kind == "str" and _b.type(value) is _b.str:

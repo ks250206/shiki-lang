@@ -161,19 +161,26 @@ fn line_text(source: String, target_line: Int) -> String {
   if raw.ends_with("\r") { raw.substring(0, raw.len() - 1).unwrap_or("") } else { raw }
 }
 
-// Build caret underline prefix preserving tabs and East Asian display widths.
+// Build caret underline prefix preserving tabs and East Asian / zero-width display widths (#356).
 fn build_underline_prefix(src_line: String, start_col_0: Int) -> String {
   let cs = src_line.chars().collect()
   let mut prefix = ""
   let limit = start_col_0.min(cs.len())
+  let mut seg = ""
   for i in 0..<limit {
     let c = cs[i]
     if c == '\t' {
+      if !seg.is_empty() {
+        prefix = prefix + " ".repeat(text.display_width(seg))
+        seg = ""
+      }
       prefix = prefix + "\t"
     } else {
-      let w = text.display_width(c.to_string()).max(1)
-      prefix = prefix + " ".repeat(w)
+      seg = seg + c.to_string()
     }
+  }
+  if !seg.is_empty() {
+    prefix = prefix + " ".repeat(text.display_width(seg))
   }
   if start_col_0 > cs.len() {
     prefix = prefix + " ".repeat(start_col_0 - cs.len())
@@ -186,9 +193,21 @@ fn build_caret_width(src_line: String, start_col_0: Int, end_col_0: Int) -> Int 
   if end_col_0 <= start_col_0 || start_col_0 >= cs.len() { return 1 }
   let hi = end_col_0.min(cs.len())
   let mut w = 0
+  let mut seg = ""
   for i in start_col_0..<hi {
     let c = cs[i]
-    w += if c == '\t' { 1 } else { text.display_width(c.to_string()).max(1) }
+    if c == '\t' {
+      if !seg.is_empty() {
+        w += text.display_width(seg)
+        seg = ""
+      }
+      w += 1
+    } else {
+      seg = seg + c.to_string()
+    }
+  }
+  if !seg.is_empty() {
+    w += text.display_width(seg)
   }
   w.max(1)
 }

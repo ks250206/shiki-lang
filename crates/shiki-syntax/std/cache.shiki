@@ -240,7 +240,15 @@ fn split_header_list(header: String) -> Result[Array[String], String] {
 
 // RFC 9111 §1.2.2 delta-seconds: all-digit strings larger than 2^31 saturate to 2^31.
 fn parse_delta_seconds(raw: String, name: String) -> Result[Int, String] {
-  let s = raw.trim().replace("\"", "")
+  let trimmed = raw.trim()
+  let s = if trimmed.starts_with("\"") || trimmed.ends_with("\"") {
+    if trimmed.len() < 2 || !trimmed.starts_with("\"") || !trimmed.ends_with("\"") {
+      return Err("invalid " + name + " directive")
+    }
+    trimmed.substring(1, trimmed.len() - 1).unwrap_or("")
+  } else {
+    trimmed
+  }
   if s.is_empty() { return Err("invalid " + name + " directive") }
   for c in s.chars().collect() {
     if !(c >= '0' && c <= '9') { return Err("invalid " + name + " directive") }
@@ -331,23 +339,31 @@ pub fn etag(body: String, weak: Bool) -> Result[String, String] {
   if weak { Ok("W/\"" + short + "\"") } else { Ok("\"" + short + "\"") }
 }
 
-fn strip_weak(tag: String) -> String {
-  let t = tag.trim()
-  if t.starts_with("W/") { return t.substring(2, t.len()).unwrap_or("") }
-  t
+fn unquote_etag(tag: String) -> Option[String] {
+  let mut t = tag.trim()
+  if t.starts_with("W/") { t = t.substring(2, t.len()).unwrap_or("") }
+  if t.len() < 2 || !t.starts_with("\"") || !t.ends_with("\"") { return None }
+  let inner = t.substring(1, t.len() - 1).unwrap_or("")
+  if inner.contains("\"") { return None }
+  Some(inner)
 }
 
 // Weak ETag comparison for HTTP If-None-Match headers (quote-aware comma list or "*").
 pub fn etag_matches(if_none_match: String, current_etag: String) -> Bool {
   let raw = if_none_match.trim()
-  let target = strip_weak(current_etag)
-  if raw.is_empty() || target.is_empty() { return false }
+  let target = match unquote_etag(current_etag) {
+    Some(t) => t,
+    None => return false,
+  }
+  if raw.is_empty() { return false }
   if raw == "*" { return true }
   match split_header_list(raw) {
     Ok(parts) => {
       for part in parts {
-        let candidate = strip_weak(part)
-        if !candidate.is_empty() && candidate == target { return true }
+        match unquote_etag(part) {
+          Some(candidate) if candidate == target => return true,
+          _ => (),
+        }
       }
       false
     }

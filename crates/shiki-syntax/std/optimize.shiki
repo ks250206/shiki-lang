@@ -250,11 +250,14 @@ pub fn bfgs(f: fn(Array[F64]) -> F64, x0: Array[F64], opts: MinimizeOptions) -> 
     let mut x_next = vec_add_scaled(x, p, alpha)
     let mut f_next = f(x_next)
     let mut ls = 0
-    while f_next > fx + 1e-4 * alpha * slope && ls < 40 {
+    while (!f_next.is_finite() || f_next > fx + 1e-4 * alpha * slope) && ls < 40 {
       alpha = alpha * 0.5
       x_next = vec_add_scaled(x, p, alpha)
       f_next = f(x_next)
       ls += 1
+    }
+    if !f_next.is_finite() {
+      return Err("non-finite objective value in line search")
     }
     let (_, g_next) = x_next.value_and_grad(f)?
     for i in 0..<n {

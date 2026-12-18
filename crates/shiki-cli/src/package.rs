@@ -483,6 +483,7 @@ pub fn edit(
     alias: &str,
     add: Option<&Path>,
     version: Option<&str>,
+    package_name: Option<&str>,
     options: &Options,
 ) -> Result<()> {
     let root = locate()?;
@@ -497,7 +498,17 @@ pub fn edit(
     }
     let mut doc = read_manifest(&root)?;
     if !valid_alias(alias) {
-        return Err(error(&file, "invalid import alias"));
+        let msg = if (add.is_some() || version.is_some()) && alias.contains('-') {
+            format!("invalid import alias; use an identifier alias with --package {alias}")
+        } else {
+            "invalid import alias".to_owned()
+        };
+        return Err(error(&file, msg));
+    }
+    if let Some(pkg) = package_name
+        && !valid_name(pkg)
+    {
+        return Err(error(&file, "invalid package name"));
     }
     let deps = doc
         .entry("dependencies")
@@ -509,7 +520,14 @@ pub fn edit(
     }
     let mut added_local: Option<(PathBuf, String)> = None;
     if let Some(req) = version {
-        deps.insert(alias, value(req));
+        if let Some(pkg) = package_name {
+            let mut dep = InlineTable::new();
+            dep.insert("package", pkg.into());
+            dep.insert("version", req.into());
+            deps.insert(alias, value(dep));
+        } else {
+            deps.insert(alias, value(req));
+        }
     } else if let Some(dir) = add {
         let dir = dir.canonicalize().map_err(|e| error(dir, e))?;
         let relative = pathdiff::diff_paths(&dir, &root).unwrap_or_else(|| dir.clone());
@@ -527,7 +545,7 @@ pub fn edit(
     // Validate first, then atomically replace the manifest without reformatting unrelated entries.
     graph::validate_edit(&root, &doc)?;
     if let Some(req) = version {
-        graph::check_registry(&root, alias, req, options)?;
+        graph::check_registry(&root, package_name.unwrap_or(alias), req, options)?;
     }
     // An existing lock follows the manifest, so the next plain command does
     // not fail with a stale lock.

@@ -91,6 +91,9 @@ fn visit(
             let mut inner = false;
             let mut tags = vec![];
             let kind = if let Some((mut fields, checked_record)) = checked.binding_record(ty) {
+                if checked.record_has_private_fields(ty) {
+                    return Err(f.invalid(format!("boundary record {name} has private fields")));
+                }
                 checked_ctor = checked_record;
                 for (key, t) in &mut fields {
                     if key == "@inner" {

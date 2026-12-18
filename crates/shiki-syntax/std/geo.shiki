@@ -391,11 +391,17 @@ fn merc_forward(el: Ellipsoid, spherical: Bool, lat: F64, lon: F64) -> Result[Pr
 }
 
 fn merc_inverse(el: Ellipsoid, spherical: Bool, x: F64, y: F64) -> Result[LatLon, String] {
+  if !x.is_finite() || !y.is_finite() {
+    return Err("projected coordinates must be finite")
+  }
   let lon = lon_wrap(deg(x / el.a))
   if spherical {
     return LatLon.try_from(deg(F64.PI / 2.0 - 2.0 * (-y / el.a).exp().atan()), lon)
   }
   let taup = (y / el.a).sinh()
+  if !taup.is_finite() {
+    return LatLon.try_from(if y > 0.0 { 90.0 } else { -90.0 }, lon)
+  }
   LatLon.try_from(deg(geodetic_tau(taup, ecc(el)).atan()), lon)
 }
 
@@ -408,19 +414,25 @@ fn lcc_t(phi: F64, e: F64) -> F64 {
   (F64.PI / 4.0 - phi / 2.0).tan() / ((1.0 - s) / (1.0 + s)).pow(e / 2.0)
 }
 
-fn lcc_constants(el: Ellipsoid, p: ConicParams) -> (F64, F64, F64) {
+fn lcc_constants(el: Ellipsoid, p: ConicParams) -> Result[(F64, F64, F64), String] {
   let e = ecc(el)
   let (p1, p2) = (rad(p.lat1), rad(p.lat2))
   let n = if p.lat1 == p.lat2 { p1.sin() } else {
     (lcc_m(p1, e).ln() - lcc_m(p2, e).ln()) / (lcc_t(p1, e).ln() - lcc_t(p2, e).ln())
   }
+  if !n.is_finite() || n.abs() < 1e-12 {
+    return Err("degenerate Lambert conic parameters: standard parallels cannot be symmetric about the equator")
+  }
   let big_f = lcc_m(p1, e) / (n * lcc_t(p1, e).pow(n))
   let r0 = el.a * big_f * lcc_t(rad(p.lat0), e).pow(n)
-  (n, big_f, r0)
+  if !big_f.is_finite() || !r0.is_finite() {
+    return Err("degenerate Lambert conic parameters")
+  }
+  Ok((n, big_f, r0))
 }
 
 fn lcc_forward(el: Ellipsoid, p: ConicParams, lat: F64, lon: F64) -> Result[Projected, String] {
-  let (n, big_f, r0) = lcc_constants(el, p)
+  let (n, big_f, r0) = lcc_constants(el, p)?
   if lat.abs() == 90.0 && (lat > 0.0) != (n > 0.0) { return Err("Lambert conic is undefined at the opposite pole") }
   // The pole on the cone's own side is its apex.
   let r = if lat.abs() == 90.0 { 0.0 } else { el.a * big_f * lcc_t(rad(lat), ecc(el)).pow(n) }
@@ -429,7 +441,7 @@ fn lcc_forward(el: Ellipsoid, p: ConicParams, lat: F64, lon: F64) -> Result[Proj
 }
 
 fn lcc_inverse(el: Ellipsoid, p: ConicParams, x: F64, y: F64) -> Result[LatLon, String] {
-  let (n, big_f, r0) = lcc_constants(el, p)
+  let (n, big_f, r0) = lcc_constants(el, p)?
   let e = ecc(el)
   let dx = x - p.false_easting
   let dy = r0 - (y - p.false_northing)
@@ -455,26 +467,32 @@ fn albers_q(phi: F64, e: F64) -> F64 {
   (1.0 - e * e) * (s / (1.0 - e * e * s * s) - 1.0 / (2.0 * e) * ((1.0 - e * s) / (1.0 + e * s)).ln())
 }
 
-fn albers_constants(el: Ellipsoid, p: ConicParams) -> (F64, F64, F64) {
+fn albers_constants(el: Ellipsoid, p: ConicParams) -> Result[(F64, F64, F64), String] {
   let e = ecc(el)
   let (p1, p2) = (rad(p.lat1), rad(p.lat2))
   let (m1, m2) = (lcc_m(p1, e), lcc_m(p2, e))
   let (q1, q2) = (albers_q(p1, e), albers_q(p2, e))
   let n = if p.lat1 == p.lat2 { p1.sin() } else { (m1 * m1 - m2 * m2) / (q2 - q1) }
+  if !n.is_finite() || n.abs() < 1e-12 {
+    return Err("degenerate Albers parameters: standard parallels cannot be symmetric about the equator")
+  }
   let c = m1 * m1 + n * q1
   let rho0 = el.a * (c - n * albers_q(rad(p.lat0), e)).sqrt() / n
-  (n, c, rho0)
+  if !c.is_finite() || !rho0.is_finite() {
+    return Err("degenerate Albers parameters")
+  }
+  Ok((n, c, rho0))
 }
 
 fn albers_forward(el: Ellipsoid, p: ConicParams, lat: F64, lon: F64) -> Result[Projected, String] {
-  let (n, c, rho0) = albers_constants(el, p)
+  let (n, c, rho0) = albers_constants(el, p)?
   let rho = el.a * (c - n * albers_q(rad(lat), ecc(el))).sqrt() / n
   let theta = n * rad(lon_wrap(lon - p.lon0))
   Ok(Projected { easting: p.false_easting + rho * theta.sin(), northing: p.false_northing + rho0 - rho * theta.cos() })
 }
 
 fn albers_inverse(el: Ellipsoid, p: ConicParams, x: F64, y: F64) -> Result[LatLon, String] {
-  let (n, c, rho0) = albers_constants(el, p)
+  let (n, c, rho0) = albers_constants(el, p)?
   let e = ecc(el)
   let dx = x - p.false_easting
   let dy = rho0 - (y - p.false_northing)

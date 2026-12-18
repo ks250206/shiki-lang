@@ -832,6 +832,24 @@ impl crate::Checked<'_> {
         let checked = self.globals.has_invariant_ctor(name);
         Some((fields, checked))
     }
+
+    /// Whether `ty` is a struct declaring any non-public named field.
+    /// Newtypes use a single synthetic `@inner` field and follow their own
+    /// type visibility instead (#423).
+    pub fn record_has_private_fields(&self, ty: &Ty) -> bool {
+        let Ty::Named(name, _) = ty else {
+            return false;
+        };
+        self.program
+            .structs
+            .iter()
+            .find(|d| &d.name.text == name)
+            .is_some_and(|decl| {
+                decl.fields
+                    .iter()
+                    .any(|(f, _)| !f.public && f.text != "@inner")
+            })
+    }
 }
 
 /// A JavaScript string literal.

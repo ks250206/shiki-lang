@@ -7,7 +7,7 @@ import std.random
 pub struct Uncertain {
   pub value: F64,
   pub sigma: F64,
-  invariant sigma >= 0.0
+  invariant value.is_finite() && sigma.is_finite() && sigma >= 0.0
 }
 
 pub fn new(value: F64, sigma: F64) -> Result[Uncertain, String] {
@@ -43,18 +43,30 @@ impl Uncertain {
   }
 
   pub fn interval(self: Self, coverage_k: F64) -> Result[(F64, F64), String] {
-    if coverage_k < 0.0 { return Err("coverage factor must be non-negative") }
+    if !coverage_k.is_finite() || coverage_k < 0.0 {
+      return Err("coverage factor must be finite and non-negative")
+    }
     let half = coverage_k * self.sigma
-    Ok((self.value - half, self.value + half))
+    let lo = self.value - half
+    let hi = self.value + half
+    if !lo.is_finite() || !hi.is_finite() {
+      return Err("interval overflow")
+    }
+    Ok((lo, hi))
   }
 
   pub fn z_score(self: Self, reference: F64) -> Result[F64, String] {
+    if !reference.is_finite() { return Err("reference must be finite") }
     if self.sigma == 0.0 { return Err("z_score undefined for zero uncertainty") }
-    Ok((self.value - reference) / self.sigma)
+    let z = (self.value - reference) / self.sigma
+    if !z.is_finite() { return Err("z_score overflow") }
+    Ok(z)
   }
 
   pub fn is_compatible(self: Self, other: Self, coverage_k: F64) -> Result[Bool, String] {
-    if coverage_k < 0.0 { return Err("coverage factor must be non-negative") }
+    if !coverage_k.is_finite() || coverage_k < 0.0 {
+      return Err("coverage factor must be finite and non-negative")
+    }
     let combined = self.sigma.hypot(other.sigma)
     Ok((self.value - other.value).abs() <= coverage_k * combined)
   }
@@ -92,15 +104,23 @@ impl Uncertain {
   }
 
   pub fn pow(self: Self, exponent: F64) -> Result[Self, String] {
+    if !exponent.is_finite() { return Err("exponent must be finite") }
     if self.value < 0.0 && exponent.floor() != exponent {
       return Err("fractional power of negative value")
     }
     if self.value == 0.0 && exponent <= 0.0 {
       return Err("zero to non-positive power")
     }
+    if self.value == 0.0 && exponent < 1.0 && self.sigma > 0.0 {
+      return Err("derivative of pow is singular at zero")
+    }
     let val = self.value.pow(exponent)
-    let deriv = if exponent == 0.0 { 0.0 } else { exponent * self.value.pow(exponent - 1.0) }
-    Uncertain.try_from(val, (deriv * self.sigma).abs())
+    let sigma = if exponent == 0.0 || self.sigma == 0.0 {
+      0.0
+    } else {
+      (exponent * self.value.pow(exponent - 1.0) * self.sigma).abs()
+    }
+    Uncertain.try_from(val, sigma)
   }
 
   pub fn sqrt(self: Self) -> Result[Self, String] {
@@ -138,7 +158,9 @@ impl Uncertain {
 }
 
 fn check_rho(rho: F64) -> Result[F64, String] {
-  if rho < -1.0 || rho > 1.0 { return Err("correlation coefficient must be in -1..=1") }
+  if !rho.is_finite() || rho < -1.0 || rho > 1.0 {
+    return Err("correlation coefficient must be in -1..=1")
+  }
   Ok(rho)
 }
 
@@ -174,15 +196,22 @@ pub fn div_correlated(a: Uncertain, b: Uncertain, rho: F64) -> Result[Uncertain,
 // Inverse-variance weighted mean for independent measurements.
 pub fn weighted_mean(items: Array[Uncertain]) -> Result[Uncertain, String] {
   if items.is_empty() { return Err("expected nonempty measurements") }
+  let mut min_sigma = items[0].sigma
+  for item in items {
+    if !item.sigma.is_finite() || item.sigma <= 0.0 {
+      return Err("weighted_mean requires positive uncertainties")
+    }
+    if item.sigma < min_sigma { min_sigma = item.sigma }
+  }
   let mut w_sum = 0.0
   let mut wx_sum = 0.0
   for item in items {
-    if item.sigma <= 0.0 { return Err("weighted_mean requires positive uncertainties") }
-    let w = 1.0 / (item.sigma * item.sigma)
+    let r = min_sigma / item.sigma
+    let w = r * r
     w_sum += w
     wx_sum += w * item.value
   }
-  Uncertain.try_from(wx_sum / w_sum, (1.0 / w_sum).sqrt())
+  Uncertain.try_from(wx_sum / w_sum, min_sigma / w_sum.sqrt())
 }
 
 // First-order independent error propagation using automatic differentiation.

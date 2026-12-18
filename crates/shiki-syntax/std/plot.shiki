@@ -222,11 +222,15 @@ fn display(v: F64, digits: Int, log: Bool) -> String {
 
 // An axis runs from low on the left (or bottom) to high. A low above high
 // reverses the axis, as for XPS binding energies.
-fn valid(a: Axis, log: Bool) -> Bool {
+fn valid_axis(a: Axis, log: Bool, max_label: Int) -> Bool {
   if log && (a.low <= 0.0 || a.high <= 0.0 || a.high.ln() == a.low.ln()) {
     return false
   }
-  a.label.len() <= 80 && a.low.is_finite() && a.high.is_finite() && a.low != a.high && (a.high - a.low).is_finite() && a.intervals >= 1 && a.intervals <= 12
+  a.label.len() <= max_label && a.low.is_finite() && a.high.is_finite() && a.low != a.high && (a.high - a.low).is_finite() && a.intervals >= 1 && a.intervals <= 12
+}
+
+fn valid(a: Axis, log: Bool) -> Bool {
+  valid_axis(a, log, 80)
 }
 
 fn least(a: Axis) -> F64 { a.low.min(a.high) }
@@ -267,7 +271,8 @@ fn ticks(a: Axis, vertical: Bool, log: Bool) -> String {
 }
 
 fn render(p: Panel, index: Int, offset: Int) -> Result[String, String] {
-  if !valid(p.x, p.log_x) || !valid(p.y, p.log_y) || p.series.len() < 1 || p.series.len() > 12 {
+  // Base label (<= 80) + " (" + unit (<= 80) + ")" can reach 163 bytes (#382).
+  if !valid_axis(p.x, p.log_x, 163) || !valid_axis(p.y, p.log_y, 163) || p.series.len() < 1 || p.series.len() > 12 {
     return Err("expected valid axes and one to twelve series")
   }
   let palette = ["#137578", "#c64a23", "#25364b", "#884599", "#8b6606", "#3266b1", "#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#000000"]
