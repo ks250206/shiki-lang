@@ -304,6 +304,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     let oom = body.b.create_block();
     body.b.ins().brif(local, blocks[0], &[], oom, &[]);
     body.b.switch_to_block(oom);
+    let trap = body.number(30);
+    body.helper("shiki_rt_value", &[ctx, local, spec, trap]);
     if !wrapper {
         let leave = body.m.declare_func_in_func(body.rt.leave, body.b.func);
         body.b.ins().call(leave, &[ctx, previous]);

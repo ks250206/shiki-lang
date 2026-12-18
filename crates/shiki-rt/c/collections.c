@@ -1,8 +1,9 @@
 Frame *shiki_rt_frame(Frame *parent, const Site *call, Counts *counts,
                       const Site *params) {
-  size_t n = (size_t)params->imm;
-  if (n > (SIZE_MAX - sizeof(Frame)) / sizeof(Slot))
+  if (params->imm < 0 ||
+      (uint64_t)params->imm > (SIZE_MAX - sizeof(Frame)) / sizeof(Slot))
     return NULL;
+  size_t n = (size_t)params->imm;
   Frame *f = calloc(1, sizeof(Frame) + n * sizeof(Slot));
   if (!f)
     return NULL;
@@ -61,6 +62,8 @@ int64_t shiki_rt_word(Frame *f, U id, U method) {
 }
 
 U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
+  if (!f)
+    return report(ctx, s, 7, "allocation failed");
   Slot *r = f->slots, *out = &r[s->dst];
   const char *data = (const char *)(s->ids + s->n);
   Slot zero = {0}, a = s->n ? r[s->ids[0]] : zero,

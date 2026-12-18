@@ -1,6 +1,10 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    if std::env::var("CARGO_CFG_TARGET_FAMILY").as_deref() != Ok("wasm") {
+    let is_wasm = std::env::var("CARGO_CFG_TARGET_FAMILY")
+        .unwrap_or_default()
+        .split(',')
+        .any(|f| f == "wasm");
+    if !is_wasm {
         let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("values.c");
         std::fs::write(&path, shiki_rt::jit_source()).unwrap();
         cc::Build::new()

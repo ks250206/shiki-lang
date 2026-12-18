@@ -1564,7 +1564,7 @@ fn overflow(span: Span) -> Diagnostic {
 /// levels (ADR 0153); the browser build keeps the smaller limit its fixed
 /// WebAssembly stack allows.
 #[cfg(not(target_family = "wasm"))]
-pub const VALUE_DEPTH_LIMIT: usize = shiki_rt::memory::VALUE_DEPTH_LIMIT;
+pub const VALUE_DEPTH_LIMIT: usize = 100_000;
 #[cfg(target_os = "wasi")]
 pub const VALUE_DEPTH_LIMIT: usize = 10_000;
 #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
