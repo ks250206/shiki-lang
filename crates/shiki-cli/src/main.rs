@@ -2114,14 +2114,18 @@ fn shiki_files(dir: &Path) -> Vec<PathBuf> {
 /// or shared like one written directly.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn output_file(dir: &Path, mode: u32) -> io::Result<tempfile::NamedTempFile> {
-    let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::PermissionsExt;
+        let mut builder = tempfile::Builder::new();
         builder.permissions(fs::Permissions::from_mode(mode));
-    }
+        builder
+    };
     #[cfg(not(unix))]
-    let _ = mode;
+    let builder = {
+        let _ = mode;
+        tempfile::Builder::new()
+    };
     builder.tempfile_in(dir)
 }
 

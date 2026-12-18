@@ -468,6 +468,14 @@ extern "C" fn shiki_jit_write(ctx: &mut RtContext, bytes: *const u8, len: usize)
     }
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn shiki_jit_write_err(bytes: *const u8, len: usize) {
+    use std::io::Write;
+    // SAFETY: as for `shiki_jit_write`.
+    let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
+    let _ = std::io::stderr().lock().write_all(bytes);
+}
+
 unsafe extern "C" {
     fn shiki_rt_frame(
         ctx: *mut RtContext,

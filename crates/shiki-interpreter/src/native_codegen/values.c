@@ -146,11 +146,18 @@ typedef struct {
 } Sink;
 #ifdef SHIKI_JIT
 extern void shiki_jit_write(Context *, const void *, size_t);
+extern void shiki_jit_write_err(const void *, size_t);
 #endif
 static void write_bytes(Sink *sink, const void *p, size_t len) {
 #ifdef SHIKI_JIT
   if (sink->stream == stdout) {
     shiki_jit_write(sink->ctx, p, len);
+    return;
+  }
+  // Rust's stderr, like its stdout, writes raw bytes: the CRT's text-mode
+  // stream would turn "\n" into "\r\n" on Windows.
+  if (sink->stream == stderr) {
+    shiki_jit_write_err(p, len);
     return;
   }
 #endif
