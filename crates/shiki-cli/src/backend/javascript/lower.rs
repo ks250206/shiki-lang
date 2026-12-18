@@ -560,9 +560,9 @@ impl Shapes<'_> {
         }
     }
 
-    fn has_char(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
+    fn has_shape(&self, ty: &Ty, seen: &mut HashSet<String>) -> bool {
         match ty {
-            Ty::Char => true,
+            Ty::Char | Ty::Narrow(_) => true,
             Ty::Param(p) => self.generic.contains(p),
             Ty::Array(t)
             | Ty::Sized(t, _)
@@ -571,15 +571,15 @@ impl Shapes<'_> {
             | Ty::Set(t)
             | Ty::Soa(t)
             | Ty::Option(t)
-            | Ty::EnumMap(_, t) => self.has_char(t, seen),
-            Ty::Map(k, v) | Ty::Result(k, v) => self.has_char(k, seen) || self.has_char(v, seen),
-            Ty::Named(n, args) if n == TUPLE => args.iter().any(|t| self.has_char(t, seen)),
+            | Ty::EnumMap(_, t) => self.has_shape(t, seen),
+            Ty::Map(k, v) | Ty::Result(k, v) => self.has_shape(k, seen) || self.has_shape(v, seen),
+            Ty::Named(n, args) if n == TUPLE => args.iter().any(|t| self.has_shape(t, seen)),
             Ty::Named(..) => {
                 let key = ty.to_string();
                 if !seen.insert(key.clone()) {
                     return false;
                 }
-                let found = self.parts(ty).iter().any(|t| self.has_char(t, seen));
+                let found = self.parts(ty).iter().any(|t| self.has_shape(t, seen));
                 seen.remove(&key);
                 found
             }
@@ -588,7 +588,7 @@ impl Shapes<'_> {
     }
 
     fn build(&mut self, ty: &Ty) -> String {
-        if !self.has_char(ty, &mut HashSet::new()) {
+        if !self.has_shape(ty, &mut HashSet::new()) {
             return "0".into();
         }
         let list = |shapes: &mut Self, tys: &[Ty]| {
@@ -599,6 +599,7 @@ impl Shapes<'_> {
         };
         match ty {
             Ty::Char => "\"c\"".into(),
+            Ty::Narrow(dt) => format!("\"{dt:?}\""),
             Ty::Param(p) => format!("($shapes?.[{}] ?? 0)", quote(p)),
             Ty::Array(t)
             | Ty::Sized(t, _)
@@ -2195,12 +2196,10 @@ impl Lower<'_> {
                     None => String::new(),
                 };
                 let (op, at) = (quote(op), site(e.span));
-                let (shown_left, shown_right) =
-                    (self.shown(l, left.clone()), self.shown(r, right.clone()));
                 self.module.line(
                     e.span,
                     format!(
-                        "if (!binary({left}, {op}, {right}, {bits}, {at})) fail({at}, 'SHK-R003', assertion({op}, {shown_left}, {shown_right}{shape}));"
+                        "if (!binary({left}, {op}, {right}, {bits}, {at})) fail({at}, 'SHK-R003', assertion({op}, {left}, {right}{shape}));"
                     ),
                 );
             }
@@ -2231,7 +2230,7 @@ impl Lower<'_> {
             ids: HashMap::new(),
             generic: &self.generic,
         };
-        if matches!(ty, Ty::Char) || !shapes.has_char(ty, &mut HashSet::new()) {
+        if matches!(ty, Ty::Char) || !shapes.has_shape(ty, &mut HashSet::new()) {
             return None;
         }
         let root = shapes.build(ty);
@@ -2307,7 +2306,7 @@ impl Lower<'_> {
         let mut entries = vec![];
         for name in &names {
             if let Some(ty) = bound.get(name)
-                && shapes.has_char(ty, &mut HashSet::new())
+                && shapes.has_shape(ty, &mut HashSet::new())
             {
                 let shape = shapes.build(ty);
                 entries.push(format!("{}: {shape}", quote(name)));
@@ -2737,15 +2736,6 @@ impl Lower<'_> {
         })
     }
 
-    /// `code` with its narrow floats in shortest form for display (see
-    /// `shown` in science.mjs), when the type of `e` holds any.
-    fn shown(&self, e: &Expr, code: String) -> String {
-        match self.checked.type_at(e.span).and_then(narrow_shape) {
-            Some(shape) => format!("shown({code}, {shape})"),
-            None => code,
-        }
-    }
-
     /// Arguments of println, format and the like, shown as displayed. A
     /// narrow float field of `format` keeps its exact value for `{:.2}`.
     fn shown_args(&mut self, args: &[Expr], format: bool) -> Fallible<String> {
@@ -2753,8 +2743,9 @@ impl Lower<'_> {
         for (i, arg) in args.iter().enumerate() {
             let code = self.expr(arg)?;
             let ty = self.checked.type_at(arg.span);
-            // A format value that holds a Char keeps its shape, so `{}` and
-            // `{:?}` tell 'a' from "a" (ADR 0123).
+            // A format value that holds a Char or narrow float keeps its shape,
+            // so `{}` and `{:?}` tell 'a' from "a" and format F32/F16/BF16 in
+            // shortest form (ADR 0123, #418).
             let shape = match ty {
                 _ if !format || i == 0 || self.checked.rewrite(arg).is_some() => None,
                 Some(Ty::Char) => Some("'c'".to_string()),
@@ -2763,10 +2754,8 @@ impl Lower<'_> {
             out.push(match ty {
                 Some(Ty::Narrow(dt)) if format => format!("{{ narrow: {code}, dtype: '{dt:?}' }}"),
                 _ => match shape {
-                    Some(shape) => {
-                        format!("{{ shaped: {}, shape: {shape} }}", self.shown(arg, code))
-                    }
-                    None => self.shown(arg, code),
+                    Some(shape) => format!("{{ shaped: {code}, shape: {shape} }}"),
+                    None => code,
                 },
             });
         }
@@ -2847,11 +2836,6 @@ impl Lower<'_> {
             self.unshared(base, args)?
         } else {
             self.expr(base)?
-        };
-        let v = if name.text == "to_string" {
-            self.shown(base, v)
-        } else {
-            v
         };
         let args = self.args(args)?;
         let op = name.text.as_str();
@@ -4210,31 +4194,6 @@ impl Lower<'_> {
         }
         self.current_loop = saved;
         result.map(|_| ())
-    }
-}
-
-/// Where a value of this type holds narrow floats, for `shown`: `'F32'`,
-/// `['a', d]` for each element, `['v', d]` for each variant field,
-/// `['r', ok, err]` and `['t', [d, ...]]`. None when it holds none.
-fn narrow_shape(ty: &Ty) -> Option<String> {
-    let or_null = |d: Option<String>| d.unwrap_or_else(|| "null".into());
-    match ty {
-        Ty::Narrow(dt) => Some(format!("'{dt:?}'")),
-        Ty::Array(t) | Ty::Sized(t, _) => narrow_shape(t).map(|d| format!("['a', {d}]")),
-        Ty::Option(t) => narrow_shape(t).map(|d| format!("['v', {d}]")),
-        Ty::Result(ok, err) => {
-            let (ok, err) = (narrow_shape(ok), narrow_shape(err));
-            (ok.is_some() || err.is_some())
-                .then(|| format!("['r', {}, {}]", or_null(ok), or_null(err)))
-        }
-        Ty::Named(n, items) if n == TUPLE => {
-            let items: Vec<_> = items.iter().map(narrow_shape).collect();
-            items.iter().any(Option::is_some).then(|| {
-                let items: Vec<_> = items.into_iter().map(or_null).collect();
-                format!("['t', [{}]]", items.join(", "))
-            })
-        }
-        _ => None,
     }
 }
 

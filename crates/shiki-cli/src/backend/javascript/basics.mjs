@@ -134,10 +134,12 @@ function formatField(value, spec, args = []) {
     if (precision !== undefined || plus || alternate || zero) return null;
     s = value?.shaped !== undefined ? nested(value.shaped, value.shape)
       : nested(value?.narrow !== undefined ? shown(value.narrow, value.dtype) : value);
-  } else if (value?.shaped !== undefined) {
+  } else if (value?.shaped !== undefined
+    && !(typeof value.shaped === "number" && typeof value.shape === "string" && value.shape !== "c")) {
     if (precision !== undefined || plus || alternate || zero || group || mode) return null;
     s = display(value.shaped, value.shape);
   } else {
+    if (value?.shaped !== undefined) value = { narrow: value.shaped, dtype: value.shape };
     // A narrow float shows its shortest form; precision uses its exact value.
     if (value?.narrow !== undefined)
       value = precision !== undefined || mode ? value.narrow : shown(value.narrow, value.dtype);

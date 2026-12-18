@@ -1212,7 +1212,7 @@ function showValue(out, value, shape) {
   if (typeof value === "function") return out.push("<function>");
   if (value instanceof ShikiCell) return out.push("<Cell>");
   if (value.handle !== undefined) return out.push("<" + value.handle + ">");
-  if (typeof value === "number") return out.push(numberText(value));
+  if (typeof value === "number") return out.push(numberText(typeof shape === "string" && shape !== "c" ? dtypeShortest(shape, value) : value));
   if (typeof value !== "object") return out.push(String(value));
   if (Array.isArray(value)) {
     out.push("[");

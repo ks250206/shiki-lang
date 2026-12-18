@@ -1502,7 +1502,7 @@ fn tie_codecs(
     type Cells = HashMap<String, std::sync::Arc<std::sync::OnceLock<Shape>>>;
     fn share(shape: &mut Shape, cells: &Cells) {
         match shape {
-            Shape::Ref(r) => r.share(&cells[&r.name]),
+            Shape::Ref(r) => r.share_weak(&cells[&r.name]),
             Shape::Maybe(t) | Shape::Array(t) | Shape::Map(t) | Shape::EnumMap(_, _, t) => {
                 share(t, cells);
             }
@@ -1529,10 +1529,9 @@ fn tie_codecs(
     let mut out = HashMap::new();
     for (name, mut shape) in named {
         share(&mut shape, &cells);
-        let mut reference = ShapeRef::new(&name);
-        reference.share(&cells[&name]);
-        let _ = reference.cell().set(shape);
-        out.insert(name, reference);
+        let cell = std::sync::Arc::clone(&cells[&name]);
+        let _ = cell.set(shape);
+        out.insert(name.clone(), ShapeRef::strong(&name, cell));
     }
     out
 }
@@ -2652,14 +2651,215 @@ impl Checker<'_> {
             .unwrap_or_default()
     }
 
+    /// True when `target` names an async host operation that must be called
+    /// with `await` (or inside `Task.*`) rather than as a synchronous function (#277).
+    fn is_async_host_op(target: &str) -> bool {
+        if effects::substitutions(target).is_some()
+            && !matches!(target, "Console.capture" | "Console.handle")
+        {
+            return true;
+        }
+        matches!(
+            target,
+            "Ai.cancel"
+                | "Ai.chat"
+                | "Ai.embed"
+                | "Ai.embed_batch"
+                | "Ai.generate"
+                | "Ai.generate_int"
+                | "Ai.next"
+                | "Ai.rerank"
+                | "Ai.stream"
+                | "Ai.tool"
+                | "Atomic.compare_exchange"
+                | "Atomic.fetch_add"
+                | "Atomic.load"
+                | "Atomic.new"
+                | "Atomic.store"
+                | "C.abs"
+                | "Channel.close"
+                | "Channel.new"
+                | "Channel.recv"
+                | "Channel.select"
+                | "Channel.send"
+                | "Cli.args"
+                | "Cli.color"
+                | "Cli.exit"
+                | "Cli.is_terminal"
+                | "Cli.parse"
+                | "Cli.progress"
+                | "Cli.read_line"
+                | "Cli.stderr"
+                | "Cli.stdin"
+                | "Clock.monotonic_nanos"
+                | "Clock.now_millis"
+                | "Db.begin"
+                | "Db.commit"
+                | "Db.execute"
+                | "Db.execute_in"
+                | "Db.query"
+                | "Db.query_in"
+                | "Db.rollback"
+                | "Dns.resolve"
+                | "Env.get"
+                | "Env.list"
+                | "EventStore.append"
+                | "EventStore.get"
+                | "EventStore.keys"
+                | "EventStore.load"
+                | "EventStore.put"
+                | "EventStore.read"
+                | "EventStore.remove"
+                | "EventStore.save"
+                | "EventStore.subscribe"
+                | "Fs.append_text"
+                | "Fs.append_writer"
+                | "Fs.close"
+                | "Fs.close_records"
+                | "Fs.create_dir"
+                | "Fs.create_temp_dir"
+                | "Fs.create_temp_file"
+                | "Fs.create_writer"
+                | "Fs.csv"
+                | "Fs.exists"
+                | "Fs.lines"
+                | "Fs.list"
+                | "Fs.metadata"
+                | "Fs.next"
+                | "Fs.next_record"
+                | "Fs.open_reader"
+                | "Fs.read_bytes"
+                | "Fs.read_text"
+                | "Fs.remove"
+                | "Fs.remove_temp"
+                | "Fs.rename"
+                | "Fs.replace_bytes"
+                | "Fs.replace_text"
+                | "Fs.write_bytes"
+                | "Fs.write_text"
+                | "Gc.alloc"
+                | "Gc.child"
+                | "Gc.collect"
+                | "Gc.get"
+                | "Gc.heap"
+                | "Gc.id"
+                | "Gc.link"
+                | "Gc.stats"
+                | "Gc.unlink"
+                | "Gc.upgrade"
+                | "Gc.weak"
+                | "Http.accept"
+                | "Http.close"
+                | "Http.connect"
+                | "Http.disconnect"
+                | "Http.drain"
+                | "Http.get"
+                | "Http.listen"
+                | "Http.protocol"
+                | "Http.request"
+                | "Http.respond"
+                | "Http.send"
+                | "Http.serve_once"
+                | "Http.shutdown"
+                | "Http.while_open"
+                | "Http.worker_limit"
+                | "Http2.connect"
+                | "Http3.request"
+                | "Https.connect"
+                | "Https.get"
+                | "Https.listen"
+                | "Https.request"
+                | "Io.buffer"
+                | "Io.close"
+                | "Io.contents"
+                | "Io.flush"
+                | "Io.read"
+                | "Io.read_line"
+                | "Io.read_until"
+                | "Io.stderr"
+                | "Io.stdin"
+                | "Io.stdout"
+                | "Io.write"
+                | "Mutex.new"
+                | "Mutex.with"
+                | "Process.run"
+                | "Process.spawn"
+                | "Random.bytes"
+                | "Rpc.call"
+                | "Rpc.call_int"
+                | "Rpc.call_json"
+                | "Semaphore.new"
+                | "Semaphore.with"
+                | "Serial.close"
+                | "Serial.open"
+                | "Serial.open_with"
+                | "Serial.read"
+                | "Serial.write"
+                | "Signal.listen"
+                | "Signal.next"
+                | "Smtp.send"
+                | "Sql.query"
+                | "Sql.query_int"
+                | "Sql.query_params"
+                | "Sql.transaction"
+                | "Sql.transaction_params"
+                | "Sys.cwd"
+                | "Sys.home_dir"
+                | "Sys.hostname"
+                | "Sys.pid"
+                | "Sys.platform"
+                | "Sys.temp_dir"
+                | "Task.all"
+                | "Task.join"
+                | "Task.select"
+                | "Task.sleep"
+                | "Task.timeout"
+                | "Task.zip"
+                | "Tcp.chunks"
+                | "Tcp.close"
+                | "Tcp.connect"
+                | "Tcp.connect_tls"
+                | "Tcp.exchange"
+                | "Tcp.next"
+                | "Tcp.read"
+                | "Tcp.recv"
+                | "Tcp.recv_binary"
+                | "Tcp.recv_text"
+                | "Tcp.send"
+                | "Tcp.send_binary"
+                | "Tcp.send_text"
+                | "Tcp.write"
+                | "Udp.bind"
+                | "Udp.close"
+                | "Udp.local_address"
+                | "Udp.recv_from"
+                | "Udp.send_to"
+                | "Uuid.v4"
+                | "WebRtc.loopback"
+                | "WebRtc.loopback_bytes"
+                | "WebSocket.accept"
+                | "WebSocket.accept_tls"
+                | "WebSocket.close"
+                | "WebSocket.connect"
+                | "WebSocket.connect_tls"
+                | "WebSocket.exchange"
+                | "WebSocket.messages"
+                | "WebSocket.next"
+                | "WebSocket.recv"
+                | "WebSocket.recv_binary"
+                | "WebSocket.recv_text"
+                | "WebSocket.send"
+                | "WebSocket.send_binary"
+                | "WebSocket.send_text"
+                | "Wit.apply"
+                | "Wit.call"
+                | "Wit.call_unit"
+        )
+    }
+
     /// The fix for a host task used without `await`.
     fn await_hint(target: &str) -> Option<String> {
-        let (owner, _) = target.split_once('.')?;
-        matches!(
-            owner,
-            "Clock" | "Task" | "Channel" | "Atomic" | "Mutex" | "Semaphore"
-        )
-        .then(|| {
+        Self::is_async_host_op(target).then(|| {
             format!(
                 "; {target} is an async host operation: call it as `await {target}(...)` inside an async fn that declares the Async effect"
             )
@@ -5222,11 +5422,36 @@ impl Checker<'_> {
             self.ghost_reference(name, sig.function, false)?;
             self.definitions.insert(name.span, sig.function.name.span);
             self.instantiate_call(name, sig)?
+        } else if name.text == "@dyn" {
+            return Err(Diagnostic::new(
+                "SHK-T001",
+                name.span,
+                "dyn trait object is a type, not a value",
+            ));
         } else {
             let (result, params) = self
                 .globals
                 .constructor(name, &mut self.inf, args.len())
-                .map_err(|d| self.suggest_name(d, name))?;
+                .map_err(|d| {
+                    if d.code == "SHK-N001"
+                        && Self::is_async_host_op(&name.text)
+                        && name.text.split_once('.').is_none_or(|(owner, _)| {
+                            !self.globals.records.contains_key(owner)
+                                && !self.globals.enums.contains_key(owner)
+                        })
+                    {
+                        Diagnostic::new(
+                            "SHK-E002",
+                            name.span,
+                            format!(
+                                "{0} is an async host operation: call it as `await {0}(...)` inside an async fn that declares the Async effect",
+                                name.text
+                            ),
+                        )
+                    } else {
+                        self.suggest_name(d, name)
+                    }
+                })?;
             self.record_layouts.constructor(name);
             // A record variant (ADR 0120) is built with its field names.
             if let [Ty::Named(record, _)] = params.as_slice()
@@ -5549,6 +5774,27 @@ impl Checker<'_> {
             let count = sig.function.generics.len();
             if count != args.len() {
                 return Err(type_argument_count(&owner, count, args.len(), index.span));
+            }
+            if traits::has_witness(sig.function) {
+                if sig.function.asynchronous || sig.function.effects.tail.is_some() {
+                    return Err(Diagnostic::new(
+                        "SHK-E001",
+                        f.span,
+                        "async and effect-polymorphic functions require direct calls",
+                    ));
+                }
+                self.ghost_reference(f, sig.function, true)?;
+                self.definitions.insert(f.span, sig.function.name.span);
+                let explicit = args
+                    .iter()
+                    .zip(sig.generics)
+                    .map(|(t, param)| self.globals.argument(t, param.constant, self.scope))
+                    .collect::<Fallible<Vec<_>>>()?;
+                return Ok(Some(self.witnessed_value(
+                    f,
+                    traits::site(expr),
+                    Some(explicit),
+                )?));
             }
             let value = Expr {
                 span: f.span,
@@ -5966,6 +6212,20 @@ impl Checker<'_> {
                         ));
                     }
                     self.definitions.insert(name.span, sig.function.name.span);
+                    if traits::has_witness(sig.function) {
+                        return self.witnessed_method(
+                            base,
+                            &ty,
+                            name,
+                            sig,
+                            explicit,
+                            args,
+                            hint,
+                            task,
+                            runtime.as_deref(),
+                            here,
+                        );
+                    }
                     // Instantiate the impl once per call and constrain all of
                     // its parameters by the receiver, including phantom types.
                     let Ty::Function(mut params, result, row) = sig.instantiate(
@@ -6075,15 +6335,27 @@ impl Checker<'_> {
             // visible through a trait object (#215). Object safety leaves
             // Self only as the receiver.
             Ty::Dyn(interface, _) => {
-                // The trait's own methods, then those of its supertraits.
-                let Some((owner, req)) =
-                    self.globals
-                        .trait_family(interface)
-                        .into_iter()
-                        .find_map(|t| {
-                            let req = self.globals.traits.get(&t)?.methods.get(&name.text)?;
-                            Some((t, req))
-                        })
+                // The trait's own methods, then those of its supertraits
+                // (plus `Display.to_string` when `Display` is a supertrait, #293).
+                let Some((owner, req)) = self
+                    .globals
+                    .trait_family(interface)
+                    .into_iter()
+                    .find_map(|t| {
+                        let req = self.globals.traits.get(&t)?.methods.get(&name.text)?;
+                        Some((t, req))
+                    })
+                    .or_else(|| {
+                        (name.text == "to_string" && self.globals.has_display_supertrait(interface))
+                            .then(|| {
+                                self.globals
+                                    .traits
+                                    .get("Display")
+                                    .and_then(|t| t.methods.get("to_string"))
+                                    .map(|req| ("Display".to_owned(), req))
+                            })
+                            .flatten()
+                    })
                 else {
                     return Err(self.unknown_method(name, &ty));
                 };
@@ -6103,7 +6375,7 @@ impl Checker<'_> {
                 if q != name.text {
                     runtime = Some(q);
                 }
-                if self.globals.standard(interface) {
+                if self.globals.standard(&owner) {
                     let result =
                         self.adopted(sig, hint, |c, ty| c.apply_declared(name, ty, args))?;
                     let span = here.map_or(name.span, |(_, s)| s);
@@ -7181,7 +7453,7 @@ impl Checker<'_> {
                     {
                         self.ghost_reference(n, sig.function, true)?;
                         self.definitions.insert(n.span, sig.function.name.span);
-                        return self.witnessed_value(n, traits::site(expr));
+                        return self.witnessed_value(n, traits::site(expr), None);
                     }
                     if sig.function.asynchronous || sig.function.effects.tail.is_some() {
                         return Err(Diagnostic::new(
@@ -8347,13 +8619,13 @@ fn check_c_import(signature: &Signature<'_>) -> Fallible<()> {
 /// Operators on `std.exact` numbers (ADR 0086): both operands have the same
 /// exact type, arithmetic keeps it and ordering gives Bool. `None` leaves
 /// the operator to the ordinary rules (including structural `==`).
-/// Operands of `<`, `<=`, `>` and `>=`: numbers, Char, String, quantities
+/// Operands of `<`, `<=`, `>` and `>=`: numbers, Bool, Char, String, quantities
 /// of one unit and tuples of these, compared lexicographically (ADR 0115).
 fn comparable(ty: &Ty) -> bool {
     match ty {
         Ty::Named(name, args) if name == TUPLE => !args.is_empty() && args.iter().all(comparable),
         Ty::Numeric(Numeric::Quantity(_)) => true,
-        _ => ty.numeric() || matches!(ty, Ty::Char | Ty::String),
+        _ => ty.numeric() || matches!(ty, Ty::Bool | Ty::Char | Ty::String),
     }
 }
 
@@ -8416,6 +8688,20 @@ fn written_type(e: &Expr) -> Option<Type> {
             ExprKind::Var(n) if typed(n) => Some(Type::Named(n.clone(), written_types(arg)?)),
             _ => None,
         },
+        ExprKind::Call(n, items) if n.text == TUPLE && items.len() >= 2 => Some(Type::Named(
+            n.name.clone(),
+            items.iter().map(written_type).collect::<Option<Vec<_>>>()?,
+        )),
+        ExprKind::Call(n, items) if n.text == "@dyn" && !items.is_empty() => Some(Type::Dyn(
+            items
+                .iter()
+                .map(|it| match &it.kind {
+                    ExprKind::Var(v) => Some(v.clone()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?,
+            e.span,
+        )),
         _ => None,
     }
 }

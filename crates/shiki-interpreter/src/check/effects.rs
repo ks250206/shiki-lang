@@ -246,7 +246,10 @@ impl Checker<'_> {
         }
         let (destructure, task) = match super::worker_body(c) {
             Some((statements, task))
-                if matches!(Self::task_target(task).kind, ExprKind::Call(..)) =>
+                if matches!(
+                    Self::task_target(task).kind,
+                    ExprKind::Call(..) | ExprKind::Method(..)
+                ) =>
             {
                 (statements, task)
             }

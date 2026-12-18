@@ -120,13 +120,47 @@ pub(crate) enum FormatKind {
     Csv,
 }
 
+/// A borrowed or upgraded guard to a resolved [`Shape`].
+pub enum ShapeGuard<'a> {
+    Borrowed(&'a Shape),
+    Owned(Arc<std::sync::OnceLock<Shape>>),
+}
+
+impl std::ops::Deref for ShapeGuard<'_> {
+    type Target = Shape;
+    fn deref(&self) -> &Shape {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(arc) => arc.get().expect("checked codec reference"),
+        }
+    }
+}
+
+enum CellRef {
+    Strong(Arc<std::sync::OnceLock<Shape>>),
+    Weak(std::sync::Weak<std::sync::OnceLock<Shape>>),
+}
+
+impl Clone for CellRef {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Strong(a) => Self::Strong(Arc::clone(a)),
+            Self::Weak(w) => Self::Weak(std::sync::Weak::clone(w)),
+        }
+    }
+}
+
 /// A named data shape shared by its references: a recursive type
 /// (`Expr` inside `Expr`) or the concrete type a generic `T: Codec`
 /// conversion resolves at run time (ADR 0204). The checker fills every
 /// cell once; a standalone target builds it on first use.
+///
+/// Root entries in `Globals.codec_named` hold a strong reference while
+/// edges inside `Shape::Ref` hold a weak reference (#261), so recursive
+/// shapes never form an `Arc` cycle and drop cleanly with `Checked`.
 pub struct ShapeRef {
     pub name: String,
-    cell: Arc<std::sync::OnceLock<Shape>>,
+    cell: CellRef,
     build: Option<fn() -> Shape>,
 }
 
@@ -134,7 +168,15 @@ impl ShapeRef {
     pub(crate) fn new(name: &str) -> Self {
         Self {
             name: name.to_owned(),
-            cell: Arc::default(),
+            cell: CellRef::Strong(Arc::default()),
+            build: None,
+        }
+    }
+
+    pub(crate) fn strong(name: &str, cell: Arc<std::sync::OnceLock<Shape>>) -> Self {
+        Self {
+            name: name.to_owned(),
+            cell: CellRef::Strong(cell),
             build: None,
         }
     }
@@ -145,24 +187,38 @@ impl ShapeRef {
     pub fn lazy(name: &str, cell: Arc<std::sync::OnceLock<Shape>>, build: fn() -> Shape) -> Self {
         Self {
             name: name.to_owned(),
-            cell,
+            cell: CellRef::Strong(cell),
             build: Some(build),
         }
     }
 
-    pub(crate) fn share(&mut self, cell: &Arc<std::sync::OnceLock<Shape>>) {
-        self.cell = Arc::clone(cell);
+    pub(crate) fn share_weak(&mut self, cell: &Arc<std::sync::OnceLock<Shape>>) {
+        self.cell = CellRef::Weak(Arc::downgrade(cell));
     }
 
-    pub(crate) fn cell(&self) -> &Arc<std::sync::OnceLock<Shape>> {
-        &self.cell
+    pub(crate) fn weak(&self) -> std::sync::Weak<std::sync::OnceLock<Shape>> {
+        match &self.cell {
+            CellRef::Strong(a) => Arc::downgrade(a),
+            CellRef::Weak(w) => std::sync::Weak::clone(w),
+        }
     }
 
-    pub fn get(&self) -> &Shape {
-        self.cell.get_or_init(|| match self.build {
-            Some(build) => build(),
-            None => unreachable!("checked codec reference {}", self.name),
-        })
+    pub fn get(&self) -> ShapeGuard<'_> {
+        match &self.cell {
+            CellRef::Strong(cell) => {
+                let shape = cell.get_or_init(|| match self.build {
+                    Some(build) => build(),
+                    None => unreachable!("checked codec reference {}", self.name),
+                });
+                ShapeGuard::Borrowed(shape)
+            }
+            CellRef::Weak(weak) => {
+                let arc = weak
+                    .upgrade()
+                    .unwrap_or_else(|| unreachable!("dropped codec table for {}", self.name));
+                ShapeGuard::Owned(arc)
+            }
+        }
     }
 }
 
@@ -170,7 +226,7 @@ impl Clone for ShapeRef {
     fn clone(&self) -> Self {
         Self {
             name: self.name.clone(),
-            cell: Arc::clone(&self.cell),
+            cell: self.cell.clone(),
             build: self.build,
         }
     }
@@ -237,19 +293,38 @@ impl Drop for Nested {
 
 impl Shape {
     /// The shape itself, following references.
-    pub(crate) fn resolved(&self) -> &Self {
-        match self {
-            Self::Ref(r) => r.get().resolved(),
-            other => other,
+    pub(crate) fn resolved(&self) -> ShapeGuard<'_> {
+        let Self::Ref(r) = self else {
+            return ShapeGuard::Borrowed(self);
+        };
+        let mut guard = r.get();
+        while let Self::Ref(next) = &*guard {
+            let next_guard = match &next.cell {
+                CellRef::Strong(cell) => {
+                    let _ = cell.get_or_init(|| match next.build {
+                        Some(build) => build(),
+                        None => unreachable!("checked codec reference {}", next.name),
+                    });
+                    ShapeGuard::Owned(Arc::clone(cell))
+                }
+                CellRef::Weak(weak) => {
+                    let arc = weak
+                        .upgrade()
+                        .unwrap_or_else(|| unreachable!("dropped codec table for {}", next.name));
+                    ShapeGuard::Owned(arc)
+                }
+            };
+            guard = next_guard;
         }
+        guard
     }
 
     /// The shape to convert a value with, counting the nesting of
     /// recursive values.
-    pub(crate) fn enter(&self) -> Data<(&Self, Nested)> {
-        let Self::Ref(r) = self else {
-            return Ok((self, Nested(false)));
-        };
+    pub(crate) fn enter(&self) -> Data<(ShapeGuard<'_>, Nested)> {
+        if !matches!(self, Self::Ref(_)) {
+            return Ok((ShapeGuard::Borrowed(self), Nested(false)));
+        }
         let depth = RECURSION.with(|d| {
             d.set(d.get() + 1);
             d.get()
@@ -260,7 +335,7 @@ impl Shape {
                 "recursive values nest deeper than {MAX_RECURSION} levels"
             ));
         }
-        Ok((r.get().resolved(), guard))
+        Ok((self.resolved(), guard))
     }
 }
 
@@ -1244,6 +1319,7 @@ impl<'a> Reader<'a> {
         self.count()?;
         self.space();
         let (shape, _nested) = shape.enter()?;
+        let shape: &Shape = &shape;
         match shape {
             Shape::Text => Ok(string(self.quoted_cow()?.into_owned())),
             Shape::Char => Ok(shape.scalar(&self.quoted_cow()?)?),
@@ -2076,7 +2152,7 @@ impl Shape {
         span: Span,
     ) -> Run<(), M::Error> {
         let (shape, _nested) = self.enter()?;
-        match (shape, value) {
+        match (&*shape, value) {
             (Self::Text, V::Lit(L::String(s))) => quote(s, out)?,
             (Self::Char, V::Lit(L::Char(c))) => {
                 let mut buf = [0u8; 4];

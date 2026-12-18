@@ -3539,7 +3539,27 @@ impl<'a> Parser<'a> {
         let mark = self.mark();
         let start = self.token().span.start;
         if self.eat("(") {
-            let types = self.nested(|p| p.list(")", Self::ty))?;
+            let (types, comma) = self.nested(|p| {
+                let mut items = vec![];
+                let mut comma = false;
+                p.nl();
+                while !p.eat(")") {
+                    items.push(p.ty()?);
+                    p.nl();
+                    if p.eat(",") {
+                        comma = true;
+                        p.nl();
+                    } else {
+                        p.expect(")")?;
+                        break;
+                    }
+                }
+                Ok((items, comma))
+            })?;
+            if types.len() == 1 && !comma {
+                self.finish(mark, "Type")?;
+                return Ok(types.into_iter().next().unwrap());
+            }
             self.finish(mark, "TupleType")?;
             return Ok(Type::Named(self.tuple(start, types.len())?, types));
         }
@@ -4786,6 +4806,9 @@ impl<'a> Parser<'a> {
                 Construct(ty, Box::new(input), csv)
             }
             _ if self.is_literal() => Lit(self.expression_literal(false)?),
+            _ if self.trait_object_ahead() && !self.locals.iter().any(|l| l == "dyn") => {
+                self.parse_dyn_expr()?
+            }
             // `1 +* 2` or `let y =` at the end of a block.
             _ if self.token().kind != Kind::Ident => return self.error("expected expression"),
             _ => {
@@ -5030,16 +5053,7 @@ impl<'a> Parser<'a> {
                     };
                     Binary("||".into(), Box::new(negated), Box::new(rhs))
                 }
-                "|>" => {
-                    self.nl();
-                    let name = self.path()?;
-                    let type_args = self.call_types(&name, false);
-                    let mut args = vec![lhs];
-                    if self.eat("(") {
-                        args.extend(self.list(")", |p| p.expr(0, true))?);
-                    }
-                    Call(Callee { name, type_args }, args)
-                }
+                "|>" => self.parse_pipe(lhs, allow_struct)?,
                 _ => Binary(
                     op.into(),
                     Box::new(lhs),
@@ -5566,17 +5580,126 @@ impl<'a> Parser<'a> {
 
     // A local always shadows a function, so fs[i](x) keeps indexing even
     // when i is also a type name. Only attempt a type list at a call site.
+    #[inline(never)]
+    fn parse_dyn_expr(&mut self) -> Fallible<ExprKind> {
+        let start = self.bump().span;
+        let first = self.path()?;
+        let mut bounds = vec![Expr {
+            span: first.span,
+            kind: ExprKind::Var(first),
+        }];
+        while self.eat("+") {
+            let next = self.path()?;
+            bounds.push(Expr {
+                span: next.span,
+                kind: ExprKind::Var(next),
+            });
+        }
+        let end = bounds.last().map_or(start.end, |e| e.span.end);
+        Ok(ExprKind::Call(
+            Callee {
+                name: Name {
+                    text: "@dyn".into(),
+                    public: false,
+                    span: Span { end, ..start },
+                },
+                type_args: vec![],
+            },
+            bounds,
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_pipe(&mut self, lhs: Expr, allow_struct: bool) -> Fallible<ExprKind> {
+        self.nl();
+        if self.at("fn") || self.at("(") {
+            let callee = self.expr(u8::MAX, allow_struct)?;
+            let mut args = vec![lhs];
+            if self.eat("(") {
+                args.extend(self.list(")", |p| p.expr(0, true))?);
+            }
+            return Ok(ExprKind::Apply(Box::new(callee), args));
+        }
+        if self.token().kind == Kind::Ident
+            && self.locals.iter().any(|l| l == self.text())
+            && self.next_text() == "."
+        {
+            let first = self.name()?;
+            let mut target = Expr {
+                span: first.span,
+                kind: ExprKind::Var(first),
+            };
+            while self.eat(".") {
+                let field = self.name()?;
+                target = Expr {
+                    span: Span {
+                        end: field.span.end,
+                        ..target.span
+                    },
+                    kind: ExprKind::Field(Box::new(target), field),
+                };
+            }
+            let mut args = vec![lhs];
+            if self.eat("(") {
+                args.extend(self.list(")", |p| p.expr(0, true))?);
+            }
+            return Ok(ExprKind::Apply(Box::new(target), args));
+        }
+        let mut name = self.path()?;
+        if !self.nested_functions.is_empty()
+            && let Some(lifted) = self.nested_function_name(&name.text)
+        {
+            name.text = lifted.to_owned();
+        }
+        let type_args = self.call_types_inner(&name, false, true);
+        let mut args = vec![lhs];
+        if self.eat("(") {
+            args.extend(self.list(")", |p| p.expr(0, true))?);
+        }
+        Ok(ExprKind::Call(Callee { name, type_args }, args))
+    }
+
     fn call_types(&mut self, name: &Name, allow_struct: bool) -> Vec<Type> {
+        self.call_types_inner(name, allow_struct, false)
+    }
+
+    fn bare_type_ok(&self, ty: &Type, top_level: bool) -> bool {
+        match ty {
+            Type::Const(..) => !top_level,
+            Type::Named(n, args) if n.text == TUPLE => {
+                args.iter().all(|a| self.bare_type_ok(a, true))
+            }
+            Type::Named(n, args) => {
+                let leaf = n.text.rsplit("::").next().unwrap_or(&n.text);
+                !self.locals.iter().any(|l| l == &n.text || l == leaf)
+                    && !self.const_names.contains(n.text.as_str())
+                    && !self.const_names.contains(leaf)
+                    && leaf.starts_with(|c: char| c.is_ascii_uppercase())
+                    && args.iter().all(|a| self.bare_type_ok(a, false))
+            }
+            Type::Projection(n) => {
+                let owner = n.text.split('.').next().unwrap_or(&n.text);
+                !self.locals.iter().any(|l| l == owner)
+                    && !self.const_names.contains(owner)
+                    && owner.starts_with(|c: char| c.is_ascii_uppercase())
+            }
+            Type::Dyn(..) | Type::Function(..) | Type::Tensor(..) | Type::Numeric(..) => true,
+        }
+    }
+
+    fn call_types_inner(&mut self, name: &Name, allow_struct: bool, allow_bare: bool) -> Vec<Type> {
         if !self.at("[") || self.locals.contains(&name.text) {
             return vec![];
         }
-        // Commit only to a complete [types](...) or Type[types]{...} prefix.
-        // Restore both the token cursor and lossless tree for ordinary indices (x |> f[0]).
+        // Commit only to a complete [types](...), Type[types]{...}, or bare
+        // `x |> f[types]` prefix (#298). Restore both the token cursor and
+        // lossless tree for ordinary indices (x |> f[0], x |> f[i], x |> f[K]).
         let (pos, mark, level) = (self.pos, self.mark(), self.delimiters.len());
         self.bump();
         if let Ok(types) = self.nested(|p| p.list("]", Self::ty))
             && !types.is_empty()
-            && (self.at("(")
+            && (allow_bare && types.iter().all(|t| self.bare_type_ok(t, true))
+                || self.at("(")
                 || allow_struct
                     && self.at("{")
                     && name

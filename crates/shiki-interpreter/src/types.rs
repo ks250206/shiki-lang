@@ -180,7 +180,16 @@ impl fmt::Display for Ty {
                     }
                     write!(f, "{ty}")?;
                 }
-                write!(f, ") -> {result}{row}")
+                let paren_result = matches!(
+                    result.as_ref(),
+                    Self::Function(_, _, inner)
+                        if !inner.labels.is_empty() || inner.tail.is_some()
+                );
+                if paren_result {
+                    write!(f, ") -> ({result}){row}")
+                } else {
+                    write!(f, ") -> {result}{row}")
+                }
             }
             Self::Option(t) => write!(f, "Option[{t}]"),
             Self::Result(t, e) => write!(f, "Result[{t}, {e}]"),
@@ -3256,6 +3265,25 @@ impl<'a> Globals<'a> {
             i += 1;
         }
         out
+    }
+
+    /// True if `name` is the standard `Display` trait or has `Display` as a
+    /// direct or transitive supertrait (#293). Kept separate from
+    /// [`Self::trait_family`] so non-object-safe standard supertraits (`Ord`,
+    /// `Eq`, `Default`, `Hash`, `Codec`) are never treated as satisfied by
+    /// `dyn Trait`.
+    pub(crate) fn has_display_supertrait(&self, name: &str) -> bool {
+        if !self.standard("Display") {
+            return false;
+        }
+        if name == "Display" {
+            return true;
+        }
+        self.trait_family(name).iter().any(|t| {
+            self.supertraits
+                .get(t)
+                .is_some_and(|parents| parents.iter().any(|p| p == "Display"))
+        })
     }
 
     fn collect_impls(&mut self, program: &'a Program) -> Fallible<()> {

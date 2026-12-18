@@ -10,8 +10,8 @@ use std::{
     io::{self, Write},
     pin::Pin,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU32, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker},
     time::{Duration, Instant, SystemTime},
@@ -23,6 +23,7 @@ pub type Job<'a> = Pin<Box<dyn Future<Output = Fallible<Value>> + 'a>>;
 struct State {
     limit: Option<Instant>,
     cleaning: bool,
+    cleaning_chain: Option<usize>,
     cooperative: bool,
     width: usize,
     ticks: u32,
@@ -36,6 +37,7 @@ thread_local! {
         RefCell::new(State {
             limit: None,
             cleaning: false,
+            cleaning_chain: None,
             cooperative: false,
             width: 0,
             ticks: 0,
@@ -45,7 +47,7 @@ thread_local! {
     };
     static WAKE: Cell<Option<Instant>> = const { Cell::new(None) };
     static HAS_LIMIT: Cell<bool> = const { Cell::new(false) };
-    static CANCEL_CHAIN: RefCell<Vec<Arc<AtomicBool>>> = const { RefCell::new(Vec::new()) };
+    static CANCEL_CHAIN: RefCell<Vec<Arc<OnceLock<Instant>>>> = const { RefCell::new(Vec::new()) };
     static BROWSER: Cell<bool> = const { Cell::new(false) };
     // Channel bookkeeping of one poll of the root (ADR 0181): completed
     // channel operations, the tasks waiting on a channel with no deadline,
@@ -185,9 +187,20 @@ pub fn check(span: Span) -> Fallible<()> {
 #[cold]
 #[inline(never)]
 fn check_slow(span: Span) -> Fallible<()> {
-    let timed_out = CURRENT.with_borrow(|s| s.limit.is_some_and(|end| Instant::now() >= end));
-    let cancelled =
-        CANCEL_CHAIN.with_borrow(|chain| chain.iter().any(|c| c.load(Ordering::Relaxed)));
+    const GRACE: Duration = Duration::from_millis(250);
+    let (timed_out, cleaning_chain) = CURRENT.with_borrow(|s| {
+        (
+            s.limit.is_some_and(|end| Instant::now() >= end),
+            s.cleaning_chain,
+        )
+    });
+    let cancelled = CANCEL_CHAIN.with_borrow(|chain| {
+        chain.iter().enumerate().any(|(i, c)| {
+            c.get().is_some_and(|since| {
+                cleaning_chain.is_none_or(|outer| i >= outer) || since.elapsed() >= GRACE
+            })
+        })
+    });
     if timed_out || cancelled {
         Err(Diagnostic::new("SHK-R009", span, "task cancelled"))
     } else {
@@ -218,10 +231,12 @@ pub async fn checkpoint(span: Span) -> Fallible<()> {
 
 pub struct Cleanup(bool);
 pub fn cleanup() -> Cleanup {
+    let chain_len = CANCEL_CHAIN.with_borrow(|c| c.len());
     CURRENT.with_borrow_mut(|s| {
         let outer = !std::mem::replace(&mut s.cleaning, true);
         if outer {
             s.limit = s.limit.map(|n| n + Duration::from_millis(250));
+            s.cleaning_chain = Some(chain_len);
         }
         Cleanup(outer)
     })
@@ -231,6 +246,7 @@ impl Drop for Cleanup {
         if self.0 {
             CURRENT.with_borrow_mut(|s| {
                 s.cleaning = false;
+                s.cleaning_chain = None;
                 s.limit = s.limit.map(|n| n - Duration::from_millis(250));
             });
         }
@@ -639,10 +655,11 @@ pub fn timeout<'a>(ms: i64, mut job: Job<'a>, span: Span) -> Job<'a> {
         };
         let mut inner_limit = Some(end);
         let mut cleaning = false;
+        let mut cleaning_chain = None;
         let result = poll_fn(|cx| {
             // A nested timeout can have an earlier deadline than its parent.
             let outer = CURRENT.with_borrow_mut(|s| {
-                let outer = (s.limit, s.cleaning);
+                let outer = (s.limit, s.cleaning, s.cleaning_chain);
                 if let Some(limit) = s.limit {
                     let cap = if cleaning {
                         limit + Duration::from_millis(250)
@@ -651,14 +668,14 @@ pub fn timeout<'a>(ms: i64, mut job: Job<'a>, span: Span) -> Job<'a> {
                     };
                     inner_limit = inner_limit.map(|l| l.min(cap));
                 }
-                (s.limit, s.cleaning) = (inner_limit, cleaning);
+                (s.limit, s.cleaning, s.cleaning_chain) = (inner_limit, cleaning, cleaning_chain);
                 HAS_LIMIT.set(s.limit.is_some());
                 outer
             });
             let result = job.as_mut().poll(cx);
             CURRENT.with_borrow_mut(|s| {
-                (inner_limit, cleaning) = (s.limit, s.cleaning);
-                (s.limit, s.cleaning) = outer;
+                (inner_limit, cleaning, cleaning_chain) = (s.limit, s.cleaning, s.cleaning_chain);
+                (s.limit, s.cleaning, s.cleaning_chain) = outer;
                 HAS_LIMIT.set(s.limit.is_some());
             });
             result
@@ -750,8 +767,8 @@ fn run_parallel_batch(
     let run_one = |f: fn(Vec<Value>, usize) -> Fallible<Value>,
                    args: Vec<Value>,
                    d: usize,
-                   cancel: &Arc<AtomicBool>,
-                   parent_chain: &[Arc<AtomicBool>],
+                   cancel: &Arc<OnceLock<Instant>>,
+                   parent_chain: &[Arc<OnceLock<Instant>>],
                    measures: Vec<(&'static str, i64)>|
      -> (Fallible<Value>, Vec<u8>) {
         let mut state = State {
@@ -769,9 +786,7 @@ fn run_parallel_batch(
             std::mem::swap(s, &mut state);
             HAS_LIMIT.set(s.limit.is_some());
         });
-        let res = if parent_chain.iter().any(|p| p.load(Ordering::Relaxed))
-            || cancel.load(Ordering::Relaxed)
-        {
+        let res = if parent_chain.iter().any(|p| p.get().is_some()) || cancel.get().is_some() {
             Err(Diagnostic::new("SHK-R009", span, "task cancelled"))
         } else {
             f(args, d)
@@ -783,22 +798,22 @@ fn run_parallel_batch(
         CANCEL_CHAIN.with_borrow_mut(|c| *c = prev_chain);
         if let Err(ref e) = res
             && e.code != "SHK-R009"
-            && !cancel.swap(true, Ordering::Relaxed)
+            && cancel.set(Instant::now()).is_ok()
         {
             PARALLEL_CANCEL.fetch_add(1, Ordering::Relaxed);
         }
         (res, state.output.unwrap_or_default())
     };
 
-    struct CancelGuard(Arc<AtomicBool>);
+    struct CancelGuard(Arc<OnceLock<Instant>>);
     impl Drop for CancelGuard {
         fn drop(&mut self) {
-            if self.0.load(Ordering::Relaxed) {
+            if self.0.get().is_some() {
                 PARALLEL_CANCEL.fetch_sub(1, Ordering::Relaxed);
             }
         }
     }
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(OnceLock::new());
     let _guard = CancelGuard(cancel.clone());
 
     #[cfg(not(target_family = "wasm"))]
@@ -869,7 +884,7 @@ fn run_parallel_batch(
     } else {
         let mut results = Vec::with_capacity(batch.len());
         for (f, args, d) in batch {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.get().is_some() {
                 results.push((
                     Err(Diagnostic::new("SHK-R009", span, "task cancelled")),
                     Vec::new(),
@@ -893,7 +908,7 @@ fn run_parallel_batch(
         let _ = allow_threads;
         let mut results = Vec::with_capacity(batch.len());
         for (f, args, d) in batch {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.get().is_some() {
                 results.push((
                     Err(Diagnostic::new("SHK-R009", span, "task cancelled")),
                     Vec::new(),
@@ -949,7 +964,7 @@ pub fn all_parallel<'a, P>(
     func: fn(Vec<Value>, usize) -> Fallible<Value>,
     async_func: fn(Vec<Value>, usize) -> Job<'static>,
     d: usize,
-    allow_threads: bool,
+    allow_threads: fn() -> bool,
     span: Span,
 ) -> Job<'a>
 where
@@ -981,7 +996,7 @@ where
             for i in start..end {
                 batch.push((func, prepare(items.item(i))?, d));
             }
-            values.extend(run_parallel_batch(batch, allow_threads, span)?);
+            values.extend(run_parallel_batch(batch, allow_threads(), span)?);
             start = end;
         }
         Value::array(values, span)
@@ -1002,7 +1017,7 @@ pub fn group_parallel<'a>(
         usize,
     )>,
     tuple: bool,
-    allow_threads: bool,
+    allow_threads: fn() -> bool,
     span: Span,
 ) -> Job<'a> {
     Box::pin(async move {
@@ -1021,7 +1036,7 @@ pub fn group_parallel<'a>(
             .into_iter()
             .map(|(f, _, args, d)| (f, args, d))
             .collect();
-        let values = run_parallel_batch(sync_tasks, allow_threads, span)?;
+        let values = run_parallel_batch(sync_tasks, allow_threads(), span)?;
         if tuple {
             Value::variant(TUPLE, values, span)
         } else {

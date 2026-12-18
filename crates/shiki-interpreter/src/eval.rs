@@ -1799,14 +1799,12 @@ impl Vm<'_> {
 
     fn cleanup(&mut self, body: &Expr, env: &mut Env) -> Result<(), Exit> {
         #[cfg(not(target_family = "wasm"))]
-        let entered = self.control.begin_cleanup();
+        let saved = self.control.begin_cleanup();
         #[cfg(target_family = "wasm")]
         let _grace = crate::portable::cleanup();
         let result = self.expr(body, env).map(|_| ());
         #[cfg(not(target_family = "wasm"))]
-        if entered {
-            self.control.cleaning = None;
-        }
+        self.control.end_cleanup(saved);
         result
     }
 
@@ -2394,8 +2392,9 @@ impl Vm<'_> {
                     };
                     (named.get(), rest)
                 }
-                schema => (schema, &args[..]),
+                schema => (crate::codec::ShapeGuard::Borrowed(schema), &args[..]),
             };
+            let schema: &crate::codec::Shape = &schema;
             if crate::standard::is_format(&n.text) {
                 return crate::standard::convert(self, schema, &n.text, &args[0], span);
             }

@@ -1997,6 +1997,7 @@ impl Value {
         let order = match (self, other) {
             _ if op == "==" || op == "!=" => return Ok((self == other) == (op == "==")),
             (Lit(Int(a)), Lit(Int(b))) => a.partial_cmp(b),
+            (Lit(Bool(a)), Lit(Bool(b))) => a.partial_cmp(b),
             (Lit(Fixed(a)), Lit(Fixed(b))) => a.partial_cmp(b),
             (Lit(Narrow(_, a)), Lit(Narrow(_, b))) => a.partial_cmp(b),
             (Lit(Float(a)), Lit(Float(b))) => a.partial_cmp(b),
@@ -2162,6 +2163,7 @@ fn scalar_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     use Value::Lit;
     match (a, b) {
         (Lit(Int(a)), Lit(Int(b))) => a.partial_cmp(b),
+        (Lit(Bool(a)), Lit(Bool(b))) => a.partial_cmp(b),
         (Lit(Fixed(a)), Lit(Fixed(b))) => a.partial_cmp(b),
         (Lit(Narrow(_, a)), Lit(Narrow(_, b))) => a.partial_cmp(b),
         (a, b) if a.float().is_some() => a.float().unwrap().partial_cmp(&b.float().unwrap()),

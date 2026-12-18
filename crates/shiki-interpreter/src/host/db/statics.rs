@@ -171,7 +171,8 @@ impl Policy {
         let Some(Shape::Array(row)) = checked.globals.codecs.get(&name.span) else {
             return Ok(());
         };
-        let Shape::Record(record, fields, _) = row.resolved() else {
+        let row = row.resolved();
+        let Shape::Record(record, fields, _) = &*row else {
             return Ok(());
         };
         let record = crate::types::display_name(record);
