@@ -2965,6 +2965,7 @@ dependencies = [
  "aws-lc-rs",
  "base64",
  "cap-std",
+ "cc",
  "clap",
  "clap_complete",
  "cranelift-codegen",

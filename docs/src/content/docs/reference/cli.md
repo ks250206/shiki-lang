@@ -108,14 +108,16 @@ shiki build app.shiki --target core-ir | shiki run compiler/main.shiki --stdin -
 
 ## Cranelift JIT
 
-`shiki run --target jit` と `shiki test --target jit` は、型検査したプログラム全体を Core IR に変換・検証し、Cranelift で機械語にしてから実行します（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)）。既定の `shiki run`・`shiki test` は変わりません。対象は Int・Bool・Unit の関数、`let`、`if`、`return`、直接呼び出しと再帰、検査付きの `+` と `/`、属性のない `@test` と比較でない `assert` です。終了コード、テキストと `--format json` の診断（コード、メッセージ、UTF-8 バイト範囲、`SHIKI_BACKTRACE` のバックトレース）、`shiki test` の報告はインタプリタと一致します。
+`shiki run --target jit` と `shiki test --target jit` は、型検査したプログラム全体を Core IR に変換・検証し、Cranelift で機械語にしてから実行します（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)）。既定の `shiki run`・`shiki test` は変わりません。JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、スカラーの比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します。属性なしの `@test` は `--timeout-ms` で制限できます。終了コード、テキストと `--format json` の診断（コード、メッセージ、UTF-8 バイト範囲、`SHIKI_BACKTRACE` のバックトレース）、`shiki test` の報告はインタプリタと一致します。
 
 ```sh
 shiki run app.shiki --target jit
 shiki test app.shiki --target jit --format json
 ```
 
-範囲外の構文（文字列、比較、効果、`@test(...)` など）が 1 つでもあれば、どのテストも実行せずに最初の位置を `SHK-B001` で示します。インタプリタへは戻りません。`--pipeline legacy`、`--coverage-lcov`、`--watch`、`--policy`、`--stdin`、`--` 以降の引数、`shiki build --target jit` は使えません。
+範囲外の構文（F64、テンソル、非同期処理、OS 効果、`@test(...)` など）が 1 つでもあれば、どのテストも実行せずに最初の位置を `SHK-B001` で示します。インタプリタへは戻りません。`--pipeline legacy`、`--coverage-lcov`、`--watch`、`--policy`、`--stdin`、`--` 以降の引数、`shiki build --target jit` は使えません。
+
+開発用バックエンドは `shiki build --target native --pipeline core` で選びます。既定の native ビルドと `--release` は Rust/LLVM のままです。WASI も変わりません。 ([ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md))
 
 `SHIKI_JIT_TIMINGS=FILE` を設定すると、実行ごとに読み込みと型検査（`frontendUs`）、Core IR への変換と検証（`lowerUs`）、Cranelift のコンパイル（`codegenUs`）、1 回目の実行（`executionUs`）、プロセス開始からの時間（`processUs`）を 1 行の JSON で追記します。`SHIKI_JIT_ITERATIONS=N` を加えると、`run` は同じコードで `main` をさらに N 回実行し、1 回あたりの中央値と p95 を記録します。`python3 -B scripts/bench_jit.py` は毎回新しいプロセスで計測し、中央値と p95 をまとめます。
 

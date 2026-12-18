@@ -31,6 +31,8 @@ pub struct Block {
     pub inputs: Vec<ValueId>,
     pub steps: Vec<Step>,
     pub exits: Vec<Transfer>,
+    pub unwind: Option<BlockId>,
+    pub selector: Option<ValueId>,
 }
 #[derive(Debug)]
 pub struct Step {
@@ -53,6 +55,7 @@ pub enum Kind {
         checked: bool,
     },
     Allocate,
+    Read,
     Checked,
     Total,
 }
@@ -62,6 +65,7 @@ pub struct Transfer {
     pub(super) operands: Vec<ValueId>,
     pub args: Vec<Action>,
     pub cleanup: Vec<Action>,
+    pub(super) projected: usize,
 }
 #[derive(Debug, Clone, Copy)]
 pub enum Destination {
@@ -76,22 +80,23 @@ struct Draft {
     steps: Vec<(ValueId, Kind, Vec<ValueId>)>,
     exits: Vec<(Destination, Vec<ValueId>)>,
     defs: Set,
+    unwind: Option<BlockId>,
+    selector: Option<ValueId>,
+    projected: Vec<usize>,
 }
 
 fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
-    if b.unwind.is_some() {
-        return Err(Unsupported {
-            span: b.span,
-            feature: "native ownership unwind",
-        });
-    }
     let mut steps = vec![];
     let inputs: Vec<_> = b.params.iter().map(|d| d.id).collect();
     let mut defs: Set = inputs.iter().copied().collect();
     for i in &b.instructions {
         let (kind, args) = match &i.op {
             Op::Literal(_) => (Kind::Total, vec![]),
-            Op::CheckedAdd(a, b) | Op::CheckedDiv(a, b) => (Kind::Checked, vec![*a, *b]),
+            Op::CheckedAdd(a, b)
+            | Op::CheckedSub(a, b)
+            | Op::CheckedMul(a, b)
+            | Op::CheckedRem(a, b)
+            | Op::CheckedDiv(a, b) => (Kind::Checked, vec![*a, *b]),
             Op::Array(args) => (Kind::Allocate, args.clone()),
             Op::Call {
                 target: Callee::Direct(id),
@@ -121,12 +126,21 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
             Op::Index(v, _) | Op::View { source: v, .. } => {
                 (Kind::Project { checked: true }, vec![*v])
             }
-            _ => {
-                return Err(Unsupported {
-                    span: i.result.span,
-                    feature: "native ownership operation",
-                });
+            Op::Not(..) | Op::Compare(..) => (Kind::Total, vec![]),
+            Op::CheckedNeg(..) => (Kind::Checked, vec![]),
+            Op::IsVariant(..) | Op::Length(..) | Op::ByteLength(..) | Op::Perform(..) => {
+                (Kind::Read, seq::operands(&i.op))
             }
+            Op::Text(..)
+            | Op::Record(..)
+            | Op::Variant(..)
+            | Op::Environment(..)
+            | Op::MakeDyn { .. }
+            | Op::Closure(..)
+            | Op::Own(..)
+            | Op::Concat(..)
+            | Op::Push(..)
+            | Op::Update { .. } => (Kind::Allocate, seq::operands(&i.op)),
         };
         defs.insert(i.result.id);
         steps.push((i.result.id, kind, args));
@@ -138,18 +152,24 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
         Exit::Branch { then_, else_, .. } => vec![edge(then_), edge(else_)],
         Exit::Return(v) => vec![(Destination::Return, vec![*v])],
         Exit::Trap { .. } | Exit::Unreachable => vec![(Destination::Trap, vec![])],
-        _ => {
-            return Err(Unsupported {
-                span: t.span,
-                feature: "native ownership switch",
-            });
-        }
+        Exit::Resume => vec![(Destination::Trap, vec![])],
+        Exit::Switch { cases, default, .. } => cases
+            .iter()
+            .map(|c| edge(&c.edge))
+            .chain(default.iter().map(edge))
+            .collect(),
     };
     Ok(Draft {
         inputs,
         steps,
         exits,
         defs,
+        unwind: b.unwind,
+        selector: match t.kind {
+            Exit::Switch { value, .. } => Some(value),
+            _ => None,
+        },
+        projected: vec![],
     })
 }
 
@@ -162,6 +182,7 @@ fn thread_owners(blocks: &mut [Draft], heap: &Set) {
             b.steps
                 .iter()
                 .flat_map(|s| &s.2)
+                .chain(b.selector.iter())
                 .chain(b.exits.iter().flat_map(|e| &e.1))
                 .filter(|v| heap.contains(v) && !b.defs.contains(v))
                 .copied()
@@ -171,6 +192,13 @@ fn thread_owners(blocks: &mut [Draft], heap: &Set) {
     loop {
         let mut changed = false;
         for (i, b) in blocks.iter().enumerate().rev() {
+            if let Some(h) = b.unwind {
+                for v in live[h.0].clone() {
+                    if !b.defs.contains(&v) {
+                        changed |= live[i].insert(v);
+                    }
+                }
+            }
             for (dest, _) in &b.exits {
                 if let Destination::Block(id) = dest {
                     for v in live[id.0].clone() {
@@ -186,6 +214,7 @@ fn thread_owners(blocks: &mut [Draft], heap: &Set) {
         }
     }
     for (i, b) in blocks.iter_mut().enumerate() {
+        b.selector = b.selector.filter(|v| heap.contains(v));
         b.inputs.retain(|v| heap.contains(v));
         b.inputs.extend(&live[i]);
         for (dest, args) in &mut b.exits {
@@ -229,6 +258,13 @@ fn block(b: Draft, mut owned: Vec<ValueId>, heap: &Set, modes: &[Vec<PassMode>])
             last.insert(v, b.steps.len());
         }
     }
+    for &v in b
+        .selector
+        .iter()
+        .chain(b.unwind.iter().flat_map(|_| &b.inputs))
+    {
+        last.insert(v, b.steps.len());
+    }
     let mut steps = vec![];
     for (i, (result, kind, args)) in b.steps.into_iter().enumerate() {
         let params: Vec<_> = args
@@ -242,7 +278,7 @@ fn block(b: Draft, mut owned: Vec<ValueId>, heap: &Set, modes: &[Vec<PassMode>])
                         Kind::Call(id) => modes[id.0][j],
                         Kind::Closure | Kind::Dyn(_) if j == 0 => PassMode::Borrow,
                         Kind::Dyn(id) => modes[id.0][j - 1],
-                        Kind::Project { .. } => PassMode::Borrow,
+                        Kind::Read | Kind::Project { .. } => PassMode::Borrow,
                         _ => PassMode::Own,
                     },
                 )
@@ -278,7 +314,8 @@ fn block(b: Draft, mut owned: Vec<ValueId>, heap: &Set, modes: &[Vec<PassMode>])
     let exits = b
         .exits
         .into_iter()
-        .map(|(target, args)| {
+        .enumerate()
+        .map(|(i, (target, args))| {
             let mut remaining = owned.clone();
             let operands = args.clone();
             let args = transfer(
@@ -290,6 +327,7 @@ fn block(b: Draft, mut owned: Vec<ValueId>, heap: &Set, modes: &[Vec<PassMode>])
                 &Set::new(),
             );
             Transfer {
+                projected: b.projected[i],
                 target,
                 operands,
                 args,
@@ -299,6 +337,8 @@ fn block(b: Draft, mut owned: Vec<ValueId>, heap: &Set, modes: &[Vec<PassMode>])
         .collect();
     Block {
         inputs: b.inputs,
+        unwind: b.unwind,
+        selector: b.selector,
         steps,
         exits,
     }
@@ -352,6 +392,19 @@ pub fn lower(program: &Verified<'_>) -> Result<Plan, Unsupported> {
             }
         }
         let mut drafts = f.blocks.iter().map(draft).collect::<Result<Vec<_>, _>>()?;
+        for d in &mut drafts {
+            for (dest, args) in &d.exits {
+                d.projected.push(if let Destination::Block(id) = dest {
+                    let ps = &f.blocks[id.0].params;
+                    ps[..ps.len() - args.len()]
+                        .iter()
+                        .filter(|p| heap.contains(&p.id))
+                        .count()
+                } else {
+                    0
+                });
+            }
+        }
         thread_owners(&mut drafts, &heap);
         let entry: Vec<_> = f.blocks[0]
             .params

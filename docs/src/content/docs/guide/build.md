@@ -54,7 +54,7 @@ shiki build app.shiki --target native --pipeline core -o app
 shiki build app.shiki --target native --pipeline core -o app.o
 ```
 
-純粋な Int、Bool、Unit の関数、分岐、再帰、加算、整数除算に対応します。未対応のプログラムは SHK-B001 で停止します。`.o` と `.obj` はリンク前のオブジェクトです。診断用のファイルパスを含みます。実行ファイルには `--format=json` を渡せます。
+JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、スカラーの比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します。 ([ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)) 未対応のプログラムは SHK-B001 で停止します。`.o` と `.obj` はリンク前のオブジェクトです。診断用のファイルパスを含みます。実行ファイルには `--format=json` を渡せます。
 
 初回は同梱の C99 ランタイムをコンパイルし、次回からそのオブジェクトを再利用します。どちらも rustc と Cargo は不要です。Linux は cc（GCC または Clang）、リンカと libc 開発ファイル、macOS は Xcode Command Line Tools、Windows は clang.exe、MSVC の link.exe、CRT と Windows SDK が必要です。`CC` でドライバ、`SHIKI_CACHE_DIR` でキャッシュの絶対パスを指定できます。
 
@@ -156,6 +156,6 @@ shiki run examples/portable.shiki --target wasm
 
 ## 開発中の Native ABI
 
-将来の Cranelift JIT とオブジェクト出力では、検証済み Core IR から Native 専用の段階で値の配置と解放手順を決めます。貸し出した引数は呼び出し元が保持し、所有権を移した引数は呼び出された側が失敗時にも処理します。現行のビルド方法や実行経路は変わりません。[ADR 0272](https://github.com/ks250206/shiki-lang/blob/main/specification/0272-native-abi-and-ownership-conventions.md) の共有と早期失敗の例は、リポジトリのルートで `cargo test -p shiki-interpreter --test native_abi` を実行して確認できます。
+Cranelift JIT とオブジェクト出力では、検証済み Core IR から Native 専用の段階で値の配置と解放手順を決めます。貸し出した引数は呼び出し元が保持し、所有権を移した引数は呼び出された側が失敗時にも処理します。現行のビルド方法や実行経路は変わりません。[ADR 0272](https://github.com/ks250206/shiki-lang/blob/main/specification/0272-native-abi-and-ownership-conventions.md) の共有と早期失敗の例は、リポジトリのルートで `cargo test -p shiki-interpreter --test native_abi` を実行して確認できます。
 
-[ADR 0273](https://github.com/ks250206/shiki-lang/blob/main/specification/0273-shared-cranelift-clif-generator.md) の共通生成器は、Int・Bool・Unit の関数を Cranelift の中間表現（CLIF）に変換します。ホスト上で `cargo test -p shiki-interpreter --test native_clif` を実行すると、同じプログラムで JIT の実行結果とエラー位置、オブジェクトのシンボルと再配置を検査できます。`shiki run --target jit` と `shiki test --target jit` はこの生成器でプロセス内にコンパイルして実行します（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)、[コマンドと診断](../../reference/cli/#cranelift-jit)）。`shiki build --target native --pipeline core` は同じ生成器からホスト向けのオブジェクトを出力し、キャッシュされた C99 開発ランタイムとリンクします（[ADR 0275](https://github.com/ks250206/shiki-lang/blob/main/specification/0275-cranelift-object-emission-and-dev-linking.md)、[Cranelift で開発用の実行ファイルを作る](#cranelift-で開発用の実行ファイルを作る)）。Playground の wasm ビルドには Cranelift を含めません。
+[ADR 0273](https://github.com/ks250206/shiki-lang/blob/main/specification/0273-shared-cranelift-clif-generator.md) の共通生成器は、当初の Int・Bool・Unit に加えて複合値を扱う関数も Cranelift の中間表現（CLIF）に変換します。ホスト上で `cargo test -p shiki-interpreter --test native_clif` を実行すると、同じプログラムで JIT の実行結果とエラー位置、オブジェクトのシンボルと再配置を検査できます。`shiki run --target jit` と `shiki test --target jit` はこの生成器でプロセス内にコンパイルして実行します（[ADR 0274](https://github.com/ks250206/shiki-lang/blob/main/specification/0274-cranelift-jit-for-run-and-test.md)、[コマンドと診断](../../reference/cli/#cranelift-jit)）。`shiki build --target native --pipeline core` は同じ生成器からホスト向けのオブジェクトを出力し、キャッシュされた C99 開発ランタイムとリンクします（[ADR 0275](https://github.com/ks250206/shiki-lang/blob/main/specification/0275-cranelift-object-emission-and-dev-linking.md)、[Cranelift で開発用の実行ファイルを作る](#cranelift-で開発用の実行ファイルを作る)）。Playground の wasm ビルドには Cranelift を含めません。

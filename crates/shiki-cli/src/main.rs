@@ -2466,12 +2466,17 @@ fn execute(
         };
         pipeline::enter_jit(cmd);
         let began = std::time::Instant::now();
-        let result = compiled.call(main, None);
+        let deadline = std::env::var("SHIKI_NATIVE_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|n| *n != 0)
+            .map(shiki_interpreter::native_codegen::jit::Deadline::after);
+        let result = compiled.call(main, deadline);
         timings.execution = began.elapsed();
         if result.is_ok() {
             for _ in 0..pipeline::iterations() {
                 let began = std::time::Instant::now();
-                let _ = compiled.call(main, None);
+                let _ = compiled.call(main, deadline);
                 timings.iterations.push(began.elapsed());
             }
         }

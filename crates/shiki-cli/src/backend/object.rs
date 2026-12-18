@@ -4,6 +4,7 @@ use crate::{Lines, pipeline};
 use shiki_interpreter::native_codegen::{self, Error, Frame};
 
 const RUNTIME: &str = include_str!("dev_runtime.c");
+const VALUES: &str = include_str!("../../../shiki-interpreter/src/native_codegen/values.c");
 
 // Native-endian words and byte offsets, no pointer relocations. Store the
 // display and JSON forms so the runtime needs neither source files nor a
@@ -77,6 +78,7 @@ fn runtime(dir: &Path, cc: &std::ffi::OsStr) -> Fallible<PathBuf> {
         shiki_interpreter::CALL_DEPTH_LIMIT,
         shiki_syntax::MAX_BACKTRACE_FRAMES
     );
+    let source = source.replace("/* SHIKI_VALUES */", VALUES);
     let mut hash = Sha256::new();
     hash.update(source.as_bytes());
     hash.update(HOST);

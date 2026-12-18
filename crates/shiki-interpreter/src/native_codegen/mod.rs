@@ -1,4 +1,4 @@
-//! Shared scalar Core → CLIF translation (ADR 0273).
+//! Shared Core → CLIF translation (ADRs 0273 and 0277).
 use crate::{
     ir::{
         self, IrTy, Unsupported,
@@ -51,6 +51,7 @@ pub struct Generated {
     /// Function entries first, followed by caller locations.
     pub frames: Vec<Frame>,
     pub clif: String,
+    pub(crate) slots: bool,
 }
 
 fn reject(span: Span, feature: &'static str) -> Error {
@@ -67,52 +68,35 @@ fn check(program: &ir::Verified<'_>) -> Result<abi::Plan, Error> {
     let mut count = program.program().functions.len();
     for f in &program.program().functions {
         let s = &f.signature;
-        if f.blocks.is_empty() || s.effects != ir::Effects::default() {
-            return Err(reject(
-                s.item.span,
-                "native function without body or with effects",
-            ));
-        }
-        let scalar = |ty: &IrTy| matches!(ty, IrTy::Unit | IrTy::Int | IrTy::Bool);
-        if !scalar(&s.result) {
-            return Err(reject(s.item.span, "native result"));
+        if s.effects.tail.is_some()
+            || s.effects
+                .operations
+                .iter()
+                .any(|op| !ir::CONSOLE.contains(&program.program().operations[op.0].name.as_str()))
+        {
+            return Err(reject(s.item.span, "native effect"));
         }
         for b in &f.blocks {
-            if b.unwind.is_some() {
-                return Err(reject(b.span, "native unwind"));
-            }
             for d in b
                 .params
                 .iter()
                 .chain(b.instructions.iter().map(|i| &i.result))
             {
-                if !scalar(&d.ty) {
-                    return Err(reject(d.span, "native scalar"));
-                }
                 if !narrow(d.span) {
                     return Err(reject(d.span, "native span width"));
                 }
             }
             for i in &b.instructions {
                 match &i.op {
-                    Op::Literal(_) | Op::CheckedAdd(..) | Op::CheckedDiv(..) => (),
-                    Op::Call {
-                        target: Callee::Direct(_),
-                        effects,
-                        ..
-                    } if *effects == ir::Effects::default() => count += 1,
-                    _ => return Err(reject(i.result.span, "native instruction")),
+                    Op::Call { .. } => count += 1,
+                    Op::Perform(_, args) if args.len() != 1 || i.result.ty != IrTy::Unit => {
+                        return Err(reject(i.result.span, "native perform"));
+                    }
+                    _ => {}
                 }
             }
             let t = b.terminator.as_ref().unwrap();
-            // An explicit trap is the failed `assert` of ADR 0274; it reaches
-            // the runtime as TrapCode::Explicit, which the host reports as
-            // SHK-R003 with the static message.
-            if !matches!(
-                &t.kind,
-                Exit::Return(_) | Exit::Jump(_) | Exit::Branch { .. }
-            ) && !matches!(&t.kind, Exit::Trap { code, .. } if code == EXPLICIT_TRAP)
-            {
+            if matches!(&t.kind, Exit::Trap{code,..} if code!=EXPLICIT_TRAP && code!="SHK-R004") {
                 return Err(reject(t.span, "native exit"));
             }
             if matches!(t.kind, Exit::Trap { .. }) && !narrow(t.span) {
@@ -128,10 +112,10 @@ fn check(program: &ir::Verified<'_>) -> Result<abi::Plan, Error> {
     Ok(plan)
 }
 
-/// The only diagnostic code an explicit Core trap may carry natively.
+/// Diagnostic code for a failed assertion.
 pub const EXPLICIT_TRAP: &str = "SHK-R003";
 
-/// Runtime entry points the generated code may import, by [`abi::SYMBOLS`]
+/// Common scalar runtime entry points, by [`abi::SYMBOLS`]
 /// name: the JIT must bind each of these before finalizing.
 pub const IMPORTS: &[&str] = &[
     "shiki_rt_enter",
@@ -188,19 +172,57 @@ pub fn generate<M: Module>(m: &mut M, program: &ir::Verified<'_>) -> Result<Gene
     };
     let mut out = Generated::default();
     let funcs = &program.program().functions;
+    // Keep the unboxed fast path of ADR 0273 for scalar-only modules.
+    out.slots = funcs.iter().any(|f| {
+        if f.declaration.is_some() || f.lifted.is_some() {
+            return true;
+        }
+        f.blocks.iter().any(|b| {
+            let scalar = |ty: &IrTy| matches!(ty, IrTy::Bool | IrTy::Unit | IrTy::Int);
+            let simple_exit = match &b.terminator.as_ref().unwrap().kind {
+                Exit::Jump(_) | Exit::Branch { .. } | Exit::Return(_) => true,
+                Exit::Trap { code, .. } => code == EXPLICIT_TRAP,
+                _ => false,
+            };
+            !simple_exit
+                || b.unwind.is_some()
+                || b.params.iter().any(|p| !scalar(&p.ty))
+                || b.instructions.iter().any(|i| {
+                    !matches!(
+                        i.op,
+                        Op::Literal(_)
+                            | Op::CheckedAdd(..)
+                            | Op::CheckedDiv(..)
+                            | Op::Call {
+                                target: Callee::Direct(_),
+                                ..
+                            }
+                    )
+                })
+        })
+    });
+    if out.slots {
+        emit::slots::imports(m)?;
+    }
+
     for (n, f) in funcs.iter().enumerate() {
         let s = &f.signature;
-        let args = f.blocks[0]
-            .params
-            .iter()
-            .map(|d| plan.functions[n].values[&d.id])
-            .collect::<Vec<_>>();
-        let layout = width
-            .call(&args, Repr::of(program, &s.result).unwrap(), false)
-            .unwrap();
         let mut sig = m.make_signature();
-        sig.params
-            .extend(layout.args.into_iter().map(|s| param(ptr, s)));
+        if out.slots {
+            sig.params.extend([AbiParam::new(ptr); 5]);
+        } else {
+            let args = f.blocks[0]
+                .params
+                .iter()
+                .map(|d| plan.functions[n].values[&d.id])
+                .collect::<Vec<_>>();
+            let layout = width
+                .call(&args, Repr::of(program, &s.result).unwrap(), false)
+                .unwrap();
+
+            sig.params
+                .extend(layout.args.into_iter().map(|s| param(ptr, s)));
+        }
         sig.returns.push(AbiParam::new(I32));
         out.functions
             .push(m.declare_function(&format!("shiki_fn_{n}"), Linkage::Local, &sig)?);
@@ -217,7 +239,19 @@ pub fn generate<M: Module>(m: &mut M, program: &ir::Verified<'_>) -> Result<Gene
         ctx.func.signature = m.declarations().get_function_decl(id).signature.clone();
         ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, id.as_u32());
         let b = FunctionBuilder::new(&mut ctx.func, &mut fb);
-        emit::translate(m, b, &mut rt, &mut out, n, f)?;
+        if out.slots {
+            emit::slots::translate(
+                m,
+                b,
+                &mut rt,
+                &mut out,
+                n,
+                program.program(),
+                &plan.functions[n],
+            )?;
+        } else {
+            emit::translate(m, b, &mut rt, &mut out, n, f)?;
+        }
         cranelift_codegen::verify_function(&ctx.func, m.isa().flags())
             .map_err(|e| Error::Verification(e.to_string()))?;
         out.clif.push_str(&ctx.func.display().to_string());
@@ -236,7 +270,8 @@ pub fn object(
     use cranelift_codegen::ir::InstBuilder;
     use cranelift_module::{DataDescription, default_libcall_names};
     use cranelift_object::{ObjectBuilder, ObjectModule};
-    let core = ir::lower_checked_to_core(checked).map_err(Error::Unsupported)?;
+    let core = ir::lower_checked_to_core_with(checked, ir::Extensions::NATIVE)
+        .map_err(Error::Unsupported)?;
     let verified = ir::verify(&core).map_err(|e| reject(e[0].span, "unverified Core IR"))?;
     let main = ["main", "@::main"]
         .iter()
@@ -258,16 +293,12 @@ pub fn object(
         .iter()
         .flat_map(|f| &f.blocks)
         .flat_map(|b| {
-            b.instructions
-                .iter()
-                .filter(|i| matches!(i.op, Op::CheckedAdd(..) | Op::CheckedDiv(..)))
-                .map(|i| i.result.span)
-                .chain(
-                    b.terminator
-                        .iter()
-                        .filter(|t| matches!(t.kind, Exit::Trap { .. }))
-                        .map(|t| t.span),
-                )
+            b.instructions.iter().map(|i| i.result.span).chain(
+                b.terminator
+                    .iter()
+                    .filter(|t| matches!(t.kind, Exit::Trap { .. }))
+                    .map(|t| t.span),
+            )
         })
         .collect::<Vec<_>>();
     let data = m.declare_data("shiki_program_frames", Linkage::Export, false, false)?;
@@ -289,7 +320,21 @@ pub fn object(
     let args = b.block_params(block).to_vec();
     let callee = m.declare_func_in_func(generated.functions[main], b.func);
     let count = if sig.result == IrTy::Unit { 1 } else { 2 };
-    let call = b.ins().call(callee, &args[..count]);
+    let call = if generated.slots {
+        let null = b.ins().iconst(m.isa().pointer_type(), 0);
+        // The host runtime owns the counters. Keep the exported ADR 0275
+        // entry point at (ctx, scratch) for both internal conventions.
+        let counts = b.ins().load(
+            m.isa().pointer_type(),
+            cranelift_codegen::ir::MemFlagsData::new(),
+            args[0],
+            std::mem::offset_of!(abi::RtContext, user) as i32,
+        );
+        b.ins()
+            .call(callee, &[args[0], null, null, args[1], counts])
+    } else {
+        b.ins().call(callee, &args[..count])
+    };
     let status = b.inst_results(call)[0];
     b.ins().return_(&[status]);
     b.seal_all_blocks();

@@ -1,0 +1,5 @@
+fn main() {
+  let a = [42]
+  let f = fn(i: Int) -> Int { a[i] }
+  let x = f(1)
+}

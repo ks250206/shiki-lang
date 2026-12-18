@@ -108,6 +108,22 @@ pub fn compile_verified(verified: &ir::Verified<'_>) -> Result<Jit, Rejection> {
     for (name, address) in IMPORTS.iter().zip(callbacks) {
         builder.symbol(*name, address);
     }
+    unsafe extern "C" {
+        fn shiki_rt_frame();
+        fn shiki_rt_finish();
+        fn shiki_rt_word();
+        fn shiki_rt_value();
+        fn shiki_rt_edge();
+    }
+    for (name, ptr) in [
+        ("shiki_rt_frame", shiki_rt_frame as *const u8),
+        ("shiki_rt_finish", shiki_rt_finish as *const u8),
+        ("shiki_rt_word", shiki_rt_word as *const u8),
+        ("shiki_rt_value", shiki_rt_value as *const u8),
+        ("shiki_rt_edge", shiki_rt_edge as *const u8),
+    ] {
+        builder.symbol(name, ptr);
+    }
     let mut module = JITModule::new(builder);
     let generated = generate(&mut module, verified).map_err(|e| match e {
         Error::Unsupported(u) => Rejection::Unsupported(u),
@@ -178,6 +194,32 @@ impl Jit {
     /// code, span, message and backtrace; past `deadline` the call stops at
     /// its next function entry or cycle edge and reports `SHK-R009`.
     pub fn call(&self, f: FnId, deadline: Option<Deadline>) -> Fallible<Literal> {
+        let mut counts = Counts::default();
+        let result = self.call_counted(f, deadline, &mut counts);
+        if std::env::var_os("SHIKI_NATIVE_COUNTS").is_some() {
+            eprintln!(
+                "alloc_count={} free_count={}",
+                counts.alloc_count, counts.free_count
+            );
+        }
+        result
+    }
+    pub fn call_counted(
+        &self,
+        f: FnId,
+        deadline: Option<Deadline>,
+        counts: &mut Counts,
+    ) -> Fallible<Literal> {
+        self.call_with_output(f, deadline, counts, None)
+    }
+    pub fn call_with_output(
+        &self,
+        f: FnId,
+        deadline: Option<Deadline>,
+        counts: &mut Counts,
+        output: Option<&mut Vec<u8>>,
+    ) -> Fallible<Literal> {
+        *counts = Counts::default();
         if self.params.get(f.0) != Some(&0) {
             return Err(Diagnostic::new(
                 "SHK-T001",
@@ -191,6 +233,7 @@ impl Jit {
             error: None,
             deadline: deadline.map(|d| d.at),
             ticks: 0,
+            output,
         };
         // Every field is an integer or a raw pointer; no host callbacks or
         // cancellation word are offered to the subset.
@@ -202,31 +245,61 @@ impl Jit {
         // SAFETY: entry is finalized code of this module with the layout
         // native_abi::PointerWidth::call gives a zero-argument function of
         // this result type; rt and ctx outlive the synchronous call.
-        let (status, value) = unsafe {
-            match self.results[f.0] {
-                IrTy::Int => {
-                    let mut out = 0i64;
-                    let code: unsafe extern "C" fn(*mut RtContext, *mut i64) -> u32 =
-                        std::mem::transmute(entry);
-                    (code(ctx_ptr, &mut out), Literal::Int(out))
-                }
-                IrTy::Bool => {
-                    let mut out = 0u8;
-                    let code: unsafe extern "C" fn(*mut RtContext, *mut u8) -> u32 =
-                        std::mem::transmute(entry);
-                    (code(ctx_ptr, &mut out), Literal::Bool(out != 0))
-                }
-                IrTy::Unit => {
-                    let code: unsafe extern "C" fn(*mut RtContext) -> u32 =
-                        std::mem::transmute(entry);
-                    (code(ctx_ptr), Literal::Unit)
-                }
-                _ => {
-                    return Err(Diagnostic::new(
-                        "SHK-T001",
-                        Span::default(),
-                        format!("native call to f{} has non-scalar result", f.0),
-                    ));
+        let (status, value) = if self.generated.slots {
+            let mut out = 0i64;
+            // SAFETY: slot functions all use this internal ABI. The two nulls
+            // denote an entry with no parent and no incoming argument record.
+            let code: unsafe extern "C" fn(
+                *mut RtContext,
+                *mut (),
+                *const (),
+                *mut i64,
+                *mut Counts,
+            ) -> u32 = unsafe { std::mem::transmute(entry) };
+            let status = unsafe {
+                code(
+                    ctx_ptr,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &mut out,
+                    counts,
+                )
+            };
+            (
+                status,
+                match self.results[f.0] {
+                    IrTy::Int => Literal::Int(out),
+                    IrTy::Bool => Literal::Bool(out != 0),
+                    _ => Literal::Unit,
+                },
+            )
+        } else {
+            unsafe {
+                match self.results[f.0] {
+                    IrTy::Int => {
+                        let mut out = 0i64;
+                        let code: unsafe extern "C" fn(*mut RtContext, *mut i64) -> u32 =
+                            std::mem::transmute(entry);
+                        (code(ctx_ptr, &mut out), Literal::Int(out))
+                    }
+                    IrTy::Bool => {
+                        let mut out = 0u8;
+                        let code: unsafe extern "C" fn(*mut RtContext, *mut u8) -> u32 =
+                            std::mem::transmute(entry);
+                        (code(ctx_ptr, &mut out), Literal::Bool(out != 0))
+                    }
+                    IrTy::Unit => {
+                        let code: unsafe extern "C" fn(*mut RtContext) -> u32 =
+                            std::mem::transmute(entry);
+                        (code(ctx_ptr), Literal::Unit)
+                    }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "SHK-T001",
+                            Span::default(),
+                            format!("native call to f{} has non-scalar result", f.0),
+                        ));
+                    }
                 }
             }
         };
@@ -257,9 +330,17 @@ impl Jit {
     }
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Counts {
+    pub alloc_count: usize,
+    pub free_count: usize,
+}
+
 /// Per-call state behind `RtContext::user`.
 struct Runtime<'a> {
     frames: &'a [Frame],
+    output: Option<&'a mut Vec<u8>>,
     /// Caller locations of the active frames below the current one.
     callers: Vec<u32>,
     error: Option<Diagnostic>,
@@ -279,7 +360,7 @@ impl Runtime<'_> {
             let f = &self.frames[caller as usize];
             d.push_frame(&f.name, f.span);
         }
-        self.error = Some(d);
+        self.error.get_or_insert(d);
         1
     }
 
@@ -349,12 +430,16 @@ extern "C" fn poll(ctx: &mut RtContext) -> u32 {
     }
 }
 
+#[unsafe(export_name = "shiki_jit_trap")]
 extern "C" fn trap(ctx: &mut RtContext, t: &Trap) -> u32 {
     let rt = unsafe { runtime(ctx) };
     let code = match t.code {
         n if n == TrapCode::Overflow as u32 => "SHK-R001",
         n if n == TrapCode::DivideByZero as u32 => "SHK-R002",
         n if n == TrapCode::Explicit as u32 => EXPLICIT_TRAP,
+        n if n == TrapCode::Bounds as u32 => "SHK-R007",
+        n if n == TrapCode::ValueDepth as u32 => "SHK-R005",
+        n if n == TrapCode::Contract as u32 => "SHK-R004",
         _ => "SHK-B002",
     };
     let span = Span {
@@ -362,10 +447,24 @@ extern "C" fn trap(ctx: &mut RtContext, t: &Trap) -> u32 {
         start: t.span.start as usize,
         end: t.span.end as usize,
     };
-    // The message lives in the finalized module's data.
+    // Copy the message before a dynamic bounds buffer goes out of scope.
     let message = unsafe { std::slice::from_raw_parts(t.message, t.len) };
     rt.fail(
         t.frame,
         Diagnostic::new(code, span, String::from_utf8_lossy(message)),
     )
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn shiki_jit_write(ctx: &mut RtContext, bytes: *const u8, len: usize) {
+    use std::io::Write;
+    // SAFETY: synchronous host call from the value printer, which keeps
+    // its bytes and context alive until this callback returns.
+    let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
+    let rt = unsafe { runtime(ctx) };
+    if let Some(out) = &mut rt.output {
+        out.extend_from_slice(bytes);
+    } else {
+        let _ = std::io::stdout().lock().write_all(bytes);
+    }
 }

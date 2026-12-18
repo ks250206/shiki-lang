@@ -373,8 +373,13 @@ fn run_on(
             Engine::Jit(jit) => {
                 use shiki_interpreter::native_codegen::jit::Deadline;
                 let timeout = case.timeout_ms.or(run_options.timeout_ms);
-                jit.call(natives[_index].unwrap(), timeout.map(Deadline::after))
-                    .map(|_| None)
+                jit.call_with_output(
+                    natives[_index].unwrap(),
+                    timeout.map(Deadline::after),
+                    &mut Default::default(),
+                    (!options.no_capture).then_some(&mut output),
+                )
+                .map(|_| None)
             }
             #[cfg(target_family = "wasm")]
             Engine::Never(_) => unreachable!(),

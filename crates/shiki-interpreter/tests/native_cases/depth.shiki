@@ -1,0 +1,9 @@
+enum List { Nil, Cons(Int, List) }
+fn main() {
+  let mut a = List.Nil
+  let mut i = 0
+  while i < 100001 {
+    a = List.Cons(i, a)
+    i = i + 1
+  }
+}

@@ -199,7 +199,7 @@ fn object_only_and_refusal_preserve_output() {
         if release {
             cmd.arg("--release");
         } else {
-            fs::write(&src, "fn main() effects { Console } { println(1) }").unwrap();
+            fs::write(&src, "fn main() effects { Console } { println(1.5) }").unwrap();
         }
         let result = cmd.arg("--format=json").output().unwrap();
         assert_eq!(result.status.code(), Some(1), "{result:?}");
@@ -240,4 +240,102 @@ fn release_and_wasi_keep_the_legacy_backend() {
         trace.matches("\"actualRoute\":\"legacy_fallback\"").count(),
         2
     );
+}
+
+#[test]
+fn phase_1c_diagnostics_and_release_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let cases =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../shiki-interpreter/tests/native_cases");
+    for case in fs::read_dir(cases).unwrap() {
+        let path = case.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("shiki") {
+            continue;
+        }
+        fs::copy(&path, dir.join("式.shiki")).unwrap();
+        success(build(dir, "app.exe").output().unwrap());
+        for json in [false, true] {
+            let run = |target: &str| {
+                let mut c = if target == "object" {
+                    Command::new(dir.join("app.exe"))
+                } else {
+                    let mut c = Command::new(CLI);
+                    c.args(["run", "式.shiki", "--target", target]);
+                    c
+                };
+                if json {
+                    c.arg("--format=json");
+                }
+                if target != "interpreter" {
+                    c.env("SHIKI_NATIVE_COUNTS", "1");
+                }
+                c.current_dir(dir)
+                    .env("SHIKI_BACKTRACE", "full")
+                    .env("SHIKI_EXCERPT", "0")
+                    .output()
+                    .unwrap()
+            };
+            let reference = run("interpreter");
+            let mut counts = vec![];
+            for target in ["jit", "object"] {
+                let actual = run(target);
+                assert_eq!(
+                    actual.status.code(),
+                    reference.status.code(),
+                    "{path:?} {target}: {actual:?}"
+                );
+                assert_eq!(actual.stdout, reference.stdout, "{path:?} {target}");
+                let stderr = String::from_utf8(actual.stderr).unwrap();
+                let mut diagnostic = String::new();
+                for line in stderr.split_inclusive('\n') {
+                    if let Some(row) = line.strip_prefix("alloc_count=") {
+                        let (alloc, free) = row.trim().split_once(" free_count=").unwrap();
+                        assert_eq!(alloc, free, "{path:?} {target}");
+                        counts.push(free.parse::<usize>().unwrap());
+                    } else {
+                        diagnostic.push_str(line);
+                    }
+                }
+                assert_eq!(
+                    diagnostic.as_bytes(),
+                    reference.stderr,
+                    "{path:?} {target} json={json}"
+                );
+            }
+            assert_eq!(counts.len(), 2, "{path:?}");
+            assert_eq!(counts[0], counts[1], "{path:?}");
+            assert!(counts[0] > 0);
+        }
+    }
+}
+
+#[test]
+fn cancelled_frames_run_cleanup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("式.shiki"),"fn main() effects { Console } { let a = [1]\n defer { println(a) }\n errdefer { println(2) }\n loop {} }").unwrap();
+    success(build(dir, "app.exe").output().unwrap());
+    let mut jit = Command::new(CLI);
+    jit.args(["run", "式.shiki", "--target", "jit"]);
+    let mut obj = Command::new(dir.join("app.exe"));
+    let mut reports = vec![];
+    for cmd in [&mut jit, &mut obj] {
+        let run = cmd
+            .current_dir(dir)
+            .env("SHIKI_NATIVE_TIMEOUT_MS", "10")
+            .env("SHIKI_NATIVE_COUNTS", "1")
+            .arg("--format=json")
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(1));
+        assert_eq!(run.stdout, b"2\n[1]\n");
+        let stderr = String::from_utf8(run.stderr).unwrap();
+        assert!(stderr.contains("alloc_count=1 free_count=1"), "{stderr}");
+        let report: Value =
+            serde_json::from_str(stderr.lines().find(|s| s.starts_with('{')).unwrap()).unwrap();
+        assert_eq!(report["code"], "SHK-R009");
+        reports.push(report);
+    }
+    assert_eq!(reports[0], reports[1]);
 }

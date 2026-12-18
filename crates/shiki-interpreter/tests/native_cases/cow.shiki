@@ -1,0 +1,13 @@
+fn main() effects { Console } {
+  let mut a = [1, 2, 3]
+  let b = a
+  let v = a.view(1, 3)
+  a[1] = 99
+  a = a.push(5)
+  println(a)
+  println(b)
+  println(v)
+  let s = "式🦀x".view(0, 2)
+  println(s)
+  println(s.to_string() + "!")
+}
