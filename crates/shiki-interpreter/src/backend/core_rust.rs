@@ -34,6 +34,10 @@ fn list(items: impl Iterator<Item = String>) -> String {
 fn tuple(items: impl Iterator<Item = String>) -> String {
     format!("({})", items.map(|x| format!("{x},")).collect::<String>())
 }
+fn aggregate_depth(children: impl Iterator<Item = String>) -> String {
+    let parts = list(children.map(|x| format!("{x}.depth()")));
+    format!("1+[{parts}].into_iter().max().unwrap_or(0usize)")
+}
 fn read(v: ValueId) -> String {
     format!("v{}.as_ref().unwrap().clone()", v.0)
 }
@@ -64,14 +68,14 @@ impl Emitter<'_> {
             IrTy::Bool => "bool".into(),
             IrTy::String => "Rc<str>".into(),
             IrTy::StrView => "Text".into(),
-            IrTy::Array(x) => format!("Rc<Vec<{}>>", self.ty(x)),
-            IrTy::Slice(x) => format!("Slice<{}>", self.ty(x)),
+            IrTy::Array(x) => format!("Cached<Rc<Vec<{}>>>", self.ty(x)),
+            IrTy::Slice(x) => format!("Cached<Slice<{}>>", self.ty(x)),
             IrTy::Param(i) => format!("T{}", i.0),
             IrTy::Environment(f) => {
                 tuple(self.p().functions[f.0].captures.iter().map(|x| self.ty(x)))
             }
             IrTy::Function(args, r, _) => self.fun(args.iter(), r),
-            IrTy::Dyn(id, _) => format!("D{}", id.0),
+            IrTy::Dyn(id, _) => format!("Cached<D{}>", id.0),
             IrTy::Adt(id, args) => {
                 let name = &self.p().adts[id.0].item.name;
                 let ts = args.iter().map(|x| self.ty(x));
@@ -79,14 +83,14 @@ impl Emitter<'_> {
                     TUPLE => tuple(ts),
                     "Option" | "Result" => format!("{name}<{}>", list(ts)),
                     _ if inline(&self.p().adts[id.0]) => format!("A{}<{}>", id.0, list(ts)),
-                    _ => format!("Rc<A{}<{}>>", id.0, list(ts)),
+                    _ => format!("Cached<Rc<A{}<{}>>>", id.0, list(ts)),
                 }
             }
         }
     }
     fn fun<'a>(&self, args: impl Iterator<Item = &'a IrTy>, r: &IrTy) -> String {
         format!(
-            "Fun<dyn Fn(usize,&'static str,{}) -> Run<{}>>",
+            "Cached<Fun<dyn Fn(usize,&'static str,{}) -> Run<{}>>>",
             list(args.map(|x| self.ty(x))),
             self.ty(r)
         )
@@ -163,6 +167,23 @@ impl Emitter<'_> {
         } else {
             format!("Rc<A{i}<{ts}>>")
         };
+        if name == TUPLE || inline(a) {
+            let depth_bounds = list((0..n).map(|j| format!("T{j}:Depth")));
+            let (ty, depth) = if name == TUPLE {
+                (
+                    tuple((0..n).map(|j| format!("T{j}"))),
+                    aggregate_depth((0..n).map(|j| format!("self.{j}"))),
+                )
+            } else {
+                // Inline ADTs have only scalar fields.
+                (repr.clone(), "1".into())
+            };
+            writeln!(
+                out,
+                "impl<{depth_bounds}> Depth for {ty}{{fn depth(&self)->usize{{{depth}}}}}"
+            )
+            .unwrap();
+        }
         let rust = match &a.shape {
             Shape::Record(fs) => {
                 let is_tuple = name == TUPLE;
@@ -360,7 +381,7 @@ impl Emitter<'_> {
         {
             read(v)
         } else {
-            format!("&*{}", read(v))
+            format!("&**{}", read(v))
         }
     }
     fn variant(&self, t: &IrTy, v: VariantId, args: Option<String>) -> (String, usize) {
@@ -389,13 +410,22 @@ impl Emitter<'_> {
         };
         (s, n)
     }
-    fn adapter(&self, f: FnId, env: String, closure: bool) -> String {
+    fn adapter(&self, f: FnId, env: String, closure: bool, at: &str) -> String {
         let func = &self.p().functions[f.0];
         let n = func.signature.params.len() - 1;
         let xs = list((0..n).map(|j| format!("x{j}")));
         if closure && let Some(target) = func.item_target() {
-            return format!("Fun(Rc::new(move |d,_,{xs}|f{}(d,{xs})))", target.0);
+            return format!(
+                "Cached{{depth:1,data:Fun(Rc::new(move |d,_,{xs}|f{}(d,{xs})))}}",
+                target.0
+            );
         }
+        // The environment is a compiler tuple, not an extra value level.
+        let depth = if closure {
+            aggregate_depth((0..func.captures.len()).map(|j| format!("env.{j}")))
+        } else {
+            "env.depth()".into()
+        };
         let (site, guard) = if closure {
             (
                 "at",
@@ -408,7 +438,7 @@ impl Emitter<'_> {
             ("_", String::new())
         };
         format!(
-            "{{let env={env};Fun(Rc::new(move |d,{site},{xs}|{{{guard}f{}(d,env.clone(),{xs})}}))}}",
+            "{{let env={env};Cached{{depth:checked_depth({depth},{at})?,data:Fun(Rc::new(move |d,{site},{xs}|{{{guard}f{}(d,env.clone(),{xs})}}))}}}}",
             f.0
         )
     }
@@ -430,6 +460,20 @@ impl Emitter<'_> {
             } else {
                 get(v)
             }
+        };
+        let aggregate = |value: String, children: &[ValueId]| {
+            if let IrTy::Adt(id, _) = ty {
+                let adt = &self.p().adts[id.0];
+                if inline(adt) || matches!(adt.item.name.as_str(), TUPLE | "Option" | "Result") {
+                    return format!("checked_value({value},{at})?");
+                }
+            }
+            let depth = aggregate_depth(
+                children
+                    .iter()
+                    .map(|v| format!("v{}.as_ref().unwrap()", v.0)),
+            );
+            format!("Cached{{depth:checked_depth({depth},{at})?,data:{value}}}")
         };
         let binary = |a: &ValueId, b: &ValueId, op: &str| {
             format!("check({}.checked_{op}({}),{at})?", get(a), get(b))
@@ -497,7 +541,7 @@ impl Emitter<'_> {
                 fields.sort_by_key(|x| x.0);
                 let xs = fields.iter().map(|x| get(&x.1));
                 if self.p().adts[id.0].item.name == TUPLE {
-                    tuple(xs)
+                    aggregate(tuple(xs), &[])
                 } else {
                     let value = format!(
                         "A{}{}",
@@ -505,31 +549,39 @@ impl Emitter<'_> {
                         tuple(xs.chain(["std::marker::PhantomData".into()]))
                     );
                     if inline(&self.p().adts[id.0]) {
-                        value
+                        aggregate(value, &[])
                     } else {
-                        format!("Rc::new({value})")
+                        aggregate(
+                            format!("Rc::new({value})"),
+                            &fields.iter().map(|x| x.1).collect::<Vec<_>>(),
+                        )
                     }
                 }
             }
             Field(v, j) | Capture(v, j) => format!("{}.{}.clone()", get(v), j.0),
-            Variant(id, vs) => self.variant(ty, *id, Some(args(vs))).0,
+            Variant(id, vs) => aggregate(self.variant(ty, *id, Some(args(vs))).0, vs),
             IsVariant(v, id) => format!(
                 "matches!({},{})",
                 self.scrutinee(types[v], *v),
                 self.variant(types[v], *id, None).0
             ),
             Environment(_, vs) => tuple(vs.iter().map(get)),
-            Closure(f, v) => self.adapter(*f, get(v), true),
+            Closure(f, v) => self.adapter(*f, get(v), true, &at),
             MakeDyn { value, methods } => {
                 let IrTy::Dyn(id, _) = ty else { unreachable!() };
                 format!(
-                    "D{}(Rc::new({}),{})",
+                    "Cached{{depth:checked_depth(v{}.as_ref().unwrap().depth(),{at})?,data:D{}(Rc::new({}),{})}}",
+                    value.0,
                     id.0,
                     get(value),
-                    list(methods.iter().map(|&f| self.adapter(f, get(value), false)))
+                    list(
+                        methods
+                            .iter()
+                            .map(|&f| self.adapter(f, get(value), false, &at))
+                    )
                 )
             }
-            Array(vs) => format!("Rc::new(vec![{}])", args(vs)),
+            Array(vs) => aggregate(format!("Rc::new(vec![{}])", args(vs)), vs),
             Text(s) => format!("Rc::<str>::from({s:?})"),
             Length(v) if matches!(types[v], IrTy::String | IrTy::StrView) => {
                 format!("{}.chars().count() as i64", get(v))
@@ -545,13 +597,13 @@ impl Emitter<'_> {
                 index,
                 value,
             } => format!(
-                "{{let mut a={};let i=idx({},a.len(),{at})?;Rc::make_mut(&mut a)[i]={};a}}",
+                "{{let mut a={};let i=idx({},a.len(),{at})?;let x={};let data=a.deepen(&x,{at})?;data[i]=x;a}}",
                 take(source),
                 get(index),
                 get(value)
             ),
             Push(v, x) => format!(
-                "{{let mut a={};Rc::make_mut(&mut a).push({});a}}",
+                "{{let mut a={};let x={};a.deepen(&x,{at})?.push(x);a}}",
                 take(v),
                 get(x)
             ),
@@ -561,10 +613,15 @@ impl Emitter<'_> {
                 get(b)
             ),
             Own(v) if matches!(ty, IrTy::String) => format!("Rc::<str>::from(&*{})", get(v)),
-            Own(v) => format!("Rc::new({}.to_vec())", get(v)),
+            Own(v) => format!(
+                "{{let s={};Cached{{depth:s.depth,data:Rc::new(s.to_vec())}}}}",
+                get(v)
+            ),
             View { source, start, end } => {
                 let base = match types[source] {
-                    IrTy::Slice(_) | IrTy::StrView => "let base=s.1;let data=s.0;",
+                    IrTy::Slice(_) => "let base=s.1;let data=s.data.0;",
+                    IrTy::Array(_) => "let base=0;let data=s.data;",
+                    IrTy::StrView => "let base=s.1;let data=s.0;",
                     _ => "let base=0;let data=s;",
                 };
                 let body = if matches!(ty, IrTy::StrView) {
@@ -572,7 +629,9 @@ impl Emitter<'_> {
                         "let(a,b)=range(a,b,s.chars().count(),{at})?;let off=|i|s.char_indices().nth(i).map_or(s.len(),|x|x.0);let(a,b)=(off(a),off(b));{base}Text(data,base+a,base+b)"
                     )
                 } else {
-                    format!("let(a,b)=range(a,b,s.len(),{at})?;{base}Slice(data,base+a,base+b)")
+                    format!(
+                        "let(a,b)=range(a,b,s.len(),{at})?;{base}Cached{{depth:s.depth,data:Slice(data,base+a,base+b)}}"
+                    )
                 };
                 format!(
                     "{{let s={};let a={};let b={};{body}}}",

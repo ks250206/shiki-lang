@@ -101,3 +101,45 @@ impl Fault {
         trap(&position,self.code,self.message)
     }
 }
+
+// ADR 0117 / 0153. Only statically bounded products inspect their fields.
+// Recursive edges and collections carry their depth across clones and views.
+const VALUE_LIMIT: usize = if cfg!(target_os = "wasi") { 10_000 }
+    else if cfg!(target_family = "wasm") { 512 } else { 100_000 };
+trait Depth { fn depth(&self) -> usize; }
+macro_rules! scalar { ($($t:ty),*) => {$(impl Depth for $t {
+    fn depth(&self) -> usize { 0 }
+})*} }
+scalar!(i64, bool, (), Rc<str>, Text);
+impl<T:Depth> Depth for Option<T> {
+    fn depth(&self) -> usize { 1 + self.as_ref().map_or(0, Depth::depth) }
+}
+impl<T:Depth,E:Depth> Depth for Result<T,E> {
+    fn depth(&self) -> usize { 1 + match self { Ok(x) => x.depth(), Err(x) => x.depth() } }
+}
+fn checked_depth(depth:usize, at:&'static str) -> Run<usize> {
+    if depth > VALUE_LIMIT { Err(fault(at,"SHK-R005","value depth limit exceeded")) }
+    else { Ok(depth) }
+}
+fn checked_value<T:Depth>(x:T, at:&'static str) -> Run<T> {
+    checked_depth(x.depth(), at)?;
+    Ok(x)
+}
+#[derive(Clone)]
+struct Cached<T> { data:T, depth:usize }
+impl<T> Depth for Cached<T> { fn depth(&self) -> usize { self.depth } }
+impl<T> std::ops::Deref for Cached<T> {
+    type Target=T;
+    fn deref(&self) -> &T { &self.data }
+}
+impl<T:Show> Show for Cached<T> {
+    fn show(&self,f:&mut std::fmt::Formatter)->std::fmt::Result { self.data.show(f) }
+    fn nested(&self,f:&mut std::fmt::Formatter)->std::fmt::Result { self.data.nested(f) }
+}
+impl<T:Depth+Clone> Cached<Rc<Vec<T>>> {
+    // Like the interpreter, retain the upper bound when replacing an element.
+    fn deepen(&mut self, x:&T, at:&'static str) -> Run<&mut Vec<T>> {
+        self.depth = checked_depth(self.depth.max(1 + x.depth()), at)?;
+        Ok(Rc::make_mut(&mut self.data))
+    }
+}

@@ -63,6 +63,11 @@ fn main() effects { Console } {
  let xs = List.Cons(3, List.Cons(4, List.Nil))
  println(xs)
  println(sum(xs))
+ let mut lists = [List.Nil]
+ let before = lists.as_slice()
+ lists[0] = xs
+ println(before)
+ println(lists.as_slice().to_array().push(List.Nil))
  println(Pair { a: 1, b: true })
  println((1, true))
  println((1, "字"))
@@ -74,7 +79,7 @@ fn main() effects { Console } {
  println("a式字".view(1, 3).view(0, 1))
 }
 "#,
-        "Cons(3, Cons(4, Nil))\n7\nPair { a: 1, b: true }\n(1, true)\n(1, \"字\")\n[1, 2]\n[1, 9, 3]\n式\n",
+        "Cons(3, Cons(4, Nil))\n7\n[Nil]\n[Cons(3, Cons(4, Nil)), Nil]\nPair { a: 1, b: true }\n(1, true)\n(1, \"字\")\n[1, 2]\n[1, 9, 3]\n式\n",
         None,
     );
     compare(
@@ -361,4 +366,36 @@ fn build_routes_before_writing() {
         assert_eq!(fs::read(&artifact).unwrap(), b"keep");
     }
     build("mir", "core", "unsupported");
+}
+
+#[test]
+fn value_depth_traps_at_first_excess_constructor_and_unwinds() {
+    for (target, limit) in [("wasm", 10_000), ("native", 100_000)] {
+        let src = format!(
+            r#"enum L {{ Nil, Cons(Int, L) }}
+fn main() effects {{ Console }} {{
+  defer {{ println("cleanup") }}
+  let mut m = L.Nil
+  for i in 0..<{iterations} {{
+    if i == {last} {{ println("at limit") }}
+    m = L.Cons(i, m)
+    if i == {last} {{ println("past limit") }}
+  }}
+  println("built")
+}}
+"#,
+            iterations = limit + 1,
+            last = limit - 1,
+        );
+        let out = run(&src, target, "core", "core");
+        assert_eq!(out.status.code(), Some(1), "{target} {out:?}");
+        assert_eq!(out.stdout, b"at limit\ncleanup\n", "{target} {out:?}");
+        let d: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-R005", "{d}");
+        assert_eq!(d["message"], "value depth limit exceeded", "{d}");
+        let constructor = "L.Cons(i, m)";
+        let start = src.find(constructor).unwrap();
+        assert_eq!(d["span"]["startByte"], start, "{d}");
+        assert_eq!(d["span"]["endByte"], start + constructor.len(), "{d}");
+    }
 }
