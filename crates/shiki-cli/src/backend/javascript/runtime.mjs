@@ -120,6 +120,18 @@ function withConsole(ctx, span, body, handler) {
   const result = invoke({ ...ctx, emit, error: emit }, body, span);
   return handler ? result : variant("@tuple", [result, output], span);
 }
+async function withConsoleAsync(ctx, span, job, handler) {
+  let output = "", bytes = 0;
+  const emit = handler
+    ? (text, from, site) => invoke({ ...from, emit: ctx.emit, error: ctx.error }, handler, site, text)
+    : (text, from, site) => {
+        bytes += textSize(text);
+        if (bytes > 65536) fail(site, "SHK-R006", "Console.capture exceeds 64 KiB");
+        output += text;
+      };
+  const result = await runJob({ ...ctx, emit, error: emit }, job, span);
+  return handler ? result : variant("@tuple", [result, output], span);
+}
 // User effects (ADR 0060, 0154). `ctx.operations` maps each operation to
 // its innermost handler and the handlers outside it; a handler runs without
 // its own entry, so the same operation inside it forwards outward.
@@ -128,6 +140,12 @@ function handleOperation(ctx, op, span, body, handler) {
   const operations = new Map(ctx.operations ?? []);
   operations.set(op, { handler, outer });
   return invoke({ ...ctx, operations }, body, span);
+}
+async function handleOperationAsync(ctx, op, span, job, handler) {
+  const outer = ctx.operations?.get(op);
+  const operations = new Map(ctx.operations ?? []);
+  operations.set(op, { handler, outer });
+  return await runJob({ ...ctx, operations }, job, span);
 }
 function perform(ctx, op, span, args) {
   const frame = ctx.operations?.get(op);
@@ -290,8 +308,8 @@ async function join(ctx, jobs, span, select = false) {
   const scope = { parent: ctx.scope, end: undefined, waiters: new Set() };
   let first = -1;
   // Output streams in argument order (ADR 0166): the first unfinished task
-  // writes through, later ones buffer until every task before them settles.
-  const buffers = jobs.map(() => ""), done = jobs.map(() => false);
+  // writes through, later ones buffer per write until every task before them settles.
+  const buffers = jobs.map(() => []), done = jobs.map(() => false);
   let head = 0, written;
   const pass = text => {
     if (written === undefined && text) {
@@ -306,7 +324,10 @@ async function join(ctx, jobs, span, select = false) {
     done[i] = true;
     while (head < jobs.length && done[head]) {
       head++;
-      if (head < jobs.length) { pass(buffers[head]); buffers[head] = ""; }
+      if (head < jobs.length) {
+        for (const chunk of buffers[head]) pass(chunk);
+        buffers[head].length = 0;
+      }
     }
     // The parent waits once its own task is done; a finished worker is
     // progress.
@@ -323,9 +344,13 @@ async function join(ctx, jobs, span, select = false) {
     }
   };
   const tasks = [];
+  const captureErr = ctx.error === ctx.emit;
   for (let i = 0; i < jobs.length; i++) {
-    const emit = text => { if (i === head) pass(text); else buffers[i] += text; };
-    tasks.push(runJob({ ...ctx, workers, emit, scope }, jobs[i], span).then(
+    const emit = text => { if (i === head) pass(text); else buffers[i].push(text); };
+    const childCtx = captureErr
+      ? { ...ctx, workers, emit, error: emit, scope }
+      : { ...ctx, workers, emit, scope };
+    tasks.push(runJob(childCtx, jobs[i], span).then(
       value => { settle(i, false); return value; },
       error => { settle(i, true); throw error; }));
     if (select && i + 1 < jobs.length) {
@@ -802,6 +827,7 @@ function sortedCopy(ctx, v, span) {
 }
 function equal(a, b) {
   if (typeof a !== "object") return a === b;
+  if (a.complex) return Boolean(b.complex) && a.unit === b.unit && a.re === b.re && a.im === b.im;
   if (a.unit !== undefined) return a.unit === b.unit && a.value === b.value;
   if (a.enumSet !== undefined) return b.enumSet === a.enumSet && a.bits === b.bits;
   if (a.enumMap !== undefined) return b.enumMap === a.enumMap && equal(a.values, b.values);
@@ -1273,6 +1299,9 @@ function showValue(out, value, shape) {
     });
     return out.push("}");
   }
+  if (value.complex) {
+    return out.push("Complex(" + numberText(value.re) + ", " + numberText(value.im) + ")" + (value.unit !== undefined ? " " + value.unit : ""));
+  }
   if (value.unit !== undefined) {
     const x = value.value;
     const exponential = x !== 0 && Number.isFinite(x) && (Math.abs(x) < 1e-6 || Math.abs(x) >= 1e9);
@@ -1520,6 +1549,7 @@ function negate(value, bits, span) {
     if (flipped.length > 1048576) fail(span, "SHK-R001", "exact number exceeds 1048576 bytes");
     return record(value.name, { ...value.fields, canonical: flipped }, span);
   }
+  if (value?.complex) return makeComplex(-value.re, -value.im, value.unit);
   if (value?.dtype || value?.unit !== undefined) return scientificBinary(value, "*", -1);
   if (bits && wrap(-value, bits) !== -value) fail(span, "SHK-R001", "integer overflow");
   return -value;
@@ -1557,7 +1587,7 @@ function binary(a, op, b, bits, span, unit, dtype) {
     if (Number.isNaN(c)) return false;
     return op === "<" ? c < 0 : op === ">" ? c > 0 : op === "<=" ? c <= 0 : c >= 0;
   }
-  if (a?.dtype || b?.dtype || a?.unit !== undefined || b?.unit !== undefined) return scientificBinary(a, op, b, unit);
+  if (a?.complex || b?.complex || a?.dtype || b?.dtype || a?.unit !== undefined || b?.unit !== undefined) return scientificBinary(a, op, b, unit);
   if (op === "..<" || op === "..=") {
     // `'a'..='e'` yields each scalar value between the bounds (#216).
     if (typeof a === "string") {
@@ -2727,6 +2757,14 @@ function fromJS(type, value) {
     case "quantity":
       if (value?.unit === type[1]) return { unit: type[1], value: fromJS("F64", value.value) };
       break;
+    case "complex":
+      if (type[1] === null) {
+        if (value && typeof value === "object")
+          return makeComplex(fromJS("F64", value.re), fromJS("F64", value.im), undefined);
+      } else if (value?.unit === type[1]) {
+        return makeComplex(fromJS("F64", value.re), fromJS("F64", value.im), type[1]);
+      }
+      break;
     case "tensor": {
       const shape = value?.shape, data = value?.data;
       if (value?.dtype === type[1] && Array.isArray(shape) && equal(type[2], shape) &&
@@ -2765,6 +2803,10 @@ function toJS(type, value) {
   if (!Array.isArray(type)) return value;
   switch (type[0]) {
     case "quantity": return { unit: value.unit, value: value.value };
+    case "complex":
+      return value.unit !== undefined
+        ? { unit: value.unit, re: value.re, im: value.im }
+        : { re: value.re, im: value.im };
     case "tensor": return { dtype: value.dtype, shape: value.shape.slice(), data: value.data.slice() };
     case "iterator": return { *[Symbol.iterator]() {
       for (const item of iterable(value, root())) yield toJS(type[1], item);

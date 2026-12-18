@@ -1074,7 +1074,20 @@ pub fn open(dir: Option<&Path>) -> Result<Project> {
 
 pub fn resolve(dir: Option<&Path>, options: &Options, cmd: &str) -> Result<Project> {
     let root = root(dir)?;
-    match resolve_root(&root, options, cmd) {
+    resolve_with_entry(&root, None, options, cmd)
+}
+
+pub fn resolve_file(dir: &Path, entry: &Path, options: &Options, cmd: &str) -> Result<Project> {
+    resolve_with_entry(dir, Some(entry), options, cmd)
+}
+
+fn resolve_with_entry(
+    root: &Path,
+    entry_override: Option<&Path>,
+    options: &Options,
+    cmd: &str,
+) -> Result<Project> {
+    match resolve_root(root, entry_override, options, cmd) {
         // Without --locked or --offline, a lock that is stale only because
         // the sources of a path dependency changed is refreshed in place.
         Err(e)
@@ -1083,14 +1096,14 @@ pub fn resolve(dir: Option<&Path>, options: &Options, cmd: &str) -> Result<Proje
                 && !options.offline
                 && e.message.contains("changed; run shiki lock") =>
         {
-            match Relock::prepare(&root, None, options) {
+            match Relock::prepare(root, None, options) {
                 Ok(Some(relock)) if relock.paths_only() => {
-                    relock.write(&root)?;
+                    relock.write(root)?;
                     eprintln!(
                         "note: refreshed {} for changed path dependencies",
                         root.join("shiki.lock").display()
                     );
-                    resolve_root(&root, options, cmd)
+                    resolve_root(root, entry_override, options, cmd)
                 }
                 _ => Err(e),
             }
@@ -1099,7 +1112,12 @@ pub fn resolve(dir: Option<&Path>, options: &Options, cmd: &str) -> Result<Proje
     }
 }
 
-fn resolve_root(root: &Path, options: &Options, cmd: &str) -> Result<Project> {
+fn resolve_root(
+    root: &Path,
+    entry_override: Option<&Path>,
+    options: &Options,
+    cmd: &str,
+) -> Result<Project> {
     let root = root.to_owned();
     let path = root.join("shiki.lock");
     let updating = cmd == "lock";
@@ -1136,14 +1154,20 @@ fn resolve_root(root: &Path, options: &Options, cmd: &str) -> Result<Project> {
         ));
     }
     let src = &graph.packages[0].src;
-    let entry = if src.join("main.shiki").is_file() {
-        src.join("main.shiki")
-    } else {
-        src.join("lib.shiki")
+    let entry = match entry_override {
+        Some(path) => path.to_owned(),
+        None => {
+            let entry = if src.join("main.shiki").is_file() {
+                src.join("main.shiki")
+            } else {
+                src.join("lib.shiki")
+            };
+            if !entry.is_file() {
+                return Err(error(src, "expected src/main.shiki or src/lib.shiki"));
+            }
+            entry
+        }
     };
-    if !entry.is_file() {
-        return Err(error(src, "expected src/main.shiki or src/lib.shiki"));
-    }
     if updating {
         if let Some(old) = &previous {
             old.check_update(&graph.next, &path)?;

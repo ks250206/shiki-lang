@@ -701,6 +701,73 @@ function dgFixed(value, n, what) {
   return data;
 }
 const dgHex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+function dgUuidParse(text) {
+  if (text.length !== 36) digestFail("expected UUID in 8-4-4-4-12 notation");
+  if (text[8] !== "-" || text[13] !== "-" || text[18] !== "-" || text[23] !== "-")
+    digestFail("invalid UUID");
+  const hex = text.slice(0, 8) + text.slice(9, 13) + text.slice(14, 18) + text.slice(19, 23) + text.slice(24, 36);
+  if (!/^[0-9a-fA-F]{32}$/.test(hex)) digestFail("invalid UUID");
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+function dgUuidFormat(b) {
+  const h = dgHex(b);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+}
+function dgUuidStamp(raw, version) {
+  const b = Uint8Array.from(raw);
+  b[6] = (b[6] & 0x0f) | ((version & 0x0f) << 4);
+  b[8] = (b[8] & 0x3f) | 0x80;
+  return b;
+}
+const DG_ULID_ALPHA = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+function dgUlidEncode(val) {
+  let v = val, out = "";
+  for (let i = 0; i < 26; i++) {
+    out = DG_ULID_ALPHA[Number(v & 31n)] + out;
+    v >>= 5n;
+  }
+  return out;
+}
+function dgUlidDecode(s) {
+  if (s.length !== 26 || !/^[\x00-\x7f]{26}$/.test(s))
+    digestFail("expected a 26-character ULID");
+  let v = 0n;
+  for (let i = 0; i < 26; i++) {
+    let c = s.charCodeAt(i);
+    if (c >= 97 && c <= 122) c -= 32;
+    const idx = DG_ULID_ALPHA.indexOf(String.fromCharCode(c));
+    if (idx < 0) digestFail("ULID contains a character outside Crockford Base32");
+    if (i === 0 && idx > 7) digestFail("ULID exceeds 128 bits");
+    v = (v << 5n) | BigInt(idx);
+  }
+  return v;
+}
+function dgUlidMillis(ms) {
+  if (ms < 0n || ms >= (1n << 48n)) digestFail("expected unsigned 48-bit Unix milliseconds");
+  return ms << 80n;
+}
+function dgUlidRandom(arr) {
+  const raw = dgFixed(arr, 10, "ULID random");
+  let r = 0n;
+  for (let i = 0; i < 10; i++) r = (r << 8n) | BigInt(raw[i]);
+  return r;
+}
+function dgNanoidParams(alphabet, size) {
+  const chars = Array.from(alphabet);
+  if (chars.length < 2 || chars.length > 256)
+    digestFail("expected a nanoid alphabet of 2..256 characters");
+  if (new Set(chars).size !== chars.length)
+    digestFail("nanoid alphabet characters must be unique");
+  if (size < 1n || size > 1024n) digestFail("expected a nanoid length of 1..1024");
+  const n = Number(size);
+  let mask = 1;
+  while (mask < chars.length) mask <<= 1;
+  mask -= 1;
+  const step = Math.ceil((1.6 * mask * n) / chars.length);
+  return { chars, size: n, mask, step };
+}
 function digestRun(name, a, span) {
   const list = bytes => array(Array.from(bytes, BigInt), span);
   switch (name) {
@@ -762,6 +829,80 @@ function digestRun(name, a, span) {
       const h = new DigestBlake3(DG_SHA256_IV.slice(), 0);
       h.feed(dgBytes(a[0]));
       return list(h.finish(Number(length)));
+    }
+    case "Uuid.parse": return dgUuidFormat(dgUuidParse(a[0]));
+    case "Uuid.bytes": return list(dgUuidParse(a[0]));
+    case "Uuid.from_bytes": return dgUuidFormat(dgFixed(a[0], 16, "UUID"));
+    case "Uuid.v7": {
+      const ms = a[0];
+      if (ms < 0n || ms >= (1n << 48n)) digestFail("expected unsigned 48-bit Unix milliseconds");
+      const rnd = dgFixed(a[1], 10, "UUIDv7 random");
+      const b = new Uint8Array(16);
+      b[0] = Number((ms >> 40n) & 255n);
+      b[1] = Number((ms >> 32n) & 255n);
+      b[2] = Number((ms >> 24n) & 255n);
+      b[3] = Number((ms >> 16n) & 255n);
+      b[4] = Number((ms >> 8n) & 255n);
+      b[5] = Number(ms & 255n);
+      for (let i = 0; i < 10; i++) b[6 + i] = rnd[i];
+      return dgUuidFormat(dgUuidStamp(b, 7));
+    }
+    case "Ident.uuid_stamp": {
+      const raw = dgFixed(a[0], 16, "UUID");
+      const ver = a[1];
+      if (ver < 1n || ver > 8n) digestFail("expected a UUID version of 1..8");
+      return list(dgUuidStamp(raw, Number(ver)));
+    }
+    case "Ident.uuid_name": {
+      const ver = a[0];
+      const alg = ver === 3n ? 1 : ver === 5n ? 2 : digestFail("expected name-based UUID version 3 or 5");
+      const ns = dgFixed(a[1], 16, "UUID namespace");
+      const msg = dgBytes(a[2]);
+      const combined = new Uint8Array(16 + msg.length);
+      combined.set(ns, 0);
+      combined.set(msg, 16);
+      const hash = dgDigest(alg, 0n, combined);
+      return list(dgUuidStamp(Uint8Array.from(hash.slice(0, 16)), Number(ver)));
+    }
+    case "Ident.ulid_encode": {
+      const raw = dgFixed(a[0], 16, "ULID");
+      let v = 0n;
+      for (let i = 0; i < 16; i++) v = (v << 8n) | BigInt(raw[i]);
+      return dgUlidEncode(v);
+    }
+    case "Ident.ulid_decode": {
+      let v = dgUlidDecode(a[0]);
+      const out = new Uint8Array(16);
+      for (let i = 15; i >= 0; i--) { out[i] = Number(v & 255n); v >>= 8n; }
+      return list(out);
+    }
+    case "Ident.ulid_new": return dgUlidEncode(dgUlidMillis(a[0]) | dgUlidRandom(a[1]));
+    case "Ident.ulid_next": {
+      const prev = dgUlidDecode(a[0]);
+      const now = dgUlidMillis(a[1]);
+      const rnd = dgUlidRandom(a[2]);
+      const mask = (1n << 80n) - 1n;
+      let v;
+      if (now > (prev & ~mask)) v = now | rnd;
+      else if ((prev & mask) === mask) digestFail("ULID random component overflowed within one millisecond");
+      else v = prev + 1n;
+      return dgUlidEncode(v);
+    }
+    case "Ident.nanoid_step": return BigInt(dgNanoidParams(a[0], a[1]).step);
+    case "Ident.nanoid": {
+      const { chars, size, mask, step } = dgNanoidParams(a[0], a[1]);
+      const rnd = dgBytes(a[2]);
+      let id = "";
+      for (let off = 0; off + step <= rnd.length; off += step) {
+        for (let k = step - 1; k >= 0; k--) {
+          const idx = rnd[off + k] & mask;
+          if (idx < chars.length) {
+            id += chars[idx];
+            if (id.length === size) return variant("Some", [id], span);
+          }
+        }
+      }
+      return variant("None", [], span);
     }
   }
   throw new Error(`unknown digest primitive ${name}`);

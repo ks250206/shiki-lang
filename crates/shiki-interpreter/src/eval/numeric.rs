@@ -2009,6 +2009,9 @@ impl<'e> Compiler<'e> {
     }
     /// A unit variant named where no binding has its name: a constant.
     fn unit_variant(&mut self, name: &'e Name) -> Option<Reg> {
+        if self.globals.variant_ctor_values.contains(&name.span) {
+            return None;
+        }
         let tag = self.globals.constructors.get(&name.span)?;
         let ty = match self.globals.variant_owner(tag.as_str()) {
             Some(owner) => self.shape(Shape::Enum(owner.to_owned())),

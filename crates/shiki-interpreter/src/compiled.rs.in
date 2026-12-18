@@ -437,7 +437,10 @@ pub fn big_stack(main: fn(), trap: fn(Span) -> !) {
     }
 }
 thread_local! {
-    static CONSOLE: std::cell::RefCell<Vec<operations::Console>> = const { std::cell::RefCell::new(vec![]) };
+    static CONSOLE: std::cell::RefCell<Vec<(operations::Console, usize)>> = const { std::cell::RefCell::new(vec![]) };
+}
+fn console_depth() -> usize {
+    CONSOLE.with_borrow(|frames| frames.len())
 }
 pub fn with_console(args: Vec<V>, d: usize, span: Span) -> Eval {
     struct Restore(usize);
@@ -446,14 +449,70 @@ pub fn with_console(args: Vec<V>, d: usize, span: Span) -> Eval {
             CONSOLE.with_borrow_mut(|frames| frames.truncate(self.0));
         }
     }
+    portable::set_console_hooks(console_depth, flush_console);
     let _restore = CONSOLE.with_borrow_mut(|frames| {
         let outer = Restore(frames.len());
-        frames.push(operations::Console::new(&args));
+        frames.push((operations::Console::new(&args), d));
         outer
     });
     let result = Engine(d).apply(&args[0], vec![], span)?;
-    let frame = CONSOLE.with_borrow_mut(|frames| frames.pop().unwrap());
+    let (frame, _) = CONSOLE.with_borrow_mut(|frames| frames.pop().unwrap());
     Ok(frame.finish(result, span)?)
+}
+fn flush_console(text: &str, span: Span) -> Fallible<bool> {
+    let Some((mut frame, depth)) = CONSOLE.with_borrow_mut(|frames| frames.pop()) else {
+        return Ok(false);
+    };
+    let result = frame.write_text(&mut Engine(depth), text, span);
+    CONSOLE.with_borrow_mut(|frames| frames.push((frame, depth)));
+    finish(result)?;
+    Ok(true)
+}
+pub fn with_console_async<'a>(
+    handler: Option<V>,
+    job: portable::Job<'a>,
+    d: usize,
+    span: Span,
+) -> portable::Job<'a> {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONSOLE.with_borrow_mut(|frames| frames.truncate(self.0));
+        }
+    }
+    struct Scoped<'a>(Option<(operations::Console, usize)>, portable::Job<'a>, Span);
+    impl std::future::Future for Scoped<'_> {
+        type Output = Fallible<V>;
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Fallible<V>> {
+            let this = self.get_mut();
+            let entry = this.0.take().unwrap();
+            let restore = CONSOLE.with_borrow_mut(|frames| {
+                let outer = Restore(frames.len());
+                frames.push(entry);
+                outer
+            });
+            let result = this.1.as_mut().poll(cx);
+            let entry = CONSOLE.with_borrow_mut(|frames| frames.pop().unwrap());
+            drop(restore);
+            match result {
+                std::task::Poll::Pending => {
+                    this.0 = Some(entry);
+                    std::task::Poll::Pending
+                }
+                std::task::Poll::Ready(Ok(v)) => std::task::Poll::Ready(entry.0.finish(v, this.2)),
+                std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+            }
+        }
+    }
+    portable::set_console_hooks(console_depth, flush_console);
+    let frame = match handler {
+        Some(cb) => operations::Console::Handle(cb),
+        None => operations::Console::Capture(String::new()),
+    };
+    Box::pin(Scoped(Some((frame, d)), job, span))
 }
 thread_local! {
     static HANDLERS: std::cell::RefCell<Vec<(&'static str, V)>> = const { std::cell::RefCell::new(vec![]) };
@@ -567,10 +626,20 @@ pub fn answered(op: &str, _: Vec<V>, span: Span) -> portable::Job<'static> {
 }
 pub fn echo(a: Vec<V>, newline: bool, stderr: bool, d: usize, span: Span) -> Eval {
     use std::io::Write;
-    if let Some(mut frame) = CONSOLE.with_borrow_mut(|frames| frames.pop()) {
+    let depth = console_depth();
+    let base = portable::console_base();
+    if depth > base
+        && let Some((mut frame, saved_d)) = CONSOLE.with_borrow_mut(|frames| frames.pop())
+    {
         let result = frame.write(&mut Engine(d), &a[0], newline, span);
-        CONSOLE.with_borrow_mut(|frames| frames.push(frame));
+        CONSOLE.with_borrow_mut(|frames| frames.push((frame, saved_d)));
         return result;
+    }
+    if portable::is_group_buffered() && (!stderr || depth > 0) {
+        let text = format!("{}{}", a[0], if newline { "\n" } else { "" });
+        portable::write_group_chunk(&text)
+            .map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
+        return Ok(UNIT);
     }
     if stderr {
         writeln!(std::io::stderr().lock(), "{}", a[0])
@@ -608,6 +677,9 @@ impl Operations for Engine {
     fn apply(&mut self, f: &V, args: Vec<V>, s: Span) -> Eval {
         enter(self.0 + 1, s)?;
         Ok(match f {
+            V::NamedFn(name) if let Some(tag) = name.strip_prefix("@ctor:") => {
+                V::variant(tag, args, s)?
+            }
             V::NamedFn(name) => call(name, args, self.0 + 1)?,
             V::Closure(f, c, _) => (f.0)(c, args, self.0 + 1)?,
             _ => unreachable!(),

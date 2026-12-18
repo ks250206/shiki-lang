@@ -346,13 +346,15 @@ fn a_package_file_run_alone_points_at_its_package() {
     )
     .unwrap();
     assert_eq!(invoke(root, &["run", "myapp"], true).stdout, b"4\n");
-    let alone = invoke(root, &["run", "myapp/src/main.shiki"], false);
-    let stderr = String::from_utf8_lossy(&alone.stderr);
-    assert!(
-        stderr.contains(
-            "this file belongs to the package at myapp/; pass the package directory (e.g. `shiki run myapp`)"
-        ),
-        "{stderr}"
+    // #281: running a file inside a package's src/ auto-detects the parent shiki.toml.
+    assert_eq!(
+        invoke(root, &["run", "myapp/src/main.shiki"], true).stdout,
+        b"4\n"
+    );
+    // Also works when invoked from inside the package directory.
+    assert_eq!(
+        invoke(&root.join("myapp"), &["run", "src/main.shiki"], true).stdout,
+        b"4\n"
     );
     // A file outside any package keeps the plain import error.
     fs::write(root.join("loose.shiki"), "import nothing\n\nfn main() {}\n").unwrap();

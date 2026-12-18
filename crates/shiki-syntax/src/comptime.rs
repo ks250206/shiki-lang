@@ -183,6 +183,7 @@ enum Action {
 
 enum Node {
     Literal(Literal),
+    Const(Data),
     Slot(usize, Span),
     Unary(String, Box<Tree>),
     Binary(String, Box<Tree>, Box<Tree>),
@@ -194,14 +195,57 @@ enum Node {
     While(Box<Tree>, Box<Tree>),
 }
 
+type ConstLookup<'b> = &'b mut dyn FnMut(&Name) -> Fallible<Option<Constant>>;
+
 #[derive(Default)]
-struct Validator<'a> {
+struct Validator<'a, 'b> {
     locals: Vec<(&'a str, Tag, bool)>,
     size: usize,
     extended: bool,
+    consts: Option<ConstLookup<'b>>,
 }
 
-impl<'a> Validator<'a> {
+impl<'a, 'b> Validator<'a, 'b> {
+    fn const_data(c: &Constant, span: Span) -> Fallible<(Tag, Data)> {
+        match c {
+            Constant::Literal(Literal::Int(n)) => Ok((INT, Data::Int(*n))),
+            Constant::Literal(Literal::Bool(b)) => Ok((BOOL, Data::Bool(*b))),
+            Constant::Literal(Literal::String(s)) => {
+                if s.len() > MAX_BYTES {
+                    return Err(limit(span));
+                }
+                Ok((TEXT, Data::Text(Arc::from(s.as_str()))))
+            }
+            Constant::Literal(Literal::Unit) => Ok((Tag::Unit, Data::Unit)),
+            Constant::Literal(_) => Err(unsupported(
+                span,
+                "unsupported const type in compile-time expression (only Int, Bool, String, and 1D Arrays of them are supported)",
+            )),
+            Constant::Array(items) => {
+                if items.len() > MAX_ARRAY {
+                    return Err(limit(span));
+                }
+                let mut elem: Option<Element> = None;
+                let mut data = Vec::with_capacity(items.len());
+                for (_, item) in items.iter() {
+                    let (ty, val) = Self::const_data(item, span)?;
+                    let e = ty.element(span)?;
+                    if let Some(prev) = elem
+                        && prev != e
+                    {
+                        return Err(unsupported(
+                            span,
+                            "mixed element types in compile-time const array",
+                        ));
+                    }
+                    elem = Some(e);
+                    data.push(val);
+                }
+                Ok((Tag::Array(elem), Data::Array(data.into())))
+            }
+        }
+    }
+
     fn lookup(&self, name: &Name) -> Fallible<usize> {
         self.locals
             .iter()
@@ -292,8 +336,25 @@ impl<'a> Validator<'a> {
             }
             Lit(Literal::Unit) if self.extended => (Tag::Unit, Node::Literal(Literal::Unit)),
             Var(name) => {
-                let slot = self.lookup(name)?;
-                (self.locals[slot].1, Node::Slot(slot, name.span))
+                if let Some(slot) = self
+                    .locals
+                    .iter()
+                    .rposition(|(n, _, _)| *n == name.text && *n != "_")
+                {
+                    (self.locals[slot].1, Node::Slot(slot, name.span))
+                } else if self.extended && matches!(name.text.as_str(), "Int.MAX" | "I64.MAX") {
+                    (INT, Node::Literal(Literal::Int(i64::MAX)))
+                } else if self.extended && matches!(name.text.as_str(), "Int.MIN" | "I64.MIN") {
+                    (INT, Node::Literal(Literal::Int(i64::MIN)))
+                } else if let Some(lookup) = self.consts.as_deref_mut()
+                    && let Some(c) = lookup(name)?
+                {
+                    let (ty, data) = Self::const_data(&c, name.span)?;
+                    (ty, Node::Const(data))
+                } else {
+                    let slot = self.lookup(name)?;
+                    (self.locals[slot].1, Node::Slot(slot, name.span))
+                }
             }
             Unary(op, arg) if matches!(op.as_str(), "!" | "-" | "~") => {
                 let arg = self.check(arg, depth + 1)?;
@@ -648,7 +709,11 @@ impl Tree {
             Node::Unary(op, a) => Unary(op.clone(), child(a)),
             Node::Binary(op, a, b) => Binary(op.clone(), child(a), child(b)),
             Node::If(cond, yes, no) => If(child(cond), child(yes), Some(child(no))),
-            Node::Array(_) | Node::Index(..) | Node::Method(..) | Node::While(..) => {
+            Node::Const(_)
+            | Node::Array(_)
+            | Node::Index(..)
+            | Node::Method(..)
+            | Node::While(..) => {
                 unreachable!("not a template")
             }
             Node::Block(lets, tail) => {
@@ -696,6 +761,7 @@ impl Tree {
             Node::Literal(Literal::Unit) => Unit,
             Node::Literal(Literal::String(s)) => Text(Arc::from(s.as_str())),
             Node::Literal(_) => unreachable!("checked literal"),
+            Node::Const(data) => data.clone(),
             Node::Slot(slot, _) => eval.locals[*slot].clone(),
             Node::Unary(op, a) => match (op.as_str(), a.eval(eval)?) {
                 ("-", Int(n)) => Int(n.checked_neg().ok_or_else(overflow)?),
@@ -903,9 +969,17 @@ impl Data {
 }
 
 pub(super) fn evaluate(expr: &Expr) -> Fallible<ExprKind> {
+    evaluate_with_consts(expr, &mut |_| Ok(None))
+}
+
+pub(super) fn evaluate_with_consts(
+    expr: &Expr,
+    consts: &mut dyn FnMut(&Name) -> Fallible<Option<Constant>>,
+) -> Fallible<ExprKind> {
     with_stack(|| {
         let mut validator = Validator {
             extended: true,
+            consts: Some(consts),
             ..Validator::default()
         };
         let tree = validator.check(expr, 0)?;

@@ -308,6 +308,306 @@ function linearValues(xs, max) {
     return x;
   });
 }
+const LINEAR_NNZ = 2097152;
+const LINEAR_WORK = 1000000000;
+function linFinite(x) {
+  if (!Number.isFinite(x)) throw new LinearError("non-finite linear algebra result");
+  return x;
+}
+function linValidateCsr(rows, cols, p, j, x) {
+  if (p.length !== rows + 1 || p[0] !== 0 || p[rows] !== x.length || j.length !== x.length)
+    throw new LinearError("invalid CSR dimensions, offsets or columns");
+  for (let i = 0; i < rows; i++) {
+    if (p[i] > p[i + 1]) throw new LinearError("invalid CSR dimensions, offsets or columns");
+  }
+  for (let k = 0; k < j.length; k++) {
+    if (j[k] >= cols) throw new LinearError("invalid CSR dimensions, offsets or columns");
+  }
+}
+function linAssembleSparse(rows, cols, idx, colsIn, valsIn, isCoo) {
+  if (colsIn.length !== valsIn.length) throw new LinearError("sparse value count mismatch");
+  const offsets = [0], columns = [], values = [];
+  const pushRow = pairs => {
+    pairs.sort((a, b) => a[0] - b[0]);
+    let k = 0;
+    while (k < pairs.length) {
+      const c = pairs[k][0];
+      if (c >= cols) throw new LinearError("column outside sparse matrix");
+      let sum = 0;
+      while (k < pairs.length && pairs[k][0] === c) { sum = linFinite(sum + pairs[k][1]); k++; }
+      if (sum !== 0) { columns.push(c); values.push(sum); }
+    }
+    if (values.length > LINEAR_NNZ) throw new LinearError("sparse entry limit exceeded");
+    offsets.push(values.length);
+  };
+  if (isCoo) {
+    if (idx.length !== colsIn.length) throw new LinearError("COO length mismatch");
+    const buckets = Array.from({ length: rows }, () => []);
+    for (let k = 0; k < idx.length; k++) {
+      const r = idx[k];
+      if (r >= rows) throw new LinearError("row outside sparse matrix");
+      buckets[r].push([colsIn[k], valsIn[k]]);
+    }
+    for (let i = 0; i < rows; i++) pushRow(buckets[i]);
+  } else {
+    linValidateCsr(rows, cols, idx, colsIn, valsIn);
+    for (let i = 0; i < rows; i++) {
+      const row = [];
+      for (let k = idx[i]; k < idx[i + 1]; k++) row.push([colsIn[k], valsIn[k]]);
+      pushRow(row);
+    }
+  }
+  return { rows, cols, offsets, columns, values };
+}
+function linReadCsr(partsTuple) {
+  const f = partsTuple.fields;
+  const rows = linearDimension(f[0]), cols = linearDimension(f[1]);
+  if (f[2].length !== rows + 1) throw new LinearError("CSR offsets length must equal rows + 1");
+  const offsets = linearIndices(f[2], rows + 1);
+  const columns = linearIndices(f[3], LINEAR_NNZ);
+  const values = linearValues(f[4], LINEAR_NNZ);
+  linValidateCsr(rows, cols, offsets, columns, values);
+  for (let i = 0; i < rows; i++) {
+    for (let k = offsets[i]; k + 1 < offsets[i + 1]; k++) {
+      if (columns[k] >= columns[k + 1])
+        throw new LinearError("expected canonical CSR, construct with sparse.csr or coo");
+    }
+  }
+  return { rows, cols, offsets, columns, values };
+}
+function linEntry(a, i, j) {
+  let lo = a.offsets[i], hi = a.offsets[i + 1] - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const c = a.columns[mid];
+    if (c === j) return a.values[mid];
+    if (c < j) lo = mid + 1; else hi = mid - 1;
+  }
+  return 0;
+}
+function linSpmv(a, x, out) {
+  if (a.cols !== x.length || a.rows !== out.length) throw new LinearError("matrix/vector size mismatch");
+  for (let i = 0; i < a.rows; i++) {
+    let s = 0;
+    for (let k = a.offsets[i]; k < a.offsets[i + 1]; k++) s += a.values[k] * x[a.columns[k]];
+    out[i] = linFinite(s);
+  }
+}
+function linDot(a, b) {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += a[i] * b[i];
+  return linFinite(s);
+}
+function linNorm(x) {
+  let scale = 0;
+  for (let i = 0; i < x.length; i++) scale = Math.max(scale, Math.abs(x[i]));
+  if (scale === 0) return 0;
+  let s = 0;
+  for (let i = 0; i < x.length; i++) { const t = x[i] / scale; s += t * t; }
+  return linFinite(scale * Math.sqrt(s));
+}
+function linMean(x) {
+  let sum = 0, corr = 0;
+  for (let i = 0; i < x.length; i++) {
+    const y = x[i] - corr, next = linFinite(sum + y);
+    corr = (next - sum) - y;
+    sum = next;
+  }
+  return sum / x.length;
+}
+function linProject(x) {
+  const m = linMean(x);
+  for (let i = 0; i < x.length; i++) x[i] = linFinite(x[i] - m);
+}
+function linBuildPrecond(a, mode, method) {
+  const isCg = method !== "bicgstab";
+  if (a.rows !== a.cols) throw new LinearError("expected square sparse matrix");
+  if (isCg || mode === 2) {
+    for (let i = 0; i < a.rows; i++) {
+      for (let k = a.offsets[i]; k < a.offsets[i + 1]; k++) {
+        const j = a.columns[k];
+        if (j === i) continue;
+        const x = a.values[k], y = linEntry(a, j, i);
+        if (Math.abs(x - y) > 1e-12 * Math.max(Math.abs(x), Math.abs(y)))
+          throw new LinearError("expected symmetric matrix");
+      }
+    }
+  }
+  const diag = new Array(a.cols);
+  for (let i = 0; i < a.cols; i++) diag[i] = linEntry(a, i, i);
+  if (method === "mean_zero_cg" && a.cols === 1) diag[0] = 1;
+  if (isCg && diag.some(x => x <= 0)) throw new LinearError("CG requires positive definite input");
+  if (mode === 0) return { kind: 0 };
+  if (mode === 1) {
+    if (diag.includes(0)) throw new LinearError("zero Jacobi diagonal");
+    return { kind: 1, diag };
+  }
+  if (mode === 2) {
+    if (method === "mean_zero_cg") diag[0] = linFinite(2 * diag[0]);
+    const offsets = [0], cols = [], vals = [];
+    let work = 0;
+    for (let i = 0; i < a.cols; i++) {
+      const rowStart = cols.length;
+      let d = diag[i];
+      for (let k = a.offsets[i]; k < a.offsets[i + 1]; k++) {
+        const j = a.columns[k];
+        if (j >= i) break;
+        let v = a.values[k];
+        const prevStart = offsets[j], prevEnd = offsets[j + 1];
+        work += (cols.length - rowStart) + (prevEnd - prevStart);
+        if (work > LINEAR_WORK) throw new LinearError("IC(0) work limit exceeded");
+        let p = rowStart, q = prevStart;
+        const rowEnd = cols.length;
+        while (p < rowEnd && q < prevEnd) {
+          const l = cols[p], r = cols[q];
+          if (l === r) v -= vals[p] * vals[q];
+          if (l <= r) p++;
+          if (r <= l) q++;
+        }
+        v = linFinite(v / diag[j]);
+        d -= v * v;
+        cols.push(j); vals.push(v);
+      }
+      if (d <= 0) throw new LinearError("nonpositive incomplete Cholesky pivot");
+      diag[i] = linFinite(Math.sqrt(d));
+      offsets.push(cols.length);
+    }
+    return { kind: 2, offsets, cols, vals, diag };
+  }
+  throw new LinearError("unknown preconditioner");
+}
+function linApplyPrecond(pc, r, z) {
+  if (pc.kind === 0) { for (let i = 0; i < r.length; i++) z[i] = r[i]; return; }
+  if (pc.kind === 1) { for (let i = 0; i < r.length; i++) z[i] = linFinite(r[i] / pc.diag[i]); return; }
+  for (let i = 0; i < r.length; i++) {
+    let x = r[i];
+    for (let k = pc.offsets[i]; k < pc.offsets[i + 1]; k++) x -= pc.vals[k] * z[pc.cols[k]];
+    z[i] = linFinite(x / pc.diag[i]);
+  }
+  for (let i = r.length - 1; i >= 0; i--) {
+    const zi = linFinite(z[i] / pc.diag[i]);
+    z[i] = zi;
+    for (let k = pc.offsets[i]; k < pc.offsets[i + 1]; k++) z[pc.cols[k]] -= pc.vals[k] * zi;
+  }
+}
+function linBanded(lower, upper, aIn, bIn) {
+  const a = aIn.slice(), b = bIn.slice(), n = b.length;
+  if (n === 0 || lower >= n || upper >= n) throw new LinearError("invalid bandwidth");
+  const width = lower + upper + 1;
+  if (n * width !== a.length || a.length * (upper + 1) > LINEAR_WORK)
+    throw new LinearError("invalid or excessive band storage");
+  const at = (i, j) => i * width + lower + j - i;
+  for (let i = 0; i < n; i++) {
+    const pivot = a[at(i, i)], end = Math.min(i + upper + 1, n);
+    let scale = 0;
+    for (let j = i; j < end; j++) scale = Math.max(scale, Math.abs(a[at(i, j)]));
+    if (Math.abs(pivot) <= Number.EPSILON * scale)
+      throw new LinearError("unsafe band pivot, use a pivoted solve");
+    const jEnd = Math.min(i + lower + 1, n);
+    for (let j = i + 1; j < jEnd; j++) {
+      const mult = linFinite(a[at(j, i)] / pivot);
+      for (let k = i + 1; k < end; k++) {
+        const t = at(j, k);
+        a[t] = linFinite(a[t] - mult * a[at(i, k)]);
+      }
+      b[j] = linFinite(b[j] - mult * b[i]);
+    }
+  }
+  for (let i = n - 1; i >= 0; i--) {
+    let x = b[i], end = Math.min(i + upper + 1, n);
+    for (let j = i + 1; j < end; j++) x -= a[at(i, j)] * b[j];
+    b[i] = linFinite(x / a[at(i, i)]);
+  }
+  return b;
+}
+function linIterativeSolve(a, b, tol, maxIter, mode, method) {
+  if (!(0 < tol && tol < 1) || maxIter < 1 || maxIter > 1000000)
+    throw new LinearError("invalid relative tolerance or iteration limit");
+  const pc = linBuildPrecond(a, mode, method);
+  if (b.length !== a.cols) throw new LinearError("right-hand side size mismatch");
+  const n = b.length, length = linNorm(b);
+  if (length === 0) return { x: new Array(n).fill(0), iterations: 0, relative: 0 };
+  if (method === "mean_zero_cg" && Math.abs(linMean(b)) * Math.sqrt(n) > 1e-12 * length)
+    throw new LinearError("Poisson source plus boundary load must have zero mean");
+  let remaining = Math.floor(LINEAR_WORK / (a.cols + a.values.length));
+  const step = () => { if (--remaining < 0) throw new LinearError("sparse work limit exceeded"); };
+  const residual = (x, out) => {
+    linSpmv(a, x, out);
+    for (let i = 0; i < n; i++) out[i] = linFinite(b[i] - out[i]);
+    return linNorm(out);
+  };
+  const x = new Array(n).fill(0), r = new Array(n).fill(0);
+  const initRel = residual(x, r) / length;
+  if (initRel <= tol) return { x, iterations: 0, relative: initRel };
+  if (method !== "bicgstab") {
+    const p = new Array(n).fill(0), ap = new Array(n).fill(0), z = new Array(n).fill(0);
+    let prev = null;
+    for (let iter = 1; iter <= maxIter; iter++) {
+      step();
+      if (method === "mean_zero_cg") linProject(r);
+      linApplyPrecond(pc, r, z);
+      if (method === "mean_zero_cg") linProject(z);
+      const rho = linDot(r, z);
+      if (rho <= 0) throw new LinearError("CG breakdown");
+      if (prev !== null) {
+        const beta = rho / prev;
+        for (let i = 0; i < n; i++) p[i] = z[i] + beta * p[i];
+      } else {
+        for (let i = 0; i < n; i++) p[i] = z[i];
+      }
+      linSpmv(a, p, ap);
+      const curv = linDot(p, ap);
+      if (curv <= 0) throw new LinearError("nonpositive CG curvature");
+      const alpha = linFinite(rho / curv);
+      for (let i = 0; i < n; i++) {
+        x[i] = linFinite(x[i] + alpha * p[i]);
+        r[i] = linFinite(r[i] - alpha * ap[i]);
+      }
+      prev = rho;
+      if (linNorm(r) / length <= tol) {
+        if (method === "mean_zero_cg") linProject(x);
+        const rel = residual(x, r) / length;
+        if (rel <= tol) return { x, iterations: iter, relative: rel };
+        prev = null;
+      }
+    }
+    throw new LinearError("CG iteration limit reached");
+  }
+  const shadow = r.slice(), p = new Array(n).fill(0), v = new Array(n).fill(0);
+  const z = new Array(n).fill(0), t = new Array(n).fill(0), work = new Array(n).fill(0);
+  let last = 1, alpha = 1, omega = 1;
+  for (let iter = 1; iter <= maxIter; iter++) {
+    step();
+    const rho = linDot(shadow, r);
+    if (rho === 0 || omega === 0) throw new LinearError("BiCGSTAB breakdown");
+    const beta = linFinite((rho / last) * (alpha / omega));
+    for (let i = 0; i < n; i++) p[i] = r[i] + beta * (p[i] - omega * v[i]);
+    linApplyPrecond(pc, p, z);
+    linSpmv(a, z, v);
+    alpha = linFinite(rho / linDot(shadow, v));
+    for (let i = 0; i < n; i++) {
+      x[i] = linFinite(x[i] + alpha * z[i]);
+      r[i] = linFinite(r[i] - alpha * v[i]);
+    }
+    if (linNorm(r) / length <= tol) {
+      const rel = residual(x, work) / length;
+      if (rel <= tol) return { x, iterations: iter, relative: rel };
+    }
+    linApplyPrecond(pc, r, z);
+    linSpmv(a, z, t);
+    omega = linFinite(linDot(t, r) / linDot(t, t));
+    for (let i = 0; i < n; i++) {
+      x[i] = linFinite(x[i] + omega * z[i]);
+      r[i] = linFinite(r[i] - omega * t[i]);
+    }
+    if (linNorm(r) / length <= tol) {
+      const rel = residual(x, work) / length;
+      if (rel <= tol) return { x, iterations: iter, relative: rel };
+    }
+    last = rho;
+  }
+  throw new LinearError("BiCGSTAB iteration limit reached");
+}
 function linearRun(name, args, span) {
   if (name === "Linear.solve" || name === "Linear.least_squares") {
     const shape = linearIndices(args[0], 2);
@@ -341,6 +641,58 @@ function linearRun(name, args, span) {
     const out = linalgEig(a, n, args[2]);
     if (typeof out === "string") return variant("Err", [out], span);
     return variant("Ok", [variant("@tuple", out.map(xs => array(xs, span)), span)], span);
+  }
+  if (name === "Linear.csr" || name === "Linear.coo") {
+    const rows = linearDimension(args[0]), cols = linearDimension(args[1]);
+    const idx = linearIndices(args[2], LINEAR_NNZ);
+    const colArr = linearIndices(args[3], LINEAR_NNZ);
+    const valArr = linearValues(args[4], LINEAR_NNZ);
+    const a = linAssembleSparse(rows, cols, idx, colArr, valArr, name === "Linear.coo");
+    return variant("Ok", [variant("@tuple", [
+      array(a.offsets.map(BigInt), span),
+      array(a.columns.map(BigInt), span),
+      array(a.values, span),
+    ], span)], span);
+  }
+  if (name === "Linear.spmv") {
+    const a = linReadCsr(args[0]);
+    const x = linearValues(args[1], LINEAR_N);
+    const y = new Array(a.rows).fill(0);
+    linSpmv(a, x, y);
+    return variant("Ok", [array(y, span)], span);
+  }
+  if (name === "Linear.tridiagonal") {
+    const lo = linearValues(args[0], LINEAR_N);
+    const diag = linearValues(args[1], LINEAR_N);
+    const up = linearValues(args[2], LINEAR_N);
+    const b = linearValues(args[3], LINEAR_N);
+    const n = b.length;
+    if (diag.length !== n || lo.length + 1 !== n || up.length + 1 !== n)
+      throw new LinearError("expected tridiagonal lengths n-1,n,n-1 and n");
+    if (n === 1) return variant("Ok", [array(linBanded(0, 0, diag, b), span)], span);
+    const bands = new Array(3 * n).fill(0);
+    for (let i = 0; i < n; i++) {
+      if (i > 0) bands[3 * i] = lo[i - 1];
+      bands[3 * i + 1] = diag[i];
+      if (i + 1 < n) bands[3 * i + 2] = up[i];
+    }
+    return variant("Ok", [array(linBanded(1, 1, bands, b), span)], span);
+  }
+  if (name === "Linear.banded") {
+    const lower = linearIndex(args[0]), upper = linearIndex(args[1]);
+    const bands = linearValues(args[2], LINEAR_NNZ);
+    const b = linearValues(args[3], LINEAR_N);
+    return variant("Ok", [array(linBanded(lower, upper, bands, b), span)], span);
+  }
+  if (name === "Linear.cg" || name === "Linear.mean_zero_cg" || name === "Linear.bicgstab") {
+    const a = linReadCsr(args[0]);
+    const b = linearValues(args[1], LINEAR_N);
+    const tol = linFinite(args[2]);
+    const maxIter = linearIndex(args[3]);
+    const mode = Number(args[4]);
+    const method = name === "Linear.cg" ? "cg" : name === "Linear.mean_zero_cg" ? "mean_zero_cg" : "bicgstab";
+    const s = linIterativeSolve(a, b, tol, maxIter, mode, method);
+    return variant("Ok", [variant("@tuple", [array(s.x, span), BigInt(s.iterations), s.relative], span)], span);
   }
   throw new Error(`unsupported linear algebra primitive ${name}`);
 }

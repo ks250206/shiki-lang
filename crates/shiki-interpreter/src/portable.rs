@@ -25,9 +25,12 @@ struct State {
     cleaning: bool,
     cleaning_chain: Option<usize>,
     cooperative: bool,
+    buffered: bool,
+    console_base: usize,
     width: usize,
     ticks: u32,
     output: Option<Vec<u8>>,
+    output_breaks: Vec<usize>,
     measures: Vec<(&'static str, i64)>,
 }
 thread_local! {
@@ -39,12 +42,17 @@ thread_local! {
             cleaning: false,
             cleaning_chain: None,
             cooperative: false,
+            buffered: false,
+            console_base: 0,
             width: 0,
             ticks: 0,
             output: None,
+            output_breaks: Vec::new(),
             measures: Vec::new(),
         })
     };
+    static CONSOLE_DEPTH: Cell<Option<fn() -> usize>> = const { Cell::new(None) };
+    static CONSOLE_SINK: Cell<Option<fn(&str, Span) -> Fallible<bool>>> = const { Cell::new(None) };
     static WAKE: Cell<Option<Instant>> = const { Cell::new(None) };
     static HAS_LIMIT: Cell<bool> = const { Cell::new(false) };
     static CANCEL_CHAIN: RefCell<Vec<Arc<OnceLock<Instant>>>> = const { RefCell::new(Vec::new()) };
@@ -130,6 +138,34 @@ pub fn run_with(
 }
 
 pub struct Output;
+#[allow(dead_code, reason = "called by generated native/wasm runtime")]
+pub fn is_group_buffered() -> bool {
+    CURRENT.with_borrow(|s| s.buffered)
+}
+#[allow(dead_code, reason = "called by generated native/wasm runtime")]
+pub fn console_base() -> usize {
+    CURRENT.with_borrow(|s| s.console_base)
+}
+#[allow(dead_code, reason = "called by generated native/wasm runtime")]
+pub fn write_group_chunk(text: &str) -> io::Result<()> {
+    CURRENT.with_borrow_mut(|state| {
+        if let Some(output) = &mut state.output {
+            if BROWSER.get() && output.len() + text.len() > 65_536 {
+                return Err(io::Error::other("task output exceeds 64 KiB"));
+            }
+            output.extend_from_slice(text.as_bytes());
+            state.output_breaks.push(output.len());
+            Ok(())
+        } else {
+            io::stdout().lock().write_all(text.as_bytes())
+        }
+    })
+}
+#[allow(dead_code, reason = "called by generated native/wasm runtime")]
+pub fn set_console_hooks(depth: fn() -> usize, sink: fn(&str, Span) -> Fallible<bool>) {
+    CONSOLE_DEPTH.set(Some(depth));
+    CONSOLE_SINK.set(Some(sink));
+}
 impl Write for Output {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         CURRENT.with_borrow_mut(|state| match &mut state.output {
@@ -1055,13 +1091,17 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
                 "join worker limit exceeded",
             ));
         }
+        let parent_console_depth = CONSOLE_DEPTH.get().map_or(0, |f| f());
         let mut children: Vec<_> = jobs
             .into_iter()
             .map(|job| {
                 let state = State {
                     cooperative: true,
+                    buffered: true,
+                    console_base: parent_console_depth,
                     width,
                     output: Some(Vec::new()),
+                    output_breaks: Vec::new(),
                     measures: CURRENT.with_borrow(|s| s.measures.clone()),
                     ..State::default()
                 };
@@ -1073,7 +1113,7 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
         // Output streams in argument order (ADR 0166): the first unfinished
         // task writes through after each poll, later ones wait their turn.
         let mut head = 0;
-        let mut written = Ok(());
+        let mut written: Fallible<()> = Ok(());
         poll_fn(|cx| {
             let mut pending = false;
             for (i, (job, state, value)) in children.iter_mut().enumerate() {
@@ -1116,9 +1156,55 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
             while let Some((_, state, value)) = children.get_mut(head) {
                 let output = state.output.as_mut().expect("task output");
                 if written.is_ok() && !output.is_empty() {
-                    written = Output.write_all(output);
+                    let (parent_buffered, parent_base) =
+                        CURRENT.with_borrow(|s| (s.buffered, s.console_base));
+                    let cur_depth = CONSOLE_DEPTH.get().map_or(0, |f| f());
+                    if parent_buffered && cur_depth <= parent_base {
+                        // Nested group inside an outer buffered child: forward
+                        // each write chunk into the parent child's ordered buffer.
+                        let mut start = 0;
+                        for &end in &state.output_breaks {
+                            if end > start && end <= output.len() {
+                                let chunk = String::from_utf8_lossy(&output[start..end]);
+                                if let Err(e) = write_group_chunk(&chunk) {
+                                    written = Err(Diagnostic::new("SHK-R006", span, e.to_string()));
+                                    break;
+                                }
+                                start = end;
+                            }
+                        }
+                        if written.is_ok() && start < output.len() {
+                            let chunk = String::from_utf8_lossy(&output[start..]);
+                            if let Err(e) = write_group_chunk(&chunk) {
+                                written = Err(Diagnostic::new("SHK-R006", span, e.to_string()));
+                            }
+                        }
+                    } else if cur_depth > parent_base
+                        && let Some(sink) = CONSOLE_SINK.get()
+                    {
+                        let mut start = 0;
+                        for &end in &state.output_breaks {
+                            if end > start && end <= output.len() {
+                                let chunk = String::from_utf8_lossy(&output[start..end]);
+                                if let Err(e) = sink(&chunk, span) {
+                                    written = Err(e);
+                                    break;
+                                }
+                                start = end;
+                            }
+                        }
+                        if written.is_ok() && start < output.len() {
+                            let chunk = String::from_utf8_lossy(&output[start..]);
+                            if let Err(e) = sink(&chunk, span) {
+                                written = Err(e);
+                            }
+                        }
+                    } else if let Err(e) = Output.write_all(output) {
+                        written = Err(Diagnostic::new("SHK-R006", span, e.to_string()));
+                    }
                 }
                 output.clear();
+                state.output_breaks.clear();
                 if value.is_none() {
                     break;
                 }
@@ -1131,7 +1217,7 @@ pub fn group<'a>(jobs: Vec<Job<'a>>, select: bool, span: Span) -> Job<'a> {
             }
         })
         .await;
-        written.map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
+        written?;
         let mut values = Vec::new();
         let mut error = None;
         for (i, (_, _, result)) in children.into_iter().enumerate() {

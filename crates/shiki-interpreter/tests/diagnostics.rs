@@ -1770,7 +1770,7 @@ fn explicit_type_arguments_and_deferred_syntax_explain_themselves() {
         (
             "const XS: Array[(Int, Int)] = [(1, 2)]\nfn main() {}".into(),
             "SHK-T001",
-            "a const has type Int, F64, Bool, Char, String, a fixed-width integer type such as U8, or an Array of them",
+            "a const has type Int, Nat, F64, Bool, Char, String, a fixed-width integer type such as U8, or an Array of them",
         ),
         (
             "const XS: Array[Int] = [1, 2]\nconst N: Int = XS.len()\nfn main() {}".into(),

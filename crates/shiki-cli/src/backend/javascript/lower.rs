@@ -325,6 +325,8 @@ fn generate_mode(
         ("digestOp(", include_str!("digest.mjs")),
         ("tensorFactor(", include_str!("linalg.mjs")),
         ("linearOp(", include_str!("linalg.mjs")),
+        ("webFormatOp(", include_str!("webform.mjs")),
+        ("compressOp(", include_str!("compress.mjs")),
     ] {
         if lower.module.code.contains(call) && !lower.module.code.contains(file) {
             lower.module.code.push_str(file);
@@ -728,7 +730,9 @@ fn leaf(ty: Option<&Ty>) -> Option<&Ty> {
 /// as trailing runtime arguments: `, unit, dtype`, or nothing for scalars.
 fn element_extras(ty: Option<&Ty>) -> String {
     let unit = match leaf(ty) {
-        Some(Ty::Numeric(Numeric::Quantity(dim))) => quote(&dim.to_string()),
+        Some(Ty::Numeric(Numeric::Quantity(dim) | Numeric::Complex(Some(dim)))) => {
+            quote(&dim.to_string())
+        }
         _ => "undefined".into(),
     };
     match leaf(ty) {
@@ -2667,11 +2671,34 @@ impl Lower<'_> {
         if let Some((function, values)) = self.async_method(e)? {
             return Ok(format!("[{function}, [{values}]]"));
         }
+        if let ExprKind::Method(v, n, args) = &e.kind
+            && n.text == "handle"
+            && let ExprKind::Var(op) = &v.kind
+            && !self.locals.contains_key(&op.text)
+            && self.operations.contains(op.text.as_str())
+        {
+            let pos = site(e.span);
+            let job = self.job(&args[0])?;
+            let handler = self.expr(&args[1])?;
+            return Ok(format!(
+                "[handleOperationAsync, [{}, {pos}, {job}, {handler}]]",
+                quote(&op.text)
+            ));
+        }
         let ExprKind::Call(n, args) = &e.kind else {
             return Err(unsupported(e.span, "task expression"));
         };
         let pos = site(e.span);
         match n.text.as_str() {
+            "Console.capture" | "Console.handle" => {
+                let job = self.job(&args[0])?;
+                let handler = if args.len() > 1 {
+                    format!(", {}", self.expr(&args[1])?)
+                } else {
+                    String::new()
+                };
+                Ok(format!("[withConsoleAsync, [{pos}, {job}{handler}]]"))
+            }
             "Task.all" => {
                 let (items, limit, worker) = self.task_all(args)?;
                 Ok(format!("[taskAll, [{items}, {limit}, {worker}, {pos}]]"))
@@ -2725,7 +2752,7 @@ impl Lower<'_> {
         let direct = matches!(&e.kind, ExprKind::Call(n, _) if !matches!(
             n.text.as_str(),
             "Task.all" | "Task.join" | "Task.zip" | "Task.select" | "Task.timeout"
-                | "Mutex.with" | "Semaphore.with"
+                | "Mutex.with" | "Semaphore.with" | "Console.capture" | "Console.handle"
         ));
         let method = self.async_method(e)?;
         let direct = direct || method.is_some();
@@ -3050,11 +3077,12 @@ impl Lower<'_> {
             }
             return match op {
                 // Elementwise through the callback, rounded to the dtype (ADR 0165).
+                "to_string" => Ok(format!("display({v})")),
                 "map" => Ok(format!("tensorMap($ctx, {v}, {args}, {})", site(span))),
-                "value" | "is_finite" | "abs" | "data" | "shape" | "mean" | "sum" | "to_csv"
-                | "transpose" | "matmul" | "solve" | "least_squares" | "add_bias" | "relu"
-                | "tanh" | "stop_gradient" | "exp" | "sqrt" | "softmax" | "max" | "row_sum"
-                | "row_mean" | "row_max" => Ok(format!(
+                "value" | "is_finite" | "abs" | "real" | "imag" | "arg" | "conj" | "data"
+                | "shape" | "mean" | "sum" | "to_csv" | "transpose" | "matmul" | "solve"
+                | "least_squares" | "add_bias" | "relu" | "tanh" | "stop_gradient" | "exp"
+                | "sqrt" | "softmax" | "max" | "row_sum" | "row_mean" | "row_max" => Ok(format!(
                     "scientificMethod({v}, {}, [{args}], {})",
                     quote(op),
                     site(span)
@@ -3065,6 +3093,18 @@ impl Lower<'_> {
                 }
                 _ => Err(unsupported(name.span, format!("method '{op}'"))),
             };
+        }
+        if let Some(Ty::Array(item)) = ty {
+            if matches!(op, "fft" | "ifft" | "rfft") {
+                return Ok(format!("fourierOp({v}, {}, {})", quote(op), site(span)));
+            }
+            if op == "window" {
+                let dtype = match **item {
+                    Ty::Narrow(dt) => quote(&format!("{dt:?}")),
+                    _ => "undefined".into(),
+                };
+                return Ok(format!("windowOp({v}, {args}, {dtype}, {})", site(span)));
+            }
         }
         // A built-in value prints as println shows it (ADR 0121).
         if op == "to_string"
@@ -3462,6 +3502,15 @@ impl Lower<'_> {
                     && let Some(fixed) = width.limit(limit)
                 {
                     return Ok(format!("{fixed}n"));
+                } else if self.checked.is_variant_ctor_value(n.span) {
+                    let t = self
+                        .checked
+                        .constructor_tag(n.span)
+                        .unwrap_or_else(|| name.rsplit('.').next().unwrap());
+                    format!(
+                        "aggregate(($parent, ...$a) => variant({}, $a, {pos}), [], {pos})",
+                        quote(t)
+                    )
                 } else if self.variants.contains_key(name.rsplit('.').next().unwrap()) {
                     format!(
                         "variant({}, [], {pos})",
@@ -3560,6 +3609,8 @@ impl Lower<'_> {
                     format!("cellOp($ctx, {pos}, {a})")
                 } else if name == "@iterate" {
                     format!("iterateValue({a}, {pos})")
+                } else if self.checked.is_complex_constructor(name) {
+                    format!("complexValue({a})")
                 } else if self.variants.contains_key(tag) {
                     format!("variant({}, [{a}], {pos})", quote(tag))
                 } else {
@@ -3627,12 +3678,36 @@ impl Lower<'_> {
                         _ if name.starts_with("Regex.") => {
                             format!("regexOp({}, [{a}], {pos})", quote(name))
                         }
-                        "Linear.solve" | "Linear.least_squares" | "Linear.svd" | "Linear.eig" => {
+                        "Linear.solve"
+                        | "Linear.least_squares"
+                        | "Linear.svd"
+                        | "Linear.eig"
+                        | "Linear.csr"
+                        | "Linear.coo"
+                        | "Linear.spmv"
+                        | "Linear.tridiagonal"
+                        | "Linear.banded"
+                        | "Linear.cg"
+                        | "Linear.mean_zero_cg"
+                        | "Linear.bicgstab" => {
                             format!("linearOp({}, [{a}], {pos})", quote(name))
                         }
-                        _ if name.starts_with("Hash.") || name.starts_with("Digest.") => {
+                        _ if name.starts_with("Hash.")
+                            || name.starts_with("Digest.")
+                            || name.starts_with("Ident.")
+                            || matches!(
+                                name,
+                                "Uuid.parse" | "Uuid.bytes" | "Uuid.from_bytes" | "Uuid.v7"
+                            ) =>
+                        {
                             self.bytes = true;
                             format!("digestOp({}, [{a}], {pos})", quote(name))
+                        }
+                        _ if name.starts_with("WebFormat.") => {
+                            format!("webFormatOp({}, [{a}], {pos})", quote(name))
+                        }
+                        _ if name.starts_with("Compress.") => {
+                            format!("compressOp({}, [{a}], {pos})", quote(name))
                         }
                         // std.crypto (crypto.mjs).
                         _ if name.starts_with("Crypto.") => {
@@ -3935,7 +4010,10 @@ impl Lower<'_> {
                 let bits = width(leaf(if lifted(lt) { lt } else { rt }));
                 let unit = if lifted(lt) || lifted(rt) {
                     element_extras(self.checked.type_at(s))
-                } else if let Some(Ty::Numeric(Numeric::Quantity(unit))) = self.checked.type_at(s) {
+                } else if let Some(Ty::Numeric(
+                    Numeric::Quantity(unit) | Numeric::Complex(Some(unit)),
+                )) = self.checked.type_at(s)
+                {
                     format!(", {}", quote(&unit.to_string()))
                 } else {
                     String::new()

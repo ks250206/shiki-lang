@@ -137,6 +137,7 @@ fn literal_type(ty: &Type) -> Option<&'static str> {
     match ty {
         Type::Named(name, args) if args.is_empty() => match name.text.as_str() {
             "Int" | "I64" => Some("Int"),
+            "Nat" => Some("Nat"),
             "F64" => Some("F64"),
             "Bool" => Some("Bool"),
             "Char" => Some("Char"),
@@ -212,6 +213,8 @@ struct Evaluator<'a> {
     values: Vec<Option<Constant>>,
     active: Vec<usize>,
     imported: &'a dyn Fn(&Name) -> Fallible<Option<Constant>>,
+    comptime_blocks: &'a HashSet<Span>,
+    const_uses: &'a HashSet<Span>,
     /// Array elements built so far, against [`MAX_ELEMENTS`].
     elements: usize,
     /// Bytes of text built or copied so far, against [`MAX_TEXT`].
@@ -223,6 +226,8 @@ struct Evaluator<'a> {
 pub(super) fn evaluate(
     pending: &[Pending],
     imported: &dyn Fn(&Name) -> Fallible<Option<Constant>>,
+    comptime_blocks: &HashSet<Span>,
+    const_uses: &HashSet<Span>,
 ) -> Fallible<Vec<Constant>> {
     let mut index = HashMap::new();
     for (i, c) in pending.iter().enumerate() {
@@ -237,7 +242,7 @@ pub(super) fn evaluate(
             return Err(Diagnostic::new(
                 "SHK-T001",
                 c.ty.span().unwrap_or(c.name.span),
-                "a const has type Int, F64, Bool, Char, String, a fixed-width integer type such as U8, or an Array of them (for other values, declare a function or use a let binding)",
+                "a const has type Int, Nat, F64, Bool, Char, String, a fixed-width integer type such as U8, or an Array of them (for other values, declare a function or use a let binding)",
             ));
         }
     }
@@ -247,6 +252,8 @@ pub(super) fn evaluate(
         values: vec![None; pending.len()],
         active: vec![],
         imported,
+        comptime_blocks,
+        const_uses,
         elements: spent().elements,
         text: spent().text,
     };
@@ -257,6 +264,45 @@ pub(super) fn evaluate(
     spend(|s| (s.elements, s.text) = (evaluator.elements, evaluator.text));
     result?;
     Ok(evaluator.values.into_iter().map(Option::unwrap).collect())
+}
+
+/// Best-effort constant evaluation for syntax recovery / LSP: evaluates each
+/// constant independently so a single imported or malformed constant does not
+/// hide valid local constants from `comptime` blocks (#414).
+pub(super) fn evaluate_best_effort(
+    pending: &[Pending],
+    comptime_blocks: &HashSet<Span>,
+    const_uses: &HashSet<Span>,
+) -> HashMap<String, Constant> {
+    let mut index = HashMap::new();
+    for (i, c) in pending.iter().enumerate() {
+        if const_type(&c.ty).is_some() {
+            index.entry(c.name.text.as_str()).or_insert(i);
+        }
+    }
+    let no_import = |_: &Name| -> Fallible<Option<Constant>> { Ok(None) };
+    let mut evaluator = Evaluator {
+        pending,
+        index,
+        values: vec![None; pending.len()],
+        active: vec![],
+        imported: &no_import,
+        comptime_blocks,
+        const_uses,
+        elements: 0,
+        text: 0,
+    };
+    for (i, c) in pending.iter().enumerate() {
+        if const_type(&c.ty).is_some() {
+            let _ = evaluator.constant(i, c.name.span);
+            evaluator.active.clear();
+        }
+    }
+    pending
+        .iter()
+        .zip(evaluator.values)
+        .filter_map(|(c, v)| v.map(|val| (c.name.text.clone(), val)))
+        .collect()
 }
 
 /// The name of a constant type, for messages.
@@ -313,6 +359,21 @@ fn convert(value: Constant, expected: ConstType, span: Span) -> Fallible<Constan
 }
 
 fn convert_scalar(value: Literal, expected: &str, span: Span) -> Fallible<Literal> {
+    if expected == "Nat" {
+        return match value {
+            Literal::Int(n) if (0..=i64::from(u32::MAX)).contains(&n) => Ok(Literal::Int(n)),
+            Literal::Int(n) => Err(Diagnostic::new(
+                "SHK-T001",
+                span,
+                format!("{n} is out of range for Nat (expected 0..={})", u32::MAX),
+            )),
+            other => Err(Diagnostic::new(
+                "SHK-T001",
+                span,
+                format!("expected Nat, found {}", type_of(&other)),
+            )),
+        };
+    }
     let value = match (Width::named(expected), value) {
         (Some(width), Literal::Int(n)) => {
             Literal::Fixed(Box::new(width.from_int(n).ok_or_else(|| {
@@ -413,6 +474,19 @@ impl Evaluator<'_> {
         Ok(())
     }
 
+    fn lookup_const(&mut self, n: &Name) -> Fallible<Option<Constant>> {
+        if !self.const_uses.contains(&n.span) {
+            return Ok(None);
+        }
+        if n.text.contains("::") {
+            return (self.imported)(n);
+        }
+        if let Some(&i) = self.index.get(n.text.as_str()) {
+            return Ok(Some(self.constant(i, n.span)?));
+        }
+        (self.imported)(n)
+    }
+
     fn expr(&mut self, e: &Expr, depth: usize) -> Fallible<Constant> {
         use ExprKind::*;
         use Literal::*;
@@ -422,6 +496,14 @@ impl Evaluator<'_> {
                 e.span,
                 "const initializer is nested too deeply",
             ));
+        }
+        if matches!(&e.kind, Block(..)) && self.comptime_blocks.contains(&e.span) {
+            let folded = crate::comptime::evaluate_with_consts(e, &mut |n| self.lookup_const(n))?;
+            let folded_expr = Expr {
+                kind: folded,
+                span: e.span,
+            };
+            return self.expr(&folded_expr, depth + 1);
         }
         let literal = match &e.kind {
             Lit(String(x)) => {
@@ -628,7 +710,9 @@ fn binary(op: &str, a: Literal, b: Literal, span: Span) -> Fallible<Literal> {
 /// of a scalar constant does); `origins` maps them back to the use.
 pub(super) struct Uses<'a> {
     pub spans: &'a HashSet<Span>,
+    pub comptime_blocks: &'a HashSet<Span>,
     pub value: &'a dyn Fn(&Name) -> Fallible<Constant>,
+    pub try_value: &'a dyn Fn(&Name) -> Fallible<Option<Constant>>,
     /// The spans of the array literals that replaced uses.
     pub arrays: std::cell::RefCell<Vec<Span>>,
     /// The next synthetic offset of this file.
@@ -747,6 +831,10 @@ fn use_expr(value: &Constant, span: Span, uses: &Uses<'_>) -> Expr {
 
 fn visit(e: &mut Expr, uses: &Uses<'_>) -> Fallible<()> {
     use ExprKind::*;
+    if matches!(&e.kind, Block(..)) && uses.comptime_blocks.contains(&e.span) {
+        e.kind = crate::comptime::evaluate_with_consts(e, &mut |n| (uses.try_value)(n))?;
+        return Ok(());
+    }
     let go = |e: &mut Expr| substitute(e, uses);
     match &mut e.kind {
         Var(n) if uses.spans.contains(&n.span) => {

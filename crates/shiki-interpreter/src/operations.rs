@@ -1316,6 +1316,33 @@ impl Console {
         }
     }
 
+    pub(crate) fn write_text<M: Operations>(
+        &mut self,
+        machine: &mut M,
+        text: &str,
+        span: Span,
+    ) -> Result<Value, M::Error> {
+        match self {
+            Self::Capture(buffer) => {
+                if buffer.len() + text.len() > 65_536 {
+                    return Err(Diagnostic::new(
+                        "SHK-R006",
+                        span,
+                        "Console.capture exceeds 64 KiB",
+                    )
+                    .into());
+                }
+                buffer.push_str(text);
+                Ok(UNIT)
+            }
+            Self::Handle(handler) => machine.apply(
+                handler,
+                vec![Value::Lit(Literal::String(text.into()))],
+                span,
+            ),
+        }
+    }
+
     pub(crate) fn finish(self, value: Value, span: Span) -> Result<Value, Diagnostic> {
         match self {
             Self::Capture(text) => Value::variant(

@@ -344,6 +344,18 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
     // these names build and match the record, whose fields are `0`, `1`...
     let mut tuple_structs = std::collections::HashSet::new();
     let mut unit_structs = std::collections::HashSet::new();
+    let mut newtypes = std::collections::HashSet::new();
+    if source.contains("newtype") {
+        let words: Vec<&lexer::Token> = tokens.iter().filter(|t| t.kind != Kind::Trivia).collect();
+        for (i, w) in words.iter().enumerate() {
+            if w.text(source) == "newtype"
+                && w.kind == Kind::Ident
+                && let Some(name) = words.get(i + 1).filter(|t| t.kind == Kind::Ident)
+            {
+                newtypes.insert(name.text(source).to_owned());
+            }
+        }
+    }
     if source.contains("struct") {
         let words: Vec<&lexer::Token> = tokens.iter().filter(|t| t.kind != Kind::Trivia).collect();
         for (i, w) in words.iter().enumerate() {
@@ -420,6 +432,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         scoped_variants,
         tuple_structs,
         unit_structs,
+        newtypes,
         selected_consts: Default::default(),
         selected_names: Default::default(),
         local_consts: vec![],
@@ -429,6 +442,8 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         layout_records,
         const_names,
         const_uses: Default::default(),
+        comptime_blocks: Default::default(),
+        in_macro: false,
         operation_names,
         diagnostics,
         source,
@@ -471,6 +486,7 @@ pub fn parse_expression(source: &str) -> Fallible<Expr> {
 pub fn parse_expression_with_imports(source: &str, imports: &[Import]) -> Fallible<Expr> {
     let mut p = parser(source, 0, false)?;
     p.build_cst = false;
+    p.in_macro = true;
     p.elements.clear();
     p.aliases
         .extend(imports.iter().map(|i| i.alias.text.clone()));
@@ -933,7 +949,11 @@ fn declarations(
                 let base = p.locals.len();
                 p.locals
                     .extend(signature.params.iter().map(|(n, _)| n.text.clone()));
-                let body = p.block()?;
+                let prev_macro = p.in_macro;
+                p.in_macro = true;
+                let body = p.block();
+                p.in_macro = prev_macro;
+                let body = body?;
                 p.locals.truncate(base);
                 let visibility = if public {
                     crate::Visibility::Public
@@ -2052,12 +2072,91 @@ fn resolve_constants(
     enums: &[Enum],
     synthetic: &mut Vec<(Span, Span)>,
 ) -> Fallible<Vec<Const>> {
-    if pending.is_empty() && p.const_uses.is_empty() {
+    if pending.is_empty() && p.const_uses.is_empty() && p.comptime_blocks.is_empty() {
         return Ok(vec![]);
     }
     // Metadata-only parses (completion, formatting, recovery) resolve no
     // imports and run no code; they only need the declared names.
     if p.inspect {
+        if let Some(diags) = p.diagnostics.as_mut()
+            && !p.comptime_blocks.is_empty()
+        {
+            let table = constant::evaluate_best_effort(&pending, &p.comptime_blocks, &p.const_uses);
+            let mut recoverable_blocks: std::collections::HashSet<Span> =
+                p.comptime_blocks.iter().copied().collect();
+            let prune = |expr: &Expr, blocks: &mut std::collections::HashSet<Span>| {
+                expr.any(&mut |x| {
+                    if matches!(&x.kind, ExprKind::Block(..)) && blocks.contains(&x.span) {
+                        let unresolved = x.any(&mut |inner| {
+                            matches!(
+                                &inner.kind,
+                                ExprKind::Var(n)
+                                    if (p.const_uses.contains(&n.span) || n.text.contains("::"))
+                                        && !table.contains_key(&n.text)
+                            )
+                        });
+                        if unresolved {
+                            blocks.remove(&x.span);
+                        }
+                    }
+                    false
+                });
+            };
+            for f in functions.iter() {
+                prune(&f.body, &mut recoverable_blocks);
+            }
+            for i in impls.iter() {
+                for m in &i.methods {
+                    prune(&m.body, &mut recoverable_blocks);
+                }
+            }
+            for t in traits.iter() {
+                for m in &t.defaults {
+                    prune(&m.body, &mut recoverable_blocks);
+                }
+            }
+            let empty_spans = std::collections::HashSet::new();
+            let lookup = |n: &Name| -> Fallible<Constant> {
+                Ok(table
+                    .get(&n.text)
+                    .cloned()
+                    .unwrap_or(Constant::Literal(Literal::Unit)))
+            };
+            let try_lookup = |n: &Name| -> Fallible<Option<Constant>> {
+                if !p.const_uses.contains(&n.span) {
+                    return Ok(None);
+                }
+                Ok(table.get(&n.text).cloned())
+            };
+            let uses = constant::Uses {
+                spans: &empty_spans,
+                comptime_blocks: &recoverable_blocks,
+                value: &lookup,
+                try_value: &try_lookup,
+                arrays: std::cell::RefCell::new(vec![]),
+                next: std::cell::Cell::new(p.source.len()),
+                origins: std::cell::RefCell::new(vec![]),
+                copied: std::cell::Cell::new((0, 0)),
+            };
+            let mut fold = |expr: &mut Expr| {
+                if let Err(d) = constant::substitute(expr, &uses) {
+                    diags.push(d);
+                }
+            };
+            for f in functions.iter_mut() {
+                fold(&mut f.body);
+            }
+            for i in impls.iter_mut() {
+                for m in &mut i.methods {
+                    fold(&mut m.body);
+                }
+            }
+            for t in traits.iter_mut() {
+                for m in &mut t.defaults {
+                    fold(&mut m.body);
+                }
+            }
+        }
         return Ok(pending
             .into_iter()
             .map(|c| Const {
@@ -2083,7 +2182,7 @@ fn resolve_constants(
             _ => Ok(None),
         }
     };
-    let values = constant::evaluate(&pending, &imported)?;
+    let values = constant::evaluate(&pending, &imported, &p.comptime_blocks, &p.const_uses)?;
     let mut table = std::collections::HashMap::new();
     let mut consts = vec![];
     for (c, value) in pending.into_iter().zip(values) {
@@ -2126,18 +2225,26 @@ fn resolve_constants(
             value,
         });
     }
-    if !p.const_uses.is_empty() {
+    if !p.const_uses.is_empty() || !p.comptime_blocks.is_empty() {
         let meta = &p.meta;
-        let lookup = |n: &Name| -> Fallible<Constant> {
-            if let Some(v) = table.get(&n.text) {
-                return Ok(v.clone());
+        let const_uses = &p.const_uses;
+        let try_lookup = |n: &Name| -> Fallible<Option<Constant>> {
+            if !const_uses.contains(&n.span) {
+                return Ok(None);
             }
-            meta.imported_const(n)?
-                .ok_or_else(|| Diagnostic::new("SHK-N001", n.span, "unknown const"))
+            if let Some(v) = table.get(&n.text) {
+                return Ok(Some(v.clone()));
+            }
+            meta.imported_const(n)
+        };
+        let lookup = |n: &Name| -> Fallible<Constant> {
+            try_lookup(n)?.ok_or_else(|| Diagnostic::new("SHK-N001", n.span, "unknown const"))
         };
         let uses = constant::Uses {
             spans: &p.const_uses,
+            comptime_blocks: &p.comptime_blocks,
             value: &lookup,
+            try_value: &try_lookup,
             arrays: Default::default(),
             // After the spans of generated layout code (layout.rs).
             next: std::cell::Cell::new(
@@ -2256,6 +2363,8 @@ struct Parser<'a> {
     /// Names of `struct P(Int, Int)` and `struct U` in this file (#216).
     tuple_structs: std::collections::HashSet<String>,
     unit_structs: std::collections::HashSet<String>,
+    /// Names of `newtype N = Base` in this file (#307).
+    newtypes: std::collections::HashSet<String>,
     /// The function whose body is being parsed, naming the functions
     /// declared inside it (ADR 0120).
     enclosing: String,
@@ -2272,6 +2381,9 @@ struct Parser<'a> {
     const_names: std::collections::HashSet<String>,
     // Spans of names that refer to a constant, replaced after parsing.
     const_uses: std::collections::HashSet<Span>,
+    // Spans of `comptime { ... }` blocks, evaluated during constant resolution (#414).
+    comptime_blocks: std::collections::HashSet<Span>,
+    in_macro: bool,
     operation_names: std::collections::HashSet<String>,
     diagnostics: Option<Vec<Diagnostic>>,
     source: &'a str,
@@ -2918,8 +3030,36 @@ impl<'a> Parser<'a> {
             if self.at("(") {
                 return self.error(format!("@{hook} takes no arguments"));
             }
+        } else if !self.eat("test") {
+            let found = self.text().to_owned();
+            const TOP_ATTRS: &[&str] = &[
+                "test",
+                "before_each",
+                "after_each",
+                "describe",
+                "derive",
+                "serde",
+                "command",
+                "no_alloc",
+                "bitfield",
+                "packet",
+            ];
+            const GROUP_ATTRS: &[&str] = &["test", "before_each", "after_each", "describe"];
+            let valid = if groups.is_empty() {
+                TOP_ATTRS
+            } else {
+                GROUP_ATTRS
+            };
+            let hint = crate::suggest::did_you_mean(&found, valid.iter().copied());
+            let list = valid
+                .iter()
+                .map(|a| format!("@{a}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return self.error(format!(
+                "unknown attribute '@{found}'{hint}; valid attributes: {list}"
+            ));
         } else {
-            self.expect("test")?;
             if self.eat("(") {
                 plain = false;
                 const KEYS: &[&str] = &["cases", "timeout_ms", "snapshot"];
@@ -3585,11 +3725,7 @@ impl<'a> Parser<'a> {
             self.expect(",")?;
             let mut dims = vec![];
             loop {
-                if self.token().kind == Kind::Int {
-                    dims.push(self.nested(Self::ty)?);
-                } else {
-                    dims.push(Type::Named(self.name()?, vec![]));
-                }
+                dims.push(self.nested(Self::ty)?);
                 if !self.eat(",") {
                     break;
                 }
@@ -3634,6 +3770,18 @@ impl<'a> Parser<'a> {
             return self.trait_object(mark);
         }
         let mut name = self.path()?;
+        if !name.text.contains('.')
+            && !name.text.contains("::")
+            && !self.at(".")
+            && !self.at("[")
+            && let Some((_, hidden)) = self
+                .local_const_scope
+                .iter()
+                .rev()
+                .find(|(n, _)| *n == name.text)
+        {
+            name.text = hidden.clone();
+        }
         if !name.text.contains('.') && self.eat(".") {
             let item = self.name()?;
             name.text.push('.');
@@ -3746,7 +3894,10 @@ impl<'a> Parser<'a> {
                     .iter()
                     .copied()
                     .chain(self.operation_names.iter().map(String::as_str));
-                let hint = crate::suggest::did_you_mean(&effect.text, known);
+                let mut hint = crate::suggest::did_you_mean(&effect.text, known);
+                if hint.is_empty() {
+                    hint = format!("; built-in effects: {}", EFFECTS.join(", "));
+                }
                 return Err(Diagnostic::new(
                     "SHK-E001",
                     effect.span,
@@ -4209,6 +4360,12 @@ impl<'a> Parser<'a> {
                     }
                     return Ok(());
                 }
+                if p.at("struct")
+                    || (p.at("pub") && p.next_text() == "struct")
+                    || (p.at("affine") && p.next_text() == "struct")
+                {
+                    return p.error("struct declarations are only allowed at module top level");
+                }
                 let stmt = if p.at("let") {
                     let let_span = p.bump().span;
                     let mutable = p.eat("mut");
@@ -4446,10 +4603,13 @@ impl<'a> Parser<'a> {
             {
                 self.bump();
                 let body = self.block()?;
-                if self.deferred {
+                if self.deferred || (self.inspect && self.diagnostics.is_none()) {
                     body.kind
-                } else {
+                } else if self.in_macro {
                     comptime::evaluate(&body)?
+                } else {
+                    self.comptime_blocks.insert(self.span(start));
+                    body.kind
                 }
             }
             "{" => self.block()?.kind,
@@ -6218,6 +6378,26 @@ impl<'a> Parser<'a> {
                     })
                     .collect();
                 PatKind::Struct(name, fields, false)
+            } else if self.newtypes.contains(&name.text) && self.eat("(") {
+                let mut items = self.nested(|p| p.list(")", Self::pattern))?;
+                if items.len() != 1 {
+                    return Err(Diagnostic::new(
+                        "SHK-T002",
+                        name.span,
+                        format!(
+                            "'{}' expects 1 argument(s), found {}",
+                            name.text,
+                            items.len()
+                        ),
+                    ));
+                }
+                let inner = items.pop().unwrap();
+                let field = Name {
+                    public: false,
+                    text: "@inner".into(),
+                    span: inner.span,
+                };
+                PatKind::Struct(name, vec![(field, inner)], false)
             } else if self.unit_structs.contains(&name.text) && !self.at("{") {
                 PatKind::Struct(name, vec![], false)
             } else if self.eat("(") {

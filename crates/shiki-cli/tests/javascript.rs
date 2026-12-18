@@ -367,7 +367,6 @@ fn unsupported_features_and_unsafe_output_fail_before_emission() {
     for source in [
         "pub fn id[T](x: T) -> T { x }",
         "pub fn samples(x: Map[Int, Int]) -> Int { x.len() }",
-        "fn main() { let x = Complex(1.0,2.0); }",
         "async fn main() effects { Async, Network } { let x = await Tcp.exchange(\"127.0.0.1:9\", \"\"); }",
         "async fn main() effects { Async, Environment } { let p = await Sys.platform(); }",
         "async fn main() effects { Async, Process } { let s = await Signal.next(); }",
@@ -1981,7 +1980,7 @@ fn unsupported_std_features_point_at_the_programs_call() {
     let dir = temp.path();
     fs::write(
         dir.join("main.shiki"),
-        "import std.uuid as uuid\n\nfn main() effects { Console } {\n  println(uuid.parse(\"a\").is_ok())\n}\n",
+        "import std.net as net\n\nasync fn main() effects { Async, Network, Console } {\n  let _ = await net.tcp_exchange(\"127.0.0.1:9\", \"\")\n}\n",
     )
     .unwrap();
     let out = cli(
@@ -1999,12 +1998,12 @@ fn unsupported_std_features_point_at_the_programs_call() {
     );
     assert_eq!(
         diag["message"],
-        "unsupported on the js target: Uuid.parse (used by std.uuid.parse)"
+        "unsupported on the js target: Tcp.exchange (used by std.net.tcp_exchange)"
     );
-    // The same through a standard-library method.
+    // The same through another standard-library call.
     fs::write(
         dir.join("main.shiki"),
-        "import std.uuid as uuid\n\nfn main() effects { Console } {\n  let id = uuid.nil()\n  println(id.to_bytes())\n}\n",
+        "import std.sys as sys\n\nasync fn main() effects { Async, FileSystem, Console } {\n  let _ = await sys.create_temp_dir(\"x\")\n}\n",
     )
     .unwrap();
     let out = cli(
@@ -2019,10 +2018,10 @@ fn unsupported_std_features_point_at_the_programs_call() {
             .ends_with("main.shiki"),
         "{diag}"
     );
-    assert_eq!(diag["line"], 5, "{diag}");
+    assert_eq!(diag["line"], 4, "{diag}");
     assert_eq!(
         diag["message"],
-        "unsupported on the js target: Uuid.bytes (used by std.uuid.UUID.to_bytes)"
+        "unsupported on the js target: Fs.create_temp_dir (used by std.sys.create_temp_dir)"
     );
 }
 
@@ -2279,14 +2278,43 @@ fn main() effects { Console } {
     assert_eq!(js, interp);
 
     // P1-7: deferred generic static hook rolled back on JS fails cleanly with
-    // SHK-B001 instead of an uncaught TypeError.
+    // SHK-R003 instead of an uncaught TypeError; std.uuid now works on JS (#432).
     fs::write(
-        dir.join("deferred_parse.shiki"),
+        dir.join("uuid_parse.shiki"),
         r#"
 import std.uuid
 fn read[T: Parse](s: String) -> Result[T, T.Error] { T.parse(s) }
 fn main() effects { Console } {
   let r: Result[uuid.UUID, String] = read("00000000-0000-0000-0000-000000000000")
+  println(r.is_ok())
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        success(cli(dir, &["run", "uuid_parse.shiki", "--target", "js"])),
+        "true\n"
+    );
+    fs::write(
+        dir.join("svgdoc.shiki"),
+        r#"
+pub struct SvgDoc { text: String }
+impl Parse for SvgDoc {
+  type Error = String
+  fn parse(s: String) -> Result[SvgDoc, String] {
+    Ok(SvgDoc { text: Plot.to_svg(s)? })
+  }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("deferred_parse.shiki"),
+        r#"
+import svgdoc
+fn read[T: Parse](s: String) -> Result[T, T.Error] { T.parse(s) }
+fn main() effects { Console } {
+  let r: Result[svgdoc.SvgDoc, String] = read("")
   println(r.is_ok())
 }
 "#,
