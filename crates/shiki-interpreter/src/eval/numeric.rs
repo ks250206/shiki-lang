@@ -3172,6 +3172,7 @@ impl<'e> Compiler<'e> {
             }
             return Some(());
         };
+        let p = self.globals.pattern_rewrite(p).unwrap_or(p);
         match &p.kind {
             PatKind::Wild => {}
             PatKind::Bind(n) => {

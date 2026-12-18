@@ -200,6 +200,41 @@ impl Server {
             // receiver ends up.
             let start = chain_start(&significant, prefix, at).unwrap_or(dot.start);
             let receiver_text = text[start..dot.start].trim_end();
+            // Optional chaining `opt?.`: unwrap `Option[T]` to complete `T`'s
+            // fields and methods (#447).
+            let (optional_chain, receiver_text) = match receiver_text.strip_suffix('?') {
+                Some(stripped) => (true, stripped.trim_end()),
+                None => (false, receiver_text),
+            };
+            // Implicit dot `.Variant`: suggest enum variants in scope when `.`
+            // has no receiver (#447).
+            if receiver_text.is_empty() && !optional_chain {
+                let mut files = vec![];
+                let hole_src = format!("{}?{}", &text[..dot.start], &text[rest..]);
+                let fallback_src = format!("{}todo(){}", &text[..dot.start], &text[rest..]);
+                for cand in [
+                    hole_src.clone(),
+                    closed(&hole_src),
+                    fallback_src.clone(),
+                    closed(&fallback_src),
+                ] {
+                    files.clear();
+                    if let Ok(program) = self.program_source(path, &cand, &mut files) {
+                        let mut variants = vec![];
+                        for e in &program.enums {
+                            for (v, _) in &e.variants {
+                                variants.push(shiki_syntax::variant_name(&v.text).to_owned());
+                            }
+                        }
+                        if !variants.is_empty() {
+                            for v in variants {
+                                add(&v, 20);
+                            }
+                            return json!(items.into_values().collect::<Vec<_>>());
+                        }
+                    }
+                }
+            }
             let (head, tail) = (&text[..start], &text[rest..]);
             let wrapped = format!("{head}{{ let _ = {receiver_text}; todo() }}{tail}");
             let shift = "{ let _ = ".len();
@@ -282,7 +317,13 @@ impl Server {
                         .typed_spans()
                         .filter(|(s, _)| s.file == 0 && s.end == end && s.start >= start)
                         .min_by_key(|(s, _)| (s.start != start, s.end - s.start))
-                        .map(|(_, ty)| ty);
+                        .map(|(_, ty)| {
+                            if optional_chain && let shiki_interpreter::Ty::Option(inner) = ty {
+                                inner.as_ref()
+                            } else {
+                                ty
+                            }
+                        });
                     if let Some(members) = ty.and_then(|ty| checked.members(ty)) {
                         let mut list = vec![];
                         for (name, field, detail) in members {

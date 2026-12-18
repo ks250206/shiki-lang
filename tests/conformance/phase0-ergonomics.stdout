@@ -1,0 +1,14 @@
+(0, 200, "ali", "anon", 1)
+7
+(true, true, "abc", "東京", true, 1)
+(true, true, true, true)
+defer2
+defer1
+Ok(42)
+errdefer2
+defer2
+errdefer1
+defer1
+Err("try")
+(42, "t:hi\n")
+(8, 1996959894, 3, true)

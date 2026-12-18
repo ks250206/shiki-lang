@@ -722,6 +722,8 @@ pub(super) struct Uses<'a> {
     /// Elements and bytes of text the replaced uses copied so far, against
     /// [`MAX_USE_ELEMENTS`] and [`MAX_USE_TEXT`].
     pub copied: std::cell::Cell<(usize, usize)>,
+    /// `comptime { ... }` blocks deferred to post-check compile-time evaluation (#450).
+    pub deferred_comptime: std::cell::RefCell<Vec<Span>>,
 }
 
 /// The most array elements the uses of constants in a program may copy
@@ -832,8 +834,16 @@ fn use_expr(value: &Constant, span: Span, uses: &Uses<'_>) -> Expr {
 fn visit(e: &mut Expr, uses: &Uses<'_>) -> Fallible<()> {
     use ExprKind::*;
     if matches!(&e.kind, Block(..)) && uses.comptime_blocks.contains(&e.span) {
-        e.kind = crate::comptime::evaluate_with_consts(e, &mut |n| (uses.try_value)(n))?;
-        return Ok(());
+        match crate::comptime::evaluate_with_consts(e, &mut |n| (uses.try_value)(n)) {
+            Ok(folded) => {
+                e.kind = folded;
+                return Ok(());
+            }
+            Err(d) if d.code == "SHK-C001" => {
+                uses.deferred_comptime.borrow_mut().push(e.span);
+            }
+            Err(d) => return Err(d),
+        }
     }
     let go = |e: &mut Expr| substitute(e, uses);
     match &mut e.kind {

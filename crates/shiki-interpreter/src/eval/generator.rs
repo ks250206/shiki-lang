@@ -35,7 +35,7 @@ enum Frame<'a> {
     While(&'a Expr, Option<i64>),
     For(&'a Expr, Box<Cursor<'a>>, Option<i64>),
     Scope(usize),
-    Defer(usize, &'a Expr),
+    Defer(usize, &'a Expr, bool),
 }
 
 impl<'a> Machine<'a> {
@@ -66,12 +66,14 @@ impl<'a> Machine<'a> {
         self.env.push(bindings);
     }
 
-    fn release(&mut self, vm: &mut Vm<'a>, frame: Frame<'a>) -> Result<(), Exit> {
+    fn release(&mut self, vm: &mut Vm<'a>, frame: Frame<'a>, on_error: bool) -> Result<(), Exit> {
         match frame {
             Frame::Scope(base) => self.env.truncate(base),
-            Frame::Defer(base, body) => {
+            Frame::Defer(base, body, on_error_only) => {
                 self.env.truncate(base);
-                vm.cleanup(body, &mut self.env)?;
+                if !on_error_only || on_error {
+                    vm.cleanup(body, &mut self.env)?;
+                }
             }
             Frame::For(_, cursor, _) => cursor.close(vm)?,
             _ => {}
@@ -97,7 +99,9 @@ impl<'a> Machine<'a> {
                 self.frames.push(frame);
                 return Ok(());
             }
-            if let Err(error) = self.release(vm, frame)
+            let on_error = matches!(&exit, Exit::Trap(_))
+                || matches!(&exit, Exit::Return(v) if is_err_value(v));
+            if let Err(error) = self.release(vm, frame, on_error)
                 && !matches!(exit, Exit::Trap(_))
             {
                 exit = error;
@@ -117,17 +121,18 @@ impl<'a> Machine<'a> {
     fn step(&mut self, vm: &mut Vm<'a>, frame: Frame<'a>) -> Result<Option<Value>, Exit> {
         use ExprKind::*;
         match frame {
-            Frame::Scope(_) | Frame::Defer(..) => self.release(vm, frame)?,
+            Frame::Scope(_) | Frame::Defer(..) => self.release(vm, frame, false)?,
             Frame::Block(stmts, tail) => {
                 for (i, stmt) in stmts.iter().enumerate() {
-                    if let Some(body) = deferred(stmt) {
+                    if let Some((body, on_error_only)) = deferred(stmt) {
                         #[cfg(not(target_family = "wasm"))]
                         if let Statement::Discard(e) = stmt
                             && let Some(probes) = &vm.control.coverage
                         {
                             probes.hit(e.span);
                         }
-                        self.frames.push(Frame::Defer(self.env.len(), body));
+                        self.frames
+                            .push(Frame::Defer(self.env.len(), body, on_error_only));
                         self.env.push(ScopeFrame::new());
                     } else if let Statement::Discard(e) = stmt {
                         self.frames.push(Frame::Block(&stmts[i + 1..], tail));
@@ -165,7 +170,7 @@ impl<'a> Machine<'a> {
                         let value = vm.expr(value, &mut self.env)?;
                         for arm in arms {
                             let mut bindings = ScopeFrame::new();
-                            if !matches_pattern(&arm.pattern, &value, &mut bindings) {
+                            if !matches_pattern(vm.globals, &arm.pattern, &value, &mut bindings) {
                                 continue;
                             }
                             self.scope(bindings);
@@ -218,7 +223,7 @@ impl<'a> Machine<'a> {
                     other => return cleaned(other, cursor.close(vm)),
                 };
                 let mut bindings = ScopeFrame::new();
-                assert!(matches_pattern(pattern, &value, &mut bindings));
+                assert!(matches_pattern(vm.globals, pattern, &value, &mut bindings));
                 let base = self.env.len();
                 self.env.push(bindings);
                 let contract = vm

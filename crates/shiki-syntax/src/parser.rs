@@ -108,7 +108,10 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
     // fields must not take precedence over an empty cleanup block.
     let mut contextual_records = std::collections::HashSet::new();
     if source.contains("struct")
-        && (source.contains("comptime") || source.contains("defer") || source.contains("yield"))
+        && (source.contains("comptime")
+            || source.contains("defer")
+            || source.contains("errdefer")
+            || source.contains("yield"))
     {
         let mut words = tokens
             .iter()
@@ -116,7 +119,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
             .map(|t| t.text(source));
         while let Some(word) = words.next() {
             if word == "struct"
-                && let Some(name @ ("comptime" | "defer" | "yield")) = words.next()
+                && let Some(name @ ("comptime" | "defer" | "errdefer" | "yield")) = words.next()
                 && words.any(|w| w == "{")
                 && words.find(|&w| !matches!(w, "," | ";")) == Some("}")
             {
@@ -437,6 +440,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         selected_names: Default::default(),
         local_consts: vec![],
         constant_arrays: Default::default(),
+        deferred_comptime: Default::default(),
         local_const_scope: vec![],
         associated_functions,
         layout_records,
@@ -459,6 +463,7 @@ fn parser(source: &str, file: usize, recover: bool) -> Fallible<Parser<'_>> {
         in_generator: false,
         await_operand: false,
         let_value: false,
+        allow_struct_pattern: true,
         synthetic: 0,
         parens: std::collections::HashSet::new(),
         suffixed: vec![],
@@ -2025,6 +2030,7 @@ fn declarations(
         suffixed: std::mem::take(&mut p.suffixed),
         reexports: vec![],
         constant_arrays: std::mem::take(&mut p.constant_arrays),
+        deferred_comptime: std::mem::take(&mut p.deferred_comptime),
         shadowed: vec![],
         package_visible: std::mem::take(&mut p.package_visible),
         file_packages: Default::default(),
@@ -2140,6 +2146,7 @@ fn resolve_constants(
                 next: std::cell::Cell::new(p.source.len()),
                 origins: std::cell::RefCell::new(vec![]),
                 copied: std::cell::Cell::new((0, 0)),
+                deferred_comptime: Default::default(),
             };
             let mut fold = |expr: &mut Expr| {
                 if let Err(d) = constant::substitute(expr, &uses) {
@@ -2259,6 +2266,7 @@ fn resolve_constants(
             ),
             origins: Default::default(),
             copied: std::cell::Cell::new(constant::copied_before()),
+            deferred_comptime: Default::default(),
         };
         for f in functions
             .iter_mut()
@@ -2278,6 +2286,8 @@ fn resolve_constants(
             }
         }
         p.constant_arrays.extend(uses.arrays.into_inner());
+        p.deferred_comptime
+            .extend(uses.deferred_comptime.into_inner());
         synthetic.extend(uses.origins.into_inner());
     }
     Ok(consts)
@@ -2356,6 +2366,8 @@ struct Parser<'a> {
     local_consts: Vec<constant::Pending>,
     /// The array literals that replaced uses of array constants (ADR 0168).
     constant_arrays: std::collections::HashSet<Span>,
+    /// `comptime { ... }` blocks deferred to post-check compile-time evaluation (#450).
+    deferred_comptime: std::collections::HashSet<Span>,
     local_const_scope: Vec<(String, String)>,
     /// Constants imported by name, each with its qualified name (#216).
     selected_consts: std::collections::HashMap<String, String>,
@@ -2405,6 +2417,10 @@ struct Parser<'a> {
     /// stops at its first top-level `&&`, so the pattern's bindings are in
     /// scope in the conditions after it.
     let_value: bool,
+    /// Whether `{ ... }` after a variant or struct name in a pattern begins a
+    /// struct pattern (disabled at top level of `x is Pattern` in conditions
+    /// like `if s is .Pending { ... }`).
+    allow_struct_pattern: bool,
     /// Synthetic spans handed out for desugared let chains (#252).
     synthetic: usize,
     /// Spans of parenthesized expressions, so `if let P = (a && b)` keeps
@@ -2597,7 +2613,9 @@ impl<'a> Parser<'a> {
             .nth(n - 1)
             .map_or("", |t| t.text(self.source))
     }
-    /// A line break, then `.name` or `.0` on a later line.
+    /// A line break, then `.name` or `.0` on a later line. An uppercase
+    /// `.Variant` starts an implicit enum variant expression, not a method
+    /// continuation (#447).
     fn continuation_ahead(&self) -> bool {
         if self.token().kind != Kind::Newline {
             return false;
@@ -2607,9 +2625,86 @@ impl<'a> Parser<'a> {
             .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline));
         rest.next()
             .is_some_and(|t| t.kind == Kind::Symbol && t.text(self.source) == ".")
-            && rest
-                .next()
-                .is_some_and(|t| matches!(t.kind, Kind::Ident | Kind::Int))
+            && rest.next().is_some_and(|t| match t.kind {
+                Kind::Int => true,
+                Kind::Ident => !t.text(self.source).starts_with(char::is_uppercase),
+                _ => false,
+            })
+    }
+
+    /// Whether `??` at `self.pos` is the binary nullish-coalescing operator
+    /// rather than double postfix `?` (`expr??`) (#447).
+    fn coalesce_ahead(&self, lhs_end: usize, allow_struct: bool) -> bool {
+        let Some(t0) = self.tokens.get(self.pos) else {
+            return false;
+        };
+        let Some(t1) = self.tokens.get(self.pos + 1) else {
+            return false;
+        };
+        if t0.kind != Kind::Symbol
+            || t1.kind != Kind::Symbol
+            || t0.text(self.source) != "?"
+            || t1.text(self.source) != "?"
+            || t0.span.end != t1.span.start
+        {
+            return false;
+        }
+        let spaced_before = lhs_end < t0.span.start;
+        let mut i = self.pos + 2;
+        let mut crossed_newline = false;
+        while let Some(t) = self.tokens.get(i) {
+            match t.kind {
+                Kind::Trivia => i += 1,
+                Kind::Newline => {
+                    if !spaced_before {
+                        return false;
+                    }
+                    crossed_newline = true;
+                    i += 1;
+                }
+                _ => break,
+            }
+        }
+        let Some(next) = self.tokens.get(i) else {
+            return false;
+        };
+        let word = next.text(self.source);
+        match next.kind {
+            Kind::Ident => !matches!(
+                word,
+                "else"
+                    | "as"
+                    | "is"
+                    | "in"
+                    | "where"
+                    | "requires"
+                    | "ensures"
+                    | "invariant"
+                    | "decreases"
+            ),
+            Kind::Int | Kind::Float | Kind::String | Kind::Char => true,
+            Kind::Symbol => match word {
+                "!" | "~" => true,
+                "(" | "[" => spaced_before || next.span.start > t1.span.end,
+                "{" => allow_struct,
+                "." => self.tokens.get(i + 1).is_some_and(|n| {
+                    n.kind == Kind::Ident
+                        && n.span.start == next.span.end
+                        && n.text(self.source).starts_with(char::is_uppercase)
+                }),
+                "-" => {
+                    spaced_before
+                        || crossed_newline
+                        || self.tokens.get(i + 1).is_some_and(|n| {
+                            n.kind != Kind::Trivia
+                                && n.kind != Kind::Newline
+                                && n.span.start == next.span.end
+                        })
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
     fn next_text(&self) -> &'a str {
         self.tokens[self.pos + 1..]
@@ -4336,9 +4431,25 @@ impl<'a> Parser<'a> {
         self.declare_nested_functions();
         let mut statements = vec![];
         let mut tail = None;
-        // `let pattern = value else { ... }` and the index of the first
-        // statement it guards (ADR 0099).
-        let mut guards: Vec<(usize, Span, Pattern, Expr, Expr)> = vec![];
+        // `let pattern = value else { ... }` (ADR 0099) and `use ... <- call`
+        // (#449) folds, recorded with the index of the first statement they guard.
+        enum BlockFold {
+            LetElse {
+                index: usize,
+                guard: Span,
+                pattern: Pattern,
+                value: Box<Expr>,
+                otherwise: Box<Expr>,
+            },
+            Use {
+                index: usize,
+                span: Span,
+                params: Vec<(Name, Option<Type>)>,
+                patterns: Vec<(Name, Pattern)>,
+                callee: Expr,
+            },
+        }
+        let mut folds: Vec<BlockFold> = vec![];
         let const_base = self.local_const_scope.len();
         while !self.at("}") {
             if self.at("const") {
@@ -4441,7 +4552,13 @@ impl<'a> Parser<'a> {
                         };
                         p.bind_pattern(&pattern);
                         let lets = p.mutable_rebinds(&pattern);
-                        guards.push((statements.len(), span, pattern, value, otherwise));
+                        folds.push(BlockFold::LetElse {
+                            index: statements.len(),
+                            guard: span,
+                            pattern,
+                            value: Box::new(value),
+                            otherwise: Box::new(otherwise),
+                        });
                         statements.extend(lets);
                         p.finish(stmt_mark, "Statement")?;
                         if !p.separators() && !p.at("}") {
@@ -4474,10 +4591,55 @@ impl<'a> Parser<'a> {
                         );
                     }
                     Statement::Assert(condition)
-                } else if (p.at("defer") && p.keyword_block()) || p.yield_statement() {
+                } else if p.use_statement_ahead() {
+                    let use_span = p.bump().span;
+                    let outer = p.param_patterns.replace(vec![]);
+                    let mut params = vec![];
+                    let mut index = 0;
+                    let parse_params: Fallible<()> = (|| {
+                        while !p.use_arrow_ahead() {
+                            let name = p.parameter_name(index)?;
+                            index += 1;
+                            let ty = if p.eat(":") { Some(p.ty()?) } else { None };
+                            params.push((name, ty));
+                            if !p.eat(",") {
+                                break;
+                            }
+                        }
+                        Ok(())
+                    })();
+                    let patterns =
+                        std::mem::replace(&mut p.param_patterns, outer).unwrap_or_default();
+                    parse_params?;
+                    if !p.use_arrow_ahead() {
+                        return p.error("expected '<-' in use expression");
+                    }
+                    p.bump(); // `<`
+                    p.bump(); // `-`
+                    let callee = p.expr(0, true)?;
+                    let span = p.span(use_span.start);
+                    p.locals.extend(params.iter().map(|(n, _)| n.text.clone()));
+                    for (_, pattern) in &patterns {
+                        p.bind_pattern(pattern);
+                    }
+                    folds.push(BlockFold::Use {
+                        index: statements.len(),
+                        span,
+                        params,
+                        patterns,
+                        callee,
+                    });
+                    p.finish(stmt_mark, "Statement")?;
+                    if !p.separators() && !p.at("}") {
+                        return p.error("expected statement separator");
+                    }
+                    return Ok(());
+                } else if ((p.at("defer") || p.at("errdefer")) && p.keyword_block())
+                    || p.yield_statement()
+                {
                     let keyword = p.bump();
                     let op = keyword.text(p.source);
-                    let value = if op == "defer" {
+                    let value = if op == "defer" || op == "errdefer" {
                         p.nested(Self::block)?
                     } else {
                         p.expr(0, true)?
@@ -4525,46 +4687,236 @@ impl<'a> Parser<'a> {
         self.nested_functions.truncate(nested_base);
         self.finish(mark, "Block")?;
         let span = self.span(start);
-        // The statements after a let-else run only when its pattern matches:
-        // `match value { pattern => { rest }, _ => else_block }`.
-        for (index, guard, pattern, value, otherwise) in guards.into_iter().rev() {
-            let rest = statements.split_off(index);
-            let body = Expr {
-                span: Span {
-                    start: guard.end,
-                    ..span
-                },
-                kind: ExprKind::Block(rest, tail.take()),
-            };
-            let fallback = Pattern {
-                span: otherwise.span,
-                kind: PatKind::Wild,
-            };
-            let arms = vec![
-                Arm {
-                    implicit: false,
-                    let_else: false,
+        // Fold `let ... else` and `use ... <- ...` in reverse source order so
+        // interleaved statements wrap the remaining suffix of the block.
+        for fold in folds.into_iter().rev() {
+            match fold {
+                BlockFold::LetElse {
+                    index,
+                    guard,
                     pattern,
-                    guard: None,
-                    body,
-                },
-                Arm {
-                    implicit: false,
-                    let_else: true,
-                    pattern: fallback,
-                    guard: None,
-                    body: otherwise,
-                },
-            ];
-            tail = Some(Box::new(Expr {
-                span: guard,
-                kind: ExprKind::Match(Box::new(value), arms),
-            }));
+                    value,
+                    otherwise,
+                } => {
+                    let rest = statements.split_off(index);
+                    let body = Expr {
+                        span: Span {
+                            start: guard.end,
+                            ..span
+                        },
+                        kind: ExprKind::Block(rest, tail.take()),
+                    };
+                    let fallback = Pattern {
+                        span: otherwise.span,
+                        kind: PatKind::Wild,
+                    };
+                    let arms = vec![
+                        Arm {
+                            implicit: false,
+                            let_else: false,
+                            pattern,
+                            guard: None,
+                            body,
+                        },
+                        Arm {
+                            implicit: false,
+                            let_else: true,
+                            pattern: fallback,
+                            guard: None,
+                            body: *otherwise,
+                        },
+                    ];
+                    tail = Some(Box::new(Expr {
+                        span: guard,
+                        kind: ExprKind::Match(value, arms),
+                    }));
+                }
+                BlockFold::Use {
+                    index,
+                    span: use_span,
+                    params,
+                    patterns,
+                    callee,
+                } => {
+                    let rest = statements.split_off(index);
+                    let body_span = Span {
+                        start: use_span.end,
+                        ..span
+                    };
+                    let body = self.destructure_parameters(
+                        patterns,
+                        Expr {
+                            span: body_span,
+                            kind: ExprKind::Block(rest, tail.take()),
+                        },
+                    );
+                    let closure = Expr {
+                        span: body_span,
+                        kind: ExprKind::Closure(std::sync::Arc::new(super::Closure {
+                            effects: EffectRow::default(),
+                            params,
+                            result: None,
+                            body,
+                            from_use: true,
+                        })),
+                    };
+                    let call = Self::desugar_use(callee, closure, use_span)?;
+                    tail = Some(Box::new(call));
+                }
+            }
         }
         Ok(Expr {
             span,
             kind: ExprKind::Block(statements, tail),
         })
+    }
+
+    /// True when the current token is `<` immediately followed by `-` (`<-`).
+    fn use_arrow_ahead(&self) -> bool {
+        let a = self.token();
+        if a.kind != Kind::Symbol || a.text(self.source) != "<" {
+            return false;
+        }
+        let b = self.tokens.get(self.pos + 1);
+        b.is_some_and(|t| {
+            t.kind == Kind::Symbol && t.text(self.source) == "-" && t.span.start == a.span.end
+        })
+    }
+
+    /// True when `use` starts a Gleam-style `use [pats] <- callee` statement
+    /// rather than an ordinary identifier named `use` (#449).
+    fn use_statement_ahead(&self) -> bool {
+        if !self.at("use") {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut i = self.pos + 1;
+        while i < self.tokens.len() {
+            let tok = self.tokens[i];
+            match tok.kind {
+                Kind::Eof | Kind::Newline => return false,
+                Kind::Trivia => {
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            let text = tok.text(self.source);
+            match text {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                ";" | "=" | "+=" | "-=" | "*=" | "/=" | "%=" if depth == 0 => return false,
+                "<" if depth == 0
+                    && self.tokens.get(i + 1).is_some_and(|n| {
+                        n.kind == Kind::Symbol
+                            && n.text(self.source) == "-"
+                            && n.span.start == tok.span.end
+                    }) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Inject `closure` into `callee` for `use pat <- callee` (#449).
+    /// Transparently unwraps outer `await` and `?` so `use x <- await Mutex.with(m)`
+    /// and `use x <- with_tx(db)?` work directly.
+    fn desugar_use(callee: Expr, closure: Expr, span: Span) -> Fallible<Expr> {
+        use ExprKind::*;
+        fn insert_arg(mut args: Vec<Expr>, closure: Expr) -> Fallible<Vec<Expr>> {
+            let mut slot = None;
+            for (i, a) in args.iter().enumerate() {
+                if matches!(&a.kind, Var(n) if n.text == "_") {
+                    if slot.is_some() {
+                        return Err(Diagnostic::new(
+                            "SHK-P001",
+                            a.span,
+                            "use expression supports at most one '_' placeholder in the callee arguments",
+                        ));
+                    }
+                    slot = Some(i);
+                }
+            }
+            match slot {
+                Some(i) => args[i] = closure,
+                None => args.push(closure),
+            }
+            Ok(args)
+        }
+        let cspan = callee.span;
+        match callee.kind {
+            Unary(op, inner) if op == "await" => Ok(Expr {
+                span: Span {
+                    start: span.start,
+                    end: closure.span.end,
+                    ..span
+                },
+                kind: Unary(op, Box::new(Self::desugar_use(*inner, closure, span)?)),
+            }),
+            Try(inner) => Ok(Expr {
+                span: Span {
+                    start: span.start,
+                    end: closure.span.end,
+                    ..span
+                },
+                kind: Try(Box::new(Self::desugar_use(*inner, closure, span)?)),
+            }),
+            Call(name, args) => Ok(Expr {
+                span: Span {
+                    start: span.start,
+                    end: closure.span.end,
+                    ..span
+                },
+                kind: Call(name, insert_arg(args, closure)?),
+            }),
+            Method(recv, name, args) => Ok(Expr {
+                span: Span {
+                    start: span.start,
+                    end: closure.span.end,
+                    ..span
+                },
+                kind: Method(recv, name, insert_arg(args, closure)?),
+            }),
+            Apply(f, args) => Ok(Expr {
+                span: Span {
+                    start: span.start,
+                    end: closure.span.end,
+                    ..span
+                },
+                kind: Apply(f, insert_arg(args, closure)?),
+            }),
+            Var(name) => Ok(Expr {
+                span: Span {
+                    start: span.start,
+                    end: closure.span.end,
+                    ..span
+                },
+                kind: Call(name.into(), vec![closure]),
+            }),
+            other => Ok(Expr {
+                span: Span {
+                    start: span.start,
+                    end: closure.span.end,
+                    ..span
+                },
+                kind: Apply(
+                    Box::new(Expr {
+                        span: cspan,
+                        kind: other,
+                    }),
+                    vec![closure],
+                ),
+            }),
+        }
     }
 
     /// After `let`: a refutable pattern rather than a plain name. A tuple
@@ -4723,6 +5075,7 @@ impl<'a> Parser<'a> {
                     params,
                     result,
                     body,
+                    from_use: false,
                 }))
             }
             "if" => {
@@ -5012,6 +5365,35 @@ impl<'a> Parser<'a> {
             _ if self.trait_object_ahead() && !self.locals.iter().any(|l| l == "dyn") => {
                 self.parse_dyn_expr()?
             }
+            // Implicit dot enum variant syntax: `.Pending`, `.Running(n)`,
+            // `.Rect { w: 1.0, h: 2.0 }` (#447).
+            "." if self.next_text().starts_with(char::is_uppercase) => {
+                self.bump();
+                let ident = self.name()?;
+                let name = Name {
+                    public: false,
+                    text: format!(".{}", ident.text),
+                    span: self.span(start),
+                };
+                if self.eat("(") {
+                    let args = self.list(")", |p| p.expr(0, true))?;
+                    Call(
+                        Callee {
+                            name,
+                            type_args: vec![],
+                        },
+                        args,
+                    )
+                } else if allow_struct && self.at("{") {
+                    self.open_block()?;
+                    self.struct_body(Callee {
+                        name,
+                        type_args: vec![],
+                    })?
+                } else {
+                    Var(name)
+                }
+            }
             // `1 +* 2` or `let y =` at the end of a block.
             _ if self.token().kind != Kind::Ident => return self.error("expected expression"),
             _ => {
@@ -5129,7 +5511,6 @@ impl<'a> Parser<'a> {
             kind,
             span: self.span(start),
         };
-        let mut comparison = false;
         let mut range = false;
         loop {
             // A line that starts with `.name` continues the expression as a
@@ -5139,7 +5520,99 @@ impl<'a> Parser<'a> {
             if min <= 15 && self.continuation_ahead() {
                 self.nl();
             }
+            // Binary nullish coalescing `a ?? b` (prec 3, right-associative),
+            // disambiguated from double postfix try `expr??` (#447).
+            if self.coalesce_ahead(lhs.span.end, allow_struct) {
+                if 3 < min {
+                    break;
+                }
+                self.bump();
+                self.bump();
+                self.nl();
+                let rhs = self.expr(3, allow_struct)?;
+                lhs = Expr {
+                    kind: Binary("??".into(), Box::new(lhs), Box::new(rhs)),
+                    span: self.span(start),
+                };
+                self.finish(mark, "Expression")?;
+                continue;
+            }
             let op = self.text();
+            // Contextual `is` inline pattern test (prec 7, #448):
+            // `x is (Ready | Running(_))` -> `match x { pat => true, _ => false }`.
+            if op == "is" && self.token().kind == Kind::Ident {
+                if 7 < min {
+                    break;
+                }
+                self.bump();
+                self.nl();
+                let prev_allow = std::mem::replace(&mut self.allow_struct_pattern, allow_struct);
+                let pat = self.nested(Self::pattern);
+                self.allow_struct_pattern = prev_allow;
+                let pat = pat?;
+                let span = self.span(start);
+                let end_span = Span {
+                    start: span.end,
+                    ..span
+                };
+                let arms = vec![
+                    Arm {
+                        implicit: false,
+                        let_else: false,
+                        pattern: pat,
+                        guard: None,
+                        body: Expr {
+                            span: end_span,
+                            kind: Lit(Literal::Bool(true)),
+                        },
+                    },
+                    Arm {
+                        implicit: true,
+                        let_else: false,
+                        pattern: Pattern {
+                            span: end_span,
+                            kind: PatKind::Wild,
+                        },
+                        guard: None,
+                        body: Expr {
+                            span: end_span,
+                            kind: Lit(Literal::Bool(false)),
+                        },
+                    },
+                ];
+                lhs = Expr {
+                    kind: Match(Box::new(lhs), arms),
+                    span,
+                };
+                self.finish(mark, "Expression")?;
+                continue;
+            }
+            // Contextual `in` membership operator (prec 7, #448):
+            // `c in 'a'..='z'`, `role in [Admin, Editor]`, `key in map`.
+            if op == "in" && self.token().kind == Kind::Ident {
+                if 7 < min {
+                    break;
+                }
+                self.bump();
+                self.nl();
+                let mut rhs = self.expr(8, allow_struct)?;
+                if self.at("..<") || self.at("..=") {
+                    let rstart = rhs.span.start;
+                    let rop = self.bump().text(self.source);
+                    self.nl();
+                    let hi = self.expr(8, allow_struct)?;
+                    rhs = Expr {
+                        span: self.span(rstart),
+                        kind: Binary(rop.into(), Box::new(rhs), Box::new(hi)),
+                    };
+                }
+                lhs = Expr {
+                    kind: Binary("in".into(), Box::new(lhs), Box::new(rhs)),
+                    span: self.span(start),
+                };
+                self.finish(mark, "Expression")?;
+                continue;
+            }
             let Some(prec) = binding_power(op) else { break };
             if prec < min {
                 break;
@@ -5160,11 +5633,32 @@ impl<'a> Parser<'a> {
                 }
                 range = true;
             }
+            // Chained comparisons (`0 <= i < n`, `a == b == c`, #448):
+            // each middle operand is evaluated once, with short-circuiting `&&`.
+            // Keep ordering (`prec 7`) tighter than equality (`prec 6`) so
+            // `false == 3 in [1, 2]` and `x < 5 == true` preserve precedence.
             if matches!(prec, 6 | 7) {
-                if comparison {
-                    return self.error("chained comparison requires parentheses");
+                let operand_min = prec + 1;
+                let first_op = self.bump().text(self.source);
+                let first_rhs = self.expr(operand_min, allow_struct)?;
+                let mut chain = vec![(first_op, first_rhs)];
+                while binding_power(self.text()) == Some(prec) {
+                    let next_op = self.bump().text(self.source);
+                    let next_rhs = self.expr(operand_min, allow_struct)?;
+                    chain.push((next_op, next_rhs));
                 }
-                comparison = true;
+                let span = self.span(start);
+                lhs = if chain.len() == 1 {
+                    let (op, rhs) = chain.pop().unwrap();
+                    Expr {
+                        kind: Binary(op.into(), Box::new(lhs), Box::new(rhs)),
+                        span,
+                    }
+                } else {
+                    self.build_chained_comparison(lhs, chain, span)
+                };
+                self.finish(mark, "Expression")?;
+                continue;
             }
             self.bump();
             let kind = match op {
@@ -5812,16 +6306,239 @@ impl<'a> Parser<'a> {
         ))
     }
 
+    /// Desugar a chained comparison `e0 op0 e1 op1 e2 ...` (#448) so each
+    /// middle operand is evaluated at most once in left-to-right order with
+    /// short-circuiting `&&`. Pure `Var`/`Lit` middle operands stay inline
+    /// without a block so contracts (`shiki prove`) and `const` stay flat.
+    fn build_chained_comparison(
+        &mut self,
+        first: Expr,
+        chain: Vec<(&str, Expr)>,
+        span: Span,
+    ) -> Expr {
+        fn pure_operand(e: &Expr) -> bool {
+            matches!(e.kind, ExprKind::Var(_) | ExprKind::Lit(_))
+        }
+        fn borrow_copy(e: &Expr, const_uses: &mut std::collections::HashSet<Span>) -> Expr {
+            let s = Span {
+                file: e.span.file,
+                start: e.span.start,
+                end: e.span.start,
+            };
+            match &e.kind {
+                ExprKind::Var(n) => {
+                    if const_uses.contains(&n.span) {
+                        const_uses.insert(s);
+                    }
+                    Expr {
+                        span: s,
+                        kind: ExprKind::Var(Name {
+                            span: s,
+                            ..n.clone()
+                        }),
+                    }
+                }
+                _ => e.clone(),
+            }
+        }
+        fn step(
+            left: Expr,
+            idx: usize,
+            rest: &[(&str, Expr)],
+            span: Span,
+            const_uses: &mut std::collections::HashSet<Span>,
+        ) -> Expr {
+            let (op, ref right) = rest[0];
+            if rest.len() == 1 {
+                return Expr {
+                    span,
+                    kind: ExprKind::Binary(op.into(), Box::new(left), Box::new(right.clone())),
+                };
+            }
+            if pure_operand(right) {
+                let cmp = Expr {
+                    span: Span {
+                        file: left.span.file,
+                        start: left.span.start,
+                        end: right.span.end,
+                    },
+                    kind: ExprKind::Binary(
+                        op.into(),
+                        Box::new(left),
+                        Box::new(borrow_copy(right, const_uses)),
+                    ),
+                };
+                let tail = step(right.clone(), idx + 1, &rest[1..], span, const_uses);
+                return Expr {
+                    span,
+                    kind: ExprKind::Binary("&&".into(), Box::new(cmp), Box::new(tail)),
+                };
+            }
+            let rspan = right.span;
+            let bind_r = Name {
+                public: false,
+                text: format!("@cmp{idx}"),
+                span: Span {
+                    start: rspan.end,
+                    ..rspan
+                },
+            };
+            let rvar_first = Expr {
+                span: Span {
+                    end: rspan.start,
+                    ..rspan
+                },
+                kind: ExprKind::Var(Name {
+                    span: Span {
+                        end: rspan.start,
+                        ..rspan
+                    },
+                    ..bind_r.clone()
+                }),
+            };
+            let rvar = Expr {
+                span: bind_r.span,
+                kind: ExprKind::Var(bind_r.clone()),
+            };
+            let mut stmts = Vec::new();
+            let lhs_expr = if pure_operand(&left) {
+                left
+            } else {
+                let lspan = left.span;
+                let bind_l = Name {
+                    public: false,
+                    text: format!("@cmpl{idx}"),
+                    span: Span {
+                        start: lspan.end,
+                        ..lspan
+                    },
+                };
+                let lvar = Expr {
+                    span: bind_l.span,
+                    kind: ExprKind::Var(bind_l.clone()),
+                };
+                stmts.push(Statement::Let {
+                    local: false,
+                    mutable: false,
+                    name: bind_l,
+                    annotation: None,
+                    value: left,
+                });
+                lvar
+            };
+            stmts.push(Statement::Let {
+                local: false,
+                mutable: false,
+                name: bind_r,
+                annotation: None,
+                value: right.clone(),
+            });
+            let cmp = Expr {
+                span: Span {
+                    file: lhs_expr.span.file,
+                    start: lhs_expr.span.start,
+                    end: rspan.end,
+                },
+                kind: ExprKind::Binary(op.into(), Box::new(lhs_expr), Box::new(rvar_first)),
+            };
+            let tail = step(rvar, idx + 1, &rest[1..], span, const_uses);
+            Expr {
+                span,
+                kind: ExprKind::Block(
+                    stmts,
+                    Some(Box::new(Expr {
+                        span,
+                        kind: ExprKind::Binary("&&".into(), Box::new(cmp), Box::new(tail)),
+                    })),
+                ),
+            }
+        }
+        step(first, 0, &chain, span, &mut self.const_uses)
+    }
+
+    /// Insert the piped value `lhs` into `raw_args`: at the single `_`
+    /// placeholder if one is present (#447), otherwise prepended as the first
+    /// argument. Preserves left-to-right evaluation order when inserted past
+    /// index 0.
+    fn finish_pipe(
+        lhs: Expr,
+        mut raw_args: Vec<Expr>,
+        span: Span,
+        build: impl FnOnce(Vec<Expr>) -> ExprKind,
+    ) -> Fallible<ExprKind> {
+        let mut slot = None;
+        for (i, arg) in raw_args.iter().enumerate() {
+            if let ExprKind::Var(n) = &arg.kind
+                && n.text == "_"
+            {
+                if slot.is_some() {
+                    return Err(Diagnostic::new(
+                        "SHK-P001",
+                        arg.span,
+                        "pipeline placeholder '_' can appear at most once in a pipe target",
+                    ));
+                }
+                slot = Some(i);
+            }
+        }
+        match slot {
+            None => {
+                let mut args = Vec::with_capacity(raw_args.len() + 1);
+                args.push(lhs);
+                args.extend(raw_args);
+                Ok(build(args))
+            }
+            Some(0) => {
+                raw_args[0] = lhs;
+                Ok(build(raw_args))
+            }
+            Some(i) => {
+                let lhs_span = lhs.span;
+                let bind = Name {
+                    public: false,
+                    text: "@pipe".into(),
+                    span: Span {
+                        start: lhs_span.end,
+                        ..lhs_span
+                    },
+                };
+                raw_args[i] = Expr {
+                    span: raw_args[i].span,
+                    kind: ExprKind::Var(bind.clone()),
+                };
+                let call = Expr {
+                    span,
+                    kind: build(raw_args),
+                };
+                Ok(ExprKind::Block(
+                    vec![Statement::Let {
+                        local: false,
+                        mutable: false,
+                        name: bind,
+                        annotation: None,
+                        value: lhs,
+                    }],
+                    Some(Box::new(call)),
+                ))
+            }
+        }
+    }
+
     #[inline(never)]
     fn parse_pipe(&mut self, lhs: Expr, allow_struct: bool) -> Fallible<ExprKind> {
+        let start = lhs.span.start;
         self.nl();
         if self.at("fn") || self.at("(") {
             let callee = self.expr(u8::MAX, allow_struct)?;
-            let mut args = vec![lhs];
-            if self.eat("(") {
-                args.extend(self.list(")", |p| p.expr(0, true))?);
-            }
-            return Ok(ExprKind::Apply(Box::new(callee), args));
+            let raw_args = if self.eat("(") {
+                self.list(")", |p| p.expr(0, true))?
+            } else {
+                vec![]
+            };
+            let span = self.span(start);
+            return Self::finish_pipe(lhs, raw_args, span, |args| {
+                ExprKind::Apply(Box::new(callee), args)
+            });
         }
         if self.token().kind == Kind::Ident
             && self.locals.iter().any(|l| l == self.text())
@@ -5842,11 +6559,15 @@ impl<'a> Parser<'a> {
                     kind: ExprKind::Field(Box::new(target), field),
                 };
             }
-            let mut args = vec![lhs];
-            if self.eat("(") {
-                args.extend(self.list(")", |p| p.expr(0, true))?);
-            }
-            return Ok(ExprKind::Apply(Box::new(target), args));
+            let raw_args = if self.eat("(") {
+                self.list(")", |p| p.expr(0, true))?
+            } else {
+                vec![]
+            };
+            let span = self.span(start);
+            return Self::finish_pipe(lhs, raw_args, span, |args| {
+                ExprKind::Apply(Box::new(target), args)
+            });
         }
         let mut name = self.path()?;
         if !self.nested_functions.is_empty()
@@ -5855,11 +6576,15 @@ impl<'a> Parser<'a> {
             name.text = lifted.to_owned();
         }
         let type_args = self.call_types_inner(&name, false, true);
-        let mut args = vec![lhs];
-        if self.eat("(") {
-            args.extend(self.list(")", |p| p.expr(0, true))?);
-        }
-        Ok(ExprKind::Call(Callee { name, type_args }, args))
+        let raw_args = if self.eat("(") {
+            self.list(")", |p| p.expr(0, true))?
+        } else {
+            vec![]
+        };
+        let span = self.span(start);
+        Self::finish_pipe(lhs, raw_args, span, |args| {
+            ExprKind::Call(Callee { name, type_args }, args)
+        })
     }
 
     fn call_types(&mut self, name: &Name, allow_struct: bool) -> Vec<Type> {
@@ -6361,16 +7086,44 @@ impl<'a> Parser<'a> {
             span: self.span(start),
         })
     }
+    fn with_struct_patterns<T>(&mut self, f: impl FnOnce(&mut Self) -> Fallible<T>) -> Fallible<T> {
+        let prev = std::mem::replace(&mut self.allow_struct_pattern, true);
+        let res = self.nested(f);
+        self.allow_struct_pattern = prev;
+        res
+    }
     fn single_pattern(&mut self) -> Fallible<Pattern> {
         let mark = self.mark();
         let start = self.token().span.start;
         let kind = if self.eat("_") {
             PatKind::Wild
+        } else if self.eat(".") {
+            // Implicit dot enum variant pattern: `.Pending`, `.Running(n)`,
+            // `.Rect { w, h }` (#447).
+            let ident = self.name()?;
+            if !ident.text.starts_with(char::is_uppercase) {
+                return self.error("expected enum variant name after '.'");
+            }
+            let name = Name {
+                public: false,
+                text: format!(".{}", ident.text),
+                span: self.span(start),
+            };
+            if self.eat("(") {
+                PatKind::Variant(
+                    name,
+                    self.with_struct_patterns(|p| p.list(")", Self::pattern))?,
+                )
+            } else if self.allow_struct_pattern && self.at("{") {
+                self.with_struct_patterns(|p| p.struct_pattern(name))?
+            } else {
+                PatKind::Variant(name, vec![])
+            }
         } else if self.eat("(") {
             if self.eat(")") {
                 PatKind::Lit(Literal::Unit)
             } else {
-                let mut fields = self.nested(|p| p.list(")", Self::pattern))?;
+                let mut fields = self.with_struct_patterns(|p| p.list(")", Self::pattern))?;
                 if fields.len() == 1 {
                     // `(p)` groups, as in `n @ (1 | 2)` (ADR 0118).
                     fields.pop().unwrap().kind
@@ -6379,11 +7132,16 @@ impl<'a> Parser<'a> {
                 }
             }
         } else if self.eat("[") {
-            self.nested(Self::slice_pattern)?
+            self.with_struct_patterns(Self::slice_pattern)?
         } else if self.at("-") || self.is_literal() {
             let bound = self.range_bound()?;
             if self.at("..=") || self.at("..<") {
                 self.range_pattern(bound)?
+            } else if let PatKind::Lit(Literal::String(prefix)) = &bound.kind
+                && self.eat("..")
+            {
+                let rest = self.nested(Self::single_pattern)?;
+                PatKind::StrPrefix(prefix.clone(), Box::new(rest))
             } else {
                 bound.kind
             }
@@ -6407,7 +7165,7 @@ impl<'a> Parser<'a> {
             self.positional_self(&mut name);
             if self.tuple_structs.contains(&name.text) && self.eat("(") {
                 // `P(x, 0)` matches the fields `0`, `1`, ... (#216).
-                let patterns = self.nested(|p| p.list(")", Self::pattern))?;
+                let patterns = self.with_struct_patterns(|p| p.list(")", Self::pattern))?;
                 let fields = patterns
                     .into_iter()
                     .enumerate()
@@ -6422,7 +7180,7 @@ impl<'a> Parser<'a> {
                     .collect();
                 PatKind::Struct(name, fields, false)
             } else if self.newtypes.contains(&name.text) && self.eat("(") {
-                let mut items = self.nested(|p| p.list(")", Self::pattern))?;
+                let mut items = self.with_struct_patterns(|p| p.list(")", Self::pattern))?;
                 if items.len() != 1 {
                     return Err(Diagnostic::new(
                         "SHK-T002",
@@ -6441,15 +7199,20 @@ impl<'a> Parser<'a> {
                     span: inner.span,
                 };
                 PatKind::Struct(name, vec![(field, inner)], false)
-            } else if self.unit_structs.contains(&name.text) && !self.at("{") {
+            } else if self.unit_structs.contains(&name.text)
+                && !(self.allow_struct_pattern && self.at("{"))
+            {
                 PatKind::Struct(name, vec![], false)
             } else if self.eat("(") {
-                PatKind::Variant(name, self.nested(|p| p.list(")", Self::pattern))?)
-            } else if self.at("{") {
+                PatKind::Variant(
+                    name,
+                    self.with_struct_patterns(|p| p.list(")", Self::pattern))?,
+                )
+            } else if self.allow_struct_pattern && self.at("{") {
                 if let Some((variant, payload)) = self.record_variant(&name) {
                     // `Shape.Rect { w, .. }` matches the hidden payload
                     // struct of a struct-like variant (ADR 0120).
-                    let fields = self.nested(|p| p.struct_pattern(payload))?;
+                    let fields = self.with_struct_patterns(|p| p.struct_pattern(payload))?;
                     PatKind::Variant(
                         variant,
                         vec![Pattern {
@@ -6458,7 +7221,7 @@ impl<'a> Parser<'a> {
                         }],
                     )
                 } else {
-                    self.nested(|p| p.struct_pattern(name))?
+                    self.with_struct_patterns(|p| p.struct_pattern(name))?
                 }
             } else if name
                 .text

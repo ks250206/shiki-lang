@@ -13,8 +13,6 @@ fn rejects_invalid_syntax() {
     for src in [
         "/*",
         "fn f() { 1 2 }",
-        "fn f() { 1 < 2 < 3 }",
-        "fn f() { true == 2 < 3 }",
         "fn f(x: Int[]) {}",
         "fn f() { 0x }",
         "fn f() { 1e }",

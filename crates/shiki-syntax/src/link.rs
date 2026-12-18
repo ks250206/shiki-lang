@@ -220,6 +220,7 @@ fn load_package_in_scope(
         entry.synthetic.extend(dep.synthetic);
         entry.shifted.extend(dep.shifted);
         entry.constant_arrays.extend(dep.constant_arrays);
+        entry.deferred_comptime.extend(dep.deferred_comptime);
         entry.suffixed.extend(dep.suffixed);
         entry.shadowed.extend(dep.shadowed);
         entry.package_visible.extend(dep.package_visible);
@@ -895,6 +896,9 @@ impl Scope<'_> {
     }
 
     fn resolve(&self, n: &mut Name, kind: &str) -> Fallible<()> {
+        if n.text.starts_with('.') {
+            return Ok(());
+        }
         if let Some(qualified) = self.qualify(&n.text) {
             n.text = qualified;
         }
@@ -1390,7 +1394,7 @@ impl Scope<'_> {
                 self.bind(n)?;
                 self.pattern(inner)?;
             }
-            PatKind::Slice(..) | PatKind::Range(..) => {
+            PatKind::Slice(..) | PatKind::Range(..) | PatKind::StrPrefix(..) => {
                 for p in p.children_mut() {
                     self.pattern(p)?;
                 }

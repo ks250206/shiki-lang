@@ -14,19 +14,24 @@ fn label(word: &str) -> bool {
     word.len() > 1 && word.starts_with('\'') && !word.ends_with('\'')
 }
 
-fn needs_space(prev: &str, current: &str, prefix: bool, binding: bool) -> bool {
+fn needs_space(
+    prev: &str,
+    current: &str,
+    prefix: bool,
+    binding: bool,
+    str_prefix_dots: bool,
+    infix_is: bool,
+) -> bool {
     // `n @ pattern` binds; `@derive` starts an attribute (ADR 0118).
     if binding {
         return true;
     }
     if prefix
         || matches!(prev, "" | "(" | "[" | "." | "@" | "..<" | "..=")
-        || (prev == ".." && current != "}")
-        || matches!(
-            current,
-            ")" | "]" | "." | "," | ";" | ":" | "?" | "..<" | "..="
-        )
-        || (current == "!" && !unary(prev))
+        || (prev == ".." && current != "}" && !str_prefix_dots)
+        || (current == "." && !unary(prev) && !infix_is)
+        || matches!(current, ")" | "]" | "," | ";" | ":" | "?" | "..<" | "..=")
+        || (current == "!" && !unary(prev) && !infix_is)
         || (prev == "{" && current == "}")
     {
         return false;
@@ -36,24 +41,26 @@ fn needs_space(prev: &str, current: &str, prefix: bool, binding: bool) -> bool {
         return !matches!(prev, ")" | "]" | "?" | "}")
             && !(current == "["
                 && (prev.ends_with('"') || (prev.starts_with('r') && prev.ends_with('#'))))
-            && (matches!(
-                prev,
-                "let"
-                    | "for"
-                    | "if"
-                    | "while"
-                    | "in"
-                    | "break"
-                    | "return"
-                    | "yield"
-                    | "await"
-                    | "assert"
-                    | "match"
-                    | "requires"
-                    | "ensures"
-                    | "invariant"
-                    | "decreases"
-            ) || label(prev)
+            && (infix_is
+                || matches!(
+                    prev,
+                    "let"
+                        | "for"
+                        | "if"
+                        | "while"
+                        | "in"
+                        | "break"
+                        | "return"
+                        | "yield"
+                        | "await"
+                        | "assert"
+                        | "match"
+                        | "requires"
+                        | "ensures"
+                        | "invariant"
+                        | "decreases"
+                )
+                || label(prev)
                 || prev
                     .chars()
                     .last()
@@ -123,30 +130,61 @@ fn unary(prev: &str) -> bool {
 
 /// A binary operator that leaves its expression open at the end of a line:
 /// the next line continues it and is indented one more level.
-fn continues(code: &str, before: &str) -> bool {
-    matches!(
-        code,
-        "+" | "-"
-            | "*"
-            | "**"
-            | "/"
-            | "%"
-            | "&&"
-            | "||"
-            | "&"
-            | "|"
-            | "^"
-            | "=="
-            | "!="
-            | "<"
-            | ">"
-            | "<="
-            | ">="
-            | "<<"
-            | ">>"
-            | "|>"
-            | "==>"
-    ) && !(code == "*" && before == ".")
+fn continues(code: &str, before: &str, infix_is: bool) -> bool {
+    (infix_is
+        || matches!(
+            code,
+            "+" | "-"
+                | "*"
+                | "**"
+                | "/"
+                | "%"
+                | "&&"
+                | "||"
+                | "&"
+                | "|"
+                | "^"
+                | "=="
+                | "!="
+                | "<"
+                | ">"
+                | "<="
+                | ">="
+                | "<<"
+                | ">>"
+                | "|>"
+                | "==>"
+                | "in"
+        ))
+        && !(code == "*" && before == ".")
+}
+
+/// Whether token `index` sits inside the header of an `if`/`while`/`match`/`for`
+/// statement at the current bracket depth, where a following `{` opens the body
+/// rather than a block expression on the right-hand side of `??`.
+fn in_condition_header(tokens: &[Token], index: usize, source: &str) -> bool {
+    let mut depth = 0usize;
+    for t in tokens[..index].iter().rev() {
+        match t.kind {
+            Kind::Trivia => continue,
+            Kind::Newline if depth == 0 => return false,
+            Kind::Newline => continue,
+            _ => {}
+        }
+        match t.text(source) {
+            ")" | "]" | "}" => depth += 1,
+            "(" | "[" | "{" => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            ";" | "=>" if depth == 0 => return false,
+            "if" | "while" | "match" | "for" if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The parentheses of `(await f())?`, now written `await f()?` (#252):
@@ -230,6 +268,13 @@ pub fn format_source(source: &str) -> Fallible<String> {
     let mut selection = false;
     // The last token was the `@` of a `name @ pattern` binding.
     let mut binding = false;
+    // State for binary `??` (1 = on first `?`, 2 = just emitted second `?`).
+    let mut coalesce = 0u8;
+    // State for `use ... <- ...` arrow (1 = on `<`, 2 = just emitted `-`).
+    let mut use_arrow = 0u8;
+    // Whether the most recent code token was the contextual infix `is` operator
+    // (as opposed to a variable or field named `is`).
+    let mut infix_is = false;
     // The indentation level of the current line. A bracket indents its
     // contents one level past the line that opens it, however many brackets
     // that line opens (#252).
@@ -304,7 +349,15 @@ pub fn format_source(source: &str) -> Fallible<String> {
         } else if prev == "{"
             && (matches!(
                 word,
-                "let" | "assert" | "while" | "loop" | "for" | "return" | "yield" | "defer"
+                "let"
+                    | "assert"
+                    | "while"
+                    | "loop"
+                    | "for"
+                    | "return"
+                    | "yield"
+                    | "defer"
+                    | "errdefer"
             ) || token.kind == Kind::Label && code != "break" && code != "continue")
         {
             breaks = breaks.max(1);
@@ -327,21 +380,133 @@ pub fn format_source(source: &str) -> Fallible<String> {
                     word
                 };
                 let extra = usize::from(
-                    (matches!(
-                        lead,
-                        "requires" | "ensures" | "invariant" | "decreases" | "."
-                    ) && !(record && stack.len() == 1 && lead == "invariant"))
-                        || continues(code, before),
+                    (matches!(lead, "requires" | "ensures" | "invariant" | "decreases")
+                        && !(record && stack.len() == 1 && lead == "invariant"))
+                        || (lead == "."
+                            && !tokens[index + 1..]
+                                .iter()
+                                .find(|t| {
+                                    !matches!(t.kind, Kind::Newline | Kind::Trivia)
+                                        || t.kind == Kind::Eof
+                                })
+                                .is_some_and(|t| {
+                                    t.kind == Kind::Ident
+                                        && t.text(source).starts_with(char::is_uppercase)
+                                }))
+                        || continues(code, before, infix_is)
+                        || coalesce == 2,
                 );
                 let base = closed.unwrap_or_else(|| stack.last().map_or(0, |&(.., inner)| inner));
                 line_indent = base + extra;
                 formatted.push_str(&"  ".repeat(line_indent));
-            } else if comment
-                || (last_comment && !matches!(word, ")" | "]" | "," | ";"))
-                || (!tight
-                    && ((word == "?" && unary(code)) || needs_space(prev, word, prefix, binding)))
-            {
-                formatted.push(' ');
+            } else {
+                let starts_coalesce = word == "?"
+                    && coalesce == 0
+                    && tokens.get(index + 1).is_some_and(|t1| {
+                        t1.kind == Kind::Symbol
+                            && t1.text(source) == "?"
+                            && token.span.end == t1.span.start
+                    })
+                    && {
+                        let t1 = tokens[index + 1];
+                        let prev_end = tokens[..index]
+                            .iter()
+                            .rev()
+                            .find(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+                            .map_or(0, |t| t.span.end);
+                        let spaced_before = prev_end < token.span.start;
+                        let mut j = index + 2;
+                        let mut crossed_newline = false;
+                        let mut ok = true;
+                        while let Some(t) = tokens.get(j) {
+                            match t.kind {
+                                Kind::Trivia => j += 1,
+                                Kind::Newline => {
+                                    if !spaced_before {
+                                        ok = false;
+                                        break;
+                                    }
+                                    crossed_newline = true;
+                                    j += 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        ok && tokens.get(j).is_some_and(|n| match n.kind {
+                            Kind::Ident => !matches!(
+                                n.text(source),
+                                "else"
+                                    | "as"
+                                    | "is"
+                                    | "in"
+                                    | "where"
+                                    | "requires"
+                                    | "ensures"
+                                    | "invariant"
+                                    | "decreases"
+                            ),
+                            Kind::Int | Kind::Float | Kind::String | Kind::Char => true,
+                            Kind::Symbol => match n.text(source) {
+                                "!" | "~" => true,
+                                "(" | "[" => spaced_before || n.span.start > t1.span.end,
+                                "{" => !in_condition_header(&tokens, index, source),
+                                "." => tokens.get(j + 1).is_some_and(|m| {
+                                    m.kind == Kind::Ident
+                                        && m.span.start == n.span.end
+                                        && m.text(source).starts_with(char::is_uppercase)
+                                }),
+                                "-" => {
+                                    spaced_before
+                                        || crossed_newline
+                                        || tokens.get(j + 1).is_some_and(|m| {
+                                            m.kind != Kind::Trivia
+                                                && m.kind != Kind::Newline
+                                                && m.span.start == n.span.end
+                                        })
+                                }
+                                _ => false,
+                            },
+                            _ => false,
+                        })
+                    };
+                if starts_coalesce {
+                    coalesce = 1;
+                }
+                let starts_use_arrow = !comment
+                    && word == "<"
+                    && line_head == "use"
+                    && tokens.get(index + 1).is_some_and(|n| {
+                        n.kind == Kind::Symbol
+                            && n.text(source) == "-"
+                            && n.span.start == token.span.end
+                    });
+                if starts_use_arrow {
+                    use_arrow = 1;
+                }
+                let str_prefix_dots = prev == ".."
+                    && (before.ends_with('"')
+                        || (before.starts_with('r') && before.ends_with('#')));
+                if comment
+                    || (last_comment && !matches!(word, ")" | "]" | "," | ";"))
+                    || starts_coalesce
+                    || starts_use_arrow
+                    || (coalesce == 2 && !matches!(word, ")" | "]" | "," | ";"))
+                    || (use_arrow == 2 && !matches!(word, ")" | "]" | "," | ";"))
+                    || (!tight
+                        && !(coalesce == 1 && prev == "?")
+                        && !(use_arrow == 1 && prev == "<")
+                        && ((word == "?" && (unary(code) || infix_is))
+                            || needs_space(
+                                prev,
+                                word,
+                                prefix,
+                                binding,
+                                str_prefix_dots,
+                                infix_is && !last_comment,
+                            )))
+                {
+                    formatted.push(' ');
+                }
             }
         }
         if breaks > 0
@@ -362,8 +527,42 @@ pub fn format_source(source: &str) -> Fallible<String> {
                     .is_some_and(unicode_ident::is_xid_continue);
             after_statement = word == ";";
             let in_group = stack.last().is_some_and(|&(delim, ..)| delim != "{");
+            let after_coalesce = coalesce == 2;
+            let after_use_arrow = use_arrow == 2;
+            let closing_use_arrow = use_arrow == 1 && word == "-" && prev == "<";
             prefix = matches!(word, "!" | "~")
-                || (matches!(word, "-" | "?") && (unary(code) || (breaks > 0 && !in_group)));
+                || (!closing_use_arrow
+                    && matches!(word, "-" | "?")
+                    && (unary(code)
+                        || infix_is
+                        || after_coalesce
+                        || after_use_arrow
+                        || (breaks > 0 && !in_group)));
+            if coalesce == 1 && word == "?" && prev == "?" {
+                coalesce = 2;
+            } else if coalesce == 2 {
+                coalesce = 0;
+            }
+            if closing_use_arrow {
+                use_arrow = 2;
+            } else if use_arrow == 2 {
+                use_arrow = 0;
+            }
+            infix_is = word == "is"
+                && breaks == 0
+                && !unary(code)
+                && !matches!(
+                    code,
+                    "." | "let"
+                        | "mut"
+                        | "fn"
+                        | "struct"
+                        | "enum"
+                        | "const"
+                        | "type"
+                        | "for"
+                        | "pub"
+                );
             before = code;
             code = word;
         }

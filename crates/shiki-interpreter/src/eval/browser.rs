@@ -421,7 +421,12 @@ impl<'a> Vm<'a> {
         match stmt {
             Statement::Bind(p, _, value) => {
                 let v = self.suspend(value, env).await?;
-                assert!(matches_pattern(p, &v, env.last_mut().unwrap()));
+                assert!(matches_pattern(
+                    self.globals,
+                    p,
+                    &v,
+                    env.last_mut().unwrap()
+                ));
             }
             Statement::Let { name, value, .. } => {
                 let v = self.suspend(value, env).await?;
@@ -610,8 +615,8 @@ impl<'a> Vm<'a> {
         let mut stack = vec![];
         let mut result = async {
             for stmt in stmts {
-                if let Some(body) = deferred(stmt) {
-                    stack.push((env.len(), body));
+                if let Some((body, on_error_only)) = deferred(stmt) {
+                    stack.push((env.len(), body, on_error_only));
                     env.push(ScopeFrame::new());
                 } else {
                     self.async_statement(stmt, env).await?;
@@ -624,10 +629,12 @@ impl<'a> Vm<'a> {
             }
         }
         .await;
-        for (level, body) in stack.into_iter().rev() {
+        for (level, body, on_error_only) in stack.into_iter().rev() {
             env.truncate(level);
-            let _grace = portable::cleanup();
-            result = cleaned(result, self.suspend(body, env).await.map(|_| ()));
+            if !on_error_only || should_run_errdefer(&result) {
+                let _grace = portable::cleanup();
+                result = cleaned(result, self.suspend(body, env).await.map(|_| ()));
+            }
         }
         env.truncate(base);
         result
@@ -754,7 +761,7 @@ impl<'a> Vm<'a> {
                     let v = self.suspend(value, env).await?;
                     for arm in arms {
                         let mut bindings = ScopeFrame::new();
-                        if !matches_pattern(&arm.pattern, &v, &mut bindings) {
+                        if !matches_pattern(self.globals, &arm.pattern, &v, &mut bindings) {
                             continue;
                         }
                         env.push(bindings);
@@ -803,7 +810,7 @@ impl<'a> Vm<'a> {
                         while let Some(item) = cursor.next(self)? {
                             portable::checkpoint(span).await?;
                             let mut bindings = ScopeFrame::new();
-                            assert!(matches_pattern(pattern, &item, &mut bindings));
+                            assert!(matches_pattern(self.globals, pattern, &item, &mut bindings));
                             env.push(bindings);
                             self.contract(&spec.invariants, env, "invariant")?;
                             if let Some(m) = &spec.decreases {

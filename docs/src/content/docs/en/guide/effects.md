@@ -65,3 +65,27 @@ fn main() effects { Console, State } {
 ```
 
 See [Effects & Capabilities Reference](../../reference/effects/) for the complete list of built-in handlers and policy fields.
+
+## Flattening Handlers & Scoped Callbacks with `use`
+
+`use x <- f(arg)` desugars the remainder of the current block into `f(arg, fn(x) { ... })`. When a handler takes the body callback in a non-final position (such as `Op.handle(body, handler)`), place `_` at the callback slot:
+
+```shiki
+effect Trace(msg: String)
+
+fn main() effects { Console } {
+  let (ans, captured) = {
+    use <- Console.capture()
+    use <- Trace.handle(_, fn(m: String) effects { Console } { println("trace:" + m) })
+    Trace("a")
+    Trace("b")
+    42
+  }
+  println((ans, captured))
+}
+```
+
+```text title="Output"
+(42, "trace:a\ntrace:b\n")
+```
+

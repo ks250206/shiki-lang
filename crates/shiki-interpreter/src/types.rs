@@ -1064,6 +1064,9 @@ pub struct Globals<'a> {
     /// the replacement, which uses only existing expression forms.
     /// Looked up for every evaluated expression, so with the fast hasher.
     pub rewrites: HashMap<usize, Expr, SpanState>,
+    /// Patterns elaborated by the checker (implicit dot enum variants, #447),
+    /// keyed by the address of the source pattern they replace.
+    pub pattern_rewrites: HashMap<usize, Pattern, SpanState>,
     /// The names that close-name hints search, built on the first unknown
     /// name after collection (ADR 0212).
     hints: std::sync::OnceLock<Hints>,
@@ -2561,6 +2564,14 @@ impl Globals<'_> {
     /// Whether two spans lie in one module.
     pub fn same_module(&self, a: Span, b: Span) -> bool {
         self.layout.module(a) == self.layout.module(b)
+    }
+
+    /// The checker's elaboration of an implicit dot pattern (#447).
+    pub fn pattern_rewrite(&self, p: &Pattern) -> Option<&Pattern> {
+        if self.pattern_rewrites.is_empty() {
+            return None;
+        }
+        self.pattern_rewrites.get(&(std::ptr::from_ref(p) as usize))
     }
 
     /// Whether two spans belong to the same package.

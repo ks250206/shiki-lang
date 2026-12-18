@@ -125,7 +125,7 @@ impl Checker<'_> {
         // An async closure literal (ADR 0199) takes omitted parameter
         // types from the slot it enters.
         if let ExprKind::Closure(c) = &arg.kind
-            && c.effects.async_callback
+            && (c.effects.async_callback || c.from_use)
         {
             return self.hinted(arg, param);
         }

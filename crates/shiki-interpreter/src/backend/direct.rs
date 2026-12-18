@@ -2361,6 +2361,7 @@ impl Direct<'_> {
     /// Whether the value at `place` (a `&T` expression) matches `p`, without
     /// binding names.
     fn test(&self, p: &Pattern, ty: &Ty, place: &str) -> Option<String> {
+        let p = self.checked.pattern_rewrite(p).unwrap_or(p);
         Some(match (&p.kind, ty) {
             (PatKind::Wild | PatKind::Bind(_), _) | (PatKind::Lit(Literal::Unit), Ty::Unit) => {
                 "true".into()
@@ -2466,6 +2467,7 @@ impl Direct<'_> {
     /// `let` statements binding the names of `p`, which matches the value at
     /// `place`, to clones of its parts.
     fn binds(&self, p: &Pattern, ty: &Ty, place: &str, out: &mut String) -> Option<()> {
+        let p = self.checked.pattern_rewrite(p).unwrap_or(p);
         match (&p.kind, ty) {
             (PatKind::Bind(n), _) if n.text != "_" => {
                 // Functions are never bound by patterns in the direct subset.
@@ -3207,7 +3209,7 @@ fn describe(checked: &Checked<'_>, e: &Expr) -> String {
         Return(_) | Break(..) | Continue(_) => "early exit (return, break, continue)".into(),
         Field(..) => "field access".into(),
         Struct(..) | Validated(..) | DefaultStruct(..) | Update(..) => "a struct value".into(),
-        Unary(op, _) if op == "defer" => "defer".into(),
+        Unary(op, _) if op == "defer" || op == "errdefer" => op.clone(),
         Unary(op, _) => format!("the operator '{op}'"),
         Binary(op, _, _) => format!("the operator '{op}'"),
         Apply(..) => "a call through a function value".into(),

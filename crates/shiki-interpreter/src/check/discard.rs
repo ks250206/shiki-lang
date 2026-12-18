@@ -126,7 +126,7 @@ fn diverges_or_assigns(e: &Expr) -> bool {
         | ExprKind::Continue(_)
         | ExprKind::While(..)
         | ExprKind::For(..) => true,
-        ExprKind::Unary(op, _) => matches!(op.as_str(), "await" | "yield" | "defer"),
+        ExprKind::Unary(op, _) => matches!(op.as_str(), "await" | "yield" | "defer" | "errdefer"),
         ExprKind::Block(statements, _) => statements
             .iter()
             .any(|s| matches!(s, Statement::Assign(..) | Statement::Assert(_))),

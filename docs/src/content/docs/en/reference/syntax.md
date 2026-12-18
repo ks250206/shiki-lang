@@ -25,8 +25,10 @@ description: Concise grammar and construct reference for Shiki Edition 2026.
 - Zero-copy views: `xs.as_slice()`, `xs.view(1, 3)` (`Slice[T]`), `s.as_view()`, `s.view(0, 5)` (`StrView`)
 - Branches: `if cond { a } else { b }`, `if let Some(v) = opt { ... }`, `let Some(v) = opt else { return }`
 - Loops: `for i in 0..<n { ... }`, `for x in items { ... }`, `while cond { ... }`, `loop { break value }`
-- Pattern matching: `match expr { Pat if guard => body, A | B => body, _ => body }`
-- Error propagation & async: `expr?`, `await task`, `async fn(x) effects { Async } { ... }`
-- Pipelines & defer: `x |> f() |> g(1)`, `defer cleanup()`
+- Pattern matching & predicates: `match expr { .Variant(x) => ..., "Bearer " .. tok => ..., _ => ... }`, `expr is .Pending | .Running`
+- Chained comparisons & membership: `0 <= i < n`, `c in 'a'..='z'`, `role in [.Admin, .Editor]`
+- Optional chaining, coalescing & error propagation: `user?.profile?.name ?? "guest"`, `expr?`, `await task`, `async fn(x) effects { Async } { ... }`
+- Pipelines, cleanup & callbacks: `x |> f() |> g(1, _)`, `defer { ... }`, `errdefer { ... }`, `use x <- with_res(arg)`
+- Compile-time evaluation: `comptime { pure_fn(LIMIT) }` (pure functions, structs, tuples, fixed-width ints, arrays)
 - Closures: `fn(x: Int) -> Int { x + 1 }`, `fn(x) { x + 1 }`
 - Struct defaults & update: `Config { port: 9000, .. }`, `Config { tls: true, ..base }`

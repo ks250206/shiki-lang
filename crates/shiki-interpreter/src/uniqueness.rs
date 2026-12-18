@@ -609,10 +609,10 @@ impl<'a> Liveness<'a> {
                 }
             });
         }
-        // A `defer` body runs when its scope ends, on every exit path.
+        // A `defer`/`errdefer` body runs when its scope ends.
         f.body.any(&mut |x| {
             if let ExprKind::Unary(op, body) = &x.kind
-                && op == "defer"
+                && matches!(op.as_str(), "defer" | "errdefer")
             {
                 each_name(body, &mut |n| {
                     if let Some(&d) = definitions.get(&n.span) {
@@ -801,7 +801,7 @@ impl<'a> Liveness<'a> {
             }
             Construct(_, v, _) | Field(v, _) | Try(v) => self.expr(v, live),
             // Registering a cleanup reads nothing; its body is pinned.
-            Unary(op, _) if op == "defer" => live,
+            Unary(op, _) if matches!(op.as_str(), "defer" | "errdefer") => live,
             Unary(_, v) => self.expr(v, live),
             // A lemma call is never evaluated (ADR 0089). Treating it as a
             // call only keeps more bindings live; a move it marks never runs
@@ -1625,7 +1625,7 @@ fn compute_tuple_summaries(
                     self.expr(v);
                     ParamFlow::default()
                 }
-                Unary(op, _) if op == "defer" => ParamFlow::default(),
+                Unary(op, _) if matches!(op.as_str(), "defer" | "errdefer") => ParamFlow::default(),
                 Unary(op, v) if op == "await" => self.expr(v),
                 Unary(_, v) => {
                     self.expr(v);
@@ -2615,7 +2615,7 @@ impl Report<'_, '_> {
                 self.expr(v);
                 Flow::default()
             }
-            Unary(op, _) if op == "defer" => Flow::default(),
+            Unary(op, _) if matches!(op.as_str(), "defer" | "errdefer") => Flow::default(),
             Unary(op, v) if op == "await" => {
                 let task = std::mem::replace(&mut self.task, true);
                 let flow = self.expr(v);

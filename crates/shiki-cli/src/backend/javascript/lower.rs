@@ -1053,7 +1053,9 @@ fn destructures(p: &Pattern) -> bool {
 
 /// Whether `body` registers a `defer` anywhere.
 fn has_defer(body: &Expr) -> bool {
-    body.any(&mut |x| matches!(&x.kind, ExprKind::Unary(op, _) if op == "defer"))
+    body.any(&mut |x| {
+        matches!(&x.kind, ExprKind::Unary(op, _) if matches!(op.as_str(), "defer" | "errdefer"))
+    })
 }
 
 /// Whether a declared parameter type is `Int`.
@@ -1852,7 +1854,8 @@ impl Lower<'_> {
     }
 
     fn body(&mut self, body: &Expr) -> Fallible<()> {
-        self.module.line(body.span, "let $result; $exit: {");
+        self.module
+            .line(body.span, "let $result, $returned = false; $exit: {");
         let result = self.expr(body)?;
         self.module
             .line(body.span, format!("$result = {result}; }}"));
@@ -1875,6 +1878,7 @@ impl Lower<'_> {
     }
 
     fn pattern(&mut self, pat: &Pattern, value: &str) -> Fallible<String> {
+        let pat = self.checked.pattern_rewrite(pat).unwrap_or(pat);
         Ok(match &pat.kind {
             PatKind::Wild => "true".into(),
             PatKind::Bind(n) => {
@@ -1958,6 +1962,15 @@ impl Lower<'_> {
                     tests.push(self.pattern(rest, &at)?);
                 }
                 format!("({})", tests.join(" && "))
+            }
+            PatKind::StrPrefix(prefix, rest) => {
+                let p = quote(prefix.as_str());
+                let cut = prefix.encode_utf16().count();
+                let tail = format!("{value}.slice({cut})");
+                format!(
+                    "({value}.startsWith({p}) && {})",
+                    self.pattern(rest, &tail)?
+                )
             }
             PatKind::At(n, inner) => {
                 let test = self.pattern(inner, value)?;
@@ -4074,20 +4087,27 @@ impl Lower<'_> {
                         self.owned_pops.insert(pop);
                     }
                 }
+                let done = self.fresh();
+                let mut has_errdefer = false;
                 for st in stmts {
                     if let Statement::Discard(Expr {
                         kind: Unary(op, body),
                         ..
                     }) = st
-                        && op == "defer"
+                        && matches!(op.as_str(), "defer" | "errdefer")
                     {
+                        let on_error_only = op == "errdefer";
                         if cleanups.is_empty() {
-                            self.module.line(s, format!("let {result};"));
+                            self.module
+                                .line(s, format!("let {result}, {done} = false;"));
+                        }
+                        if on_error_only {
+                            has_errdefer = true;
                         }
                         let trap = self.fresh();
                         self.module
                             .line(body.span, format!("let {trap} = false; try {{"));
-                        cleanups.push((body, self.locals.clone(), trap));
+                        cleanups.push((body, self.locals.clone(), trap, on_error_only));
                     } else {
                         let mark = self.temps.len();
                         self.statement(st)?;
@@ -4104,21 +4124,40 @@ impl Lower<'_> {
                     self.locals = saved;
                     return Ok(value);
                 }
-                self.module.line(s, format!("{result} = {value};"));
+                if has_errdefer {
+                    self.module
+                        .line(s, format!("{done} = true; {result} = {value};"));
+                } else {
+                    self.module.line(s, format!("{result} = {value};"));
+                }
                 // finally also runs on return, break and IteratorClose.
                 // Preserve the original trap if a cleanup fails as well.
-                for (body, scope, trap) in cleanups.into_iter().rev() {
+                for (body, scope, trap, on_error_only) in cleanups.into_iter().rev() {
                     self.locals = scope;
                     // A cleanup runs with the grace of `cleaning` (ADR 0172).
-                    self.module.line(
-                        body.span,
-                        format!("}} catch (e) {{ {trap} = true; throw e; }} finally {{ const $outer{trap} = $ctx; try {{ const $ctx = cleaning($outer{trap});"),
-                    );
-                    self.expr(body)?;
-                    self.module.line(
-                        body.span,
-                        format!("}} catch (e) {{ if (!{trap}) throw e; }} }}"),
-                    );
+                    if on_error_only {
+                        self.module.line(
+                            body.span,
+                            format!(
+                                "}} catch (e) {{ {trap} = true; throw e; }} finally {{ if ({trap} || ({done} ? {result}?.tag === 'Err' : ($returned && $result?.tag === 'Err'))) {{ const $outer{trap} = $ctx; try {{ const $ctx = cleaning($outer{trap});"
+                            ),
+                        );
+                        self.expr(body)?;
+                        self.module.line(
+                            body.span,
+                            format!("}} catch (e) {{ if (!{trap}) throw e; }} }} }}"),
+                        );
+                    } else {
+                        self.module.line(
+                            body.span,
+                            format!("}} catch (e) {{ {trap} = true; throw e; }} finally {{ const $outer{trap} = $ctx; try {{ const $ctx = cleaning($outer{trap});"),
+                        );
+                        self.expr(body)?;
+                        self.module.line(
+                            body.span,
+                            format!("}} catch (e) {{ if (!{trap}) throw e; }} }}"),
+                        );
+                    }
                 }
                 self.locals = saved;
                 return Ok(result);
@@ -4174,7 +4213,7 @@ impl Lower<'_> {
                     self.sinks.insert(v.span);
                 }
                 let value = self.expr(v)?;
-                self.module.line(s,format!("if ({value}.tag === 'Err' || {value}.tag === 'None') {{ $result = {value}; break $exit; }}"));
+                self.module.line(s,format!("if ({value}.tag === 'Err' || {value}.tag === 'None') {{ $returned = true; $result = {value}; break $exit; }}"));
                 format!("{value}.fields[0]")
             }
             Return(v) => {
@@ -4184,8 +4223,10 @@ impl Lower<'_> {
                     self.sinks.insert(v.span);
                 }
                 let value = self.optional(v.as_deref())?;
-                self.module
-                    .line(s, format!("$result = {value}; break $exit;"));
+                self.module.line(
+                    s,
+                    format!("$returned = true; $result = {value}; break $exit;"),
+                );
                 return Ok("undefined".into());
             }
             Break(label, _) | Continue(label) => {
