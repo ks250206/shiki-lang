@@ -1058,14 +1058,27 @@ fn closure_capture_depth_matches_the_interpreter_at_construction() {
 }"#
         .replace("EXPR", expression);
         fs::write(dir.join("capture.shiki"), &source).unwrap();
-        let run = |target| {
+        let run = |target, pipeline| {
             cli(
                 dir,
-                &["run", "capture.shiki", "--target", target, "--format=json"],
+                &[
+                    "run",
+                    "capture.shiki",
+                    "--target",
+                    target,
+                    "--pipeline",
+                    pipeline,
+                    "--format=json",
+                ],
             )
         };
-        let interpreter = run("interpreter");
-        let actual = run("js");
+        // The Core VM's separate 65,536-environment budget (ADR 0267)
+        // would stop the loop before the value-depth boundary.
+        let interpreter = run("interpreter", "legacy");
+        let actual = run("js", "core");
+        let auto = run("js", "auto");
+        assert_eq!(auto.stdout, actual.stdout, "{expression}");
+        assert_eq!(auto.stderr, actual.stderr, "{expression}");
         assert_eq!(actual.stdout, interpreter.stdout, "{expression}");
         assert_eq!(actual.stderr, interpreter.stderr, "{expression}");
         assert_eq!(actual.stdout, b"42\n", "{expression}");

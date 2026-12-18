@@ -289,6 +289,41 @@ impl Op {
 }
 
 impl Function {
+    /// Elide the synthetic forwarding frame for named function values. Check
+    /// the complete adapter shape, since callers can also construct Core by hand.
+    pub fn item_target(&self) -> Option<FnId> {
+        if self.lifted != Some(LiftedKind::FunctionItem) {
+            return None;
+        }
+        let [block] = self.blocks.as_slice() else {
+            return None;
+        };
+        let [call] = block.instructions.as_slice() else {
+            return None;
+        };
+        let Op::Call {
+            target: Callee::Direct(id),
+            args,
+            ..
+        } = &call.op
+        else {
+            return None;
+        };
+        let Exit::Return(v) = block.terminator.as_ref()?.kind else {
+            return None;
+        };
+        // A trait object argument is two words, which the shortcut cannot see.
+        let words = |t: &IrTy| !matches!(t, IrTy::Dyn(..));
+        (v == call.result.id
+            && words(&call.result.ty)
+            && block.params.iter().all(|p| words(&p.ty))
+            && args
+                .iter()
+                .copied()
+                .eq(block.params.iter().skip(1).map(|p| p.id)))
+        .then_some(*id)
+    }
+
     pub fn new(signature: Signature) -> Self {
         Self {
             signature,

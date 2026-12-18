@@ -226,7 +226,7 @@ fn run(module: &Module, policy: Option<&str>, args: &[String]) -> Fallible<()> {
 import {{ writeFileSync }} from "node:fs";
 writeOutput = text => writeFileSync(1, text);
 writeError = text => writeFileSync(2, text);
-try {{ {main} }} catch (e) {{ if(e.frames) writeFileSync(new URL("./frames.json",import.meta.url),JSON.stringify(e.frames)); writeError(overflow(e).message + "\n"); process.exitCode = 1; }}
+try {{ {main} }} catch (e) {{ if(e?.frames) writeFileSync(new URL("./frames.json",import.meta.url),JSON.stringify(e.frames)); writeError((overflow(e)?.message ?? String(e)) + "\n"); process.exitCode = 1; }}
 "#,
         module.code
     );
@@ -324,7 +324,7 @@ pub fn compile(
     let mut module = match crate::pipeline::select_core(command, "js", || {
         core_js::generate(program, checked)
     })? {
-        Some(module) => module,
+        Some(module) => module?,
         None => {
             crate::pipeline::enter_legacy(command, "js");
             lower::generate(program, checked)?

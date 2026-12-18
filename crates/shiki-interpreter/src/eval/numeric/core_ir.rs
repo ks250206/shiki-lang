@@ -668,41 +668,6 @@ impl CoreVm {
     }
 }
 
-/// Elide the synthetic forwarding frame for named function values. Check
-/// the complete adapter shape, since callers can also construct Core by hand.
-fn item_target(f: &c::Function) -> Option<usize> {
-    if f.lifted != Some(c::LiftedKind::FunctionItem) {
-        return None;
-    }
-    let [block] = f.blocks.as_slice() else {
-        return None;
-    };
-    let [call] = block.instructions.as_slice() else {
-        return None;
-    };
-    let c::Op::Call {
-        target: Callee::Direct(id),
-        args,
-        ..
-    } = &call.op
-    else {
-        return None;
-    };
-    let Exit::Return(v) = block.terminator.as_ref()?.kind else {
-        return None;
-    };
-    // A trait object argument is two words, which the shortcut cannot see.
-    let words = |t: &IrTy| !is_dyn(t);
-    (v == call.result.id
-        && words(&call.result.ty)
-        && block.params.iter().all(|p| words(&p.ty))
-        && args
-            .iter()
-            .copied()
-            .eq(block.params.iter().skip(1).map(|p| p.id)))
-    .then_some(id.0)
-}
-
 /// Every use of a value by an exit.
 fn exit_uses(kind: &Exit) -> Vec<ValueId> {
     match kind {
@@ -1226,7 +1191,7 @@ fn compile_fn(
     let inputs = entry.params.iter().flat_map(|d| regs(d.id)).collect();
     pair.resize(out.scratch, None);
     Ok(CoreFn {
-        item_target: item_target(f),
+        item_target: f.item_target().map(|id| id.0),
         name: crate::types::display_name(&sig.item.name),
         span,
         code: out.code,

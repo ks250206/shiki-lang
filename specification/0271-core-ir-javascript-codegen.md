@@ -6,24 +6,31 @@ Accepted 2026-12-19 for [#470](https://github.com/ks250206/shiki-lang/issues/470
 
 The CLI prepares a complete module in memory before invoking Node or staging files.
 For JS run, build and TypeScript packages, `auto` tries checked lowering,
-verification and ESM generation. The emitter takes a verified program. A failure
+verification and ESM generation. The emitter takes a verified program. An unsupported feature
 selects the legacy generator once under `auto` and reports `SHK-B001` at the
-unsupported span under `core`. Execution errors never restart the program.
+unsupported span under `core`. Export signature errors retain their original diagnostic.
+Execution errors never restart the program.
 The trace records the selected route before the first effect (ADR 0262).
 
 Each monomorphic body has a register array and a loop switching on the block
 number. Each SSA definition becomes one assignment in instruction order, so a
 failing argument prevents evaluation of later arguments. Edge destructuring
 evaluates all incoming values before writing parameters, including exchanged
-loop variables. A switch prepends the selected variant's payload. Closure calls
-pass an environment first. Dynamic calls select the declaration's method slot
-and pass the underlying receiver. Direct calls use the specialized function.
+loop variables. A switch prepends the selected variant's payload.
+Closures use the same `(ctx, ...args)` ABI as JS callbacks.
+Each lambda binds its environment before the user arguments of its lifted body.
+`aggregate` counts the captures once at construction. Named function values
+call their targets without a forwarding frame.
+Dynamic calls select the declaration's method slot
+and pass the underlying receiver. The wrapper preserves its display and depth.
+Direct calls use the specialized function.
 
 Core supplies the normal cleanup and contract edges, including early returns
 and question-mark exits (ADR 0269). The active block sets the exceptional
 successor. A catch saves the first fault and its Shiki call sites, then continues
 at that successor. Later failures advance through the remaining cleanup edges
-without replacing the fault. Resume rethrows it to the caller. The CLI worker
+without replacing the fault. Resume rethrows it through any outer handler
+before leaving the frame. The CLI worker
 passes frames separately from stderr so printed output cannot become a frame.
 The shared runtime checks signed 64-bit BigInt arithmetic and call depth, and
 provides Console, record, tuple, variant, slice and string operations. Array

@@ -271,3 +271,191 @@ fn main() effects { Console } {
         None,
     );
 }
+
+#[test]
+fn closure_abi_and_callback_exceptions() {
+    let src = r#"
+pub fn apply(f: fn(Int) -> Int, x: Int) -> Int { f(x) }
+pub fn make_adder(a: Int) -> fn(Int) -> Int { fn(x: Int) { x + a } }
+pub fn optional(a: Int) -> Option[fn(Int) -> Int] { Some(make_adder(a)) }
+pub fn inc() -> fn(Int) -> Int { fn(x: Int) { x + 1 } }
+fn main() effects { Console } { println(fn(x: Int) { x + 1 }) }
+"#;
+    for pipeline in ["core", "auto"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let o = cli(d, src, "js", pipeline, "build");
+        assert!(o.status.success(), "{o:?}");
+        let path = d.join("case.js");
+        let mut module = fs::read_to_string(&path).unwrap();
+        module.push_str("\nexport { entered };\n");
+        fs::write(path, module).unwrap();
+        assert_eq!(
+            node(
+                d,
+                r#"
+import assert from 'node:assert/strict';
+import {apply, make_adder, optional, inc, main, entered} from './case.js';
+assert.equal(apply(x => x + 1n, 41n), 42n);
+assert.equal(make_adder(2n)(40n), 42n);
+assert.equal(optional(3n).value(39n), 42n);
+assert.equal(inc()(41n), 42n);
+for (const value of [null, "str"]) {
+  assert.throws(() => apply(() => {throw value}, 1n), e => e === value);
+  assert.equal(entered, "0:0:0");
+}
+main();
+"#
+            ),
+            "<function>\n"
+        );
+    }
+}
+
+#[test]
+fn closure_depth_counts_each_snapshot_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = r#"fn main() {
+  let mut f = fn() { 0 }
+  let mut i = 0
+  while i < 99999 {
+    let old = f
+    f = fn() { old() }
+    i = i + 1
+  }
+  let last = f
+  let deep = fn() { last() }
+}"#;
+    let o = cli(tmp.path(), src, "js", "core", "run");
+    let d: Value = serde_json::from_slice(&o.stderr).unwrap();
+    assert_eq!(d["code"], "SHK-R005", "{o:?}");
+    assert_eq!(d["span"]["startByte"], src.find("fn() { last() }").unwrap());
+}
+
+#[test]
+fn dyn_console_is_transparent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = r#"trait Score { fn score(self: Self) -> Int }
+impl Score for Int { fn score(self: Self) -> Int { self * 2 } }
+fn via(x: dyn Score) effects { Console } { println(x); println(Some(x)) }
+fn main() effects { Console } { via(5) }"#;
+    for (target, pipeline) in [("interpreter", "auto"), ("js", "legacy"), ("js", "core")] {
+        let o = cli(tmp.path(), src, target, pipeline, "run");
+        assert!(o.status.success(), "{target} {pipeline} {o:?}");
+        assert_eq!(o.stdout, b"5\nSome(5)\n");
+    }
+}
+
+#[test]
+fn function_items_forward_without_extra_frames() {
+    compare(
+        "fn boom() -> Int { 1 / 0 }\nfn main() { let f = boom; let x = f() }",
+        "",
+        Some(("SHK-R002", "1 / 0")),
+    );
+    compare(
+        "fn count(n: Int) -> Int { let f = count; if n == 0 { 42 } else { f(n - 1) } }\nfn main() effects { Console } { println(count(9998)) }",
+        "42\n",
+        None,
+    );
+}
+
+#[test]
+fn invalid_main_keeps_the_export_diagnostic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let o = cli(tmp.path(), "fn main(x: Int) {}", "js", "core", "build");
+    assert!(!o.status.success());
+    let d: Value = serde_json::from_slice(&o.stderr).unwrap();
+    assert_eq!(d["code"], "SHK-T002", "{o:?}");
+    assert_eq!(d["message"], "main must take no arguments");
+}
+
+#[test]
+fn only_root_functions_are_exported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    fs::write(d.join("math.shiki"), "pub fn value() -> Int { 1 / 0 }").unwrap();
+    let o = cli(
+        d,
+        "import math\npub fn value() -> Int { 42 }\npub fn other() -> Int { math.value() }",
+        "js",
+        "core",
+        "build",
+    );
+    assert!(o.status.success(), "{o:?}");
+    node(
+        d,
+        r#"
+import assert from 'node:assert/strict';
+import * as lib from './case.js';
+assert.deepEqual(Object.keys(lib), ['other','value']);
+assert.equal(lib.value(),42n);
+assert.throws(lib.other, e => e.frames[0][0] === 'math.value');
+"#,
+    );
+}
+
+#[test]
+fn resume_follows_outer_handler_and_restores_entered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let src = "pub fn boom(x: Int) -> Int effects { Console } { defer { println(1) }; 1 / x }";
+    let o = cli(d, src, "js", "core", "build");
+    assert!(o.status.success(), "{o:?}");
+    // Lowering usually flattens cleanups. Give the emitted Resume block
+    // an outer successor to exercise the more general Core control flow.
+    let path = d.join("case.js");
+    let module = fs::read_to_string(&path).unwrap();
+    let resume = module.find("throw pending;").unwrap();
+    let handler = module[..resume].rfind("case ").unwrap();
+    let mut code = module[..handler].to_owned();
+    code.push_str("case 999: handler=-1; console.log(2); throw pending;\n");
+    code.push_str(&module[handler..].replacen("handler=-1;", "handler=999;", 1));
+    code.push_str("\nexport { entered };\n");
+    fs::write(path, code).unwrap();
+    assert_eq!(
+        node(
+            d,
+            r#"
+import assert from 'node:assert/strict';
+import {boom, entered} from './case.js';
+assert.throws(() => boom(0n), e => e.code === 'SHK-R002');
+assert.equal(entered, "0:0:0");
+"#
+        ),
+        "1\n2\n"
+    );
+}
+
+#[test]
+fn dyn_depth_preserves_the_payload_without_adding_a_layer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let src = r#"trait Score { fn score(self: Self) -> Int }
+struct Point { n: Int }
+impl Score for Point { fn score(self: Self) -> Int { self.n } }
+fn via(x: dyn Score) effects { Console } {
+  println(Some(x))
+  println(Some(Some(x)))
+}
+fn main() effects { Console } { via(Point { n: 5 }) }"#;
+    let o = cli(d, src, "js", "core", "build");
+    assert!(o.status.success(), "{o:?}");
+    // Keep the boundary small enough to print the last valid value.
+    let path = d.join("case.js");
+    let code = fs::read_to_string(&path)
+        .unwrap()
+        .replace("const VALUE_LIMIT = 100000;", "const VALUE_LIMIT = 2;");
+    fs::write(path, code).unwrap();
+    assert_eq!(
+        node(
+            d,
+            r#"
+import assert from 'node:assert/strict';
+import {main} from './case.js';
+assert.throws(main, e => e.code === 'SHK-R005');
+"#
+        ),
+        "Some(Point { n: 5 })\n"
+    );
+}

@@ -3,7 +3,10 @@ use super::*;
 use shiki_interpreter::ir::{self, IrTy, Literal, Shape, Unsupported, ValueId, core::*};
 use std::collections::HashMap;
 
-pub(super) fn generate(ast: &Program, checked: &Checked<'_>) -> Result<Module, Unsupported> {
+pub(super) fn generate(
+    ast: &Program,
+    checked: &Checked<'_>,
+) -> Result<Fallible<Module>, Unsupported> {
     let program = ir::lower_checked_to_core(checked)?;
     let verified = ir::verify(&program).map_err(|v| Unsupported {
         span: v[0].span,
@@ -16,7 +19,7 @@ fn emit(
     verified: &ir::Verified<'_>,
     ast: &Program,
     checked: &Checked<'_>,
-) -> Result<Module, Unsupported> {
+) -> Result<Fallible<Module>, Unsupported> {
     let p = verified.program();
     let mut m = Module::new();
     // A single helper shared by all frames. Preserve the original stack
@@ -62,11 +65,22 @@ fn emit(
         let id = p
             .functions
             .iter()
-            .position(|g| g.signature.item.name == f.name.text && g.declaration.is_none())
+            .position(|g| {
+                g.signature.item.name == f.name.text
+                    && g.signature.module == ir::ModuleId(0)
+                    && g.declaration.is_none()
+                    && g.instance.is_none()
+                    && g.lifted.is_none()
+            })
             .ok_or_else(|| unsupported.clone())?;
-        bindings::export(&mut m, checked, f, &format!("$f{id}"), name).map_err(|_| unsupported)?;
+        if let Err(d) = bindings::export(&mut m, checked, f, &format!("$f{id}"), name) {
+            if d.code == "SHK-B001" {
+                return Err(unsupported);
+            }
+            return Ok(Err(d));
+        }
     }
-    Ok(m)
+    Ok(Ok(m))
 }
 struct Emitter<'a> {
     p: &'a ir::Program<Function>,
@@ -83,9 +97,12 @@ impl Emitter<'_> {
     fn function(&self, m: &mut Module, id: usize) -> Result<(), Unsupported> {
         let item = &self.f.signature.item;
         let s = item.span;
-        let name = quote(item.name.trim_start_matches("@::"));
+        let name = quote(&shiki_interpreter::display_name(&item.name));
         m.line(s, format!("function $f{id}(parent,...args) {{"));
-        m.line(s, "let ctx, pc=0, handler, pending; const r=[];");
+        m.line(
+            s,
+            "let ctx, pc=0, handler, pending, trapped=false; const r=[];",
+        );
         self.copy(m, s, 0, "...args");
         m.line(s, "for (;;) { try {");
         m.line(
@@ -159,12 +176,18 @@ impl Emitter<'_> {
                     format!("fail({},{},{});", site(s), quote(code), quote(message)),
                 ),
                 Exit::Unreachable => m.line(s, "throw Error('unreachable');"),
-                Exit::Resume => m.line(s, "handler=-1; throw pending;"),
+                Exit::Resume => m.line(s, "throw pending;"),
             }
         }
         m.line(s, "} } catch (e) {");
-        m.line(s, format!("pending ??= $trap(e,parent,{name});"));
-        m.line(s, "if (!(handler>=0)) throw pending;");
+        m.line(
+            s,
+            format!("if (!trapped) {{ pending=$trap(e,parent,{name}); trapped=true; }}"),
+        );
+        m.line(
+            s,
+            "if (!(handler>=0)) { if (ctx) leave(parent); throw pending; }",
+        );
         m.line(s, "pc=handler;");
         m.line(s, "} } }");
         Ok(())
@@ -230,7 +253,7 @@ impl Emitter<'_> {
             Op::Call { target, args, .. } => {
                 let call = match target {
                     Callee::Direct(f) => format!("$f{}(ctx", f.0),
-                    Callee::Closure(x) => format!("{}.fn(ctx,{}.env", v(*x), v(*x)),
+                    Callee::Closure(x) => format!("{}(ctx", v(*x)),
                     Callee::Dyn { receiver, method } => {
                         let slot = self.p.functions[method.0].declaration.unwrap().1;
                         format!(
@@ -318,14 +341,26 @@ impl Emitter<'_> {
             Op::Own(x) => format!("array([...{}],{s})", v(*x)),
             Op::Environment(_, xs) => format!("[{}]", list(xs)),
             Op::Capture(x, id) => format!("{}[{}]", v(*x), id.0),
-            Op::Closure(f, x) => format!("{{fn:$f{},env:{}}}", f.0, v(*x)),
+            // Bind a snapshot, not a register that the loop can overwrite.
+            // The environment is internal: count exactly one value layer.
+            Op::Closure(f, x) => match self.p.functions[f.0].item_target() {
+                Some(target) => format!("aggregate($f{},[],{s})", target.0),
+                None => format!(
+                    "((e)=>aggregate((c,...a)=>$f{}(c,e,...a),e,{s}))({})",
+                    f.0,
+                    v(*x)
+                ),
+            },
             Op::MakeDyn { value, methods } => {
                 let table = methods
                     .iter()
                     .map(|f| format!("$f{}", f.0))
                     .collect::<Vec<_>>()
                     .join(",");
-                format!("{{value:{},methods:[{table}]}}", v(*value))
+                format!(
+                    "{{[dynValue]:true,value:{0},methods:[{table}],[depth]:{0}?.[depth]}}",
+                    v(*value)
+                )
             }
         })
     }
