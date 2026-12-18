@@ -301,6 +301,12 @@ pub fn object(
             )
         })
         .collect::<Vec<_>>();
+    // Inspectable without executing or disassembling the version function.
+    let version = m.declare_data("shiki_program_abi_version", Linkage::Export, false, false)?;
+    let mut word = DataDescription::new();
+    word.define(Box::new(abi::VERSION.to_ne_bytes()));
+    word.set_align(4);
+    m.define_data(version, &word)?;
     let data = m.declare_data("shiki_program_frames", Linkage::Export, false, false)?;
     let mut desc = DataDescription::new();
     desc.define(metadata(&generated.frames, &sites)?.into_boxed_slice());

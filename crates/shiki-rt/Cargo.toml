@@ -1,0 +1,16 @@
+[package]
+name = "shiki-rt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["collections", "math"]
+memory = []
+utf8 = []
+collections = ["memory", "utf8"]
+math = ["memory"]
+io = ["collections", "math"]
+regex = ["utf8"]
+crypto = ["memory"]

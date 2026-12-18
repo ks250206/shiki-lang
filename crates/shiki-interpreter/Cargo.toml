@@ -7,6 +7,7 @@ publish.workspace = true
 autotests = false
 
 [dependencies]
+shiki-rt.workspace = true
 shiki-syntax.workspace = true
 stacker.workspace = true
 regex = "1"
@@ -163,6 +164,7 @@ name = "native_jit"
 path = "tests/native_jit.rs"
 
 [build-dependencies]
+shiki-rt = { workspace = true, features = ["io"] }
 cc = "1"
 
 [[test]]

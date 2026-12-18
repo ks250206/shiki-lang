@@ -3,12 +3,11 @@ use super::*;
 use crate::{Lines, pipeline};
 use shiki_interpreter::native_codegen::{self, Error, Frame};
 
-const RUNTIME: &str = include_str!("dev_runtime.c");
-const VALUES: &str = include_str!("../../../shiki-interpreter/src/native_codegen/values.c");
+mod validation;
 
 // Native-endian words and byte offsets, no pointer relocations. Store the
 // display and JSON forms so the runtime needs neither source files nor a
-// Unicode/JSON library. Keep this layout in sync with dev_runtime.c.
+// Unicode/JSON library. Keep this layout in sync with startup.c.
 fn table(sources: &[(String, String)], frames: &[Frame], sites: &[Span]) -> Result<Vec<u8>, Error> {
     let size_error = || Error::Plan("native source table exceeds 4 GiB");
     let word = |n: usize| u32::try_from(n).map_err(|_| size_error());
@@ -73,13 +72,9 @@ fn driver(command: &mut Command) -> Fallible<()> {
 }
 
 fn runtime(dir: &Path, cc: &std::ffi::OsStr) -> Fallible<PathBuf> {
-    let source = format!(
-        "#define ABI_VERSION {ABI_VERSION}\n#define DEPTH {}\n#define LIMIT {}\n{RUNTIME}",
-        shiki_interpreter::CALL_DEPTH_LIMIT,
-        shiki_syntax::MAX_BACKTRACE_FRAMES
-    );
-    let source = source.replace("/* SHIKI_VALUES */", VALUES);
+    let source = shiki_rt::c_runtime_source();
     let mut hash = Sha256::new();
+    hash.update(shiki_rt::SHIKI_RT_ABI_VERSION.to_le_bytes());
     hash.update(source.as_bytes());
     hash.update(HOST);
     hash.update(cc.as_encoded_bytes());
@@ -107,6 +102,7 @@ fn runtime(dir: &Path, cc: &std::ffi::OsStr) -> Fallible<PathBuf> {
     driver(
         Command::new(cc)
             .args(["-std=c99", "-c"])
+            .arg(format!("-DSHIKI_EXPECTED_ABI={ABI_VERSION}"))
             .arg(src)
             .arg("-o")
             .arg(&obj),
@@ -138,6 +134,7 @@ pub fn build(
             Error::Unsupported(u) => pipeline::native_unsupported(u.span, u.feature),
             _ => err(format!("native object: {e:?}")),
         })?;
+    validation::validate(&bytes).map_err(err)?;
     pipeline::enter_object();
     let input = output_name()?;
     let path = output.map_or_else(
