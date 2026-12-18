@@ -623,6 +623,7 @@ impl<'a> Builder<'a> {
                 }
                 S::Defer(x) => self.register(x, false)?,
                 S::ErrDefer(x) => self.register(x, true)?,
+                S::Assert(x) => self.assert(x)?,
             }
         }
         let value = self.expr(tail)?;
@@ -634,6 +635,35 @@ impl<'a> Builder<'a> {
         }
         self.frames.pop();
         Ok(value.filter(|_| self.current.is_some()))
+    }
+
+    /// `assert x`: continue when it holds, else trap at its span the way
+    /// the evaluator reports a failed assertion that is not a comparison.
+    fn assert(&mut self, x: &'a Expr) -> Result<()> {
+        let Some(condition) = self.expr(x)? else {
+            return Ok(());
+        };
+        let holds = self.out.block(x.span, []);
+        let fails = self.out.block(x.span, []);
+        self.finish(
+            x.span,
+            Exit::Branch {
+                condition,
+                then_: edge(holds, vec![]),
+                else_: edge(fails, vec![]),
+            },
+        );
+        self.current = Some(fails);
+        self.protect(x.span)?;
+        self.finish(
+            x.span,
+            Exit::Trap {
+                code: "SHK-R003".into(),
+                message: "assertion failed".into(),
+            },
+        );
+        self.current = Some(holds);
+        Ok(())
     }
 
     fn branch(

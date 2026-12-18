@@ -263,6 +263,8 @@ pub enum StatementKind {
     Eval(Expr),
     Defer(Expr),
     ErrDefer(Expr),
+    /// `assert cond` on a Bool (ADR 0274): only under [`super::Extensions::tests`].
+    Assert(Expr),
 }
 
 #[derive(Debug)]

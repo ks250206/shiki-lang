@@ -291,12 +291,14 @@ const HELP: &str = "Usage: shiki run [file.shiki] [--policy FILE] [--stdin | --w
        shiki <check|prove> FILE --proof-terms --trust kernel|checked|solver
                  [--solver z3|cvc5|z3,cvc5] [--timeout-ms N]
        shiki build [file.shiki|directory] [--target wasm|native|mir|js|wit|component|browser|core-ir] [-o FILE]
+       shiki build [file.shiki|directory] --target native --release
        shiki build [file.shiki|directory] --target native --explain
        shiki plot FILE.shiki|- -o FILE.svg|pdf|eps|png|tiff [--dpi N] [--force]
        shiki wit-bindings FILE.wit [-o FILE.shiki]
        shiki build [file.shiki|directory] --target js --bindings typescript -o DIR
        shiki build [file.shiki|directory] [--target native] --bindings python|rust|csharp [-o FILE]
-       shiki run [file.shiki|directory] [--target interpreter|wasm|native|gpu|js]
+       shiki run [file.shiki|directory] [--target interpreter|jit|wasm|native|gpu|js]
+       shiki test [file.shiki|directory] --target jit
        shiki <run|build> [file.shiki|directory] --pipeline auto|core|legacy
        shiki science [--seed N] [--target cpu|gpu] [--format json]
        shiki lint [file.shiki|directory] [--fix] [--format json]
@@ -343,6 +345,8 @@ const CAPABILITIES: &str = include_str!("../../../capabilities.json");
 #[derive(Default)]
 struct RunInput {
     #[cfg(not(target_family = "wasm"))]
+    release: bool,
+    #[cfg(not(target_family = "wasm"))]
     args: Vec<String>,
     #[cfg(not(target_family = "wasm"))]
     stdin: bool,
@@ -380,6 +384,8 @@ fn broken_pipe(message: &str) -> bool {
 }
 
 fn main() -> ExitCode {
+    #[cfg(not(target_family = "wasm"))]
+    pipeline::process_started();
     // Like other filters, stop quietly with status 0 once the reader of
     // stdout goes away: `println!` panics on EPIPE because Rust ignores
     // SIGPIPE, and every command prints through it.
@@ -604,6 +610,8 @@ fn command() -> ExitCode {
                 };
                 tests.lcov = Some(PathBuf::from(path));
             }
+            #[cfg(not(target_family = "wasm"))]
+            "--release" if !input.release => input.release = true,
             "--explain" if !explain => explain = true,
             "--profile" if profile.is_none() => {
                 const PROFILES: &[&str] = &["typed", "checked", "verified", "strict"];
@@ -718,11 +726,13 @@ fn command() -> ExitCode {
         return usage_error("--stdin is only supported by shiki run on the interpreter target");
     }
     let routed_command = matches!(
-        positional.first().map(String::as_str),
-        Some("run" | "build")
+        (positional.first().map(String::as_str), target.as_deref()),
+        (Some("run" | "build"), _) | (Some("test"), Some("jit"))
     );
     if pipeline_flag.is_some() && !routed_command {
-        return usage_error("--pipeline is only supported by shiki run and shiki build");
+        return usage_error(
+            "--pipeline is only supported by shiki run, shiki build and shiki test --target jit",
+        );
     }
     // ADR 0262: the flag wins over SHIKI_PIPELINE; both default to auto.
     if routed_command && let Err((option, value)) = pipeline::select(pipeline_flag.as_deref()) {
@@ -730,6 +740,14 @@ fn command() -> ExitCode {
     }
     if bindings.is_some() && positional.first().is_none_or(|cmd| cmd != "build") {
         return usage_error("--bindings is only supported by shiki build");
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if input.release
+        && (positional.first().is_none_or(|c| c != "build")
+            || target.as_deref() != Some("native")
+            || bindings.is_some())
+    {
+        return usage_error("--release requires shiki build --target native");
     }
     // --explain reports how native code is generated, so it needs that build.
     // A WASM module is generated the same way (ADR 0155).
@@ -858,12 +876,25 @@ fn command() -> ExitCode {
     }
     if target.is_some()
         && !matches!(
-            positional.first().map(String::as_str),
-            Some("build" | "run")
+            (positional.first().map(String::as_str), target.as_deref()),
+            (Some("build" | "run"), _) | (Some("test"), Some("jit"))
         )
         || output.is_some() && positional.first().is_none_or(|c| c != "build")
     {
         return usage();
+    }
+    // The JIT runs machine code in this process (ADR 0274); it writes no
+    // artifact and does not count coverage.
+    if target.as_deref() == Some("jit") {
+        if positional.first().is_some_and(|c| c == "build") {
+            return usage_error(
+                "--target jit runs in-process; use shiki run or shiki test --target jit, or build --target native",
+            );
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if tests.lcov.is_some() {
+            return usage_error("--coverage-lcov is not supported with --target jit");
+        }
     }
     #[cfg(not(target_family = "wasm"))]
     if positional == ["lsp"] {
@@ -1909,6 +1940,7 @@ const OPTIONS: &[&str] = &[
     "--coverage-lcov",
     "--junit",
     "--explain",
+    "--release",
     "--profile",
     "--proof-terms",
     "--emit-lean",
@@ -2329,6 +2361,27 @@ fn execute(
         }
         return dump_core_ir(&checked, sources, output, json, located);
     }
+    // A package build without -o writes to target/ beside shiki.toml, not
+    // into src/ (ADR 0131): outputs are named as if the entry were there.
+    #[cfg(not(target_family = "wasm"))]
+    let root = project.package_root();
+    #[cfg(not(target_family = "wasm"))]
+    let output_name = || -> Fallible<PathBuf> {
+        Ok(match (&root, cmd, output) {
+            (Some(root), "build", None) => {
+                let dir = root.join("target");
+                fs::create_dir_all(&dir).map_err(|e| {
+                    Diagnostic::new(
+                        "SHK-I001",
+                        Span::default(),
+                        format!("{}: {e}", dir.display()),
+                    )
+                })?;
+                dir.join(project.entry.file_name().unwrap_or_default())
+            }
+            _ => project.entry.clone(),
+        })
+    };
     // Before any side effect: --pipeline core refuses what the Core IR path
     // cannot run yet instead of falling back silently (ADR 0262).
     if matches!(cmd, "run" | "build") {
@@ -2339,12 +2392,94 @@ fn execute(
             _ if bindings.is_some() => "native",
             _ => "wasm",
         });
+        #[cfg(not(target_family = "wasm"))]
+        if cmd == "build" && routed == "native" && bindings.is_none() && pipeline::native_core() {
+            if input.release || explain || policy_file.is_some() {
+                return Err(pipeline::native_unsupported(
+                    Span::default(),
+                    "--release, --explain or policy",
+                ));
+            }
+            backend::object::build(&checked, sources, output_name, output, json)
+                .map_err(located)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         let legacy_bindings = bindings
             .is_some_and(|b| !(cmd == "build" && target == Some("js") && b == "typescript"));
         if let Err(d) = pipeline::gate(cmd, routed, legacy_bindings) {
             let (path, source) = &sources[0];
             return Ok(report(path, source, d, json));
         }
+    }
+    // The Cranelift JIT (ADR 0274): the whole program compiled before any
+    // of it runs, then run there alone, with no fallback.
+    #[cfg(not(target_family = "wasm"))]
+    if matches!(cmd, "run" | "test") && target == Some("jit") {
+        let frontend = checked_at.time - start.time;
+        let compiled = match pipeline::jit(cmd, &checked) {
+            Ok(Some(compiled)) => compiled,
+            // The test hook of --pipeline core: the evaluator, recorded as
+            // the fallback it is.
+            Ok(None) => {
+                pipeline::enter_legacy(cmd, "jit");
+                if cmd == "test" {
+                    return testing::run(&checked, sources, &project.entry, json, tests, &|name| {
+                        project.user_names(name)
+                    });
+                }
+                checked.run(&mut io::stdout().lock()).map_err(located)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Err(d) => return Ok(report_with_sources(sources, located(d), json)),
+        };
+        let mut timings = pipeline::Timings {
+            frontend,
+            jit: compiled.timings,
+            execution: Default::default(),
+            iterations: vec![],
+        };
+        if cmd == "test" {
+            let code = testing::run_jit(
+                &checked,
+                &compiled,
+                sources,
+                &project.entry,
+                json,
+                tests,
+                &|name| project.user_names(name),
+                &mut timings.execution,
+            )
+            .map_err(located)?;
+            pipeline::timings(cmd, &timings);
+            return Ok(code);
+        }
+        let Some(main) = ["main", "@::main"]
+            .iter()
+            .find_map(|n| compiled.function(n))
+            .filter(|&f| compiled.arity(f) == Some(0) && input.args.is_empty())
+        else {
+            pipeline::jit_unsupported(cmd);
+            let d = Diagnostic::new(
+                "SHK-B001",
+                Span::default(),
+                "--target jit needs a main function without parameters",
+            );
+            return Ok(report_with_sources(sources, d, json));
+        };
+        pipeline::enter_jit(cmd);
+        let began = std::time::Instant::now();
+        let result = compiled.call(main, None);
+        timings.execution = began.elapsed();
+        if result.is_ok() {
+            for _ in 0..pipeline::iterations() {
+                let began = std::time::Instant::now();
+                let _ = compiled.call(main, None);
+                timings.iterations.push(began.elapsed());
+            }
+        }
+        pipeline::timings(cmd, &timings);
+        result.map_err(located)?;
+        return Ok(ExitCode::SUCCESS);
     }
     // The interpreter's Core path (ADR 0263): lowered, verified and compiled
     // for the Phase 0 VM before anything runs, then run there alone. `auto`
@@ -2375,25 +2510,8 @@ fn execute(
             "GPU support requires the gpu feature",
         ));
     }
-    // A package build without -o writes to target/ beside shiki.toml, not
-    // into src/ (ADR 0131): outputs are named as if the entry were there.
     #[cfg(not(target_family = "wasm"))]
-    let root = project.package_root();
-    #[cfg(not(target_family = "wasm"))]
-    let named = match (&root, cmd, output) {
-        (Some(root), "build", None) => {
-            let dir = root.join("target");
-            fs::create_dir_all(&dir).map_err(|e| {
-                Diagnostic::new(
-                    "SHK-I001",
-                    Span::default(),
-                    format!("{}: {e}", dir.display()),
-                )
-            })?;
-            dir.join(project.entry.file_name().unwrap_or_default())
-        }
-        _ => project.entry.clone(),
-    };
+    let named = output_name()?;
     if cmd == "build" || target.is_some_and(|t| t != "interpreter") {
         #[cfg(not(target_family = "wasm"))]
         if target == Some("js") {
