@@ -130,6 +130,13 @@ enum Op {
     DivEuclidI64(usize, usize, usize, Span),
     MinI64(usize, usize, usize),
     MaxI64(usize, usize, usize),
+    /// An Int method of the receiver alone that cannot trap (#225).
+    IntUn(IntUnary, usize, usize),
+    /// An Int method of the receiver and one Int (#225).
+    IntBin(IntBinary, usize, usize, usize, Span),
+    /// `x.clamp(low, high)` of Ints: traps when `low > high`, as the `Ord`
+    /// hook does (#225).
+    ClampI64(u32, u32, u32, u32, Span),
     BitAnd(usize, usize, usize),
     BitOr(usize, usize, usize),
     BitXor(usize, usize, usize),
@@ -217,6 +224,127 @@ enum Op {
     StrNextChar(u32, u32, u32, usize),
     /// Self-recursive call inside a compiled `FnTemplate` (#268).
     CallSelf(u32, Span),
+}
+
+/// The Int methods of [`Op::IntUn`]. Each gives what the evaluator gives
+/// (`operations::integer_method`, `shiki_syntax::bit_method`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum IntUnary {
+    Signum,
+    WrappingNeg,
+    CountOnes,
+    CountZeros,
+    LeadingZeros,
+    TrailingZeros,
+    SwapBytes,
+    IsPowerOfTwo,
+}
+
+impl IntUnary {
+    fn of(name: &str) -> Option<Self> {
+        Some(match name {
+            "signum" => Self::Signum,
+            "wrapping_neg" => Self::WrappingNeg,
+            "count_ones" => Self::CountOnes,
+            "count_zeros" => Self::CountZeros,
+            "leading_zeros" => Self::LeadingZeros,
+            "trailing_zeros" => Self::TrailingZeros,
+            "swap_bytes" => Self::SwapBytes,
+            "is_power_of_two" => Self::IsPowerOfTwo,
+            _ => return None,
+        })
+    }
+
+    fn kind(self) -> Kind {
+        if self == Self::IsPowerOfTwo {
+            Bool
+        } else {
+            Int
+        }
+    }
+
+    #[inline]
+    fn apply(self, x: i64) -> u64 {
+        match self {
+            Self::Signum => x.signum() as u64,
+            Self::WrappingNeg => x.wrapping_neg() as u64,
+            Self::CountOnes => u64::from(x.count_ones()),
+            Self::CountZeros => u64::from(i64::BITS - x.count_ones()),
+            Self::LeadingZeros => u64::from(x.leading_zeros()),
+            Self::TrailingZeros => u64::from(x.trailing_zeros()),
+            Self::SwapBytes => x.swap_bytes() as u64,
+            Self::IsPowerOfTwo => u64::from(x > 0 && x & (x - 1) == 0),
+        }
+    }
+}
+
+/// The Int methods of [`Op::IntBin`], with the evaluator's traps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum IntBinary {
+    Pow,
+    WrappingAdd,
+    WrappingSub,
+    WrappingMul,
+    SaturatingAdd,
+    SaturatingSub,
+    SaturatingMul,
+    RotateLeft,
+    RotateRight,
+    Bit,
+}
+
+impl IntBinary {
+    fn of(name: &str) -> Option<Self> {
+        Some(match name {
+            "pow" => Self::Pow,
+            "wrapping_add" => Self::WrappingAdd,
+            "wrapping_sub" => Self::WrappingSub,
+            "wrapping_mul" => Self::WrappingMul,
+            "saturating_add" => Self::SaturatingAdd,
+            "saturating_sub" => Self::SaturatingSub,
+            "saturating_mul" => Self::SaturatingMul,
+            "rotate_left" => Self::RotateLeft,
+            "rotate_right" => Self::RotateRight,
+            "bit" => Self::Bit,
+            _ => return None,
+        })
+    }
+
+    fn kind(self) -> Kind {
+        if self == Self::Bit { Bool } else { Int }
+    }
+
+    #[inline]
+    fn apply(self, x: i64, y: i64, span: Span) -> Fallible<u64> {
+        Ok(match self {
+            // basics::integer: a negative exponent traps before overflow.
+            Self::Pow => {
+                if y < 0 {
+                    return Err(Diagnostic::new(
+                        "SHK-R007",
+                        span,
+                        "negative integer exponent",
+                    ));
+                }
+                shiki_syntax::checked_int_pow(x, y).ok_or_else(|| overflow(span))? as u64
+            }
+            Self::WrappingAdd => x.wrapping_add(y) as u64,
+            Self::WrappingSub => x.wrapping_sub(y) as u64,
+            Self::WrappingMul => x.wrapping_mul(y) as u64,
+            Self::SaturatingAdd => x.saturating_add(y) as u64,
+            Self::SaturatingSub => x.saturating_sub(y) as u64,
+            Self::SaturatingMul => x.saturating_mul(y) as u64,
+            // A rotation is modular in the width (shiki_syntax::bit_method).
+            Self::RotateLeft => x.rotate_left(y.rem_euclid(64) as u32) as u64,
+            Self::RotateRight => x.rotate_right(y.rem_euclid(64) as u32) as u64,
+            Self::Bit => {
+                if !(0..64).contains(&y) {
+                    return Err(Diagnostic::new("SHK-R001", span, "bit index out of range"));
+                }
+                (x >> y) as u64 & 1
+            }
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -819,6 +947,23 @@ fn execute_ops_from(
             }
             MinI64(d, x, y) => w[d] = (w[x] as i64).min(w[y] as i64) as u64,
             MaxI64(d, x, y) => w[d] = (w[x] as i64).max(w[y] as i64) as u64,
+            IntUn(m, d, x) => w[d] = m.apply(w[x] as i64),
+            IntBin(m, d, x, y, span) => w[d] = m.apply(w[x] as i64, w[y] as i64, span)?,
+            ClampI64(d, x, low, high, span) => {
+                let (x, low, high) = (
+                    w[x as usize] as i64,
+                    w[low as usize] as i64,
+                    w[high as usize] as i64,
+                );
+                if low > high {
+                    return Err(Diagnostic::new(
+                        "SHK-R003",
+                        span,
+                        "clamp bounds out of order",
+                    ));
+                }
+                w[d as usize] = x.clamp(low, high) as u64;
+            }
             BitAnd(d, x, y) => w[d] = w[x] & w[y],
             BitOr(d, x, y) => w[d] = w[x] | w[y],
             BitXor(d, x, y) => w[d] = w[x] ^ w[y],
@@ -3789,9 +3934,33 @@ impl<'e> Compiler<'e> {
     // Expression operands are pure; no assignments, blocks or callbacks.
     fn expr(&mut self, e: &'e Expr) -> Option<Reg> {
         if self.rewritten(e) {
-            return None;
+            return self.ord_clamp(e);
         }
         stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || self.expression(e))
+    }
+    /// `x.clamp(low, high)` of Ints, which the checker elaborates to the
+    /// hook of `Ord` (ADR 0104): the built-in hook, unless the program
+    /// has a method of that name for Int or for every type (#225).
+    fn ord_clamp(&mut self, e: &'e Expr) -> Option<Reg> {
+        let globals = self.globals;
+        let replacement = globals.rewrites.get(&(std::ptr::from_ref(e) as usize))?;
+        let ExprKind::Method(x, n, args) = &replacement.kind else {
+            return None;
+        };
+        if n.text != "@clamp"
+            || args.len() != 2
+            || self.rewritten(replacement)
+            || globals.identities.contains_key(&n.span)
+            || ["Int", "*"].into_iter().any(|owner| {
+                globals
+                    .methods
+                    .get(owner)
+                    .is_some_and(|methods| methods.contains_key("@clamp"))
+            })
+        {
+            return None;
+        }
+        self.method(replacement, x, n, args)
     }
     fn expression(&mut self, e: &'e Expr) -> Option<Reg> {
         use ExprKind::*;
@@ -4114,6 +4283,20 @@ impl<'e> Compiler<'e> {
         match regs[..] {
             [x] => self.unary_method(e, x, n),
             [x, y] => self.binary_method(e, x, y, n),
+            [x, low, high]
+                if (x.ty, low.ty, high.ty) == (Scalar(Int), Scalar(Int), Scalar(Int))
+                    && n.text == "@clamp" =>
+            {
+                let d = self.reg(Scalar(Int));
+                self.emit(Op::ClampI64(
+                    d.id as u32,
+                    x.id as u32,
+                    low.id as u32,
+                    high.id as u32,
+                    e.span,
+                ));
+                Some(d)
+            }
             _ => {
                 if !self.captures.is_empty() {
                     self.dynamic_reject = true;
@@ -4155,6 +4338,11 @@ impl<'e> Compiler<'e> {
             (Scalar(Int), "abs") => {
                 let d = self.reg(Scalar(Int));
                 self.emit(Op::AbsI64(d.id, x.id, e.span));
+                Some(d)
+            }
+            (Scalar(Int), name) if let Some(m) = IntUnary::of(name) => {
+                let d = self.reg(Scalar(m.kind()));
+                self.emit(Op::IntUn(m, d.id, x.id));
                 Some(d)
             }
             (Scalar(Float), "abs") => self.un_f64(x, Op::AbsF64),
@@ -4201,6 +4389,11 @@ impl<'e> Compiler<'e> {
                     "min" => Op::MinI64(d.id, x.id, y.id),
                     _ => Op::MaxI64(d.id, x.id, y.id),
                 });
+                Some(d)
+            }
+            (Scalar(Int), Scalar(Int), name) if let Some(m) = IntBinary::of(name) => {
+                let d = self.reg(Scalar(m.kind()));
+                self.emit(Op::IntBin(m, d.id, x.id, y.id, e.span));
                 Some(d)
             }
             _ => {
@@ -4421,7 +4614,7 @@ pub(super) enum FnCacheEntry {
     Compiled(Vec<FnTemplate>, u8),
 }
 
-pub(super) type FnCache = HashMap<(usize, u8), FnCacheEntry>;
+pub(super) type FnCache = HashMap<(usize, u8), FnCacheEntry, crate::types::SpanState>;
 
 /// Reusable register buffers for fast compiled callable invocations (#270).
 #[derive(Default)]
@@ -5212,7 +5405,6 @@ pub(super) fn invoke_compiled(
         || f.name.text == "main"
         || f.name.text.ends_with("::main")
         || f.params.len() != args.len()
-        || !globals.functions.contains_key(&f.name.text)
     {
         return None;
     }
@@ -5220,8 +5412,29 @@ pub(super) fn invoke_compiled(
         std::ptr::from_ref(f) as usize,
         u8::try_from(args.len()).ok()?,
     );
-    if matches!(cache.fns.get(&key), Some(FnCacheEntry::Reject)) {
-        return None;
+    // Whether the numeric path runs `f` is known after its first calls:
+    // decide it before naming `f`, which costs a hash of the name and a
+    // copy of it on every call of a function it rejects (#225).
+    match cache.fns.get(&key) {
+        Some(FnCacheEntry::Reject) => return None,
+        // `find_or_compile_fn` never compiles again for an entry without a
+        // template.
+        Some(FnCacheEntry::Compiled(tmpls, _)) if tmpls.is_empty() => return None,
+        // Only `f` itself keys an entry: `callee_key` keys by the function
+        // that the name selects.
+        Some(_) => {}
+        // The template compiles the function that `f`'s name selects, which
+        // for a method can be another function of the same name (#225).
+        None => {
+            if !globals
+                .functions
+                .get(&f.name.text)
+                .is_some_and(|sig| std::ptr::eq(sig.function, f))
+            {
+                cache.fns.insert(key, FnCacheEntry::Reject);
+                return None;
+            }
+        }
     }
     let fun = Value::NamedFn(f.name.text.clone());
     let tmpl = find_or_compile_fn(&fun, args, globals, constants, &mut cache.fns, depth)?;
@@ -6135,5 +6348,98 @@ fn main() effects { Console } {
 "#,
         );
         assert_eq!((out.as_str(), trapped, n), ("200\n", false, 1));
+    }
+
+    /// A run's output, its trap (code, message and offset from the
+    /// pushed expression) and the loop nests it compiled.
+    type Run = (String, Option<(&'static str, String, usize)>, usize);
+
+    /// Runs `body` in a loop over `xs` and `ys` twice: compiled, and with
+    /// a statement the compiler rejects, so the evaluator runs it. Returns
+    /// each output or trap, and the loop nests each run compiled.
+    fn compiled_and_evaluated(xs: &str, ys: &str, body: &str) -> [Run; 2] {
+        [false, true].map(|evaluated| {
+            let rejected = if evaluated {
+                "if out.len() < 0 { println(\"never\") }"
+            } else {
+                ""
+            };
+            let src = format!(
+                r#"
+fn main() effects {{ Console }} {{
+  let xs = {xs}
+  let ys = {ys}
+  let mut out = [0]
+  for x in xs {{
+    for y in ys {{
+      {rejected}
+      out = out.push({body})
+    }}
+  }}
+  println(out)
+}}
+"#
+            );
+            TEMPLATES.with(|c| c.set(0));
+            let (out, error, _) = compiles_or_traps(&src);
+            // The position from the start of the pushed expression.
+            let site = src.find("out = out.push(").unwrap();
+            let error = error.map(|d| (d.code, d.message.to_string(), d.span.start - site));
+            (out, error, TEMPLATES.with(Cell::get))
+        })
+    }
+
+    #[test]
+    fn int_methods_compile_like_the_evaluator() {
+        // The Int methods that compile to registers (#225) give the
+        // evaluator's results at the edges of Int and of the bit width.
+        let edges = "[-9223372036854775807 - 1, -9223372036854775807, -65, -64, -63, -2, -1, 0, 1, 2, 3, 62, 63, 64, 65, 9223372036854775807]";
+        for body in [
+            "x.wrapping_add(y)",
+            "x.wrapping_sub(y)",
+            "x.wrapping_mul(y)",
+            "x.saturating_add(y)",
+            "x.saturating_sub(y)",
+            "x.saturating_mul(y)",
+            "x.rotate_left(y)",
+            "x.rotate_right(y)",
+            "x.min(y).wrapping_add(x.max(y).signum())",
+            "x.signum().wrapping_add(y.wrapping_neg())",
+            "x.count_ones() * 1000 + x.count_zeros()",
+            "x.leading_zeros() * 1000 + x.trailing_zeros()",
+            "x.swap_bytes()",
+            "if x.is_power_of_two() { 1 } else { 0 }",
+            "if x.bit(y.rem_euclid(64)) { 1 } else { 0 }",
+            "(x % 1000).pow(y.rem_euclid(5))",
+            "x.clamp(y.min(0), y.max(0))",
+            "x.clamp(-3, 3).rem_euclid(5) + x.saturating_sub(1).clamp(0, 9)",
+        ] {
+            let [compiled, evaluated] = compiled_and_evaluated(edges, edges, body);
+            assert_eq!(compiled.1, None, "{body}");
+            assert_eq!(compiled.0, evaluated.0, "{body}");
+            assert_eq!((compiled.2, evaluated.2), (1, 0), "{body}");
+        }
+        // The traps: the code, message and position of the evaluator's.
+        for (xs, ys, body, code) in [
+            ("[2]", "[-1]", "x.pow(y)", "SHK-R007"),
+            ("[0]", "[-3]", "x.pow(y)", "SHK-R007"),
+            ("[2]", "[63, 64]", "x.pow(y)", "SHK-R001"),
+            ("[-3037000500]", "[2]", "x.pow(y)", "SHK-R001"),
+            ("[5]", "[64]", "if x.bit(y) { 1 } else { 0 }", "SHK-R001"),
+            ("[5]", "[-1]", "if x.bit(y) { 1 } else { 0 }", "SHK-R001"),
+            ("[5]", "[1]", "x.clamp(y, 0)", "SHK-R003"),
+            (
+                "[-9223372036854775807 - 1]",
+                "[1]",
+                "x.abs() + y",
+                "SHK-R001",
+            ),
+        ] {
+            let [compiled, evaluated] = compiled_and_evaluated(xs, ys, body);
+            let error = compiled.1.as_ref().expect(body);
+            assert_eq!(error.0, code, "{body}");
+            assert_eq!(compiled.1, evaluated.1, "{body}");
+            assert_eq!((compiled.2, evaluated.2), (1, 0), "{body}");
+        }
     }
 }

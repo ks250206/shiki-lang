@@ -1230,13 +1230,10 @@ impl<'a> Vm<'a> {
         self.call_stack.push((Some(f), call_span));
         let result = match self.try_invoke_compiled(f, &mut args) {
             Some(r) => r,
-            None => match self.invoke_body(f, args) {
-                Ok(v) => Ok(v),
-                Err(mut d) => {
-                    self.attach_backtrace(&mut d);
-                    Err(d)
-                }
-            },
+            None => self.invoke_body(f, args).map_err(|mut d| {
+                self.attach_backtrace(&mut d);
+                d
+            }),
         };
         self.call_stack.pop();
         self.depth = depth;
@@ -1313,6 +1310,21 @@ impl<'a> Vm<'a> {
         }
     }
 
+    /// A notebook cell's value, or a widget's, in place of running `f`.
+    #[cold]
+    #[inline(never)]
+    fn notebook_binding(&self, f: &Function, args: &[Value]) -> Option<Value> {
+        if let Some(v) = self.cells.and_then(|cells| cells.get(&f.name.text)) {
+            return Some(v.clone());
+        }
+        let widgets = self.widgets?;
+        let kind = f.name.text.strip_prefix("std::ui::")?;
+        widgets.borrow_mut().bind(kind, args)
+    }
+
+    /// Out of line from `invoke_at`, so that a call compiled to registers
+    /// does not pay for the frame of one that is not (#225).
+    #[inline(never)]
     fn invoke_body(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
         #[cfg(target_family = "wasm")]
         if f.asynchronous {
@@ -1320,15 +1332,10 @@ impl<'a> Vm<'a> {
         }
         #[cfg(not(target_family = "wasm"))]
         if f.extern_c {
-            let signature = &self.globals.functions[&f.name.text];
-            return crate::host::outcome(self.policy.call_c(signature, &args), f.name.span);
+            return self.invoke_extern(f, &args);
         }
-        if let Some(v) = self.cells.and_then(|cells| cells.get(&f.name.text)) {
-            return Ok(v.clone());
-        }
-        if let Some(widgets) = self.widgets
-            && let Some(kind) = f.name.text.strip_prefix("std::ui::")
-            && let Some(v) = widgets.borrow_mut().bind(kind, &args)
+        if (self.cells.is_some() || self.widgets.is_some())
+            && let Some(v) = self.notebook_binding(f, &args)
         {
             return Ok(v);
         }
@@ -1340,17 +1347,18 @@ impl<'a> Vm<'a> {
             ));
         }
         #[cfg(not(target_family = "wasm"))]
-        let start = self
-            .control
-            .profile
-            .as_ref()
-            .map(|stats| (std::time::Instant::now(), (stats.totals)()));
+        if self.control.profile.is_some() {
+            return self.invoke_profiled(f, args);
+        }
+        self.run_body(f, args)
+    }
+
+    /// The parameters, contracts and body of a call.
+    #[inline]
+    fn run_body(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
         let mut env = self.parameters(f, args)?;
         let value = if f.generator {
-            let depth = env[0].values_depth(f.name.span)?;
-            let source =
-                crate::value::Source::Generator(f.name.text.clone(), Arc::new(env[0].to_map()));
-            Value::Iterator(source.pipeline(), depth)
+            Self::generator(f, &env)?
         } else {
             match self.expr(&f.body, &mut env) {
                 Ok(v) | Err(Exit::Return(v)) => v,
@@ -1363,7 +1371,38 @@ impl<'a> Vm<'a> {
         if self.envs.len() < ENV_POOL {
             self.envs.push(env);
         }
-        #[cfg(not(target_family = "wasm"))]
+        Ok(value)
+    }
+
+    /// The iterator a generator function returns, over its parameters.
+    #[inline(never)]
+    fn generator(f: &Function, env: &Env) -> Fallible<Value> {
+        let depth = env[0].values_depth(f.name.span)?;
+        let source =
+            crate::value::Source::Generator(f.name.text.clone(), Arc::new(env[0].to_map()));
+        Ok(Value::Iterator(source.pipeline(), depth))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[cold]
+    #[inline(never)]
+    fn invoke_extern(&mut self, f: &Function, args: &[Value]) -> Fallible<Value> {
+        let signature = &self.globals.functions[&f.name.text];
+        crate::host::outcome(self.policy.call_c(signature, args), f.name.span)
+    }
+
+    /// A call under `shiki profile`: its time and allocations are added to
+    /// the function's row when it returns a value.
+    #[cfg(not(target_family = "wasm"))]
+    #[cold]
+    #[inline(never)]
+    fn invoke_profiled(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
+        let start = self
+            .control
+            .profile
+            .as_ref()
+            .map(|stats| (std::time::Instant::now(), (stats.totals)()));
+        let value = self.run_body(f, args)?;
         if let (Some((start, (prev_count, prev_bytes))), Some(stats)) =
             (start, &self.control.profile)
         {
@@ -1787,6 +1826,30 @@ impl Vm<'_> {
         env: &mut Env,
         repl: bool,
     ) -> Eval {
+        if stmts.iter().any(|stmt| deferred(stmt).is_some()) {
+            return self.deferring_region(stmts, tail, env, repl);
+        }
+        let base = env.len();
+        let result = (|| {
+            for stmt in stmts {
+                self.statement(stmt, env)?;
+            }
+            tail.map_or(Ok(UNIT), |t| self.expr(t, env))
+        })();
+        env.truncate(base);
+        result
+    }
+
+    /// A region with `defer` cleanups, kept out of line so that blocks
+    /// without one (nearly every function body) need a small frame (#225).
+    #[inline(never)]
+    fn deferring_region(
+        &mut self,
+        stmts: &[Statement],
+        tail: Option<&Expr>,
+        env: &mut Env,
+        repl: bool,
+    ) -> Eval {
         let base = env.len();
         let mut stack = Vec::new();
         let mut result = (|| {
@@ -1846,141 +1909,167 @@ impl Vm<'_> {
                     env.last_mut().unwrap().insert(name.text.clone(), v);
                 }
             }
-            // In-place updates skip evaluating the right-hand side as one
-            // expression, so line coverage takes the general path.
-            Statement::Assign(name, path, op, value)
-                if op == "="
-                    && path.is_empty()
-                    && !self.records_coverage()
-                    && self.mutate_in_place(name, value, env)? => {}
-            // `s += t` appends to a uniquely owned string (ADR 0127).
-            Statement::Assign(name, path, op, value)
-                if op == "+="
-                    && path.is_empty()
-                    && self.globals.assignment_op(name, op) == "+="
-                    && matches!(lookup(env, name), Value::Lit(Literal::String(_)))
-                    && !self.records_coverage()
-                    && cannot_assign(value) =>
-            {
-                let rhs = self.expr(value, env)?;
-                if self.fuel.is_some()
-                    && let (Value::Lit(Literal::String(lhs)), Value::Lit(Literal::String(added))) =
-                        (lookup(env, name), &rhs)
-                    && lhs.len().saturating_add(added.len()) > INVARIANT_STRING_LIMIT
-                {
-                    return Err(Diagnostic::new(
-                        "SHK-R009",
-                        value.span,
-                        "compile-time invariant check exceeded allocation limit",
-                    )
-                    .into());
-                }
-                if matches!(rhs, Value::Lit(Literal::String(_))) {
-                    lookup(env, name).string_append_in_place(rhs);
-                } else {
-                    let old = lookup(env, name).clone();
-                    let new = crate::standard::exact::binary(old, "+", rhs, name.span)?;
-                    *lookup(env, name) = new;
-                }
-            }
-            Statement::Assign(name, path, op, value)
-                if op == "="
-                    && !path.is_empty()
-                    && !self.records_coverage()
-                    && self.mutate_place(name, path, value, env)? => {}
-            Statement::Assign(name, path, op, value) if let Some(index) = Place::element(path) => {
-                let op = self.globals.assignment_op(name, op);
-                let index = if let Some(i) = index {
-                    Some((self.expr(i, env)?, i.span))
-                } else {
-                    None
-                };
-                // A plain `=` never reads the old value; cloning it would keep a
-                // second reference alive and force copy-on-write in the RHS.
-                let old = if op == "=" {
-                    if let Some((ref i, span)) = index {
-                        // Validate bounds before evaluating RHS without cloning the old element.
-                        lookup(env, name).check_index(i, span)?;
-                    }
-                    None
-                } else {
-                    let slot = lookup(env, name);
-                    Some(if let Some((ref i, span)) = index {
-                        slot.index(i, span)?
-                    } else {
-                        slot.clone()
-                    })
-                };
-                let rhs = self.expr(value, env)?;
-                let new = match old {
-                    Some(old) if op != "=" => {
-                        crate::standard::exact::binary(old, &op[..1], rhs, name.span)?
-                    }
-                    _ => rhs,
-                };
-                let slot = lookup(env, name);
-                if let Some((i, span)) = index {
-                    slot.replace_index(i, new, span)?;
-                } else {
-                    *slot = new;
-                }
-            }
             Statement::Assign(name, path, op, value) => {
-                let op = self.globals.assignment_op(name, op);
-                let mut steps = Vec::with_capacity(path.len());
-                for place in path {
-                    match place {
-                        Place::Field(field) => steps.push(Step::Field(&field.text)),
-                        Place::Index(i) => {
-                            steps.push(Step::from_index(self.expr(i, env)?, i.span));
-                            lookup(env, name).check_place(&steps)?;
-                        }
-                    }
-                }
-                let old = if op == "=" {
-                    None
-                } else {
-                    Some(lookup(env, name).read_place(&steps)?)
-                };
-                let rhs = self.expr(value, env)?;
-                let new = match old {
-                    Some(old) => crate::standard::exact::binary(old, &op[..1], rhs, name.span)?,
-                    None => rhs,
-                };
-                lookup(env, name).assign_place(&steps, new, name.span)?;
+                return self.assign(name, path, op, value, env);
             }
-            Statement::Assert(test) if self.globals.ghost_clause(test) => {}
-            // Keep both operands of a comparison to show them on failure.
-            Statement::Assert(
-                test @ Expr {
-                    kind: ExprKind::Binary(op, l, r),
-                    span,
-                },
-            ) if crate::value::is_comparison(op)
-                && !self
-                    .globals
-                    .rewrites
-                    .contains_key(&(std::ptr::from_ref(test) as usize)) =>
-            {
-                #[cfg(not(target_family = "wasm"))]
-                self.visit(test, env)?;
-                #[cfg(target_family = "wasm")]
-                crate::portable::check(test.span)?;
-                let left = self.expr(l, env)?;
-                let right = self.expr(r, env)?;
-                if !crate::standard::exact::compare(&left, op, &right, *span)? {
-                    let message = crate::value::assertion_failed(op, &left, &right);
-                    return Err(Diagnostic::new("SHK-R003", *span, message).into());
-                }
-            }
-            Statement::Assert(test) => {
-                if !self.expr(test, env)?.truth() {
-                    return Err(Diagnostic::new("SHK-R003", test.span, "assertion failed").into());
-                }
-            }
+            Statement::Assert(test) => return self.assertion(test, env),
             Statement::Discard(e) => {
                 self.expr(e, env)?;
             }
+        }
+        Ok(())
+    }
+
+    /// `x = v`, `s += t` and the projected assignments, out of line from
+    /// `statement`, whose frame every `let` pays for (#225).
+    #[inline(never)]
+    fn assign(
+        &mut self,
+        name: &Name,
+        path: &[Place],
+        op: &str,
+        value: &Expr,
+        env: &mut Env,
+    ) -> Result<(), Exit> {
+        // In-place updates skip evaluating the right-hand side as one
+        // expression, so line coverage takes the general path.
+        if op == "="
+            && path.is_empty()
+            && !self.records_coverage()
+            && self.mutate_in_place(name, value, env)?
+        {
+            return Ok(());
+        }
+        // `s += t` appends to a uniquely owned string (ADR 0127).
+        if op == "+="
+            && path.is_empty()
+            && self.globals.assignment_op(name, op) == "+="
+            && matches!(lookup(env, name), Value::Lit(Literal::String(_)))
+            && !self.records_coverage()
+            && cannot_assign(value)
+        {
+            let rhs = self.expr(value, env)?;
+            if self.fuel.is_some()
+                && let (Value::Lit(Literal::String(lhs)), Value::Lit(Literal::String(added))) =
+                    (lookup(env, name), &rhs)
+                && lhs.len().saturating_add(added.len()) > INVARIANT_STRING_LIMIT
+            {
+                return Err(Diagnostic::new(
+                    "SHK-R009",
+                    value.span,
+                    "compile-time invariant check exceeded allocation limit",
+                )
+                .into());
+            }
+            if matches!(rhs, Value::Lit(Literal::String(_))) {
+                lookup(env, name).string_append_in_place(rhs);
+            } else {
+                let old = lookup(env, name).clone();
+                let new = crate::standard::exact::binary(old, "+", rhs, name.span)?;
+                *lookup(env, name) = new;
+            }
+            return Ok(());
+        }
+        if op == "="
+            && !path.is_empty()
+            && !self.records_coverage()
+            && self.mutate_place(name, path, value, env)?
+        {
+            return Ok(());
+        }
+        if let Some(index) = Place::element(path) {
+            let op = self.globals.assignment_op(name, op);
+            let index = if let Some(i) = index {
+                Some((self.expr(i, env)?, i.span))
+            } else {
+                None
+            };
+            // A plain `=` never reads the old value; cloning it would keep a
+            // second reference alive and force copy-on-write in the RHS.
+            let old = if op == "=" {
+                if let Some((ref i, span)) = index {
+                    // Validate bounds before evaluating RHS without cloning the old element.
+                    lookup(env, name).check_index(i, span)?;
+                }
+                None
+            } else {
+                let slot = lookup(env, name);
+                Some(if let Some((ref i, span)) = index {
+                    slot.index(i, span)?
+                } else {
+                    slot.clone()
+                })
+            };
+            let rhs = self.expr(value, env)?;
+            let new = match old {
+                Some(old) if op != "=" => {
+                    crate::standard::exact::binary(old, &op[..1], rhs, name.span)?
+                }
+                _ => rhs,
+            };
+            let slot = lookup(env, name);
+            if let Some((i, span)) = index {
+                slot.replace_index(i, new, span)?;
+            } else {
+                *slot = new;
+            }
+            return Ok(());
+        }
+        let op = self.globals.assignment_op(name, op);
+        let mut steps = Vec::with_capacity(path.len());
+        for place in path {
+            match place {
+                Place::Field(field) => steps.push(Step::Field(&field.text)),
+                Place::Index(i) => {
+                    steps.push(Step::from_index(self.expr(i, env)?, i.span));
+                    lookup(env, name).check_place(&steps)?;
+                }
+            }
+        }
+        let old = if op == "=" {
+            None
+        } else {
+            Some(lookup(env, name).read_place(&steps)?)
+        };
+        let rhs = self.expr(value, env)?;
+        let new = match old {
+            Some(old) => crate::standard::exact::binary(old, &op[..1], rhs, name.span)?,
+            None => rhs,
+        };
+        lookup(env, name).assign_place(&steps, new, name.span)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn assertion(&mut self, test: &Expr, env: &mut Env) -> Result<(), Exit> {
+        if self.globals.ghost_clause(test) {
+            return Ok(());
+        }
+        // Keep both operands of a comparison to show them on failure.
+        if let Expr {
+            kind: ExprKind::Binary(op, l, r),
+            span,
+        } = test
+            && crate::value::is_comparison(op)
+            && !self
+                .globals
+                .rewrites
+                .contains_key(&(std::ptr::from_ref(test) as usize))
+        {
+            #[cfg(not(target_family = "wasm"))]
+            self.visit(test, env)?;
+            #[cfg(target_family = "wasm")]
+            crate::portable::check(test.span)?;
+            let left = self.expr(l, env)?;
+            let right = self.expr(r, env)?;
+            if !crate::standard::exact::compare(&left, op, &right, *span)? {
+                let message = crate::value::assertion_failed(op, &left, &right);
+                return Err(Diagnostic::new("SHK-R003", *span, message).into());
+            }
+            return Ok(());
+        }
+        if !self.expr(test, env)?.truth() {
+            return Err(Diagnostic::new("SHK-R003", test.span, "assertion failed").into());
         }
         Ok(())
     }
@@ -2400,9 +2489,27 @@ impl Vm<'_> {
         if !self.globals.operations.is_empty() && self.globals.operations.contains_key(&n.text) {
             return self.perform(&n.text, args, span);
         }
-        if !self.globals.codecs.is_empty()
-            && let Some(schema) = self.globals.codecs.get(&n.span)
+        if !self.globals.codecs.is_empty() && self.globals.codecs.contains_key(&n.span) {
+            return self.call_codec(n, args, span);
+        }
+        // A program function with a plain name: every arm below would call
+        // it too, after comparing the name with each builtin (#225).
+        if !n.text.contains('.')
+            && !n.text.starts_with('@')
+            && let Some(sig) = self.globals.functions.get(&n.text)
         {
+            return Ok(self.invoke_at(sig.function, args, span)?);
+        }
+        self.call_builtin(n, args, span)
+    }
+
+    /// A conversion of a data shape (ADR 0204), out of `call`'s frame.
+    #[inline(never)]
+    fn call_codec(&mut self, n: &Name, args: Vec<Value>, span: Span) -> Eval {
+        {
+            let Some(schema) = self.globals.codecs.get(&n.span) else {
+                unreachable!("checked data shape")
+            };
             let globals = self.globals;
             let (schema, args) = match schema {
                 // A generic conversion: its last argument names the type
@@ -2427,16 +2534,14 @@ impl Vm<'_> {
             if crate::standard::is_format(&n.text) {
                 return crate::standard::convert(self, schema, &n.text, &args[0], span);
             }
-            return schema.run_args(self, &n.text, args, span);
+            schema.run_args(self, &n.text, args, span)
         }
-        // A program function with a plain name: every arm below would call
-        // it too, after comparing the name with each builtin (#225).
-        if !n.text.contains('.')
-            && !n.text.starts_with('@')
-            && let Some(sig) = self.globals.functions.get(&n.text)
-        {
-            return Ok(self.invoke_at(sig.function, args, span)?);
-        }
+    }
+
+    /// A call of a builtin, a standard function or a variant constructor,
+    /// out of `call`'s frame (#225).
+    #[inline(never)]
+    fn call_builtin(&mut self, n: &Name, args: Vec<Value>, span: Span) -> Eval {
         if self.fuel.is_some()
             && let Some(member) = n.text.strip_prefix("Random.")
             && !member.starts_with("next_")
@@ -2580,331 +2685,57 @@ impl Vm<'_> {
                 numeric::Outcome::Return(site, locals) => self.returned(expr, site, locals, env),
             };
         }
-        Ok(match &expr.kind {
-            Construct(ty, v, csv) => {
-                crate::science::construct(ty.clone(), self.expr(v, env)?, *csv, span)?
-            }
+        // Each arm hands back its own `Eval`, so no arm's result needs a
+        // slot of its own in this frame, which every level of a recursion
+        // pays for (#225).
+        match &expr.kind {
+            Construct(ty, v, csv) => self.construct_expr(ty, v, *csv, span, env),
             // Ghost: only the verifier reads a quantifier (ADR 0073).
-            Quantifier(..) => Value::Lit(Literal::Bool(true)),
-            Lit(l) => Value::Lit(self.globals.literal(l, span)),
+            Quantifier(..) => Ok(Value::Lit(Literal::Bool(true))),
+            Lit(l) => Ok(Value::Lit(self.globals.literal(l, span))),
             Var(n) => {
                 if self.moves(n)
                     && let Some(v) = take(env, n)
                 {
-                    v
+                    Ok(v)
                 } else if let Some(v) = env.iter().rev().find_map(|s| s.get(&n.text)) {
-                    v.clone()
+                    Ok(v.clone())
                 } else if let Some(tag) = self.globals.constructors.get(&n.span) {
-                    if self.globals.variant_ctor_values.contains(&n.span) {
+                    Ok(if self.globals.variant_ctor_values.contains(&n.span) {
                         Value::NamedFn(format!("@ctor:{tag}"))
                     } else {
                         Value::Variant(tag.clone(), crate::value::no_fields(), 1)
-                    }
+                    })
                 } else {
-                    self.global(n, span)?
+                    Ok(self.global(n, span)?)
                 }
             }
-            Array(items) if self.globals.constant_arrays.contains(&span) => {
-                self.constant_array(items, span, env)?
-            }
-            Array(items) => {
-                let values = items
-                    .iter()
-                    .map(|e| self.expr(e, env))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Value::array(values, span)?
-            }
-            Index(base, i) => {
-                #[cfg(not(target_family = "wasm"))]
-                let no_dbg = self.control.debugger.is_none();
-                #[cfg(target_family = "wasm")]
-                let no_dbg = true;
-                if no_dbg
-                    && let Var(n) = &base.kind
-                    && cannot_assign(i)
-                {
-                    // The index cannot rebind the name, so the container is
-                    // looked up once, after it.
-                    let idx = self.expr(i, env)?;
-                    if self.moves(n)
-                        && let Some(container) = take(env, n)
-                    {
-                        container.into_index(&idx, i.span)?
-                    } else if let Some(container) = env.iter().rev().find_map(|s| s.get(&n.text)) {
-                        container.index(&idx, i.span)?
-                    } else {
-                        self.expr(base, env)?.into_index(&idx, i.span)?
-                    }
-                } else {
-                    let container = self.expr(base, env)?;
-                    let idx = self.expr(i, env)?;
-                    container.into_index(&idx, i.span)?
-                }
-            }
-            Method(base, name, args) => {
-                #[cfg(not(target_family = "wasm"))]
-                let no_dbg = self.control.debugger.is_none();
-                #[cfg(target_family = "wasm")]
-                let no_dbg = true;
-                if no_dbg
-                    && !name.text.starts_with('@')
-                    && !crate::hooks::qualified(&name.text)
-                    && let Var(v) = &base.kind
-                    && args.iter().all(cannot_assign)
-                    && matches!(
-                        env.iter().rev().find_map(|s| s.get(&v.text)),
-                        Some(Value::Lit(Literal::String(_)))
-                    )
-                {
-                    let run_str = |env: &Env, eval_args: &[Value]| -> Eval {
-                        let Some(Value::Lit(Literal::String(s))) =
-                            env.iter().rev().find_map(|s| s.get(&v.text))
-                        else {
-                            unreachable!()
-                        };
-                        Ok(crate::operations::string_method(
-                            s, &name.text, eval_args, span,
-                        )?)
-                    };
-                    match args.as_slice() {
-                        [] => run_str(env, &[])?,
-                        [a0] => {
-                            let v0 = self.expr(a0, env)?;
-                            run_str(env, &[v0])?
-                        }
-                        [a0, a1] => {
-                            let v0 = self.expr(a0, env)?;
-                            let v1 = self.expr(a1, env)?;
-                            run_str(env, &[v0, v1])?
-                        }
-                        [a0, a1, a2] => {
-                            let v0 = self.expr(a0, env)?;
-                            let v1 = self.expr(a1, env)?;
-                            let v2 = self.expr(a2, env)?;
-                            run_str(env, &[v0, v1, v2])?
-                        }
-                        _ => {
-                            let eval_args = args
-                                .iter()
-                                .map(|arg| self.expr(arg, env))
-                                .collect::<Result<Vec<_>, _>>()?;
-                            run_str(env, &eval_args)?
-                        }
-                    }
-                } else if let Var(v) = &base.kind
-                    && self.moves(v)
-                    && crate::uniqueness::late_receiver(base, args)
-                {
-                    // The receiver's last use follows the arguments (ADR 0105).
-                    match args.as_slice() {
-                        [] => {
-                            let receiver = self.expr(base, env)?;
-                            self.method_slice(receiver, name, &mut [], span)?
-                        }
-                        [a0] => {
-                            let mut eval_args = [self.expr(a0, env)?];
-                            let receiver = self.expr(base, env)?;
-                            self.method_slice(receiver, name, &mut eval_args, span)?
-                        }
-                        [a0, a1] => {
-                            let mut eval_args = [self.expr(a0, env)?, self.expr(a1, env)?];
-                            let receiver = self.expr(base, env)?;
-                            self.method_slice(receiver, name, &mut eval_args, span)?
-                        }
-                        [a0, a1, a2] => {
-                            let mut eval_args = [
-                                self.expr(a0, env)?,
-                                self.expr(a1, env)?,
-                                self.expr(a2, env)?,
-                            ];
-                            let receiver = self.expr(base, env)?;
-                            self.method_slice(receiver, name, &mut eval_args, span)?
-                        }
-                        _ => {
-                            let args = args
-                                .iter()
-                                .map(|arg| self.expr(arg, env))
-                                .collect::<Result<Vec<_>, _>>()?;
-                            let receiver = self.expr(base, env)?;
-                            self.method(receiver, name, args, span)?
-                        }
-                    }
-                } else {
-                    let receiver = self.expr(base, env)?;
-                    match args.as_slice() {
-                        [] => self.method_slice(receiver, name, &mut [], span)?,
-                        [a0] => {
-                            let mut eval_args = [self.expr(a0, env)?];
-                            self.method_slice(receiver, name, &mut eval_args, span)?
-                        }
-                        [a0, a1] => {
-                            let mut eval_args = [self.expr(a0, env)?, self.expr(a1, env)?];
-                            self.method_slice(receiver, name, &mut eval_args, span)?
-                        }
-                        [a0, a1, a2] => {
-                            let mut eval_args = [
-                                self.expr(a0, env)?,
-                                self.expr(a1, env)?,
-                                self.expr(a2, env)?,
-                            ];
-                            self.method_slice(receiver, name, &mut eval_args, span)?
-                        }
-                        _ => {
-                            let args = args
-                                .iter()
-                                .map(|arg| self.expr(arg, env))
-                                .collect::<Result<Vec<_>, _>>()?;
-                            self.method(receiver, name, args, span)?
-                        }
-                    }
-                }
-            }
-            Closure(c) => {
-                let mut captured = Scope::new();
-                for name in self.captures.get(&span).into_iter().flatten() {
-                    let v = env
-                        .iter()
-                        .rev()
-                        .find_map(|scope| scope.get(name))
-                        .expect("resolved capture");
-                    captured.insert(name.clone(), v.clone());
-                }
-                let depth = Value::depth(captured.values(), span)?;
-                Value::Closure(c.clone(), captured.into(), depth)
-            }
-            Apply(f, args) => {
-                let fun = self.expr(f, env)?;
-                let args = args
-                    .iter()
-                    .map(|arg| self.expr(arg, env))
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.apply(&fun, args, span)?
-            }
+            Array(items) => self.array_expr(items, span, env),
+            Index(base, i) => self.index_expr(base, i, env),
+            Method(base, name, args) => self.method_expr(base, name, args, span, env),
+            Closure(c) => self.closure_expr(c, span, env),
+            Apply(f, args) => self.apply_expr(f, args, span, env),
             // A lemma call is a proof step, never run (ADR 0089).
-            Call(..) if self.globals.erased_call(expr) => UNIT,
-            Call(n, args) => {
-                let local = env
-                    .iter()
-                    .rev()
-                    .find_map(|scope| scope.get(&n.text))
-                    .cloned();
-                // A moved variable argument is read after the others
-                // (ADR 0240).
-                let late = self.late_arguments(span, args);
-                let args =
-                    crate::uniqueness::evaluate_arguments(args, late, |arg| self.expr(arg, env))?;
-                self.call(n, local, args, span)?
-            }
+            Call(..) if self.globals.erased_call(expr) => Ok(UNIT),
+            Call(n, args) => self.call_expr(n, args, span, env),
             Struct(name, fields) | Validated(name, fields) => {
-                if let Some(slots) = self.globals.enum_map_slots.get(&name.span) {
-                    let layout = self.globals.enum_layouts[&name.span].clone();
-                    let mut values = vec![UNIT; layout.variants.len()];
-                    for ((_, e), &slot) in fields.iter().zip(slots) {
-                        values[slot] = self.expr(e, env)?;
-                    }
-                    Value::enum_map(layout, values, span)?
-                } else if let Some(layout) = self.globals.record_layouts.get(&name.span)
-                    && layout.slots.len() == fields.len()
-                {
-                    let mut values = vec![UNIT; layout.slots.len()];
-                    for ((_, e), &slot) in fields.iter().zip(&layout.slots) {
-                        values[slot] = self.expr(e, env)?;
-                    }
-                    let value = Value::record_from(layout, values, span)?;
-                    if matches!(expr.kind, Struct(..)) && self.globals.guarded(&name.text) {
-                        self.checked_record(value, span)?
-                    } else {
-                        value
-                    }
-                } else {
-                    let mut values = BTreeMap::new();
-                    for (n, e) in fields {
-                        values.insert(n.text.clone(), self.expr(e, env)?);
-                    }
-                    let value = Value::record(&name.text, values, span)?;
-                    if matches!(expr.kind, Struct(..)) && self.globals.guarded(&name.text) {
-                        self.checked_record(value, span)?
-                    } else {
-                        value
-                    }
-                }
+                self.struct_expr(matches!(expr.kind, Struct(..)), name, fields, span, env)
             }
             DefaultStruct(..) => unreachable!("elaborated by checker"),
-            Update(_, fields, base) => {
-                let mut values = Vec::with_capacity(fields.len());
-                for (n, e) in fields {
-                    values.push((n.text.as_str(), self.expr(e, env)?));
-                }
-                let value = self.expr(base, env)?.update_record(values, span)?;
-                self.checked_update(value, span)?
-            }
-            Field(base, n) => {
-                #[cfg(not(target_family = "wasm"))]
-                let no_dbg = self.control.debugger.is_none();
-                #[cfg(target_family = "wasm")]
-                let no_dbg = true;
-                if no_dbg
-                    && let Var(v) = &base.kind
-                    && self.moves(v)
-                    && let Some(val) = take(env, v)
-                {
-                    val.into_field(&n.text)
-                } else if no_dbg
-                    && let Var(v) = &base.kind
-                    && self.field_moves(v)
-                    && let Some(val) = env
-                        .iter_mut()
-                        .rev()
-                        .find(|s| s.get(&v.text).is_some())
-                        .and_then(|s| s.get_mut(&v.text))
-                {
-                    // The field's last use; the binding is used again (ADR 0228).
-                    val.take_field(&n.text)
-                } else if no_dbg
-                    && let Var(v) = &base.kind
-                    && let Some(val) = env.iter().rev().find_map(|s| s.get(&v.text))
-                {
-                    val.field(&n.text)
-                } else {
-                    self.expr(base, env)?.into_field(&n.text)
-                }
-            }
+            Update(_, fields, base) => self.update_expr(fields, base, span, env),
+            Field(base, n) => self.field_expr(base, n, env),
             #[cfg(not(target_family = "wasm"))]
-            Unary(op, v) if op == "await" => self.await_task(v, env)?,
-            Unary(op, v) => self.expr(v, env)?.unary(op, span)?,
-            Binary(op, l, r) => {
-                let left = self.expr(l, env)?;
-                match op.as_str() {
-                    "&&" if !left.truth() => left,
-                    "||" if left.truth() => left,
-                    "&&" | "||" => self.expr(r, env)?,
-                    _ => {
-                        let right = self.expr(r, env)?;
-                        if self.fuel.is_some()
-                            && op == "+"
-                            && let (Value::Lit(Literal::String(a)), Value::Lit(Literal::String(b))) =
-                                (&left, &right)
-                            && a.len().saturating_add(b.len()) > INVARIANT_STRING_LIMIT
-                        {
-                            return Err(Diagnostic::new(
-                                "SHK-R009",
-                                span,
-                                "compile-time invariant check exceeded allocation limit",
-                            )
-                            .into());
-                        }
-                        crate::standard::exact::binary(left, op, right, span)?
-                    }
-                }
-            }
-            Block(stmts, tail) => self.block(stmts, tail.as_deref(), env)?,
+            Unary(op, v) if op == "await" => self.await_task(v, env),
+            Unary(op, v) => self.unary_expr(op, v, span, env),
+            Binary(op, l, r) => self.binary_expr(op, l, r, span, env),
+            Block(stmts, tail) => self.block(stmts, tail.as_deref(), env),
             If(cond, yes, no) => {
                 if self.expr(cond, env)?.truth() {
-                    self.expr(yes, env)?
+                    self.expr(yes, env)
                 } else if let Some(no) = no {
-                    self.expr(no, env)?
+                    self.expr(no, env)
                 } else {
-                    UNIT
+                    Ok(UNIT)
                 }
             }
             Break(label, v) => {
@@ -2913,130 +2744,525 @@ impl Vm<'_> {
                 } else {
                     UNIT
                 };
-                return Err(Exit::Break(label.as_ref().map(|l| l.text.clone()), result));
+                Err(Exit::Break(label.as_ref().map(|l| l.text.clone()), result))
             }
-            Continue(label) => return Err(Exit::Continue(label.as_ref().map(|l| l.text.clone()))),
-            For(pattern, items, spec, body) => {
-                let outer = env.len();
-                let mut prev = None;
-                let (pipeline, _) = self.expr(items, env)?.pipeline();
-                let simple_bind = match &pattern.kind {
-                    PatKind::Bind(n) => Some(n.text.as_str()),
-                    _ => None,
-                };
-                let mut reusable = ScopeFrame::new();
-                if let Some(name) = simple_bind {
-                    reusable.insert(name.to_owned(), UNIT);
-                }
-                self.traverse(&pipeline, span, |vm, item| {
-                    if let Some(name) = simple_bind {
-                        if let Some(slot) = reusable.get_mut(name) {
-                            *slot = item;
-                        } else {
-                            reusable.insert(name.to_owned(), item);
-                        }
-                    } else {
-                        reusable.clear();
-                        let matched = matches_pattern(pattern, &item, &mut reusable);
-                        debug_assert!(matched, "checked irrefutable pattern");
-                        drop(item);
-                    }
-                    env.push(std::mem::replace(&mut reusable, ScopeFrame::new()));
-                    vm.contract(&spec.invariants, env, "invariant")?;
-                    if let Some(m) = &spec.decreases {
-                        prev = Some(vm.measure(m, env, prev)?);
-                    }
-                    let result = vm.expr(body, env);
-                    env.truncate(outer + 1);
-                    reusable = env.pop().unwrap();
-                    match result {
-                        Ok(_) => Ok(false),
-                        Err(Exit::Continue(l)) if own_exit(&l, spec.label.as_ref()) => Ok(false),
-                        Err(Exit::Break(l, _)) if own_exit(&l, spec.label.as_ref()) => Ok(true),
-                        Err(exit) => Err(exit),
-                    }
-                })?;
-                UNIT
-            }
-            While(cond, spec, body) => {
-                self.contract(&spec.invariants, env, "invariant")?;
-                while self.expr(cond, env)?.truth() {
-                    let before = if let Some(m) = &spec.decreases {
-                        Some(self.measure(m, env, None)?)
-                    } else {
-                        None
-                    };
-                    let outer = env.len();
-                    let result = self.expr(body, env);
-                    env.truncate(outer);
-                    match result {
-                        Ok(_) => {}
-                        Err(Exit::Continue(l)) if own_exit(&l, spec.label.as_ref()) => {}
-                        Err(Exit::Break(l, v)) if own_exit(&l, spec.label.as_ref()) => {
-                            return Ok(v);
-                        }
-                        Err(exit) => return Err(exit),
-                    }
-                    self.contract(&spec.invariants, env, "invariant")?;
-                    if let Some(m) = &spec.decreases {
-                        self.measure(m, env, before)?;
-                    }
-                }
-                UNIT
-            }
-            Match(value, arms) => {
-                let v = self.expr(value, env)?;
-                let mut bindings = ScopeFrame::new();
-                let mut chosen = None;
-                for arm in arms {
-                    bindings.clear();
-                    if !matches_pattern(&arm.pattern, &v, &mut bindings) {
-                        continue;
-                    }
-                    let pushed = !bindings.is_empty();
-                    if pushed {
-                        env.push(std::mem::replace(&mut bindings, ScopeFrame::new()));
-                    }
-                    if let Some(guard) = &arm.guard
-                        && !self.expr(guard, env)?.truth()
-                    {
-                        if pushed {
-                            bindings = env.pop().unwrap();
-                        }
-                        continue;
-                    }
-                    chosen = Some((arm, pushed));
-                    break;
-                }
-                let (arm, pushed) = chosen.expect("checked exhaustive match");
-                // The bindings hold their own references: release the
-                // scrutinee so that a bound payload can be updated in place.
-                drop(v);
-                let result = self.expr(&arm.body, env);
-                if pushed {
-                    env.pop();
-                }
-                return result;
-            }
-            Try(value) => {
-                let v = self.expr(value, env)?;
-                let Value::Variant(name, fields, _) = &v else {
-                    unreachable!("checked '?'")
-                };
-                if matches!(name.as_str(), "None" | "Err") {
-                    return Err(Exit::Return(v));
-                }
-                fields[0].clone()
-            }
+            Continue(label) => Err(Exit::Continue(label.as_ref().map(|l| l.text.clone()))),
+            For(pattern, items, spec, body) => self.for_expr(pattern, items, spec, body, span, env),
+            While(cond, spec, body) => self.while_expr(cond, spec, body, env),
+            Match(value, arms) => self.match_expr(value, arms, env),
+            Try(value) => self.try_expr(value, env),
             Return(v) => {
                 let result = if let Some(v) = v {
                     self.expr(v, env)?
                 } else {
                     UNIT
                 };
-                return Err(Exit::Return(result));
+                Err(Exit::Return(result))
+            }
+        }
+    }
+}
+
+/// The arms of `Vm::eval` that hold the most locals, each in a frame of its
+/// own: every level of a recursion passes through `eval`, so its frame is
+/// kept small (#225).
+impl Vm<'_> {
+    #[inline(never)]
+    fn unary_expr(&mut self, op: &str, v: &Expr, span: Span, env: &mut Env) -> Eval {
+        Ok(self.expr(v, env)?.unary(op, span)?)
+    }
+
+    #[inline(never)]
+    fn try_expr(&mut self, value: &Expr, env: &mut Env) -> Eval {
+        let v = self.expr(value, env)?;
+        let Value::Variant(name, fields, _) = &v else {
+            unreachable!("checked '?'")
+        };
+        if matches!(name.as_str(), "None" | "Err") {
+            return Err(Exit::Return(v));
+        }
+        Ok(fields[0].clone())
+    }
+
+    #[inline(never)]
+    fn construct_expr(
+        &mut self,
+        ty: &Numeric,
+        v: &Expr,
+        csv: bool,
+        span: Span,
+        env: &mut Env,
+    ) -> Eval {
+        let value = self.expr(v, env)?;
+        Ok(crate::science::construct(ty.clone(), value, csv, span)?)
+    }
+
+    #[inline(never)]
+    fn array_expr(&mut self, items: &[Expr], span: Span, env: &mut Env) -> Eval {
+        if self.globals.constant_arrays.contains(&span) {
+            return self.constant_array(items, span, env);
+        }
+        let values = items
+            .iter()
+            .map(|e| self.expr(e, env))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Value::array(values, span)?)
+    }
+
+    #[inline(never)]
+    fn index_expr(&mut self, base: &Expr, i: &Expr, env: &mut Env) -> Eval {
+        use ExprKind::Var;
+        Ok({
+            #[cfg(not(target_family = "wasm"))]
+            let no_dbg = self.control.debugger.is_none();
+            #[cfg(target_family = "wasm")]
+            let no_dbg = true;
+            if no_dbg
+                && let Var(n) = &base.kind
+                && cannot_assign(i)
+            {
+                // The index cannot rebind the name, so the container is
+                // looked up once, after it.
+                let idx = self.expr(i, env)?;
+                if self.moves(n)
+                    && let Some(container) = take(env, n)
+                {
+                    container.into_index(&idx, i.span)?
+                } else if let Some(container) = env.iter().rev().find_map(|s| s.get(&n.text)) {
+                    container.index(&idx, i.span)?
+                } else {
+                    self.expr(base, env)?.into_index(&idx, i.span)?
+                }
+            } else {
+                let container = self.expr(base, env)?;
+                let idx = self.expr(i, env)?;
+                container.into_index(&idx, i.span)?
             }
         })
+    }
+
+    #[inline(never)]
+    fn method_expr(
+        &mut self,
+        base: &Expr,
+        name: &Name,
+        args: &[Expr],
+        span: Span,
+        env: &mut Env,
+    ) -> Eval {
+        use ExprKind::Var;
+        Ok({
+            #[cfg(not(target_family = "wasm"))]
+            let no_dbg = self.control.debugger.is_none();
+            #[cfg(target_family = "wasm")]
+            let no_dbg = true;
+            if no_dbg
+                && !name.text.starts_with('@')
+                && !crate::hooks::qualified(&name.text)
+                && let Var(v) = &base.kind
+                && args.iter().all(cannot_assign)
+                && matches!(
+                    env.iter().rev().find_map(|s| s.get(&v.text)),
+                    Some(Value::Lit(Literal::String(_)))
+                )
+            {
+                let run_str = |env: &Env, eval_args: &[Value]| -> Eval {
+                    let Some(Value::Lit(Literal::String(s))) =
+                        env.iter().rev().find_map(|s| s.get(&v.text))
+                    else {
+                        unreachable!()
+                    };
+                    Ok(crate::operations::string_method(
+                        s, &name.text, eval_args, span,
+                    )?)
+                };
+                match args {
+                    [] => run_str(env, &[])?,
+                    [a0] => {
+                        let v0 = self.expr(a0, env)?;
+                        run_str(env, &[v0])?
+                    }
+                    [a0, a1] => {
+                        let v0 = self.expr(a0, env)?;
+                        let v1 = self.expr(a1, env)?;
+                        run_str(env, &[v0, v1])?
+                    }
+                    [a0, a1, a2] => {
+                        let v0 = self.expr(a0, env)?;
+                        let v1 = self.expr(a1, env)?;
+                        let v2 = self.expr(a2, env)?;
+                        run_str(env, &[v0, v1, v2])?
+                    }
+                    _ => {
+                        let eval_args = args
+                            .iter()
+                            .map(|arg| self.expr(arg, env))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        run_str(env, &eval_args)?
+                    }
+                }
+            } else if let Var(v) = &base.kind
+                && self.moves(v)
+                && crate::uniqueness::late_receiver(base, args)
+            {
+                // The receiver's last use follows the arguments (ADR 0105).
+                match args {
+                    [] => {
+                        let receiver = self.expr(base, env)?;
+                        self.method_slice(receiver, name, &mut [], span)?
+                    }
+                    [a0] => {
+                        let mut eval_args = [self.expr(a0, env)?];
+                        let receiver = self.expr(base, env)?;
+                        self.method_slice(receiver, name, &mut eval_args, span)?
+                    }
+                    [a0, a1] => {
+                        let mut eval_args = [self.expr(a0, env)?, self.expr(a1, env)?];
+                        let receiver = self.expr(base, env)?;
+                        self.method_slice(receiver, name, &mut eval_args, span)?
+                    }
+                    [a0, a1, a2] => {
+                        let mut eval_args = [
+                            self.expr(a0, env)?,
+                            self.expr(a1, env)?,
+                            self.expr(a2, env)?,
+                        ];
+                        let receiver = self.expr(base, env)?;
+                        self.method_slice(receiver, name, &mut eval_args, span)?
+                    }
+                    _ => {
+                        let args = args
+                            .iter()
+                            .map(|arg| self.expr(arg, env))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let receiver = self.expr(base, env)?;
+                        self.method(receiver, name, args, span)?
+                    }
+                }
+            } else {
+                let receiver = self.expr(base, env)?;
+                match args {
+                    [] => self.method_slice(receiver, name, &mut [], span)?,
+                    [a0] => {
+                        let mut eval_args = [self.expr(a0, env)?];
+                        self.method_slice(receiver, name, &mut eval_args, span)?
+                    }
+                    [a0, a1] => {
+                        let mut eval_args = [self.expr(a0, env)?, self.expr(a1, env)?];
+                        self.method_slice(receiver, name, &mut eval_args, span)?
+                    }
+                    [a0, a1, a2] => {
+                        let mut eval_args = [
+                            self.expr(a0, env)?,
+                            self.expr(a1, env)?,
+                            self.expr(a2, env)?,
+                        ];
+                        self.method_slice(receiver, name, &mut eval_args, span)?
+                    }
+                    _ => {
+                        let args = args
+                            .iter()
+                            .map(|arg| self.expr(arg, env))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        self.method(receiver, name, args, span)?
+                    }
+                }
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn closure_expr(&mut self, c: &Arc<Closure>, span: Span, env: &mut Env) -> Eval {
+        Ok({
+            let mut captured = Scope::new();
+            for name in self.captures.get(&span).into_iter().flatten() {
+                let v = env
+                    .iter()
+                    .rev()
+                    .find_map(|scope| scope.get(name))
+                    .expect("resolved capture");
+                captured.insert(name.clone(), v.clone());
+            }
+            let depth = Value::depth(captured.values(), span)?;
+            Value::Closure(c.clone(), captured.into(), depth)
+        })
+    }
+
+    #[inline(never)]
+    fn apply_expr(&mut self, f: &Expr, args: &[Expr], span: Span, env: &mut Env) -> Eval {
+        Ok({
+            let fun = self.expr(f, env)?;
+            let args = args
+                .iter()
+                .map(|arg| self.expr(arg, env))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.apply(&fun, args, span)?
+        })
+    }
+
+    #[inline(never)]
+    fn call_expr(&mut self, n: &Name, args: &[Expr], span: Span, env: &mut Env) -> Eval {
+        Ok({
+            let local = env
+                .iter()
+                .rev()
+                .find_map(|scope| scope.get(&n.text))
+                .cloned();
+            // A moved variable argument is read after the others
+            // (ADR 0240).
+            let late = self.late_arguments(span, args);
+            let args =
+                crate::uniqueness::evaluate_arguments(args, late, |arg| self.expr(arg, env))?;
+            self.call(n, local, args, span)?
+        })
+    }
+
+    #[inline(never)]
+    fn struct_expr(
+        &mut self,
+        checked: bool,
+        name: &Name,
+        fields: &[(Name, Expr)],
+        span: Span,
+        env: &mut Env,
+    ) -> Eval {
+        Ok({
+            if let Some(slots) = self.globals.enum_map_slots.get(&name.span) {
+                let layout = self.globals.enum_layouts[&name.span].clone();
+                let mut values = vec![UNIT; layout.variants.len()];
+                for ((_, e), &slot) in fields.iter().zip(slots) {
+                    values[slot] = self.expr(e, env)?;
+                }
+                Value::enum_map(layout, values, span)?
+            } else if let Some(layout) = self.globals.record_layouts.get(&name.span)
+                && layout.slots.len() == fields.len()
+            {
+                let mut values = vec![UNIT; layout.slots.len()];
+                for ((_, e), &slot) in fields.iter().zip(&layout.slots) {
+                    values[slot] = self.expr(e, env)?;
+                }
+                let value = Value::record_from(layout, values, span)?;
+                if checked && self.globals.guarded(&name.text) {
+                    self.checked_record(value, span)?
+                } else {
+                    value
+                }
+            } else {
+                let mut values = BTreeMap::new();
+                for (n, e) in fields {
+                    values.insert(n.text.clone(), self.expr(e, env)?);
+                }
+                let value = Value::record(&name.text, values, span)?;
+                if checked && self.globals.guarded(&name.text) {
+                    self.checked_record(value, span)?
+                } else {
+                    value
+                }
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn update_expr(
+        &mut self,
+        fields: &[(Name, Expr)],
+        base: &Expr,
+        span: Span,
+        env: &mut Env,
+    ) -> Eval {
+        Ok({
+            let mut values = Vec::with_capacity(fields.len());
+            for (n, e) in fields {
+                values.push((n.text.as_str(), self.expr(e, env)?));
+            }
+            let value = self.expr(base, env)?.update_record(values, span)?;
+            self.checked_update(value, span)?
+        })
+    }
+
+    #[inline(never)]
+    fn field_expr(&mut self, base: &Expr, n: &Name, env: &mut Env) -> Eval {
+        use ExprKind::Var;
+        Ok({
+            #[cfg(not(target_family = "wasm"))]
+            let no_dbg = self.control.debugger.is_none();
+            #[cfg(target_family = "wasm")]
+            let no_dbg = true;
+            if no_dbg
+                && let Var(v) = &base.kind
+                && self.moves(v)
+                && let Some(val) = take(env, v)
+            {
+                val.into_field(&n.text)
+            } else if no_dbg
+                && let Var(v) = &base.kind
+                && self.field_moves(v)
+                && let Some(val) = env
+                    .iter_mut()
+                    .rev()
+                    .find(|s| s.get(&v.text).is_some())
+                    .and_then(|s| s.get_mut(&v.text))
+            {
+                // The field's last use; the binding is used again (ADR 0228).
+                val.take_field(&n.text)
+            } else if no_dbg
+                && let Var(v) = &base.kind
+                && let Some(val) = env.iter().rev().find_map(|s| s.get(&v.text))
+            {
+                val.field(&n.text)
+            } else {
+                self.expr(base, env)?.into_field(&n.text)
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn binary_expr(&mut self, op: &str, l: &Expr, r: &Expr, span: Span, env: &mut Env) -> Eval {
+        Ok({
+            let left = self.expr(l, env)?;
+            match op {
+                "&&" if !left.truth() => left,
+                "||" if left.truth() => left,
+                "&&" | "||" => self.expr(r, env)?,
+                _ => {
+                    let right = self.expr(r, env)?;
+                    if self.fuel.is_some()
+                        && op == "+"
+                        && let (Value::Lit(Literal::String(a)), Value::Lit(Literal::String(b))) =
+                            (&left, &right)
+                        && a.len().saturating_add(b.len()) > INVARIANT_STRING_LIMIT
+                    {
+                        return Err(Diagnostic::new(
+                            "SHK-R009",
+                            span,
+                            "compile-time invariant check exceeded allocation limit",
+                        )
+                        .into());
+                    }
+                    crate::standard::exact::binary(left, op, right, span)?
+                }
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn for_expr(
+        &mut self,
+        pattern: &Pattern,
+        items: &Expr,
+        spec: &LoopSpec,
+        body: &Expr,
+        span: Span,
+        env: &mut Env,
+    ) -> Eval {
+        Ok({
+            let outer = env.len();
+            let mut prev = None;
+            let (pipeline, _) = self.expr(items, env)?.pipeline();
+            let simple_bind = match &pattern.kind {
+                PatKind::Bind(n) => Some(n.text.as_str()),
+                _ => None,
+            };
+            let mut reusable = ScopeFrame::new();
+            if let Some(name) = simple_bind {
+                reusable.insert(name.to_owned(), UNIT);
+            }
+            self.traverse(&pipeline, span, |vm, item| {
+                if let Some(name) = simple_bind {
+                    if let Some(slot) = reusable.get_mut(name) {
+                        *slot = item;
+                    } else {
+                        reusable.insert(name.to_owned(), item);
+                    }
+                } else {
+                    reusable.clear();
+                    let matched = matches_pattern(pattern, &item, &mut reusable);
+                    debug_assert!(matched, "checked irrefutable pattern");
+                    drop(item);
+                }
+                env.push(std::mem::replace(&mut reusable, ScopeFrame::new()));
+                vm.contract(&spec.invariants, env, "invariant")?;
+                if let Some(m) = &spec.decreases {
+                    prev = Some(vm.measure(m, env, prev)?);
+                }
+                let result = vm.expr(body, env);
+                env.truncate(outer + 1);
+                reusable = env.pop().unwrap();
+                match result {
+                    Ok(_) => Ok(false),
+                    Err(Exit::Continue(l)) if own_exit(&l, spec.label.as_ref()) => Ok(false),
+                    Err(Exit::Break(l, _)) if own_exit(&l, spec.label.as_ref()) => Ok(true),
+                    Err(exit) => Err(exit),
+                }
+            })?;
+            UNIT
+        })
+    }
+
+    #[inline(never)]
+    fn while_expr(&mut self, cond: &Expr, spec: &LoopSpec, body: &Expr, env: &mut Env) -> Eval {
+        Ok({
+            self.contract(&spec.invariants, env, "invariant")?;
+            while self.expr(cond, env)?.truth() {
+                let before = if let Some(m) = &spec.decreases {
+                    Some(self.measure(m, env, None)?)
+                } else {
+                    None
+                };
+                let outer = env.len();
+                let result = self.expr(body, env);
+                env.truncate(outer);
+                match result {
+                    Ok(_) => {}
+                    Err(Exit::Continue(l)) if own_exit(&l, spec.label.as_ref()) => {}
+                    Err(Exit::Break(l, v)) if own_exit(&l, spec.label.as_ref()) => {
+                        return Ok(v);
+                    }
+                    Err(exit) => return Err(exit),
+                }
+                self.contract(&spec.invariants, env, "invariant")?;
+                if let Some(m) = &spec.decreases {
+                    self.measure(m, env, before)?;
+                }
+            }
+            UNIT
+        })
+    }
+
+    #[inline(never)]
+    fn match_expr(&mut self, value: &Expr, arms: &[Arm], env: &mut Env) -> Eval {
+        let v = self.expr(value, env)?;
+        let mut bindings = ScopeFrame::new();
+        let mut chosen = None;
+        for arm in arms {
+            bindings.clear();
+            if !matches_pattern(&arm.pattern, &v, &mut bindings) {
+                continue;
+            }
+            let pushed = !bindings.is_empty();
+            if pushed {
+                env.push(std::mem::replace(&mut bindings, ScopeFrame::new()));
+            }
+            if let Some(guard) = &arm.guard
+                && !self.expr(guard, env)?.truth()
+            {
+                if pushed {
+                    bindings = env.pop().unwrap();
+                }
+                continue;
+            }
+            chosen = Some((arm, pushed));
+            break;
+        }
+        let (arm, pushed) = chosen.expect("checked exhaustive match");
+        // The bindings hold their own references: release the
+        // scrutinee so that a bound payload can be updated in place.
+        drop(v);
+        let result = self.expr(&arm.body, env);
+        if pushed {
+            env.pop();
+        }
+        result
     }
 }
 
