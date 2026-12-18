@@ -97,6 +97,12 @@ shiki run compiler/main.shiki --stdin < examples/hello.shiki
 shiki run compiler/main.shiki --stdin -- core < program.core
 ```
 
+入力のダンプは `shiki build <file> --target core-ir` で作れます。このコマンドはプログラムを実行せず、Core IR に変換・検証した結果の正規ダンプを標準出力（`-o FILE` を付けるとそのファイル）へ書き出します（[ADR 0263](https://github.com/ks250206/shiki-lang/blob/main/specification/0263-executing-verified-core-ir-on-phase0-vm.md)）。Core の範囲外のプログラム、`--pipeline legacy`、`--bindings` との組み合わせは `SHK-B001` で終了し、`-o` のファイルは書きません。出力はそのまま Shiki 版の読み込みに渡せます。
+
+```sh
+shiki build app.shiki --target core-ir | shiki run compiler/main.shiki --stdin -- core
+```
+
 検査に通れば `ok` を 1 行表示します。通らなければ違反ごとに `関数 宣言 ブロック 命令 値 Span 種類` を 1 行で表示します（例: `f1 - b3 i0 v5 @2:39..82 TypeMismatch(Int, Bool)`）。無い要素は `-` です。並び順と種類は `ir::verify` と同じです。入力が dump として読めないときは `! line N: 理由` を表示します。Rust 版との一致は `cargo test -p shiki-cli --test selfhost_ir` で確かめます。このテストは共有コーパス `compiler/ir_corpus.shiki` の全例で、dump がバイト単位で一致すること、拒否の理由が一致することを確かめます。コーパスは `SHIKI_BLESS=1` を付けて同じテストを実行すると再生成されます。`shiki test compiler` はコーパスの全例を Shiki だけで検査します。
 
 ## 診断の読み方

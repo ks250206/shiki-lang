@@ -346,3 +346,47 @@ fn block_arguments_are_parallel_copies() {
     );
     assert!(exe.call(FnId(0), &[Literal::Bool(true)]).is_err());
 }
+
+/// Inner calls in argument position must not clobber the caller's live
+/// registers: `live`, `k` and the first argument's result all survive both
+/// nested calls, with no trap involved.
+#[test]
+fn nested_calls_preserve_caller_live_registers() {
+    let src = "fn f(x: Int) -> Int { let a = x + 100; let b = a + a; b }
+fn g(x: Int) -> Int { let c = x + 7; c + c }
+fn add(a: Int, b: Int) -> Int { a + b }
+fn outer(k: Int) -> Int {
+  let live = k + 1000;
+  let r = add(f(1), g(2));
+  live + r + k
+}";
+    assert_eq!(
+        agree(
+            src,
+            "add",
+            &[Literal::Int(202), Literal::Int(18)],
+            "add(f(1), g(2))"
+        ),
+        Literal::Int(220)
+    );
+    assert_eq!(
+        agree(src, "outer", &[Literal::Int(5)], "outer(5)"),
+        Literal::Int(1230)
+    );
+    // Called repeatedly, nothing leaks between frames.
+    let exe = executable(src);
+    let outer = exe.function("outer").unwrap();
+    for k in [0, 5, -7] {
+        let value = exe.call(outer, &[Literal::Int(k)]).unwrap();
+        assert_eq!(value, Literal::Int(1000 + 2 * k + 220));
+    }
+}
+
+/// A function id the program does not have is a clean error, not a panic.
+#[test]
+fn unknown_function_ids_are_rejected_without_panicking() {
+    let exe = executable(CHOOSE);
+    let d = exe.call(FnId(99), &[]).unwrap_err();
+    assert_eq!(d.code, "SHK-T001");
+    assert!(d.message.contains("unknown function"), "{}", d.message);
+}

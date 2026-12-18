@@ -89,12 +89,11 @@ impl CoreVm {
         })
     }
 
-    pub(crate) fn params(&self, f: FnId) -> Vec<IrTy> {
-        self.functions[f.0]
-            .params
-            .iter()
-            .map(|(_, t)| t.clone())
-            .collect()
+    /// The parameter types of `f`, or `None` for a function id this
+    /// program does not have.
+    pub(crate) fn params(&self, f: FnId) -> Option<Vec<IrTy>> {
+        let function = self.functions.get(f.0)?;
+        Some(function.params.iter().map(|(_, t)| t.clone()).collect())
     }
 
     /// Run `entry` to completion on a fresh frame stack. Re-running gives the
@@ -107,8 +106,20 @@ impl CoreVm {
             entered: Span,
             words: Vec<u64>,
         }
-        let f = &self.functions[entry.0];
-        assert_eq!(args.len(), f.params.len(), "Core entry arity");
+        let Some(f) = self.functions.get(entry.0) else {
+            return Err(Diagnostic::new(
+                "SHK-T001",
+                Span::default(),
+                format!("Core call to unknown function f{}", entry.0),
+            ));
+        };
+        if args.len() != f.params.len() {
+            return Err(Diagnostic::new(
+                "SHK-T001",
+                Span::default(),
+                "Core call arguments do not match the parameters",
+            ));
+        }
         let mut words = f.init.clone();
         for ((reg, _), a) in f.params.iter().zip(args) {
             words[*reg] = bits(*a);

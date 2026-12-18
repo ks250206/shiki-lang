@@ -36,7 +36,13 @@ impl Executable {
     /// Call `f` with arguments of its parameter types. A runtime trap
     /// (`SHK-R001`, `SHK-R005`) carries the evaluator's span and backtrace.
     pub fn call(&self, f: FnId, args: &[Literal]) -> Fallible<Literal> {
-        let params = self.vm.params(f);
+        let Some(params) = self.vm.params(f) else {
+            return Err(Diagnostic::new(
+                "SHK-T001",
+                Span::default(),
+                format!("Core call to unknown function f{}", f.0),
+            ));
+        };
         let fits = params.len() == args.len()
             && params.iter().zip(args).all(|(t, a)| {
                 matches!(

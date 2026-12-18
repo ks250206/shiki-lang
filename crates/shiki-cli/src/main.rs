@@ -2319,12 +2319,26 @@ fn execute(
     // The canonical Core IR of the program (ADR 0261, ADR 0263): the input
     // the Core pipeline verifies and runs, written without running anything.
     if cmd == "build" && target == Some("core-ir") {
+        if bindings.is_some() {
+            let d = Diagnostic::new(
+                "SHK-B001",
+                Span::default(),
+                "--target core-ir writes the Core IR dump; it cannot generate --bindings",
+            );
+            return Ok(report_with_sources(sources, d, json));
+        }
         return dump_core_ir(&checked, sources, output, json, located);
     }
     // Before any side effect: --pipeline core refuses what the Core IR path
     // cannot run yet instead of falling back silently (ADR 0262).
     if matches!(cmd, "run" | "build") {
-        let routed = target.unwrap_or(if cmd == "run" { "interpreter" } else { "wasm" });
+        // The target each command really routes to without --target: a
+        // build with --bindings goes to interop's native default.
+        let routed = target.unwrap_or(match cmd {
+            "run" => "interpreter",
+            _ if bindings.is_some() => "native",
+            _ => "wasm",
+        });
         if let Err(d) = pipeline::gate(cmd, routed) {
             let (path, source) = &sources[0];
             return Ok(report(path, source, d, json));
@@ -2344,9 +2358,9 @@ fn execute(
         }
     }
     if cmd == "run" && target == Some("gpu") {
-        pipeline::enter_legacy(cmd, "gpu");
         #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
         {
+            pipeline::enter_legacy(cmd, "gpu");
             shiki_interpreter::gpu::with_device(|_| checked.run(&mut io::stdout().lock()))
                 .map_err(|e| Diagnostic::new("SHK-B002", Span::default(), e))?
                 .map_err(located)?;
@@ -2412,7 +2426,6 @@ fn execute(
         if cmd == "build"
             && (bindings.is_some() || matches!(target, Some("wit" | "component" | "browser")))
         {
-            pipeline::enter_legacy(cmd, target.unwrap_or("native"));
             return interop::build(
                 &program,
                 &checked,

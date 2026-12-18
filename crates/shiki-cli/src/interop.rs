@@ -212,6 +212,9 @@ pub fn build(
             ));
         }
     };
+    // The legacy library and bindings generator (ADR 0262), entered only once
+    // the target and bindings are a pair it builds.
+    crate::pipeline::enter_legacy("build", target);
     let path = output.map_or_else(|| input.with_extension(ext), Into::into);
     if path == input || path.is_symlink() || path.extension().is_some_and(|s| s == "shiki") {
         return Err(error("refusing to overwrite source or symlink"));

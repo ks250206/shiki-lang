@@ -306,3 +306,74 @@ fn core_ir_dump_is_deterministic_and_refuses_what_core_cannot_lower() {
     assert_eq!(d["code"], "SHK-B001");
     assert!(d["message"].as_str().unwrap().contains("core-ir"), "{d}");
 }
+
+/// `shiki build --bindings` without `--target` routes to the native library
+/// build, so `core` refuses it as native (not wasm) and writes nothing.
+#[test]
+fn core_refuses_bindings_builds_as_the_native_target() {
+    let dir = tempdir().unwrap();
+    let out = dir.path().join("lib.py");
+    let build = shiki(
+        dir.path(),
+        &[
+            "build",
+            "@",
+            "--bindings",
+            "python",
+            "--pipeline",
+            "core",
+            "--format=json",
+            "-o",
+            out.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(build.status, 1, "{}", build.stderr);
+    assert_eq!(build.stdout, "");
+    assert!(!out.exists());
+    let d: Value = serde_json::from_str(&build.stderr).unwrap();
+    assert_eq!(d["code"], "SHK-B001", "{d}");
+    assert!(d["message"].as_str().unwrap().contains("native"), "{d}");
+    assert_eq!(
+        route(&build),
+        ("core", "unsupported", Some("core_pipeline_not_wired"))
+    );
+    assert_eq!(build.trace[0]["target"], "native");
+    assert_eq!(build.trace[0]["command"], "build");
+}
+
+/// The Core IR dump has no bindings: the pair is refused before anything
+/// is written to `-o`.
+#[test]
+fn core_ir_target_refuses_bindings_without_writing_output() {
+    let dir = core_dir(true);
+    for bindings in ["python", "typescript"] {
+        let out = dir.path().join("main.core");
+        let build = shiki(
+            dir.path(),
+            &[
+                "build",
+                "@",
+                "--target",
+                "core-ir",
+                "--bindings",
+                bindings,
+                "--format=json",
+                "-o",
+                out.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert_eq!(build.status, 1, "{bindings}: {}", build.stderr);
+        assert_eq!(build.stdout, "");
+        assert!(!out.exists(), "{bindings} wrote {}", out.display());
+        let d: Value = serde_json::from_str(&build.stderr).unwrap();
+        assert_eq!(d["code"], "SHK-B001", "{d}");
+        let message = d["message"].as_str().unwrap();
+        assert!(
+            message.contains("core-ir") && message.contains("--bindings"),
+            "{d}"
+        );
+        assert!(build.trace.is_empty(), "{:?}", build.trace);
+    }
+}

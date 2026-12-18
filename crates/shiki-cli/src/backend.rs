@@ -547,8 +547,6 @@ pub fn compile(
     policy: Option<&str>,
     args: &[String],
 ) -> Fallible<u8> {
-    // The legacy Rust/WASI lowerer and native code generator (ADR 0262).
-    crate::pipeline::enter_legacy(if run { "run" } else { "build" }, target);
     let suffix = match target {
         "native" => std::env::consts::EXE_EXTENSION,
         "wasm" => "wasm",
@@ -561,6 +559,9 @@ pub fn compile(
             ));
         }
     };
+    // The legacy Rust/WASI lowerer and native code generator (ADR 0262),
+    // entered only once the target is one it builds.
+    crate::pipeline::enter_legacy(if run { "run" } else { "build" }, target);
     // MIR shows the code a native build compiles: the direct path when the
     // program fits it, with the same optimization level. A WASM module uses
     // the same direct path (ADR 0155).

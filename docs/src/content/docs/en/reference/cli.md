@@ -44,6 +44,12 @@ Each token is printed as one `Kind start end` line, with byte offsets. A literal
 shiki run compiler/main.shiki --stdin -- core < program.core
 ```
 
+`shiki build <file> --target core-ir` produces that input. It does not run the program; it writes the canonical dump of the lowered and verified Core IR to standard output, or to `-o FILE` ([ADR 0263](https://github.com/ks250206/shiki-lang/blob/main/specification/0263-executing-verified-core-ir-on-phase0-vm.md)). A program outside the Core subset, `--pipeline legacy` and `--bindings` all exit with `SHK-B001` without writing the `-o` file. The output can be piped straight into the Shiki reader:
+
+```sh
+shiki build app.shiki --target core-ir | shiki run compiler/main.shiki --stdin -- core
+```
+
 A program that verifies prints one `ok` line. Otherwise each violation is one `function declaration block instruction value span kind` line, for example `f1 - b3 i0 v5 @2:39..82 TypeMismatch(Int, Bool)`. A missing part is `-`. The order and the kinds are those of `ir::verify`. Text that is not a dump prints `! line N: reason`. `cargo test -p shiki-cli --test selfhost_ir` checks that the dump matches the Rust one byte for byte and that the rejection reasons match on every case of the shared corpus `compiler/ir_corpus.shiki`. Run the same test with `SHIKI_BLESS=1` to regenerate the corpus. `shiki test compiler` checks every corpus case in Shiki alone.
 
 ## Diagnostic Code Families
