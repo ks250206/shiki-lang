@@ -69,11 +69,6 @@ jobs:
       - run: cargo +stable fmt --all --check
       - run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo +stable test --workspace --locked
-      - name: Verify strict profile and formatting with built CLI
-        run: |
-          cargo +stable build --locked -p shiki-cli --bin shiki
-          ./target/debug/shiki check examples/strict.shiki --profile strict
-          ./target/debug/shiki fmt --check examples tests/conformance benchmarks/langarena
 
   proof:
     needs: scope
@@ -110,14 +105,16 @@ jobs:
           fi
       - run: cargo +stable test --locked --test proof -- --ignored
       - run: cargo +stable test --locked --test lsp explicit_proof_query
-      - name: Verify proofs with built CLI
+      - name: Verify strict profile, proofs, and formatting with built CLI
         run: |
           cargo +stable build --locked -p shiki-cli --bin shiki
+          ./target/debug/shiki check examples/strict.shiki --profile strict
           ./target/debug/shiki prove examples/verified.shiki
           ./target/debug/shiki prove examples/bounds.shiki
           ./target/debug/shiki prove examples/quantifiers.shiki
           ./target/debug/shiki prove examples/prove-arrays.shiki
           ./target/debug/shiki prove examples/neutrality.shiki
+          ./target/debug/shiki fmt --check examples tests/conformance benchmarks/langarena
 
   backends:
     needs: scope
