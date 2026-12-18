@@ -155,17 +155,9 @@ fn rejected(src: &str) -> (Span, &'static str) {
 
 #[test]
 fn unsupported_programs_are_rejected_whole() {
-    // A comparison needs Core comparison ops (Phase 1c), not a fallback.
-    let src = "@test fn a() { assert true }\n@test fn b() { assert 1 + 1 == 2 }";
-    assert_eq!(rejected(src).0, site(src, "1 + 1 == 2"));
     let src = "@test fn a() { assert true }\n@test(timeout_ms = 5) fn b() { () }";
     assert_eq!(rejected(src), (site(src, "b"), "function modifiers"));
-    let src = "fn main() { let s = \"text\" }";
-    assert_eq!(rejected(src), (site(src, "\"text\""), "native scalar"));
-    let src = "fn main() { defer { () }; let r = Int.MAX + 1 }";
-    assert_eq!(rejected(src).1, "native exit");
-    let src = "fn main() { defer { loop {} }; let r = Int.MAX + 1 }";
-    assert_eq!(rejected(src).1, "native unwind");
+    assert!(tests("@test fn sum() { assert 1 + 1 == 2 }")[0].1.is_ok());
     // The Phase 0 VM keeps its subset: tests and assert stay out.
     for src in ["@test fn t() { () }", "fn main() { assert true }"] {
         let checked_ast = parse(src).unwrap();

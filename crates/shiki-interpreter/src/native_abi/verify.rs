@@ -141,6 +141,7 @@ pub fn verify_plan(plan: &Plan) -> Check {
                         modes.resize(s.operands.len(), Own);
                     }
                     Kind::Project { .. } => modes.push(Borrow),
+                    Kind::Read => modes.resize(s.operands.len(), Borrow),
                     Kind::Allocate => modes.resize(s.operands.len(), Own),
                     Kind::Total | Kind::Checked => (),
                 }
@@ -163,7 +164,22 @@ pub fn verify_plan(plan: &Plan) -> Check {
                     return Err("duplicate result");
                 }
             }
-            if !(1..=2).contains(&b.exits.len()) {
+            if let Some(h) = b.unwind {
+                for v in &frame.blocks.get(h.0).ok_or("unknown handler")?.inputs {
+                    if !b.inputs.contains(v)
+                        || !(slots.owned.contains(&v.0) || slots.borrowed.contains(&v.0))
+                    {
+                        return Err("missing unwind owner");
+                    }
+                }
+            }
+            if let Some(v) = b.selector
+                && !slots.owned.contains(&v.0)
+                && !slots.borrowed.contains(&v.0)
+            {
+                return Err("missing selector");
+            }
+            if b.exits.is_empty() {
                 return Err("terminator");
             }
             for e in &b.exits {
@@ -173,12 +189,13 @@ pub fn verify_plan(plan: &Plan) -> Check {
                             return Err("edge into entry");
                         }
                         let dest = frame.blocks.get(id.0).ok_or("unknown block")?;
-                        for (v, w) in e.operands.iter().zip(&dest.inputs) {
+                        let inputs = dest.inputs.get(e.projected..).ok_or("payload arity")?;
+                        for (v, w) in e.operands.iter().zip(inputs) {
                             if types.get(&v.0) != types.get(&w.0) {
                                 return Err("edge representation");
                             }
                         }
-                        dest.inputs.len()
+                        inputs.len()
                     }
                     Destination::Return => usize::from(frame.result == Own),
                     Destination::Trap => 0,

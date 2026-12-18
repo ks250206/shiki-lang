@@ -118,6 +118,17 @@ impl Run {
         }
         Ok(out)
     }
+    // Edges into a handler and switch payload projections retain an
+    // independent owner before the interrupted block drops its references.
+    fn retain_inputs(&mut self, slots: &Slots, ids: &[ValueId]) -> Check<Vec<(Object, bool)>> {
+        ids.iter()
+            .map(|id| {
+                let object = slots.get(id).ok_or("missing live input")?.0;
+                self.heap.retain(object, &mut self.trace)?;
+                Ok((object, true))
+            })
+            .collect()
+    }
     fn finish(&mut self, f: FnId, slots: &mut Slots, actions: &[Action]) -> Check<()> {
         if !self.apply(f, slots, actions)?.is_empty() || slots.values().any(|s| s.1) {
             return Err("unbalanced cleanup");
@@ -147,7 +158,7 @@ impl Run {
             return Err("argument ownership");
         }
         let mut index = 0;
-        loop {
+        'blocks: loop {
             self.blocks += 1;
             if self.blocks > 256 {
                 return Err("verification block bound");
@@ -175,10 +186,43 @@ impl Run {
                         }
                         self.call(p, callee, incoming, depth + 1)?
                     }
-                    Kind::Closure | Kind::Dyn(_) | Kind::Project { .. } => {
-                        return Err("unsupported concrete replay");
+                    Kind::Closure | Kind::Dyn(_) => {
+                        // The concrete target is unknown. Model the ABI at
+                        // its boundary, including failure after taking Own.
+                        for (id, owned) in self.apply(f, &mut slots, &s.args)? {
+                            if owned {
+                                self.heap.release(id, &mut self.trace)?;
+                            }
+                        }
+                        if self.choose() {
+                            None
+                        } else if frame.values[&s.result].mode(false) == PassMode::Own {
+                            Some(vec![(self.heap.alloc(vec![], &mut self.trace), true)])
+                        } else {
+                            Some(vec![])
+                        }
+                    }
+                    Kind::Project { checked: true } if self.choose() => None,
+                    Kind::Project { .. } => {
+                        self.apply(f, &mut slots, &s.args)?;
+                        // Keep the whole backing object as a conservative
+                        // witness for the projection's lifetime.
+                        Some(if frame.values[&s.result].mode(false) == PassMode::Own {
+                            self.retain_inputs(&slots, &s.operands)?
+                        } else {
+                            vec![]
+                        })
+                    }
+                    Kind::Read => {
+                        self.apply(f, &mut slots, &s.args)?;
+                        Some(vec![])
                     }
                     Kind::Checked | Kind::Allocate if self.choose() => None,
+                    Kind::Allocate
+                        if frame.values[&s.result].mode(false) == PassMode::Immediate =>
+                    {
+                        Some(vec![])
+                    }
                     Kind::Allocate => {
                         let fields = self.apply(f, &mut slots, &s.args)?;
                         if fields.iter().any(|a| !a.1) {
@@ -193,6 +237,12 @@ impl Run {
                     _ => Some(vec![]),
                 };
                 let Some(result) = result else {
+                    if let Some(h) = b.unwind {
+                        index = h.0;
+                        args = self.retain_inputs(&slots, &frame.blocks[index].inputs)?;
+                        self.finish(f, &mut slots, &s.failure)?;
+                        continue 'blocks;
+                    }
                     self.finish(f, &mut slots, &s.failure)?;
                     return Ok(None);
                 };
@@ -204,8 +254,23 @@ impl Run {
                     slots.insert(s.result, value);
                 }
             }
-            let e = &b.exits[usize::from(b.exits.len() == 2 && self.choose())];
-            args = self.apply(f, &mut slots, &e.args)?;
+            let mut choice = 0;
+            while choice + 1 < b.exits.len() && self.choose() {
+                choice += 1;
+            }
+            let e = &b.exits[choice];
+            if let (Destination::Trap, Some(h)) = (e.target, b.unwind) {
+                index = h.0;
+                args = self.retain_inputs(&slots, &frame.blocks[index].inputs)?;
+                self.finish(f, &mut slots, &e.cleanup)?;
+                continue;
+            }
+            args = vec![];
+            if e.projected > 0 {
+                let selector = b.selector.ok_or("missing switch owner")?;
+                args = self.retain_inputs(&slots, &vec![selector; e.projected])?;
+            }
+            args.extend(self.apply(f, &mut slots, &e.args)?);
             self.finish(f, &mut slots, &e.cleanup)?;
             match e.target {
                 Destination::Block(id) => index = id.0,

@@ -1,5 +1,6 @@
 // ADR 0275. Compiled once per runtime version and host by the C driver.
 #include <stdint.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,11 +35,16 @@ extern const struct {
     Location rows[];
 } shiki_program_frames;
 extern U shiki_abi_version(void);
+U shiki_rt_trap(Context *, const Trap *);
+/* SHIKI_VALUES */
 extern U shiki_program_main(Context *, int64_t *);
 
 #define table shiki_program_frames
 static U callers[DEPTH];
-static int json, trace, full;
+static U timeout_ms, ticks, entry;
+static clock_t started;
+U shiki_rt_poll(Context *);
+static int json, trace, full, failed;
 static const char *str(U offset) { return (const char *)&table + offset; }
 
 static void put_json_str(const char *s, size_t n) {
@@ -66,37 +72,61 @@ static U diagnostic_code(U trap_code) {
     case 1: return 1; // Overflow -> SHK-R001
     case 2: return 2; // DivideByZero -> SHK-R002
     case 3: return 7; // Bounds -> SHK-R007
-    case 5: return 5; // CallDepth -> SHK-R005
+    case 4: case 5: return 5; // CallDepth -> SHK-R005
     case 6: return 9; // Cancelled -> SHK-R009
+    case 10: return 4;
     case 9: return 3; // Explicit -> SHK-R003
     default: return trap_code;
     }
 }
 
-// Report before the generated failure edges unwind the caller stack.
+// Keep the first diagnostic across cleanup calls. Their own call sites can
+// overwrite callers[], and a bounds message lives only for the duration of trap.
+static struct {
+    U count, frames[LIMIT], code;
+    const Location *loc;
+    char *message;
+    size_t len;
+} pending;
+
 static U fail(U count, U id, const Location *loc, U code, const char *msg, size_t len) {
+    if (failed) return 1;
+    failed = 1;
+    pending.count = count;
+    pending.frames[0] = id;
+    for (U i = 1; i < count && i < LIMIT; ++i)
+        pending.frames[i] = callers[count - i - 1];
+    pending.loc = loc;
+    pending.code = code;
+    pending.message = malloc(len ? len : 1);
+    if (pending.message) {
+        memcpy(pending.message, msg, len);
+        pending.len = len;
+    }
+    return 1;
+}
+
+static void emit_failure(void) {
+    U code = pending.code, count = pending.count;
+    const Location *loc = pending.loc;
+    const char *msg = pending.message ? pending.message : "allocation failed";
+    size_t len = pending.message ? pending.len : strlen(msg);
     if (json) {
-        fprintf(stderr, "{\"schemaVersion\":1,\"severity\":\"error\",\"suggestedFixes\":[],"
-                "\"code\":\"SHK-R%03u\",\"message\":", code);
-        put_json_str(msg, len);
-        fprintf(stderr, ",\"span\":{\"file\":%s,\"startByte\":%u,\"endByte\":%u},"
-                "\"line\":%u,\"column\":%u,\"endLine\":%u,\"endColumn\":%u",
-                str(loc->json_path), loc->span.start, loc->span.end,
-                loc->line, loc->column, loc->end_line, loc->end_column);
+        fputc('{', stderr);
     } else {
         fprintf(stderr, "%s:%u:%u: error[SHK-R%03u]: ",
                 str(loc->path), loc->line, loc->column, code);
         fwrite(msg, 1, len, stderr);
         fputc('\n', stderr);
     }
-    if (trace && (json || full || count > 1)) {
-        fputs(json ? ",\"backtrace\":[" : "stack backtrace:\n", stderr);
+    if (trace && code != 9 && (json || full || count > 1)) {
+        fputs(json ? "\"backtrace\":[" : "stack backtrace:\n", stderr);
         for (U i = 0; i < count && i < LIMIT; ++i) {
-            const Location *frame = &table.rows[i ? callers[count - i - 1] : id];
+            const Location *frame = &table.rows[pending.frames[i]];
             const Location *at = i ? frame : loc;
             if (json) {
-                fprintf(stderr, "%s{\"function\":%s,\"file\":%s,\"line\":%u,\"column\":%u}",
-                        i ? "," : "", str(frame->json_name), str(at->json_path), at->line, at->column);
+                fprintf(stderr, "%s{\"column\":%u,\"file\":%s,\"function\":%s,\"line\":%u}",
+                        i ? "," : "", at->column, str(at->json_path), str(frame->json_name), at->line);
             } else {
                 fprintf(stderr, "  %u: %s at %s:%u:%u\n", i, str(frame->name), str(at->path),
                         at->line, at->column);
@@ -106,12 +136,22 @@ static U fail(U count, U id, const Location *loc, U code, const char *msg, size_
         if (count > LIMIT)
             fprintf(stderr, json ? ",\"backtraceOmitted\":%u" : "  ... %u more frame(s) omitted\n",
                     count - LIMIT);
+        if (json) fputc(',', stderr);
     }
-    if (json) fputs("}\n", stderr);
-    return 1;
+    if (json) {
+        fprintf(stderr, "\"code\":\"SHK-R%03u\",\"column\":%u,\"endColumn\":%u,\"endLine\":%u,"
+                "\"line\":%u,\"message\":", code, loc->column, loc->end_column, loc->end_line, loc->line);
+        put_json_str(msg, len);
+        fprintf(stderr, ",\"schemaVersion\":1,\"severity\":\"error\","
+                "\"span\":{\"endByte\":%u,\"file\":%s,\"startByte\":%u},\"suggestedFixes\":[]}\n",
+                loc->span.end, str(loc->json_path), loc->span.start);
+    }
+    free(pending.message);
 }
 
 U shiki_rt_enter(Context *ctx, U id) {
+    if (!ctx->depth) entry = id;
+    if (shiki_rt_poll(ctx)) return 1;
     if (ctx->depth) callers[ctx->depth - 1] = ctx->frame;
     if (ctx->depth == DEPTH)
         return fail(DEPTH + 1, id, &table.rows[id], 5, "call depth limit exceeded", 25);
@@ -121,7 +161,15 @@ U shiki_rt_enter(Context *ctx, U id) {
 }
 
 U shiki_rt_poll(Context *ctx) {
-    return ctx->cancel && *ctx->cancel ? 1 : 0;
+    if (ctx->cancel && *ctx->cancel)
+        return fail(1, entry, &table.rows[entry], 9, "cancelled", 9);
+    if (timeout_ms && !(++ticks % 1024) &&
+        (double)(clock() - started) * 1000 / CLOCKS_PER_SEC >= timeout_ms) {
+        char message[80];
+        snprintf(message, sizeof message, "test timed out after %u ms", timeout_ms);
+        return fail(1, entry, &table.rows[entry], 9, message, strlen(message));
+    }
+    return 0;
 }
 
 void shiki_rt_leave(Context *ctx, U previous) {
@@ -146,6 +194,7 @@ int main(int argc, char **argv) {
     const char *format = getenv("SHIKI_DIAGNOSTIC_FORMAT");
     const char *bt = getenv("SHIKI_BACKTRACE");
 #ifdef _WIN32
+    _setmode(1, _O_BINARY);
     _setmode(2, _O_BINARY);
 #endif
     if (shiki_abi_version() != ABI_VERSION || table.version != ABI_VERSION) {
@@ -156,5 +205,16 @@ int main(int argc, char **argv) {
     full = bt && !strcmp(bt, "full");
     trace = full || (bt && (!strcmp(bt, "1") || !strcmp(bt, "always"))) ||
             (!json && terminal() && (!bt || (strcmp(bt, "0") && strcmp(bt, "never"))));
-    return shiki_program_main(&ctx, &scratch) != 0;
+    const char *deadline = getenv("SHIKI_NATIVE_TIMEOUT_MS");
+    if (deadline) {
+        timeout_ms = (U)strtoul(deadline, NULL, 10);
+        started = clock();
+    }
+    Counts counts = {0};
+    ctx.user = &counts;
+    U status = shiki_program_main(&ctx, &scratch);
+    if (failed) emit_failure();
+    if (getenv("SHIKI_NATIVE_COUNTS"))
+        fprintf(stderr, "alloc_count=%zu free_count=%zu\n", counts.alloc_count, counts.free_count);
+    return status != 0;
 }

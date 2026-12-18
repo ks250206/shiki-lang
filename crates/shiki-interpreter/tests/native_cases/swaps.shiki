@@ -1,0 +1,38 @@
+struct P { x: Int, y: Int }
+
+fn spin(n: Int) -> Int effects { Console } {
+  let mut a = [1]
+  let mut b = [2, 2]
+  let mut s = "s"
+  let mut t = "tt"
+  let mut p = P { x: 1, y: 2 }
+  let mut q = P { x: 3, y: 4 }
+  let mut o: Option[Int] = Some(1)
+  let mut r: Option[Int] = None
+  let mut i = 0
+  while i < n {
+    let x = a
+    a = b
+    b = x
+    let y = s
+    s = t
+    t = y
+    let z = p
+    p = q
+    q = z
+    let w = o
+    o = r
+    r = w
+    i = i + 1
+  }
+  println(a)
+  println(s)
+  println(p.x)
+  println(o)
+  a.len() + t.len() + q.y
+}
+
+fn main() effects { Console } {
+  println(spin(3))
+  println(spin(4))
+}

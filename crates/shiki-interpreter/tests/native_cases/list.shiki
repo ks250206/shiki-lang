@@ -1,0 +1,8 @@
+enum List { Nil, Cons(String, List) }
+fn main() effects { Console } {
+  let x = List.Cons("式", List.Cons("y", List.Nil))
+  match x {
+    List.Cons(s, t) if s.len() == 1 => println(t),
+    _ => println(x),
+  }
+}

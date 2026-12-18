@@ -1,0 +1,10 @@
+fn main() effects { Console } {
+  let a = ["x", "y"]
+  let s = a.view(0, 2)
+  let b = s.to_array()
+  println(b)
+  print("a")
+  eprintln("b")
+  println(!false)
+  println(())
+}
