@@ -4147,7 +4147,7 @@ fn wasm_outlining_splits_large_blocks_into_bounded_chunks_258() {
         "fn helper(a: Array[Int], b: Array[Int]) -> Int { a.len() + b.len() }\nasync fn main() effects { Async, Console } {\n  let mut ok = 0\n",
     );
     let zeros = format!("[{}]", vec!["0"; 16].join(", "));
-    for i in 0..80 {
+    for i in 0..150 {
         code.push_str(&format!(
             "  let v{i} = helper({zeros}, {zeros}.concat({zeros}))\n"
         ));
@@ -4160,7 +4160,7 @@ fn wasm_outlining_splits_large_blocks_into_bounded_chunks_258() {
     let linked = lowered.linked.as_deref().expect("full runtime wasm path");
     assert!(linked.contains("fn __outline<"), "missing __outline helper");
     assert!(
-        linked.matches("__outline(||").count() >= 80,
+        linked.matches("__outline(||").count() >= 150,
         "expected outlined chunks/lets in wasm lowering"
     );
 }
@@ -4175,7 +4175,7 @@ fn wasm_large_crypto_function_outlining_258() {
     let zeros32 = format!("[{}]", vec!["0"; 32].join(", "));
     for _ in 0..640 {
         code.push_str(&format!(
-            "  if crypto.ed25519_verify({zeros32}, [], {zeros32}.concat({zeros32})) {{ ok += 1 }}\n"
+            "  if crypto.ed25519_verify({zeros32}, [], {zeros32}.concat({zeros32})) == Ok(true) {{ ok += 1 }}\n"
         ));
     }
     code.push_str("  println(ok)\n}\n");

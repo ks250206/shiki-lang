@@ -1763,7 +1763,7 @@ impl Lower<'_> {
         f.body.any(&mut |e| {
             match &e.kind {
                 ExprKind::Block(stmts, _) => {
-                    if self.wasm && stmts.len() > 32 {
+                    if self.wasm && should_outline_block(stmts) {
                         has_non_return_flow = true;
                     }
                     for st in stmts {
@@ -5670,7 +5670,8 @@ impl Lower<'_> {
                 {
                     let saved = self.locals.clone();
                     let mut code = String::from("{\n");
-                    if self.wasm && self.current_direct_ret.is_none() && stmts.len() > 32 {
+                    if self.wasm && self.current_direct_ret.is_none() && should_outline_block(stmts)
+                    {
                         self.lower_outlined_stmts(&mut code, stmts);
                     } else {
                         for st in stmts {
@@ -6428,7 +6429,8 @@ impl Lower<'_> {
                 let saved = self.locals.clone();
                 let mut code = String::from("{\n");
                 let mut defers = Vec::new();
-                let outline = self.wasm && self.current_direct_ret.is_none() && stmts.len() > 32;
+                let outline =
+                    self.wasm && self.current_direct_ret.is_none() && should_outline_block(stmts);
                 let mut pending_slice_start = 0usize;
                 for (idx, st) in stmts.iter().enumerate() {
                     if let Statement::Discard(Expr {
@@ -6988,6 +6990,44 @@ impl Lower<'_> {
         }
         flush(code, &mut chunk);
     }
+}
+
+/// Outlining threshold for WASI blocks: triggered when a block has both many
+/// statements and high AST expression weight (> 6,000 nodes), preventing V8's
+/// 50,000 per-function Wasm locals limit (#258) without perturbing small/medium
+/// functions.
+fn should_outline_block(stmts: &[Statement]) -> bool {
+    const MIN_STMTS: usize = 32;
+    const NODE_THRESHOLD: usize = 6_000;
+    if stmts.len() <= MIN_STMTS {
+        return false;
+    }
+    let mut nodes = 0usize;
+    let count_expr = |e: &Expr, nodes: &mut usize| -> bool {
+        e.any(&mut |_| {
+            *nodes += 1;
+            *nodes > NODE_THRESHOLD
+        })
+    };
+    for st in stmts {
+        let exceeded = match st {
+            Statement::Let { value, .. }
+            | Statement::Bind(_, _, value)
+            | Statement::Discard(value)
+            | Statement::Assert(value) => count_expr(value, &mut nodes),
+            Statement::Assign(_, path, _, rhs) => {
+                count_expr(rhs, &mut nodes)
+                    || path.iter().any(|p| match p {
+                        Place::Index(idx) => count_expr(idx, &mut nodes),
+                        Place::Field(_) => false,
+                    })
+            }
+        };
+        if exceeded {
+            return true;
+        }
+    }
+    false
 }
 
 fn expr_visit(checked: &Checked<'_>, e: &Expr, f: &mut impl FnMut(&Expr)) {
