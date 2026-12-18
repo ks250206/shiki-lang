@@ -781,7 +781,10 @@ fn test_runner_attributes_reject_open_or_ambiguous_forms() {
             "@describe(\"a\") { @test async fn x() {} }",
             "async fn requires the Async effect",
         ),
-        ("@tst fn a() {}", "expected 'test'"),
+        (
+            "@tst fn a() {}",
+            "unknown attribute '@tst'; did you mean 'test'?",
+        ),
     ] {
         let error = parse(src).unwrap_err();
         assert!(

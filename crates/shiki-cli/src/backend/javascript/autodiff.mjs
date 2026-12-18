@@ -815,7 +815,7 @@ function adNe(a, b, span) { return typeof a === "number" && typeof b === "number
 
 const adPlain = {
   binary, negate, method, sizedMethod, equal, compare, partialCompare, showValue, formatField,
-  rounded, construct, scientificBinary, scientificMethod, tensorMap,
+  rounded, construct, scientificBinary, scientificMethod, tensorMap, complexValue, fourierOp, windowOp,
 };
 const AD_PICKS = new Set(["min", "max", "clamp"]);
 const AD_STEPS = new Set(["floor", "ceil", "round", "trunc", "signum"]);
@@ -921,7 +921,7 @@ function adEncodable(v, found) {
 
 binary = function (a, op, b, bits, span, unit, dtype) {
   if (adTape !== null && (a instanceof AdTracked || b instanceof AdTracked) && !Array.isArray(a) && !Array.isArray(b)) {
-    if (a?.dtype !== undefined || b?.dtype !== undefined) return scientificBinary(a, op, b, unit);
+    if (a?.complex || b?.complex || a?.dtype !== undefined || b?.dtype !== undefined) return scientificBinary(a, op, b, unit);
     switch (op) {
       case "==": return adFloat(a) === adFloat(b);
       case "!=": return adFloat(a) !== adFloat(b);
@@ -1018,6 +1018,13 @@ construct = function (spec, input, csv, span) {
   return adPlain.construct(spec, input, csv, span);
 };
 scientificBinary = function (a, op, b, unit) {
+  if (adTape !== null && (a?.complex || b?.complex)) {
+    if (a instanceof AdTracked || b instanceof AdTracked) {
+      adUnsupported();
+      return adPlain.scientificBinary(a instanceof AdTracked ? a.x : a, op, b instanceof AdTracked ? b.x : b, unit);
+    }
+    return adPlain.scientificBinary(a, op, b, unit);
+  }
   if (adTape !== null && (a?.dtype !== undefined || b?.dtype !== undefined)) {
     const [t, k] = a?.dtype !== undefined ? [a, b] : [b, a];
     if (k?.dtype !== undefined) {
@@ -1042,6 +1049,27 @@ if (typeof tensorFactor === "function") {
     return adPlainFactor(v, op, span);
   };
 }
+complexValue = function (a, b) {
+  if (adTape !== null && (a instanceof AdTracked || b instanceof AdTracked)) {
+    adUnsupported();
+    return adPlain.complexValue(a instanceof AdTracked ? a.x : a, b instanceof AdTracked ? b.x : b);
+  }
+  return adPlain.complexValue(a, b);
+};
+fourierOp = function (xs, op, span) {
+  if (adTape !== null && xs.some(x => x instanceof AdTracked || x?.nodes)) {
+    adUnsupported();
+    return adPlain.fourierOp(xs.map(x => x instanceof AdTracked ? x.x : x), op, span);
+  }
+  return adPlain.fourierOp(xs, op, span);
+};
+windowOp = function (xs, kind, dtype, span) {
+  if (adTape !== null && xs.some(x => x instanceof AdTracked || x?.nodes)) {
+    adUnsupported();
+    return adPlain.windowOp(xs.map(x => x instanceof AdTracked ? x.x : x), kind, dtype, span);
+  }
+  return adPlain.windowOp(xs, kind, dtype, span);
+};
 scientificMethod = function (v, op, args, span) {
   const [a] = args;
   if (adTape === null || !(v.nodes || a?.nodes || a instanceof AdTracked))

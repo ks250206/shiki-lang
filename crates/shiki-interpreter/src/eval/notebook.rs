@@ -675,6 +675,8 @@ impl Notebook {
                     depth: 0,
                     expr_depth: 0,
                     console: vec![],
+                    #[cfg(not(target_family = "wasm"))]
+                    capture_stderr: false,
                     handlers: vec![],
                     measures: vec![],
                     numeric_cache: Default::default(),

@@ -500,6 +500,8 @@ impl Checked<'_> {
             depth: 0,
             expr_depth: 0,
             console: vec![],
+            #[cfg(not(target_family = "wasm"))]
+            capture_stderr: false,
             handlers: vec![],
             measures: vec![],
             numeric_cache: Default::default(),
@@ -655,6 +657,8 @@ impl Checked<'_> {
             depth: 0,
             expr_depth: 0,
             console: vec![],
+            #[cfg(not(target_family = "wasm"))]
+            capture_stderr: false,
             handlers: vec![],
             measures: vec![],
             numeric_cache: Default::default(),
@@ -705,6 +709,8 @@ impl Checked<'_> {
             depth: 0,
             expr_depth: 0,
             console: vec![],
+            #[cfg(not(target_family = "wasm"))]
+            capture_stderr: false,
             handlers: vec![],
             measures: vec![],
             numeric_cache: Default::default(),
@@ -1010,6 +1016,8 @@ struct Vm<'a> {
     expr_depth: usize,
     measures: Vec<(Span, i64)>,
     console: Vec<Console>,
+    #[cfg(not(target_family = "wasm"))]
+    capture_stderr: bool,
     handlers: Vec<(String, Value)>,
     numeric_cache: numeric::Cache,
     /// The array literal of each use of an array const, built once
@@ -1602,6 +1610,9 @@ impl<'a> Operations for Vm<'a> {
             };
         }
         match fun {
+            Value::NamedFn(name) if let Some(tag) = name.strip_prefix("@ctor:") => {
+                Ok(Value::variant(tag, args, span)?)
+            }
             Value::NamedFn(name) if self.globals.operations.contains_key(name) => {
                 self.perform(name, args, span)
             }
@@ -2287,6 +2298,9 @@ impl Vm<'_> {
             {
                 Value::NamedFn(name.to_owned())
             }
+            _ if self.globals.variant_ctor_values.contains(&n.span) => {
+                Value::NamedFn(format!("@ctor:{}", tag(&n.text)))
+            }
             _ => Value::variant(tag(&n.text), vec![], span)?,
         };
         self.resolved.insert(span, value.clone());
@@ -2518,11 +2532,22 @@ impl Vm<'_> {
                     self.console.push(frame);
                     return result;
                 }
-                if n.text == "eprintln" {
+                let end = if n.text == "print" { "" } else { "\n" };
+                let to_stderr = n.text == "eprintln" && {
+                    #[cfg(not(target_family = "wasm"))]
+                    {
+                        !self.capture_stderr
+                    }
+                    #[cfg(target_family = "wasm")]
+                    {
+                        true
+                    }
+                };
+                if to_stderr {
                     writeln!(std::io::stderr().lock(), "{}", args[0])
                 } else {
-                    let end = if n.text == "println" { "\n" } else { "" };
-                    write!(self.out, "{}{end}", args[0])
+                    let text = format!("{}{end}", args[0]);
+                    self.out.write_all(text.as_bytes())
                 }
                 .map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
                 UNIT
@@ -2570,7 +2595,11 @@ impl Vm<'_> {
                 } else if let Some(v) = env.iter().rev().find_map(|s| s.get(&n.text)) {
                     v.clone()
                 } else if let Some(tag) = self.globals.constructors.get(&n.span) {
-                    Value::Variant(tag.clone(), crate::value::no_fields(), 1)
+                    if self.globals.variant_ctor_values.contains(&n.span) {
+                        Value::NamedFn(format!("@ctor:{tag}"))
+                    } else {
+                        Value::Variant(tag.clone(), crate::value::no_fields(), 1)
+                    }
                 } else {
                     self.global(n, span)?
                 }
@@ -3257,6 +3286,8 @@ impl Session {
             depth: 0,
             expr_depth: 0,
             console: vec![],
+            #[cfg(not(target_family = "wasm"))]
+            capture_stderr: false,
             handlers: vec![],
             measures: vec![],
             numeric_cache: Default::default(),

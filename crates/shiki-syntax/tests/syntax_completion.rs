@@ -349,7 +349,7 @@ fn constant_errors_explain_the_fix() {
         (
             "const X: Map[Int, Int] = 1",
             "SHK-T001",
-            "Int, F64, Bool, Char, String, a fixed-width integer type such as U8, or an Array of them",
+            "Int, Nat, F64, Bool, Char, String, a fixed-width integer type such as U8, or an Array of them",
         ),
         (
             "const X: Array[Int] = 1",

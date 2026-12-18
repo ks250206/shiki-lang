@@ -990,6 +990,14 @@ fn command() -> ExitCode {
         return usage();
     }
     let project = match rest {
+        #[cfg(not(target_family = "wasm"))]
+        [file] if !file.starts_with('-') && !Path::new(file).is_dir() => {
+            match open_file(file, &opts, cmd) {
+                Ok(project) => project,
+                Err(e) => return package_error(e, json),
+            }
+        }
+        #[cfg(target_family = "wasm")]
         [file] if !file.starts_with('-') && !Path::new(file).is_dir() => Project::file(file),
         #[cfg(not(target_family = "wasm"))]
         [] | [_] if !rest.iter().any(|arg| arg.starts_with('-')) => {
@@ -1008,7 +1016,13 @@ fn command() -> ExitCode {
             // Resolve the project for every run: locked local dependencies
             // are read into memory when the project is resolved.
             let project = if single {
-                Project::file(rest[0])
+                match open_file(rest[0], &opts, cmd) {
+                    Ok(project) => project,
+                    Err(e) => {
+                        let _ = package_error(e, json);
+                        return vec![];
+                    }
+                }
             } else {
                 match open_project(rest.first().copied(), &opts, cmd) {
                     Ok(project) => project,
@@ -1054,7 +1068,7 @@ fn command() -> ExitCode {
             let loose_dir = rest.first().is_some_and(|dir| {
                 Path::new(dir).is_dir() && !Path::new(dir).join("shiki.toml").is_file()
             });
-            project.watched(&sources, !single && !loose_dir)
+            project.watched(&sources, !project.loose && !loose_dir)
         });
     }
     let mut sources = vec![(project.entry.display().to_string(), String::new())];
@@ -1953,14 +1967,20 @@ fn load(project: &Project, sources: &mut Vec<(String, String)>) -> Fallible<shik
     result
 }
 
+/// The package root directory whose `src/` holds `file`, if any.
+#[cfg(not(target_family = "wasm"))]
+fn owning_package_dir(file: &Path) -> Option<PathBuf> {
+    let file = fs::canonicalize(file).ok()?;
+    file.ancestors()
+        .skip(1)
+        .find(|dir| dir.join("shiki.toml").is_file() && file.starts_with(dir.join("src")))
+        .map(Path::to_owned)
+}
+
 /// The package directory whose `src/` holds `file`, as the user would type it.
 #[cfg(not(target_family = "wasm"))]
 fn owning_package(file: &Path) -> Option<String> {
-    let file = fs::canonicalize(file).ok()?;
-    let root = file
-        .ancestors()
-        .skip(1)
-        .find(|dir| dir.join("shiki.toml").is_file() && file.starts_with(dir.join("src")))?;
+    let root = owning_package_dir(file)?;
     let cwd = std::env::current_dir()
         .ok()
         .and_then(|d| fs::canonicalize(d).ok());
@@ -1971,6 +1991,34 @@ fn owning_package(file: &Path) -> Option<String> {
             None => root.display().to_string(),
         },
     )
+}
+
+/// Open a single file argument, auto-detecting an enclosing package manifest
+/// (`shiki.toml`) when the file lives under its `src/` directory (#281).
+/// If manifest resolution fails for a standalone file with no imports, fall
+/// back to running the file directly so loose scripts under a broken manifest
+/// keep working.
+#[cfg(not(target_family = "wasm"))]
+fn open_file(file: &str, options: &package::Options, cmd: &str) -> Result<Project, package::Error> {
+    let path = Path::new(file);
+    if let Some(root) = owning_package_dir(path) {
+        match package::resolve_file(&root, path, options, cmd) {
+            Ok(project) => return Ok(project),
+            Err(err) => {
+                let standalone = fs::read_to_string(path).ok().is_some_and(|src| {
+                    shiki_syntax::lex(&src).is_ok_and(|tokens| {
+                        !tokens.iter().any(|t| {
+                            t.kind == shiki_syntax::Kind::Ident && t.text(&src) == "import"
+                        })
+                    })
+                });
+                if !standalone {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Ok(Project::file(file))
 }
 
 /// The `.shiki` files below `dir` in path order, without hidden

@@ -730,7 +730,8 @@ fn radix2(xs: &mut [(f64, f64)], inverse: bool) {
         } else if 4 * j == n {
             (sign, 0.0)
         } else {
-            (sign * std::f64::consts::TAU * j as f64 / n as f64).sin_cos()
+            let angle = sign * std::f64::consts::TAU * j as f64 / n as f64;
+            (crate::fmath::sin(angle), crate::fmath::cos(angle))
         };
         twiddles.push((cos, sin));
     }
@@ -789,7 +790,8 @@ fn bluestein(xs: &mut [(f64, f64)], inverse: bool) {
     for k in 0..n {
         // Reducing the phase before conversion avoids cancellation at high k.
         let phase = (k as u64 * k as u64) % (2 * n as u64);
-        let (s, c) = (sign * std::f64::consts::PI * phase as f64 / n as f64).sin_cos();
+        let angle = sign * std::f64::consts::PI * phase as f64 / n as f64;
+        let (s, c) = (crate::fmath::sin(angle), crate::fmath::cos(angle));
         let (a, b) = xs[k];
         xs[k] = (c, s);
         signal[k] = mul((a / scale, b / scale), xs[k]);

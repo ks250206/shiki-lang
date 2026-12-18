@@ -3997,6 +3997,17 @@ impl Lower<'_> {
                     }
                 }
                 "Task.all" => self.task_all(args, span),
+                "Console.capture" => {
+                    format!(
+                        "with_console_async(None,{},d,{span:?})",
+                        self.task(&args[0])
+                    )
+                }
+                "Console.handle" => format!(
+                    "{{let job={};let cb={};with_console_async(Some(cb),job,d,{span:?})}}",
+                    self.task(&args[0]),
+                    self.expr(&args[1])
+                ),
                 "Task.timeout" => format!(
                     "portable::timeout(({}).integer(),{},{span:?})",
                     self.expr(&args[0]),
@@ -5766,6 +5777,10 @@ impl Lower<'_> {
                 }
                 id if self.reference(id) || self.checked.globals.operations.contains_key(id) => {
                     format!("V::NamedFn({id:?}.into())")
+                }
+                id if self.checked.globals.variant_ctor_values.contains(&n.span) => {
+                    let ctor = format!("@ctor:{}", tag(id));
+                    format!("V::NamedFn({ctor:?}.into())")
                 }
                 id => format!("V::tagged({},vec![],{s:?})?", self.tag(tag(id))),
             },

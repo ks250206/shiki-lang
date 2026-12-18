@@ -45,6 +45,10 @@ enum Job {
     Guarded(Value, Box<Task>),
     Update(Value, Value),
     Handled(Box<Task>, Vec<(String, Value)>),
+    Console {
+        task: Box<Task>,
+        handler: Option<Value>,
+    },
     /// A call of an async closure (ADR 0199).
     Apply(Value, Vec<Value>),
     /// A call of an async method (ADR 0200).
@@ -96,6 +100,15 @@ impl Vm<'_> {
                 bindings.push((operation.to_string(), self.expr(expr, env)?));
             }
             Job::Handled(Box::new(task), bindings)
+        } else if matches!(n.text.as_str(), "Console.capture" | "Console.handle") {
+            let task = self.prepare(&args[0], env)?;
+            let handler = (n.text == "Console.handle")
+                .then(|| self.expr(&args[1], env))
+                .transpose()?;
+            Job::Console {
+                task: Box::new(task),
+                handler,
+            }
         } else if matches!(n.text.as_str(), "Task.join" | "Task.select" | "Task.zip") {
             Job::Group {
                 tasks: args
@@ -265,6 +278,16 @@ impl Vm<'_> {
                 let result = self.start(*task);
                 self.handlers.truncate(base);
                 result?
+            }
+            Job::Console { task, handler } => {
+                let frame = match handler {
+                    Some(cb) => crate::operations::Console::Handle(cb),
+                    None => crate::operations::Console::Capture(String::new()),
+                };
+                self.console.push(frame);
+                let result = self.start(*task);
+                let frame = self.console.pop().unwrap();
+                frame.finish(result?, t.span)?
             }
             Job::Update(gate, callback) => {
                 let result = match self.control.acquire(&gate) {
@@ -502,10 +525,18 @@ impl Vm<'_> {
         let measures = &self.measures;
         let handlers = &self.handlers;
         let call_stack = &self.call_stack;
+        let capturing_console = !self.console.is_empty();
+        let capture_stderr = self.capture_stderr || capturing_console;
+        let capture_cap = match self.console.last() {
+            Some(crate::operations::Console::Capture(buf)) => {
+                Some(65_536usize.saturating_sub(buf.len()))
+            }
+            _ => None,
+        };
         let error = || Diagnostic::new("SHK-R010", span, "task worker failed");
         let winner = AtomicUsize::new(usize::MAX);
         // Output streams in argument order while the tasks run (ADR 0166).
-        let relay = Relay::new(width);
+        let relay = Relay::new(width, capture_cap);
         let relay = &relay;
         let run = |i: usize, t, out: &mut dyn Write| {
             let mut vm = Vm {
@@ -515,6 +546,7 @@ impl Vm<'_> {
                 depth,
                 expr_depth: 0,
                 console: vec![],
+                capture_stderr,
                 handlers: handlers.clone(),
                 measures: measures.clone(),
                 control: control.clone(),
@@ -546,7 +578,16 @@ impl Vm<'_> {
             res
         };
         let running = &AtomicUsize::new(0);
-        let out = &mut *self.out;
+        let mut captured_console = BoundedChunks {
+            chunks: Vec::new(),
+            bytes: 0,
+            cap: capture_cap,
+        };
+        let out: &mut dyn Write = if capturing_console {
+            &mut captured_console
+        } else {
+            &mut *self.out
+        };
         let mut written = Ok(());
         let jobs = std::thread::scope(|s| -> Fallible<_> {
             let mut tasks = tasks.into_iter();
@@ -586,7 +627,15 @@ impl Vm<'_> {
             loop {
                 let ready = relay.take_ready();
                 if written.is_ok() && !ready.is_empty() {
-                    written = out.write_all(&ready).and_then(|()| out.flush());
+                    for chunk in &ready {
+                        written = out.write_all(chunk);
+                        if written.is_err() {
+                            break;
+                        }
+                    }
+                    if written.is_ok() {
+                        written = out.flush();
+                    }
                 }
                 if running.load(Ordering::SeqCst) == 0 {
                     break;
@@ -595,7 +644,12 @@ impl Vm<'_> {
             }
             let ready = relay.take_ready();
             if written.is_ok() && !ready.is_empty() {
-                written = out.write_all(&ready);
+                for chunk in &ready {
+                    written = out.write_all(chunk);
+                    if written.is_err() {
+                        break;
+                    }
+                }
             }
             let mut results = Vec::with_capacity(width);
             results.push(current);
@@ -606,6 +660,19 @@ impl Vm<'_> {
             Ok(results)
         })?;
         written.map_err(|e| Diagnostic::new("SHK-R006", span, e.to_string()))?;
+        if capturing_console && !captured_console.chunks.is_empty() {
+            for chunk in &captured_console.chunks {
+                if let Some(mut frame) = self.console.pop() {
+                    let res = frame.write_text(self, chunk, span);
+                    self.console.push(frame);
+                    match res {
+                        Ok(_) => {}
+                        Err(Exit::Trap(e)) => return Err(e),
+                        Err(_) => unreachable!("checked console handler"),
+                    }
+                }
+            }
+        }
         let mut values = Vec::with_capacity(width);
         let mut kept = Vec::with_capacity(width);
         let mut failure: Option<Diagnostic> = None;
@@ -643,11 +710,31 @@ impl Vm<'_> {
     }
 }
 
+struct BoundedChunks {
+    chunks: Vec<String>,
+    bytes: usize,
+    cap: Option<usize>,
+}
+
+impl Write for BoundedChunks {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(cap) = self.cap
+            && self.bytes + buf.len() > cap
+        {
+            return Err(std::io::Error::other("Console.capture exceeds 64 KiB"));
+        }
+        self.bytes += buf.len();
+        self.chunks.push(String::from_utf8_lossy(buf).into_owned());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The output of a task group in argument order while its tasks run
-/// (ADR 0166). The first unfinished task leads: its output is ready for the
-/// parent to write at once. Every later task buffers until all tasks before
-/// it have finished, so the bytes are those of running the tasks one after
-/// another.
+/// (ADR 0166), preserving per-write boundaries for Console.handle.
 struct Relay {
     state: std::sync::Mutex<RelayState>,
 }
@@ -655,18 +742,22 @@ struct Relay {
 struct RelayState {
     head: usize,
     done: Vec<bool>,
-    pending: Vec<Vec<u8>>,
-    ready: Vec<u8>,
+    pending: Vec<Vec<Vec<u8>>>,
+    ready: Vec<Vec<u8>>,
+    buffered_bytes: usize,
+    cap: Option<usize>,
 }
 
 impl Relay {
-    fn new(width: usize) -> Self {
+    fn new(width: usize, cap: Option<usize>) -> Self {
         Self {
             state: std::sync::Mutex::new(RelayState {
                 head: 0,
                 done: vec![false; width],
                 pending: vec![vec![]; width],
                 ready: vec![],
+                buffered_bytes: 0,
+                cap,
             }),
         }
     }
@@ -678,14 +769,20 @@ impl Relay {
     }
 
     /// Whether the bytes are ready for the parent.
-    fn write(&self, index: usize, bytes: &[u8]) -> bool {
+    fn write(&self, index: usize, bytes: &[u8]) -> std::io::Result<bool> {
         let mut state = self.state();
+        if let Some(cap) = state.cap
+            && state.buffered_bytes + bytes.len() > cap
+        {
+            return Err(std::io::Error::other("Console.capture exceeds 64 KiB"));
+        }
+        state.buffered_bytes += bytes.len();
         if index == state.head {
-            state.ready.extend_from_slice(bytes);
-            true
+            state.ready.push(bytes.to_vec());
+            Ok(true)
         } else {
-            state.pending[index].extend_from_slice(bytes);
-            false
+            state.pending[index].push(bytes.to_vec());
+            Ok(false)
         }
     }
 
@@ -705,7 +802,7 @@ impl Relay {
         !self.state().ready.is_empty()
     }
 
-    fn take_ready(&self) -> Vec<u8> {
+    fn take_ready(&self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.state().ready)
     }
 }
@@ -719,7 +816,7 @@ struct Streamed<'a> {
 
 impl Write for Streamed<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.relay.write(self.index, buf) {
+        if self.relay.write(self.index, buf)? {
             // Wake the parent, which writes the output in order.
             self.waits.progress();
         }

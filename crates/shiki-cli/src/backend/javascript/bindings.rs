@@ -109,11 +109,11 @@ fn params(args: &[Binding], names: &[&str], input: bool, promise: bool) -> Strin
         .join(", ")
 }
 
-pub(super) fn scientific(spec: &Numeric, span: Span) -> Fallible<Value> {
+pub(super) fn scientific(spec: &Numeric, _span: Span) -> Fallible<Value> {
     match spec {
         Numeric::Quantity(unit) => Ok(json!(["quantity", unit.to_string()])),
         Numeric::Tensor(dtype, shape) => Ok(json!(["tensor", format!("{dtype:?}"), shape])),
-        Numeric::Complex(_) => Err(unsupported(span, "complex numbers")),
+        Numeric::Complex(unit) => Ok(json!(["complex", unit.map(|u| u.to_string())])),
     }
 }
 
@@ -149,7 +149,12 @@ fn binding(ty: &Ty, span: Span) -> Fallible<Binding> {
                 Numeric::Quantity(_) => {
                     format!("{{ readonly unit: {}, readonly value: number }}", shape[1])
                 }
-                _ => format!(
+                Numeric::Complex(Some(_)) => format!(
+                    "{{ readonly unit: {}, readonly re: number, readonly im: number }}",
+                    shape[1]
+                ),
+                Numeric::Complex(None) => "{ readonly re: number, readonly im: number }".into(),
+                Numeric::Tensor(..) => format!(
                     "{{ readonly dtype: {}, readonly shape: readonly {}, readonly data: ReadonlyArray<number> }}",
                     shape[1], shape[2]
                 ),

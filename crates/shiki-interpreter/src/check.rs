@@ -284,6 +284,18 @@ impl Checked<'_> {
         self.types.get(&span)
     }
 
+    pub fn is_variant_ctor_value(&self, span: Span) -> bool {
+        self.globals.variant_ctor_values.contains(&span)
+    }
+
+    pub fn constructor_tag(&self, span: Span) -> Option<&str> {
+        self.globals.constructors.get(&span).map(|t| t.as_str())
+    }
+
+    pub fn is_complex_constructor(&self, name: &str) -> bool {
+        self.globals.complex_constructor(name)
+    }
+
     /// The fields of a source record type, with its type arguments
     /// substituted, in name order, as `println` shows them (ADR 0121).
     pub fn display_fields(&self, ty: &Ty) -> Option<Vec<(&str, Ty)>> {
@@ -1168,6 +1180,7 @@ fn infer_program<'a>(
     globals.enum_map_slots = enum_map_slots;
     globals.record_layouts = record_layouts.sites;
     globals.constructors = record_layouts.constructors;
+    globals.variant_ctor_values = record_layouts.ctor_values;
     globals.identities = identities.into_iter().collect();
     globals.literals = literals
         .into_iter()
@@ -2498,7 +2511,15 @@ fn quantity_power(dim: Dimension, exponent: &Expr) -> Fallible<Ty> {
 /// normally, and a method named `handle` on one is an ordinary call.
 pub fn handler_shape(base: &Expr, method: &Name) -> bool {
     method.text == "handle"
-        && matches!(&base.kind, ExprKind::Var(op) if op.text.starts_with(char::is_uppercase))
+        && matches!(
+            &base.kind,
+            ExprKind::Var(op)
+                if op
+                    .text
+                    .rsplit("::")
+                    .next()
+                    .is_some_and(|s| s.starts_with(char::is_uppercase))
+        )
 }
 
 /// The body of a `Task.all` worker closure: the statements that destructure
@@ -4216,7 +4237,12 @@ impl Checker<'_> {
         loop {
             let args = match &expr.kind {
                 ExprKind::Method(base, name, args) if handler_shape(base, name) => args,
-                ExprKind::Call(name, args) if effects::substitutions(&name.text).is_some() => args,
+                ExprKind::Call(name, args)
+                    if effects::substitutions(&name.text).is_some()
+                        || matches!(name.text.as_str(), "Console.capture" | "Console.handle") =>
+                {
+                    args
+                }
                 _ => return expr,
             };
             let Some(inner) = args.first() else {
@@ -4370,6 +4396,29 @@ impl Checker<'_> {
                 n.span,
                 "host tasks have no explicit type parameters",
             ));
+        }
+        if matches!(n.text.as_str(), "Console.capture" | "Console.handle") {
+            let expected_arity = if n.text == "Console.capture" { 1 } else { 2 };
+            arity(n, expected_arity, args.len())?;
+            let mut nested = handlers.to_vec();
+            nested.push("Console");
+            let result = self.scoped_task(&args[0], group, &nested)?;
+            if n.text == "Console.handle" {
+                let row = EffectRow {
+                    async_callback: false,
+                    labels: Effects::new(),
+                    tail: Some("e".into()),
+                };
+                let callback = Ty::Function(vec![Str], Box::new(Ty::Unit), row.clone());
+                let signature = Ty::Function(vec![callback], Box::new(Ty::Unit), row);
+                self.apply_task(n, signature, &args[1..2], handlers)?;
+                self.transfer_handler(&args[1])?;
+            }
+            return Ok(if n.text == "Console.capture" {
+                Ty::Named(TUPLE.into(), vec![result, Str])
+            } else {
+                result
+            });
         }
         if let Some(operations) = effects::substitutions(&n.text) {
             arity(n, 1 + operations.len(), args.len())?;
@@ -5528,11 +5577,18 @@ impl Checker<'_> {
                 });
         }
         let ty = self.globals.field(record, field).map_err(|d| {
-            let fields = self.globals.records.get(record).into_iter().flatten();
-            let hint = shiki_syntax::suggest::did_you_mean(
-                &field.text,
-                fields.map(|(name, _)| name.as_str()),
-            );
+            let mut accessible: Vec<&str> = self
+                .globals
+                .records
+                .get(record)
+                .into_iter()
+                .flatten()
+                .map(|(name, _)| name.as_str())
+                .filter(|name| !self.globals.private_field(record, name, field.span))
+                .collect();
+            accessible.sort_unstable();
+            let mut hint =
+                shiki_syntax::suggest::did_you_mean(&field.text, accessible.iter().copied());
             let newtype = (self.globals.records.get(record))
                 .is_some_and(|fields| fields.len() == 1 && fields.contains_key("@inner"));
             if d.code == "SHK-N001" && newtype {
@@ -5546,6 +5602,11 @@ impl Checker<'_> {
                 };
             }
             if d.code == "SHK-N001" {
+                if hint.is_empty() && !accessible.is_empty() {
+                    let shown: Vec<&str> = accessible.iter().copied().take(10).collect();
+                    let more = if accessible.len() > 10 { ", ..." } else { "" };
+                    hint = format!("; available fields: {}{more}", shown.join(", "));
+                }
                 let kind = if self.globals.records.contains_key(record) {
                     "struct"
                 } else {
@@ -7156,7 +7217,16 @@ impl Checker<'_> {
                     format!("field '{}' appears twice in this pattern", field.text),
                 ));
             }
-            let field_ty = self.field_type(&owner, field)?;
+            let field_ty = if field.text == "@inner"
+                && let Ty::Named(record, _) = &owner
+                && let Some(r) = self.globals.records.get(record)
+                && r.len() == 1
+                && let Some(inner_ty) = r.get("@inner")
+            {
+                self.globals.specialize(&owner, inner_ty)
+            } else {
+                self.field_type(&owner, field)?
+            };
             self.field_reference(&owner, field, &field_ty);
             self.pattern(p, &self.inf.resolve(&field_ty), names)?;
         }
@@ -7506,8 +7576,22 @@ impl Checker<'_> {
                         .map_err(|d| self.suggest_name(d, n))?;
                     self.globals.check_constructor(&owner, n.span)?;
                     self.record_layouts.constructor(n);
-                    arity(n, fields.len(), 0)?;
-                    owner
+                    let is_struct_variant = fields.len() == 1
+                        && matches!(
+                            &fields[0],
+                            Ty::Named(rec, _)
+                                if rec != TUPLE
+                                    && rec.rsplit("::").next().is_some_and(|s| s.contains('@'))
+                        );
+                    if fields.is_empty() {
+                        owner
+                    } else if is_struct_variant {
+                        arity(n, fields.len(), 0)?;
+                        owner
+                    } else {
+                        self.record_layouts.ctor_values.insert(n.span);
+                        Ty::Function(fields, Box::new(owner), EffectRow::default())
+                    }
                 }
             },
             Call(name, args) => {
@@ -8930,6 +9014,7 @@ struct RecordLayouts {
     tags: HashMap<String, crate::value::Tag>,
     sites: SpanMap<crate::value::RecordLayout>,
     constructors: SpanMap<crate::value::Tag>,
+    ctor_values: SpanSet,
     /// Spans shared by different literals or constructors, which keep the
     /// general path.
     shared: HashSet<Span>,

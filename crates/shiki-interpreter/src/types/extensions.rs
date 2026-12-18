@@ -288,6 +288,37 @@ impl Globals<'_> {
             {
                 Ok(Ty::ConstParam(n.text.clone()))
             }
+            Type::Named(n, args)
+                if args.is_empty()
+                    && let Some(val) = self.const_values.get(&n.text) =>
+            {
+                match val {
+                    shiki_syntax::Constant::Literal(shiki_syntax::Literal::Int(v))
+                        if (0..=i64::from(u32::MAX)).contains(v) =>
+                    {
+                        Ok(Ty::Nat(*v as usize))
+                    }
+                    shiki_syntax::Constant::Literal(shiki_syntax::Literal::Int(v)) => {
+                        Err(Diagnostic::new(
+                            "SHK-T002",
+                            n.span,
+                            format!(
+                                "const '{}' has value {v}, expected a non-negative Nat up to {}",
+                                display_name(&n.text),
+                                u32::MAX
+                            ),
+                        ))
+                    }
+                    _ => Err(Diagnostic::new(
+                        "SHK-T002",
+                        n.span,
+                        format!(
+                            "const '{}' is not a non-negative integer Nat dimension",
+                            display_name(&n.text)
+                        ),
+                    )),
+                }
+            }
             _ => Err(Diagnostic::new(
                 "SHK-T002",
                 arg.span().unwrap_or_default(),

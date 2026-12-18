@@ -241,6 +241,10 @@ struct Exports {
     /// Structs without named fields (#216): `struct P(Int, Int)` with its
     /// field count, `struct U` and `struct E {}` with 0.
     positional: HashMap<String, usize>,
+    /// Newtypes (`newtype N = Base`) exported by this module (#307).
+    newtypes: HashSet<String>,
+    /// Module constants (`const N: T = ...`) declared by this module (#308).
+    consts: HashSet<String>,
     values: Symbols,
     operations: Symbols,
     intrinsic_parse: bool,
@@ -304,10 +308,16 @@ impl Loader<'_> {
             let id = self.next_id;
             self.next_id += 1;
             let source = (self.read)(dependency, &local, id).map_err(|e| {
+                let extra = match requested.as_str() {
+                    "std.json" => "; Json is a prelude built-in (no import needed; std.serde is also available)",
+                    "std.yaml" => "; Yaml is a prelude built-in (no import needed; std.serde is also available)",
+                    "std.toml" => "; Toml is a prelude built-in (no import needed; std.serde is also available)",
+                    _ => "",
+                };
                 Diagnostic::new(
                     "SHK-I002",
                     alias.span,
-                    format!("cannot import '{requested}': {e}"),
+                    format!("cannot import '{requested}': {e}{extra}"),
                 )
             })?;
             let dep = stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || {
@@ -498,6 +508,7 @@ impl Loader<'_> {
         };
         let types = p.type_names().map(symbol).collect();
         let values = p.value_names().map(symbol).collect();
+        let consts = p.consts.iter().map(|c| c.name.text.clone()).collect();
         let prefix = qualified_prefix(path);
         let mut scope = Scope {
             prefix,
@@ -507,6 +518,7 @@ impl Loader<'_> {
             types,
             traits: p.traits.iter().map(|t| t.name.text.clone()).collect(),
             values,
+            consts,
             operations: p.operations.iter().map(|op| symbol(&op.name)).collect(),
             locals: vec![],
             local_counts: HashMap::new(),
@@ -534,11 +546,22 @@ impl Loader<'_> {
                 (name.unwrap_or(&s.name.text).to_owned(), s.fields.len())
             })
             .collect();
+        let newtypes = p
+            .structs
+            .iter()
+            .filter(|s| s.fields.len() == 1 && s.fields[0].0.text == "@inner")
+            .map(|s| {
+                let name = s.name.text.strip_prefix(&scope.prefix);
+                name.unwrap_or(&s.name.text).to_owned()
+            })
+            .collect();
         let public = Exports {
             prefix: scope.prefix,
             package,
             types: scope.types,
             positional,
+            newtypes,
+            consts: scope.consts,
             values: scope.values,
             operations: scope.operations,
             intrinsic_parse,
@@ -564,6 +587,7 @@ struct Scope<'a> {
     types: Symbols,
     traits: HashSet<String>,
     values: Symbols,
+    consts: HashSet<String>,
     operations: Symbols,
     locals: Vec<String>,
     local_counts: HashMap<String, usize>,
@@ -765,6 +789,40 @@ impl Scope<'_> {
                 .values
                 .contains_key(&format!("{raw}@{member}")))
         .then_some(qualified)
+    }
+
+    fn denotes_type(&self, text: &str) -> bool {
+        let qualified = self.qualify(text).unwrap_or_else(|| text.to_owned());
+        match qualified.split_once("::") {
+            Some((alias, raw)) => self
+                .aliases
+                .get(alias)
+                .is_some_and(|path| self.exported(path, raw).1.types.contains_key(raw)),
+            None => self.types.contains_key(qualified.as_str()),
+        }
+    }
+
+    fn denotes_const(&self, text: &str) -> bool {
+        let qualified = self.qualify(text).unwrap_or_else(|| text.to_owned());
+        match qualified.split_once("::") {
+            Some((alias, raw)) => self
+                .aliases
+                .get(alias)
+                .is_some_and(|path| self.exported(path, raw).1.consts.contains(raw)),
+            None => self.consts.contains(qualified.as_str()),
+        }
+    }
+
+    fn is_newtype(&self, n: &Name) -> bool {
+        let qualified = self.qualify(&n.text);
+        let Some((alias, raw)) = qualified.as_deref().unwrap_or(&n.text).split_once("::") else {
+            return false;
+        };
+        let Some(path) = self.aliases.get(alias) else {
+            return false;
+        };
+        let exported = self.exported(path, raw).1;
+        !raw.contains('.') && exported.newtypes.contains(raw)
     }
 
     /// Whether `text` names a value: a local, or a value its module
@@ -980,7 +1038,11 @@ impl Scope<'_> {
             }
             Type::Tensor(_, dims, _) => dims,
             Type::Named(n, args) => {
-                self.resolve(n, "type")?;
+                if args.is_empty() && !self.denotes_type(&n.text) && self.denotes_const(&n.text) {
+                    self.resolve(n, "value")?;
+                } else {
+                    self.resolve(n, "type")?;
+                }
                 args
             }
             Type::Function(args, r, row) => {
@@ -1140,6 +1202,9 @@ impl Scope<'_> {
                 }
             }
         }
+        for c in &mut p.consts {
+            self.declare(&mut c.name);
+        }
         for e in &mut p.enums {
             self.declare(&mut e.name);
             let old_variants = std::mem::take(&mut e.serde_variants);
@@ -1272,6 +1337,30 @@ impl Scope<'_> {
             && let PatKind::Variant(n, patterns) = std::mem::replace(&mut p.kind, PatKind::Wild)
         {
             p.kind = PatKind::Struct(n, numbered(patterns, |p| p.span), false);
+        }
+        // `geo.UserId(raw)` matches a newtype of another module (#307).
+        if let PatKind::Variant(n, _) = &p.kind
+            && self.is_newtype(n)
+            && let PatKind::Variant(n, mut patterns) = std::mem::replace(&mut p.kind, PatKind::Wild)
+        {
+            if patterns.len() != 1 {
+                return Err(Diagnostic::new(
+                    "SHK-T002",
+                    n.span,
+                    format!(
+                        "'{}' expects 1 argument(s), found {}",
+                        n.text.replace("::", "."),
+                        patterns.len()
+                    ),
+                ));
+            }
+            let inner = patterns.pop().unwrap();
+            let field = Name {
+                public: false,
+                text: "@inner".into(),
+                span: inner.span,
+            };
+            p.kind = PatKind::Struct(n, vec![(field, inner)], false);
         }
         match &mut p.kind {
             PatKind::Bind(n) => self.bind(n)?,

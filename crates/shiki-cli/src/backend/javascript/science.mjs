@@ -104,7 +104,51 @@ function quantityMethod(v, op, [a, offset, symbol, digits], span, unit) {
   }
   return result + " " + symbol;
 }
+function makeComplex(re, im, unit) {
+  return unit !== undefined ? { complex: true, unit, re, im } : { complex: true, re, im };
+}
+function complexValue(a, b) {
+  if (a?.unit !== undefined) return makeComplex(a.value, b.value, a.unit);
+  return makeComplex(a, b, undefined);
+}
+function complexDivide(a, b, c, d) {
+  const scale = Math.max(Math.abs(c), Math.abs(d));
+  const x = c / scale, y = d / scale;
+  const den = x * x + y * y;
+  const prescale = scale >= 1 || Math.max(Math.abs(a), Math.abs(b)) <= scale;
+  const ar = prescale ? a / scale : a;
+  const bi = prescale ? b / scale : b;
+  const re = ar * (x / den) + bi * (y / den);
+  const im = bi * (x / den) - ar * (y / den);
+  return prescale ? [re, im] : [re / scale, im / scale];
+}
 function scientificBinary(a, op, b, unit) {
+  if (a?.complex || b?.complex) {
+    const aScalar = !a?.complex, bScalar = !b?.complex;
+    const ar = a?.complex ? a.re : (a?.unit !== undefined ? a.value : a);
+    const ai = a?.complex ? a.im : 0;
+    const cr = b?.complex ? b.re : (b?.unit !== undefined ? b.value : b);
+    const ci = b?.complex ? b.im : 0;
+    const outUnit = op === "+" || op === "-"
+      ? (a?.complex ? a.unit : b.unit)
+      : (unit !== undefined ? unit : (a?.complex ? a.unit : b.unit));
+    let re, im;
+    switch (op) {
+      case "+": re = ar + cr; im = ai + ci; break;
+      case "-": re = ar - cr; im = ai - ci; break;
+      case "*":
+        if (bScalar) { re = ar * cr; im = ai * cr; }
+        else if (aScalar) { re = ar * cr; im = ar * ci; }
+        else { re = ar * cr - ai * ci; im = ar * ci + ai * cr; }
+        break;
+      case "/":
+        if (bScalar) { re = ar / cr; im = ai / cr; }
+        else { [re, im] = complexDivide(ar, ai, cr, ci); }
+        break;
+      default: throw new Error("invalid complex operator");
+    }
+    return makeComplex(re, im, outUnit);
+  }
   if (op === "**") return { unit, value: scalarPower(a.value, b) };
   // The checker has already computed the normalized dimension of products.
   const v = typeof a === "number" ? b : a;
@@ -222,6 +266,13 @@ function matrixProduct(a, b, m, k, n) {
 }
 
 function scientificMethod(v, op, [a], span) {
+  if (v?.complex) {
+    if (op === "is_finite") return Number.isFinite(v.re) && Number.isFinite(v.im);
+    if (op === "arg") return fmAtan2(v.im, v.re);
+    if (op === "conj") return makeComplex(v.re, -v.im, v.unit);
+    const part = op === "real" ? v.re : op === "imag" ? v.im : fmHypot(v.re, v.im);
+    return v.unit !== undefined ? { unit: v.unit, value: part } : part;
+  }
   if (op === "value") return v.value;
   if (op === "abs") return { unit: v.unit, value: Math.abs(v.value) };
   const {dtype, shape, data} = v;
@@ -315,4 +366,155 @@ function solve({dtype, shape: [m, n], data}, rhs, span) {
     }
   }
   return variant("Ok", [tensor(dtype, [n, ...rhs.shape.slice(1)], out)], span);
+}
+
+// Radix-2 Cooley-Tukey and Bluestein FFT matching science.rs.
+function fftRadix2(re, im, inverse) {
+  const n = re.length;
+  if (n <= 1) return;
+  let bits = 0;
+  for (let m = n; m > 1; m >>= 1) bits++;
+  for (let i = 0; i < n; i++) {
+    let j = 0, x = i;
+    for (let b = 0; b < bits; b++) { j = (j << 1) | (x & 1); x >>= 1; }
+    if (i < j) {
+      let t = re[i]; re[i] = re[j]; re[j] = t;
+      t = im[i]; im[i] = im[j]; im[j] = t;
+    }
+  }
+  const sign = inverse ? 1 : -1;
+  const scale = inverse ? 0.5 : 1;
+  const halfN = n >> 1;
+  const twRe = new Float64Array(halfN), twIm = new Float64Array(halfN);
+  const tau = 2 * Math.PI;
+  for (let j = 0; j < halfN; j++) {
+    if (j === 0) { twRe[j] = 1; twIm[j] = 0; }
+    else if (4 * j === n) { twRe[j] = 0; twIm[j] = sign; }
+    else {
+      const angle = sign * tau * j / n;
+      twRe[j] = fmCos(angle);
+      twIm[j] = fmSin(angle);
+    }
+  }
+  for (let width = 2; width <= n; width <<= 1) {
+    const half = width >> 1, stride = n / width;
+    for (let base = 0; base < n; base += width) {
+      for (let j = 0; j < half; j++) {
+        const cos = twRe[j * stride], sin = twIm[j * stride];
+        const lo = base + j, hi = lo + half;
+        const a = re[lo] * scale, b = im[lo] * scale;
+        const c = re[hi] * scale, d = im[hi] * scale;
+        const wr = cos * c - sin * d, wi = sin * c + cos * d;
+        re[lo] = a + wr; im[lo] = b + wi;
+        re[hi] = a - wr; im[hi] = b - wi;
+      }
+    }
+  }
+}
+
+function fftBluestein(re, im, inverse) {
+  const n = re.length;
+  let size = 1;
+  while (size < 2 * n - 1) size <<= 1;
+  let scale = 0;
+  for (let k = 0; k < n; k++) scale = Math.max(scale, Math.abs(re[k]), Math.abs(im[k]));
+  if (scale === 0) return;
+  const sigRe = new Float64Array(size), sigIm = new Float64Array(size);
+  const kerRe = new Float64Array(size), kerIm = new Float64Array(size);
+  const sign = inverse ? 1 : -1;
+  for (let k = 0; k < n; k++) {
+    const phase = (k * k) % (2 * n);
+    const angle = sign * Math.PI * phase / n;
+    const c = fmCos(angle), s = fmSin(angle);
+    const a = re[k] / scale, b = im[k] / scale;
+    re[k] = c; im[k] = s;
+    sigRe[k] = a * c - b * s;
+    sigIm[k] = a * s + b * c;
+    kerRe[k] = c; kerIm[k] = -s;
+    if (k > 0) { kerRe[size - k] = c; kerIm[size - k] = -s; }
+  }
+  fftRadix2(sigRe, sigIm, false);
+  fftRadix2(kerRe, kerIm, false);
+  for (let i = 0; i < size; i++) {
+    const a = sigRe[i], b = sigIm[i], c = kerRe[i], d = kerIm[i];
+    sigRe[i] = a * c - b * d;
+    sigIm[i] = a * d + b * c;
+  }
+  fftRadix2(sigRe, sigIm, true);
+  const divisor = inverse ? n : 1;
+  for (let k = 0; k < n; k++) {
+    const a = re[k], b = im[k], c = sigRe[k], d = sigIm[k];
+    re[k] = (a * c - b * d) / divisor * scale;
+    im[k] = (a * d + b * c) / divisor * scale;
+  }
+}
+
+function fourierOp(xs, op, span) {
+  const bad = msg => variant("Err", [msg], span);
+  const n = xs.length;
+  if (n < 1 || n > 65536) return bad("FFT length must be from 1 to 65536");
+  const inverse = op === "ifft";
+  const first = xs[0];
+  const unit = first?.complex ? first.unit : (first?.unit !== undefined ? first.unit : undefined);
+  const re = new Float64Array(n), im = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const v = xs[i];
+    const r = v?.complex ? v.re : (v?.unit !== undefined ? v.value : v);
+    const m = v?.complex ? v.im : 0;
+    if (!Number.isFinite(r) || !Number.isFinite(m)) return bad("non-finite FFT input");
+    re[i] = r; im[i] = m;
+  }
+  if ((n & (n - 1)) === 0) fftRadix2(re, im, inverse);
+  else fftBluestein(re, im, inverse);
+  for (let i = 0; i < n; i++) {
+    if (!Number.isFinite(re[i]) || !Number.isFinite(im[i])) return bad("non-finite FFT result");
+  }
+  const len = op === "rfft" ? (n >> 1) + 1 : n;
+  if (op === "rfft") {
+    im[0] = 0;
+    if ((n & 1) === 0) im[n >> 1] = 0;
+  }
+  const out = new Array(len);
+  for (let i = 0; i < len; i++) out[i] = makeComplex(re[i], im[i], unit);
+  return variant("Ok", [array(out, span)], span);
+}
+
+function windowOp(xs, kind, dtype, span) {
+  const bad = msg => variant("Err", [msg], span);
+  const n = xs.length;
+  if (n < 1 || n > 65536) return bad("window length must be from 1 to 65536");
+  let a, b, c;
+  switch (kind) {
+    case "rectangular": a = 1; b = 0; c = 0; break;
+    case "hann": a = 0.5; b = 0.5; c = 0; break;
+    case "hamming": a = 0.54; b = 0.46; c = 0; break;
+    case "blackman": a = 0.42; b = 0.50; c = 0.08; break;
+    default: return bad("unknown window: expected rectangular, hann, hamming or blackman");
+  }
+  const tau = 2 * Math.PI;
+  const out = new Array(n);
+  for (let k = 0; k < n; k++) {
+    let weight = 1;
+    if (n > 1) {
+      const phase = tau * k / n;
+      weight = a - b * fmCos(phase) + c * fmCos(2 * phase);
+      if (weight < 0) weight = 0;
+      else if (weight > 1) weight = 1;
+    }
+    const x = xs[k];
+    if (x?.complex) {
+      if (!Number.isFinite(x.re) || !Number.isFinite(x.im)) return bad("non-finite window input");
+      out[k] = makeComplex(x.re * weight, x.im * weight, x.unit);
+    } else if (x?.unit !== undefined) {
+      if (!Number.isFinite(x.value)) return bad("non-finite window input");
+      out[k] = { unit: x.unit, value: x.value * weight };
+    } else if (x?.dtype) {
+      if (!x.data.every(Number.isFinite)) return bad("non-finite window input");
+      out[k] = tensor(x.dtype, x.shape, x.data.map(v => v * weight));
+    } else {
+      if (!Number.isFinite(x)) return bad("non-finite window input");
+      out[k] = dtype ? rounded(dtype, x * weight) : x * weight;
+    }
+  }
+  return variant("Ok", [array(out, span)], span);
 }

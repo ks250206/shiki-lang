@@ -25,6 +25,8 @@ mod git_dependencies;
 mod images;
 #[path = "kernel.rs"]
 mod kernel;
+#[path = "lang_js_dx_batch.rs"]
+mod lang_js_dx_batch;
 #[path = "layouts.rs"]
 mod layouts;
 #[path = "local_packages.rs"]

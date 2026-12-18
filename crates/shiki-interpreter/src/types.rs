@@ -974,6 +974,9 @@ pub struct Globals<'a> {
     /// The names of consts, which every use already replaced: an
     /// assignment to one is reported as such.
     pub(crate) consts: HashSet<String>,
+    /// Evaluated module `const` values keyed by full (qualified) name,
+    /// so non-negative integer consts can be used as `Nat` type dimensions (#308).
+    pub(crate) const_values: HashMap<String, shiki_syntax::Constant>,
     pub records: HashMap<String, HashMap<String, Ty>>,
     /// The bounds of a struct's parameters, by position (ADR 0119).
     pub record_bounds: HashMap<String, Vec<(usize, String)>>,
@@ -1004,6 +1007,9 @@ pub struct Globals<'a> {
     /// The tag of each variant constructor, by the span of its name
     /// (ADR 0229).
     pub(crate) constructors: SpanMap<crate::value::Tag>,
+    /// Spans of tuple-style enum variant constructors used as first-class
+    /// function values (`Some`, `Ok`, `Tag.Wrap` without call args, #309).
+    pub variant_ctor_values: SpanSet,
     parameters: HashMap<String, Vec<String>>,
     const_slots: HashMap<String, Vec<bool>>,
     aliases: HashMap<String, Ty>,
@@ -1222,6 +1228,11 @@ impl<'a> Globals<'a> {
                         .unwrap_or_default()
                         .to_owned()
                 })
+                .collect(),
+            const_values: program
+                .consts
+                .iter()
+                .map(|c| (c.name.text.clone(), c.value.clone()))
                 .collect(),
             ..Self::default()
         };
