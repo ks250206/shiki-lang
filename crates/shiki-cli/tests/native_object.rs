@@ -339,3 +339,111 @@ fn cancelled_frames_run_cleanup() {
     }
     assert_eq!(reports[0], reports[1]);
 }
+
+#[path = "../src/backend/object/validation.rs"]
+mod validation;
+
+#[test]
+fn forged_abi_is_rejected_before_linking() {
+    use object::{Object, ObjectSection, ObjectSymbol};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("式.shiki"), "fn main() { () }").unwrap();
+    success(build(dir, "app.o").output().unwrap());
+    let bytes = fs::read(dir.join("app.o")).unwrap();
+    validation::validate(&bytes).unwrap();
+    let file = object::File::parse(&*bytes).unwrap();
+    for name in ["shiki_program_abi_version", "shiki_program_frames"] {
+        let sym = file
+            .symbols()
+            .find(|s| s.name().unwrap().trim_start_matches('_') == name)
+            .unwrap();
+        let section = file.section_by_index(sym.section_index().unwrap()).unwrap();
+        let at = (section.file_range().unwrap().0 + sym.address() - section.address()) as usize;
+        let mut forged = bytes.clone();
+        forged[at..at + 4].copy_from_slice(&99u32.to_ne_bytes());
+        let expected = shiki_rt::SHIKI_RT_ABI_VERSION;
+        assert_eq!(
+            validation::validate(&forged).unwrap_err(),
+            format!("native ABI mismatch: expected {expected}, found 99 ({name})")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn user_binary_has_no_compiler_symbols() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("式.shiki"),
+        "fn main() effects { Console } { println(42) }",
+    )
+    .unwrap();
+    success(build(dir, "app").output().unwrap());
+    let out = Command::new("nm").arg(dir.join("app")).output().unwrap();
+    assert!(out.status.success());
+    let symbols = String::from_utf8(out.stdout).unwrap().to_lowercase();
+    assert!(symbols.contains("shiki_program_main"));
+    for forbidden in ["cranelift", "shiki_jit", "regex_automata", "aes_gcm"] {
+        assert!(!symbols.contains(forbidden), "{forbidden}");
+    }
+}
+
+#[test]
+fn startup_rejects_incompatible_program_before_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("runtime.c"), shiki_rt::c_runtime_source()).unwrap();
+    fs::write(
+        dir.join("stub.c"),
+        r#"
+#include <stdint.h>
+#include <stdio.h>
+const uint32_t shiki_program_abi_version = 99;
+const uint32_t shiki_program_frames[] = {99,0,0};
+uint32_t shiki_program_main(void *ctx, int64_t *out) { puts("entered"); return 0; }
+"#,
+    )
+    .unwrap();
+    let cc = if cfg!(windows) { "clang" } else { "cc" };
+    success(
+        Command::new(cc)
+            .current_dir(dir)
+            .args(["-std=c99", "-c", "stub.c", "-o", "stub.o"])
+            .output()
+            .unwrap(),
+    );
+    success(
+        Command::new(cc)
+            .current_dir(dir)
+            .args(["-std=c99", "runtime.c", "stub.o", "-o", "app.exe"])
+            .output()
+            .unwrap(),
+    );
+    for json in [false, true] {
+        let mut cmd = Command::new(dir.join("app.exe"));
+        cmd.env_remove("SHIKI_DIAGNOSTIC_FORMAT");
+        if json {
+            cmd.arg("--format=json");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.contains("SHK-B002")
+                && err.contains(&format!(
+                    "expected {}, found 99",
+                    shiki_rt::SHIKI_RT_ABI_VERSION
+                )),
+            "{err}"
+        );
+        if json {
+            assert_eq!(
+                serde_json::from_str::<Value>(&err).unwrap()["code"],
+                "SHK-B002"
+            );
+        }
+    }
+}

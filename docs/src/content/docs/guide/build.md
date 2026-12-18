@@ -62,6 +62,8 @@ shiki build app.shiki --target native --pipeline core -o app.o
 
 JIT と開発用オブジェクト出力は、Core IR に変換できる範囲で、検査付き整数演算、スカラーの比較とアサート、構造体、列挙型、ガード付き match、クロージャ、動的呼び出し、配列、文字列、ビュー、契約、`?`、`defer`、`errdefer`、Console 出力に対応します。 ([ADR 0277](https://github.com/ks250206/shiki-lang/blob/main/specification/0277-native-composites-cleanup-and-switchover.md)) 未対応のプログラムは SHK-B001 で停止します。`.o` と `.obj` はリンク前のオブジェクトです。診断用のファイルパスを含みます。実行ファイルには `--format=json` を渡せます。
 
+開発用の実行ファイルには `shiki-rt` の C99 ランタイムをリンクします。Cranelift はコンパイラだけが使用します。Console 出力には Regex や暗号のライブラリは不要です。リンク前と起動時に ABI の版を照合し、不一致なら `SHK-B002` で停止します。古いオブジェクトは同じコンパイラで再生成してください。起動時の診断も `--format=json` で取得できます。 ([ADR 0286](https://github.com/ks250206/shiki-lang/blob/main/specification/0286-shiki-rt-separation-and-abi-versioning.md))
+
 初回は同梱の C99 ランタイムをコンパイルし、次回からそのオブジェクトを再利用します。どちらも rustc と Cargo は不要です。Linux は cc（GCC または Clang）、リンカと libc 開発ファイル、macOS は Xcode Command Line Tools、Windows は clang.exe、MSVC の link.exe、CRT と Windows SDK が必要です。`CC` でドライバ、`SHIKI_CACHE_DIR` でキャッシュの絶対パスを指定できます。
 
 Apple M4 Max、macOS 27.2.1 で小規模例を各 25 回測定しました。CLI 起動からリンク完了までの中央値（p95）は空キャッシュで 99.5 ms（163.0 ms）、再利用時で 64.1 ms（123.3 ms）でした。[ADR 0275](https://github.com/ks250206/shiki-lang/blob/main/specification/0275-cranelift-object-emission-and-dev-linking.md) に再現手順があります。

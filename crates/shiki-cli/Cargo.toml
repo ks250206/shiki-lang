@@ -16,6 +16,8 @@ name = "shiki"
 path = "src/main.rs"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+shiki-rt = { workspace = true, features = ["io"] }
+object = { version = "0.40", default-features = false, features = ["read"] }
 lsp-server = "0.7"
 pathdiff = "0.2.3"
 semver = "1.0.28"
